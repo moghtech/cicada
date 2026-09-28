@@ -64,26 +64,44 @@ pub(super) async fn auth_audit_suite() {
       .unwrap()
       .unwrap();
 
-  // The logins the auth server reports, as the user of each.
-  let login = |kind: LoginKind| {
+  // The logins the auth server reports, as the user of each, with
+  // the expiry it stamps ([Login::token_expires], computed by the
+  // server's own arithmetic at grant time): sessions at the jwt
+  // ttl, the workload exchange at its rule's 900s. This suite
+  // covers Cicada's recording of the stamp; the arithmetic is the
+  // auth server's, tested there.
+  let session_expires =
+    CicadaAuthImpl.jwt_provider().default_expires_at().unwrap();
+  let workload_expires = CicadaAuthImpl
+    .jwt_provider()
+    .expires_at(900 * 1000)
+    .unwrap();
+  let login = |kind: LoginKind, token_expires: u64| {
     Login::of(
       &crate::auth::AuthUser::from(alice.clone()),
       TEST_IP,
       kind,
       None,
+      token_expires,
     )
   };
-  let local_login = login(LoginKind::Local);
-  let provider_login = login(LoginKind::Provider {
-    provider_id: String::from("oidc"),
-    provider_name: String::from("Corp OIDC"),
-  });
-  let workload_login = login(LoginKind::Workload {
-    issuer_id: String::from("wlIssuerAudit001"),
-    issuer_name: String::from("Audit CI"),
-    rule_id: String::from("wlRuleAudit00001"),
-    rule_name: String::from("Deploy"),
-  });
+  let local_login = login(LoginKind::Local, session_expires);
+  let provider_login = login(
+    LoginKind::Provider {
+      provider_id: String::from("oidc"),
+      provider_name: String::from("Corp OIDC"),
+    },
+    session_expires,
+  );
+  let workload_login = login(
+    LoginKind::Workload {
+      issuer_id: String::from("wlIssuerAudit001"),
+      issuer_name: String::from("Audit CI"),
+      rule_id: String::from("wlRuleAudit00001"),
+      rule_name: String::from("Deploy"),
+    },
+    workload_expires,
+  );
 
   // A router shaped like the nested auth router: the layer sees
   // the path without `/auth`, and the handler plays the auth
@@ -191,6 +209,8 @@ pub(super) async fn auth_audit_suite() {
   assert_eq!(log.actor.id, alice.id.0);
   assert_eq!(log.actor.name, "auth-audit-alice");
   assert_eq!(log.ip, TEST_IP.to_string());
+  // Only Login rows stamp a credential expiry.
+  assert!(log.login_expires_at.is_none());
   let target = log.target.as_ref().unwrap();
   assert_eq!(target.kind, LogTargetKind::ApiKey);
   assert_eq!(target.name.as_deref(), Some("audited-key"));
@@ -242,6 +262,25 @@ pub(super) async fn auth_audit_suite() {
   assert_eq!(log.ip, TEST_IP.to_string());
   assert!(log.target.is_none());
   assert!(log.error.is_none());
+  // Every granted login stamps when its credential expires. The
+  // session flows run at the jwt ttl.
+  let jwt_ttl_ms = CicadaAuthImpl.jwt_provider().ttl_ms();
+  let assert_expires_in =
+    |log: &cicada_client::entities::log::LogRecord, ttl_ms: u128| {
+      let expires = log
+        .login_expires_at
+        .expect("a granted login records its credential expiry");
+      let expected = log.created_at
+        + chrono::Duration::milliseconds(
+          i64::try_from(ttl_ms).unwrap(),
+        );
+      let slack = chrono::Duration::seconds(5);
+      assert!(
+        expires > expected - slack && expires < expected + slack,
+        "login expiry {expires} should be about {expected}",
+      );
+    };
+  assert_expires_in(log, jwt_ttl_ms);
 
   // Through a provider from the Core config, which has no row:
   // targeted by name.
@@ -259,6 +298,8 @@ pub(super) async fn auth_audit_suite() {
   assert_eq!(target.kind, LogTargetKind::LoginProvider);
   assert!(target.id.is_none());
   assert_eq!(target.name.as_deref(), Some("Corp OIDC"));
+  // A provider login (callback or exchange) runs at the jwt ttl.
+  assert_expires_in(log, jwt_ttl_ms);
 
   // A workload's exchange: the stored issuer by its row, named
   // when the record is written.
@@ -273,6 +314,10 @@ pub(super) async fn auth_audit_suite() {
   assert_eq!(target.kind, LogTargetKind::TrustedIssuer);
   assert_eq!(target.id.as_deref(), Some(issuer_id.0.as_str()));
   assert_eq!(target.name.as_deref(), Some("Audit CI"));
+  // A workload exchange stamps its rule's ttl (capped at the jwt
+  // ttl), looked up on the stored issuer at record time.
+  assert!(u128::from(900u64 * 1000) < jwt_ttl_ms);
+  assert_expires_in(log, 900 * 1000);
 
   // The name filter lists the config provider's logins (with the
   // kind, names are only unique within one), the id filter the

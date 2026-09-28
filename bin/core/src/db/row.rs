@@ -8,6 +8,7 @@ use cicada_client::entities::typeid::ResourceId;
 use cicada_client::entities::{
   EncryptedData, Iso8601Timestamp,
   api_key::{ApiKeyId, ApiKeyRecord},
+  api_token::{ApiTokenId, ApiTokenRecord},
   checkpoint::{
     CheckpointId, CheckpointListItem, CheckpointRecord,
     CheckpointTarget,
@@ -300,6 +301,23 @@ pub fn api_key_record(r: &PgRow) -> mogh_error::Result<ApiKeyRecord> {
     enabled: r.try_get("enabled")?,
     expires_at: get_opt_ts(r, "expires_at")?,
     cidr_whitelist: r.try_get("cidr_whitelist")?,
+    created_at: get_ts(r, "created_at")?,
+    updated_at: get_ts(r, "updated_at")?,
+  })
+}
+
+/// Needs `k.name AS api_key_name` joined in next to the token
+/// columns (`db/query/api_token.rs` selects it).
+pub fn api_token_record(
+  r: &PgRow,
+) -> mogh_error::Result<ApiTokenRecord> {
+  Ok(ApiTokenRecord {
+    id: get_id::<ApiTokenId>(r, "id")?,
+    api_key: get_id::<ApiKeyId>(r, "api_key_id")?,
+    api_key_name: r.try_get("api_key_name")?,
+    name: r.try_get("name")?,
+    expires_at: get_ts(r, "expires_at")?,
+    max_expires_at: get_ts(r, "max_expires_at")?,
     created_at: get_ts(r, "created_at")?,
     updated_at: get_ts(r, "updated_at")?,
   })
@@ -903,22 +921,37 @@ pub fn log_record(r: &PgRow) -> mogh_error::Result<LogRecord> {
     ip: r.try_get::<std::net::IpAddr, _>("ip")?.to_string(),
     target,
     error: r.try_get("error")?,
+    login_expires_at: get_opt_ts(r, "login_expires_at")?,
     count: r.try_get::<i64, _>("count")? as u64,
     created_at: get_ts(r, "created_at")?,
     updated_at: get_ts(r, "updated_at")?,
   })
 }
 
-/// The policy filesystem / environment id vecs live in join tables
-/// and are hydrated separately by the policy query module.
-pub fn policy_record(
+/// A json-aggregated grant column (`[id, name]` pairs, see
+/// `query::policy::record_cols`) split into the record's parallel
+/// id / name vecs.
+fn grant_pairs<T: ResourceId>(
   r: &PgRow,
-  (filesystems, filesystem_names): (Vec<FilesystemId>, Vec<String>),
-  (environments, environment_names): (
-    Vec<EnvironmentId>,
-    Vec<String>,
-  ),
-) -> mogh_error::Result<PolicyRecord> {
+  col: &str,
+) -> mogh_error::Result<(Vec<T>, Vec<String>)> {
+  Ok(
+    r.try_get::<sqlx::types::Json<Vec<(Uuid, String)>>, _>(col)?
+      .0
+      .into_iter()
+      .map(|(id, name)| (T::from_u128(id.as_u128()), name))
+      .unzip(),
+  )
+}
+
+/// The policy filesystem / environment id vecs live in join
+/// tables, aggregated into json grant columns by every policy
+/// select (see `query::policy::record_cols`).
+pub fn policy_record(r: &PgRow) -> mogh_error::Result<PolicyRecord> {
+  let (filesystems, filesystem_names) =
+    grant_pairs::<FilesystemId>(r, "policy_filesystems")?;
+  let (environments, environment_names) =
+    grant_pairs::<EnvironmentId>(r, "policy_environments")?;
   Ok(PolicyRecord {
     id: get_id::<PolicyId>(r, "id")?,
     name: r.try_get("name")?,

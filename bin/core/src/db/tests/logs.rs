@@ -28,6 +28,7 @@ pub(super) async fn logs_suite() {
     target_name: None,
     target_filesystem: None,
     target_environments: Vec::new(),
+    login_expires_at: None,
     read_dedupe_disabled: false,
     error: None,
   })
@@ -46,6 +47,7 @@ pub(super) async fn logs_suite() {
     target_name: Some(String::from("db-password")),
     target_filesystem: None,
     target_environments: Vec::new(),
+    login_expires_at: None,
     read_dedupe_disabled: false,
     error: None,
   })
@@ -64,6 +66,7 @@ pub(super) async fn logs_suite() {
     target_name: None,
     target_filesystem: None,
     target_environments: Vec::new(),
+    login_expires_at: None,
     read_dedupe_disabled: false,
     error: None,
   })
@@ -82,6 +85,7 @@ pub(super) async fn logs_suite() {
     target_name: None,
     target_filesystem: None,
     target_environments: Vec::new(),
+    login_expires_at: None,
     read_dedupe_disabled: false,
     error: Some(String::from("secret is in use")),
   })
@@ -428,6 +432,7 @@ pub(super) async fn logs_suite() {
         target_name: Some(String::from("notes.txt")),
         target_filesystem: Some(filesystem),
         target_environments: Vec::new(),
+        login_expires_at: None,
         read_dedupe_disabled: false,
         error: error.map(String::from),
       })
@@ -466,6 +471,7 @@ pub(super) async fn logs_suite() {
       target_name: Some(String::from("notes.txt")),
       target_filesystem: Some(filesystem),
       target_environments: Vec::new(),
+      login_expires_at: None,
       read_dedupe_disabled: true,
       error: None,
     })
@@ -489,6 +495,7 @@ pub(super) async fn logs_suite() {
       target_name: Some(String::from("notes.txt")),
       target_filesystem: Some(filesystem),
       target_environments: Vec::new(),
+      login_expires_at: None,
       read_dedupe_disabled: false,
       error: None,
     })
@@ -552,6 +559,7 @@ pub(super) async fn logs_suite() {
         target_name: Some(String::from("notes.txt")),
         target_filesystem: Some(filesystem),
         target_environments: environments,
+        login_expires_at: None,
         read_dedupe_disabled: false,
         error: None,
       })
@@ -918,6 +926,7 @@ pub(super) async fn logs_suite() {
       target_name: None,
       target_filesystem: None,
       target_environments: Vec::new(),
+      login_expires_at: None,
       read_dedupe_disabled: true,
       error: None,
     };
@@ -1143,6 +1152,7 @@ pub(super) async fn logs_suite() {
         target_name: None,
         target_filesystem: None,
         target_environments: Vec::new(),
+        login_expires_at: None,
         read_dedupe_disabled: true,
         error: None,
       })
@@ -1269,6 +1279,7 @@ pub(super) async fn logs_suite() {
         target_name: Some(String::from("notes.txt")),
         target_filesystem: Some(filesystem),
         target_environments: Vec::new(),
+        login_expires_at: None,
         read_dedupe_disabled: false,
         error: None,
       })
@@ -2382,6 +2393,7 @@ pub(super) async fn logs_retention_suite() {
       target_name: Some(String::from("retention.txt")),
       target_filesystem: None,
       target_environments: Vec::new(),
+      login_expires_at: None,
       read_dedupe_disabled: !dedupe,
       error: None,
     })

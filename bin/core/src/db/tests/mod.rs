@@ -451,6 +451,7 @@ async fn full_db_suite(pool: PgPool) {
   checkpoints_suite(&encryption_key).await;
   checkpoint_versions_suite(&encryption_key).await;
   api_tokens_suite().await;
+  list_api_tokens_suite().await;
   pagination_suite().await;
   search_suite().await;
   secret_providers_suite().await;

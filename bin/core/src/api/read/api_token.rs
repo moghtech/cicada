@@ -1,12 +1,34 @@
 use cicada_client::api::read::{
-  GetApiTokenInfo, GetApiTokenInfoResponse,
+  GetApiTokenInfo, GetApiTokenInfoResponse, ListApiTokens,
 };
 use mogh_error::{
   AddStatusCodeError as _, StatusCode, anyhow::anyhow,
 };
 use mogh_resolver::Resolve;
 
-use crate::api::read::ReadArgs;
+use crate::{
+  api::read::ReadArgs,
+  db::{
+    query,
+    sql::{Page, Sort},
+  },
+};
+
+impl Resolve<ReadArgs> for ListApiTokens {
+  async fn resolve(
+    self,
+    ReadArgs { client, .. }: &ReadArgs,
+  ) -> Result<Self::Response, Self::Error> {
+    query::api_token::list_api_tokens(
+      client.as_user()?.id.clone(),
+      self.api_key.as_deref(),
+      &self.terms,
+      Page::api(self.limit, self.page),
+      Sort::api(self.sort_by, self.sort_desc),
+    )
+    .await
+  }
+}
 
 impl Resolve<ReadArgs> for GetApiTokenInfo {
   async fn resolve(

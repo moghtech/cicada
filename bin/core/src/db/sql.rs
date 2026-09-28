@@ -109,6 +109,32 @@ pub fn conflict_on_unique_violation(
             ),
           ))
         }
+        // External login links: identities, not names. Both
+        // uniques race real flows (two sign-ins linking the same
+        // identity, a user double-linking a provider), where the
+        // catch-all's name wording would mislead.
+        Some("23505")
+          if db.constraint()
+            == Some("external_logins_provider_id_external_id_key") =>
+        {
+          Some((
+            StatusCode::CONFLICT,
+            String::from(
+              "This external identity is already linked to a user",
+            ),
+          ))
+        }
+        Some("23505")
+          if db.constraint()
+            == Some("external_logins_user_id_provider_id_key") =>
+        {
+          Some((
+            StatusCode::CONFLICT,
+            String::from(
+              "The user already has a link with this login provider",
+            ),
+          ))
+        }
         Some("23505") => Some((
           StatusCode::CONFLICT,
           format!(

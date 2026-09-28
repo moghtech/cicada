@@ -467,7 +467,7 @@ pub(super) async fn devices_suite() {
   // A request with nothing device-served attached emits nothing.
   assert!(
     crate::ws::events::change_events(&WriteRequest::RevokeApiToken(
-      RevokeApiToken {}
+      RevokeApiToken { id: None }
     ))
     .await
     .is_empty()

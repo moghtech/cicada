@@ -685,6 +685,7 @@ pub(super) async fn lookup_and_validation_suite() {
     target_name: Some(long.clone()),
     target_filesystem: None,
     target_environments: Vec::new(),
+    login_expires_at: None,
     read_dedupe_disabled: false,
     error: Some(String::from("refused")),
   })
@@ -722,6 +723,7 @@ pub(super) async fn lookup_and_validation_suite() {
           name: String::from("fu-env"),
         })
         .collect(),
+      login_expires_at: None,
       read_dedupe_disabled: false,
       error: None,
     })

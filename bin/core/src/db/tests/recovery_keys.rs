@@ -614,6 +614,7 @@ pub(super) async fn recovery_keys_suite() {
     target_filesystem: None,
     target_environments: Vec::new(),
     error: None,
+    login_expires_at: None,
     read_dedupe_disabled: false,
   })
   .await
@@ -636,6 +637,7 @@ pub(super) async fn recovery_keys_suite() {
     target_filesystem: None,
     target_environments: Vec::new(),
     error: None,
+    login_expires_at: None,
     read_dedupe_disabled: false,
   })
   .await

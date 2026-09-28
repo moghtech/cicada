@@ -8,6 +8,7 @@ use async_timing_util::{Timelength, get_timelength_in_ms};
 use cicada_client::{
   api::write::CreateUser,
   entities::{
+    Iso8601Timestamp,
     log::{LogOperation, LogTargetKind},
     typeid::ResourceId as _,
     user::{UserId, UserRecord},
@@ -40,7 +41,9 @@ use mogh_rate_limit::RateLimiter;
 
 use crate::{
   api::{audit::AuditTarget, write::expires_at_from_millis},
-  auth::audit::{record, recorded, user_target},
+  auth::audit::{
+    record, record_granted_login, recorded, user_target,
+  },
   auth::middleware::{
     Authenticated, deleted_user_unauthorized, find_verify_api_key,
     get_client_from_auth,
@@ -95,6 +98,19 @@ static JWT_PROVIDER: LazyLock<JwtProvider> = LazyLock::new(|| {
     ),
   )
 });
+
+/// The expiry the auth server stamped on a granted login
+/// ([Login::token_expires]: the issued jwt's `exp` — a workload
+/// rule's `token_ttl_secs` capped at `jwt_ttl`, everything else
+/// `jwt_ttl`) as a timestamp for the audit row, saturating outside
+/// chrono's range.
+fn login_expires_at(token_expires: u64) -> Iso8601Timestamp {
+  chrono::DateTime::from_timestamp(
+    i64::try_from(token_expires).unwrap_or(i64::MAX),
+    0,
+  )
+  .unwrap_or(chrono::DateTime::<chrono::Utc>::MAX_UTC)
+}
 
 static GENERAL_RATE_LIMITER: LazyLock<Arc<RateLimiter>> =
   LazyLock::new(|| {
@@ -500,7 +516,11 @@ impl AuthImpl for CicadaAuthImpl {
           trusted_issuer::audit_target(issuer_id, issuer_name).await
         }
       };
-      record(LogOperation::Login, Some(&login.user_id), target, None);
+      record_granted_login(
+        &login.user_id,
+        target,
+        login_expires_at(login.token_expires),
+      );
       Ok(())
     })
   }

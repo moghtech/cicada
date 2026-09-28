@@ -6,7 +6,7 @@
 
 use cicada_client::{
   api::write::{
-    CreateFilesystemProvider, CreateSecretMapping,
+    CreateFilesystemProvider, CreateKeyProvider, CreateSecretMapping,
     CreateSecretProvider, UpdateFilesystemProvider,
     UpdateSecretMapping, UpdateSecretProvider,
   },
@@ -967,4 +967,187 @@ async fn cicada_checks() {
   assert!(released.provider.is_none());
   assert!(released.source_environments.is_empty());
   purge_fs(&fs.id).await;
+
+  // Fields a key provider kind does not use are refused at create,
+  // never silently dropped (matching the secret provider api).
+  let admin = write_args(super_admin_client("sc-kp-strict").await);
+  let kp_query = |kind: KeyProviderKind| CreateKeyProvider {
+    name: String::from("sc-kp-strict"),
+    kind,
+    endpoint: String::from("https://sc-kms.example.com"),
+    auth_endpoint: None,
+    kms_id: None,
+    credential_id: None,
+    credential: None,
+    certificate: None,
+    certificate_key: None,
+    encryption_key: None,
+    token_path: Some(String::from("/run/secrets/sc-kms")),
+    certificate_path: None,
+    certificate_key_path: None,
+  };
+  for (request, field) in [
+    (
+      CreateKeyProvider {
+        auth_endpoint: Some(String::from(
+          "https://keystone.example.com",
+        )),
+        ..kp_query(KeyProviderKind::Vault)
+      },
+      "auth_endpoint",
+    ),
+    (
+      CreateKeyProvider {
+        kms_id: Some(String::from("sc-domain")),
+        ..kp_query(KeyProviderKind::Cicada)
+      },
+      "kms_id",
+    ),
+    (
+      CreateKeyProvider {
+        credential_id: Some(String::from("sc-credential")),
+        kms_id: Some(String::from("sc-domain")),
+        ..kp_query(KeyProviderKind::OvhKms)
+      },
+      "credential_id",
+    ),
+  ] {
+    let refused = request.resolve(&admin).await.expect_err(field);
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{field}");
+    assert!(
+      format!("{:#}", refused.error).contains(field),
+      "{field}: {:#}",
+      refused.error
+    );
+  }
+  // And the matching CHECK keeps hand writes honest.
+  refused_check(
+    "INSERT INTO key_providers (id, name, kind, endpoint, kms_id, \
+    token_path, created_at, updated_at) VALUES ($1, \
+    'sc-kp-cicada-extras', 'Cicada', 'https://sc.example.com', \
+    'junk', '/run/secrets/sc-kp', now(), now())",
+    new_id(),
+    "key_providers_cicada_extras",
+  )
+  .await;
+
+  // The remaining named CHECKs, tripped raw: a hand write (or a
+  // race slipping past a handler) maps to a 400 naming the
+  // constraint, never a 500.
+  // Exactly the External kind carries a key provider.
+  refused_check(
+    "INSERT INTO encryption_keys (id, name, kind, verification, \
+    verification_encrypted, verification_nonce, created_at, \
+    updated_at) VALUES ($1, 'sc-ek-extkind', 'External', 'v', 'v', \
+    'v', now(), now())",
+    new_id(),
+    "encryption_keys_provider_by_kind",
+  )
+  .await;
+  // A TOTP envelope is all five columns or none.
+  refused_check(
+    "INSERT INTO users (id, username, totp_key, created_at, \
+    updated_at) VALUES ($1, 'sc-totp-envelope', 'k', now(), now())",
+    new_id(),
+    "users_totp_envelope",
+  )
+  .await;
+  // A login provider credential envelope is all or none.
+  refused_check(
+    "INSERT INTO login_providers (id, provider_id, name, slug, \
+    config, credential_key, created_at, updated_at) VALUES ($1, \
+    'sc-lp-envelope', 'sc-lp-envelope', 'sc-lp-envelope', \
+    '{\"kind\": \"Oidc\"}', 'k', now(), now())",
+    new_id(),
+    "login_providers_credential_envelope",
+  )
+  .await;
+  // A source is a provider and a repository together.
+  refused_check(
+    "INSERT INTO filesystems (id, name, repo, created_at, \
+    updated_at) VALUES ($1, 'sc-fs-pair', 'org/repo', now(), now())",
+    new_id(),
+    "filesystems_source_pair",
+  )
+  .await;
+  // A credential expiry is a Login row's alone.
+  refused_check(
+    "INSERT INTO logs (id, operation, method, actor_type, \
+    actor_id, actor_name, ip, login_expires_at, created_at, \
+    updated_at) VALUES ($1, 'Read', 'ScLoginExpires', 'System', \
+    $1, 'Core', '0.0.0.0', now(), now(), now())",
+    new_id(),
+    "logs_login_expires",
+  )
+  .await;
+
+  // The load-chain loop guard walks a Cicada provider like any
+  // other kind: a bootstrap-key edge closing a loop through one is
+  // refused by the trigger, mapped to a 400.
+  let boot = new_id();
+  sqlx::query(
+    "INSERT INTO encryption_keys (id, name, kind, verification, \
+    verification_encrypted, verification_nonce, path, created_at, \
+    updated_at) VALUES ($1, 'sc-cic-chain-boot', 'Disk', 'v', 'v', \
+    'v', '/run/keys/sc-chain', now(), now())",
+  )
+  .bind(boot)
+  .execute(crate::db::pool())
+  .await
+  .unwrap();
+  let provider = new_id();
+  sqlx::query(
+    "INSERT INTO key_providers (id, name, kind, endpoint, \
+    token_path, created_at, updated_at) VALUES ($1, \
+    'sc-cic-chain-prov', 'Cicada', 'https://sc.example.com', \
+    '/run/secrets/sc-chain', now(), now())",
+  )
+  .bind(provider)
+  .execute(crate::db::pool())
+  .await
+  .unwrap();
+  let external = new_id();
+  sqlx::query(
+    "INSERT INTO encryption_keys (id, name, kind, verification, \
+    verification_encrypted, verification_nonce, provider, key_id, \
+    created_at, updated_at) VALUES ($1, 'sc-cic-chain-ext', \
+    'External', 'v', 'v', 'v', $2, 'remote-kms-key', now(), now())",
+  )
+  .bind(external)
+  .bind(provider)
+  .execute(crate::db::pool())
+  .await
+  .unwrap();
+  let e = sqlx::query(
+    "UPDATE key_providers SET encryption_key = $2, \
+    credential_key = 'k', credential_key_nonce = 'n', \
+    credential_data = 'd', credential_data_nonce = 'dn', \
+    token_path = NULL WHERE id = $1",
+  )
+  .bind(provider)
+  .bind(external)
+  .execute(crate::db::pool())
+  .await
+  .expect_err("a loop through a Cicada provider is refused");
+  let db = e.as_database_error().expect("a database error");
+  assert_eq!(db.constraint(), Some("encryption_key_chain_acyclic"));
+  let (status, message) = mapped(e);
+  assert_eq!(status, StatusCode::BAD_REQUEST, "{message}");
+  assert!(message.contains("load through itself"), "{message}");
+  // Cleanup, in reverse past the RESTRICT foreign keys.
+  sqlx::query("DELETE FROM encryption_keys WHERE id = $1")
+    .bind(external)
+    .execute(crate::db::pool())
+    .await
+    .unwrap();
+  sqlx::query("DELETE FROM key_providers WHERE id = $1")
+    .bind(provider)
+    .execute(crate::db::pool())
+    .await
+    .unwrap();
+  sqlx::query("DELETE FROM encryption_keys WHERE id = $1")
+    .bind(boot)
+    .execute(crate::db::pool())
+    .await
+    .unwrap();
 }

@@ -14,6 +14,7 @@ use crate::{
     TokenSession, mint_api_token_for_key, renew_api_token,
     revoke_api_token,
   },
+  db::query,
 };
 
 impl Resolve<WriteArgs> for CreateApiToken {
@@ -108,13 +109,32 @@ impl Resolve<WriteArgs> for RevokeApiToken {
     skip_all,
     fields(
       operator = %client,
+      id = self.id.as_ref().map(|id| id.0.clone()),
     )
   )]
   async fn resolve(
     self,
     WriteArgs { client, token, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    revoke_api_token(session(token)?).await?;
+    match &self.id {
+      // Revoke by id: the token must have been minted from one of
+      // the calling user's api keys (any credential may call this
+      // form; the listing to find ids is user scoped the same way).
+      Some(id) => {
+        let user = client.as_user()?;
+        let revoked =
+          query::api_token::delete_user_api_token(id, &user.id)
+            .await?;
+        if !revoked {
+          return Err(
+            anyhow!("No api token found with given ID")
+              .status_code(StatusCode::NOT_FOUND),
+          );
+        }
+      }
+      // No id: revoke the token the request presented.
+      None => revoke_api_token(session(token)?).await?,
+    }
     Ok(NoData {})
   }
 }

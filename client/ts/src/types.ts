@@ -148,6 +148,8 @@ export type AddDevicePublicKeyResponse = DeviceRecord;
 
 export type ApiKeyId = string;
 
+export type ApiTokenId = string;
+
 export type UserId = string;
 
 /** Call the Cicada API using API keys. */
@@ -2066,6 +2068,39 @@ export type JsonValue = any;
 /** Response for [ListApiKeys]. */
 export type ListApiKeysResponse = ApiKeyRecord[];
 
+/**
+ * A short lived `T_.._T` api token minted from an api key
+ * ([crate::api::write::CreateApiToken]). The token string itself
+ * is returned exactly once at mint time and never stored: the
+ * record carries the metadata alone.
+ */
+export interface ApiTokenRecord {
+	id: ApiTokenId;
+	/**
+	 * The api key the token was minted from. The token acts as the
+	 * key's user, with the key holder's permissions.
+	 */
+	api_key: ApiKeyId;
+	/** The parent api key's name. */
+	api_key_name: string;
+	/** The optional label given at mint time. */
+	name: string;
+	/**
+	 * When the token expires ([crate::api::write::RenewApiToken]
+	 * extends it).
+	 */
+	expires_at: Iso8601Timestamp;
+	/** Renewals cannot push `expires_at` past this. */
+	max_expires_at: Iso8601Timestamp;
+	/** Created at (mint time) as ISO8601 timestamp. */
+	created_at: Iso8601Timestamp;
+	/** Updated at as ISO8601 timestamp (renewals bump it). */
+	updated_at: Iso8601Timestamp;
+}
+
+/** Response for [ListApiTokens]. */
+export type ListApiTokensResponse = ApiTokenRecord[];
+
 /** One row of the unified archive listing, tagged by kind. */
 export type ArchiveItem = 
 	| { type: "Filesystem", item: ArchivedFilesystemListItem }
@@ -2380,6 +2415,7 @@ export enum LogTargetKind {
 	OnboardingKey = "OnboardingKey",
 	RecoveryKey = "RecoveryKey",
 	ApiKey = "ApiKey",
+	ApiToken = "ApiToken",
 	SigningKey = "SigningKey",
 }
 
@@ -2506,6 +2542,14 @@ export interface LogRecord {
 	 * successful requests.
 	 */
 	error?: string;
+	/**
+	 * When the credential this Login row issued expires: the
+	 * session jwt's ttl, or a workload exchange's rule ttl capped
+	 * at it. Stamped at grant time, so a later rule edit does not
+	 * move it. Null on every other operation (and on Login rows
+	 * recorded before the column existed).
+	 */
+	login_expires_at?: Iso8601Timestamp;
 	/**
 	 * The number of identical requests this record covers.
 	 * Successful reads of the same resource by the same client
@@ -5033,6 +5077,62 @@ export interface ListApiKeys {
 }
 
 /**
+ * The sortable [crate::api::read::ListApiTokens] columns. The
+ * serialized variant names double as the UI table's column ids.
+ */
+export enum ApiTokenSortBy {
+	/** Sort by name (case insensitive), A to Z. */
+	Name = "Name",
+	/** Sort by the parent api key's name (case insensitive), A to Z. */
+	ApiKey = "ApiKey",
+	/** Sort by expiry, soonest first. */
+	ExpiresAt = "ExpiresAt",
+	/** Sort by mint time, newest first. Default. */
+	CreatedAt = "CreatedAt",
+	/** Sort by last update (renewal) time, most recent first. */
+	UpdatedAt = "UpdatedAt",
+}
+
+/**
+ * List the live api tokens minted from the calling user's api
+ * keys. Expired tokens no longer authenticate and are purged
+ * lazily, so they are never listed; a revoked token is deleted
+ * outright. The token strings themselves are returned exactly
+ * once at mint time and cannot be listed.
+ * Response: [ListApiTokensResponse].
+ */
+export interface ListApiTokens {
+	/**
+	 * Only list tokens minted from this api key (by id, one of the
+	 * calling user's). Unset: tokens of all the user's keys.
+	 */
+	api_key?: string;
+	/**
+	 * Only list entries whose name contains every term as a
+	 * case insensitive substring. Empty: no name filter.
+	 */
+	terms?: string[];
+	/**
+	 * Paginate, with `limit` items per page. Default: `30`.
+	 * An explicit `0` disables pagination, returning all items.
+	 */
+	limit?: number;
+	/** The zero-indexed page to fetch. Default: `0` (the first page). */
+	page?: number;
+	/**
+	 * Sort the results by this column, so ordering stays accurate
+	 * across pages. Default: [ApiTokenSortBy::CreatedAt].
+	 */
+	sort_by?: ApiTokenSortBy;
+	/**
+	 * Sort descending (`true`) or ascending (`false`).
+	 * Default: the sort column's natural direction
+	 * (see [ApiTokenSortBy]).
+	 */
+	sort_desc?: boolean;
+}
+
+/**
  * List the whole archive in one request: every archived resource
  * the client may see, across kinds, most recently archived first.
  * Response: [ListArchiveResponse].
@@ -6360,11 +6460,20 @@ export interface RetireOtherDevicePublicKeysResponse {
 }
 
 /**
- * Revoke the api token the request authenticated with
- * (`X-API-TOKEN`): it stops authenticating immediately.
+ * Revoke an api token: it stops authenticating immediately.
+ * Without `id`, revokes the token the request authenticated with
+ * (`X-API-TOKEN`). With `id`, revokes that token, which must have
+ * been minted from one of the calling user's api keys — any
+ * credential may call this form (find ids with
+ * [ListApiTokens](crate::api::read::ListApiTokens)).
  * Response: [RevokeApiTokenResponse].
  */
 export interface RevokeApiToken {
+	/**
+	 * The token to revoke, by id. Unset: the token the request
+	 * authenticated with.
+	 */
+	id?: ApiTokenId;
 }
 
 /**
@@ -8039,6 +8148,7 @@ export type ReadRequest =
 	| { type: "UnwrapKey", params: UnwrapKey }
 	| { type: "ListApiKeys", params: ListApiKeys }
 	| { type: "ListSigningKeys", params: ListSigningKeys }
+	| { type: "ListApiTokens", params: ListApiTokens }
 	| { type: "GetApiTokenInfo", params: GetApiTokenInfo }
 	| { type: "ListLogs", params: ListLogs }
 	| { type: "GetActivity", params: GetActivity };

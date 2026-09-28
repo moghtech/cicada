@@ -57,6 +57,13 @@ pub struct LogRecord {
   /// The error message when the request failed. Null for
   /// successful requests.
   pub error: Option<String>,
+  /// When the credential this Login row issued expires: the
+  /// session jwt's ttl, or a workload exchange's rule ttl capped
+  /// at it. Stamped at grant time, so a later rule edit does not
+  /// move it. Null on every other operation (and on Login rows
+  /// recorded before the column existed).
+  #[cfg_attr(feature = "utoipa", schema(value_type = Option<String>))]
+  pub login_expires_at: Option<Iso8601Timestamp>,
   /// The number of identical requests this record covers.
   /// Successful reads of the same resource by the same client
   /// from the same ip within the dedupe window increment the count
@@ -235,6 +242,7 @@ pub enum LogTargetKind {
   OnboardingKey,
   RecoveryKey,
   ApiKey,
+  ApiToken,
   SigningKey,
 }
 
@@ -242,7 +250,8 @@ impl LogTargetKind {
   /// The [ResourceId::PREFIX] for ids of this kind.
   pub fn id_prefix(self) -> Option<&'static str> {
     use crate::entities::{
-      api_key::ApiKeyId, checkpoint::CheckpointId, device::DeviceId,
+      api_key::ApiKeyId, api_token::ApiTokenId,
+      checkpoint::CheckpointId, device::DeviceId,
       encryption_key::EncryptionKeyId, environment::EnvironmentId,
       filesystem::FilesystemId,
       filesystem_provider::FilesystemProviderId,
@@ -274,6 +283,7 @@ impl LogTargetKind {
       LogTargetKind::OnboardingKey => Some(OnboardingKeyId::PREFIX),
       LogTargetKind::RecoveryKey => Some(RecoveryKeyId::PREFIX),
       LogTargetKind::ApiKey => Some(ApiKeyId::PREFIX),
+      LogTargetKind::ApiToken => Some(ApiTokenId::PREFIX),
       LogTargetKind::SigningKey => Some(SigningKeyId::PREFIX),
     }
   }

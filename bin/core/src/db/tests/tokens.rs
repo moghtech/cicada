@@ -415,14 +415,17 @@ pub(super) async fn token_auth_suite() {
     .await
     .unwrap();
     assert_eq!(renewed.expires, session.max_expires);
-    RevokeApiToken {}.resolve(&token_write_args).await.unwrap();
+    RevokeApiToken { id: None }
+      .resolve(&token_write_args)
+      .await
+      .unwrap();
     assert_eq!(
       resolve_failure(&created.token).await.status,
       StatusCode::UNAUTHORIZED,
       "revoked token must not resolve",
     );
     // The self-ops without a token session are refused.
-    let err = RevokeApiToken {}
+    let err = RevokeApiToken { id: None }
       .resolve(&key_args)
       .await
       .expect_err("revoke without a token session must fail");
@@ -434,4 +437,216 @@ pub(super) async fn token_auth_suite() {
     .await
     .unwrap();
   query::user::delete_user(user.id).await.unwrap();
+}
+
+/// ListApiTokens (scoped to the caller's keys through the join,
+/// live rows only, the key filter, terms, sorting) and
+/// RevokeApiToken by id (reaches exactly the caller's own tokens,
+/// 404 for anyone else's).
+pub(super) async fn list_api_tokens_suite() {
+  use cicada_client::{
+    api::{read::ListApiTokens, write::RevokeApiToken},
+    entities::api_token::{ApiTokenId, ApiTokenSortBy},
+  };
+  use mogh_error::StatusCode;
+  use mogh_resolver::Resolve as _;
+
+  let create_user = |username: &str| CreateUser {
+    username: String::from(username),
+    password: None,
+    avatar: None,
+    enabled: true,
+    groups: None,
+    admin: Some(false),
+    super_admin: None,
+    cidr_whitelist: None,
+  };
+  let user = query::user::create_user(create_user("token-list-user"))
+    .await
+    .unwrap();
+  let other =
+    query::user::create_user(create_user("token-list-other"))
+      .await
+      .unwrap();
+  let create_key = |user: &UserId, name: &str, key: &str| {
+    query::api_key::CreateApiKeyQuery {
+      user: user.clone(),
+      name: String::from(name),
+      key: String::from(key),
+      secret: String::from("bcrypt-hash"),
+      enabled: true,
+      expires_at: None,
+      cidr_whitelist: Vec::new(),
+    }
+  };
+  let key_a = query::api_key::create_api_key(create_key(
+    &user.id,
+    "list-key-a",
+    "K_list_a_K",
+  ))
+  .await
+  .unwrap();
+  let key_b = query::api_key::create_api_key(create_key(
+    &user.id,
+    "list-key-b",
+    "K_list_b_K",
+  ))
+  .await
+  .unwrap();
+  let foreign = query::api_key::create_api_key(create_key(
+    &other.id,
+    "list-key-f",
+    "K_list_f_K",
+  ))
+  .await
+  .unwrap();
+
+  let now = chrono::Utc::now();
+  let expires = now + chrono::Duration::hours(1);
+  let mint =
+    |api_key: &cicada_client::entities::api_key::ApiKeyId,
+     name: &str,
+     hash: &str,
+     expires_at| {
+      query::api_token::CreateApiTokenQuery {
+        api_key: api_key.clone(),
+        name: String::from(name),
+        token_hash: String::from(hash),
+        expires_at,
+        max_expires_at: now + chrono::Duration::hours(24),
+      }
+    };
+  query::api_token::create_api_token(mint(
+    &key_a.id, "alpha", "lt-1", expires,
+  ))
+  .await
+  .unwrap();
+  query::api_token::create_api_token(mint(
+    &key_a.id, "beta", "lt-2", expires,
+  ))
+  .await
+  .unwrap();
+  let gamma = query::api_token::create_api_token(mint(
+    &key_b.id, "gamma", "lt-3", expires,
+  ))
+  .await
+  .unwrap();
+  // Expired rows no longer authenticate (and are purged on the
+  // next mint): never listed.
+  query::api_token::create_api_token(mint(
+    &key_a.id,
+    "stale",
+    "lt-4",
+    now - chrono::Duration::hours(1),
+  ))
+  .await
+  .unwrap();
+  let foreign_token = query::api_token::create_api_token(mint(
+    &foreign.id,
+    "foreign",
+    "lt-5",
+    expires,
+  ))
+  .await
+  .unwrap();
+
+  let client = crate::auth::middleware::Client::User(
+    query::user::get_user_entity(user.id.0.clone())
+      .await
+      .unwrap(),
+  );
+  let args = read_args(client.clone());
+
+  // The default listing: the caller's live tokens, newest first —
+  // never another user's, never an expired row.
+  let names = |tokens: &[cicada_client::entities::api_token::ApiTokenRecord]| {
+    tokens.iter().map(|t| t.name.clone()).collect::<Vec<_>>()
+  };
+  let listed = ListApiTokens::default().resolve(&args).await.unwrap();
+  assert_eq!(names(&listed), ["gamma", "beta", "alpha"]);
+  assert!(
+    listed
+      .iter()
+      .all(|t| t.api_key_name.starts_with("list-key-")),
+    "records carry the parent key's name",
+  );
+  let by_name = ListApiTokens {
+    sort_by: ApiTokenSortBy::Name,
+    ..Default::default()
+  }
+  .resolve(&args)
+  .await
+  .unwrap();
+  assert_eq!(names(&by_name), ["alpha", "beta", "gamma"]);
+  // The key filter narrows to one key's mints; another user's key
+  // id matches nothing (the scope is the caller's keys).
+  let of_b = ListApiTokens {
+    api_key: Some(key_b.id.0.clone()),
+    ..Default::default()
+  }
+  .resolve(&args)
+  .await
+  .unwrap();
+  assert_eq!(names(&of_b), ["gamma"]);
+  assert_eq!(of_b[0].api_key.0, key_b.id.0);
+  assert_eq!(of_b[0].api_key_name, "list-key-b");
+  assert!(
+    ListApiTokens {
+      api_key: Some(foreign.id.0.clone()),
+      ..Default::default()
+    }
+    .resolve(&args)
+    .await
+    .unwrap()
+    .is_empty()
+  );
+  let terms = ListApiTokens {
+    terms: vec![String::from("alph")],
+    ..Default::default()
+  }
+  .resolve(&args)
+  .await
+  .unwrap();
+  assert_eq!(names(&terms), ["alpha"]);
+
+  // Revoke by id: the caller's own token is gone at once; a second
+  // attempt, or another user's token, is 404 (the id space is
+  // scoped to the caller's keys, so foreign ids can't be probed).
+  let gamma_id = ApiTokenId::from_u128(gamma.as_u128());
+  RevokeApiToken {
+    id: Some(gamma_id.clone()),
+  }
+  .resolve(&write_args(client.clone()))
+  .await
+  .unwrap();
+  assert!(
+    query::api_token::find_api_token("lt-3")
+      .await
+      .unwrap()
+      .is_none(),
+    "a token revoked by id stops resolving",
+  );
+  let err = RevokeApiToken { id: Some(gamma_id) }
+    .resolve(&write_args(client.clone()))
+    .await
+    .expect_err("a revoked token no longer exists");
+  assert_eq!(err.status, StatusCode::NOT_FOUND);
+  let err = RevokeApiToken {
+    id: Some(ApiTokenId::from_u128(foreign_token.as_u128())),
+  }
+  .resolve(&write_args(client))
+  .await
+  .expect_err("another user's token is out of reach");
+  assert_eq!(err.status, StatusCode::NOT_FOUND);
+  assert!(
+    query::api_token::find_api_token("lt-5")
+      .await
+      .unwrap()
+      .is_some(),
+    "the foreign token survives the probe",
+  );
+
+  // Cleanup: the users cascade their keys and tokens away.
+  query::user::delete_user(user.id).await.unwrap();
+  query::user::delete_user(other.id).await.unwrap();
 }

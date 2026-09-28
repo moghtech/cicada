@@ -6,6 +6,8 @@ use strum::{AsRefStr, Display, EnumString};
 use typeshare::typeshare;
 
 pub mod api_key;
+/// Short lived api tokens minted from api keys.
+pub mod api_token;
 /// Restorable history of changes to files
 pub mod checkpoint;
 /// Configuration for Cicada

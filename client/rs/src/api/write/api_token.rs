@@ -4,7 +4,7 @@ use typeshare::typeshare;
 
 use crate::{
   api::write::CicadaWriteRequest,
-  entities::{I64, Iso8601Timestamp, NoData},
+  entities::{I64, Iso8601Timestamp, NoData, api_token::ApiTokenId},
 };
 
 //
@@ -117,18 +117,23 @@ pub struct RenewApiTokenResponse {
 #[utoipa::path(
   post,
   path = "/write/RevokeApiToken",
-  description = "Revoke the api token the request authenticated with",
+  description = "Revoke an api token: the one presented, or one of the calling user's by id",
   request_body(content = RevokeApiToken),
   responses(
     (status = 200, description = "Revoked", body = RevokeApiTokenResponse),
-    (status = 400, description = "The request did not authenticate with a token", body = mogh_error::Serror),
+    (status = 400, description = "No id was given and the request did not authenticate with a token", body = mogh_error::Serror),
+    (status = 404, description = "No token with the id belongs to one of the calling user's api keys", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn revoke_api_token() {}
 
-/// Revoke the api token the request authenticated with
-/// (`X-API-TOKEN`): it stops authenticating immediately.
+/// Revoke an api token: it stops authenticating immediately.
+/// Without `id`, revokes the token the request authenticated with
+/// (`X-API-TOKEN`). With `id`, revokes that token, which must have
+/// been minted from one of the calling user's api keys — any
+/// credential may call this form (find ids with
+/// [ListApiTokens](crate::api::read::ListApiTokens)).
 /// Response: [RevokeApiTokenResponse].
 #[typeshare]
 #[derive(Debug, Clone, Default, Serialize, Deserialize, Resolve)]
@@ -136,7 +141,12 @@ pub fn revoke_api_token() {}
 #[empty_traits(CicadaWriteRequest)]
 #[response(RevokeApiTokenResponse)]
 #[error(mogh_error::Error)]
-pub struct RevokeApiToken {}
+pub struct RevokeApiToken {
+  /// The token to revoke, by id. Unset: the token the request
+  /// authenticated with.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub id: Option<ApiTokenId>,
+}
 
 /// Response for [RevokeApiToken].
 #[typeshare]

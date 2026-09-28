@@ -83,6 +83,7 @@ use crate::api::read;
     read::list_api_keys,
     read::list_signing_keys,
     // API TOKEN
+    read::list_api_tokens,
     read::get_api_token_info,
     // USER
     read::list_users,

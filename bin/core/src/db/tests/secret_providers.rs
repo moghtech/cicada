@@ -696,6 +696,31 @@ pub(super) async fn secret_providers_suite() {
     "the refused update leaves the endpoint alone"
   );
 
+  // auth_endpoint is Barbican's Keystone endpoint: any other kind
+  // is refused it at create, never silently drops it.
+  let refused = CreateSecretProvider {
+    name: String::from("vault-auth-endpoint"),
+    kind: SecretProviderKind::Vault,
+    endpoint: String::from("https://vault.example.com:8200"),
+    auth_endpoint: Some(String::from(
+      "https://keystone.example.com:5000",
+    )),
+    credential_id: None,
+    credential: None,
+    encryption_key: None,
+    token_path: Some(String::from("/run/secrets/vault-token")),
+    cache_ttl_secs: None,
+  }
+  .resolve(&args)
+  .await
+  .expect_err("'auth_endpoint' only applies to Barbican");
+  assert_eq!(refused.status, axum::http::StatusCode::BAD_REQUEST);
+  assert!(
+    format!("{:#}", refused.error).contains("auth_endpoint"),
+    "{:#}",
+    refused.error
+  );
+
   // Cicada providers (another Cicada Core): the auth mode follows
   // `credential_id` (set: the remote api key, the credential its
   // secret; unset: the credential is a signing key's private key),

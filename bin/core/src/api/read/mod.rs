@@ -187,6 +187,7 @@ pub(crate) enum ReadRequest {
   ListSigningKeys(ListSigningKeys),
 
   // ==== API TOKEN ====
+  ListApiTokens(ListApiTokens),
   GetApiTokenInfo(GetApiTokenInfo),
 
   // ==== LOG ====
@@ -267,6 +268,7 @@ impl ReadRequest {
       | GetEncryptionKeyUsage(_)
       | ListApiKeys(_)
       | ListSigningKeys(_)
+      | ListApiTokens(_)
       | GetApiTokenInfo(_)
       | GetEnvironmentsFingerprint(_)
       | ListLogs(_)

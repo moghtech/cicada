@@ -50,13 +50,18 @@ fn validate_kind_config(
   auth_endpoint: Option<&str>,
   credential_id: Option<&str>,
 ) -> mogh_error::Result<()> {
+  // auth_endpoint is Barbican's Keystone endpoint. Other kinds are
+  // refused it, never silently store it: a client must not mistake
+  // an ignored field for an honored one.
+  if auth_endpoint.is_some()
+    && !matches!(kind, SecretProviderKind::Barbican)
+  {
+    return Err(
+      anyhow!("'auth_endpoint' only applies to Barbican providers")
+        .status_code(StatusCode::BAD_REQUEST),
+    );
+  }
   if matches!(kind, SecretProviderKind::Cicada) {
-    if auth_endpoint.is_some() {
-      return Err(
-        anyhow!("'auth_endpoint' only applies to Barbican providers")
-          .status_code(StatusCode::BAD_REQUEST),
-      );
-    }
     // http stays allowed, as for Vault (in-cluster setups).
     cicada::ensure_cicada_endpoint(endpoint)?;
     if let Some(credential_id) = credential_id {
@@ -200,15 +205,10 @@ impl Resolve<WriteArgs> for CreateSecretProvider {
         .status_code(StatusCode::BAD_REQUEST),
       );
     }
-    let mut auth_endpoint = trimmed(self.auth_endpoint);
+    let auth_endpoint = trimmed(self.auth_endpoint);
     let credential_id = trimmed(self.credential_id);
     if let Some(auth_endpoint) = &auth_endpoint {
       ensure_endpoint_no_userinfo(auth_endpoint)?;
-    }
-
-    if matches!(self.kind, SecretProviderKind::Vault) {
-      // credential_id doubles as the optional AppRole role id.
-      auth_endpoint = None;
     }
     validate_kind_config(
       self.kind,

@@ -859,11 +859,16 @@ impl WriteRequest {
       }
 
       // ==== API TOKEN ====
-      // Token requests address no persisted named resource: the
-      // record carries the actor and method alone.
-      CreateApiToken(_) | RenewApiToken(_) | RevokeApiToken(_) => {
+      // Mint / renew / self-revoke address no persisted named
+      // resource: the record carries the actor and method alone.
+      CreateApiToken(_) | RenewApiToken(_) => {
         return Vec::new();
       }
+      // A revoke by id addresses that token row.
+      RevokeApiToken(r) => match &r.id {
+        Some(id) => AuditTarget::id(ApiToken, id),
+        None => return Vec::new(),
+      },
     };
     target.into_iter().collect()
   }

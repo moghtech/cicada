@@ -150,14 +150,28 @@ CREATE TABLE key_providers (
   -- Barbican: the Keystone application credential id (UUID).
   -- Vault: the AppRole role id (optional; the credential then
   -- holds the secret id).
+  -- Cicada: the remote api key (K_.._K; the credential then holds
+  -- its secret S_.._S). NULL = the credential is the private key of
+  -- a signing key of the remote user.
   credential_id   TEXT,
   -- Credential files on the Core host: the bearer token / AppRole
-  -- secret id / application credential secret, and for OvhKms
-  -- the mTLS access certificate PEM (with its private key
-  -- appended, or in its own file).
+  -- secret id / application credential secret / Cicada api secret
+  -- or signing key, and for OvhKms the mTLS access certificate PEM
+  -- (with its private key appended, or in its own file).
   token_path            TEXT,
   certificate_path      TEXT,
   certificate_key_path  TEXT,
+  -- A remote Core uses none of the other kinds' connection extras
+  -- (the write api refuses them; this keeps hand writes honest,
+  -- like the sibling secret / filesystem provider checks).
+  CONSTRAINT key_providers_cicada_extras CHECK (
+    kind <> 'Cicada' OR (
+      auth_endpoint IS NULL
+      AND kms_id IS NULL
+      AND certificate_path IS NULL
+      AND certificate_key_path IS NULL
+    )
+  ),
   -- The bootstrap key the inline credential is encrypted under,
   -- plus the credential envelope. The plaintext is a JSON
   -- object holding the parts the kind uses: {"token": ...} and/or
@@ -904,10 +918,11 @@ CREATE TABLE nodes (
   data_data_nonce  TEXT,
   -- The source version marker of a synced node's data, written by
   -- the filesystem provider reconciler: diffs compare markers
-  -- instead of decrypting file contents. Equal markers mean equal
-  -- content: git blob ids and rendered Cicada markers are content
-  -- addressed, other Cicada markers name one remote node version.
-  -- NULL on hand-managed nodes.
+  -- instead of decrypting file contents. Git blob ids and rendered
+  -- Cicada markers are content addressed (equal marker, equal
+  -- content); other Cicada markers name one remote node version
+  -- (node id + update stamp: a marker match means no remote write
+  -- moved the stamp in between). NULL on hand-managed nodes.
   synced_oid      TEXT,
   -- The plaintext byte length of the data envelope: 0 for folders
   -- (and dataless files). Maintained by every data write, so
@@ -1446,6 +1461,15 @@ CREATE TABLE logs (
   target_environment_names  TEXT[],
   -- The error message when the request failed.
   error        TEXT,
+  -- When the credential a Login row issued expires: the session
+  -- jwt's ttl, or a workload exchange's rule ttl capped at it.
+  -- Stamped at grant time, so a later rule or config edit never
+  -- moves it (and rule / issuer disable cuts access off earlier
+  -- anyway). Only Login rows carry it.
+  login_expires_at  TIMESTAMPTZ,
+  CONSTRAINT logs_login_expires CHECK (
+    login_expires_at IS NULL OR operation = 'Login'
+  ),
   -- Windowed read dedupe: repeated successful reads of the same
   -- resource by the same client collapse into one row whose count
   -- increments (updated_at tracks the latest read) instead of one
@@ -1481,6 +1505,11 @@ CREATE INDEX logs_target ON logs(target_id, created_at DESC)
 -- recorded, and listed, by name.
 CREATE INDEX logs_target_name ON logs(target_name, created_at DESC)
   WHERE target_name IS NOT NULL;
+-- Serves a target_kinds-only filter (`target_type = ANY($kinds)`
+-- with no narrower target / actor filter): a rare kind on a large
+-- trail would otherwise walk logs_created_at past everything else.
+CREATE INDEX logs_target_type ON logs(target_type, created_at DESC)
+  WHERE target_type IS NOT NULL;
 CREATE INDEX logs_target_filesystem
   ON logs(target_filesystem, created_at DESC)
   WHERE target_filesystem IS NOT NULL;

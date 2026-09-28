@@ -100,6 +100,7 @@ export type ReadResponses = {
   ListSigningKeys: Types.ListSigningKeysResponse;
 
   // ==== API TOKEN ====
+  ListApiTokens: Types.ListApiTokensResponse;
   GetApiTokenInfo: Types.GetApiTokenInfoResponse;
 
   // ==== LOG ====

@@ -79,6 +79,7 @@ const TARGET_ICONS: Record<Types.LogTargetKind, typeof ICONS.User> = {
   OnboardingKey: ICONS.OnboardingKey,
   RecoveryKey: ICONS.RecoveryKey,
   ApiKey: ICONS.Access,
+  ApiToken: ICONS.Access,
   SigningKey: ICONS.SigningKey,
 };
 
@@ -136,10 +137,11 @@ function targetLink(target: Types.LogTarget): string | undefined {
       return id ? `/login-providers/${id}` : "/access?tab=login";
     case Types.LogTargetKind.TrustedIssuer:
       return id ? `/trusted-issuers/${id}` : "/access?tab=login";
-    // Api and signing keys only appear on their owner's profile,
-    // and recovery keys have no page of their own (the target is
-    // named after their device).
+    // Api keys, their tokens and signing keys only appear on their
+    // owner's profile, and recovery keys have no page of their own
+    // (the target is named after their device).
     case Types.LogTargetKind.ApiKey:
+    case Types.LogTargetKind.ApiToken:
     case Types.LogTargetKind.SigningKey:
     case Types.LogTargetKind.RecoveryKey:
       return undefined;
@@ -558,6 +560,49 @@ export function LogsTable({
                   },
                 },
               ]),
+          // When the credential a login issued expires: on the
+          // Logins view always, and on a resource page's pinned
+          // section once login rows are in view (an issuer's
+          // exchanges, a provider's sign-ins). The full logs page
+          // and the dashboard tile stay uncluttered. Rows in the
+          // past are dimmed; disabling the user, rule or issuer
+          // cuts a credential off earlier than its stamp.
+          ...(lockedOperation === Types.LogOperation.Login ||
+          (targetLocked && (data ?? []).some((log) => log.login_expires_at))
+            ? [
+                {
+                  id: "expires",
+                  header: "Expires",
+                  accessorFn: (log: Types.LogRecord) =>
+                    log.login_expires_at ?? "",
+                  cell: ({ row }: { row: { original: Types.LogRecord } }) => {
+                    const expires = row.original.login_expires_at;
+                    if (!expires) {
+                      return (
+                        <Text c="dimmed" fz="sm">
+                          —
+                        </Text>
+                      );
+                    }
+                    const live = new Date(expires) > new Date();
+                    return (
+                      <Tooltip
+                        label={
+                          live
+                            ? "The issued credential is still within its ttl. Disabling the user (or a workload's rule or issuer) cuts it off earlier."
+                            : "The issued credential has expired."
+                        }
+                        openDelay={500}
+                      >
+                        <Text fz="sm" c={live ? undefined : "dimmed"}>
+                          {new Date(expires).toLocaleString()}
+                        </Text>
+                      </Tooltip>
+                    );
+                  },
+                },
+              ]
+            : []),
           // Kept when pinned to an actor: the addresses a user or
           // device made its requests from are the point there.
           {
@@ -602,7 +647,15 @@ export function LogsTable({
         ]}
       />
     ),
-    [data, tableSortProps, tableKey, mah, lockedActor],
+    [
+      data,
+      tableSortProps,
+      tableKey,
+      mah,
+      lockedActor,
+      lockedOperation,
+      targetLocked,
+    ],
   );
 
   return (

@@ -540,11 +540,11 @@ impl Resolve<WriteArgs> for CreateKeyProvider {
     // `http://` stays allowed here, an in-cluster OpenBao over
     // plain http is a common (and contained) deployment.
     ensure_endpoint_no_userinfo(&endpoint)?;
-    let mut auth_endpoint = trimmed(self.auth_endpoint);
+    let auth_endpoint = trimmed(self.auth_endpoint);
     if let Some(auth_endpoint) = &auth_endpoint {
       ensure_endpoint_no_userinfo(auth_endpoint)?;
     }
-    let mut kms_id = trimmed(self.kms_id);
+    let kms_id = trimmed(self.kms_id);
     let credential_id = trimmed(self.credential_id);
     let token_path = trimmed(self.token_path);
     let certificate_path = trimmed(self.certificate_path);
@@ -561,20 +561,39 @@ impl Resolve<WriteArgs> for CreateKeyProvider {
       ensure_host_path_allowed(client, field, path.as_deref(), None)?;
     }
 
-    match self.kind {
-      KeyProviderKind::OvhKms => auth_endpoint = None,
-      KeyProviderKind::Barbican => kms_id = None,
-      KeyProviderKind::Vault => {
-        // credential_id doubles as the optional AppRole role id.
-        auth_endpoint = None;
-        kms_id = None;
-      }
-      KeyProviderKind::Cicada => {
-        // credential_id is the remote api key (unset = signing
-        // key mode).
-        auth_endpoint = None;
-        kms_id = None;
-      }
+    // Fields the kind does not use are refused, never silently
+    // dropped (cf. CreateSecretProvider): a client must not
+    // mistake an ignored field for an honored one.
+    if auth_endpoint.is_some()
+      && !matches!(self.kind, KeyProviderKind::Barbican)
+    {
+      return Err(
+        anyhow!(
+          "'auth_endpoint' only applies to 'Barbican' kind providers"
+        )
+        .status_code(StatusCode::BAD_REQUEST),
+      );
+    }
+    if kms_id.is_some()
+      && !matches!(self.kind, KeyProviderKind::OvhKms)
+    {
+      return Err(
+        anyhow!("'kms_id' only applies to 'OvhKms' kind providers")
+          .status_code(StatusCode::BAD_REQUEST),
+      );
+    }
+    // credential_id doubles as the optional AppRole role id on
+    // Vault, and is the remote api key on Cicada (unset = signing
+    // key mode); OvhKms authenticates by certificate alone.
+    if credential_id.is_some()
+      && matches!(self.kind, KeyProviderKind::OvhKms)
+    {
+      return Err(
+        anyhow!(
+          "'credential_id' does not apply to 'OvhKms' kind providers"
+        )
+        .status_code(StatusCode::BAD_REQUEST),
+      );
     }
     validate_kind_config(
       self.kind,

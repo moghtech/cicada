@@ -1,5 +1,5 @@
 use cicada_client::entities::{
-  ClientType,
+  ClientType, Iso8601Timestamp,
   log::{LogOperation, LogRecord, LogSortBy, LogTargetKind},
 };
 use mogh_error::anyhow::Context as _;
@@ -180,6 +180,11 @@ pub struct CreateLogQuery {
   /// ids.
   pub target_environments: Vec<AuditEnvironment>,
   pub error: Option<String>,
+  /// When the credential a Login row issued expires (see the
+  /// migration's column comment). Only ever set on
+  /// [LogOperation::Login] rows; the logs_login_expires CHECK
+  /// refuses it anywhere else.
+  pub login_expires_at: Option<Iso8601Timestamp>,
   /// Skips the read dedupe window (the `audit_read_dedupe_disabled`
   /// core config, passed in by the api layer): every read gets its
   /// own row.
@@ -309,7 +314,8 @@ pub async fn create_log(
     .set("target_filesystem", body.target_filesystem)
     .set("target_environments", environment_ids)
     .set("target_environment_names", environment_names)
-    .set("error", body.error);
+    .set("error", body.error)
+    .set("login_expires_at", body.login_expires_at);
   insert
     .fetch_created(pool())
     .await
@@ -379,6 +385,7 @@ pub async fn target_name(
       "(SELECT d.name FROM devices d WHERE d.id = recovery_keys.device_id)",
     ),
     LogTargetKind::ApiKey => ("api_keys", "name"),
+    LogTargetKind::ApiToken => ("api_tokens", "name"),
     LogTargetKind::SigningKey => ("signing_keys", "name"),
   };
   Ok(

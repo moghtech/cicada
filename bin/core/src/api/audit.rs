@@ -14,7 +14,7 @@ use std::{collections::HashMap, net::IpAddr};
 use cicada_client::{
   api::read::{FindNode, FindNodeWithPath},
   entities::{
-    ClientType,
+    ClientType, Iso8601Timestamp,
     environment::{EnvironmentId, EnvironmentRecord},
     log::{LogOperation, LogTargetKind},
     node::NodeKind,
@@ -445,6 +445,7 @@ pub fn record(
     ip,
     targets,
     error,
+    None,
   )
 }
 
@@ -457,6 +458,10 @@ pub fn record_actor(
   ip: IpAddr,
   targets: Vec<AuditTarget>,
   error: Option<&mogh_error::Error>,
+  // When the credential a Login record issued expires; only ever
+  // Some for [LogOperation::Login] (the logs_login_expires CHECK
+  // refuses it elsewhere).
+  login_expires_at: Option<Iso8601Timestamp>,
 ) {
   let AuditActor {
     kind: actor_type,
@@ -536,6 +541,7 @@ pub fn record_actor(
         target_filesystem,
         target_environments,
         error: error.clone(),
+        login_expires_at,
         read_dedupe_disabled: core_config()
           .audit_read_dedupe_disabled,
       };

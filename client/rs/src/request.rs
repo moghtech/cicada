@@ -553,7 +553,7 @@ impl CicadaClient {
       .reqwest
       .post(format!("{}/write/RevokeApiToken", self.address))
       .header("x-api-token", token)
-      .json(&RevokeApiToken {})
+      .json(&RevokeApiToken { id: None })
       .send()
       .await
       .context("Failed to reach Cicada API")?;
@@ -566,7 +566,7 @@ impl CicadaClient {
       .reqwest
       .post(format!("{}/write/RevokeApiToken", self.address))
       .header("x-api-token", token)
-      .json(&RevokeApiToken {})
+      .json(&RevokeApiToken { id: None })
       .send()
       .context("Failed to reach Cicada API")?;
     json_response::<serde_json::Value>(res).map(|_| ())

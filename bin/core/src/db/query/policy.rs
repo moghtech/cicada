@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use cicada_client::{
   api::write::{CreatePolicy, UpdatePolicy},
@@ -12,7 +12,7 @@ use mogh_error::{
   AddStatusCode as _, AddStatusCodeError as _, StatusCode,
   anyhow::Context as _,
 };
-use sqlx::{PgConnection, Postgres, Transaction, postgres::PgRow};
+use sqlx::{Postgres, Transaction};
 
 use crate::db::sql::{id_uuid, ids_uuid, maybe_id};
 use crate::{
@@ -30,82 +30,44 @@ use crate::{
 use cicada_client::entities::typeid::ResourceId as _;
 use uuid::Uuid;
 
-/// The filesystem / environment id vecs on [PolicyRecord] live in
-/// join tables. Fetches them (with the current names, so the
-/// record can be shown without another lookup) for the given
-/// policy rows and assembles the records.
-pub(crate) async fn hydrate_policies(
-  conn: &mut PgConnection,
-  rows: Vec<PgRow>,
-) -> mogh_error::Result<Vec<PolicyRecord>> {
-  use sqlx::Row as _;
-  if rows.is_empty() {
-    return Ok(Vec::new());
-  }
-  let ids = rows
-    .iter()
-    .map(|r| r.try_get::<Uuid, _>("id"))
-    .collect::<Result<Vec<_>, _>>()
-    .context("Failed to read policy ids")?;
+/// The policy's filesystem grants (`policy_filesystems`, joined
+/// for the current names so the record shows without another
+/// lookup) aggregated into one json column of `[id, name]` pairs,
+/// ordered by name so the UI pills render stably. Both join tables
+/// cascade on the target's delete, so the inner join never drops a
+/// granted id.
+fn filesystems_col(table: &str) -> String {
+  format!(
+    "(SELECT COALESCE(json_agg(json_build_array(pf.filesystem_id, \
+    f.name) ORDER BY f.name, pf.filesystem_id), '[]'::json) \
+    FROM policy_filesystems pf \
+    JOIN filesystems f ON f.id = pf.filesystem_id \
+    WHERE pf.policy_id = {table}.id) AS policy_filesystems"
+  )
+}
 
-  // Both join tables cascade on the target's delete, so an inner
-  // join never drops a granted id. Ordered by name so the pills
-  // render stably.
-  let mut filesystems: HashMap<
-    Uuid,
-    (Vec<FilesystemId>, Vec<String>),
-  > = HashMap::new();
-  for (policy_id, filesystem_id, name) in
-    sqlx::query_as::<_, (Uuid, Uuid, String)>(
-      "SELECT pf.policy_id, pf.filesystem_id, f.name
-       FROM policy_filesystems pf
-       JOIN filesystems f ON f.id = pf.filesystem_id
-       WHERE pf.policy_id = ANY($1)
-       ORDER BY f.name",
-    )
-    .bind(&ids)
-    .fetch_all(&mut *conn)
-    .await
-    .context("Failed to query policy filesystems")?
-  {
-    let (ids, names) = filesystems.entry(policy_id).or_default();
-    ids.push(FilesystemId::from_u128(filesystem_id.as_u128()));
-    names.push(name);
-  }
+/// [filesystems_col] for the environment grants, named by path.
+fn environments_col(table: &str) -> String {
+  format!(
+    "(SELECT COALESCE(json_agg(json_build_array(pe.environment_id, \
+    e.path) ORDER BY e.path, pe.environment_id), '[]'::json) \
+    FROM policy_environments pe \
+    JOIN environments e ON e.id = pe.environment_id \
+    WHERE pe.policy_id = {table}.id) AS policy_environments"
+  )
+}
 
-  let mut environments: HashMap<
-    Uuid,
-    (Vec<EnvironmentId>, Vec<String>),
-  > = HashMap::new();
-  for (policy_id, environment_id, name) in
-    sqlx::query_as::<_, (Uuid, Uuid, String)>(
-      "SELECT pe.policy_id, pe.environment_id, e.path
-       FROM policy_environments pe
-       JOIN environments e ON e.id = pe.environment_id
-       WHERE pe.policy_id = ANY($1)
-       ORDER BY e.path",
-    )
-    .bind(&ids)
-    .fetch_all(&mut *conn)
-    .await
-    .context("Failed to query policy environments")?
-  {
-    let (ids, names) = environments.entry(policy_id).or_default();
-    ids.push(EnvironmentId::from_u128(environment_id.as_u128()));
-    names.push(name);
-  }
-
-  rows
-    .iter()
-    .zip(ids)
-    .map(|(row, id)| {
-      policy_record(
-        row,
-        filesystems.remove(&id).unwrap_or_default(),
-        environments.remove(&id).unwrap_or_default(),
-      )
-    })
-    .collect()
+/// `{table}.*` plus the derived grant columns: the column list of
+/// every policy select — reads and write read-backs alike, so a
+/// write's response has the same shape as a Get, and the
+/// per-request permission resolution
+/// ([list_policies_for_client]) costs one round trip.
+pub(crate) fn record_cols(table: &str) -> String {
+  format!(
+    "{table}.*, {}, {}",
+    filesystems_col(table),
+    environments_col(table)
+  )
 }
 
 /// Replace a policy's rows in the filesystem join table.
@@ -204,27 +166,26 @@ pub async fn list_all_policies(
   page: Page,
   sort: Sort<PolicySortBy>,
 ) -> mogh_error::Result<Vec<PolicyRecord>> {
-  let mut conn = pool()
-    .acquire()
-    .await
-    .context("Failed to acquire database connection")?;
   let (limit, offset) = page.binds();
   let order = sort.order();
   let terms_sql = terms_clause("name", 3, terms);
-  let rows = bind_terms(
+  bind_terms(
     query_dyn(format!(
-      "SELECT * FROM policies WHERE TRUE{terms_sql}
+      "SELECT {cols} FROM policies WHERE TRUE{terms_sql}
        ORDER BY {order}
-       LIMIT NULLIF($1, 0) OFFSET $2"
+       LIMIT NULLIF($1, 0) OFFSET $2",
+      cols = record_cols("policies"),
     ))
     .bind(limit)
     .bind(offset),
     terms,
   )
-  .fetch_all(&mut *conn)
+  .fetch_all(pool())
   .await
-  .context("Failed to query for Policies")?;
-  hydrate_policies(&mut conn, rows).await
+  .context("Failed to query for Policies")?
+  .iter()
+  .map(policy_record)
+  .collect()
 }
 
 pub async fn list_policies_for_client(
@@ -250,19 +211,18 @@ pub async fn list_policies_for_client(
       );
     }
   };
-  let mut conn = pool()
-    .acquire()
-    .await
-    .context("Failed to acquire database connection")?;
-  let rows = sqlx::query(
-    "SELECT * FROM policies
+  query_dyn(format!(
+    "SELECT {cols} FROM policies
      WHERE enabled = TRUE AND groups && $1",
-  )
+    cols = record_cols("policies"),
+  ))
   .bind(groups.clone())
-  .fetch_all(&mut *conn)
+  .fetch_all(pool())
   .await
-  .context("Failed to query policies")?;
-  hydrate_policies(&mut conn, rows).await
+  .context("Failed to query policies")?
+  .iter()
+  .map(policy_record)
+  .collect()
 }
 
 /// The policy with the id or name; the id match wins over a name
@@ -270,27 +230,20 @@ pub async fn list_policies_for_client(
 pub async fn get_policy(
   id_or_name: String,
 ) -> mogh_error::Result<PolicyRecord> {
-  let mut conn = pool()
-    .acquire()
-    .await
-    .context("Failed to acquire database connection")?;
-  let row = sqlx::query(
-    "SELECT * FROM policies WHERE id = $1 OR name = $2
+  query_dyn(format!(
+    "SELECT {cols} FROM policies WHERE id = $1 OR name = $2
        ORDER BY (id = $1) IS TRUE DESC
        LIMIT 1",
-  )
+    cols = record_cols("policies"),
+  ))
   .bind(maybe_id::<PolicyId>(&id_or_name))
   .bind(&id_or_name)
-  .fetch_optional(&mut *conn)
+  .fetch_optional(pool())
   .await
   .context("Failed to query database")?
   .context("Failed to find Policy with given parameters.")
-  .status_code(StatusCode::NOT_FOUND)?;
-  hydrate_policies(&mut conn, vec![row])
-    .await?
-    .pop()
-    .context("Policy hydration returned no record")
-    .map_err(Into::into)
+  .status_code(StatusCode::NOT_FOUND)
+  .and_then(|row| policy_record(&row))
 }
 
 pub async fn create_policy(
@@ -310,30 +263,50 @@ pub async fn create_policy(
     all_environments,
     secret_write,
   });
-  let row = insert
-    .fetch_created(&mut *tx)
-    .await
-    .context("Failed to create Policy on database")?;
-  let id: Uuid = sqlx::Row::try_get(&row, "id")
-    .context("Failed to read created policy id")?;
+  let id: Uuid = sqlx::Row::try_get(
+    &insert
+      .fetch_created(&mut *tx)
+      .await
+      .context("Failed to create Policy on database")?,
+    "id",
+  )
+  .context("Failed to read created policy id")?;
 
   let filesystems = body.filesystems.unwrap_or_default();
   replace_filesystems(&mut tx, id, &filesystems).await?;
   let environments = body.environments.unwrap_or_default();
   replace_environments(&mut tx, id, &environments).await?;
 
-  // Hydrate rather than echo the request lists, so the record
-  // carries the resolved names like every other read.
-  let record = hydrate_policies(&mut tx, vec![row])
-    .await?
-    .pop()
-    .context("Policy hydration returned no record")?;
+  // Read back with the derived grant columns rather than echoing
+  // the request lists, so the record carries the resolved names
+  // like every other read.
+  let record = fetch_record(&mut tx, id).await?;
 
   tx.commit()
     .await
     .context("Failed to commit policy creation")?;
 
   Ok(record)
+}
+
+/// The record of `id` with the derived grant columns, read within
+/// the write's transaction so the read-back sees its junction
+/// writes.
+async fn fetch_record(
+  tx: &mut Transaction<'_, Postgres>,
+  id: Uuid,
+) -> mogh_error::Result<PolicyRecord> {
+  query_dyn(format!(
+    "SELECT {cols} FROM policies WHERE id = $1",
+    cols = record_cols("policies"),
+  ))
+  .bind(id)
+  .fetch_optional(&mut **tx)
+  .await
+  .context("Failed to read back policy")?
+  .context("Policy read-back returned no record")
+  .map_err(Into::into)
+  .and_then(|row| policy_record(&row))
 }
 
 pub async fn update_policy(
@@ -354,7 +327,7 @@ pub async fn update_policy(
     all_environments,
     secret_write,
   });
-  let row = update
+  update
     .fetch_updated(id_uuid(&body.id)?, &mut *tx)
     .await
     .context("Failed to update policy")?
@@ -373,10 +346,7 @@ pub async fn update_policy(
       .await?;
   }
 
-  let record = hydrate_policies(&mut tx, vec![row])
-    .await?
-    .pop()
-    .context("Policy hydration returned no record")?;
+  let record = fetch_record(&mut tx, id_uuid(&body.id)?).await?;
 
   tx.commit()
     .await
@@ -394,17 +364,17 @@ pub async fn delete_policy(
     .context("Failed to begin database transaction")?;
   // Capture the filesystem list before the join rows cascade away.
   let id = id_uuid(&id)?;
-  let row = sqlx::query("SELECT * FROM policies WHERE id = $1")
-    .bind(id)
-    .fetch_optional(&mut *tx)
-    .await
-    .context("Failed to query database for policy")?
-    .context("No Policy matching given ID")
-    .status_code(StatusCode::NOT_FOUND)?;
-  let record = hydrate_policies(&mut tx, vec![row])
-    .await?
-    .pop()
-    .context("Policy hydration returned no record")?;
+  let record = query_dyn(format!(
+    "SELECT {cols} FROM policies WHERE id = $1",
+    cols = record_cols("policies"),
+  ))
+  .bind(id)
+  .fetch_optional(&mut *tx)
+  .await
+  .context("Failed to query database for policy")?
+  .context("No Policy matching given ID")
+  .status_code(StatusCode::NOT_FOUND)
+  .and_then(|row| policy_record(&row))?;
   sqlx::query("DELETE FROM policies WHERE id = $1")
     .bind(id)
     .execute(&mut *tx)
@@ -424,12 +394,17 @@ pub async fn batch_delete_policies(
     .begin()
     .await
     .context("Failed to begin database transaction")?;
-  let rows = sqlx::query("SELECT * FROM policies WHERE id = ANY($1)")
-    .bind(&ids)
-    .fetch_all(&mut *tx)
-    .await
-    .context("Failed to query database for policies")?;
-  let records = hydrate_policies(&mut tx, rows).await?;
+  let records = query_dyn(format!(
+    "SELECT {cols} FROM policies WHERE id = ANY($1)",
+    cols = record_cols("policies"),
+  ))
+  .bind(&ids)
+  .fetch_all(&mut *tx)
+  .await
+  .context("Failed to query database for policies")?
+  .iter()
+  .map(policy_record)
+  .collect::<mogh_error::Result<Vec<_>>>()?;
   // Only the rows the DELETE actually removed are reported (a row
   // read above can be gone by now, its join rows with it).
   let deleted = sqlx::query_scalar::<_, Uuid>(

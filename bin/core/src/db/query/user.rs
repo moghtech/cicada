@@ -1278,7 +1278,8 @@ pub async fn update_user_totp(
   .bind(recovery_codes)
   .fetch_optional(pool())
   .await
-  .context("Failed to update user TOTP")?
+  .context("Failed to update user TOTP")
+  .map_err(|e| conflict_on_unique_violation(e.into()))?
   .as_ref()
   .map(user_record)
   .context("No user found with given ID")
@@ -1311,7 +1312,8 @@ pub async fn update_user_totp_if(
     .bind(expected_key)
     .execute(pool())
     .await
-    .context("Failed to rotate user TOTP secret")?
+    .context("Failed to rotate user TOTP secret")
+    .map_err(|e| conflict_on_unique_violation(e.into()))?
     .rows_affected()
       > 0,
   )
@@ -1416,7 +1418,8 @@ pub async fn update_user_passkey(
   .bind(parse_id::<UserId>(&id)?)
   .fetch_optional(pool())
   .await
-  .context("Failed to update user passkey")?
+  .context("Failed to update user passkey")
+  .map_err(|e| conflict_on_unique_violation(e.into()))?
   .as_ref()
   .map(user_record)
   .context("No user update result")

@@ -6,7 +6,7 @@ use mogh_error::anyhow::Context as _;
 
 use crate::db::{
   pool,
-  query::{device::PUBLIC_KEYS_COL, policy::hydrate_policies},
+  query::device::PUBLIC_KEYS_COL,
   row::{
     NODE_LIST_COLS, SECRET_LIST_COLS, device_record,
     encryption_key_record, environment_record, filesystem_record,
@@ -189,9 +189,10 @@ pub async fn search(
   let (policies, devices, onboarding_keys, users) = if include_admin {
     tokio::try_join!(
       query_dyn(format!(
-        "SELECT * FROM policies
+        "SELECT {cols} FROM policies
          WHERE name ILIKE $1 OR name % $2
-         {RANKING}"
+         {RANKING}",
+        cols = super::policy::record_cols("policies"),
       ))
       .bind(pattern.clone())
       .bind(keyword.clone())
@@ -266,13 +267,10 @@ pub async fn search(
       .iter()
       .map(node_list_item)
       .collect::<mogh_error::Result<Vec<_>>>()?,
-    policies: {
-      let mut conn = pool()
-        .acquire()
-        .await
-        .context("Failed to acquire database connection")?;
-      hydrate_policies(&mut conn, policies).await?
-    },
+    policies: policies
+      .iter()
+      .map(crate::db::row::policy_record)
+      .collect::<mogh_error::Result<Vec<_>>>()?,
     devices: devices
       .iter()
       .map(device_record)

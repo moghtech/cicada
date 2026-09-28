@@ -35,8 +35,8 @@ use axum::{
   response::{IntoResponse as _, Response},
 };
 use cicada_client::entities::{
-  ClientType, log::LogOperation, typeid::ResourceId as _,
-  user::UserId,
+  ClientType, Iso8601Timestamp, log::LogOperation,
+  typeid::ResourceId as _, user::UserId,
 };
 use mogh_auth_server::{
   middleware::{extract_request_jwt, get_jwt_user_id},
@@ -225,6 +225,33 @@ pub fn record(
   target: Option<AuditTarget>,
   error: Option<&mogh_error::Error>,
 ) {
+  record_inner(operation, subject, target, error, None);
+}
+
+/// [record] for a granted login (a `Login` operation, never an
+/// error): also stamps when the credential the login issued
+/// expires. `subject` is the user who logged in.
+pub fn record_granted_login(
+  subject: &str,
+  target: Option<AuditTarget>,
+  expires_at: Iso8601Timestamp,
+) {
+  record_inner(
+    LogOperation::Login,
+    Some(subject),
+    target,
+    None,
+    Some(expires_at),
+  );
+}
+
+fn record_inner(
+  operation: LogOperation,
+  subject: Option<&str>,
+  target: Option<AuditTarget>,
+  error: Option<&mogh_error::Error>,
+  login_expires_at: Option<Iso8601Timestamp>,
+) {
   let Ok(context) = CONTEXT.try_with(Clone::clone) else {
     return;
   };
@@ -238,6 +265,7 @@ pub fn record(
     context.ip,
     target.into_iter().collect(),
     error,
+    login_expires_at,
   );
 }
 
@@ -285,6 +313,7 @@ pub fn record_targets(
     actor,
     context.ip,
     targets,
+    None,
     None,
   );
 }
