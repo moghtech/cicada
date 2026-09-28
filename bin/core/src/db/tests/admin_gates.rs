@@ -307,6 +307,7 @@ fn gate(method: WriteRequestMethod) -> Gate {
     // ==== FILESYSTEM PROVIDER ====
     M::CreateFilesystemProvider => {
       Admin(R::CreateFilesystemProvider(CreateFilesystemProvider {
+        credential_id: None,
         name: name("fp"),
         kind: Some(FilesystemProviderKind::Git),
         endpoint: String::from("https://git.gatecheck.invalid"),
@@ -318,6 +319,7 @@ fn gate(method: WriteRequestMethod) -> Gate {
     }
     M::UpdateFilesystemProvider => {
       Admin(R::UpdateFilesystemProvider(UpdateFilesystemProvider {
+        credential_id: None,
         id: fs_provider(),
         name: Some(name("renamed-fp")),
         endpoint: None,
@@ -568,6 +570,7 @@ fn gate(method: WriteRequestMethod) -> Gate {
     // ==== ENCRYPTION KEY ====
     M::CreateEncryptionKey => {
       Admin(R::CreateEncryptionKey(CreateEncryptionKey {
+        kms: false,
         name: name("key"),
         kind: EncryptionKeyKind::Memory,
         key: None,
@@ -581,6 +584,7 @@ fn gate(method: WriteRequestMethod) -> Gate {
     }
     M::UpdateEncryptionKey => {
       Admin(R::UpdateEncryptionKey(UpdateEncryptionKey {
+        kms: None,
         id: key(),
         name: Some(name("renamed-key")),
         path: None,
@@ -806,6 +810,7 @@ pub(super) async fn app_key_gate_suite() {
 
   // Creating a key as the app key.
   let create = CreateEncryptionKey {
+    kms: false,
     name: String::from("app-gate-created"),
     kind: EncryptionKeyKind::Memory,
     key: None,
@@ -1031,6 +1036,105 @@ pub(super) async fn app_key_gate_suite() {
   assert!(!held);
 }
 
+/// The kms flag (the WrapKey / UnwrapKey service) is a super
+/// admin's both ways, like the app key, and a plain admin's
+/// `false` on an unflagged key is dropped, not refused. Unlike
+/// default / app it is not a single-holder flag, and it survives
+/// the archive.
+pub(super) async fn kms_flag_gate_suite() {
+  let admin = user_client("kms-gate-admin", true, Vec::new()).await;
+  let super_admin = super_admin_client("kms-gate-super").await;
+  let k1 = seeded_memory_key("kms-gate-k1", 111).await;
+  let k2 = seeded_memory_key("kms-gate-k2", 112).await;
+  fn forbidden<T>(result: mogh_error::Result<T>, what: &str) {
+    match result {
+      Ok(_) => panic!("{what} must refuse a plain admin"),
+      Err(e) => assert_eq!(e.status, StatusCode::FORBIDDEN, "{what}"),
+    }
+  }
+  let is_kms = |id: EncryptionKeyId| async move {
+    query::encryption_key::get_encryption_key(&id.0)
+      .await
+      .unwrap()
+      .kms
+  };
+
+  // Creating a key with the flag.
+  let create = CreateEncryptionKey {
+    name: String::from("kms-gate-created"),
+    kind: EncryptionKeyKind::Memory,
+    key: None,
+    path: None,
+    provider: None,
+    key_id: None,
+    default: false,
+    app: false,
+    kms: true,
+    cipher: None,
+  };
+  forbidden(
+    create.clone().resolve(&write_args(admin.clone())).await,
+    "CreateEncryptionKey kms",
+  );
+  let created = create
+    .resolve(&write_args(super_admin.clone()))
+    .await
+    .unwrap();
+  assert!(created.kms);
+
+  // Flagging and unflagging.
+  forbidden(
+    set_kms_key(&k1.id, true)
+      .resolve(&write_args(admin.clone()))
+      .await,
+    "UpdateEncryptionKey kms: true",
+  );
+  assert!(!is_kms(k1.id.clone()).await);
+  let flagged = set_kms_key(&k1.id, true)
+    .resolve(&write_args(super_admin.clone()))
+    .await
+    .unwrap();
+  assert!(flagged.kms);
+  // Not single-holder: the created key keeps the flag.
+  assert!(is_kms(created.id.clone()).await);
+  forbidden(
+    set_kms_key(&k1.id, false)
+      .resolve(&write_args(admin.clone()))
+      .await,
+    "UpdateEncryptionKey kms: false on a flagged key",
+  );
+  assert!(is_kms(k1.id.clone()).await);
+  // `false` on an unflagged key changes nothing: any admin.
+  let untouched = set_kms_key(&k2.id, false)
+    .resolve(&write_args(admin.clone()))
+    .await
+    .unwrap();
+  assert!(!untouched.kms);
+  assert!(is_kms(k1.id.clone()).await);
+
+  // The flag survives the archive (unlike default / app) and the
+  // restore; a super admin takes it off.
+  let archived = DeleteEncryptionKey { id: k1.id.clone() }
+    .resolve(&write_args(admin.clone()))
+    .await
+    .unwrap();
+  assert!(archived.archived.is_some() && archived.kms);
+  let restored = RestoreEncryptionKey { id: k1.id.clone() }
+    .resolve(&write_args(admin.clone()))
+    .await
+    .unwrap();
+  assert!(restored.archived.is_none() && restored.kms);
+  let unset = set_kms_key(&k1.id, false)
+    .resolve(&write_args(super_admin.clone()))
+    .await
+    .unwrap();
+  assert!(!unset.kms);
+
+  for key in [&k1, &k2, &created] {
+    purge_key(&key.id).await;
+  }
+}
+
 /// UpdateFilesystem's conditional admin gate: filesystem write
 /// permission covers the settings, but a source change
 /// (provider / repo / git_ref / subpath / clear_source) or a key
@@ -1096,6 +1200,7 @@ pub(super) async fn filesystem_update_gate_suite() {
     })
   };
   let update_fs = || UpdateFilesystem {
+    source_environments: None,
     id: fs.id.clone(),
     name: None,
     checkpointing: None,

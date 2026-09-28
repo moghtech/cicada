@@ -174,6 +174,7 @@ pub async fn probe_key_provider(
   provider: &KeyProviderRecord,
   credential_override: Option<KeyCredential>,
 ) -> mogh_error::Result<()> {
+  let overridden = credential_override.is_some();
   let credential = match credential_override {
     Some(credential) => Some(credential),
     None => resolve_provider_credential(provider).await?,
@@ -227,6 +228,30 @@ pub async fn probe_key_provider(
           key.name
         )
       })?;
+    }
+    KeyProviderKind::Cicada => {
+      // The remote is another Core, and the credential
+      // authenticates there (GetCoreInfo, which also refuses this
+      // Core's own endpoint). A candidate (a credential not stored
+      // yet, or a provider not created yet) must neither be served
+      // from nor populate the stored provider's tokens.
+      let token =
+        crate::clients::key_provider_token(provider, credential)?;
+      let remote = if overridden || provider.id.0.is_empty() {
+        crate::clients::cicada::RemoteCicada::candidate(
+          &provider.endpoint,
+          provider.credential_id.as_deref(),
+          token,
+        )?
+      } else {
+        crate::clients::cicada::RemoteCicada::for_provider(
+          &provider.id.0,
+          &provider.endpoint,
+          provider.credential_id.as_deref(),
+          token,
+        )?
+      };
+      remote.probe().await?;
     }
     KeyProviderKind::Barbican => {
       Barbican::from_key_provider(provider, credential)?

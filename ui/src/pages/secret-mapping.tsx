@@ -1,7 +1,10 @@
 import InfoRow from "@/components/info-row";
 import {
-  MODE_DESCRIPTIONS,
+  allowedModes,
+  kindLabel,
   mappingPathInput,
+  modeDescription,
+  takesField,
   validateMappingPath,
 } from "@/kinds/secret-provider";
 import ResourceSelector from "@/components/resource-selector";
@@ -190,13 +193,18 @@ function Config({
   const path = edit.path ?? mapping.path;
   const field = edit.field ?? mapping.field ?? "";
 
-  // The provider record's kind drives the path / field labels.
+  // The provider record's kind drives the path / field labels and
+  // the modes on offer (Cicada: Map only; a mapping moving onto one
+  // must switch).
   const kind = useRead("GetSecretProvider", { id: provider }).data?.kind;
+  const modes = allowedModes(kind);
+  const modeError =
+    !kind || modes.includes(mode)
+      ? null
+      : `${kindLabel(kind)} providers take ${modes.map(fmtUpperCamelcase).join(" / ")} mode mappings only`;
   const pathInput = mappingPathInput(kind, mode);
   const pathError = validateMappingPath(path, kind, mode);
-  const showField =
-    mode === Types.SecretMappingMode.Path &&
-    (!kind || kind === Types.SecretProviderKind.Vault);
+  const showField = mode === Types.SecretMappingMode.Path && takesField(kind);
 
   const dirty = (Object.keys(edit) as (keyof ConfigUpdate)[]).some(
     (key) =>
@@ -230,12 +238,20 @@ function Config({
             )}
             <Button
               leftSection={<ICONS.Save size="1rem" />}
-              disabled={!dirty || !!pathError}
+              disabled={!dirty || !!pathError || !!modeError}
               loading={saving}
               onClick={async () => {
                 setSaving(true);
                 try {
-                  await onSave(edit);
+                  // The field only applies to Vault: one kept from a
+                  // Vault mapping (or edited before the provider
+                  // moved, hidden since) would be refused on another
+                  // kind, so it clears.
+                  await onSave(
+                    takesField(kind)
+                      ? edit
+                      : { ...edit, field: mapping.field ? "" : undefined },
+                  );
                   setEdit({});
                 } finally {
                   setSaving(false);
@@ -282,11 +298,12 @@ function Config({
                 setEdit({ ...edit, mode: value as Types.SecretMappingMode })
               }
               label="Mode"
-              description={MODE_DESCRIPTIONS[mode]}
-              data={Object.values(Types.SecretMappingMode).map((value) => ({
+              description={modeDescription(kind, mode)}
+              data={modes.map((value) => ({
                 value,
                 label: fmtUpperCamelcase(value),
               }))}
+              error={modeError}
               allowDeselect={false}
             />
             <TextInput
@@ -298,7 +315,8 @@ function Config({
               label={pathInput.label}
               placeholder={pathInput.placeholder}
               description={pathInput.description}
-              error={pathError}
+              // One error at a time: the mode first.
+              error={modeError ? undefined : pathError}
             />
             {showField && (
               <TextInput
@@ -328,7 +346,7 @@ function Config({
               <Group gap="md" wrap="nowrap" align="baseline">
                 <Text>{fmtUpperCamelcase(mapping.mode)}</Text>
                 <Text c="dimmed" size="sm">
-                  {MODE_DESCRIPTIONS[mapping.mode]}
+                  {modeDescription(kind, mapping.mode)}
                 </Text>
               </Group>
             </InfoRow>

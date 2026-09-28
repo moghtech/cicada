@@ -323,6 +323,7 @@ pub(super) async fn secret_providers_suite() {
   // Inline credential storage on the provider.
   let key = query::encryption_key::create_encryption_key(
     query::encryption_key::CreateEncryptionKeyQuery {
+      kms: false,
       name: String::from("sp-cred-key"),
       default: false,
       app: false,
@@ -694,6 +695,106 @@ pub(super) async fn secret_providers_suite() {
     Some("https://keystone.example.com:5000"),
     "the refused update leaves the endpoint alone"
   );
+
+  // Cicada providers (another Cicada Core): the auth mode follows
+  // `credential_id` (set: the remote api key, the credential its
+  // secret; unset: the credential is a signing key's private key),
+  // and a config that cannot work is refused before anything
+  // reaches the remote (400, nothing created): `auth_endpoint`, a
+  // key id that is no remote api key, a credential of the wrong
+  // mode or form (never echoed back), and an endpoint that is no
+  // http(s) url of a host.
+  let signing =
+    mogh_pki::EncodedKeyPair::generate(mogh_pki::PkiKind::OneWay)
+      .unwrap();
+  let cicada = |credential_id: Option<&str>, credential: &str| {
+    CreateSecretProvider {
+      name: String::from("sp-cicada-refused"),
+      kind: SecretProviderKind::Cicada,
+      endpoint: String::from("https://cicada.example.com"),
+      auth_endpoint: None,
+      credential_id: credential_id.map(String::from),
+      credential: Some(String::from(credential)),
+      encryption_key: None,
+      token_path: None,
+      cache_ttl_secs: None,
+    }
+  };
+  let providers = sp::count_secret_providers().await.unwrap();
+  let public_pem = signing.public.as_pem();
+  for (request, expected) in [
+    (
+      CreateSecretProvider {
+        auth_endpoint: Some(String::from(
+          "https://keystone.example.com:5000",
+        )),
+        ..cicada(None, signing.private.as_str())
+      },
+      "'auth_endpoint' only applies to Barbican",
+    ),
+    (
+      cicada(Some("role-id"), "S_sp_cicada_secret_S"),
+      "must be the remote api key (K_…_K)",
+    ),
+    // The combined `key:secret` form: the key goes in
+    // credential_id.
+    (
+      cicada(Some("K_sp_cicada_K"), "K_sp_cicada_K:S_sp_cicada_S"),
+      "goes in 'credential_id'",
+    ),
+    (
+      cicada(Some("K_sp_cicada_K"), "not-an-api-secret"),
+      "the remote api key's secret (S_…_S)",
+    ),
+    // Signing key mode (no credential_id): an api secret, a public
+    // key (PEM or spki base64), and a short raw key.
+    (
+      cicada(None, "S_sp_cicada_secret_S"),
+      "looks like an api key",
+    ),
+    (cicada(None, &public_pem), "is a public key"),
+    (cicada(None, signing.public.as_str()), "is a public key"),
+    (cicada(None, "shortkey"), "A raw key is not accepted"),
+    (
+      CreateSecretProvider {
+        endpoint: String::from("file:///var/lib/cicada"),
+        ..cicada(None, signing.private.as_str())
+      },
+      "must be an https:// (or http://) url",
+    ),
+    (
+      CreateSecretProvider {
+        endpoint: String::from("https://cicada.example.com/#f"),
+        ..cicada(None, signing.private.as_str())
+      },
+      "must not carry a query or a fragment",
+    ),
+    (
+      CreateSecretProvider {
+        endpoint: String::from("https://cicada.example.com/?q=1"),
+        ..cicada(None, signing.private.as_str())
+      },
+      "must not carry a query or a fragment",
+    ),
+  ] {
+    let credential = request.credential.clone().unwrap_or_default();
+    let refused = request
+      .resolve(&args)
+      .await
+      .expect_err("the Cicada config is refused");
+    let message = format!("{:#}", refused.error);
+    assert_eq!(
+      refused.status,
+      axum::http::StatusCode::BAD_REQUEST,
+      "{message}"
+    );
+    assert!(message.contains(expected), "{expected}: {message}");
+    assert!(
+      !message.contains(&credential),
+      "the credential is echoed: {message}"
+    );
+  }
+  assert_eq!(sp::count_secret_providers().await.unwrap(), providers);
 
   sp::delete_secret_provider(barbican.id.0.clone())
     .await

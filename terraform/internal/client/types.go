@@ -13,15 +13,21 @@ type Filesystem struct {
 	// Nodes still encrypted under a key other than EncryptionKey:
 	// nonzero marks an unfinished / failed key rotation.
 	UnrotatedNodes int64 `json:"unrotated_nodes"`
-	// The git source: `Provider` + `Repo` are set together;
-	// nil `Provider` means a local (hand-managed) filesystem.
+	// The source: `Provider` + `Repo` are set together; nil
+	// `Provider` means a local (hand-managed) filesystem. Repo is
+	// the git repository path, or the remote filesystem (id or name)
+	// of a Cicada provider.
 	Provider *string `json:"provider"`
 	Repo     *string `json:"repo"`
-	// The provider endpoint joined with Repo. Derived, read-only;
-	// nil for local filesystems.
+	// The provider endpoint joined with Repo (git), or the remote
+	// filesystem's page on the remote Core (Cicada). Derived,
+	// read-only; nil for local filesystems.
 	Link    *string `json:"link"`
 	GitRef  *string `json:"git_ref"`
 	Subpath string  `json:"subpath"`
+	// Cicada sources only: the remote environments the remote Core
+	// renders the files with, in order. Empty: raw files.
+	SourceEnvironments []string `json:"source_environments"`
 	// Sync status, read-only and excluded from the Terraform
 	// models (it changes outside Terraform's control).
 	SyncedCommit *string `json:"synced_commit"`
@@ -143,6 +149,10 @@ type EncryptionKey struct {
 	// nonzero marks an unfinished / failed move onto it. 0 on every
 	// other key.
 	UnrotatedAppSecrets int64 `json:"unrotated_app_secrets"`
+	// Whether the key serves the WrapKey / UnwrapKey api: other
+	// Cicada Cores wrap their master keys under it. Survives the
+	// archive.
+	Kms bool `json:"kms"`
 	// Archive timestamp: non-nil marks a soft-deleted record
 	// (Cicada archives before delete).
 	Archived  *string `json:"archived"`
@@ -207,11 +217,14 @@ type SecretMapping struct {
 }
 
 type FilesystemProvider struct {
-	Id               string `json:"id"`
-	Name             string `json:"name"`
-	Kind             string `json:"kind"`
-	Endpoint         string `json:"endpoint"`
-	PollIntervalSecs int64  `json:"poll_interval_secs"`
+	Id       string `json:"id"`
+	Name     string `json:"name"`
+	Kind     string `json:"kind"`
+	Endpoint string `json:"endpoint"`
+	// Cicada kind: the remote api key (api key auth), nil for signing
+	// key auth; always nil for Git.
+	CredentialId     *string `json:"credential_id"`
+	PollIntervalSecs int64   `json:"poll_interval_secs"`
 	// The inline credential is write-only: the API only reports
 	// whether one is stored, and the key it is encrypted under.
 	CredentialSet bool    `json:"credential_set"`

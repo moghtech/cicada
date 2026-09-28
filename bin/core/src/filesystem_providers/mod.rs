@@ -1,19 +1,22 @@
-//! Materialized sync for sourced filesystems: fetch the git
-//! repositories of a provider, diff each source's subtree against
-//! its filesystem's nodes, and apply through the ordinary query
-//! layer — created / updated files are envelope encrypted like
-//! any other node, and removals archive (never purge), so a bad
-//! push is recoverable. No checkpoints are written: git already
-//! is the history.
+//! Materialized sync for sourced filesystems: fetch the source
+//! trees of a provider, diff each source's subtree against its
+//! filesystem's nodes, and apply through the ordinary query layer —
+//! created / updated files are envelope encrypted like any other
+//! node, and removals archive (never purge), so a bad push is
+//! recoverable. No checkpoints are written: the source already is
+//! the history.
 //!
-//! A provider is the host (endpoint + credential); the
-//! repositories come from the filesystem sources pointing at it,
-//! and each distinct repository keeps its own bare cache under
-//! the provider's cache directory. Syncs run from the poll loop
-//! ([poll_loop]), from Refresh requests and after source-changing
-//! writes; a per-provider mutex keeps them from overlapping.
+//! A provider is the host (endpoint + credential); the sources
+//! come from the filesystems pointing at it. Each provider kind
+//! fetches its source trees in its own module — [git] repositories,
+//! filesystems on another [cicada] Core — and hands them to the
+//! engine here: the plan ([reconcile]) and its application
+//! ([apply_tree]), reading file contents through [Contents]. Syncs
+//! run from the poll loop ([poll_loop]), from Refresh requests and
+//! after source-changing writes; a per-provider mutex keeps them
+//! from overlapping.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -22,22 +25,20 @@ use cicada_client::entities::{
   encryption_key::EncryptionKeyId,
   filesystem::{FilesystemId, FilesystemRecord},
   filesystem_provider::{
-    FilesystemProviderId, FilesystemProviderRecord,
+    FilesystemProviderId, FilesystemProviderKind,
+    FilesystemProviderRecord,
   },
-  node::{NodeId, NodeKind},
+  node::{NodeId, NodeKind, NodeListItem},
   typeid::ResourceId as _,
 };
 use dashmap::DashMap;
+use mogh_encryption::Zeroizing;
 use mogh_error::AddStatusCodeError;
 use mogh_error::anyhow::{Context as _, anyhow};
 use secrecy::SecretString;
 
 use crate::{
-  clients::{
-    ProviderCredential,
-    git::{Git, GitRef},
-  },
-  config::core_config,
+  clients::ProviderCredential,
   db::{
     query::{
       self,
@@ -49,13 +50,18 @@ use crate::{
   encryption::{decrypt_string, encrypt_data, encryption_keys},
 };
 
+pub mod cicada;
+pub mod git;
 mod reconcile;
 
+use reconcile::{SyncFile, SyncPlan};
+
 /// Reject node-tree mutations on a filesystem populated from a
-/// source — git is the source of truth. Filesystem level settings
-/// stay editable, as do per-node interpolation / checkpointing
-/// modes and key rotations. The reconciler itself writes through
-/// the query layer, underneath this guard.
+/// source — the source is the source of truth. Filesystem level
+/// settings stay editable, as do per-node checkpointing modes,
+/// key rotations and (git sources only: a Cicada source sets them)
+/// per-node interpolation modes. The reconciler itself writes
+/// through the query layer, underneath this guard.
 pub async fn ensure_filesystem_not_managed(
   filesystem: &FilesystemId,
 ) -> mogh_error::Result<()> {
@@ -65,7 +71,7 @@ pub async fn ensure_filesystem_not_managed(
     return Err(
       anyhow!(
         "Filesystem is sourced from filesystem provider '{name}'. \
-        Its files change through the repository, not the API."
+        Its files change through the source, not the API."
       )
       .status_code(StatusCode::BAD_REQUEST),
     );
@@ -92,8 +98,9 @@ pub fn sync_lock(provider_id: &str) -> Arc<tokio::sync::Mutex<()>> {
     .clone()
 }
 
-/// The provider's https token: the decrypted inline credential,
-/// the token file's contents, or None (anonymous).
+/// The provider's credential (git: the https token; Cicada: the
+/// api secret or signing key): the decrypted inline credential,
+/// the token file's contents, or None (anonymous git).
 pub async fn resolve_token(
   provider: &FilesystemProviderRecord,
 ) -> mogh_error::Result<Option<SecretString>> {
@@ -128,69 +135,10 @@ pub async fn resolve_token(
   }
 }
 
-/// The provider's cache directory, holding one bare repository
-/// per distinct repo sourced from it.
-pub fn cache_dir(provider_id: &str) -> std::path::PathBuf {
-  std::path::PathBuf::from(&core_config().repo_cache_path)
-    .join(provider_id)
-}
-
-/// Best-effort removal of a provider's cache directory: on purge,
-/// the fetched repo contents — possibly private repositories —
-/// should not linger on disk.
-pub async fn remove_cache(provider_id: &str) {
-  let dir = cache_dir(provider_id);
-  if let Err(e) = tokio::fs::remove_dir_all(&dir).await
-    && e.kind() != std::io::ErrorKind::NotFound
-  {
-    warn!("Failed to remove the repository cache at {dir:?} | {e:#}");
-  }
-}
-
-/// A filesystem-safe directory name for a repo's bare cache: the
-/// sanitized tail for readability, plus a stable hash so repos
-/// that sanitize alike ('a/b' vs 'a_b') cannot share a cache.
-fn repo_slug(repo: &str) -> String {
-  // FNV-1a: tiny, dependency-free, stable across runs (the cache
-  // is disposable anyway — a changed slug just re-clones).
-  let hash =
-    repo.bytes().fold(0xcbf29ce484222325u64, |hash, byte| {
-      (hash ^ byte as u64).wrapping_mul(0x100000001b3)
-    });
-  let safe: String = repo
-    .chars()
-    .map(|c| {
-      if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
-        c
-      } else {
-        '_'
-      }
-    })
-    .collect();
-  let tail: String = safe
-    .chars()
-    .skip(safe.chars().count().saturating_sub(40))
-    .collect();
-  format!("{tail}-{hash:016x}")
-}
-
-/// The clone URL of a repo on the provider: the repository path
-/// appended to the base endpoint. Also derives the records'
-/// read-only `link` field (row::filesystem_record).
-pub(crate) fn repo_url(endpoint: &str, repo: &str) -> String {
-  // Trim trailing slashes without eating into the scheme
-  // separator: a degenerate `file://` base must yield
-  // `file:///x`, not `file:/x`.
-  let mut base = endpoint.trim();
-  while base.ends_with('/') && !base.ends_with("://") {
-    base = &base[..base.len() - 1];
-  }
-  format!("{base}/{}", repo.trim_matches('/'))
-}
-
-/// Path-component rule shared by source repos and subpaths: `.` /
-/// `..` components could escape a `file://` endpoint's base
-/// directory, and empty components collapse in URLs.
+/// Path-component rule shared by git repos and every kind's
+/// subpaths: `.` / `..` components could escape a `file://`
+/// endpoint's base directory, and empty components collapse in
+/// URLs.
 fn ensure_plain_components(
   value: &str,
   what: &str,
@@ -209,95 +157,15 @@ fn ensure_plain_components(
   Ok(())
 }
 
-/// Normalize and validate a repository path for [repo_url]:
-/// trimmed of surrounding whitespace / slashes, non-empty, plain
-/// components, and none of the characters that would change the
-/// clone URL's meaning.
-pub fn validate_repo(repo: &str) -> mogh_error::Result<String> {
-  let repo = repo.trim().trim_matches('/').to_string();
-  if repo.is_empty() {
-    return Err(
-      anyhow!("A repository path on the provider is required")
-        .status_code(StatusCode::BAD_REQUEST),
-    );
-  }
-  ensure_plain_components(&repo, "repo")?;
-  if repo.chars().any(|c| {
-    c.is_whitespace()
-      || c.is_control()
-      || matches!(c, '?' | '#' | '\\')
-  }) {
-    return Err(
-      anyhow!(
-        "Invalid repo '{repo}': no whitespace or '?', '#', '\\'"
-      )
-      .status_code(StatusCode::BAD_REQUEST),
-    );
-  }
-  Ok(repo)
-}
-
-/// Normalize and validate a source subpath — a repo subfolder or
-/// a single file: trimmed of surrounding whitespace / slashes
-/// (empty = the repo root), plain components.
+/// Normalize and validate a source subpath — a subfolder or a
+/// single file: trimmed of surrounding whitespace / slashes
+/// (empty = the source root), plain components.
 pub fn validate_subpath(subpath: &str) -> mogh_error::Result<String> {
   let subpath = subpath.trim().trim_matches('/').to_string();
   if !subpath.is_empty() {
     ensure_plain_components(&subpath, "subpath")?;
   }
   Ok(subpath)
-}
-
-/// One repo's bare cache directory under the provider's cache
-/// directory.
-fn repo_cache_dir(
-  provider_id: &str,
-  repo: &str,
-) -> std::path::PathBuf {
-  cache_dir(provider_id).join(repo_slug(repo))
-}
-
-/// A git client for one repo on the provider, with its bare cache
-/// under the provider's cache directory.
-pub fn git_client(
-  provider: &FilesystemProviderRecord,
-  repo: &str,
-  token: Option<SecretString>,
-) -> Git {
-  Git::new(
-    &repo_url(&provider.endpoint, repo),
-    token,
-    repo_cache_dir(&provider.id.0, repo),
-  )
-}
-
-/// List a repo's remote refs to verify the endpoint, credential
-/// and repository (source verification, TestFilesystemProvider).
-/// The probe initializes the repo's bare cache as a side effect;
-/// when the repo had no cache yet, it is removed again — probed
-/// repos that never sync (typos, one-off tests) must not
-/// accumulate cache directories.
-pub async fn probe_repo(
-  provider: &FilesystemProviderRecord,
-  repo: &str,
-) -> mogh_error::Result<Vec<(String, String)>> {
-  let token = resolve_token(provider).await?;
-  // The existence check + removal must not race a sync fetching
-  // into the same cache, so the probe holds the provider's sync
-  // lock (no caller holds it: source verification and Test both
-  // probe before any guards).
-  let lock = sync_lock(&provider.id.0);
-  let _guard = lock.lock().await;
-  let cache = repo_cache_dir(&provider.id.0, repo);
-  let existed = tokio::fs::try_exists(&cache).await.unwrap_or(false);
-  let refs = git_client(provider, repo, token).ls_remote().await;
-  if !existed
-    && let Err(e) = tokio::fs::remove_dir_all(&cache).await
-    && e.kind() != std::io::ErrorKind::NotFound
-  {
-    warn!("Failed to remove the probe cache at {cache:?} | {e:#}");
-  }
-  refs.map_err(mogh_error::Error::from)
 }
 
 /// Sync every filesystem sourced from the provider. Failures are
@@ -404,11 +272,12 @@ pub async fn sync_filesystem(
   }
 }
 
-/// Group the sources by repo, fetch each repo once, and reconcile
-/// every source against its fetched commit. Per-source outcomes
-/// land on the source statuses (a repo-level fetch failure stamps
-/// each of its sources); the returned error carries the single
-/// failure's message, or a summary when several failed.
+/// Sync the provider's sources through its kind's module: each
+/// groups them by repo (remote filesystem), fetches each once and
+/// reconciles every source against it. Per-source outcomes land on
+/// the source statuses (a repo-level fetch failure stamps each of
+/// its sources); the returned error carries the single failure's
+/// message, or a summary when several failed.
 async fn fetch_and_sync(
   provider: &FilesystemProviderRecord,
   sources: &[Source],
@@ -429,24 +298,14 @@ async fn fetch_and_sync(
     }
   };
 
-  let mut by_repo: BTreeMap<&str, Vec<&Source>> = BTreeMap::new();
-  for source in sources {
-    by_repo
-      .entry(source.repo.as_str())
-      .or_default()
-      .push(source);
-  }
-
-  // Distinct repos fetch concurrently (each keeps its own bare
-  // cache), so one slow remote does not delay the provider's
-  // other repos; sources within a repo reconcile sequentially.
-  let groups = by_repo.into_iter().map(|(repo, group)| {
-    sync_repo_group(provider, repo, token.clone(), group)
-  });
-  let mut failures: Vec<String> = Vec::new();
-  for outcome in futures_util::future::join_all(groups).await {
-    failures.extend(outcome?);
-  }
+  let failures = match provider.kind {
+    FilesystemProviderKind::Git => {
+      git::sync_sources(provider, token, sources).await?
+    }
+    FilesystemProviderKind::Cicada => {
+      cicada::sync_sources(provider, token, sources).await?
+    }
+  };
 
   match failures.len() {
     0 => Ok(()),
@@ -460,70 +319,6 @@ async fn fetch_and_sync(
       .into(),
     ),
   }
-}
-
-/// Fetch one repo and reconcile every source pointing at it,
-/// recording per-source outcomes. Returns the failure messages
-/// (an unreachable repo fails each of its sources); errors only
-/// on database failures.
-async fn sync_repo_group(
-  provider: &FilesystemProviderRecord,
-  repo: &str,
-  token: Option<SecretString>,
-  group: Vec<&Source>,
-) -> mogh_error::Result<Vec<String>> {
-  let mut failures = Vec::new();
-  let git = git_client(provider, repo, token);
-  let refs = group
-    .iter()
-    .map(|source| GitRef::of(source.git_ref.as_deref()))
-    .collect::<std::collections::HashSet<_>>()
-    .into_iter()
-    .collect::<Vec<_>>();
-  let resolved = match git.fetch(refs).await {
-    Ok(resolved) => resolved,
-    Err(e) => {
-      // An unreachable repo / bad credential fails only the
-      // filesystems sourced from this repo.
-      let message = format!("{e:#}");
-      for source in group {
-        fail_source(provider, source, &message).await?;
-        failures.push(message.clone());
-      }
-      return Ok(failures);
-    }
-  };
-  for source in group {
-    let reference = GitRef::of(source.git_ref.as_deref());
-    // A ref the remote no longer has fails only the sources that
-    // need it; the others still sync.
-    let outcome = match resolved.get(&reference) {
-      Some(commit) => {
-        sync_source(&git, source, commit).await.map(|()| commit)
-      }
-      None => Err(
-        anyhow!(
-          "The remote has no branch or tag named '{reference}'"
-        )
-        .into(),
-      ),
-    };
-    match outcome {
-      Ok(commit) => {
-        query::filesystem_source::update_source_status(
-          source,
-          Ok(commit),
-        )
-        .await?;
-      }
-      Err(e) => {
-        let message = format!("{:#}", e.error);
-        fail_source(provider, source, &message).await?;
-        failures.push(message);
-      }
-    }
-  }
-  Ok(failures)
 }
 
 /// Record (and log) one source's sync failure.
@@ -559,41 +354,103 @@ pub(crate) async fn sync_write_key(
     .await
 }
 
-/// Reconcile one sourced filesystem against the git tree at
-/// `commit`.
-async fn sync_source(
-  git: &Git,
-  source: &Source,
-  commit: &str,
-) -> mogh_error::Result<()> {
-  if source.synced_commit.as_deref() == Some(commit) {
-    return Ok(());
+/// Where a sync reads the content of the files it writes: each
+/// provider kind's own source.
+pub(crate) enum Contents<'a> {
+  /// A git repository's blobs, see [git::GitContents].
+  Git(git::GitContents<'a>),
+  /// A remote Cicada Core's nodes, see [cicada::CicadaContents].
+  Cicada(cicada::CicadaContents<'a>),
+}
+
+/// A file's fetched content, and the marker it is stored under.
+pub(crate) struct Fetched {
+  pub data: Zeroizing<String>,
+  pub marker: String,
+}
+
+impl Contents<'_> {
+  /// The content to write for the file. None skips it (git: a
+  /// non-UTF-8 or oversized blob; Cicada: an oversized file): a
+  /// create is left out, an update keeps the previous content.
+  async fn fetch(
+    &mut self,
+    file: &SyncFile,
+  ) -> mogh_error::Result<Option<Fetched>> {
+    match self {
+      Contents::Git(contents) => contents.fetch(file).await,
+      Contents::Cicada(contents) => contents.fetch(file).await,
+    }
   }
-  let filesystem_id = &source.filesystem;
+
+  /// Checks and prefetches before the plan writes anything.
+  async fn before_writes(
+    &mut self,
+    plan: &SyncPlan,
+  ) -> mogh_error::Result<()> {
+    match self {
+      Contents::Git(_) => Ok(()),
+      Contents::Cicada(contents) => {
+        contents.before_writes(plan).await
+      }
+    }
+  }
+
+  /// Whether a file's failed fetch is recorded and skipped (the
+  /// others still apply) rather than failing the sync.
+  fn isolates_failures(&self) -> bool {
+    matches!(self, Contents::Cicada(_))
+  }
+}
+
+/// What a sync loads before it plans: the key the files encrypt
+/// under (checked usable, so an unusable key fails the source
+/// before any changes) and the filesystem's current nodes.
+pub(crate) struct Prepared {
+  encryption_key: EncryptionKeyId,
+  nodes: Vec<NodeListItem>,
+}
+
+pub(crate) async fn prepare(
+  source: &Source,
+) -> mogh_error::Result<Prepared> {
   // Excludes archived filesystems: the provider sync never lists
   // them, and an explicit refresh of one surfaces a source error.
   let filesystem =
-    query::filesystem::get_filesystem(filesystem_id.0.clone())
+    query::filesystem::get_filesystem(source.filesystem.0.clone())
       .await
       .map_err(|e| {
         e.error
           .context("Filesystem is archived or no longer exists")
       })?;
-
-  // The key every synced file encrypts under; loaded up front so
-  // an unusable key fails the source before any changes.
   let encryption_key = sync_write_key(&filesystem).await?;
   encryption_keys()
     .get_or_insert(&encryption_key.0)
     .await
     .map_err(|e| e.error.context("Encryption key is not usable"))?;
-
-  let desired = git
-    .tree(commit.to_string(), source.subpath.clone())
-    .await
-    .map_err(mogh_error::Error::from)?;
   let nodes =
-    query::node::list_filesystem_nodes(filesystem_id).await?;
+    query::node::list_filesystem_nodes(&source.filesystem).await?;
+  Ok(Prepared {
+    encryption_key,
+    nodes,
+  })
+}
+
+/// Reconcile the filesystem's nodes (as [prepare]d) against the
+/// desired tree. Returns the files whose content could not be
+/// fetched (Cicada: each skipped, keeping its previous content,
+/// while the others apply); git fails the sync instead.
+pub(crate) async fn apply_tree(
+  source: &Source,
+  prepared: Prepared,
+  desired: Vec<SyncFile>,
+  contents: &mut Contents<'_>,
+) -> mogh_error::Result<Vec<String>> {
+  let filesystem_id = &source.filesystem;
+  let Prepared {
+    encryption_key,
+    nodes,
+  } = prepared;
   // A partially rotated filesystem key survives content updates:
   // each updated file re-encrypts under its own current key, and
   // the filesystem-wide rotation converges the stragglers.
@@ -607,11 +464,13 @@ async fn sync_source(
     })
     .collect();
   let actual = reconcile::paths_by_node(&nodes);
-  let plan = reconcile::plan(&actual, &desired);
-  let changed = !plan.archive.is_empty()
-    || !plan.create_folders.is_empty()
-    || !plan.create_files.is_empty()
-    || !plan.update_files.is_empty();
+  let plan = reconcile::plan(&actual, &desired)
+    .map_err(mogh_error::Error::from)?;
+  if plan.is_empty() {
+    return Ok(Vec::new());
+  }
+  contents.before_writes(&plan).await?;
+  let mut failures = Vec::new();
 
   // Archives first (freeing conflicting names), then folders
   // shallow-first, then files.
@@ -658,14 +517,16 @@ async fn sync_source(
   }
 
   for file in plan.create_files {
-    // Read the blob before creating the node: non-UTF-8 (or
-    // oversized) blobs are skipped entirely.
-    let Some(contents) = git
-      .blob(file.oid.clone())
-      .await
-      .map_err(mogh_error::Error::from)?
-    else {
-      continue;
+    // Read the content before creating the node: non-UTF-8 (or
+    // oversized) files are skipped entirely.
+    let fetched = match contents.fetch(&file).await {
+      Ok(Some(fetched)) => fetched,
+      Ok(None) => continue,
+      Err(e) if contents.isolates_failures() => {
+        failures.push(format!("'{}': {:#}", file.path, e.error));
+        continue;
+      }
+      Err(e) => return Err(e),
     };
     let parent = parent_of(&folder_inodes, &file.path)?;
     let name = file
@@ -679,7 +540,7 @@ async fn sync_source(
     // without its contents.
     let id = NodeId::from_u128(new_id().as_u128());
     let data =
-      encrypt_data(&encryption_key.0, contents.as_bytes(), &id.0)
+      encrypt_data(&encryption_key.0, fetched.data.as_bytes(), &id.0)
         .await?;
     query::node::create_file_node(
       CreateNodeQuery {
@@ -687,55 +548,66 @@ async fn sync_source(
         parent,
         name,
         kind: NodeKind::File,
-        perm: reconcile::desired_perm(&file),
+        perm: file.perm,
         checkpointing: None,
-        interpolation: None,
+        interpolation: file.interpolation,
       },
       CreateNodeData {
         id,
         encryption_key: encryption_key.clone(),
         data,
-        size: contents.len() as u64,
+        size: fetched.data.len() as u64,
         checkpoint: None,
-        synced_oid: Some(file.oid.clone()),
+        synced_oid: Some(fetched.marker),
       },
     )
     .await?;
   }
 
   for (id, file) in plan.update_files {
-    let Some(contents) = git
-      .blob(file.oid.clone())
-      .await
-      .map_err(mogh_error::Error::from)?
-    else {
-      // The blob became non-UTF-8: keep the previous contents.
-      continue;
+    let fetched = match contents.fetch(&file).await {
+      Ok(Some(fetched)) => fetched,
+      // Became non-UTF-8 / oversized: keep the previous contents.
+      Ok(None) => continue,
+      Err(e) if contents.isolates_failures() => {
+        failures.push(format!("'{}': {:#}", file.path, e.error));
+        continue;
+      }
+      Err(e) => return Err(e),
     };
     let node_key =
       key_by_node.get(&id.0).unwrap_or(&encryption_key).clone();
     let data =
-      encrypt_data(&node_key.0, contents.as_bytes(), &id.0).await?;
+      encrypt_data(&node_key.0, fetched.data.as_bytes(), &id.0)
+        .await?;
     query::node::update_node_from_sync(
       id,
       node_key,
       data,
-      contents.len() as u64,
-      &file.oid,
-      reconcile::desired_perm(&file),
+      fetched.data.len() as u64,
+      &fetched.marker,
+      file.perm,
+      file.interpolation,
     )
     .await?;
   }
 
-  if changed {
-    crate::ws::events::publish(
-      cicada_client::api::ws::ChangeEvent::FilesystemChanged {
-        id: filesystem_id.clone(),
-      },
-    );
+  for (id, file) in plan.update_meta {
+    query::node::update_node_meta_from_sync(
+      id,
+      file.perm,
+      file.interpolation,
+    )
+    .await?;
   }
 
-  Ok(())
+  crate::ws::events::publish(
+    cicada_client::api::ws::ChangeEvent::FilesystemChanged {
+      id: filesystem_id.clone(),
+    },
+  );
+
+  Ok(failures)
 }
 
 /// The background sync loop: every tick, sync the providers whose

@@ -13,12 +13,17 @@ use secrecy::{ExposeSecret as _, SecretString};
 use serde::Deserialize;
 use serde_json::json;
 
+use futures_util::{StreamExt as _, TryStreamExt as _, stream};
+
 use crate::clients::{
-  ProviderCredential, ensure_success, http_client,
+  FAN_OUT, ProviderCredential, ensure_success, http_client,
 };
 
 /// The KV field holding a Vault encryption key's base64url master key.
 const KEY_FIELD: &str = "key";
+
+/// The default `field` read from each KV secret in Path mode.
+pub const DEFAULT_FIELD: &str = "value";
 
 const TOKEN_HEADER: &str = "X-Vault-Token";
 
@@ -259,6 +264,88 @@ impl Vault {
         .and_then(|mut data| data.remove(field))
         .map(json_value),
     )
+  }
+
+  /// The Path mode name enumeration: the names listed under the
+  /// configured location, filtered like a request batch — a listed
+  /// name Cicada would refuse to request must not be exported
+  /// either.
+  pub async fn path_mode_names(
+    &self,
+    mapping_name: &str,
+  ) -> mogh_error::anyhow::Result<Vec<String>> {
+    let listed = self.list_names().await?;
+    Ok(split_path_names(&listed, mapping_name).0)
+  }
+
+  /// The Path mode remote state: each listed name's KV metadata
+  /// (see [Vault::read_kv_metadata]), at most [FAN_OUT] reads in
+  /// flight. Names whose secret disappeared between the listing
+  /// and the read are left out.
+  pub async fn path_states(
+    &self,
+    mapping_name: &str,
+  ) -> mogh_error::anyhow::Result<Vec<(String, String)>> {
+    let names = self.path_mode_names(mapping_name).await?;
+    // Collected before streaming: a lazily mapped iterator leaves
+    // the future type higher-ranked over the name borrow, which
+    // the spawned callers cannot prove Send.
+    let reads = names
+      .iter()
+      .map(|name| {
+        let vault = &self;
+        async move {
+          let state = vault.read_kv_metadata(Some(name)).await?;
+          Ok::<_, mogh_error::anyhow::Error>(
+            state.map(|state| (name.clone(), state)),
+          )
+        }
+      })
+      .collect::<Vec<_>>();
+    Ok(
+      stream::iter(reads)
+        .buffer_unordered(FAN_OUT)
+        .try_collect::<Vec<_>>()
+        .await?
+        .into_iter()
+        .flatten()
+        .collect(),
+    )
+  }
+
+  /// The Path mode values for a batch of names, reading `field`
+  /// (default [DEFAULT_FIELD]) from each, at most [FAN_OUT] calls
+  /// in flight. A name that cannot be a KV path is never sent, and
+  /// comes back missing (None) like any name the store does not
+  /// hold.
+  pub async fn path_values(
+    &self,
+    names: &[String],
+    field: Option<&str>,
+    mapping_name: &str,
+  ) -> mogh_error::anyhow::Result<
+    Vec<(String, Option<Zeroizing<String>>)>,
+  > {
+    let field = field.unwrap_or(DEFAULT_FIELD);
+    let (names, invalid) = split_path_names(names, mapping_name);
+    // Collected before streaming, see [Vault::path_states].
+    let reads = names
+      .iter()
+      .map(|name| {
+        let vault = &self;
+        async move {
+          let value = vault.fetch_value(name, field).await?;
+          Ok::<_, mogh_error::anyhow::Error>((name.clone(), value))
+        }
+      })
+      .collect::<Vec<_>>();
+    let mut values: Vec<(String, Option<Zeroizing<String>>)> =
+      stream::iter(reads)
+        .buffer_unordered(FAN_OUT)
+        .try_collect()
+        .await?;
+    values.extend(invalid.into_iter().map(|name| (name, None)));
+    Ok(values)
   }
 
   /// Store a base64url encoded master key as the KV secret at the
@@ -598,6 +685,40 @@ impl Vault {
 /// "." nor ".." — nesting itself is fine (`ok/sub` is a legitimate
 /// KV path), Path mode simply never *enumerates* nested names
 /// (see [Vault::list_names]).
+/// Split a Path mode batch into the names a mapping may be asked
+/// for and the ones it may not (see [valid_path_mode_name]). A
+/// name is interpolated into the KV path, so
+/// `${../team-b/db-password}` would otherwise read outside the
+/// location the mapping scopes the environment to.
+///
+/// An invalid name never reaches the store and resolves as a
+/// missing secret (the interpolation missing behaviors apply), so
+/// a mistyped placeholder behaves the same as a name the store
+/// does not hold. One warning per batch names them all.
+/// `mapping_name` names the secret mapping in it.
+///
+/// Barbican Path mode needs none of this, since the name travels
+/// as a query parameter and is exact-matched client-side.
+fn split_path_names(
+  names: &[String],
+  mapping_name: &str,
+) -> (Vec<String>, Vec<String>) {
+  let (valid, invalid): (Vec<_>, Vec<_>) = names
+    .iter()
+    .cloned()
+    .partition(|name| valid_path_mode_name(name));
+  if !invalid.is_empty() {
+    warn!(
+      "Secret mapping '{mapping_name}' | {} secret name(s) are not \
+      valid Vault KV names and were not requested (treated as \
+      missing): {}",
+      invalid.len(),
+      invalid.join(", ")
+    );
+  }
+  (valid, invalid)
+}
+
 pub fn valid_path_mode_name(name: &str) -> bool {
   !name.is_empty()
     && !name.contains(['%', '?', '#'])
@@ -747,6 +868,27 @@ mod tests {
     assert!(!valid_path_mode_name("%2e%2e"));
     assert!(!valid_path_mode_name("a?list=true"));
     assert!(!valid_path_mode_name("a#b"));
+  }
+
+  /// Names that escape the location are split off a Path mode
+  /// batch (never requested, resolved as missing).
+  #[test]
+  fn path_mode_batches_split_off_invalid_names() {
+    let names = [
+      "ok",
+      "ok/sub",
+      "../team-b/db-password",
+      "a//b",
+      "a/./b",
+      "%2e%2e",
+    ]
+    .map(String::from);
+    let (valid, invalid) = split_path_names(&names, "vault-prod");
+    assert_eq!(valid, vec!["ok", "ok/sub"]);
+    assert_eq!(
+      invalid,
+      vec!["../team-b/db-password", "a//b", "a/./b", "%2e%2e"]
+    );
   }
 
   #[test]

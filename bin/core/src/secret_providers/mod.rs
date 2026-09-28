@@ -1,5 +1,6 @@
-//! External secret resolution (Vault / OpenBao, Barbican) during
-//! file interpolation. The resolution unit is a secret mapping —
+//! External secret resolution (Vault / OpenBao, Barbican, another
+//! Cicada Core) during file interpolation. The resolution unit is
+//! a secret mapping —
 //! the remote location (mode + path) — resolved through its
 //! provider's connection (endpoint + credential), with a TTL
 //! memory cache per mapping.
@@ -13,54 +14,14 @@ use cicada_client::entities::{
   secret_provider::{SecretProviderKind, SecretProviderRecord},
 };
 use dashmap::DashMap;
-use futures_util::{StreamExt as _, TryStreamExt as _, stream};
 use mogh_encryption::Zeroizing;
 use mogh_error::anyhow::{Context as _, anyhow};
 use secrecy::SecretString;
 
-use crate::clients::{ProviderCredential, barbican::Barbican, vault};
+use crate::clients::{
+  ProviderCredential, barbican::Barbican, cicada, vault,
+};
 use crate::encryption::decrypt_string;
-
-/// The default `field` read from each KV secret in Vault Path mode.
-pub const DEFAULT_VAULT_FIELD: &str = "value";
-
-/// Concurrent per-name remote calls of one Path mode batch, so a
-/// file referencing hundreds of names does not open hundreds of
-/// connections to the store at once.
-const FAN_OUT: usize = 8;
-
-/// Split Path mode names into the ones a Vault mapping may be
-/// asked for and the ones it may not (see
-/// [vault::valid_path_mode_name]). A name is interpolated into the
-/// KV path, so `${../team-b/db-password}` would otherwise read
-/// outside the location the mapping scopes the environment to.
-///
-/// An invalid name never reaches the provider and resolves as a
-/// missing secret (the interpolation missing behaviors apply), so
-/// a mistyped placeholder behaves the same as a name the store
-/// does not hold. One warning per batch names them all.
-///
-/// Barbican Path mode needs none of this, since the name travels as a
-/// query parameter and is exact-matched client-side.
-fn split_path_names(
-  names: &[String],
-  mapping: &SecretMappingRecord,
-) -> (Vec<String>, Vec<String>) {
-  let (valid, invalid): (Vec<_>, Vec<_>) = names
-    .iter()
-    .cloned()
-    .partition(|name| vault::valid_path_mode_name(name));
-  if !invalid.is_empty() {
-    warn!(
-      "Secret mapping '{}' | {} secret name(s) are not valid Vault \
-      KV names and were not requested (treated as missing): {}",
-      mapping.name,
-      invalid.len(),
-      invalid.join(", ")
-    );
-  }
-  (valid, invalid)
-}
 
 /// Resolve the provider's credential source: decrypt the stored
 /// inline credential, or point at the `token_path` file.
@@ -98,6 +59,32 @@ async fn resolve_credential(
   }
 }
 
+/// The client of a Cicada provider (the remote Core).
+fn remote_cicada(
+  provider: &SecretProviderRecord,
+  credential: ProviderCredential,
+) -> mogh_error::anyhow::Result<cicada::RemoteCicada> {
+  cicada::RemoteCicada::for_provider(
+    &provider.id.0,
+    &provider.endpoint,
+    provider.credential_id.as_deref(),
+    credential,
+  )
+}
+
+/// Cicada mappings resolve a whole remote environment (validation
+/// refuses Path mode on them).
+fn cicada_map_mode_only() -> mogh_error::Error {
+  anyhow!("Cicada secret mappings support Map mode only").into()
+}
+
+/// How long a Cicada mapping's failure (unreachable remote, a
+/// volatile remote state, a refused credential) is served from the
+/// cache: device fingerprint polls and interpolations then do not
+/// fan every read out to the remote (and on through its own
+/// providers) while it fails.
+const MAX_FAILURE_TTL: Duration = Duration::from_secs(30);
+
 /// The fetched values, wiped when dropped (from the caches on
 /// invalidation / expiry, from the resolution maps when the
 /// interpolation is done).
@@ -118,6 +105,9 @@ pub struct ProviderCache {
   /// Remote state descriptions (change detection), see
   /// [mapping_remote_state].
   remote_states: DashMap<String, (Vec<(String, String)>, Instant)>,
+  /// Cicada mapping failures (by mapping id, then which call:
+  /// "map" / "state"), see [MAX_FAILURE_TTL].
+  failures: DashMap<(String, &'static str), (String, Instant)>,
   /// Bumped by [ProviderCache::invalidate]. A fetch started under
   /// the old config checks its generation before caching, so an
   /// in-flight result cannot repopulate the cache with values the
@@ -135,6 +125,46 @@ impl ProviderCache {
     self.values.remove(mapping_id);
     self.listings.remove(mapping_id);
     self.remote_states.remove(mapping_id);
+    self.failures.retain(|(id, _), _| id != mapping_id);
+  }
+
+  /// A cached Cicada failure of the call, still fresh.
+  fn failure(
+    &self,
+    mapping_id: &str,
+    call: &'static str,
+    ttl: Duration,
+  ) -> Option<mogh_error::Error> {
+    let entry = self.failures.get(&(mapping_id.to_string(), call))?;
+    let (message, at) = entry.value();
+    (at.elapsed() < ttl.min(MAX_FAILURE_TTL))
+      .then(|| anyhow!("{message} (cached failure)").into())
+  }
+
+  /// Cache a Cicada call's failure, unless it is a hop limit
+  /// refusal or seen while serving a forwarded request (both
+  /// depend on the request, not the remote), or the mapping was
+  /// invalidated meanwhile.
+  fn remember_failure(
+    &self,
+    mapping_id: &str,
+    call: &'static str,
+    generation: u64,
+    error: &mogh_error::Error,
+  ) {
+    // A failure seen while serving a request that came through
+    // other Cores may be the remaining hop budget's (the header is
+    // the caller's to set), never the remote's own.
+    if cicada::is_hop_limit(&error.error)
+      || cicada::current_hops() > 0
+      || generation != self.generation(mapping_id)
+    {
+      return;
+    }
+    self.failures.insert(
+      (mapping_id.to_string(), call),
+      (format!("{:#}", error.error), Instant::now()),
+    );
   }
 
   fn generation(&self, mapping_id: &str) -> u64 {
@@ -152,12 +182,13 @@ pub fn provider_cache() -> &'static ProviderCache {
 }
 
 /// Drop the cached values of every mapping on the provider, and
-/// its reused AppRole token (provider-level config / credential
-/// changes, archive, purge).
+/// its reused AppRole / Cicada api tokens (provider-level config /
+/// credential changes, archive, purge).
 pub async fn invalidate_provider_mappings(
   provider: &cicada_client::entities::secret_provider::SecretProviderId,
 ) {
   vault::forget_token(&provider.0);
+  cicada::forget_tokens(&provider.0);
   match crate::db::query::secret_mapping::mapping_ids_for_provider(
     provider,
   )
@@ -287,16 +318,13 @@ async fn cached_names(
   let credential = resolve_credential(provider).await?;
   let names = match provider.kind {
     SecretProviderKind::Vault => {
-      let listed = vault::Vault::from_provider(
+      vault::Vault::from_provider(
         provider,
         &mapping.path,
         credential,
       )?
-      .list_names()
-      .await?;
-      // The store's own listing is filtered too: a name Cicada
-      // would refuse to request must not be exported either.
-      split_path_names(&listed, mapping).0
+      .path_mode_names(&mapping.name)
+      .await?
     }
     SecretProviderKind::Barbican => {
       Barbican::from_provider(provider, credential)?
@@ -305,6 +333,7 @@ async fn cached_names(
         .list_secret_names(&mapping.path)
         .await?
     }
+    SecretProviderKind::Cicada => return Err(cicada_map_mode_only()),
   };
   // A concurrent invalidate means this listing ran under the old
   // config: serve the names but do not cache them.
@@ -334,70 +363,19 @@ pub async fn mapping_remote_state(
   {
     return Ok(entry.value().0.clone());
   }
+  if provider.kind == SecretProviderKind::Cicada
+    && let Some(failure) = cache.failure(&mapping.id.0, "state", ttl)
+  {
+    return Err(failure);
+  }
   let generation = cache.generation(&mapping.id.0);
-  let credential = resolve_credential(provider).await?;
-  let mut state = match provider.kind {
-    SecretProviderKind::Vault => {
-      let vault = vault::Vault::from_provider(
-        provider,
-        &mapping.path,
-        credential,
-      )?;
-      match mapping.mode {
-        SecretMappingMode::Map => vault
-          .read_kv_metadata(None)
-          .await?
-          .map(|state| vec![(mapping.path.clone(), state)])
-          .unwrap_or_default(),
-        SecretMappingMode::Path => {
-          let names =
-            split_path_names(&vault.list_names().await?, mapping).0;
-          // Collected before streaming: a lazily mapped iterator
-          // leaves the future type higher-ranked over the name
-          // borrow, which the spawned callers cannot prove Send.
-          let reads = names
-            .iter()
-            .map(|name| {
-              let vault = &vault;
-              async move {
-                let state =
-                  vault.read_kv_metadata(Some(name)).await?;
-                Ok::<_, mogh_error::anyhow::Error>(
-                  state.map(|state| (name.clone(), state)),
-                )
-              }
-            })
-            .collect::<Vec<_>>();
-          stream::iter(reads)
-            .buffer_unordered(FAN_OUT)
-            .try_collect::<Vec<_>>()
-            .await
-            .map_err(mogh_error::Error::from)?
-            .into_iter()
-            .flatten()
-            .collect()
-        }
-      }
-    }
-    SecretProviderKind::Barbican => {
-      let session = Barbican::from_provider(provider, credential)?
-        .session()
-        .await?;
-      let meta = session.list_meta(Some(&mapping.path)).await?;
-      match mapping.mode {
-        // The newest secret with the exact name is the one served.
-        SecretMappingMode::Map => meta
-          .into_iter()
-          .find(|(name, _)| *name == mapping.path)
-          .map(|(name, secret_ref)| vec![(name, secret_ref)])
-          .unwrap_or_default(),
-        SecretMappingMode::Path => meta
-          .into_iter()
-          .filter(|(name, _)| name.starts_with(&mapping.path))
-          .collect(),
-      }
-    }
-  };
+  let state = remote_state(mapping, provider).await;
+  if provider.kind == SecretProviderKind::Cicada
+    && let Err(e) = &state
+  {
+    cache.remember_failure(&mapping.id.0, "state", generation, e);
+  }
+  let mut state = state?;
   state.sort();
   // The content caches (maps / values / listings) expire on their
   // own clocks. When the remote state moved, they can still be
@@ -426,6 +404,72 @@ pub async fn mapping_remote_state(
   Ok(state)
 }
 
+/// [mapping_remote_state] fetched from the remote store.
+async fn remote_state(
+  mapping: &SecretMappingRecord,
+  provider: &SecretProviderRecord,
+) -> mogh_error::Result<Vec<(String, String)>> {
+  let credential = resolve_credential(provider).await?;
+  let state = match provider.kind {
+    SecretProviderKind::Vault => {
+      let vault = vault::Vault::from_provider(
+        provider,
+        &mapping.path,
+        credential,
+      )?;
+      match mapping.mode {
+        SecretMappingMode::Map => vault
+          .read_kv_metadata(None)
+          .await?
+          .map(|state| vec![(mapping.path.clone(), state)])
+          .unwrap_or_default(),
+        SecretMappingMode::Path => {
+          vault.path_states(&mapping.name).await?
+        }
+      }
+    }
+    SecretProviderKind::Barbican => {
+      let session = Barbican::from_provider(provider, credential)?
+        .session()
+        .await?;
+      let meta = session.list_meta(Some(&mapping.path)).await?;
+      match mapping.mode {
+        // The newest secret with the exact name is the one served.
+        SecretMappingMode::Map => meta
+          .into_iter()
+          .find(|(name, _)| *name == mapping.path)
+          .map(|(name, secret_ref)| vec![(name, secret_ref)])
+          .unwrap_or_default(),
+        SecretMappingMode::Path => meta
+          .into_iter()
+          .filter(|(name, _)| name.starts_with(&mapping.path))
+          .collect(),
+      }
+    }
+    // The remote's own fingerprint of the environment (ancestors,
+    // own secrets, and its mappings' remote states): metadata only,
+    // unaudited on the remote. A volatile one cannot vouch for the
+    // values, so it makes the local fingerprint volatile too.
+    SecretProviderKind::Cicada => {
+      let fingerprint = remote_cicada(provider, credential)?
+        .environments_fingerprint(std::slice::from_ref(&mapping.path))
+        .await?;
+      if fingerprint.volatile {
+        return Err(
+          anyhow!(
+            "The remote Cicada Core reports a volatile fingerprint \
+            for '{}'",
+            mapping.path
+          )
+          .into(),
+        );
+      }
+      vec![(mapping.path.clone(), fingerprint.fingerprint)]
+    }
+  };
+  Ok(state)
+}
+
 /// The mapping's Map mode map, from cache or fetched fresh.
 async fn cached_map(
   mapping: &SecretMappingRecord,
@@ -438,9 +482,22 @@ async fn cached_map(
   {
     return Ok(entry.value().0.clone());
   }
+  if provider.kind == SecretProviderKind::Cicada
+    && let Some(failure) = cache.failure(&mapping.id.0, "map", ttl)
+  {
+    return Err(failure);
+  }
   let generation = cache.generation(&mapping.id.0);
-  let credential = resolve_credential(provider).await?;
-  let map = fetch_map(mapping, provider, credential).await?;
+  let map = match resolve_credential(provider).await {
+    Ok(credential) => fetch_map(mapping, provider, credential).await,
+    Err(e) => Err(e),
+  };
+  if provider.kind == SecretProviderKind::Cicada
+    && let Err(e) = &map
+  {
+    cache.remember_failure(&mapping.id.0, "map", generation, e);
+  }
+  let map = map?;
   // A concurrent invalidate means this fetch ran under the old
   // config: serve the map but do not cache it.
   if generation == cache.generation(&mapping.id.0) {
@@ -479,12 +536,19 @@ pub async fn fetch_map(
         })?;
       parse_map(&payload)
     }
+    // The remote environment's full resolved view: ancestors, own
+    // secrets and its mappings' values. Empty is an empty map.
+    SecretProviderKind::Cicada => Ok(
+      remote_cicada(provider, credential)?
+        .environment_secrets(&mapping.path)
+        .await?,
+    ),
   }
 }
 
 /// Fetch Path mode values for the names, sharing one session /
-/// client across the batch, at most [FAN_OUT] calls in flight.
-/// Missing names come back as None.
+/// client across the batch, a bounded number of calls in flight
+/// ([crate::clients::FAN_OUT]). Missing names come back as None.
 async fn fetch_values(
   mapping: &SecretMappingRecord,
   provider: &SecretProviderRecord,
@@ -492,56 +556,23 @@ async fn fetch_values(
   credential: ProviderCredential,
 ) -> mogh_error::Result<Vec<(String, Option<SecretValue>)>> {
   match provider.kind {
-    SecretProviderKind::Vault => {
-      let vault = vault::Vault::from_provider(
+    SecretProviderKind::Vault => Ok(
+      vault::Vault::from_provider(
         provider,
         &mapping.path,
         credential,
-      )?;
-      let field =
-        mapping.field.as_deref().unwrap_or(DEFAULT_VAULT_FIELD);
-      // A name that cannot be a KV path is never sent, and comes
-      // back missing (None) like any name the store does not hold.
-      let (names, invalid) = split_path_names(names, mapping);
-      // Collected before streaming, see [mapping_remote_state].
-      let reads = names
-        .iter()
-        .map(|name| {
-          let vault = &vault;
-          async move {
-            let value = vault.fetch_value(name, field).await?;
-            Ok::<_, mogh_error::Error>((name.clone(), value))
-          }
-        })
-        .collect::<Vec<_>>();
-      let mut values: Vec<(String, Option<SecretValue>)> =
-        stream::iter(reads)
-          .buffer_unordered(FAN_OUT)
-          .try_collect()
-          .await?;
-      values.extend(invalid.into_iter().map(|name| (name, None)));
-      Ok(values)
-    }
-    SecretProviderKind::Barbican => {
-      let barbican = Barbican::from_provider(provider, credential)?;
-      let session = barbican.session().await?;
-      let reads = names
-        .iter()
-        .map(|name| {
-          let session = &session;
-          let secret_name = format!("{}{name}", mapping.path);
-          async move {
-            let value =
-              session.fetch_secret_by_name(&secret_name).await?;
-            Ok((name.clone(), value))
-          }
-        })
-        .collect::<Vec<_>>();
-      stream::iter(reads)
-        .buffer_unordered(FAN_OUT)
-        .try_collect()
-        .await
-    }
+      )?
+      .path_values(names, mapping.field.as_deref(), &mapping.name)
+      .await?,
+    ),
+    SecretProviderKind::Barbican => Ok(
+      Barbican::from_provider(provider, credential)?
+        .session()
+        .await?
+        .path_values(&mapping.path, names)
+        .await?,
+    ),
+    SecretProviderKind::Cicada => Err(cicada_map_mode_only()),
   }
 }
 
@@ -577,6 +608,21 @@ pub async fn probe_provider(
         .await?
         .probe()
         .await?
+    }
+    SecretProviderKind::Cicada => {
+      // A candidate (a credential not stored yet, or a provider not
+      // created yet) must neither be served from nor populate the
+      // stored provider's tokens.
+      let remote = if overridden || provider.id.0.is_empty() {
+        cicada::RemoteCicada::candidate(
+          &provider.endpoint,
+          provider.credential_id.as_deref(),
+          credential,
+        )?
+      } else {
+        remote_cicada(provider, credential)?
+      };
+      remote.probe().await?
     }
   }
   Ok(())
@@ -682,42 +728,6 @@ mod tests {
     assert!(cache.listings.get("m").is_none());
     assert!(cache.remote_states.get("m").is_none());
     assert_eq!(cache.generation("m"), generation + 1);
-  }
-
-  #[test]
-  fn path_mode_names_that_escape_the_location_are_not_requested() {
-    use cicada_client::entities::{
-      environment::EnvironmentId, secret_mapping::SecretMappingId,
-      secret_provider::SecretProviderId,
-    };
-    let mapping = SecretMappingRecord {
-      id: SecretMappingId(String::from("secmap_test")),
-      name: String::from("vault-prod"),
-      environment: EnvironmentId(String::from("env_test")),
-      environment_name: String::from("prod"),
-      provider: SecretProviderId(String::from("secprov_test")),
-      position: 0,
-      mode: SecretMappingMode::Path,
-      path: String::from("kv/prod"),
-      field: None,
-      created_at: Default::default(),
-      updated_at: Default::default(),
-    };
-    let names = [
-      "ok",
-      "ok/sub",
-      "../team-b/db-password",
-      "a//b",
-      "a/./b",
-      "%2e%2e",
-    ]
-    .map(String::from);
-    let (valid, invalid) = split_path_names(&names, &mapping);
-    assert_eq!(valid, vec!["ok", "ok/sub"]);
-    assert_eq!(
-      invalid,
-      vec!["../team-b/db-password", "a//b", "a/./b", "%2e%2e"]
-    );
   }
 
   #[test]

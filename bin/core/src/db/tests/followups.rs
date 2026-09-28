@@ -271,6 +271,7 @@ pub(super) async fn host_path_gate_suite() {
   let create_fp =
     |name: &str, endpoint: &str, token: Option<&str>| {
       CreateFilesystemProvider {
+        credential_id: None,
         name: String::from(name),
         kind: Some(FilesystemProviderKind::Git),
         endpoint: String::from(endpoint),
@@ -324,6 +325,7 @@ pub(super) async fn host_path_gate_suite() {
   let update_fp = |id: &cicada_client::entities::filesystem_provider::FilesystemProviderId,
                    endpoint: Option<&str>,
                    token: Option<&str>| UpdateFilesystemProvider {
+    credential_id: None,
     id: id.clone(),
     name: None,
     endpoint: endpoint.map(String::from),
@@ -566,6 +568,7 @@ pub(super) async fn lookup_and_validation_suite() {
     );
     assert!(format!("{:#}", err.error).contains(field));
     let err = UpdateFilesystem {
+      source_environments: None,
       id: fs.id.clone(),
       name: None,
       checkpointing,
@@ -1070,6 +1073,7 @@ pub(super) async fn lock_races_suite() {
   .unwrap();
   // `moving` lives on `other` for the move back below.
   let moving = ek::update_encryption_key(UpdateEncryptionKey {
+    kms: None,
     cipher: None,
     id: moving.id.clone(),
     name: None,
@@ -1106,6 +1110,7 @@ pub(super) async fn lock_races_suite() {
   )));
   let moved =
     tokio::spawn(ek::update_encryption_key(UpdateEncryptionKey {
+      kms: None,
       cipher: None,
       id: moving.id.clone(),
       name: None,
@@ -1154,6 +1159,7 @@ pub(super) async fn lock_races_suite() {
   // move: neither checked nor locked, a rename alongside it goes
   // through.
   let renamed = ek::update_encryption_key(UpdateEncryptionKey {
+    kms: None,
     cipher: None,
     id: restoring.id.clone(),
     name: Some(String::from("fu-race-restoring-renamed")),

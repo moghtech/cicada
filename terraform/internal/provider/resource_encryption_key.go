@@ -41,6 +41,7 @@ type encryptionKeyModel struct {
 	KeyId               types.String `tfsdk:"key_id"`
 	Default             types.Bool   `tfsdk:"default"`
 	App                 types.Bool   `tfsdk:"app"`
+	Kms                 types.Bool   `tfsdk:"kms"`
 	UnrotatedAppSecrets types.Int64  `tfsdk:"unrotated_app_secrets"`
 	Initialized         types.Bool   `tfsdk:"initialized"`
 	CreatedAt           types.String `tfsdk:"created_at"`
@@ -64,6 +65,7 @@ func (m *encryptionKeyModel) fromApi(k *client.EncryptionKey) {
 	m.KeyId = types.StringPointerValue(k.KeyId)
 	m.Default = types.BoolValue(k.Default)
 	m.App = types.BoolValue(k.App)
+	m.Kms = types.BoolValue(k.Kms)
 	m.UnrotatedAppSecrets = types.Int64Value(k.UnrotatedAppSecrets)
 	m.Initialized = initializedValue(k)
 	m.CreatedAt = types.StringValue(k.CreatedAt)
@@ -103,8 +105,8 @@ func (r *encryptionKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 			"`Disk` key does too: Core reads and writes the file it names.\n" +
 			"- `Database` keys are stored in the database row itself. This is an **unsafe development option**.\n" +
 			"- `External` keys live in the KMS of a `cicada_key_provider` (`key_provider`, required), which " +
-			"holds the KMS connection and credential. The provider's kind decides the store and what the " +
-			"key's fields mean:\n" +
+			"holds the KMS connection and credential. The provider's kind (`OvhKms` / `Barbican` / `Vault` " +
+			"/ `Cicada`) decides the store and what the key's fields mean:\n" +
 			"  - `OvhKms`: the key is generated inside the OVHcloud KMS and wrapped with the service key " +
 			"`key_id` (needing the `wrapKey` / `unwrapKey` operations), and unwrapped through it on first " +
 			"use after each Cicada Core startup (no initialization step, and database access alone cannot " +
@@ -112,9 +114,14 @@ func (r *encryptionKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 			"  - `Barbican`: the key is stored as a secret in the OpenStack Key Manager, keeping only the " +
 			"secret ref on the database row.\n" +
 			"  - `Vault`: the key is stored as a KV v2 secret at `path` in HashiCorp Vault or OpenBao, " +
-			"keeping only the KV location on the database row.\n\n" +
+			"keeping only the KV location on the database row.\n" +
+			"  - `Cicada`: the key is wrapped by another Cicada Core through its WrapKey api, under the " +
+			"remote encryption key `key_id` (id or name; it must hold the `kms` flag on the remote), " +
+			"keeping only the wrapped blob on the database row, and unwrapped through UnwrapKey on first " +
+			"use after each Cicada Core startup (no initialization step, and database access alone cannot " +
+			"decrypt). A pre-existing `key` is allowed (it is wrapped as is).\n\n" +
 			"Only `name`, `path` (on `Disk` keys), `key_provider` (to a provider of the same kind), `cipher`, " +
-			"`default` and `app` can be changed in place; changing `kind`, `key` or `key_id` (or `path` on an " +
+			"`default`, `app` and `kms` can be changed in place; changing `kind`, `key` or `key_id` (or `path` on an " +
 			"`External` key, whose remote location is fixed at creation) replaces the key.\n\n" +
 			"~> Always set `lifecycle { create_before_destroy = true }` on this resource. Cicada refuses to " +
 			"delete a key that active records still reference, so a rotation must create the new key and re-point every " +
@@ -160,7 +167,8 @@ func (r *encryptionKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 			"key": schema.StringAttribute{
 				MarkdownDescription: "`Disk` / `Database` / `External` kinds only: the base64url encoded 32 byte master key. " +
 					"If omitted, one is generated. For `Disk` keys, and `External` keys on a `Vault` " +
-					"provider, it is only used when the key file / KV secret does not exist yet. " +
+					"provider, it is only used when the key file / KV secret does not exist yet; on a " +
+					"`Barbican` or `Cicada` provider it is stored / wrapped as is. " +
 					"Refused for `External` keys on an `OvhKms` provider (the key is generated inside the KMS; " +
 					"migrate existing data with key rotation instead). The key is never read back from the API.",
 				Optional:      true,
@@ -174,7 +182,7 @@ func (r *encryptionKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 					"(Core reads the file); the provider only sends it when it changes, so other updates " +
 					"of the key work with an admin key. `External` kind: the key's location in the " +
 					"`key_provider`'s KMS, required on a `Vault` provider and refused on " +
-					"`OvhKms` / `Barbican`. `Vault` provider: the KV v2 location " +
+					"`OvhKms` / `Barbican` / `Cicada` (which have no location to name). `Vault` provider: the KV v2 location " +
 					"(`mount/sub/path`) to hold the key. If a secret with a `key` field already exists " +
 					"there, the key is loaded from it, otherwise the key is written to it. The location " +
 					"of an `External` key is fixed at creation and never read back from the API: changing " +
@@ -195,15 +203,18 @@ func (r *encryptionKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 			},
 			"key_provider": schema.StringAttribute{
 				MarkdownDescription: "`External` kind (required): the `cicada_key_provider` (`keyprov_...`) holding " +
-					"the KMS connection and credential; its kind (`OvhKms`, `Barbican` or `Vault`) " +
+					"the KMS connection and credential; its kind (`OvhKms`, `Barbican`, `Vault` or `Cicada`) " +
 					"decides where the key lives. Can be changed in place to another provider of the same kind " +
-					"(eg. the same Vault reached through a different credential); the key's " +
-					"location on the KMS is unchanged.",
+					"(eg. the same Vault reached through a different credential; a `Cicada` key's wrapped blob " +
+					"only unwraps at the remote key that wrapped it, so the new provider must reach the same " +
+					"remote Core); the key's location on the KMS is unchanged.",
 				Optional: true,
 			},
 			"key_id": schema.StringAttribute{
-				MarkdownDescription: "`External` kind on an `OvhKms` provider only (required there): the service " +
-					"key id (UUID) used to wrap the master key.",
+				MarkdownDescription: "`External` kind on an `OvhKms` or `Cicada` provider (required there, " +
+					"refused elsewhere). `OvhKms`: the service key id (UUID) used to wrap the master key. " +
+					"`Cicada`: the remote encryption key — id (`enckey_...`) or name — the master key is " +
+					"wrapped under; it must hold the `kms` flag on the remote Core.",
 				Optional:      true,
 				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
 				Validators:    []validator.String{noSurroundingSpace},
@@ -239,6 +250,20 @@ func (r *encryptionKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 					"config provider). " +
 					"Like `default`, set it on at most one managed key, and a flag set outside Terraform on a " +
 					"managed key is taken back by the next apply unless the configuration sets it too.",
+				Optional: true,
+				Computed: true,
+				Default:  booldefault.StaticBool(false),
+			},
+			"kms": schema.BoolAttribute{
+				MarkdownDescription: "Make this key serve the WrapKey / UnwrapKey api: other Cicada Cores " +
+					"(their `Cicada` kind `cicada_key_provider`s) wrap their `External` keys under it, this " +
+					"Core acting as their KMS. Any enabled user of this Core may call the api naming a " +
+					"flagged key (each call is audited), so flag dedicated keys, not the ones this Core's own " +
+					"data rests under. Any number of keys may hold the flag, and it survives the archive " +
+					"(wrap / unwrap refuse an archived key, and resume on restore). Unsetting it cuts the " +
+					"Cores wrapped under the key off: their keys stop loading. Changing it needs a " +
+					"**super-admin** key, so other updates leave it out; like `default` and `app`, a flag " +
+					"changed outside Terraform is taken back by the next apply.",
 				Optional: true,
 				Computed: true,
 				Default:  booldefault.StaticBool(false),
@@ -280,9 +305,10 @@ func (r *encryptionKeyResource) Create(ctx context.Context, req resource.CreateR
 	}
 	// `path` is the key file of a `Disk` key or the remote location of
 	// an `External` key. Whether an External key needs it (Vault
-	// providers) or refuses it (OvhKms / Barbican) depends on the
-	// provider's kind, which only the server knows; likewise `key_id`
-	// (OvhKms only) and a pre-existing `key` (refused on OvhKms).
+	// providers) or refuses it (OvhKms / Barbican / Cicada) depends on
+	// the provider's kind, which only the server knows; likewise
+	// `key_id` (required on OvhKms / Cicada, refused elsewhere) and a
+	// pre-existing `key` (refused on OvhKms).
 	if kind == "Disk" && plan.Path.IsNull() {
 		res.Diagnostics.AddAttributeError(path.Root("path"), "Path is required for Disk encryption keys",
 			"`Disk` keys load their key from a file on the Cicada Core host at `path`.")
@@ -306,7 +332,7 @@ func (r *encryptionKeyResource) Create(ctx context.Context, req resource.CreateR
 	}
 	if !external && !plan.KeyId.IsNull() {
 		res.Diagnostics.AddAttributeError(path.Root("key_id"), "Key ID is only valid for External encryption keys",
-			"`key_id` (the wrapping service key) only applies to `External` keys on an `OvhKms` provider.")
+			"`key_id` (the wrapping key) only applies to `External` keys on an `OvhKms` or `Cicada` provider.")
 		return
 	}
 	body := map[string]any{
@@ -319,6 +345,7 @@ func (r *encryptionKeyResource) Create(ctx context.Context, req resource.CreateR
 		"key_id":   optString(plan.KeyId),
 		"default":  plan.Default.ValueBool(),
 		"app":      plan.App.ValueBool(),
+		"kms":      plan.Kms.ValueBool(),
 	}
 	// CreateEncryptionKey returns the full record, which includes the key material for
 	// Disk and Database keys; only the entity fields are kept. A key
@@ -409,6 +436,12 @@ func (r *encryptionKeyResource) Update(ctx context.Context, req resource.UpdateR
 	appChanged := !plan.App.Equal(state.App)
 	if appChanged {
 		body["app"] = plan.App.ValueBool()
+	}
+	// `kms` follows the same pattern: changing it needs a super admin
+	// (it opens the key to every enabled user through WrapKey /
+	// UnwrapKey, or cuts wrapped Cores off).
+	if !plan.Kms.Equal(state.Kms) {
+		body["kms"] = plan.Kms.ValueBool()
 	}
 	kind := plan.Kind.ValueString()
 	// `path` can only be sent for Disk kind keys, and only goes out

@@ -63,6 +63,7 @@ pub(super) async fn schema_checks_suite() {
   // 1.1: filesystem provider poll intervals stay within 100 years,
   // so the poller's interval arithmetic stays in range.
   let refused = CreateFilesystemProvider {
+    credential_id: None,
     name: String::from("sc-fp-poll"),
     kind: Some(FilesystemProviderKind::Git),
     endpoint: String::from("https://sc-fp.example.com"),
@@ -81,6 +82,7 @@ pub(super) async fn schema_checks_suite() {
     refused.error
   );
   let refused = CreateFilesystemProvider {
+    credential_id: None,
     name: String::from("sc-fp-poll"),
     kind: Some(FilesystemProviderKind::Git),
     endpoint: String::from("https://sc-fp.example.com"),
@@ -95,6 +97,7 @@ pub(super) async fn schema_checks_suite() {
   .expect_err("u64::MAX is refused");
   assert_eq!(refused.status, StatusCode::BAD_REQUEST);
   let provider = CreateFilesystemProvider {
+    credential_id: None,
     name: String::from("sc-fp-poll"),
     kind: Some(FilesystemProviderKind::Git),
     endpoint: String::from("https://sc-fp.example.com"),
@@ -108,6 +111,7 @@ pub(super) async fn schema_checks_suite() {
   .unwrap();
   assert_eq!(provider.poll_interval_secs, fp::MAX_POLL_INTERVAL_SECS);
   let refused = UpdateFilesystemProvider {
+    credential_id: None,
     id: provider.id.clone(),
     name: None,
     endpoint: None,
@@ -341,6 +345,7 @@ pub(super) async fn schema_checks_suite() {
   );
   let e = fp::create_filesystem_provider(
     fp::CreateFilesystemProviderQuery {
+      credential_id: None,
       id: new_id(),
       name: String::from("sc-fp-stray-key"),
       kind: FilesystemProviderKind::Git,
@@ -510,6 +515,8 @@ pub(super) async fn schema_checks_suite() {
   crate::encryption::encryption_keys().remove(&other.id.0);
   purge_key(&key.id).await;
 
+  cicada_checks().await;
+
   // 2.2: a token's user is its key's user; the table no longer
   // repeats it.
   let user_id: Option<String> = sqlx::query_scalar(
@@ -631,6 +638,24 @@ async fn archived_key_flags(
     .expect_err("the flag never moves onto an archived key");
   assert_eq!(refused.status, StatusCode::CONFLICT);
   assert_eq!(app_holder().await, Some(active_uuid));
+
+  // is_kms is deliberately not in the flags CHECK: the flag
+  // survives the archive (wrap / unwrap refuse an archived key at
+  // the api instead, and resume on restore).
+  sqlx::query(
+    "UPDATE encryption_keys SET is_kms = TRUE WHERE id = $1",
+  )
+  .bind(archived_uuid)
+  .execute(crate::db::pool())
+  .await
+  .expect("is_kms survives the archive");
+  sqlx::query(
+    "UPDATE encryption_keys SET is_kms = FALSE WHERE id = $1",
+  )
+  .bind(archived_uuid)
+  .execute(crate::db::pool())
+  .await
+  .unwrap();
 
   // The CHECK itself, for a writer without the guard: 409 (retry).
   let e = sqlx::query(
@@ -756,4 +781,190 @@ async fn credential_registry_checks() {
   .await
   .unwrap();
   assert_eq!(kind("registry-onboarding-pk2").await, None);
+}
+
+/// The Cicada provider kinds (another Cicada Core): both kind
+/// CHECKs take 'Cicada', a Cicada secret provider carries no
+/// Keystone endpoint, only a Cicada filesystem provider has a
+/// credential id and one always holds a credential, and remote
+/// environments (a rendered source) only go with a provider source
+/// pinning no git ref — every statement releasing a source resets
+/// them.
+async fn cicada_checks() {
+  use cicada_client::api::write::UpdateFilesystem;
+
+  use crate::db::query::filesystem::SourceChange;
+
+  let secret_provider =
+    sp::create_secret_provider(sp::CreateSecretProviderQuery {
+      id: new_id(),
+      name: String::from("sc-sp-cicada"),
+      kind: SecretProviderKind::Cicada,
+      endpoint: String::from("https://sc-cicada.example.com"),
+      auth_endpoint: None,
+      credential_id: Some(String::from("K_sc_cicada_K")),
+      token_path: Some(String::from("/run/secrets/sc-cicada")),
+      encryption_key: None,
+      credential: None,
+      cache_ttl_secs: 60,
+    })
+    .await
+    .unwrap();
+  assert_eq!(secret_provider.kind, SecretProviderKind::Cicada);
+  refused_check(
+    "UPDATE secret_providers SET auth_endpoint = \
+    'https://keystone.example.com' WHERE id = $1",
+    id_uuid(&secret_provider.id).unwrap(),
+    "secret_providers_cicada_no_auth_endpoint",
+  )
+  .await;
+
+  let fp_query = |name: &str, kind: FilesystemProviderKind| {
+    fp::CreateFilesystemProviderQuery {
+      credential_id: None,
+      id: new_id(),
+      name: String::from(name),
+      kind,
+      endpoint: String::from("https://sc-cicada.example.com"),
+      poll_interval_secs: 0,
+      token_path: None,
+      encryption_key: None,
+      credential: None,
+    }
+  };
+  let cicada = fp::create_filesystem_provider(
+    fp::CreateFilesystemProviderQuery {
+      credential_id: Some(String::from("K_sc_cicada_K")),
+      token_path: Some(String::from("/run/secrets/sc-cicada-fp")),
+      ..fp_query("sc-fp-cicada", FilesystemProviderKind::Cicada)
+    },
+  )
+  .await
+  .unwrap();
+  assert_eq!(cicada.kind, FilesystemProviderKind::Cicada);
+  assert_eq!(cicada.credential_id.as_deref(), Some("K_sc_cicada_K"));
+  let cicada_uuid = id_uuid(&cicada.id).unwrap();
+  refused_check(
+    "UPDATE filesystem_providers SET token_path = NULL WHERE id = $1",
+    cicada_uuid,
+    "filesystem_providers_cicada_credential",
+  )
+  .await;
+  // Nor does one become a git provider keeping its credential id.
+  refused_check(
+    "UPDATE filesystem_providers SET kind = 'Git' WHERE id = $1",
+    cicada_uuid,
+    "filesystem_providers_credential_id_kind",
+  )
+  .await;
+  let e = fp::create_filesystem_provider(fp_query(
+    "sc-fp-cicada-bare",
+    FilesystemProviderKind::Cicada,
+  ))
+  .await
+  .expect_err("a Cicada provider holds a credential");
+  let e = conflict_on_unique_violation(e);
+  assert_eq!(e.status, StatusCode::BAD_REQUEST);
+  assert!(
+    format!("{:#}", e.error)
+      .contains("filesystem_providers_cicada_credential"),
+    "{:#}",
+    e.error
+  );
+  let git = fp::create_filesystem_provider(fp_query(
+    "sc-fp-git-id",
+    FilesystemProviderKind::Git,
+  ))
+  .await
+  .unwrap();
+  refused_check(
+    "UPDATE filesystem_providers SET credential_id = 'K_sc_K' \
+    WHERE id = $1",
+    id_uuid(&git.id).unwrap(),
+    "filesystem_providers_credential_id_kind",
+  )
+  .await;
+
+  // Remote environments: not on a local filesystem, not with a git
+  // ref, fine on a provider source without one.
+  let fs = filesystem("sc-fs-envs").await;
+  let fs_uuid = id_uuid(&fs.id).unwrap();
+  refused_check(
+    "UPDATE filesystems SET source_environments = '{app/prod}' \
+    WHERE id = $1",
+    fs_uuid,
+    "filesystems_source_environments",
+  )
+  .await;
+  refused_check(
+    "UPDATE filesystems SET provider = (SELECT id FROM \
+    filesystem_providers WHERE name = 'sc-fp-cicada'), \
+    repo = 'sc-remote', git_ref = 'main', \
+    source_environments = '{app/prod}' WHERE id = $1",
+    fs_uuid,
+    "filesystems_source_environments",
+  )
+  .await;
+  sqlx::query(
+    "UPDATE filesystems SET provider = $2, repo = 'sc-remote', \
+    source_environments = '{app/prod,env_0}' WHERE id = $1",
+  )
+  .bind(fs_uuid)
+  .bind(cicada_uuid)
+  .execute(crate::db::pool())
+  .await
+  .unwrap();
+  let sourced = query::filesystem::get_filesystem(fs.id.0.clone())
+    .await
+    .unwrap();
+  assert_eq!(sourced.source_environments, ["app/prod", "env_0"]);
+  // The derived link names the remote filesystem's page.
+  assert_eq!(
+    sourced.link.as_deref(),
+    Some("https://sc-cicada.example.com/filesystems/sc-remote")
+  );
+  let released = query::filesystem::update_filesystem(
+    &UpdateFilesystem {
+      source_environments: None,
+      id: fs.id.clone(),
+      name: None,
+      checkpointing: None,
+      interpolation: None,
+      encryption_key: None,
+      provider: None,
+      repo: None,
+      git_ref: None,
+      subpath: None,
+      clear_source: Some(true),
+    },
+    SourceChange::Clear,
+  )
+  .await
+  .unwrap();
+  assert!(released.provider.is_none());
+  assert!(released.source_environments.is_empty());
+  // The provider purge releases its sources the same way.
+  sqlx::query(
+    "UPDATE filesystems SET provider = $2, repo = 'sc-remote', \
+    source_environments = '{app/prod}' WHERE id = $1",
+  )
+  .bind(fs_uuid)
+  .bind(cicada_uuid)
+  .execute(crate::db::pool())
+  .await
+  .unwrap();
+  for _ in 0..2 {
+    sp::delete_secret_provider(secret_provider.id.0.clone())
+      .await
+      .unwrap();
+    for id in [&cicada.id, &git.id] {
+      fp::delete_filesystem_provider(id.0.clone()).await.unwrap();
+    }
+  }
+  let released = query::filesystem::get_filesystem(fs.id.0.clone())
+    .await
+    .unwrap();
+  assert!(released.provider.is_none());
+  assert!(released.source_environments.is_empty());
+  purge_fs(&fs.id).await;
 }

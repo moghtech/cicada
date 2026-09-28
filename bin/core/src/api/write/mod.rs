@@ -218,6 +218,94 @@ pub(crate) fn ensure_credential_reentered(
   )
 }
 
+/// The `credential_id` a Cicada provider update leaves: None when
+/// cleared (`clear`: an empty string sent), else the request's
+/// normalized value, else the stored one.
+pub(crate) fn merged_credential_id<'a>(
+  stored: Option<&'a str>,
+  request: Option<&'a str>,
+  clear: bool,
+) -> Option<&'a str> {
+  if clear { None } else { request.or(stored) }
+}
+
+/// Whether a Cicada provider update changes its `credential_id`:
+/// the remote api key, or the auth mode (set = api key, cleared =
+/// signing key).
+pub(crate) fn credential_id_moved(
+  stored: Option<&str>,
+  request: Option<&str>,
+  clear: bool,
+) -> bool {
+  merged_credential_id(stored, request, clear) != stored
+}
+
+/// The credential id rule of the Cicada providers: changing
+/// `credential_id` needs the credential again in the same request
+/// (`reentered`, as for [ensure_credential_reentered]). The stored
+/// credential belongs to the old key (an api secret is per key), or
+/// to the other auth mode (the formats are disjoint), so kept it
+/// could only fail — each attempt a counted auth failure on the
+/// remote.
+pub(crate) fn ensure_credential_id_reentered(
+  moved: bool,
+  reentered: bool,
+) -> mogh_error::Result<()> {
+  if !moved || reentered {
+    return Ok(());
+  }
+  Err(
+    mogh_error::anyhow::anyhow!(
+      "Changing 'credential_id' (the remote api key, or the auth \
+      mode) needs the credential again in the same request (the \
+      stored one belongs to the old key): send 'credential', or as a \
+      super admin the credential file path"
+    )
+    .status_code(StatusCode::BAD_REQUEST),
+  )
+}
+
+/// The race check of a Cicada provider update re-entering the
+/// credential: it was parsed / probed against `validated` (the
+/// credential id merged from the early read); on the locked row the
+/// merge must give the same id, else a concurrent update changed it
+/// (409).
+pub(crate) fn ensure_credential_id_unchanged(
+  validated: Option<Option<&str>>,
+  locked: Option<&str>,
+) -> mogh_error::Result<()> {
+  match validated {
+    Some(validated) if validated != locked => Err(
+      mogh_error::anyhow::anyhow!(
+        "The provider's 'credential_id' changed concurrently; retry"
+      )
+      .status_code(StatusCode::CONFLICT),
+    ),
+    _ => Ok(()),
+  }
+}
+
+/// The race check of a Cicada provider update that probed the
+/// remote: the locked row must still hold the endpoint the probe
+/// verified (a concurrent update moving it would otherwise have the
+/// new credential stored against an endpoint it was never probed
+/// with), else 409.
+pub(crate) fn ensure_probed_endpoint_unchanged(
+  probed: Option<&str>,
+  request: Option<&str>,
+  stored: &str,
+) -> mogh_error::Result<()> {
+  match probed {
+    Some(probed) if request.unwrap_or(stored) != probed => Err(
+      mogh_error::anyhow::anyhow!(
+        "The provider's endpoint changed concurrently; retry"
+      )
+      .status_code(StatusCode::CONFLICT),
+    ),
+    _ => Ok(()),
+  }
+}
+
 /// The batch restore loop shared by the BatchRestore* handlers,
 /// all or nothing: one transaction for the whole batch, `restore`
 /// applied per id in request order on it, and the first failure

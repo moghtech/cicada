@@ -10,6 +10,7 @@ import {
 import ResourceSelector from "@/components/resource-selector";
 import {
   ActionIcon,
+  Alert,
   Button,
   Group,
   NumberInput,
@@ -27,8 +28,25 @@ import { notifications } from "@mantine/notifications";
 import { Types } from "cicada_client";
 import { Plus, X } from "lucide-react";
 import { useState } from "react";
-import { CREDENTIAL_SOURCE_DESCRIPTIONS } from "@/lib/kind-modules";
+import {
+  CREDENTIAL_SOURCE_DESCRIPTIONS,
+  labelsFor,
+  type AuthMode,
+} from "@/lib/kind-modules";
 import { hostFileOption, hostPathDescription } from "@/lib/host-paths";
+import {
+  apiKeyIdError,
+  httpEndpointWarning,
+  looksLikeSecret,
+} from "@/lib/cicada";
+import AuthModeSelect from "@/components/auth-mode-select";
+
+/** The fields whose rules follow the kind. */
+const CHECKED_ON_KIND_CHANGE = [
+  "credential",
+  "credential_id",
+  "endpoint",
+] as const;
 
 const EMPTY_DRAFT: CreateSecretProviderValues = {
   name: "",
@@ -37,6 +55,7 @@ const EMPTY_DRAFT: CreateSecretProviderValues = {
   endpoint: "",
   auth_endpoint: "",
   credential_id: "",
+  auth_mode: "ApiKey",
   credential_source: "Database",
   credential: "",
   encryption_key: "",
@@ -110,6 +129,9 @@ function CreateSecretProviderForm({
     },
   );
   const [kind, setKind] = useState(draft.kind);
+  const [authMode, setAuthMode] = useState<AuthMode>(
+    draft.auth_mode ?? "ApiKey",
+  );
   const [credentialSource, setCredentialSource] = useState<CredentialSource>(
     draft.credential_source ?? "Database",
   );
@@ -124,28 +146,57 @@ function CreateSecretProviderForm({
         )
           ? null
           : "Invalid secret provider kind",
+      // Required, then (kinds with auth modes) the credential's form
+      // for the selected mode. The kind is read from the values: the
+      // validators are fixed at the first render.
       credential: (credential, values) =>
-        values.credential_source === "Database" && !credential
-          ? "Credential is required"
-          : null,
+        values.credential_source !== "Database"
+          ? null
+          : !credential
+            ? "Credential is required"
+            : (KIND_MODULES[values.kind]?.auth?.credentialError(
+                credential,
+                values.auth_mode ?? "ApiKey",
+              ) ?? null),
       token_path: (token_path, values) =>
         values.credential_source === "File" && !token_path?.trim()
           ? "Credential file path is required"
           : null,
       ...kindValidators(),
     },
-    // The plaintext credential never reaches localStorage.
-    onValuesChange: (values) => setDraft({ ...values, credential: "" }),
+    // Shown as typed: the Cicada endpoint / key / credential checks
+    // otherwise only grey out the submit.
+    validateInputOnChange: ["endpoint", "credential_id", "credential"],
+    // The plaintext credential never reaches localStorage, nor does
+    // a secret mis-pasted as the credential id (whatever the kind),
+    // nor anything but an api key id as the Cicada API key.
+    onValuesChange: (values) =>
+      setDraft({
+        ...values,
+        credential: "",
+        credential_id:
+          looksLikeSecret(values.credential_id) ||
+          (values.kind === Types.SecretProviderKind.Cicada &&
+            apiKeyIdError(values.credential_id))
+            ? ""
+            : values.credential_id,
+      }),
   });
   const clear = () => {
     form.setValues(EMPTY_DRAFT);
     form.resetDirty(EMPTY_DRAFT);
     setDraft(EMPTY_DRAFT);
     setKind(EMPTY_DRAFT.kind);
+    setAuthMode(EMPTY_DRAFT.auth_mode);
     setCredentialSource(EMPTY_DRAFT.credential_source);
   };
 
   const KindModule = KIND_MODULES[kind];
+  const labels = labelsFor(KindModule, authMode);
+  const cicada = kind === Types.SecretProviderKind.Cicada;
+  const httpWarning = cicada
+    ? httpEndpointWarning(form.getValues().endpoint, authMode, "secret")
+    : null;
   // A restored draft may still pick the file source: its input
   // stays hidden, and the form cannot be submitted.
   const fileBlocked = credentialSource === "File" && !superAdmin;
@@ -162,8 +213,19 @@ function CreateSecretProviderForm({
               name: values.name,
               kind: values.kind,
               endpoint: values.endpoint,
-              auth_endpoint: values.auth_endpoint || undefined,
-              credential_id: values.credential_id || undefined,
+              // Only Barbican authenticates at a separate endpoint:
+              // a leftover from a Barbican draft is never sent.
+              auth_endpoint:
+                values.kind === Types.SecretProviderKind.Barbican
+                  ? values.auth_endpoint || undefined
+                  : undefined,
+              // A Cicada provider's api key selects api key auth;
+              // signing key auth sends none.
+              credential_id:
+                values.kind !== Types.SecretProviderKind.Cicada ||
+                values.auth_mode !== "SigningKey"
+                  ? values.credential_id.trim() || undefined
+                  : undefined,
               credential:
                 values.credential_source === "Database"
                   ? values.credential
@@ -211,9 +273,26 @@ function CreateSecretProviderForm({
       <Select
         {...form.getInputProps("kind")}
         onChange={(value) => {
-          if (value) {
-            form.setFieldValue("kind", value as Types.SecretProviderKind);
-            setKind(value as Types.SecretProviderKind);
+          if (!value) return;
+          const next = value as Types.SecretProviderKind;
+          const values = form.getValues();
+          // Anything but an api key id in the Cicada API key field (a
+          // mis-pasted secret, say) is cleared before it can follow
+          // into another kind's field and its draft.
+          if (
+            values.kind === Types.SecretProviderKind.Cicada &&
+            next !== values.kind &&
+            apiKeyIdError(values.credential_id)
+          ) {
+            form.setFieldValue("credential_id", "");
+          }
+          form.setFieldValue("kind", next);
+          setKind(next);
+          // The fields' rules follow the kind: a filled one shows its
+          // error under the new rule, an empty one none yet.
+          for (const field of CHECKED_ON_KIND_CHANGE) {
+            if (form.getValues()[field]) form.validateField(field);
+            else form.clearFieldError(field);
           }
         }}
         label="Kind"
@@ -227,6 +306,34 @@ function CreateSecretProviderForm({
         comboboxProps={{ withinPortal: false }}
       />
       <KindModule.Fields form={form} />
+      {KindModule.auth && (
+        <AuthModeSelect
+          auth={KindModule.auth}
+          value={authMode}
+          onChange={(mode) => {
+            form.setFieldValue("auth_mode", mode);
+            setAuthMode(mode);
+            // The credential's form follows the mode.
+            if (form.getValues().credential) form.validateField("credential");
+          }}
+          comboboxProps={{ withinPortal: false }}
+        />
+      )}
+      {KindModule.auth && labels.credentialId && (
+        <TextInput
+          {...form.getInputProps("credential_id")}
+          withAsterisk
+          label={labels.credentialId.label}
+          placeholder={labels.credentialId.placeholder}
+          description={labels.credentialId.description}
+          key={form.key("credential_id")}
+        />
+      )}
+      {httpWarning && (
+        <Alert color="yellow" title="Unencrypted endpoint">
+          {httpWarning}
+        </Alert>
+      )}
       <Select
         {...form.getInputProps("credential_source")}
         onChange={(value) => {
@@ -253,8 +360,8 @@ function CreateSecretProviderForm({
           <PasswordInput
             {...form.getInputProps("credential")}
             withAsterisk
-            label={KindModule.labels.credential}
-            placeholder={KindModule.labels.credentialPlaceholder}
+            label={labels.credential}
+            placeholder={labels.credentialPlaceholder}
             key={form.key("credential")}
           />
           <ResourceSelector
@@ -271,8 +378,8 @@ function CreateSecretProviderForm({
           <TextInput
             {...form.getInputProps("token_path")}
             withAsterisk
-            label={KindModule.labels.tokenPath}
-            placeholder={KindModule.labels.tokenPathPlaceholder}
+            label={labels.tokenPath}
+            placeholder={labels.tokenPathPlaceholder}
             key={form.key("token_path")}
           />
         )

@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -31,6 +32,17 @@ func mustSet(t *testing.T, items ...string) types.Set {
 	return s
 }
 
+// mustList is stringListValue for tests.
+func mustList(t *testing.T, items ...string) types.List {
+	t.Helper()
+	var diags diag.Diagnostics
+	l := stringListValue(context.Background(), items, &diags)
+	if diags.HasError() {
+		t.Fatal(diags)
+	}
+	return l
+}
+
 // updateCase is one Update run: the prior state and the plan, and the
 // exact keys the update body must carry.
 type updateCase[M any] struct {
@@ -57,12 +69,28 @@ func filesystemProviderValue(credential, key, tokenPath *string) filesystemProvi
 	}
 }
 
+// cicadaFilesystemProviderValue is a `Cicada` provider: api key auth
+// with credentialId, signing key auth without; the credential inline
+// (under enckey_1) or in tokenPath.
+func cicadaFilesystemProviderValue(credentialId, credential, tokenPath *string) filesystemProviderModel {
+	m := filesystemProviderValue(credential, nil, tokenPath)
+	m.Name = types.StringValue("remote")
+	m.Kind = types.StringValue("Cicada")
+	m.Endpoint = types.StringValue("https://cicada.example.com")
+	m.CredentialId = types.StringPointerValue(credentialId)
+	if credential != nil {
+		m.EncryptionKey = types.StringValue("enckey_1")
+	}
+	return m
+}
+
 // TestFilesystemProviderUpdateBody checks the update sends `endpoint`
 // and the credential fields only when they change: Core syncs every
 // sourced filesystem inline whenever one is sent, so a rename or a new
-// poll interval must not carry them. A new endpoint carries the
-// configured credential along (Core refuses it otherwise while one is
-// stored), and nothing extra for a public repository.
+// poll interval must not carry them. A new endpoint (or a `Cicada`
+// provider's new `credential_id`) carries the configured credential
+// along (Core refuses it otherwise while one is stored), and nothing
+// extra for a public repository.
 func TestFilesystemProviderUpdateBody(t *testing.T) {
 	token, key := ptr("ghp_1"), ptr("enckey_1")
 	renamed := filesystemProviderValue(token, key, nil)
@@ -99,10 +127,36 @@ func TestFilesystemProviderUpdateBody(t *testing.T) {
 		{"imported token dropped", imported, filesystemProviderValue(nil, nil, nil), "clear_credential,id,name,poll_interval_secs"},
 		{"stays public", filesystemProviderValue(nil, nil, nil), filesystemProviderValue(nil, nil, nil), "id,name,poll_interval_secs"},
 	}
+	// Cicada: a new credential_id (another remote api key, or the
+	// auth mode) carries the configured credential along, like a new
+	// endpoint; the credential is never cleared.
+	keyA, keyB, secretA, secretB := ptr("K_a_K"), ptr("K_b_K"), ptr("S_a_S"), ptr("S_b_S")
+	file := ptr("/etc/cicada/remote")
+	cicadaRenamed := cicadaFilesystemProviderValue(keyA, secretA, nil)
+	cicadaRenamed.Name = types.StringValue("remote-2")
+	cicadaMoved := cicadaFilesystemProviderValue(keyA, nil, file)
+	cicadaMoved.Endpoint = types.StringValue("https://cicada-2.example.com")
+	cases = append(cases, []updateCase[filesystemProviderModel]{
+		{"cicada rename", cicadaFilesystemProviderValue(keyA, secretA, nil), cicadaRenamed, "id,name,poll_interval_secs"},
+		{"cicada same file", cicadaFilesystemProviderValue(keyA, nil, file), cicadaFilesystemProviderValue(keyA, nil, file), "id,name,poll_interval_secs"},
+		{"cicada key rotated", cicadaFilesystemProviderValue(keyA, secretA, nil), cicadaFilesystemProviderValue(keyB, secretB, nil), "credential,credential_id,encryption_key,id,name,poll_interval_secs"},
+		{"cicada key id changed, same secret", cicadaFilesystemProviderValue(keyA, secretA, nil), cicadaFilesystemProviderValue(keyB, secretA, nil), "credential,credential_id,encryption_key,id,name,poll_interval_secs"},
+		{"cicada key id changed, same file", cicadaFilesystemProviderValue(keyA, nil, file), cicadaFilesystemProviderValue(keyB, nil, file), "credential_id,id,name,poll_interval_secs,token_path"},
+		{"cicada to signing key, same file", cicadaFilesystemProviderValue(keyA, nil, file), cicadaFilesystemProviderValue(nil, nil, file), "credential_id,id,name,poll_interval_secs,token_path"},
+		{"cicada to api key, same file", cicadaFilesystemProviderValue(nil, nil, file), cicadaFilesystemProviderValue(keyA, nil, file), "credential_id,id,name,poll_interval_secs,token_path"},
+		{"cicada to signing key, inline", cicadaFilesystemProviderValue(keyA, secretA, nil), cicadaFilesystemProviderValue(nil, ptr(testSigningKey), nil), "credential,credential_id,encryption_key,id,name,poll_interval_secs"},
+		{"cicada endpoint, same file", cicadaFilesystemProviderValue(keyA, nil, file), cicadaMoved, "endpoint,id,name,poll_interval_secs,token_path"},
+		{"cicada without a credential", cicadaFilesystemProviderValue(keyA, secretA, nil), cicadaFilesystemProviderValue(keyA, nil, nil), "id,name,poll_interval_secs"},
+		{"cicada file without a credential", cicadaFilesystemProviderValue(keyA, nil, file), cicadaFilesystemProviderValue(keyA, nil, nil), "id,name,poll_interval_secs"},
+	}...)
 	for _, c := range cases {
 		body := filesystemProviderUpdateBody(&c.planned, &c.prior)
 		if keys := keysOf(body); keys != c.keys {
 			t.Errorf("%s: body keys %s, want %s (%v)", c.name, keys, c.keys, body)
+		}
+		// A removed credential_id goes as "" (signing key auth).
+		if v, sent := body["credential_id"]; sent && v != c.planned.CredentialId.ValueString() {
+			t.Errorf("%s: credential_id %v, want the planned one", c.name, v)
 		}
 		// What travels is the configured credential, as planned.
 		if v, sent := body["credential"]; sent && v != c.planned.Credential.ValueString() {
@@ -134,6 +188,14 @@ func TestFilesystemProviderUpdateBody(t *testing.T) {
 	}
 	if out.Name.ValueString() != "github-org" || out.Credential.ValueString() != "ghp_1" {
 		t.Errorf("state: %+v", out)
+	}
+
+	// A Cicada config Core would refuse fails before any request.
+	fake.reset()
+	_, diags = runUpdate(t, &filesystemProviderResource{baseResource{client: c}},
+		cicadaFilesystemProviderValue(keyA, secretA, nil), cicadaFilesystemProviderValue(keyA, nil, nil))
+	if !errorsContain(diags, "Missing Cicada credential") || len(fake.paths()) != 0 {
+		t.Errorf("cicada without a credential: %v, sent %v", diags, fake.paths())
 	}
 }
 
@@ -167,12 +229,32 @@ func secretProviderFileValue(tokenPath string) secretProviderModel {
 	return m
 }
 
+// cicadaSecretProviderValue is a `Cicada` provider with an inline
+// credential: api key auth with credentialId, signing key auth
+// without.
+func cicadaSecretProviderValue(credentialId *string, credential string) secretProviderModel {
+	m := secretProviderValue("Cicada", credentialId)
+	m.Name = types.StringValue("remote")
+	m.Endpoint = types.StringValue("https://cicada.example.com")
+	m.Credential = types.StringValue(credential)
+	return m
+}
+
+// cicadaSecretProviderFileValue is a `Cicada` provider reading its
+// credential from a file.
+func cicadaSecretProviderFileValue(credentialId *string) secretProviderModel {
+	m := cicadaSecretProviderValue(credentialId, "")
+	m.Credential, m.EncryptionKey = types.StringNull(), types.StringNull()
+	m.TokenPath = types.StringValue("/etc/cicada/remote")
+	return m
+}
+
 // TestSecretProviderUpdateBody checks `credential_id` only travels when
 // it changes ("" clears it), `auth_endpoint` only for Barbican, and
 // `token_path` only when it changes, replaces a stored inline
 // credential (setting or changing a file path takes a super admin), or
-// goes along with a new `endpoint` / Barbican `auth_endpoint` as the
-// credential re-entry Core requires for it.
+// goes along with a new `endpoint` / Barbican `auth_endpoint` / Cicada
+// `credential_id` as the credential re-entry Core requires for it.
 func TestSecretProviderUpdateBody(t *testing.T) {
 	fake, c := newFakeCore(t, map[string]fakeHandler{
 		"/write/UpdateSecretProvider": respond(client.SecretProvider{
@@ -204,6 +286,15 @@ func TestSecretProviderUpdateBody(t *testing.T) {
 		{"other token file", secretProviderFileValue("/etc/vault-token"), secretProviderFileValue("/etc/vault-token2"), "cache_ttl_secs,endpoint,id,name,token_path"},
 		{"inline to file", secretProviderValue("Vault", nil), secretProviderFileValue("/etc/vault-token"), "cache_ttl_secs,endpoint,id,name,token_path"},
 		{"file to inline", secretProviderFileValue("/etc/vault-token"), secretProviderValue("Vault", nil), "cache_ttl_secs,credential,encryption_key,endpoint,id,name"},
+		// Cicada: a new credential_id (another remote api key, or the
+		// auth mode) carries the configured credential along, like a
+		// new endpoint.
+		{"cicada same file", cicadaSecretProviderFileValue(ptr("K_a_K")), cicadaSecretProviderFileValue(ptr("K_a_K")), "cache_ttl_secs,endpoint,id,name"},
+		{"cicada key id changed, same file", cicadaSecretProviderFileValue(ptr("K_a_K")), cicadaSecretProviderFileValue(ptr("K_b_K")), "cache_ttl_secs,credential_id,endpoint,id,name,token_path"},
+		{"cicada to signing key, same file", cicadaSecretProviderFileValue(ptr("K_a_K")), cicadaSecretProviderFileValue(nil), "cache_ttl_secs,credential_id,endpoint,id,name,token_path"},
+		{"cicada to api key, same file", cicadaSecretProviderFileValue(nil), cicadaSecretProviderFileValue(ptr("K_a_K")), "cache_ttl_secs,credential_id,endpoint,id,name,token_path"},
+		{"cicada key rotated, inline", cicadaSecretProviderValue(ptr("K_a_K"), "S_a_S"), cicadaSecretProviderValue(ptr("K_b_K"), "S_b_S"), "cache_ttl_secs,credential,credential_id,encryption_key,endpoint,id,name"},
+		{"cicada to signing key, inline", cicadaSecretProviderValue(ptr("K_a_K"), "S_a_S"), cicadaSecretProviderValue(nil, testSigningKey), "cache_ttl_secs,credential,credential_id,encryption_key,endpoint,id,name"},
 	}
 	for _, uc := range cases {
 		fake.reset()
@@ -211,6 +302,10 @@ func TestSecretProviderUpdateBody(t *testing.T) {
 		body := fake.sent("/write/UpdateSecretProvider")
 		if keys := keysOf(body); keys != uc.keys {
 			t.Errorf("%s: body keys %s, want %s", uc.name, keys, uc.keys)
+		}
+		// A dropped credential_id goes as "".
+		if v, sent := body["credential_id"]; sent && v != uc.planned.CredentialId.ValueString() {
+			t.Errorf("%s: credential_id %v, want the planned one", uc.name, v)
 		}
 		if uc.name == "approle dropped" && body["credential_id"] != "" {
 			t.Errorf("a dropped credential_id must be sent as \"\": %v", body)
@@ -233,10 +328,11 @@ func TestSecretProviderUpdateBody(t *testing.T) {
 // change, files send the paths that change (the OvhKms certificate paths
 // only for OvhKms; setting or changing a path takes a super admin, so
 // unchanged ones stay out), and both go along with a new `endpoint` /
-// Barbican `auth_endpoint` (the credential re-entry Core requires for
-// it). `endpoint`, `auth_endpoint` and `credential_id` only travel when
-// they change (`credential_id` never for OvhKms): Core takes any of them
-// on a provider the app key loads through only from a super admin.
+// Barbican `auth_endpoint` / Cicada `credential_id` (the credential
+// re-entry Core requires for those). `endpoint`, `auth_endpoint` and
+// `credential_id` only travel when they change (`credential_id` never
+// for OvhKms): Core takes any of them on a provider the app key loads
+// through only from a super admin.
 func TestKeyProviderUpdateBody(t *testing.T) {
 	fake, c := newFakeCore(t, map[string]fakeHandler{
 		"/write/UpdateKeyProvider": respond(client.KeyProvider{
@@ -290,6 +386,24 @@ func TestKeyProviderUpdateBody(t *testing.T) {
 	barbicanInline.AuthEndpoint = barbican.AuthEndpoint
 	barbicanInlineReauth := barbicanInline
 	barbicanInlineReauth.AuthEndpoint = barbicanReauth.AuthEndpoint
+	// A Cicada provider in api key mode, the credential inline or in
+	// a token file; rekeyed / resigned change the remote api key and
+	// the auth mode, which carry the credential along like a new
+	// endpoint.
+	cicadaInline := inline
+	cicadaInline.Kind, cicadaInline.Endpoint = types.StringValue("Cicada"), types.StringValue("https://cicada.example.com")
+	cicadaInline.CredentialId, cicadaInline.Credential = types.StringValue("K_a_K"), types.StringValue("S_a_S")
+	cicadaFiles := cicadaInline
+	cicadaFiles.Credential, cicadaFiles.EncryptionKey = types.StringNull(), types.StringNull()
+	cicadaFiles.TokenPath = types.StringValue("/etc/cicada/remote-secret")
+	rekeyed := func(v keyProviderModel) keyProviderModel {
+		v.CredentialId = types.StringValue("K_b_K")
+		return v
+	}
+	resigned := func(v keyProviderModel) keyProviderModel {
+		v.CredentialId = types.StringNull()
+		return v
+	}
 	inlineParts := "certificate,certificate_key,credential,encryption_key"
 	cases := []updateCase[keyProviderModel]{
 		// Nothing but the name changes: nothing else travels.
@@ -319,6 +433,18 @@ func TestKeyProviderUpdateBody(t *testing.T) {
 		{"barbican files, endpoint moved", barbican, repointed(barbican), "endpoint,id,name,token_path"},
 		{"barbican files, auth endpoint moved", barbican, barbicanReauth, "auth_endpoint,id,name,token_path"},
 		{"barbican inline, auth endpoint moved", barbicanInline, barbicanInlineReauth, "auth_endpoint," + inlineParts + ",id,name"},
+		// Cicada: nothing but the name changes, nothing else travels;
+		// a new `credential_id` (another remote api key, or the auth
+		// mode) carries the configured credential along, like a new
+		// endpoint.
+		{"cicada inline renamed", cicadaInline, renamed(cicadaInline), "id,name"},
+		{"cicada files renamed", cicadaFiles, renamed(cicadaFiles), "id,name"},
+		{"cicada inline, endpoint moved", cicadaInline, repointed(cicadaInline), inlineParts + ",endpoint,id,name"},
+		{"cicada files, endpoint moved", cicadaFiles, repointed(cicadaFiles), "endpoint,id,name,token_path"},
+		{"cicada key rotated, inline", cicadaInline, rekeyed(cicadaInline), "certificate,certificate_key,credential,credential_id,encryption_key,id,name"},
+		{"cicada key rotated, files", cicadaFiles, rekeyed(cicadaFiles), "credential_id,id,name,token_path"},
+		{"cicada to signing key, files", cicadaFiles, resigned(cicadaFiles), "credential_id,id,name,token_path"},
+		{"cicada to api key, files", resigned(cicadaFiles), cicadaFiles, "credential_id,id,name,token_path"},
 	}
 	for _, uc := range cases {
 		fake.reset()
@@ -330,6 +456,7 @@ func TestKeyProviderUpdateBody(t *testing.T) {
 		// What travels is the planned value.
 		for field, planned := range map[string]types.String{
 			"endpoint": uc.planned.Endpoint, "auth_endpoint": uc.planned.AuthEndpoint, "encryption_key": uc.planned.EncryptionKey,
+			"credential_id": uc.planned.CredentialId,
 		} {
 			if v, sent := body[field]; sent && v != planned.ValueString() {
 				t.Errorf("%s: %s %v, want the planned one", uc.name, field, v)
@@ -376,12 +503,23 @@ func TestKeyProviderRenameNeedsNoSuperAdmin(t *testing.T) {
 	barbicanFiles := barbican
 	barbicanFiles.Credential, barbicanFiles.EncryptionKey = types.StringNull(), types.StringNull()
 	barbicanFiles.TokenPath = types.StringValue("/etc/app-secret")
+	cicada := keyProviderModel{
+		Id: types.StringValue("keyprov_1"), Name: types.StringValue("remote"), Kind: types.StringValue("Cicada"),
+		Endpoint: types.StringValue("https://cicada.example.com"), CredentialId: types.StringValue("K_a_K"),
+		Credential: types.StringValue("S_a_S"), EncryptionKey: types.StringValue("enckey_1"),
+		CreatedAt: types.StringValue(testTime), UpdatedAt: types.StringValue(testTime),
+	}
+	cicadaFiles := cicada
+	cicadaFiles.Credential, cicadaFiles.EncryptionKey = types.StringNull(), types.StringNull()
+	cicadaFiles.TokenPath = types.StringValue("/etc/cicada/remote-secret")
 	for name, prior := range map[string]keyProviderModel{
 		"ovh inline token":          keyProviderValue(token, nil, nil, nil, nil),
 		"ovh inline token and cert": keyProviderValue(token, cert, nil, nil, nil),
 		"ovh files":                 keyProviderValue(nil, nil, ptr("/run/okms-token"), ptr("/run/okms.pem"), ptr("/run/okms.key")),
 		"barbican inline":           barbican,
 		"barbican files":            barbicanFiles,
+		"cicada inline":             cicada,
+		"cicada files":              cicadaFiles,
 	} {
 		planned := prior
 		planned.Name = types.StringValue("renamed")
@@ -434,6 +572,138 @@ func TestSecretMappingUpdateSendsOnlyChanges(t *testing.T) {
 	}
 }
 
+// cicadaMappingValue is a mapping on a Cicada provider (Map mode, no
+// field) with the given configured path.
+func cicadaMappingValue(path string) secretMappingModel {
+	m := secretMappingValue()
+	m.Mode, m.Path, m.Field = types.StringValue("Map"), types.StringValue(path), types.StringNull()
+	return m
+}
+
+// storedMapping is the mapping Core returns, with the given stored
+// path.
+func storedMapping(path string) client.SecretMapping {
+	return client.SecretMapping{
+		Id: "secmap_1", Name: "vault", Environment: "env_1", EnvironmentName: "app",
+		Provider: "secprov_1", Mode: "Map", Path: path, CreatedAt: testTime, UpdatedAt: testTime,
+	}
+}
+
+// TestMappingPath checks which API paths keep the prior spelling: only
+// the one Core's trim (surrounding whitespace, then `/`) makes of it.
+func TestMappingPath(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		prior types.String
+		api   string
+		want  string
+	}{
+		{"same", types.StringValue("app/prod"), "app/prod", "app/prod"},
+		{"trailing slash trimmed", types.StringValue("app/prod/"), "app/prod", "app/prod/"},
+		{"surrounding slashes trimmed", types.StringValue("/app/prod/"), "app/prod", "/app/prod/"},
+		{"barbican prefix kept", types.StringValue("app/"), "app/", "app/"},
+		{"different path", types.StringValue("app/prod/"), "app/staging", "app/staging"},
+		{"api adds a slash", types.StringValue("app/prod"), "app/prod/", "app/prod/"},
+		{"inner difference", types.StringValue("/app//prod/"), "app/prod", "app/prod"},
+		{"null prior (import)", types.StringNull(), "app/prod", "app/prod"},
+		{"unknown prior", types.StringUnknown(), "app/prod", "app/prod"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := mappingPath(tc.api, tc.prior); !got.Equal(types.StringValue(tc.want)) {
+				t.Errorf("mappingPath(%q, %v) = %v, want %q", tc.api, tc.prior, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestSecretMappingCicadaPathSpelling checks a Cicada mapping's path
+// configured with surrounding slashes keeps the configured spelling in
+// state through Create, Read and Update (Core stores it trimmed, which
+// would otherwise be an inconsistent result / a perpetual diff), while
+// a genuinely different path from Core still replaces the state value.
+func TestSecretMappingCicadaPathSpelling(t *testing.T) {
+	stored := storedMapping("app/prod")
+	fake, c := newFakeCore(t, map[string]fakeHandler{
+		"/write/CreateSecretMapping": func(map[string]any) (int, any) { return http.StatusOK, stored },
+		"/read/GetSecretMapping":     func(map[string]any) (int, any) { return http.StatusOK, stored },
+		"/write/UpdateSecretMapping": func(map[string]any) (int, any) { return http.StatusOK, stored },
+	})
+	r := &secretMappingResource{baseResource{client: c}}
+
+	planned := cicadaMappingValue("app/prod/")
+	planned.Id, planned.EnvironmentName = types.StringUnknown(), types.StringUnknown()
+	planned.CreatedAt, planned.UpdatedAt = types.StringUnknown(), types.StringUnknown()
+	out, _, diags := runCreate(t, r, planned)
+	if diags.HasError() {
+		t.Fatal(diags)
+	}
+	if got := fake.sent("/write/CreateSecretMapping")["path"]; got != "app/prod/" {
+		t.Errorf("create sent path %v", got)
+	}
+	if out.Path.ValueString() != "app/prod/" || out.Id.ValueString() != "secmap_1" {
+		t.Errorf("create state: %+v", out)
+	}
+
+	// A refresh keeps the configured spelling: no diff on the next plan.
+	out, kept, diags := runRead(t, r, cicadaMappingValue("app/prod/"))
+	if !kept || diags.HasError() {
+		t.Fatal(kept, diags)
+	}
+	if out.Path.ValueString() != "app/prod/" {
+		t.Errorf("read state path %v", out.Path)
+	}
+
+	// Drift: the remote now names another environment.
+	stored = storedMapping("app/staging")
+	out, _, diags = runRead(t, r, cicadaMappingValue("app/prod/"))
+	if diags.HasError() {
+		t.Fatal(diags)
+	}
+	if out.Path.ValueString() != "app/staging" {
+		t.Errorf("drifted read state path %v", out.Path)
+	}
+
+	// An update to a slashed spelling is sent as configured and kept.
+	stored = storedMapping("app/prod")
+	out, diags = runUpdate(t, r, cicadaMappingValue("app/staging"), cicadaMappingValue("/app/prod/"))
+	if diags.HasError() {
+		t.Fatal(diags)
+	}
+	if body := fake.sent("/write/UpdateSecretMapping"); keysOf(body) != "id,path" || body["path"] != "/app/prod/" {
+		t.Errorf("update body: %v", body)
+	}
+	if out.Path.ValueString() != "/app/prod/" {
+		t.Errorf("update state path %v", out.Path)
+	}
+}
+
+// TestSecretMappingMoveResendsSlashedPath checks a provider move
+// resends an unchanged path only when state may hold a spelling Core
+// stored trimmed, so the new provider gets the configured path.
+func TestSecretMappingMoveResendsSlashedPath(t *testing.T) {
+	fake, c := newFakeCore(t, map[string]fakeHandler{
+		"/write/UpdateSecretMapping": respond(storedMapping("app/prod")),
+	})
+	r := &secretMappingResource{baseResource{client: c}}
+	for _, tc := range []struct {
+		path, keys string
+	}{
+		{"app/prod", "id,provider"},
+		{"app/prod/", "id,path,provider"},
+		{"/app/prod", "id,path,provider"},
+	} {
+		prior, moved := cicadaMappingValue(tc.path), cicadaMappingValue(tc.path)
+		moved.SecretProvider = types.StringValue("secprov_2")
+		if _, diags := runUpdate(t, r, prior, moved); diags.HasError() {
+			t.Fatal(diags)
+		}
+		body := fake.sent("/write/UpdateSecretMapping")
+		if keys := keysOf(body); keys != tc.keys || (body["path"] != nil && body["path"] != tc.path) {
+			t.Errorf("move with path %q: body %v", tc.path, body)
+		}
+	}
+}
+
 // ---------------------------------------------------------------------------
 // cicada_filesystem
 
@@ -467,18 +737,94 @@ func TestFilesystemUpdateBody(t *testing.T) {
 	branch.GitRef = types.StringValue("main")
 	released := filesystemValue()
 	released.FilesystemProvider, released.Repo = types.StringNull(), types.StringNull()
+	raw := filesystemValue()
+	raw.SourceEnvironments = mustList(t)
+	rendered := filesystemValue()
+	rendered.SourceEnvironments = mustList(t, "env_1", "app/prod")
+	reordered := filesystemValue()
+	reordered.SourceEnvironments = mustList(t, "app/prod", "env_1")
+	// moved is m on another provider, the other fields kept.
+	moved := func(m filesystemModel) filesystemModel {
+		m.FilesystemProvider = types.StringValue("fsprov_2")
+		return m
+	}
 	cases := []updateCase[filesystemModel]{
 		{"rename", filesystemValue(), renamed, "checkpointing,id,interpolation,name"},
 		{"rotation", filesystemValue(), rotated, "checkpointing,encryption_key,id,interpolation,name"},
 		{"git ref", filesystemValue(), branch, "checkpointing,git_ref,id,interpolation,name"},
 		{"source dropped", filesystemValue(), released, "checkpointing,clear_source,id,interpolation,name"},
+		{"raw", raw, raw, "checkpointing,id,interpolation,name"},
+		{"rendered", rendered, rendered, "checkpointing,id,interpolation,name"},
+		{"environments", raw, rendered, "checkpointing,id,interpolation,name,source_environments"},
+		{"environments reordered", rendered, reordered, "checkpointing,id,interpolation,name,source_environments"},
+		{"environments cleared", rendered, raw, "checkpointing,id,interpolation,name,source_environments"},
+		// A new provider carries a kept git_ref / list along, so Core
+		// refuses one the new kind does not take instead of dropping
+		// it.
+		{"provider moved", filesystemValue(), moved(filesystemValue()), "checkpointing,id,interpolation,name,provider"},
+		{"provider moved, raw", raw, moved(raw), "checkpointing,id,interpolation,name,provider"},
+		{"provider moved, git ref kept", branch, moved(branch), "checkpointing,git_ref,id,interpolation,name,provider"},
+		{"provider moved, environments kept", rendered, moved(rendered), "checkpointing,id,interpolation,name,provider,source_environments"},
 	}
 	for _, uc := range cases {
 		fake.reset()
 		_, _ = runUpdate(t, r, uc.prior, uc.planned)
-		if keys := keysOf(fake.sent("/write/UpdateFilesystem")); keys != uc.keys {
+		body := fake.sent("/write/UpdateFilesystem")
+		if keys := keysOf(body); keys != uc.keys {
 			t.Errorf("%s: body keys %s, want %s", uc.name, keys, uc.keys)
 		}
+		// The list travels whole, in order; a cleared one as [] (a
+		// null would keep the current list).
+		if v, sent := body["source_environments"]; sent {
+			var want []any
+			for _, e := range uc.planned.SourceEnvironments.Elements() {
+				want = append(want, e.(types.String).ValueString())
+			}
+			if got, ok := v.([]any); !ok || fmt.Sprint(got) != fmt.Sprint(want) {
+				t.Errorf("%s: source_environments %#v, want %v", uc.name, v, want)
+			}
+		}
+	}
+}
+
+// TestFilesystemCreateSourceEnvironments checks the create body
+// carries `source_environments` only for a rendered source, and the
+// state takes the list Core stored.
+func TestFilesystemCreateSourceEnvironments(t *testing.T) {
+	stored := client.Filesystem{
+		Id: "fs_1", Name: "app", Checkpointing: "Enabled", Interpolation: "Brackets",
+		EncryptionKey: ptr("enckey_1"), Provider: ptr("fsprov_1"), Repo: ptr("fs_remote"),
+		CreatedAt: testTime, UpdatedAt: testTime,
+	}
+	fake, c := newFakeCore(t, map[string]fakeHandler{
+		"/write/CreateFilesystem": func(map[string]any) (int, any) { return http.StatusOK, stored },
+	})
+	r := &filesystemResource{baseResource{client: c}}
+	planned := filesystemValue()
+	planned.Id, planned.Link = types.StringUnknown(), types.StringUnknown()
+	planned.Repo, planned.SourceEnvironments = types.StringValue("fs_remote"), mustList(t)
+	out, _, diags := runCreate(t, r, planned)
+	if diags.HasError() {
+		t.Fatal(diags)
+	}
+	if _, sent := fake.sent("/write/CreateFilesystem")["source_environments"]; sent {
+		t.Errorf("a raw source sent source_environments: %v", fake.sent("/write/CreateFilesystem"))
+	}
+	if !out.SourceEnvironments.Equal(mustList(t)) {
+		t.Errorf("raw state: %v", out.SourceEnvironments)
+	}
+
+	stored.SourceEnvironments = []string{"env_1", "app/prod"}
+	planned.SourceEnvironments = mustList(t, "env_1", "app/prod")
+	out, _, diags = runCreate(t, r, planned)
+	if diags.HasError() {
+		t.Fatal(diags)
+	}
+	if got := fake.sent("/write/CreateFilesystem")["source_environments"]; fmt.Sprint(got) != "[env_1 app/prod]" {
+		t.Errorf("rendered source sent %v", got)
+	}
+	if !out.SourceEnvironments.Equal(planned.SourceEnvironments) {
+		t.Errorf("rendered state: %v", out.SourceEnvironments)
 	}
 }
 
@@ -605,15 +951,15 @@ func encryptionKeyValue(kind string) encryptionKeyModel {
 	return encryptionKeyModel{
 		Id: types.StringValue("enckey_1"), Name: types.StringValue("main"), Kind: types.StringValue(kind),
 		Cipher: types.StringValue("XChaCha20Poly1305"), Default: types.BoolValue(false), App: types.BoolValue(false),
-		UnrotatedAppSecrets: types.Int64Value(0), Initialized: types.BoolValue(true),
+		Kms: types.BoolValue(false), UnrotatedAppSecrets: types.Int64Value(0), Initialized: types.BoolValue(true),
 		CreatedAt: types.StringValue(testTime), UpdatedAt: types.StringValue(testTime),
 	}
 }
 
 // TestEncryptionKeyUpdateBody checks `path` only goes out for Disk
 // keys and only when it changes, `provider` only for External ones,
-// and `app` only when it changes (changing either needs a super
-// admin).
+// and `app` / `kms` only when they change (changing any of them needs
+// a super admin).
 func TestEncryptionKeyUpdateBody(t *testing.T) {
 	fake, c := newFakeCore(t, map[string]fakeHandler{
 		"/write/UpdateEncryptionKey": respond(client.EncryptionKey{Id: "enckey_1", Name: "main", Kind: "Database", Cipher: "XChaCha20Poly1305", CreatedAt: testTime, UpdatedAt: testTime}),
@@ -631,6 +977,10 @@ func TestEncryptionKeyUpdateBody(t *testing.T) {
 	appKey.App = types.BoolValue(true)
 	renamedAppKey := appKey
 	renamedAppKey.Name = types.StringValue("renamed")
+	kmsKey := encryptionKeyValue("Database")
+	kmsKey.Kms = types.BoolValue(true)
+	renamedKmsKey := kmsKey
+	renamedKmsKey.Name = types.StringValue("renamed")
 	cases := []updateCase[encryptionKeyModel]{
 		{"database", encryptionKeyValue("Database"), encryptionKeyValue("Database"), "cipher,default,id,name"},
 		{"disk", disk, disk, "cipher,default,id,name"},
@@ -639,6 +989,9 @@ func TestEncryptionKeyUpdateBody(t *testing.T) {
 		{"app key renamed", appKey, renamedAppKey, "cipher,default,id,name"},
 		{"app set", encryptionKeyValue("Database"), appKey, "app,cipher,default,id,name"},
 		{"app unset", appKey, encryptionKeyValue("Database"), "app,cipher,default,id,name"},
+		{"kms key renamed", kmsKey, renamedKmsKey, "cipher,default,id,name"},
+		{"kms set", encryptionKeyValue("Database"), kmsKey, "cipher,default,id,kms,name"},
+		{"kms unset", kmsKey, encryptionKeyValue("Database"), "cipher,default,id,kms,name"},
 	}
 	for _, uc := range cases {
 		fake.reset()
@@ -649,6 +1002,9 @@ func TestEncryptionKeyUpdateBody(t *testing.T) {
 		}
 		if app, ok := sent["app"]; ok && app != uc.planned.App.ValueBool() {
 			t.Errorf("%s: app %v", uc.name, app)
+		}
+		if kms, ok := sent["kms"]; ok && kms != uc.planned.Kms.ValueBool() {
+			t.Errorf("%s: kms %v", uc.name, kms)
 		}
 	}
 }
@@ -894,6 +1250,39 @@ func TestEncryptionKeyCreateAppKey(t *testing.T) {
 	}
 	if paths := requests(); paths != created {
 		t.Errorf("plain create requests: %s", paths)
+	}
+}
+
+// TestEncryptionKeyKmsRoundTrip checks `kms` travels in the create
+// body and the entity's flag is read back into state, on create and on
+// refresh: a flag changed outside Terraform must show up, so the next
+// apply takes it back.
+func TestEncryptionKeyKmsRoundTrip(t *testing.T) {
+	entity := encryptionKeyEntity()
+	entity.Kms = true
+	fake, c := newFakeCore(t, map[string]fakeHandler{
+		"/write/CreateEncryptionKey": respond(entity),
+		"/read/GetEncryptionKey":     func(map[string]any) (int, any) { return http.StatusOK, entity },
+	})
+	r := &encryptionKeyResource{baseResource{client: c}}
+	planned := plannedNewKey(false)
+	planned.Kms = types.BoolValue(true)
+	out, stored, diags := runCreate(t, r, planned)
+	if diags.HasError() || !stored {
+		t.Fatalf("create: stored=%v diags=%v", stored, diags)
+	}
+	if sent := fake.sent("/write/CreateEncryptionKey"); sent["kms"] != true {
+		t.Errorf("create body: %v", sent)
+	}
+	if !out.Kms.ValueBool() {
+		t.Errorf("create state: kms=%v", out.Kms)
+	}
+	// The flag unset outside Terraform reads back false: the next
+	// apply's plan (config true, state false) then re-sends it.
+	entity.Kms = false
+	out, kept, diags := runRead(t, r, out)
+	if diags.HasError() || !kept || out.Kms.ValueBool() {
+		t.Errorf("refresh: kept=%v kms=%v diags=%v", kept, out.Kms, diags)
 	}
 }
 

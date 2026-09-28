@@ -1,6 +1,6 @@
 # Vault Compatible API
 
-Cicada Core speaks the HashiCorp Vault / OpenBao API under **`/vault/v1`**. Your secrets appear as one **KV version 2** engine mounted at `secret`, so existing Vault tooling reads and writes them with nothing but `VAULT_ADDR` pointed at your deployment. That includes the `vault` / `bao` CLIs, the official SDKs, [External Secrets Operator](https://external-secrets.io/), Vault Agent templates, and even another Cicada's [Vault secret provider](../secrets.md#secret-providers).
+Cicada Core speaks the HashiCorp Vault / OpenBao API under **`/vault/v1`**. Your secrets appear as one **KV version 2** engine mounted at `secret`, so existing Vault tooling reads and writes them with nothing but `VAULT_ADDR` pointed at your deployment. That includes the `vault` / `bao` CLIs, the official SDKs, [External Secrets Operator](https://external-secrets.io/), Vault Agent templates, and even another Cicada's [Vault secret provider](../secrets.md#secret-providers), though between two Cicada Cores the native [Cicada secret provider](../secrets.md#cicada-secrets) serves more.
 
 ```bash
 export VAULT_ADDR="https://cicada.example.com/vault"   # clients append /v1 themselves
@@ -31,7 +31,7 @@ Resolution follows the client's grants: of the environments along a path, the lo
 
 A client whose policies grant it particular environments cannot probe which other environments exist. A path under no environment at all gets the same `403 Permission denied` as a path under an environment it is not granted, and for an ungranted environment the `403` comes before anything else about the request is checked (a missing secret name, the body, the method). Unscoped clients (admins, and policies with all environments) see every environment anyway and get a plain `404` for a missing one.
 
-The two read shapes match the **Path** and **Map** modes of Cicada's own secret providers, so a Cicada to Cicada roundtrip through this API needs no configuration.
+The two read shapes match the **Path** and **Map** modes of Cicada's own secret providers, so another Cicada's Vault secret provider reads this API with no further configuration. Between Cicada Cores, prefer the [Cicada secret provider](../secrets.md#cicada-secrets), which reads this Core's native API instead. It serves an environment's full resolved view, the values of its secret mappings included, reads an environment without secrets as an empty map where the map view here answers `404`, and follows changes through this Core's own fingerprint, where a Vault provider's Map mode finds no environment level metadata here to detect them with.
 
 Cicada secrets hold a single value, so writes send `{"data": {"value": ...}}` (or another single-entry map, non-string values stored as compact JSON). A map of more than one entry is refused with `400` rather than storing one field and dropping the rest, so `vault kv put secret/app/db value=pw username=admin` fails instead of losing `username`. `PATCH` writes like `PUT`, since merging into a single value replaces it. The environment map view is read-only, and the API never creates environments implicitly, since an environment carries its [encryption key](../encryption.md), so a path under no environment is refused (`404`, or the `403` above for a scoped client) and environments are created over the [native API](./api.md) or UI first.
 

@@ -901,13 +901,21 @@ pub(super) async fn sorting_suite() {
     .await
     .unwrap();
   }
+  // One remote Cicada Core among the git hosts, for the Kind sort
+  // (its credential file satisfies the Cicada credential CHECK).
   for (name, endpoint) in endpoints {
     let name = name.replace("sp", "fp");
+    let kind = if name == "sort-fp-b" {
+      FilesystemProviderKind::Cicada
+    } else {
+      FilesystemProviderKind::Git
+    };
     fp::create_filesystem_provider(
       fp::CreateFilesystemProviderQuery {
+        credential_id: None,
         id: new_id(),
         name,
-        kind: FilesystemProviderKind::Git,
+        kind,
         endpoint: String::from(endpoint),
         poll_interval_secs: 60,
         token_path: Some(String::from("/run/secrets/git-token")),
@@ -1296,6 +1304,7 @@ pub(super) async fn sorting_suite() {
     &[
       FilesystemProviderSortBy::CreatedAt,
       FilesystemProviderSortBy::Name,
+      FilesystemProviderSortBy::Kind,
       FilesystemProviderSortBy::Endpoint,
       FilesystemProviderSortBy::UpdatedAt,
     ],
@@ -1453,6 +1462,23 @@ pub(super) async fn sorting_suite() {
     fp_names(listed(member.client.clone()).await.unwrap()),
     ["sort-fp-a", "sort-fp-b", "sort-fp-c"]
   );
+  // By kind ('Cicada' before 'Git'), then name.
+  for (sort_desc, expected) in [
+    (None, ["sort-fp-b", "sort-fp-a", "sort-fp-c"]),
+    (Some(true), ["sort-fp-a", "sort-fp-c", "sort-fp-b"]),
+  ] {
+    let providers = ListFilesystemProviders {
+      terms: vec![String::from("sort-fp")],
+      limit: None,
+      page: None,
+      sort_by: FilesystemProviderSortBy::Kind,
+      sort_desc,
+    }
+    .resolve(&read_args(admin.client.clone()))
+    .await
+    .unwrap();
+    assert_eq!(fp_names(providers), expected, "{sort_desc:?}");
+  }
 
   // ==== archived listings of the admin families ====
 

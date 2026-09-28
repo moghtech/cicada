@@ -39,6 +39,8 @@ import LogsSection from "@/components/logs-table";
 import EndpointReentryNotice from "@/components/endpoint-reentry";
 import { EncryptionKeysTable } from "@/pages/encryption/keys";
 import { forbiddenMessage } from "@/lib/hooks";
+import { AUTH_MODE_LABELS, authModeOf, labelsFor } from "@/lib/kind-modules";
+import { cicadaCredentialError, httpEndpointWarning } from "@/lib/cicada";
 
 export default function KeyProviderPage() {
   const { keyProvider: _keyProvider } = useParams() as {
@@ -266,6 +268,15 @@ export default function KeyProviderPage() {
                   <CopyText content={provider.kms_id} />
                 </InfoRow>
               )}
+              {/* Records are redacted for non-admins: the auth mode
+                  reads as signing key there, so it shows to admins. */}
+              {isAdmin && KIND_MODULES[provider.kind]?.auth && (
+                <InfoRow label="Auth">
+                  {provider.credential_id
+                    ? `${AUTH_MODE_LABELS.ApiKey} ${provider.credential_id}`
+                    : AUTH_MODE_LABELS.SigningKey}
+                </InfoRow>
+              )}
               <CredentialRow
                 credentialSet={provider.credential_set}
                 paths={[
@@ -291,6 +302,7 @@ export default function KeyProviderPage() {
             update={update}
             setUpdate={setUpdate}
             disabled={!isAdmin || archived || !!superAdminOnly}
+            isAdmin={isAdmin}
             superAdmin={superAdmin}
             onSave={save}
           />
@@ -309,6 +321,7 @@ function ProviderConfig({
   update,
   setUpdate,
   disabled,
+  isAdmin,
   superAdmin,
   onSave,
 }: {
@@ -316,6 +329,9 @@ function ProviderConfig({
   update: Partial<ProviderConfig>;
   setUpdate: React.Dispatch<React.SetStateAction<Partial<ProviderConfig>>>;
   disabled: boolean;
+  /** The auth mode (Cicada) is only known from an admin's
+   * (unredacted) record. */
+  isAdmin: boolean;
   /** Only a super admin sets the credential file paths. */
   superAdmin: boolean;
   onSave: () => Promise<unknown>;
@@ -323,7 +339,12 @@ function ProviderConfig({
   const kind = provider.kind;
   const ovh = kind === Types.KeyProviderKind.OvhKms;
   const barbican = kind === Types.KeyProviderKind.Barbican;
-  const { labels } = KIND_MODULES[kind];
+  const module = KIND_MODULES[kind];
+  const auth = module.auth;
+  const storedMode = authModeOf(provider.credential_id);
+  const mode = update.auth_mode ?? storedMode;
+  // The credential inputs follow the draft auth mode (Cicada).
+  const labels = labelsFor(module, auth ? mode : undefined);
   const credentialId = labels.credentialId;
   const original: ProviderConfig = {
     ...provider,
@@ -336,13 +357,22 @@ function ProviderConfig({
     certificate: "",
     certificate_key: "",
     resend_credential_files: false,
+    auth_mode: storedMode,
   };
-  // An endpoint change needs the credential again: the notice says
-  // so (and which stored file paths new ones leave behind), and
-  // resending the stored file paths counts as files below.
+  // An endpoint (or Cicada credential id) change needs the
+  // credential again: the notice says so (and which stored file
+  // paths new ones leave behind), and resending the stored file
+  // paths counts as files below.
   const plan = planKeyProviderSave(provider, update);
   const { reentry } = plan;
   const resend = reentry.required && !!update.resend_credential_files;
+  const httpWarning = auth
+    ? httpEndpointWarning(update.endpoint ?? provider.endpoint, mode, "key")
+    : null;
+  const credentialError =
+    auth && update.credential
+      ? cicadaCredentialError(update.credential, mode)
+      : null;
   // The inline and file credential inputs are exclusive: typing
   // into one side greys the other out.
   const inline = !!(
@@ -394,7 +424,14 @@ function ProviderConfig({
               endpoint: {
                 label: labels.endpoint,
                 placeholder: labels.endpointPlaceholder,
+                description: labels.endpointDescription,
               },
+              ["http_warning" as any]: () =>
+                httpWarning && (
+                  <Alert color="yellow" title="Unencrypted endpoint">
+                    {httpWarning}
+                  </Alert>
+                ),
               auth_endpoint: {
                 label: "Keystone Auth Endpoint",
                 placeholder: "https://keystone.example.com:5000",
@@ -403,12 +440,21 @@ function ProviderConfig({
                 type: "string",
                 hidden: !barbican,
               },
+              // Admins only: the record is redacted for anyone else.
+              auth_mode: {
+                label: "Auth",
+                description: auth?.descriptions[mode],
+                options: Object.entries(AUTH_MODE_LABELS).map(
+                  ([value, label]) => ({ value, label }),
+                ),
+                hidden: !auth || !isAdmin,
+              },
               credential_id: {
                 label: credentialId?.label,
                 placeholder: credentialId?.placeholder,
                 description: credentialId?.description,
                 type: "string",
-                hidden: !credentialId,
+                hidden: !credentialId || (!!auth && !isAdmin),
               },
             },
           },
@@ -489,6 +535,7 @@ function ProviderConfig({
                     onChange={(e) => set({ credential: e.currentTarget.value })}
                     placeholder={labels.credentialPlaceholder}
                     disabled={disabled || files}
+                    error={credentialError}
                     w={{ base: "100%", sm: 400 }}
                   />
                 </ConfigItem>

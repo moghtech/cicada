@@ -1,19 +1,15 @@
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use http::{Method, StatusCode};
 use mogh_auth_client::api::{
   login::MoghAuthLoginRequest, manage::MoghAuthManageRequest,
 };
 use mogh_error::anyhow::{self, Context, anyhow};
 use mogh_error::deserialize_error;
-use mogh_pki::one_way::OneWayNoiseHandshake;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::json;
 
 use crate::{
   CicadaClient,
   api::{read::CicadaReadRequest, write::CicadaWriteRequest},
-  pki_auth_prologue,
 };
 
 #[cfg(not(feature = "blocking"))]
@@ -22,7 +18,7 @@ type ReqwestRequestBuilder = reqwest::RequestBuilder;
 type ReqwestRequestBuilder = reqwest::blocking::RequestBuilder;
 
 /// The header carrying a signed request's [ClientType](crate::entities::ClientType).
-pub(crate) const API_TYPE_HEADER: &str = "x-api-type";
+pub const API_TYPE_HEADER: &str = "x-api-type";
 /// The header carrying a signed request's Noise signature, and the
 /// one carrying the timestamp (unix millis) the signature's prologue
 /// covers: mogh_auth's own, which Core verifies them with.
@@ -46,23 +42,13 @@ impl CicadaClient {
     path: &str,
     body: &[u8],
   ) -> anyhow::Result<(i64, String)> {
-    let timestamp = SystemTime::now()
-      .duration_since(UNIX_EPOCH)
-      .context("Failed to get system timestamp, which is required for request signature")?
-      .as_millis() as i64;
-
-    let prologue = pki_auth_prologue(method, path, timestamp, body);
-
-    let signature = OneWayNoiseHandshake::new_initiator(
+    crate::sign_request(
       &self.private_key,
       &self.core_public_key,
-      prologue.as_bytes(),
+      method,
+      path,
+      body,
     )
-    .context("Failed to generate request handshake")?
-    .generate_signature()
-    .context("Failed to generate request signature")?;
-
-    Ok((timestamp, signature))
   }
 
   #[cfg(not(feature = "blocking"))]
@@ -633,6 +619,7 @@ fn json_response<R: DeserializeOwned>(
 mod tests {
   use mogh_pki::{
     EncodedKeyPair, Pkcs8PrivateKey, PkiKind, SpkiPublicKey,
+    one_way::OneWayNoiseHandshake,
   };
 
   use super::*;

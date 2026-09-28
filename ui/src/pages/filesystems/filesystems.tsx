@@ -8,7 +8,7 @@ import ResourceLink from "@/components/resource-link";
 import { useMemo } from "react";
 import BatchDelete from "@/components/batch-delete";
 import { notifications } from "@mantine/notifications";
-import { Badge, Group, Text } from "@mantine/core";
+import { Badge, Group, Text, Tooltip } from "@mantine/core";
 import { Types } from "cicada_client";
 import FilesystemSourceSyncStatus from "@/components/filesystem-source-sync-status";
 import { Link } from "react-router-dom";
@@ -146,9 +146,10 @@ export function FilesystemsTable({ provider }: { provider?: string }) {
 }
 
 /** Where the filesystem's files come from: "Local" (hand-managed
- * through the API), or the git repository it syncs from — linked
- * out to the repository for https providers, with the source's
- * sync status alongside. */
+ * through the API), or the source it syncs from (a git repository,
+ * or a remote Cicada filesystem) — linked out to the source for
+ * https providers, with a rendered Cicada source marked and the
+ * source's sync status alongside. */
 function SourceCell({ filesystem }: { filesystem: Types.FilesystemRecord }) {
   if (!filesystem.provider) {
     return <Text size="sm">Local</Text>;
@@ -175,6 +176,17 @@ function SourceCell({ filesystem }: { filesystem: Types.FilesystemRecord }) {
         </Text>
       ) : (
         <Text size="sm">{label}</Text>
+      )}
+      {!!filesystem.source_environments?.length && (
+        <Tooltip
+          label={`Rendered by the remote Cicada Core with ${filesystem.source_environments.join(", ")}: the files hold remote secrets.`}
+          multiline
+          maw={400}
+        >
+          <Badge color="yellow" variant="light">
+            Rendered
+          </Badge>
+        </Tooltip>
       )}
       <FilesystemSourceSyncStatus source={filesystem} />
     </Group>

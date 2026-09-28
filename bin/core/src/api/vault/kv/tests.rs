@@ -250,6 +250,7 @@ pub(crate) async fn vault_kv_suite() {
   // the environment carrying it.
   let key = query::encryption_key::create_encryption_key(
     query::encryption_key::CreateEncryptionKeyQuery {
+      kms: false,
       name: String::from("kv-key"),
       kind:
         cicada_client::entities::encryption_key::EncryptionKeyKind::Memory,

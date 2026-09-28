@@ -302,8 +302,11 @@ pub struct PeripheryConfig {
   #[serde(default)]
   pub device_cidr_whitelist: Vec<String>,
 
-  /// Specify the core public key to use with authentication signature.
-  /// If not specified, will be retrieved from the Core '/public_key' route.
+  /// Pin Core's public key, which request signatures are made for.
+  /// If not specified, it is retrieved from Core's `/public_key`
+  /// route, and retrieved again whenever Core refuses the device's
+  /// signature, so a new Core key pair is picked up on its own. A
+  /// pinned key never is: update it when Core's key pair changes.
   #[serde(default)]
   pub core_public_key: String,
 

@@ -781,6 +781,7 @@ async fn ws_policy_change_suite() {
   // included)...
   for request in [
     WriteRequest::UpdateFilesystem(UpdateFilesystem {
+      source_environments: None,
       id: fs_b.id.clone(),
       name: None,
       checkpointing: None,

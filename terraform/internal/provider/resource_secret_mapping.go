@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
@@ -49,10 +50,41 @@ func (m *secretMappingModel) fromApi(sm *client.SecretMapping) {
 	m.SecretProvider = types.StringValue(sm.Provider)
 	m.Position = types.Int64Value(sm.Position)
 	m.Mode = types.StringValue(sm.Mode)
-	m.Path = types.StringValue(sm.Path)
+	// m is the plan (Create / Update) or the prior state (Read) here,
+	// so m.Path is the configured spelling.
+	m.Path = mappingPath(sm.Path, m.Path)
 	m.Field = types.StringPointerValue(sm.Field)
 	m.CreatedAt = types.StringValue(sm.CreatedAt)
 	m.UpdatedAt = types.StringValue(sm.UpdatedAt)
+}
+
+// mappingPath is the state value for the `path` Core returned: the
+// prior value (the planned one on Create / Update, the state one on
+// Read) when Core stored it only normalized — a Cicada provider's
+// path is trimmed of surrounding whitespace and `/`, so `/app/prod/`
+// is stored as `app/prod` — and Core's value otherwise. The resource
+// cannot know the provider kind at plan time, and a Barbican `Path`
+// mode prefix like `app/` is meaningful, so the configured spelling is
+// kept instead of refused; a genuinely different path still replaces
+// it (drift).
+func mappingPath(api string, prior types.String) types.String {
+	if !prior.IsNull() && !prior.IsUnknown() {
+		p := strings.TrimSpace(prior.ValueString())
+		if api == p || api == strings.Trim(p, "/") {
+			return prior
+		}
+	}
+	return types.StringValue(api)
+}
+
+// hasSurroundingSlash reports whether a known path carries a leading
+// or trailing `/`, a spelling Core may have stored trimmed.
+func hasSurroundingSlash(v types.String) bool {
+	if v.IsNull() || v.IsUnknown() {
+		return false
+	}
+	p := v.ValueString()
+	return strings.Trim(p, "/") != p
 }
 
 func (r *secretMappingResource) Metadata(_ context.Context, req resource.MetadataRequest, res *resource.MetadataResponse) {
@@ -110,7 +142,8 @@ func (r *secretMappingResource) Schema(_ context.Context, _ resource.SchemaReque
 			"mode": schema.StringAttribute{
 				MarkdownDescription: "How names map onto the remote store: `Map` (one remote secret holds " +
 					"every name as a key -> value map; for Barbican the payload is a JSON object or " +
-					"`KEY=VALUE` lines) or `Path` (a remote secret per name under `path`). Defaults to `Map`.",
+					"`KEY=VALUE` lines; for Cicada it is one remote environment) or `Path` (a remote secret " +
+					"per name under `path`; not for Cicada). Defaults to `Map`.",
 				Optional:   true,
 				Computed:   true,
 				Default:    stringdefault.StaticString("Map"),
@@ -121,7 +154,12 @@ func (r *secretMappingResource) Schema(_ context.Context, _ resource.SchemaReque
 					"`Map` mode the secret at `sub/path` holds the map (so at least two segments); in `Path` " +
 					"mode each name is read at `sub/path/{name}` (just the mount is allowed). " +
 					"`Barbican` providers: the name of the secret holding the map (`Map` mode, required), or " +
-					"the prefix prepended to each name (`Path` mode, may be omitted).",
+					"the prefix prepended to each name (`Path` mode, may be omitted). " +
+					"`Cicada` providers (required): the remote environment, by id (`env_...`, recommended: a " +
+					"path can be taken over after a rename) or path (`app/prod`). Core stores it without " +
+					"leading / trailing slashes; a configured `/app/prod/` is tolerated and kept as written " +
+					"in state. The mapping serves everything the remote resolves for it (inherited, own and " +
+					"mapped secrets), below the environment's local secrets.",
 				Optional:   true,
 				Computed:   true,
 				Default:    stringdefault.StaticString(""),
@@ -204,6 +242,11 @@ func (r *secretMappingResource) Update(ctx context.Context, req resource.UpdateR
 		body["mode"] = plan.Mode.ValueString()
 	}
 	if !plan.Path.Equal(state.Path) {
+		body["path"] = plan.Path.ValueString()
+	} else if !plan.SecretProvider.Equal(state.SecretProvider) && hasSurroundingSlash(plan.Path) {
+		// State may hold a spelling a Cicada provider stored trimmed
+		// (see mappingPath): resend it on a move, so the new provider
+		// gets the configured path rather than the trimmed one.
 		body["path"] = plan.Path.ValueString()
 	}
 	if !plan.Field.Equal(state.Field) {

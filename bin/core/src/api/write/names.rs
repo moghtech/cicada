@@ -117,6 +117,41 @@ pub(crate) fn validate_environment_name(
   Ok(name)
 }
 
+/// Validates a reference to an environment on another Cicada Core
+/// (a Cicada secret mapping's `path`, a Cicada filesystem source's
+/// `source_environments`): an id (`env_…`) or a path (`app/prod`),
+/// each segment an environment name. Returns it trimmed of
+/// surrounding whitespace and `/`; a segment is never rewritten (one
+/// with surrounding whitespace is refused), so what is stored is
+/// what was sent. `what` names the field in the error.
+pub(crate) fn normalize_environment_reference(
+  what: &str,
+  reference: &str,
+) -> mogh_error::Result<String> {
+  let reference = reference.trim().trim_matches('/');
+  if reference.is_empty() {
+    return Err(
+      anyhow!(
+        "'{what}' must name a remote environment, by id (env_…) or \
+        path (app/prod)"
+      )
+      .status_code(StatusCode::BAD_REQUEST),
+    );
+  }
+  for segment in reference.split('/') {
+    if validate_environment_name(segment)? != segment {
+      return Err(
+        anyhow!(
+          "Invalid '{what}': the segment {segment:?} carries \
+          surrounding whitespace"
+        )
+        .status_code(StatusCode::BAD_REQUEST),
+      );
+    }
+  }
+  Ok(reference.to_string())
+}
+
 /// Validates a filesystem name, returning it trimmed: the
 /// [validate_name] rule (the name is the mount directory), and none
 /// of the [FILESYSTEM_NAME_RESERVED] separators.

@@ -6,8 +6,12 @@ use cicada_client::{
     RestoreFilesystem, UpdateFilesystem,
   },
   entities::{
-    CheckpointingMode, InterpolationMode, filesystem::FilesystemId,
-    filesystem_provider::FilesystemProviderId,
+    CheckpointingMode, InterpolationMode,
+    filesystem::FilesystemId,
+    filesystem_provider::{
+      FilesystemProviderId, FilesystemProviderKind,
+      FilesystemProviderRecord,
+    },
   },
 };
 use mogh_error::anyhow::anyhow;
@@ -20,27 +24,21 @@ use crate::{
     trimmed,
   },
   auth::middleware::Client,
-  clients::git::GitRef,
   db::query::{
     self, filesystem::SourceChange, filesystem_source::Source,
   },
   filesystem_providers::{
-    probe_repo, sync_filesystem, sync_lock, validate_repo,
-    validate_subpath,
+    cicada, git, sync_filesystem, sync_lock, validate_subpath,
   },
   permission::{
     ensure_client_filesystem_permission, filter_permitted,
   },
 };
 
-/// Prove a (normalized) source against the remote: the provider
-/// must be active and the ref exist on the repository — which
-/// also verifies the endpoint and credential reach it.
-async fn verify_source(
+/// The source's provider, which must be active to source from.
+async fn active_provider(
   provider: &FilesystemProviderId,
-  repo: &str,
-  git_ref: Option<&str>,
-) -> mogh_error::Result<()> {
+) -> mogh_error::Result<FilesystemProviderRecord> {
   let provider =
     query::filesystem_provider::get_filesystem_provider(&provider.0)
       .await
@@ -58,30 +56,93 @@ async fn verify_source(
       .status_code(StatusCode::BAD_REQUEST),
     );
   }
-  let remote_refs = probe_repo(&provider, repo)
+  Ok(provider)
+}
+
+/// Normalize a merged source's fields by its provider's kind.
+/// `explicit_git_ref` / `explicit_environments`: whether the request
+/// sent them (an inherited value of the other kind is dropped, an
+/// explicit one is a 400).
+fn normalize_source(
+  kind: FilesystemProviderKind,
+  source: &mut Source,
+  explicit_git_ref: bool,
+  explicit_environments: bool,
+) -> mogh_error::Result<()> {
+  source.subpath = validate_subpath(&source.subpath)?;
+  match kind {
+    FilesystemProviderKind::Git => {
+      source.repo = git::validate_repo(&source.repo)?;
+      if !source.environments.is_empty() {
+        if explicit_environments {
+          return Err(
+            anyhow!(
+              "'source_environments' only applies to Cicada \
+              filesystem providers: git files sync as stored and \
+              interpolate locally"
+            )
+            .status_code(StatusCode::BAD_REQUEST),
+          );
+        }
+        source.environments.clear();
+      }
+    }
+    FilesystemProviderKind::Cicada => {
+      source.repo = cicada::validate_remote_filesystem(&source.repo)?;
+      if source.git_ref.is_some() {
+        if explicit_git_ref {
+          return Err(
+            anyhow!(
+              "'git_ref' only applies to git filesystem providers"
+            )
+            .status_code(StatusCode::BAD_REQUEST),
+          );
+        }
+        source.git_ref = None;
+      }
+      source.environments = cicada::validate_source_environments(
+        std::mem::take(&mut source.environments),
+      )?;
+    }
+  }
+  Ok(())
+}
+
+/// Prove a (normalized) source against the remote: git, the ref
+/// exists on the repository (which also verifies the endpoint and
+/// credential reach it); Cicada, the remote filesystem, subpath and
+/// environments are readable by the remote user. Returns the remote
+/// filesystem's interpolation mode (Cicada).
+async fn verify_source(
+  provider: &FilesystemProviderRecord,
+  source: &Source,
+) -> mogh_error::Result<Option<InterpolationMode>> {
+  match provider.kind {
+    FilesystemProviderKind::Git => {
+      git::verify_source(
+        provider,
+        &source.repo,
+        source.git_ref.as_deref(),
+      )
+      .await?;
+      Ok(None)
+    }
+    FilesystemProviderKind::Cicada => cicada::verify_source(
+      provider,
+      &source.repo,
+      &source.subpath,
+      &source.environments,
+    )
     .await
     .map_err(|e| {
       e.error.context(format!(
-        "Failed to reach repository '{repo}' on filesystem \
+        "Failed to verify remote filesystem '{}' on filesystem \
         provider '{}'",
-        provider.name
+        source.repo, provider.name
       ))
     })
-    .status_code(StatusCode::BAD_REQUEST)?;
-  let reference = GitRef::of(git_ref);
-  let exists = remote_refs
-    .iter()
-    .any(|(name, _)| reference.matches_remote(name));
-  if !exists {
-    return Err(
-      anyhow!(
-        "Repository '{repo}' has no branch or tag named \
-        '{reference}'"
-      )
-      .status_code(StatusCode::BAD_REQUEST),
-    );
+    .status_code(StatusCode::BAD_REQUEST),
   }
-  Ok(())
 }
 
 /// A filesystem's modes are the defaults its nodes' `Inherit`
@@ -140,6 +201,7 @@ impl Resolve<WriteArgs> for CreateFilesystem {
       repo = self.repo,
       git_ref = self.git_ref,
       subpath = self.subpath,
+      source_environments = ?self.source_environments,
     )
   )]
   async fn resolve(
@@ -148,6 +210,14 @@ impl Resolve<WriteArgs> for CreateFilesystem {
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
     self.name = validate_filesystem_name(&self.name)?;
+    // An empty list is no source field (the raw default).
+    if self
+      .source_environments
+      .as_ref()
+      .is_some_and(|environments| environments.is_empty())
+    {
+      self.source_environments = None;
+    }
     ensure_concrete_modes(self.checkpointing, self.interpolation)?;
     // The in-use encryption key is filesystem-wide: resolve the
     // default at creation so every filesystem carries a concrete
@@ -164,29 +234,45 @@ impl Resolve<WriteArgs> for CreateFilesystem {
     let sourced = self.provider.is_some()
       || self.repo.is_some()
       || self.git_ref.is_some()
-      || self.subpath.is_some();
+      || self.subpath.is_some()
+      || self.source_environments.is_some();
     if sourced {
-      if self.provider.is_none() || self.repo.is_none() {
+      let (Some(provider), Some(repo)) = (&self.provider, &self.repo)
+      else {
         return Err(
           anyhow!(
             "A source requires both 'provider' and 'repo' \
-            (git_ref / subpath only refine them)"
+            (git_ref / subpath / source_environments only refine \
+            them)"
           )
           .status_code(StatusCode::BAD_REQUEST),
         );
+      };
+      let provider = active_provider(provider).await?;
+      let git_ref = trimmed(self.git_ref.take());
+      let mut source = Source {
+        filesystem: FilesystemId::default(),
+        provider: provider.id.clone(),
+        repo: repo.clone(),
+        git_ref,
+        subpath: self.subpath.take().unwrap_or_default(),
+        environments: self
+          .source_environments
+          .take()
+          .unwrap_or_default(),
+        synced_commit: None,
+      };
+      normalize_source(provider.kind, &mut source, true, true)?;
+      let remote_mode = verify_source(&provider, &source).await?;
+      // A Cicada source's files interpolate like on the remote.
+      if self.interpolation.is_none() {
+        self.interpolation = remote_mode;
       }
-      self.repo =
-        Some(validate_repo(self.repo.as_deref().unwrap_or(""))?);
-      self.git_ref = trimmed(self.git_ref.take());
-      self.subpath = Some(validate_subpath(
-        self.subpath.as_deref().unwrap_or(""),
-      )?);
-      verify_source(
-        self.provider.as_ref().unwrap(),
-        self.repo.as_deref().unwrap(),
-        self.git_ref.as_deref(),
-      )
-      .await?;
+      self.repo = Some(source.repo);
+      self.git_ref = source.git_ref;
+      self.subpath = Some(source.subpath);
+      self.source_environments = (!source.environments.is_empty())
+        .then_some(source.environments);
     }
     // No lock needed around the insert: a provider sync running
     // concurrently read its sources before this filesystem
@@ -220,6 +306,7 @@ impl Resolve<WriteArgs> for UpdateFilesystem {
       repo = self.repo,
       git_ref = self.git_ref,
       subpath = self.subpath,
+      source_environments = ?self.source_environments,
       clear_source = self.clear_source,
     )
   )]
@@ -228,15 +315,33 @@ impl Resolve<WriteArgs> for UpdateFilesystem {
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     let clear_source = self.clear_source.unwrap_or_default();
+    // An empty list alone, on a filesystem without a source, is no
+    // source field (the raw default): a no-op, not a source to set.
+    if self
+      .source_environments
+      .as_ref()
+      .is_some_and(|environments| environments.is_empty())
+      && self.provider.is_none()
+      && self.repo.is_none()
+      && self.git_ref.is_none()
+      && self.subpath.is_none()
+      && query::filesystem_source::get_source(&self.id)
+        .await?
+        .is_none()
+    {
+      self.source_environments = None;
+    }
     let source_fields = self.provider.is_some()
       || self.repo.is_some()
       || self.git_ref.is_some()
-      || self.subpath.is_some();
+      || self.subpath.is_some()
+      || self.source_environments.is_some();
     if clear_source && source_fields {
       return Err(
         anyhow!(
           "'clear_source' cannot be combined with the source \
-          fields (provider / repo / git_ref / subpath)"
+          fields (provider / repo / git_ref / subpath / \
+          source_environments)"
         )
         .status_code(StatusCode::BAD_REQUEST),
       );
@@ -287,7 +392,15 @@ impl Resolve<WriteArgs> for UpdateFilesystem {
         )
         .status_code(StatusCode::BAD_REQUEST)
       };
-      let merged = Source {
+      let explicit_git_ref = self
+        .git_ref
+        .as_deref()
+        .is_some_and(|git_ref| !git_ref.trim().is_empty());
+      let explicit_environments = self
+        .source_environments
+        .as_ref()
+        .is_some_and(|environments| !environments.is_empty());
+      let mut merged = Source {
         filesystem: self.id.clone(),
         provider: match self.provider.take() {
           Some(provider) => provider,
@@ -297,7 +410,7 @@ impl Resolve<WriteArgs> for UpdateFilesystem {
             .ok_or_else(no_source)?,
         },
         repo: match self.repo.take() {
-          Some(repo) => validate_repo(&repo)?,
+          Some(repo) => repo,
           None => current
             .as_ref()
             .map(|current| current.repo.clone())
@@ -310,27 +423,58 @@ impl Resolve<WriteArgs> for UpdateFilesystem {
           None => current.as_ref().and_then(|c| c.git_ref.clone()),
         },
         subpath: match self.subpath.take() {
-          Some(subpath) => validate_subpath(&subpath)?,
+          Some(subpath) => subpath,
           None => current
             .as_ref()
             .map(|current| current.subpath.clone())
             .unwrap_or_default(),
         },
+        // An empty list resets to raw contents; absent keeps the
+        // current one.
+        environments: match self.source_environments.take() {
+          Some(environments) => environments,
+          None => current
+            .as_ref()
+            .map(|current| current.environments.clone())
+            .unwrap_or_default(),
+        },
         synced_commit: None,
       };
+      let provider = active_provider(&merged.provider).await?;
+      normalize_source(
+        provider.kind,
+        &mut merged,
+        explicit_git_ref,
+        explicit_environments,
+      )?;
       if current
         .as_ref()
         .is_some_and(|current| merged.same_mapping(current))
       {
         SourceChange::Keep
       } else {
-        verify_source(
-          &merged.provider,
-          &merged.repo,
-          merged.git_ref.as_deref(),
-        )
-        .await?;
-        SourceChange::Set(merged)
+        verify_source(&provider, &merged).await?;
+        // A move from a Cicada provider (which set the synced
+        // files' interpolation modes) to a git one (which leaves
+        // per-node modes alone) resets them.
+        let from_cicada = match &current {
+          Some(current) if current.provider != merged.provider => {
+            query::filesystem_provider::get_filesystem_provider(
+              &current.provider.0,
+            )
+            .await
+            .is_ok_and(|previous| {
+              previous.kind == FilesystemProviderKind::Cicada
+            })
+          }
+          _ => false,
+        };
+        if from_cicada && provider.kind == FilesystemProviderKind::Git
+        {
+          SourceChange::SetResetModes(merged)
+        } else {
+          SourceChange::Set(merged)
+        }
       }
     } else {
       SourceChange::Keep
@@ -347,7 +491,10 @@ impl Resolve<WriteArgs> for UpdateFilesystem {
       // while waiting for the locks, so re-read inside them and
       // retry with the right lock set if it did.
       let new_provider = match &change {
-        SourceChange::Set(source) => Some(source.provider.0.clone()),
+        SourceChange::Set(source)
+        | SourceChange::SetResetModes(source) => {
+          Some(source.provider.0.clone())
+        }
         _ => None,
       };
       let guards = loop {
@@ -367,7 +514,10 @@ impl Resolve<WriteArgs> for UpdateFilesystem {
           break guards;
         }
       };
-      let resync = matches!(change, SourceChange::Set(_));
+      let resync = matches!(
+        change,
+        SourceChange::Set(_) | SourceChange::SetResetModes(_)
+      );
       let updated =
         query::filesystem::update_filesystem(&self, change).await?;
       drop(guards);

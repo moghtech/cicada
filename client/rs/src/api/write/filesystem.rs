@@ -62,20 +62,34 @@ pub struct CreateFilesystem {
   /// Default: the current global default key, resolved and stored
   /// at creation.
   pub encryption_key: Option<EncryptionKeyId>,
-  /// Populate the filesystem from a repository on this filesystem
-  /// provider (requires `repo` too). The repository and ref are
-  /// verified against the remote, and the filesystem syncs
-  /// immediately after the create. While sourced, node-tree
-  /// writes are rejected — git is the source of truth.
+  /// Populate the filesystem from a source on this filesystem
+  /// provider (requires `repo` too): a git repository, or a
+  /// filesystem on a remote Cicada Core. The source is verified
+  /// against the remote, and the filesystem syncs immediately after
+  /// the create. While sourced, node-tree writes are rejected — the
+  /// source is the source of truth.
   pub provider: Option<FilesystemProviderId>,
-  /// The source repository path on the provider,
-  /// eg. `org/configs`. Required with `provider`.
+  /// The source on the provider. Required with `provider`.
+  /// Git: the repository path, eg. `org/configs`. Cicada: the
+  /// remote filesystem, by id (`fs_…`, recommended) or name.
   pub repo: Option<String>,
-  /// The branch / tag to sync from. Default: the remote HEAD.
+  /// Git only (400 for Cicada): the branch / tag to sync from.
+  /// Default: the remote HEAD.
   pub git_ref: Option<String>,
-  /// The repo subfolder — or single file — to materialize.
-  /// Default: the repo root.
+  /// The source subfolder — or single file — to materialize.
+  /// Default: the source root.
   pub subpath: Option<String>,
+  /// Cicada sources only (400 for Git): the remote environments
+  /// (ids `env_…` or paths, in order, later wins, at most 32, no
+  /// duplicates) the remote Core renders the files with. The
+  /// remote user needs secret read on each (verified at create).
+  /// Absent or empty = raw: files sync as stored templates and
+  /// interpolate locally. Rendered files hold the resolved remote
+  /// secrets, so anyone who can read this filesystem can read them,
+  /// and their interpolation mode is `Disabled`. With a Cicada
+  /// source and no `interpolation`, the filesystem's interpolation
+  /// defaults to the remote filesystem's.
+  pub source_environments: Option<Vec<String>>,
 }
 
 /// Response for [CreateFilesystem].
@@ -152,23 +166,31 @@ pub struct UpdateFilesystem {
   /// status. Requires admin.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub provider: Option<FilesystemProviderId>,
-  /// Update the source repository path on the provider. Requires
-  /// admin.
+  /// Update the source on the provider (Git: the repository path;
+  /// Cicada: the remote filesystem id or name). Requires admin.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub repo: Option<String>,
-  /// Update the branch / tag synced from. An empty string clears
-  /// it (back to the remote HEAD). Requires admin.
+  /// Git only: update the branch / tag synced from. An empty
+  /// string clears it (back to the remote HEAD). Requires admin.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub git_ref: Option<String>,
-  /// Update the repo subfolder — or single file — to
-  /// materialize. An empty string resets to the repo root.
+  /// Update the source subfolder — or single file — to
+  /// materialize. An empty string resets to the source root.
   /// Requires admin.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub subpath: Option<String>,
-  /// Clear the source (provider, repo, ref, subpath and sync
-  /// status), releasing the filesystem back to an ordinary
-  /// hand-managed one with its current content. Cannot be
-  /// combined with the source fields. Requires admin.
+  /// Cicada sources only: update the remote environments the
+  /// remote Core renders the files with (see
+  /// [CreateFilesystem::source_environments]). An empty list resets
+  /// to raw contents. A changed list re-verifies and re-syncs, but
+  /// rewrites only files whose rendered bytes change. Requires
+  /// admin.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub source_environments: Option<Vec<String>>,
+  /// Clear the source (provider, repo, ref, subpath, source
+  /// environments and sync status), releasing the filesystem back
+  /// to an ordinary hand-managed one with its current content.
+  /// Cannot be combined with the source fields. Requires admin.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub clear_source: Option<bool>,
 }
@@ -192,7 +214,7 @@ pub type UpdateFilesystemResponse = FilesystemRecord;
 )]
 pub fn refresh_filesystem() {}
 
-/// Fetch the filesystem's source repository and sync now, instead
+/// Fetch the filesystem's source and sync now, instead
 /// of waiting for the provider's next poll. Errors if the
 /// filesystem has no source. Admin only.
 /// Response: [RefreshFilesystemResponse].

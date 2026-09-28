@@ -144,7 +144,7 @@ The device page lists its recovery keys as active, expired or consumed, and they
 
 Periphery holds one websocket to Core (`/ws`) carrying its API traffic by default. Changes to anything a device serves are pushed as they happen, so mounts update within a second, and a full reconcile sync runs at least every `default_sync_interval` (`300s` by default, `sync=` per mount) to bound staleness against anything push cannot detect.
 
-While the connection is down, mounts keep serving their last-synced contents, FUSE reads fail fast instead of hanging, and Periphery reconnects with exponential backoff (up to `ws_reconnect_max_backoff_secs`, `300` by default), running a full sync on every reconnect so nothing is missed. A connection that stayed up starts the backoff over, so the first attempt after a Core restart comes within about a second, however long ago an earlier outage was. A `401` triggers onboarding and an immediate retry, and a `403` is logged and waited out with the same backoff, without re-onboarding. See [Mounts](../mounts.md#tmpfs-mounts) for the mount-side behavior.
+While the connection is down, mounts keep serving their last-synced contents, FUSE reads fail fast instead of hanging, and Periphery reconnects with exponential backoff (up to `ws_reconnect_max_backoff_secs`, `300` by default), running a full sync on every reconnect so nothing is missed. A connection that stayed up starts the backoff over, so the first attempt after a Core restart comes within about a second, however long ago an earlier outage was. A `401` first fetches Core's public key again (unless `core_public_key` pins it): when Core runs with a new key pair, the device signs for the new key and reconnects at once. Otherwise the `401` triggers onboarding and an immediate retry, and a `403` is logged and waited out with the same backoff, without re-onboarding. See [Mounts](../mounts.md#tmpfs-mounts) for the mount-side behavior.
 
 The connection makes devices observable and steerable from Core.
 
@@ -158,3 +158,18 @@ See the annotated [periphery.config.toml](https://github.com/moghtech/cicada/blo
 Where websockets cannot be carried reliably, set `default_transport = "http"` (env `CICADA_DEFAULT_TRANSPORT`) and mount syncs ride plain signed HTTP requests instead. Individual mounts pick their own with the `transport=ws|http` [spec parameter](../mounts.md#spec-parameters). Onboarding works over HTTP too, and startup no longer waits for a websocket.
 
 HTTP mounts poll at their `sync` interval, so consider a shorter `default_sync_interval` (or per-mount `sync=`) than the `300s` default. **Last seen** is tracked either way, so http-only devices still surface liveness without the *connected* badge.
+
+## Upgrading Core and devices
+
+Core and its devices upgrade independently. Devices here means Periphery and applications embedding the [loader](./application-loader.md). Releases keep the request signatures and the websocket protocol devices use stable, so a device keeps working across Core upgrades and can be upgraded at its own pace. The release notes call out any exception.
+
+To upgrade Core:
+
+- **Back up** the database first (see [Backup](./backup.md)). Core migrates the database on start, and migrations only run forward.
+- Core's [key pair](./advanced.mdx#core-key-pair) may change across the upgrade. Devices fetch its new public key on their own, unless they pin `core_public_key`.
+
+While Core restarts, devices keep serving their last-synced mounts and reconnect with backoff, as whenever the [connection](#device-connection) is down. On reconnect they run a full sync, so nothing changed in between is missed.
+
+Periphery upgrades by pulling the new image or replacing the binary. Its tmpfs mounts stay in place across the restart (see [Mounts](../mounts.md#tmpfs-mounts)). Applications embedding the loader pick up a new `cicada_loader` (or `mogh_config`) like any other dependency update.
+
+Cores sourcing from each other through [Cicada secret providers](../secrets.md#cicada-secrets) or [filesystem providers](../filesystems.md#cicada-filesystems) upgrade independently too.

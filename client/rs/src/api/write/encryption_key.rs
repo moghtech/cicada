@@ -31,8 +31,8 @@ pub fn create_encryption_key() {}
 
 /// Create an encryption key. External keys are created on a key
 /// provider, which holds the KMS connection and credential and
-/// whose kind (OvhKms / Barbican / Vault) decides where the key
-/// lives.
+/// whose kind (OvhKms / Barbican / Vault / Cicada) decides where
+/// the key lives.
 /// Response: [CreateEncryptionKeyResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
@@ -64,8 +64,8 @@ pub struct CreateEncryptionKey {
   /// a `key` field already exists there, the key is loaded from
   /// it, otherwise the key is written to it.
   /// Refused (400) for Memory / Database keys and for External
-  /// keys on OvhKms / Barbican providers, which have no location
-  /// to name.
+  /// keys on OvhKms / Barbican / Cicada providers, which have no
+  /// location to name.
   ///
   /// A Disk key's path is super admin only (403 for other
   /// admins), so creating a Disk key takes a super admin: Core
@@ -75,13 +75,26 @@ pub struct CreateEncryptionKey {
   pub path: Option<String>,
   /// External kind (required): the key provider holding the KMS
   /// connection and credential the key is reached through. Its
-  /// kind (OvhKms / Barbican / Vault) decides where the key lives.
+  /// kind (OvhKms / Barbican / Vault / Cicada) decides where the
+  /// key lives.
   pub provider: Option<KeyProviderId>,
-  /// External keys on an OvhKms provider only (required). The
-  /// remote service key id (UUID) used to wrap the master key. Use
-  /// a symmetric (AES 256) key with the wrapKey / unwrapKey
-  /// operations enabled.
+  /// External keys on an OvhKms or Cicada provider only
+  /// (required).
+  /// OvhKms: the remote service key id (UUID) used to wrap the
+  /// master key. Use a symmetric (AES 256) key with the wrapKey /
+  /// unwrapKey operations enabled.
+  /// Cicada: the remote encryption key (id or name) to wrap the
+  /// master key under. It must hold the `kms` flag on the remote.
+  /// Prefer the id: a name re-resolves at every load, so a rename
+  /// on the remote could silently retarget it.
   pub key_id: Option<String>,
+  /// Create the key with the `kms` flag: this Core then wraps and
+  /// unwraps other Cicada Cores' master keys under it through the
+  /// [WrapKey](crate::api::read::WrapKey) /
+  /// [UnwrapKey](crate::api::read::UnwrapKey) api, callable by any
+  /// enabled user (each call audited). Super admin only.
+  #[serde(default)]
+  pub kms: bool,
   /// Create the key as the explicit default for newly encrypted
   /// data when no key is picked, taking the flag off any key
   /// currently holding it. When no key is marked default, the most
@@ -157,7 +170,9 @@ pub struct UpdateEncryptionKey {
   /// key's location on the KMS (`key`, `key_id`)
   /// is unchanged; a loaded key stays cached until uninitialized
   /// or the next restart, when it loads through the new provider
-  /// and is verified as usual. Refused (400) when the new
+  /// and is verified as usual. A Cicada key's wrapped blob only
+  /// unwraps at the remote key that wrapped it, so the new
+  /// provider must reach the same remote Core. Refused (400) when the new
   /// provider's credential loads through this key (a loop).
   ///
   /// Super admin only (403 for other admins) when the key guards
@@ -198,6 +213,17 @@ pub struct UpdateEncryptionKey {
   /// secrets (`true`, or `false` on the app key).
   #[serde(skip_serializing_if = "Option::is_none")]
   pub app: Option<bool>,
+  /// `true` flags the key for the
+  /// [WrapKey](crate::api::read::WrapKey) /
+  /// [UnwrapKey](crate::api::read::UnwrapKey) api: this Core then
+  /// acts as other Cicada Cores' KMS through it, and any enabled
+  /// user may call the api naming it (each call audited). `false`
+  /// unsets it, cutting those Cores off (their keys stop loading).
+  /// Any number of keys may hold the flag. Super admin only
+  /// whenever it changes the flag (`true`, or `false` on a key
+  /// holding it).
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub kms: Option<bool>,
   /// Switch the cipher new data under the key is encrypted with.
   /// Existing data keeps its cipher (recorded on each ciphertext)
   /// and still decrypts; the envelope key rotations re-encrypt

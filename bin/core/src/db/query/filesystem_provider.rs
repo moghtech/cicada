@@ -58,6 +58,11 @@ impl SortWhitelist for FilesystemProviderSortBy {
         tiebreak: &[],
         natural_desc: false,
       },
+      FilesystemProviderSortBy::Kind => SortKeys {
+        keys: &["kind"],
+        tiebreak: &["LOWER(name)", "name"],
+        natural_desc: false,
+      },
       FilesystemProviderSortBy::Endpoint => SortKeys {
         keys: &["endpoint"],
         tiebreak: &["LOWER(name)", "name"],
@@ -177,6 +182,8 @@ pub struct CreateFilesystemProviderQuery {
   pub name: String,
   pub kind: FilesystemProviderKind,
   pub endpoint: String,
+  /// Cicada: the remote api key (NULL = signing key auth).
+  pub credential_id: Option<String>,
   pub poll_interval_secs: i64,
   pub token_path: Option<String>,
   pub encryption_key: Option<Uuid>,
@@ -192,6 +199,7 @@ pub async fn create_filesystem_provider(
     name,
     kind => body.kind.as_ref().to_string(),
     endpoint,
+    credential_id,
     poll_interval_secs,
     token_path,
     encryption_key,
@@ -224,6 +232,11 @@ pub struct UpdateFilesystemProviderQuery {
   pub id: FilesystemProviderId,
   pub name: Option<String>,
   pub endpoint: Option<String>,
+  /// Cicada: set the remote api key.
+  pub credential_id: Option<String>,
+  /// Cicada: clear the remote api key (switching to signing key
+  /// auth).
+  pub clear_credential_id: bool,
   pub poll_interval_secs: Option<i64>,
   pub token_path: Option<String>,
 }
@@ -259,9 +272,13 @@ pub async fn update_filesystem_provider(
   set_opt_fields!(update, body: {
     name,
     endpoint,
+    credential_id,
     poll_interval_secs,
     token_path,
   });
+  if body.clear_credential_id {
+    update.set("credential_id", Option::<String>::None);
+  }
   update
     .fetch_updated(id, &mut *tx)
     .await

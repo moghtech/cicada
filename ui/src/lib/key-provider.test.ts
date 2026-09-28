@@ -1,5 +1,6 @@
 import { Types } from "cicada_client";
 import { describe, expect, it } from "vitest";
+import { CREDENTIAL_ID_REENTRY_ERROR } from "./cicada";
 import { ENDPOINT_REENTRY_ERROR } from "./endpoint-reentry";
 import {
   appKeyLoadChain,
@@ -354,6 +355,135 @@ describe("planKeyProviderSave endpoint changes", () => {
       certificate: undefined,
       certificate_key: undefined,
       encryption_key: undefined,
+    });
+  });
+});
+
+describe("planKeyProviderSave for Cicada providers", () => {
+  const SIGNING_KEY =
+    "MC4CAQAwBQYDK2VuBCIEIP8bd52uKstjL1QZat+i5Y/aABuKKexAWH2sPRlzXvsA";
+
+  /** A Cicada provider in api key mode, holding its secret inline. */
+  const cicada = (over: Partial<Types.KeyProviderRecord> = {}) =>
+    provider({
+      kind: Types.KeyProviderKind.Cicada,
+      endpoint: "https://cicada.example",
+      credential_id: "K_a_K",
+      token_path: undefined,
+      credential_set: true,
+      ...over,
+    });
+
+  it("refuses an auth mode switch without the credential", () => {
+    const plan = planKeyProviderSave(cicada(), { auth_mode: "SigningKey" });
+    expect(plan.error).toBe(CREDENTIAL_ID_REENTRY_ERROR);
+    expect(plan.reentry).toEqual({
+      required: true,
+      satisfied: false,
+      credentialIdChanged: true,
+    });
+    expect(plan.update).toBeUndefined();
+  });
+
+  it("switches to signing key auth with the private key", () => {
+    const plan = planKeyProviderSave(cicada(), {
+      auth_mode: "SigningKey",
+      credential: SIGNING_KEY,
+    });
+    expect(plan.error).toBeUndefined();
+    expect(plan.update).toEqual({
+      id: "keyprov-1",
+      credential_id: "",
+      credential: SIGNING_KEY,
+      certificate: undefined,
+      certificate_key: undefined,
+      encryption_key: undefined,
+    });
+  });
+
+  it("needs the secret again for another api key", () => {
+    expect(
+      planKeyProviderSave(cicada(), { credential_id: "K_b_K" }).error,
+    ).toBe(CREDENTIAL_ID_REENTRY_ERROR);
+    // The stored key sent back is no change.
+    expect(planKeyProviderSave(cicada(), { credential_id: " K_a_K " })).toEqual(
+      {
+        reentry: { required: false, satisfied: true },
+        update: undefined,
+        moveKey: undefined,
+      },
+    );
+  });
+
+  it("resends the stored credential file for another api key", () => {
+    const onFile = cicada({ credential_set: false, token_path: "/run/s" });
+    const plan = planKeyProviderSave(onFile, {
+      credential_id: "K_b_K",
+      resend_credential_files: true,
+    });
+    expect(plan.error).toBeUndefined();
+    expect(plan.update).toEqual({
+      id: "keyprov-1",
+      credential_id: "K_b_K",
+      token_path: "/run/s",
+      certificate_path: undefined,
+      certificate_key_path: undefined,
+    });
+  });
+
+  it("checks the credential against the auth mode", () => {
+    expect(
+      planKeyProviderSave(cicada(), { credential: "K_a_K:S_a_S" }).error,
+    ).toMatch(/goes in its own field/);
+    expect(
+      planKeyProviderSave(cicada({ credential_id: undefined }), {
+        credential: "S_a_S",
+      }).error,
+    ).toMatch(/API key/);
+    expect(
+      planKeyProviderSave(cicada(), { credential: "S_new_S" }).update,
+    ).toEqual({
+      id: "keyprov-1",
+      credential: "S_new_S",
+      certificate: undefined,
+      certificate_key: undefined,
+      encryption_key: undefined,
+    });
+  });
+
+  it("never sends an auth endpoint", () => {
+    const plan = planKeyProviderSave(cicada(), {
+      auth_endpoint: "https://keystone.example",
+      name: "renamed",
+    });
+    expect(plan.update).toEqual({ id: "keyprov-1", name: "renamed" });
+  });
+
+  it.each([
+    ["a local path", "/srv/cicada", /url/],
+    ["a file url", "file:///srv/cicada", /https/],
+    ["a query", "https://cicada.other/?q=1", /query/],
+  ])("refuses an endpoint with %s", (_, endpoint, message) => {
+    const plan = planKeyProviderSave(cicada(), {
+      endpoint,
+      credential: "S_b_S",
+    });
+    expect(plan.error).toMatch(message);
+    expect(plan.update).toBeUndefined();
+  });
+
+  it("moves to a plain http endpoint only with the credential again", () => {
+    expect(
+      planKeyProviderSave(cicada(), { endpoint: "http://cicada.other" }).error,
+    ).toBe(ENDPOINT_REENTRY_ERROR);
+    const plan = planKeyProviderSave(cicada(), {
+      endpoint: "http://cicada.other",
+      credential: "S_b_S",
+    });
+    expect(plan.error).toBeUndefined();
+    expect(plan.update).toMatchObject({
+      endpoint: "http://cicada.other",
+      credential: "S_b_S",
     });
   });
 });

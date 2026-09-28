@@ -72,6 +72,8 @@ use crate::api::read;
     read::list_archived_encryption_keys,
     read::get_encryption_key,
     read::get_encryption_key_usage,
+    read::wrap_key,
+    read::unwrap_key,
     // POLICY
     read::list_policies,
     read::get_policy,

@@ -73,6 +73,7 @@ pub(super) async fn encryption_suite() {
   // not Err), and refuses to encrypt anything.
   let cold = query::encryption_key::create_encryption_key(
     query::encryption_key::CreateEncryptionKeyQuery {
+      kms: false,
       name: String::from("enc-suite-cold"),
       kind:
         cicada_client::entities::encryption_key::EncryptionKeyKind::Memory,
@@ -112,6 +113,7 @@ pub(super) async fn encryption_suite() {
   use cicada_client::entities::encryption_key::EncryptionKeyCipher;
   let aes = query::encryption_key::create_encryption_key(
     query::encryption_key::CreateEncryptionKeyQuery {
+      kms: false,
       name: String::from("enc-suite-aes"),
       kind:
         cicada_client::entities::encryption_key::EncryptionKeyKind::Memory,
@@ -167,6 +169,7 @@ pub(super) async fn encryption_suite() {
   // rotations; the mixed row still reads.
   let updated = query::encryption_key::update_encryption_key(
     cicada_client::api::write::UpdateEncryptionKey {
+      kms: None,
       id: aes.id.clone(),
       cipher: Some(EncryptionKeyCipher::XChaCha20Poly1305),
       name: None,

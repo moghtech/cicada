@@ -8,8 +8,10 @@ use secrecy::{ExposeSecret as _, SecretString};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use futures_util::{StreamExt as _, TryStreamExt as _, stream};
+
 use crate::clients::{
-  ProviderCredential, ensure_success, http_client,
+  FAN_OUT, ProviderCredential, ensure_success, http_client,
 };
 
 /// Client for the OpenStack Key Manager (Barbican) v1 REST
@@ -345,6 +347,33 @@ impl BarbicanSession {
     prefix: &str,
   ) -> mogh_error::anyhow::Result<Vec<String>> {
     Ok(prefix_names(self.list_meta(Some(prefix)).await?, prefix))
+  }
+
+  /// The Path mode values for a batch of names under `prefix`, at
+  /// most [FAN_OUT] calls in flight. Missing names come back as
+  /// None.
+  pub async fn path_values(
+    &self,
+    prefix: &str,
+    names: &[String],
+  ) -> mogh_error::anyhow::Result<
+    Vec<(String, Option<Zeroizing<String>>)>,
+  > {
+    // Collected before streaming, see [super::vault::Vault::path_states].
+    let reads = names
+      .iter()
+      .map(|name| {
+        let secret_name = format!("{prefix}{name}");
+        async move {
+          let value = self.fetch_secret_by_name(&secret_name).await?;
+          Ok::<_, mogh_error::anyhow::Error>((name.clone(), value))
+        }
+      })
+      .collect::<Vec<_>>();
+    stream::iter(reads)
+      .buffer_unordered(FAN_OUT)
+      .try_collect()
+      .await
   }
 
   /// Cheap authenticated probe of the Key Manager.

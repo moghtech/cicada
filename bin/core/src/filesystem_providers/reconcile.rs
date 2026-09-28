@@ -1,18 +1,38 @@
 //! The pure diff of a filesystem provider sync: given the
-//! filesystem's current nodes and the desired git tree, decide
-//! what to archive, create and update. Pure so the interesting
-//! edge cases (kind conflicts, nested removals, perm changes) are
-//! unit tested without a database or repository.
+//! filesystem's current nodes and the desired source tree (a git
+//! tree, or a remote Cicada filesystem's), decide what to archive,
+//! create and update. Pure so the interesting edge cases (kind
+//! conflicts, nested removals, perm changes) are unit tested
+//! without a database or remote.
 
 use std::collections::{HashMap, HashSet};
 
-use cicada_client::entities::node::{NodeKind, NodeListItem};
+use cicada_client::entities::{
+  InterpolationMode,
+  node::{NodeKind, NodeListItem},
+};
+use mogh_error::anyhow::anyhow;
 
-use crate::clients::git::GitFile;
-
-/// The perm written for executable blobs. Non-executables use the
-/// node default (perm null -> 0644).
-pub const EXECUTABLE_PERM: u16 = 0o755;
+/// One desired file of the source tree.
+#[derive(Debug, Clone)]
+pub struct SyncFile {
+  /// Slash-joined, relative to the filesystem root.
+  pub path: String,
+  /// The source version marker stored as the node's `synced_oid`:
+  /// the git blob id, or a remote Cicada node version. Equal
+  /// markers mean equal content.
+  pub oid: String,
+  /// The perm the node should carry (null = the node default).
+  pub perm: Option<u16>,
+  /// The per-node interpolation mode the node should carry. None
+  /// leaves it alone (git: per-node modes stay the user's).
+  pub interpolation: Option<InterpolationMode>,
+  /// Where the content is fetched from: the git blob id, or the
+  /// remote node id.
+  pub locator: String,
+  /// The content size, when the source lists it (Cicada).
+  pub size: Option<u64>,
+}
 
 /// One existing node, keyed by its slash-joined path.
 #[derive(Debug, Clone)]
@@ -22,6 +42,7 @@ pub struct ActualNode {
   pub kind: NodeKind,
   pub synced_oid: Option<String>,
   pub perm: Option<u16>,
+  pub interpolation: InterpolationMode,
 }
 
 /// The reconcile plan, applied in order: archives free conflicting
@@ -29,17 +50,31 @@ pub struct ActualNode {
 /// files are written.
 #[derive(Debug, Default)]
 pub struct SyncPlan {
-  /// Topmost nodes to archive: files gone from git, folders no
+  /// Topmost nodes to archive: files gone from the source, folders no
   /// longer needed, and kind conflicts (a path that changed
   /// between file and folder).
   pub archive: Vec<cicada_client::entities::node::NodeId>,
   /// Folder paths to create, shallow-first.
   pub create_folders: Vec<String>,
   /// Files to create.
-  pub create_files: Vec<GitFile>,
-  /// Files whose blob (or executable bit) changed.
+  pub create_files: Vec<SyncFile>,
+  /// Files whose content (marker) changed.
   pub update_files:
-    Vec<(cicada_client::entities::node::NodeId, GitFile)>,
+    Vec<(cicada_client::entities::node::NodeId, SyncFile)>,
+  /// Files whose content is unchanged, but whose perm or
+  /// interpolation mode changed: written without fetching.
+  pub update_meta:
+    Vec<(cicada_client::entities::node::NodeId, SyncFile)>,
+}
+
+impl SyncPlan {
+  pub fn is_empty(&self) -> bool {
+    self.archive.is_empty()
+      && self.create_folders.is_empty()
+      && self.create_files.is_empty()
+      && self.update_files.is_empty()
+      && self.update_meta.is_empty()
+  }
 }
 
 /// The slash-joined path of every node, walked root-wards through
@@ -77,25 +112,31 @@ pub fn paths_by_node(
         kind: node.kind,
         synced_oid: node.synced_oid.clone(),
         perm: node.perm,
+        interpolation: node.interpolation,
       },
     );
   }
   paths
 }
 
-/// The perm a synced file should carry.
-pub fn desired_perm(file: &GitFile) -> Option<u16> {
-  file.executable.then_some(EXECUTABLE_PERM)
-}
-
+/// Plan the sync. A desired tree naming one path twice is refused:
+/// the source changed while it was read (a remote move between two
+/// folder listings), and the creates would collide.
 pub fn plan(
   actual: &HashMap<String, ActualNode>,
-  desired: &[GitFile],
-) -> SyncPlan {
-  let desired_files: HashMap<&str, &GitFile> = desired
-    .iter()
-    .map(|file| (file.path.as_str(), file))
-    .collect();
+  desired: &[SyncFile],
+) -> mogh_error::anyhow::Result<SyncPlan> {
+  let mut desired_files: HashMap<&str, &SyncFile> =
+    HashMap::with_capacity(desired.len());
+  for file in desired {
+    if desired_files.insert(file.path.as_str(), file).is_some() {
+      return Err(anyhow!(
+        "The source lists '{}' twice (it changed while syncing); \
+        retrying next sync",
+        file.path
+      ));
+    }
+  }
   // Every ancestor folder a desired file implies.
   let mut desired_folders: HashSet<&str> = HashSet::new();
   for file in desired {
@@ -161,9 +202,14 @@ pub fn plan(
       Some(node) if matches!(node.kind, NodeKind::File) => {
         let oid_changed =
           node.synced_oid.as_deref() != Some(file.oid.as_str());
-        let perm_changed = node.perm != desired_perm(file);
-        if oid_changed || perm_changed {
+        let meta_changed = node.perm != file.perm
+          || file
+            .interpolation
+            .is_some_and(|mode| mode != node.interpolation);
+        if oid_changed {
           plan.update_files.push((node.id.clone(), file.clone()));
+        } else if meta_changed {
+          plan.update_meta.push((node.id.clone(), file.clone()));
         }
       }
       // Absent, or a folder being archived above: create fresh.
@@ -171,7 +217,7 @@ pub fn plan(
     }
   }
 
-  plan
+  Ok(plan)
 }
 
 #[cfg(test)]
@@ -179,11 +225,17 @@ mod tests {
   use super::*;
   use cicada_client::entities::node::NodeId;
 
-  fn file(path: &str, oid: &str, executable: bool) -> GitFile {
-    GitFile {
+  /// The perm a git source gives an executable file.
+  const EXECUTABLE_PERM: u16 = 0o755;
+
+  fn file(path: &str, oid: &str, executable: bool) -> SyncFile {
+    SyncFile {
       path: path.to_string(),
       oid: oid.to_string(),
-      executable,
+      perm: executable.then_some(EXECUTABLE_PERM),
+      interpolation: None,
+      locator: oid.to_string(),
+      size: None,
     }
   }
 
@@ -201,6 +253,7 @@ mod tests {
         kind,
         synced_oid: oid.map(String::from),
         perm,
+        interpolation: InterpolationMode::Inherit,
       },
     )
   }
@@ -219,7 +272,7 @@ mod tests {
       file("changed.txt", "new", false),
       file("fresh/dir/new.txt", "n", false),
     ];
-    let plan = plan(&actual, &desired);
+    let plan = plan(&actual, &desired).unwrap();
     // Only the topmost removed folder is archived.
     assert_eq!(plan.archive.len(), 1);
     assert_eq!(plan.archive[0].0, "node_gone");
@@ -243,7 +296,7 @@ mod tests {
       file("swap", "s", false),
       file("dir/inner.txt", "i", false),
     ];
-    let plan = plan(&actual, &desired);
+    let plan = plan(&actual, &desired).unwrap();
     let mut archived: Vec<_> =
       plan.archive.iter().map(|id| id.0.as_str()).collect();
     archived.sort();
@@ -273,10 +326,46 @@ mod tests {
       // Same blob, no longer executable.
       file("was-exec.sh", "w", false),
     ];
-    let plan = plan(&actual, &desired);
-    assert_eq!(plan.update_files.len(), 2);
+    let plan = plan(&actual, &desired).unwrap();
+    // Same content: the perms are written without a refetch.
+    assert_eq!(plan.update_meta.len(), 2);
+    assert!(plan.update_files.is_empty());
     assert!(plan.archive.is_empty());
     assert!(plan.create_files.is_empty());
+  }
+
+  #[test]
+  fn perm_and_mode_changes_are_metadata_only() {
+    let actual = HashMap::from([
+      node("a.conf", NodeKind::File, Some("m"), None),
+      node("b.conf", NodeKind::File, Some("m2"), Some(0o644)),
+    ]);
+    let mut a = file("a.conf", "m", false);
+    a.interpolation = Some(InterpolationMode::Disabled);
+    let mut b = file("b.conf", "m2", false);
+    b.perm = Some(0o600);
+    // A mode left unset (git) is never compared.
+    let plan = plan(&actual, &[a, b]).unwrap();
+    assert_eq!(plan.update_meta.len(), 2);
+    assert!(plan.update_files.is_empty());
+    let plan = plan_unchanged(&actual);
+    assert!(plan.is_empty());
+  }
+
+  fn plan_unchanged(
+    actual: &HashMap<String, ActualNode>,
+  ) -> SyncPlan {
+    let a = file("a.conf", "m", false);
+    let mut b = file("b.conf", "m2", false);
+    b.perm = Some(0o644);
+    plan(actual, &[a, b]).unwrap()
+  }
+
+  #[test]
+  fn duplicate_paths_are_refused() {
+    let desired =
+      vec![file("a.conf", "m", false), file("a.conf", "n", false)];
+    assert!(plan(&HashMap::new(), &desired).is_err());
   }
 
   #[test]
@@ -286,7 +375,7 @@ mod tests {
       node("dir/a.txt", NodeKind::File, Some("a"), None),
     ]);
     let desired = vec![file("dir/a.txt", "a", false)];
-    let plan = plan(&actual, &desired);
+    let plan = plan(&actual, &desired).unwrap();
     assert!(plan.archive.is_empty());
     assert!(plan.create_folders.is_empty());
     assert!(plan.create_files.is_empty());

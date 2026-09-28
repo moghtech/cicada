@@ -113,10 +113,12 @@ private_key = "file:/config/keys/cperiphery.key"
 
 ## Core's public key, pinned for the Noise handshake. When empty, it
 ## is fetched from Core's `/public_key` route on connect (trust on
-## first use). Accepts the PEM or base64 key inline, or
-## `file:/path/to/ccore.pub`: Core writes it next to its private key
-## (eg. `/config/keys/ccore.pub` on the Core host); copy it to this
-## device.
+## first use), and fetched again whenever Core refuses the device's
+## signature, so a new Core key pair needs no change here. A pinned
+## key must be updated when Core's key pair changes. Accepts the PEM
+## or base64 key inline, or `file:/path/to/ccore.pub`: Core writes it
+## next to its private key (eg. `/config/keys/ccore.pub` on the Core
+## host); copy it to this device.
 ## Env: CICADA_CORE_PUBLIC_KEY
 ## Default: empty (fetched)
 # core_public_key = "file:/etc/cicada/keys/ccore.pub"

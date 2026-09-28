@@ -8,6 +8,7 @@ import {
 } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
 import {
+  Alert,
   Button,
   Group,
   PasswordInput,
@@ -43,6 +44,13 @@ import {
   type FilesystemProviderConfig as ProviderConfig,
 } from "@/lib/filesystem-provider";
 import EndpointReentryNotice from "@/components/endpoint-reentry";
+import {
+  endpointDescription,
+  kindLabel,
+  kindModule,
+} from "@/kinds/filesystem-provider";
+import { AUTH_MODE_LABELS, authModeOf, labelsFor } from "@/lib/kind-modules";
+import { cicadaCredentialError, httpEndpointWarning } from "@/lib/cicada";
 
 export default function FilesystemProviderPage() {
   const { filesystemProvider: _filesystemProvider } = useParams() as {
@@ -111,7 +119,7 @@ export default function FilesystemProviderPage() {
       onSuccess: () => {
         invalidate();
         notifications.show({
-          message: "Synced the sourced filesystems from their repositories.",
+          message: "Synced the sourced filesystems from their sources.",
           color: "green",
         });
       },
@@ -172,7 +180,7 @@ export default function FilesystemProviderPage() {
           <EntityHeader
             name={provider.name}
             state="Filesystem Provider"
-            status={provider.kind}
+            status={kindLabel(provider.kind)}
             icon={ICONS.FilesystemProvider}
             intent={archived ? "Critical" : "Good"}
             onRename={
@@ -203,7 +211,7 @@ export default function FilesystemProviderPage() {
           <Section
             title="Details"
             icon={<ICONS.Info size="1.3rem" />}
-            description="The git host filesystems source their repositories from: the base URL and the access token. Each filesystem names its repository on its own page."
+            description={kindModule(provider.kind).description}
           >
             <Stack gap="xs">
               <ArchiveStatusRow
@@ -213,7 +221,7 @@ export default function FilesystemProviderPage() {
                 restorePending={restorePending}
                 actions={
                   <>
-                    <TestRepository provider={provider} />
+                    <TestProvider provider={provider} />
                     <Button
                       leftSection={<ICONS.Restore size="1rem" />}
                       onClick={() => refresh({ id: provider.id })}
@@ -225,10 +233,23 @@ export default function FilesystemProviderPage() {
                   </>
                 }
               />
+              {/* Records are redacted for non-admins: the auth mode
+                  reads as signing key there, so it shows to admins. */}
+              {isAdmin && kindModule(provider.kind).auth && (
+                <InfoRow label="Auth">
+                  {provider.credential_id
+                    ? `${AUTH_MODE_LABELS.ApiKey} ${provider.credential_id}`
+                    : AUTH_MODE_LABELS.SigningKey}
+                </InfoRow>
+              )}
               <CredentialRow
                 credentialSet={provider.credential_set}
                 paths={[provider.token_path]}
-                none="None (public repositories)"
+                none={
+                  kindModule(provider.kind).credentialSources.includes("None")
+                    ? "None (public repositories)"
+                    : undefined
+                }
               />
               {provider.last_sync && (
                 <InfoRow label="Last Sync">
@@ -242,7 +263,7 @@ export default function FilesystemProviderPage() {
           <Section
             title="Filesystems"
             icon={<ICONS.Filesystem size="1.3rem" />}
-            description="The filesystems populated from this provider's repositories. Each filesystem configures its source on its own page; while sourced, its files change through commits, not the API."
+            description="The filesystems populated from this provider's sources. Each filesystem configures its source on its own page; while sourced, its files change at the source, not through the API."
           >
             <FilesystemsTable provider={provider.id} />
           </Section>
@@ -252,6 +273,7 @@ export default function FilesystemProviderPage() {
             update={update}
             setUpdate={setUpdate}
             disabled={!isAdmin || archived}
+            isAdmin={isAdmin}
             superAdmin={superAdmin}
             onSave={save}
           />
@@ -263,12 +285,14 @@ export default function FilesystemProviderPage() {
   );
 }
 
-/** The connection, credential and sync settings. */
+/** The connection, credential and sync settings, with the kind
+ * specific labels of the create form. */
 function ProviderConfig({
   provider,
   update,
   setUpdate,
   disabled,
+  isAdmin,
   superAdmin,
   onSave,
 }: {
@@ -276,25 +300,53 @@ function ProviderConfig({
   update: Partial<ProviderConfig>;
   setUpdate: React.Dispatch<React.SetStateAction<Partial<ProviderConfig>>>;
   disabled: boolean;
+  /** The auth mode (Cicada) is only known from an admin's
+   * (unredacted) record. */
+  isAdmin: boolean;
   /** Only a super admin sets the token file path or a local path
    * endpoint. */
   superAdmin: boolean;
   onSave: () => Promise<unknown>;
 }) {
+  const module = kindModule(provider.kind);
+  const auth = module.auth;
+  const storedMode = authModeOf(provider.credential_id);
+  const mode = update.auth_mode ?? storedMode;
+  // The credential inputs follow the draft auth mode (Cicada).
+  const labels = labelsFor(module, auth ? mode : undefined);
+  const credentialId = labels.credentialId;
+  // Git: no credential at all is valid (public repositories).
+  const clearable = module.credentialSources.includes("None");
   const original: ProviderConfig = {
     ...provider,
+    credential_id: provider.credential_id ?? "",
     token_path: provider.token_path ?? "",
     credential: "",
     clear_credential: false,
     resend_credential_files: false,
+    auth_mode: storedMode,
   };
-  // An endpoint change needs the credential again: the notice says
-  // so, and resending the stored token path greys out the rest.
+  // An endpoint (or Cicada credential id) change needs the
+  // credential again: the notice says so, and resending the stored
+  // token path greys out the rest.
   const { reentry } = planFilesystemProviderSave(provider, update, superAdmin);
   const resend = reentry.required && !!update.resend_credential_files;
   // The credential inputs are exclusive: setting one greys the
   // others out.
   const clearing = !!update.clear_credential;
+  // Cicada over plain http: allowed, but what travels unencrypted
+  // (per auth mode) is spelled out.
+  const httpWarning = auth
+    ? httpEndpointWarning(
+        update.endpoint ?? provider.endpoint,
+        mode,
+        "filesystem",
+      )
+    : null;
+  const credentialError =
+    auth && update.credential
+      ? cicadaCredentialError(update.credential, mode)
+      : null;
   return (
     <Config
       title="Config"
@@ -311,25 +363,44 @@ function ProviderConfig({
             label: "Connection",
             fields: {
               endpoint: {
-                label: "Endpoint",
-                placeholder: "https://github.com",
-                description: `The base https URL of the git host. Filesystems name their repository (appended to this URL) on their own page.${
-                  superAdmin
-                    ? ""
-                    : " Only a super admin can use a local path on the Core host instead."
-                }`,
+                label: labels.endpoint,
+                placeholder: labels.endpointPlaceholder,
+                description: endpointDescription(provider.kind, superAdmin),
+              },
+              ["http_warning" as any]: () =>
+                httpWarning && (
+                  <Alert color="yellow" title="Unencrypted endpoint">
+                    {httpWarning}
+                  </Alert>
+                ),
+              // Admins only: the record is redacted for anyone else.
+              auth_mode: {
+                label: "Auth",
+                description: auth?.descriptions[mode],
+                options: Object.entries(AUTH_MODE_LABELS).map(
+                  ([value, label]) => ({ value, label }),
+                ),
+                hidden: !auth || !isAdmin,
+              },
+              credential_id: {
+                label: credentialId?.label,
+                placeholder: credentialId?.placeholder,
+                description: credentialId?.description,
+                type: "string",
+                hidden: !credentialId || !isAdmin,
               },
             },
           },
           {
             label: "Credential",
-            description:
-              "The https token is write-only: it is never returned by the API. Set a new one to store it encrypted on the database, point the provider at a token file on the Core host, or clear the credential for public repositories. Setting one clears the others.",
+            description: clearable
+              ? "The https token is write-only: it is never returned by the API. Set a new one to store it encrypted on the database, point the provider at a token file on the Core host, or clear the credential for public repositories. Setting one clears the others."
+              : "The credential is write-only: it is never returned by the API. Set a new one to store it encrypted on the database, or point the provider at a file on the Core host. Setting one clears the other. A remote Core always needs one.",
             fields: {
               resend_credential_files: (_, set) => (
                 <EndpointReentryNotice
                   reentry={reentry}
-                  credential="https token"
+                  credential={auth ? labels.credential : module.credentialNoun}
                   storedFiles={
                     !provider.credential_set && !!provider.token_path
                   }
@@ -344,7 +415,11 @@ function ProviderConfig({
                     !!update.credential ||
                     !!update.token_path
                   }
-                  hint="Or clear the credential, if the repositories there are public."
+                  hint={
+                    clearable
+                      ? "Or clear the credential, if the repositories there are public."
+                      : undefined
+                  }
                 />
               ),
               encryption_key: (_, set) => (
@@ -352,8 +427,8 @@ function ProviderConfig({
                   label="Encryption Key"
                   description={
                     update.credential
-                      ? "The key the new token is encrypted under. Empty: the provider's current key, else the instance default."
-                      : "The key the stored token is encrypted under. Changing it re-encrypts the token under the new key."
+                      ? "The key the new credential is encrypted under. Empty: the provider's current key, else the instance default."
+                      : "The key the stored credential is encrypted under. Changing it re-encrypts the credential under the new key."
                   }
                 >
                   <ResourceSelector
@@ -373,25 +448,26 @@ function ProviderConfig({
               ),
               credential: (_, set) => (
                 <ConfigItem
-                  label="New Https Token"
+                  label={`New ${labels.credential}`}
                   description="Stored encrypted under the encryption key selected above. Leave empty to keep the current credential."
                 >
                   <PasswordInput
                     value={update.credential ?? ""}
                     onChange={(e) => set({ credential: e.currentTarget.value })}
-                    placeholder="github_pat_..."
+                    placeholder={labels.credentialPlaceholder}
                     disabled={
                       disabled || clearing || !!update.token_path || resend
                     }
+                    error={credentialError}
                     w={{ base: "100%", sm: 400 }}
                   />
                 </ConfigItem>
               ),
               token_path: {
-                label: "Token File Path",
-                placeholder: "/path/to/token",
+                label: labels.tokenPath,
+                placeholder: labels.tokenPathPlaceholder,
                 description: hostPathDescription(
-                  "Read the token from this file on the Core host instead of the database.",
+                  "Read the credential from this file on the Core host instead of the database.",
                   superAdmin,
                 ),
                 type: "string",
@@ -402,7 +478,9 @@ function ProviderConfig({
                 label: "Clear Credential",
                 description:
                   "Drop the stored token and the token file path: the repositories are public.",
-                hidden: !provider.credential_set && !provider.token_path,
+                hidden:
+                  !clearable ||
+                  (!provider.credential_set && !provider.token_path),
                 disabled: !!update.credential || !!update.token_path || resend,
               },
             },
@@ -413,7 +491,7 @@ function ProviderConfig({
               poll_interval_secs: {
                 label: "Poll Interval (seconds)",
                 description:
-                  "How often the sourced filesystems sync from their repositories. 0 syncs only on manual Refresh. At most 3153600000 (100 years).",
+                  "How often the sourced filesystems sync from their sources. 0 syncs only on manual Refresh. At most 3153600000 (100 years).",
               },
             },
           },
@@ -423,41 +501,46 @@ function ProviderConfig({
   );
 }
 
-/** Test the provider against a repository: lists the remote's
- * refs, verifying the endpoint, credential and repository. */
-function TestRepository({
+/** Test the provider. Git: lists a repository's refs, verifying the
+ * endpoint, credential and repository. Cicada: verifies the
+ * endpoint and credential against the remote Core, and a remote
+ * filesystem when one is named. */
+function TestProvider({
   provider,
 }: {
   provider: Types.FilesystemProviderRecord;
 }) {
+  const test = kindModule(provider.kind).test;
   const [repo, setRepo] = useState("");
   const [refs, setRefs] = useState<string[] | null>(null);
-  const { mutate: test, isPending: testPending } = useWrite(
+  const { mutate: runRemoteTest, isPending: testPending } = useWrite(
     "TestFilesystemProvider",
     {
       onSuccess: ({ refs }) => {
         setRefs(refs);
         notifications.show({
-          message: `Repository is reachable with ${refs.length} ref${refs.length === 1 ? "" : "s"}.`,
+          message: test.required
+            ? `Repository is reachable with ${refs.length} ref${refs.length === 1 ? "" : "s"}.`
+            : "Connected: the remote Core accepts the credential.",
           color: "green",
         });
       },
     },
   );
+  const ready = !test.required || !!repo.trim();
   const runTest = () =>
-    repo.trim() && test({ id: provider.id, repo: repo.trim() });
+    ready && runRemoteTest({ id: provider.id, repo: repo.trim() });
   return (
     <Popover width={340} position="bottom-end" shadow="md">
       <Popover.Target>
         <Button leftSection={<ICONS.Search size="1rem" />} variant="light">
-          Test Repository
+          {test.button}
         </Button>
       </Popover.Target>
       <Popover.Dropdown>
         <Stack gap="xs">
           <Text size="sm" c="dimmed">
-            Lists the remote's refs for a repository on this provider, verifying
-            the endpoint, credential and repository.
+            {test.description}
           </Text>
           <Group gap="0.5rem" wrap="nowrap">
             <TextInput
@@ -467,27 +550,29 @@ function TestRepository({
                 setRefs(null);
               }}
               onKeyDown={(e) => e.key === "Enter" && runTest()}
-              placeholder="org/configs"
+              placeholder={test.placeholder}
               style={{ flex: 1 }}
             />
-            <Button
-              onClick={runTest}
-              loading={testPending}
-              disabled={!repo.trim()}
-            >
+            <Button onClick={runTest} loading={testPending} disabled={!ready}>
               Test
             </Button>
           </Group>
-          {refs && (
-            <Stack gap={4} mah={200} style={{ overflowY: "auto" }}>
-              {refs.map((ref) => (
-                <Text key={ref} size="sm">
-                  {ref}
-                </Text>
-              ))}
-              {refs.length === 0 && <Text c="dimmed">No refs.</Text>}
-            </Stack>
-          )}
+          {refs &&
+            (test.required ? (
+              <Stack gap={4} mah={200} style={{ overflowY: "auto" }}>
+                {refs.map((ref) => (
+                  <Text key={ref} size="sm">
+                    {ref}
+                  </Text>
+                ))}
+                {refs.length === 0 && <Text c="dimmed">No refs.</Text>}
+              </Stack>
+            ) : (
+              <Text size="sm" c="green">
+                Connected
+                {repo.trim() ? `: '${repo.trim()}' is readable.` : "."}
+              </Text>
+            ))}
         </Stack>
       </Popover.Dropdown>
     </Popover>

@@ -1,8 +1,10 @@
 import { fmtUpperCamelcase, useShiftKeyListener } from "mogh_ui";
 import { useInvalidate, useRead, useWrite } from "@/lib/hooks";
 import {
-  MODE_DESCRIPTIONS,
+  allowedModes,
   mappingPathInput,
+  modeDescription,
+  takesField,
   validateMappingPath,
 } from "@/kinds/secret-provider";
 import ResourceSelector from "@/components/resource-selector";
@@ -23,7 +25,7 @@ import { useDisclosure, useLocalStorage } from "@mantine/hooks";
 import { notifications } from "@mantine/notifications";
 import { Types } from "cicada_client";
 import { Plus, X } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 
 type CreateSecretMappingValues = {
   name: string;
@@ -120,7 +122,8 @@ function CreateSecretMappingForm({
   const [provider, setProvider] = useState(draft.provider);
   const [mode, setMode] = useState(draft.mode);
   // The selected provider record: its kind drives the path / field
-  // labels (Vault KV paths vs Barbican secret names).
+  // labels (Vault KV paths vs Barbican secret names vs remote
+  // environments) and the modes on offer.
   const kind = useRead(
     "GetSecretProvider",
     { id: provider },
@@ -150,12 +153,21 @@ function CreateSecretMappingForm({
     setMode(EMPTY_DRAFT.mode);
   };
 
+  // A kind without the selected mode (Cicada: Map only) switches
+  // the draft to the first it has.
+  const modes = allowedModes(kind);
+  useEffect(() => {
+    if (!modes.includes(mode)) {
+      form.setFieldValue("mode", modes[0]);
+      setMode(modes[0]);
+    }
+    // `modes` follows `kind`.
+  }, [kind, mode]);
+
   const pathInput = mappingPathInput(kind, mode);
   // Field only applies to Vault Path mode. Without a selected
   // provider the kind is unknown, so keep it visible with a note.
-  const showField =
-    mode === Types.SecretMappingMode.Path &&
-    (!kind || kind === Types.SecretProviderKind.Vault);
+  const showField = mode === Types.SecretMappingMode.Path && takesField(kind);
 
   return (
     <Stack
@@ -172,7 +184,11 @@ function CreateSecretMappingForm({
               position: values.position,
               mode: values.mode,
               path: values.path.trim() || undefined,
-              field: values.field.trim() || undefined,
+              // Vault only: one left from a Vault draft (hidden
+              // since) would be refused on another kind.
+              field: takesField(kind)
+                ? values.field.trim() || undefined
+                : undefined,
             }),
           )}
         />
@@ -240,9 +256,9 @@ function CreateSecretMappingForm({
           }
         }}
         label="Mode"
-        description={MODE_DESCRIPTIONS[mode]}
+        description={modeDescription(kind, mode)}
         key={form.key("mode")}
-        data={Object.values(Types.SecretMappingMode).map((value) => ({
+        data={modes.map((value) => ({
           value,
           label: fmtUpperCamelcase(value),
         }))}

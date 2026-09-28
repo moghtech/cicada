@@ -34,6 +34,11 @@ pub fn create_secret_provider() {}
 /// created; add mappings afterwards with
 /// [crate::api::write::CreateSecretMapping].
 /// Admin only; `token_path` takes a super admin.
+///
+/// A `Cicada` provider is another Cicada Core. It is verified at
+/// create like the other kinds (the credential must authenticate
+/// as an enabled remote user, and the endpoint must not be this
+/// Core itself), else 400.
 /// Response: [CreateSecretProviderResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
@@ -50,6 +55,10 @@ pub struct CreateSecretProvider {
   /// eg. `https://vault.example.com:8200`.
   /// For Barbican kind (required), the Key Manager endpoint,
   /// eg. `https://keymanager.example.com:9311`.
+  /// For Cicada kind, the remote Core's address,
+  /// eg. `https://cicada.example.com` (`http://` is allowed, like
+  /// for Vault, but then the secret values travel unencrypted, and
+  /// in api key mode the api secret too).
   ///
   /// Endpoints must not carry URL userinfo
   /// (`scheme://user:password@host`): 400. The credential belongs
@@ -66,11 +75,18 @@ pub struct CreateSecretProvider {
   /// the secret id.
   /// For Barbican kind (required), the Keystone application
   /// credential id (UUID).
+  /// For Cicada kind (optional), the remote api key (`K_…_K`),
+  /// selecting api key auth: the credential then holds its secret
+  /// (`S_…_S`), exchanged for short-lived api tokens. Omit it to
+  /// authenticate with a signing key: the credential then holds the
+  /// private key of a signing key of the remote user (base64 PKCS#8
+  /// or PEM), and every request is signed.
   pub credential_id: Option<String>,
   /// The provider credential, stored on the database encrypted
   /// under `encryption_key`: the Vault token (or AppRole secret
-  /// id when `credential_id` is set), or the Barbican application
-  /// credential secret. Write-only: never returned by reads.
+  /// id when `credential_id` is set), the Barbican application
+  /// credential secret, or the Cicada api secret / signing key
+  /// private key. Write-only: never returned by reads.
   /// Exactly one of `credential` / `token_path` is required.
   pub credential: Option<String>,
   /// The encryption key for `credential`. Defaults to the instance
@@ -126,6 +142,14 @@ pub fn update_secret_provider() {}
 /// is refused (400). A plain admin cannot send a path, so
 /// re-enters the credential inline. Sending the stored endpoint
 /// back (compared trimmed) is no change and needs nothing.
+///
+/// Cicada providers: changing `credential_id` (another remote api
+/// key, or the auth mode: setting it on a signing key provider,
+/// clearing it with `""` on an api key provider) needs the
+/// credential again in the same way, else 400: the stored one
+/// belongs to the old key or mode. A Cicada provider whose
+/// endpoint or credential changes is verified against the remote
+/// before the update is stored, like at create.
 /// Response: [UpdateSecretProviderResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
@@ -156,7 +180,8 @@ pub struct UpdateSecretProvider {
   #[serde(skip_serializing_if = "Option::is_none")]
   pub auth_endpoint: Option<String>,
   /// Update the Vault AppRole role id / Keystone application
-  /// credential id. An empty string clears it (Vault only —
+  /// credential id / Cicada remote api key. An empty string clears
+  /// it (Vault, and Cicada, switching to signing key auth —
   /// Barbican requires one); an absent field leaves it unchanged.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub credential_id: Option<String>,

@@ -42,6 +42,16 @@ fn provider_endpoint_col(table: &str) -> String {
   )
 }
 
+/// Selects the source provider's kind alongside `*` (as
+/// `provider_kind`): the derived `link` is a clone URL for a git
+/// provider, and the remote filesystem's page for a Cicada one.
+fn provider_kind_col(table: &str) -> String {
+  format!(
+    "(SELECT kind FROM filesystem_providers p \
+    WHERE p.id = {table}.provider) AS provider_kind"
+  )
+}
+
 /// Selects the count of nodes (archived included) still holding
 /// data under a key other than the filesystem's alongside `*` (as
 /// `unrotated_nodes`), so records carry the derived rotation
@@ -58,15 +68,17 @@ fn unrotated_nodes_col(table: &str) -> String {
   )
 }
 
-/// `{table}.*` plus the derived [provider_endpoint_col] and
-/// [unrotated_nodes_col]: the column list of every select and
-/// `RETURNING` mapped by row::filesystem_record, which requires
-/// both, so a write's read-back has the same shape as a Get.
-/// `table` names / aliases the filesystems table in the query.
+/// `{table}.*` plus the derived [provider_endpoint_col],
+/// [provider_kind_col] and [unrotated_nodes_col]: the column list
+/// of every select and `RETURNING` mapped by
+/// row::filesystem_record, which requires them all, so a write's
+/// read-back has the same shape as a Get. `table` names / aliases
+/// the filesystems table in the query.
 pub(crate) fn record_cols(table: &str) -> String {
   format!(
-    "{table}.*, {}, {}",
+    "{table}.*, {}, {}, {}",
     provider_endpoint_col(table),
+    provider_kind_col(table),
     unrotated_nodes_col(table),
   )
 }
@@ -267,6 +279,8 @@ pub async fn create_filesystem(
     repo,
     git_ref,
     subpath => body.subpath.clone().unwrap_or_default(),
+    source_environments =>
+      body.source_environments.clone().unwrap_or_default(),
   });
   insert.returning(record_cols("filesystems"));
   insert
@@ -352,6 +366,10 @@ pub enum SourceChange {
   Keep,
   /// Write the merged source.
   Set(Source),
+  /// Write the merged source, resetting the synced nodes'
+  /// interpolation modes to `Inherit`: a move from a Cicada
+  /// provider (which set them) to a git one (which leaves them).
+  SetResetModes(Source),
   /// Release the source (back to a hand-managed filesystem).
   Clear,
 }
@@ -381,7 +399,12 @@ pub async fn update_filesystem(
     .status_code(StatusCode::NOT_FOUND)?;
   match &source {
     SourceChange::Keep => {}
-    SourceChange::Set(source) => set_source(&mut tx, source).await?,
+    SourceChange::Set(source) => {
+      set_source(&mut tx, source, false).await?
+    }
+    SourceChange::SetResetModes(source) => {
+      set_source(&mut tx, source, true).await?
+    }
     SourceChange::Clear => clear_source(&mut tx, &body.id).await?,
   }
   tx.commit()

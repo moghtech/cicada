@@ -6,6 +6,7 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
@@ -20,9 +21,10 @@ import (
 )
 
 var (
-	_ resource.Resource                = &filesystemProviderResource{}
-	_ resource.ResourceWithConfigure   = &filesystemProviderResource{}
-	_ resource.ResourceWithImportState = &filesystemProviderResource{}
+	_ resource.Resource                   = &filesystemProviderResource{}
+	_ resource.ResourceWithConfigure      = &filesystemProviderResource{}
+	_ resource.ResourceWithImportState    = &filesystemProviderResource{}
+	_ resource.ResourceWithValidateConfig = &filesystemProviderResource{}
 
 	// The API trims these; a value it would normalize must be
 	// rejected up front, or the applied state would differ from
@@ -63,6 +65,7 @@ type filesystemProviderModel struct {
 	Name             types.String `tfsdk:"name"`
 	Kind             types.String `tfsdk:"kind"`
 	Endpoint         types.String `tfsdk:"endpoint"`
+	CredentialId     types.String `tfsdk:"credential_id"`
 	PollIntervalSecs types.Int64  `tfsdk:"poll_interval_secs"`
 	Credential       types.String `tfsdk:"credential"`
 	EncryptionKey    types.String `tfsdk:"encryption_key"`
@@ -78,6 +81,7 @@ func (m *filesystemProviderModel) fromApi(p *client.FilesystemProvider) {
 	m.Name = types.StringValue(p.Name)
 	m.Kind = types.StringValue(p.Kind)
 	m.Endpoint = types.StringValue(p.Endpoint)
+	m.CredentialId = types.StringPointerValue(p.CredentialId)
 	m.PollIntervalSecs = types.Int64Value(p.PollIntervalSecs)
 	m.EncryptionKey = types.StringPointerValue(p.EncryptionKey)
 	m.TokenPath = types.StringPointerValue(p.TokenPath)
@@ -91,31 +95,47 @@ func (r *filesystemProviderResource) Metadata(_ context.Context, req resource.Me
 
 func (r *filesystemProviderResource) Schema(_ context.Context, _ resource.SchemaRequest, res *resource.SchemaResponse) {
 	res.Schema = schema.Schema{
-		MarkdownDescription: "A Cicada filesystem provider: a git host (endpoint + credential) filesystems " +
-			"sync their content from. Filesystems name the repository themselves: `filesystem_provider` + " +
-			"`repo` on `cicada_filesystem` materialize one repo subfolder (or a single file) into the filesystem as ordinary " +
-			"(encrypted, interpolation-eligible) files; the repository is the source of truth, so " +
+		MarkdownDescription: "A Cicada filesystem provider: a git host (`Git`) or another Cicada Core " +
+			"(`Cicada`), endpoint + credential, filesystems sync their content from. Filesystems name the " +
+			"source themselves: `filesystem_provider` + `repo` on `cicada_filesystem` materialize one " +
+			"subfolder (or a single file) of a repository / remote filesystem into the filesystem as " +
+			"ordinary (encrypted, interpolation-eligible) files; the source is the source of truth, so " +
 			"node-tree writes on sourced filesystems are rejected while the source holds.\n\n" +
-			"Repositories are fetched over https from `endpoint` + the filesystem's `repo`. A private " +
-			"repository's token is supplied one of two ways: `credential` stores it on the Cicada " +
+			"`Git` providers fetch repositories over https from `endpoint` + the filesystem's `repo`. A " +
+			"private repository's token is supplied one of two ways: `credential` stores it on the Cicada " +
 			"database, envelope encrypted under an encryption key; `token_path` reads it from a file on " +
 			"the Cicada Core host on use, so it can be rotated externally. Omit both for public " +
 			"repositories.\n\n" +
+			"`Cicada` providers mirror filesystems of another Cicada Core (over https, or plain http with " +
+			"a plan warning) as a user of the remote. With `credential_id` set, that is the remote api " +
+			"key (`K_..._K`) and the credential its secret (`S_..._S`), exchanged for short-lived api " +
+			"tokens; without, the credential is the " +
+			"private key of a signing key of the remote user, and every request is signed (both are " +
+			"created on the remote user's profile page). The credential (`credential` or `token_path`, " +
+			"stored the same two ways) is required. Give the provider a dedicated non-admin user on the " +
+			"remote, granted read on exactly the sourced filesystems (and the environments rendered " +
+			"sources list).\n\n" +
 			"~> `token_path` and a local path / `file://` `endpoint` name files on the Cicada Core host, " +
-			"which Core reads (and sends the token to the endpoint): setting or changing either needs a " +
+			"which Core reads (and sends the credential to the endpoint): setting or changing either needs a " +
 			"**super-admin** key (403 otherwise). The provider only sends them when they change (and " +
-			"`token_path` with a new endpoint, below), so other updates work with an admin key.\n\n" +
-			"~> Changing `endpoint` on a provider holding a credential needs the credential again in the " +
-			"same request, so the stored one is never sent to a new endpoint (400 otherwise). The provider " +
-			"sends the configured credential along with an `endpoint` change: an inline `credential` works " +
-			"with an admin key, while `token_path` counts only from a **super-admin** key, even unchanged. " +
-			"With a plain-admin key, repoint a `token_path` provider by switching it to an inline " +
-			"`credential` in the same apply. A provider without a credential (public repositories) changes " +
-			"its endpoint freely, and a config dropping its credential in the same apply sends " +
-			"`clear_credential` along, which Core accepts: the stored credential is dropped, never sent to " +
-			"the new endpoint.\n\n" +
-			"The remote is not contacted at provider create; repositories are verified when a " +
-			"filesystem sets its `filesystem_provider` + `repo`. Only `kind` forces a replacement. A destroy archives the " +
+			"`token_path` with a new endpoint or `credential_id`, below), so other updates work with an " +
+			"admin key. Only `Git` endpoints may be local.\n\n" +
+			"~> Changing `endpoint` on a provider holding a credential, or a `Cicada` provider's " +
+			"`credential_id` (another remote api key, or the auth mode: the stored credential belongs to " +
+			"the old one), needs the credential again in the same request, so the stored one is never sent " +
+			"to a new endpoint (400 otherwise). The provider sends the configured credential along with " +
+			"such a change: an inline `credential` works with an admin key, while `token_path` counts only " +
+			"from a **super-admin** key, even unchanged. With a plain-admin key, repoint a `token_path` " +
+			"provider by switching it to an inline `credential` in the same apply. A `Git` provider without " +
+			"a credential (public repositories) changes its endpoint freely, and a `Git` config dropping its " +
+			"credential in the same apply sends `clear_credential` along, which Core accepts: the stored " +
+			"credential is dropped, never sent to the new endpoint.\n\n" +
+			"A `Git` provider's remote is not contacted at provider create; repositories are verified when " +
+			"a filesystem sets its `filesystem_provider` + `repo`. A `Cicada` provider is verified against " +
+			"the remote Core at create, and whenever its endpoint, credential or `credential_id` changes " +
+			"(the credential must authenticate as an enabled remote user, and the endpoint must not be " +
+			"this Core itself), so the remote must be reachable from Cicada Core at apply time. Only " +
+			"`kind` forces a replacement. A destroy archives the " +
 			"provider: syncing stops but the sourced filesystems stay locked with their last synced " +
 			"content until the provider is permanently deleted from the Archive page (which releases " +
 			"the sources and leaves the synced files in place, editable again).",
@@ -130,22 +150,38 @@ func (r *filesystemProviderResource) Schema(_ context.Context, _ resource.Schema
 				Required:            true,
 			},
 			"kind": schema.StringAttribute{
-				MarkdownDescription: "The provider kind. Only `Git` exists today. Defaults to `Git`.",
-				Optional:            true,
-				Computed:            true,
-				Default:             stringdefault.StaticString("Git"),
-				PlanModifiers:       []planmodifier.String{stringplanmodifier.RequiresReplace()},
-				Validators:          []validator.String{stringvalidator.OneOf("Git")},
+				MarkdownDescription: "The provider kind: `Git` (a git host) or `Cicada` (another Cicada " +
+					"Core). Defaults to `Git`.",
+				Optional:      true,
+				Computed:      true,
+				Default:       stringdefault.StaticString("Git"),
+				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
+				Validators:    []validator.String{stringvalidator.OneOf(filesystemProviderKinds...)},
 			},
 			"endpoint": schema.StringAttribute{
-				MarkdownDescription: "The base URL repository paths are appended to, without a trailing " +
-					"slash: an https URL, eg. `https://github.com`, or a local path / `file://` URL of a " +
-					"directory of repositories on the Cicada Core host (setting or changing a local " +
-					"endpoint needs a **super-admin** key). Changing it syncs every sourced filesystem again, " +
-					"and sends the configured credential along (Core refuses a new endpoint without it while " +
-					"one is stored; a `token_path` counts only from a **super-admin** key).",
+				MarkdownDescription: "Without a trailing slash. `Git` kind: the base URL repository paths " +
+					"are appended to: an https URL, eg. `https://github.com`, or a local path / `file://` " +
+					"URL of a directory of repositories on the Cicada Core host (setting or changing a local " +
+					"endpoint needs a **super-admin** key). `Cicada` kind: the remote Core's address, eg. " +
+					"`https://cicada.example.com` (never a local path), with no query or fragment " +
+					"(`http://` is accepted, https recommended: over http the file contents, with the " +
+					"secret values of rendered sources, travel unencrypted and can be forged on the way, " +
+					"and in api key mode the api secret and tokens too). Changing it syncs every sourced " +
+					"filesystem again, and sends the configured credential along (Core refuses a new " +
+					"endpoint without it while one is stored; a `token_path` counts only from a " +
+					"**super-admin** key).",
 				Required:   true,
 				Validators: []validator.String{noSurroundingSpaceOrTrailingSlash},
+			},
+			"credential_id": schema.StringAttribute{
+				MarkdownDescription: "`Cicada` kind only (optional): the remote api key (`K_..._K`), " +
+					"selecting api key auth with the credential holding its secret (`S_..._S`); null " +
+					"selects signing key auth, the credential then holding the signing key's private key. " +
+					"Changing it (another key, or the auth mode) syncs every sourced filesystem again, and " +
+					"sends the configured credential along (Core refuses the change without it: the stored " +
+					"one belongs to the old key; a `token_path` counts only from a **super-admin** key).",
+				Optional:   true,
+				Validators: []validator.String{noSurroundingSpace},
 			},
 			"poll_interval_secs": schema.Int64Attribute{
 				MarkdownDescription: "Seconds between automatic syncs, at most `3153600000` (100 years); " +
@@ -156,10 +192,14 @@ func (r *filesystemProviderResource) Schema(_ context.Context, _ resource.Schema
 				Validators:    []validator.Int64{int64validator.Between(0, maxPollIntervalSecs)},
 			},
 			"credential": schema.StringAttribute{
-				MarkdownDescription: "The https token for a private repository, stored on the Cicada " +
-					"database encrypted under `encryption_key`. Write-only: never read back from the API. " +
-					"At most one of `credential` / `token_path`; omit both for a public repository. " +
-					"Changing the credential source (or the token) syncs every sourced filesystem again.",
+				MarkdownDescription: "The credential, stored on the Cicada database encrypted under " +
+					"`encryption_key`. `Git` kind: the https token for a private repository; omit both " +
+					"`credential` / `token_path` for a public repository. `Cicada` kind (one of the two " +
+					"required): the remote api key's secret (`S_..._S`) with `credential_id`, else the " +
+					"private key of a signing key of the remote user (base64 PKCS#8 der as the remote's " +
+					"profile page shows it, or PEM; checked against the mode at plan time, never echoed). " +
+					"Write-only: never read back from the API. At most one of `credential` / `token_path`. " +
+					"Changing the credential source (or the credential) syncs every sourced filesystem again.",
 				Optional:  true,
 				Sensitive: true,
 				Validators: []validator.String{
@@ -177,11 +217,14 @@ func (r *filesystemProviderResource) Schema(_ context.Context, _ resource.Schema
 				PlanModifiers: []planmodifier.String{secretEncryptionKeyModifier{attr: "credential", what: "credential"}},
 			},
 			"token_path": schema.StringAttribute{
-				MarkdownDescription: "Path to a file on the Cicada Core host holding the https token, read " +
-					"on use so it can be rotated externally. At most one of `credential` / `token_path`. " +
-					"Setting or changing it needs a **super-admin** key (Core reads the file and sends it " +
-					"to `endpoint`), and so does changing `endpoint` while keeping it (the path is sent " +
-					"again as the credential re-entry); removing it does not.",
+				MarkdownDescription: "Path to a file on the Cicada Core host holding the credential (`Git`: " +
+					"the https token; `Cicada`: the api secret with `credential_id`, else the signing key's " +
+					"private key, eg. one generated on the Core host with `openssl genpkey -algorithm X25519` " +
+					"whose public key is registered on the remote user's profile), read on use so it can be " +
+					"rotated externally. At most one of `credential` / `token_path`. Setting or changing it " +
+					"needs a **super-admin** key (Core reads the file and sends it to `endpoint`), and so " +
+					"does changing `endpoint` (or a `Cicada` provider's `credential_id`) while keeping it " +
+					"(the path is sent again as the credential re-entry); removing it does not.",
 				Optional:   true,
 				Validators: []validator.String{noSurroundingSpace},
 			},
@@ -191,9 +234,52 @@ func (r *filesystemProviderResource) Schema(_ context.Context, _ resource.Schema
 	}
 }
 
+// validateFilesystemProvider rejects the kind-dependent config
+// combinations the API would refuse, at plan time (ValidateConfig)
+// and again before the create / update request is sent, once every
+// value is known. The kind-independent rules are schema validators.
+// An omitted `kind` is the `Git` default.
+func validateFilesystemProvider(m *filesystemProviderModel, diags *diag.Diagnostics) {
+	if m.Kind.IsUnknown() {
+		return
+	}
+	switch m.Kind.ValueString() {
+	case "", "Git":
+		if !m.CredentialId.IsNull() && !m.CredentialId.IsUnknown() {
+			diags.AddAttributeError(path.Root("credential_id"), "Config is only valid for Cicada filesystem providers",
+				"`credential_id` only applies to `Cicada` providers.")
+		}
+	case "Cicada":
+		if m.Credential.IsNull() && m.TokenPath.IsNull() {
+			diags.AddAttributeError(path.Root("kind"), "Missing Cicada credential",
+				"`Cicada` providers require a credential: `credential` (stored encrypted on the Cicada "+
+					"database) or `token_path` (credential file on the Cicada Core host).")
+		}
+		validateCicadaEndpoint(m.Endpoint, diags)
+		validateCicadaAuth(m.CredentialId, m.Credential, diags)
+	}
+}
+
+func (r *filesystemProviderResource) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, res *resource.ValidateConfigResponse) {
+	var config filesystemProviderModel
+	res.Diagnostics.Append(req.Config.Get(ctx, &config)...)
+	if res.Diagnostics.HasError() {
+		return
+	}
+	validateFilesystemProvider(&config, &res.Diagnostics)
+	if config.Kind.ValueString() == "Cicada" {
+		cicadaHttpWarning(config.Endpoint, "filesystem provider",
+			"The remote's file contents (with the secret values of rendered sources)", &res.Diagnostics)
+	}
+}
+
 func (r *filesystemProviderResource) Create(ctx context.Context, req resource.CreateRequest, res *resource.CreateResponse) {
 	var plan filesystemProviderModel
 	res.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	if res.Diagnostics.HasError() {
+		return
+	}
+	validateFilesystemProvider(&plan, &res.Diagnostics)
 	if res.Diagnostics.HasError() {
 		return
 	}
@@ -201,6 +287,7 @@ func (r *filesystemProviderResource) Create(ctx context.Context, req resource.Cr
 		"name":               plan.Name.ValueString(),
 		"kind":               optString(plan.Kind),
 		"endpoint":           plan.Endpoint.ValueString(),
+		"credential_id":      optString(plan.CredentialId),
 		"poll_interval_secs": optInt64(plan.PollIntervalSecs),
 		"credential":         optString(plan.Credential),
 		"encryption_key":     optString(plan.EncryptionKey),
@@ -236,6 +323,10 @@ func (r *filesystemProviderResource) Update(ctx context.Context, req resource.Up
 	if res.Diagnostics.HasError() {
 		return
 	}
+	validateFilesystemProvider(&plan, &res.Diagnostics)
+	if res.Diagnostics.HasError() {
+		return
+	}
 	body := filesystemProviderUpdateBody(&plan, &state)
 	var provider client.FilesystemProvider
 	if err := r.client.Write(ctx, "UpdateFilesystemProvider", body, &provider); err != nil {
@@ -256,14 +347,17 @@ func (r *filesystemProviderResource) Update(ctx context.Context, req resource.Up
 // admin, so re-sending an unchanged one would refuse a plain admin's
 // unrelated update.
 //
-// A new `endpoint` carries the configured credential along: Core
-// refuses an endpoint change on a provider holding a credential unless
-// the same request supplies it again, so the stored one never reaches
-// the new endpoint (a `token_path` counts only from a super admin,
-// even unchanged). A provider configured without one sends
-// `clear_credential` while state shows a stored credential, as on any
-// update, and Core accepts that as well: nothing stored is left to
-// reach the new endpoint.
+// A new `endpoint`, or a `Cicada` provider's new `credential_id` (the
+// remote api key, or the auth mode), carries the configured credential
+// along: Core refuses either change on a provider holding a credential
+// unless the same request supplies it again, so the stored one never
+// reaches the new endpoint, nor serves a key it does not belong to (a
+// `token_path` counts only from a super admin, even unchanged). A
+// `Git` provider configured without one sends `clear_credential` while
+// state shows a stored credential, as on any update, and Core accepts
+// that as well: nothing stored is left to reach the new endpoint.
+// `Cicada` providers always hold one (Core refuses
+// `clear_credential`), so they never send it.
 func filesystemProviderUpdateBody(plan, state *filesystemProviderModel) map[string]any {
 	body := map[string]any{
 		"id":                 state.Id.ValueString(),
@@ -274,23 +368,31 @@ func filesystemProviderUpdateBody(plan, state *filesystemProviderModel) map[stri
 	if repointed {
 		body["endpoint"] = plan.Endpoint.ValueString()
 	}
+	cicada := plan.Kind.ValueString() == "Cicada"
+	// Only sent when it changes: a removed one goes as "", which
+	// clears it (signing key auth). Git never holds one.
+	rekeyed := !plan.CredentialId.Equal(state.CredentialId)
+	if rekeyed {
+		body["credential_id"] = plan.CredentialId.ValueString()
+	}
+	reentered := repointed || (cicada && rekeyed)
 	// At most one credential source is set (schema validated), and
 	// the API treats each as a switch to that source.
 	switch {
 	case !plan.Credential.IsNull():
-		// A new token, or the stored one moving to another key
+		// A new credential, or the stored one moving to another key
 		// (`encryption_key` may only accompany `credential`). The
-		// token is never read back, so after an import state holds
-		// none and the configured one is sent once.
-		if repointed || !plan.Credential.Equal(state.Credential) || !plan.EncryptionKey.Equal(state.EncryptionKey) {
+		// credential is never read back, so after an import state
+		// holds none and the configured one is sent once.
+		if reentered || !plan.Credential.Equal(state.Credential) || !plan.EncryptionKey.Equal(state.EncryptionKey) {
 			body["credential"] = plan.Credential.ValueString()
 			body["encryption_key"] = optString(plan.EncryptionKey)
 		}
 	case !plan.TokenPath.IsNull():
-		if repointed || !plan.TokenPath.Equal(state.TokenPath) {
+		if reentered || !plan.TokenPath.Equal(state.TokenPath) {
 			body["token_path"] = plan.TokenPath.ValueString()
 		}
-	default:
+	case !cicada:
 		// Neither: a public repository. Drop whatever was stored — a
 		// stored inline token shows as its encryption key even when
 		// state never held the token itself (an import).

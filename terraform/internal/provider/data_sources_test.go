@@ -91,14 +91,14 @@ func TestSecretMappingDataSourceNameLookup(t *testing.T) {
 }
 
 // TestEncryptionKeyDataSourceLookup checks the name lookup picks the
-// exact name among the listing's substring matches (with its app key
-// flag and count), and an id lookup landing on an archived key is
-// refused.
+// exact name among the listing's substring matches (with its app /
+// kms flags and count), and an id lookup landing on an archived key
+// is refused.
 func TestEncryptionKeyDataSourceLookup(t *testing.T) {
 	_, c := newFakeCore(t, map[string]fakeHandler{
 		"/read/ListEncryptionKeys": respond([]client.EncryptionKey{
 			{Id: "enckey_2", Name: "main-2", Kind: "Database", Cipher: "Aes256Gcm", CreatedAt: testTime, UpdatedAt: testTime},
-			{Id: "enckey_1", Name: "main", Kind: "Memory", Cipher: "XChaCha20Poly1305", Initialized: ptr(false), App: true, UnrotatedAppSecrets: 3, CreatedAt: testTime, UpdatedAt: testTime},
+			{Id: "enckey_1", Name: "main", Kind: "Memory", Cipher: "XChaCha20Poly1305", Initialized: ptr(false), App: true, UnrotatedAppSecrets: 3, Kms: true, CreatedAt: testTime, UpdatedAt: testTime},
 		}),
 		"/read/GetEncryptionKey": respond(client.EncryptionKey{
 			Id: "enckey_old", Name: "old", Kind: "Database", Cipher: "XChaCha20Poly1305",
@@ -111,16 +111,20 @@ func TestEncryptionKeyDataSourceLookup(t *testing.T) {
 	if diags.HasError() {
 		t.Fatal(diags)
 	}
-	var initialized, app types.Bool
+	var initialized, app, kms types.Bool
 	var unrotated types.Int64
 	state.GetAttribute(context.Background(), path.Root("initialized"), &initialized)
 	state.GetAttribute(context.Background(), path.Root("app"), &app)
+	state.GetAttribute(context.Background(), path.Root("kms"), &kms)
 	state.GetAttribute(context.Background(), path.Root("unrotated_app_secrets"), &unrotated)
 	if id := stringAt(t, state, "id"); id.ValueString() != "enckey_1" || initialized.ValueBool() {
 		t.Errorf("picked %v (initialized %v)", id, initialized)
 	}
 	if !app.ValueBool() || unrotated.ValueInt64() != 3 {
 		t.Errorf("app %v, unrotated_app_secrets %v", app, unrotated)
+	}
+	if !kms.ValueBool() {
+		t.Errorf("kms %v", kms)
 	}
 
 	_, diags = runDataSource(t, d, map[string]tftypes.Value{"name": tfString("other")})

@@ -44,8 +44,11 @@ pub struct Env {
   /// Core). Default: `false`.
   #[serde(default, deserialize_with = "deserialize_flag")]
   pub cicada_core_tls_insecure_skip_verify: bool,
-  /// Specify the core public key to use with authentication signature.
-  /// If not specified, will be retrieved from the Core '/public_key' route.
+  /// Pin Core's public key, which request signatures are made for.
+  /// If not specified, it is retrieved from Core's `/public_key`
+  /// route, and retrieved again whenever Core refuses the device's
+  /// signature, so a new Core key pair is picked up on its own. A
+  /// pinned key never is: update it when Core's key pair changes.
   #[serde(default)]
   pub cicada_core_public_key: String,
   /// Seconds to wait for a connection to Core. Default: `5`.

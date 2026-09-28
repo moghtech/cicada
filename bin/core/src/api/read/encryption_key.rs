@@ -1,15 +1,23 @@
+use axum::http::StatusCode;
 use cicada_client::api::read::*;
+use cicada_client::entities::encryption_key::EncryptionKeyRecord;
+use data_encoding::BASE64;
+use mogh_encryption::{EnvelopeEncryptedData, Zeroizing, aead};
+use mogh_error::anyhow::{Context as _, anyhow};
+use mogh_error::{AddStatusCode as _, AddStatusCodeError as _};
 use mogh_resolver::Resolve;
 
 use crate::{
   api::read::ReadArgs,
+  clients::cicada::kms,
   db::{
     pool, query,
     sql::{Page, Sort},
   },
   encryption::{
-    convert_encryption_key, encryption_key_entities,
-    encryption_key_entity, set_self_loading,
+    LoadedKey, convert_encryption_key, encryption_key_entities,
+    encryption_key_entity, encryption_keys, is_not_initialized,
+    set_self_loading,
   },
 };
 
@@ -159,6 +167,173 @@ impl Resolve<ReadArgs> for GetEncryptionKeyUsage {
       login_providers,
       users,
       in_use,
+    })
+  }
+}
+
+// ================
+//  WRAP / UNWRAP (Cicada as a KMS)
+// ================
+
+/// The key of a wrap / unwrap call: found by id or (active) name,
+/// holding the kms flag (403 otherwise), active (409: wrap /
+/// unwrap resume when it is restored), and loaded — so a failure
+/// of the key's own chain surfaces as what it is, never as a blob
+/// that "does not unwrap". The loaded material is returned and
+/// used directly, so a concurrent uninitialize / archive between
+/// this and the crypto call cannot reload (and mislabel a chain
+/// failure as a bad blob).
+async fn kms_key(
+  reference: &str,
+) -> mogh_error::Result<(EncryptionKeyRecord, LoadedKey)> {
+  let key =
+    query::encryption_key::find_encryption_key(reference).await?;
+  if !key.kms {
+    return Err(
+      anyhow!(
+        "Encryption key '{}' does not serve the WrapKey / \
+        UnwrapKey api (a super admin sets the kms flag with \
+        UpdateEncryptionKey)",
+        key.name
+      )
+      .status_code(StatusCode::FORBIDDEN),
+    );
+  }
+  if key.archived.is_some() {
+    return Err(
+      anyhow!(
+        "Encryption key '{}' is archived; wrap / unwrap resume \
+        when it is restored",
+        key.name
+      )
+      .status_code(StatusCode::CONFLICT),
+    );
+  }
+  let loaded = match encryption_keys().get_or_insert(&key.id.0).await
+  {
+    Ok(loaded) => loaded,
+    Err(e) => {
+      return Err(if is_not_initialized(&e) {
+        e.error
+          .context(format!(
+            "Encryption key '{}' awaits initialization",
+            key.name
+          ))
+          .status_code(StatusCode::CONFLICT)
+      } else {
+        e
+      });
+    }
+  };
+  Ok((key, loaded))
+}
+
+/// 400 when `context` (the associated data a wrap binds) exceeds
+/// the cap.
+fn validate_context(context: &str) -> mogh_error::Result<()> {
+  if context.len() > kms::MAX_CONTEXT_BYTES {
+    return Err(
+      anyhow!(
+        "'context' is at most {} bytes",
+        kms::MAX_CONTEXT_BYTES
+      )
+      .status_code(StatusCode::BAD_REQUEST),
+    );
+  }
+  Ok(())
+}
+
+impl Resolve<ReadArgs> for WrapKey {
+  async fn resolve(
+    self,
+    ReadArgs { client, .. }: &ReadArgs,
+  ) -> Result<Self::Response, Self::Error> {
+    client.users_only()?;
+    // The cheap input checks come before the key is looked up or
+    // loaded (a remote key loads through its own provider chain).
+    validate_context(&self.context)?;
+    let plaintext = Zeroizing::new(
+      BASE64
+        .decode(self.plaintext.trim().as_bytes())
+        .context("'plaintext' must be standard base64")
+        .status_code(StatusCode::BAD_REQUEST)?,
+    );
+    if plaintext.is_empty() || plaintext.len() > kms::MAX_WRAP_BYTES {
+      return Err(
+        anyhow!(
+          "'plaintext' must decode to 1..={} bytes: WrapKey wraps \
+          key material, not bulk data",
+          kms::MAX_WRAP_BYTES
+        )
+        .status_code(StatusCode::BAD_REQUEST),
+      );
+    }
+    let (_key, loaded) = kms_key(&self.key).await?;
+    // The associated data is the context behind the kms domain
+    // prefix, never the bare context: blobs and this Core's row
+    // envelopes must stay cryptographically disjoint (see
+    // [kms::wrap_aad]).
+    let EnvelopeEncryptedData { key, data } = aead::envelope_encrypt(
+      &plaintext,
+      &loaded.key,
+      &kms::wrap_aad(&self.context),
+      loaded.cipher,
+    )?;
+    Ok(WrapKeyResponse {
+      blob: kms::encode_blob(
+        &cicada_client::entities::EncryptedData {
+          key: key.data,
+          key_nonce: key.nonce,
+          data: data.data,
+          data_nonce: data.nonce,
+        },
+      )?,
+    })
+  }
+}
+
+impl Resolve<ReadArgs> for UnwrapKey {
+  async fn resolve(
+    self,
+    ReadArgs { client, .. }: &ReadArgs,
+  ) -> Result<Self::Response, Self::Error> {
+    client.users_only()?;
+    validate_context(&self.context)?;
+    let data = kms::decode_blob(&self.blob)
+      .status_code(StatusCode::BAD_REQUEST)?;
+    let (key, loaded) = kms_key(&self.key).await?;
+    let envelope = EnvelopeEncryptedData {
+      key: mogh_encryption::EncryptedData {
+        data: data.key,
+        nonce: data.key_nonce,
+      },
+      data: mogh_encryption::EncryptedData {
+        data: data.data,
+        nonce: data.data_nonce,
+      },
+    };
+    // Decrypted with the material loaded above (never a reload),
+    // so a failure here is the blob's alone — and never echoed:
+    // the blob simply does not unwrap under this key.
+    let plaintext = match aead::envelope_decrypt(
+      &envelope,
+      &loaded.key,
+      &kms::wrap_aad(&self.context),
+    ) {
+      Ok(plaintext) => plaintext,
+      Err(_) => {
+        return Err(
+          anyhow!(
+            "The blob does not unwrap under encryption key '{}' \
+            (wrong key, blob or context)",
+            key.name
+          )
+          .status_code(StatusCode::BAD_REQUEST),
+        );
+      }
+    };
+    Ok(UnwrapKeyResponse {
+      plaintext: BASE64.encode(&plaintext),
     })
   }
 }

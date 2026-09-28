@@ -42,6 +42,8 @@ mod archive;
 mod auth;
 mod auth_audit;
 mod checkpoints;
+pub(crate) mod cicada_mock;
+mod cicada_remote;
 mod cidr;
 mod content_reads;
 mod devices;
@@ -75,6 +77,7 @@ use archive::*;
 use auth::*;
 use auth_audit::*;
 use checkpoints::*;
+use cicada_remote::*;
 use cidr::*;
 use content_reads::*;
 use devices::*;
@@ -161,6 +164,7 @@ fn filesystem_body(
   name: &str,
 ) -> cicada_client::api::write::CreateFilesystem {
   cicada_client::api::write::CreateFilesystem {
+    source_environments: None,
     name: String::from(name),
     checkpointing: None,
     interpolation: None,
@@ -223,6 +227,7 @@ fn disk_key_query(
   name: &str,
 ) -> query::encryption_key::CreateEncryptionKeyQuery {
   query::encryption_key::CreateEncryptionKeyQuery {
+    kms: false,
     name: String::from(name),
     kind:
       cicada_client::entities::encryption_key::EncryptionKeyKind::Disk,
@@ -246,6 +251,7 @@ fn set_default_key(
   default: bool,
 ) -> cicada_client::api::write::UpdateEncryptionKey {
   cicada_client::api::write::UpdateEncryptionKey {
+    kms: None,
     cipher: None,
     id: id.clone(),
     name: None,
@@ -264,6 +270,19 @@ fn set_app_key(
 ) -> cicada_client::api::write::UpdateEncryptionKey {
   cicada_client::api::write::UpdateEncryptionKey {
     app: Some(app),
+    default: None,
+    ..set_default_key(id, false)
+  }
+}
+
+/// The update flagging an encryption key for the WrapKey /
+/// UnwrapKey api (or unflagging it), everything else unchanged.
+fn set_kms_key(
+  id: &cicada_client::entities::encryption_key::EncryptionKeyId,
+  kms: bool,
+) -> cicada_client::api::write::UpdateEncryptionKey {
+  cicada_client::api::write::UpdateEncryptionKey {
+    kms: Some(kms),
     default: None,
     ..set_default_key(id, false)
   }
@@ -404,6 +423,11 @@ async fn purge_key(
 ///   rows by its own actor only.
 /// - `vault_kv_suite` last, from the vault module (it purges its
 ///   own fixtures).
+/// - `cicada_remote_suite` after everything: it serves this Core's
+///   api on a loopback port as the remote of its Cicada providers
+///   and leaves those rows behind (the earlier suites keep row
+///   creating Cicada cases out, for the exact listings), and its
+///   auth failures spend the 127.0.0.1 auth limiter budget.
 ///
 /// Names (users, filesystems, environments, keys, providers) are
 /// unique across suites: most tables carry unique-name indexes,
@@ -474,6 +498,7 @@ async fn full_db_suite(pool: PgPool) {
   sorting_suite().await;
   admin_gate_suite().await;
   app_key_gate_suite().await;
+  kms_flag_gate_suite().await;
   login_secret_gate_suite().await;
   filesystem_update_gate_suite().await;
   content_read_guard_suite().await;
@@ -500,6 +525,7 @@ async fn full_db_suite(pool: PgPool) {
   // login providers suite leaves.
   login_providers_suite().await;
   app_key_remainder_suite().await;
+  cicada_remote_suite().await;
 }
 
 /// A user client for the permission / resolver suites: a freshly
@@ -558,6 +584,7 @@ async fn seeded_memory_key(
 ) -> cicada_client::entities::encryption_key::EncryptionKeyRecord {
   let key = query::encryption_key::create_encryption_key(
     query::encryption_key::CreateEncryptionKeyQuery {
+      kms: false,
       name: String::from(name),
       kind:
         cicada_client::entities::encryption_key::EncryptionKeyKind::Memory,

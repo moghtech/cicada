@@ -11,12 +11,28 @@ import {
   SortableHeader,
 } from "mogh_ui";
 import CreateNode from "@/create/node";
-import { syncFailing } from "@/lib/filesystem";
+import {
+  CONTENT_MODE_DESCRIPTIONS,
+  RENDERED_SECRETS_WARNING,
+  syncFailing,
+  validateRemoteEnvironments,
+} from "@/lib/filesystem";
+import { kindModule } from "@/kinds/filesystem-provider";
+import RemoteEnvironmentsInput from "@/components/remote-environments-input";
 import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
 import { timestampColumns, useListPage } from "@/lib/list";
 import { formatBytes } from "@/lib/format";
 import { ICONS } from "@/lib/icons";
-import { Alert, Badge, Button, Flex, Group, Select, Text } from "@mantine/core";
+import {
+  Alert,
+  Badge,
+  Button,
+  Flex,
+  Group,
+  Select,
+  Stack,
+  Text,
+} from "@mantine/core";
 import { useLocalStorage } from "@mantine/hooks";
 import { notifications } from "@mantine/notifications";
 import { Types } from "cicada_client";
@@ -144,8 +160,8 @@ const FolderPage = ({
     },
   });
 
-  // A filesystem sourced from a filesystem provider changes
-  // through the repository: the node write controls are disabled.
+  // A filesystem sourced from a filesystem provider changes at the
+  // source: the node write controls are disabled.
   const managed = !!filesystem?.provider;
   // Files still encrypted under a key other than the filesystem's:
   // an unfinished / failed filesystem key rotation, an unhealthy
@@ -156,10 +172,29 @@ const FolderPage = ({
   const logsTarget = node?.id ?? filesystem?.id;
   // Whether the source config rows show: the draft provider (an
   // explicit null in the update marks a pending "back to Local").
-  const showGitSource =
+  const showSource =
     update.provider === undefined
       ? !!filesystem?.provider
       : update.provider !== CLEAR_SOURCE;
+  // The draft provider's kind decides the source rows: a git ref,
+  // or a Cicada source's remote environments.
+  const draftProvider = showSource
+    ? (update.provider ?? filesystem?.provider)
+    : undefined;
+  const kind = useRead(
+    "GetFilesystemProvider",
+    { id: draftProvider ?? "" },
+    { enabled: !!draftProvider },
+  ).data?.kind;
+  const source = kindModule(kind).source;
+  const cicada = kind === Types.FilesystemProviderKind.Cicada;
+  const environments =
+    update.source_environments ?? filesystem?.source_environments ?? [];
+  const environmentsError = cicada
+    ? validateRemoteEnvironments(environments)
+    : null;
+  // Rendered files hold secrets and never interpolate here.
+  const rendered = cicada && environments.length > 0;
 
   return (
     <EntityPage
@@ -371,7 +406,18 @@ const FolderPage = ({
           update={update}
           setUpdate={setUpdate}
           onSave={async () => {
-            const { provider, repo, git_ref, subpath, ...rest } = update;
+            const {
+              provider,
+              repo,
+              git_ref,
+              subpath,
+              source_environments,
+              ...rest
+            } = update;
+            if (environmentsError) {
+              notifications.show({ message: environmentsError, color: "red" });
+              throw new Error(environmentsError);
+            }
             await updateFilesystem(
               provider === CLEAR_SOURCE
                 ? // Back to Local: release the source.
@@ -381,8 +427,14 @@ const FolderPage = ({
                     ...rest,
                     provider,
                     repo,
-                    git_ref,
+                    // Each kind's own fields only: an edit left from
+                    // the other kind (hidden since) is dropped.
+                    git_ref: source.gitRef ? git_ref : undefined,
                     subpath,
+                    source_environments:
+                      kind === undefined || cicada
+                        ? source_environments
+                        : undefined,
                   },
             );
           }}
@@ -396,11 +448,11 @@ const FolderPage = ({
                   ["source" as any]: () => (
                     <ConfigItem
                       label="Source"
-                      description="Files can be stored locally, or sourced from a git repository on a filesystem provider."
+                      description="Files can be stored locally, or sourced from a filesystem provider: a git repository, or a filesystem on another Cicada Core."
                     >
                       <Select
-                        value={showGitSource ? "Git Repository" : "Local"}
-                        data={["Local", "Git Repository"]}
+                        value={showSource ? "Filesystem Provider" : "Local"}
+                        data={["Local", "Filesystem Provider"]}
                         onChange={(mode) =>
                           setUpdate({
                             ...update,
@@ -415,11 +467,11 @@ const FolderPage = ({
                     </ConfigItem>
                   ),
                   provider:
-                    showGitSource &&
+                    showSource &&
                     ((provider, set) => (
                       <ConfigItem
-                        label="Git Provider"
-                        description="The git provider for the repository containing the files."
+                        label="Provider"
+                        description="The filesystem provider the files are sourced from."
                       >
                         <ResourceSelector
                           type="FilesystemProvider"
@@ -432,14 +484,14 @@ const FolderPage = ({
                       </ConfigItem>
                     )),
                   repo: {
-                    hidden: !showGitSource,
-                    label: "Repository",
-                    description: "The repository containing the files.",
-                    placeholder: "Repository (org/configs)",
+                    hidden: !showSource,
+                    label: source.repo.label,
+                    description: source.repo.description,
+                    placeholder: source.repo.placeholder,
                     type: "string",
                   },
                   git_ref: {
-                    hidden: !showGitSource,
+                    hidden: !showSource || !source.gitRef,
                     label: "Branch / Tag",
                     description:
                       "The specific branch or tag to use. Empty: the remote HEAD.",
@@ -447,13 +499,50 @@ const FolderPage = ({
                     type: "string",
                   },
                   subpath: {
-                    hidden: !showGitSource,
-                    label: "Repo Subpath",
-                    description:
-                      "Sync a specific folder or file inside the repository. A file becomes the only file at the filesystem root.",
-                    placeholder: "Subpath (repo root)",
+                    hidden: !showSource,
+                    label: source.subpath.label,
+                    description: source.subpath.description,
+                    placeholder: source.subpath.placeholder,
                     type: "string",
                   },
+                  // Cicada only: empty = raw templates.
+                  source_environments:
+                    showSource &&
+                    cicada &&
+                    ((source_environments, set) => (
+                      <ConfigItem
+                        label="Remote Environments"
+                        description={
+                          <>
+                            {rendered
+                              ? `Contents: Rendered remotely. ${CONTENT_MODE_DESCRIPTIONS.Rendered}`
+                              : `Contents: Raw templates. ${CONTENT_MODE_DESCRIPTIONS.Raw}`}{" "}
+                            List remote environments (by id env_… or path, later
+                            ones win) to have the remote Core render the files
+                            instead; empty the list to sync the raw templates
+                            again.
+                          </>
+                        }
+                      >
+                        <Stack gap="xs" w={{ base: "85%", lg: 400 }}>
+                          <RemoteEnvironmentsInput
+                            value={source_environments ?? []}
+                            onChange={(source_environments) =>
+                              set({ source_environments })
+                            }
+                            error={environmentsError}
+                          />
+                          {rendered && (
+                            <Alert
+                              color="yellow"
+                              title="Rendered files hold remote secrets"
+                            >
+                              {RENDERED_SECRETS_WARNING}
+                            </Alert>
+                          )}
+                        </Stack>
+                      </ConfigItem>
+                    )),
                 },
               },
               {
@@ -480,15 +569,15 @@ const FolderPage = ({
                 label: "Checkpointing",
                 labelHidden: true,
                 fields: {
-                  // A sourced filesystem's files change through the
-                  // repository, and the sync writes no checkpoints:
-                  // git is the history. Follows the draft source so
-                  // switching to Git Repository shows the effect.
-                  checkpointing: showGitSource
+                  // A sourced filesystem's files change at the source,
+                  // and the sync writes no checkpoints: the source is
+                  // the history. Follows the draft source so switching
+                  // to a provider shows the effect.
+                  checkpointing: showSource
                     ? () => (
                         <ConfigItem
                           label="Checkpointing"
-                          description="Files sourced from a git repository are not checkpointed: the repository is the history. The default checkpointing mode applies again if the filesystem returns to Local."
+                          description="Files sourced from a filesystem provider are not checkpointed: the source is the history. The default checkpointing mode applies again if the filesystem returns to Local."
                         >
                           <Text c="dimmed">Disabled while sourced</Text>
                         </ConfigItem>
@@ -515,7 +604,11 @@ const FolderPage = ({
                   interpolation: (interpolation, set) => (
                     <ConfigItem
                       label="Interpolation"
-                      description="The default secret interpolation syntax for files in this filesystem."
+                      description={
+                        rendered
+                          ? "The default secret interpolation syntax for files in this filesystem. The files rendered by the remote Cicada Core never interpolate here: their own mode is Disabled."
+                          : "The default secret interpolation syntax for files in this filesystem."
+                      }
                     >
                       <InterpolationModeSelector
                         value={interpolation}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/netip"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -194,10 +195,132 @@ var environmentId = stringvalidator.RegexMatches(
 // The provider / key kinds the API accepts, spelled once for the
 // `kind` validators.
 var (
-	secretProviderKinds = []string{"Vault", "Barbican"}
-	keyProviderKinds    = []string{"OvhKms", "Barbican", "Vault"}
-	encryptionKeyKinds  = []string{"Memory", "Disk", "Database", "External"}
+	secretProviderKinds     = []string{"Vault", "Barbican", "Cicada"}
+	filesystemProviderKinds = []string{"Git", "Cicada"}
+	keyProviderKinds        = []string{"OvhKms", "Barbican", "Vault", "Cicada"}
+	encryptionKeyKinds      = []string{"Memory", "Disk", "Database", "External"}
 )
+
+// A remote Cicada api key (`K_..._K`) and its secret (`S_..._S`), as Core
+// checks them on a `Cicada` provider: underscore and alphanumerics
+// between the markers, at most 256 characters.
+var (
+	cicadaApiKeyIdPattern  = regexp.MustCompile(`^K_[A-Za-z0-9_]{1,252}_K$`)
+	cicadaApiSecretPattern = regexp.MustCompile(`^S_[A-Za-z0-9_]{1,252}_S$`)
+)
+
+// cicadaSpkiPrefix starts the base64 SPKI der of an X25519 public key,
+// what a signing key's public half looks like.
+const cicadaSpkiPrefix = "MCowBQYDK2VuAyEA"
+
+// validateCicadaAuth checks a `Cicada` provider's credential pair
+// against the auth mode `credential_id` selects, as Core does before
+// anything reaches the remote: set, the remote api key (`K_..._K`) with
+// its secret (`S_..._S`) as the credential; null, the private key of a
+// signing key of the remote user (base64 PKCS#8 or PEM). The credential
+// is sensitive, so no error repeats it; an unknown value (the mode
+// included) is checked once known, and a `token_path` file only by
+// Core.
+func validateCicadaAuth(credentialId, credential types.String, diags *diag.Diagnostics) {
+	if credentialId.IsUnknown() {
+		return
+	}
+	apiKey := !credentialId.IsNull()
+	if apiKey && !cicadaApiKeyIdPattern.MatchString(credentialId.ValueString()) {
+		diags.AddAttributeError(path.Root("credential_id"), "Invalid Cicada api key",
+			"`credential_id` must be the remote api key (`K_..._K`), or null to authenticate with a signing key.")
+	}
+	if credential.IsNull() || credential.IsUnknown() {
+		return
+	}
+	// Core trims the credential before parsing it.
+	value := strings.TrimSpace(credential.ValueString())
+	refuse := func(detail string) {
+		diags.AddAttributeError(path.Root("credential"), "Invalid Cicada credential", detail)
+	}
+	if apiKey {
+		switch {
+		case strings.Contains(value, ":") || strings.Contains(value, "_KS_") || strings.HasPrefix(value, "K_"):
+			refuse("`credential` holds only the api secret (`S_..._S`): the api key (`K_..._K`) goes in `credential_id`.")
+		case !cicadaApiSecretPattern.MatchString(value):
+			refuse("With `credential_id` set, `credential` is the remote api key's secret (`S_..._S`).")
+		}
+		return
+	}
+	const format = "Without `credential_id`, `credential` is the private key of a signing key of the remote " +
+		"user (base64 PKCS#8 der as the remote's Create Signing Key returns it, or PEM)."
+	if strings.HasPrefix(value, "K_") || strings.HasPrefix(value, "S_") || strings.Contains(value, ":S_") {
+		refuse("`credential` looks like an api key: set `credential_id` to the key (`K_..._K`) and " +
+			"`credential` to its secret (`S_..._S`).")
+		return
+	}
+	body := value
+	if rest, ok := strings.CutPrefix(value, "-----BEGIN "); ok {
+		label, rest, ok := strings.Cut(rest, "-----")
+		switch {
+		case !ok:
+			refuse(format)
+			return
+		case strings.TrimSpace(label) == "PUBLIC KEY":
+			refuse("`credential` is a public key: set the signing key's private key.")
+			return
+		case strings.TrimSpace(label) != "PRIVATE KEY":
+			refuse("`credential` is not a PKCS#8 X25519 private key. " + format)
+			return
+		}
+		body, _, _ = strings.Cut(rest, "-----END")
+	}
+	body = strings.Join(strings.Fields(body), "")
+	switch {
+	case len(body) <= 32:
+		refuse("A raw key is not accepted. " + format)
+	case strings.HasPrefix(body, cicadaSpkiPrefix):
+		refuse("`credential` is a public key: set the signing key's private key.")
+	}
+}
+
+// validateCicadaEndpoint checks a known `Cicada` provider endpoint (a
+// secret or a filesystem provider) the way Core does: an absolute
+// `https://` or `http://` url naming a host, without userinfo, a query
+// or a fragment, and never a local path. Plain http is only warned
+// about, by each resource's ValidateConfig (cicadaHttpWarning).
+func validateCicadaEndpoint(endpoint types.String, diags *diag.Diagnostics) {
+	if endpoint.IsNull() || endpoint.IsUnknown() {
+		return
+	}
+	refuse := func(detail string) {
+		diags.AddAttributeError(path.Root("endpoint"), "Invalid Cicada endpoint", detail)
+	}
+	raw := strings.TrimSpace(endpoint.ValueString())
+	u, err := url.Parse(raw)
+	switch {
+	case err != nil || u.Scheme == "":
+		refuse("A Cicada provider endpoint must be the remote Core's address, eg. `https://cicada.example.com`.")
+	case u.Scheme != "https" && u.Scheme != "http":
+		refuse("A Cicada provider endpoint must be an `https://` (or `http://`) url, never a local path.")
+	case u.User != nil:
+		refuse("The endpoint must not carry userinfo (`user:password@`): set the credential in " +
+			"`credential` / `token_path`.")
+	case u.Hostname() == "":
+		refuse("A Cicada provider endpoint must name a host.")
+	case strings.ContainsAny(raw, "?#"):
+		refuse("A Cicada provider endpoint must not carry a query or a fragment.")
+	}
+}
+
+// cicadaHttpWarning warns at plan time about a known `Cicada` provider
+// endpoint over plain http, which validateCicadaEndpoint accepts:
+// `what` names the provider kind in the summary, `carries` what the
+// remote answers with, which then travels unencrypted.
+func cicadaHttpWarning(endpoint types.String, what, carries string, diags *diag.Diagnostics) {
+	if endpoint.IsNull() || endpoint.IsUnknown() ||
+		!strings.HasPrefix(strings.ToLower(strings.TrimSpace(endpoint.ValueString())), "http://") {
+		return
+	}
+	diags.AddAttributeWarning(path.Root("endpoint"), "Cicada "+what+" over plain http",
+		carries+" travel unencrypted and responses can be forged on the way (and with "+
+			"`credential_id`, the api secret and tokens travel in the clear too). Use https.")
+}
 
 // optString returns a *string for a request body: nil when the value is null / unknown.
 func optString(v types.String) *string {

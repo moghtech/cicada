@@ -59,6 +59,11 @@ pub struct SecretMappingRecord {
   /// For Barbican providers, the name of the secret holding the
   /// map (Map mode), or the prefix prepended to each name
   /// (Path mode, may be empty).
+  /// For Cicada providers (Map mode only), the remote environment,
+  /// by id (`env_…`, recommended: survives renames) or path
+  /// (`app/prod`): its full resolved secrets — inherited from its
+  /// ancestors, its own, and what its own secret mappings resolve —
+  /// serve as the map.
   ///
   /// Vault Path mode names stay under this location: a name whose
   /// `/`-separated components are not all non-empty and other than

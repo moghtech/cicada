@@ -95,6 +95,29 @@ impl CicadaClient {
     })
   }
 
+  /// The raw X25519 public key of Core this client signs for.
+  pub fn core_public_key(&self) -> [u8; 32] {
+    self.core_public_key
+  }
+
+  /// The same client (address, client type, private key, http
+  /// client) signing for another Core public key: a device whose
+  /// Core now runs with another key pair adopts the new public key
+  /// this way, keeping its own key.
+  pub fn with_core_public_key(
+    &self,
+    core_public_key: [u8; 32],
+  ) -> CicadaClient {
+    CicadaClient {
+      reqwest: self.reqwest.clone(),
+      address: self.address.clone(),
+      auth_address: self.auth_address.clone(),
+      client_type: self.client_type,
+      private_key: self.private_key,
+      core_public_key,
+    }
+  }
+
   /// Configure a client authenticating as the user owning the
   /// signing key `private_key` (pkcs8, base64 der or pem: the
   /// `private_key` the auth api's `CreateSigningKey` returns, or
@@ -256,6 +279,47 @@ pub fn pki_auth_prologue(
     body,
   )
 }
+
+/// Signs a request made now for Core's raw X25519
+/// `core_public_key`: the Noise signature over
+/// [pki_auth_prologue] of `method`, `path_and_query`, the current
+/// timestamp (unix millis) and `body`. `path_and_query` is the path
+/// Core receives (relative to its address: a reverse proxy strips
+/// any prefix), `body` exactly the bytes sent (empty for a `GET`).
+/// Returns `(timestamp, signature)` for the [API_TIMESTAMP_HEADER]
+/// and [API_SIGNATURE_HEADER] headers. Sign every attempt anew,
+/// right before sending: Core refuses a signature it has seen, and
+/// one older than its tolerance.
+pub fn sign_request(
+  private_key: &[u8; 32],
+  core_public_key: &[u8; 32],
+  method: &Method,
+  path_and_query: &str,
+  body: &[u8],
+) -> anyhow::Result<(i64, String)> {
+  use anyhow::Context;
+  let timestamp = std::time::SystemTime::now()
+    .duration_since(std::time::UNIX_EPOCH)
+    .context("Failed to get system timestamp, which is required for request signature")?
+    .as_millis() as i64;
+  let prologue =
+    pki_auth_prologue(method, path_and_query, timestamp, body);
+  let signature =
+    mogh_pki::one_way::OneWayNoiseHandshake::new_initiator(
+      private_key,
+      core_public_key,
+      prologue.as_bytes(),
+    )
+    .context("Failed to generate request handshake")?
+    .generate_signature()
+    .context("Failed to generate request signature")?;
+  Ok((timestamp, signature))
+}
+
+pub use mogh_auth_client::signature::{
+  API_SIGNATURE_HEADER, API_TIMESTAMP_HEADER,
+};
+pub use request::API_TYPE_HEADER;
 
 /// Possible client states based on
 /// authenticated call to [api::read::GetVersion].

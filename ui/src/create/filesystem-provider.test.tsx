@@ -143,3 +143,267 @@ describe("CreateFilesystemProvider host paths", () => {
     await waitFor(() => expect(submit()).toBeEnabled());
   });
 });
+
+describe("CreateFilesystemProvider Cicada kind", () => {
+  const SIGNING_KEY =
+    "MC4CAQAwBQYDK2VuBCIEIP8bd52uKstjL1QZat+i5Y/aABuKKexAWH2sPRlzXvsA";
+
+  /** A restored Cicada draft (the credential is never persisted). */
+  const cicadaDraft = (over: object = {}) =>
+    window.localStorage.setItem(
+      DRAFT_KEY,
+      JSON.stringify({
+        name: "remote",
+        kind: "Cicada",
+        endpoint: "https://cicada.test",
+        auth_mode: "ApiKey",
+        credential_id: "",
+        poll_interval_secs: "300",
+        credential_source: "Database",
+        credential: "",
+        encryption_key: "",
+        token_path: "",
+        ...over,
+      }),
+    );
+
+  /** A select's input, by the value it shows (its hidden input
+   * holds the value too). */
+  const select = (value: string) =>
+    screen
+      .getAllByDisplayValue(value)
+      .find((input) => input.getAttribute("type") !== "hidden")!;
+
+  it("switches off the None credential source for Cicada", async () => {
+    await openForm();
+    expect(select("None (Public Repository)")).toBeVisible();
+    fireEvent.click(select("Git"));
+    fireEvent.click(await screen.findByRole("option", { name: "Cicada" }));
+    await waitFor(() => select("Encrypted on Database"));
+    expect(screen.getByLabelText(/^Cicada Core Address/)).toBeVisible();
+    expect(select("API Key")).toBeVisible();
+    fireEvent.click(select("Encrypted on Database"));
+    await screen.findByRole("option", { name: "Encrypted on Database" });
+    expect(
+      screen.queryByRole("option", { name: "None (Public Repository)" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("refuses a local endpoint, even from a super admin", async () => {
+    mocks.superAdmin.value = true;
+    cicadaDraft({ credential_id: "K_a_K" });
+    await openForm();
+    fireEvent.change(screen.getByLabelText(/^API Secret/), {
+      target: { value: "S_a_S" },
+    });
+    const address = screen.getByLabelText(/^Cicada Core Address/);
+    await waitFor(() => expect(submit()).toBeEnabled());
+    fireEvent.change(address, { target: { value: "file:///srv/cicada" } });
+    expect(await screen.findByText(/never a local path/)).toBeVisible();
+    expect(submit()).toBeDisabled();
+    fireEvent.change(address, { target: { value: "/srv/cicada" } });
+    expect(await screen.findByText(/address is a url/)).toBeVisible();
+    expect(submit()).toBeDisabled();
+  });
+
+  it("accepts a plain http endpoint, warning of it per auth mode", async () => {
+    cicadaDraft({ credential_id: "K_a_K" });
+    await openForm();
+    fireEvent.change(screen.getByLabelText(/^API Secret/), {
+      target: { value: "S_a_S" },
+    });
+    await waitFor(() => expect(submit()).toBeEnabled());
+    expect(screen.queryByText("Unencrypted endpoint")).not.toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText(/^Cicada Core Address/), {
+      target: { value: "http://cicada.test" },
+    });
+    expect(
+      await screen.findByText(
+        /the API secret, the API tokens and the file contents travel unencrypted/,
+      ),
+    ).toBeVisible();
+    expect(screen.getByText("Unencrypted endpoint")).toBeVisible();
+    await waitFor(() => expect(submit()).toBeEnabled());
+
+    fireEvent.click(select("API Key"));
+    fireEvent.click(await screen.findByRole("option", { name: "Signing Key" }));
+    await waitFor(() =>
+      expect(
+        screen.queryByText(/the API secret, the API tokens/),
+      ).not.toBeInTheDocument(),
+    );
+    expect(
+      screen.getByText(/Plain http: the file contents travel unencrypted/),
+    ).toBeVisible();
+    fireEvent.change(screen.getByLabelText(/^Signing Key \(Private Key\)/), {
+      target: { value: SIGNING_KEY },
+    });
+    await waitFor(() => expect(submit()).toBeEnabled());
+    mocks.write.mockResolvedValue({});
+    fireEvent.click(submit());
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith(
+        "CreateFilesystemProvider",
+        expect.objectContaining({
+          kind: "Cicada",
+          endpoint: "http://cicada.test",
+          credential_id: undefined,
+          credential: SIGNING_KEY,
+        }),
+      ),
+    );
+  });
+
+  it("warns of Cicada endpoints only", async () => {
+    await openForm();
+    // Git's http endpoint is the server's to refuse.
+    fireEvent.change(endpoint(), { target: { value: "http://git.test" } });
+    expect(endpoint()).toHaveValue("http://git.test");
+    expect(screen.queryByText("Unencrypted endpoint")).not.toBeInTheDocument();
+    fireEvent.click(select("Git"));
+    fireEvent.click(await screen.findByRole("option", { name: "Cicada" }));
+    expect(await screen.findByText("Unencrypted endpoint")).toBeVisible();
+  });
+
+  it("sends the API key and its secret in API key mode", async () => {
+    cicadaDraft();
+    await openForm();
+    fireEvent.change(screen.getByLabelText(/^API Secret/), {
+      target: { value: "S_a_S" },
+    });
+    // The API key is required.
+    expect(submit()).toBeDisabled();
+    fireEvent.change(screen.getByLabelText(/^API Key/), {
+      target: { value: "K_a_K" },
+    });
+    await waitFor(() => expect(submit()).toBeEnabled());
+    mocks.write.mockResolvedValue({});
+    fireEvent.click(submit());
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith("CreateFilesystemProvider", {
+        name: "github",
+        kind: "Cicada",
+        endpoint: "https://cicada.test",
+        credential_id: "K_a_K",
+        poll_interval_secs: 300,
+        credential: "S_a_S",
+        encryption_key: undefined,
+        token_path: undefined,
+      }),
+    );
+  });
+
+  it("hides and never sends the API key in signing key mode", async () => {
+    cicadaDraft({ auth_mode: "SigningKey", credential_id: "K_left_K" });
+    await openForm();
+    expect(screen.queryByLabelText(/^API Key/)).not.toBeInTheDocument();
+    const credential = screen.getByLabelText(/^Signing Key \(Private Key\)/);
+    fireEvent.change(credential, { target: { value: "S_a_S" } });
+    expect(await screen.findByText(/looks like an API key/)).toBeVisible();
+    expect(submit()).toBeDisabled();
+    fireEvent.change(credential, { target: { value: SIGNING_KEY } });
+    await waitFor(() => expect(submit()).toBeEnabled());
+    mocks.write.mockResolvedValue({});
+    fireEvent.click(submit());
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith(
+        "CreateFilesystemProvider",
+        expect.objectContaining({
+          kind: "Cicada",
+          credential_id: undefined,
+          credential: SIGNING_KEY,
+        }),
+      ),
+    );
+  });
+
+  it("never persists a secret pasted as the API key", async () => {
+    cicadaDraft();
+    await openForm();
+    fireEvent.change(screen.getByLabelText(/^API Key/), {
+      target: { value: "S_secret_S" },
+    });
+    await waitFor(() =>
+      expect(JSON.parse(window.localStorage.getItem(DRAFT_KEY)!).name).toBe(
+        "github",
+      ),
+    );
+    expect(window.localStorage.getItem(DRAFT_KEY)).not.toContain("S_secret_S");
+  });
+
+  it("never persists a private key pasted as the API key, nor after a kind switch", async () => {
+    cicadaDraft();
+    await openForm();
+    const spy = vi.spyOn(Storage.prototype, "setItem");
+    try {
+      fireEvent.change(screen.getByLabelText(/^API Key/), {
+        target: { value: SIGNING_KEY },
+      });
+      fireEvent.click(select("Cicada"));
+      fireEvent.click(await screen.findByRole("option", { name: "Git" }));
+      await waitFor(() =>
+        expect(JSON.parse(window.localStorage.getItem(DRAFT_KEY)!).kind).toBe(
+          "Git",
+        ),
+      );
+      const key = SIGNING_KEY.slice(0, 16);
+      for (const [, value] of spy.mock.calls) {
+        expect(String(value)).not.toContain(key);
+      }
+      // Nor does it linger in the form, hidden while Git.
+      fireEvent.click(select("Git"));
+      fireEvent.click(await screen.findByRole("option", { name: "Cicada" }));
+      expect(await screen.findByLabelText(/^API Key/)).toHaveValue("");
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("re-checks the fields under the new kind's rules", async () => {
+    await openForm();
+    fireEvent.change(endpoint(), { target: { value: "https://cicada.test" } });
+    fireEvent.click(select("None (Public Repository)"));
+    fireEvent.click(
+      await screen.findByRole("option", { name: "Encrypted on Database" }),
+    );
+    fireEvent.change(await screen.findByLabelText(/^Https Token/), {
+      target: { value: "github_pat_abc" },
+    });
+    await waitFor(() => expect(submit()).toBeEnabled());
+
+    // A git token is no Cicada API secret: shown, not just a
+    // disabled Create. The empty API key shows nothing yet.
+    fireEvent.click(select("Git"));
+    fireEvent.click(await screen.findByRole("option", { name: "Cicada" }));
+    expect(
+      await screen.findByText(/the credential is the API key's secret/),
+    ).toBeVisible();
+    expect(
+      screen.queryByText(/Enter the remote API key/),
+    ).not.toBeInTheDocument();
+    expect(submit()).toBeDisabled();
+
+    fireEvent.change(screen.getByLabelText(/^API Key/), {
+      target: { value: "role-id" },
+    });
+    expect(await screen.findByText(/remote key id: K_…_K/)).toBeVisible();
+    fireEvent.click(select("Cicada"));
+    fireEvent.click(await screen.findByRole("option", { name: "Git" }));
+    await waitFor(() =>
+      expect(
+        screen.queryByText(/the credential is the API key's secret/),
+      ).not.toBeInTheDocument(),
+    );
+    await waitFor(() => expect(submit()).toBeEnabled());
+
+    // The invalid API key was cleared on the way out: back on Cicada
+    // its empty field shows no stale error.
+    fireEvent.click(select("Git"));
+    fireEvent.click(await screen.findByRole("option", { name: "Cicada" }));
+    expect(await screen.findByLabelText(/^API Key/)).toHaveValue("");
+    expect(screen.queryByText(/remote key id/)).not.toBeInTheDocument();
+    expect(
+      screen.queryByText(/Enter the remote API key/),
+    ).not.toBeInTheDocument();
+  });
+});

@@ -699,6 +699,7 @@ pub(super) async fn metadata_read_suite() {
 
   let key = query::encryption_key::create_encryption_key(
     query::encryption_key::CreateEncryptionKeyQuery {
+      kms: false,
       name: String::from("meta-disk-key"),
       kind: EncryptionKeyKind::Disk,
       key: None,
@@ -718,6 +719,7 @@ pub(super) async fn metadata_read_suite() {
 
   let fp = query::filesystem_provider::create_filesystem_provider(
     query::filesystem_provider::CreateFilesystemProviderQuery {
+      credential_id: None,
       id: crate::db::sql::new_id(),
       name: String::from("meta-fp"),
       kind:

@@ -320,6 +320,9 @@ export interface EncryptionKeyEntity {
 	/**
 	 * For External keys on an OvhKms provider:
 	 * The remote service key id (UUID) used to wrap the master key.
+	 * For External keys on a Cicada provider:
+	 * The remote encryption key (id or name) whose WrapKey wrapped
+	 * the master key.
 	 */
 	key_id?: string;
 	/**
@@ -346,6 +349,17 @@ export interface EncryptionKeyEntity {
 	 * the most recently created key which does.
 	 */
 	app?: boolean;
+	/**
+	 * Whether this key serves the [WrapKey](crate::api::read::WrapKey)
+	 * / [UnwrapKey](crate::api::read::UnwrapKey) api: other Cicada
+	 * Cores (Cicada key providers) wrap their master keys under it,
+	 * this Core acting as their KMS. Any enabled user may call the
+	 * api naming a flagged key (each call is audited); only a super
+	 * admin sets or unsets the flag. Any number of keys may hold
+	 * it, and it survives the archive (wrap / unwrap refuse an
+	 * archived key, and resume on restore).
+	 */
+	kms?: boolean;
 	/**
 	 * On the app key: the number of app secrets still resting under
 	 * another key (an unfinished / failed move onto it). Nonzero
@@ -473,31 +487,43 @@ export enum FilesystemProviderKind {
 	 * optional token) or from a local path.
 	 */
 	Git = "Git",
+	/**
+	 * A filesystem on another Cicada Core, read over its API as a
+	 * user of that Core (authenticated with an api key or a signing
+	 * key).
+	 */
+	Cicada = "Cicada",
 }
 
 /**
- * A git host (endpoint + credential) filesystems sync from.
+ * A source host (endpoint + credential) filesystems sync from:
+ * a git host (`Git`), or another Cicada Core (`Cicada`).
  * 
- * The provider carries what its repositories share: the base URL
- * (eg. `https://github.com`) and the access token. Filesystems
- * name the repository themselves — a filesystem's source
- * (`repo` / `git_ref` / `subpath` on its
+ * The provider carries what its sources share: the base URL
+ * (eg. `https://github.com`, or the remote Core's address) and the
+ * credential. Filesystems name the source themselves — a
+ * filesystem's source (`repo` / `git_ref` / `subpath` /
+ * `source_environments` on its
  * [FilesystemRecord](crate::entities::filesystem::FilesystemRecord))
- * maps a repo subfolder (at a branch / tag, or the remote HEAD)
- * onto the filesystem, and Core reconciles the git tree into
- * ordinary nodes — encrypted at rest and interpolation-eligible,
- * so devices see plain files. Git is the source of truth for
- * sourced filesystems: node-tree writes are rejected
- * (filesystem-level settings stay editable), deletions in git
- * archive nodes, and no checkpoints are written (git already is
- * the history).
+ * maps a repo subfolder (at a branch / tag, or the remote HEAD),
+ * or a remote Cicada filesystem's folder, onto the filesystem, and
+ * Core reconciles the source tree into ordinary nodes — encrypted
+ * at rest and interpolation-eligible, so devices see plain files.
+ * The source is the source of truth for sourced filesystems:
+ * node-tree writes are rejected (filesystem-level settings stay
+ * editable), deletions at the source archive nodes, and no
+ * checkpoints are written (the source already is the history).
  * 
- * The credential (an https token) is optional — public
- * repositories need none — and stored either inline on the
- * database (encrypted under `encryption_key`, the default) or as
- * a file on the Core host referenced by `token_path` (allowing
- * external rotation). Inline credentials are write-only over the
- * API: records only expose `credential_set`.
+ * The credential is stored either inline on the database
+ * (encrypted under `encryption_key`, the default) or as a file on
+ * the Core host referenced by `token_path` (allowing external
+ * rotation). Git: an https token, optional (public repositories
+ * need none). Cicada: required, authenticating as a user of the
+ * remote Core, either with an api key (`credential_id` = the key,
+ * the credential = its secret) or with a signing key
+ * (`credential_id` null, the credential = the signing key's
+ * private key). Inline credentials are write-only over the API:
+ * records only expose `credential_set`.
  */
 export interface FilesystemProviderRecord {
 	/** The unique filesystem provider id */
@@ -507,13 +533,23 @@ export interface FilesystemProviderRecord {
 	/**
 	 * The kind of filesystem provider.
 	 * - Git
+	 * - Cicada
 	 */
 	kind: FilesystemProviderKind;
 	/**
-	 * The base https URL repository paths are appended to,
-	 * eg. `https://github.com`.
+	 * Git: the base https URL repository paths are appended to,
+	 * eg. `https://github.com`. Cicada: the remote Core's address,
+	 * eg. `https://cicada.example.com`.
 	 */
 	endpoint: string;
+	/**
+	 * Cicada providers: the remote api key (`K_…_K`); the
+	 * credential then holds its secret (`S_…_S`), exchanged for
+	 * short-lived api tokens. Null on a Cicada provider = the
+	 * credential is the private key of a signing key of the remote
+	 * user, and every request is signed. Always null for Git.
+	 */
+	credential_id?: string;
 	/**
 	 * Seconds between automatic syncs of the filesystems sourced
 	 * from this provider. 0 = manual Refresh only. At most
@@ -524,7 +560,8 @@ export interface FilesystemProviderRecord {
 	 * Whether an inline credential is stored (encrypted) on the
 	 * database. The credential itself is write-only and never
 	 * returned. When false and `token_path` is also null, the
-	 * repository is accessed anonymously.
+	 * repository is accessed anonymously (Git only: Cicada
+	 * providers always hold a credential).
 	 */
 	credential_set: boolean;
 	/**
@@ -534,8 +571,10 @@ export interface FilesystemProviderRecord {
 	 */
 	encryption_key?: EncryptionKeyId;
 	/**
-	 * Path to a file on the Core host containing the https token,
-	 * read on use so it can be rotated externally. Null when an
+	 * Path to a file on the Core host containing the credential
+	 * (Git: the https token; Cicada: the api secret or the signing
+	 * key's private key), read on use so it can be rotated
+	 * externally. Null when an
 	 * inline credential is stored (or none is needed). Only a super
 	 * admin sets it.
 	 */
@@ -608,18 +647,19 @@ export enum InterpolationMode {
 }
 
 /**
- * A filesystem, optionally populated from an external git
- * source: `provider` + `repo` (with optional `git_ref` /
- * `subpath`) point at a repository on a filesystem provider,
- * materialized by sync (see
+ * A filesystem, optionally populated from an external source:
+ * `provider` + `repo` (with optional `git_ref` / `subpath` /
+ * `source_environments`) point at a git repository or a remote
+ * Cicada filesystem on a filesystem provider, materialized by sync
+ * (see
  * [crate::entities::filesystem_provider::FilesystemProviderRecord]).
  * 
- * While `provider` is set, git is the source of truth: node-tree
- * writes are rejected (filesystem-level settings stay editable),
- * deletions in git archive nodes, and no checkpoints are written
- * (git already is the history). Clearing the source releases the
- * filesystem back to an ordinary hand-managed one with its
- * current content.
+ * While `provider` is set, the source is the source of truth:
+ * node-tree writes are rejected (filesystem-level settings stay
+ * editable), deletions at the source archive nodes, and no
+ * checkpoints are written (the source already is the history).
+ * Clearing the source releases the filesystem back to an ordinary
+ * hand-managed one with its current content.
  */
 export interface FilesystemRecord {
 	/** The unique filesystem id */
@@ -655,28 +695,45 @@ export interface FilesystemRecord {
 	 */
 	provider?: FilesystemProviderId;
 	/**
-	 * The source repository path on the provider, appended to its
-	 * endpoint to form the clone URL. Eg. `org/configs` on
-	 * `https://github.com`. Set together with `provider`.
+	 * The source on the provider. Git: the repository path,
+	 * appended to the provider's endpoint to form the clone URL,
+	 * eg. `org/configs` on `https://github.com`. Cicada: the remote
+	 * filesystem, by id (`fs_…`, recommended: survives renames) or
+	 * name. Set together with `provider`.
 	 */
 	repo?: string;
 	/**
-	 * The full URL of the source repository (the provider's
-	 * endpoint joined with `repo`),
-	 * eg. `https://github.com/org/configs`. Derived, read-only;
-	 * null for local filesystems.
+	 * The full URL of the source (the provider's endpoint joined
+	 * with `repo`), eg. `https://github.com/org/configs`, or the
+	 * remote Cicada filesystem's page. Derived, read-only; null for
+	 * local filesystems.
 	 */
 	link?: string;
-	/** The branch / tag synced from. Null = the remote HEAD. */
+	/**
+	 * Git: the branch / tag synced from. Null = the remote HEAD.
+	 * Always null for Cicada sources.
+	 */
 	git_ref?: string;
 	/**
-	 * The repo subfolder this filesystem materializes
-	 * (empty = the repo root) — or a single file, which becomes
+	 * The source subfolder this filesystem materializes
+	 * (empty = the source root) — or a single file, which becomes
 	 * the only file at the filesystem root.
 	 */
 	subpath?: string;
 	/**
-	 * The commit of the last successful sync.
+	 * Cicada sources only: the remote environments (ids `env_…` or
+	 * paths, in order, later wins) the remote Core renders the files
+	 * with. Empty = raw: files sync as stored templates and
+	 * interpolate locally like any file. Rendered files hold the
+	 * resolved remote secrets (anyone who can read this filesystem
+	 * can read them) and never interpolate locally (their
+	 * interpolation mode is `Disabled`).
+	 */
+	source_environments?: string[];
+	/**
+	 * The last successful sync. Git: the commit. Cicada: an opaque
+	 * sync stamp (tree digest and remote filesystem id, plus the
+	 * remote environments' fingerprint for rendered contents).
 	 * Read-only sync status.
 	 */
 	synced_commit?: string;
@@ -728,6 +785,14 @@ export enum KeyProviderKind {
 	 * when a role id is configured.
 	 */
 	Vault = "Vault",
+	/**
+	 * Another Cicada Core acting as the KMS through its WrapKey /
+	 * UnwrapKey api: keys are wrapped under a remote encryption key
+	 * flagged `kms` there, and only the wrapped blob is stored.
+	 * Authenticates as a user of that Core with an api key or a
+	 * signing key.
+	 */
+	Cicada = "Cicada",
 }
 
 /**
@@ -760,6 +825,7 @@ export interface KeyProviderRecord {
 	 * - OvhKms
 	 * - Barbican
 	 * - Vault (also OpenBao)
+	 * - Cicada (another Cicada Core acting as the KMS)
 	 */
 	kind: KeyProviderKind;
 	/**
@@ -769,6 +835,8 @@ export interface KeyProviderRecord {
 	 * eg. `https://keymanager.example.com:9311`.
 	 * For Vault providers, the server address,
 	 * eg. `https://vault.example.com:8200`.
+	 * For Cicada providers, the remote Core's address,
+	 * eg. `https://cicada.example.com`.
 	 */
 	endpoint: string;
 	/**
@@ -788,6 +856,11 @@ export interface KeyProviderRecord {
 	 * For Vault providers (optional), the AppRole role id. The
 	 * provider then logs in through `auth/approle/login` and the
 	 * credential holds the secret id.
+	 * For Cicada providers (optional), the remote api key
+	 * (`K_…_K`); the credential then holds its secret (`S_…_S`),
+	 * exchanged for short-lived api tokens. When null, the
+	 * credential is the private key of a signing key of the remote
+	 * user, and every request is signed.
 	 */
 	credential_id?: string;
 	/**
@@ -812,6 +885,9 @@ export interface KeyProviderRecord {
 	 * For Vault providers, path to a file on the Core host
 	 * containing the Vault token, or the AppRole secret id when
 	 * `credential_id` is set.
+	 * For Cicada providers, path to a file on the Core host
+	 * containing the api secret, or the signing key's private key
+	 * when `credential_id` is null.
 	 * Null when an inline credential is stored instead.
 	 * The credential file paths (this, `certificate_path`,
 	 * `certificate_key_path`) are set only by a super admin.
@@ -900,9 +976,10 @@ export interface NodeEntity {
 	 */
 	encryption_key?: EncryptionKeyId;
 	/**
-	 * The git blob this node's data was synced from, when the
-	 * filesystem is populated by a filesystem provider. Null on
-	 * hand-managed nodes.
+	 * The source version marker of this node's data, when the
+	 * filesystem is populated by a filesystem provider (the git blob
+	 * id, or a remote Cicada node version). Equal markers mean
+	 * equal content. Null on hand-managed nodes.
 	 */
 	synced_oid?: string;
 	/**
@@ -1168,6 +1245,11 @@ export interface SecretMappingRecord {
 	 * For Barbican providers, the name of the secret holding the
 	 * map (Map mode), or the prefix prepended to each name
 	 * (Path mode, may be empty).
+	 * For Cicada providers (Map mode only), the remote environment,
+	 * by id (`env_…`, recommended: survives renames) or path
+	 * (`app/prod`): its full resolved secrets — inherited from its
+	 * ancestors, its own, and what its own secret mappings resolve —
+	 * serve as the map.
 	 * 
 	 * Vault Path mode names stay under this location: a name whose
 	 * `/`-separated components are not all non-empty and other than
@@ -1206,6 +1288,12 @@ export enum SecretProviderKind {
 	 * credential.
 	 */
 	Barbican = "Barbican",
+	/**
+	 * Another Cicada Core, serving the full resolved secrets of a
+	 * remote environment (Map mode mappings only), authenticated as
+	 * a user of that Core with an api key or a signing key.
+	 */
+	Cicada = "Cicada",
 }
 
 /**
@@ -1233,6 +1321,7 @@ export interface SecretProviderRecord {
 	 * The kind of secret provider.
 	 * - Vault (also OpenBao)
 	 * - Barbican
+	 * - Cicada (another Cicada Core)
 	 */
 	kind: SecretProviderKind;
 	/**
@@ -1240,6 +1329,8 @@ export interface SecretProviderRecord {
 	 * eg. `https://vault.example.com:8200`.
 	 * For Barbican providers, the Key Manager endpoint,
 	 * eg. `https://keymanager.example.com:9311`.
+	 * For Cicada providers, the remote Core's address,
+	 * eg. `https://cicada.example.com`.
 	 */
 	endpoint: string;
 	/**
@@ -1256,6 +1347,11 @@ export interface SecretProviderRecord {
 	 * the secret id.
 	 * For Barbican providers:
 	 * The Keystone application credential id (UUID).
+	 * For Cicada providers (optional):
+	 * The remote api key (`K_…_K`); the credential then holds its
+	 * secret (`S_…_S`), exchanged for short-lived api tokens. When
+	 * null, the credential is the private key of a signing key of
+	 * the remote user, and every request is signed.
 	 */
 	credential_id?: string;
 	/**
@@ -1276,6 +1372,9 @@ export interface SecretProviderRecord {
 	 * `credential_id` is set.
 	 * For Barbican providers, path to a file on the Core host
 	 * containing the application credential secret.
+	 * For Cicada providers, path to a file on the Core host
+	 * containing the api secret, or the signing key's private key
+	 * when `credential_id` is null.
 	 * Null when an inline credential is stored instead. Only a
 	 * super admin sets it.
 	 */
@@ -1607,10 +1706,11 @@ export interface EncryptionKeyRecord {
 	 * For Database keys (unsafe),
 	 * store the base64url encoded key.
 	 * For External keys, the key's location on the provider's KMS
-	 * (never key material, except the OvhKms wrapped blob, which
-	 * is only usable through the KMS): the KMS-wrapped (JWE) master
-	 * key on an OvhKms provider, the secret ref on Barbican, the KV
-	 * v2 location (`mount/sub/path`) on Vault.
+	 * (never key material, except the OvhKms / Cicada wrapped
+	 * blobs, which are only usable through their KMS): the
+	 * KMS-wrapped (JWE) master key on an OvhKms provider, the
+	 * secret ref on Barbican, the KV v2 location (`mount/sub/path`)
+	 * on Vault, the wrapped blob on a Cicada provider.
 	 */
 	key?: string;
 	/**
@@ -1623,6 +1723,9 @@ export interface EncryptionKeyRecord {
 	/**
 	 * For External keys on an OvhKms provider:
 	 * The remote service key id (UUID) used to wrap the master key.
+	 * For External keys on a Cicada provider:
+	 * The remote encryption key (id or name) whose WrapKey wrapped
+	 * the master key.
 	 */
 	key_id?: string;
 	/** 32 random bytes base64url encoded */
@@ -1655,6 +1758,12 @@ export interface EncryptionKeyRecord {
 	 * the most recently created key which does.
 	 */
 	app?: boolean;
+	/**
+	 * Whether this key serves the WrapKey / UnwrapKey api (see the
+	 * entity's `kms` doc). Super admin only to change; survives the
+	 * archive.
+	 */
+	kms?: boolean;
 	/**
 	 * When the encryption key was archived (moved to the archive
 	 * by a delete), as ISO8601 timestamp. Null for active keys.
@@ -1790,9 +1899,10 @@ export interface NodeListItem {
 	 */
 	encryption_key?: EncryptionKeyId;
 	/**
-	 * The git blob this node's data was synced from, when the
-	 * filesystem is populated by a filesystem provider. Null on
-	 * hand-managed nodes.
+	 * The source version marker of this node's data, when the
+	 * filesystem is populated by a filesystem provider (the git blob
+	 * id, or a remote Cicada node version). Equal markers mean
+	 * equal content. Null on hand-managed nodes.
 	 */
 	synced_oid?: string;
 	/**
@@ -3142,8 +3252,8 @@ export interface CreateDevice {
 /**
  * Create an encryption key. External keys are created on a key
  * provider, which holds the KMS connection and credential and
- * whose kind (OvhKms / Barbican / Vault) decides where the key
- * lives.
+ * whose kind (OvhKms / Barbican / Vault / Cicada) decides where
+ * the key lives.
  * Response: [CreateEncryptionKeyResponse].
  */
 export interface CreateEncryptionKey {
@@ -3175,8 +3285,8 @@ export interface CreateEncryptionKey {
 	 * a `key` field already exists there, the key is loaded from
 	 * it, otherwise the key is written to it.
 	 * Refused (400) for Memory / Database keys and for External
-	 * keys on OvhKms / Barbican providers, which have no location
-	 * to name.
+	 * keys on OvhKms / Barbican / Cicada providers, which have no
+	 * location to name.
 	 * 
 	 * A Disk key's path is super admin only (403 for other
 	 * admins), so creating a Disk key takes a super admin: Core
@@ -3188,16 +3298,30 @@ export interface CreateEncryptionKey {
 	/**
 	 * External kind (required): the key provider holding the KMS
 	 * connection and credential the key is reached through. Its
-	 * kind (OvhKms / Barbican / Vault) decides where the key lives.
+	 * kind (OvhKms / Barbican / Vault / Cicada) decides where the
+	 * key lives.
 	 */
 	provider?: KeyProviderId;
 	/**
-	 * External keys on an OvhKms provider only (required). The
-	 * remote service key id (UUID) used to wrap the master key. Use
-	 * a symmetric (AES 256) key with the wrapKey / unwrapKey
-	 * operations enabled.
+	 * External keys on an OvhKms or Cicada provider only
+	 * (required).
+	 * OvhKms: the remote service key id (UUID) used to wrap the
+	 * master key. Use a symmetric (AES 256) key with the wrapKey /
+	 * unwrapKey operations enabled.
+	 * Cicada: the remote encryption key (id or name) to wrap the
+	 * master key under. It must hold the `kms` flag on the remote.
+	 * Prefer the id: a name re-resolves at every load, so a rename
+	 * on the remote could silently retarget it.
 	 */
 	key_id?: string;
+	/**
+	 * Create the key with the `kms` flag: this Core then wraps and
+	 * unwraps other Cicada Cores' master keys under it through the
+	 * [WrapKey](crate::api::read::WrapKey) /
+	 * [UnwrapKey](crate::api::read::UnwrapKey) api, callable by any
+	 * enabled user (each call audited). Super admin only.
+	 */
+	kms?: boolean;
 	/**
 	 * Create the key as the explicit default for newly encrypted
 	 * data when no key is picked, taking the flag off any key
@@ -3290,36 +3414,59 @@ export interface CreateFilesystem {
 	 */
 	encryption_key?: EncryptionKeyId;
 	/**
-	 * Populate the filesystem from a repository on this filesystem
-	 * provider (requires `repo` too). The repository and ref are
-	 * verified against the remote, and the filesystem syncs
-	 * immediately after the create. While sourced, node-tree
-	 * writes are rejected — git is the source of truth.
+	 * Populate the filesystem from a source on this filesystem
+	 * provider (requires `repo` too): a git repository, or a
+	 * filesystem on a remote Cicada Core. The source is verified
+	 * against the remote, and the filesystem syncs immediately after
+	 * the create. While sourced, node-tree writes are rejected — the
+	 * source is the source of truth.
 	 */
 	provider?: FilesystemProviderId;
 	/**
-	 * The source repository path on the provider,
-	 * eg. `org/configs`. Required with `provider`.
+	 * The source on the provider. Required with `provider`.
+	 * Git: the repository path, eg. `org/configs`. Cicada: the
+	 * remote filesystem, by id (`fs_…`, recommended) or name.
 	 */
 	repo?: string;
-	/** The branch / tag to sync from. Default: the remote HEAD. */
+	/**
+	 * Git only (400 for Cicada): the branch / tag to sync from.
+	 * Default: the remote HEAD.
+	 */
 	git_ref?: string;
 	/**
-	 * The repo subfolder — or single file — to materialize.
-	 * Default: the repo root.
+	 * The source subfolder — or single file — to materialize.
+	 * Default: the source root.
 	 */
 	subpath?: string;
+	/**
+	 * Cicada sources only (400 for Git): the remote environments
+	 * (ids `env_…` or paths, in order, later wins, at most 32, no
+	 * duplicates) the remote Core renders the files with. The
+	 * remote user needs secret read on each (verified at create).
+	 * Absent or empty = raw: files sync as stored templates and
+	 * interpolate locally. Rendered files hold the resolved remote
+	 * secrets, so anyone who can read this filesystem can read them,
+	 * and their interpolation mode is `Disabled`. With a Cicada
+	 * source and no `interpolation`, the filesystem's interpolation
+	 * defaults to the remote filesystem's.
+	 */
+	source_environments?: string[];
 }
 
 /**
- * Create a filesystem provider: a git host (endpoint +
- * credential) filesystems source their repositories from.
- * Point filesystems at its repositories afterwards with
- * [crate::api::write::CreateFilesystem] /
+ * Create a filesystem provider: a git host or another Cicada Core
+ * (endpoint + credential) filesystems source their content from.
+ * Point filesystems at its repositories / remote filesystems
+ * afterwards with [crate::api::write::CreateFilesystem] /
  * [crate::api::write::UpdateFilesystem] `source`.
  * Admin only; the fields naming a path on the Core host
  * (`token_path`, an endpoint that is not an https URL) take a
- * super admin. Response: [CreateFilesystemProviderResponse].
+ * super admin.
+ * 
+ * A `Cicada` provider is verified against the remote Core at
+ * create (the credential must authenticate as an enabled remote
+ * user, and the endpoint must not be this Core itself), else 400.
+ * Response: [CreateFilesystemProviderResponse].
  */
 export interface CreateFilesystemProvider {
 	/** The name of the filesystem provider */
@@ -3327,22 +3474,35 @@ export interface CreateFilesystemProvider {
 	/** The kind of filesystem provider. Default: `Git`. */
 	kind?: FilesystemProviderKind;
 	/**
-	 * The base https URL repository paths are appended to,
-	 * eg. `https://github.com`.
+	 * Git: the base https URL repository paths are appended to,
+	 * eg. `https://github.com`. Cicada: the remote Core's address,
+	 * eg. `https://cicada.example.com` (`http://` is allowed, but
+	 * then the file contents travel unencrypted, and in api key mode
+	 * the api secret too; never a local path, even for a super
+	 * admin).
 	 * 
-	 * Cleartext `http://` is refused (the token would go out
-	 * unencrypted), and so is URL userinfo. The
+	 * Git: cleartext `http://` is refused (the token would go out
+	 * unencrypted). URL userinfo is refused for every kind. The
 	 * `https://<token>@github.com` shortcut is a 400, because the
 	 * endpoint is served on to every client that can read a
 	 * filesystem sourced from the provider (as its `link`). Put
 	 * the token in `credential` / `token_path` instead.
 	 * 
-	 * An endpoint that is not an https URL (a local path or a
+	 * Git: an endpoint that is not an https URL (a local path or a
 	 * `file://` URL, which git clones straight off the Core host)
 	 * is super admin only (403 for other admins): it names a
 	 * location on the Core host.
 	 */
 	endpoint: string;
+	/**
+	 * Cicada kind only (400 for Git): the remote api key
+	 * (`K_…_K`), selecting api key auth — the credential then holds
+	 * its secret (`S_…_S`), exchanged for short-lived api tokens.
+	 * Omit it to authenticate with a signing key: the credential
+	 * then holds the private key of a signing key of the remote user
+	 * (base64 PKCS#8 or PEM), and every request is signed.
+	 */
+	credential_id?: string;
 	/**
 	 * Seconds between automatic syncs of the filesystems sourced
 	 * from this provider; `0` syncs only on
@@ -3352,10 +3512,12 @@ export interface CreateFilesystemProvider {
 	 */
 	poll_interval_secs?: U64;
 	/**
-	 * The https token, stored on the database encrypted under
+	 * The credential, stored on the database encrypted under
 	 * `encryption_key`. Write-only: never returned by reads. At
-	 * most one of `credential` / `token_path`; omit both for
-	 * public repositories.
+	 * most one of `credential` / `token_path`. Git: the https
+	 * token; omit both for public repositories. Cicada: the api
+	 * secret (with `credential_id`) or the signing key's private
+	 * key; one of the two is required.
 	 */
 	credential?: string;
 	/**
@@ -3364,26 +3526,27 @@ export interface CreateFilesystemProvider {
 	 */
 	encryption_key?: EncryptionKeyId;
 	/**
-	 * Path to a file on the Core host holding the https token,
+	 * Path to a file on the Core host holding the credential,
 	 * read on use (so the file can be rotated externally). At most
 	 * one of `credential` / `token_path`.
 	 * 
 	 * Super admin only (403 for other admins): Core reads the file
 	 * and sends its contents to `endpoint` (as the git basic auth
-	 * password), so the path could otherwise pass on any file Core
-	 * can read, such as its own JWT secret, database password or
-	 * Disk key files.
+	 * password, or the remote Cicada api secret), so the path could
+	 * otherwise pass on any file Core can read, such as its own JWT
+	 * secret, database password or Disk key files.
 	 */
 	token_path?: string;
 }
 
 /**
  * Create a key provider: the connection (endpoint + credential)
- * remote encryption keys are reached through. Vault / Barbican
- * credentials are verified against the KMS before the provider
- * is created (OvhKms has no permission-free probe: creating the
- * first key exercises the KMS); create keys on it afterwards
- * with [crate::api::write::CreateEncryptionKey].
+ * remote encryption keys are reached through. Vault / Barbican /
+ * Cicada credentials are verified against the KMS before the
+ * provider is created (OvhKms has no permission-free probe:
+ * creating the first key exercises the KMS; a Cicada endpoint
+ * must be another Core, not this one); create keys on it
+ * afterwards with [crate::api::write::CreateEncryptionKey].
  * Admin only; the credential file path fields (`token_path`,
  * `certificate_path`, `certificate_key_path`) take a super admin.
  * Response: [CreateKeyProviderResponse].
@@ -3400,6 +3563,10 @@ export interface CreateKeyProvider {
 	 * eg. `https://keymanager.example.com:9311`.
 	 * For Vault kind (required), the server address,
 	 * eg. `https://vault.example.com:8200`.
+	 * For Cicada kind (required), the remote Core's address,
+	 * eg. `https://cicada.example.com` (`http://` is allowed, but
+	 * then the key material travels unencrypted on every wrap and
+	 * unwrap).
 	 * 
 	 * Endpoints must not carry URL userinfo
 	 * (`scheme://user:password@host`): 400. The credential belongs
@@ -3424,13 +3591,20 @@ export interface CreateKeyProvider {
 	 * For Vault kind (optional), the AppRole role id. The provider
 	 * then logs in through `auth/approle/login` and the credential
 	 * holds the secret id.
+	 * For Cicada kind (optional), the remote api key (`K_…_K`),
+	 * selecting api key auth: the credential then holds its secret
+	 * (`S_…_S`), exchanged for short-lived api tokens. Omit it to
+	 * authenticate with a signing key: the credential then holds
+	 * the private key of a signing key of the remote user (base64
+	 * PKCS#8 or PEM), and every request is signed.
 	 */
 	credential_id?: string;
 	/**
 	 * The provider credential, stored on the database encrypted
 	 * under `encryption_key`: for OvhKms, the bearer token; for
 	 * Barbican, the application credential secret; for Vault, the
-	 * token, or the AppRole secret id when `credential_id` is set.
+	 * token, or the AppRole secret id when `credential_id` is set;
+	 * for Cicada, the api secret or the signing key's private key.
 	 * Write-only: never returned by reads. Cannot be combined with
 	 * the credential file path fields.
 	 */
@@ -3465,6 +3639,9 @@ export interface CreateKeyProvider {
 	 * For Vault kind (required), path to a file on the Core host
 	 * containing the Vault token, or the AppRole secret id when
 	 * `credential_id` is set.
+	 * For Cicada kind (one of this / `credential` required), path
+	 * to a file on the Core host containing the api secret, or the
+	 * signing key's private key when `credential_id` is not set.
 	 * Alternatively store the credential inline: see `credential`.
 	 * 
 	 * The credential file path fields (this, `certificate_path`,
@@ -3774,6 +3951,11 @@ export interface CreateSecretMapping {
  * created; add mappings afterwards with
  * [crate::api::write::CreateSecretMapping].
  * Admin only; `token_path` takes a super admin.
+ * 
+ * A `Cicada` provider is another Cicada Core. It is verified at
+ * create like the other kinds (the credential must authenticate
+ * as an enabled remote user, and the endpoint must not be this
+ * Core itself), else 400.
  * Response: [CreateSecretProviderResponse].
  */
 export interface CreateSecretProvider {
@@ -3786,6 +3968,10 @@ export interface CreateSecretProvider {
 	 * eg. `https://vault.example.com:8200`.
 	 * For Barbican kind (required), the Key Manager endpoint,
 	 * eg. `https://keymanager.example.com:9311`.
+	 * For Cicada kind, the remote Core's address,
+	 * eg. `https://cicada.example.com` (`http://` is allowed, like
+	 * for Vault, but then the secret values travel unencrypted, and
+	 * in api key mode the api secret too).
 	 * 
 	 * Endpoints must not carry URL userinfo
 	 * (`scheme://user:password@host`): 400. The credential belongs
@@ -3806,13 +3992,20 @@ export interface CreateSecretProvider {
 	 * the secret id.
 	 * For Barbican kind (required), the Keystone application
 	 * credential id (UUID).
+	 * For Cicada kind (optional), the remote api key (`K_…_K`),
+	 * selecting api key auth: the credential then holds its secret
+	 * (`S_…_S`), exchanged for short-lived api tokens. Omit it to
+	 * authenticate with a signing key: the credential then holds the
+	 * private key of a signing key of the remote user (base64 PKCS#8
+	 * or PEM), and every request is signed.
 	 */
 	credential_id?: string;
 	/**
 	 * The provider credential, stored on the database encrypted
 	 * under `encryption_key`: the Vault token (or AppRole secret
-	 * id when `credential_id` is set), or the Barbican application
-	 * credential secret. Write-only: never returned by reads.
+	 * id when `credential_id` is set), the Barbican application
+	 * credential secret, or the Cicada api secret / signing key
+	 * private key. Write-only: never returned by reads.
 	 * Exactly one of `credential` / `token_path` is required.
 	 */
 	credential?: string;
@@ -5226,6 +5419,8 @@ export enum FilesystemProviderSortBy {
 	CreatedAt = "CreatedAt",
 	/** Sort by name (case insensitive), A to Z. */
 	Name = "Name",
+	/** Sort by kind (Cicada / Git). */
+	Kind = "Kind",
 	/** Sort by endpoint, A to Z. */
 	Endpoint = "Endpoint",
 	/** Sort by last update time, most recent first. */
@@ -5343,7 +5538,7 @@ export enum KeyProviderSortBy {
 	CreatedAt = "CreatedAt",
 	/** Sort by name (case insensitive), A to Z. */
 	Name = "Name",
-	/** Sort by kind (OvhKms / Barbican / Vault). */
+	/** Sort by kind (Barbican / Cicada / OvhKms / Vault). */
 	Kind = "Kind",
 	/** Sort by endpoint, A to Z. */
 	Endpoint = "Endpoint",
@@ -5721,7 +5916,7 @@ export enum SecretProviderSortBy {
 	CreatedAt = "CreatedAt",
 	/** Sort by name (case insensitive), A to Z. */
 	Name = "Name",
-	/** Sort by kind (Barbican / Vault). */
+	/** Sort by kind (Barbican / Cicada / Vault). */
 	Kind = "Kind",
 	/** Sort by endpoint, A to Z. */
 	Endpoint = "Endpoint",
@@ -5979,7 +6174,7 @@ export interface RecoverDevice {
 }
 
 /**
- * Fetch the filesystem's source repository and sync now, instead
+ * Fetch the filesystem's source and sync now, instead
  * of waiting for the provider's next poll. Errors if the
  * filesystem has no source. Admin only.
  * Response: [RefreshFilesystemResponse].
@@ -6469,26 +6664,31 @@ export interface SendDeviceCommandResponse {
 }
 
 /**
- * Test a filesystem provider against one of its repositories:
- * lists the remote's branches and tags, verifying the endpoint,
- * credentials and repository. Admin only.
+ * Test a filesystem provider against one of its sources.
+ * Git: lists the remote's branches and tags, verifying the
+ * endpoint, credentials and repository. Cicada: verifies the
+ * endpoint and the credential against the remote Core, and, when
+ * `repo` is given, that the remote filesystem is readable
+ * (`refs` is then empty). Admin only.
  * Response: [TestFilesystemProviderResponse].
  */
 export interface TestFilesystemProvider {
 	/** The filesystem provider ID */
 	id: FilesystemProviderId;
 	/**
-	 * The repository path to test, appended to the provider's
-	 * endpoint. Eg. `org/configs`.
+	 * The source to test. Git: the repository path, appended to
+	 * the provider's endpoint, eg. `org/configs` (required).
+	 * Cicada: a remote filesystem id or name, or empty to test only
+	 * the connection and the credential.
 	 */
-	repo: string;
+	repo?: string;
 }
 
 /** Response for [TestFilesystemProvider]. */
 export interface TestFilesystemProviderResponse {
 	/**
 	 * The remote's refs (`HEAD`, `refs/heads/...`,
-	 * `refs/tags/...`).
+	 * `refs/tags/...`). Git only: always empty for Cicada.
 	 */
 	refs: string[];
 }
@@ -6577,6 +6777,34 @@ export interface UninitializeEncryptionKeyResponse {
 	 * - There is no encryption key at id.
 	 */
 	removed: boolean;
+}
+
+/**
+ * Unwrap a [WrapKey] blob back into the key material, under the
+ * same encryption key (and `context`) that wrapped it. The same
+ * gates as [WrapKey]: any enabled user, the `kms` flag, active
+ * key, every call audited against the key.
+ * Response: [UnwrapKeyResponse].
+ */
+export interface UnwrapKey {
+	/** The encryption key that wrapped the blob, by id or name. */
+	key: string;
+	/** The blob [WrapKey] returned. */
+	blob: string;
+	/**
+	 * The `context` the blob was wrapped with (empty when none
+	 * was).
+	 */
+	context?: string;
+}
+
+/** Response for [UnwrapKey]. */
+export interface UnwrapKeyResponse {
+	/**
+	 * The unwrapped key material, standard base64 (the [WrapKey]
+	 * `plaintext`).
+	 */
+	plaintext: string;
 }
 
 /**
@@ -6698,7 +6926,9 @@ export interface UpdateEncryptionKey {
 	 * key's location on the KMS (`key`, `key_id`)
 	 * is unchanged; a loaded key stays cached until uninitialized
 	 * or the next restart, when it loads through the new provider
-	 * and is verified as usual. Refused (400) when the new
+	 * and is verified as usual. A Cicada key's wrapped blob only
+	 * unwraps at the remote key that wrapped it, so the new
+	 * provider must reach the same remote Core. Refused (400) when the new
 	 * provider's credential loads through this key (a loop).
 	 * 
 	 * Super admin only (403 for other admins) when the key guards
@@ -6741,6 +6971,18 @@ export interface UpdateEncryptionKey {
 	 * secrets (`true`, or `false` on the app key).
 	 */
 	app?: boolean;
+	/**
+	 * `true` flags the key for the
+	 * [WrapKey](crate::api::read::WrapKey) /
+	 * [UnwrapKey](crate::api::read::UnwrapKey) api: this Core then
+	 * acts as other Cicada Cores' KMS through it, and any enabled
+	 * user may call the api naming it (each call audited). `false`
+	 * unsets it, cutting those Cores off (their keys stop loading).
+	 * Any number of keys may hold the flag. Super admin only
+	 * whenever it changes the flag (`true`, or `false` on a key
+	 * holding it).
+	 */
+	kms?: boolean;
 	/**
 	 * Switch the cipher new data under the key is encrypted with.
 	 * Existing data keeps its cipher (recorded on each ciphertext)
@@ -6883,26 +7125,35 @@ export interface UpdateFilesystem {
 	 */
 	provider?: FilesystemProviderId;
 	/**
-	 * Update the source repository path on the provider. Requires
-	 * admin.
+	 * Update the source on the provider (Git: the repository path;
+	 * Cicada: the remote filesystem id or name). Requires admin.
 	 */
 	repo?: string;
 	/**
-	 * Update the branch / tag synced from. An empty string clears
-	 * it (back to the remote HEAD). Requires admin.
+	 * Git only: update the branch / tag synced from. An empty
+	 * string clears it (back to the remote HEAD). Requires admin.
 	 */
 	git_ref?: string;
 	/**
-	 * Update the repo subfolder — or single file — to
-	 * materialize. An empty string resets to the repo root.
+	 * Update the source subfolder — or single file — to
+	 * materialize. An empty string resets to the source root.
 	 * Requires admin.
 	 */
 	subpath?: string;
 	/**
-	 * Clear the source (provider, repo, ref, subpath and sync
-	 * status), releasing the filesystem back to an ordinary
-	 * hand-managed one with its current content. Cannot be
-	 * combined with the source fields. Requires admin.
+	 * Cicada sources only: update the remote environments the
+	 * remote Core renders the files with (see
+	 * [CreateFilesystem::source_environments]). An empty list resets
+	 * to raw contents. A changed list re-verifies and re-syncs, but
+	 * rewrites only files whose rendered bytes change. Requires
+	 * admin.
+	 */
+	source_environments?: string[];
+	/**
+	 * Clear the source (provider, repo, ref, subpath, source
+	 * environments and sync status), releasing the filesystem back
+	 * to an ordinary hand-managed one with its current content.
+	 * Cannot be combined with the source fields. Requires admin.
 	 */
 	clear_source?: boolean;
 }
@@ -6928,6 +7179,15 @@ export interface UpdateFilesystem {
  * stored endpoint back is no change and needs nothing. A provider
  * holding no credential (public repositories) changes its
  * endpoint freely.
+ * 
+ * Cicada providers: changing `credential_id` (another remote api
+ * key, or the auth mode: setting it on a signing key provider,
+ * clearing it with `""` on an api key provider) needs the
+ * credential again in the same request (a non-empty `credential`,
+ * or from a super admin `token_path`), else 400: the stored
+ * credential belongs to the old key or mode. A Cicada provider
+ * whose endpoint or credential changes is verified against the
+ * remote before the update is stored, like at create.
  * Response: [UpdateFilesystemProviderResponse].
  */
 export interface UpdateFilesystemProvider {
@@ -6936,11 +7196,13 @@ export interface UpdateFilesystemProvider {
 	/** The name of the filesystem provider */
 	name?: string;
 	/**
-	 * Update the base URL. Cleartext `http://` and URL userinfo
-	 * (`https://<token>@github.com`) are refused with 400, like at
+	 * Update the base URL. URL userinfo
+	 * (`https://<token>@github.com`) is refused with 400, like at
 	 * create: the token belongs in `credential` / `token_path`.
-	 * An endpoint that is not an https URL (a local path or a
-	 * `file://` URL) is super admin only (403), like at create.
+	 * Git: cleartext `http://` is refused with 400, and an endpoint
+	 * that is not an https URL (a local path or a `file://` URL) is
+	 * super admin only (403), like at create. Cicada: `http://` or
+	 * `https://`, never a local path.
 	 * 
 	 * A new value (compared trimmed, without a trailing `/`; the
 	 * stored value sent back is no change) on a provider holding a
@@ -6951,13 +7213,20 @@ export interface UpdateFilesystemProvider {
 	 */
 	endpoint?: string;
 	/**
+	 * Cicada kind only (400 for Git, where only `""` is accepted,
+	 * as a no-op): update the remote api key (`K_…_K`). An empty
+	 * string clears it, switching the provider to signing key
+	 * auth. See the auth mode rule above.
+	 */
+	credential_id?: string;
+	/**
 	 * Update the automatic sync interval, in seconds
 	 * (`0` = manual Refresh only). At most `3153600000`
 	 * (100 years), else 400.
 	 */
 	poll_interval_secs?: U64;
 	/**
-	 * Store an inline https token on the database (encrypted under
+	 * Store an inline credential on the database (encrypted under
 	 * `encryption_key` when given, else the provider's current
 	 * key, else the instance default key), switching the
 	 * provider off `token_path`. Cannot be combined with
@@ -6971,18 +7240,19 @@ export interface UpdateFilesystemProvider {
 	 */
 	encryption_key?: EncryptionKeyId;
 	/**
-	 * Update the path to the token file on the Core host,
+	 * Update the path to the credential file on the Core host,
 	 * switching the provider off (and clearing) any stored inline
 	 * credential. Cannot be combined with `credential`. Super
 	 * admin only (403 for other admins), like at create.
 	 */
 	token_path?: string;
 	/**
-	 * Clear the credential entirely (public repositories): drops
-	 * any stored inline credential and `token_path` (any admin).
-	 * Accepted alongside a new `endpoint` in place of the
-	 * credential, since nothing stored is left to reach it. Cannot
-	 * be combined with `credential` / `token_path` (400).
+	 * Git only (400 for Cicada, which always needs one): clear the
+	 * credential entirely (public repositories): drops any stored
+	 * inline credential and `token_path` (any admin). Accepted
+	 * alongside a new `endpoint` in place of the credential, since
+	 * nothing stored is left to reach it. Cannot be combined with
+	 * `credential` / `token_path` (400).
 	 */
 	clear_credential?: boolean;
 }
@@ -7075,8 +7345,13 @@ export interface UpdateKeyProvider {
 	auth_endpoint?: string;
 	/**
 	 * Update the Keystone application credential id / Vault AppRole
-	 * role id. An empty string clears it (Vault only — Barbican
-	 * requires one); an absent field leaves it unchanged.
+	 * role id / Cicada remote api key. An empty string clears it
+	 * (Vault, and Cicada, switching to signing key auth — Barbican
+	 * requires one); an absent field leaves it unchanged. On a
+	 * Cicada provider any change (set, changed or cleared) needs
+	 * the credential again in the same request, like an endpoint
+	 * move, and the provider is verified against the remote before
+	 * the update is stored.
 	 */
 	credential_id?: string;
 	/**
@@ -7451,6 +7726,14 @@ export interface UpdateSecretMapping {
  * is refused (400). A plain admin cannot send a path, so
  * re-enters the credential inline. Sending the stored endpoint
  * back (compared trimmed) is no change and needs nothing.
+ * 
+ * Cicada providers: changing `credential_id` (another remote api
+ * key, or the auth mode: setting it on a signing key provider,
+ * clearing it with `""` on an api key provider) needs the
+ * credential again in the same way, else 400: the stored one
+ * belongs to the old key or mode. A Cicada provider whose
+ * endpoint or credential changes is verified against the remote
+ * before the update is stored, like at create.
  * Response: [UpdateSecretProviderResponse].
  */
 export interface UpdateSecretProvider {
@@ -7478,7 +7761,8 @@ export interface UpdateSecretProvider {
 	auth_endpoint?: string;
 	/**
 	 * Update the Vault AppRole role id / Keystone application
-	 * credential id. An empty string clears it (Vault only —
+	 * credential id / Cicada remote api key. An empty string clears
+	 * it (Vault, and Cicada, switching to signing key auth —
 	 * Barbican requires one); an absent field leaves it unchanged.
 	 */
 	credential_id?: string;
@@ -7616,6 +7900,51 @@ export interface UpdateUser {
 }
 
 /**
+ * Wrap key material under an encryption key holding the `kms`
+ * flag: this Core acting as another Cicada Core's KMS (its Cicada
+ * key providers wrap their External keys' master keys here; only
+ * their wrapped blobs rest on the caller). The plaintext never
+ * rests on this Core, and the blob is only usable through
+ * [UnwrapKey] with the same key.
+ * 
+ * Any enabled user may call this naming a flagged key; a key
+ * without the flag is refused (403), an archived one too (409 by
+ * id; names address active keys, so its name is 404 — either way
+ * wrap / unwrap resume on restore). Every call is audited against
+ * the key.
+ * Response: [WrapKeyResponse].
+ */
+export interface WrapKey {
+	/**
+	 * The encryption key to wrap under, by id or name. It must
+	 * hold the `kms` flag.
+	 */
+	key: string;
+	/**
+	 * The key material to wrap, standard base64: at most 512 bytes
+	 * decoded (400 over it — this is a key-wrapping api, not bulk
+	 * encryption).
+	 */
+	plaintext: string;
+	/**
+	 * Associated data bound into the blob: [UnwrapKey] must present
+	 * the same value, byte for byte, or the unwrap fails. At most
+	 * 256 bytes. Optional.
+	 */
+	context?: string;
+}
+
+/** Response for [WrapKey]. */
+export interface WrapKeyResponse {
+	/**
+	 * The wrapped blob, an opaque string. Store it whole: only
+	 * [UnwrapKey] with the same key (and `context`) turns it back
+	 * into the plaintext.
+	 */
+	blob: string;
+}
+
+/**
  * An invalidation pushed to subscribed devices: something that
  * can alter served content changed. Carries no content and no
  * detail beyond the containing resource — the device re-syncs
@@ -7706,6 +8035,8 @@ export type ReadRequest =
 	| { type: "ListArchivedEncryptionKeys", params: ListArchivedEncryptionKeys }
 	| { type: "GetEncryptionKey", params: GetEncryptionKey }
 	| { type: "GetEncryptionKeyUsage", params: GetEncryptionKeyUsage }
+	| { type: "WrapKey", params: WrapKey }
+	| { type: "UnwrapKey", params: UnwrapKey }
 	| { type: "ListApiKeys", params: ListApiKeys }
 	| { type: "ListSigningKeys", params: ListSigningKeys }
 	| { type: "GetApiTokenInfo", params: GetApiTokenInfo }

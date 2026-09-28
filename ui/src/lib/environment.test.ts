@@ -5,6 +5,7 @@ import {
   listedAncestors,
   splitPath,
   validateEnvironmentName,
+  validateRemoteEnvironmentRef,
 } from "./environment";
 
 describe("splitPath", () => {
@@ -59,6 +60,32 @@ describe("validateEnvironmentName", () => {
     ["a=b", "'='"],
   ])("refuses %j", (name, fragment) => {
     const error = validateEnvironmentName(name);
+    expect(error).not.toBeNull();
+    expect(error).toContain(fragment);
+  });
+});
+
+describe("validateRemoteEnvironmentRef", () => {
+  // Core trims whitespace, then `/`, off the whole reference.
+  it.each(["env_abc123", "app", "app/prod", " /app/prod/ ", "my app/prod eu"])(
+    "accepts %j",
+    (reference) => {
+      expect(validateRemoteEnvironmentRef(reference)).toBeNull();
+    },
+  );
+
+  it.each([
+    ["", "remote environment"],
+    [" / ", "remote environment"],
+    ["app//prod", "empty"],
+    ["app/../prod", "'.' or '..'"],
+    ["app / prod", "surrounding whitespace"],
+    ["/ app", "surrounding whitespace"],
+    ["app/a+b", "'+'"],
+    ["app,prod", "','"],
+    [`app/${"x".repeat(256)}`, "255 bytes"],
+  ])("refuses %j", (reference, fragment) => {
+    const error = validateRemoteEnvironmentRef(reference);
     expect(error).not.toBeNull();
     expect(error).toContain(fragment);
   });

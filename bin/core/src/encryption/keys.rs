@@ -54,6 +54,7 @@ pub fn convert_encryption_key(
     key_id: key.key_id,
     default: key.default,
     app: key.app,
+    kms: key.kms,
     unrotated_app_secrets: 0,
     self_loading: false,
     archived: key.archived,
@@ -220,7 +221,28 @@ impl EncryptionKeys {
       return Ok(key);
     }
     let lock = self.loads.entry(id.to_string()).or_default().clone();
-    let _loading = lock.lock().await;
+    // A forwarded request (another Core loading a key through this
+    // one, hops > 0) never queues behind a load in flight: that
+    // load may itself be awaiting a remote, and a KMS loop between
+    // Cores would then stall on this mutex for the whole request
+    // timeout instead of failing fast on the hop guard. Failing
+    // with "retry" is safe: the concurrent load either finishes
+    // (the retry is served from the map) or records the failure.
+    let _loading = if crate::clients::cicada::current_hops() == 0 {
+      lock.lock().await
+    } else {
+      match lock.try_lock() {
+        Ok(guard) => guard,
+        Err(_) => {
+          return Err(
+            anyhow!(
+              "The encryption key is loading concurrently; retry"
+            )
+            .status_code(StatusCode::CONFLICT),
+          );
+        }
+      }
+    };
     // The loader ahead of us may have finished while we waited.
     if let Some(key) = self.cached(id)? {
       return Ok(key);
@@ -334,9 +356,14 @@ impl EncryptionKeys {
       Err(e) => {
         // A remote load that failed for real (not one waiting on
         // a Memory key at the end of its provider chain) is not
-        // retried for FAILURE_TTL.
+        // retried for FAILURE_TTL. Never for a hop limit, or while
+        // serving a forwarded request (hops > 0): the failure is an
+        // artifact of the Core chain the request took, and must not
+        // poison direct loads (same rule as the secret cache).
         if encryption_key.kind.is_external()
           && !is_not_initialized(&e)
+          && !crate::clients::cicada::is_hop_limit(&e.error)
+          && crate::clients::cicada::current_hops() == 0
         {
           self.failures.insert(
             id.to_string(),
@@ -443,6 +470,34 @@ async fn load_material(
             .context("Failed to fetch Barbican encryption key")?;
           decode_master_key(&contents)
             .context("The Barbican secret does not hold a key")?
+        }
+        KeyProviderKind::Cicada => {
+          let blob = encryption_key.key.as_deref().context(
+            "Cicada encryption key missing the stored wrapped blob",
+          )?;
+          let kek = encryption_key.key_id.as_deref().context(
+            "Cicada encryption key missing 'key_id' (the remote \
+            key wrapping it)",
+          )?;
+          let remote =
+            crate::clients::cicada::RemoteCicada::for_provider(
+              &provider.id.0,
+              &provider.endpoint,
+              provider.credential_id.as_deref(),
+              crate::clients::key_provider_token(
+                &provider, credential,
+              )?,
+            )?;
+          let contents = remote
+            .unwrap_key(kek, blob)
+            .await
+            .context("Failed to unwrap Cicada encryption key")?;
+          // What was wrapped is the base64url-encoded key text
+          // (create_external_key), decoded like every other kind.
+          std::str::from_utf8(&contents)
+            .ok()
+            .and_then(|text| decode_master_key(text).ok())
+            .context("The Cicada blob does not hold a key")?
         }
         KeyProviderKind::Vault => {
           let location = encryption_key.key.as_deref().context(

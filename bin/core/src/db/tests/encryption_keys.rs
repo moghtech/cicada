@@ -36,6 +36,7 @@ pub(super) async fn encryption_keys_suite()
     >,
   ) -> ek::CreateEncryptionKeyQuery {
     ek::CreateEncryptionKeyQuery {
+      kms: false,
       name: String::from(name),
       kind,
       key: key.map(String::from),
@@ -155,6 +156,7 @@ pub(super) async fn encryption_keys_suite()
     let args =
       write_args(user_client("ek-kind-ops", true, Vec::new()).await);
     let refused = UpdateEncryptionKey {
+      kms: None,
       id: vault.id.clone(),
       name: None,
       path: None,
@@ -173,6 +175,7 @@ pub(super) async fn encryption_keys_suite()
       refused.error
     );
     let refused = CreateEncryptionKey {
+      kms: false,
       name: String::from("key-id-on-vault"),
       kind: EncryptionKeyKind::External,
       key: None,
@@ -194,6 +197,7 @@ pub(super) async fn encryption_keys_suite()
       refused.error
     );
     let refused = CreateEncryptionKey {
+      kms: false,
       name: String::from("memory-on-provider"),
       kind: EncryptionKeyKind::Memory,
       key: None,
@@ -209,6 +213,7 @@ pub(super) async fn encryption_keys_suite()
     .expect_err("provider on a local kind");
     assert_eq!(refused.status, axum::http::StatusCode::BAD_REQUEST);
     let refused = CreateEncryptionKey {
+      kms: false,
       name: String::from("external-without-provider"),
       kind: EncryptionKeyKind::External,
       key: None,
@@ -521,6 +526,7 @@ pub(super) async fn encryption_key_usage_suite(
 
   let other =
     ek::create_encryption_key(ek::CreateEncryptionKeyQuery {
+      kms: false,
       name: String::from("other-key"),
       kind:
         cicada_client::entities::encryption_key::EncryptionKeyKind::Disk,
@@ -661,6 +667,7 @@ pub(super) async fn filesystem_key_rotation_suite(
 
   let other =
     ek::create_encryption_key(ek::CreateEncryptionKeyQuery {
+      kms: false,
       name: String::from("rotation-other-key"),
       kind:
         cicada_client::entities::encryption_key::EncryptionKeyKind::Disk,
@@ -840,6 +847,7 @@ pub(super) async fn key_initialization_suite() {
     write_args(user_client("init-user", false, Vec::new()).await);
 
   let created = CreateEncryptionKey {
+    kms: false,
     cipher: None,
     name: String::from("init-memory"),
     kind: EncryptionKeyKind::Memory,
@@ -913,6 +921,7 @@ pub(super) async fn key_initialization_suite() {
   // A key supplied at creation likewise, while material of the
   // wrong length is refused naming what is expected.
   let supplied = CreateEncryptionKey {
+    kms: false,
     cipher: None,
     name: String::from("init-supplied"),
     kind: EncryptionKeyKind::Database,
@@ -936,6 +945,7 @@ pub(super) async fn key_initialization_suite() {
     Some(BASE64URL.encode(&[9u8; 32]).as_str())
   );
   let err = CreateEncryptionKey {
+    kms: false,
     cipher: None,
     name: String::from("init-short"),
     kind: EncryptionKeyKind::Database,
@@ -1137,6 +1147,7 @@ pub(super) async fn encryption_key_delete_suite() {
   let super_admin =
     write_args(super_admin_client("delete-key-super").await);
   let disk_create = |name: &str, path: &str| CreateEncryptionKey {
+    kms: false,
     cipher: None,
     name: String::from(name),
     kind: EncryptionKeyKind::Disk,
@@ -1157,6 +1168,7 @@ pub(super) async fn encryption_key_delete_suite() {
     "the refused create wrote no key file"
   );
   let created = CreateEncryptionKey {
+    kms: false,
     cipher: None,
     name: String::from("delete-key-disk"),
     kind: EncryptionKeyKind::Disk,
@@ -1174,6 +1186,7 @@ pub(super) async fn encryption_key_delete_suite() {
     created.key.clone().expect("the create hands back the key");
   // Another key's material at the new path is refused...
   let other = CreateEncryptionKey {
+    kms: false,
     cipher: None,
     name: String::from("delete-key-disk-other"),
     kind: EncryptionKeyKind::Disk,
@@ -1188,6 +1201,7 @@ pub(super) async fn encryption_key_delete_suite() {
   .await
   .unwrap();
   let update = |path: &str| UpdateEncryptionKey {
+    kms: None,
     id: created.id.clone(),
     name: None,
     path: Some(String::from(path)),
@@ -1364,6 +1378,7 @@ async fn archived_references(admin: &crate::api::write::WriteArgs) {
     .unwrap();
   let filesystem_provider = fp::create_filesystem_provider(
     fp::CreateFilesystemProviderQuery {
+      credential_id: None,
       id: new_id(),
       name: String::from("ar-fp"),
       kind: FilesystemProviderKind::Git,

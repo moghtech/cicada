@@ -16,6 +16,7 @@ import ResourceLink from "@/components/resource-link";
 import { useMemo } from "react";
 import { notifications } from "@mantine/notifications";
 import BatchDelete from "@/components/batch-delete";
+import { kindLabel } from "@/kinds/filesystem-provider";
 
 const FilesystemProvidersPage = () => {
   useSetTitle("File Providers");
@@ -82,6 +83,14 @@ const FilesystemProvidersPage = () => {
                 resource={row.original}
               />
             ),
+          },
+          {
+            header: ({ column }) => (
+              <SortableHeader column={column} title="Kind" />
+            ),
+            id: Types.FilesystemProviderSortBy.Kind,
+            accessorKey: "kind",
+            cell: ({ row }) => kindLabel(row.original.kind),
           },
           {
             header: ({ column }) => (

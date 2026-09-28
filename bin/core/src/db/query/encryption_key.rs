@@ -551,6 +551,28 @@ pub async fn move_app_flag(
   Ok(true)
 }
 
+/// The key by id, or by name among active keys (WrapKey /
+/// UnwrapKey reference their key either way).
+pub async fn find_encryption_key(
+  id_or_name: &str,
+) -> mogh_error::Result<EncryptionKeyRecord> {
+  sqlx::query(
+    "SELECT * FROM encryption_keys
+     WHERE (id = $1 OR (name = $2 AND archived IS NULL))
+     ORDER BY (id = $1) IS TRUE DESC
+     LIMIT 1",
+  )
+  .bind(crate::db::sql::maybe_id::<EncryptionKeyId>(id_or_name))
+  .bind(id_or_name)
+  .fetch_optional(pool())
+  .await
+  .context("Failed to query database for encryption key")?
+  .as_ref()
+  .map(encryption_key_record)
+  .context("No encryption key found with given id or name")
+  .status_code(StatusCode::NOT_FOUND)?
+}
+
 pub async fn get_encryption_key(
   encryption_key_id: &str,
 ) -> mogh_error::Result<EncryptionKeyRecord> {
@@ -583,6 +605,8 @@ pub struct CreateEncryptionKeyQuery {
   /// current holder). Moving the app secrets onto it is the
   /// caller's.
   pub app: bool,
+  /// Create the key serving the WrapKey / UnwrapKey api.
+  pub kms: bool,
 }
 
 pub async fn create_encryption_key(
@@ -603,6 +627,7 @@ pub async fn create_encryption_key(
   });
   insert.set("is_default", body.default);
   insert.set("is_app", body.app);
+  insert.set("is_kms", body.kms);
   let provider = body.provider;
   let mut tx = pool()
     .begin()
@@ -719,6 +744,9 @@ pub async fn update_encryption_key(
   let mut update = UpdateBuilder::new("encryption_keys");
   update.set_opt("is_default", body.default);
   update.set_opt("is_app", body.app);
+  // Not a single-holder flag, and it survives the archive (wrap /
+  // unwrap refuse archived keys instead).
+  update.set_opt("is_kms", body.kms);
   // The handler refuses flags on an archived key, but from a read
   // taken before this transaction: an archive committing in
   // between must not end up holding the flag (see

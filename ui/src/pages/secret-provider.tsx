@@ -11,7 +11,7 @@ import {
   useWrite,
 } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
-import { Button, PasswordInput, Stack } from "@mantine/core";
+import { Alert, Button, PasswordInput, Stack } from "@mantine/core";
 import { notifications } from "@mantine/notifications";
 import { Types } from "cicada_client";
 import {
@@ -30,6 +30,7 @@ import {
   type SecretProviderConfig as ProviderConfig,
 } from "@/lib/secret-provider";
 import EndpointReentryNotice from "@/components/endpoint-reentry";
+import InfoRow from "@/components/info-row";
 import ConfirmDelete from "@/components/confirm-delete";
 import {
   ArchiveStatusRow,
@@ -39,6 +40,8 @@ import {
 import ResourceSelector from "@/components/resource-selector";
 import LogsSection from "@/components/logs-table";
 import SecretMappingsTable from "@/pages/environments/mappings";
+import { AUTH_MODE_LABELS, authModeOf, labelsFor } from "@/lib/kind-modules";
+import { cicadaCredentialError, httpEndpointWarning } from "@/lib/cicada";
 
 export default function SecretProviderPage() {
   const { secretProvider: _secretProvider } = useParams() as {
@@ -216,6 +219,15 @@ export default function SecretProviderPage() {
                   </Button>
                 }
               />
+              {/* Records are redacted for non-admins: the auth mode
+                  reads as signing key there, so it shows to admins. */}
+              {isAdmin && KIND_MODULES[provider.kind]?.auth && (
+                <InfoRow label="Auth">
+                  {provider.credential_id
+                    ? `${AUTH_MODE_LABELS.ApiKey} ${provider.credential_id}`
+                    : AUTH_MODE_LABELS.SigningKey}
+                </InfoRow>
+              )}
               <CredentialRow
                 credentialSet={provider.credential_set}
                 paths={[provider.token_path]}
@@ -241,6 +253,7 @@ export default function SecretProviderPage() {
             update={update}
             setUpdate={setUpdate}
             disabled={!isAdmin || archived}
+            isAdmin={isAdmin}
             superAdmin={superAdmin}
             onSave={save}
           />
@@ -259,6 +272,7 @@ function ProviderConfig({
   update,
   setUpdate,
   disabled,
+  isAdmin,
   superAdmin,
   onSave,
 }: {
@@ -266,12 +280,20 @@ function ProviderConfig({
   update: Partial<ProviderConfig>;
   setUpdate: React.Dispatch<React.SetStateAction<Partial<ProviderConfig>>>;
   disabled: boolean;
+  /** The auth mode (Cicada) is only known from an admin's
+   * (unredacted) record. */
+  isAdmin: boolean;
   /** Only a super admin sets the credential file path. */
   superAdmin: boolean;
   onSave: () => Promise<unknown>;
 }) {
-  const vault = provider.kind === Types.SecretProviderKind.Vault;
-  const { labels } = KIND_MODULES[provider.kind];
+  const barbican = provider.kind === Types.SecretProviderKind.Barbican;
+  const module = KIND_MODULES[provider.kind];
+  const auth = module.auth;
+  const storedMode = authModeOf(provider.credential_id);
+  const mode = update.auth_mode ?? storedMode;
+  // The credential inputs follow the draft auth mode (Cicada).
+  const labels = labelsFor(module, auth ? mode : undefined);
   const credentialId = labels.credentialId;
   const original: ProviderConfig = {
     ...provider,
@@ -280,11 +302,20 @@ function ProviderConfig({
     token_path: provider.token_path ?? "",
     credential: "",
     resend_credential_files: false,
+    auth_mode: storedMode,
   };
-  // An endpoint change needs the credential again: the notice says
-  // so, and the resend switch greys out the other inputs.
+  // An endpoint (or Cicada credential id) change needs the
+  // credential again: the notice says so, and the resend switch
+  // greys out the other inputs.
   const { reentry } = planSecretProviderSave(provider, update);
   const resend = reentry.required && !!update.resend_credential_files;
+  const httpWarning = auth
+    ? httpEndpointWarning(update.endpoint ?? provider.endpoint, mode, "secret")
+    : null;
+  const credentialError =
+    auth && update.credential
+      ? cicadaCredentialError(update.credential, mode)
+      : null;
   return (
     <Config
       title="Config"
@@ -305,20 +336,35 @@ function ProviderConfig({
                 placeholder: labels.endpointPlaceholder,
                 description: labels.endpointDescription,
               },
+              ["http_warning" as any]: () =>
+                httpWarning && (
+                  <Alert color="yellow" title="Unencrypted endpoint">
+                    {httpWarning}
+                  </Alert>
+                ),
               auth_endpoint: {
                 label: "Keystone Auth Endpoint",
                 placeholder: "https://keystone.example.com:5000",
                 description:
                   "The Keystone identity endpoint the application credential authenticates against.",
                 type: "string",
-                hidden: vault,
+                hidden: !barbican,
+              },
+              // Admins only: the record is redacted for anyone else.
+              auth_mode: {
+                label: "Auth",
+                description: auth?.descriptions[mode],
+                options: Object.entries(AUTH_MODE_LABELS).map(
+                  ([value, label]) => ({ value, label }),
+                ),
+                hidden: !auth || !isAdmin,
               },
               credential_id: {
                 label: credentialId?.label,
                 placeholder: credentialId?.placeholder,
                 description: credentialId?.description,
                 type: "string",
-                hidden: !credentialId,
+                hidden: !credentialId || (!!auth && !isAdmin),
               },
             },
           },
@@ -377,6 +423,7 @@ function ProviderConfig({
                     onChange={(e) => set({ credential: e.currentTarget.value })}
                     placeholder={labels.credentialPlaceholder}
                     disabled={disabled || resend}
+                    error={credentialError}
                     w={{ base: "100%", sm: 400 }}
                   />
                 </ConfigItem>

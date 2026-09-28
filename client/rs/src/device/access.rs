@@ -5,7 +5,8 @@
 use std::time::Duration;
 
 use http::StatusCode;
-use mogh_error::anyhow::{self, anyhow};
+use mogh_error::anyhow::{self, Context as _, anyhow};
+use mogh_pki::SpkiPublicKey;
 use tracing::{debug, error, info};
 
 use super::Device;
@@ -226,17 +227,70 @@ impl Device {
     .await?
   }
 
+  /// After Core refused the device's signature (401), with Core's
+  /// public key fetched rather than pinned (`core_public_key`
+  /// unset): fetch it again, and when it changed (Core runs with
+  /// another key pair now), sign for the new one. True when it
+  /// changed: the next attempt authenticates, with no recovery or
+  /// onboarding. Blocking.
+  fn refresh_core_public_key(&self) -> anyhow::Result<bool> {
+    if self.core_public_key.is_some() {
+      return Ok(false);
+    }
+    let client = self.client()?;
+    let fetched = client
+      .public_key()
+      .context("Failed to fetch Cicada Core's public key")?;
+    let fetched = SpkiPublicKey::maybe_pem_to_raw_bytes(&fetched)
+      .context("Cicada Core's /public_key is not an X25519 key")?;
+    if fetched == client.core_public_key() {
+      return Ok(false);
+    }
+    info!(
+      "Cicada Core's public key changed, signing for the new one"
+    );
+    self.adopt_core_public_key(fetched);
+    Ok(true)
+  }
+
   /// Regains access after Core refused the device key: unknown
-  /// (401, `expired` false) or expired (403, `expired` true). A
-  /// configured recovery key is tried first (see [Self::recover]);
-  /// an unknown device it could not recover (none configured, or
-  /// the device was deleted with its recovery keys) onboards. Ok
-  /// when the next attempt should authenticate. Blocking.
+  /// (401, `expired` false) or expired (403, `expired` true). An
+  /// unknown key first checks Core's public key (see
+  /// [Self::refresh_core_public_key]). A configured recovery key is
+  /// tried next (see [Self::recover]); an unknown device it could
+  /// not recover (none configured, or the device was deleted with
+  /// its recovery keys) onboards. Ok when the next attempt should
+  /// authenticate. Blocking.
   pub(crate) fn regain_access(
     &self,
     expired: bool,
   ) -> anyhow::Result<()> {
+    // An unknown signature may be Core's doing, not the device's:
+    // Core runs with another key pair now, and signing for its new
+    // public key is all it takes.
+    if !expired {
+      match self.refresh_core_public_key() {
+        Ok(true) => return Ok(()),
+        Ok(false) => {}
+        Err(e) => {
+          debug!(
+            "Failed to fetch Cicada Core's public key again | {e:#}"
+          )
+        }
+      }
+    }
     if self.recovery_key_configured() {
+      // The single-use recovery key is spent only when the key
+      // still does not authenticate: a concurrent attempt (the http
+      // probe and the websocket supervisor both regain access) may
+      // have adopted Core's new public key meanwhile.
+      if !expired
+        && self.client().is_ok_and(|client| {
+          matches!(client.get_client_state(), CicadaClientState::Ok)
+        })
+      {
+        return Ok(());
+      }
       match self.recover() {
         Ok(()) => return Ok(()),
         Err(e) if expired => {
@@ -342,5 +396,133 @@ mod tests {
       )),
       Err(Denied::Other(_))
     ));
+  }
+
+  /// A Core stand-in: `/public_key` answers the key it currently
+  /// holds (swappable), counting the fetches; every other request is
+  /// refused with 401, like a signature made for another key.
+  struct FakeCore {
+    address: String,
+    key: std::sync::Arc<std::sync::Mutex<String>>,
+    fetches: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+  }
+
+  impl FakeCore {
+    fn start(key: &str) -> FakeCore {
+      use std::io::{Read as _, Write as _};
+      let listener =
+        std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+      let address =
+        format!("http://{}", listener.local_addr().unwrap());
+      let key =
+        std::sync::Arc::new(std::sync::Mutex::new(key.to_string()));
+      let fetches =
+        std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+      let (served, counted) = (key.clone(), fetches.clone());
+      std::thread::spawn(move || {
+        for stream in listener.incoming() {
+          let Ok(mut stream) = stream else { continue };
+          // The request head (these requests carry no body worth
+          // reading: the answer never depends on it).
+          let mut head = Vec::new();
+          let mut byte = [0u8; 1];
+          while !head.ends_with(b"\r\n\r\n")
+            && stream.read(&mut byte).is_ok_and(|n| n == 1)
+          {
+            head.push(byte[0]);
+          }
+          let head = String::from_utf8_lossy(&head);
+          let (status, body) = if head.starts_with("GET /public_key ")
+          {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            ("200 OK", served.lock().unwrap().clone())
+          } else {
+            (
+              "401 Unauthorized",
+              String::from(
+                r#"{"error":"Invalid client credentials","trace":[]}"#,
+              ),
+            )
+          };
+          let _ = write!(
+            stream,
+            "HTTP/1.1 {status}\r\ncontent-length: {}\r\n\
+            connection: close\r\n\r\n{body}",
+            body.len()
+          );
+        }
+      });
+      FakeCore {
+        address,
+        key,
+        fetches,
+      }
+    }
+
+    fn serve(&self, key: &str) {
+      *self.key.lock().unwrap() = key.to_string();
+    }
+
+    fn fetches(&self) -> usize {
+      self.fetches.load(std::sync::atomic::Ordering::SeqCst)
+    }
+  }
+
+  fn raw(public_key: &mogh_pki::SpkiPublicKey) -> [u8; 32] {
+    SpkiPublicKey::maybe_pem_to_raw_bytes(public_key.as_str())
+      .unwrap()
+  }
+
+  /// Core restarted with another key pair: the device's signatures
+  /// are refused (401), and regaining access fetches Core's public
+  /// key again and signs for the new one, with no onboarding (none
+  /// is configured here) or recovery. A key that did not change
+  /// leaves it to them.
+  #[test]
+  fn a_changed_core_public_key_is_adopted() {
+    let (old, new) = (generate(), generate());
+    let core = FakeCore::start(old.public.as_str());
+    let device = Device::new(
+      super::super::DeviceConfig {
+        core_address: core.address.clone(),
+        private_key: generate().private.into_inner(),
+        ..Default::default()
+      },
+      super::super::Shutdown::new(),
+    )
+    .unwrap();
+    assert_eq!(
+      device.client().unwrap().core_public_key(),
+      raw(&old.public)
+    );
+    assert_eq!(core.fetches(), 1);
+
+    core.serve(new.public.as_str());
+    device.regain_access(false).unwrap();
+    assert_eq!(
+      device.client().unwrap().core_public_key(),
+      raw(&new.public)
+    );
+    assert_eq!(core.fetches(), 2);
+
+    // Unchanged: onboarding's turn, which has no key to go on.
+    let err = device.regain_access(false).unwrap_err().to_string();
+    assert!(err.contains("no onboarding key"), "{err}");
+    assert_eq!(core.fetches(), 3);
+    assert_eq!(
+      device.client().unwrap().core_public_key(),
+      raw(&new.public)
+    );
+  }
+
+  /// A pinned `core_public_key` is never fetched again.
+  #[test]
+  fn a_pinned_core_public_key_is_never_fetched() {
+    let core = FakeCore::start(generate().public.as_str());
+    let device =
+      device(&core.address, generate().private.into_inner(), None);
+    let err = device.regain_access(false).unwrap_err().to_string();
+    assert!(err.contains("no onboarding key"), "{err}");
+    assert_eq!(core.fetches(), 0);
   }
 }

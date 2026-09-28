@@ -19,12 +19,12 @@ use serde_json::{Value, json};
 use crate::{
   api::audit::{self, AuditTarget},
   auth::middleware::Client,
+  clients::vault::DEFAULT_FIELD,
   db::query,
   encryption::{
     decrypt_checkpoint, decrypt_secret, strict_secret_value,
   },
   permission::SecretAccess,
-  secret_providers::DEFAULT_VAULT_FIELD,
 };
 
 use super::{
@@ -111,7 +111,7 @@ pub(super) async fn read_secret(
       version,
       created_time,
     } => Ok(respond(json!({
-      "data": { DEFAULT_VAULT_FIELD: value },
+      "data": { DEFAULT_FIELD: value },
       "metadata": version_metadata(
         version,
         created_time,

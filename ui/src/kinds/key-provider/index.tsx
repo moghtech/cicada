@@ -2,6 +2,7 @@ import { UseFormReturnType } from "@mantine/form";
 import { Types } from "cicada_client";
 import { ReactNode } from "react";
 import { Barbican } from "./barbican";
+import { Cicada } from "./cicada";
 import { OvhKms } from "./ovh";
 import { Vault } from "./vault";
 
@@ -9,12 +10,14 @@ export type { CredentialSource } from "@/lib/kind-modules";
 import type { CredentialSource } from "@/lib/kind-modules";
 import {
   mergeKindValidators,
+  type AuthMode,
+  type KindAuthModes,
   type ProviderKindLabels,
 } from "@/lib/kind-modules";
 
-/** All create form values are strings, except the selected kind
- * and credential source. The provider is the connection: the
- * keys' locations on the KMS live on the encryption keys. */
+/** All create form values are strings, except the selected kind,
+ * auth mode and credential source. The provider is the connection:
+ * the keys' locations on the KMS live on the encryption keys. */
 export type CreateKeyProviderValues = {
   name: string;
   kind: Types.KeyProviderKind;
@@ -22,6 +25,9 @@ export type CreateKeyProviderValues = {
   auth_endpoint: string;
   kms_id: string;
   credential_id: string;
+  /** Kinds with auth modes (Cicada): how the provider authenticates,
+   * which decides whether `credential_id` is sent. */
+  auth_mode: AuthMode;
   credential_source: CredentialSource;
   credential: string;
   certificate: string;
@@ -58,16 +64,21 @@ export interface KeyProviderKindModule {
     form: UseFormReturnType<CreateKeyProviderValues>;
   }) => ReactNode;
   /** Credential inputs for the selected credential source,
-   * rendered below the Credential Storage selector. */
+   * rendered below the Credential Storage selector. Kinds with
+   * auth modes label them by the selected mode. */
   CredentialFields: (props: {
     form: UseFormReturnType<CreateKeyProviderValues>;
     credentialSource: CredentialSource;
+    authMode: AuthMode;
   }) => ReactNode;
   /** Form fields holding secret material, stripped from the
    * localStorage draft by the create form. */
   secretFields: string[];
   /** Labels for the provider page's config inputs. */
   labels: ProviderKindLabels;
+  /** The kind's auth modes (Cicada): an Auth select follows the
+   * kind fields, and the credential labels follow the mode. */
+  auth?: KindAuthModes;
 }
 
 export const KIND_MODULES: Record<
@@ -77,6 +88,7 @@ export const KIND_MODULES: Record<
   [Types.KeyProviderKind.OvhKms]: OvhKms,
   [Types.KeyProviderKind.Barbican]: Barbican,
   [Types.KeyProviderKind.Vault]: Vault,
+  [Types.KeyProviderKind.Cicada]: Cicada,
 };
 
 /** One line explanation of the kind, shown on the provider's page. */
@@ -95,6 +107,8 @@ export function kindLabel(kind: Types.KeyProviderKind): string {
       return "Barbican";
     case Types.KeyProviderKind.Vault:
       return "Vault / OpenBao";
+    case Types.KeyProviderKind.Cicada:
+      return "Cicada";
   }
 }
 

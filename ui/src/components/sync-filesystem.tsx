@@ -3,7 +3,7 @@ import { ICONS } from "@/lib/icons";
 import { Button } from "@mantine/core";
 import { notifications } from "@mantine/notifications";
 
-/** Sync a sourced filesystem from its repository now, instead of
+/** Sync a sourced filesystem from its source now, instead of
  * waiting for the provider's next poll. Admin only. */
 export default function SyncFilesystem({ filesystem }: { filesystem: string }) {
   const isAdmin = useUser().data?.admin ?? false;
@@ -18,7 +18,7 @@ export default function SyncFilesystem({ filesystem }: { filesystem: string }) {
         ["GetNode"],
       );
       notifications.show({
-        message: `Synced filesystem '${filesystem.name}' from its repository.`,
+        message: `Synced filesystem '${filesystem.name}' from its source.`,
         color: "green",
       });
     },

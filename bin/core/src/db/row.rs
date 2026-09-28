@@ -414,6 +414,7 @@ pub fn encryption_key_record(
     verification_nonce: r.try_get("verification_nonce")?,
     default: r.try_get("is_default")?,
     app: r.try_get("is_app")?,
+    kms: r.try_get("is_kms")?,
     archived: get_opt_ts(r, "archived")?,
     created_at: get_ts(r, "created_at")?,
     updated_at: get_ts(r, "updated_at")?,
@@ -422,7 +423,8 @@ pub fn encryption_key_record(
 
 /// Maps a filesystems row selected with
 /// `query::filesystem::record_cols` (`*` plus the derived
-/// `provider_endpoint` / `unrotated_nodes` columns). A row missing
+/// `provider_endpoint` / `provider_kind` / `unrotated_nodes`
+/// columns). A row missing
 /// them fails, so every select and RETURNING of the table has to
 /// carry them: records then never differ by which query produced
 /// them (the wire shape is the same for a write's read-back and
@@ -432,10 +434,17 @@ pub fn filesystem_record(
 ) -> mogh_error::Result<FilesystemRecord> {
   let provider_endpoint =
     r.try_get::<Option<String>, _>("provider_endpoint")?;
+  let provider_kind =
+    r.try_get::<Option<String>, _>("provider_kind")?;
   let repo: Option<String> = r.try_get("repo")?;
   let link = match (&provider_endpoint, &repo) {
+    (Some(endpoint), Some(repo))
+      if provider_kind.as_deref() == Some("Cicada") =>
+    {
+      crate::filesystem_providers::cicada::link(endpoint, repo)
+    }
     (Some(endpoint), Some(repo)) => {
-      Some(crate::filesystem_providers::repo_url(endpoint, repo))
+      Some(crate::filesystem_providers::git::repo_url(endpoint, repo))
     }
     _ => None,
   };
@@ -466,6 +475,7 @@ pub fn filesystem_record(
     link,
     git_ref: r.try_get("git_ref")?,
     subpath: r.try_get("subpath")?,
+    source_environments: r.try_get("source_environments")?,
     synced_commit: r.try_get("synced_commit")?,
     last_sync: get_opt_ts(r, "last_sync")?,
     last_error: r.try_get("last_error")?,
@@ -663,6 +673,7 @@ pub fn filesystem_provider_record(
       .parse()
       .context("Invalid FilesystemProviderKind in database")?,
     endpoint: r.try_get("endpoint")?,
+    credential_id: r.try_get("credential_id")?,
     poll_interval_secs: r.try_get::<i64, _>("poll_interval_secs")?
       as u64,
     // The credential envelope itself is never mapped onto the

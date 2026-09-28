@@ -4,10 +4,14 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
+	"github.com/hashicorp/terraform-plugin-framework/attr"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/listdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
@@ -22,6 +26,22 @@ var (
 	_ resource.ResourceWithConfigure   = &filesystemResource{}
 	_ resource.ResourceWithImportState = &filesystemResource{}
 )
+
+// maxSourceEnvironments is the longest `source_environments` Core
+// accepts.
+const maxSourceEnvironments = 32
+
+// nonEmptyList runs a list validator on a non-empty list only: an
+// empty `source_environments` is the raw default, which Core accepts
+// anywhere (it is no source field).
+type nonEmptyList struct{ validator.List }
+
+func (v nonEmptyList) ValidateList(ctx context.Context, req validator.ListRequest, res *validator.ListResponse) {
+	if !req.ConfigValue.IsNull() && !req.ConfigValue.IsUnknown() && len(req.ConfigValue.Elements()) == 0 {
+		return
+	}
+	v.List.ValidateList(ctx, req, res)
+}
 
 func newFilesystemResource() resource.Resource { return &filesystemResource{} }
 
@@ -42,11 +62,12 @@ type filesystemModel struct {
 	Link               types.String `tfsdk:"link"`
 	GitRef             types.String `tfsdk:"git_ref"`
 	Subpath            types.String `tfsdk:"subpath"`
+	SourceEnvironments types.List   `tfsdk:"source_environments"`
 	CreatedAt          types.String `tfsdk:"created_at"`
 	UpdatedAt          types.String `tfsdk:"updated_at"`
 }
 
-func (m *filesystemModel) fromApi(fs *client.Filesystem) {
+func (m *filesystemModel) fromApi(ctx context.Context, fs *client.Filesystem, diags *diag.Diagnostics) {
 	m.Id = types.StringValue(fs.Id)
 	m.Name = types.StringValue(fs.Name)
 	m.Checkpointing = types.StringValue(fs.Checkpointing)
@@ -58,6 +79,7 @@ func (m *filesystemModel) fromApi(fs *client.Filesystem) {
 	m.Link = stringPtrValue(fs.Link)
 	m.GitRef = stringPtrValue(fs.GitRef)
 	m.Subpath = types.StringValue(fs.Subpath)
+	m.SourceEnvironments = stringListValue(ctx, fs.SourceEnvironments, diags)
 	m.CreatedAt = types.StringValue(fs.CreatedAt)
 	m.UpdatedAt = types.StringValue(fs.UpdatedAt)
 }
@@ -70,7 +92,8 @@ func (r *filesystemResource) Schema(_ context.Context, _ resource.SchemaRequest,
 	res.Schema = schema.Schema{
 		MarkdownDescription: "A Cicada filesystem. Files and folders (`cicada_node`) live inside a filesystem, " +
 			"and policies grant groups access to it. Set `filesystem_provider` + `repo` to populate the filesystem " +
-			"from a git repository instead of managing nodes by hand.\n\n~> Destroying a filesystem archives it " +
+			"from a git repository, or from a filesystem on another Cicada Core, instead of managing nodes " +
+			"by hand.\n\n~> Destroying a filesystem archives it " +
 			"(restorable in the Cicada UI); purging it from the Archive page (or deleting it again through " +
 			"the API) permanently deletes it and every node on it.",
 		Attributes: map[string]schema.Attribute{
@@ -93,7 +116,9 @@ func (r *filesystemResource) Schema(_ context.Context, _ resource.SchemaRequest,
 			},
 			"interpolation": schema.StringAttribute{
 				MarkdownDescription: "Default secret interpolation mode for files on the filesystem: " +
-					"`Brackets` (`[[SECRET]]`), `CurlyBrackets` (`{{SECRET}}`), `EnvVar` (`${SECRET}`) or `Disabled`.",
+					"`Brackets` (`[[SECRET]]`), `CurlyBrackets` (`{{SECRET}}`), `EnvVar` (`${SECRET}`) or `Disabled`. " +
+					"Omitted on a filesystem created with a `Cicada` source, it defaults to the remote " +
+					"filesystem's mode.",
 				Optional:      true,
 				Computed:      true,
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
@@ -116,20 +141,23 @@ func (r *filesystemResource) Schema(_ context.Context, _ resource.SchemaRequest,
 				PlanModifiers: []planmodifier.Int64{useStateUnlessChanged{deps: []string{"encryption_key"}}},
 			},
 			"filesystem_provider": schema.StringAttribute{
-				MarkdownDescription: "The filesystem provider (git host) this filesystem sources its content " +
-					"from; requires `repo`. While set, git is the source of truth: the files change " +
-					"through commits, not the API, and node-tree writes are rejected (filesystem-level " +
-					"settings stay editable). Setting or changing the source verifies the repository and " +
-					"ref against the remote and syncs immediately, so the repository must be reachable " +
-					"from Cicada Core at apply time. Removing it releases the filesystem back to an " +
-					"ordinary hand-managed one with its current content.",
+				MarkdownDescription: "The filesystem provider (a git host, or another Cicada Core) this " +
+					"filesystem sources its content from; requires `repo`. While set, the source is the " +
+					"source of truth: the files change through commits (or on the remote Core), not the " +
+					"API, and node-tree writes are rejected (filesystem-level settings stay editable; on a " +
+					"`Cicada` source the remote also sets the files' interpolation modes). Setting or " +
+					"changing the source verifies it against the remote and syncs immediately, so the " +
+					"remote must be reachable from Cicada Core at apply time. Removing it releases the " +
+					"filesystem back to an ordinary hand-managed one with its current content.",
 				Optional:   true,
 				Validators: []validator.String{stringvalidator.AlsoRequires(path.MatchRoot("repo"))},
 			},
 			"repo": schema.StringAttribute{
-				MarkdownDescription: "The source repository path on the provider, appended to its endpoint " +
-					"to form the clone URL, without leading / trailing slashes. Eg. `org/configs` " +
-					"on `https://github.com`. Requires `filesystem_provider`.",
+				MarkdownDescription: "The source on the provider, without leading / trailing slashes. `Git` " +
+					"providers: the repository path, appended to the endpoint to form the clone URL, eg. " +
+					"`org/configs` on `https://github.com`. `Cicada` providers: the remote filesystem, by " +
+					"id (`fs_...`, recommended: a name can be taken over after a rename) or name. Requires " +
+					"`filesystem_provider`.",
 				Optional: true,
 				Validators: []validator.String{
 					stringvalidator.LengthAtLeast(1),
@@ -139,13 +167,14 @@ func (r *filesystemResource) Schema(_ context.Context, _ resource.SchemaRequest,
 			},
 			"link": schema.StringAttribute{
 				MarkdownDescription: "The full URL of the source repository (the provider's endpoint joined " +
-					"with `repo`), eg. `https://github.com/org/configs`. Read-only; null for local filesystems.",
+					"with `repo`), eg. `https://github.com/org/configs`, or for a `Cicada` source the remote " +
+					"filesystem's page on the remote Core. Read-only; null for local filesystems.",
 				Computed:      true,
 				PlanModifiers: []planmodifier.String{useStateUnlessChanged{deps: []string{"filesystem_provider", "repo"}}},
 			},
 			"git_ref": schema.StringAttribute{
-				MarkdownDescription: "The branch / tag synced from. Defaults to the remote HEAD " +
-					"(null it rather than setting an empty string).",
+				MarkdownDescription: "`Git` providers only: the branch / tag synced from. Defaults to the " +
+					"remote HEAD (null it rather than setting an empty string).",
 				Optional: true,
 				Validators: []validator.String{
 					noSurroundingSpace,
@@ -153,15 +182,38 @@ func (r *filesystemResource) Schema(_ context.Context, _ resource.SchemaRequest,
 				},
 			},
 			"subpath": schema.StringAttribute{
-				MarkdownDescription: "The repo subfolder this filesystem materializes, or a single file " +
-					"(materialized as the only file at the filesystem root), without leading / trailing " +
-					"slashes. Defaults to the repo root.",
+				MarkdownDescription: "The source subfolder (of the repository, or the remote filesystem) " +
+					"this filesystem materializes, or a single file (materialized as the only file at the " +
+					"filesystem root), without leading / trailing slashes. Defaults to the source root.",
 				Optional: true,
 				Computed: true,
 				Default:  stringdefault.StaticString(""),
 				Validators: []validator.String{
 					noSurroundingSlashOrSpace,
 					stringvalidator.AlsoRequires(path.MatchRoot("filesystem_provider")),
+				},
+			},
+			"source_environments": schema.ListAttribute{
+				MarkdownDescription: "`Cicada` providers only: the remote environments (ids `env_...`, " +
+					"recommended, or paths `app/prod`, without leading / trailing slashes; in order, later " +
+					"wins; at most 32, no duplicates) the remote Core renders the files with. Empty (the " +
+					"default): raw files, synced as stored templates and interpolated locally like any file. " +
+					"The remote user needs secret read on each listed environment (verified when set).\n\n" +
+					"~> Rendered files hold the resolved remote secrets: every secret of the listed " +
+					"environments, their ancestors and their mappings is readable by anyone who can read " +
+					"this filesystem, and anyone who can write the remote filesystem chooses which. Their " +
+					"interpolation mode is `Disabled`, so they never interpolate again locally.",
+				ElementType: types.StringType,
+				Optional:    true,
+				Computed:    true,
+				Default:     listdefault.StaticValue(types.ListValueMust(types.StringType, []attr.Value{})),
+				Validators: []validator.List{
+					listvalidator.SizeAtMost(maxSourceEnvironments),
+					listvalidator.UniqueValues(),
+					listvalidator.ValueStringsAre(stringvalidator.LengthAtLeast(1), noSurroundingSlashOrSpace),
+					// An empty list is the raw default, not a source field.
+					nonEmptyList{listvalidator.AlsoRequires(path.MatchRoot("filesystem_provider"))},
+					nonEmptyList{listvalidator.ConflictsWith(path.MatchRoot("git_ref"))},
 				},
 			},
 			"created_at": createdAtAttr(),
@@ -188,13 +240,20 @@ func (r *filesystemResource) Create(ctx context.Context, req resource.CreateRequ
 		body["repo"] = plan.Repo.ValueString()
 		body["git_ref"] = optString(plan.GitRef)
 		body["subpath"] = plan.Subpath.ValueString()
+		// Only a rendered Cicada source lists environments.
+		if environments := stringListToSlice(ctx, plan.SourceEnvironments, &res.Diagnostics); len(environments) > 0 {
+			body["source_environments"] = environments
+		}
+	}
+	if res.Diagnostics.HasError() {
+		return
 	}
 	var fs client.Filesystem
 	if err := r.client.Write(ctx, "CreateFilesystem", body, &fs); err != nil {
 		res.Diagnostics.AddError("Failed to create filesystem", err.Error())
 		return
 	}
-	plan.fromApi(&fs)
+	plan.fromApi(ctx, &fs, &res.Diagnostics)
 	res.Diagnostics.Append(res.State.Set(ctx, &plan)...)
 }
 
@@ -209,7 +268,7 @@ func (r *filesystemResource) Read(ctx context.Context, req resource.ReadRequest,
 	if !ok {
 		return
 	}
-	state.fromApi(fs)
+	state.fromApi(ctx, fs, &res.Diagnostics)
 	res.Diagnostics.Append(res.State.Set(ctx, &state)...)
 }
 
@@ -242,13 +301,20 @@ func (r *filesystemResource) Update(ctx context.Context, req resource.UpdateRequ
 	if plan.FilesystemProvider.IsNull() && !state.FilesystemProvider.IsNull() {
 		body["clear_source"] = true
 	} else if !plan.FilesystemProvider.IsNull() {
-		if !plan.FilesystemProvider.Equal(state.FilesystemProvider) {
+		// A new provider also carries a configured git_ref /
+		// source_environments along: Core silently drops a kept one
+		// the new provider's kind does not take (a git_ref moving to a
+		// Cicada provider, environments moving to a git one), which
+		// would fail the apply as inconsistent, while a sent one is
+		// refused with the reason.
+		moved := !plan.FilesystemProvider.Equal(state.FilesystemProvider)
+		if moved {
 			body["provider"] = plan.FilesystemProvider.ValueString()
 		}
 		if !plan.Repo.Equal(state.Repo) {
 			body["repo"] = plan.Repo.ValueString()
 		}
-		if !plan.GitRef.Equal(state.GitRef) {
+		if !plan.GitRef.Equal(state.GitRef) || (moved && !plan.GitRef.IsNull()) {
 			// A removed git_ref resets to the remote HEAD, which the
 			// API spells as an empty string.
 			body["git_ref"] = plan.GitRef.ValueString()
@@ -256,6 +322,19 @@ func (r *filesystemResource) Update(ctx context.Context, req resource.UpdateRequ
 		if !plan.Subpath.Equal(state.Subpath) {
 			body["subpath"] = plan.Subpath.ValueString()
 		}
+		if !plan.SourceEnvironments.Equal(state.SourceEnvironments) ||
+			(moved && len(plan.SourceEnvironments.Elements()) > 0) {
+			// A removed list resets to raw contents, which the API
+			// spells as an empty list (absent keeps the current one).
+			environments := stringListToSlice(ctx, plan.SourceEnvironments, &res.Diagnostics)
+			if environments == nil {
+				environments = []string{}
+			}
+			body["source_environments"] = environments
+		}
+	}
+	if res.Diagnostics.HasError() {
+		return
 	}
 	var fs client.Filesystem
 	if err := r.client.Write(ctx, "UpdateFilesystem", body, &fs); err != nil {
@@ -268,7 +347,7 @@ func (r *filesystemResource) Update(ctx context.Context, req resource.UpdateRequ
 				"Fix the cause and save the filesystem's encryption key again (eg. re-apply) to rotate the remainder.",
 				fs.UnrotatedNodes, fs.Id))
 	}
-	plan.fromApi(&fs)
+	plan.fromApi(ctx, &fs, &res.Diagnostics)
 	res.Diagnostics.Append(res.State.Set(ctx, &plan)...)
 }
 

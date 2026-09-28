@@ -39,6 +39,9 @@ pub struct EncryptionKeyEntity {
   pub provider: Option<KeyProviderId>,
   /// For External keys on an OvhKms provider:
   /// The remote service key id (UUID) used to wrap the master key.
+  /// For External keys on a Cicada provider:
+  /// The remote encryption key (id or name) whose WrapKey wrapped
+  /// the master key.
   pub key_id: Option<String>,
   /// For Memory and External keys:
   /// Whether the key is currently loaded in Core memory.
@@ -60,6 +63,16 @@ pub struct EncryptionKeyEntity {
   /// the most recently created key which does.
   #[serde(default)]
   pub app: bool,
+  /// Whether this key serves the [WrapKey](crate::api::read::WrapKey)
+  /// / [UnwrapKey](crate::api::read::UnwrapKey) api: other Cicada
+  /// Cores (Cicada key providers) wrap their master keys under it,
+  /// this Core acting as their KMS. Any enabled user may call the
+  /// api naming a flagged key (each call is audited); only a super
+  /// admin sets or unsets the flag. Any number of keys may hold
+  /// it, and it survives the archive (wrap / unwrap refuse an
+  /// archived key, and resume on restore).
+  #[serde(default)]
+  pub kms: bool,
   /// On the app key: the number of app secrets still resting under
   /// another key (an unfinished / failed move onto it). Nonzero
   /// marks an unhealthy app key; setting the app flag on it again
@@ -127,10 +140,11 @@ pub struct EncryptionKeyRecord {
   /// For Database keys (unsafe),
   /// store the base64url encoded key.
   /// For External keys, the key's location on the provider's KMS
-  /// (never key material, except the OvhKms wrapped blob, which
-  /// is only usable through the KMS): the KMS-wrapped (JWE) master
-  /// key on an OvhKms provider, the secret ref on Barbican, the KV
-  /// v2 location (`mount/sub/path`) on Vault.
+  /// (never key material, except the OvhKms / Cicada wrapped
+  /// blobs, which are only usable through their KMS): the
+  /// KMS-wrapped (JWE) master key on an OvhKms provider, the
+  /// secret ref on Barbican, the KV v2 location (`mount/sub/path`)
+  /// on Vault, the wrapped blob on a Cicada provider.
   pub key: Option<String>,
   /// For External keys:
   /// The key provider holding the connection and credential the
@@ -139,6 +153,9 @@ pub struct EncryptionKeyRecord {
   pub provider: Option<KeyProviderId>,
   /// For External keys on an OvhKms provider:
   /// The remote service key id (UUID) used to wrap the master key.
+  /// For External keys on a Cicada provider:
+  /// The remote encryption key (id or name) whose WrapKey wrapped
+  /// the master key.
   pub key_id: Option<String>,
   /// 32 random bytes base64url encoded
   pub verification: String,
@@ -164,6 +181,11 @@ pub struct EncryptionKeyRecord {
   /// the most recently created key which does.
   #[serde(default)]
   pub app: bool,
+  /// Whether this key serves the WrapKey / UnwrapKey api (see the
+  /// entity's `kms` doc). Super admin only to change; survives the
+  /// archive.
+  #[serde(default)]
+  pub kms: bool,
   /// When the encryption key was archived (moved to the archive
   /// by a delete), as ISO8601 timestamp. Null for active keys.
   /// Archived keys are hidden from listings and not loaded

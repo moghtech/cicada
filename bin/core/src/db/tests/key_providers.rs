@@ -365,6 +365,7 @@ pub(super) async fn key_providers_suite() {
   let remote = ek::create_encryption_key(remote_query).await.unwrap();
   let moved = ek::update_encryption_key(
     cicada_client::api::write::UpdateEncryptionKey {
+      kms: None,
       cipher: None,
       id: remote.id.clone(),
       name: None,

@@ -2,7 +2,7 @@
 
 Applications built in Rust can read their configuration out of Cicada **directly**, with no Periphery agent or mount on the host: the [`cicada_loader`](https://crates.io/crates/cicada_loader) crate loads files with their secrets interpolated, and secret environments themselves, over the Cicada API. Applications built on the [`mogh_config`](https://crates.io/crates/mogh_config) configuration library (such as [Komodo](https://komo.do/)) get the same with no code, by listing `cicada://` paths where they accept configuration files (see the [Komodo example](../intro.md#loading-komodo-configuration-from-cicada)). Cicada's own Core and Periphery build `mogh_config` without its `cicada` feature, so they do not take `cicada://` configuration paths.
 
-The process authenticates as a Cicada **device**, with an X25519 key pair it generates on first use and an onboarding key it presents until Core knows it. From there it is a device like any other: granted access by [policy](../access-control.md) through its groups, listed on the device page, cut off by disabling it, recorded in the [audit log](../audit-logs.md), and, with the background running, [rotating its key](./connect-devices.mdx#key-rotation) and receiving change notifications. It signs its requests the way Periphery does, so it has to match Core's release like Periphery (see [Upgrading Core and devices](./connect-devices.mdx#upgrading-core-and-devices)): an application loading through `mogh_config` gets the loader from it, and needs a `mogh_config` built on a `cicada_loader` that matches Core.
+The process authenticates as a Cicada **device**, with an X25519 key pair it generates on first use and an onboarding key it presents until Core knows it. From there it is a device like any other: granted access by [policy](../access-control.md) through its groups, listed on the device page, cut off by disabling it, recorded in the [audit log](../audit-logs.md), and, with the background running, [rotating its key](./connect-devices.mdx#key-rotation) and receiving change notifications. It signs its requests the way Periphery does, and upgrades independently of Core the same way (see [Upgrading Core and devices](./connect-devices.mdx#upgrading-core-and-devices)). An application loading through `mogh_config` gets the loader from it.
 
 ## Paths
 
@@ -60,7 +60,7 @@ Everything is configured through environment variables. A variable set but empty
 | `CICADA_SYNC_DEBOUNCE_MS` | `500` | How long a burst of change notifications settles before re-fetching. |
 | `CICADA_SYNC_INTERVAL` | off | Re-fetch every loaded entry on this interval (`5m`) as a backstop; each pass re-reads every file (an audited content read each), and environment stacks only when their fingerprint moved. |
 | `CICADA_WS_SILENCE_TIMEOUT_SECS` / `CICADA_WS_RECONNECT_MAX_BACKOFF_SECS` | `50` / `300` | Websocket liveness and reconnection, as for Periphery. |
-| `CICADA_CORE_PUBLIC_KEY` | fetched | Core's public key, to skip fetching it from `/public_key`. |
+| `CICADA_CORE_PUBLIC_KEY` | fetched | Core's public key, to skip fetching it from `/public_key`. A fetched key is fetched again whenever Core refuses a signature; a pinned one must be updated when Core's key pair changes. |
 | `CICADA_CORE_TLS_INSECURE_SKIP_VERIFY` | `false` | Skip TLS certificate validation of Core. Testing only: Core is then not authenticated at all. |
 | `CICADA_CORE_CONNECT_TIMEOUT_SECS` / `CICADA_CORE_REQUEST_TIMEOUT_SECS` | `5` / `10` | Request timeouts. |
 

@@ -170,10 +170,20 @@ export default function FilePage({
   const useInterpolatedNode =
     interpolated && !interpolatedErrorMessage && !!interpolatedNode;
 
-  // A filesystem sourced from a filesystem provider changes
-  // through the repository: the file's contents, name and
-  // permission are read only here.
+  // A filesystem sourced from a filesystem provider changes at the
+  // source: the file's contents, name and permission are read only
+  // here.
   const managed = !!filesystem?.provider;
+  // Another Cicada Core also sets the files' interpolation modes
+  // (the remote file's own, or Disabled for rendered files): the
+  // server refuses a change here.
+  const providerKind = useRead(
+    "GetFilesystemProvider",
+    { id: filesystem?.provider ?? "" },
+    { enabled: managed },
+  ).data?.kind;
+  const remoteModes = providerKind === Types.FilesystemProviderKind.Cicada;
+  const rendered = remoteModes && !!filesystem?.source_environments?.length;
 
   // The in-use encryption key is filesystem-wide; a node still on
   // another key marks an unfinished filesystem key rotation.
@@ -392,8 +402,9 @@ export default function FilePage({
           disabled={false}
           groups={{
             "": [
-              // The permission comes from the repository (the
-              // executable bit) on a managed filesystem.
+              // The permission comes from the source (the git
+              // executable bit, or the remote Cicada file's) on a
+              // managed filesystem.
               ...(managed
                 ? []
                 : [
@@ -427,14 +438,14 @@ export default function FilePage({
                 label: "Checkpointing",
                 labelHidden: true,
                 fields: {
-                  // A managed filesystem's files change through the
-                  // repository, and the sync writes no checkpoints:
-                  // git is the history. The mode is not editable.
+                  // A managed filesystem's files change at the source,
+                  // and the sync writes no checkpoints: the source is
+                  // the history. The mode is not editable.
                   checkpointing: managed
                     ? () => (
                         <ConfigItem
                           label="Checkpointing"
-                          description="Files sourced from a git repository are not checkpointed: the repository is the history. The checkpointing mode applies again if the filesystem returns to Local."
+                          description="Files sourced from a filesystem provider are not checkpointed: the source is the history. The checkpointing mode applies again if the filesystem returns to Local."
                         >
                           <Text c="dimmed">Disabled while sourced</Text>
                         </ConfigItem>
@@ -461,12 +472,19 @@ export default function FilePage({
                   interpolation: (interpolation, set) => (
                     <ConfigItem
                       label="Interpolation"
-                      description="The secret interpolation syntax for this file. Inherit uses the filesystem default."
+                      description={
+                        rendered
+                          ? "Rendered by the remote Cicada Core: interpolation stays Disabled."
+                          : remoteModes
+                            ? "Set by the remote Cicada Core the filesystem is sourced from: the remote file's own mode. Inherit uses the filesystem default."
+                            : "The secret interpolation syntax for this file. Inherit uses the filesystem default."
+                      }
                     >
                       <InterpolationModeSelector
                         value={interpolation}
                         onChange={(interpolation) => set({ interpolation })}
                         inherit={filesystem?.interpolation}
+                        disabled={remoteModes}
                         w={{ base: "100%", sm: "400" }}
                       />
                     </ConfigItem>

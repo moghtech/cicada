@@ -82,9 +82,7 @@ describe("CreateSigningKey", () => {
     );
     expect(screen.getByText(/It cannot be retrieved again/)).toBeVisible();
     const snippet = screen.getByTestId("signing-key-snippet");
-    expect(snippet).toHaveTextContent(
-      'export CICADA_ADDRESS="http://cicada.test"',
-    );
+    expect(snippet).toHaveTextContent('CICADA_ADDRESS="http://cicada.test"');
     expect(snippet).toHaveTextContent(`CICADA_SIGNING_KEY="${PRIVATE}"`);
     expect(snippet).toHaveTextContent(
       `CICADA_CORE_PUBLIC_KEY="${CORE_PUBLIC}"`,

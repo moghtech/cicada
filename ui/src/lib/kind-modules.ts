@@ -37,6 +37,61 @@ export interface ProviderKindLabels {
   tokenPathPlaceholder: string;
 }
 
+/** How a provider authenticates, for kinds with more than one way
+ * (Cicada providers: as a user of the remote Core). Stored as the
+ * provider's `credential_id`: set = an api key (the credential is
+ * its secret), null = a signing key (the credential is its private
+ * key). */
+export type AuthMode = "ApiKey" | "SigningKey";
+
+export const AUTH_MODE_LABELS: Record<AuthMode, string> = {
+  ApiKey: "API Key",
+  SigningKey: "Signing Key",
+};
+
+/** The stored auth mode of a provider. Only meaningful on admin
+ * (unredacted) records: `credential_id` is null for anyone else. */
+export function authModeOf(credentialId?: string | null): AuthMode {
+  return credentialId?.trim() ? "ApiKey" : "SigningKey";
+}
+
+/** The credential input labels which follow the auth mode. */
+export type CredentialLabels = Pick<
+  ProviderKindLabels,
+  | "credentialId"
+  | "credential"
+  | "credentialPlaceholder"
+  | "tokenPath"
+  | "tokenPathPlaceholder"
+>;
+
+/** A kind's auth modes: what the credential inputs are in each, and
+ * the check of an inline credential against the mode. */
+export interface KindAuthModes {
+  /** One line per mode, shown under the Auth select. */
+  descriptions: Record<AuthMode, string>;
+  /** The credential input labels per mode (a mode without a
+   * credential id leaves `credentialId` out: the input hides). */
+  labels: Record<AuthMode, CredentialLabels>;
+  /** The validation error of an inline credential in `mode`, `null`
+   * when it can be sent. */
+  credentialError: (value: string, mode: AuthMode) => string | null;
+}
+
+/** A kind module's labels, with the auth mode's credential labels
+ * when the kind has auth modes. */
+export function labelsFor(
+  module: { labels: ProviderKindLabels; auth?: KindAuthModes },
+  mode: AuthMode | undefined,
+): ProviderKindLabels {
+  if (!module.auth || !mode) return module.labels;
+  return {
+    ...module.labels,
+    credentialId: undefined,
+    ...module.auth.labels[mode],
+  };
+}
+
 type Validator<Values> = (value: string, values: Values) => string | null;
 
 /** Merge per-kind module validators, gated on their kind being

@@ -80,14 +80,21 @@ func (r *keyProviderResource) Schema(_ context.Context, _ resource.SchemaRequest
 	res.Schema = schema.Schema{
 		MarkdownDescription: "A Cicada key provider: the connection to an external KMS / secret manager — the " +
 			"endpoint and one credential — that `External` kind `cicada_encryption_key`s are reached through; " +
-			"the provider's kind (`OvhKms` / `Barbican` / `Vault`) decides where those keys live. One " +
+			"the provider's kind (`OvhKms` / `Barbican` / `Vault` / `Cicada`) decides where those keys live. One " +
 			"credential serves any number of keys on the same KMS.\n\n" +
 			"- `OvhKms` providers connect to an OVHcloud KMS domain (`endpoint` + `kms_id`), authenticated " +
 			"with a bearer token or an mTLS access certificate.\n" +
 			"- `Barbican` providers connect to an OpenStack Key Manager, authenticated against Keystone " +
 			"(`auth_endpoint`) with an application credential (`credential_id` + secret).\n" +
 			"- `Vault` providers connect to a HashiCorp Vault or OpenBao, authenticated with a token, or via " +
-			"AppRole login when `credential_id` (the role id) is set.\n\n" +
+			"AppRole login when `credential_id` (the role id) is set.\n" +
+			"- `Cicada` providers connect to another Cicada Core acting as the KMS through its WrapKey / " +
+			"UnwrapKey api: `External` keys are wrapped under a remote encryption key (the key's `key_id`) " +
+			"holding the `kms` flag there. They authenticate as a user of the remote, like a `Cicada` " +
+			"secret provider: with `credential_id` set, the remote api key (`K_..._K`) and the credential " +
+			"its secret (`S_..._S`); without, the credential is the private key of a signing key of the " +
+			"remote user (both created on the remote user's profile page, and checked against the mode at " +
+			"plan time). `kms_id`, `auth_endpoint` and the certificate fields never apply.\n\n" +
 			"The credential is supplied exactly one of two ways: `credential` (plus `certificate` / " +
 			"`certificate_key` for `OvhKms` mTLS), stored on the Cicada database envelope encrypted under " +
 			"an `encryption_key` bootstrap key of any kind (an `External` one chains this provider behind " +
@@ -104,13 +111,20 @@ func (r *keyProviderResource) Schema(_ context.Context, _ resource.SchemaRequest
 			"an admin key, while the credential file paths count only from a **super-admin** key, even " +
 			"unchanged. With a plain-admin key, repoint a file-based provider by switching it to an inline " +
 			"`credential` in the same apply.\n\n" +
+			"~> Changing a `Cicada` provider's `credential_id` (another remote api key, or the auth mode) " +
+			"needs the credential again in the same request too, since the stored one belongs to the old " +
+			"key (400 otherwise): the provider sends the configured credential along, and a `token_path` " +
+			"counts only from a **super-admin** key. Rotate a key by creating a new one on the remote, " +
+			"setting `credential_id` and the credential to it in one apply, then deleting the old one.\n\n" +
 			"~> A provider the app key (or a key holding a login provider's client secret) loads through, " +
 			"directly or down its chain, decides whether logins with TOTP and stored login providers work, " +
 			"so any update to it except a rename needs a **super-admin** key (403 otherwise). The provider " +
 			"sends `endpoint`, `auth_endpoint`, `credential_id` and the inline credential only when they " +
 			"change (and the credential with a new endpoint, above), so a rename works with an admin key.\n\n" +
-			"Creating a `Vault` / `Barbican` provider verifies the credential against the KMS, so it must be " +
-			"reachable from Cicada Core at apply time (`OvhKms` is exercised when its first key is created). " +
+			"Creating a `Vault` / `Barbican` / `Cicada` provider verifies the credential against the KMS, so " +
+			"it must be reachable from Cicada Core at apply time (`OvhKms` is exercised when its first key is " +
+			"created). A `Cicada` provider is verified again on every update carrying the credential or " +
+			"changing its endpoint or `credential_id`, and never accepts this Core's own address. " +
 			"Only `kind` and `kms_id` force a replacement; everything else " +
 			"updates in place (keys already loaded stay cached until Core restarts or they are " +
 			"uninitialized), and removing a credential part or file path from the config clears it, eg. " +
@@ -133,7 +147,7 @@ func (r *keyProviderResource) Schema(_ context.Context, _ resource.SchemaRequest
 				Required:            true,
 			},
 			"kind": schema.StringAttribute{
-				MarkdownDescription: "`OvhKms`, `Barbican` or `Vault` (also OpenBao).",
+				MarkdownDescription: "`OvhKms`, `Barbican`, `Vault` (also OpenBao) or `Cicada` (another Cicada Core).",
 				Required:            true,
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.RequiresReplace()},
 				Validators:          []validator.String{stringvalidator.OneOf(keyProviderKinds...)},
@@ -142,6 +156,10 @@ func (r *keyProviderResource) Schema(_ context.Context, _ resource.SchemaRequest
 				MarkdownDescription: "`OvhKms` kind: the regional KMS REST endpoint, eg. `https://eu-west-rbx.okms.ovh.net`. " +
 					"`Barbican` kind: the Key Manager endpoint, eg. `https://keymanager.example.com:9311`. " +
 					"`Vault` kind: the server address, eg. `https://vault.example.com:8200`. " +
+					"`Cicada` kind: the remote Core's address, eg. `https://cicada.example.com`, with no query " +
+					"or fragment (`http://` is accepted, but the wrapped key material then travels " +
+					"unencrypted on every wrap and unwrap and can be forged on the way, and in api key mode " +
+					"the api secret and tokens too). " +
 					"Changing it sends the configured credential along (Core refuses a new endpoint " +
 					"without it; the credential file paths count only from a **super-admin** key).",
 				Required:   true,
@@ -166,7 +184,11 @@ func (r *keyProviderResource) Schema(_ context.Context, _ resource.SchemaRequest
 			"credential_id": schema.StringAttribute{
 				MarkdownDescription: "`Barbican` kind (required): the Keystone application credential id (UUID). " +
 					"`Vault` kind (optional): the AppRole role id; the provider then logs in through " +
-					"`auth/approle/login` and the credential holds the secret id.",
+					"`auth/approle/login` and the credential holds the secret id. " +
+					"`Cicada` kind (optional): the remote api key (`K_..._K`), selecting api key auth with the " +
+					"credential holding its secret (`S_..._S`); null selects signing key auth. Changing it on " +
+					"a `Cicada` provider sends the configured credential along (Core needs it again: the " +
+					"stored one belongs to the old key; a `token_path` counts only from a **super-admin** key).",
 				Optional:   true,
 				Validators: []validator.String{noSurroundingSpace},
 			},
@@ -174,7 +196,10 @@ func (r *keyProviderResource) Schema(_ context.Context, _ resource.SchemaRequest
 				MarkdownDescription: "The KMS credential, stored on the Cicada database encrypted under " +
 					"`encryption_key`. `OvhKms` kind: the bearer token. `Barbican` kind: the application " +
 					"credential secret. `Vault` kind: the token, or the AppRole secret id when `credential_id` " +
-					"is set. Write-only: never read back from the API. Cannot be combined with the " +
+					"is set. `Cicada` kind: the remote api key's secret (`S_..._S`) with `credential_id`, else " +
+					"the private key of a signing key of the remote user (base64 PKCS#8 der as the remote's " +
+					"profile page shows it, or PEM; checked against the mode at plan time, never echoed). " +
+					"Write-only: never read back from the API. Cannot be combined with the " +
 					"credential file path fields.",
 				Optional:   true,
 				Sensitive:  true,
@@ -211,10 +236,12 @@ func (r *keyProviderResource) Schema(_ context.Context, _ resource.SchemaRequest
 					"or service account access token). `Barbican` kind (required): path to a file on the " +
 					"Cicada Core host containing the application credential secret. `Vault` kind (required): " +
 					"path to a file on the Cicada Core host containing the Vault token, or the AppRole " +
-					"secret id when `credential_id` is set. Alternatively store the credential inline with " +
+					"secret id when `credential_id` is set. `Cicada` kind (one of `token_path` / `credential` " +
+					"required): path to a file holding the api secret (with `credential_id`) or the signing " +
+					"key's private key. Alternatively store the credential inline with " +
 					"`credential`. Setting or changing it needs a **super-admin** key, and so does changing " +
-					"`endpoint` / `auth_endpoint` while keeping it (the path is sent again as the credential " +
-					"re-entry).",
+					"`endpoint` / `auth_endpoint` (or a `Cicada` provider's `credential_id`) while keeping it " +
+					"(the path is sent again as the credential re-entry).",
 				Optional:   true,
 				Validators: []validator.String{noSurroundingSpace},
 			},
@@ -284,15 +311,19 @@ func validateKeyProvider(m *keyProviderModel, diags *diag.Diagnostics) {
 				"`Barbican` providers require `auth_endpoint` and `credential_id`.")
 		}
 		fallthrough
-	case "Vault":
+	case "Vault", "Cicada":
 		if !m.KmsId.IsNull() || !m.Certificate.IsNull() || !m.CertificatePath.IsNull() || !m.CertificateKeyPath.IsNull() {
 			diags.AddAttributeError(path.Root("kind"), "Config is only valid for OvhKms key providers",
 				"`kms_id`, `certificate`, `certificate_path` and `certificate_key_path` only apply to `OvhKms` providers.")
 		}
-		if m.Kind.ValueString() == "Vault" && !m.AuthEndpoint.IsNull() {
+		if m.Kind.ValueString() != "Barbican" && !m.AuthEndpoint.IsNull() {
 			diags.AddAttributeError(path.Root("auth_endpoint"), "Config is only valid for Barbican key providers",
 				"`auth_endpoint` only applies to `Barbican` providers.")
 		}
+	}
+	if m.Kind.ValueString() == "Cicada" {
+		validateCicadaEndpoint(m.Endpoint, diags)
+		validateCicadaAuth(m.CredentialId, m.Credential, diags)
 	}
 }
 
@@ -303,6 +334,9 @@ func (r *keyProviderResource) ValidateConfig(ctx context.Context, req resource.V
 		return
 	}
 	validateKeyProvider(&config, &res.Diagnostics)
+	if config.Kind.ValueString() == "Cicada" {
+		cicadaHttpWarning(config.Endpoint, "key provider", "Wrapped keys", &res.Diagnostics)
+	}
 }
 
 func (r *keyProviderResource) Create(ctx context.Context, req resource.CreateRequest, res *resource.CreateResponse) {
@@ -383,12 +417,13 @@ func (r *keyProviderResource) Update(ctx context.Context, req resource.UpdateReq
 // secret) loads through only from a super admin, whenever the request
 // carries it, and a file path from one on any provider. So `endpoint`,
 // `auth_endpoint`, `credential_id`, the inline credential and the paths
-// only travel when they change (or go along with a new endpoint as the
-// credential re-entry Core requires), and a rename, or any other update
-// leaving them alone, works with an admin key.
+// only travel when they change (or go along with a new endpoint — or a
+// `Cicada` provider's new `credential_id` — as the credential re-entry
+// Core requires), and a rename, or any other update leaving them alone,
+// works with an admin key.
 func keyProviderUpdateBody(plan, state *keyProviderModel) map[string]any {
 	kind := plan.Kind.ValueString()
-	repointed := keyProviderRepointed(plan, state)
+	reentered := keyProviderRepointed(plan, state) || keyProviderRekeyed(plan, state)
 	body := map[string]any{
 		"id":   state.Id.ValueString(),
 		"name": plan.Name.ValueString(),
@@ -410,9 +445,10 @@ func keyProviderUpdateBody(plan, state *keyProviderModel) map[string]any {
 		// ones last sent (none after an import). They travel when they
 		// change, with a new bootstrap key (Core re-encrypts under it,
 		// and `encryption_key` may only go along with a part), on the
-		// switch from credential files, and with a new endpoint; a
-		// credential changed outside Terraform stays until then.
-		if repointed || keyProviderInlineChanged(plan, state) {
+		// switch from credential files, and with a new endpoint (or
+		// `Cicada` credential_id); a credential changed outside
+		// Terraform stays until then.
+		if reentered || keyProviderInlineChanged(plan, state) {
 			if kind == "OvhKms" {
 				// The planned token / certificate are the whole inline
 				// credential: a part the config leaves out is always
@@ -435,10 +471,11 @@ func keyProviderUpdateBody(plan, state *keyProviderModel) map[string]any {
 		// Core keeps it. Sending a path also clears any stored inline
 		// credential server side, so the switch back from `credential`
 		// to files (state holds the bootstrap key) sends them all. So
-		// does a new endpoint: Core refuses one unless the request
+		// does a new endpoint (or a `Cicada` provider's new
+		// `credential_id`): Core refuses either unless the request
 		// carries the credential again (the paths count only from a
 		// super admin, even unchanged).
-		all := !state.EncryptionKey.IsNull() || repointed
+		all := !state.EncryptionKey.IsNull() || reentered
 		putChangedPath(body, "token_path", plan.TokenPath, state.TokenPath, all)
 		if kind == "OvhKms" {
 			putChangedPath(body, "certificate_path", plan.CertificatePath, state.CertificatePath, all)
@@ -447,7 +484,8 @@ func keyProviderUpdateBody(plan, state *keyProviderModel) map[string]any {
 	}
 	// Only send credential_id when it changed. An absent field
 	// means unchanged; an empty string (a removed credential_id)
-	// clears it server side (Vault only — Barbican requires one).
+	// clears it server side (Vault, and Cicada switching to signing
+	// key auth — Barbican requires one).
 	if kind != "OvhKms" && !plan.CredentialId.Equal(state.CredentialId) {
 		body["credential_id"] = plan.CredentialId.ValueString()
 	}
@@ -478,6 +516,15 @@ func keyProviderInlineChanged(plan, state *keyProviderModel) bool {
 func keyProviderRepointed(plan, state *keyProviderModel) bool {
 	return !plan.Endpoint.Equal(state.Endpoint) ||
 		(plan.Kind.ValueString() == "Barbican" && !plan.AuthEndpoint.Equal(state.AuthEndpoint))
+}
+
+// keyProviderRekeyed reports whether an update changes a `Cicada`
+// provider's `credential_id`: another remote api key, or the auth mode
+// (set: api key, null: signing key). The stored credential belongs to
+// the old key or mode, so Core refuses the change unless the same
+// request carries the credential again, as for a new endpoint.
+func keyProviderRekeyed(plan, state *keyProviderModel) bool {
+	return plan.Kind.ValueString() == "Cicada" && !plan.CredentialId.Equal(state.CredentialId)
 }
 
 // putChangedPath adds a credential file path to an UpdateKeyProvider

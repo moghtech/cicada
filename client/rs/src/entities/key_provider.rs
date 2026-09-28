@@ -36,6 +36,7 @@ pub struct KeyProviderRecord {
   /// - OvhKms
   /// - Barbican
   /// - Vault (also OpenBao)
+  /// - Cicada (another Cicada Core acting as the KMS)
   pub kind: KeyProviderKind,
   /// For OvhKms providers, the regional KMS REST endpoint,
   /// eg. `https://eu-west-rbx.okms.ovh.net`.
@@ -43,6 +44,8 @@ pub struct KeyProviderRecord {
   /// eg. `https://keymanager.example.com:9311`.
   /// For Vault providers, the server address,
   /// eg. `https://vault.example.com:8200`.
+  /// For Cicada providers, the remote Core's address,
+  /// eg. `https://cicada.example.com`.
   pub endpoint: String,
   /// For Barbican providers:
   /// The Keystone identity endpoint used to authenticate,
@@ -56,6 +59,11 @@ pub struct KeyProviderRecord {
   /// For Vault providers (optional), the AppRole role id. The
   /// provider then logs in through `auth/approle/login` and the
   /// credential holds the secret id.
+  /// For Cicada providers (optional), the remote api key
+  /// (`K_…_K`); the credential then holds its secret (`S_…_S`),
+  /// exchanged for short-lived api tokens. When null, the
+  /// credential is the private key of a signing key of the remote
+  /// user, and every request is signed.
   pub credential_id: Option<String>,
   /// Whether an inline credential is stored (encrypted) on the
   /// database. The credential itself is write-only and never
@@ -74,6 +82,9 @@ pub struct KeyProviderRecord {
   /// For Vault providers, path to a file on the Core host
   /// containing the Vault token, or the AppRole secret id when
   /// `credential_id` is set.
+  /// For Cicada providers, path to a file on the Core host
+  /// containing the api secret, or the signing key's private key
+  /// when `credential_id` is null.
   /// Null when an inline credential is stored instead.
   /// The credential file paths (this, `certificate_path`,
   /// `certificate_key_path`) are set only by a super admin.
@@ -160,6 +171,12 @@ pub enum KeyProviderKind {
   /// stored. Authenticates with a token, or via AppRole login
   /// when a role id is configured.
   Vault,
+  /// Another Cicada Core acting as the KMS through its WrapKey /
+  /// UnwrapKey api: keys are wrapped under a remote encryption key
+  /// flagged `kms` there, and only the wrapped blob is stored.
+  /// Authenticates as a user of that Core with an api key or a
+  /// signing key.
+  Cicada,
 }
 
 /// The sortable [crate::api::read::ListKeyProviders] columns. The
@@ -176,7 +193,7 @@ pub enum KeyProviderSortBy {
   CreatedAt,
   /// Sort by name (case insensitive), A to Z.
   Name,
-  /// Sort by kind (OvhKms / Barbican / Vault).
+  /// Sort by kind (Barbican / Cicada / OvhKms / Vault).
   Kind,
   /// Sort by endpoint, A to Z.
   Endpoint,

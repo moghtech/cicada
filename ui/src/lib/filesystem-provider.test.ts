@@ -1,5 +1,6 @@
 import { Types } from "cicada_client";
 import { describe, expect, it } from "vitest";
+import { CREDENTIAL_ID_REENTRY_ERROR } from "./cicada";
 import { ENDPOINT_REENTRY_ERROR } from "./endpoint-reentry";
 import {
   MAX_POLL_INTERVAL_SECS,
@@ -176,5 +177,111 @@ describe("planFilesystemProviderSave", () => {
       id: "fsprov-1",
       encryption_key: "enckey-2",
     });
+  });
+});
+
+describe("planFilesystemProviderSave for Cicada providers", () => {
+  const SIGNING_KEY =
+    "MC4CAQAwBQYDK2VuBCIEIP8bd52uKstjL1QZat+i5Y/aABuKKexAWH2sPRlzXvsA";
+  /** A Cicada provider in signing key mode, holding its key inline. */
+  const cicada = (
+    over: Partial<Types.FilesystemProviderRecord> = {},
+  ): Types.FilesystemProviderRecord =>
+    ({
+      id: "fsprov-2",
+      name: "remote",
+      kind: Types.FilesystemProviderKind.Cicada,
+      endpoint: "https://cicada.example",
+      credential_set: true,
+      ...over,
+    }) as unknown as Types.FilesystemProviderRecord;
+
+  it("refuses clearing the credential", () => {
+    expect(
+      planFilesystemProviderSave(cicada(), { clear_credential: true }, false)
+        .error,
+    ).toMatch(/always needs a credential/);
+  });
+
+  it.each([
+    ["a local path", "/srv/cicada", /url/],
+    ["a file url", "file:///srv/cicada", /never a local path/],
+  ])("refuses %s even for a super admin", (_, endpoint, message) => {
+    expect(
+      planFilesystemProviderSave(
+        cicada(),
+        { endpoint, credential: SIGNING_KEY },
+        true,
+      ).error,
+    ).toMatch(message);
+  });
+
+  it("needs the credential again for an auth mode switch", () => {
+    expect(
+      planFilesystemProviderSave(
+        cicada(),
+        { auth_mode: "ApiKey", credential_id: "K_a_K" },
+        false,
+      ).error,
+    ).toBe(CREDENTIAL_ID_REENTRY_ERROR);
+    const plan = planFilesystemProviderSave(
+      cicada(),
+      { auth_mode: "ApiKey", credential_id: "K_a_K", credential: "S_a_S" },
+      false,
+    );
+    expect(plan.error).toBeUndefined();
+    expect(plan.update).toEqual({
+      id: "fsprov-2",
+      credential_id: "K_a_K",
+      credential: "S_a_S",
+      encryption_key: undefined,
+    });
+  });
+
+  it("clears the api key to switch to signing key auth", () => {
+    const plan = planFilesystemProviderSave(
+      cicada({ credential_id: "K_a_K" }),
+      { auth_mode: "SigningKey", credential: SIGNING_KEY },
+      false,
+    );
+    expect(plan.error).toBeUndefined();
+    expect(plan.update).toMatchObject({ credential_id: "" });
+  });
+
+  it("checks the credential against the auth mode", () => {
+    expect(
+      planFilesystemProviderSave(cicada(), { credential: "S_a_S" }, false)
+        .error,
+    ).toMatch(/API key/);
+  });
+
+  it("moves to another https endpoint with the credential again", () => {
+    const plan = planFilesystemProviderSave(
+      cicada(),
+      { endpoint: "https://cicada.other/", credential: SIGNING_KEY },
+      false,
+    );
+    expect(plan.error).toBeUndefined();
+    expect(plan.update).toMatchObject({ endpoint: "https://cicada.other/" });
+  });
+
+  it("accepts a plain http endpoint, like a secret provider", () => {
+    const plan = planFilesystemProviderSave(
+      cicada(),
+      { endpoint: "http://cicada.internal", credential: SIGNING_KEY },
+      false,
+    );
+    expect(plan.error).toBeUndefined();
+    expect(plan.update).toMatchObject({ endpoint: "http://cicada.internal" });
+  });
+
+  it("keeps the git rules for a git provider", () => {
+    expect(
+      planFilesystemProviderSave(
+        cicada({ kind: Types.FilesystemProviderKind.Git }),
+        { endpoint: "file:///srv/git", credential: "pat" },
+        true,
+      ).error,
+    ).toBeUndefined();
   });
 });

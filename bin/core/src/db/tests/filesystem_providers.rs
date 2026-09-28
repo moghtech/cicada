@@ -32,6 +32,7 @@ pub(super) async fn filesystem_providers_suite() {
                 subpath: &str,
                 git_ref: Option<&str>| {
     fs_source::Source {
+      environments: Vec::new(),
       filesystem: filesystem.clone(),
       provider: provider.clone(),
       repo: repo.to_string(),
@@ -41,6 +42,7 @@ pub(super) async fn filesystem_providers_suite() {
     }
   };
   let empty_update = |filesystem: &FilesystemId| UpdateFilesystem {
+    source_environments: None,
     id: filesystem.clone(),
     name: None,
     checkpointing: None,
@@ -63,6 +65,7 @@ pub(super) async fn filesystem_providers_suite() {
   // The provider is just the host: endpoint + credential.
   let provider = fp::create_filesystem_provider(
     fp::CreateFilesystemProviderQuery {
+      credential_id: None,
       id: new_id(),
       name: String::from("host"),
       kind: FilesystemProviderKind::Git,
@@ -213,6 +216,7 @@ pub(super) async fn filesystem_providers_suite() {
   // and the old provider no longer lists it.
   let provider2 = fp::create_filesystem_provider(
     fp::CreateFilesystemProviderQuery {
+      credential_id: None,
       id: new_id(),
       name: String::from("host2"),
       kind: FilesystemProviderKind::Git,
@@ -275,6 +279,8 @@ pub(super) async fn filesystem_providers_suite() {
   // is. (provider2 is gone; only `provider` can be due.)
   fp::update_filesystem_provider(
     fp::UpdateFilesystemProviderQuery {
+      clear_credential_id: false,
+      credential_id: None,
       id: provider.id.clone(),
       name: None,
       endpoint: None,
@@ -294,6 +300,8 @@ pub(super) async fn filesystem_providers_suite() {
   );
   fp::update_filesystem_provider(
     fp::UpdateFilesystemProviderQuery {
+      clear_credential_id: false,
+      credential_id: None,
       id: provider.id.clone(),
       name: None,
       endpoint: None,
@@ -329,6 +337,7 @@ pub(super) async fn filesystem_providers_suite() {
   let key_id = {
     let key = query::encryption_key::create_encryption_key(
       query::encryption_key::CreateEncryptionKeyQuery {
+        kms: false,
         name: String::from("fp-cred-key"),
         kind:
           cicada_client::entities::encryption_key::EncryptionKeyKind::Database,
@@ -350,6 +359,8 @@ pub(super) async fn filesystem_providers_suite() {
   };
   fp::update_filesystem_provider(
     fp::UpdateFilesystemProviderQuery {
+      clear_credential_id: false,
+      credential_id: None,
       id: provider.id.clone(),
       name: None,
       endpoint: None,
@@ -380,6 +391,8 @@ pub(super) async fn filesystem_providers_suite() {
   // Clear drops the credential (public repositories).
   fp::update_filesystem_provider(
     fp::UpdateFilesystemProviderQuery {
+      clear_credential_id: false,
+      credential_id: None,
       id: provider.id.clone(),
       name: None,
       endpoint: None,
@@ -418,6 +431,7 @@ pub(super) async fn filesystem_providers_suite() {
     encrypted_data("blob"),
     4,
     "oid-1",
+    None,
     None,
   )
   .await
@@ -458,6 +472,7 @@ pub(super) async fn filesystem_providers_suite() {
     encrypted_data("blob"),
     4,
     "oid-1",
+    None,
     None,
   )
   .await
@@ -530,6 +545,7 @@ pub(super) async fn filesystem_providers_suite() {
   // reverted to the old one.
   let cas = fp::create_filesystem_provider(
     fp::CreateFilesystemProviderQuery {
+      credential_id: None,
       id: new_id(),
       name: String::from("host-cas"),
       kind: FilesystemProviderKind::Git,
@@ -605,6 +621,7 @@ pub(super) async fn filesystem_providers_suite() {
   let args =
     write_args(super_admin_client("fp-endpoint-admin").await);
   let refused = CreateFilesystemProvider {
+    credential_id: None,
     name: String::from("host-userinfo"),
     kind: Some(FilesystemProviderKind::Git),
     endpoint: String::from("https://ghp_token@github.com"),
@@ -624,6 +641,7 @@ pub(super) async fn filesystem_providers_suite() {
     refused.error
   );
   let refused = UpdateFilesystemProvider {
+    credential_id: None,
     id: cas.id.clone(),
     name: None,
     endpoint: Some(String::from("https://user:password@example.com")),
@@ -649,12 +667,113 @@ pub(super) async fn filesystem_providers_suite() {
     .await
     .unwrap();
 
+  // Cicada providers (another Cicada Core) are reached over
+  // http(s) (never a local path or file://, not even from a super
+  // admin), always hold a credential, and take a
+  // `credential_id` (the remote api key; git carries none). A
+  // config that cannot work is refused before anything reaches the
+  // remote (400, nothing created).
+  let signing =
+    mogh_pki::EncodedKeyPair::generate(mogh_pki::PkiKind::OneWay)
+      .unwrap();
+  let cicada = |endpoint: &str| CreateFilesystemProvider {
+    credential_id: None,
+    name: String::from("fp-cicada-refused"),
+    kind: Some(FilesystemProviderKind::Cicada),
+    endpoint: String::from(endpoint),
+    poll_interval_secs: None,
+    credential: Some(signing.private.as_str().to_string()),
+    encryption_key: None,
+    token_path: None,
+  };
+  let providers = fp::count_filesystem_providers().await.unwrap();
+  for (request, expected) in [
+    // http passes the rules (like for Cicada secret providers):
+    // the verification then fails at the connection.
+    (
+      cicada("http://127.0.0.1:1"),
+      "Filesystem provider verification failed",
+    ),
+    (cicada("file:///srv/cicada"), "never a local path"),
+    (cicada("/srv/cicada"), "must be the remote Core's address"),
+    (
+      cicada("https://user:password@cicada.example.com"),
+      "must not carry credentials",
+    ),
+    (
+      cicada("https://cicada.example.com/#f"),
+      "must not carry a query or a fragment",
+    ),
+    (
+      CreateFilesystemProvider {
+        credential: None,
+        ..cicada("https://cicada.example.com")
+      },
+      "require a credential",
+    ),
+    (
+      CreateFilesystemProvider {
+        credential_id: Some(String::from("role-id")),
+        ..cicada("https://cicada.example.com")
+      },
+      "must be the remote api key (K_…_K)",
+    ),
+    (
+      CreateFilesystemProvider {
+        credential: Some(String::from("S_fp_cicada_secret_S")),
+        ..cicada("https://cicada.example.com")
+      },
+      "looks like an api key",
+    ),
+    (
+      CreateFilesystemProvider {
+        credential_id: Some(String::from("K_fp_cicada_K")),
+        credential: Some(String::from("K_fp_cicada_K:S_fp_cicada_S")),
+        ..cicada("https://cicada.example.com")
+      },
+      "goes in 'credential_id'",
+    ),
+    (
+      CreateFilesystemProvider {
+        kind: Some(FilesystemProviderKind::Git),
+        credential_id: Some(String::from("K_fp_git_K")),
+        credential: None,
+        ..cicada("https://git.example.com")
+      },
+      "'credential_id' only applies to Cicada providers",
+    ),
+  ] {
+    let credential = request.credential.clone();
+    let refused = request
+      .resolve(&args)
+      .await
+      .expect_err("the Cicada config is refused");
+    let message = format!("{:#}", refused.error);
+    assert_eq!(
+      refused.status,
+      axum::http::StatusCode::BAD_REQUEST,
+      "{message}"
+    );
+    assert!(message.contains(expected), "{expected}: {message}");
+    if let Some(credential) = credential {
+      assert!(
+        !message.contains(&credential),
+        "the credential is echoed: {message}"
+      );
+    }
+  }
+  assert_eq!(
+    fp::count_filesystem_providers().await.unwrap(),
+    providers
+  );
+
   // An update syncs the sourced filesystems inline only when it
   // changes how the repositories are reached (compared against the
   // stored record), not on a rename or on the current values sent
   // again. A provider without sources still stamps `last_sync`
   // when it syncs, which is what this watches.
   let resync = CreateFilesystemProvider {
+    credential_id: None,
     name: String::from("fp-resync"),
     kind: Some(FilesystemProviderKind::Git),
     endpoint: String::from("https://resync.example.com"),
@@ -672,6 +791,7 @@ pub(super) async fn filesystem_providers_suite() {
                 token_path: Option<&str>,
                 clear_credential: Option<bool>| {
     UpdateFilesystemProvider {
+      credential_id: None,
       id: resync.id.clone(),
       name: name.map(String::from),
       endpoint: endpoint.map(String::from),
@@ -838,6 +958,7 @@ pub(super) async fn managed_archive_purge_suite() {
   // Convert to a provider source: the filesystem is now managed.
   let provider = fp::create_filesystem_provider(
     fp::CreateFilesystemProviderQuery {
+      credential_id: None,
       id: new_id(),
       name: String::from("managed-archive-host"),
       kind: cicada_client::entities::filesystem_provider::FilesystemProviderKind::Git,
@@ -852,6 +973,7 @@ pub(super) async fn managed_archive_purge_suite() {
   .unwrap();
   query::filesystem::update_filesystem(
     &cicada_client::api::write::UpdateFilesystem {
+      source_environments: None,
       id: fs.id.clone(),
       name: None,
       checkpointing: None,
@@ -864,6 +986,7 @@ pub(super) async fn managed_archive_purge_suite() {
       clear_source: None,
     },
     SourceChange::Set(fs_source::Source {
+      environments: Vec::new(),
       filesystem: fs.id.clone(),
       provider: provider.id.clone(),
       repo: String::from("org/managed"),

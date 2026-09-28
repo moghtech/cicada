@@ -67,6 +67,72 @@ async function openForm() {
 const submit = () =>
   screen.getByRole("button", { name: "Create Encryption Key" });
 
+describe("CreateEncryptionKey on a Cicada provider", () => {
+  const provider = {
+    id: "kp1",
+    name: "b-kms",
+    kind: Types.KeyProviderKind.Cicada,
+  } as unknown as Types.KeyProviderRecord;
+
+  async function openLockedForm() {
+    mocks.read.mockRejectedValue(new Error("unexpected read"));
+    mocks.write.mockResolvedValue({ id: "k1", name: "wrapped", key: "m" });
+    renderApp(<CreateEncryptionKey provider={provider} />);
+    fireEvent.click(screen.getByRole("button", { name: "Create Key" }));
+    await screen.findByLabelText(/^Name/);
+  }
+
+  it("requires key_id and sends exactly the Cicada fields", async () => {
+    await openLockedForm();
+    fireEvent.change(screen.getByLabelText(/^Name/), {
+      target: { value: "wrapped" },
+    });
+    // The remote encryption key is required.
+    expect(submit()).toBeDisabled();
+    fireEvent.change(screen.getByLabelText(/^Remote Encryption Key/), {
+      target: { value: "kms-key" },
+    });
+    await waitFor(() => expect(submit()).toBeEnabled());
+    fireEvent.click(submit());
+    // Exactly the Cicada fields: no `path`, no other kind's
+    // leftovers, `key` stripped while empty.
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith("CreateEncryptionKey", {
+        name: "wrapped",
+        kind: Types.EncryptionKeyKind.External,
+        cipher: Types.EncryptionKeyCipher.XChaCha20Poly1305,
+        provider: "kp1",
+        key_id: "kms-key",
+      }),
+    );
+  });
+
+  it("sends a provided pre-existing key along", async () => {
+    await openLockedForm();
+    fireEvent.change(screen.getByLabelText(/^Name/), {
+      target: { value: "wrapped-2" },
+    });
+    fireEvent.change(screen.getByLabelText(/^Remote Encryption Key/), {
+      target: { value: "enckey_remote" },
+    });
+    fireEvent.change(screen.getByLabelText(/Pre-existing Key/), {
+      target: { value: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" },
+    });
+    await waitFor(() => expect(submit()).toBeEnabled());
+    fireEvent.click(submit());
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith(
+        "CreateEncryptionKey",
+        expect.objectContaining({
+          key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+          key_id: "enckey_remote",
+          provider: "kp1",
+        }),
+      ),
+    );
+  });
+});
+
 describe("CreateEncryptionKey Disk keys", () => {
   it("keeps a restored Disk key draft from a plain admin", async () => {
     restoreDiskDraft();

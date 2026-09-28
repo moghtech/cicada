@@ -58,6 +58,28 @@ pub(super) fn super_admin_for(
   }
 }
 
+/// [super_admin_for], with the kms flag's own rationale: the flag
+/// opens the key to every enabled user through WrapKey / UnwrapKey,
+/// and unsetting it cuts off every Core wrapped under it.
+pub(super) fn super_admin_for_kms(
+  client: &crate::auth::middleware::Client,
+  action: &str,
+) -> mogh_error::Result<()> {
+  client.admin_only()?;
+  if is_super_admin(client) {
+    Ok(())
+  } else {
+    Err(
+      anyhow!(
+        "Only a super admin can {action}: a flagged key serves \
+        every enabled user through WrapKey / UnwrapKey, and \
+        unsetting the flag cuts off every Core wrapped under it"
+      )
+      .status_code(StatusCode::FORBIDDEN),
+    )
+  }
+}
+
 /// Whether the client is a super admin (an api key acts as its
 /// user).
 pub(super) fn is_super_admin(
@@ -170,6 +192,7 @@ fn adopt_existing_key(
 
 const PATH_REQUIRED_VAULT: &str = "Keys on a Vault provider require 'path' (KV v2 location, `mount/sub/path`)";
 const KEY_ID_REQUIRED_OKMS: &str = "Keys on an OvhKms provider require 'key_id' (the service key id wrapping the master key)";
+const KEY_ID_REQUIRED_CICADA: &str = "Keys on a Cicada provider require 'key_id': the remote encryption key (id or name) whose WrapKey wraps the master key. It must hold the kms flag there.";
 const NO_PROVIDED_KEY_OKMS: &str = "OvhKms keys are generated inside the KMS and cannot use a pre-existing key. \
   Create the key fresh and migrate existing data with key rotation.";
 
@@ -208,6 +231,12 @@ async fn create_external_key(
       None
     }
     Barbican => None,
+    Cicada => {
+      key_id
+        .context(KEY_ID_REQUIRED_CICADA)
+        .status_code(StatusCode::BAD_REQUEST)?;
+      None
+    }
     Vault => Some(path.context(PATH_REQUIRED_VAULT)),
   }
   .transpose()
@@ -246,6 +275,25 @@ async fn create_external_key(
         .await
         .context("Failed to store key in Barbican")?;
       (key, encoded_key, secret_ref)
+    }
+    Cicada => {
+      let kek = key_id.context("unreachable")?;
+      let remote =
+        crate::clients::cicada::RemoteCicada::for_provider(
+          &provider.id.0,
+          &provider.endpoint,
+          provider.credential_id.as_deref(),
+          crate::clients::key_provider_token(provider, credential)?,
+        )
+        .status_code(StatusCode::BAD_REQUEST)?;
+      // What is wrapped is the base64url-encoded key text, so a
+      // provided key round-trips exactly; only the wrapped blob is
+      // stored on the row (as for OvhKms).
+      let blob =
+        remote.wrap_key(kek, encoded_key.as_bytes()).await.context(
+          "Failed to wrap the key with the remote Cicada Core",
+        )?;
+      (key, encoded_key, blob)
     }
     Vault => {
       let location = location.context("unreachable")?;
@@ -287,6 +335,7 @@ impl Resolve<WriteArgs> for CreateEncryptionKey {
       key_id = self.key_id,
       is_default = self.default,
       is_app = self.app,
+      is_kms = self.kms,
       cipher = ?self.cipher,
     )
   )]
@@ -297,6 +346,12 @@ impl Resolve<WriteArgs> for CreateEncryptionKey {
     client.admin_only()?;
     if self.app {
       super_admin_for(client, "choose the app key")?;
+    }
+    if self.kms {
+      super_admin_for_kms(
+        client,
+        "flag a key for the WrapKey / UnwrapKey api",
+      )?;
     }
 
     // Parse or generate key
@@ -326,12 +381,14 @@ impl Resolve<WriteArgs> for CreateEncryptionKey {
     let provider =
       external_key_provider(self.kind, self.provider.take()).await?;
     if key_id.is_some()
-      && provider.as_ref().map(|provider| provider.kind)
-        != Some(KeyProviderKind::OvhKms)
+      && !matches!(
+        provider.as_ref().map(|provider| provider.kind),
+        Some(KeyProviderKind::OvhKms | KeyProviderKind::Cicada)
+      )
     {
       return Err(
         anyhow!(
-          "'key_id' only applies to External keys on an 'OvhKms' kind key provider"
+          "'key_id' only applies to External keys on an 'OvhKms' or 'Cicada' kind key provider"
         )
         .status_code(StatusCode::BAD_REQUEST),
       );
@@ -441,6 +498,7 @@ impl Resolve<WriteArgs> for CreateEncryptionKey {
           verification_nonce,
           default: self.default,
           app: self.app,
+          kms: self.kms,
         },
       )
       .await?;
@@ -537,6 +595,7 @@ impl Resolve<WriteArgs> for UpdateEncryptionKey {
       provider = super::span::id(&self.provider),
       is_default = self.default,
       is_app = self.app,
+      is_kms = self.kms,
       cipher = ?self.cipher,
     )
   )]
@@ -560,6 +619,25 @@ impl Resolve<WriteArgs> for UpdateEncryptionKey {
         super_admin_for(client, "unset the app key")?
       }
       Some(false) if !is_super_admin(client) => self.app = None,
+      _ => {}
+    }
+    // The kms flag follows the same pattern: `true` always takes a
+    // super admin (it opens the key to every enabled user through
+    // WrapKey / UnwrapKey), `false` only when the key holds the
+    // flag (unsetting cuts off the Cores wrapped under it); for
+    // anyone else `false` is dropped, not passed on. No archived
+    // check either way: the flag survives the archive, and wrap /
+    // unwrap refuse an archived key themselves.
+    match self.kms {
+      Some(true) => super_admin_for_kms(
+        client,
+        "flag a key for the WrapKey / UnwrapKey api",
+      )?,
+      Some(false) if encryption_key.kms => super_admin_for_kms(
+        client,
+        "unset a key's WrapKey / UnwrapKey flag",
+      )?,
+      Some(false) if !is_super_admin(client) => self.kms = None,
       _ => {}
     }
     if self.default == Some(true) && encryption_key.archived.is_some()

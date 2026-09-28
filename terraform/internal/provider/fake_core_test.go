@@ -202,6 +202,13 @@ func tfStringSet(items ...string) tftypes.Value {
 	}
 	return tftypes.NewValue(tftypes.Set{ElementType: tftypes.String}, values)
 }
+func tfStringList(items ...string) tftypes.Value {
+	values := make([]tftypes.Value, len(items))
+	for i, item := range items {
+		values[i] = tfString(item)
+	}
+	return tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, values)
+}
 
 // withNullCollections returns model with every zero-value string set
 // / list (whose element type the framework cannot infer) made a typed

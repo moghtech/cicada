@@ -36,6 +36,7 @@ pub(super) async fn secret_mapping_update_suite() {
         Some(String::from("https://keystone.smu.invalid:5000")),
         Some(String::from("smu-app-cred")),
       ),
+      SecretProviderKind::Cicada => (None, None),
     };
     sp::create_secret_provider(sp::CreateSecretProviderQuery {
       id: new_id(),
@@ -318,6 +319,181 @@ pub(super) async fn secret_mapping_update_suite() {
     StatusCode::NOT_FOUND,
   )
   .await;
+
+  // ==== Cicada: one remote environment, in Map mode ====
+
+  // A Cicada mapping serves a whole remote environment, named by
+  // id or path: Path mode and `field` are refused, and the path is
+  // one environment reference (trimmed of whitespace and `/`, each
+  // segment an environment name as sent). Refused before anything
+  // reaches the remote, at create too (which then verifies the
+  // mapping against the remote).
+  let cicada =
+    provider("smu-cicada", SecretProviderKind::Cicada).await;
+  let m_cicada = mapping(
+    "smu-cicada-map",
+    &cicada.id,
+    SecretMappingMode::Map,
+    "app/prod",
+    None,
+  )
+  .await;
+  let cicada_refusals = [
+    (
+      UpdateSecretMapping {
+        mode: Some(SecretMappingMode::Path),
+        ..update(&m_cicada.id)
+      },
+      "use Map mode",
+    ),
+    (
+      UpdateSecretMapping {
+        field: Some(String::from("x")),
+        ..update(&m_cicada.id)
+      },
+      "'field' only applies",
+    ),
+    (
+      UpdateSecretMapping {
+        path: Some(String::from(" / ")),
+        ..update(&m_cicada.id)
+      },
+      "must name a remote environment",
+    ),
+    (
+      UpdateSecretMapping {
+        path: Some(String::from("app//prod")),
+        ..update(&m_cicada.id)
+      },
+      "Invalid environment name",
+    ),
+    (
+      UpdateSecretMapping {
+        path: Some(String::from("app/ prod")),
+        ..update(&m_cicada.id)
+      },
+      "surrounding whitespace",
+    ),
+    (
+      UpdateSecretMapping {
+        path: Some(String::from("app+prod")),
+        ..update(&m_cicada.id)
+      },
+      "Invalid environment name",
+    ),
+    (
+      UpdateSecretMapping {
+        path: Some(String::from("app/../prod")),
+        ..update(&m_cicada.id)
+      },
+      "Invalid environment name",
+    ),
+  ];
+  for (request, expected) in cicada_refusals {
+    let err = resolve(request).await.expect_err(expected);
+    assert_eq!(err.status, StatusCode::BAD_REQUEST, "{expected}");
+    let message = format!("{:#}", err.error);
+    assert!(message.contains(expected), "{expected}: {message}");
+  }
+  let unchanged = current(&m_cicada.id).await;
+  assert_eq!(unchanged.path, "app/prod");
+  assert_eq!(unchanged.mode, SecretMappingMode::Map);
+  // Stored normalized.
+  let updated = resolve(UpdateSecretMapping {
+    path: Some(String::from(" /app/staging/ ")),
+    ..update(&m_cicada.id)
+  })
+  .await
+  .unwrap();
+  assert_eq!(updated.path, "app/staging");
+  // A stored path moving onto a Cicada provider is normalized too,
+  // and a field it carries must go with the move.
+  let vault_path = resolve(UpdateSecretMapping {
+    path: Some(String::from("/kv/moved/")),
+    field: Some(String::from("f")),
+    ..update(&m_vault.id)
+  })
+  .await
+  .unwrap();
+  assert_eq!(vault_path.path, "/kv/moved/");
+  assert_eq!(vault_path.field.as_deref(), Some("f"));
+  refused(
+    "vault mapping with a field onto cicada",
+    UpdateSecretMapping {
+      provider: Some(cicada.id.clone()),
+      ..update(&m_vault.id)
+    },
+    StatusCode::BAD_REQUEST,
+  )
+  .await;
+  let moved = resolve(UpdateSecretMapping {
+    provider: Some(cicada.id.clone()),
+    field: Some(String::new()),
+    ..update(&m_vault.id)
+  })
+  .await
+  .unwrap();
+  assert_eq!(moved.provider.0, cicada.id.0);
+  assert_eq!(moved.path, "kv/moved");
+  assert!(moved.field.is_none());
+  resolve(UpdateSecretMapping {
+    provider: Some(vault.id.clone()),
+    path: Some(String::from("kv/other")),
+    ..update(&m_vault.id)
+  })
+  .await
+  .unwrap();
+  // The create's refusals come before its remote verification.
+  let mappings = sm::count_secret_mappings(None).await.unwrap();
+  for (mode, path, field, expected) in [
+    (SecretMappingMode::Path, "app/prod", None, "use Map mode"),
+    (
+      SecretMappingMode::Map,
+      "app/prod",
+      Some("x"),
+      "'field' only applies",
+    ),
+    (
+      SecretMappingMode::Map,
+      "",
+      None,
+      "must name a remote environment",
+    ),
+    (
+      SecretMappingMode::Map,
+      "a/ b",
+      None,
+      "surrounding whitespace",
+    ),
+  ] {
+    let err = cicada_client::api::write::CreateSecretMapping {
+      name: String::from("smu-cicada-create"),
+      environment: env.clone(),
+      provider: cicada.id.clone(),
+      position: None,
+      mode: Some(mode),
+      path: Some(String::from(path)),
+      field: field.map(String::from),
+    }
+    .resolve(&write_args(admin.clone()))
+    .await
+    .expect_err(expected);
+    assert_eq!(err.status, StatusCode::BAD_REQUEST, "{expected}");
+    let message = format!("{:#}", err.error);
+    assert!(message.contains(expected), "{expected}: {message}");
+  }
+  assert_eq!(
+    sm::count_secret_mappings(None).await.unwrap(),
+    mappings
+  );
+  sm::delete_secret_mapping(m_cicada.id.0.clone())
+    .await
+    .unwrap();
+  for _ in 0..2 {
+    sp::delete_secret_provider(cicada.id.0.clone())
+      .await
+      .unwrap();
+  }
 
   // ==== admin only ====
 

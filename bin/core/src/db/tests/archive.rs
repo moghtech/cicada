@@ -517,6 +517,7 @@ pub(super) async fn archive_suite() {
   let create_key = |name: &str| {
     query::encryption_key::create_encryption_key(
       query::encryption_key::CreateEncryptionKeyQuery {
+        kms: false,
         name: String::from(name),
         kind: cicada_client::entities::encryption_key::EncryptionKeyKind::Memory,
         key: None,
@@ -1211,6 +1212,7 @@ pub(super) async fn batch_restore_families_suite() {
   // ==== FILESYSTEM PROVIDERS ====
   let fs_provider = fp::create_filesystem_provider(
     fp::CreateFilesystemProviderQuery {
+      credential_id: None,
       id: new_id(),
       name: String::from("brf-fp"),
       kind: FilesystemProviderKind::Git,
@@ -1987,6 +1989,7 @@ pub(super) async fn batch_delete_suite() {
     fs_providers.push(
       fp::create_filesystem_provider(
         fp::CreateFilesystemProviderQuery {
+          credential_id: None,
           id: new_id(),
           name: String::from(name),
           kind: FilesystemProviderKind::Git,
@@ -2345,6 +2348,7 @@ pub(super) async fn archive_visibility_suite() {
     .unwrap();
   let fs_provider = fp::create_filesystem_provider(
     fp::CreateFilesystemProviderQuery {
+      credential_id: None,
       id: new_id(),
       name: String::from("av-fp"),
       kind: FilesystemProviderKind::Git,

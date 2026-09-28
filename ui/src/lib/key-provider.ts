@@ -3,8 +3,16 @@ import {
   ENDPOINT_REENTRY_ERROR,
   endpointChanged,
   endpointReentry,
+  normalizeEndpoint,
   type EndpointReentry,
 } from "@/lib/endpoint-reentry";
+import {
+  CREDENTIAL_ID_REENTRY_ERROR,
+  cicadaCredentialError,
+  cicadaEndpointError,
+  planCicadaAuth,
+} from "@/lib/cicada";
+import type { AuthMode } from "@/lib/kind-modules";
 
 /** The key provider page's config draft: the record plus the
  * write-only inline credential inputs. */
@@ -18,6 +26,9 @@ export type ProviderConfig = Types.KeyProviderRecord & {
   /** Page only: send the stored credential file paths again, which
    * an endpoint change needs (see [endpointReentry]). */
   resend_credential_files: boolean;
+  /** Page only (Cicada): the auth mode, stored as whether
+   * `credential_id` is set (see [planCicadaAuth]). */
+  auth_mode: AuthMode;
 };
 
 /** What saving a key provider's config draft sends. */
@@ -108,7 +119,13 @@ export function keyProviderHoldsCredential(
  * cleared too, none left behind for the new endpoint (else
  * `missingPaths` names them). The OVH KMS inline parts left empty
  * then go as `""`: the server would otherwise keep the stored part
- * next to the new one, and send it to the new endpoint. */
+ * next to the new one, and send it to the new endpoint.
+ *
+ * A Cicada provider's auth follows the draft's `auth_mode` (see
+ * [planCicadaAuth]): changing its `credential_id` (another remote
+ * api key, or the auth mode) needs the credential again the same
+ * way, an inline credential must match the mode, and the endpoint
+ * is the remote Core's address (see [cicadaEndpointError]). */
 export function planKeyProviderSave(
   provider: Types.KeyProviderRecord,
   draft: Partial<ProviderConfig>,
@@ -122,16 +139,33 @@ export function planKeyProviderSave(
     certificate_path,
     certificate_key_path,
     resend_credential_files,
+    auth_mode,
     ...rest
   } = draft;
   const ovh = provider.kind === Types.KeyProviderKind.OvhKms;
+  const auth =
+    provider.kind === Types.KeyProviderKind.Cicada
+      ? planCicadaAuth(provider.credential_id, auth_mode, rest.credential_id)
+      : undefined;
+  if (auth) {
+    // Only Barbican takes an auth endpoint; the api key is the
+    // plan's (`""` switches to signing key auth).
+    delete rest.auth_endpoint;
+    delete rest.credential_id;
+    if (auth.credential_id !== undefined) {
+      rest.credential_id = auth.credential_id;
+    }
+  }
+  const credentialIdChanged = !!auth?.changed;
   const changed =
     endpointChanged(rest.endpoint, provider.endpoint) ||
     (provider.kind === Types.KeyProviderKind.Barbican &&
       endpointChanged(rest.auth_endpoint, provider.auth_endpoint));
   const holdsCredential = keyProviderHoldsCredential(provider);
-  // Only while an endpoint changes: the switch shows then.
-  const resend = !!resend_credential_files && changed && holdsCredential;
+  // Only while the credential is needed again: the switch shows then.
+  const resend =
+    !!resend_credential_files &&
+    ((changed && holdsCredential) || credentialIdChanged);
   const inline = !!(credential || certificate || certificate_key);
   // A blank input clears (`""`, as the server trims it), when
   // there is a stored path to clear.
@@ -176,10 +210,19 @@ export function planKeyProviderSave(
     changed,
     holdsCredential,
     resent: inlineComplete || (filesEntered && !missing.length),
+    credentialIdChanged,
   });
   if (inline && files) {
     return { error: KEY_PROVIDER_CREDENTIAL_CONFLICT, reentry };
   }
+  // The server refuses these too (400); caught here, the draft
+  // survives to be fixed. An empty endpoint is no change.
+  const endpoint = normalizeEndpoint(rest.endpoint);
+  const invalid =
+    (auth && endpoint !== undefined && cicadaEndpointError(endpoint)) ||
+    auth?.error ||
+    (auth && credential && cicadaCredentialError(credential, auth.mode));
+  if (invalid) return { error: invalid, reentry };
   if (!reentry.satisfied) {
     return missing.length
       ? {
@@ -187,7 +230,12 @@ export function planKeyProviderSave(
           reentry,
           missingPaths: missing,
         }
-      : { error: ENDPOINT_REENTRY_ERROR, reentry };
+      : {
+          error: reentry.credentialIdChanged
+            ? CREDENTIAL_ID_REENTRY_ERROR
+            : ENDPOINT_REENTRY_ERROR,
+          reentry,
+        };
   }
   const pathUpdate =
     !inline && Object.values(paths).some((value) => value !== undefined);

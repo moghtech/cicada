@@ -134,10 +134,35 @@ resource "cicada_environment_env_file" "prod" {
 #   path        = "secret/cicada"
 # }
 
+# Another Cicada Core serves secrets too: a Cicada mapping serves one
+# remote environment, with everything the remote resolves for it
+# (inherited, own and mapped secrets). The provider authenticates as a
+# dedicated non-admin user of the remote, granted read on exactly the
+# sourced environments: with an api key of that user (`credential_id`
+# = the key, the credential = its secret), or, without
+# `credential_id`, with the private key of one of its signing keys.
+# Both are created on the user's profile page on the remote. Commented
+# out because creating either verifies against the remote Core.
+# resource "cicada_secret_provider" "upstream" {
+#   name          = "tf-upstream"
+#   kind          = "Cicada"
+#   endpoint      = "https://cicada.upstream.example.com"
+#   credential_id = var.upstream_api_key    # K_..._K
+#   credential    = var.upstream_api_secret # S_..._S
+# }
+#
+# resource "cicada_secret_mapping" "upstream_prod" {
+#   name            = "tf-upstream-prod"
+#   environment     = cicada_environment.prod.id
+#   secret_provider = cicada_secret_provider.upstream.id
+#   mode            = "Map"      # the only mode for Cicada
+#   path            = "app/prod" # the remote environment, by id (env_...) or path
+# }
+
 # Keep the master key outside Cicada, in an external KMS. An
 # `External` key lives in the KMS of its `key_provider`, whose kind
-# (OvhKms / Barbican / Vault) decides the store and what `path`
-# means. The key provider is the connection; its credential is
+# (OvhKms / Barbican / Vault / Cicada) decides the store and what
+# `path` / `key_id` mean. The key provider is the connection; its credential is
 # encrypted under a bootstrap key of any kind (an External one
 # chains the provider behind that key's own provider; a chain
 # leading back to this provider is refused). Commented out because
@@ -169,6 +194,41 @@ resource "cicada_environment_env_file" "prod" {
 #   lifecycle { create_before_destroy = true }
 # }
 
+# Or let another Cicada Core act as the KMS. On the REMOTE Core,
+# flag a key for the WrapKey / UnwrapKey api with `kms = true`
+# (super-admin key to change; any number of keys can hold it, and it
+# survives the archive — any enabled remote user may call the api
+# naming it, so flag a dedicated key):
+# resource "cicada_encryption_key" "kek" {
+#   name = "tf-kek"
+#   kind = "Database"
+#   kms  = true
+#   lifecycle { create_before_destroy = true }
+# }
+#
+# Then on THIS Core, a `Cicada` key provider connects to the remote
+# as one of its users (api key + secret, or a signing key's private
+# key without `credential_id`, like a `Cicada` secret provider), and
+# `External` keys are wrapped under the remote key named by `key_id`:
+# resource "cicada_key_provider" "upstream" {
+#   name           = "tf-upstream-kms"
+#   kind           = "Cicada"
+#   endpoint       = "https://cicada-upstream.example.com"
+#   credential_id  = var.upstream_api_key    # K_..._K; omit for signing key auth
+#   credential     = var.upstream_api_secret # S_..._S, or the signing key's private key
+#   encryption_key = cicada_encryption_key.bootstrap.id
+# }
+#
+# resource "cicada_encryption_key" "wrapped" {
+#   name         = "tf-wrapped-key"
+#   kind         = "External"
+#   key_provider = cicada_key_provider.upstream.id
+#   # The remote encryption key (id or name) holding `kms = true`
+#   # there; only the wrapped blob is stored on this Core (no `path`).
+#   key_id = "tf-kek"
+#   lifecycle { create_before_destroy = true }
+# }
+
 # Sync filesystems from git. The provider is the git host (base
 # URL + credential); each filesystem names its repository with
 # `filesystem_provider` + `repo`. Commented out because setting a
@@ -193,6 +253,35 @@ resource "cicada_environment_env_file" "prod" {
 #   repo            = "org/configs"
 #   git_ref         = "main"     # optional, defaults to the remote HEAD
 #   subpath         = "apps/web" # optional, defaults to the repo root
+# }
+
+# Mirror a filesystem of another Cicada Core (https recommended:
+# `http://` is accepted with a plan warning, the file contents and, in
+# api key mode, the api secret then travel unencrypted). This
+# provider signs its requests with a signing key generated on the Core
+# host, so the private key never leaves it:
+#   openssl genpkey -algorithm X25519 -out /etc/cicada/upstream.key
+#   openssl pkey -in /etc/cicada/upstream.key -pubout
+# registering the public key on the remote user's profile (Signing
+# Keys). An api key works too: `credential_id` = the key, the
+# credential = its secret.
+# resource "cicada_filesystem_provider" "upstream" {
+#   name       = "tf-upstream"
+#   kind       = "Cicada"
+#   endpoint   = "https://cicada.upstream.example.com"
+#   token_path = "/etc/cicada/upstream.key" # needs a super-admin key
+# }
+#
+# resource "cicada_filesystem" "mirror" {
+#   name                = "tf-mirror"
+#   filesystem_provider = cicada_filesystem_provider.upstream.id
+#   repo                = "fs_..." # the remote filesystem, by id (recommended) or name
+#   subpath             = "web"    # optional, defaults to the remote root
+#   # Optional: the remote renders the files against these of its
+#   # environments (in order, later wins). The rendered files hold the
+#   # resolved secrets, readable by anyone who can read this
+#   # filesystem. Omitted, the raw templates sync and interpolate here.
+#   # source_environments = ["app/prod"]
 # }
 
 # The environment grant lets app-servers read the secrets' values

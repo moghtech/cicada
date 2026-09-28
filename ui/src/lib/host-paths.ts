@@ -26,11 +26,12 @@ export function hostPathDescription(
   return superAdmin ? description : `${description} ${note}`;
 }
 
-/** Whether a filesystem provider endpoint names a location on the
- * Core host (a local path or `file://` url, which git clones
+/** Whether a git filesystem provider endpoint names a location on
+ * the Core host (a local path or `file://` url, which git clones
  * straight off the host) rather than a remote git host. Cleartext
  * `http://` is refused by the server regardless, so only an https
- * url counts as remote. */
+ * url counts as remote. (A Cicada provider never takes a local
+ * path, and does take http: see [cicadaEndpointError].) */
 export function isLocalEndpoint(endpoint: string): boolean {
   const trimmed = endpoint.trim().toLowerCase();
   return (

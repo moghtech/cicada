@@ -25,7 +25,7 @@ pub use envelope::{
   rotate_encryption_key, rotate_envelope_key,
 };
 pub use keys::{
-  cipher_of, convert_encryption_key, decode_master_key,
+  LoadedKey, cipher_of, convert_encryption_key, decode_master_key,
   encryption_key_entities, encryption_key_entity, encryption_keys,
   initialize_encryption_keys, is_not_initialized, set_self_loading,
   verify_master_key,

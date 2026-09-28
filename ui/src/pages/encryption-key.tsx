@@ -280,6 +280,13 @@ export default function EncryptionKeyPage() {
                     App
                   </Badge>
                 )}
+                {/* The flag survives the archive (wrap / unwrap
+                    refuse until restore), so the badge stays. */}
+                {encryptionKey.kms && (
+                  <Badge color="Good" variant="light">
+                    KMS
+                  </Badge>
+                )}
                 {isAdmin &&
                   (archived ? (
                     <RestoreButton
@@ -416,6 +423,7 @@ function EncryptionKeyConfig({
     ...encryptionKey,
     path: encryptionKey.path ?? "",
     app: encryptionKey.app ?? false,
+    kms: encryptionKey.kms ?? false,
   };
   return (
     <Config
@@ -446,6 +454,13 @@ function EncryptionKeyConfig({
                     ? ""
                     : ` This key ${NOT_SELF_LOADING}. ${restartConsequence("it", memory)} Keep a login which needs no key: a password, an api key or a login provider from the Core config.`
                 }`,
+                disabled: !superAdmin,
+              },
+              kms: {
+                label: "KMS (WrapKey / UnwrapKey)",
+                type: "boolean",
+                description:
+                  "Other Cicada Cores wrap their keys under this key. Any enabled user may call the api against it; every call is audited. Turning it off cuts those Cores off (their keys stop loading). Any number of keys may hold the flag, and it survives the archive. Super admin only.",
                 disabled: !superAdmin,
               },
             },

@@ -896,6 +896,7 @@ mod tests {
       link: None,
       git_ref: None,
       subpath: String::new(),
+      source_environments: Vec::new(),
       synced_commit: None,
       last_sync: None,
       last_error: None,

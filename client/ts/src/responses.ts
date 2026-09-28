@@ -92,6 +92,8 @@ export type ReadResponses = {
   ListArchivedEncryptionKeys: Types.ListArchivedEncryptionKeysResponse;
   GetEncryptionKey: Types.GetEncryptionKeyResponse;
   GetEncryptionKeyUsage: Types.GetEncryptionKeyUsageResponse;
+  WrapKey: Types.WrapKeyResponse;
+  UnwrapKey: Types.UnwrapKeyResponse;
 
   // ==== API KEY ====
   ListApiKeys: Types.ListApiKeysResponse;

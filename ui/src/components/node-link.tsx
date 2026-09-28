@@ -30,7 +30,7 @@ export default function NodeLink({ node }: NodeLinkProps) {
   }
 
   const Icon = ICONS[node.kind];
-  // A failing sync of a git sourced filesystem shows on every node
+  // A failing sync of a sourced filesystem shows on every node
   // below it (as on their pages); a file whose key is not loaded is
   // worse.
   const failing = syncFailing(filesystem);

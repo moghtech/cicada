@@ -164,7 +164,9 @@ CICADA_SYNC_INTERVAL=
 CICADA_WS_SILENCE_TIMEOUT_SECS=50
 CICADA_WS_RECONNECT_MAX_BACKOFF_SECS=300
 # Core's public key, to skip fetching it from Core's /public_key.
-# Default: fetched.
+# Default: fetched, and fetched again whenever Core refuses a
+# signature (a new Core key pair needs no change). A pinned key must
+# be updated when Core's key pair changes.
 CICADA_CORE_PUBLIC_KEY=
 # Skip TLS certificate validation of Core. Testing only: Core is then
 # not authenticated at all. Default: false

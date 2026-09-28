@@ -5,9 +5,10 @@ import { ConfigSwitch } from "mogh_ui";
 /**
  * A provider page's endpoint re-entry notice, at the top of its
  * Credential group (see [endpointReentry]): while the draft
- * changes an endpoint of a provider holding a credential, it says
- * the credential is needed again, and offers a super admin to send
- * the stored credential file path again. Nothing otherwise.
+ * changes an endpoint of a provider holding a credential (or a
+ * Cicada provider's credential id), it says the credential is
+ * needed again, and offers a super admin to send the stored
+ * credential file path again. Nothing otherwise.
  */
 export default function EndpointReentryNotice({
   reentry,
@@ -37,10 +38,15 @@ export default function EndpointReentryNotice({
    * another way out, or what the draft's credential still lacks. */
   hint?: string;
   /** What the new endpoint gets, shown for as long as the endpoint
-   * changes. */
+   * (or credential id) changes. */
   note?: string;
 }) {
   if (!reentry.required) return null;
+  // Why: an endpoint moves, or (Cicada) the remote api key / auth
+  // mode changes, which the stored credential belongs to.
+  const why = reentry.credentialIdChanged
+    ? "The API key or the auth mode is changing, and the stored credential belongs to the old one"
+    : "The endpoint is changing, and Core never sends the stored credential to a new endpoint";
   const files =
     storedFiles && superAdmin
       ? ", or send the credential file path again"
@@ -52,8 +58,7 @@ export default function EndpointReentryNotice({
       {!reentry.satisfied && (
         <Alert color="yellow" title="Enter the credential again">
           <Text size="sm">
-            The endpoint is changing, and Core never sends the stored credential
-            to a new endpoint: enter the {credential} again below
+            {why}: enter the {credential} again below
             {files}.{hint ? ` ${hint}` : ""}
           </Text>
         </Alert>
@@ -66,7 +71,11 @@ export default function EndpointReentryNotice({
       {storedFiles && superAdmin && (
         <ConfigSwitch
           label="Send the Credential File Path Again"
-          description="Keep reading the credential from the stored file path(s), and send it to the new endpoint."
+          description={
+            reentry.credentialIdChanged
+              ? "Keep reading the credential from the stored file path, which must hold the credential of the new API key or auth mode."
+              : "Keep reading the credential from the stored file path(s), and send it to the new endpoint."
+          }
           value={resend}
           onCheckedChange={onResend}
           disabled={resendDisabled}

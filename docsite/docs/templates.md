@@ -30,7 +30,7 @@ A reference ends at the mode's closing delimiter and splits at its first `:` (se
 
 Pick modes to avoid fighting the target format. Docker compose already uses `${VAR}` for its own substitution, so keep compose files on `Brackets`. A format where `[[...]]` is meaningful, like TOML section arrays, can use `CurlyBrackets` or `EnvVar` instead, or escape the literal occurrences.
 
-Set `Disabled` when a file should be delivered byte-for-byte as stored.
+Set `Disabled` when a file should be delivered byte-for-byte as stored. Files [rendered by another Cicada Core](./filesystems.md#raw-or-rendered-contents) are set to it for that reason: they arrive already interpolated, their escapes consumed.
 
 ## Which secrets are available
 

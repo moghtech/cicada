@@ -49,6 +49,34 @@ describe("endpointReentry", () => {
     ).toEqual({ required: true, satisfied: true });
   });
 
+  it("requires the credential for a changed Cicada credential id", () => {
+    expect(
+      endpointReentry({
+        changed: false,
+        holdsCredential: true,
+        resent: false,
+        credentialIdChanged: true,
+      }),
+    ).toEqual({ required: true, satisfied: false, credentialIdChanged: true });
+    expect(
+      endpointReentry({
+        changed: false,
+        holdsCredential: false,
+        resent: true,
+        credentialIdChanged: true,
+      }),
+    ).toEqual({ required: true, satisfied: true, credentialIdChanged: true });
+    // A moving endpoint is the reason given first (as on the server).
+    expect(
+      endpointReentry({
+        changed: true,
+        holdsCredential: true,
+        resent: false,
+        credentialIdChanged: true,
+      }),
+    ).toEqual({ required: true, satisfied: false });
+  });
+
   it("requires nothing without a change or a stored credential", () => {
     for (const [changed, holdsCredential] of [
       [false, true],

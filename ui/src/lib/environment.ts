@@ -45,6 +45,37 @@ export function validateEnvironmentName(name: string): string | null {
   return null;
 }
 
+/** The longest name Core takes, in utf-8 bytes. */
+export const MAX_NAME_BYTES = 255;
+
+/**
+ * Core's rule for a reference to an environment on another Cicada
+ * Core (a Cicada secret mapping's path, a Cicada filesystem
+ * source's remote environments): an id (`env_…`) or a path
+ * (`app/prod`), trimmed of surrounding whitespace and `/`, each
+ * segment an environment name without surrounding whitespace (Core
+ * refuses rather than rewrites one). Returns the error message to
+ * show, or null when the reference is valid.
+ */
+export function validateRemoteEnvironmentRef(reference: string): string | null {
+  const trimmed = reference.trim().replace(/^\/+|\/+$/g, "");
+  if (!trimmed) {
+    return "Name a remote environment, by id (env_…) or path (app/prod)";
+  }
+  for (const segment of trimmed.split("/")) {
+    if (!segment.trim()) return "A path segment cannot be empty";
+    const error = validateEnvironmentName(segment);
+    if (error) return `'${segment}': ${error}`;
+    if (segment.trim() !== segment) {
+      return `The segment '${segment}' carries surrounding whitespace`;
+    }
+    if (new TextEncoder().encode(segment).length > MAX_NAME_BYTES) {
+      return `The segment '${segment.slice(0, 16)}…' is longer than ${MAX_NAME_BYTES} bytes`;
+    }
+  }
+  return null;
+}
+
 /**
  * The link to an environment's page. The page reads the environment
  * with GetEnvironment, which takes an id or a path, so either routes;

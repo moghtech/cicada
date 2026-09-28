@@ -13,15 +13,18 @@ use cicada_client::{
 use mogh_error::anyhow::{Context as _, anyhow};
 use mogh_error::{AddStatusCode, AddStatusCodeError};
 use mogh_resolver::Resolve;
+use secrecy::ExposeSecret as _;
 
 use crate::{
   api::write::{
-    WriteArgs,
+    WriteArgs, credential_id_moved,
     encryption_key::{is_super_admin, super_admin_for},
-    endpoint_moved, ensure_credential_reentered,
-    ensure_host_path_allowed, restore_all_in_tx, trimmed,
+    endpoint_moved, ensure_credential_id_reentered,
+    ensure_credential_id_unchanged, ensure_credential_reentered,
+    ensure_host_path_allowed, ensure_probed_endpoint_unchanged,
+    merged_credential_id, restore_all_in_tx, trimmed,
   },
-  clients::{KeyCredential, ensure_endpoint_no_userinfo},
+  clients::{KeyCredential, cicada, ensure_endpoint_no_userinfo},
   db::{
     query::{
       self,
@@ -46,6 +49,7 @@ use crate::{
 /// cannot blank fields into a broken config.
 fn validate_kind_config(
   kind: KeyProviderKind,
+  endpoint: &str,
   auth_endpoint: Option<&str>,
   kms_id: Option<&str>,
   credential_id: Option<&str>,
@@ -80,6 +84,16 @@ fn validate_kind_config(
       }
     }
     KeyProviderKind::Vault => {}
+    KeyProviderKind::Cicada => {
+      // Another Cicada Core. http stays allowed like the other
+      // kinds, warned on: the wrapped key material transits on
+      // every wrap and unwrap.
+      cicada::ensure_cicada_endpoint(endpoint)?;
+      if let Some(credential_id) = credential_id {
+        cicada::validate_api_key_id(credential_id)
+          .status_code(StatusCode::BAD_REQUEST)?;
+      }
+    }
   }
   Ok(())
 }
@@ -211,7 +225,9 @@ fn validate_file_credential(
       }
       "'token_path' or 'certificate_path'"
     }
-    KeyProviderKind::Barbican | KeyProviderKind::Vault => {
+    KeyProviderKind::Barbican
+    | KeyProviderKind::Vault
+    | KeyProviderKind::Cicada => {
       if token_path.is_some() {
         return Ok(());
       }
@@ -553,9 +569,16 @@ impl Resolve<WriteArgs> for CreateKeyProvider {
         auth_endpoint = None;
         kms_id = None;
       }
+      KeyProviderKind::Cicada => {
+        // credential_id is the remote api key (unset = signing
+        // key mode).
+        auth_endpoint = None;
+        kms_id = None;
+      }
     }
     validate_kind_config(
       self.kind,
+      &endpoint,
       auth_endpoint.as_deref(),
       kms_id.as_deref(),
       credential_id.as_deref(),
@@ -571,6 +594,34 @@ impl Resolve<WriteArgs> for CreateKeyProvider {
       self.certificate,
       self.certificate_key,
     )?;
+    // A Cicada credential is parsed for its auth mode before
+    // anything reaches the remote, and stored canonical.
+    let inline = match inline {
+      Some(mut inline)
+        if matches!(self.kind, KeyProviderKind::Cicada) =>
+      {
+        if let Some(token) = &inline.token {
+          let canonical = cicada::canonical_credential(
+            credential_id.as_deref(),
+            token.expose_secret(),
+          )
+          .context("Invalid Cicada credential")
+          .status_code(StatusCode::BAD_REQUEST)?;
+          inline.token =
+            Some(secrecy::SecretString::from(canonical.to_string()));
+        }
+        Some(inline)
+      }
+      inline => inline,
+    };
+    if matches!(self.kind, KeyProviderKind::Cicada) {
+      cicada::warn_http(
+        &format!("Cicada key provider '{}'", self.name),
+        &endpoint,
+        credential_id.as_deref(),
+        "key material",
+      );
+    }
     let bootstrap = match (&inline, self.encryption_key) {
       (Some(inline), Some(id)) => {
         validate_inline_credential(
@@ -790,18 +841,21 @@ impl Resolve<WriteArgs> for UpdateKeyProvider {
     // Validate the merged config, so the update cannot blank
     // fields into a combination create would reject (clearing the
     // credential id on Barbican, which requires one, fails here).
+    let merged_id = merged_credential_id(
+      provider.credential_id.as_deref(),
+      self.credential_id.as_deref(),
+      clears.credential_id,
+    )
+    .map(str::to_string);
     validate_kind_config(
       provider.kind,
+      self.endpoint.as_deref().unwrap_or(&provider.endpoint),
       self
         .auth_endpoint
         .as_deref()
         .or(provider.auth_endpoint.as_deref()),
       provider.kms_id.as_deref(),
-      merged(
-        clears.credential_id,
-        self.credential_id.as_deref(),
-        provider.credential_id.as_deref(),
-      ),
+      merged_id.as_deref(),
     )?;
     let token_path = merged(
       clears.token_path,
@@ -824,6 +878,27 @@ impl Resolve<WriteArgs> for UpdateKeyProvider {
       self.certificate.take(),
       self.certificate_key.take(),
     )?;
+    let cicada_kind =
+      matches!(provider.kind, KeyProviderKind::Cicada);
+    // An inline Cicada credential is parsed against the merged
+    // credential id (the auth mode), and stored canonical. The
+    // locked row must still merge to that id (checked below).
+    let inline = match inline {
+      Some(mut inline) if cicada_kind => {
+        if let Some(token) = &inline.token {
+          let canonical = cicada::canonical_credential(
+            merged_id.as_deref(),
+            token.expose_secret(),
+          )
+          .context("Invalid Cicada credential")
+          .status_code(StatusCode::BAD_REQUEST)?;
+          inline.token =
+            Some(secrecy::SecretString::from(canonical.to_string()));
+        }
+        Some(inline)
+      }
+      inline => inline,
+    };
     let reentry = Reentry {
       inline: inline.is_some(),
       files: is_super_admin(client)
@@ -841,6 +916,22 @@ impl Resolve<WriteArgs> for UpdateKeyProvider {
       self.auth_endpoint.as_deref(),
       reentry,
     )?;
+    // Changing a Cicada provider's credential_id (the remote api
+    // key, or the auth mode) needs the credential again in the
+    // same request, like the secret / filesystem providers.
+    let credential_id_changed = cicada_kind
+      && credential_id_moved(
+        provider.credential_id.as_deref(),
+        self.credential_id.as_deref(),
+        clears.credential_id,
+      );
+    ensure_credential_id_reentered(
+      credential_id_changed,
+      reentry.inline || reentry.files,
+    )?;
+    let validated_credential_id = (cicada_kind
+      && (reentry.inline || reentry.files))
+      .then(|| merged_id.clone());
     // A new endpoint is sent only what the request carries: the
     // stored parts are not merged into its inline credential (an
     // OvhKms token sent alone replaces a stored certificate too).
@@ -935,6 +1026,46 @@ impl Resolve<WriteArgs> for UpdateKeyProvider {
       )?;
     }
 
+    // A Cicada provider moving to another endpoint or credential
+    // is verified like at create (another Core, and the credential
+    // authenticates there), before anything is stored. Whenever
+    // the probe fires, the rules above guarantee the request
+    // carries the credential (inline, or a super admin's
+    // token_path), so the stored one is never needed here.
+    let mut probed_endpoint = None;
+    if cicada_kind
+      && (repoint
+        || reentry.inline
+        || reentry.files
+        || credential_id_changed)
+    {
+      let endpoint = self
+        .endpoint
+        .clone()
+        .unwrap_or_else(|| provider.endpoint.clone());
+      cicada::warn_http(
+        &format!("Cicada key provider '{}'", provider.name),
+        &endpoint,
+        merged_id.as_deref(),
+        "key material",
+      );
+      let candidate = KeyProviderRecord {
+        id: KeyProviderId(String::new()),
+        endpoint: endpoint.clone(),
+        credential_id: merged_id.clone(),
+        credential_set: false,
+        token_path: token_path.map(str::to_string),
+        ..provider.clone()
+      };
+      probed_endpoint = Some(endpoint);
+      probe_key_provider(&candidate, inline.clone())
+        .await
+        .map_err(|e| {
+          e.error.context("Key provider verification failed")
+        })
+        .status_code(StatusCode::BAD_REQUEST)?;
+    }
+
     let bootstrap_id = self.encryption_key.take();
     let credential = if let Some(inline) = inline {
       let bootstrap_id = bootstrap_id
@@ -989,12 +1120,13 @@ impl Resolve<WriteArgs> for UpdateKeyProvider {
       matches!(credential, UpdateCredential::Inline(_, _, Some(_)));
     let (endpoint, auth_endpoint) =
       (self.endpoint.clone(), self.auth_endpoint.clone());
+    let request_credential_id = self.credential_id.clone();
     let paths = [
       self.token_path.clone(),
       self.certificate_path.clone(),
       self.certificate_key_path.clone(),
     ];
-    query::key_provider::update_key_provider(
+    let updated = query::key_provider::update_key_provider(
       self,
       credential,
       clears,
@@ -1053,11 +1185,46 @@ impl Resolve<WriteArgs> for UpdateKeyProvider {
             .status_code(StatusCode::CONFLICT),
           );
         }
+        if cicada_kind {
+          // The credential id rules, again on the locked row: a
+          // changed id still needs the credential in this request,
+          // the id the credential was parsed (and probed) under
+          // must still be the merged result, and the endpoint the
+          // probe verified must still be the row's.
+          ensure_credential_id_reentered(
+            credential_id_moved(
+              stored.credential_id.as_deref(),
+              request_credential_id.as_deref(),
+              clears.credential_id,
+            ),
+            reentry.inline || reentry.files,
+          )?;
+          ensure_credential_id_unchanged(
+            validated_credential_id.as_ref().map(|id| id.as_deref()),
+            merged_credential_id(
+              stored.credential_id.as_deref(),
+              request_credential_id.as_deref(),
+              clears.credential_id,
+            ),
+          )?;
+          ensure_probed_endpoint_unchanged(
+            probed_endpoint.as_deref(),
+            endpoint.as_deref(),
+            &stored.endpoint,
+          )?;
+        }
         Ok(())
       },
       validate_updated_provider,
     )
-    .await
+    .await?;
+    // Tokens minted under the old credential / endpoint are
+    // forgotten (and revoked best-effort) once the change is
+    // committed.
+    if cicada_kind && !unchanged_connection {
+      cicada::forget_tokens(&updated.id.0);
+    }
+    Ok(updated)
   }
 }
 
@@ -1251,7 +1418,13 @@ impl Resolve<WriteArgs> for DeleteKeyProvider {
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
-    query::key_provider::delete_key_provider(self.id.0).await
+    let id = self.id.0.clone();
+    let provider =
+      query::key_provider::delete_key_provider(self.id.0).await?;
+    // Forgotten on archive like the other Cicada provider kinds
+    // (a no-op for the other kinds).
+    cicada::forget_tokens(&id);
+    Ok(provider)
   }
 }
 
@@ -1271,7 +1444,14 @@ impl Resolve<WriteArgs> for BatchDeleteKeyProviders {
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
-    query::key_provider::batch_delete_key_providers(self.ids).await
+    let ids = self.ids.clone();
+    let response =
+      query::key_provider::batch_delete_key_providers(self.ids)
+        .await?;
+    for id in &ids {
+      cicada::forget_tokens(&id.0);
+    }
+    Ok(response)
   }
 }
 
@@ -1291,7 +1471,11 @@ impl Resolve<WriteArgs> for RestoreKeyProvider {
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
-    query::key_provider::restore_key_provider(self.id).await
+    let id = self.id.0.clone();
+    let provider =
+      query::key_provider::restore_key_provider(self.id).await?;
+    cicada::forget_tokens(&id);
+    Ok(provider)
   }
 }
 
@@ -1311,9 +1495,14 @@ impl Resolve<WriteArgs> for BatchRestoreKeyProviders {
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
-    restore_all_in_tx(self.ids, |tx, id| {
+    let ids = self.ids.clone();
+    let response = restore_all_in_tx(self.ids, |tx, id| {
       Box::pin(query::key_provider::restore_key_provider_on(tx, id))
     })
-    .await
+    .await?;
+    for id in &ids {
+      cicada::forget_tokens(&id.0);
+    }
+    Ok(response)
   }
 }

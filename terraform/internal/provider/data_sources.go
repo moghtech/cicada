@@ -79,11 +79,12 @@ func (d *filesystemDataSource) Schema(_ context.Context, _ datasource.SchemaRequ
 			"interpolation":       computedString("Default interpolation mode."),
 			"encryption_key":      computedString("Default encryption key id."),
 			"unrotated_nodes":     computedInt64("The number of nodes (archived included) still encrypted under a key other than `encryption_key`. Nonzero marks an unfinished / failed key rotation."),
-			"filesystem_provider": computedString("The filesystem provider (git host) this filesystem sources its content from, or null for a hand-managed one."),
-			"repo":                computedString("The source repository path on the provider, appended to its endpoint to form the clone URL, or null."),
-			"link":                computedString("The full URL of the source repository (the provider's endpoint joined with `repo`), or null for a hand-managed filesystem."),
-			"git_ref":             computedString("The branch / tag synced from, or null (the remote HEAD)."),
-			"subpath":             computedString("The repo subfolder — or single file — the filesystem materializes (empty: the repo root)."),
+			"filesystem_provider": computedString("The filesystem provider (a git host, or another Cicada Core) this filesystem sources its content from, or null for a hand-managed one."),
+			"repo":                computedString("The source on the provider (a git repository path, appended to its endpoint to form the clone URL, or the remote filesystem of a `Cicada` provider, by id or name), or null."),
+			"link":                computedString("The full URL of the source repository (the provider's endpoint joined with `repo`), or the remote filesystem's page on the remote Core (`Cicada`), or null for a hand-managed filesystem."),
+			"git_ref":             computedString("The branch / tag synced from (`Git` providers), or null (the remote HEAD)."),
+			"subpath":             computedString("The source subfolder — or single file — the filesystem materializes (empty: the source root)."),
+			"source_environments": computedStringList("`Cicada` sources: the remote environments the remote Core renders the files with, in order (empty: raw files, interpolated locally)."),
 			"created_at":          computedString("Creation time (ISO 8601)."),
 			"updated_at":          computedString("Last update time (ISO 8601)."),
 		},
@@ -109,7 +110,7 @@ func (d *filesystemDataSource) Read(ctx context.Context, req datasource.ReadRequ
 		res.Diagnostics.AddError("Failed to read filesystem", err.Error())
 		return
 	}
-	m.fromApi(&fs)
+	m.fromApi(ctx, &fs, &res.Diagnostics)
 	res.Diagnostics.Append(res.State.Set(ctx, &m)...)
 }
 
@@ -512,6 +513,7 @@ type encryptionKeyDataSourceModel struct {
 	KeyId               types.String `tfsdk:"key_id"`
 	Default             types.Bool   `tfsdk:"default"`
 	App                 types.Bool   `tfsdk:"app"`
+	Kms                 types.Bool   `tfsdk:"kms"`
 	UnrotatedAppSecrets types.Int64  `tfsdk:"unrotated_app_secrets"`
 	Initialized         types.Bool   `tfsdk:"initialized"`
 	CreatedAt           types.String `tfsdk:"created_at"`
@@ -531,10 +533,11 @@ func (d *encryptionKeyDataSource) Schema(_ context.Context, _ datasource.SchemaR
 			"kind":                  computedString("`Memory`, `Disk`, `Database` or `External` (a key living in the KMS of a `cicada_key_provider`)."),
 			"cipher":                computedString("The AEAD cipher new data under the key is encrypted with: `XChaCha20Poly1305` or `Aes256Gcm`."),
 			"path":                  computedString("`Disk` kind only: path to the key file on the Cicada Core host. Null for `External` keys (the location in the KMS is never returned)."),
-			"key_provider":          computedString("`External` kind only: the key provider (`keyprov_...`) holding the KMS connection and credential; its kind (`OvhKms`, `Barbican` or `Vault`) decides where the key lives."),
-			"key_id":                computedString("`External` kind on an `OvhKms` key provider only: the service key id (UUID) wrapping the master key."),
+			"key_provider":          computedString("`External` kind only: the key provider (`keyprov_...`) holding the KMS connection and credential; its kind (`OvhKms`, `Barbican`, `Vault` or `Cicada`) decides where the key lives."),
+			"key_id":                computedString("`External` kind on an `OvhKms` or `Cicada` key provider only: the service key id (UUID), or the remote encryption key (id or name), wrapping the master key."),
 			"default":               computedBool("Whether the key is the explicit default for newly encrypted data."),
 			"app":                   computedBool("Whether the key is the app key, the one every app secret (users' TOTP secrets, login providers' client secrets) rests under."),
+			"kms":                   computedBool("Whether the key serves the WrapKey / UnwrapKey api: other Cicada Cores (`Cicada` kind key providers) wrap their keys under it. Survives the archive."),
 			"unrotated_app_secrets": computedInt64("On the app key: the number of app secrets still resting under another key. Nonzero marks an unfinished / failed move onto it; 0 on every other key."),
 			"initialized":           computedBool("Whether the key is currently loaded in Core memory (`Memory` keys need initialization after restart; `External` keys load themselves from the KMS on first use). Always true for `Disk` / `Database` keys."),
 			"created_at":            computedString("Creation time (ISO 8601)."),
@@ -568,6 +571,7 @@ func (d *encryptionKeyDataSource) Read(ctx context.Context, req datasource.ReadR
 	m.KeyId = types.StringPointerValue(key.KeyId)
 	m.Default = types.BoolValue(key.Default)
 	m.App = types.BoolValue(key.App)
+	m.Kms = types.BoolValue(key.Kms)
 	m.UnrotatedAppSecrets = types.Int64Value(key.UnrotatedAppSecrets)
 	m.Initialized = initializedValue(key)
 	m.CreatedAt = types.StringValue(key.CreatedAt)
@@ -609,11 +613,11 @@ func (d *keyProviderDataSource) Schema(_ context.Context, _ datasource.SchemaReq
 		Attributes: map[string]schema.Attribute{
 			"id":                   lookupString("The key provider id (`keyprov_...`)."),
 			"name":                 lookupString("The key provider name."),
-			"kind":                 computedString("`OvhKms`, `Barbican` or `Vault` (also OpenBao)."),
-			"endpoint":             computedString("The KMS endpoint."),
+			"kind":                 computedString("`OvhKms`, `Barbican`, `Vault` (also OpenBao) or `Cicada` (another Cicada Core)."),
+			"endpoint":             computedString("The KMS endpoint (`Cicada` kind: the remote Core's address)."),
 			"auth_endpoint":        computedString("`Barbican` kind only: the Keystone identity endpoint."),
 			"kms_id":               computedString("`OvhKms` kind only: the KMS (okms) domain id (UUID)."),
-			"credential_id":        computedString("`Barbican` kind: the Keystone application credential id (UUID). `Vault` kind: the AppRole role id (when AppRole auth is used)."),
+			"credential_id":        computedString("`Barbican` kind: the Keystone application credential id (UUID). `Vault` kind: the AppRole role id (when AppRole auth is used). `Cicada` kind: the remote api key (`K_..._K`; null in signing key mode)."),
 			"credential_set":       computedBool("Whether an inline KMS credential is stored (encrypted) on the Cicada database. The credential itself is never returned."),
 			"encryption_key":       computedString("The bootstrap key (any kind) the inline credential is encrypted under, when one is stored."),
 			"token_path":           computedString("Path to the credential file on the Cicada Core host, when no inline credential is stored."),
@@ -690,10 +694,10 @@ func (d *secretProviderDataSource) Schema(_ context.Context, _ datasource.Schema
 		Attributes: map[string]schema.Attribute{
 			"id":             lookupString("The secret provider id (`secprov_...`)."),
 			"name":           lookupString("The secret provider name."),
-			"kind":           computedString("`Vault` (also OpenBao) or `Barbican`."),
-			"endpoint":       computedString("The remote store endpoint."),
+			"kind":           computedString("`Vault` (also OpenBao), `Barbican` or `Cicada` (another Cicada Core)."),
+			"endpoint":       computedString("The remote store endpoint (for `Cicada`, the remote Core's address)."),
 			"auth_endpoint":  computedString("`Barbican` kind only: the Keystone identity endpoint."),
-			"credential_id":  computedString("`Vault` kind: the AppRole role id (when AppRole auth is used). `Barbican` kind: the Keystone application credential id (UUID)."),
+			"credential_id":  computedString("`Vault` kind: the AppRole role id (when AppRole auth is used). `Barbican` kind: the Keystone application credential id (UUID). `Cicada` kind: the remote api key (`K_..._K`) of api key auth, or null for signing key auth."),
 			"credential_set": computedBool("Whether an inline credential is stored (encrypted) on the Cicada database. The credential itself is never returned."),
 			"encryption_key": computedString("The encryption key the inline credential is encrypted under, when one is stored."),
 			"token_path":     computedString("Path to the credential file on the Cicada Core host, when no inline credential is stored."),
@@ -776,9 +780,9 @@ func (d *secretMappingDataSource) Schema(_ context.Context, _ datasource.SchemaR
 				MarkdownDescription: "The mapping's place in the environment's fallback chain.",
 				Computed:            true,
 			},
-			"mode": computedString("`Map` (one remote secret holds the name -> value map) or " +
-				"`Path` (a remote secret per name)."),
-			"path":       computedString("The remote location names resolve under."),
+			"mode": computedString("`Map` (one remote secret holds the name -> value map; on a `Cicada` " +
+				"provider, one remote environment) or `Path` (a remote secret per name)."),
+			"path":       computedString("The remote location names resolve under (on a `Cicada` provider, the remote environment, by id or path)."),
 			"field":      computedString("`Vault` providers, `Path` mode only: the key within each fetched KV secret."),
 			"created_at": computedString("Creation time (ISO 8601)."),
 			"updated_at": computedString("Last update time (ISO 8601)."),
@@ -851,6 +855,7 @@ type filesystemProviderDataSourceModel struct {
 	Name             types.String `tfsdk:"name"`
 	Kind             types.String `tfsdk:"kind"`
 	Endpoint         types.String `tfsdk:"endpoint"`
+	CredentialId     types.String `tfsdk:"credential_id"`
 	PollIntervalSecs types.Int64  `tfsdk:"poll_interval_secs"`
 	CredentialSet    types.Bool   `tfsdk:"credential_set"`
 	EncryptionKey    types.String `tfsdk:"encryption_key"`
@@ -870,12 +875,13 @@ func (d *filesystemProviderDataSource) Schema(_ context.Context, _ datasource.Sc
 		Attributes: map[string]schema.Attribute{
 			"id":                 lookupString("The filesystem provider id (`fsprov_...`)."),
 			"name":               lookupString("The filesystem provider name."),
-			"kind":               computedString("The provider kind (`Git`)."),
-			"endpoint":           computedString("The base URL repository paths are appended to: an https URL, eg. `https://github.com`, or a local path / `file://` URL on the Cicada Core host."),
+			"kind":               computedString("The provider kind: `Git` (a git host) or `Cicada` (another Cicada Core)."),
+			"endpoint":           computedString("`Git` kind: the base URL repository paths are appended to: an https URL, eg. `https://github.com`, or a local path / `file://` URL on the Cicada Core host. `Cicada` kind: the remote Core's http(s) address."),
+			"credential_id":      computedString("`Cicada` kind: the remote api key (`K_..._K`) of api key auth, or null for signing key auth. Null for `Git`."),
 			"poll_interval_secs": computedInt64("Seconds between automatic syncs; `0` syncs only on a manual Refresh."),
-			"credential_set":     computedBool("Whether an inline https token is stored (encrypted) on the Cicada database. The token itself is never returned."),
-			"encryption_key":     computedString("The encryption key the inline token is encrypted under, when one is stored."),
-			"token_path":         computedString("Path to the token file on the Cicada Core host, when no inline token is stored."),
+			"credential_set":     computedBool("Whether an inline credential (a git https token, or a Cicada api secret / signing key) is stored (encrypted) on the Cicada database. The credential itself is never returned."),
+			"encryption_key":     computedString("The encryption key the inline credential is encrypted under, when one is stored."),
+			"token_path":         computedString("Path to the credential file on the Cicada Core host, when no inline credential is stored."),
 			"last_sync":          computedString("When the provider's sourced filesystems last synced (ISO 8601), or null."),
 			"created_at":         computedString("Creation time (ISO 8601)."),
 			"updated_at":         computedString("Last update time (ISO 8601)."),
@@ -903,6 +909,7 @@ func (d *filesystemProviderDataSource) Read(ctx context.Context, req datasource.
 	m.Name = types.StringValue(provider.Name)
 	m.Kind = types.StringValue(provider.Kind)
 	m.Endpoint = types.StringValue(provider.Endpoint)
+	m.CredentialId = types.StringPointerValue(provider.CredentialId)
 	m.PollIntervalSecs = types.Int64Value(provider.PollIntervalSecs)
 	m.CredentialSet = types.BoolValue(provider.CredentialSet)
 	m.EncryptionKey = types.StringPointerValue(provider.EncryptionKey)

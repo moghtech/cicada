@@ -5,7 +5,8 @@ use cicada_client::{
     EncryptedData,
     encryption_key::EncryptionKeyId,
     filesystem_provider::{
-      FilesystemProviderId, FilesystemProviderRecord,
+      FilesystemProviderId, FilesystemProviderKind,
+      FilesystemProviderRecord,
     },
     typeid::ResourceId as _,
   },
@@ -16,11 +17,17 @@ use mogh_resolver::Resolve;
 
 use crate::{
   api::write::{
-    WriteArgs, encryption_key::is_super_admin, endpoint_moved,
-    ensure_credential_reentered, ensure_host_path_allowed,
-    restore_all_in_tx, trimmed,
+    WriteArgs, credential_id_moved, encryption_key::is_super_admin,
+    endpoint_moved, ensure_credential_id_reentered,
+    ensure_credential_id_unchanged, ensure_credential_reentered,
+    ensure_host_path_allowed, ensure_probed_endpoint_unchanged,
+    merged_credential_id, restore_all_in_tx, trimmed,
   },
-  clients::ensure_endpoint_no_userinfo,
+  clients::{
+    ProviderCredential,
+    cicada::{self as cicada_client_rules, forget_tokens},
+    ensure_endpoint_no_userinfo,
+  },
   db::{
     query::{
       self,
@@ -34,10 +41,69 @@ use crate::{
   encryption::{
     encrypt_data, rotate_encryption_key, rotate_envelope_key,
   },
-  filesystem_providers::{
-    probe_repo, remove_cache, sync_lock, sync_provider,
-  },
+  filesystem_providers::{cicada, git, sync_lock, sync_provider},
 };
+
+/// The endpoint rule of a provider kind: Cicada endpoints are
+/// http(s) urls of another Core (never a local path, even for a
+/// super admin; http allowed like for Cicada secret providers, with
+/// a warning); git endpoints refuse http, and those that are not
+/// https take a super admin.
+fn ensure_kind_endpoint(
+  client: &crate::auth::middleware::Client,
+  kind: FilesystemProviderKind,
+  endpoint: &str,
+  current: Option<&str>,
+) -> mogh_error::Result<()> {
+  ensure_endpoint_no_userinfo(endpoint)?;
+  match kind {
+    FilesystemProviderKind::Git => {
+      ensure_endpoint_not_http(endpoint)?;
+      ensure_endpoint_allowed(client, endpoint, current)
+    }
+    FilesystemProviderKind::Cicada => {
+      cicada_client_rules::ensure_cicada_endpoint(endpoint)
+    }
+  }
+}
+
+/// A `credential_id` on a provider kind: the remote api key of a
+/// Cicada provider; git carries none (400).
+fn ensure_kind_credential_id(
+  kind: FilesystemProviderKind,
+  credential_id: Option<&str>,
+) -> mogh_error::Result<()> {
+  let Some(credential_id) = credential_id else {
+    return Ok(());
+  };
+  match kind {
+    FilesystemProviderKind::Git => Err(
+      anyhow!("'credential_id' only applies to Cicada providers")
+        .status_code(StatusCode::BAD_REQUEST),
+    ),
+    FilesystemProviderKind::Cicada => {
+      cicada_client_rules::validate_api_key_id(credential_id)
+        .status_code(StatusCode::BAD_REQUEST)
+    }
+  }
+}
+
+/// A Cicada credential, parsed for the auth mode `credential_id`
+/// selects, in its canonical stored form.
+fn canonical_cicada_credential(
+  credential_id: Option<&str>,
+  credential: &str,
+) -> mogh_error::Result<String> {
+  Ok(
+    cicada_client_rules::canonical_credential(
+      credential_id,
+      credential,
+    )
+    .context("Invalid Cicada credential")
+    .status_code(StatusCode::BAD_REQUEST)?
+    .to_string(),
+  )
+}
 
 /// The default automatic sync interval, in seconds.
 const DEFAULT_POLL_INTERVAL_SECS: u64 = 300;
@@ -128,16 +194,14 @@ impl Resolve<WriteArgs> for CreateFilesystemProvider {
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
 
-    let kind = self.kind.unwrap_or(
-      cicada_client::entities::filesystem_provider::FilesystemProviderKind::Git,
-    );
+    let kind = self.kind.unwrap_or(FilesystemProviderKind::Git);
     let endpoint = trimmed(Some(self.endpoint))
       .context("Filesystem provider requires 'endpoint'")
       .status_code(StatusCode::BAD_REQUEST)?;
     let endpoint = endpoint.trim_end_matches('/').to_string();
-    ensure_endpoint_not_http(&endpoint)?;
-    ensure_endpoint_no_userinfo(&endpoint)?;
-    ensure_endpoint_allowed(client, &endpoint, None)?;
+    ensure_kind_endpoint(client, kind, &endpoint, None)?;
+    let credential_id = trimmed(self.credential_id);
+    ensure_kind_credential_id(kind, credential_id.as_deref())?;
     let credential = self.credential.filter(|c| !c.is_empty());
     let token_path = trimmed(self.token_path);
     ensure_host_path_allowed(
@@ -166,8 +230,57 @@ impl Resolve<WriteArgs> for CreateFilesystemProvider {
           .poll_interval_secs
           .unwrap_or(DEFAULT_POLL_INTERVAL_SECS),
       )?;
+    let credential = match kind {
+      FilesystemProviderKind::Git => credential,
+      FilesystemProviderKind::Cicada => {
+        let credential = match (credential, &token_path) {
+          (Some(credential), _) => Some(canonical_cicada_credential(
+            credential_id.as_deref(),
+            &credential,
+          )?),
+          (None, Some(_)) => None,
+          (None, None) => {
+            return Err(
+              anyhow!(
+                "Cicada filesystem providers require a credential: \
+                'credential' (stored encrypted on the database) or \
+                'token_path' (credential file on the Core host)"
+              )
+              .status_code(StatusCode::BAD_REQUEST),
+            );
+          }
+        };
+        // The remote Core names every source, so the connection is
+        // verified now: another Core (not this one), and the
+        // credential authenticates there.
+        cicada::probe_candidate(
+          &endpoint,
+          credential_id.as_deref(),
+          match (&credential, &token_path) {
+            (Some(credential), _) => ProviderCredential::Inline(
+              secrecy::SecretString::from(credential.clone()),
+            ),
+            (None, token_path) => ProviderCredential::File(
+              token_path.clone().unwrap_or_default(),
+            ),
+          },
+        )
+        .await
+        .map_err(|e| {
+          e.error.context("Filesystem provider verification failed")
+        })
+        .status_code(StatusCode::BAD_REQUEST)?;
+        cicada_client_rules::warn_http(
+          &format!("Cicada filesystem provider '{}'", self.name),
+          &endpoint,
+          credential_id.as_deref(),
+          "file contents",
+        );
+        credential
+      }
+    };
 
-    // The provider names no repository, so there is nothing to
+    // A git provider names no repository, so there is nothing to
     // probe yet: the endpoint / credential are verified when a
     // filesystem sources a repository (or via
     // TestFilesystemProvider). The id is generated up front so
@@ -200,6 +313,7 @@ impl Resolve<WriteArgs> for CreateFilesystemProvider {
         name: self.name,
         kind,
         endpoint,
+        credential_id,
         poll_interval_secs,
         token_path,
         encryption_key,
@@ -252,6 +366,29 @@ impl Resolve<WriteArgs> for UpdateFilesystemProvider {
     )?;
     let clear_credential =
       self.clear_credential.take().unwrap_or_default();
+    let cicada_kind = provider.kind == FilesystemProviderKind::Cicada;
+    if cicada_kind && clear_credential {
+      return Err(
+        anyhow!(
+          "Cicada filesystem providers always hold a credential: \
+          'clear_credential' does not apply"
+        )
+        .status_code(StatusCode::BAD_REQUEST),
+      );
+    }
+    // An empty string clears the credential id (an absent field
+    // leaves it unchanged); on a git provider, where none is ever
+    // set, that is a no-op.
+    let clear_credential_id = cicada_kind
+      && self
+        .credential_id
+        .as_deref()
+        .is_some_and(|id| id.trim().is_empty());
+    self.credential_id = trimmed(self.credential_id);
+    ensure_kind_credential_id(
+      provider.kind,
+      self.credential_id.as_deref(),
+    )?;
     if credential.is_some() && self.token_path.is_some() {
       return Err(
         anyhow!("Provide only one of 'credential' / 'token_path'")
@@ -269,10 +406,9 @@ impl Resolve<WriteArgs> for UpdateFilesystemProvider {
       );
     }
     if let Some(endpoint) = &self.endpoint {
-      ensure_endpoint_not_http(endpoint)?;
-      ensure_endpoint_no_userinfo(endpoint)?;
-      ensure_endpoint_allowed(
+      ensure_kind_endpoint(
         client,
+        provider.kind,
         endpoint,
         Some(provider.endpoint.as_str()),
       )?;
@@ -287,6 +423,78 @@ impl Resolve<WriteArgs> for UpdateFilesystemProvider {
       self.endpoint.as_deref(),
       reentered,
     )?;
+    let merged_id = merged_credential_id(
+      provider.credential_id.as_deref(),
+      self.credential_id.as_deref(),
+      clear_credential_id,
+    )
+    .map(str::to_string);
+    let credential_id_changed = cicada_kind
+      && credential_id_moved(
+        provider.credential_id.as_deref(),
+        self.credential_id.as_deref(),
+        clear_credential_id,
+      );
+    ensure_credential_id_reentered(credential_id_changed, reentered)?;
+    // An inline Cicada credential is parsed against the merged
+    // credential id (the auth mode), and stored canonical. The
+    // locked row must still merge to that id.
+    let validated_credential_id =
+      (cicada_kind && reentered).then(|| merged_id.clone());
+    let credential = match credential {
+      Some(credential) if cicada_kind => {
+        Some(canonical_cicada_credential(
+          merged_id.as_deref(),
+          &credential,
+        )?)
+      }
+      credential => credential,
+    };
+    // A Cicada provider moving to another endpoint or credential is
+    // verified like at create, before anything is stored.
+    let mut probed_endpoint = None;
+    if cicada_kind
+      && (endpoint_moved(
+        self.endpoint.as_deref(),
+        Some(&provider.endpoint),
+      ) || reentered
+        || credential_id_changed)
+    {
+      let probe_credential = match (&credential, &self.token_path) {
+        (Some(credential), _) => ProviderCredential::Inline(
+          secrecy::SecretString::from(credential.clone()),
+        ),
+        (None, Some(token_path)) => {
+          ProviderCredential::File(token_path.clone())
+        }
+        (None, None) => ProviderCredential::Inline(
+          crate::filesystem_providers::resolve_token(&provider)
+            .await?
+            .context(
+              "Cicada filesystem providers require a credential",
+            )?,
+        ),
+      };
+      let endpoint =
+        self.endpoint.as_deref().unwrap_or(&provider.endpoint);
+      probed_endpoint = Some(endpoint.to_string());
+      cicada_client_rules::warn_http(
+        &format!("Cicada filesystem provider '{}'", provider.name),
+        endpoint,
+        merged_id.as_deref(),
+        "file contents",
+      );
+      cicada::probe_candidate(
+        endpoint,
+        merged_id.as_deref(),
+        probe_credential,
+      )
+      .await
+      .map_err(|e| {
+        e.error.context("Filesystem provider verification failed")
+      })
+      .status_code(StatusCode::BAD_REQUEST)?;
+    }
     let encryption_key = self.encryption_key.take();
     if encryption_key.is_some() && credential.is_none() {
       return Err(
@@ -327,15 +535,20 @@ impl Resolve<WriteArgs> for UpdateFilesystemProvider {
       self.endpoint.as_deref(),
       self.token_path.as_deref(),
       &credential,
+    ) || credential_id_changed;
+    let (endpoint, token_path, credential_id) = (
+      self.endpoint.clone(),
+      self.token_path.clone(),
+      self.credential_id.clone(),
     );
-    let (endpoint, token_path) =
-      (self.endpoint.clone(), self.token_path.clone());
     let updated =
       query::filesystem_provider::update_filesystem_provider(
         UpdateFilesystemProviderQuery {
           id: self.id,
           name: self.name,
           endpoint: self.endpoint,
+          credential_id: self.credential_id,
+          clear_credential_id,
           poll_interval_secs,
           token_path: self.token_path,
         },
@@ -350,8 +563,9 @@ impl Resolve<WriteArgs> for UpdateFilesystemProvider {
             stored.token_path.as_deref(),
           )?;
           if let Some(endpoint) = &endpoint {
-            ensure_endpoint_allowed(
+            ensure_kind_endpoint(
               client,
+              stored.kind,
               endpoint,
               Some(stored.endpoint.as_str()),
             )?;
@@ -360,10 +574,39 @@ impl Resolve<WriteArgs> for UpdateFilesystemProvider {
             stored,
             endpoint.as_deref(),
             reentered,
-          )
+          )?;
+          if cicada_kind {
+            ensure_credential_id_reentered(
+              credential_id_moved(
+                stored.credential_id.as_deref(),
+                credential_id.as_deref(),
+                clear_credential_id,
+              ),
+              reentered,
+            )?;
+            ensure_credential_id_unchanged(
+              validated_credential_id
+                .as_ref()
+                .map(|validated| validated.as_deref()),
+              merged_credential_id(
+                stored.credential_id.as_deref(),
+                credential_id.as_deref(),
+                clear_credential_id,
+              ),
+            )?;
+            ensure_probed_endpoint_unchanged(
+              probed_endpoint.as_deref(),
+              endpoint.as_deref(),
+              &stored.endpoint,
+            )?;
+          }
+          Ok(())
         },
       )
       .await?;
+    // Before the resync: its remote calls must not reuse a token of
+    // the old endpoint / credential.
+    forget_tokens(&updated.id.0);
     if resync && updated.archived.is_none() {
       // Best effort: failures land in the source statuses instead
       // of failing the update.
@@ -595,15 +838,26 @@ impl Resolve<WriteArgs> for TestFilesystemProvider {
     let provider =
       query::filesystem_provider::get_filesystem_provider(&self.id.0)
         .await?;
-    let repo =
-      crate::filesystem_providers::validate_repo(&self.repo)?;
-    let refs = probe_repo(&provider, &repo).await.map_err(|e| {
-      e.error.context(format!(
-        "Filesystem provider '{}' verification failed for \
+    if provider.kind == FilesystemProviderKind::Cicada {
+      cicada::test_provider(&provider, &self.repo).await.map_err(
+        |e| {
+          e.error.context(format!(
+            "Filesystem provider '{}' verification failed",
+            provider.name
+          ))
+        },
+      )?;
+      return Ok(TestFilesystemProviderResponse { refs: Vec::new() });
+    }
+    let repo = git::validate_repo(&self.repo)?;
+    let refs =
+      git::probe_repo(&provider, &repo).await.map_err(|e| {
+        e.error.context(format!(
+          "Filesystem provider '{}' verification failed for \
           repository '{repo}'",
-        provider.name
-      ))
-    })?;
+          provider.name
+        ))
+      })?;
     Ok(TestFilesystemProviderResponse {
       refs: refs.into_iter().map(|(name, _)| name).collect(),
     })
@@ -629,6 +883,7 @@ impl Resolve<WriteArgs> for DeleteFilesystemProvider {
     let provider =
       query::filesystem_provider::get_filesystem_provider(&self.id.0)
         .await?;
+    forget_tokens(&provider.id.0);
     if provider.archived.is_none() {
       // First delete archives; sources (and the cache) are kept.
       return query::filesystem_provider::delete_filesystem_provider(
@@ -647,7 +902,7 @@ impl Resolve<WriteArgs> for DeleteFilesystemProvider {
       )
       .await?;
     drop(guard);
-    remove_cache(&purged.id.0).await;
+    git::remove_cache(&purged.id.0).await;
     Ok(purged)
   }
 }
@@ -685,6 +940,9 @@ impl Resolve<WriteArgs> for BatchDeleteFilesystemProviders {
     for id in &purging {
       guards.push(sync_lock(id).lock_owned().await);
     }
+    for id in &self.ids {
+      forget_tokens(&id.0);
+    }
     let deleted =
       query::filesystem_provider::batch_delete_filesystem_providers(
         self.ids,
@@ -692,7 +950,7 @@ impl Resolve<WriteArgs> for BatchDeleteFilesystemProviders {
       .await?;
     drop(guards);
     for id in &purging {
-      remove_cache(id).await;
+      git::remove_cache(id).await;
     }
     Ok(deleted)
   }
@@ -714,6 +972,7 @@ impl Resolve<WriteArgs> for RestoreFilesystemProvider {
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
+    forget_tokens(&self.id.0);
     query::filesystem_provider::restore_filesystem_provider(self.id)
       .await
   }
@@ -735,6 +994,9 @@ impl Resolve<WriteArgs> for BatchRestoreFilesystemProviders {
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
+    for id in &self.ids {
+      forget_tokens(&id.0);
+    }
     restore_all_in_tx(self.ids, |tx, id| {
       Box::pin(
         query::filesystem_provider::restore_filesystem_provider_on(

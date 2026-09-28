@@ -22,9 +22,9 @@ use serde_json::Value;
 use crate::{
   api::audit::{self, AuditTarget},
   auth::middleware::Client,
+  clients::vault::DEFAULT_FIELD,
   db::query,
   permission::SecretAccess,
-  secret_providers::DEFAULT_VAULT_FIELD,
 };
 
 use super::{
@@ -124,7 +124,7 @@ pub(super) async fn write_secret(
   else {
     return Err(VaultError::bad_request(format!(
       "cicada secrets hold a single value: send \
-       {{\"data\": {{\"{DEFAULT_VAULT_FIELD}\": ...}}}} or a \
+       {{\"data\": {{\"{DEFAULT_FIELD}\": ...}}}} or a \
        single entry map",
     )));
   };

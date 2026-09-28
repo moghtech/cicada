@@ -7,18 +7,19 @@ use crate::entities::{
   filesystem_provider::FilesystemProviderId,
 };
 
-/// A filesystem, optionally populated from an external git
-/// source: `provider` + `repo` (with optional `git_ref` /
-/// `subpath`) point at a repository on a filesystem provider,
-/// materialized by sync (see
+/// A filesystem, optionally populated from an external source:
+/// `provider` + `repo` (with optional `git_ref` / `subpath` /
+/// `source_environments`) point at a git repository or a remote
+/// Cicada filesystem on a filesystem provider, materialized by sync
+/// (see
 /// [crate::entities::filesystem_provider::FilesystemProviderRecord]).
 ///
-/// While `provider` is set, git is the source of truth: node-tree
-/// writes are rejected (filesystem-level settings stay editable),
-/// deletions in git archive nodes, and no checkpoints are written
-/// (git already is the history). Clearing the source releases the
-/// filesystem back to an ordinary hand-managed one with its
-/// current content.
+/// While `provider` is set, the source is the source of truth:
+/// node-tree writes are rejected (filesystem-level settings stay
+/// editable), deletions at the source archive nodes, and no
+/// checkpoints are written (the source already is the history).
+/// Clearing the source releases the filesystem back to an ordinary
+/// hand-managed one with its current content.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -50,23 +51,37 @@ pub struct FilesystemRecord {
   /// Null = a hand-managed (local) filesystem; set together with
   /// `repo`.
   pub provider: Option<FilesystemProviderId>,
-  /// The source repository path on the provider, appended to its
-  /// endpoint to form the clone URL. Eg. `org/configs` on
-  /// `https://github.com`. Set together with `provider`.
+  /// The source on the provider. Git: the repository path,
+  /// appended to the provider's endpoint to form the clone URL,
+  /// eg. `org/configs` on `https://github.com`. Cicada: the remote
+  /// filesystem, by id (`fs_…`, recommended: survives renames) or
+  /// name. Set together with `provider`.
   pub repo: Option<String>,
-  /// The full URL of the source repository (the provider's
-  /// endpoint joined with `repo`),
-  /// eg. `https://github.com/org/configs`. Derived, read-only;
-  /// null for local filesystems.
+  /// The full URL of the source (the provider's endpoint joined
+  /// with `repo`), eg. `https://github.com/org/configs`, or the
+  /// remote Cicada filesystem's page. Derived, read-only; null for
+  /// local filesystems.
   pub link: Option<String>,
-  /// The branch / tag synced from. Null = the remote HEAD.
+  /// Git: the branch / tag synced from. Null = the remote HEAD.
+  /// Always null for Cicada sources.
   pub git_ref: Option<String>,
-  /// The repo subfolder this filesystem materializes
-  /// (empty = the repo root) — or a single file, which becomes
+  /// The source subfolder this filesystem materializes
+  /// (empty = the source root) — or a single file, which becomes
   /// the only file at the filesystem root.
   #[serde(default)]
   pub subpath: String,
-  /// The commit of the last successful sync.
+  /// Cicada sources only: the remote environments (ids `env_…` or
+  /// paths, in order, later wins) the remote Core renders the files
+  /// with. Empty = raw: files sync as stored templates and
+  /// interpolate locally like any file. Rendered files hold the
+  /// resolved remote secrets (anyone who can read this filesystem
+  /// can read them) and never interpolate locally (their
+  /// interpolation mode is `Disabled`).
+  #[serde(default)]
+  pub source_environments: Vec<String>,
+  /// The last successful sync. Git: the commit. Cicada: an opaque
+  /// sync stamp (tree digest and remote filesystem id, plus the
+  /// remote environments' fingerprint for rendered contents).
   /// Read-only sync status.
   pub synced_commit: Option<String>,
   /// When this filesystem last synced successfully, as ISO8601

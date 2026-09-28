@@ -1079,6 +1079,7 @@ pub(super) async fn permissions_suite() {
   // Source fs_b from a provider, so the provider filter has a hit.
   let provider = fp::create_filesystem_provider(
     fp::CreateFilesystemProviderQuery {
+      credential_id: None,
       id: crate::db::sql::new_id(),
       name: String::from("perm-fp"),
       kind: FilesystemProviderKind::Git,
@@ -1093,6 +1094,7 @@ pub(super) async fn permissions_suite() {
   .unwrap();
   query::filesystem::update_filesystem(
     &UpdateFilesystem {
+      source_environments: None,
       id: fs_b.id.clone(),
       name: None,
       checkpointing: None,
@@ -1105,6 +1107,7 @@ pub(super) async fn permissions_suite() {
       clear_source: None,
     },
     SourceChange::Set(fs_source::Source {
+      environments: Vec::new(),
       filesystem: fs_b.id.clone(),
       provider: provider.id.clone(),
       repo: String::from("org/perm"),

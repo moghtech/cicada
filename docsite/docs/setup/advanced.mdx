@@ -222,9 +222,17 @@ On the Periphery side, keep `core_request_timeout_secs` (default `10`) low, sinc
 
 ## Core key pair
 
-Devices and users' [signing keys](../ecosystem/api.md#signing-keys) sign their requests for Core's X25519 key pair: their clients pin or fetch its public key (served at `/public_key`), and only its private key verifies their signatures. `private_key` (`CICADA_PRIVATE_KEY`) defaults to `file:/config/keys/ccore.key`, generated there on first start. Keep the key file across upgrades and [back it up](./backup.md#2-cores-keys-and-config), since against another key every device fails to authenticate until its `core_public_key` is updated or refetched, and so does every signing key client that pinned the old public key.
+Devices and users' [signing keys](../ecosystem/api.md#signing-keys) sign their requests for Core's X25519 key pair: their clients pin or fetch its public key (served at `/public_key`), and only its private key verifies their signatures. `private_key` (`CICADA_PRIVATE_KEY`) defaults to `file:/config/keys/ccore.key`, generated there on first start.
 
-An empty key, or an existing empty key file, stops Core at startup, since it would be the all-zero key whose public key everyone knows. Delete an empty key file for Core to generate a key, then update the devices' `core_public_key` as well. A key given inline is read as PEM or base64 PKCS#8 (`openssl genpkey -algorithm X25519`). A value of 32 characters or fewer is used as the raw key bytes, without any key derivation, so only a random one is safe: a chosen word can be brute forced from the public key.
+Unlike a device's key pair, Core's does not need to stay the same over time, since clients can fetch the new public key. Those that fetch it pick up a new one on their own:
+
+- devices (Periphery, and applications using the [loader](./application-loader.md)) fetch it again whenever Core refuses their signature;
+- the Terraform provider fetches it on every run;
+- other Cores' [Cicada providers](../secrets.md#cicada-secrets) signing for this one fetch it again whenever it refuses their signature.
+
+Replacing the key, after a leak or a lost key file, takes only a Core restart. Clients that pin the public key need the new one: `core_public_key` on a device or in the Terraform provider, or a key given to the Rust client's builder.
+
+An empty key, or an existing empty key file, stops Core at startup, since it would be the all-zero key whose public key everyone knows. Delete an empty key file for Core to generate a key, then update any pinned `core_public_key`. A key given inline is read as PEM or base64 PKCS#8 (`openssl genpkey -algorithm X25519`). A value of 32 characters or fewer is used as the raw key bytes, without any key derivation, so only a random one is safe: a chosen word can be brute forced from the public key.
 
 Guard the private key like the `jwt_secret`. Whoever holds it can make a signature that verifies as any public key, and so act as every device and as the user behind every signing key, a super admin's included.
 

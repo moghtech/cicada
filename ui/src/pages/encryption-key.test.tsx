@@ -1,5 +1,5 @@
 import { installDomShims, renderApp } from "@/test/render";
-import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { Types } from "cicada_client";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import EncryptionKeyPage from "./encryption-key";
@@ -311,6 +311,58 @@ describe("EncryptionKeyPage app key", () => {
     expect(
       screen.queryByText("App secret move unfinished"),
     ).not.toBeInTheDocument();
+  });
+});
+
+describe("EncryptionKeyPage kms flag", () => {
+  /** The KMS switch of the config section. */
+  async function kmsSwitch() {
+    const label = await screen.findByText("KMS (WrapKey / UnwrapKey)");
+    let input: HTMLInputElement | null = null;
+    let node: HTMLElement | null = label;
+    while (node && !input) {
+      input = node.querySelector("input[type='checkbox']");
+      node = node.parentElement;
+    }
+    expect(input).not.toBeNull();
+    return input as unknown as HTMLInputElement;
+  }
+
+  it("leaves the kms flag to super admins, badge for everyone", async () => {
+    serve({ ...KEY, kms: true }, emptyUsage());
+    renderKey();
+    // The (admin) user is in: the gate below is the super admin one.
+    await deleteButton();
+    expect(await screen.findByText("KMS")).toBeInTheDocument();
+    expect(await kmsSwitch()).toBeDisabled();
+  });
+
+  it("keeps the badge on an archived key (the flag survives)", async () => {
+    serve({ ...KEY, kms: true, archived: ARCHIVED_AT }, emptyUsage());
+    renderKey();
+    expect(await screen.findByText("KMS")).toBeInTheDocument();
+  });
+
+  it("lets a super admin set the kms flag", async () => {
+    mocks.superAdmin.value = true;
+    mocks.write.mockResolvedValue({ ...KEY, kms: true });
+    serve(KEY, emptyUsage());
+    renderKey();
+    const kms = await kmsSwitch();
+    // No badge without the flag.
+    expect(screen.queryByText("KMS")).not.toBeInTheDocument();
+    await waitFor(() => expect(kms).toBeEnabled());
+    fireEvent.click(kms);
+    fireEvent.click(screen.getAllByRole("button", { name: "Save" })[0]);
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    // Only the toggled flag is sent.
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith("UpdateEncryptionKey", {
+        id: "k1",
+        kms: true,
+      }),
+    );
   });
 });
 

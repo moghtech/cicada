@@ -33,6 +33,33 @@ use crate::db::{
 
 /// The 400 of the rule, nothing else.
 fn refused<T>(result: mogh_error::Result<T>, what: &str) {
+  refused_with(
+    result,
+    what,
+    "Changing the endpoint needs the credential again",
+  );
+}
+
+/// The 400 of the Cicada providers' credential id rule: changing
+/// `credential_id` (the remote api key, or the auth mode) needs the
+/// credential again, like an endpoint move.
+fn refused_credential_id<T>(
+  result: mogh_error::Result<T>,
+  what: &str,
+) {
+  refused_with(
+    result,
+    what,
+    "Changing 'credential_id' (the remote api key, or the auth mode) \
+    needs the credential again",
+  );
+}
+
+fn refused_with<T>(
+  result: mogh_error::Result<T>,
+  what: &str,
+  expected: &str,
+) {
   match result {
     Ok(_) => panic!("{what} must be refused"),
     Err(e) => {
@@ -43,10 +70,32 @@ fn refused<T>(result: mogh_error::Result<T>, what: &str) {
         e.error
       );
       let message = format!("{:#}", e.error);
-      assert!(
-        message.contains("needs the credential again"),
+      assert!(message.contains(expected), "{what}: {message}");
+    }
+  }
+}
+
+/// A 400 that is not a re-entry rule's: the update passed the rules
+/// and failed later, with `expected`.
+fn failed_past_the_rules<T>(
+  result: mogh_error::Result<T>,
+  what: &str,
+  expected: &str,
+) {
+  match result {
+    Ok(_) => panic!("{what} must fail"),
+    Err(e) => {
+      let message = format!("{:#}", e.error);
+      assert_eq!(
+        e.status,
+        StatusCode::BAD_REQUEST,
         "{what}: {message}"
       );
+      assert!(
+        !message.contains("needs the credential again"),
+        "{what}: {message}"
+      );
+      assert!(message.contains(expected), "{what}: {message}");
     }
   }
 }
@@ -84,6 +133,7 @@ fn update_kp(id: &KeyProviderId) -> UpdateKeyProvider {
 
 fn update_fp(id: &FilesystemProviderId) -> UpdateFilesystemProvider {
   UpdateFilesystemProvider {
+    credential_id: None,
     id: id.clone(),
     name: None,
     endpoint: None,
@@ -614,6 +664,7 @@ pub(super) async fn endpoint_reentry_suite() {
   // ==== FILESYSTEM PROVIDERS ====
   let fp_query =
     |name: &str, endpoint: &str| fp::CreateFilesystemProviderQuery {
+      credential_id: None,
       id: new_id(),
       name: String::from(name),
       kind: FilesystemProviderKind::Git,
@@ -848,6 +899,8 @@ pub(super) async fn endpoint_reentry_suite() {
     (s("er-ovh-token-4"), None)
   );
 
+  cicada_reentry(&admin, &super_admin, &key.id).await;
+
   // ==== CLEANUP ====
   for _ in 0..2 {
     for id in [&vault.id, &barbican.id] {
@@ -861,4 +914,486 @@ pub(super) async fn endpoint_reentry_suite() {
       fp::delete_filesystem_provider(id.0.clone()).await.unwrap();
     }
   }
+}
+
+/// A file under the system temp dir holding `contents`, removed by
+/// the caller: a credential file (`token_path`) the handlers read.
+fn credential_file(name: &str, contents: &str) -> String {
+  let path = std::env::temp_dir()
+    .join(format!("cicada-er-{}-{name}", uuid::Uuid::new_v4()));
+  std::fs::write(&path, contents).unwrap();
+  path.to_string_lossy().to_string()
+}
+
+/// The Cicada providers (another Cicada Core), whose auth mode and
+/// remote api key follow `credential_id`: changing it (set,
+/// changed, or cleared with "") needs the credential again in the
+/// same request, as the endpoint does, and the credential must fit
+/// the resulting mode. Past the rules, a changed connection is
+/// verified against the remote before anything is stored: a
+/// scripted remote Core here ([MockCore]; the in-process remote of
+/// the Cicada remote suite is this Core, which the verification
+/// refuses).
+async fn cicada_reentry(
+  admin: &crate::api::write::WriteArgs,
+  super_admin: &crate::api::write::WriteArgs,
+  key: &cicada_client::entities::encryption_key::EncryptionKeyId,
+) {
+  use super::cicada_mock::{MOCK_API_KEY, MOCK_API_SECRET, MockCore};
+
+  let mock = MockCore::start().await;
+  mock.add_api_key("K_er_b_K", "S_er_b_S");
+  let signing =
+    mogh_pki::EncodedKeyPair::generate(mogh_pki::PkiKind::OneWay)
+      .unwrap();
+  let secret_file = credential_file("secret", MOCK_API_SECRET);
+  let signing_file =
+    credential_file("signing", &signing.private.as_pem());
+
+  // ==== SECRET PROVIDERS ====
+  let cicada =
+    sp::create_secret_provider(sp::CreateSecretProviderQuery {
+      id: new_id(),
+      name: String::from("er-sp-cicada"),
+      kind: SecretProviderKind::Cicada,
+      endpoint: mock.endpoint(),
+      auth_endpoint: None,
+      credential_id: s(MOCK_API_KEY),
+      token_path: Some(secret_file.clone()),
+      encryption_key: None,
+      credential: None,
+      cache_ttl_secs: 60,
+    })
+    .await
+    .unwrap();
+  let stored =
+    async || sp::get_secret_provider(&cicada.id.0).await.unwrap();
+  // Another key, the auth mode switched (from a plain admin, and
+  // from a super admin sending nothing), or the stored token file
+  // re-sent by a plain admin: none enters the credential.
+  for (update, args, what) in [
+    (
+      UpdateSecretProvider {
+        credential_id: s("K_er_other_K"),
+        ..update_sp(&cicada.id)
+      },
+      admin,
+      "another remote api key",
+    ),
+    (
+      UpdateSecretProvider {
+        credential_id: s(""),
+        ..update_sp(&cicada.id)
+      },
+      admin,
+      "signing key mode",
+    ),
+    (
+      UpdateSecretProvider {
+        credential_id: s(""),
+        ..update_sp(&cicada.id)
+      },
+      super_admin,
+      "signing key mode, super admin with nothing",
+    ),
+    (
+      UpdateSecretProvider {
+        credential_id: s(""),
+        token_path: Some(secret_file.clone()),
+        ..update_sp(&cicada.id)
+      },
+      admin,
+      "signing key mode with the unchanged token file",
+    ),
+  ] {
+    refused_credential_id(update.resolve(args).await, what);
+  }
+  // The endpoint keeps its own rule.
+  refused(
+    UpdateSecretProvider {
+      endpoint: s("https://cicada-attacker.er.invalid"),
+      ..update_sp(&cicada.id)
+    }
+    .resolve(admin)
+    .await,
+    "cicada secret provider endpoint",
+  );
+  // The unchanged key id is no change.
+  UpdateSecretProvider {
+    credential_id: s(&format!(" {MOCK_API_KEY} ")),
+    ..update_sp(&cicada.id)
+  }
+  .resolve(admin)
+  .await
+  .unwrap();
+  assert_eq!(
+    stored().await.credential_id.as_deref(),
+    Some(MOCK_API_KEY)
+  );
+  // A credential of the other mode is refused before the remote is
+  // asked (and never echoed).
+  let wrong_mode = UpdateSecretProvider {
+    credential_id: s("K_er_b_K"),
+    credential: Some(signing.private.as_str().to_string()),
+    encryption_key: Some(key.clone()),
+    ..update_sp(&cicada.id)
+  }
+  .resolve(admin)
+  .await
+  .expect_err("a signing key is no api secret");
+  assert_eq!(wrong_mode.status, StatusCode::BAD_REQUEST);
+  let message = format!("{:#}", wrong_mode.error);
+  assert!(message.contains("Invalid Cicada credential"), "{message}");
+  assert!(!message.contains(signing.private.as_str()), "{message}");
+  let mints = mock.seen_at("/write/CreateApiToken").len();
+  // Re-entered: verified against the remote first, which refuses a
+  // wrong secret (nothing stored)...
+  failed_past_the_rules(
+    UpdateSecretProvider {
+      credential_id: s("K_er_b_K"),
+      credential: s("S_er_wrong_S"),
+      encryption_key: Some(key.clone()),
+      ..update_sp(&cicada.id)
+    }
+    .resolve(admin)
+    .await,
+    "another api key with a wrong secret",
+    "refused the api key",
+  );
+  assert_eq!(mock.seen_at("/write/CreateApiToken").len(), mints + 1);
+  let unchanged = stored().await;
+  assert_eq!(unchanged.credential_id.as_deref(), Some(MOCK_API_KEY));
+  assert_eq!(
+    unchanged.token_path.as_deref(),
+    Some(secret_file.as_str())
+  );
+  // ...and accepts the right one.
+  let rotated = UpdateSecretProvider {
+    credential_id: s("K_er_b_K"),
+    credential: s(" S_er_b_S "),
+    encryption_key: Some(key.clone()),
+    ..update_sp(&cicada.id)
+  }
+  .resolve(admin)
+  .await
+  .unwrap();
+  assert_eq!(rotated.credential_id.as_deref(), Some("K_er_b_K"));
+  assert!(rotated.credential_set);
+  assert!(rotated.token_path.is_none());
+  assert_eq!(stored_credential(&cicada.id).await, "S_er_b_S");
+  let mint = mock.seen_at("/write/CreateApiToken").pop().unwrap();
+  assert_eq!(mint.header("x-api-key"), Some("K_er_b_K"));
+  assert_eq!(mint.header("x-api-secret"), Some("S_er_b_S"));
+  // A super admin switching to signing key mode with a key file.
+  let switched = UpdateSecretProvider {
+    credential_id: s(""),
+    token_path: Some(signing_file.clone()),
+    ..update_sp(&cicada.id)
+  }
+  .resolve(super_admin)
+  .await
+  .unwrap();
+  assert!(switched.credential_id.is_none());
+  assert_eq!(
+    switched.token_path.as_deref(),
+    Some(signing_file.as_str())
+  );
+  assert!(!switched.credential_set);
+  assert_eq!(
+    mock
+      .seen_at("/read/GetCoreInfo")
+      .pop()
+      .unwrap()
+      .signer
+      .as_deref(),
+    Some(signing.public.as_str()),
+    "verified with the signing key"
+  );
+  // Back to api key mode, then signing key mode inline: a PEM paste
+  // is stored canonical (base64 pkcs8 der).
+  UpdateSecretProvider {
+    credential_id: s("K_er_b_K"),
+    credential: s("S_er_b_S"),
+    encryption_key: Some(key.clone()),
+    ..update_sp(&cicada.id)
+  }
+  .resolve(admin)
+  .await
+  .unwrap();
+  let inline = UpdateSecretProvider {
+    credential_id: s(""),
+    credential: Some(signing.private.as_pem()),
+    encryption_key: Some(key.clone()),
+    ..update_sp(&cicada.id)
+  }
+  .resolve(admin)
+  .await
+  .unwrap();
+  assert!(inline.credential_id.is_none());
+  assert_eq!(
+    stored_credential(&cicada.id).await,
+    signing.private.as_str()
+  );
+  // A connection that is this Core itself is refused on update too.
+  let this_core = MockCore::start().await;
+  this_core.set_key((**crate::config::core_keys().load()).clone());
+  failed_past_the_rules(
+    UpdateSecretProvider {
+      endpoint: Some(this_core.endpoint()),
+      credential: Some(signing.private.as_str().to_string()),
+      encryption_key: Some(key.clone()),
+      ..update_sp(&cicada.id)
+    }
+    .resolve(admin)
+    .await,
+    "an endpoint that is this Core",
+    "this Cicada Core itself",
+  );
+  assert_eq!(stored().await.endpoint, mock.endpoint());
+  // Test verifies the stored connection.
+  TestSecretProvider {
+    id: cicada.id.clone(),
+  }
+  .resolve(admin)
+  .await
+  .unwrap();
+  // Decided on the locked row: a credential validated for the auth
+  // mode of the early read (signing key mode) while an update
+  // switching the mode commits first is refused (409), and nothing
+  // is stored.
+  let cicada_uuid = id_uuid(&cicada.id).unwrap();
+  let mut holder = pool().begin().await.unwrap();
+  sqlx::query(
+    "SELECT id FROM secret_providers WHERE id = $1 FOR UPDATE",
+  )
+  .bind(cicada_uuid)
+  .execute(&mut *holder)
+  .await
+  .unwrap();
+  sqlx::query(
+    "UPDATE secret_providers SET credential_id = $2 WHERE id = $1",
+  )
+  .bind(cicada_uuid)
+  .bind(MOCK_API_KEY)
+  .execute(&mut *holder)
+  .await
+  .unwrap();
+  let other =
+    mogh_pki::EncodedKeyPair::generate(mogh_pki::PkiKind::OneWay)
+      .unwrap();
+  let task = {
+    let args = write_args(admin.client.clone());
+    let update = UpdateSecretProvider {
+      credential: Some(other.private.as_str().to_string()),
+      encryption_key: Some(key.clone()),
+      ..update_sp(&cicada.id)
+    };
+    tokio::spawn(async move { update.resolve(&args).await })
+  };
+  assert_blocked(&task, "the Cicada credential update").await;
+  holder.commit().await.unwrap();
+  let err = task.await.unwrap().unwrap_err();
+  let message = format!("{:#}", err.error);
+  assert_eq!(err.status, StatusCode::CONFLICT, "{message}");
+  assert!(message.contains("changed concurrently"), "{message}");
+  assert_eq!(
+    stored_credential(&cicada.id).await,
+    signing.private.as_str()
+  );
+
+  // ==== FILESYSTEM PROVIDERS ====
+  // Test: the connection alone without a `repo` (which defaults to
+  // empty on the wire), the remote filesystem with one. A stored
+  // row reaches the plain http mock: https is the handlers' rule.
+  let tested = fp::create_filesystem_provider(
+    fp::CreateFilesystemProviderQuery {
+      credential_id: s(MOCK_API_KEY),
+      id: new_id(),
+      name: String::from("er-fp-cicada-test"),
+      kind: FilesystemProviderKind::Cicada,
+      endpoint: mock.endpoint(),
+      poll_interval_secs: 0,
+      token_path: Some(secret_file.clone()),
+      encryption_key: None,
+      credential: None,
+    },
+  )
+  .await
+  .unwrap();
+  let test = serde_json::from_value::<TestFilesystemProvider>(
+    serde_json::json!({ "id": tested.id }),
+  )
+  .unwrap();
+  assert!(test.repo.is_empty());
+  assert!(test.resolve(admin).await.unwrap().refs.is_empty());
+  let error = TestFilesystemProvider {
+    id: tested.id.clone(),
+    repo: String::from("remote-fs"),
+  }
+  .resolve(admin)
+  .await
+  .expect_err("the mock serves no filesystem");
+  let message = format!("{:#}", error.error);
+  assert!(
+    message.contains("Remote filesystem 'remote-fs'"),
+    "{message}"
+  );
+  assert_eq!(
+    mock.seen_at("/read/GetFilesystem").len(),
+    1,
+    "only the second Test reads a filesystem"
+  );
+  // This remote is never reached, the verification fails at the
+  // connection (past the rules).
+  let unreachable = "https://127.0.0.1:1";
+  let cicada_fp = fp::create_filesystem_provider(
+    fp::CreateFilesystemProviderQuery {
+      credential_id: None,
+      id: new_id(),
+      name: String::from("er-fp-cicada"),
+      kind: FilesystemProviderKind::Cicada,
+      endpoint: String::from(unreachable),
+      poll_interval_secs: 0,
+      token_path: Some(signing_file.clone()),
+      encryption_key: None,
+      credential: None,
+    },
+  )
+  .await
+  .unwrap();
+  let refusal = UpdateFilesystemProvider {
+    clear_credential: Some(true),
+    ..update_fp(&cicada_fp.id)
+  }
+  .resolve(super_admin)
+  .await
+  .expect_err("a Cicada provider always holds a credential");
+  assert_eq!(refusal.status, StatusCode::BAD_REQUEST);
+  assert!(
+    format!("{:#}", refusal.error)
+      .contains("always hold a credential")
+  );
+  let refusal = UpdateFilesystemProvider {
+    endpoint: s("http://127.0.0.1:1"),
+    token_path: Some(signing_file.clone()),
+    ..update_fp(&cicada_fp.id)
+  }
+  .resolve(super_admin)
+  .await
+  .expect_err("the http remote is unreachable");
+  // http passes the rules (like for Cicada secret providers), the
+  // verification fails at the connection.
+  assert!(
+    format!("{:#}", refusal.error).contains("verification failed")
+  );
+  for (update, what) in [
+    (
+      UpdateFilesystemProvider {
+        credential_id: s("K_er_fp_K"),
+        ..update_fp(&cicada_fp.id)
+      },
+      "api key mode without the secret",
+    ),
+    (
+      UpdateFilesystemProvider {
+        credential_id: s("K_er_fp_K"),
+        token_path: Some(signing_file.clone()),
+        ..update_fp(&cicada_fp.id)
+      },
+      "api key mode with the token file, plain admin",
+    ),
+  ] {
+    refused_credential_id(update.resolve(admin).await, what);
+  }
+  refused(
+    UpdateFilesystemProvider {
+      endpoint: s("https://127.0.0.2:1"),
+      ..update_fp(&cicada_fp.id)
+    }
+    .resolve(admin)
+    .await,
+    "cicada filesystem provider endpoint",
+  );
+  failed_past_the_rules(
+    UpdateFilesystemProvider {
+      credential_id: s("K_er_fp_K"),
+      credential: s("S_er_fp_S"),
+      encryption_key: Some(key.clone()),
+      ..update_fp(&cicada_fp.id)
+    }
+    .resolve(admin)
+    .await,
+    "api key mode with the secret",
+    "Filesystem provider verification failed",
+  );
+  let unchanged =
+    fp::get_filesystem_provider(&cicada_fp.id.0).await.unwrap();
+  assert!(unchanged.credential_id.is_none());
+  assert!(!unchanged.credential_set);
+  // Git carries no credential id: setting one is refused, clearing
+  // it is a no-op.
+  let git = fp::create_filesystem_provider(
+    fp::CreateFilesystemProviderQuery {
+      credential_id: None,
+      id: new_id(),
+      name: String::from("er-fp-git-id"),
+      kind: FilesystemProviderKind::Git,
+      endpoint: String::from("https://git-id.er.invalid"),
+      poll_interval_secs: 0,
+      token_path: None,
+      encryption_key: None,
+      credential: None,
+    },
+  )
+  .await
+  .unwrap();
+  let refusal = UpdateFilesystemProvider {
+    credential_id: s("K_er_git_K"),
+    ..update_fp(&git.id)
+  }
+  .resolve(admin)
+  .await
+  .expect_err("git carries no credential id");
+  assert!(
+    format!("{:#}", refusal.error)
+      .contains("'credential_id' only applies to Cicada providers")
+  );
+  let cleared = UpdateFilesystemProvider {
+    credential_id: s(""),
+    ..update_fp(&git.id)
+  }
+  .resolve(admin)
+  .await
+  .unwrap();
+  assert!(cleared.credential_id.is_none());
+
+  for _ in 0..2 {
+    sp::delete_secret_provider(cicada.id.0.clone())
+      .await
+      .unwrap();
+    for id in [&cicada_fp.id, &tested.id, &git.id] {
+      fp::delete_filesystem_provider(id.0.clone()).await.unwrap();
+    }
+  }
+  for file in [secret_file, signing_file] {
+    std::fs::remove_file(file).unwrap();
+  }
+}
+
+/// A secret provider's inline credential, decrypted.
+async fn stored_credential(id: &SecretProviderId) -> String {
+  let provider = sp::get_secret_provider(&id.0).await.unwrap();
+  let data = sp::get_secret_provider_credential(id)
+    .await
+    .unwrap()
+    .expect("an inline credential");
+  crate::encryption::decrypt_string(
+    &provider.encryption_key.unwrap().0,
+    data,
+    &id.0,
+  )
+  .await
+  .unwrap()
+  .expect("the key is loaded")
+  .to_string()
 }

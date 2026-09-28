@@ -1,10 +1,21 @@
 import ResourceSelector from "@/components/resource-selector";
-import { useInvalidate, useWrite } from "@/lib/hooks";
+import RemoteEnvironmentsInput from "@/components/remote-environments-input";
+import { kindModule } from "@/kinds/filesystem-provider";
+import {
+  CONTENT_MODE_DESCRIPTIONS,
+  type ContentMode,
+  RENDERED_SECRETS_WARNING,
+  validateRemoteEnvironments,
+} from "@/lib/filesystem";
+import { useInvalidate, useRead, useWrite } from "@/lib/hooks";
 import {
   ActionIcon,
+  Alert,
   Button,
   Group,
+  Input,
   Popover,
+  SegmentedControl,
   Select,
   Stack,
   Text,
@@ -14,18 +25,21 @@ import {
 import { useForm } from "@mantine/form";
 import { useDisclosure, useLocalStorage } from "@mantine/hooks";
 import { notifications } from "@mantine/notifications";
+import { Types } from "cicada_client";
 import { Plus, X } from "lucide-react";
 import { useShiftKeyListener } from "mogh_ui";
-import { useState } from "react";
+import { useRef, useState } from "react";
 
 /** Where the filesystem's files come from: hand-managed through
- * the API, or populated from a git repository on a filesystem
- * provider (git becomes the source of truth). */
-type SourceMode = "None" | "Git";
+ * the API, or populated from a filesystem provider (a git
+ * repository, or a filesystem on another Cicada Core), which
+ * becomes the source of truth. */
+type SourceMode = "None" | "Provider";
 
 const SOURCE_MODE_DESCRIPTIONS: Record<SourceMode, string> = {
   None: "Files are created and edited through the UI / API.",
-  Git: "Files sync from a repository on a filesystem provider. The tree is read-only outside of commits.",
+  Provider:
+    "Files sync from a filesystem provider: a git repository, or a filesystem on another Cicada Core. The tree is read-only here: it changes at the source.",
 };
 
 const EMPTY_DRAFT = {
@@ -36,6 +50,8 @@ const EMPTY_DRAFT = {
   repo: "",
   git_ref: "",
   subpath: "",
+  content_mode: "Raw" as ContentMode,
+  source_environments: [] as string[],
 };
 
 type FilesystemDraft = typeof EMPTY_DRAFT;
@@ -73,7 +89,7 @@ export default function CreateFilesystem() {
   // The dropdown unmounts on close, so the in-progress filesystem
   // lives here (persisted) and is restored when reopened.
   const [draft, setDraft] = useLocalStorage<FilesystemDraft>({
-    key: "create-filesystem-draft-v1",
+    key: "create-filesystem-draft-v2",
     defaultValue: EMPTY_DRAFT,
     getInitialValueInEffect: false,
   });
@@ -124,7 +140,7 @@ function CreateFilesystemForm({
       } else {
         notifications.show({
           message: filesystem.provider
-            ? "Created filesystem and synced the repository."
+            ? "Created filesystem and synced the source."
             : "Created filesystem.",
           color: "green",
         });
@@ -137,20 +153,60 @@ function CreateFilesystemForm({
   const [sourceMode, setSourceMode] = useState<SourceMode>(
     draft.source_mode ?? "None",
   );
+  const [provider, setProvider] = useState(draft.provider ?? "");
+  const [contentMode, setContentMode] = useState<ContentMode>(
+    draft.content_mode ?? "Raw",
+  );
+  const [environments, setEnvironments] = useState<string[]>(
+    draft.source_environments ?? [],
+  );
+  // The selected provider's kind decides the source fields: a git
+  // ref, or a Cicada source's contents. The validators (fixed at
+  // the first render) read it through the ref.
+  const kind = useRead(
+    "GetFilesystemProvider",
+    { id: provider },
+    { enabled: sourceMode === "Provider" && !!provider },
+  ).data?.kind;
+  const kindRef = useRef(kind);
+  kindRef.current = kind;
+  const cicada = kind === Types.FilesystemProviderKind.Cicada;
+  const rendered = cicada && contentMode === "Rendered";
+  const source = kindModule(kind).source;
   const form = useForm<FilesystemDraft>({
     mode: "uncontrolled",
     initialValues: { ...EMPTY_DRAFT, ...draft },
     validate: {
       name: validateFilesystemName,
       provider: (provider, values) =>
-        values.source_mode === "Git" && !provider
+        values.source_mode === "Provider" && !provider
           ? "Filesystem provider is required"
           : null,
-      repo: (repo, values) =>
-        values.source_mode === "Git" && !repo.trim()
-          ? "Repository is required"
-          : null,
+      repo: (repo, values) => {
+        if (values.source_mode !== "Provider") return null;
+        const cicada = kindRef.current === Types.FilesystemProviderKind.Cicada;
+        if (!repo.trim()) {
+          return cicada
+            ? "Remote filesystem is required"
+            : "Repository is required";
+        }
+        // A remote filesystem id passes the name rule too.
+        return cicada ? validateFilesystemName(repo) : null;
+      },
+      source_environments: (environments, values) => {
+        if (
+          values.source_mode !== "Provider" ||
+          kindRef.current !== Types.FilesystemProviderKind.Cicada ||
+          values.content_mode !== "Rendered"
+        ) {
+          return null;
+        }
+        return environments.length
+          ? validateRemoteEnvironments(environments)
+          : "List the remote environments to render the files with";
+      },
     },
+    validateInputOnChange: ["source_environments"],
     onValuesChange: setDraft,
   });
   const clear = () => {
@@ -158,7 +214,13 @@ function CreateFilesystemForm({
     form.resetDirty(EMPTY_DRAFT);
     setDraft(EMPTY_DRAFT);
     setSourceMode(EMPTY_DRAFT.source_mode);
+    setProvider(EMPTY_DRAFT.provider);
+    setContentMode(EMPTY_DRAFT.content_mode);
+    setEnvironments(EMPTY_DRAFT.source_environments);
   };
+  // The source fields follow the provider's kind, so it must be
+  // known to submit.
+  const kindPending = sourceMode === "Provider" && !!provider && !kind;
   return (
     <Stack
       gap="md"
@@ -170,12 +232,20 @@ function CreateFilesystemForm({
             mutate({
               name: values.name,
               encryption_key: values.encryption_key || undefined,
-              ...(values.source_mode === "Git"
+              ...(values.source_mode === "Provider"
                 ? {
                     provider: values.provider,
                     repo: values.repo.trim(),
-                    git_ref: values.git_ref.trim() || undefined,
+                    // Git only (400 for Cicada).
+                    git_ref: source.gitRef
+                      ? values.git_ref.trim() || undefined
+                      : undefined,
                     subpath: values.subpath.trim() || undefined,
+                    // Cicada only: empty (raw) is the default.
+                    source_environments:
+                      rendered && values.source_environments.length
+                        ? values.source_environments
+                        : undefined,
                   }
                 : {}),
             }),
@@ -224,18 +294,21 @@ function CreateFilesystemForm({
         key={form.key("source_mode")}
         data={[
           { value: "None", label: "Local" },
-          { value: "Git", label: "Git Repository" },
+          { value: "Provider", label: "Filesystem Provider" },
         ]}
         allowDeselect={false}
         comboboxProps={{ withinPortal: false }}
       />
-      {sourceMode === "Git" && (
+      {sourceMode === "Provider" && (
         <>
           <ResourceSelector
             type="FilesystemProvider"
             label="Filesystem Provider"
-            selected={form.getValues().provider || undefined}
-            onSelect={(id) => form.setFieldValue("provider", id)}
+            selected={provider || undefined}
+            onSelect={(id) => {
+              form.setFieldValue("provider", id);
+              setProvider(id);
+            }}
             autoSelect="first"
             withinPortal={false}
             targetProps={{ variant: "default", w: "100%" }}
@@ -243,32 +316,73 @@ function CreateFilesystemForm({
           <TextInput
             {...form.getInputProps("repo")}
             withAsterisk
-            label="Repository"
-            description="The repository path on the provider, appended to its endpoint."
-            placeholder="org/configs"
+            label={source.repo.label}
+            description={source.repo.description}
+            placeholder={source.repo.placeholder}
             key={form.key("repo")}
           />
-          <TextInput
-            {...form.getInputProps("git_ref")}
-            label="Ref"
-            description="Branch or tag to sync from. Empty: the remote HEAD."
-            placeholder="main"
-            key={form.key("git_ref")}
-          />
+          {source.gitRef && (
+            <TextInput
+              {...form.getInputProps("git_ref")}
+              label="Ref"
+              description="Branch or tag to sync from. Empty: the remote HEAD."
+              placeholder="main"
+              key={form.key("git_ref")}
+            />
+          )}
           <TextInput
             {...form.getInputProps("subpath")}
-            label="Subpath"
-            description="The repo subfolder or file to materialize. A file becomes the only file at the filesystem root. Empty: the repo root."
-            placeholder="apps/config"
+            label={source.subpath.label}
+            description={source.subpath.description}
+            placeholder={source.subpath.placeholder}
             key={form.key("subpath")}
           />
+          {cicada && (
+            <Input.Wrapper
+              label="Contents"
+              description={CONTENT_MODE_DESCRIPTIONS[contentMode]}
+            >
+              <SegmentedControl
+                mt="0.25rem"
+                fullWidth
+                value={contentMode}
+                onChange={(value) => {
+                  form.setFieldValue("content_mode", value as ContentMode);
+                  setContentMode(value as ContentMode);
+                }}
+                data={[
+                  { value: "Raw", label: "Raw templates" },
+                  { value: "Rendered", label: "Rendered remotely" },
+                ]}
+              />
+            </Input.Wrapper>
+          )}
+          {rendered && (
+            <>
+              <RemoteEnvironmentsInput
+                label="Remote Environments"
+                description="The environments on the remote Core the files render with, by id (env_…) or path, in order: later ones win. The remote user needs secret read on each."
+                withAsterisk
+                value={environments}
+                onChange={(environments) => {
+                  form.setFieldValue("source_environments", environments);
+                  setEnvironments(environments);
+                }}
+                error={form.errors.source_environments}
+                comboboxProps={{ withinPortal: false }}
+              />
+              <Alert color="yellow" title="Rendered files hold remote secrets">
+                {RENDERED_SECRETS_WARNING}
+              </Alert>
+            </>
+          )}
         </>
       )}
       <Button
         leftSection={<Plus size="1rem" />}
         type="submit"
         loading={isPending}
-        disabled={!form.isValid()}
+        disabled={!form.isValid() || kindPending}
       >
         Create Filesystem
       </Button>

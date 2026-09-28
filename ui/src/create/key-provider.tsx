@@ -10,9 +10,11 @@ import {
   kindSecretFields,
   kindValidators,
 } from "@/kinds/key-provider";
+import AuthModeSelect from "@/components/auth-mode-select";
 import ResourceSelector from "@/components/resource-selector";
 import {
   ActionIcon,
+  Alert,
   Button,
   Group,
   Popover,
@@ -28,6 +30,19 @@ import { notifications } from "@mantine/notifications";
 import { Types } from "cicada_client";
 import { Plus, X } from "lucide-react";
 import { useState } from "react";
+import { labelsFor, type AuthMode } from "@/lib/kind-modules";
+import {
+  apiKeyIdError,
+  httpEndpointWarning,
+  looksLikeSecret,
+} from "@/lib/cicada";
+
+/** The fields whose rules follow the kind. */
+const CHECKED_ON_KIND_CHANGE = [
+  "credential",
+  "credential_id",
+  "endpoint",
+] as const;
 
 const EMPTY_DRAFT: CreateKeyProviderValues = {
   name: "",
@@ -36,6 +51,7 @@ const EMPTY_DRAFT: CreateKeyProviderValues = {
   auth_endpoint: "",
   kms_id: "",
   credential_id: "",
+  auth_mode: "ApiKey",
   credential_source: "Database",
   credential: "",
   certificate: "",
@@ -113,6 +129,9 @@ function CreateKeyProviderForm({
     },
   );
   const [kind, setKind] = useState(draft.kind);
+  const [authMode, setAuthMode] = useState<AuthMode>(
+    draft.auth_mode ?? "ApiKey",
+  );
   const [credentialSource, setCredentialSource] = useState<CredentialSource>(
     draft.credential_source ?? "Database",
   );
@@ -133,13 +152,24 @@ function CreateKeyProviderForm({
           : null,
       ...kindValidators(),
     },
-    // The plaintext credential parts never reach localStorage.
+    // Shown as typed: the Cicada endpoint / key / credential checks
+    // otherwise only grey out the submit.
+    validateInputOnChange: ["endpoint", "credential_id", "credential"],
+    // The plaintext credential parts never reach localStorage, nor
+    // does a secret mis-pasted as the credential id (whatever the
+    // kind), nor anything but an api key id as the Cicada API key.
     onValuesChange: (values) =>
       setDraft({
         ...values,
         ...(Object.fromEntries(
           kindSecretFields().map((field) => [field, ""]),
         ) as Partial<CreateKeyProviderValues>),
+        credential_id:
+          looksLikeSecret(values.credential_id) ||
+          (values.kind === Types.KeyProviderKind.Cicada &&
+            apiKeyIdError(values.credential_id))
+            ? ""
+            : values.credential_id,
       }),
   });
   const clear = () => {
@@ -147,10 +177,17 @@ function CreateKeyProviderForm({
     form.resetDirty(EMPTY_DRAFT);
     setDraft(EMPTY_DRAFT);
     setKind(EMPTY_DRAFT.kind);
+    setAuthMode(EMPTY_DRAFT.auth_mode);
     setCredentialSource(EMPTY_DRAFT.credential_source);
   };
 
   const KindModule = KIND_MODULES[kind];
+  const labels = labelsFor(KindModule, authMode);
+  // Cicada over plain http: allowed, but what travels unencrypted
+  // (per auth mode) is spelled out.
+  const httpWarning = KindModule.auth
+    ? httpEndpointWarning(form.getValues().endpoint, authMode, "key")
+    : null;
   // A restored draft may still pick the file source: its inputs
   // stay hidden, and the form cannot be submitted.
   const fileBlocked = credentialSource === "File" && !superAdmin;
@@ -165,24 +202,38 @@ function CreateKeyProviderForm({
           onSubmit={form.onSubmit((values) => {
             const inline = values.credential_source === "Database";
             const or = (value: string) => value || undefined;
+            const ovh = values.kind === Types.KeyProviderKind.OvhKms;
             createKeyProvider({
               name: values.name,
               kind: values.kind,
               endpoint: values.endpoint,
-              auth_endpoint: or(values.auth_endpoint),
-              kms_id: or(values.kms_id),
-              credential_id: or(values.credential_id),
+              // Only Barbican authenticates at a separate endpoint,
+              // and only OVH KMS names a domain and takes an mTLS
+              // certificate: a leftover from another kind's draft
+              // is never sent.
+              auth_endpoint:
+                values.kind === Types.KeyProviderKind.Barbican
+                  ? or(values.auth_endpoint)
+                  : undefined,
+              kms_id: ovh ? or(values.kms_id) : undefined,
+              // A Cicada provider's api key selects api key auth;
+              // signing key auth (and OVH KMS) sends none.
+              credential_id:
+                ovh ||
+                (KIND_MODULES[values.kind].auth &&
+                  values.auth_mode === "SigningKey")
+                  ? undefined
+                  : or(values.credential_id.trim()),
               credential: inline ? or(values.credential) : undefined,
-              certificate: inline ? or(values.certificate) : undefined,
-              certificate_key: inline ? or(values.certificate_key) : undefined,
+              certificate: inline && ovh ? or(values.certificate) : undefined,
+              certificate_key:
+                inline && ovh ? or(values.certificate_key) : undefined,
               encryption_key: inline ? or(values.encryption_key) : undefined,
               token_path: inline ? undefined : or(values.token_path),
-              certificate_path: inline
-                ? undefined
-                : or(values.certificate_path),
-              certificate_key_path: inline
-                ? undefined
-                : or(values.certificate_key_path),
+              certificate_path:
+                !inline && ovh ? or(values.certificate_path) : undefined,
+              certificate_key_path:
+                !inline && ovh ? or(values.certificate_key_path) : undefined,
             });
           })}
         />
@@ -212,9 +263,26 @@ function CreateKeyProviderForm({
       <Select
         {...form.getInputProps("kind")}
         onChange={(value) => {
-          if (value) {
-            form.setFieldValue("kind", value as Types.KeyProviderKind);
-            setKind(value as Types.KeyProviderKind);
+          if (!value) return;
+          const next = value as Types.KeyProviderKind;
+          const values = form.getValues();
+          // Anything but an api key id in the Cicada API key field (a
+          // mis-pasted secret, say) is cleared before it can follow
+          // into another kind's field and its draft.
+          if (
+            values.kind === Types.KeyProviderKind.Cicada &&
+            next !== values.kind &&
+            apiKeyIdError(values.credential_id)
+          ) {
+            form.setFieldValue("credential_id", "");
+          }
+          form.setFieldValue("kind", next);
+          setKind(next);
+          // The fields' rules follow the kind: a filled one shows its
+          // error under the new rule, an empty one none yet.
+          for (const field of CHECKED_ON_KIND_CHANGE) {
+            if (form.getValues()[field]) form.validateField(field);
+            else form.clearFieldError(field);
           }
         }}
         label="Kind"
@@ -228,6 +296,34 @@ function CreateKeyProviderForm({
         comboboxProps={{ withinPortal: false }}
       />
       <KindModule.Fields form={form} />
+      {KindModule.auth && (
+        <AuthModeSelect
+          auth={KindModule.auth}
+          value={authMode}
+          onChange={(mode) => {
+            form.setFieldValue("auth_mode", mode);
+            setAuthMode(mode);
+            // The credential's form follows the mode.
+            if (form.getValues().credential) form.validateField("credential");
+          }}
+          comboboxProps={{ withinPortal: false }}
+        />
+      )}
+      {KindModule.auth && labels.credentialId && (
+        <TextInput
+          {...form.getInputProps("credential_id")}
+          withAsterisk
+          label={labels.credentialId.label}
+          placeholder={labels.credentialId.placeholder}
+          description={labels.credentialId.description}
+          key={form.key("credential_id")}
+        />
+      )}
+      {httpWarning && (
+        <Alert color="yellow" title="Unencrypted endpoint">
+          {httpWarning}
+        </Alert>
+      )}
       <Select
         {...form.getInputProps("credential_source")}
         onChange={(value) => {
@@ -263,6 +359,7 @@ function CreateKeyProviderForm({
         <KindModule.CredentialFields
           form={form}
           credentialSource={credentialSource}
+          authMode={authMode}
         />
       )}
       <Button

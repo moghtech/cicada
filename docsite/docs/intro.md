@@ -6,8 +6,8 @@ slug: /intro
 
 Cicada is an application for managing encrypted secrets and configuration files, and delivering them to your servers, services, and containers.
 
-- [**Secret store and connector**](./secrets.md). Put secrets in environments like `dev` and `prod`, layered to override values per deployment. Environments can also delegate storage to [external stores](./secrets.md#secret-providers) like Vault / OpenBao and still handle delivery.
-- [**Define config centrally**](./filesystems.md). Create virtual filesystems of folders and files and mount them on any number of devices.
+- [**Secret store and connector**](./secrets.md). Put secrets in environments like `dev` and `prod`, layered to override values per deployment. Environments can also delegate storage to [external stores](./secrets.md#secret-providers) like Vault / OpenBao, or to another Cicada Core, and still handle delivery.
+- [**Define config centrally**](./filesystems.md). Create virtual filesystems of folders and files, or [sync them](./filesystems.md#filesystem-providers) from git or another Cicada Core, and mount them on any number of devices.
 - [**Template your files**](./templates.md). Reference secrets inline (`[[SECRET_NAME]]`), and Cicada interpolates them into the delivered files.
 - [**Deliver in memory**](./mounts.md). Files are mounted on devices via RAM-backed tmpfs (or live over FUSE), so raw secrets never touch any disk.
 - [**Control access centrally**](./access-control.md). Policies grant groups of users and devices access to specific filesystems and secret environments, read-only or read-write.

@@ -209,3 +209,112 @@ pub struct GetEncryptionKeyUsageResponse {
   /// be archived exactly when this is false.
   pub in_use: bool,
 }
+
+//
+
+#[cfg(feature = "utoipa")]
+#[utoipa::path(
+  post,
+  path = "/read/WrapKey",
+  description = "Wrap key material under a kms-flagged encryption key",
+  request_body(content = WrapKey),
+  responses(
+    (status = 200, description = "The wrapped blob", body = WrapKeyResponse),
+    (status = 403, description = "The key does not hold the kms flag", body = mogh_error::Serror),
+    (status = 500, description = "Request failed", body = mogh_error::Serror)
+  ),
+)]
+pub fn wrap_key() {}
+
+/// Wrap key material under an encryption key holding the `kms`
+/// flag: this Core acting as another Cicada Core's KMS (its Cicada
+/// key providers wrap their External keys' master keys here; only
+/// their wrapped blobs rest on the caller). The plaintext never
+/// rests on this Core, and the blob is only usable through
+/// [UnwrapKey] with the same key.
+///
+/// Any enabled user may call this naming a flagged key; a key
+/// without the flag is refused (403), an archived one too (409 by
+/// id; names address active keys, so its name is 404 — either way
+/// wrap / unwrap resume on restore). Every call is audited against
+/// the key.
+/// Response: [WrapKeyResponse].
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[empty_traits(CicadaReadRequest)]
+#[response(WrapKeyResponse)]
+#[error(mogh_error::Error)]
+pub struct WrapKey {
+  /// The encryption key to wrap under, by id or name. It must
+  /// hold the `kms` flag.
+  pub key: String,
+  /// The key material to wrap, standard base64: at most 512 bytes
+  /// decoded (400 over it — this is a key-wrapping api, not bulk
+  /// encryption).
+  pub plaintext: String,
+  /// Associated data bound into the blob: [UnwrapKey] must present
+  /// the same value, byte for byte, or the unwrap fails. At most
+  /// 256 bytes. Optional.
+  #[serde(default)]
+  pub context: String,
+}
+
+/// Response for [WrapKey].
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct WrapKeyResponse {
+  /// The wrapped blob, an opaque string. Store it whole: only
+  /// [UnwrapKey] with the same key (and `context`) turns it back
+  /// into the plaintext.
+  pub blob: String,
+}
+
+//
+
+#[cfg(feature = "utoipa")]
+#[utoipa::path(
+  post,
+  path = "/read/UnwrapKey",
+  description = "Unwrap a blob wrapped by WrapKey",
+  request_body(content = UnwrapKey),
+  responses(
+    (status = 200, description = "The unwrapped key material", body = UnwrapKeyResponse),
+    (status = 403, description = "The key does not hold the kms flag", body = mogh_error::Serror),
+    (status = 500, description = "Request failed", body = mogh_error::Serror)
+  ),
+)]
+pub fn unwrap_key() {}
+
+/// Unwrap a [WrapKey] blob back into the key material, under the
+/// same encryption key (and `context`) that wrapped it. The same
+/// gates as [WrapKey]: any enabled user, the `kms` flag, active
+/// key, every call audited against the key.
+/// Response: [UnwrapKeyResponse].
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[empty_traits(CicadaReadRequest)]
+#[response(UnwrapKeyResponse)]
+#[error(mogh_error::Error)]
+pub struct UnwrapKey {
+  /// The encryption key that wrapped the blob, by id or name.
+  pub key: String,
+  /// The blob [WrapKey] returned.
+  pub blob: String,
+  /// The `context` the blob was wrapped with (empty when none
+  /// was).
+  #[serde(default)]
+  pub context: String,
+}
+
+/// Response for [UnwrapKey].
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct UnwrapKeyResponse {
+  /// The unwrapped key material, standard base64 (the [WrapKey]
+  /// `plaintext`).
+  pub plaintext: String,
+}

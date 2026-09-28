@@ -2,14 +2,18 @@ import { UseFormReturnType } from "@mantine/form";
 import { Types } from "cicada_client";
 import { ReactNode } from "react";
 import { Barbican } from "./barbican";
+import { Cicada } from "./cicada";
 import { Vault } from "./vault";
 
 export type { CredentialSource } from "@/lib/kind-modules";
 import type { CredentialSource } from "@/lib/kind-modules";
 import {
   mergeKindValidators,
+  type AuthMode,
+  type KindAuthModes,
   type ProviderKindLabels,
 } from "@/lib/kind-modules";
+import { validateRemoteEnvironmentRef } from "@/lib/environment";
 
 /** All create form values are strings, except the selected kind
  * and credential source. Kind specific fields are listed
@@ -22,6 +26,9 @@ export type CreateSecretProviderValues = {
   endpoint: string;
   auth_endpoint: string;
   credential_id: string;
+  /** Kinds with auth modes (Cicada): how the provider authenticates,
+   * which decides whether `credential_id` is sent. */
+  auth_mode: AuthMode;
   credential_source: CredentialSource;
   credential: string;
   encryption_key: string;
@@ -37,6 +44,11 @@ export interface SecretProviderKindModule {
   /** Labels for the create form's credential inputs and the
    * provider page's config inputs. */
   labels: ProviderKindLabels;
+  /** The kind's auth modes (Cicada): an Auth select follows the
+   * kind fields, and the credential labels follow the mode. */
+  auth?: KindAuthModes;
+  /** The mapping modes the kind supports. Default: all. */
+  modes?: Types.SecretMappingMode[];
   /** Validators for the kind specific fields.
    * Only run while the kind is selected. */
   validate: Record<
@@ -55,6 +67,7 @@ export const KIND_MODULES: Record<
 > = {
   [Types.SecretProviderKind.Vault]: Vault,
   [Types.SecretProviderKind.Barbican]: Barbican,
+  [Types.SecretProviderKind.Cicada]: Cicada,
 };
 
 /** One line explanation of the kind, shown on the provider's page. */
@@ -71,8 +84,26 @@ export function kindLabel(kind: Types.SecretProviderKind): string {
       return "Vault / OpenBao";
     case Types.SecretProviderKind.Barbican:
       return "Barbican";
+    case Types.SecretProviderKind.Cicada:
+      return "Cicada";
   }
 }
+
+/** The mapping modes a provider kind supports: a Cicada mapping
+ * resolves a whole remote environment, so Map only. Every mode
+ * while the kind is unknown. */
+export function allowedModes(
+  kind: Types.SecretProviderKind | undefined,
+): Types.SecretMappingMode[] {
+  return (
+    (kind && KIND_MODULES[kind]?.modes) ??
+    Object.values(Types.SecretMappingMode)
+  );
+}
+
+/** Why a Cicada mapping cannot use Path mode: the server's 400. */
+const CICADA_MAP_ONLY =
+  "Cicada mappings resolve a whole remote environment: use Map mode";
 
 /** How a secret mapping maps variable names onto the provider's
  * remote store. */
@@ -82,6 +113,27 @@ export const MODE_DESCRIPTIONS: Record<Types.SecretMappingMode, string> = {
   [Types.SecretMappingMode.Path]:
     "Each name is its own remote secret under the configured path.",
 };
+
+/** [MODE_DESCRIPTIONS], worded for the provider kind: a Cicada
+ * mapping's map is a whole remote environment. */
+export function modeDescription(
+  kind: Types.SecretProviderKind | undefined,
+  mode: Types.SecretMappingMode,
+): string {
+  return kind === Types.SecretProviderKind.Cicada &&
+    mode === Types.SecretMappingMode.Map
+    ? "One remote environment's resolved secrets serve every name. One fetch per TTL serves all names."
+    : MODE_DESCRIPTIONS[mode];
+}
+
+/** Whether a mapping on a provider of the kind takes a `field` (the
+ * key within each fetched KV secret): Vault only (the server
+ * refuses one on any other kind), and while the kind is unknown. */
+export function takesField(
+  kind: Types.SecretProviderKind | undefined,
+): boolean {
+  return !kind || kind === Types.SecretProviderKind.Vault;
+}
 
 /** Labels for a secret mapping's `path` input. What the path means
  * depends on the provider kind (unknown until one is selected)
@@ -104,6 +156,14 @@ export function mappingPathInput(
         description: map
           ? "The KV v2 secret holding the name -> value map"
           : "Each name is read at this location: path/{name}",
+        required: true,
+      };
+    case Types.SecretProviderKind.Cicada:
+      return {
+        label: "Remote Environment",
+        placeholder: "env_… or app/prod",
+        description:
+          "The environment on the remote Core, by id (env_…, which survives renames) or path. The mapping serves its full resolved secrets: its ancestors', its own and its mappings' values.",
         required: true,
       };
     case Types.SecretProviderKind.Barbican:
@@ -154,6 +214,8 @@ export function validateMappingPath(
       return map && !path?.trim()
         ? "Map mode needs the name of the secret holding the map"
         : null;
+    case Types.SecretProviderKind.Cicada:
+      return map ? validateRemoteEnvironmentRef(path ?? "") : CICADA_MAP_ONLY;
     default:
       // Without a provider the kind is unknown; the (required)
       // provider selection gates submission instead.

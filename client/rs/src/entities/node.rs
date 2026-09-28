@@ -46,9 +46,10 @@ pub struct NodeListItem {
   /// filesystem's marks the filesystem unhealthy (see
   /// [crate::entities::filesystem::FilesystemRecord::unrotated_nodes]).
   pub encryption_key: Option<EncryptionKeyId>,
-  /// The git blob this node's data was synced from, when the
-  /// filesystem is populated by a filesystem provider. Null on
-  /// hand-managed nodes.
+  /// The source version marker of this node's data, when the
+  /// filesystem is populated by a filesystem provider (the git blob
+  /// id, or a remote Cicada node version). Equal markers mean
+  /// equal content. Null on hand-managed nodes.
   pub synced_oid: Option<String>,
   /// The byte length of the file's (plaintext) contents, 0 for
   /// folders. Maintained on every data write, so listings size
@@ -105,9 +106,10 @@ pub struct NodeEntity {
   /// filesystem), kept per node only to track — and finish —
   /// partial filesystem key rotations.
   pub encryption_key: Option<EncryptionKeyId>,
-  /// The git blob this node's data was synced from, when the
-  /// filesystem is populated by a filesystem provider. Null on
-  /// hand-managed nodes.
+  /// The source version marker of this node's data, when the
+  /// filesystem is populated by a filesystem provider (the git blob
+  /// id, or a remote Cicada node version). Equal markers mean
+  /// equal content. Null on hand-managed nodes.
   pub synced_oid: Option<String>,
   /// Data associated with the node.
   /// For files, this contains the file contents.
@@ -159,9 +161,10 @@ pub struct NodeRecord {
   pub interpolation: InterpolationMode,
   /// The encryption key used with data
   pub encryption_key: Option<EncryptionKeyId>,
-  /// The git blob this node's data was synced from, when the
-  /// filesystem is populated by a filesystem provider. Null on
-  /// hand-managed nodes.
+  /// The source version marker of this node's data, when the
+  /// filesystem is populated by a filesystem provider (the git blob
+  /// id, or a remote Cicada node version). Equal markers mean
+  /// equal content. Null on hand-managed nodes.
   pub synced_oid: Option<String>,
   /// The byte length of `data`'s plaintext, 0 for folders. See
   /// [NodeListItem::size].

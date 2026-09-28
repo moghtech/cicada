@@ -22,13 +22,14 @@ use crate::{
 
 /// Kind / mode specific requirements on the final (merged)
 /// values, applied at both create and update time, so an update
-/// cannot flip `mode` or blank `path` into a broken config.
+/// cannot flip `mode` or blank `path` into a broken config. Returns
+/// the path to store (normalized for Cicada providers).
 fn validate_mapping_config(
   kind: SecretProviderKind,
   mode: SecretMappingMode,
   path: &str,
   field: Option<&str>,
-) -> mogh_error::Result<()> {
+) -> mogh_error::Result<String> {
   match kind {
     SecretProviderKind::Vault => {
       if path.trim_matches('/').is_empty() {
@@ -58,8 +59,32 @@ fn validate_mapping_config(
         );
       }
     }
+    // The mapping serves a whole remote environment: its full
+    // resolved view (ancestors, own secrets, its mappings' values).
+    SecretProviderKind::Cicada => {
+      if matches!(mode, SecretMappingMode::Path) {
+        return Err(
+          anyhow!(
+            "Cicada mappings resolve a whole remote environment: \
+            use Map mode"
+          )
+          .status_code(StatusCode::BAD_REQUEST),
+        );
+      }
+      if field.is_some() {
+        return Err(
+          anyhow!(
+            "'field' only applies to mappings on 'Vault' kind providers"
+          )
+          .status_code(StatusCode::BAD_REQUEST),
+        );
+      }
+      return super::names::normalize_environment_reference(
+        "path", path,
+      );
+    }
   }
-  Ok(())
+  Ok(path.to_string())
 }
 
 /// The mapping's provider, required active for config changes
@@ -115,12 +140,11 @@ impl Resolve<WriteArgs> for CreateSecretMapping {
       i64_field(self.position.unwrap_or_default(), "position")?;
     let provider = active_provider(&self.provider).await?;
     let mode = self.mode.unwrap_or_default();
-    let path = trimmed(self.path).unwrap_or_default();
     let field = trimmed(self.field);
-    validate_mapping_config(
+    let path = validate_mapping_config(
       provider.kind,
       mode,
-      &path,
+      &trimmed(self.path).unwrap_or_default(),
       field.as_deref(),
     )?;
 
@@ -211,7 +235,7 @@ impl Resolve<WriteArgs> for UpdateSecretMapping {
     self.field = self.field.map(|f| f.trim().to_string());
     // Validate the merged config, so the update cannot flip mode
     // or blank fields into a combination create would reject.
-    validate_mapping_config(
+    let path = validate_mapping_config(
       provider.kind,
       self.mode.unwrap_or(mapping.mode),
       self.path.as_deref().unwrap_or(&mapping.path),
@@ -221,6 +245,11 @@ impl Resolve<WriteArgs> for UpdateSecretMapping {
         None => mapping.field.as_deref(),
       },
     )?;
+    // Store the normalized path (a stored one kept across a move to
+    // a Cicada provider included).
+    if path != mapping.path {
+      self.path = Some(path);
+    }
     let updated =
       query::secret_mapping::update_secret_mapping(&self).await?;
     // Drop cached values so config changes apply immediately.
@@ -251,6 +280,9 @@ impl Resolve<WriteArgs> for TestSecretMapping {
       &mapping.provider.0,
     )
     .await?;
+    // A Test reaches the remote even right after a refusal: the
+    // remote side may have been fixed since.
+    crate::clients::cicada::clear_backoff(&provider.id.0);
     let names =
       test_mapping(&mapping, &provider).await.map_err(|e| {
         e.error.context(format!(

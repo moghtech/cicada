@@ -1,0 +1,290 @@
+import {
+  authModeOf,
+  type AuthMode,
+  type KindAuthModes,
+} from "@/lib/kind-modules";
+import { X25519_SPKI_PREFIX } from "@/lib/signing-key";
+
+/** Cicada providers (another Cicada Core as a secret provider or a
+ * filesystem provider) authenticate as a user of the remote Core,
+ * in one of two auth modes chosen by the provider's
+ * `credential_id` (see [AuthMode]):
+ * - API Key: `credential_id` is the remote api key (`K_…_K`), and
+ *   the credential its secret (`S_…_S`). Core exchanges the pair
+ *   for short-lived api tokens, so the secret only travels to the
+ *   remote's token exchange.
+ * - Signing Key: no `credential_id`, and the credential is the
+ *   private key of a signing key of the remote user (base64 PKCS#8
+ *   der as the remote's Create Signing Key shows it, or PEM). Every
+ *   request is signed; nothing reusable leaves this Core.
+ *
+ * The checks here mirror Core's (which parses the credential before
+ * anything reaches the remote): caught here, the draft survives to
+ * be fixed. None of the errors repeats the value it refuses. */
+
+/** Core's cap on an api key id / secret, in characters. */
+export const MAX_API_KEY_PART_LENGTH = 256;
+
+const API_KEY_ID = /^K_[A-Za-z0-9_]+_K$/;
+const API_SECRET = /^S_[A-Za-z0-9_]+_S$/;
+
+/** The validation error of a remote api key id (`K_…_K`). */
+export function apiKeyIdError(value: string | null | undefined): string | null {
+  const id = value?.trim() ?? "";
+  if (!id) return "Enter the remote API key (K_…_K)";
+  if (id.length > MAX_API_KEY_PART_LENGTH || !API_KEY_ID.test(id)) {
+    return "The API key is the remote key id: K_…_K (letters, digits and _)";
+  }
+  return null;
+}
+
+/** The validation error of a remote api secret (`S_…_S`), refusing
+ * the whole key pasted in its place. */
+export function apiSecretError(value: string): string | null {
+  const secret = value.trim();
+  if (
+    secret.includes(":") ||
+    secret.includes("_KS_") ||
+    secret.startsWith("K_")
+  ) {
+    return "Enter only the API secret (S_…_S) here: the API key (K_…_K) goes in its own field";
+  }
+  if (secret.length > MAX_API_KEY_PART_LENGTH || !API_SECRET.test(secret)) {
+    return "With API key auth, the credential is the API key's secret (S_…_S)";
+  }
+  return null;
+}
+
+const SIGNING_KEY_FORMAT =
+  "Not an X25519 private key: paste the signing key's private key (base64 PKCS#8, as the remote's Create Signing Key shows it, or PEM)";
+
+const PUBLIC_KEY = "This is a public key: paste the signing key's private key";
+
+/** The DER of a PKCS#8 X25519 private key after its version: the
+ * algorithm identifier (id-X25519, 1.3.101.110), then the private
+ * key octet string wrapping the 32 byte key. */
+const X25519_PKCS8_KEY_HEADER = [
+  0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x6e, 0x04, 0x22, 0x04, 0x20,
+];
+
+/** Whether `base64` decodes to a PKCS#8 X25519 private key (v1, or
+ * v2 carrying the public key too). */
+function isX25519Pkcs8(base64: string): boolean {
+  let der: string;
+  try {
+    der = atob(base64);
+  } catch {
+    return false;
+  }
+  const bytes = Array.from(der, (c) => c.charCodeAt(0));
+  if (bytes.length < 2 || bytes[0] !== 0x30) return false;
+  // Past the sequence header (short or long form length).
+  let at = 2 + (bytes[1] & 0x80 ? bytes[1] & 0x7f : 0);
+  // The version: INTEGER 0 (v1) or 1 (v2).
+  if (bytes[at] !== 0x02 || bytes[at + 1] !== 0x01) return false;
+  if (bytes[at + 2] !== 0x00 && bytes[at + 2] !== 0x01) return false;
+  at += 3;
+  return (
+    X25519_PKCS8_KEY_HEADER.every((byte, i) => bytes[at + i] === byte) &&
+    bytes.length >= at + X25519_PKCS8_KEY_HEADER.length + 32
+  );
+}
+
+/** The validation error of a signing key's private key: base64
+ * PKCS#8 der, PEM, or PEM whose line breaks were lost on paste. A
+ * raw key (32 characters or fewer) is refused, and so is a public
+ * key or an api key. */
+export function signingKeyError(value: string): string | null {
+  const trimmed = value.trim();
+  if (
+    trimmed.startsWith("K_") ||
+    trimmed.startsWith("S_") ||
+    trimmed.includes(":S_")
+  ) {
+    return "This looks like an API key: choose API Key auth, with the key (K_…_K) and its secret (S_…_S)";
+  }
+  let body = trimmed;
+  if (trimmed.startsWith("-----BEGIN ")) {
+    const rest = trimmed.slice("-----BEGIN ".length);
+    const end = rest.indexOf("-----");
+    if (end < 0) return SIGNING_KEY_FORMAT;
+    const label = rest.slice(0, end).trim();
+    if (label === "PUBLIC KEY") return PUBLIC_KEY;
+    if (label !== "PRIVATE KEY") {
+      return "Not a PKCS#8 X25519 private key: expected -----BEGIN PRIVATE KEY-----";
+    }
+    body = rest.slice(end + "-----".length).split("-----END")[0];
+  }
+  body = body.replace(/\s+/g, "");
+  if (body.length <= 32) {
+    return "A raw key is not accepted: paste the signing key's private key (base64 PKCS#8, or PEM)";
+  }
+  if (body.startsWith(X25519_SPKI_PREFIX)) return PUBLIC_KEY;
+  return isX25519Pkcs8(body) ? null : SIGNING_KEY_FORMAT;
+}
+
+/** Whether a `credential_id` input holds what looks like a secret:
+ * an api secret (`S_…_S`, or the whole key with it), a PEM block or
+ * a signing key's private key, pasted into the wrong field. Such a
+ * value never reaches a persisted draft, whatever the kind. */
+export function looksLikeSecret(value: string | null | undefined): boolean {
+  const trimmed = value?.trim() ?? "";
+  if (!trimmed) return false;
+  return (
+    /^S_|:S_|_KS_|-----BEGIN /.test(trimmed) ||
+    signingKeyError(trimmed) === null
+  );
+}
+
+/** The validation error of an inline Cicada credential in `mode`. */
+export function cicadaCredentialError(
+  value: string,
+  mode: AuthMode,
+): string | null {
+  return mode === "ApiKey" ? apiSecretError(value) : signingKeyError(value);
+}
+
+/** The validation error of a Cicada provider endpoint (secret and
+ * filesystem providers alike), the remote Core's address: an
+ * `https://` or `http://` url (http is allowed, like for Vault, and
+ * warned of: see [httpEndpointWarning]) with a host, and no
+ * userinfo, query or fragment. A path prefix is fine; a local path
+ * never is, even for a super admin. */
+export function cicadaEndpointError(
+  value: string | null | undefined,
+): string | null {
+  const endpoint = value?.trim() ?? "";
+  if (!endpoint) return "Enter the remote Core's address";
+  let url: URL;
+  try {
+    url = new URL(endpoint);
+  } catch {
+    return "The remote Core's address is a url, eg. https://cicada.example.com";
+  }
+  if (url.protocol !== "https:" && url.protocol !== "http:") {
+    return "The remote Core's address is an https:// (or http://) url, never a local path";
+  }
+  if (!url.hostname) return "The remote Core's address must name a host";
+  if (url.username || url.password) {
+    return "The address must not carry a user or password: the credential goes in its own field";
+  }
+  if (endpoint.includes("?") || endpoint.includes("#")) {
+    return "The address must not carry a query or a fragment";
+  }
+  return null;
+}
+
+/** What a Cicada provider of each type moves to or from the remote
+ * Core, as its http warning names it. */
+const FETCHED = {
+  secret: "the secret values",
+  filesystem: "the file contents",
+  key: "the key material (every wrap and unwrap)",
+} as const;
+
+/** The type of a Cicada provider: a secret, filesystem or key
+ * provider. */
+export type CicadaProviderType = keyof typeof FETCHED;
+
+/** The warning for a Cicada provider (`type`) over plain http
+ * (allowed, like for Vault): what travels unencrypted in `mode`.
+ * `null` for any other endpoint. */
+export function httpEndpointWarning(
+  endpoint: string | null | undefined,
+  mode: AuthMode,
+  type: CicadaProviderType,
+): string | null {
+  if (!endpoint?.trim().toLowerCase().startsWith("http://")) return null;
+  return mode === "ApiKey"
+    ? `Plain http: the API secret, the API tokens and ${FETCHED[type]} travel unencrypted, and responses can be forged. Use https, or at least Signing Key auth.`
+    : `Plain http: ${FETCHED[type]} travel unencrypted, and responses can be forged. Use https.`;
+}
+
+/** Why a save changing a Cicada provider's `credential_id` (another
+ * remote api key, or the auth mode) was refused: the server's 400,
+ * word for word. The stored credential belongs to the old key or
+ * mode. */
+export const CREDENTIAL_ID_REENTRY_ERROR =
+  "Changing 'credential_id' (the remote api key, or the auth mode) needs the credential again in the same request (the stored one belongs to the old key): send 'credential', or as a super admin the credential file path";
+
+/** The auth modes of both Cicada provider kinds. */
+export const CICADA_AUTH: KindAuthModes = {
+  descriptions: {
+    ApiKey:
+      "Authenticate as the remote user with one of its API keys (its Profile on the remote Core). Core exchanges the key for short-lived API tokens.",
+    SigningKey:
+      "Authenticate as the remote user with one of its signing keys (its Profile on the remote Core): every request is signed, and nothing reusable leaves this Core. Both Cores' clocks must agree (run NTP).",
+  },
+  labels: {
+    ApiKey: {
+      credentialId: {
+        label: "API Key",
+        placeholder: "K_…_K",
+        description:
+          "The remote user's API key; its secret is the credential. Only the token exchange ever sees the secret.",
+      },
+      credential: "API Secret",
+      credentialPlaceholder: "S_…_S",
+      tokenPath: "API Secret File Path",
+      tokenPathPlaceholder: "Path to the API secret file on the Core host",
+    },
+    SigningKey: {
+      credential: "Signing Key (Private Key)",
+      credentialPlaceholder: "MC4CAQAw… or -----BEGIN PRIVATE KEY-----",
+      tokenPath: "Signing Key File Path",
+      tokenPathPlaceholder: "/etc/cicada/remote.key",
+    },
+  },
+  credentialError: cicadaCredentialError,
+};
+
+/** What a Cicada provider's config draft does to its auth: the
+ * mode it leaves, and the `credential_id` to send. */
+export type CicadaAuthPlan = {
+  mode: AuthMode;
+  /** The `credential_id` to send: a new api key, `""` to switch to
+   * signing key auth, or undefined (left unchanged). */
+  credential_id?: string;
+  /** The draft changes `credential_id` (another api key, or the
+   * auth mode): the credential is needed again in the same
+   * request (see [CREDENTIAL_ID_REENTRY_ERROR]). */
+  changed: boolean;
+  /** Why the draft's auth cannot be saved as is. */
+  error?: string;
+};
+
+/** Plan a Cicada provider draft's auth: the draft mode (`auth_mode`,
+ * page only) and api key (`credential_id`) against the stored
+ * `credential_id`. */
+export function planCicadaAuth(
+  stored: string | null | undefined,
+  draftMode: AuthMode | undefined,
+  draftId: string | null | undefined,
+): CicadaAuthPlan {
+  const storedId = stored?.trim() || undefined;
+  const mode = draftMode ?? authModeOf(storedId);
+  if (mode === "SigningKey") {
+    return {
+      mode,
+      credential_id: storedId ? "" : undefined,
+      changed: !!storedId,
+    };
+  }
+  const id =
+    draftId === undefined || draftId === null ? storedId : draftId.trim();
+  // A switch from signing key auth always changes it, and so does
+  // another api key, even one still being entered: the page asks
+  // for the credential again from the first keystroke.
+  const changed = id !== storedId || !storedId;
+  const error = apiKeyIdError(id);
+  if (error) {
+    return {
+      mode,
+      changed,
+      error: id
+        ? error
+        : "Enter the remote API key (K_…_K), or switch the auth to Signing Key",
+    };
+  }
+  return { mode, credential_id: changed ? id : undefined, changed };
+}

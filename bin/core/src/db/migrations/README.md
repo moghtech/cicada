@@ -78,7 +78,8 @@ table, each file checksummed.
   that the mappers discard. Adding a column to one of these tables
   means updating its `*_LIST_COLS` and mapper together.
 - **Derived columns are required by the mappers**: filesystems
-  (`provider_endpoint`, `unrotated_nodes`), environments
+  (`provider_endpoint`, `provider_kind`, `unrotated_nodes`),
+  environments
   (`unrotated_secrets`), secrets and secret mappings
   (`environment_name`), and devices (`public_keys`, the key rows
   aggregated as json by `query::device::PUBLIC_KEYS_COL`) are always

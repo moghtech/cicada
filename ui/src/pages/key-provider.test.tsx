@@ -1,4 +1,5 @@
 import { installDomShims, renderApp } from "@/test/render";
+import { CREDENTIAL_ID_REENTRY_ERROR } from "@/lib/cicada";
 import { ENDPOINT_REENTRY_ERROR } from "@/lib/endpoint-reentry";
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { notifications } from "@mantine/notifications";
@@ -357,6 +358,92 @@ describe("KeyProviderPage endpoint changes", () => {
     expect(
       screen.queryByText("Enter the credential again"),
     ).not.toBeInTheDocument();
+  });
+});
+
+describe("KeyProviderPage Cicada providers", () => {
+  /** A Cicada provider in api key mode, holding its secret inline. */
+  const CICADA = {
+    ...PROVIDER,
+    kind: Types.KeyProviderKind.Cicada,
+    endpoint: "https://cicada.test",
+    credential_id: "K_a_K",
+  } as Types.KeyProviderRecord;
+
+  const SIGNING_KEY =
+    "MC4CAQAwBQYDK2VuBCIEIP8bd52uKstjL1QZat+i5Y/aABuKKexAWH2sPRlzXvsA";
+
+  /** A select's input, by the value it shows (its hidden input
+   * holds the value too). */
+  const select = async (value: string) => {
+    const inputs = await screen.findAllByDisplayValue(value);
+    return inputs.find((input) => input.getAttribute("type") !== "hidden")!;
+  };
+
+  it("asks for the credential again for an auth mode switch", async () => {
+    serve(CICADA);
+    mocks.write.mockResolvedValue(CICADA);
+    renderProvider();
+    // The details show the auth; the OVH KMS / Barbican rows and
+    // inputs stay hidden, and Test stays.
+    expect(await screen.findByText("API Key K_a_K")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Test Provider" })).toBeVisible();
+    expect(screen.queryByText("KMS ID")).not.toBeInTheDocument();
+    expect(
+      screen.queryByText("Keystone Auth Endpoint"),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByText(/mTLS Certificate/)).not.toBeInTheDocument();
+    const auth = await select("API Key");
+    await waitFor(() => expect(auth).toBeEnabled());
+    fireEvent.click(auth);
+    fireEvent.click(await screen.findByRole("option", { name: "Signing Key" }));
+    expect(
+      await screen.findByText(/The API key or the auth mode is changing/),
+    ).toBeInTheDocument();
+    // The api key input hides in signing key mode.
+    expect(screen.queryByDisplayValue("K_a_K")).not.toBeInTheDocument();
+    await save();
+    await waitFor(() =>
+      expect(notifications.show).toHaveBeenCalledWith({
+        message: CREDENTIAL_ID_REENTRY_ERROR,
+        color: "red",
+      }),
+    );
+    expect(mocks.write).not.toHaveBeenCalled();
+
+    fireEvent.change(
+      screen.getByPlaceholderText("MC4CAQAw… or -----BEGIN PRIVATE KEY-----"),
+      { target: { value: SIGNING_KEY } },
+    );
+    fireEvent.click(
+      within(await screen.findByRole("dialog")).getByRole("button", {
+        name: "Save",
+      }),
+    );
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith("UpdateKeyProvider", {
+        id: "kp1",
+        credential_id: "",
+        credential: SIGNING_KEY,
+        encryption_key: undefined,
+      }),
+    );
+  });
+
+  it("warns of a plain http endpoint", async () => {
+    serve(CICADA);
+    renderProvider();
+    const endpoint = (await screen.findByDisplayValue(
+      "https://cicada.test",
+    )) as HTMLInputElement;
+    await waitFor(() => expect(endpoint).toBeEnabled());
+    expect(screen.queryByText("Unencrypted endpoint")).not.toBeInTheDocument();
+    fireEvent.change(endpoint, { target: { value: "http://cicada.test" } });
+    expect(
+      await screen.findByText(
+        /Plain http: the API secret, the API tokens and the key material/,
+      ),
+    ).toBeInTheDocument();
   });
 });
 

@@ -91,8 +91,6 @@ export function signingKeySnippet(
     privateKey
       ? `CICADA_SIGNING_KEY="${privateKey}"`
       : `CICADA_SIGNING_KEY="$(cat cicada.key)"`,
-    ...(corePublicKey
-      ? [`CICADA_CORE_PUBLIC_KEY="${corePublicKey}"`]
-      : []),
+    ...(corePublicKey ? [`CICADA_CORE_PUBLIC_KEY="${corePublicKey}"`] : []),
   ].join("\n");
 }

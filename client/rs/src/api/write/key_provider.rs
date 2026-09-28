@@ -28,11 +28,12 @@ use crate::{
 pub fn create_key_provider() {}
 
 /// Create a key provider: the connection (endpoint + credential)
-/// remote encryption keys are reached through. Vault / Barbican
-/// credentials are verified against the KMS before the provider
-/// is created (OvhKms has no permission-free probe: creating the
-/// first key exercises the KMS); create keys on it afterwards
-/// with [crate::api::write::CreateEncryptionKey].
+/// remote encryption keys are reached through. Vault / Barbican /
+/// Cicada credentials are verified against the KMS before the
+/// provider is created (OvhKms has no permission-free probe:
+/// creating the first key exercises the KMS; a Cicada endpoint
+/// must be another Core, not this one); create keys on it
+/// afterwards with [crate::api::write::CreateEncryptionKey].
 /// Admin only; the credential file path fields (`token_path`,
 /// `certificate_path`, `certificate_key_path`) take a super admin.
 /// Response: [CreateKeyProviderResponse].
@@ -53,6 +54,10 @@ pub struct CreateKeyProvider {
   /// eg. `https://keymanager.example.com:9311`.
   /// For Vault kind (required), the server address,
   /// eg. `https://vault.example.com:8200`.
+  /// For Cicada kind (required), the remote Core's address,
+  /// eg. `https://cicada.example.com` (`http://` is allowed, but
+  /// then the key material travels unencrypted on every wrap and
+  /// unwrap).
   ///
   /// Endpoints must not carry URL userinfo
   /// (`scheme://user:password@host`): 400. The credential belongs
@@ -71,11 +76,18 @@ pub struct CreateKeyProvider {
   /// For Vault kind (optional), the AppRole role id. The provider
   /// then logs in through `auth/approle/login` and the credential
   /// holds the secret id.
+  /// For Cicada kind (optional), the remote api key (`K_…_K`),
+  /// selecting api key auth: the credential then holds its secret
+  /// (`S_…_S`), exchanged for short-lived api tokens. Omit it to
+  /// authenticate with a signing key: the credential then holds
+  /// the private key of a signing key of the remote user (base64
+  /// PKCS#8 or PEM), and every request is signed.
   pub credential_id: Option<String>,
   /// The provider credential, stored on the database encrypted
   /// under `encryption_key`: for OvhKms, the bearer token; for
   /// Barbican, the application credential secret; for Vault, the
-  /// token, or the AppRole secret id when `credential_id` is set.
+  /// token, or the AppRole secret id when `credential_id` is set;
+  /// for Cicada, the api secret or the signing key's private key.
   /// Write-only: never returned by reads. Cannot be combined with
   /// the credential file path fields.
   pub credential: Option<String>,
@@ -102,6 +114,9 @@ pub struct CreateKeyProvider {
   /// For Vault kind (required), path to a file on the Core host
   /// containing the Vault token, or the AppRole secret id when
   /// `credential_id` is set.
+  /// For Cicada kind (one of this / `credential` required), path
+  /// to a file on the Core host containing the api secret, or the
+  /// signing key's private key when `credential_id` is not set.
   /// Alternatively store the credential inline: see `credential`.
   ///
   /// The credential file path fields (this, `certificate_path`,
@@ -214,8 +229,13 @@ pub struct UpdateKeyProvider {
   #[serde(skip_serializing_if = "Option::is_none")]
   pub auth_endpoint: Option<String>,
   /// Update the Keystone application credential id / Vault AppRole
-  /// role id. An empty string clears it (Vault only — Barbican
-  /// requires one); an absent field leaves it unchanged.
+  /// role id / Cicada remote api key. An empty string clears it
+  /// (Vault, and Cicada, switching to signing key auth — Barbican
+  /// requires one); an absent field leaves it unchanged. On a
+  /// Cicada provider any change (set, changed or cleared) needs
+  /// the credential again in the same request, like an endpoint
+  /// move, and the provider is verified against the remote before
+  /// the update is stored.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub credential_id: Option<String>,
   /// Store the KMS credential inline on the database (encrypted

@@ -10,7 +10,9 @@
  * left behind for the new endpoint). On a filesystem provider,
  * clearing the credential does as well. A provider holding none (a
  * filesystem provider for public repositories) changes its
- * endpoint freely.
+ * endpoint freely. A Cicada provider changing its `credential_id`
+ * (another remote api key, or the auth mode) needs the credential
+ * again the same way.
  *
  * The provider pages check the draft first, so it survives to be
  * completed. */
@@ -51,26 +53,43 @@ export function endpointChanged(
 /** Where a save stands on the rule above. */
 export type EndpointReentry = {
   /** The draft changes an endpoint of a provider holding a
-   * credential: the request must carry the credential again. */
+   * credential (or a Cicada provider's credential id): the request
+   * must carry the credential again. */
   required: boolean;
   /** Nothing is missing: not required, or the draft carries the
    * credential (or drops it). */
   satisfied: boolean;
+  /** Set when the credential is needed again because a Cicada
+   * provider's `credential_id` changes (another remote api key, or
+   * the auth mode) while no endpoint does: the stored credential
+   * belongs to the old key or mode. */
+  credentialIdChanged?: true;
 };
 
 /** The rule applied to a draft: `changed` (an endpoint differs
  * from the stored one), `holdsCredential` (the provider stores
  * one, inline or as file paths), `resent` (the request carries
- * one: a complete inline credential, or credential file paths). */
+ * one: a complete inline credential, or credential file paths).
+ * The same holds for `credentialIdChanged` (a Cicada provider's
+ * `credential_id` changes), whatever the provider stores. */
 export function endpointReentry({
   changed,
   holdsCredential,
   resent,
+  credentialIdChanged = false,
 }: {
   changed: boolean;
   holdsCredential: boolean;
   resent: boolean;
+  credentialIdChanged?: boolean;
 }): EndpointReentry {
-  const required = changed && holdsCredential;
-  return { required, satisfied: !required || resent };
+  const moved = changed && holdsCredential;
+  const required = moved || credentialIdChanged;
+  return {
+    required,
+    satisfied: !required || resent,
+    ...(credentialIdChanged && !moved
+      ? { credentialIdChanged: true as const }
+      : {}),
+  };
 }

@@ -1,4 +1,5 @@
 import { installDomShims, renderApp } from "@/test/render";
+import { CREDENTIAL_ID_REENTRY_ERROR } from "@/lib/cicada";
 import { ENDPOINT_REENTRY_ERROR } from "@/lib/endpoint-reentry";
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { notifications } from "@mantine/notifications";
@@ -251,5 +252,123 @@ describe("FilesystemProviderPage endpoint changes", () => {
         endpoint: "https://git.other",
       }),
     );
+  });
+});
+
+/** A Cicada secret provider in api key mode, holding its secret
+ * inline. */
+const CICADA_SECRETS = {
+  id: "sp2",
+  name: "remote",
+  kind: Types.SecretProviderKind.Cicada,
+  endpoint: "https://cicada.test",
+  credential_id: "K_a_K",
+  credential_set: true,
+  encryption_key: "k1",
+  cache_ttl_secs: 120,
+  ...TIMESTAMPS,
+} as Types.SecretProviderRecord;
+
+/** A Cicada filesystem provider in signing key mode. */
+const CICADA_FILES = {
+  id: "fp2",
+  name: "remote",
+  kind: Types.FilesystemProviderKind.Cicada,
+  endpoint: "https://cicada.test",
+  poll_interval_secs: 300,
+  credential_set: true,
+  encryption_key: "k1",
+  ...TIMESTAMPS,
+} as unknown as Types.FilesystemProviderRecord;
+
+const SIGNING_KEY =
+  "MC4CAQAwBQYDK2VuBCIEIP8bd52uKstjL1QZat+i5Y/aABuKKexAWH2sPRlzXvsA";
+
+/** A select's input, by the value it shows (its hidden input holds
+ * the value too). */
+const select = async (value: string) => {
+  const inputs = await screen.findAllByDisplayValue(value);
+  return inputs.find((input) => input.getAttribute("type") !== "hidden")!;
+};
+
+describe("Cicada provider pages", () => {
+  it("asks for the credential again for an auth mode switch", async () => {
+    serve(CICADA_SECRETS);
+    renderApp(<SecretProviderPage />, {
+      path: "/secret-providers/:secretProvider",
+      at: "/secret-providers/sp2",
+    });
+    expect(await screen.findByText("API Key K_a_K")).toBeInTheDocument();
+    const auth = await select("API Key");
+    await waitFor(() => expect(auth).toBeEnabled());
+    fireEvent.click(auth);
+    fireEvent.click(await screen.findByRole("option", { name: "Signing Key" }));
+    expect(
+      await screen.findByText(/The API key or the auth mode is changing/),
+    ).toBeInTheDocument();
+    // The api key input hides in signing key mode.
+    expect(screen.queryByDisplayValue("K_a_K")).not.toBeInTheDocument();
+    await save();
+    await waitFor(() =>
+      expect(notifications.show).toHaveBeenCalledWith({
+        message: CREDENTIAL_ID_REENTRY_ERROR,
+        color: "red",
+      }),
+    );
+    expect(mocks.write).not.toHaveBeenCalled();
+
+    fireEvent.change(
+      screen.getByPlaceholderText("MC4CAQAw… or -----BEGIN PRIVATE KEY-----"),
+      { target: { value: SIGNING_KEY } },
+    );
+    fireEvent.click(
+      within(await screen.findByRole("dialog")).getByRole("button", {
+        name: "Save",
+      }),
+    );
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith("UpdateSecretProvider", {
+        id: "sp2",
+        credential_id: "",
+        credential: SIGNING_KEY,
+        encryption_key: undefined,
+      }),
+    );
+  });
+
+  it("never clears a Cicada filesystem provider's credential", async () => {
+    serve(CICADA_FILES);
+    renderApp(<FilesystemProviderPage />, {
+      path: "/filesystem-providers/:filesystemProvider",
+      at: "/filesystem-providers/fp2",
+    });
+    await input("https://cicada.test");
+    // The details' Auth row (and the Auth select's value).
+    expect(screen.getAllByText("Signing Key").length).toBeGreaterThan(0);
+    expect(
+      screen.getByRole("button", { name: "Test Connection" }),
+    ).toBeVisible();
+    expect(screen.queryByText("Clear Credential")).not.toBeInTheDocument();
+    expect(
+      screen.queryByText("None (public repositories)"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("warns of a Cicada filesystem provider's plain http endpoint", async () => {
+    serve(CICADA_FILES);
+    renderApp(<FilesystemProviderPage />, {
+      path: "/filesystem-providers/:filesystemProvider",
+      at: "/filesystem-providers/fp2",
+    });
+    const endpoint = await input("https://cicada.test");
+    expect(screen.queryByText("Unencrypted endpoint")).not.toBeInTheDocument();
+    fireEvent.change(endpoint, { target: { value: "http://cicada.test" } });
+    expect(
+      await screen.findByText(
+        /Plain http: the file contents travel unencrypted/,
+      ),
+    ).toBeInTheDocument();
+    // Signing key auth: nothing reusable travels.
+    expect(screen.queryByText(/the API secret/)).not.toBeInTheDocument();
   });
 });

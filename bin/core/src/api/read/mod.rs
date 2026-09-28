@@ -177,6 +177,8 @@ pub(crate) enum ReadRequest {
   ListArchivedEncryptionKeys(ListArchivedEncryptionKeys),
   GetEncryptionKey(GetEncryptionKey),
   GetEncryptionKeyUsage(GetEncryptionKeyUsage),
+  WrapKey(WrapKey),
+  UnwrapKey(UnwrapKey),
 
   // ==== API KEY ====
   ListApiKeys(ListApiKeys),
@@ -309,9 +311,28 @@ impl ReadRequest {
         AuditTarget::node(NodeLocator::Path(r.clone()))
       }
       GetCheckpoint(r) => AuditTarget::id(Checkpoint, &r.id),
+      // Any enabled user may call the kms api against a flagged
+      // key, so every call is recorded against it (also refused
+      // ones: the record is written before the resolver runs), by
+      // id when the reference is one, by name otherwise.
+      WrapKey(r) => encryption_key_target(&r.key),
+      UnwrapKey(r) => encryption_key_target(&r.key),
     };
     Some(target.into_iter().collect())
   }
+}
+
+/// The audit target of a wrap / unwrap call: the encryption key,
+/// by id when the reference is one, by name otherwise.
+fn encryption_key_target(reference: &str) -> Option<AuditTarget> {
+  use cicada_client::entities::encryption_key::EncryptionKeyId;
+  AuditTarget::id(
+    LogTargetKind::EncryptionKey,
+    &EncryptionKeyId(reference.to_string()),
+  )
+  .or_else(|| {
+    AuditTarget::name(LogTargetKind::EncryptionKey, reference)
+  })
 }
 
 /// Audit targets for an environment export: one per listed
@@ -343,6 +364,10 @@ pub fn router() -> Router {
   Router::new()
     .route("/", post(handler))
     .route("/{variant}", post(variant_handler))
+    // After authentication (an unauthenticated caller gets 401, not
+    // 508): the Cicada provider hop count, in scope for the reads a
+    // request resolves through Cicada providers.
+    .layer(axum::middleware::from_fn(crate::clients::cicada::hops_layer))
     .layer(axum::middleware::from_fn(
       crate::auth::middleware::authenticate_request_with_tokens::<
         true,
@@ -397,6 +422,16 @@ async fn handler(
   )
   .instrument(span)
   .await
+  // A read failing on the Cicada provider hop limit answers 508,
+  // like one arriving over it: the calling Core then knows the
+  // failure is the chain's, not the remote store's, and does not
+  // cache it.
+  .map_err(|mut e| {
+    if crate::clients::cicada::is_hop_limit(&e.error) {
+      e.status = axum::http::StatusCode::LOOP_DETECTED;
+    }
+    e
+  })
 }
 
 /// Transport-agnostic read dispatch: auditing and resolution for

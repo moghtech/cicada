@@ -1,8 +1,9 @@
 //! HTTP clients for the external systems Cicada talks to:
-//! Vault / OpenBao, OpenStack (Keystone + Barbican), and the
-//! OVHcloud KMS. Both the encryption-key subsystem and the secret
-//! provider subsystem build on these, so the clients (and the
-//! credential source types they share) live below either of them.
+//! Vault / OpenBao, OpenStack (Keystone + Barbican), the OVHcloud
+//! KMS, and other Cicada Cores. The encryption-key, secret provider
+//! and filesystem provider subsystems build on these, so the
+//! clients (and the credential source types they share) live below
+//! all of them.
 
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -14,6 +15,7 @@ use secrecy::{ExposeSecret as _, SecretString};
 use serde::{Deserialize, Serialize};
 
 pub mod barbican;
+pub mod cicada;
 pub mod git;
 pub mod okms;
 pub mod vault;
@@ -112,6 +114,11 @@ pub fn key_provider_token(
       }),
   }
 }
+
+/// Concurrent per-name remote calls of one Path mode batch, so a
+/// file referencing hundreds of names does not open hundreds of
+/// connections to the store at once.
+pub(crate) const FAN_OUT: usize = 8;
 
 /// The client builder shared by the external system clients, for
 /// clients needing extra configuration (eg. an mTLS identity).

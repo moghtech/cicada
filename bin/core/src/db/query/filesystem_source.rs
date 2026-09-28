@@ -1,6 +1,6 @@
 //! Source-related queries on the filesystems table: which
-//! repository (on which filesystem provider) populates a
-//! filesystem. Flat columns on filesystems;
+//! repository or remote Cicada filesystem (on which filesystem
+//! provider) populates a filesystem. Flat columns on filesystems;
 //! `provider IS NOT NULL` means sourced, and the schema CHECK
 //! keeps provider and repo set together.
 
@@ -25,6 +25,9 @@ pub struct Source {
   pub repo: String,
   pub git_ref: Option<String>,
   pub subpath: String,
+  /// Cicada sources: the remote environments the remote renders
+  /// the files with (empty = raw contents).
+  pub environments: Vec<String>,
   pub synced_commit: Option<String>,
 }
 
@@ -37,6 +40,7 @@ impl Source {
       && self.repo == other.repo
       && self.git_ref == other.git_ref
       && self.subpath == other.subpath
+      && self.environments == other.environments
   }
 }
 
@@ -47,22 +51,30 @@ fn source_row(r: &PgRow) -> mogh_error::Result<Source> {
     repo: r.try_get("repo")?,
     git_ref: r.try_get("git_ref")?,
     subpath: r.try_get("subpath")?,
+    environments: r.try_get("source_environments")?,
     synced_commit: r.try_get("synced_commit")?,
   })
 }
 
-const SOURCE_COLS: &str =
-  "id, provider, repo, git_ref, subpath, synced_commit";
+const SOURCE_COLS: &str = "id, provider, repo, git_ref, subpath, \
+  source_environments, synced_commit";
 
 /// Write the filesystem's source columns from the (normalized)
 /// config. A source kept with an unchanged provider / repo / ref
-/// / subpath keeps its sync status; a changed one resets it, so
-/// the next sync reconciles. (The nodes' synced markers stay
-/// either way: blob oids are content addressed, so they diff
-/// correctly against any repository.)
+/// / subpath / environments keeps its sync status; a changed one
+/// resets it, so the next sync reconciles. (The nodes' synced
+/// markers stay either way: every marker identifies its content —
+/// git blob ids and rendered `ci1:` markers are content addressed,
+/// `cicada:` fallbacks name one remote node version — so equal
+/// markers mean equal content under any source.)
+///
+/// `reset_modes`: a move from a Cicada provider to a git one
+/// resets the synced nodes' interpolation modes to `Inherit` (the
+/// Cicada source set them, git leaves per-node modes alone).
 pub async fn set_source(
   tx: &mut PgTransaction<'_>,
   source: &Source,
+  reset_modes: bool,
 ) -> mogh_error::Result<()> {
   // The "unchanged mapping" condition, repeated per status
   // column.
@@ -70,10 +82,12 @@ pub async fn set_source(
       IS NOT DISTINCT FROM $2 \
     AND filesystems.repo IS NOT DISTINCT FROM $3 \
     AND filesystems.git_ref IS NOT DISTINCT FROM $4 \
-    AND filesystems.subpath = $5";
+    AND filesystems.subpath = $5 \
+    AND filesystems.source_environments = $6";
   query_dyn(format!(
     "UPDATE filesystems SET \
       provider = $2, repo = $3, git_ref = $4, subpath = $5, \
+      source_environments = $6, \
       synced_commit = CASE WHEN {SAME} \
         THEN synced_commit ELSE NULL END, \
       last_sync = CASE WHEN {SAME} \
@@ -87,9 +101,21 @@ pub async fn set_source(
   .bind(source.repo.clone())
   .bind(source.git_ref.clone())
   .bind(source.subpath.clone())
+  .bind(source.environments.clone())
   .execute(&mut **tx)
   .await
   .context("Failed to set the filesystem's source")?;
+  if reset_modes {
+    sqlx::query(
+      "UPDATE nodes SET interpolation = 'Inherit' \
+      WHERE filesystem = $1 AND synced_oid IS NOT NULL \
+        AND interpolation <> 'Inherit'",
+    )
+    .bind(id_uuid(&source.filesystem)?)
+    .execute(&mut **tx)
+    .await
+    .context("Failed to reset the synced nodes' modes")?;
+  }
   Ok(())
 }
 
@@ -104,8 +130,8 @@ pub async fn clear_source(
 ) -> mogh_error::Result<()> {
   let released = sqlx::query(
     "UPDATE filesystems SET provider = NULL, repo = NULL, \
-    git_ref = NULL, subpath = '', synced_commit = NULL, \
-    last_sync = NULL, last_error = NULL \
+    git_ref = NULL, subpath = '', source_environments = '{}', \
+    synced_commit = NULL, last_sync = NULL, last_error = NULL \
     WHERE id = $1 AND provider IS NOT NULL",
   )
   .bind(id_uuid(filesystem)?)
@@ -191,9 +217,16 @@ pub async fn source_provider(
   .transpose()
 }
 
+/// The full mapping a sync outcome is matched on, see
+/// [update_source_status].
+const MATCHES: &str = "id = $1 AND provider = $2 AND repo = $3 \
+  AND git_ref IS NOT DISTINCT FROM $4 AND subpath = $5 \
+  AND source_environments = $6";
+
 /// Record the outcome of one filesystem's sync: the synced commit
-/// on success, or the error (keeping the last synced commit, so
-/// an intermittent failure does not force a full reconcile).
+/// (Cicada: the sync stamp) on success, or the error (keeping the
+/// last synced commit, so an intermittent failure does not force a
+/// full reconcile).
 ///
 /// The row is matched on the full mapping that was synced, not
 /// just the filesystem: if the source was replaced while the sync
@@ -203,14 +236,12 @@ pub async fn update_source_status(
   source: &Source,
   outcome: Result<&str, &str>,
 ) -> mogh_error::Result<()> {
-  const MATCHES: &str = "id = $1 AND provider = $2 AND repo = $3 \
-    AND git_ref IS NOT DISTINCT FROM $4 AND subpath = $5";
   let (set, value) = match outcome {
     Ok(commit) => (
-      "synced_commit = $6, last_sync = now(), last_error = NULL",
+      "synced_commit = $7, last_sync = now(), last_error = NULL",
       commit,
     ),
-    Err(error) => ("last_error = $6", error),
+    Err(error) => ("last_error = $7", error),
   };
   query_dyn(format!("UPDATE filesystems SET {set} WHERE {MATCHES}"))
     .bind(id_uuid(&source.filesystem)?)
@@ -218,10 +249,35 @@ pub async fn update_source_status(
     .bind(source.repo.clone())
     .bind(source.git_ref.clone())
     .bind(source.subpath.clone())
+    .bind(source.environments.clone())
     .bind(value.to_string())
     .execute(pool())
     .await
     .context("Failed to update filesystem source status")?;
+  Ok(())
+}
+
+/// Replace the sync stamp (matched like [update_source_status]):
+/// a sync about to write content it may not finish sets a
+/// placeholder, so the previous stamp does not vouch for a tree the
+/// sync may leave partly written.
+pub async fn set_synced_commit(
+  source: &Source,
+  stamp: &str,
+) -> mogh_error::Result<()> {
+  query_dyn(format!(
+    "UPDATE filesystems SET synced_commit = $7 WHERE {MATCHES}"
+  ))
+  .bind(id_uuid(&source.filesystem)?)
+  .bind(id_uuid(&source.provider)?)
+  .bind(source.repo.clone())
+  .bind(source.git_ref.clone())
+  .bind(source.subpath.clone())
+  .bind(source.environments.clone())
+  .bind(stamp.to_string())
+  .execute(pool())
+  .await
+  .context("Failed to update the filesystem's sync stamp")?;
   Ok(())
 }
 
@@ -236,8 +292,8 @@ pub async fn release_provider_sources(
 ) -> mogh_error::Result<()> {
   let released: Vec<uuid::Uuid> = sqlx::query_scalar(
     "UPDATE filesystems f SET provider = NULL, repo = NULL, \
-    git_ref = NULL, subpath = '', synced_commit = NULL, \
-    last_sync = NULL, last_error = NULL \
+    git_ref = NULL, subpath = '', source_environments = '{}', \
+    synced_commit = NULL, last_sync = NULL, last_error = NULL \
     FROM filesystem_providers p \
     WHERE p.id = f.provider AND f.provider = ANY($1) \
       AND p.archived IS NOT NULL \

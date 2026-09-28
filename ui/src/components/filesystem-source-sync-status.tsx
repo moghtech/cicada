@@ -1,8 +1,8 @@
 import { Badge, Tooltip } from "@mantine/core";
 import { Types } from "cicada_client";
 
-/** Sync status of one source: the synced commit (short) and time,
- * or the last sync error. */
+/** Sync status of one source: the synced commit (or a Cicada
+ * source's sync stamp, short) and time, or the last sync error. */
 export default function FilesystemSourceSyncStatus({
   source,
 }: {

@@ -52,7 +52,7 @@ While the Core connection is down, mounts keep serving their last-synced content
 - Otherwise Periphery mounts a tmpfs at the mountpoint itself, which requires root or `CAP_SYS_ADMIN`.
 - Single-file delivery (`path=` naming a file) requires the target to already be under an existing tmpfs.
 - Read-only mounts (`rw=false`) do not need root either. Their directories and files carry no write bits, so an unprivileged Periphery lifts the owner write bit only for as long as it takes to write, and restores it right after, including when a sync fails half way. A sync with nothing to change never touches the tree. Root ignores modes entirely.
-- A file or folder whose name no directory entry can hold, longer than 255 bytes, is skipped with a warning instead of failing the whole sync. Core refuses names over 255 bytes from its API, but files [synced from git](./filesystems.md#filesystem-providers) keep the names they have in the repository, so a long one can still arrive. Every name up to that length is written, since Periphery's own staging and sync state files next to it shorten long names to fit.
+- A file or folder whose name no directory entry can hold, longer than 255 bytes, is skipped with a warning instead of failing the whole sync. Core refuses names over 255 bytes from its API, but files a [filesystem provider](./filesystems.md#filesystem-providers) syncs from git keep the names they have in the repository, so a long one can still arrive (a Cicada source skips the names Core would refuse). Every name up to that length is written, since Periphery's own staging and sync state files next to it shorten long names to fit.
 
 ### Lifecycle
 

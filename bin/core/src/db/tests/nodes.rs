@@ -557,6 +557,7 @@ pub(super) async fn node_writes_suite() {
       "CreateFilesystem {name:?}"
     );
     let err = UpdateFilesystem {
+      source_environments: None,
       id: fs.id.clone(),
       name: Some(String::from(name)),
       checkpointing: None,
@@ -1123,6 +1124,7 @@ pub(super) async fn node_size_suite() {
     synced,
     6,
     "size-oid",
+    None,
     None,
   )
   .await

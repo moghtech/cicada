@@ -89,7 +89,10 @@ pub struct DeviceConfig {
   /// ips). Empty inherits the onboarding key's. Default: none.
   pub device_cidr_whitelist: Vec<String>,
   /// Core's public key (spec or `file:`), to skip fetching it from
-  /// Core's `/public_key`. Default: fetched.
+  /// Core's `/public_key`. Default: fetched, and fetched again
+  /// whenever Core refuses the device's signature, so a new Core
+  /// key pair is picked up on its own. A pinned key never is:
+  /// update it when Core's key pair changes.
   pub core_public_key: String,
   /// Rotate the device key once it is this old (`30d`, `12h`, see
   /// [crate::entities::config::parse_duration]); at least `60s`.
@@ -333,6 +336,24 @@ impl Device {
     *self.client.write().unwrap_or_else(|e| e.into_inner()) =
       Some(client.clone());
     client
+  }
+
+  /// Signs for another Core public key from here on (Core runs with
+  /// another key pair now). The current client is rebuilt for it
+  /// under the lock, so a new device key a concurrent rotation
+  /// swapped in is kept.
+  pub(crate) fn adopt_core_public_key(
+    &self,
+    core_public_key: [u8; 32],
+  ) {
+    let mut slot =
+      self.client.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(current) = &*slot
+      && current.core_public_key() != core_public_key
+    {
+      *slot =
+        Some(Arc::new(current.with_core_public_key(core_public_key)));
+    }
   }
 
   /// Core's public key as configured, `None` when it is fetched.

@@ -107,7 +107,10 @@ function ResourceTiles({
       details: (
         <>
           <Detail value={counts?.files} label="files" />
-          <Detail value={counts?.filesystem_providers} label="git providers" />
+          <Detail
+            value={counts?.filesystem_providers}
+            label="filesystem providers"
+          />
         </>
       ),
     },

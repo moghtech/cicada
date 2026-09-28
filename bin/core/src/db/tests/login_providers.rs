@@ -1103,6 +1103,7 @@ pub(super) async fn app_key_remainder_suite() {
   crate::encryption::encryption_keys().remove(&source.id.0);
 
   let created = CreateEncryptionKey {
+    kms: false,
     name: String::from("app-rem-created"),
     kind: EncryptionKeyKind::Memory,
     key: None,

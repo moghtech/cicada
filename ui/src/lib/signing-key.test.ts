@@ -83,9 +83,9 @@ describe("signingKeySnippet", () => {
   it("exports the environment clients read", () => {
     expect(signingKeySnippet("Environment", keys)).toBe(
       [
-        'export CICADA_ADDRESS="https://cicada.test"',
-        `export CICADA_SIGNING_KEY="${PRIVATE}"`,
-        `export CICADA_CORE_PUBLIC_KEY="${PUBLIC}"`,
+        'CICADA_ADDRESS="https://cicada.test"',
+        `CICADA_SIGNING_KEY="${PRIVATE}"`,
+        `CICADA_CORE_PUBLIC_KEY="${PUBLIC}"`,
       ].join("\n"),
     );
   });

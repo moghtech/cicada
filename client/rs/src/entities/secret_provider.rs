@@ -31,11 +31,14 @@ pub struct SecretProviderRecord {
   /// The kind of secret provider.
   /// - Vault (also OpenBao)
   /// - Barbican
+  /// - Cicada (another Cicada Core)
   pub kind: SecretProviderKind,
   /// For Vault providers, the server address,
   /// eg. `https://vault.example.com:8200`.
   /// For Barbican providers, the Key Manager endpoint,
   /// eg. `https://keymanager.example.com:9311`.
+  /// For Cicada providers, the remote Core's address,
+  /// eg. `https://cicada.example.com`.
   pub endpoint: String,
   /// For Barbican providers:
   /// The Keystone identity endpoint used to authenticate,
@@ -48,6 +51,11 @@ pub struct SecretProviderRecord {
   /// the secret id.
   /// For Barbican providers:
   /// The Keystone application credential id (UUID).
+  /// For Cicada providers (optional):
+  /// The remote api key (`K_…_K`); the credential then holds its
+  /// secret (`S_…_S`), exchanged for short-lived api tokens. When
+  /// null, the credential is the private key of a signing key of
+  /// the remote user, and every request is signed.
   pub credential_id: Option<String>,
   /// Whether an inline credential is stored (encrypted) on the
   /// database. The credential itself is write-only and never
@@ -62,6 +70,9 @@ pub struct SecretProviderRecord {
   /// `credential_id` is set.
   /// For Barbican providers, path to a file on the Core host
   /// containing the application credential secret.
+  /// For Cicada providers, path to a file on the Core host
+  /// containing the api secret, or the signing key's private key
+  /// when `credential_id` is null.
   /// Null when an inline credential is stored instead. Only a
   /// super admin sets it.
   pub token_path: Option<String>,
@@ -133,6 +144,10 @@ pub enum SecretProviderKind {
   /// by name, authenticated against Keystone with an application
   /// credential.
   Barbican,
+  /// Another Cicada Core, serving the full resolved secrets of a
+  /// remote environment (Map mode mappings only), authenticated as
+  /// a user of that Core with an api key or a signing key.
+  Cicada,
 }
 
 /// The sortable [crate::api::read::ListSecretProviders] columns. The
@@ -149,7 +164,7 @@ pub enum SecretProviderSortBy {
   CreatedAt,
   /// Sort by name (case insensitive), A to Z.
   Name,
-  /// Sort by kind (Barbican / Vault).
+  /// Sort by kind (Barbican / Cicada / Vault).
   Kind,
   /// Sort by endpoint, A to Z.
   Endpoint,

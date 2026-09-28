@@ -65,6 +65,8 @@ CREATE TABLE encryption_keys (
   -- External keys on an OvhKms provider: the remote service key
   -- id (UUID) wrapping the master key. Per key, so several keys on
   -- one provider can be wrapped by different service keys.
+  -- External keys on a Cicada provider: the remote encryption key
+  -- (id or name) whose WrapKey wrapped the master key.
   key_id                  TEXT,
   -- The key used for newly encrypted data when none is picked
   -- explicitly. At most one key holds the flag (partial unique
@@ -82,6 +84,14 @@ CREATE TABLE encryption_keys (
   -- itself (encryption_key_self_loading below), else the newest
   -- active key that does. Archiving clears it.
   is_app                  BOOLEAN NOT NULL DEFAULT FALSE,
+  -- Whether this key serves the WrapKey / UnwrapKey api: other
+  -- Cicada Cores (Cicada key providers) wrap their master keys
+  -- under it, this Core acting as their KMS. Any enabled user may
+  -- call the api naming a flagged key (each call is audited); only
+  -- a super admin sets or unsets the flag. Any number of keys may
+  -- hold it, and it survives the archive (wrap / unwrap refuse an
+  -- archived key, and resume on restore).
+  is_kms                  BOOLEAN NOT NULL DEFAULT FALSE,
   -- Archive-before-delete. A key can only be archived while no
   -- active item references it, and is not loaded until restored.
   -- Archived items keep referencing it (the RESTRICT foreign keys
@@ -127,8 +137,10 @@ CREATE INDEX encryption_keys_name_trgm
 CREATE TABLE key_providers (
   id              UUID PRIMARY KEY,
   name            TEXT NOT NULL,
+  -- Cicada: another Cicada Core acting as the KMS through its
+  -- WrapKey / UnwrapKey api (see encryption_keys.is_kms).
   kind            TEXT NOT NULL CHECK (kind IN
-    ('OvhKms', 'Barbican', 'Vault')),
+    ('OvhKms', 'Barbican', 'Vault', 'Cicada')),
   endpoint        TEXT NOT NULL,
   -- Barbican: the Keystone identity endpoint.
   auth_endpoint   TEXT,
@@ -711,19 +723,29 @@ CREATE TRIGGER signing_keys_registry
 CREATE TABLE filesystem_providers (
   id                  UUID PRIMARY KEY,
   name                TEXT NOT NULL,
-  kind                TEXT NOT NULL CHECK (kind IN ('Git')),
-  -- The base https URL repositories are appended to (or a local
-  -- path prefix, for tests).
+  -- Git: a git host. Cicada: another Cicada Core.
+  kind                TEXT NOT NULL CHECK (kind IN ('Git', 'Cicada')),
+  -- Git: the base https URL repositories are appended to (or a
+  -- local path prefix, for tests). Cicada: the remote Core's
+  -- https base URL.
   endpoint            TEXT NOT NULL,
+  -- Cicada: the remote api key (K_.._K), and the credential is its
+  -- secret (S_.._S). NULL on a Cicada provider = the credential is
+  -- the private key of a signing key of the remote user. Always
+  -- NULL for Git.
+  credential_id       TEXT,
+  CONSTRAINT filesystem_providers_credential_id_kind
+    CHECK (credential_id IS NULL OR kind = 'Cicada'),
   -- Seconds between automatic syncs. 0 = manual Refresh only. At
   -- most 100 years, keeping the poller's interval arithmetic in range.
   poll_interval_secs  BIGINT NOT NULL DEFAULT 300
     CONSTRAINT filesystem_providers_poll_interval_range
     CHECK (poll_interval_secs BETWEEN 0 AND 3153600000),
-  -- The credential (an https token) is optional — public
-  -- repositories need none — and stored one of two ways, see
-  -- secret_providers: a file on the Core host (token_path), or
-  -- inline, envelope encrypted under an encryption key.
+  -- The credential (Git: an https token, optional — public
+  -- repositories need none; Cicada: required, see credential_id)
+  -- is stored one of two ways, see secret_providers: a file on the
+  -- Core host (token_path), or inline, envelope encrypted under an
+  -- encryption key.
   token_path          TEXT,
   encryption_key      UUID
     REFERENCES encryption_keys(id) ON DELETE RESTRICT,
@@ -745,6 +767,13 @@ CREATE TABLE filesystem_providers (
       AND credential_data_nonce IS NOT NULL
       AND encryption_key IS NOT NULL
     )
+  ),
+  -- Unlike a git host (public repositories), a remote Core always
+  -- needs a credential.
+  CONSTRAINT filesystem_providers_cicada_credential CHECK (
+    kind <> 'Cicada'
+    OR credential_data IS NOT NULL
+    OR token_path IS NOT NULL
   ),
   -- When the provider's automatic sync last ran (schedules the
   -- next one). Per-repo outcomes land on the filesystems.
@@ -784,17 +813,35 @@ CREATE TABLE filesystems (
   -- repo are set together (checked below); the sync status
   -- columns are read-only through the API.
   provider        UUID REFERENCES filesystem_providers(id) ON DELETE RESTRICT,
-  -- The repository path on the provider, appended to its endpoint
-  -- to form the clone URL. Eg. 'org/configs' on
-  -- 'https://github.com'.
+  -- Git: the repository path on the provider, appended to its
+  -- endpoint to form the clone URL. Eg. 'org/configs' on
+  -- 'https://github.com'. Cicada: the remote filesystem, by id
+  -- (fs_..) or name.
   repo            TEXT,
-  -- The branch / tag synced from. NULL = the remote HEAD.
+  -- Git: the branch / tag synced from. NULL = the remote HEAD.
+  -- Always NULL for Cicada sources.
   git_ref         TEXT,
-  -- The repo subfolder this filesystem materializes, or a single
+  -- The source subfolder this filesystem materializes, or a single
   -- file (materialized as the only file at the filesystem root).
-  -- '' = the repo root.
+  -- '' = the source root.
   subpath         TEXT NOT NULL DEFAULT '',
-  -- The commit of the last successful sync, for change detection.
+  -- Cicada sources only: the remote environments (ids or paths, in
+  -- order, later wins) the remote Core renders the files with. Empty
+  -- = raw: files sync as stored templates and interpolate locally.
+  -- Only Cicada sources may set it; the provider kind lives on
+  -- filesystem_providers (a CHECK cannot read it), so the write api
+  -- enforces that. This CHECK keeps it off local filesystems and
+  -- ref-pinned sources, and makes every source-clearing statement
+  -- reset it.
+  source_environments TEXT[] NOT NULL DEFAULT '{}',
+  CONSTRAINT filesystems_source_environments CHECK (
+    cardinality(source_environments) = 0
+    OR (provider IS NOT NULL AND git_ref IS NULL)
+  ),
+  -- The last successful sync, for change detection. Git: the
+  -- commit. Cicada: an opaque sync stamp (tree digest, remote
+  -- filesystem id, and for rendered sources the remote
+  -- environments' fingerprint).
   synced_commit   TEXT,
   last_sync       TIMESTAMPTZ,
   last_error      TEXT,
@@ -855,10 +902,12 @@ CREATE TABLE nodes (
   data_key_nonce   TEXT,
   data_data        TEXT,
   data_data_nonce  TEXT,
-  -- The git blob a synced node's data came from, written by the
-  -- filesystem provider reconciler: diffs compare blob ids
-  -- instead of decrypting file contents. NULL on hand-managed
-  -- nodes.
+  -- The source version marker of a synced node's data, written by
+  -- the filesystem provider reconciler: diffs compare markers
+  -- instead of decrypting file contents. Equal markers mean equal
+  -- content: git blob ids and rendered Cicada markers are content
+  -- addressed, other Cicada markers name one remote node version.
+  -- NULL on hand-managed nodes.
   synced_oid      TEXT,
   -- The plaintext byte length of the data envelope: 0 for folders
   -- (and dataless files). Maintained by every data write, so
@@ -1224,16 +1273,23 @@ CREATE TABLE secret_providers (
   id              UUID PRIMARY KEY,
   name            TEXT NOT NULL,
   kind            TEXT NOT NULL CHECK (kind IN
-    ('Vault', 'Barbican')),
+    ('Vault', 'Barbican', 'Cicada')),
+  -- Cicada: the remote Core's base URL (another Cicada Core).
   endpoint        TEXT NOT NULL,
   -- Barbican: the Keystone identity endpoint.
   auth_endpoint   TEXT,
+  CONSTRAINT secret_providers_cicada_no_auth_endpoint
+    CHECK (kind <> 'Cicada' OR auth_endpoint IS NULL),
   -- Barbican: the Keystone application credential id (UUID).
   -- Vault: the AppRole role id (optional; the credential then
   -- holds the secret id, else it is a token).
+  -- Cicada: the remote api key (K_.._K; the credential then holds
+  -- its secret S_.._S). NULL = the credential is the private key of
+  -- a signing key of the remote user.
   credential_id   TEXT,
   -- The credential (Vault token / AppRole secret id, Barbican
-  -- application credential secret) is stored one of two ways:
+  -- application credential secret, Cicada api secret / signing
+  -- key) is stored one of two ways:
   -- as a file on the Core host (token_path), or inline, envelope
   -- encrypted under an encryption key. Exactly one of the two
   -- sources is set per provider (enforced by the write api).

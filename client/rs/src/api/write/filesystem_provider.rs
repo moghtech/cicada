@@ -29,14 +29,19 @@ use crate::{
 )]
 pub fn create_filesystem_provider() {}
 
-/// Create a filesystem provider: a git host (endpoint +
-/// credential) filesystems source their repositories from.
-/// Point filesystems at its repositories afterwards with
-/// [crate::api::write::CreateFilesystem] /
+/// Create a filesystem provider: a git host or another Cicada Core
+/// (endpoint + credential) filesystems source their content from.
+/// Point filesystems at its repositories / remote filesystems
+/// afterwards with [crate::api::write::CreateFilesystem] /
 /// [crate::api::write::UpdateFilesystem] `source`.
 /// Admin only; the fields naming a path on the Core host
 /// (`token_path`, an endpoint that is not an https URL) take a
-/// super admin. Response: [CreateFilesystemProviderResponse].
+/// super admin.
+///
+/// A `Cicada` provider is verified against the remote Core at
+/// create (the credential must authenticate as an enabled remote
+/// user, and the endpoint must not be this Core itself), else 400.
+/// Response: [CreateFilesystemProviderResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -48,44 +53,57 @@ pub struct CreateFilesystemProvider {
   pub name: String,
   /// The kind of filesystem provider. Default: `Git`.
   pub kind: Option<FilesystemProviderKind>,
-  /// The base https URL repository paths are appended to,
-  /// eg. `https://github.com`.
+  /// Git: the base https URL repository paths are appended to,
+  /// eg. `https://github.com`. Cicada: the remote Core's address,
+  /// eg. `https://cicada.example.com` (`http://` is allowed, but
+  /// then the file contents travel unencrypted, and in api key mode
+  /// the api secret too; never a local path, even for a super
+  /// admin).
   ///
-  /// Cleartext `http://` is refused (the token would go out
-  /// unencrypted), and so is URL userinfo. The
+  /// Git: cleartext `http://` is refused (the token would go out
+  /// unencrypted). URL userinfo is refused for every kind. The
   /// `https://<token>@github.com` shortcut is a 400, because the
   /// endpoint is served on to every client that can read a
   /// filesystem sourced from the provider (as its `link`). Put
   /// the token in `credential` / `token_path` instead.
   ///
-  /// An endpoint that is not an https URL (a local path or a
+  /// Git: an endpoint that is not an https URL (a local path or a
   /// `file://` URL, which git clones straight off the Core host)
   /// is super admin only (403 for other admins): it names a
   /// location on the Core host.
   pub endpoint: String,
+  /// Cicada kind only (400 for Git): the remote api key
+  /// (`K_…_K`), selecting api key auth — the credential then holds
+  /// its secret (`S_…_S`), exchanged for short-lived api tokens.
+  /// Omit it to authenticate with a signing key: the credential
+  /// then holds the private key of a signing key of the remote user
+  /// (base64 PKCS#8 or PEM), and every request is signed.
+  pub credential_id: Option<String>,
   /// Seconds between automatic syncs of the filesystems sourced
   /// from this provider; `0` syncs only on
   /// [RefreshFilesystemProvider] /
   /// [crate::api::write::RefreshFilesystem]. Default: `300`.
   /// At most `3153600000` (100 years), else 400.
   pub poll_interval_secs: Option<U64>,
-  /// The https token, stored on the database encrypted under
+  /// The credential, stored on the database encrypted under
   /// `encryption_key`. Write-only: never returned by reads. At
-  /// most one of `credential` / `token_path`; omit both for
-  /// public repositories.
+  /// most one of `credential` / `token_path`. Git: the https
+  /// token; omit both for public repositories. Cicada: the api
+  /// secret (with `credential_id`) or the signing key's private
+  /// key; one of the two is required.
   pub credential: Option<String>,
   /// The encryption key for `credential`. Defaults to the instance
   /// default key. Only valid with `credential`.
   pub encryption_key: Option<EncryptionKeyId>,
-  /// Path to a file on the Core host holding the https token,
+  /// Path to a file on the Core host holding the credential,
   /// read on use (so the file can be rotated externally). At most
   /// one of `credential` / `token_path`.
   ///
   /// Super admin only (403 for other admins): Core reads the file
   /// and sends its contents to `endpoint` (as the git basic auth
-  /// password), so the path could otherwise pass on any file Core
-  /// can read, such as its own JWT secret, database password or
-  /// Disk key files.
+  /// password, or the remote Cicada api secret), so the path could
+  /// otherwise pass on any file Core can read, such as its own JWT
+  /// secret, database password or Disk key files.
   pub token_path: Option<String>,
 }
 
@@ -128,6 +146,15 @@ pub fn update_filesystem_provider() {}
 /// stored endpoint back is no change and needs nothing. A provider
 /// holding no credential (public repositories) changes its
 /// endpoint freely.
+///
+/// Cicada providers: changing `credential_id` (another remote api
+/// key, or the auth mode: setting it on a signing key provider,
+/// clearing it with `""` on an api key provider) needs the
+/// credential again in the same request (a non-empty `credential`,
+/// or from a super admin `token_path`), else 400: the stored
+/// credential belongs to the old key or mode. A Cicada provider
+/// whose endpoint or credential changes is verified against the
+/// remote before the update is stored, like at create.
 /// Response: [UpdateFilesystemProviderResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
@@ -141,11 +168,13 @@ pub struct UpdateFilesystemProvider {
   /// The name of the filesystem provider
   #[serde(skip_serializing_if = "Option::is_none")]
   pub name: Option<String>,
-  /// Update the base URL. Cleartext `http://` and URL userinfo
-  /// (`https://<token>@github.com`) are refused with 400, like at
+  /// Update the base URL. URL userinfo
+  /// (`https://<token>@github.com`) is refused with 400, like at
   /// create: the token belongs in `credential` / `token_path`.
-  /// An endpoint that is not an https URL (a local path or a
-  /// `file://` URL) is super admin only (403), like at create.
+  /// Git: cleartext `http://` is refused with 400, and an endpoint
+  /// that is not an https URL (a local path or a `file://` URL) is
+  /// super admin only (403), like at create. Cicada: `http://` or
+  /// `https://`, never a local path.
   ///
   /// A new value (compared trimmed, without a trailing `/`; the
   /// stored value sent back is no change) on a provider holding a
@@ -155,12 +184,18 @@ pub struct UpdateFilesystemProvider {
   /// sent to a new endpoint.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub endpoint: Option<String>,
+  /// Cicada kind only (400 for Git, where only `""` is accepted,
+  /// as a no-op): update the remote api key (`K_…_K`). An empty
+  /// string clears it, switching the provider to signing key
+  /// auth. See the auth mode rule above.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub credential_id: Option<String>,
   /// Update the automatic sync interval, in seconds
   /// (`0` = manual Refresh only). At most `3153600000`
   /// (100 years), else 400.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub poll_interval_secs: Option<U64>,
-  /// Store an inline https token on the database (encrypted under
+  /// Store an inline credential on the database (encrypted under
   /// `encryption_key` when given, else the provider's current
   /// key, else the instance default key), switching the
   /// provider off `token_path`. Cannot be combined with
@@ -172,17 +207,18 @@ pub struct UpdateFilesystemProvider {
   /// move a stored credential to another key.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub encryption_key: Option<EncryptionKeyId>,
-  /// Update the path to the token file on the Core host,
+  /// Update the path to the credential file on the Core host,
   /// switching the provider off (and clearing) any stored inline
   /// credential. Cannot be combined with `credential`. Super
   /// admin only (403 for other admins), like at create.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub token_path: Option<String>,
-  /// Clear the credential entirely (public repositories): drops
-  /// any stored inline credential and `token_path` (any admin).
-  /// Accepted alongside a new `endpoint` in place of the
-  /// credential, since nothing stored is left to reach it. Cannot
-  /// be combined with `credential` / `token_path` (400).
+  /// Git only (400 for Cicada, which always needs one): clear the
+  /// credential entirely (public repositories): drops any stored
+  /// inline credential and `token_path` (any admin). Accepted
+  /// alongside a new `endpoint` in place of the credential, since
+  /// nothing stored is left to reach it. Cannot be combined with
+  /// `credential` / `token_path` (400).
   #[serde(skip_serializing_if = "Option::is_none")]
   pub clear_credential: Option<bool>,
 }
@@ -324,9 +360,12 @@ pub type RefreshFilesystemProviderResponse = FilesystemProviderRecord;
 )]
 pub fn test_filesystem_provider() {}
 
-/// Test a filesystem provider against one of its repositories:
-/// lists the remote's branches and tags, verifying the endpoint,
-/// credentials and repository. Admin only.
+/// Test a filesystem provider against one of its sources.
+/// Git: lists the remote's branches and tags, verifying the
+/// endpoint, credentials and repository. Cicada: verifies the
+/// endpoint and the credential against the remote Core, and, when
+/// `repo` is given, that the remote filesystem is readable
+/// (`refs` is then empty). Admin only.
 /// Response: [TestFilesystemProviderResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
@@ -337,8 +376,11 @@ pub fn test_filesystem_provider() {}
 pub struct TestFilesystemProvider {
   /// The filesystem provider ID
   pub id: FilesystemProviderId,
-  /// The repository path to test, appended to the provider's
-  /// endpoint. Eg. `org/configs`.
+  /// The source to test. Git: the repository path, appended to
+  /// the provider's endpoint, eg. `org/configs` (required).
+  /// Cicada: a remote filesystem id or name, or empty to test only
+  /// the connection and the credential.
+  #[serde(default)]
   pub repo: String,
 }
 
@@ -348,7 +390,7 @@ pub struct TestFilesystemProvider {
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct TestFilesystemProviderResponse {
   /// The remote's refs (`HEAD`, `refs/heads/...`,
-  /// `refs/tags/...`).
+  /// `refs/tags/...`). Git only: always empty for Cicada.
   pub refs: Vec<String>,
 }
 

@@ -636,6 +636,7 @@ pub(super) async fn resolver_guards_suite() {
   // while the per-node modes stay editable.
   let provider = fp::create_filesystem_provider(
     fp::CreateFilesystemProviderQuery {
+      credential_id: None,
       id: new_id(),
       name: String::from("guard-fp"),
       kind: FilesystemProviderKind::Git,
@@ -650,6 +651,7 @@ pub(super) async fn resolver_guards_suite() {
   .unwrap();
   query::filesystem::update_filesystem(
     &UpdateFilesystem {
+      source_environments: None,
       id: fs.id.clone(),
       name: None,
       checkpointing: None,
@@ -662,6 +664,7 @@ pub(super) async fn resolver_guards_suite() {
       clear_source: None,
     },
     SourceChange::Set(fs_source::Source {
+      environments: Vec::new(),
       filesystem: fs.id.clone(),
       provider: provider.id.clone(),
       repo: String::from("org/guard"),

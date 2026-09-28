@@ -2,6 +2,7 @@ import { UseFormReturnType } from "@mantine/form";
 import { Types } from "cicada_client";
 import { ReactNode } from "react";
 import { Barbican } from "./barbican";
+import { Cicada } from "./cicada";
 import { OvhKms } from "./ovh";
 import { Vault } from "./vault";
 
@@ -54,6 +55,7 @@ export const PROVIDER_MODULES: Record<
   [Types.KeyProviderKind.OvhKms]: OvhKms,
   [Types.KeyProviderKind.Barbican]: Barbican,
   [Types.KeyProviderKind.Vault]: Vault,
+  [Types.KeyProviderKind.Cicada]: Cicada,
 };
 
 /** The module of the key provider kind an External key lives on;

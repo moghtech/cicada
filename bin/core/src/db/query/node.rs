@@ -408,6 +408,34 @@ pub async fn update_node(
     None => None,
   };
   let node = lock_node_on(&mut tx, id, filesystem, false).await?;
+  // A Cicada source owns its files' interpolation modes (mirrored
+  // from the remote, or Disabled on rendered contents, whose
+  // secrets must never interpolate again). Checked on the
+  // filesystem row shared-locked in this transaction, so a source
+  // change committing in between is seen (it updates that row).
+  if body
+    .interpolation
+    .is_some_and(|mode| mode != node.interpolation)
+  {
+    let cicada_sourced: Option<bool> = sqlx::query_scalar(
+      "SELECT p.kind = 'Cicada' FROM filesystems f \
+      JOIN filesystem_providers p ON p.id = f.provider \
+      WHERE f.id = $1 FOR SHARE OF f",
+    )
+    .bind(filesystem)
+    .fetch_optional(&mut *tx)
+    .await
+    .context("Failed to read the filesystem's source")?;
+    if cicada_sourced == Some(true) {
+      return Err(
+        mogh_error::Error::from(anyhow!(
+          "The filesystem is sourced from another Cicada Core, which \
+          sets its files' interpolation modes"
+        ))
+        .status_code(StatusCode::BAD_REQUEST),
+      );
+    }
+  }
   if let Some(parent) = body.parent
     && parent != node.parent
   {
@@ -529,8 +557,9 @@ pub async fn list_unrotated_subtree_nodes(
 }
 
 /// A data write from the filesystem provider reconciler: the
-/// encrypted blob contents, the git blob id it came from, and the
-/// perm derived from the blob's executable bit. `size` is the
+/// encrypted contents, the source version marker they came from
+/// (see `nodes.synced_oid`), the perm, and the interpolation mode
+/// when the source sets it (None leaves it). `size` is the
 /// plaintext byte length of the contents.
 pub async fn update_node_from_sync(
   id: NodeId,
@@ -539,14 +568,39 @@ pub async fn update_node_from_sync(
   size: u64,
   synced_oid: &str,
   perm: Option<u16>,
+  interpolation: Option<InterpolationMode>,
 ) -> mogh_error::Result<()> {
   let mut update = node_data_update(&encryption_key, data, size)?;
   update.set("synced_oid", synced_oid.to_string());
   update.set("perm", perm.map(|perm| perm as i32));
+  if let Some(interpolation) = interpolation {
+    update.set("interpolation", interpolation.as_ref().to_string());
+  }
   update
     .fetch_updated(id_uuid(&id)?, pool())
     .await
     .context("Failed to write synced node data")?
+    .context("Synced node disappeared")?;
+  Ok(())
+}
+
+/// A metadata write from the filesystem provider reconciler: the
+/// content is unchanged (same marker), only the perm and / or the
+/// interpolation mode (None leaves it) moved.
+pub async fn update_node_meta_from_sync(
+  id: NodeId,
+  perm: Option<u16>,
+  interpolation: Option<InterpolationMode>,
+) -> mogh_error::Result<()> {
+  let mut update = UpdateBuilder::new("nodes");
+  update.set("perm", perm.map(|perm| perm as i32));
+  if let Some(interpolation) = interpolation {
+    update.set("interpolation", interpolation.as_ref().to_string());
+  }
+  update
+    .fetch_updated(id_uuid(&id)?, pool())
+    .await
+    .context("Failed to write synced node metadata")?
     .context("Synced node disappeared")?;
   Ok(())
 }

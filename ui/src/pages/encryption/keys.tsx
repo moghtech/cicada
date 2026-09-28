@@ -101,6 +101,7 @@ export function EncryptionKeysTable({
                 />
                 {row.original.default && <Badge variant="light">Default</Badge>}
                 {row.original.app && <Badge variant="light">App</Badge>}
+                {row.original.kms && <Badge variant="light">KMS</Badge>}
                 {Number(row.original.unrotated_app_secrets ?? 0) > 0 && (
                   <Badge color="yellow" variant="light">
                     {row.original.unrotated_app_secrets} unrotated
