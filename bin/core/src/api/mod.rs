@@ -1,9 +1,11 @@
 use axum::{Extension, Router, routing::get};
+use cicada_client::openapi::CicadaApi;
 use mogh_error::Json;
 use mogh_server::{
-  cors::cors_layer, session::memory_session_layer,
-  ui::serve_static_ui,
+  cors::cors_layer, openapi::serve_docs,
+  session::memory_session_layer, ui::serve_static_ui,
 };
+use utoipa::OpenApi as _;
 
 use crate::{
   auth::{
@@ -16,7 +18,6 @@ use crate::{
 // pub(crate) so `crate::db::tests`' audit_enrich_suite reaches
 // the record / enrich glue.
 pub(crate) mod audit;
-mod openapi;
 pub(crate) mod read;
 mod vault;
 pub(crate) mod write;
@@ -118,7 +119,7 @@ pub(crate) async fn buffer_response(
 pub fn app() -> Router {
   let config = core_config();
   Router::new()
-    .merge(openapi::serve_docs())
+    .merge(serve_docs("Cicada API Docs", &CicadaApi::openapi()))
     .route("/version", get(|| async { env!("CARGO_PKG_VERSION") }))
     .route(
       "/public_key",

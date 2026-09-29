@@ -17,6 +17,7 @@ homepage = "https://mogh.tech/cicada"
 cicada_client = "0.19.0"
 
 # MOGH
+mogh_server = { version = "2.2.0", features = ["openapi"] }
 mogh_config = { version = "3.0.0", features = ["cicada"] }
 async_timing_util = "1.1.0"
 mogh_auth_client = "6.0.1"
@@ -26,7 +27,6 @@ mogh_encryption = "2.1.0"
 mogh_rate_limit = "2.2.1"
 mogh_resolver = "1.0.1"
 mogh_logger = "1.5.0"
-mogh_server = "2.1.0"
 mogh_error = "1.1.0"
 mogh_pki = "2.0.2"
 
@@ -43,7 +43,6 @@ http = "1.5.0"
 tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect", "handshake", "rustls-tls-native-roots"] }
 
 # OPENAPI
-utoipa-scalar = { version = "0.4.0", features = ["axum"] }
 utoipa = "6.0.0"
 
 # SER/DE

@@ -650,7 +650,6 @@ dependencies = [
  "typeshare",
  "ulid",
  "utoipa",
- "utoipa-scalar",
  "uuid",
  "zeroize",
 ]
@@ -3676,18 +3675,21 @@ dependencies = [
 
 [[package]]
 name = "mogh_server"
-version = "2.1.0"
+version = "2.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "484c4039487140f3208d0d5ce82f0a31a67216e114f8ae2987a859d980ae051b"
+checksum = "9317dc82905ba2bdda73be3ed4df7857f67c8f63320ad161a7c0484bdfeb2027"
 dependencies = [
  "anyhow",
  "async-trait",
  "axum",
  "axum-server",
  "data-encoding",
+ "flate2",
  "hyper-util",
  "mogh_request_ip",
  "rustls",
+ "serde",
+ "serde_json",
  "sha2 0.11.0",
  "tokio",
  "tower-http 0.7.1",
@@ -6350,18 +6352,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.6",
-]
-
-[[package]]
-name = "utoipa-scalar"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8eb5bc76936ceb2bb790a62bec7fb99e22b8ecffca739e3d5a5afec0081ea7f3"
-dependencies = [
- "axum",
- "serde",
- "serde_json",
- "utoipa",
 ]
 
 [[package]]

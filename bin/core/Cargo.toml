@@ -28,7 +28,6 @@ mogh_pki.workspace = true
 data-encoding.workspace = true
 reqwest.workspace = true
 async_timing_util.workspace = true
-utoipa-scalar.workspace = true
 futures-util.workspace = true
 serde_json.workspace = true
 typeshare.workspace = true
