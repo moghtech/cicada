@@ -52,7 +52,8 @@ use crate::{
 
 pub mod cicada;
 pub mod git;
-mod reconcile;
+// Also the folder sync's (api::write SyncFilesystemFiles) diff.
+pub(crate) mod reconcile;
 
 use reconcile::{SyncFile, SyncPlan};
 
@@ -595,6 +596,7 @@ pub(crate) async fn apply_tree(
   for (id, file) in plan.update_meta {
     query::node::update_node_meta_from_sync(
       id,
+      filesystem_id,
       file.perm,
       file.interpolation,
     )

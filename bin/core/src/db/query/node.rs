@@ -496,6 +496,34 @@ pub async fn list_filesystem_nodes(
   .collect()
 }
 
+/// The named active file nodes of the filesystem, with their data
+/// envelopes: the folder content read (GetFilesystemFiles) and the
+/// folder sync's content diff fetch what they touch in one query
+/// instead of one lookup per file — and never the envelopes of the
+/// rest of the filesystem.
+pub async fn list_file_records(
+  filesystem: &FilesystemId,
+  ids: &[NodeId],
+) -> mogh_error::Result<Vec<NodeRecord>> {
+  let ids = ids
+    .iter()
+    .map(id_uuid)
+    .collect::<mogh_error::Result<Vec<_>>>()?;
+  sqlx::query(
+    "SELECT * FROM nodes \
+    WHERE filesystem = $1 AND archived IS NULL AND kind = 'File' \
+      AND id = ANY($2)",
+  )
+  .bind(id_uuid(filesystem)?)
+  .bind(&ids)
+  .fetch_all(pool())
+  .await
+  .context("Failed to query filesystem file nodes")?
+  .iter()
+  .map(node_record)
+  .collect()
+}
+
 /// Every node of the filesystem (archived included) still holding
 /// data under a key other than `key`: the remainder of a
 /// filesystem-wide key rotation. Archived nodes are included so
@@ -570,8 +598,12 @@ pub async fn update_node_from_sync(
   perm: Option<u16>,
   interpolation: Option<InterpolationMode>,
 ) -> mogh_error::Result<()> {
-  let mut update = node_data_update(&encryption_key, data, size)?;
-  update.set("synced_oid", synced_oid.to_string());
+  let mut update = node_data_update(
+    &encryption_key,
+    data,
+    size,
+    Some(synced_oid.to_string()),
+  )?;
   update.set("perm", perm.map(|perm| perm as i32));
   if let Some(interpolation) = interpolation {
     update.set("interpolation", interpolation.as_ref().to_string());
@@ -584,11 +616,19 @@ pub async fn update_node_from_sync(
   Ok(())
 }
 
-/// A metadata write from the filesystem provider reconciler: the
-/// content is unchanged (same marker), only the perm and / or the
-/// interpolation mode (None leaves it) moved.
+/// A metadata write from a reconciler (the filesystem provider
+/// sync, or the folder sync): the content is unchanged, only the
+/// perm and / or the interpolation mode (None leaves it) moved.
+///
+/// `filesystem` is the one the caller authorized the write on: the
+/// update lands only while the node is still on it, like the data
+/// writes — a node moved to another filesystem in between (never on
+/// provider-managed filesystems, which refuse moves, but possible
+/// under the folder sync) is a conflict (409, retry) rather than a
+/// write its new filesystem's permissions never allowed.
 pub async fn update_node_meta_from_sync(
   id: NodeId,
+  filesystem: &FilesystemId,
   perm: Option<u16>,
   interpolation: Option<InterpolationMode>,
 ) -> mogh_error::Result<()> {
@@ -598,10 +638,19 @@ pub async fn update_node_meta_from_sync(
     update.set("interpolation", interpolation.as_ref().to_string());
   }
   update
-    .fetch_updated(id_uuid(&id)?, pool())
+    .fetch_updated_if(
+      id_uuid(&id)?,
+      "filesystem",
+      id_uuid(filesystem)?,
+      pool(),
+    )
     .await
     .context("Failed to write synced node metadata")?
-    .context("Synced node disappeared")?;
+    .context(
+      "Node moved to another filesystem (or was deleted) \
+      concurrently, try again",
+    )
+    .status_code(StatusCode::CONFLICT)?;
   Ok(())
 }
 
@@ -614,10 +663,16 @@ fn node_data_update(
   encryption_key: &EncryptionKeyId,
   data: EncryptedData,
   size: u64,
+  synced_oid: Option<String>,
 ) -> mogh_error::Result<UpdateBuilder> {
   let mut update =
     encrypted_data_update("nodes", id_uuid(encryption_key)?, data);
   update.set("size", size as i64);
+  // A data write replaces the contents the marker describes: a
+  // provider sync stamps its source marker, every other write
+  // clears a leftover one so a re-attached source refetches
+  // instead of trusting a marker for contents it no longer has.
+  update.set("synced_oid", synced_oid);
   Ok(update)
 }
 
@@ -754,7 +809,7 @@ pub async fn update_node_data_on<'e>(
   data: EncryptedData,
   size: u64,
 ) -> mogh_error::Result<NodeRecord> {
-  node_data_update(&encryption_key, data, size)?
+  node_data_update(&encryption_key, data, size, None)?
     .fetch_updated(id_uuid(&id)?, executor)
     .await
     .context("Failed to update Node on database")?

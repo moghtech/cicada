@@ -1985,6 +1985,27 @@ export interface EnvironmentSecretEntry {
 /** Response for [GetEnvironmentSecrets]. */
 export type GetEnvironmentSecretsResponse = EnvironmentSecretEntry[];
 
+/** One file of a [GetFilesystemFilesResponse]. */
+export interface FilesystemFileEntry {
+	/**
+	 * The file's path relative to the request's folder,
+	 * slash-joined.
+	 */
+	path: string;
+	/** The file's raw contents (no secret interpolation). */
+	data: string;
+	/**
+	 * The file permission integer, when explicitly set (null: the
+	 * file default, 0o644).
+	 */
+	perm?: number;
+	/** The file's interpolation mode. */
+	interpolation: InterpolationMode;
+}
+
+/** Response for [GetFilesystemFiles]. */
+export type GetFilesystemFilesResponse = FilesystemFileEntry[];
+
 /** Response for [GetFilesystemProvider]. */
 export type GetFilesystemProviderResponse = FilesystemProviderRecord;
 
@@ -4900,6 +4921,31 @@ export interface GetFilesystem {
 }
 
 /**
+ * Get every file under a filesystem folder, with its raw
+ * (un-interpolated) contents, in one request — the read side of
+ * [SyncFilesystemFiles](crate::api::write::SyncFilesystemFiles).
+ * Response: [GetFilesystemFilesResponse].
+ * 
+ * The whole subtree is walked, entries sorted by path. Contents
+ * decrypt strictly: any file whose encryption key is not
+ * initialized fails the request rather than silently dropping
+ * out. The response carries every file's contents, so the read is
+ * audited like the other content reads (one record, targeting the
+ * filesystem).
+ */
+export interface GetFilesystemFiles {
+	/** Filesystem id */
+	filesystem: FilesystemId;
+	/**
+	 * The folder to list, as a slash-joined path relative to the
+	 * filesystem root. Empty (the default): the root itself, ie.
+	 * every file on the filesystem. A path naming a file, or
+	 * nothing at all, is a 404.
+	 */
+	path?: string;
+}
+
+/**
  * Get a filesystem provider.
  * Response: [GetFilesystemProviderResponse].
  */
@@ -6772,6 +6818,99 @@ export interface SendDeviceCommandResponse {
 	delivered: boolean;
 }
 
+/** One declared file of a [SyncFilesystemFiles] request. */
+export interface SyncFilesystemFile {
+	/**
+	 * The file's path relative to the request's folder,
+	 * slash-joined: `conf/app.toml`. Every component is held to the
+	 * node name rule exactly (no surrounding whitespace to trim):
+	 * not empty, not `.` or `..`, without NUL characters, at most
+	 * 255 bytes (400).
+	 */
+	path: string;
+	/**
+	 * The file contents, stored un-interpolated. Contents encrypt
+	 * under the filesystem's encryption key.
+	 */
+	data: string;
+	/**
+	 * The file permission integer, usually represented as octal
+	 * like 0o644. Unset means the file default (0o644): syncing a
+	 * file without a perm clears an explicit one.
+	 */
+	perm?: number;
+	/**
+	 * The file's interpolation mode. Unset means `Inherit` (from
+	 * the filesystem option): syncing a file without a mode resets
+	 * an explicit one.
+	 */
+	interpolation?: InterpolationMode;
+}
+
+/**
+ * Batch edit a filesystem folder to hold exactly the declared
+ * files (the terraform folder sync). Response:
+ * [SyncFilesystemFilesResponse].
+ * 
+ * The declared paths are relative to `path`, a folder which is
+ * created (with its ancestors) when missing. Files new to the
+ * folder are created, existing ones only written — and audited —
+ * when their contents, perm or interpolation mode actually
+ * changed; missing parent folders are created along the way, and
+ * a node in the way of a declared path under the other kind (a
+ * file where a folder is needed, or the reverse) is archived and
+ * replaced. Nodes in the folder not named by the request are left
+ * alone unless `delete_unlisted` is set, which deletes them with
+ * the usual archive-before-delete semantics.
+ * 
+ * Filesystems populated by a filesystem provider refuse the sync
+ * (400): their files change through the source.
+ */
+export interface SyncFilesystemFiles {
+	/**
+	 * The filesystem ID. It must exist and not be archived: an
+	 * archived filesystem takes no writes (404).
+	 */
+	filesystem: FilesystemId;
+	/**
+	 * The folder the files sync into, as a slash-joined path
+	 * relative to the filesystem root. Empty (the default): the
+	 * root itself. The folder and its ancestors are created when
+	 * missing, and are never archived by `delete_unlisted`.
+	 */
+	path?: string;
+	/**
+	 * The files the folder should hold. Paths must be unique, and
+	 * no path may double as a folder of another (400).
+	 */
+	files: SyncFilesystemFile[];
+	/**
+	 * Also delete nodes in the folder missing from `files`
+	 * (archive-before-delete, topmost nodes only: archiving a
+	 * folder takes its subtree along). Default: `false`, unlisted
+	 * nodes are left alone.
+	 */
+	delete_unlisted?: boolean;
+}
+
+/**
+ * Response for [SyncFilesystemFiles]: the declared paths each
+ * part of the edit touched, plus the topmost archived paths.
+ */
+export interface SyncFilesystemFilesResponse {
+	/** Files created by this sync. */
+	created: string[];
+	/** Files whose contents, perm or interpolation mode changed. */
+	updated: string[];
+	/**
+	 * Topmost nodes deleted (or archived): unlisted nodes via
+	 * `delete_unlisted`, and nodes replaced under the other kind.
+	 */
+	deleted: string[];
+	/** Declared files left untouched: nothing changed. */
+	unchanged: string[];
+}
+
 /**
  * Test a filesystem provider against one of its sources.
  * Git: lists the remote's branches and tags, verifying the
@@ -8112,6 +8251,7 @@ export type ReadRequest =
 	| { type: "FindNode", params: FindNode }
 	| { type: "FindNodeMetadata", params: FindNodeMetadata }
 	| { type: "FindNodeWithPath", params: FindNodeWithPath }
+	| { type: "GetFilesystemFiles", params: GetFilesystemFiles }
 	| { type: "ListArchivedNodes", params: ListArchivedNodes }
 	| { type: "ListCheckpoints", params: ListCheckpoints }
 	| { type: "GetCheckpoint", params: GetCheckpoint }
@@ -8239,6 +8379,7 @@ export type WriteRequest =
 	| { type: "UpdateNode", params: UpdateNode }
 	| { type: "UpdateNodeData", params: UpdateNodeData }
 	| { type: "UpdateNodeDataBytes", params: UpdateNodeDataBytes }
+	| { type: "SyncFilesystemFiles", params: SyncFilesystemFiles }
 	| { type: "RotateNodeEnvelopeKey", params: RotateNodeEnvelopeKey }
 	| { type: "MoveNode", params: MoveNode }
 	| { type: "CopyNode", params: CopyNode }

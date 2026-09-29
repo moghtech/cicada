@@ -49,6 +49,52 @@ resource "cicada_node" "env" {
   data       = "DB_PASSWORD={{DB_PASSWORD}}\n"
 }
 
+# Bulk manage a folder's files, replacing one cicada_node per file
+# (cicada_filesystem_folder.site below feeds the same resource from
+# a local folder instead of inline strings). Parent folders are
+# created along the way, and only files whose contents / permission
+# / interpolation mode changed are written. Like the env file
+# below: when replacing existing cicada_node resources with one of
+# these, drop them from state instead of letting Terraform destroy
+# them.
+resource "cicada_filesystem_folder" "bundle" {
+  filesystem = cicada_filesystem.app.id
+  # The target folder (default: the filesystem root), created when
+  # missing. Kept clear of cicada_node.config above: a folder is
+  # either declared here or built from cicada_node resources.
+  path = "bundle"
+  files = {
+    "web/nginx.conf"      = "worker_processes 1;\n"
+    "web/certs/renew.sh"  = "#!/bin/sh\necho renew\n"
+    "web/env/service.env" = "DB_PASSWORD={{DB_PASSWORD}}\n"
+  }
+  permissions   = { "web/certs/renew.sh" = "0755" }
+  interpolation = { "web/nginx.conf" = "Disabled" }
+  # true makes the declaration authoritative for the folder: nodes
+  # missing from `files` are deleted (the topmost node archived,
+  # subtree along).
+  delete_unlisted = true
+}
+
+# The dynamic files spec: mirror a local folder (examples/site)
+# into the filesystem. fileset() lists every file under it, file()
+# reads each one, so adding, editing or deleting local files shows
+# up in the next plan — the file contents live in the Terraform
+# state either way. Per-path settings still come from the maps:
+# Terraform cannot read file modes from disk.
+resource "cicada_filesystem_folder" "site" {
+  filesystem = cicada_filesystem.app.id
+  path       = "site"
+  files = {
+    for f in fileset("${path.module}/site", "**") :
+    f => file("${path.module}/site/${f}")
+  }
+  permissions = { "deploy.sh" = "0755" }
+  # The local folder is the source of truth for `site`: anything
+  # else found in it is deleted on apply.
+  delete_unlisted = true
+}
+
 # Environments form a tree, addressed by path (`tf-app/tf-prod`). A
 # child inherits its ancestors' secrets beneath its own: interpolation,
 # mounts and the Vault API reading `tf-app/tf-prod` see `tf-app`'s

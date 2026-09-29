@@ -221,6 +221,7 @@ func withNullCollections[M any](model M) M {
 func fillNullCollections(v reflect.Value) {
 	setType := reflect.TypeOf(types.Set{})
 	listType := reflect.TypeOf(types.List{})
+	mapType := reflect.TypeOf(types.Map{})
 	for i := 0; i < v.NumField(); i++ {
 		field := v.Field(i)
 		switch {
@@ -231,6 +232,10 @@ func fillNullCollections(v reflect.Value) {
 		case field.Type() == listType:
 			if field.Interface().(types.List).ElementType(context.Background()) == nil {
 				field.Set(reflect.ValueOf(types.ListNull(types.StringType)))
+			}
+		case field.Type() == mapType:
+			if field.Interface().(types.Map).ElementType(context.Background()) == nil {
+				field.Set(reflect.ValueOf(types.MapNull(types.StringType)))
 			}
 		case field.Kind() == reflect.Struct && v.Type().Field(i).Anonymous:
 			fillNullCollections(field)

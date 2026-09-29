@@ -475,6 +475,35 @@ type EnvFileChanges struct {
 	Unchanged []string `json:"unchanged"`
 }
 
+// FilesystemFileEntry is one file of a GetFilesystemFiles response:
+// a file under the requested folder, path relative to it, with its
+// raw (un-interpolated) contents.
+type FilesystemFileEntry struct {
+	Path          string  `json:"path"`
+	Data          string  `json:"data"`
+	Perm          *uint16 `json:"perm"`
+	Interpolation string  `json:"interpolation"`
+}
+
+// SyncFilesystemFile is one declared file of a SyncFilesystemFiles
+// request.
+type SyncFilesystemFile struct {
+	Path          string  `json:"path"`
+	Data          string  `json:"data"`
+	Perm          *uint16 `json:"perm,omitempty"`
+	Interpolation *string `json:"interpolation,omitempty"`
+}
+
+// SyncFilesystemFilesChanges is the response of SyncFilesystemFiles:
+// the declared paths each part of the folder sync touched, plus the
+// topmost archived paths.
+type SyncFilesystemFilesChanges struct {
+	Created   []string `json:"created"`
+	Updated   []string `json:"updated"`
+	Deleted   []string `json:"deleted"`
+	Unchanged []string `json:"unchanged"`
+}
+
 // IsArchived reports whether the record is soft-deleted (archived
 // before delete). Every archivable entity implements it so the
 // provider's Read helper treats archived records as gone.

@@ -48,6 +48,7 @@ use crate::api::write;
     write::batch_delete_nodes,
     write::restore_node,
     write::batch_restore_nodes,
+    write::sync_filesystem_files,
     // CHECKPOINT
     write::update_checkpoint,
     write::update_checkpoint_encryption_key,

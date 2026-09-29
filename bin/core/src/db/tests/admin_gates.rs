@@ -214,6 +214,7 @@ fn gate(method: WriteRequestMethod) -> Gate {
     | M::UpdateNode
     | M::UpdateNodeData
     | M::UpdateNodeDataBytes
+    | M::SyncFilesystemFiles
     | M::RotateNodeEnvelopeKey
     | M::MoveNode
     | M::CopyNode

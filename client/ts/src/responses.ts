@@ -42,6 +42,7 @@ export type ReadResponses = {
   FindNode: Types.FindNodeResponse;
   FindNodeMetadata: Types.FindNodeMetadataResponse;
   FindNodeWithPath: Types.FindNodeWithPathResponse;
+  GetFilesystemFiles: Types.GetFilesystemFilesResponse;
   ListArchivedNodes: Types.ListArchivedNodesResponse;
 
   // ==== CHECKPOINT ====
@@ -150,6 +151,7 @@ export type WriteResponses = {
   UpdateNode: Types.UpdateNodeResponse;
   UpdateNodeData: Types.UpdateNodeDataResponse;
   UpdateNodeDataBytes: Types.UpdateNodeDataBytesResponse;
+  SyncFilesystemFiles: Types.SyncFilesystemFilesResponse;
   RotateNodeEnvelopeKey: Types.RotateNodeEnvelopeKeyResponse;
   MoveNode: Types.MoveNodeResponse;
   CopyNode: Types.CopyNodeResponse;

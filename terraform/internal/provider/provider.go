@@ -245,6 +245,7 @@ func (p *cicadaProvider) Resources(_ context.Context) []func() resource.Resource
 	return []func() resource.Resource{
 		newFilesystemResource,
 		newNodeResource,
+		newFilesystemFolderResource,
 		newEnvironmentResource,
 		newEnvironmentEnvFileResource,
 		newSecretResource,

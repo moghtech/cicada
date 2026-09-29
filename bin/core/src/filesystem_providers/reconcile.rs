@@ -119,6 +119,23 @@ pub fn paths_by_node(
   paths
 }
 
+/// Every ancestor folder the slash-joined file paths imply, shared
+/// by [plan] and the folder sync's scoping (`SyncFilesystemFiles`)
+/// so the two never diverge on what a path implies.
+pub fn implied_folders<'a>(
+  paths: impl IntoIterator<Item = &'a str>,
+) -> HashSet<&'a str> {
+  let mut folders = HashSet::new();
+  for path in paths {
+    let mut path = path;
+    while let Some(split) = path.rfind('/') {
+      path = &path[..split];
+      folders.insert(path);
+    }
+  }
+  folders
+}
+
 /// Plan the sync. A desired tree naming one path twice is refused:
 /// the source changed while it was read (a remote move between two
 /// folder listings), and the creates would collide.
@@ -138,14 +155,8 @@ pub fn plan(
     }
   }
   // Every ancestor folder a desired file implies.
-  let mut desired_folders: HashSet<&str> = HashSet::new();
-  for file in desired {
-    let mut path = file.path.as_str();
-    while let Some(split) = path.rfind('/') {
-      path = &path[..split];
-      desired_folders.insert(path);
-    }
-  }
+  let desired_folders =
+    implied_folders(desired.iter().map(|file| file.path.as_str()));
 
   let mut plan = SyncPlan::default();
 

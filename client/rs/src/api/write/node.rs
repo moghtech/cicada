@@ -645,3 +645,104 @@ pub struct BatchRestoreNodes {
 /// Response for [BatchRestoreNodes].
 #[typeshare]
 pub type BatchRestoreNodesResponse = Vec<NodeEntity>;
+
+//
+
+#[cfg(feature = "utoipa")]
+#[utoipa::path(
+  post,
+  path = "/write/SyncFilesystemFiles",
+  description = "Sync a filesystem folder to a declared set of files",
+  request_body(content = SyncFilesystemFiles),
+  responses(
+    (status = 200, description = "The applied changes", body = SyncFilesystemFilesResponse),
+    (status = 400, description = "Invalid file set", body = mogh_error::Serror),
+    (status = 500, description = "Request failed", body = mogh_error::Serror)
+  ),
+)]
+pub fn sync_filesystem_files() {}
+
+/// One declared file of a [SyncFilesystemFiles] request.
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SyncFilesystemFile {
+  /// The file's path relative to the request's folder,
+  /// slash-joined: `conf/app.toml`. Every component is held to the
+  /// node name rule exactly (no surrounding whitespace to trim):
+  /// not empty, not `.` or `..`, without NUL characters, at most
+  /// 255 bytes (400).
+  pub path: String,
+  /// The file contents, stored un-interpolated. Contents encrypt
+  /// under the filesystem's encryption key.
+  pub data: String,
+  /// The file permission integer, usually represented as octal
+  /// like 0o644. Unset means the file default (0o644): syncing a
+  /// file without a perm clears an explicit one.
+  pub perm: Option<u16>,
+  /// The file's interpolation mode. Unset means `Inherit` (from
+  /// the filesystem option): syncing a file without a mode resets
+  /// an explicit one.
+  pub interpolation: Option<InterpolationMode>,
+}
+
+/// Batch edit a filesystem folder to hold exactly the declared
+/// files (the terraform folder sync). Response:
+/// [SyncFilesystemFilesResponse].
+///
+/// The declared paths are relative to `path`, a folder which is
+/// created (with its ancestors) when missing. Files new to the
+/// folder are created, existing ones only written — and audited —
+/// when their contents, perm or interpolation mode actually
+/// changed; missing parent folders are created along the way, and
+/// a node in the way of a declared path under the other kind (a
+/// file where a folder is needed, or the reverse) is archived and
+/// replaced. Nodes in the folder not named by the request are left
+/// alone unless `delete_unlisted` is set, which deletes them with
+/// the usual archive-before-delete semantics.
+///
+/// Filesystems populated by a filesystem provider refuse the sync
+/// (400): their files change through the source.
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[empty_traits(CicadaWriteRequest)]
+#[response(SyncFilesystemFilesResponse)]
+#[error(mogh_error::Error)]
+pub struct SyncFilesystemFiles {
+  /// The filesystem ID. It must exist and not be archived: an
+  /// archived filesystem takes no writes (404).
+  pub filesystem: FilesystemId,
+  /// The folder the files sync into, as a slash-joined path
+  /// relative to the filesystem root. Empty (the default): the
+  /// root itself. The folder and its ancestors are created when
+  /// missing, and are never archived by `delete_unlisted`.
+  #[serde(default)]
+  pub path: String,
+  /// The files the folder should hold. Paths must be unique, and
+  /// no path may double as a folder of another (400).
+  pub files: Vec<SyncFilesystemFile>,
+  /// Also delete nodes in the folder missing from `files`
+  /// (archive-before-delete, topmost nodes only: archiving a
+  /// folder takes its subtree along). Default: `false`, unlisted
+  /// nodes are left alone.
+  #[serde(default)]
+  pub delete_unlisted: bool,
+}
+
+/// Response for [SyncFilesystemFiles]: the declared paths each
+/// part of the edit touched, plus the topmost archived paths.
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SyncFilesystemFilesResponse {
+  /// Files created by this sync.
+  pub created: Vec<String>,
+  /// Files whose contents, perm or interpolation mode changed.
+  pub updated: Vec<String>,
+  /// Topmost nodes deleted (or archived): unlisted nodes via
+  /// `delete_unlisted`, and nodes replaced under the other kind.
+  pub deleted: Vec<String>,
+  /// Declared files left untouched: nothing changed.
+  pub unchanged: Vec<String>,
+}

@@ -443,6 +443,7 @@ pub(crate) enum WriteRequest {
   UpdateNode(UpdateNode),
   UpdateNodeData(UpdateNodeData),
   UpdateNodeDataBytes(UpdateNodeDataBytes),
+  SyncFilesystemFiles(SyncFilesystemFiles),
   RotateNodeEnvelopeKey(RotateNodeEnvelopeKey),
   MoveNode(MoveNode),
   CopyNode(CopyNode),
@@ -640,6 +641,11 @@ impl WriteRequest {
             r.environments.clone(),
           ),
         ))
+      }
+      // The filesystem-level record; the resolver records one
+      // Create / Update / Delete per node it actually changed.
+      SyncFilesystemFiles(r) => {
+        AuditTarget::id(Filesystem, &r.filesystem)
       }
       RotateNodeEnvelopeKey(r) => AuditTarget::id(Node, &r.id),
       // Enrichment fills the node's owning filesystem after the
@@ -951,6 +957,7 @@ impl WriteRequest {
       | UpdateNode
       | UpdateNodeData
       | UpdateNodeDataBytes
+      | SyncFilesystemFiles
       | RotateNodeEnvelopeKey
       | MoveNode
       | RestoreNode

@@ -357,6 +357,9 @@ pub async fn change_events(
     UpdateNodeDataBytes(r) => {
       filesystem_ref_event(r.filesystem.to_string()).await
     }
+    SyncFilesystemFiles(r) => {
+      filesystem_ref_event(r.filesystem.to_string()).await
+    }
     UpdateNode(r) => node_events(std::slice::from_ref(&r.id)).await,
     UpdateNodeData(r) => {
       node_events(std::slice::from_ref(&r.id)).await

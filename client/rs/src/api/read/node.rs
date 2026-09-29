@@ -7,7 +7,7 @@ use typeshare::typeshare;
 use crate::{
   api::read::CicadaReadRequest,
   entities::{
-    U64,
+    InterpolationMode, U64,
     filesystem::FilesystemId,
     node::{
       ArchivedNodeListItem, NodeEntity, NodeId, NodeListItem,
@@ -412,3 +412,68 @@ pub struct ListArchivedNodes {
 /// Response for [ListArchivedNodes].
 #[typeshare]
 pub type ListArchivedNodesResponse = Vec<ArchivedNodeListItem>;
+
+//
+
+#[cfg(feature = "utoipa")]
+#[utoipa::path(
+  post,
+  path = "/read/GetFilesystemFiles",
+  description = "Get every file under a filesystem folder, with contents",
+  request_body(content = GetFilesystemFiles),
+  responses(
+    (status = 200, description = "The folder's files", body = GetFilesystemFilesResponse),
+    (status = 404, description = "Failed to find the filesystem or folder", body = mogh_error::Serror),
+    (status = 500, description = "Request failed", body = mogh_error::Serror),
+  ),
+)]
+pub fn get_filesystem_files() {}
+
+/// Get every file under a filesystem folder, with its raw
+/// (un-interpolated) contents, in one request — the read side of
+/// [SyncFilesystemFiles](crate::api::write::SyncFilesystemFiles).
+/// Response: [GetFilesystemFilesResponse].
+///
+/// The whole subtree is walked, entries sorted by path. Contents
+/// decrypt strictly: any file whose encryption key is not
+/// initialized fails the request rather than silently dropping
+/// out. The response carries every file's contents, so the read is
+/// audited like the other content reads (one record, targeting the
+/// filesystem).
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[empty_traits(CicadaReadRequest)]
+#[response(GetFilesystemFilesResponse)]
+#[error(mogh_error::Error)]
+pub struct GetFilesystemFiles {
+  /// Filesystem id
+  pub filesystem: FilesystemId,
+  /// The folder to list, as a slash-joined path relative to the
+  /// filesystem root. Empty (the default): the root itself, ie.
+  /// every file on the filesystem. A path naming a file, or
+  /// nothing at all, is a 404.
+  #[serde(default)]
+  pub path: String,
+}
+
+/// One file of a [GetFilesystemFilesResponse].
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct FilesystemFileEntry {
+  /// The file's path relative to the request's folder,
+  /// slash-joined.
+  pub path: String,
+  /// The file's raw contents (no secret interpolation).
+  pub data: String,
+  /// The file permission integer, when explicitly set (null: the
+  /// file default, 0o644).
+  pub perm: Option<u16>,
+  /// The file's interpolation mode.
+  pub interpolation: InterpolationMode,
+}
+
+/// Response for [GetFilesystemFiles].
+#[typeshare]
+pub type GetFilesystemFilesResponse = Vec<FilesystemFileEntry>;

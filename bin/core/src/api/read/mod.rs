@@ -125,6 +125,7 @@ pub(crate) enum ReadRequest {
   FindNode(FindNode),
   FindNodeMetadata(FindNodeMetadata),
   FindNodeWithPath(FindNodeWithPath),
+  GetFilesystemFiles(GetFilesystemFiles),
   ListArchivedNodes(ListArchivedNodes),
 
   // ==== CHECKPOINT ====
@@ -311,6 +312,12 @@ impl ReadRequest {
       FindNode(r) => AuditTarget::node(NodeLocator::Find(r.clone())),
       FindNodeWithPath(r) => {
         AuditTarget::node(NodeLocator::Path(r.clone()))
+      }
+      // The folder export carries the raw contents of every file
+      // under the requested folder: one record, targeting the
+      // filesystem.
+      GetFilesystemFiles(r) => {
+        AuditTarget::id(Filesystem, &r.filesystem)
       }
       GetCheckpoint(r) => AuditTarget::id(Checkpoint, &r.id),
       // Any enabled user may call the kms api against a flagged
