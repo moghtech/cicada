@@ -180,7 +180,7 @@ pub type DeleteUserResponse = UserEntity;
   description = "Batch delete many users.",
   request_body(content = BatchDeleteUsers),
   responses(
-    (status = 200, description = "The deleted users", body = BatchDeleteUsersResponse),
+    (status = 200, description = "The deleted users", body = [UserEntity]),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]

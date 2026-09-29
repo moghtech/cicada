@@ -281,7 +281,7 @@ pub type DeleteFilesystemResponse = FilesystemRecord;
   description = "Batch delete many filesystems.",
   request_body(content = BatchDeleteFilesystems),
   responses(
-    (status = 200, description = "The deleted filesystems", body = BatchDeleteFilesystemsResponse),
+    (status = 200, description = "The deleted filesystems", body = [FilesystemRecord]),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -353,7 +353,7 @@ pub type RestoreFilesystemResponse = FilesystemRecord;
   description = "Batch restore many archived filesystems.",
   request_body(content = BatchRestoreFilesystems),
   responses(
-    (status = 200, description = "The restored filesystems", body = BatchRestoreFilesystemsResponse),
+    (status = 200, description = "The restored filesystems", body = [FilesystemRecord]),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]

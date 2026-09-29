@@ -16,7 +16,7 @@ use crate::{
   description = "List the trusted issuers stored on the database.",
   request_body(content = ListTrustedIssuers),
   responses(
-    (status = 200, description = "List of trusted issuers", body = ListTrustedIssuersResponse),
+    (status = 200, description = "List of trusted issuers", body = [TrustedIssuerRecord]),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]

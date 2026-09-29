@@ -46,7 +46,7 @@ pub struct GetApiTokenInfo {}
   description = "List the live api tokens minted from the calling user's api keys.",
   request_body(content = ListApiTokens),
   responses(
-    (status = 200, description = "List of api tokens", body = ListApiTokensResponse),
+    (status = 200, description = "List of api tokens", body = [ApiTokenRecord]),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]

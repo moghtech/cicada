@@ -25,7 +25,7 @@ use crate::{
   description = "List folders and files on a filesystem.",
   request_body(content = ListNodes),
   responses(
-    (status = 200, description = "List of filesystem nodes", body = ListNodesResponse),
+    (status = 200, description = "List of filesystem nodes", body = [NodeListItem]),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -377,7 +377,7 @@ pub type FindNodeWithPathResponse = NodeEntity;
   description = "List archived folders and files.",
   request_body(content = ListArchivedNodes),
   responses(
-    (status = 200, description = "List of archived filesystem nodes", body = ListArchivedNodesResponse),
+    (status = 200, description = "List of archived filesystem nodes", body = [ArchivedNodeListItem]),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -422,7 +422,7 @@ pub type ListArchivedNodesResponse = Vec<ArchivedNodeListItem>;
   description = "Get every file under a filesystem folder, with contents",
   request_body(content = GetFilesystemFiles),
   responses(
-    (status = 200, description = "The folder's files", body = GetFilesystemFilesResponse),
+    (status = 200, description = "The folder's files", body = [FilesystemFileEntry]),
     (status = 404, description = "Failed to find the filesystem or folder", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror),
   ),

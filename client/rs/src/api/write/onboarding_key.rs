@@ -174,7 +174,7 @@ pub type DeleteOnboardingKeyResponse = OnboardingKeyRecord;
   description = "Batch delete onboarding keys",
   request_body(content = BatchDeleteOnboardingKeys),
   responses(
-    (status = 200, description = "The deleted onboarding keys", body = BatchDeleteOnboardingKeysResponse),
+    (status = 200, description = "The deleted onboarding keys", body = [OnboardingKeyRecord]),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]

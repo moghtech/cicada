@@ -18,7 +18,7 @@ use crate::{
   description = "List available key providers.",
   request_body(content = ListKeyProviders),
   responses(
-    (status = 200, description = "List of key providers", body = ListKeyProvidersResponse),
+    (status = 200, description = "List of key providers", body = [KeyProviderRecord]),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -64,7 +64,7 @@ pub type ListKeyProvidersResponse = Vec<KeyProviderRecord>;
   description = "List key providers in the archive.",
   request_body(content = ListArchivedKeyProviders),
   responses(
-    (status = 200, description = "List of archived key providers", body = ListArchivedKeyProvidersResponse),
+    (status = 200, description = "List of archived key providers", body = [KeyProviderRecord]),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]

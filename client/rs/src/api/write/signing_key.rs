@@ -69,7 +69,7 @@ pub type UpdateSigningKeyResponse = SigningKeyRecord;
   description = "Batch delete signing keys",
   request_body(content = BatchDeleteSigningKeys),
   responses(
-    (status = 200, description = "The deleted signing keys", body = BatchDeleteSigningKeysResponse),
+    (status = 200, description = "The deleted signing keys", body = [SigningKeyRecord]),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]

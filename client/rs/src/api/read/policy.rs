@@ -16,7 +16,7 @@ use crate::{
   description = "List available policies",
   request_body(content = ListPolicies),
   responses(
-    (status = 200, description = "List of policies", body = ListPoliciesResponse),
+    (status = 200, description = "List of policies", body = [PolicyRecord]),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]

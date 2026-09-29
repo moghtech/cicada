@@ -187,7 +187,7 @@ pub type DeletePolicyResponse = PolicyRecord;
   description = "Batch delete policies",
   request_body(content = BatchDeletePolicies),
   responses(
-    (status = 200, description = "The deleted policies", body = BatchDeletePoliciesResponse),
+    (status = 200, description = "The deleted policies", body = [PolicyRecord]),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]

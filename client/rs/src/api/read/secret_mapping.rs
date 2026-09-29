@@ -22,7 +22,7 @@ use crate::{
   description = "List available secret mappings.",
   request_body(content = ListSecretMappings),
   responses(
-    (status = 200, description = "List of secret mappings", body = ListSecretMappingsResponse),
+    (status = 200, description = "List of secret mappings", body = [SecretMappingRecord]),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]

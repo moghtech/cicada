@@ -482,7 +482,7 @@ pub type DeleteKeyProviderResponse = KeyProviderRecord;
   description = "Batch delete many key providers.",
   request_body(content = BatchDeleteKeyProviders),
   responses(
-    (status = 200, description = "The deleted key providers", body = BatchDeleteKeyProvidersResponse),
+    (status = 200, description = "The deleted key providers", body = [KeyProviderRecord]),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -551,7 +551,7 @@ pub type RestoreKeyProviderResponse = KeyProviderRecord;
   description = "Batch restore many archived key providers.",
   request_body(content = BatchRestoreKeyProviders),
   responses(
-    (status = 200, description = "The restored key providers", body = BatchRestoreKeyProvidersResponse),
+    (status = 200, description = "The restored key providers", body = [KeyProviderRecord]),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]

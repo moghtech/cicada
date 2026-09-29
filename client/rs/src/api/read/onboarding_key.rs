@@ -18,7 +18,7 @@ use crate::{
   description = "List onboarding keys.",
   request_body(content = ListOnboardingKeys),
   responses(
-    (status = 200, description = "List of onboarding keys", body = ListOnboardingKeysResponse),
+    (status = 200, description = "List of onboarding keys", body = [OnboardingKeyRecord]),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]

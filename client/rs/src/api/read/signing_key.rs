@@ -16,7 +16,7 @@ use crate::{
   description = "List signing keys for the calling user.",
   request_body(content = ListSigningKeys),
   responses(
-    (status = 200, description = "List of signing keys", body = ListSigningKeysResponse),
+    (status = 200, description = "List of signing keys", body = [SigningKeyRecord]),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]

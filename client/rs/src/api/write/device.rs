@@ -254,7 +254,7 @@ pub type DeleteDeviceResponse = DeviceRecord;
   description = "Batch delete devices",
   request_body(content = BatchDeleteDevices),
   responses(
-    (status = 200, description = "The deleted devices", body = BatchDeleteDevicesResponse),
+    (status = 200, description = "The deleted devices", body = [DeviceRecord]),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]

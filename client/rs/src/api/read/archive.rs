@@ -23,7 +23,7 @@ use crate::{
   description = "List the whole archive across resource kinds",
   request_body(content = ListArchive),
   responses(
-    (status = 200, description = "The archive listing", body = ListArchiveResponse),
+    (status = 200, description = "The archive listing", body = [ArchiveItem]),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]

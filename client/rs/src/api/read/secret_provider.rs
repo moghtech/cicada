@@ -18,7 +18,7 @@ use crate::{
   description = "List available secret providers.",
   request_body(content = ListSecretProviders),
   responses(
-    (status = 200, description = "List of secret providers", body = ListSecretProvidersResponse),
+    (status = 200, description = "List of secret providers", body = [SecretProviderRecord]),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -64,7 +64,7 @@ pub type ListSecretProvidersResponse = Vec<SecretProviderRecord>;
   description = "List secret providers in the archive.",
   request_body(content = ListArchivedSecretProviders),
   responses(
-    (status = 200, description = "List of archived secret providers", body = ListArchivedSecretProvidersResponse),
+    (status = 200, description = "List of archived secret providers", body = [SecretProviderRecord]),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]

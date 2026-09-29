@@ -19,7 +19,7 @@ use crate::{
   description = "List available secrets.",
   request_body(content = ListSecrets),
   responses(
-    (status = 200, description = "List of secrets", body = ListSecretsResponse),
+    (status = 200, description = "List of secrets", body = [SecretListItem]),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -256,7 +256,7 @@ pub struct GetEnvironmentEnvFileResponse {
   description = "Export the merged secrets of one or more environments as structured entries",
   request_body(content = GetEnvironmentSecrets),
   responses(
-    (status = 200, description = "The merged entries", body = GetEnvironmentSecretsResponse),
+    (status = 200, description = "The merged entries", body = [EnvironmentSecretEntry]),
     (status = 404, description = "Failed to find an environment", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror),
   ),
@@ -377,7 +377,7 @@ pub struct GetEnvironmentsFingerprintResponse {
   description = "List archived secrets",
   request_body(content = ListArchivedSecrets),
   responses(
-    (status = 200, description = "List of archived secrets", body = ListArchivedSecretsResponse),
+    (status = 200, description = "List of archived secrets", body = [SecretListItem]),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]

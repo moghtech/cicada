@@ -19,7 +19,7 @@ use crate::{
   description = "List audit logs. Admin only.",
   request_body(content = ListLogs),
   responses(
-    (status = 200, description = "List of audit logs", body = ListLogsResponse),
+    (status = 200, description = "List of audit logs", body = [LogRecord]),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]

@@ -16,7 +16,7 @@ use crate::{
   description = "List api keys for the calling user.",
   request_body(content = ListApiKeys),
   responses(
-    (status = 200, description = "List of api keys", body = ListApiKeysResponse),
+    (status = 200, description = "List of api keys", body = [ApiKeyRecord]),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]

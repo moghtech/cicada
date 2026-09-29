@@ -21,7 +21,7 @@ use crate::{
   description = "List available filesystems",
   request_body(content = ListFilesystems),
   responses(
-    (status = 200, description = "List of filesystems", body = ListFilesystemsResponse),
+    (status = 200, description = "List of filesystems", body = [FilesystemRecord]),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -117,7 +117,7 @@ pub type GetFilesystemResponse = FilesystemRecord;
   description = "List archived filesystems",
   request_body(content = ListArchivedFilesystems),
   responses(
-    (status = 200, description = "List of archived filesystems", body = ListArchivedFilesystemsResponse),
+    (status = 200, description = "List of archived filesystems", body = [ArchivedFilesystemListItem]),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]

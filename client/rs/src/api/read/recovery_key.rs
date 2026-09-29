@@ -16,7 +16,7 @@ use crate::{
   description = "List a device's recovery keys",
   request_body(content = ListRecoveryKeys),
   responses(
-    (status = 200, description = "The device's recovery keys", body = ListRecoveryKeysResponse),
+    (status = 200, description = "The device's recovery keys", body = [RecoveryKeyRecord]),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]

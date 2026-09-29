@@ -19,7 +19,7 @@ use crate::{
   description = "List available secret environments.",
   request_body(content = ListEnvironments),
   responses(
-    (status = 200, description = "List of environments", body = ListEnvironmentsResponse),
+    (status = 200, description = "List of environments", body = [EnvironmentRecord]),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -109,7 +109,7 @@ pub type GetEnvironmentResponse = EnvironmentRecord;
   description = "List archived secret environments",
   request_body(content = ListArchivedEnvironments),
   responses(
-    (status = 200, description = "List of archived environments", body = ListArchivedEnvironmentsResponse),
+    (status = 200, description = "List of archived environments", body = [ArchivedEnvironmentListItem]),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]

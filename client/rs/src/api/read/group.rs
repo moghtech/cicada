@@ -15,7 +15,7 @@ use crate::{
   description = "List available groups",
   request_body(content = ListGroups),
   responses(
-    (status = 200, description = "List of groups", body = ListGroupsResponse),
+    (status = 200, description = "List of groups", body = [GroupEntity]),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]

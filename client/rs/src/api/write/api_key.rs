@@ -67,7 +67,7 @@ pub type UpdateApiKeyResponse = ApiKeyRecord;
   description = "Batch delete api keys",
   request_body(content = BatchDeleteApiKeys),
   responses(
-    (status = 200, description = "The deleted api keys", body = BatchDeleteApiKeysResponse),
+    (status = 200, description = "The deleted api keys", body = [ApiKeyRecord]),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]

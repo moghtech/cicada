@@ -215,7 +215,7 @@ pub type DeleteSecretMappingResponse = SecretMappingRecord;
   description = "Batch delete many secret mappings.",
   request_body(content = BatchDeleteSecretMappings),
   responses(
-    (status = 200, description = "The deleted secret mappings", body = BatchDeleteSecretMappingsResponse),
+    (status = 200, description = "The deleted secret mappings", body = [SecretMappingRecord]),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]

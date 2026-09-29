@@ -16,7 +16,7 @@ use crate::{
   description = "List available users",
   request_body(content = ListUsers),
   responses(
-    (status = 200, description = "List of users", body = ListUsersResponse),
+    (status = 200, description = "List of users", body = [UserListItem]),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]

@@ -165,7 +165,7 @@ pub type DeleteCheckpointResponse = CheckpointEntity;
   description = "Batch delete many checkpoints.",
   request_body(content = BatchDeleteCheckpoints),
   responses(
-    (status = 200, description = "The deleted checkpoints", body = BatchDeleteCheckpointsResponse),
+    (status = 200, description = "The deleted checkpoints", body = [CheckpointEntity]),
     (status = 400, description = "A checkpoint in the batch is its target's newest", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),

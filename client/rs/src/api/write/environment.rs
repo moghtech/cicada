@@ -174,7 +174,7 @@ pub type DeleteEnvironmentResponse = EnvironmentRecord;
   description = "Batch delete many secret environments.",
   request_body(content = BatchDeleteEnvironments),
   responses(
-    (status = 200, description = "The deleted environments", body = BatchDeleteEnvironmentsResponse),
+    (status = 200, description = "The deleted environments", body = [EnvironmentRecord]),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -244,7 +244,7 @@ pub type RestoreEnvironmentResponse = EnvironmentRecord;
   description = "Batch restore many archived environments.",
   request_body(content = BatchRestoreEnvironments),
   responses(
-    (status = 200, description = "The restored environments", body = BatchRestoreEnvironmentsResponse),
+    (status = 200, description = "The restored environments", body = [EnvironmentRecord]),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]

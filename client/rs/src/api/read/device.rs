@@ -19,7 +19,7 @@ use crate::{
   description = "List devices.",
   request_body(content = ListDevices),
   responses(
-    (status = 200, description = "List of devices", body = ListDevicesResponse),
+    (status = 200, description = "List of devices", body = [DeviceRecord]),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]

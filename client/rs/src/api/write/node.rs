@@ -455,7 +455,7 @@ pub type CopyNodeResponse = NodeEntity;
   description = "Delete a node",
   request_body(content = DeleteNode),
   responses(
-    (status = 200, description = "The deleted nodes", body = DeleteNodeResponse),
+    (status = 200, description = "The deleted nodes", body = [NodeEntity]),
     (status = 404, description = "Node not found", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
@@ -509,7 +509,7 @@ pub type DeleteNodeResponse = Vec<NodeEntity>;
   description = "Batch delete many files / folders recursively.",
   request_body(content = BatchDeleteNodes),
   responses(
-    (status = 200, description = "The deleted files / folders", body = BatchDeleteNodesResponse),
+    (status = 200, description = "The deleted files / folders", body = [NodeEntity]),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -556,7 +556,7 @@ pub type BatchDeleteNodesResponse = Vec<NodeEntity>;
   description = "Restore an archived node",
   request_body(content = RestoreNode),
   responses(
-    (status = 200, description = "The restored nodes", body = RestoreNodeResponse),
+    (status = 200, description = "The restored nodes", body = [NodeEntity]),
     (status = 404, description = "Node not found", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
@@ -604,7 +604,7 @@ pub type RestoreNodeResponse = Vec<NodeEntity>;
   description = "Batch restore many archived nodes.",
   request_body(content = BatchRestoreNodes),
   responses(
-    (status = 200, description = "The restored nodes", body = BatchRestoreNodesResponse),
+    (status = 200, description = "The restored nodes", body = [NodeEntity]),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]

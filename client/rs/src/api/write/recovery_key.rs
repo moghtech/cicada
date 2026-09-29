@@ -101,7 +101,7 @@ pub type DeleteRecoveryKeyResponse = RecoveryKeyRecord;
   description = "Batch delete recovery keys",
   request_body(content = BatchDeleteRecoveryKeys),
   responses(
-    (status = 200, description = "The deleted recovery keys", body = BatchDeleteRecoveryKeysResponse),
+    (status = 200, description = "The deleted recovery keys", body = [RecoveryKeyRecord]),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]

@@ -30,7 +30,7 @@ use crate::{
   description = "List available encryption keys.",
   request_body(content = ListEncryptionKeys),
   responses(
-    (status = 200, description = "List of encryption keys", body = ListEncryptionKeysResponse),
+    (status = 200, description = "List of encryption keys", body = [EncryptionKeyEntity]),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -80,7 +80,7 @@ pub type ListEncryptionKeysResponse = Vec<EncryptionKeyEntity>;
   description = "List encryption keys in the archive.",
   request_body(content = ListArchivedEncryptionKeys),
   responses(
-    (status = 200, description = "List of archived encryption keys", body = ListArchivedEncryptionKeysResponse),
+    (status = 200, description = "List of archived encryption keys", body = [EncryptionKeyEntity]),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]

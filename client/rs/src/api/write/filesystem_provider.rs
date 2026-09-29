@@ -445,7 +445,7 @@ pub type DeleteFilesystemProviderResponse = FilesystemProviderRecord;
   description = "Batch delete many filesystem providers.",
   request_body(content = BatchDeleteFilesystemProviders),
   responses(
-    (status = 200, description = "The deleted filesystem providers", body = BatchDeleteFilesystemProvidersResponse),
+    (status = 200, description = "The deleted filesystem providers", body = [FilesystemProviderRecord]),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -516,7 +516,7 @@ pub type RestoreFilesystemProviderResponse = FilesystemProviderRecord;
   description = "Batch restore many archived filesystem providers.",
   request_body(content = BatchRestoreFilesystemProviders),
   responses(
-    (status = 200, description = "The restored filesystem providers", body = BatchRestoreFilesystemProvidersResponse),
+    (status = 200, description = "The restored filesystem providers", body = [FilesystemProviderRecord]),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]

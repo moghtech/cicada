@@ -19,7 +19,7 @@ use crate::{
   description = "List available checkpoints for a file",
   request_body(content = ListCheckpoints),
   responses(
-    (status = 200, description = "List of checkpoints", body = ListCheckpointsResponse),
+    (status = 200, description = "List of checkpoints", body = [CheckpointListItem]),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]

@@ -386,7 +386,7 @@ pub type DeleteSecretProviderResponse = SecretProviderRecord;
   description = "Batch delete many secret providers.",
   request_body(content = BatchDeleteSecretProviders),
   responses(
-    (status = 200, description = "The deleted secret providers", body = BatchDeleteSecretProvidersResponse),
+    (status = 200, description = "The deleted secret providers", body = [SecretProviderRecord]),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -457,7 +457,7 @@ pub type RestoreSecretProviderResponse = SecretProviderRecord;
   description = "Batch restore many archived secret providers.",
   request_body(content = BatchRestoreSecretProviders),
   responses(
-    (status = 200, description = "The restored secret providers", body = BatchRestoreSecretProvidersResponse),
+    (status = 200, description = "The restored secret providers", body = [SecretProviderRecord]),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]

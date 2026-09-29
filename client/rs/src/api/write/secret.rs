@@ -284,7 +284,7 @@ pub type DeleteSecretResponse = SecretEntity;
   description = "Batch delete many secrets.",
   request_body(content = BatchDeleteSecrets),
   responses(
-    (status = 200, description = "The deleted secrets", body = BatchDeleteSecretsResponse),
+    (status = 200, description = "The deleted secrets", body = [SecretEntity]),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -358,7 +358,7 @@ pub type RestoreSecretResponse = SecretEntity;
   description = "Batch restore many archived secrets.",
   request_body(content = BatchRestoreSecrets),
   responses(
-    (status = 200, description = "The restored secrets", body = BatchRestoreSecretsResponse),
+    (status = 200, description = "The restored secrets", body = [SecretEntity]),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]

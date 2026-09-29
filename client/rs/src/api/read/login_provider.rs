@@ -16,7 +16,7 @@ use crate::{
   description = "List the external login providers stored on the database.",
   request_body(content = ListLoginProviders),
   responses(
-    (status = 200, description = "List of login providers", body = ListLoginProvidersResponse),
+    (status = 200, description = "List of login providers", body = [LoginProviderRecord]),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]

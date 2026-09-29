@@ -19,7 +19,7 @@ use crate::{
   description = "List available filesystem providers.",
   request_body(content = ListFilesystemProviders),
   responses(
-    (status = 200, description = "List of filesystem providers", body = ListFilesystemProvidersResponse),
+    (status = 200, description = "List of filesystem providers", body = [FilesystemProviderRecord]),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -67,7 +67,7 @@ pub type ListFilesystemProvidersResponse =
   description = "List filesystem providers in the archive.",
   request_body(content = ListArchivedFilesystemProviders),
   responses(
-    (status = 200, description = "List of archived filesystem providers", body = ListArchivedFilesystemProvidersResponse),
+    (status = 200, description = "List of archived filesystem providers", body = [FilesystemProviderRecord]),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]

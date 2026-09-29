@@ -459,7 +459,7 @@ pub type DeleteEncryptionKeyResponse = EncryptionKeyEntity;
   description = "Batch delete many encryption keys.",
   request_body(content = BatchDeleteEncryptionKeys),
   responses(
-    (status = 200, description = "The deleted encryption keys", body = BatchDeleteEncryptionKeysResponse),
+    (status = 200, description = "The deleted encryption keys", body = [EncryptionKeyEntity]),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -541,7 +541,7 @@ pub type RestoreEncryptionKeyResponse = EncryptionKeyEntity;
   description = "Batch restore many archived encryption keys.",
   request_body(content = BatchRestoreEncryptionKeys),
   responses(
-    (status = 200, description = "The restored encryption keys", body = BatchRestoreEncryptionKeysResponse),
+    (status = 200, description = "The restored encryption keys", body = [EncryptionKeyEntity]),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
