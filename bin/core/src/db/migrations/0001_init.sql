@@ -1459,7 +1459,8 @@ CREATE TABLE logs (
   -- revealed its secrets.
   target_environments       UUID[],
   target_environment_names  TEXT[],
-  -- The error message when the request failed.
+  -- The error message when the request failed, NULL on success:
+  -- what the ListLogs failed filter splits on.
   error        TEXT,
   -- When the credential a Login row issued expires: the session
   -- jwt's ttl, or a workload exchange's rule ttl capped at it.
@@ -1481,11 +1482,17 @@ CREATE TABLE logs (
   -- stays NULL): every failure is worth its own record.
   count        BIGINT NOT NULL DEFAULT 1,
   read_window  TIMESTAMPTZ,
-  -- What the terms filter matches. host() is the bare address
-  -- (no /32 suffix).
+  -- What the terms filter matches: the request, who made it, what
+  -- it addressed, from where, and (on a failed one) the error
+  -- message, so a term narrows the failures to one kind of error.
+  -- host() is the bare address (no /32 suffix). The error is the
+  -- request's whole cause chain, uncapped (a provider's response
+  -- body can be in it), so only its first 1024 characters are
+  -- searchable: enough to hold the message a caller saw, and a
+  -- bound on what every failed row adds to the trigram index.
   search_text  TEXT NOT NULL GENERATED ALWAYS AS (
     method || ' ' || actor_name || ' ' || coalesce(target_name, '')
-      || ' ' || host(ip)
+      || ' ' || host(ip) || ' ' || left(coalesce(error, ''), 1024)
   ) STORED,
   created_at   TIMESTAMPTZ NOT NULL,
   updated_at   TIMESTAMPTZ NOT NULL
@@ -1538,6 +1545,12 @@ CREATE INDEX logs_method ON logs (method, created_at DESC);
 -- be a sliver of the trail, which a created_at walk reads past in
 -- full. Ascending, like logs_created_at.
 CREATE INDEX logs_login ON logs(created_at) WHERE operation = 'Login';
+-- The failed requests (ListLogs failed = true): what the dashboard
+-- counts as errors, and a sliver of the trail an unfiltered
+-- created_at walk would read past in full. Ascending, like
+-- logs_created_at. The successful ones (failed = false) are the
+-- bulk of the trail and walk logs_created_at.
+CREATE INDEX logs_failed ON logs(created_at) WHERE error IS NOT NULL;
 
 -- Serves the terms filter, see the trigram indexes note up top.
 CREATE INDEX logs_search_trgm

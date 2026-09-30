@@ -57,7 +57,7 @@ function IssuerPage({ id }: { id: string }) {
 }
 
 const DESCRIPTION =
-  "Every login of this issuer's workloads (each acts as the user of the rule its token matched), newest first, next to the requests that changed the issuer. Filter by operation, user, ip range or search within them.";
+  "Every login of this issuer's workloads (each acts as the user of the rule its token matched), newest first, next to the requests that changed the issuer. Filter by operation, method, status, user, ip range or search within them.";
 
 /** A stored issuer's logs are keyed by its record. One from the
  * Core config has no record: its logins are recorded by its name. */

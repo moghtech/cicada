@@ -447,6 +447,40 @@ const ACTOR_PATHS: Record<Types.ClientType, string | undefined> = {
   System: undefined,
 };
 
+/** The logs page, narrowed by the given url filters of the logs
+ * table (`users`, `devices`, `onboarding_keys`, `filesystems`,
+ * `environments`, `methods`, `failed`). */
+function logsPath(narrow: Record<string, string> = {}): string {
+  return `/access?${new URLSearchParams({ tab: "logs", ...narrow })}`;
+}
+
+/** The logs page pinned to the failed requests, so an error the
+ * dashboard counted is a click from its message. The window is not
+ * carried over: the logs page has no date filter and lists newest
+ * first. */
+function failedLogsPath(narrow: Record<string, string> = {}): string {
+  return logsPath({ failed: "true", ...narrow });
+}
+
+/** The failed requests of one client on the logs page, when it can
+ * be narrowed to: users, devices and onboarding keys have a
+ * selector there. A recovery key's actor is named after the device
+ * it recovered and Core's own work (System) is no client, so
+ * neither links (a name search would list other clients' rows). */
+function failedActorLogsPath(actor: Types.ActorActivity): string | undefined {
+  switch (actor.kind) {
+    case Types.ClientType.User:
+      return failedLogsPath({ users: actor.id });
+    case Types.ClientType.Device:
+      return failedLogsPath({ devices: actor.id });
+    case Types.ClientType.OnboardingKey:
+      return failedLogsPath({ onboarding_keys: actor.id });
+    case Types.ClientType.RecoveryKey:
+    case Types.ClientType.System:
+      return undefined;
+  }
+}
+
 function ActivitySection() {
   const [days, setDays] = useState("7");
   // The browser's zone buckets the days. Core validates it against
@@ -507,6 +541,7 @@ function ActivitySection() {
             label="Errors"
             value={totals.errors}
             intent={totals.errors > 0 ? "Critical" : undefined}
+            path={totals.errors > 0 ? failedLogsPath() : undefined}
           />
         </Group>
         <ActivityChart buckets={data?.buckets ?? []} />
@@ -525,6 +560,7 @@ function ActivitySection() {
                 `${ACTOR_PATHS[actor.kind]}/${actor.id}`,
               value: actor.requests,
               errors: actor.errors,
+              errorsPath: failedActorLogsPath(actor),
             }))}
           />
           <Ranking
@@ -539,6 +575,7 @@ function ActivitySection() {
               path: `/filesystems/${fs.id}`,
               value: fs.reads + fs.writes + fs.errors,
               errors: fs.errors,
+              errorsPath: failedLogsPath({ filesystems: fs.id }),
               breakdown: `${fs.reads.toLocaleString()} reads, ${fs.writes.toLocaleString()} writes`,
             }))}
           />
@@ -554,6 +591,7 @@ function ActivitySection() {
               path: `/environments/${env.id}`,
               value: env.reads + env.writes + env.errors,
               errors: env.errors,
+              errorsPath: failedLogsPath({ environments: env.id }),
               breakdown: `${env.reads.toLocaleString()} reads, ${env.writes.toLocaleString()} writes`,
             }))}
           />
@@ -564,9 +602,10 @@ function ActivitySection() {
             rows={(data?.methods ?? []).map((method) => ({
               key: method.method,
               name: method.method,
-              path: "/access?tab=logs",
+              path: logsPath({ methods: method.method }),
               value: method.requests,
               errors: method.errors,
+              errorsPath: failedLogsPath({ methods: method.method }),
             }))}
           />
         </SimpleGrid>
@@ -579,10 +618,13 @@ function Figure({
   label,
   value,
   intent,
+  path,
 }: {
   label: string;
   value: number;
   intent?: ColorIntention;
+  /** Where the figure links, none: plain text. */
+  path?: string;
 }) {
   return (
     <Stack gap={0}>
@@ -591,7 +633,15 @@ function Figure({
       </Text>
       <Group gap={6}>
         {intent && <Box w={8} h={8} bdrs="50%" bg={intent} />}
-        <Text fz="xl" fw={600} lh={1.2}>
+        <Text
+          fz="xl"
+          fw={600}
+          lh={1.2}
+          className={path ? "hover-underline" : undefined}
+          renderRoot={
+            path ? (props) => <Link to={path} {...props} /> : undefined
+          }
+        >
           {value.toLocaleString()}
         </Text>
       </Group>
@@ -611,7 +661,32 @@ interface RankingRow {
   path?: string;
   value: number;
   errors: number;
+  /** Where the failed count links (the failed requests on the logs
+   * page, narrowed to the row), none: a plain badge. */
+  errorsPath?: string;
   breakdown?: string;
+}
+
+/** The failed count of a ranked row, linking to those requests and
+ * their errors when the row can be narrowed to. */
+function FailedBadge({ errors, path }: { errors: number; path?: string }) {
+  return (
+    <Tooltip
+      label={
+        path ? "Failed requests: see them and their errors" : "Failed requests"
+      }
+    >
+      <Badge
+        color="Critical"
+        variant="light"
+        size="xs"
+        className={path ? "hover-underline" : undefined}
+        renderRoot={path ? (props) => <Link to={path} {...props} /> : undefined}
+      >
+        {errors.toLocaleString()} failed
+      </Badge>
+    </Tooltip>
+  );
 }
 
 /** A ranked list with a proportional bar per row (one hue: the
@@ -676,11 +751,7 @@ function Ranking({
               </Group>
               <Group gap={6} wrap="nowrap">
                 {row.errors > 0 && (
-                  <Tooltip label="Failed requests">
-                    <Badge color="Critical" variant="light" size="xs">
-                      {row.errors.toLocaleString()} failed
-                    </Badge>
-                  </Tooltip>
+                  <FailedBadge errors={row.errors} path={row.errorsPath} />
                 )}
                 <Tooltip label={row.breakdown} disabled={!row.breakdown}>
                   <Text fz="sm" style={{ fontVariantNumeric: "tabular-nums" }}>

@@ -94,6 +94,9 @@ export interface PagedList<S extends string> {
   };
 }
 
+/** A search value and its setter, as `useState` returns them. */
+export type SearchState = [string, (search: string) => void];
+
 export interface ListPage<S extends string> extends PagedList<S> {
   search: string;
   setSearch: (search: string) => void;
@@ -184,20 +187,31 @@ function usePagedList<S extends string>({
 /**
  * [usePagedList] plus server-side search, the standard shape of a
  * `List*` page. `search: false` for the tables without a search
- * input (their requests carry no `terms`).
+ * input (their requests carry no `terms`). `searchState` hands the
+ * hook a search the page owns instead of its own state: the logs
+ * page keeps it in the url query, so a searched view can be
+ * linked. The debounce applies either way.
  */
 export function useListPage<S extends string>(
   options: ListPageOptions<S> & { search: false },
 ): PagedList<S>;
 export function useListPage<S extends string>(
-  options: ListPageOptions<S> & { search?: true },
+  options: ListPageOptions<S> & {
+    search?: true;
+    searchState?: SearchState;
+  },
 ): ListPage<S>;
 export function useListPage<S extends string>({
   search: withSearch = true,
+  searchState,
   deps = [],
   ...options
-}: ListPageOptions<S> & { search?: boolean }): PagedList<S> | ListPage<S> {
-  const [search, setSearch] = useState("");
+}: ListPageOptions<S> & {
+  search?: boolean;
+  searchState?: SearchState;
+}): PagedList<S> | ListPage<S> {
+  const ownSearch = useState("");
+  const [search, setSearch] = searchState ?? ownSearch;
   const [debounced] = useDebouncedValue(search, 200);
   const terms = useMemo(
     () => debounced.split(" ").filter(Boolean),

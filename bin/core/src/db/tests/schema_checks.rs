@@ -535,6 +535,7 @@ pub(super) async fn schema_checks_suite() {
       "logs_login",
       "(created_at) WHERE (operation = 'Login'::text)",
     ),
+    ("logs_failed", "(created_at) WHERE (error IS NOT NULL)"),
     ("nodes_archived", "(archived) WHERE (archived IS NOT NULL)"),
     (
       "secrets_archived",

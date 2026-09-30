@@ -50,7 +50,7 @@ function ProviderPage({ id }: { id: string }) {
 }
 
 const DESCRIPTION =
-  "Every login through this provider, newest first, next to the requests that changed it. Filter by operation, user, ip range or search within them.";
+  "Every login through this provider, newest first, next to the requests that changed it. Filter by operation, method, status, user, ip range or search within them.";
 
 /** A stored provider's logs are keyed by its record. One from the
  * Core config has no record: its logins are recorded by its name. */

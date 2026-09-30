@@ -35,6 +35,12 @@ pub struct LogFilters {
   /// lies within any of them (bare ips are single host networks).
   /// Empty: all.
   pub ips: Vec<ipnet::IpNet>,
+  /// Request methods to include, exactly. Empty: all.
+  pub methods: Vec<String>,
+  /// Only the failed requests (`Some(true)`: the rows recorded
+  /// with an error) or the successful ones (`Some(false)`).
+  /// None: both.
+  pub failed: Option<bool>,
 }
 
 impl SortWhitelist for LogSortBy {
@@ -116,6 +122,20 @@ pub async fn list_logs(
     clauses.push_str(&format!(" AND ip <<= ANY(${next})"));
     next += 1;
   }
+  if !filters.methods.is_empty() {
+    // Served by logs_method, which leads with the method.
+    clauses.push_str(&format!(" AND method = ANY(${next})"));
+    next += 1;
+  }
+  // A fixed predicate, nothing to bind. The failed branch is a
+  // sliver of the trail, served by the logs_failed partial index;
+  // the successful one is the bulk of it and walks the created_at
+  // index like an unfiltered list.
+  match filters.failed {
+    Some(true) => clauses.push_str(" AND error IS NOT NULL"),
+    Some(false) => clauses.push_str(" AND error IS NULL"),
+    None => {}
+  }
   let terms_sql = terms_clause("search_text", next, terms);
   let mut query = query_dyn(format!(
     "SELECT * FROM logs \
@@ -145,6 +165,9 @@ pub async fn list_logs(
   }
   if !filters.ips.is_empty() {
     query = query.bind(filters.ips);
+  }
+  if !filters.methods.is_empty() {
+    query = query.bind(filters.methods);
   }
   bind_terms(query, terms)
     .fetch_all(pool())

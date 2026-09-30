@@ -140,6 +140,35 @@ describe("useListPage", () => {
     expect(result.current.selectedIds).toEqual(["a", "b"]);
   });
 
+  it("searches through the given search state", () => {
+    const setSearch = vi.fn();
+    const { result, rerender } = renderHook(
+      ({ search }: { search: string }) =>
+        useListPage({
+          tableKey: "test-table",
+          sortKeys: SORT_KEYS,
+          searchState: [search, setSearch],
+        }),
+      { initialProps: { search: "foo" } },
+    );
+    // The owner's value is the search, and already in the first
+    // request's terms (a linked view searches from the start).
+    expect(result.current.search).toBe("foo");
+    expect(result.current.params.terms).toEqual(["foo"]);
+    // Typing goes to the owner; its new value comes back debounced.
+    act(() => result.current.setSearch("bar"));
+    expect(setSearch).toHaveBeenCalledWith("bar");
+    rerender({ search: "bar" });
+    expect(result.current.params.terms).toEqual(["foo"]);
+    act(() => {
+      vi.advanceTimersByTime(DEBOUNCE_MS);
+    });
+    expect(result.current.params).toMatchObject({
+      page: 0,
+      terms: ["bar"],
+    });
+  });
+
   it("sends no terms with search: false", () => {
     const { result } = renderHook(() =>
       useListPage({ tableKey: "t", sortKeys: SORT_KEYS, search: false }),

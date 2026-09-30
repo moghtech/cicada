@@ -77,9 +77,18 @@ pub struct ListLogs {
   /// one is a 400. Empty: all ips.
   #[serde(default)]
   pub ips: Vec<String>,
-  /// Only list entries whose method, actor name, target name or
-  /// client ip contains every term as a case insensitive
-  /// substring.
+  /// Only list requests of these methods (`GetNode`,
+  /// `CreateSecret`), exactly: what the dashboard's method ranking
+  /// links with. Blank entries are ignored. Empty: all methods.
+  #[serde(default)]
+  pub methods: Vec<String>,
+  /// Only list failed requests (`true`: the ones recorded with an
+  /// error message, what the dashboard counts as errors) or
+  /// successful ones (`false`). Unset: both.
+  pub failed: Option<bool>,
+  /// Only list entries whose method, actor name, target name,
+  /// client ip or error message contains every term as a case
+  /// insensitive substring.
   /// Empty: no term filter.
   #[serde(default)]
   pub terms: Vec<String>,

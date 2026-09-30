@@ -14,7 +14,10 @@ import {
   Group,
   MantineStyleProps,
   MultiSelect,
+  Select,
+  SimpleGrid,
   Stack,
+  TagsInput,
   Text,
   Tooltip,
 } from "@mantine/core";
@@ -223,19 +226,50 @@ function known<T extends string>(values: string[], set: Set<string>): T[] {
   return values.filter((value) => set.has(value)) as T[];
 }
 
-/** A multi-value filter synced to the url query (`?key=a,b`).
- * Empty means no filter. */
-function useUrlList(key: string): [string[], (values: string[]) => void] {
+/** How a filter's value travels in the url query: `parse` reads
+ * the param (absent: `empty`), `format` writes it (an empty string
+ * removes the param). */
+interface FilterCodec<T> {
+  empty: T;
+  parse: (raw: string) => T;
+  format: (value: T) => string;
+}
+
+/** A list, as `?key=a,b`. */
+const LIST_CODEC: FilterCodec<string[]> = {
+  empty: [],
+  parse: (raw) => raw.split(",").filter(Boolean),
+  format: (values) => values.join(","),
+};
+
+/** A single value, as `?key=value`. */
+const VALUE_CODEC: FilterCodec<string> = {
+  empty: "",
+  parse: (raw) => raw,
+  format: (value) => value,
+};
+
+/** A filter's state: in the url query when `url` (the logs page,
+ * so a filtered view can be linked), otherwise component state (an
+ * embedded table must not leak its filters into the page's url,
+ * nor read another table's). Empty means no filter. */
+function useFilter<T>(
+  key: string,
+  url: boolean,
+  codec: FilterCodec<T>,
+): [T, (value: T) => void] {
   const [searchParams, setSearchParams] = useSearchParams();
-  const values = useMemo(
-    () => searchParams.get(key)?.split(",").filter(Boolean) ?? [],
-    [searchParams, key],
-  );
-  const setValues = (values: string[]) =>
+  const local = useState(codec.empty);
+  const raw = searchParams.get(key) ?? "";
+  // Parsed once per param value, so an unchanged filter keeps its
+  // identity across renders.
+  const value = useMemo(() => codec.parse(raw), [codec, raw]);
+  const setValue = (value: T) =>
     setSearchParams(
       (params) => {
-        if (values.length) {
-          params.set(key, values.join(","));
+        const raw = codec.format(value);
+        if (raw) {
+          params.set(key, raw);
         } else {
           params.delete(key);
         }
@@ -243,20 +277,13 @@ function useUrlList(key: string): [string[], (values: string[]) => void] {
       },
       { replace: true },
     );
-  return [values, setValues];
+  return url ? [value, setValue] : local;
 }
 
-/** A multi-value filter: in the url query when `url`, otherwise
- * component state (an embedded table must not leak its filters
- * into the page's url, nor read another table's). */
-function useFilterList(
-  key: string,
-  url: boolean,
-): [string[], (values: string[]) => void] {
-  const urlList = useUrlList(key);
-  const localList = useState<string[]>([]);
-  return url ? urlList : localList;
-}
+const useFilterList = (key: string, url: boolean) =>
+  useFilter(key, url, LIST_CODEC);
+const useFilterValue = (key: string, url: boolean) =>
+  useFilter(key, url, VALUE_CODEC);
 
 const MULTI_SELECT_STYLES = {
   pillsList: {
@@ -331,6 +358,10 @@ export function LogsTable({
   const [operations, setOperations] = useFilterList("operations", urlFilters);
   const [users, setUsers] = useFilterList("users", urlFilters);
   const [devices, setDevices] = useFilterList("devices", urlFilters);
+  const [onboardingKeys, setOnboardingKeys] = useFilterList(
+    "onboarding_keys",
+    urlFilters,
+  );
   const [filesystems, setFilesystems] = useFilterList(
     "filesystems",
     urlFilters,
@@ -341,10 +372,23 @@ export function LogsTable({
   );
   const [kinds, setKinds] = useFilterList("kinds", urlFilters);
   const [ips, setIps] = useFilterList("ips", urlFilters);
+  // Exact method names (the dashboard's method ranking links
+  // here); the search matches methods as substrings instead.
+  const [methods, setMethods] = useFilterList("methods", urlFilters);
+  // Failed or successful requests only: "true" / "false" from the
+  // select or a link (the dashboard's error counts link here);
+  // anything else in the url is no filter.
+  const [status, setStatus] = useFilterValue("failed", urlFilters);
+  const failed =
+    status === "true" ? true : status === "false" ? false : undefined;
+  // The search is in the url on the logs page too, so a link can
+  // narrow to a method or a name (the dashboard's rankings do).
+  const searchState = useFilterValue("search", urlFilters);
 
   const actors = useMemo(
-    () => (lockedActor ? [lockedActor] : [...users, ...devices]),
-    [lockedActor, users, devices],
+    () =>
+      lockedActor ? [lockedActor] : [...users, ...devices, ...onboardingKeys],
+    [lockedActor, users, devices, onboardingKeys],
   );
   // An environment target matches the file reads interpolated
   // with it, next to its own records.
@@ -372,6 +416,7 @@ export function LogsTable({
     useListPage({
       tableKey,
       sortKeys: Object.values(Types.LogSortBy),
+      searchState,
       deps: [
         operationFilter,
         actors,
@@ -380,6 +425,8 @@ export function LogsTable({
         kindFilter,
         targetNames,
         ips,
+        methods,
+        failed,
       ],
     });
   const { data, error } = useRead(
@@ -392,9 +439,18 @@ export function LogsTable({
       target_kinds: kindFilter,
       target_names: targetNames,
       ips,
+      methods,
+      failed,
       ...params,
     },
     { placeholderData: keepPreviousData },
+  );
+
+  // The methods in view, as the method filter's suggestions (it
+  // takes any name typed, exactly).
+  const methodsInView = useMemo(
+    () => [...new Set((data ?? []).map((log) => log.method))].sort(),
+    [data],
   );
 
   // Memoized on the (debounced) query result: search keystrokes
@@ -624,6 +680,9 @@ export function LogsTable({
                 </Text>
               ),
           },
+          // A failure's message is in the row, cut to the column,
+          // whole on hover: it is what an admin comes to the trail
+          // for after the dashboard counted the error.
           {
             id: "status",
             header: "Status",
@@ -636,7 +695,16 @@ export function LogsTable({
                   multiline
                   openDelay={200}
                 >
-                  <StatusBadge text="Error" intent="Critical" />
+                  <Group gap="xs" wrap="nowrap" w="fit-content">
+                    <StatusBadge text="Error" intent="Critical" />
+                    <Text
+                      fz="sm"
+                      className="text-ellipsis"
+                      maw={{ base: 200, lg: 400 }}
+                    >
+                      {row.original.error}
+                    </Text>
+                  </Group>
                 </Tooltip>
               ) : (
                 <StatusBadge text="OK" intent="Good">
@@ -660,7 +728,7 @@ export function LogsTable({
 
   return (
     <>
-      <Group>
+      <SimpleGrid minColWidth="200px" autoFlow="auto-fit">
         {!lockedOperation && (
           <MultiSelect
             data={Object.values(Types.LogOperation)
@@ -674,9 +742,34 @@ export function LogsTable({
             placeholder="All operations"
             clearable
             styles={MULTI_SELECT_STYLES}
-            maw={{ base: "100%", xs: 300 }}
           />
         )}
+        <Tooltip
+          label="Filter by method, exactly (GetNode, CreateSecret); the search box matches methods by substring"
+          openDelay={500}
+        >
+          <TagsInput
+            data={methodsInView}
+            value={methods}
+            onChange={(values) =>
+              setMethods(values.map((method) => method.trim()).filter(Boolean))
+            }
+            placeholder={methods.length ? undefined : "All methods"}
+            splitChars={[",", " "]}
+            clearable
+            styles={MULTI_SELECT_STYLES}
+          />
+        </Tooltip>
+        <Select
+          data={[
+            { value: "true", label: "Failed" },
+            { value: "false", label: "Succeeded" },
+          ]}
+          value={failed === undefined ? null : String(failed)}
+          onChange={(value) => setStatus(value ?? "")}
+          placeholder="All statuses"
+          clearable
+        />
         {!lockedActor && (
           <>
             <IdMultiSelector
@@ -684,14 +777,18 @@ export function LogsTable({
               value={users}
               onChange={setUsers}
               placeholder="All users"
-              maw={{ base: "100%", xs: 300 }}
             />
             <IdMultiSelector
               type="Device"
               value={devices}
               onChange={setDevices}
               placeholder="All devices"
-              maw={{ base: "100%", xs: 300 }}
+            />
+            <IdMultiSelector
+              type="OnboardingKey"
+              value={onboardingKeys}
+              onChange={setOnboardingKeys}
+              placeholder="All onboarding keys"
             />
           </>
         )}
@@ -702,14 +799,12 @@ export function LogsTable({
               value={filesystems}
               onChange={setFilesystems}
               placeholder="All filesystems"
-              maw={{ base: "100%", xs: 300 }}
             />
             <IdMultiSelector
               type="Environment"
               value={environments}
               onChange={setEnvironments}
               placeholder="All environments"
-              maw={{ base: "100%", xs: 300 }}
             />
           </>
         )}
@@ -727,7 +822,6 @@ export function LogsTable({
             searchable
             clearable
             styles={MULTI_SELECT_STYLES}
-            maw={{ base: "100%", xs: 300 }}
           />
         )}
         <Tooltip
@@ -740,13 +834,17 @@ export function LogsTable({
             // Like the other filters, no placeholder once set: the
             // pills fill the field.
             placeholder={ips.length ? undefined : "All ips"}
-            maw={{ base: "100%", xs: 300 }}
           />
         </Tooltip>
         <SearchInput value={search} onSearch={setSearch} />
 
-        <TablePagination page={page} setPage={setPage} count={data?.length} />
-      </Group>
+        <TablePagination
+          page={page}
+          setPage={setPage}
+          count={data?.length}
+          fitGridColumns
+        />
+      </SimpleGrid>
       {error ? (
         <Text c="red" fz="sm">
           {/* A 400 says why, eg. a malformed ip filter entry. */}
@@ -778,10 +876,10 @@ export default function LogsSection({ lock, ...props }: LogsSectionProps) {
       icon={<ICONS.Log size="1.2rem" />}
       description={
         byActor
-          ? "Every request this client made, newest first. Filter by operation, filesystem, target kind, ip range or search within them."
+          ? "Every request this client made, newest first. Filter by operation, method, status, filesystem, target kind, ip range or search within them."
           : byOperation
-            ? `Every ${lock.operation.toLowerCase()} request, newest first. Filter by actor, target, ip range or search within them.`
-            : "Every request that read or changed this resource, newest first (a filesystem's include its files, an environment's the file reads interpolated with it). Filter by operation, actor, target kind, ip range or search within them."
+            ? `Every ${lock.operation.toLowerCase()} request, newest first. Filter by method, status, actor, target, ip range or search within them.`
+            : "Every request that read or changed this resource, newest first (a filesystem's include its files, an environment's the file reads interpolated with it). Filter by operation, method, status, actor, target kind, ip range or search within them."
       }
       {...props}
     >

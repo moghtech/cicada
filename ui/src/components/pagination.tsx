@@ -1,3 +1,4 @@
+import GridSpan from "@/components/grid-span";
 import { PAGE_SIZE } from "@/lib/list";
 import { ListPagination } from "mogh_ui";
 
@@ -10,13 +11,21 @@ export function TablePagination({
   page,
   setPage,
   count,
+  fitGridColumns,
 }: {
   page: number;
   setPage: (page: number) => void;
   /** Row count of the current page (before client side search). */
   count: number | undefined;
+  /** Inside a css grid of equal columns (a `SimpleGrid` with
+   * `minColWidth`): span as many columns as the controls need,
+   * instead of wrapping them inside one. */
+  fitGridColumns?: boolean;
 }) {
-  return (
+  // ListPagination's own rule, applied here too so the grid is not
+  // left an empty cell.
+  if ((count ?? 0) < PAGE_SIZE && page === 0) return null;
+  const pagination = (
     <ListPagination
       page={page}
       setPage={setPage}
@@ -24,4 +33,5 @@ export function TablePagination({
       pageSize={PAGE_SIZE}
     />
   );
+  return fitGridColumns ? <GridSpan>{pagination}</GridSpan> : pagination;
 }

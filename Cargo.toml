@@ -14,7 +14,7 @@ repository = "https://github.com/moghtech/cicada"
 homepage = "https://mogh.tech/cicada"
 
 [workspace.dependencies]
-cicada_client = "0.19.0"
+cicada_client = "0.20.0"
 
 # MOGH
 mogh_server = { version = "2.2.0", features = ["openapi"] }

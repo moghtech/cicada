@@ -4,13 +4,14 @@ import { Types } from "cicada_client";
 import { useEffect, useState } from "react";
 
 export type IdMultiSelectorType =
-  "Device" | "Environment" | "Filesystem" | "User";
+  "Device" | "Environment" | "Filesystem" | "OnboardingKey" | "User";
 
 /** The list item shape the selector renders as an option. */
 type Item =
   | Types.DeviceRecord
   | Types.EnvironmentRecord
   | Types.FilesystemRecord
+  | Types.OnboardingKeyRecord
   | Types.UserListItem;
 
 interface Resource {
@@ -42,6 +43,12 @@ const RESOURCES: Record<IdMultiSelectorType, Resource> = {
     list: "ListFilesystems",
     placeholder: "Select filesystems",
     label: (item) => (item as Types.FilesystemRecord).name,
+    inputWidth: 160,
+  },
+  OnboardingKey: {
+    list: "ListOnboardingKeys",
+    placeholder: "Select onboarding keys",
+    label: (item) => (item as Types.OnboardingKeyRecord).name,
     inputWidth: 160,
   },
   User: {

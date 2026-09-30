@@ -5801,9 +5801,21 @@ export interface ListLogs {
 	 */
 	ips?: string[];
 	/**
-	 * Only list entries whose method, actor name, target name or
-	 * client ip contains every term as a case insensitive
-	 * substring.
+	 * Only list requests of these methods (`GetNode`,
+	 * `CreateSecret`), exactly: what the dashboard's method ranking
+	 * links with. Blank entries are ignored. Empty: all methods.
+	 */
+	methods?: string[];
+	/**
+	 * Only list failed requests (`true`: the ones recorded with an
+	 * error message, what the dashboard counts as errors) or
+	 * successful ones (`false`). Unset: both.
+	 */
+	failed?: boolean;
+	/**
+	 * Only list entries whose method, actor name, target name,
+	 * client ip or error message contains every term as a case
+	 * insensitive substring.
 	 * Empty: no term filter.
 	 */
 	terms?: string[];

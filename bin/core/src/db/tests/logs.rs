@@ -206,6 +206,35 @@ pub(super) async fn logs_suite() {
   .await
   .unwrap();
   assert_eq!(on_secrets.len(), 2);
+  // The failed filter splits the trail by outcome: the failed
+  // delete alone, then the three that succeeded; unset is no
+  // filter (the full list above).
+  let failed = query::log::list_logs(
+    LogFilters {
+      failed: Some(true),
+      ..Default::default()
+    },
+    &[],
+    Page::ALL,
+    Default::default(),
+  )
+  .await
+  .unwrap();
+  assert_eq!(failed.len(), 1);
+  assert_eq!(failed[0].method, "DeleteSecret");
+  let succeeded = query::log::list_logs(
+    LogFilters {
+      failed: Some(false),
+      ..Default::default()
+    },
+    &[],
+    Page::ALL,
+    Default::default(),
+  )
+  .await
+  .unwrap();
+  assert_eq!(succeeded.len(), 3);
+  assert!(succeeded.iter().all(|log| log.error.is_none()));
   // Filters compose: alice's failed secret deletes from 10/8.
   let combined = query::log::list_logs(
     LogFilters {
@@ -216,6 +245,8 @@ pub(super) async fn logs_suite() {
       target_kinds: vec![LogTargetKind::Secret],
       target_names: Vec::new(),
       ips: vec!["10.0.0.0/8".parse().unwrap()],
+      methods: vec![String::from("DeleteSecret")],
+      failed: Some(true),
     },
     &[],
     Page::ALL,
@@ -226,8 +257,9 @@ pub(super) async fn logs_suite() {
   assert_eq!(combined.len(), 1);
   assert_eq!(combined[0].method, "DeleteSecret");
 
-  // Terms match method, actor name and target name, all case
-  // insensitive substrings, ANDed together.
+  // Terms match method, actor name, target name and (on a failed
+  // request) the error message, all case insensitive substrings,
+  // ANDed together.
   let by_method = query::log::list_logs(
     LogFilters::default(),
     &[String::from("getfiles")],
@@ -237,6 +269,31 @@ pub(super) async fn logs_suite() {
   .await
   .unwrap();
   assert_eq!(by_method.len(), 1);
+  // The methods filter is exact (the dashboard's method ranking
+  // links with it): a prefix of the name matches nothing, the
+  // entries OR together.
+  let methods = async |methods: &[&str]| {
+    query::log::list_logs(
+      LogFilters {
+        methods: methods.iter().map(|m| m.to_string()).collect(),
+        ..Default::default()
+      },
+      &[],
+      Page::ALL,
+      Default::default(),
+    )
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|log| log.method)
+    .collect::<Vec<_>>()
+  };
+  assert_eq!(methods(&["GetFilesystem"]).await, ["GetFilesystem"]);
+  assert!(methods(&["GetFile"]).await.is_empty());
+  assert!(methods(&["getfilesystem"]).await.is_empty());
+  let mut two = methods(&["GetFilesystem", "DeleteSecret"]).await;
+  two.sort();
+  assert_eq!(two, ["DeleteSecret", "GetFilesystem"]);
   let by_actor_and_target = query::log::list_logs(
     LogFilters::default(),
     &[String::from("alice"), String::from("db-pass")],
@@ -247,6 +304,16 @@ pub(super) async fn logs_suite() {
   .unwrap();
   assert_eq!(by_actor_and_target.len(), 1);
   assert_eq!(by_actor_and_target[0].method, "CreateSecret");
+  let by_error = query::log::list_logs(
+    LogFilters::default(),
+    &[String::from("IN USE")],
+    Page::ALL,
+    Default::default(),
+  )
+  .await
+  .unwrap();
+  assert_eq!(by_error.len(), 1);
+  assert_eq!(by_error[0].method, "DeleteSecret");
 
   // Pagination.
   let page = query::log::list_logs(

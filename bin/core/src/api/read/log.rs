@@ -76,6 +76,13 @@ impl Resolve<ReadArgs> for ListLogs {
           .map(|name| name.trim().to_string())
           .collect(),
         ips: filter_ips(&self.ips)?,
+        methods: self
+          .methods
+          .iter()
+          .map(|method| method.trim().to_string())
+          .filter(|method| !method.is_empty())
+          .collect(),
+        failed: self.failed,
       },
       &self.terms,
       Page::api(self.limit, self.page),
