@@ -32,6 +32,7 @@ import ConfirmDelete from "@/components/confirm-delete";
 import ResourceSelector from "@/components/resource-selector";
 import ResourceLink, { EnvironmentLink } from "@/components/resource-link";
 import EnvironmentPath from "@/components/environment-path";
+import FullEnvironmentModal from "@/components/full-environment-modal";
 import InfoRow from "@/components/info-row";
 import LogsSection from "@/components/logs-table";
 import { TablePagination } from "@/components/pagination";
@@ -198,6 +199,8 @@ export default function EnvironmentPage() {
               )
             }
           />
+
+          <FullEnvironmentModal environment={environment} />
 
           <Section
             title="Secrets"

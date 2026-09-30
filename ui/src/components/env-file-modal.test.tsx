@@ -24,29 +24,16 @@ vi.mock("mogh_ui", async (importOriginal) => ({
   ),
 }));
 
-const PROD = {
-  id: "prod-id",
-  name: "prod",
-  parent: "app-id",
-  path: "app/prod",
-};
-
-/** Serves the environment and its env file reads: the local file
- * (`local_only`) and the resolved one each answer or fail. */
-function serve(files: { local: unknown; resolved?: unknown }) {
+/** Serves the environment's local env file (`local_only`), which
+ * answers or fails. */
+function serve({ local }: { local: unknown }) {
   mocks.read.mockImplementation(async (type, params) => {
     const p = params as { local_only?: boolean };
-    switch (type) {
-      case "GetEnvironment":
-        return PROD;
-      case "GetEnvironmentEnvFile": {
-        const file = p.local_only ? files.local : files.resolved;
-        if (file instanceof Error) throw file.cause;
-        return file;
-      }
-      default:
-        throw new Error(`unexpected read ${type}`);
+    if (type !== "GetEnvironmentEnvFile" || !p.local_only) {
+      throw new Error(`unexpected read ${type}`);
     }
+    if (local instanceof Error) throw local.cause;
+    return local;
   });
 }
 
@@ -79,25 +66,20 @@ describe("EnvFileModal", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("shows a failed inherited read rather than an empty inheritance", async () => {
-    serve({
-      local: { env_file: "OWN=1\n" },
-      resolved: refused(500, "Secret mapping 'vault' failed to enumerate", [
-        "connection refused",
-      ]),
-    });
+  it("only reads the local file", async () => {
+    serve({ local: { env_file: "OWN=1\n" } });
     renderApp(<EnvFileModal environment="prod-id" write />);
     fireEvent.click(screen.getByRole("button", { name: "Edit as .env" }));
 
     expect(await screen.findByTestId("editor")).toHaveTextContent("OWN=1");
-    fireEvent.click(await screen.findByLabelText("Show inherited"));
-
-    expect(
-      await screen.findByText(
-        "Secret mapping 'vault' failed to enumerate | connection refused",
-      ),
-    ).toBeVisible();
-    // Only the local editor.
+    // The resolved (inherited / mapped) file is the full environment
+    // modal's: no toggle for it here, and no read of it.
+    expect(screen.queryByLabelText("Show inherited")).not.toBeInTheDocument();
     expect(screen.getAllByTestId("editor")).toHaveLength(1);
+    expect(mocks.read).toHaveBeenCalledTimes(1);
+    expect(mocks.read).toHaveBeenCalledWith("GetEnvironmentEnvFile", {
+      environments: ["prod-id"],
+      local_only: true,
+    });
   });
 });
