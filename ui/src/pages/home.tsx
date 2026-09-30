@@ -48,9 +48,9 @@ export default function HomePage() {
         {isAdmin && <ActivitySection />}
         {isAdmin && (
           <Section
-            title="Recent requests"
+            title="Logs"
             icon={<ICONS.Log size="1.3rem" />}
-            description="The audit trail, newest first: every write, and the reads that returned secret values or file contents."
+            description="See recent reads and writes within Cicada."
             mt="md"
           >
             <LogsTable
