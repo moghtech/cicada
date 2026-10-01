@@ -2,7 +2,7 @@
 
 Applications built in Rust can read their configuration out of Cicada **directly**, with no Periphery agent or mount on the host: the [`cicada_loader`](https://crates.io/crates/cicada_loader) crate loads files with their secrets interpolated, and secret environments themselves, over the Cicada API. Applications built on the [`mogh_config`](https://crates.io/crates/mogh_config) configuration library (such as [Komodo](https://komo.do/)) get the same with no code, by listing `cicada://` paths where they accept configuration files (see the [Komodo example](../intro.md#loading-komodo-configuration-from-cicada)). Cicada's own Core and Periphery build `mogh_config` without its `cicada` feature, so they do not take `cicada://` configuration paths.
 
-The process authenticates as a Cicada **device**, with an X25519 key pair it generates on first use and an onboarding key it presents until Core knows it. From there it is a device like any other: granted access by [policy](../access-control.md) through its groups, listed on the device page, cut off by disabling it, recorded in the [audit log](../audit-logs.md), and, with the background running, [rotating its key](./connect-devices.mdx#key-rotation) and receiving change notifications. It signs its requests the way Periphery does, and upgrades independently of Core the same way (see [Upgrading Core and devices](./connect-devices.mdx#upgrading-core-and-devices)). An application loading through `mogh_config` gets the loader from it.
+The process authenticates as a Cicada **device**, with an Ed25519 key pair it generates on first use and an onboarding key it presents until Core knows it. From there it is a device like any other: granted access by [policy](../access-control.md) through its groups, listed on the device page, cut off by disabling it, recorded in the [audit log](../audit-logs.md), and, with the background running, [rotating its key](./connect-devices.mdx#key-rotation) and receiving change notifications. It signs its requests the way Periphery does, and upgrades independently of Core the same way (see [Upgrading Core and devices](./connect-devices.mdx#upgrading-core-and-devices)). An application loading through `mogh_config` gets the loader from it.
 
 ## Paths
 
@@ -39,7 +39,7 @@ let vars = cicada_loader::load_env_vars(vec!["app/prod".into()])?;
 
 `load_env_as` is plain `envy`: list entries are not trimmed and empty ones are kept, booleans must be lowercase `true` / `false`, and names do not nest on dots (`DATABASE.PASSWORD` stays one flat name), unlike the `cicada://.env` source of `mogh_config` above.
 
-Loads are blocking (under an async runtime they belong in a blocking task), safe to call from several threads, and return `anyhow` errors naming the failing step. The first load initializes the loader from the `CICADA_...` environment: key generation, onboarding or recovery, and a key rotation left half done by a previous run.
+Loads are blocking (under an async runtime they belong in a blocking task), safe to call from several threads, and return `anyhow` errors naming the failing step. The first load initializes the loader from the `CICADA_...` environment: key generation, onboarding or recovery, and a key rotation left half done by a previous run. While Core refuses the device itself (disabled, an unknown or expired key), a load fails with what Core answered and Core is asked again 15 seconds later at the earliest, however often the application loads: Core counts every refused request against the device's IP.
 
 ## Configuration
 
@@ -47,8 +47,8 @@ Everything is configured through environment variables. A variable set but empty
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `CICADA_CORE_ADDRESS` (alias `CICADA_ADDRESS`) | required | The address of Core. |
-| `CICADA_PRIVATE_KEY` | `file:/config/keys/cperiphery.key` | The device key: a `file:` path (generated when missing, the only kind that can rotate) or an inline key. `CICADA_PRIVATE_KEY_FILE=<path>` is the same as `file:<path>`. An existing empty key file makes loading fail, rather than standing in for the all-zero key everyone knows. Mount the key directory as a volume so the device persists across restarts. |
+| `CICADA_CORE_ADDRESS` (alias `CICADA_ADDRESS`) | required | The address of Core. Requests are signed for its host, so it has to be an address Core is configured with: its `host`, or one of its [`extra_hosts`](./advanced.mdx#signed-request-hosts). |
+| `CICADA_PRIVATE_KEY` | `file:/config/keys/cperiphery.key` | The device key, an Ed25519 key: a `file:` path (generated when missing, the only kind that can rotate) or an inline key. `CICADA_PRIVATE_KEY_FILE=<path>` is the same as `file:<path>`. An existing empty key file makes loading fail, rather than standing in for the all-zero key everyone knows. Mount the key directory as a volume so the device persists across restarts. |
 | `CICADA_ONBOARDING_KEY` / `_FILE` | none | The [onboarding key](./connect-devices.mdx#create-an-onboarding-key) to register with when Core does not know the device, or a file holding it (the key wins when both are set). |
 | `CICADA_DEVICE_NAME` | none | The device name to onboard as. |
 | `CICADA_DEVICE_CIDR_WHITELIST` | none | Source ip whitelist to onboard with, comma separated; empty inherits the onboarding key's. |
@@ -60,7 +60,6 @@ Everything is configured through environment variables. A variable set but empty
 | `CICADA_SYNC_DEBOUNCE_MS` | `500` | How long a burst of change notifications settles before re-fetching. |
 | `CICADA_SYNC_INTERVAL` | off | Re-fetch every loaded entry on this interval (`5m`) as a backstop; each pass re-reads every file (an audited content read each), and environment stacks only when their fingerprint moved. |
 | `CICADA_WS_SILENCE_TIMEOUT_SECS` / `CICADA_WS_RECONNECT_MAX_BACKOFF_SECS` | `50` / `300` | Websocket liveness and reconnection, as for Periphery. |
-| `CICADA_CORE_PUBLIC_KEY` | fetched | Core's public key, to skip fetching it from `/public_key`. A fetched key is fetched again whenever Core refuses a signature; a pinned one must be updated when Core's key pair changes. |
 | `CICADA_CORE_TLS_INSECURE_SKIP_VERIFY` | `false` | Skip TLS certificate validation of Core. Testing only: Core is then not authenticated at all. |
 | `CICADA_CORE_CONNECT_TIMEOUT_SECS` / `CICADA_CORE_REQUEST_TIMEOUT_SECS` | `5` / `10` | Request timeouts. |
 

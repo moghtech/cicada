@@ -17,6 +17,9 @@
 ##   - JSON: https://it-tools.tech/toml-to-json
 
 ## The address of Cicada Core. Must be reachable from this host.
+## Requests are signed for the host of this address, so it also has
+## to be one Core is configured with: Core's `host`, or one of its
+## `extra_hosts`.
 ## Env: CICADA_CORE_ADDRESS (alias: CICADA_ADDRESS, as used in the
 ## compose examples; with both set, CICADA_CORE_ADDRESS wins).
 ## Required.
@@ -84,9 +87,13 @@ core_tls_insecure_skip_verify = false
 ## Default: 1000
 # hook_debounce_ms = 1000
 
-## The private key used with Cicada Core authentication.
+## The device's private key, an Ed25519 key which signs its requests
+## to Cicada Core (`openssl genpkey -algorithm ed25519` makes one).
 ## If using `file:/path/to/file` and the file doesn't exist yet,
-## Periphery will generate and write new key to the path.
+## Periphery will generate and write new key to the path. An existing
+## key file is never replaced: one holding no Ed25519 key stops
+## Periphery at startup. So does a path given without `file:`: it
+## would be taken for the key itself.
 ## Env: CICADA_PRIVATE_KEY or CICADA_PRIVATE_KEY_FILE
 ## Default: "file:/etc/cicada/keys/cperiphery.key"
 ## (the Docker images override this to "file:/config/keys/cperiphery.key")
@@ -110,18 +117,6 @@ private_key = "file:/config/keys/cperiphery.key"
 ## this is set.
 ## Default: "" (disabled)
 # key_rotation_interval = "30d"
-
-## Core's public key, pinned for the Noise handshake. When empty, it
-## is fetched from Core's `/public_key` route on connect (trust on
-## first use), and fetched again whenever Core refuses the device's
-## signature, so a new Core key pair needs no change here. A pinned
-## key must be updated when Core's key pair changes. Accepts the PEM
-## or base64 key inline, or `file:/path/to/ccore.pub`: Core writes it
-## next to its private key (eg. `/config/keys/ccore.pub` on the Core
-## host); copy it to this device.
-## Env: CICADA_CORE_PUBLIC_KEY
-## Default: empty (fetched)
-# core_public_key = "file:/etc/cicada/keys/ccore.pub"
 
 ## Make Onboarding Keys in Access page.
 ## Not needed if device is already onboarded.

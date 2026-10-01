@@ -1,6 +1,6 @@
 # Connect Devices
 
-A **device** is any machine running the Cicada **Periphery** agent. It authenticates to Core with an X25519 keypair over a Noise handshake, mounts the [filesystems](../mounts.md) you configure, and keeps them synced.
+A **device** is any machine running the Cicada **Periphery** agent. It authenticates to Core by signing its requests with an Ed25519 key pair, mounts the [filesystems](../mounts.md) you configure, and keeps them synced.
 
 ## Create an onboarding key
 
@@ -10,7 +10,7 @@ Rather than registering every device by hand, create an **onboarding key** on th
 - Devices onboarded with the key take the key's **groups**, which is what ties them to [policies](../access-control.md). Set the groups on the key and every device it onboards comes up with the right access.
 - Keys take an expiry (1 day, 7 days, 30 days, or never), can be restricted to [source IPs](../access-control.md#source-ip-whitelists), and can be disabled or deleted at any time. They are reusable until then, and can only ever register devices.
 - A key can set a **device key max age**, which every device it onboards gets, so their keys [expire](#key-expiry) unless rotated.
-- Instead of generating one, the dialog takes a **pre-existing key** of 32 characters, such as one already deployed to machines. It is used as the X25519 key itself, without any key derivation, so only a random value is safe: a chosen phrase can be brute forced from the public key. A value Core cannot use as a key is refused with `400`.
+- Instead of generating one, the dialog takes a **pre-existing key** of 32 characters, such as one already deployed to machines. It is used as the Ed25519 private key itself (the 32 byte seed), without any key derivation, so only a random value is safe: a chosen phrase can be brute forced from the public key. A value Core cannot use as a key is refused with `400`.
 
 ## Run Periphery with Docker Compose
 
@@ -33,7 +33,9 @@ import RemoteCodeFile from "@site/src/components/RemoteCodeFile";
 />
 ```
 
-On first start, Periphery generates its private key (persisted in the `keys` volume), fetches Core's public key from `/public_key`, and opens its websocket. An unauthorized connection is itself the signal to register with the onboarding key, and attempts retry with backoff until Core is reachable. Once the device exists the onboarding key is no longer needed, and the device authenticates with its own keypair.
+On first start, Periphery generates its private key (persisted in the `keys` volume), registers with the onboarding key, and opens its websocket. Core cannot know a key that was just generated, so the device asks nothing under it first, and attempts retry with backoff until Core is reachable. A device started on an existing key connects straight away, and registers when Core answers that it does not know the key. Once the device exists the onboarding key is no longer needed, and the device authenticates with its own keypair.
+
+Periphery signs each request for the host of its Core address, and Core accepts a signed request only for an address it is configured with: its `host` (`CICADA_HOST`), or one of its `extra_hosts` (`CICADA_EXTRA_HOSTS`). When devices reach Core at another address than its users do, such as a docker service name or an internal IP, list that address in Core's `extra_hosts` (see [Signed request hosts](./advanced.mdx#signed-request-hosts)). Otherwise Core answers `401` naming the reason, and Periphery logs `Cicada Core is not configured with the address this device reaches it at (core_address): add the address to Core's extra_hosts (CICADA_EXTRA_HOSTS), or use the address in Core's host` and keeps retrying. No key gets through, so nothing is registered and no recovery key is used up.
 
 ### Healthcheck
 
@@ -104,13 +106,13 @@ If Core uses a certificate from your own CA, mount the root certificate into the
 
 Devices appear on the UI's Devices page. Disabling one instantly cuts off all file access and closes its live connection, and its groups can be edited to change what its policies grant. A deleted device must re-onboard before connecting again.
 
-The two are distinguished on the wire. An **unknown** device (deleted, or never registered) gets `401`, Periphery's signal to onboard, while a **disabled** one gets `403`, on which Periphery logs the reason and keeps retrying with backoff. Re-enabling it in the UI brings it back. An [expired key](#key-expiry) also gets `403`, with its own message, which only a [recovery key](#recovery-keys) fixes.
+The two are distinguished on the wire. An **unknown** device (deleted, or never registered) gets `401`, Periphery's signal to onboard, while a **disabled** one gets `403`, on which Periphery logs the reason and keeps retrying with backoff. Re-enabling it in the UI brings it back. An [expired key](#key-expiry) also gets `403`, with its own message. A [recovery key](#recovery-keys) fixes that, or changing the key max age on the device page.
 
-Keep the device's clock synchronized (NTP). Every signed request carries a timestamp, which Core accepts only within [`signed_request_timestamp_tolerance_ms`](./advanced.mdx#signed-request-timestamps) of its own clock (a second by default), so a device whose clock is further off gets `401` on every request, as an unknown device would.
+Keep the device's clock synchronized (NTP). Every signed request carries a timestamp, which Core accepts only within [`signed_request_timestamp_tolerance_ms`](./advanced.mdx#signed-request-timestamps) of its own clock (a second by default), so a device whose clock is further off gets `401` on every request. The answer says it is the time which is refused, so Periphery logs that the clocks differ and keeps retrying with backoff. Core refuses such a request before it looks at the key, so nothing is registered and no recovery key is used up.
 
 ### Device keys
 
-A device is authenticated by its public keys: a request signed with any of them is that device, and a key belongs to exactly one device. It cannot be another credential's either, such as an onboarding key's or a user's [signing key](../ecosystem/api.md#signing-keys): Core refuses a public key already in use with `409`. The list normally holds one key. It holds two while the device rotates its key pair (below), or when an admin stages a replacement on the device page before switching the Periphery's key file. A rotation keeps only the Periphery's new key, so a staged replacement on a rotating device lasts until its next rotation. A device always keeps at least one key, and an admin removing the key a live connection was signed with closes that connection. A listed key that is no valid X25519 public key (a low order point, or a non canonical encoding) never authenticates, since Core refuses it in the handshake.
+A device is authenticated by its public keys: a request signed with any of them is that device, and a key belongs to exactly one device. It cannot be another credential's either, such as an onboarding key's or a user's [signing key](../ecosystem/api.md#signing-keys): Core refuses a public key already in use with `409`. The list normally holds one key. It holds two while the device rotates its key pair (below), or when an admin stages a replacement on the device page before switching the Periphery's key file. A rotation keeps only the Periphery's new key, so a staged replacement on a rotating device lasts until its next rotation. A device always keeps at least one key, and an admin removing the key a live connection was signed with closes that connection. A key is given as PEM or base64 SPKI, and listed in its base64 SPKI form. Core refuses what is no valid Ed25519 public key (a key of another algorithm, a low order point, or a non canonical encoding) with `400`.
 
 ### Key rotation
 
@@ -122,7 +124,7 @@ Rotation makes any earlier copy of the key file (a backup, a volume snapshot, a 
 
 Set **Key max age** on the device page (`key_max_age_secs`, at least an hour), or on an onboarding key for the devices it registers, and each of the device's keys stops authenticating that long after Core added it, or after the max age was last changed, whichever is later. The device page shows each key's expiry. Changing the value restarts the count for the keys already on the device, so a change never expires a key at once, and changing it on a device whose key has expired gives that key a fresh lifetime, an alternative to a recovery key when the Periphery still holds the key.
 
-A Periphery that can [rotate](#key-rotation) does so once a third of the key's lifetime is left, whatever `key_rotation_interval` says. It checks at every start, on every reconnect, and at least six times across the max age while running, so its key only expires if it stays down or cut off from Core through the last third. An expired key is refused with `403`, a live connection on it is closed within a minute, and the device needs a [recovery key](#recovery-keys).
+A Periphery that can [rotate](#key-rotation) does so once a third of the key's lifetime is left, whatever `key_rotation_interval` says. It checks at every start, on every reconnect, and at least six times across the max age while running, so its key only expires if it stays down or cut off from Core through the last third. An expired key is refused with `403`, a live connection on it is closed within a minute, and the device needs a [recovery key](#recovery-keys), or its key max age changed.
 
 Expiry bounds how long a key lives when nothing rotates it. A key copied from a decommissioned machine, or one that cannot rotate (an inline key or a read-only key directory, which Periphery warns about at startup), loses access on schedule. A Periphery that only runs now and then, such as one with `auto_shutdown`, can only rotate while it runs. Its key may be just short of the two-thirds mark when a run ends, so the max age must be more than three times the longest gap between runs for the next run to find the key still valid.
 
@@ -135,7 +137,7 @@ Give it to the device's Periphery as `CICADA_RECOVERY_KEY` (or `CICADA_RECOVERY_
 - A disabled device is refused without using up the key. Recovery restores the key, not access an admin revoked.
 - A recovery interrupted by a crash resumes on the next start from the new key at `<key>.next`, which Core may already know.
 - Recovery needs a `file:` key, as rotation does.
-- While the device's own key works, Periphery ignores the recovery key and warns that it can be removed, so a used one left in the environment does no harm.
+- While the device's own key works, Periphery ignores the recovery key and warns that it can be removed, so a used one left in the environment does no harm. A recovery key Core refuses (used, expired, or unknown) is set aside, and presented again after five minutes at the earliest, or when Periphery restarts: an unknown device meanwhile onboards if it has an onboarding key.
 - Without a recovery key, a Periphery whose key file was lost cannot onboard again under the same name, since Core reports the name taken. It logs that and retries with backoff until the device gets a recovery key or is deleted.
 
 The device page lists its recovery keys as active, expired or consumed, and they are deleted with the device. Devices that are applications embedding the [loader](./application-loader.md) recover the same way, on their first load.
@@ -144,7 +146,7 @@ The device page lists its recovery keys as active, expired or consumed, and they
 
 Periphery holds one websocket to Core (`/ws`) carrying its API traffic by default. Changes to anything a device serves are pushed as they happen, so mounts update within a second, and a full reconcile sync runs at least every `default_sync_interval` (`300s` by default, `sync=` per mount) to bound staleness against anything push cannot detect.
 
-While the connection is down, mounts keep serving their last-synced contents, FUSE reads fail fast instead of hanging, and Periphery reconnects with exponential backoff (up to `ws_reconnect_max_backoff_secs`, `300` by default), running a full sync on every reconnect so nothing is missed. A connection that stayed up starts the backoff over, so the first attempt after a Core restart comes within about a second, however long ago an earlier outage was. A `401` first fetches Core's public key again (unless `core_public_key` pins it): when Core runs with a new key pair, the device signs for the new key and reconnects at once. Otherwise the `401` triggers onboarding and an immediate retry, and a `403` is logged and waited out with the same backoff, without re-onboarding. See [Mounts](../mounts.md#tmpfs-mounts) for the mount-side behavior.
+While the connection is down, mounts keep serving their last-synced contents, FUSE reads fail fast instead of hanging, and Periphery reconnects with exponential backoff (up to `ws_reconnect_max_backoff_secs`, `300` by default), running a full sync on every reconnect so nothing is missed. A connection that stayed up starts the backoff over, so the first attempt after a Core restart comes within about a second, however long ago an earlier outage was. When Core refuses the connection (`401` or `403`), the device finds out why, from that answer or by asking over http. A key Core does not know leads to recovery or onboarding and an immediate retry, and so does an expired key with a recovery key. Anything else is logged and waited out, at least 15 seconds (also where `ws_reconnect_max_backoff_secs` is lower) and longer after each further refusal, up to a quarter over `ws_reconnect_max_backoff_secs`: a disabled device, an address Core is not configured with (see [Signed request hosts](./advanced.mdx#signed-request-hosts)), clocks that differ, or onboarding and recovery keys Core does not take. Core counts refused credentials against the device's IP, so a device that cannot regain access keeps its attempts apart, and asks nothing twice: what Core answered one request stands for the next. A device on its first start, whose key Core cannot know yet, onboards without asking first, so any number of new devices behind one address can start together, before or after Core is up. See [Mounts](../mounts.md#tmpfs-mounts) for the mount-side behavior.
 
 The connection makes devices observable and steerable from Core.
 
@@ -159,14 +161,13 @@ Where websockets cannot be carried reliably, set `default_transport = "http"` (e
 
 HTTP mounts poll at their `sync` interval, so consider a shorter `default_sync_interval` (or per-mount `sync=`) than the `300s` default. **Last seen** is tracked either way, so http-only devices still surface liveness without the *connected* badge.
 
+While Core refuses the device itself (disabled, outside its whitelist, an unknown or expired key), its HTTP mounts hold their requests on that answer for 15 seconds at a time, and one request then asks for all of them: Core counts every refused request against the device's IP, however many mounts sent it. A mount refused for what it asks for (a filesystem the device may not read) holds nothing back.
+
 ## Upgrading Core and devices
 
 Core and its devices upgrade independently. Devices here means Periphery and applications embedding the [loader](./application-loader.md). Releases keep the request signatures and the websocket protocol devices use stable, so a device keeps working across Core upgrades and can be upgraded at its own pace. The release notes call out any exception.
 
-To upgrade Core:
-
-- **Back up** the database first (see [Backup](./backup.md)). Core migrates the database on start, and migrations only run forward.
-- Core's [key pair](./advanced.mdx#core-key-pair) may change across the upgrade. Devices fetch its new public key on their own, unless they pin `core_public_key`.
+To upgrade Core, **back up** the database first (see [Backup](./backup.md)). Core migrates the database on start, and migrations only run forward.
 
 While Core restarts, devices keep serving their last-synced mounts and reconnect with backoff, as whenever the [connection](#device-connection) is down. On reconnect they run a full sync, so nothing changed in between is missed.
 

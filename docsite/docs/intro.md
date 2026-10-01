@@ -25,7 +25,7 @@ Cicada is composed of two components, **Core** and **Periphery**.
 | **Core** | Web server hosting the API and browser UI, backed by Postgres. Stores all filesystems and secrets encrypted at rest. |
 | **Periphery** | Small, stateless agent on each device. Holds a realtime websocket to Core and mounts filesystems and secrets locally, with secrets interpolated at delivery time. |
 
-Periphery authenticates to Core with an X25519 keypair over a Noise handshake. New devices can self-register using an [**onboarding key**](./setup/connect-devices.mdx#create-an-onboarding-key).
+Periphery authenticates to Core by signing each request with its own Ed25519 key pair. New devices can self-register using an [**onboarding key**](./setup/connect-devices.mdx#create-an-onboarding-key).
 
 ## Deliver secrets
 
@@ -233,7 +233,7 @@ services:
 
 Komodo Core fetches the file at startup and Cicada resolves the placeholders from the `komodo` environment. The first path component names the filesystem, the rest is the file inside it, and `?env=` picks the environments to interpolate with (`?env=app/prod`; a child environment inherits its parents, and `+` layers several).
 
-The process authenticates as a Cicada **device**, with an X25519 key pair it generates on first use and an onboarding key it presents until Core knows it. From there it is a device like any other: granted access by [policy](./access-control.md), listed in the UI with the files it loaded, cut off by disabling it, recorded in the [audit log](./audit-logs.md), rotating its key on the interval or from the device page, recovering with a [recovery key](./setup/connect-devices.mdx#recovery-keys), and, with the background thread running (`CICADA_BACKGROUND`, `CICADA_EXIT_ON_CHANGE` or `CICADA_KEY_ROTATION_INTERVAL` start it), told when the loaded configuration changes. Content loaded from Cicada is taken as is: the config library's `${VAR}` and `$(command)` interpolation does not run over it. See [Application Loader](./setup/application-loader.md).
+The process authenticates as a Cicada **device**, with an Ed25519 key pair it generates on first use and an onboarding key it presents until Core knows it. From there it is a device like any other: granted access by [policy](./access-control.md), listed in the UI with the files it loaded, cut off by disabling it, recorded in the [audit log](./audit-logs.md), rotating its key on the interval or from the device page, recovering with a [recovery key](./setup/connect-devices.mdx#recovery-keys), and, with the background thread running (`CICADA_BACKGROUND`, `CICADA_EXIT_ON_CHANGE` or `CICADA_KEY_ROTATION_INTERVAL` start it), told when the loaded configuration changes. Content loaded from Cicada is taken as is: the config library's `${VAR}` and `$(command)` interpolation does not run over it. See [Application Loader](./setup/application-loader.md).
 
 A config source that fails to load is reported and skipped rather than aborting startup, so an unreachable Core leaves Komodo starting on its other sources. Watch the startup logs.
 

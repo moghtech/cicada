@@ -220,21 +220,27 @@ Periphery, applications embedding the [loader](./application-loader.md) and the 
 
 On the Periphery side, keep `core_request_timeout_secs` (default `10`) low, since it bounds each request over the device websocket and a long timeout hangs filesystem operations that long against a slow Core. An *unreachable* Core fails fast on its own, erroring immediately while the websocket is down, and Periphery reconnects with backoff (tunable via `ws_silence_timeout_secs`, `ws_reconnect_max_backoff_secs`). For mounts on the [http transport](./connect-devices.mdx#http-transport-fallback) there is no connection to observe, so keep `core_connect_timeout_secs` low too.
 
-## Core key pair
+## Signed requests
 
-Devices and users' [signing keys](../ecosystem/api.md#signing-keys) sign their requests for Core's X25519 key pair: their clients pin or fetch its public key (served at `/public_key`), and only its private key verifies their signatures. `private_key` (`CICADA_PRIVATE_KEY`) defaults to `file:/config/keys/ccore.key`, generated there on first start.
+Devices (Periphery, and applications using the [loader](./application-loader.md)) and the clients of users' [signing keys](../ecosystem/api.md#signing-keys) (the [Terraform provider](../ecosystem/terraform.md), the Rust client, other Cores' [Cicada providers](../secrets.md#cicada-secrets)) authenticate by signing each request with an Ed25519 key. Core verifies a signature with the signer's public key, the only part of the key it stores. Nothing Core holds can sign a request for a client, and a client needs no key of Core's. Two things on Core's side decide whether a signed request is accepted: the address it is signed for, and its timestamp.
 
-Unlike a device's key pair, Core's does not need to stay the same over time, since clients can fetch the new public key. Those that fetch it pick up a new one on their own:
+### Signed request hosts
 
-- devices (Periphery, and applications using the [loader](./application-loader.md)) fetch it again whenever Core refuses their signature;
-- the Terraform provider fetches it on every run;
-- other Cores' [Cicada providers](../secrets.md#cicada-secrets) signing for this one fetch it again whenever it refuses their signature.
+```toml
+host = "https://cicada.example.com"
+extra_hosts = ["http://cicada-core:9220", "http://10.0.0.5:9220"]
+```
 
-Replacing the key, after a leak or a lost key file, takes only a Core restart. Clients that pin the public key need the new one: `core_public_key` on a device or in the Terraform provider, or a key given to the Rust client's builder.
+A client signs each request for the host of the Core address it is configured with, so a request captured at one Core is refused at another, even one that knows the same key. Core accepts a signed request only when it is signed for the host of its `host` (`CICADA_HOST`) or of one of its `extra_hosts` (`CICADA_EXTRA_HOSTS`, comma separated, empty by default). Every address that a device (`core_address`), a signing key client, the Terraform provider (`address`) or another Core's Cicada provider (`endpoint`) is configured with therefore has to be one of those. The usual case for `extra_hosts` is devices reaching Core inside a docker network or over an internal IP, while `host` is the public URL.
 
-An empty key, or an existing empty key file, stops Core at startup, since it would be the all-zero key whose public key everyone knows. Delete an empty key file for Core to generate a key, then update any pinned `core_public_key`. A key given inline is read as PEM or base64 PKCS#8 (`openssl genpkey -algorithm X25519`). A value of 32 characters or fewer is used as the raw key bytes, without any key derivation, so only a random one is safe: a chosen word can be brute forced from the public key.
+- Entries take the form of `host`, an http(s) address with its scheme. What counts of each is its `host[:port]`, in lowercase and without the port when it is the scheme's default: `https://Cicada.Example.com/` stands for `cicada.example.com`, and `http://10.0.0.5:9220` for `10.0.0.5:9220`. Core checks `host` and every entry at startup, and refuses to start with one it can read no host from, such as an entry without a scheme (`cicada-core:9220`) or a wildcard. It logs the hosts it takes signed requests for as `Signed Request Hosts`, and warns while `host` is still the example value.
+- Core goes by the host the client signed (the request's `X-API-HOST` header, which the signature covers), never by where the request arrived (its `Host` header), which whoever passes a request on sets too. A reverse proxy that rewrites `Host` therefore makes no difference: what counts is the address the client is configured with.
+- The host is all that tells one Core from another to a signed request, so list addresses that are this Core's alone. Never list the address of another Core: a request signed for that Core would be accepted here as well, wherever both know the key. For the same reason, an address two Cores share, such as one service name used in two docker networks, does not tell them apart.
 
-Guard the private key like the `jwt_secret`. Whoever holds it can make a signature that verifies as any public key, and so act as every device and as the user behind every signing key, a super admin's included.
+A request signed for any other host is refused with `401`, and Core says so: the error starts `Signed for a host this server is not configured as: '<host>'`. Add the address to `extra_hosts`, or point the client at an address Core has. Core refuses such a request on its headers alone, so it does not count against the [auth rate limit](../ecosystem/api.md#error-responses).
+
+- A device then logs `Cicada Core is not configured with the address this device reaches it at (core_address): add the address to Core's extra_hosts (CICADA_EXTRA_HOSTS), or use the address in Core's host`, and neither onboards nor uses a recovery key, since no key would get through. It asks again with a growing backoff.
+- A Core using this one as a provider reports `The remote Cicada Core does not take signed requests for the host of this provider's endpoint: add the endpoint's address to the remote's extra_hosts (or use the address in its host)`.
 
 ### Signed request timestamps
 
@@ -242,7 +248,15 @@ Guard the private key like the `jwt_secret`. Whoever holds it can make a signatu
 signed_request_timestamp_tolerance_ms = 1000
 ```
 
-Every signed request carries the time it was signed, and Core refuses one further than `signed_request_timestamp_tolerance_ms` (`CICADA_SIGNED_REQUEST_TIMESTAMP_TOLERANCE_MS`, default `1000`) from its own clock with `401`, devices and signing keys alike. The tolerance covers the clock difference, plus the time the request headers take to arrive, so keep the clocks of devices and of the machines using signing keys (CI runners running Terraform) synchronized with NTP. A signed request must then complete within the tolerance plus 30 seconds of its timestamp: a body still arriving then is refused with `408`. That is also how long a captured request stays fresh. Core refuses the exact same signature a second time within it, but only on the instance that saw it and until that instance restarts. Raise it for clients whose clocks drift, up to `60000` (a minute): Core refuses to start with more.
+Every signed request carries the time it was signed, and Core refuses one further than `signed_request_timestamp_tolerance_ms` (`CICADA_SIGNED_REQUEST_TIMESTAMP_TOLERANCE_MS`, default `1000`) from its own clock with `401`, devices and signing keys alike. The error starts `Signed at a time too far from the clock of this server` and names the difference. The tolerance covers the clock difference, plus the time the request headers take to arrive, so keep the clocks of devices and of the machines using signing keys (CI runners running Terraform) synchronized with NTP. Clients sign a request refused this way anew and send it once more, since the first may only have been slow to connect. A device that is refused again logs that the clocks differ, and neither onboards nor uses a recovery key. A signed request must then complete within the tolerance plus 30 seconds of its timestamp: a body still arriving then is refused with `408`. That is also how long a captured request stays fresh. Core refuses the exact same signature a second time within it, but only on the instance that saw it and until that instance restarts. Raise it for clients whose clocks drift, up to `60000` (a minute): Core refuses to start with more.
+
+## Core key pair
+
+Core has a key pair of its own, an X25519 pair, which only identifies it to other Cores. Its public key is served at `/public_key` and in the `GetCoreInfo` read, and its one use is the check that the endpoint of a [Cicada provider](../secrets.md#cicada-secrets) is another Core, not this one. No request is signed for it or verified with it, and devices and other clients do not use it at all. `private_key` (`CICADA_PRIVATE_KEY`) defaults to `file:/config/keys/ccore.key`, generated there on first start.
+
+Losing or changing the key is harmless: without the file, Core generates a new key on its next start, and nothing else has to change. Two Cores should not share one though, for example through a copied `keys` volume, since each would take a provider pointing at the other for one pointing at itself.
+
+An empty key, an existing empty key file, or a key that is not an X25519 key stops Core at startup. Delete an empty key file for Core to generate a key. A key given inline is read as PEM or base64 PKCS#8 (`openssl genpkey -algorithm X25519`), and a value of 32 characters or fewer as the raw key bytes.
 
 ## Database
 

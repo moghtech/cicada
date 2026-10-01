@@ -12,7 +12,7 @@ Cicada Core is a single container backed by [Postgres](https://www.postgresql.or
 wget -P cicada https://raw.githubusercontent.com/moghtech/cicada/main/compose/core.compose.yaml
 ```
 
-2. Edit the environment. At minimum set `CICADA_HOST` to the URL your users will reach Cicada on, and change the database password (in both services). The compose file publishes Core's port itself, so unless a reverse proxy sits in front of it, also set `CICADA_TRUSTED_PROXIES: none`, which keeps clients from choosing their own IP through Docker's proxy (see [Client IP and trusted proxies](./advanced.mdx#client-ip-and-trusted-proxies)).
+2. Edit the environment. At minimum set `CICADA_HOST` to the URL your users will reach Cicada on, and change the database password (in both services). Devices and other clients that sign their requests have to reach Core at that address too, or at one listed in `CICADA_EXTRA_HOSTS` (see [Signed request hosts](./advanced.mdx#signed-request-hosts)). The compose file publishes Core's port itself, so unless a reverse proxy sits in front of it, also set `CICADA_TRUSTED_PROXIES: none`, which keeps clients from choosing their own IP through Docker's proxy (see [Client IP and trusted proxies](./advanced.mdx#client-ip-and-trusted-proxies)).
 
 3. Deploy the stack.
 

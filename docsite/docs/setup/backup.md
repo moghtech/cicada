@@ -22,11 +22,11 @@ gunzip -c cicada-backup.sql.gz | docker compose -p cicada -f cicada/core.compose
   exec -T cicada-database psql -U cicada -d cicada -v ON_ERROR_STOP=1
 ```
 
-## 2. Core's keys and config
+## 2. Core's config and device keys
 
-The `keys` volume holds Core's X25519 private key (`/config/keys`). Losing it is not critical: Core generates a new key pair on start. Clients that fetch Core's public key pick up the new one on their own, and only those that pin it (a device's or the Terraform provider's `core_public_key`) need updating (see [Core key pair](./advanced.mdx#core-key-pair)). Back the volume up alongside the database anyway, with your config file if you use one, which spares updating those pins.
+Back up your Core config file, if you use one, alongside the database. Core's `keys` volume (`/config/keys`) needs no backup. It holds Core's own key pair, which only identifies a Core to other Cores (see [Core key pair](./advanced.mdx#core-key-pair)): no device or other client uses it, and Core generates a new pair on start when it is missing.
 
-The same applies to each device's Periphery `keys` volume, since the device's identity *is* its keypair. A device restored without its key cannot onboard again under the same name, since Core reports the name taken. Give it a [recovery key](./connect-devices.mdx#recovery-keys), or delete the device so it onboards anew.
+Each device's Periphery `keys` volume is worth backing up, since the device's identity *is* its keypair. A device restored without its key cannot onboard again under the same name, since Core reports the name taken. Give it a [recovery key](./connect-devices.mdx#recovery-keys), or delete the device so it onboards anew.
 
 ## 3. Memory encryption key material
 
@@ -39,6 +39,6 @@ If that material is lost, no backup brings the encrypted data back. Store it in 
 ## Recovery, in order
 
 1. Restore the Postgres dump, with only the database service running.
-2. Restore Core's `keys` volume. Without it, Core generates a new key pair: clients fetching its public key pick it up on their own, and a pinned `core_public_key` needs the new one. A device whose own key was lost needs a [recovery key](./connect-devices.mdx#recovery-keys), or deleting so it onboards anew. So does a device that rotated its key after the dump was taken, since the restored database only knows its retired key.
+2. Restore your Core config file, if you use one. Core's `keys` volume can be left out: Core generates a new key pair, which no device or other client depends on.
 3. Start Core (`docker compose -p cicada -f cicada/core.compose.yaml up -d`), log in, and initialize each Memory encryption key.
-4. Devices whose keys the restored database still knows reconnect and resume syncing on their own.
+4. Devices whose keys the restored database still knows reconnect and resume syncing on their own. A device whose own key was lost needs a [recovery key](./connect-devices.mdx#recovery-keys), or deleting so it onboards anew. So does a device that rotated its key after the dump was taken, since the restored database only knows its retired key.

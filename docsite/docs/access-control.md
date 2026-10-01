@@ -24,7 +24,7 @@ The UI keeps the login tokens of every account you sign in to on a browser, so t
 
 API keys let scripts and integrations act as a user. Each is a `key` / `secret` pair carrying the full permissions of its creator, and can be disabled, expired (the UI offers 90 days by default, plus 180 days, 1 year, or never), restricted to source IPs, or deleted, by its owner or an admin. A super admin's key can manage login providers and trusted issuers, so only a super admin may re-enable, rename or re-restrict one; any admin may still disable or delete it. A key can also be exchanged for a [short-lived API token](./ecosystem/api.md#short-lived-api-tokens) (1 hour by default, 24 hours at most, revocable), so the durable credential never travels beyond the exchange.
 
-[Signing keys](./ecosystem/api.md#signing-keys) let tools that sign their requests (the Terraform provider, the Rust client) act as a user as well. Each is an X25519 key pair: Core keeps only the public key, and every request is signed with the private key, which is never sent. A captured request can therefore not be altered, and Core refuses it when it is sent again. Signing keys follow the API key rules. One can expire (90 days by default in the UI), be restricted to source IPs, and be disabled or deleted by its owner or an admin, while only a super admin may re-enable, rename or re-restrict a super admin's. A disabled user's keys are refused, and a workload user holds none. Creating one takes a login session with a recent login, so neither an API key nor a signing key can mint another. A public key belongs to one credential only, so one already held by a signing key, device, onboarding key or recovery key is refused with `409`.
+[Signing keys](./ecosystem/api.md#signing-keys) let tools that sign their requests (the Terraform provider, the Rust client) act as a user as well. Each is an Ed25519 key pair: Core keeps only the public key, which verifies signatures and can make none, and every request is signed with the private key, which is never sent. A captured request can therefore not be altered or used at another Core, and Core refuses it when it is sent again. Signing keys follow the API key rules. One can expire (90 days by default in the UI), be restricted to source IPs, and be disabled or deleted by its owner or an admin, while only a super admin may re-enable, rename or re-restrict a super admin's. A disabled user's keys are refused, and a workload user holds none. Creating one takes a login session with a recent login, so neither an API key nor a signing key can mint another. A public key belongs to one credential only, so one already held by a signing key, device, onboarding key or recovery key is refused with `409`.
 
 Keys are self-service. A user manages **their own** from the profile page, and admins manage anyone's, so disabling a compromised key does not need the owner around. A non-admin acting on someone else's key is refused with `403`, and a multi-select delete skips the keys that are not theirs.
 
@@ -68,13 +68,13 @@ A [Cicada secret provider](./secrets.md#cicada-secrets), [filesystem provider](.
    - **Signing Keys**: create a signing key, and leave the provider's `credential_id` empty. Either paste the private key the remote shows once into the provider's credential, or, better, generate the pair on this Core's host and register only its public key on the remote, so the private key never crosses the network.
 
      ```bash
-     openssl genpkey -algorithm X25519 -out /etc/cicada/remote.key  # stays on this Core's host
-     openssl pkey -in /etc/cicada/remote.key -pubout                # the public key to register
+     openssl genpkey -algorithm ed25519 -out /etc/cicada/remote.key  # stays on this Core's host
+     openssl pkey -in /etc/cicada/remote.key -pubout                 # the public key to register
      ```
 
      Then point the provider's `token_path` at the file (as a super admin, see [Paths on the Core host](#paths-on-the-core-host)), readable by the Core process.
 
-An API key does not depend on clocks, but its secret travels to the remote about once an hour to mint a token, and the token with every request. A signing key sends nothing reusable, but needs both Cores' clocks within the remote's tolerance, and no proxy rewriting paths or retrying requests (see [Cicada secrets](./secrets.md#cicada-secrets)).
+An API key does not depend on clocks, but its secret travels to the remote about once an hour to mint a token, and the token with every request. A signing key sends nothing reusable, but needs the remote configured with the provider's address (its `host`, or one of its `extra_hosts`), both Cores' clocks within the remote's tolerance, and no proxy rewriting paths or retrying requests (see [Cicada secrets](./secrets.md#cicada-secrets)).
 
 Keys expire (the profile page offers 90 days by default), so rotate before they do. Create the new key, update the provider's `credential_id` and credential in one request, then delete the old key on the remote, which also cuts off the tokens minted from it.
 
