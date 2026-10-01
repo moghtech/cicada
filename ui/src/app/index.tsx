@@ -15,7 +15,7 @@ export const App = () => {
       padding={{ base: "lg", sm: "xl" }}
       header={{ height: TOPBAR_HEIGHT }}
       navbar={{
-        width: 300,
+        width: 240,
         breakpoint: "sm",
         collapsed: { mobile: !opened },
       }}
