@@ -1,7 +1,7 @@
 [package]
 name = "cicada_client"
 description = "Client for the Cicada configuration system"
-version = "0.20.0"
+version = "0.21.0"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -11,7 +11,7 @@ repository.workspace = true
 blocking = ["reqwest/blocking", "mogh_auth_client/blocking"]
 logger = ["dep:mogh_logger"]
 utoipa = ["dep:utoipa", "mogh_auth_client/utoipa", "mogh_error/utoipa"]
-ws = ["dep:tokio-tungstenite", "dep:tokio", "dep:futures-util", "dep:rustls"]
+ws = ["dep:tokio-tungstenite", "dep:tokio", "dep:futures-util", "dep:rustls", "dep:tokio-rustls", "dep:rustls-native-certs"]
 # The device runtime shared by Periphery and cicada_loader (onboarding,
 # recovery, key rotation, the supervised websocket link). Implies
 # `blocking`, which is not additive: the whole client turns blocking.
@@ -25,7 +25,8 @@ mogh_error = { workspace = true, features = ["axum"] }
 mogh_server = { workspace = true, optional = true }
 mogh_logger = { workspace = true, optional = true }
 async_timing_util.workspace = true
-mogh_auth_client.workspace = true
+# `pki`: the signed request helpers.
+mogh_auth_client = { workspace = true, features = ["pki"] }
 mogh_resolver.workspace = true
 mogh_pki.workspace = true
 # EXTERNAL
@@ -34,6 +35,10 @@ tokio-tungstenite = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 futures-util = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }
+# The TLS handshake of the websocket, made before its upgrade is
+# signed (the crates tokio-tungstenite makes it with).
+tokio-rustls = { workspace = true, optional = true }
+rustls-native-certs = { workspace = true, optional = true }
 rand = { workspace = true, optional = true }
 chrono.workspace = true
 serde_json.workspace = true
@@ -45,4 +50,9 @@ strum.workspace = true
 http.workspace = true
 
 [dev-dependencies]
+# The device runtime is tested against the auth middleware Core
+# serves it with.
+mogh_auth_server.workspace = true
+mogh_rate_limit.workspace = true
+axum.workspace = true
 envy.workspace = true
