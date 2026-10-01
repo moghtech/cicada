@@ -1,6 +1,6 @@
 import { TablePagination } from "@/components/pagination";
 import { keepPreviousData } from "@tanstack/react-query";
-import { DataTable, SearchInput, SortableHeader } from "mogh_ui";
+import { DataTable, SearchInput, SortableHeader, Page } from "mogh_ui";
 import CreateFilesystemProvider from "@/create/filesystem-provider";
 import {
   useInvalidate,
@@ -9,6 +9,7 @@ import {
   useUser,
   useWrite,
 } from "@/lib/hooks";
+import { ICONS } from "@/lib/icons";
 import { timestampColumns, useListPage } from "@/lib/list";
 import { Group, Text } from "@mantine/core";
 import { Types } from "cicada_client";
@@ -115,7 +116,7 @@ const FilesystemProvidersPage = () => {
   );
 
   return (
-    <>
+    <Page title="File Providers" icon={ICONS.FilesystemProvider}>
       <Group>
         {isAdmin && <CreateFilesystemProvider />}
         {isAdmin && (
@@ -132,7 +133,7 @@ const FilesystemProvidersPage = () => {
         <TablePagination page={page} setPage={setPage} count={data?.length} />
       </Group>
       {Table}
-    </>
+    </Page>
   );
 };
 

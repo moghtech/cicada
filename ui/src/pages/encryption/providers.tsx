@@ -1,6 +1,6 @@
 import { TablePagination } from "@/components/pagination";
 import { keepPreviousData } from "@tanstack/react-query";
-import { DataTable, SearchInput, SortableHeader } from "mogh_ui";
+import { DataTable, SearchInput, SortableHeader, Page } from "mogh_ui";
 import CreateKeyProvider from "@/create/key-provider";
 import {
   useInvalidate,
@@ -9,6 +9,7 @@ import {
   useUser,
   useWrite,
 } from "@/lib/hooks";
+import { ICONS } from "@/lib/icons";
 import { createdAtColumn, useListPage } from "@/lib/list";
 import { Types } from "cicada_client";
 import { Badge, Group, Text } from "@mantine/core";
@@ -120,7 +121,7 @@ const KeyProvidersPage = () => {
   );
 
   return (
-    <>
+    <Page title="Key Providers" icon={ICONS.KeyProvider}>
       <Group>
         {isAdmin && <CreateKeyProvider />}
         {isAdmin && (
@@ -137,7 +138,7 @@ const KeyProvidersPage = () => {
         <TablePagination page={page} setPage={setPage} count={data?.length} />
       </Group>
       {Table}
-    </>
+    </Page>
   );
 };
 

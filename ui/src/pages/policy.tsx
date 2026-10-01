@@ -49,7 +49,7 @@ export default function PolicyPage() {
           color: "green",
         });
         inv(["ListPolicies"], ["ListGroups"]);
-        nav("/access?tab=policies");
+        nav("/policies");
       },
     },
   );
@@ -65,7 +65,7 @@ export default function PolicyPage() {
       error={!policy ? "404: No policy found" : undefined}
     >
       {policy && (
-        <EntityPage backTo="/access?tab=policies">
+        <EntityPage backTo="/policies">
           <EntityHeader
             name={policy.name}
             state="Policy"

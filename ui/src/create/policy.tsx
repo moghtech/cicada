@@ -20,12 +20,12 @@ import IdMultiSelector from "@/components/id-multi-selector";
 const EMPTY_DRAFT = {
   name: "",
   groups: [] as string[],
-  filesystems: [] as string[],
-  all_filesystems: false,
   environments: [] as string[],
   all_environments: false,
-  filesystem_write: false,
   secret_write: false,
+  filesystems: [] as string[],
+  all_filesystems: false,
+  filesystem_write: false,
   enabled: true,
 };
 
@@ -144,55 +144,10 @@ function CreatePolicyForm({
           not form.values: the form is uncontrolled, so its values
           would not re-render these props. */}
       <IdMultiSelector
-        type="Filesystem"
-        {...form.getInputProps("filesystems")}
-        label="Filesystems"
-        description="Select filesystems which groups can access."
-        placeholder={
-          draft.all_filesystems ? "All filesystems" : "Select filesystems"
-        }
-        disabled={draft.all_filesystems}
-        comboboxProps={{ withinPortal: false }}
-        key={form.key("filesystems")}
-      />
-      <Group justify="end" gap="lg">
-        <EnableSwitch
-          {...form.getInputProps("all_filesystems", { type: "checkbox" })}
-          label="All filesystems"
-          key={form.key("all_filesystems")}
-          onKeyDown={(e) => {
-            e.stopPropagation();
-            if (e.key === "Enter") {
-              e.preventDefault();
-              form.setFieldValue(
-                "all_filesystems",
-                !form.getValues().all_filesystems,
-              );
-            }
-          }}
-        />
-        <EnableSwitch
-          {...form.getInputProps("filesystem_write", { type: "checkbox" })}
-          label="Write access to filesystems"
-          key={form.key("filesystem_write")}
-          onKeyDown={(e) => {
-            e.stopPropagation();
-            if (e.key === "Enter") {
-              e.preventDefault();
-              form.setFieldValue(
-                "filesystem_write",
-                !form.getValues().filesystem_write,
-              );
-            }
-          }}
-        />
-      </Group>
-
-      <IdMultiSelector
         type="Environment"
         {...form.getInputProps("environments")}
         label="Environments"
-        description="Select secret environments whose secrets the groups can read, values included (secret reads, env file exports, Vault API reads, interpolation). A grant brings what an environment inherits from its ancestors, never its child environments."
+        description="Select environments the groups can access. Child environments gain access to their parents."
         placeholder={
           draft.all_environments ? "All environments" : "Select environments"
         }
@@ -228,6 +183,51 @@ function CreatePolicyForm({
               form.setFieldValue(
                 "secret_write",
                 !form.getValues().secret_write,
+              );
+            }
+          }}
+        />
+      </Group>
+
+      <IdMultiSelector
+        type="Filesystem"
+        {...form.getInputProps("filesystems")}
+        label="Filesystems"
+        description="Select filesystems the groups can access."
+        placeholder={
+          draft.all_filesystems ? "All filesystems" : "Select filesystems"
+        }
+        disabled={draft.all_filesystems}
+        comboboxProps={{ withinPortal: false }}
+        key={form.key("filesystems")}
+      />
+      <Group justify="end" gap="lg">
+        <EnableSwitch
+          {...form.getInputProps("all_filesystems", { type: "checkbox" })}
+          label="All filesystems"
+          key={form.key("all_filesystems")}
+          onKeyDown={(e) => {
+            e.stopPropagation();
+            if (e.key === "Enter") {
+              e.preventDefault();
+              form.setFieldValue(
+                "all_filesystems",
+                !form.getValues().all_filesystems,
+              );
+            }
+          }}
+        />
+        <EnableSwitch
+          {...form.getInputProps("filesystem_write", { type: "checkbox" })}
+          label="Write access to filesystems"
+          key={form.key("filesystem_write")}
+          onKeyDown={(e) => {
+            e.stopPropagation();
+            if (e.key === "Enter") {
+              e.preventDefault();
+              form.setFieldValue(
+                "filesystem_write",
+                !form.getValues().filesystem_write,
               );
             }
           }}

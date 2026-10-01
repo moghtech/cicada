@@ -1,56 +1,79 @@
-import FilesystemTree from "@/components/filesystem-tree";
-import { useRead, useUser } from "@/lib/hooks";
+import { useUser } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
-import {
-  Button,
-  ButtonProps,
-  Divider,
-  Group,
-  ScrollArea,
-  Stack,
-  Text,
-} from "@mantine/core";
-import { filterBySplit, SearchInput } from "mogh_ui";
-import { ReactNode, useMemo, useState } from "react";
-import { Link, useParams } from "react-router-dom";
+import { Button, ButtonProps, Divider, ScrollArea, Stack } from "@mantine/core";
+import { Fragment, ReactNode } from "react";
+import { Link, useLocation } from "react-router-dom";
+
+interface SidebarPage {
+  label: string;
+  to: string;
+  icon: (props: { size: string }) => ReactNode;
+  /** The roots (first path segments) of the pages reached from
+   * this one, which keep its link selected. */
+  children?: string[];
+}
+
+/** One link per page, in groups split by dividers. */
+const PAGES: SidebarPage[][] = [
+  [{ label: "Dashboard", to: "/", icon: ICONS.Dashboard }],
+  [
+    {
+      label: "Environments",
+      to: "/environments",
+      icon: ICONS.Environment,
+      children: ["/secrets", "/secret-mappings"],
+    },
+    {
+      label: "Secret Providers",
+      to: "/secret-providers",
+      icon: ICONS.SecretProvider,
+    },
+  ],
+  [
+    { label: "Filesystems", to: "/filesystems", icon: ICONS.Filesystem },
+    {
+      label: "File Providers",
+      to: "/filesystem-providers",
+      icon: ICONS.FilesystemProvider,
+    },
+  ],
+  [
+    {
+      label: "Encryption Keys",
+      to: "/encryption-keys",
+      icon: ICONS.EncryptionKey,
+    },
+    { label: "Key Providers", to: "/key-providers", icon: ICONS.KeyProvider },
+  ],
+];
+
+/** The access pages list admin-only resources (the router 404s
+ * them for everyone else). */
+const ADMIN_PAGES: SidebarPage[] = [
+  { label: "Users", to: "/users", icon: ICONS.User },
+  { label: "Devices", to: "/devices", icon: ICONS.Device },
+  {
+    label: "Onboarding Keys",
+    to: "/onboarding-keys",
+    icon: ICONS.OnboardingKey,
+  },
+  { label: "Policies", to: "/policies", icon: ICONS.Policy },
+  {
+    label: "Login",
+    to: "/logins",
+    icon: ICONS.LoginProvider,
+    children: ["/login-providers", "/trusted-issuers"],
+  },
+  { label: "Logs", to: "/logs", icon: ICONS.Log },
+];
 
 export default function Sidebar({ close }: { close: () => void }) {
   const isAdmin = useUser().data?.admin ?? false;
+  const { pathname } = useLocation();
 
-  const accessPage =
-    location.pathname.startsWith("/access") ||
-    location.pathname.startsWith("/users") ||
-    location.pathname.startsWith("/devices") ||
-    location.pathname.startsWith("/onboarding-keys") ||
-    location.pathname.startsWith("/policies");
-  const encryptionPage =
-    location.pathname.startsWith("/encryption-keys") ||
-    location.pathname.startsWith("/key-providers");
-  const environmentPage =
-    location.pathname.startsWith("/environments") ||
-    location.pathname.startsWith("/secrets") ||
-    location.pathname.startsWith("/secret-providers") ||
-    location.pathname.startsWith("/secret-mappings");
-  const filesystemPage =
-    location.pathname.startsWith("/filesystems") ||
-    location.pathname.startsWith("/filesystem-providers");
-  const archivePage = location.pathname.startsWith("/archive");
-  const dashboardPage = location.pathname === "/";
-  const { filesystem: selectedFilesystem, inode: _selectedInode } =
-    useParams() as {
-      filesystem?: string;
-      inode?: string;
-    };
-
-  const [search, setSearch] = useState("");
-  const filesystems = useRead("ListFilesystems", { limit: 0 }).data;
-  const filteredFs = useMemo(
-    () => filterBySplit(filesystems, search, (fs) => fs.name),
-    [search, filesystems],
-  );
-
-  const nSelectedInode = _selectedInode ? Number(_selectedInode) : undefined;
-  const selectedInode = nSelectedInode ? nSelectedInode : undefined;
+  // "/environments/prod" => "/environments", "/" => "/"
+  const root = "/" + pathname.split("/")[1];
+  const groups = isAdmin ? [...PAGES, ADMIN_PAGES] : PAGES;
 
   return (
     <Stack
@@ -65,89 +88,36 @@ export default function Sidebar({ close }: { close: () => void }) {
       {/* TOP AREA (scrolling) */}
       <ScrollArea>
         <Stack gap="0.15rem" mr="md">
-          <SidebarLink
-            selected={dashboardPage}
-            to="/"
-            icon={ICONS.Dashboard}
-            close={close}
-          >
-            Dashboard
-          </SidebarLink>
-          <SidebarLink
-            selected={environmentPage}
-            to="/environments"
-            icon={ICONS.Environment}
-            close={close}
-          >
-            Environments
-          </SidebarLink>
-          <SidebarLink
-            selected={filesystemPage}
-            to="/filesystems"
-            icon={ICONS.Filesystem}
-            close={close}
-          >
-            Filesystems
-          </SidebarLink>
-          <SidebarLink
-            selected={encryptionPage}
-            to="/encryption-keys"
-            icon={ICONS.EncryptionKey}
-            close={close}
-          >
-            Encryption
-          </SidebarLink>
-          {isAdmin && (
-            <SidebarLink
-              selected={accessPage}
-              to="/access"
-              icon={ICONS.Access}
-              close={close}
-            >
-              Access
-            </SidebarLink>
-          )}
-
-          <Divider
-            label={
-              <Group gap="xs" c="dimmed" wrap="nowrap">
-                <ICONS.Folder size="1rem" />
-                <Text>Filesystems</Text>
-              </Group>
-            }
-          />
-
-          <SearchInput
-            value={search}
-            onSearch={setSearch}
-            w="100%"
-            mt="0.2rem"
-            mb="0.2rem"
-          />
-
-          {filteredFs?.map((filesystem) => (
-            <FilesystemTree
-              key={filesystem.id}
-              filesystem={filesystem.id}
-              selectedFilesystem={selectedFilesystem}
-              selectedInode={selectedInode}
-            />
+          {groups.map((pages, i) => (
+            <Fragment key={pages[0].to}>
+              {i > 0 && <Divider my="xs" />}
+              {pages.map((page) => (
+                <SidebarLink
+                  key={page.to}
+                  selected={root === page.to || !!page.children?.includes(root)}
+                  to={page.to}
+                  icon={page.icon}
+                  close={close}
+                >
+                  {page.label}
+                </SidebarLink>
+              ))}
+            </Fragment>
           ))}
+          <Divider my="xs" />
+          <SidebarLink
+            selected={root === "/archive"}
+            to="/archive"
+            icon={ICONS.Archive}
+            close={close}
+          >
+            Archive
+          </SidebarLink>
         </Stack>
       </ScrollArea>
 
       {/* BOTTOM AREA */}
-      <Stack gap="0.15rem" mr="md">
-        <SidebarLink
-          selected={archivePage}
-          to="/archive"
-          icon={ICONS.Archive}
-          close={close}
-          unselectedVariant="outline"
-        >
-          Archive
-        </SidebarLink>
-      </Stack>
+      <Stack gap="0.15rem" mr="md"></Stack>
     </Stack>
   );
 }

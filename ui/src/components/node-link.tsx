@@ -48,8 +48,8 @@ export default function NodeLink({ node }: NodeLinkProps) {
   return (
     <Group
       // Drag source only: dropping onto folders is handled at the row
-      // level (folder table rows / sidebar tree buttons), so a drop on
-      // the link doesn't fire MoveNode twice.
+      // level (folder table rows), so a drop on the link doesn't fire
+      // MoveNode twice.
       {...nodeDragSourceProps(node.id)}
       renderRoot={(props) => (
         <Link to={`/filesystems/${node.filesystem}/${node.inode}`} {...props} />

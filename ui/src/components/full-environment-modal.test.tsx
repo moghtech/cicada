@@ -75,7 +75,7 @@ const refused = (status: number, error: string, trace: string[] = []) =>
   new Error("refused", { cause: { status, result: { error, trace } } });
 
 const button = () =>
-  screen.queryByRole("button", { name: "Show full environment" });
+  screen.queryByRole("button", { name: "View full environment" });
 
 beforeAll(installDomShims);
 afterEach(() => {
@@ -101,7 +101,7 @@ describe("FullEnvironmentModal", () => {
     renderApp(<FullEnvironmentModal environment={APP} />);
 
     expect(
-      await screen.findByRole("button", { name: "Show full environment" }),
+      await screen.findByRole("button", { name: "View full environment" }),
     ).toBeVisible();
   });
 

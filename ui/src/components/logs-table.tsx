@@ -134,12 +134,12 @@ function targetLink(target: Types.LogTarget): string | undefined {
     // Stored login providers and trusted issuers have pages, which
     // take the Cicada id the record carries. The ones from the Core
     // config are recorded by name: their pages are keyed by an auth
-    // id the record does not have, so they link to the Login tab
+    // id the record does not have, so they link to the Login page
     // listing them.
     case Types.LogTargetKind.LoginProvider:
-      return id ? `/login-providers/${id}` : "/access?tab=login";
+      return id ? `/login-providers/${id}` : "/logins";
     case Types.LogTargetKind.TrustedIssuer:
-      return id ? `/trusted-issuers/${id}` : "/access?tab=login";
+      return id ? `/trusted-issuers/${id}` : "/logins";
     // Api keys, their tokens and signing keys only appear on their
     // owner's profile, and recovery keys have no page of their own
     // (the target is named after their device).

@@ -2,8 +2,15 @@ import { TablePagination } from "@/components/pagination";
 import { keepPreviousData } from "@tanstack/react-query";
 import BatchDelete from "@/components/batch-delete";
 import ResourceLink from "@/components/resource-link";
-import { DataTable, SearchInput, SortableHeader, StatusBadge } from "mogh_ui";
+import {
+  DataTable,
+  SearchInput,
+  SortableHeader,
+  StatusBadge,
+  Page,
+} from "mogh_ui";
 import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
+import { ICONS } from "@/lib/icons";
 import { timestampColumns, useListPage } from "@/lib/list";
 import { Group, Pill } from "@mantine/core";
 import { Types } from "cicada_client";
@@ -168,7 +175,7 @@ export default function PoliciesPage() {
     [data, selectOptions, tableSortProps],
   );
   return (
-    <>
+    <Page title="Policies" icon={ICONS.Policy}>
       <Group>
         <CreatePolicy />
         <BatchDelete
@@ -183,7 +190,7 @@ export default function PoliciesPage() {
         <TablePagination page={page} setPage={setPage} count={data?.length} />
       </Group>
       {Table}
-    </>
+    </Page>
   );
 }
 

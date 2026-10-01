@@ -1,8 +1,9 @@
-import { LoginProvidersTable, TrustedIssuersTable } from "mogh_ui";
+import { LoginProvidersTable, Page, TrustedIssuersTable } from "mogh_ui";
 import { Types } from "cicada_client";
 import LogsSection from "@/components/logs-table";
 import SuperAdminOnly from "./super-admin-only";
-import { useRead } from "@/lib/hooks";
+import { useRead, useSetTitle } from "@/lib/hooks";
+import { ICONS } from "@/lib/icons";
 
 /** How users and workloads log in: the external login providers
  * (OIDC / Github / Google) and the trusted issuers, managed over
@@ -12,8 +13,9 @@ import { useRead } from "@/lib/hooks";
  * stored provider's client secret is an app secret: it rests under
  * the app key (no per-provider choice), listed on the key's page. */
 export default function LoginPage() {
+  useSetTitle("Login");
   return (
-    <>
+    <Page title="Login" icon={ICONS.LoginProvider}>
       {/* The auth api's listings (and Cicada's ListLoginProviders /
           ListTrustedIssuers behind their pages) are super admin only. */}
       <SuperAdminOnly what="login providers and trusted issuers">
@@ -23,19 +25,19 @@ export default function LoginPage() {
         />
         <IssuersTable />
       </SuperAdminOnly>
-      {/* The logs are every admin's, like the Logs tab. */}
+      {/* The logs are every admin's, like the Logs page. */}
       <LogsSection
         lock={{ operation: Types.LogOperation.Login }}
         title="Logins"
         description="Who logged in, from which ip, and through which login provider or trusted issuer."
         withBorder
       />
-    </>
+    </Page>
   );
 }
 
 function IssuersTable() {
-  // Admin only, like the tab: never requested for anyone else.
+  // Admin only, like the page: never requested for anyone else.
   const { data: groups } = useRead("ListGroups", { limit: 0 });
   return (
     <TrustedIssuersTable

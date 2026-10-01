@@ -1,8 +1,9 @@
 import { TablePagination } from "@/components/pagination";
 import { keepPreviousData } from "@tanstack/react-query";
-import { DataTable, SearchInput, SortableHeader } from "mogh_ui";
+import { DataTable, SearchInput, SortableHeader, Page } from "mogh_ui";
 import CreateFilesystem from "@/create/filesystem";
 import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
+import { ICONS } from "@/lib/icons";
 import { timestampColumns, useListPage } from "@/lib/list";
 import ResourceLink from "@/components/resource-link";
 import { useMemo } from "react";
@@ -15,7 +16,11 @@ import { Link } from "react-router-dom";
 
 export default function FilesystemsPage() {
   useSetTitle("Filesystems");
-  return <FilesystemsTable />;
+  return (
+    <Page title="Filesystems" icon={ICONS.Filesystem}>
+      <FilesystemsTable />
+    </Page>
+  );
 }
 
 /** The filesystems list, optionally narrowed to the ones sourced

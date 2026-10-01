@@ -7,7 +7,7 @@ import { useRead, useSetTitle } from "@/lib/hooks";
 import SuperAdminOnly from "@/pages/access/super-admin-only";
 
 /** One external login provider, managed over the auth api. The
- * page is mogh_ui's; cicada mounts it, gates it like the Login tab
+ * page is mogh_ui's; cicada mounts it, gates it like the Login page
  * it is reached from, and lists the provider's audit logs (the
  * logins through it, first of all) below its configuration. */
 export default function LoginProvider() {
@@ -40,10 +40,7 @@ function ProviderPage({ id }: { id: string }) {
   if (!records) return null;
   if (id.startsWith("loginprov_") && !record) return <NotFound />;
   return (
-    <LoginProviderPage
-      id={record?.provider_id ?? id}
-      backTo="/access?tab=login"
-    >
+    <LoginProviderPage id={record?.provider_id ?? id} backTo="/logins">
       <ProviderLogs recordId={record?.id} name={name} />
     </LoginProviderPage>
   );

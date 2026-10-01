@@ -8,7 +8,7 @@ import SuperAdminOnly from "@/pages/access/super-admin-only";
 
 /** One trusted issuer (workload identity), managed over the auth
  * api. The page is mogh_ui's; cicada mounts it, gates it like the
- * Login tab it is reached from, suggests its groups for the rules,
+ * Login page it is reached from, suggests its groups for the rules,
  * and lists the issuer's audit logs (its workloads' logins, first
  * of all) below its configuration. */
 export default function TrustedIssuer() {
@@ -48,7 +48,7 @@ function IssuerPage({ id }: { id: string }) {
   return (
     <TrustedIssuerPage
       id={record?.issuer_id ?? id}
-      backTo="/access?tab=login"
+      backTo="/logins"
       groupOptions={groups?.map((group) => group.name) ?? []}
     >
       <IssuerLogs recordId={record?.id} name={name} />

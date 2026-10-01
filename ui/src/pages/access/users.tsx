@@ -6,6 +6,7 @@ import {
   SearchInput,
   SortableHeader,
   useLoginOptions,
+  Page,
 } from "mogh_ui";
 import {
   useInvalidate,
@@ -14,6 +15,7 @@ import {
   useUser,
   useWrite,
 } from "@/lib/hooks";
+import { ICONS } from "@/lib/icons";
 import { timestampColumns, useListPage } from "@/lib/list";
 import { Types } from "cicada_client";
 import { useMemo } from "react";
@@ -200,7 +202,7 @@ export default function UsersPage() {
     );
   }, [data, selectOptions, client?.id, client?.super_admin, tableSortProps]);
   return (
-    <>
+    <Page title="Users" icon={ICONS.User}>
       <Group>
         {loginOptions?.local && <CreateUser />}
 
@@ -217,6 +219,6 @@ export default function UsersPage() {
         <TablePagination page={page} setPage={setPage} count={data?.length} />
       </Group>
       {Table}
-    </>
+    </Page>
   );
 }

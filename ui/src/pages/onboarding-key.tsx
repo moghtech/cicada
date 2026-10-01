@@ -46,7 +46,7 @@ export default function OnboardingKeyPage() {
         color: "green",
       });
       inv(["ListOnboardingKeys"]);
-      nav("/access?tab=onboarding");
+      nav("/onboarding-keys");
     },
   });
 
@@ -89,7 +89,7 @@ export default function OnboardingKeyPage() {
       error={!onboardingKey ? "404: No onboarding key found" : undefined}
     >
       {onboardingKey && (
-        <EntityPage backTo="/access?tab=onboarding">
+        <EntityPage backTo="/onboarding-keys">
           <EntityHeader
             name={onboardingKey.name}
             state="Onboarding Key"

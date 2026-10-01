@@ -113,7 +113,7 @@ export default function EnvironmentPage() {
           message: "Environment deleted.",
           color: "green",
         });
-        nav("/environments?tab=environments");
+        nav("/environments");
       },
     },
   );
@@ -128,7 +128,7 @@ export default function EnvironmentPage() {
       {environment && (
         <EntityPage
           title={pathOf(environment)}
-          backTo="/environments?tab=environments"
+          backTo="/environments"
           breadcrumbs={
             ancestors.length > 0 && (
               <PageBreadcrumbs

@@ -61,7 +61,7 @@ export default function UserPage() {
           color: "green",
         });
         inv(["ListUsers"], ["ListGroups"]);
-        nav("/access?tab=users");
+        nav("/users");
       },
     },
   );
@@ -80,7 +80,7 @@ export default function UserPage() {
       error={!user ? "404: No user found" : undefined}
     >
       {user && (
-        <EntityPage backTo="/access?tab=users">
+        <EntityPage backTo="/users">
           <EntityHeader
             name={user.username}
             state="User"

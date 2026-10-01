@@ -1,7 +1,7 @@
 import { TablePagination } from "@/components/pagination";
 import { kindLabel } from "@/kinds/secret-provider";
 import { keepPreviousData } from "@tanstack/react-query";
-import { DataTable, SearchInput, SortableHeader } from "mogh_ui";
+import { DataTable, SearchInput, SortableHeader, Page } from "mogh_ui";
 import CreateSecretProvider from "@/create/secret-provider";
 import {
   useInvalidate,
@@ -10,6 +10,7 @@ import {
   useUser,
   useWrite,
 } from "@/lib/hooks";
+import { ICONS } from "@/lib/icons";
 import { createdAtColumn, useListPage } from "@/lib/list";
 import { Group, Text } from "@mantine/core";
 import { Types } from "cicada_client";
@@ -19,7 +20,7 @@ import { notifications } from "@mantine/notifications";
 import BatchDelete from "@/components/batch-delete";
 
 const SecretProvidersPage = () => {
-  useSetTitle("Providers");
+  useSetTitle("Secret Providers");
 
   const inv = useInvalidate();
   const isAdmin = useUser().data?.admin ?? false;
@@ -112,7 +113,7 @@ const SecretProvidersPage = () => {
   );
 
   return (
-    <>
+    <Page title="Secret Providers" icon={ICONS.SecretProvider}>
       <Group>
         {isAdmin && <CreateSecretProvider />}
         {isAdmin && (
@@ -129,7 +130,7 @@ const SecretProvidersPage = () => {
         <TablePagination page={page} setPage={setPage} count={data?.length} />
       </Group>
       {Table}
-    </>
+    </Page>
   );
 };
 

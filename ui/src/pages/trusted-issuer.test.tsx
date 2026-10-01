@@ -64,7 +64,7 @@ describe("trusted issuers for a plain admin", () => {
     expect(reads()).not.toContain("ListGroups");
   });
 
-  it("names the issuers on the Login tab's gate too", async () => {
+  it("names the issuers on the Login page's gate too", async () => {
     serve();
     renderApp(<LoginPage />);
     expect(

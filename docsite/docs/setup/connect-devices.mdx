@@ -4,7 +4,7 @@ A **device** is any machine running the Cicada **Periphery** agent. It authentic
 
 ## Create an onboarding key
 
-Rather than registering every device by hand, create an **onboarding key** on the UI's Access page (admin only). Devices presenting it register themselves on first start.
+Rather than registering every device by hand, create an **onboarding key** on the UI's Onboarding Keys page (admin only). Devices presenting it register themselves on first start.
 
 - The key is shown **once** at creation. Make sure to save it then.
 - Devices onboarded with the key take the key's **groups**, which is what ties them to [policies](../access-control.md). Set the groups on the key and every device it onboards comes up with the right access.
@@ -102,7 +102,7 @@ If Core uses a certificate from your own CA, mount the root certificate into the
 
 ## Managing devices
 
-Devices appear on the UI's Access page. Disabling one instantly cuts off all file access and closes its live connection, and its groups can be edited to change what its policies grant. A deleted device must re-onboard before connecting again.
+Devices appear on the UI's Devices page. Disabling one instantly cuts off all file access and closes its live connection, and its groups can be edited to change what its policies grant. A deleted device must re-onboard before connecting again.
 
 The two are distinguished on the wire. An **unknown** device (deleted, or never registered) gets `401`, Periphery's signal to onboard, while a **disabled** one gets `403`, on which Periphery logs the reason and keeps retrying with backoff. Re-enabling it in the UI brings it back. An [expired key](#key-expiry) also gets `403`, with its own message, which only a [recovery key](#recovery-keys) fixes.
 

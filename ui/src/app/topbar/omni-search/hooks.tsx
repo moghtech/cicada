@@ -50,7 +50,7 @@ export function useOmniSearch(): {
 
   const filesystems = useRead("ListFilesystems", { limit: 0 }).data;
   // The access pages (and their search categories) are admin only,
-  // like the sidebar link.
+  // like the sidebar links.
   const isAdmin = useUser().data?.admin ?? false;
 
   const _actions = useMemo(() => {
@@ -68,13 +68,13 @@ export function useOmniSearch(): {
             id: "Environments",
             label: "Environments",
             leftSection: <ICONS.Environment size="1.3rem" />,
-            onClick: () => nav("/environments?tab=environments"),
+            onClick: () => nav("/environments"),
           },
           {
             id: "Secret Providers",
             label: "Secret Providers",
             leftSection: <ICONS.SecretProvider size="1.3rem" />,
-            onClick: () => nav("/environments?tab=providers"),
+            onClick: () => nav("/secret-providers"),
           },
           {
             id: "Filesystems",
@@ -86,55 +86,55 @@ export function useOmniSearch(): {
             id: "File Providers",
             label: "File Providers",
             leftSection: <ICONS.FilesystemProvider size="1.3rem" />,
-            onClick: () => nav("/filesystems?tab=providers"),
+            onClick: () => nav("/filesystem-providers"),
           },
           {
             id: "Encryption",
             label: "Encryption Keys",
             leftSection: <ICONS.EncryptionKey size="1.3rem" />,
-            onClick: () => nav("/encryption-keys?tab=keys"),
+            onClick: () => nav("/encryption-keys"),
           },
           {
             id: "Key Providers",
             label: "Key Providers",
             leftSection: <ICONS.KeyProvider size="1.3rem" />,
-            onClick: () => nav("/encryption-keys?tab=providers"),
+            onClick: () => nav("/key-providers"),
           },
           isAdmin && {
             id: "Login",
             label: "Login",
             leftSection: <ICONS.LoginProvider size="1.3rem" />,
-            onClick: () => nav("/access?tab=login"),
+            onClick: () => nav("/logins"),
           },
           isAdmin && {
             id: "Users",
             label: "Users",
             leftSection: <ICONS.User size="1.3rem" />,
-            onClick: () => nav("/access?tab=users"),
+            onClick: () => nav("/users"),
           },
           isAdmin && {
             id: "Devices",
             label: "Devices",
             leftSection: <ICONS.Device size="1.3rem" />,
-            onClick: () => nav("/access?tab=devices"),
+            onClick: () => nav("/devices"),
           },
           isAdmin && {
             id: "Onboarding Keys",
             label: "Onboarding Keys",
             leftSection: <ICONS.OnboardingKey size="1.3rem" />,
-            onClick: () => nav("/access?tab=onboarding"),
+            onClick: () => nav("/onboarding-keys"),
           },
           isAdmin && {
             id: "Policies",
             label: "Policies",
             leftSection: <ICONS.Policy size="1.3rem" />,
-            onClick: () => nav("/access?tab=policies"),
+            onClick: () => nav("/policies"),
           },
           isAdmin && {
             id: "Logs",
             label: "Logs",
             leftSection: <ICONS.Log size="1.3rem" />,
-            onClick: () => nav("/access?tab=logs"),
+            onClick: () => nav("/logs"),
           },
           {
             id: "Archive",

@@ -1,9 +1,10 @@
 import { TablePagination } from "@/components/pagination";
 import { keepPreviousData } from "@tanstack/react-query";
 import BatchDelete from "@/components/batch-delete";
-import { DataTable, SortableHeader } from "mogh_ui";
+import { DataTable, SortableHeader, Page } from "mogh_ui";
 import CreateOnboardingKey from "@/create/onboarding-key";
 import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
+import { ICONS } from "@/lib/icons";
 import { timestampColumns, useListPage } from "@/lib/list";
 import { Group } from "@mantine/core";
 import { Types } from "cicada_client";
@@ -14,7 +15,7 @@ import ResourceLink from "@/components/resource-link";
 import ExpiresIn from "@/components/expires-in";
 
 export default function OnboardingKeysPage() {
-  useSetTitle("Onboarding");
+  useSetTitle("Onboarding Keys");
 
   const inv = useInvalidate();
   const {
@@ -47,7 +48,7 @@ export default function OnboardingKeysPage() {
     },
   });
   return (
-    <>
+    <Page title="Onboarding Keys" icon={ICONS.OnboardingKey}>
       <Group>
         <CreateOnboardingKey />
         <BatchDelete
@@ -122,6 +123,6 @@ export default function OnboardingKeysPage() {
           ),
         ]}
       />
-    </>
+    </Page>
   );
 }

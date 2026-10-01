@@ -1,7 +1,6 @@
 import { lazy } from "react";
 import {
   BrowserRouter,
-  Link,
   Navigate,
   Outlet,
   Route,
@@ -16,33 +15,42 @@ import {
   useUser,
   type RequestError,
 } from "./lib/hooks";
-import { Anchor, Center, Loader, Stack, Text } from "@mantine/core";
+import { Center, Loader } from "@mantine/core";
 import { useAuthState } from "mogh_ui";
+import NotFound from "@/components/not-found";
 
 // Lazy import pages
 const Login = lazy(() => import("@/pages/login"));
 const Profile = lazy(() => import("@/pages/profile"));
 const Home = lazy(() => import("@/pages/home"));
-const Access = lazy(() => import("@/pages/access"));
+const Logins = lazy(() => import("@/pages/access/login"));
+const LoginProvider = lazy(() => import("@/pages/login-provider"));
+const TrustedIssuer = lazy(() => import("@/pages/trusted-issuer"));
+const Users = lazy(() => import("@/pages/access/users"));
 const User = lazy(() => import("@/pages/user"));
+const Devices = lazy(() => import("@/pages/access/devices"));
 const Device = lazy(() => import("@/pages/device"));
-const Policy = lazy(() => import("@/pages/policy"));
+const OnboardingKeys = lazy(() => import("@/pages/access/onboarding-keys"));
 const OnboardingKey = lazy(() => import("@/pages/onboarding-key"));
-const Filesystems = lazy(() => import("@/pages/filesystems"));
+const Policies = lazy(() => import("@/pages/access/policies"));
+const Policy = lazy(() => import("@/pages/policy"));
+const Logs = lazy(() => import("@/pages/access/logs"));
+const Filesystems = lazy(() => import("@/pages/filesystems/filesystems"));
 const Node = lazy(() => import("@/pages/node"));
 const NodeRedirect = lazy(() => import("@/pages/node/redirect"));
 const Checkpoint = lazy(() => import("@/pages/checkpoint"));
-const Environments = lazy(() => import("@/pages/environments"));
+const Environments = lazy(() => import("@/pages/environments/environments"));
 const Environment = lazy(() => import("@/pages/environment"));
 const Secret = lazy(() => import("@/pages/secret"));
+const SecretProviders = lazy(() => import("@/pages/environments/providers"));
 const SecretProvider = lazy(() => import("@/pages/secret-provider"));
 const SecretMapping = lazy(() => import("@/pages/secret-mapping"));
+const FilesystemProviders = lazy(() => import("@/pages/filesystems/providers"));
 const FilesystemProvider = lazy(() => import("@/pages/filesystem-provider"));
-const Encryption = lazy(() => import("@/pages/encryption"));
+const EncryptionKeys = lazy(() => import("@/pages/encryption/keys"));
 const EncryptionKey = lazy(() => import("@/pages/encryption-key"));
+const KeyProviders = lazy(() => import("@/pages/encryption/providers"));
 const KeyProvider = lazy(() => import("@/pages/key-provider"));
-const LoginProvider = lazy(() => import("@/pages/login-provider"));
-const TrustedIssuer = lazy(() => import("@/pages/trusted-issuer"));
 const UserDisabled = lazy(() => import("@/pages/user-disabled"));
 const Archive = lazy(() => import("@/pages/archive"));
 
@@ -77,12 +85,17 @@ export const Router = () => {
             <Route path="filesystems/:filesystem/:inode" element={<Node />} />
             <Route path="nodes/:node" element={<NodeRedirect />} />
             <Route
+              path="filesystem-providers"
+              element={<FilesystemProviders />}
+            />
+            <Route
               path="filesystem-providers/:filesystemProvider"
               element={<FilesystemProvider />}
             />
             <Route path="environments" element={<Environments />} />
             <Route path="environments/:environment" element={<Environment />} />
             <Route path="secrets/:secret" element={<Secret />} />
+            <Route path="secret-providers" element={<SecretProviders />} />
             <Route
               path="secret-providers/:secretProvider"
               element={<SecretProvider />}
@@ -93,7 +106,14 @@ export const Router = () => {
             />
             <Route path="checkpoints/:checkpoint" element={<Checkpoint />} />
             <Route path="profile" element={<Profile />} />
-            <Route path="access" element={<Access />} />
+            <Route element={<RequireAdmin />}>
+              <Route path="logins" element={<Logins />} />
+              <Route path="users" element={<Users />} />
+              <Route path="devices" element={<Devices />} />
+              <Route path="onboarding-keys" element={<OnboardingKeys />} />
+              <Route path="policies" element={<Policies />} />
+              <Route path="logs" element={<Logs />} />
+            </Route>
             <Route
               path="login-providers/:loginProvider"
               element={<LoginProvider />}
@@ -109,11 +129,12 @@ export const Router = () => {
               path="onboarding-keys/:onboardingKey"
               element={<OnboardingKey />}
             />
-            <Route path="encryption-keys" element={<Encryption />} />
+            <Route path="encryption-keys" element={<EncryptionKeys />} />
             <Route
               path="encryption-keys/:encryptionKey"
               element={<EncryptionKey />}
             />
+            <Route path="key-providers" element={<KeyProviders />} />
             <Route
               path="key-providers/:keyProvider"
               element={<KeyProvider />}
@@ -127,16 +148,13 @@ export const Router = () => {
   );
 };
 
-const NotFound = () => (
-  <Center mt="20vh">
-    <Stack align="center" gap="xs">
-      <Text fz="h2">404: Page not found</Text>
-      <Anchor component={Link} to="/">
-        Back to Home
-      </Anchor>
-    </Stack>
-  </Center>
-);
+/** The access list pages hold admin-only resources: the sidebar
+ * hides their links, and a typed url gets the 404 rather than a
+ * 403 behind an empty table. */
+const RequireAdmin = () => {
+  const isAdmin = useUser().data?.admin ?? false;
+  return isAdmin ? <Outlet /> : <NotFound />;
+};
 
 const RequireAuth = () => {
   const { data: user, error } = useUser();

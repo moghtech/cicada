@@ -176,7 +176,7 @@ export default function KeyProviderPage() {
             : "Moved key provider to the Archive.",
           color: "green",
         });
-        nav("/encryption-keys?tab=providers");
+        nav("/key-providers");
       },
     },
   );
@@ -200,10 +200,7 @@ export default function KeyProviderPage() {
       error={!provider ? "Key Provider could not be found." : undefined}
     >
       {provider && (
-        <EntityPage
-          title={provider.name}
-          backTo="/encryption-keys?tab=providers"
-        >
+        <EntityPage title={provider.name} backTo="/key-providers">
           <EntityHeader
             name={provider.name}
             state="Key Provider"

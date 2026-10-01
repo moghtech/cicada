@@ -101,7 +101,7 @@ cd ui && npm install && npm run dev  # Start the UI in dev (watch) mode
 
 Once both are running, open `http://localhost:3220` and create a user account. The first user becomes a super admin.
 
-Periphery registers itself with an [onboarding key](../setup/connect-devices.mdx#create-an-onboarding-key), and without one it retries authentication forever. Create one on the Access page (it is shown once), set `onboarding_key` to it in `.dev/periphery.config.toml`, then run Periphery in another terminal.
+Periphery registers itself with an [onboarding key](../setup/connect-devices.mdx#create-an-onboarding-key), and without one it retries authentication forever. Create one on the Onboarding Keys page (it is shown once), set `onboarding_key` to it in `.dev/periphery.config.toml`, then run Periphery in another terminal.
 
 ```sh
 run dev-periphery  # CICADA_CONFIG_PATH=.dev/periphery.config.toml cargo run -p cicada_periphery

@@ -153,7 +153,7 @@ export default function EncryptionKeyPage() {
           : "Moved encryption key to the Archive.",
         color: "green",
       });
-      nav("/encryption-keys?tab=keys");
+      nav("/encryption-keys");
     },
   });
 
@@ -195,10 +195,7 @@ export default function EncryptionKeyPage() {
       error={!encryptionKey ? "Encryption Key could not be found." : undefined}
     >
       {encryptionKey && (
-        <EntityPage
-          title={encryptionKey.name}
-          backTo="/encryption-keys?tab=keys"
-        >
+        <EntityPage title={encryptionKey.name} backTo="/encryption-keys">
           <EntityHeader
             name={encryptionKey.name}
             state="Encryption Key"

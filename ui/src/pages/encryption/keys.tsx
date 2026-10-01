@@ -5,6 +5,7 @@ import {
   fmtUpperCamelcase,
   SearchInput,
   SortableHeader,
+  Page,
 } from "mogh_ui";
 import InitializeEncryptionKey from "@/components/initialize-encryption-key";
 import CreateEncryptionKey from "@/create/encryption-key";
@@ -15,6 +16,7 @@ import {
   useUser,
   useWrite,
 } from "@/lib/hooks";
+import { ICONS } from "@/lib/icons";
 import { ListColumn, timestampColumns, useListPage } from "@/lib/list";
 import { Types } from "cicada_client";
 import { Badge, Group, Text } from "@mantine/core";
@@ -25,7 +27,11 @@ import BatchDelete from "@/components/batch-delete";
 
 const EncryptionKeysPage = () => {
   useSetTitle("Encryption Keys");
-  return <EncryptionKeysTable />;
+  return (
+    <Page title="Encryption Keys" icon={ICONS.EncryptionKey}>
+      <EncryptionKeysTable />
+    </Page>
+  );
 };
 
 export default EncryptionKeysPage;

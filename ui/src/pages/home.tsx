@@ -89,7 +89,7 @@ function ResourceTiles({
     {
       title: "Environments",
       icon: ICONS.Environment,
-      path: "/environments?tab=environments",
+      path: "/environments",
       value: counts?.environments,
       details: (
         <>
@@ -102,7 +102,7 @@ function ResourceTiles({
     {
       title: "Filesystems",
       icon: ICONS.Filesystem,
-      path: "/filesystems?tab=filesystems",
+      path: "/filesystems",
       value: counts?.filesystems,
       details: (
         <>
@@ -117,14 +117,14 @@ function ResourceTiles({
     {
       title: "Encryption keys",
       icon: ICONS.EncryptionKey,
-      path: "/encryption-keys?tab=keys",
+      path: "/encryption-keys",
       value: counts?.encryption_keys,
       details: <Detail value={counts?.key_providers} label="key providers" />,
     },
     isAdmin && {
       title: "Users",
       icon: ICONS.User,
-      path: "/access?tab=users",
+      path: "/users",
       value: access?.users,
       details: (
         <>
@@ -137,7 +137,7 @@ function ResourceTiles({
     isAdmin && {
       title: "Devices",
       icon: ICONS.Device,
-      path: "/access?tab=devices",
+      path: "/devices",
       value: access?.devices,
       details: (
         <>
@@ -159,7 +159,7 @@ function ResourceTiles({
     isAdmin && {
       title: "Policies",
       icon: ICONS.Policy,
-      path: "/access?tab=policies",
+      path: "/policies",
       value: access?.policies,
       details: (
         <>
@@ -450,8 +450,8 @@ const ACTOR_PATHS: Record<Types.ClientType, string | undefined> = {
 /** The logs page, narrowed by the given url filters of the logs
  * table (`users`, `devices`, `onboarding_keys`, `filesystems`,
  * `environments`, `methods`, `failed`). */
-function logsPath(narrow: Record<string, string> = {}): string {
-  return `/access?${new URLSearchParams({ tab: "logs", ...narrow })}`;
+function logsPath(narrow: Record<string, string>): string {
+  return `/logs?${new URLSearchParams(narrow)}`;
 }
 
 /** The logs page pinned to the failed requests, so an error the

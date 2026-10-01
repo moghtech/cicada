@@ -1,8 +1,15 @@
 import { TablePagination } from "@/components/pagination";
 import { keepPreviousData } from "@tanstack/react-query";
 import BatchDelete from "@/components/batch-delete";
-import { DataTable, EnableSwitch, SearchInput, SortableHeader } from "mogh_ui";
+import {
+  DataTable,
+  EnableSwitch,
+  SearchInput,
+  SortableHeader,
+  Page,
+} from "mogh_ui";
 import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
+import { ICONS } from "@/lib/icons";
 import { timestampColumns, useListPage } from "@/lib/list";
 import { Badge, Group, Text } from "@mantine/core";
 import { Types } from "cicada_client";
@@ -159,7 +166,7 @@ export default function DevicesPage() {
     [data, selectOptions, tableSortProps],
   );
   return (
-    <>
+    <Page title="Devices" icon={ICONS.Device}>
       <Group>
         <CreateDevice />
         <BatchDelete
@@ -173,6 +180,6 @@ export default function DevicesPage() {
         <TablePagination page={page} setPage={setPage} count={data?.length} />
       </Group>
       {Table}
-    </>
+    </Page>
   );
 }

@@ -1,6 +1,6 @@
 import { TablePagination } from "@/components/pagination";
 import { keepPreviousData } from "@tanstack/react-query";
-import { DataTable, SearchInput } from "mogh_ui";
+import { DataTable, SearchInput, Page } from "mogh_ui";
 import CreateEnvironment from "@/create/environment";
 import {
   useInvalidate,
@@ -9,6 +9,7 @@ import {
   useUser,
   useWrite,
 } from "@/lib/hooks";
+import { ICONS } from "@/lib/icons";
 import { useListPage } from "@/lib/list";
 import { Badge, Group, Text } from "@mantine/core";
 import { Types } from "cicada_client";
@@ -157,7 +158,7 @@ const EnvironmentsPage = () => {
   }, [data, selectOptions, tableSortProps, tree]);
 
   return (
-    <>
+    <Page title="Environments" icon={ICONS.Environment}>
       <Group>
         {isAdmin && <CreateEnvironment />}
         {isAdmin && (
@@ -178,7 +179,7 @@ const EnvironmentsPage = () => {
         <TablePagination page={page} setPage={setPage} count={data?.length} />
       </Group>
       {Table}
-    </>
+    </Page>
   );
 };
 

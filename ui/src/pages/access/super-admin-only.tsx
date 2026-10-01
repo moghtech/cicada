@@ -2,7 +2,7 @@ import { Text } from "@mantine/core";
 import { ReactNode } from "react";
 import { useUser } from "@/lib/hooks";
 
-/** The auth api behind the Login tab's provider and issuer tables
+/** The auth api behind the Login page's provider and issuer tables
  * (and their pages) takes a super admin: a login provider (through
  * its admin groups) or an issuer rule can mint admins. Other
  * admins see why instead of a table of 403s. */
