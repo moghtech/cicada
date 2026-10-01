@@ -682,7 +682,7 @@ mod tests {
           recorder.calls.lock().unwrap().push(change);
           if recorder
             .fail
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
               n.checked_sub(1)
             })
             .is_ok()

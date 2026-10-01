@@ -23,7 +23,7 @@ pub static LINK_SHUTDOWN: LazyLock<Shutdown> =
 static DEVICE: OnceLock<Arc<Device>> = OnceLock::new();
 
 /// Builds the device from the periphery config, once, at startup
-/// (see main.rs): an invalid key, core public key, address or
+/// (see main.rs): an invalid key, address or
 /// rotation interval is a startup error, not a panic later on a
 /// request thread mid-retry.
 pub fn init() -> anyhow::Result<&'static Arc<Device>> {

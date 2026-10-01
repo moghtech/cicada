@@ -64,7 +64,7 @@ async fn app() -> anyhow::Result<()> {
     ready::clear_marker();
 
     // Init the device + log its public key. Crashes here on an
-    // invalid private key, core_public_key, core_address or
+    // invalid private key, core_address or
     // key_rotation_interval: a config typo must fail at startup,
     // not panic later on a blocking thread (where it becomes an
     // eternal JoinError retry loop) or feed the supervisor's
@@ -85,7 +85,8 @@ async fn app() -> anyhow::Result<()> {
     // The websocket link to Core: api traffic rides it by
     // default (transport=http mounts aside), and it carries
     // liveness + pushed change wakes either way. The supervisor
-    // onboards the device on 401 and reconnects with backoff for
+    // regains access when Core refuses the device (it onboards, or
+    // recovers) and reconnects with backoff for
     // the process lifetime, and spans its own attempts and
     // connections: a span over the whole of it would never close,
     // and so never export.
@@ -100,8 +101,8 @@ async fn app() -> anyhow::Result<()> {
       // All-http configuration: the websocket may never connect
       // (that is what the http transport is for), so don't gate
       // on it — the supervisor keeps trying in the background for
-      // liveness and push wakes — but onboarding, normally driven
-      // by the socket's 401, must then happen over http.
+      // liveness and push wakes — but the device must have access
+      // (onboarded, or recovered) before the mounts ask over http.
       info!(
         "No mount uses the websocket transport, not waiting for the Core connection"
       );

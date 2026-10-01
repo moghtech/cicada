@@ -274,9 +274,6 @@ pub fn periphery_config() -> &'static PeripheryConfig {
           .cicada_device_cidr_whitelist
           .unwrap_or(config.device_cidr_whitelist),
       ),
-      core_public_key: env
-        .cicada_core_public_key
-        .unwrap_or(config.core_public_key),
       key_rotation_interval: env
         .cicada_key_rotation_interval
         .unwrap_or(config.key_rotation_interval),

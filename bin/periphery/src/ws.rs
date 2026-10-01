@@ -68,8 +68,9 @@ pub fn set_mounts(mounts: Vec<MountInfo>) {
 }
 
 /// Owns the websocket for the process lifetime: connect
-/// (onboarding on 401), serve until the connection dies, back
-/// off, reconnect. Spawned once at startup; exits only on
+/// (regaining access when Core refuses the device: onboarding, or
+/// a recovery), serve until the connection dies, back off,
+/// reconnect. Spawned once at startup; exits only on
 /// [shutdown_link].
 pub async fn supervisor() {
   cicada_client::device::link::supervisor(

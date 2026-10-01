@@ -82,10 +82,12 @@ impl Api {
     );
     span.in_scope(|| match self.transport {
       Transport::Ws => crate::device().link().read(request),
-      // client() is a cheap slot read after the first call; it
-      // only fails while Core is unreachable before the public
-      // key could be fetched, which reads as unreachable too.
-      Transport::Http => crate::device().client()?.read(request),
+      // Through the device: while Core refuses it, its mounts do
+      // not each go on asking (every refused request counts against
+      // the address they share).
+      Transport::Http => {
+        crate::device().request(|client| client.read(request))
+      }
     })
   }
 
@@ -101,7 +103,9 @@ impl Api {
     );
     span.in_scope(|| match self.transport {
       Transport::Ws => crate::device().link().write(request),
-      Transport::Http => crate::device().client()?.write(request),
+      Transport::Http => {
+        crate::device().request(|client| client.write(request))
+      }
     })
   }
 
