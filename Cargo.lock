@@ -580,32 +580,6 @@ dependencies = [
 
 [[package]]
 name = "cicada_client"
-version = "0.20.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b1bb783ac7a8e77edae781bc50b7e8242a9c2be35f4d734c0fa9605f58eaa3d4"
-dependencies = [
- "async_timing_util",
- "chrono",
- "futures-util",
- "http",
- "mogh_auth_client 6.0.1",
- "mogh_error",
- "mogh_pki 2.0.2",
- "mogh_resolver",
- "rand 0.10.3",
- "reqwest 0.13.5",
- "rustls",
- "serde",
- "serde_json",
- "strum",
- "tokio",
- "tokio-tungstenite 0.30.0",
- "tracing",
- "typeshare",
-]
-
-[[package]]
-name = "cicada_client"
 version = "0.21.0"
 dependencies = [
  "async_timing_util",
@@ -614,11 +588,11 @@ dependencies = [
  "envy",
  "futures-util",
  "http",
- "mogh_auth_client 7.0.0",
+ "mogh_auth_client",
  "mogh_auth_server",
  "mogh_error",
  "mogh_logger",
- "mogh_pki 3.0.0",
+ "mogh_pki",
  "mogh_rate_limit",
  "mogh_resolver",
  "mogh_server",
@@ -645,7 +619,7 @@ dependencies = [
  "axum",
  "bcrypt",
  "chrono",
- "cicada_client 0.21.0",
+ "cicada_client",
  "colored",
  "dashmap",
  "data-encoding",
@@ -654,13 +628,13 @@ dependencies = [
  "futures-util",
  "gix",
  "ipnet",
- "mogh_auth_client 7.0.0",
+ "mogh_auth_client",
  "mogh_auth_server",
  "mogh_config",
  "mogh_encryption",
  "mogh_error",
  "mogh_logger",
- "mogh_pki 3.0.0",
+ "mogh_pki",
  "mogh_rate_limit",
  "mogh_resolver",
  "mogh_secret_file",
@@ -687,25 +661,10 @@ dependencies = [
 
 [[package]]
 name = "cicada_loader"
-version = "0.20.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5c77d1c3dfe8924f0603df67953a6544d5f8b35fb3ad9f341792ccc04744a6c7"
-dependencies = [
- "anyhow",
- "cicada_client 0.20.0",
- "envy",
- "serde",
- "tokio",
- "tracing",
- "zeroize",
-]
-
-[[package]]
-name = "cicada_loader"
 version = "0.21.0"
 dependencies = [
  "anyhow",
- "cicada_client 0.21.0",
+ "cicada_client",
  "envy",
  "mogh_logger",
  "serde",
@@ -720,7 +679,7 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "chrono",
- "cicada_client 0.21.0",
+ "cicada_client",
  "colored",
  "dotenvy",
  "envy",
@@ -2080,7 +2039,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "305657ad44356151d73c145f567c25b24fdf2466bfb3e90727e1d5461a4e9748"
 dependencies = [
  "bstr",
- "hashbrown 0.16.1",
+ "hashbrown 0.17.1",
 ]
 
 [[package]]
@@ -3499,30 +3458,11 @@ dependencies = [
 
 [[package]]
 name = "mogh_auth_client"
-version = "6.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "91b664b41ddcaf8664c0adbc89add1bcfd4451d80afa894b2606185815a2560f"
-dependencies = [
- "anyhow",
- "mogh_error",
- "mogh_resolver",
- "reqwest 0.13.5",
- "serde",
- "serde_json",
- "sha2 0.11.0",
- "strum",
- "typeshare",
- "webauthn-rs",
- "zeroize",
-]
-
-[[package]]
-name = "mogh_auth_client"
 version = "7.0.0"
 dependencies = [
  "anyhow",
  "mogh_error",
- "mogh_pki 3.0.0",
+ "mogh_pki",
  "mogh_resolver",
  "rand 0.10.3",
  "reqwest 0.13.5",
@@ -3546,9 +3486,9 @@ dependencies = [
  "data-encoding",
  "http-body-util",
  "jsonwebtoken",
- "mogh_auth_client 7.0.0",
+ "mogh_auth_client",
  "mogh_error",
- "mogh_pki 3.0.0",
+ "mogh_pki",
  "mogh_rate_limit",
  "mogh_request_ip",
  "mogh_resolver",
@@ -3574,11 +3514,11 @@ dependencies = [
 
 [[package]]
 name = "mogh_config"
-version = "3.0.1"
+version = "3.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0694a7314011cad49234089f2f9de589b8fdba83859f8c74c25dd5bc94e4705d"
+checksum = "34e48c2ac591d2ee36656fb9ee13b7396c98c99f063bee620e2e3f7682b3683f"
 dependencies = [
- "cicada_loader 0.20.0",
+ "cicada_loader",
  "colored",
  "indexmap 2.14.2",
  "regex",
@@ -3634,26 +3574,6 @@ dependencies = [
  "tracing",
  "tracing-opentelemetry",
  "tracing-subscriber",
-]
-
-[[package]]
-name = "mogh_pki"
-version = "2.0.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8a233f40bb4ab34c9aa23053de57c8c22b40003fdcb93b859adb188a86824946"
-dependencies = [
- "anyhow",
- "arc-swap",
- "data-encoding",
- "der",
- "mogh_secret_file",
- "pem-rfc7468 1.0.0",
- "pkcs8",
- "snow",
- "spki",
- "subtle",
- "tracing",
- "zeroize",
 ]
 
 [[package]]
