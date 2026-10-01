@@ -944,7 +944,7 @@ async fn cicada_reentry(
   let mock = MockCore::start().await;
   mock.add_api_key("K_er_b_K", "S_er_b_S");
   let signing =
-    mogh_pki::EncodedKeyPair::generate(mogh_pki::PkiKind::OneWay)
+    mogh_pki::EncodedKeyPair::generate(mogh_pki::PkiKind::Signature)
       .unwrap();
   let secret_file = credential_file("secret", MOCK_API_SECRET);
   let signing_file =
@@ -1179,7 +1179,7 @@ async fn cicada_reentry(
   .await
   .unwrap();
   let other =
-    mogh_pki::EncodedKeyPair::generate(mogh_pki::PkiKind::OneWay)
+    mogh_pki::EncodedKeyPair::generate(mogh_pki::PkiKind::Signature)
       .unwrap();
   let task = {
     let args = write_args(admin.client.clone());

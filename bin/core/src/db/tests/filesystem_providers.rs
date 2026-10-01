@@ -674,7 +674,7 @@ pub(super) async fn filesystem_providers_suite() {
   // config that cannot work is refused before anything reaches the
   // remote (400, nothing created).
   let signing =
-    mogh_pki::EncodedKeyPair::generate(mogh_pki::PkiKind::OneWay)
+    mogh_pki::EncodedKeyPair::generate(mogh_pki::PkiKind::Signature)
       .unwrap();
   let cicada = |endpoint: &str| CreateFilesystemProvider {
     credential_id: None,

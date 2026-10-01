@@ -730,7 +730,7 @@ pub(super) async fn secret_providers_suite() {
   // mode or form (never echoed back), and an endpoint that is no
   // http(s) url of a host.
   let signing =
-    mogh_pki::EncodedKeyPair::generate(mogh_pki::PkiKind::OneWay)
+    mogh_pki::EncodedKeyPair::generate(mogh_pki::PkiKind::Signature)
       .unwrap();
   let cicada = |credential_id: Option<&str>, credential: &str| {
     CreateSecretProvider {

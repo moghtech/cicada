@@ -15,10 +15,7 @@ use axum::{
   http::{Method, Request, StatusCode},
   routing::post,
 };
-use mogh_pki::{
-  EncodedKeyPair, Pkcs8PrivateKey, PkiKind,
-  one_way::OneWayNoiseHandshake,
-};
+use mogh_pki::{EncodedKeyPair, PkiKind, SpkiPublicKey};
 use tower::ServiceExt as _;
 
 use super::*;
@@ -31,7 +28,7 @@ fn inline(value: &str) -> ProviderCredential {
 }
 
 fn signing_key() -> EncodedKeyPair {
-  EncodedKeyPair::generate(PkiKind::OneWay).unwrap()
+  EncodedKeyPair::generate(PkiKind::Signature).unwrap()
 }
 
 /// A stored api key mode provider on the mock.
@@ -82,11 +79,12 @@ fn origin(mock: &MockCore) -> String {
 //  SIGNING KEY MODE
 // ================
 
-/// A signed request is signed right before it is sent, over the
-/// path relative to the endpoint (a proxy strips the endpoint's
-/// path prefix, the remote verifies what it receives) and exactly
-/// the body sent; it carries the signature headers and no other
-/// credential.
+/// A signed request is signed right before it is sent, for the
+/// host of the endpoint, over the path relative to the endpoint (a
+/// proxy strips the endpoint's path prefix, the remote verifies what
+/// it receives) and exactly the body sent; it carries the signature
+/// headers and no other credential. Nothing is asked of the remote
+/// first: the signing key is all it takes.
 #[tokio::test]
 async fn signed_requests_verify_on_the_path_relative_to_the_endpoint()
 {
@@ -100,12 +98,9 @@ async fn signed_requests_verify_on_the_path_relative_to_the_endpoint()
   assert_eq!(secrets["A"].as_str(), "1");
 
   let seen = mock.seen();
-  assert_eq!(seen.len(), 2, "{seen:#?}");
-  // The remote key first (unauthenticated), then the read.
-  assert_eq!(seen[0].method, Method::GET);
-  assert_eq!(seen[0].path, "/public_key");
-  assert!(seen[0].headers.get("x-api-signature").is_none());
-  let read = &seen[1];
+  // The read alone: the remote's public key is not needed to sign.
+  assert_eq!(seen.len(), 1, "{seen:#?}");
+  let read = &seen[0];
   assert!(read.prefixed, "the endpoint's prefix is in the url");
   assert_eq!(read.path, "/read/GetEnvironmentSecrets");
   assert_eq!(
@@ -126,35 +121,50 @@ async fn signed_requests_verify_on_the_path_relative_to_the_endpoint()
       "local_only": false,
     })
   );
-  // The prefixed path is not what was signed.
-  let timestamp = read
-    .header(cicada_client::API_TIMESTAMP_HEADER)
-    .unwrap()
-    .parse::<i64>()
-    .unwrap();
-  let prologue = cicada_client::pki_auth_prologue(
-    &Method::POST,
-    &format!("{MOCK_PREFIX}/read/GetEnvironmentSecrets"),
-    timestamp,
-    &read.body,
+  // The request names the signing key, and is signed for the
+  // mock's host (the endpoint's, without its path prefix): the
+  // prefixed path is not what was signed, nor is another host.
+  assert_eq!(
+    read.header(cicada_client::API_PUBLIC_KEY_HEADER),
+    Some(key.public.as_str())
   );
-  let private =
-    Pkcs8PrivateKey::maybe_raw_bytes(mock.key().private.as_str())
-      .unwrap();
-  assert!(
-    OneWayNoiseHandshake::new_responder(
-      &private,
-      prologue.as_bytes()
-    )
-    .unwrap()
-    .validate_signature(
-      read.header(cicada_client::API_SIGNATURE_HEADER).unwrap()
-    )
-    .is_err()
+  assert_eq!(
+    read.header(cicada_client::API_HOST_HEADER),
+    Some(mock.addr.to_string().as_str())
   );
+  let verifies = |host: &str, path: &str| {
+    mogh_pki::signature::verify(
+      &SpkiPublicKey::from(key.public.as_str().to_string()),
+      cicada_client::SignedRequest {
+        host,
+        method: "POST",
+        path_and_query: path,
+        timestamp: read
+          .header(cicada_client::API_TIMESTAMP_HEADER)
+          .unwrap()
+          .parse()
+          .unwrap(),
+        nonce: read.header(cicada_client::API_NONCE_HEADER).unwrap(),
+        body: &read.body,
+      }
+      .message()
+      .as_bytes(),
+      read.header(cicada_client::API_SIGNATURE_HEADER).unwrap(),
+    )
+    .is_ok()
+  };
+  let host = mock.addr.to_string();
+  assert!(verifies(&host, "/read/GetEnvironmentSecrets"));
+  assert!(!verifies(
+    &host,
+    &format!("{MOCK_PREFIX}/read/GetEnvironmentSecrets")
+  ));
+  assert!(!verifies(
+    "cicada.example.com",
+    "/read/GetEnvironmentSecrets"
+  ));
 
-  // The probe signs its GET /user too (an empty body), and serves
-  // the stored provider's remote key cache.
+  // The probe signs its GET /user too (an empty body).
   remote.probe().await.unwrap();
   let user = mock.seen_at("/user");
   assert_eq!(user.len(), 1);
@@ -165,22 +175,33 @@ async fn signed_requests_verify_on_the_path_relative_to_the_endpoint()
     mock.seen_at("/read/GetCoreInfo")[0].signer.as_deref(),
     Some(key.public.as_str())
   );
-  assert!(REMOTE_KEYS.contains_key(&remote.endpoint));
+  // The remote's public key is asked for by the probe alone, to
+  // tell the remote from this Core: nothing is signed for it, and
+  // the request for it carries no credential.
+  let public_key = mock.seen_at("/public_key");
+  assert_eq!(public_key.len(), 1);
+  assert_eq!(public_key[0].method, Method::GET);
+  assert!(public_key[0].signer.is_none());
 }
 
-/// A timestamp refusal (a 401 without the limiter's counted
-/// marker) is retried once, signed anew: the remote's replay cache
-/// refuses a signature twice. Nothing is backed off.
+/// A request the remote refuses for the time it was signed at is
+/// sent once more, signed anew: it may only have been slow to get
+/// there, and the remote's replay cache refuses a signature twice.
+/// Nothing is backed off.
 #[tokio::test]
 async fn retries_are_signed_anew() {
   let mock = MockCore::start().await;
   let key = signing_key();
   let remote =
     signing_remote("sp_unit_resign", &mock.endpoint(), &key);
+  let stale = format!(
+    "{}: X-API-TIMESTAMP is 4000ms from it, 1000ms are tolerated",
+    cicada_client::SIGNED_AT_ANOTHER_TIME
+  );
   mock.script_error(
     "/read/GetEnvironmentsFingerprint",
     StatusCode::UNAUTHORIZED,
-    "Signed request timestamp is outside the tolerance",
+    &stale,
   );
   let fingerprint = remote
     .environments_fingerprint(&[String::from("app")])
@@ -201,18 +222,17 @@ async fn retries_are_signed_anew() {
       .to_string()
   };
   assert_ne!(signature(&reads[0]), signature(&reads[1]));
-  // The remote key was refetched once, between the two.
-  assert_eq!(mock.seen_at("/public_key").len(), 2);
+  // Nothing else was asked of the remote in between.
+  assert_eq!(mock.seen().len(), 2);
   assert!(!auth_backoff_set("sp_unit_resign"));
 
-  // A second refusal (the clocks agree) is reported naming both
-  // causes, the key and the clocks, and backed off: the remote
-  // tells neither apart without its auth limiter.
+  // Refused for the time again: it is the clocks, by as much as the
+  // remote says. Not the key, and nothing a wait would change.
   for _ in 0..2 {
     mock.script_error(
       "/read/GetEnvironmentsFingerprint",
       StatusCode::UNAUTHORIZED,
-      "Signed request timestamp is outside the tolerance",
+      &stale,
     );
   }
   let error = failure(
@@ -221,42 +241,98 @@ async fn retries_are_signed_anew() {
       .await,
   );
   assert!(error.contains("clocks"), "{error}");
-  assert!(error.contains("signing key"), "{error}");
-  assert!(auth_backoff_set("sp_unit_resign"));
+  assert!(error.contains("4000ms"), "{error}");
+  assert!(!error.contains("refused the signing key"), "{error}");
+  assert!(!auth_backoff_set("sp_unit_resign"));
   assert_eq!(
     mock.seen_at("/read/GetEnvironmentsFingerprint").len(),
     4
   );
+
+  // Any other refusal is about the key, counted by the remote's
+  // limiter or not: not sent again, and backed off.
+  mock.script_error(
+    "/read/GetEnvironmentsFingerprint",
+    StatusCode::UNAUTHORIZED,
+    "Invalid client credentials",
+  );
+  let error = failure(
+    remote
+      .environments_fingerprint(&[String::from("app")])
+      .await,
+  );
+  assert!(error.contains("refused the signing key"), "{error}");
+  assert!(!error.contains("clocks"), "{error}");
+  assert!(auth_backoff_set("sp_unit_resign"));
+  assert_eq!(
+    mock.seen_at("/read/GetEnvironmentsFingerprint").len(),
+    5
+  );
 }
 
-/// A remote restarted with another key refuses a signature made
-/// for the old one: the key is refetched once and the request
-/// retried for the new one, without a backoff.
+/// A remote's own key pair only identifies it: one restarted with
+/// another key takes the signed requests as before, nothing is
+/// refetched or retried.
 #[tokio::test]
-async fn a_restarted_remote_key_is_refetched_once() {
+async fn a_remote_with_another_key_changes_nothing() {
   let mock = MockCore::start().await;
   let key = signing_key();
   let remote =
     signing_remote("sp_unit_rekey", &mock.endpoint(), &key);
   remote.environment_secrets("app").await.unwrap();
-  mock.set_key(signing_key());
+  mock.set_key(EncodedKeyPair::generate(PkiKind::Mutual).unwrap());
   remote.environment_secrets("app").await.unwrap();
 
-  let reads = mock.seen_at("/read/GetEnvironmentSecrets");
-  assert_eq!(reads.len(), 3);
-  assert!(reads[1].signer.is_none(), "signed for the old key");
-  assert_eq!(reads[2].signer.as_deref(), Some(key.public.as_str()));
-  assert_eq!(mock.seen_at("/public_key").len(), 2);
+  let seen = mock.seen();
+  assert_eq!(seen.len(), 2, "{seen:#?}");
+  for read in &seen {
+    assert_eq!(read.path, "/read/GetEnvironmentSecrets");
+    assert_eq!(read.signer.as_deref(), Some(key.public.as_str()));
+  }
   assert!(!auth_backoff_set("sp_unit_rekey"));
-  assert_eq!(
-    REMOTE_KEYS.get(&remote.endpoint).unwrap().value().0,
-    SpkiPublicKey::maybe_pem_to_raw_bytes(mock.key().public.as_str())
-      .unwrap()
-  );
 }
 
-/// A counted refusal of a signed request, the remote key
-/// unchanged: the credential is backed off, and later calls fail
+/// A remote which doesn't know itself by the endpoint's host (the
+/// address is missing from its `host` / `extra_hosts`) refuses every
+/// signed request for it, whatever the key: the error says what to
+/// change on the remote, rather than blaming the signing key, and
+/// names neither the host nor the endpoint (it reaches non-admins).
+/// Not retried, and backed off like a refused credential: nothing
+/// gets through until the remote's hosts change.
+#[tokio::test]
+async fn a_remote_which_does_not_know_the_host_says_so() {
+  let mock = MockCore::start().await;
+  let key = signing_key();
+  let provider = "sp_unit_unknown_host";
+  let remote = signing_remote(provider, &mock.endpoint(), &key);
+  let host = mock.addr.to_string();
+
+  mock.script_error(
+    "/read/GetEnvironmentSecrets",
+    StatusCode::UNAUTHORIZED,
+    &format!(
+      "{}: '{host}' is none of the hosts it takes signed requests \
+      for",
+      cicada_client::SIGNED_FOR_ANOTHER_HOST
+    ),
+  );
+  let error = failure(remote.environment_secrets("app").await);
+  assert!(error.contains("extra_hosts"), "{error}");
+  assert!(!error.contains(&host), "{error}");
+  assert!(!error.contains("refused the signing key"), "{error}");
+  assert_eq!(mock.seen().len(), 1, "not retried");
+  assert!(auth_backoff_set(provider));
+
+  // While it waits the remote is not asked again, and the error
+  // still says what to change.
+  let error = failure(remote.environment_secrets("app").await);
+  assert!(error.contains("extra_hosts"), "{error}");
+  assert!(!error.contains(&host), "{error}");
+  assert_eq!(mock.seen().len(), 1);
+}
+
+/// A counted refusal of a signed request: the credential is
+/// backed off, and later calls fail
 /// locally (each would cost the remote's per-ip auth budget) until
 /// a Test clears it, or a provider write forgets it.
 #[tokio::test]
@@ -526,8 +602,7 @@ async fn forgotten_tokens_are_minted_anew() {
 
 /// A candidate (a credential or provider not stored yet) never
 /// populates the shared caches: its token is its own (minted for
-/// the shortest ttl, and revoked after the probe), its remote key
-/// too.
+/// the shortest ttl, and revoked after the probe).
 #[tokio::test]
 async fn candidates_never_populate_the_caches() {
   let mock = MockCore::start().await;
@@ -562,8 +637,9 @@ async fn candidates_never_populate_the_caches() {
   assert!(info[0].header("x-api-token").is_some());
   assert_eq!(mock.seen_at("/user").len(), 2);
 
-  // Signing key mode: the remote key is fetched fresh, and kept
-  // with the candidate only.
+  // Signing key mode: the probe is the two signed reads, after the
+  // question who the remote is. Nothing of the remote is fetched (or
+  // kept) to sign them.
   let signing = MockCore::start().await;
   let key = signing_key();
   RemoteCicada::candidate(
@@ -575,22 +651,33 @@ async fn candidates_never_populate_the_caches() {
   .probe()
   .await
   .unwrap();
-  assert!(!REMOTE_KEYS.contains_key(&signing.endpoint()));
   assert_eq!(
     signing.seen_at("/read/GetCoreInfo")[0].signer.as_deref(),
     Some(key.public.as_str())
   );
-  // A stored provider's probe does keep it.
+  // A stored provider's probe is the same.
   signing_remote("sp_unit_probe_stored", &signing.endpoint(), &key)
     .probe()
     .await
     .unwrap();
-  assert!(REMOTE_KEYS.contains_key(&signing.endpoint()));
+  let seen = signing.seen();
+  assert_eq!(seen.len(), 6, "{seen:#?}");
+  assert!(seen.iter().all(|seen| match seen.path.as_str() {
+    "/read/GetCoreInfo" | "/user" => {
+      seen.signer.as_deref() == Some(key.public.as_str())
+    }
+    // Asked without a credential.
+    "/public_key" => seen.signer.is_none(),
+    _ => false,
+  }));
+  assert_eq!(signing.seen_at("/public_key").len(), 2);
 }
 
 /// The probe refuses an endpoint that is this Core itself (its
-/// public key is this Core's): in signing key mode before anything
-/// is signed, in api key mode on GetCoreInfo's answer.
+/// public key is this Core's), in both modes, before it presents
+/// the credential: the one of a remote user is none this Core
+/// knows, and its refusal would count against this Core's own
+/// address.
 #[tokio::test]
 async fn the_probe_refuses_this_core_itself() {
   let mock = MockCore::start().await;
@@ -607,7 +694,14 @@ async fn the_probe_refuses_this_core_itself() {
     .await,
   );
   assert!(error.contains("this Cicada Core itself"), "{error}");
-  assert_eq!(mock.seen().len(), 1, "only the public key was read");
+  let seen = mock.seen();
+  assert_eq!(
+    seen.len(),
+    1,
+    "only its public key was read: {seen:#?}"
+  );
+  assert_eq!(seen[0].path, "/public_key");
+  assert!(seen[0].signer.is_none());
 
   let error = failure(
     RemoteCicada::candidate(
@@ -621,8 +715,8 @@ async fn the_probe_refuses_this_core_itself() {
   );
   assert!(error.contains("this Cicada Core itself"), "{error}");
   assert!(mock.seen_at("/user").is_empty());
-  // The candidate's token is revoked on a failed probe too.
-  assert_eq!(mock.seen_at("/write/RevokeApiToken").len(), 1);
+  // No token was minted for it.
+  assert!(mock.seen_at("/write/CreateApiToken").is_empty());
   assert!(mock.tokens().is_empty());
 }
 
@@ -697,15 +791,8 @@ async fn redirects_are_refused_and_never_followed() {
   );
   assert!(error.contains("redirect"), "{error}");
 
-  // Signing key mode: the public key, and a signed call.
+  // Signing key mode: a signed call.
   let key = signing_key();
-  mock.script_redirect("/public_key", &to("/public_key"));
-  let error = failure(
-    signing_remote("sp_unit_redirect_key", &mock.endpoint(), &key)
-      .environment_secrets("app")
-      .await,
-  );
-  assert!(error.contains("/public_key"), "{error}");
   mock.script_redirect(
     "/read/GetEnvironmentSecrets",
     &to("/read/GetEnvironmentSecrets"),

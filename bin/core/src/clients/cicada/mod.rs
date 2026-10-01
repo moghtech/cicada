@@ -11,7 +11,7 @@
 //! Auth follows the provider's `credential_id` (see [credential]):
 //! api key mode exchanges the key for short-lived api tokens (the
 //! secret only ever travels to `/write/CreateApiToken`), signing
-//! key mode signs every request for the remote's public key.
+//! key mode signs every request, for the host of the endpoint.
 //!
 //! Hardening: no redirects (reqwest would carry the credential
 //! headers along), capped response reads, and errors that echo
@@ -35,7 +35,6 @@ use dashmap::DashMap;
 use mogh_encryption::Zeroizing;
 use mogh_error::AddStatusCodeError as _;
 use mogh_error::anyhow::{self, Context as _, anyhow};
-use mogh_pki::SpkiPublicKey;
 use mogh_resolver::HasResponse;
 use secrecy::{ExposeSecret as _, SecretString};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -144,11 +143,11 @@ pub async fn hops_layer(
 // ================
 
 /// Response caps: metadata (listings, records), the resolved
-/// secrets of an environment, error bodies, and the public key.
+/// secrets of an environment, error bodies, and a minted api token.
 const METADATA_CAP: usize = 32 << 20;
 const SECRETS_CAP: usize = 64 << 20;
 const ERROR_BODY_CAP: usize = 64 << 10;
-const PUBLIC_KEY_CAP: usize = 4 << 10;
+const TOKEN_CAP: usize = 16 << 10;
 
 /// Files whose listed size exceeds this are skipped by the sync
 /// (like git's oversize blobs), keeping their previous content.
@@ -182,10 +181,6 @@ const CANDIDATE_AUTH_BACKOFF: Duration = Duration::from_secs(15);
 /// message names the wait ("Try again in Ns"), else this, capped.
 const DEFAULT_RATE_LIMIT_BACKOFF: Duration = Duration::from_secs(30);
 const MAX_RATE_LIMIT_BACKOFF: Duration = Duration::from_secs(300);
-
-/// A remote public key is refetched after this (Core keys change
-/// only on restart), or when a signature is refused.
-const REMOTE_KEY_TTL: Duration = Duration::from_secs(3600);
 
 /// The marker the remote's auth limiter appends to a counted auth
 /// failure (mogh_rate_limit: " | You have N attempts remaining").
@@ -243,11 +238,6 @@ fn signed_permits(origin: &str) -> Arc<tokio::sync::Semaphore> {
     })
     .clone()
 }
-
-/// Remote public keys by endpoint (signing key mode), for stored
-/// providers.
-static REMOTE_KEYS: LazyLock<DashMap<String, ([u8; 32], Instant)>> =
-  LazyLock::new(Default::default);
 
 /// Drop the provider's cached tokens and backoffs. Call on
 /// provider-level writes (endpoint / credential may have changed),
@@ -362,17 +352,19 @@ pub struct RemoteCicada {
   endpoint: String,
   /// Scheme + host + port: the rate limit backoff key.
   origin: String,
+  /// The host of the endpoint, which signed requests are made for
+  /// (signing key mode): the remote accepts them for its `host` and
+  /// its `extra_hosts`.
+  host: String,
   credential_id: Option<String>,
   credential: ProviderCredential,
-  /// The provider id tokens / keys / backoffs are cached under.
+  /// The provider id tokens / backoffs are cached under.
   /// None for candidates (a probe of a credential not stored yet),
   /// which never populate the shared caches.
   provider: Option<String>,
   auth: tokio::sync::OnceCell<Arc<CicadaAuth>>,
-  /// A candidate's token / remote key: one mint / fetch per
-  /// instance.
+  /// A candidate's token: one mint per instance.
   own_token: tokio::sync::Mutex<Option<SecretString>>,
-  own_remote_key: tokio::sync::Mutex<Option<[u8; 32]>>,
 }
 
 impl RemoteCicada {
@@ -420,6 +412,8 @@ impl RemoteCicada {
     Ok(RemoteCicada {
       endpoint: url.as_str().trim_end_matches('/').to_string(),
       origin: url.origin().ascii_serialization(),
+      host: cicada_client::url_host(url.as_str())
+        .context("Invalid remote Cicada endpoint")?,
       credential_id: credential_id
         .map(str::trim)
         .filter(|id| !id.is_empty())
@@ -428,7 +422,6 @@ impl RemoteCicada {
       provider,
       auth: Default::default(),
       own_token: Default::default(),
-      own_remote_key: Default::default(),
     })
   }
 
@@ -493,8 +486,7 @@ impl RemoteCicada {
   }
 
   /// One authenticated request, retried once where a retry can
-  /// succeed (an expired token, a refused signature after the
-  /// remote's key changed, a timestamp refusal). Returns the
+  /// succeed (an expired token, a timestamp refusal). Returns the
   /// success body, read up to `cap`.
   async fn request(
     &self,
@@ -546,17 +538,14 @@ impl RemoteCicada {
           response
         }
       }
-      CicadaAuth::SigningKey {
-        private_key,
-        public_key,
-      } => {
-        let remote = self.remote_key(None).await?;
+      CicadaAuth::SigningKey { keys } => {
+        let public_key = keys.public.as_str();
         let response = self
           .send(
             &method,
             path,
             body,
-            Auth::Signed(private_key, &remote),
+            Auth::Signed(keys),
             hops,
             timeout,
           )
@@ -565,46 +554,31 @@ impl RemoteCicada {
           response
         } else {
           let message = remote_message(response).await;
-          let counted = message.contains(COUNTED_FAILURE_MARKER);
-          let fresh = self.remote_key(Some(remote)).await?;
-          if fresh == remote && counted {
-            set_auth_backoff(&key, &message);
-            return Err(signing_refused(public_key, &message));
+          if let Some(refusal) =
+            signed_request_refusal(&key, public_key, &message)
+          {
+            return Err(refusal);
           }
-          // The remote restarted with a new key, or refused the
-          // timestamp (not counted): once more, signed anew.
+          // The remote refused the timestamp, which the request may
+          // only have been slow to arrive with (it was signed before
+          // the connection was open): once more, signed anew. The
+          // remote counts such a refusal against nobody.
           let response = self
             .send(
               &method,
               path,
               body,
-              Auth::Signed(private_key, &fresh),
+              Auth::Signed(keys),
               hops,
               timeout,
             )
             .await?;
           if response.status() == StatusCode::UNAUTHORIZED {
-            let date = response
-              .headers()
-              .get(reqwest::header::DATE)
-              .and_then(|date| date.to_str().ok())
-              .map(str::to_string);
             let message = remote_message(response).await;
-            let skew = clock_skew_secs(date.as_deref());
-            if message.contains(COUNTED_FAILURE_MARKER) {
-              set_auth_backoff(&key, &message);
-              return Err(signing_refused(public_key, &message));
-            }
-            // The remote refuses a stale timestamp and an unknown key
-            // alike ("Invalid client credentials"), and counts
-            // neither without its auth limiter: the clocks decide.
-            if skew.is_some_and(|skew| skew >= 1) {
-              return Err(clock_refused(&message, skew));
-            }
-            set_auth_backoff(&key, &message);
-            return Err(signing_or_clock_refused(
-              public_key, &message,
-            ));
+            return Err(
+              signed_request_refusal(&key, public_key, &message)
+                .unwrap_or_else(|| clock_refused(&message)),
+            );
           }
           response
         }
@@ -702,31 +676,30 @@ impl RemoteCicada {
         request = request
           .header("x-api-token", sensitive(token.expose_secret())?);
       }
-      Auth::Signed(private_key, remote) => {
-        // Signed right before sending, over exactly the bytes sent.
-        // The permit bounds the signed requests in flight to the
-        // remote: each is an auth attempt its limiter counts should
-        // it fail (a key change fails every one in flight), and
-        // queueing after signing would eat into the timestamp
-        // tolerance.
+      Auth::Signed(keys) => {
+        // Signed right before sending, over exactly the bytes sent,
+        // for the host of the endpoint. The permit bounds the signed
+        // requests in flight to the remote: each is an auth attempt
+        // its limiter counts should it fail (a refused key fails
+        // every one in flight), and queueing after signing would
+        // eat into the timestamp tolerance.
         let permit = signed_permits(&self.origin)
           .acquire_owned()
           .await
           .context("Signed request permits closed")?;
-        let (timestamp, signature) = cicada_client::sign_request(
-          private_key,
-          remote,
+        request = request.header(
+          cicada_client::API_TYPE_HEADER,
+          ClientType::User.as_ref(),
+        );
+        for (header, value) in cicada_client::signed_request_headers(
+          keys,
+          &self.host,
           method,
           path,
           body.unwrap_or_default(),
-        )?;
-        request = request
-          .header(
-            cicada_client::API_TYPE_HEADER,
-            ClientType::User.as_ref(),
-          )
-          .header(cicada_client::API_SIGNATURE_HEADER, signature)
-          .header(cicada_client::API_TIMESTAMP_HEADER, timestamp);
+        )? {
+          request = request.header(header, value);
+        }
         if let Some(body) = body {
           request = request
             .header(reqwest::header::CONTENT_TYPE, "application/json")
@@ -892,7 +865,7 @@ impl RemoteCicada {
         _ => anyhow!("CreateApiToken | {status} | {message}"),
       });
     }
-    let bytes = read_capped(response, PUBLIC_KEY_CAP * 4).await?;
+    let bytes = read_capped(response, TOKEN_CAP).await?;
     let minted: Minted = serde_json::from_slice(&bytes).context(
       "Failed to parse the remote CreateApiToken response",
     )?;
@@ -902,67 +875,6 @@ impl RemoteCicada {
       expires_at: Instant::now()
         + Duration::from_secs(ttl_seconds as u64).mul_f64(0.9),
     })
-  }
-
-  // ================
-  //  SIGNING KEY MODE
-  // ================
-
-  /// The remote Core's public key, the one requests are signed for.
-  /// `used`: the key a refused request was signed for, forcing a
-  /// fresh fetch.
-  async fn remote_key(
-    &self,
-    used: Option<[u8; 32]>,
-  ) -> anyhow::Result<[u8; 32]> {
-    if self.provider.is_none() {
-      let mut own = self.own_remote_key.lock().await;
-      if used.is_none()
-        && let Some(key) = *own
-      {
-        return Ok(key);
-      }
-      let key = self.fetch_public_key().await?;
-      *own = Some(key);
-      return Ok(key);
-    }
-    if used.is_none()
-      && let Some(entry) = REMOTE_KEYS.get(&self.endpoint)
-      && entry.value().1.elapsed() < REMOTE_KEY_TTL
-    {
-      return Ok(entry.value().0);
-    }
-    let key = self.fetch_public_key().await?;
-    REMOTE_KEYS.insert(self.endpoint.clone(), (key, Instant::now()));
-    Ok(key)
-  }
-
-  /// `GET {endpoint}/public_key` (unauthenticated).
-  async fn fetch_public_key(&self) -> anyhow::Result<[u8; 32]> {
-    let response = http_client()?
-      .get(format!("{}/public_key", self.endpoint))
-      .timeout(Duration::from_secs(10))
-      .send()
-      .await
-      .map_err(transport_error)?;
-    let status = response.status();
-    let not_a_key = || {
-      anyhow!(
-        "The remote did not answer /public_key with an X25519 key \
-        ({status}): is the endpoint a Cicada Core? (a reverse proxy \
-        must strip any path prefix)"
-      )
-    };
-    if !status.is_success() {
-      return Err(not_a_key());
-    }
-    let bytes = read_capped(response, PUBLIC_KEY_CAP)
-      .await
-      .map_err(|_| not_a_key())?;
-    let text =
-      std::str::from_utf8(&bytes).map_err(|_| not_a_key())?;
-    SpkiPublicKey::maybe_pem_to_raw_bytes(text)
-      .map_err(|_| not_a_key())
   }
 
   // ================
@@ -996,34 +908,25 @@ impl RemoteCicada {
       #[serde(default)]
       super_admin: bool,
     }
-    let own = own_public_key()?;
-    let auth = self.auth().await?;
-    if matches!(&*auth, CicadaAuth::SigningKey { .. }) {
-      // Always fresh: the key the requests are signed for (a key
-      // that is this Core's own is the self check's early answer).
-      let remote = self.fetch_public_key().await?;
-      if remote == own {
-        return Err(anyhow!(
-          "The endpoint is this Cicada Core itself: a Cicada \
-          provider points at another Core"
-        ));
-      }
-      if self.provider.is_none() {
-        *self.own_remote_key.lock().await = Some(remote);
-      } else {
-        REMOTE_KEYS
-          .insert(self.endpoint.clone(), (remote, Instant::now()));
-      }
+    let this_core = || {
+      anyhow!(
+        "The endpoint is this Cicada Core itself: a Cicada provider \
+        points at another Core"
+      )
+    };
+    // Asked before the credential is presented: this Core would
+    // refuse the one of a remote user, and count that against its
+    // own address.
+    if self.serves_public_key(&own_public_key()).await {
+      return Err(this_core());
     }
     let info: CoreInfo =
       self.read(&GetCoreInfo {}, METADATA_CAP, TIMEOUT).await?;
-    if SpkiPublicKey::maybe_pem_to_raw_bytes(&info.public_key)
-      .is_ok_and(|key| key == own)
-    {
-      return Err(anyhow!(
-        "The endpoint is this Cicada Core itself: a Cicada provider \
-        points at another Core"
-      ));
+    // A Core's public key only identifies it: the one behind the
+    // endpoint has this Core's own when it is this Core. Also where
+    // `/public_key` is not passed on to it.
+    if info.public_key.trim() == own_public_key() {
+      return Err(this_core());
     }
     // Best effort: warn when the remote user is an admin (a
     // provider's remote user needs only read grants).
@@ -1047,6 +950,34 @@ impl RemoteCicada {
       );
     }
     Ok(())
+  }
+
+  /// Whether the Core behind the endpoint says its public key is
+  /// `public_key` (`GET /public_key`, which takes no credential).
+  /// Best effort: an endpoint which doesn't answer it is told what
+  /// is wrong with it by the requests which follow.
+  async fn serves_public_key(&self, public_key: &str) -> bool {
+    const PUBLIC_KEY_CAP: usize = 4 << 10;
+    let Ok(client) = http_client() else {
+      return false;
+    };
+    let Ok(response) = client
+      .get(format!("{}/public_key", self.endpoint))
+      .timeout(Duration::from_secs(10))
+      .send()
+      .await
+    else {
+      return false;
+    };
+    if !response.status().is_success() {
+      return false;
+    }
+    read_capped(response, PUBLIC_KEY_CAP)
+      .await
+      .is_ok_and(|served| {
+        std::str::from_utf8(&served)
+          .is_ok_and(|served| served.trim() == public_key)
+      })
   }
 
   /// Best effort: revoke a candidate's token (it served its probe).
@@ -1360,7 +1291,7 @@ impl RemoteCicada {
 
 enum Auth<'a> {
   Token(&'a SecretString),
-  Signed(&'a [u8; 32], &'a [u8; 32]),
+  Signed(&'a mogh_pki::EncodedKeyPair),
 }
 
 /// A remote node, as listed (or fetched, minus the data).
@@ -1426,12 +1357,14 @@ pub fn valid_remote_id(id: &str) -> bool {
     })
 }
 
-/// This Core's own public key, raw.
-fn own_public_key() -> anyhow::Result<[u8; 32]> {
-  SpkiPublicKey::maybe_pem_to_raw_bytes(
-    crate::config::core_keys().load().public.as_str(),
-  )
-  .context("Failed to read this Core's public key")
+/// This Core's own public key (base64 spki der, as `GetCoreInfo`
+/// answers it).
+fn own_public_key() -> String {
+  crate::config::core_keys()
+    .load()
+    .public
+    .as_str()
+    .to_string()
 }
 
 /// A sensitive header value (redacted by reqwest's Debug).
@@ -1516,6 +1449,15 @@ async fn read_capped(
   Ok(body)
 }
 
+/// The remote is not configured with the host of the endpoint,
+/// which the requests are signed for. Without the host, and without
+/// the remote's message, which names it: the endpoint is admin-only
+/// config, and this error reaches non-admins.
+const HOST_REFUSED: &str = "The remote Cicada Core does not take \
+  signed requests for the host of this provider's endpoint: add the \
+  endpoint's address to the remote's extra_hosts (or use the address \
+  in its host)";
+
 fn signing_refused(public_key: &str, message: &str) -> anyhow::Error {
   anyhow!(
     "The remote Cicada Core refused the signing key: register its \
@@ -1526,38 +1468,37 @@ fn signing_refused(public_key: &str, message: &str) -> anyhow::Error {
   )
 }
 
-/// How far the remote's clock (its `Date` header) is from ours,
-/// in whole seconds.
-fn clock_skew_secs(date: Option<&str>) -> Option<i64> {
-  let remote = chrono::DateTime::parse_from_rfc2822(date?).ok()?;
-  Some((chrono::Utc::now() - remote.to_utc()).num_seconds().abs())
+/// What a 401 to a signed request means, unless it is about the
+/// time it was signed at (None: worth one more attempt). The remote
+/// says what it refuses: the host the request is signed for, or the
+/// key otherwise. Either waits like a refused credential: nothing
+/// changes it but the remote's configuration, or another key.
+fn signed_request_refusal(
+  key: &AuthKey,
+  public_key: &str,
+  message: &str,
+) -> Option<anyhow::Error> {
+  // The remote doesn't know itself by the endpoint's host: no
+  // signing key gets through until its hosts change.
+  if message.contains(cicada_client::SIGNED_FOR_ANOTHER_HOST) {
+    set_auth_backoff(key, HOST_REFUSED);
+    return Some(anyhow!(HOST_REFUSED));
+  }
+  if message.contains(cicada_client::SIGNED_AT_ANOTHER_TIME) {
+    return None;
+  }
+  set_auth_backoff(key, message);
+  Some(signing_refused(public_key, message))
 }
 
-fn clock_refused(message: &str, skew: Option<i64>) -> anyhow::Error {
-  let skew = skew
-    .map(|skew| format!(" (the clocks differ by about {skew}s)"))
-    .unwrap_or_default();
+/// The remote refused the time the request was signed at, twice:
+/// the clocks differ. The remote's message says by how much.
+fn clock_refused(message: &str) -> anyhow::Error {
   anyhow!(
-    "The remote Cicada Core refused the signed request{skew}: signed \
+    "The remote Cicada Core refused the signed request: signed \
     requests need both Cores' clocks within the remote's \
     signed_request_timestamp_tolerance_ms (run NTP, raise the \
     remote's tolerance, or use api key auth) | {message}"
-  )
-}
-
-/// A refused signature a remote without its auth limiter does not
-/// tell apart: the key, or the clocks.
-fn signing_or_clock_refused(
-  public_key: &str,
-  message: &str,
-) -> anyhow::Error {
-  anyhow!(
-    "The remote Cicada Core refused the signed request: either the \
-    signing key (public key {public_key}) is not registered to an \
-    enabled remote user, is disabled or expired, or this Core's \
-    egress IP is outside its source IP whitelists; or the clocks \
-    differ by more than the remote's \
-    signed_request_timestamp_tolerance_ms | {message}"
   )
 }
 

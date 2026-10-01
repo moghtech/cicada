@@ -4,13 +4,14 @@
 //! reach a remote that is not this Core (the in-process remote of
 //! `cicada_remote_suite` is this Core, which the probe refuses).
 //!
-//! It speaks the wire contract the client relies on: an
-//! unauthenticated `GET /public_key`, api key exchange at
-//! `POST /write/CreateApiToken` (and `RevokeApiToken`), and
-//! `/read/{Variant}` / `GET /user` authenticated by an api token or
-//! a request signature, verified like Core does (the Noise
-//! signature over `pki_auth_prologue`, each signature accepted
-//! once). Failures answer mogh `Serror` bodies, counted auth
+//! It speaks the wire contract the client relies on: api key
+//! exchange at `POST /write/CreateApiToken` (and `RevokeApiToken`),
+//! and `/read/{Variant}` / `GET /user` authenticated by an api token
+//! or a request signature, verified like Core does (the Ed25519
+//! signature over the signed request message, made for the mock's
+//! host, each signature accepted once). Its key pair only
+//! identifies it (`GET /public_key`, `GetCoreInfo`), as Core's does:
+//! no client fetches it. Failures answer mogh `Serror` bodies, counted auth
 //! failures with the rate limiter's "attempts remaining" marker.
 //! A `/prefix` path prefix is stripped first, like a reverse proxy
 //! in front of the remote. Every request is recorded, and answers
@@ -33,10 +34,7 @@ use axum::{
   http::{HeaderMap, Method, StatusCode, header},
   response::{IntoResponse as _, Response},
 };
-use mogh_pki::{
-  EncodedKeyPair, Pkcs8PrivateKey, PkiKind,
-  one_way::OneWayNoiseHandshake,
-};
+use mogh_pki::{EncodedKeyPair, PkiKind, SpkiPublicKey};
 
 /// The api key (and its secret) the mock mints tokens for.
 pub(crate) const MOCK_API_KEY: &str = "K_mock_key_K";
@@ -59,7 +57,7 @@ pub(crate) struct Seen {
   pub headers: HeaderMap,
   pub body: Bytes,
   /// The public key a valid, unreplayed signature (for the mock's
-  /// key at the time, over the served path) authenticates.
+  /// host, over the served path) authenticates.
   pub signer: Option<String>,
 }
 
@@ -81,6 +79,9 @@ enum Scripted {
 }
 
 struct MockState {
+  /// The host signed requests are accepted for: the one the mock
+  /// listens on, as the client derives it from the endpoint.
+  host: String,
   key: Mutex<EncodedKeyPair>,
   seen: Mutex<Vec<Seen>>,
   script: Mutex<Vec<(String, Scripted)>>,
@@ -100,9 +101,14 @@ pub(crate) struct MockCore {
 
 impl MockCore {
   pub async fn start() -> MockCore {
+    let listener =
+      tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
     let state = Arc::new(MockState {
+      host: addr.to_string(),
+      // As Core's: an X25519 pair, which only identifies it.
       key: Mutex::new(
-        EncodedKeyPair::generate(PkiKind::OneWay).unwrap(),
+        EncodedKeyPair::generate(PkiKind::Mutual).unwrap(),
       ),
       seen: Default::default(),
       script: Default::default(),
@@ -115,9 +121,6 @@ impl MockCore {
       mints: Default::default(),
       mint_delay: Default::default(),
     });
-    let listener =
-      tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
     let app =
       Router::new().fallback(handle).with_state(state.clone());
     tokio::spawn(async move {
@@ -131,13 +134,9 @@ impl MockCore {
     format!("http://{}", self.addr)
   }
 
-  /// The mock's key pair (what `/public_key` serves).
-  pub fn key(&self) -> EncodedKeyPair {
-    self.state.key.lock().unwrap().clone()
-  }
-
-  /// Serve (and verify signatures with) this key pair from now on:
-  /// a remote restarted with another key.
+  /// Identify as this key pair from now on (what `/public_key` and
+  /// `GetCoreInfo` answer): a remote restarted with another key, or
+  /// one which is this Core.
   pub fn set_key(&self, key: EncodedKeyPair) {
     *self.state.key.lock().unwrap() = key;
   }
@@ -264,7 +263,7 @@ fn now_ms() -> i64 {
   chrono::Utc::now().timestamp_millis()
 }
 
-/// The signer of a request signed for the mock's key over the
+/// The signer of a request signed for the mock's host over the
 /// served path, once per signature (Core's replay cache).
 fn verify(
   state: &MockState,
@@ -283,19 +282,26 @@ fn verify(
   if (now_ms() - timestamp).abs() > 10_000 {
     return None;
   }
-  let prologue =
-    cicada_client::pki_auth_prologue(method, path, timestamp, body);
-  let private = Pkcs8PrivateKey::maybe_raw_bytes(
-    state.key.lock().unwrap().private.as_str(),
+  let signer = SpkiPublicKey::from_maybe_pem(
+    PkiKind::Signature,
+    header(cicada_client::API_PUBLIC_KEY_HEADER)?,
   )
   .ok()?;
-  let signer = OneWayNoiseHandshake::new_responder(
-    &private,
-    prologue.as_bytes(),
-  )
-  .ok()?
-  .validate_signature(signature)
-  .ok()?;
+  // As Core: the host the request names, when it is the mock's own.
+  if header(cicada_client::API_HOST_HEADER)? != state.host {
+    return None;
+  }
+  let message = cicada_client::SignedRequest {
+    host: &state.host,
+    method: method.as_str(),
+    path_and_query: path,
+    timestamp,
+    nonce: header(cicada_client::API_NONCE_HEADER)?,
+    body,
+  }
+  .message();
+  mogh_pki::signature::verify(&signer, message.as_bytes(), signature)
+    .ok()?;
   state
     .signatures
     .lock()

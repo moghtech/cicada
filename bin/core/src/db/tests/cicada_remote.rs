@@ -552,11 +552,27 @@ pub(super) async fn cicada_remote_suite() {
   let listener =
     tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
   let endpoint = format!("http://{}", listener.local_addr().unwrap());
+  // Requests signed for it are for this Core (`extra_hosts`).
+  crate::auth::test_hosts::add(endpoint.clone());
+  // Asked who it is without a credential (`/public_key`), it answers
+  // as another Core does: with a key of its own. A probe ends there
+  // for this Core's own key, before it presents its credential, and
+  // the cases below are about what follows: the credential, then
+  // what the remote says of itself to who authenticated.
+  let remote_public_key = test_x25519_public_key();
+  let remote = axum::Router::new()
+    .route(
+      "/public_key",
+      axum::routing::get(move || {
+        let public_key = remote_public_key.clone();
+        async move { public_key }
+      }),
+    )
+    .fallback_service(crate::api::app());
   let server = tokio::spawn(async move {
     axum::serve(
       listener,
-      crate::api::app()
-        .into_make_service_with_connect_info::<SocketAddr>(),
+      remote.into_make_service_with_connect_info::<SocketAddr>(),
     )
     .await
     .unwrap()
@@ -592,7 +608,7 @@ pub(super) async fn cicada_remote_suite() {
   .await
   .unwrap();
   let signing =
-    mogh_pki::EncodedKeyPair::generate(mogh_pki::PkiKind::OneWay)
+    mogh_pki::EncodedKeyPair::generate(mogh_pki::PkiKind::Signature)
       .unwrap();
   query::signing_key::create_signing_key(
     query::signing_key::CreateSigningKeyQuery {
@@ -687,10 +703,10 @@ pub(super) async fn cicada_remote_suite() {
   let message = format!("{:#}", error.error);
   assert!(message.contains("refused this credential"), "{message}");
 
-  // A signing key the remote does not know: refused (counted), the
-  // remote key refetched unchanged, then backed off.
+  // A signing key the remote does not know: refused (counted), then
+  // backed off.
   let unknown =
-    mogh_pki::EncodedKeyPair::generate(mogh_pki::PkiKind::OneWay)
+    mogh_pki::EncodedKeyPair::generate(mogh_pki::PkiKind::Signature)
       .unwrap();
   let unknown_sp = secret_provider(
     "crs-sp-unknown",
@@ -714,6 +730,11 @@ pub(super) async fn cicada_remote_suite() {
     .expect_err("an unknown signing key");
   let message = format!("{:#}", error.error);
   assert!(message.contains("refused the signing key"), "{message}");
+  let error = secrets(&admin_client, "crs-local-unknown", false)
+    .await
+    .expect_err("backed off");
+  let message = format!("{:#}", error.error);
+  assert!(message.contains("refused this credential"), "{message}");
 
   // A disabled remote user: the provider's Test fails (its cached
   // token stops working, the mint for a new one is refused).

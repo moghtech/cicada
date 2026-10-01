@@ -15,7 +15,9 @@ use axum::http::StatusCode;
 use mogh_encryption::Zeroizing;
 use mogh_error::AddStatusCodeError as _;
 use mogh_error::anyhow::{self, anyhow};
-use mogh_pki::{Pkcs8PrivateKey, PkiKind};
+use mogh_pki::{
+  EncodedKeyPair, Pkcs8PrivateKey, PkiKind, WrongKeyAlgorithm,
+};
 use secrecy::{ExposeSecret as _, SecretString};
 use sha2::{Digest as _, Sha256};
 
@@ -30,13 +32,13 @@ pub enum CicadaAuth {
   /// `/write/CreateApiToken`, which is the only place the secret
   /// travels to.
   ApiKey { key: String, secret: SecretString },
-  /// Signs every request for the remote Core's public key.
+  /// Signs every request, for the host of the remote Core.
   SigningKey {
-    private_key: Zeroizing<[u8; 32]>,
-    /// The signing key's public key (base64 spki der): not secret,
-    /// named in probe errors so an admin can check it is the one
+    /// The signing key's pair (Ed25519). Its public key (base64
+    /// spki der) is not secret: sent with every request, and named
+    /// in probe errors so an admin can check it is the one
     /// registered on the remote.
-    public_key: String,
+    keys: EncodedKeyPair,
   },
 }
 
@@ -74,17 +76,12 @@ impl CicadaAuth {
       }
       None => {
         let private_key = parse_signing_key(credential)?;
-        let public_key =
-          Pkcs8PrivateKey::from_raw_bytes(&*private_key)
-            .and_then(|key| {
-              key.compute_public_key_using_dh(PkiKind::OneWay)
-            })
-            .map_err(|_| anyhow!(SIGNING_KEY_FORMAT))?
-            .into_inner();
-        Ok(CicadaAuth::SigningKey {
-          private_key,
-          public_key,
-        })
+        let keys = EncodedKeyPair::from_private_key(
+          PkiKind::Signature,
+          private_key.as_str(),
+        )
+        .map_err(|_| anyhow!(SIGNING_KEY_FORMAT))?;
+        Ok(CicadaAuth::SigningKey { keys })
       }
     }
   }
@@ -102,9 +99,9 @@ impl CicadaAuth {
         hasher.update(b"\n");
         hasher.update(secret.expose_secret().as_bytes());
       }
-      CicadaAuth::SigningKey { public_key, .. } => {
+      CicadaAuth::SigningKey { keys } => {
         hasher.update(b"cicada-signing-key\n");
-        hasher.update(public_key.as_bytes());
+        hasher.update(keys.public.as_bytes());
       }
     }
     hasher.finalize().into()
@@ -127,9 +124,7 @@ pub fn canonical_credential(
     }
     None => {
       let private_key = parse_signing_key(credential)?;
-      let encoded = Pkcs8PrivateKey::from_raw_bytes(&*private_key)
-        .map_err(|_| anyhow!(SIGNING_KEY_FORMAT))?;
-      Ok(Zeroizing::new(encoded.as_str().to_string()))
+      Ok(Zeroizing::new(private_key.as_str().to_string()))
     }
   }
 }
@@ -179,14 +174,23 @@ const SIGNING_KEY_FORMAT: &str = "Without 'credential_id', the \
   user (base64 PKCS#8 der as the remote's Create Signing Key \
   returns it, or PEM)";
 
-/// The raw X25519 private key of a signing key: base64 pkcs8 der,
-/// PEM, or PEM whose line breaks were lost (a browser strips them
-/// from a pasted `<input>`). The raw key form (32 characters or
-/// fewer, used as the scalar itself) is refused: a mis-pasted short
-/// secret would otherwise silently become a guessable key.
+/// What a signing key from before signed requests were Ed25519
+/// signatures is told: it is an X25519 key, which no remote verifies
+/// a request with anymore.
+const SIGNING_KEY_X25519: &str = "The credential is an X25519 \
+  private key: signing keys are Ed25519 keys now, and the ones made \
+  before no longer sign requests. Create a new signing key on the \
+  remote and use its private key";
+
+/// The private key of a signing key (Ed25519), in its canonical form
+/// (base64 pkcs8 der): parsed from base64 pkcs8 der, PEM, or PEM
+/// whose line breaks were lost (a browser strips them from a pasted
+/// `<input>`). The raw key form (32 characters or fewer, used as the
+/// key itself) is refused: a mis-pasted short secret would otherwise
+/// silently become a guessable key.
 fn parse_signing_key(
   credential: &str,
-) -> anyhow::Result<Zeroizing<[u8; 32]>> {
+) -> anyhow::Result<Pkcs8PrivateKey> {
   let credential = credential.trim();
   if credential.starts_with("K_")
     || credential.starts_with("S_")
@@ -210,7 +214,7 @@ fn parse_signing_key(
       }
       if label.trim() != "PRIVATE KEY" {
         return Err(anyhow!(
-          "The credential is not a PKCS#8 X25519 private key"
+          "The credential is not a PKCS#8 Ed25519 private key"
         ));
       }
       let body = rest
@@ -236,16 +240,25 @@ fn parse_signing_key(
       "A raw key is not accepted: {SIGNING_KEY_FORMAT}"
     ));
   }
-  // The spki der prefix of an X25519 public key.
-  if body.starts_with("MCowBQYDK2VuAyEA") {
+  // The spki der prefix of an Ed25519 public key, or of an X25519
+  // one (a signing key from before they were Ed25519 keys).
+  if body.starts_with("MCowBQYDK2VwAyEA")
+    || body.starts_with("MCowBQYDK2VuAyEA")
+  {
     return Err(anyhow!(
       "The credential is a public key: paste the signing key's \
       private key"
     ));
   }
-  let raw = Pkcs8PrivateKey::raw_bytes(body.as_bytes())
-    .map_err(|_| anyhow!(SIGNING_KEY_FORMAT))?;
-  Ok(Zeroizing::new(raw))
+  // Never the parser's own error: it must not echo the credential.
+  Pkcs8PrivateKey::from_maybe_raw_bytes(PkiKind::Signature, &body)
+    .map_err(|e| {
+      if e.is::<WrongKeyAlgorithm>() {
+        anyhow!(SIGNING_KEY_X25519)
+      } else {
+        anyhow!(SIGNING_KEY_FORMAT)
+      }
+    })
 }
 
 /// A Cicada provider endpoint: an absolute `https://` (or
@@ -314,8 +327,6 @@ pub fn warn_http(
 
 #[cfg(test)]
 mod tests {
-  use mogh_pki::EncodedKeyPair;
-
   use super::*;
 
   fn secret(value: &str) -> SecretString {
@@ -388,17 +399,20 @@ mod tests {
 
   #[test]
   fn signing_key_mode_accepts_der_pem_and_one_line_pem() {
-    let pair = EncodedKeyPair::generate(PkiKind::OneWay).unwrap();
+    let pair = EncodedKeyPair::generate(PkiKind::Signature).unwrap();
     let der = pair.private.as_str().to_string();
     let pem = pair.private.as_pem();
     let one_line = pem.replace('\n', "");
     let canonical = canonical_credential(None, &der).unwrap();
+    // Stored as the remote's Create Signing Key returns it.
+    assert_eq!(*canonical, der);
     for form in [&der, &pem, &one_line] {
       let auth = CicadaAuth::parse(None, &secret(form)).unwrap();
-      let CicadaAuth::SigningKey { public_key, .. } = &auth else {
+      let CicadaAuth::SigningKey { keys } = &auth else {
         panic!("not signing key mode");
       };
-      assert_eq!(public_key, pair.public.as_str());
+      assert_eq!(keys.public, pair.public);
+      assert!(keys.private == pair.private);
       assert_eq!(
         *canonical_credential(None, form).unwrap(),
         *canonical
@@ -410,7 +424,7 @@ mod tests {
 
   #[test]
   fn signing_key_mode_refuses_bad_forms_without_echo() {
-    let pair = EncodedKeyPair::generate(PkiKind::OneWay).unwrap();
+    let pair = EncodedKeyPair::generate(PkiKind::Signature).unwrap();
     let raw = assert_refused_without_echo(None, "shortkey");
     assert!(raw.contains("raw key"), "{raw}");
     let public =
@@ -430,6 +444,22 @@ mod tests {
       None,
       "this is certainly not a base64 private key at all",
     );
+    // A signing key from before they were Ed25519 keys: an X25519
+    // key, which is told so (in every form), and so is its public
+    // key.
+    let x25519 = EncodedKeyPair::generate(PkiKind::Mutual).unwrap();
+    for form in [
+      x25519.private.as_str().to_string(),
+      x25519.private.as_pem(),
+      x25519.private.as_pem().replace('\n', ""),
+    ] {
+      let refused = assert_refused_without_echo(None, &form);
+      assert!(refused.contains("X25519"), "{refused}");
+      assert!(refused.contains("Ed25519"), "{refused}");
+    }
+    let public =
+      assert_refused_without_echo(None, x25519.public.as_str());
+    assert!(public.contains("public key"), "{public}");
   }
 
   #[test]
