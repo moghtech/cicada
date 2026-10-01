@@ -3,6 +3,8 @@ package client
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -22,20 +24,181 @@ func TestNewValidation(t *testing.T) {
 		{"no creds", Config{Address: "http://x"}, false},
 		{"key without secret", Config{Address: "http://x", ApiKey: "k"}, false},
 		{"key and jwt", Config{Address: "http://x", ApiKey: "k", ApiSecret: "s", Jwt: "j"}, false},
-		{"signing key", Config{Address: "http://x", SigningKey: vectorClientPrivate}, true},
-		{"signing key, pinned core key", Config{Address: "http://x", SigningKey: vectorClientPrivate, CorePublicKey: vectorServerPublic}, true},
-		{"core key without signing key", Config{Address: "http://x", ApiKey: "k", ApiSecret: "s", CorePublicKey: vectorServerPublic}, true},
-		{"signing key and jwt", Config{Address: "http://x", SigningKey: vectorClientPrivate, Jwt: "j"}, false},
-		{"signing key and api key", Config{Address: "http://x", SigningKey: vectorClientPrivate, ApiKey: "k", ApiSecret: "s"}, false},
+		{"signing key", Config{Address: "http://x", SigningKey: vectorPrivate}, true},
+		{"signing key pem", Config{Address: "http://x", SigningKey: opensslPrivatePem}, true},
+		{"signing key and jwt", Config{Address: "http://x", SigningKey: vectorPrivate, Jwt: "j"}, false},
+		{"signing key and api key", Config{Address: "http://x", SigningKey: vectorPrivate, ApiKey: "k", ApiSecret: "s"}, false},
 		{"invalid signing key", Config{Address: "http://x", SigningKey: "short"}, false},
-		{"invalid core key", Config{Address: "http://x", SigningKey: vectorClientPrivate, CorePublicKey: "nope"}, false},
+		{"x25519 signing key", Config{Address: "http://x", SigningKey: x25519Private}, false},
+		{"public key as the signing key", Config{Address: "http://x", SigningKey: vectorPublic}, false},
 		{"whitespace signing key", Config{Address: "http://x", SigningKey: "  "}, false},
+		// The address is an http(s) url naming a host, whatever the
+		// credential: requests are made to paths below it.
+		{"api key, address without a scheme", Config{Address: "x:9120", ApiKey: "k", ApiSecret: "s"}, false},
+		{"api key, address of another scheme", Config{Address: "ws://x:9120", ApiKey: "k", ApiSecret: "s"}, false},
+		{"jwt, address without a host", Config{Address: "https://", Jwt: "j"}, false},
+		{"signing key, address without a scheme", Config{Address: "x:9120", SigningKey: vectorPrivate}, false},
+		{"api key, address with a path prefix", Config{Address: "https://x/cicada/", ApiKey: "k", ApiSecret: "s"}, true},
+		{"signing key, address with a path prefix", Config{Address: "https://x/cicada/", SigningKey: vectorPrivate}, true},
+		{"api key, address with a query", Config{Address: "https://x?y=1", ApiKey: "k", ApiSecret: "s"}, false},
+		{"jwt, address with an empty query", Config{Address: "https://x/?", Jwt: "j"}, false},
+		{"signing key, address with a query", Config{Address: "https://x/?y=1", SigningKey: vectorPrivate}, false},
+		{"api key, address with a fragment", Config{Address: "https://x#f", ApiKey: "k", ApiSecret: "s"}, false},
+		{"jwt, address with an empty fragment", Config{Address: "https://x/#", Jwt: "j"}, false},
+		{"signing key, address with a fragment", Config{Address: "https://x/#f", SigningKey: vectorPrivate}, false},
+		// net/http sends userinfo as an Authorization header, which Core
+		// takes ahead of a signature. Another credential may sit behind
+		// a proxy asking for it.
+		{"signing key, address with userinfo", Config{Address: "https://user:pass@x", SigningKey: vectorPrivate}, false},
+		{"signing key, address with a user", Config{Address: "https://user@x", SigningKey: vectorPrivate}, false},
+		{"signing key, address with empty userinfo", Config{Address: "https://@x", SigningKey: vectorPrivate}, false},
+		{"api key, address with userinfo", Config{Address: "https://user:pass@x", ApiKey: "k", ApiSecret: "s"}, true},
+		// A JWT is sent as that header itself: the userinfo would be
+		// dropped without a word.
+		{"jwt, address with userinfo", Config{Address: "https://user:pass@x", Jwt: "j"}, false},
+		// Requests are signed for the host of the address, as Core knows
+		// it: a name outside of ASCII is none (the request goes to its
+		// punycode form), least of all one whose lowercase is ASCII.
+		{"signing key, address outside of ASCII", Config{Address: "https://exämple.com", SigningKey: vectorPrivate}, false},
+		{"signing key, address with U+0130", Config{Address: "https://cİcada.example", SigningKey: vectorPrivate}, false},
+		{"signing key, address with the Kelvin sign", Config{Address: "https://cicada.Kom", SigningKey: vectorPrivate}, false},
+		{"signing key, address with U+0130 percent encoded", Config{Address: "https://c%C4%B0cada.example", SigningKey: vectorPrivate}, false},
+		{"api key, address outside of ASCII", Config{Address: "https://exämple.com", ApiKey: "k", ApiSecret: "s"}, true},
 	}
 	for _, c := range cases {
 		_, err := New(c.cfg)
 		if (err == nil) != c.ok {
 			t.Errorf("%s: err = %v, want ok = %v", c.name, err, c.ok)
 		}
+	}
+}
+
+// TestAddressInErrors checks no error repeats the userinfo of the
+// address, the password least of all: neither a refusal of the
+// address, nor a failure to reach it.
+func TestAddressInErrors(t *testing.T) {
+	leaks := func(err error) bool {
+		return strings.Contains(err.Error(), "hunter2") || strings.Contains(err.Error(), "admin")
+	}
+	for _, cfg := range []Config{
+		{Address: "https://admin:hunter2@exa mple.com", ApiKey: "k", ApiSecret: "s"},
+		{Address: "admin:hunter2@example.com", ApiKey: "k", ApiSecret: "s"},
+		{Address: "https://admin:hunter2@", Jwt: "j"},
+		{Address: "https://admin:hunter2@example.com?x=1", Jwt: "j"},
+		{Address: "https://admin:hunter2@example.com#f", ApiKey: "k", ApiSecret: "s"},
+		{Address: "https://ad%min:hunter2@example.com", ApiKey: "k", ApiSecret: "s"},
+		{Address: "https://admin:hunter2@example.com", SigningKey: vectorPrivate},
+		{Address: "https://admin:hunter2@exämple.com", SigningKey: vectorPrivate},
+		{Address: "https://admin:hunter2@example.com", SigningKey: "hunter2-is-no-key"},
+	} {
+		if _, err := New(cfg); err == nil || leaks(err) {
+			t.Errorf("%s: error %v", cfg.Address, err)
+		}
+	}
+	// With a signing key or a JWT, the refusal says why.
+	for _, cfg := range []Config{
+		{Address: "https://admin:hunter2@example.com", SigningKey: vectorPrivate},
+		{Address: "https://admin:hunter2@example.com", Jwt: "j"},
+	} {
+		_, err := New(cfg)
+		if err == nil || leaks(err) || !strings.Contains(err.Error(), "userinfo") ||
+			!strings.Contains(err.Error(), "Authorization") {
+			t.Errorf("userinfo with a signing key or a jwt: %v", err)
+		}
+	}
+
+	// Nothing listens at the address anymore: the failure names it
+	// without its userinfo, which net/http's own error would show.
+	srv := httptest.NewServer(http.NotFoundHandler())
+	listen := srv.Listener.Addr().String()
+	srv.Close()
+	c, err := New(Config{Address: "http://admin:hunter2@" + listen + "/cicada/", ApiKey: "k", ApiSecret: "s"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = c.Read(context.Background(), "GetVersion", nil, nil)
+	if err == nil || leaks(err) || !strings.Contains(err.Error(), "failed to reach cicada api at http://"+listen+"/cicada: ") {
+		t.Errorf("an unreachable address: %v", err)
+	}
+}
+
+// TestSignedRequestRefusals pins the contract with Core's 401 for a
+// signed request it refuses for something else than its key: the
+// message starts as mogh_auth_client::signature::SIGNED_FOR_ANOTHER_HOST
+// or SIGNED_AT_ANOTHER_TIME does (then says more), wherever it sits in
+// the error.
+func TestSignedRequestRefusals(t *testing.T) {
+	const (
+		anotherHost = "Signed for a host this server is not configured as: 'cicada-core:443' is none of the hosts it takes signed requests for"
+		withHint    = anotherHost + " (it takes them for 'cicada-core': the default port of the scheme is left out of the host)"
+		anotherTime = "Signed at a time too far from the clock of this server: X-API-TIMESTAMP is 4000ms from it, 1000ms are tolerated"
+		unknown     = "Invalid client credentials"
+	)
+	unauthorized := func(message string, trace ...string) error {
+		return &Error{Status: http.StatusUnauthorized, Error_: message, Trace: trace}
+	}
+	for _, c := range []struct {
+		name               string
+		err                error
+		wantHost, wantTime bool
+	}{
+		{"another host", unauthorized(anotherHost), true, false},
+		{"another host, with a hint", unauthorized(withHint), true, false},
+		{"another host, in the trace", unauthorized(unknown, anotherHost), true, false},
+		{"another host, wrapped", fmt.Errorf("configure: %w", unauthorized(anotherHost)), true, false},
+		{"another time", unauthorized(anotherTime), false, true},
+		{"another time, in the trace", unauthorized(unknown, anotherTime), false, true},
+		{"another time, wrapped", fmt.Errorf("refused again: %w", unauthorized(anotherTime)), false, true},
+		{"an unknown key", unauthorized(unknown), false, false},
+		{"another status", &Error{Status: http.StatusForbidden, Error_: anotherHost, Trace: []string{anotherTime}}, false, false},
+		{"not an api error", errors.New(anotherHost + anotherTime), false, false},
+		{"no error", nil, false, false},
+	} {
+		if got := IsSignedForAnotherHost(c.err); got != c.wantHost {
+			t.Errorf("%s: for another host %v, want %v", c.name, got, c.wantHost)
+		}
+		if got := IsSignedAtAnotherTime(c.err); got != c.wantTime {
+			t.Errorf("%s: at another time %v, want %v", c.name, got, c.wantTime)
+		}
+	}
+}
+
+// TestRedirectsAreNotFollowed checks a redirect is reported, whatever
+// the credential: net/http would send the api key headers on to
+// wherever it points, also at another host.
+func TestRedirectsAreNotFollowed(t *testing.T) {
+	var elsewhere []string
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		elsewhere = append(elsewhere, r.Method+" "+r.URL.Path+" "+r.Header.Get("X-Api-Secret")+
+			r.Header.Get("Authorization")+r.Header.Get("X-Api-Signature"))
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer other.Close()
+	for _, status := range []int{
+		http.StatusMovedPermanently, http.StatusFound, http.StatusTemporaryRedirect, http.StatusPermanentRedirect,
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, other.URL+"/elsewhere", status)
+		}))
+		for name, cfg := range map[string]Config{
+			"api key":     {Address: srv.URL, ApiKey: "k", ApiSecret: "s"},
+			"jwt":         {Address: srv.URL, Jwt: "j"},
+			"signing key": {Address: srv.URL, SigningKey: vectorPrivate},
+		} {
+			c, err := New(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = c.Write(context.Background(), "UpdateNode", map[string]any{"id": "node_1"}, nil)
+			var apiErr *Error
+			if !errors.As(err, &apiErr) || apiErr.Status != status {
+				t.Errorf("%s, %d: %v", name, status, err)
+			}
+		}
+		srv.Close()
+	}
+	if len(elsewhere) != 0 {
+		t.Errorf("requests followed a redirect: %q", elsewhere)
 	}
 }
 

@@ -9,49 +9,52 @@ package client
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
+	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 )
 
 // Client calls the Cicada Core API.
 type Client struct {
-	address   string
+	address string
+	// shown is the address as errors name it: without its userinfo.
+	shown     string
 	apiKey    string
 	apiSecret string
 	jwt       string
-	// signingKey is the raw X25519 private key of a signing key, set
-	// when requests are signed.
-	signingKey *[32]byte
-	// corePublicKey is the raw X25519 key requests are signed for:
-	// pinned in the config, or fetched by LoadCorePublicKey.
-	corePublicKey *[32]byte
-	coreKeyMu     sync.RWMutex
-	http          *http.Client
+	// signingKey is the Ed25519 private key of a signing key, set when
+	// requests are signed.
+	signingKey ed25519.PrivateKey
+	// signingPublicKey is its public key, as every signed request
+	// carries it (base64 spki der).
+	signingPublicKey string
+	// signingHost is the host of the address, which every request is
+	// signed for (signingHost).
+	signingHost string
+	http        *http.Client
 }
 
 // Config configures a Client.
 type Config struct {
-	// Base address of Cicada Core, eg. https://cicada.example.com
+	// Base address of Cicada Core, eg. https://cicada.example.com: an
+	// http(s) url without a query or a fragment.
 	Address string
 	// API key pair (X-Api-Key / X-Api-Secret).
 	ApiKey    string
 	ApiSecret string
 	// Alternatively, a JWT (Authorization header).
 	Jwt string
-	// Or the private key of a signing key (pkcs8, PEM or base64 der):
-	// every request is signed with it, the key itself is never sent.
+	// Or the private key of a signing key (Ed25519 pkcs8, PEM or base64
+	// der): every request is signed with it for the host of Address,
+	// the key itself is never sent.
 	SigningKey string
-	// Core's public key (spki, PEM or base64 der) signed requests are
-	// made for. Optional: LoadCorePublicKey fetches it from Core.
-	CorePublicKey string
 	// Optional http client override.
 	HttpClient *http.Client
 }
@@ -69,6 +72,10 @@ func New(cfg Config) (*Client, error) {
 	address := strings.TrimRight(strings.TrimSpace(cfg.Address), "/")
 	if address == "" {
 		return nil, fmt.Errorf("address is required")
+	}
+	u, err := parseAddress(address)
+	if err != nil {
+		return nil, err
 	}
 	hasKey := cfg.ApiKey != "" || cfg.ApiSecret != ""
 	if hasKey && (cfg.ApiKey == "" || cfg.ApiSecret == "") {
@@ -92,8 +99,25 @@ func New(cfg Config) (*Client, error) {
 	if kinds > 1 {
 		return nil, fmt.Errorf("provide only one of api_key + api_secret, jwt or signing_key")
 	}
+	// net/http sends the userinfo of a url as an Authorization
+	// header. Core takes that for the credential ahead of a signature
+	// (every signed request would be refused), and a JWT is sent as
+	// that header itself (the userinfo would be dropped without a
+	// word). Next to an api key it is left: a proxy in front of Core
+	// may ask for it, and keep it from Core.
+	if u.User != nil && (hasSigning || hasJwt) {
+		with := "a signing_key: it is sent as an Authorization header, which Core takes for the credential " +
+			"in place of the signature"
+		if hasJwt {
+			with = "a jwt: the jwt is sent as the Authorization header the userinfo would be sent as"
+		}
+		return nil, errors.New("address must not carry userinfo (`user:password@`) with " + with)
+	}
+	shown := *u
+	shown.User = nil
 	c := &Client{
 		address:   address,
+		shown:     shown.String(),
 		apiKey:    cfg.ApiKey,
 		apiSecret: cfg.ApiSecret,
 		jwt:       cfg.Jwt,
@@ -101,31 +125,56 @@ func New(cfg Config) (*Client, error) {
 	if hasSigning {
 		key, err := parsePrivateKey(cfg.SigningKey)
 		if err != nil {
-			return nil, fmt.Errorf("signing_key is not an X25519 private key: %w", err)
+			return nil, fmt.Errorf("signing_key is not an Ed25519 private key: %w", err)
 		}
-		c.signingKey = &key
-		if strings.TrimSpace(cfg.CorePublicKey) != "" {
-			core, err := parsePublicKey(cfg.CorePublicKey)
-			if err != nil {
-				return nil, fmt.Errorf("core_public_key is not an X25519 public key: %w", err)
-			}
-			c.corePublicKey = &core
+		public, err := spkiPublicKey(key)
+		if err != nil {
+			return nil, fmt.Errorf("signing_key has no public key: %w", err)
 		}
+		// Derived once: every request is signed for it, and Core only
+		// accepts a request signed for a host of its own.
+		host, err := signingHost(u)
+		if err != nil {
+			return nil, fmt.Errorf("signing_key needs an address naming the host requests are signed for: %w", err)
+		}
+		c.signingKey, c.signingPublicKey, c.signingHost = key, public, host
 	}
 	hc := cfg.HttpClient
 	if hc == nil {
 		transport := http.DefaultTransport.(*http.Transport).Clone()
 		transport.IdleConnTimeout = idleConnTimeout
 		hc = &http.Client{Timeout: 60 * time.Second, Transport: transport}
-		if hasSigning {
-			// A followed redirect would send the same signature again,
-			// for another path (a 307 / 308) or as a GET (a 301 / 302):
-			// Core refuses both, the redirect is reported instead.
-			hc.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-		}
+		// A redirect is reported, never followed: whatever it points at
+		// would be sent the credential (net/http keeps the api key
+		// headers also for another host), and a signature is made for
+		// one path, which Core refuses for another (a 307 / 308) or as
+		// a GET (a 301 / 302).
+		hc.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	}
 	c.http = hc
 	return c, nil
+}
+
+// parseAddress reads the address of Core: an http(s) url naming a
+// host, without a query or a fragment (every request is made to a path
+// below it, which either would swallow). No error repeats the address:
+// it may carry userinfo.
+func parseAddress(address string) (*url.URL, error) {
+	u, err := url.Parse(address)
+	if err != nil {
+		return nil, errors.New("address is not a valid url, expected eg. https://cicada.example.com")
+	}
+	// Without a scheme there is no telling the host from a path.
+	if u.Scheme != "https" && u.Scheme != "http" {
+		return nil, errors.New("address must be an http:// or https:// url, eg. https://cicada.example.com")
+	}
+	if u.Hostname() == "" {
+		return nil, errors.New("address names no host, expected eg. https://cicada.example.com")
+	}
+	if strings.ContainsAny(address, "?#") {
+		return nil, errors.New("address must not carry a query or a fragment: requests are made to paths below it")
+	}
+	return u, nil
 }
 
 // Signs reports whether requests are signed with a signing key.
@@ -133,48 +182,20 @@ func (c *Client) Signs() bool {
 	return c.signingKey != nil
 }
 
-// HasCorePublicKey reports whether the key signed requests are made for
-// is known (pinned in the config, or loaded).
-func (c *Client) HasCorePublicKey() bool {
-	c.coreKeyMu.RLock()
-	defer c.coreKeyMu.RUnlock()
-	return c.corePublicKey != nil
+// SigningHost is the host signed requests are made for: the lowercase
+// `host[:port]` of the address, without the port when it is the
+// default of the scheme. Core accepts a request signed for a host of
+// its own (its `host`, or one of its `extra_hosts`) and no other.
+// Empty unless requests are signed.
+func (c *Client) SigningHost() string {
+	return c.signingHost
 }
 
-// LoadCorePublicKey fetches the key signed requests are made for from
-// Core's unauthenticated `GET /public_key`. An attacker in the middle
-// who substitutes it gains nothing: a signature made for another key
-// only verifies with that key's private half, never at Core. A wrong
-// address serving another Core fails the first signed request instead.
-func (c *Client) LoadCorePublicKey(ctx context.Context) error {
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.address+"/public_key", nil)
-	if err != nil {
-		return err
-	}
-	res, err := c.http.Do(req)
-	if err != nil {
-		return fmt.Errorf("failed to reach cicada at %s: %w", c.address, err)
-	}
-	defer res.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(res.Body, 64*1024))
-	if err != nil {
-		return fmt.Errorf("failed to read Core's public key: %w", err)
-	}
-	if res.StatusCode != http.StatusOK {
-		return fmt.Errorf("failed to get Core's public key from %s/public_key (status %d): %s",
-			c.address, res.StatusCode, strings.TrimSpace(string(body)))
-	}
-	key, err := parsePublicKey(string(body))
-	if err != nil {
-		return fmt.Errorf("%s/public_key did not return an X25519 public key (is the address Cicada Core?): %w",
-			c.address, err)
-	}
-	c.coreKeyMu.Lock()
-	c.corePublicKey = &key
-	c.coreKeyMu.Unlock()
-	return nil
+// SigningPublicKey is the public key of the signing key (base64 spki
+// der), which Core finds the signing key by. Not secret. Empty unless
+// requests are signed.
+func (c *Client) SigningPublicKey() string {
+	return c.signingPublicKey
 }
 
 // Error is an error response from the Cicada API.
@@ -200,6 +221,39 @@ func IsNotFound(err error) bool {
 		return e.Status == http.StatusNotFound
 	}
 	return false
+}
+
+// How Core's 401 starts when it refuses a signed request for something
+// else than its key, which no other key would get past
+// (mogh_auth_client::signature::SIGNED_FOR_ANOTHER_HOST and
+// SIGNED_AT_ANOTHER_TIME). Core finds both out before it reads the
+// body, and counts neither against its rate limiter.
+const (
+	// The host the request is signed for (X-Api-Host) is none Core is
+	// configured with: its hosts have to change, or the address.
+	signedForAnotherHost = "Signed for a host this server is not configured as"
+	// The timestamp is further from Core's clock than it tolerates:
+	// the clocks differ, or the request took too long to arrive.
+	signedAtAnotherTime = "Signed at a time too far from the clock of this server"
+)
+
+// IsSignedForAnotherHost reports whether err is Core's 401 for a
+// request signed for a host it is not configured with.
+func IsSignedForAnotherHost(err error) bool {
+	return isRefusal(err, signedForAnotherHost)
+}
+
+// IsSignedAtAnotherTime reports whether err is Core's 401 for a
+// request signed at a time too far from its clock.
+func IsSignedAtAnotherTime(err error) bool {
+	return isRefusal(err, signedAtAnotherTime)
+}
+
+// isRefusal reports whether err is a 401 from the API which says text.
+func isRefusal(err error, text string) bool {
+	var apiErr *Error
+	return errors.As(err, &apiErr) && apiErr.Status == http.StatusUnauthorized &&
+		strings.Contains(apiErr.Error(), text)
 }
 
 // Read calls `/read/{reqType}`.
@@ -228,46 +282,24 @@ func (c *Client) call(ctx context.Context, path string, params any, out any) err
 	if err != nil {
 		return fmt.Errorf("failed to serialize request params: %w", err)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.address+path, bytes.NewReader(body))
+	resBody, err := c.send(ctx, path, body)
+	// A request is signed before its connection exists, so the time to
+	// set that up (DNS, TCP, TLS, a proxy) counts against Core's
+	// tolerance of the timestamp (a second by default). When that is
+	// what Core refuses (it says so, before anything else, and has not
+	// read the body), the request goes out once more, signed anew, over
+	// the connection which is open by then.
+	if c.signingKey != nil && IsSignedAtAnotherTime(err) {
+		if resBody, err = c.send(ctx, path, body); IsSignedAtAnotherTime(err) {
+			// Refused again: it is not the time a connection took to
+			// set up.
+			err = fmt.Errorf("signed anew and refused again for its time: the clock of this machine and the "+
+				"clock of Cicada Core differ by more than Core tolerates (its "+
+				"signed_request_timestamp_tolerance_ms), unless requests take that long to reach it: %w", err)
+		}
+	}
 	if err != nil {
 		return err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	switch {
-	case c.signingKey != nil:
-		// Signed last, right before sending: Core refuses a timestamp
-		// further than its tolerance (a second by default) from its
-		// clock. Never alongside the other credentials' headers, which
-		// Core would take instead. Every call signs anew (a fresh
-		// timestamp and ephemeral key): Core refuses a signature it
-		// has already seen.
-		if err := c.sign(req, path, body); err != nil {
-			return err
-		}
-	case c.jwt != "":
-		req.Header.Set("Authorization", c.jwt)
-	default:
-		req.Header.Set("X-Api-Key", c.apiKey)
-		req.Header.Set("X-Api-Secret", c.apiSecret)
-	}
-	res, err := c.http.Do(req)
-	if err != nil {
-		return fmt.Errorf("failed to reach cicada api at %s: %w", c.address, err)
-	}
-	defer res.Body.Close()
-	resBody, err := io.ReadAll(res.Body)
-	if err != nil {
-		return fmt.Errorf("failed to read response body: %w", err)
-	}
-	if res.StatusCode < 200 || res.StatusCode > 299 {
-		apiErr := &Error{Status: res.StatusCode}
-		if json.Unmarshal(resBody, apiErr) != nil || apiErr.Error_ == "" {
-			apiErr.Error_ = strings.TrimSpace(string(resBody))
-			if apiErr.Error_ == "" {
-				apiErr.Error_ = http.StatusText(res.StatusCode)
-			}
-		}
-		return apiErr
 	}
 	if out == nil {
 		return nil
@@ -278,23 +310,73 @@ func (c *Client) call(ctx context.Context, path string, params any, out any) err
 	return nil
 }
 
-// sign sets the signature headers of a request to `path` (relative to
-// the address, as Core receives it: a proxy serving Core under a path
-// prefix has to strip it) with `body`, exactly the bytes sent.
-func (c *Client) sign(req *http.Request, path string, body []byte) error {
-	c.coreKeyMu.RLock()
-	core := c.corePublicKey
-	c.coreKeyMu.RUnlock()
-	if core == nil {
-		return errors.New("the public key of Cicada Core is not known: set core_public_key or let the provider fetch it")
-	}
-	timestamp := time.Now().UnixMilli()
-	signature, err := signRequest(rand.Reader, *c.signingKey, *core, req.Method, path, timestamp, body)
+// send makes one request to `path` with `body`, and returns the body
+// of a 2xx answer or the *Error of any other.
+func (c *Client) send(ctx context.Context, path string, body []byte) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.address+path, bytes.NewReader(body))
 	if err != nil {
-		return fmt.Errorf("failed to sign the request: %w", err)
+		// Not net/http's own error: it quotes the url, and with it the
+		// userinfo of the address.
+		return nil, fmt.Errorf("failed to build the request to %s%s", c.shown, path)
 	}
+	req.Header.Set("Content-Type", "application/json")
+	switch {
+	case c.signingKey != nil:
+		// Signed last, right before sending: Core refuses a timestamp
+		// further than its tolerance (a second by default) from its
+		// clock. Never alongside the other credentials' headers, which
+		// Core would take instead. Every request is signed anew (a
+		// fresh timestamp and nonce): Core refuses a signature it has
+		// already seen.
+		c.sign(req, path, body)
+	case c.jwt != "":
+		req.Header.Set("Authorization", c.jwt)
+	default:
+		req.Header.Set("X-Api-Key", c.apiKey)
+		req.Header.Set("X-Api-Secret", c.apiSecret)
+	}
+	res, err := c.http.Do(req)
+	if err != nil {
+		// net/http's error quotes the url, with the user name of the
+		// address: only its cause is passed on.
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			err = urlErr.Err
+		}
+		return nil, fmt.Errorf("failed to reach cicada api at %s: %w", c.shown, err)
+	}
+	defer res.Body.Close()
+	resBody, err := io.ReadAll(res.Body)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read response body: %w", err)
+	}
+	if res.StatusCode < 200 || res.StatusCode > 299 {
+		apiErr := &Error{Status: res.StatusCode}
+		if json.Unmarshal(resBody, apiErr) != nil || apiErr.Error_ == "" {
+			apiErr.Error_ = strings.TrimSpace(string(resBody))
+			if apiErr.Error_ == "" {
+				apiErr.Error_ = http.StatusText(res.StatusCode)
+			}
+		}
+		return nil, apiErr
+	}
+	return resBody, nil
+}
+
+// sign sets the headers of a signed request to `path` (relative to the
+// address, as Core receives it: a proxy serving Core under a path
+// prefix has to strip it) with `body`, exactly the bytes sent: the
+// signature, and what it was made with and for, each given once. The
+// host it is signed for is the address's (SigningHost), which Core
+// reads from X-Api-Host and never from where the request arrives.
+func (c *Client) sign(req *http.Request, path string, body []byte) {
+	timestamp := time.Now().UnixMilli()
+	nonce := newNonce()
+	signature := signRequest(c.signingKey, c.signingHost, req.Method, path, timestamp, nonce, body)
 	req.Header.Set(apiTypeHeader, "User")
-	req.Header.Set(apiSignatureHeader, signature)
+	req.Header.Set(apiPublicKeyHeader, c.signingPublicKey)
+	req.Header.Set(apiHostHeader, c.signingHost)
 	req.Header.Set(apiTimestampHeader, strconv.FormatInt(timestamp, 10))
-	return nil
+	req.Header.Set(apiNonceHeader, nonce)
+	req.Header.Set(apiSignatureHeader, signature)
 }

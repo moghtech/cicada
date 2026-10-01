@@ -78,8 +78,10 @@ func (r *secretProviderResource) Schema(_ context.Context, _ resource.SchemaRequ
 			"environment each, with everything it resolves: inherited, own and mapped secrets) as a user " +
 			"of the remote. With `credential_id` set, that is the remote api key (`K_..._K`) and the " +
 			"credential its secret (`S_..._S`), exchanged for short-lived api tokens; without, the " +
-			"credential is the private key of a signing key of the remote user, and every request is " +
-			"signed (both are created on the remote user's profile page). Give it a dedicated non-admin " +
+			"credential is the private key of a signing key of the remote user (an Ed25519 key), and every " +
+			"request is signed (both are created on the remote user's profile page). Requests are signed for " +
+			"the host of `endpoint`, which the remote has to know itself by (its `host`, or one of its " +
+			"`extra_hosts`). Give it a dedicated non-admin " +
 			"user on the remote, granted read on exactly the sourced environments.\n\n" +
 			"The provider credential is supplied exactly one of two ways: `credential` stores it on the " +
 			"Cicada database, envelope encrypted under an encryption key; `token_path` reads it from a " +
@@ -191,7 +193,7 @@ func (r *secretProviderResource) Schema(_ context.Context, _ resource.SchemaRequ
 					"path to a file on the Cicada Core host containing the application credential secret. " +
 					"`Cicada` kind: path to a file holding the api secret (with `credential_id`) or the " +
 					"signing key's private key (a key generated on the Core host, eg. `openssl genpkey " +
-					"-algorithm X25519`, with its public key registered on the remote user's profile). " +
+					"-algorithm ed25519`, with its public key registered on the remote user's profile). " +
 					"The file is read on use, so it can be rotated externally. Exactly one of `credential` " +
 					"/ `token_path` must be set. Setting or changing it needs a **super-admin** key (Core " +
 					"reads the file and sends it to `endpoint`), and so does changing `endpoint` (or a " +

@@ -4,7 +4,8 @@ terraform {
   }
 }
 
-# Configured through CICADA_ADDRESS plus CICADA_SIGNING_KEY (a signing key's private key; Core's public key is fetched),
+# Configured through CICADA_ADDRESS plus CICADA_SIGNING_KEY (a signing key's private key, an Ed25519 key:
+# requests are signed for the host of the address, which Core has to have as its `host` or in its `extra_hosts`),
 # or with CICADA_API_KEY / CICADA_API_SECRET.
 provider "cicada" {}
 
@@ -306,11 +307,12 @@ resource "cicada_environment_env_file" "prod" {
 # api key mode, the api secret then travel unencrypted). This
 # provider signs its requests with a signing key generated on the Core
 # host, so the private key never leaves it:
-#   openssl genpkey -algorithm X25519 -out /etc/cicada/upstream.key
+#   openssl genpkey -algorithm ed25519 -out /etc/cicada/upstream.key
 #   openssl pkey -in /etc/cicada/upstream.key -pubout
 # registering the public key on the remote user's profile (Signing
-# Keys). An api key works too: `credential_id` = the key, the
-# credential = its secret.
+# Keys). The requests are signed for the host of `endpoint`, which the
+# remote has to have as its `host` or in its `extra_hosts`. An api key
+# works too: `credential_id` = the key, the credential = its secret.
 # resource "cicada_filesystem_provider" "upstream" {
 #   name       = "tf-upstream"
 #   kind       = "Cicada"
@@ -349,16 +351,16 @@ resource "cicada_onboarding_key" "app" {
 }
 
 # The device's own key pair: generate it on the device, eg.
-#   openssl genpkey -algorithm X25519 -out device.key
+#   openssl genpkey -algorithm ed25519 -out device.key
 #   openssl pkey -in device.key -pubout   # the base64 line is the key
 # Never an onboarding key's public key: every holder of that private
 # key (each onboarding Periphery) would authenticate as the device.
 variable "manual_device_public_key" {
-  description = "Base64 SPKI public key of the manual device's own X25519 key pair."
+  description = "Base64 SPKI public key of the manual device's own Ed25519 key pair."
   type        = string
   # A throwaway key whose private half was discarded: nothing can
   # authenticate with it.
-  default = "MCowBQYDK2VuAyEAIvf5L9W3tANCVXtTNI81C629QW/CHisQ0WMagh9e6yc="
+  default = "MCowBQYDK2VwAyEAguc/Q4Sb3wR0JOhnLUH/b2HzO4FcCJ4Q5Ewv2meJyN4="
 }
 
 resource "cicada_device" "manual" {

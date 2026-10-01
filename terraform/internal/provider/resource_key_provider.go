@@ -94,7 +94,9 @@ func (r *keyProviderResource) Schema(_ context.Context, _ resource.SchemaRequest
 			"secret provider: with `credential_id` set, the remote api key (`K_..._K`) and the credential " +
 			"its secret (`S_..._S`); without, the credential is the private key of a signing key of the " +
 			"remote user (both created on the remote user's profile page, and checked against the mode at " +
-			"plan time). `kms_id`, `auth_endpoint` and the certificate fields never apply.\n\n" +
+			"plan time). A signing key is an Ed25519 key, and its requests are signed for the host of " +
+			"`endpoint`, which the remote has to know itself by (its `host`, or one of its `extra_hosts`). " +
+			"`kms_id`, `auth_endpoint` and the certificate fields never apply.\n\n" +
 			"The credential is supplied exactly one of two ways: `credential` (plus `certificate` / " +
 			"`certificate_key` for `OvhKms` mTLS), stored on the Cicada database envelope encrypted under " +
 			"an `encryption_key` bootstrap key of any kind (an `External` one chains this provider behind " +

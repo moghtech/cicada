@@ -87,8 +87,8 @@ func (r *onboardingKeyResource) Metadata(_ context.Context, req resource.Metadat
 
 func (r *onboardingKeyResource) Schema(_ context.Context, _ resource.SchemaRequest, res *resource.SchemaResponse) {
 	res.Schema = schema.Schema{
-		MarkdownDescription: "A Cicada onboarding key. Periphery instances present the private key to " +
-			"register themselves as devices, and receive the configured groups.\n\n" +
+		MarkdownDescription: "A Cicada onboarding key. Periphery instances sign their onboarding request with " +
+			"the private key to register themselves as devices, and receive the configured groups.\n\n" +
 			"The private key is only available at creation time (it is stored in state, marked sensitive). " +
 			"Pass it to Periphery as `CICADA_ONBOARDING_KEY`.",
 		Attributes: map[string]schema.Attribute{
@@ -102,18 +102,21 @@ func (r *onboardingKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 				Required:            true,
 			},
 			"private_key": schema.StringAttribute{
-				MarkdownDescription: "The onboarding private key: a raw key of up to 32 characters, or PKCS#8 " +
-					"(PEM or base64 DER). If omitted, Cicada generates a 32-character `O_..._O` key. Cicada " +
-					"stores only the public key.",
+				MarkdownDescription: "The onboarding private key, an Ed25519 key. If omitted, Cicada generates one " +
+					"and returns it in its raw form: an `O_..._O` string of 32 characters, which is used as the " +
+					"Ed25519 seed itself (it is not PKCS#8, and is passed on as it is). A key of your own is given " +
+					"in that raw form too (up to 32 characters, used as the seed), or as PKCS#8 (PEM or base64 " +
+					"DER) of an Ed25519 key. Cicada stores only the public key.",
 				Optional:      true,
 				Computed:      true,
 				Sensitive:     true,
 				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace(), stringplanmodifier.UseStateForUnknown()},
 			},
 			"public_key": schema.StringAttribute{
-				MarkdownDescription: "The public key, used to authenticate onboarding requests.",
-				Computed:            true,
-				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+				MarkdownDescription: "The public key (Ed25519, as the base64 of its SPKI der), which onboarding " +
+					"requests are verified with.",
+				Computed:      true,
+				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"enabled": schema.BoolAttribute{
 				MarkdownDescription: "Whether the key can onboard devices. Defaults to `true`.",

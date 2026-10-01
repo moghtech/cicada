@@ -1,8 +1,16 @@
 package provider
 
 import (
+	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"encoding/base64"
 	"fmt"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -17,15 +25,23 @@ import (
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 )
 
-// A signing key pair (X25519, `openssl genpkey -algorithm X25519`) as
+// A signing key pair (Ed25519, `openssl genpkey -algorithm ed25519`) as
 // a `Cicada` provider credential takes it: the private key as base64
 // PKCS#8 der or PEM, next to its public key's forms, which Core
 // refuses as a credential.
 const (
-	testSigningKey    = "MC4CAQAwBQYDK2VuBCIEIHiKozYUfIJZLjktdb8oFGLWWSuMqDr64Tou7wM4FZ58"
+	testSigningKey    = "MC4CAQAwBQYDK2VwBCIEIMP0CHOHjtxyYsaISW3b/zqGbuuXiEgBmOlp/DDYvEwe"
 	testSigningKeyPem = "-----BEGIN PRIVATE KEY-----\n" + testSigningKey + "\n-----END PRIVATE KEY-----\n"
-	testPublicKey     = "MCowBQYDK2VuAyEA7iGTq9YKZ/6+/SUBMX59qy16Zz16P2hJH9QuMzcpRz8="
+	testPublicKey     = "MCowBQYDK2VwAyEAAN3B9sZ5v7ussOgISaovUbjsJvIqUBpy+0PmEnC7Cd0="
 	testPublicKeyPem  = "-----BEGIN PUBLIC KEY-----\n" + testPublicKey + "\n-----END PUBLIC KEY-----\n"
+)
+
+// An X25519 key pair (`openssl genpkey -algorithm X25519`): keys, of
+// another algorithm than a signing key or a device key has.
+const (
+	testX25519SigningKey    = "MC4CAQAwBQYDK2VuBCIEIHiKozYUfIJZLjktdb8oFGLWWSuMqDr64Tou7wM4FZ58"
+	testX25519SigningKeyPem = "-----BEGIN PRIVATE KEY-----\n" + testX25519SigningKey + "\n-----END PRIVATE KEY-----\n"
+	testX25519PublicKey     = "MCowBQYDK2VuAyEA7iGTq9YKZ/6+/SUBMX59qy16Zz16P2hJH9QuMzcpRz8="
 )
 
 // validateCase is one ValidateConfig run: the configured attributes
@@ -177,8 +193,16 @@ func TestSecretProviderValidateConfig(t *testing.T) {
 		{"cicada api secret without a key id", signing(tfString("S_remote_secret_S")), false},
 		{"cicada public key pem", signing(tfString(testPublicKeyPem)), false},
 		{"cicada public key spki", signing(tfString(testPublicKey)), false},
+		{"cicada x25519 signing key", signing(tfString(testX25519SigningKey)), false},
+		{"cicada x25519 signing key pem", signing(tfString(testX25519SigningKeyPem)), false},
+		{"cicada x25519 signing key one line pem", signing(tfString(strings.ReplaceAll(testX25519SigningKeyPem, "\n", ""))), false},
+		{"cicada x25519 public key spki", signing(tfString(testX25519PublicKey)), false},
 		{"cicada raw key", signing(tfString("0123456789abcdef0123456789abcdef")), false},
 		{"cicada ec key", signing(tfString("-----BEGIN EC PRIVATE KEY-----\nMHcCAQEEIIrYSSNQFaA2Hwf1duRSxKtLYX5CB04fSeQ6tF1aY/PuoAoGCCqGSM49\n-----END EC PRIVATE KEY-----")), false},
+		// Longer than a raw key, and no key: what `signing_key` refuses.
+		{"cicada password as the signing key", signing(tfString("x9-Tr0ub4dor-3-Zx81-Qwfp-Gjluy-Arst-Dhneio")), false},
+		{"cicada truncated signing key", signing(tfString(testSigningKey[:60])), false},
+		{"cicada signing key with a tail", signing(tfString(testSigningKey + "AAAA")), false},
 		{"cicada file endpoint", merge(cicada, map[string]tftypes.Value{"endpoint": tfString("file:///srv/cicada")}), false},
 		{"cicada local endpoint", merge(cicada, map[string]tftypes.Value{"endpoint": tfString("/srv/cicada")}), false},
 		{"cicada endpoint with a query", merge(cicada, map[string]tftypes.Value{"endpoint": tfString("https://cicada.example.com/?x=1")}), false},
@@ -278,6 +302,7 @@ func TestFilesystemProviderValidateConfig(t *testing.T) {
 		{"cicada api key file", merge(cicada, map[string]tftypes.Value{"credential_id": tfString("K_remote_key_K")}), true},
 		{"cicada api key", apiKey, true},
 		{"cicada signing key", merge(cicada, map[string]tftypes.Value{"token_path": omit, "credential": tfString(testSigningKeyPem)}), true},
+		{"cicada x25519 signing key", merge(cicada, map[string]tftypes.Value{"token_path": omit, "credential": tfString(testX25519SigningKeyPem)}), false},
 		{"cicada unknown credential", merge(cicada, map[string]tftypes.Value{"token_path": omit, "credential": tfUnknownString()}), true},
 		{"cicada unknown token_path", merge(cicada, map[string]tftypes.Value{"token_path": tfUnknownString()}), true},
 		{"cicada without a credential", merge(cicada, map[string]tftypes.Value{"token_path": omit}), false},
@@ -295,22 +320,90 @@ func TestFilesystemProviderValidateConfig(t *testing.T) {
 	})
 }
 
+// pemArmor is a BEGIN / END line of a PEM, which a refusal may well
+// name: what it must not repeat is the key between them.
+var pemArmor = regexp.MustCompile(`-----[A-Z ]+-----`)
+
+// repeats reports whether text has any run of 6 characters of the key
+// in value (fewer would be met by chance, in a key made for the test):
+// value without its PEM armor, and without the start every Ed25519
+// public key shares, which refusals name.
+func repeats(text, value string) bool {
+	key := strings.TrimPrefix(strings.TrimSpace(pemArmor.ReplaceAllString(value, "")), ed25519SpkiPrefix)
+	for i := 0; i+6 <= len(key); i++ {
+		if strings.Contains(text, key[i:i+6]) {
+			return true
+		}
+	}
+	return false
+}
+
+// pkcs8Der is key as base64 PKCS#8 der, the form a signing key's
+// private key has.
+func pkcs8Der(t *testing.T, key any) string {
+	t.Helper()
+	der, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return base64.StdEncoding.EncodeToString(der)
+}
+
+// notSigningKeys are credentials which are no signing key, each with
+// what its refusal says: keys of other algorithms, secrets of other
+// kinds, and Ed25519 keys nothing may be signed with.
+func notSigningKeys(t *testing.T) map[string][2]string {
+	t.Helper()
+	const notEd25519 = "is not a PKCS#8 Ed25519 private key"
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ecKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// PKCS#8 of an Ed448 key (1.3.101.113), and of the all zero Ed25519
+	// seed (a key anyone can sign with).
+	ed448 := append([]byte{0x30, 0x47, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x71, 0x04, 0x3b, 0x04, 0x39}, bytes.Repeat([]byte{0x5a}, 57)...)
+	zero := append([]byte{0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20}, make([]byte, 32)...)
+	return map[string][2]string{
+		"x25519 private key":     {testX25519SigningKey, "`credential` is an X25519 key: a signing key is an Ed25519 key. Set the private key of a signing key of the remote user."},
+		"x25519 private key pem": {testX25519SigningKeyPem, "`credential` is an X25519 key: a signing key is an Ed25519 key. Set the private key of a signing key of the remote user."},
+		"x25519 public key":      {testX25519PublicKey, "is a public key"},
+		"ed25519 public key":     {testPublicKey, "is a public key"},
+		"ed25519 public key pem": {testPublicKeyPem, "is a public key"},
+		"rsa private key":        {pkcs8Der(t, rsaKey), notEd25519 + " (the private key is not an Ed25519 key)"},
+		"ec private key":         {pkcs8Der(t, ecKey), notEd25519 + " (the private key is not an Ed25519 key)"},
+		"ed448 private key":      {base64.StdEncoding.EncodeToString(ed448), notEd25519 + " (the private key is not an Ed25519 key)"},
+		"all zero seed":          {base64.StdEncoding.EncodeToString(zero), notEd25519 + " (the private key is all zero, a publicly known key)"},
+		"truncated key":          {testSigningKey[:60], notEd25519 + " (the private key is not pkcs8 der)"},
+		"key with a tail":        {testSigningKey + "AAAA", notEd25519 + " (the private key has trailing data after its pkcs8 der)"},
+		"long password":          {"x9-Tr0ub4dor-3-Zx81-Qwfp-Gjluy-Arst-Dhneio", notEd25519},
+		"base64 of a password":   {base64.StdEncoding.EncodeToString([]byte("x9-Tr0ub4dor-3-Zx81-Qwfp-Gjluy-Arst-Dhneio")), notEd25519 + " (the private key is not pkcs8 der)"},
+		"jwt":                    {"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ0ZXJyYWZvcm0ifQ.c2lnbmF0dXJlLW9mLXRoaXJ0eS10d28tYnl0ZXMtLi4u", notEd25519},
+		"hex seed":               {strings.Repeat("c4a1f09e", 8), notEd25519},
+		"raw key":                {"0123456789abcdef0123456789abcdef", "A raw key is not accepted"},
+		"api secret":             {"S_hunter2hunter2_S", "looks like an api key"},
+		"rsa pem":                {"-----BEGIN RSA PRIVATE KEY-----\nhunter2hunter2hunter2hunter2hunter2hunter2\n-----END RSA PRIVATE KEY-----", notEd25519},
+	}
+}
+
 // TestCicadaAuthNeverEchoesTheCredential checks every refusal of a
 // `Cicada` credential (a sensitive attribute) names the problem
-// without repeating the value.
+// without repeating the value, or any run of it.
 func TestCicadaAuthNeverEchoesTheCredential(t *testing.T) {
-	cases := []struct {
+	type refused struct {
 		credentialId types.String
 		credential   string
-	}{
-		{types.StringValue("K_remote_key_K"), "K_remote_key_K:S_hunter2secret_S"},
-		{types.StringValue("K_remote_key_K"), "hunter2-not-a-secret"},
+	}
+	cases := []refused{
+		{types.StringValue("K_remote_key_K"), "K_abc123_K:S_hunter2hunter2_S"},
+		{types.StringValue("K_remote_key_K"), "hunter2-hunter2-hunter2"},
 		{types.StringValue("K_remote_key_K"), testSigningKey},
-		{types.StringNull(), "S_hunter2secret_S"},
-		{types.StringNull(), "hunter2hunter2"},
-		{types.StringNull(), testPublicKey},
-		{types.StringNull(), testPublicKeyPem},
-		{types.StringNull(), "-----BEGIN RSA PRIVATE KEY-----hunter2-----END RSA PRIVATE KEY-----"},
+	}
+	for _, c := range notSigningKeys(t) {
+		cases = append(cases, refused{types.StringNull(), c[0]})
 	}
 	for _, c := range cases {
 		var diags diag.Diagnostics
@@ -320,10 +413,173 @@ func TestCicadaAuthNeverEchoesTheCredential(t *testing.T) {
 		}
 		for _, d := range diags {
 			for _, text := range []string{d.Summary(), d.Detail()} {
-				if strings.Contains(text, c.credential) || strings.Contains(text, "hunter2") {
+				if repeats(text, c.credential) || strings.Contains(text, "hunter2") {
 					t.Errorf("the refusal of %q repeats it: %s", c.credential, text)
 				}
 			}
+		}
+	}
+}
+
+// TestCicadaAuthSigningKey checks the credential of signing key mode is
+// what the provider's own `signing_key` takes, an Ed25519 private key,
+// and which refusal anything else gets: a key of another algorithm is
+// told apart from what is no key, an X25519 key and a public key by
+// name.
+func TestCicadaAuthSigningKey(t *testing.T) {
+	for name, c := range notSigningKeys(t) {
+		var diags diag.Diagnostics
+		validateCicadaAuth(types.StringNull(), types.StringValue(c[0]), &diags)
+		if !errorsContain(diags, c[1]) || diags.ErrorsCount() != 1 {
+			t.Errorf("%s: diagnostics = %v, want one saying %q", name, diags, c[1])
+		}
+	}
+	// An Ed25519 private key is the credential, in each form.
+	oneLine := strings.ReplaceAll(testSigningKeyPem, "\n", "")
+	for _, credential := range []string{testSigningKey, testSigningKeyPem, " " + testSigningKey + "\n", oneLine} {
+		var diags diag.Diagnostics
+		validateCicadaAuth(types.StringNull(), types.StringValue(credential), &diags)
+		if diags.HasError() {
+			t.Errorf("an Ed25519 signing key refused: %v", diags)
+		}
+	}
+	// Core reads the key without ASCII whitespace alone: any other
+	// space in it is part of what Core refuses (400), so it is refused
+	// at plan time too.
+	half := len(testSigningKey) / 2
+	for _, space := range []string{"\u00a0", "\u2028", "\u000b", "\u3000"} {
+		var diags diag.Diagnostics
+		credential := testSigningKey[:half] + space + testSigningKey[half:]
+		validateCicadaAuth(types.StringNull(), types.StringValue(credential), &diags)
+		if !diags.HasError() {
+			t.Errorf("a signing key with %q in it accepted", space)
+		}
+	}
+	for _, space := range []string{" ", "\t", "\n", "\r\n", "\f"} {
+		var diags diag.Diagnostics
+		credential := testSigningKey[:half] + space + testSigningKey[half:]
+		validateCicadaAuth(types.StringNull(), types.StringValue(credential), &diags)
+		if diags.HasError() {
+			t.Errorf("a signing key with %q in it refused: %v", space, diags)
+		}
+	}
+}
+
+// TestDevicePublicKeys checks the elements of a device's `public_keys`
+// at plan time: an Ed25519 public key in the one form Core stores it
+// in (the base64 of its SPKI der), so the applied set is the planned
+// one, and what Core answers with 400 never reaches it. No refusal
+// repeats the value, which may be a private key given by mistake.
+func TestDevicePublicKeys(t *testing.T) {
+	ctx := context.Background()
+	raw := func(key string) string { return strings.TrimSuffix(key, "=") }
+	urlSafe := strings.NewReplacer("+", "-", "/", "_").Replace(testPublicKey)
+	if urlSafe == testPublicKey {
+		t.Fatal("the test key has no character of the standard alphabet alone")
+	}
+	for name, c := range map[string]struct {
+		key  string
+		says string // empty: accepted
+	}{
+		"ed25519 public key":     {testPublicKey, ""},
+		"pem":                    {testPublicKeyPem[:len(testPublicKeyPem)-1], "given as PEM: set the base64 line"},
+		"pem without its breaks": {strings.ReplaceAll(testPublicKeyPem, "\n", ""), "given as PEM: set the base64 line"},
+		"x25519 public key":      {testX25519PublicKey, "It is an X25519 key: a device key is an Ed25519 key"},
+		"private key":            {testSigningKey, "It is a private key"},
+		"private key pem":        {testSigningKeyPem[:len(testSigningKeyPem)-1], "It is a private key"},
+		"x25519 private key":     {testX25519SigningKey, "It is a private key"},
+		"without padding":        {raw(testPublicKey), "60 characters starting `MCowBQYDK2VwAyEA`"},
+		"truncated":              {testPublicKey[:56], "60 characters starting `MCowBQYDK2VwAyEA`"},
+		"with a tail":            {raw(testPublicKey) + "AAA=", "60 characters starting `MCowBQYDK2VwAyEA`"},
+		"with a line break":      {testPublicKey[:30] + "\n" + testPublicKey[30:], "60 characters starting `MCowBQYDK2VwAyEA`"},
+		"url safe alphabet":      {urlSafe, "60 characters starting `MCowBQYDK2VwAyEA`"},
+		"another last character": {testPublicKey[:58] + "1=", "60 characters starting `MCowBQYDK2VwAyEA`"},
+		"the raw key":            {base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{7}, 32)), "60 characters starting `MCowBQYDK2VwAyEA`"},
+		"44 other bytes":         {base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{7}, 44)), "60 characters starting `MCowBQYDK2VwAyEA`"},
+		"hex":                    {strings.Repeat("0a", 32), "60 characters starting `MCowBQYDK2VwAyEA`"},
+		"not a key":              {"n0t-a-k3y", "60 characters starting `MCowBQYDK2VwAyEA`"},
+		"empty":                  {"", "60 characters starting `MCowBQYDK2VwAyEA`"},
+		// As `file()` reads a key: what it is goes first.
+		"with a line break at the end":    {testPublicKey + "\n", "leading or trailing whitespace"},
+		"private key with a line break":   {testSigningKey + "\n", "It is a private key"},
+		"x25519 key with a line break":    {" " + testX25519PublicKey, "It is an X25519 key"},
+		"pem with its line break":         {testPublicKeyPem, "given as PEM: set the base64 line"},
+		"private key pem with line break": {testSigningKeyPem, "It is a private key"},
+	} {
+		var res validator.StringResponse
+		devicePublicKey{}.ValidateString(ctx, validator.StringRequest{
+			Path:        path.Root("public_keys"),
+			ConfigValue: types.StringValue(c.key),
+		}, &res)
+		if c.says == "" {
+			if res.Diagnostics.HasError() {
+				t.Errorf("%s: diagnostics = %v, want none", name, res.Diagnostics)
+			}
+			continue
+		}
+		if !errorsContain(res.Diagnostics, c.says) || res.Diagnostics.ErrorsCount() != 1 {
+			t.Errorf("%s: diagnostics = %v, want one saying %q", name, res.Diagnostics, c.says)
+		}
+		for _, d := range res.Diagnostics {
+			if repeats(d.Summary()+d.Detail(), c.key) {
+				t.Errorf("%s: the refusal repeats the value: %s", name, d.Detail())
+			}
+		}
+	}
+	// A reference still plans: an unknown value is validated once known.
+	for _, v := range []types.String{types.StringNull(), types.StringUnknown()} {
+		var res validator.StringResponse
+		devicePublicKey{}.ValidateString(ctx, validator.StringRequest{Path: path.Root("public_keys"), ConfigValue: v}, &res)
+		if res.Diagnostics.HasError() {
+			t.Errorf("%v: diagnostics = %v, want none", v, res.Diagnostics)
+		}
+	}
+
+	// The resource runs it on each element: one error for one bad
+	// element, which does not repeat it.
+	typ := resourceSchemaOf(t, &deviceResource{}).Type().TerraformType(ctx)
+	server := providerserver.NewProtocol6(New("test")())()
+	unknownKeys := tftypes.NewValue(tftypes.Set{ElementType: tftypes.String}, tftypes.UnknownValue)
+	withUnknown := tftypes.NewValue(tftypes.Set{ElementType: tftypes.String}, []tftypes.Value{tfString(testPublicKey), tfUnknownString()})
+	for name, c := range map[string]struct {
+		keys   tftypes.Value
+		errors int
+	}{
+		"one key":             {tfStringSet(testPublicKey), 0},
+		"two keys":            {tfStringSet(testPublicKey, "MCowBQYDK2VwAyEAguc/Q4Sb3wR0JOhnLUH/b2HzO4FcCJ4Q5Ewv2meJyN4="), 0},
+		"an unknown key":      {withUnknown, 0},
+		"unknown keys":        {unknownKeys, 0},
+		"a pem":               {tfStringSet(testPublicKeyPem[:len(testPublicKeyPem)-1]), 1},
+		"a padded key":        {tfStringSet(testPublicKey + "\n"), 1},
+		"an x25519 key":       {tfStringSet(testPublicKey, testX25519PublicKey), 1},
+		"a private key":       {tfStringSet(testSigningKey), 1},
+		"a key and a comment": {tfStringSet(testPublicKey + " device"), 1},
+		"two bad keys":        {tfStringSet(testX25519PublicKey, "n0t-a-k3y"), 2},
+		"an empty entry":      {tfStringSet(""), 1},
+		"no key":              {tfStringSet(), 1},
+	} {
+		config, err := tfprotov6.NewDynamicValue(typ, rawObject(t, typ, map[string]tftypes.Value{"name": tfString("device"), "public_keys": c.keys}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := server.ValidateResourceConfig(ctx, &tfprotov6.ValidateResourceConfigRequest{TypeName: "cicada_device", Config: &config})
+		if err != nil {
+			t.Fatal(err)
+		}
+		failed := 0
+		for _, d := range res.Diagnostics {
+			if d.Severity == tfprotov6.DiagnosticSeverityError {
+				failed++
+			}
+			if strings.Contains(d.Detail, testSigningKey) {
+				t.Errorf("%s: the refusal repeats the private key: %s", name, d.Detail)
+			}
+		}
+		if failed != c.errors {
+			for _, d := range res.Diagnostics {
+				t.Logf("%s: %s: %s", name, d.Summary, d.Detail)
+			}
+			t.Errorf("%s: %d errors, want %d", name, failed, c.errors)
 		}
 	}
 }
@@ -448,6 +704,7 @@ func TestKeyProviderValidateConfig(t *testing.T) {
 		{"cicada key id as the secret", merge(cicada, map[string]tftypes.Value{"credential": tfString("K_remote_key_K")}), false},
 		{"cicada api secret without a key id", signing(tfString("S_remote_secret_S")), false},
 		{"cicada public key pem", signing(tfString(testPublicKeyPem)), false},
+		{"cicada x25519 signing key", signing(tfString(testX25519SigningKey)), false},
 		{"cicada local endpoint", merge(cicada, map[string]tftypes.Value{"endpoint": tfString("/srv/cicada")}), false},
 		{"cicada endpoint with userinfo", merge(cicada, map[string]tftypes.Value{"endpoint": tfString("https://user:pass@cicada.example.com")}), false},
 		{"cicada endpoint with a query", merge(cicada, map[string]tftypes.Value{"endpoint": tfString("https://cicada.example.com/?x=1")}), false},

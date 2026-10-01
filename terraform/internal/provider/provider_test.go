@@ -2,7 +2,18 @@ package provider
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
@@ -11,7 +22,9 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/provider"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 )
 
 // TestSchemas checks every schema against the framework's implementation rules.
@@ -158,24 +171,17 @@ func TestResolveCredentials(t *testing.T) {
 			ApiKey:    types.StringPointerValue(key),
 			ApiSecret: types.StringPointerValue(secret),
 			Jwt:       types.StringPointerValue(jwt),
-			// Null unless a case sets them.
-			SigningKey:    types.StringNull(),
-			CorePublicKey: types.StringNull(),
+			// Null unless a case sets it.
+			SigningKey: types.StringNull(),
 		}
 	}
-	signing := func(key, core *string) providerModel {
+	signing := func(key *string) providerModel {
 		cfg := block(nil, nil, nil)
 		cfg.SigningKey = types.StringPointerValue(key)
-		cfg.CorePublicKey = types.StringPointerValue(core)
-		return cfg
-	}
-	withCore := func(cfg providerModel, core string) providerModel {
-		cfg.CorePublicKey = types.StringValue(core)
 		return cfg
 	}
 	signingEnv := map[string]string{
 		"CICADA_ADDRESS": "https://cicada.example.com", "CICADA_SIGNING_KEY": "env-signing",
-		"CICADA_CORE_PUBLIC_KEY": "env-core",
 	}
 	mergeEnv := func(a, b map[string]string) map[string]string {
 		out := map[string]string{}
@@ -220,15 +226,13 @@ func TestResolveCredentials(t *testing.T) {
 		{"all empty, key pair from the environment", block(s(""), s(""), s("")), map[string]string{"CICADA_API_KEY": "ek", "CICADA_API_SECRET": "es"},
 			credentials{apiKey: "ek", apiSecret: "es"}, false},
 		// Signing keys: a third kind, under the same rules.
-		{"signing key in block beats the environment's others", signing(s("sk"), nil), mergeEnv(allEnv, signingEnv),
-			credentials{address: "https://cicada.example.com", signingKey: "sk", corePublicKey: "env-core"}, false},
-		{"signing key and core key in block", signing(s("sk"), s("ck")), signingEnv,
-			credentials{address: "https://cicada.example.com", signingKey: "sk", corePublicKey: "ck"}, false},
+		{"signing key in block beats the environment's others", signing(s("sk")), mergeEnv(allEnv, signingEnv),
+			credentials{address: "https://cicada.example.com", signingKey: "sk"}, false},
+		{"signing key in block beats CICADA_SIGNING_KEY", signing(s("sk")), signingEnv,
+			credentials{address: "https://cicada.example.com", signingKey: "sk"}, false},
 		{"signing key from the environment", block(nil, nil, nil), signingEnv,
-			credentials{address: "https://cicada.example.com", signingKey: "env-signing", corePublicKey: "env-core"}, false},
-		{"signing key from the environment, core key in block", withCore(block(nil, nil, nil), "ck"), signingEnv,
-			credentials{address: "https://cicada.example.com", signingKey: "env-signing", corePublicKey: "ck"}, false},
-		{"signing key without a core key", signing(s("sk"), nil), nil,
+			credentials{address: "https://cicada.example.com", signingKey: "env-signing"}, false},
+		{"signing key in block, nothing in the environment", signing(s("sk")), nil,
 			credentials{signingKey: "sk"}, false},
 		{"key in block beats CICADA_SIGNING_KEY", block(s("k"), s("s"), nil), signingEnv,
 			credentials{address: "https://cicada.example.com", apiKey: "k", apiSecret: "s"}, false},
@@ -259,28 +263,259 @@ func TestResolveCredentials(t *testing.T) {
 
 	// An unknown value (eg. from a resource not yet created) is refused.
 	var diags diag.Diagnostics
-	resolveCredentials(providerModel{Address: types.StringNull(), ApiKey: types.StringUnknown(), ApiSecret: types.StringValue("s"), Jwt: types.StringNull(), SigningKey: types.StringNull(), CorePublicKey: types.StringNull()}, env(nil), &diags)
+	resolveCredentials(providerModel{Address: types.StringNull(), ApiKey: types.StringUnknown(), ApiSecret: types.StringValue("s"), Jwt: types.StringNull(), SigningKey: types.StringNull()}, env(nil), &diags)
 	if !diags.HasError() {
 		t.Error("an unknown api_key must be refused")
 	}
-	for _, cfg := range []providerModel{signing(nil, nil), signing(s("sk"), nil)} {
-		if cfg.SigningKey.IsNull() {
-			cfg.SigningKey = types.StringUnknown()
-		} else {
-			cfg.CorePublicKey = types.StringUnknown()
-		}
-		var diags diag.Diagnostics
-		resolveCredentials(cfg, env(nil), &diags)
-		if !diags.HasError() {
-			t.Errorf("an unknown signing_key / core_public_key must be refused: %+v", cfg)
+	unknown := signing(nil)
+	unknown.SigningKey = types.StringUnknown()
+	diags = nil
+	resolveCredentials(unknown, env(signingEnv), &diags)
+	if !diags.HasError() {
+		t.Error("an unknown signing_key must be refused")
+	}
+}
+
+// signedCore answers signed requests as Cicada Core does
+// (mogh_auth_server's checks, in their order): each header of a signed
+// request given once, the time it was signed at, the host it is signed
+// for (X-Api-Host, never where it arrived), and then the signature of
+// a signing key it knows over the message it builds itself. Its
+// refusals are Core's.
+type signedCore struct {
+	mu sync.Mutex
+	// host is the one this Core is configured with, and refuseTime how
+	// many of the next requests it answers as signed at another time.
+	host       string
+	refuseTime int
+	// disabled answers every request as the one of a disabled user.
+	disabled bool
+	received []string
+}
+
+func (f *signedCore) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	body, _ := io.ReadAll(r.Body)
+	f.mu.Lock()
+	f.received = append(f.received, r.Method+" "+r.URL.Path)
+	host, disabled := f.host, f.disabled
+	refuseTime := f.refuseTime > 0
+	if refuseTime {
+		f.refuseTime--
+	}
+	f.mu.Unlock()
+	refuse := func(message string) {
+		w.WriteHeader(http.StatusUnauthorized)
+		_ = json.NewEncoder(w).Encode(map[string]any{"error": message})
+	}
+	if disabled {
+		w.WriteHeader(http.StatusForbidden)
+		_ = json.NewEncoder(w).Encode(map[string]any{"error": "User is disabled"})
+		return
+	}
+	for _, name := range []string{"X-Api-Public-Key", "X-Api-Host", "X-Api-Timestamp", "X-Api-Nonce", "X-Api-Signature"} {
+		if len(r.Header.Values(name)) != 1 {
+			refuse("Invalid client credentials")
+			return
 		}
 	}
+	der, _ := base64.StdEncoding.DecodeString(r.Header.Get("X-Api-Public-Key"))
+	parsed, _ := x509.ParsePKIXPublicKey(der)
+	publicKey, ok := parsed.(ed25519.PublicKey)
+	signature, _ := base64.StdEncoding.DecodeString(r.Header.Get("X-Api-Signature"))
+	sum := sha256.Sum256(body)
+	message := strings.Join([]string{
+		"mogh-signed-request-v1", r.Header.Get("X-Api-Host"), r.Method, r.URL.RequestURI(),
+		r.Header.Get("X-Api-Timestamp"), r.Header.Get("X-Api-Nonce"), hex.EncodeToString(sum[:]),
+	}, "\n")
+	switch {
+	case !ok || r.Header.Get("X-Api-Type") != "User" || len(r.Header.Get("X-Api-Nonce")) != 32:
+		refuse("Invalid client credentials")
+	case refuseTime:
+		refuse("Signed at a time too far from the clock of this server: X-API-TIMESTAMP is 4000ms from it, 1000ms are tolerated")
+	case r.Header.Get("X-Api-Host") != host:
+		refuse("Signed for a host this server is not configured as: '" + r.Header.Get("X-Api-Host") +
+			"' is none of the hosts it takes signed requests for")
+	case !ed25519.Verify(publicKey, []byte(message), signature) || r.Header.Get("X-Api-Public-Key") != testPublicKey:
+		// Not this request, or no signing key this Core knows.
+		refuse("Invalid client credentials")
+	default:
+		_ = json.NewEncoder(w).Encode(map[string]any{"version": "test"})
+	}
+}
 
-	// A core_public_key without a signing key is unused: a warning.
-	diags = nil
-	got := resolveCredentials(withCore(block(s("k"), s("s"), nil), "ck"), env(nil), &diags)
-	if diags.HasError() || diags.WarningsCount() != 1 || got.corePublicKey != "" {
-		t.Errorf("core_public_key with an api key: %+v, %v", got, diags)
+// requests lists what Core received so far, and forgets it.
+func (f *signedCore) requests() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	got := strings.Join(f.received, ", ")
+	f.received = nil
+	return got
+}
+
+// TestConfigureSigningKey configures the provider with a signing key
+// against a Core answering as Cicada Core does. The credentials check
+// is the only request: the provider is configured with nothing of
+// Core's but its address, and fetches nothing first. A refusal says
+// what has to change: the key, Core's hosts or the clocks, as Core
+// tells them apart.
+func TestConfigureSigningKey(t *testing.T) {
+	ctx := context.Background()
+	p := New("test")()
+	var sres provider.SchemaResponse
+	p.Schema(ctx, provider.SchemaRequest{}, &sres)
+	if _, ok := sres.Schema.Attributes["core_public_key"]; ok {
+		t.Error("the provider takes a core_public_key")
+	}
+
+	core := &signedCore{}
+	srv := httptest.NewUnstartedServer(core)
+	listen := srv.Listener.Addr().String()
+	core.host = listen
+	srv.Start()
+	defer srv.Close()
+	set := func(host string, refuseTime int) {
+		core.mu.Lock()
+		core.host, core.refuseTime = host, refuseTime
+		core.mu.Unlock()
+	}
+
+	configure := func(config map[string]tftypes.Value) provider.ConfigureResponse {
+		raw := rawObject(t, sres.Schema.Type().TerraformType(ctx), config)
+		var res provider.ConfigureResponse
+		p.Configure(ctx, provider.ConfigureRequest{Config: tfsdk.Config{Schema: sres.Schema, Raw: raw}}, &res)
+		return res
+	}
+	// says checks a refused configuration says each text, and none of
+	// the others.
+	says := func(name string, res provider.ConfigureResponse, texts []string, not ...string) {
+		t.Helper()
+		if res.ResourceData != nil || !res.Diagnostics.HasError() {
+			t.Fatalf("%s: configured: %v", name, res.Diagnostics)
+		}
+		for _, text := range texts {
+			if !errorsContain(res.Diagnostics, text) {
+				t.Errorf("%s: the refusal does not say %q: %v", name, text, res.Diagnostics)
+			}
+		}
+		for _, text := range not {
+			if errorsContain(res.Diagnostics, text) {
+				t.Errorf("%s: the refusal says %q: %v", name, text, res.Diagnostics)
+			}
+		}
+	}
+	const check = "POST /read/GetVersion"
+	signing := map[string]tftypes.Value{"address": tfString(srv.URL + "/"), "signing_key": tfString(testSigningKeyPem)}
+
+	res := configure(signing)
+	if res.Diagnostics.HasError() || res.ResourceData == nil || res.DataSourceData == nil {
+		t.Fatalf("configure: %v", res.Diagnostics)
+	}
+	if got := core.requests(); got != check {
+		t.Errorf("requests %q, want the credentials check alone", got)
+	}
+
+	// A signing key Core does not know: its 401 says no more, so the
+	// refusal names the public key that signed.
+	_, stranger, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	strangerDer, _ := x509.MarshalPKCS8PrivateKey(stranger)
+	strangerPublicDer, _ := x509.MarshalPKIXPublicKey(stranger.Public())
+	strangerKey := base64.StdEncoding.EncodeToString(strangerDer)
+	res = configure(map[string]tftypes.Value{"address": tfString(srv.URL), "signing_key": tfString(strangerKey)})
+	says("an unknown signing key", res, []string{
+		"status 401", "Invalid client credentials", "whose public key is `" + base64.StdEncoding.EncodeToString(strangerPublicDer) + "`",
+		"for the host `" + listen + "`", "profile page",
+	}, strangerKey, "CICADA_EXTRA_HOSTS", "NTP")
+	if got := core.requests(); got != check {
+		t.Errorf("an unknown signing key: requests %q, want one", got)
+	}
+
+	// Core is configured with another host than the address has, and
+	// says so: its hosts (or the address) have to change, not the key.
+	set("cicada.example.com", 0)
+	res = configure(signing)
+	says("signed for another host", res, []string{
+		"status 401", "Signed for a host this server is not configured as: '" + listen + "'",
+		"signed for `" + listen + "`", "`extra_hosts`", "CICADA_EXTRA_HOSTS", "No other signing key",
+	}, testSigningKey, "profile page", "NTP")
+	if got := core.requests(); got != check {
+		t.Errorf("signed for another host: requests %q, want one", got)
+	}
+
+	// Core refuses the time the request was signed at, which setting
+	// the connection up may have taken: it is signed anew, and the
+	// provider is configured.
+	set(listen, 1)
+	if res = configure(signing); res.Diagnostics.HasError() || res.ResourceData == nil {
+		t.Fatalf("refused once for its time: %v", res.Diagnostics)
+	}
+	if got := core.requests(); got != check+", "+check {
+		t.Errorf("refused once for its time: requests %q, want two", got)
+	}
+	// Refused again, it is the clocks.
+	set(listen, 2)
+	res = configure(signing)
+	says("signed at another time", res, []string{
+		"status 401", "Signed at a time too far from the clock of this server", "signed anew and refused again",
+		"the clock of this machine", "signed_request_timestamp_tolerance_ms", "NTP", "No other signing key",
+	}, testSigningKey, "profile page", "CICADA_EXTRA_HOSTS")
+	if got := core.requests(); got != check+", "+check {
+		t.Errorf("signed at another time: requests %q, want two", got)
+	}
+
+	// Another credential's 401 is not about a signature, and neither is
+	// another answer than 401 to a signed request.
+	res = configure(map[string]tftypes.Value{"address": tfString(srv.URL), "api_key": tfString("k"), "api_secret": tfString("s")})
+	says("an api key", res, []string{"status 401"}, "signed", "signing key")
+	core.mu.Lock()
+	core.disabled = true
+	core.mu.Unlock()
+	res = configure(signing)
+	says("a disabled user", res, []string{"status 403", "User is disabled"}, "signed", "signing key", "NTP", "CICADA_EXTRA_HOSTS")
+	core.mu.Lock()
+	core.disabled = false
+	core.mu.Unlock()
+	core.requests()
+
+	// What can not be signed, or requested, is refused before any
+	// request, without repeating the key or the userinfo of the address.
+	withUserinfo := strings.Replace(srv.URL, "http://", "http://admin:hunter2@", 1)
+	for name, c := range map[string]struct {
+		config map[string]tftypes.Value
+		says   string
+	}{
+		"an X25519 signing key": {
+			map[string]tftypes.Value{"address": tfString(srv.URL), "signing_key": tfString(testX25519SigningKey)},
+			"it is an X25519 key: a signing key is an Ed25519 key",
+		},
+		"a public key as the signing key": {
+			map[string]tftypes.Value{"address": tfString(srv.URL), "signing_key": tfString(testPublicKey)},
+			"it is a public key",
+		},
+		"a signing key and userinfo": {
+			map[string]tftypes.Value{"address": tfString(withUserinfo), "signing_key": tfString(testSigningKey)},
+			"must not carry userinfo",
+		},
+		"a signing key and a name outside of ASCII": {
+			map[string]tftypes.Value{"address": tfString("https://cİcada.example"), "signing_key": tfString(testSigningKey)},
+			"characters outside of ASCII",
+		},
+		"an address with a query": {
+			map[string]tftypes.Value{"address": tfString(withUserinfo + "/?x=1"), "api_key": tfString("k"), "api_secret": tfString("s")},
+			"must not carry a query or a fragment",
+		},
+		"an address without a scheme": {
+			map[string]tftypes.Value{"address": tfString("admin:hunter2@" + listen), "jwt": tfString("j")},
+			"must be an http:// or https:// url",
+		},
+	} {
+		res = configure(c.config)
+		says(name, res, []string{"Invalid provider configuration", c.says}, testX25519SigningKey, testSigningKey, "hunter2", "admin")
+		if got := core.requests(); got != "" {
+			t.Errorf("%s: requests %q, want none", name, got)
+		}
 	}
 }
 

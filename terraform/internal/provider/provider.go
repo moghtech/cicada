@@ -2,6 +2,8 @@ package provider
 
 import (
 	"context"
+	"errors"
+	"net/http"
 	"os"
 	"strings"
 
@@ -34,9 +36,8 @@ type providerModel struct {
 	ApiKey    types.String `tfsdk:"api_key"`
 	ApiSecret types.String `tfsdk:"api_secret"`
 	Jwt       types.String `tfsdk:"jwt"`
-	// A signing key's private key, and Core's public key it signs for.
-	SigningKey    types.String `tfsdk:"signing_key"`
-	CorePublicKey types.String `tfsdk:"core_public_key"`
+	// A signing key's private key.
+	SigningKey types.String `tfsdk:"signing_key"`
 }
 
 func (p *cicadaProvider) Metadata(_ context.Context, _ provider.MetadataRequest, res *provider.MetadataResponse) {
@@ -50,15 +51,18 @@ func (p *cicadaProvider) Schema(_ context.Context, _ provider.SchemaRequest, res
 			"devices, keys and users through the Cicada Core API.\n\n" +
 			"Authenticate with one of an API key pair or a signing key (both created on the user profile " +
 			"page) or a JWT. Every option can also be set through the environment: `CICADA_ADDRESS`, " +
-			"`CICADA_API_KEY`, `CICADA_API_SECRET`, `CICADA_JWT`, `CICADA_SIGNING_KEY`, " +
-			"`CICADA_CORE_PUBLIC_KEY` (an empty value in the provider block counts as unset). The kind of " +
+			"`CICADA_API_KEY`, `CICADA_API_SECRET`, `CICADA_JWT`, `CICADA_SIGNING_KEY` " +
+			"(an empty value in the provider block counts as unset). The kind of " +
 			"credential set in the provider block wins over the environment's other kinds (a `CICADA_JWT` in " +
 			"the environment does not replace a configured `api_key`, nor `CICADA_API_KEY` a configured " +
 			"`signing_key`); two kinds from the same place are refused.",
 		Attributes: map[string]schema.Attribute{
 			"address": schema.StringAttribute{
-				MarkdownDescription: "Base address of Cicada Core, eg. `https://cicada.example.com`. Env: `CICADA_ADDRESS`.",
-				Optional:            true,
+				MarkdownDescription: "Base address of Cicada Core, eg. `https://cicada.example.com`: an `http(s)` " +
+					"url, without a query or a fragment (a path prefix is fine when a proxy strips it). With a " +
+					"`signing_key`, requests are signed for its host. It carries no userinfo with a `signing_key` " +
+					"or a `jwt`. A redirect is reported, never followed. Env: `CICADA_ADDRESS`.",
+				Optional: true,
 			},
 			"api_key": schema.StringAttribute{
 				MarkdownDescription: "API key (`X-Api-Key`). Env: `CICADA_API_KEY`.",
@@ -77,20 +81,16 @@ func (p *cicadaProvider) Schema(_ context.Context, _ provider.SchemaRequest, res
 				Sensitive: true,
 			},
 			"signing_key": schema.StringAttribute{
-				MarkdownDescription: "Private key of a signing key (X25519 pkcs8, PEM or base64 der), as shown once " +
-					"when the key is created on the profile page, or the key pair you generated " +
-					"(`openssl genpkey -algorithm X25519`). Each request is signed with it (the key itself is never " +
-					"sent), so the clock of the machine running Terraform must be within Core's tolerance (a second " +
-					"by default) of Core's. Not together with an API key pair or a JWT. Env: `CICADA_SIGNING_KEY`.",
+				MarkdownDescription: "Private key of a signing key (Ed25519 pkcs8, PEM or base64 der), as shown once " +
+					"when the key is created on the profile page, or of the key pair you generated " +
+					"(`openssl genpkey -algorithm ed25519`, registering the public key `openssl pkey -in key -pubout` " +
+					"prints). Each request is signed with it (the key itself is never sent) for the host of `address`, " +
+					"which has to be one Core is configured with (its `host`, or one of its `extra_hosts`), and the " +
+					"clock of the machine running Terraform must be within Core's tolerance (a second " +
+					"by default, `signed_request_timestamp_tolerance_ms`) of Core's. Not together with an API key " +
+					"pair or a JWT. Env: `CICADA_SIGNING_KEY`.",
 				Optional:  true,
 				Sensitive: true,
-			},
-			"core_public_key": schema.StringAttribute{
-				MarkdownDescription: "Public key of Cicada Core (X25519 spki, PEM or base64 der) that requests are " +
-					"signed for, as shown on the signing key's creation or served at `{address}/public_key`. Only " +
-					"used with `signing_key`. Default: fetched from `{address}/public_key` when the provider is " +
-					"configured. Env: `CICADA_CORE_PUBLIC_KEY`.",
-				Optional: true,
 			},
 		},
 	}
@@ -98,7 +98,7 @@ func (p *cicadaProvider) Schema(_ context.Context, _ provider.SchemaRequest, res
 
 // credentials are the provider's resolved connection settings.
 type credentials struct {
-	address, apiKey, apiSecret, jwt, signingKey, corePublicKey string
+	address, apiKey, apiSecret, jwt, signingKey string
 }
 
 // resolveCredentials resolves the provider block against the
@@ -173,13 +173,6 @@ func resolveCredentials(cfg providerModel, getenv func(string) string, diags *di
 			return credentials{address: c.address}
 		}
 	}
-	if c.signingKey != "" {
-		c.corePublicKey = pick("core_public_key", cfg.CorePublicKey, "CICADA_CORE_PUBLIC_KEY")
-	} else if given(cfg.CorePublicKey) {
-		diags.AddAttributeWarning(path.Root("core_public_key"), "Unused core_public_key",
-			"`core_public_key` is only used with a signing key, and this configuration authenticates with "+
-				"another credential.")
-	}
 	return c
 }
 
@@ -209,36 +202,53 @@ func (p *cicadaProvider) Configure(ctx context.Context, req provider.ConfigureRe
 	}
 
 	c, err := client.New(client.Config{
-		Address:   creds.address,
-		ApiKey:    creds.apiKey,
-		ApiSecret: creds.apiSecret,
-		Jwt:       creds.jwt,
-		// Core's key is only read with a signing key.
-		SigningKey:    creds.signingKey,
-		CorePublicKey: creds.corePublicKey,
+		Address:    creds.address,
+		ApiKey:     creds.apiKey,
+		ApiSecret:  creds.apiSecret,
+		Jwt:        creds.jwt,
+		SigningKey: creds.signingKey,
 	})
 	if err != nil {
 		res.Diagnostics.AddError("Invalid provider configuration", err.Error())
 		return
 	}
 
-	if c.Signs() && !c.HasCorePublicKey() {
-		if err := c.LoadCorePublicKey(ctx); err != nil {
-			res.Diagnostics.AddError("Failed to get the public key of Cicada Core",
-				err.Error()+"\n\nSet `core_public_key` (or CICADA_CORE_PUBLIC_KEY) to skip fetching it.")
-			return
-		}
-	}
-
 	// Verify the credentials up front so misconfiguration fails at plan time.
 	var version client.Version
 	if err := c.Read(ctx, "GetVersion", nil, &version); err != nil {
-		res.Diagnostics.AddError("Failed to authenticate with Cicada", err.Error())
+		res.Diagnostics.AddError("Failed to authenticate with Cicada", err.Error()+signedRequestHint(c, err))
 		return
 	}
 
 	res.DataSourceData = c
 	res.ResourceData = c
+}
+
+// signedRequestHint says what to change after a 401 answer to a signed
+// request. Core says when it is not the key it refuses: the host the
+// request is signed for is none of its own (its hosts have to change,
+// or the address), or the time it was signed at is too far from its
+// clock (the client has sent it twice by then, and says it is the
+// clocks). Any other 401 is about the key, so the detail names the one
+// that signed (a public key, not secret). Empty for any other error.
+func signedRequestHint(c *client.Client, err error) string {
+	var apiErr *client.Error
+	if !c.Signs() || !errors.As(err, &apiErr) || apiErr.Status != http.StatusUnauthorized {
+		return ""
+	}
+	switch {
+	case client.IsSignedForAnotherHost(err):
+		return "\n\nRequests are signed for `" + c.SigningHost() + "`, the host of `address`, and Core only takes " +
+			"signed requests for the hosts it is configured with: add the address to Core's `extra_hosts` " +
+			"(CICADA_EXTRA_HOSTS), or set `address` to Core's `host`. No other signing key would get through."
+	case client.IsSignedAtAnotherTime(err):
+		return "\n\nSynchronize the clock of the machine running Terraform with Core's (NTP), or raise " +
+			"`signed_request_timestamp_tolerance_ms` on Core. No other signing key would get through."
+	}
+	return "\n\nThe request was signed with the signing key whose public key is `" + c.SigningPublicKey() +
+		"`, for the host `" + c.SigningHost() + "`. Core answers a signed request with 401 when it knows no " +
+		"signing key with that public key, or does not take the one it knows (disabled, expired): compare " +
+		"it with the signing keys on the user's profile page."
 }
 
 func (p *cicadaProvider) Resources(_ context.Context) []func() resource.Resource {

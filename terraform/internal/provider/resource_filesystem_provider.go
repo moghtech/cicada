@@ -110,8 +110,10 @@ func (r *filesystemProviderResource) Schema(_ context.Context, _ resource.Schema
 			"a plan warning) as a user of the remote. With `credential_id` set, that is the remote api " +
 			"key (`K_..._K`) and the credential its secret (`S_..._S`), exchanged for short-lived api " +
 			"tokens; without, the credential is the " +
-			"private key of a signing key of the remote user, and every request is signed (both are " +
-			"created on the remote user's profile page). The credential (`credential` or `token_path`, " +
+			"private key of a signing key of the remote user (an Ed25519 key), and every request is signed " +
+			"(both are created on the remote user's profile page). Requests are signed for the host of " +
+			"`endpoint`, which the remote has to know itself by (its `host`, or one of its `extra_hosts`). " +
+			"The credential (`credential` or `token_path`, " +
 			"stored the same two ways) is required. Give the provider a dedicated non-admin user on the " +
 			"remote, granted read on exactly the sourced filesystems (and the environments rendered " +
 			"sources list).\n\n" +
@@ -219,7 +221,7 @@ func (r *filesystemProviderResource) Schema(_ context.Context, _ resource.Schema
 			"token_path": schema.StringAttribute{
 				MarkdownDescription: "Path to a file on the Cicada Core host holding the credential (`Git`: " +
 					"the https token; `Cicada`: the api secret with `credential_id`, else the signing key's " +
-					"private key, eg. one generated on the Core host with `openssl genpkey -algorithm X25519` " +
+					"private key, eg. one generated on the Core host with `openssl genpkey -algorithm ed25519` " +
 					"whose public key is registered on the remote user's profile), read on use so it can be " +
 					"rotated externally. At most one of `credential` / `token_path`. Setting or changing it " +
 					"needs a **super-admin** key (Core reads the file and sends it to `endpoint`), and so " +

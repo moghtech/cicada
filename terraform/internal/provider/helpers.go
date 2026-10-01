@@ -2,6 +2,8 @@ package provider
 
 import (
 	"context"
+	"encoding/base64"
+	"errors"
 	"fmt"
 	"net/netip"
 	"net/url"
@@ -209,18 +211,23 @@ var (
 	cicadaApiSecretPattern = regexp.MustCompile(`^S_[A-Za-z0-9_]{1,252}_S$`)
 )
 
-// cicadaSpkiPrefix starts the base64 SPKI der of an X25519 public key,
-// what a signing key's public half looks like.
-const cicadaSpkiPrefix = "MCowBQYDK2VuAyEA"
+// These start the base64 SPKI der of a public key: an Ed25519 one,
+// what the public half of a signing key or a device key looks like,
+// and an X25519 one, as `openssl genpkey -algorithm X25519` gives it.
+const (
+	ed25519SpkiPrefix = "MCowBQYDK2VwAyEA"
+	x25519SpkiPrefix  = "MCowBQYDK2VuAyEA"
+)
 
 // validateCicadaAuth checks a `Cicada` provider's credential pair
 // against the auth mode `credential_id` selects, as Core does before
 // anything reaches the remote: set, the remote api key (`K_..._K`) with
 // its secret (`S_..._S`) as the credential; null, the private key of a
-// signing key of the remote user (base64 PKCS#8 or PEM). The credential
-// is sensitive, so no error repeats it; an unknown value (the mode
-// included) is checked once known, and a `token_path` file only by
-// Core.
+// signing key of the remote user, which is what the provider's own
+// `signing_key` takes (an Ed25519 key, base64 PKCS#8 or PEM), or PEM
+// whose line breaks were lost. The credential is sensitive, so no error
+// repeats any of it; an unknown value (the mode included) is checked
+// once known, and a `token_path` file only by Core.
 func validateCicadaAuth(credentialId, credential types.String, diags *diag.Diagnostics) {
 	if credentialId.IsUnknown() {
 		return
@@ -265,17 +272,86 @@ func validateCicadaAuth(credentialId, credential types.String, diags *diag.Diagn
 			refuse("`credential` is a public key: set the signing key's private key.")
 			return
 		case strings.TrimSpace(label) != "PRIVATE KEY":
-			refuse("`credential` is not a PKCS#8 X25519 private key. " + format)
+			refuse("`credential` is not a PKCS#8 Ed25519 private key. " + format)
 			return
 		}
 		body, _, _ = strings.Cut(rest, "-----END")
 	}
-	body = strings.Join(strings.Fields(body), "")
-	switch {
+	// As Core reads it: without ASCII whitespace. Any other space
+	// (a no-break space pasted along) is part of what Core refuses.
+	body = strings.Map(func(r rune) rune {
+		switch r {
+		case ' ', '\t', '\n', '\f', '\r':
+			return -1
+		}
+		return r
+	}, body)
+	// The client's errors are fixed texts about the kind of key: none
+	// repeats the value, nor what a parser makes of its bytes.
+	switch err := client.CheckSigningKey(body); {
 	case len(body) <= 32:
 		refuse("A raw key is not accepted. " + format)
-	case strings.HasPrefix(body, cicadaSpkiPrefix):
+	case strings.HasPrefix(body, ed25519SpkiPrefix) || strings.HasPrefix(body, x25519SpkiPrefix) ||
+		errors.Is(err, client.ErrPublicKey):
 		refuse("`credential` is a public key: set the signing key's private key.")
+	case errors.Is(err, client.ErrX25519Key):
+		refuse("`credential` is an X25519 key: a signing key is an Ed25519 key. Set the private key of a " +
+			"signing key of the remote user.")
+	case err != nil:
+		refuse("`credential` is not a PKCS#8 Ed25519 private key (" + err.Error() + "). " + format)
+	}
+}
+
+// devicePublicKey checks an element of a device's `public_keys`: an
+// Ed25519 public key in the form Core stores it in and reports it
+// back, the base64 of its SPKI der (60 characters starting
+// `MCowBQYDK2VwAyEA`). Core takes PEM as well, trims the key and
+// stores this form, which would leave the applied set out of step with
+// the planned one, and answers anything else with 400. An element gets
+// one refusal, which never repeats the value: it may be a private key,
+// given by mistake.
+type devicePublicKey struct{}
+
+// devicePublicKeyForm is the form a device public key is given in.
+const devicePublicKeyForm = "must be an Ed25519 public key as the base64 of its SPKI der (60 characters " +
+	"starting `" + ed25519SpkiPrefix + "`)"
+
+func (devicePublicKey) Description(context.Context) string {
+	return devicePublicKeyForm + ". Whether its bytes are a key (a point of the curve) is checked by Core, " +
+		"at apply"
+}
+
+func (v devicePublicKey) MarkdownDescription(ctx context.Context) string {
+	return v.Description(ctx)
+}
+
+func (v devicePublicKey) ValidateString(ctx context.Context, req validator.StringRequest, res *validator.StringResponse) {
+	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
+		return
+	}
+	key := req.ConfigValue.ValueString()
+	// What it is goes before how it is spaced: a file read with
+	// `file()` ends in a line break.
+	trimmed := strings.TrimSpace(key)
+	refuse := func(detail string) {
+		res.Diagnostics.AddAttributeError(req.Path, "Invalid device public key", detail)
+	}
+	der, err := base64.StdEncoding.Strict().DecodeString(key)
+	switch private := client.CheckSigningKey(trimmed); {
+	case private == nil || errors.Is(private, client.ErrX25519Key):
+		refuse("It is a private key: `public_keys` takes the public key, as `openssl pkey -in device.key " +
+			"-pubout` prints it.")
+	case strings.HasPrefix(trimmed, "-----BEGIN"):
+		refuse("The key is given as PEM: set the base64 line between its BEGIN and END lines alone. Core " +
+			"stores the key in that form, so the PEM would read as changed after the apply.")
+	case strings.HasPrefix(trimmed, x25519SpkiPrefix):
+		refuse("It is an X25519 key: a device key is an Ed25519 key (`openssl genpkey -algorithm ed25519`).")
+	case key != trimmed:
+		refuse("The key has leading or trailing whitespace (a line break, when it is read with `file()`), " +
+			"which Core trims: the stored key would read as changed after the apply. Wrap it in `trimspace()`.")
+	case err != nil || len(key) != 60 || len(der) != 44 || !strings.HasPrefix(key, ed25519SpkiPrefix):
+		refuse("A device public key " + devicePublicKeyForm + ", eg. the line `openssl pkey -in device.key " +
+			"-pubout` prints between BEGIN and END.")
 	}
 }
 

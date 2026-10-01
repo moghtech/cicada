@@ -1,356 +1,370 @@
 package client
 
 // Signed requests: a Cicada signing key authenticates each request by
-// signing it, as mogh_auth_client::signature::sign_request does. The
-// signature is the first message of a Noise_IK_25519_ChaChaPoly_BLAKE2s
-// handshake (an empty payload): the initiator is the signing key, the
-// responder Core's key (known in advance), and the prologue binds the
-// request (method, path, timestamp, body hash). Core runs the responder
-// side with its private key and learns the signer's public key; the
-// private key never leaves this process.
+// signing it, as mogh_auth_client::signature::signed_request_headers
+// does. The signature is an Ed25519 signature over a message naming
+// the request: the host of the Core it is for, the method, path,
+// timestamp, a nonce and the body hash. It is sent with the host, the
+// timestamp, the nonce and the signing key's public key, each once and
+// in the one form Core takes. Core verifies it with that public key
+// alone, which has to be one it stores: nothing Core holds could sign
+// for a client, and the private key never leaves this process.
 //
-// The handshake is written out here (x/crypto's blake2s and
-// chacha20poly1305 plus the standard library) rather than taken from a
-// Noise library: one message, pinned byte for byte by the test vectors
-// Rust's snow produced (signature_test.go).
+// All of it is the standard library's. The message and its signature
+// (Ed25519 signs deterministically) are pinned byte for byte by the
+// test vector shared with Rust (signature_test.go).
 
 import (
-	"crypto/ecdh"
-	"crypto/hmac"
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/asn1"
 	"encoding/base64"
-	"encoding/binary"
 	"encoding/hex"
 	"encoding/pem"
 	"errors"
 	"fmt"
-	"hash"
-	"io"
+	"net/netip"
+	"net/url"
 	"strconv"
 	"strings"
-
-	"golang.org/x/crypto/blake2s"
-	"golang.org/x/crypto/chacha20poly1305"
+	"unicode/utf8"
 )
 
 const (
 	apiTypeHeader      = "X-Api-Type"
-	apiSignatureHeader = "X-Api-Signature"
+	apiPublicKeyHeader = "X-Api-Public-Key"
+	apiHostHeader      = "X-Api-Host"
 	apiTimestampHeader = "X-Api-Timestamp"
+	apiNonceHeader     = "X-Api-Nonce"
+	apiSignatureHeader = "X-Api-Signature"
 
-	noiseProtocolName = "Noise_IK_25519_ChaChaPoly_BLAKE2s"
-	// e (32) + encrypted s (32 + 16 tag) + encrypted empty payload (16 tag).
-	signatureLen = 96
+	// The first line of every signed message
+	// (mogh_auth_client::signature::SIGNED_REQUEST_VERSION): a
+	// signature made with the same key for anything else never
+	// verifies as a request.
+	signedRequestVersion = "mogh-signed-request-v1"
+
+	// The longest host a request is signed for: a name of 253
+	// characters, a trailing dot and a port.
+	maxHostLen = 260
 )
-
-var oidX25519 = asn1.ObjectIdentifier{1, 3, 101, 110}
 
 // b64 is the encoding mogh uses (data_encoding::BASE64): standard
 // alphabet, padded, strict.
 var b64 = base64.StdEncoding.Strict()
 
-// prologue is `{METHOD}|{path_and_query}|{timestamp}|{hex sha256(body)}`
-// (mogh_auth_client::signature::pki_auth_prologue). pathAndQuery is the
-// path Core receives, timestampMs unix milliseconds, body exactly the
-// bytes sent.
-func prologue(method, pathAndQuery string, timestampMs int64, body []byte) string {
+// signedMessage is what a request signature covers
+// (mogh_auth_client::signature::SignedRequest::message), one line
+// each, joined by `\n` without a trailing one:
+//
+//	mogh-signed-request-v1
+//	{host}
+//	{METHOD}
+//	{path_and_query}
+//	{timestamp}
+//	{nonce}
+//	{hex sha256(body)}
+//
+// Every field is signed as it is given: host is Core's as signingHost
+// derives it (the X-Api-Host value), method the request's as it is
+// sent (methods are case sensitive), pathAndQuery the path Core
+// receives, timestampMs (unix milliseconds) and nonce the values of
+// their headers, body exactly the bytes sent (none hashes as empty
+// input).
+func signedMessage(host, method, pathAndQuery string, timestampMs int64, nonce string, body []byte) string {
 	sum := sha256.Sum256(body)
-	return strings.ToUpper(method) + "|" + pathAndQuery + "|" +
-		strconv.FormatInt(timestampMs, 10) + "|" + hex.EncodeToString(sum[:])
+	return strings.Join([]string{
+		signedRequestVersion,
+		host,
+		method,
+		pathAndQuery,
+		strconv.FormatInt(timestampMs, 10),
+		nonce,
+		hex.EncodeToString(sum[:]),
+	}, "\n")
 }
 
-// parsePrivateKey reads an X25519 private key in pkcs8, PEM or base64
+// signingHost is the host requests to the Core at u (an address as
+// parseAddress reads it) are signed for and X-Api-Host names, as
+// mogh_auth_client::signature::url_host derives it: the lowercase
+// `host[:port]` of the address, without the port when it is the
+// default of the scheme. `https://Example.com/` is `example.com`,
+// `http://10.0.0.5:9120` is `10.0.0.5:9120` and `http://[::1]:80` is
+// `[::1]`; a path prefix is no part of it.
+//
+// Core derives the hosts it accepts signatures for the same way, from
+// the origins it is configured with, and goes by the host a request
+// is signed for, wherever it arrives: only this string has to match.
+// url_host reads an address by the url standard, which has one
+// spelling of a host. An IPv6 address is signed in that spelling. A
+// host the standard spells another way than the request is made to is
+// refused, rather than signed as one Core can not have (or one another
+// server answers to): a name outside of ASCII (Core has it in its
+// punycode form), and an IPv4 address written any other way than as
+// four decimal numbers.
+func signingHost(u *url.URL) (string, error) {
+	var defaultPort uint64
+	switch u.Scheme {
+	case "https":
+		defaultPort = 443
+	case "http":
+		defaultPort = 80
+	default:
+		return "", errors.New("the address must be an http:// or https:// url, eg. https://cicada.example.com")
+	}
+	// Checked before anything is lowercased: the lowercase of some
+	// characters outside of ASCII is an ASCII letter (U+0130 is `i`,
+	// the Kelvin sign U+212A `k`), and the request goes to the
+	// punycode form of the name, which is another host.
+	name := u.Hostname()
+	if !isASCII(name) {
+		return "", errors.New("the host of the address has characters outside of ASCII: write it in its punycode (xn--) form")
+	}
+	host := lowerASCII(name)
+	switch {
+	case host == "":
+		return "", errors.New("the address names no host, expected eg. https://cicada.example.com")
+	case strings.HasPrefix(u.Host, "["):
+		// An IPv6 address, which keeps its brackets.
+		addr, err := netip.ParseAddr(host)
+		if err != nil || !addr.Is6() || addr.Zone() != "" {
+			return "", errors.New("the host of the address is not an IPv6 address (one without a zone)")
+		}
+		host = "[" + ipv6Text(addr) + "]"
+	case strings.Trim(host, "abcdefghijklmnopqrstuvwxyz0123456789.-_") != "":
+		return "", errors.New("the host of the address is not a host name or ip address: " +
+			"it has other characters than letters, digits, `.`, `-` and `_`")
+	case endsInNumber(host):
+		if addr, err := netip.ParseAddr(host); err != nil || !addr.Is4() {
+			return "", errors.New("the host of the address ends in a number, which makes it an IPv4 address: " +
+				"write it as four decimal numbers, eg. 10.0.0.5")
+		}
+	}
+	if port := u.Port(); port != "" {
+		number, err := strconv.ParseUint(port, 10, 16)
+		if err != nil {
+			return "", errors.New("the port of the address is not a port number")
+		}
+		if number != defaultPort {
+			host += ":" + strconv.FormatUint(number, 10)
+		}
+	}
+	if !validHost(host) {
+		return "", fmt.Errorf("the host of the address is longer than a host name is (%d characters)", maxHostLen)
+	}
+	return host, nil
+}
+
+// validHost reports whether host has the form a request is signed for
+// and X-Api-Host names (mogh_auth_client::signature::valid_host): a
+// lowercase `host[:port]` of at most maxHostLen letters, digits, `.`,
+// `-` and `_`, and the `[`, `]` and `:` of an IPv6 address and a port.
+func validHost(host string) bool {
+	return host != "" && len(host) <= maxHostLen &&
+		strings.Trim(host, "abcdefghijklmnopqrstuvwxyz0123456789.-_:[]") == ""
+}
+
+// isASCII reports whether s has no byte outside of ASCII.
+func isASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= utf8.RuneSelf {
+			return false
+		}
+	}
+	return true
+}
+
+// lowerASCII lowercases the ASCII letters of s and nothing else:
+// strings.ToLower also changes characters outside of ASCII, some of
+// them into ASCII letters.
+func lowerASCII(s string) string {
+	b := []byte(s)
+	for i, c := range b {
+		if 'A' <= c && c <= 'Z' {
+			b[i] = c + ('a' - 'A')
+		}
+	}
+	return string(b)
+}
+
+// ipv6Text is an IPv6 address as the url standard writes it: lowercase,
+// its longest run of zero groups as `::`, and an IPv4-mapped address
+// in hex groups like any other (`::ffff:102:304`).
+func ipv6Text(addr netip.Addr) string {
+	if addr.Is4In6() {
+		b := addr.As16()
+		return fmt.Sprintf("::ffff:%x:%x", uint16(b[12])<<8|uint16(b[13]), uint16(b[14])<<8|uint16(b[15]))
+	}
+	return addr.String()
+}
+
+// endsInNumber reports whether the url standard reads a (lowercase)
+// host as an IPv4 address: its last label, a trailing dot aside, is a
+// number, decimal or 0x hexadecimal. It takes more spellings of one
+// than a request can be made to (`127.1`, `0x7f.0.0.1`, the octal
+// `010.0.0.5`).
+func endsInNumber(host string) bool {
+	host = strings.TrimSuffix(host, ".")
+	last := host[strings.LastIndexByte(host, '.')+1:]
+	if digits, ok := strings.CutPrefix(last, "0x"); ok {
+		return strings.Trim(digits, "0123456789abcdef") == ""
+	}
+	return last != "" && strings.Trim(last, "0123456789") == ""
+}
+
+// Why a private key is refused. The texts are fixed: none repeats any
+// of the key, nor what a parser says about its bytes.
+var (
+	// ErrPublicKey is CheckSigningKey's for a public key given in place
+	// of the private one.
+	ErrPublicKey = errors.New("it is a public key: set the private key of the signing key")
+	// ErrX25519Key is CheckSigningKey's for an X25519 private key, as
+	// `openssl genpkey -algorithm X25519` writes it: a key, of another
+	// algorithm than requests are signed with.
+	ErrX25519Key = errors.New("it is an X25519 key: a signing key is an Ed25519 key " +
+		"(as created on the profile page, or with `openssl genpkey -algorithm ed25519`)")
+
+	errKeyEmpty     = errors.New("the private key is empty")
+	errKeyPEM       = errors.New("the private key is not valid PEM")
+	errKeyEncoding  = errors.New("the private key is neither PEM nor base64 pkcs8 der")
+	errKeyNotPKCS8  = errors.New("the private key is not pkcs8 der")
+	errKeyTrailing  = errors.New("the private key has trailing data after its pkcs8 der")
+	errKeyAlgorithm = errors.New("the private key is not an Ed25519 key")
+	errKeyZero      = errors.New("the private key is all zero, a publicly known key")
+)
+
+// CheckSigningKey reports why s is not the private key of a signing
+// key as Config.SigningKey takes it (an Ed25519 key in pkcs8, PEM or
+// base64 der), nil when it is one. No error repeats any of s;
+// ErrX25519Key and ErrPublicKey tell the two mix-ups apart.
+func CheckSigningKey(s string) error {
+	_, err := parsePrivateKey(s)
+	return err
+}
+
+// parsePrivateKey reads an Ed25519 private key in pkcs8, PEM or base64
 // der (v1 or v2): what CreateSigningKey returns, or
-// `openssl genpkey -algorithm X25519` writes. mogh_pki also takes an
-// input of 32 characters or fewer as the raw scalar; that form (no
-// key derivation, easy to mistake for a password) is refused here.
-func parsePrivateKey(s string) ([32]byte, error) {
-	var raw [32]byte
+// `openssl genpkey -algorithm ed25519` writes. mogh_pki also takes an
+// input of 32 characters or fewer as the raw seed; that form (no key
+// derivation, easy to mistake for a password) is refused here.
+func parsePrivateKey(s string) (ed25519.PrivateKey, error) {
 	trimmed := strings.TrimSpace(s)
 	if trimmed == "" {
-		return raw, errors.New("the private key is empty")
+		return nil, errKeyEmpty
 	}
 	var der []byte
 	if strings.HasPrefix(trimmed, "-----BEGIN") {
 		block, _ := pem.Decode([]byte(trimmed))
 		if block == nil {
-			return raw, errors.New("the private key is not valid PEM")
+			return nil, errKeyPEM
 		}
 		der = block.Bytes
 	} else {
 		var err error
 		if der, err = b64.DecodeString(trimmed); err != nil {
-			return raw, errors.New("the private key is neither PEM nor base64 pkcs8 der")
+			return nil, errKeyEncoding
 		}
 	}
 	return parsePKCS8(der)
 }
 
-// oneAsymmetricKey is rfc 5958's (pkcs8 v2); v1 is the subset without
-// the optional fields.
-type oneAsymmetricKey struct {
+// pkcs8 is how every pkcs8 der starts (rfc 5958, v1 and v2 alike), read
+// for the algorithm of its key.
+type pkcs8 struct {
 	Version    int
-	Algo       pkix.AlgorithmIdentifier
+	Algorithm  pkix.AlgorithmIdentifier
 	PrivateKey []byte
-	Attributes asn1.RawValue `asn1:"optional,tag:0"`
-	PublicKey  asn1.RawValue `asn1:"optional,tag:1"`
 }
 
-func parsePKCS8(der []byte) ([32]byte, error) {
-	var raw [32]byte
-	var key oneAsymmetricKey
-	rest, err := asn1.Unmarshal(der, &key)
+var (
+	oidEd25519 = asn1.ObjectIdentifier{1, 3, 101, 112}
+	oidX25519  = asn1.ObjectIdentifier{1, 3, 101, 110}
+)
+
+// parsePKCS8 reads the Ed25519 key of a pkcs8 der (rfc 5958: v1, or v2
+// with its optional fields). The asn1 / x509 errors are not passed on:
+// they describe the bytes they met, which are the key's when it is
+// given in another form.
+func parsePKCS8(der []byte) (ed25519.PrivateKey, error) {
+	// x509 reads past trailing data: checked here.
+	var whole asn1.RawValue
+	rest, err := asn1.Unmarshal(der, &whole)
 	if err != nil {
-		return raw, fmt.Errorf("the private key is not pkcs8 der: %w", err)
+		return nil, errKeyNotPKCS8
 	}
 	if len(rest) != 0 {
-		return raw, errors.New("the private key has trailing data after its pkcs8 der")
+		return nil, errKeyTrailing
 	}
-	if !key.Algo.Algorithm.Equal(oidX25519) {
-		return raw, errors.New("the private key is not an X25519 key")
+	var head pkcs8
+	if _, err := asn1.Unmarshal(der, &head); err != nil {
+		if _, publicErr := x509.ParsePKIXPublicKey(der); publicErr == nil {
+			return nil, ErrPublicKey
+		}
+		return nil, errKeyNotPKCS8
 	}
-	var octet []byte
-	rest, err = asn1.Unmarshal(key.PrivateKey, &octet)
-	if err != nil || len(rest) != 0 {
-		return raw, errors.New("the private key's inner octet string is invalid")
+	switch {
+	case head.Algorithm.Algorithm.Equal(oidX25519):
+		return nil, ErrX25519Key
+	case !head.Algorithm.Algorithm.Equal(oidEd25519):
+		return nil, errKeyAlgorithm
 	}
-	if len(octet) != 32 {
-		return raw, fmt.Errorf("the raw private key should be 32 bytes, got %d", len(octet))
+	parsed, err := x509.ParsePKCS8PrivateKey(der)
+	key, ok := parsed.(ed25519.PrivateKey)
+	if err != nil || !ok {
+		return nil, errKeyNotPKCS8
 	}
-	copy(raw[:], octet)
-	return raw, checkScalar(raw)
+	if err := checkSeed(key.Seed()); err != nil {
+		return nil, err
+	}
+	return key, nil
 }
 
-// checkScalar refuses a key which clamps to the all zero scalar (a
-// publicly known key).
-func checkScalar(raw [32]byte) error {
-	bits := (raw[0] & 0xf8) | (raw[31] & 0x3f)
-	for _, b := range raw[1:31] {
+// checkSeed refuses the all zero seed (a publicly known key), as
+// mogh_pki does.
+func checkSeed(seed []byte) error {
+	var bits byte
+	for _, b := range seed {
 		bits |= b
 	}
 	if subtle.ConstantTimeByteEq(bits, 0) == 1 {
-		return errors.New("the private key is all zero, a publicly known key")
-	}
-	return nil
-}
-
-// parsePublicKey reads an X25519 public key in spki, PEM or base64 der
-// (Core serves it as the latter at GET /public_key).
-func parsePublicKey(s string) ([32]byte, error) {
-	var raw [32]byte
-	trimmed := strings.TrimSpace(s)
-	if trimmed == "" {
-		return raw, errors.New("the public key is empty")
-	}
-	var der []byte
-	if strings.HasPrefix(trimmed, "-----BEGIN") {
-		block, _ := pem.Decode([]byte(trimmed))
-		if block == nil {
-			return raw, errors.New("the public key is not valid PEM")
-		}
-		der = block.Bytes
-	} else {
-		var err error
-		if der, err = b64.DecodeString(trimmed); err != nil {
-			return raw, errors.New("the public key is neither PEM nor base64 spki der")
-		}
-	}
-	pub, err := x509.ParsePKIXPublicKey(der)
-	if err != nil {
-		return raw, fmt.Errorf("the public key is not spki der: %w", err)
-	}
-	x, ok := pub.(*ecdh.PublicKey)
-	if !ok || x.Curve() != ecdh.X25519() {
-		return raw, errors.New("the public key is not an X25519 key")
-	}
-	copy(raw[:], x.Bytes())
-	return raw, checkRawPublicKey(raw[:])
-}
-
-var lowOrderPoints = [][32]byte{
-	{},
-	{1},
-	{0xe0, 0xeb, 0x7a, 0x7c, 0x3b, 0x41, 0xb8, 0xae, 0x16, 0x56, 0xe3, 0xfa, 0xf1, 0x9f, 0xc4, 0x6a, 0xda, 0x09, 0x8d, 0xeb, 0x9c, 0x32, 0xb1, 0xfd, 0x86, 0x62, 0x05, 0x16, 0x5f, 0x49, 0xb8, 0x00},
-	{0x5f, 0x9c, 0x95, 0xbc, 0xa3, 0x50, 0x8c, 0x24, 0xb1, 0xd0, 0xb1, 0x55, 0x9c, 0x83, 0xef, 0x5b, 0x04, 0x44, 0x5c, 0xc4, 0x58, 0x1c, 0x8e, 0x86, 0xd8, 0x22, 0x4e, 0xdd, 0xd0, 0x9f, 0x11, 0x57},
-	{0xec, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f},
-}
-
-// checkRawPublicKey mirrors mogh_pki: 32 bytes, canonical (top bit
-// clear, below 2^255 - 19), not a low order point.
-func checkRawPublicKey(pub []byte) error {
-	if len(pub) != 32 {
-		return fmt.Errorf("the raw public key should be 32 bytes, got %d", len(pub))
-	}
-	atLeastP := pub[31] == 0x7f && pub[0] >= 0xed
-	for _, b := range pub[1:31] {
-		atLeastP = atLeastP && b == 0xff
-	}
-	if pub[31]&0x80 != 0 || atLeastP {
-		return errors.New("the public key is not a canonical X25519 encoding")
-	}
-	for _, p := range lowOrderPoints {
-		if subtle.ConstantTimeCompare(pub, p[:]) == 1 {
-			return errors.New("the public key is a low order X25519 point")
-		}
+		return errKeyZero
 	}
 	return nil
 }
 
 // spkiPublicKey is the base64 spki der public key of a private key, the
-// form Core stores and lists signing keys by.
-func spkiPublicKey(private [32]byte) (string, error) {
-	priv, err := ecdh.X25519().NewPrivateKey(private[:])
-	if err != nil {
-		return "", err
-	}
-	der, err := x509.MarshalPKIXPublicKey(priv.PublicKey())
+// form Core stores and lists signing keys by and X-Api-Public-Key
+// carries.
+func spkiPublicKey(private ed25519.PrivateKey) (string, error) {
+	der, err := x509.MarshalPKIXPublicKey(private.Public())
 	if err != nil {
 		return "", err
 	}
 	return b64.EncodeToString(der), nil
 }
 
-// symmetricState is the Noise SymmetricState (BLAKE2s, ChaChaPoly).
-type symmetricState struct {
-	ck, h, k [32]byte
-	n        uint64
-}
-
-func newBlake2s() hash.Hash {
-	h, _ := blake2s.New256(nil) // only errors on a key over 32 bytes
-	return h
-}
-
-func hmacBlake2s(key []byte, data ...[]byte) []byte {
-	m := hmac.New(newBlake2s, key)
-	for _, d := range data {
-		m.Write(d)
-	}
-	return m.Sum(nil)
-}
-
-func newSymmetricState() *symmetricState {
-	s := &symmetricState{}
-	// The protocol name is 33 bytes, longer than HASHLEN: hashed.
-	s.h = blake2s.Sum256([]byte(noiseProtocolName))
-	s.ck = s.h
-	return s
-}
-
-func (s *symmetricState) mixHash(data []byte) {
-	hh := newBlake2s()
-	hh.Write(s.h[:])
-	hh.Write(data)
-	copy(s.h[:], hh.Sum(nil))
-}
-
-// mixKey is HKDF(ck, ikm) with HMAC-BLAKE2s: ck, k = output 1, 2.
-func (s *symmetricState) mixKey(ikm []byte) {
-	temp := hmacBlake2s(s.ck[:], ikm)
-	out1 := hmacBlake2s(temp, []byte{0x01})
-	out2 := hmacBlake2s(temp, out1, []byte{0x02})
-	copy(s.ck[:], out1)
-	copy(s.k[:], out2)
-	s.n = 0
-}
-
-// nonce is 4 zero bytes, then the counter little endian.
-func (s *symmetricState) nonce() []byte {
-	var nonce [12]byte
-	binary.LittleEndian.PutUint64(nonce[4:], s.n)
-	return nonce[:]
-}
-
-func (s *symmetricState) encryptAndHash(plaintext []byte) ([]byte, error) {
-	aead, err := chacha20poly1305.New(s.k[:])
-	if err != nil {
-		return nil, err
-	}
-	c := aead.Seal(nil, s.nonce(), plaintext, s.h[:])
-	s.n++
-	s.mixHash(c)
-	return c, nil
-}
-
-func x25519(private, public []byte) ([]byte, error) {
-	priv, err := ecdh.X25519().NewPrivateKey(private)
-	if err != nil {
-		return nil, err
-	}
-	pub, err := ecdh.X25519().NewPublicKey(public)
-	if err != nil {
-		return nil, err
-	}
-	// Errors on an all zero output (a low order point).
-	return priv.ECDH(pub)
-}
-
-// handshakeMessage writes Noise IK message 1 (-> e, es, s, ss, with an
-// empty payload). ephemeral must be 32 fresh random bytes; tests fix it
-// to compare against snow's output.
-func handshakeMessage(private, serverPublic [32]byte, prologue []byte, ephemeral [32]byte) ([]byte, error) {
-	if err := checkScalar(private); err != nil {
-		return nil, err
-	}
-	if err := checkRawPublicKey(serverPublic[:]); err != nil {
-		return nil, fmt.Errorf("invalid core public key: %w", err)
-	}
-	s := newSymmetricState()
-	s.mixHash(prologue)
-	s.mixHash(serverPublic[:]) // responder pre-message: <- s
-
-	e, err := ecdh.X25519().NewPrivateKey(ephemeral[:])
-	if err != nil {
-		return nil, err
-	}
-	msg := make([]byte, 0, signatureLen)
-	// e
-	ePub := e.PublicKey().Bytes()
-	msg = append(msg, ePub...)
-	s.mixHash(ePub)
-	// es
-	dh, err := x25519(ephemeral[:], serverPublic[:])
-	if err != nil {
-		return nil, err
-	}
-	s.mixKey(dh)
-	// s
-	static, err := ecdh.X25519().NewPrivateKey(private[:])
-	if err != nil {
-		return nil, err
-	}
-	c, err := s.encryptAndHash(static.PublicKey().Bytes())
-	if err != nil {
-		return nil, err
-	}
-	msg = append(msg, c...)
-	// ss
-	if dh, err = x25519(private[:], serverPublic[:]); err != nil {
-		return nil, err
-	}
-	s.mixKey(dh)
-	// The empty payload: a 16 byte tag authenticating the transcript.
-	if c, err = s.encryptAndHash(nil); err != nil {
-		return nil, err
-	}
-	return append(msg, c...), nil
+// newNonce is an X-Api-Nonce value, new for every request: 16 random
+// bytes as 32 lowercase hex characters
+// (mogh_auth_client::signature::random_nonce). Core takes 16 to 64
+// characters of `A-Z a-z 0-9 - _`.
+func newNonce() string {
+	var raw [16]byte
+	// crypto/rand never fails: it ends the process rather than hand
+	// out anything but random bytes.
+	_, _ = rand.Read(raw[:])
+	return hex.EncodeToString(raw[:])
 }
 
 // signRequest is the X-Api-Signature value for a request (base64 of the
-// 96 byte handshake message), mogh_auth_client::signature::sign_request.
-// rng supplies the ephemeral key: crypto/rand outside tests.
-func signRequest(rng io.Reader, private, serverPublic [32]byte, method, pathAndQuery string, timestampMs int64, body []byte) (string, error) {
-	var ephemeral [32]byte
-	if _, err := io.ReadFull(rng, ephemeral[:]); err != nil {
-		return "", fmt.Errorf("failed to generate an ephemeral key: %w", err)
-	}
-	msg, err := handshakeMessage(private, serverPublic, []byte(prologue(method, pathAndQuery, timestampMs, body)), ephemeral)
-	if err != nil {
-		return "", err
-	}
-	return b64.EncodeToString(msg), nil
+// 64 byte Ed25519 signature over signedMessage),
+// mogh_auth_client::signature::sign_request. The same request signs
+// the same: the nonce (newNonce outside tests) is what makes every
+// signature differ.
+func signRequest(private ed25519.PrivateKey, host, method, pathAndQuery string, timestampMs int64, nonce string, body []byte) string {
+	message := signedMessage(host, method, pathAndQuery, timestampMs, nonce, body)
+	return b64.EncodeToString(ed25519.Sign(private, []byte(message)))
 }

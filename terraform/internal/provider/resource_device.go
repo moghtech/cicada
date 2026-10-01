@@ -73,8 +73,10 @@ func (r *deviceResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 				Required:            true,
 			},
 			"public_keys": schema.SetAttribute{
-				MarkdownDescription: "The device's public keys (base64 SPKI of an X25519 key, eg. the body of " +
-					"`openssl pkey -in device.key -pubout`), any of which authenticates its requests; at least one. " +
+				MarkdownDescription: "The device's public keys, any of which authenticates its requests; at least " +
+					"one. Each is an Ed25519 public key as the base64 of its SPKI der: 60 characters starting " +
+					"`MCowBQYDK2VwAyEA`, the line `openssl pkey -in device.key -pubout` prints between BEGIN and " +
+					"END (checked at plan time; the PEM itself is refused, as Core stores this form). " +
 					"Never reuse an onboarding key's public key: every holder of its private key (which each " +
 					"onboarding Periphery is handed) would authenticate as this device. " +
 					"A Periphery rotating its own key pair (`key_rotation_interval`) changes this list on the server, " +
@@ -82,11 +84,14 @@ func (r *deviceResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 					"(including every device with a nonzero `key_max_age_secs`).",
 				ElementType: types.StringType,
 				Required:    true,
-				// Core trims keys and drops blanks, which would leave
-				// the applied set out of step with the planned one.
+				// Core trims keys, drops blanks and stores each in its
+				// one form (400 for anything but an Ed25519 key), which
+				// would leave the applied set out of step with the
+				// planned one. devicePublicKey alone checks an element:
+				// its refusals never repeat the value.
 				Validators: []validator.Set{
 					setvalidator.SizeAtLeast(1),
-					setvalidator.ValueStringsAre(noSurroundingSpace),
+					setvalidator.ValueStringsAre(devicePublicKey{}),
 				},
 			},
 			"enabled": schema.BoolAttribute{
