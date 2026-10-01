@@ -505,15 +505,17 @@ impl Refresher {
       let refreshing = keys.clone();
       let device = loader.device.clone();
       let refreshed = match tokio::task::spawn_blocking(move || {
-        let client = device.client()?;
-        anyhow::Ok(loader.cache.refresh(&*client, &refreshing))
+        // Built once here, so that a client which can't be built
+        // fails the refresh as a whole. The fetches go through the
+        // device, which asks nothing while Core refuses it.
+        device.client()?;
+        anyhow::Ok(loader.cache.refresh(&*device, &refreshing))
       })
       .await
       {
         Ok(Ok(refreshed)) => refreshed,
         Ok(Err(e)) => {
-          // The client could not be built (Core unreachable before
-          // its public key was fetched): retry everything.
+          // The client could not be built: retry everything.
           debug!("Could not refresh loaded configuration | {e:#}");
           self.retry_later(keys, trigger);
           retry_at = Some(Instant::now() + REFRESH_ERROR_RETRY);

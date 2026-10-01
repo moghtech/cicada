@@ -5,7 +5,9 @@ use std::{ffi::OsString, path::PathBuf, time::Duration};
 use anyhow::{Context as _, anyhow};
 use cicada_client::{
   device::DeviceConfig,
-  entities::config::{empty_or_redacted, redact_unless_file},
+  entities::config::{
+    empty_or_redacted, redact_unless_file, sanitize_address,
+  },
 };
 use serde::{Deserialize, Deserializer};
 use tracing::warn;
@@ -29,7 +31,9 @@ use tracing::warn;
 #[non_exhaustive]
 pub struct Env {
   /// Address of Cicada Core. Required, either under this name or
-  /// its alias `CICADA_ADDRESS` (see [Env::core_address]).
+  /// its alias `CICADA_ADDRESS` (see [Env::core_address]). Requests
+  /// are signed for its host, so it has to be an address Core is
+  /// configured with: Core's `host`, or one of its `extra_hosts`.
   #[serde(default)]
   pub cicada_core_address: String,
   /// Alias of `CICADA_CORE_ADDRESS`, the same one periphery
@@ -44,26 +48,21 @@ pub struct Env {
   /// Core). Default: `false`.
   #[serde(default, deserialize_with = "deserialize_flag")]
   pub cicada_core_tls_insecure_skip_verify: bool,
-  /// Pin Core's public key, which request signatures are made for.
-  /// If not specified, it is retrieved from Core's `/public_key`
-  /// route, and retrieved again whenever Core refuses the device's
-  /// signature, so a new Core key pair is picked up on its own. A
-  /// pinned key never is: update it when Core's key pair changes.
-  #[serde(default)]
-  pub cicada_core_public_key: String,
   /// Seconds to wait for a connection to Core. Default: `5`.
   #[serde(default = "default_connect_timeout_secs")]
   pub cicada_core_connect_timeout_secs: u64,
   /// Seconds to wait for a Core response. Default: `10`.
   #[serde(default = "default_request_timeout_secs")]
   pub cicada_core_request_timeout_secs: u64,
-  /// Private key to use with Noise handshake to authenticate with Cicada Core.
+  /// The device's private key (Ed25519), which signs its requests to Cicada Core.
   ///
-  /// Supports openssl generated pem file, `openssl genpkey -algorithm X25519 -out private.key`.
+  /// Supports openssl generated pem file, `openssl genpkey -algorithm ed25519 -out private.key`.
   /// To load from file, use `private_key = "file:/path/to/private.key"`.
   ///
   /// If a file is specified and does not exist, will try to generate one at the path
-  /// and use it going forward. Only a `file:` key can rotate.
+  /// and use it going forward. Only a `file:` key can rotate. An
+  /// existing key file is never replaced: one which holds no
+  /// Ed25519 key is an error.
   ///
   /// Default: file:/config/keys/cperiphery.key
   #[serde(default = "default_private_key")]
@@ -282,7 +281,9 @@ impl Env {
       ("", alias) => Ok(alias),
       (canonical, alias) => {
         warn!(
-          "Both CICADA_CORE_ADDRESS and CICADA_ADDRESS are set | using CICADA_CORE_ADDRESS ({canonical}), ignoring {alias}"
+          "Both CICADA_CORE_ADDRESS and CICADA_ADDRESS are set | using CICADA_CORE_ADDRESS ({}), ignoring {}",
+          sanitize_address(canonical),
+          sanitize_address(alias)
         );
         Ok(canonical)
       }
@@ -354,7 +355,6 @@ impl Env {
       device_cidr_whitelist: self
         .cicada_device_cidr_whitelist
         .clone(),
-      core_public_key: self.cicada_core_public_key.clone(),
       key_rotation_interval: self
         .cicada_key_rotation_interval
         .clone(),
@@ -372,13 +372,18 @@ impl Env {
 impl std::fmt::Debug for Env {
   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
     f.debug_struct("Env")
-      .field("cicada_core_address", &self.cicada_core_address)
-      .field("cicada_address", &self.cicada_address)
+      .field(
+        "cicada_core_address",
+        &sanitize_address(&self.cicada_core_address),
+      )
+      .field(
+        "cicada_address",
+        &sanitize_address(&self.cicada_address),
+      )
       .field(
         "cicada_core_tls_insecure_skip_verify",
         &self.cicada_core_tls_insecure_skip_verify,
       )
-      .field("cicada_core_public_key", &self.cicada_core_public_key)
       .field(
         "cicada_core_connect_timeout_secs",
         &self.cicada_core_connect_timeout_secs,

@@ -38,6 +38,7 @@ use cicada_client::{
     },
     ws::{ChangeEvent, MountInfo, MountKind},
   },
+  device::Device,
   entities::{device::DEVICE_KEY_EXPIRED, filesystem::FilesystemId},
   reqwest::StatusCode,
 };
@@ -257,6 +258,40 @@ pub(crate) trait Fetch {
     &self,
     environments: &[String],
   ) -> anyhow::Result<(String, bool)>;
+}
+
+/// Through the device ([Device::request]): while Core refuses it,
+/// its loads do not each go on asking (every refused request counts
+/// against the address the device shares).
+impl Fetch for Device {
+  fn file(
+    &self,
+    key: &Key,
+    known_id: Option<&FilesystemId>,
+  ) -> anyhow::Result<(FilesystemId, Zeroizing<String>)> {
+    self.request(|client| client.file(key, known_id))
+  }
+
+  fn env_file(
+    &self,
+    environments: &[String],
+  ) -> anyhow::Result<Zeroizing<String>> {
+    self.request(|client| client.env_file(environments))
+  }
+
+  fn env_vars(
+    &self,
+    environments: &[String],
+  ) -> anyhow::Result<Vec<EnvVar>> {
+    self.request(|client| client.env_vars(environments))
+  }
+
+  fn fingerprint(
+    &self,
+    environments: &[String],
+  ) -> anyhow::Result<(String, bool)> {
+    self.request(|client| client.fingerprint(environments))
+  }
 }
 
 impl Fetch for CicadaClient {

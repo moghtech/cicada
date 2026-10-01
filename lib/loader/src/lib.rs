@@ -95,7 +95,7 @@ use std::{
 use anyhow::Context as _;
 use cicada_client::{
   CicadaClient,
-  device::{Device, MaxAge},
+  device::{Device, DeviceConfig, MaxAge},
 };
 
 mod background;
@@ -147,6 +147,14 @@ static LOADER: OnceLock<Loader> = OnceLock::new();
 /// config library loading several paths from several threads) wait
 /// for the one in flight instead of each onboarding.
 static INIT: Mutex<()> = Mutex::new(());
+/// The device of an initialization Core did not let through, with
+/// the configuration it was made from. The next load goes on with
+/// it, so what it knows of Core's answers is not asked for again: a
+/// recovery key Core refused, an answer which still stands. Every
+/// refusal counts against the address of this process, and a load
+/// which is tried again in a loop would use them up.
+static STARTED: Mutex<Option<(DeviceConfig, Arc<Device>)>> =
+  Mutex::new(None);
 
 /// Loads the file at `path` from Cicada, interpolated with the
 /// given secret environments (in order, later ones winning on
@@ -219,10 +227,7 @@ pub(crate) fn loader() -> anyhow::Result<&'static Loader> {
   }
   let env = Env::from_env()?;
   let sync_interval = env.sync_interval()?;
-  let device = Arc::new(
-    Device::new(env.device_config()?, background::SHUTDOWN.clone())
-      .context("Invalid CICADA_... environment")?,
-  );
+  let device = started_device(env.device_config()?)?;
   // A key rotation a previous run left half done is finished first,
   // and a key already past its interval (or near its expiry)
   // rotated, over plain http, before anything else. A short lived
@@ -230,6 +235,7 @@ pub(crate) fn loader() -> anyhow::Result<&'static Loader> {
   // where it rotates. Quiet when the device is not onboarded yet.
   let startup_max_age = device.rotation_startup_blocking();
   device.ensure_access()?;
+  *STARTED.lock().unwrap_or_else(|e| e.into_inner()) = None;
   let loader = LOADER.get_or_init(|| Loader {
     env,
     device,
@@ -243,6 +249,27 @@ pub(crate) fn loader() -> anyhow::Result<&'static Loader> {
     background::auto_start();
   }
   Ok(loader)
+}
+
+/// The device of `config`: the one an earlier initialization made
+/// (which Core did not let through), unless the environment changed
+/// since, or the key file did.
+fn started_device(
+  config: DeviceConfig,
+) -> anyhow::Result<Arc<Device>> {
+  let mut started = STARTED.lock().unwrap_or_else(|e| e.into_inner());
+  if let Some((started, device)) = &*started
+    && *started == config
+    && device.key_file_is_current()
+  {
+    return Ok(device.clone());
+  }
+  let device = Arc::new(
+    Device::new(config.clone(), background::SHUTDOWN.clone())
+      .context("Invalid CICADA_... environment")?,
+  );
+  *started = Some((config, device.clone()));
+  Ok(device)
 }
 
 impl Loader {
@@ -282,11 +309,10 @@ impl Loader {
     {
       return Ok(contents.to_string());
     }
-    let client = self.device.client()?;
     let known_id = self.cache.filesystem_id(&key);
     let ticket = self.cache.ticket();
     let (filesystem_id, contents) =
-      client.file(&key, known_id.as_ref())?;
+      self.device.file(&key, known_id.as_ref())?;
     let result = contents.to_string();
     if self.cache.store_file(
       key.clone(),
@@ -310,9 +336,8 @@ impl Loader {
     {
       return Ok(contents.to_string());
     }
-    let client = self.device.client()?;
     let ticket = self.cache.ticket();
-    let contents = client.env_file(key.environments())?;
+    let contents = self.device.env_file(key.environments())?;
     let result = contents.to_string();
     if self.cache.store_env(
       key.clone(),
@@ -337,9 +362,8 @@ impl Loader {
     {
       return Ok(vars);
     }
-    let client = self.device.client()?;
     let ticket = self.cache.ticket();
-    let vars = client.env_vars(key.environments())?;
+    let vars = self.device.env_vars(key.environments())?;
     if self.cache.store_env(
       key.clone(),
       ticket,
@@ -361,4 +385,92 @@ fn no_environments(environments: &[String]) -> anyhow::Result<()> {
     );
   }
   Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  /// A device Core did not let through is the one the next load
+  /// goes on with (what Core answered it is not asked for again),
+  /// unless the environment changed since.
+  #[test]
+  fn a_started_device_is_kept_for_the_next_load() {
+    let config = |name: &str| DeviceConfig {
+      core_address: String::from("http://127.0.0.1:1"),
+      private_key: String::from("a-key-of-the-loader-tests"),
+      device_name: name.to_string(),
+      ..DeviceConfig::default()
+    };
+    let first = started_device(config("first")).unwrap();
+    let again = started_device(config("first")).unwrap();
+    assert!(Arc::ptr_eq(&first, &again));
+    // Another onboarding key, name, address: another device.
+    let other = started_device(config("other")).unwrap();
+    assert!(!Arc::ptr_eq(&first, &other));
+    assert!(Arc::ptr_eq(
+      &other,
+      &started_device(config("other")).unwrap()
+    ));
+    // A key file replaced behind the device (a key restored from a
+    // backup while the application keeps trying): the next load
+    // starts on what the file holds, as a restart would.
+    let dir = std::env::temp_dir()
+      .join(format!("cicada-loader-started-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let key_file = dir.join("loader.key");
+    let on_file = DeviceConfig {
+      private_key: format!("file:{}", key_file.display()),
+      ..config("on-file")
+    };
+    let first = started_device(on_file.clone()).unwrap();
+    assert!(Arc::ptr_eq(
+      &first,
+      &started_device(on_file.clone()).unwrap()
+    ));
+    let public_key = first.keys().load().public.clone();
+    std::fs::remove_file(&key_file).unwrap();
+    let replaced = started_device(on_file.clone()).unwrap();
+    assert!(!Arc::ptr_eq(&first, &replaced));
+    assert_ne!(replaced.keys().load().public, public_key);
+    assert!(Arc::ptr_eq(
+      &replaced,
+      &started_device(on_file.clone()).unwrap()
+    ));
+    // The same where the file holds another key now.
+    let other_file = dir.join("other.key");
+    let other = Device::new(
+      DeviceConfig {
+        private_key: format!("file:{}", other_file.display()),
+        ..config("other-file")
+      },
+      background::SHUTDOWN.clone(),
+    )
+    .unwrap();
+    std::fs::copy(&other_file, &key_file).unwrap();
+    let restored = started_device(on_file.clone()).unwrap();
+    assert!(!Arc::ptr_eq(&replaced, &restored));
+    assert_eq!(
+      restored.keys().load().public,
+      other.keys().load().public
+    );
+    assert!(Arc::ptr_eq(
+      &restored,
+      &started_device(on_file.clone()).unwrap()
+    ));
+
+    // An environment no device can be made from is an error, and
+    // not kept.
+    let invalid = DeviceConfig {
+      core_address: String::new(),
+      ..on_file.clone()
+    };
+    assert!(started_device(invalid).is_err());
+    assert!(Arc::ptr_eq(
+      &restored,
+      &started_device(on_file).unwrap()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+  }
 }

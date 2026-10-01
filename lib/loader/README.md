@@ -103,9 +103,14 @@ for the process lifetime.
 ```sh
 # The address of Cicada Core API. `CICADA_ADDRESS` is an accepted
 # alias; when both are set, `CICADA_CORE_ADDRESS` wins (with a warning).
+# Requests are signed for its host, so it has to be an address Core
+# is configured with: its `host`, or one of its `extra_hosts`.
 CICADA_ADDRESS=https://cicada.example.com
+# The device key (Ed25519), generated when the file is missing.
 # Mount /config/keys to the app container for auth persistence.
-# Only a `file:` key can rotate. Default: file:/config/keys/cperiphery.key
+# Only a `file:` key can rotate. An existing key file is never
+# replaced: one holding no Ed25519 key is an error.
+# Default: file:/config/keys/cperiphery.key
 CICADA_PRIVATE_KEY=file:/config/keys/cperiphery.key
 # The same as CICADA_PRIVATE_KEY=file:<path>.
 CICADA_PRIVATE_KEY_FILE=/config/keys/cperiphery.key
@@ -163,11 +168,6 @@ CICADA_SYNC_INTERVAL=
 # Websocket liveness and reconnection, in seconds. Defaults: 50, 300
 CICADA_WS_SILENCE_TIMEOUT_SECS=50
 CICADA_WS_RECONNECT_MAX_BACKOFF_SECS=300
-# Core's public key, to skip fetching it from Core's /public_key.
-# Default: fetched, and fetched again whenever Core refuses a
-# signature (a new Core key pair needs no change). A pinned key must
-# be updated when Core's key pair changes.
-CICADA_CORE_PUBLIC_KEY=
 # Skip TLS certificate validation of Core. Testing only: Core is then
 # not authenticated at all. Default: false
 CICADA_CORE_TLS_INSECURE_SKIP_VERIFY=false
