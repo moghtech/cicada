@@ -11,17 +11,20 @@ import {
   signingKeyError,
 } from "./cicada";
 
-/** A PKCS#8 v1 X25519 private key (base64 der, as Core's Create
- * Signing Key returns it). */
+/** A PKCS#8 v1 Ed25519 private key (base64 der, as Core's Create
+ * Signing Key returns it): the example key of RFC 8410. */
 const PRIVATE =
-  "MC4CAQAwBQYDK2VuBCIEIP8bd52uKstjL1QZat+i5Y/aABuKKexAWH2sPRlzXvsA";
-/** The same key as PKCS#8 v2 (carrying a public key too). */
+  "MC4CAQAwBQYDK2VwBCIEINTuctv5E1hK1bbY8fdp+K06/nwoy/HU++CXqI9EdVhC";
+/** The same key as PKCS#8 v2 (carrying the public key too). */
 const PRIVATE_V2 =
-  "MFECAQEwBQYDK2VuBCIEIP8bd52uKstjL1QZat+i5Y/aABuKKexAWH2sPRlzXvsAgSEAAAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
-/** An Ed25519 PKCS#8 key: not a signing key's (X25519). */
-const ED25519 =
-  "MC4CAQAwBQYDK2VwBCIEIP8bd52uKstjL1QZat+i5Y/aABuKKexAWH2sPRlzXvsA";
-const PUBLIC = "MCowBQYDK2VuAyEAzeht0snXPC7NAZFi+Q4/JN8XPi57G0mbXQmHQDgnEmA=";
+  "MFECAQEwBQYDK2VwBCIEINTuctv5E1hK1bbY8fdp+K06/nwoy/HU++CXqI9EdVhCgSEAGb9ECWmEzf6FQbrBZ9w7lshQhqowtrbLDFw4rXAxZuE=";
+const PUBLIC = "MCowBQYDK2VwAyEAGb9ECWmEzf6FQbrBZ9w7lshQhqowtrbLDFw4rXAxZuE=";
+/** An X25519 PKCS#8 key, which Core refuses, and its
+ * public key. */
+const X25519 =
+  "MC4CAQAwBQYDK2VuBCIEIP8bd52uKstjL1QZat+i5Y/aABuKKexAWH2sPRlzXvsA";
+const X25519_PUBLIC =
+  "MCowBQYDK2VuAyEAwRo9XrP09PWCyhRx4XU6CTS25fUbwYrhYRDHVidVOnw=";
 
 const pem = (label: string, body: string) =>
   `-----BEGIN ${label}-----\n${body}\n-----END ${label}-----\n`;
@@ -79,10 +82,17 @@ describe("signingKeyError", () => {
     ["a 32 character raw key", "a".repeat(32), /raw key/],
     ["a public key PEM", pem("PUBLIC KEY", PUBLIC), /public key/],
     ["a public key", PUBLIC, /public key/],
-    ["an EC key", pem("EC PRIVATE KEY", PRIVATE), /PKCS#8 X25519/],
+    ["an X25519 public key", X25519_PUBLIC, /public key/],
+    ["an EC key", pem("EC PRIVATE KEY", PRIVATE), /PKCS#8 Ed25519/],
     ["an encrypted key", pem("ENCRYPTED PRIVATE KEY", PRIVATE), /PKCS#8/],
-    ["an Ed25519 key", ED25519, /Not an X25519/],
-    ["not base64", "!".repeat(48), /Not an X25519/],
+    // A signing key from before: a new one is needed.
+    ["an X25519 key", X25519, /Ed25519 keys\..*new signing key/],
+    [
+      "an X25519 key PEM",
+      pem("PRIVATE KEY", X25519),
+      /Ed25519 keys\..*new signing key/,
+    ],
+    ["not base64", "!".repeat(48), /Not an Ed25519/],
     ["an api key", "K_abc_K:S_secret_S", /API key/],
     ["an api secret", "S_secret123456789012345678901234567_S", /API key/],
   ])("refuses %s", (_, value, message) => {
@@ -101,6 +111,8 @@ describe("looksLikeSecret", () => {
     ["a private key PEM", pem("PRIVATE KEY", PRIVATE)],
     ["a one line PEM", pem("PRIVATE KEY", PRIVATE).replace(/\n/g, "")],
     ["any PEM block", pem("EC PRIVATE KEY", PRIVATE)],
+    // Not a signing key's anymore, but a private key all the same.
+    ["an X25519 private key", X25519],
   ])("flags %s", (_, value) => expect(looksLikeSecret(value)).toBe(true));
 
   it.each([

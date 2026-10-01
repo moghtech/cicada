@@ -3,7 +3,7 @@ import {
   type AuthMode,
   type KindAuthModes,
 } from "@/lib/kind-modules";
-import { X25519_SPKI_PREFIX } from "@/lib/signing-key";
+import { ED25519_SPKI_PREFIX, X25519_SPKI_PREFIX } from "@/lib/signing-key";
 
 /** Cicada providers (another Cicada Core as a secret provider or a
  * filesystem provider) authenticate as a user of the remote Core,
@@ -56,20 +56,30 @@ export function apiSecretError(value: string): string | null {
 }
 
 const SIGNING_KEY_FORMAT =
-  "Not an X25519 private key: paste the signing key's private key (base64 PKCS#8, as the remote's Create Signing Key shows it, or PEM)";
+  "Not an Ed25519 private key: paste the signing key's private key (base64 PKCS#8, as the remote's Create Signing Key shows it, or PEM)";
 
 const PUBLIC_KEY = "This is a public key: paste the signing key's private key";
 
-/** The DER of a PKCS#8 X25519 private key after its version: the
- * algorithm identifier (id-X25519, 1.3.101.110), then the private
- * key octet string wrapping the 32 byte key. */
+const X25519_KEY =
+  "This is an X25519 key: signing keys are Ed25519 keys. Create a new signing key on the remote Core, and paste its private key";
+
+/** The DER of a PKCS#8 Ed25519 private key after its version: the
+ * algorithm identifier (id-Ed25519, 1.3.101.112), then the private
+ * key octet string wrapping the 32 byte seed. */
+const ED25519_PKCS8_KEY_HEADER = [
+  0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
+];
+
+/** The same header of an X25519 private key (id-X25519,
+ * 1.3.101.110), as signing keys were before: only the last byte of
+ * the OID differs. */
 const X25519_PKCS8_KEY_HEADER = [
   0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x6e, 0x04, 0x22, 0x04, 0x20,
 ];
 
-/** Whether `base64` decodes to a PKCS#8 X25519 private key (v1, or
- * v2 carrying the public key too). */
-function isX25519Pkcs8(base64: string): boolean {
+/** Whether `base64` decodes to a PKCS#8 private key (v1, or v2
+ * carrying the public key too) with `header` after its version. */
+function isPkcs8(base64: string, header: number[]): boolean {
   let der: string;
   try {
     der = atob(base64);
@@ -85,15 +95,16 @@ function isX25519Pkcs8(base64: string): boolean {
   if (bytes[at + 2] !== 0x00 && bytes[at + 2] !== 0x01) return false;
   at += 3;
   return (
-    X25519_PKCS8_KEY_HEADER.every((byte, i) => bytes[at + i] === byte) &&
-    bytes.length >= at + X25519_PKCS8_KEY_HEADER.length + 32
+    header.every((byte, i) => bytes[at + i] === byte) &&
+    bytes.length >= at + header.length + 32
   );
 }
 
 /** The validation error of a signing key's private key: base64
  * PKCS#8 der, PEM, or PEM whose line breaks were lost on paste. A
  * raw key (32 characters or fewer) is refused, and so is a public
- * key or an api key. */
+ * key or an api key. An X25519 key is told that a new signing key
+ * is needed. */
 export function signingKeyError(value: string): string | null {
   const trimmed = value.trim();
   if (
@@ -111,29 +122,37 @@ export function signingKeyError(value: string): string | null {
     const label = rest.slice(0, end).trim();
     if (label === "PUBLIC KEY") return PUBLIC_KEY;
     if (label !== "PRIVATE KEY") {
-      return "Not a PKCS#8 X25519 private key: expected -----BEGIN PRIVATE KEY-----";
+      return "Not a PKCS#8 Ed25519 private key: expected -----BEGIN PRIVATE KEY-----";
     }
     body = rest.slice(end + "-----".length).split("-----END")[0];
   }
-  body = body.replace(/\s+/g, "");
+  // As Core reads it: without ASCII whitespace. Any other space (a
+  // no-break space pasted along) is part of what Core refuses.
+  body = body.replace(/[ \t\n\f\r]+/g, "");
   if (body.length <= 32) {
     return "A raw key is not accepted: paste the signing key's private key (base64 PKCS#8, or PEM)";
   }
-  if (body.startsWith(X25519_SPKI_PREFIX)) return PUBLIC_KEY;
-  return isX25519Pkcs8(body) ? null : SIGNING_KEY_FORMAT;
+  if (
+    body.startsWith(ED25519_SPKI_PREFIX) ||
+    body.startsWith(X25519_SPKI_PREFIX)
+  ) {
+    return PUBLIC_KEY;
+  }
+  if (isPkcs8(body, X25519_PKCS8_KEY_HEADER)) return X25519_KEY;
+  return isPkcs8(body, ED25519_PKCS8_KEY_HEADER) ? null : SIGNING_KEY_FORMAT;
 }
 
 /** Whether a `credential_id` input holds what looks like a secret:
  * an api secret (`S_…_S`, or the whole key with it), a PEM block or
- * a signing key's private key, pasted into the wrong field. Such a
- * value never reaches a persisted draft, whatever the kind. */
+ * a signing key's private key (an X25519 one too), pasted into the
+ * wrong field. Such a value never reaches a
+ * persisted draft, whatever the kind. */
 export function looksLikeSecret(value: string | null | undefined): boolean {
   const trimmed = value?.trim() ?? "";
   if (!trimmed) return false;
-  return (
-    /^S_|:S_|_KS_|-----BEGIN /.test(trimmed) ||
-    signingKeyError(trimmed) === null
-  );
+  if (/^S_|:S_|_KS_|-----BEGIN /.test(trimmed)) return true;
+  const error = signingKeyError(trimmed);
+  return error === null || error === X25519_KEY;
 }
 
 /** The validation error of an inline Cicada credential in `mode`. */
@@ -213,7 +232,7 @@ export const CICADA_AUTH: KindAuthModes = {
     ApiKey:
       "Authenticate as the remote user with one of its API keys (its Profile on the remote Core). Core exchanges the key for short-lived API tokens.",
     SigningKey:
-      "Authenticate as the remote user with one of its signing keys (its Profile on the remote Core): every request is signed, and nothing reusable leaves this Core. Both Cores' clocks must agree (run NTP).",
+      "Authenticate as the remote user with one of its signing keys (its Profile on the remote Core): every request is signed, and nothing reusable leaves this Core. The remote Core must be configured with this endpoint's address (its host, or one of its extra_hosts), and both Cores' clocks must agree (run NTP).",
   },
   labels: {
     ApiKey: {

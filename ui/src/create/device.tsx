@@ -8,6 +8,7 @@ import { Plus } from "lucide-react";
 import GroupMultiSelector from "@/components/group-multi-selector";
 import CidrWhitelistInput from "@/components/cidr-whitelist-input";
 import { keyMaxAgeOptions } from "@/components/key-max-age-selector";
+import { publicKeyValue, requiredPublicKeyError } from "@/lib/signing-key";
 
 export default function CreateDevice() {
   const [opened, { open, close, toggle }] = useDisclosure(false);
@@ -70,7 +71,7 @@ function CreateDeviceForm({ close }: { close: () => void }) {
     validate: {
       name: (name) => (name.length ? null : "Name cannot be empty"),
       public_key: (public_key: string) =>
-        public_key.length === 60 ? null : "Public key should be 60 characters",
+        requiredPublicKeyError(public_key, "device"),
     },
   });
 
@@ -84,7 +85,7 @@ function CreateDeviceForm({ close }: { close: () => void }) {
           onSubmit={form.onSubmit(({ public_key, key_max_age_secs, ...form }) =>
             mutate({
               ...form,
-              public_keys: [public_key],
+              public_keys: [publicKeyValue(public_key)],
               key_max_age_secs: Number(key_max_age_secs),
             }),
           )}

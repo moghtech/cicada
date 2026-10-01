@@ -5,6 +5,7 @@ import KeyMaxAgeSelector from "@/components/key-max-age-selector";
 import LogsSection from "@/components/logs-table";
 import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
+import { publicKeyError, publicKeyValue } from "@/lib/signing-key";
 import { ActionIcon, Group, Text, TextInput } from "@mantine/core";
 import { notifications } from "@mantine/notifications";
 import { Save } from "lucide-react";
@@ -120,6 +121,7 @@ export default function OnboardingKeyPage() {
               w={550}
               maw="90vw"
               value={publicKey}
+              error={publicKeyError(publicKey ?? "", "onboarding key")}
               onChange={(e) => setPublicKey(e.target.value)}
             />
 
@@ -128,10 +130,14 @@ export default function OnboardingKeyPage() {
                 publicKey &&
                 updateOnboardingKey({
                   id: onboardingKey.id,
-                  public_key: publicKey,
+                  public_key: publicKeyValue(publicKey),
                 })
               }
-              disabled={!publicKey || publicKey === onboardingKey.public_key}
+              disabled={
+                !publicKey?.trim() ||
+                publicKey === onboardingKey.public_key ||
+                publicKeyError(publicKey, "onboarding key") !== null
+              }
             >
               <Save size="1rem" />
             </ActionIcon>

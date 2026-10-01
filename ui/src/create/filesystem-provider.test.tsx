@@ -146,7 +146,7 @@ describe("CreateFilesystemProvider host paths", () => {
 
 describe("CreateFilesystemProvider Cicada kind", () => {
   const SIGNING_KEY =
-    "MC4CAQAwBQYDK2VuBCIEIP8bd52uKstjL1QZat+i5Y/aABuKKexAWH2sPRlzXvsA";
+    "MC4CAQAwBQYDK2VwBCIEINTuctv5E1hK1bbY8fdp+K06/nwoy/HU++CXqI9EdVhC";
 
   /** A restored Cicada draft (the credential is never persisted). */
   const cicadaDraft = (over: object = {}) =>

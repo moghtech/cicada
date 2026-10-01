@@ -5,6 +5,7 @@ import InlineCode from "@/components/inline-code";
 import { useInvalidate } from "@/lib/hooks";
 import {
   publicKeyError,
+  publicKeyValue,
   signingKeySnippet,
   type SnippetKind,
 } from "@/lib/signing-key";
@@ -107,7 +108,7 @@ function CreateSigningKeyForm({ close }: { close: () => void }) {
           : name.length > MAX_SIGNING_KEY_NAME_LENGTH
             ? `Name can be at most ${MAX_SIGNING_KEY_NAME_LENGTH} characters`
             : null,
-      public_key: publicKeyError,
+      public_key: (public_key: string) => publicKeyError(public_key),
     },
   });
 
@@ -128,7 +129,7 @@ function CreateSigningKeyForm({ close }: { close: () => void }) {
                 name,
                 expires: expiresTimestamp(expires),
                 cidr_whitelist,
-                public_key: public_key.trim(),
+                public_key: publicKeyValue(public_key),
               }),
           )}
         />
@@ -164,12 +165,12 @@ function CreateSigningKeyForm({ close }: { close: () => void }) {
             shown once). Or keep the private key on your machine and paste the
             public key of a pair you generated:{" "}
             <InlineCode>
-              openssl genpkey -algorithm X25519 -out cicada.key
+              openssl genpkey -algorithm ed25519 -out cicada.key
             </InlineCode>
             , then <InlineCode>openssl pkey -in cicada.key -pubout</InlineCode>.
           </>
         }
-        placeholder="MCowBQYDK2VuAyEA… or -----BEGIN PUBLIC KEY-----"
+        placeholder="MCowBQYDK2VwAyEA… or -----BEGIN PUBLIC KEY-----"
         autosize
         minRows={2}
         maxRows={5}
@@ -189,8 +190,7 @@ function CreateSigningKeyForm({ close }: { close: () => void }) {
 }
 
 /** The new key: the private key when Core generated it (never
- * retrievable again), Core's public key requests are signed for,
- * and how a client uses them. */
+ * retrievable again), and how a client uses it. */
 function CreatedSigningKey({
   created,
   close,
@@ -227,7 +227,9 @@ function CreatedSigningKey({
       )}
       <Text size="sm" c="dimmed">
         Clients sign each request with the private key to authenticate. The
-        private key itself is never transmitted directly.
+        private key itself is never transmitted directly. A request is signed
+        for the address the client reaches Core at, which has to be Core&apos;s
+        host or one of its extra_hosts.
       </Text>
       <Group justify="space-between">
         <SegmentedControl

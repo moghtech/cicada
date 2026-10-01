@@ -32,7 +32,7 @@ vi.mock("cicada_client", async (importOriginal) => {
 const DRAFT_KEY = "create-key-provider-draft-v1";
 
 const SIGNING_KEY =
-  "MC4CAQAwBQYDK2VuBCIEIP8bd52uKstjL1QZat+i5Y/aABuKKexAWH2sPRlzXvsA";
+  "MC4CAQAwBQYDK2VwBCIEINTuctv5E1hK1bbY8fdp+K06/nwoy/HU++CXqI9EdVhC";
 
 beforeAll(installDomShims);
 afterEach(() => {

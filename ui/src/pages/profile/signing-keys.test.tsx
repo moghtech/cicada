@@ -33,7 +33,7 @@ const KEY: Types.SigningKeyRecord = {
   id: "sigkey_1",
   user: "me",
   name: "terraform",
-  public_key: "MCowBQYDK2VuAyEAwRo9XrP09PWCyhRx4XU6CTS25fUbwYrhYRDHVidVOnw=",
+  public_key: "MCowBQYDK2VwAyEAGb9ECWmEzf6FQbrBZ9w7lshQhqowtrbLDFw4rXAxZuE=",
   enabled: true,
   cidr_whitelist: ["10.0.0.0/8"],
   created_at: "2026-09-25T10:00:00Z",
@@ -64,8 +64,8 @@ describe("SigningKeyTable", () => {
     serve();
     renderApp(<SigningKeyTable />);
     const row = (await screen.findByText("terraform")).closest("tr")!;
-    // Every X25519 key opens with the same 16 characters.
-    expect(within(row).getByText("…wRo9XrP09PWC…")).toBeInTheDocument();
+    // Every Ed25519 key opens with the same 16 characters.
+    expect(within(row).getByText("…Gb9ECWmEzf6F…")).toBeInTheDocument();
     expect(within(row).getByText("10.0.0.0/8")).toBeInTheDocument();
     expect(mocks.read).toHaveBeenCalledWith("ListSigningKeys", {
       limit: 30,

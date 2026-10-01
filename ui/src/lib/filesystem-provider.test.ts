@@ -182,7 +182,7 @@ describe("planFilesystemProviderSave", () => {
 
 describe("planFilesystemProviderSave for Cicada providers", () => {
   const SIGNING_KEY =
-    "MC4CAQAwBQYDK2VuBCIEIP8bd52uKstjL1QZat+i5Y/aABuKKexAWH2sPRlzXvsA";
+    "MC4CAQAwBQYDK2VwBCIEINTuctv5E1hK1bbY8fdp+K06/nwoy/HU++CXqI9EdVhC";
   /** A Cicada provider in signing key mode, holding its key inline. */
   const cicada = (
     over: Partial<Types.FilesystemProviderRecord> = {},

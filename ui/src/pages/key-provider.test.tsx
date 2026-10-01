@@ -371,7 +371,7 @@ describe("KeyProviderPage Cicada providers", () => {
   } as Types.KeyProviderRecord;
 
   const SIGNING_KEY =
-    "MC4CAQAwBQYDK2VuBCIEIP8bd52uKstjL1QZat+i5Y/aABuKKexAWH2sPRlzXvsA";
+    "MC4CAQAwBQYDK2VwBCIEINTuctv5E1hK1bbY8fdp+K06/nwoy/HU++CXqI9EdVhC";
 
   /** A select's input, by the value it shows (its hidden input
    * holds the value too). */

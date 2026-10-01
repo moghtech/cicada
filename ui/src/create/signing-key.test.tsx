@@ -30,10 +30,13 @@ vi.mock("cicada_client", async (importOriginal) => {
   };
 });
 
-// A throwaway X25519 pair.
+// A throwaway Ed25519 pair (the example key of RFC 8410).
 const PRIVATE =
-  "MC4CAQAwBQYDK2VuBCIEIP8bd52uKstjL1QZat+i5Y/aABuKKexAWH2sPRlzXvsA";
-const PUBLIC = "MCowBQYDK2VuAyEAwRo9XrP09PWCyhRx4XU6CTS25fUbwYrhYRDHVidVOnw=";
+  "MC4CAQAwBQYDK2VwBCIEINTuctv5E1hK1bbY8fdp+K06/nwoy/HU++CXqI9EdVhC";
+const PUBLIC = "MCowBQYDK2VwAyEAGb9ECWmEzf6FQbrBZ9w7lshQhqowtrbLDFw4rXAxZuE=";
+// An X25519 public key, which Core refuses.
+const X25519_PUBLIC =
+  "MCowBQYDK2VuAyEAwRo9XrP09PWCyhRx4XU6CTS25fUbwYrhYRDHVidVOnw=";
 
 beforeAll(installDomShims);
 afterEach(() => {
@@ -115,6 +118,25 @@ describe("CreateSigningKey", () => {
     fireEvent.change(publicKeyInput(), { target: { value: PRIVATE } });
 
     expect(await screen.findByText(/^This is a private key/)).toBeVisible();
+    await waitFor(() => expect(submit()).toBeDisabled());
+    fireEvent.submit(submit().closest("form")!);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(mocks.manage).not.toHaveBeenCalled();
+  });
+
+  it("tells a pasted X25519 public key that signing keys are Ed25519 keys", async () => {
+    await openForm();
+    // The hint generates the key pair Core takes.
+    expect(
+      screen.getByText("openssl genpkey -algorithm ed25519 -out cicada.key"),
+    ).toBeVisible();
+    fireEvent.change(publicKeyInput(), { target: { value: X25519_PUBLIC } });
+
+    expect(
+      await screen.findByText(
+        /^This is an X25519 key: signing keys are Ed25519 keys/,
+      ),
+    ).toBeVisible();
     await waitFor(() => expect(submit()).toBeDisabled());
     fireEvent.submit(submit().closest("form")!);
     await new Promise((resolve) => setTimeout(resolve, 20));

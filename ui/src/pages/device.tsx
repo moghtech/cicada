@@ -10,6 +10,7 @@ import LogsSection from "@/components/logs-table";
 import CreateRecoveryKey from "@/create/recovery-key";
 import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
+import { publicKeyError, publicKeyValue } from "@/lib/signing-key";
 import {
   ActionIcon,
   Badge,
@@ -274,7 +275,17 @@ export default function DevicePage() {
             }}
             update={update}
             setUpdate={setUpdate}
-            onSave={() => updateDevice({ id: device.id, ...update })}
+            onSave={() => {
+              // As Core stores them: a pasted PEM by its body.
+              const { public_keys } = update as { public_keys?: string[] };
+              return updateDevice({
+                id: device.id,
+                ...update,
+                ...(public_keys && {
+                  public_keys: public_keys.map(publicKeyValue),
+                }),
+              });
+            }}
             disabled={false}
             groups={{
               "": [
@@ -399,6 +410,7 @@ function PublicKeysInput({
             value={key}
             placeholder="Enter public key"
             ff="monospace"
+            error={publicKeyError(key, "device")}
             description={saved && <PublicKeyDates publicKey={saved} />}
             inputWrapperOrder={["input", "description"]}
             onChange={(e) =>
