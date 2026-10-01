@@ -24,6 +24,8 @@
 //! without touching them.
 
 mod access;
+#[cfg(test)]
+mod core_tests;
 pub mod link;
 mod onboard;
 mod recover;
@@ -36,10 +38,9 @@ use std::{
 };
 
 use mogh_error::anyhow::{self, Context as _};
-use mogh_pki::{PkiKind, RotatableKeyPair, SpkiPublicKey};
+use mogh_pki::{PkiKind, RotatableKeyPair, WrongKeyAlgorithm};
 
 pub use access::core_unreachable;
-pub(crate) use access::key_expired;
 pub use link::{Link, LinkHooks};
 pub use rotation::MaxAge;
 pub use shutdown::Shutdown;
@@ -48,7 +49,8 @@ use crate::{
   CicadaClient,
   entities::ClientType,
   entities::config::{
-    empty_or_redacted, periphery::PeripheryConfig, redact_unless_file,
+    empty_or_redacted, periphery::PeripheryConfig,
+    redact_unless_file, sanitize_address,
   },
 };
 
@@ -56,26 +58,28 @@ use crate::{
 /// strings, like the periphery config it mirrors: [Device::new]
 /// parses them, so a bad value is an error the caller reports
 /// rather than a panic.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct DeviceConfig {
   /// Address of Core, `http(s)://` or `ws(s)://` (see
-  /// [crate::http_address]). Required.
+  /// [crate::http_address]). Required. Requests are signed for its
+  /// host, so it has to be an address Core is configured with: its
+  /// `host`, or one of its `extra_hosts`.
   pub core_address: String,
   /// Skip TLS certificate verification of Core (self-signed
   /// certificates). Testing only: Core is then not authenticated
-  /// at all. The Noise signature only authenticates this device to
-  /// Core, so a man-in-the-middle can read and forge responses,
-  /// pushes and request bodies, and supply its own `/public_key`
-  /// when `core_public_key` is unset. For a self-signed or private
-  /// CA Core, trust its CA instead. Default: `false`.
+  /// at all. The request signature only authenticates this device
+  /// to Core, so a man-in-the-middle can read and forge responses,
+  /// pushes and request bodies. For a self-signed or private CA
+  /// Core, trust its CA instead. Default: `false`.
   pub core_tls_insecure_skip_verify: bool,
   /// Seconds to wait for a connection to Core. Default: `5`.
   pub core_connect_timeout_secs: u64,
   /// Seconds to wait for a Core response. Default: `10`.
   pub core_request_timeout_secs: u64,
-  /// The private key: raw / der / pem, or `file:/path/to/key`,
-  /// generated when the file does not exist. Only a `file:` key can
-  /// rotate. Default: `file:/etc/cicada/keys/cperiphery.key`.
+  /// The private key (Ed25519): raw / der / pem, or
+  /// `file:/path/to/key`, generated when the file does not exist.
+  /// Only a `file:` key can rotate. Default:
+  /// `file:/etc/cicada/keys/cperiphery.key`.
   pub private_key: String,
   /// The onboarding key to register the device with when Core does
   /// not know it. Default: none.
@@ -88,12 +92,6 @@ pub struct DeviceConfig {
   /// The source ip whitelist to onboard with (CIDR ranges / bare
   /// ips). Empty inherits the onboarding key's. Default: none.
   pub device_cidr_whitelist: Vec<String>,
-  /// Core's public key (spec or `file:`), to skip fetching it from
-  /// Core's `/public_key`. Default: fetched, and fetched again
-  /// whenever Core refuses the device's signature, so a new Core
-  /// key pair is picked up on its own. A pinned key never is:
-  /// update it when Core's key pair changes.
-  pub core_public_key: String,
   /// Rotate the device key once it is this old (`30d`, `12h`, see
   /// [crate::entities::config::parse_duration]); at least `60s`.
   /// Empty disables scheduled rotation (the key still rotates on
@@ -130,7 +128,6 @@ impl Default for DeviceConfig {
       recovery_key: None,
       device_name: String::new(),
       device_cidr_whitelist: Vec::new(),
-      core_public_key: String::new(),
       key_rotation_interval: String::new(),
       ws_silence_timeout_secs: 50,
       ws_reconnect_max_backoff_secs: 300,
@@ -156,7 +153,6 @@ impl From<&PeripheryConfig> for DeviceConfig {
       recovery_key: config.recovery_key.clone(),
       device_name: config.device_name.clone(),
       device_cidr_whitelist: config.device_cidr_whitelist.clone(),
-      core_public_key: config.core_public_key.clone(),
       key_rotation_interval: config.key_rotation_interval.clone(),
       ws_silence_timeout_secs: config.ws_silence_timeout_secs,
       ws_reconnect_max_backoff_secs: config
@@ -169,11 +165,12 @@ impl From<&PeripheryConfig> for DeviceConfig {
   }
 }
 
-/// Secrets never reach a log: only a `file:` key spec is shown.
+/// Secrets never reach a log: only a `file:` key spec is shown, and
+/// an address without the credentials it should not have.
 impl std::fmt::Debug for DeviceConfig {
   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
     f.debug_struct("DeviceConfig")
-      .field("core_address", &self.core_address)
+      .field("core_address", &sanitize_address(&self.core_address))
       .field(
         "core_tls_insecure_skip_verify",
         &self.core_tls_insecure_skip_verify,
@@ -197,7 +194,6 @@ impl std::fmt::Debug for DeviceConfig {
       )
       .field("device_name", &self.device_name)
       .field("device_cidr_whitelist", &self.device_cidr_whitelist)
-      .field("core_public_key", &self.core_public_key)
       .field("key_rotation_interval", &self.key_rotation_interval)
       .field("ws_silence_timeout_secs", &self.ws_silence_timeout_secs)
       .field(
@@ -216,64 +212,62 @@ impl std::fmt::Debug for DeviceConfig {
 pub struct Device {
   config: DeviceConfig,
   keys: RotatableKeyPair,
-  core_public_key: Option<SpkiPublicKey>,
   rotation_interval: Option<Duration>,
   /// The process shutdown: rotation stops at its checkpoints,
   /// [Device::wait_connected] and access waits end.
   shutdown: Shutdown,
-  /// The signed client, built on first use (that fetches Core's
-  /// public key when none is configured, so it fails while Core is
-  /// unreachable) and swapped for one signing with the new key by a
-  /// rotation or a recovery. Callers take the current one per
-  /// request.
+  /// The signed client, built on first use and swapped for one
+  /// signing with the new key by a rotation or a recovery. Callers
+  /// take the current one per request.
   client: RwLock<Option<Arc<CicadaClient>>>,
   rotation: rotation::RotationState,
+  access: access::AccessState,
   recovery_warned: Once,
   link: Link,
 }
 
 impl Device {
   /// Parses the config: the key spec (a `file:` key is generated
-  /// when missing), Core's public key, the rotation interval and
-  /// the address. No network. Errors instead of panicking, so a
-  /// library can surface a bad environment through its `Result`.
+  /// when missing), the rotation interval and the address. No
+  /// network. Errors instead of panicking, so a library can surface
+  /// a bad environment through its `Result`.
+  ///
+  /// A key which is no Ed25519 key is an error, also in a key file:
+  /// an existing key file is never replaced, whatever it holds may
+  /// be the identity something is registered under.
   pub fn new(
     config: DeviceConfig,
     shutdown: Shutdown,
   ) -> anyhow::Result<Device> {
     validate_core_address(&config.core_address)?;
-    let keys = RotatableKeyPair::from_private_key_spec(
-      PkiKind::OneWay,
-      &config.private_key,
-    )
-    .context("Invalid private_key (CICADA_PRIVATE_KEY)")?;
-    let core_public_key = if config.core_public_key.trim().is_empty()
-    {
-      None
-    } else {
-      Some(
-        SpkiPublicKey::from_spec(config.core_public_key.trim())
-          .context(
-            "Invalid core_public_key (CICADA_CORE_PUBLIC_KEY)",
-          )?,
-      )
-    };
+    // A key file which is not there yet is generated: a key Core
+    // can't know.
+    let new_key = config
+      .private_key
+      .strip_prefix("file:")
+      .is_some_and(|path| !std::path::Path::new(path).exists());
+    let keys = load_keys(&config.private_key)
+      .context("Invalid private_key (CICADA_PRIVATE_KEY)")?;
     let rotation_interval =
       rotation::interval(&config.key_rotation_interval)?;
     let link = Link::new(Duration::from_secs(
       config.core_request_timeout_secs,
     ));
-    Ok(Device {
+    let device = Device {
       keys,
-      core_public_key,
       rotation_interval,
       shutdown,
       client: RwLock::new(None),
       rotation: rotation::RotationState::default(),
+      access: access::AccessState::default(),
       recovery_warned: Once::new(),
       link,
       config,
-    })
+    };
+    if new_key {
+      device.key_is_new();
+    }
+    Ok(device)
   }
 
   /// The device's key pair. For reporting (the public key at
@@ -282,15 +276,26 @@ impl Device {
     &self.keys
   }
 
+  /// Whether the key file still holds the key this device signs
+  /// with (always, for a key which is no file). Not anymore once
+  /// the file was replaced or removed behind the device: who keeps
+  /// a device across attempts (the loader, while its first load
+  /// fails) makes a new one then, as a start would.
+  pub fn key_file_is_current(&self) -> bool {
+    let Some(path) = self.keys.path() else {
+      return true;
+    };
+    mogh_pki::EncodedKeyPair::from_file(PkiKind::Signature, path)
+      .is_ok_and(|on_disk| on_disk.public == self.keys.load().public)
+  }
+
   /// The websocket link to Core, live once [link::supervisor] runs.
   pub fn link(&self) -> &Link {
     &self.link
   }
 
-  /// The signed http client, built on the first call. Building it
-  /// fetches Core's public key when `core_public_key` is not
-  /// configured, so this fails while Core is unreachable and the
-  /// caller should retry. Blocking.
+  /// The signed http client, built on the first call. Nothing is
+  /// requested from Core for it.
   pub fn client(&self) -> anyhow::Result<Arc<CicadaClient>> {
     if let Some(client) = self.current_client() {
       return Ok(client);
@@ -300,7 +305,6 @@ impl Device {
       ClientType::Device,
       &self.keys.load().private,
     )
-    .core_public_key(self.core_public_key.as_ref())
     .reqwest(self.reqwest_client()?)
     .build()
     .context("Failed to build Cicada client")?;
@@ -335,35 +339,15 @@ impl Device {
     let client = Arc::new(client);
     *self.client.write().unwrap_or_else(|e| e.into_inner()) =
       Some(client.clone());
+    // Whoever was told by Core that the key before is refused is
+    // not told so about this one.
+    self.access_changed();
     client
   }
 
-  /// Signs for another Core public key from here on (Core runs with
-  /// another key pair now). The current client is rebuilt for it
-  /// under the lock, so a new device key a concurrent rotation
-  /// swapped in is kept.
-  pub(crate) fn adopt_core_public_key(
-    &self,
-    core_public_key: [u8; 32],
-  ) {
-    let mut slot =
-      self.client.write().unwrap_or_else(|e| e.into_inner());
-    if let Some(current) = &*slot
-      && current.core_public_key() != core_public_key
-    {
-      *slot =
-        Some(Arc::new(current.with_core_public_key(core_public_key)));
-    }
-  }
-
-  /// Core's public key as configured, `None` when it is fetched.
-  pub(crate) fn core_public_key(&self) -> Option<&SpkiPublicKey> {
-    self.core_public_key.as_ref()
-  }
-
   /// The http client every request that is not tunneled over the
-  /// websocket uses: the bootstrap public key fetch, onboarding,
-  /// recovery, rotation, and plain http reads. Bounded by the
+  /// websocket uses: onboarding, recovery, rotation, and plain http
+  /// reads. Bounded by the
   /// configured timeouts (nothing may hang a supervisor or a
   /// caller's thread) and honoring `core_tls_insecure_skip_verify`,
   /// so that a self-signed Core can be onboarded against.
@@ -376,6 +360,10 @@ impl Device {
     &self,
   ) -> anyhow::Result<crate::reqwest::blocking::Client> {
     crate::reqwest::blocking::Client::builder()
+      // A signed request is made for one host and path: whatever
+      // redirects it gets the request (its body with it), and
+      // Core's answer is not the one to a redirected request.
+      .redirect(crate::reqwest::redirect::Policy::none())
       .pool_idle_timeout(Duration::from_secs(20))
       .connect_timeout(Duration::from_secs(
         self.config.core_connect_timeout_secs,
@@ -418,6 +406,57 @@ pub fn install_crypto_provider() {
     rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
+/// The device key pair of a `private_key` spec, an Ed25519 pair.
+///
+/// An X25519 key (what device keys were while requests were signed
+/// with a Noise message) is refused saying what to do. A key file
+/// is left as it is, and so are the files of a rotation beside it
+/// (`<key>.next`, `<key>.old`): one of those holding an X25519 key
+/// would fail every later rotation, so it is refused here as well.
+fn load_keys(private_key: &str) -> anyhow::Result<RotatableKeyPair> {
+  const REGAIN: &str =
+    "the device then needs a recovery key, or to onboard anew";
+  let path =
+    private_key.strip_prefix("file:").map(std::path::Path::new);
+  let keys = RotatableKeyPair::from_private_key_spec(
+    PkiKind::Signature,
+    private_key,
+  )
+  .map_err(|e| {
+    if !e.is::<WrongKeyAlgorithm>() {
+      return e;
+    }
+    match path {
+      Some(path) => e.context(format!(
+        "The device key at {path:?} is an X25519 key, and device keys are Ed25519 keys. Move the file away to have a new key generated: {REGAIN}"
+      )),
+      None => e.context(format!(
+        "The device key is an X25519 key, and device keys are Ed25519 keys. Configure a new key (or a `file:` key, which is generated): {REGAIN}"
+      )),
+    }
+  })?;
+  if let Some(path) = path {
+    for suffix in [".next", ".old"] {
+      let mut file = path.as_os_str().to_owned();
+      file.push(suffix);
+      let file = std::path::PathBuf::from(file);
+      if is_x25519_key_file(&file) {
+        anyhow::bail!(
+          "{file:?}, left by a rotation of an earlier device key, is an X25519 key, and device keys are Ed25519 keys. Move the file away"
+        );
+      }
+    }
+  }
+  Ok(keys)
+}
+
+/// Whether the file at `path` holds a private key which is an
+/// X25519 key.
+fn is_x25519_key_file(path: &std::path::Path) -> bool {
+  mogh_pki::Pkcs8PrivateKey::from_file(PkiKind::Signature, path)
+    .is_err_and(|e| e.is::<WrongKeyAlgorithm>())
+}
+
 /// Rejects a `core_address` that can never connect (empty,
 /// unsupported scheme, no host), so startup fails with a clear
 /// error instead of the websocket supervisor retrying it forever.
@@ -435,22 +474,45 @@ pub(crate) fn validate_core_address(
     );
   }
   let normalized = crate::http_address(address);
+  // An address may carry credentials, which no error repeats.
+  let shown = if address.contains('@') {
+    String::from("core_address")
+  } else {
+    format!("core_address '{address}'")
+  };
   let url = crate::reqwest::Url::parse(&normalized)
-    .with_context(|| format!("Invalid core_address '{address}'"))?;
+    .with_context(|| format!("Invalid {shown}"))?;
   if !matches!(url.scheme(), "http" | "https") {
     anyhow::bail!(
-      "Invalid core_address '{address}': must start with http://, https://, ws:// or wss://"
+      "Invalid {shown}: must start with http://, https://, ws:// or wss://"
     );
   }
   if url.host_str().is_none_or(str::is_empty) {
-    anyhow::bail!("Invalid core_address '{address}': missing host");
+    anyhow::bail!("Invalid {shown}: missing host");
   }
+  // They would go out as basic auth, which Core takes for the
+  // credential of a request ahead of its signature.
+  if !url.username().is_empty() || url.password().is_some() {
+    anyhow::bail!(
+      "Invalid {shown}: it carries credentials (user:password@), which a signed request can't be sent with"
+    );
+  }
+  // Every request path is appended to the address.
+  if url.query().is_some() || url.fragment().is_some() {
+    anyhow::bail!(
+      "Invalid {shown}: an address has no query (?) or fragment (#)"
+    );
+  }
+  // Requests are signed for the host: one Core could never be
+  // configured with is refused here, not by every request.
+  crate::url_host(&normalized)
+    .with_context(|| format!("Invalid {shown}"))?;
   Ok(())
 }
 
 /// Devices for the tests of this module: no network is needed to
-/// build one (Core's public key is configured), and a Core that is
-/// not listening makes every request fail at once.
+/// build one, and a Core that is not listening makes every request
+/// fail at once.
 #[cfg(test)]
 pub(crate) mod testing {
   use std::path::{Path, PathBuf};
@@ -461,26 +523,51 @@ pub(crate) mod testing {
 
   /// A fresh key pair.
   pub(crate) fn generate() -> EncodedKeyPair {
-    EncodedKeyPair::generate(PkiKind::OneWay).unwrap()
+    EncodedKeyPair::generate(PkiKind::Signature).unwrap()
   }
 
   /// An address nothing listens on: requests are refused at once.
+  /// A port no test can be handed for its own server (one just
+  /// released could be, while a test still takes it for closed).
   pub(crate) fn unreachable_core() -> String {
-    let listener =
-      std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap();
-    drop(listener);
-    format!("http://{address}")
+    String::from("http://127.0.0.1:1")
   }
 
   /// `<dir>/device.key` in a fresh, empty directory unique to
   /// `name` (and this process).
   pub(crate) fn temp_key_path(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir()
-      .join(format!("cicada-device-{name}-{}", std::process::id()));
+    let dir = temp_root().join(name);
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir.join("device.key")
+  }
+
+  /// Where this test process keeps its key files:
+  /// `cicada-device-tests/<pid>` in the temp directory. A test
+  /// process has nothing to tidy up in when it ends, so the first
+  /// call removes what processes which are gone left there.
+  fn temp_root() -> &'static Path {
+    static ROOT: std::sync::LazyLock<PathBuf> =
+      std::sync::LazyLock::new(|| {
+        let all = std::env::temp_dir().join("cicada-device-tests");
+        for left in
+          std::fs::read_dir(&all).into_iter().flatten().flatten()
+        {
+          let gone = cfg!(target_os = "linux")
+            && left
+              .file_name()
+              .to_str()
+              .and_then(|pid| pid.parse::<u32>().ok())
+              .is_some_and(|pid| {
+                !Path::new(&format!("/proc/{pid}")).exists()
+              });
+          if gone {
+            let _ = std::fs::remove_dir_all(left.path());
+          }
+        }
+        all.join(std::process::id().to_string())
+      });
+    &ROOT
   }
 
   /// `<key>.next` / `<key>.old`, the rotation's checkpoints.
@@ -495,12 +582,36 @@ pub(crate) mod testing {
     private_key: String,
     recovery_key: Option<&str>,
   ) -> Device {
+    device_with(core_address, private_key, recovery_key, None)
+  }
+
+  /// [device], named `test-device`, with an onboarding key.
+  ///
+  /// A key file is written before the device starts: the device has
+  /// a key of its own, where one generated at its start is a key
+  /// Core can't know (which a device asks nothing about).
+  pub(crate) fn device_with(
+    core_address: &str,
+    private_key: String,
+    recovery_key: Option<&str>,
+    onboarding_key: Option<&str>,
+  ) -> Device {
+    if let Some(path) = private_key.strip_prefix("file:")
+      && !Path::new(path).exists()
+    {
+      generate().private.write_pem_sync(path).unwrap();
+    }
     Device::new(
       DeviceConfig {
         core_address: core_address.to_string(),
         private_key,
         recovery_key: recovery_key.map(String::from),
-        core_public_key: generate().public.into_inner(),
+        onboarding_key: onboarding_key.map(String::from),
+        device_name: String::from("test-device"),
+        // Short: the tests wait these out against a Core which is
+        // not listening.
+        core_connect_timeout_secs: 2,
+        core_request_timeout_secs: 2,
         ..DeviceConfig::default()
       },
       Shutdown::new(),
@@ -539,8 +650,23 @@ mod tests {
       "ftp://cicada.example.com",
       "http://",
       "http://exa mple.com",
+      // Nothing a request could be signed for.
+      "https://*.example.com",
+      "https://cicada.example.com?x=1",
+      "https://cicada.example.com/#top",
     ] {
       assert!(validate_core_address(bad).is_err(), "{bad}");
+    }
+    // Credentials would go out as basic auth, ahead of the
+    // signature: refused, and never repeated.
+    for bad in [
+      "https://user:hunter2@cicada.example.com",
+      "user:hunter2@cicada.example.com",
+      "https://user:hunter2@",
+    ] {
+      let e = validate_core_address(bad).unwrap_err();
+      let e = format!("{e:#}");
+      assert!(!e.contains("hunter2"), "{e}");
     }
   }
 
@@ -593,7 +719,6 @@ mod tests {
       recovery_key: Some("R_recover_R".into()),
       device_name: "device-1".into(),
       device_cidr_whitelist: vec!["10.0.0.0/8".into()],
-      core_public_key: "core-public-key".into(),
       key_rotation_interval: "30d".into(),
       ws_silence_timeout_secs: 90,
       ws_reconnect_max_backoff_secs: 60,
@@ -609,7 +734,6 @@ mod tests {
       recovery_key,
       device_name,
       device_cidr_whitelist,
-      core_public_key,
       key_rotation_interval,
       ws_silence_timeout_secs,
       ws_reconnect_max_backoff_secs,
@@ -625,7 +749,6 @@ mod tests {
     assert_eq!(recovery_key.as_deref(), Some("R_recover_R"));
     assert_eq!(device_name, "device-1");
     assert_eq!(device_cidr_whitelist, ["10.0.0.0/8"]);
-    assert_eq!(core_public_key, "core-public-key");
     assert_eq!(key_rotation_interval, "30d");
     assert_eq!(ws_silence_timeout_secs, 90);
     assert_eq!(ws_reconnect_max_backoff_secs, 60);
@@ -634,7 +757,7 @@ mod tests {
   }
 
   fn generated_key() -> String {
-    mogh_pki::EncodedKeyPair::generate(PkiKind::OneWay)
+    mogh_pki::EncodedKeyPair::generate(PkiKind::Signature)
       .unwrap()
       .private
       .into_inner()
@@ -674,18 +797,30 @@ mod tests {
     .unwrap()
     .to_string();
     assert!(err.contains("private_key"), "{err}");
-    // Malformed core public key.
-    let err = Device::new(
-      DeviceConfig {
-        core_public_key: "not a key".into(),
-        ..ok.clone()
-      },
-      Shutdown::new(),
-    )
-    .err()
-    .unwrap()
-    .to_string();
-    assert!(err.contains("core_public_key"), "{err}");
+    // A path without `file:` (or with it misspelled) is short enough
+    // for a raw key: it would be the key itself, one anybody can
+    // derive from where key files usually are.
+    for private_key in [
+      "/config/keys/cperiphery.key",
+      "/etc/cicada/keys/cperiphery.key",
+      " file:/config/keys/cperiphery.key",
+      "File:/config/keys/cperiphery.key",
+    ] {
+      let err = Device::new(
+        DeviceConfig {
+          private_key: private_key.into(),
+          ..ok.clone()
+        },
+        Shutdown::new(),
+      )
+      .err()
+      .unwrap_or_else(|| {
+        panic!("{private_key:?} was taken as a key")
+      });
+      let err = format!("{err:#}");
+      assert!(err.contains("private_key"), "{err}");
+      assert!(err.contains("looks like a file path"), "{err}");
+    }
     // Malformed rotation interval.
     let err = Device::new(
       DeviceConfig {
@@ -698,6 +833,90 @@ mod tests {
     .unwrap()
     .to_string();
     assert!(err.contains("key_rotation_interval"), "{err}");
+  }
+
+  /// An X25519 key is no device key. It is refused saying what to
+  /// do, and nothing is moved or replaced: not the key file, nor
+  /// what a rotation left beside it.
+  #[test]
+  fn an_x25519_key_is_refused_and_left_alone() {
+    use mogh_pki::{EncodedKeyPair, Pkcs8PrivateKey};
+
+    use super::testing::{sibling, temp_key_path};
+
+    let key = temp_key_path("x25519-key-file");
+    let x25519 = |path: &std::path::Path| {
+      let keys = EncodedKeyPair::generate(PkiKind::Mutual).unwrap();
+      keys.private.write_pem_sync(path).unwrap();
+      keys
+    };
+    let config = DeviceConfig {
+      core_address: "http://localhost:9120".into(),
+      private_key: format!("file:{}", key.display()),
+      ..DeviceConfig::default()
+    };
+    let refused = |config: &DeviceConfig| {
+      let e = Device::new(config.clone(), Shutdown::new())
+        .err()
+        .expect("refused");
+      format!("{e:#}")
+    };
+
+    // The key file: an error naming it, and the file as it was.
+    let old = x25519(&key);
+    let err = refused(&config);
+    assert!(err.contains("private_key"), "{err}");
+    assert!(err.contains("X25519"), "{err}");
+    assert!(err.contains("Move the file away"), "{err}");
+    assert!(
+      Pkcs8PrivateKey::from_file(PkiKind::Mutual, &key).unwrap()
+        == old.private
+    );
+    assert!(!sibling(&key, ".x25519").exists());
+
+    // Moved away, a new Ed25519 key is generated in its place.
+    std::fs::rename(&key, sibling(&key, ".moved")).unwrap();
+    let live = Device::new(config.clone(), Shutdown::new())
+      .unwrap()
+      .keys()
+      .load()
+      .clone();
+    assert!(live.public.as_str().starts_with("MCowBQYDK2VwAyEA"));
+
+    // What a rotation of the old key left beside it would fail
+    // every rotation of the new one: refused too, and left alone.
+    for suffix in [".next", ".old"] {
+      let left = x25519(&sibling(&key, suffix));
+      let err = refused(&config);
+      assert!(err.contains("left by a rotation"), "{suffix}: {err}");
+      assert!(
+        Pkcs8PrivateKey::from_file(
+          PkiKind::Mutual,
+          sibling(&key, suffix)
+        )
+        .unwrap()
+          == left.private
+      );
+      std::fs::remove_file(sibling(&key, suffix)).unwrap();
+    }
+    assert_eq!(
+      Device::new(config.clone(), Shutdown::new())
+        .unwrap()
+        .keys()
+        .load()
+        .public,
+      live.public
+    );
+
+    // An inline X25519 key says what to configure instead.
+    let err = refused(&DeviceConfig {
+      private_key: old.private.as_str().to_string(),
+      ..config
+    });
+    assert!(err.contains("private_key"), "{err}");
+    assert!(err.contains("X25519"), "{err}");
+    assert!(err.contains("Ed25519"), "{err}");
+    assert!(!err.contains(old.private.as_str()), "{err}");
   }
 
   #[test]

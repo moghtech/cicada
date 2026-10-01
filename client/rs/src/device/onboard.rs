@@ -1,10 +1,13 @@
 //! Registering the device on Core with an onboarding key.
 
 use mogh_error::anyhow::{self, Context as _, anyhow};
-use mogh_pki::Pkcs8PrivateKey;
+use mogh_pki::{Pkcs8PrivateKey, PkiKind};
 use tracing::{info, instrument};
 
-use super::Device;
+use super::{
+  Device,
+  access::{Denied, core_unreachable},
+};
 use crate::{
   CicadaClient, CicadaClientState, api::write::CreateDevice,
   entities::ClientType,
@@ -12,8 +15,8 @@ use crate::{
 
 impl Device {
   /// Creates this device on Core with the configured onboarding
-  /// key. Called when Core does not know the device (401 at the
-  /// websocket upgrade or the http probe). Blocking.
+  /// key. Called when Core does not know the device (401 to the
+  /// http probe, see [Device::regain_access]). Blocking.
   #[instrument(
     "OnboardDevice",
     skip_all,
@@ -36,15 +39,16 @@ impl Device {
       ));
     }
 
-    let onboarding_key =
-      Pkcs8PrivateKey::from_maybe_raw_bytes(onboarding_key)
-        .context("Invalid onboarding key")?;
+    let onboarding_key = Pkcs8PrivateKey::from_maybe_raw_bytes(
+      PkiKind::Signature,
+      onboarding_key,
+    )
+    .context("Invalid onboarding key")?;
     let onboarding_client = CicadaClient::builder(
       &self.config.core_address,
       ClientType::OnboardingKey,
       &onboarding_key,
     )
-    .core_public_key(self.core_public_key())
     // The same bounded, tls-flag-honoring client as every other
     // request. With the default client, onboarding against a
     // self-signed Core can never succeed, and an unresponsive Core
@@ -67,6 +71,7 @@ impl Device {
           device_name = self.config.device_name,
           "Device onboarded successfully"
         );
+        self.access_changed();
         Ok(())
       }
       // Conflict: the device already exists. Either a concurrent
@@ -79,23 +84,55 @@ impl Device {
         if e.downcast_ref::<http::StatusCode>()
           == Some(&http::StatusCode::CONFLICT) =>
       {
-        if matches!(
-          self.client()?.get_client_state(),
-          CicadaClientState::Ok
-        ) {
-          info!(
-            device_name = self.config.device_name,
-            "Device already exists on Core (onboarded concurrently)"
-          );
-          Ok(())
-        } else {
-          Err(anyhow!(
-            "A device named '{}' already exists on Core under another key: this device's key was lost or replaced. An admin can create a recovery key on the device page for recovery_key (CICADA_RECOVERY_KEY), or delete the device so it onboards anew",
-            self.config.device_name
-          ))
+        let name = &self.config.device_name;
+        match self.client()?.get_client_state() {
+          CicadaClientState::Ok => {
+            info!(
+              device_name = name,
+              "Device already exists on Core (onboarded concurrently)"
+            );
+            // Core takes the key: what it refused before stands no
+            // longer.
+            self.access_granted();
+            Ok(())
+          }
+          CicadaClientState::NotAuthenticated => Err(anyhow!(
+            "A device named '{name}' already exists on Core under another key: this device's key was lost or replaced. An admin can create a recovery key on the device page for recovery_key (CICADA_RECOVERY_KEY), or delete the device so it onboards anew"
+          )),
+          // Whether it is this device, Core did not say.
+          CicadaClientState::RateLimited => Err(
+            anyhow!(
+              "A device named '{name}' already exists on Core, and Core is rate limiting this client: whether it is this device is asked again later"
+            )
+            .context(http::StatusCode::TOO_MANY_REQUESTS),
+          ),
+          CicadaClientState::OtherError(e) => Err(e.context(format!(
+            "A device named '{name}' already exists on Core, and whether it is this device could not be asked"
+          ))),
         }
       }
-      Err(e) => Err(e.context("Failed to create device")),
+      Err(e) => Err(onboarding_failed(e)),
     }
+  }
+}
+
+/// The error of an onboarding request Core did not take. What is
+/// not about the onboarding key says what it is about, as it does
+/// for the device's own key: an address Core is not configured
+/// with, clocks which differ, the rate limit, a Core which can't be
+/// reached. A new device asks nothing before it onboards, so this
+/// is where it finds out.
+fn onboarding_failed(e: anyhow::Error) -> anyhow::Error {
+  const CONTEXT: &str = "Failed to create device";
+  match Denied::answer(&e) {
+    Some(
+      denied @ (Denied::UnknownHost(_)
+      | Denied::ClockSkew(_)
+      | Denied::RateLimited),
+    ) => anyhow::Error::from(denied).context(CONTEXT),
+    _ if core_unreachable(&e) => {
+      anyhow::Error::from(Denied::Unreachable(e)).context(CONTEXT)
+    }
+    _ => e.context(CONTEXT),
   }
 }

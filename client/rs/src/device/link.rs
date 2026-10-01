@@ -7,9 +7,9 @@
 //!   the loader's threads). While the socket is down requests fail
 //!   fast with [WsDisconnected], so callers degrade into quick
 //!   errors instead of hanging.
-//! - [supervisor] owns the connection: connect (onboarding on 401,
-//!   recovery on an expired key), serve until it dies, back off,
-//!   reconnect.
+//! - [supervisor] owns the connection: connect (regaining access
+//!   when Core refuses the device key: onboarding, or a recovery),
+//!   serve until it dies, back off, reconnect.
 
 use std::{
   collections::HashSet,
@@ -22,7 +22,13 @@ use serde::{Serialize, de::DeserializeOwned};
 use tokio::sync::{Notify, mpsc, watch};
 use tracing::{Instrument as _, debug, error, info, info_span, warn};
 
-use super::{Device, Shutdown};
+use super::{
+  Device, Shutdown,
+  access::{
+    Denied, REFUSED_BACKOFF, Stands, refused_wait,
+    signed_at_another_time, unanswered,
+  },
+};
 use crate::{
   api::{
     read::CicadaReadRequest,
@@ -32,7 +38,10 @@ use crate::{
       PING_INTERVAL, WS_PROTOCOL, WsHello,
     },
   },
-  ws::{WsConnectOptions, WsConnection, WsDisconnected, WsPush},
+  ws::{
+    RefusedUpgrade, WsConnectOptions, WsConnection, WsDisconnected,
+    WsPush,
+  },
 };
 
 const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
@@ -370,8 +379,9 @@ pub(crate) fn normalize_mounts(
 }
 
 /// Owns the websocket until `link_shutdown` triggers: connect
-/// (onboarding on 401), serve until the connection dies, back off,
-/// reconnect. Spawn once on the runtime the blocking requests
+/// (regaining access when Core refuses the device: it onboards, or
+/// recovers), serve until the connection dies, back off, reconnect.
+/// Spawn once on the runtime the blocking requests
 /// should run on. The `hooks` run inline on this task (see
 /// [LinkHooks]).
 ///
@@ -418,15 +428,21 @@ pub async fn supervisor(
   let mut backoff = INITIAL_BACKOFF;
   let mut was_connected = false;
   let mut attempt: u64 = 0;
+  // The attempt before regained access, and went on to this one.
+  let mut regained = false;
 
   while !link_shutdown.is_triggered() {
     attempt += 1;
     let connect_span =
       info_span!("CoreConnect", attempt, reconnect = was_connected);
-    match connect(&device, &options, was_connected)
+    let connected = connect(&device, &options, was_connected)
       .instrument(connect_span)
-      .await
-    {
+      .await;
+    let regained_before = std::mem::replace(
+      &mut regained,
+      matches!(connected, Connect::Onboarded),
+    );
+    match connected {
       Connect::Connected(conn, push_rx, declared_mounts) => {
         was_connected = true;
         let connected_at = Instant::now();
@@ -440,6 +456,8 @@ pub async fn supervisor(
             "Connected to Core websocket as device {}",
             conn.welcome.device_id.0
           );
+          // Whatever Core refused before, it takes the device now.
+          device.access_granted();
           device.warn_if_recovery_key_unused();
           // A reconnect may follow a device update (a max age set
           // or shortened), or the onboarding / recovery the startup
@@ -497,12 +515,29 @@ pub async fn supervisor(
           }
         }
       }
-      // Just onboarded: the next connect should authenticate, so
-      // no backoff before it.
-      Connect::Onboarded => {}
+      // Just onboarded or recovered: the next connect should
+      // authenticate, so no backoff before it. Unless the one before
+      // said the same and this one was refused all the same: what
+      // answers is of two minds, and is not asked without a wait.
+      Connect::Onboarded => {
+        if regained_before {
+          // Each round of it is a refused upgrade: waited out like
+          // any attempt Core refuses.
+          let wait = backoff.max(REFUSED_BACKOFF);
+          link_shutdown.sleep(refused_wait(wait)).await;
+          backoff = escalate(wait, max_backoff);
+        }
+      }
       Connect::Failed => {
         backoff =
           sleep_backoff(backoff, max_backoff, &link_shutdown).await;
+      }
+      // Each attempt costs refusals Core counts against this
+      // device's ip: never sooner than its rate limit window.
+      Connect::Refused => {
+        let wait = backoff.max(REFUSED_BACKOFF);
+        link_shutdown.sleep(refused_wait(wait)).await;
+        backoff = escalate(wait, max_backoff);
       }
     }
   }
@@ -513,24 +548,46 @@ enum Connect {
   /// Connected and welcomed: serve it. Carries the mounts the
   /// Hello declared, for the re-declare race check.
   Connected(WsConnection, mpsc::Receiver<WsPush>, Vec<MountInfo>),
-  /// The upgrade came back UNAUTHORIZED (or the key expired) and
-  /// onboarding / recovery went through: connect again right away.
+  /// Core refused the device's key, and onboarding / recovery went
+  /// through: connect again right away.
   Onboarded,
+  /// Core refuses the device, and it could not regain access
+  /// (already logged): back off for longer first.
+  Refused,
   /// Anything else, already logged: back off first.
   Failed,
 }
 
-/// One connection attempt: client init (which may fetch Core's
-/// public key over http, so it fails while Core is unreachable),
-/// the signed upgrade with the Hello / Welcome handshake, and
-/// onboarding when the upgrade says the device is unknown. The
-/// blocking steps run on their own threads, inside this attempt's
-/// span.
+/// One connection attempt: client init, the signed upgrade with
+/// the Hello / Welcome handshake, and regaining access when Core
+/// refuses the device. The blocking steps run on their own threads,
+/// inside this attempt's span.
+///
+/// Why Core refuses, and whether a key can change it, is taken
+/// from the answer to the refused upgrade where all of it arrived
+/// (only what came with its head is read, so it may be cut short of
+/// the reason), and asked over http otherwise ([regain]): also for
+/// a refused timestamp, and before a recovery key is presented. A
+/// device which could not regain access asks there first the next
+/// time, rather than have the upgrade refused again.
 async fn connect(
   device: &Arc<Device>,
   options: &WsConnectOptions,
   was_connected: bool,
 ) -> Connect {
+  if device.access_refused() {
+    match regain(device).await {
+      Regain::Failed => return Connect::Refused,
+      // The upgrade would get no answer either.
+      Regain::Unanswered => return Connect::Failed,
+      Regain::Authenticated | Regain::Regained => {}
+    }
+  }
+
+  // Which key the upgrade is signed with: read before the client
+  // is taken, so a key switched to in between is not held to what
+  // Core says of the one before.
+  let epoch = device.access_epoch();
   let span = tracing::Span::current();
   let building = device.clone();
   let client = match tokio::task::spawn_blocking(move || {
@@ -558,32 +615,112 @@ async fn connect(
     Err(e) => e,
   };
 
-  let status = e.downcast_ref::<http::StatusCode>().copied();
-  let expired = super::key_expired(&e);
-  if status == Some(http::StatusCode::UNAUTHORIZED) || expired {
-    // Not a known device, or its key expired: recover or onboard,
-    // then retry the connect immediately.
-    let span = tracing::Span::current();
-    let regaining = device.clone();
-    match tokio::task::spawn_blocking(move || {
-      span.in_scope(|| regaining.regain_access(expired))
-    })
-    .await
+  let refused = matches!(
+    e.downcast_ref::<http::StatusCode>(),
+    Some(
+      &http::StatusCode::UNAUTHORIZED | &http::StatusCode::FORBIDDEN
+    )
+  );
+  if refused {
+    // Where all of Core's answer came with the refusal, it is the
+    // one the question over http would get: not asked again. Two
+    // answers are asked for over http all the same. The time: that
+    // request is signed anew, and may well get through. And any,
+    // where a recovery key would be presented on it: that key works
+    // once, and is not spent on what only the upgrade was told.
+    // (Nor are the device's http requests held back on it.)
+    if e.is::<RefusedUpgrade>()
+      && !signed_at_another_time(&e)
+      && !device.recovery_key_configured()
     {
-      Ok(Ok(())) => return Connect::Onboarded,
-      Ok(Err(e)) => error!("{e:#}"),
-      Err(e) => error!("Onboarding task failed | {e:?}"),
+      device.note_refused_upgrade(epoch, &e);
     }
-  } else if status == Some(http::StatusCode::FORBIDDEN) {
-    // Known but disabled: onboarding cannot help. Wait for an
-    // operator to re-enable the device.
-    info!("This device is disabled on Core, waiting to retry...");
-  } else if was_connected {
+    return match regain(device).await {
+      // Recovered or onboarded: retry the connect immediately.
+      Regain::Regained => Connect::Onboarded,
+      // Nothing to regain, so nothing the next attempt would do
+      // another way: it waits its turn.
+      Regain::Authenticated => {
+        warn!(
+          "Core refused the websocket upgrade, though the device key authenticates over http | {e:#}"
+        );
+        Connect::Failed
+      }
+      Regain::Failed => Connect::Refused,
+      Regain::Unanswered => Connect::Failed,
+    };
+  }
+  if was_connected {
     warn!("Failed to reconnect to Core websocket | {e:#}");
   } else {
     warn!("Failed to connect to Core websocket | {e:#}");
   }
   Connect::Failed
+}
+
+/// What [regain] found.
+enum Regain {
+  /// The device key authenticates over http.
+  Authenticated,
+  /// Core refused the key, and a recovery or onboarding went
+  /// through (here, or for another caller in the meantime).
+  Regained,
+  /// Core refuses the device and nothing here changes that
+  /// (logged).
+  Failed,
+  /// Core gave no answer (it can't be reached, or failed): nothing
+  /// was refused (logged).
+  Unanswered,
+}
+
+/// Asks Core over http whether the device key authenticates, and
+/// regains access when it is the key Core refuses
+/// ([Device::regain_access]).
+async fn regain(device: &Arc<Device>) -> Regain {
+  let span = tracing::Span::current();
+  let regaining = device.clone();
+  let regained = tokio::task::spawn_blocking(move || {
+    span.in_scope(|| {
+      let (epoch, probed) = regaining.probe();
+      match probed {
+        Ok(()) => Ok(Regain::Authenticated),
+        Err(denied) => regaining
+          .regain_access(denied, epoch)
+          .map(|()| Regain::Regained),
+      }
+    })
+  })
+  .await;
+  match regained {
+    Ok(Ok(regain)) => regain,
+    Ok(Err(e)) if unanswered(&e) => {
+      warn!("Cicada Core did not answer over http | {e:#}");
+      Regain::Unanswered
+    }
+    Ok(Err(e)) => {
+      match e.downcast_ref::<Denied>() {
+        // Known but disabled: nothing here can help. Wait for an
+        // operator to re-enable the device.
+        Some(Denied::Disabled) => {
+          info!(
+            "This device is disabled on Core, waiting to retry..."
+          )
+        }
+        // The same for a device outside its whitelist on Core.
+        Some(denied @ Denied::AddressNotAllowed(_)) => {
+          info!("{denied}, waiting to retry...")
+        }
+        // Logged by whoever made the attempt.
+        _ if e.is::<Stands>() => debug!("{e:#}"),
+        _ => error!("{e:#}"),
+      }
+      Regain::Failed
+    }
+    Err(e) => {
+      error!("Regaining access task failed | {e:?}");
+      Regain::Failed
+    }
+  }
 }
 
 /// The `ws_silence_timeout_secs` floor: two of Core's

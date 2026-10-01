@@ -64,7 +64,7 @@ use mogh_pki::{EncodedKeyPair, PkiKind, RotatableKeyPair};
 use tokio::sync::Notify;
 use tracing::{debug, error, info, instrument, warn};
 
-use super::Device;
+use super::{Device, access::may_have_gone_through};
 use crate::{
   CicadaClient, CicadaClientState,
   api::{
@@ -214,6 +214,15 @@ impl Device {
   fn key_info_blocking(
     &self,
   ) -> Option<GetDevicePublicKeyInfoResponse> {
+    // Core refused the key a moment ago (or can't know it, a key
+    // generated at this start): it would refuse this request too.
+    if self.refusal_stands() {
+      debug!(
+        "Core refuses the device key, its age is asked for once the device regained access"
+      );
+      return None;
+    }
+    let epoch = self.access_epoch();
     let info = self.client().and_then(|client| {
       client
         .read(GetDevicePublicKeyInfo {})
@@ -238,6 +247,8 @@ impl Device {
             "Could not get the device key's age from Core | {e:#}"
           );
         }
+        // What regaining access asks next, Core just answered.
+        self.note_refusal(epoch, &e);
         None
       }
     }
@@ -262,9 +273,22 @@ impl Device {
     if self.shutdown.is_triggered() {
       return;
     }
-    if let Err(e) = self.rotate_resuming(reason, resume) {
-      error!("Device key rotation failed ({reason}) | {e:#}");
+    match self.rotate_resuming(reason, resume) {
+      Ok(()) => {}
+      // Nothing failed: it goes on once Core takes the device.
+      Err(e) if e.is::<WaitsForAccess>() => {
+        info!("Device key rotation waits ({reason}) | {e:#}")
+      }
+      Err(e) => {
+        error!("Device key rotation failed ({reason}) | {e:#}")
+      }
     }
+  }
+
+  /// A rotation which is due, for the tests.
+  #[cfg(test)]
+  pub(crate) fn rotate_now(&self) -> anyhow::Result<()> {
+    self.rotate_resuming("test", false)
   }
 
   /// The protocol in the module docs, finishing a rotation a
@@ -287,16 +311,26 @@ impl Device {
     let client = self.client()?;
 
     // Step 5 / 6 of a rotation that committed but did not finish.
-    match keys.retired(PkiKind::OneWay)? {
+    match keys.retired()? {
       Some(retired) => {
         if self.shutting_down("retiring the previous key") {
           return Ok(());
+        }
+        // Signed with the live key: one Core refuses retires
+        // nothing, and would only be refused again.
+        if self.refusal_stands() {
+          return Err(WaitsForAccess.into());
         }
         info!(
           "Retiring the previous key of an interrupted rotation | {}",
           retired.public
         );
-        retire(&client, retired.public.as_str())?;
+        let epoch = self.access_epoch();
+        if let Err(e) = retire(&client, retired.public.as_str()) {
+          // What regaining access asks next, Core just answered.
+          self.note_refusal(epoch, &e);
+          return Err(e);
+        }
         keys.finish_rotation()?;
         info!("Finished the interrupted device key rotation");
         if resume && !keys.rotation_pending() {
@@ -326,33 +360,84 @@ impl Device {
     // candidate is new, and never probed before it is registered
     // (a refused probe counts against Core's auth rate limiter).
     let resuming = candidate_waiting(keys);
-    let rotation = keys.begin_rotation(PkiKind::OneWay)?;
+    let rotation = keys.begin_rotation()?;
     let candidate = rotation.candidate().clone();
     let previous = rotation.previous();
     let new_public = candidate.public.as_str().to_string();
-    info!("Rotating the device key ({reason}) | {new_public}");
 
     let candidate_client =
       client.with_private_key(&candidate.private)?;
     // A resumed candidate may authenticate already, even where the
     // current key no longer does: a recovery (which makes the
     // candidate the device's only key) interrupted before the switch.
-    // Then steps 2 and 3 are done.
+    // Then steps 2 and 3 are done. Core is asked once: what it said
+    // of this candidate not long ago stands (every time it does not
+    // know the key counts against the rate limit).
     let registered = resuming
-      && matches!(
-        candidate_client.get_client_state(),
-        CicadaClientState::Ok
-      );
+      && !self.candidate_refused(&new_public)
+      && match candidate_client.get_client_state() {
+        CicadaClientState::Ok => true,
+        CicadaClientState::NotAuthenticated => {
+          self.note_candidate_refused(&new_public);
+          false
+        }
+        // Known to Core, as a key past the device's max age: no key
+        // to switch to as it is.
+        CicadaClientState::OtherError(e)
+          if super::access::key_expired(&e) =>
+        {
+          self.note_candidate_refused(&new_public);
+          false
+        }
+        _ => false,
+      };
     if registered {
-      info!("The new key is registered on Core already");
+      info!(
+        "Rotating the device key ({reason}): the new key is registered on Core already | {new_public}"
+      );
     } else {
+      // The current key registers the candidate, which a key Core
+      // refuses can't: the request would only be refused as well.
+      // The candidate waits at `<key>.next`, which keeps the
+      // rotation pending (one Core asked for is not asked for
+      // again), for the next check or for the device to regain
+      // access (a recovery offers it to Core). Only while Core's
+      // refusal stands: what it answers the key later is asked for
+      // again. A candidate made just now is one Core has not heard
+      // of, and need not be asked about when the rotation goes on.
+      if self.refusal_stands() {
+        if !resuming {
+          self.note_candidate_refused(&new_public);
+        }
+        return Err(WaitsForAccess.into());
+      }
+      info!("Rotating the device key ({reason}) | {new_public}");
       // Step 2: idempotent, so a resumed candidate registers cleanly.
       info!("Registering the new public key on Core");
-      client
-        .write(AddDevicePublicKey {
-          public_key: new_public.clone(),
-        })
-        .context("Failed to register the new public key on Core")?;
+      let epoch = self.access_epoch();
+      if let Err(e) = client.write(AddDevicePublicKey {
+        public_key: new_public.clone(),
+      }) {
+        // What regaining access asks next, Core just answered.
+        self.note_refusal(epoch, &e);
+        // Without an answer the request may have gone through: what
+        // Core said of the candidate before may not hold anymore. A
+        // request Core refused, or which never left, registered
+        // nothing: a candidate made just now need not be asked
+        // about. (One from an earlier run may be registered by an
+        // earlier request: what is known of it is left as it is.)
+        if may_have_gone_through(&e) {
+          self.forget_candidate_refused();
+        } else if !resuming {
+          self.note_candidate_refused(&new_public);
+        }
+        return Err(
+          e.context("Failed to register the new public key on Core"),
+        );
+      }
+      // Core knows the candidate from here, whatever it said of it
+      // before.
+      self.forget_candidate_refused();
 
       // Step 3: the new key must work before anything on disk
       // changes.
@@ -392,14 +477,29 @@ impl Device {
   }
 }
 
+/// A rotation which can't go on while Core refuses the device key:
+/// its next step is signed with that key.
+#[derive(Debug)]
+struct WaitsForAccess;
+
+impl std::fmt::Display for WaitsForAccess {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.write_str(
+      "Cicada Core refuses the device key, which the next step is signed with: the rotation goes on once the device regained access",
+    )
+  }
+}
+
+impl std::error::Error for WaitsForAccess {}
+
 /// Whether a candidate of an earlier run waits at `<key>.next`, for
 /// [RotatableKeyPair::begin_rotation] to resume. One holding the
 /// live key (left by a commit which switched to it) or unreadable
 /// is none: begin_rotation replaces it with a new candidate.
-fn candidate_waiting(keys: &RotatableKeyPair) -> bool {
+pub(crate) fn candidate_waiting(keys: &RotatableKeyPair) -> bool {
   keys.path().is_some_and(|path| {
     let next = format!("{}.next", path.display());
-    EncodedKeyPair::from_file(PkiKind::OneWay, next)
+    EncodedKeyPair::from_file(PkiKind::Signature, next)
       .is_ok_and(|candidate| candidate.public != keys.load().public)
   })
 }
@@ -610,6 +710,44 @@ async fn rotate(
 
 #[cfg(test)]
 mod tests {
+  /// A rotation under a key Core refuses waits with its new key at
+  /// `<key>.next`, which keeps it pending: it goes on at the next
+  /// check, also one Core asked for once. The new key is one Core
+  /// has not heard of, and is not asked about then.
+  #[test]
+  fn a_rotation_under_a_refused_key_waits_with_its_new_key() {
+    use mogh_pki::{EncodedKeyPair, PkiKind};
+
+    use crate::device::testing::{
+      device, sibling, temp_key_path, unreachable_core,
+    };
+    let key = temp_key_path("rotation-refused");
+    let device = device(
+      &unreachable_core(),
+      format!("file:{}", key.display()),
+      None,
+    );
+    device.note_refusal(
+      device.access_epoch(),
+      &mogh_error::anyhow::anyhow!("Invalid client credentials")
+        .context(http::StatusCode::UNAUTHORIZED),
+    );
+    let e = device.rotate_now().unwrap_err();
+    assert!(e.is::<super::WaitsForAccess>(), "{e:#}");
+    assert!(device.keys().rotation_pending());
+    let candidate = EncodedKeyPair::from_file(
+      PkiKind::Signature,
+      sibling(&key, ".next"),
+    )
+    .unwrap();
+    assert!(device.candidate_refused(candidate.public.as_str()));
+    // Once the refusal lapsed the rotation goes on (and finds no
+    // Core here).
+    device.time_passes();
+    let e = device.rotate_now().unwrap_err();
+    assert!(!e.is::<super::WaitsForAccess>(), "{e:#}");
+  }
+
   use super::*;
   use crate::device::testing::{
     device, generate, sibling, temp_key_path, unreachable_core,
@@ -722,7 +860,7 @@ mod tests {
     let live = std::fs::read(&key).unwrap();
     let candidate = device
       .keys
-      .begin_rotation(PkiKind::OneWay)
+      .begin_rotation()
       .unwrap()
       .candidate()
       .public
@@ -734,8 +872,7 @@ mod tests {
     assert!(err.contains("register the new public key"), "{err}");
     assert_eq!(std::fs::read(&key).unwrap(), live);
     // The same candidate resumes next time.
-    let resumed =
-      device.keys.begin_rotation(PkiKind::OneWay).unwrap();
+    let resumed = device.keys.begin_rotation().unwrap();
     assert_eq!(resumed.candidate().public, candidate);
   }
 
