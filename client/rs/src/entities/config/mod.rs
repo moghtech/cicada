@@ -16,6 +16,19 @@ pub fn redact_unless_file(value: &str) -> String {
   }
 }
 
+/// An address (of Core, or one Core is reached at) for logs: as it
+/// is, unless it carries credentials (`https://user:pw@host`), which
+/// are redacted ([periphery::sanitize_url]). No address should have
+/// any, and one which does is refused at startup, after the config
+/// was logged.
+pub fn sanitize_address(address: &str) -> String {
+  if address.contains('@') {
+    periphery::sanitize_url(address)
+  } else {
+    address.to_string()
+  }
+}
+
 fn default_config_keywords() -> Vec<String> {
   vec![String::from("*config.*")]
 }

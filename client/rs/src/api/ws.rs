@@ -7,9 +7,8 @@
 //! change notifications and commands over the same socket.
 //!
 //! The upgrade request authenticates exactly like an HTTP request:
-//! the Noise signature headers over the
-//! [prologue](crate::pki_auth_prologue) of `GET /ws`, with the
-//! empty body.
+//! the [signature headers](crate::signed_request_headers) over
+//! `GET /ws`, with the empty body.
 //!
 //! Frames are JSON text messages. [DeviceWsFrame::Read] /
 //! [DeviceWsFrame::Write] carry the same `{ "type": .., "params":

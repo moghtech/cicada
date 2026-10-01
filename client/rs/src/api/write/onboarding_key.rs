@@ -35,8 +35,9 @@ pub fn create_onboarding_key() {}
 pub struct CreateOnboardingKey {
   /// The name of the onboarding_key
   pub name: String,
-  /// Optionally specify an existing private key, otherwise
-  /// generate fresh key. This key is not stored directly,
+  /// Optionally specify an existing private key (an Ed25519 key:
+  /// pkcs8, or 32 characters or fewer used as the key itself),
+  /// otherwise generate fresh key. This key is not stored directly,
   /// only the public key.
   pub private_key: Option<String>,
   /// Whether onboarding key is enabled. Default: true
@@ -71,8 +72,9 @@ fn default_enabled() -> bool {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct CreateOnboardingKeyResponse {
-  /// Pkcs8 encoded private key.
-  /// If user passes pre existing private key, it will still return it.
+  /// The private key (Ed25519): the generated `O_..._O` key, used
+  /// as the key itself, or the pre existing private key as it was
+  /// passed.
   pub private_key: String,
   /// The created onboarding key record
   pub created: OnboardingKeyRecord,
@@ -106,7 +108,8 @@ pub struct UpdateOnboardingKey {
   /// The name of the onboarding key
   #[serde(skip_serializing_if = "Option::is_none")]
   pub name: Option<String>,
-  /// The onboarding key public key
+  /// The onboarding key public key: an Ed25519 key, PEM or base64
+  /// spki der (400 otherwise).
   #[serde(skip_serializing_if = "Option::is_none")]
   pub public_key: Option<String>,
   /// Whether the onboarding key is enabled / can onboard.

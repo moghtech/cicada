@@ -1452,10 +1452,11 @@ export type SigningKeyId = string;
 
 /**
  * A key pair a user signs requests with (the auth api's
- * `CreateSigningKey`). The user keeps the private key and signs
- * each request with it (`X-API-SIGNATURE` / `X-API-TIMESTAMP`,
- * for Core's public key); Core keeps the public key only, and
- * recognizes the signer by it.
+ * `CreateSigningKey`), an Ed25519 pair. The user keeps the private
+ * key and signs each request with it (`X-API-PUBLIC-KEY` /
+ * `X-API-HOST` / `X-API-TIMESTAMP` / `X-API-NONCE` /
+ * `X-API-SIGNATURE`); Core keeps the public key only, verifies the
+ * signature with it, and recognizes the signer by it.
  */
 export interface SigningKeyRecord {
 	/** The unique signing key id */
@@ -2893,7 +2894,10 @@ export interface ActorActivity {
  * conflict (409). Response: [AddDevicePublicKeyResponse].
  */
 export interface AddDevicePublicKey {
-	/** The public key to add */
+	/**
+	 * The public key to add: an Ed25519 key, PEM or base64 spki der
+	 * (400 otherwise).
+	 */
 	public_key: string;
 }
 
@@ -3291,8 +3295,9 @@ export interface CreateDevice {
 	/** The name of the device */
 	name: string;
 	/**
-	 * The public keys of the device (at least one). A request
-	 * signed by any of them authenticates as this device.
+	 * The public keys of the device (at least one): Ed25519 keys,
+	 * PEM or base64 spki der (400 otherwise). A request signed by
+	 * any of them authenticates as this device.
 	 */
 	public_keys: string[];
 	/** Whether device is enabled. Default: true */
@@ -3819,8 +3824,9 @@ export interface CreateOnboardingKey {
 	/** The name of the onboarding_key */
 	name: string;
 	/**
-	 * Optionally specify an existing private key, otherwise
-	 * generate fresh key. This key is not stored directly,
+	 * Optionally specify an existing private key (an Ed25519 key:
+	 * pkcs8, or 32 characters or fewer used as the key itself),
+	 * otherwise generate fresh key. This key is not stored directly,
 	 * only the public key.
 	 */
 	private_key?: string;
@@ -3855,8 +3861,9 @@ export interface CreateOnboardingKey {
 /** Response for [CreateOnboardingKey]. */
 export interface CreateOnboardingKeyResponse {
 	/**
-	 * Pkcs8 encoded private key.
-	 * If user passes pre existing private key, it will still return it.
+	 * The private key (Ed25519): the generated `O_..._O` key, used
+	 * as the key itself, or the pre existing private key as it was
+	 * passed.
 	 */
 	private_key: string;
 	/** The created onboarding key record */
@@ -4641,7 +4648,11 @@ export interface GetCoreInfo {
 export interface GetCoreInfoResponse {
 	/** The title assigned to this core api. */
 	title: string;
-	/** Public key for Core / Periphery authentication. */
+	/**
+	 * Core's public key. It only tells one Core from another (a
+	 * Core using this one as a provider checks it is not itself):
+	 * no request is signed for it, and no client needs it.
+	 */
 	public_key: string;
 }
 
@@ -6327,7 +6338,11 @@ export interface MoveNode {
  * access an admin revoked. Response: [RecoverDeviceResponse].
  */
 export interface RecoverDevice {
-	/** The device's new public key: its only key from here on. */
+	/**
+	 * The device's new public key, its only key from here on: an
+	 * Ed25519 key, PEM or base64 spki der. One which is not is
+	 * refused (400) without using up the recovery key.
+	 */
 	public_key: string;
 }
 
@@ -7126,10 +7141,11 @@ export interface UpdateDevice {
 	/** The name of the device */
 	name?: string;
 	/**
-	 * Replace the public keys of the device (at least one). Keys
-	 * already on the device keep their `created_at`; a key still in
-	 * use by a live websocket session that is dropped here kicks
-	 * that session. Refused (400) when empty.
+	 * Replace the public keys of the device (at least one): Ed25519
+	 * keys, PEM or base64 spki der. Keys already on the device keep
+	 * their `created_at`; a key still in use by a live websocket
+	 * session that is dropped here kicks that session. Refused (400)
+	 * when empty, or when one is no Ed25519 public key.
 	 */
 	public_keys?: string[];
 	/** Whether the device is enabled / has access. */
@@ -7836,7 +7852,10 @@ export interface UpdateOnboardingKey {
 	id: OnboardingKeyId;
 	/** The name of the onboarding key */
 	name?: string;
-	/** The onboarding key public key */
+	/**
+	 * The onboarding key public key: an Ed25519 key, PEM or base64
+	 * spki der (400 otherwise).
+	 */
 	public_key?: string;
 	/** Whether the onboarding key is enabled / can onboard. */
 	enabled?: boolean;

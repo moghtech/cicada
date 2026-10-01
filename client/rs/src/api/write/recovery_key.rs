@@ -156,7 +156,9 @@ pub fn recover_device() {}
 #[response(RecoverDeviceResponse)]
 #[error(mogh_error::Error)]
 pub struct RecoverDevice {
-  /// The device's new public key: its only key from here on.
+  /// The device's new public key, its only key from here on: an
+  /// Ed25519 key, PEM or base64 spki der. One which is not is
+  /// refused (400) without using up the recovery key.
   pub public_key: String,
 }
 

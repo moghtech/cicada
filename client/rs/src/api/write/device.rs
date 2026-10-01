@@ -36,8 +36,9 @@ pub fn create_device() {}
 pub struct CreateDevice {
   /// The name of the device
   pub name: String,
-  /// The public keys of the device (at least one). A request
-  /// signed by any of them authenticates as this device.
+  /// The public keys of the device (at least one): Ed25519 keys,
+  /// PEM or base64 spki der (400 otherwise). A request signed by
+  /// any of them authenticates as this device.
   pub public_keys: Vec<String>,
   /// Whether device is enabled. Default: true
   #[serde(default = "default_enabled")]
@@ -94,10 +95,11 @@ pub struct UpdateDevice {
   /// The name of the device
   #[serde(skip_serializing_if = "Option::is_none")]
   pub name: Option<String>,
-  /// Replace the public keys of the device (at least one). Keys
-  /// already on the device keep their `created_at`; a key still in
-  /// use by a live websocket session that is dropped here kicks
-  /// that session. Refused (400) when empty.
+  /// Replace the public keys of the device (at least one): Ed25519
+  /// keys, PEM or base64 spki der. Keys already on the device keep
+  /// their `created_at`; a key still in use by a live websocket
+  /// session that is dropped here kicks that session. Refused (400)
+  /// when empty, or when one is no Ed25519 public key.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub public_keys: Option<Vec<String>>,
   /// Whether the device is enabled / has access.
@@ -157,7 +159,8 @@ pub fn add_device_public_key() {}
 #[response(AddDevicePublicKeyResponse)]
 #[error(mogh_error::Error)]
 pub struct AddDevicePublicKey {
-  /// The public key to add
+  /// The public key to add: an Ed25519 key, PEM or base64 spki der
+  /// (400 otherwise).
   pub public_key: String,
 }
 

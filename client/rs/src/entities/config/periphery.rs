@@ -17,7 +17,7 @@ use serde::Deserialize;
 use crate::entities::config::{
   REDACTED, empty_or_redacted,
   logger::{LogConfig, LogLevel, StdioLogMode},
-  redact_unless_file,
+  redact_unless_file, sanitize_address,
 };
 
 /// # Periphery Environment Variables
@@ -96,8 +96,6 @@ pub struct Env {
   pub cicada_device_name: Option<String>,
   /// Override `device_cidr_whitelist` (comma separated)
   pub cicada_device_cidr_whitelist: Option<Vec<String>>,
-  /// Override `core_public_key`
-  pub cicada_core_public_key: Option<String>,
   /// Override `key_rotation_interval`
   pub cicada_key_rotation_interval: Option<String>,
 
@@ -181,7 +179,9 @@ pub struct Env {
 /// Refer to the [example file](https://github.com/moghtech/cicada/blob/main/config/periphery.config.toml) for a full example.
 #[derive(Debug, Clone, Deserialize)]
 pub struct PeripheryConfig {
-  /// Address of Cicada Core
+  /// Address of Cicada Core. Requests are signed for its host, so
+  /// it has to be an address Core is configured with: Core's
+  /// `host`, or one of its `extra_hosts`.
   #[serde(default)]
   pub core_address: String,
 
@@ -261,13 +261,14 @@ pub struct PeripheryConfig {
   #[serde(default = "default_hook_debounce_ms")]
   pub hook_debounce_ms: u64,
 
-  /// Private key to use with Noise handshake to authenticate with Cicada Core.
+  /// The device's private key (Ed25519), which signs its requests to Cicada Core.
   ///
-  /// Supports openssl generated pem file, `openssl genpkey -algorithm X25519 -out private.key`.
+  /// Supports openssl generated pem file, `openssl genpkey -algorithm ed25519 -out private.key`.
   /// To load from file, use `private_key = "file:/path/to/private.key"`.
   ///
   /// If a file is specified and does not exist, will try to generate one at the path
-  /// and use it going forward.
+  /// and use it going forward. An existing key file is never
+  /// replaced: one which holds no Ed25519 key is an error.
   ///
   /// Default: `file:/etc/cicada/keys/cperiphery.key`
   /// (the Docker images override this to `file:/config/keys/cperiphery.key`).
@@ -301,14 +302,6 @@ pub struct PeripheryConfig {
   /// it on Core afterwards.
   #[serde(default)]
   pub device_cidr_whitelist: Vec<String>,
-
-  /// Pin Core's public key, which request signatures are made for.
-  /// If not specified, it is retrieved from Core's `/public_key`
-  /// route, and retrieved again whenever Core refuses the device's
-  /// signature, so a new Core key pair is picked up on its own. A
-  /// pinned key never is: update it when Core's key pair changes.
-  #[serde(default)]
-  pub core_public_key: String,
 
   /// Rotate the device key pair on its own once the key is this
   /// old: a new pair is generated, its public key registered
@@ -750,7 +743,6 @@ impl Default for PeripheryConfig {
       recovery_key: Default::default(),
       device_name: Default::default(),
       device_cidr_whitelist: Default::default(),
-      core_public_key: Default::default(),
       key_rotation_interval: Default::default(),
       default_mount_root: default_mount_root(),
       default_mount_root_perm: Default::default(),
@@ -773,7 +765,7 @@ impl Default for PeripheryConfig {
 impl PeripheryConfig {
   pub fn sanitized(&self) -> PeripheryConfig {
     PeripheryConfig {
-      core_address: self.core_address.clone(),
+      core_address: sanitize_address(&self.core_address),
       core_tls_insecure_skip_verify: self
         .core_tls_insecure_skip_verify,
       core_connect_timeout_secs: self.core_connect_timeout_secs,
@@ -795,7 +787,6 @@ impl PeripheryConfig {
         .map(|key| empty_or_redacted(key)),
       device_name: self.device_name.clone(),
       device_cidr_whitelist: self.device_cidr_whitelist.clone(),
-      core_public_key: self.core_public_key.clone(),
       key_rotation_interval: self.key_rotation_interval.clone(),
       default_mount_root: self.default_mount_root.clone(),
       default_mount_root_perm: self.default_mount_root_perm.clone(),

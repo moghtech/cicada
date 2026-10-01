@@ -110,6 +110,19 @@ pub enum DeviceSortBy {
 /// try its recovery key: Core's message must keep starting with it.
 pub const DEVICE_KEY_EXPIRED: &str = "Device public key expired";
 
+/// Core's 403 message for a disabled device. With
+/// [DEVICE_KEY_EXPIRED] and [DEVICE_ADDRESS_NOT_ALLOWED] the texts
+/// Core refuses a device itself with, whatever it asked for. A
+/// device tells them from the 403 of a request for something it may
+/// not read, which says nothing of the device: Core's messages must
+/// keep these texts.
+pub const DEVICE_DISABLED: &str = "Device is disabled";
+
+/// In Core's 403 message for a device outside its CIDR whitelist,
+/// see [DEVICE_DISABLED].
+pub const DEVICE_ADDRESS_NOT_ALLOWED: &str =
+  "Device is not allowed from this address";
+
 /// One of a device's public keys, see [DeviceRecord::public_keys].
 #[typeshare]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

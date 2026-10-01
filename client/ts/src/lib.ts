@@ -16,8 +16,9 @@ export * as Types from "./types.js";
 export type { ReadResponses, WriteResponses } from "./responses.js";
 
 /**
- * The credentials of `CicadaClient`. Signing keys (requests signed
- * with `X-API-SIGNATURE`) aren't supported here: create and manage
+ * The credentials of `CicadaClient`. Signing keys (signed requests
+ * carry `X-API-PUBLIC-KEY`, `X-API-HOST`, `X-API-TIMESTAMP`,
+ * `X-API-NONCE` and `X-API-SIGNATURE`) aren't supported here: create and manage
  * them with `auth.manage("CreateSigningKey")` / `read("ListSigningKeys")`,
  * and sign with the Rust `cicada_client` or the Terraform provider.
  */

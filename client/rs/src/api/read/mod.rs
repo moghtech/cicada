@@ -125,7 +125,9 @@ pub struct GetCoreInfo {}
 pub struct GetCoreInfoResponse {
   /// The title assigned to this core api.
   pub title: String,
-  /// Public key for Core / Periphery authentication.
+  /// Core's public key. It only tells one Core from another (a
+  /// Core using this one as a provider checks it is not itself):
+  /// no request is signed for it, and no client needs it.
   pub public_key: String,
 }
 

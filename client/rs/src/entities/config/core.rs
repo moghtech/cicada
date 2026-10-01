@@ -10,7 +10,7 @@ use crate::entities::{
   Timelength,
   config::{
     logger::{LogConfig, LogLevel, StdioLogMode},
-    redact_unless_file,
+    redact_unless_file, sanitize_address,
   },
 };
 
@@ -60,6 +60,8 @@ pub struct Env {
   pub cicada_title: Option<String>,
   /// Override `host`
   pub cicada_host: Option<String>,
+  /// Override `extra_hosts` (comma separated)
+  pub cicada_extra_hosts: Option<Vec<String>>,
   /// Override `port`
   pub cicada_port: Option<u16>,
   /// Override `bind_ip`
@@ -270,9 +272,32 @@ pub struct CoreConfig {
 
   /// The host to use with oauth redirect url, whatever host
   /// the user hits to access Cicada. eg `https://cicada.domain.com`.
-  /// Only used if oauth used without user specifying redirect url themselves.
+  /// For oauth, only used without the user specifying the redirect
+  /// url themselves.
+  ///
+  /// It is also the address signed requests are made for: a device
+  /// (Periphery, the application loader) or a signing key client
+  /// signs each request for the host of the address it reaches Core
+  /// at, and Core accepts it for this host or one of `extra_hosts`.
   #[serde(default = "default_host")]
   pub host: String,
+
+  /// More addresses Core is reached at, in the form of `host`
+  /// (eg. `http://cicada-core:9220` inside a docker network, or
+  /// `http://10.0.0.5:9220`). Signed requests (devices, signing
+  /// keys, other Cores using this one as a provider) are accepted
+  /// for these as well as for `host`: every address a signing
+  /// client is configured with has to be one of them.
+  ///
+  /// The host is all that tells this Core from another to a signed
+  /// request, so each address should be this Core's alone: never
+  /// list the address of another Core (a request signed for it
+  /// would be accepted here), and mind names several deployments
+  /// share, like one service name in two docker networks.
+  ///
+  /// Default: none.
+  #[serde(default)]
+  pub extra_hosts: Vec<String>,
 
   /// Port the core web server runs on.
   /// Default: 9220.
@@ -284,7 +309,12 @@ pub struct CoreConfig {
   #[serde(default = "default_core_bind_ip")]
   pub bind_ip: String,
 
-  /// Private key to use with Noise handshake to authenticate with Periphery agents.
+  /// Core's key pair (X25519), which only identifies this Core: its
+  /// public key is served at `/public_key` and by `GetCoreInfo`, for
+  /// another Core using this one as a provider to check it is not
+  /// itself. No request is verified with it, and no client needs it:
+  /// signed requests are Ed25519 signatures, verified with the
+  /// signer's public key alone.
   ///
   /// Supports openssl generated pem file, `openssl genpkey -algorithm X25519 -out private.key`.
   /// To load from file, use `private_key = "file:/path/to/private.key"`.
@@ -634,6 +664,7 @@ impl Default for CoreConfig {
     Self {
       title: default_title(),
       host: default_host(),
+      extra_hosts: Default::default(),
       port: default_core_port(),
       bind_ip: default_core_bind_ip(),
       jwt_secret: Default::default(),
@@ -687,7 +718,12 @@ impl CoreConfig {
     config.google_oauth.sanitize();
     CoreConfig {
       title: config.title,
-      host: config.host,
+      host: sanitize_address(&config.host),
+      extra_hosts: config
+        .extra_hosts
+        .iter()
+        .map(|host| sanitize_address(host))
+        .collect(),
       port: config.port,
       bind_ip: config.bind_ip,
       jwt_secret: empty_or_redacted(&config.jwt_secret),
@@ -1133,6 +1169,19 @@ mod tests {
     assert_eq!(sanitized.oidc.client_secret, r);
     assert_eq!(sanitized.github_oauth.client_secret, r);
     assert!(!format!("{sanitized:?}").contains("hunter2"));
+    // An address is shown as it is, never with credentials (which
+    // Core then refuses to start with).
+    config.host = String::from("https://cicada.example.com");
+    config.extra_hosts = vec![
+      String::from("http://cicada-core:9120"),
+      String::from("https://admin:hunter2@core.internal"),
+    ];
+    let sanitized = config.sanitized();
+    assert_eq!(sanitized.host, "https://cicada.example.com");
+    assert_eq!(sanitized.extra_hosts[0], "http://cicada-core:9120");
+    assert!(!format!("{sanitized:?}").contains("hunter2"));
+    config.host = String::from("https://admin:hunter2@core.internal");
+    assert!(!format!("{:?}", config.sanitized()).contains("hunter2"));
     // Empty stays empty (not set), a key file path stays visible.
     config.jwt_secret = String::new();
     config.private_key = String::from("file:/config/keys/core.key");

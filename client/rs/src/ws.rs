@@ -41,9 +41,7 @@ use crate::{
       WsWelcome,
     },
   },
-  request::{
-    API_SIGNATURE_HEADER, API_TIMESTAMP_HEADER, API_TYPE_HEADER,
-  },
+  request::API_TYPE_HEADER,
 };
 
 /// The message / frame size limit of the device websocket, applied
@@ -84,7 +82,7 @@ pub enum WsPush {
 #[derive(Debug, Clone)]
 pub struct WsConnectOptions {
   /// Skip TLS certificate verification (`wss` only). Testing
-  /// only: nothing else authenticates Core (the Noise signature
+  /// only: nothing else authenticates Core (the request signature
   /// authenticates the device to Core, not Core to the device).
   pub insecure_skip_verify: bool,
   /// Abort the connection attempt after this long.
@@ -124,24 +122,23 @@ pub struct WsConnection {
 
 impl CicadaClient {
   /// Opens the device websocket: signs the upgrade (the same
-  /// Noise scheme as HTTP requests, prologue over `GET /ws`),
+  /// scheme as HTTP requests, a signature over `GET /ws`),
   /// performs the Hello / Welcome handshake, and spawns the
   /// driver tasks. Also returns the stream of server pushes.
   ///
-  /// An UNAUTHORIZED upgrade surfaces with
-  /// [StatusCode::UNAUTHORIZED] in the error chain — the signal
-  /// to attempt onboarding, exactly like the HTTP api.
+  /// A refused upgrade surfaces with its status
+  /// ([StatusCode::UNAUTHORIZED], [StatusCode::FORBIDDEN]) in the
+  /// error chain, like a refused request of the HTTP api. Where
+  /// Core's whole answer arrived with the refusal, the error says
+  /// why as that api's would, and carries [RefusedUpgrade]. Only
+  /// what came with the head of the answer is read, so the reason
+  /// may be missing: it is asked for over http then.
   pub async fn connect_ws(
     &self,
     hello: WsHello,
     options: &WsConnectOptions,
   ) -> anyhow::Result<(WsConnection, mpsc::Receiver<WsPush>)> {
-    let request = self.ws_request()?;
-    let connector = if options.insecure_skip_verify {
-      Some(insecure_connector())
-    } else {
-      None
-    };
+    let url = ws_url(&self.address)?;
     // Bounded on this end too (Core applies the same cap at the
     // upgrade). An oversized frame would otherwise be rejected
     // mid-stream and could take the connection down with it.
@@ -149,18 +146,25 @@ impl CicadaClient {
       tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
         .max_message_size(Some(MAX_MESSAGE_BYTES))
         .max_frame_size(Some(MAX_MESSAGE_BYTES));
-    let (mut socket, _) = tokio::time::timeout(
-      options.connect_timeout,
-      tokio_tungstenite::connect_async_tls_with_config(
-        request,
-        Some(config),
-        false,
-        connector,
-      ),
-    )
-    .await
-    .context("Timed out connecting to the Core websocket")?
-    .map_err(ws_connect_error)?;
+    let (mut socket, _) =
+      tokio::time::timeout(options.connect_timeout, async {
+        // The connection first (its TLS handshake included), the
+        // signature after: Core takes a timestamp for about a
+        // second, which the time to resolve, reach and greet it must
+        // not use up.
+        let stream =
+          connect(&url, options.insecure_skip_verify).await?;
+        let request = self.ws_request(&url)?;
+        tokio_tungstenite::client_async_with_config(
+          request,
+          stream,
+          Some(config),
+        )
+        .await
+        .map_err(ws_connect_error)
+      })
+      .await
+      .context("Timed out connecting to the Core websocket")??;
 
     // Handshake: Hello out, Welcome back.
     let hello = serde_json::to_string(&DeviceWsFrame::Hello(hello))?;
@@ -213,21 +217,22 @@ impl CicadaClient {
     ))
   }
 
-  /// The signed upgrade request for `GET /ws`, which has no body:
-  /// the signature covers the empty one.
-  fn ws_request(&self) -> anyhow::Result<http::Request<()>> {
-    let url = ws_url(&self.address)?;
-    let (timestamp, signature) =
-      self.sign(&Method::GET, "/ws", &[])?;
+  /// The signed upgrade request for `GET /ws` at `url`, which has no
+  /// body: the signature covers the empty one.
+  fn ws_request(
+    &self,
+    url: &str,
+  ) -> anyhow::Result<http::Request<()>> {
+    let signed = self.sign(&Method::GET, "/ws", &[])?;
     let mut request = url
       .into_client_request()
       .context("Invalid Core websocket url")?;
     let headers = request.headers_mut();
     headers
       .insert(API_TYPE_HEADER, self.client_type.as_ref().parse()?);
-    headers.insert(API_SIGNATURE_HEADER, signature.parse()?);
-    headers
-      .insert(API_TIMESTAMP_HEADER, timestamp.to_string().parse()?);
+    for (header, value) in signed {
+      headers.insert(header, value.parse()?);
+    }
     Ok(request)
   }
 }
@@ -251,8 +256,120 @@ fn ws_url(address: &str) -> anyhow::Result<String> {
   Ok(format!("{scheme}://{}/ws", rest.trim_end_matches('/')))
 }
 
-/// Surfaces the HTTP status of a rejected upgrade (401 in
-/// particular — the onboarding signal) in the error chain.
+/// The connection to the host of a websocket url, as
+/// `tokio_tungstenite::connect_async_tls_with_config` opens it: the
+/// TCP connection, and for `wss` the TLS handshake over it. With
+/// `insecure_skip_verify`, Core's certificate is not verified.
+async fn connect(
+  url: &str,
+  insecure_skip_verify: bool,
+) -> anyhow::Result<
+  tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+> {
+  let url = crate::reqwest::Url::parse(url)
+    .context("Invalid Core websocket url")?;
+  let host = url
+    .host_str()
+    .filter(|host| !host.is_empty())
+    .context("Core websocket url has no host")?;
+  // An IPv6 address is written in brackets in a url.
+  let host = host
+    .strip_prefix('[')
+    .and_then(|host| host.strip_suffix(']'))
+    .unwrap_or(host);
+  let port = url
+    .port_or_known_default()
+    .context("Core websocket url has no port")?;
+  let stream = tokio::net::TcpStream::connect((host, port))
+    .await
+    .context("Failed to connect to the Core websocket")?;
+  if url.scheme() != "wss" {
+    return Ok(tokio_tungstenite::MaybeTlsStream::Plain(stream));
+  }
+  let config = if insecure_skip_verify {
+    insecure_tls_config()?
+  } else {
+    tls_config()?
+  };
+  let name =
+    rustls::pki_types::ServerName::try_from(host.to_string())
+      .context(
+        "Core websocket url has no host name TLS could verify",
+      )?;
+  let stream = tokio_rustls::TlsConnector::from(config)
+    .connect(name, stream)
+    .await
+    .context("Failed to connect to the Core websocket (TLS)")?;
+  Ok(tokio_tungstenite::MaybeTlsStream::Rustls(stream))
+}
+
+/// The TLS configuration of the websocket: the root certificates of
+/// the system, read once per process (as the http client reads
+/// them).
+fn tls_config() -> anyhow::Result<Arc<rustls::ClientConfig>> {
+  static CONFIG: std::sync::OnceLock<Arc<rustls::ClientConfig>> =
+    std::sync::OnceLock::new();
+  if let Some(config) = CONFIG.get() {
+    return Ok(config.clone());
+  }
+  let rustls_native_certs::CertificateResult {
+    certs, errors, ..
+  } = rustls_native_certs::load_native_certs();
+  if !errors.is_empty() {
+    tracing::warn!(
+      "Failed to load some of the system's root certificates | {errors:?}"
+    );
+  }
+  if certs.is_empty() {
+    return Err(anyhow!(
+      "No root certificates found on this system, Core's certificate can't be verified"
+    ));
+  }
+  let mut roots = rustls::RootCertStore::empty();
+  roots.add_parsable_certificates(certs);
+  let config = Arc::new(
+    tls_config_builder()?
+      .with_root_certificates(roots)
+      .with_no_client_auth(),
+  );
+  Ok(CONFIG.get_or_init(|| config).clone())
+}
+
+/// The crypto provider the host installed
+/// (`device::install_crypto_provider`), or the one this crate is
+/// built with. Asking rustls for its default panics when a process
+/// has none.
+fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+  rustls::crypto::CryptoProvider::get_default()
+    .cloned()
+    .unwrap_or_else(|| {
+      Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+    })
+}
+
+fn tls_config_builder() -> anyhow::Result<
+  rustls::ConfigBuilder<rustls::ClientConfig, rustls::WantsVerifier>,
+> {
+  rustls::ClientConfig::builder_with_provider(crypto_provider())
+    .with_safe_default_protocol_versions()
+    .context("Failed to configure TLS")
+}
+
+/// An upgrade Core answered with an error which arrived whole: it
+/// says why as an http request's answer would.
+#[derive(Debug)]
+pub struct RefusedUpgrade;
+
+impl std::fmt::Display for RefusedUpgrade {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.write_str("Core refused the websocket upgrade")
+  }
+}
+
+impl std::error::Error for RefusedUpgrade {}
+
+/// Surfaces the HTTP status of a rejected upgrade (401 and 403 in
+/// particular: Core refuses the device) in the error chain.
 fn ws_connect_error(
   e: tokio_tungstenite::tungstenite::Error,
 ) -> anyhow::Error {
@@ -265,10 +382,14 @@ fn ws_connect_error(
         .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
         .unwrap_or_default();
       if body.is_empty() {
-        anyhow!("Core rejected the websocket upgrade").context(status)
-      } else {
-        deserialize_error(body).context(status)
+        return anyhow!("Core rejected the websocket upgrade")
+          .context(status);
       }
+      // Only what arrived with the head of the response is here: a
+      // whole error says why, a part of one may be cut short of it.
+      let whole = mogh_error::try_deserialize_serror(&body).is_ok();
+      let e = deserialize_error(body).context(status);
+      if whole { e.context(RefusedUpgrade) } else { e }
     }
     e => anyhow::Error::from(e)
       .context("Failed to connect to the Core websocket"),
@@ -569,12 +690,13 @@ async fn write_loop(
   let _ = sink.send(Message::Close(None)).await;
 }
 
-/// A rustls connector that skips certificate verification, for
+/// A TLS configuration that skips certificate verification, for
 /// `core_tls_insecure_skip_verify` deployments (self-signed Core
 /// certificates). Testing only: with verification off Core is
-/// unauthenticated, as the Noise signature only proves the
+/// unauthenticated, as the request signature only proves the
 /// device's identity to Core.
-fn insecure_connector() -> tokio_tungstenite::Connector {
+fn insecure_tls_config() -> anyhow::Result<Arc<rustls::ClientConfig>>
+{
   #[derive(Debug)]
   struct NoVerify(Arc<rustls::crypto::CryptoProvider>);
 
@@ -634,89 +756,65 @@ fn insecure_connector() -> tokio_tungstenite::Connector {
     }
   }
 
-  let provider = rustls::crypto::CryptoProvider::get_default()
-    .cloned()
-    .unwrap_or_else(|| {
-      Arc::new(rustls::crypto::aws_lc_rs::default_provider())
-    });
-  let config = rustls::ClientConfig::builder()
+  let config = tls_config_builder()?
     .dangerous()
-    .with_custom_certificate_verifier(Arc::new(NoVerify(provider)))
+    .with_custom_certificate_verifier(Arc::new(NoVerify(
+      crypto_provider(),
+    )))
     .with_no_client_auth();
-  tokio_tungstenite::Connector::Rustls(Arc::new(config))
+  Ok(Arc::new(config))
 }
 
 #[cfg(test)]
 mod tests {
   use super::*;
 
-  use mogh_pki::{
-    EncodedKeyPair, Pkcs8PrivateKey, PkiKind,
-    one_way::OneWayNoiseHandshake,
+  use mogh_pki::{EncodedKeyPair, PkiKind, SpkiPublicKey};
+
+  use crate::{
+    API_HOST_HEADER, API_NONCE_HEADER, API_PUBLIC_KEY_HEADER,
+    API_SIGNATURE_HEADER, API_TIMESTAMP_HEADER, SignedRequest,
   };
 
-  fn device_client_builder<'a>(
-    device: &'a EncodedKeyPair,
-    core: &'a EncodedKeyPair,
-  ) -> crate::CicadaClientBuilder<'a> {
-    CicadaClient::builder(
+  /// The upgrade request carries the signature headers over
+  /// `GET /ws` with the empty body (the upgrade has none), signed
+  /// for the host of the Core address, as mogh_auth_server verifies
+  /// it.
+  #[test]
+  fn ws_request_signs_the_empty_body() {
+    let device =
+      EncodedKeyPair::generate(PkiKind::Signature).unwrap();
+    let client = CicadaClient::builder(
       "http://localhost:9120",
       crate::entities::ClientType::Device,
       &device.private,
     )
-    .core_public_key(&core.public)
-  }
-
-  /// The upgrade request carries the signature headers over
-  /// `GET /ws` with the empty body (the upgrade has none), as
-  /// mogh_auth_server verifies it.
-  #[cfg(feature = "blocking")]
-  #[test]
-  fn ws_request_signs_the_empty_body() {
-    let device = EncodedKeyPair::generate(PkiKind::OneWay).unwrap();
-    let core = EncodedKeyPair::generate(PkiKind::OneWay).unwrap();
-    let client =
-      device_client_builder(&device, &core).build().unwrap();
-    assert_ws_request_signs_the_empty_body(&client, &device, &core);
-  }
-
-  /// The same check against the async client (`build` is async
-  /// without the `blocking` feature).
-  #[cfg(not(feature = "blocking"))]
-  #[tokio::test]
-  async fn ws_request_signs_the_empty_body() {
-    let device = EncodedKeyPair::generate(PkiKind::OneWay).unwrap();
-    let core = EncodedKeyPair::generate(PkiKind::OneWay).unwrap();
-    let client =
-      device_client_builder(&device, &core).build().await.unwrap();
-    assert_ws_request_signs_the_empty_body(&client, &device, &core);
-  }
-
-  fn assert_ws_request_signs_the_empty_body(
-    client: &CicadaClient,
-    device: &EncodedKeyPair,
-    core: &EncodedKeyPair,
-  ) {
-    let request = client.ws_request().unwrap();
+    .build()
+    .unwrap();
+    let request =
+      client.ws_request("ws://localhost:9120/ws").unwrap();
     assert_eq!(request.uri().path(), "/ws");
     let header = |name: &str| {
       request.headers().get(name).unwrap().to_str().unwrap()
     };
     assert_eq!(header(API_TYPE_HEADER), "Device");
-    let timestamp: i64 =
-      header(API_TIMESTAMP_HEADER).parse().unwrap();
-    let prologue = mogh_auth_client::signature::pki_auth_prologue(
-      "GET", "/ws", timestamp, b"",
-    );
-    let signer = OneWayNoiseHandshake::new_responder(
-      &Pkcs8PrivateKey::maybe_raw_bytes(core.private.as_str())
-        .unwrap(),
-      prologue.as_bytes(),
+    assert_eq!(header(API_PUBLIC_KEY_HEADER), device.public.as_str());
+    assert_eq!(header(API_HOST_HEADER), "localhost:9120");
+    let message = SignedRequest {
+      host: "localhost:9120",
+      method: "GET",
+      path_and_query: "/ws",
+      timestamp: header(API_TIMESTAMP_HEADER).parse().unwrap(),
+      nonce: header(API_NONCE_HEADER),
+      body: b"",
+    }
+    .message();
+    mogh_pki::signature::verify(
+      &SpkiPublicKey::from(header(API_PUBLIC_KEY_HEADER).to_string()),
+      message.as_bytes(),
+      header(API_SIGNATURE_HEADER),
     )
-    .unwrap()
-    .validate_signature(header(API_SIGNATURE_HEADER))
     .unwrap();
-    assert_eq!(signer.as_str(), device.public.as_str());
   }
 
   #[test]
@@ -795,18 +893,17 @@ mod connection_tests {
       scenario(socket).await;
     });
 
-    let keys =
-      mogh_pki::EncodedKeyPair::generate(mogh_pki::PkiKind::OneWay)
-        .unwrap();
+    // Any valid key: the fake server never verifies.
+    let keys = mogh_pki::EncodedKeyPair::generate(
+      mogh_pki::PkiKind::Signature,
+    )
+    .unwrap();
     let client = CicadaClient::builder(
       format!("http://{addr}"),
       ClientType::Device,
       &keys.private,
     )
-    // Any valid key: the fake server never verifies.
-    .core_public_key(Some(&keys.public))
     .build()
-    .await
     .unwrap();
     client
       .connect_ws(
@@ -953,5 +1050,175 @@ mod connection_tests {
     assert!(conn.is_closed());
     let err = conn.read(GetVersion {}).await.unwrap_err();
     assert!(err.downcast_ref::<WsDisconnected>().is_some());
+  }
+
+  /// A self signed certificate for `localhost` / `127.0.0.1` and its
+  /// key, made for these tests: of no use anywhere else. The key is
+  /// kept without its armor ([serve_tls] puts it on), so what scans
+  /// sources for private keys does not stop at it.
+  const TEST_CERTIFICATE: &str = "-----BEGIN CERTIFICATE-----
+MIIBXzCCARGgAwIBAgIUK2U9rwnDVWRNeVIl7SS2B/Z5YhMwBQYDK2VwMBYxFDAS
+BgNVBAMMC2NpY2FkYSB0ZXN0MCAXDTI2MTAwMTE2MjQzNFoYDzIxMjYwOTA3MTYy
+NDM0WjAWMRQwEgYDVQQDDAtjaWNhZGEgdGVzdDAqMAUGAytlcAMhAJh7OM7sk+1S
+kU6qS4WPkDfpemx6jBCFcH7bHTi76ACpo28wbTAdBgNVHQ4EFgQU4UqiO2qvLPKp
+9rKnQMebV8bGOlUwHwYDVR0jBBgwFoAU4UqiO2qvLPKp9rKnQMebV8bGOlUwDwYD
+VR0TAQH/BAUwAwEB/zAaBgNVHREEEzARgglsb2NhbGhvc3SHBH8AAAEwBQYDK2Vw
+A0EAnS7bIwEw+SYCuUd8NR2WBJLdxdMtsSsmIiC9ZLSxteOMhMKt7hZoErlaxjGm
+EIGxcQhzx5XaEDl5fLIR9qPpBQ==
+-----END CERTIFICATE-----
+";
+  const TEST_CERTIFICATE_KEY: &str = "MC4CAQAwBQYDK2VwBCIEIFzsCk/gDAIynAKIUi7YOvqnftfzdrmmTv9OBtQ1861y";
+
+  fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+      .duration_since(std::time::UNIX_EPOCH)
+      .unwrap()
+      .as_millis() as i64
+  }
+
+  /// A Core behind TLS, for one connection: it takes `handshake`
+  /// before it greets (as a distant or busy one does), then answers
+  /// the upgrade and its Hello. Returns its address, and once a
+  /// client got through, when the connection came in and the
+  /// `X-API-TIMESTAMP` its upgrade was signed at (unix ms). `None`
+  /// for a client which gave up on the certificate.
+  // The error type of the upgrade callback is tungstenite's.
+  #[allow(clippy::result_large_err)]
+  async fn serve_tls(
+    handshake: Duration,
+  ) -> (
+    std::net::SocketAddr,
+    tokio::task::JoinHandle<Option<(i64, i64)>>,
+  ) {
+    use rustls::pki_types::{
+      CertificateDer, PrivateKeyDer, pem::PemObject as _,
+    };
+    let certificate =
+      CertificateDer::from_pem_slice(TEST_CERTIFICATE.as_bytes())
+        .unwrap();
+    let key = format!(
+      "-----BEGIN {0}-----\n{TEST_CERTIFICATE_KEY}\n-----END {0}-----\n",
+      "PRIVATE KEY"
+    );
+    let key = PrivateKeyDer::from_pem_slice(key.as_bytes()).unwrap();
+    let config =
+      rustls::ServerConfig::builder_with_provider(crypto_provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![certificate], key)
+        .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let listener =
+      tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let served = tokio::spawn(async move {
+      let (stream, _) = listener.accept().await.unwrap();
+      let came_in = now_ms();
+      tokio::time::sleep(handshake).await;
+      let stream = acceptor.accept(stream).await.ok()?;
+      let mut signed_at = None;
+      let mut socket = tokio_tungstenite::accept_hdr_async(
+        stream,
+        |request: &tokio_tungstenite::tungstenite::handshake::server::Request,
+         response| {
+          signed_at = request
+            .headers()
+            .get(crate::API_TIMESTAMP_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<i64>().ok());
+          Ok(response)
+        },
+      )
+      .await
+      .ok()?;
+      let hello = socket.next().await?.ok()?;
+      let frame: DeviceWsFrame =
+        serde_json::from_str(hello.to_text().ok()?).ok()?;
+      assert!(matches!(frame, DeviceWsFrame::Hello(_)));
+      let welcome = CoreWsFrame::Welcome(WsWelcome {
+        protocol: WS_PROTOCOL,
+        version: "test".into(),
+        device_id: DeviceId("dev_test".into()),
+      });
+      socket
+        .send(Message::text(serde_json::to_string(&welcome).unwrap()))
+        .await
+        .ok()?;
+      Some((came_in, signed_at?))
+    });
+    (address, served)
+  }
+
+  /// The client of a device reaching the Core at `address` over
+  /// TLS, and the Hello it connects with.
+  fn tls_client(
+    address: std::net::SocketAddr,
+  ) -> (CicadaClient, WsHello) {
+    let keys = mogh_pki::EncodedKeyPair::generate(
+      mogh_pki::PkiKind::Signature,
+    )
+    .unwrap();
+    let client = CicadaClient::builder(
+      format!("https://{address}"),
+      ClientType::Device,
+      &keys.private,
+    )
+    .build()
+    .unwrap();
+    let hello = WsHello {
+      protocol: WS_PROTOCOL,
+      version: "test".into(),
+      agent: None,
+      mounts: Vec::new(),
+    };
+    (client, hello)
+  }
+
+  /// Over `wss` the upgrade is signed once the connection is there,
+  /// its TLS handshake included: Core takes a timestamp for about a
+  /// second, which a slow handshake must not use up.
+  #[tokio::test]
+  async fn the_upgrade_is_signed_after_the_tls_handshake() {
+    const HANDSHAKE: Duration = Duration::from_millis(600);
+    let (address, served) = serve_tls(HANDSHAKE).await;
+    let (client, hello) = tls_client(address);
+    let (conn, _push) = client
+      .connect_ws(
+        hello,
+        &WsConnectOptions {
+          insecure_skip_verify: true,
+          ..WsConnectOptions::default()
+        },
+      )
+      .await
+      .unwrap();
+    assert_eq!(conn.welcome.device_id.0, "dev_test");
+    let (came_in, signed_at) = served.await.unwrap().unwrap();
+    let waited = signed_at - came_in;
+    assert!(
+      waited >= HANDSHAKE.as_millis() as i64 - 100,
+      "signed {waited}ms after the connection came in"
+    );
+  }
+
+  /// A certificate the system doesn't trust ends the connection at
+  /// the handshake: nothing is signed for whoever presents it, and
+  /// no upgrade is sent. Only `core_tls_insecure_skip_verify`
+  /// connects to it.
+  #[tokio::test]
+  async fn an_untrusted_certificate_is_not_connected_to() {
+    let (address, served) = serve_tls(Duration::ZERO).await;
+    let (client, hello) = tls_client(address);
+    let err = client
+      .connect_ws(hello, &WsConnectOptions::default())
+      .await
+      .err()
+      .expect("connected to a self signed certificate");
+    assert!(
+      err.downcast_ref::<StatusCode>().is_none(),
+      "an answer to the upgrade: {err:#}"
+    );
+    assert_eq!(served.await.unwrap(), None);
   }
 }

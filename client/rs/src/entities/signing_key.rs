@@ -4,10 +4,11 @@ use typeshare::typeshare;
 use crate::entities::{Iso8601Timestamp, user::UserId};
 
 /// A key pair a user signs requests with (the auth api's
-/// `CreateSigningKey`). The user keeps the private key and signs
-/// each request with it (`X-API-SIGNATURE` / `X-API-TIMESTAMP`,
-/// for Core's public key); Core keeps the public key only, and
-/// recognizes the signer by it.
+/// `CreateSigningKey`), an Ed25519 pair. The user keeps the private
+/// key and signs each request with it (`X-API-PUBLIC-KEY` /
+/// `X-API-HOST` / `X-API-TIMESTAMP` / `X-API-NONCE` /
+/// `X-API-SIGNATURE`); Core keeps the public key only, verifies the
+/// signature with it, and recognizes the signer by it.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
