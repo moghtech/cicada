@@ -15,27 +15,80 @@ use mogh_secret_file::{
   maybe_read_item_from_file, maybe_read_list_from_file,
 };
 
-/// Should call in startup to ensure Core errors without valid private key.
+/// Core's key pair, which only identifies this Core (its public
+/// key tells one Core from another): no request is verified with
+/// it. An X25519 pair, as it always was.
+///
+/// Loaded by [init_core_keys] at startup. Panics when the
+/// `private_key` config is no key Core can use, which startup
+/// reports as an error before anything gets here.
 pub fn core_keys() -> &'static RotatableKeyPair {
-  static CORE_KEYS: OnceLock<RotatableKeyPair> = OnceLock::new();
-  CORE_KEYS.get_or_init(|| {
-    // The tests run without a config (the default key file is
-    // outside their reach): a key pair of their own, in memory.
-    #[cfg(test)]
-    let private_key =
-      mogh_pki::EncodedKeyPair::generate(mogh_pki::PkiKind::OneWay)
-        .unwrap()
-        .private
-        .as_str()
-        .to_string();
-    #[cfg(not(test))]
-    let private_key = core_config().private_key.clone();
-    RotatableKeyPair::from_private_key_spec(
-      mogh_pki::PkiKind::OneWay,
-      &private_key,
-    )
-    .unwrap()
-  })
+  init_core_keys().expect("Core's key pair is loaded at startup")
+}
+
+/// Loads Core's key pair (once), for startup to fail with an error
+/// on a `private_key` Core can't use, such as an Ed25519 key.
+pub fn init_core_keys()
+-> mogh_error::anyhow::Result<&'static RotatableKeyPair> {
+  static CORE_KEYS: OnceLock<Result<RotatableKeyPair, String>> =
+    OnceLock::new();
+  CORE_KEYS
+    .get_or_init(|| {
+      // The tests run without a config (the default key file is
+      // outside their reach): a key pair of their own, in memory.
+      #[cfg(test)]
+      let private_key =
+        mogh_pki::EncodedKeyPair::generate(mogh_pki::PkiKind::Mutual)
+          .unwrap()
+          .private
+          .as_str()
+          .to_string();
+      #[cfg(not(test))]
+      let private_key = core_config().private_key.clone();
+      RotatableKeyPair::from_private_key_spec(
+        mogh_pki::PkiKind::Mutual,
+        &private_key,
+      )
+      .map_err(|e| format!("{e:#}"))
+    })
+    .as_ref()
+    .map_err(|e| {
+      mogh_error::anyhow::anyhow!(
+        "Invalid 'private_key' config (Core's own key pair is an X25519 pair, or a 'file:' path to have one generated) | {e}"
+      )
+    })
+}
+
+/// The hosts Core takes signed requests for (devices, signing keys,
+/// other Cores using this one as a provider): the host of `host`
+/// and of each of `extra_hosts`, as a client signs it
+/// ([cicada_client::url_host]).
+///
+/// An address no host can be read from is an error, for startup to
+/// stop on rather than have requests never verify. The error names
+/// the entry and never repeats it (an address may carry userinfo).
+pub fn signed_request_hosts(
+  config: &CoreConfig,
+) -> mogh_error::anyhow::Result<Vec<String>> {
+  let mut hosts = Vec::new();
+  let host = cicada_client::url_host(&config.host).context(
+    "Invalid 'host' config: not an address like https://cicada.example.com",
+  )?;
+  hosts.push(host);
+  for (index, address) in config.extra_hosts.iter().enumerate() {
+    let host =
+      cicada_client::url_host(address).with_context(|| {
+        format!(
+          "Invalid 'extra_hosts' config: entry {} of {} is not an address like http://cicada-core:9220",
+          index + 1,
+          config.extra_hosts.len()
+        )
+      })?;
+    if !hosts.contains(&host) {
+      hosts.push(host);
+    }
+  }
+  Ok(hosts)
 }
 
 pub fn core_config() -> &'static CoreConfig {
@@ -97,6 +150,15 @@ fn apply_env_overrides(env: Env, config: CoreConfig) -> CoreConfig {
   CoreConfig {
     title: env.cicada_title.unwrap_or(config.title),
     host: env.cicada_host.unwrap_or(config.host),
+    // Blank entries (a trailing comma in the variable) name no
+    // address.
+    extra_hosts: env
+      .cicada_extra_hosts
+      .unwrap_or(config.extra_hosts)
+      .into_iter()
+      .map(|address| address.trim().to_string())
+      .filter(|address| !address.is_empty())
+      .collect(),
     port: env.cicada_port.unwrap_or(config.port),
     bind_ip: env.cicada_bind_ip.unwrap_or(config.bind_ip),
     jwt_secret: maybe_read_item_from_file(
@@ -388,5 +450,90 @@ mod tests {
     .unwrap();
     let config = apply_env_overrides(env, CoreConfig::default());
     assert_eq!(config.oidc.client_secret, "plain-secret");
+  }
+
+  /// `CICADA_EXTRA_HOSTS` is a comma separated list, and signed
+  /// requests are taken for the host of `host` and of each entry.
+  #[test]
+  fn signed_request_hosts_come_from_host_and_extra_hosts() {
+    let config = |vars: &[(&str, &str)]| {
+      let env: Env = envy::from_iter(
+        vars
+          .iter()
+          .map(|(key, value)| (key.to_string(), value.to_string())),
+      )
+      .unwrap();
+      apply_env_overrides(env, CoreConfig::default())
+    };
+
+    // Only `host` by default.
+    let only_host =
+      config(&[("CICADA_HOST", "https://Cicada.Example.com/")]);
+    assert!(only_host.extra_hosts.is_empty());
+    assert_eq!(
+      signed_request_hosts(&only_host).unwrap(),
+      ["cicada.example.com"]
+    );
+
+    // Each entry by its host, a repeat once, blanks dropped.
+    let more = config(&[
+      ("CICADA_HOST", "https://cicada.example.com"),
+      (
+        "CICADA_EXTRA_HOSTS",
+        "http://cicada-core:9220, http://10.0.0.5:9220,https://cicada.example.com:443,",
+      ),
+    ]);
+    assert_eq!(
+      more.extra_hosts,
+      [
+        "http://cicada-core:9220",
+        "http://10.0.0.5:9220",
+        "https://cicada.example.com:443"
+      ]
+    );
+    assert_eq!(
+      signed_request_hosts(&more).unwrap(),
+      ["cicada.example.com", "cicada-core:9220", "10.0.0.5:9220"]
+    );
+    assert!(
+      config(&[("CICADA_EXTRA_HOSTS", "")]).extra_hosts.is_empty()
+    );
+
+    // What no host can be read from stops startup, named by its
+    // place and never repeated.
+    let refused = |vars: &[(&str, &str)]| {
+      format!(
+        "{:#}",
+        signed_request_hosts(&config(vars)).unwrap_err()
+      )
+    };
+    let e = refused(&[("CICADA_HOST", "cicada.example.com")]);
+    assert!(e.starts_with("Invalid 'host' config"), "{e}");
+    let e = refused(&[(
+      "CICADA_HOST",
+      "https://admin:secret@cicada.example.com",
+    )]);
+    assert!(e.starts_with("Invalid 'host' config"), "{e}");
+    assert!(e.contains("carries credentials"), "{e}");
+    assert!(!e.contains("secret"), "{e}");
+    for entry in [
+      "cicada-core:9220",
+      "https://",
+      "https://*.example.com",
+      "https://user:secret@",
+      // An address with credentials is none requests are signed for.
+      "https://user:secret@cicada-core:9220",
+      "https://secret@cicada.example.com",
+    ] {
+      let e = refused(&[
+        ("CICADA_HOST", "https://cicada.example.com"),
+        ("CICADA_EXTRA_HOSTS", &format!("http://a:9220,{entry}")),
+      ]);
+      assert!(
+        e.starts_with("Invalid 'extra_hosts' config: entry 2 of 2"),
+        "{entry}: {e}"
+      );
+      assert!(!e.contains("secret"), "{e}");
+    }
   }
 }

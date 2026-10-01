@@ -3,7 +3,9 @@ extern crate tracing;
 
 use tracing::Instrument as _;
 
-use crate::config::{core_config, core_keys};
+use cicada_client::entities::config::core::CoreConfig;
+
+use crate::config::{core_config, init_core_keys};
 
 mod api;
 mod auth;
@@ -64,8 +66,29 @@ async fn app() -> mogh_error::Result<()> {
       )));
     }
 
-    // Init + log public key. Will crash if invalid private key here.
-    info!("Public Key: {}", core_keys().load().public);
+    // Init + log public key. A private key Core can't use stops
+    // the startup here.
+    let core_keys = init_core_keys()
+      .map_err(|e| mogh_error::Error::msg(format!("[FATAL] {e:#}")))?;
+    info!("Public Key: {}", core_keys.load().public);
+
+    // Signed requests (devices, signing keys) are made for the
+    // host of the address the client reaches Core at, and accepted
+    // for these: an address without a host is a startup error,
+    // rather than requests which never verify.
+    let signed_request_hosts =
+      crate::config::signed_request_hosts(config).map_err(|e| {
+        mogh_error::Error::msg(format!("[FATAL] {e:#}"))
+      })?;
+    info!("Signed Request Hosts: {signed_request_hosts:?}");
+    if config.host == CoreConfig::default().host {
+      warn!(
+        "'host' (CICADA_HOST) is the example value. Devices and \
+        signing keys sign their requests for the address they reach \
+        Core at, and Core refuses the ones not made for 'host' or one \
+        of 'extra_hosts': set 'host' to the address of this Core"
+      );
+    }
 
     // The client ip drives the auth rate limiter and the cidr
     // whitelists, so an invalid trusted proxy list is a startup
@@ -85,6 +108,28 @@ async fn app() -> mogh_error::Result<()> {
       })?;
 
     db::init().await?;
+
+    // A stored public key which is no Ed25519 key can never sign a
+    // request Core accepts. Its holder only sees a 401: say what
+    // has to be replaced.
+    match db::query::signing_key::count_unusable_public_keys().await
+    {
+      Ok(unusable) => {
+        for (kind, count) in unusable {
+          warn!(
+            "{count} stored {kind} public key(s) are not Ed25519 \
+            keys, and can not authenticate: requests are verified as \
+            Ed25519 signatures. Replace them (a new signing key or \
+            onboarding key, a recovery key or a new public key for a \
+            device)"
+          );
+        }
+      }
+      Err(e) => warn!(
+        "Failed to check the stored public keys | {:#}",
+        e.error
+      ),
+    }
 
     // Load the self-loading encryption keys in the background, so
     // they are ready up front and failures (unreachable KMS, bad

@@ -14,6 +14,10 @@ services:
     environment:
       CICADA_TITLE: Cicada
       CICADA_HOST: https://cicada.example.com
+      ## Devices and other clients signing their requests must reach
+      ## Core at CICADA_HOST. List any other address they use here
+      ## (comma separated), eg. a service name or an internal IP.
+      # CICADA_EXTRA_HOSTS: http://cicada-core:9220,http://10.0.0.5:9220
       CICADA_DATABASE_URI: postgres://cicada:cicada-db-password@cicada-database:5432/cicada
       CICADA_LOCAL_AUTH: true
       CICADA_DISABLE_USER_REGISTRATION: false

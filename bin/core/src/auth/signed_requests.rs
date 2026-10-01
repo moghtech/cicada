@@ -1,16 +1,17 @@
 //! End to end coverage of the device request signature (mogh_auth
-//! 5): cicada_client signs, mogh_auth_server's
+//! 7): cicada_client signs, mogh_auth_server's
 //! [authenticate_request] (the middleware Core's `/read`, `/write`,
 //! `/user` and `/ws` routers run, through
 //! [authenticate_request_with_tokens](super::middleware::authenticate_request_with_tokens))
 //! verifies, over real HTTP/1.1, nested routers included as Core
-//! nests them. No database: the auth impl here only knows the
-//! server key and hands the signer's public key to the handler.
+//! nests them. No database: the auth impl here only knows the hosts
+//! it serves and hands the signer's public key to the handler.
 //!
 //! - `/read`: the client's signed POST verifies, and its exact body
 //!   reaches the handler.
-//! - The signature binds the body: another body, or the 0.19
-//!   prologue without one, is refused (401).
+//! - The signature binds the body and the host: another body,
+//!   another server's host, or the 0.20 headers (a signature and a
+//!   timestamp only), is refused (401).
 //! - `/ws`: the upgrade (a GET, signed over the empty body, which
 //!   the middleware now reads before verifying) still switches
 //!   protocols and carries the socket.
@@ -32,8 +33,8 @@ use axum::{
   routing::{any, post},
 };
 use cicada_client::{
-  CicadaClient, CicadaClientState, entities::ClientType,
-  pki_auth_prologue,
+  CicadaClient, CicadaClientState, SignedRequest,
+  entities::ClientType,
 };
 
 use mogh_auth_server::{
@@ -42,24 +43,26 @@ use mogh_auth_server::{
   user::BoxAuthUser,
 };
 use mogh_error::{AddStatusCodeError as _, anyhow::anyhow};
-use mogh_pki::{
-  EncodedKeyPair, Pkcs8PrivateKey, PkiKind, RotatableKeyPair,
-  SpkiPublicKey, one_way::OneWayNoiseHandshake,
-};
+use mogh_pki::{EncodedKeyPair, PkiKind};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-/// The server key signed requests are made for (Core's key in
-/// Core).
-static SERVER_KEYS: LazyLock<RotatableKeyPair> =
-  LazyLock::new(|| {
-    let generated =
-      EncodedKeyPair::generate(PkiKind::OneWay).unwrap();
-    RotatableKeyPair::from_private_key_spec(
-      PkiKind::OneWay,
-      generated.private.as_str(),
+/// Serves [app] on a local port, which signed requests are then
+/// accepted for (Core's `extra_hosts` in Core).
+async fn serve() -> SocketAddr {
+  let listener =
+    tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let addr = listener.local_addr().unwrap();
+  super::test_hosts::add(format!("http://{addr}"));
+  tokio::spawn(async move {
+    axum::serve(
+      listener,
+      app().into_make_service_with_connect_info::<SocketAddr>(),
     )
+    .await
     .unwrap()
   });
+  addr
+}
 
 /// The last `/read` the handler saw: (signer, body).
 static SEEN: Mutex<Option<(String, Bytes)>> = Mutex::new(None);
@@ -113,8 +116,18 @@ impl AuthImpl for SigningAuth {
     &PROVIDER
   }
 
-  fn server_private_key(&self) -> Option<&RotatableKeyPair> {
-    Some(&SERVER_KEYS)
+  /// No request is signed for it: the clients sign for the address
+  /// they reach the server at, one of the extra hosts.
+  fn host(&self) -> &str {
+    "https://cicada.example.com"
+  }
+
+  fn extra_hosts(&self) -> &[String] {
+    super::test_hosts::all()
+  }
+
+  fn signing_keys_enabled(&self) -> bool {
+    true
   }
 }
 
@@ -138,7 +151,9 @@ fn app() -> Router {
         |Extension(SignedBy(signer)): Extension<SignedBy>,
          body: Bytes| async move {
           *SEEN.lock().unwrap() = Some((signer, body));
-          "{}"
+          // What Core answers GetVersion: the client's check of its
+          // authentication takes nothing else for a success.
+          r#"{"version":"test"}"#
         },
       ),
     )
@@ -165,19 +180,63 @@ fn app() -> Router {
   )
 }
 
-/// A signature over `prologue` by `private_key`, for the server.
-fn sign(private_key: &Pkcs8PrivateKey, prologue: &str) -> String {
-  OneWayNoiseHandshake::new_initiator(
-    &Pkcs8PrivateKey::maybe_raw_bytes(private_key.as_str()).unwrap(),
-    &SpkiPublicKey::maybe_pem_to_raw_bytes(
-      SERVER_KEYS.load().public.as_str(),
+/// The headers of a signed request.
+#[derive(Clone)]
+struct Signed {
+  public_key: String,
+  host: String,
+  timestamp: i64,
+  nonce: String,
+  signature: String,
+}
+
+impl Signed {
+  /// The request's signature headers, as http header lines.
+  fn header_lines(&self) -> String {
+    format!(
+      "x-api-public-key: {}\r\nx-api-host: {}\r\n\
+      x-api-timestamp: {}\r\nx-api-nonce: {}\r\n\
+      x-api-signature: {}\r\n",
+      self.public_key,
+      self.host,
+      self.timestamp,
+      self.nonce,
+      self.signature
+    )
+  }
+}
+
+/// `method path` with `body`, signed now by `keys` for the server at
+/// `host`, as cicada_client signs.
+fn sign(
+  keys: &EncodedKeyPair,
+  host: &str,
+  method: &Method,
+  path: &str,
+  body: &[u8],
+) -> Signed {
+  let timestamp = now_millis();
+  let nonce = mogh_auth_server::rand::random_string(32);
+  let message = SignedRequest {
+    host,
+    method: method.as_str(),
+    path_and_query: path,
+    timestamp,
+    nonce: &nonce,
+    body,
+  }
+  .message();
+  Signed {
+    public_key: keys.public.as_str().to_string(),
+    host: host.to_string(),
+    timestamp,
+    signature: mogh_pki::signature::sign(
+      &keys.private,
+      message.as_bytes(),
     )
     .unwrap(),
-    prologue.as_bytes(),
-  )
-  .unwrap()
-  .generate_signature()
-  .unwrap()
+    nonce,
+  }
 }
 
 fn now_millis() -> i64 {
@@ -189,20 +248,9 @@ fn now_millis() -> i64 {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn device_signatures_verify_end_to_end() {
-  let listener =
-    tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-  let addr = listener.local_addr().unwrap();
-  tokio::spawn(async move {
-    axum::serve(
-      listener,
-      app().into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .await
-    .unwrap()
-  });
-
-  let device = EncodedKeyPair::generate(PkiKind::OneWay).unwrap();
-  let server_public = SERVER_KEYS.load().public.clone();
+  let addr = serve().await;
+  let host = addr.to_string();
+  let device = EncodedKeyPair::generate(PkiKind::Signature).unwrap();
 
   // ==== the client's signed POST ====
 
@@ -215,7 +263,6 @@ async fn device_signatures_verify_end_to_end() {
       ClientType::Device,
       &private_key,
     )
-    .core_public_key(&server_public)
     .build()
     .unwrap()
     .get_client_state()
@@ -233,64 +280,112 @@ async fn device_signatures_verify_end_to_end() {
     serde_json::from_slice(&body).unwrap();
   assert_eq!(body["type"], "GetVersion");
 
-  // ==== the signature binds the body ====
+  // ==== the signature binds the body and the host ====
 
   let http = reqwest::Client::new();
-  let post =
-    |signature: String, timestamp: i64, body: &'static str| {
-      http
-        .post(format!("http://{addr}/read"))
-        .header("x-api-type", "Device")
-        .header("x-api-signature", signature)
-        .header("x-api-timestamp", timestamp)
-        .header("content-type", "application/json")
-        .body(body)
-        .send()
-    };
-  let signed = r#"{"type":"GetVersion","params":{}}"#;
-  let timestamp = now_millis();
-  let prologue = pki_auth_prologue(
-    &Method::POST,
-    "/read",
-    timestamp,
-    signed.as_bytes(),
-  );
+  let post = |signed: Signed, body: &'static str| {
+    http
+      .post(format!("http://{addr}/read"))
+      .header("x-api-type", "Device")
+      .header("x-api-public-key", signed.public_key)
+      .header("x-api-host", signed.host)
+      .header("x-api-timestamp", signed.timestamp)
+      .header("x-api-nonce", signed.nonce)
+      .header("x-api-signature", signed.signature)
+      .header("content-type", "application/json")
+      .body(body)
+      .send()
+  };
+  let body = r#"{"type":"GetVersion","params":{}}"#;
+  let signed_for = |host: &str| {
+    sign(&device, host, &Method::POST, "/read", body.as_bytes())
+  };
   // As signed: accepted.
-  let res = post(sign(&device.private, &prologue), timestamp, signed)
-    .await
-    .unwrap();
+  let res = post(signed_for(&host), body).await.unwrap();
   assert_eq!(res.status(), StatusCode::OK);
   // Another body under the same signature: refused.
   let res = post(
-    sign(&device.private, &prologue),
-    timestamp,
+    signed_for(&host),
     r#"{"type":"GetVersion","params":{"x":1}}"#,
   )
   .await
   .unwrap();
   assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
-  // The 0.19 prologue, without the body: refused.
-  let timestamp = now_millis();
+  // Signed for another server (a request captured there, where the
+  // same key is registered): refused, saying who it is for.
+  let res = post(signed_for("cicada.other.example.com"), body)
+    .await
+    .unwrap();
+  assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+  let answer = res.text().await.unwrap();
+  assert!(
+    answer.contains(cicada_client::SIGNED_FOR_ANOTHER_HOST)
+      && answer.contains("cicada.other.example.com"),
+    "{answer}"
+  );
+  // Saying it is for this server doesn't make it so.
   let res = post(
-    sign(&device.private, &format!("POST|/read|{timestamp}")),
-    timestamp,
-    signed,
+    Signed {
+      host: host.clone(),
+      ..signed_for("cicada.other.example.com")
+    },
+    body,
   )
   .await
   .unwrap();
   assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+  assert!(
+    res
+      .text()
+      .await
+      .unwrap()
+      .contains("Invalid client credentials")
+  );
+  // A signature and a timestamp without the other headers: refused.
+  let signed = signed_for(&host);
+  let res = http
+    .post(format!("http://{addr}/read"))
+    .header("x-api-type", "Device")
+    .header("x-api-timestamp", signed.timestamp)
+    .header("x-api-signature", signed.signature)
+    .header("content-type", "application/json")
+    .body(body)
+    .send()
+    .await
+    .unwrap();
+  assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+  // An X25519 key is no key a request is signed with: refused as
+  // that, not as a signature which doesn't verify.
+  let res = post(
+    Signed {
+      public_key: EncodedKeyPair::generate(PkiKind::Mutual)
+        .unwrap()
+        .public
+        .into_inner(),
+      ..signed_for(&host)
+    },
+    body,
+  )
+  .await
+  .unwrap();
+  assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+  let answer = res.text().await.unwrap();
+  assert!(
+    answer.contains("X-API-PUBLIC-KEY is not an Ed25519 public key"),
+    "{answer}"
+  );
 
   // ==== the websocket upgrade ====
 
-  let upgrade = |signature: String, timestamp: i64| async move {
+  let upgrade = |signed: Signed| async move {
     let mut stream =
       tokio::net::TcpStream::connect(addr).await.unwrap();
     let request = format!(
       "GET /ws HTTP/1.1\r\nHost: {addr}\r\nConnection: Upgrade\r\n\
       Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
       Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
-      x-api-type: Device\r\nx-api-signature: {signature}\r\n\
-      x-api-timestamp: {timestamp}\r\n\r\n"
+      x-api-type: Device\r\n{}\r\n",
+      signed.header_lines()
     );
     stream.write_all(request.as_bytes()).await.unwrap();
     let mut read = Vec::new();
@@ -310,11 +405,8 @@ async fn device_signatures_verify_end_to_end() {
     (stream, head, read[head_end..].to_vec())
   };
 
-  let timestamp = now_millis();
-  let prologue =
-    pki_auth_prologue(&Method::GET, "/ws", timestamp, b"");
   let (mut stream, head, mut rest) =
-    upgrade(sign(&device.private, &prologue), timestamp).await;
+    upgrade(sign(&device, &host, &Method::GET, "/ws", b"")).await;
   assert!(head.starts_with("HTTP/1.1 101"), "{head}");
   // The server's first frame: an unmasked text frame (0x81) with a
   // short length, carrying the signer's public key.
@@ -329,30 +421,11 @@ async fn device_signatures_verify_end_to_end() {
   assert_eq!(rest[1] as usize, expected.len());
   assert_eq!(&rest[2..2 + expected.len()], expected);
 
-  // The 0.19 upgrade prologue: refused before any switch.
-  let timestamp = now_millis();
-  let (_, head, _) = upgrade(
-    sign(&device.private, &format!("GET|/ws|{timestamp}")),
-    timestamp,
-  )
-  .await;
+  // An upgrade signed as a POST of the same path: refused before any
+  // switch.
+  let (_, head, _) =
+    upgrade(sign(&device, &host, &Method::POST, "/ws", b"")).await;
   assert!(head.starts_with("HTTP/1.1 401"), "{head}");
-}
-
-/// Serves [app] on a local port.
-async fn serve() -> SocketAddr {
-  let listener =
-    tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-  let addr = listener.local_addr().unwrap();
-  tokio::spawn(async move {
-    axum::serve(
-      listener,
-      app().into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .await
-    .unwrap()
-  });
-  addr
 }
 
 /// A signed `POST /read` over its own connection, its body sent
@@ -360,8 +433,7 @@ async fn serve() -> SocketAddr {
 /// when it came.
 async fn post_with_delayed_body(
   addr: SocketAddr,
-  signature: &str,
-  timestamp: i64,
+  signed: &Signed,
   body: &'static str,
   body_delay: std::time::Duration,
 ) -> (String, std::time::Instant) {
@@ -369,9 +441,9 @@ async fn post_with_delayed_body(
   let (mut read, mut write) = stream.into_split();
   let head = format!(
     "POST /read HTTP/1.1\r\nHost: {addr}\r\nx-api-type: Device\r\n\
-    x-api-signature: {signature}\r\nx-api-timestamp: {timestamp}\r\n\
-    content-type: application/json\r\ncontent-length: {}\r\n\
+    {}content-type: application/json\r\ncontent-length: {}\r\n\
     connection: close\r\n\r\n",
+    signed.header_lines(),
     body.len()
   );
   write.write_all(head.as_bytes()).await.unwrap();
@@ -410,46 +482,41 @@ async fn post_with_delayed_body(
 async fn replays_with_late_bodies_are_refused() {
   use std::time::{Duration, Instant};
   let addr = serve().await;
-  let device = EncodedKeyPair::generate(PkiKind::OneWay).unwrap();
-  let signed = r#"{"type":"GetVersion","params":{}}"#;
-  let signed_now = || {
-    let timestamp = now_millis();
-    let prologue = pki_auth_prologue(
-      &Method::POST,
-      "/read",
-      timestamp,
-      signed.as_bytes(),
-    );
-    (sign(&device.private, &prologue), timestamp)
-  };
-  let post = |signature: String, timestamp: i64, delay_ms: u64| async move {
+  let host = addr.to_string();
+  let device = EncodedKeyPair::generate(PkiKind::Signature).unwrap();
+  let body = r#"{"type":"GetVersion","params":{}}"#;
+  let signed_now =
+    || sign(&device, &host, &Method::POST, "/read", body.as_bytes());
+  let post = |signed: Signed, delay_ms: u64| async move {
     post_with_delayed_body(
       addr,
-      &signature,
-      timestamp,
-      signed,
+      &signed,
+      body,
       Duration::from_millis(delay_ms),
     )
     .await
   };
 
-  let (original, timestamp) = signed_now();
-  let (status, _) = post(original.clone(), timestamp, 0).await;
+  let original = signed_now();
+  let (status, _) = post(original.clone(), 0).await;
   assert!(status.contains(" 200 "), "{status}");
-  let (status, _) = post(original.clone(), timestamp, 0).await;
+  let (status, _) = post(original.clone(), 0).await;
   assert!(status.contains(" 401 "), "{status}");
 
-  let (slow, slow_timestamp) = signed_now();
-  let (late, late_timestamp) = signed_now();
+  let slow = signed_now();
+  let late = signed_now();
+  // Every request has its own nonce, so the same request signed
+  // again is not a replay of the first.
+  assert_ne!(slow.signature, late.signature);
   let started = Instant::now();
   let (replay, slow, late) = tokio::join!(
     // Headers now, within the tolerance; the body 2.1 s after the
     // timestamp, past the tolerance plus a second.
-    post(original, timestamp, 2_100),
+    post(original, 2_100),
     // Past the 1 s tolerance, within the 2.5 s window.
-    post(slow, slow_timestamp, 1_500),
+    post(slow, 1_500),
     // Beyond the window.
-    post(late, late_timestamp, 4_000),
+    post(late, 4_000),
   );
   assert!(replay.0.contains(" 401 "), "{}", replay.0);
   assert!(slow.0.contains(" 200 "), "{}", slow.0);

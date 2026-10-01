@@ -36,7 +36,6 @@ use mogh_error::{
   AddStatusCode as _, AddStatusCodeError as _, StatusCode,
   anyhow::{Context as _, anyhow},
 };
-use mogh_pki::RotatableKeyPair;
 use mogh_rate_limit::RateLimiter;
 
 use crate::{
@@ -48,7 +47,7 @@ use crate::{
     Authenticated, deleted_user_unauthorized, find_verify_api_key,
     get_client_from_auth,
   },
-  config::{core_config, core_keys},
+  config::core_config,
   db::{
     query::{
       api_key::{
@@ -430,6 +429,31 @@ fn external_login_link(info: ExternalLoginInfo) -> ExternalLoginLink {
   }
 }
 
+/// The addresses the tests serve an auth implementation at over
+/// real http, which signed requests are accepted for (`extra_hosts`
+/// in a deployment): a test's server listens on a port only known
+/// once it does.
+#[cfg(test)]
+pub(crate) mod test_hosts {
+  use std::sync::Mutex;
+
+  static HOSTS: Mutex<&'static [String]> = Mutex::new(&[]);
+
+  /// Accept signed requests for `address` (`http://127.0.0.1:{port}`)
+  /// from here on.
+  pub fn add(address: String) {
+    let mut hosts = HOSTS.lock().unwrap();
+    let mut all = hosts.to_vec();
+    all.push(address);
+    // Leaked: a few addresses per test process.
+    *hosts = Box::leak(all.into_boxed_slice());
+  }
+
+  pub fn all() -> &'static [String] {
+    *HOSTS.lock().unwrap()
+  }
+}
+
 pub struct CicadaAuthImpl;
 
 impl AuthImpl for CicadaAuthImpl {
@@ -444,8 +468,21 @@ impl AuthImpl for CicadaAuthImpl {
   /// The auth api is nested at the default [AuthImpl::path]
   /// (`/auth`) on it: external login callbacks land on
   /// `{host}/auth/...`, finished logins redirect back to `{host}`.
+  ///
+  /// It is also the host signed requests are made for, see
+  /// [Self::signing_keys_enabled].
   fn host(&self) -> &str {
     &core_config().host
+  }
+
+  /// `extra_hosts`: the other addresses devices and signing key
+  /// clients reach Core at, whose signed requests are accepted too.
+  fn extra_hosts(&self) -> &[String] {
+    // The tests serve Core on ports only known once they listen.
+    #[cfg(test)]
+    return test_hosts::all();
+    #[cfg(not(test))]
+    &core_config().extra_hosts
   }
 
   fn post_link_redirect(&self) -> &str {
@@ -1329,18 +1366,16 @@ impl AuthImpl for CicadaAuthImpl {
   // = SIGNING KEYS =
   // ================
 
-  /// Core's key, which users' signing keys, devices, onboarding
-  /// keys and recovery keys sign their requests for (mogh_auth's
-  /// signed requests; Core's own
-  /// [middleware::get_client_from_auth] matches the signer).
-  ///
-  /// ⚠️ With it anyone can make a signature any public key
-  /// verifies as (the Noise responder's key compromise
-  /// impersonation): it guards every signing credential, a super
-  /// admin's signing keys included, like the jwt secret guards the
-  /// sessions.
-  fn server_private_key(&self) -> Option<&RotatableKeyPair> {
-    Some(core_keys())
+  /// Users' signing keys, devices, onboarding keys and recovery
+  /// keys sign their requests (mogh_auth's signed requests; Core's
+  /// own [middleware::get_client_from_auth] matches the signer).
+  /// Each is an Ed25519 signature, verified with the signer's
+  /// public key alone: Core holds nothing which could sign for one
+  /// of them. A request is signed for the host of the address the
+  /// client reaches Core at, and accepted for `host` and
+  /// `extra_hosts`.
+  fn signing_keys_enabled(&self) -> bool {
+    true
   }
 
   /// `signed_request_timestamp_tolerance_ms` (default 1 second).
@@ -1356,13 +1391,29 @@ impl AuthImpl for CicadaAuthImpl {
     cicada_client::MAX_HTTP_BODY_BYTES
   }
 
+  /// Core bounds a signed request by its own timestamp: its body
+  /// has to arrive within the tolerance plus
+  /// [MAX_SIGNED_BODY_WAIT_MS](replay::MAX_SIGNED_BODY_WAIT_MS) of
+  /// it ([replay::body_deadline], which every api reading a signed
+  /// body sits behind). The auth server counts from when the headers
+  /// arrived, up to a tolerance before the timestamp: its wait is
+  /// set no shorter than that deadline, which is the one in effect.
+  fn signed_request_body_timeout(&self) -> std::time::Duration {
+    let tolerance =
+      core_config().signed_request_timestamp_tolerance_ms;
+    std::time::Duration::from_millis(
+      replay::MAX_SIGNED_BODY_WAIT_MS
+        .saturating_add(tolerance.saturating_mul(2)),
+    )
+  }
+
   /// A new signing key of the user (the auth server validated the
-  /// name and whitelist, and normalized the public key or generated
-  /// the pair). Unique among every credential's public key (the
-  /// `credential_public_keys` registry: 409), and never Core's own
-  /// (400). Workload users are refused (403) here as well as by the
-  /// auth server: they only act through the short lived tokens of
-  /// their exchanges.
+  /// name and whitelist, and normalized the public key, an Ed25519
+  /// key, or generated the pair). Unique among every credential's
+  /// public key (the `credential_public_keys` registry: 409).
+  /// Workload users are refused (403) here as well as by the auth
+  /// server: they only act through the short lived tokens of their
+  /// exchanges.
   fn create_signing_key(
     &self,
     user_id: String,
@@ -1373,12 +1424,6 @@ impl AuthImpl for CicadaAuthImpl {
     let expires = expires_at_from_millis(body.expires);
     Box::pin(async move {
       let expires = expires?;
-      if public_key == core_keys().load().public.as_str() {
-        return Err(
-          anyhow!("Core's own public key can't be a signing key")
-            .status_code(StatusCode::BAD_REQUEST),
-        );
-      }
       let user = get_user(&user_id)
         .await
         .map_err(deleted_user_unauthorized)?;

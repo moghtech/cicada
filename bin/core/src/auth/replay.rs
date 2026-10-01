@@ -3,13 +3,16 @@
 //!
 //! A request signature (mogh_auth's signed requests: a user's
 //! signing key, a device, onboarding or recovery key) covers the
-//! method, path and query, timestamp and body, and Core refuses
-//! one whose `X-API-TIMESTAMP` is further than
+//! host, method, path and query, timestamp, nonce and body, and
+//! Core refuses one whose `X-API-TIMESTAMP` is further than
 //! `signed_request_timestamp_tolerance_ms` from its clock. Within
 //! that window the same request could still be sent again by
-//! whoever captured it. Each signature is unique (the Noise
-//! handshake's ephemeral key is fresh per request, and every retry
-//! of a client signs anew), so one seen before is a replay: 401.
+//! whoever captured it. Each signature is unique (a client signs
+//! every request, and every retry, with a new random nonce) and
+//! has one accepted form (the auth server verifies an Ed25519
+//! signature strictly: a canonical one, in canonical base64, so
+//! nobody can turn it into another which verifies), so one seen
+//! before is a replay: 401.
 //!
 //! The auth server checks the timestamp once, when the headers
 //! arrive, and reads the body after (the time a large body takes
@@ -133,10 +136,29 @@ fn replayed() -> mogh_error::Error {
     .status_code(StatusCode::UNAUTHORIZED)
 }
 
-fn expired() -> mogh_error::Error {
-  anyhow!("The signed request completed too long after its timestamp")
-    .context("Invalid client credentials")
-    .status_code(StatusCode::UNAUTHORIZED)
+/// A request which verified, checked later after its timestamp
+/// than any is accepted (its body took too long). It is the time
+/// which is refused, not the key: said as the auth server says it
+/// of a timestamp outside its tolerance, so a client signs anew
+/// rather than take its key for one Core doesn't know.
+fn expired(off_ms: i64) -> mogh_error::Error {
+  anyhow!(
+    "{}: the request completed {off_ms}ms after its X-API-TIMESTAMP",
+    cicada_client::SIGNED_AT_ANOTHER_TIME
+  )
+  .status_code(StatusCode::UNAUTHORIZED)
+}
+
+/// A request whose timestamp is past its whole window when it
+/// arrives: refused as the auth server refuses one outside its
+/// tolerance, saying it is the time. A client then tells clocks
+/// which differ from a key Core doesn't know.
+fn stale_on_arrival(off_ms: i64) -> mogh_error::Error {
+  anyhow!(
+    "{}: X-API-TIMESTAMP is {off_ms}ms from it",
+    cicada_client::SIGNED_AT_ANOTHER_TIME
+  )
+  .status_code(StatusCode::UNAUTHORIZED)
 }
 
 fn late_body() -> mogh_error::Error {
@@ -176,7 +198,7 @@ fn check_fresh_at(
   // request carrying it is only ever accepted up to the window:
   // one remembered until past it can't come back unnoticed.
   if now.saturating_sub(timestamp) > window_ms {
-    return Err(expired());
+    return Err(expired(now.saturating_sub(timestamp)));
   }
   let digest: [u8; 32] = Sha256::digest(signature.trim()).into();
   let forget_at = timestamp
@@ -271,13 +293,15 @@ pub(super) async fn with_body_deadline(
   let Some(timestamp) = signed_body_timestamp(&req) else {
     return next.run(req).await;
   };
+  let now = now_ms();
   let remaining =
-    timestamp.saturating_add(window_ms).saturating_sub(now_ms());
-  // Stale on arrival: refused like every other expired signature
+    timestamp.saturating_add(window_ms).saturating_sub(now);
+  // Stale on arrival: refused as a request signed at another time
   // (401), not as a late body (408), whoever would have read the
   // body first (the audit layer on the /auth roots does).
   if remaining <= 0 {
-    return expired().into_response();
+    return stale_on_arrival(now.saturating_sub(timestamp))
+      .into_response();
   }
   let deadline = tokio::time::Instant::now()
     + Duration::from_millis(remaining.unsigned_abs());
@@ -480,9 +504,11 @@ mod tests {
   }
 
   /// A signed request whose window already passed when it arrived is
-  /// refused as expired (401) before anything reads its body, even
-  /// where the body is read first (the /auth roots' audit layer), not
-  /// as a late body (408).
+  /// refused (401) before anything reads its body, even where the
+  /// body is read first (the /auth roots' audit layer), not as a late
+  /// body (408). The answer says it is the time, as the auth server
+  /// says of a timestamp outside its tolerance: a client whose clock
+  /// is far behind must not take it for a key Core doesn't know.
   #[tokio::test]
   async fn stale_on_arrival_is_expired_not_late() {
     use axum::{Router, routing::post};
@@ -505,6 +531,13 @@ mod tests {
       .await
       .unwrap();
     assert_eq!(stale.status(), StatusCode::UNAUTHORIZED);
+    let answer =
+      axum::body::to_bytes(stale.into_body(), 4096).await.unwrap();
+    let answer = String::from_utf8_lossy(&answer);
+    assert!(
+      answer.contains(cicada_client::SIGNED_AT_ANOTHER_TIME),
+      "{answer}"
+    );
     let fresh = app.oneshot(request(now_ms())).await.unwrap();
     assert_eq!(fresh.status(), StatusCode::OK);
   }

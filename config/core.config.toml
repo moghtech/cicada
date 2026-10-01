@@ -27,9 +27,28 @@ title = "Cicada"
 
 ## This should be the url used to access Cicada in browser, potentially behind DNS.
 ## Eg https://cicada.example.com or http://12.34.56.78:9220. This should match the address configured in your Oauth app.
+## It is also the address signed requests are made for: a device
+## (Periphery, the application loader), a signing key client (the
+## Terraform provider, the Rust client) or another Core using this
+## one as a provider signs each request for the host of the address
+## it reaches Core at, and Core accepts it for the host of this
+## address, or of one of `extra_hosts`.
 ## Env: CICADA_HOST
-## Required, no default.
+## Required: set it to your own address. Core warns at startup while
+## it is the example below.
 host = "https://cicada.example.com"
+
+## More addresses Core is reached at, in the form of `host`. Eg
+## http://cicada-core:9220 inside a docker network, or http://10.0.0.5:9220.
+## Signed requests are accepted for these as well as for `host`, so
+## every address a device, a signing key client or another Core is
+## configured with has to be `host` or one of these. Core never goes
+## by the request's Host header for this, so a reverse proxy rewriting
+## it changes nothing. Never list the address of another Core: a
+## request signed for that Core would be accepted here too.
+## Env: CICADA_EXTRA_HOSTS (comma separated)
+## Default: empty
+extra_hosts = []
 
 ## The port the core system will run on.
 ## Env: CICADA_PORT
@@ -42,7 +61,12 @@ port = 9220
 ## Default: [::]
 bind_ip = "[::]"
 
-## Default private key to use with Noise handshake to authenticate with Periphery agents.
+## Core's own private key (X25519). The key pair only identifies this
+## Core to other Cores: its public key is served at `/public_key` and
+## by `GetCoreInfo`, for a Core using this one as a provider to check
+## that the endpoint is not itself. No request is signed for it or
+## verified with it, and devices and other clients do not use it:
+## losing or changing it is harmless.
 ## If using `file:/path/to/file` and the file doesn't exist yet,
 ## Core will generate and write new key to the path.
 ## Env: CICADA_PRIVATE_KEY or CICADA_PRIVATE_KEY_FILE

@@ -4,7 +4,10 @@ use axum::http::{HeaderMap, StatusCode};
 use cicada_client::entities::{
   ClientType,
   api_key::ApiKeyId,
-  device::{DEVICE_KEY_EXPIRED, DeviceRecord},
+  device::{
+    DEVICE_ADDRESS_NOT_ALLOWED, DEVICE_DISABLED, DEVICE_KEY_EXPIRED,
+    DeviceRecord,
+  },
   onboarding_key::OnboardingKeyRecord,
   recovery_key::RecoveryKeyRecord,
   user::UserEntity,
@@ -342,8 +345,17 @@ pub async fn get_client_from_auth(
           .context("Invalid client credentials")
           .status_code(StatusCode::UNAUTHORIZED)?;
           // FORBIDDEN like the disabled case below: the device is
-          // known, re-onboarding cannot help.
-          check_cidr_whitelist(ip, &device.cidr_whitelist)?;
+          // known, re-onboarding cannot help. Said in a text of its
+          // own, like the other refusals of a device: its client
+          // tells them from the 403 of something it may not read.
+          check_cidr_whitelist(ip, &device.cidr_whitelist).map_err(
+            |mut e| {
+              if e.status == StatusCode::FORBIDDEN {
+                e.error = e.error.context(DEVICE_ADDRESS_NOT_ALLOWED);
+              }
+              e
+            },
+          )?;
           // FORBIDDEN too, after the disabled check (a disabled
           // device cannot be recovered, so the periphery should not
           // try): the key is known, it just aged out. The periphery
@@ -378,7 +390,7 @@ pub async fn get_client_from_auth(
             // periphery waits instead of looping a doomed
             // re-registration.
             Err(
-              anyhow!("Device is disabled")
+              anyhow!(DEVICE_DISABLED)
                 .status_code(StatusCode::FORBIDDEN),
             )
           }
@@ -548,7 +560,8 @@ pub fn api_token_from_headers(
   if let Some(token) = headers.get("x-api-token") {
     let token = token
       .to_str()
-      .context("X-API-TOKEN is not valid UTF-8")?
+      .context("X-API-TOKEN is not valid UTF-8")
+      .status_code(StatusCode::UNAUTHORIZED)?
       .trim();
     return Ok(Some(token.to_string()));
   }
