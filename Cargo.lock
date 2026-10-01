@@ -3459,6 +3459,8 @@ dependencies = [
 [[package]]
 name = "mogh_auth_client"
 version = "7.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7524e9980fea974a71d811fb826029b564bf6738e64af81c674bf3dcd3030196"
 dependencies = [
  "anyhow",
  "mogh_error",
@@ -3479,6 +3481,8 @@ dependencies = [
 [[package]]
 name = "mogh_auth_server"
 version = "7.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "da4eeb4946d5545de44748a4382994dce8ca8e7e3998610affb7f07005d2bf67"
 dependencies = [
  "anyhow",
  "axum",
@@ -3579,6 +3583,8 @@ dependencies = [
 [[package]]
 name = "mogh_pki"
 version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "639a337029e4fa7aecf654effa199f1b453543df541854e73f14aa14cda096b1"
 dependencies = [
  "anyhow",
  "arc-swap",

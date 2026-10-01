@@ -97,14 +97,7 @@ ulid = "3.0.0"
 
 [patch.crates-io]
 cicada_client = { path = "client/rs" }
-# mogh_config's `cicada` feature takes the loader from crates.io,
-# which has to be this one: it is built on the client above.
 cicada_loader = { path = "lib/loader" }
-# Not published yet: mogh_pki 3.0 / mogh_auth 7.0 (signed requests
-# are Ed25519 signatures). Remove once they are.
-mogh_auth_client = { path = "../lib/auth/client/rs" }
-mogh_auth_server = { path = "../lib/auth/server" }
-mogh_pki = { path = "../lib/crates/pki" }
 
 [profile.release]
 strip = "debuginfo"
