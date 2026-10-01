@@ -134,6 +134,46 @@ pub async fn find_credential_public_key_kind(
   .map_err(Into::into)
 }
 
+/// How many stored public keys per credential kind (`Device`,
+/// `OnboardingKey`, `RecoveryKey`, `SigningKey`) are no Ed25519
+/// keys in the form a signed request names its signer by (base64
+/// spki der): such a credential can never authenticate. Kinds
+/// without any are left out.
+///
+/// Only credentials which could authenticate otherwise are counted,
+/// the ones somebody may be waiting on: not a recovery key which is
+/// used up (those stay with their device) or expired, nor an
+/// onboarding or signing key which is disabled or expired.
+pub async fn count_unusable_public_keys()
+-> mogh_error::Result<Vec<(String, i64)>> {
+  sqlx::query_as(
+    "SELECT kind, count(*) FROM (
+      SELECT 'Device' AS kind, public_key FROM device_public_keys
+      UNION ALL
+      SELECT 'OnboardingKey', public_key FROM onboarding_keys
+        WHERE enabled AND (expires_at IS NULL OR expires_at > now())
+      UNION ALL
+      SELECT 'RecoveryKey', public_key FROM recovery_keys
+        WHERE consumed_at IS NULL
+          AND (expires_at IS NULL OR expires_at > now())
+      UNION ALL
+      SELECT 'SigningKey', public_key FROM signing_keys
+        WHERE enabled AND (expires_at IS NULL OR expires_at > now())
+    ) AS keys
+    WHERE NOT starts_with(public_key, $1)
+    GROUP BY kind ORDER BY kind",
+  )
+  .bind(ED25519_SPKI_PREFIX)
+  .fetch_all(pool())
+  .await
+  .context("Failed to query database for unusable public keys")
+  .map_err(Into::into)
+}
+
+/// What the base64 spki der of every Ed25519 public key starts
+/// with (the algorithm, ahead of the key bytes).
+const ED25519_SPKI_PREFIX: &str = "MCowBQYDK2VwAyEA";
+
 pub struct CreateSigningKeyQuery {
   pub user: UserId,
   pub name: String,

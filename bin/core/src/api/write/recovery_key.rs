@@ -38,7 +38,7 @@ impl Resolve<WriteArgs> for CreateRecoveryKey {
     let device = query::device::get_device(&self.device.0).await?;
     let private_key = format!("R_{}_R", random_string(28));
     let public_key = EncodedKeyPair::from_private_key(
-      mogh_pki::PkiKind::OneWay,
+      mogh_pki::PkiKind::Signature,
       &private_key,
     )?
     .public
@@ -93,7 +93,7 @@ impl Resolve<WriteArgs> for RecoverDevice {
   #[instrument(
     "RecoverDevice",
     skip_all,
-    fields(operator = %client, public_key = self.public_key)
+    fields(operator = %client)
   )]
   async fn resolve(
     self,

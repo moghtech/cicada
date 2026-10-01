@@ -121,33 +121,78 @@ pub fn validate_key_max_age(secs: u64) -> mogh_error::Result<i64> {
   Ok(secs as i64)
 }
 
-/// A public key as stored and matched: whitespace trimmed, never
-/// empty (400).
-pub fn normalize_public_key(
-  public_key: &str,
-) -> mogh_error::Result<String> {
-  let public_key = public_key.trim();
-  if public_key.is_empty() {
-    return Err(
-      anyhow!("A device public key cannot be empty")
-        .status_code(StatusCode::BAD_REQUEST),
-    );
-  }
-  Ok(public_key.to_string())
+/// Whose public key [normalize_public_key] is given: the kind of
+/// key its errors name. The rule is the same for each.
+#[derive(Debug, Clone, Copy)]
+pub enum PublicKeyKind {
+  Device,
+  OnboardingKey,
 }
 
-/// [normalize_public_key] over a device's key list: entries
-/// trimmed, blanks dropped, repeats removed (order kept), and at
-/// least one key left (400): a device without a key could never
-/// authenticate again, and only an admin could repair it.
+/// A public key given in a request, as stored and matched: an
+/// Ed25519 public key, as pem (the `.pub` file beside a key file)
+/// or base64 spki der, surrounding whitespace ignored, stored as
+/// the canonical base64 spki der a signed request names its signer
+/// by. The signer is looked up by exact string, so a key stored in
+/// any other form could never match one.
+///
+/// 400 when empty; when it is a key of another algorithm, saying
+/// which one is needed (an X25519 key, as these keys were before
+/// requests were signed with Ed25519); and, with the cause, for
+/// anything else mogh_pki refuses (no public key, a low order
+/// point, a non canonical encoding). The errors never contain the
+/// given value: they are logged and audited, and it may be a
+/// private key, given by mistake.
+pub fn normalize_public_key(
+  kind: PublicKeyKind,
+  public_key: &str,
+) -> mogh_error::Result<String> {
+  let (empty, not_ed25519) = match kind {
+    PublicKeyKind::Device => (
+      "A device public key cannot be empty",
+      "Invalid public key: device keys are Ed25519 keys",
+    ),
+    PublicKeyKind::OnboardingKey => (
+      "An onboarding key's public key cannot be empty",
+      "Invalid public key: onboarding keys are Ed25519 keys",
+    ),
+  };
+  let public_key = public_key.trim();
+  if public_key.is_empty() {
+    return Err(anyhow!(empty).status_code(StatusCode::BAD_REQUEST));
+  }
+  mogh_pki::SpkiPublicKey::from_maybe_pem(
+    mogh_pki::PkiKind::Signature,
+    public_key,
+  )
+  .map(mogh_pki::SpkiPublicKey::into_inner)
+  .map_err(|e| {
+    if e.is::<mogh_pki::WrongKeyAlgorithm>() {
+      e.context(not_ed25519)
+    } else {
+      e.context("Invalid public key")
+    }
+  })
+  .status_code(StatusCode::BAD_REQUEST)
+}
+
+/// [normalize_public_key] over a device's key list: each entry
+/// normalized (one that is no key refuses the list, 400), blanks
+/// dropped, repeats removed by the canonical form (a pem and its
+/// base64 are the same key; order kept), and at least one key left
+/// (400): a device without a key could never authenticate again,
+/// and only an admin could repair it.
 pub fn normalize_public_keys(
   public_keys: Vec<String>,
 ) -> mogh_error::Result<Vec<String>> {
   let mut keys: Vec<String> = Vec::with_capacity(public_keys.len());
   for key in public_keys {
-    let key = key.trim();
-    if !key.is_empty() && !keys.iter().any(|k| k == key) {
-      keys.push(key.to_string());
+    if key.trim().is_empty() {
+      continue;
+    }
+    let key = normalize_public_key(PublicKeyKind::Device, &key)?;
+    if !keys.contains(&key) {
+      keys.push(key);
     }
   }
   if keys.is_empty() {
@@ -466,7 +511,8 @@ pub async fn add_device_public_key(
   id: &DeviceId,
   public_key: &str,
 ) -> mogh_error::Result<DeviceRecord> {
-  let public_key = normalize_public_key(public_key)?;
+  let public_key =
+    normalize_public_key(PublicKeyKind::Device, public_key)?;
   let id = id_uuid(id)?;
   let mut tx = pool()
     .begin()
@@ -563,11 +609,16 @@ pub async fn retire_other_device_public_keys(
 /// transaction. A disabled device (403) or a key held by another
 /// device (23505 → 409) rolls everything back, the recovery key
 /// included. Returns the recovered device.
+///
+/// `public_key` is validated first ([normalize_public_key], 400),
+/// before the transaction: a key no request could be signed with
+/// must not use up the recovery key and leave the device with it.
 pub async fn recover_device(
   recovery_key_id: Uuid,
   public_key: &str,
 ) -> mogh_error::Result<DeviceRecord> {
-  let public_key = normalize_public_key(public_key)?;
+  let public_key =
+    normalize_public_key(PublicKeyKind::Device, public_key)?;
   let mut tx = pool()
     .begin()
     .await
@@ -649,4 +700,159 @@ pub async fn batch_delete_devices(
   .iter()
   .map(device_record)
   .collect()
+}
+
+#[cfg(test)]
+mod tests {
+  use mogh_pki::{EncodedKeyPair, PkiKind};
+
+  use super::*;
+  use crate::db::tests::{
+    test_public_key, test_public_key_pem as pem,
+    test_x25519_public_key,
+  };
+
+  const KINDS: [PublicKeyKind; 2] =
+    [PublicKeyKind::Device, PublicKeyKind::OnboardingKey];
+
+  #[test]
+  fn public_keys_normalize_to_canonical_spki() {
+    let canonical = test_public_key("normalize");
+    // What a signed request names its signer by.
+    assert_eq!(canonical.len(), 60);
+    assert!(canonical.starts_with("MCowBQYDK2VwAyEA"));
+    for kind in KINDS {
+      for given in [
+        canonical.clone(),
+        format!("  {canonical}\n"),
+        pem(&canonical),
+        format!("\n {}\n", pem(&canonical)),
+      ] {
+        assert_eq!(
+          normalize_public_key(kind, &given).unwrap(),
+          canonical,
+          "{kind:?} {given:?}"
+        );
+      }
+    }
+  }
+
+  #[test]
+  fn public_keys_of_another_algorithm_are_told_so() {
+    let x25519 = test_x25519_public_key();
+    for (kind, says) in [
+      (
+        PublicKeyKind::Device,
+        "Invalid public key: device keys are Ed25519 keys",
+      ),
+      (
+        PublicKeyKind::OnboardingKey,
+        "Invalid public key: onboarding keys are Ed25519 keys",
+      ),
+    ] {
+      for given in [x25519.clone(), pem(&x25519)] {
+        let err = normalize_public_key(kind, &given).unwrap_err();
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert_eq!(err.error.to_string(), says);
+        // Neither as given nor the key in it.
+        let chain = format!("{:#}", err.error);
+        assert!(!chain.contains(given.trim()), "{chain}");
+        assert!(!chain.contains(&x25519), "{chain}");
+      }
+    }
+  }
+
+  #[test]
+  fn invalid_public_keys_are_refused_with_the_cause_alone() {
+    let private = EncodedKeyPair::generate(PkiKind::Signature)
+      .unwrap()
+      .private;
+    let canonical = test_public_key("normalize");
+    let invalid = [
+      String::from("not a key"),
+      String::from("AAAA"),
+      String::from("-----BEGIN PUBLIC KEY-----"),
+      // A valid key, cut short.
+      canonical[..canonical.len() - 4].to_string(),
+      // A private key is no public key (and the reason no error
+      // repeats what it was given).
+      private.as_str().to_string(),
+      private.as_pem(),
+      // The identity: a low order point, which a signature can be
+      // made for without a private key.
+      String::from(
+        "MCowBQYDK2VwAyEAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+      ),
+    ];
+    for kind in KINDS {
+      for given in &invalid {
+        let err = normalize_public_key(kind, given).unwrap_err();
+        assert_eq!(err.status, StatusCode::BAD_REQUEST, "{given:?}");
+        assert_eq!(err.error.to_string(), "Invalid public key");
+        let chain = format!("{:#}", err.error);
+        assert!(
+          chain.len() > "Invalid public key: ".len(),
+          "{chain}"
+        );
+        assert!(!chain.contains(given.trim()), "{chain}");
+        assert!(!chain.contains(private.as_str()), "{chain}");
+      }
+    }
+  }
+
+  #[test]
+  fn empty_public_keys_are_refused() {
+    for (kind, says) in [
+      (PublicKeyKind::Device, "A device public key cannot be empty"),
+      (
+        PublicKeyKind::OnboardingKey,
+        "An onboarding key's public key cannot be empty",
+      ),
+    ] {
+      for given in ["", " \n"] {
+        let err = normalize_public_key(kind, given).unwrap_err();
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert_eq!(err.error.to_string(), says);
+      }
+    }
+  }
+
+  #[test]
+  fn public_key_lists_drop_blanks_and_repeats() {
+    let [a, b] = ["normalize-a", "normalize-b"].map(test_public_key);
+    // One key however often and in whichever form it is given, in
+    // the order of its first mention.
+    let keys = normalize_public_keys(vec![
+      format!(" {b} "),
+      String::new(),
+      pem(&a),
+      a.clone(),
+      String::from("  "),
+      pem(&b),
+    ])
+    .unwrap();
+    assert_eq!(keys, [b.clone(), a.clone()]);
+    // At least one.
+    for none in [Vec::new(), vec![String::from(" "), String::new()]] {
+      let err = normalize_public_keys(none).unwrap_err();
+      assert_eq!(err.status, StatusCode::BAD_REQUEST);
+      assert_eq!(
+        err.error.to_string(),
+        "A device needs at least one public key"
+      );
+    }
+    // One entry that is no key refuses the list.
+    for (invalid, says) in [
+      (
+        test_x25519_public_key(),
+        "Invalid public key: device keys are Ed25519 keys",
+      ),
+      (String::from("not a key"), "Invalid public key"),
+    ] {
+      let err =
+        normalize_public_keys(vec![a.clone(), invalid]).unwrap_err();
+      assert_eq!(err.status, StatusCode::BAD_REQUEST);
+      assert_eq!(err.error.to_string(), says);
+    }
+  }
 }

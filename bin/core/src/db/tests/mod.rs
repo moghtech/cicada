@@ -117,6 +117,42 @@ fn encrypted_data(tag: &str) -> EncryptedData {
   }
 }
 
+/// A public key for a test device: a valid Ed25519 public key in
+/// the canonical form (base64 spki der), which is all the device
+/// write layer stores (`query::device::normalize_public_key`).
+/// Derived from `label` (its SHA-256 is the key's seed): the same
+/// label is the same key, another label another key. A key belongs
+/// to one credential (409 for a second), so like names the labels
+/// are unique across suites.
+pub(crate) fn test_public_key(label: &str) -> String {
+  use sha2::Digest as _;
+  let seed: [u8; 32] = sha2::Sha256::digest(label).into();
+  mogh_pki::Pkcs8PrivateKey::from_raw_bytes(
+    mogh_pki::PkiKind::Signature,
+    &seed,
+  )
+  .unwrap()
+  .compute_public_key(mogh_pki::PkiKind::Signature)
+  .unwrap()
+  .into_inner()
+}
+
+/// A public key (base64 spki der) as pem, the form of the `.pub`
+/// file beside a key file.
+pub(crate) fn test_public_key_pem(public_key: &str) -> String {
+  mogh_pki::SpkiPublicKey::from(String::from(public_key)).as_pem()
+}
+
+/// An X25519 public key (base64 spki der), as device and onboarding
+/// keys were before requests were signed with Ed25519: well formed,
+/// and no key the device write layer stores (400).
+pub(crate) fn test_x25519_public_key() -> String {
+  mogh_pki::EncodedKeyPair::generate(mogh_pki::PkiKind::Mutual)
+    .unwrap()
+    .public
+    .into_inner()
+}
+
 /// The active environment at the path, if any: `get_environment`
 /// with its 404 folded into `None`.
 pub(crate) async fn find_environment_by_path(

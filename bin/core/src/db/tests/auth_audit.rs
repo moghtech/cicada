@@ -700,7 +700,7 @@ pub(super) async fn auth_audit_suite() {
       "DeleteSigningKey",
       serde_json::json!({
         "public_key": mogh_pki::EncodedKeyPair::generate(
-          mogh_pki::PkiKind::OneWay
+          mogh_pki::PkiKind::Signature
         )
         .unwrap()
         .public

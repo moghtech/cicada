@@ -131,6 +131,10 @@ pub async fn create_onboarding_key(
     .map(|row| onboarding_key_record(&row))?
 }
 
+/// A `public_key` given is validated and stored in its canonical
+/// form, like a device's
+/// ([normalize_public_key](super::device::normalize_public_key),
+/// 400).
 pub async fn update_onboarding_key(
   body: UpdateOnboardingKey,
 ) -> mogh_error::Result<OnboardingKeyRecord> {
@@ -138,10 +142,20 @@ pub async fn update_onboarding_key(
     .device_key_max_age_secs
     .map(super::device::validate_key_max_age)
     .transpose()?;
+  let public_key = body
+    .public_key
+    .as_deref()
+    .map(|public_key| {
+      super::device::normalize_public_key(
+        super::device::PublicKeyKind::OnboardingKey,
+        public_key,
+      )
+    })
+    .transpose()?;
   let mut update = UpdateBuilder::new("onboarding_keys");
   set_opt_fields!(update, body: {
     name,
-    public_key,
+    public_key => public_key,
     enabled,
     groups,
     cidr_whitelist,

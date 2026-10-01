@@ -274,7 +274,7 @@ pub(super) async fn cidr_whitelist_suite() {
 
   let device = query::device::create_device(CreateDevice {
     name: String::from("cidr-device"),
-    public_keys: vec![String::from("cidr-device-pk")],
+    public_keys: vec![test_public_key("cidr-device-pk")],
     enabled: true,
     groups: Vec::new(),
     cidr_whitelist: vec![String::from("192.168.0.0/16")],
@@ -301,10 +301,20 @@ pub(super) async fn cidr_whitelist_suite() {
   assert!(
     matches!(client, Client::Device(d) if d.id.0 == device.id.0)
   );
-  forbidden(
-    resolve_device(INSIDE).await,
-    "device whitelist, outside",
+  let Err(err) = resolve_device(INSIDE).await else {
+    panic!("device whitelist, outside must be refused");
+  };
+  assert_eq!(err.status, StatusCode::FORBIDDEN);
+  // In a text of the device's own, which its client tells a refusal
+  // of the device by, with the reason underneath.
+  let said = format!("{:#}", err.error);
+  assert!(
+    said.contains(
+      cicada_client::entities::device::DEVICE_ADDRESS_NOT_ALLOWED
+    ),
+    "{said}"
   );
+  assert!(said.contains("CIDR whitelist"), "{said}");
   query::device::update_device(UpdateDevice {
     id: device.id.clone(),
     name: None,
@@ -372,7 +382,7 @@ pub(super) async fn cidr_whitelist_suite() {
   };
   let onboarded = CreateDevice {
     name: String::from("cidr-onboarded-device"),
-    public_keys: vec![String::from("cidr-onboarded-device-pk")],
+    public_keys: vec![test_public_key("cidr-onboarded-device-pk")],
     enabled: true,
     groups: vec![String::from("not-the-keys-groups")],
     cidr_whitelist: Vec::new(),
@@ -385,7 +395,9 @@ pub(super) async fn cidr_whitelist_suite() {
   assert!(onboarded.groups.is_empty());
   let onboarded = CreateDevice {
     name: String::from("cidr-onboarded-device-own"),
-    public_keys: vec![String::from("cidr-onboarded-device-own-pk")],
+    public_keys: vec![test_public_key(
+      "cidr-onboarded-device-own-pk",
+    )],
     enabled: true,
     groups: Vec::new(),
     cidr_whitelist: vec![String::from(" 192.168.1.0/24 ")],
@@ -398,7 +410,9 @@ pub(super) async fn cidr_whitelist_suite() {
   bad_request(
     CreateDevice {
       name: String::from("cidr-onboarded-device-bad"),
-      public_keys: vec![String::from("cidr-onboarded-device-bad-pk")],
+      public_keys: vec![test_public_key(
+        "cidr-onboarded-device-bad-pk",
+      )],
       enabled: true,
       groups: Vec::new(),
       cidr_whitelist: vec![String::from("nope")],
@@ -414,7 +428,7 @@ pub(super) async fn cidr_whitelist_suite() {
   bad_request(
     CreateDevice {
       name: String::from("cidr-onboarded-device-locked"),
-      public_keys: vec![String::from(
+      public_keys: vec![test_public_key(
         "cidr-onboarded-device-locked-pk",
       )],
       enabled: true,
@@ -427,7 +441,7 @@ pub(super) async fn cidr_whitelist_suite() {
     "onboarding with a whitelist excluding the onboarding ip",
   );
   assert!(
-    query::device::find_device_with_public_key(String::from(
+    query::device::find_device_with_public_key(test_public_key(
       "cidr-onboarded-device-locked-pk"
     ))
     .await
@@ -519,7 +533,7 @@ pub(super) async fn cidr_whitelist_suite() {
     bad_request(
       CreateDevice {
         name: String::from("cidr-device-invalid"),
-        public_keys: vec![String::from("cidr-device-invalid-pk")],
+        public_keys: vec![test_public_key("cidr-device-invalid-pk")],
         enabled: true,
         groups: Vec::new(),
         cidr_whitelist: vec![String::from(invalid)],
@@ -598,13 +612,13 @@ pub(super) async fn cidr_whitelist_suite() {
       &format!("CreateOnboardingKey {invalid:?}"),
     );
   }
-  // A chosen onboarding private key mogh_pki refuses (one that
-  // clamps to the all-zero scalar, a key everyone knows) is the
-  // caller's to fix: 400, not 500.
+  // A chosen onboarding private key mogh_pki refuses (the all-zero
+  // key, a key everyone knows) is the caller's to fix: 400, not
+  // 500.
   bad_request(
     CreateOnboardingKey {
       name: String::from("cidr-onboarding-key-zero"),
-      private_key: Some(String::from("\u{1}")),
+      private_key: Some(String::from("\u{0}")),
       enabled: true,
       expires: 0,
       groups: None,
@@ -638,7 +652,7 @@ pub(super) async fn cidr_whitelist_suite() {
     Vec::<String>::new()
   );
   assert!(
-    query::device::find_device_with_public_key(String::from(
+    query::device::find_device_with_public_key(test_public_key(
       "cidr-device-invalid-pk"
     ))
     .await
@@ -659,7 +673,7 @@ pub(super) async fn cidr_whitelist_suite() {
   // refuses that, and only for onboarding key clients.
   let elsewhere = CreateDevice {
     name: String::from("cidr-device-elsewhere"),
-    public_keys: vec![String::from("cidr-device-elsewhere-pk")],
+    public_keys: vec![test_public_key("cidr-device-elsewhere-pk")],
     enabled: true,
     groups: Vec::new(),
     cidr_whitelist: vec![String::from("192.168.5.0/24")],

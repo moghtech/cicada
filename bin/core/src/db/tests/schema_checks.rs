@@ -701,15 +701,16 @@ async fn archived_key_flags(
 /// included), and a second holder of any kind is refused (23505 on
 /// the registry, 409 "already in use").
 async fn credential_registry_checks() {
-  let kind = |public_key: &'static str| async move {
+  let kind = async |public_key: &str| {
     query::signing_key::find_credential_public_key_kind(public_key)
       .await
       .unwrap()
   };
+  let device_key = test_public_key("registry-device-pk");
   let device = query::device::create_device(
     cicada_client::api::write::CreateDevice {
       name: String::from("registry-device"),
-      public_keys: vec![String::from("registry-device-pk")],
+      public_keys: vec![device_key.clone()],
       enabled: true,
       groups: Vec::new(),
       cidr_whitelist: Vec::new(),
@@ -718,10 +719,7 @@ async fn credential_registry_checks() {
   )
   .await
   .unwrap();
-  assert_eq!(
-    kind("registry-device-pk").await.as_deref(),
-    Some("Device")
-  );
+  assert_eq!(kind(&device_key).await.as_deref(), Some("Device"));
   let onboarding = query::onboarding_key::create_onboarding_key(
     query::onboarding_key::CreateOnboardingKeyQuery {
       name: String::from("registry-onboarding"),
@@ -757,10 +755,11 @@ async fn credential_registry_checks() {
   let e = sqlx::query(
     "INSERT INTO signing_keys (id, user_id, name, public_key, \
     created_at, updated_at) \
-    SELECT $1, id, 'registry-signing', 'registry-device-pk', now(), \
+    SELECT $1, id, 'registry-signing', $2, now(), \
     now() FROM users LIMIT 1",
   )
   .bind(new_id())
+  .bind(&device_key)
   .execute(crate::db::pool())
   .await
   .expect_err("credential_public_keys_pkey");
@@ -775,7 +774,7 @@ async fn credential_registry_checks() {
   query::device::delete_device(device.id.0.clone())
     .await
     .unwrap();
-  assert_eq!(kind("registry-device-pk").await, None);
+  assert_eq!(kind(&device_key).await, None);
   query::onboarding_key::delete_onboarding_key(
     onboarding.id.0.clone(),
   )

@@ -21,10 +21,7 @@ use cicada_client::{
     signing_key::SigningKeyRecord,
   },
 };
-use mogh_pki::{
-  EncodedKeyPair, Pkcs8PrivateKey, PkiKind, SpkiPublicKey,
-  one_way::OneWayNoiseHandshake,
-};
+use mogh_pki::{EncodedKeyPair, PkiKind};
 use mogh_resolver::Resolve as _;
 use tower::ServiceExt as _;
 
@@ -43,28 +40,45 @@ fn now_ms() -> i64 {
   chrono::Utc::now().timestamp_millis()
 }
 
-/// The request signature a client makes (cicada_client /
-/// mogh_auth_client alike) for Core's key.
+/// The headers of the request signature a client makes
+/// (cicada_client / mogh_auth_client alike), for the host this Core
+/// is configured as.
 fn sign(
   private_key: &str,
   method: &Method,
   path: &str,
   timestamp: i64,
   body: &[u8],
-) -> String {
-  let prologue =
-    cicada_client::pki_auth_prologue(method, path, timestamp, body);
-  OneWayNoiseHandshake::new_initiator(
-    &Pkcs8PrivateKey::maybe_raw_bytes(private_key).unwrap(),
-    &SpkiPublicKey::maybe_pem_to_raw_bytes(
-      crate::config::core_keys().load().public.as_str(),
-    )
-    .unwrap(),
-    prologue.as_bytes(),
-  )
-  .unwrap()
-  .generate_signature()
-  .unwrap()
+) -> [(&'static str, String); 5] {
+  let keys =
+    EncodedKeyPair::from_private_key(PkiKind::Signature, private_key)
+      .unwrap();
+  let host =
+    cicada_client::url_host(&crate::config::core_config().host)
+      .unwrap();
+  let nonce = mogh_auth_server::rand::random_string(32);
+  let message = cicada_client::SignedRequest {
+    host: &host,
+    method: method.as_str(),
+    path_and_query: path,
+    timestamp,
+    nonce: &nonce,
+    body,
+  }
+  .message();
+  let signature =
+    mogh_pki::signature::sign(&keys.private, message.as_bytes())
+      .unwrap();
+  [
+    (
+      cicada_client::API_PUBLIC_KEY_HEADER,
+      keys.public.into_inner(),
+    ),
+    (cicada_client::API_HOST_HEADER, host),
+    (cicada_client::API_TIMESTAMP_HEADER, timestamp.to_string()),
+    (cicada_client::API_NONCE_HEADER, nonce),
+    (cicada_client::API_SIGNATURE_HEADER, signature),
+  ]
 }
 
 /// How a test request presents itself.
@@ -95,14 +109,15 @@ fn signed_request(
   body: &[u8],
 ) -> axum::http::Request<Body> {
   let timestamp = signed.timestamp.unwrap_or_else(now_ms);
-  let signature =
+  let headers =
     sign(signed.private_key, &method, path, timestamp, body);
   let mut request = axum::http::Request::builder()
     .method(method)
     .uri(path)
-    .header("content-type", "application/json")
-    .header("x-api-signature", signature)
-    .header("x-api-timestamp", timestamp.to_string());
+    .header("content-type", "application/json");
+  for (header, value) in headers {
+    request = request.header(header, value);
+  }
   if let Some(api_type) = signed.api_type {
     request = request.header("x-api-type", api_type);
   }
@@ -252,7 +267,7 @@ fn key_uuid(key: &SigningKeyRecord) -> uuid::Uuid {
 }
 
 /// Users' signing keys (the auth server's `CreateSigningKey`,
-/// enabled by Core's key): created over the auth api with a
+/// enabled by `signing_keys_enabled`): created over the auth api with a
 /// session, then signing requests to every surface Core serves them
 /// on, `/read`, `/write`, `/user` and `/auth/manage`, checked like
 /// api keys (status, whitelists, the user), managed like api keys
@@ -284,7 +299,7 @@ pub(super) async fn signing_keys_suite() {
   let generated_private =
     body["private_key"].as_str().unwrap().to_string();
   let generated_public = EncodedKeyPair::from_private_key(
-    PkiKind::OneWay,
+    PkiKind::Signature,
     &generated_private,
   )
   .unwrap()
@@ -295,7 +310,7 @@ pub(super) async fn signing_keys_suite() {
   assert_eq!(keys.len(), 1);
   let generated = keys[0].clone();
   assert_eq!(generated.name, "sigkey-generated");
-  // Stored as the handshake names the signer: canonical spki.
+  // Stored as a signed request names the signer: canonical spki.
   assert_eq!(generated.public_key, generated_public);
   assert!(generated.enabled && generated.expires_at.is_none());
   // The create is a record of the owner, targeting the key.
@@ -309,7 +324,8 @@ pub(super) async fn signing_keys_suite() {
 
   // A supplied key, as pem: stored as base64 spki, no private key
   // in the response.
-  let supplied = EncodedKeyPair::generate(PkiKind::OneWay).unwrap();
+  let supplied =
+    EncodedKeyPair::generate(PkiKind::Signature).unwrap();
   let (status, body) = send(
     &app,
     session_request(
@@ -335,7 +351,7 @@ pub(super) async fn signing_keys_suite() {
 
   // A device's key.
   let device_keys =
-    EncodedKeyPair::generate(PkiKind::OneWay).unwrap();
+    EncodedKeyPair::generate(PkiKind::Signature).unwrap();
   let device = query::device::create_device(
     cicada_client::api::write::CreateDevice {
       name: String::from("sigkey-device"),
@@ -350,8 +366,9 @@ pub(super) async fn signing_keys_suite() {
   .unwrap();
 
   // Refused: a key in use (as a signing key, anyone's, or a
-  // device's: the registry) 409, Core's own key and anything but a
-  // public key 400.
+  // device's: the registry) 409, an X25519 key (as Core's own is,
+  // and every signing key before they were Ed25519 keys) and
+  // anything but a public key 400.
   for (label, public_key, expected) in [
     (
       "duplicate",
@@ -468,7 +485,8 @@ pub(super) async fn signing_keys_suite() {
       .await;
   assert_eq!(status, StatusCode::UNAUTHORIZED, "device key as user");
   // A key nobody has, a stale or future timestamp.
-  let stranger = EncodedKeyPair::generate(PkiKind::OneWay).unwrap();
+  let stranger =
+    EncodedKeyPair::generate(PkiKind::Signature).unwrap();
   let (status, _) =
     get_version(&app, &Signed::user(stranger.private.as_str())).await;
   assert_eq!(status, StatusCode::UNAUTHORIZED, "unknown key");
@@ -1035,7 +1053,7 @@ pub(super) async fn signing_keys_suite() {
           expires: 0,
           cidr_whitelist: Vec::new(),
         },
-        EncodedKeyPair::generate(PkiKind::OneWay)
+        EncodedKeyPair::generate(PkiKind::Signature)
           .unwrap()
           .public
           .as_str()
@@ -1080,4 +1098,160 @@ pub(super) async fn signing_keys_suite() {
     registered(device_keys.public.as_str().to_string()).await,
     None
   );
+
+  unusable_public_keys(&other).await;
+}
+
+/// What Core warns of at startup: stored public keys which are no
+/// Ed25519 keys (as every key was while requests were signed with a
+/// Noise message), of credentials which could authenticate
+/// otherwise. The write layer stores none of them anymore: here
+/// they are rows from before.
+async fn unusable_public_keys(
+  user: &cicada_client::entities::user::UserRecord,
+) {
+  let count = || async {
+    query::signing_key::count_unusable_public_keys()
+      .await
+      .unwrap()
+  };
+  let before = count().await;
+  let of = |counts: &[(String, i64)], kind: &str| {
+    counts
+      .iter()
+      .find(|(counted, _)| counted == kind)
+      .map(|(_, count)| *count)
+      .unwrap_or_default()
+  };
+  // Ed25519 keys are not counted, whatever credential they are of.
+  let device = query::device::create_device(
+    cicada_client::api::write::CreateDevice {
+      name: String::from("sigkey-legacy-device"),
+      public_keys: vec![test_public_key("sigkey-legacy-device-pk")],
+      enabled: true,
+      groups: Vec::new(),
+      cidr_whitelist: Vec::new(),
+      key_max_age_secs: 0,
+    },
+  )
+  .await
+  .unwrap();
+  assert_eq!(count().await, before);
+
+  let pool = crate::db::pool();
+  // The ids as the tables hold them.
+  let device_id: uuid::Uuid = sqlx::query_scalar(
+    "SELECT id FROM devices WHERE name = 'sigkey-legacy-device'",
+  )
+  .fetch_one(pool)
+  .await
+  .unwrap();
+  let user_id: uuid::Uuid =
+    sqlx::query_scalar("SELECT id FROM users WHERE username = $1")
+      .bind(&user.username)
+      .fetch_one(pool)
+      .await
+      .unwrap();
+
+  // A device key from before.
+  sqlx::query(
+    "INSERT INTO device_public_keys (public_key, device_id, created_at)
+    VALUES ($1, $2, now())",
+  )
+  .bind(test_x25519_public_key())
+  .bind(device_id)
+  .execute(pool)
+  .await
+  .unwrap();
+  // Recovery keys from before: one unused, one used up, one expired.
+  for (consumed, expired) in
+    [(false, false), (true, false), (false, true)]
+  {
+    sqlx::query(
+      "INSERT INTO recovery_keys
+        (id, device_id, public_key, expires_at, consumed_at,
+          created_at, updated_at)
+      VALUES ($1, $2, $3,
+        CASE WHEN $5 THEN now() - interval '1 hour' END,
+        CASE WHEN $4 THEN now() END, now(), now())",
+    )
+    .bind(uuid::Uuid::now_v7())
+    .bind(device_id)
+    .bind(test_x25519_public_key())
+    .bind(consumed)
+    .bind(expired)
+    .execute(pool)
+    .await
+    .unwrap();
+  }
+  // Onboarding and signing keys from before: one in use, one
+  // disabled, one expired.
+  for (n, (enabled, expired)) in
+    [(true, false), (false, false), (true, true)]
+      .into_iter()
+      .enumerate()
+  {
+    sqlx::query(
+      "INSERT INTO onboarding_keys
+        (id, name, public_key, enabled, expires_at, created_at,
+          updated_at)
+      VALUES ($1, $2, $3, $4,
+        CASE WHEN $5 THEN now() - interval '1 hour' END, now(), now())",
+    )
+    .bind(uuid::Uuid::now_v7())
+    .bind(format!("sigkey-legacy-onboarding-{n}"))
+    .bind(test_x25519_public_key())
+    .bind(enabled)
+    .bind(expired)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+      "INSERT INTO signing_keys
+        (id, user_id, name, public_key, enabled, expires_at,
+          created_at, updated_at)
+      VALUES ($1, $2, $3, $4, $5,
+        CASE WHEN $6 THEN now() - interval '1 hour' END, now(), now())",
+    )
+    .bind(uuid::Uuid::now_v7())
+    .bind(user_id)
+    .bind(format!("sigkey-legacy-{n}"))
+    .bind(test_x25519_public_key())
+    .bind(enabled)
+    .bind(expired)
+    .execute(pool)
+    .await
+    .unwrap();
+  }
+
+  // One of each kind is a credential somebody may be waiting on.
+  let after = count().await;
+  for kind in ["Device", "OnboardingKey", "RecoveryKey", "SigningKey"]
+  {
+    assert_eq!(
+      of(&after, kind),
+      of(&before, kind) + 1,
+      "{kind}: {after:?}"
+    );
+  }
+
+  // Tidy: the rows from before leave with their device and user,
+  // the onboarding keys by name.
+  query::device::delete_device(device.id.0.clone())
+    .await
+    .unwrap();
+  sqlx::query(
+    "DELETE FROM onboarding_keys
+    WHERE name LIKE 'sigkey-legacy-onboarding-%'",
+  )
+  .execute(pool)
+  .await
+  .unwrap();
+  sqlx::query(
+    "DELETE FROM signing_keys WHERE name LIKE 'sigkey-legacy-%'",
+  )
+  .execute(pool)
+  .await
+  .unwrap();
+  assert_eq!(count().await, before);
 }

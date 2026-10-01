@@ -74,14 +74,17 @@ pub fn conflict_on_unique_violation(
           ))
         }
         // Every credential's public key is one credential's (the
-        // registry kept by triggers, and the signing keys' own
-        // unique column): not a name. Whose it is stays unsaid.
+        // registry kept by triggers, and the unique columns of the
+        // credentials themselves): not a name. Whose it is stays
+        // unsaid.
         Some("23505")
           if matches!(
             db.constraint(),
             Some(
               "credential_public_keys_pkey"
                 | "signing_keys_public_key_key"
+                | "onboarding_keys_public_key_key"
+                | "recovery_keys_public_key_key"
             )
           ) =>
         {

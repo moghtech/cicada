@@ -44,11 +44,12 @@ impl Resolve<WriteArgs> for CreateOnboardingKey {
       (format!("O_{}_O", random_string(28)), false)
     };
 
-    // A chosen key mogh_pki refuses (eg. one that clamps to the
-    // all-zero scalar, whose public key is known to everyone) is the
-    // caller's to fix: 400.
+    // A chosen key mogh_pki refuses (eg. the all-zero key, whose
+    // public key is known to everyone, or an X25519 key from before
+    // requests were signed with Ed25519) is the caller's to fix:
+    // 400.
     let public_key = EncodedKeyPair::from_private_key(
-      mogh_pki::PkiKind::OneWay,
+      mogh_pki::PkiKind::Signature,
       &private_key,
     )
     .context("Invalid onboarding private key")

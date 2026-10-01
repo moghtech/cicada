@@ -440,7 +440,7 @@ pub(super) async fn search_suite() {
   // users) match for admins, and are empty for everyone else.
   let device = query::device::create_device(CreateDevice {
     name: String::from("srch-admin-device"),
-    public_keys: vec![String::from("srch-admin-device-pk")],
+    public_keys: vec![test_public_key("srch-admin-device-pk")],
     enabled: true,
     groups: Vec::new(),
     cidr_whitelist: Vec::new(),
@@ -738,7 +738,7 @@ pub(super) async fn sorting_suite() {
     sort_devices.push(
       query::device::create_device(CreateDevice {
         name: String::from(name),
-        public_keys: vec![format!("{name}-pk")],
+        public_keys: vec![test_public_key(&format!("{name}-pk"))],
         enabled,
         groups: Vec::new(),
         cidr_whitelist: Vec::new(),

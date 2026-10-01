@@ -150,7 +150,7 @@ pub(super) async fn ws_interest_suite() {
 
   let device_record = query::device::create_device(CreateDevice {
     name: String::from("ws-interest-device"),
-    public_keys: vec![String::from("ws-interest-device-pk")],
+    public_keys: vec![test_public_key("ws-interest-device-pk")],
     enabled: true,
     groups: vec![String::from("ws-interest-group")],
     cidr_whitelist: Vec::new(),
@@ -471,7 +471,9 @@ async fn ws_policy_change_suite() {
   let device = |name: &str, group: &str| {
     query::device::create_device(CreateDevice {
       name: format!("ws-policy-change-{name}"),
-      public_keys: vec![format!("ws-policy-change-{name}-pk")],
+      public_keys: vec![test_public_key(&format!(
+        "ws-policy-change-{name}-pk"
+      ))],
       enabled: true,
       groups: vec![String::from(group)],
       cidr_whitelist: Vec::new(),

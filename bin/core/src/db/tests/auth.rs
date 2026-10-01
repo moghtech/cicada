@@ -115,7 +115,7 @@ pub(super) async fn auth_client_suite() {
 
   let device = query::device::create_device(CreateDevice {
     name: String::from("auth-suite-device"),
-    public_keys: vec![String::from("auth-suite-device-pk")],
+    public_keys: vec![test_public_key("auth-suite-device-pk")],
     enabled: true,
     groups: Vec::new(),
     cidr_whitelist: Vec::new(),
@@ -156,6 +156,14 @@ pub(super) async fn auth_client_suite() {
       .err()
       .unwrap();
   assert_eq!(err.status, StatusCode::FORBIDDEN);
+  // In the text its client tells a refusal of the device by (a 403
+  // is also the answer to a request for what it may not read).
+  assert!(
+    format!("{:#}", err.error)
+      .contains(cicada_client::entities::device::DEVICE_DISABLED),
+    "{:#}",
+    err.error
+  );
 
   // ==== onboarding keys ====
 
@@ -628,7 +636,7 @@ pub(super) async fn metadata_read_suite() {
     query::device::create_device(
       cicada_client::api::write::CreateDevice {
         name: String::from("meta-device"),
-        public_keys: vec![String::from("meta-device-pk")],
+        public_keys: vec![test_public_key("meta-device-pk")],
         enabled: true,
         groups: vec![String::from("meta-readers")],
         cidr_whitelist: Vec::new(),
@@ -1713,7 +1721,7 @@ pub(super) async fn api_key_auth_suite() {
     let device = query::device::create_device(
       cicada_client::api::write::CreateDevice {
         name: String::from("api-key-auth-device"),
-        public_keys: vec![String::from("api-key-auth-device-pk")],
+        public_keys: vec![test_public_key("api-key-auth-device-pk")],
         enabled: true,
         groups: Vec::new(),
         cidr_whitelist: Vec::new(),
@@ -1722,9 +1730,9 @@ pub(super) async fn api_key_auth_suite() {
     )
     .await
     .unwrap();
-    let err = manage(RequestAuthentication::PublicKey(String::from(
-      "api-key-auth-device-pk",
-    )))
+    let err = manage(RequestAuthentication::PublicKey(
+      test_public_key("api-key-auth-device-pk"),
+    ))
     .await
     .err()
     .unwrap();
@@ -1732,9 +1740,9 @@ pub(super) async fn api_key_auth_suite() {
     query::device::delete_device(device.id.0.clone())
       .await
       .unwrap();
-    let err = manage(RequestAuthentication::PublicKey(String::from(
-      "api-key-auth-device-pk",
-    )))
+    let err = manage(RequestAuthentication::PublicKey(
+      test_public_key("api-key-auth-device-pk"),
+    ))
     .await
     .err()
     .unwrap();

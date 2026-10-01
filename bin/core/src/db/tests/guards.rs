@@ -440,7 +440,7 @@ pub(super) async fn resolver_guards_suite() {
   let device = query::device::create_device(
     cicada_client::api::write::CreateDevice {
       name: String::from("guard-device"),
-      public_keys: vec![String::from("guard-device-pk")],
+      public_keys: vec![test_public_key("guard-device-pk")],
       enabled: true,
       groups: Vec::new(),
       cidr_whitelist: Vec::new(),
@@ -454,7 +454,7 @@ pub(super) async fn resolver_guards_suite() {
       let (outbound, rx) = tokio::sync::mpsc::channel(8);
       let conn = DeviceConnection::new(
         device.clone(),
-        String::from("guard-device-pk"),
+        test_public_key("guard-device-pk"),
         None,
         TEST_IP,
         String::from("9.9.9"),
@@ -894,7 +894,7 @@ pub(super) async fn resolver_guards_suite() {
   dispatch(WriteRequest::CreateDevice(
     cicada_client::api::write::CreateDevice {
       name: String::from("guard-onboarded-device"),
-      public_keys: vec![String::from("guard-onboarded-device-pk")],
+      public_keys: vec![test_public_key("guard-onboarded-device-pk")],
       enabled: true,
       groups: Vec::new(),
       cidr_whitelist: Vec::new(),
@@ -904,7 +904,7 @@ pub(super) async fn resolver_guards_suite() {
   .await
   .unwrap();
   let onboarded = query::device::find_device_with_public_key(
-    String::from("guard-onboarded-device-pk"),
+    test_public_key("guard-onboarded-device-pk"),
   )
   .await
   .unwrap()

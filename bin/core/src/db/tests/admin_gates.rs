@@ -105,7 +105,7 @@ fn gate(method: WriteRequestMethod) -> Gate {
     // ==== DEVICE ====
     M::CreateDevice => Admin(R::CreateDevice(CreateDevice {
       name: name("device"),
-      public_keys: vec![name("device-pk")],
+      public_keys: vec![test_public_key(&name("device-pk"))],
       enabled: true,
       groups: vec![name("group")],
       cidr_whitelist: Vec::new(),
@@ -707,7 +707,7 @@ pub(super) async fn admin_gate_suite() {
   let device = Client::Device(
     query::device::create_device(CreateDevice {
       name: String::from("admin-gate-device"),
-      public_keys: vec![String::from("admin-gate-device-pk")],
+      public_keys: vec![test_public_key("admin-gate-device-pk")],
       enabled: true,
       groups: vec![String::from("admin-gate-group")],
       cidr_whitelist: Vec::new(),

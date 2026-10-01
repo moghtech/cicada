@@ -56,7 +56,7 @@ pub(super) async fn device_key_expiry_suite() {
   for bad in [1, 3599, 100 * 365 * 24 * 60 * 60 + 1] {
     let err = query::device::create_device(create(
       "expiry-bad",
-      "expiry-bad-pk",
+      &test_public_key("expiry-bad-pk"),
       bad,
     ))
     .await
@@ -65,7 +65,7 @@ pub(super) async fn device_key_expiry_suite() {
   }
   let forever = query::device::create_device(create(
     "expiry-forever",
-    "expiry-forever-pk",
+    &test_public_key("expiry-forever-pk"),
     0,
   ))
   .await
@@ -75,9 +75,10 @@ pub(super) async fn device_key_expiry_suite() {
 
   // ==== an hour's keys ====
 
+  let expiry_key = test_public_key("expiry-pk");
   let device = query::device::create_device(create(
     "expiry-device",
-    "expiry-pk",
+    &expiry_key,
     3600,
   ))
   .await
@@ -99,7 +100,7 @@ pub(super) async fn device_key_expiry_suite() {
       &headers,
     )
   };
-  resolve("expiry-pk").await.unwrap();
+  resolve(&expiry_key).await.unwrap();
 
   let device_client = Client::Device(device.clone());
   let info = GetDevicePublicKeyInfo {}
@@ -107,7 +108,7 @@ pub(super) async fn device_key_expiry_suite() {
       client: device_client.clone(),
       token: None,
       device_key: Some(DeviceSession {
-        public_key: String::from("expiry-pk"),
+        public_key: expiry_key.clone(),
       }),
     })
     .await
@@ -128,7 +129,7 @@ pub(super) async fn device_key_expiry_suite() {
     "UPDATE device_public_keys
      SET created_at = now() - interval '2 hours' WHERE public_key = $1",
   )
-  .bind("expiry-pk")
+  .bind(&expiry_key)
   .execute(crate::db::pool())
   .await
   .unwrap();
@@ -140,7 +141,7 @@ pub(super) async fn device_key_expiry_suite() {
   .execute(crate::db::pool())
   .await
   .unwrap();
-  let err = resolve("expiry-pk").await.err().unwrap();
+  let err = resolve(&expiry_key).await.err().unwrap();
   assert_eq!(err.status, StatusCode::FORBIDDEN);
   assert!(
     format!("{:#}", err.error).contains(DEVICE_KEY_EXPIRED),
@@ -154,7 +155,7 @@ pub(super) async fn device_key_expiry_suite() {
   })
   .await
   .unwrap();
-  let err = resolve("expiry-pk").await.err().unwrap();
+  let err = resolve(&expiry_key).await.err().unwrap();
   assert_eq!(err.status, StatusCode::FORBIDDEN);
   assert!(format!("{:#}", err.error).contains("disabled"));
   query::device::update_device(UpdateDevice {
@@ -187,7 +188,7 @@ pub(super) async fn device_key_expiry_suite() {
       && expires <= chrono::Utc::now() + TimeDelta::hours(3),
     "{expires}"
   );
-  resolve("expiry-pk").await.unwrap();
+  resolve(&expiry_key).await.unwrap();
   let shortened = query::device::update_device(UpdateDevice {
     key_max_age_secs: Some(3600),
     ..update(&device)
@@ -196,7 +197,7 @@ pub(super) async fn device_key_expiry_suite() {
   .unwrap();
   let expires = shortened.public_keys[0].expires_at.unwrap();
   assert!(expires >= before + TimeDelta::hours(1), "{expires}");
-  resolve("expiry-pk").await.unwrap();
+  resolve(&expiry_key).await.unwrap();
   // The same value sent again (Terraform re-sends every field on an
   // update) leaves the lifetime where it was.
   tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -241,11 +242,14 @@ pub(super) async fn device_key_expiry_suite() {
     .created;
   assert_eq!(onboarding.device_key_max_age_secs, 7200);
   // The device asks for keys that never expire, and gets the key's.
-  let onboarded =
-    create("expiry-onboarded", "expiry-onboarded-pk", 0)
-      .resolve(&write_args(Client::OnboardingKey(onboarding.clone())))
-      .await
-      .unwrap();
+  let onboarded = create(
+    "expiry-onboarded",
+    &test_public_key("expiry-onboarded-pk"),
+    0,
+  )
+  .resolve(&write_args(Client::OnboardingKey(onboarding.clone())))
+  .await
+  .unwrap();
   assert_eq!(onboarded.key_max_age_secs, 7200);
   assert!(onboarded.public_keys[0].expires_at.is_some());
   let updated = UpdateOnboardingKey {
@@ -284,9 +288,10 @@ pub(super) async fn device_key_expiry_suite() {
 /// enabled (401 / 403 otherwise); good for [RecoverDevice] alone;
 /// which replaces every key of the device with the new one and
 /// consumes the recovery key atomically (a disabled device or a
-/// key held elsewhere rolls back, the recovery key stays unused),
-/// closes the sessions on the old keys, and works once. Deleting
-/// the device deletes its recovery keys.
+/// key held elsewhere rolls back, and a new key that is no Ed25519
+/// public key is refused before anything is touched: the recovery
+/// key stays unused), closes the sessions on the old keys, and
+/// works once. Deleting the device deletes its recovery keys.
 ///
 /// [RecoverDevice]: cicada_client::api::write::RecoverDevice
 pub(super) async fn recovery_keys_suite() {
@@ -370,13 +375,25 @@ pub(super) async fn recovery_keys_suite() {
     query::recovery_key::list_recovery_keys(&device.id).await
   };
 
-  let device = create_device(
-    "recovery-device",
-    &["recovery-old-a", "recovery-old-b"],
-  )
-  .await
-  .unwrap();
-  let other = create_device("recovery-other", &["recovery-other-pk"])
+  // The device's keys before the recovery, the other device's, and
+  // the one it recovers with.
+  let old_a = test_public_key("recovery-old-a");
+  let old_b = test_public_key("recovery-old-b");
+  let other_key = test_public_key("recovery-other-pk");
+  let new_key = test_public_key("recovery-new");
+  let device = create_device("recovery-device", &[&old_a, &old_b])
+    .await
+    .unwrap();
+  // Stamped alike, the two list by key string, in the database's
+  // order.
+  let old_keys = key_list(&device);
+  assert!(
+    old_keys.len() == 2
+      && old_keys.contains(&old_a)
+      && old_keys.contains(&old_b),
+    "{old_keys:?}"
+  );
+  let other = create_device("recovery-other", &[&other_key])
     .await
     .unwrap();
   let create_key = |expires: u64| CreateRecoveryKey {
@@ -472,7 +489,7 @@ pub(super) async fn recovery_keys_suite() {
   // And nobody else can recover a device.
   for client in [admin.clone(), Client::Device(device.clone())] {
     let err = RecoverDevice {
-      public_key: String::from("recovery-new"),
+      public_key: new_key.clone(),
     }
     .resolve(&write_args(client))
     .await
@@ -494,7 +511,7 @@ pub(super) async fn recovery_keys_suite() {
     StatusCode::FORBIDDEN
   );
   let err = RecoverDevice {
-    public_key: String::from("recovery-new"),
+    public_key: new_key.clone(),
   }
   .resolve(&write_args(recovery_client.clone()))
   .await
@@ -503,7 +520,7 @@ pub(super) async fn recovery_keys_suite() {
   set_enabled(&device, true).await.unwrap();
   // A key another device holds.
   let err = RecoverDevice {
-    public_key: String::from("recovery-other-pk"),
+    public_key: other_key.clone(),
   }
   .resolve(&write_args(recovery_client.clone()))
   .await
@@ -512,14 +529,43 @@ pub(super) async fn recovery_keys_suite() {
     conflict_on_unique_violation(err).status,
     StatusCode::CONFLICT
   );
+  // A new key no request could be signed with, which would use up
+  // the recovery key and leave the device with nothing else: an
+  // X25519 key, no key at all, nothing.
+  let x25519 = test_x25519_public_key();
+  for (key, says) in [
+    (
+      x25519.as_str(),
+      "Invalid public key: device keys are Ed25519 keys",
+    ),
+    ("not a key", "Invalid public key"),
+    (" ", "A device public key cannot be empty"),
+  ] {
+    let err = RecoverDevice {
+      public_key: String::from(key),
+    }
+    .resolve(&write_args(recovery_client.clone()))
+    .await
+    .unwrap_err();
+    assert_eq!(
+      err.status,
+      StatusCode::BAD_REQUEST,
+      "{:#}",
+      err.error
+    );
+    assert_eq!(err.error.to_string(), says);
+  }
+  // Each left the recovery key unused (it authenticates, and
+  // recovers below) and the keys where they were.
   assert!(list(&device).await.unwrap()[0].consumed_at.is_none());
+  resolve_recovery(&recovery.public_key).await.unwrap();
   assert_eq!(
     key_list(&query::device::get_device(&device.id.0).await.unwrap()),
-    ["recovery-old-a", "recovery-old-b"]
+    old_keys
   );
   assert_eq!(
     key_list(&query::device::get_device(&other.id.0).await.unwrap()),
-    ["recovery-other-pk"]
+    [other_key.as_str()]
   );
 
   // ==== recover ====
@@ -527,7 +573,7 @@ pub(super) async fn recovery_keys_suite() {
   let (outbound, _rx) = tokio::sync::mpsc::channel(8);
   let session = DeviceConnection::new(
     device.clone(),
-    String::from("recovery-old-a"),
+    old_a.clone(),
     None,
     TEST_IP,
     String::from("9.9.9"),
@@ -538,21 +584,21 @@ pub(super) async fn recovery_keys_suite() {
   );
   registry::insert(session.clone());
   let recovered = RecoverDevice {
-    public_key: String::from(" recovery-new "),
+    public_key: format!(" {new_key} "),
   }
   .resolve(&write_args(recovery_client.clone()))
   .await
   .unwrap();
-  assert_eq!(key_list(&recovered), ["recovery-new"]);
+  assert_eq!(key_list(&recovered), [new_key.as_str()]);
   assert!(session.is_cancelled());
   registry::remove(&session);
-  for old in ["recovery-old-a", "recovery-old-b"] {
+  for old in [old_a.as_str(), old_b.as_str()] {
     assert_eq!(
       resolve_device(old).await.err().unwrap().status,
       StatusCode::UNAUTHORIZED
     );
   }
-  resolve_device("recovery-new").await.unwrap();
+  resolve_device(&new_key).await.unwrap();
   assert!(list(&device).await.unwrap()[0].consumed_at.is_some());
 
   // ==== once ====
@@ -567,7 +613,7 @@ pub(super) async fn recovery_keys_suite() {
   );
   // Even for a client admitted before the first use (a race).
   let err = RecoverDevice {
-    public_key: String::from("recovery-newer"),
+    public_key: test_public_key("recovery-newer"),
   }
   .resolve(&write_args(recovery_client.clone()))
   .await
@@ -575,7 +621,7 @@ pub(super) async fn recovery_keys_suite() {
   assert_eq!(err.status, StatusCode::UNAUTHORIZED);
   assert_eq!(
     key_list(&query::device::get_device(&device.id.0).await.unwrap()),
-    ["recovery-new"]
+    [new_key.as_str()]
   );
 
   // ==== expired keys are unusable ====

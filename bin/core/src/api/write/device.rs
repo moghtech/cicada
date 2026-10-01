@@ -217,7 +217,7 @@ impl Resolve<WriteArgs> for AddDevicePublicKey {
   #[instrument(
     "AddDevicePublicKey",
     skip_all,
-    fields(operator = %client, public_key = self.public_key)
+    fields(operator = %client)
   )]
   async fn resolve(
     self,

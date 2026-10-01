@@ -23,7 +23,7 @@ pub(super) async fn devices_suite() {
 
   let device = query::device::create_device(CreateDevice {
     name: String::from("suite-device"),
-    public_keys: vec![String::from("suite-device-public-key")],
+    public_keys: vec![test_public_key("suite-device-public-key")],
     enabled: true,
     groups: Vec::new(),
     cidr_whitelist: Vec::new(),
@@ -103,7 +103,7 @@ pub(super) async fn devices_suite() {
   let (outbound, mut outbound_rx) = tokio::sync::mpsc::channel(8);
   let conn = DeviceConnection::new(
     fetched.clone(),
-    String::from("suite-device-public-key"),
+    test_public_key("suite-device-public-key"),
     None,
     TEST_IP,
     String::from("9.9.9"),
@@ -475,24 +475,28 @@ pub(super) async fn devices_suite() {
 }
 
 /// Device public key lists and the rotation self-ops: keys are
-/// normalized on write and any of them authenticates the device; a
-/// key belongs to one device (409 elsewhere); [AddDevicePublicKey]
-/// / [RetireOtherDevicePublicKeys] act on the calling device only,
-/// the retirement keeps only the key that signed it (404 when that
-/// key is already gone) and kicks only sessions admitted under a
-/// retired key; [UpdateDevice] replaces the list keeping the kept
-/// keys' stamps.
+/// validated and normalized on write (an Ed25519 public key, as pem
+/// or base64 spki, stored in the canonical form; anything else is
+/// refused, 400) and any of them authenticates the device; a key
+/// belongs to one device (409 elsewhere, in either form);
+/// [AddDevicePublicKey] / [RetireOtherDevicePublicKeys] act on the
+/// calling device only, the retirement keeps only the key that
+/// signed it (404 when that key is already gone) and kicks only
+/// sessions admitted under a retired key; [UpdateDevice] replaces
+/// the list keeping the kept keys' stamps. The public key given to
+/// [UpdateOnboardingKey] follows the same rule.
 ///
 /// [AddDevicePublicKey]: cicada_client::api::write::AddDevicePublicKey
 /// [RetireOtherDevicePublicKeys]: cicada_client::api::write::RetireOtherDevicePublicKeys
 /// [UpdateDevice]: cicada_client::api::write::UpdateDevice
+/// [UpdateOnboardingKey]: cicada_client::api::write::UpdateOnboardingKey
 pub(super) async fn device_keys_suite() {
   use axum::http::{HeaderMap, HeaderValue, StatusCode};
   use cicada_client::api::{
     read::GetDevicePublicKeyInfo,
     write::{
-      AddDevicePublicKey, CreateDevice, RetireOtherDevicePublicKeys,
-      UpdateDevice,
+      AddDevicePublicKey, CreateDevice, CreateOnboardingKey,
+      RetireOtherDevicePublicKeys, UpdateDevice, UpdateOnboardingKey,
     },
   };
   use mogh_auth_server::RequestAuthentication;
@@ -522,20 +526,82 @@ pub(super) async fn device_keys_suite() {
         .map(|k| k.public_key.clone())
         .collect::<Vec<_>>()
     };
+  // Keys with the same stamp list in the order of their strings,
+  // the database's (its collation) or, for the retired keys,
+  // Rust's: where stamps tie, the lists compare sorted.
+  let sorted = |keys: &[String]| {
+    let mut keys = keys.to_vec();
+    keys.sort();
+    keys
+  };
 
-  // ==== create: normalized, at least one ====
+  // The keys the device holds over the suite, and the other
+  // device's.
+  let [key_a, key_b, key_c, key_d, key_e] =
+    ["keys-a", "keys-b", "keys-c", "keys-d", "keys-e"]
+      .map(test_public_key);
+  let other_key = test_public_key("keys-other-pk");
+  let pem = test_public_key_pem;
+  // What is no device key, with what the 400 says: an X25519 key,
+  // and no key at all.
+  let x25519 = test_x25519_public_key();
+  let invalid = [
+    (
+      x25519.as_str(),
+      "Invalid public key: device keys are Ed25519 keys",
+    ),
+    ("not a key", "Invalid public key"),
+  ];
+  let refused = |err: mogh_error::Error, says: &str| {
+    assert_eq!(
+      err.status,
+      StatusCode::BAD_REQUEST,
+      "{:#}",
+      err.error
+    );
+    assert_eq!(err.error.to_string(), says);
+  };
+
+  // ==== create: validated, normalized, at least one ====
 
   let err = query::device::create_device(create("keys-none", &[" "]))
     .await
     .unwrap_err();
   assert_eq!(err.status, StatusCode::BAD_REQUEST);
+  // One entry that is no key refuses the device.
+  for (key, says) in invalid {
+    let err = query::device::create_device(create(
+      "keys-invalid",
+      &[&key_a, key],
+    ))
+    .await
+    .unwrap_err();
+    refused(err, says);
+  }
+  assert!(
+    query::device::list_all_devices(
+      &[String::from("keys-invalid")],
+      &[],
+      crate::db::sql::Page::default(),
+      crate::db::sql::Sort::default(),
+    )
+    .await
+    .unwrap()
+    .is_empty()
+  );
+  // One key however often it is given, and in whichever form: its
+  // pem is stored as the canonical string too.
   let device = query::device::create_device(create(
     "keys-device",
-    &[" keys-a ", "keys-a", "", "keys-b"],
+    &[&format!(" {key_a} "), &key_a, &pem(&key_a), "", &key_b],
   ))
   .await
   .unwrap();
-  assert_eq!(key_list(&device), ["keys-a", "keys-b"]);
+  let created_keys = key_list(&device);
+  assert_eq!(
+    sorted(&created_keys),
+    sorted(&[key_a.clone(), key_b.clone()])
+  );
   // Stamped with the device's creation.
   assert!(
     device
@@ -556,7 +622,7 @@ pub(super) async fn device_keys_suite() {
       &headers,
     )
   };
-  for key in ["keys-a", "keys-b"] {
+  for key in [key_a.as_str(), key_b.as_str()] {
     let authenticated = resolve(key).await.unwrap();
     assert!(
       matches!(&authenticated.client, Client::Device(d) if d.id.0 == device.id.0)
@@ -569,23 +635,29 @@ pub(super) async fn device_keys_suite() {
 
   // ==== a key belongs to one device ====
 
-  let err =
-    query::device::create_device(create("keys-other", &["keys-a"]))
-      .await
-      .unwrap_err();
-  let err = conflict_on_unique_violation(err);
-  assert_eq!(err.status, StatusCode::CONFLICT);
-  assert!(
-    format!("{:#}", err.error).contains("already registered"),
-    "{:#}",
-    err.error
-  );
+  // In either form: the pem of a registered key is that key.
+  for taken in [key_a.clone(), pem(&key_a)] {
+    let err =
+      query::device::create_device(create("keys-other", &[&taken]))
+        .await
+        .unwrap_err();
+    let err = conflict_on_unique_violation(err);
+    assert_eq!(err.status, StatusCode::CONFLICT);
+    assert!(
+      format!("{:#}", err.error).contains("already registered"),
+      "{:#}",
+      err.error
+    );
+  }
+  // Registered as its pem, the other device's key is stored as the
+  // canonical string.
   let other = query::device::create_device(create(
     "keys-other",
-    &["keys-other-pk"],
+    &[&pem(&other_key)],
   ))
   .await
   .unwrap();
+  assert_eq!(key_list(&other), [other_key.as_str()]);
 
   // ==== the self-ops ====
 
@@ -602,9 +674,9 @@ pub(super) async fn device_keys_suite() {
 
   // Not for users: admins set the list with UpdateDevice.
   let err = AddDevicePublicKey {
-    public_key: String::from("keys-c"),
+    public_key: key_c.clone(),
   }
-  .resolve(&args(admin.clone(), "keys-a"))
+  .resolve(&args(admin.clone(), &key_a))
   .await
   .unwrap_err();
   assert_eq!(err.status, StatusCode::FORBIDDEN);
@@ -612,26 +684,40 @@ pub(super) async fn device_keys_suite() {
   // Add: normalized, idempotent, a config change (updated_at).
   tokio::time::sleep(std::time::Duration::from_millis(10)).await;
   let updated = AddDevicePublicKey {
-    public_key: String::from(" keys-c "),
+    public_key: format!(" {key_c} "),
   }
-  .resolve(&args(device_client.clone(), "keys-a"))
+  .resolve(&args(device_client.clone(), &key_a))
   .await
   .unwrap();
-  assert_eq!(key_list(&updated), ["keys-a", "keys-b", "keys-c"]);
+  // The new key is the newest: listed last.
+  let mut with_c = created_keys.clone();
+  with_c.push(key_c.clone());
+  assert_eq!(key_list(&updated), with_c);
   assert!(updated.updated_at > device.updated_at);
   assert!(updated.public_keys[2].created_at > device.created_at);
+  // As its pem, it still is the key the device already has.
   let again = AddDevicePublicKey {
-    public_key: String::from("keys-c"),
+    public_key: pem(&key_c),
   }
-  .resolve(&args(device_client.clone(), "keys-a"))
+  .resolve(&args(device_client.clone(), &key_a))
   .await
   .unwrap();
-  assert_eq!(key_list(&again), ["keys-a", "keys-b", "keys-c"]);
-  // Another device's key: 409.
-  let err = AddDevicePublicKey {
-    public_key: String::from("keys-other-pk"),
+  assert_eq!(key_list(&again), with_c);
+  // No key: 400.
+  for (key, says) in invalid {
+    let err = AddDevicePublicKey {
+      public_key: String::from(key),
+    }
+    .resolve(&args(device_client.clone(), &key_a))
+    .await
+    .unwrap_err();
+    refused(err, says);
   }
-  .resolve(&args(device_client.clone(), "keys-a"))
+  // Another device's key (registered there as its pem): 409.
+  let err = AddDevicePublicKey {
+    public_key: other_key.clone(),
+  }
+  .resolve(&args(device_client.clone(), &key_a))
   .await
   .unwrap_err();
   assert_eq!(
@@ -640,7 +726,12 @@ pub(super) async fn device_keys_suite() {
   );
   assert_eq!(
     key_list(&query::device::get_device(&other.id.0).await.unwrap()),
-    ["keys-other-pk"]
+    [other_key.as_str()]
+  );
+  // None of the refused keys landed.
+  assert_eq!(
+    key_list(&query::device::get_device(&device.id.0).await.unwrap()),
+    with_c
   );
 
   // Key info: the signing key's own created_at (what a periphery's
@@ -653,15 +744,15 @@ pub(super) async fn device_keys_suite() {
     }),
   };
   let err = GetDevicePublicKeyInfo {}
-    .resolve(&read_args(admin.clone(), "keys-a"))
+    .resolve(&read_args(admin.clone(), &key_a))
     .await
     .unwrap_err();
   assert_eq!(err.status, StatusCode::FORBIDDEN);
   let info = GetDevicePublicKeyInfo {}
-    .resolve(&read_args(device_client.clone(), "keys-a"))
+    .resolve(&read_args(device_client.clone(), &key_a))
     .await
     .unwrap();
-  assert_eq!(info.public_key, "keys-a");
+  assert_eq!(info.public_key, key_a);
   assert_eq!(info.created_at, device.created_at);
   assert!(
     (0..60).contains(&info.age_seconds),
@@ -669,40 +760,40 @@ pub(super) async fn device_keys_suite() {
     info.age_seconds
   );
   let info = GetDevicePublicKeyInfo {}
-    .resolve(&read_args(device_client.clone(), "keys-c"))
+    .resolve(&read_args(device_client.clone(), &key_c))
     .await
     .unwrap();
-  assert_eq!(info.public_key, "keys-c");
+  assert_eq!(info.public_key, key_c);
   assert_eq!(info.created_at, again.public_keys[2].created_at);
 
   // Retire: every key but the signing one, so a key added
-  // meanwhile (keys-b stands in for one a key holder slipped in)
+  // meanwhile (key b stands in for one a key holder slipped in)
   // does not outlive the rotation along with the old key.
   let err = RetireOtherDevicePublicKeys {}
-    .resolve(&args(admin.clone(), "keys-c"))
+    .resolve(&args(admin.clone(), &key_c))
     .await
     .unwrap_err();
   assert_eq!(err.status, StatusCode::FORBIDDEN);
   let before = query::device::get_device(&device.id.0).await.unwrap();
   tokio::time::sleep(std::time::Duration::from_millis(10)).await;
   let retired = RetireOtherDevicePublicKeys {}
-    .resolve(&args(device_client.clone(), "keys-c"))
+    .resolve(&args(device_client.clone(), &key_c))
     .await
     .unwrap()
     .retired;
   assert_eq!(
     retired
       .iter()
-      .map(|k| k.public_key.as_str())
+      .map(|k| k.public_key.clone())
       .collect::<Vec<_>>(),
-    ["keys-a", "keys-b"]
+    sorted(&[key_a.clone(), key_b.clone()])
   );
   assert!(retired.iter().all(|k| k.created_at == device.created_at));
   let after = query::device::get_device(&device.id.0).await.unwrap();
-  assert_eq!(key_list(&after), ["keys-c"]);
+  assert_eq!(key_list(&after), [key_c.as_str()]);
   assert!(after.updated_at > before.updated_at);
   // The retired keys no longer authenticate.
-  for key in ["keys-a", "keys-b"] {
+  for key in [key_a.as_str(), key_b.as_str()] {
     assert_eq!(
       resolve(key).await.err().unwrap().status,
       StatusCode::UNAUTHORIZED
@@ -718,25 +809,25 @@ pub(super) async fn device_keys_suite() {
   // (the kick is on its way), and cannot strip the device of the
   // key it has left.
   let err = GetDevicePublicKeyInfo {}
-    .resolve(&read_args(device_client.clone(), "keys-a"))
+    .resolve(&read_args(device_client.clone(), &key_a))
     .await
     .unwrap_err();
   assert_eq!(err.status, StatusCode::NOT_FOUND);
   let err = RetireOtherDevicePublicKeys {}
-    .resolve(&args(device_client.clone(), "keys-a"))
+    .resolve(&args(device_client.clone(), &key_a))
     .await
     .unwrap_err();
   assert_eq!(err.status, StatusCode::NOT_FOUND);
   // Only the signing key left: a no-op.
   let retired = RetireOtherDevicePublicKeys {}
-    .resolve(&args(device_client.clone(), "keys-c"))
+    .resolve(&args(device_client.clone(), &key_c))
     .await
     .unwrap()
     .retired;
   assert!(retired.is_empty());
   let unchanged =
     query::device::get_device(&device.id.0).await.unwrap();
-  assert_eq!(key_list(&unchanged), ["keys-c"]);
+  assert_eq!(key_list(&unchanged), [key_c.as_str()]);
   assert_eq!(unchanged.updated_at, after.updated_at);
 
   // ==== the kick follows the retired keys ====
@@ -758,28 +849,28 @@ pub(super) async fn device_keys_suite() {
     conn
   };
   AddDevicePublicKey {
-    public_key: String::from("keys-d"),
+    public_key: key_d.clone(),
   }
-  .resolve(&args(device_client.clone(), "keys-c"))
+  .resolve(&args(device_client.clone(), &key_c))
   .await
   .unwrap();
   // A session on the kept key survives the others' retirement...
-  let current = connect("keys-c");
+  let current = connect(&key_c);
   RetireOtherDevicePublicKeys {}
-    .resolve(&args(device_client.clone(), "keys-c"))
+    .resolve(&args(device_client.clone(), &key_c))
     .await
     .unwrap();
   assert!(!current.is_cancelled());
   // ...while a session on a retired key is closed.
   AddDevicePublicKey {
-    public_key: String::from("keys-d"),
+    public_key: key_d.clone(),
   }
-  .resolve(&args(device_client.clone(), "keys-c"))
+  .resolve(&args(device_client.clone(), &key_c))
   .await
   .unwrap();
-  let retiring = connect("keys-d");
+  let retiring = connect(&key_d);
   RetireOtherDevicePublicKeys {}
-    .resolve(&args(device_client.clone(), "keys-c"))
+    .resolve(&args(device_client.clone(), &key_c))
     .await
     .unwrap();
   assert!(retiring.is_cancelled());
@@ -801,13 +892,31 @@ pub(super) async fn device_keys_suite() {
   .await
   .unwrap_err();
   assert_eq!(err.status, StatusCode::BAD_REQUEST);
+  // One entry that is no key refuses the list, which stays as it
+  // was.
+  for (key, says) in invalid {
+    let err = query::device::update_device(UpdateDevice {
+      id: device.id.clone(),
+      name: None,
+      public_keys: Some(vec![key_e.clone(), String::from(key)]),
+      enabled: None,
+      groups: None,
+      cidr_whitelist: None,
+      key_max_age_secs: None,
+    })
+    .await
+    .unwrap_err();
+    refused(err, says);
+  }
+  assert_eq!(
+    key_list(&query::device::get_device(&device.id.0).await.unwrap()),
+    [key_c.as_str()]
+  );
+  // The kept key is given as its pem: the key the device has.
   let updated = query::device::update_device(UpdateDevice {
     id: device.id.clone(),
     name: None,
-    public_keys: Some(vec![
-      String::from("keys-e"),
-      String::from("keys-c"),
-    ]),
+    public_keys: Some(vec![key_e.clone(), pem(&key_c)]),
     enabled: None,
     groups: None,
     cidr_whitelist: None,
@@ -816,7 +925,7 @@ pub(super) async fn device_keys_suite() {
   .await
   .unwrap();
   // Oldest first: the kept key keeps its stamp and leads.
-  assert_eq!(key_list(&updated), ["keys-c", "keys-e"]);
+  assert_eq!(key_list(&updated), [key_c.as_str(), key_e.as_str()]);
   assert_eq!(updated.public_keys[0].created_at, kept_stamp);
   assert!(updated.public_keys[1].created_at > kept_stamp);
   // Other fields untouched by a keys-only update.
@@ -832,27 +941,25 @@ pub(super) async fn device_keys_suite() {
   .await
   .unwrap();
   assert_eq!(listed.len(), 1);
-  assert_eq!(key_list(&listed[0]), ["keys-c", "keys-e"]);
+  assert_eq!(key_list(&listed[0]), [key_c.as_str(), key_e.as_str()]);
 
   // ==== delete returns the keys, and frees them ====
 
   let deleted = query::device::delete_device(device.id.0.clone())
     .await
     .unwrap();
-  assert_eq!(key_list(&deleted), ["keys-c", "keys-e"]);
+  assert_eq!(key_list(&deleted), [key_c.as_str(), key_e.as_str()]);
   assert!(
-    query::device::find_device_with_public_key(String::from(
-      "keys-c"
-    ))
-    .await
-    .unwrap()
-    .is_none()
+    query::device::find_device_with_public_key(key_c.clone())
+      .await
+      .unwrap()
+      .is_none()
   );
   let reused =
-    query::device::create_device(create("keys-reused", &["keys-c"]))
+    query::device::create_device(create("keys-reused", &[&key_c]))
       .await
       .unwrap();
-  assert_eq!(key_list(&reused), ["keys-c"]);
+  assert_eq!(key_list(&reused), [key_c.as_str()]);
   let deleted = query::device::batch_delete_devices(vec![
     reused.id.clone(),
     other.id.clone(),
@@ -861,4 +968,62 @@ pub(super) async fn device_keys_suite() {
   .unwrap();
   assert_eq!(deleted.len(), 2);
   assert!(deleted.iter().all(|d| d.public_keys.len() == 1));
+
+  // ==== an onboarding key's public key: the same rule ====
+
+  let onboarding = CreateOnboardingKey {
+    name: String::from("keys-onboarding"),
+    private_key: None,
+    enabled: true,
+    expires: 0,
+    device_key_max_age_secs: 0,
+    groups: None,
+    cidr_whitelist: None,
+  }
+  .resolve(&write_args(admin.clone()))
+  .await
+  .unwrap()
+  .created;
+  let set_public_key = |public_key: &str| UpdateOnboardingKey {
+    id: onboarding.id.clone(),
+    name: None,
+    public_key: Some(String::from(public_key)),
+    enabled: None,
+    groups: None,
+    cidr_whitelist: None,
+    device_key_max_age_secs: None,
+  };
+  for (key, says) in [
+    (
+      x25519.as_str(),
+      "Invalid public key: onboarding keys are Ed25519 keys",
+    ),
+    ("not a key", "Invalid public key"),
+    (" ", "An onboarding key's public key cannot be empty"),
+  ] {
+    let err = set_public_key(key)
+      .resolve(&write_args(admin.clone()))
+      .await
+      .unwrap_err();
+    refused(err, says);
+  }
+  // Refused: the key keeps the public key it had.
+  assert_eq!(
+    query::onboarding_key::get_onboarding_key(&onboarding.id.0)
+      .await
+      .unwrap()
+      .public_key,
+    onboarding.public_key
+  );
+  // Given as pem, stored as the canonical string, the one a request
+  // signed with the key names it by.
+  let onboarding_key = test_public_key("keys-onboarding");
+  let updated = set_public_key(&pem(&onboarding_key))
+    .resolve(&write_args(admin.clone()))
+    .await
+    .unwrap();
+  assert_eq!(updated.public_key, onboarding_key);
+  query::onboarding_key::delete_onboarding_key(onboarding.id.0)
+    .await
+    .unwrap();
 }

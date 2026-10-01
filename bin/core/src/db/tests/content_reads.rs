@@ -168,7 +168,7 @@ pub(super) async fn content_read_guard_suite() {
     query::device::create_device(
       cicada_client::api::write::CreateDevice {
         name: String::from("cread-device"),
-        public_keys: vec![String::from("cread-device-pk")],
+        public_keys: vec![test_public_key("cread-device-pk")],
         enabled: true,
         groups: vec![String::from("cread-group")],
         cidr_whitelist: Vec::new(),

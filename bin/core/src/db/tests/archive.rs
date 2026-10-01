@@ -95,7 +95,9 @@ pub(super) async fn batch_restore_suite() {
       query::device::create_device(
         cicada_client::api::write::CreateDevice {
           name: String::from("batch-restore-device"),
-          public_keys: vec![String::from("batch-restore-device-pk")],
+          public_keys: vec![test_public_key(
+            "batch-restore-device-pk",
+          )],
           enabled: true,
           groups: Vec::new(),
           cidr_whitelist: Vec::new(),
@@ -1711,7 +1713,7 @@ pub(super) async fn batch_delete_suite() {
     devices.push(
       query::device::create_device(CreateDevice {
         name: String::from(name),
-        public_keys: vec![format!("{name}-pk")],
+        public_keys: vec![test_public_key(&format!("{name}-pk"))],
         enabled: true,
         groups: Vec::new(),
         cidr_whitelist: Vec::new(),
