@@ -51,19 +51,19 @@ const PAGES: SidebarPage[][] = [
  * them for everyone else). */
 const ADMIN_PAGES: SidebarPage[] = [
   { label: "Users", to: "/users", icon: ICONS.User },
-  { label: "Devices", to: "/devices", icon: ICONS.Device },
-  {
-    label: "Onboarding Keys",
-    to: "/onboarding-keys",
-    icon: ICONS.OnboardingKey,
-  },
-  { label: "Policies", to: "/policies", icon: ICONS.Policy },
   {
     label: "Login",
     to: "/logins",
     icon: ICONS.LoginProvider,
     children: ["/login-providers", "/trusted-issuers"],
   },
+  { label: "Devices", to: "/devices", icon: ICONS.Device },
+  {
+    label: "Onboard",
+    to: "/onboarding-keys",
+    icon: ICONS.OnboardingKey,
+  },
+  { label: "Policies", to: "/policies", icon: ICONS.Policy },
   { label: "Logs", to: "/logs", icon: ICONS.Log },
 ];
 
@@ -86,7 +86,7 @@ export default function Sidebar({ close }: { close: () => void }) {
       mr="md"
     >
       {/* TOP AREA (scrolling) */}
-      <ScrollArea>
+      <ScrollArea scrollbars="y">
         <Stack gap="0.15rem" mr="md">
           {groups.map((pages, i) => (
             <Fragment key={pages[0].to}>
@@ -113,6 +113,16 @@ export default function Sidebar({ close }: { close: () => void }) {
           >
             Archive
           </SidebarLink>
+          {isAdmin && (
+            <SidebarLink
+              selected={root === "/supporter"}
+              to="/supporter"
+              icon={ICONS.Supporter}
+              close={close}
+            >
+              Supporter
+            </SidebarLink>
+          )}
         </Stack>
       </ScrollArea>
 

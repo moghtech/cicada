@@ -41,6 +41,8 @@ import {
   Fingerprint,
   Signature,
   Cpu,
+  Heart,
+  Bell,
 } from "lucide-react";
 
 export const ICONS = {
@@ -55,6 +57,7 @@ export const ICONS = {
   OnboardingKey: KeyRound,
   RecoveryKey: LifeBuoy,
   SigningKey: Signature,
+  Supporter: Heart,
   /** Core itself, the audit actor of its own work (the startup
    * sync of the workload users). */
   Core: Cpu,
@@ -75,6 +78,7 @@ export const ICONS = {
   SecretMapping: Waypoints,
   FilesystemProvider: FolderGit2,
   Log: ScrollText,
+  Notifications: Bell,
   Interpolation: SquareAsterisk,
   Permission: FileLock,
   Search,

@@ -1395,6 +1395,37 @@ CREATE INDEX secret_mappings_provider
 CREATE INDEX secret_mappings_name_trgm
   ON secret_mappings USING GIN (name gin_trgm_ops);
 
+-- The Mogh supporter key (mogh_supporter), set by a super admin over
+-- the supporter api: it is no config setting. Only one row.
+-- The key holds its instance private key: an app secret, in an
+-- envelope under the app key like users' TOTP secrets, and moved
+-- with them when the app key changes.
+CREATE TABLE supporter_key (
+  id               INTEGER PRIMARY KEY CHECK (id = 1),
+  encryption_key   UUID NOT NULL REFERENCES encryption_keys(id) ON DELETE RESTRICT,
+  data_key         TEXT NOT NULL,
+  data_key_nonce   TEXT NOT NULL,
+  data_data        TEXT NOT NULL,
+  data_data_nonce  TEXT NOT NULL,
+  created_at       TIMESTAMPTZ NOT NULL,
+  updated_at       TIMESTAMPTZ NOT NULL
+);
+
+-- The branding of an organization's supporter key: its icon, the
+-- icon's size, whether the icon stands alone, without the name, and
+-- whether icon and name take the place of the CICADA home button.
+-- Set by a super admin over the supporter api, and read by every
+-- user's browser. Only one row.
+-- Nothing in it is secret, so it is kept as it is (an uploaded icon
+-- is in it as a data url, up to about 350 KB). It outlives the key:
+-- the UI shows it only for a key it verified.
+CREATE TABLE supporter_branding (
+  id          INTEGER PRIMARY KEY CHECK (id = 1),
+  branding    JSONB NOT NULL,
+  created_at  TIMESTAMPTZ NOT NULL,
+  updated_at  TIMESTAMPTZ NOT NULL
+);
+
 -- The audit trail: one row per api request that writes, or whose
 -- read reveals protected content, recording who (actor), when,
 -- and what (method + the resource addressed). Requests addressing
@@ -1551,6 +1582,13 @@ CREATE INDEX logs_login ON logs(created_at) WHERE operation = 'Login';
 -- logs_created_at. The successful ones (failed = false) are the
 -- bulk of the trail and walk logs_created_at.
 CREATE INDEX logs_failed ON logs(created_at) WHERE error IS NOT NULL;
+-- The writes of the trail, newest first (ListLogs with operations
+-- among Create / Update / Archive / Delete): what the UI's topbar
+-- notifications poll. On an instance its devices mostly read from,
+-- the writes are a sliver of the trail, which a created_at walk
+-- reads past in full. Ascending, like logs_created_at.
+CREATE INDEX logs_writes ON logs(created_at)
+  WHERE operation IN ('Create', 'Update', 'Archive', 'Delete');
 
 -- Serves the terms filter, see the trigram indexes note up top.
 CREATE INDEX logs_search_trgm
@@ -1764,6 +1802,12 @@ CREATE TRIGGER secret_providers_updated_at
   FOR EACH ROW EXECUTE FUNCTION bump_updated_at();
 CREATE TRIGGER secret_mappings_updated_at
   BEFORE UPDATE ON secret_mappings
+  FOR EACH ROW EXECUTE FUNCTION bump_updated_at();
+CREATE TRIGGER supporter_key_updated_at
+  BEFORE UPDATE ON supporter_key
+  FOR EACH ROW EXECUTE FUNCTION bump_updated_at();
+CREATE TRIGGER supporter_branding_updated_at
+  BEFORE UPDATE ON supporter_branding
   FOR EACH ROW EXECUTE FUNCTION bump_updated_at();
 CREATE TRIGGER logs_updated_at
   BEFORE UPDATE ON logs

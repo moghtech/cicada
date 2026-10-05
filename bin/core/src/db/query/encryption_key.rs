@@ -177,7 +177,9 @@ const ENCRYPTION_KEY_IN_USE: &str = "SELECT
   OR EXISTS(SELECT 1 FROM login_providers
     WHERE encryption_key = $1)
   OR EXISTS(SELECT 1 FROM users
-    WHERE totp_encryption_key = $1)";
+    WHERE totp_encryption_key = $1)
+  OR EXISTS(SELECT 1 FROM supporter_key
+    WHERE encryption_key = $1)";
 
 /// Whether any active item references the key, see
 /// [ENCRYPTION_KEY_IN_USE]. Takes the executor: the delete asks
@@ -483,9 +485,9 @@ pub async fn key_provider_login_secret_guard(
 }
 
 /// The app secrets resting under another key than `key`: users'
-/// TOTP secrets and login providers' client secrets. The app key's
-/// health (`unrotated_app_secrets`): nonzero after a move onto it
-/// that did not finish.
+/// TOTP secrets, login providers' client secrets and the supporter
+/// key. The app key's health (`unrotated_app_secrets`): nonzero
+/// after a move onto it that did not finish.
 pub async fn count_unrotated_app_secrets(
   key: &EncryptionKeyId,
 ) -> mogh_error::Result<u32> {
@@ -495,7 +497,9 @@ pub async fn count_unrotated_app_secrets(
         WHERE totp_encryption_key IS NOT NULL \
           AND totp_encryption_key <> $1) \
       + (SELECT COUNT(*) FROM login_providers \
-        WHERE encryption_key IS NOT NULL AND encryption_key <> $1)",
+        WHERE encryption_key IS NOT NULL AND encryption_key <> $1) \
+      + (SELECT COUNT(*) FROM supporter_key \
+        WHERE encryption_key <> $1)",
   )
   .bind(id_uuid(key)?)
   .fetch_one(pool())

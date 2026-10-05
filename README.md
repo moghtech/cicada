@@ -1,6 +1,6 @@
 # Cicada 🦗
 
-Securely store and distribute sensitive configuration.
+Secure configuration distribution.
 
 🦗 [See the docs](https://mogh.tech/cicada)
 

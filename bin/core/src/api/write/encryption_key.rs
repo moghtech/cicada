@@ -1001,6 +1001,7 @@ impl Resolve<WriteArgs> for RotateEncryptionKey {
       // flag when `from` held it).
       login_providers: moved.login_providers,
       users: moved.users,
+      supporter_key: moved.supporter_key,
     })
   }
 }

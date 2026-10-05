@@ -115,6 +115,7 @@ impl Resolve<ReadArgs> for GetEncryptionKeyUsage {
       key_providers,
       login_providers,
       users,
+      supporter_key,
     ) = tokio::try_join!(
       query::encryption_key::encryption_key_in_use(pool(), &self.id),
       query::encryption_key::list_filesystems_by_encryption_key(
@@ -141,6 +142,7 @@ impl Resolve<ReadArgs> for GetEncryptionKeyUsage {
         &self.id
       ),
       query::user::list_users_by_totp_encryption_key(&self.id),
+      query::supporter_key::supporter_key_by_encryption_key(&self.id),
     )?;
     // The configuration is the super admins' (ListLoginProviders is
     // theirs); an admin sees where the secret rests, nothing else.
@@ -166,6 +168,7 @@ impl Resolve<ReadArgs> for GetEncryptionKeyUsage {
       key_providers,
       login_providers,
       users,
+      supporter_key: supporter_key.is_some(),
       in_use,
     })
   }

@@ -1,7 +1,8 @@
 import ActivityChart from "@/components/activity-chart";
-import { ACTOR_LABELS, LogsTable } from "@/components/logs-table";
+import { LogsTable } from "@/components/logs-table";
 import { useRead, useSetTitle, useUser } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
+import { ACTOR_LABELS } from "@/lib/log";
 import {
   Badge,
   Box,

@@ -401,6 +401,9 @@ pub struct RotateEncryptionKeyResponse {
   pub login_providers: u32,
   /// Number of users' TOTP secrets moved to the target key.
   pub users: u32,
+  /// Whether the supporter key set in the UI moved to the target
+  /// key (0 or 1).
+  pub supporter_key: u32,
 }
 
 //

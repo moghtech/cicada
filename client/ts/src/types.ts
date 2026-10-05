@@ -4791,6 +4791,11 @@ export interface GetEncryptionKeyUsageResponse {
 	/** Users whose TOTP secret is encrypted with this key. */
 	users: UserListItem[];
 	/**
+	 * Whether the supporter key set in the UI (`mogh_supporter`) is
+	 * encrypted with this key.
+	 */
+	supporter_key: boolean;
+	/**
 	 * Whether any active item references the key. The lists above
 	 * include archived items, which do not count: an active key can
 	 * be archived exactly when this is false.
@@ -6623,6 +6628,11 @@ export interface RotateEncryptionKeyResponse {
 	login_providers: number;
 	/** Number of users' TOTP secrets moved to the target key. */
 	users: number;
+	/**
+	 * Whether the supporter key set in the UI moved to the target
+	 * key (0 or 1).
+	 */
+	supporter_key: number;
 }
 
 /**

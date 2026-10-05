@@ -140,6 +140,16 @@ pub fn app() -> Router {
           cicada_client::MAX_HTTP_BODY_BYTES,
         )),
     )
+    // The supporter key api (mogh_supporter): the badge's signed key
+    // for every user, its management for super admins. Authenticated
+    // like the auth management api, whose credential hook checks a
+    // signed request's signature for a replay: the replay layer
+    // keeps it at hand, as for `/auth`.
+    .nest(
+      "/supporter",
+      mogh_supporter::server::router::<CicadaAuthImpl>()
+        .layer(axum::middleware::from_fn(crate::auth::replay::layer)),
+    )
     .nest("/user", user_router())
     .nest("/read", read::router())
     .nest("/write", write::router())

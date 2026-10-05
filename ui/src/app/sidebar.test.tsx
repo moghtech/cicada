@@ -58,16 +58,17 @@ describe("sidebar", () => {
       ["File Providers", "/filesystem-providers"],
       ["Encryption Keys", "/encryption-keys"],
       ["Key Providers", "/key-providers"],
-      ["Login", "/logins"],
       ["Users", "/users"],
+      ["Login", "/logins"],
       ["Devices", "/devices"],
-      ["Onboarding Keys", "/onboarding-keys"],
+      ["Onboard", "/onboarding-keys"],
       ["Policies", "/policies"],
       ["Logs", "/logs"],
       ["Archive", "/archive"],
+      ["Supporter", "/supporter"],
     ]);
-    // One divider between each of the five groups.
-    expect(screen.getAllByRole("separator")).toHaveLength(4);
+    // One divider between each of the six groups.
+    expect(screen.getAllByRole("separator")).toHaveLength(5);
     // No filesystems list: the sidebar reads nothing.
     expect(mocks.read).not.toHaveBeenCalled();
   });
@@ -90,7 +91,7 @@ describe("sidebar", () => {
       "Key Providers",
       "Archive",
     ]);
-    expect(screen.getAllByRole("separator")).toHaveLength(3);
+    expect(screen.getAllByRole("separator")).toHaveLength(4);
   });
 
   it.each([
@@ -107,7 +108,8 @@ describe("sidebar", () => {
     ["/login-providers/provider_1", "Login"],
     ["/trusted-issuers/issuer_1", "Login"],
     ["/logs", "Logs"],
-    ["/onboarding-keys/key_1", "Onboarding Keys"],
+    ["/supporter", "Supporter"],
+    ["/onboarding-keys/key_1", "Onboard"],
     ["/archive", "Archive"],
   ])("at %s selects %s alone", async (at, label) => {
     renderSidebar(at);

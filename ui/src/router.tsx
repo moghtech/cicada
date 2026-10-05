@@ -35,6 +35,7 @@ const OnboardingKey = lazy(() => import("@/pages/onboarding-key"));
 const Policies = lazy(() => import("@/pages/access/policies"));
 const Policy = lazy(() => import("@/pages/policy"));
 const Logs = lazy(() => import("@/pages/access/logs"));
+const Supporter = lazy(() => import("@/pages/supporter"));
 const Filesystems = lazy(() => import("@/pages/filesystems/filesystems"));
 const Node = lazy(() => import("@/pages/node"));
 const NodeRedirect = lazy(() => import("@/pages/node/redirect"));
@@ -113,6 +114,7 @@ export const Router = () => {
               <Route path="onboarding-keys" element={<OnboardingKeys />} />
               <Route path="policies" element={<Policies />} />
               <Route path="logs" element={<Logs />} />
+              <Route path="supporter" element={<Supporter />} />
             </Route>
             <Route
               path="login-providers/:loginProvider"

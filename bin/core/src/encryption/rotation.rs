@@ -35,7 +35,7 @@ use mogh_error::{
   anyhow::{Context as _, anyhow},
 };
 
-use crate::db::query;
+use crate::db::query::{self, supporter_key::SupporterKeyRow};
 
 use super::{envelope::rotate_encryption_key, keys::encryption_keys};
 
@@ -341,6 +341,37 @@ impl RotationRow for LoginProviderRecord {
   }
 }
 
+impl RotationRow for SupporterKeyRow {
+  const NOUN: &'static str = "supporter key";
+  fn name(&self) -> &str {
+    "supporter key"
+  }
+  fn associated_data(&self) -> &String {
+    &self.associated_data
+  }
+  fn encryption_key(&self) -> Option<&EncryptionKeyId> {
+    Some(&self.encryption_key)
+  }
+  async fn take_envelope(
+    &mut self,
+  ) -> mogh_error::Result<Option<EncryptedData>> {
+    Ok(self.data.take())
+  }
+  async fn write_if(
+    &self,
+    key: &EncryptionKeyId,
+    data: EncryptedData,
+    expected_key: &str,
+  ) -> mogh_error::Result<bool> {
+    query::supporter_key::update_supporter_key_if(
+      key,
+      data,
+      expected_key,
+    )
+    .await
+  }
+}
+
 impl RotationRow for UserRecord {
   const NOUN: &'static str = "user TOTP secret";
   fn name(&self) -> &str {
@@ -603,8 +634,8 @@ async fn rotate_all_onto_key<R: RotationRow>(
 }
 
 /// Move every app secret resting under another key onto `app_key`,
-/// the app key: users' TOTP secrets and login providers' client
-/// secrets. Same failure posture as [rotate_all_onto_key] (target
+/// the app key: users' TOTP secrets, login providers' client
+/// secrets and the supporter key. Same failure posture as [rotate_all_onto_key] (target
 /// usable first, per-row compare-and-swap, a failed row keeps its
 /// previous key and does not stop the run, a row written
 /// concurrently is skipped, never failed: its writer sealed it
@@ -628,24 +659,45 @@ pub async fn rotate_app_secrets_onto_key(
       app_key,
     )
     .await?;
-  move_listed_app_secrets(users, providers, app_key).await
+  let supporter_key =
+    query::supporter_key::supporter_key_off_key(app_key).await?;
+  move_app_secret_rows(users, providers, supporter_key, app_key).await
 }
 
 /// The move of [rotate_app_secrets_onto_key] over its listing (the
-/// app key checked usable already). Split out so the tests can
-/// hand it a listing that went stale.
+/// app key checked usable already), for the tests to hand it a
+/// listing that went stale.
+#[cfg(test)]
 pub(crate) async fn move_listed_app_secrets(
   users: Vec<UserRecord>,
   providers: Vec<LoginProviderRecord>,
   app_key: &EncryptionKeyId,
 ) -> mogh_error::Result<u32> {
-  let total = (users.len() + providers.len()) as u32;
+  move_app_secret_rows(users, providers, None, app_key).await
+}
+
+async fn move_app_secret_rows(
+  users: Vec<UserRecord>,
+  providers: Vec<LoginProviderRecord>,
+  supporter_key: Option<SupporterKeyRow>,
+  app_key: &EncryptionKeyId,
+) -> mogh_error::Result<u32> {
+  let supporter_key = supporter_key.into_iter().collect::<Vec<_>>();
+  let total =
+    (users.len() + providers.len() + supporter_key.len()) as u32;
   let mut moved = 0u32;
   let mut first_error: Option<mogh_error::Error> = None;
   move_app_secrets(users, app_key, &mut moved, &mut first_error)
     .await;
   move_app_secrets(providers, app_key, &mut moved, &mut first_error)
     .await;
+  move_app_secrets(
+    supporter_key,
+    app_key,
+    &mut moved,
+    &mut first_error,
+  )
+  .await;
   if let Some(e) = first_error {
     return Err(
       e.error
@@ -709,6 +761,8 @@ pub struct KeyContentsMoved {
   pub filesystem_providers: u32,
   pub login_providers: u32,
   pub users: u32,
+  /// The supporter key: 0 or 1.
+  pub supporter_key: u32,
 }
 
 /// Shared failure posture for the key-wide rotation sets, like
@@ -827,8 +881,8 @@ impl RotationTally {
 }
 
 /// Move every row holding data under `from` onto `to`: nodes,
-/// secrets, checkpoints, the four provider credential kinds and
-/// the users' TOTP secrets (the app secrets move along: when `from`
+/// secrets, checkpoints, the four provider credential kinds, the
+/// users' TOTP secrets and the supporter key (the app secrets move along: when `from`
 /// is the app key, the resolver has moved the flag onto `to`
 /// first). `dependent_key_providers` is the
 /// (already validated) list of key providers bootstrapped by
@@ -950,6 +1004,28 @@ pub async fn rotate_key_contents(
     tally.refuse(UserRecord::NOUN, users.len());
   } else {
     rotate_set(users, from, to, &mut tally, &mut moved.users).await;
+  }
+  // The supporter key, an app secret like the TOTP secrets: not a
+  // plain admin's to move off the app key either.
+  let supporter_key =
+    query::supporter_key::supporter_key_by_encryption_key(from)
+      .await?
+      .into_iter()
+      .collect::<Vec<_>>();
+  if !super_admin
+    && !supporter_key.is_empty()
+    && query::encryption_key::is_app_encryption_key(from).await?
+  {
+    tally.refuse(SupporterKeyRow::NOUN, supporter_key.len());
+  } else {
+    rotate_set(
+      supporter_key,
+      from,
+      to,
+      &mut tally,
+      &mut moved.supporter_key,
+    )
+    .await;
   }
 
   tally.finish(moved)

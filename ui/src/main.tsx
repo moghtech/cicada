@@ -3,7 +3,7 @@ import ReactDOM from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { Router } from "@/router";
 import { Notifications } from "@mantine/notifications";
-import { setAuthUrl, ThemeProvider } from "mogh_ui";
+import { setAuthUrl, setSupporterUrl, ThemeProvider } from "mogh_ui";
 
 import "@mantine/core/styles.css";
 // ‼️ import notifications styles after core package styles
@@ -21,6 +21,7 @@ const client = new QueryClient({
 });
 
 setAuthUrl(CICADA_BASE_URL + "/auth");
+setSupporterUrl(CICADA_BASE_URL + "/supporter");
 
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
   <React.StrictMode>

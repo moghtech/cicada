@@ -19,6 +19,7 @@ mod health;
 mod interpolate;
 mod permission;
 mod secret_providers;
+mod supporter;
 mod ws;
 
 async fn app() -> mogh_error::Result<()> {
@@ -108,6 +109,15 @@ async fn app() -> mogh_error::Result<()> {
       })?;
 
     db::init().await?;
+
+    // Init supporter key
+    mogh_supporter::server::init::<crate::auth::CicadaAuthImpl>()
+      .await
+      .map_err(|e| {
+        mogh_error::Error::msg(format!(
+          "[FATAL] Failed to load the supporter key | {e:#}"
+        ))
+      })?;
 
     // A stored public key which is no Ed25519 key can never sign a
     // request Core accepts. Its holder only sees a 401: say what

@@ -1,6 +1,5 @@
 import { keepPreviousData } from "@tanstack/react-query";
 import {
-  ColorIntention,
   DataTable,
   fmtUpperCamelcase,
   SearchInput,
@@ -30,126 +29,16 @@ import { TablePagination } from "@/components/pagination";
 import { requestErrorBody, useRead, useUser } from "@/lib/hooks";
 import { useListPage } from "@/lib/list";
 import { ICONS } from "@/lib/icons";
-
-const OPERATION_COLORS: Record<Types.LogOperation, ColorIntention> = {
-  Read: "Neutral",
-  Create: "Good",
-  Update: "Unknown",
-  Archive: "Warning",
-  Delete: "Critical",
-  Login: "Good",
-};
-
-const ACTOR_ICONS: Record<Types.ClientType, typeof ICONS.User> = {
-  User: ICONS.User,
-  Device: ICONS.Device,
-  OnboardingKey: ICONS.OnboardingKey,
-  RecoveryKey: ICONS.RecoveryKey,
-  System: ICONS.Core,
-};
-
-/** What kind of client an actor is, for display. System is Core's
- * own work outside any request (the startup sync of the workload
- * users), never a client. */
-export const ACTOR_LABELS: Record<Types.ClientType, string> = {
-  User: "User",
-  Device: "Device",
-  OnboardingKey: "Onboarding key",
-  RecoveryKey: "Recovery key",
-  System: "Core",
-};
-
-/** The System actor's tooltip, in place of a client id. */
-const SYSTEM_ACTOR_LABEL =
-  "Core's own work outside any request (the startup sync of the workload users)";
-
-const TARGET_ICONS: Record<Types.LogTargetKind, typeof ICONS.User> = {
-  Filesystem: ICONS.Filesystem,
-  Node: ICONS.File,
-  Secret: ICONS.Secret,
-  Environment: ICONS.Environment,
-  SecretProvider: ICONS.SecretProvider,
-  SecretMapping: ICONS.SecretMapping,
-  FilesystemProvider: ICONS.FilesystemProvider,
-  KeyProvider: ICONS.KeyProvider,
-  LoginProvider: ICONS.LoginProvider,
-  TrustedIssuer: ICONS.TrustedIssuer,
-  EncryptionKey: ICONS.EncryptionKey,
-  Checkpoint: ICONS.Checkpoint,
-  Policy: ICONS.Policy,
-  User: ICONS.User,
-  Device: ICONS.Device,
-  OnboardingKey: ICONS.OnboardingKey,
-  RecoveryKey: ICONS.RecoveryKey,
-  ApiKey: ICONS.Access,
-  ApiToken: ICONS.Access,
-  SigningKey: ICONS.SigningKey,
-};
-
-/** Where a target links: the resource's own page. Targets without
- * an id (creates recorded by name, failed finds) can't be routed —
- * node targets fall back to their owning filesystem, the rest
- * don't link. The resource may be deleted since; its page then
- * 404s. */
-function targetLink(target: Types.LogTarget): string | undefined {
-  const { id, name, filesystem } = target;
-  switch (target.kind) {
-    case Types.LogTargetKind.Filesystem:
-      return id ? `/filesystems/${id}` : undefined;
-    case Types.LogTargetKind.Node:
-      return id
-        ? `/nodes/${id}`
-        : filesystem
-          ? `/filesystems/${filesystem}`
-          : undefined;
-    case Types.LogTargetKind.Secret:
-      return id ? `/secrets/${id}` : undefined;
-    case Types.LogTargetKind.Environment:
-      // GetEnvironment resolves by id or name, so either routes.
-      return id
-        ? `/environments/${id}`
-        : name
-          ? `/environments/${encodeURIComponent(name)}`
-          : undefined;
-    case Types.LogTargetKind.SecretProvider:
-      return id ? `/secret-providers/${id}` : undefined;
-    case Types.LogTargetKind.SecretMapping:
-      return id ? `/secret-mappings/${id}` : undefined;
-    case Types.LogTargetKind.FilesystemProvider:
-      return id ? `/filesystem-providers/${id}` : undefined;
-    case Types.LogTargetKind.KeyProvider:
-      return id ? `/key-providers/${id}` : undefined;
-    case Types.LogTargetKind.EncryptionKey:
-      return id ? `/encryption-keys/${id}` : undefined;
-    case Types.LogTargetKind.Checkpoint:
-      return id ? `/checkpoints/${id}` : undefined;
-    case Types.LogTargetKind.Policy:
-      return id ? `/policies/${id}` : undefined;
-    case Types.LogTargetKind.User:
-      return id ? `/users/${id}` : undefined;
-    case Types.LogTargetKind.Device:
-      return id ? `/devices/${id}` : undefined;
-    case Types.LogTargetKind.OnboardingKey:
-      return id ? `/onboarding-keys/${id}` : undefined;
-    // Stored login providers and trusted issuers have pages, which
-    // take the Cicada id the record carries. The ones from the Core
-    // config are recorded by name: their pages are keyed by an auth
-    // id the record does not have, so they link to the Login page
-    // listing them.
-    case Types.LogTargetKind.LoginProvider:
-      return id ? `/login-providers/${id}` : "/logins";
-    case Types.LogTargetKind.TrustedIssuer:
-      return id ? `/trusted-issuers/${id}` : "/logins";
-    // Api keys, their tokens and signing keys only appear on their
-    // owner's profile, and recovery keys have no page of their own
-    // (the target is named after their device).
-    case Types.LogTargetKind.ApiKey:
-    case Types.LogTargetKind.ApiToken:
-    case Types.LogTargetKind.SigningKey:
-    case Types.LogTargetKind.RecoveryKey:
-      return undefined;
-  }
-}
+import {
+  ACTOR_ICONS,
+  actorLabel,
+  actorLink,
+  OPERATION_COLORS,
+  SYSTEM_ACTOR_LABEL,
+  TARGET_ICONS,
+  targetLabel,
+  targetLink,
+} from "@/lib/log";
 
 /** The environments the record concerns, under the target: a
  * secret's environment, an interpolated file read's environments
@@ -197,24 +86,6 @@ function EnvironmentBadges({
       ))}
     </Group>
   );
-}
-
-/** Where an actor links: the user / device / onboarding key page.
- * A recovery key has no page (its actor is named after the device
- * it recovered, the id is the key's), so it doesn't link, nor does
- * Core's own work (System). */
-function actorLink(actor: Types.LogActor): string | undefined {
-  switch (actor.kind) {
-    case Types.ClientType.User:
-      return `/users/${actor.id}`;
-    case Types.ClientType.Device:
-      return `/devices/${actor.id}`;
-    case Types.ClientType.OnboardingKey:
-      return `/onboarding-keys/${actor.id}`;
-    case Types.ClientType.RecoveryKey:
-    case Types.ClientType.System:
-      return undefined;
-  }
 }
 
 const OPERATIONS = new Set<string>(Object.values(Types.LogOperation));
@@ -540,10 +411,7 @@ export function LogsTable({
               const link = targetLink(target);
               return (
                 <Stack gap={4}>
-                  <Tooltip
-                    label={`${target.kind}${target.id ? ` (${target.id})` : ""}`}
-                    openDelay={500}
-                  >
+                  <Tooltip label={targetLabel(target)} openDelay={500}>
                     <Group
                       gap="xs"
                       wrap="nowrap"
@@ -585,16 +453,11 @@ export function LogsTable({
                   header: "Actor",
                   accessorFn: (log: Types.LogRecord) => log.actor.name,
                   cell: ({ row }: { row: { original: Types.LogRecord } }) => {
-                    const { kind, id } = row.original.actor;
-                    const Icon = ACTOR_ICONS[kind];
+                    const Icon = ACTOR_ICONS[row.original.actor.kind];
                     const link = actorLink(row.original.actor);
                     return (
                       <Tooltip
-                        label={
-                          kind === Types.ClientType.System
-                            ? SYSTEM_ACTOR_LABEL
-                            : `${ACTOR_LABELS[kind]} (${id})`
-                        }
+                        label={actorLabel(row.original.actor)}
                         openDelay={500}
                       >
                         <Group

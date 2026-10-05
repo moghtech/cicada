@@ -568,7 +568,8 @@ function usageTotal(usage: Types.GetEncryptionKeyUsageResponse) {
     usage.filesystem_providers.length +
     usage.key_providers.length +
     usage.login_providers.length +
-    usage.users.length
+    usage.users.length +
+    (usage.supporter_key ? 1 : 0)
   );
 }
 

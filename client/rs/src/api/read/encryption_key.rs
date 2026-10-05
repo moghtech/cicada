@@ -204,6 +204,9 @@ pub struct GetEncryptionKeyUsageResponse {
   pub login_providers: Vec<LoginProviderRecord>,
   /// Users whose TOTP secret is encrypted with this key.
   pub users: Vec<UserListItem>,
+  /// Whether the supporter key set in the UI (`mogh_supporter`) is
+  /// encrypted with this key.
+  pub supporter_key: bool,
   /// Whether any active item references the key. The lists above
   /// include archived items, which do not count: an active key can
   /// be archived exactly when this is false.
