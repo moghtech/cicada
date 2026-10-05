@@ -17,5 +17,5 @@ export const SUPPORTER_APP = "cicada";
  * old one is removed a few releases later.
  */
 export const SUPPORTER_ROOT_KEYS: RootKeys = Object.freeze([
-  "MCowBQYDK2VwAyEAA0C+/zwsmWjoQcVafxYRL4UW12sUDYwqKFHiKztcWF8=",
+  "MCowBQYDK2VwAyEASZ8iuxINsUCs1arjo/pDlkC9J0xj+Rb4ue4D+lPhnsk=",
 ]);

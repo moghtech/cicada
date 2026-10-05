@@ -38,7 +38,7 @@ use crate::{
 /// it with the id Mogh published. Rotation adds an entry, and the
 /// old one is removed a few releases later.
 const SUPPORTER_ROOT_KEYS: &[&str] =
-  &["MCowBQYDK2VwAyEAA0C+/zwsmWjoQcVafxYRL4UW12sUDYwqKFHiKztcWF8="];
+  &["MCowBQYDK2VwAyEASZ8iuxINsUCs1arjo/pDlkC9J0xj+Rb4ue4D+lPhnsk="];
 
 impl SupporterImpl for CicadaAuthImpl {
   fn supporter_app(&self) -> &'static str {
