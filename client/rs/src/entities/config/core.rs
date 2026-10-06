@@ -237,6 +237,12 @@ pub struct Env {
 
   /// Override `repo_cache_path`
   pub cicada_repo_cache_path: Option<String>,
+
+  /// Override `first_key_path`
+  pub cicada_first_key_path: Option<String>,
+  /// Override `skip_first_key_creation`
+  pub cicada_skip_first_key_creation: Option<bool>,
+
   /// Override `ui_path`
   pub cicada_ui_path: Option<String>,
   /// Override `ui_index_force_no_cache`
@@ -581,6 +587,26 @@ pub struct CoreConfig {
   #[serde(default = "default_repo_cache_path")]
   pub repo_cache_path: String,
 
+  // =============
+  // = FIRST KEY =
+  // =============
+  /// A new install (no encryption key yet, archived ones included)
+  /// gets its first encryption key when Core starts: a Disk key
+  /// named `Local`, holding the *Default* and *App Key* flags, with
+  /// its key file generated at this path (an existing file there
+  /// is adopted). It is a regular key afterwards. Back the file up
+  /// with the database, like any Disk key file: without it the
+  /// data under the key is unreadable.
+  /// Default: `/config/keys/local.ec`
+  #[serde(default = "default_first_key_path")]
+  pub first_key_path: String,
+
+  /// Skip creating the first encryption key. The install then has
+  /// no encryption key until an admin creates one.
+  /// Default: false
+  #[serde(default)]
+  pub skip_first_key_creation: bool,
+
   // =======
   // = DEV =
   // =======
@@ -597,6 +623,10 @@ pub struct CoreConfig {
 
 fn default_title() -> String {
   String::from("Cicada")
+}
+
+fn default_first_key_path() -> String {
+  String::from("/config/keys/local.ec")
 }
 
 fn default_repo_cache_path() -> String {
@@ -704,6 +734,8 @@ impl Default for CoreConfig {
       ssl_key_file: default_ssl_key_file(),
       ssl_cert_file: default_ssl_cert_file(),
       repo_cache_path: default_repo_cache_path(),
+      first_key_path: default_first_key_path(),
+      skip_first_key_creation: Default::default(),
       ui_path: default_ui_path(),
       ui_index_force_no_cache: Default::default(),
     }
@@ -765,6 +797,8 @@ impl CoreConfig {
       ssl_key_file: config.ssl_key_file,
       ssl_cert_file: config.ssl_cert_file,
       repo_cache_path: config.repo_cache_path,
+      first_key_path: config.first_key_path,
+      skip_first_key_creation: config.skip_first_key_creation,
       ui_path: config.ui_path,
       ui_index_force_no_cache: config.ui_index_force_no_cache,
     }

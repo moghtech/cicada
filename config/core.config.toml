@@ -609,6 +609,26 @@ unsafe_unsanitized_startup_config = false
 ## Default: /repo-cache
 repo_cache_path = "/repo-cache"
 
+#############
+# FIRST KEY #
+#############
+
+## A new install (no encryption key yet, archived ones included) gets
+## its first encryption key when Core starts: a Disk key named "Local",
+## holding the Default and App Key flags, with its key file generated
+## at this path (an existing file there is adopted). It is a regular
+## key afterwards. Back the file up with the database, like any Disk
+## key file: without it the data under the key is unreadable.
+## Env: CICADA_FIRST_KEY_PATH
+## Default: /config/keys/local.ec
+first_key_path = "/config/keys/local.ec"
+
+## Skip creating the first encryption key. The install then has no
+## encryption key until an admin creates one.
+## Env: CICADA_SKIP_FIRST_KEY_CREATION
+## Default: false
+skip_first_key_creation = false
+
 #######
 # DEV #
 #######

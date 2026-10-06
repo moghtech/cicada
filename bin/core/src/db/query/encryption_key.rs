@@ -375,6 +375,19 @@ pub async fn self_loading_encryption_keys(
   Ok(ids.into_iter().collect())
 }
 
+/// Whether any encryption key exists at all, archived ones
+/// included: a new install has none, which is when Core creates
+/// the first key ([create_first_key](crate::encryption::create_first_key)).
+pub async fn any_encryption_key() -> mogh_error::Result<bool> {
+  let any = sqlx::query_scalar::<_, bool>(
+    "SELECT EXISTS (SELECT 1 FROM encryption_keys)",
+  )
+  .fetch_one(pool())
+  .await
+  .context("Failed to query whether any encryption key exists")?;
+  Ok(any)
+}
+
 /// Whether the key holds the app flag. False for an unknown or
 /// malformed id (neither is ever loaded).
 pub async fn is_app_encryption_key(
@@ -613,9 +626,11 @@ pub struct CreateEncryptionKeyQuery {
   pub kms: bool,
 }
 
-pub async fn create_encryption_key(
+/// The insert of a new key's row, the flags included: the caller
+/// sees to the flags' current holders.
+fn encryption_key_insert(
   body: CreateEncryptionKeyQuery,
-) -> mogh_error::Result<EncryptionKeyRecord> {
+) -> InsertBuilder {
   let mut insert = InsertBuilder::new("encryption_keys");
   set_fields!(insert, body: {
     name,
@@ -632,7 +647,38 @@ pub async fn create_encryption_key(
   insert.set("is_default", body.default);
   insert.set("is_app", body.app);
   insert.set("is_kms", body.kms);
+  insert
+}
+
+/// The first encryption key of a new install
+/// ([create_first_key](crate::encryption::create_first_key)):
+/// inserted only while no encryption key exists at all, archived
+/// ones included, which the insert checks itself, so a key created
+/// in between is never robbed of a flag (as
+/// [create_encryption_key] would, taking the flag off its holder).
+/// `None` when a key exists; a key committed concurrently with a
+/// name or flag this one carries is a unique violation, mapped to
+/// 409 by the caller (`conflict_on_unique_violation`).
+pub async fn create_first_encryption_key(
+  body: CreateEncryptionKeyQuery,
+) -> mogh_error::Result<Option<EncryptionKeyRecord>> {
+  let mut insert = encryption_key_insert(body);
+  insert.only_if("NOT EXISTS (SELECT 1 FROM encryption_keys)");
+  insert
+    .fetch_created_opt(pool())
+    .await
+    .context("Failed to create the first EncryptionKey on database")?
+    .as_ref()
+    .map(encryption_key_record)
+    .transpose()
+}
+
+pub async fn create_encryption_key(
+  body: CreateEncryptionKeyQuery,
+) -> mogh_error::Result<EncryptionKeyRecord> {
   let provider = body.provider;
+  let (default, app) = (body.default, body.app);
+  let insert = encryption_key_insert(body);
   let mut tx = pool()
     .begin()
     .await
@@ -645,10 +691,10 @@ pub async fn create_encryption_key(
   }
   // Only one key can hold each flag (partial unique indexes), so
   // creating the new holder takes the flag off the current one.
-  if body.default {
+  if default {
     clear_key_flag(&mut tx, KeyFlag::Default, None).await?;
   }
-  if body.app {
+  if app {
     clear_key_flag(&mut tx, KeyFlag::App, None).await?;
   }
   let encryption_key = insert

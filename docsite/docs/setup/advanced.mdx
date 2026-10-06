@@ -258,6 +258,10 @@ Losing or changing the key is harmless: without the file, Core generates a new k
 
 An empty key, an existing empty key file, or a key that is not an X25519 key stops Core at startup. Delete an empty key file for Core to generate a key. A key given inline is read as PEM or base64 PKCS#8 (`openssl genpkey -algorithm X25519`), and a value of 32 characters or fewer as the raw key bytes.
 
+## First encryption key
+
+A new install gets its first [encryption key](../encryption.md#the-first-key) when Core starts with no key at all: a Disk key named **Local**, holding the *Default* and *App Key* flags, with its key file generated at `first_key_path` (`CICADA_FIRST_KEY_PATH`, default `/config/keys/local.ec`). Unlike Core's key pair, that file matters: it is the only copy of the key's material, so the `keys` volume is part of your [backup](./backup.md). Set `skip_first_key_creation = true` (`CICADA_SKIP_FIRST_KEY_CREATION`) to start without one and create the keys yourself, for example when every key is to live on a KMS from the start.
+
 ## Database
 
 ```toml

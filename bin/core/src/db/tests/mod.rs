@@ -52,6 +52,7 @@ mod encryption_keys;
 mod endpoint_reentry;
 mod environments;
 mod filesystem_providers;
+mod first_key;
 mod folder_sync;
 mod followups;
 mod guards;
@@ -88,6 +89,7 @@ use encryption_keys::*;
 use endpoint_reentry::*;
 use environments::*;
 use filesystem_providers::*;
+use first_key::*;
 use folder_sync::*;
 use followups::*;
 use guards::*;
@@ -483,6 +485,9 @@ async fn full_db_suite(pool: PgPool) {
   // bought ~1 MiB, no more). `.cargo/config.toml` reserves 16 MiB
   // per test thread instead, so suites can keep growing.
 
+  // First: it needs the empty encryption_keys table of a new
+  // install.
+  first_key_suite().await;
   bootstrap_race_suite().await;
   users_suite().await;
   let encryption_key = encryption_keys_suite().await;

@@ -16,7 +16,7 @@ use cicada_client::entities::{
 use dashmap::DashMap;
 use mogh_encryption::{BASE64URL, Cipher, Key, Zeroizing, aead};
 use mogh_error::{
-  AddStatusCodeError as _, StatusCode,
+  AddStatusCode as _, AddStatusCodeError as _, StatusCode,
   anyhow::{Context as _, anyhow},
 };
 use tokio::sync::Mutex;
@@ -599,6 +599,168 @@ pub async fn initialize_encryption_keys() {
   }
 }
 
+/// The verification blob of a new key: random bytes, stored encoded
+/// beside their encryption under the key (`verification`,
+/// `verification_encrypted`, `verification_nonce` on the row), for
+/// [verify_master_key] to check submitted material against.
+pub fn new_verification(
+  key: &Key,
+  cipher: EncryptionKeyCipher,
+) -> mogh_error::anyhow::Result<(
+  String,
+  mogh_encryption::EncryptedData,
+)> {
+  let verification: [u8; 32] = rand::random();
+  let encrypted =
+    aead::encrypt(&verification, key, &(), cipher_of(cipher))?;
+  Ok((BASE64URL.encode(&verification), encrypted))
+}
+
+/// An existing key store (a Disk key file, a remote location) is
+/// the source of truth: decode what it holds (400 when `what` does
+/// not hold a key) and refuse a provided key that differs (400).
+/// Returns the key with its encoding, as stored.
+pub fn adopt_existing_key(
+  what: &str,
+  existing: &str,
+  provided: Option<&Key>,
+) -> mogh_error::Result<(Key, Zeroizing<String>)> {
+  let encoded = Zeroizing::new(existing.trim().to_string());
+  let existing = decode_master_key(&encoded)
+    .with_context(|| {
+      format!("{what} does not hold a base64url encoded key")
+    })
+    .status_code(StatusCode::BAD_REQUEST)?;
+  if provided.is_some_and(|provided| *provided != existing) {
+    return Err(
+      anyhow!(
+        "{what} already holds a key that does not match the provided key"
+      )
+      .status_code(StatusCode::BAD_REQUEST),
+    );
+  }
+  Ok((existing, encoded))
+}
+
+/// A Disk key's file, read or created by [read_or_create_key_file].
+pub struct KeyFile {
+  /// The key the file holds, to verify against.
+  pub key: Key,
+  /// Its encoding, as the file holds it.
+  pub encoded: Zeroizing<String>,
+  /// Whether this call created the file (else it adopted the key
+  /// an existing file held).
+  pub created: bool,
+}
+
+/// The key file of a Disk key at `path`: read and adopted when it
+/// exists (the file is the source of truth, and a `provided` key
+/// must match it, 400), else created holding `key`, owner-only and
+/// never over an existing file. The file appears complete or not
+/// at all (written beside the path, then linked into place), so a
+/// reader never sees a half-written key, and two creators racing
+/// for one path (two Cores starting on a shared volume) both end
+/// up with the one key: the create that finds the file published
+/// in between adopts it.
+pub async fn read_or_create_key_file(
+  path: &str,
+  key: Key,
+  provided: bool,
+) -> mogh_error::Result<KeyFile> {
+  let adopt = |contents: Zeroizing<String>| {
+    adopt_existing_key(
+      "The key file at path",
+      &contents,
+      provided.then_some(&key),
+    )
+    .map(|(key, encoded)| KeyFile {
+      key,
+      encoded,
+      created: false,
+    })
+  };
+  match tokio::fs::read_to_string(path).await {
+    Ok(contents) => adopt(Zeroizing::new(contents)),
+    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+      let encoded = key.to_base64url();
+      match write_key_file(path, &encoded).await {
+        Ok(()) => Ok(KeyFile {
+          key,
+          encoded,
+          created: true,
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+          let contents = tokio::fs::read_to_string(path)
+            .await
+            .context("Failed to read key file at path")?;
+          adopt(Zeroizing::new(contents))
+        }
+        Err(e) => Err(
+          mogh_error::anyhow::Error::from(e)
+            .context("Failed to create key file at path")
+            .into(),
+        ),
+      }
+    }
+    Err(e) => Err(
+      mogh_error::anyhow::Error::from(e)
+        .context("Failed to read key file at path")
+        .into(),
+    ),
+  }
+}
+
+/// Writes a new key file, readable by the owner only and never over
+/// an existing file (`AlreadyExists` when one is there). The key
+/// goes to a temporary file beside the path first, synced, then
+/// into place by a hard link, which fails rather than replace, so
+/// the path only ever holds a complete key file: a concurrent
+/// reader sees none or the whole, and a crash leaves at worst a
+/// stray `.tmp` beside it, never an empty key file at the path.
+/// Where the filesystem has no hard links, a rename does, after a
+/// check for an existing file.
+async fn write_key_file(
+  path: &str,
+  encoded_key: &str,
+) -> std::io::Result<()> {
+  use tokio::io::AsyncWriteExt as _;
+  let tmp = format!("{path}.{}.tmp", uuid::Uuid::new_v4().simple());
+  let mut options = tokio::fs::OpenOptions::new();
+  options.write(true).create_new(true);
+  #[cfg(unix)]
+  options.mode(0o600);
+  let written = async {
+    let mut file = options.open(&tmp).await?;
+    file.write_all(encoded_key.as_bytes()).await?;
+    file.sync_all().await?;
+    drop(file);
+    match tokio::fs::hard_link(&tmp, path).await {
+      Ok(()) => Ok(()),
+      Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+        Err(e)
+      }
+      // No hard links here (some network and FUSE filesystems):
+      // the best left is a rename after a look.
+      Err(_) => match tokio::fs::metadata(path).await {
+        Ok(_) => Err(std::io::Error::new(
+          std::io::ErrorKind::AlreadyExists,
+          "key file exists",
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+          tokio::fs::rename(&tmp, path).await
+        }
+        Err(e) => Err(e),
+      },
+    }
+  }
+  .await;
+  // The temporary file is gone either way: linked into place and
+  // left behind, renamed away (nothing to remove), or never
+  // published.
+  let _ = tokio::fs::remove_file(&tmp).await;
+  written
+}
+
 /// Verify candidate master key material by decrypting the stored
 /// verification blob and comparing to the stored verification bytes.
 pub fn verify_master_key(
@@ -698,5 +860,98 @@ mod tests {
         assert!(!message.contains(encoded), "{message}");
       }
     }
+  }
+
+  /// A key file is created once, complete and owner-only, and
+  /// adopted ever after: a second creator gets the first key, a
+  /// provided key that differs is refused, and the publish leaves
+  /// nothing beside the file.
+  #[tokio::test]
+  async fn key_file_is_created_once_then_adopted() {
+    let dir = std::env::temp_dir().join(format!(
+      "cicada-key-file-test-{}",
+      uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("local.ec");
+    let path = path.to_str().unwrap();
+
+    // Key is not Clone (it zeroizes): the test keeps the encoding
+    // and decodes it where it needs the key again.
+    let first = Key::generate();
+    let first_encoded = first.to_base64url();
+    let first = || decode_master_key(&first_encoded).unwrap();
+    let created =
+      read_or_create_key_file(path, first(), false).await.unwrap();
+    assert!(created.created);
+    assert_eq!(created.key, first());
+    assert_eq!(
+      std::fs::read_to_string(path).unwrap(),
+      created.encoded.as_str()
+    );
+    #[cfg(unix)]
+    {
+      use std::os::unix::fs::PermissionsExt as _;
+      let mode =
+        std::fs::metadata(path).unwrap().permissions().mode();
+      assert_eq!(mode & 0o777, 0o600);
+    }
+    // Only the key file is left in the directory: the temporary
+    // file was linked into place and removed.
+    let entries: Vec<_> = std::fs::read_dir(&dir)
+      .unwrap()
+      .map(|entry| entry.unwrap().file_name())
+      .collect();
+    assert_eq!(entries, vec![std::ffi::OsString::from("local.ec")]);
+
+    // A second creator (another Core on the volume) adopts the
+    // file's key and keeps the file as it is.
+    let second = Key::generate();
+    let adopted =
+      read_or_create_key_file(path, second, false).await.unwrap();
+    assert!(!adopted.created);
+    assert_eq!(adopted.key, first());
+    assert_eq!(adopted.encoded, created.encoded);
+    // The race arm: the file appearing after the read found none
+    // is an AlreadyExists at the write, and no temporary file
+    // stays behind either way.
+    let err = write_key_file(path, "whatever").await.unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    assert_eq!(
+      std::fs::read_to_string(path).unwrap(),
+      created.encoded.as_str(),
+      "the existing file is never replaced"
+    );
+
+    // A provided key must be the file's key.
+    let err = read_or_create_key_file(path, Key::generate(), true)
+      .await
+      .err()
+      .expect("a differing provided key is refused");
+    assert_eq!(err.status, StatusCode::BAD_REQUEST);
+    assert!(
+      format!("{:#}", err.error).contains("does not match"),
+      "{:#}",
+      err.error
+    );
+    let same =
+      read_or_create_key_file(path, first(), true).await.unwrap();
+    assert!(!same.created);
+    assert_eq!(same.key, first());
+
+    // A file holding no key is refused as such.
+    std::fs::write(path, "not a key").unwrap();
+    let err = read_or_create_key_file(path, Key::generate(), false)
+      .await
+      .err()
+      .expect("a file holding no key is refused");
+    assert_eq!(err.status, StatusCode::BAD_REQUEST);
+    assert!(
+      format!("{:#}", err.error).contains("does not hold"),
+      "{:#}",
+      err.error
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
   }
 }

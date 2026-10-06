@@ -423,6 +423,7 @@ pub struct InsertBuilder {
   columns: Vec<&'static str>,
   binds: Vec<BindFn>,
   on_conflict: Option<&'static str>,
+  only_if: Option<&'static str>,
   returning: String,
 }
 
@@ -440,6 +441,7 @@ impl InsertBuilder {
       columns: Vec::new(),
       binds: Vec::new(),
       on_conflict: None,
+      only_if: None,
       returning: String::from("*"),
     };
     let now = chrono::Utc::now();
@@ -479,6 +481,16 @@ impl InsertBuilder {
     self
   }
 
+  /// A condition the insert itself evaluates (`INSERT ... SELECT
+  /// ... WHERE clause` in place of `VALUES`), so a pre-check and
+  /// the insert cannot race: the row is inserted only while the
+  /// clause holds, in the statement's own snapshot. Read the
+  /// result with [InsertBuilder::fetch_created_opt].
+  pub fn only_if(&mut self, clause: &'static str) -> &mut Self {
+    self.only_if = Some(clause);
+    self
+  }
+
   /// Runs `INSERT INTO table (cols...) VALUES (...) RETURNING *`
   /// and returns the created row.
   pub async fn fetch_created<'e, E>(
@@ -488,6 +500,23 @@ impl InsertBuilder {
   where
     E: sqlx::Executor<'e, Database = Postgres>,
   {
+    self.build().build().fetch_one(executor).await
+  }
+
+  /// [InsertBuilder::fetch_created] for an insert that may insert
+  /// nothing (an [InsertBuilder::only_if] clause that did not
+  /// hold): `None` then.
+  pub async fn fetch_created_opt<'e, E>(
+    self,
+    executor: E,
+  ) -> sqlx::Result<Option<PgRow>>
+  where
+    E: sqlx::Executor<'e, Database = Postgres>,
+  {
+    self.build().build().fetch_optional(executor).await
+  }
+
+  fn build(self) -> QueryBuilder<Postgres> {
     let mut qb = QueryBuilder::<Postgres>::new("INSERT INTO ");
     qb.push(self.table).push(" (");
     for (i, col) in self.columns.iter().enumerate() {
@@ -496,19 +525,30 @@ impl InsertBuilder {
       }
       qb.push(*col);
     }
-    qb.push(") VALUES (");
+    qb.push(if self.only_if.is_some() {
+      ") SELECT "
+    } else {
+      ") VALUES ("
+    });
     for (i, bind) in self.binds.into_iter().enumerate() {
       if i > 0 {
         qb.push(", ");
       }
       bind(&mut qb);
     }
-    qb.push(")");
+    match self.only_if {
+      Some(clause) => {
+        qb.push(" WHERE ").push(clause);
+      }
+      None => {
+        qb.push(")");
+      }
+    }
     if let Some(clause) = self.on_conflict {
       qb.push(" ").push(clause);
     }
     qb.push(" RETURNING ").push(self.returning.as_str());
-    qb.build().fetch_one(executor).await
+    qb
   }
 }
 

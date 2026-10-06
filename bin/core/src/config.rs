@@ -375,6 +375,12 @@ fn apply_env_overrides(env: Env, config: CoreConfig) -> CoreConfig {
     repo_cache_path: env
       .cicada_repo_cache_path
       .unwrap_or(config.repo_cache_path),
+    first_key_path: env
+      .cicada_first_key_path
+      .unwrap_or(config.first_key_path),
+    skip_first_key_creation: env
+      .cicada_skip_first_key_creation
+      .unwrap_or(config.skip_first_key_creation),
     ui_path: env.cicada_ui_path.unwrap_or(config.ui_path),
     ui_index_force_no_cache: env
       .cicada_ui_index_force_no_cache

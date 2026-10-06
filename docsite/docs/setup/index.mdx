@@ -20,7 +20,7 @@ wget -P cicada https://raw.githubusercontent.com/moghtech/cicada/main/compose/co
 docker compose -p cicada -f cicada/core.compose.yaml up -d
 ```
 
-Core listens on port `9220`, creating the database if it doesn't exist and running migrations on startup, so there is no separate database setup step.
+Core listens on port `9220`, creating the database if it doesn't exist and running migrations on startup, so there is no separate database setup step. On its first start Core also creates the install's first [encryption key](../encryption.md#the-first-key), a Disk key named **Local** whose key file lands on the `keys` volume (`/config/keys/local.ec`), so everything can be stored from the first login on. The volume is part of your [backup](./backup.md) from then on.
 
 The image ships a healthcheck. `ccore --health` probes Core's own API (`/version` on the configured port) and reports healthy once it answers, after migrations have run. Other containers wait on it with `depends_on: cicada-core: condition: service_healthy`. It covers only Core itself, not the database or the providers behind it, so an outage there does not make the orchestrator cycle the container.
 
@@ -42,9 +42,9 @@ The example compose enables `CICADA_LOCAL_AUTH` (username/password). OAuth (GitH
 
 ## Next steps
 
-1. **Create an encryption key.** Everything stored is [encrypted at rest](../encryption.md) under a named key. Create a Memory key and store the returned material safely, since you re-enter it after every Core restart.
-2. **Create a filesystem and secrets.** Define your [config files](../filesystems.md) and [secrets](../secrets.md) in the UI.
-3. **Connect a device.** Install the Periphery agent and mount your filesystems, as described in [Connect Devices](./connect-devices.mdx).
+1. **Create a filesystem and secrets.** Define your [config files](../filesystems.md) and [secrets](../secrets.md) in the UI. Everything stored is [encrypted at rest](../encryption.md) under a named key, the **Local** key Core created on its first start unless you choose another.
+2. **Connect a device.** Install the Periphery agent and mount your filesystems, as described in [Connect Devices](./connect-devices.mdx).
+3. **Choose where your keys live.** The Local key's file sits on the Core host. For material that never touches it, create a Memory key (re-entered after every restart) or a key on a [KMS](../encryption.md#key-providers), and move everything onto it with a [bulk move](../encryption.md#rotation).
 
 ```mdx-code-block
 import DocCardList from '@theme/DocCardList';

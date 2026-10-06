@@ -10,7 +10,7 @@ use cicada_client::{
     },
   },
 };
-use mogh_encryption::{BASE64URL, Key, Zeroizing, aead};
+use mogh_encryption::{Key, Zeroizing};
 use mogh_error::anyhow::{Context as _, anyhow};
 use mogh_error::{AddStatusCode, AddStatusCodeError};
 use mogh_resolver::Resolve;
@@ -21,13 +21,14 @@ use crate::{
   },
   db::query::{self, encryption_key::CreateEncryptionKeyQuery},
   encryption::{
-    convert_encryption_key, decode_master_key,
+    adopt_existing_key, convert_encryption_key, decode_master_key,
     encryption_key_entities, encryption_key_entity, encryption_keys,
     into_plain, is_not_initialized,
     key_provider::{
       active_key_provider, ensure_bootstrap_key,
       resolve_provider_credential,
     },
+    new_verification, read_or_create_key_file,
     rotate_app_secrets_onto_key,
   },
 };
@@ -162,32 +163,6 @@ async fn external_key_provider(
     )
     .status_code(StatusCode::BAD_REQUEST)?;
   active_key_provider(&id).await.map(Some)
-}
-
-/// An existing remote key is the source of truth, mirroring Disk
-/// key files: decode it (400 when `what` does not hold a key) and
-/// refuse a provided key that differs (400). Returns the key with
-/// its encoding, as stored remotely.
-fn adopt_existing_key(
-  what: &str,
-  existing: &str,
-  provided: Option<&Key>,
-) -> mogh_error::Result<(Key, Zeroizing<String>)> {
-  let encoded = Zeroizing::new(existing.trim().to_string());
-  let existing = decode_master_key(&encoded)
-    .with_context(|| {
-      format!("{what} does not hold a base64url encoded key")
-    })
-    .status_code(StatusCode::BAD_REQUEST)?;
-  if provided.is_some_and(|provided| *provided != existing) {
-    return Err(
-      anyhow!(
-        "{what} already holds a key that does not match the provided key"
-      )
-      .status_code(StatusCode::BAD_REQUEST),
-    );
-  }
-  Ok((existing, encoded))
 }
 
 const PATH_REQUIRED_VAULT: &str = "Keys on a Vault provider require 'path' (KV v2 location, `mount/sub/path`)";
@@ -447,39 +422,20 @@ impl Resolve<WriteArgs> for CreateEncryptionKey {
           .as_deref()
           .context("Disk kind requires 'path' to a key file on the Core host")
           .status_code(StatusCode::BAD_REQUEST)?;
-        match tokio::fs::read_to_string(path).await {
-          Ok(contents) => {
-            // An existing key file is the source of truth.
-            let contents = Zeroizing::new(contents);
-            (key, encoded_key) = adopt_existing_key(
-              "The key file at path",
-              &contents,
-              provided_key.is_some().then_some(&key),
-            )?;
-          }
-          Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            write_key_file(path, &encoded_key).await?;
-          }
-          Err(e) => {
-            return Err(
-              mogh_error::anyhow::Error::from(e)
-                .context("Failed to read key file at path")
-                .into(),
-            );
-          }
-        }
+        // An existing key file is the source of truth.
+        let key_file =
+          read_or_create_key_file(path, key, provided_key.is_some())
+            .await?;
+        (key, encoded_key) = (key_file.key, key_file.encoded);
       }
     }
-    let verification: [u8; 32] = rand::random();
-    let mogh_encryption::EncryptedData {
-      data: verification_encrypted,
-      nonce: verification_nonce,
-    } = aead::encrypt(
-      &verification,
-      &key,
-      &(),
-      crate::encryption::cipher_of(cipher),
-    )?;
+    let (
+      verification,
+      mogh_encryption::EncryptedData {
+        data: verification_encrypted,
+        nonce: verification_nonce,
+      },
+    ) = new_verification(&key, cipher)?;
     let mut encryption_key =
       query::encryption_key::create_encryption_key(
         CreateEncryptionKeyQuery {
@@ -493,7 +449,7 @@ impl Resolve<WriteArgs> for CreateEncryptionKey {
             .map(|p| crate::db::sql::id_uuid(&p.id))
             .transpose()?,
           key_id,
-          verification: BASE64URL.encode(&verification),
+          verification,
           verification_encrypted,
           verification_nonce,
           default: self.default,
@@ -557,27 +513,6 @@ async fn verify_key_file(
     "Key file at path does not hold this encryption key's material",
   )
   .status_code(StatusCode::BAD_REQUEST)?;
-  Ok(())
-}
-
-/// Write a fresh Disk key file, readable only by the Core process user.
-async fn write_key_file(
-  path: &str,
-  encoded_key: &str,
-) -> mogh_error::Result<()> {
-  use tokio::io::AsyncWriteExt as _;
-  let mut options = tokio::fs::OpenOptions::new();
-  options.write(true).create_new(true);
-  #[cfg(unix)]
-  options.mode(0o600);
-  let mut file = options
-    .open(path)
-    .await
-    .context("Failed to create key file at path")?;
-  file
-    .write_all(encoded_key.as_bytes())
-    .await
-    .context("Failed to write key file at path")?;
   Ok(())
 }
 

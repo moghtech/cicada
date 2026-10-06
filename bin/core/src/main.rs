@@ -141,6 +141,15 @@ async fn app() -> mogh_error::Result<()> {
       ),
     }
 
+    // A new install gets its first encryption key (a Disk key with
+    // the default and app flags), unless the config opts out. Done
+    // before the keys load below, so the key is there to load, and
+    // before Core takes requests, so nothing is refused for lack of
+    // a key. A failure is logged, never fatal.
+    crate::encryption::create_first_key_on_startup()
+      .instrument(info_span!("CreateFirstEncryptionKey"))
+      .await;
+
     // Load the self-loading encryption keys in the background, so
     // they are ready up front and failures (unreachable KMS, bad
     // key file) surface in logs at startup rather than on first

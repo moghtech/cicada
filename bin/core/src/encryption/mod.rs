@@ -1,14 +1,16 @@
 //! Application level encryption: master keys ([keys]), the data
 //! envelopes under them ([envelope]), the entity decrypt helpers
-//! ([entities]), the key rotations ([rotation]) and the sealing of
-//! app secrets under the app key ([app]). The public
-//! surface is re-exported here explicitly, so callers use
-//! `crate::encryption::<item>` paths; add to the lists below when a
-//! new item needs to be reachable from outside the module.
+//! ([entities]), the key rotations ([rotation]), the sealing of
+//! app secrets under the app key ([app]) and the first key of a
+//! new install ([first_key]). The public surface is re-exported
+//! here explicitly, so callers use `crate::encryption::<item>`
+//! paths; add to the lists below when a new item needs to be
+//! reachable from outside the module.
 
 mod app;
 mod entities;
 mod envelope;
+mod first_key;
 pub mod key_provider;
 mod keys;
 mod rotation;
@@ -24,10 +26,14 @@ pub use envelope::{
   decrypt_data, decrypt_string, encrypt_data, into_plain,
   rotate_encryption_key, rotate_envelope_key,
 };
+pub use first_key::create_first_key_on_startup;
+#[cfg(test)]
+pub(crate) use first_key::{FIRST_KEY_NAME, create_first_key};
 pub use keys::{
-  LoadedKey, cipher_of, convert_encryption_key, decode_master_key,
-  encryption_key_entities, encryption_key_entity, encryption_keys,
-  initialize_encryption_keys, is_not_initialized, set_self_loading,
+  LoadedKey, adopt_existing_key, convert_encryption_key,
+  decode_master_key, encryption_key_entities, encryption_key_entity,
+  encryption_keys, initialize_encryption_keys, is_not_initialized,
+  new_verification, read_or_create_key_file, set_self_loading,
   verify_master_key,
 };
 #[cfg(test)]
