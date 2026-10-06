@@ -40,6 +40,16 @@ wget -P cicada https://raw.githubusercontent.com/moghtech/cicada/main/compose/pe
 docker compose -p cicada-periphery -f cicada/periphery.compose.yaml up -d
 ```
 
+```mdx-code-block
+import RemoteCodeFile from "@site/src/components/RemoteCodeFile";
+
+<RemoteCodeFile
+  title="https://github.com/moghtech/cicada/blob/main/compose/periphery.compose.yaml"
+  url="https://raw.githubusercontent.com/moghtech/cicada/main/compose/periphery.compose.yaml"
+  language="yaml"
+/>
+```
+
 Set the environment in the compose file. Every variable here is also a field of the [config file](#run-the-binary-directly).
 
 | Variable | Meaning |
@@ -56,42 +66,37 @@ Set the environment in the compose file. Every variable here is also a field of 
 
 When both a variable and its `_FILE` form are set, Periphery reads the file.
 
-```mdx-code-block
-import RemoteCodeFile from "@site/src/components/RemoteCodeFile";
-
-<RemoteCodeFile
-  title="https://github.com/moghtech/cicada/blob/main/compose/periphery.compose.yaml"
-  url="https://raw.githubusercontent.com/moghtech/cicada/main/compose/periphery.compose.yaml"
-  language="yaml"
-/>
-```
-
-### First start
+### Onboarding first start
 
 On first start, Periphery generates its private key (persisted in the `keys` volume), registers with the onboarding key, and opens its websocket. Once the device exists the onboarding key is no longer needed, and the device authenticates with its own key pair.
+
+:::note
+Onboarding needs both a `CICADA_ONBOARDING_KEY` and a `CICADA_DEVICE_NAME` set. Without them, Periphery logs that it cannot authenticate and retries. Neither are required or used again after onboarding.
+:::
+
+
+#### Onboarding sequence diagram
 
 ```mermaid
 sequenceDiagram
     participant P as Periphery
     participant C as Core
     P->>P: load the key file, or generate a new pair
-    opt key not generated at this start
-        P->>C: request signed with the device key
-        C-->>P: 401, unknown device
-    end
+    P->>C: request signed with the device key
+    C-->>P: 401, unknown device
     P->>C: CreateDevice, signed with the onboarding key
     C-->>P: device registered with the key's groups
     P->>C: websocket, signed with the device key
     C-->>P: full sync, then pushed changes
 ```
 
-- Core cannot know a key that was just generated, so the device asks nothing under it first: it onboards straight away, and attempts retry with backoff until Core is reachable.
-- A device started on an existing key connects straight away, and registers when Core answers that it does not know the key.
-- Onboarding needs both an onboarding key and a device name; without them Periphery logs that it cannot authenticate and retries.
-
 ### Core's address {#cores-address}
 
-Periphery signs each request for the host of its Core address, and Core accepts a signed request only for an address it is configured with: its `host` (`CICADA_HOST`) or one of its `extra_hosts` (`CICADA_EXTRA_HOSTS`). When devices reach Core at another address than its users do, such as a docker service name or an internal IP, list that address in Core's `extra_hosts`, see [Signed request hosts](./advanced.mdx#signed-request-hosts).
+Periphery signs each request including its Core address (`CICADA_CORE_ADDRESS`), and Core accepts a signed request only for an address it is configured with. Make sure it matches the Core configuration `host` (`CICADA_HOST`) or one of its `extra_hosts` (`CICADA_EXTRA_HOSTS`) in order to authenticate.
+
+:::info
+When devices reach Core at another address than regular users do, such as a docker service name or an internal IP, list that address in Core's `extra_hosts`. See [Signed request hosts](./advanced.mdx#signed-request-hosts).
+:::
 
 Otherwise Core answers `401` naming the reason, and Periphery keeps retrying while it logs:
 

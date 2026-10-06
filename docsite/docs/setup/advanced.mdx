@@ -558,10 +558,6 @@ A client signs each request for the host of the Core address it is configured wi
 - Core checks `host` and every entry at startup, and refuses to start with one it can read no host from, such as an entry without a scheme (`cicada-core:9220`) or a wildcard. It logs the hosts it takes signed requests for as `Signed Request Hosts`, and warns while `host` is still the example value.
 - Core goes by the host the client signed (the request's `X-API-HOST` header, which the signature covers), never by where the request arrived (its `Host` header), which whoever passes a request on sets too. A reverse proxy that rewrites `Host` therefore makes no difference: what counts is the address the client is configured with.
 
-:::warning
-Never list the address of another Core. The host is all that tells one Core from another to a signed request, so list addresses that are this Core's alone: a request signed for that Core would be accepted here as well, wherever both know the key. For the same reason, an address two Cores share, such as one service name used in two docker networks, does not tell them apart.
-:::
-
 A request signed for any other host is refused with `401` (the error above). Core refuses it on its headers alone, so it does not count against the [auth rate limit](../ecosystem/api.md#error-responses). The clients report it in their own words.
 
 - A device logs `Cicada Core is not configured with the address this device reaches it at (core_address): add the address to Core's extra_hosts (CICADA_EXTRA_HOSTS), or use the address in Core's host`, and neither onboards nor uses a recovery key, since no key would get through. It asks again with a growing backoff.
