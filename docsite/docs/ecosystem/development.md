@@ -31,7 +31,7 @@ mkdir -p .dev/keys
 
 Add `.dev/core.config.toml` with the following contents.
 
-```toml
+```toml title=".dev/core.config.toml"
 host = "http://localhost:9220"
 port = 9220
 jwt_secret = "dev-only-secret-of-at-least-32-bytes"  # openssl rand -base64 48
@@ -49,7 +49,7 @@ cors_allow_credentials = true
 
 Add `.dev/periphery.config.toml` with these contents.
 
-```toml
+```toml title=".dev/periphery.config.toml"
 core_address = "http://localhost:9220"
 private_key = "file:.dev/keys/periphery.key"
 device_name = "local"
@@ -57,11 +57,15 @@ device_name = "local"
 # onboarding_key = "O_XXXXXXXXXXXXXXXXXXXXXXXXXXXX_O"
 ```
 
-Periphery signs its requests for its `core_address`, which is Core's `host` here. Any other address it should reach Core at, such as `http://127.0.0.1:9220`, goes in Core's `extra_hosts` (see [Signed request hosts](../setup/advanced.mdx#signed-request-hosts)). A `jwt_secret` under 32 bytes works, but Core logs a warning about it. The UI dev server (port `3220`) is another origin than Core, hence the CORS options, but the same site (`localhost`), so the login flows' session cookie reaches Core without `session_allow_cross_site` (see [Login sessions](../setup/advanced.mdx#login-sessions)).
+Why these values:
+
+- Periphery signs its requests for its `core_address`, which is Core's `host` here. Any other address it should reach Core at, such as `http://127.0.0.1:9220`, goes in Core's `extra_hosts` (see [Signed request hosts](../setup/advanced.mdx#signed-request-hosts)).
+- A `jwt_secret` under 32 bytes works, but Core logs a warning about it.
+- The UI dev server (port `3220`) is another origin than Core, hence the CORS options, but the same site (`localhost`), so the login flows' session cookie reaches Core without `session_allow_cross_site` (see [Login sessions](../setup/advanced.mdx#login-sessions)).
 
 Create `ui/.env.development` with the following contents.
 
-```
+```ini title="ui/.env.development"
 VITE_CICADA_HOST=http://localhost:9220
 ```
 
@@ -86,7 +90,9 @@ docker run -d --name cicada-postgres \
 postgres:18
 ```
 
+:::info
 Postgres 18+ images keep their data under `/var/lib/postgresql`, not `/var/lib/postgresql/data` like 17 and older, and refuse to start with a volume mounted at the old path. If an earlier run with the old path exited on startup, `docker rm -v cicada-postgres` and run the command again. The volume it left behind is empty and can be reused.
+:::
 
 Core runs migrations automatically on startup. In separate terminals, run Core and the UI.
 
@@ -120,30 +126,17 @@ run gen-client
 
 There is a suite per part of the project.
 
-```bash
-# Core, unit tests plus the database suite, which needs a live Postgres
-DATABASE_URL=postgres://cicada:cicada@localhost:5432/cicada cargo test -p cicada_core
+| Part | Command | Needs |
+|---|---|---|
+| Core: unit tests plus the database suite | `DATABASE_URL=postgres://cicada:cicada@localhost:5432/cicada cargo test -p cicada_core` | A live Postgres |
+| Periphery: unit tests | `cargo test -p cicada_periphery` | No services (a mount test is `#[ignore]`d, since it needs root) |
+| Client: the shared device runtime (blocking client) | `cargo test -p cicada_client --features device` | Nothing |
+| Client: the async websocket tests | `cargo test -p cicada_client --features ws` | Nothing: they run against an in-process fake Core |
+| Application loader: unit tests and doctests | `cargo test -p cicada_loader --all-targets && cargo test -p cicada_loader --doc` | Nothing |
+| Web UI: types, formatting, and the vitest suite | `cd ui && npm run typecheck && npm run format:check && npx vitest --run` | `npm install` in `ui/` |
+| Terraform provider | `cd terraform && go vet ./... && go test ./...` | Go |
 
-# Periphery, unit tests, no services required
-# (a couple of mount tests are #[ignore]d, since they need root)
-cargo test -p cicada_periphery
-
-# Client: the shared device runtime (blocking client), and the async
-# websocket tests against an in-process fake Core
-cargo test -p cicada_client --features device
-cargo test -p cicada_client --features ws
-
-# Application loader (unit tests and doctests)
-cargo test -p cicada_loader --all-targets && cargo test -p cicada_loader --doc
-
-# Web UI, types, formatting, and the vitest suite
-cd ui && npm run typecheck && npm run format:check && npx vitest --run
-
-# Terraform provider
-cd terraform && go vet ./... && go test ./...
-```
-
-Core's database tests are one big `#[sqlx::test]` called `full_db_suite`, running ~50 suites in sequence against a scratch database, so **suite order is a contract**. New coverage appends to the end of the suite it belongs to rather than slotting into the middle. Never run **two `full_db_suite`s at once** against the same Postgres, since they compete for the connection pool and flake with `PoolTimedOut`.
+Core's database tests are one big `#[sqlx::test]` called `full_db_suite`, running ~50 suites in sequence against a scratch database, so **suite order is a contract**: new coverage appends to the end of the suite it belongs to rather than slotting into the middle. Never run **two `full_db_suite`s at once** against the same Postgres, since they compete for the connection pool and flake with `PoolTimedOut`.
 
 The docs build is worth running before touching [docsite/](#docsite-development), since `cd docsite && npm run build` fails on broken links, which nothing else catches.
 

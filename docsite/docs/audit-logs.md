@@ -1,51 +1,118 @@
 # Audit Logs
 
-Cicada keeps an audit trail of who did what, recording the authenticated client, the IP it connected from, the request method, the resource addressed, and when. Records live in the database and survive the resources they describe.
+Cicada keeps an audit trail of who did what: the authenticated client, the IP it connected from, the request method, the resource addressed, and when. Records live in the database and survive the resources they describe.
 
 ## What is recorded
 
-**Every write** is recorded, creates, updates, moves, restores, rotations and deletes, succeeded or failed, with the error message kept on failures.
+Every write and every read that can reveal content leaves a record, and metadata reads do not. Records never store request payloads, so secret values and file contents stay out of the audit logs.
 
-**Reads are recorded only when they can return sensitive content**, meaning decrypted secret values, file contents, checkpoint contents, and the key material a [`kms`-flagged key](./encryption.md#serving-as-a-kms) wraps and unwraps (each call recorded against the key, refused ones too). Metadata reads (listings, info and config lookups, counts, search) fire on every page view and would drown the trail in noise, so they are not recorded, nor are folder reads, which return no file contents. The [Vault compatible API](./ecosystem/vault-api.md) is audited exactly like its native counterparts.
+| Event class | Recorded? | Operation / method examples |
+|---|---|---|
+| **Every write**: creates, updates, moves, restores, rotations and deletes, succeeded or failed, with the error message kept on failures | yes | `Create` / `Update` / `Archive` / `Delete`; `CreateSecret`, `UpdateFilesystem`, `CopyNode` |
+| **Content-revealing reads**: decrypted secret values, file contents, checkpoint contents, and the key material a [`kms`-flagged key](./encryption.md#serving-as-a-kms) wraps and unwraps (each call recorded against the key, refused ones too) | yes | `Read`; `GetSecret`, `GetNode`, `VaultKvRead`, `WrapKey` |
+| **Metadata reads** (listings, info and config lookups, counts, search) and folder reads, which return no file contents | no: they fire on every page view and would drown the trail in noise | |
+| **`/auth` writes**: everything that changes how someone can log in or what they may do | yes | the auth request (`CreateApiKey`, `UpdatePassword`) or the flow (`ExternalLoginCallback`, `TokenExchange`, `VaultJwtLogin`) |
+| **Workload user syncs**: users a trusted issuer's rules disable, enable again or delete | yes, one record per user | `Update` / `Delete`; `UpdateTrustedIssuer`, `DeleteTrustedIssuer`, `SyncWorkloadUsers` |
+| **Logins**: one per session or token granted | yes | `Login`; `LoginLocalUser`, `CompleteTotpLogin` / `CompletePasskeyLogin`, `ExternalLoginCallback`, `TokenExchange`, `VaultJwtLogin` |
+| **Refused logins** (a wrong password, a token no provider accepts) and requests the auth server refuses before they reach Cicada (bad input, a stale session) | no: Core's logs and rate limiting cover them | |
 
-**The auth surface's writes are recorded too**: everything under `/auth` that changes how someone can log in or what they may do. Sign-ups (the created user is its own actor), password and username changes, 2FA enrollment and removal, a passkey login that changed the stored passkey (an `Update` of the user, such as when the authenticator advanced its signature counter; otherwise the login records only itself), linked and unlinked logins, API keys and [signing keys](./ecosystem/api.md#signing-keys) created and deleted (a signing key's records target it as a `SigningKey`), [login providers](./setup/advanced.mdx#stored-login-providers) and [trusted issuers](./setup/advanced.mdx#workload-identity) created, updated and deleted, the user a workload identity rule's first exchange creates, and the logins on which a provider's [group mapping](./setup/advanced.mdx#oidc-group-mapping) changed a user's groups or admin flag. The method is the auth request (`CreateApiKey`, `UpdatePassword`) or the flow (`ExternalLoginCallback`, `TokenExchange`, `VaultJwtLogin`); a request made with an API key or signing key records the key's user as the actor. A request the auth server refuses before it reaches Cicada, such as bad input or a stale session, leaves no record.
+The [Vault compatible API](./ecosystem/vault-api.md) is audited exactly like its native counterparts.
 
-**Workload users changed by their rules are recorded one by one.** Saving a [trusted issuer](./setup/advanced.mdx#workload-identity) brings the users of its rules in line, and each user it disables, enables again or deletes gets a record of its own: an `Update` or a `Delete` targeting the user, by its `workload-…` name, under the issuer's request (`UpdateTrustedIssuer`, or `DeleteTrustedIssuer`, which deletes the users of every rule) and the super admin who made it. A change of a user's groups or admin flag alone is not recorded. When Core starts, it applies every issuer's rules to their users, those of the issuers in the Core config included, and deletes the users whose rule exists nowhere anymore. Those changes are recorded the same way, with Core itself as the actor (see below) and `SyncWorkloadUsers` as the method. Each change is recorded once, by the write that made it, so neither the sync that follows a save nor a second Core instance starting at the same time adds a duplicate.
+### The auth surface
 
-**Logins are recorded** as `Login` operations, one per session or token granted: a password login (`LoginLocalUser`, or the request completing its second factor, `CompleteTotpLogin` / `CompletePasskeyLogin`), a login through a provider (`ExternalLoginCallback`, or the request completing its second factor), and the token exchanges of users and workloads (`TokenExchange`, or `VaultJwtLogin` over the Vault API). The user who logged in is the actor, so a user's page lists their logins; the target is the [login provider](./setup/advanced.mdx#stored-login-providers) or [trusted issuer](./setup/advanced.mdx#workload-identity) the login came through, so their pages list the logins through them (a password login has no target). A provider or issuer from the Core config has no id, so its logins are recorded by name, which the `target_names` filter finds. Refused logins (a wrong password, a token no provider accepts) are not recorded; Core's logs and rate limiting cover them. Each login also records **when the credential it issued expires** (`login_expires_at`): the session JWT's TTL, or a workload exchange's rule TTL capped at it, stamped at grant time. The sidebar's Login page and the provider and issuer page sections show it as an **Expires** column, with past expiries dimmed — disabling the user (or a workload's rule or issuer) cuts a credential off earlier than its stamp.
+Everything under `/auth` that changes how someone can log in or what they may do is recorded. A request made with an API key or signing key records the key's user as the actor.
 
-Records never store request payloads, so secret values and file contents stay out of the audit logs.
+- Sign-ups (the created user is its own actor), password and username changes, 2FA enrollment and removal.
+- A passkey login that changed the stored passkey, as an `Update` of the user (such as when the authenticator advanced its signature counter); otherwise the login records only itself.
+- Linked and unlinked logins, and API keys and [signing keys](./ecosystem/api.md#signing-keys) created and deleted (a signing key's records target it as a `SigningKey`).
+- [Login providers](./setup/advanced.mdx#stored-login-providers) and [trusted issuers](./setup/advanced.mdx#workload-identity) created, updated and deleted, and the user a workload identity rule's first exchange creates.
+- The logins on which a provider's [group mapping](./setup/advanced.mdx#oidc-group-mapping) changed a user's groups or admin flag.
+
+### Workload users
+
+Saving a [trusted issuer](./setup/advanced.mdx#workload-identity) brings the users of its rules in line, and each user it changes gets a record of its own. Each change is recorded once, by the write that made it, so neither the sync that follows a save nor a second Core instance starting at the same time adds a duplicate.
+
+| Change | Actor | Method | Record |
+|---|---|---|---|
+| A saved issuer disables, enables again or deletes a rule's user | the super admin who saved it | `UpdateTrustedIssuer`, or `DeleteTrustedIssuer`, which deletes the users of every rule | an `Update` or `Delete` targeting the user by its `workload-…` name |
+| Core starts and applies every issuer's rules to their users (the issuers in the Core config included), deleting the users whose rule exists nowhere anymore | `Core` (kind `System`) | `SyncWorkloadUsers` | the same, one per user |
+| A change of a user's groups or admin flag alone | | | not recorded |
+
+### Logins
+
+Logins are recorded as `Login` operations, one per session or token granted: a password login (`LoginLocalUser`, or the request completing its second factor, `CompleteTotpLogin` / `CompletePasskeyLogin`), a login through a provider (`ExternalLoginCallback`, or the request completing its second factor), and the token exchanges of users and workloads (`TokenExchange`, or `VaultJwtLogin` over the Vault API).
+
+- The user who logged in is the actor, so a user's page lists their logins.
+- The target is the [login provider](./setup/advanced.mdx#stored-login-providers) or [trusted issuer](./setup/advanced.mdx#workload-identity) the login came through, so their pages list the logins through them. A password login has no target.
+- A provider or issuer from the Core config has no id, so its logins are recorded by name, which the `target_names` filter finds.
+- Each login records when the credential it issued expires (`login_expires_at`). The Login page and the provider and issuer page sections show it as an **Expires** column, with past expiries dimmed.
+- Disabling the user (or a workload's rule or issuer) cuts a credential off earlier than its stamp.
+
+### Record fields
 
 Each record carries the following fields.
 
-- **Operation** is `Read`, the kind of write, `Create`, `Update`, `Archive`, or `Delete`, or `Login`. The two-stage delete is reflected honestly, so a delete that archived an active resource records as `Archive`, and only permanent removal as `Delete`.
-- **Method** is the request, eg. `CreateSecret`, `VaultKvRead` or `CreateApiKey`.
-- **Actor** is the user, device, onboarding key, or recovery key (named after the device it recovers) that made the request, with its name snapshotted at request time, so records outlive the actor and survive renames. Workload identity users appear by their `workload-…` name. Core's own work outside any request is recorded with the actor `Core` (kind `System`), which no client can authenticate as, and the IP `0.0.0.0`, which the UI shows as `-`: the startup sync of workload users (method `SyncWorkloadUsers`), and the creation of a new install's [first encryption key](./encryption.md#the-first-key) (a `Create` targeting the key, method `CreateFirstEncryptionKey`).
-- **IP** is the client IP the request came from, the same address the [source IP whitelists](./access-control.md#source-ip-whitelists) check. Behind a reverse proxy that is the forwarded client address, provided the proxy is trusted (see [Client IP and trusted proxies](./setup/advanced.mdx#client-ip-and-trusted-proxies)), otherwise every record shows the proxy's address. Requests a device tunnels over its websocket carry the IP the connection was opened from.
-- **Target** is the resource addressed, by id and a name snapshot (taken before a delete removes the row, so a deleted user or provider still reads by name). A name snapshot is stored whole up to 1024 bytes, which fits every name the API accepts. A longer one, such as a very deep environment path or an over-long name in a failed request, is cut to 1024 bytes: its beginning, then `…` and 16 hex characters of the full name's SHA-256, so two long names that share their beginning stay apart. The exact `target_names` filter and term search see the cut name. Requests addressing several resources (batch deletes and restores) produce one record each. File reads and writes always target the individual file, however the request referenced it (id, inode, parent + name, or path), and carry the owning filesystem, so filtering by a filesystem surfaces its files too. That holds for the two requests addressing a file indirectly. A partial write (`UpdateNodeDataBytes`, what FUSE writes use) targets the file it wrote, and a `CopyNode` targets the copy it created, so the new file's history starts with the copy that made it.
-- **Environments** are, on secret records, the environment the secret belongs to, and on interpolated file reads, the environments interpolated into the contents in the order applied (later ones win on collisions). A read of a child environment serves what it [inherits](./secrets.md#environments), so the ancestors it read through are recorded too: an interpolated file read lists them root first ahead of the environment inheriting them (`app`, `app/prod`), and an environment export (`GetEnvironmentEnvFile` / `GetEnvironmentSecrets`, except with `local_only`) or a Vault environment map read keeps the environment as the target, by id even when requested by path, and lists its ancestors here. A Vault secret read records the secret it served, with the environment holding it, which is the ancestor for an inherited one. Each carries a name snapshot and the id it resolved to. A read interpolated with different environments reveals different secrets, so it records apart from the plain read and from other sets. Filtering by an environment surfaces its secrets' requests, the file reads interpolated with it, and the reads of its descendants that inherited from it.
+| Field | Meaning |
+|---|---|
+| **Operation** | `Read`, the kind of write (`Create`, `Update`, `Archive` or `Delete`), or `Login`. The two-stage delete is reflected honestly: a delete that archived an active resource records as `Archive`, only permanent removal as `Delete`. |
+| **Method** | The request, eg. `CreateSecret`, `VaultKvRead` or `CreateApiKey`. |
+| **Actor** | The user, device, onboarding key, or recovery key (named after the device it recovers) that made the request, with its name snapshotted at request time, so records outlive the actor and survive renames. Workload identity users appear by their `workload-…` name. Core's own work outside any request has the actor `Core` (kind `System`), which no client can authenticate as: the startup sync of workload users (`SyncWorkloadUsers`) and the creation of a new install's [first encryption key](./encryption.md#the-first-key) (a `Create` targeting the key, `CreateFirstEncryptionKey`). |
+| **IP** | The client IP the request came from, the same address the [source IP whitelists](./access-control.md#source-ip-whitelists) check. Behind a reverse proxy that is the forwarded client address, provided the proxy is trusted (see [Client IP and trusted proxies](./setup/advanced.mdx#client-ip-and-trusted-proxies)), otherwise every record shows the proxy's address. Requests a device tunnels over its websocket carry the IP the connection was opened from. `Core` records `0.0.0.0`, which the UI shows as `-`. |
+| **Target** | The resource addressed, by id and a name snapshot, taken before a delete removes the row, so a deleted user or provider still reads by name. Requests addressing several resources (batch deletes and restores) produce one record each. |
+| **Environments** | On secret records, the environment the secret belongs to. On interpolated file reads, the environments interpolated into the contents in the order applied (later ones win on collisions), the ancestors they inherit included. Each carries a name snapshot and the id it resolved to. |
+| **Count** | The number of identical requests the record covers, see [Read dedupe](#read-dedupe). Writes and failed requests always count `1`. |
+| **login_expires_at** | On `Login` records, when the credential issued expires: the session JWT's TTL, or a workload exchange's rule TTL capped at it, stamped at grant time. Null on every other operation. |
+
+<details>
+<summary>Name snapshots, targets and environments in detail</summary>
+
+- A name snapshot is stored whole up to 1024 bytes, which fits every name the API accepts. A longer one, such as a very deep environment path or an over-long name in a failed request, is cut to 1024 bytes: its beginning, then `…` and 16 hex characters of the full name's SHA-256, so two long names that share their beginning stay apart. The exact `target_names` filter and term search see the cut name.
+- File reads and writes always target the individual file, however the request referenced it (id, inode, parent + name, or path), and carry the owning filesystem, so filtering by a filesystem surfaces its files too.
+- That holds for the two requests addressing a file indirectly: a partial write (`UpdateNodeDataBytes`, what FUSE writes use) targets the file it wrote, and a `CopyNode` targets the copy it created, so the new file's history starts with the copy that made it.
+- A read of a child environment serves what it [inherits](./secrets.md#environments), so the ancestors it read through are recorded too. An interpolated file read lists them root first, ahead of the environment inheriting them (`app`, `app/prod`).
+- An environment export (`GetEnvironmentEnvFile` / `GetEnvironmentSecrets`, except with `local_only`) or a Vault environment map read keeps the environment as the target, by id even when requested by path, and lists its ancestors as its environments.
+- A Vault secret read records the secret it served, with the environment holding it, which is the ancestor for an inherited one.
+- A read interpolated with different environments reveals different secrets, so it records apart from the plain read and from other sets.
+- Filtering by an environment surfaces its secrets' requests, the file reads interpolated with it, and the reads of its descendants that inherited from it.
+
+</details>
 
 ## Read dedupe
 
-A device serving a FUSE mount can read the same file hundreds of times an hour. To keep the trail useful, **repeated successful reads of the same resource by the same client from the same IP within a one hour window collapse into one record** with an incremented count, `created_at` being the first read in the window and `updated_at` the latest. A read from a second IP gets a record of its own, so a new source address never hides in another record's count. Writes and failed requests always record one row each.
+A device serving a FUSE mount can read the same file hundreds of times an hour, so to keep the trail useful, **repeated successful reads of the same resource by the same client from the same IP within a one hour window collapse into one record** with an incremented count, `created_at` being the first read in the window and `updated_at` the latest. A read from a second IP gets a record of its own, so a new source address never hides in another record's count. Writes and failed requests always record one row each.
 
-To record every read as its own row instead, set `audit_read_dedupe_disabled = true` (env `CICADA_AUDIT_READ_DEDUPE_DISABLED`) in the Core config.
+```toml title="core.config.toml"
+audit_read_dedupe_disabled = true # CICADA_AUDIT_READ_DEDUPE_DISABLED: record every read as its own row
+```
 
 ## Retention
 
-Records are kept **90 days** by default, then pruned by a background task. Tune with `audit_log_retention_days` (env `CICADA_AUDIT_LOG_RETENTION_DAYS`), where `0` keeps the trail forever.
+Records are kept **90 days** by default, then pruned by a background task. `0` keeps the trail forever.
 
-The task runs once at startup and then hourly, deleting in batches of 10,000 rows (oldest first, over the `created_at` index) so a large backlog never holds a long lock on the table every request writes to. Each pass logs its total. Deduped records age out by `created_at`, the first read in their window, like every other row, and a repeat read after that opens a fresh one.
+```toml title="core.config.toml"
+audit_log_retention_days = 90 # CICADA_AUDIT_LOG_RETENTION_DAYS
+```
+
+- The task runs once at startup and then hourly, deleting in batches of 10,000 rows (oldest first, over the `created_at` index), so a large backlog never holds a long lock on the table every request writes to. Each pass logs its total.
+- Deduped records age out by `created_at`, the first read in their window, like every other row, and a repeat read after that opens a fresh one.
 
 ## Viewing the trail
 
-The logs are **admin-only**, on the UI's **Logs** page (the dashboard also charts them per day and ranks the busiest clients, methods, filesystems and environments via `GetActivity`), or over the `ListLogs` API. The sidebar's **Login** page lists the logins alone, and each login provider's and trusted issuer's page the requests that touched it, the logins through it first of all. Both filter by operation, actor, target (a filesystem matching its files, an environment its secrets, the reads interpolated with it and its descendants' reads inheriting from it), a resource involved as either (`involving`, which is how a device page lists the device's own requests next to the ones that changed it), target kind, target name (`target_names`, exact, for the providers and issuers from the Core config, which have no id), client IP, method (`methods`, exact, what the dashboard's method ranking links with), and outcome (`failed`: `true` lists the failed requests alone, the ones the dashboard counts as errors, `false` the successful ones), with term search over method, actor name, target name, IP and, on failed requests, the error message (its first 1024 characters), plus the usual [pagination and sorting](./ecosystem/api.md#pagination-search-and-sorting) (`sort_by` takes `CreatedAt`, the default, or `Method`).
+The logs are **admin-only**, on the UI's **Logs** page or over the `ListLogs` API, newest first. The dashboard also charts them per day and ranks the busiest clients, methods, filesystems and environments via `GetActivity`.
 
-The topbar's **bell** lists the latest writes (creates, updates, archives and deletes, failed ones with their error) for admins, newest first: what was done and when, to what, and by whom, each linked to its page. A dot on the bell marks writes made by someone else (another user, a device, Core itself) since the dropdown was last opened, remembered per user and browser; your own writes are listed without lighting it. **Show all** opens the Logs page filtered to the writes.
-
-A failed request's record keeps the error message the caller got. The table shows it in the **Status** column next to the `Error` badge, cut to the column with the full text on hover, and the status filter (**All statuses** / **Failed** / **Succeeded**) narrows the listing to failures, where a search term then finds one kind of error (`in use`, `not found`; the message, not the HTTP status). The dashboard's **Errors** figure and each `failed` count in its rankings link to the logs page filtered that way, narrowed to the user, device, onboarding key, filesystem, environment or method, so an error the dashboard counts is a click from its message. The logs page has no date window: it lists every failure kept, newest first.
-
-The IP filter (`ips`) takes CIDR ranges and bare IPs, and matches records whose IP lies within any of them, so `["10.0.0.0/8", "2001:db8::/32"]` lists the requests from either range. IPv4-mapped entries (`::ffff:10.0.0.0/104`) match as their IPv4 form, like the recorded IPs, and an invalid entry is a `400`.
+| `ListLogs` param | Matches |
+|---|---|
+| `operations` | `Read`, `Create`, `Update`, `Archive`, `Delete`, `Login` |
+| `actors` | user, device and onboarding key ids |
+| `targets` | resource ids. A filesystem matches its files, an environment its secrets, the reads interpolated with it and its descendants' reads inheriting from it. |
+| `involving` | a resource as actor or as target: how a device page lists the device's own requests next to the ones that changed it |
+| `target_kinds` | target kinds (`Node`, `Secret`, `LoginProvider`, ...) |
+| `target_names` | target names, exactly, for the providers and issuers from the Core config, which have no id. Combine with `target_kinds`, since names are only unique within a kind. |
+| `ips` | CIDR ranges and bare IPs: `["10.0.0.0/8", "2001:db8::/32"]` lists the requests from either range. IPv4-mapped entries (`::ffff:10.0.0.0/104`) match as their IPv4 form, like the recorded IPs. An invalid entry is a `400`. |
+| `methods` | methods, exactly (`GetNode`, `CreateSecret`): what the dashboard's method ranking links with |
+| `failed` | `true` lists the failed requests alone, the ones the dashboard counts as errors; `false` the successful ones; unset both |
+| `terms` | case-insensitive substrings of the method, actor name, target name, IP and, on failed requests, the error message (its first 1024 characters) |
+| `limit`, `page`, `sort_by`, `sort_desc` | the usual [pagination and sorting](./ecosystem/api.md#pagination-search-and-sorting). `sort_by` takes `CreatedAt` (the default) or `Method`. |
 
 ```bash
 curl https://cicada.example.com/read \
@@ -54,3 +121,11 @@ curl https://cicada.example.com/read \
   --header "X-Api-Secret: your_api_secret" \
   --data '{ "type": "ListLogs", "params": { "operations": ["Delete"], "failed": true, "ips": ["10.0.0.0/8"], "terms": ["prod"] } }'
 ```
+
+In the UI:
+
+- **Logs** page: every record, with the filters above and a status filter (**All statuses** / **Failed** / **Succeeded**). It has no date window, so it lists every failure kept, newest first.
+- **Login** page (sidebar): the logins alone. Each login provider's and trusted issuer's page lists the requests that touched it, the logins through it first of all.
+- **Bell** (topbar, admins): the latest writes (creates, updates, archives and deletes, failed ones with their error) newest first, what was done and when, to what, and by whom, each linked to its page. A dot marks writes by someone else (another user, a device, Core itself) since the dropdown was last opened, remembered per user and browser; your own writes never light it. **Show all** opens the Logs page filtered to the writes.
+- **Dashboard** links: the **Errors** figure and each `failed` count in its rankings open the Logs page filtered to failures, narrowed to the user, device, onboarding key, filesystem, environment or method, so an error the dashboard counts is a click from its message.
+- **Status** column: a failed request's error message, the one the caller got, next to the `Error` badge, cut to the column with the full text on hover. Under the **Failed** filter a search term finds one kind of error (`in use`, `not found`; the message, not the HTTP status).

@@ -12,7 +12,12 @@ Cicada Core is a single container backed by [Postgres](https://www.postgresql.or
 wget -P cicada https://raw.githubusercontent.com/moghtech/cicada/main/compose/core.compose.yaml
 ```
 
-2. Edit the environment. At minimum set `CICADA_HOST` to the URL your users will reach Cicada on, and change the database password (in both services). Devices and other clients that sign their requests have to reach Core at that address too, or at one listed in `CICADA_EXTRA_HOSTS` (see [Signed request hosts](./advanced.mdx#signed-request-hosts)). The compose file publishes Core's port itself, so unless a reverse proxy sits in front of it, also set `CICADA_TRUSTED_PROXIES: none`, which keeps clients from choosing their own IP through Docker's proxy (see [Client IP and trusted proxies](./advanced.mdx#client-ip-and-trusted-proxies)).
+2. Edit the environment.
+
+   - `CICADA_HOST`: the URL your users will reach Cicada on.
+   - The database password, in both services (`CICADA_DATABASE_URI` and `POSTGRES_PASSWORD`).
+   - `CICADA_EXTRA_HOSTS`: any other address devices and signing clients reach Core at, such as a service name or an internal IP. Signed requests are accepted only for `CICADA_HOST` and the addresses listed here (see [Signed request hosts](./advanced.mdx#signed-request-hosts)).
+   - `CICADA_TRUSTED_PROXIES: none` unless a reverse proxy sits in front of Core. The compose file publishes Core's port itself, and this keeps clients from choosing their own IP through Docker's proxy (see [Client IP and trusted proxies](./advanced.mdx#client-ip-and-trusted-proxies)).
 
 3. Deploy the stack.
 
@@ -22,7 +27,7 @@ docker compose -p cicada -f cicada/core.compose.yaml up -d
 
 Core listens on port `9220`, creating the database if it doesn't exist and running migrations on startup, so there is no separate database setup step. On its first start Core also creates the install's first [encryption key](../encryption.md#the-first-key), a Disk key named **Local** whose key file lands on the `keys` volume (`/config/keys/local.ec`), so everything can be stored from the first login on. The volume is part of your [backup](./backup.md) from then on.
 
-The image ships a healthcheck. `ccore --health` probes Core's own API (`/version` on the configured port) and reports healthy once it answers, after migrations have run. Other containers wait on it with `depends_on: cicada-core: condition: service_healthy`. It covers only Core itself, not the database or the providers behind it, so an outage there does not make the orchestrator cycle the container.
+The image ships a healthcheck: `ccore --health` probes Core's own API (`/version` on the configured port) and reports healthy once it answers, after migrations have run. Other containers wait on it with `depends_on: cicada-core: condition: service_healthy`. It covers only Core itself, not the database or the providers behind it, so an outage there does not make the orchestrator cycle the container.
 
 ```mdx-code-block
 import RemoteCodeFile from "@site/src/components/RemoteCodeFile";
@@ -36,9 +41,11 @@ import RemoteCodeFile from "@site/src/components/RemoteCodeFile";
 
 ## First login
 
-Open the UI on your configured host and sign up. **The first user to sign up automatically becomes an enabled super admin.** Later sign-ups are registered but disabled until an admin enables them, or `CICADA_ENABLE_NEW_USERS=true` is set. To close registration once you've claimed the first account, set `CICADA_DISABLE_USER_REGISTRATION=true`.
+Open the UI on your configured host and sign up. **The first user to sign up automatically becomes an enabled super admin.** Later sign-ups are registered but disabled until an admin enables them, or `CICADA_ENABLE_NEW_USERS=true` is set.
 
-The example compose enables `CICADA_LOCAL_AUTH` (username/password). OAuth (GitHub, Google) and generic OIDC sign-on are configured in [Advanced setup](./advanced.mdx).
+- To close registration once you've claimed the first account, set `CICADA_DISABLE_USER_REGISTRATION=true`.
+- The example compose enables `CICADA_LOCAL_AUTH` (username/password).
+- OAuth (GitHub, Google) and generic OIDC sign-on are configured in [Advanced setup](./advanced.mdx#authentication-providers).
 
 ## Next steps
 

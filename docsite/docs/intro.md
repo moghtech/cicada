@@ -6,13 +6,13 @@ slug: /intro
 
 Cicada is an application for managing encrypted secrets and configuration files, and delivering them to your servers, services, and containers.
 
-- [**Secret store and connector**](./secrets.md). Put secrets in environments like `dev` and `prod`, layered to override values per deployment. Environments can also delegate storage to [external stores](./secrets.md#secret-providers) like Vault / OpenBao, or to another Cicada Core, and still handle delivery.
-- [**Define config centrally**](./filesystems.md). Create virtual filesystems of folders and files, or [sync them](./filesystems.md#filesystem-providers) from git or another Cicada Core, and mount them on any number of devices.
-- [**Template your files**](./templates.md). Reference secrets inline (`[[SECRET_NAME]]`), and Cicada interpolates them into the delivered files.
-- [**Deliver in memory**](./mounts.md). Files are mounted on devices via RAM-backed tmpfs (or live over FUSE), so raw secrets never touch any disk.
-- [**Control access centrally**](./access-control.md). Policies grant groups of users and devices access to specific filesystems and secret environments, read-only or read-write.
-- [**Encrypt everything at rest**](./encryption.md). Secrets and file contents are encrypted with named keys held in memory, on disk, or anchored to an external KMS (OVHcloud KMS, OpenStack Barbican, or Vault / OpenBao).
-- [**Checkpoint and roll back**](./checkpoints.md). Files and secrets keep version history via checkpoints, and deletes archive rather than destroy.
+- [**Secret store and connector**](./secrets.md): environments like `dev` and `prod`, layered per deployment, or delegated to [external stores](./secrets.md#secret-providers) (Vault / OpenBao, another Cicada Core) with delivery still handled.
+- [**Define config centrally**](./filesystems.md): virtual filesystems of folders and files, or [synced](./filesystems.md#filesystem-providers) from git or another Cicada Core, mounted on any number of devices.
+- [**Template your files**](./templates.md): reference secrets inline (`[[SECRET_NAME]]`) and Cicada interpolates them into the delivered files.
+- [**Deliver in memory**](./mounts.md): files land in RAM-backed tmpfs (or live over FUSE), so raw secrets never touch any disk.
+- [**Control access centrally**](./access-control.md): policies grant groups of users and devices specific filesystems and secret environments, read-only or read-write.
+- [**Encrypt everything at rest**](./encryption.md): named keys held in memory, on disk, or anchored to an external KMS (OVHcloud KMS, OpenStack Barbican, or Vault / OpenBao).
+- [**Checkpoint and roll back**](./checkpoints.md): version history for files and secrets via checkpoints, and deletes archive rather than destroy.
 
 There is no limit to the number of devices you can connect, and there never will be.
 
@@ -24,6 +24,16 @@ Cicada is composed of two components, **Core** and **Periphery**.
 |---|---|
 | **Core** | Web server hosting the API and browser UI, backed by Postgres. Stores all filesystems and secrets encrypted at rest. |
 | **Periphery** | Small, stateless agent on each device. Holds a realtime websocket to Core and mounts filesystems and secrets locally, with secrets interpolated at delivery time. |
+
+```mermaid
+flowchart LR
+  Clients["Browser / API clients / Terraform"] -->|HTTPS| Core
+  Core <-->|encrypted at rest| PG[("Postgres")]
+  Core <-->|websocket| Periphery
+  Periphery -->|interpolated files| Mount["tmpfs or FUSE"]
+  Mount --> Apps["Containers and services"]
+  Core -->|providers| Ext["Vault / OpenBao, Barbican, OVH KMS, git, other Cores"]
+```
 
 Periphery authenticates to Core by signing each request with its own Ed25519 key pair. New devices can self-register using an [**onboarding key**](./setup/connect-devices.mdx#create-an-onboarding-key).
 
@@ -67,11 +77,11 @@ volumes:
   grafana-data:
 ```
 
-Each secret lands in its own tmpfs file holding the value verbatim. That is the layout docker secrets and Kubernetes secret volumes use, so Grafana's entrypoint picks both up through its `__FILE` suffix, and neither value touches disk or the compose file.
+Each secret lands in its own tmpfs file holding the value verbatim, the layout docker secrets and Kubernetes secret volumes use, so Grafana's entrypoint picks both up through its `__FILE` suffix and neither value touches disk or the compose file. Secret directories suit consumers that take credentials from environment variables or a path, with no config file worth templating. Rotating is one edit in Cicada, applied on the container's next restart since the entrypoint re-reads the files each start.
 
-Secret directories suit consumers that take credentials from environment variables or a path, with no config file worth templating. Rotating is one edit in Cicada, applied on the container's next restart since the entrypoint re-reads the files each start.
-
-The secrets only ever exist in memory. Delivered files are owned by the Periphery user and readable only by it by default, hence `mode=0444` above for a container running as uid 472. `uid=` hands them to one specific user instead. See [Secret directory mounts](./mounts.md#secret-directory-mounts).
+- `depends_on` with `condition: service_healthy` holds Grafana until every mount finished its first sync: the Periphery image's healthcheck turns healthy at that moment.
+- Delivered files are owned by the Periphery user and readable only by it by default, hence `mode=0444` above for a container running as uid 472.
+- `uid=` hands them to one specific user instead. See [Secret directory mounts](./mounts.md#secret-directory-mounts).
 
 ## Deliver config files
 
@@ -132,9 +142,9 @@ volumes:
 
 That last line is the only difference between the deployments. Secret names are unique **within an environment**, so `SCRAPE_TARGET` and `SCRAPE_PASSWORD` mean different things in `dev` and `prod`, and one stored file renders both. Nothing deployment-specific is committed anywhere.
 
-Cicada stores the template, so the password exists in full only in memory on the device. Editing the config or a secret re-renders within a second, applied on Prometheus's next reload.
-
-The tmpfs lifecycle is independent of Periphery, so mounts survive agent restarts without breaking running containers, and contents clear on shutdown by default. A mount can target one file rather than a directory, and `uid=` / `gid=` / `perm` control which local users can read what.
+- Cicada stores the template, so the password exists in full only in memory on the device; editing the config or a secret re-renders within a second, applied on Prometheus's next reload.
+- The tmpfs lifecycle is independent of Periphery: mounts survive agent restarts without breaking running containers, and contents clear on shutdown by default.
+- A mount can target one file rather than a directory, and `uid=` / `gid=` / `perm` control which local users can read what.
 
 ## Short-lived jobs
 
@@ -180,11 +190,13 @@ volumes:
   keys:
 ```
 
-The token arrives as a file and never touches disk. The `certificates` mount is **writable**, so it runs both ways. Periphery watches it and pushes what lego leaves (the certificate, its private key, the ACME account data) back into Cicada within a second, encrypted at rest. Other devices mount those read-only, so a renewal on one host reaches every reverse proxy serving it.
+The token arrives as a file and never touches disk. The `certificates` mount is **writable**, so it runs both ways: Periphery watches it and pushes what lego leaves (the certificate, its private key, the ACME account data) back into Cicada within a second, encrypted at rest. Other devices mount those read-only, so a renewal on one host reaches every reverse proxy serving it. The same shape fits any job holding a credential only while it runs, such as an Ansible playbook handed an SSH key.
 
-`CICADA_AUTO_SHUTDOWN` bounds how long any of it stays on the host. The countdown starts when every mount finishes its first sync, the same moment the healthcheck turns healthy and releases lego, so a slow sync never eats into the job's window. Periphery then exits as it would on `SIGTERM`, flushing pending writes before truncating the tmpfs. Give it a duration that outlasts the job, and leave `restart` unset or `on-failure`, since a clean exit loops under `unless-stopped`.
+`CICADA_AUTO_SHUTDOWN` bounds how long any of it stays on the host.
 
-The same shape fits any job holding a credential only while it runs, such as an Ansible playbook handed an SSH key.
+- The countdown starts when every mount finishes its first sync, the same moment the healthcheck turns healthy and releases lego, so a slow sync never eats into the job's window.
+- Periphery then exits as it would on `SIGTERM`, flushing pending writes before truncating the tmpfs.
+- Give it a duration that outlasts the job, and leave `restart` unset or `on-failure`: a clean exit loops under `unless-stopped`.
 
 ## Direct application loading
 
@@ -192,7 +204,7 @@ Cicada delivers plain files, so anything reading a dotenv file, config file, or 
 
 ### Loading Komodo configuration from Cicada
 
-[Komodo](https://komo.do/) loads its configuration with the `mogh_config` library, whose `cicada` feature accepts `cicada://` config paths. Keep Komodo's `core.config.toml` in a Cicada filesystem and load it directly into memory. (Cicada's own Core and Periphery build `mogh_config` without that feature, so they read their config from local files and the environment only.)
+[Komodo](https://komo.do/) loads its configuration with the `mogh_config` library, whose `cicada` feature accepts `cicada://` config paths. Keep Komodo's `core.config.toml` in a Cicada filesystem and load it directly into memory.
 
 ```toml
 # komodo/core.config.toml in Cicada
@@ -231,11 +243,20 @@ services:
       - keys:/config/keys
 ```
 
-Komodo Core fetches the file at startup and Cicada resolves the placeholders from the `komodo` environment. The first path component names the filesystem, the rest is the file inside it, and `?env=` picks the environments to interpolate with (`?env=app/prod`; a child environment inherits its parents, and `+` layers several).
+Komodo Core fetches the file at startup and Cicada resolves the placeholders from the `komodo` environment. The first path component names the filesystem, the rest is the file inside it, and `?env=` picks the environments to interpolate with (`?env=app/prod`; a child environment inherits its parents, and `+` layers several). Content loaded from Cicada is taken as is: the config library's `${VAR}` and `$(command)` interpolation does not run over it.
 
-The process authenticates as a Cicada **device**, with an Ed25519 key pair it generates on first use and an onboarding key it presents until Core knows it. From there it is a device like any other: granted access by [policy](./access-control.md), listed in the UI with the files it loaded, cut off by disabling it, recorded in the [audit log](./audit-logs.md), rotating its key on the interval or from the device page, recovering with a [recovery key](./setup/connect-devices.mdx#recovery-keys), and, with the background thread running (`CICADA_BACKGROUND`, `CICADA_EXIT_ON_CHANGE` or `CICADA_KEY_ROTATION_INTERVAL` start it), told when the loaded configuration changes. Content loaded from Cicada is taken as is: the config library's `${VAR}` and `$(command)` interpolation does not run over it. See [Application Loader](./setup/application-loader.md).
+The process authenticates as a Cicada **device**, and from there it is a device like any other.
 
-A config source that fails to load is reported and skipped rather than aborting startup, so an unreachable Core leaves Komodo starting on its other sources. Watch the startup logs.
+- An Ed25519 key pair generated on first use, and an onboarding key presented until Core knows it.
+- Granted access by [policy](./access-control.md), listed in the UI with the files it loaded, cut off by disabling it, recorded in the [audit log](./audit-logs.md).
+- Rotates its key on the interval or from the device page, and recovers with a [recovery key](./setup/connect-devices.mdx#recovery-keys).
+- With the background thread running (`CICADA_BACKGROUND`, `CICADA_EXIT_ON_CHANGE` or `CICADA_KEY_ROTATION_INTERVAL` start it), told when the loaded configuration changes.
+
+See [Application Loader](./setup/application-loader.md) for the full reference.
+
+:::info
+A `cicada://` source that fails to load is an error, not skipped like a local file that fails to open: a Core briefly unreachable at an exit-on-change restart must not start Komodo on its defaults. The container exits and its `restart` policy retries.
+:::
 
 Anything built on the same config library integrates the same way, taking a `cicada://` path wherever it accepts config file paths. Rust applications can also use the [loader crate](./setup/application-loader.md) directly, loading files or whole secret environments.
 
@@ -247,15 +268,19 @@ Access is granted through **policies**, which give groups access to environments
 - **Environments** let the groups read the secrets in those environments, values included, and optionally manage them.
 - **Filesystems** decide which file trees the groups can access, read-only or read-write.
 
-This keeps duties separated. A production device resolves `prod` secrets without being able to modify them or see any other environment. A developer manages `dev` secrets with no access to `prod`. Disabling a device cuts off all of its file access. See [Access Control](./access-control.md).
+This keeps duties separated: a production device resolves `prod` secrets without being able to modify them or see any other environment, and a developer manages `dev` secrets with no access to `prod`. Disabling a device cuts off all of its file access. See [Access Control](./access-control.md).
 
 User sign-on supports **username/password** and **OAuth (GitHub, Google, and generic OIDC)**, with optional passkey and TOTP two-factor. See [Core Setup](./setup/index.mdx).
 
 ## Encryption and history
 
-Secret and file data is encrypted at rest with named **encryption keys**, each data key wrapped by a master key held in memory (API initialized), on disk, or in an external KMS for no-touch restarts. Keys are assigned per filesystem and per environment, and moving to another key re-encrypts at any time.
+Secret and file data is encrypted at rest with named **encryption keys**, and every change is kept.
 
-**Checkpoints** capture named versions of any file or secret, so config changes can be reviewed and rolled back. Deleting a resource moves it to the archive rather than destroying it.
+| Mechanism | What it gives you |
+|---|---|
+| [**Encryption keys**](./encryption.md) | Each data key is wrapped by a master key held in memory (API initialized), on disk, or in an external KMS for no-touch restarts. Assigned per filesystem and per environment; moving to another key re-encrypts at any time. |
+| [**Checkpoints**](./checkpoints.md) | Named versions of any file or secret, so config changes can be reviewed and rolled back. |
+| [**Archive**](./checkpoints.md#archive) | Deleting a resource moves it to the archive rather than destroying it. |
 
 ## API
 

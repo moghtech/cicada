@@ -9,6 +9,13 @@ api:
   stripe_key: [[STRIPE_KEY]]
 ```
 
+Mounted with `env=app/prod`, where `app/prod` holds `DB_PASSWORD=hunter2` and `STRIPE_KEY=sk_live_..`, the device receives the resolved lines.
+
+| Template line | Delivered to the device |
+|---|---|
+| `url: postgres://app:[[DB_PASSWORD]]@db:5432/app` | `url: postgres://app:hunter2@db:5432/app` |
+| `stripe_key: [[STRIPE_KEY]]` | `stripe_key: sk_live_..` |
+
 ## Interpolation modes
 
 The reference syntax is set per filesystem and overridden per file, so you can pick whichever style doesn't collide with the file's own.
@@ -22,7 +29,9 @@ The reference syntax is set per filesystem and overridden per file, so you can p
 
 Files default to `Inherit`, taking the mode from their filesystem. A filesystem has nothing to inherit from, so setting one to `Inherit` is refused with `400`.
 
-A reference ends at the mode's closing delimiter and splits at its first `:` (see [missing secrets](#missing-secrets)), so Core refuses `:` in secret names. A name containing `]` cannot be referenced in `Brackets` mode, nor one containing `}` in `CurlyBrackets` or `EnvVar` mode, and a name containing the mode's opener (`[[`, `{{` or `${`) reads as a nested reference. Such names are allowed, since the other modes and the env file exports serve them, so pick the mode accordingly.
+- A reference ends at the mode's closing delimiter and splits at its first `:` (see [missing secrets](#missing-secrets)), so Core refuses `:` in secret names.
+- A name containing `]` cannot be referenced in `Brackets` mode, nor one containing `}` in `CurlyBrackets` or `EnvVar` mode, and a name containing the mode's opener (`[[`, `{{` or `${`) reads as a nested reference.
+- Such names are allowed, since the other modes and the env file exports serve them, so pick the mode accordingly.
 
 :::info
 `EnvVar` mode matches only the `${SECRET_NAME}` form, and a bare `$SECRET_NAME` is never interpolated.

@@ -4,20 +4,24 @@ Core configuration beyond the quick start. The full annotated config files live 
 
 ## Configuration sources
 
-Core and Periphery read configuration from environment variables and config files, env vars taking priority. Every file option has a `CICADA_*` equivalent (`host` becomes `CICADA_HOST`), and secret-bearing options also accept a `_FILE` variant (`CICADA_DATABASE_PASSWORD_FILE`) for docker secrets.
+Core and Periphery read configuration from environment variables and config files, env vars taking priority. Every file option has a `CICADA_*` equivalent (`host` becomes `CICADA_HOST`).
 
-- `CICADA_CONFIG_PATHS` names the files or folders to load config from (the Core default is `/config`). TOML, JSON, and YAML are all supported.
-- `CICADA_CONFIG_KEYWORDS` applies when folders are given, loading only files matching these wildcard patterns (default `*config.*`).
-- `CICADA_MERGE_NESTED_CONFIG` / `CICADA_EXTEND_CONFIG_ARRAYS` control how multiple config files combine (both default `true`).
-- `CICADA_CONFIG_DEBUG=true` (Core only) prints extra logs on startup to debug config loading issues.
+| Variable | Meaning | Default |
+|---|---|---|
+| `CICADA_CONFIG_PATHS` | The files or folders to load config from. TOML, JSON and YAML are all supported. | `/config` (Core) |
+| `CICADA_CONFIG_KEYWORDS` | With folders given, only files matching these wildcard patterns load. | `*config.*` |
+| `CICADA_MERGE_NESTED_CONFIG` | How several config files combine: nested tables are merged. | `true` |
+| `CICADA_EXTEND_CONFIG_ARRAYS` | How several config files combine: arrays are extended. | `true` |
+| `CICADA_CONFIG_DEBUG` | Core only. Prints extra logs on startup to debug config loading. | `false` |
 
-A `.env` file in the working directory is also loaded.
+- Secret-bearing options also accept a `_FILE` variant (`CICADA_DATABASE_PASSWORD_FILE`) for docker secrets.
+- A `.env` file in the working directory is also loaded.
 
 ## Authentication providers
 
-Local username/password login is enabled with `local_auth = true`. Passwords are 8 characters up to 72 bytes, the most bcrypt reads (characters outside ASCII take 2 to 4 bytes each), so a longer one is refused with `400` on sign-up, `CreateUser` and password changes rather than silently cut. A password stored before that limit still logs in. OAuth and OIDC providers configure alongside it, and `host` must match the URL your users reach Cicada on, since it builds the redirect URLs.
+Local username/password login is enabled with `local_auth = true`. OAuth and OIDC providers configure alongside it, and `host` must match the URL your users reach Cicada on, since it builds the redirect URLs.
 
-```toml
+```toml title="core.config.toml"
 local_auth = true
 
 oidc.enabled = true
@@ -34,62 +38,205 @@ google_oauth.client_id = "..."
 google_oauth.client_secret = "..."
 ```
 
-OIDC has a few extra knobs. `oidc.redirect_host` covers browsers reaching the provider on a different URL than `oidc.provider` (host only, no path). `oidc.use_full_email = true` keeps the `@domain` in usernames. `oidc.additional_audiences` is for providers stamping audiences beyond the client id (the `Invalid audiences` error). `oidc.auto_redirect = true` sends unauthenticated users straight to the provider. The login page itself stays reachable at `/login?disableAutoLogin`, for a password login while the provider is down. For GitHub and Google, `client_id` / `client_secret` can also be written `id` / `secret` (env `CICADA_GITHUB_OAUTH_ID`, `CICADA_GITHUB_OAUTH_SECRET`, and the Google equivalents).
+Register these redirect URIs at the providers.
 
-The redirect URIs to register at the provider for these are `{host}/auth/oidc/callback`, `{host}/auth/github/callback` and `{host}/auth/google/callback`.
+| Provider | Redirect URI to register |
+|---|---|
+| `oidc` | `{host}/auth/oidc/callback` |
+| `github_oauth` | `{host}/auth/github/callback` |
+| `google_oauth` | `{host}/auth/google/callback` |
 
-A user signing up through a provider gets the provider's name for them as username when it is a valid one (ASCII letters and digits, `.`, `_`, `@` and `-`, at most 100 characters). Otherwise every other character becomes `-` (`John Smith` signs up as `John-Smith`), and a name that still does not fit is replaced by the provider's slug and random characters. A name already taken gets a random suffix. Existing users keep their names.
+- Passwords are 8 characters up to 72 bytes. A longer one is refused with `400` on sign-up, `CreateUser` and password changes (why below).
+- A user signing up through a provider gets the provider's name for them as username, made valid where needed (rules below). Existing users keep their names.
+- `oidc.provider` and `oidc.redirect_host` cannot carry credentials (`https://user:password@sso.example.com`): Core refuses to start with one.
+- For GitHub and Google, `client_id` / `client_secret` can also be written `id` / `secret` (env `CICADA_GITHUB_OAUTH_ID`, `CICADA_GITHUB_OAUTH_SECRET`, and the Google equivalents).
 
-`oidc.provider` and `oidc.redirect_host` cannot carry credentials (`https://user:password@sso.example.com`), and Core refuses to start with one. The provider's discovery document and keys are public, so there is nothing to authenticate, and a credential in the URL would show in plain text in Core's logs and, through `redirect_host`, in every browser's login redirect.
+OIDC has a few extra knobs.
+
+| Setting | Effect |
+|---|---|
+| `oidc.redirect_host` | Browsers reach the provider on a different URL than `oidc.provider` (host only, no path). |
+| `oidc.use_full_email = true` | Keeps the `@domain` in usernames. |
+| `oidc.additional_audiences` | For providers stamping audiences beyond the client id (the `Invalid audiences` error). |
+| `oidc.auto_redirect = true` | Sends unauthenticated users straight to the provider. The login page stays reachable at `/login?disableAutoLogin`, for a password login while the provider is down. |
+
+<details>
+<summary>Password length, username derivation and credentials in URLs</summary>
+
+- 72 bytes is the most bcrypt reads (characters outside ASCII take 2 to 4 bytes each), so a longer password is refused rather than silently cut. A password stored before that limit still logs in.
+- A valid username is ASCII letters and digits, `.`, `_`, `@` and `-`, at most 100 characters. Otherwise every other character becomes `-` (`John Smith` signs up as `John-Smith`), and a name that still does not fit is replaced by the provider's slug and random characters. A name already taken gets a random suffix.
+- The provider's discovery document and keys are public, so there is nothing to authenticate with a credential in `oidc.provider` or `oidc.redirect_host`. It would show in plain text in Core's logs and, through `redirect_host`, in every browser's login redirect.
+
+</details>
 
 ### OIDC group mapping
 
 An OIDC provider can hand Cicada the user's groups, which map onto the user's [groups](../access-control.md) and admin flag on every OIDC login.
 
-```toml
+```toml title="core.config.toml"
 oidc.groups_claim = "groups"          # dotted path for nested claims, eg. "realm_access.roles"
 oidc.additional_scopes = []           # extra scopes the claim needs, eg. ["roles"]
 oidc.allowed_groups = ["cicada"]      # only these (and admin_groups) may log in, sign up or link
 oidc.admin_groups = ["cicada-admins"] # these are Cicada admins
 ```
 
-- With `groups_claim` set, the groups the provider reports are added to the user, and groups an earlier login added which the provider no longer reports are removed. Each login remembers which groups it put on the user, so a group the user already held (granted inside Cicada) is never taken away even when the provider reports and later drops it, and neither is one another of the user's login providers still reports. The `groups` scope is requested automatically when the provider advertises it. If the provider sends no group information at all, the user is left as they are.
-- `allowed_groups` rejects everyone outside the listed groups, including users the provider sends no groups for.
-- `admin_groups` makes the admin flag follow the provider. Members become admins (and sign up enabled, whatever `enable_new_users` says), and lose the flag again once they leave the group. The super admin flag is only ever managed inside Cicada, and a super admin is never demoted by a provider.
-- Setting `allowed_groups` or `admin_groups` without a `groups_claim` reads the `groups` claim, which turns group mapping on as well.
-- Unlinking the login, or deleting a stored provider, takes away what it mapped: the groups it put on the user, and the admin flag if the provider had the user in its admin groups (unless another of the user's logins does too, or the user is a super admin). Deleting a compromised provider therefore revokes what it handed out.
+| Setting | Effect on login |
+|---|---|
+| `groups_claim` | The groups the provider reports are added to the user. Groups an earlier login added which the provider no longer reports are removed. No group information at all leaves the user as they are. |
+| `additional_scopes` | Scopes the claim needs beyond `openid`, `profile` and `email`. The `groups` scope is requested automatically when the provider advertises it. |
+| `allowed_groups` | Everyone outside the listed groups (or `admin_groups`) is rejected, including users the provider sends no groups for. |
+| `admin_groups` | Members become admins (and sign up enabled, whatever `enable_new_users` says) and lose the flag once they leave the group. The super admin flag is only managed inside Cicada; a super admin is never demoted by a provider. |
+| `allowed_groups` / `admin_groups` without `groups_claim` | Reads the `groups` claim, which turns group mapping on as well. |
 
-The mapping happens at login time, so a change at the provider reaches Cicada on the user's next OIDC login. A user who also has a password keeps what the last OIDC login gave them until then.
+The mapping happens at login time, so a change at the provider reaches Cicada on the user's next OIDC login, and a user who also has a password keeps what the last OIDC login gave them until then. Each login remembers which groups it put on the user, so a group granted inside Cicada is never taken away even when the provider reports and later drops it, and neither is one another of the user's login providers still reports.
+
+Unlinking the login, or deleting a stored provider, takes away what it mapped: the groups it put on the user, and the admin flag if the provider had the user in its admin groups (unless another of the user's logins does too, or the user is a super admin). Deleting a compromised provider therefore revokes what it handed out.
 
 ### Stored login providers
 
-Any number of further OIDC / GitHub / Google providers can be stored on the database, managed by **super admins** on the sidebar's **Login** page (each provider has its own page, with its redirect URI, configuration and the [logins](../audit-logs.md) through it) or over the auth API (`/auth/manage/CreateExternalLoginProvider`, `Update...`, `Delete...`, `ListExternalLoginProviders`), which takes a super admin's API key or [signing key](../ecosystem/api.md#signing-keys) for these requests as well as a session (see [the API docs](../ecosystem/api.md#other-requests-worth-knowing)), which is what the [Terraform provider](../ecosystem/terraform.md)'s `cicada_login_provider` uses. Only super admins, since a login provider can sign users up and, through `admin_groups`, make them admins. Each gets a generated id, and a **slug** for its URLs: the redirect URI to register at the provider is `{host}/auth/external/{slug}/callback`, which the list response spells out. The slug defaults to the name (`Company SSO` → `company-sso`), must be unique among the providers, and can be changed, which changes the redirect URI. Users' links to the provider carry its id, so a slug change never breaks them. The providers configured above stay read only, and hold their id (`oidc`, `github`, `google`) as a slug no stored provider can take while they exist.
+Any number of further OIDC / GitHub / Google providers can be stored on the database, next to the read-only ones from the config. **Super admins** manage them on the sidebar's **Login** page (each provider has its own page, with its redirect URI, configuration and the [logins](../audit-logs.md) through it), with the [Terraform provider](../ecosystem/terraform.md)'s `cicada_login_provider`, or over the auth API. Only super admins, since a login provider can sign users up and, through `admin_groups`, make them admins.
 
-A stored provider's client secret is kept like every other provider credential, [envelope encrypted](../encryption.md) and never returned by the API. It is an [app secret](../encryption.md#app-secrets), so it follows the **app key**: a new or changed client secret is sealed under it (never under a fallback key: while no app key is chosen, storing one is refused with `409`, so a super admin chooses the app key first), an unchanged one stays where it is, and choosing another app key moves every client secret onto it. There is no per-provider key choice. `ListLoginProviders` shows which key each provider's secret rests under, `RotateLoginProviderEnvelopeKey` re-encrypts it with a fresh data key under the same key, and `RotateEncryptionKey` takes it along with everything else under a key. While that key is unavailable (a Memory key awaiting initialization after a restart, an unreachable KMS) the provider shows as disabled: it drops off the login page while the others keep working, so keep a login method that does not depend on it. It stays manageable in that state. It can be deleted, and entering its client secret again seals it under the app key, which is the way out of a lost key (when the lost key is the app key itself, choose another app key first). Any other edit is refused with `409` until the secret can be read again, since saving the disabled view would disable the provider for good.
+```hcl title="main.tf"
+resource "cicada_login_provider" "sso" {
+  name          = "Company SSO"   # slug "company-sso"
+  kind          = "Oidc"
+  provider_url  = "https://sso.example.com/realms/main"
+  client_id     = "cicada"
+  client_secret = var.sso_client_secret   # write-only, sealed under the app key
+  groups_claim  = "groups"
+  admin_groups  = ["cicada-admins"]
+  # A CLI holding a user's token from this provider swaps it
+  # for a Cicada token at POST /auth/token.
+  token_exchange_enabled   = true
+  token_exchange_audiences = ["cicada-cli"]
+  # The client secret rests under the app key (the
+  # cicada_encryption_key with app = true), so create it first.
+  depends_on = [cicada_encryption_key.app]
+}
 
-A stored OIDC provider's `provider` and `redirect_host` cannot carry credentials either, [as above](#authentication-providers): such a URL is refused with `400`, since only the client secret is encrypted and the rest of the configuration is stored and listed in plain text.
+output "sso_redirect_uri" {
+  # https://cicada.example.com/auth/external/company-sso/callback
+  value = cicada_login_provider.sso.redirect_uri
+}
+```
 
-Users stay linked to a stored provider by its id and their subject (user id) at the identity provider, so changing an OIDC provider's `provider` URL keeps every link. Only repoint it when the same identity provider moved to a new address. Pointed at another identity provider, that one's users would log in to the accounts linked with the same subjects, so for another identity provider create a new login provider instead.
+The same over the auth API, with a super admin's API key (`X-Api-Key` / `X-Api-Secret`) or [signing key](../ecosystem/api.md#signing-keys), which these requests take as well as a session (see [the API docs](../ecosystem/api.md#other-requests-worth-knowing)). The kind specific settings are nested under `config`.
 
-Deleting a stored provider deletes every user's link to it. Users whose only login was that provider can then no longer log in.
+```bash
+# A super admin's API key. The slug is left out: it is made from the name.
+curl -X POST https://cicada.example.com/auth/manage/CreateExternalLoginProvider \
+  -H "X-Api-Key: K_.._K" -H "X-Api-Secret: S_.._S" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "Company SSO",
+    "registration_disabled": false,
+    "token_exchange": { "enabled": true, "audiences": ["cicada-cli"], "max_token_age_secs": 300 },
+    "config": {
+      "kind": "Oidc",
+      "params": {
+        "enabled": true,
+        "provider": "https://sso.example.com/realms/main",
+        "client_id": "cicada",
+        "client_secret": "...",
+        "groups_claim": "groups",
+        "admin_groups": ["cicada-admins"]
+      }
+    }
+  }'
+# => { "provider": { "id": "...", "slug": "company-sso", ... }, "read_only": false,
+#      "redirect_uri": "https://cicada.example.com/auth/external/company-sso/callback" }
+```
+
+`UpdateExternalLoginProvider`, `DeleteExternalLoginProvider` and `ListExternalLoginProviders` live next to it.
+
+| Aspect | Rule |
+|---|---|
+| Slug and redirect URI | The slug defaults to the name (`Company SSO` → `company-sso`), must be unique among the providers, and can be changed, which changes the redirect URI `{host}/auth/external/{slug}/callback` (the list response spells it out). Users' links carry the provider's id, so a slug change never breaks them. The config providers hold their id (`oidc`, `github`, `google`) as a slug no stored provider can take while they exist. |
+| Who may manage | Super admins only, by any of the three routes above. |
+| Client secret | [Envelope encrypted](../encryption.md), never returned by the API. It is an [app secret](../encryption.md#app-secrets): a new or changed secret is sealed under the **app key**, never a fallback key, an unchanged one stays where it is, and choosing another app key moves every client secret onto it. There is no per-provider key choice. |
+| App key unavailable | (A Memory key awaiting initialization after a restart, an unreachable KMS.) The provider shows as disabled and drops off the login page while the others keep working, so keep a login method that does not depend on it. It stays manageable: delete it, or enter the client secret again. |
+| Repointing `provider` | Users stay linked by the provider's id and their subject at the identity provider, so changing an OIDC provider's `provider` URL keeps every link. Only repoint it when the same identity provider moved to a new address; for another identity provider, create a new login provider. |
+| Deleting | Deletes every user's link to it. Users whose only login was that provider can then no longer log in. |
+
+<details>
+<summary>Refusals, key rotation and the way out of a lost key</summary>
+
+- While no app key is chosen, storing a client secret is refused with `409`: a super admin chooses the app key first.
+- While the app key is unavailable, any edit other than deleting the provider or entering its client secret again is refused with `409`, since saving the disabled view would disable the provider for good.
+- Entering the client secret again seals it under the app key, which is the way out of a lost key. When the lost key is the app key itself, choose another app key first.
+- A stored OIDC provider's `provider` and `redirect_host` cannot carry credentials, [as above](#authentication-providers): such a URL is refused with `400`, since only the client secret is encrypted and the rest of the configuration is stored and listed in plain text.
+- Pointed at another identity provider, that one's users would log in to the accounts linked with the same subjects.
+- `ListLoginProviders` shows which key each provider's secret rests under, `RotateLoginProviderEnvelopeKey` re-encrypts it with a fresh data key under the same key, and `RotateEncryptionKey` takes it along with everything else under a key.
+
+</details>
 
 ### Token exchange
 
-A login provider can let the tokens it issues be exchanged for a Cicada token without a browser, which is what a CLI or script acting for a user needs. The client gets an ID token from the provider (device flow, its own client id) and posts it to `POST /auth/token` as an [RFC 8693](https://www.rfc-editor.org/rfc/rfc8693) token exchange (`grant_type=urn:ietf:params:oauth:grant-type:token-exchange`, `subject_token`, `subject_token_type=urn:ietf:params:oauth:token-type:jwt`), or to the auth API's `ExchangeExternalForJwt`.
+A login provider can let the tokens it issues be exchanged for a Cicada token without a browser, which is what a CLI or script acting for a user needs. The client gets an ID token from the provider (device flow, its own client id) and posts it to `POST /auth/token` as an [RFC 8693](https://www.rfc-editor.org/rfc/rfc8693) token exchange, or to the auth API's `ExchangeExternalForJwt`.
 
-```toml
+```mermaid
+sequenceDiagram
+  participant CLI
+  participant IdP as Identity provider
+  participant Core as Cicada Core
+  CLI->>IdP: device flow, the CLI's client id
+  IdP-->>CLI: ID token
+  CLI->>Core: POST /auth/token, subject_token = ID token
+  Core->>IdP: signing keys (discovery)
+  Core-->>CLI: Cicada token
+  CLI->>Core: API requests, Authorization: Bearer
+```
+
+```toml title="core.config.toml"
 oidc_token_exchange.enabled = true
 oidc_token_exchange.audiences = ["cicada-cli"]   # other client ids at the provider whose tokens are accepted
 oidc_token_exchange.max_token_age_secs = 300     # 0 accepts tokens until they expire
 ```
 
-It is off by default, per provider (stored providers carry the same settings, `google_oauth_token_exchange` covers Google, and GitHub issues no signed tokens to exchange). The user must have logged in with the provider once, and the endpoint never signs anyone up. A user who needs a [second factor](#two-factor-authentication) for external logins is refused by `POST /auth/token`, which has nobody to ask for it, while `ExchangeExternalForJwt` continues with the second factor like a browser login does (the client keeps the session cookie between the requests). The user's source IP whitelist applies, and groups / admin groups are mapped like on a login. The Cicada token counts as a login at the time the provider authenticated the user, not at the exchange, for the [recent login](#sessions) some changes need. Whoever holds a valid token of a user can log in as them, so only enable it where it is needed and keep the audiences narrow.
+The request is form encoded, unlike the rest of the API.
+
+```bash
+curl -X POST https://cicada.example.com/auth/token \
+  --data-urlencode "grant_type=urn:ietf:params:oauth:grant-type:token-exchange" \
+  --data-urlencode "subject_token=$ID_TOKEN" \
+  --data-urlencode "subject_token_type=urn:ietf:params:oauth:token-type:id_token"
+# (or subject_token_type=urn:ietf:params:oauth:token-type:jwt)
+# => { "access_token": "<cicada token>", "token_type": "Bearer", "expires_in": 86400,
+#      "issued_token_type": "urn:ietf:params:oauth:token-type:access_token" }
+```
+
+| Condition | What happens |
+|---|---|
+| Off by default, per provider | Stored providers carry the same settings. `google_oauth_token_exchange` covers Google. GitHub issues no signed tokens to exchange. |
+| The user logged in with the provider once | Required. The endpoint never signs anyone up. |
+| The user needs a [second factor](#two-factor-authentication) for external logins | `POST /auth/token` refuses the user, having nobody to ask for it. `ExchangeExternalForJwt` continues with the second factor like a browser login does (the client keeps the session cookie between the requests). |
+| Source IP whitelist | The user's applies. |
+| Groups / admin groups | Mapped like on a login. |
+| [Recent login](#sessions) | The Cicada token counts as a login at the time the provider authenticated the user, not at the exchange. |
+
+:::warning
+Whoever holds a valid token of a user can log in as them. Only enable token exchange where it is needed, and keep the audiences narrow.
+:::
 
 ### Workload identity
 
 Machines should not hold long-lived API keys when their platform can vouch for them. A CI job (GitHub Actions, GitLab) or a Kubernetes service account gets a signed token from its platform, and exchanges it at the same `POST /auth/token` endpoint for a short-lived Cicada token. A **trusted issuer** names the platform and the audience, and its **rules** decide which tokens are accepted and what they may do.
 
-```toml
+```mermaid
+sequenceDiagram
+  participant Job as CI job
+  participant Platform as CI platform
+  participant Core as Cicada Core
+  Job->>Platform: request a token, audience = Cicada's URL
+  Platform-->>Job: signed platform token
+  Job->>Core: POST /auth/token, subject_token = platform token
+  Core->>Platform: signing keys (discovery or JWKS)
+  Note over Core: first enabled rule whose claims all match
+  Core-->>Job: short-lived Cicada token (token_ttl_secs)
+  Job->>Core: API requests as the rule's user
+```
+
+```toml title="core.config.toml"
 # At the END of the config file: keys after a [[table]] header belong to it.
 [[trusted_issuers]]
 id = "github"
@@ -111,70 +258,218 @@ groups = ["deployers"]
 token_ttl_secs = 900
 ```
 
-- The first enabled rule whose claims **all** match decides. `*` matches any run of characters, nested claims use a dotted path (`kubernetes.io.namespace`), and one value of a list claim has to match. Prefer claims that cannot be renamed or reused (`repository_id` over `repository`) and keep wildcards narrow.
-- A rule has to identify the workload. A pattern of only `*` matches any value, and the claims verification already fixes for every token it accepts (`iss`, `aud`, `exp`, `iat`, `nbf`, `jti`) do not tell workloads apart: on a public platform like GitHub Actions anyone can get a token for any audience. So a stored issuer's rule without claims, with a claim matching anything, or made only of those claims, is refused with `400`. Add a claim like `sub` or `repository_id`. The issuers in the config are not checked this way, so hold their rules to the same standard (one without claims never matches).
-- `keys` says where the verification keys come from: OpenID discovery at the issuer (the default), a `JwksUri`, or a `Static` key set for issuers Core cannot reach, like most Kubernetes clusters (`kubectl get --raw /openid/v1/jwks`). The `issuer` and a `JwksUri` cannot carry credentials (`https://user:password@host/jwks`). Discovery documents and key sets are public, and nothing about an issuer is encrypted, so the credential would be stored, listed and logged in plain text: the API refuses such an issuer with `400`, and Core refuses to start with one in its config. Keys served only with authentication go in as a `Static` set.
-- Each rule acts as **its own user**, `workload-<rule name>`, created on the rule's first use. Its groups and admin flag are the rule's, applied again on every exchange, so [policies](../access-control.md) grant a workload access through its groups like anyone else, and the audit log names it. Whether it is enabled is the rule's too, and its issuer's (below). None of the three can be edited on the user: `UpdateUser` refuses them with `400`, and the UI shows them read-only on a workload user. Its name and source IP whitelist stay an admin's to edit, and the whitelist restricts where the rule's workloads may come from.
-- A workload user never holds a credential of its own (no password, 2FA, API keys, signing keys or linked logins, and the auth management API refuses it), is never a super admin, and does not count as the first user of a fresh instance.
-- In the config, a rule's `id` (letters, digits, `-` and `_`) identifies its user, so keep it stable and unique within its issuer. An exchange matching a rule with an invalid id, or with an id another rule shares, is refused, and the next start of Core disables the user of a shared id. Stored issuers get their rule ids generated.
-- An `admin = true` rule gets the admin API, which is what running the [Terraform provider](../ecosystem/terraform.md) from CI needs. It still cannot grant admin flags or manage login providers and trusted issuers, which take a super admin. Note that an admin can create users with passwords, so an admin rule can mint credentials that outlive it; grant it only where the workload would need the admin API anyway.
-- Workloads reach the [Vault API](../ecosystem/vault-api.md#authentication) too: `POST /vault/v1/auth/jwt/login` is Vault's JWT auth method over the same exchange, and the exchanged token is accepted as `X-Vault-Token`.
-- More issuers can be stored on the database by super admins, on the sidebar's **Login** page (each issuer has its own page, where its rules are edited and the [logins](../audit-logs.md) of its workloads are listed) or over the auth API (`/auth/manage/CreateTrustedIssuer`, `Update...`, `Delete...`, `ListTrustedIssuers`), which takes a super admin's API key or [signing key](../ecosystem/api.md#signing-keys) for these requests (the [Terraform provider](../ecosystem/terraform.md)'s `cicada_trusted_issuer` uses them), next to the read-only ones from the config. Listing the issuers takes a super admin as well, there and with the `ListTrustedIssuers` read, since the records carry the issuers' configuration.
-- Changes to a rule reach the tokens its user already holds, not just the next exchange. Removing a rule or an issuer deletes the users of its rules, and a rule that loses its admin flag or a group takes it from its user. **Disabling a rule or its issuer** disables the rule's user, which is the way to stop a compromised workload: the tokens it was issued are refused from their next request, the rule no longer matches for new exchanges, and the user keeps no groups or admin flag. Enabling the rule (and issuer) again gives the same user its access back. A stored issuer applies all of this to its users when it is saved, and each user the save disables, enables again or deletes is an [audit log](../audit-logs.md#what-is-recorded) record of its own. An issuer in the config changes only with the config, so any change to it, disabling a rule or the issuer included, takes a **restart** of Core, which applies the rules of every issuer to their users when it starts, recording each user it changes with Core as the actor (if that fails, Core logs it, and the users' enabled state waits for the next start). Starting also enables the user of every enabled rule again, including one an admin disabled on the user itself, which earlier releases allowed, so disable its rule instead.
-- Narrowing a rule's `claims` only stops new exchanges. Cicada's tokens carry no claims, so a workload the rule no longer matches keeps acting as its user with the tokens it already holds until they expire (the rule's `token_ttl_secs`, or `jwt_ttl`). Disable or remove the rule to cut them off.
+The same issuer stored on the database with Terraform (`keys_source` defaults to `Discovery`).
+
+```hcl title="main.tf"
+resource "cicada_trusted_issuer" "github_actions" {
+  name               = "GitHub Actions"
+  issuer_url         = "https://token.actions.githubusercontent.com"
+  audiences          = ["https://cicada.example.com"]
+  max_token_age_secs = 300
+  rules = [{
+    name = "deploy"
+    claims = [
+      { claim = "repository_id", pattern = "123456789" },   # cannot be renamed or reused
+      { claim = "ref", pattern = "refs/heads/main" },
+    ]
+    groups         = ["deployers"]
+    token_ttl_secs = 900
+  }]
+}
+```
+
+The job requests its token for Cicada's audience, exchanges it, and uses the Cicada token.
+
+```yaml title=".github/workflows/deploy.yml"
+permissions:
+  id-token: write   # lets the job request an OIDC token
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Log in to Cicada
+        run: |
+          # The platform token, issued for Cicada's audience.
+          PLATFORM_TOKEN=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=https://cicada.example.com" | jq -r .value)
+          # Exchanged for a short-lived Cicada token.
+          CICADA_TOKEN=$(curl -sS -X POST https://cicada.example.com/auth/token \
+            --data-urlencode "grant_type=urn:ietf:params:oauth:grant-type:token-exchange" \
+            --data-urlencode "subject_token=$PLATFORM_TOKEN" \
+            --data-urlencode "subject_token_type=urn:ietf:params:oauth:token-type:jwt" | jq -r .access_token)
+          echo "::add-mask::$CICADA_TOKEN"
+          echo "CICADA_JWT=$CICADA_TOKEN" >> "$GITHUB_ENV"
+      - name: Read a secret
+        run: |
+          curl -sS -X POST https://cicada.example.com/read \
+            -H "Authorization: Bearer $CICADA_JWT" \
+            -H "Content-Type: application/json" \
+            -d '{ "type": "GetSecret", "params": { "id": "<secret id>" } }'
+      # The Terraform provider reads CICADA_JWT on its own (an admin = true rule).
+```
+
+#### How a rule matches
+
+| Aspect | Rule |
+|---|---|
+| Matching | The first enabled rule whose claims **all** match decides. |
+| Patterns | `*` matches any run of characters. Nested claims use a dotted path (`kubernetes.io.namespace`). One value of a list claim has to match. |
+| Choosing claims | Prefer claims that cannot be renamed or reused (`repository_id` over `repository`), and keep wildcards narrow. |
+| `audiences` | Use one specific to this Cicada, such as its URL. A platform's default audience is shared with everything else trusting the platform. |
+| `keys` | OpenID discovery at the issuer (the default), a `JwksUri`, or a `Static` key set for issuers Core cannot reach, like most Kubernetes clusters (`kubectl get --raw /openid/v1/jwks`). Keys served only with authentication go in as a `Static` set. |
+| Credentials in URLs | The `issuer` and a `JwksUri` cannot carry credentials (`https://user:password@host/jwks`). The API refuses such an issuer with `400`, and Core refuses to start with one in its config: discovery documents and key sets are public, and nothing about an issuer is encrypted, so the credential would be stored, listed and logged in plain text. |
+
+:::warning
+A rule has to identify the workload. A pattern of only `*` matches any value, and the claims verification already fixes for every token it accepts (`iss`, `aud`, `exp`, `iat`, `nbf`, `jti`) do not tell workloads apart: on a public platform like GitHub Actions anyone can get a token for any audience. So a stored issuer's rule without claims, with a claim matching anything, or made only of those claims, is refused with `400`. Add a claim like `sub` or `repository_id`. The issuers in the config are not checked this way, so hold their rules to the same standard (one without claims never matches).
+:::
+
+#### The rule's user
+
+Each rule acts as **its own user**, `workload-<rule name>`, created on the rule's first use. [Policies](../access-control.md) grant a workload access through its groups like anyone else, and the audit log names it.
+
+| Aspect | Behavior |
+|---|---|
+| Groups, admin flag, enabled | The rule's (enabled also its issuer's), applied again on every exchange. None can be edited on the user: `UpdateUser` refuses them with `400`, and the UI shows them read-only. |
+| Name and source IP whitelist | Stay an admin's to edit. The whitelist restricts where the rule's workloads may come from. |
+| Credentials | None of its own: no password, 2FA, API keys, signing keys or linked logins (the auth management API refuses them). Never a super admin, and does not count as the first user of a fresh instance. |
+| `admin = true` | Gets the admin API, which running the [Terraform provider](../ecosystem/terraform.md) from CI needs. It still cannot grant admin flags or manage login providers and trusted issuers, which take a super admin. An admin can create users with passwords, so an admin rule can mint credentials that outlive it: grant it only where the workload would need the admin API anyway. |
+| Rule `id` (config) | Letters, digits, `-` and `_`. It identifies the user, so keep it stable and unique within its issuer. Stored issuers get their rule ids generated. |
+| [Vault API](../ecosystem/vault-api.md#authentication) | `POST /vault/v1/auth/jwt/login` is Vault's JWT auth method over the same exchange, and the exchanged token is accepted as `X-Vault-Token`. |
+
+#### Disabling, removing and restarts
+
+Changes to a rule reach the tokens its user already holds, not just the next exchange.
+
+| Change | Effect |
+|---|---|
+| **Disable a rule or its issuer** | Disables the rule's user: the tokens it was issued are refused from their next request, the rule no longer matches for new exchanges, and the user keeps no groups or admin flag. Enabling the rule (and issuer) again gives the same user its access back. This is the way to stop a compromised workload. |
+| Remove a rule or an issuer | Deletes the users of its rules. |
+| Drop a group or the admin flag | Taken from the rule's user. |
+| Narrow a rule's `claims` | Only stops new exchanges. Cicada's tokens carry no claims, so a workload the rule no longer matches keeps acting as its user with the tokens it holds until they expire (the rule's `token_ttl_secs`, or `jwt_ttl`). Disable or remove the rule to cut them off. |
+| Save a stored issuer | Applies all of this to its users at once. Each user the save disables, enables again or deletes is an [audit log](../audit-logs.md#what-is-recorded) record of its own. |
+| Edit an issuer in the config | Changes only with the config: any change, disabling a rule or the issuer included, takes a **restart** of Core. |
+
+More issuers can be stored on the database by super admins, on the sidebar's **Login** page (each issuer has its own page, where its rules are edited and the [logins](../audit-logs.md) of its workloads are listed), with `cicada_trusted_issuer`, or over the auth API (`/auth/manage/CreateTrustedIssuer`, `Update...`, `Delete...`, `ListTrustedIssuers`), which takes a super admin's API key or [signing key](../ecosystem/api.md#signing-keys) for these requests. Listing the issuers takes a super admin as well, there and with the `ListTrustedIssuers` read, since the records carry the issuers' configuration.
+
+<details>
+<summary>Restart sync, shared rule ids and the rate limit</summary>
+
+- Core applies the rules of every issuer to their users when it starts, recording each user it changes with Core as the actor. If that fails, Core logs it, and the users' enabled state waits for the next start.
+- Starting also enables the user of every enabled rule again, including one disabled on the user itself, so disable its rule instead.
+- An exchange matching a rule with an invalid id, or with an id another rule shares, is refused, and the next start of Core disables the user of a shared id.
 - Failed exchanges count against the [auth rate limit](#sessions) by client IP. Hosted CI runners share IPs between customers, so keep the limit generous if workloads come from them.
+
+</details>
 
 ### Two-factor authentication
 
-Users can additionally enroll **passkeys** and **TOTP** two-factor from their profile once signed in. TOTP secrets are [app secrets](../encryption.md#app-secrets), stored encrypted under the app key, or, when none is chosen, a key that loads by itself at startup (not a Memory key), so TOTP enrollment needs one of those. Enrolling shows ten single-use recovery codes, which log in when the authenticator, or the key holding the secret, is unavailable.
+Users can additionally enroll **passkeys** and **TOTP** two-factor from their profile once signed in. The second factor applies to external logins too: after an OIDC, GitHub or Google login, a user who enrolled one completes it like after a password, unless **Skip 2FA for external logins** is on in their profile, which leaves the second factor to the provider.
 
-The second factor applies to external logins too. After an OIDC, GitHub or Google login, a user who enrolled one completes it like after a password, unless **Skip 2FA for external logins** is on in their profile, which leaves the second factor to the provider. The switch is on by default, and changing it takes a [recent login](#sessions). While it is off, [token exchange](#token-exchange) at `POST /auth/token` and the [Vault API's JWT login](../ecosystem/vault-api.md#authentication) refuse the user, since neither can ask for the second factor.
+| Setting | Behavior |
+|---|---|
+| TOTP secret | An [app secret](../encryption.md#app-secrets), stored encrypted under the app key, or, when none is chosen, a key that loads by itself at startup (not a Memory key). TOTP enrollment needs one of those. |
+| Recovery | Enrolling shows ten single-use recovery codes, which log in when the authenticator, or the key holding the secret, is unavailable. |
+| Skip 2FA for external logins | On by default. Changing it takes a [recent login](#sessions). While it is off, [token exchange](#token-exchange) at `POST /auth/token` and the [Vault API's JWT login](../ecosystem/vault-api.md#authentication) refuse the user, since neither can ask for the second factor. |
+| Failed codes | Refused TOTP and recovery codes (wrong, already used, or sent from outside the user's [source IP whitelist](../access-control.md#source-ip-whitelists)) are limited per user: after 10 failures within 15 minutes, further codes are refused with `429` until the oldest failure leaves the window, whatever IP they come from and even with the [auth rate limit](#sessions) disabled. |
 
-Refused TOTP and recovery codes (wrong, already used, or sent from outside the user's [source IP whitelist](../access-control.md#source-ip-whitelists)) are limited per user: after 10 failures within 15 minutes, further codes for the user are refused with `429` until the oldest failure leaves the window, whatever IP they come from and even with the [auth rate limit](#sessions) disabled. Only a client that passed the first factor (the password, or the external login) can send codes, so nobody else can use up a user's attempts. Whoever holds the password can, though, keeping the user's second factor locked for as long as they keep failing; changing the password (or unlinking the external login) ends it. The count lives in Core's memory, so each Core instance keeps its own, and a restart starts it over.
+Only a client that passed the first factor (the password, or the external login) can send codes, so nobody else can use up a user's attempts. Whoever holds the password can, though, keeping the user's second factor locked for as long as they keep failing; changing the password (or unlinking the external login) ends it. The count lives in Core's memory, so each Core instance keeps its own, and a restart starts it over.
 
 ### Registration
 
 User registration behavior is controlled by three options.
 
-- `enable_new_users = true` enables new sign-ups immediately. By default they are registered but disabled until an admin enables them.
-- `disable_user_registration = true` allows no sign-ups at all after the first user.
-- `lock_login_credentials_for = ["username", ...]` prevents specific users (or `["__ALL__"]`) from changing their username/password, for identities managed by your OIDC provider.
+| Option | Effect |
+|---|---|
+| `enable_new_users = true` | New sign-ups are enabled immediately. By default they are registered but disabled until an admin enables them. |
+| `disable_user_registration = true` | No sign-ups at all after the first user. |
+| `lock_login_credentials_for = ["username", ...]` | The listed users (or `["__ALL__"]`) cannot change their username/password, for identities managed by your OIDC provider. |
 
 ## Sessions
 
-```toml
+```toml title="core.config.toml"
 jwt_secret = "..."   # at least 32 random bytes, empty means a random secret generated each startup
 jwt_ttl = "1-day"
 ```
 
-The `jwt_secret` signs every session token, so whoever knows it can issue a token for any user, and a short one can be guessed offline from any token. Use at least 32 random bytes (`openssl rand -base64 48`), the same on every Core instance. Core logs a warning when it first uses a shorter one. With an empty `jwt_secret`, Core generates a random secret on each start, so all sessions are invalidated whenever Core restarts. Set a fixed secret to keep users logged in across restarts.
+The `jwt_secret` signs every session token: whoever knows it can issue a token for any user, and a short one can be guessed offline from any token. Use at least 32 random bytes (`openssl rand -base64 48`), the same on every Core instance; Core logs a warning when it first uses a shorter one. With an empty `jwt_secret`, Core generates a random secret on each start, so all sessions are invalidated whenever Core restarts. Set a fixed secret to keep users logged in across restarts.
 
-Changes to how a user can log in (password, username, 2FA, linked logins, new API keys) and to how anyone can (login providers, trusted issuers) need a **recent login**: a session older than `reauthentication_window_seconds` (default `900`, `0` disables the check) gets `403` and has to log in again, second factor included. A leaked session token is then not enough to take an account over for good. A session from [token exchange](#token-exchange) (`POST /auth/token`, `ExchangeExternalForJwt`, the [Vault API's JWT login](../ecosystem/vault-api.md#authentication)) counts from when the provider authenticated the user (its token's `auth_time`, else its `iat`), not from the exchange, so exchanging an old provider token again is no recent login. A login through a provider in the browser counts from the provider's callback, or with a second factor from completing it, not from when the page redeemed it. An API key or [signing key](../ecosystem/api.md#signing-keys) has no login to be recent: whatever the window, it is refused (`403`) every change to its user's own logins, creating keys included, and of these changes takes only the login provider and trusted issuer management (a super admin's key).
+### Recent login
 
-A failed external login (registration disabled, not in an allowed group, denied at the provider) sends the browser back to the login page, which shows the reason, instead of leaving the user on a page of JSON, and does not send it straight back to an `auto_redirect` provider. The reason shows only when the login was started from that browser tab, so a link carrying a `login_error` of someone else's making shows a generic message instead. A failure on Core's side, such as an unreachable provider, reads *Login failed, see the server logs for details*, with the details in Core's log. A failed link of a login provider from the profile page comes back to the profile page the same way.
+Changes to how a user can log in, and to how anyone can, need a **recent login**: a session older than `reauthentication_window_seconds` (default `900`, `0` disables the check) gets `403` and has to log in again, second factor included. A leaked session token is then not enough to take an account over for good.
 
-Login attempts are rate limited per client (`5` failed attempts per `15` seconds by default), tuned with `auth_rate_limit_max_attempts` / `auth_rate_limit_window_seconds`, or disabled with `auth_rate_limit_disabled = true` behind your own protection.
+| Change | Who may make it |
+|---|---|
+| The user's own logins: password, username, 2FA, linked logins, new API keys | A session with a recent login. An API key or [signing key](../ecosystem/api.md#signing-keys) has no login to be recent and is refused (`403`) whatever the window, creating keys included. |
+| How anyone logs in: login providers, trusted issuers | A session with a recent login, or a super admin's API key or signing key (the only one of these changes a key may make). |
 
-- A client is an IPv4 address, or an IPv6 `/64`, the block one host or home is usually given, so moving to another address in it does not start the count over. Everyone sharing one, behind one NAT or in one IPv6 `/64` (devices included), shares its failures.
-- The password, second factor and passkey steps of a login also count the attempts still running. At most the limit of them run at once per client, and more wait for one to finish, so a burst of guesses sent together gets no more tries than the limit.
-- Long windows (hours) apply in full.
-- A login step with nothing to complete, because no login is pending on the session or it expired, is refused without counting. Anyone can make a browser send one (the UI redeems a `?redeem_ready=true` link on page load), so such links cannot use up an IP's attempts.
+| Credential | When the login counts from |
+|---|---|
+| A provider login in the browser | The provider's callback, or with a second factor from completing it, not from when the page redeemed it. |
+| [Token exchange](#token-exchange) (`POST /auth/token`, `ExchangeExternalForJwt`, the [Vault API's JWT login](../ecosystem/vault-api.md#authentication)) | When the provider authenticated the user (its token's `auth_time`, else its `iat`), not the exchange, so exchanging an old provider token again is no recent login. |
+| API key, signing key | Never: no login. |
 
-On top of that, a user's [second factor codes](#two-factor-authentication) are limited per user.
+### Login errors
+
+A failed external login sends the browser back to the login page with the reason, instead of leaving the user on a page of JSON.
+
+- Registration disabled, not in an allowed group, or denied at the provider: the login page shows the reason, and does not send the browser straight back to an `auto_redirect` provider.
+- The reason shows only when the login was started from that browser tab, so a link carrying a `login_error` of someone else's making shows a generic message instead.
+- A failure on Core's side, such as an unreachable provider, reads *Login failed, see the server logs for details*, with the details in Core's log.
+- A failed link of a login provider from the profile page comes back to the profile page the same way.
+
+### Rate limiting
+
+Login attempts are rate limited per client (`5` failed attempts per `15` seconds by default), tuned with `auth_rate_limit_max_attempts` / `auth_rate_limit_window_seconds`, or disabled with `auth_rate_limit_disabled = true` behind your own protection. On top of that, a user's [second factor codes](#two-factor-authentication) are limited per user.
+
+| Aspect | Rule |
+|---|---|
+| A client | An IPv4 address, or an IPv6 `/64`, the block one host or home is usually given, so moving to another address in it does not start the count over. Everyone sharing one, behind one NAT or in one IPv6 `/64` (devices included), shares its failures. |
+| Attempts in flight | The password, second factor and passkey steps also count the attempts still running. At most the limit of them run at once per client, and more wait for one to finish, so a burst of guesses sent together gets no more tries than the limit. |
+| Long windows | Hours apply in full. |
+| A step with nothing to complete | No login pending on the session, or expired: refused without counting. Anyone can make a browser send one (the UI redeems a `?redeem_ready=true` link on page load), so such links cannot use up an IP's attempts. |
 
 ### Login sessions
 
-The login flows keep their state between requests in a short session, behind a cookie: the round trip of an external login through the provider, the second factor after a password, and `ExchangeExternalForJwt`. The session expires after 60 seconds without a request, so a login that stays longer at the provider starts over. However long the session is kept alive, a second factor has to be completed within 10 minutes of the password or external login it follows, and an external login that needs none has to be redeemed within 2 minutes of the provider's callback. A later attempt is refused with *Login has expired*, and the login page starts over at the first step. The cookie is host-only, sent back only to the host in `host`, never to its subdomains. On an `https` host it is named `__Host-id` and marked `Secure`, which browsers accept only over HTTPS from that exact host, and on a plain `http` host it is `id`. So `host` has to be the address the browser reaches Core on, which the external login callbacks need anyway.
+The login flows keep their state between requests in a short session, behind a cookie: the round trip of an external login through the provider, the second factor after a password, and `ExchangeExternalForJwt`. A late attempt is refused with *Login has expired*, and the login page starts over at the first step.
 
-Sessions live in Core's memory, so a restart ends the logins in progress, and Core holds at most 10,000 at a time. When that is full, it drops the ones closest to expiry, whose logins have to start over, so a flood of login attempts cannot grow its memory without bound.
+| Limit | Value |
+|---|---|
+| Idle | The session expires after 60 seconds without a request, so a login that stays longer at the provider starts over. |
+| Second factor | Within 10 minutes of the password or external login it follows, however long the session is kept alive. |
+| Redeem | An external login that needs no second factor is redeemed within 2 minutes of the provider's callback. |
+| Sessions held | At most 10,000, in Core's memory, so a restart ends the logins in progress. When full, Core drops the ones closest to expiry, whose logins start over, so a flood of attempts cannot grow its memory without bound. |
+| Cookie on an `https` host | `__Host-id`, marked `Secure`: browsers accept it only over HTTPS from that exact host. |
+| Cookie on an `http` host | `id`. |
+| Cookie scope | Host-only: sent back only to the host in `host`, never to its subdomains. |
 
-When the UI is hosted on a different site than Core, add its origin to `cors_allowed_origins`, set `cors_allow_credentials = true`, and set `session_allow_cross_site = true`, which switches the cookie to `SameSite=None` so the login flows work cross-site. Browsers take a `SameSite=None` cookie only when it is `Secure`, so this needs an `https` `host` (or `localhost`), and Core warns at startup otherwise. Another origin of the same site (`ui.example.com` next to `cicada.example.com`, or another port of `localhost`) needs only the CORS options, since the default `SameSite=Lax` cookie goes along with its requests already.
+So `host` has to be the address the browser reaches Core on, which the external login callbacks need anyway.
+
+### Cross-site UI
+
+```toml title="core.config.toml"
+cors_allowed_origins = ["https://ui.example.org"]   # the UI's origin
+cors_allow_credentials = true
+session_allow_cross_site = true                     # SameSite=None: needs an https host (or localhost)
+```
+
+When the UI is hosted on a different site than Core, set all three: `session_allow_cross_site` switches the cookie to `SameSite=None` so the login flows work cross-site. Browsers take a `SameSite=None` cookie only when it is `Secure`, so this needs an `https` `host` (or `localhost`), and Core warns at startup otherwise. Another origin of the same site (`ui.example.com` next to `cicada.example.com`, or another port of `localhost`) needs only the CORS options, since the default `SameSite=Lax` cookie goes along with its requests already.
 
 ## Client IP and trusted proxies
 
-The client IP drives the rate limiter and the [source IP whitelists](../access-control.md#source-ip-whitelists), and is recorded on every [audit log](../audit-logs.md). Behind a reverse proxy it is taken from `X-Forwarded-For` / `X-Real-IP`, but only when the socket peer is a trusted proxy, since otherwise anyone could spoof the headers. `X-Forwarded-For` is read from the right, where the nearest proxy appended its entry, skipping the hops of trusted proxies, and the first untrusted address is the client. Entries further left were written by untrusted parties and are ignored. `X-Real-IP` is only read when there is no `X-Forwarded-For`, and walked the same way.
+The client IP drives the rate limiter and the [source IP whitelists](../access-control.md#source-ip-whitelists), and is recorded on every [audit log](../audit-logs.md). Behind a reverse proxy it is taken from `X-Forwarded-For` / `X-Real-IP`, but only when the socket peer is a trusted proxy, since otherwise anyone could spoof the headers.
 
-```toml
+```mermaid
+flowchart LR
+  C["client 203.0.113.7"] --> P1["proxy 10.0.5.2, trusted"]
+  P1 -->|"X-Forwarded-For: 203.0.113.7"| P2["proxy 10.0.5.3, trusted"]
+  P2 -->|"X-Forwarded-For: 203.0.113.7, 10.0.5.2"| Core["Core reads from the right, skips 10.0.5.2, client = 203.0.113.7"]
+```
+
+`X-Forwarded-For` is read from the right, where the nearest proxy appended its entry, skipping the hops of trusted proxies, and the first untrusted address is the client. Entries further left were written by untrusted parties and are ignored. `X-Real-IP` is only read when there is no `X-Forwarded-For`, and walked the same way.
+
+```toml title="core.config.toml"
 # CIDR ranges / IPs of the proxies in front of Core, or a keyword.
 # "private" (loopback + RFC 1918 / ULA ranges, the default when empty),
 # "none" (never trust the headers), "all" (trust every peer, only
@@ -191,13 +486,21 @@ proxy_set_header X-Real-IP $remote_addr;
 
 Caddy and Traefik set `X-Forwarded-For` by default.
 
-The default trusts private ranges, covering a proxy on the same host or container network. It trusts every private peer though, proxy or not, and wherever public clients reach Core from a private address they choose their own IP, passing the whitelists and dodging the rate limit. Docker's userland proxy hands Core the IPv6 clients of a port published from an IPv4-only network as coming from the bridge gateway (`172.17.0.1`), and so do rootless Docker and Podman port forwarding, Docker Desktop, a Kubernetes Service with `externalTrafficPolicy: Cluster`, and other hosts on the private network or VPN that can reach Core directly. So set `trusted_proxies = ["none"]` (`CICADA_TRUSTED_PROXIES=none`) when Core is reached directly, as with the [example compose file](./index.mdx), which publishes port `9220` itself. Behind a proxy on such a setup, list the proxy's exact address (`["172.18.0.5"]`, with the proxy container given a static IP), since the whole container network includes the gateway. Never set `"all"` on a Core exposed without a proxy.
+| Deployment | `trusted_proxies` to set |
+|---|---|
+| Core reached directly, as with the [example compose file](./index.mdx), which publishes port `9220` itself | `["none"]` (`CICADA_TRUSTED_PROXIES=none`) |
+| A proxy on the same host or container network, with no other private peers | The default, `private` |
+| A proxy container | Its exact address (`["172.18.0.5"]`, with the proxy container given a static IP), since the whole container network includes the gateway |
+| Docker Desktop, rootless Docker or Podman port forwarding, a Kubernetes Service with `externalTrafficPolicy: Cluster`, Docker's userland proxy (the IPv6 clients of a port published from an IPv4-only network) | `["none"]`: these hand Core their clients as coming from the bridge gateway (`172.17.0.1`) |
+| No proxy at all | Never `"all"` |
+
+The default trusts every private peer, proxy or not: the gateway cases above, and other hosts on the private network or VPN that can reach Core directly. Wherever public clients reach Core from a private address, they choose their own IP, passing the whitelists and dodging the rate limit.
 
 ## HTTPS
 
 Core serves plain HTTP on port `9220` by default, expecting a reverse proxy to terminate TLS. To serve HTTPS directly, set these options.
 
-```toml
+```toml title="core.config.toml"
 ssl_enabled = true
 ssl_key_file = "/config/ssl/key.pem"
 ssl_cert_file = "/config/ssl/cert.pem"
@@ -205,80 +508,146 @@ ssl_cert_file = "/config/ssl/cert.pem"
 
 ## Connection timeouts
 
-```toml
+```toml title="core.config.toml"
 header_read_timeout_secs = 30   # 0 waits without a limit
 ```
 
-Core closes connections that send no request, so clients cannot hold them open by sending nothing, or their headers slowly. `header_read_timeout_secs` (`CICADA_HEADER_READ_TIMEOUT_SECS`, default `30`) sets how long it waits. A client has that long from connecting (after the TLS handshake, with `ssl_enabled`) to send its first request's headers, and an HTTP/1.1 keep-alive connection is closed once it has sent no new request for that long after the last response. An HTTP/2 connection stays open between requests as long as the client answers Core's pings, sent every 20 seconds. Open websockets are not affected. `0` turns the timeout off: Core then closes no idle connection, and a client sending nothing, or its headers slowly, holds its connection as long as it likes, so set it only behind a proxy that bounds such clients itself.
+Core closes connections that send no request, so clients cannot hold them open by sending nothing, or their headers slowly. `header_read_timeout_secs` (`CICADA_HEADER_READ_TIMEOUT_SECS`, default `30`) sets how long it waits.
 
-A reverse proxy or load balancer that keeps idle connections to Core for reuse has to drop them before Core does. A request it sends on one just as Core closes it can fail with a `502`, which proxies usually do not retry, since most of the API's requests are `POST`s. There are two ways to line them up.
+- A client has that long from connecting (after the TLS handshake, with `ssl_enabled`) to send its first request's headers.
+- An HTTP/1.1 keep-alive connection is closed once it has sent no new request for that long after the last response.
+- An HTTP/2 connection stays open between requests as long as the client answers Core's pings, sent every 20 seconds. Open websockets are not affected.
+- `0` turns the timeout off: Core closes no idle connection, and a client sending nothing, or its headers slowly, holds its connection as long as it likes. Set it only behind a proxy that bounds such clients itself.
 
-- **Lower the proxy's upstream idle timeout** below `header_read_timeout_secs`: in nginx `keepalive_timeout 20s;` in an `upstream` block with `keepalive` (default 60 seconds), in Caddy `keepalive 20s` in the `reverse_proxy`'s `transport http` block (default 2 minutes), and in Traefik `forwardingTimeouts.idleConnTimeout: 20s` on a `serversTransport` (default 90 seconds).
-- **Raise `header_read_timeout_secs`** above the proxy's keep-alive where that cannot be lowered, or is better left long. Google Cloud's external Application Load Balancer keeps idle connections to its backends for 10 minutes, which cannot be changed, so set `620` behind it. An AWS Application Load Balancer keeps them for its idle timeout (60 seconds by default), so set a few seconds more (`65`). A longer timeout also gives slow clients longer, which matters little where only the proxy can reach Core, since a proxy reads each request's headers before it forwards them.
+### Lining up a reverse proxy
 
-Periphery, applications embedding the [loader](./application-loader.md) and the [Terraform provider](../ecosystem/terraform.md) drop their idle connections to Core after 20 seconds on their own, so a `header_read_timeout_secs` above 20 (or `0`) keeps them clear of the race too.
+A reverse proxy or load balancer that keeps idle connections to Core for reuse has to drop them before Core does. A request it sends on one just as Core closes it can fail with a `502`, which proxies usually do not retry, since most of the API's requests are `POST`s. Either lower the proxy's upstream idle timeout below `header_read_timeout_secs`, or raise `header_read_timeout_secs` above the proxy's keep-alive where that cannot be lowered, or is better left long.
 
-On the Periphery side, keep `core_request_timeout_secs` (default `10`) low, since it bounds each request over the device websocket and a long timeout hangs filesystem operations that long against a slow Core. An *unreachable* Core fails fast on its own, erroring immediately while the websocket is down, and Periphery reconnects with backoff (tunable via `ws_silence_timeout_secs`, `ws_reconnect_max_backoff_secs`). For mounts on the [http transport](./connect-devices.mdx#http-transport-fallback) there is no connection to observe, so keep `core_connect_timeout_secs` low too.
+| Proxy | Setting |
+|---|---|
+| nginx | `keepalive_timeout 20s;` in the `upstream` block with `keepalive` (default 60 seconds) |
+| Caddy | `keepalive 20s` in the `reverse_proxy`'s `transport http` block (default 2 minutes) |
+| Traefik | `forwardingTimeouts.idleConnTimeout: 20s` on a `serversTransport` (default 90 seconds) |
+| Google Cloud external Application Load Balancer | Keeps idle connections to its backends for 10 minutes, which cannot be changed: `header_read_timeout_secs = 620` |
+| AWS Application Load Balancer | Keeps them for its idle timeout (60 seconds by default): a few seconds more, `65` |
+
+- A longer timeout also gives slow clients longer, which matters little where only the proxy can reach Core, since a proxy reads each request's headers before it forwards them.
+- Periphery, applications embedding the [loader](./application-loader.md) and the [Terraform provider](../ecosystem/terraform.md) drop their idle connections to Core after 20 seconds on their own, so a `header_read_timeout_secs` above 20 (or `0`) keeps them clear of the race too.
+- On the Periphery side, keep `core_request_timeout_secs` (default `10`) low: it bounds each request over the device websocket, and a long timeout hangs filesystem operations that long against a slow Core. An *unreachable* Core fails fast on its own, erroring immediately while the websocket is down, and Periphery reconnects with backoff (`ws_silence_timeout_secs`, `ws_reconnect_max_backoff_secs`).
+- For mounts on the [http transport](./connect-devices.mdx#http-transport-fallback) there is no connection to observe, so keep `core_connect_timeout_secs` low too.
 
 ## Signed requests
 
 Devices (Periphery, and applications using the [loader](./application-loader.md)) and the clients of users' [signing keys](../ecosystem/api.md#signing-keys) (the [Terraform provider](../ecosystem/terraform.md), the Rust client, other Cores' [Cicada providers](../secrets.md#cicada-secrets)) authenticate by signing each request with an Ed25519 key. Core verifies a signature with the signer's public key, the only part of the key it stores. Nothing Core holds can sign a request for a client, and a client needs no key of Core's. Two things on Core's side decide whether a signed request is accepted: the address it is signed for, and its timestamp.
 
+| Error (`401`) | Cause | Fix |
+|---|---|---|
+| `Signed for a host this server is not configured as: '<host>'` | The client is configured with a Core address whose host is neither `host` nor one of `extra_hosts`. | Add the address to `extra_hosts`, or point the client at an address Core has. |
+| `Signed at a time too far from the clock of this server` (names the difference) | The client's clock differs from Core's by more than `signed_request_timestamp_tolerance_ms`. | Keep the clocks synchronized with NTP. Raise the tolerance (up to `60000`) for clients whose clocks drift. |
+
 ### Signed request hosts
 
-```toml
+```toml title="core.config.toml"
 host = "https://cicada.example.com"
 extra_hosts = ["http://cicada-core:9220", "http://10.0.0.5:9220"]
 ```
 
 A client signs each request for the host of the Core address it is configured with, so a request captured at one Core is refused at another, even one that knows the same key. Core accepts a signed request only when it is signed for the host of its `host` (`CICADA_HOST`) or of one of its `extra_hosts` (`CICADA_EXTRA_HOSTS`, comma separated, empty by default). Every address that a device (`core_address`), a signing key client, the Terraform provider (`address`) or another Core's Cicada provider (`endpoint`) is configured with therefore has to be one of those. The usual case for `extra_hosts` is devices reaching Core inside a docker network or over an internal IP, while `host` is the public URL.
 
-- Entries take the form of `host`, an http(s) address with its scheme. What counts of each is its `host[:port]`, in lowercase and without the port when it is the scheme's default: `https://Cicada.Example.com/` stands for `cicada.example.com`, and `http://10.0.0.5:9220` for `10.0.0.5:9220`. Core checks `host` and every entry at startup, and refuses to start with one it can read no host from, such as an entry without a scheme (`cicada-core:9220`) or a wildcard. It logs the hosts it takes signed requests for as `Signed Request Hosts`, and warns while `host` is still the example value.
+- Entries take the form of `host`, an http(s) address with its scheme. What counts of each is its `host[:port]`, in lowercase and without the port when it is the scheme's default: `https://Cicada.Example.com/` stands for `cicada.example.com`, and `http://10.0.0.5:9220` for `10.0.0.5:9220`.
+- Core checks `host` and every entry at startup, and refuses to start with one it can read no host from, such as an entry without a scheme (`cicada-core:9220`) or a wildcard. It logs the hosts it takes signed requests for as `Signed Request Hosts`, and warns while `host` is still the example value.
 - Core goes by the host the client signed (the request's `X-API-HOST` header, which the signature covers), never by where the request arrived (its `Host` header), which whoever passes a request on sets too. A reverse proxy that rewrites `Host` therefore makes no difference: what counts is the address the client is configured with.
-- The host is all that tells one Core from another to a signed request, so list addresses that are this Core's alone. Never list the address of another Core: a request signed for that Core would be accepted here as well, wherever both know the key. For the same reason, an address two Cores share, such as one service name used in two docker networks, does not tell them apart.
 
-A request signed for any other host is refused with `401`, and Core says so: the error starts `Signed for a host this server is not configured as: '<host>'`. Add the address to `extra_hosts`, or point the client at an address Core has. Core refuses such a request on its headers alone, so it does not count against the [auth rate limit](../ecosystem/api.md#error-responses).
+:::warning
+Never list the address of another Core. The host is all that tells one Core from another to a signed request, so list addresses that are this Core's alone: a request signed for that Core would be accepted here as well, wherever both know the key. For the same reason, an address two Cores share, such as one service name used in two docker networks, does not tell them apart.
+:::
 
-- A device then logs `Cicada Core is not configured with the address this device reaches it at (core_address): add the address to Core's extra_hosts (CICADA_EXTRA_HOSTS), or use the address in Core's host`, and neither onboards nor uses a recovery key, since no key would get through. It asks again with a growing backoff.
+A request signed for any other host is refused with `401` (the error above). Core refuses it on its headers alone, so it does not count against the [auth rate limit](../ecosystem/api.md#error-responses). The clients report it in their own words.
+
+- A device logs `Cicada Core is not configured with the address this device reaches it at (core_address): add the address to Core's extra_hosts (CICADA_EXTRA_HOSTS), or use the address in Core's host`, and neither onboards nor uses a recovery key, since no key would get through. It asks again with a growing backoff.
 - A Core using this one as a provider reports `The remote Cicada Core does not take signed requests for the host of this provider's endpoint: add the endpoint's address to the remote's extra_hosts (or use the address in its host)`.
 
 ### Signed request timestamps
 
-```toml
+```toml title="core.config.toml"
 signed_request_timestamp_tolerance_ms = 1000
 ```
 
-Every signed request carries the time it was signed, and Core refuses one further than `signed_request_timestamp_tolerance_ms` (`CICADA_SIGNED_REQUEST_TIMESTAMP_TOLERANCE_MS`, default `1000`) from its own clock with `401`, devices and signing keys alike. The error starts `Signed at a time too far from the clock of this server` and names the difference. The tolerance covers the clock difference, plus the time the request headers take to arrive, so keep the clocks of devices and of the machines using signing keys (CI runners running Terraform) synchronized with NTP. Clients sign a request refused this way anew and send it once more, since the first may only have been slow to connect. A device that is refused again logs that the clocks differ, and neither onboards nor uses a recovery key. A signed request must then complete within the tolerance plus 30 seconds of its timestamp: a body still arriving then is refused with `408`. That is also how long a captured request stays fresh. Core refuses the exact same signature a second time within it, but only on the instance that saw it and until that instance restarts. Raise it for clients whose clocks drift, up to `60000` (a minute): Core refuses to start with more.
+Every signed request carries the time it was signed, and Core refuses one further than `signed_request_timestamp_tolerance_ms` (`CICADA_SIGNED_REQUEST_TIMESTAMP_TOLERANCE_MS`, default `1000`) from its own clock with `401`, devices and signing keys alike. The tolerance covers the clock difference, plus the time the request headers take to arrive, so keep the clocks of devices and of the machines using signing keys (CI runners running Terraform) synchronized with NTP.
+
+| Case | What happens |
+|---|---|
+| Timestamp outside the tolerance | `401` (the error above, naming the difference). Clients sign the request anew and send it once more, since the first may only have been slow to connect. A device refused again logs that the clocks differ, and neither onboards nor uses a recovery key. |
+| Body still arriving after the tolerance plus 30 seconds of the timestamp | `408`. A signed request must complete within that window. |
+| The exact same signature a second time within that window | Refused, which is how long a captured request stays fresh. Only on the instance that saw it, and until that instance restarts. |
+| Raising the tolerance | Up to `60000` (a minute) for clients whose clocks drift. Core refuses to start with more. |
 
 ## Core key pair
 
-Core has a key pair of its own, an X25519 pair, which only identifies it to other Cores. Its public key is served at `/public_key` and in the `GetCoreInfo` read, and its one use is the check that the endpoint of a [Cicada provider](../secrets.md#cicada-secrets) is another Core, not this one. No request is signed for it or verified with it, and devices and other clients do not use it at all. `private_key` (`CICADA_PRIVATE_KEY`) defaults to `file:/config/keys/ccore.key`, generated there on first start.
+Core has an X25519 key pair of its own, which only identifies it to other Cores: its public key is served at `/public_key` and in the `GetCoreInfo` read, and its one use is the check that the endpoint of a [Cicada provider](../secrets.md#cicada-secrets) is another Core, not this one. No request is signed for it or verified with it, and devices and other clients do not use it at all. Losing or changing the key is harmless: without the file, Core generates a new key on its next start, and nothing else has to change.
 
-Losing or changing the key is harmless: without the file, Core generates a new key on its next start, and nothing else has to change. Two Cores should not share one though, for example through a copied `keys` volume, since each would take a provider pointing at the other for one pointing at itself.
+```toml title="core.config.toml"
+private_key = "file:/config/keys/ccore.key"   # CICADA_PRIVATE_KEY, generated there on first start
+```
 
-An empty key, an existing empty key file, or a key that is not an X25519 key stops Core at startup. Delete an empty key file for Core to generate a key. A key given inline is read as PEM or base64 PKCS#8 (`openssl genpkey -algorithm X25519`), and a value of 32 characters or fewer as the raw key bytes.
+- Two Cores should not share one though, for example through a copied `keys` volume, since each would take a provider pointing at the other for one pointing at itself.
+- An empty key, an existing empty key file, or a key that is not an X25519 key stops Core at startup. Delete an empty key file for Core to generate a key.
+- A key given inline is read as PEM or base64 PKCS#8 (`openssl genpkey -algorithm X25519`), and a value of 32 characters or fewer as the raw key bytes.
 
 ## First encryption key
 
-A new install gets its first [encryption key](../encryption.md#the-first-key) when Core starts with no key at all: a Disk key named **Local**, holding the *Default* and *App Key* flags, with its key file generated at `first_key_path` (`CICADA_FIRST_KEY_PATH`, default `/config/keys/local.ec`). Unlike Core's key pair, that file matters: it is the only copy of the key's material, so the `keys` volume is part of your [backup](./backup.md). Set `skip_first_key_creation = true` (`CICADA_SKIP_FIRST_KEY_CREATION`) to start without one and create the keys yourself, for example when every key is to live on a KMS from the start.
+A new install gets its first [encryption key](../encryption.md#the-first-key) when Core starts with no key at all: a Disk key named **Local**, holding the *Default* and *App Key* flags, with its key file generated at `first_key_path`. Unlike Core's key pair, that file matters: it is the only copy of the key's material, so the `keys` volume is part of your [backup](./backup.md).
+
+```toml title="core.config.toml"
+first_key_path = "/config/keys/local.ec"   # CICADA_FIRST_KEY_PATH
+skip_first_key_creation = false            # CICADA_SKIP_FIRST_KEY_CREATION
+```
+
+Set `skip_first_key_creation = true` to start without one and create the keys yourself, for example when every key is to live on a KMS from the start.
 
 ## Database
 
-```toml
+```toml title="core.config.toml"
 database.uri = "postgres://cicada-database:5432/cicada"
 database.username = "cicada"     # overrides credentials in the uri
 database.password = "..."
 ```
 
-Core needs **PostgreSQL 15 or newer** (the example compose runs 18). It checks the server version before migrating, and refuses to start against an older one with an error naming the version it found.
+Core needs **PostgreSQL 15 or newer** (the example compose runs 18). If the configured database does not exist, Core creates it on startup (the user needs `CREATEDB`, or create it manually). Migrations are embedded in the binary and run automatically, and they install the `pg_trgm` extension, which backs name search.
 
-If the configured database does not exist, Core creates it on startup (the user needs `CREATEDB`, or create it manually). Migrations are embedded in the binary and run automatically.
+```sql
+-- Simplest: make Core's user the owner of its database. The owner holds
+-- CREATE on the database (installing pg_trgm takes it) and on the public
+-- schema, which the tables go in and which PostgreSQL 15 no longer opens
+-- to every user.
+CREATE DATABASE cicada OWNER cicada;
 
-The migrations install the `pg_trgm` extension, which backs name search. That takes the `CREATE` privilege on the **database**, not only on a schema, and without it startup fails with `permission denied to create extension "pg_trgm"`. A database Core created is owned by its user, which has the privilege. To create the database for Core yourself, make Core's user its owner (`CREATE DATABASE cicada OWNER cicada;`). The owner also holds `CREATE` on the `public` schema, which the tables go in and which PostgreSQL 15 no longer opens to every user. A user that is not the owner needs `CREATE` on the `public` schema, and either `CREATE` on the database (`GRANT CREATE ON DATABASE cicada TO cicada;`) or the extension installed beforehand by a privileged user (`CREATE EXTENSION pg_trgm;` in that database, which Core then skips). Managed services may need the extension allow-listed first. On Azure Database for PostgreSQL flexible server, for example, add `pg_trgm` to the `azure.extensions` server parameter.
+-- Otherwise, a user that is not the owner needs CREATE on the public schema...
+GRANT CREATE ON SCHEMA public TO cicada;
+-- ...and either CREATE on the database:
+GRANT CREATE ON DATABASE cicada TO cicada;
+-- or the extension installed beforehand by a privileged user (Core then skips it):
+CREATE EXTENSION pg_trgm;
+```
 
-Core runs its transactions at **READ COMMITTED**, the Postgres default. It pins that level as a startup option on its own connections, which outranks a `default_transaction_isolation` set on the database or role. Several of its concurrency guards depend on it. These include the check that keeps an encryption key from loading through itself, and the guard that keeps the last super admin. Under REPEATABLE READ, two crossing encryption key changes can both commit a loop. Running Core at another isolation level is unsupported. Before migrating, Core checks the level its connections actually run at, and refuses to start when it is not READ COMMITTED. That happens when the pin did not reach Postgres, for example because a pooler dropped it, and the database or role default is another level.
+| Startup error | Cause | Fix |
+|---|---|---|
+| An error naming the server version it found | PostgreSQL older than 15. Core checks the version before migrating. | Upgrade to 15 or newer. |
+| `permission denied to create extension "pg_trgm"` | Core's user lacks `CREATE` on the **database**, not only on a schema. A database Core created is owned by its user, which has it. | Make Core's user the owner, grant `CREATE` on the database, or install the extension beforehand. Managed services may need it allow-listed first: on Azure Database for PostgreSQL flexible server, add `pg_trgm` to the `azure.extensions` server parameter. |
+| The isolation level is not READ COMMITTED | The pin did not reach Postgres, for example because a pooler dropped it, and the database or role default is another level. | Keep the database and role default at READ COMMITTED, the Postgres default. |
+| `unsupported startup parameter: extra_float_digits`, then `unsupported startup parameter in options: default_transaction_isolation` | A stock PgBouncer refuses Core's connection. | List both in `ignore_startup_parameters` (below). |
 
-Behind **PgBouncer** the pin never reaches Postgres, in session and transaction pooling alike. A stock PgBouncer refuses Core's connection outright, first over the `extra_float_digits` parameter Core's driver sends (`unsupported startup parameter: extra_float_digits`), and once that one is ignored, over the pin (`unsupported startup parameter in options: default_transaction_isolation`). To let Core connect, list both in PgBouncer's `ignore_startup_parameters`.
+<details>
+<summary>Why Core pins READ COMMITTED</summary>
+
+Core runs its transactions at **READ COMMITTED**, the Postgres default. It pins that level as a startup option on its own connections, which outranks a `default_transaction_isolation` set on the database or role. Several of its concurrency guards depend on it, among them the check that keeps an encryption key from loading through itself, and the guard that keeps the last super admin. Under REPEATABLE READ, two crossing encryption key changes can both commit a loop. Running Core at another isolation level is unsupported, so before migrating, Core checks the level its connections actually run at, and refuses to start when it is not READ COMMITTED.
+
+</details>
+
+<details>
+<summary>Behind PgBouncer</summary>
+
+The pin never reaches Postgres through PgBouncer, in session and transaction pooling alike. A stock PgBouncer refuses Core's connection outright, first over the `extra_float_digits` parameter Core's driver sends, and once that one is ignored, over the pin. To let Core connect, list both in PgBouncer's `ignore_startup_parameters`.
 
 ```ini
 ignore_startup_parameters = extra_float_digits,options
@@ -286,9 +655,11 @@ ignore_startup_parameters = extra_float_digits,options
 
 PgBouncer then drops the option, so keep the database and role default at READ COMMITTED, the Postgres default, which Core's startup check confirms. `track_extra_parameters` does not help either: PgBouncer accepts the option there but never applies it, since it re-applies only parameters that Postgres reports back to clients, and `default_transaction_isolation` is not one of them.
 
+</details>
+
 ## Logging
 
-```toml
+```toml title="core.config.toml"
 logging.level = "info"        # error / warn / info / debug / trace
 logging.stdio = "standard"    # standard / json / none (none silences stdout)
 logging.otlp_endpoint = ""    # export traces via OpenTelemetry OTLP
@@ -297,10 +668,15 @@ pretty_startup_config = true  # multi-line startup config log
 
 Both Core and Periphery log their sanitized resolved config on startup, useful for verifying what actually loaded. `unsafe_unsanitized_startup_config = true` logs it unredacted, and should never be left on.
 
-`logging.otlp_endpoint` takes a collector's OTLP/HTTP traces URL. One without a path (`http://otel-collector:4318`) gets the standard `/v1/traces` appended, one with a path is used as given, and port `4317`, the OTLP gRPC port, gets a warning at startup, since the export speaks HTTP only (usually on port `4318`). Core and Periphery send the spans still queued when they shut down.
-
-With `logging.otlp_endpoint` set on both Core and Periphery, their traces join up. Periphery spans each sync pass and connection attempt, sends that span's W3C `traceparent` with the Core requests it makes, and Core parents its own spans under it, so one trace shows a mount syncing end to end. The context also propagates over the [http transport](./connect-devices.mdx#http-transport-fallback) via the standard header. Core takes a `traceparent` from devices only, so user sessions and API key callers cannot choose which trace its spans join. Core's write api spans carry the operator and addressed resource, never secret material.
+- `logging.otlp_endpoint` takes a collector's OTLP/HTTP traces URL. One without a path (`http://otel-collector:4318`) gets the standard `/v1/traces` appended, one with a path is used as given, and port `4317`, the OTLP gRPC port, gets a warning at startup, since the export speaks HTTP only (usually on port `4318`). Core and Periphery send the spans still queued when they shut down.
+- Set on both Core and Periphery, their traces join up: Periphery spans each sync pass and connection attempt, sends that span's W3C `traceparent` with the Core requests it makes, and Core parents its own spans under it, so one trace shows a mount syncing end to end. The context also propagates over the [http transport](./connect-devices.mdx#http-transport-fallback) via the standard header.
+- Core takes a `traceparent` from devices only, so user sessions and API key callers cannot choose which trace its spans join. Core's write API spans carry the operator and addressed resource, never secret material.
 
 ## Audit logs
 
-The [audit trail](../audit-logs.md) works out of the box, with two knobs. `audit_log_retention_days` (default `90`, `0` keeps records forever) sets how long records are kept before a background task prunes them in hourly batches. `audit_read_dedupe_disabled = true` records every content read as its own row instead of collapsing repeats within a one hour window into one counted record.
+```toml title="core.config.toml"
+audit_log_retention_days = 90        # 0 keeps records forever
+audit_read_dedupe_disabled = false   # true records every content read as its own row
+```
+
+The [audit trail](../audit-logs.md) works out of the box: a background task prunes records older than `audit_log_retention_days` in hourly batches, and repeated content reads within a one hour window collapse into one counted record unless dedupe is disabled.

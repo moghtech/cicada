@@ -13,7 +13,7 @@ bao kv list secret/prod
 
 ## Path mapping
 
-KV paths map onto [environments and secrets](../secrets.md): the longest leading part of the path that is an active environment's **path** is the environment, and the rest is the **secret name** (which may itself contain `/`). With environments `app` and `app/prod`, `secret/data/app/prod/DB_PASSWORD` is `DB_PASSWORD` in `app/prod`, and `secret/data/app/db/password` is `db/password` in `app`.
+KV paths map onto [environments and secrets](../secrets.md): the longest leading part of the path that is an active environment's **path** is the environment, and the rest is the **secret name**, which may itself contain `/`. With environments `app` and `app/prod`, `secret/data/app/prod/DB_PASSWORD` is `DB_PASSWORD` in `app/prod`, and `secret/data/app/db/password` is `db/password` in `app`.
 
 | Vault path | Cicada meaning |
 |---|---|
@@ -23,45 +23,114 @@ KV paths map onto [environments and secrets](../secrets.md): the longest leading
 | `LIST secret/metadata/` | The root environments the client can read, as folders |
 | `LIST secret/metadata/app` | `app`'s child environments the client can read (`prod/`), plus its own secret names folded at `/` like Vault folders |
 
-Reads see an environment's **effective** secrets: the nearest environment up the tree storing the name wins. The KV surface serves secrets stored in Cicada only. Values an environment resolves through [secret mappings](../secrets.md#secret-providers) have no versions or metadata here, so they are not read, listed or included in the environment map, and they do not shadow stored ones: if `app/prod` resolves `DB_PASSWORD` through a mapping while `app` stores `DB_PASSWORD`, interpolation and env-file exports serve the mapping's value, but `secret/data/app/prod/DB_PASSWORD` serves `app`'s.
+```mermaid
+flowchart LR
+  P["secret/data/app/prod/DB_PASSWORD"] --> S["split at the longest leading active environment path the client can read"]
+  S -->|environment| E["app/prod"]
+  S -->|secret name| N["DB_PASSWORD"]
+  E --> R["read: the effective value, nearest environment up the tree wins"]
+  N --> R
+  E --> W["write / delete: the own secret of app/prod only"]
+  N --> W
+```
 
-Writes, deletes, undeletes and destroys are **local** to the addressed environment: writing `secret/data/app/prod/DB_PASSWORD` creates `app/prod`'s own override, and deleting a name the environment only inherits is a 404 (delete it where it lives). A secret named `prod` or `prod/..` in `app` and a child environment `app/prod` cannot coexist, since the path would always resolve to the child, so Cicada refuses whichever comes second.
+| Operation | Scope |
+|---|---|
+| Read `secret/data/<env>/<name>` | The environment's **effective** secrets: the nearest environment up the tree storing the name wins |
+| Read `secret/data/<env>` | Every secret stored in Cicada that the environment sees, inherited ones included, as one name → value map; read-only |
+| Secret mappings | Not served: values an environment resolves through [secret mappings](../secrets.md#secret-providers) have no versions or metadata here, so they are not read, listed or included in the map, and they do not shadow stored ones |
+| Write, delete, undelete, destroy | Local to the addressed environment: writing an inherited name creates the environment's own override, and deleting a name it only inherits is a `404` (delete it where it lives) |
+| Name vs child collision | A secret named `prod` or `prod/..` in `app` and a child environment `app/prod` cannot coexist, since the path would always resolve to the child: Cicada refuses whichever comes second |
+| Creating environments | Never implicit, since an environment carries its [encryption key](../encryption.md): a path under no environment is refused (`404`, or `403` for a scoped client), so create environments over the [native API](./api.md) or UI first |
+| Access control | [Identical](../access-control.md) to the native API: policies grant environments, and writes require `secret_write` |
 
-Resolution follows the client's grants: of the environments along a path, the longest one the client can read is the one addressed, so an environment a client is not granted never changes how the paths it can use resolve. Listing follows them too: a client granted only `app/prod` sees `app/` at the root and `prod/` under `app`, the way down to what it may read, and nothing else of `app`. The way down passes through environments in between as well: granted `app` and `app/prod/x` but not `app/prod`, `LIST secret/metadata/app/prod` lists `x/`.
+So if `app/prod` resolves `DB_PASSWORD` through a mapping while `app` stores `DB_PASSWORD`, interpolation and env-file exports serve the mapping's value, but `secret/data/app/prod/DB_PASSWORD` serves `app`'s.
 
-A client whose policies grant it particular environments cannot probe which other environments exist. A path under no environment at all gets the same `403 Permission denied` as a path under an environment it is not granted, and for an ungranted environment the `403` comes before anything else about the request is checked (a missing secret name, the body, the method). Unscoped clients (admins, and policies with all environments) see every environment anyway and get a plain `404` for a missing one.
+:::info Single-value writes
+Cicada secrets hold a single value, so writes send `{"data": {"value": ...}}` (or another single-entry map; non-string values are stored as compact JSON). A map of more than one entry is refused with `400` rather than storing one field and dropping the rest, so `vault kv put secret/app/db value=pw username=admin` fails instead of losing `username`. `PATCH` writes like `PUT`, since merging into a single value replaces it.
+:::
 
-The two read shapes match the **Path** and **Map** modes of Cicada's own secret providers, so another Cicada's Vault secret provider reads this API with no further configuration. Between Cicada Cores, prefer the [Cicada secret provider](../secrets.md#cicada-secrets), which reads this Core's native API instead. It serves an environment's full resolved view, the values of its secret mappings included, reads an environment without secrets as an empty map where the map view here answers `404`, and follows changes through this Core's own fingerprint, where a Vault provider's Map mode finds no environment level metadata here to detect them with.
+:::tip Between Cicada Cores
+The two read shapes match the **Path** and **Map** modes of Cicada's own secret providers, so another Cicada's Vault secret provider reads this API with no further configuration. Prefer the [Cicada secret provider](../secrets.md#cicada-secrets) though, which reads this Core's native API instead: it serves an environment's full resolved view, the values of its secret mappings included, reads an environment without secrets as an empty map where the map view here answers `404`, and follows changes through this Core's own fingerprint, where a Vault provider's Map mode finds no environment level metadata here to detect them with.
+:::
 
-Cicada secrets hold a single value, so writes send `{"data": {"value": ...}}` (or another single-entry map, non-string values stored as compact JSON). A map of more than one entry is refused with `400` rather than storing one field and dropping the rest, so `vault kv put secret/app/db value=pw username=admin` fails instead of losing `username`. `PATCH` writes like `PUT`, since merging into a single value replaces it. The environment map view is read-only, and the API never creates environments implicitly, since an environment carries its [encryption key](../encryption.md), so a path under no environment is refused (`404`, or the `403` above for a scoped client) and environments are created over the [native API](./api.md) or UI first.
+<details>
+<summary>Grant-scoped resolution and probing</summary>
 
-[Access control](../access-control.md) is identical to the native API, where policies grant environments and writes require `secret_write`.
+- Resolution follows the client's grants: of the environments along a path, the longest one the client can read is the one addressed, so an environment a client is not granted never changes how the paths it can use resolve.
+- Listing follows them too: a client granted only `app/prod` sees `app/` at the root and `prod/` under `app`, the way down to what it may read, and nothing else of `app`. The way down passes through environments in between as well: granted `app` and `app/prod/x` but not `app/prod`, `LIST secret/metadata/app/prod` lists `x/`.
+- A client whose policies grant it particular environments cannot probe which other environments exist. A path under no environment at all gets the same `403 Permission denied` as a path under an environment it is not granted, and for an ungranted environment the `403` comes before anything else about the request is checked (a missing secret name, the body, the method).
+- Unscoped clients (admins, and policies with all environments) see every environment anyway and get a plain `404` for a missing one.
+
+</details>
 
 ## Versions, delete, undelete, destroy
 
-KV v2 versioning maps onto Cicada's [checkpoints and archive](../checkpoints.md).
+KV v2 versioning maps onto Cicada's [checkpoints and archive](../checkpoints.md): versions are the secret's checkpoint chain, delete and undelete are archive and restore, and destroy deletes checkpoints.
 
-- **Versions** are the secret's checkpoint chain. `?version=N` reads an old one back, `?version=0` (or no version) reads the current one as on Vault, and `secret/metadata/<environment>/<name>` lists them with timestamps.
-- **Check-and-set** is supported, so a write with `options.cas` is rejected unless it names the current version, the one reads and metadata report for the path. For an environment without an active secret of its own under the name, that is the secret it sees up the tree, an inherited active one or else its own soft-deleted one (an ancestor's soft-deleted one does not count). So `cas=0` ("create only") is refused on a path that reads as existing, and a write naming the inherited (or deleted) version creates the environment's own secret, whose versions start again at 1. Writes are serialized inside Core per secret, so two writers sending `cas=N` at once cannot both win, and the loser gets Vault's usual `400 check-and-set parameter did not match the current version` to re-read and retry. Plain writes are serialized too, so two first writes of a new name both land, as versions 1 and 2, the way Vault takes both.
-- **Delete** (`DELETE secret/data/...`, or `POST secret/delete/...` naming the current version) **archives** the secret. Cicada archives the whole secret, so only the current version can be soft deleted. Reading that version back (`?version=N`) answers `404` with the version's metadata, `deletion_time` set, and no data, as Vault does, until the secret is undeleted. A write to the path meanwhile starts a new secret at version 1.
-- **Undelete** (`POST secret/undelete/...`) **restores** it. Old versions of an archived secret stay readable while its [encryption key](../encryption.md#deleting-is-archiving) is not archived, like Vault's soft delete (an archived key answers `409`, for the reads and the undelete, until it is restored), and if an active secret took the name meanwhile the restore adds a ` (restored)` suffix, reported as a Vault warning.
-- **Deleted secrets are not inherited.** Only active secrets are read through a child path. A secret soft deleted in `app` is reachable, its old versions and metadata included, only through `app`'s own paths (`secret/data/app/NAME?version=N`, `secret/metadata/app/NAME`), never through `app/prod`, so a client granted `app/prod` alone cannot read what was deleted above it. `app/prod`'s own soft-deleted secret stays reachable at its own path, unless `app` holds an active secret of the same name, which the path then reads, versions and metadata included.
-- **Destroy** (`POST secret/destroy/...`) permanently deletes the named versions' checkpoints. The current version is refused, since its value lives on the secret itself, so delete the secret instead. Deleting checkpoints through the native API follows the same rule (the newest checkpoint is refused), so version numbers never rewind and a number is never handed out twice.
-- `DELETE secret/metadata/...` is the two-stage delete in one endpoint. The first call archives the active secret, and a second call on the archived secret removes it permanently.
+| Vault operation | Cicada effect | Notes |
+|---|---|---|
+| `GET secret/data/...?version=N` | Reads checkpoint `N` back | `?version=0` (or no version) reads the current one as on Vault; `secret/metadata/<environment>/<name>` lists the versions with timestamps |
+| Write with `options.cas` | Compared with the version the path reads and metadata report | A mismatch is Vault's `400 check-and-set parameter did not match the current version`: re-read and retry |
+| `DELETE secret/data/...`, or `POST secret/delete/...` naming the current version | **Archives** the secret | Cicada archives the whole secret, so only the current version can be soft deleted. Reading it back (`?version=N`) answers `404` with the version's metadata, `deletion_time` set and no data, until undeleted; a write to the path meanwhile starts a new secret at version 1 |
+| `POST secret/undelete/...` | **Restores** it | Old versions stay readable while the [encryption key](../encryption.md#deleting-is-archiving) is not archived, like Vault's soft delete (an archived key answers `409`, for the reads and the undelete, until it is restored). If an active secret took the name meanwhile, the restore adds a ` (restored)` suffix, reported as a Vault warning |
+| `POST secret/destroy/...` | Permanently deletes the named versions' checkpoints | The current version is refused, since its value lives on the secret itself: delete the secret instead. Version numbers never rewind, and a number is never handed out twice |
+| `DELETE secret/metadata/...` | The two-stage delete in one endpoint | The first call archives the active secret, and a second call on the archived secret removes it permanently |
 
 Content reads and writes here are recorded in the [audit logs](../audit-logs.md) exactly like their native counterparts. A secret read records the secret it served, so it shows on the secret's page and on the page of the environment holding it, which is an ancestor for an inherited read. An environment map read records the environment and the ancestors it inherits from, so it shows on their pages too, and a read that found nothing records the name in the addressed environment.
 
+<details>
+<summary>Check-and-set and inheritance details</summary>
+
+- For an environment without an active secret of its own under the name, the current version is the one it sees up the tree: an inherited active one, or else its own soft-deleted one (an ancestor's soft-deleted one does not count). So `cas=0` ("create only") is refused on a path that reads as existing, and a write naming the inherited (or deleted) version creates the environment's own secret, whose versions start again at 1.
+- Writes are serialized inside Core per secret, so two writers sending `cas=N` at once cannot both win, and the loser gets the `400` to re-read and retry. Plain writes are serialized too, so two first writes of a new name both land, as versions 1 and 2, the way Vault takes both.
+- **Deleted secrets are not inherited.** Only active secrets are read through a child path. A secret soft deleted in `app` is reachable, its old versions and metadata included, only through `app`'s own paths (`secret/data/app/NAME?version=N`, `secret/metadata/app/NAME`), never through `app/prod`, so a client granted `app/prod` alone cannot read what was deleted above it. `app/prod`'s own soft-deleted secret stays reachable at its own path, unless `app` holds an active secret of the same name, which the path then reads, versions and metadata included.
+- Deleting checkpoints through the native API follows the destroy rule (the newest checkpoint is refused), so version numbers never rewind there either.
+
+</details>
+
 ## Authentication
 
-Requests authenticate with the standard `X-Vault-Token` header, in three ways.
+Requests authenticate with the standard `X-Vault-Token` header, in three ways, and a Cicada session token is accepted directly as well.
 
-- With a **static API key**, the token is a Cicada [API key](./api.md) as `<key>:<secret>`, or the bare `K_.._KS_.._S` concatenation. A verified secret is cached for 60 seconds, so polling clients don't pay the bcrypt verification each request. The key's status and both [source IP whitelists](../access-control.md#source-ip-whitelists) are still re-checked every request, so revocation applies immediately.
-- With an **AppRole login**, `POST /vault/v1/auth/approle/login` with `role_id` = the API key and `secret_id` = its secret returns a short-lived `T_.._T` [API token](./api.md#short-lived-api-tokens) in the standard Vault auth envelope, the lease model AppRole-capable clients (Vault Agent, External Secrets Operator) expect. The durable credential travels only to the login endpoint, and everything else presents the expiring token, renewable via `POST /vault/v1/auth/token/renew-self` up to its 24 hour hard cap, revocable via `revoke-self`, and inspectable via `lookup-self`. Revocation and key or user disabling apply immediately, since tokens are re-checked every request.
-- With a **JWT login**, the way Vault's own JWT auth method works: `POST /vault/v1/auth/jwt/login` with `{"jwt": "<token>", "role": "<optional>"}` exchanges a token issued by a [trusted issuer](../setup/advanced.mdx#workload-identity) (a CI job's or Kubernetes service account's platform token) or by a [login provider with token exchange](../setup/advanced.mdx#token-exchange) (a user's ID token) for a Cicada session token, returned as `client_token` in the auth envelope. `vault login -method=jwt`, `hashicorp/vault-action` with `method: jwt` and Vault Agent's `jwt` auto-auth work unchanged. `role` is optional (the rules and providers are matched from the token itself); given, it names the workload rule or the login provider to log in through, by name or id, and that rule alone is evaluated, as Vault evaluates the named role, rather than the first rule of the issuer the token matches. A role nothing accepting the token's issuer has answers Vault's `role "…" could not be found`, before the login has any effect. The token lives for the rule's `token_ttl_secs` (or the session ttl) and is neither renewable nor revocable: `lease_duration` reports its lifetime, `renewable` is `false`, and a workload exchanges its next platform token when it needs a new one. Disabling the user refuses it at once, which for a workload means disabling its rule or trusted issuer (one in the Core config takes a restart of Core). Narrowing the rule's claims does not: a token already issued lives out its lifetime (see [Workload identity](../setup/advanced.mdx#workload-identity)). A user logging in through a login provider is refused while they have a second factor enrolled and **Skip 2FA for external logins** turned off (it is on by default, see [Two-factor authentication](../setup/advanced.mdx#two-factor-authentication)), since the login cannot ask for it. Rejections come back as `400 error validating token: …`.
+| Method | `X-Vault-Token` value or login endpoint | Lifetime | Notes |
+|---|---|---|---|
+| Static [API key](./api.md) | `<key>:<secret>`, or the bare `K_.._KS_.._S` concatenation | No lease | The verified secret is cached for 60 seconds, so polling clients do not pay the bcrypt verification each request; the key's status and both [source IP whitelists](../access-control.md#source-ip-whitelists) are still re-checked every request, so revocation applies immediately |
+| AppRole login | `POST /vault/v1/auth/approle/login` with `role_id` = the API key and `secret_id` = its secret, returning a short-lived `T_.._T` [API token](./api.md#short-lived-api-tokens) in the standard Vault auth envelope | 1 hour, renewable via `POST /vault/v1/auth/token/renew-self` up to its 24 hour hard cap | The lease model AppRole-capable clients (Vault Agent, External Secrets Operator) expect: the durable credential travels only to the login endpoint, everything else presents the expiring token, revocable via `revoke-self` and inspectable via `lookup-self`. Revocation and key or user disabling apply immediately, since tokens are re-checked every request |
+| JWT login | `POST /vault/v1/auth/jwt/login` with `{"jwt": "<token>", "role": "<optional>"}`, returning a Cicada session token as `client_token` | The rule's `token_ttl_secs` (or the session ttl); neither renewable nor revocable | Exchanges a token issued by a [trusted issuer](../setup/advanced.mdx#workload-identity) (a CI job's or Kubernetes service account's platform token) or by a [login provider with token exchange](../setup/advanced.mdx#token-exchange) (a user's ID token), the way Vault's own JWT auth method works: `vault login -method=jwt`, `hashicorp/vault-action` with `method: jwt` and Vault Agent's `jwt` auto-auth work unchanged |
+| Cicada session token | The token itself, whether from this login, from `POST /auth/token` or from the UI's login | Its ttl, which `lookup-self` reports | Checked like on the request APIs: the user's whitelist and `enabled` |
 
-  A Cicada session token is also accepted directly as `X-Vault-Token`, whether it came from this login, from `POST /auth/token` or from the UI's login. It is checked like on the request APIs (the user's whitelist and `enabled`), and `lookup-self` reports its real ttl.
+```bash
+# AppRole: the api key logs in once, the short-lived token rides in X-Vault-Token afterwards
+curl -X POST https://cicada.example.com/vault/v1/auth/approle/login \
+  -d '{"role_id": "K_..._K", "secret_id": "S_..._S"}'
+# => {"auth": {"client_token": "T_..._T", "lease_duration": 3600, "renewable": true,
+#              "metadata": {"username": "deployer"}, "policies": ["default"], ...},
+#     "data": null, "lease_id": "", ...}
 
-Any authentication failure returns Vault's `403 permission denied`. Static API key tokens, AppRole logins and JWT logins are failure-rate-limited per client IP like every other credential (see [Advanced Setup](../setup/advanced.mdx#sessions)), and once the limit trips the answer is `429 Too Many Requests` rather than another `403` or `400`, so a client hammering a wrong key can tell them apart. A `T_.._T` token or a Cicada session token presented as `X-Vault-Token` is not counted: both are high entropy and cost no bcrypt to check, so a wrong or expired one simply gets `403`. `sys/health`, `sys/seal-status`, and `sys/leader` are unauthenticated as on Vault itself, so load balancer checks and `vault status` work unchanged.
+curl -H "X-Vault-Token: T_..._T" https://cicada.example.com/vault/v1/secret/data/app/prod/DB_PASSWORD
+```
+
+```bash
+# JWT: a GitHub Actions job's platform token, exchanged through the issuer's "deploy" rule
+curl -X POST https://cicada.example.com/vault/v1/auth/jwt/login \
+  -d "{\"jwt\": \"$ACTIONS_ID_TOKEN\", \"role\": \"deploy\"}"
+# => {"auth": {"client_token": "eyJ...", "lease_duration": 900, "renewable": false,
+#              "metadata": {"role": "deploy", "username": "..."}, "policies": ["default"], ...}}
+```
+
+Any authentication failure returns Vault's `403 permission denied`. Static API key tokens, AppRole logins and JWT logins are failure-rate-limited per client IP like every other credential (see [Advanced Setup](../setup/advanced.mdx#sessions)), and once the limit trips the answer is `429 Too Many Requests` rather than another `403` or `400`, so a client hammering a wrong key can tell them apart; a `T_.._T` token or a Cicada session token presented as `X-Vault-Token` is not counted, since both are high entropy and cost no bcrypt to check, so a wrong or expired one simply gets `403`.
+
+<details>
+<summary>JWT login details</summary>
+
+- `role` is optional, since the rules and providers are matched from the token itself. Given, it names the workload rule or the login provider to log in through, by name or id, and that rule alone is evaluated, as Vault evaluates the named role, rather than the first rule of the issuer the token matches. A role nothing accepting the token's issuer has answers Vault's `role "…" could not be found`, before the login has any effect.
+- `lease_duration` reports the token's lifetime and `renewable` is `false`: a workload exchanges its next platform token when it needs a new one.
+- Disabling the user refuses the token at once, which for a workload means disabling its rule or trusted issuer (one in the Core config takes a restart of Core). Narrowing the rule's claims does not: a token already issued lives out its lifetime (see [Workload identity](../setup/advanced.mdx#workload-identity)).
+- A user logging in through a login provider is refused while they have a second factor enrolled and **Skip 2FA for external logins** turned off (it is on by default, see [Two-factor authentication](../setup/advanced.mdx#two-factor-authentication)), since the login cannot ask for it.
+- Rejections come back as `400 error validating token: …`.
+
+</details>
 
 ## Reading Cicada from External Secrets Operator
 
@@ -90,8 +159,16 @@ spec:
 
 ## Dialect notes
 
-The surface is one KV v2 mount, so `sys/mounts` management, policies, namespaces, and other engines are not implemented. Paths outside it return `404`, and unsupported methods on its paths `405`.
+The surface is one KV v2 mount, and the quirks Vault clients rely on are honored on it.
 
-Secret metadata is read-only. `GET secret/metadata/...` reports fixed settings (`cas_required: false`, `max_versions: 0`, `delete_version_after: 0s`, `custom_metadata: null`), and metadata writes (`POST`/`PUT`/`PATCH secret/metadata/...`, i.e. `vault kv metadata put` / `patch`) answer `405`. So per-secret custom metadata, version limits and `cas_required` cannot be set, and External Secrets Operator's PushSecret, which tags the secrets it writes through custom metadata, is unsupported; its reading side works.
+| Feature | Behavior |
+|---|---|
+| `sys/mounts` management, policies, namespaces, other engines | Not implemented: paths outside the mount return `404`, and unsupported methods on its paths `405` |
+| Unauthenticated endpoints | `sys/health`, `sys/seal-status` and `sys/leader`, as on Vault itself, so load balancer checks and `vault status` work unchanged |
+| Secret metadata | Read-only: `GET secret/metadata/...` reports fixed settings (`cas_required: false`, `max_versions: 0`, `delete_version_after: 0s`, `custom_metadata: null`), and metadata writes (`POST` / `PUT` / `PATCH secret/metadata/...`, i.e. `vault kv metadata put` / `patch`) answer `405` |
+| Custom metadata, version limits, `cas_required` | Cannot be set per secret, so External Secrets Operator's PushSecret, which tags the secrets it writes through custom metadata, is unsupported; its reading side works |
+| Missing KV paths | `404` with an empty `errors` array, as Vault reports them |
+| `LIST` | Arrives as a custom HTTP method; its `GET ?list=true` form also works |
+| `POST` vs `PUT` | The CLIs send some documented-as-POST endpoints as `PUT`, and Cicada accepts both |
 
-Vault reports missing KV paths as `404` with an empty `errors` array, `LIST` arrives as a custom HTTP method (its `GET ?list=true` form also works), and the CLIs send some documented-as-POST endpoints as PUT. Cicada accepts these quirks, verified against the real `bao` CLI.
+These quirks are verified against the real `bao` CLI.

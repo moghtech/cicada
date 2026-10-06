@@ -20,9 +20,38 @@ curl https://cicada.example.com/write/CreateFilesystem \
   --data '{ "name": "new-filesystem" }'
 ```
 
-Requests authenticate with an **API key pair** (`X-Api-Key` / `X-Api-Secret`, created from your user profile, optionally with an expiry, carrying the full permissions of its user), a login **JWT** (`Authorization`, bare or after the `Bearer` scheme, which is matched in any case), or a **signed request** made with an Ed25519 key pair. Users sign with a [signing key](#signing-keys) (`X-API-TYPE: User`, or no type at all), and devices, onboarding keys and recovery keys with their own key pairs (`X-API-TYPE: Device`, `OnboardingKey` or `RecoveryKey`), which the Periphery agent and the Rust client's `ClientType` use. The signature (`X-API-SIGNATURE`) is an Ed25519 signature, which Core verifies with the signer's public key (`X-API-PUBLIC-KEY`) alone. It covers the host of the Core address the client uses (`X-API-HOST`), the request's method, path and query, its timestamp (`X-API-TIMESTAMP`, in unix milliseconds, which must be within `signed_request_timestamp_tolerance_ms` of Core's clock, a second by default, so keep clocks synchronized), a nonce (`X-API-NONCE`) and the SHA-256 of its exact body bytes. A captured request can therefore not be altered or used at another Core, nor replayed: Core refuses a signature it has already seen, and one whose timestamp has aged out (see [Signed requests](#signed-requests)). A request failing any part of the check is a `401`. Core reads at most 2 MiB of a signed request's body to check it, and answers a larger one with `413`. The signature format stays stable across releases, so Core, Periphery and applications embedding the [loader](../setup/application-loader.md) [upgrade independently](../setup/connect-devices.mdx#upgrading-core-and-devices). Periphery tunnels its read/write traffic over a websocket at `/ws` (the upgrade request signed the same way), which also carries Core's pushed change notifications, and the signed HTTP form stays valid for device clients. A websocket message is capped at 64 MiB both ways: a tunneled request whose response would exceed it (a very large file, once JSON encoded) is answered with `413` instead, so the one request fails rather than the whole connection, and the content stays readable over HTTP.
+## Authentication {#authentication}
 
-Account self-service (password changes, two-factor enrolment, linking OAuth providers, creating and deleting your own API keys and signing keys) lives under **`/auth`** rather than the RPC surface. `/auth/manage` is for **login sessions** (JWTs). An API key pair or a signing key is refused with `403` on everything that changes how its user can log in (passwords, usernames, 2FA, creating API keys or signing keys, linked logins), having no login to be recent, whatever `reauthentication_window_seconds` is set to. The exception is the [login provider and trusted issuer requests](#other-requests-worth-knowing), which take a super admin's API key or signing key, along with the few requests that need no recent login (`GetUserId`, the provider and issuer listings, deleting an API key or a signing key). A device, onboarding or recovery key's signature is refused with `403`, and an API token (read there as a malformed JWT) or a disabled user's credentials with `401`. Administrators manage keys through the RPC surface instead (`UpdateApiKey` / `BatchDeleteApiKeys` and `UpdateSigningKey` / `BatchDeleteSigningKeys`, below).
+Every request carries one credential. A request carrying `Authorization`, `X-Api-Key` or `X-Api-Token` is authenticated by it, and any signature headers it also carries are not checked.
+
+| Credential | Headers | Who uses it | Notes |
+|---|---|---|---|
+| **API key pair** | `X-Api-Key` / `X-Api-Secret` | Scripts, the TypeScript client, the Terraform provider | Created from your user profile, optionally with an expiry. Carries the full permissions of its user. Exchange it for a [short-lived token](#short-lived-api-tokens) so the pair travels only once. |
+| **Session JWT** | `Authorization`, bare or after the `Bearer` scheme (matched in any case) | The UI, the TypeScript client | A login session. The only credential for the account requests under [`/auth/manage`](#auth-and-auth-manage). |
+| **API token** | `X-API-TOKEN`, or `Authorization` as a bearer | Anything that would otherwise hold an API key | Minted by `CreateApiToken`: 1 hour by default, 24 hours at most, revocable, and it cannot mint further tokens. |
+| **Signing key** | `X-API-PUBLIC-KEY`, `X-API-HOST`, `X-API-TIMESTAMP`, `X-API-NONCE`, `X-API-SIGNATURE`, with `X-API-TYPE: User` or no type | The Rust client, the Terraform provider, another Core's Cicada providers | An Ed25519 key pair a user signs with. The private key never leaves the client. See [Signing keys](#signing-keys). |
+| **Device, onboarding or recovery key** | The same signature headers with `X-API-TYPE: Device`, `OnboardingKey` or `RecoveryKey` | The Periphery agent, the Rust client's `ClientType` | The key pairs devices own. A recovery key signs `RecoverDevice` and nothing else. |
+
+Signed requests share four properties, detailed under [Signed requests](#signed-requests).
+
+- The signature covers the host of the Core address the client uses, the method, path and query, a unix-millisecond timestamp (within `signed_request_timestamp_tolerance_ms` of Core's clock, a second by default: keep clocks synchronized), a nonce and the SHA-256 of the exact body bytes. Core verifies it with the signer's public key alone.
+- A captured request can therefore not be altered, used at another Core or replayed: Core refuses a signature it has already seen and a timestamp that has aged out. Any failed check is a `401`.
+- Core reads at most 2 MiB of a signed request's body to check it, and answers a larger one with `413`.
+- The signature format stays stable across releases, so Core, Periphery and applications embedding the [loader](../setup/application-loader.md) [upgrade independently](../setup/connect-devices.mdx#upgrading-core-and-devices).
+
+Periphery tunnels its read/write traffic over a websocket at `/ws` (the upgrade request signed the same way), which also carries Core's pushed change notifications, and the signed HTTP form stays valid for device clients. A websocket message is capped at 64 MiB both ways: a tunneled request whose response would exceed it (a very large file, once JSON encoded) is answered with `413` instead, so the one request fails rather than the whole connection, and the content stays readable over HTTP.
+
+## `/auth` and `/auth/manage` {#auth-and-auth-manage}
+
+Account self-service (password changes, two-factor enrolment, linking OAuth providers, creating and deleting your own API keys and signing keys) lives under **`/auth`** rather than the RPC surface, and `/auth/manage` is built for **login sessions** (JWTs).
+
+| Surface | Credentials accepted | Used for |
+|---|---|---|
+| `/auth/manage` account requests: passwords, usernames, 2FA, `CreateApiKey`, `CreateSigningKey`, linked logins | A session with a [recent login](../setup/advanced.mdx#sessions) only | Changing how the caller can log in |
+| `/auth/manage/{Create,Update,Delete}ExternalLoginProvider` and `...TrustedIssuer` | A session with a recent login, or a **super admin's** API key or signing key | Managing [login providers and trusted issuers](#login-providers-and-trusted-issuers), what the Terraform provider and scripts use |
+| `/auth/manage/GetUserId`, `DeleteApiKey`, `DeleteSigningKey`, and the `ListExternalLoginProviders` / `ListTrustedIssuers` listings (super admin) | A session, an API key or a signing key, with no recent login needed | The caller's id, deleting one of your own keys, reading the stored providers and issuers |
+
+An API key or signing key is refused with `403` on everything that changes how its user can log in, having no login to be recent, whatever `reauthentication_window_seconds` is set to. A device, onboarding or recovery key's signature is refused with `403` on `/auth/manage` at all, and an API token (read there as a malformed JWT) or a disabled user's credentials with `401`. Administrators manage keys through the RPC surface instead: `UpdateApiKey` / `BatchDeleteApiKeys` and `UpdateSigningKey` / `BatchDeleteSigningKeys` (see [API keys and signing keys](#api-keys-and-signing-keys)).
 
 ## Short-lived API tokens
 
@@ -33,31 +62,62 @@ curl -X POST https://cicada.example.com/write/CreateApiToken \
   --header "Content-Type: application/json" \
   --header "X-API-KEY: your_api_key" \
   --header "X-API-SECRET: your_api_secret" \
-  --data '{ "ttl_seconds": 3600 }'
+  --data '{ "ttl_seconds": 3600, "name": "ci" }'
 # => { "token": "T_.._T", "expires": ..., "max_expires": ..., "renewable": true }
 ```
 
-The token is returned exactly once (only its hash is stored) and rides in the **`X-API-TOKEN`** header, or as an `Authorization` bearer (the scheme in any case), anywhere the API accepts credentials. `ttl_seconds` defaults to **1 hour**, clamped between 60 seconds and **24 hours**. Minting requires the API key credentials themselves, so any other authentication (JWT, signature, or a token, which must not mint further tokens) is refused.
+The token is returned exactly once (only its hash is stored) and rides in the **`X-API-TOKEN`** header, or as an `Authorization` bearer (the scheme in any case), anywhere the API accepts credentials. `ttl_seconds` defaults to **1 hour**, clamped between 60 seconds and **24 hours**, and `name` is an optional label for the listing. Minting requires the API key credentials themselves, so any other authentication (JWT, signature, or a token, which must not mint further tokens) is refused.
 
 Three requests act on the token they authenticate with (`X-API-TOKEN`).
 
-- `/read/GetApiTokenInfo` returns the token's `expires`, `max_expires`, and remaining `ttl_seconds`.
-- `/write/RenewApiToken` extends the token by `increment_seconds` from now (default 1 hour), never past `max_expires`, the **24 hour hard cap** set at mint time. For longer, re-authenticate with the API key for a fresh token.
-- `/write/RevokeApiToken` makes the token stop authenticating immediately.
+| Request | Does | Notes |
+|---|---|---|
+| `/read/GetApiTokenInfo` | Returns the token's `expires`, `max_expires` and remaining `ttl_seconds` | |
+| `/write/RenewApiToken` | Extends the token by `increment_seconds` from now | Default 1 hour, never past `max_expires`, the **24 hour hard cap** set at mint time. For longer, re-authenticate with the API key for a fresh token |
+| `/write/RevokeApiToken` | Makes the token stop authenticating immediately | With an `id` from `ListApiTokens`, revokes that token from any credential of the owning user instead |
 
-Tokens are also manageable without presenting them. `/read/ListApiTokens` lists the live tokens minted from the calling user's API keys — never the token strings themselves, which are returned exactly once at mint time — with an `api_key` filter, `terms` matching the mint-time `name` label, and the usual pagination and sorting. `/write/RevokeApiToken` with an `id` from that listing revokes that token from any credential of the owning user: the way to cut off a token you no longer hold. Expired tokens no longer authenticate and are purged lazily, so they never appear in the listing.
+Tokens are also manageable without presenting them. `ListApiTokens` lists the live tokens minted from the calling user's API keys, and `RevokeApiToken` with an `id` from that listing is the way to cut off a token you no longer hold.
 
-Revocation is immediate and server-side, and every token-authenticated request re-checks the parent key and user, so disabling either, or changing either's [source IP whitelist](../access-control.md#source-ip-whitelists), cuts its tokens off at once. Minting is refused from outside the whitelists. The [Vault compatible API](./vault-api.md)'s AppRole login mints these same tokens under Vault's lease model.
+```bash
+# The live tokens of one of your API keys whose label contains "ci"
+curl https://cicada.example.com/read/ListApiTokens \
+  --header "Content-Type: application/json" \
+  --header "X-Api-Key: your_api_key" \
+  --header "X-Api-Secret: your_api_secret" \
+  --data '{ "api_key": "apikey_...", "terms": ["ci"], "sort_by": "ExpiresAt" }'
+# => [ { "id": "apitoken_...", "api_key": "apikey_...", "api_key_name": "...", "name": "ci",
+#        "expires_at": "...", "max_expires_at": "...", "created_at": "...", "updated_at": "..." } ]
 
-Both typed clients cover the flow, `create_api_token` / `api_token_info` / `renew_api_token` / `revoke_api_token` on Rust, `createToken` / `tokenInfo` / `renewToken` / `revokeToken` on TypeScript (`createToken` needs api-key credentials).
+# Revoke one by id, from any credential of the owning user
+curl https://cicada.example.com/write/RevokeApiToken \
+  --header "Content-Type: application/json" \
+  --header "X-Api-Key: your_api_key" \
+  --header "X-Api-Secret: your_api_secret" \
+  --data '{ "id": "apitoken_..." }'
+```
+
+The listing never holds the token strings themselves, which are returned exactly once at mint time. It takes an `api_key` filter (by id, one of your keys), `terms` matching the mint-time `name` label, and the usual [pagination and sorting](#pagination-search-and-sorting). Expired tokens no longer authenticate and are purged lazily, so they never appear in it.
+
+Revocation is immediate and server-side. Every token-authenticated request re-checks the parent key and user, so disabling either, or changing either's [source IP whitelist](../access-control.md#source-ip-whitelists), cuts its tokens off at once, and minting is refused from outside the whitelists. The [Vault compatible API](./vault-api.md)'s AppRole login mints these same tokens under Vault's lease model.
+
+Both typed clients cover the flow: `create_api_token` / `api_token_info` / `renew_api_token` / `revoke_api_token` on Rust, `createToken` / `tokenInfo` / `renewToken` / `revokeToken` on TypeScript (`createToken` needs api-key credentials).
 
 ## Signing keys
 
-A **signing key** is an Ed25519 key pair a user authenticates requests with, the way devices do. Core stores only the public key, which verifies the key's signatures and can make none, and each request is signed with the private key, which is never sent. A captured request is therefore good for nothing but itself, where an API key's secret travels with every request. Like an API key, a signing key carries the full permissions of its user, and can be disabled, expire and be restricted to source IPs. The Rust client, the [Terraform provider](./terraform.md) and another Cicada Core's [Cicada providers](../access-control.md#remote-cicada-identities) sign with one. The TypeScript client authenticates with a JWT or an API key pair only.
+A **signing key** is an Ed25519 key pair a user authenticates requests with, the way devices do. Core stores only the public key, which verifies the key's signatures and can make none, and each request is signed with the private key, which is never sent. Like an API key, a signing key carries the full permissions of its user, and can be disabled, expire and be restricted to source IPs.
+
+| | API key | Signing key |
+|---|---|---|
+| What travels | The key and its secret, on every request | A signature over the one request. The private key stays on the client |
+| A captured request | Reusable until the key is disabled | Good for nothing but itself: Core refuses a replay, another host and an altered body |
+| Who can create one | Its owner, from a session with a [recent login](../setup/advanced.mdx#sessions) | The same, and never an API key or signing key (`403`) |
+| Works on | `/read`, `/write`, `/user`, `/auth/manage` (what a key may do there), and the [Vault API](./vault-api.md) as `key:secret` or an AppRole login | `/read`, `/write`, `/user`, `/auth/manage` (the same requests). Not the Vault API, whose clients send a token |
+| Mints [API tokens](#short-lived-api-tokens) | Yes | No |
+| Clients | `curl`, the TypeScript client (which does not sign requests), the [Terraform provider](./terraform.md) | `curl` + OpenSSL, the Rust client, the Terraform provider, another Core's [Cicada providers](../access-control.md#remote-cicada-identities) |
 
 ### Creating a signing key
 
-Create one on your profile page (**Signing Keys**), or with the auth API's `CreateSigningKey` from a login session.
+Create one on your profile page (**Signing Keys**), or with the auth API's `CreateSigningKey` from a login session with a [recent login](../setup/advanced.mdx#sessions).
 
 ```bash
 curl https://cicada.example.com/auth/manage/CreateSigningKey \
@@ -67,30 +127,45 @@ curl https://cicada.example.com/auth/manage/CreateSigningKey \
 # => { "private_key": "MC4CAQAwBQYDK2VwBCIEI..." }
 ```
 
-- **Generated or your own.** Without a `public_key`, Core generates the pair and returns the private key (PKCS#8, base64) exactly once. To keep the private key off the network entirely, generate the pair yourself and send only its public key, as PEM or base64 SPKI. The response's `private_key` is then `null`.
+Without a `public_key`, Core generates the pair and returns the private key (PKCS#8, base64) exactly once. To keep the private key off the network entirely, generate the pair yourself and send only its public key, as PEM or base64 SPKI. The response's `private_key` is then `null`.
 
-  ```bash
-  openssl genpkey -algorithm ed25519 -out cicada.key  # the private key, which stays here
-  openssl pkey -in cicada.key -pubout                 # the public key to send
-  ```
+```bash
+openssl genpkey -algorithm ed25519 -out cicada.key  # the private key, which stays here
+openssl pkey -in cicada.key -pubout                 # the public key to send
+```
 
-  The profile page offers both. Once the key is created, it shows a snippet with the key for the Terraform provider, as environment variables or a provider block.
-- **Fields.** `name` must not be empty, can be at most 200 characters, and must be unique among your signing keys (`409` otherwise). `expires` is a unix timestamp in milliseconds, and `0`, the default, never expires. The profile page offers 90 days by default, plus 180 days, 1 year, or never. `cidr_whitelist` restricts the source IPs requests signed with the key are accepted from, on top of your own [whitelist](../access-control.md#source-ip-whitelists).
-- **Who.** You create signing keys for yourself only, from a session with a [recent login](../setup/advanced.mdx#sessions). An API key or signing key cannot create one (`403`), so a leaked key cannot mint its replacement. Neither can a [workload identity](../setup/advanced.mdx#workload-identity) user (`403`).
-- **Refusals.** A value that is not an Ed25519 public key is a `400`, including a low order point, a non-canonical encoding, and a key of another algorithm (an X25519 key gets `Invalid public key: signing keys are Ed25519 keys`). A public key already held by any credential, whether a signing key (yours or anyone's), a device, an onboarding key or a recovery key, is a `409`, which does not say whose. Requests are recognized by their public key alone, so each public key belongs to exactly one credential.
+The profile page offers both. Once the key is created, it shows a snippet with the key for the Terraform provider, as environment variables or a provider block.
+
+| Field | Rule |
+|---|---|
+| `name` | Not empty, at most 200 characters, unique among your signing keys (`409` otherwise) |
+| `expires` | A unix timestamp in milliseconds. `0`, the default, never expires. The profile page offers 90 days by default, plus 180 days, 1 year, or never |
+| `cidr_whitelist` | The source IPs requests signed with the key are accepted from, on top of your own [whitelist](../access-control.md#source-ip-whitelists) |
+| `public_key` | Optional: your own Ed25519 public key, PEM or base64 SPKI. Omit it to have Core generate the pair |
+| Who | Yourself only, from a session with a recent login. An API key or signing key cannot create one (`403`), so a leaked key cannot mint its replacement. Neither can a [workload identity](../setup/advanced.mdx#workload-identity) user (`403`) |
+
+<details>
+<summary>Refused public keys</summary>
+
+- A value that is not an Ed25519 public key is a `400`, including a low order point, a non-canonical encoding, and a key of another algorithm (an X25519 key gets `Invalid public key: signing keys are Ed25519 keys`).
+- A public key already held by any credential, whether a signing key (yours or anyone's), a device, an onboarding key or a recovery key, is a `409`, which does not say whose. Requests are recognized by their public key alone, so each public key belongs to exactly one credential.
+
+</details>
 
 Core stores the public key in its canonical base64 SPKI form (60 characters, starting `MCowBQYDK2VwAyEA`), which is what `ListSigningKeys` returns. Creating, updating and deleting a key are recorded in the [audit logs](../audit-logs.md), targeting the key.
 
 ### Signed requests
 
-A request signed with a signing key carries these headers. The first five are what the signature rests on: each is given once, in one form.
+A request signed with a signing key carries these headers, each given once, in one form. The first five are what the signature rests on.
 
-- `X-API-PUBLIC-KEY` is the signing key's public key, in base64 SPKI DER, as `ListSigningKeys` returns it.
-- `X-API-HOST` is the host the request is signed for, the `{host}` line of the message below.
-- `X-API-TIMESTAMP` is the time of signing, in unix milliseconds, as plain digits.
-- `X-API-NONCE` is a random value, new for every request: 16 to 64 characters of `A-Z`, `a-z`, `0-9`, `-` and `_`. The Rust client and the Terraform provider send 16 random bytes as 32 hex characters.
-- `X-API-SIGNATURE` is the Ed25519 signature of the message below, made with the signing key's private key: 64 bytes, in standard padded base64.
-- `X-API-TYPE` is `User`, or left out. The signature does not cover it (see below).
+| Header | Value | In the signature |
+|---|---|---|
+| `X-API-PUBLIC-KEY` | The signing key's public key, base64 SPKI DER, as `ListSigningKeys` returns it | Verifies it |
+| `X-API-HOST` | The host the request is signed for, the `{host}` line of the message below | Signed |
+| `X-API-TIMESTAMP` | The time of signing, in unix milliseconds, as plain digits | Signed |
+| `X-API-NONCE` | A random value, new for every request: 16 to 64 characters of `A-Z`, `a-z`, `0-9`, `-` and `_`. The Rust client and the Terraform provider send 16 random bytes as 32 hex characters | Signed |
+| `X-API-SIGNATURE` | The Ed25519 signature of the message below, made with the private key: 64 bytes, in standard padded base64 | Is the signature |
+| `X-API-TYPE` | `User`, or left out | No (see below) |
 
 The signed message binds the signature to one request, at one Core. It is these seven lines, joined by `\n` with no trailing newline.
 
@@ -104,10 +179,15 @@ mogh-signed-request-v1
 {sha256(body)}
 ```
 
-- `{host}` is the host of the Core address the client is configured with, the value of `X-API-HOST`: its `host[:port]` in lowercase, without the port when it is the scheme's default. `https://Cicada.Example.com/` is signed as `cicada.example.com`, and `http://10.0.0.5:9220` as `10.0.0.5:9220`. An IPv4 address is written as its four decimal numbers, an IPv6 address in brackets and in its shortest form (`[::1]:9220`), and a name outside of ASCII in its punycode (`xn--`) form. Core accepts the request only when that is the host of its `host` or of one of its `extra_hosts` (see [Signed request hosts](../setup/advanced.mdx#signed-request-hosts)). It goes by the host the client signed, never by where the request arrived (its `Host` header).
-- `{METHOD}` is the method as it is sent (`POST`), and `{path_and_query}` the path Core receives (`/read/GetVersion`, `/auth/manage/CreateTrustedIssuer`), with its query.
-- `{timestamp}` and `{nonce}` are the values of their headers.
-- `{sha256(body)}` is the lowercase hex SHA-256 of the exact body bytes sent, and of empty input for a request without a body (a `GET`, the websocket upgrade `GET /ws` included).
+| Line | Value |
+|---|---|
+| `{host}` | The host of the Core address the client is configured with (the value of `X-API-HOST`): `host[:port]` in lowercase, without the port when it is the scheme's default. `https://Cicada.Example.com/` signs as `cicada.example.com`, `http://10.0.0.5:9220` as `10.0.0.5:9220`. IPv4 as four decimal numbers, IPv6 in brackets and in its shortest form (`[::1]:9220`), a name outside ASCII in punycode (`xn--`) |
+| `{METHOD}` | The method as it is sent (`POST`) |
+| `{path_and_query}` | The path Core receives (`/read/GetVersion`, `/auth/manage/CreateTrustedIssuer`), with its query |
+| `{timestamp}`, `{nonce}` | The values of their headers |
+| `{sha256(body)}` | The lowercase hex SHA-256 of the exact body bytes sent, and of empty input for a request without a body (a `GET`, the websocket upgrade `GET /ws` included) |
+
+Core accepts the request only when `{host}` is the host of its `host` or of one of its `extra_hosts` (see [Signed request hosts](../setup/advanced.mdx#signed-request-hosts)). It goes by the host the client signed, never by where the request arrived (its `Host` header). The Rust client and the Terraform provider sign the path relative to their configured address: behind a proxy serving Core under a path prefix, which the proxy must strip, give them the address with the prefix.
 
 Ed25519 signing is deterministic, so an implementation can check itself against a fixed case. A `POST` to `/read?x=1` at `https://example.com` with the body `{"type":"GetUserId","params":{}}`, the timestamp `1718000000000` and the nonce `0123456789abcdef0123456789abcdef` signs this message.
 
@@ -123,25 +203,27 @@ POST
 
 With the example key of [RFC 8410](https://www.rfc-editor.org/rfc/rfc8410), `MC4CAQAwBQYDK2VwBCIEINTuctv5E1hK1bbY8fdp+K06/nwoy/HU++CXqI9EdVhC` (public key `MCowBQYDK2VwAyEAGb9ECWmEzf6FQbrBZ9w7lshQhqowtrbLDFw4rXAxZuE=`), the signature is `Njr3/bBJ/8KlrrnfSauEu0CQZg8NvcK1WIeNqfC6kXri2ZHm3whO7Z8JINSNeknfgE4kFv9gfJbt4bu9TW1kAw==`.
 
-The Rust client and the Terraform provider sign the path relative to their configured address. Behind a proxy serving Core under a path prefix, which the proxy must strip, give them the address with the prefix. A request that also carries `Authorization`, `X-Api-Key` or `X-Api-Token` is authenticated by those, and its signature is not checked.
-
 Core verifies the signature with the public key the request names, and with nothing else, then looks that key up among its credentials. A client needs no key of Core's to sign, and no key Core holds can make a signature for a client.
 
 Core checks a signed request in this order.
 
-1. **The headers**, as soon as they arrive, before the body is read. A refusal here is a `401` which says what is refused, and does not count against the [rate limit](#error-responses).
-   - The timestamp must be within `signed_request_timestamp_tolerance_ms` of Core's clock, a second by default (see [Signed request timestamps](../setup/advanced.mdx#signed-request-timestamps)). Otherwise the error starts `Signed at a time too far from the clock of this server`. The Rust client and the Terraform provider then sign the request anew and send it once more, since the first may only have been slow to connect.
-   - The host must be one Core is configured with. Otherwise the error starts `Signed for a host this server is not configured as: '<host>'`: the address belongs in Core's [`extra_hosts`](../setup/advanced.mdx#signed-request-hosts), and no other key would get through.
-   - Each header must be there once, in its form: an Ed25519 public key in base64 SPKI, a nonce as above, a signature of 64 bytes.
-
-   The body then has until 30 seconds past the timestamp's window to arrive (the tolerance plus 30 seconds after the timestamp), enough for 2 MiB at about 70 KB/s; a body still arriving then is refused with `408`.
+1. **The headers**, as soon as they arrive, before the body is read: the timestamp within the tolerance, the host one Core is configured with, each header present once in its form. A refusal here is a `401` which says what is refused, and does not count against the [rate limit](#error-responses).
 2. **The body and the signature.** Core reads at most 2 MiB of the body (`413` otherwise), and verifies the signature over it (`401 Invalid client credentials` when it does not verify).
-3. **That the signature is new.** Core remembers each signature that verified for as long as a request carrying it could still complete (the tolerance plus 30 seconds after its timestamp), and refuses it a second time with `401`, however slowly the repeat sends its body. Every request, a retry included, must be signed anew, with a nonce of its own. The memory is per Core instance and does not survive a restart. Behind a load balancer spreading requests over several instances, a replay can land on one that has not seen the signature, so TLS stays the protection against capturing requests in the first place.
-4. **The key.** An unknown, disabled or expired signing key is a `401`. A request from outside the key's or its user's [source IP whitelist](../access-control.md#source-ip-whitelists) is a `403`. A disabled user's key is a `401`, except on `/user`, which lets a disabled user read their own account, as the other credentials do. Deleting a user deletes their signing keys.
+3. **That the signature is new.** A signature Core has already seen is a `401`, so every request, a retry included, must be signed anew, with a nonce of its own.
+4. **The key.** An unknown, disabled or expired signing key is a `401`. A request from outside the key's or its user's [source IP whitelist](../access-control.md#source-ip-whitelists) is a `403`.
 
-`X-API-TYPE` is not covered by the signature. It only tells Core which kind of credential to look the public key up in. A public key belongs to one credential of any kind, so a request relabeled with another type finds nothing (`401`), and an unknown type is a `401` too.
+<details>
+<summary>Exact timings, limits and error texts</summary>
 
-A signing key works on `/read`, `/write` and `/user`. On `/auth/manage` it can do what an API key can: the caller's id (`GetUserId`), the provider and issuer listings and management for a super admin's key, and deleting an API key or signing key. It does not work on the [Vault compatible API](./vault-api.md), whose clients send a token, and it cannot mint [API tokens](#short-lived-api-tokens).
+- **Timestamp.** It must be within `signed_request_timestamp_tolerance_ms` of Core's clock, a second by default (see [Signed request timestamps](../setup/advanced.mdx#signed-request-timestamps)). Otherwise the error starts `Signed at a time too far from the clock of this server`. The Rust client and the Terraform provider then sign the request anew and send it once more, since the first may only have been slow to connect.
+- **Host.** Otherwise the error starts `Signed for a host this server is not configured as: '<host>'`: the address belongs in Core's [`extra_hosts`](../setup/advanced.mdx#signed-request-hosts), and no other key would get through.
+- **Header form.** An Ed25519 public key in base64 SPKI, a nonce as above, a signature of 64 bytes, each header there once.
+- **Body deadline.** The body has until 30 seconds past the timestamp's window to arrive (the tolerance plus 30 seconds after the timestamp), enough for 2 MiB at about 70 KB/s. A body still arriving then is refused with `408`.
+- **Replay memory.** Core remembers each signature that verified for as long as a request carrying it could still complete (the tolerance plus 30 seconds after its timestamp), and refuses it a second time with `401`, however slowly the repeat sends its body. The memory is per Core instance and does not survive a restart. Behind a load balancer spreading requests over several instances, a replay can land on one that has not seen the signature, so TLS stays the protection against capturing requests in the first place.
+- **Disabled users.** A disabled user's key is a `401`, except on `/user`, which lets a disabled user read their own account, as the other credentials do. Deleting a user deletes their signing keys.
+- **`X-API-TYPE`.** Not covered by the signature. It only tells Core which kind of credential to look the public key up in. A public key belongs to one credential of any kind, so a request relabeled with another type finds nothing (`401`), and an unknown type is a `401` too.
+
+</details>
 
 With `curl` and OpenSSL 3, for a key file made as [above](#creating-a-signing-key):
 
@@ -196,15 +278,22 @@ The Terraform provider takes the private key as [`signing_key`](./terraform.md#s
 
 ### Managing signing keys
 
-`ListSigningKeys` lists your own signing keys, with the usual [pagination and sorting](#pagination-search-and-sorting). `UpdateSigningKey` renames a key, disables or re-enables it, or changes its `cidr_whitelist`. The public key never changes, so replace a key by creating another. `BatchDeleteSigningKeys` deletes by id. The auth API's `DeleteSigningKey` (`{ "public_key": "..." }`) deletes one of your own keys by its public key, from a session, an API key or a signing key, with no recent login needed. It answers `403` for another user's key and `404` for an unknown one.
+You manage your own keys, and admins manage anyone's, with the rules of [API keys](#api-keys-and-signing-keys). The public key never changes, so replace a key by creating another.
 
-The rules are the ones for [API keys](#other-requests-worth-knowing). You manage your own keys, and admins manage anyone's. A super admin's key can manage login providers and trusted issuers, so only a super admin may re-enable it, rename it or change its whitelist. Any admin may still disable it (`enabled: false` sent alone) or delete it. A non-admin touching someone else's key gets a `403` whether the key exists or not, and a batch delete drops the keys the caller may not manage.
+| Request | Surface | Does |
+|---|---|---|
+| `ListSigningKeys` | `/read` | Lists your own signing keys, with the usual [pagination and sorting](#pagination-search-and-sorting) |
+| `UpdateSigningKey` | `/write` | Renames a key (`name`), disables or re-enables it (`enabled`), or changes its `cidr_whitelist` |
+| `BatchDeleteSigningKeys` | `/write` | Deletes by `ids` |
+| `DeleteSigningKey` | `/auth/manage` | Deletes one of your own keys by `public_key`, from a session, an API key or a signing key, with no recent login needed. `403` for another user's key, `404` for an unknown one |
+
+A super admin's key can manage login providers and trusted issuers, so only a super admin may re-enable it, rename it or change its whitelist. Any admin may still disable it (`enabled: false` sent alone) or delete it. A non-admin touching someone else's key gets a `403` whether the key exists or not, and a batch delete drops the keys the caller may not manage.
 
 ## Pagination, search, and sorting
 
 `List*` requests accept `limit` (items per page, default `30`, an explicit `0` disabling pagination), `page` (zero-indexed), and `terms`, a server-side search returning only entries whose name contains every term as a case-insensitive substring. Responses stay bare arrays, so omitting the params keeps the pre-pagination behavior.
 
-Most also take `sort_by`, one of the resource's sortable columns, and `sort_desc`. Sorting happens server-side **before** paging, so page 2 really is the next slice of the same ordering, and the UI tables' column headers drive these same params. Omitting `sort_by` keeps each listing's default order. Omitting `sort_desc` uses the column's natural direction (names, endpoints and paths ascending case-insensitively, timestamps newest first, flags with `true` first), while passing it forces descending or ascending. The exceptions are the provider and encryption key listings, whose default `CreatedAt` order is oldest first.
+Most also take `sort_by`, one of the resource's sortable columns, and `sort_desc`. Sorting happens server-side **before** paging, so page 2 really is the next slice of the same ordering, and the UI tables' column headers drive these same params. Omitting `sort_by` keeps each listing's default order, and omitting `sort_desc` uses the column's natural direction (names, endpoints and paths ascending case-insensitively, timestamps newest first, flags with `true` first), while passing it forces descending or ascending. The exceptions are the provider and encryption key listings, whose default `CreatedAt` order is oldest first.
 
 ```bash
 curl https://cicada.example.com/read/ListSecrets \
@@ -231,6 +320,7 @@ curl https://cicada.example.com/read/ListSecrets \
 | `ListPolicies` | `Name`, `Enabled`, `FilesystemWrite`, `SecretWrite`, `CreatedAt`, `UpdatedAt` |
 | `ListOnboardingKeys` | `Name`, `ExpiresAt` (soonest first, never-expiring last), `CreatedAt`, `UpdatedAt` |
 | `ListApiKeys` | `Name`, `Key`, `Enabled`, `ExpiresAt` (soonest first, never-expiring last), `CreatedAt`, `UpdatedAt` |
+| `ListApiTokens` | `CreatedAt` (newest first), `Name`, `ApiKey` (the parent key's name), `ExpiresAt` (soonest first), `UpdatedAt` (last renewal, most recent first) |
 | `ListSigningKeys` | `Name`, `PublicKey`, `Enabled`, `ExpiresAt` (soonest first, never-expiring last), `CreatedAt`, `UpdatedAt` |
 | `ListLogs` | `CreatedAt` (most recent first), `Method` |
 
@@ -238,46 +328,228 @@ curl https://cicada.example.com/read/ListSecrets \
 
 ## Batch requests
 
-Every kind with a multi-select in the UI has a `BatchDelete*` write taking `ids`. `BatchDeleteUsers`, `BatchDeleteDevices`, `BatchDeleteOnboardingKeys`, `BatchDeleteRecoveryKeys`, `BatchDeleteApiKeys`, `BatchDeleteSigningKeys`, `BatchDeletePolicies`, `BatchDeleteSecretMappings`, and `BatchDeleteCheckpoints` delete outright, while the archive-aware `BatchDeleteFilesystems`, `BatchDeleteNodes`, `BatchDeleteEnvironments`, `BatchDeleteSecrets`, `BatchDeleteSecretProviders`, `BatchDeleteFilesystemProviders`, `BatchDeleteKeyProviders`, and `BatchDeleteEncryptionKeys` archive active ids and purge archived ones, paired with `BatchRestore*`. Semantics, ordering and permissions are in [Batch restore and delete](../checkpoints.md#batch-restore-and-delete), and each affected resource gets its own [audit log](../audit-logs.md) record.
+Every kind with a multi-select in the UI has a `BatchDelete*` write taking `ids`.
+
+| Behavior | Requests |
+|---|---|
+| Delete outright | `BatchDeleteUsers`, `BatchDeleteDevices`, `BatchDeleteOnboardingKeys`, `BatchDeleteRecoveryKeys`, `BatchDeleteApiKeys`, `BatchDeleteSigningKeys`, `BatchDeletePolicies`, `BatchDeleteSecretMappings`, `BatchDeleteCheckpoints` |
+| Archive active ids and purge archived ones, paired with `BatchRestore*` | `BatchDeleteFilesystems`, `BatchDeleteNodes`, `BatchDeleteEnvironments`, `BatchDeleteSecrets`, `BatchDeleteSecretProviders`, `BatchDeleteFilesystemProviders`, `BatchDeleteKeyProviders`, `BatchDeleteEncryptionKeys` |
+
+Semantics, ordering and permissions are in [Batch restore and delete](../checkpoints.md#batch-restore-and-delete), and each affected resource gets its own [audit log](../audit-logs.md) record.
 
 ## Name rules
 
-Names that end up in a filesystem path or an env file are checked on write, so a name that cannot be delivered is refused at the source rather than breaking a mount later. All are trimmed first, so surrounding whitespace is never stored.
+Names that end up in a filesystem path or an env file are checked on write, so a name that cannot be delivered is refused at the source rather than breaking a mount later. All are trimmed first, so surrounding whitespace is never stored, and each has a length cap counted in bytes after trimming: a longer name is a `400 Invalid <kind> name: N bytes long, at most M allowed.`
 
-Every name also has a length cap, counted in bytes after trimming. Filesystem, node and environment names can be at most 255 bytes, a file name's limit on most filesystems, since each becomes one path component. Secret names can be at most 1024 bytes, which leaves room for Vault style paths (`db/password`). A longer name is a `400 Invalid <kind> name: N bytes long, at most M allowed.`
+| Kind (requests) | Cap | Forbidden | Why |
+|---|---|---|---|
+| **Filesystems** (`CreateFilesystem` / `UpdateFilesystem`) | 255 bytes | Empty, `.`, `..`, `/`, a NUL byte; and `,`, `\|`, `;`, `?`, a line break | Periphery mounts at `<default_mount_root>/<name>`, so the name must be a single path component. The separators split [mount specs](../mounts.md), their parameters and hook selectors, and start the query of a `cicada://` path |
+| **Nodes** (`CreateNode`, `UpdateNode`, `CopyNode`) | 255 bytes | Empty, `.`, `..`, `/`, a NUL byte (the separators stay legal) | The name becomes a file or directory under the mount |
+| **Environments** (`CreateEnvironment` / `UpdateEnvironment`) | 255 bytes | Empty, `.`, `..`, `/`, a NUL byte; and `+`, `,`, `&`, `\|`, `;`, `?`, `=`, a line break | The name is one segment of the environment's [path](../secrets.md#environments), which addresses it in mount specs (where it becomes a directory), over the [Vault API](./vault-api.md) and in interpolation requests. The separators split the environment lists in mount specs (`env=app/prod+shared`), the specs themselves, `CICADA_ENVIRONMENTS` and `cicada://…?env=` paths, none of which has an escape |
+| **Secrets** (`CreateSecret` / `UpdateSecret`, and the [Vault API](./vault-api.md) writes that reach them) | 1024 bytes | Empty, `=`, CR, LF, a leading `#`, `export ` or byte order mark (U+FEFF); and `:` | The name must be representable in a `.env` file. Every [template](../templates.md#missing-secrets) reference reads `:` as the start of its missing value behaviour (`[[NAME:-default]]`), so such a secret could never be interpolated. The cap leaves room for Vault style paths (`db/password`) |
 
-Where a request takes a resource by id or name (filesystems, environments, policies, users), an exact id match wins, so a resource named like another one's id (`fs_01m0...`) never shadows it.
+255 bytes is a file name's limit on most filesystems, since each of those names becomes one path component. A refusal is a `400 Invalid filesystem name: ...`, `Invalid environment name: ...` or `Invalid secret name: ...`.
 
-- **Filesystems** (`CreateFilesystem` / `UpdateFilesystem`) must be non-empty, contain no `/` or NUL byte, and not be `.` or `..`, since Periphery mounts at `<default_mount_root>/<name>` and the name must be a single path component. They also cannot contain `,`, `|`, `;`, `?` or a line break, which separate [mount specs](../mounts.md), their parameters and hook selectors, and start the query of a `cicada://` path. A `=` or a bare `*` stays legal, but a [hook](../mounts.md#reload-and-restart-hooks) selects such a filesystem by its mountpoint. Anything else is a `400 Invalid filesystem name: ...`.
-- **Nodes** (`CreateNode`, `UpdateNode`, `CopyNode`) follow the same path component rule (the separators stay legal), since the name becomes a file or directory under the mount. Git-synced filesystems are unaffected, since their files keep the names they have in the repository. The sync skips only an entry whose name cannot be a path component at all (empty, `.`, `..`, or holding `/`, `\` or a NUL byte). A name over 255 bytes still syncs, and Periphery [skips it with a warning](../mounts.md#tmpfs-mounts). A [Cicada source](../filesystems.md#cicada-filesystems) skips every remote name these rules would refuse or change.
-- **Environments** (`CreateEnvironment` / `UpdateEnvironment`) follow the path component rule too: the name is one segment of the environment's [path](../secrets.md#environments), which addresses it in mount specs (where it becomes a directory), over the [Vault API](./vault-api.md) and in interpolation requests. They also cannot contain `+`, `,`, `&`, `|`, `;`, `?`, `=` or a line break, the separators of the environment lists in mount specs (`env=app/prod+shared`), of the specs themselves, of `CICADA_ENVIRONMENTS` and of `cicada://…?env=` paths, none of which has an escape. Either refusal is a `400 Invalid environment name: ...`. Names are unique among siblings, not globally. Two more refusals keep the Vault paths unambiguous, since `<environment>/<name>` would address a child environment `<name>` before a secret: a child environment may not take a name the parent's active secrets already use, as a plain name or as a `/` folder (`db` under an environment holding `db` or `db/password`), and a secret's name, or its first `/` segment, may not be the name of an active child environment. Both are a `400` naming the collision, and restoring an archived secret or environment into such a collision is a `409`.
-- **Secrets** (`CreateSecret` / `UpdateSecret`, and the [Vault API](./vault-api.md) writes that reach them) must be representable in a `.env` file, so non-empty, no `=`, CR or LF, and not starting with `#`, `export ` or a byte order mark (U+FEFF). They also cannot contain `:`, which every [template](../templates.md#missing-secrets) reference reads as the start of its missing value behaviour (`[[NAME:-default]]`), so such a secret could never be interpolated. Anything else is a `400 Invalid secret name: ...`, and `UpdateEnvironmentEnvFile` refuses such a name as a `400` (naming its line when env syntax cannot carry it). A secret named with a `:` before the rule still exports and imports unchanged; rename it to use it in templates. `/` stays legal for Vault-style folded names, though [secret directory mounts](../mounts.md#secret-directory-mounts) skip those with a warning.
+- Where a request takes a resource by id or name (filesystems, environments, policies, users), an exact id match wins, so a resource named like another one's id (`fs_01m0...`) never shadows it.
+- A filesystem name may hold `=` or a bare `*`, but a [hook](../mounts.md#reload-and-restart-hooks) then selects it by its mountpoint.
+- Git-synced filesystems are unaffected: their files keep the names they have in the repository. The sync skips only an entry whose name cannot be a path component at all (empty, `.`, `..`, or holding `/`, `\` or a NUL byte). A name over 255 bytes still syncs, and Periphery [skips it with a warning](../mounts.md#tmpfs-mounts).
+- A [Cicada source](../filesystems.md#cicada-filesystems) skips every remote name these rules would refuse or change.
+- Environment names are unique among siblings, not globally.
+- `UpdateEnvironmentEnvFile` refuses an invalid secret name as a `400`, naming its line when env syntax cannot carry it.
+- `/` stays legal in secret names, for Vault-style folded names, though [secret directory mounts](../mounts.md#secret-directory-mounts) skip those with a warning.
+
+<details>
+<summary>Vault path collisions between environments and secrets</summary>
+
+Over the [Vault API](./vault-api.md), `<environment>/<name>` would address a child environment `<name>` before a secret, so two more refusals keep the paths unambiguous.
+
+- A child environment may not take a name the parent's active secrets already use, as a plain name or as a `/` folder (`db` under an environment holding `db` or `db/password`).
+- A secret's name, or its first `/` segment, may not be the name of an active child environment.
+
+Both are a `400` naming the collision, and restoring an archived secret or environment into such a collision is a `409`.
+
+</details>
 
 ## Other requests worth knowing
 
-- `Search` takes one `keyword`, matched against names across every kind at once (environments by path, ranked by it, so a full path finds that environment first), narrowed to what the client may see (granted filesystems for filesystems and nodes, granted environments for environments, secrets and mappings), applied before the per-kind limit. Archived parents hide their children, as in `ListSecrets` and `GetCounts`. The admin-only kinds (policies, devices, onboarding keys, users by username) come back for admins and empty for everyone else.
-- `GetCounts` returns counts of active resources for dashboards, cheaper than listing. Filesystem, file, environment, secret and mapping counts cover only what the client's policies grant, and the `access` counts (users, devices and live connections, onboarding keys, policies, api keys, signing keys) are admin only, null otherwise.
-- `GetActivity` is admin only, summarizing the audit trail for dashboards. It returns a per-day series of successful reads, successful writes and failed requests over the last `days` (default 7, up to 90) in an IANA `timezone` (default UTC, unknown zones a 400), plus the busiest actors, methods, filesystems (a file's requests count for its filesystem) and environments (a secret's requests, and file reads interpolated with one), `top` entries each. Figures count audit records, so deduped reads count as their `count` and a request recorded against several resources counts once per resource.
-- `SendDeviceCommand` delivers a command (`ForceSync`, or `RotateKey` to have the Periphery [rotate its key pair](../setup/connect-devices.mdx#key-rotation)) over a device's websocket. It is best-effort, so a disconnected device gets nothing queued and the response says `delivered: false`, leaving the reconcile sync as the durable path.
-- `AddDevicePublicKey` and `RetireOtherDevicePublicKeys` are the device self-ops behind key rotation, for device clients only: each acts on the device the request was signed as (no id is taken). The add is idempotent, and refuses a key registered to another device (`409`) and what is no Ed25519 public key (`400`). The retirement removes every key of the device except the one the request was signed with, in one transaction, returns the removed keys, and closes any session opened with one of them. It is `404` when the signing key itself is already gone. A request tunneled over the websocket is signed with its session's key, so a rotation sends it over plain HTTP under the new key. Admins set a device's `public_keys` with `UpdateDevice` instead. The read `GetDevicePublicKeyInfo`, also device-only, returns the key the request was signed with, its `created_at`, its `age_seconds` by Core's clock (what `key_rotation_interval` counts from), the device's `max_age_seconds` (`0` when keys never expire) and the key's `expires_at`.
-- `CreateRecoveryKey` (taking a `device` and an optional `expires` in unix ms), `ListRecoveryKeys` (a device's keys, newest first), `DeleteRecoveryKey` and `BatchDeleteRecoveryKeys` are admin only. The create response carries the `R_..._R` private key once. `RecoverDevice { public_key }` is the one request a recovery key can sign. In one transaction it makes `public_key` the device's only key and sets the recovery key's `consumed_at`. It is `401` for an unknown, consumed or expired recovery key. A disabled device (`403`) and a `public_key` which is no Ed25519 public key (`400`) leave the recovery key unused. An onboarding key's `public_key` (`UpdateOnboardingKey`) is an Ed25519 public key too, `400` otherwise. `CreateDevice` / `UpdateDevice` take `key_max_age_secs`, and onboarding keys take `device_key_max_age_secs`: `0` means keys never expire, otherwise the value is 3600 (an hour) to 100 years. A device onboarding with an onboarding key always gets the key's value.
-- `CopyNode` copies a file or folder recursively, server side, re-encrypting each file since envelopes bind to node ids. It is not transactional, so a failure part way leaves the copies made so far. The [audit record](../audit-logs.md) targets the copy, not the source.
-- `MoveNode` moves a file or folder within a filesystem or into another. The destination must be an active folder (an unknown or archived filesystem, or an unknown folder, is a `404`; an archived folder or a file is a `400`). An archived node is not moved (`400`, restore it first), nor a folder into its own subtree (`400`). Every check runs under the locks of the move's own transaction, so a move racing another write on the same part of the tree waits for it and then decides on the result. Some of those races end in a retryable `409`, such as a node another request moved to a different filesystem meanwhile: read the tree again and retry. The same holds for an `UpdateNode` changing `parent` and a `DeleteNode` with `move_children`. A cross-filesystem move re-wraps the subtree under the destination's [encryption key](../encryption.md), so it is never left reporting unrotated files.
-- `UpdateNodeDataBytes` writes `data` at an `offset` by filesystem + inode instead of resending the whole contents, which FUSE writes use. File contents are text, so a write that would leave them invalid UTF-8 (binary data, or a chunk ending inside a multi-byte character) is refused with `400` and nothing is stored. Like every file write, it is audited against the file itself.
-- `GetEncryptionKeyUsage` is admin only, and returns everything encrypted under a key, including archived items still holding ciphertext. Its `in_use` flag says whether any **active** item references the key, which is what keeps an active key from being [archived](../encryption.md#deleting-is-archiving).
-- `WrapKey` and `UnwrapKey` are the key-wrapping reads of a Core [serving as a KMS](../encryption.md#serving-as-a-kms), what another Core's [Cicada key provider](../encryption.md#cicada-keys) calls. `WrapKey` takes `key`, an encryption key holding the `kms` flag (by id or name), `plaintext` (standard base64, decoding to 1 to 512 bytes) and an optional `context` (at most 256 bytes, bound into the blob), and returns an opaque `blob` (`ck1:…`, at most 8 KiB); `UnwrapKey` takes `key`, `blob` and `context`, and returns the `plaintext`, under the same key and context only. Any enabled user may call both against a flagged key: without the flag `403`, archived or awaiting initialization `409` (an archived key's name a `404`, since names address active keys), oversized or malformed input `400` naming the field or limit, and a blob that does not unwrap `400` as well ("wrong key, blob or context", deliberately no more specific). Every call is audited against the key, refused ones included.
-- `UpdateApiKey` / `BatchDeleteApiKeys` let a user manage **their own** API keys, while admins manage anyone's, except that a super admin's key, which can manage login providers and trusted issuers, is a super admin's to update: another admin may only disable it (`enabled: false` sent alone) or delete it, and gets a `403` for anything else. A rename is validated like the name at creation: not empty, at most 200 characters (`400`), and unique among the owner's keys (`409`). A non-admin touching someone else's gets a `403`, and a batch delete silently drops keys the caller does not own, per the [batch rule](../checkpoints.md#batch-restore-and-delete) that only permission failures are skipped. `ListApiKeys` is scoped to the calling user, and creating or deleting your own from the profile page goes through `/auth/manage`. `UpdateSigningKey` / `BatchDeleteSigningKeys` follow the same rules for [signing keys](#managing-signing-keys).
-- The auth API's [login provider](../setup/advanced.mdx#stored-login-providers) and [trusted issuer](../setup/advanced.mdx#workload-identity) management (`/auth/manage/{Create,Update,Delete}ExternalLoginProvider` and `...TrustedIssuer`) takes the **API key or signing key of a super admin** (`X-Api-Key` / `X-Api-Secret`, or a [signed request](#signed-requests), as on `/read` and `/write`) next to a login session: it manages resources, not the caller's account, so it is what the [Terraform provider](./terraform.md) and scripts use. The account requests (passwords, 2FA, creating API keys or signing keys, linked logins) take a session only, never an API key or signing key, whatever the reauthentication window is set to, and a session needs a recent login for them and for the provider and issuer requests alike. An issuer or provider whose URLs carry credentials (`https://user:password@host` as the issuer, a `JwksUri`, an OIDC `provider` or `redirect_host`) is refused with `400`, since those endpoints are public and the configuration is stored in plain text. The stored providers and issuers are listed, configuration included, with the super-admin-only `ListLoginProviders` and `ListTrustedIssuers` reads. `UpdateTrustedIssuer` also applies the issuer's rules to their users (a removed rule's user is deleted, a disabled rule's user disabled, and with a disabled issuer all of them, see [Workload identity](../setup/advanced.mdx#workload-identity)). An update answered with an error may already be in effect, since the auth server stores the issuer before its last step, so read it back before retrying. A workload user's `groups`, `admin` and `enabled` are its rule's, and `UpdateUser` refuses them (and `super_admin`) with `400`.
+The requests below have behavior you would not guess from their names. Everything else is in the [OpenAPI docs](#openapi-docs).
 
-`Search`, `GetCounts`, `ListArchive`, `ListSecrets`, `GetSecretInfo`, `GetUsername`, `WrapKey` / `UnwrapKey`, and the instance-metadata reads (encryption keys, the secret, filesystem and key provider reads, and the secret mapping reads) are user-only, so device and onboarding-key clients get a `403`. `ListGroups`, `ListLogs` and `GetActivity` are admin-only; `ListLoginProviders` and `ListTrustedIssuers` are super-admin-only (they carry the providers' and issuers' configuration; `GetEncryptionKeyUsage` hands admins the login providers without it).
+### Discovery and dashboards
+
+`Search`, `GetCounts` and `GetActivity` feed the UI's search box and the dashboard, cheaper than listing everything.
+
+```bash
+# Names across every kind at once, narrowed to what you may see
+curl https://cicada.example.com/read \
+  --header "Content-Type: application/json" \
+  --header "X-Api-Key: your_api_key" \
+  --header "X-Api-Secret: your_api_secret" \
+  --data '{ "type": "Search", "params": { "keyword": "app/prod" } }'
+
+# Admin only: the last 30 days, cut in Berlin time, 5 entries per ranking
+curl https://cicada.example.com/read/GetActivity \
+  --header "Content-Type: application/json" \
+  --header "X-Api-Key: your_api_key" \
+  --header "X-Api-Secret: your_api_secret" \
+  --data '{ "days": 30, "timezone": "Europe/Berlin", "top": 5 }'
+```
+
+| Request | Returns | Notes |
+|---|---|---|
+| `Search` | Names across every kind at once for one `keyword`, narrowed to what the client may see | Environments match by path and rank by it, so a full path finds that environment first. Scoped to granted filesystems (filesystems, nodes) and granted environments (environments, secrets, mappings) before the per-kind limit. Archived parents hide their children, as in `ListSecrets` and `GetCounts`. The admin-only kinds (policies, devices, onboarding keys, users by username) come back for admins and empty for everyone else |
+| `GetCounts` | Counts of active resources, for dashboards | Filesystem, file, environment, secret and mapping counts cover only what the client's policies grant. The `access` counts (users, devices and live connections, onboarding keys, policies, api keys, signing keys) are admin only, null otherwise |
+| `GetActivity` | A per-day series of successful reads, successful writes and failed requests, plus the busiest actors, methods, filesystems and environments | Admin only. `days` defaults to 7 (up to 90), `timezone` is an IANA zone (default UTC, an unknown zone a `400`), `top` is the length of each ranking (default 10, up to 100). A file's requests count for its filesystem; a secret's requests, and file reads interpolated with an environment, for the environment. Figures count audit records: deduped reads count as their `count`, and a request recorded against several resources once per resource |
+
+### Devices and keys
+
+`SendDeviceCommand` reaches a connected Periphery over its websocket, and the device self-ops behind [key rotation](../setup/connect-devices.mdx#key-rotation) and [recovery keys](../setup/connect-devices.mdx#recovery-keys) act on the device the request was signed as.
+
+```bash
+# Admin: have a device rotate its key pair now
+curl https://cicada.example.com/write/SendDeviceCommand \
+  --header "Content-Type: application/json" \
+  --header "X-Api-Key: your_api_key" \
+  --header "X-Api-Secret: your_api_secret" \
+  --data '{ "device": "dev_...", "command": { "type": "RotateKey", "params": {} } }'
+# => { "delivered": false } when the device is not connected: nothing is queued
+```
+
+| Request | Who | Does | Refusals and notes |
+|---|---|---|---|
+| `SendDeviceCommand` | Admin | Delivers `ForceSync`, or `RotateKey` to have the Periphery rotate its key pair, over the device's websocket | Best-effort: a disconnected device gets nothing queued and the response says `delivered: false`, leaving the reconcile sync as the durable path |
+| `AddDevicePublicKey` | The device itself | Adds `public_key` to the device the request was signed as (no id is taken). Idempotent | `409` for a key registered to another device, `400` for what is no Ed25519 public key |
+| `RetireOtherDevicePublicKeys` | The device itself | Removes every key of the device except the one the request was signed with, in one transaction, returns the removed keys, and closes any session opened with one of them | `404` when the signing key itself is already gone. A request tunneled over the websocket is signed with its session's key, so a rotation sends it over plain HTTP under the new key |
+| `GetDevicePublicKeyInfo` | The device itself | Returns the key the request was signed with: its `created_at`, its `age_seconds` by Core's clock (what `key_rotation_interval` counts from), the device's `max_age_seconds` (`0` when keys never expire), and the key's `expires_at` and `expires_in_seconds` | |
+| `UpdateDevice` | Admin | Sets a device's `public_keys` outright | The admin's way to change a device's keys |
+| `CreateRecoveryKey` | Admin | Takes a `device` and an optional `expires` in unix ms. The response carries the `R_..._R` private key once | `ListRecoveryKeys` (a device's keys, newest first), `DeleteRecoveryKey` and `BatchDeleteRecoveryKeys` are admin only too |
+| `RecoverDevice` | A recovery key | The one request a recovery key can sign. In one transaction it makes `public_key` the device's only key and sets the recovery key's `consumed_at` | `401` for an unknown, consumed or expired recovery key. A disabled device (`403`) and a `public_key` which is no Ed25519 public key (`400`) leave the recovery key unused |
+
+Key lifetimes: `CreateDevice` / `UpdateDevice` take `key_max_age_secs`, and onboarding keys take `device_key_max_age_secs`. `0` means keys never expire, otherwise the value is 3600 (an hour) to 100 years, and a device onboarding with an onboarding key always gets the key's value. An onboarding key's own `public_key` (`UpdateOnboardingKey`) is an Ed25519 public key too, `400` otherwise.
+
+### Files
+
+`CopyNode`, `MoveNode` and `UpdateNodeDataBytes` change files in ways `UpdateNode` does not: a server-side copy, a move that may cross filesystems, and a partial write.
+
+```bash
+# Move a node into folder inode 42 of another filesystem
+curl https://cicada.example.com/write/MoveNode \
+  --header "Content-Type: application/json" \
+  --header "X-Api-Key: your_api_key" \
+  --header "X-Api-Secret: your_api_secret" \
+  --data '{ "id": "node_...", "filesystem": "fs_...", "parent": 42 }'
+```
+
+| Request | Does | Refusals and notes |
+|---|---|---|
+| `CopyNode` | Copies a file or folder recursively, server side, as `name` under `parent` (default: the source's parent), re-encrypting each file since envelopes bind to node ids | Not transactional: a failure part way leaves the copies made so far. The [audit record](../audit-logs.md) targets the copy, not the source |
+| `MoveNode` | Moves a file or folder within a filesystem or into another (`filesystem`, `parent`) | The destination must be an active folder: an unknown or archived filesystem, or an unknown folder, is a `404`; an archived folder or a file is a `400`. An archived node is not moved (`400`, restore it first), nor a folder into its own subtree (`400`). A cross-filesystem move re-wraps the subtree under the destination's [encryption key](../encryption.md), so it is never left reporting unrotated files |
+| `UpdateNodeDataBytes` | Writes `data` at an `offset` by `filesystem` + `inode` instead of resending the whole contents, which FUSE writes use | File contents are text, so a write that would leave them invalid UTF-8 (binary data, or a chunk ending inside a multi-byte character) is refused with `400` and nothing is stored. Like every file write, it is audited against the file itself |
+
+Every check of a move runs under the locks of the move's own transaction, so a move racing another write on the same part of the tree waits for it and then decides on the result. Some of those races end in a retryable `409`, such as a node another request moved to a different filesystem meanwhile: read the tree again and retry. The same holds for an `UpdateNode` changing `parent` and a `DeleteNode` with `move_children`.
+
+### Encryption keys
+
+`GetEncryptionKeyUsage` answers what is encrypted under a key. `WrapKey` and `UnwrapKey` are the key-wrapping reads of a Core [serving as a KMS](../encryption.md#serving-as-a-kms), what another Core's [Cicada key provider](../encryption.md#cicada-keys) calls.
+
+```bash
+# Wrap 32 bytes of key material under the kms-flagged key "kms-root", bound to a context
+curl https://cicada.example.com/read/WrapKey \
+  --header "Content-Type: application/json" \
+  --header "X-Api-Key: your_api_key" \
+  --header "X-Api-Secret: your_api_secret" \
+  --data '{ "key": "kms-root", "plaintext": "'"$(openssl rand -base64 32)"'", "context": "tenant-a" }'
+# => { "blob": "ck1:..." }
+
+curl https://cicada.example.com/read/UnwrapKey \
+  --header "Content-Type: application/json" \
+  --header "X-Api-Key: your_api_key" \
+  --header "X-Api-Secret: your_api_secret" \
+  --data '{ "key": "kms-root", "blob": "ck1:...", "context": "tenant-a" }'
+# => { "plaintext": "..." }   the same base64, under the same key and context only
+```
+
+| Request | Who | Notes |
+|---|---|---|
+| `GetEncryptionKeyUsage` | Admin | Everything encrypted under the key (`id`), including archived items still holding ciphertext. Its `in_use` flag says whether any **active** item references the key, which is what keeps an active key from being [archived](../encryption.md#deleting-is-archiving) |
+| `WrapKey` | Any enabled user | `key` is an encryption key holding the `kms` flag, by id or name; `plaintext` is standard base64 decoding to 1 to 512 bytes; `context` is optional, at most 256 bytes, bound into the blob. Returns an opaque `blob` (`ck1:…`, at most 8 KiB) |
+| `UnwrapKey` | Any enabled user | Takes `key`, `blob` and `context`, and returns the `plaintext`, under the same key and context only |
+
+Every wrap and unwrap is audited against the key, refused ones included. Without the `kms` flag the call is a `403`; an archived key or one awaiting initialization a `409` (an archived key's name a `404`, since names address active keys); oversized or malformed input a `400` naming the field or limit; and a blob that does not unwrap a `400` as well ("wrong key, blob or context", deliberately no more specific).
+
+### API keys and signing keys
+
+`UpdateApiKey` / `BatchDeleteApiKeys` let a user manage **their own** API keys, while admins manage anyone's, and `UpdateSigningKey` / `BatchDeleteSigningKeys` follow the same rules for [signing keys](#managing-signing-keys). `ListApiKeys` is scoped to the calling user, and creating or deleting your own keys from the profile page goes through [`/auth/manage`](#auth-and-auth-manage).
+
+```bash
+# Disable a key without deleting it
+curl https://cicada.example.com/write/UpdateApiKey \
+  --header "Content-Type: application/json" \
+  --header "X-Api-Key: your_api_key" \
+  --header "X-Api-Secret: your_api_secret" \
+  --data '{ "id": "apikey_...", "enabled": false }'
+```
+
+| Situation | Result |
+|---|---|
+| A rename | Validated like the name at creation: not empty, at most 200 characters (`400`), and unique among the owner's keys (`409`) |
+| A super admin's key, which can manage login providers and trusted issuers | A super admin's to update. Another admin may only disable it (`enabled: false` sent alone) or delete it, and gets a `403` for anything else |
+| A non-admin touching someone else's key | `403`, whether the key exists or not |
+| A batch delete holding keys the caller does not own | Those keys are silently dropped, per the [batch rule](../checkpoints.md#batch-restore-and-delete) that only permission failures are skipped |
+
+### Login providers and trusted issuers
+
+The auth API's [login provider](../setup/advanced.mdx#stored-login-providers) and [trusted issuer](../setup/advanced.mdx#workload-identity) management (`/auth/manage/{Create,Update,Delete}ExternalLoginProvider` and `...TrustedIssuer`) takes the **API key or signing key of a super admin** next to a login session: it manages resources, not the caller's account, so it is what the [Terraform provider](./terraform.md) and scripts use.
+
+```bash
+curl https://cicada.example.com/auth/manage/CreateTrustedIssuer \
+  --header "Content-Type: application/json" \
+  --header "X-Api-Key: your_super_admin_api_key" \
+  --header "X-Api-Secret: your_api_secret" \
+  --data '{
+    "issuer": {
+      "id": "", "name": "Github Actions", "enabled": true,
+      "issuer": "https://token.actions.githubusercontent.com",
+      "keys": { "source": "Discovery", "params": {} },
+      "audiences": ["https://cicada.example.com"],
+      "max_token_age_secs": 300,
+      "rules": [{
+        "id": "", "name": "Deploy", "enabled": true,
+        "claims": [{ "claim": "repository_id", "pattern": "123456789" }],
+        "groups": ["deployers"], "token_ttl_secs": 900
+      }]
+    }
+  }'
+# The issuer's id and the rule ids are generated by the server; the ones sent are ignored.
+```
+
+| Rule | Detail |
+|---|---|
+| Credentials | A super admin's API key or signing key, sent as on `/read` and `/write` (`X-Api-Key` / `X-Api-Secret`, or a [signed request](#signed-requests)), or a session with a recent login. The account requests take a [session only](#auth-and-auth-manage) |
+| URLs with credentials | An issuer or provider whose URLs carry credentials (`https://user:password@host` as the issuer, a `JwksUri`, an OIDC `provider` or `redirect_host`) is refused with `400`, since those endpoints are public and the configuration is stored in plain text |
+| Listing | The super-admin-only `ListLoginProviders` and `ListTrustedIssuers` reads return the stored providers and issuers, configuration included |
+| `UpdateTrustedIssuer` | Also applies the issuer's rules to their users: a removed rule's user is deleted, a disabled rule's user disabled, and with a disabled issuer all of them (see [Workload identity](../setup/advanced.mdx#workload-identity)). An update answered with an error may already be in effect, since the auth server stores the issuer before its last step, so read it back before retrying |
+| Workload users | A workload user's `groups`, `admin` and `enabled` are its rule's, and `UpdateUser` refuses them (and `super_admin`) with `400` |
+
+### Who may call what
+
+| Level | Requests | Otherwise |
+|---|---|---|
+| User only | `Search`, `GetCounts`, `ListArchive`, `ListSecrets`, `GetSecretInfo`, `GetUsername`, `WrapKey` / `UnwrapKey`, and the instance-metadata reads (encryption keys, the secret, filesystem and key provider reads, and the secret mapping reads) | Device and onboarding-key clients get a `403` |
+| Admin only | `ListGroups`, `ListLogs`, `GetActivity` | `403` |
+| Super admin only | `ListLoginProviders` and `ListTrustedIssuers`, which carry the providers' and issuers' configuration (`GetEncryptionKeyUsage` hands admins the login providers without it) | `403` |
 
 ## Plain endpoints
 
-Core answers two unauthenticated `GET`s. **`/version`** returns the Core version string, and **`/public_key`** returns Core's own public key, which only identifies a Core to other Cores (see [Core key pair](../setup/advanced.mdx#core-key-pair)): no request is signed for it or verified with it. Both are also available as the `GetVersion` and `GetCoreInfo` reads (the latter also returns the deployment `title`). There is no dedicated health route, since `/version` is the cheapest liveness probe, and load balancers speaking Vault can use `/vault/v1/sys/health`.
+Core answers two unauthenticated `GET`s. There is no dedicated health route, since `/version` is the cheapest liveness probe, and load balancers speaking Vault can use `/vault/v1/sys/health`.
+
+| Route | Returns | As a read |
+|---|---|---|
+| `GET /version` | The Core version string | `GetVersion` |
+| `GET /public_key` | Core's own public key, which only identifies a Core to other Cores (see [Core key pair](../setup/advanced.mdx#core-key-pair)): no request is signed for it or verified with it | `GetCoreInfo`, which also returns the deployment `title` |
 
 ## OpenAPI docs
 
-Core serves its own interactive API reference at **`/docs`**, every read and write request with schemas, generated from the same types the server is built from. The spec also powers docs on [docs.rs](https://docs.rs/cicada_client/latest/cicada_client/api/index.html).
+Core serves its own interactive API reference at **`/docs`**: every read and write request with schemas, generated from the same types the server is built from. The spec also powers the docs on [docs.rs](https://docs.rs/cicada_client/latest/cicada_client/api/index.html).
 
 ## Client libraries
 
@@ -317,7 +589,14 @@ const node = await cicada.read("GetNode", { id, interpolated: true, environments
 await cicada.write("UpdateSecretData", { id: secretId, data: "new-value" });
 ```
 
-The node reads returning file contents, `GetNode` (by id), `FindNode` (by filesystem + inode, or parent inode + name) and `FindNodeWithPath` (by filesystem + path), decrypt the file, interpolate secrets when `interpolated` is set, and are audited. `FindNodeMetadata` takes the same parameters as `FindNode` but returns only metadata (a `NodeListItem`, no contents), including `size`, the stored plaintext byte length or, with `interpolated`, the length after interpolation, which Core measures without returning the result. It reveals no contents, so it is not audited, and Periphery's FUSE mounts use it for `stat`-style reads.
+Four reads address a file; three of them return its contents.
+
+| Request | Addressed by | Returns contents | Audited |
+|---|---|---|---|
+| `GetNode` | The node `id` | Yes: decrypted, with secrets interpolated when `interpolated` is set | Yes |
+| `FindNode` | `filesystem` + `inode`, or `parent` inode + `name` | Yes, as `GetNode` | Yes |
+| `FindNodeWithPath` | `filesystem` + `path` | Yes, as `GetNode` | Yes |
+| `FindNodeMetadata` | The same parameters as `FindNode` | No: a `NodeListItem` whose `size` is the stored plaintext byte length or, with `interpolated`, the length after interpolation, which Core measures without returning the result | No, it reveals no contents. Periphery's FUSE mounts use it for `stat`-style reads |
 
 ## Error responses
 
@@ -334,10 +613,50 @@ The status codes follow one convention across the whole API.
 
 | Status | Meaning |
 |---|---|
-| `400` | Something about the request is wrong, such as an invalid [name](#name-rules), an `expires` value outside the range Core can represent (never silently treated as "never expires"), another number outside its range (a filesystem provider's `poll_interval_secs` over 100 years, a secret mapping's `position` or a secret provider's `cache_ttl_secs` over 2^63 - 1), a provider endpoint change (or a Cicada provider's `credential_id` change) that does not [re-enter the credential](../access-control.md#changing-a-providers-endpoint), or any reference naming a resource that does not exist. A write that slips past these checks but breaks one of the database's own consistency rules is a `400` as well, naming the rule (the database constraint). |
-| `401` | The credentials do not authenticate, whether unknown, expired, revoked, or belonging to a deleted or disabled user, or a signed request is refused: its signature does not match (another body, path or host), it is signed for a host Core is [not configured with](../setup/advanced.mdx#signed-request-hosts) or at a time further off Core's clock than [the tolerance](../setup/advanced.mdx#signed-request-timestamps) (both say so), one of its headers is missing or malformed, it repeats a signature Core has already seen, or it names an unknown `X-API-TYPE`. A correct password from outside the user's [source IP whitelist](../access-control.md#source-ip-whitelists) is answered like a wrong one. An unknown device key is a `401` too, and it is the signal Periphery onboards on. |
-| `403` | The credentials authenticate but lack the privilege, such as a non-admin on an admin-only request, an admin on a write only a super admin may make (user flags, the [app key](../encryption.md#app-secrets) and the keys and key providers guarding the login providers' client secrets, a super admin's API keys and signing keys, [paths on the Core host](../access-control.md#paths-on-the-core-host)), a device on a [user-only](#other-requests-worth-knowing) one, an API key or signing key on an account request of `/auth/manage`, a device, onboarding or recovery key on `/auth/manage` at all, a disabled device, or a request from outside a [source IP whitelist](../access-control.md#source-ip-whitelists) (except a password login's, a `401`). On the requests that address an environment for its secrets (`GetEnvironment`, `FindSecret`, the env file, secrets and fingerprint reads, interpolated reads, and the secret writes), a client whose policies grant specific environments gets it for any environment outside its grants whether or not that environment exists, so it cannot probe paths it is not granted. |
+| `400` | Something about the request is wrong: an invalid [name](#name-rules), a number outside its range, a reference to a resource that does not exist, or a write that breaks one of the database's own consistency rules (named in the error). |
+| `401` | The credentials do not authenticate, or a signed request is refused. An unknown device key is a `401` too, and it is the signal Periphery onboards on. |
+| `403` | The credentials authenticate but lack the privilege, or the request comes from outside a [source IP whitelist](../access-control.md#source-ip-whitelists) (except a password login's, a `401`). |
 | `404` | The addressed resource does not exist, or, for the kinds whose reads hide archived records (filesystems, environments), is archived. |
-| `409` | A conflict with the current state, such as a name already taken, a public key already in use by another credential, a write that would leave the installation without a super admin, or a write that lost a race with a concurrent change to the same resources (its transaction rolled back, so it can be retried). Setting a key's *Default* or *App Key* flag while another request archives the key is one such race. |
-| `429` | Too many failed authentication attempts from the client IP. Failures are counted per client IP, against `auth_rate_limit_max_attempts` within `auth_rate_limit_window_seconds`, on logins, API keys, session JWTs, request signatures (signing keys and devices alike, except what Core refuses on the headers alone, before any work: a timestamp off its clock, a host it is not configured with, a malformed header), and the [Vault compatible API](./vault-api.md)'s static tokens, AppRole logins and JWT logins, which pass the `429` through rather than reporting a bad request. Password logins keep a separate counter with the same limits. An IPv6 client counts per `/64`, and the password, second factor and passkey steps of a login also count the attempts still running, so more than the limit sent at once wait instead of all being tried. A user's TOTP and recovery codes get a `429` of their own, after 10 failures within 15 minutes from any IP (see [Two-factor authentication](../setup/advanced.mdx#two-factor-authentication)). Short lived `T_.._T` [API tokens](#short-lived-api-tokens) are not counted, and neither is a session JWT presented to the Vault API as its token: both are high entropy and cost no bcrypt to check, so a wrong or expired one is simply refused (`401`, or the Vault API's `403`). |
+| `409` | A conflict with the current state: a name or public key already taken, the last super admin, or a write that lost a race with a concurrent change (its transaction rolled back, so it can be retried). |
+| `429` | Too many failed authentication attempts from the client IP: `auth_rate_limit_max_attempts` within `auth_rate_limit_window_seconds`. |
 | `508` | A read that arrives after more than 3 hops between Cores along [Cicada providers](../secrets.md#cicada-secrets) (counted in its `x-cicada-hops` header), refused so that secret mappings, rendered sources or [wrapped keys](../encryption.md#cicada-keys) between Cores that form a loop fail fast. A malformed `x-cicada-hops` header is a `400`. |
+
+<details>
+<summary>The detailed cases behind each status</summary>
+
+**`400`**
+
+- An `expires` value outside the range Core can represent, never silently treated as "never expires".
+- Another number outside its range: a filesystem provider's `poll_interval_secs` over 100 years, a secret mapping's `position` or a secret provider's `cache_ttl_secs` over 2^63 - 1.
+- A provider endpoint change (or a Cicada provider's `credential_id` change) that does not [re-enter the credential](../access-control.md#changing-a-providers-endpoint).
+- Any reference naming a resource that does not exist.
+- A write that slips past these checks but breaks one of the database's own consistency rules, naming the rule (the database constraint).
+
+**`401`**
+
+- Credentials that are unknown, expired, revoked, or belong to a deleted or disabled user.
+- A signed request whose signature does not match (another body, path or host), signed for a host Core is [not configured with](../setup/advanced.mdx#signed-request-hosts) or at a time further off Core's clock than [the tolerance](../setup/advanced.mdx#signed-request-timestamps) (both say so), with a missing or malformed header, repeating a signature Core has already seen, or naming an unknown `X-API-TYPE`.
+- A correct password from outside the user's [source IP whitelist](../access-control.md#source-ip-whitelists), answered like a wrong one.
+
+**`403`**
+
+- A non-admin on an admin-only request, or an admin on a write only a super admin may make: user flags, the [app key](../encryption.md#app-secrets) and the keys and key providers guarding the login providers' client secrets, a super admin's API keys and signing keys, [paths on the Core host](../access-control.md#paths-on-the-core-host).
+- A device on a [user-only](#who-may-call-what) request, an API key or signing key on an account request of `/auth/manage`, a device, onboarding or recovery key on `/auth/manage` at all, or a disabled device.
+- A request from outside a source IP whitelist (except a password login's, a `401`).
+- On the requests that address an environment for its secrets (`GetEnvironment`, `FindSecret`, the env file, secrets and fingerprint reads, interpolated reads, and the secret writes), a client whose policies grant specific environments gets it for any environment outside its grants whether or not that environment exists, so it cannot probe paths it is not granted.
+
+**`409`**
+
+- A name already taken, or a public key already in use by another credential.
+- A write that would leave the installation without a super admin.
+- A write that lost a race with a concurrent change to the same resources: its transaction rolled back, so it can be retried. Setting a key's *Default* or *App Key* flag while another request archives the key is one such race.
+
+**`429`**
+
+- Failures are counted per client IP on logins, API keys, session JWTs, request signatures (signing keys and devices alike, except what Core refuses on the headers alone, before any work: a timestamp off its clock, a host it is not configured with, a malformed header), and the [Vault compatible API](./vault-api.md)'s static tokens, AppRole logins and JWT logins, which pass the `429` through rather than reporting a bad request.
+- Password logins keep a separate counter with the same limits.
+- An IPv6 client counts per `/64`, and the password, second factor and passkey steps of a login also count the attempts still running, so more than the limit sent at once wait instead of all being tried.
+- A user's TOTP and recovery codes get a `429` of their own, after 10 failures within 15 minutes from any IP (see [Two-factor authentication](../setup/advanced.mdx#two-factor-authentication)).
+- Short lived `T_.._T` [API tokens](#short-lived-api-tokens) are not counted, and neither is a session JWT presented to the Vault API as its token: both are high entropy and cost no bcrypt to check, so a wrong or expired one is simply refused (`401`, or the Vault API's `403`).
+
+</details>

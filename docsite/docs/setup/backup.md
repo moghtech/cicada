@@ -2,6 +2,12 @@
 
 A complete Cicada backup has three parts, and only two of them are files on the server.
 
+| Part | What it holds | How to back it up |
+|---|---|---|
+| [1. The database](#1-the-database) | All state: filesystems, files, secrets, users, policies, checkpoints. Sensitive data is encrypted at rest. | `pg_dump`, below |
+| [2. Core's config and key files](#2-cores-config-and-key-files) | Core's config file, the `keys` volume with the **Local** key file and any other Disk key file, and each device's Periphery `keys` volume | Copy the files and volumes alongside the dump |
+| [3. Memory encryption key material](#3-memory-encryption-key-material) | Nothing on disk: a backup holds only ciphertext | Save the material when the keys are created, in a password manager or KMS |
+
 ## 1. The database
 
 All state lives in Postgres (filesystems, files, secrets, users, policies, checkpoints), with sensitive data encrypted at rest. Back it up with standard tooling.
@@ -24,11 +30,17 @@ gunzip -c cicada-backup.sql.gz | docker compose -p cicada -f cicada/core.compose
 
 ## 2. Core's config and key files
 
-Back up your Core config file, if you use one, alongside the database.
+Back up your Core config file, if you use one, alongside the database. The `keys` volume (`/config/keys`) and the Periphery volumes hold the rest.
 
-Core's `keys` volume (`/config/keys`) holds the key file of the **Local** encryption key Core creates on a new install (`local.ec`, see [The first key](../encryption.md#the-first-key)), and the key file of any other [Disk key](../encryption.md#disk-keys) you pointed there. Back it up with the database: a Disk key's file is the only copy of its material, and everything encrypted under the key is unreadable without it. The same goes for a Disk key file at any other path on the Core host. The volume also holds Core's own key pair, which needs no backup. It only identifies a Core to other Cores (see [Core key pair](./advanced.mdx#core-key-pair)): no device or other client uses it, and Core generates a new pair on start when it is missing.
+| File | What it is | Back up? |
+|---|---|---|
+| Core config file | Your configuration, if you use one | Yes |
+| `/config/keys/local.ec` on the `keys` volume | The key file of the **Local** encryption key Core creates on a new install (see [The first key](../encryption.md#the-first-key)) | Yes, with the database: a Disk key's file is the only copy of its material, and everything encrypted under the key is unreadable without it |
+| Other [Disk key](../encryption.md#disk-keys) files, on the volume or at any other path on the Core host | The only copy of that key's material | Yes, for the same reason |
+| Core's own key pair, on the `keys` volume | Identifies a Core to other Cores only (see [Core key pair](./advanced.mdx#core-key-pair)); no device or other client uses it | No: Core generates a new pair on start when it is missing |
+| Each device's Periphery `keys` volume | The device's identity *is* its key pair | Worth it: a device restored without its key cannot onboard again under the same name, since Core reports the name taken |
 
-Each device's Periphery `keys` volume is worth backing up, since the device's identity *is* its keypair. A device restored without its key cannot onboard again under the same name, since Core reports the name taken. Give it a [recovery key](./connect-devices.mdx#recovery-keys), or delete the device so it onboards anew.
+A device restored without its key gets a [recovery key](./connect-devices.mdx#recovery-keys), or is deleted so it onboards anew.
 
 ## 3. Memory encryption key material
 
