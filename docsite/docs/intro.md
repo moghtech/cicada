@@ -102,8 +102,8 @@ Two environments hold what differs between deployments. Not every value has to b
 
 | Environment | `SCRAPE_TARGET` | `SCRAPE_PASSWORD` |
 |---|---|---|
-| `dev` | `app.dev.internal:8080` | `dev-scrape-password` |
-| `prod` | `app.prod.internal:8080` | `prod-scrape-password` |
+| `prometheus/dev` | `app.dev.internal:8080` | `dev-scrape-password` |
+| `prometheus/prod` | `app.prod.internal:8080` | `prod-scrape-password` |
 
 Periphery mounts the filesystem, names the environment to interpolate from, and renders the file to tmpfs under `/run/cicada/prometheus`, so the resolved password never touches disk. From there it's a plain directory, so handing it to Prometheus is a bind mount.
 
@@ -132,8 +132,8 @@ services:
     environment:
       CICADA_CORE_ADDRESS: https://cicada.example.com
       # Renders prometheus under /run/cicada/prometheus.
-      # The prod host is identical but replaced with 'prod'.
-      CICADA_FILESYSTEMS: "prometheus|env=dev"
+      # The prod host is identical, with 'dev' replaced by 'prod'.
+      CICADA_FILESYSTEMS: "prometheus|env=prometheus/dev"
 
 volumes:
   keys:
@@ -183,8 +183,8 @@ services:
       CICADA_ENVIRONMENTS: "lego|kind=dir"
       # Writable, so whatever lego writes lands back in Cicada
       CICADA_FILESYSTEMS: "certificates|rw=true"
-      # Leave once the renewal has had time to finish
-      CICADA_AUTO_SHUTDOWN: 10m
+      # Stop sync and clear local files after the renewal has had time to finish
+      CICADA_AUTO_SHUTDOWN: 5m
 
 volumes:
   keys:
@@ -260,7 +260,7 @@ A `cicada://` source that fails to load is an error, not skipped like a local fi
 
 Anything built on the same config library integrates the same way, taking a `cicada://` path wherever it accepts config file paths. Rust applications can also use the [loader crate](./setup/application-loader.md) directly, loading files or whole secret environments.
 
-## Central access control
+## Centralized access control
 
 Access is granted through **policies**, which give groups access to environments and filesystems.
 

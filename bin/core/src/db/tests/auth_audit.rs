@@ -10,13 +10,25 @@ pub(super) async fn auth_audit_suite() {
   };
   use cicada_client::entities::log::{LogOperation, LogTargetKind};
   use cicada_client::entities::typeid::ResourceId as _;
-  use mogh_auth_client::config::{TrustedIssuer, TrustedIssuerKeys};
+  use mogh_auth_client::config::{
+    ExternalLoginProvider, ExternalLoginProviderConfig, OidcConfig,
+    TokenExchangeConfig, TrustedIssuer, TrustedIssuerKeys,
+  };
   use mogh_auth_server::{
     AuthImpl as _, Login, LoginKind, RequestAuthentication,
   };
   use tower::ServiceExt as _;
 
-  use crate::{auth::CicadaAuthImpl, db::query::log::LogFilters};
+  use crate::{
+    auth::{
+      CicadaAuthImpl, link_external_login_recorded,
+      sync_external_user_recorded,
+    },
+    db::query::{
+      log::LogFilters,
+      user::{ExternalLoginLink, ExternalUserReport},
+    },
+  };
 
   let alice = query::user::create_user(CreateUser {
     username: String::from("auth-audit-alice"),
@@ -103,11 +115,35 @@ pub(super) async fn auth_audit_suite() {
     workload_expires,
   );
 
+  // A stored provider for the link below (an empty client secret
+  // needs no key to seal it): its row is held while a link to it
+  // is written or followed.
+  let link_provider_id = String::from("lpAuditLink00001");
+  crate::auth::login_provider::create_provider(
+    ExternalLoginProvider {
+      id: link_provider_id.clone(),
+      name: String::from("Audit Link"),
+      slug: String::from("audit-link"),
+      registration_disabled: false,
+      token_exchange: TokenExchangeConfig::default(),
+      config: ExternalLoginProviderConfig::Oidc(OidcConfig {
+        enabled: true,
+        provider: String::from("https://idp.example.com"),
+        client_id: String::from("client-id"),
+        ..Default::default()
+      }),
+    },
+  )
+  .await
+  .unwrap();
+
   // A router shaped like the nested auth router: the layer sees
   // the path without `/auth`, and the handler plays the auth
   // server calling a hook for the session's user.
   let alice_id = alice.id.0.clone();
   let alice_lower_id = alice.id.0.clone();
+  let alice_link_id = alice.id.0.clone();
+  let route_link_provider_id = link_provider_id.clone();
   let app = Router::new()
     .route(
       "/login/LoginLocalUser",
@@ -179,6 +215,35 @@ pub(super) async fn auth_audit_suite() {
             false,
           )
           .await
+      }),
+    )
+    .route(
+      "/external/audit-link/callback",
+      post(move || async move {
+        // As the auth server completes a link: the link hook, then
+        // the sync of the provider's report. The hooks' bodies are
+        // called (the server's own info type can't be built here).
+        link_external_login_recorded(
+          alice_link_id.clone(),
+          ExternalLoginLink {
+            provider_id: route_link_provider_id.clone(),
+            kind: ExternalLoginKind::Oidc,
+            external_id: String::from("auth-audit-alice-sub"),
+            report: Default::default(),
+            stored_provider: true,
+          },
+        )
+        .await?;
+        sync_external_user_recorded(
+          alice_link_id,
+          route_link_provider_id,
+          ExternalUserReport {
+            groups: Some(vec![String::from("audit-linked")]),
+            admin: None,
+          },
+        )
+        .await
+        .map(|_| "ok")
       }),
     )
     .layer(axum::middleware::from_fn(crate::auth::audit::layer));
@@ -351,6 +416,42 @@ pub(super) async fn auth_audit_suite() {
   .unwrap();
   assert_eq!(logs.len(), 1);
   assert_eq!(logs[0].method, "TokenExchange");
+
+  // A link completed through the callback of an external login:
+  // the layer named the request for the login a callback usually
+  // completes, the link hook renames it after the update it makes,
+  // and the sync of the provider's report that follows in the same
+  // request goes by that name too. The user is the actor (the
+  // navigation carries no session jwt) and the target.
+  let callbacks = wait_logs("ExternalLoginCallback", 1).await.len();
+  let response = app
+    .clone()
+    .oneshot(request("/external/audit-link/callback", None))
+    .await
+    .unwrap();
+  assert_eq!(response.status(), 200);
+  let logs = wait_logs("LinkExternalLogin", 2).await;
+  assert_eq!(logs.len(), 2);
+  for log in &logs {
+    assert_eq!(log.method, "LinkExternalLogin");
+    assert_eq!(log.operation, LogOperation::Update);
+    assert_eq!(log.actor.id, alice.id.0);
+    assert_eq!(log.ip, TEST_IP.to_string());
+    assert!(log.error.is_none());
+    let target = log.target.as_ref().unwrap();
+    assert_eq!(target.kind, LogTargetKind::User);
+    assert_eq!(target.id.as_deref(), Some(alice.id.0.as_str()));
+  }
+  assert_eq!(
+    wait_logs("ExternalLoginCallback", callbacks).await.len(),
+    callbacks,
+    "a link leaves no record under the login callback's name"
+  );
+  // The provider goes (its links and what they granted with it):
+  // the suites after this one count the stored providers.
+  crate::auth::login_provider::delete_provider(link_provider_id)
+    .await
+    .unwrap();
 
   // An api key on the management surface: the credential override
   // verifies it (the secret, the key's whitelist, the user) and

@@ -9,7 +9,11 @@
 //! jwt) in a task local, which the hooks read through [record]. A
 //! request carrying an api key instead (the provider and issuer
 //! management, for automation) is named by the credential override
-//! once it has verified the key ([set_actor]). Hooks called outside
+//! once it has verified the key ([set_actor]), and a request whose
+//! flow only a hook tells apart is renamed after what it turned
+//! out to be, for its records from then on ([set_method]: the
+//! callback of an external login completing a link,
+//! `LinkExternalLogin`, rather than a login). Hooks called outside
 //! a request (tests) record nothing; Core's own work at startup runs
 //! in a [system_scoped] context, recorded as the `System` actor.
 //!
@@ -52,14 +56,27 @@ use crate::api::audit::{AuditActor, AuditTarget, record_actor};
 struct RequestContext {
   ip: IpAddr,
   /// The auth api request name (`CreateApiKey`), or the flow
-  /// for the browser navigations (`ExternalLoginCallback`).
+  /// for the browser navigations (`ExternalLoginCallback`), as
+  /// [layer] derived it from the request.
   method: String,
+  /// What a hook found the request to be instead ([set_method]):
+  /// the callback of an external login completing a link
+  /// (`LinkExternalLogin`). Names the records from then on.
+  refined_method: Arc<OnceLock<String>>,
   /// The caller: the user of the session jwt the request carries,
   /// or of its api key once verified ([set_actor]).
   actor: Arc<OnceLock<Uuid>>,
   /// Core's own work outside any request ([system_scoped]): records
   /// name the `System` actor.
   system: bool,
+}
+
+impl RequestContext {
+  /// The name of the request's records: what a hook found the
+  /// request to be, else the name the layer derived.
+  fn method(&self) -> String {
+    self.refined_method.get().unwrap_or(&self.method).clone()
+  }
 }
 
 tokio::task_local! {
@@ -105,6 +122,7 @@ pub async fn scoped<T>(
   let context = RequestContext {
     ip,
     method: method.into(),
+    refined_method: Arc::default(),
     actor: Arc::new(actor.map(OnceLock::from).unwrap_or_default()),
     system: false,
   };
@@ -121,6 +139,7 @@ pub async fn system_scoped<T>(
   let context = RequestContext {
     ip: IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
     method: method.into(),
+    refined_method: Arc::default(),
     actor: Arc::default(),
     system: true,
   };
@@ -145,12 +164,27 @@ pub fn set_actor(user_id: &str) {
   });
 }
 
+/// Names the request in progress after what a hook found it to
+/// be, for its records from then on: the callback of an external
+/// login is named for the login a callback usually completes
+/// (`ExternalLoginCallback`), and the link hook renames the one
+/// completing a link (`LinkExternalLogin`), for its own record and
+/// the sync of the provider's report that follows it. The first
+/// name sticks; nothing happens outside a request.
+pub fn set_method(method: impl Into<String>) {
+  let method = method.into();
+  let _ = CONTEXT.try_with(|context| {
+    let _ = context.refined_method.set(method);
+  });
+}
+
 /// The name of the auth api request in progress (`CreateApiKey`),
 /// as [layer] derived it: from the path, or from the body's `type`
 /// on the untyped roots (the root's own name when the body could
-/// not be read). `None` outside a request.
+/// not be read); or as a hook refined it ([set_method]). `None`
+/// outside a request.
 pub fn current_method() -> Option<String> {
-  CONTEXT.try_with(|context| context.method.clone()).ok()
+  CONTEXT.try_with(RequestContext::method).ok()
 }
 
 /// The request name, from the path, or for the untyped roots from
@@ -201,6 +235,8 @@ fn method_of(path: &str) -> String {
   }
   match path {
     "token" => String::from("TokenExchange"),
+    // A login's, or a link's: the link hook renames the latter
+    // ([set_method]).
     path if path.ends_with("/callback") => {
       String::from("ExternalLoginCallback")
     }
@@ -260,7 +296,7 @@ fn record_inner(
   };
   record_actor(
     operation,
-    context.method,
+    context.method(),
     actor,
     context.ip,
     target.into_iter().collect(),
@@ -309,7 +345,7 @@ pub fn record_targets(
   };
   record_actor(
     operation,
-    context.method,
+    context.method(),
     actor,
     context.ip,
     targets,
@@ -447,6 +483,33 @@ mod tests {
     assert_eq!(method_of("/oidc/callback"), "ExternalLoginCallback");
     assert_eq!(method_of("/github/login"), "ExternalLogin");
     assert_eq!(method_of("/external/a1B2/link"), "ExternalLink");
+  }
+
+  /// A hook which finds the request to be something else than
+  /// the layer could name it renames its records from then on;
+  /// the first name sticks, and outside a request nothing happens.
+  #[tokio::test]
+  async fn a_hook_refines_the_request_name() {
+    set_method("LinkExternalLogin");
+    assert_eq!(current_method(), None);
+    let ip = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+    scoped(ip, "ExternalLoginCallback", None, async {
+      assert_eq!(
+        current_method().as_deref(),
+        Some("ExternalLoginCallback")
+      );
+      set_method("LinkExternalLogin");
+      assert_eq!(
+        current_method().as_deref(),
+        Some("LinkExternalLogin")
+      );
+      set_method("Other");
+      assert_eq!(
+        current_method().as_deref(),
+        Some("LinkExternalLogin")
+      );
+    })
+    .await;
   }
 
   /// Hooks called outside a request (startup, tests) have nothing

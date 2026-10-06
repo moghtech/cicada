@@ -11,7 +11,7 @@ Every write and every read that can reveal content leaves a record, and metadata
 | **Every write**: creates, updates, moves, restores, rotations and deletes, succeeded or failed, with the error message kept on failures | yes | `Create` / `Update` / `Archive` / `Delete`; `CreateSecret`, `UpdateFilesystem`, `CopyNode` |
 | **Content-revealing reads**: decrypted secret values, file contents, checkpoint contents, and the key material a [`kms`-flagged key](./encryption.md#serving-as-a-kms) wraps and unwraps (each call recorded against the key, refused ones too) | yes | `Read`; `GetSecret`, `GetNode`, `VaultKvRead`, `WrapKey` |
 | **Metadata reads** (listings, info and config lookups, counts, search) and folder reads, which return no file contents | no: they fire on every page view and would drown the trail in noise | |
-| **`/auth` writes**: everything that changes how someone can log in or what they may do | yes | the auth request (`CreateApiKey`, `UpdatePassword`) or the flow (`ExternalLoginCallback`, `TokenExchange`, `VaultJwtLogin`) |
+| **`/auth` writes**: everything that changes how someone can log in or what they may do | yes | the auth request (`CreateApiKey`, `UpdatePassword`) or the flow (`ExternalLoginCallback`, `LinkExternalLogin`, `TokenExchange`, `VaultJwtLogin`) |
 | **Workload user syncs**: users a trusted issuer's rules disable, enable again or delete | yes, one record per user | `Update` / `Delete`; `UpdateTrustedIssuer`, `DeleteTrustedIssuer`, `SyncWorkloadUsers` |
 | **Logins**: one per session or token granted | yes | `Login`; `LoginLocalUser`, `CompleteTotpLogin` / `CompletePasskeyLogin`, `ExternalLoginCallback`, `TokenExchange`, `VaultJwtLogin` |
 | **Refused logins** (a wrong password, a token no provider accepts) and requests the auth server refuses before they reach Cicada (bad input, a stale session) | no: Core's logs and rate limiting cover them | |
@@ -24,9 +24,9 @@ Everything under `/auth` that changes how someone can log in or what they may do
 
 - Sign-ups (the created user is its own actor), password and username changes, 2FA enrollment and removal.
 - A passkey login that changed the stored passkey, as an `Update` of the user (such as when the authenticator advanced its signature counter); otherwise the login records only itself.
-- Linked and unlinked logins, and API keys and [signing keys](./ecosystem/api.md#signing-keys) created and deleted (a signing key's records target it as a `SigningKey`).
+- Linked and unlinked logins (`LinkExternalLogin`, `UnlinkExternalLogin`), and API keys and [signing keys](./ecosystem/api.md#signing-keys) created and deleted (a signing key's records target it as a `SigningKey`).
 - [Login providers](./setup/advanced.mdx#stored-login-providers) and [trusted issuers](./setup/advanced.mdx#workload-identity) created, updated and deleted, and the user a workload identity rule's first exchange creates.
-- The logins on which a provider's [group mapping](./setup/advanced.mdx#oidc-group-mapping) changed a user's groups or admin flag.
+- The logins and links on which a provider's [group mapping](./setup/advanced.mdx#oidc-group-mapping) changed a user's groups or admin flag.
 
 ### Workload users
 
@@ -126,6 +126,6 @@ In the UI:
 
 - **Logs** page: every record, with the filters above and a status filter (**All statuses** / **Failed** / **Succeeded**). It has no date window, so it lists every failure kept, newest first.
 - **Login** page (sidebar): the logins alone. Each login provider's and trusted issuer's page lists the requests that touched it, the logins through it first of all.
-- **Bell** (topbar, admins): the latest writes (creates, updates, archives and deletes, failed ones with their error) newest first, what was done and when, to what, and by whom, each linked to its page. A dot marks writes by someone else (another user, a device, Core itself) since the dropdown was last opened, remembered per user and browser; your own writes never light it. **Show all** opens the Logs page filtered to the writes.
+- **Bell** (topbar, admins): the latest writes to the environments, filesystems and encryption keys (creates, updates, archives and deletes of them, of their secrets, mappings, files and checkpoints, and of their providers, failed ones with their error) newest first, what was done and when, to what, and by whom, each linked to its page. Writes on the access side (users, logins, devices, policies, keys and tokens) stay on the Logs page. A dot marks writes by someone else (another user, a device, Core itself) since the dropdown was last opened, remembered per user and browser; your own writes never light it. **Show all** opens the Logs page filtered the same way.
 - **Dashboard** links: the **Errors** figure and each `failed` count in its rankings open the Logs page filtered to failures, narrowed to the user, device, onboarding key, filesystem, environment or method, so an error the dashboard counts is a click from its message.
 - **Status** column: a failed request's error message, the one the caller got, next to the `Error` badge, cut to the column with the full text on hover. Under the **Failed** filter a search term finds one kind of error (`in use`, `not found`; the message, not the HTTP status).

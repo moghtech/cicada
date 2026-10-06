@@ -37,6 +37,25 @@ const WRITES = [
   Types.LogOperation.Delete,
 ];
 
+/** Notification targets: Environments, filesystems and
+ * encryption keys, with what they hold (secrets and mappings, files
+ * and checkpoints) and what backs them (the providers). The access
+ * side (users and their logins, devices, policies, keys and tokens)
+ * is left to the Logs page: every login and token writes there, and
+ * those would drown the changes to the content. */
+const TARGET_KINDS = [
+  Types.LogTargetKind.Environment,
+  Types.LogTargetKind.Secret,
+  Types.LogTargetKind.SecretMapping,
+  Types.LogTargetKind.SecretProvider,
+  Types.LogTargetKind.Filesystem,
+  Types.LogTargetKind.Node,
+  Types.LogTargetKind.Checkpoint,
+  Types.LogTargetKind.FilesystemProvider,
+  Types.LogTargetKind.EncryptionKey,
+  Types.LogTargetKind.KeyProvider,
+];
+
 /** How many of the latest writes the dropdown lists. */
 const LIMIT = 20;
 
@@ -44,8 +63,8 @@ const LIMIT = 20;
  * visible. */
 const REFRESH_MS = 10_000;
 
-/** The logs page, filtered to the writes. */
-const ALL_WRITES_LINK = `/logs?operations=${WRITES.join(",")}`;
+/** The logs page, filtered like the dropdown. */
+const ALL_WRITES_LINK = `/logs?operations=${WRITES.join(",")}&kinds=${TARGET_KINDS.join(",")}`;
 
 const OPERATION_ICONS: Record<Types.LogOperation, typeof ICONS.User> = {
   Read: ICONS.View,
@@ -57,11 +76,13 @@ const OPERATION_ICONS: Record<Types.LogOperation, typeof ICONS.User> = {
 };
 
 /**
- * The latest writes to Cicada (creates, updates, archives and
- * deletes, failed ones included), newest first, with a dot on the
- * bell while someone else made writes the user has not seen. The
- * trail is admin only (`ListLogs`), so the other users get no bell,
- * like they get no Logs page.
+ * The latest writes to the content of Cicada (creates, updates,
+ * archives and deletes of the environments, filesystems and
+ * encryption keys, failed ones included; see `TARGET_KINDS`),
+ * newest first, with a dot on the bell while someone else made
+ * writes the user has not seen. The trail is admin only
+ * (`ListLogs`), so the other users get no bell, like they get no
+ * Logs page.
  */
 export default function TopbarNotifications() {
   const user = useUser().data;
@@ -77,7 +98,7 @@ function Notifications({ userId }: { userId: string }) {
     refetch,
   } = useRead(
     "ListLogs",
-    { operations: WRITES, limit: LIMIT },
+    { operations: WRITES, target_kinds: TARGET_KINDS, limit: LIMIT },
     { refetchInterval: REFRESH_MS },
   );
 

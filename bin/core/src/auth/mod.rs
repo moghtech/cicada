@@ -165,6 +165,10 @@ static SEALED_TOTP_SECRET: LazyLock<String> =
 /// secret itself.
 const TOTP_LOGIN_REQUEST: &str = "CompleteTotpLogin";
 
+/// The method of the records of a link completed through the
+/// callback of an external login, see [link_external_login_recorded].
+const LINK_EXTERNAL_LOGIN_METHOD: &str = "LinkExternalLogin";
+
 impl AuthUser {
   /// The user, with its TOTP secret decrypted. A secret which
   /// can't be decrypted (its encryption key is not loaded, or
@@ -427,6 +431,57 @@ fn external_login_link(info: ExternalLoginInfo) -> ExternalLoginLink {
       admin: info.admin,
     },
   }
+}
+
+/// Links the login to the user, recorded against the request
+/// ([AuthImpl::link_external_login]). The auth server links in the
+/// callback of an external login, which the audit layer named for
+/// the login a callback usually completes (`ExternalLoginCallback`):
+/// the request is renamed after the update made instead,
+/// `LinkExternalLogin`, for this record and the sync of the
+/// provider's report that follows it ([audit::set_method]).
+pub(crate) async fn link_external_login_recorded(
+  user_id: String,
+  link: ExternalLoginLink,
+) -> mogh_error::Result<()> {
+  audit::set_method(LINK_EXTERNAL_LOGIN_METHOD);
+  let target = user_target(&user_id);
+  recorded(
+    LogOperation::Update,
+    Some(&user_id),
+    |_| target,
+    link_external_login(UserId(user_id.clone()), link)
+      .await
+      .map(|_| ()),
+  )
+}
+
+/// Maps the provider's report onto the user
+/// ([AuthImpl::sync_external_user]), recorded against the request
+/// when it changed the user: only the logins and links that did
+/// leave a record.
+pub(crate) async fn sync_external_user_recorded(
+  user_id: String,
+  provider_id: String,
+  report: ExternalUserReport,
+) -> mogh_error::Result<()> {
+  let stored_provider = is_stored_provider(&provider_id);
+  let synced = sync_external_user(
+    user_id.clone(),
+    provider_id,
+    stored_provider,
+    report,
+  )
+  .await;
+  if !matches!(synced, Ok(false)) {
+    record(
+      LogOperation::Update,
+      Some(&user_id),
+      user_target(&user_id),
+      synced.as_ref().err(),
+    );
+  }
+  synced.map(|_| ())
 }
 
 /// The addresses the tests serve an auth implementation at over
@@ -1040,56 +1095,32 @@ impl AuthImpl for CicadaAuthImpl {
   }
 
   /// Maps the provider's groups / admin groups onto the user on
-  /// every external login, see [sync_external_user].
+  /// every external login, see [sync_external_user_recorded].
   fn sync_external_user(
     &self,
     user_id: String,
     info: ExternalLoginInfo,
   ) -> mogh_auth_server::DynFuture<mogh_error::Result<()>> {
-    Box::pin(async move {
-      let stored_provider = is_stored_provider(&info.provider_id);
-      let synced = sync_external_user(
-        user_id.clone(),
-        info.provider_id,
-        stored_provider,
-        ExternalUserReport {
-          groups: info.groups,
-          admin: info.admin,
-        },
-      )
-      .await;
-      // Only the logins that changed the user leave a record.
-      if !matches!(synced, Ok(false)) {
-        record(
-          LogOperation::Update,
-          Some(&user_id),
-          user_target(&user_id),
-          synced.as_ref().err(),
-        );
-      }
-      synced.map(|_| ())
-    })
+    Box::pin(sync_external_user_recorded(
+      user_id,
+      info.provider_id,
+      ExternalUserReport {
+        groups: info.groups,
+        admin: info.admin,
+      },
+    ))
   }
 
+  /// See [link_external_login_recorded].
   fn link_external_login(
     &self,
     user_id: String,
     info: ExternalLoginInfo,
   ) -> mogh_auth_server::DynFuture<mogh_error::Result<()>> {
-    Box::pin(async move {
-      let target = user_target(&user_id);
-      recorded(
-        LogOperation::Update,
-        Some(&user_id),
-        |_| target,
-        link_external_login(
-          UserId(user_id.clone()),
-          external_login_link(info),
-        )
-        .await
-        .map(|_| ()),
-      )
-    })
+    Box::pin(link_external_login_recorded(
+      user_id,
+      external_login_link(info),
+    ))
   }
 
   fn unlink_external_login(

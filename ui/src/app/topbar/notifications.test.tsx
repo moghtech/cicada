@@ -33,6 +33,20 @@ afterEach(() => {
 
 const SEEN_KEY = "user_me-notifications-seen-v1";
 
+/** The targets the bell lists: the content, not the access side. */
+const CONTENT_KINDS = [
+  "Environment",
+  "Secret",
+  "SecretMapping",
+  "SecretProvider",
+  "Filesystem",
+  "Node",
+  "Checkpoint",
+  "FilesystemProvider",
+  "EncryptionKey",
+  "KeyProvider",
+];
+
 const ME = { kind: Types.ClientType.User, id: "user_me", name: "me" };
 const OTHER = { kind: Types.ClientType.User, id: "user_other", name: "other" };
 
@@ -102,16 +116,16 @@ describe("topbar notifications", () => {
       write(2, { target: secret("DATABASE_URL") }),
       write(1, {
         operation: Types.LogOperation.Create,
-        method: "CreateDevice",
+        method: "CreateNode",
         actor: {
-          kind: Types.ClientType.OnboardingKey,
-          id: "onboard_1",
-          name: "fleet",
+          kind: Types.ClientType.Device,
+          id: "device_1",
+          name: "edge-1",
         },
         // A create recorded by name has no page to link.
         target: {
-          kind: Types.LogTargetKind.Device,
-          name: "edge-1",
+          kind: Types.LogTargetKind.Node,
+          name: "app.toml",
           environments: [],
         },
       }),
@@ -119,15 +133,17 @@ describe("topbar notifications", () => {
     renderApp(<TopbarNotifications />);
     await open();
 
-    // Only the writes are asked for, a page of them.
+    // Only the writes to the content are asked for, a page of
+    // them: the access side's writes stay on the Logs page.
     expect(mocks.read).toHaveBeenCalledWith("ListLogs", {
       operations: ["Create", "Update", "Archive", "Delete"],
+      target_kinds: CONTENT_KINDS,
       limit: 20,
     });
     expect(titles()).toEqual([
       "Delete Filesystem",
       "Update Secret",
-      "Create Device",
+      "Create Node",
     ]);
     const href = (name: string) =>
       screen.getByRole("link", { name }).getAttribute("href");
@@ -136,11 +152,12 @@ describe("topbar notifications", () => {
     // A secret comes with its environment.
     expect(href("DATABASE_URL")).toBe("/secrets/secret_DATABASE_URL");
     expect(href("prod")).toBe("/environments/env_prod");
-    expect(href("fleet")).toBe("/onboarding-keys/onboard_1");
-    expect(screen.getByText("edge-1").closest("a")).toBeNull();
-    // The whole trail of writes is a click away.
+    expect(href("edge-1")).toBe("/devices/device_1");
+    expect(screen.getByText("app.toml").closest("a")).toBeNull();
+    // The whole trail of these writes is a click away, filtered
+    // the same way.
     expect(href("Show all")).toBe(
-      "/logs?operations=Create,Update,Archive,Delete",
+      `/logs?operations=Create,Update,Archive,Delete&kinds=${CONTENT_KINDS.join(",")}`,
     );
   });
 
