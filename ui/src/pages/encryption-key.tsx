@@ -441,15 +441,15 @@ function EncryptionKeyConfig({
               default: {
                 label: "Default Key",
                 description:
-                  "Used for newly encrypted data when no key is picked. Turning it on takes the flag off the current default key; off goes back to the most recently created key.",
+                  "Used for newly encrypted data when no key is picked. Turning it on takes the flag off the current default key.",
               },
               app: {
                 label: "App Key",
                 type: "boolean",
-                description: `App secrets are the secrets a login reads: users' TOTP secrets and stored login providers' client secrets. They all rest under the app key: turning it on takes the flag off the current app key and moves every app secret onto this one (an uninitialized key must be initialized first). Off moves nothing; new app secrets then go under the default key if it loads by itself after a restart (no Memory or archived key on its provider chain), else the most recently created key which does. Super admin only.${
+                description: `Used for encryption of app-level data, like login providers. Requires super admin to change.${
                   selfLoading
                     ? ""
-                    : ` This key ${NOT_SELF_LOADING}. ${restartConsequence("it", memory)} Keep a login which needs no key: a password, an api key or a login provider from the Core config.`
+                    : ` This key ${NOT_SELF_LOADING}. ${restartConsequence("it", memory)}`
                 }`,
                 disabled: !superAdmin,
               },
@@ -457,7 +457,7 @@ function EncryptionKeyConfig({
                 label: "KMS (WrapKey / UnwrapKey)",
                 type: "boolean",
                 description:
-                  "Other Cicada Cores wrap their keys under this key. Any enabled user may call the api against it; every call is audited. Turning it off cuts those Cores off (their keys stop loading). Any number of keys may hold the flag, and it survives the archive. Super admin only.",
+                  "Other Cicada Cores can wrap their keys under this key. Any enabled user may call the wrap / unwrap api against it. Requires super admin to change.",
                 disabled: !superAdmin,
               },
             },
@@ -818,16 +818,14 @@ function loadsByItself(key: Types.EncryptionKeyEntity) {
 /** Why app secrets on a key (see [loadsByItself]) need an operator
  * after a restart, following "This key" / "The target key". */
 const NOT_SELF_LOADING =
-  "doesn't load by itself after a restart (a Memory key, or an External key whose provider chain ends at one)";
+  "doesn't load by itself after a restart (Memory key in chain)";
 
 /** What app secrets on a key which doesn't load by itself mean
  * after a restart. `memory`: the key is a Memory key itself, else
  * the Memory key is further down its provider chain. */
 const restartConsequence = (target: string, memory: boolean) =>
   `After every restart, TOTP only passes with a recovery code and stored login providers show as disabled until ${
-    memory
-      ? `${target} is initialized`
-      : `${target} loads again (initialize it, or the Memory key its provider chain ends at)`
+    memory ? `${target} is initialized` : `${target} is loaded`
   }.`;
 
 /** What a bulk move carries besides the data: the App flag, when
