@@ -68,9 +68,9 @@ services:
       - /run/cicada:/run/cicada
     environment:
       CICADA_CORE_ADDRESS: https://cicada.example.com
-      # Syncs one file per secret under /run/cicada/grafana.
-      # 0444 so the image's uid 472 can read them.
-      CICADA_ENVIRONMENTS: "grafana|kind=dir|mode=0444"
+      # Syncs one file per secret under /run/cicada/grafana,
+      # owned by the image's uid 472 and readable by it alone.
+      CICADA_ENVIRONMENTS: "grafana|kind=dir|uid=472"
 
 volumes:
   keys:
@@ -80,8 +80,7 @@ volumes:
 Each secret lands in its own tmpfs file holding the value verbatim, the layout docker secrets and Kubernetes secret volumes use, so Grafana's entrypoint picks both up through its `__FILE` suffix and neither value touches disk or the compose file. Secret directories suit consumers that take credentials from environment variables or a path, with no config file worth templating. Rotating is one edit in Cicada, applied on the container's next restart since the entrypoint re-reads the files each start.
 
 - `depends_on` with `condition: service_healthy` holds Grafana until every mount finished its first sync: the Periphery image's healthcheck turns healthy at that moment.
-- Delivered files are owned by the Periphery user and readable only by it by default, hence `mode=0444` above for a container running as uid 472.
-- `uid=` hands them to one specific user instead. See [Secret directory mounts](./mounts.md#secret-directory-mounts).
+- Delivered files are owned by the Periphery user and readable only by it by default. `uid=` hands them to the consuming user instead, so nothing else on the host can read them; `mode=0444` opens them to everyone, docker-secrets style, when the consumer's uid is not fixed. See [Secret directory mounts](./mounts.md#secret-directory-mounts).
 
 ## Deliver config files
 
@@ -143,8 +142,7 @@ volumes:
 That last line is the only difference between the deployments. Secret names are unique **within an environment**, so `SCRAPE_TARGET` and `SCRAPE_PASSWORD` mean different things in `dev` and `prod`, and one stored file renders both. Nothing deployment-specific is committed anywhere.
 
 - Cicada stores the template, so the password exists in full only in memory on the device; editing the config or a secret re-renders within a second, applied on Prometheus's next reload.
-- The tmpfs lifecycle is independent of Periphery: mounts survive agent restarts without breaking running containers, and contents clear on shutdown by default.
-- A mount can target one file rather than a directory, and `uid=` / `gid=` / `perm` control which local users can read what.
+- The tmpfs lifecycle is independent of Periphery. Mounts to containers survive agent restarts without breaking, and contents clear on shutdown by default.
 
 ## Short-lived jobs
 
@@ -181,7 +179,8 @@ services:
       CICADA_CORE_ADDRESS: https://cicada.example.com
       # The DNS token, one file under /run/cicada/lego
       CICADA_ENVIRONMENTS: "lego|kind=dir"
-      # Writable, so whatever lego writes lands back in Cicada
+      # Writable, so whatever lego writes lands back in the Cicada filesystem
+      # and syncs immediately to other devices (such as proxies) using the certificates.
       CICADA_FILESYSTEMS: "certificates|rw=true"
       # Stop sync and clear local files after the renewal has had time to finish
       CICADA_AUTO_SHUTDOWN: 5m
@@ -218,6 +217,8 @@ webhook_secret = "[[KOMODO_WEBHOOK_SECRET]]"
 database.address = "mongo:27017"
 database.username = "[[KOMODO_DB_USERNAME]]"
 database.password = "[[KOMODO_DB_PASSWORD]]"
+
+# ...
 ```
 
 Then point Komodo at it and tell it how to reach Cicada Core.
@@ -231,13 +232,13 @@ services:
     environment:
       KOMODO_CONFIG_PATHS: cicada://komodo/core.config.toml?env=komodo
       CICADA_CORE_ADDRESS: https://cicada.example.com
+      # Optional: rotate the device key monthly, and restart when the
+      # loaded config changes in Cicada (needs compose service `restart` set)
+      CICADA_KEY_ROTATION_INTERVAL: 30d
+      CICADA_EXIT_ON_CHANGE: "true"
       # The variables below are only needed once to onboard
       CICADA_ONBOARDING_KEY: O_XXXXXXXXXXXXXXXXXXXXXXXXXXXX_O
       CICADA_DEVICE_NAME: komodo
-      # Optional: rotate the device key monthly, and restart when the
-      # loaded config changes in Cicada (needs `restart` set, as here)
-      CICADA_KEY_ROTATION_INTERVAL: 30d
-      CICADA_EXIT_ON_CHANGE: "true"
     volumes:
       # Komodo mounts this already, and the Cicada device key joins it at 'cperiphery.key'
       - keys:/config/keys
@@ -247,10 +248,10 @@ Komodo Core fetches the file at startup and Cicada resolves the placeholders fro
 
 The process authenticates as a Cicada **device**, and from there it is a device like any other.
 
-- An Ed25519 key pair generated on first use, and an onboarding key presented until Core knows it.
+- Authenticates with an Ed25519 key pair generated on first use, and support the onboarding key flow.
 - Granted access by [policy](./access-control.md), listed in the UI with the files it loaded, cut off by disabling it, recorded in the [audit log](./audit-logs.md).
 - Rotates its key on the interval or from the device page, and recovers with a [recovery key](./setup/connect-devices.mdx#recovery-keys).
-- With the background thread running (`CICADA_BACKGROUND`, `CICADA_EXIT_ON_CHANGE` or `CICADA_KEY_ROTATION_INTERVAL` start it), told when the loaded configuration changes.
+- With the background thread enabled (`CICADA_BACKGROUND`, `CICADA_EXIT_ON_CHANGE` or `CICADA_KEY_ROTATION_INTERVAL` enable it), Komodo gets notified when the configuration changes.
 
 See [Application Loader](./setup/application-loader.md) for the full reference.
 
