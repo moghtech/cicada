@@ -33,8 +33,8 @@ The last-super-admin guard keeps someone around who can grant the flags. Some wr
 
 ### The first user and `CreateUser`
 
-- The first user to sign up becomes an enabled super admin.
-- The bootstrap is serialized across Core instances, so two sign-ups racing on an empty installation cannot both claim it, and the loser becomes a plain user.
+- The first user to sign up becomes an enabled super admin, or Core creates that user from the config: [`init_admin_username`](./setup/advanced.mdx#registration) names a user Core creates, with the same flags, on a start that finds no user.
+- The bootstrap is serialized across Core instances, so two sign-ups racing on an empty installation cannot both claim it, and the loser becomes a plain user. The init admin takes the same lock, and is not created at all when a sign-up gets there first.
 - Admins create users directly with `CreateUser` or the Users page, optionally without a password, in which case the user can only log in through an external provider until they set one.
 
 ```hcl

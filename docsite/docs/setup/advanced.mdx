@@ -378,10 +378,19 @@ Only a client that passed the first factor (the password, or the external login)
 
 ### Registration
 
-User registration behavior is controlled by three options.
+The first user to sign up becomes an enabled super admin, or Core creates that user from the config on a start that finds no user at all. Registration after it is controlled by these options.
+
+```toml title="core.config.toml"
+init_admin_username = "admin"      # CICADA_INIT_ADMIN_USERNAME, or _FILE
+init_admin_password = "changeme"   # CICADA_INIT_ADMIN_PASSWORD, or _FILE
+enable_new_users = false
+disable_user_registration = false
+```
 
 | Option | Effect |
 |---|---|
+| `init_admin_username` | Core creates this user when it starts with no user at all ([workload users](#workload-identity) aside): an enabled super admin logging in with `init_admin_password`, recorded in the [audit trail](../audit-logs.md) as Core's own work (`CreateInitAdmin`). It takes `local_auth`, and does nothing once any user exists: a restart or a second Core never creates another, and a sign-up that beats Core to it keeps the flags. The user is a regular one afterwards. |
+| `init_admin_password` | The init admin's password, `changeme` unless set. Core warns when it creates the user with the default: change it after the first login. The `_FILE` variants read the username and password from files (docker secrets). |
 | `enable_new_users = true` | New sign-ups are enabled immediately. By default they are registered but disabled until an admin enables them. |
 | `disable_user_registration = true` | No sign-ups at all after the first user. |
 | `lock_login_credentials_for = ["username", ...]` | The listed users (or `["__ALL__"]`) cannot change their username/password, for identities managed by your OIDC provider. |

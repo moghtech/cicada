@@ -68,6 +68,7 @@ use crate::{
 
 pub mod api_key;
 pub mod audit;
+pub mod init_admin;
 mod load_cache;
 pub mod login_provider;
 pub mod middleware;

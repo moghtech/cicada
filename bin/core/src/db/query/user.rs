@@ -347,18 +347,7 @@ pub async fn sign_up_user(
     .fetch_one(&mut *guard.tx)
     .await
     .context("Failed to query database for user")?;
-  let body = body(users == 0);
-  let mut insert = InsertBuilder::new("users");
-  set_fields!(insert, body: {
-    username,
-    avatar => body.avatar.unwrap_or_default(),
-    enabled,
-    password => body.password.unwrap_or_default(),
-    groups => body.groups.unwrap_or_default(),
-    admin => body.admin.unwrap_or_default(),
-    super_admin => body.super_admin.unwrap_or_default(),
-    cidr_whitelist => body.cidr_whitelist.unwrap_or_default(),
-  });
+  let insert = user_insert(body(users == 0));
   // These run outside the /write dispatcher (the /auth surface),
   // so a signup race on the unique columns maps to 409 here.
   let user_row = insert
@@ -1426,9 +1415,9 @@ pub async fn update_user_passkey(
   .status_code(StatusCode::NOT_FOUND)?
 }
 
-pub async fn create_user(
-  body: CreateUser,
-) -> mogh_error::Result<UserRecord> {
+/// The insert of a user from a [CreateUser] body (its password
+/// already hashed), as every way of creating one runs it.
+fn user_insert(body: CreateUser) -> InsertBuilder {
   let mut insert = InsertBuilder::new("users");
   set_fields!(insert, body: {
     username,
@@ -1441,6 +1430,57 @@ pub async fn create_user(
     cidr_whitelist => body.cidr_whitelist.unwrap_or_default(),
   });
   insert
+}
+
+/// Creates the first user of a new install from the config (the
+/// init admin, see [crate::auth::init_admin]): an enabled super
+/// admin with the username and the (hashed) password, inserted
+/// only while no user who can sign in exists ([no_users_exist]:
+/// workload users aside, as for a sign up). `None` when one does.
+///
+/// The check runs inside the insert's transaction, under
+/// [SuperAdminGuard]'s lock like every sign up, so a sign up
+/// racing Core's start never makes a second first user: whichever
+/// the lock lets in first takes the flags, and the init admin is
+/// then not created at all rather than created as a plain user.
+pub async fn create_first_user(
+  username: String,
+  hashed_password: String,
+) -> mogh_error::Result<Option<UserRecord>> {
+  let mut guard = SuperAdminGuard::begin().await?;
+  let users: i64 = sqlx::query_scalar(COUNT_SIGN_IN_USERS)
+    .fetch_one(&mut *guard.tx)
+    .await
+    .context("Failed to query database for user")?;
+  if users > 0 {
+    // Nothing to commit: the transaction rolls back with the guard.
+    return Ok(None);
+  }
+  let user = user_insert(CreateUser {
+    username,
+    password: Some(hashed_password),
+    avatar: None,
+    enabled: true,
+    groups: None,
+    admin: Some(true),
+    super_admin: Some(true),
+    cidr_whitelist: None,
+  })
+  .fetch_created(&mut *guard.tx)
+  .await
+  .context("Failed to create User on database")
+  .map_err(|e| conflict_on_unique_violation(e.into()))
+  .map(|row| user_record(&row))??;
+  // Nothing stands a super admin down here: the guard is taken
+  // for its lock.
+  guard.commit().await?;
+  Ok(Some(user))
+}
+
+pub async fn create_user(
+  body: CreateUser,
+) -> mogh_error::Result<UserRecord> {
+  user_insert(body)
     .fetch_created(pool())
     .await
     .context("Failed to create User on database")

@@ -56,6 +56,7 @@ mod first_key;
 mod folder_sync;
 mod followups;
 mod guards;
+mod init_admin;
 mod key_providers;
 mod key_rotation;
 mod listing;
@@ -93,6 +94,7 @@ use first_key::*;
 use folder_sync::*;
 use followups::*;
 use guards::*;
+use init_admin::*;
 use key_providers::*;
 use key_rotation::*;
 use listing::*;
@@ -488,6 +490,8 @@ async fn full_db_suite(pool: PgPool) {
   // First: it needs the empty encryption_keys table of a new
   // install.
   first_key_suite().await;
+  // On the empty users table of a new install, left empty.
+  init_admin_suite().await;
   bootstrap_race_suite().await;
   users_suite().await;
   let encryption_key = encryption_keys_suite().await;

@@ -150,6 +150,12 @@ async fn app() -> mogh_error::Result<()> {
       .instrument(info_span!("CreateFirstEncryptionKey"))
       .await;
 
+    // New installs gets their first user when
+    // `init_admin_username` is set.
+    crate::auth::init_admin::create_init_admin_on_startup()
+      .instrument(info_span!("CreateInitAdmin"))
+      .await;
+
     // Load the self-loading encryption keys in the background, so
     // they are ready up front and failures (unreachable KMS, bad
     // key file) surface in logs at startup rather than on first

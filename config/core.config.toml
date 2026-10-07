@@ -83,6 +83,21 @@ private_key = "file:/config/keys/ccore.key"
 ## Default: false
 local_auth = false
 
+## Create the first user from the config. On a new install (no user
+## yet) Core creates an enabled super admin with
+## this username and `init_admin_password` when it starts, so nobody
+## has to race to the sign up form. Takes `local_auth`, as the user
+## logs in with its password. Nothing is created once any user exists.
+## Env: CICADA_INIT_ADMIN_USERNAME or CICADA_INIT_ADMIN_USERNAME_FILE
+## Default: none (no initial user is created)
+# init_admin_username = "admin"
+
+## The password of the init admin. Core warns when the user is created
+## with the default. Change it after the first login.
+## Env: CICADA_INIT_ADMIN_PASSWORD or CICADA_INIT_ADMIN_PASSWORD_FILE
+## Default: changeme
+init_admin_password = "changeme"
+
 ## New users will be automatically enabled when they sign up.
 ## Otherwise, new users will be disabled on first login.
 ## The first user to login will always be enabled on creation.

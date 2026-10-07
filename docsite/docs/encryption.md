@@ -49,26 +49,10 @@ It is a regular key afterwards: rename it, move the flags to another key, [bulk 
 
 ## Memory keys
 
-The 32-byte master key is **never persisted anywhere**. Cicada generates it (or accepts one you supply, base64url encoded with or without the trailing `=` padding) and returns it **once**, in the create response: store it in a password manager, a KMS or a hardware token, since it cannot be retrieved again.
+Cicada generates the 32-byte master key (or accepts one you supply, base64url encoded with or without the trailing `=` padding) and returns it **once** in the response. Store it in a password manager, a KMS or a hardware token, since it cannot be retrieved again. On every Cicada restart, an admin user will have to initialize the key again (provide the key material).
 
-```bash
-curl -X POST https://cicada.example.com/write/CreateEncryptionKey \
-  -H "X-Api-Key: $CICADA_API_KEY" -H "X-Api-Secret: $CICADA_API_SECRET" \
-  -H "Content-Type: application/json" \
-  -d '{ "name": "prod", "kind": "Memory" }'
-# => { "id": "enckey_...", "name": "prod", "kind": "Memory", "cipher": "XChaCha20Poly1305",
-#      "key": "<base64url master key: the only time it is returned>", ... }
-
-# After every Core restart, an admin submits the material again.
-curl -X POST https://cicada.example.com/write/InitializeEncryptionKey \
-  -H "X-Api-Key: $CICADA_API_KEY" -H "X-Api-Secret: $CICADA_API_SECRET" \
-  -H "Content-Type: application/json" \
-  -d '{ "id": "enckey_...", "key": "<base64url master key>" }'
-# => {}
-```
-
-- Until initialized (the UI's Initialize prompt, or `InitializeEncryptionKey`) the key shows *Uninitialized*: data bound to it cannot be read or written, and devices mounting affected filesystems receive no contents.
-- Submitted material is verified against an encrypted blob stored at creation, so a wrong key is rejected rather than silently decrypting garbage.
+- **Until initialized**, the key shows *Uninitialized* and data bound to it cannot be read or written. Devices mounting affected filesystems receive no contents.
+- The key material submitted during initialization is verified against an encrypted blob stored during key creation, so a wrong key is rejected rather than allowed to silently decrypt garbage.
 - An admin can also **uninitialize** a key (`UninitializeEncryptionKey`), dropping it from Core's memory without a restart to seal off sensitive data on demand. A key [guarding the login providers' client secrets](#app-secrets), the app key included, takes a super admin.
 
 :::warning
@@ -90,8 +74,8 @@ resource "cicada_encryption_key" "bootstrap" {
 }
 ```
 
-- **Loads by itself**, with no initialization step, and is checked against the verification blob each time, so a swapped or corrupted file is rejected rather than silently encrypting under the wrong key.
-- **Keeps the key off the database**: with Core and the database on different systems, a stolen database alone is not enough. Anyone with filesystem access to the Core host still gets the key, so for stronger isolation use [Memory keys](#memory-keys).
+- **Loads by itself**, with no initialization step. The key material is checked against the verification blob each time, so a swapped or corrupted file is rejected.
+- **With the disk key and the database on different systems**, a compromised database host alone is not enough to decrypt the data.
 - **Creating a Disk key or changing its `path` takes a super admin** (`403` for an admin), since the path names a file on the Core host: see [Paths on the Core host](./access-control.md#paths-on-the-core-host). A new path must already hold this key's material, verified like a pre-existing file at creation (`400` otherwise).
 
 ## Key providers

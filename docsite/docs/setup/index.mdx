@@ -47,15 +47,25 @@ import RemoteCodeFile from "@site/src/components/RemoteCodeFile";
 
 Open the UI on your configured host and sign up. **The first user to sign up automatically becomes an enabled super admin.** Later sign-ups are registered but disabled until an admin enables them, or `CICADA_ENABLE_NEW_USERS=true` is set.
 
+You can also have Cicada create the first user from the config:
+
+```yaml title="compose.yaml"
+environment:
+  CICADA_LOCAL_AUTH: true
+  CICADA_INIT_ADMIN_USERNAME: admin
+  CICADA_INIT_ADMIN_PASSWORD: changeme   # or CICADA_INIT_ADMIN_PASSWORD_FILE, a docker secret
+```
+
+- The init admin is created on a start that finds no user at all, as an enabled super admin. Once any user exists the setting does nothing, so leave it in place or drop it, as you like. Change the password after the first login: Core warns while it is the default `changeme`.
 - To close registration once you've claimed the first account, set `CICADA_DISABLE_USER_REGISTRATION=true`.
-- The example compose enables `CICADA_LOCAL_AUTH` (username/password).
+- The example compose enables `CICADA_LOCAL_AUTH` (username/password). The init admin needs it, since it logs in with its password.
 - OAuth (GitHub, Google) and generic OIDC sign-on are configured in [Advanced setup](./advanced.mdx#authentication-providers).
 
 ## Next steps
 
 1. **Create a filesystem and secrets.** Define your [config files](../filesystems.md) and [secrets](../secrets.md) in the UI. Everything stored is [encrypted at rest](../encryption.md) under a named key, the **Local** key Core created on its first start unless you choose another.
-2. **Connect a device.** Install the Periphery agent and mount your filesystems, as described in [Connect Devices](./connect-devices.mdx).
-3. **Choose where your keys live.** The Local key's file sits on the Core host. For material that never touches it, create a Memory key (re-entered after every restart) or a key on a [KMS](../encryption.md#key-providers), and move everything onto it with a [bulk move](../encryption.md#rotation).
+2. **Connect a device.** Setup the Periphery agent and mount files, as described in [Connect Devices](./connect-devices.mdx).
+3. **Choose where your keys live.** The Local key's file sits on the Core host disk. You can also create a [Memory key](./encryption#memory-keys) (re-entered after every restart), or use an [external KMS](../encryption.md#key-providers). You can always re-encryption data with different keys using a [bulk move](../encryption.md#rotation).
 
 ```mdx-code-block
 import DocCardList from '@theme/DocCardList';

@@ -23,6 +23,11 @@ services:
       # CICADA_EXTRA_HOSTS: http://cicada-core:9220,http://10.0.0.5:9220
       CICADA_DATABASE_URI: postgres://cicada:cicada-db-password@cicada-database:5432/cicada
       CICADA_LOCAL_AUTH: true
+      ## Create the first user (an enabled super admin) from the
+      ## config instead of signing up in the UI. Only while no user
+      ## exists; the _FILE variants read docker secrets.
+      # CICADA_INIT_ADMIN_USERNAME: admin
+      # CICADA_INIT_ADMIN_PASSWORD: changeme
       CICADA_DISABLE_USER_REGISTRATION: false
 
   cicada-database:

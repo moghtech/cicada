@@ -96,6 +96,14 @@ pub struct Env {
 
   /// Override `local_auth`
   pub cicada_local_auth: Option<bool>,
+  /// Override `init_admin_username`
+  pub cicada_init_admin_username: Option<String>,
+  /// Override `init_admin_username` from file
+  pub cicada_init_admin_username_file: Option<PathBuf>,
+  /// Override `init_admin_password`
+  pub cicada_init_admin_password: Option<String>,
+  /// Override `init_admin_password` from file
+  pub cicada_init_admin_password_file: Option<PathBuf>,
   /// Override `disable_user_registration`
   pub cicada_disable_user_registration: Option<bool>,
   /// Override `reauthentication_window_seconds`
@@ -342,6 +350,23 @@ pub struct CoreConfig {
   /// Enable login with local auth
   #[serde(default)]
   pub local_auth: bool,
+
+  /// Create the first user from the config: on a fresh install (no
+  /// user yet, workload users aside), Core creates an enabled super
+  /// admin with this username and `init_admin_password` when it
+  /// starts, so nobody has to race to the sign up form. Takes
+  /// `local_auth`, as the user logs in with its password. Nothing
+  /// is created once any user exists, and an empty username is
+  /// no username.
+  /// Default: none (no initial user is created)
+  #[serde(default)]
+  pub init_admin_username: Option<String>,
+
+  /// The password of the user `init_admin_username` creates.
+  /// Default: `changeme` (Core warns when the user is created with
+  /// it: change it after the first login)
+  #[serde(default = "default_init_admin_password")]
+  pub init_admin_password: String,
 
   /// New users will be automatically enabled.
   #[serde(default)]
@@ -629,6 +654,13 @@ fn default_first_key_path() -> String {
   String::from("/config/keys/local.ec")
 }
 
+/// The password of the init admin when the config sets none.
+pub const DEFAULT_INIT_ADMIN_PASSWORD: &str = "changeme";
+
+fn default_init_admin_password() -> String {
+  String::from(DEFAULT_INIT_ADMIN_PASSWORD)
+}
+
 fn default_repo_cache_path() -> String {
   String::from("/repo-cache")
 }
@@ -702,6 +734,8 @@ impl Default for CoreConfig {
       private_key: default_private_key(),
       database: Default::default(),
       local_auth: Default::default(),
+      init_admin_username: Default::default(),
+      init_admin_password: default_init_admin_password(),
       disable_user_registration: Default::default(),
       enable_new_users: Default::default(),
       lock_login_credentials_for: Default::default(),
@@ -763,6 +797,10 @@ impl CoreConfig {
       private_key: redact_unless_file(&self.private_key),
       database: config.database.sanitized(),
       local_auth: config.local_auth,
+      init_admin_username: config.init_admin_username,
+      init_admin_password: empty_or_redacted(
+        &config.init_admin_password,
+      ),
       disable_user_registration: config.disable_user_registration,
       enable_new_users: config.enable_new_users,
       lock_login_credentials_for: config.lock_login_credentials_for,
@@ -1180,6 +1218,8 @@ mod tests {
     let mut config = CoreConfig {
       jwt_secret: String::from("jwt-secret"),
       private_key: String::from("inline-private-key"),
+      init_admin_username: Some(String::from("admin")),
+      init_admin_password: String::from("hunter2"),
       database: DatabaseConfig {
         uri: String::from(
           "postgres://db:5432/cicada?password=hunter2",
@@ -1200,6 +1240,12 @@ mod tests {
       format!("postgres://db:5432/cicada?password={r}")
     );
     assert_eq!(sanitized.database.password, r);
+    // The init admin's name is no secret, its password is.
+    assert_eq!(
+      sanitized.init_admin_username.as_deref(),
+      Some("admin")
+    );
+    assert_eq!(sanitized.init_admin_password, r);
     assert_eq!(sanitized.oidc.client_secret, r);
     assert_eq!(sanitized.github_oauth.client_secret, r);
     assert!(!format!("{sanitized:?}").contains("hunter2"));

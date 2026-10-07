@@ -193,6 +193,20 @@ fn apply_env_overrides(env: Env, config: CoreConfig) -> CoreConfig {
         .unwrap_or(config.database.db_name),
     },
     local_auth: env.cicada_local_auth.unwrap_or(config.local_auth),
+    // The username set to nothing (an empty variable, or an empty
+    // string in the file) names no init admin.
+    init_admin_username: maybe_read_item_from_file(
+      env.cicada_init_admin_username_file,
+      env.cicada_init_admin_username,
+    )
+    .or(config.init_admin_username)
+    .map(|username| username.trim().to_string())
+    .filter(|username| !username.is_empty()),
+    init_admin_password: maybe_read_item_from_file(
+      env.cicada_init_admin_password_file,
+      env.cicada_init_admin_password,
+    )
+    .unwrap_or(config.init_admin_password),
     disable_user_registration: env
       .cicada_disable_user_registration
       .unwrap_or(config.disable_user_registration),
@@ -456,6 +470,120 @@ mod tests {
     .unwrap();
     let config = apply_env_overrides(env, CoreConfig::default());
     assert_eq!(config.oidc.client_secret, "plain-secret");
+  }
+
+  /// The init admin's username and password come from the file
+  /// variants first, then the plain variables, then the config
+  /// file; an empty username names no init admin.
+  #[test]
+  fn init_admin_env_overrides_apply() {
+    let dir = std::env::temp_dir().join(format!(
+      "cicada-core-config-init-admin-test-{}",
+      std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = |name: &str, contents: &str| {
+      let path = dir.join(name);
+      std::fs::write(&path, contents).unwrap();
+      path.display().to_string()
+    };
+    let config = |vars: &[(&str, String)]| {
+      let env: Env = envy::from_iter(
+        vars
+          .iter()
+          .map(|(key, value)| (key.to_string(), value.clone())),
+      )
+      .unwrap();
+      apply_env_overrides(env, CoreConfig::default())
+    };
+
+    // Nothing set: no init admin, the default password.
+    let none = config(&[]);
+    assert_eq!(none.init_admin_username, None);
+    assert_eq!(
+      none.init_admin_password,
+      cicada_client::entities::config::core::DEFAULT_INIT_ADMIN_PASSWORD
+    );
+
+    // The plain variables.
+    let plain = config(&[
+      ("CICADA_INIT_ADMIN_USERNAME", String::from(" admin ")),
+      ("CICADA_INIT_ADMIN_PASSWORD", String::from("plain-password")),
+    ]);
+    assert_eq!(plain.init_admin_username.as_deref(), Some("admin"));
+    assert_eq!(plain.init_admin_password, "plain-password");
+
+    // The file variants win over the plain ones (trimmed).
+    let files = config(&[
+      ("CICADA_INIT_ADMIN_USERNAME", String::from("plain-admin")),
+      (
+        "CICADA_INIT_ADMIN_USERNAME_FILE",
+        file("username", "file-admin\n"),
+      ),
+      ("CICADA_INIT_ADMIN_PASSWORD", String::from("plain-password")),
+      (
+        "CICADA_INIT_ADMIN_PASSWORD_FILE",
+        file("password", "file-password\n"),
+      ),
+    ]);
+    assert_eq!(
+      files.init_admin_username.as_deref(),
+      Some("file-admin")
+    );
+    assert_eq!(files.init_admin_password, "file-password");
+
+    // An empty username (a blank variable, or a blank file) is no
+    // init admin, and does not fall back to the config file's.
+    for empty in [String::new(), String::from("  ")] {
+      let env: Env = envy::from_iter([(
+        String::from("CICADA_INIT_ADMIN_USERNAME"),
+        empty,
+      )])
+      .unwrap();
+      let config = apply_env_overrides(
+        env,
+        CoreConfig {
+          init_admin_username: Some(String::from("from-file")),
+          ..Default::default()
+        },
+      );
+      assert_eq!(config.init_admin_username, None);
+    }
+    let env: Env = envy::from_iter([(
+      String::from("CICADA_INIT_ADMIN_USERNAME_FILE"),
+      file("blank", "\n"),
+    )])
+    .unwrap();
+    assert_eq!(
+      apply_env_overrides(env, CoreConfig::default())
+        .init_admin_username,
+      None
+    );
+    // The config file's own value applies without a variable, and
+    // an empty one there is none either.
+    let env: Env =
+      envy::from_iter(std::iter::empty::<(String, String)>())
+        .unwrap();
+    let from_config = apply_env_overrides(
+      env.clone(),
+      CoreConfig {
+        init_admin_username: Some(String::from("config-admin")),
+        ..Default::default()
+      },
+    );
+    assert_eq!(
+      from_config.init_admin_username.as_deref(),
+      Some("config-admin")
+    );
+    let from_config = apply_env_overrides(
+      env,
+      CoreConfig {
+        init_admin_username: Some(String::new()),
+        ..Default::default()
+      },
+    );
+    assert_eq!(from_config.init_admin_username, None);
+    std::fs::remove_dir_all(&dir).unwrap();
   }
 
   /// `CICADA_EXTRA_HOSTS` is a comma separated list, and signed
