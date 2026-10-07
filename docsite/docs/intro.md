@@ -6,13 +6,12 @@ slug: /intro
 
 Cicada is an application for managing encrypted secrets and configuration files, and delivering them to your servers, services, and containers.
 
-- [**Secret store and connector**](./secrets.md): environments like `dev` and `prod`, layered per deployment, or delegated to [external stores](./secrets.md#secret-providers) (Vault / OpenBao, another Cicada Core) with delivery still handled.
-- [**Define config centrally**](./filesystems.md): virtual filesystems of folders and files, or [synced](./filesystems.md#filesystem-providers) from git or another Cicada Core, mounted on any number of devices.
-- [**Template your files**](./templates.md): reference secrets inline (`[[SECRET_NAME]]`) and Cicada interpolates them into the delivered files.
-- [**Deliver in memory**](./mounts.md): files land in RAM-backed tmpfs (or live over FUSE), so raw secrets never touch any disk.
-- [**Control access centrally**](./access-control.md): policies grant groups of users and devices specific filesystems and secret environments, read-only or read-write.
-- [**Encrypt everything at rest**](./encryption.md): named keys held in memory, on disk, or anchored to an external KMS (OVHcloud KMS, OpenStack Barbican, or Vault / OpenBao).
-- [**Checkpoint and roll back**](./checkpoints.md): version history for files and secrets via checkpoints, and deletes archive rather than destroy.
+- [**Secret store and connector**](./secrets.md): Put secrets in environments like `app1/dev` and `app1/prod`. Connect environments with [external stores](./secrets.md#secret-providers) (Vault / OpenBao, another Cicada Core).
+- [**Files and Templates**](./filesystems.md): Manage virtual folders and files locally, or [sync](./filesystems.md#filesystem-providers) them from git. Reference secrets inline (`[[SECRET_NAME]]`) and Cicada interpolates them into the delivered files.
+- [**Checkpoint and roll back**](./checkpoints.md): Version history for files and secrets via checkpoints. Deletes archive rather than destroy.
+- [**Encrypt everything at rest**](./encryption.md): Manage encryption keys held in memory, on disk, or anchored to an external KMS (OVHcloud KMS, OpenStack Barbican, or Vault / OpenBao).
+- [**Deliver in memory**](./mounts.md): Files are delivered to applications through RAM-backed tmpfs (or live over FUSE), so raw secrets never touch any disk.
+- [**Manage access centrally**](./access-control.md): Policies grant groups of users and devices specific filesystems and secret environments, read-only or read-write. All sensitive reads and writes are available for audit from the logs.
 
 There is no limit to the number of devices you can connect, and there never will be.
 
@@ -27,12 +26,12 @@ Cicada is composed of two components, **Core** and **Periphery**.
 
 ```mermaid
 flowchart LR
-  Clients["Browser / API clients / Terraform"] -->|HTTPS| Core
-  Core <-->|encrypted at rest| PG[("Postgres")]
-  Core <-->|websocket| Periphery
-  Periphery -->|interpolated files| Mount["tmpfs or FUSE"]
+  PG[("Postgres")] -->|Encrypted at rest| Core
+  Ext["Vault, OpenBao, Barbican, git"] -->|Providers| Core
+  Core <-->|HTTPS| Clients["Browser / API clients / Terraform"]
+  Core <-->|Files and Secrets| Periphery
+  Periphery --> Mount["tmpfs or FUSE"]
   Mount --> Apps["Containers and services"]
-  Core -->|providers| Ext["Vault / OpenBao, Barbican, OVH KMS, git, other Cores"]
 ```
 
 Periphery authenticates to Core by signing each request with its own Ed25519 key pair. New devices can self-register using an [**onboarding key**](./setup/connect-devices.mdx#create-an-onboarding-key).
