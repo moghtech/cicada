@@ -33,7 +33,7 @@ output "onboarding_key" {
 
 ## Run Periphery with Docker Compose
 
-The recommended setup uses tmpfs mounts under `/run/cicada`, which needs no special privileges since `/run` is already a RAM-backed tmpfs.
+The recommended setup uses tmpfs mounts under `/run/cicada`, which needs no special privileges since `/run` is already a RAM-backed tmpfs. The images serve tmpfs and environment mounts; [FUSE mounts](../mounts.md#fuse-mounts) run from the [binary on the host](#fuse-mounts).
 
 ```bash
 wget -P cicada https://raw.githubusercontent.com/moghtech/cicada/main/compose/periphery.compose.yaml
@@ -49,6 +49,10 @@ import RemoteCodeFile from "@site/src/components/RemoteCodeFile";
   language="yaml"
 />
 ```
+
+:::info
+If Cicada Core is behind a certificate from your own CA, mount the root certificate into the Periphery container at `/usr/local/share/ca-certificates/root_ca.crt`, and the entrypoint runs `update-ca-certificates` on start. For testing only, `CICADA_CORE_TLS_INSECURE_SKIP_VERIFY=true` skips verification.
+:::
 
 Set the environment in the compose file. Every variable here is also a field of the [config file](#run-the-binary-directly).
 
@@ -108,7 +112,7 @@ No key gets through, so nothing is registered and no recovery key is used up.
 
 ### Healthcheck
 
-The Periphery images ship a built-in healthcheck. The container reports healthy once **every** configured mount (tmpfs, FUSE, and [environment file](../mounts.md#environment-file-mounts)) has completed its first successful sync. Point dependent containers at it so they start only once their config files exist.
+The Periphery images ship a built-in healthcheck. The container reports healthy once **every** configured mount (tmpfs and [environment file](../mounts.md#environment-file-mounts)) has completed its first successful sync. Point dependent containers at it so they start only once their config files exist.
 
 ```yaml
 services:
@@ -133,33 +137,6 @@ auto_shutdown = "30s"  # CICADA_AUTO_SHUTDOWN
 - The shutdown matches SIGTERM, so mounts with `clear=true` (the default) truncate their contents. Leave the container without a `restart` policy, or use `restart: on-failure`, since the auto shutdown exits cleanly.
 - A mount Periphery [gave up on](../mounts.md#spec-parameters) withholds the marker, so the timer never starts and the container stays visibly unhealthy until the spec is fixed.
 - The shutdown is bounded: pending `rw` pushes get `max(15s, 2 × core_request_timeout_secs)` to reach Core, and are skipped outright when the connection is already down. If the budget runs out, the tmpfs is still cleared on the way out, so an interrupted flush never leaves secrets in a mount.
-
-### FUSE mode
-
-For [FUSE mounts](../mounts.md#fuse-mounts), the container needs the `/dev/fuse` device, `CAP_SYS_ADMIN`, a custom AppArmor profile, and an `rshared` bind of the mount root so mounts propagate to the host. Install the profile, then use the FUSE compose file below.
-
-```bash
-wget https://raw.githubusercontent.com/moghtech/cicada/main/compose/apparmor-docker-cicada
-sudo cp apparmor-docker-cicada /etc/apparmor.d/docker-cicada
-sudo apparmor_parser -r -W /etc/apparmor.d/docker-cicada
-```
-
-- The bound path must be the root Periphery mounts under.
-- `default_mount_root` (`CICADA_DEFAULT_MOUNT_ROOT`) defaults to `/run/cicada`, so the compose below sets it to the bound `/cicada`.
-- A FUSE mount outside the bind stays invisible to the host.
-
-```mdx-code-block
-<RemoteCodeFile
-  title="https://github.com/moghtech/cicada/blob/main/compose/fuse.periphery.compose.yaml"
-  url="https://raw.githubusercontent.com/moghtech/cicada/main/compose/fuse.periphery.compose.yaml"
-  language="yaml"
-/>
-```
-
-:::warning
-FUSE mode needs extra care when used with container mounts due to node stability. For example, restarting the periphery agent will break exising mounts.
-Usage generally works as expected when being used by non-container workloads.
-:::
 
 ## Run the binary directly
 
@@ -186,9 +163,20 @@ CICADA_CONFIG_PATH=/etc/cicada/periphery.config.toml cperiphery
 - An empty key file, or an empty inline key, stops Periphery at startup instead of standing in for the all-zero key, whose public key everyone knows. A device that ran on such a file used that key: delete the file, and give the device a [recovery key](#recovery-keys) to register the new one it generates.
 - On SIGTERM, Periphery pushes pending `rw` changes, clears tmpfs contents unless `clear=false`, and leaves the mounts in place.
 
-:::info
-If Core uses a certificate from your own CA, mount the root certificate into the container at `/usr/local/share/ca-certificates/root_ca.crt`, and the entrypoint runs `update-ca-certificates` on start. For testing only, `CICADA_CORE_TLS_INSECURE_SKIP_VERIFY=true` skips verification.
-:::
+### FUSE mounts
+
+[FUSE mounts](../mounts.md#fuse-mounts) are served by the binary on the host. The container images serve tmpfs and environment mounts only. Beyond the config above, a FUSE mount needs two things on the host.
+
+- The `fuse3` package. Periphery unmounts through its `fusermount3`, and mounts through it too when not running as root.
+- `user_allow_other` in `/etc/fuse.conf` when Periphery runs as a non-root user. The mount is made with `allow_other`, so the `uid=` user and any `allow=` uids can reach it, and Periphery decides itself who may read or write. Root needs no such line.
+
+```toml title="/etc/cicada/periphery.config.toml"
+filesystems = [
+  "app|kind=fuse|env=app/prod|uid=1000",
+]
+```
+
+Bind mounting a FUSE mount into a container is fragile: a Periphery restart recreates the filesystem underneath the container, see the note under [FUSE mounts](../mounts.md#fuse-mounts).
 
 ## Managing devices
 

@@ -12,7 +12,6 @@ const sidebars: SidebarsConfig = {
       },
       items: [
         "setup/connect-devices",
-        "setup/application-loader",
         "setup/advanced",
         "setup/backup",
       ],
@@ -21,9 +20,10 @@ const sidebars: SidebarsConfig = {
     "filesystems",
     "templates",
     "mounts",
-    "access-control",
+    "application-loader",
     "encryption",
     "checkpoints",
+    "access-control",
     "audit-logs",
     {
       type: "category",

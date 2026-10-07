@@ -21,8 +21,8 @@ Cicada is composed of two components, **Core** and **Periphery**.
 
 | Component | Role |
 |---|---|
-| **Core** | Web server hosting the API and browser UI, backed by Postgres. Stores all filesystems and secrets encrypted at rest. |
-| **Periphery** | Small, stateless agent on each device. Holds a realtime websocket to Core and mounts filesystems and secrets locally, with secrets interpolated at delivery time. |
+| **Core** | Web server hosting the API and browser UI, with Postgres for storage.
+| **Periphery** | Stateless agent deployed alongside applications. Syncs secrets and configs to local tmpfs. |
 
 ```mermaid
 flowchart LR
@@ -30,7 +30,7 @@ flowchart LR
   Ext["Vault, OpenBao, Barbican, git"] -->|Providers| Core
   Core <-->|HTTPS| Clients["Browser / API clients / Terraform"]
   Core <-->|Files and Secrets| Periphery
-  Periphery --> Mount["tmpfs or FUSE"]
+  Periphery --> Mount["tmpfs"]
   Mount --> Apps["Containers and services"]
 ```
 
@@ -76,14 +76,14 @@ volumes:
   grafana-data:
 ```
 
-Each secret lands in its own tmpfs file holding the value verbatim, the layout docker secrets and Kubernetes secret volumes use, so Grafana's entrypoint picks both up through its `__FILE` suffix and neither value touches disk or the compose file. Secret directories suit consumers that take credentials from environment variables or a path, with no config file worth templating. Rotating is one edit in Cicada, applied on the container's next restart since the entrypoint re-reads the files each start.
+Each secret lands in its own tmpfs file holding the value verbatim, the layout docker secrets and Kubernetes secret volumes use. Grafana's entrypoint picks both up through its `__FILE` suffix and neither value touches disk or the compose file. Secret directories suit consumers that take credentials from environment variables or a path, with no config file worth templating. Rotating is one edit in Cicada, applied on the container's next restart.
 
-- `depends_on` with `condition: service_healthy` holds Grafana until every mount finished its first sync: the Periphery image's healthcheck turns healthy at that moment.
+- `depends_on` with `condition: service_healthy` prevents Grafana from starting until every mount finished its first sync using the Periphery image's built-in healthcheck.
 - Delivered files are owned by the Periphery user and readable only by it by default. `uid=` hands them to the consuming user instead, so nothing else on the host can read them; `mode=0444` opens them to everyone, docker-secrets style, when the consumer's uid is not fixed. See [Secret directory mounts](./mounts.md#secret-directory-mounts).
 
 ## Deliver config files
 
-Suppose a `prometheus` filesystem holds the scrape config, with the target and the credential referenced by name rather than written in.
+A `prometheus` filesystem holds the scrape config, with the target and the credential referenced by name rather than written in.
 
 ```yaml
 # prometheus/prometheus.yml in Cicada
@@ -103,13 +103,15 @@ Two environments hold what differs between deployments. Not every value has to b
 | `prometheus/dev` | `app.dev.internal:8080` | `dev-scrape-password` |
 | `prometheus/prod` | `app.prod.internal:8080` | `prod-scrape-password` |
 
-Periphery mounts the filesystem, names the environment to interpolate from, and renders the file to tmpfs under `/run/cicada/prometheus`, so the resolved password never touches disk. From there it's a plain directory, so handing it to Prometheus is a bind mount.
+Periphery mounts the filesystem, names the environment to interpolate from, and renders the file to tmpfs under `/run/cicada/prometheus`, so the resolved password never touches disk. From there it's a plain directory, so handing it to Prometheus is a bind mount, and a change hook restarts the container whenever the rendered file changes.
 
 ```yaml
 services:
 
   prometheus:
     image: prom/prometheus:v3
+    # the name the hook below restarts
+    container_name: prometheus
     restart: unless-stopped
     # start only once every mount has finished its first sync
     depends_on:
@@ -127,20 +129,26 @@ services:
       - keys:/config/keys
       # /run is already a tmpfs, so no extra privileges are needed
       - /run/cicada:/run/cicada
+      # Lets the hook reach the Docker Engine API
+      - /var/run/docker.sock:/var/run/docker.sock:ro
     environment:
       CICADA_CORE_ADDRESS: https://cicada.example.com
       # Renders prometheus under /run/cicada/prometheus.
       # The prod host is identical, with 'dev' replaced by 'prod'.
       CICADA_FILESYSTEMS: "prometheus|env=prometheus/dev"
+      # Restarts the 'prometheus' container once the rendered file changed
+      CICADA_HOOKS: "prometheus|docker=prometheus"
 
 volumes:
   keys:
   metrics:
 ```
 
-That last line is the only difference between the deployments. Secret names are unique **within an environment**, so `SCRAPE_TARGET` and `SCRAPE_PASSWORD` mean different things in `dev` and `prod`, and one stored file renders both. Nothing deployment-specific is committed anywhere.
+The `env=` parameter is the only difference between the deployments. Secret names are only unique **within an environment**, so `SCRAPE_TARGET` and `SCRAPE_PASSWORD` resolve as expected in `dev` and `prod`.
 
-- Cicada stores the template, so the password exists in full only in memory on the device; editing the config or a secret re-renders within a second, applied on Prometheus's next reload.
+- Editing the config or a secret re-renders within a second, and the hook restarts Prometheus automatically.
+- The hook fires only when the bytes on disk actually changed, so a Periphery restart or upgrade leaves Prometheus running. 
+- Prometheus can also reload over API call instead. The hook can use `http=http://prometheus:9090/-/reload` with `--web.enable-lifecycle`, which needs no Docker socket. See [Reload and restart hooks](./mounts.md#reload-and-restart-hooks).
 - The tmpfs lifecycle is independent of Periphery. Mounts to containers survive agent restarts without breaking, and contents clear on shutdown by default.
 
 ## Short-lived jobs
@@ -188,13 +196,13 @@ volumes:
   keys:
 ```
 
-The token arrives as a file and never touches disk. The `certificates` mount is **writable**, so it runs both ways: Periphery watches it and pushes what lego leaves (the certificate, its private key, the ACME account data) back into Cicada within a second, encrypted at rest. Other devices mount those read-only, so a renewal on one host reaches every reverse proxy serving it. The same shape fits any job holding a credential only while it runs, such as an Ansible playbook handed an SSH key.
+The DNS provider token arrives as a file readable by `lego` and never touches the disk. The `certificates` mount is **writable**, so Periphery watches it and pushes what lego writes (the TLS certificate, private key, and the ACME account data) back into Cicada within a second, encrypted at rest. Other devices mount the certificates read-only, so a renewal on one host reaches every reverse proxy serving it. The same shape fits any job holding a credential only while it runs, such as an Ansible playbook handed an SSH key.
 
-`CICADA_AUTO_SHUTDOWN` bounds how long any of it stays on the host.
+After the `CICADA_AUTO_SHUTDOWN` interval elapses, all contents are cleared from the local tmpfs, bounding how long any credentials stay available on the host.
 
-- The countdown starts when every mount finishes its first sync, the same moment the healthcheck turns healthy and releases lego, so a slow sync never eats into the job's window.
-- Periphery then exits as it would on `SIGTERM`, flushing pending writes before truncating the tmpfs.
-- Give it a duration that outlasts the job, and leave `restart` unset or `on-failure`: a clean exit loops under `unless-stopped`.
+:::info
+Make sure to give `CICADA_AUTO_SHUTDOWN` a duration that outlasts the job, and leave `restart` unset or `on-failure`.
+:::
 
 ## Direct application loading
 
@@ -202,7 +210,7 @@ Cicada delivers plain files, so anything reading a dotenv file, config file, or 
 
 ### Loading Komodo configuration from Cicada
 
-[Komodo](https://komo.do/) loads its configuration with the `mogh_config` library, whose `cicada` feature accepts `cicada://` config paths. Keep Komodo's `core.config.toml` in a Cicada filesystem and load it directly into memory.
+[Komodo](https://komo.do/) loads its configuration with the `mogh_config` library with the `cicada` feature enabled, so it can load configuration from `cicada://` config paths. Keep Komodo's `core.config.toml` in a Cicada filesystem and load it directly into application memory.
 
 ```toml
 # komodo/core.config.toml in Cicada
@@ -220,7 +228,7 @@ database.password = "[[KOMODO_DB_PASSWORD]]"
 # ...
 ```
 
-Then point Komodo at it and tell it how to reach Cicada Core.
+Then tell Komodo how to reach Cicada.
 
 ```yaml
 services:
@@ -231,9 +239,10 @@ services:
     environment:
       KOMODO_CONFIG_PATHS: cicada://komodo/core.config.toml?env=komodo
       CICADA_CORE_ADDRESS: https://cicada.example.com
-      # Optional: rotate the device key monthly, and restart when the
-      # loaded config changes in Cicada (needs compose service `restart` set)
+      # Optional: rotate the device key monthly
       CICADA_KEY_ROTATION_INTERVAL: 30d
+      # Optional: restart when the config changes in Cicada.
+      # Relies on 'restart' enabled to bring Komodo up again.
       CICADA_EXIT_ON_CHANGE: "true"
       # The variables below are only needed once to onboard
       CICADA_ONBOARDING_KEY: O_XXXXXXXXXXXXXXXXXXXXXXXXXXXX_O
@@ -243,22 +252,18 @@ services:
       - keys:/config/keys
 ```
 
-Komodo Core fetches the file at startup and Cicada resolves the placeholders from the `komodo` environment. The first path component names the filesystem, the rest is the file inside it, and `?env=` picks the environments to interpolate with (`?env=app/prod`; a child environment inherits its parents, and `+` layers several). Content loaded from Cicada is taken as is: the config library's `${VAR}` and `$(command)` interpolation does not run over it.
+Komodo Core fetches the file at startup and Cicada resolves the placeholders from the `komodo` environment. The first path component names the filesystem, the rest is the file inside it, and `?env=` picks the environments to interpolate. [Full path spec here.](./application-loader#paths)
 
-The process authenticates as a Cicada **device**, and from there it is a device like any other.
+Komodo (or whatever application) connects to Cicada as a **device**, just like Periphery.
 
 - Authenticates with an Ed25519 key pair generated on first use, and support the onboarding key flow.
-- Granted access by [policy](./access-control.md), listed in the UI with the files it loaded, cut off by disabling it, recorded in the [audit log](./audit-logs.md).
+- Granted access by [policy](./access-control.md), listed in the UI with its mounts, can be cut off by disabling it, and all activity is recorded in the [audit log](./audit-logs.md) next to other devices.
 - Rotates its key on the interval or from the device page, and recovers with a [recovery key](./setup/connect-devices.mdx#recovery-keys).
-- With the background thread enabled (`CICADA_BACKGROUND`, `CICADA_EXIT_ON_CHANGE` or `CICADA_KEY_ROTATION_INTERVAL` enable it), Komodo gets notified when the configuration changes.
+- With the background thread enabled (by using `CICADA_EXIT_ON_CHANGE`), Komodo gets notified when the configuration changes.
 
-See [Application Loader](./setup/application-loader.md) for the full reference.
+Anything built on the same `mogh_config` library integrates the same way, taking a `cicada://` path wherever it accepts config file paths. Rust applications can also use the [loader crate](./setup/application-loader.md) directly, loading files or whole secret environments.
 
-:::info
-A `cicada://` source that fails to load is an error, not skipped like a local file that fails to open: a Core briefly unreachable at an exit-on-change restart must not start Komodo on its defaults. The container exits and its `restart` policy retries.
-:::
-
-Anything built on the same config library integrates the same way, taking a `cicada://` path wherever it accepts config file paths. Rust applications can also use the [loader crate](./setup/application-loader.md) directly, loading files or whole secret environments.
+See [Application Loader](./application-loader.md) for the full reference.
 
 ## Centralized access control
 
@@ -270,7 +275,7 @@ Access is granted through **policies**, which give groups access to environments
 
 This keeps duties separated: a production device resolves `prod` secrets without being able to modify them or see any other environment, and a developer manages `dev` secrets with no access to `prod`. Disabling a device cuts off all of its file access. See [Access Control](./access-control.md).
 
-User sign-on supports **username/password** and **OAuth (GitHub, Google, and generic OIDC)**, with optional passkey and TOTP two-factor. See [Core Setup](./setup/index.mdx).
+User sign-on supports **username/password** and **OAuth (GitHub, Google, and OIDC w/ group mapping)**, with optional passkey and TOTP two-factor. See [Core Setup](./setup/index.mdx).
 
 ## Encryption and history
 
