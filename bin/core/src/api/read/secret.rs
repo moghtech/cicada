@@ -25,7 +25,8 @@ use crate::{
   env_file::EnvFileEntry,
   permission::{
     client_secret_access, ensure_client_secret_permission,
-    granted_environments, readable_environment,
+    granted_environments, hide_archived_in_environment,
+    readable_environment,
   },
 };
 
@@ -152,6 +153,15 @@ impl Resolve<ReadArgs> for GetSecretInfo {
       false,
     )
     .await?;
+    // An archived secret (or one in an archived environment) is
+    // the archive's: admins only.
+    hide_archived_in_environment(
+      client,
+      secret.archived.is_some(),
+      &secret.environment,
+      "No secret found with given ID",
+    )
+    .await?;
     Ok(secret)
   }
 }
@@ -166,6 +176,15 @@ impl Resolve<ReadArgs> for GetSecret {
       client,
       &secret.environment,
       false,
+    )
+    .await?;
+    // An archived secret (or one in an archived environment) is
+    // the archive's: admins only.
+    hide_archived_in_environment(
+      client,
+      secret.archived.is_some(),
+      &secret.environment,
+      "No secret found with given ID",
     )
     .await?;
     decrypt_secret(secret).await
@@ -281,6 +300,15 @@ async fn merged_environment_entries(
     )
     .await?
   };
+  // Every environment's local secrets in one query.
+  let secrets_by_environment =
+    query::secret::list_environments_secrets(
+      &environments
+        .iter()
+        .map(|(environment, _)| environment.id.clone())
+        .collect::<Vec<_>>(),
+    )
+    .await?;
   let mut sources = Vec::with_capacity(environments.len());
   for (environment, inherited) in &environments {
     // An inherited entry's comment says where it comes from,
@@ -334,9 +362,12 @@ async fn merged_environment_entries(
         chain_entries.push(entries);
       }
     }
-    let secrets =
-      query::secret::list_environment_secrets(&environment.id)
-        .await?;
+    // Cloned, not taken: an environment listed twice (a repeated
+    // `local_only` reference) serves its secrets at each place.
+    let secrets = secrets_by_environment
+      .get(&environment.id.0)
+      .cloned()
+      .unwrap_or_default();
     let mut locals = Vec::with_capacity(secrets.len());
     for secret in secrets {
       let secret = decrypt_secret(secret).await?;

@@ -41,9 +41,10 @@ impl Resolve<ReadArgs> for Search {
     for device in &mut response.devices {
       registry::overlay_connection(device);
     }
-    // The per-client environment flags are filled by the api
-    // layer, like ListEnvironments: every returned environment
-    // passed the read narrowing.
+    // The per-client flags are filled by the api layer, like
+    // ListFilesystems / ListEnvironments: every returned
+    // filesystem / environment passed the read narrowing.
+    filesystem_access.mark(&mut response.filesystems);
     for environment in &mut response.environments {
       environment.read = true;
       environment.write = access.can_write(&environment.id);

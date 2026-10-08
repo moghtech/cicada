@@ -4,8 +4,7 @@ use mogh_auth_server::request_ip::RequestIp;
 use mogh_error::{Json, Response};
 use mogh_resolver::Resolve;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
-use strum::{Display, EnumDiscriminants};
+use strum::{Display, EnumDiscriminants, EnumIter};
 use tracing::Instrument as _;
 use typeshare::typeshare;
 use ulid::Ulid;
@@ -15,7 +14,7 @@ use cicada_client::entities::log::{LogOperation, LogTargetKind};
 use crate::config::{core_config, core_keys};
 use crate::{
   api::Variant,
-  api::audit::{self, AuditTarget, NodeLocator},
+  audit::{self, AuditTarget, NodeLocator},
   auth::{
     middleware::{Client, DeviceSession},
     token::TokenSession,
@@ -80,7 +79,12 @@ pub(crate) fn admin_sort<T: Default + PartialEq + Copy>(
 #[derive(
   Debug, Clone, Serialize, Deserialize, Resolve, EnumDiscriminants,
 )]
-#[strum_discriminants(name(ReadRequestMethod), derive(Display))]
+// EnumIter: the tests walk every method (the OpenAPI paths, the db
+// tests' admin read gate suite).
+#[strum_discriminants(
+  name(ReadRequestMethod),
+  derive(Display, EnumIter)
+)]
 #[args(ReadArgs)]
 #[response(Response)]
 #[error(mogh_error::Error)]
@@ -321,9 +325,10 @@ impl ReadRequest {
       }
       GetCheckpoint(r) => AuditTarget::id(Checkpoint, &r.id),
       // Any enabled user may call the kms api against a flagged
-      // key, so every call is recorded against it (also refused
-      // ones: the record is written before the resolver runs), by
-      // id when the reference is one, by name otherwise.
+      // key, so every call is recorded against it (refused ones
+      // too: dispatch records the outcome after the resolver, its
+      // error included), by id when the reference is one, by name
+      // otherwise.
       WrapKey(r) => encryption_key_target(&r.key),
       UnwrapKey(r) => encryption_key_target(&r.key),
     };
@@ -393,10 +398,8 @@ async fn variant_handler(
   Path(Variant { variant }): Path<Variant>,
   Json(params): Json<serde_json::Value>,
 ) -> mogh_error::Result<axum::response::Response> {
-  let req: ReadRequest = serde_json::from_value(json!({
-    "type": variant,
-    "params": params,
-  }))?;
+  let req: ReadRequest =
+    crate::api::request_from_variant(&variant, params)?;
   handler(client, ip, token, device_key, headers, Json(req)).await
 }
 
@@ -470,7 +473,8 @@ pub(crate) async fn dispatch(
       token,
       device_key,
     })
-    .await;
+    .await
+    .map_err(crate::db::sql::conflict_on_unique_violation);
 
   if let Err(e) = &res {
     debug!(
@@ -529,13 +533,15 @@ impl Resolve<ReadArgs> for GetUsername {
     self,
     ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
-    // Backs the UI's account switcher (a user naming the logins
-    // stored in its browser): devices have no use for usernames.
+    // Backs the UI's account switcher (a user naming, and picturing,
+    // the logins stored in its browser): devices have no use for
+    // usernames.
     client.users_only()?;
-    let username = get_user(&self.user_id).await?.username;
+    let user = get_user(&self.user_id).await?;
     Ok(GetUsernameResponse {
-      username,
-      avatar: None,
+      username: user.username,
+      // Stored as an empty string when the user has none.
+      avatar: (!user.avatar.is_empty()).then_some(user.avatar),
     })
   }
 }

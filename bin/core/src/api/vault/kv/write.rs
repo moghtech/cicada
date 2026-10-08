@@ -20,7 +20,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::{
-  api::audit::{self, AuditTarget},
+  audit::{self, AuditTarget},
   auth::middleware::Client,
   clients::vault::DEFAULT_FIELD,
   db::query,
@@ -251,5 +251,6 @@ pub(super) async fn write_secret(
     version,
     created_at.as_ref().map(ts).unwrap_or_default(),
     String::new(),
+    false,
   )))
 }

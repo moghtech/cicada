@@ -1,6 +1,9 @@
 use cicada_client::{
   api::read::{GetActivity, ListLogs},
-  entities::typeid::decode_any,
+  entities::{
+    environment::EnvironmentId,
+    typeid::{ResourceId as _, decode_any},
+  },
 };
 use mogh_auth_server::request_ip::cidr::parse_cidr;
 use mogh_error::{AddStatusCodeError as _, StatusCode};
@@ -31,6 +34,22 @@ fn filter_ids(ids: &[String]) -> Vec<Uuid> {
   }
 }
 
+/// The environment ids among the wire ids of the `targets` /
+/// `involving` filters, by their TypeID prefix
+/// ([LogFilters::environment_ids]).
+fn environment_ids<'a>(
+  ids: impl Iterator<Item = &'a String>,
+) -> Vec<Uuid> {
+  ids
+    .filter(|id| {
+      id.rsplit_once('_').is_some_and(|(prefix, _)| {
+        prefix.eq_ignore_ascii_case(EnvironmentId::PREFIX)
+      })
+    })
+    .filter_map(|id| decode_any(id).map(Uuid::from_u128))
+    .collect()
+}
+
 /// The networks for the ips filter: CIDR ranges or bare ips
 /// (single host networks), IPv4-mapped entries canonicalized to
 /// IPv4 like the recorded ips, host bits cleared. Blank entries (a
@@ -56,6 +75,11 @@ fn filter_ips(
     })
     .collect()
 }
+
+/// The most rows one [ListLogs] answers: the audit log grows
+/// without bound, so `limit: 0` (everything) and larger limits are
+/// capped to it, and the rest is paged through.
+const LIST_LOGS_MAX_LIMIT: u32 = 1000;
 
 impl Resolve<ReadArgs> for ListLogs {
   async fn resolve(
@@ -83,9 +107,12 @@ impl Resolve<ReadArgs> for ListLogs {
           .filter(|method| !method.is_empty())
           .collect(),
         failed: self.failed,
+        environment_ids: Some(environment_ids(
+          self.targets.iter().chain(&self.involving),
+        )),
       },
       &self.terms,
-      Page::api(self.limit, self.page),
+      Page::api(self.limit, self.page).capped(LIST_LOGS_MAX_LIMIT),
       Sort::api(self.sort_by, self.sort_desc),
     )
     .await
@@ -120,7 +147,7 @@ impl Resolve<ReadArgs> for GetActivity {
 #[cfg(test)]
 mod tests {
   use cicada_client::entities::{
-    filesystem::FilesystemId, typeid::ResourceId as _, user::UserId,
+    filesystem::FilesystemId, user::UserId,
   };
 
   use super::*;

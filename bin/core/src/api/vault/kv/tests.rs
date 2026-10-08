@@ -765,8 +765,79 @@ pub(crate) async fn vault_kv_suite() {
   )
   .await;
   assert_eq!(body["data"]["version"], 1);
+  // The scoped writer soft deletes, but the permanent second delete
+  // takes an admin.
+  ok(delete_metadata(&parent_only, "kv-env/app/scoped").await);
+  assert_eq!(
+    err_status(
+      delete_metadata(&parent_only, "kv-env/app/scoped").await
+    ),
+    StatusCode::FORBIDDEN
+  );
   ok(delete_metadata(&admin, "kv-env/app/scoped").await);
-  ok(delete_metadata(&admin, "kv-env/app/scoped").await);
+  assert!(
+    query::secret::find_secret_any(&env.id, "app/scoped")
+      .await
+      .unwrap()
+      .is_none(),
+  );
+  // Destroying a version removes its data for good, which takes an
+  // admin: the scoped writer gets Vault's 403 and the data stays,
+  // while its soft delete and undelete work as before.
+  for value in ["d1", "d2"] {
+    body_json(
+      put(&parent_only, "kv-env/app/destroyed", write_body(value))
+        .await,
+    )
+    .await;
+  }
+  let destroy_first = |client: &Client| {
+    destroy(
+      Method::POST,
+      Extension(client.clone()),
+      RequestIp(TEST_IP),
+      Path(String::from("kv-env/app/destroyed")),
+      Bytes::from(r#"{"versions": ["1"]}"#),
+    )
+  };
+  match destroy_first(&parent_only).await {
+    Ok(res) => {
+      panic!("a secret writer destroyed a version: {}", res.status())
+    }
+    Err(e) => {
+      assert_eq!(e.status, StatusCode::FORBIDDEN);
+      assert!(
+        e.errors[0].starts_with("permission denied"),
+        "{:?}",
+        e.errors
+      );
+    }
+  }
+  let body = body_json(
+    get(&parent_only, "kv-env/app/destroyed", Some(1)).await,
+  )
+  .await;
+  assert_eq!(body["data"]["data"]["value"], "d1");
+  ok(
+    delete_versions(
+      Extension(parent_only.clone()),
+      RequestIp(TEST_IP),
+      Path(String::from("kv-env/app/destroyed")),
+      Bytes::from(r#"{"versions": [2]}"#),
+    )
+    .await,
+  );
+  ok(undelete_path(&parent_only, "kv-env/app/destroyed").await);
+  let res = ok(destroy_first(&admin).await);
+  assert_eq!(res.status(), StatusCode::NO_CONTENT);
+  let body = body_json(
+    get_metadata(&parent_only, "kv-env/app/destroyed").await,
+  )
+  .await;
+  assert_eq!(body["data"]["versions"]["1"]["destroyed"], true);
+  assert_eq!(body["data"]["versions"]["2"]["destroyed"], false);
+  ok(delete_metadata(&admin, "kv-env/app/destroyed").await);
+  ok(delete_metadata(&admin, "kv-env/app/destroyed").await);
 
   // A grandchild. Granted it alone, the LISTs lead down to it
   // (`child/`, then `leaf/`); granted the root and the grandchild
@@ -1074,8 +1145,8 @@ pub(crate) async fn vault_kv_suite() {
 
   // delete/ (soft delete) only accepts the current version — an
   // old version is refused — and archives the whole secret;
-  // destroy/ removes old versions permanently and refuses the
-  // current one.
+  // destroy/ removes old versions' data permanently, keeping them
+  // listed as destroyed like Vault, and refuses the current one.
   for value in ["v1", "v2", "v3"] {
     body_json(
       put(&admin, "kv-env/app/token", write_body(value)).await,
@@ -1121,15 +1192,49 @@ pub(crate) async fn vault_kv_suite() {
     .await,
   );
   assert_eq!(res.status(), StatusCode::NO_CONTENT);
-  for version in [1, 2] {
+  // A destroyed version reads back the way Vault answers one: a
+  // 404 with its metadata, `destroyed`, and no data...
+  let destroyed_version = async |version: i64| {
+    let res =
+      ok(get(&admin, "kv-env/app/token", Some(version)).await);
     assert_eq!(
-      err_status(
-        get(&admin, "kv-env/app/token", Some(version)).await
-      ),
+      res.status(),
       StatusCode::NOT_FOUND,
-      "destroyed version {version}",
+      "destroyed version {version}"
+    );
+    let body = response_json(res).await;
+    assert_eq!(body["data"]["data"], Value::Null);
+    assert_eq!(body["data"]["metadata"]["version"], version);
+    assert_eq!(body["data"]["metadata"]["destroyed"], true);
+    assert_eq!(body["data"]["metadata"]["deletion_time"], "");
+  };
+  for version in [1, 2] {
+    destroyed_version(version).await;
+  }
+  // ...the metadata keeps listing it...
+  let body =
+    body_json(get_metadata(&admin, "kv-env/app/token").await).await;
+  for (version, destroyed) in [("1", true), ("2", true), ("3", false)]
+  {
+    assert_eq!(
+      body["data"]["versions"][version]["destroyed"], destroyed,
+      "{version}"
     );
   }
+  assert_eq!(body["data"]["oldest_version"], 1);
+  assert_eq!(body["data"]["current_version"], 3);
+  // ...and destroying it again is a no-op, like on Vault.
+  let res = ok(
+    destroy(
+      Method::POST,
+      Extension(admin.clone()),
+      RequestIp(TEST_IP),
+      Path(String::from("kv-env/app/token")),
+      versions("[1]"),
+    )
+    .await,
+  );
+  assert_eq!(res.status(), StatusCode::NO_CONTENT);
   let body =
     body_json(get(&admin, "kv-env/app/token", Some(3)).await).await;
   assert_eq!(body["data"]["data"]["value"], "v3");
@@ -1156,6 +1261,14 @@ pub(crate) async fn vault_kv_suite() {
       .is_some(),
     "delete/ archives the secret",
   );
+  // Undelete restores the secret, never destroyed data.
+  ok(undelete_path(&admin, "kv-env/app/token").await);
+  let body =
+    body_json(get(&admin, "kv-env/app/token", None).await).await;
+  assert_eq!(body["data"]["data"]["value"], "v3");
+  for version in [1, 2] {
+    destroyed_version(version).await;
+  }
 
   // Concurrent `cas` writers of one secret are serialized inside
   // Core: two `cas=0` ("only create") writes cannot both pass

@@ -8,6 +8,7 @@ use crate::{
     query,
     sql::{Page, Sort},
   },
+  permission::hide_archived,
 };
 
 impl Resolve<ReadArgs> for ListKeyProviders {
@@ -56,6 +57,12 @@ impl Resolve<ReadArgs> for GetKeyProvider {
     client.users_only()?;
     let mut provider =
       query::key_provider::get_key_provider(&self.id.0).await?;
+    // Archived providers are the archive's: admins only.
+    hide_archived(
+      client,
+      provider.archived.is_some(),
+      "No key provider found with given ID",
+    )?;
     if !client.is_admin_user() {
       provider.redact_config();
     }

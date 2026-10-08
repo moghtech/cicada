@@ -304,7 +304,7 @@ pub(super) mod tests {
       .await
       .unwrap_err();
     assert_eq!(
-      crate::api::error_text(&e.error),
+      crate::audit::error_text(&e.error),
       "Token is expired | You have 3 attempts remaining"
     );
     let (status, errors) = vault(e);

@@ -8,7 +8,9 @@
 //! inherited name is not found by them (a `cas` write compares
 //! against the version the path reads, see [write::write_secret]).
 //! Versions are the secret's checkpoint chain; delete / undelete
-//! / destroy map onto archive / restore / checkpoint deletion.
+//! / destroy map onto archive / restore / destroying checkpoints
+//! (their data cleared, a tombstone kept, see
+//! [query::checkpoint::destroy_versions]).
 //! Content reads and every write are audited like their native
 //! api counterparts.
 //!
@@ -268,12 +270,13 @@ fn version_metadata(
   version: i32,
   created_time: String,
   deletion_time: String,
+  destroyed: bool,
 ) -> Value {
   json!({
     "created_time": created_time,
     "custom_metadata": null,
     "deletion_time": deletion_time,
-    "destroyed": false,
+    "destroyed": destroyed,
     "version": version,
   })
 }

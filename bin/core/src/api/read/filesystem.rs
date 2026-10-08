@@ -10,8 +10,8 @@ use crate::{
     sql::{Page, Sort},
   },
   permission::{
-    ensure_client_filesystem_permission, granted_filesystems,
-    list_filesystems_for_client,
+    client_filesystem_access, list_filesystems_for_client,
+    readable_filesystem,
   },
 };
 
@@ -36,14 +36,13 @@ impl Resolve<ReadArgs> for GetFilesystem {
     self,
     ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
-    let filesystem =
-      query::filesystem::get_filesystem(self.id).await?;
-    ensure_client_filesystem_permission(
-      client,
-      filesystem.id.clone(),
-      false,
-    )
-    .await?;
+    // Resolved through the client's grants: to a scoped client, a
+    // name or id it is not granted is the same 403 whether or not
+    // the filesystem exists (no existence oracle).
+    let access = client_filesystem_access(client).await?;
+    let mut filesystem =
+      readable_filesystem(&access, &self.id).await?;
+    access.mark([&mut filesystem]);
     Ok(filesystem)
   }
 }
@@ -56,12 +55,16 @@ impl Resolve<ReadArgs> for ListArchivedFilesystems {
     let page = Page::api(self.limit, self.page);
     // Non admin clients only see archived filesystems their
     // policies grant them.
-    let ids = granted_filesystems(client).await?;
-    query::filesystem::list_archived_filesystems(
-      ids,
-      &self.terms,
-      page,
-    )
-    .await
+    let access = client_filesystem_access(client).await?;
+    let mut filesystems =
+      query::filesystem::list_archived_filesystems(
+        access.granted(),
+        &self.terms,
+        page,
+      )
+      .await?;
+    access
+      .mark(filesystems.iter_mut().map(|item| &mut item.filesystem));
+    Ok(filesystems)
   }
 }

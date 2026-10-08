@@ -46,7 +46,7 @@ impl Resolve<ReadArgs> for ListArchive {
       .transpose()?;
     // Unpaginated: the archive page renders and filters the whole
     // listing client side.
-    let (filesystems, nodes, mut environments, secrets) = tokio::try_join!(
+    let (mut filesystems, nodes, mut environments, secrets) = tokio::try_join!(
       query::filesystem::list_archived_filesystems(
         filesystems.clone(),
         &[],
@@ -64,6 +64,8 @@ impl Resolve<ReadArgs> for ListArchive {
         Page::ALL
       ),
     )?;
+    filesystem_access
+      .mark(filesystems.iter_mut().map(|item| &mut item.filesystem));
     mark_archived_access(&mut environments, &secret_access);
     let mut items = Vec::new();
     items

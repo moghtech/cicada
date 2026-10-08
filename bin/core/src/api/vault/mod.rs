@@ -17,7 +17,8 @@
 //! of the environment as one name -> value map. See [kv].
 //! Versions are the secret's checkpoint chain (see
 //! `checkpoints.version` in the schema), delete / undelete map
-//! onto archive / restore, and destroy deletes checkpoints.
+//! onto archive / restore, and destroy clears checkpoints' data,
+//! keeping their tombstones (`checkpoints.destroyed_at`).
 //!
 //! Auth, in order of preference: AppRole login (`role_id` = api
 //! key, `secret_id` = its secret) returns a short lived `T_..`
@@ -213,7 +214,7 @@ impl From<mogh_error::Error> for VaultError {
     let e = crate::db::sql::conflict_on_unique_violation(e);
     VaultError {
       status: e.status,
-      errors: vec![crate::api::error_text(&e.error)],
+      errors: vec![crate::audit::error_text(&e.error)],
     }
   }
 }
@@ -306,8 +307,7 @@ async fn client_for_request(
 
   // A short lived token from AppRole login (or the write api's
   // CreateApiToken): resolved from the token store, no bcrypt, so
-  // it is not rate limited (one indexed lookup, like the native
-  // token paths).
+  // it is not rate limited here (one indexed lookup).
   if token.starts_with(TOKEN_PREFIX) && !token.contains(':') {
     let (client, session) =
       resolve_api_token(token, ip, true).await?;

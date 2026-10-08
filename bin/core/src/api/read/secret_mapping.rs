@@ -9,6 +9,7 @@ use crate::{
   },
   permission::{
     ensure_client_secret_permission, granted_environments,
+    hide_archived_in_environment,
   },
 };
 
@@ -20,7 +21,9 @@ impl Resolve<ReadArgs> for ListSecretMappings {
     client.users_only()?;
     // Mappings hang off environments: non-admins see exactly the
     // mappings of environments their policies grant, scoped in
-    // SQL before paging and terms.
+    // SQL before paging and terms. Those of an archived
+    // environment are the archive's (they go with its purge), so
+    // admins only, as GetSecretMapping has it.
     let granted = granted_environments(client)
       .await?
       .as_deref()
@@ -33,6 +36,7 @@ impl Resolve<ReadArgs> for ListSecretMappings {
       self.provider.as_ref(),
       self.environment.as_ref(),
       granted,
+      !client.is_admin_user(),
     )
     .await
   }
@@ -50,6 +54,15 @@ impl Resolve<ReadArgs> for GetSecretMapping {
       client,
       &mapping.environment,
       false,
+    )
+    .await?;
+    // A mapping of an archived environment is the archive's (it
+    // goes with the environment's purge): admins only.
+    hide_archived_in_environment(
+      client,
+      false,
+      &mapping.environment,
+      "No secret mapping found with given ID",
     )
     .await?;
     Ok(mapping)

@@ -8,7 +8,6 @@ use cicada_client::entities::{
   Iso8601Timestamp,
   environment::EnvironmentRecord,
   log::{LogOperation, LogTargetKind},
-  secret::SecretRecord,
 };
 use mogh_error::{
   AddStatusCode as _, AddStatusCodeError as _,
@@ -17,10 +16,13 @@ use mogh_error::{
 use serde_json::{Value, json};
 
 use crate::{
-  api::audit::{self, AuditTarget},
+  audit::{self, AuditTarget},
   auth::middleware::Client,
   clients::vault::DEFAULT_FIELD,
-  db::query,
+  db::{
+    query::{self, checkpoint::CheckpointVersion},
+    records::SecretRecord,
+  },
   encryption::{
     decrypt_checkpoint, decrypt_secret, strict_secret_value,
   },
@@ -48,6 +50,10 @@ enum SecretRead {
     created_time: String,
     deletion_time: String,
   },
+  /// A destroyed version (its checkpoint's tombstone): no value,
+  /// only the version's metadata with `destroyed: true`, the way
+  /// Vault answers a destroyed version.
+  Destroyed { version: i32, created_time: String },
 }
 
 /// Path mode read: the secret's value under the `value` field (the
@@ -78,11 +84,15 @@ pub(super) async fn read_secret(
       }
       Err(e) => (None, Err(e)),
     };
-  // A deleted version reveals no content: recorded as the failed
-  // read it is to the client.
+  // A deleted or destroyed version reveals no content: recorded as
+  // the failed read it is to the client.
   let deleted = match &res {
     Ok(SecretRead::Deleted { version, .. }) => Some(
       anyhow!("Version {version} of the secret is deleted")
+        .status_code(StatusCode::NOT_FOUND),
+    ),
+    Ok(SecretRead::Destroyed { version, .. }) => Some(
+      anyhow!("Version {version} of the secret is destroyed")
         .status_code(StatusCode::NOT_FOUND),
     ),
     _ => None,
@@ -116,25 +126,40 @@ pub(super) async fn read_secret(
         version,
         created_time,
         String::new(),
+        false,
       ),
     }))),
     SecretRead::Deleted {
       version,
       created_time,
       deletion_time,
-    } => {
-      let mut response = respond(json!({
-        "data": null,
-        "metadata": version_metadata(
-          version,
-          created_time,
-          deletion_time,
-        ),
-      }));
-      *response.status_mut() = StatusCode::NOT_FOUND;
-      Ok(response)
-    }
+    } => Ok(version_not_found(version_metadata(
+      version,
+      created_time,
+      deletion_time,
+      false,
+    ))),
+    SecretRead::Destroyed {
+      version,
+      created_time,
+    } => Ok(version_not_found(version_metadata(
+      version,
+      created_time,
+      String::new(),
+      true,
+    ))),
   }
+}
+
+/// Vault's answer for a version without a value (deleted or
+/// destroyed): a 404 carrying the version's metadata, `data` null.
+fn version_not_found(metadata: Value) -> Response {
+  let mut response = respond(json!({
+    "data": null,
+    "metadata": metadata,
+  }));
+  *response.status_mut() = StatusCode::NOT_FOUND;
+  response
 }
 
 /// The secret a Path mode read serves, after the read permission
@@ -184,7 +209,8 @@ async fn read_current(
 
 /// The value at `version` of the secret, from its checkpoint
 /// chain. The current version of an archived secret is the soft
-/// deleted one: its metadata only.
+/// deleted one, and a destroyed version keeps a tombstone: their
+/// metadata only.
 async fn read_version(
   secret: SecretRecord,
   version: i64,
@@ -194,13 +220,22 @@ async fn read_version(
     .filter(|version| *version > 0)
     .context("Invalid version")
     .status_code(StatusCode::NOT_FOUND)?;
-  let checkpoint = query::checkpoint::checkpoint_at_version(
+  let checkpoint = match query::checkpoint::checkpoint_at_version(
     &target(&secret.id),
     version,
   )
   .await?
   .context("No such version")
-  .status_code(StatusCode::NOT_FOUND)?;
+  .status_code(StatusCode::NOT_FOUND)?
+  {
+    CheckpointVersion::Live(checkpoint) => *checkpoint,
+    CheckpointVersion::Destroyed { created_at } => {
+      return Ok(SecretRead::Destroyed {
+        version,
+        created_time: ts(&created_at),
+      });
+    }
+  };
   if let Some(archived) = &secret.archived {
     let (current, _) =
       query::checkpoint::current_version(&target(&secret.id)).await?;
@@ -253,7 +288,12 @@ pub(super) async fn read_environment(
   let (map, updated_at) = res.map_err(kv_err)?;
   Ok(respond(json!({
     "data": map,
-    "metadata": version_metadata(1, ts(&updated_at), String::new()),
+    "metadata": version_metadata(
+      1,
+      ts(&updated_at),
+      String::new(),
+      false,
+    ),
   })))
 }
 
@@ -312,15 +352,17 @@ pub(super) async fn read_metadata(
   )
   .await?
   .ok_or_else(VaultError::not_found)?;
+  // Destroyed versions stay listed, `destroyed: true`, like on
+  // Vault.
   let versions =
     query::checkpoint::list_versions(&target(&secret.id)).await?;
   let current =
-    versions.last().map(|(version, _)| *version).unwrap_or(0);
+    versions.last().map(|(version, ..)| *version).unwrap_or(0);
   let oldest =
-    versions.first().map(|(version, _)| *version).unwrap_or(0);
+    versions.first().map(|(version, ..)| *version).unwrap_or(0);
   let versions = versions
     .into_iter()
-    .map(|(version, created_at)| {
+    .map(|(version, created_at, destroyed)| {
       let deletion_time = secret
         .archived
         .filter(|_| version == current)
@@ -332,7 +374,7 @@ pub(super) async fn read_metadata(
         json!({
           "created_time": ts(&created_at),
           "deletion_time": deletion_time,
-          "destroyed": false,
+          "destroyed": destroyed,
         }),
       )
     })

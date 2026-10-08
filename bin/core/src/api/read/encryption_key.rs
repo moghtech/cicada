@@ -19,6 +19,7 @@ use crate::{
     encryption_key_entity, encryption_keys, is_not_initialized,
     set_self_loading,
   },
+  permission::hide_archived,
 };
 
 impl Resolve<ReadArgs> for ListArchivedEncryptionKeys {
@@ -83,6 +84,12 @@ impl Resolve<ReadArgs> for GetEncryptionKey {
     client.users_only()?;
     let key =
       query::encryption_key::get_encryption_key(&self.id.0).await?;
+    // Archived keys are the archive's: admins only.
+    hide_archived(
+      client,
+      key.archived.is_some(),
+      "No encryption key found with given ID",
+    )?;
     if !client.is_admin_user() {
       let mut key = convert_encryption_key(key);
       key.redact_config();
@@ -157,6 +164,14 @@ impl Resolve<ReadArgs> for GetEncryptionKeyUsage {
         })
         .collect()
     };
+    // Admin only: every filesystem is writable to the caller.
+    let filesystems = filesystems
+      .into_iter()
+      .map(|mut filesystem| {
+        filesystem.write = true;
+        filesystem
+      })
+      .collect();
     Ok(GetEncryptionKeyUsageResponse {
       filesystems,
       environments,

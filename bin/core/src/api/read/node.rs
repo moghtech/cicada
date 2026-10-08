@@ -6,7 +6,7 @@ use cicada_client::{
     FindNodeWithPath, GetFilesystemFiles, GetNode, ListArchivedNodes,
     ListNodes,
   },
-  entities::node::NodeKind,
+  entities::{filesystem::FilesystemId, node::NodeKind},
 };
 use mogh_error::{
   AddStatusCodeError as _, StatusCode, anyhow::Context as _,
@@ -16,6 +16,7 @@ use mogh_resolver::Resolve;
 
 use crate::{
   api::read::ReadArgs,
+  auth::middleware::Client,
   db::{
     query,
     sql::{Page, Sort},
@@ -24,9 +25,30 @@ use crate::{
   filesystem_providers::{reconcile, validate_subpath},
   permission::{
     client_interpolation, ensure_client_filesystem_permission,
-    granted_filesystems,
+    granted_filesystems, hide_archived,
   },
 };
+
+/// The preamble of the reads serving a node's contents (shared, so
+/// no read can forget a step): the client must be granted the
+/// filesystem (403, checked before any lookup by inode, name or
+/// path, so a scoped client cannot probe a filesystem it is not
+/// granted), and the requested interpolation resolves (see
+/// [client_interpolation]).
+async fn readable_interpolation(
+  client: &Client,
+  filesystem: &FilesystemId,
+  interpolated: bool,
+  environments: Vec<String>,
+) -> mogh_error::Result<Interpolation> {
+  ensure_client_filesystem_permission(
+    client,
+    filesystem.clone(),
+    false,
+  )
+  .await?;
+  client_interpolation(client, interpolated, environments).await
+}
 
 impl Resolve<ReadArgs> for ListNodes {
   async fn resolve(
@@ -39,6 +61,10 @@ impl Resolve<ReadArgs> for ListNodes {
       false,
     )
     .await?;
+    // An empty listing must not stand for an archived (or missing)
+    // filesystem: its nodes are served by nothing (404, like the
+    // lookups by inode, name or path).
+    query::filesystem::ensure_active(&self.filesystem).await?;
     query::node::list_child_nodes(
       self.filesystem,
       self.parent,
@@ -55,20 +81,22 @@ impl Resolve<ReadArgs> for GetNode {
     self,
     ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
-    let node = query::node::get_node(&self.id.0).await?;
+    // Not served from an archived filesystem.
+    let node = query::node::get_served_node(&self.id.0).await?;
     // Don't know filesystem id for perm check until node query.
-    ensure_client_filesystem_permission(
+    let interpolation = readable_interpolation(
       client,
-      node.filesystem.clone(),
-      false,
-    )
-    .await?;
-    let interpolation = client_interpolation(
-      client,
+      &node.filesystem,
       self.interpolated,
       self.environments,
     )
     .await?;
+    // An archived node is the archive's: admins only.
+    hide_archived(
+      client,
+      node.archived.is_some(),
+      "No node found with given ID",
+    )?;
     decrypt_node(node, &interpolation).await
   }
 }
@@ -78,14 +106,9 @@ impl Resolve<ReadArgs> for FindNode {
     mut self,
     ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
-    ensure_client_filesystem_permission(
+    let interpolation = readable_interpolation(
       client,
-      self.filesystem.clone(),
-      false,
-    )
-    .await?;
-    let interpolation = client_interpolation(
-      client,
+      &self.filesystem,
       self.interpolated,
       std::mem::take(&mut self.environments),
     )
@@ -100,14 +123,9 @@ impl Resolve<ReadArgs> for FindNodeMetadata {
     mut self,
     ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
-    ensure_client_filesystem_permission(
+    let interpolation = readable_interpolation(
       client,
-      self.filesystem.clone(),
-      false,
-    )
-    .await?;
-    let interpolation = client_interpolation(
-      client,
+      &self.filesystem,
       self.interpolated,
       std::mem::take(&mut self.environments),
     )
@@ -134,14 +152,9 @@ impl Resolve<ReadArgs> for FindNodeWithPath {
     mut self,
     ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
-    ensure_client_filesystem_permission(
+    let interpolation = readable_interpolation(
       client,
-      self.filesystem.clone(),
-      false,
-    )
-    .await?;
-    let interpolation = client_interpolation(
-      client,
+      &self.filesystem,
       self.interpolated,
       std::mem::take(&mut self.environments),
     )

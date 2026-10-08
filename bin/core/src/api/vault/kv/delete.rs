@@ -16,7 +16,6 @@ use cicada_client::{
   entities::{
     environment::{EnvironmentId, EnvironmentRecord},
     log::{LogOperation, LogTargetKind},
-    secret::SecretRecord,
   },
 };
 use mogh_auth_server::request_ip::RequestIp;
@@ -25,9 +24,9 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::{
-  api::audit::{self, AuditTarget},
+  audit::{self, AuditTarget},
   auth::middleware::Client,
-  db::query,
+  db::{query, records::SecretRecord},
   permission::SecretAccess,
 };
 
@@ -251,10 +250,16 @@ pub async fn undelete(
 }
 
 /// `POST/PUT destroy/<path>`: permanently removes the given
-/// versions (deletes the checkpoints). The current version is
-/// refused — the current value lives on the secret itself, so
-/// destroying its checkpoint would not remove it; delete the
-/// secret instead.
+/// versions' data, each checkpoint kept as a tombstone, so the
+/// version shows in the metadata as destroyed and reads back as
+/// Vault answers a destroyed version (404, its metadata only);
+/// an undelete restores the secret, never destroyed data. The
+/// current version is refused — the current value lives on the
+/// secret itself, so destroying its checkpoint would not remove
+/// it; delete the secret instead. Like every permanent removal
+/// (the purge of an archived secret, the native checkpoint
+/// deletes) it takes an admin: a secret writer gets Vault's 403,
+/// and soft deletes / undeletes instead.
 pub async fn destroy(
   method: Method,
   Extension(client): Extension<Client>,
@@ -278,6 +283,14 @@ pub async fn destroy(
   };
   let body = versions_body(&body)?;
   permit(&access, &environment.id, true).map_err(VaultError::from)?;
+  if !client.is_admin_user() {
+    return Err(VaultError::new(
+      StatusCode::FORBIDDEN,
+      "permission denied: destroying versions removes their data \
+       for good, which takes an admin (delete/ archives the secret \
+       instead)",
+    ));
+  }
   let secret = query::secret::find_secret_any(&environment.id, &name)
     .await?
     .ok_or_else(VaultError::not_found)?;

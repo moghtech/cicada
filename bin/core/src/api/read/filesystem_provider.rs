@@ -8,6 +8,7 @@ use crate::{
     query,
     sql::{Page, Sort},
   },
+  permission::hide_archived,
 };
 
 impl Resolve<ReadArgs> for ListFilesystemProviders {
@@ -61,6 +62,12 @@ impl Resolve<ReadArgs> for GetFilesystemProvider {
     let mut provider =
       query::filesystem_provider::get_filesystem_provider(&self.id.0)
         .await?;
+    // Archived providers are the archive's: admins only.
+    hide_archived(
+      client,
+      provider.archived.is_some(),
+      "No filesystem provider found with given ID",
+    )?;
     if !client.is_admin_user() {
       provider.redact_config();
     }

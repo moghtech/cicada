@@ -15,9 +15,6 @@ use crate::{
   config::{core_config, core_keys},
 };
 
-// pub(crate) so `crate::db::tests`' audit_enrich_suite reaches
-// the record / enrich glue.
-pub(crate) mod audit;
 pub(crate) mod read;
 mod vault;
 pub(crate) mod write;
@@ -32,30 +29,6 @@ pub(crate) use read::secret::environments_fingerprint;
 pub(crate) use vault::{vault_auth_suite, vault_kv_suite};
 #[cfg(test)]
 pub(crate) use write::WriteArgs;
-
-/// An error with its causes, as `{:#}` renders them, for a message
-/// a caller or the audit log reads. A failure the auth rate limiter
-/// counted ([mogh_rate_limit::FailedAttempt]) ends at the limiter's
-/// note, which already repeats the causes below it:
-/// `Invalid api key | You have 4 attempts remaining`, not that
-/// followed by `: Invalid api key` again.
-pub(crate) fn error_text(
-  error: &mogh_error::anyhow::Error,
-) -> String {
-  let failed_attempt = error
-    .downcast_ref::<mogh_rate_limit::FailedAttempt>()
-    .map(ToString::to_string);
-  let mut parts = Vec::new();
-  for cause in error.chain() {
-    let text = cause.to_string();
-    let last = failed_attempt.as_deref() == Some(text.as_str());
-    parts.push(text);
-    if last {
-      break;
-    }
-  }
-  parts.join(": ")
-}
 
 #[derive(serde::Deserialize)]
 struct Variant {
@@ -116,6 +89,24 @@ pub(crate) async fn buffer_response(
   Ok((parts, bytes))
 }
 
+/// The request a `/read/{Type}` or `/write/{Type}` route names,
+/// built from its bare params. A name no request has, or params of
+/// the wrong shape, are the caller's error: `422`, as the tagged
+/// `/read` and `/write` routes' body extractor answers for the same
+/// input, never a `500`.
+pub(crate) fn request_from_variant<R: serde::de::DeserializeOwned>(
+  variant: &str,
+  params: serde_json::Value,
+) -> mogh_error::Result<R> {
+  use mogh_error::{AddStatusCode as _, anyhow::Context as _};
+  serde_json::from_value(serde_json::json!({
+    "type": variant,
+    "params": params,
+  }))
+  .with_context(|| format!("Failed to deserialize {variant} params"))
+  .status_code(axum::http::StatusCode::UNPROCESSABLE_ENTITY)
+}
+
 pub fn app() -> Router {
   let config = core_config();
   Router::new()
@@ -125,31 +116,8 @@ pub fn app() -> Router {
       "/public_key",
       get(|| async { core_keys().load().public().to_string() }),
     )
-    // The auth surface records its writes to the audit trail from
-    // its hooks, against the request context the layer provides.
-    // Its credential hook sees no headers either: the replay layer
-    // keeps a signed request's signature at hand for it.
-    .nest(
-      "/auth",
-      mogh_auth_server::api::router::<CicadaAuthImpl>()
-        .layer(axum::middleware::from_fn(crate::auth::audit::layer))
-        .layer(axum::middleware::from_fn(crate::auth::replay::layer))
-        // What the audit layer and the auth server read of a body:
-        // Core's limit (axum's 2 MiB default, stated).
-        .layer(axum::extract::DefaultBodyLimit::max(
-          cicada_client::MAX_HTTP_BODY_BYTES,
-        )),
-    )
-    // The supporter key api (mogh_supporter): the badge's signed key
-    // for every user, its management for super admins. Authenticated
-    // like the auth management api, whose credential hook checks a
-    // signed request's signature for a replay: the replay layer
-    // keeps it at hand, as for `/auth`.
-    .nest(
-      "/supporter",
-      mogh_supporter::server::router::<CicadaAuthImpl>()
-        .layer(axum::middleware::from_fn(crate::auth::replay::layer)),
-    )
+    .nest("/auth", auth_router())
+    .nest("/supporter", supporter_router())
     .nest("/user", user_router())
     .nest("/read", read::router())
     .nest("/write", write::router())
@@ -173,6 +141,35 @@ pub fn app() -> Router {
     .layer(cors_layer(config))
 }
 
+/// The auth server's api, nested at `/auth`. It records its writes
+/// to the audit trail from its hooks, against the request context
+/// the audit layer provides.
+pub(crate) fn auth_router() -> Router {
+  mogh_auth_server::api::router::<CicadaAuthImpl>()
+    .layer(axum::middleware::from_fn(crate::auth::audit::layer))
+    // What the audit layer and the auth server read of a body:
+    // Core's limit (axum's 2 MiB default, stated).
+    .layer(axum::extract::DefaultBodyLimit::max(
+      cicada_client::MAX_HTTP_BODY_BYTES,
+    ))
+    // An expired session is refused before anything reads the body,
+    // and not counted as a failed authentication.
+    .layer(axum::middleware::from_fn(
+      crate::auth::middleware::refuse_expired_sessions::<true>,
+    ))
+}
+
+/// The supporter key api (mogh_supporter), nested at `/supporter`:
+/// the badge's signed key for every user, its management for super
+/// admins. Authenticated like the auth management api.
+pub(crate) fn supporter_router() -> Router {
+  mogh_supporter::server::router::<CicadaAuthImpl>().layer(
+    axum::middleware::from_fn(
+      crate::auth::middleware::refuse_expired_sessions::<false>,
+    ),
+  )
+}
+
 fn user_router() -> Router {
   Router::new()
     .route(
@@ -188,13 +185,48 @@ fn user_router() -> Router {
 
 #[cfg(test)]
 mod tests {
+  use std::collections::BTreeSet;
+
   use cicada_client::entities::{
     device::{DeviceId, DeviceRecord},
     typeid::ResourceId as _,
     user::UserEntity,
   };
+  use strum::IntoEnumIterator as _;
 
   use super::*;
+
+  /// Every read / write request is documented at `/docs`, and every
+  /// documented `/read/` / `/write/` path is a request. The path
+  /// stubs and their `#[openapi(paths(..))]` lists are kept by hand
+  /// in cicada_client, beside the dispatcher enums.
+  #[test]
+  fn openapi_documents_every_request() {
+    let api = CicadaApi::openapi();
+    let documented = api
+      .paths
+      .paths
+      .keys()
+      .filter(|path| {
+        path.starts_with("/read/") || path.starts_with("/write/")
+      })
+      .cloned()
+      .collect::<BTreeSet<_>>();
+    let served = read::ReadRequestMethod::iter()
+      .map(|method| format!("/read/{method}"))
+      .chain(
+        write::WriteRequestMethod::iter()
+          .map(|method| format!("/write/{method}")),
+      )
+      .collect::<BTreeSet<_>>();
+    let undocumented =
+      served.difference(&documented).collect::<Vec<_>>();
+    let unserved = documented.difference(&served).collect::<Vec<_>>();
+    assert!(
+      undocumented.is_empty() && unserved.is_empty(),
+      "requests missing from the OpenAPI paths: {undocumented:?}; documented paths no request serves: {unserved:?}"
+    );
+  }
 
   /// A caller's `traceparent` is honoured from devices only: users
   /// and api key callers can't choose the trace Core's spans join.
@@ -245,5 +277,47 @@ mod tests {
       }))
       .unwrap();
     assert_eq!(traceparent(&Client::User(user), &headers), None);
+  }
+
+  #[test]
+  fn variant_requests_refuse_bad_params_as_client_errors() {
+    use crate::api::read::ReadRequest;
+    use crate::api::write::WriteRequest;
+    let status = |res: mogh_error::Result<ReadRequest>| {
+      res.map(|_| ()).unwrap_err().status
+    };
+    assert!(
+      request_from_variant::<ReadRequest>(
+        "ListSecrets",
+        serde_json::json!({ "terms": ["x"] }),
+      )
+      .is_ok()
+    );
+    // Params of the wrong shape (a string where a list goes).
+    assert_eq!(
+      status(request_from_variant(
+        "ListSecrets",
+        serde_json::json!({ "terms": "x" }),
+      )),
+      axum::http::StatusCode::UNPROCESSABLE_ENTITY
+    );
+    // A name no request has.
+    assert_eq!(
+      status(request_from_variant(
+        "NoSuchRequest",
+        serde_json::json!({})
+      )),
+      axum::http::StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(
+      request_from_variant::<WriteRequest>(
+        "CreateEnvironment",
+        serde_json::json!({ "name": 5 }),
+      )
+      .map(|_| ())
+      .unwrap_err()
+      .status,
+      axum::http::StatusCode::UNPROCESSABLE_ENTITY
+    );
   }
 }

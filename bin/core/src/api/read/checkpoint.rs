@@ -1,5 +1,6 @@
-use cicada_client::api::read::{
-  GetCheckpoint, GetCheckpointInfo, ListCheckpoints,
+use cicada_client::{
+  api::read::{GetCheckpoint, GetCheckpointInfo, ListCheckpoints},
+  entities::checkpoint::CheckpointTarget,
 };
 use mogh_resolver::Resolve;
 
@@ -18,8 +19,20 @@ impl Resolve<ReadArgs> for ListCheckpoints {
     self,
     ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
-    ensure_client_checkpoint_target_permission(client, &self.target)
-      .await?;
+    // Checkpoint history is for users: devices read the current
+    // contents (rendered), never the history behind them.
+    client.users_only()?;
+    ensure_client_checkpoint_target_permission(
+      client,
+      &self.target,
+      match &self.target {
+        CheckpointTarget::Node(_) => "No node found with given ID",
+        CheckpointTarget::Secret(_) => {
+          "No secret found with given ID"
+        }
+      },
+    )
+    .await?;
     query::checkpoint::list_checkpoints(
       self.target,
       &self.terms,
@@ -35,11 +48,14 @@ impl Resolve<ReadArgs> for GetCheckpointInfo {
     self,
     ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
+    // Users only, like ListCheckpoints.
+    client.users_only()?;
     let checkpoint =
       query::checkpoint::get_checkpoint_list_item(&self.id.0).await?;
     ensure_client_checkpoint_target_permission(
       client,
       &checkpoint.target,
+      "No checkpoint found with given ID",
     )
     .await?;
     Ok(checkpoint)
@@ -51,11 +67,14 @@ impl Resolve<ReadArgs> for GetCheckpoint {
     self,
     ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
+    // Users only, like ListCheckpoints.
+    client.users_only()?;
     let checkpoint =
       query::checkpoint::get_checkpoint(&self.id.0).await?;
     ensure_client_checkpoint_target_permission(
       client,
       &checkpoint.target,
+      "No checkpoint found with given ID",
     )
     .await?;
     decrypt_checkpoint(checkpoint).await
