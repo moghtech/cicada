@@ -17,7 +17,7 @@ homepage = "https://mogh.tech/cicada"
 cicada_client = { version = "0.23.0", default-features = false }
 
 # MOGH
-mogh_config = { version = "3.0.3", features = ["cicada"] }
+mogh_config = { version = "3.0.4", features = ["cicada"] }
 mogh_server = { version = "2.2.0", features = ["openapi"] }
 async_timing_util = "1.1.0"
 mogh_auth_client = "7.0.0"
@@ -33,15 +33,15 @@ mogh_pki = "3.0.0"
 
 # ASYNC
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "query", "rustls"] }
-data-encoding = "2.11.1"
 tokio = { version = "1.53.2", features = ["full"] }
+data-encoding = "2.11.1"
 futures-util = "0.3.34"
 
 # SERVER
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect", "handshake", "rustls-tls-native-roots"] }
 axum = { version = "0.8.9", features = ["json", "ws"] }
 tower = { version = "0.5.3", features = ["util"] }
 http = "1.5.0"
-tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect", "handshake", "rustls-tls-native-roots"] }
 
 # OPENAPI
 utoipa = "6.0.0"
