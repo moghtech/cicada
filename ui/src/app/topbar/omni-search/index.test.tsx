@@ -24,9 +24,30 @@ vi.mock("cicada_client", async (importOriginal) => {
 
 beforeAll(installDomShims);
 afterEach(() => {
+  vi.useRealTimers();
   act(() => spotlight.close());
   vi.clearAllMocks();
 });
+
+/** Closes the search, runs the close transition (whose end clears
+ * the query, if set to), and opens it again. */
+async function closeAndReopen() {
+  vi.useFakeTimers({
+    toFake: [
+      "setTimeout",
+      "clearTimeout",
+      "requestAnimationFrame",
+      "cancelAnimationFrame",
+    ],
+  });
+  act(() => spotlight.close());
+  act(() => {
+    vi.advanceTimersByTime(1000);
+  });
+  vi.useRealTimers();
+  act(() => spotlight.open());
+  return screen.findByPlaceholderText("search...");
+}
 
 describe("OmniSearch", () => {
   it("opens no search of its own, however many buttons the topbar shows", async () => {
@@ -124,6 +145,32 @@ describe("OmniSearch", () => {
     expect(
       screen.queryByText("Type at least 3 characters to search."),
     ).not.toBeInTheDocument();
+  });
+
+  it("clears the query on close unless switched off, remembering the choice", async () => {
+    mocks.read.mockResolvedValue([]);
+    const { unmount } = renderApp(<OmniSearchSpotlight />);
+    act(() => spotlight.open());
+    expect(
+      await screen.findByRole("switch", { name: "Clear on close" }),
+    ).toBeChecked();
+    fireEvent.change(screen.getByPlaceholderText("search..."), {
+      target: { value: "token" },
+    });
+    expect(await closeAndReopen()).toHaveValue("");
+
+    fireEvent.click(screen.getByRole("switch", { name: "Clear on close" }));
+    expect(localStorage.getItem("omnisearch.clearOnClose")).toBe("false");
+    fireEvent.change(screen.getByPlaceholderText("search..."), {
+      target: { value: "token" },
+    });
+    expect(await closeAndReopen()).toHaveValue("token");
+
+    unmount();
+    renderApp(<OmniSearchSpotlight />);
+    expect(
+      await screen.findByRole("switch", { name: "Clear on close" }),
+    ).not.toBeChecked();
   });
 
   it("opens the one search", async () => {

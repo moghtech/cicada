@@ -1,4 +1,5 @@
-import { ActionIcon, Badge, Button, Group, Text } from "@mantine/core";
+import { ActionIcon, Badge, Button, Group, Switch, Text } from "@mantine/core";
+import { useLocalStorage } from "@mantine/hooks";
 import { Spotlight, spotlight } from "@mantine/spotlight";
 import { MIN_SEARCH_TERM_LENGTH, useOmniSearch } from "./hooks";
 import { ICONS } from "@/lib/icons";
@@ -46,17 +47,31 @@ export default function OmniSearch() {
 export function OmniSearchSpotlight() {
   const { search, setSearch, actions, tooShort } = useOmniSearch();
   useShiftKeyListener("S", () => spotlight.open());
+  // Whether closing the search empties its query, remembered per
+  // browser.
+  const [clearOnClose, setClearOnClose] = useLocalStorage({
+    key: "omnisearch.clearOnClose",
+    defaultValue: true,
+  });
   return (
     <Spotlight.Root
       query={search}
       onQueryChange={setSearch}
-      clearQueryOnClose={false}
+      clearQueryOnClose={clearOnClose}
       radius="sm"
     >
       <Spotlight.Search
         leftSection={<ICONS.Search size="1.3rem" />}
         placeholder="search..."
       />
+      <Group justify="flex-end" p="0.5rem 1rem">
+        <Switch
+          label="Clear on close"
+          labelPosition="left"
+          checked={clearOnClose}
+          onChange={(e) => setClearOnClose(e.currentTarget.checked)}
+        />
+      </Group>
       <Spotlight.ActionsList>
         {tooShort && (
           <Text c="dimmed" size="sm" px="md" py="xs">
