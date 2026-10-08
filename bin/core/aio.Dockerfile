@@ -27,6 +27,12 @@ COPY ./client/ts ./client/ts
 RUN cd client/ts && npm ci && npm run build
 RUN cd ui && npm ci && npm run build
 
+# The directories Core writes to, owned by the non-root user it runs
+# as: its key pair and the first encryption key go to /config/keys,
+# the git repository caches to /repo-cache.
+FROM debian:trixie-slim AS dirs
+RUN install -d -o 65532 -g 65532 -m 0700 /dirs/config/keys /dirs/repo-cache
+
 # Copy binaries to distroless base
 FROM gcr.io/distroless/cc
 
@@ -34,9 +40,16 @@ FROM gcr.io/distroless/cc
 WORKDIR /app
 
 # Copy
+COPY --from=dirs /dirs/ /
 COPY ./config/core.config.toml /config/.default.config.toml
 COPY --from=ui-builder /builder/ui/dist /app/ui
 COPY --from=core-builder /builder/target/release/ccore /usr/local/bin/ccore
+
+# Run as distroless's non-root user (nonroot), the owner of the
+# directories above. A volume or bind mount there must be writable by
+# it: a fresh named volume takes the directory's owner, an existing
+# one may need a `chown -R 65532:65532`.
+USER 65532:65532
 
 # Hint at the port
 EXPOSE 9220

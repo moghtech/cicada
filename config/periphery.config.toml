@@ -11,6 +11,14 @@
 
 ## Most fields can also be configured using environment variables.
 ## Environment variables will override values set in this file.
+## A list field takes a separated variable (`,`, or `;` for the
+## mount and hook specs): each entry is trimmed, blank ones are
+## dropped, and a variable left blank counts as unset (the list in
+## this file stays).
+## A variable with a second name (CICADA_CONFIG_PATH for
+## CICADA_CONFIG_PATHS, CICADA_HOOK for CICADA_HOOKS, ...) set under
+## both: the full name is used, the other ignored with a warning,
+## unless the full name is set but blank.
 
 ## Can also use JSON or YAML if preferred. You can convert here:
 ##   - YAML: https://it-tools.tech/toml-to-yaml
@@ -94,10 +102,11 @@ core_tls_insecure_skip_verify = false
 ## key file is never replaced: one holding no Ed25519 key stops
 ## Periphery at startup. So does a path given without `file:`: it
 ## would be taken for the key itself.
-## Env: CICADA_PRIVATE_KEY or CICADA_PRIVATE_KEY_FILE
+## Env: CICADA_PRIVATE_KEY, or CICADA_PRIVATE_KEY_FILE=<path> (the
+## same as file:<path>, and wins when both are set)
 ## Default: "file:/etc/cicada/keys/cperiphery.key"
 ## (the Docker images override this to "file:/config/keys/cperiphery.key")
-private_key = "file:/config/keys/cperiphery.key"
+private_key = "file:/etc/cicada/keys/cperiphery.key"
 
 ## Rotate the device key pair on its own once the key is this old,
 ## counted from when Core added it to the device (by Core's clock).
@@ -106,8 +115,8 @@ private_key = "file:/config/keys/cperiphery.key"
 ## (signed with the new one); an interrupted rotation resumes on the
 ## next start. The age is checked at every start (so a short lived
 ## periphery with auto_shutdown still rotates) and hourly after.
-## Only for a `file:` private key (not CICADA_PRIVATE_KEY_FILE,
-## which passes the contents inline) in a writable directory.
+## Only for a `file:` private key (or CICADA_PRIVATE_KEY_FILE) in a
+## writable directory.
 ## Admins can also trigger a rotation from the device page.
 ## Supports `90` (seconds), `30s`, `5m`, `12h`, `30d` syntax.
 ## Minimum: 60s
@@ -120,7 +129,9 @@ private_key = "file:/config/keys/cperiphery.key"
 
 ## Make Onboarding Keys in Access page.
 ## Not needed if device is already onboarded.
-## Env: CICADA_ONBOARDING_KEY or CICADA_ONBOARDING_KEY_FILE
+## Env: CICADA_ONBOARDING_KEY or CICADA_ONBOARDING_KEY_FILE (the
+## file wins when both are set)
+## Default: none
 # onboarding_key = "O_MYKEY_O"
 
 ## A single-use recovery key from the device page (Recovery keys),
@@ -129,12 +140,15 @@ private_key = "file:/config/keys/cperiphery.key"
 ## the recovery key makes it the device's only key on Core.
 ## Ignored (with a warning to remove it) while the device key works.
 ## Needs a `file:` private_key.
-## Env: CICADA_RECOVERY_KEY or CICADA_RECOVERY_KEY_FILE
+## Env: CICADA_RECOVERY_KEY or CICADA_RECOVERY_KEY_FILE (the file
+## wins when both are set)
+## Default: none
 # recovery_key = "R_MYKEY_R"
 
 ## When onboarding, create the device with this name.
 ## Not needed if device is already onboarded.
 ## Env: CICADA_DEVICE_NAME
+## Default: "" (onboarding needs one)
 # device_name = "my-device"
 
 ## When onboarding, create the device with this source ip whitelist:
@@ -142,6 +156,7 @@ private_key = "file:/config/keys/cperiphery.key"
 ## Leave empty to inherit the onboarding key's whitelist.
 ## Not needed if device is already onboarded; admins change it on Core.
 ## Env: CICADA_DEVICE_CIDR_WHITELIST (comma separated)
+## Default: [] (the onboarding key's whitelist)
 # device_cidr_whitelist = ["10.0.0.0/8"]
 
 ## Specify the filesystems to mount using `filesystem_name|kind=tmpfs|mount=/path/to/mount|uid=$UID|gid=$GID|rw=true` syntax.
@@ -152,6 +167,8 @@ private_key = "file:/config/keys/cperiphery.key"
 ## For the `mount` parameter, relative paths are relative to `$default_mount_root/$name`.
 ## If omitted, mounts to `$default_mount_root/$name`, or when a remote `path` is given,
 ## to `$default_mount_root/$name/<last component of path>`.
+## The mountpoint may not be `$default_mount_root` itself or one of its parents,
+## and an absolute `mount` may not contain `..`.
 ##
 ## The `kind` (or `type`) parameter selects the mount implementation:
 ## - `tmpfs` (default): Uses a RAM backed tmpfs and keeps the source filesystem
@@ -163,6 +180,10 @@ private_key = "file:/config/keys/cperiphery.key"
 ##   When `path` names a single file, the mount target is that file rather than a
 ##   directory, eg. `netbird|path=config.yaml` syncs to `/run/cicada/netbird/config.yaml`.
 ##   This requires the target to be under an existing tmpfs.
+##   What it delivers is its owner's alone (and root's): the mount directory and
+##   folders without a perm in Cicada are 0700, files 0600 (write bits off unless
+##   `rw=true`), owned by `uid` (default: the periphery user) and `gid` (default:
+##   `uid`). Set `uid` to the user of the app reading the files.
 ##   The tmpfs lifecycle is independent of periphery (so it can be mounted into
 ##   containers): an existing tmpfs is reused on start, and on shutdown its contents
 ##   are cleared (files truncated) while the mount itself is left in place. Set
@@ -174,7 +195,10 @@ private_key = "file:/config/keys/cperiphery.key"
 ##   `clear=true` (the default), changes made while periphery is not running are lost.
 ##   `rw=true` cannot be combined with `interpolated=true` (it would write resolved
 ##   secrets back into the source).
-## - `fuse`: serves the filesystem live over FUSE, every read hits Cicada Core.
+## - `fuse`: serves the filesystem live over FUSE, opening a file hits Cicada Core
+##   (reads of an open file are served from the contents fetched at open, which
+##   further opens of the file share until a write or a change event).
+##   Only the binary on the host serves it: the container images carry no FUSE.
 ##
 ## The `transport=` parameter overrides `default_transport` for one mount:
 ## `transport=http` syncs this mount over plain signed requests instead of
@@ -184,9 +208,10 @@ private_key = "file:/config/keys/cperiphery.key"
 ## environments used for interpolation, by id or path. A child environment
 ## inherits its parents, so `env=app/prod` already covers `app`. Several are
 ## applied in order (`env=app/prod,shared/prod`), so when the same secret name
-## exists in several, the later environment wins. The device must be granted
-## each environment by a policy. Without `env`, no secrets are available to
-## interpolate.
+## exists in several, the later environment wins (a child still wins over an
+## ancestor listed after it: the ancestor is already in place, before the
+## child). The device must be granted each environment by a policy. Without
+## `env`, no secrets are available to interpolate.
 ##
 ## Example:
 ##
@@ -196,8 +221,8 @@ private_key = "file:/config/keys/cperiphery.key"
 ##   "app2|mount=relative/path",                  # mounts app2 to /run/cicada/app2/relative/path
 ##   "app3|mount=/custom/app3",                   # mounts app3 to /custom/app3
 ##   "app4|mount=/custom/app4|uid=1000|rw=true",  # mounts app4 to /custom/app4 with files owned by UID 1000 and GID 1000 with rw
-#    # mounts app5 to /custom/app5 with files owned by UID 1000 and GID 999, with 1001 allowed write access, 1002 read only
-##   "app5|mount=/custom/app5|uid=1000|gid=999|allow=1001:rw,1002",
+##   # serves app5 over FUSE at /custom/app5, owned by UID 1000 and GID 999, with 1001 allowed write access, 1002 read only
+##   "app5|kind=fuse|mount=/custom/app5|uid=1000|gid=999|allow=1001:rw,1002",
 ##   "app9|env=app/prod",                         # tmpfs at /run/cicada/app9 with secrets from 'app/prod' (and 'app', which it inherits)
 ##   "app6|kind=fuse",                            # serves app6 over FUSE at /run/cicada/app6
 ##   "app7|kind=tmpfs|sync=30s",                  # tmpfs at /run/cicada/app7, resynced every 30s
@@ -218,7 +243,7 @@ filesystems = []
 ## `app/prod`) separated by `,`. They are merged by Core in order, so
 ## when several hold the same secret name, the later environment wins.
 ## A child environment inherits its parents (`app/prod` already covers
-## `app`), and entries resolved through the environments' secret
+## `app`, and wins over it even when `app` is listed after it), and entries resolved through the environments' secret
 ## mappings are included, local secrets taking priority. The device
 ## must be granted read on every listed environment by a policy.
 ##
@@ -321,7 +346,7 @@ environments = []
 ##   process periphery shares a PID namespace with, named by one of
 ##   `pid=`, `pidfile=` (read when the hook fires) or `comm=` (every
 ##   process with that command name whose parent is not named the
-##   same: a master, not its workers).
+##   same: a master, not its workers). PID 1 is never a target.
 ##
 ## Common parameters: `debounce=` (a duration: `500ms`, `2s`, `1m`; a
 ## bare number is seconds) overrides `hook_debounce_ms` for the hook,
@@ -476,6 +501,7 @@ logging.stdio = "standard"
 
 ## Enable log timestamps
 ## Env: CICADA_LOGGING_TIMESTAMPS
+## Default: true
 logging.timestamps = true
 
 ## Optionally specify a opentelemetry otlp endpoint to send traces to.
@@ -488,13 +514,16 @@ logging.timestamps = true
 ## warning, as traces are exported over OTLP/HTTP (usually 4318).
 ## Example: http://localhost:4318
 ## Env: CICADA_LOGGING_OTLP_ENDPOINT
+## Default: "" (no traces are exported)
 logging.otlp_endpoint = ""
 
 ## Set the opentelemetry service name.
-## This will be attached to the telemetry Cicada will send.
+## This will be attached to the telemetry Periphery sends. Core's
+## default is the same: name one of them apart (eg. "Periphery") to
+## tell their spans apart in a trace.
 ## Env: CICADA_LOGGING_OPENTELEMETRY_SERVICE_NAME
 ## Default: "Cicada"
-logging.opentelemetry_service_name = "Periphery"
+# logging.opentelemetry_service_name = "Periphery"
 
 ## Set the opentelemetry scope name.
 ## This will be attached to the telemetry Cicada will send.

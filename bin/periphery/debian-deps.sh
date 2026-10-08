@@ -3,7 +3,5 @@
 ## Periphery deps installer
 
 apt-get update
-apt-get install -y ca-certificates fuse3
+apt-get install -y ca-certificates
 rm -rf /var/lib/apt/lists/*
-
-echo "user_allow_other" >> /etc/fuse.conf

@@ -15,6 +15,15 @@
 
 ## Most fields can also be configured using environment variables.
 ## Environment variables will override values set in this file.
+## A list field takes a comma separated variable, eg.
+## CICADA_OIDC_ALLOWED_GROUPS="admins, developers": each entry is
+## trimmed, blank ones are dropped, and a variable left blank counts
+## as unset (the list in this file stays).
+## A variable with a second name (CICADA_CONFIG_PATH for
+## CICADA_CONFIG_PATHS, CICADA_GITHUB_OAUTH_ID for
+## CICADA_GITHUB_OAUTH_CLIENT_ID, ...) set under both: the full name
+## is used, the other ignored with a warning, unless the full name is
+## set but blank.
 
 ## Can also use JSON or YAML if preferred. You can convert here:
 ##   - YAML: https://it-tools.tech/toml-to-yaml
@@ -406,7 +415,8 @@ github_oauth.secret = ""
 ## by client IP address (X-FORWARDED-FOR, X-REAL-IP headers).
 ## If clients try too many calls which fail to authenticate,
 ## they will be temporarily blocked from making further attempts,
-## mitigating brute force attacks. 
+## mitigating brute force attacks. An expired session token is
+## refused without counting.
 
 ## Disable the auth rate limiting.
 ## Env: CICADA_AUTH_RATE_LIMIT_DISABLED
@@ -414,11 +424,14 @@ github_oauth.secret = ""
 auth_rate_limit_disabled = false
 
 ## Configure the max attempts allowed within the given 'window_seconds'.
+## At least 1: Core refuses to start with 0.
 ## Env: CICADA_AUTH_RATE_LIMIT_MAX_ATTEMPTS
 ## Default: 5
 auth_rate_limit_max_attempts = 5
 
 ## Set the rate limiting window in seconds.
+## At least 1 unless the limiter is disabled: Core refuses to start
+## with 0, which would forget every failure at once.
 ## Env: CICADA_AUTH_RATE_LIMIT_WINDOW_SECONDS
 ## Default: 15
 auth_rate_limit_window_seconds = 15
@@ -539,6 +552,20 @@ database.password = ""
 ## Default: cicada.
 database.db_name = "cicada"
 
+## The most connections Core keeps open to the database, which is
+## how many queries it runs at once. At least 1: Core refuses to
+## start with 0.
+## Env: CICADA_DATABASE_MAX_CONNECTIONS
+## Default: 10
+database.max_connections = 10
+
+## Cancel every statement Core runs after this many seconds
+## (Postgres' `statement_timeout`, set on each connection as it
+## opens). 0 sets none: the server's own applies, by default no limit.
+## Env: CICADA_DATABASE_STATEMENT_TIMEOUT_SECS
+## Default: 0
+database.statement_timeout_secs = 0
+
 ###########
 # LOGGING #
 ###########
@@ -620,6 +647,8 @@ unsafe_unsanitized_startup_config = false
 ## Directory holding the bare repository caches of Git kind
 ## filesystem providers. Purely a cache — safe to clear,
 ## and a tmpfs mount works — refetched on the next sync.
+## A repository's cache is removed once no filesystem sources
+## it any more, and re-cloned once it holds more than 50 packs.
 ## Env: CICADA_REPO_CACHE_PATH
 ## Default: /repo-cache
 repo_cache_path = "/repo-cache"

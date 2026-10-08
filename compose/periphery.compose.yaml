@@ -3,6 +3,9 @@ services:
   cicada-periphery:
     image: ghcr.io/moghtech/cicada-periphery:0
     restart: on-failure
+    # Runs an init as PID 1, reaping the processes CICADA_HOOKS
+    # `exec=` actions leave running once they exit.
+    init: true
     volumes:
       # Store the auto generated key pair
       - keys:/config/keys
@@ -14,7 +17,9 @@ services:
       # Root equivalent on the host; prefer the socket proxy below.
       # - /var/run/docker.sock:/var/run/docker.sock:ro
     environment:
-      CICADA_ADDRESS: https://cicada.example.com
+      CICADA_CORE_ADDRESS: https://cicada.example.com
+      ## uid=: the user of the app reading the files, which only
+      ## that user (and root) can read.
       CICADA_FILESYSTEMS: "my-filesystem|env=app/prod|uid=1000"
       CICADA_ONBOARDING_KEY: my-onboarding-key
       CICADA_DEVICE_NAME: my-device-name
