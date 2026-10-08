@@ -346,6 +346,39 @@ pub async fn set_device_last_seen(
   Ok(())
 }
 
+/// [set_device_last_seen] for many devices in one statement: the
+/// periodic flush of every connected device. Monotonic like it; a
+/// device given more than once moves to its latest stamp.
+pub async fn set_devices_last_seen(
+  seen: &[(DeviceId, chrono::DateTime<chrono::Utc>)],
+) -> mogh_error::Result<()> {
+  if seen.is_empty() {
+    return Ok(());
+  }
+  let mut ids = Vec::with_capacity(seen.len());
+  let mut stamps = Vec::with_capacity(seen.len());
+  for (id, last_seen) in seen {
+    ids.push(id_uuid(id)?);
+    stamps.push(*last_seen);
+  }
+  sqlx::query(
+    "UPDATE devices d
+     SET last_seen_at = GREATEST(COALESCE(d.last_seen_at, 'epoch'), v.seen)
+     FROM (
+       SELECT id, MAX(seen) AS seen
+       FROM unnest($1::uuid[], $2::timestamptz[]) AS v(id, seen)
+       GROUP BY id
+     ) v
+     WHERE d.id = v.id",
+  )
+  .bind(ids)
+  .bind(stamps)
+  .execute(pool())
+  .await
+  .context("Failed to persist devices' last_seen")?;
+  Ok(())
+}
+
 /// Adds the keys the device does not have yet. A key held by
 /// another device hits the primary key (23505, mapped to 409 by
 /// the dispatcher).

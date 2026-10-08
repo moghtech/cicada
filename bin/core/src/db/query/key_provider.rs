@@ -16,9 +16,8 @@ use mogh_error::{
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
-use crate::db::sql::{
-  archive_or_purge, free_restored_name, id_uuid, ids_uuid, parse_id,
-};
+use super::credential::ProviderTable;
+use crate::db::sql::{archive_or_purge, id_uuid, ids_uuid, parse_id};
 use crate::db::{
   pool,
   row::key_provider_record,
@@ -166,8 +165,9 @@ where
   .map_err(Into::into)
 }
 
-/// [provider_keys_exist] on the pool, for the suites.
-#[cfg(test)]
+/// [provider_keys_exist] on the pool: the suites, and the early
+/// read of UpdateKeyProvider's super-admin gate (decided again on
+/// the locked row, see [update_key_provider]).
 pub async fn key_provider_in_use(
   id: &KeyProviderId,
   archived_keys: bool,
@@ -338,12 +338,17 @@ pub struct ClearFields {
 /// rolls the update back. `guard` runs before the update, on the
 /// row locked (`FOR UPDATE`) for the transaction: the checks
 /// comparing the request with the stored values (the endpoint
-/// re-entry rule) decide on what the update then changes.
+/// re-entry rule) decide on what the update then changes. It is
+/// also told whether encryption keys (active or archived) live on
+/// the provider, read once the lock is held: a key created on,
+/// moved onto or restored onto the provider holds the row `FOR
+/// SHARE` until it commits ([lock_active_key_provider]), so none
+/// joins unseen.
 pub async fn update_key_provider(
   body: UpdateKeyProvider,
   credential: UpdateCredential,
   clears: ClearFields,
-  guard: impl FnOnce(&KeyProviderRecord) -> mogh_error::Result<()>,
+  guard: impl FnOnce(&KeyProviderRecord, bool) -> mogh_error::Result<()>,
   check: impl FnOnce(&KeyProviderRecord) -> mogh_error::Result<()>,
 ) -> mogh_error::Result<KeyProviderRecord> {
   let id = id_uuid(&body.id)?;
@@ -362,7 +367,8 @@ pub async fn update_key_provider(
   .map(key_provider_record)
   .context("No key provider found with given ID")
   .status_code(StatusCode::NOT_FOUND)??;
-  guard(&locked)?;
+  let keys = provider_keys_exist(&mut *tx, id, true).await?;
+  guard(&locked, keys)?;
   let mut update = UpdateBuilder::new("key_providers");
   set_opt_fields!(update, body: {
     name,
@@ -404,17 +410,15 @@ pub async fn update_key_provider(
       .await?;
     }
     UpdateCredential::Clear => {
-      provider = sqlx::query(
-        "UPDATE key_providers SET encryption_key = NULL, \
-        credential_key = NULL, credential_key_nonce = NULL, \
-        credential_data = NULL, credential_data_nonce = NULL \
-        WHERE id = $1 RETURNING *",
-      )
-      .bind(id)
-      .fetch_one(&mut *tx)
-      .await
-      .context("Failed to clear key provider credential")
-      .map(|row| key_provider_record(&row))??;
+      provider = key_provider_record(
+        &super::credential::clear_credential(
+          &mut tx,
+          ProviderTable::Key,
+          id,
+          "",
+        )
+        .await?,
+      )?;
     }
   }
   check(&provider)?;
@@ -440,23 +444,16 @@ pub async fn get_key_provider_credential_with_key(
   Option<EncryptionKeyId>,
   Option<EncryptedData>,
 )> {
-  let row = sqlx::query(
-    "SELECT encryption_key, credential_key, credential_key_nonce, \
-    credential_data, credential_data_nonce \
-    FROM key_providers WHERE id = $1",
+  super::credential::credential_with_key(
+    ProviderTable::Key,
+    id_uuid(id)?,
   )
-  .bind(id_uuid(id)?)
-  .fetch_optional(pool())
   .await
-  .context("Failed to query key provider credential")?
-  .context("No key provider found with given ID")
-  .status_code(StatusCode::NOT_FOUND)?;
-  Ok(crate::db::row::keyed_credential(&row)?)
 }
 
 /// Store the (encrypted) inline credential under the bootstrap
 /// key, guarded on the envelope it replaces (the key rotation's
-/// compare-and-swap, see `query::secret::update_secret_data_if`):
+/// compare-and-swap, see `query::data_key::rewrap_data_key_if`):
 /// it lands only while the row still holds the wrapped credential
 /// DEK `expected_credential_key`. Returns whether it landed.
 ///
@@ -469,26 +466,14 @@ pub async fn update_key_provider_credential_if(
   credential: EncryptedData,
   expected_credential_key: &str,
 ) -> mogh_error::Result<bool> {
-  Ok(
-    sqlx::query(
-      "UPDATE key_providers SET encryption_key = $2, \
-      credential_key = $3, credential_key_nonce = $4, \
-      credential_data = $5, credential_data_nonce = $6 \
-      WHERE id = $1 AND credential_key = $7",
-    )
-    .bind(id_uuid(id)?)
-    .bind(id_uuid(bootstrap)?)
-    .bind(credential.key)
-    .bind(credential.key_nonce)
-    .bind(credential.data)
-    .bind(credential.data_nonce)
-    .bind(expected_credential_key)
-    .execute(pool())
-    .await
-    .context("Failed to rotate key provider credential")?
-    .rows_affected()
-      > 0,
+  super::credential::store_credential_if(
+    ProviderTable::Key,
+    id_uuid(id)?,
+    bootstrap,
+    credential,
+    expected_credential_key,
   )
+  .await
 }
 
 /// Store the inline credential, compare-and-swap on the stored
@@ -629,52 +614,12 @@ pub async fn restore_key_provider_on(
   tx: &mut Transaction<'_, Postgres>,
   id: KeyProviderId,
 ) -> mogh_error::Result<KeyProviderRecord> {
-  let id = id_uuid(&id)?;
-  let provider = sqlx::query(
-    "SELECT * FROM key_providers WHERE id = $1 FOR UPDATE",
+  key_provider_record(
+    &super::credential::restore_provider_on(
+      tx,
+      ProviderTable::Key,
+      id_uuid(&id)?,
+    )
+    .await?,
   )
-  .bind(id)
-  .fetch_optional(&mut **tx)
-  .await
-  .context("Failed to query key provider")?
-  .as_ref()
-  .map(key_provider_record)
-  .context("No KeyProvider matching given ID")
-  .status_code(StatusCode::NOT_FOUND)??;
-  if provider.archived.is_none() {
-    return Err(
-      mogh_error::Error::from(anyhow!(
-        "Key provider is not archived"
-      ))
-      .status_code(StatusCode::BAD_REQUEST),
-    );
-  }
-  // The bootstrap key its credential is encrypted under may have
-  // been archived after it (409 until restored).
-  super::encryption_key::ensure_key_active(
-    tx,
-    provider.encryption_key.as_ref(),
-  )
-  .await?;
-
-  let name = free_restored_name(
-    tx,
-    "key_providers",
-    "",
-    |query| query,
-    &provider.name,
-  )
-  .await?;
-
-  let restored = sqlx::query(
-    "UPDATE key_providers SET archived = NULL, name = $2 \
-    WHERE id = $1 RETURNING *",
-  )
-  .bind(id)
-  .bind(&name)
-  .fetch_one(&mut **tx)
-  .await
-  .context("Failed to restore key provider")
-  .map(|row| key_provider_record(&row))??;
-  Ok(restored)
 }

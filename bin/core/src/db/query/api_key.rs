@@ -3,7 +3,6 @@ use cicada_client::{
   entities::{
     Iso8601Timestamp,
     api_key::{ApiKeyId, ApiKeyRecord, ApiKeySortBy},
-    typeid::ResourceId as _,
     user::UserId,
   },
 };
@@ -100,24 +99,6 @@ pub async fn find_api_key(
     .map(api_key_record)
     .context("Api key not found")
     .status_code(StatusCode::UNAUTHORIZED)?
-}
-
-/// The owner of the api key with whether they are a super admin,
-/// None when no key matches.
-pub async fn find_api_key_owner_role(
-  id: &ApiKeyId,
-) -> mogh_error::Result<Option<(UserId, bool)>> {
-  let owner = sqlx::query_as::<_, (uuid::Uuid, bool)>(
-    "SELECT u.id, u.super_admin FROM api_keys k \
-    JOIN users u ON u.id = k.user_id WHERE k.id = $1",
-  )
-  .bind(id_uuid(id)?)
-  .fetch_optional(pool())
-  .await
-  .context("Failed to query database for api key owner")?;
-  Ok(owner.map(|(owner, super_admin)| {
-    (UserId::from_u128(owner.as_u128()), super_admin)
-  }))
 }
 
 pub struct CreateApiKeyQuery {

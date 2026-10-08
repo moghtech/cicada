@@ -16,14 +16,33 @@ use crate::db::{
   sql::{ids_uuid, like_pattern, query_dyn},
 };
 
+/// The fewest characters a search term needs. pg_trgm indexes match
+/// on trigrams, so a shorter term (`%ab%`) cannot use them, and
+/// would scan every node and secret on each keystroke of a search.
+pub const MIN_SEARCH_TERM_CHARS: usize = 3;
+
+/// The keyword a search matches: its whitespace separated terms of
+/// at least [MIN_SEARCH_TERM_CHARS] characters, joined by single
+/// spaces (the shorter ones are ignored). None when no term is
+/// that long: the search matches nothing.
+fn searchable_keyword(keyword: &str) -> Option<String> {
+  let terms = keyword
+    .split_whitespace()
+    .filter(|term| term.chars().count() >= MIN_SEARCH_TERM_CHARS)
+    .collect::<Vec<_>>();
+  (!terms.is_empty()).then(|| terms.join(" "))
+}
+
 /// Top name matches for the keyword per category, matched and
 /// ranked in SQL via pg_trgm (the `*_trgm` indexes): a name matches
 /// when it contains the keyword as a (case insensitive) substring or is
 /// trigram-similar to it (typo tolerance); substring matches rank
-/// first, then by similarity. Archived rows never appear, nor do
-/// the secrets of an archived environment or the nodes of an
-/// archived filesystem, which the listings and counts hide the
-/// same way (the parent's archive entry is what restores them).
+/// first, then by similarity. Terms shorter than
+/// [MIN_SEARCH_TERM_CHARS] are ignored, and a keyword without a
+/// longer one matches nothing (see [searchable_keyword]). Archived
+/// rows never appear, nor do the secrets and secret mappings of an
+/// archived environment or the nodes of an archived filesystem
+/// (the parent's archive entry is what restores them).
 ///
 /// `filesystems` narrows filesystem / node results and
 /// `environments` the environment / secret / secret mapping
@@ -38,8 +57,7 @@ pub async fn search(
   environments: Option<Vec<EnvironmentId>>,
   include_admin: bool,
 ) -> mogh_error::Result<SearchResponse> {
-  let keyword = keyword.trim().to_string();
-  if keyword.is_empty() {
+  let Some(keyword) = searchable_keyword(&keyword) else {
     return Ok(SearchResponse {
       encryption_keys: Vec::new(),
       key_providers: Vec::new(),
@@ -55,7 +73,7 @@ pub async fn search(
       onboarding_keys: Vec::new(),
       users: Vec::new(),
     });
-  }
+  };
   let pattern = like_pattern(&keyword);
   let filesystem_ids =
     filesystems.as_deref().map(ids_uuid).transpose()?;
@@ -127,7 +145,11 @@ pub async fn search(
     tokio::try_join!(
       query_dyn(format!(
         "SELECT *, {} FROM secret_mappings
-         WHERE ($3::uuid[] IS NULL OR environment_id = ANY($3))
+         WHERE EXISTS (
+             SELECT 1 FROM environments e
+             WHERE e.id = secret_mappings.environment_id
+               AND e.archived IS NULL)
+           AND ($3::uuid[] IS NULL OR environment_id = ANY($3))
            AND (name ILIKE $1 OR name % $2)
          {RANKING}",
         crate::db::query::secret_mapping::environment_name_col(
@@ -304,3 +326,33 @@ const PATH_RANKING: &str = "ORDER BY path ILIKE $1 DESC,
 const USERNAME_RANKING: &str = "ORDER BY username ILIKE $1 DESC,
    similarity(username, $2) DESC, username
  LIMIT 5";
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn short_terms_are_ignored() {
+    for keyword in
+      ["", "   ", "a", "ab", " ab ", "a b", "ab cd ef", "äö"]
+    {
+      assert_eq!(searchable_keyword(keyword), None, "{keyword:?}");
+    }
+    for (keyword, searched) in [
+      ("abc", "abc"),
+      ("  alpha  ", "alpha"),
+      ("my app", "app"),
+      ("app  config", "app config"),
+      ("a\tb app\nx", "app"),
+      // Characters, not bytes.
+      ("äöü", "äöü"),
+      ("app/prod", "app/prod"),
+    ] {
+      assert_eq!(
+        searchable_keyword(keyword).as_deref(),
+        Some(searched),
+        "{keyword:?}"
+      );
+    }
+  }
+}

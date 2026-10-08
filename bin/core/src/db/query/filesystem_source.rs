@@ -190,6 +190,23 @@ pub async fn list_provider_sources(
   .collect()
 }
 
+/// The distinct repos the provider's filesystems source, archived
+/// filesystems included (their source resumes on restore): the
+/// repository caches still in use (`git::collect_caches`).
+pub async fn list_provider_repos(
+  provider: &FilesystemProviderId,
+) -> mogh_error::Result<Vec<String>> {
+  sqlx::query_scalar(
+    "SELECT DISTINCT repo FROM filesystems \
+    WHERE provider = $1 AND repo IS NOT NULL",
+  )
+  .bind(id_uuid(provider)?)
+  .fetch_all(pool())
+  .await
+  .context("Failed to query the provider's sourced repos")
+  .map_err(Into::into)
+}
+
 /// The provider sourcing the filesystem, if any: its id, name and
 /// whether it is archived. Used by the node write guards and the
 /// managed-filesystem errors.

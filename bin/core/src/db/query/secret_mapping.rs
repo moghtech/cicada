@@ -85,6 +85,9 @@ impl SortWhitelist for SecretMappingSortBy {
 /// terms, so a permission filter can neither underfill pages nor
 /// leak the existence of ungranted rows through paging gaps.
 /// None: no scoping (admin, or a policy granting every environment).
+/// `hide_archived_environments` leaves out the mappings of archived
+/// environments, the same way (a non-admin's listing: archived rows
+/// are admin-only, see [crate::permission::hide_archived]).
 pub async fn list_all_secret_mappings(
   terms: &[String],
   page: Page,
@@ -92,17 +95,21 @@ pub async fn list_all_secret_mappings(
   provider: Option<&SecretProviderId>,
   environment: Option<&EnvironmentId>,
   granted: Option<Vec<Uuid>>,
+  hide_archived_environments: bool,
 ) -> mogh_error::Result<Vec<SecretMappingRecord>> {
   let (limit, offset) = page.binds();
   let order = sort.order();
-  let terms_sql = terms_clause("name", 6, terms);
+  let terms_sql = terms_clause("name", 7, terms);
   let environment_name = environment_name_col("secret_mappings");
   bind_terms(
     query_dyn(format!(
       "SELECT *, {environment_name} FROM secret_mappings \
       WHERE ($3::uuid IS NULL OR provider_id = $3) \
         AND ($4::uuid IS NULL OR environment_id = $4) \
-        AND ($5::uuid[] IS NULL OR environment_id = ANY($5))\
+        AND ($5::uuid[] IS NULL OR environment_id = ANY($5)) \
+        AND (NOT $6 OR EXISTS (SELECT 1 FROM environments e \
+          WHERE e.id = secret_mappings.environment_id \
+            AND e.archived IS NULL))\
         {terms_sql} \
       ORDER BY {order} \
       LIMIT NULLIF($1, 0) OFFSET $2"
@@ -111,7 +118,8 @@ pub async fn list_all_secret_mappings(
     .bind(offset)
     .bind(provider.map(id_uuid).transpose()?)
     .bind(environment.map(id_uuid).transpose()?)
-    .bind(granted),
+    .bind(granted)
+    .bind(hide_archived_environments),
     terms,
   )
   .fetch_all(pool())
@@ -124,16 +132,22 @@ pub async fn list_all_secret_mappings(
 
 /// Secret mapping count, scoped to `environments` when given (a
 /// non-admin's policy grants — a global count would be an oracle
-/// against the scoped listing).
+/// against the scoped listing), and to active environments with
+/// `hide_archived_environments`, as the listing is.
 pub async fn count_secret_mappings(
   environments: Option<Vec<Uuid>>,
+  hide_archived_environments: bool,
 ) -> mogh_error::Result<i64> {
   Ok(
     sqlx::query_scalar::<_, i64>(
       "SELECT COUNT(*) FROM secret_mappings
-       WHERE ($1::uuid[] IS NULL OR environment_id = ANY($1))",
+       WHERE ($1::uuid[] IS NULL OR environment_id = ANY($1))
+         AND (NOT $2 OR EXISTS (SELECT 1 FROM environments e
+           WHERE e.id = secret_mappings.environment_id
+             AND e.archived IS NULL))",
     )
     .bind(environments)
+    .bind(hide_archived_environments)
     .fetch_one(pool())
     .await
     .context("Failed to count secret mappings")?,

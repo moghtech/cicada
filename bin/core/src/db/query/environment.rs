@@ -36,13 +36,22 @@ use crate::db::{
 /// the environments table in the surrounding query. Served by the
 /// partial `secrets_env_key` index, whose predicate names the key
 /// (a secret holds data exactly when it names one:
-/// `secrets_data_keyed`).
+/// `secrets_data_keyed`). As two index ranges around the
+/// environment's key, like filesystem::unrotated_nodes_col (every
+/// interpolated read resolves environment records).
 fn unrotated_secrets_col(table: &str) -> String {
   format!(
-    "(SELECT COUNT(*) FROM secrets s \
-    WHERE s.environment = {table}.id AND s.encryption_key IS NOT NULL \
-    AND s.encryption_key IS DISTINCT FROM {table}.encryption_key) \
-    AS unrotated_secrets"
+    "(CASE WHEN {table}.encryption_key IS NULL THEN \
+      (SELECT COUNT(*) FROM secrets s \
+      WHERE s.environment = {table}.id AND s.encryption_key IS NOT NULL) \
+    ELSE \
+      (SELECT COUNT(*) FROM secrets s \
+      WHERE s.environment = {table}.id \
+      AND s.encryption_key < {table}.encryption_key) \
+      + (SELECT COUNT(*) FROM secrets s \
+      WHERE s.environment = {table}.id \
+      AND s.encryption_key > {table}.encryption_key) \
+    END) AS unrotated_secrets"
   )
 }
 
@@ -284,6 +293,26 @@ pub async fn fetch_any(
   .map(environment_record)
   .context("Failed to find environment with given parameters.")
   .status_code(StatusCode::NOT_FOUND)?
+}
+
+/// Whether the environment with the id is archived (false for an
+/// active or unknown one): whether the reads serving archived rows
+/// to admins only count a secret or mapping in it as archived (see
+/// [crate::permission::hide_archived]).
+pub async fn is_archived(
+  id: &EnvironmentId,
+) -> mogh_error::Result<bool> {
+  Ok(
+    sqlx::query_scalar::<_, bool>(
+      "SELECT EXISTS (
+         SELECT 1 FROM environments
+         WHERE id = $1 AND archived IS NOT NULL)",
+    )
+    .bind(id_uuid(id)?)
+    .fetch_one(pool())
+    .await
+    .context("Failed to query database for environment")?,
+  )
 }
 
 /// [get_environment] over many references at once, in one query:

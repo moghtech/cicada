@@ -1,6 +1,8 @@
 use std::collections::HashSet;
 
-use cicada_client::entities::{EncryptedData, typeid::ResourceId};
+use cicada_client::entities::{
+  EncryptedData, Iso8601Timestamp, typeid::ResourceId,
+};
 use mogh_error::{
   AddStatusCode as _, AddStatusCodeError as _, StatusCode,
   anyhow::{Context as _, anyhow},
@@ -49,10 +51,14 @@ use uuid::Uuid;
 ///   moving under the other's subtree) and Postgres aborted one.
 ///   Its transaction rolled back, and a retry sees the winner's
 ///   result.
+/// - a NUL character in a text value (22021, or 22P05 inside JSON)
+///   to 400 BAD REQUEST: Postgres text cannot hold U+0000, and
+///   only names refuse it up front (search terms, descriptions and
+///   the like reach the database as they came).
 ///
-/// Applied centrally by the write dispatcher and the Vault error
-/// conversion (the /auth surface maps its own). Everything else
-/// passes through unchanged.
+/// Applied centrally by the write and read dispatchers and the
+/// Vault error conversion (the /auth surface maps its own).
+/// Everything else passes through unchanged.
 pub fn conflict_on_unique_violation(
   e: mogh_error::Error,
 ) -> mogh_error::Error {
@@ -207,6 +213,13 @@ pub fn conflict_on_unique_violation(
             this write was rolled back; retry the request",
           ),
         )),
+        Some("22021" | "22P05") => Some((
+          StatusCode::BAD_REQUEST,
+          String::from(
+            "A value in the request contains a character that \
+            cannot be stored (a NUL, U+0000); remove it",
+          ),
+        )),
         _ => None,
       })
   });
@@ -226,6 +239,29 @@ pub fn i64_field(value: u64, field: &str) -> mogh_error::Result<i64> {
     .map_err(|_| {
       anyhow!("Invalid '{field}' {value}: at most {}", i64::MAX)
     })
+    .status_code(StatusCode::BAD_REQUEST)
+}
+
+/// An `expires` request field (unix milliseconds, 0 for never) as
+/// the stored expiry. A value outside chrono's range would wrap
+/// negative and land as "never expires": refused (400) instead.
+///
+/// The one rule for every credential carrying an `expires`: api
+/// keys (the auth api's `CreateApiKey`), onboarding keys and
+/// recovery keys.
+pub fn expires_at_from_millis(
+  millis: u64,
+) -> mogh_error::Result<Option<Iso8601Timestamp>> {
+  if millis == 0 {
+    return Ok(None);
+  }
+  i64::try_from(millis)
+    .ok()
+    .and_then(|millis| Iso8601Timestamp::from_timestamp(millis / 1_000, 0))
+    .map(Some)
+    .context(
+      "Invalid 'expires': not a representable unix millisecond timestamp",
+    )
     .status_code(StatusCode::BAD_REQUEST)
 }
 
@@ -395,7 +431,9 @@ impl UpdateBuilder {
     // devices, filesystems and filesystem providers, whose triggers
     // only bump for config-column changes so liveness / sync-stamp
     // writes stay invisible; this explicit now() keeps their
-    // Update* apis bumping updated_at like every other update).
+    // Update* apis bumping updated_at like every other update. The
+    // envelope tables' trigger overwrites it either way, keeping the
+    // previous value for a rewrap, see envelope_bump_updated_at).
     self.set("updated_at", chrono::Utc::now());
     self.qb.push(" WHERE id = ").push_bind(id);
     for predicate in &self.conditions {
@@ -552,6 +590,49 @@ impl InsertBuilder {
   }
 }
 
+/// Whether a delete may purge (delete for real) what is already
+/// archived: permanent deletes take an admin, while the other
+/// clients a policy lets write (filesystems, files, secrets) archive
+/// and restore only. Decided on the rows the delete holds locked,
+/// so a row archived by another request in between is never purged
+/// by a client that may not purge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Purge {
+  /// Archived rows are purged.
+  Allowed,
+  /// An archived row refuses the delete (403): a single delete by
+  /// a client that may not purge.
+  Refused,
+  /// Archived rows are left as they are: a batch delete by a
+  /// client that may not purge, which drops them like the ids it
+  /// lacks permission for (see
+  /// [crate::permission::filter_permitted]).
+  Skipped,
+}
+
+impl Purge {
+  /// Whether the delete acts on a locked row (`archived` is its
+  /// state under the lock): an active row is always archived, an
+  /// archived one purged, skipped or refused (403, naming `what`)
+  /// as the mode says.
+  pub fn acts_on(
+    self,
+    archived: bool,
+    what: &str,
+  ) -> mogh_error::Result<bool> {
+    match (archived, self) {
+      (false, _) | (true, Purge::Allowed) => Ok(true),
+      (true, Purge::Skipped) => Ok(false),
+      (true, Purge::Refused) => Err(
+        anyhow!(
+          "{what} is archived: permanently deleting it takes an admin"
+        )
+        .status_code(StatusCode::FORBIDDEN),
+      ),
+    }
+  }
+}
+
 /// The archive-before-delete write shared by every archivable
 /// table: of the given ids, already archived rows are deleted for
 /// real and active rows are stamped `archived = now()` (plus
@@ -694,6 +775,19 @@ impl Page {
     Page {
       limit: limit.unwrap_or(Self::DEFAULT_LIMIT),
       page: page.unwrap_or(0),
+    }
+  }
+
+  /// At most `max` items per page, for a listing too large to serve
+  /// whole: an explicit `0` (everything) or a larger `limit`
+  /// becomes `max`, and the pages after the first stay reachable.
+  pub fn capped(self, max: u32) -> Page {
+    Page {
+      limit: match self.limit {
+        0 => max,
+        limit => limit.min(max),
+      },
+      page: self.page,
     }
   }
 
@@ -942,6 +1036,22 @@ mod tests {
 
   use super::*;
 
+  /// 0 is "never expires", a sane millisecond timestamp converts,
+  /// and a value chrono cannot represent is refused with 400
+  /// rather than quietly becoming a never-expiring credential.
+  #[test]
+  fn expires_at_refuses_unrepresentable_timestamps() {
+    assert_eq!(expires_at_from_millis(0).unwrap(), None);
+    assert_eq!(
+      expires_at_from_millis(1_700_000_000_000).unwrap(),
+      Iso8601Timestamp::from_timestamp(1_700_000_000, 0)
+    );
+    for invalid in [u64::MAX, u64::MAX / 1_000, 1 << 60] {
+      let err = expires_at_from_millis(invalid).unwrap_err();
+      assert_eq!(err.status, StatusCode::BAD_REQUEST, "{invalid}");
+    }
+  }
+
   /// The rendered ORDER BY: `desc: None` takes the column's
   /// natural direction, an explicit direction suffixes every
   /// sorted key but never the tiebreak, and a pre-directed
@@ -1020,6 +1130,25 @@ mod tests {
     std::thread::sleep(std::time::Duration::from_millis(2));
     let later = FilesystemId::from_u128(new_id().as_u128());
     assert!(later.0 > id.0);
+  }
+
+  #[test]
+  fn capped_pages_keep_paging() {
+    // Everything and larger limits become the cap, the page stays.
+    for (limit, capped) in
+      [(0, 1000), (5000, 1000), (1000, 1000), (7, 7)]
+    {
+      let page = Page::api(Some(limit), Some(2)).capped(1000);
+      assert_eq!((page.limit, page.page), (capped, 2), "{limit}");
+    }
+    assert_eq!(
+      Page::api(None, None).capped(1000).limit,
+      Page::DEFAULT_LIMIT
+    );
+    assert_eq!(
+      Page::api(Some(0), Some(1)).capped(1000).binds(),
+      (1000, 1000)
+    );
   }
 
   #[test]

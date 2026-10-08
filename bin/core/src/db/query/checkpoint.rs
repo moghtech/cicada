@@ -3,8 +3,8 @@ use cicada_client::{
   entities::{
     EncryptedData, Iso8601Timestamp,
     checkpoint::{
-      CheckpointId, CheckpointListItem, CheckpointRecord,
-      CheckpointSortBy, CheckpointTarget,
+      CheckpointId, CheckpointListItem, CheckpointSortBy,
+      CheckpointTarget,
     },
     encryption_key::EncryptionKeyId,
     typeid::ResourceId as _,
@@ -14,10 +14,12 @@ use mogh_error::{
   AddStatusCode, AddStatusCodeError as _, StatusCode,
   anyhow::{Context as _, anyhow},
 };
+use sqlx::Row as _;
 
 use crate::db::sql::{id_uuid, ids_uuid, parse_id};
 use crate::db::{
   pool,
+  records::CheckpointRecord,
   row::{
     CHECKPOINT_LIST_COLS, checkpoint_list_item, checkpoint_record,
   },
@@ -55,6 +57,12 @@ impl SortWhitelist for CheckpointSortBy {
   }
 }
 
+// The native reads, listings, updates and deletes below leave the
+// tombstones of versions destroyed through the Vault compatible API
+// out (`destroyed_at IS NULL`): a tombstone holds no data, and only
+// the Vault version reads and metadata show it (see
+// [checkpoint_at_version], [list_versions]).
+
 pub async fn list_checkpoints(
   target: CheckpointTarget,
   terms: &[String],
@@ -71,7 +79,7 @@ pub async fn list_checkpoints(
   bind_terms(
     query_dyn(format!(
       "SELECT {CHECKPOINT_LIST_COLS} FROM checkpoints
-       WHERE {target_column} = $1{terms_sql}
+       WHERE {target_column} = $1 AND destroyed_at IS NULL{terms_sql}
        ORDER BY {order}
        LIMIT NULLIF($2, 0) OFFSET $3"
     ))
@@ -89,6 +97,10 @@ pub async fn list_checkpoints(
 }
 
 /// List full checkpoint records (with encrypted data) for a target.
+///
+/// Test fixtures only: the rotations read the key half of the
+/// envelopes alone ([super::data_key]).
+#[cfg(test)]
 pub async fn list_checkpoint_records(
   target: CheckpointTarget,
 ) -> mogh_error::Result<Vec<CheckpointRecord>> {
@@ -98,7 +110,7 @@ pub async fn list_checkpoint_records(
   };
   query_dyn(format!(
     "SELECT * FROM checkpoints
-     WHERE {target_column} = $1
+     WHERE {target_column} = $1 AND destroyed_at IS NULL
      ORDER BY created_at DESC"
   ))
   .bind(id)
@@ -115,7 +127,8 @@ pub async fn get_checkpoint_list_item(
   checkpoint_id: &str,
 ) -> mogh_error::Result<CheckpointListItem> {
   query_dyn(format!(
-    "SELECT {CHECKPOINT_LIST_COLS} FROM checkpoints WHERE id = $1"
+    "SELECT {CHECKPOINT_LIST_COLS} FROM checkpoints
+     WHERE id = $1 AND destroyed_at IS NULL"
   ))
   .bind(parse_id::<CheckpointId>(checkpoint_id)?)
   .fetch_optional(pool())
@@ -130,7 +143,9 @@ pub async fn get_checkpoint_list_item(
 pub async fn get_checkpoint(
   checkpoint_id: &str,
 ) -> mogh_error::Result<CheckpointRecord> {
-  sqlx::query("SELECT * FROM checkpoints WHERE id = $1")
+  sqlx::query(
+    "SELECT * FROM checkpoints WHERE id = $1 AND destroyed_at IS NULL",
+  )
     .bind(parse_id::<CheckpointId>(checkpoint_id)?)
     .fetch_optional(pool())
     .await
@@ -141,7 +156,12 @@ pub async fn get_checkpoint(
     .status_code(StatusCode::NOT_FOUND)?
 }
 
+/// A new checkpoint, built by
+/// [encrypt_checkpoint](crate::encryption::encrypt_checkpoint):
+/// `data` is encrypted on its own, with `id` (generated up front)
+/// as associated data, never a copy of the target's envelope.
 pub struct CreateCheckpointQuery {
+  pub id: CheckpointId,
   pub target: CheckpointTarget,
   pub name: Option<String>,
   pub description: Option<String>,
@@ -159,7 +179,8 @@ pub async fn create_checkpoint_on<'e>(
     CheckpointTarget::Node(id) => (Some(id_uuid(id)?), None),
     CheckpointTarget::Secret(id) => (None, Some(id_uuid(id)?)),
   };
-  let mut insert = InsertBuilder::new("checkpoints");
+  let mut insert =
+    InsertBuilder::with_id("checkpoints", id_uuid(&body.id)?);
   set_fields!(insert, body: {
     node_id => node_id,
     secret_id => secret_id,
@@ -178,11 +199,78 @@ pub async fn create_checkpoint_on<'e>(
     .map(|row| checkpoint_record(&row))?
 }
 
+/// [create_checkpoint_on] for several checkpoints (of distinct
+/// targets) in one statement, for the reconcilers' batched writes:
+/// each still gets its version from the insert trigger.
+pub async fn create_checkpoints_on<'e>(
+  executor: impl sqlx::Executor<'e, Database = sqlx::Postgres>,
+  checkpoints: Vec<CreateCheckpointQuery>,
+) -> mogh_error::Result<()> {
+  if checkpoints.is_empty() {
+    return Ok(());
+  }
+  let len = checkpoints.len();
+  let mut ids = Vec::with_capacity(len);
+  let mut node_ids = Vec::with_capacity(len);
+  let mut secret_ids = Vec::with_capacity(len);
+  let mut names = Vec::with_capacity(len);
+  let mut descriptions = Vec::with_capacity(len);
+  let mut keys = Vec::with_capacity(len);
+  let mut data_keys = Vec::with_capacity(len);
+  let mut data_key_nonces = Vec::with_capacity(len);
+  let mut data_datas = Vec::with_capacity(len);
+  let mut data_data_nonces = Vec::with_capacity(len);
+  for checkpoint in checkpoints {
+    let (node_id, secret_id) = match &checkpoint.target {
+      CheckpointTarget::Node(id) => (Some(id_uuid(id)?), None),
+      CheckpointTarget::Secret(id) => (None, Some(id_uuid(id)?)),
+    };
+    ids.push(id_uuid(&checkpoint.id)?);
+    node_ids.push(node_id);
+    secret_ids.push(secret_id);
+    names.push(checkpoint.name.unwrap_or_default());
+    descriptions.push(checkpoint.description.unwrap_or_default());
+    keys.push(id_uuid(&checkpoint.encryption_key)?);
+    data_keys.push(checkpoint.data.key);
+    data_key_nonces.push(checkpoint.data.key_nonce);
+    data_datas.push(checkpoint.data.data);
+    data_data_nonces.push(checkpoint.data.data_nonce);
+  }
+  sqlx::query(
+    "INSERT INTO checkpoints (id, node_id, secret_id, name, \
+      description, encryption_key, data_key, data_key_nonce, \
+      data_data, data_data_nonce, created_at, updated_at) \
+    SELECT c.*, $11, $11 \
+    FROM UNNEST($1::uuid[], $2::uuid[], $3::uuid[], $4::text[], \
+      $5::text[], $6::uuid[], $7::text[], $8::text[], $9::text[], \
+      $10::text[]) \
+      AS c(id, node_id, secret_id, name, description, \
+        encryption_key, data_key, data_key_nonce, data_data, \
+        data_data_nonce)",
+  )
+  .bind(ids)
+  .bind(node_ids)
+  .bind(secret_ids)
+  .bind(names)
+  .bind(descriptions)
+  .bind(keys)
+  .bind(data_keys)
+  .bind(data_key_nonces)
+  .bind(data_datas)
+  .bind(data_data_nonces)
+  .bind(chrono::Utc::now())
+  .execute(executor)
+  .await
+  .context("Failed to create Checkpoints on database")?;
+  Ok(())
+}
+
 pub async fn update_checkpoint(
   body: UpdateCheckpoint,
 ) -> mogh_error::Result<CheckpointRecord> {
   let mut update = UpdateBuilder::new("checkpoints");
   set_opt_fields!(update, body: { name, description });
+  update.condition("destroyed_at IS NULL");
   update
     .fetch_updated(id_uuid(&body.id)?, pool())
     .await
@@ -195,8 +283,9 @@ pub async fn update_checkpoint(
 
 /// Writes a re-wrapped checkpoint envelope
 /// (UpdateCheckpointEncryptionKey / RotateCheckpointEnvelopeKey),
-/// compare-and-swap on the envelope it replaces like
-/// [update_checkpoint_data_if]: lands only while the row still
+/// compare-and-swap on the envelope it replaces like the key
+/// rotations' [rewrap_data_key_if](super::data_key::rewrap_data_key_if):
+/// lands only while the row still
 /// holds the wrapped DEK `expected_data_key` the caller read and
 /// re-wrapped outside any transaction. A checkpoint moved onto
 /// another key in between (a key rotation, or a concurrent call)
@@ -229,35 +318,6 @@ pub async fn update_checkpoint_data(
         .status_code(StatusCode::CONFLICT),
     ),
   }
-}
-
-/// [update_checkpoint_data] guarded on the envelope it replaces
-/// (the key rotations' compare-and-swap, see
-/// `query::node::update_node_data_if`): lands only while the row
-/// still holds the wrapped DEK `expected_data_key`. Returns
-/// whether it landed.
-pub async fn update_checkpoint_data_if(
-  id: &CheckpointId,
-  encryption_key: &EncryptionKeyId,
-  data: EncryptedData,
-  expected_data_key: &str,
-) -> mogh_error::Result<bool> {
-  Ok(
-    encrypted_data_update(
-      "checkpoints",
-      id_uuid(encryption_key)?,
-      data,
-    )
-    .fetch_updated_if(
-      id_uuid(id)?,
-      "data_key",
-      expected_data_key.to_string(),
-      pool(),
-    )
-    .await
-    .context("Failed to update Checkpoint on database")?
-    .is_some(),
-  )
 }
 
 /// Refuses (400) deleting a target's **newest** checkpoint, naming
@@ -317,9 +377,11 @@ async fn ensure_not_newest(
 }
 
 /// The newest-checkpoint guard of [ensure_not_newest], repeated on
-/// the delete statement itself.
+/// the delete statement itself. Tombstones are left alone, like by
+/// every native write.
 const DELETE_NOT_NEWEST: &str = "DELETE FROM checkpoints c
   WHERE c.id = ANY($1)
+    AND c.destroyed_at IS NULL
     AND EXISTS(
       SELECT 1 FROM checkpoints n
       WHERE (n.secret_id = c.secret_id OR n.node_id = c.node_id)
@@ -404,67 +466,100 @@ pub async fn current_version(
   })
 }
 
-/// The target's checkpoint chain as (version, created_at), oldest
-/// first.
+/// One version of the target's chain: (version, created_at,
+/// destroyed), see [list_versions].
+pub type ChainVersion = (i32, Iso8601Timestamp, bool);
+
+/// The target's checkpoint chain, oldest first: each version with
+/// its creation time and whether it was destroyed (a tombstone).
 pub async fn list_versions(
   target: &CheckpointTarget,
-) -> mogh_error::Result<Vec<(i32, Iso8601Timestamp)>> {
+) -> mogh_error::Result<Vec<ChainVersion>> {
   let (target_column, id) = target_bind(target)?;
   let sql = format!(
-    "SELECT version, created_at FROM checkpoints
+    "SELECT version, created_at, destroyed_at IS NOT NULL
+     FROM checkpoints
      WHERE {target_column} = $1
      ORDER BY version"
   );
-  sqlx::query_as::<_, (i32, Iso8601Timestamp)>(sqlx::AssertSqlSafe(
-    sql,
-  ))
-  .bind(id)
-  .fetch_all(pool())
-  .await
-  .context("Failed to query database for checkpoint versions")
-  .map_err(Into::into)
+  sqlx::query_as::<_, ChainVersion>(sqlx::AssertSqlSafe(sql))
+    .bind(id)
+    .fetch_all(pool())
+    .await
+    .context("Failed to query database for checkpoint versions")
+    .map_err(Into::into)
 }
 
-/// The checkpoint holding the target's given version, if it exists
-/// (it may have been destroyed).
+/// A version of a target's chain, see [checkpoint_at_version].
+pub enum CheckpointVersion {
+  /// The checkpoint holding the version.
+  Live(Box<CheckpointRecord>),
+  /// The version was destroyed: its tombstone keeps the number and
+  /// creation time, the data is gone.
+  Destroyed { created_at: Iso8601Timestamp },
+}
+
+/// The target's given version, if its chain holds it (a checkpoint
+/// deleted through the native api leaves none).
 pub async fn checkpoint_at_version(
   target: &CheckpointTarget,
   version: i32,
-) -> mogh_error::Result<Option<CheckpointRecord>> {
+) -> mogh_error::Result<Option<CheckpointVersion>> {
   let (target_column, id) = target_bind(target)?;
   let sql = format!(
     "SELECT * FROM checkpoints
      WHERE {target_column} = $1 AND version = $2"
   );
-  query_dyn(sql)
+  let Some(row) = query_dyn(sql)
     .bind(id)
     .bind(version)
     .fetch_optional(pool())
     .await
     .context("Failed to query database for checkpoint")?
-    .as_ref()
-    .map(checkpoint_record)
-    .transpose()
+  else {
+    return Ok(None);
+  };
+  if row
+    .try_get::<Option<Iso8601Timestamp>, _>("destroyed_at")
+    .context("Failed to read checkpoint destroyed_at")?
+    .is_some()
+  {
+    return Ok(Some(CheckpointVersion::Destroyed {
+      created_at: row
+        .try_get("created_at")
+        .context("Failed to read checkpoint created_at")?,
+    }));
+  }
+  checkpoint_record(&row)
+    .map(|record| Some(CheckpointVersion::Live(Box::new(record))))
 }
 
-/// Permanently removes the given versions of the target's chain
-/// (Vault destroy). Returns the deleted checkpoint ids for the
-/// audit trail.
+/// Destroys the given versions of the target's chain (Vault
+/// destroy): each one's data and key are cleared for good, and the
+/// row stays as a tombstone (`destroyed_at`), so the version keeps
+/// its number and shows in the KV metadata as destroyed, like on
+/// Vault. Versions already destroyed, or not in the chain, are
+/// skipped. Returns the destroyed checkpoint ids for the audit
+/// trail.
 ///
-/// The target's newest checkpoint is never removed, like
+/// The target's newest checkpoint is never destroyed, like
 /// [DELETE_NOT_NEWEST]: the caller refuses the current version
 /// up front (a clear 400), and the statement repeats the guard,
-/// so a destroy racing the write of a new version cannot remove
-/// that version and rewind the chain. A version skipped this way
-/// is left out of the returned ids.
+/// so a destroy racing the write of a new version cannot destroy
+/// that version, and the current version is always readable. A
+/// version skipped this way is left out of the returned ids.
 pub async fn destroy_versions(
   target: &CheckpointTarget,
   versions: &[i32],
 ) -> mogh_error::Result<Vec<CheckpointId>> {
   let (target_column, id) = target_bind(target)?;
   let sql = format!(
-    "DELETE FROM checkpoints c
+    "UPDATE checkpoints c
+     SET destroyed_at = now(), encryption_key = NULL,
+       data_key = NULL, data_key_nonce = NULL,
+       data_data = NULL, data_data_nonce = NULL
      WHERE c.{target_column} = $1 AND c.version = ANY($2)
+       AND c.destroyed_at IS NULL
        AND EXISTS(
          SELECT 1 FROM checkpoints n
          WHERE n.{target_column} = $1 AND n.version > c.version
@@ -477,7 +572,7 @@ pub async fn destroy_versions(
       .bind(versions)
       .fetch_all(pool())
       .await
-      .context("Failed to delete checkpoints")?
+      .context("Failed to destroy checkpoints")?
       .into_iter()
       .map(|id| CheckpointId::from_u128(id.as_u128()))
       .collect(),

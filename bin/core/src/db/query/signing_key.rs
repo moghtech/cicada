@@ -3,7 +3,6 @@ use cicada_client::{
   entities::{
     Iso8601Timestamp,
     signing_key::{SigningKeyId, SigningKeyRecord, SigningKeySortBy},
-    typeid::ResourceId as _,
     user::UserId,
   },
 };
@@ -98,24 +97,6 @@ pub async fn find_signing_key(
     .as_ref()
     .map(signing_key_record)
     .transpose()
-}
-
-/// The owner of the signing key with whether they are a super
-/// admin, None when no key matches.
-pub async fn find_signing_key_owner_role(
-  id: &SigningKeyId,
-) -> mogh_error::Result<Option<(UserId, bool)>> {
-  let owner = sqlx::query_as::<_, (uuid::Uuid, bool)>(
-    "SELECT u.id, u.super_admin FROM signing_keys k \
-    JOIN users u ON u.id = k.user_id WHERE k.id = $1",
-  )
-  .bind(id_uuid(id)?)
-  .fetch_optional(pool())
-  .await
-  .context("Failed to query database for signing key owner")?;
-  Ok(owner.map(|(owner, super_admin)| {
-    (UserId::from_u128(owner.as_u128()), super_admin)
-  }))
 }
 
 /// The kind of credential holding the public key (`Device`,

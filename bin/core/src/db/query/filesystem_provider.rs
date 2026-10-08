@@ -13,14 +13,15 @@ use mogh_error::{
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
+use super::credential::ProviderTable;
 use crate::db::{
   pool,
   row::filesystem_provider_record,
   sql::{
     InsertBuilder, Page, Sort, SortKeys, SortWhitelist,
-    UpdateBuilder, archive_or_purge, bind_terms, free_restored_name,
-    id_uuid, ids_uuid, parse_id, query_dyn, set_credential_envelope,
-    set_fields, set_opt_fields, terms_clause,
+    UpdateBuilder, archive_or_purge, bind_terms, id_uuid, ids_uuid,
+    parse_id, query_dyn, set_credential_envelope, set_fields,
+    set_opt_fields, terms_clause,
   },
 };
 
@@ -297,24 +298,18 @@ pub async fn update_filesystem_provider(
       .await?;
     }
     UpdateCredential::File | UpdateCredential::Clear => {
-      let clear_token_path =
-        matches!(credential, UpdateCredential::Clear);
-      let sql = if clear_token_path {
-        "UPDATE filesystem_providers SET encryption_key = NULL, \
-        credential_key = NULL, credential_key_nonce = NULL, \
-        credential_data = NULL, credential_data_nonce = NULL, \
-        token_path = NULL WHERE id = $1"
+      let also = if matches!(credential, UpdateCredential::Clear) {
+        ", token_path = NULL"
       } else {
-        "UPDATE filesystem_providers SET encryption_key = NULL, \
-        credential_key = NULL, credential_key_nonce = NULL, \
-        credential_data = NULL, credential_data_nonce = NULL \
-        WHERE id = $1"
+        ""
       };
-      sqlx::query(sql)
-        .bind(id)
-        .execute(&mut *tx)
-        .await
-        .context("Failed to clear filesystem provider credential")?;
+      super::credential::clear_credential(
+        &mut tx,
+        ProviderTable::Filesystem,
+        id,
+        also,
+      )
+      .await?;
     }
   }
   tx.commit()
@@ -339,23 +334,16 @@ pub async fn get_filesystem_provider_credential_with_key(
   Option<EncryptionKeyId>,
   Option<EncryptedData>,
 )> {
-  let row = sqlx::query(
-    "SELECT encryption_key, credential_key, credential_key_nonce, \
-    credential_data, credential_data_nonce \
-    FROM filesystem_providers WHERE id = $1",
+  super::credential::credential_with_key(
+    ProviderTable::Filesystem,
+    id_uuid(id)?,
   )
-  .bind(id_uuid(id)?)
-  .fetch_optional(pool())
   .await
-  .context("Failed to query filesystem provider credential")?
-  .context("No filesystem provider found with given ID")
-  .status_code(StatusCode::NOT_FOUND)?;
-  Ok(crate::db::row::keyed_credential(&row)?)
 }
 
 /// Store the (encrypted) inline credential under the key, guarded
 /// on the envelope it replaces (the key rotation's
-/// compare-and-swap, see `query::secret::update_secret_data_if`):
+/// compare-and-swap, see `query::data_key::rewrap_data_key_if`):
 /// it lands only while the row still holds the wrapped credential
 /// DEK `expected_credential_key`. Returns whether it landed.
 ///
@@ -368,26 +356,14 @@ pub async fn update_filesystem_provider_credential_if(
   credential: EncryptedData,
   expected_credential_key: &str,
 ) -> mogh_error::Result<bool> {
-  Ok(
-    sqlx::query(
-      "UPDATE filesystem_providers SET encryption_key = $2, \
-      credential_key = $3, credential_key_nonce = $4, \
-      credential_data = $5, credential_data_nonce = $6 \
-      WHERE id = $1 AND credential_key = $7",
-    )
-    .bind(id_uuid(id)?)
-    .bind(id_uuid(encryption_key)?)
-    .bind(credential.key)
-    .bind(credential.key_nonce)
-    .bind(credential.data)
-    .bind(credential.data_nonce)
-    .bind(expected_credential_key)
-    .execute(pool())
-    .await
-    .context("Failed to rotate filesystem provider credential")?
-    .rows_affected()
-      > 0,
+  super::credential::store_credential_if(
+    ProviderTable::Filesystem,
+    id_uuid(id)?,
+    encryption_key,
+    credential,
+    expected_credential_key,
   )
+  .await
 }
 
 async fn set_provider_credential<'e, E>(
@@ -469,32 +445,66 @@ pub async fn list_filesystem_providers_by_encryption_key(
 /// become ordinary writable filesystems), an active one is
 /// archived — which stops syncing but KEEPS the sources, since
 /// they carry the per-filesystem config.
+///
+/// Test fixtures only: the delete requests take the sync locks
+/// around [batch_delete_filesystem_providers] and remove the
+/// purged providers' repository caches.
+#[cfg(test)]
 pub async fn delete_filesystem_provider(
   id: String,
 ) -> mogh_error::Result<FilesystemProviderRecord> {
   batch_delete_filesystem_providers(vec![FilesystemProviderId(id)])
     .await?
+    .deleted
     .pop()
     .context("No FilesystemProvider matching given ID")
     .status_code(StatusCode::NOT_FOUND)
 }
 
-/// Batch [delete_filesystem_provider]: archived ids are deleted
+/// What [batch_delete_filesystem_providers] did.
+pub struct FilesystemProviderDeletes {
+  /// The providers archived or purged (unknown ids are skipped).
+  pub deleted: Vec<FilesystemProviderRecord>,
+  /// The ids of those purged, whose repository caches go.
+  pub purged: Vec<FilesystemProviderId>,
+}
+
+/// Deletes filesystem providers in a batch: archived ids are deleted
 /// for real (releasing the sources pointing at them), active ids
 /// are archived (keeping theirs), in one transaction.
+///
+/// Which is which is decided on the rows locked `FOR UPDATE` until
+/// the commit (in id order, so batches over the same providers
+/// queue up), as a restore locks them: a restore commits before or
+/// after, never between the sources' release and the purge (which
+/// would re-archive the restored provider with its sources gone).
+/// Callers purging under the providers' sync locks take them for
+/// every id ([sync_locks](crate::filesystem_providers::sync_locks)):
+/// a guess read before this decides nothing.
 pub async fn batch_delete_filesystem_providers(
   ids: Vec<FilesystemProviderId>,
-) -> mogh_error::Result<Vec<FilesystemProviderRecord>> {
+) -> mogh_error::Result<FilesystemProviderDeletes> {
   let uuids = ids_uuid(&ids)?;
   let mut tx = pool()
     .begin()
     .await
     .context("Failed to start transaction")?;
+  let archived = sqlx::query_as::<_, (Uuid, bool)>(
+    "SELECT id, archived IS NOT NULL FROM filesystem_providers \
+    WHERE id = ANY($1) ORDER BY id FOR UPDATE",
+  )
+  .bind(&uuids)
+  .fetch_all(&mut *tx)
+  .await
+  .context("Failed to lock filesystem providers for delete")?
+  .into_iter()
+  .filter_map(|(id, archived)| archived.then_some(id))
+  .collect::<Vec<_>>();
   crate::db::query::filesystem_source::release_provider_sources(
-    &mut tx, &uuids,
+    &mut tx, &archived,
   )
   .await?;
-  let affected = archive_or_purge(
+  let deleted = archive_or_purge(
     &mut tx,
     "filesystem_providers",
     &uuids,
@@ -506,7 +516,16 @@ pub async fn batch_delete_filesystem_providers(
   tx.commit()
     .await
     .context("Failed to commit filesystem provider deletes")?;
-  Ok(affected)
+  Ok(FilesystemProviderDeletes {
+    deleted,
+    purged: archived
+      .into_iter()
+      .map(|id| {
+        use cicada_client::entities::typeid::ResourceId as _;
+        FilesystemProviderId::from_u128(id.as_u128())
+      })
+      .collect(),
+  })
 }
 
 /// Restore an archived filesystem provider, resuming its syncs
@@ -537,50 +556,12 @@ pub async fn restore_filesystem_provider_on(
   tx: &mut Transaction<'_, Postgres>,
   id: FilesystemProviderId,
 ) -> mogh_error::Result<FilesystemProviderRecord> {
-  let uuid = id_uuid(&id)?;
-  let (name, archived): (String, bool) = sqlx::query_as(
-    "SELECT name, archived IS NOT NULL FROM filesystem_providers \
-    WHERE id = $1 FOR UPDATE",
+  filesystem_provider_record(
+    &super::credential::restore_provider_on(
+      tx,
+      ProviderTable::Filesystem,
+      id_uuid(&id)?,
+    )
+    .await?,
   )
-  .bind(uuid)
-  .fetch_optional(&mut **tx)
-  .await
-  .context("Failed to query filesystem provider")?
-  .context("No FilesystemProvider matching given ID")
-  .status_code(StatusCode::NOT_FOUND)?;
-  if !archived {
-    return Err(
-      mogh_error::Error::from(anyhow!(
-        "Filesystem provider is not archived"
-      ))
-      .status_code(StatusCode::BAD_REQUEST),
-    );
-  }
-  // The key its credential is encrypted under may have been
-  // archived after it (409 until restored).
-  super::encryption_key::ensure_restored_keys_active(
-    tx,
-    "filesystem_providers",
-    &[uuid],
-    None,
-  )
-  .await?;
-  let free = free_restored_name(
-    tx,
-    "filesystem_providers",
-    "",
-    |query| query,
-    &name,
-  )
-  .await?;
-  sqlx::query(
-    "UPDATE filesystem_providers SET archived = NULL, name = $2 \
-    WHERE id = $1 RETURNING *",
-  )
-  .bind(uuid)
-  .bind(&free)
-  .fetch_one(&mut **tx)
-  .await
-  .context("Failed to restore filesystem provider")
-  .map(|row| filesystem_provider_record(&row))?
 }

@@ -41,6 +41,13 @@ pub struct LogFilters {
   /// with an error) or the successful ones (`Some(false)`).
   /// None: both.
   pub failed: Option<bool>,
+  /// Which of the `targets` / `involving` ids are environment ids
+  /// (the api layer reads it off their TypeID prefix). Only an
+  /// environment's id can match through `target_environments`, the
+  /// one id column no index serves in created_at order, so only
+  /// these ids pay for that lookup (see [list_logs]). None: unknown,
+  /// every id is looked up there too (the same results, slower).
+  pub environment_ids: Option<Vec<Uuid>>,
 }
 
 impl SortWhitelist for LogSortBy {
@@ -60,12 +67,93 @@ impl SortWhitelist for LogSortBy {
   }
 }
 
+/// How many of the newest rows of the trail [list_logs] looks
+/// through for an environment id's page before it reads all of the
+/// environment's rows instead. Tiny under test, so the suites'
+/// small trails take both paths.
+const ENVIRONMENT_WINDOW: i64 = if cfg!(test) { 8 } else { 10_000 };
+
+/// The audit trail, filtered, sorted and paginated.
+///
+/// The `targets` / `involving` filters match an id in several
+/// columns: `target_id`, `target_filesystem`, `target_environments`
+/// (and `actor_id` for `involving`). Written as one `OR` predicate
+/// under the created_at order, the planner expects an id to match
+/// about as often as an average one does and walks the created_at
+/// index backwards until the page fills, which for an id with few
+/// or no rows (a new secret, an idle device: any quiet resource's
+/// page) reads the entire trail. So in created_at order the id
+/// filter (`targets`, else `involving`) is matched per column
+/// instead, each lookup cut at the page end, and the page is taken
+/// from their union. That gives the same page: the first
+/// `offset + limit` rows of a union are among the first
+/// `offset + limit` of each part.
+/// - The btree columns: one ordered scan per id and column
+///   (`logs_target`, `logs_target_filesystem`, `logs_actor`), which
+///   stops at the page end however many rows the id has, or none.
+///   The equality is written as a `>= AND <=` range on purpose: an
+///   equality makes the column a constant to the planner, the
+///   per-column index then delivers no order the created_at walk
+///   doesn't, and an average-based estimate (a filesystem or actor
+///   column holds few distinct ids) picks the walk again.
+/// - `target_environments` (GIN, unordered): the environment ids'
+///   rows among the newest [ENVIRONMENT_WINDOW] rows of the trail
+///   (a bounded walk, which fills a busy environment's page), and
+///   only when those don't fill the page, all of the environments'
+///   rows through the GIN index (cost ∝ their rows, few for an
+///   environment the recent trail barely mentions).
+///
+/// The Method sort keeps the single predicate: no per-column index
+/// carries the method order.
 pub async fn list_logs(
   filters: LogFilters,
   terms: &[String],
   page: Page,
   sort: Sort<LogSortBy>,
 ) -> mogh_error::Result<Vec<LogRecord>> {
+  list_logs_query("", filters, terms, page, sort)
+    .fetch_all(pool())
+    .await
+    .context("Failed to query for Logs")?
+    .iter()
+    .map(log_record)
+    .collect()
+}
+
+/// The plan of [list_logs]'s statement, one line per row, for the
+/// plan assertions of the logs suites (run on `conn`, so a test can
+/// set planner options first).
+#[cfg(test)]
+pub async fn explain_list_logs(
+  conn: &mut sqlx::PgConnection,
+  filters: LogFilters,
+  terms: &[String],
+  page: Page,
+  sort: Sort<LogSortBy>,
+) -> mogh_error::Result<Vec<String>> {
+  use sqlx::Row as _;
+  list_logs_query("EXPLAIN (COSTS OFF) ", filters, terms, page, sort)
+    .fetch_all(conn)
+    .await
+    .context("Failed to explain the Logs query")?
+    .iter()
+    .map(|row| row.try_get(0).context("Invalid plan row"))
+    .collect::<Result<_, _>>()
+    .map_err(Into::into)
+}
+
+/// [list_logs]'s statement, after `prefix` (empty, or an `EXPLAIN`).
+fn list_logs_query(
+  prefix: &str,
+  mut filters: LogFilters,
+  terms: &[String],
+  page: Page,
+  sort: Sort<LogSortBy>,
+) -> sqlx::query::Query<
+  'static,
+  sqlx::Postgres,
+  sqlx::postgres::PgArguments,
+> {
   let (limit, offset) = page.binds();
   let order = sort.order();
   let operations = filters
@@ -77,6 +165,28 @@ pub async fn list_logs(
     .target_kinds
     .iter()
     .map(|kind| kind.as_ref().to_string())
+    .collect::<Vec<_>>();
+  // The id filter matched per column (see above). Taken out of
+  // `filters`, so it emits no predicate below; the other one, if
+  // also given, stays a predicate.
+  let (lookup_ids, lookup_actors) = match sort.by {
+    LogSortBy::CreatedAt if !filters.targets.is_empty() => {
+      (std::mem::take(&mut filters.targets), false)
+    }
+    LogSortBy::CreatedAt => {
+      (std::mem::take(&mut filters.involving), true)
+    }
+    LogSortBy::Method => (Vec::new(), false),
+  };
+  let lookup_environments = lookup_ids
+    .iter()
+    .filter(|id| {
+      filters
+        .environment_ids
+        .as_ref()
+        .is_none_or(|environments| environments.contains(id))
+    })
+    .copied()
     .collect::<Vec<_>>();
   // Only bound filters emit a clause: the alternative
   // `(cardinality($n) = 0 OR col = ANY($n))` guard is opaque to
@@ -136,15 +246,89 @@ pub async fn list_logs(
     Some(false) => clauses.push_str(" AND error IS NULL"),
     None => {}
   }
-  let terms_sql = terms_clause("search_text", next, terms);
-  let mut query = query_dyn(format!(
-    "SELECT * FROM logs \
-    WHERE TRUE{clauses}{terms_sql} \
-    ORDER BY {order} \
-    LIMIT NULLIF($1, 0) OFFSET $2"
-  ))
-  .bind(limit)
-  .bind(offset);
+  // The per-column lookups' params: the page end (NULL without
+  // pagination), the ids, and the environment ids among them.
+  let (end, ids, environments) = (next, next + 1, next + 2);
+  if !lookup_ids.is_empty() {
+    next += if lookup_environments.is_empty() { 2 } else { 3 };
+  }
+  let filter =
+    format!("{clauses}{}", terms_clause("search_text", next, terms));
+  let sql = if lookup_ids.is_empty() {
+    format!(
+      "{prefix}SELECT * FROM logs \
+      WHERE TRUE{filter} \
+      ORDER BY {order} \
+      LIMIT NULLIF($1, 0) OFFSET $2"
+    )
+  } else {
+    // The per-column index runs (column, created_at DESC): forwards
+    // for the newest first, backwards for the oldest.
+    let lead =
+      if sort.desc.unwrap_or(sort.by.sort_keys().natural_desc) {
+        ""
+      } else {
+        " DESC"
+      };
+    let columns: &[&str] = if lookup_actors {
+      &["actor_id", "target_id", "target_filesystem"]
+    } else {
+      &["target_id", "target_filesystem"]
+    };
+    let mut lookups = columns
+      .iter()
+      .map(|column| {
+        format!(
+          "SELECT hit.id, hit.created_at \
+          FROM unnest(${ids}::uuid[]) AS t(id) \
+          CROSS JOIN LATERAL (\
+            SELECT id, created_at FROM logs \
+            WHERE {column} >= t.id AND {column} <= t.id{filter} \
+            ORDER BY {column}{lead}, {order} \
+            LIMIT ${end}\
+          ) hit"
+        )
+      })
+      .collect::<Vec<_>>();
+    let mut with = String::new();
+    if !lookup_environments.is_empty() {
+      // MATERIALIZED: computed once (env_all only when the gate
+      // below opens), never folded into the outer ordered scan.
+      with = format!(
+        "WITH env_recent AS MATERIALIZED (\
+          SELECT id, created_at FROM (\
+            SELECT * FROM logs ORDER BY {order} \
+            LIMIT {ENVIRONMENT_WINDOW}\
+          ) recent \
+          WHERE target_environments && ${environments}{filter} \
+          ORDER BY {order} \
+          LIMIT ${end}\
+        ), env_all AS MATERIALIZED (\
+          SELECT id, created_at FROM logs \
+          WHERE target_environments && ${environments}{filter}\
+        ) "
+      );
+      lookups
+        .push(String::from("SELECT id, created_at FROM env_recent"));
+      // A one-time gate: env_all is only read when the window
+      // holds less than the page end.
+      lookups.push(format!(
+        "SELECT id, created_at FROM env_all \
+        WHERE ${end}::bigint IS NULL \
+          OR (SELECT count(*) FROM env_recent) < ${end}"
+      ));
+    }
+    format!(
+      "{prefix}{with}SELECT * FROM logs WHERE id IN (\
+        SELECT id FROM ({}) hits \
+        ORDER BY {order} \
+        LIMIT NULLIF($1, 0) OFFSET $2\
+      ) \
+      ORDER BY {order}",
+      lookups.join(" UNION ")
+    )
+  };
+  let mut query = query_dyn(sql).bind(limit).bind(offset);
   if !operations.is_empty() {
     query = query.bind(operations);
   }
@@ -169,13 +353,15 @@ pub async fn list_logs(
   if !filters.methods.is_empty() {
     query = query.bind(filters.methods);
   }
+  if !lookup_ids.is_empty() {
+    query = query
+      .bind((limit > 0).then(|| offset.saturating_add(limit)))
+      .bind(lookup_ids);
+    if !lookup_environments.is_empty() {
+      query = query.bind(lookup_environments);
+    }
+  }
   bind_terms(query, terms)
-    .fetch_all(pool())
-    .await
-    .context("Failed to query for Logs")?
-    .iter()
-    .map(log_record)
-    .collect()
 }
 
 pub struct CreateLogQuery {
@@ -233,8 +419,8 @@ const READ_DEDUPE_WINDOW: chrono::TimeDelta =
   chrono::TimeDelta::hours(1);
 
 /// The longest `target_name` a log row stores, in bytes: the
-/// longest name the api accepts (secret names,
-/// api/write/names.rs), so a valid name is always stored whole. The
+/// longest name the api accepts (secret names, names.rs), so a
+/// valid name is always stored whole. The
 /// column is in two btree indexes (`logs_target_name`,
 /// `logs_read_dedupe`), whose entries Postgres caps at about
 /// 2.7 kB: a longer name failed the insert (54000), and with it the
@@ -245,8 +431,7 @@ const READ_DEDUPE_WINDOW: chrono::TimeDelta =
 /// `log_environments_digest`), the entry stays well under the cap.
 pub const MAX_LOG_TARGET_NAME_BYTES: usize = 1024;
 const _: () = assert!(
-  MAX_LOG_TARGET_NAME_BYTES
-    >= crate::api::write::names::MAX_SECRET_NAME_BYTES
+  MAX_LOG_TARGET_NAME_BYTES >= crate::names::MAX_SECRET_NAME_BYTES
 );
 
 /// `name` cut to at most `max` bytes (on a char boundary), when

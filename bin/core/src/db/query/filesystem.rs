@@ -18,7 +18,8 @@ use crate::db::query::filesystem_source::{
   Source, clear_source, set_source,
 };
 use crate::db::sql::{
-  archive_or_purge, free_restored_name, id_uuid, ids_uuid, maybe_id,
+  Purge, archive_or_purge, free_restored_name, id_uuid, ids_uuid,
+  maybe_id,
 };
 use crate::db::{
   pool,
@@ -59,12 +60,25 @@ fn provider_kind_col(table: &str) -> String {
 /// the filesystems table in the surrounding query. Served by the
 /// partial `nodes_fs_key` index, whose predicate names the key (a
 /// node holds data exactly when it names one: `nodes_data_keyed`).
+/// Every filesystem read pays for it (each inheriting file read
+/// too), so "another key" is the two index ranges below and above
+/// the filesystem's key, which hold only the unrotated nodes
+/// (normally none): `IS DISTINCT FROM` is no index range, and walks
+/// every keyed node of the filesystem; neither is an `OR` of the
+/// two ranges. A filesystem without a key counts all keyed nodes.
 fn unrotated_nodes_col(table: &str) -> String {
   format!(
-    "(SELECT COUNT(*) FROM nodes n \
-    WHERE n.filesystem = {table}.id AND n.encryption_key IS NOT NULL \
-    AND n.encryption_key IS DISTINCT FROM {table}.encryption_key) \
-    AS unrotated_nodes"
+    "(CASE WHEN {table}.encryption_key IS NULL THEN \
+      (SELECT COUNT(*) FROM nodes n \
+      WHERE n.filesystem = {table}.id AND n.encryption_key IS NOT NULL) \
+    ELSE \
+      (SELECT COUNT(*) FROM nodes n \
+      WHERE n.filesystem = {table}.id \
+      AND n.encryption_key < {table}.encryption_key) \
+      + (SELECT COUNT(*) FROM nodes n \
+      WHERE n.filesystem = {table}.id \
+      AND n.encryption_key > {table}.encryption_key) \
+    END) AS unrotated_nodes"
   )
 }
 
@@ -262,6 +276,100 @@ pub async fn get_filesystem(
   .status_code(StatusCode::NOT_FOUND)?
 }
 
+/// Ensures the filesystem with the id exists and is active (404
+/// otherwise): the existence check of the node reads, which serve
+/// nothing of an archived filesystem. Cheaper than [get_filesystem]
+/// (no derived columns), and by id only.
+pub async fn ensure_active(
+  id: &FilesystemId,
+) -> mogh_error::Result<()> {
+  let active = sqlx::query_scalar::<_, bool>(
+    "SELECT EXISTS (
+       SELECT 1 FROM filesystems WHERE id = $1 AND archived IS NULL)",
+  )
+  .bind(id_uuid(id)?)
+  .fetch_one(pool())
+  .await
+  .context("Failed to query database for filesystem")?;
+  if active {
+    Ok(())
+  } else {
+    Err(
+      mogh_error::Error::from(anyhow!(
+        "Failed to find filesystem with given parameters."
+      ))
+      .status_code(StatusCode::NOT_FOUND),
+    )
+  }
+}
+
+/// Whether the filesystem with the id is archived (false for an
+/// active or unknown one): whether the node reads serving archived
+/// rows to admins only count a node on it as archived (see
+/// [crate::permission::hide_archived]).
+pub async fn is_archived(
+  id: &FilesystemId,
+) -> mogh_error::Result<bool> {
+  Ok(
+    sqlx::query_scalar::<_, bool>(
+      "SELECT EXISTS (
+         SELECT 1 FROM filesystems
+         WHERE id = $1 AND archived IS NOT NULL)",
+    )
+    .bind(id_uuid(id)?)
+    .fetch_one(pool())
+    .await
+    .context("Failed to query database for filesystem")?,
+  )
+}
+
+/// The filesystems among `ids` that are archived (`archived`) or
+/// active (`!archived`), in no particular order.
+pub async fn ids_in_state(
+  ids: &[uuid::Uuid],
+  archived: bool,
+) -> mogh_error::Result<Vec<uuid::Uuid>> {
+  sqlx::query_scalar(
+    "SELECT id FROM filesystems
+     WHERE id = ANY($1) AND (archived IS NOT NULL) = $2",
+  )
+  .bind(ids)
+  .bind(archived)
+  .fetch_all(pool())
+  .await
+  .context("Failed to look up filesystems by archived state")
+  .map_err(Into::into)
+}
+
+/// The archived filesystems a reference (id or name) names: several
+/// can share a name once archived. A reference that is some
+/// filesystem's id names that one only, whatever other names spell
+/// it (the id wins, as in [get_filesystem]).
+pub async fn archived_ids_by_reference(
+  id_or_name: &str,
+) -> mogh_error::Result<Vec<FilesystemId>> {
+  use cicada_client::entities::typeid::ResourceId as _;
+  let ids = sqlx::query_scalar::<_, uuid::Uuid>(
+    "SELECT id FROM filesystems
+     WHERE archived IS NOT NULL
+       AND (id = $1 OR (
+         name = $2
+         AND NOT EXISTS(SELECT 1 FROM filesystems WHERE id = $1)
+       ))",
+  )
+  .bind(maybe_id::<FilesystemId>(id_or_name))
+  .bind(id_or_name)
+  .fetch_all(pool())
+  .await
+  .context("Failed to query archived filesystems")?;
+  Ok(
+    ids
+      .into_iter()
+      .map(|id| FilesystemId::from_u128(id.as_u128()))
+      .collect(),
+  )
+}
+
 /// Create the filesystem, its (already normalized and verified)
 /// source fields included.
 pub async fn create_filesystem(
@@ -414,27 +522,61 @@ pub async fn update_filesystem(
 }
 
 /// Archive-before-delete: an already archived filesystem is deleted
-/// for real (cascading its nodes), an active one is archived.
-pub async fn delete_filesystem(
+/// for real (cascading its nodes) as `purge` allows (see [Purge]:
+/// an admin's delete purges, anyone else's is refused), an active
+/// one is archived.
+pub async fn delete_filesystem_with(
   id: FilesystemId,
+  purge: Purge,
 ) -> mogh_error::Result<FilesystemRecord> {
-  batch_delete_filesystems(vec![id])
+  batch_delete_filesystems_with(vec![id], purge)
     .await?
     .pop()
     .context("No Filesystem matching given ID")
     .status_code(StatusCode::NOT_FOUND)
 }
 
-/// See [delete_filesystem]: already archived ids are deleted for
-/// real, active ids are archived, in one transaction.
-pub async fn batch_delete_filesystems(
+/// [delete_filesystem_with] as an admin's delete (purging an
+/// archived filesystem): the fixture for tests.
+#[cfg(test)]
+pub async fn delete_filesystem(
+  id: FilesystemId,
+) -> mogh_error::Result<FilesystemRecord> {
+  delete_filesystem_with(id, Purge::Allowed).await
+}
+
+/// See [delete_filesystem_with]: already archived ids are deleted
+/// for real as `purge` allows (a batch by a client that may not
+/// purge leaves them out), active ids are archived, in one
+/// transaction. Short of purging, the rows are locked first (in id
+/// order, FOR NO KEY UPDATE like the archive itself, so node
+/// inserts checking their filesystem key are not held up), and the
+/// decision is made on their state under the lock.
+pub async fn batch_delete_filesystems_with(
   ids: Vec<FilesystemId>,
+  purge: Purge,
 ) -> mogh_error::Result<Vec<FilesystemRecord>> {
-  let ids = ids_uuid(&ids)?;
+  let mut ids = ids_uuid(&ids)?;
   let mut tx = pool()
     .begin()
     .await
     .context("Failed to begin database transaction")?;
+  if purge != Purge::Allowed {
+    let locked: Vec<(uuid::Uuid, String, bool)> = sqlx::query_as(
+      "SELECT id, name, archived IS NOT NULL FROM filesystems
+       WHERE id = ANY($1) ORDER BY id FOR NO KEY UPDATE",
+    )
+    .bind(&ids)
+    .fetch_all(&mut *tx)
+    .await
+    .context("Failed to lock filesystems")?;
+    ids.clear();
+    for (id, name, archived) in locked {
+      if purge.acts_on(archived, &format!("Filesystem '{name}'"))? {
+        ids.push(id);
+      }
+    }
+  }
   let affected = archive_or_purge(
     &mut tx,
     "filesystems",
@@ -448,6 +590,15 @@ pub async fn batch_delete_filesystems(
     .await
     .context("Failed to commit filesystem delete transaction")?;
   Ok(affected)
+}
+
+/// [batch_delete_filesystems_with] as an admin's batch (purging the
+/// archived filesystems): the fixture for tests.
+#[cfg(test)]
+pub async fn batch_delete_filesystems(
+  ids: Vec<FilesystemId>,
+) -> mogh_error::Result<Vec<FilesystemRecord>> {
+  batch_delete_filesystems_with(ids, Purge::Allowed).await
 }
 
 /// Restore an archived filesystem, renaming it with a ` (restored)`

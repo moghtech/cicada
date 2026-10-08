@@ -603,7 +603,7 @@ CREATE TABLE devices (
   -- its created_at, in seconds. 0: never expires. The write layer
   -- keeps nonzero values at an hour or more.
   key_max_age_secs BIGINT NOT NULL DEFAULT 0
-    CHECK (key_max_age_secs >= 0),
+    CONSTRAINT devices_key_max_age_nonneg CHECK (key_max_age_secs >= 0),
   -- When key_max_age_secs last changed: a key's expiry counts from
   -- the later of its created_at and this, so a change never
   -- expires a key at once (and gives an expired one a fresh
@@ -647,7 +647,8 @@ CREATE TABLE onboarding_keys (
   cidr_whitelist TEXT[] NOT NULL DEFAULT '{}',
   -- The key_max_age_secs of the devices it onboards.
   device_key_max_age_secs BIGINT NOT NULL DEFAULT 0
-    CHECK (device_key_max_age_secs >= 0),
+    CONSTRAINT onboarding_keys_device_key_max_age_nonneg
+      CHECK (device_key_max_age_secs >= 0),
   created_at  TIMESTAMPTZ NOT NULL,
   updated_at  TIMESTAMPTZ NOT NULL
 );
@@ -936,9 +937,11 @@ CREATE TABLE nodes (
   created_at      TIMESTAMPTZ NOT NULL,
   updated_at      TIMESTAMPTZ NOT NULL,
   UNIQUE (filesystem, inode),
-  CHECK ((data_key IS NULL) = (data_data IS NULL)
-     AND (data_key IS NULL) = (data_key_nonce IS NULL)
-     AND (data_key IS NULL) = (data_data_nonce IS NULL)),
+  CONSTRAINT nodes_data_envelope CHECK (
+    (data_key IS NULL) = (data_data IS NULL)
+    AND (data_key IS NULL) = (data_key_nonce IS NULL)
+    AND (data_key IS NULL) = (data_data_nonce IS NULL)
+  ),
   -- A data envelope always names the key that decrypts it, and a
   -- key is only ever pinned together with one. Only files hold
   -- data.
@@ -967,12 +970,14 @@ CREATE INDEX nodes_encryption_key
 
 -- The per-filesystem `unrotated_nodes` count (nodes holding data
 -- under a key other than the filesystem's) and the
--- filesystem-wide rotation listing: index-only over the
--- envelope-holding nodes of a filesystem, instead of a heap fetch
--- per node for every listed filesystem. The predicate names the key,
--- not the envelope (the same rows, by nodes_data_keyed): data_data
--- changes on every content write, and a predicate column would make
--- all of them non-HOT updates touching every index on the table.
+-- filesystem-wide rotation listing: index-only, instead of a heap
+-- fetch per node for every listed filesystem. The count reads the
+-- two ranges below and above the filesystem's key, which hold just
+-- the unrotated nodes (db/query/filesystem.rs). The predicate names
+-- the key, not the envelope (the same rows, by nodes_data_keyed):
+-- data_data changes on every content write, and a predicate column
+-- would make all of them non-HOT updates touching every index on
+-- the table.
 CREATE INDEX nodes_fs_key
   ON nodes(filesystem, encryption_key)
   WHERE encryption_key IS NOT NULL;
@@ -1022,7 +1027,7 @@ CREATE TABLE inode_counters (
 CREATE TABLE environments (
   id              UUID PRIMARY KEY,
   -- The leaf name, unique among active siblings (through `path`).
-  -- Validated at the api boundary (api/write/names.rs): a single
+  -- Validated at the api boundary (names.rs): a single
   -- path component (not empty, not `.` / `..`, no `/` or NUL),
   -- without the separators of the environment list / spec grammars.
   name            TEXT NOT NULL,
@@ -1054,7 +1059,8 @@ CREATE TABLE environments (
   archived        TIMESTAMPTZ,
   created_at      TIMESTAMPTZ NOT NULL,
   updated_at      TIMESTAMPTZ NOT NULL,
-  CHECK (parent IS NULL OR parent <> id)
+  CONSTRAINT environments_not_own_parent
+    CHECK (parent IS NULL OR parent <> id)
 );
 
 -- Paths only unique among active environments (sibling-scoped
@@ -1093,9 +1099,11 @@ CREATE TABLE secrets (
   archived        TIMESTAMPTZ,
   created_at      TIMESTAMPTZ NOT NULL,
   updated_at      TIMESTAMPTZ NOT NULL,
-  CHECK ((data_key IS NULL) = (data_data IS NULL)
-     AND (data_key IS NULL) = (data_key_nonce IS NULL)
-     AND (data_key IS NULL) = (data_data_nonce IS NULL)),
+  CONSTRAINT secrets_data_envelope CHECK (
+    (data_key IS NULL) = (data_data IS NULL)
+    AND (data_key IS NULL) = (data_key_nonce IS NULL)
+    AND (data_key IS NULL) = (data_data_nonce IS NULL)
+  ),
   -- A data envelope always names the key that decrypts it, and a
   -- key is only ever pinned together with one.
   CONSTRAINT secrets_data_keyed CHECK (
@@ -1152,27 +1160,57 @@ CREATE TABLE checkpoints (
   -- the request's `checkpoint` override) kept; sourced filesystems
   -- write none.
   version         INTEGER NOT NULL,
-  encryption_key  UUID NOT NULL REFERENCES encryption_keys(id) ON DELETE RESTRICT,
-  data_key         TEXT NOT NULL,
-  data_key_nonce   TEXT NOT NULL,
-  data_data        TEXT NOT NULL,
-  data_data_nonce  TEXT NOT NULL,
+  -- The data envelope (its own, with the checkpoint's id as
+  -- associated data) and the key it is wrapped under. Cleared,
+  -- with the key, on a destroyed version's tombstone.
+  encryption_key  UUID REFERENCES encryption_keys(id) ON DELETE RESTRICT,
+  data_key         TEXT,
+  data_key_nonce   TEXT,
+  data_data        TEXT,
+  data_data_nonce  TEXT,
+  -- Set when the Vault compatible API destroys the version
+  -- (`destroy/`): the row stays as a tombstone, so the version keeps
+  -- its number and shows in the secret's KV metadata as destroyed,
+  -- like on Vault, while its data (and with it the hold on its
+  -- encryption key) is gone for good. Tombstones serve the Vault
+  -- version reads and metadata only: the native checkpoint reads,
+  -- listings, updates and deletes leave them out, and purging the
+  -- target removes them with the rest of its chain. Never the
+  -- target's newest checkpoint (destroy refuses the current
+  -- version).
+  destroyed_at    TIMESTAMPTZ,
   created_at      TIMESTAMPTZ NOT NULL,
   updated_at      TIMESTAMPTZ NOT NULL,
-  CHECK ((node_id IS NULL) <> (secret_id IS NULL))
+  CONSTRAINT checkpoints_one_target
+    CHECK ((node_id IS NULL) <> (secret_id IS NULL)),
+  -- A live checkpoint holds its whole envelope and key, a tombstone
+  -- none of it.
+  CONSTRAINT checkpoints_destroyed_no_data CHECK (
+    CASE WHEN destroyed_at IS NULL
+      THEN num_nulls(encryption_key, data_key, data_key_nonce,
+        data_data, data_data_nonce) = 0
+      ELSE num_nonnulls(encryption_key, data_key, data_key_nonce,
+        data_data, data_data_nonce) = 0
+    END
+  )
 );
 
 -- list_checkpoints orders by created_at DESC within a target by
 -- default (with LIMIT/OFFSET pagination), so the target indexes
 -- carry the sort.
 -- The checkpoint history of a node / secret reads in index order.
+-- Partial: a row has one target, and the other target's index
+-- would take a NULL entry for it (on the table every data write
+-- grows).
 CREATE INDEX checkpoints_node
-  ON checkpoints(node_id, created_at DESC);
+  ON checkpoints(node_id, created_at DESC) WHERE node_id IS NOT NULL;
 CREATE INDEX checkpoints_secret
-  ON checkpoints(secret_id, created_at DESC);
+  ON checkpoints(secret_id, created_at DESC)
+  WHERE secret_id IS NOT NULL;
 
-CREATE INDEX checkpoints_name_trgm
-  ON checkpoints USING GIN (name gin_trgm_ops);
+-- No trigram index on name: ListCheckpoints lists one target's
+-- checkpoints, which the target index narrows before the terms
+-- filter, and nothing searches checkpoint names across targets.
 
 -- Serves the RESTRICT FK check on key purge, the in-use check,
 -- and the rotation listings — checkpoints is the table that grows
@@ -1183,9 +1221,10 @@ CREATE INDEX checkpoints_encryption_key
 -- Versions are unique within a target's chain, and stable:
 -- deleting a checkpoint must never renumber the ones after it
 -- (Vault clients cache version numbers), so the trigger below only
--- ever counts up from the current MAX. The deletes (native and
--- Vault destroy) refuse a target's newest checkpoint, so the MAX
--- never rewinds either; only purging the target drops it.
+-- ever counts up from the current MAX (destroyed versions'
+-- tombstones included). The native deletes and Vault destroy refuse
+-- a target's newest checkpoint, so the MAX never rewinds either;
+-- only purging the target drops it.
 CREATE UNIQUE INDEX checkpoints_secret_version
   ON checkpoints(secret_id, version) WHERE secret_id IS NOT NULL;
 CREATE UNIQUE INDEX checkpoints_node_version
@@ -1401,7 +1440,8 @@ CREATE INDEX secret_mappings_name_trgm
 -- envelope under the app key like users' TOTP secrets, and moved
 -- with them when the app key changes.
 CREATE TABLE supporter_key (
-  id               INTEGER PRIMARY KEY CHECK (id = 1),
+  id               INTEGER PRIMARY KEY
+    CONSTRAINT supporter_key_singleton CHECK (id = 1),
   encryption_key   UUID NOT NULL REFERENCES encryption_keys(id) ON DELETE RESTRICT,
   data_key         TEXT NOT NULL,
   data_key_nonce   TEXT NOT NULL,
@@ -1420,7 +1460,8 @@ CREATE TABLE supporter_key (
 -- is in it as a data url, up to about 350 KB). It outlives the key:
 -- the UI shows it only for a key it verified.
 CREATE TABLE supporter_branding (
-  id          INTEGER PRIMARY KEY CHECK (id = 1),
+  id          INTEGER PRIMARY KEY
+    CONSTRAINT supporter_branding_singleton CHECK (id = 1),
   branding    JSONB NOT NULL,
   created_at  TIMESTAMPTZ NOT NULL,
   updated_at  TIMESTAMPTZ NOT NULL
@@ -1442,7 +1483,7 @@ CREATE TABLE logs (
   -- Deletes of archivable resources record 'Archive' when the
   -- request archived the resource (the first stage of the
   -- two-stage delete) and 'Delete' when it removed one
-  -- permanently, decided at record time in api/audit.rs. 'Login'
+  -- permanently, decided at record time in audit.rs. 'Login'
   -- rows are the logins the auth server reports (auth/audit.rs).
   operation    TEXT NOT NULL CHECK (operation IN
     ('Read', 'Create', 'Update', 'Archive', 'Delete', 'Login')),
@@ -1649,7 +1690,8 @@ WHERE read_window IS NOT NULL;
 -- periphery surfaces node updated_at as file mtime). Node / secret
 -- updated_at is also periphery's content cache key and a
 -- GetEnvironmentsFingerprint input, so every content write must
--- move it.
+-- move it, and a rewrap, which changes no content, must not (see
+-- envelope_bump_updated_at below).
 
 CREATE FUNCTION bump_updated_at() RETURNS trigger
 LANGUAGE plpgsql AS $$
@@ -1782,18 +1824,67 @@ $$;
 CREATE TRIGGER filesystems_updated_at
   BEFORE UPDATE ON filesystems
   FOR EACH ROW EXECUTE FUNCTION filesystems_bump_updated_at();
-CREATE TRIGGER nodes_updated_at
-  BEFORE UPDATE ON nodes
-  FOR EACH ROW EXECUTE FUNCTION bump_updated_at();
 CREATE TRIGGER environments_updated_at
   BEFORE UPDATE ON environments
   FOR EACH ROW EXECUTE FUNCTION bump_updated_at();
+-- The envelope tables (nodes, secrets, checkpoints) bump updated_at
+-- on every UPDATE but a rewrap: moving a row's envelope onto another
+-- master key (the key rotations' rewrap_data_key_if, key-wide,
+-- filesystem / environment wide, moved subtrees and the checkpoints
+-- moving with their file or secret, and UpdateCheckpointEncryptionKey)
+-- writes a new wrapped data key over the same ciphertext. The
+-- contents are unchanged, so it is no modification: a bump would
+-- have devices refetch every rotated file and secret, and move the
+-- environments' fingerprints, for nothing. A rewrap is told apart
+-- without reading the data: the wrapped data key changes while the
+-- ciphertext's nonce does not (every encryption of contents, a
+-- content write or an envelope key rotation re-encrypting them,
+-- draws a fresh data key and nonce), and no other column changes.
+-- The rows are compared as copies with the envelope's key half, the
+-- ciphertext and updated_at cleared: a comparison including the
+-- ciphertext would detoast it (a whole file, per rewrapped row).
+-- Every other UPDATE bumps, one changing nothing included.
+CREATE FUNCTION envelope_bump_updated_at() RETURNS trigger
+LANGUAGE plpgsql AS
+$$
+DECLARE
+  new_row RECORD;
+  old_row RECORD;
+BEGIN
+  IF NEW.data_key IS DISTINCT FROM OLD.data_key
+     AND NEW.data_data_nonce IS NOT DISTINCT FROM OLD.data_data_nonce
+  THEN
+    new_row := NEW;
+    old_row := OLD;
+    new_row.updated_at := NULL;
+    old_row.updated_at := NULL;
+    new_row.encryption_key := NULL;
+    old_row.encryption_key := NULL;
+    new_row.data_key := NULL;
+    old_row.data_key := NULL;
+    new_row.data_key_nonce := NULL;
+    old_row.data_key_nonce := NULL;
+    new_row.data_data := NULL;
+    old_row.data_data := NULL;
+    IF new_row IS NOT DISTINCT FROM old_row THEN
+      NEW.updated_at = OLD.updated_at;
+      RETURN NEW;
+    END IF;
+  END IF;
+  NEW.updated_at = now();
+  RETURN NEW;
+END
+$$;
+
+CREATE TRIGGER nodes_updated_at
+  BEFORE UPDATE ON nodes
+  FOR EACH ROW EXECUTE FUNCTION envelope_bump_updated_at();
 CREATE TRIGGER secrets_updated_at
   BEFORE UPDATE ON secrets
-  FOR EACH ROW EXECUTE FUNCTION bump_updated_at();
+  FOR EACH ROW EXECUTE FUNCTION envelope_bump_updated_at();
 CREATE TRIGGER checkpoints_updated_at
   BEFORE UPDATE ON checkpoints
-  FOR EACH ROW EXECUTE FUNCTION bump_updated_at();
+  FOR EACH ROW EXECUTE FUNCTION envelope_bump_updated_at();
 CREATE TRIGGER policies_updated_at
   BEFORE UPDATE ON policies
   FOR EACH ROW EXECUTE FUNCTION bump_updated_at();

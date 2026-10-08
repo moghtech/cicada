@@ -246,6 +246,19 @@ pub async fn get_policy(
   .and_then(|row| policy_record(&row))
 }
 
+/// The groups of each of the policies among `ids` (unknown ids are
+/// simply absent).
+pub async fn groups_of(
+  ids: &[Uuid],
+) -> mogh_error::Result<Vec<Vec<String>>> {
+  sqlx::query_scalar("SELECT groups FROM policies WHERE id = ANY($1)")
+    .bind(ids)
+    .fetch_all(pool())
+    .await
+    .context("Failed to query the groups of policies")
+    .map_err(Into::into)
+}
+
 pub async fn create_policy(
   body: CreatePolicy,
 ) -> mogh_error::Result<PolicyRecord> {

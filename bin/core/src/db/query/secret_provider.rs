@@ -9,16 +9,13 @@ use cicada_client::{
     },
   },
 };
-use mogh_error::{
-  AddStatusCode, StatusCode,
-  anyhow::{Context as _, anyhow},
-};
+use mogh_error::{AddStatusCode, StatusCode, anyhow::Context as _};
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
+use super::credential::ProviderTable;
 use crate::db::sql::{
-  archive_or_purge, free_restored_name, i64_field, id_uuid, ids_uuid,
-  parse_id,
+  archive_or_purge, i64_field, id_uuid, ids_uuid, parse_id,
 };
 use crate::db::{
   pool,
@@ -255,17 +252,15 @@ pub async fn update_secret_provider(
       .await?;
     }
     UpdateCredential::File => {
-      provider = sqlx::query(
-        "UPDATE secret_providers SET encryption_key = NULL, \
-        credential_key = NULL, credential_key_nonce = NULL, \
-        credential_data = NULL, credential_data_nonce = NULL \
-        WHERE id = $1 RETURNING *",
-      )
-      .bind(id)
-      .fetch_one(&mut *tx)
-      .await
-      .context("Failed to clear secret provider credential")
-      .map(|row| secret_provider_record(&row))??;
+      provider = secret_provider_record(
+        &super::credential::clear_credential(
+          &mut tx,
+          ProviderTable::Secret,
+          id,
+          "",
+        )
+        .await?,
+      )?;
     }
   }
   tx.commit()
@@ -290,23 +285,16 @@ pub async fn get_secret_provider_credential_with_key(
   Option<EncryptionKeyId>,
   Option<EncryptedData>,
 )> {
-  let row = sqlx::query(
-    "SELECT encryption_key, credential_key, credential_key_nonce, \
-    credential_data, credential_data_nonce \
-    FROM secret_providers WHERE id = $1",
+  super::credential::credential_with_key(
+    ProviderTable::Secret,
+    id_uuid(id)?,
   )
-  .bind(id_uuid(id)?)
-  .fetch_optional(pool())
   .await
-  .context("Failed to query secret provider credential")?
-  .context("No secret provider found with given ID")
-  .status_code(StatusCode::NOT_FOUND)?;
-  Ok(crate::db::row::keyed_credential(&row)?)
 }
 
 /// Store the (encrypted) inline credential under the key, guarded
 /// on the envelope it replaces (the key rotation's
-/// compare-and-swap, see `query::secret::update_secret_data_if`):
+/// compare-and-swap, see `query::data_key::rewrap_data_key_if`):
 /// it lands only while the row still holds the wrapped credential
 /// DEK `expected_credential_key`. Returns whether it landed.
 ///
@@ -319,26 +307,14 @@ pub async fn update_secret_provider_credential_if(
   credential: EncryptedData,
   expected_credential_key: &str,
 ) -> mogh_error::Result<bool> {
-  Ok(
-    sqlx::query(
-      "UPDATE secret_providers SET encryption_key = $2, \
-      credential_key = $3, credential_key_nonce = $4, \
-      credential_data = $5, credential_data_nonce = $6 \
-      WHERE id = $1 AND credential_key = $7",
-    )
-    .bind(id_uuid(id)?)
-    .bind(id_uuid(encryption_key)?)
-    .bind(credential.key)
-    .bind(credential.key_nonce)
-    .bind(credential.data)
-    .bind(credential.data_nonce)
-    .bind(expected_credential_key)
-    .execute(pool())
-    .await
-    .context("Failed to rotate secret provider credential")?
-    .rows_affected()
-      > 0,
+  super::credential::store_credential_if(
+    ProviderTable::Secret,
+    id_uuid(id)?,
+    encryption_key,
+    credential,
+    expected_credential_key,
   )
+  .await
 }
 
 async fn set_credential_columns<'e, E>(
@@ -441,52 +417,12 @@ pub async fn restore_secret_provider_on(
   tx: &mut Transaction<'_, Postgres>,
   id: SecretProviderId,
 ) -> mogh_error::Result<SecretProviderRecord> {
-  let id = id_uuid(&id)?;
-  let provider = sqlx::query(
-    "SELECT * FROM secret_providers WHERE id = $1 FOR UPDATE",
+  secret_provider_record(
+    &super::credential::restore_provider_on(
+      tx,
+      ProviderTable::Secret,
+      id_uuid(&id)?,
+    )
+    .await?,
   )
-  .bind(id)
-  .fetch_optional(&mut **tx)
-  .await
-  .context("Failed to query secret provider")?
-  .as_ref()
-  .map(secret_provider_record)
-  .context("No SecretProvider matching given ID")
-  .status_code(StatusCode::NOT_FOUND)??;
-  if provider.archived.is_none() {
-    return Err(
-      mogh_error::Error::from(anyhow!(
-        "Secret provider is not archived"
-      ))
-      .status_code(StatusCode::BAD_REQUEST),
-    );
-  }
-  // The key its credential is encrypted under may have been
-  // archived after it (409 until restored).
-  super::encryption_key::ensure_key_active(
-    tx,
-    provider.encryption_key.as_ref(),
-  )
-  .await?;
-
-  let name = free_restored_name(
-    tx,
-    "secret_providers",
-    "",
-    |query| query,
-    &provider.name,
-  )
-  .await?;
-
-  let restored = sqlx::query(
-    "UPDATE secret_providers SET archived = NULL, name = $2 \
-    WHERE id = $1 RETURNING *",
-  )
-  .bind(id)
-  .bind(&name)
-  .fetch_one(&mut **tx)
-  .await
-  .context("Failed to restore secret provider")
-  .map(|row| secret_provider_record(&row))??;
-  Ok(restored)
 }

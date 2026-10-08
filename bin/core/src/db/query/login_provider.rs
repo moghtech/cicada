@@ -13,6 +13,7 @@ use mogh_error::{
 use sqlx::postgres::PgRow;
 use uuid::Uuid;
 
+use super::credential::ProviderTable;
 use crate::db::{
   pool,
   row::{
@@ -220,7 +221,10 @@ pub async fn update_login_provider(
     .status_code(StatusCode::NOT_FOUND)?
 }
 
-/// The stored client secret envelope, if set.
+/// The stored client secret envelope, if set. Test fixtures only:
+/// a move reads it with its key
+/// ([get_login_provider_credential_with_key]).
+#[cfg(test)]
 pub async fn get_login_provider_credential(
   id: &LoginProviderId,
 ) -> mogh_error::Result<Option<EncryptedData>> {
@@ -236,23 +240,16 @@ pub async fn get_login_provider_credential_with_key(
   Option<EncryptionKeyId>,
   Option<EncryptedData>,
 )> {
-  let row = sqlx::query(
-    "SELECT encryption_key, credential_key, credential_key_nonce, \
-    credential_data, credential_data_nonce \
-    FROM login_providers WHERE id = $1",
+  super::credential::credential_with_key(
+    ProviderTable::Login,
+    id_uuid(id)?,
   )
-  .bind(id_uuid(id)?)
-  .fetch_optional(pool())
   .await
-  .context("Failed to query login provider credential")?
-  .context("No login provider found with given ID")
-  .status_code(StatusCode::NOT_FOUND)?;
-  Ok(crate::db::row::keyed_credential(&row)?)
 }
 
 /// Store the (encrypted) client secret under the key, guarded on
 /// the envelope it replaces (the key rotation's compare-and-swap,
-/// see `query::secret::update_secret_data_if`): it lands only
+/// see `query::data_key::rewrap_data_key_if`): it lands only
 /// while the row still holds the wrapped DEK
 /// `expected_credential_key`. Returns whether it landed.
 pub async fn update_login_provider_credential_if(
@@ -261,26 +258,14 @@ pub async fn update_login_provider_credential_if(
   credential: EncryptedData,
   expected_credential_key: &str,
 ) -> mogh_error::Result<bool> {
-  Ok(
-    sqlx::query(
-      "UPDATE login_providers SET encryption_key = $2, \
-      credential_key = $3, credential_key_nonce = $4, \
-      credential_data = $5, credential_data_nonce = $6 \
-      WHERE id = $1 AND credential_key = $7",
-    )
-    .bind(id_uuid(id)?)
-    .bind(id_uuid(encryption_key)?)
-    .bind(credential.key)
-    .bind(credential.key_nonce)
-    .bind(credential.data)
-    .bind(credential.data_nonce)
-    .bind(expected_credential_key)
-    .execute(pool())
-    .await
-    .context("Failed to rotate login provider credential")?
-    .rows_affected()
-      > 0,
+  super::credential::store_credential_if(
+    ProviderTable::Login,
+    id_uuid(id)?,
+    encryption_key,
+    credential,
+    expected_credential_key,
   )
+  .await
 }
 
 /// Login providers whose client secret is encrypted with the key.

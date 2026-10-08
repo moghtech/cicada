@@ -1,7 +1,9 @@
 pub mod api_key;
 pub mod api_token;
 pub mod checkpoint;
+pub mod credential;
 pub mod dashboard;
+pub mod data_key;
 pub mod device;
 pub mod encryption_key;
 pub mod environment;
@@ -14,6 +16,7 @@ pub mod log;
 pub mod login_provider;
 pub mod node;
 pub mod onboarding_key;
+pub mod owned_credential;
 pub mod policy;
 pub mod recovery_key;
 pub mod search;

@@ -1,7 +1,9 @@
-//! Mapping from Postgres rows to the client entity types.
+//! Mapping from Postgres rows to the client entity types, and to
+//! Core's own [records](crate::db::records).
 //!
 //! These live here (not as trait impls) because both sqlx's traits and
-//! the entity types are foreign to this crate.
+//! the entity types are foreign to this crate (the records follow
+//! suit).
 
 use chrono::{DateTime, Utc};
 use cicada_client::entities::typeid::ResourceId;
@@ -9,10 +11,7 @@ use cicada_client::entities::{
   EncryptedData, Iso8601Timestamp,
   api_key::{ApiKeyId, ApiKeyRecord},
   api_token::{ApiTokenId, ApiTokenRecord},
-  checkpoint::{
-    CheckpointId, CheckpointListItem, CheckpointRecord,
-    CheckpointTarget,
-  },
+  checkpoint::{CheckpointId, CheckpointListItem, CheckpointTarget},
   device::{DeviceId, DevicePublicKey, DeviceRecord},
   encryption_key::{EncryptionKeyId, EncryptionKeyRecord},
   environment::{
@@ -31,15 +30,15 @@ use cicada_client::entities::{
     actor_id_prefix,
   },
   login_provider::{LoginProviderId, LoginProviderRecord},
-  node::{ArchivedNodeListItem, NodeId, NodeListItem, NodeRecord},
+  node::{ArchivedNodeListItem, NodeId, NodeListItem},
   onboarding_key::{OnboardingKeyId, OnboardingKeyRecord},
   policy::{PolicyId, PolicyRecord},
   recovery_key::{RecoveryKeyId, RecoveryKeyRecord},
-  secret::{SecretId, SecretListItem, SecretRecord},
+  secret::{SecretId, SecretListItem},
   secret_mapping::{SecretMappingId, SecretMappingRecord},
   secret_provider::{SecretProviderId, SecretProviderRecord},
   signing_key::{SigningKeyId, SigningKeyRecord},
-  user::{UserId, UserListItem, UserRecord, UserWorkload},
+  user::{UserId, UserListItem, UserWorkload},
 };
 use mogh_auth_client::config::{
   ExternalLoginProvider, ExternalLoginProviderConfig,
@@ -48,6 +47,10 @@ use mogh_auth_client::config::{
 use mogh_error::anyhow::{Context as _, anyhow};
 use sqlx::{Row as _, postgres::PgRow};
 use uuid::Uuid;
+
+use crate::db::records::{
+  CheckpointRecord, NodeRecord, SecretRecord, UserRecord,
+};
 
 /// Reads a UUID id column as its typed, TypeID formatted id.
 pub(crate) fn get_id<T: ResourceId>(
@@ -65,6 +68,34 @@ fn get_opt_id<T: ResourceId>(
     r.try_get::<Option<Uuid>, _>(col)?
       .map(|id| T::from_u128(id.as_u128())),
   )
+}
+
+/// An enum stored as its name (the schema's `IN (...)` CHECKs keep
+/// the column to the variants): `col` parsed as `T`.
+fn get_enum<T>(r: &PgRow, col: &str) -> mogh_error::Result<T>
+where
+  T: std::str::FromStr,
+  T::Err: std::error::Error + Send + Sync + 'static,
+{
+  parse_enum(&r.try_get::<String, _>(col)?)
+}
+
+/// [get_enum] for a value already read (eg. from a nullable
+/// column). A name outside `T` is a corrupt row, so the error names
+/// the type (`Invalid NodeKind in database`) rather than blaming the
+/// request.
+fn parse_enum<T>(value: &str) -> mogh_error::Result<T>
+where
+  T: std::str::FromStr,
+  T::Err: std::error::Error + Send + Sync + 'static,
+{
+  Ok(value.parse().with_context(|| {
+    let name = std::any::type_name::<T>();
+    format!(
+      "Invalid {} in database",
+      name.rsplit("::").next().unwrap_or(name)
+    )
+  })?)
 }
 
 pub fn get_ts(
@@ -186,10 +217,7 @@ pub fn external_login_record(
     id: get_id::<ExternalLoginId>(r, "id")?,
     user: get_id::<UserId>(r, "user_id")?,
     provider_id: r.try_get("provider_id")?,
-    kind: r
-      .try_get::<String, _>("kind")?
-      .parse()
-      .context("Invalid ExternalLoginKind in database")?,
+    kind: get_enum(r, "kind")?,
     external_id: r.try_get("external_id")?,
     groups: r.try_get("groups")?,
     admin: r.try_get("admin")?,
@@ -415,14 +443,8 @@ pub fn encryption_key_record(
   Ok(EncryptionKeyRecord {
     id: get_id::<EncryptionKeyId>(r, "id")?,
     name: r.try_get("name")?,
-    kind: r
-      .try_get::<String, _>("kind")?
-      .parse()
-      .context("Invalid EncryptionKeyKind in database")?,
-    cipher: r
-      .try_get::<String, _>("cipher")?
-      .parse()
-      .context("Invalid EncryptionKeyCipher in database")?,
+    kind: get_enum(r, "kind")?,
+    cipher: get_enum(r, "cipher")?,
     key: r.try_get("key")?,
     path: r.try_get("path")?,
     provider: get_opt_id::<KeyProviderId>(r, "provider")?,
@@ -471,23 +493,15 @@ pub fn filesystem_record(
   Ok(FilesystemRecord {
     id: get_id::<FilesystemId>(r, "id")?,
     name: r.try_get("name")?,
-    checkpointing: r
-      .try_get::<String, _>("checkpointing")?
-      .parse()
-      .context(
-      "Invalid CheckpointingMode in database",
-    )?,
-    interpolation: r
-      .try_get::<String, _>("interpolation")?
-      .parse()
-      .context(
-      "Invalid InterpolationMode in database",
-    )?,
+    checkpointing: get_enum(r, "checkpointing")?,
+    interpolation: get_enum(r, "interpolation")?,
     encryption_key: get_opt_id::<EncryptionKeyId>(
       r,
       "encryption_key",
     )?,
     unrotated_nodes,
+    // Per client: the api layer fills it (FilesystemAccess::mark).
+    write: false,
     provider: get_opt_id::<FilesystemProviderId>(r, "provider")?,
     repo,
     link,
@@ -530,22 +544,9 @@ pub fn node_list_item(r: &PgRow) -> mogh_error::Result<NodeListItem> {
     parent: r.try_get::<i64, _>("parent")? as u64,
     name: r.try_get("name")?,
     perm: r.try_get::<Option<i32>, _>("perm")?.map(|p| p as u16),
-    kind: r
-      .try_get::<String, _>("kind")?
-      .parse()
-      .context("Invalid NodeKind in database")?,
-    checkpointing: r
-      .try_get::<String, _>("checkpointing")?
-      .parse()
-      .context(
-      "Invalid CheckpointingMode in database",
-    )?,
-    interpolation: r
-      .try_get::<String, _>("interpolation")?
-      .parse()
-      .context(
-      "Invalid InterpolationMode in database",
-    )?,
+    kind: get_enum(r, "kind")?,
+    checkpointing: get_enum(r, "checkpointing")?,
+    interpolation: get_enum(r, "interpolation")?,
     encryption_key: get_opt_id::<EncryptionKeyId>(
       r,
       "encryption_key",
@@ -686,10 +687,7 @@ pub fn filesystem_provider_record(
   Ok(FilesystemProviderRecord {
     id: get_id::<FilesystemProviderId>(r, "id")?,
     name: r.try_get("name")?,
-    kind: r
-      .try_get::<String, _>("kind")?
-      .parse()
-      .context("Invalid FilesystemProviderKind in database")?,
+    kind: get_enum(r, "kind")?,
     endpoint: r.try_get("endpoint")?,
     credential_id: r.try_get("credential_id")?,
     poll_interval_secs: r.try_get::<i64, _>("poll_interval_secs")?
@@ -718,10 +716,7 @@ pub fn key_provider_record(
   Ok(KeyProviderRecord {
     id: get_id::<KeyProviderId>(r, "id")?,
     name: r.try_get("name")?,
-    kind: r
-      .try_get::<String, _>("kind")?
-      .parse()
-      .context("Invalid KeyProviderKind in database")?,
+    kind: get_enum(r, "kind")?,
     endpoint: r.try_get("endpoint")?,
     auth_endpoint: r.try_get("auth_endpoint")?,
     kms_id: r.try_get("kms_id")?,
@@ -751,10 +746,7 @@ pub fn secret_provider_record(
   Ok(SecretProviderRecord {
     id: get_id::<SecretProviderId>(r, "id")?,
     name: r.try_get("name")?,
-    kind: r
-      .try_get::<String, _>("kind")?
-      .parse()
-      .context("Invalid SecretProviderKind in database")?,
+    kind: get_enum(r, "kind")?,
     endpoint: r.try_get("endpoint")?,
     auth_endpoint: r.try_get("auth_endpoint")?,
     credential_id: r.try_get("credential_id")?,
@@ -787,10 +779,7 @@ pub fn secret_mapping_record(
     environment_name: r.try_get("environment_name")?,
     provider: get_id::<SecretProviderId>(r, "provider_id")?,
     position: r.try_get::<i64, _>("position")? as u64,
-    mode: r
-      .try_get::<String, _>("mode")?
-      .parse()
-      .context("Invalid SecretMappingMode in database")?,
+    mode: get_enum(r, "mode")?,
     path: r.try_get("path")?,
     field: r.try_get("field")?,
     created_at: get_ts(r, "created_at")?,
@@ -848,10 +837,7 @@ pub fn checkpoint_record(
 
 pub fn log_record(r: &PgRow) -> mogh_error::Result<LogRecord> {
   use cicada_client::entities::typeid::encode;
-  let actor_kind = r
-    .try_get::<String, _>("actor_type")?
-    .parse()
-    .context("Invalid ClientType in database")?;
+  let actor_kind = get_enum(r, "actor_type")?;
   let actor_id = encode(
     actor_id_prefix(actor_kind),
     r.try_get::<Uuid, _>("actor_id")?.as_u128(),
@@ -859,9 +845,9 @@ pub fn log_record(r: &PgRow) -> mogh_error::Result<LogRecord> {
   let target = r
     .try_get::<Option<String>, _>("target_type")?
     .map(|kind| {
-      let kind = kind
-        .parse::<cicada_client::entities::log::LogTargetKind>()
-        .context("Invalid LogTargetKind in database")?;
+      let kind = parse_enum::<
+        cicada_client::entities::log::LogTargetKind,
+      >(&kind)?;
       let id =
         r.try_get::<Option<Uuid>, _>("target_id")?.and_then(|id| {
           kind.id_prefix().map(|prefix| encode(prefix, id.as_u128()))
@@ -908,10 +894,7 @@ pub fn log_record(r: &PgRow) -> mogh_error::Result<LogRecord> {
     .transpose()?;
   Ok(LogRecord {
     id: get_id::<LogId>(r, "id")?,
-    operation: r
-      .try_get::<String, _>("operation")?
-      .parse()
-      .context("Invalid LogOperation in database")?,
+    operation: get_enum(r, "operation")?,
     method: r.try_get("method")?,
     actor: LogActor {
       kind: actor_kind,
@@ -968,4 +951,30 @@ pub fn policy_record(r: &PgRow) -> mogh_error::Result<PolicyRecord> {
     created_at: get_ts(r, "created_at")?,
     updated_at: get_ts(r, "updated_at")?,
   })
+}
+
+#[cfg(test)]
+mod tests {
+  use cicada_client::entities::{log::LogOperation, node::NodeKind};
+
+  use super::parse_enum;
+
+  /// A stored enum name parses to its variant; anything else is a
+  /// corrupt row, reported with the type's bare name.
+  #[test]
+  fn enums_parse_by_name() {
+    assert!(matches!(
+      parse_enum::<NodeKind>("Folder").unwrap(),
+      NodeKind::Folder
+    ));
+    assert_eq!(
+      parse_enum::<LogOperation>("Login").unwrap(),
+      LogOperation::Login
+    );
+    let error = parse_enum::<NodeKind>("Symlink").unwrap_err();
+    assert_eq!(
+      error.error.to_string(),
+      "Invalid NodeKind in database"
+    );
+  }
 }

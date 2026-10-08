@@ -3,15 +3,15 @@ use std::collections::HashSet;
 use cicada_client::{
   api::write::UpdateEncryptionKey,
   entities::{
-    checkpoint::{CheckpointListItem, CheckpointRecord},
+    checkpoint::CheckpointListItem,
     encryption_key::{
       EncryptionKeyCipher, EncryptionKeyId, EncryptionKeyKind,
       EncryptionKeyRecord, EncryptionKeySortBy,
     },
     filesystem::FilesystemRecord,
     key_provider::KeyProviderId,
-    node::{NodeListItem, NodeRecord},
-    secret::{SecretListItem, SecretRecord},
+    node::NodeListItem,
+    secret::SecretListItem,
     secret_provider::SecretProviderRecord,
   },
 };
@@ -29,9 +29,8 @@ use crate::db::{
   pool,
   row::{
     CHECKPOINT_LIST_COLS, NODE_LIST_COLS, SECRET_LIST_COLS,
-    checkpoint_list_item, checkpoint_record, encryption_key_record,
-    filesystem_record, node_list_item, node_record, secret_list_item,
-    secret_provider_record, secret_record,
+    checkpoint_list_item, encryption_key_record, filesystem_record,
+    node_list_item, secret_list_item, secret_provider_record,
   },
   sql::{
     InsertBuilder, Page, Sort, SortKeys, SortWhitelist,
@@ -265,7 +264,8 @@ pub async fn ensure_key_active(
 /// [ensure_keys_active] for a restore of rows of `table` (by id)
 /// holding their key in an `encryption_key` column. With
 /// `checkpoint_column` (`node_id` / `secret_id`), their
-/// checkpoints' keys count too: they come back into use with them.
+/// checkpoints' keys count too: they come back into use with them
+/// (destroyed versions' tombstones hold none).
 pub async fn ensure_restored_keys_active(
   tx: &mut Transaction<'_, Postgres>,
   table: &str,
@@ -276,7 +276,7 @@ pub async fn ensure_restored_keys_active(
     .map(|column| {
       format!(
         " UNION SELECT encryption_key FROM checkpoints \
-        WHERE {column} = ANY($1)"
+        WHERE {column} = ANY($1) AND encryption_key IS NOT NULL"
       )
     })
     .unwrap_or_default();
@@ -377,7 +377,8 @@ pub async fn self_loading_encryption_keys(
 
 /// Whether any encryption key exists at all, archived ones
 /// included: a new install has none, which is when Core creates
-/// the first key ([create_first_key](crate::encryption::create_first_key)).
+/// the first key
+/// ([create_first_key_on_startup](crate::encryption::create_first_key_on_startup)).
 pub async fn any_encryption_key() -> mogh_error::Result<bool> {
   let any = sqlx::query_scalar::<_, bool>(
     "SELECT EXISTS (SELECT 1 FROM encryption_keys)",
@@ -405,6 +406,25 @@ pub async fn is_app_encryption_key(
   .await
   .context("Failed to query whether the key is the app key")?;
   Ok(app)
+}
+
+/// Whether the key holds the kms flag (it serves WrapKey /
+/// UnwrapKey). False for an unknown or malformed id.
+pub async fn is_kms_encryption_key(
+  key: &EncryptionKeyId,
+) -> mogh_error::Result<bool> {
+  let Ok(id) = id_uuid(key) else {
+    return Ok(false);
+  };
+  let kms = sqlx::query_scalar::<_, bool>(
+    "SELECT EXISTS \
+    (SELECT 1 FROM encryption_keys WHERE id = $1 AND is_kms)",
+  )
+  .bind(id)
+  .fetch_one(pool())
+  .await
+  .context("Failed to query whether the key holds the kms flag")?;
+  Ok(kms)
 }
 
 /// Why a key guards the login providers' client secrets: changing
@@ -651,7 +671,7 @@ fn encryption_key_insert(
 }
 
 /// The first encryption key of a new install
-/// ([create_first_key](crate::encryption::create_first_key)):
+/// ([create_first_key_on_startup](crate::encryption::create_first_key_on_startup)):
 /// inserted only while no encryption key exists at all, archived
 /// ones included, which the insert checks itself, so a key created
 /// in between is never robbed of a flag (as
@@ -745,8 +765,23 @@ async fn clear_key_flag(
   Ok(())
 }
 
+/// [update_encryption_key_guarded] without a move guard: the
+/// suites' (and fixtures') updates.
+#[cfg(test)]
 pub async fn update_encryption_key(
   body: UpdateEncryptionKey,
+) -> mogh_error::Result<EncryptionKeyRecord> {
+  update_encryption_key_guarded(body, || Ok(())).await
+}
+
+/// Apply an update in one transaction. `may_move` decides a move
+/// onto another key provider, on the key row locked (`FOR UPDATE`)
+/// for the update: the handler's super-admin gate, again on what
+/// the row holds now rather than on its earlier read. An error
+/// rolls the update back.
+pub async fn update_encryption_key_guarded(
+  body: UpdateEncryptionKey,
+  may_move: impl FnOnce() -> mogh_error::Result<()>,
 ) -> mogh_error::Result<EncryptionKeyRecord> {
   let id = id_uuid(&body.id)?;
   let mut tx = pool()
@@ -763,7 +798,8 @@ pub async fn update_encryption_key(
     match body.provider.as_ref().map(id_uuid).transpose()? {
       Some(target) => {
         let current = sqlx::query_scalar::<_, Option<Uuid>>(
-          "SELECT provider FROM encryption_keys WHERE id = $1",
+          "SELECT provider FROM encryption_keys WHERE id = $1 \
+          FOR UPDATE",
         )
         .bind(id)
         .fetch_optional(&mut *tx)
@@ -773,6 +809,7 @@ pub async fn update_encryption_key(
         if current == Some(target) {
           None
         } else {
+          may_move()?;
           super::key_provider::lock_active_key_provider(
             &mut tx, target,
           )
@@ -1047,58 +1084,6 @@ pub async fn list_checkpoints_by_encryption_key(
   .collect()
 }
 
-/// Full node records holding data encrypted with the key,
-/// for envelope key rotation.
-pub async fn list_node_records_by_encryption_key(
-  id: &EncryptionKeyId,
-) -> mogh_error::Result<Vec<NodeRecord>> {
-  sqlx::query(
-    "SELECT * FROM nodes \
-    WHERE encryption_key = $1 AND data_key IS NOT NULL",
-  )
-  .bind(id_uuid(id)?)
-  .fetch_all(pool())
-  .await
-  .context("Failed to query node records by encryption key")?
-  .iter()
-  .map(node_record)
-  .collect()
-}
-
-/// Full secret records holding data encrypted with the key,
-/// for envelope key rotation.
-pub async fn list_secret_records_by_encryption_key(
-  id: &EncryptionKeyId,
-) -> mogh_error::Result<Vec<SecretRecord>> {
-  query_dyn(format!(
-    "SELECT {} FROM secrets \
-    WHERE encryption_key = $1 AND data_key IS NOT NULL",
-    super::secret::record_cols(),
-  ))
-  .bind(id_uuid(id)?)
-  .fetch_all(pool())
-  .await
-  .context("Failed to query secret records by encryption key")?
-  .iter()
-  .map(secret_record)
-  .collect()
-}
-
-/// Full checkpoint records encrypted with the key,
-/// for envelope key rotation.
-pub async fn list_checkpoint_records_by_encryption_key(
-  id: &EncryptionKeyId,
-) -> mogh_error::Result<Vec<CheckpointRecord>> {
-  sqlx::query("SELECT * FROM checkpoints WHERE encryption_key = $1")
-    .bind(id_uuid(id)?)
-    .fetch_all(pool())
-    .await
-    .context("Failed to query checkpoint records by encryption key")?
-    .iter()
-    .map(checkpoint_record)
-    .collect()
-}
-
 /// Counts of rows re-pointed by [repoint_encryption_key].
 pub struct RepointedCounts {
   pub filesystems: u64,
@@ -1108,7 +1093,10 @@ pub struct RepointedCounts {
 /// Re-points the filesystems / environments whose default key
 /// pointer names the key (they hold no data themselves). Runs in
 /// one transaction so a failure can't leave references split
-/// between the two keys.
+/// between the two keys. `to` must be active (409 otherwise),
+/// checked with its row locked `FOR KEY SHARE` until the commit
+/// ([ensure_keys_active]): an archive of `to` either commits first
+/// or waits, then sees the re-pointed rows as active references.
 ///
 /// Nothing else references a key without data under it: a node /
 /// secret names a key exactly when it holds an envelope
@@ -1125,6 +1113,7 @@ pub async fn repoint_encryption_key(
     .begin()
     .await
     .context("Failed to start transaction")?;
+  ensure_keys_active(&mut tx, &[to]).await?;
   let filesystems = sqlx::query(
     "UPDATE filesystems SET encryption_key = $2 WHERE encryption_key = $1",
   )
@@ -1171,16 +1160,17 @@ pub async fn repoint_encryption_key(
 /// key that startup skips (data reading as uninitialized).
 ///
 /// An active key that active items still reference is a 400, an
-/// unknown id is a 404. Archiving the active app key takes a
-/// super admin (`app_key_allowed`, checked under the lock): a 403
-/// otherwise. Archived items do not hold the archive
-/// back, they keep referencing the archived key. Purging an
+/// unknown id is a 404. Archiving the active app key, and
+/// archiving or purging a key holding the kms flag (it survives
+/// the archive), take a super admin (`super_admin`, checked under
+/// the lock): a 403 otherwise. Archived items do not hold the
+/// archive back, they keep referencing the archived key. Purging an
 /// archived key needs no check: the database restricts the delete
 /// while anything, archived items included, references it (a 400
 /// through the central constraint mapping) until they are purged.
 pub async fn batch_delete_encryption_keys_checked(
   ids: Vec<EncryptionKeyId>,
-  app_key_allowed: bool,
+  super_admin: bool,
 ) -> mogh_error::Result<Vec<EncryptionKeyRecord>> {
   let ids = ids_uuid(&ids)?;
   let mut tx = pool()
@@ -1210,7 +1200,7 @@ pub async fn batch_delete_encryption_keys_checked(
         .status_code(StatusCode::NOT_FOUND),
     );
   }
-  if !app_key_allowed
+  if !super_admin
     && let Some(key) =
       locked.iter().find(|key| key.archived.is_none() && key.app)
   {
@@ -1218,6 +1208,24 @@ pub async fn batch_delete_encryption_keys_checked(
       anyhow!(
         "Encryption key '{}' is the app key: only a super admin can archive it",
         key.name
+      )
+      .status_code(StatusCode::FORBIDDEN),
+    );
+  }
+  // Archiving pauses every Core wrapped under a kms key, purging
+  // cuts them off for good (what they wrapped never unwraps
+  // again): the super admin's, like unsetting the flag.
+  if !super_admin && let Some(key) = locked.iter().find(|key| key.kms)
+  {
+    return Err(
+      anyhow!(
+        "Encryption key '{}' holds the kms flag: only a super admin can {} it",
+        key.name,
+        if key.archived.is_some() {
+          "permanently delete"
+        } else {
+          "archive"
+        }
       )
       .status_code(StatusCode::FORBIDDEN),
     );
@@ -1235,19 +1243,29 @@ pub async fn batch_delete_encryption_keys_checked(
       );
     }
   }
-  let affected = archive_or_purge(
-    &mut tx,
-    "encryption_keys",
-    &ids,
-    ", is_default = FALSE, is_app = FALSE",
-    "*",
-    encryption_key_record,
-  )
-  .await?;
+  let affected = archive_or_purge_keys(&mut tx, &ids).await?;
   tx.commit()
     .await
     .context("Failed to commit encryption key deletes")?;
   Ok(affected)
+}
+
+/// The archive / purge of the delete ([archive_or_purge]): archived
+/// keys drop the default and app flags, so a restored key comes
+/// back without them (the kms flag stays).
+async fn archive_or_purge_keys(
+  tx: &mut Transaction<'_, Postgres>,
+  ids: &[Uuid],
+) -> mogh_error::Result<Vec<EncryptionKeyRecord>> {
+  archive_or_purge(
+    tx,
+    "encryption_keys",
+    ids,
+    ", is_default = FALSE, is_app = FALSE",
+    "*",
+    encryption_key_record,
+  )
+  .await
 }
 
 /// Batch [delete_encryption_key]: archived ids are deleted for
@@ -1265,15 +1283,7 @@ pub async fn batch_delete_encryption_keys(
     .begin()
     .await
     .context("Failed to start transaction")?;
-  let affected = archive_or_purge(
-    &mut tx,
-    "encryption_keys",
-    &ids,
-    ", is_default = FALSE, is_app = FALSE",
-    "*",
-    encryption_key_record,
-  )
-  .await?;
+  let affected = archive_or_purge_keys(&mut tx, &ids).await?;
   tx.commit()
     .await
     .context("Failed to commit encryption key deletes")?;

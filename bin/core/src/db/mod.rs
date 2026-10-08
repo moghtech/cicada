@@ -11,6 +11,7 @@ use tracing::info;
 use crate::config::core_config;
 
 pub mod query;
+pub mod records;
 pub mod row;
 pub mod sql;
 #[cfg(test)]
@@ -51,14 +52,24 @@ pub async fn init() -> mogh_error::Result<()> {
   if options.get_database().is_none() {
     options = options.database(&config.database.db_name);
   }
-  let options = pin_read_committed(options);
+  let options = with_statement_timeout(
+    pin_read_committed(name_application(options)),
+    config.database.statement_timeout_secs,
+  );
 
   info!("Connecting to database...");
 
-  let pool = connect(options).await?;
+  let pool =
+    connect(options, config.database.max_connections).await?;
 
   check_server_version(server_version_num(&pool).await?)?;
   check_read_committed(pool_isolation(&pool).await?)?;
+  if config.database.statement_timeout_secs > 0 {
+    check_statement_timeout(
+      config.database.statement_timeout_secs,
+      pool_statement_timeout_ms(&pool).await?,
+    )?;
+  }
 
   info!("Connected to database. Running migrations...");
 
@@ -135,6 +146,85 @@ fn pin_read_committed(options: PgConnectOptions) -> PgConnectOptions {
     .options([("default_transaction_isolation", "read committed")])
 }
 
+/// Runs every pool connection with Postgres' `statement_timeout` at
+/// `secs` (`database.statement_timeout_secs`), set with a startup
+/// option like [pin_read_committed]'s: a statement running longer
+/// is cancelled. `0` sets none, the server's own applies.
+///
+/// A pooler which drops the option (see [pin_read_committed]) drops
+/// this one too: [check_statement_timeout] refuses to start then.
+fn with_statement_timeout(
+  options: PgConnectOptions,
+  secs: u64,
+) -> PgConnectOptions {
+  if secs == 0 {
+    return options;
+  }
+  options.options([("statement_timeout", format!("{secs}s"))])
+}
+
+/// The `statement_timeout` a pool connection runs with, in
+/// milliseconds (`0` for none).
+async fn pool_statement_timeout_ms(
+  pool: &PgPool,
+) -> mogh_error::Result<i64> {
+  let setting: String = sqlx::query_scalar(
+    "SELECT setting FROM pg_settings WHERE name = 'statement_timeout'",
+  )
+  .fetch_one(pool)
+  .await
+  .context("Failed to query the statement timeout")?;
+  setting
+    .trim()
+    .parse()
+    .with_context(|| {
+      format!("Unexpected Postgres statement_timeout '{setting}'")
+    })
+    .map_err(Into::into)
+}
+
+/// Refuses to start when the connections don't run with the
+/// `statement_timeout` of `database.statement_timeout_secs`
+/// ([with_statement_timeout]): the option did not reach the server,
+/// eg. behind a pooler that dropped it.
+fn check_statement_timeout(
+  secs: u64,
+  actual_ms: i64,
+) -> mogh_error::Result<()> {
+  if i64::try_from(secs.saturating_mul(1000)) == Ok(actual_ms) {
+    return Ok(());
+  }
+  Err(
+    mogh_error::anyhow::anyhow!(
+      "Cicada's database connections run with a statement_timeout \
+      of {actual_ms}ms, not the {secs}s 'database.statement_timeout_secs' \
+      sets. Core sets it with a startup option (options=-c \
+      statement_timeout={secs}s), which did not reach the server: a \
+      connection pooler such as PgBouncer drops it when its \
+      ignore_startup_parameters lists 'options'. Connect Core to \
+      Postgres directly, or set the timeout on Core's role instead \
+      (ALTER ROLE <user> SET statement_timeout = '{secs}s') and \
+      leave 'database.statement_timeout_secs' at 0."
+    )
+    .into(),
+  )
+}
+
+/// The `application_name` Core's connections report, so its
+/// sessions are told apart in `pg_stat_activity`, the server log
+/// and a pooler's client list.
+const APPLICATION_NAME: &str = "cicada-core";
+
+/// Names the connections [APPLICATION_NAME], unless the database
+/// uri named them (`?application_name=`).
+fn name_application(options: PgConnectOptions) -> PgConnectOptions {
+  if options.get_application_name().is_some() {
+    options
+  } else {
+    options.application_name(APPLICATION_NAME)
+  }
+}
+
 /// The isolation level a pool connection runs at, as
 /// (`default_transaction_isolation`, `transaction_isolation`),
 /// both read on the same pooled connection.
@@ -188,12 +278,15 @@ fn check_read_committed(
   )
 }
 
-/// Connects the pool, creating the configured database first
-/// if it does not exist yet.
+/// Connects the pool of up to `max_connections` connections
+/// (`database.max_connections`), creating the configured database
+/// first if it does not exist yet.
 async fn connect(
   options: PgConnectOptions,
+  max_connections: u32,
 ) -> mogh_error::Result<PgPool> {
-  let pool_options = || PgPoolOptions::new().max_connections(10);
+  let pool_options =
+    || PgPoolOptions::new().max_connections(max_connections);
   match pool_options().connect_with(options.clone()).await {
     Ok(pool) => Ok(pool),
     Err(e) if database_missing(&e) => {
@@ -330,6 +423,33 @@ mod version_tests {
       .unwrap();
   }
 
+  /// Core's sessions carry its application name on the server,
+  /// unless the uri named them.
+  #[sqlx::test(migrations = false)]
+  async fn connections_carry_the_application_name(
+    pool_options: PgPoolOptions,
+    connect_options: PgConnectOptions,
+  ) {
+    for (options, expected) in [
+      (connect_options.clone(), APPLICATION_NAME),
+      (
+        connect_options.application_name("from-the-uri"),
+        "from-the-uri",
+      ),
+    ] {
+      let pool = pool_options
+        .clone()
+        .connect_with(name_application(options))
+        .await
+        .unwrap();
+      let name: String = sqlx::query_scalar("SHOW application_name")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+      assert_eq!(name, expected);
+    }
+  }
+
   /// Without the pin (the option dropped on the way, a pooler's
   /// doing) and a non default level, startup is refused.
   #[sqlx::test(migrations = false)]
@@ -357,6 +477,65 @@ mod version_tests {
       check_read_committed(isolation).unwrap_err().error
     );
     assert!(message.contains("READ COMMITTED"), "{message}");
+    assert!(message.contains("PgBouncer"), "{message}");
+  }
+
+  /// `database.statement_timeout_secs` sets the statement_timeout
+  /// every pool connection runs with (a statement running longer is
+  /// cancelled), and `database.max_connections` the pool's size. `0`
+  /// sets no timeout: the server's own applies (none here). A
+  /// connection without the configured timeout fails the startup
+  /// check.
+  #[sqlx::test(migrations = false)]
+  async fn connections_run_with_the_statement_timeout(
+    _pool_options: PgPoolOptions,
+    connect_options: PgConnectOptions,
+  ) {
+    // Beside the READ COMMITTED pin, as Core connects.
+    let options = with_statement_timeout(
+      pin_read_committed(connect_options.clone().options([(
+        "default_transaction_isolation",
+        "repeatable read",
+      )])),
+      1,
+    );
+    let pool = connect(options, 3).await.unwrap();
+    assert_eq!(pool.options().get_max_connections(), 3);
+    let shown: String = sqlx::query_scalar("SHOW statement_timeout")
+      .fetch_one(&pool)
+      .await
+      .unwrap();
+    assert_eq!(shown, "1s");
+    check_read_committed(pool_isolation(&pool).await.unwrap())
+      .unwrap();
+    let ms = pool_statement_timeout_ms(&pool).await.unwrap();
+    assert_eq!(ms, 1000);
+    check_statement_timeout(1, ms).unwrap();
+    // 57014 query_canceled.
+    let err = sqlx::query("SELECT pg_sleep(5)")
+      .execute(&pool)
+      .await
+      .unwrap_err();
+    assert_eq!(
+      err.as_database_error().and_then(|e| e.code()).as_deref(),
+      Some("57014"),
+      "{err}"
+    );
+
+    let pool = connect(with_statement_timeout(connect_options, 0), 1)
+      .await
+      .unwrap();
+    assert_eq!(pool.options().get_max_connections(), 1);
+    let shown: String = sqlx::query_scalar("SHOW statement_timeout")
+      .fetch_one(&pool)
+      .await
+      .unwrap();
+    assert_eq!(shown, "0");
+    let ms = pool_statement_timeout_ms(&pool).await.unwrap();
+    let message = format!(
+      "{:#}",
+      check_statement_timeout(30, ms).unwrap_err().error
+    );
     assert!(message.contains("PgBouncer"), "{message}");
   }
 

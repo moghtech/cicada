@@ -1,11 +1,12 @@
+use std::collections::HashMap;
+
 use cicada_client::{
   api::write::UpdateSecret,
   entities::{
     EncryptedData,
-    checkpoint::CheckpointTarget,
     encryption_key::EncryptionKeyId,
     environment::EnvironmentId,
-    secret::{SecretId, SecretListItem, SecretRecord, SecretSortBy},
+    secret::{SecretId, SecretListItem, SecretSortBy},
     typeid::ResourceId as _,
   },
 };
@@ -17,10 +18,12 @@ use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::db::sql::{
-  archive_or_purge, free_restored_name, id_uuid, ids_uuid, parse_id,
+  Purge, archive_or_purge, free_restored_name, id_uuid, ids_uuid,
+  parse_id,
 };
 use crate::db::{
   pool,
+  records::SecretRecord,
   row::{SECRET_LIST_COLS, secret_list_item, secret_record},
   sql::{
     InsertBuilder, Page, Sort, SortKeys, SortWhitelist,
@@ -252,10 +255,9 @@ pub struct CreateSecretData {
   pub encryption_key: EncryptionKeyId,
   /// The encrypted value.
   pub data: EncryptedData,
-  /// The name of the checkpoint recording the value.
-  pub checkpoint_name: String,
-  /// The description of that checkpoint.
-  pub checkpoint_description: Option<String>,
+  /// The checkpoint recording the value, encrypted on its own
+  /// ([encrypt_checkpoint](crate::encryption::encrypt_checkpoint)).
+  pub checkpoint: super::checkpoint::CreateCheckpointQuery,
 }
 
 /// Locks the environment `FOR SHARE` on the transaction, for a
@@ -284,6 +286,130 @@ async fn lock_environment(
   .context("Failed to find environment with given parameters.")
   .status_code(StatusCode::NOT_FOUND)?;
   Ok(())
+}
+
+/// A secret row as [lock_secrets_in] locked it.
+struct LockedSecret {
+  id: Uuid,
+  name: String,
+  encryption_key: Option<Uuid>,
+  archived: bool,
+}
+
+/// Locks the secrets a write acts on (`FOR NO KEY UPDATE`, in id
+/// order) on the transaction, each paired with the environment the
+/// caller authorized the write on, from its own read of the secret
+/// before this transaction: a secret moved to another environment
+/// since is a conflict (409, retry), never a write in an
+/// environment the caller was not checked on (the node writes
+/// re-check their filesystem the same way). Ids no row has are
+/// left out.
+async fn lock_secrets_in(
+  tx: &mut Transaction<'_, Postgres>,
+  secrets: &[(SecretId, EnvironmentId)],
+) -> mogh_error::Result<Vec<LockedSecret>> {
+  let authorized = secrets
+    .iter()
+    .map(|(id, environment)| {
+      Ok((id_uuid(id)?, id_uuid(environment)?))
+    })
+    .collect::<mogh_error::Result<HashMap<Uuid, Uuid>>>()?;
+  let rows: Vec<(Uuid, String, Uuid, Option<Uuid>, bool)> =
+    sqlx::query_as(
+      "SELECT id, name, environment, encryption_key,
+         archived IS NOT NULL
+       FROM secrets
+       WHERE id = ANY($1) ORDER BY id FOR NO KEY UPDATE",
+    )
+    .bind(authorized.keys().copied().collect::<Vec<_>>())
+    .fetch_all(&mut **tx)
+    .await
+    .context("Failed to query database for secrets")?;
+  rows
+    .into_iter()
+    .map(|(id, name, environment, encryption_key, archived)| {
+      if authorized.get(&id) != Some(&environment) {
+        return Err(
+          mogh_error::Error::from(anyhow!(
+            "Secret '{name}' moved to another environment \
+            concurrently, try again"
+          ))
+          .status_code(StatusCode::CONFLICT),
+        );
+      }
+      Ok(LockedSecret {
+        id,
+        name,
+        encryption_key,
+        archived,
+      })
+    })
+    .collect()
+}
+
+/// Writes change active secrets only (400 otherwise): an archived
+/// secret, or a secret in an archived environment, stays as it was
+/// archived until it is restored, which (with the purge) is the
+/// only write left to it.
+fn ensure_secret_active(
+  name: &str,
+  archived: bool,
+  environment_archived: bool,
+) -> mogh_error::Result<()> {
+  let message = if archived {
+    format!("Secret '{name}' is archived: restore it first")
+  } else if environment_archived {
+    format!(
+      "Secret '{name}' is in an archived environment: restore the \
+      environment first"
+    )
+  } else {
+    return Ok(());
+  };
+  Err(
+    mogh_error::Error::from(anyhow!(message))
+      .status_code(StatusCode::BAD_REQUEST),
+  )
+}
+
+/// [ensure_secret_active] up front, from the caller's read of the
+/// secret, so a refused write does no work first (encrypting,
+/// pinning the environment's key). The write checks again on the
+/// secret row it locks ([ensure_active_on]).
+pub async fn ensure_writable(
+  name: &str,
+  archived: bool,
+  environment: &EnvironmentId,
+) -> mogh_error::Result<()> {
+  let environment_archived =
+    !archived && super::environment::is_archived(environment).await?;
+  ensure_secret_active(name, archived, environment_archived)
+}
+
+/// [ensure_secret_active] in the write's transaction, `archived`
+/// read on the secret row it holds locked: an archive committing
+/// first is seen, one committing later waits for the write. The
+/// environment's state is read after that lock; an environment
+/// archived after the read only follows the write.
+async fn ensure_active_on(
+  tx: &mut Transaction<'_, Postgres>,
+  name: &str,
+  archived: bool,
+  environment: Uuid,
+) -> mogh_error::Result<()> {
+  if archived {
+    return ensure_secret_active(name, true, false);
+  }
+  let environment_archived: bool = sqlx::query_scalar(
+    "SELECT EXISTS (
+       SELECT 1 FROM environments
+       WHERE id = $1 AND archived IS NOT NULL)",
+  )
+  .bind(environment)
+  .fetch_one(&mut **tx)
+  .await
+  .context("Failed to query database for environment")?;
+  ensure_secret_active(name, false, environment_archived)
 }
 
 /// Creates the secret in an active environment, with its value:
@@ -359,13 +485,7 @@ async fn insert_secret(
   if let Some(data) = data {
     super::checkpoint::create_checkpoint_on(
       &mut *tx,
-      super::checkpoint::CreateCheckpointQuery {
-        target: CheckpointTarget::Secret(data.id),
-        name: Some(data.checkpoint_name),
-        description: data.checkpoint_description,
-        encryption_key: data.encryption_key,
-        data: data.data,
-      },
+      data.checkpoint,
     )
     .await?;
   }
@@ -382,18 +502,22 @@ async fn insert_secret(
 /// transaction, under that environment's share lock, like
 /// [create_secret]; a secret moving to another environment needs
 /// it active (404 otherwise), which the lock holds against a
-/// concurrent archive.
+/// concurrent archive. `authorized` is the environment the caller
+/// authorized the update on: a secret moved off it concurrently is
+/// a conflict (409, see [lock_secrets_in]).
 pub async fn update_secret(
   body: UpdateSecret,
+  authorized: &EnvironmentId,
 ) -> mogh_error::Result<SecretRecord> {
   let id = id_uuid(&body.id)?;
   let mut tx = pool()
     .begin()
     .await
     .context("Failed to begin secret update transaction")?;
-  if body.name.is_some() || body.environment.is_some() {
-    let (environment, name) = sqlx::query_as::<_, (Uuid, String)>(
-      "SELECT environment, name FROM secrets WHERE id = $1 FOR UPDATE",
+  let (environment, name, archived) =
+    sqlx::query_as::<_, (Uuid, String, bool)>(
+      "SELECT environment, name, archived IS NOT NULL FROM secrets
+       WHERE id = $1 FOR UPDATE",
     )
     .bind(id)
     .fetch_optional(&mut *tx)
@@ -401,6 +525,17 @@ pub async fn update_secret(
     .context("Failed to query database for secret")?
     .context("Failed to find secret with given parameters.")
     .status_code(StatusCode::NOT_FOUND)?;
+  if environment != id_uuid(authorized)? {
+    return Err(
+      mogh_error::Error::from(anyhow!(
+        "Secret '{name}' moved to another environment concurrently, \
+        try again"
+      ))
+      .status_code(StatusCode::CONFLICT),
+    );
+  }
+  ensure_active_on(&mut tx, &name, archived, environment).await?;
+  if body.name.is_some() || body.environment.is_some() {
     let moving = body
       .environment
       .as_ref()
@@ -440,7 +575,8 @@ pub async fn update_secret(
 /// Writes a secret's value outside any transaction and without a
 /// checkpoint, which no api does any more (writes go through
 /// [update_secret_data_checkpointed], rotations through the
-/// compare-and-swap [update_secret_data_if] /
+/// compare-and-swap
+/// [rewrap_data_key_if](super::data_key::rewrap_data_key_if) /
 /// [update_secret_envelope]): the fixture for tests that plant a
 /// value directly.
 #[cfg(test)]
@@ -455,8 +591,21 @@ pub async fn update_secret_data(
 /// [update_secret_data_on] and the checkpoint insert in one
 /// transaction: a failure between the two can't leave a value
 /// change missing from the checkpoint version chain.
+///
+/// `environment` is the one the caller authorized the write on,
+/// and `encryption_key` the key it encrypted `data` under, both
+/// decided from its read of the secret before this transaction
+/// (the data is encrypted outside it). The secret is locked first
+/// and the decision checked against it as it is now: still in
+/// `environment` (see [lock_secrets_in]), and `encryption_key`
+/// still the key a write to it takes (its own, or the
+/// environment's for a secret without data). A changed key is a
+/// conflict too (409, retry): written anyway, the secret would go
+/// back to the key a move or an environment re-key just rotated it
+/// off.
 pub async fn update_secret_data_checkpointed(
   id: SecretId,
+  environment: &EnvironmentId,
   encryption_key: EncryptionKeyId,
   data: EncryptedData,
   checkpoint: super::checkpoint::CreateCheckpointQuery,
@@ -465,6 +614,39 @@ pub async fn update_secret_data_checkpointed(
     .begin()
     .await
     .context("Failed to start transaction")?;
+  let locked =
+    lock_secrets_in(&mut tx, &[(id.clone(), environment.clone())])
+      .await?
+      .pop()
+      .context("No secret found with given ID")
+      .status_code(StatusCode::NOT_FOUND)?;
+  ensure_active_on(
+    &mut tx,
+    &locked.name,
+    locked.archived,
+    id_uuid(environment)?,
+  )
+  .await?;
+  let current = match locked.encryption_key {
+    Some(key) => Some(key),
+    None => sqlx::query_scalar(
+      "SELECT encryption_key FROM environments WHERE id = $1",
+    )
+    .bind(id_uuid(environment)?)
+    .fetch_optional(&mut *tx)
+    .await
+    .context("Failed to query database for environment")?
+    .flatten(),
+  };
+  if current != Some(id_uuid(&encryption_key)?) {
+    return Err(
+      mogh_error::Error::from(anyhow!(
+        "Secret '{}' changed encryption key concurrently, try again",
+        locked.name
+      ))
+      .status_code(StatusCode::CONFLICT),
+    );
+  }
   let secret =
     update_secret_data_on(&mut *tx, id, encryption_key, data).await?;
   super::checkpoint::create_checkpoint_on(&mut *tx, checkpoint)
@@ -497,66 +679,69 @@ pub async fn update_secret_data_on<'e>(
 }
 
 /// Writes a re-wrapped data envelope (RotateSecretEnvelopeKey),
-/// compare-and-swap on the envelope it replaces like
-/// [update_secret_data_if]: lands only while the row still holds
+/// compare-and-swap on the envelope it replaces like the key
+/// rotations' [rewrap_data_key_if](super::data_key::rewrap_data_key_if):
+/// lands only while the row still holds
 /// the wrapped DEK `expected_data_key` the caller read and
 /// re-wrapped outside any transaction. A secret written (or moved
 /// onto another key) in between is a conflict (409, retry):
 /// written anyway, the rotation would revert the newer value to
 /// the re-wrapped old one.
+///
+/// The secret is locked first, for the refusal of an archived
+/// secret (or one in an archived environment, see
+/// [ensure_active_on]).
 pub async fn update_secret_envelope(
   id: SecretId,
   encryption_key: EncryptionKeyId,
   data: EncryptedData,
   expected_data_key: &str,
 ) -> mogh_error::Result<SecretRecord> {
+  let id = id_uuid(&id)?;
+  let mut tx = pool()
+    .begin()
+    .await
+    .context("Failed to start transaction")?;
+  let (name, environment, archived): (String, Uuid, bool) =
+    sqlx::query_as(
+      "SELECT name, environment, archived IS NOT NULL FROM secrets
+       WHERE id = $1
+       FOR NO KEY UPDATE",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await
+    .context("Failed to query database for secret")?
+    .context("No secret found with given ID")
+    .status_code(StatusCode::NOT_FOUND)?;
+  ensure_active_on(&mut tx, &name, archived, environment).await?;
   let mut update =
     encrypted_data_update("secrets", id_uuid(&encryption_key)?, data);
   update.returning(record_cols());
   let row = update
     .fetch_updated_if(
-      id_uuid(&id)?,
+      id,
       "data_key",
       expected_data_key.to_string(),
-      pool(),
+      &mut *tx,
     )
     .await
     .context("Failed to update Secret on database")?;
-  match row {
-    Some(row) => secret_record(&row),
-    None => Err(
-      mogh_error::Error::from(anyhow!(
-        "Secret value changed concurrently, retry"
-      ))
-      .status_code(StatusCode::CONFLICT),
-    ),
-  }
-}
-
-/// [update_secret_data_on] guarded on the envelope it replaces: the
-/// write lands only while the row still holds the wrapped DEK
-/// `expected_data_key` the caller read (the key rotations read,
-/// re-encrypt and write back outside any transaction). Returns
-/// whether it landed; false means the row was written (or
-/// removed) in between and the caller's envelope is stale.
-pub async fn update_secret_data_if(
-  id: &SecretId,
-  encryption_key: &EncryptionKeyId,
-  data: EncryptedData,
-  expected_data_key: &str,
-) -> mogh_error::Result<bool> {
-  Ok(
-    encrypted_data_update("secrets", id_uuid(encryption_key)?, data)
-      .fetch_updated_if(
-        id_uuid(id)?,
-        "data_key",
-        expected_data_key.to_string(),
-        pool(),
-      )
-      .await
-      .context("Failed to update Secret on database")?
-      .is_some(),
-  )
+  let secret = match row {
+    Some(row) => secret_record(&row)?,
+    None => {
+      return Err(
+        mogh_error::Error::from(anyhow!(
+          "Secret value changed concurrently, retry"
+        ))
+        .status_code(StatusCode::CONFLICT),
+      );
+    }
+  };
+  tx.commit()
+    .await
+    .context("Failed to commit secret envelope update")?;
+  Ok(secret)
 }
 
 /// Every secret of the environment (archived included) still
@@ -564,6 +749,11 @@ pub async fn update_secret_data_if(
 /// environment-wide key rotation. Archived secrets are included so
 /// nothing keeps pinning the old key (and restores come back on
 /// the environment's key).
+///
+/// Test fixtures only: the rotation walks the same set a page at a
+/// time, reading the key half of the envelopes alone
+/// ([super::data_key]).
+#[cfg(test)]
 pub async fn list_unrotated_secrets(
   environment: &EnvironmentId,
   key: &EncryptionKeyId,
@@ -585,15 +775,80 @@ pub async fn list_unrotated_secrets(
 }
 
 /// Archive-before-delete: an already archived secret is deleted
-/// for real, an active one is archived.
-pub async fn delete_secret(
-  id: String,
+/// for real as `purge` allows (see [Purge]: an admin's delete
+/// purges, anyone else's is refused), an active one is archived.
+/// `environment` is the one the caller authorized the delete on
+/// (see [lock_secrets_in]).
+pub async fn delete_secret_in_with(
+  id: SecretId,
+  environment: &EnvironmentId,
+  purge: Purge,
 ) -> mogh_error::Result<SecretRecord> {
-  batch_delete_secrets(vec![SecretId(id)])
+  batch_delete_secrets_in_with(vec![(id, environment.clone())], purge)
     .await?
     .pop()
     .context("No Secret matching given ID")
     .status_code(StatusCode::NOT_FOUND)
+}
+
+/// [delete_secret_in_with] as an admin's delete (purging an
+/// archived secret): the fixture for tests.
+#[cfg(test)]
+pub async fn delete_secret_in(
+  id: SecretId,
+  environment: &EnvironmentId,
+) -> mogh_error::Result<SecretRecord> {
+  delete_secret_in_with(id, environment, Purge::Allowed).await
+}
+
+/// Archives the secret, never purging it: the removal of an import
+/// reconciling the environment against a file (`delete_unlisted`),
+/// which planned it from a listing of the active secrets. A secret
+/// another request archived (or purged) since is left as it is
+/// (None), where an admin's delete would purge it. `environment`
+/// as for [delete_secret_in_with].
+pub async fn archive_secret_in(
+  id: SecretId,
+  environment: &EnvironmentId,
+) -> mogh_error::Result<Option<SecretRecord>> {
+  let mut tx = pool()
+    .begin()
+    .await
+    .context("Failed to begin secret archive transaction")?;
+  let Some(locked) =
+    lock_secrets_in(&mut tx, &[(id, environment.clone())])
+      .await?
+      .pop()
+  else {
+    return Ok(None);
+  };
+  let archived = query_dyn(format!(
+    "UPDATE secrets SET archived = now()
+     WHERE id = $1 AND archived IS NULL RETURNING {}",
+    record_cols(),
+  ))
+  .bind(locked.id)
+  .fetch_optional(&mut *tx)
+  .await
+  .context("Failed to archive secret")?
+  .as_ref()
+  .map(secret_record)
+  .transpose()?;
+  tx.commit()
+    .await
+    .context("Failed to commit secret archive transaction")?;
+  Ok(archived)
+}
+
+/// [delete_secret_in] in the secret's current environment: the
+/// fixture for tests (the api deletes in the environment it
+/// authorized).
+#[cfg(test)]
+pub async fn delete_secret(
+  id: String,
+) -> mogh_error::Result<SecretRecord> {
+  let environment = get_secret(&id).await?.environment;
+  delete_secret_in(SecretId(id), &environment).await
 }
 
 pub async fn list_secrets_by_ids(
@@ -612,16 +867,29 @@ pub async fn list_secrets_by_ids(
   .collect()
 }
 
-/// See [delete_secret]: already archived ids are deleted for real,
-/// active ids are archived, in one transaction.
-pub async fn batch_delete_secrets(
-  ids: Vec<SecretId>,
+/// See [delete_secret_in_with]: already archived secrets are
+/// deleted for real as `purge` allows (a batch by a client that may
+/// not purge leaves them out), active ones are archived, in one
+/// transaction. Each comes with the environment the caller
+/// authorized its delete on, re-checked under its lock: a secret
+/// moved off it fails the batch (409, retry).
+pub async fn batch_delete_secrets_in_with(
+  secrets: Vec<(SecretId, EnvironmentId)>,
+  purge: Purge,
 ) -> mogh_error::Result<Vec<SecretRecord>> {
-  let ids = ids_uuid(&ids)?;
   let mut tx = pool()
     .begin()
     .await
     .context("Failed to begin database transaction")?;
+  let mut ids = Vec::with_capacity(secrets.len());
+  for secret in lock_secrets_in(&mut tx, &secrets).await? {
+    if purge.acts_on(
+      secret.archived,
+      &format!("Secret '{}'", secret.name),
+    )? {
+      ids.push(secret.id);
+    }
+  }
   let affected = archive_or_purge(
     &mut tx,
     "secrets",
@@ -635,6 +903,29 @@ pub async fn batch_delete_secrets(
     .await
     .context("Failed to commit secret delete transaction")?;
   Ok(affected)
+}
+
+/// [batch_delete_secrets_in_with] as an admin's batch (purging the
+/// archived secrets): the fixture for tests.
+#[cfg(test)]
+pub async fn batch_delete_secrets_in(
+  secrets: Vec<(SecretId, EnvironmentId)>,
+) -> mogh_error::Result<Vec<SecretRecord>> {
+  batch_delete_secrets_in_with(secrets, Purge::Allowed).await
+}
+
+/// [batch_delete_secrets_in] in the secrets' current environments:
+/// the fixture for tests.
+#[cfg(test)]
+pub async fn batch_delete_secrets(
+  ids: Vec<SecretId>,
+) -> mogh_error::Result<Vec<SecretRecord>> {
+  let secrets = list_secrets_by_ids(&ids)
+    .await?
+    .into_iter()
+    .map(|secret| (secret.id, secret.environment))
+    .collect();
+  batch_delete_secrets_in(secrets).await
 }
 
 /// Archived secrets, optionally only the given environments
@@ -671,23 +962,38 @@ pub async fn list_archived_secrets(
 
 /// Restore an archived secret, renaming it with a ` (restored)`
 /// suffix if an active secret took its name in the environment in
-/// the meantime.
-pub async fn restore_secret(
+/// the meantime. `environment` is the one the caller authorized the
+/// restore on (see [restore_secret_on]).
+pub async fn restore_secret_in(
   id: SecretId,
+  environment: &EnvironmentId,
 ) -> mogh_error::Result<SecretRecord> {
   let mut tx = pool()
     .begin()
     .await
     .context("Failed to begin secret restore transaction")?;
-  let restored = restore_secret_on(&mut tx, id).await?;
+  let restored =
+    restore_secret_on(&mut tx, id, environment.clone()).await?;
   tx.commit()
     .await
     .context("Failed to commit secret restore transaction")?;
   Ok(restored)
 }
 
-/// [restore_secret] on a caller-owned transaction: the
-/// row is locked (`FOR UPDATE`), checked to be archived and to
+/// [restore_secret_in] in the secret's current environment: the
+/// fixture for tests.
+#[cfg(test)]
+pub async fn restore_secret(
+  id: SecretId,
+) -> mogh_error::Result<SecretRecord> {
+  let environment = get_secret(&id.0).await?.environment;
+  restore_secret_in(id, &environment).await
+}
+
+/// [restore_secret_in] on a caller-owned transaction: the
+/// row is locked (`FOR UPDATE`), checked to be still in
+/// `environment`, the one the caller authorized the restore on (409
+/// otherwise, see [lock_secrets_in]), to be archived and to
 /// reference only active encryption keys, its checkpoints
 /// included (409 otherwise, see
 /// [ensure_restored_keys_active](super::encryption_key::ensure_restored_keys_active)),
@@ -697,6 +1003,7 @@ pub async fn restore_secret(
 pub async fn restore_secret_on(
   tx: &mut Transaction<'_, Postgres>,
   id: SecretId,
+  environment: EnvironmentId,
 ) -> mogh_error::Result<SecretRecord> {
   let id = id_uuid(&id)?;
   let secret = query_dyn(format!(
@@ -711,6 +1018,16 @@ pub async fn restore_secret_on(
   .map(secret_record)
   .context("No Secret matching given ID")
   .status_code(StatusCode::NOT_FOUND)??;
+  if id_uuid(&secret.environment)? != id_uuid(&environment)? {
+    return Err(
+      mogh_error::Error::from(anyhow!(
+        "Secret '{}' moved to another environment concurrently, \
+        try again",
+        secret.name
+      ))
+      .status_code(StatusCode::CONFLICT),
+    );
+  }
   if secret.archived.is_none() {
     return Err(
       mogh_error::Error::from(anyhow!("Secret is not archived"))
@@ -995,6 +1312,36 @@ pub async fn list_environment_secrets(
   .collect()
 }
 
+/// [list_environment_secrets] for several environments in one
+/// query: the active secrets grouped by environment id, each group
+/// in the same (LOWER(name), name) order.
+pub async fn list_environments_secrets(
+  environments: &[EnvironmentId],
+) -> mogh_error::Result<HashMap<String, Vec<SecretRecord>>> {
+  if environments.is_empty() {
+    return Ok(HashMap::new());
+  }
+  let rows = query_dyn(format!(
+    "SELECT {} FROM secrets
+     WHERE environment = ANY($1) AND archived IS NULL
+     ORDER BY LOWER(name), name",
+    record_cols(),
+  ))
+  .bind(ids_uuid(environments)?)
+  .fetch_all(pool())
+  .await
+  .context("Failed to query database for secrets")?;
+  let mut grouped = HashMap::<String, Vec<SecretRecord>>::new();
+  for row in &rows {
+    let secret = secret_record(row)?;
+    grouped
+      .entry(secret.environment.0.clone())
+      .or_default()
+      .push(secret);
+  }
+  Ok(grouped)
+}
+
 /// Active secret names in the environment, for Vault LIST.
 pub async fn list_secret_names(
   environment: &EnvironmentId,
@@ -1008,5 +1355,19 @@ pub async fn list_secret_names(
   .fetch_all(pool())
   .await
   .context("Failed to query database for secret names")
+  .map_err(Into::into)
+}
+
+/// The distinct environments owning the secrets.
+pub async fn environments_of(
+  ids: &[Uuid],
+) -> mogh_error::Result<Vec<Uuid>> {
+  sqlx::query_scalar(
+    "SELECT DISTINCT environment FROM secrets WHERE id = ANY($1)",
+  )
+  .bind(ids)
+  .fetch_all(pool())
+  .await
+  .context("Failed to resolve the environments of secrets")
   .map_err(Into::into)
 }

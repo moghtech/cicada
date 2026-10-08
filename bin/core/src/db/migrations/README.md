@@ -73,7 +73,13 @@ table, with a checksum per file.
   that carry telemetry columns (`users.workload_subject`,
   `devices.last_seen_at`, the filesystem / filesystem provider
   sync stamps) use a per-table variant that skips the bump when
-  only those columns change.
+  only those columns change. The envelope tables (nodes, secrets,
+  checkpoints) use `envelope_bump_updated_at`, which skips it for a
+  rewrap only: an UPDATE moving the wrapped data key onto another
+  master key over the same ciphertext (the key rotations), changing
+  no other column. A rotation changes no contents, so devices do
+  not refetch the rotated files and secrets and the environments'
+  fingerprints hold still; every content write bumps.
 - **Data envelopes stay out of list queries.** Tables with encrypted
   envelopes (nodes, secrets, checkpoints) have `*_LIST_COLS` column
   lists in `db/row.rs`. List and search selects must use them
@@ -148,7 +154,12 @@ table, with a checksum per file.
   leave a child created mid-archive active under an archived
   folder, the bug the locking fixed. Creates take only the folder
   lock, not the per-filesystem tree lock, so nothing else closes
-  that window. Cost grows with tree depth, not node count.
+  that window. The number of statements grows with tree depth, not
+  node count (the cross-filesystem move allocates a level's inodes
+  in one statement and rewrites the level in another), while the
+  rows each statement locks and rewrites grow with the subtree. A
+  node restore is the exception: it settles name collisions node by
+  node, a few statements per restored node.
   Read-only listings do use recursive CTEs
   (`list_archived_nodes`' descendant counts), where one snapshot
   is exactly right.
