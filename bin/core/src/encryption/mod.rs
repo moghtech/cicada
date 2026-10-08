@@ -20,7 +20,7 @@ pub use entities::decrypt_secret_value;
 pub use entities::{
   Interpolation, decrypt_checkpoint, decrypt_checkpoints_lossy,
   decrypt_node, decrypt_nodes_lossy, decrypt_secret,
-  decrypt_secrets_lossy, strict_secret_value,
+  decrypt_secrets_lossy, encrypt_checkpoint, strict_secret_value,
 };
 pub use envelope::{
   decrypt_data, decrypt_string, encrypt_data, into_plain,
@@ -34,12 +34,15 @@ pub use keys::{
   decode_master_key, encryption_key_entities, encryption_key_entity,
   encryption_keys, initialize_encryption_keys, is_not_initialized,
   new_verification, read_or_create_key_file, set_self_loading,
-  verify_master_key,
+  usable_encryption_key, verify_master_key,
 };
+pub(crate) use rotation::move_provider_credential;
 #[cfg(test)]
-pub(crate) use rotation::move_listed_app_secrets;
+pub(crate) use rotation::{
+  move_listed_app_secrets, set_test_page_size, store_moved_credential,
+};
 pub use rotation::{
   rotate_app_secrets_onto_key, rotate_environment_encryption_key,
   rotate_filesystem_encryption_key, rotate_key_contents,
-  rotate_nodes_onto_key, rotate_secret_onto_key,
+  rotate_secret_onto_key, rotate_subtree_onto_key,
 };

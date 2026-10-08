@@ -136,6 +136,39 @@ pub fn is_not_initialized(e: &mogh_error::Error) -> bool {
     .any(|cause| cause.to_string() == KEY_NOT_INITIALIZED)
 }
 
+/// The key, loaded for a write about to use it (adopt it as an
+/// entity-wide key, encrypt under it, rotate onto it): the one
+/// "key usable" check, [EncryptionKeys::get_or_insert] answering
+/// with the status of why it is not, the underlying reason kept in
+/// the message ("Encryption key is not usable: ..."):
+/// - 409 when the key is archived (restore it first) or awaits
+///   initialization (a Memory key, or an External key whose
+///   provider chain ends at one: initialize it), or another load of
+///   it is in flight on a forwarded request (retry);
+/// - 503 when it fails to load otherwise: its KMS / key provider
+///   cannot be reached (or refuses), a Disk key file is missing, the
+///   material fails verification;
+/// - 400 for a key that does not exist (a reference naming no
+///   resource), or a malformed id.
+pub async fn usable_encryption_key(
+  id: &str,
+) -> mogh_error::Result<LoadedKey> {
+  encryption_keys().get_or_insert(id).await.map_err(|e| {
+    let status = if is_not_initialized(&e) {
+      StatusCode::CONFLICT
+    } else {
+      match e.status {
+        StatusCode::CONFLICT | StatusCode::BAD_REQUEST => e.status,
+        StatusCode::NOT_FOUND => StatusCode::BAD_REQUEST,
+        _ => StatusCode::SERVICE_UNAVAILABLE,
+      }
+    };
+    e.error
+      .context("Encryption key is not usable")
+      .status_code(status)
+  })
+}
+
 /// How long a failed remote key load is remembered: every decrypt
 /// of a row under the key within this window fails fast instead
 /// of re-running the KMS unwrap (a KMS outage would otherwise
@@ -311,10 +344,11 @@ impl EncryptionKeys {
   }
 
   async fn load(&self, id: &str) -> mogh_error::Result<LoadedKey> {
+    // Keeping the status: an unknown key is a 404 (a malformed id
+    // a 400), which [usable_encryption_key] tells apart from a key
+    // failing to load.
     let encryption_key =
-      query::encryption_key::get_encryption_key(id)
-        .await
-        .map_err(|e| e.error)?;
+      query::encryption_key::get_encryption_key(id).await?;
 
     // Only archived items may reference an archived key (their
     // restore waits for the key's), so never load one; restore it
@@ -395,12 +429,14 @@ impl EncryptionKeys {
     self.keys.insert(id, Some(Arc::new(key)));
   }
 
-  /// Returns true if key exists
+  /// Drops the key from the map. True when its material was
+  /// loaded: not for a Memory key only known to await
+  /// initialization, nor an unknown key.
   pub fn remove(&self, id: &str) -> bool {
     self.failures.remove(id);
     self.loads.remove(id);
     self.ciphers.remove(id);
-    self.keys.remove(id).is_some()
+    self.keys.remove(id).is_some_and(|(_, key)| key.is_some())
   }
 }
 
@@ -811,6 +847,24 @@ mod tests {
     // Uninitialize still clears it.
     assert!(keys.remove("hot"));
     assert!(!keys.contains("hot"));
+  }
+
+  /// UninitializeEncryptionKey's `removed`: only loaded material
+  /// counts, not a Memory key merely known to await initialization
+  /// (marked by any lookup since startup), nor an unknown id.
+  #[test]
+  fn only_loaded_keys_count_as_removed() {
+    let keys = EncryptionKeys::default();
+    keys.mark_uninitialized("cold");
+    assert!(!keys.remove("cold"));
+    assert!(!keys.remove("unknown"));
+    keys.insert(
+      String::from("hot"),
+      Key::from_bytes(&mut [7; 32]),
+      EncryptionKeyCipher::default(),
+    );
+    assert!(keys.remove("hot"));
+    assert!(!keys.remove("hot"));
   }
 
   /// Keys decode from both base64url forms: the padded one Cicada

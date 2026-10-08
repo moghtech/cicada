@@ -16,39 +16,45 @@
 //! never unwrapped with the stale listed key and counted as a
 //! failure.
 
+use std::marker::PhantomData;
+
 use cicada_client::entities::{
-  EncryptedData,
-  checkpoint::{CheckpointRecord, CheckpointTarget},
-  encryption_key::EncryptionKeyId,
-  environment::EnvironmentId,
+  EncryptedData, checkpoint::CheckpointTarget,
+  encryption_key::EncryptionKeyId, environment::EnvironmentId,
   filesystem::FilesystemId,
   filesystem_provider::FilesystemProviderRecord,
   key_provider::KeyProviderRecord,
   login_provider::LoginProviderRecord,
-  node::NodeRecord,
-  secret::SecretRecord,
   secret_provider::SecretProviderRecord,
-  user::UserRecord,
 };
 use mogh_error::{
   AddStatusCodeError as _, StatusCode,
   anyhow::{Context as _, anyhow},
 };
+use uuid::Uuid;
 
-use crate::db::query::{self, supporter_key::SupporterKeyRow};
+use crate::db::query::{
+  self,
+  data_key::{DataKeyRow, DataKeySet, EnvelopeTable},
+  supporter_key::SupporterKeyRow,
+};
+use crate::db::records::{SecretRecord, UserRecord};
 
-use super::{envelope::rotate_encryption_key, keys::encryption_keys};
+use super::{
+  envelope::{rotate_encryption_key, rotate_envelope_key},
+  keys::usable_encryption_key,
+};
 
 /// A row holding an envelope under a master key, as the rotations
 /// see it: implemented by the node / secret / checkpoint records
 /// (their data envelope), the four provider records (their
 /// inline credential; login providers: their client secret) and
 /// the user records (their TOTP secret).
-trait RotationRow {
+pub(crate) trait RotationRow {
   const NOUN: &'static str;
   fn name(&self) -> &str;
   /// The associated data the envelope was encrypted with (the
-  /// owning row's id).
+  /// owning row's id; a checkpoint's own, not its target's).
   fn associated_data(&self) -> &String;
   /// The key the envelope rests under: as listed, then as read by
   /// [take_envelope](RotationRow::take_envelope).
@@ -78,24 +84,56 @@ trait RotationRow {
   ) -> mogh_error::Result<bool>;
 }
 
-impl RotationRow for NodeRecord {
+/// Which rows a [DataKey] is from.
+trait EnvelopeKind {
+  const NOUN: &'static str;
+}
+
+struct Nodes;
+struct Secrets;
+struct Checkpoints;
+
+impl EnvelopeKind for Nodes {
   const NOUN: &'static str = "node";
+}
+
+impl EnvelopeKind for Secrets {
+  const NOUN: &'static str = "secret";
+}
+
+impl EnvelopeKind for Checkpoints {
+  const NOUN: &'static str = "checkpoint";
+}
+
+/// The key half of a node's / secret's / checkpoint's data
+/// envelope ([query::data_key]), as the key-wide and container-wide
+/// rotations read and write it: the data never leaves the row.
+struct DataKey<K>(DataKeyRow, PhantomData<K>);
+
+impl<K> From<DataKeyRow> for DataKey<K> {
+  fn from(row: DataKeyRow) -> DataKey<K> {
+    DataKey(row, PhantomData)
+  }
+}
+
+impl<K: EnvelopeKind> RotationRow for DataKey<K> {
+  const NOUN: &'static str = K::NOUN;
   fn name(&self) -> &str {
-    &self.name
+    &self.0.name
   }
   fn associated_data(&self) -> &String {
-    &self.id.0
+    &self.0.associated_data
   }
   fn encryption_key(&self) -> Option<&EncryptionKeyId> {
-    self.encryption_key.as_ref()
+    Some(&self.0.encryption_key)
   }
   async fn take_envelope(
     &mut self,
   ) -> mogh_error::Result<Option<EncryptedData>> {
-    Ok(self.data.take())
+    Ok(Some(self.0.envelope()))
   }
   fn checkpoint_target(&self) -> Option<CheckpointTarget> {
-    Some(CheckpointTarget::Node(self.id.clone()))
+    self.0.checkpoints.clone()
   }
   async fn write_if(
     &self,
@@ -103,16 +141,19 @@ impl RotationRow for NodeRecord {
     data: EncryptedData,
     expected_key: &str,
   ) -> mogh_error::Result<bool> {
-    query::node::update_node_data_if(
-      &self.id,
+    query::data_key::rewrap_data_key_if(
+      self.0.table,
+      self.0.id,
       key,
-      data,
+      &data,
       expected_key,
     )
     .await
   }
 }
 
+/// A secret moved between environments, read whole by its move:
+/// the data half of its envelope stays as it is too.
 impl RotationRow for SecretRecord {
   const NOUN: &'static str = "secret";
   fn name(&self) -> &str {
@@ -138,55 +179,79 @@ impl RotationRow for SecretRecord {
     data: EncryptedData,
     expected_key: &str,
   ) -> mogh_error::Result<bool> {
-    query::secret::update_secret_data_if(
-      &self.id,
+    query::data_key::rewrap_data_key_if(
+      EnvelopeTable::Secrets,
+      crate::db::sql::id_uuid(&self.id)?,
       key,
-      data,
+      &data,
       expected_key,
     )
     .await
   }
 }
 
-impl RotationRow for CheckpointRecord {
-  const NOUN: &'static str = "checkpoint";
-  fn name(&self) -> &str {
-    &self.name
+/// Rows per page of the paged rotations ([query::data_key::PAGE]).
+fn page_size() -> i64 {
+  #[cfg(test)]
+  {
+    let page = TEST_PAGE.load(std::sync::atomic::Ordering::Relaxed);
+    if page > 0 {
+      return page;
+    }
   }
-  fn associated_data(&self) -> &String {
-    self.target.associated_data()
+  query::data_key::PAGE
+}
+
+/// A smaller [page_size] for the tests (0: the real one), so a few
+/// rows walk several pages.
+#[cfg(test)]
+static TEST_PAGE: std::sync::atomic::AtomicI64 =
+  std::sync::atomic::AtomicI64::new(0);
+
+#[cfg(test)]
+pub(crate) fn set_test_page_size(page: i64) {
+  TEST_PAGE.store(page, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Walks a set of data envelopes a page at a time, in id order:
+/// each page is read past the last row of the previous one, so a
+/// row left behind (failed, or written meanwhile) is never read
+/// again, while the rows moved drop out of the set's key filter
+/// anyway. A page is rewrapped before the next is read: a rotation
+/// holds one page of wrapped keys at a time.
+struct Pages<'a, K> {
+  set: DataKeySet<'a>,
+  after: Option<Uuid>,
+  done: bool,
+  kind: PhantomData<K>,
+}
+
+impl<'a, K: EnvelopeKind> Pages<'a, K> {
+  fn new(set: DataKeySet<'a>) -> Pages<'a, K> {
+    Pages {
+      set,
+      after: None,
+      done: false,
+      kind: PhantomData,
+    }
   }
-  fn encryption_key(&self) -> Option<&EncryptionKeyId> {
-    Some(&self.encryption_key)
-  }
-  async fn take_envelope(
+
+  async fn next(
     &mut self,
-  ) -> mogh_error::Result<Option<EncryptedData>> {
-    // The envelope is not optional on checkpoints; leave an empty
-    // one behind rather than clone the (file sized) contents.
-    Ok(Some(std::mem::replace(
-      &mut self.data,
-      EncryptedData {
-        key: String::new(),
-        key_nonce: String::new(),
-        data: String::new(),
-        data_nonce: String::new(),
-      },
-    )))
-  }
-  async fn write_if(
-    &self,
-    key: &EncryptionKeyId,
-    data: EncryptedData,
-    expected_key: &str,
-  ) -> mogh_error::Result<bool> {
-    query::checkpoint::update_checkpoint_data_if(
-      &self.id,
-      key,
-      data,
-      expected_key,
-    )
-    .await
+  ) -> mogh_error::Result<Option<Vec<DataKey<K>>>> {
+    if self.done {
+      return Ok(None);
+    }
+    let page = page_size();
+    let rows =
+      query::data_key::list_data_keys(&self.set, self.after, page)
+        .await?;
+    self.done = (rows.len() as i64) < page;
+    let Some(last) = rows.last() else {
+      return Ok(None);
+    };
+    self.after = Some(last.id);
+    Ok(Some(rows.into_iter().map(DataKey::from).collect()))
   }
 }
 
@@ -465,6 +530,74 @@ async fn move_envelope<R: RotationRow>(
   })
 }
 
+/// The single-provider credential moves: onto `to`
+/// (Update{Secret,Filesystem,Key}ProviderEncryptionKey, only the
+/// wrapped data key re-encrypted), or with `to` None under a fresh
+/// data key on the key it rests under
+/// (Rotate{Secret,Filesystem,Key,Login}ProviderEnvelopeKey). The
+/// key and the envelope are read together
+/// ([take_envelope](RotationRow::take_envelope)), so a credential
+/// moved or rewritten since the provider was read is never
+/// unwrapped with a stale key; the write is
+/// [store_moved_credential]'s compare-and-swap. Nothing stored is a
+/// no-op. The caller vets `to`.
+pub(crate) async fn move_provider_credential<R: RotationRow>(
+  mut provider: R,
+  to: Option<&EncryptionKeyId>,
+) -> mogh_error::Result<()> {
+  let Some(data) = provider.take_envelope().await? else {
+    return Ok(());
+  };
+  let current =
+    provider.encryption_key().cloned().with_context(|| {
+      format!("The {} rests under no encryption key", R::NOUN)
+    })?;
+  let expected_key = data.key.clone();
+  let (to, data) = match to {
+    Some(to) => (
+      to,
+      rotate_encryption_key(
+        &current.0,
+        data,
+        provider.associated_data(),
+        &to.0,
+      )
+      .await?,
+    ),
+    None => (
+      &current,
+      rotate_envelope_key(
+        &current.0,
+        data,
+        provider.associated_data(),
+      )
+      .await?,
+    ),
+  };
+  store_moved_credential(&provider, to, data, &expected_key).await
+}
+
+/// Writes a moved credential back under `to`, compare-and-swap on
+/// the envelope it was read from (`expected_key`, the wrapped DEK):
+/// a credential stored (or moved) in between is a 409 (retry),
+/// never silently reverted to the one read before it.
+pub(crate) async fn store_moved_credential<R: RotationRow>(
+  provider: &R,
+  to: &EncryptionKeyId,
+  data: EncryptedData,
+  expected_key: &str,
+) -> mogh_error::Result<()> {
+  if provider.write_if(to, data, expected_key).await? {
+    return Ok(());
+  }
+  let mut noun = R::NOUN.to_string();
+  noun[..1].make_ascii_uppercase();
+  Err(
+    anyhow!("{noun} changed concurrently, retry")
+      .status_code(StatusCode::CONFLICT),
+  )
+}
+
 /// Rotate every node of the filesystem (archived included) onto
 /// `new_key`, the filesystem-wide encryption key. See
 /// [rotate_all_onto_key] for the failure posture; the remainder is
@@ -474,20 +607,35 @@ pub async fn rotate_filesystem_encryption_key(
   filesystem: &FilesystemId,
   new_key: &EncryptionKeyId,
 ) -> mogh_error::Result<u32> {
-  let nodes =
-    query::node::list_unrotated_nodes(filesystem, new_key).await?;
-  rotate_all_onto_key(nodes, new_key, "filesystem").await
+  rotate_all_onto_key::<Nodes>(
+    DataKeySet::Filesystem(filesystem, new_key),
+    new_key,
+    "filesystem",
+  )
+  .await
 }
 
-/// Rotate the given nodes onto `new_key`. Same failure posture as
-/// [rotate_all_onto_key]. Anything left behind keeps showing in the
-/// destination's `unrotated_nodes` count.
+/// Rotate the nodes of the subtree under `root_inode` (archived
+/// descendants included) onto `new_key`: what a cross filesystem
+/// move brought along under the source's key. Same failure posture
+/// as [rotate_all_onto_key]. Anything left behind keeps showing in
+/// the destination's `unrotated_nodes` count.
 /// Returns the number of nodes rotated.
-pub async fn rotate_nodes_onto_key(
-  nodes: Vec<NodeRecord>,
+pub async fn rotate_subtree_onto_key(
+  filesystem: &FilesystemId,
+  root_inode: u64,
   new_key: &EncryptionKeyId,
 ) -> mogh_error::Result<u32> {
-  rotate_all_onto_key(nodes, new_key, "filesystem").await
+  rotate_all_onto_key::<Nodes>(
+    DataKeySet::Subtree {
+      filesystem,
+      root_inode,
+      key: Some(new_key),
+    },
+    new_key,
+    "filesystem",
+  )
+  .await
 }
 
 /// Rotate every secret of the environment (archived included) onto
@@ -499,10 +647,12 @@ pub async fn rotate_environment_encryption_key(
   environment: &EnvironmentId,
   new_key: &EncryptionKeyId,
 ) -> mogh_error::Result<u32> {
-  let secrets =
-    query::secret::list_unrotated_secrets(environment, new_key)
-      .await?;
-  rotate_all_onto_key(secrets, new_key, "environment").await
+  rotate_all_onto_key::<Secrets>(
+    DataKeySet::Environment(environment, new_key),
+    new_key,
+    "environment",
+  )
+  .await
 }
 
 /// One secret of an environment-wide key rotation (also used when a
@@ -559,12 +709,7 @@ async fn rotate_row_onto_key<R: RotationRow>(
     format!("{} has data but no encryption key", R::NOUN)
   })?;
   if let Some(target) = row.checkpoint_target() {
-    rotate_checkpoint_encryption_keys(
-      target,
-      row.associated_data(),
-      new_key,
-    )
-    .await?;
+    rotate_checkpoint_encryption_keys(target, new_key).await?;
   }
   move_envelope(&row, data, &old_key, new_key).await
 }
@@ -578,43 +723,44 @@ async fn rotate_row_onto_key<R: RotationRow>(
 /// again. An entity written concurrently is skipped: its new
 /// envelope is under the key its writer chose (normally the
 /// container's new key already; otherwise the container's
-/// unrotated count keeps showing it). Returns the number of
-/// entities rotated.
-async fn rotate_all_onto_key<R: RotationRow>(
-  rows: Vec<R>,
+/// unrotated count keeps showing it). The set is walked a page at
+/// a time ([Pages]). Returns the number of entities rotated.
+async fn rotate_all_onto_key<K: EnvelopeKind>(
+  set: DataKeySet<'_>,
   new_key: &EncryptionKeyId,
   container: &str,
 ) -> mogh_error::Result<u32> {
   // The target key must be usable before touching any rows.
-  encryption_keys()
-    .get_or_insert(&new_key.0)
-    .await
-    .map_err(|e| e.error.context("Encryption key is not usable"))?;
-  let noun = R::NOUN;
-  let total = rows.len() as u32;
+  usable_encryption_key(&new_key.0).await?;
+  let noun = K::NOUN;
+  let mut total = 0u32;
   let mut rotated = 0u32;
   let mut first_error: Option<mogh_error::Error> = None;
-  for row in rows {
-    let name = row.name().to_string();
-    match rotate_row_onto_key(row, new_key).await {
-      Ok(Moved::Yes) => rotated += 1,
-      Ok(Moved::Nothing) => {}
-      Ok(Moved::Skipped) => warn!(
-        "Skipped rotating {noun} '{name}' onto key '{}': it was \
-        written during the rotation",
-        new_key.0
-      ),
-      Err(e) => {
-        warn!(
-          "Failed to rotate {noun} '{name}' onto key '{}' | {:#}",
-          new_key.0, e.error
-        );
-        if first_error.is_none() {
-          first_error = Some(
-            e.error
-              .context(format!("Failed to rotate {noun} '{name}'"))
-              .into(),
+  let mut pages = Pages::<K>::new(set);
+  while let Some(rows) = pages.next().await? {
+    total += rows.len() as u32;
+    for row in rows {
+      let name = row.name().to_string();
+      match rotate_row_onto_key(row, new_key).await {
+        Ok(Moved::Yes) => rotated += 1,
+        Ok(Moved::Nothing) => {}
+        Ok(Moved::Skipped) => warn!(
+          "Skipped rotating {noun} '{name}' onto key '{}': it was \
+          written during the rotation",
+          new_key.0
+        ),
+        Err(e) => {
+          warn!(
+            "Failed to rotate {noun} '{name}' onto key '{}' | {:#}",
+            new_key.0, e.error
           );
+          if first_error.is_none() {
+            first_error = Some(
+              e.error
+                .context(format!("Failed to rotate {noun} '{name}'"))
+                .into(),
+            );
+          }
         }
       }
     }
@@ -648,10 +794,7 @@ pub async fn rotate_app_secrets_onto_key(
   app_key: &EncryptionKeyId,
 ) -> mogh_error::Result<u32> {
   // The target key must be usable before touching any rows.
-  encryption_keys()
-    .get_or_insert(&app_key.0)
-    .await
-    .map_err(|e| e.error.context("Encryption key is not usable"))?;
+  usable_encryption_key(&app_key.0).await?;
   let users =
     query::user::list_user_records_with_totp_off_key(app_key).await?;
   let providers =
@@ -914,37 +1057,30 @@ pub async fn rotate_key_contents(
   let mut moved = KeyContentsMoved::default();
   let mut tally = RotationTally::default();
 
-  rotate_set(
-    query::encryption_key::list_node_records_by_encryption_key(from)
-      .await?,
+  rotate_pages::<Nodes>(
+    EnvelopeTable::Nodes,
     from,
     to,
     &mut tally,
     &mut moved.nodes,
   )
-  .await;
-  rotate_set(
-    query::encryption_key::list_secret_records_by_encryption_key(
-      from,
-    )
-    .await?,
+  .await?;
+  rotate_pages::<Secrets>(
+    EnvelopeTable::Secrets,
     from,
     to,
     &mut tally,
     &mut moved.secrets,
   )
-  .await;
-  rotate_set(
-    query::encryption_key::list_checkpoint_records_by_encryption_key(
-      from,
-    )
-    .await?,
+  .await?;
+  rotate_pages::<Checkpoints>(
+    EnvelopeTable::Checkpoints,
     from,
     to,
     &mut tally,
     &mut moved.checkpoints,
   )
-  .await;
+  .await?;
   rotate_set(
     query::encryption_key::list_secret_providers_by_encryption_key(
       from,
@@ -1031,6 +1167,22 @@ pub async fn rotate_key_contents(
   tally.finish(moved)
 }
 
+/// [rotate_set] over a table's data envelopes under `from`, a page
+/// at a time ([Pages]).
+async fn rotate_pages<K: EnvelopeKind>(
+  table: EnvelopeTable,
+  from: &EncryptionKeyId,
+  to: &EncryptionKeyId,
+  tally: &mut RotationTally,
+  moved: &mut u32,
+) -> mogh_error::Result<()> {
+  let mut pages = Pages::<K>::new(DataKeySet::Under(table, from));
+  while let Some(rows) = pages.next().await? {
+    rotate_set(rows, from, to, tally, moved).await;
+  }
+  Ok(())
+}
+
 /// One set of the key-wide rotation: each row's envelope moves
 /// from `from` onto `to`, the outcome recorded on the tally.
 async fn rotate_set<R: RotationRow>(
@@ -1059,39 +1211,41 @@ async fn rotate_set<R: RotationRow>(
 /// concurrently (its envelope replaced since it was read) is
 /// skipped; checkpoint data never changes after creation, so it
 /// was rewrapped by another rotation and rests under that one's
-/// key.
+/// key. The checkpoints are walked a page at a time ([Pages]). Each
+/// envelope is rewrapped under its own associated data, the
+/// checkpoint's id, not the target's.
 pub async fn rotate_checkpoint_encryption_keys(
   target: CheckpointTarget,
-  associated_data: &str,
   new_encryption_key_id: &EncryptionKeyId,
 ) -> mogh_error::Result<()> {
-  let checkpoints =
-    query::checkpoint::list_checkpoint_records(target).await?;
-  for checkpoint in checkpoints {
-    if checkpoint.encryption_key.0 == new_encryption_key_id.0 {
-      continue;
-    }
-    let expected_key = checkpoint.data.key.clone();
-    let data = rotate_encryption_key(
-      &checkpoint.encryption_key.0,
-      checkpoint.data,
-      &associated_data,
-      &new_encryption_key_id.0,
-    )
-    .await?;
-    let landed = query::checkpoint::update_checkpoint_data_if(
-      &checkpoint.id,
-      new_encryption_key_id,
-      data,
-      &expected_key,
-    )
-    .await?;
-    if !landed {
-      warn!(
-        "Skipped rotating checkpoint '{}' onto key '{}': it was \
-        written during the rotation",
-        checkpoint.name, new_encryption_key_id.0
-      );
+  let mut pages = Pages::<Checkpoints>::new(DataKeySet::Checkpoints(
+    &target,
+    new_encryption_key_id,
+  ));
+  while let Some(checkpoints) = pages.next().await? {
+    for DataKey(checkpoint, _) in checkpoints {
+      let data = rotate_encryption_key(
+        &checkpoint.encryption_key.0,
+        checkpoint.envelope(),
+        &checkpoint.associated_data,
+        &new_encryption_key_id.0,
+      )
+      .await?;
+      let landed = query::data_key::rewrap_data_key_if(
+        checkpoint.table,
+        checkpoint.id,
+        new_encryption_key_id,
+        &data,
+        &checkpoint.key,
+      )
+      .await?;
+      if !landed {
+        warn!(
+          "Skipped rotating checkpoint '{}' onto key '{}': it was \
+          written during the rotation",
+          checkpoint.name, new_encryption_key_id.0
+        );
+      }
     }
   }
   Ok(())

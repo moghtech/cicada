@@ -1,14 +1,17 @@
 //! Decrypting the envelope-holding entities (nodes, checkpoints,
-//! secrets) into their api entities, strictly or lossily.
+//! secrets) into their api entities, strictly or lossily, and
+//! encrypting new checkpoints.
 
 use std::collections::HashMap;
 
 use cicada_client::entities::{
   InterpolationMode,
-  checkpoint::{CheckpointEntity, CheckpointRecord},
+  checkpoint::{CheckpointEntity, CheckpointId, CheckpointTarget},
+  encryption_key::EncryptionKeyId,
   environment::EnvironmentId,
-  node::{NodeEntity, NodeRecord},
-  secret::{SecretEntity, SecretRecord},
+  node::NodeEntity,
+  secret::SecretEntity,
+  typeid::ResourceId as _,
 };
 use futures_util::{StreamExt as _, stream::FuturesOrdered};
 use mogh_encryption::Zeroizing;
@@ -17,9 +20,13 @@ use mogh_error::{
   anyhow::{Context as _, anyhow},
 };
 
-use crate::db::query;
+use crate::db::{
+  query::{self, checkpoint::CreateCheckpointQuery},
+  records::{CheckpointRecord, NodeRecord, SecretRecord},
+  sql::new_id,
+};
 
-use super::envelope::{decrypt_string, into_plain};
+use super::envelope::{decrypt_string, encrypt_data, into_plain};
 
 /// Whether (and with which secret environments) to interpolate
 /// secrets into decrypted file contents.
@@ -180,13 +187,44 @@ pub async fn decrypt_nodes_lossy(
   .await
 }
 
+/// A new checkpoint of `target` recording `plaintext`, encrypted
+/// on its own under `encryption_key`: the checkpoint's id is
+/// generated here, up front, as the envelope's associated data. Its
+/// ciphertext is bound to the checkpoint itself, never to its
+/// target, so neither can be copied over the other: a database
+/// writer putting an old checkpoint's envelope into its file or
+/// secret (a silent rollback), or one checkpoint's into another,
+/// leaves a decryption failure, not the old value. Callers encrypt
+/// the target's own envelope apart, with the target's id.
+pub async fn encrypt_checkpoint(
+  target: CheckpointTarget,
+  name: Option<String>,
+  description: Option<String>,
+  encryption_key: EncryptionKeyId,
+  plaintext: &[u8],
+) -> mogh_error::Result<CreateCheckpointQuery> {
+  let id = CheckpointId::from_u128(new_id().as_u128());
+  let data =
+    encrypt_data(&encryption_key.0, plaintext, &id.0).await?;
+  Ok(CreateCheckpointQuery {
+    id,
+    target,
+    name,
+    description,
+    encryption_key,
+    data,
+  })
+}
+
+/// Decrypts a checkpoint, its envelope bound to its own id (see
+/// [encrypt_checkpoint]).
 pub async fn decrypt_checkpoint(
   checkpoint: CheckpointRecord,
 ) -> mogh_error::Result<CheckpointEntity> {
   let data = decrypt_string(
     &checkpoint.encryption_key.0,
     checkpoint.data,
-    checkpoint.target.associated_data(),
+    &checkpoint.id.0,
   )
   .await?
   .map(into_plain);

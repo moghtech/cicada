@@ -121,15 +121,20 @@ pub fn resolve_provider_credential<'a>(
     if !provider.credential_set {
       return Ok(None);
     }
-    let bootstrap = provider.encryption_key.as_ref().context(
+    // The bootstrap key read with the envelope, not the record's:
+    // a credential moved onto another bootstrap key since the record
+    // was read unwraps under the key it rests under now.
+    let (bootstrap, data) =
+      query::key_provider::get_key_provider_credential_with_key(
+        &provider.id,
+      )
+      .await?;
+    let data = data.context(
+      "Key provider inline credential missing from database",
+    )?;
+    let bootstrap = bootstrap.context(
       "Key provider has an inline credential but no bootstrap key",
     )?;
-    let data =
-      query::key_provider::get_key_provider_credential(&provider.id)
-        .await?
-        .context(
-          "Key provider inline credential missing from database",
-        )?;
     let master = encryption_keys()
       .get_or_insert(&bootstrap.0)
       .await
@@ -152,6 +157,7 @@ pub fn resolve_provider_credential<'a>(
       aead::envelope_decrypt(&data, &master.key, &provider.id.0)
         .context("Failed to decrypt key provider credential")?;
     serde_json::from_slice(&bytes)
+      .map_err(crate::clients::json_error)
       .context("Invalid key provider credential payload")
       .map(Some)
       .map_err(Into::into)
@@ -232,26 +238,16 @@ pub async fn probe_key_provider(
     KeyProviderKind::Cicada => {
       // The remote is another Core, and the credential
       // authenticates there (GetCoreInfo, which also refuses this
-      // Core's own endpoint). A candidate (a credential not stored
-      // yet, or a provider not created yet) must neither be served
-      // from nor populate the stored provider's tokens.
-      let token =
-        crate::clients::key_provider_token(provider, credential)?;
-      let remote = if overridden || provider.id.0.is_empty() {
-        crate::clients::cicada::RemoteCicada::candidate(
-          &provider.endpoint,
-          provider.credential_id.as_deref(),
-          token,
-        )?
-      } else {
-        crate::clients::cicada::RemoteCicada::for_provider(
-          &provider.id.0,
-          &provider.endpoint,
-          provider.credential_id.as_deref(),
-          token,
-        )?
-      };
-      remote.probe().await?;
+      // Core's own endpoint).
+      crate::clients::cicada::RemoteCicada::for_probe(
+        &provider.id.0,
+        &provider.endpoint,
+        provider.credential_id.as_deref(),
+        crate::clients::key_provider_token(provider, credential)?,
+        overridden,
+      )?
+      .probe()
+      .await?;
     }
     KeyProviderKind::Barbican => {
       Barbican::from_key_provider(provider, credential)?

@@ -29,7 +29,7 @@ use mogh_error::{StatusCode, anyhow::Context as _};
 use tracing::{info, warn};
 
 use crate::{
-  api::audit::AuditTarget,
+  audit::AuditTarget,
   auth::audit,
   config::core_config,
   db::{
