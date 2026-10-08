@@ -34,8 +34,10 @@ use crate::{
     read::CicadaReadRequest,
     write::CicadaWriteRequest,
     ws::{
-      ChangeEvent, DeviceCommand, HELLO_THROTTLE, MountInfo,
-      PING_INTERVAL, WS_PROTOCOL, WsHello,
+      ChangeEvent, DeviceCommand, HELLO_THROTTLE, KICK_KEY_REMOVED,
+      KICK_SUPERSEDED, MAX_DECLARED_MOUNTS, MAX_MOUNT_ENVIRONMENTS,
+      MountInfo, PING_INTERVAL, WS_PROTOCOL, WsHello, mount_fits,
+      normalize_mount_environments,
     },
   },
   ws::{
@@ -55,13 +57,6 @@ const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
 /// key supersede each other in turns, and a flapping Core should
 /// not be hammered.
 const HEALTHY_AFTER: Duration = Duration::from_secs(15);
-/// Every Hello carries the mount declaration, and Core stores it
-/// per connection and re-resolves its event subscriptions from it,
-/// so it stays small. Identical declarations collapse into one, and
-/// a runaway config is truncated rather than sent, keeping a mount
-/// for every filesystem and environment first (see
-/// [normalize_mounts]).
-pub(crate) const MAX_DECLARED_MOUNTS: usize = 256;
 /// A repeat Hello waits this long past the throttle (and past the
 /// last change to the declaration) so a burst of changes collapses
 /// into one, and so the throttle is measured with a margin: Core
@@ -218,10 +213,12 @@ impl Link {
   /// Returns whether Core still subscribes the connection to the
   /// change events of every mount given. Past 256 distinct mounts
   /// the declaration is truncated, keeping one mount for each
-  /// filesystem and environment first, so this only turns `false`
-  /// when those alone do not fit: then some mounts get no change
-  /// events, and an owner serving content from a cache that events
-  /// keep current must stop trusting it.
+  /// filesystem and environment first, and a mount keeps at most 64
+  /// environments, so this only turns `false` when those alone do
+  /// not fit or a cut environment is named by no declared mount:
+  /// then some mounts get no change events, and an owner serving
+  /// content from a cache that events keep current must stop
+  /// trusting it.
   pub fn set_mounts(&self, mounts: Vec<MountInfo>) -> bool {
     let next = normalize_mounts(mounts);
     let complete = next.complete;
@@ -276,9 +273,10 @@ pub(crate) struct Declaration {
   /// The distinct mounts left out past [MAX_DECLARED_MOUNTS].
   pub(crate) omitted: usize,
   /// Whether the declared mounts still name every filesystem and
-  /// environment the full set does. Core subscribes the connection
-  /// to exactly those, so then every mount, listed or not, gets its
-  /// change events.
+  /// environment the full set does (an environment cut off a mount
+  /// past [MAX_MOUNT_ENVIRONMENTS] included). Core subscribes the
+  /// connection to exactly those, so then every mount, listed or
+  /// not, gets its change events.
   pub(crate) complete: bool,
 }
 
@@ -298,7 +296,7 @@ impl Declaration {
     let total = declared + self.omitted;
     if !self.complete {
       warn!(
-        "Declaring {declared} of {total} mounts to Core | the rest name filesystems or environments no declared mount does, so Core pushes no change events for them"
+        "Declaring {declared} of {total} mounts to Core, at most {MAX_MOUNT_ENVIRONMENTS} environments each | Core pushes no change events for the filesystems and environments the declared mounts don't name"
       );
     } else if self.omitted > 0 {
       warn!(
@@ -308,30 +306,76 @@ impl Declaration {
   }
 }
 
-/// Deduplicates and caps a mount declaration, see
-/// [MAX_DECLARED_MOUNTS]. Past the cap, the mounts naming a
-/// filesystem or environment no earlier pick names come first (Core
-/// resolves its event subscriptions from those two alone, so they
-/// keep every mount subscribed), then the rest in order. The result
-/// keeps the given order, so equal sets declare equal.
+/// Normalizes a mount declaration within the caps Core applies to
+/// every one it receives ([crate::api::ws::normalize_mounts]), so
+/// Core keeps it whole: each mount's environments are deduplicated
+/// and cut to [MAX_MOUNT_ENVIRONMENTS]
+/// ([normalize_mount_environments]), a mount Core would drop
+/// ([mount_fits]: a string over its cap) is left out and counts as
+/// omitted, and identical mounts collapse into one. Past
+/// [MAX_DECLARED_MOUNTS], the mounts naming a filesystem or
+/// environment no earlier pick names come first (Core resolves its
+/// event subscriptions from those two alone, so they keep every
+/// mount subscribed), then the rest in order. The result keeps the
+/// given order, so equal sets declare equal.
+///
+/// Complete while the declared mounts name every filesystem and
+/// environment the given ones do: the change events of a mount
+/// left out (or of an environment cut off one) still come then.
 pub(crate) fn normalize_mounts(
   mounts: Vec<MountInfo>,
 ) -> Declaration {
+  let named_filesystems = mounts
+    .iter()
+    .filter_map(|mount| mount.filesystem.clone())
+    .collect::<HashSet<_>>();
+  let named_environments = mounts
+    .iter()
+    .flat_map(|mount| mount.environments.iter().cloned())
+    .collect::<HashSet<_>>();
+  let mut oversized = Vec::<MountInfo>::new();
   let mut unique = Vec::<MountInfo>::with_capacity(mounts.len());
-  for mount in mounts {
-    if !unique.contains(&mount) {
+  for mut mount in mounts {
+    normalize_mount_environments(&mut mount);
+    if !mount_fits(&mount) {
+      if !oversized.contains(&mount) {
+        oversized.push(mount);
+      }
+    } else if !unique.contains(&mount) {
       unique.push(mount);
     }
   }
+  let (mounts, omitted) = cap_mounts(unique);
+  let filesystems = mounts
+    .iter()
+    .filter_map(|mount| mount.filesystem.as_deref())
+    .collect::<HashSet<_>>();
+  let environments = mounts
+    .iter()
+    .flat_map(|mount| mount.environments.iter().map(String::as_str))
+    .collect::<HashSet<_>>();
+  let complete = named_filesystems
+    .iter()
+    .all(|filesystem| filesystems.contains(filesystem.as_str()))
+    && named_environments
+      .iter()
+      .all(|environment| environments.contains(environment.as_str()));
+  Declaration {
+    mounts,
+    omitted: omitted + oversized.len(),
+    complete,
+  }
+}
+
+/// [normalize_mounts] past the oversized mounts: `unique` holds
+/// distinct mounts. Returns the mounts kept and how many were left
+/// out.
+fn cap_mounts(unique: Vec<MountInfo>) -> (Vec<MountInfo>, usize) {
   if unique.len() <= MAX_DECLARED_MOUNTS {
-    return Declaration {
-      mounts: unique,
-      ..Declaration::default()
-    };
+    return (unique, 0);
   }
   let mut picked = vec![false; unique.len()];
   let mut count = 0;
-  let mut complete = true;
   let mut filesystems = HashSet::<&str>::new();
   let mut environments = HashSet::<&str>::new();
   for (i, mount) in unique.iter().enumerate() {
@@ -346,8 +390,9 @@ pub(crate) fn normalize_mounts(
     if !new_filesystem && !new_environment {
       continue;
     }
+    // Full: what the rest names alone is left out
+    // ([normalize_mounts] finds it incomplete).
     if count == MAX_DECLARED_MOUNTS {
-      complete = false;
       break;
     }
     picked[i] = true;
@@ -371,11 +416,7 @@ pub(crate) fn normalize_mounts(
     .zip(picked)
     .filter_map(|(mount, picked)| picked.then_some(mount))
     .collect();
-  Declaration {
-    mounts,
-    omitted,
-    complete,
-  }
+  (mounts, omitted)
 }
 
 /// Owns the websocket until `link_shutdown` triggers: connect
@@ -753,9 +794,7 @@ fn after_connection(
   lived: Duration,
   kicked: Option<&str>,
 ) -> (Reconnect, Duration) {
-  if kicked
-    .is_some_and(|reason| reason.contains("public key removed"))
-  {
+  if kicked == Some(KICK_KEY_REMOVED) {
     return (Reconnect::Rotated, INITIAL_BACKOFF);
   }
   let healthy = lived >= HEALTHY_AFTER;
@@ -930,7 +969,7 @@ fn drain_pushes(
 
 /// Logs Core's reason for closing the connection.
 fn note_kick(reason: &str) {
-  if reason.contains("superseded") {
+  if reason == KICK_SUPERSEDED {
     warn!(
       "Core is closing the connection: {reason} | another device connected with this device's key: two instances sharing one private key kick each other off in turns, give each its own device"
     );
@@ -942,7 +981,10 @@ fn note_kick(reason: &str) {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::{api::ws::MountKind, device::DeviceConfig};
+  use crate::{
+    api::ws::{MAX_MOUNT_FIELD_BYTES, MountKind},
+    device::DeviceConfig,
+  };
 
   fn mount(filesystem: &str, mountpoint: &str) -> MountInfo {
     MountInfo {
@@ -1030,6 +1072,87 @@ mod tests {
     assert_eq!(declaration.omitted, 1);
   }
 
+  /// A mount Core would drop (a string over its cap) is left out
+  /// of the declaration: complete while another declared mount
+  /// names its filesystem and environments, so its change events
+  /// still come.
+  #[test]
+  fn oversized_mounts_are_not_declared() {
+    let oversized =
+      mount("app", &"/".repeat(MAX_MOUNT_FIELD_BYTES + 1));
+    let declaration = normalize_mounts(vec![
+      oversized.clone(),
+      mount("app", "/run/cicada/app"),
+    ]);
+    assert_eq!(declaration.mounts, [mount("app", "/run/cicada/app")]);
+    assert_eq!(declaration.omitted, 1);
+    assert!(declaration.complete);
+    let declaration =
+      normalize_mounts(vec![oversized, mount("other", "/run/other")]);
+    assert_eq!(declaration.mounts, [mount("other", "/run/other")]);
+    assert_eq!(declaration.omitted, 1);
+    assert!(!declaration.complete);
+  }
+
+  /// Core keeps at most [MAX_MOUNT_ENVIRONMENTS] environments of a
+  /// mount: a mount listing more is declared cut, and the
+  /// declaration is incomplete unless another declared mount names
+  /// the environments cut off.
+  #[test]
+  fn environments_past_the_cap_are_cut() {
+    let stack = MountInfo {
+      environments: (0..=MAX_MOUNT_ENVIRONMENTS)
+        .map(|i| format!("e{i}"))
+        .collect(),
+      ..mount("app", "/run/cicada/app")
+    };
+    let declaration = normalize_mounts(vec![stack.clone()]);
+    assert!(!declaration.complete);
+    assert_eq!(declaration.omitted, 0);
+    assert_eq!(declaration.mounts.len(), 1);
+    assert_eq!(
+      declaration.mounts[0].environments,
+      stack.environments[..MAX_MOUNT_ENVIRONMENTS]
+    );
+    let other = MountInfo {
+      environments: vec![format!("e{MAX_MOUNT_ENVIRONMENTS}")],
+      ..mount("app", "/run/cicada/other")
+    };
+    assert!(normalize_mounts(vec![stack, other]).complete);
+  }
+
+  /// Core keeps what a device declares whole: the declaration is
+  /// already normalized the way Core normalizes every one it
+  /// receives.
+  #[test]
+  fn core_keeps_the_declaration_whole() {
+    let declarations = [
+      vec![MountInfo {
+        environments: vec!["a".into(), "b".into(), "a".into()],
+        ..mount("app", "/run/cicada/app")
+      }],
+      vec![MountInfo {
+        environments: (0..MAX_MOUNT_ENVIRONMENTS * 2)
+          .map(|i| format!("e{i}"))
+          .collect(),
+        ..mount("app", "/run/cicada/app")
+      }],
+      (0..MAX_DECLARED_MOUNTS * 2)
+        .map(|i| {
+          mount(&format!("fs-{}", i % 300), &format!("/m/{i}"))
+        })
+        .chain([mount("app", &"/".repeat(MAX_MOUNT_FIELD_BYTES + 1))])
+        .collect(),
+    ];
+    for mounts in declarations {
+      let declaration = normalize_mounts(mounts);
+      assert_eq!(
+        crate::api::ws::normalize_mounts(declaration.mounts.clone()),
+        (declaration.mounts, false)
+      );
+    }
+  }
+
   #[test]
   fn a_healthy_connection_resets_the_backoff() {
     let escalated = Duration::from_secs(300);
@@ -1057,7 +1180,7 @@ mod tests {
       after_connection(
         Duration::from_secs(8),
         short,
-        Some("superseded by a newer connection")
+        Some(KICK_SUPERSEDED)
       ),
       (Reconnect::Backoff, Duration::from_secs(8))
     );
@@ -1067,11 +1190,7 @@ mod tests {
     );
     // A rotation retired the session's key: at once, reset.
     assert_eq!(
-      after_connection(
-        escalated,
-        short,
-        Some("device public key removed")
-      ),
+      after_connection(escalated, short, Some(KICK_KEY_REMOVED)),
       (Reconnect::Rotated, INITIAL_BACKOFF)
     );
     // Each escalation doubles, up to the configured cap.
@@ -1326,7 +1445,7 @@ mod tests {
         }),
       )
       .await;
-      let closed = kick(socket, "device public key removed").await;
+      let closed = kick(socket, KICK_KEY_REMOVED).await;
       let (socket, accepted) =
         next_connection(&mut connections).await;
       assert!(

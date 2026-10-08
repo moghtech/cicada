@@ -2,7 +2,8 @@
 //! loader (`cicada_loader`): a device identity (its key pair and the
 //! signed client), onboarding and recovery, key rotation, and the
 //! supervised websocket link to Core with its pushed change events.
-//! Feature `device`, which implies `blocking` and `ws`.
+//! Feature `device`, which implies `sync` (the device signs with
+//! the blocking [CicadaClient]) and `ws`.
 //!
 //! Everything hangs off a [Device] the caller owns: no process
 //! globals, no config file, no signal handling. The caller builds
@@ -46,12 +47,12 @@ pub use rotation::MaxAge;
 pub use shutdown::Shutdown;
 
 use crate::{
-  CicadaClient,
   entities::ClientType,
   entities::config::{
     empty_or_redacted, periphery::PeripheryConfig,
     redact_unless_file, sanitize_address,
   },
+  sync::CicadaClient,
 };
 
 /// What a device needs to reach Core and identify itself. Raw

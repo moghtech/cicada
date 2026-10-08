@@ -9,8 +9,8 @@ use super::{
   access::{Denied, core_unreachable},
 };
 use crate::{
-  CicadaClient, CicadaClientState, api::write::CreateDevice,
-  entities::ClientType,
+  CicadaClientState, api::write::CreateDevice, entities::ClientType,
+  sync::CicadaClient,
 };
 
 impl Device {

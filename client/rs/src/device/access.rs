@@ -29,11 +29,11 @@ use tracing::{debug, error, info, warn};
 
 use super::Device;
 use crate::{
-  CicadaClient, CicadaClientState, SIGNED_AT_ANOTHER_TIME,
-  SIGNED_FOR_ANOTHER_HOST,
+  CicadaClientState, SIGNED_AT_ANOTHER_TIME, SIGNED_FOR_ANOTHER_HOST,
   entities::device::{
     DEVICE_ADDRESS_NOT_ALLOWED, DEVICE_DISABLED, DEVICE_KEY_EXPIRED,
   },
+  sync::CicadaClient,
 };
 
 /// The shortest wait after an attempt to regain access failed,

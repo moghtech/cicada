@@ -66,11 +66,12 @@ use tracing::{debug, error, info, instrument, warn};
 
 use super::{Device, access::may_have_gone_through};
 use crate::{
-  CicadaClient, CicadaClientState,
+  CicadaClientState,
   api::{
     read::{GetDevicePublicKeyInfo, GetDevicePublicKeyInfoResponse},
     write::{AddDevicePublicKey, RetireOtherDevicePublicKeys},
   },
+  sync::CicadaClient,
 };
 
 /// How often the key's age is checked against the interval (at

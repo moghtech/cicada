@@ -15,8 +15,7 @@ use std::path::PathBuf;
 use serde::Deserialize;
 
 use crate::entities::config::{
-  REDACTED, empty_or_redacted,
-  logger::{LogConfig, LogLevel, StdioLogMode},
+  EnvAlias, REDACTED, empty_or_redacted, logger::LogConfig,
   redact_unless_file, sanitize_address,
 };
 
@@ -24,6 +23,10 @@ use crate::entities::config::{
 ///
 /// The variables should be passed in the traditional `UPPER_SNAKE_CASE` format,
 /// although the lower case format can still be parsed.
+///
+/// The logging variables (`CICADA_LOGGING_*`, `CICADA_PRETTY_STARTUP_CONFIG`,
+/// `CICADA_UNSAFE_UNSANITIZED_STARTUP_CONFIG`) are read into [LogEnv](super::logger::LogEnv), the same
+/// for Core and Periphery.
 #[derive(Debug, Deserialize)]
 pub struct Env {
   /// Specify the config paths (files or folders) used to build up the
@@ -82,15 +85,21 @@ pub struct Env {
 
   /// Override `private_key`
   pub cicada_private_key: Option<String>,
-  /// Override `private_key` with file
+  /// Override `private_key` with the key file's path, the same as
+  /// `private_key = "file:<path>"`: the key is generated there when
+  /// missing and rewritten there by key rotation. Wins over
+  /// `CICADA_PRIVATE_KEY`, as every `_FILE` variable wins over its
+  /// plain one.
   pub cicada_private_key_file: Option<PathBuf>,
   /// Override `onboarding_key`
   pub cicada_onboarding_key: Option<String>,
-  /// Override `onboarding_key` from file
+  /// Override `onboarding_key` from file (trimmed). Wins over
+  /// `CICADA_ONBOARDING_KEY`.
   pub cicada_onboarding_key_file: Option<PathBuf>,
   /// Override `recovery_key`
   pub cicada_recovery_key: Option<String>,
-  /// Override `recovery_key` from file
+  /// Override `recovery_key` from file (trimmed). Wins over
+  /// `CICADA_RECOVERY_KEY`.
   pub cicada_recovery_key_file: Option<PathBuf>,
   /// Override `device_name`
   pub cicada_device_name: Option<String>,
@@ -148,31 +157,35 @@ pub struct Env {
   pub cicada_ready_marker: Option<PathBuf>,
   /// Override `auto_shutdown`
   pub cicada_auto_shutdown: Option<String>,
-
-  // LOGGING
-  /// Override `logging.level`
-  pub cicada_logging_level: Option<LogLevel>,
-  /// Override `logging.stdio`
-  pub cicada_logging_stdio: Option<StdioLogMode>,
-  /// Override `logging.pretty`
-  pub cicada_logging_pretty: Option<bool>,
-  /// Override `logging.location`
-  pub cicada_logging_location: Option<bool>,
-  /// Override `logging.ansi`
-  pub cicada_logging_ansi: Option<bool>,
-  /// Override `logging.timestamps`
-  pub cicada_logging_timestamps: Option<bool>,
-  /// Override `logging.otlp_endpoint`
-  pub cicada_logging_otlp_endpoint: Option<String>,
-  /// Override `logging.opentelemetry_service_name`
-  pub cicada_logging_opentelemetry_service_name: Option<String>,
-  /// Override `logging.opentelemetry_scope_name`
-  pub cicada_logging_opentelemetry_scope_name: Option<String>,
-  /// Override `pretty_startup_config`
-  pub cicada_pretty_startup_config: Option<bool>,
-  /// Override `unsafe_unsanitized_startup_config`
-  pub cicada_unsafe_unsanitized_startup_config: Option<bool>,
 }
+
+/// The second names of [Env]'s variables (its `#[serde(alias)]`s),
+/// which Periphery cuts down to one when both are set
+/// ([resolve_env_aliases](super::resolve_env_aliases)). Every alias
+/// of [Env] has to be listed: a test holds it to that.
+/// (`CICADA_ADDRESS` is no serde alias, see [Env::cicada_address].)
+pub const ENV_ALIASES: &[EnvAlias] = &[
+  EnvAlias {
+    canonical: "CICADA_CONFIG_PATHS",
+    alias: "CICADA_CONFIG_PATH",
+  },
+  EnvAlias {
+    canonical: "CICADA_CONFIG_KEYWORDS",
+    alias: "CICADA_CONFIG_KEYWORD",
+  },
+  EnvAlias {
+    canonical: "CICADA_FILESYSTEMS",
+    alias: "CICADA_FILESYSTEM",
+  },
+  EnvAlias {
+    canonical: "CICADA_ENVIRONMENTS",
+    alias: "CICADA_ENVIRONMENT",
+  },
+  EnvAlias {
+    canonical: "CICADA_HOOKS",
+    alias: "CICADA_HOOK",
+  },
+];
 
 /// # Periphery Configuration File
 ///
@@ -269,6 +282,7 @@ pub struct PeripheryConfig {
   /// If a file is specified and does not exist, will try to generate one at the path
   /// and use it going forward. An existing key file is never
   /// replaced: one which holds no Ed25519 key is an error.
+  /// `CICADA_PRIVATE_KEY_FILE=<path>` is the same as `file:<path>`.
   ///
   /// Default: `file:/etc/cicada/keys/cperiphery.key`
   /// (the Docker images override this to `file:/config/keys/cperiphery.key`).
@@ -314,8 +328,8 @@ pub struct PeripheryConfig {
   /// do not matter), and checked at every start (a short lived
   /// periphery with `auto_shutdown` still rotates) and hourly
   /// after. Only for a
-  /// `file:` `private_key` in a writable directory
-  /// (`CICADA_PRIVATE_KEY_FILE` passes the contents inline). An
+  /// `file:` `private_key` (or `CICADA_PRIVATE_KEY_FILE`) in a
+  /// writable directory. An
   /// admin can also trigger a rotation from the device page while
   /// the device is connected.
   ///
@@ -362,7 +376,8 @@ pub struct PeripheryConfig {
   ///   `$default_mount_root/app-prod-app2-prod/.env`), so set
   ///   `mount` for those. The
   ///   mountpoint may not be the mount root itself or one of its
-  ///   parents. When the target is not RAM backed (tmpfs), a
+  ///   parents, and an absolute one may not contain `..`. When the
+  ///   target is not RAM backed (tmpfs), a
   ///   warning is logged, as the secrets are then written to
   ///   persistent storage.
   /// - `uid` / `gid`: owner of the file(s). Defaults to the
@@ -409,8 +424,9 @@ pub struct PeripheryConfig {
   /// If omitted, mounts to `$default_mount_root/$name`, or when a remote `path` is given,
   /// to `$default_mount_root/$name/<last component of path>`.
   /// The resulting mountpoint may not be `$default_mount_root` itself or one of its
-  /// parents (it would put the shared mount root under one mount's control), and a
-  /// filesystem whose name is not a plain path component is refused.
+  /// parents (it would put the shared mount root under one mount's control), an absolute
+  /// `mount` may not contain `..`, and a filesystem whose name is not a plain path
+  /// component is refused.
   ///
   /// The `kind` (or `type`) parameter selects the mount implementation:
   /// - `tmpfs` (default): mounts a RAM backed tmpfs and keeps the source filesystem
@@ -422,6 +438,10 @@ pub struct PeripheryConfig {
   ///   When `path` names a single file, the mount target is that file rather than a
   ///   directory, eg. `netbird|path=config.yaml` syncs to `/run/cicada/netbird/config.yaml`.
   ///   This requires the target to be under an existing tmpfs.
+  ///   What it delivers is its owner's alone (and root's): the mount directory and
+  ///   folders without a perm in Cicada are 0700, files 0600 (write bits off unless
+  ///   `rw=true`), owned by `uid` (default: the periphery user) and `gid` (default:
+  ///   `uid`). Set `uid` to the user of the app reading the files.
   ///   The tmpfs lifecycle is independent of periphery (so it can be mounted into
   ///   containers): an existing tmpfs is reused on start, and on shutdown its contents
   ///   are cleared (files truncated) while the mount itself is left in place. Set
@@ -433,15 +453,19 @@ pub struct PeripheryConfig {
   ///   `clear=true` (the default), changes made while periphery is not running are lost.
   ///   `rw=true` cannot be combined with `interpolated=true` (it would write resolved
   ///   secrets back into the source).
-  /// - `fuse`: serves the filesystem live over FUSE, every read hits Cicada Core.
+  /// - `fuse`: serves the filesystem live over FUSE, opening a file hits Cicada Core
+  ///   (reads of an open file are served from the contents fetched at open, which
+  ///   further opens of the file share until a write or a change event).
+  ///   Only the binary on the host serves it: the container images carry no FUSE.
   ///
   /// Secret environments: `env=app/prod` (also `environments=`) selects the secret
   /// environments (by id or path) used for interpolation. A child environment
   /// inherits its parents, so `app/prod` already covers `app`; several are applied
   /// in order (`env=app/prod,app2/prod`), so when the same secret name exists in
-  /// several, the later environment wins. The device must be granted each listed
-  /// environment by a policy. Without `env`, no secrets are available to
-  /// interpolate.
+  /// several, the later environment wins (a child still wins over an ancestor
+  /// listed after it: the ancestor is already in place, before the child). The
+  /// device must be granted each listed environment by a policy. Without `env`,
+  /// no secrets are available to interpolate.
   ///
   /// Example:
   ///
@@ -514,7 +538,7 @@ pub struct PeripheryConfig {
   ///   named by one of `pid=`, `pidfile=` (read when the hook
   ///   fires) or `comm=` (every process with that command name
   ///   whose parent is not named the same, so a master and not its
-  ///   workers).
+  ///   workers). PID 1 is never a target.
   ///
   /// Common parameters: `debounce=` (a duration: `500ms`, `2s`,
   /// `1m`; a bare number is seconds) overrides `hook_debounce_ms`
@@ -803,7 +827,7 @@ impl PeripheryConfig {
         .map(|spec| sanitize_hook_spec(spec))
         .collect(),
       docker_host: sanitize_url(&self.docker_host),
-      logging: self.logging.clone(),
+      logging: self.logging.sanitized(),
       pretty_startup_config: self.pretty_startup_config,
       unsafe_unsanitized_startup_config: self
         .unsafe_unsanitized_startup_config,
@@ -984,6 +1008,16 @@ mod tests {
     empty_or_redacted, sanitize_hook_spec, sanitize_url,
     split_filesystem_specs,
   };
+
+  /// [super::ENV_ALIASES] lists every alias of [super::Env], each
+  /// with the field it is an alias of.
+  #[test]
+  fn env_aliases_are_all_listed() {
+    super::super::tests::assert_env_aliases_listed::<super::Env>(
+      include_str!("periphery.rs"),
+      super::ENV_ALIASES,
+    );
+  }
 
   #[test]
   fn env_var_parses_filesystem_specs() {
@@ -1293,6 +1327,11 @@ mod tests {
       onboarding_key: Some("O-secret".to_string()),
       recovery_key: Some(String::new()),
       docker_host: "tcp://user:pass@proxy:2375".to_string(),
+      logging: super::LogConfig {
+        otlp_endpoint: "https://otel:hunter2@otel.example.com:4318"
+          .to_string(),
+        ..Default::default()
+      },
       ..Default::default()
     };
     let sanitized = config.sanitized();
@@ -1300,6 +1339,11 @@ mod tests {
     assert_eq!(sanitized.onboarding_key, Some(redacted.clone()));
     assert_eq!(sanitized.recovery_key, Some(String::new()));
     assert_eq!(sanitized.docker_host, "tcp://proxy:2375");
+    // The collector's credentials are not logged either.
+    assert!(!format!("{sanitized:?}").contains("hunter2"));
+    assert!(
+      sanitized.logging.otlp_endpoint.contains("otel.example.com")
+    );
     assert_eq!(
       super::PeripheryConfig::default().sanitized().private_key,
       super::PeripheryConfig::default().private_key

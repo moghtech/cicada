@@ -3,15 +3,58 @@
 //! This is a client library for the Cicada Core API.
 //! It contains:
 //! - Definitions for the application [api] and [entities].
-//! - A [client][CicadaClient] to interact with the Cicada Core API.
+//! - Two clients to interact with the Cicada Core API, with the
+//!   same methods: [CicadaClient], async (feature `async`, on by
+//!   default), and [sync::CicadaClient], blocking (feature `sync`).
 //! - Information on configuring Cicada [Core][entities::config::core] and [Periphery][entities::config::periphery].
 //!
+//! The clients sign every request with an Ed25519 private key they
+//! never send: a user's signing key (the `private_key` the auth
+//! api's `CreateSigningKey` returns, see `signing_key`), or a
+//! device, onboarding or recovery key (`builder`). They do not log
+//! in with a jwt or present an api key on their requests; their
+//! token helpers (`create_api_token` and the others next to it)
+//! take an api key pair or a token explicitly. See [api] for every
+//! credential Core accepts and the two request body shapes.
+//!
+//! ## Features
+//!
+//! The features are additive: a client is the same whatever else
+//! the build enables, so a crate using the async client keeps it
+//! async next to one using the blocking client.
+//!
+//! - `async` (default): the async client, [CicadaClient], whose
+//!   request methods (`read`, `write`, `auth_login`, the api token
+//!   calls, ...) are `async fn`s. Without it (`default-features =
+//!   false`) it is not compiled at all.
+//! - `sync`: the blocking client, [sync::CicadaClient], with the
+//!   same methods as blocking `fn`s. It can be enabled next to
+//!   `async`.
+//! - `ws`: the device websocket (`cicada_client::ws`), opened with
+//!   `connect_ws` of the clients enabled next to it: it needs
+//!   `async` or `sync`.
+//! - `device`: the device runtime shared by Periphery and
+//!   `cicada_loader` (`cicada_client::device`): onboarding, recovery,
+//!   key rotation, the supervised websocket link. Implies `sync` and
+//!   `ws`, not `async`.
+//! - `logger`: requests carry the current span's trace context
+//!   ([TRACEPARENT_HEADER]).
+//! - `utoipa`: the OpenAPI schemas of the api.
+//!
+// A client the build leaves out is linked on docs.rs, which
+// documents every feature.
+#![cfg_attr(
+  not(feature = "async"),
+  doc = "[CicadaClient]: https://docs.rs/cicada_client/latest/cicada_client/struct.CicadaClient.html"
+)]
+#![cfg_attr(
+  not(feature = "sync"),
+  doc = "[sync::CicadaClient]: https://docs.rs/cicada_client/latest/cicada_client/sync/struct.CicadaClient.html"
+)]
 
 use http::Method;
 use mogh_error::anyhow::{self, Context as _};
-use mogh_pki::{EncodedKeyPair, Pkcs8PrivateKey, PkiKind};
-
-use crate::entities::ClientType;
+use mogh_pki::EncodedKeyPair;
 
 pub use reqwest;
 
@@ -21,16 +64,35 @@ pub mod entities;
 #[cfg(feature = "utoipa")]
 pub mod openapi;
 
-#[cfg(feature = "ws")]
+#[cfg(any(feature = "async", feature = "sync"))]
+mod request;
+
+#[cfg(feature = "async")]
+mod async_client;
+#[cfg(feature = "async")]
+pub use async_client::{CicadaClient, CicadaClientBuilder};
+
+#[cfg(feature = "sync")]
+pub mod sync;
+
+#[cfg(all(feature = "ws", any(feature = "async", feature = "sync")))]
 pub mod ws;
+#[cfg(all(
+  feature = "ws",
+  not(any(feature = "async", feature = "sync"))
+))]
+compile_error!(
+  "cicada_client's `ws` feature opens the websocket with a client: enable `async` or `sync` with it"
+);
 
 #[cfg(feature = "device")]
 pub mod device;
 
-mod request;
-
-// The dev dependencies of the device runtime's tests
+// Dev dependencies of tests a feature set leaves out: tokio runs the
+// async ones, the others serve the device runtime's
 // (`device::core_tests`).
+#[cfg(all(test, not(any(feature = "async", feature = "ws"))))]
+use tokio as _;
 #[cfg(all(test, not(feature = "device")))]
 use {axum as _, mogh_auth_server as _, mogh_rate_limit as _};
 
@@ -49,9 +111,14 @@ pub const MAX_HTTP_BODY_BYTES: usize = 2 * 1024 * 1024;
 /// none.
 pub const TRACEPARENT_HEADER: &str = "traceparent";
 
+/// The header carrying a signed request's
+/// [ClientType](entities::ClientType).
+pub const API_TYPE_HEADER: &str = "x-api-type";
+
 /// The current span's `traceparent` to send with a request:
 /// `mogh_logger::current_traceparent`, `None` without the `logger`
 /// feature.
+#[cfg(any(feature = "async", feature = "sync"))]
 pub(crate) fn current_traceparent() -> Option<String> {
   #[cfg(feature = "logger")]
   {
@@ -61,172 +128,6 @@ pub(crate) fn current_traceparent() -> Option<String> {
   {
     None
   }
-}
-
-#[cfg(not(feature = "blocking"))]
-type ReqwestClient = reqwest::Client;
-#[cfg(feature = "blocking")]
-type ReqwestClient = reqwest::blocking::Client;
-
-pub struct CicadaClient {
-  reqwest: ReqwestClient,
-  address: String,
-  auth_address: String,
-  /// The host of `address`, which every request is signed for
-  /// ([url_host]).
-  host: String,
-  client_type: ClientType,
-  /// The key pair requests are signed with (Ed25519).
-  keys: EncodedKeyPair,
-}
-
-impl CicadaClient {
-  /// The same client (address, client type, http client) signing
-  /// with another private key: a periphery key rotation probes and
-  /// then adopts its new key this way.
-  pub fn with_private_key(
-    &self,
-    private_key: &Pkcs8PrivateKey,
-  ) -> anyhow::Result<CicadaClient> {
-    Ok(CicadaClient {
-      reqwest: self.reqwest.clone(),
-      address: self.address.clone(),
-      auth_address: self.auth_address.clone(),
-      host: self.host.clone(),
-      client_type: self.client_type,
-      keys: signing_keys(private_key)?,
-    })
-  }
-
-  /// The host this client signs its requests for: the lowercase
-  /// `host[:port]` of its address, without the port when it is the
-  /// default of the scheme. Core accepts a request signed for its
-  /// `host` or one of its `extra_hosts`.
-  pub fn host(&self) -> &str {
-    &self.host
-  }
-
-  /// Configure a client authenticating as the user owning the
-  /// signing key `private_key` (an Ed25519 key in pkcs8, base64 der
-  /// or pem: the `private_key` the auth api's `CreateSigningKey`
-  /// returns, or one of a pair generated elsewhere whose public key
-  /// was given to it), then finish with
-  /// [CicadaClientBuilder::build]. Every request is signed with it
-  /// (`X-API-TYPE: User`), the key itself is never sent.
-  /// [auth_manage](Self::auth_manage) is signed too: Core lets a
-  /// signing key do what an api key may there (the login provider /
-  /// trusted issuer management of a super admin, deleting a key),
-  /// not the account requests.
-  pub fn signing_key(
-    address: impl Into<String>,
-    private_key: &Pkcs8PrivateKey,
-  ) -> CicadaClientBuilder<'_> {
-    Self::builder(address, ClientType::User, private_key)
-  }
-
-  /// Configure a new cicada client for the given
-  /// address / client type / private key,
-  /// then finish with [CicadaClientBuilder::build].
-  pub fn builder(
-    address: impl Into<String>,
-    client_type: ClientType,
-    private_key: &Pkcs8PrivateKey,
-  ) -> CicadaClientBuilder<'_> {
-    CicadaClientBuilder {
-      address: address.into(),
-      client_type,
-      private_key,
-      reqwest: None,
-    }
-  }
-}
-
-/// The key pair of a private key requests are signed with: an
-/// Ed25519 key. A key of another algorithm (an X25519 key) is
-/// refused, saying so.
-fn signing_keys(
-  private_key: &Pkcs8PrivateKey,
-) -> anyhow::Result<EncodedKeyPair> {
-  EncodedKeyPair::from_private_key(
-    PkiKind::Signature,
-    private_key.as_str(),
-  )
-  .context(
-    "Invalid private key: requests are signed with an Ed25519 key",
-  )
-}
-
-/// Builder for [CicadaClient], created with [CicadaClient::builder].
-pub struct CicadaClientBuilder<'a> {
-  address: String,
-  client_type: ClientType,
-  private_key: &'a Pkcs8PrivateKey,
-  reqwest: Option<ReqwestClient>,
-}
-
-impl CicadaClientBuilder<'_> {
-  /// Use a custom reqwest client instead of the default, which
-  /// follows no redirects: a signed request is made for one host and
-  /// path, and whatever redirects it would get its body.
-  pub fn reqwest(mut self, reqwest: ReqwestClient) -> Self {
-    self.reqwest = Some(reqwest);
-    self
-  }
-
-  /// The client. Nothing is requested from Core: a request is signed
-  /// with the private key alone, for the host of the address.
-  pub fn build(self) -> anyhow::Result<CicadaClient> {
-    let CicadaClientBuilder {
-      address,
-      client_type,
-      private_key,
-      reqwest,
-    } = self;
-    let keys = signing_keys(private_key)?;
-    let address = http_address(&address);
-    let host = signed_host(&address)?;
-    let reqwest = match reqwest {
-      Some(reqwest) => reqwest,
-      None => ReqwestClient::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .context("Failed to build the http client")?,
-    };
-    Ok(CicadaClient {
-      reqwest,
-      auth_address: format!("{address}/auth"),
-      address,
-      host,
-      client_type,
-      keys,
-    })
-  }
-}
-
-/// The host requests to the Core at `address` (normalized, see
-/// [http_address]) are signed for ([url_host]).
-///
-/// An address carrying credentials (`https://user:password@host`) is
-/// refused: they would go out as basic auth, which Core takes for
-/// the credential of the request ahead of its signature. Errors
-/// never repeat such an address.
-fn signed_host(address: &str) -> anyhow::Result<String> {
-  let credentials = reqwest::Url::parse(address).is_ok_and(|url| {
-    !url.username().is_empty() || url.password().is_some()
-  });
-  if credentials {
-    anyhow::bail!(
-      "Invalid Core address: it carries credentials (user:password@), which a signed request can't be sent with"
-    );
-  }
-  url_host(address).with_context(|| {
-    // What failed to parse may hold credentials as well.
-    if address.contains('@') {
-      String::from("Invalid Core address")
-    } else {
-      format!("Invalid Core address '{address}'")
-    }
-  })
 }
 
 /// Normalizes a configured Core address for HTTP requests: the
@@ -314,7 +215,6 @@ pub use mogh_auth_client::signature::{
   API_SIGNATURE_HEADER, API_TIMESTAMP_HEADER, SIGNED_AT_ANOTHER_TIME,
   SIGNED_FOR_ANOTHER_HOST, SignedRequest, url_host,
 };
-pub use request::API_TYPE_HEADER;
 
 /// Possible client states based on
 /// authenticated call to [api::read::GetVersion].
@@ -337,45 +237,9 @@ pub enum CicadaClientState {
 
 #[cfg(test)]
 mod tests {
-  use super::{http_address, signed_host};
+  use mogh_pki::{EncodedKeyPair, PkiKind, SpkiPublicKey};
 
-  /// The host a client signs for is the one of its address, and an
-  /// address with credentials is refused without repeating them.
-  #[test]
-  fn the_signed_host_is_the_host_of_the_address() {
-    for (address, host) in [
-      ("https://c.example.com", "c.example.com"),
-      ("https://C.Example.com:443/prefix", "c.example.com"),
-      ("http://localhost:9220", "localhost:9220"),
-      ("http://cicada_core:9220", "cicada_core:9220"),
-      ("http://[::1]:9220", "[::1]:9220"),
-    ] {
-      assert_eq!(
-        signed_host(&http_address(address)).unwrap(),
-        host,
-        "{address}"
-      );
-    }
-    for address in [
-      "https://user:hunter2@c.example.com",
-      "https://user@c.example.com",
-      "user:hunter2@c.example.com",
-      "https://user:hunter2@",
-    ] {
-      let e = signed_host(&http_address(address)).unwrap_err();
-      let e = format!("{e:#}");
-      assert!(e.starts_with("Invalid Core address"), "{e}");
-      assert!(!e.contains("hunter2"), "{e}");
-    }
-    for address in
-      ["ftp://c.example.com", "https://*.example.com", ""]
-    {
-      assert!(
-        signed_host(&http_address(address)).is_err(),
-        "{address}"
-      );
-    }
-  }
+  use super::{SignedRequest, http_address};
 
   #[test]
   fn http_address_normalizes_scheme_and_slash() {
@@ -398,5 +262,57 @@ mod tests {
     ] {
       assert_eq!(http_address(input), expected, "{input}");
     }
+  }
+
+  /// The pinned request signature the Terraform provider's Go signer
+  /// reproduces byte for byte (terraform/internal/client's test
+  /// vector, mogh_auth_client's own, which `openssl pkeyutl -sign`
+  /// reproduces too): it verifies here, as Core verifies requests,
+  /// as the client key, and over nothing else.
+  #[test]
+  fn the_cross_language_signature_vector_verifies() {
+    const CLIENT_PRIVATE: &str = "MC4CAQAwBQYDK2VwBCIEINTuctv5E1hK1bbY8fdp+K06/nwoy/HU++CXqI9EdVhC";
+    const CLIENT_PUBLIC: &str =
+      "MCowBQYDK2VwAyEAGb9ECWmEzf6FQbrBZ9w7lshQhqowtrbLDFw4rXAxZuE=";
+    const SIGNATURE: &str = "Njr3/bBJ/8KlrrnfSauEu0CQZg8NvcK1WIeNqfC6kXri2ZHm3whO7Z8JINSNeknfgE4kFv9gfJbt4bu9TW1kAw==";
+    let body = br#"{"type":"GetUserId","params":{}}"#;
+    let request =
+      |path: &'static str, timestamp: i64| SignedRequest {
+        host: "example.com",
+        method: "POST",
+        path_and_query: path,
+        timestamp,
+        nonce: "0123456789abcdef0123456789abcdef",
+        body,
+      };
+    assert_eq!(
+      request("/read?x=1", 1_718_000_000_000).message(),
+      "mogh-signed-request-v1\nexample.com\nPOST\n/read?x=1\n1718000000000\n0123456789abcdef0123456789abcdef\n1063e6f54ccbb0c3e238533021c0952c1cd6c646f177a3bd44b396d640d8a0d8"
+    );
+    let verify = |path: &'static str, timestamp: i64| {
+      mogh_pki::signature::verify(
+        &SpkiPublicKey::from(String::from(CLIENT_PUBLIC)),
+        request(path, timestamp).message().as_bytes(),
+        SIGNATURE,
+      )
+    };
+    verify("/read?x=1", 1_718_000_000_000).unwrap();
+    assert!(verify("/read?x=1", 1_718_000_000_001).is_err());
+    assert!(verify("/write?x=1", 1_718_000_000_000).is_err());
+    // Signing is deterministic: this key signs it the same again.
+    let keys = EncodedKeyPair::from_private_key(
+      PkiKind::Signature,
+      CLIENT_PRIVATE,
+    )
+    .unwrap();
+    assert_eq!(keys.public.as_str(), CLIENT_PUBLIC);
+    assert_eq!(
+      mogh_pki::signature::sign(
+        &keys.private,
+        request("/read?x=1", 1_718_000_000_000).message().as_bytes()
+      )
+      .unwrap(),
+      SIGNATURE
+    );
   }
 }

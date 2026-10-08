@@ -1,36 +1,68 @@
 //! # Cicada Core API
 //!
-//! Cicada Core exposes an HTTP api using standard JSON serialization.
+//! Cicada Core exposes an RPC-like HTTP api using standard JSON
+//! serialization: every request is a JSON `POST` to `/read` or
+//! `/write`, following the schemas in [read] and [mod@write]. The
+//! account requests (logins, api keys, signing keys) live under
+//! `/auth` ([auth]).
 //!
-//! All calls share some common HTTP params:
-//! - Method: `POST`
-//! - Path: `/auth`, `/read`, `/write`
-//! - Headers:
-//!   - Content-Type: `application/json`
-//!   - Authorization: `your_jwt`
-//!   - X-Api-Key: `your_api_key`
-//!   - X-Api-Secret: `your_api_secret`
-//!   - Use either Authorization *or* X-Api-Key and X-Api-Secret to authenticate requests.
-//! - Body: JSON specifying the request type (`type`) and the parameters (`params`).
+//! ## Request body
 //!
-//! You can create API keys on the user profile page.
+//! The request type goes either in the body or in the path:
+//! - `POST /read` (`/write`): the body names the request type
+//!   (`type`) and carries its parameters (`params`).
+//! - `POST /read/{REQUEST_NAME}` (`/write/{REQUEST_NAME}`): the
+//!   body is the parameters alone.
 //!
-//! To call the api, construct JSON bodies following
-//! the schemas in [read] and [mod@write].
+//! Both of these call [read::GetFilesystem]:
+//! ```text
+//! POST /read
+//! { "type": "GetFilesystem", "params": { "id": "my-filesystem" } }
 //!
-//! For example, this is an example body for [read::GetFilesystem]:
-//! ```json
-//! {
-//!   "id": "my-filesystem"
-//! }
+//! POST /read/GetFilesystem
+//! { "id": "my-filesystem" }
 //! ```
 //!
-//! The request's parent module (eg. [read], [mod@write]) and name determines the http path which
-//! must be used for the requests. For example, requests under [read] are made using http path `/read/{REQUEST_NAME}`.
+//! Send `Content-Type: application/json` with either form.
+//!
+//! ## Authentication
+//!
+//! Every request carries one credential:
+//! - **Session jwt**: `Authorization: your_jwt` (bare, or after
+//!   `Bearer`), the login session the UI uses.
+//! - **Api key**: `X-Api-Key: your_api_key` and
+//!   `X-Api-Secret: your_api_secret`. Created on the user profile
+//!   page, with the full permissions of its user.
+//! - **Api token**: `X-API-TOKEN: T_.._T`, or `Authorization:
+//!   Bearer T_.._T`. A short lived token minted from an api key
+//!   with [write::CreateApiToken], so the key pair travels only to
+//!   that one request.
+//! - **Signed request**: an Ed25519 private key signs each request
+//!   (the host, method, path, a timestamp, a nonce and the body's
+//!   hash), sent as `X-API-PUBLIC-KEY`, `X-API-HOST`,
+//!   `X-API-TIMESTAMP`, `X-API-NONCE` and `X-API-SIGNATURE`, with
+//!   `X-API-TYPE` naming the kind of key: `User` (or no type) for a
+//!   user's signing key, created with the auth api's
+//!   `CreateSigningKey`, and `Device`, `OnboardingKey` or
+//!   `RecoveryKey` for the keys devices own. The private key never
+//!   leaves the client.
+//!
+//! The clients of this crate sign their requests (the async
+//! `CicadaClient` and the blocking `sync::CicadaClient`, see the
+//! [crate docs](crate)): `signing_key` builds one for a user's
+//! signing key, `builder` for the device kinds. Api keys and tokens
+//! reach them only through their token helpers, which take them
+//! explicitly: `create_api_token` mints a token from an api key
+//! pair, and `api_token_info` / `renew_api_token` /
+//! `revoke_api_token` act on the token they are given. The jwt, api
+//! key and api token credentials are otherwise for other http
+//! clients (curl, the TypeScript client).
 //!
 //! ## Curl Example
 //!
-//! Putting it all together, here is an example `curl` for [write::CreateFilesystem]:
+//! Putting it all together, here is an example `curl` for
+//! [write::CreateFilesystem], with an api key and the request type
+//! in the path:
 //!
 //! ```text
 //! curl --header "Content-Type: application/json" \
@@ -45,6 +77,7 @@
 //! - [auth]: Requests relating to logging in / obtaining authentication tokens.
 //! - [read]: Read only requests which retrieve data from Cicada.
 //! - [mod@write]: Requests which alter data, like create / update / delete resources.
+//! - [ws]: The messages of the device websocket (`/ws`).
 //!
 //! ## Errors
 //!

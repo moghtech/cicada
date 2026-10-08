@@ -14,7 +14,8 @@ repository = "https://github.com/moghtech/cicada"
 homepage = "https://mogh.tech/cicada"
 
 [workspace.dependencies]
-cicada_client = "0.22.0"
+# Members pick the clients they use (`async`, `sync`).
+cicada_client = { version = "0.22.0", default-features = false }
 
 # MOGH
 mogh_config = { version = "3.0.3", features = ["cicada"] }
@@ -64,6 +65,7 @@ rustls = { version = "0.23.45", features = ["aws-lc-rs"] }
 tokio-rustls = { version = "0.26.6", default-features = false }
 rustls-native-certs = "0.8.4"
 bcrypt = "0.19.3"
+jsonwebtoken = { version = "11.1.0", features = ["aws_lc_rs"] }
 
 # ERROR
 anyhow = "1.0.104"

@@ -2,6 +2,8 @@ use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
+use super::sanitize_address;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LogConfig {
   /// The logging level. default: info
@@ -77,6 +79,86 @@ impl Default for LogConfig {
   }
 }
 
+/// The environment variables overriding the logging config, the
+/// same for Core and Periphery: one per [LogConfig] field, and the
+/// two switches of the startup config log. Each binary reads it
+/// with a pass of its own over the environment, beside its `Env`
+/// (as a `#[serde(flatten)]` field of that, envy could no longer
+/// parse the booleans and the levels).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct LogEnv {
+  /// Override `logging.level`
+  pub cicada_logging_level: Option<LogLevel>,
+  /// Override `logging.stdio`
+  pub cicada_logging_stdio: Option<StdioLogMode>,
+  /// Override `logging.pretty`
+  pub cicada_logging_pretty: Option<bool>,
+  /// Override `logging.location`
+  pub cicada_logging_location: Option<bool>,
+  /// Override `logging.ansi`
+  pub cicada_logging_ansi: Option<bool>,
+  /// Override `logging.timestamps`
+  pub cicada_logging_timestamps: Option<bool>,
+  /// Override `logging.otlp_endpoint`
+  pub cicada_logging_otlp_endpoint: Option<String>,
+  /// Override `logging.opentelemetry_service_name`
+  pub cicada_logging_opentelemetry_service_name: Option<String>,
+  /// Override `logging.opentelemetry_scope_name`
+  pub cicada_logging_opentelemetry_scope_name: Option<String>,
+  /// Override `pretty_startup_config`
+  pub cicada_pretty_startup_config: Option<bool>,
+  /// Override `unsafe_unsanitized_startup_config`
+  pub cicada_unsafe_unsanitized_startup_config: Option<bool>,
+}
+
+impl LogEnv {
+  /// The config file's `logging`, with the variables set here
+  /// applied.
+  pub fn logging(&self, config: LogConfig) -> LogConfig {
+    LogConfig {
+      level: self.cicada_logging_level.unwrap_or(config.level),
+      stdio: self.cicada_logging_stdio.unwrap_or(config.stdio),
+      pretty: self.cicada_logging_pretty.unwrap_or(config.pretty),
+      location: self
+        .cicada_logging_location
+        .unwrap_or(config.location),
+      ansi: self.cicada_logging_ansi.unwrap_or(config.ansi),
+      timestamps: self
+        .cicada_logging_timestamps
+        .unwrap_or(config.timestamps),
+      otlp_endpoint: self
+        .cicada_logging_otlp_endpoint
+        .clone()
+        .unwrap_or(config.otlp_endpoint),
+      opentelemetry_service_name: self
+        .cicada_logging_opentelemetry_service_name
+        .clone()
+        .unwrap_or(config.opentelemetry_service_name),
+      opentelemetry_scope_name: self
+        .cicada_logging_opentelemetry_scope_name
+        .clone()
+        .unwrap_or(config.opentelemetry_scope_name),
+    }
+  }
+
+  /// The config file's `pretty_startup_config`, with its variable
+  /// applied.
+  pub fn pretty_startup_config(&self, config: bool) -> bool {
+    self.cicada_pretty_startup_config.unwrap_or(config)
+  }
+
+  /// The config file's `unsafe_unsanitized_startup_config`, with
+  /// its variable applied.
+  pub fn unsafe_unsanitized_startup_config(
+    &self,
+    config: bool,
+  ) -> bool {
+    self
+      .cicada_unsafe_unsanitized_startup_config
+      .unwrap_or(config)
+  }
+}
+
 fn default_log_config() -> &'static LogConfig {
   static DEFAULT_LOG_CONFIG: OnceLock<LogConfig> = OnceLock::new();
   DEFAULT_LOG_CONFIG.get_or_init(Default::default)
@@ -85,6 +167,16 @@ fn default_log_config() -> &'static LogConfig {
 impl LogConfig {
   pub fn is_default(&self) -> bool {
     self == default_log_config()
+  }
+
+  /// The config for the startup log: the OTLP collector's address
+  /// without credentials (`https://user:token@otel.example.com`),
+  /// as [sanitize_address] shows an address.
+  pub fn sanitized(&self) -> LogConfig {
+    LogConfig {
+      otlp_endpoint: sanitize_address(&self.otlp_endpoint),
+      ..self.clone()
+    }
   }
 }
 

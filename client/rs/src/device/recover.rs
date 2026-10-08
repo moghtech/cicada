@@ -26,9 +26,10 @@ use super::{
   rotation::candidate_waiting,
 };
 use crate::{
-  CicadaClient, CicadaClientState,
+  CicadaClientState,
   api::write::{RecoverDevice, RetireOtherDevicePublicKeys},
   entities::ClientType,
+  sync::CicadaClient,
 };
 
 /// A recovery which can't be attempted with what is configured:

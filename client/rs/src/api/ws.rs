@@ -34,6 +34,19 @@ pub const WS_PROTOCOL: u32 = 1;
 /// is not the one core speaks.
 pub const WS_CLOSE_PROTOCOL_MISMATCH: u16 = 4001;
 
+/// The [WsKick] reason when the public key the connection was
+/// admitted under is no longer one of the device's (a rotation
+/// retired it, or an admin replaced it). Core kicks with exactly
+/// this text, and the device runtime matches it to reconnect at
+/// once, signing with a current key.
+pub const KICK_KEY_REMOVED: &str = "device public key removed";
+
+/// The [WsKick] reason when a newer connection of the same device
+/// took over (newest wins). Core kicks with exactly this text, and
+/// the device runtime matches it to warn about two instances sharing
+/// one private key.
+pub const KICK_SUPERSEDED: &str = "superseded by a newer connection";
+
 /// Core accepts repeat [WsHello]s (a device refreshing its mount
 /// declaration) at most this often, dropping the rest silently:
 /// each one costs policy and reference resolution. A device
@@ -90,7 +103,8 @@ pub enum CoreWsFrame {
   Command(WsCommand),
   /// Courtesy notice that Core is about to close the connection
   /// (device disabled / deleted, superseded by a newer connection,
-  /// shutdown).
+  /// shutdown), which it then closes with a normal close (code
+  /// 1000).
   Kick(WsKick),
 }
 
@@ -242,15 +256,56 @@ pub const MAX_DECLARED_MOUNTS: usize = 256;
 /// [MAX_DECLARED_MOUNTS] and [normalize_mount_environments].
 pub const MAX_MOUNT_ENVIRONMENTS: usize = 64;
 
+/// The longest mountpoint, filesystem reference or environment
+/// reference a declared [MountInfo] carries, in bytes: a path's
+/// limit on Linux (`PATH_MAX`), well past any filesystem name or
+/// environment path. Core drops a mount carrying a longer one
+/// ([normalize_mounts]), so the declarations it keeps per
+/// connection (and copies into every device listing) stay small.
+pub const MAX_MOUNT_FIELD_BYTES: usize = 4096;
+
+/// The longest [WsHello] `version` / `agent`, in bytes: Core shows
+/// them on the device and logs them, and cuts longer ones
+/// ([clamp_hello_label]).
+pub const MAX_HELLO_LABEL_BYTES: usize = 128;
+
+/// Whether every string of the mount (mountpoint, filesystem,
+/// environments) is within [MAX_MOUNT_FIELD_BYTES]. Core drops a
+/// mount that is not, and a device leaves it out of its
+/// declaration.
+pub fn mount_fits(mount: &MountInfo) -> bool {
+  mount.mountpoint.len() <= MAX_MOUNT_FIELD_BYTES
+    && mount.filesystem.as_ref().is_none_or(|filesystem| {
+      filesystem.len() <= MAX_MOUNT_FIELD_BYTES
+    })
+    && mount
+      .environments
+      .iter()
+      .all(|environment| environment.len() <= MAX_MOUNT_FIELD_BYTES)
+}
+
+/// Cuts a [WsHello] `version` / `agent` to [MAX_HELLO_LABEL_BYTES],
+/// at a character boundary.
+pub fn clamp_hello_label(label: &mut String) {
+  if label.len() > MAX_HELLO_LABEL_BYTES {
+    let mut end = MAX_HELLO_LABEL_BYTES;
+    while !label.is_char_boundary(end) {
+      end -= 1;
+    }
+    label.truncate(end);
+  }
+}
+
 /// Deduplicates and caps a mount declaration, as Core does with
 /// every one it receives: each mount's environments go through
-/// [normalize_mount_environments], identical mounts collapse into
-/// one, and at most [MAX_DECLARED_MOUNTS] remain. The second value
-/// is whether anything was cut off (collapsed duplicates don't
-/// count), for the caller to warn about: a mount left out of the
-/// declaration still works, it just gets no pushed change events
-/// (the periodic reconcile sync still covers it) and is not listed
-/// on the device.
+/// [normalize_mount_environments], a mount carrying a string over
+/// [MAX_MOUNT_FIELD_BYTES] is dropped ([mount_fits]), identical
+/// mounts collapse into one, and at most [MAX_DECLARED_MOUNTS]
+/// remain. The second value is whether anything was cut off
+/// (collapsed duplicates don't count), for the caller to warn
+/// about: a mount left out of the declaration still works, it just
+/// gets no pushed change events (the periodic reconcile sync still
+/// covers it) and is not listed on the device.
 ///
 /// Linear in the declaration's size, whatever a peer sends.
 pub fn normalize_mounts(
@@ -261,6 +316,10 @@ pub fn normalize_mounts(
   let mut unique = Vec::new();
   for mut mount in mounts {
     truncated |= normalize_mount_environments(&mut mount);
+    if !mount_fits(&mount) {
+      truncated = true;
+      continue;
+    }
     if seen.contains(&mount) {
       continue;
     }
@@ -425,5 +484,48 @@ mod tests {
     let mut capped = over;
     assert!(normalize_mount_environments(&mut capped));
     assert_eq!(capped.environments, environments);
+  }
+
+  /// A mount carrying a string over the cap is dropped whole, and
+  /// counts as a cut; one at the cap is kept.
+  #[test]
+  fn normalize_mounts_drops_oversized_strings() {
+    let at_cap = "a".repeat(MAX_MOUNT_FIELD_BYTES);
+    let over = "a".repeat(MAX_MOUNT_FIELD_BYTES + 1);
+    let kept = MountInfo {
+      filesystem: Some(at_cap.clone()),
+      ..mount(&at_cap, &["app", &at_cap])
+    };
+    for oversized in [
+      mount(&over, &["app"]),
+      MountInfo {
+        filesystem: Some(over.clone()),
+        ..mount("/fs", &[])
+      },
+      mount("/env", &["app", &over]),
+    ] {
+      assert!(!mount_fits(&oversized));
+      let (mounts, truncated) =
+        normalize_mounts(vec![oversized, kept.clone()]);
+      assert!(truncated);
+      assert_eq!(mounts, std::slice::from_ref(&kept));
+    }
+    assert!(mount_fits(&kept));
+  }
+
+  /// `version` / `agent` are cut to the cap, at a character
+  /// boundary.
+  #[test]
+  fn hello_labels_are_clamped() {
+    let mut version = "1".repeat(MAX_HELLO_LABEL_BYTES + 10);
+    clamp_hello_label(&mut version);
+    assert_eq!(version, "1".repeat(MAX_HELLO_LABEL_BYTES));
+    let mut agent = format!("a{}", "é".repeat(MAX_HELLO_LABEL_BYTES));
+    clamp_hello_label(&mut agent);
+    assert_eq!(agent.len(), MAX_HELLO_LABEL_BYTES - 1);
+    assert!(agent.starts_with("aé"));
+    let mut short = String::from("cicada_loader");
+    clamp_hello_label(&mut short);
+    assert_eq!(short, "cicada_loader");
   }
 }

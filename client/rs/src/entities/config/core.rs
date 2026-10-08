@@ -9,8 +9,7 @@ use serde::Deserialize;
 use crate::entities::{
   Timelength,
   config::{
-    logger::{LogConfig, LogLevel, StdioLogMode},
-    redact_unless_file, sanitize_address,
+    EnvAlias, logger::LogConfig, redact_unless_file, sanitize_address,
   },
 };
 
@@ -25,6 +24,10 @@ use crate::entities::{
 /// To configure the core api, you can either mount your own custom configuration file to
 /// `/config/config.toml` inside the container,
 /// or simply override whichever fields you need using the environment.
+///
+/// The logging variables (`CICADA_LOGGING_*`, `CICADA_PRETTY_STARTUP_CONFIG`,
+/// `CICADA_UNSAFE_UNSANITIZED_STARTUP_CONFIG`) are read into [LogEnv](super::logger::LogEnv), the same
+/// for Core and Periphery.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Env {
   /// Specify a custom config path for the core config toml.
@@ -93,6 +96,10 @@ pub struct Env {
   pub cicada_database_password_file: Option<PathBuf>,
   /// Override `database.db_name`
   pub cicada_database_db_name: Option<String>,
+  /// Override `database.max_connections`
+  pub cicada_database_max_connections: Option<u32>,
+  /// Override `database.statement_timeout_secs`
+  pub cicada_database_statement_timeout_secs: Option<u64>,
 
   /// Override `local_auth`
   pub cicada_local_auth: Option<bool>,
@@ -115,35 +122,35 @@ pub struct Env {
   /// Override `lock_login_credentials_for`
   pub cicada_lock_login_credentials_for: Option<Vec<String>>,
 
-  /// Override `oidc_enabled`
+  /// Override `oidc.enabled`
   pub cicada_oidc_enabled: Option<bool>,
-  /// Override `oidc_provider`
+  /// Override `oidc.provider`
   pub cicada_oidc_provider: Option<String>,
-  /// Override `oidc_redirect_host`
+  /// Override `oidc.redirect_host`
   pub cicada_oidc_redirect_host: Option<String>,
-  /// Override `oidc_client_id`
+  /// Override `oidc.client_id`
   pub cicada_oidc_client_id: Option<String>,
-  /// Override `oidc_client_id` from file
+  /// Override `oidc.client_id` from file
   pub cicada_oidc_client_id_file: Option<PathBuf>,
-  /// Override `oidc_client_secret`
+  /// Override `oidc.client_secret`
   pub cicada_oidc_client_secret: Option<String>,
-  /// Override `oidc_client_secret` from file
+  /// Override `oidc.client_secret` from file
   pub cicada_oidc_client_secret_file: Option<PathBuf>,
-  /// Override `oidc_use_full_email`
+  /// Override `oidc.use_full_email`
   pub cicada_oidc_use_full_email: Option<bool>,
-  /// Override `oidc_additional_audiences`
+  /// Override `oidc.additional_audiences`
   pub cicada_oidc_additional_audiences: Option<Vec<String>>,
-  /// Override `oidc_additional_audiences` from file
+  /// Override `oidc.additional_audiences` from file
   pub cicada_oidc_additional_audiences_file: Option<PathBuf>,
-  /// Override `oidc_auto_redirect`
+  /// Override `oidc.auto_redirect`
   pub cicada_oidc_auto_redirect: Option<bool>,
-  /// Override `oidc_additional_scopes`
+  /// Override `oidc.additional_scopes`
   pub cicada_oidc_additional_scopes: Option<Vec<String>>,
-  /// Override `oidc_groups_claim`
+  /// Override `oidc.groups_claim`
   pub cicada_oidc_groups_claim: Option<String>,
-  /// Override `oidc_allowed_groups`
+  /// Override `oidc.allowed_groups`
   pub cicada_oidc_allowed_groups: Option<Vec<String>>,
-  /// Override `oidc_admin_groups`
+  /// Override `oidc.admin_groups`
   pub cicada_oidc_admin_groups: Option<Vec<String>>,
   /// Override `oidc_token_exchange.enabled`
   pub cicada_oidc_token_exchange_enabled: Option<bool>,
@@ -154,31 +161,31 @@ pub struct Env {
 
   /// Override `github_oauth.enabled`
   pub cicada_github_oauth_enabled: Option<bool>,
-  /// Override `github_oauth.client_id`
+  /// Override `github_oauth.client_id` (alias `CICADA_GITHUB_OAUTH_ID`)
   #[serde(alias = "cicada_github_oauth_id")]
   pub cicada_github_oauth_client_id: Option<String>,
-  /// Override `github_oauth.client_id` from file
+  /// Override `github_oauth.client_id` from file (alias `CICADA_GITHUB_OAUTH_ID_FILE`)
   #[serde(alias = "cicada_github_oauth_id_file")]
   pub cicada_github_oauth_client_id_file: Option<PathBuf>,
-  /// Override `github_oauth.secret`
+  /// Override `github_oauth.client_secret` (alias `CICADA_GITHUB_OAUTH_SECRET`)
   #[serde(alias = "cicada_github_oauth_secret")]
   pub cicada_github_oauth_client_secret: Option<String>,
-  /// Override `github_oauth.secret` from file
+  /// Override `github_oauth.client_secret` from file (alias `CICADA_GITHUB_OAUTH_SECRET_FILE`)
   #[serde(alias = "cicada_github_oauth_secret_file")]
   pub cicada_github_oauth_client_secret_file: Option<PathBuf>,
 
   /// Override `google_oauth.enabled`
   pub cicada_google_oauth_enabled: Option<bool>,
-  /// Override `google_oauth.client_id`
+  /// Override `google_oauth.client_id` (alias `CICADA_GOOGLE_OAUTH_ID`)
   #[serde(alias = "cicada_google_oauth_id")]
   pub cicada_google_oauth_client_id: Option<String>,
-  /// Override `google_oauth.client_id` from file
+  /// Override `google_oauth.client_id` from file (alias `CICADA_GOOGLE_OAUTH_ID_FILE`)
   #[serde(alias = "cicada_google_oauth_id_file")]
   pub cicada_google_oauth_client_id_file: Option<PathBuf>,
-  /// Override `google_oauth.secret`
+  /// Override `google_oauth.client_secret` (alias `CICADA_GOOGLE_OAUTH_SECRET`)
   #[serde(alias = "cicada_google_oauth_secret")]
   pub cicada_google_oauth_client_secret: Option<String>,
-  /// Override `google_oauth.secret` from file
+  /// Override `google_oauth.client_secret` from file (alias `CICADA_GOOGLE_OAUTH_SECRET_FILE`)
   #[serde(alias = "cicada_google_oauth_secret_file")]
   pub cicada_google_oauth_client_secret_file: Option<PathBuf>,
   /// Override `google_oauth_token_exchange.enabled`
@@ -213,29 +220,6 @@ pub struct Env {
   /// Override `audit_log_retention_days`
   pub cicada_audit_log_retention_days: Option<u32>,
 
-  /// Override `logging.level`
-  pub cicada_logging_level: Option<LogLevel>,
-  /// Override `logging.stdio`
-  pub cicada_logging_stdio: Option<StdioLogMode>,
-  /// Override `logging.pretty`
-  pub cicada_logging_pretty: Option<bool>,
-  /// Override `logging.location`
-  pub cicada_logging_location: Option<bool>,
-  /// Override `logging.ansi`
-  pub cicada_logging_ansi: Option<bool>,
-  /// Override `logging.timestamps`
-  pub cicada_logging_timestamps: Option<bool>,
-  /// Override `logging.otlp_endpoint`
-  pub cicada_logging_otlp_endpoint: Option<String>,
-  /// Override `logging.opentelemetry_service_name`
-  pub cicada_logging_opentelemetry_service_name: Option<String>,
-  /// Override `logging.opentelemetry_scope_name`
-  pub cicada_logging_opentelemetry_scope_name: Option<String>,
-  /// Override `pretty_startup_config`
-  pub cicada_pretty_startup_config: Option<bool>,
-  /// Override `unsafe_unsanitized_startup_config`
-  pub cicada_unsafe_unsanitized_startup_config: Option<bool>,
-
   /// Override `ssl_enabled`.
   pub cicada_ssl_enabled: Option<bool>,
   /// Override `ssl_key_file`
@@ -256,6 +240,53 @@ pub struct Env {
   /// Override `ui_index_force_no_cache`
   pub cicada_ui_index_force_no_cache: Option<bool>,
 }
+
+/// The second names of [Env]'s variables (its `#[serde(alias)]`s),
+/// which Core cuts down to one when both are set
+/// ([resolve_env_aliases](super::resolve_env_aliases)). Every alias
+/// of [Env] has to be listed: a test holds it to that.
+pub const ENV_ALIASES: &[EnvAlias] = &[
+  EnvAlias {
+    canonical: "CICADA_CONFIG_PATHS",
+    alias: "CICADA_CONFIG_PATH",
+  },
+  EnvAlias {
+    canonical: "CICADA_CONFIG_KEYWORDS",
+    alias: "CICADA_CONFIG_KEYWORD",
+  },
+  EnvAlias {
+    canonical: "CICADA_GITHUB_OAUTH_CLIENT_ID",
+    alias: "CICADA_GITHUB_OAUTH_ID",
+  },
+  EnvAlias {
+    canonical: "CICADA_GITHUB_OAUTH_CLIENT_ID_FILE",
+    alias: "CICADA_GITHUB_OAUTH_ID_FILE",
+  },
+  EnvAlias {
+    canonical: "CICADA_GITHUB_OAUTH_CLIENT_SECRET",
+    alias: "CICADA_GITHUB_OAUTH_SECRET",
+  },
+  EnvAlias {
+    canonical: "CICADA_GITHUB_OAUTH_CLIENT_SECRET_FILE",
+    alias: "CICADA_GITHUB_OAUTH_SECRET_FILE",
+  },
+  EnvAlias {
+    canonical: "CICADA_GOOGLE_OAUTH_CLIENT_ID",
+    alias: "CICADA_GOOGLE_OAUTH_ID",
+  },
+  EnvAlias {
+    canonical: "CICADA_GOOGLE_OAUTH_CLIENT_ID_FILE",
+    alias: "CICADA_GOOGLE_OAUTH_ID_FILE",
+  },
+  EnvAlias {
+    canonical: "CICADA_GOOGLE_OAUTH_CLIENT_SECRET",
+    alias: "CICADA_GOOGLE_OAUTH_SECRET",
+  },
+  EnvAlias {
+    canonical: "CICADA_GOOGLE_OAUTH_CLIENT_SECRET_FILE",
+    alias: "CICADA_GOOGLE_OAUTH_SECRET_FILE",
+  },
+];
 
 fn default_core_config_paths() -> Vec<PathBuf> {
   vec![PathBuf::from("/config")]
@@ -607,7 +638,11 @@ pub struct CoreConfig {
 
   /// Directory holding the bare repository caches of Git kind
   /// filesystem providers. Purely a cache — safe to clear, and a
-  /// tmpfs mount works — refetched on the next sync.
+  /// tmpfs mount works — refetched on the next sync. A repository's
+  /// cache is removed once no filesystem sources it any more
+  /// (source changes, filesystem purges, endpoint changes, and a
+  /// sweep at startup), and re-cloned by its next sync once it
+  /// holds more than 50 packs (one per sync bringing changes).
   /// Default: `/repo-cache`.
   #[serde(default = "default_repo_cache_path")]
   pub repo_cache_path: String,
@@ -815,7 +850,7 @@ impl CoreConfig {
         .reauthentication_window_seconds,
       signed_request_timestamp_tolerance_ms: config
         .signed_request_timestamp_tolerance_ms,
-      logging: config.logging,
+      logging: config.logging.sanitized(),
       pretty_startup_config: config.pretty_startup_config,
       unsafe_unsanitized_startup_config: config
         .unsafe_unsanitized_startup_config,
@@ -876,6 +911,19 @@ pub struct DatabaseConfig {
   /// Default: `cicada`.
   #[serde(default = "default_database_db_name")]
   pub db_name: String,
+  /// The most connections Core keeps open to the database, which
+  /// is how many queries it runs at once. At least 1: Core refuses
+  /// to start with 0. Default: `10`.
+  #[serde(default = "default_database_max_connections")]
+  pub max_connections: u32,
+  /// Every statement Core runs on its connections is cancelled
+  /// after this many seconds (Postgres' `statement_timeout`, set
+  /// on each connection as it opens). `0` sets none, the server's
+  /// own `statement_timeout` applies (Postgres' default: no limit).
+  /// At most 2147483 (Postgres' limit, in milliseconds). Default:
+  /// `0`.
+  #[serde(default)]
+  pub statement_timeout_secs: u64,
 }
 
 fn default_database_uri() -> String {
@@ -886,6 +934,10 @@ fn default_database_db_name() -> String {
   "cicada".to_string()
 }
 
+fn default_database_max_connections() -> u32 {
+  10
+}
+
 impl Default for DatabaseConfig {
   fn default() -> Self {
     Self {
@@ -893,6 +945,8 @@ impl Default for DatabaseConfig {
       username: Default::default(),
       password: Default::default(),
       db_name: default_database_db_name(),
+      max_connections: default_database_max_connections(),
+      statement_timeout_secs: 0,
     }
   }
 }
@@ -910,6 +964,8 @@ impl DatabaseConfig {
       username: empty_or_redacted(&self.username),
       password: empty_or_redacted(&self.password),
       db_name: self.db_name.clone(),
+      max_connections: self.max_connections,
+      statement_timeout_secs: self.statement_timeout_secs,
     }
   }
 
@@ -1110,6 +1166,17 @@ mod tests {
     empty_or_redacted("x")
   }
 
+  /// [ENV_ALIASES] lists every alias of [Env], each with the field
+  /// it is an alias of: alone they fail the environment as a
+  /// duplicate, resolved they read as the canonical name.
+  #[test]
+  fn env_aliases_are_all_listed() {
+    super::super::tests::assert_env_aliases_listed::<Env>(
+      include_str!("core.rs"),
+      ENV_ALIASES,
+    );
+  }
+
   /// The userinfo password and a `password` query parameter are
   /// redacted wherever the url parser puts them, raw or percent
   /// encoded, and nothing else moves.
@@ -1227,6 +1294,7 @@ mod tests {
         username: String::from("cicada"),
         password: String::from("hunter2"),
         db_name: String::from("cicada"),
+        ..Default::default()
       },
       ..Default::default()
     };
@@ -1262,6 +1330,25 @@ mod tests {
     assert!(!format!("{sanitized:?}").contains("hunter2"));
     config.host = String::from("https://admin:hunter2@core.internal");
     assert!(!format!("{:?}", config.sanitized()).contains("hunter2"));
+    // So is the OTLP collector's address, its other parts kept.
+    config.host = String::from("https://cicada.example.com");
+    config.extra_hosts = Vec::new();
+    config.logging.otlp_endpoint =
+      String::from("https://otel:hunter2@otel.example.com:4318");
+    let sanitized = config.sanitized();
+    assert!(!format!("{sanitized:?}").contains("hunter2"));
+    assert!(
+      sanitized
+        .logging
+        .otlp_endpoint
+        .contains("otel.example.com:4318")
+    );
+    config.logging.otlp_endpoint =
+      String::from("http://otel-collector:4318");
+    assert_eq!(
+      config.sanitized().logging.otlp_endpoint,
+      "http://otel-collector:4318"
+    );
     // Empty stays empty (not set), a key file path stays visible.
     config.jwt_secret = String::new();
     config.private_key = String::from("file:/config/keys/core.key");

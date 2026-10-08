@@ -31,7 +31,7 @@ use tokio_tungstenite::tungstenite::{
 };
 
 use crate::{
-  CicadaClient,
+  API_TYPE_HEADER,
   api::{
     read::CicadaReadRequest,
     write::CicadaWriteRequest,
@@ -41,7 +41,7 @@ use crate::{
       WsWelcome,
     },
   },
-  request::API_TYPE_HEADER,
+  request::Signer,
 };
 
 /// The message / frame size limit of the device websocket, applied
@@ -120,20 +120,10 @@ pub struct WsConnection {
   close: Arc<watch::Sender<bool>>,
 }
 
-impl CicadaClient {
-  /// Opens the device websocket: signs the upgrade (the same
-  /// scheme as HTTP requests, a signature over `GET /ws`),
-  /// performs the Hello / Welcome handshake, and spawns the
-  /// driver tasks. Also returns the stream of server pushes.
-  ///
-  /// A refused upgrade surfaces with its status
-  /// ([StatusCode::UNAUTHORIZED], [StatusCode::FORBIDDEN]) in the
-  /// error chain, like a refused request of the HTTP api. Where
-  /// Core's whole answer arrived with the refusal, the error says
-  /// why as that api's would, and carries [RefusedUpgrade]. Only
-  /// what came with the head of the answer is read, so the reason
-  /// may be missing: it is asked for over http then.
-  pub async fn connect_ws(
+impl Signer {
+  /// The `connect_ws` of both clients: opens the device websocket
+  /// as this signer, see there.
+  pub(crate) async fn connect_ws(
     &self,
     hello: WsHello,
     options: &WsConnectOptions,
@@ -489,8 +479,7 @@ impl WsConnection {
     }
   }
 
-  /// A typed read over the socket, mirroring
-  /// [CicadaClient::read].
+  /// A typed read over the socket, mirroring the clients' `read`.
   pub async fn read<T>(
     &self,
     request: T,
@@ -502,8 +491,8 @@ impl WsConnection {
     self.request(false, T::req_type(), request).await
   }
 
-  /// A typed write over the socket, mirroring
-  /// [CicadaClient::write].
+  /// A typed write over the socket, mirroring the clients'
+  /// `write`.
   pub async fn write<T>(
     &self,
     request: T,
@@ -521,16 +510,20 @@ impl WsConnection {
     req_type: &str,
     request: impl Serialize,
   ) -> anyhow::Result<R> {
-    if self.is_closed() {
-      return Err(WsDisconnected.into());
-    }
     let id = self.next_id.fetch_add(1, Ordering::Relaxed);
     let (tx, rx) = oneshot::channel();
-    self
-      .pending
-      .lock()
-      .expect("ws pending lock poisoned")
-      .insert(id, tx);
+    {
+      let mut pending =
+        self.pending.lock().expect("ws pending lock poisoned");
+      // Checked under the lock the reader marks the connection
+      // closed and drains the map under (read_loop): a request
+      // racing the connection's death is drained with the rest or
+      // refused here, never left in a map nobody drains again.
+      if self.is_closed() {
+        return Err(WsDisconnected.into());
+      }
+      pending.insert(id, tx);
+    }
     let frame = WsRequest {
       id,
       request: json!({
@@ -652,9 +645,11 @@ async fn read_loop(
     }
   }
   // Mark closed, then fail everything in flight by dropping the
-  // senders.
+  // senders, both under the pending lock: a request checks
+  // `closed` under it before registering (WsConnection::request).
+  let mut pending = pending.lock().expect("ws pending lock poisoned");
   let _ = closed.send(true);
-  pending.lock().expect("ws pending lock poisoned").clear();
+  pending.clear();
 }
 
 async fn write_loop(
@@ -784,15 +779,14 @@ mod tests {
   fn ws_request_signs_the_empty_body() {
     let device =
       EncodedKeyPair::generate(PkiKind::Signature).unwrap();
-    let client = CicadaClient::builder(
+    let signer = Signer::new(
       "http://localhost:9120",
       crate::entities::ClientType::Device,
       &device.private,
     )
-    .build()
     .unwrap();
     let request =
-      client.ws_request("ws://localhost:9120/ws").unwrap();
+      signer.ws_request("ws://localhost:9120/ws").unwrap();
     assert_eq!(request.uri().path(), "/ws");
     let header = |name: &str| {
       request.headers().get(name).unwrap().to_str().unwrap()
@@ -843,14 +837,14 @@ mod tests {
 }
 
 /// Connection tests against a fake in-process server. They build
-/// the async [CicadaClient], so they compile only without the
-/// `blocking` feature: run with
-/// `cargo test -p cicada_client --features ws`.
-#[cfg(all(test, not(feature = "blocking")))]
+/// the async client ([crate::CicadaClient], feature `async`): run
+/// with `cargo test -p cicada_client --features ws`.
+#[cfg(all(test, feature = "async"))]
 mod connection_tests {
   use serde_json::json;
 
   use super::*;
+  use crate::CicadaClient;
   use crate::api::{
     read::GetVersion,
     ws::{WsEvents, WsResponse},
@@ -1049,6 +1043,49 @@ mod connection_tests {
     conn.closed().await;
     assert!(conn.is_closed());
     let err = conn.read(GetVersion {}).await.unwrap_err();
+    assert!(err.downcast_ref::<WsDisconnected>().is_some());
+  }
+
+  /// A request racing the connection's death: the reader marks the
+  /// connection closed and drains the pending map while the request
+  /// is about to register. It must fail as a disconnect at once,
+  /// never wait for an answer nobody will deliver.
+  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+  async fn a_request_racing_the_disconnect_fails_at_once() {
+    let (outbound, _outbound_rx) = mpsc::channel(64);
+    let (closed_tx, closed) = watch::channel(false);
+    let closed_tx = Arc::new(closed_tx);
+    let conn = WsConnection {
+      welcome: WsWelcome {
+        protocol: WS_PROTOCOL,
+        version: "test".into(),
+        device_id: DeviceId("dev_test".into()),
+      },
+      outbound,
+      pending: Default::default(),
+      next_id: Default::default(),
+      closed,
+      close: closed_tx.clone(),
+    };
+    let request = {
+      // The reader's exit (read_loop) with the request arriving
+      // while it holds the pending map.
+      let mut pending =
+        conn.pending.lock().expect("ws pending lock poisoned");
+      let request = tokio::spawn({
+        let conn = conn.clone();
+        async move { conn.read(GetVersion {}).await }
+      });
+      std::thread::sleep(Duration::from_millis(200));
+      let _ = closed_tx.send(true);
+      pending.clear();
+      request
+    };
+    let err = tokio::time::timeout(Duration::from_secs(2), request)
+      .await
+      .expect("the request waited for an answer after the disconnect")
+      .unwrap()
+      .unwrap_err();
     assert!(err.downcast_ref::<WsDisconnected>().is_some());
   }
 

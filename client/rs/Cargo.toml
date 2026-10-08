@@ -2,21 +2,31 @@
 name = "cicada_client"
 description = "Client for the Cicada configuration system"
 version = "0.22.0"
+# The version test reads files of the repository around the crate.
+exclude = ["tests/versions.rs"]
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+metadata.docs.rs.all-features = true
 
 [features]
-# default = ["blocking"] # use to dev client blocking mode
-blocking = ["reqwest/blocking", "mogh_auth_client/blocking"]
+# Additive: either client, or both, in one build.
+default = ["async"]
+# The async client, `cicada_client::CicadaClient`.
+async = []
+# The blocking client, `cicada_client::sync::CicadaClient`.
+sync = ["reqwest/blocking", "mogh_auth_client/blocking"]
 logger = ["dep:mogh_logger"]
 utoipa = ["dep:utoipa", "mogh_auth_client/utoipa", "mogh_error/utoipa"]
+# The device websocket, opened with a client: needs `async` or `sync`.
 ws = ["dep:tokio-tungstenite", "dep:tokio", "dep:futures-util", "dep:rustls", "dep:tokio-rustls", "dep:rustls-native-certs"]
 # The device runtime shared by Periphery and cicada_loader (onboarding,
-# recovery, key rotation, the supervised websocket link). Implies
-# `blocking`, which is not additive: the whole client turns blocking.
-device = ["blocking", "ws", "dep:rand"]
-core = ["blocking", "logger", "utoipa", "dep:mogh_server"]
+# recovery, key rotation, the supervised websocket link), on the
+# blocking client.
+device = ["sync", "ws", "dep:rand"]
+# Core's: the api docs, the config and trace context. Core makes no
+# request with a client (its tests enable `async`).
+core = ["logger", "utoipa", "dep:mogh_server"]
 periphery = ["logger", "device"]
 
 [dependencies]
@@ -56,3 +66,6 @@ mogh_auth_server.workspace = true
 mogh_rate_limit.workspace = true
 axum.workspace = true
 envy.workspace = true
+# The async client's tests run on it.
+tokio.workspace = true
+
