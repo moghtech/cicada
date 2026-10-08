@@ -1,5 +1,6 @@
 import { PasswordInput, Textarea, TextInput } from "@mantine/core";
 import { type KeyProviderKindModule } from ".";
+import { endpointUserinfoError } from "@/lib/endpoint-reentry";
 
 /** Everything OVHcloud KMS specific in the frontend: create form
  * fields + validation, and the provider page config labels. The
@@ -10,7 +11,9 @@ export const OvhKms: KeyProviderKindModule = {
     "The connection to an OVHcloud KMS domain, authenticated with a bearer token or an mTLS access certificate. Keys created on it are generated and wrapped inside the KMS.",
   validate: {
     endpoint: (endpoint) =>
-      endpoint?.trim() ? null : "Endpoint is required for OVH KMS providers",
+      endpoint?.trim()
+        ? endpointUserinfoError(endpoint)
+        : "Endpoint is required for OVH KMS providers",
     kms_id: (kms_id) =>
       kms_id?.trim() ? null : "KMS ID is required for OVH KMS providers",
     credential: (credential, values) =>

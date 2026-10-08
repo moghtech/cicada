@@ -17,6 +17,14 @@ export const Vault: EncryptionKeyKindModule = {
       if (!trimmed.includes("/")) {
         return "KV path needs the full location of the key secret (mount/sub/path)";
       }
+      if (
+        /[%?#]/.test(trimmed) ||
+        trimmed
+          .split("/")
+          .some((part) => !part || part === "." || part === "..")
+      ) {
+        return "KV path must stay under its mount: no empty, '.' or '..' components, '%', '?' or '#'";
+      }
       return null;
     },
   },
@@ -29,7 +37,7 @@ export const Vault: EncryptionKeyKindModule = {
       withAsterisk
       label="KV Path"
       placeholder="secret/cicada/master-key"
-      description="The KV v2 location to hold the key. An existing key secret there is loaded instead."
+      description="The KV v2 location to hold the key. An existing key secret there is loaded instead; any other secret there is never written over."
       key={form.key("path")}
     />
   ),

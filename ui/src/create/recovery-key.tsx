@@ -1,20 +1,13 @@
+import RevealOnce from "@/components/reveal-once";
 import InlineCode from "@/components/inline-code";
 import { useInvalidate, useWrite } from "@/lib/hooks";
 import { expiresTimestamp, type ExpiresOption } from "@/lib/expires";
-import {
-  Button,
-  Group,
-  Modal,
-  Select,
-  Stack,
-  Text,
-  TextInput,
-} from "@mantine/core";
+import { Button, Group, Modal, Select, Stack, Text } from "@mantine/core";
 import { useDisclosure } from "@mantine/hooks";
 import { notifications } from "@mantine/notifications";
 import { Types } from "cicada_client";
-import { CircleCheckBig, Plus } from "lucide-react";
-import { CopyButton } from "mogh_ui";
+import { Plus } from "lucide-react";
+
 import { useState } from "react";
 
 /** Create a recovery key for a device: the private key is shown
@@ -87,23 +80,16 @@ function CreateRecoveryKeyForm({
 
   if (privateKey) {
     return (
-      <Stack>
-        <Text>Save the recovery key. It cannot be retrieved again later.</Text>
-        <Group gap="sm" wrap="nowrap">
-          <TextInput value={privateKey} w="100%" ff="monospace" readOnly />
-          <CopyButton content={privateKey} />
-        </Group>
+      <RevealOnce
+        message="Save the recovery key. It cannot be retrieved again later."
+        values={[{ label: "Private key", value: privateKey, monospace: true }]}
+        onDone={close}
+      >
         <Text c="dimmed" fz="sm">
           Set it as <InlineCode>CICADA_RECOVERY_KEY</InlineCode> on the device's
           Periphery and restart it. It works once.
         </Text>
-        <Button
-          leftSection={<CircleCheckBig size="1rem" />}
-          onClick={() => close()}
-        >
-          Done
-        </Button>
-      </Stack>
+      </RevealOnce>
     );
   }
 

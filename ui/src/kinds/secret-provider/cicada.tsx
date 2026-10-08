@@ -1,7 +1,7 @@
-import { TextInput } from "@mantine/core";
 import { Types } from "cicada_client";
 import { type SecretProviderKindModule } from ".";
 import { apiKeyIdError, CICADA_AUTH, cicadaEndpointError } from "@/lib/cicada";
+import { CicadaAddressField } from "@/kinds/shared/connections";
 
 /** Everything Cicada (another Cicada Core) specific in the
  * frontend: create form fields + validation. The provider
@@ -27,13 +27,5 @@ export const Cicada: SecretProviderKindModule = {
     credential_id: (credential_id, values) =>
       values.auth_mode === "SigningKey" ? null : apiKeyIdError(credential_id),
   },
-  Fields: ({ form }) => (
-    <TextInput
-      {...form.getInputProps("endpoint")}
-      withAsterisk
-      label="Cicada Core Address"
-      placeholder="https://cicada.example.com"
-      key={form.key("endpoint")}
-    />
-  ),
+  Fields: CicadaAddressField,
 };

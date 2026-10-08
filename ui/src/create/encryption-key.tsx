@@ -1,4 +1,8 @@
-import { CopyButton, fmtUpperCamelcase, useShiftKeyListener } from "mogh_ui";
+import RevealOnce from "@/components/reveal-once";
+import CreateDraftPopover, {
+  DraftFormHeader,
+} from "@/components/create-draft-popover";
+import { fmtUpperCamelcase } from "mogh_ui";
 import { useInvalidate, useRead, useUser, useWrite } from "@/lib/hooks";
 import { DISK_PATH_SUPER_ADMIN } from "@/lib/host-paths";
 import {
@@ -9,23 +13,11 @@ import {
   providerModule,
 } from "@/kinds/encryption-key";
 import ResourceSelector from "@/components/resource-selector";
-import {
-  ActionIcon,
-  Button,
-  Flex,
-  Group,
-  Popover,
-  Select,
-  Stack,
-  Text,
-  TextInput,
-  Tooltip,
-} from "@mantine/core";
+import { Button, Select, Stack, TextInput } from "@mantine/core";
 import { useForm } from "@mantine/form";
-import { useDisclosure, useLocalStorage } from "@mantine/hooks";
 import { notifications } from "@mantine/notifications";
 import { Types } from "cicada_client";
-import { CircleCheckBig, Plus, X } from "lucide-react";
+import { Plus } from "lucide-react";
 import { useState } from "react";
 
 const EMPTY_DRAFT: CreateEncryptionKeyValues = {
@@ -60,48 +52,27 @@ export default function CreateEncryptionKey({
    * list): the kind is External, and neither input is shown. */
   provider?: Types.KeyProviderRecord;
 }) {
-  const [opened, { open, close, toggle }] = useDisclosure(false);
-  useShiftKeyListener("N", () => open());
   const lock: ProviderLock | undefined = provider && {
     provider: provider.id,
     providerKind: provider.kind,
   };
-  // The dropdown unmounts on close, so the in-progress key
-  // lives here (persisted) and is restored when reopened. A
-  // provider page's draft is its own, so it never carries another
-  // provider's kind specific fields. v4: the remote kinds
-  // collapsed into External, so older drafts may hold kinds that
-  // no longer exist.
-  const [draft, setDraft] = useLocalStorage<CreateEncryptionKeyValues>({
-    key: provider
-      ? `create-encryption-key-draft-v4-${provider.id}`
-      : "create-encryption-key-draft-v4",
-    defaultValue: EMPTY_DRAFT,
-    getInitialValueInEffect: false,
-  });
+  // A provider page's draft is its own, so it never carries another
+  // provider's kind specific fields. v4: the remote kinds collapsed
+  // into External, so older drafts may hold kinds that no longer
+  // exist.
   return (
-    <Popover
-      opened={opened}
-      position="bottom-start"
-      offset={16}
-      width="500"
-      onChange={toggle}
-      trapFocus
+    <CreateDraftPopover
+      label="Create Key"
+      draftKey={
+        provider
+          ? `create-encryption-key-draft-v4-${provider.id}`
+          : "create-encryption-key-draft-v4"
+      }
+      emptyDraft={EMPTY_DRAFT}
+      scroll={false}
     >
-      <Popover.Target>
-        <Button onClick={toggle} leftSection={<Plus size="1rem" />}>
-          Create Key
-        </Button>
-      </Popover.Target>
-      <Popover.Dropdown p="1rem" mah="calc(100vh - 300px)">
-        <CreateEncryptionKeyForm
-          close={close}
-          draft={draft}
-          setDraft={setDraft}
-          lock={lock}
-        />
-      </Popover.Dropdown>
-    </Popover>
+      {(props) => <CreateEncryptionKeyForm {...props} lock={lock} />}
+    </CreateDraftPopover>
   );
 }
 
@@ -212,21 +183,11 @@ function CreateEncryptionKeyForm({
 
   if (created?.key) {
     return (
-      <Flex direction="column" gap="1rem">
-        <Text>
-          Save the encryption key. It cannot be retrieved again later.
-        </Text>
-        <Flex gap="md" align="center" w="100%">
-          <TextInput value={created.key} w="100%" disabled />
-          <CopyButton content={created.key} />
-        </Flex>
-        <Button
-          leftSection={<CircleCheckBig size="1rem" />}
-          onClick={() => close()}
-        >
-          Done
-        </Button>
-      </Flex>
+      <RevealOnce
+        message="Save the encryption key. It cannot be retrieved again later."
+        values={[{ label: "Key", value: created.key, monospace: true }]}
+        onDone={close}
+      />
     );
   }
 
@@ -265,19 +226,7 @@ function CreateEncryptionKeyForm({
         />
       )}
     >
-      <Group justify="space-between">
-        <Text fw="bold">New Encryption Key</Text>
-        <Tooltip label="Clear draft">
-          <ActionIcon
-            variant="subtle"
-            color="gray"
-            onClick={clear}
-            aria-label="Clear draft"
-          >
-            <X size="1rem" />
-          </ActionIcon>
-        </Tooltip>
-      </Group>
+      <DraftFormHeader title="New Encryption Key" onClear={clear} />
       <TextInput
         {...form.getInputProps("name")}
         withAsterisk

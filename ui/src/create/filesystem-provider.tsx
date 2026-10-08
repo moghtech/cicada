@@ -1,5 +1,8 @@
-import { useShiftKeyListener } from "mogh_ui";
+import CreateDraftPopover, {
+  DraftFormHeader,
+} from "@/components/create-draft-popover";
 import { useInvalidate, useUser, useWrite } from "@/lib/hooks";
+import { endpointWithoutUserinfo } from "@/lib/endpoint-reentry";
 import { hostFileOption, hostPathDescription } from "@/lib/host-paths";
 import {
   MAX_POLL_INTERVAL_SECS,
@@ -19,24 +22,18 @@ import {
 import AuthModeSelect from "@/components/auth-mode-select";
 import ResourceSelector from "@/components/resource-selector";
 import {
-  ActionIcon,
   Alert,
   Button,
-  Group,
   NumberInput,
   PasswordInput,
-  Popover,
   Select,
   Stack,
-  Text,
   TextInput,
-  Tooltip,
 } from "@mantine/core";
 import { useForm } from "@mantine/form";
-import { useDisclosure, useLocalStorage } from "@mantine/hooks";
 import { notifications } from "@mantine/notifications";
 import { Types } from "cicada_client";
-import { Plus, X } from "lucide-react";
+import { Plus } from "lucide-react";
 import { useState } from "react";
 
 const CREDENTIAL_SOURCE_LABELS: Record<FsCredentialSource, string> = {
@@ -68,42 +65,16 @@ const EMPTY_DRAFT: CreateFilesystemProviderValues = {
 };
 
 export default function CreateFilesystemProvider() {
-  const [opened, { open, close, toggle }] = useDisclosure(false);
-  useShiftKeyListener("N", () => open());
-  // The dropdown unmounts on close, so the in-progress provider
-  // lives here (persisted) and is restored when reopened. The
-  // credential itself is never persisted.
-  const [draft, setDraft] = useLocalStorage<CreateFilesystemProviderValues>({
-    key: "create-filesystem-provider-draft-v2",
-    defaultValue: EMPTY_DRAFT,
-    getInitialValueInEffect: false,
-  });
+  // The credential itself is never persisted (see the form).
   return (
-    <Popover
-      opened={opened}
-      position="bottom-start"
-      offset={16}
-      width="600"
-      onChange={toggle}
-      trapFocus
+    <CreateDraftPopover
+      label="Create Provider"
+      width={600}
+      draftKey="create-filesystem-provider-draft-v2"
+      emptyDraft={EMPTY_DRAFT}
     >
-      <Popover.Target>
-        <Button onClick={toggle} leftSection={<Plus size="1rem" />}>
-          Create Provider
-        </Button>
-      </Popover.Target>
-      <Popover.Dropdown
-        p="1rem"
-        mah="calc(100vh - 300px)"
-        style={{ overflowY: "auto" }}
-      >
-        <CreateFilesystemProviderForm
-          close={close}
-          draft={draft}
-          setDraft={setDraft}
-        />
-      </Popover.Dropdown>
-    </Popover>
+      {(props) => <CreateFilesystemProviderForm {...props} />}
+    </CreateDraftPopover>
   );
 }
 
@@ -191,10 +162,12 @@ function CreateFilesystemProviderForm({
       "credential",
     ],
     // The plaintext credential never reaches localStorage, nor does
-    // a secret mis-pasted as the Cicada API key.
+    // a credential pasted into the endpoint url, or a secret
+    // mis-pasted as the Cicada API key.
     onValuesChange: (values) =>
       setDraft({
         ...values,
+        endpoint: endpointWithoutUserinfo(values.endpoint),
         credential: "",
         credential_id: apiKeyIdError(values.credential_id)
           ? ""
@@ -266,19 +239,7 @@ function CreateFilesystemProviderForm({
         />
       )}
     >
-      <Group justify="space-between">
-        <Text fw="bold">New Filesystem Provider</Text>
-        <Tooltip label="Clear draft">
-          <ActionIcon
-            variant="subtle"
-            color="gray"
-            onClick={clear}
-            aria-label="Clear draft"
-          >
-            <X size="1rem" />
-          </ActionIcon>
-        </Tooltip>
-      </Group>
+      <DraftFormHeader title="New Filesystem Provider" onClear={clear} />
       <TextInput
         {...form.getInputProps("name")}
         withAsterisk

@@ -1,4 +1,5 @@
 import { type FilesystemProviderKindModule } from ".";
+import { endpointUserinfoError } from "@/lib/endpoint-reentry";
 import { localEndpointError } from "@/lib/host-paths";
 
 /** Everything git host specific in the frontend: an https base URL
@@ -19,7 +20,8 @@ export const Git: FilesystemProviderKindModule = {
   },
   credentialSources: ["None", "Database", "File"],
   credentialNoun: "https token",
-  endpointError: localEndpointError,
+  endpointError: (endpoint, superAdmin) =>
+    endpointUserinfoError(endpoint) ?? localEndpointError(endpoint, superAdmin),
   localEndpoints: true,
   validate: {},
   test: {

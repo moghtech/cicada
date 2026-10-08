@@ -1,6 +1,6 @@
 import CidrWhitelistInput from "@/components/cidr-whitelist-input";
 import GroupMultiSelector from "@/components/group-multi-selector";
-import { useInvalidate, useWrite } from "@/lib/hooks";
+import { useInvalidate, useUser, useWrite } from "@/lib/hooks";
 import {
   Button,
   Group,
@@ -46,6 +46,8 @@ export default function CreateUser() {
 
 function CreateUserForm({ close }: { close: () => void }) {
   const inv = useInvalidate();
+  // Only a super admin grants the admin flags (403 for anyone else).
+  const superAdmin = useUser().data?.super_admin ?? false;
   const { mutate, isPending } = useWrite("CreateUser", {
     onSuccess: () => {
       notifications.show({ message: "Created user.", color: "green" });
@@ -69,8 +71,8 @@ function CreateUserForm({ close }: { close: () => void }) {
     validate: {
       username: (username) =>
         username.length ? null : "Username cannot be empty",
-      password: (password) =>
-        password.length ? null : "Password cannot be empty",
+      // No password rule: it is optional (see its description), the
+      // user can set one on their profile later.
       passwordConfirm: (passwordConfirm, form) =>
         passwordConfirm !== form.password ? "Passwords do not match" : null,
     },
@@ -80,7 +82,12 @@ function CreateUserForm({ close }: { close: () => void }) {
       gap="md"
       onClick={(e) => e.stopPropagation()}
       renderRoot={(props) => (
-        <form {...props} onSubmit={form.onSubmit((form) => mutate(form))} />
+        <form
+          {...props}
+          onSubmit={form.onSubmit(({ password, passwordConfirm: _, ...user }) =>
+            mutate({ ...user, password: password || undefined }),
+          )}
+        />
       )}
     >
       <TextInput
@@ -93,6 +100,7 @@ function CreateUserForm({ close }: { close: () => void }) {
       <PasswordInput
         {...form.getInputProps("password")}
         label="Password"
+        description="Optional: without one the user logs in through an external login provider only."
         placeholder="Enter password"
         size="sm"
         key={form.key("password")}
@@ -116,34 +124,38 @@ function CreateUserForm({ close }: { close: () => void }) {
         description="CIDR ranges or ips the user may access Cicada from. Empty allows all ips."
         key={form.key("cidr_whitelist")}
       />
-      <Group justify="space-between">
-        <Text>Admin</Text>
-        <EnableSwitch
-          {...form.getInputProps("admin", { type: "checkbox" })}
-          key={form.key("admin")}
-          onKeyDown={(e) => {
-            e.stopPropagation();
-            if (e.key === "Enter") {
-              e.preventDefault();
-              form.setFieldValue("admin", !form.values.admin);
-            }
-          }}
-        />
-      </Group>
-      <Group justify="space-between">
-        <Text>Super Admin</Text>
-        <EnableSwitch
-          {...form.getInputProps("super_admin", { type: "checkbox" })}
-          key={form.key("super_admin")}
-          onKeyDown={(e) => {
-            e.stopPropagation();
-            if (e.key === "Enter") {
-              e.preventDefault();
-              form.setFieldValue("super_admin", !form.values.super_admin);
-            }
-          }}
-        />
-      </Group>
+      {superAdmin && (
+        <>
+          <Group justify="space-between">
+            <Text>Admin</Text>
+            <EnableSwitch
+              {...form.getInputProps("admin", { type: "checkbox" })}
+              key={form.key("admin")}
+              onKeyDown={(e) => {
+                e.stopPropagation();
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  form.setFieldValue("admin", !form.values.admin);
+                }
+              }}
+            />
+          </Group>
+          <Group justify="space-between">
+            <Text>Super Admin</Text>
+            <EnableSwitch
+              {...form.getInputProps("super_admin", { type: "checkbox" })}
+              key={form.key("super_admin")}
+              onKeyDown={(e) => {
+                e.stopPropagation();
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  form.setFieldValue("super_admin", !form.values.super_admin);
+                }
+              }}
+            />
+          </Group>
+        </>
+      )}
       <Button
         leftSection={<Plus size="1rem" />}
         type="submit"

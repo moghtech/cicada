@@ -1,22 +1,20 @@
-import { CopyButton, useManageAuth, useShiftKeyListener } from "mogh_ui";
-import { expiresTimestamp, type ExpiresOption } from "@/lib/expires";
-import CidrWhitelistInput from "@/components/cidr-whitelist-input";
+import RevealOnce from "@/components/reveal-once";
+import { useManageAuth, useShiftKeyListener } from "mogh_ui";
+import { expiresTimestamp } from "@/lib/expires";
 import { useInvalidate } from "@/lib/hooks";
-import {
-  Button,
-  Group,
-  Popover,
-  Select,
-  Stack,
-  Text,
-  TextInput,
-} from "@mantine/core";
+import { Button, Popover, Stack } from "@mantine/core";
 import { useForm } from "@mantine/form";
 import { useDisclosure } from "@mantine/hooks";
 import { notifications } from "@mantine/notifications";
-import { CircleCheckBig, Plus } from "lucide-react";
+import { Plus } from "lucide-react";
 import { useState } from "react";
 import { MoghAuth } from "cicada_client";
+import {
+  CREDENTIAL_BASICS,
+  CredentialBasicsFields,
+  credentialNameError,
+  type CredentialBasics,
+} from "./credential-fields";
 
 export default function CreateApiKey() {
   const [opened, { open, close, toggle }] = useDisclosure(false);
@@ -42,16 +40,6 @@ export default function CreateApiKey() {
   );
 }
 
-/** The longest api key name the server takes. */
-const MAX_API_KEY_NAME_LENGTH = 200;
-
-const EXPIRES_OPTIONS = [
-  "90 days",
-  "180 days",
-  "1 year",
-  "Never",
-] as const satisfies readonly ExpiresOption[];
-type ExpiresOptions = (typeof EXPIRES_OPTIONS)[number];
 function CreateApiKeyForm({ close }: { close: () => void }) {
   const inv = useInvalidate();
   const [created, setCreated] =
@@ -62,56 +50,27 @@ function CreateApiKeyForm({ close }: { close: () => void }) {
         message: "Created api key.",
         color: "green",
       });
-      inv(["ListApiKeys"]);
+      // The dashboard counts api keys too.
+      inv(["ListApiKeys"], ["GetCounts"]);
       setCreated(response);
     },
   });
-  const form = useForm<{
-    name: string;
-    expires: ExpiresOptions;
-    cidr_whitelist: string[];
-  }>({
+  const form = useForm<CredentialBasics>({
     mode: "uncontrolled",
-    initialValues: {
-      name: "",
-      expires: "90 days",
-      cidr_whitelist: [],
-    },
-    // The server refuses an empty name, or one over 200 characters.
-    validate: {
-      name: (name) =>
-        !name.trim().length
-          ? "Name cannot be empty"
-          : name.length > MAX_API_KEY_NAME_LENGTH
-            ? `Name can be at most ${MAX_API_KEY_NAME_LENGTH} characters`
-            : null,
-    },
+    initialValues: CREDENTIAL_BASICS,
+    validate: { name: credentialNameError },
   });
 
   if (created) {
     return (
-      <Stack>
-        <Text>
-          Save the api key and secret. The secret cannot be retrieved again
-          later.
-        </Text>
-        <Group gap="sm" wrap="nowrap">
-          <Text w="100">Key</Text>
-          <TextInput value={created.key} w="100%" contentEditable={false} />
-          <CopyButton content={created.key} />
-        </Group>
-        <Group gap="sm" wrap="nowrap">
-          <Text w="100">Secret</Text>
-          <TextInput value={created.secret} w="100%" contentEditable={false} />
-          <CopyButton content={created.secret} />
-        </Group>
-        <Button
-          leftSection={<CircleCheckBig size="1rem" />}
-          onClick={() => close()}
-        >
-          Done
-        </Button>
-      </Stack>
+      <RevealOnce
+        message="Save the api key and secret. The secret cannot be retrieved again later."
+        values={[
+          { label: "Key", value: created.key },
+          { label: "Secret", value: created.secret },
+        ]}
+        onDone={close}
+      />
     );
   }
 
@@ -132,26 +91,9 @@ function CreateApiKeyForm({ close }: { close: () => void }) {
         />
       )}
     >
-      <TextInput
-        {...form.getInputProps("name")}
-        withAsterisk
-        autoFocus
-        label="Name"
-        placeholder="Enter name"
-        key={form.key("name")}
-      />
-      <Select
-        {...form.getInputProps("expires")}
-        label="Expires"
-        data={EXPIRES_OPTIONS}
-        comboboxProps={{ withinPortal: false }}
-        key={form.key("expires")}
-      />
-      <CidrWhitelistInput
-        {...form.getInputProps("cidr_whitelist")}
-        label="Source IP whitelist"
-        description="CIDR ranges or ips the key is accepted from. Empty allows all ips."
-        key={form.key("cidr_whitelist")}
+      <CredentialBasicsFields
+        form={form}
+        cidrDescription="CIDR ranges or ips the key is accepted from. Empty allows all ips."
       />
       <Button
         leftSection={<Plus size="1rem" />}

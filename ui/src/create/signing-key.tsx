@@ -1,6 +1,6 @@
+import RevealOnce from "@/components/reveal-once";
 import { CopyButton, useManageAuth } from "mogh_ui";
-import { expiresTimestamp, type ExpiresOption } from "@/lib/expires";
-import CidrWhitelistInput from "@/components/cidr-whitelist-input";
+import { expiresTimestamp } from "@/lib/expires";
 import InlineCode from "@/components/inline-code";
 import { useInvalidate } from "@/lib/hooks";
 import {
@@ -9,25 +9,29 @@ import {
   signingKeySnippet,
   type SnippetKind,
 } from "@/lib/signing-key";
-import { CICADA_BASE_URL } from "@/main";
+import { CICADA_BASE_URL } from "@/lib/base-url";
 import {
   Button,
   Code,
   Group,
   Popover,
   SegmentedControl,
-  Select,
   Stack,
   Text,
   Textarea,
-  TextInput,
 } from "@mantine/core";
 import { useForm } from "@mantine/form";
 import { useDisclosure } from "@mantine/hooks";
 import { notifications } from "@mantine/notifications";
-import { CircleCheckBig, Plus } from "lucide-react";
+import { Plus } from "lucide-react";
 import { useState } from "react";
 import { MoghAuth } from "cicada_client";
+import {
+  CREDENTIAL_BASICS,
+  CredentialBasicsFields,
+  credentialNameError,
+  type CredentialBasics,
+} from "./credential-fields";
 
 /** Create a signing key over the auth api: a key pair whose public
  * key Core keeps, the private key signing each request. Core needs a
@@ -56,17 +60,6 @@ export default function CreateSigningKey() {
   );
 }
 
-/** The longest signing key name the server takes (the api key rule). */
-const MAX_SIGNING_KEY_NAME_LENGTH = 200;
-
-const EXPIRES_OPTIONS = [
-  "90 days",
-  "180 days",
-  "1 year",
-  "Never",
-] as const satisfies readonly ExpiresOption[];
-type ExpiresOptions = (typeof EXPIRES_OPTIONS)[number];
-
 /** What the form shows once the key exists. */
 interface Created {
   /** Only when Core generated the pair: shown this once. */
@@ -86,28 +79,12 @@ function CreateSigningKeyForm({ close }: { close: () => void }) {
       setCreated({ private_key: response.private_key || undefined });
     },
   });
-  const form = useForm<{
-    name: string;
-    expires: ExpiresOptions;
-    cidr_whitelist: string[];
-    public_key: string;
-  }>({
+  const form = useForm<CredentialBasics & { public_key: string }>({
     mode: "uncontrolled",
-    initialValues: {
-      name: "",
-      expires: "90 days",
-      cidr_whitelist: [],
-      public_key: "",
-    },
+    initialValues: { ...CREDENTIAL_BASICS, public_key: "" },
     validateInputOnChange: ["public_key"],
-    // The server refuses an empty name, or one over 200 characters.
     validate: {
-      name: (name) =>
-        !name.trim().length
-          ? "Name cannot be empty"
-          : name.length > MAX_SIGNING_KEY_NAME_LENGTH
-            ? `Name can be at most ${MAX_SIGNING_KEY_NAME_LENGTH} characters`
-            : null,
+      name: credentialNameError,
       public_key: (public_key: string) => publicKeyError(public_key),
     },
   });
@@ -135,26 +112,9 @@ function CreateSigningKeyForm({ close }: { close: () => void }) {
         />
       )}
     >
-      <TextInput
-        {...form.getInputProps("name")}
-        withAsterisk
-        autoFocus
-        label="Name"
-        placeholder="Enter name"
-        key={form.key("name")}
-      />
-      <Select
-        {...form.getInputProps("expires")}
-        label="Expires"
-        data={EXPIRES_OPTIONS}
-        comboboxProps={{ withinPortal: false }}
-        key={form.key("expires")}
-      />
-      <CidrWhitelistInput
-        {...form.getInputProps("cidr_whitelist")}
-        label="Source IP whitelist"
-        description="CIDR ranges or ips requests signed with the key are accepted from. Empty allows all ips."
-        key={form.key("cidr_whitelist")}
+      <CredentialBasicsFields
+        form={form}
+        cidrDescription="CIDR ranges or ips requests signed with the key are accepted from. Empty allows all ips."
       />
       <Textarea
         {...form.getInputProps("public_key")}
@@ -204,27 +164,25 @@ function CreatedSigningKey({
     privateKey: created.private_key,
   });
   return (
-    <Stack>
-      <Text>
-        {created.private_key
+    <RevealOnce
+      message={
+        created.private_key
           ? "Save the private key. It cannot be retrieved again later: Core only keeps the public key."
-          : "Core stored your public key. Sign requests with its private key, which stays on your machine."}
-      </Text>
-      {created.private_key && (
-        <Group gap="sm" wrap="nowrap">
-          <Text w={130} style={{ flexShrink: 0 }}>
-            Private key
-          </Text>
-          <TextInput
-            value={created.private_key}
-            w="100%"
-            readOnly
-            aria-label="Private key"
-            styles={{ input: { fontFamily: "monospace" } }}
-          />
-          <CopyButton content={created.private_key} label="private key" />
-        </Group>
-      )}
+          : "Core stored your public key. Sign requests with its private key, which stays on your machine."
+      }
+      values={
+        created.private_key
+          ? [
+              {
+                label: "Private key",
+                value: created.private_key,
+                monospace: true,
+              },
+            ]
+          : []
+      }
+      onDone={close}
+    >
       <Text size="sm" c="dimmed">
         Clients sign each request with the private key to authenticate. The
         private key itself is never transmitted directly. A request is signed
@@ -248,12 +206,6 @@ function CreatedSigningKey({
       >
         {snippet}
       </Code>
-      <Button
-        leftSection={<CircleCheckBig size="1rem" />}
-        onClick={() => close()}
-      >
-        Done
-      </Button>
-    </Stack>
+    </RevealOnce>
   );
 }

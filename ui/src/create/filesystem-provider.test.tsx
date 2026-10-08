@@ -9,8 +9,6 @@ const mocks = vi.hoisted(() => ({
   superAdmin: { value: false },
 }));
 
-// The app entry (mounts the app and imports its styles).
-vi.mock("@/main", () => ({ CICADA_BASE_URL: "http://cicada.test" }));
 vi.mock("mogh_auth_client", async () => ({
   LOGIN_TOKENS: (await import("@/test/login-tokens")).fakeLoginTokens(),
 }));
@@ -81,6 +79,25 @@ describe("CreateFilesystemProvider host paths", () => {
 
     fireEvent.change(endpoint(), { target: { value: "https://github.com" } });
     await waitFor(() => expect(submit()).toBeEnabled());
+  });
+
+  it("refuses a credential in the endpoint url, and never stores it", async () => {
+    await openForm();
+    fireEvent.change(endpoint(), {
+      target: { value: "https://oauth2:glpat-secret@gitlab.com" },
+    });
+    expect(
+      await screen.findByText(
+        "The address must not carry a user or password: the credential goes in its own field",
+      ),
+    ).toBeVisible();
+    expect(submit()).toBeDisabled();
+    await waitFor(() =>
+      expect(
+        JSON.parse(window.localStorage.getItem(DRAFT_KEY) ?? "{}").endpoint,
+      ).toBe("https://gitlab.com"),
+    );
+    expect(window.localStorage.getItem(DRAFT_KEY)).not.toContain("glpat");
   });
 
   it("lets a super admin use a local path endpoint", async () => {

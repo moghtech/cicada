@@ -1,23 +1,27 @@
+import RevealOnce from "@/components/reveal-once";
 import CidrWhitelistInput from "@/components/cidr-whitelist-input";
 import { expiresTimestamp, type ExpiresOption } from "@/lib/expires";
-import { CopyButton, useShiftKeyListener } from "mogh_ui";
+import { useShiftKeyListener } from "mogh_ui";
 import { useInvalidate, useWrite } from "@/lib/hooks";
 import {
   Button,
-  Flex,
+  PasswordInput,
   Popover,
   Select,
   Stack,
-  Text,
   TextInput,
 } from "@mantine/core";
 import { useForm } from "@mantine/form";
 import { useDisclosure } from "@mantine/hooks";
 import { notifications } from "@mantine/notifications";
-import { CircleCheckBig, Plus } from "lucide-react";
+import { Plus } from "lucide-react";
 import { useState } from "react";
 import GroupMultiSelector from "@/components/group-multi-selector";
 import { keyMaxAgeOptions } from "@/components/key-max-age-selector";
+import {
+  onboardingPrivateKeyError,
+  onboardingPrivateKeyValue,
+} from "@/lib/cicada";
 
 export default function CreateOnboardingKey() {
   const [opened, { open, close, toggle }] = useDisclosure(false);
@@ -93,34 +97,19 @@ function CreateOnboardingKeyForm({ close }: { close: () => void }) {
     },
     validate: {
       name: (name) => (name.length ? null : "Name cannot be empty"),
-      private_key: (private_key: string) =>
-        !private_key.length || private_key.length === 32
-          ? null
-          : "Private key should be 32 characters",
+      private_key: onboardingPrivateKeyError,
     },
   });
 
   if (createdPrivateKey) {
     return (
-      <Flex direction="column" gap="1rem">
-        <Text>
-          Save the onboarding key. It cannot be retrieved again later.
-        </Text>
-        <Flex gap="md" align="center" w="100%">
-          <TextInput
-            value={createdPrivateKey}
-            w="100%"
-            contentEditable={false}
-          />
-          <CopyButton content={createdPrivateKey} />
-        </Flex>
-        <Button
-          leftSection={<CircleCheckBig size="1rem" />}
-          onClick={() => close()}
-        >
-          Done
-        </Button>
-      </Flex>
+      <RevealOnce
+        message="Save the onboarding key. It cannot be retrieved again later."
+        values={[
+          { label: "Private key", value: createdPrivateKey, monospace: true },
+        ]}
+        onDone={close}
+      />
     );
   }
 
@@ -134,6 +123,7 @@ function CreateOnboardingKeyForm({ close }: { close: () => void }) {
           onSubmit={form.onSubmit((form) =>
             mutate({
               ...form,
+              private_key: onboardingPrivateKeyValue(form.private_key),
               expires: expiresTimestamp(form.expires),
               device_key_max_age_secs: Number(form.device_key_max_age_secs),
               enabled: true,
@@ -177,9 +167,10 @@ function CreateOnboardingKeyForm({ close }: { close: () => void }) {
         description="CIDR ranges or ips the key may onboard devices from; onboarded devices inherit it unless they declare their own. Empty allows all ips."
         key={form.key("cidr_whitelist")}
       />
-      <TextInput
+      <PasswordInput
         {...form.getInputProps("private_key")}
         label="Pre-existing Key (Optional)"
+        description="An Ed25519 private key (base64 PKCS#8 or PEM), or 32 characters or fewer used as the key itself. Empty: Core generates one."
         placeholder="Enter key"
         key={form.key("private_key")}
       />

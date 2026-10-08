@@ -1,19 +1,12 @@
-import { EnableSwitch, useShiftKeyListener } from "mogh_ui";
+import CreateDraftPopover, {
+  DraftFormHeader,
+} from "@/components/create-draft-popover";
+import { EnableSwitch } from "mogh_ui";
 import { useInvalidate, useWrite } from "@/lib/hooks";
-import {
-  ActionIcon,
-  Button,
-  Group,
-  Popover,
-  Stack,
-  Text,
-  TextInput,
-  Tooltip,
-} from "@mantine/core";
+import { Button, Group, Stack, TextInput } from "@mantine/core";
 import { useForm } from "@mantine/form";
-import { useDisclosure, useLocalStorage } from "@mantine/hooks";
 import { notifications } from "@mantine/notifications";
-import { Plus, X } from "lucide-react";
+import { Plus } from "lucide-react";
 import GroupMultiSelector from "@/components/group-multi-selector";
 import IdMultiSelector from "@/components/id-multi-selector";
 
@@ -32,37 +25,14 @@ const EMPTY_DRAFT = {
 type PolicyDraft = typeof EMPTY_DRAFT;
 
 export default function CreatePolicy() {
-  const [opened, { open, close, toggle }] = useDisclosure(false);
-  useShiftKeyListener("N", () => open());
-  // The dropdown unmounts on close, so the in-progress policy
-  // lives here (persisted) and is restored when reopened.
-  const [draft, setDraft] = useLocalStorage<PolicyDraft>({
-    key: "create-policy-draft-v1",
-    defaultValue: EMPTY_DRAFT,
-    getInitialValueInEffect: false,
-  });
   return (
-    <Popover
-      opened={opened}
-      position="bottom-start"
-      offset={16}
-      width="500"
-      onChange={toggle}
-      trapFocus
+    <CreateDraftPopover
+      label="Create Policy"
+      draftKey="create-policy-draft-v1"
+      emptyDraft={EMPTY_DRAFT}
     >
-      <Popover.Target>
-        <Button onClick={toggle} leftSection={<Plus size="1rem" />}>
-          Create Policy
-        </Button>
-      </Popover.Target>
-      <Popover.Dropdown
-        p="1rem"
-        mah="calc(100vh - 300px)"
-        style={{ overflowY: "auto" }}
-      >
-        <CreatePolicyForm close={close} draft={draft} setDraft={setDraft} />
-      </Popover.Dropdown>
-    </Popover>
+      {(props) => <CreatePolicyForm {...props} />}
+    </CreateDraftPopover>
   );
 }
 
@@ -111,19 +81,7 @@ function CreatePolicyForm({
         <form {...props} onSubmit={form.onSubmit((form) => mutate(form))} />
       )}
     >
-      <Group justify="space-between">
-        <Text fw="bold">New Policy</Text>
-        <Tooltip label="Clear draft">
-          <ActionIcon
-            variant="subtle"
-            color="gray"
-            onClick={clear}
-            aria-label="Clear draft"
-          >
-            <X size="1rem" />
-          </ActionIcon>
-        </Tooltip>
-      </Group>
+      <DraftFormHeader title="New Policy" onClear={clear} />
       <TextInput
         {...form.getInputProps("name")}
         autoFocus
@@ -147,7 +105,7 @@ function CreatePolicyForm({
         type="Environment"
         {...form.getInputProps("environments")}
         label="Environments"
-        description="Select environments the groups can access. Child environments gain access to their parents."
+        description="Select environments the groups can access. A granted environment brings what it inherits from its ancestors, but not its child environments."
         placeholder={
           draft.all_environments ? "All environments" : "Select environments"
         }

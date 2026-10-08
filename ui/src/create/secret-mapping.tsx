@@ -1,4 +1,7 @@
-import { fmtUpperCamelcase, useShiftKeyListener } from "mogh_ui";
+import CreateDraftPopover, {
+  DraftFormHeader,
+} from "@/components/create-draft-popover";
+import { fmtUpperCamelcase } from "mogh_ui";
 import { useInvalidate, useRead, useWrite } from "@/lib/hooks";
 import {
   allowedModes,
@@ -8,23 +11,11 @@ import {
   validateMappingPath,
 } from "@/kinds/secret-provider";
 import ResourceSelector from "@/components/resource-selector";
-import {
-  ActionIcon,
-  Button,
-  Group,
-  NumberInput,
-  Popover,
-  Select,
-  Stack,
-  Text,
-  TextInput,
-  Tooltip,
-} from "@mantine/core";
+import { Button, NumberInput, Select, Stack, TextInput } from "@mantine/core";
 import { useForm } from "@mantine/form";
-import { useDisclosure, useLocalStorage } from "@mantine/hooks";
 import { notifications } from "@mantine/notifications";
 import { Types } from "cicada_client";
-import { Plus, X } from "lucide-react";
+import { Plus } from "lucide-react";
 import { useEffect, useState } from "react";
 
 type CreateSecretMappingValues = {
@@ -58,42 +49,18 @@ export default function CreateSecretMapping({
    * button holds it. */
   disableKeyboardShortcut?: boolean;
 }) {
-  const [opened, { open, close, toggle }] = useDisclosure(false);
-  useShiftKeyListener("N", () => !disableKeyboardShortcut && open());
-  // The dropdown unmounts on close, so the in-progress mapping
-  // lives here (persisted) and is restored when reopened.
-  const [draft, setDraft] = useLocalStorage<CreateSecretMappingValues>({
-    key: "create-secret-mapping-draft-v2",
-    defaultValue: EMPTY_DRAFT,
-    getInitialValueInEffect: false,
-  });
   return (
-    <Popover
-      opened={opened}
-      position="bottom-start"
-      offset={16}
-      width="640"
-      onChange={toggle}
-      trapFocus
+    <CreateDraftPopover
+      label="Create Mapping"
+      width={640}
+      draftKey="create-secret-mapping-draft-v2"
+      emptyDraft={EMPTY_DRAFT}
+      shortcut={!disableKeyboardShortcut}
     >
-      <Popover.Target>
-        <Button onClick={toggle} leftSection={<Plus size="1rem" />}>
-          Create Mapping
-        </Button>
-      </Popover.Target>
-      <Popover.Dropdown
-        p="1rem"
-        mah="calc(100vh - 300px)"
-        style={{ overflowY: "auto" }}
-      >
-        <CreateSecretMappingForm
-          close={close}
-          draft={draft}
-          setDraft={setDraft}
-          lockedEnvironment={environment}
-        />
-      </Popover.Dropdown>
-    </Popover>
+      {(props) => (
+        <CreateSecretMappingForm {...props} lockedEnvironment={environment} />
+      )}
+    </CreateDraftPopover>
   );
 }
 
@@ -141,7 +108,8 @@ function CreateSecretMappingForm({
       ...(lockedEnvironment ? { environment: lockedEnvironment } : {}),
     },
     validate: {
-      name: (name) => (name.length ? null : "Name cannot be empty"),
+      // Core trims the name and refuses an empty one.
+      name: (name) => (name.trim() ? null : "Name cannot be empty"),
       environment: (environment) =>
         environment ? null : "Environment is required",
       provider: (provider) => (provider ? null : "Provider is required"),
@@ -185,32 +153,27 @@ function CreateSecretMappingForm({
               name: values.name,
               environment: values.environment,
               provider: values.provider,
-              position: values.position,
+              // A cleared input holds "": the server default (0)
+              // applies, where "" would fail the whole body.
+              position:
+                typeof values.position === "number"
+                  ? values.position
+                  : undefined,
               mode: values.mode,
               path: values.path.trim() || undefined,
-              // Vault only: one left from a Vault draft (hidden
-              // since) would be refused on another kind.
-              field: takesField(kind)
-                ? values.field.trim() || undefined
-                : undefined,
+              // Vault Path mode only: one left from such a draft
+              // (hidden since) would be refused on another kind, or
+              // stored unused on a Map mapping.
+              field:
+                takesField(kind) && values.mode === Types.SecretMappingMode.Path
+                  ? values.field.trim() || undefined
+                  : undefined,
             }),
           )}
         />
       )}
     >
-      <Group justify="space-between">
-        <Text fw="bold">New Secret Mapping</Text>
-        <Tooltip label="Clear draft">
-          <ActionIcon
-            variant="subtle"
-            color="gray"
-            onClick={clear}
-            aria-label="Clear draft"
-          >
-            <X size="1rem" />
-          </ActionIcon>
-        </Tooltip>
-      </Group>
+      <DraftFormHeader title="New Secret Mapping" onClear={clear} />
       <TextInput
         {...form.getInputProps("name")}
         withAsterisk

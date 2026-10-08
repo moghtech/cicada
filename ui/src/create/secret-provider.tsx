@@ -1,5 +1,9 @@
-import { useShiftKeyListener } from "mogh_ui";
+import { ProviderKindInputs } from "./provider-kind-inputs";
+import CreateDraftPopover, {
+  DraftFormHeader,
+} from "@/components/create-draft-popover";
 import { useInvalidate, useUser, useWrite } from "@/lib/hooks";
+import { endpointWithoutUserinfo } from "@/lib/endpoint-reentry";
 import {
   CreateSecretProviderValues,
   CredentialSource,
@@ -9,44 +13,27 @@ import {
 } from "@/kinds/secret-provider";
 import ResourceSelector from "@/components/resource-selector";
 import {
-  ActionIcon,
-  Alert,
   Button,
-  Group,
   NumberInput,
   PasswordInput,
-  Popover,
-  Select,
   Stack,
-  Text,
   TextInput,
-  Tooltip,
 } from "@mantine/core";
 import { useForm } from "@mantine/form";
-import { useDisclosure, useLocalStorage } from "@mantine/hooks";
 import { notifications } from "@mantine/notifications";
 import { Types } from "cicada_client";
-import { Plus, X } from "lucide-react";
+import { Plus } from "lucide-react";
 import { useState } from "react";
 import {
   CREDENTIAL_SOURCE_DESCRIPTIONS,
   labelsFor,
   type AuthMode,
 } from "@/lib/kind-modules";
-import { hostFileOption, hostPathDescription } from "@/lib/host-paths";
 import {
   apiKeyIdError,
   httpEndpointWarning,
   looksLikeSecret,
 } from "@/lib/cicada";
-import AuthModeSelect from "@/components/auth-mode-select";
-
-/** The fields whose rules follow the kind. */
-const CHECKED_ON_KIND_CHANGE = [
-  "credential",
-  "credential_id",
-  "endpoint",
-] as const;
 
 const EMPTY_DRAFT: CreateSecretProviderValues = {
   name: "",
@@ -63,42 +50,15 @@ const EMPTY_DRAFT: CreateSecretProviderValues = {
 };
 
 export default function CreateSecretProvider() {
-  const [opened, { open, close, toggle }] = useDisclosure(false);
-  useShiftKeyListener("N", () => open());
-  // The dropdown unmounts on close, so the in-progress provider
-  // lives here (persisted) and is restored when reopened. The
-  // credential itself is never persisted.
-  const [draft, setDraft] = useLocalStorage<CreateSecretProviderValues>({
-    key: "create-secret-provider-draft-v3",
-    defaultValue: EMPTY_DRAFT,
-    getInitialValueInEffect: false,
-  });
+  // The credential itself is never persisted (see the form).
   return (
-    <Popover
-      opened={opened}
-      position="bottom-start"
-      offset={16}
-      width="500"
-      onChange={toggle}
-      trapFocus
+    <CreateDraftPopover
+      label="Create Provider"
+      draftKey="create-secret-provider-draft-v3"
+      emptyDraft={EMPTY_DRAFT}
     >
-      <Popover.Target>
-        <Button onClick={toggle} leftSection={<Plus size="1rem" />}>
-          Create Provider
-        </Button>
-      </Popover.Target>
-      <Popover.Dropdown
-        p="1rem"
-        mah="calc(100vh - 300px)"
-        style={{ overflowY: "auto" }}
-      >
-        <CreateSecretProviderForm
-          close={close}
-          draft={draft}
-          setDraft={setDraft}
-        />
-      </Popover.Dropdown>
-    </Popover>
+      {(props) => <CreateSecretProviderForm {...props} />}
+    </CreateDraftPopover>
   );
 }
 
@@ -168,11 +128,14 @@ function CreateSecretProviderForm({
     // otherwise only grey out the submit.
     validateInputOnChange: ["endpoint", "credential_id", "credential"],
     // The plaintext credential never reaches localStorage, nor does
-    // a secret mis-pasted as the credential id (whatever the kind),
-    // nor anything but an api key id as the Cicada API key.
+    // a credential pasted into an endpoint url, a secret mis-pasted
+    // as the credential id (whatever the kind), or anything but an
+    // api key id as the Cicada API key.
     onValuesChange: (values) =>
       setDraft({
         ...values,
+        endpoint: endpointWithoutUserinfo(values.endpoint),
+        auth_endpoint: endpointWithoutUserinfo(values.auth_endpoint),
         credential: "",
         credential_id:
           looksLikeSecret(values.credential_id) ||
@@ -249,19 +212,7 @@ function CreateSecretProviderForm({
         />
       )}
     >
-      <Group justify="space-between">
-        <Text fw="bold">New Secret Provider</Text>
-        <Tooltip label="Clear draft">
-          <ActionIcon
-            variant="subtle"
-            color="gray"
-            onClick={clear}
-            aria-label="Clear draft"
-          >
-            <X size="1rem" />
-          </ActionIcon>
-        </Tooltip>
-      </Group>
+      <DraftFormHeader title="New Secret Provider" onClear={clear} />
       <TextInput
         {...form.getInputProps("name")}
         withAsterisk
@@ -270,90 +221,22 @@ function CreateSecretProviderForm({
         placeholder="Enter name"
         key={form.key("name")}
       />
-      <Select
-        {...form.getInputProps("kind")}
-        onChange={(value) => {
-          if (!value) return;
-          const next = value as Types.SecretProviderKind;
-          const values = form.getValues();
-          // Anything but an api key id in the Cicada API key field (a
-          // mis-pasted secret, say) is cleared before it can follow
-          // into another kind's field and its draft.
-          if (
-            values.kind === Types.SecretProviderKind.Cicada &&
-            next !== values.kind &&
-            apiKeyIdError(values.credential_id)
-          ) {
-            form.setFieldValue("credential_id", "");
-          }
-          form.setFieldValue("kind", next);
-          setKind(next);
-          // The fields' rules follow the kind: a filled one shows its
-          // error under the new rule, an empty one none yet.
-          for (const field of CHECKED_ON_KIND_CHANGE) {
-            if (form.getValues()[field]) form.validateField(field);
-            else form.clearFieldError(field);
-          }
-        }}
-        label="Kind"
-        placeholder="Choose provider kind"
-        key={form.key("kind")}
-        data={Object.values(Types.SecretProviderKind).map((value) => ({
-          value,
-          label: kindLabel(value),
-        }))}
-        allowDeselect={false}
-        comboboxProps={{ withinPortal: false }}
-      />
-      <KindModule.Fields form={form} />
-      {KindModule.auth && (
-        <AuthModeSelect
-          auth={KindModule.auth}
-          value={authMode}
-          onChange={(mode) => {
-            form.setFieldValue("auth_mode", mode);
-            setAuthMode(mode);
-            // The credential's form follows the mode.
-            if (form.getValues().credential) form.validateField("credential");
-          }}
-          comboboxProps={{ withinPortal: false }}
-        />
-      )}
-      {KindModule.auth && labels.credentialId && (
-        <TextInput
-          {...form.getInputProps("credential_id")}
-          withAsterisk
-          label={labels.credentialId.label}
-          placeholder={labels.credentialId.placeholder}
-          description={labels.credentialId.description}
-          key={form.key("credential_id")}
-        />
-      )}
-      {httpWarning && (
-        <Alert color="yellow" title="Unencrypted endpoint">
-          {httpWarning}
-        </Alert>
-      )}
-      <Select
-        {...form.getInputProps("credential_source")}
-        onChange={(value) => {
-          if (value) {
-            form.setFieldValue("credential_source", value as CredentialSource);
-            setCredentialSource(value as CredentialSource);
-          }
-        }}
-        label="Credential Storage"
-        description={hostPathDescription(
-          CREDENTIAL_SOURCE_DESCRIPTIONS[credentialSource],
-          superAdmin,
-        )}
-        key={form.key("credential_source")}
-        data={[
-          { value: "Database", label: "Encrypted on Database" },
-          hostFileOption("File on Core Host", superAdmin),
-        ]}
-        allowDeselect={false}
-        comboboxProps={{ withinPortal: false }}
+      <ProviderKindInputs
+        form={form}
+        kinds={Object.values(Types.SecretProviderKind)}
+        kindLabel={kindLabel}
+        cicadaKind={Types.SecretProviderKind.Cicada}
+        module={KindModule}
+        labels={labels}
+        setKind={setKind}
+        authMode={authMode}
+        setAuthMode={setAuthMode}
+        httpWarning={httpWarning}
+        credentialSource={credentialSource}
+        setCredentialSource={setCredentialSource}
+        sourceDescriptions={CREDENTIAL_SOURCE_DESCRIPTIONS}
+        fileOptionLabel="File on Core Host"
+        superAdmin={superAdmin}
       />
       {credentialSource === "Database" ? (
         <>

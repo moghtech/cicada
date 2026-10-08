@@ -150,6 +150,9 @@ function CreateSecretForm({
                   encryption_key: values.encryption_key,
                 });
                 environment = created.id;
+                // A retry after a failed secret create reuses it
+                // (creating it again would be a 409).
+                form.setFieldValue("environment", created.id);
               } catch {
                 // useWrite has shown the error; no environment, no
                 // secret.

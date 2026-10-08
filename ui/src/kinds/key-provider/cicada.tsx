@@ -6,6 +6,7 @@ import {
   cicadaCredentialError,
   cicadaEndpointError,
 } from "@/lib/cicada";
+import { CicadaAddressField } from "@/kinds/shared/connections";
 
 /** Everything Cicada (another Cicada Core as the KMS) specific in
  * the frontend: create form fields + validation, and the provider
@@ -32,15 +33,7 @@ export const Cicada: KeyProviderKindModule = {
         : null,
   },
   secretFields: ["credential"],
-  Fields: ({ form }) => (
-    <TextInput
-      {...form.getInputProps("endpoint")}
-      withAsterisk
-      label="Cicada Core Address"
-      placeholder="https://cicada.example.com"
-      key={form.key("endpoint")}
-    />
-  ),
+  Fields: CicadaAddressField,
   CredentialFields: ({ form, credentialSource, authMode }) => {
     const labels = CICADA_AUTH.labels[authMode];
     return credentialSource === "Database" ? (

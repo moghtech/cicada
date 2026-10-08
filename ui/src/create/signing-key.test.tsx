@@ -1,6 +1,7 @@
 import { installDomShims, renderApp } from "@/test/render";
 import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { CICADA_BASE_URL } from "@/lib/base-url";
 import CreateSigningKey from "./signing-key";
 
 const mocks = vi.hoisted(() => ({
@@ -8,8 +9,6 @@ const mocks = vi.hoisted(() => ({
   manage: vi.fn<(type: string, params: unknown) => Promise<unknown>>(),
 }));
 
-// The app entry (mounts the app and imports its styles).
-vi.mock("@/main", () => ({ CICADA_BASE_URL: "http://cicada.test" }));
 // mogh_ui's `useManageAuth` posts through the auth client.
 vi.mock("mogh_auth_client", async () => ({
   LOGIN_TOKENS: (await import("@/test/login-tokens")).fakeLoginTokens(),
@@ -80,7 +79,7 @@ describe("CreateSigningKey", () => {
     expect(await screen.findByLabelText("Private key")).toHaveValue(PRIVATE);
     expect(screen.getByText(/It cannot be retrieved again/)).toBeVisible();
     const snippet = screen.getByTestId("signing-key-snippet");
-    expect(snippet).toHaveTextContent('CICADA_ADDRESS="http://cicada.test"');
+    expect(snippet).toHaveTextContent(`CICADA_ADDRESS="${CICADA_BASE_URL}"`);
     expect(snippet).toHaveTextContent(`CICADA_SIGNING_KEY="${PRIVATE}"`);
 
     // The Terraform block reads the key from a variable: the

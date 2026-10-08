@@ -1,6 +1,5 @@
 import { TextInput } from "@mantine/core";
-import { CopyText } from "mogh_ui";
-import InfoRow from "@/components/info-row";
+import { CopyText, InfoRow } from "mogh_ui";
 import type { EncryptionKeyKindModule } from ".";
 
 /** Everything Cicada (another Cicada Core as the KMS) specific

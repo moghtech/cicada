@@ -1,3 +1,6 @@
+import CreateDraftPopover, {
+  DraftFormHeader,
+} from "@/components/create-draft-popover";
 import ResourceSelector from "@/components/resource-selector";
 import RemoteEnvironmentsInput from "@/components/remote-environments-input";
 import { kindModule } from "@/kinds/filesystem-provider";
@@ -9,25 +12,18 @@ import {
 } from "@/lib/filesystem";
 import { useInvalidate, useRead, useWrite } from "@/lib/hooks";
 import {
-  ActionIcon,
   Alert,
   Button,
-  Group,
   Input,
-  Popover,
   SegmentedControl,
   Select,
   Stack,
-  Text,
   TextInput,
-  Tooltip,
 } from "@mantine/core";
 import { useForm } from "@mantine/form";
-import { useDisclosure, useLocalStorage } from "@mantine/hooks";
 import { notifications } from "@mantine/notifications";
 import { Types } from "cicada_client";
-import { Plus, X } from "lucide-react";
-import { useShiftKeyListener } from "mogh_ui";
+import { Plus } from "lucide-react";
 import { useRef, useState } from "react";
 
 /** Where the filesystem's files come from: hand-managed through
@@ -84,37 +80,14 @@ export function validateFilesystemName(name: string): string | null {
 }
 
 export default function CreateFilesystem() {
-  const [opened, { open, close, toggle }] = useDisclosure(false);
-  useShiftKeyListener("N", () => open());
-  // The dropdown unmounts on close, so the in-progress filesystem
-  // lives here (persisted) and is restored when reopened.
-  const [draft, setDraft] = useLocalStorage<FilesystemDraft>({
-    key: "create-filesystem-draft-v2",
-    defaultValue: EMPTY_DRAFT,
-    getInitialValueInEffect: false,
-  });
   return (
-    <Popover
-      opened={opened}
-      position="bottom-start"
-      offset={16}
-      width="500"
-      onChange={toggle}
-      trapFocus
+    <CreateDraftPopover
+      label="Create Filesystem"
+      draftKey="create-filesystem-draft-v2"
+      emptyDraft={EMPTY_DRAFT}
     >
-      <Popover.Target>
-        <Button onClick={toggle} leftSection={<Plus size="1rem" />}>
-          Create Filesystem
-        </Button>
-      </Popover.Target>
-      <Popover.Dropdown
-        p="1rem"
-        mah="calc(100vh - 300px)"
-        style={{ overflowY: "auto" }}
-      >
-        <CreateFilesystemForm close={close} draft={draft} setDraft={setDraft} />
-      </Popover.Dropdown>
-    </Popover>
+      {(props) => <CreateFilesystemForm {...props} />}
+    </CreateDraftPopover>
   );
 }
 
@@ -253,19 +226,7 @@ function CreateFilesystemForm({
         />
       )}
     >
-      <Group justify="space-between">
-        <Text fw="bold">New Filesystem</Text>
-        <Tooltip label="Clear draft">
-          <ActionIcon
-            variant="subtle"
-            color="gray"
-            onClick={clear}
-            aria-label="Clear draft"
-          >
-            <X size="1rem" />
-          </ActionIcon>
-        </Tooltip>
-      </Group>
+      <DraftFormHeader title="New Filesystem" onClear={clear} />
       <TextInput
         {...form.getInputProps("name")}
         autoFocus

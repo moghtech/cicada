@@ -1,0 +1,181 @@
+import AuthModeSelect from "@/components/auth-mode-select";
+import { apiKeyIdError } from "@/lib/cicada";
+import { hostFileOption, hostPathDescription } from "@/lib/host-paths";
+import {
+  type AuthMode,
+  type CredentialSource,
+  type KindAuthModes,
+  type ProviderKindLabels,
+} from "@/lib/kind-modules";
+import { Alert, Select, TextInput } from "@mantine/core";
+import { type UseFormReturnType } from "@mantine/form";
+import { type ReactNode } from "react";
+
+/** The create form values the shared inputs read and set. */
+type ProviderFormValues = {
+  kind: string;
+  endpoint: string;
+  credential_id: string;
+  credential: string;
+  auth_mode: AuthMode;
+  credential_source: CredentialSource;
+};
+
+/** The fields whose rules follow the kind. */
+const CHECKED_ON_KIND_CHANGE = [
+  "credential",
+  "credential_id",
+  "endpoint",
+] as const;
+
+/**
+ * The inputs the key and secret provider create forms share after
+ * the name: the kind (a switch revalidates the fields whose rules
+ * follow it, and clears anything but an api key id left in the
+ * Cicada api key field), the kind's connection inputs, the auth mode
+ * and api key id of a kind with auth modes, the plain http warning
+ * and the credential storage. The forms add their credential inputs
+ * below.
+ */
+export function ProviderKindInputs<
+  V extends ProviderFormValues,
+  K extends string,
+>({
+  form,
+  kinds,
+  kindLabel,
+  cicadaKind,
+  module,
+  labels,
+  setKind,
+  authMode,
+  setAuthMode,
+  httpWarning,
+  credentialSource,
+  setCredentialSource,
+  sourceDescriptions,
+  fileOptionLabel,
+  superAdmin,
+}: {
+  form: UseFormReturnType<V>;
+  kinds: K[];
+  kindLabel: (kind: K) => string;
+  /** The Cicada kind: its api key field takes api key ids only. */
+  cicadaKind: K;
+  /** The selected kind's module. */
+  module: {
+    auth?: KindAuthModes;
+    Fields: (props: { form: UseFormReturnType<V> }) => ReactNode;
+  };
+  /** The selected kind's labels for the selected auth mode. */
+  labels: ProviderKindLabels;
+  setKind: (kind: K) => void;
+  authMode: AuthMode;
+  setAuthMode: (mode: AuthMode) => void;
+  httpWarning: string | null;
+  credentialSource: CredentialSource;
+  setCredentialSource: (source: CredentialSource) => void;
+  sourceDescriptions: Record<CredentialSource, string>;
+  /** The file credential source's option label. */
+  fileOptionLabel: string;
+  /** Credential files on the Core host take a super admin. */
+  superAdmin: boolean;
+}) {
+  // The shared fields, through the values both forms hold.
+  const values = form as unknown as UseFormReturnType<ProviderFormValues>;
+  const Fields = module.Fields;
+  return (
+    <>
+      <Select
+        {...form.getInputProps("kind")}
+        onChange={(value) => {
+          if (!value) return;
+          const next = value as K;
+          const current = values.getValues();
+          // Anything but an api key id in the Cicada API key field (a
+          // mis-pasted secret, say) is cleared before it can follow
+          // into another kind's field and its draft.
+          if (
+            current.kind === cicadaKind &&
+            next !== current.kind &&
+            apiKeyIdError(current.credential_id)
+          ) {
+            values.setFieldValue("credential_id", "");
+          }
+          values.setFieldValue("kind", next);
+          setKind(next);
+          // The fields' rules follow the kind: a filled one shows its
+          // error under the new rule, an empty one none yet.
+          for (const field of CHECKED_ON_KIND_CHANGE) {
+            if (values.getValues()[field]) values.validateField(field);
+            else values.clearFieldError(field);
+          }
+        }}
+        label="Kind"
+        placeholder="Choose provider kind"
+        key={form.key("kind")}
+        data={kinds.map((value) => ({
+          value,
+          label: kindLabel(value),
+        }))}
+        allowDeselect={false}
+        comboboxProps={{ withinPortal: false }}
+      />
+      <Fields form={form} />
+      {module.auth && (
+        <AuthModeSelect
+          auth={module.auth}
+          value={authMode}
+          onChange={(mode) => {
+            values.setFieldValue("auth_mode", mode);
+            setAuthMode(mode);
+            // The credential's form follows the mode.
+            if (values.getValues().credential) {
+              values.validateField("credential");
+            }
+          }}
+          comboboxProps={{ withinPortal: false }}
+        />
+      )}
+      {module.auth && labels.credentialId && (
+        <TextInput
+          {...form.getInputProps("credential_id")}
+          withAsterisk
+          label={labels.credentialId.label}
+          placeholder={labels.credentialId.placeholder}
+          description={labels.credentialId.description}
+          key={form.key("credential_id")}
+        />
+      )}
+      {httpWarning && (
+        <Alert color="yellow" title="Unencrypted endpoint">
+          {httpWarning}
+        </Alert>
+      )}
+      <Select
+        {...form.getInputProps("credential_source")}
+        onChange={(value) => {
+          if (value) {
+            values.setFieldValue(
+              "credential_source",
+              value as CredentialSource,
+            );
+            setCredentialSource(value as CredentialSource);
+          }
+        }}
+        label="Credential Storage"
+        description={hostPathDescription(
+          sourceDescriptions[credentialSource],
+          superAdmin,
+        )}
+        key={form.key("credential_source")}
+        data={[
+          { value: "Database", label: "Encrypted on Database" },
+          hostFileOption(fileOptionLabel, superAdmin),
+        ]}
+        allowDeselect={false}
+        comboboxProps={{ withinPortal: false }}
+      />
+    </>
+  );
+}
