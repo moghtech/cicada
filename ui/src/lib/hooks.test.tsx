@@ -1,4 +1,8 @@
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  focusManager,
+  QueryClient,
+  QueryClientProvider,
+} from "@tanstack/react-query";
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { notifications } from "@mantine/notifications";
 import type { ReactNode } from "react";
@@ -10,14 +14,17 @@ import {
   loginTokens,
   requestErrorBody,
   requestErrorMessage,
-  sendableJwt,
   useAccounts,
-  useJwt,
+  useEndSessionOnRefusal,
+  useNodeAncestors,
   useRead,
   useResetOnUserChange,
+  useSendableJwt,
   useUser,
   useWriteAny,
 } from "./hooks";
+import { CICADA_BASE_URL } from "./base-url";
+import { sendableJwt, TRUSTED_FOR_MS } from "./session";
 
 const mocks = vi.hoisted(() => ({
   write: vi.fn<(type: string, params: unknown) => Promise<unknown>>(),
@@ -28,8 +35,6 @@ const mocks = vi.hoisted(() => ({
   tokens: undefined as ReturnType<typeof fakeLoginTokens> | undefined,
 }));
 
-// The app entry (mounts the app and imports its styles).
-vi.mock("@/main", () => ({ CICADA_BASE_URL: "http://cicada.test" }));
 vi.mock("@mantine/notifications", () => ({
   notifications: { show: vi.fn() },
 }));
@@ -203,7 +208,7 @@ describe("useWriteAny", () => {
       id: "fs-1",
     });
     // The client is built from the app's base url and the stored jwt.
-    expect(mocks.CicadaClient).toHaveBeenCalledWith("http://cicada.test", {
+    expect(mocks.CicadaClient).toHaveBeenCalledWith(CICADA_BASE_URL, {
       type: "jwt",
       params: { jwt: "test-jwt" },
     });
@@ -305,14 +310,26 @@ describe("forbiddenMessage", () => {
   });
 });
 
-describe("useJwt", () => {
+describe("useSendableJwt", () => {
   it("follows the store, also a sign out in another tab", () => {
-    const { result } = renderHook(() => useJwt());
+    const { result } = renderHook(() => useSendableJwt());
     expect(result.current).toBe("test-jwt");
     act(() => mocks.tokens!.set(""));
     expect(result.current).toBe("");
     act(() => mocks.tokens!.set("next-jwt"));
     expect(result.current).toBe("next-jwt");
+  });
+
+  it("drops the token once Core refused it, on any request", async () => {
+    mocks.tokens = fakeLoginTokens("dropped-jwt");
+    mocks.read.mockRejectedValueOnce({ status: 401, result: {} });
+    const { wrapper } = queryWrapper();
+    const { result } = renderHook(
+      () => ({ jwt: useSendableJwt(), read: useRead("GetCoreInfo", {}) }),
+      { wrapper },
+    );
+    expect(result.current.jwt).toBe("dropped-jwt");
+    await waitFor(() => expect(result.current.jwt).toBe(""));
   });
 });
 
@@ -382,6 +399,108 @@ describe("useRead", () => {
     act(() => mocks.tokens!.set(""));
     await act(() => client.invalidateQueries({ queryKey: ["GetCoreInfo"] }));
     expect(mocks.read).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("useEndSessionOnRefusal", () => {
+  /** A page's requests: the user, read by several components, and
+   * the page's own reads. */
+  function usePage() {
+    useEndSessionOnRefusal();
+    const users = [useUser(), useUser(), useUser()];
+    const reads = [
+      useRead("GetCoreInfo", {}),
+      useRead("GetVersion", {}),
+      useRead("ListFilesystems", {}),
+      useRead("ListEnvironments", {}),
+      useRead("ListEncryptionKeys", {}),
+      useRead("ListLogs", {}),
+    ];
+    return { user: users[0], reads };
+  }
+
+  /** The tab comes back to the front: every active query refetches. */
+  async function refocus() {
+    await act(async () => {
+      focusManager.setFocused(false);
+      focusManager.setFocused(true);
+    });
+  }
+
+  afterEach(() => focusManager.setFocused(undefined));
+
+  it("sends one request of the burst an expired session meets, then none", async () => {
+    mocks.tokens = fakeLoginTokens("expiring-jwt");
+    mocks.getUser.mockResolvedValue({ id: "u", enabled: true });
+    mocks.read.mockResolvedValue([]);
+    const { client, wrapper } = queryWrapper();
+    const reset = vi.spyOn(client, "resetQueries");
+    const { result } = renderHook(() => usePage(), { wrapper });
+    await waitFor(() => {
+      expect(result.current.user.data).toBeTruthy();
+      for (const read of result.current.reads) expect(read.data).toBeTruthy();
+    });
+
+    // The token expires while the tab is in the background.
+    const refused = { status: 401, result: { error: "Invalid token" } };
+    mocks.getUser.mockReset().mockRejectedValue(refused);
+    mocks.read.mockReset().mockRejectedValue(refused);
+    const now = performance.now();
+    vi.spyOn(performance, "now").mockReturnValue(now + TRUSTED_FOR_MS);
+
+    await refocus();
+    await waitFor(() => expect(result.current.user.data).toBeUndefined());
+    expect(mocks.getUser.mock.calls.length + mocks.read.mock.calls.length).toBe(
+      1,
+    );
+    expect(sendableJwt("expiring-jwt")).toBe(false);
+    // One owner ends the session, however many use the user.
+    expect(reset).toHaveBeenCalledTimes(1);
+
+    await refocus();
+    await act(() => client.invalidateQueries());
+    expect(mocks.getUser.mock.calls.length + mocks.read.mock.calls.length).toBe(
+      1,
+    );
+  });
+
+  it("ends the session on a write's refusal too", async () => {
+    mocks.tokens = fakeLoginTokens("write-refused-jwt");
+    mocks.write.mockRejectedValueOnce({ status: 401, result: {} });
+    const { wrapper } = queryWrapper();
+    const { result } = renderHook(() => useWriteAny(), { wrapper });
+    await act(() =>
+      result.current.write("RestoreFilesystem", { id: "fs-1" }).catch(() => {}),
+    );
+    expect(sendableJwt("write-refused-jwt")).toBe(false);
+  });
+});
+
+describe("useNodeAncestors", () => {
+  it("walks up the parents, and again once a rename invalidates FindNode", async () => {
+    let name = "apps";
+    mocks.read.mockImplementation(async (_type, params) => {
+      const { inode } = params as { inode: number };
+      return inode === 3
+        ? { inode: 3, name, parent: 2 }
+        : { inode: 2, name: "config", parent: 1 };
+    });
+    const { client, wrapper } = queryWrapper();
+    const node = { filesystem: "fs-1", inode: 4, parent: 3 } as never;
+    const { result } = renderHook(() => useNodeAncestors(node), { wrapper });
+    await waitFor(() =>
+      expect(result.current.data).toEqual([
+        { inode: 2, name: "config" },
+        { inode: 3, name: "apps" },
+      ]),
+    );
+
+    name = "services";
+    // What the rename / move writes invalidate.
+    await act(() => client.invalidateQueries({ queryKey: ["FindNode"] }));
+    await waitFor(() =>
+      expect(result.current.data?.[1]).toEqual({ inode: 3, name: "services" }),
+    );
   });
 });
 

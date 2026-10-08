@@ -20,7 +20,7 @@ export function splitPath(path: string): {
  * of the grammars listing environments by path (`env=a+b` in mount
  * specs, `CICADA_ENVIRONMENTS`, `cicada://…?env=a+b&…`, spec
  * parameters), none of which has an escape. Core refuses line breaks
- * too, which a text input cannot hold.
+ * too (the spec lists' separator), checked on their own.
  */
 export const ENVIRONMENT_NAME_RESERVED = ["+", ",", "&", "|", ";", "?", "="];
 
@@ -38,6 +38,7 @@ export function validateEnvironmentName(name: string): string | null {
   }
   if (trimmed.includes("/")) return "Name cannot contain '/'";
   if (trimmed.includes("\0")) return "Name cannot contain NUL characters";
+  if (/[\r\n]/.test(trimmed)) return "Name cannot contain line breaks";
   const reserved = ENVIRONMENT_NAME_RESERVED.find((c) => trimmed.includes(c));
   if (reserved) {
     return `Name cannot contain '${reserved}' (${ENVIRONMENT_NAME_RESERVED.join(" ")} separate environment lists)`;

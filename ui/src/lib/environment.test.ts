@@ -50,6 +50,8 @@ describe("validateEnvironmentName", () => {
     ["app/prod", "'/'"],
     ["/", "'/'"],
     ["a\0b", "NUL"],
+    ["a\nb", "line breaks"],
+    ["a\rb", "line breaks"],
     // The separators of the environment list grammars.
     ["c++", "'+'"],
     ["a,b", "','"],

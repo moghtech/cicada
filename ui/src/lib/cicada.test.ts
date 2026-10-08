@@ -7,6 +7,8 @@ import {
   httpEndpointWarning,
   looksLikeSecret,
   MAX_API_KEY_PART_LENGTH,
+  onboardingPrivateKeyError,
+  onboardingPrivateKeyValue,
   planCicadaAuth,
   signingKeyError,
 } from "./cicada";
@@ -254,5 +256,49 @@ describe("planCicadaAuth", () => {
       /Enter the remote API key/,
     );
     expect(planCicadaAuth("K_a_K", undefined, "role").error).toMatch(/K_…_K/);
+  });
+});
+
+describe("onboardingPrivateKeyError", () => {
+  it.each([
+    ["nothing (Core generates the key)", ""],
+    ["a raw key", "O_abcdefghijklmnopqrstuvwxyz12_O"],
+    ["a short raw key", "fleet"],
+    ["base64 PKCS#8", PRIVATE],
+    ["PKCS#8 v2", PRIVATE_V2],
+    ["a PEM", pem("PRIVATE KEY", PRIVATE)],
+    [
+      "a PEM which lost its line breaks",
+      pem("PRIVATE KEY", PRIVATE).replace(/\n/g, ""),
+    ],
+  ])("accepts %s", (_, value) =>
+    expect(onboardingPrivateKeyError(value)).toBeNull(),
+  );
+
+  it("measures a raw key in bytes, as Core does", () => {
+    // 17 characters, 34 bytes.
+    expect(onboardingPrivateKeyError("é".repeat(17))).not.toBeNull();
+  });
+
+  it.each([
+    ["a public key", PUBLIC, /public key/],
+    ["a PEM public key", pem("PUBLIC KEY", PUBLIC), /public key/],
+    ["another PEM", pem("CERTIFICATE", PRIVATE), /-----BEGIN PRIVATE KEY-----/],
+    ["an X25519 key", X25519, /X25519/],
+    [
+      "a long value which is no key",
+      "x".repeat(33),
+      /Not an Ed25519 private key/,
+    ],
+  ])("refuses %s", (_, value, error) =>
+    expect(onboardingPrivateKeyError(value)).toMatch(error),
+  );
+
+  it("sends a PEM as its body, anything else as typed", () => {
+    expect(onboardingPrivateKeyValue(pem("PRIVATE KEY", PRIVATE))).toBe(
+      PRIVATE,
+    );
+    expect(onboardingPrivateKeyValue(" raw key ")).toBe(" raw key ");
+    expect(onboardingPrivateKeyValue(PRIVATE)).toBe(PRIVATE);
   });
 });

@@ -1,0 +1,142 @@
+import { installDomShims, renderApp } from "@/test/render";
+import { act, fireEvent, screen, waitFor } from "@testing-library/react";
+import { spotlight } from "@mantine/spotlight";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import OmniSearch, { OmniSearchSpotlight } from ".";
+
+const mocks = vi.hoisted(() => ({
+  read: vi.fn<(type: string, params: unknown) => Promise<unknown>>(),
+}));
+
+vi.mock("mogh_auth_client", async () => ({
+  LOGIN_TOKENS: (await import("@/test/login-tokens")).fakeLoginTokens(),
+}));
+vi.mock("cicada_client", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("cicada_client")>();
+  return {
+    ...actual,
+    CicadaClient: () => ({
+      read: mocks.read,
+      getUser: async () => ({ id: "admin", admin: true, enabled: true }),
+    }),
+  };
+});
+
+beforeAll(installDomShims);
+afterEach(() => {
+  act(() => spotlight.close());
+  vi.clearAllMocks();
+});
+
+describe("OmniSearch", () => {
+  it("opens no search of its own, however many buttons the topbar shows", async () => {
+    mocks.read.mockResolvedValue([]);
+    renderApp(
+      <>
+        <OmniSearch />
+        <OmniSearch />
+      </>,
+    );
+    act(() => spotlight.open());
+    expect(screen.queryAllByPlaceholderText("search...")).toHaveLength(0);
+  });
+
+  it("reads the filesystems only to name the files a search found", async () => {
+    mocks.read.mockImplementation(async (type) =>
+      type === "Search"
+        ? {
+            nodes: [
+              {
+                id: "node-1",
+                name: "app.env",
+                filesystem: "fs-1",
+                inode: 2,
+                kind: "File",
+              },
+            ],
+          }
+        : [{ id: "fs-1", name: "configs" }],
+    );
+    renderApp(<OmniSearchSpotlight />);
+    act(() => spotlight.open());
+    await screen.findAllByPlaceholderText("search...");
+    expect(mocks.read).not.toHaveBeenCalledWith(
+      "ListFilesystems",
+      expect.anything(),
+    );
+
+    fireEvent.change(screen.getByPlaceholderText("search..."), {
+      target: { value: "app" },
+    });
+    expect(await screen.findByText("Filesystem: configs")).toBeInTheDocument();
+    expect(mocks.read).toHaveBeenCalledWith("ListFilesystems", { limit: 0 });
+  });
+
+  it("shows at most seven results", async () => {
+    mocks.read.mockImplementation(async (type) =>
+      type === "Search"
+        ? {
+            secrets: Array.from({ length: 10 }, (_, i) => ({
+              id: `secret-${i}`,
+              name: `TOKEN_${i}`,
+            })),
+          }
+        : [],
+    );
+    renderApp(<OmniSearchSpotlight />);
+    act(() => spotlight.open());
+    fireEvent.change(await screen.findByPlaceholderText("search..."), {
+      target: { value: "token_" },
+    });
+    await screen.findByText("TOKEN_0");
+    expect(screen.getAllByText(/^TOKEN_\d$/)).toHaveLength(7);
+  });
+
+  it("lists the supporter page for admins, as the sidebar does", async () => {
+    mocks.read.mockResolvedValue([]);
+    renderApp(<OmniSearchSpotlight />);
+    act(() => spotlight.open());
+    fireEvent.change(await screen.findByPlaceholderText("search..."), {
+      target: { value: "supp" },
+    });
+    expect(await screen.findByText("Supporter")).toBeInTheDocument();
+  });
+
+  it("hints instead of searching a query without a 3 character term", async () => {
+    mocks.read.mockResolvedValue([]);
+    renderApp(<OmniSearchSpotlight />);
+    act(() => spotlight.open());
+    const input = await screen.findByPlaceholderText("search...");
+    for (const value of ["ab", "ab cd", " a b "]) {
+      fireEvent.change(input, { target: { value } });
+      expect(
+        await screen.findByText("Type at least 3 characters to search."),
+      ).toBeInTheDocument();
+      // Past the debounce: still nothing sent.
+      await act(() => new Promise((resolve) => setTimeout(resolve, 300)));
+      expect(mocks.read).not.toHaveBeenCalledWith("Search", expect.anything());
+    }
+    // A term of 3 characters searches, its shorter neighbours along.
+    fireEvent.change(input, { target: { value: "ab cde" } });
+    await waitFor(() =>
+      expect(mocks.read).toHaveBeenCalledWith("Search", { keyword: "ab cde" }),
+    );
+    expect(
+      screen.queryByText("Type at least 3 characters to search."),
+    ).not.toBeInTheDocument();
+  });
+
+  it("opens the one search", async () => {
+    mocks.read.mockResolvedValue([]);
+    renderApp(
+      <>
+        <OmniSearch />
+        <OmniSearch />
+        <OmniSearchSpotlight />
+      </>,
+    );
+    act(() => spotlight.open());
+    expect(await screen.findAllByPlaceholderText("search...")).toHaveLength(1);
+    expect(screen.getByText("Filesystems")).toBeInTheDocument();
+  });
+});

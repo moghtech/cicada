@@ -1,18 +1,70 @@
 import { Types } from "cicada_client";
 import {
-  ENDPOINT_REENTRY_ERROR,
-  endpointChanged,
   endpointReentry,
+  endpointUserinfoError,
   normalizeEndpoint,
   type EndpointReentry,
 } from "@/lib/endpoint-reentry";
+import { cicadaEndpointError } from "@/lib/cicada";
 import {
-  CREDENTIAL_ID_REENTRY_ERROR,
-  cicadaCredentialError,
-  cicadaEndpointError,
-  planCicadaAuth,
-} from "@/lib/cicada";
+  connectionError,
+  credentialMove,
+  planConnection,
+  reentryError,
+} from "@/lib/provider-save";
 import type { AuthMode } from "@/lib/kind-modules";
+
+/** The warning for an OvhKms / Barbican / Vault key provider over
+ * plain http (allowed, for in-cluster setups): what travels
+ * unencrypted, the KMS credential and the key material (a Barbican
+ * provider's Keystone auth endpoint: the credential). `null` when
+ * neither endpoint is http. The Cicada kind has its own, per auth
+ * mode ([httpEndpointWarning](./cicada.ts)). */
+export function kmsHttpWarning(
+  endpoint: string | null | undefined,
+  authEndpoint?: string | null,
+): string | null {
+  const http = (url: string | null | undefined) =>
+    !!url?.trim().toLowerCase().startsWith("http://");
+  if (http(endpoint)) {
+    return "Plain http: the KMS credential and the key material travel unencrypted, and responses can be forged. Use https.";
+  }
+  if (http(authEndpoint)) {
+    return "Plain http auth endpoint: the KMS credential travels unencrypted, and responses can be forged. Use https.";
+  }
+  return null;
+}
+
+/** Why moving an External key onto another key provider is
+ * disabled for anyone but a super admin (the server answers 403):
+ * every load of the key goes through its provider, which is handed
+ * the key's location on the KMS (or its wrapped material). */
+export const PROVIDER_MOVE_SUPER_ADMIN =
+  "Only a super admin can move a key to another provider: every load of the key goes through its provider, which is handed the key's location on the KMS (or its wrapped material).";
+
+/** Why the connection and credential inputs of a key provider
+ * encryption keys live on (archived ones included) are disabled
+ * for anyone but a super admin (the server answers 403): every load
+ * of those keys goes through its endpoint, which a plain admin could
+ * otherwise point at a server capturing them. Renaming the provider
+ * and moving its stored credential to another bootstrap key stay
+ * any admin's. */
+export const KEYS_LIVE_ON_SUPER_ADMIN =
+  "Only a super admin can change it: encryption keys live on this provider (archived ones included), and every load of them goes through its endpoint.";
+
+/** Whether encryption keys live on the provider, as the lists show
+ * them: an active key on it (`active`: the provider filtered
+ * listing), or an archived one (the archive listing). */
+export function keysLiveOn(
+  provider: Types.KeyProviderRecord,
+  active: Types.EncryptionKeyEntity[] | undefined,
+  archived: Types.EncryptionKeyEntity[] | undefined,
+): boolean {
+  return (
+    !!active?.some((key) => key.provider === provider.id) ||
+    !!archived?.some((key) => key.provider === provider.id)
+  );
+}
 
 /** The key provider page's config draft: the record plus the
  * write-only inline credential inputs. */
@@ -143,29 +195,16 @@ export function planKeyProviderSave(
     ...rest
   } = draft;
   const ovh = provider.kind === Types.KeyProviderKind.OvhKms;
-  const auth =
-    provider.kind === Types.KeyProviderKind.Cicada
-      ? planCicadaAuth(provider.credential_id, auth_mode, rest.credential_id)
-      : undefined;
-  if (auth) {
-    // Only Barbican takes an auth endpoint; the api key is the
-    // plan's (`""` switches to signing key auth).
-    delete rest.auth_endpoint;
-    delete rest.credential_id;
-    if (auth.credential_id !== undefined) {
-      rest.credential_id = auth.credential_id;
-    }
-  }
-  const credentialIdChanged = !!auth?.changed;
-  const changed =
-    endpointChanged(rest.endpoint, provider.endpoint) ||
-    (provider.kind === Types.KeyProviderKind.Barbican &&
-      endpointChanged(rest.auth_endpoint, provider.auth_endpoint));
   const holdsCredential = keyProviderHoldsCredential(provider);
-  // Only while the credential is needed again: the switch shows then.
-  const resend =
-    !!resend_credential_files &&
-    ((changed && holdsCredential) || credentialIdChanged);
+  const { auth, credentialIdChanged, changed, resend } = planConnection({
+    rest,
+    stored: provider,
+    cicada: provider.kind === Types.KeyProviderKind.Cicada,
+    authMode: auth_mode,
+    authEndpoint: provider.kind === Types.KeyProviderKind.Barbican,
+    holdsCredential,
+    resendFiles: resend_credential_files,
+  });
   const inline = !!(credential || certificate || certificate_key);
   // A blank input clears (`""`, as the server trims it), when
   // there is a stored path to clear.
@@ -215,13 +254,16 @@ export function planKeyProviderSave(
   if (inline && files) {
     return { error: KEY_PROVIDER_CREDENTIAL_CONFLICT, reentry };
   }
-  // The server refuses these too (400); caught here, the draft
-  // survives to be fixed. An empty endpoint is no change.
+  // An empty endpoint is no change.
   const endpoint = normalizeEndpoint(rest.endpoint);
-  const invalid =
-    (auth && endpoint !== undefined && cicadaEndpointError(endpoint)) ||
-    auth?.error ||
-    (auth && credential && cicadaCredentialError(credential, auth.mode));
+  const invalid = connectionError({
+    fieldError:
+      (auth && endpoint !== undefined && cicadaEndpointError(endpoint)) ||
+      endpointUserinfoError(endpoint) ||
+      endpointUserinfoError(rest.auth_endpoint),
+    auth,
+    credential,
+  });
   if (invalid) return { error: invalid, reentry };
   if (!reentry.satisfied) {
     return missing.length
@@ -230,22 +272,15 @@ export function planKeyProviderSave(
           reentry,
           missingPaths: missing,
         }
-      : {
-          error: reentry.credentialIdChanged
-            ? CREDENTIAL_ID_REENTRY_ERROR
-            : ENDPOINT_REENTRY_ERROR,
-          reentry,
-        };
+      : { error: reentryError(reentry), reentry };
   }
   const pathUpdate =
     !inline && Object.values(paths).some((value) => value !== undefined);
-  const moveKey =
-    !inline &&
-    !pathUpdate &&
-    provider.credential_set &&
-    encryption_key !== undefined
-      ? { id: provider.id, encryption_key }
-      : undefined;
+  const moveKey = credentialMove(
+    provider,
+    encryption_key,
+    inline || pathUpdate,
+  );
   // Re-entered for a new endpoint: exactly what was entered.
   const cleared = (value: string | undefined) =>
     value || (reentry.required && ovh ? "" : undefined);

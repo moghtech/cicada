@@ -1,5 +1,6 @@
+import { ENTITY_PATHS } from "@/lib/entity-paths";
 import { syncFailing } from "@/lib/filesystem";
-import { useRead } from "@/lib/hooks";
+import { useKeyInitialized, useRead } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
 import { Group } from "@mantine/core";
 import { Types } from "cicada_client";
@@ -68,30 +69,9 @@ const GET = {
 } as const;
 
 function link(type: ResourceType, id: string) {
-  switch (type) {
-    case "EncryptionKey":
-      return "/encryption-keys/" + id;
-    case "KeyProvider":
-      return "/key-providers/" + id;
-    case "Secret":
-      return "/secrets/" + id;
-    case "SecretProvider":
-      return "/secret-providers/" + id;
-    case "SecretMapping":
-      return "/secret-mappings/" + id;
-    case "FilesystemProvider":
-      return "/filesystem-providers/" + id;
-    case "Filesystem":
-      return "/filesystems/" + id;
-    case "User":
-      return "/users/" + id;
-    case "Device":
-      return "/devices/" + id;
-    case "OnboardingKey":
-      return "/onboarding-keys/" + id;
-    case "Policy":
-      return "/policies/" + id;
-  }
+  // Every resource type has a page (typed: no `undefined` path).
+  const path: string = ENTITY_PATHS[type];
+  return `${path}/${id}`;
 }
 
 /**
@@ -158,7 +138,11 @@ export default function ResourceLink({
   const fetched = useRead(GET[type], { id }, { enabled: !provided }).data;
   const resource = provided ?? (fetched as Resource | undefined);
   const text = label(resource);
-  const encryptionKeys = useRead("ListEncryptionKeys", { limit: 0 }).data;
+  const secretKey =
+    type === "Secret"
+      ? (resource as Types.SecretListItem | undefined)?.encryption_key
+      : undefined;
+  const secretKeyInitialized = useKeyInitialized(secretKey);
   const Icon = ICONS[type];
   const intention =
     type === "EncryptionKey"
@@ -166,10 +150,7 @@ export default function ResourceLink({
         ? "Good"
         : "Critical"
       : type === "Secret"
-        ? (resource as Types.SecretListItem)?.encryption_key &&
-          !encryptionKeys?.find(
-            (e) => e.id === (resource as Types.SecretListItem)?.encryption_key,
-          )?.initialized
+        ? secretKey && !secretKeyInitialized
           ? "Critical"
           : "Good"
         : ["User", "Device", "OnboardingKey", "Policy"].includes(type)

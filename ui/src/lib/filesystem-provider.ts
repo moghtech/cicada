@@ -1,16 +1,15 @@
 import { Types } from "cicada_client";
 import {
-  ENDPOINT_REENTRY_ERROR,
-  endpointChanged,
   endpointReentry,
   normalizeEndpoint,
   type EndpointReentry,
 } from "@/lib/endpoint-reentry";
 import {
-  CREDENTIAL_ID_REENTRY_ERROR,
-  cicadaCredentialError,
-  planCicadaAuth,
-} from "@/lib/cicada";
+  connectionError,
+  credentialMove,
+  planConnection,
+  reentryError,
+} from "@/lib/provider-save";
 import type { AuthMode } from "@/lib/kind-modules";
 import { kindModule } from "@/kinds/filesystem-provider";
 
@@ -108,23 +107,16 @@ export function planFilesystemProviderSave(
     ...rest
   } = draft;
   const module = kindModule(provider.kind);
-  const auth = module.auth
-    ? planCicadaAuth(provider.credential_id, auth_mode, rest.credential_id)
-    : undefined;
-  if (auth) {
-    // The api key is the plan's (`""` switches to signing key auth).
-    delete rest.credential_id;
-    if (auth.credential_id !== undefined) {
-      rest.credential_id = auth.credential_id;
-    }
-  }
-  const credentialIdChanged = !!auth?.changed;
-  const changed = endpointChanged(rest.endpoint, provider.endpoint, true);
   const holdsCredential = filesystemProviderHoldsCredential(provider);
-  // Only while the credential is needed again: the switch shows then.
-  const resend =
-    !!resend_credential_files &&
-    ((changed && holdsCredential) || credentialIdChanged);
+  const { auth, credentialIdChanged, changed, resend } = planConnection({
+    rest,
+    stored: provider,
+    cicada: !!module.auth,
+    authMode: auth_mode,
+    trailingSlash: true,
+    holdsCredential,
+    resendFiles: resend_credential_files,
+  });
   const token_path =
     draftTokenPath || (resend ? provider.token_path : undefined) || undefined;
   const reentry = endpointReentry({
@@ -147,32 +139,25 @@ export function planFilesystemProviderSave(
       reentry,
     };
   }
-  // The server refuses these too (400 / 403); caught here, the
-  // draft survives to be fixed. An empty endpoint is no change.
+  // The server refuses a local endpoint from anyone but a super
+  // admin with a 403. An empty endpoint is no change.
   const endpoint = normalizeEndpoint(rest.endpoint, true);
-  const invalid =
-    (endpoint !== undefined && module.endpointError(endpoint, superAdmin)) ||
-    (rest.poll_interval_secs !== undefined &&
-      pollIntervalError(rest.poll_interval_secs)) ||
-    auth?.error ||
-    (auth && credential && cicadaCredentialError(credential, auth.mode));
-  if (invalid) return { error: invalid, reentry };
-  if (!reentry.satisfied) {
-    return {
-      error: reentry.credentialIdChanged
-        ? CREDENTIAL_ID_REENTRY_ERROR
-        : ENDPOINT_REENTRY_ERROR,
-      reentry,
-    };
-  }
-  const moveKey =
-    !credential &&
-    !token_path &&
-    !clear_credential &&
-    provider.credential_set &&
-    encryption_key !== undefined
-      ? { id: provider.id, encryption_key }
-      : undefined;
+  const error =
+    connectionError({
+      fieldError:
+        (endpoint !== undefined &&
+          module.endpointError(endpoint, superAdmin)) ||
+        (rest.poll_interval_secs !== undefined &&
+          pollIntervalError(rest.poll_interval_secs)),
+      auth,
+      credential,
+    }) || reentryError(reentry);
+  if (error) return { error, reentry };
+  const moveKey = credentialMove(
+    provider,
+    encryption_key,
+    !!credential || !!token_path || !!clear_credential,
+  );
   const update =
     Object.keys(rest).length || credential || token_path || clear_credential
       ? ({

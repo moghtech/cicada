@@ -20,10 +20,11 @@ import {
 } from "mogh_ui";
 import UserDropdown from "./user-dropdown";
 import TopbarNotifications from "./notifications";
+import { CICADA_BASE_URL } from "@/lib/base-url";
 import { useRead } from "@/lib/hooks";
 import { SUPPORTER_APP, SUPPORTER_ROOT_KEYS } from "@/lib/supporter";
 import TopbarLink from "./link";
-import OmniSearch from "./omni-search";
+import OmniSearch, { OmniSearchSpotlight } from "./omni-search";
 
 /** The size of the logo on the home button, in pixels. */
 const LOGO_SIZE = 32;
@@ -173,10 +174,11 @@ export default function Topbar({
         />
       </Group>
 
-      {/** OMNI SEARCH */}
+      {/** OMNI SEARCH: a button per breakpoint, one search. */}
       <Center visibleFrom="lg">
         <OmniSearch />
       </Center>
+      <OmniSearchSpotlight />
 
       {/** RIGHT AREA */}
       <Group
@@ -189,7 +191,8 @@ export default function Topbar({
         <Box hiddenFrom="lg">
           <OmniSearch />
         </Box>
-        <TopbarLink to="/docs">API</TopbarLink>
+        {/* Core's api docs: on Core, which in dev isn't this origin. */}
+        <TopbarLink to={`${CICADA_BASE_URL}/docs`}>API</TopbarLink>
         <TopbarLink to="https://mogh.tech/cicada/docs/intro">Docs</TopbarLink>
         {version && (
           <TopbarLink to="https://github.com/moghtech/cicada/releases">

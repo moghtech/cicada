@@ -9,6 +9,8 @@ export interface BatchDeleteProps<T extends { id: string }> {
   plural?: string;
   /** The listed rows, which name the selected ids. */
   items: T[] | undefined;
+  /** The selected row ids: only the ones `items` holds are named
+   * and deleted. */
   selectedIds: string[];
   /** The list line of a selected item. Defaults to its name. */
   label?: (item: T) => ReactNode;
@@ -43,29 +45,35 @@ export default function BatchDelete<T extends { id: string }>({
     () => new Map(items?.map((item) => [item.id, item])),
     [items],
   );
+  // Only what the confirm can name: a selected id the listing does
+  // not hold (eg. one left over from another entity's rows) is
+  // never sent.
+  const listed = useMemo(
+    () => selectedIds.filter((id) => byId.has(id)),
+    [selectedIds, byId],
+  );
   return (
     <ConfirmDelete
       name=""
       action={action}
-      entityType={selectedIds.length === 1 ? entity : plural}
+      entityType={listed.length === 1 ? entity : plural}
       note={note}
       onConfirm={async () => {
-        if (selectedIds.length) {
-          await onDelete(selectedIds);
+        if (listed.length) {
+          await onDelete(listed);
         }
       }}
       loading={loading}
-      disabled={disabled || !selectedIds.length}
+      disabled={disabled || !listed.length}
       info={
         <>
           <Text fw="bold" fz="lg">
             To Delete:
           </Text>
           <List>
-            {selectedIds.map((id) => {
-              const item = byId.get(id);
-              return <List.Item key={id}>{item && label(item)}</List.Item>;
-            })}
+            {listed.map((id) => (
+              <List.Item key={id}>{label(byId.get(id)!)}</List.Item>
+            ))}
           </List>
         </>
       }

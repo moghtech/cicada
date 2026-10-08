@@ -1,4 +1,4 @@
-import InfoRow from "@/components/info-row";
+import { InfoRow } from "mogh_ui";
 import { ICONS } from "@/lib/icons";
 import { Badge, Button, Text } from "@mantine/core";
 import { ReactNode } from "react";

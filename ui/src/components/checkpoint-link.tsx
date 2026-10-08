@@ -1,4 +1,4 @@
-import { useRead } from "@/lib/hooks";
+import { useKeyInitialized, useRead } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
 import { Group } from "@mantine/core";
 import { Types } from "cicada_client";
@@ -24,14 +24,10 @@ export default function CheckpointLink({
     { enabled: !provided },
   ).data;
   const checkpoint = provided ?? fetched;
-  const encryptionKeys = useRead("ListEncryptionKeys", { limit: 0 }).data;
+  const keyInitialized = useKeyInitialized(checkpoint?.encryption_key);
   const Icon = ICONS.Checkpoint;
   const intention =
-    checkpoint?.encryption_key &&
-    !encryptionKeys?.find((e) => e.id === checkpoint?.encryption_key)
-      ?.initialized
-      ? "Critical"
-      : "Good";
+    checkpoint?.encryption_key && !keyInitialized ? "Critical" : "Good";
   return (
     <Group
       renderRoot={(props) => <Link to={"/checkpoints/" + id} {...props} />}

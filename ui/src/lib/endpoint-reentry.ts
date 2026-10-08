@@ -35,6 +35,55 @@ export function normalizeEndpoint(
   return trailingSlash ? trimmed.replace(/\/+$/, "") : trimmed;
 }
 
+/** Whether an endpoint carries url userinfo
+ * (`scheme://user:password@host`), which Core refuses on every
+ * provider: the credential has its own field. As Core checks it: an
+ * `@` in the authority, or a user / password the url parses with. */
+export function endpointHasUserinfo(
+  endpoint: string | null | undefined,
+): boolean {
+  const value = endpoint?.trim() ?? "";
+  const scheme = value.indexOf("://");
+  if (scheme >= 0 && authority(value.slice(scheme + 3)).includes("@")) {
+    return true;
+  }
+  try {
+    const url = new URL(value);
+    return !!url.username || !!url.password;
+  } catch {
+    return false;
+  }
+}
+
+/** The validation error of an endpoint carrying url userinfo. */
+export function endpointUserinfoError(
+  endpoint: string | null | undefined,
+): string | null {
+  return endpointHasUserinfo(endpoint)
+    ? "The address must not carry a user or password: the credential goes in its own field"
+    : null;
+}
+
+/** An endpoint as a form persists its draft: without the userinfo,
+ * so a credential pasted into the url (`https://user:token@host`)
+ * never reaches localStorage. `""` when it can't be cut out. */
+export function endpointWithoutUserinfo(endpoint: string): string {
+  if (!endpointHasUserinfo(endpoint)) return endpoint;
+  const scheme = endpoint.indexOf("://");
+  if (scheme >= 0) {
+    const rest = endpoint.slice(scheme + 3);
+    const at = authority(rest).lastIndexOf("@");
+    const cut = endpoint.slice(0, scheme + 3) + rest.slice(at + 1);
+    if (!endpointHasUserinfo(cut)) return cut;
+  }
+  return "";
+}
+
+/** The authority of a url past its `scheme://`. */
+function authority(rest: string): string {
+  return rest.split(/[/?#]/, 1)[0];
+}
+
 /** Whether a draft endpoint changes the stored one, compared as the
  * server does (both normalized). An untouched or empty draft
  * changes nothing. */

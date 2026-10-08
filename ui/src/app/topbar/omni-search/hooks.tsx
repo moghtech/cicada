@@ -13,10 +13,26 @@ import { useNavigate } from "react-router-dom";
 
 const ITEM_LIMIT = 7;
 
+/** The fewest characters a search term needs: the server ignores
+ * shorter terms (no name index serves them), so a query without a
+ * longer one finds nothing. */
+export const MIN_SEARCH_TERM_LENGTH = 3;
+
+/** Whether the server searches the query: it holds a whitespace
+ * separated term of at least {@link MIN_SEARCH_TERM_LENGTH}
+ * characters. */
+export function searchable(query: string) {
+  return query
+    .split(/\s+/)
+    .some((term) => [...term].length >= MIN_SEARCH_TERM_LENGTH);
+}
+
 export function useOmniSearch(): {
   search: string;
   setSearch: (value: string) => void;
   actions: SpotlightActionGroupData[];
+  /** A query too short to search: the list hints at the minimum. */
+  tooShort: boolean;
 } {
   const navigate = useNavigate();
   const nav = useCallback(
@@ -38,17 +54,27 @@ export function useOmniSearch(): {
   );
 
   // Debounced like useListPage / useSelectorSearch, so a request
-  // fires per pause rather than per keystroke.
+  // fires per pause rather than per keystroke, and never for a
+  // query the server would not search.
   const [debounced] = useDebouncedValue(search, 200);
-  const { data } = useRead(
+  const tooShort = !!search.trim() && !searchable(search);
+  const { data: found } = useRead(
     "Search",
     {
       keyword: debounced,
     },
-    { enabled: !!debounced },
+    { enabled: searchable(debounced) },
   );
+  // Not the results of a longer query the debounce still holds.
+  const data = tooShort ? undefined : found;
 
-  const filesystems = useRead("ListFilesystems", { limit: 0 }).data;
+  // Names the found files' filesystems: read only while files were
+  // found, not on every page the topbar is on.
+  const filesystems = useRead(
+    "ListFilesystems",
+    { limit: 0 },
+    { enabled: !!data?.nodes?.length },
+  ).data;
   // The access pages (and their search categories) are admin only,
   // like the sidebar links.
   const isAdmin = useUser().data?.admin ?? false;
@@ -141,6 +167,12 @@ export function useOmniSearch(): {
             label: "Archive",
             leftSection: <ICONS.Archive size="1.3rem" />,
             onClick: () => nav("/archive"),
+          },
+          isAdmin && {
+            id: "Supporter",
+            label: "Supporter",
+            leftSection: <ICONS.Supporter size="1.3rem" />,
+            onClick: () => nav("/supporter"),
           },
           {
             id: "Profile",
@@ -327,14 +359,14 @@ export function useOmniSearch(): {
     for (const action of group.actions) {
       groupActions.push(action);
       count += 1;
-      if (count > ITEM_LIMIT) {
+      if (count >= ITEM_LIMIT) {
         break;
       }
     }
     if (groupActions.length) {
       actions.push({ group: group.group, actions: groupActions });
     }
-    if (count > ITEM_LIMIT) {
+    if (count >= ITEM_LIMIT) {
       break;
     }
   }
@@ -343,5 +375,6 @@ export function useOmniSearch(): {
     search,
     setSearch,
     actions,
+    tooShort,
   };
 }

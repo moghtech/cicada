@@ -8,8 +8,6 @@ const mocks = vi.hoisted(() => ({
   read: vi.fn<(type: string, params: unknown) => Promise<unknown>>(),
 }));
 
-// The app entry (mounts the app and imports its styles).
-vi.mock("@/main", () => ({ CICADA_BASE_URL: "http://cicada.test" }));
 vi.mock("mogh_auth_client", async () => ({
   LOGIN_TOKENS: (await import("@/test/login-tokens")).fakeLoginTokens(),
 }));
@@ -93,6 +91,19 @@ describe("NodeLink", () => {
     );
     // No intention: the icon keeps the text colour.
     expect(folder()).toBe("currentColor");
+  });
+
+  it("reads the encryption keys for files only", async () => {
+    serve();
+    renderApp(<NodeLink node={node(Types.NodeKind.Folder)} />);
+    await screen.findByRole("link", { name: "apps" });
+    await waitFor(() =>
+      expect(mocks.read).toHaveBeenCalledWith("GetFilesystem", { id: "fs-id" }),
+    );
+    expect(mocks.read).not.toHaveBeenCalledWith(
+      "ListEncryptionKeys",
+      expect.anything(),
+    );
   });
 
   it("keeps a file whose key is not loaded critical", async () => {

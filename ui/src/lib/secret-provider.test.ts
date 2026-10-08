@@ -20,6 +20,21 @@ const provider = (
   }) as unknown as Types.SecretProviderRecord;
 
 describe("planSecretProviderSave", () => {
+  it("refuses a credential in an endpoint url, before the re-entry rule", () => {
+    const userinfo = "https://user:secret@vault.other";
+    for (const draft of [
+      { endpoint: userinfo, credential: "token" },
+      { auth_endpoint: userinfo },
+    ]) {
+      const plan = planSecretProviderSave(
+        provider({ kind: Types.SecretProviderKind.Barbican }),
+        draft,
+      );
+      expect(plan.error).toMatch(/user or password/);
+      expect(plan.update).toBeUndefined();
+    }
+  });
+
   it("sends plain field changes on their own", () => {
     expect(planSecretProviderSave(provider(), { cache_ttl_secs: 30 })).toEqual({
       reentry: { required: false, satisfied: true },

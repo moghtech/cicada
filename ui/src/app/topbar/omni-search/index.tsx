@@ -1,13 +1,14 @@
-import { ActionIcon, Badge, Button, Group } from "@mantine/core";
+import { ActionIcon, Badge, Button, Group, Text } from "@mantine/core";
 import { Spotlight, spotlight } from "@mantine/spotlight";
-import { useOmniSearch } from "./hooks";
+import { MIN_SEARCH_TERM_LENGTH, useOmniSearch } from "./hooks";
 import { ICONS } from "@/lib/icons";
 import { useShiftKeyListener } from "mogh_ui";
 import classes from "./index.module.scss";
 
-export default function OmniSearch({}: {}) {
-  const { search, setSearch, actions } = useOmniSearch();
-  useShiftKeyListener("S", () => spotlight.open());
+/** The buttons opening the search: an icon below the lg breakpoint,
+ * the labelled button above. The search itself is
+ * [OmniSearchSpotlight], mounted once. */
+export default function OmniSearch() {
   return (
     <>
       <ActionIcon
@@ -35,34 +36,48 @@ export default function OmniSearch({}: {}) {
           Search
         </Group>
       </Button>
-
-      <Spotlight.Root
-        query={search}
-        onQueryChange={setSearch}
-        clearQueryOnClose={false}
-        radius="sm"
-      >
-        <Spotlight.Search
-          leftSection={<ICONS.Search size="1.3rem" />}
-          placeholder="search..."
-        />
-        <Spotlight.ActionsList>
-          {actions.map((group) => (
-            <Spotlight.ActionsGroup key={group.group} label={group.group}>
-              {group.actions.map((action) => (
-                <Spotlight.Action
-                  key={action.id}
-                  className={classes["spotlight-action"]}
-                  {...action}
-                />
-              ))}
-            </Spotlight.ActionsGroup>
-          ))}
-          {actions.length === 0 && (
-            <Spotlight.Empty>Nothing found...</Spotlight.Empty>
-          )}
-        </Spotlight.ActionsList>
-      </Spotlight.Root>
     </>
+  );
+}
+
+/** The search (and its shift + S shortcut). Mount it once: every
+ * Spotlight follows Mantine's one default store, so a second would
+ * open with the first, stacked under it. */
+export function OmniSearchSpotlight() {
+  const { search, setSearch, actions, tooShort } = useOmniSearch();
+  useShiftKeyListener("S", () => spotlight.open());
+  return (
+    <Spotlight.Root
+      query={search}
+      onQueryChange={setSearch}
+      clearQueryOnClose={false}
+      radius="sm"
+    >
+      <Spotlight.Search
+        leftSection={<ICONS.Search size="1.3rem" />}
+        placeholder="search..."
+      />
+      <Spotlight.ActionsList>
+        {tooShort && (
+          <Text c="dimmed" size="sm" px="md" py="xs">
+            Type at least {MIN_SEARCH_TERM_LENGTH} characters to search.
+          </Text>
+        )}
+        {actions.map((group) => (
+          <Spotlight.ActionsGroup key={group.group} label={group.group}>
+            {group.actions.map((action) => (
+              <Spotlight.Action
+                key={action.id}
+                className={classes["spotlight-action"]}
+                {...action}
+              />
+            ))}
+          </Spotlight.ActionsGroup>
+        ))}
+        {actions.length === 0 && !tooShort && (
+          <Spotlight.Empty>Nothing found...</Spotlight.Empty>
+        )}
+      </Spotlight.ActionsList>
+    </Spotlight.Root>
   );
 }

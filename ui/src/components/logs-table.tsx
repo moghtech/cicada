@@ -585,6 +585,7 @@ export function LogsTable({
       mah,
       lockedActor,
       lockedOperation,
+      lockedTarget,
       targetLocked,
     ],
   );

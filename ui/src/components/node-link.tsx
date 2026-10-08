@@ -1,5 +1,5 @@
 import { syncFailing } from "@/lib/filesystem";
-import { useRead } from "@/lib/hooks";
+import { useKeyInitialized, useRead } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
 import { nodeDragSourceProps } from "@/lib/node-drag";
 import { Center, Group, Loader } from "@mantine/core";
@@ -12,7 +12,9 @@ export interface NodeLinkProps {
 }
 
 export default function NodeLink({ node }: NodeLinkProps) {
-  const encryptionKeys = useRead("ListEncryptionKeys", { limit: 0 }).data;
+  const keyInitialized = useKeyInitialized(
+    node?.kind === Types.NodeKind.File ? node.encryption_key : undefined,
+  );
   // The node pages read the same filesystem, so a folder's links
   // share that one cached read.
   const filesystem = useRead(
@@ -36,7 +38,7 @@ export default function NodeLink({ node }: NodeLinkProps) {
   const failing = syncFailing(filesystem);
   const intention =
     node.kind === Types.NodeKind.File
-      ? !encryptionKeys?.find((e) => e.id === node?.encryption_key)?.initialized
+      ? !keyInitialized
         ? "Critical"
         : failing
           ? "Warning"
@@ -45,12 +47,16 @@ export default function NodeLink({ node }: NodeLinkProps) {
         ? "Warning"
         : "None";
 
+  // A move by drag and drop is a node tree write: it takes write
+  // access to the filesystem, which a sourced one refuses.
+  const draggable = !!filesystem?.write && !filesystem.provider;
+
   return (
     <Group
       // Drag source only: dropping onto folders is handled at the row
       // level (folder table rows), so a drop on the link doesn't fire
       // MoveNode twice.
-      {...nodeDragSourceProps(node.id)}
+      {...(draggable ? nodeDragSourceProps(node.id) : {})}
       renderRoot={(props) => (
         <Link to={`/filesystems/${node.filesystem}/${node.inode}`} {...props} />
       )}

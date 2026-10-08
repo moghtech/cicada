@@ -3,6 +3,7 @@ import {
   type AuthMode,
   type KindAuthModes,
 } from "@/lib/kind-modules";
+import { endpointUserinfoError } from "@/lib/endpoint-reentry";
 import { ED25519_SPKI_PREFIX, X25519_SPKI_PREFIX } from "@/lib/signing-key";
 
 /** Cicada providers (another Cicada Core as a secret provider or a
@@ -100,6 +101,32 @@ function isPkcs8(base64: string, header: number[]): boolean {
   );
 }
 
+/** The base64 DER of a pasted private key as Core reads it: the
+ * value, or a PEM's body (also one whose line breaks were lost on
+ * paste), without ASCII whitespace. A PEM holding no private key is
+ * `public` (a PUBLIC KEY), `label` (any other) or `format` (no
+ * closing dashes). */
+function privateKeyBody(
+  trimmed: string,
+): { body: string } | { error: "public" | "label" | "format" } {
+  let body = trimmed;
+  if (trimmed.startsWith("-----BEGIN ")) {
+    const rest = trimmed.slice("-----BEGIN ".length);
+    const end = rest.indexOf("-----");
+    if (end < 0) return { error: "format" };
+    const label = rest.slice(0, end).trim();
+    if (label === "PUBLIC KEY") return { error: "public" };
+    if (label !== "PRIVATE KEY") return { error: "label" };
+    body = rest.slice(end + "-----".length).split("-----END")[0];
+  }
+  // As Core reads it: without ASCII whitespace. Any other space (a
+  // no-break space pasted along) is part of what Core refuses.
+  return { body: body.replace(/[ \t\n\f\r]+/g, "") };
+}
+
+const PKCS8_LABEL =
+  "Not a PKCS#8 Ed25519 private key: expected -----BEGIN PRIVATE KEY-----";
+
 /** The validation error of a signing key's private key: base64
  * PKCS#8 der, PEM, or PEM whose line breaks were lost on paste. A
  * raw key (32 characters or fewer) is refused, and so is a public
@@ -114,21 +141,15 @@ export function signingKeyError(value: string): string | null {
   ) {
     return "This looks like an API key: choose API Key auth, with the key (K_…_K) and its secret (S_…_S)";
   }
-  let body = trimmed;
-  if (trimmed.startsWith("-----BEGIN ")) {
-    const rest = trimmed.slice("-----BEGIN ".length);
-    const end = rest.indexOf("-----");
-    if (end < 0) return SIGNING_KEY_FORMAT;
-    const label = rest.slice(0, end).trim();
-    if (label === "PUBLIC KEY") return PUBLIC_KEY;
-    if (label !== "PRIVATE KEY") {
-      return "Not a PKCS#8 Ed25519 private key: expected -----BEGIN PRIVATE KEY-----";
-    }
-    body = rest.slice(end + "-----".length).split("-----END")[0];
+  const parsed = privateKeyBody(trimmed);
+  if ("error" in parsed) {
+    return parsed.error === "public"
+      ? PUBLIC_KEY
+      : parsed.error === "label"
+        ? PKCS8_LABEL
+        : SIGNING_KEY_FORMAT;
   }
-  // As Core reads it: without ASCII whitespace. Any other space (a
-  // no-break space pasted along) is part of what Core refuses.
-  body = body.replace(/[ \t\n\f\r]+/g, "");
+  const { body } = parsed;
   if (body.length <= 32) {
     return "A raw key is not accepted: paste the signing key's private key (base64 PKCS#8, or PEM)";
   }
@@ -140,6 +161,58 @@ export function signingKeyError(value: string): string | null {
   }
   if (isPkcs8(body, X25519_PKCS8_KEY_HEADER)) return X25519_KEY;
   return isPkcs8(body, ED25519_PKCS8_KEY_HEADER) ? null : SIGNING_KEY_FORMAT;
+}
+
+const ONBOARDING_KEY_FORMAT =
+  "Not an Ed25519 private key: paste a base64 PKCS#8 or PEM private key (openssl genpkey -algorithm ed25519), or a raw key of 32 characters or fewer";
+
+const ONBOARDING_PUBLIC_KEY =
+  "This is a public key: paste the private key devices onboard with";
+
+/** The validation error of a pre-existing onboarding private key,
+ * in the forms Core takes: a raw key of 32 characters or fewer
+ * (bytes, as typed), used as the key itself like the `O_…_O` keys
+ * Core generates, or an Ed25519 private key (base64 PKCS#8 der, or
+ * PEM). Empty is fine: Core generates the key. */
+export function onboardingPrivateKeyError(value: string): string | null {
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  if (
+    !trimmed.startsWith("-----BEGIN") &&
+    new TextEncoder().encode(value).length <= 32
+  ) {
+    return null;
+  }
+  const parsed = privateKeyBody(trimmed);
+  if ("error" in parsed) {
+    return parsed.error === "public"
+      ? ONBOARDING_PUBLIC_KEY
+      : parsed.error === "label"
+        ? PKCS8_LABEL
+        : ONBOARDING_KEY_FORMAT;
+  }
+  const { body } = parsed;
+  if (
+    body.startsWith(ED25519_SPKI_PREFIX) ||
+    body.startsWith(X25519_SPKI_PREFIX)
+  ) {
+    return ONBOARDING_PUBLIC_KEY;
+  }
+  if (isPkcs8(body, X25519_PKCS8_KEY_HEADER)) {
+    return "This is an X25519 key: onboarding keys are Ed25519 keys (openssl genpkey -algorithm ed25519)";
+  }
+  return isPkcs8(body, ED25519_PKCS8_KEY_HEADER) ? null : ONBOARDING_KEY_FORMAT;
+}
+
+/** A pre-existing onboarding private key as it is sent: a PEM as its
+ * base64 body (a single line field drops its line breaks, which
+ * Core's PEM reader needs), anything else as typed (a raw key is
+ * the key itself, byte for byte). */
+export function onboardingPrivateKeyValue(value: string): string {
+  const trimmed = value.trim();
+  if (!trimmed.startsWith("-----BEGIN ")) return value;
+  const parsed = privateKeyBody(trimmed);
+  return "body" in parsed ? parsed.body : value;
 }
 
 /** Whether a `credential_id` input holds what looks like a secret:
@@ -184,9 +257,8 @@ export function cicadaEndpointError(
     return "The remote Core's address is an https:// (or http://) url, never a local path";
   }
   if (!url.hostname) return "The remote Core's address must name a host";
-  if (url.username || url.password) {
-    return "The address must not carry a user or password: the credential goes in its own field";
-  }
+  const userinfo = endpointUserinfoError(endpoint);
+  if (userinfo) return userinfo;
   if (endpoint.includes("?") || endpoint.includes("#")) {
     return "The address must not carry a query or a fragment";
   }

@@ -43,6 +43,16 @@ describe("planFilesystemProviderSave", () => {
       ...over,
     }) as unknown as Types.FilesystemProviderRecord;
 
+  it("refuses a credential in a git endpoint url", () => {
+    const plan = planFilesystemProviderSave(
+      provider(),
+      { endpoint: "https://oauth2:glpat-x@git.other", credential: "glpat-x" },
+      true,
+    );
+    expect(plan.error).toMatch(/user or password/);
+    expect(plan.update).toBeUndefined();
+  });
+
   it("refuses a new endpoint without the token", () => {
     const plan = planFilesystemProviderSave(
       provider(),

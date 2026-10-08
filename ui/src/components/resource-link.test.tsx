@@ -8,8 +8,6 @@ const mocks = vi.hoisted(() => ({
   read: vi.fn<(type: string, params: unknown) => Promise<unknown>>(),
 }));
 
-// The app entry (mounts the app and imports its styles).
-vi.mock("@/main", () => ({ CICADA_BASE_URL: "http://cicada.test" }));
 vi.mock("mogh_auth_client", async () => ({
   LOGIN_TOKENS: (await import("@/test/login-tokens")).fakeLoginTokens(),
 }));
@@ -83,6 +81,36 @@ describe("ResourceLink", () => {
       />,
     );
     expect(iconColor("configs")).toBe(WARNING);
+  });
+
+  it("reads the encryption keys only for a secret's key", async () => {
+    mocks.read.mockResolvedValue([
+      { id: "k1", name: "key", initialized: false },
+    ]);
+    renderApp(
+      <>
+        <ResourceLink type="Filesystem" id="fs-id" resource={filesystem()} />
+        <ResourceLink
+          type="User"
+          id="user-id"
+          resource={{ id: "user-id", username: "max", enabled: true } as never}
+        />
+      </>,
+    );
+    expect(iconColor("configs")).toBe(GOOD);
+    expect(mocks.read).not.toHaveBeenCalled();
+
+    renderApp(
+      <ResourceLink
+        type="Secret"
+        id="secret-id"
+        resource={
+          { id: "secret-id", name: "TOKEN", encryption_key: "k1" } as never
+        }
+      />,
+    );
+    await waitFor(() => expect(iconColor("TOKEN")).toBe("#EF0044"));
+    expect(mocks.read).toHaveBeenCalledWith("ListEncryptionKeys", { limit: 0 });
   });
 
   it("shows a synced filesystem as good", () => {

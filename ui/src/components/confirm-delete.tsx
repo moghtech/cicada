@@ -1,7 +1,7 @@
 import { ActionIcon, Button, Flex, Modal, Text } from "@mantine/core";
 import { useDisclosure } from "@mantine/hooks";
 import { Trash2 } from "lucide-react";
-import { ReactNode } from "react";
+import { ReactNode, useRef } from "react";
 
 /** Control the modal externally (eg. from a context menu): no trigger
  * button renders, and the types require `onClose` alongside `opened`;
@@ -40,6 +40,20 @@ const ConfirmDelete = ({
   const opened = controlled ? controlledOpened : internalOpened;
   const close = controlled ? (onClose ?? (() => {})) : internalClose;
   const formatted_et = entityType ? ` ${entityType}` : "";
+  // One delete at a time: a second press before `loading` shows
+  // would send it twice, and a second delete purges an archived row
+  // (as ConfirmSave guards its save).
+  const inFlight = useRef(false);
+  const confirm = () => {
+    if (inFlight.current) return;
+    inFlight.current = true;
+    onConfirm()
+      .then(close)
+      .catch((err) => console.error(err))
+      .finally(() => {
+        inFlight.current = false;
+      });
+  };
   return (
     <>
       <Modal
@@ -56,11 +70,7 @@ const ConfirmDelete = ({
           {info}
           <span>{note}</span>
           <Button
-            onClick={() =>
-              onConfirm()
-                .then(close)
-                .catch((err) => console.error(err))
-            }
+            onClick={confirm}
             variant="filled"
             color="red"
             loading={loading}

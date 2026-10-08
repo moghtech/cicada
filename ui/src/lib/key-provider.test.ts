@@ -5,6 +5,7 @@ import { ENDPOINT_REENTRY_ERROR } from "./endpoint-reentry";
 import {
   appKeyLoadChain,
   KEY_PROVIDER_CREDENTIAL_CONFLICT,
+  kmsHttpWarning,
   missingPathsMessage,
   planKeyProviderSave,
 } from "./key-provider";
@@ -26,6 +27,15 @@ const provider = (
 const NO_REENTRY = { required: false, satisfied: true };
 
 describe("planKeyProviderSave", () => {
+  it("refuses a credential in the endpoint url", () => {
+    const plan = planKeyProviderSave(provider(), {
+      endpoint: "https://user:secret@kms.other",
+      credential: "token",
+    });
+    expect(plan.error).toMatch(/user or password/);
+    expect(plan.update).toBeUndefined();
+  });
+
   it("sends an emptied stored path as the api's clear", () => {
     const plan = planKeyProviderSave(provider(), {
       token_path: "",
@@ -542,5 +552,20 @@ describe("appKeyLoadChain", () => {
       [keyProvider("p1", "b"), keyProvider("p2", "app")],
     );
     expect([...looped.providers]).toEqual(["p1", "p2"]);
+  });
+});
+
+describe("kmsHttpWarning", () => {
+  it("warns of a KMS reached over plain http", () => {
+    expect(kmsHttpWarning(" HTTP://bao.internal:8200")).toMatch(
+      /the KMS credential and the key material travel unencrypted/,
+    );
+    expect(
+      kmsHttpWarning("https://barbican.test", "http://keystone.test"),
+    ).toMatch(/auth endpoint: the KMS credential travels unencrypted/);
+    expect(
+      kmsHttpWarning("https://barbican.test", "https://keystone.test"),
+    ).toBeNull();
+    expect(kmsHttpWarning(undefined)).toBeNull();
   });
 });

@@ -1,5 +1,6 @@
 import { Types } from "cicada_client";
 import type { ColorIntention } from "mogh_ui";
+import { entityPath } from "@/lib/entity-paths";
 import { ICONS } from "@/lib/icons";
 
 export const OPERATION_COLORS: Record<Types.LogOperation, ColorIntention> = {
@@ -70,85 +71,47 @@ export function actorLabel(actor: Types.LogActor): string {
     : `${ACTOR_LABELS[actor.kind]} (${actor.id})`;
 }
 
-/** Where a target links: the resource's own page. Targets without
- * an id (creates recorded by name, failed finds) can't be routed —
- * node targets fall back to their owning filesystem, the rest
- * don't link. The resource may be deleted since; its page then
- * 404s. */
+/** Where a target links: the resource's own page ([ENTITY_PATHS]).
+ * Targets without an id (creates recorded by name, failed finds)
+ * can't be routed, but for these fallbacks. The resource may be
+ * deleted since; its page then 404s. */
 export function targetLink(target: Types.LogTarget): string | undefined {
-  const { id, name, filesystem } = target;
-  switch (target.kind) {
-    case Types.LogTargetKind.Filesystem:
-      return id ? `/filesystems/${id}` : undefined;
+  const { kind, id, name, filesystem } = target;
+  if (id) return entityPath(kind, id);
+  switch (kind) {
+    // A node falls back to its owning filesystem.
     case Types.LogTargetKind.Node:
-      return id
-        ? `/nodes/${id}`
-        : filesystem
-          ? `/filesystems/${filesystem}`
-          : undefined;
-    case Types.LogTargetKind.Secret:
-      return id ? `/secrets/${id}` : undefined;
+      return filesystem
+        ? entityPath(Types.LogTargetKind.Filesystem, filesystem)
+        : undefined;
+    // GetEnvironment resolves by id or name, so either routes.
     case Types.LogTargetKind.Environment:
-      // GetEnvironment resolves by id or name, so either routes.
-      return id
-        ? `/environments/${id}`
-        : name
-          ? `/environments/${encodeURIComponent(name)}`
-          : undefined;
-    case Types.LogTargetKind.SecretProvider:
-      return id ? `/secret-providers/${id}` : undefined;
-    case Types.LogTargetKind.SecretMapping:
-      return id ? `/secret-mappings/${id}` : undefined;
-    case Types.LogTargetKind.FilesystemProvider:
-      return id ? `/filesystem-providers/${id}` : undefined;
-    case Types.LogTargetKind.KeyProvider:
-      return id ? `/key-providers/${id}` : undefined;
-    case Types.LogTargetKind.EncryptionKey:
-      return id ? `/encryption-keys/${id}` : undefined;
-    case Types.LogTargetKind.Checkpoint:
-      return id ? `/checkpoints/${id}` : undefined;
-    case Types.LogTargetKind.Policy:
-      return id ? `/policies/${id}` : undefined;
-    case Types.LogTargetKind.User:
-      return id ? `/users/${id}` : undefined;
-    case Types.LogTargetKind.Device:
-      return id ? `/devices/${id}` : undefined;
-    case Types.LogTargetKind.OnboardingKey:
-      return id ? `/onboarding-keys/${id}` : undefined;
-    // Stored login providers and trusted issuers have pages, which
-    // take the Cicada id the record carries. The ones from the Core
-    // config are recorded by name: their pages are keyed by an auth
-    // id the record does not have, so they link to the Login page
-    // listing them.
+      return name ? entityPath(kind, encodeURIComponent(name)) : undefined;
+    // The login providers and trusted issuers from the Core config
+    // are recorded by name: their pages are keyed by an auth id the
+    // record does not have, so they link to the Login page listing
+    // them.
     case Types.LogTargetKind.LoginProvider:
-      return id ? `/login-providers/${id}` : "/logins";
     case Types.LogTargetKind.TrustedIssuer:
-      return id ? `/trusted-issuers/${id}` : "/logins";
-    // Api keys, their tokens and signing keys only appear on their
-    // owner's profile, and recovery keys have no page of their own
-    // (the target is named after their device).
-    case Types.LogTargetKind.ApiKey:
-    case Types.LogTargetKind.ApiToken:
-    case Types.LogTargetKind.SigningKey:
-    case Types.LogTargetKind.RecoveryKey:
+      return "/logins";
+    default:
       return undefined;
   }
 }
 
-/** Where an actor links: the user / device / onboarding key page.
- * A recovery key has no page (its actor is named after the device
- * it recovered, the id is the key's), so it doesn't link, nor does
- * Core's own work (System). */
+/** The entity kind of each kind of actor with a page. A recovery key
+ * has none (its actor is named after the device it recovered, the
+ * id is the key's), nor does Core's own work (System). */
+const ACTOR_KINDS: Record<Types.ClientType, Types.LogTargetKind | undefined> = {
+  User: Types.LogTargetKind.User,
+  Device: Types.LogTargetKind.Device,
+  OnboardingKey: Types.LogTargetKind.OnboardingKey,
+  RecoveryKey: undefined,
+  System: undefined,
+};
+
+/** Where an actor links: the user / device / onboarding key page. */
 export function actorLink(actor: Types.LogActor): string | undefined {
-  switch (actor.kind) {
-    case Types.ClientType.User:
-      return `/users/${actor.id}`;
-    case Types.ClientType.Device:
-      return `/devices/${actor.id}`;
-    case Types.ClientType.OnboardingKey:
-      return `/onboarding-keys/${actor.id}`;
-    case Types.ClientType.RecoveryKey:
-    case Types.ClientType.System:
-      return undefined;
-  }
+  const kind = ACTOR_KINDS[actor.kind];
+  return kind && entityPath(kind, actor.id);
 }

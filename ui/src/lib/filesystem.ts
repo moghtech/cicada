@@ -54,3 +54,22 @@ export const CONTENT_MODE_DESCRIPTIONS: Record<ContentMode, string> = {
 /** The warning of a rendered Cicada source: what its files expose. */
 export const RENDERED_SECRETS_WARNING =
   "Rendered files hold the resolved remote secrets: any secret of the listed environments (their ancestors' and their mappings' values included) can end up in them, and anyone who can read this filesystem can read them.";
+
+/** A draft node permission: three or four octal digits, the `0o`
+ * prefix optional. */
+const PERM_REGEX = /^(?:0o)?[0-7]{3,4}$/;
+
+/** The inline error for an invalid draft permission (see the file /
+ * folder Config). Empty (no change) and valid octals pass. */
+export const permError = (perm: string) =>
+  !perm || PERM_REGEX.test(perm)
+    ? undefined
+    : "Enter an octal permission like 0o644.";
+
+/** The numeric permission the API expects, parsed as octal. */
+export const parsePerm = (perm: string) => parseInt(perm.replace(/^0o/, ""), 8);
+
+/** A node's permission as the Config edits it, an octal string like
+ * `0o644`; empty when unset. */
+export const permString = (perm: number | undefined) =>
+  perm ? `0o${perm.toString(8)}` : "";

@@ -1,4 +1,4 @@
-import { CICADA_BASE_URL } from "@/main";
+import { CICADA_BASE_URL } from "@/lib/base-url";
 import {
   useMutation,
   useQuery,
@@ -14,6 +14,7 @@ import {
   type WriteResponses,
 } from "cicada_client";
 import { useEffect, useMemo, useRef, useSyncExternalStore } from "react";
+import { sendableJwt, sendWithJwt, subscribeRefusals } from "@/lib/session";
 import { useDebouncedValue } from "@mantine/hooks";
 import { notifications } from "@mantine/notifications";
 
@@ -30,23 +31,62 @@ export function loginTokens() {
   return tokens;
 }
 
-/** A client sending `jwt`, by default this tab's current token. */
+/**
+ * A client sending `jwt`, by default this tab's current token. Its
+ * requests go through this tab's session (see `lib/session.ts`): one
+ * with a token Core refused fails unsent.
+ */
 export function cicada_client(jwt = loginTokens().jwt()) {
-  return CicadaClient(CICADA_BASE_URL, {
+  const client = CicadaClient(CICADA_BASE_URL, {
     type: "jwt",
     params: { jwt },
   });
+  return {
+    ...client,
+    // A 403 elsewhere refuses the request (a member's admin read),
+    // but `/user`'s refuses the session (eg. outside the user's
+    // ip whitelist).
+    getUser: () => sendWithJwt(jwt, client.getUser, [401, 403]),
+    read: <
+      T extends Types.ReadRequest["type"],
+      Req extends Extract<Types.ReadRequest, { type: T }>,
+    >(
+      type: T,
+      params: Req["params"],
+    ) => sendWithJwt(jwt, () => client.read<T, Req>(type, params)),
+    write: <
+      T extends Types.WriteRequest["type"],
+      Req extends Extract<Types.WriteRequest, { type: T }>,
+    >(
+      type: T,
+      params: Req["params"],
+    ) => sendWithJwt(jwt, () => client.write<T, Req>(type, params)),
+  };
 }
 
 /**
- * This tab's session token, `""` when signed out. Re-renders on
- * every change of the login tokens, in this tab or in another one:
- * the tokens are shared by the tabs, and a sign out in another tab
- * signs this tab out too.
+ * This tab's session token, `""` when signed out or once Core
+ * refused it. Re-renders on every change of the login tokens, in
+ * this tab or in another one (the tokens are shared by the tabs,
+ * and a sign out in another tab signs this tab out too), and when
+ * Core refuses the token.
  */
-export function useJwt() {
-  const tokens = loginTokens();
-  return useSyncExternalStore(tokens.subscribe, tokens.jwt);
+export function useSendableJwt() {
+  return useSyncExternalStore(subscribeSendableJwt, sendableJwtSnapshot);
+}
+
+function subscribeSendableJwt(listener: () => void) {
+  const unsubscribeTokens = loginTokens().subscribe(listener);
+  const unsubscribeRefusals = subscribeRefusals(listener);
+  return () => {
+    unsubscribeTokens();
+    unsubscribeRefusals();
+  };
+}
+
+function sendableJwtSnapshot() {
+  const jwt = loginTokens().jwt();
+  return sendableJwt(jwt) ? jwt : "";
 }
 
 /** The signed in users, this tab's current one first. Re-renders
@@ -99,58 +139,51 @@ export function useResetOnUserChange() {
   }, [qc, userId]);
 }
 
-// The token `GetUser` was refused with (401 / 403). Every request
-// which fails auth counts against Core's per ip auth rate limit,
-// which logging in shares, so a refused token isn't sent again
-// (mogh_ui does the same for its auth queries). A new token (a
-// login, another account) is.
-let rejectedJwt: string | undefined;
-
-/** Whether there is a token, and Core hasn't refused it yet. */
-export function sendableJwt(jwt: string): boolean {
-  return !!jwt && jwt !== rejectedJwt;
+/**
+ * The signed in user. A token Core refused isn't sent again (see
+ * `lib/session.ts`), a new one (a login, another account) is.
+ * `refetchInterval` is for the one observer which keeps the user
+ * current (`RequireAuth`): an interval per observer would poll once
+ * per mounted user of the hook.
+ */
+export function useUser(
+  options?: Pick<
+    UseQueryOptions<Types.UserEntity, unknown, Types.UserEntity, string[]>,
+    "refetchInterval"
+  >,
+) {
+  const jwt = useSendableJwt();
+  return useQuery({
+    queryKey: ["GetUser"],
+    queryFn: () => cicada_client().getUser(),
+    refetchInterval: options?.refetchInterval,
+    enabled: !!jwt,
+  });
 }
 
-export function useUser() {
-  const userReset = useUserReset();
-  const jwt = useJwt();
-
-  const query = useQuery({
-    queryKey: ["GetUser"],
-    queryFn: async () => {
-      const jwt = loginTokens().jwt();
-      try {
-        return await cicada_client(jwt).getUser();
-      } catch (e) {
-        const status = (e as RequestError | undefined)?.status;
-        if (status === 401 || status === 403) rejectedJwt = jwt;
-        throw e;
-      }
-    },
-    refetchInterval: 30_000,
-    enabled: sendableJwt(jwt),
-  });
-
-  useEffect(() => {
-    if (query.data && query.error) {
-      userReset();
-    }
-  }, [query.data, query.error]);
-
-  return query;
+/**
+ * Ends this tab's session when Core refuses its token, whichever
+ * request it refused: the queries in flight are cancelled and the
+ * signed in user dropped, so the app goes to the login page (and the
+ * login page doesn't take the user for signed in). Call it once, at
+ * the top of the app (inside the query client provider).
+ */
+export function useEndSessionOnRefusal() {
+  const qc = useQueryClient();
+  useEffect(
+    () =>
+      subscribeRefusals(() => {
+        void qc.cancelQueries();
+        void qc.resetQueries({ queryKey: ["GetUser"] });
+      }),
+    [qc],
+  );
 }
 
 export function useUserInvalidate() {
   const qc = useQueryClient();
   return () => {
     qc.invalidateQueries({ queryKey: ["GetUser"] });
-  };
-}
-
-function useUserReset() {
-  const qc = useQueryClient();
-  return () => {
-    qc.resetQueries({ queryKey: ["GetUser"] });
   };
 }
 
@@ -170,14 +203,14 @@ export function useRead<
     "queryFn" | "queryKey"
   >,
 >(type: T, params: P, config?: C) {
-  const jwt = useJwt();
+  const jwt = useSendableJwt();
   return useQuery({
     queryKey: [type, params],
     queryFn: () => cicada_client().read<T, R>(type, params),
     ...config,
     // Composed after the spread so a caller's `enabled` cannot
     // clobber the JWT gate.
-    enabled: sendableJwt(jwt) && (config?.enabled ?? true),
+    enabled: !!jwt && (config?.enabled ?? true),
   });
 }
 
@@ -376,26 +409,46 @@ export function useSelectorSearch(search: string) {
   return { terms, limit: SELECTOR_LIMIT };
 }
 
-/** The node's ancestor folders (excluding the root), walked up
- * the parent chain. Shared by the breadcrumbs and the repo deep
- * links (same query key, so the walk runs once per node). */
+/** Whether the encryption key `id` is initialized, `undefined`
+ * while unknown. Read from the one key listing the links and rows
+ * showing a key's state share (keys are few), and only for an id. */
+export function useKeyInitialized(id: string | undefined) {
+  return useRead(
+    "ListEncryptionKeys",
+    { limit: 0 },
+    { enabled: !!id },
+  ).data?.find((key) => key.id === id)?.initialized;
+}
+
+/** The folders containing `node`, walked up its parent chain:
+ * the root's child first, the root itself left out. */
+export async function fetchNodeAncestors(node: {
+  filesystem: string;
+  parent: number;
+}): Promise<{ inode: number; name: string }[]> {
+  const chain: { inode: number; name: string }[] = [];
+  let parent = node.parent;
+  while (parent > 1) {
+    const n = await cicada_client().read("FindNode", {
+      filesystem: node.filesystem,
+      inode: parent,
+      interpolated: false,
+    });
+    chain.unshift({ inode: n.inode, name: n.name });
+    parent = n.parent;
+  }
+  return chain;
+}
+
+/** The node's ancestor folders ([fetchNodeAncestors]). Shared by
+ * the breadcrumbs and the repo deep links (same query key, so the
+ * walk runs once per node). Keyed under `FindNode`, the reads it is
+ * made of: a rename or move invalidating those refreshes it too. */
 export function useNodeAncestors(node: Types.NodeEntity | undefined) {
+  const jwt = useSendableJwt();
   return useQuery({
-    queryKey: ["NodeAncestors", node?.filesystem, node?.inode],
-    enabled: !!node,
-    queryFn: async () => {
-      const chain: { inode: number; name: string }[] = [];
-      let parent = node!.parent;
-      while (parent > 1) {
-        const n = await cicada_client().read("FindNode", {
-          filesystem: node!.filesystem,
-          inode: parent,
-          interpolated: false,
-        });
-        chain.unshift({ inode: n.inode, name: n.name });
-        parent = n.parent;
-      }
-      return chain;
-    },
+    queryKey: ["FindNode", "ancestors", node?.filesystem, node?.inode],
+    enabled: !!jwt && !!node,
+    queryFn: () => fetchNodeAncestors(node!),
   });
 }

@@ -4,6 +4,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { Router } from "@/router";
 import { Notifications } from "@mantine/notifications";
 import { setAuthUrl, setSupporterUrl, ThemeProvider } from "mogh_ui";
+import { CICADA_BASE_URL } from "@/lib/base-url";
 
 import "@mantine/core/styles.css";
 // ‼️ import notifications styles after core package styles
@@ -14,8 +15,6 @@ import "./index.scss";
 // Import mogh_ui scss
 import "mogh_ui/index.scss";
 
-export const CICADA_BASE_URL =
-  import.meta.env.VITE_CICADA_HOST || location.origin;
 const client = new QueryClient({
   defaultOptions: { queries: { retry: false } },
 });

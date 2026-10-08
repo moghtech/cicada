@@ -1,5 +1,10 @@
 import ConfirmDelete from "@/components/confirm-delete";
-import { cicada_client, useInvalidate, useRead, useWrite } from "@/lib/hooks";
+import {
+  fetchNodeAncestors,
+  useInvalidate,
+  useRead,
+  useWrite,
+} from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
 import {
   ActionIcon,
@@ -37,25 +42,6 @@ function copyName(node: Types.NodeListItem, siblings: Types.NodeListItem[]) {
     name = `${stem} (copy ${i})${ext}`;
   }
   return name;
-}
-
-/** Walk up to the root to collect the folders containing `node`,
- * ordered root child first, excluding the root itself. */
-async function parentChain(
-  node: Types.NodeListItem,
-): Promise<{ inode: number; name: string }[]> {
-  const chain: { inode: number; name: string }[] = [];
-  let parent = node.parent;
-  while (parent > 1) {
-    const ancestor = await cicada_client().read("FindNode", {
-      filesystem: node.filesystem,
-      inode: parent,
-      interpolated: false,
-    });
-    chain.unshift({ inode: ancestor.inode, name: ancestor.name });
-    parent = ancestor.parent;
-  }
-  return chain;
 }
 
 interface NodeContextMenuState {
@@ -277,7 +263,7 @@ function NodeContextMenu({
                   if (!state) return;
                   const { node } = state;
                   setState({ ...state, mode: "move", chain: undefined });
-                  parentChain(node)
+                  fetchNodeAncestors(node)
                     .then((chain) =>
                       // Guard against the menu moving on
                       // while the chain loaded.

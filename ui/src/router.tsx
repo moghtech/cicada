@@ -9,13 +9,14 @@ import {
 } from "react-router-dom";
 import { App } from "@/app";
 import {
-  sendableJwt,
-  useJwt,
+  requestErrorMessage,
+  useEndSessionOnRefusal,
   useResetOnUserChange,
+  useSendableJwt,
   useUser,
   type RequestError,
 } from "./lib/hooks";
-import { Center, Loader } from "@mantine/core";
+import { Center, Loader, Stack, Text } from "@mantine/core";
 import { useAuthState } from "mogh_ui";
 import NotFound from "@/components/not-found";
 
@@ -59,6 +60,8 @@ export const Router = () => {
   // Drop the signed out user's cached data (also on a sign out in
   // another tab).
   useResetOnUserChange();
+  // End the session once Core refuses its token, on any request.
+  useEndSessionOnRefusal();
   // Handle exchange token loop to avoid showing login flash
   const { jwt_redeem_ready, passkey_pending, totp } = useAuthState();
 
@@ -158,26 +161,21 @@ const RequireAdmin = () => {
   return isAdmin ? <Outlet /> : <NotFound />;
 };
 
-const RequireAuth = () => {
-  const { data: user, error } = useUser();
-  // Reactive: a sign out in another tab leaves at once.
-  const jwt = useJwt();
+export const RequireAuth = () => {
+  // The one observer which keeps the user current, sooner while
+  // Core can't be reached.
+  const { data: user, error } = useUser({
+    refetchInterval: (query) =>
+      query.state.status === "error" ? 5_000 : 30_000,
+  });
+  // Reactive: a sign out in another tab, or a token Core refused,
+  // leaves at once.
+  const jwt = useSendableJwt();
   const location = useLocation();
 
-  // Transport failures are marked status 1 by the client (the
-  // browser's fetch error message is not portable).
-  if ((error as RequestError | null)?.status === 1) {
-    // Will just show the spinner without navigate to login,
-    // which won't help because its not a login issue.
-    return (
-      <Center mt="30vh">
-        <Loader size="xl" />
-      </Center>
-    );
-  }
-
-  // A token Core refused isn't sent again (see `useUser`).
-  if (!sendableJwt(jwt) || error) {
+  // Signed out, or Core refused the token (401 / 403, never sent
+  // again: see `lib/session.ts`).
+  if (!jwt) {
     if (location.pathname === "/") {
       return <Navigate to="/login" replace />;
     }
@@ -190,6 +188,25 @@ const RequireAuth = () => {
   }
 
   if (!user) {
+    const status = (error as RequestError | null)?.status;
+    // Any other failure (Core unreachable, which the client marks
+    // status 1, a proxy's 502 while Core restarts, the auth rate
+    // limit's 429) says nothing of the session: retried, rather than
+    // sent to the login page. A refusal is a previous token's, the
+    // current one is on its way.
+    if (error && status !== 401 && status !== 403) {
+      return (
+        <Center mt="30vh">
+          <Stack align="center" gap="xs">
+            <Loader size="xl" />
+            <Text>Core is unreachable, retrying...</Text>
+            <Text c="dimmed" size="sm">
+              {requestErrorMessage(error, "Request failed")}
+            </Text>
+          </Stack>
+        </Center>
+      );
+    }
     return (
       <Center>
         <Loader size="xl" />
@@ -197,6 +214,9 @@ const RequireAuth = () => {
     );
   }
 
+  // Kept through a failed refresh of a signed in user (the session
+  // stands until Core refuses it), so a page with unsaved edits
+  // isn't torn down by a blip.
   if (!user.enabled) return <UserDisabled />;
 
   return <Outlet />;

@@ -1,9 +1,60 @@
 import { describe, expect, it } from "vitest";
 import {
   endpointChanged,
+  endpointHasUserinfo,
   endpointReentry,
+  endpointUserinfoError,
+  endpointWithoutUserinfo,
   normalizeEndpoint,
 } from "./endpoint-reentry";
+
+describe("endpointHasUserinfo", () => {
+  it.each([
+    "https://oauth2:glpat-token@gitlab.com",
+    "https://user@vault.example.com:8200",
+    "  https://:secret@host  ",
+    "https://@host",
+    "http:user:pass@host",
+  ])("finds the userinfo of %j, as Core does", (endpoint) => {
+    expect(endpointHasUserinfo(endpoint)).toBe(true);
+    expect(endpointUserinfoError(endpoint)).toMatch(/user or password/);
+  });
+
+  it.each([
+    "https://gitlab.com",
+    "https://gitlab.com/org/repo@v1",
+    "https://host/path?user=a@b",
+    "git@github.com:org/repo",
+    "/srv/git",
+    "",
+    undefined,
+  ])("takes %j", (endpoint) => {
+    expect(endpointHasUserinfo(endpoint)).toBe(false);
+    expect(endpointUserinfoError(endpoint)).toBeNull();
+  });
+});
+
+describe("endpointWithoutUserinfo", () => {
+  it("cuts the userinfo out, keeping the rest as typed", () => {
+    expect(
+      endpointWithoutUserinfo("https://oauth2:glpat-token@gitlab.com/Org"),
+    ).toBe("https://gitlab.com/Org");
+    expect(endpointWithoutUserinfo("https://a@b:c@host:8200")).toBe(
+      "https://host:8200",
+    );
+  });
+
+  it("drops what it can't cut", () => {
+    expect(endpointWithoutUserinfo("http:user:pass@host")).toBe("");
+  });
+
+  it("keeps an endpoint without userinfo", () => {
+    expect(endpointWithoutUserinfo("https://host/a@b")).toBe(
+      "https://host/a@b",
+    );
+    expect(endpointWithoutUserinfo("")).toBe("");
+  });
+});
 
 describe("normalizeEndpoint", () => {
   it("trims, and reads an empty input as no value", () => {

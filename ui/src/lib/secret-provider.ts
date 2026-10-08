@@ -1,17 +1,17 @@
 import { Types } from "cicada_client";
 import {
-  ENDPOINT_REENTRY_ERROR,
-  endpointChanged,
   endpointReentry,
+  endpointUserinfoError,
   normalizeEndpoint,
   type EndpointReentry,
 } from "@/lib/endpoint-reentry";
+import { cicadaEndpointError } from "@/lib/cicada";
 import {
-  CREDENTIAL_ID_REENTRY_ERROR,
-  cicadaCredentialError,
-  cicadaEndpointError,
-  planCicadaAuth,
-} from "@/lib/cicada";
+  connectionError,
+  credentialMove,
+  planConnection,
+  reentryError,
+} from "@/lib/provider-save";
 import type { AuthMode } from "@/lib/kind-modules";
 
 /** The secret provider page's config draft: the record plus the
@@ -75,29 +75,16 @@ export function planSecretProviderSave(
     auth_mode,
     ...rest
   } = draft;
-  const cicada = provider.kind === Types.SecretProviderKind.Cicada;
-  const auth = cicada
-    ? planCicadaAuth(provider.credential_id, auth_mode, rest.credential_id)
-    : undefined;
-  if (auth) {
-    // Only Barbican takes an auth endpoint; the api key is the
-    // plan's (`""` switches to signing key auth).
-    delete rest.auth_endpoint;
-    delete rest.credential_id;
-    if (auth.credential_id !== undefined) {
-      rest.credential_id = auth.credential_id;
-    }
-  }
-  const credentialIdChanged = !!auth?.changed;
-  const changed =
-    endpointChanged(rest.endpoint, provider.endpoint) ||
-    (provider.kind === Types.SecretProviderKind.Barbican &&
-      endpointChanged(rest.auth_endpoint, provider.auth_endpoint));
   const holdsCredential = secretProviderHoldsCredential(provider);
-  // Only while the credential is needed again: the switch shows then.
-  const resend =
-    !!resend_credential_files &&
-    ((changed && holdsCredential) || credentialIdChanged);
+  const { auth, credentialIdChanged, changed, resend } = planConnection({
+    rest,
+    stored: provider,
+    cicada: provider.kind === Types.SecretProviderKind.Cicada,
+    authMode: auth_mode,
+    authEndpoint: provider.kind === Types.SecretProviderKind.Barbican,
+    holdsCredential,
+    resendFiles: resend_credential_files,
+  });
   const token_path =
     draftTokenPath || (resend ? provider.token_path : undefined) || undefined;
   const reentry = endpointReentry({
@@ -112,29 +99,23 @@ export function planSecretProviderSave(
       reentry,
     };
   }
-  // The server refuses these too (400); caught here, the draft
-  // survives to be fixed. An empty endpoint is no change.
+  // An empty endpoint is no change.
   const endpoint = normalizeEndpoint(rest.endpoint);
-  const invalid =
-    (auth && endpoint !== undefined && cicadaEndpointError(endpoint)) ||
-    auth?.error ||
-    (auth && credential && cicadaCredentialError(credential, auth.mode));
-  if (invalid) return { error: invalid, reentry };
-  if (!reentry.satisfied) {
-    return {
-      error: reentry.credentialIdChanged
-        ? CREDENTIAL_ID_REENTRY_ERROR
-        : ENDPOINT_REENTRY_ERROR,
-      reentry,
-    };
-  }
-  const moveKey =
-    !credential &&
-    !token_path &&
-    provider.credential_set &&
-    encryption_key !== undefined
-      ? { id: provider.id, encryption_key }
-      : undefined;
+  const error =
+    connectionError({
+      fieldError:
+        (auth && endpoint !== undefined && cicadaEndpointError(endpoint)) ||
+        endpointUserinfoError(endpoint) ||
+        endpointUserinfoError(rest.auth_endpoint),
+      auth,
+      credential,
+    }) || reentryError(reentry);
+  if (error) return { error, reentry };
+  const moveKey = credentialMove(
+    provider,
+    encryption_key,
+    !!credential || !!token_path,
+  );
   const update =
     Object.keys(rest).length || credential || token_path
       ? ({
