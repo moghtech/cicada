@@ -17,6 +17,7 @@ use crate::{
   request_body(content = ListRecoveryKeys),
   responses(
     (status = 200, description = "The device's recovery keys", body = [RecoveryKeyRecord]),
+    (status = 403, description = "Admin only", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]

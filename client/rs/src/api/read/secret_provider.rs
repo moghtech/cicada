@@ -19,12 +19,14 @@ use crate::{
   request_body(content = ListSecretProviders),
   responses(
     (status = 200, description = "List of secret providers", body = [SecretProviderRecord]),
+    (status = 403, description = "Users only", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn list_secret_providers() {}
 
-/// List secret providers. Response: [ListSecretProvidersResponse].
+/// List secret providers. Users only (devices are refused).
+/// Response: [ListSecretProvidersResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -65,6 +67,7 @@ pub type ListSecretProvidersResponse = Vec<SecretProviderRecord>;
   request_body(content = ListArchivedSecretProviders),
   responses(
     (status = 200, description = "List of archived secret providers", body = [SecretProviderRecord]),
+    (status = 403, description = "Admin only", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -106,13 +109,17 @@ pub type ListArchivedSecretProvidersResponse =
   request_body(content = GetSecretProvider),
   responses(
     (status = 200, description = "The secret provider", body = GetSecretProviderResponse),
-    (status = 404, description = "Failed to find secret provider with given id", body = mogh_error::Serror),
+    (status = 403, description = "Users only", body = mogh_error::Serror),
+    (status = 404, description = "Failed to find secret provider with given id (or it is archived, to a non admin)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror),
   ),
 )]
 pub fn get_secret_provider() {}
 
-/// Get a secret provider. Response: [GetSecretProviderResponse].
+/// Get a secret provider. Users only (devices are refused).
+/// An archived provider is served to admins only: to anyone else
+/// it is the 404 of a missing one.
+/// Response: [GetSecretProviderResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

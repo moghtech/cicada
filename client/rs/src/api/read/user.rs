@@ -17,12 +17,14 @@ use crate::{
   request_body(content = ListUsers),
   responses(
     (status = 200, description = "List of users", body = [UserListItem]),
+    (status = 403, description = "Admin only", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn list_users() {}
 
-/// List users. Response: [ListUsersResponse].
+/// List users. Admin only.
+/// Response: [ListUsersResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -63,12 +65,14 @@ pub type ListUsersResponse = Vec<UserListItem>;
   request_body(content = GetUser),
   responses(
     (status = 200, description = "The requested user", body = UserEntity),
+    (status = 403, description = "Admin only", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn get_user() {}
 
-/// Get a specific user by id or name. Response: [GetUserResponse].
+/// Get a specific user by id or name. Admin only.
+/// Response: [GetUserResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

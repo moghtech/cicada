@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use strum::{AsRefStr, Display, EnumString};
 use typeshare::typeshare;
 
+/// Call the Cicada API using API keys.
 pub mod api_key;
 /// Short lived api tokens minted from api keys.
 pub mod api_token;
@@ -23,12 +24,13 @@ pub mod environment;
 pub mod external_login;
 /// Represents virtual filesystems which can be mounted to clients.
 pub mod filesystem;
-/// Git hosts (endpoint + credential) filesystems sync from.
+/// The sources filesystems sync from (endpoint + credential): Git
+/// hosts, or another Cicada Core.
 pub mod filesystem_provider;
 /// Assign groups to users and devices for access
 pub mod group;
-/// External KMS connections (OVH KMS, Barbican, Vault / OpenBao)
-/// remote encryption keys live in.
+/// External KMS connections (OVH KMS, Barbican, Vault / OpenBao,
+/// another Cicada Core) remote encryption keys live in.
 pub mod key_provider;
 /// The audit trail of read / write api requests.
 pub mod log;
@@ -52,7 +54,6 @@ pub mod secret_provider;
 pub mod signing_key;
 /// Token issuers trusted for workload identity (audit log ids only).
 pub mod trusted_issuer;
-/// Call the Cicada API using API keys.
 pub mod typeid;
 /// Cicada users.
 pub mod user;
@@ -237,11 +238,11 @@ pub enum Timelength {
   #[serde(rename = "1-sec")]
   #[strum(serialize = "1-sec")]
   OneSecond,
-  /// `1-sec`
+  /// `2-sec`
   #[serde(rename = "2-sec")]
   #[strum(serialize = "2-sec")]
   TwoSeconds,
-  /// `1-sec`
+  /// `3-sec`
   #[serde(rename = "3-sec")]
   #[strum(serialize = "3-sec")]
   ThreeSeconds,

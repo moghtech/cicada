@@ -46,6 +46,14 @@ pub struct FilesystemRecord {
   /// yield 0.
   #[serde(default)]
   pub unrotated_nodes: U64,
+  /// Whether the requesting client can write to the filesystem:
+  /// create, edit, move and delete (archive / restore) its files and
+  /// folders, and change its modes (`filesystem_write` policy, or
+  /// admin). While `provider` is set, the node tree still refuses
+  /// writes (the source is the source of truth). Derived per client,
+  /// read-only.
+  #[serde(default)]
+  pub write: bool,
   /// The filesystem provider this filesystem sources its content
   /// from — the provider carries the endpoint and credential.
   /// Null = a hand-managed (local) filesystem; set together with
@@ -82,7 +90,10 @@ pub struct FilesystemRecord {
   /// The last successful sync. Git: the commit. Cicada: an opaque
   /// sync stamp (tree digest and remote filesystem id, plus the
   /// remote environments' fingerprint for rendered contents).
-  /// Read-only sync status.
+  /// While a sync writes, and after one that failed part-way, a
+  /// placeholder matching no commit or stamp (git: the all-zero
+  /// id), so the next sync reconciles in full. Read-only sync
+  /// status.
   pub synced_commit: Option<String>,
   /// When this filesystem last synced successfully, as ISO8601
   /// timestamp. Read-only sync status.

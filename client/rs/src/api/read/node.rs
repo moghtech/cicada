@@ -26,12 +26,16 @@ use crate::{
   request_body(content = ListNodes),
   responses(
     (status = 200, description = "List of filesystem nodes", body = [NodeListItem]),
+    (status = 404, description = "Failed to find an active filesystem with given id", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn list_nodes() {}
 
 /// List filesystem nodes. Response: [ListNodesResponse].
+///
+/// The filesystem must be active: an archived filesystem's nodes
+/// are served by none of the node reads (404) until it is restored.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -98,13 +102,18 @@ pub type ListNodesResponse = Vec<NodeListItem>;
   request_body(content = GetNode),
   responses(
     (status = 200, description = "The filesystem node", body = GetNodeResponse),
-    (status = 404, description = "Failed to find node with given id", body = mogh_error::Serror),
+    (status = 403, description = "The filesystem (or an interpolated environment) is not granted", body = mogh_error::Serror),
+    (status = 404, description = "Failed to find node with given id (or it is archived, to a non admin)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror),
   ),
 )]
 pub fn get_node() {}
 
 /// Get a node. Response: [NodeEntity].
+///
+/// A node of an archived filesystem is a 404, like a missing one.
+/// An archived node (on an active filesystem) is served to admins
+/// only: to anyone else it is the same 404.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -117,8 +126,11 @@ pub struct GetNode {
   /// Whether to interpolate secrets into file contents
   #[serde(default)]
   pub interpolated: bool,
-  /// The secret environments to interpolate, applied in order.
-  /// On name collisions, later environments win.
+  /// The secret environments to interpolate, applied in order:
+  /// later environments win on name collisions. Each is expanded
+  /// to its ancestors first (root first, each environment kept
+  /// once, where it first appears), so a child always wins over
+  /// its ancestors, even one listed after it.
   /// The client must be granted every environment by policy.
   #[serde(default)]
   pub environments: Vec<String>,
@@ -138,6 +150,7 @@ pub type GetNodeResponse = NodeEntity;
   request_body(content = FindNode),
   responses(
     (status = 200, description = "The filesystem node", body = FindNodeResponse),
+    (status = 400, description = "Neither an inode nor a name given", body = mogh_error::Serror),
     (status = 404, description = "Failed to find node with given parameters", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror),
   ),
@@ -149,6 +162,10 @@ pub fn find_node() {}
 /// Query using either:
 /// - inode number (ino)
 /// - name (parent inode number defaults to 1)
+///
+/// Any other field given must match as well. A request with
+/// neither an inode nor a name is a 400. Only active nodes of an
+/// active filesystem are found (404 otherwise).
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -170,8 +187,11 @@ pub struct FindNode {
   /// Whether to interpolate secrets into file contents
   #[serde(default)]
   pub interpolated: bool,
-  /// The secret environments to interpolate, applied in order.
-  /// On name collisions, later environments win.
+  /// The secret environments to interpolate, applied in order:
+  /// later environments win on name collisions. Each is expanded
+  /// to its ancestors first (root first, each environment kept
+  /// once, where it first appears), so a child always wins over
+  /// its ancestors, even one listed after it.
   /// The client must be granted every environment by policy.
   #[serde(default)]
   pub environments: Vec<String>,
@@ -226,6 +246,7 @@ pub type FindNodeResponse = NodeEntity;
   request_body(content = FindNodeMetadata),
   responses(
     (status = 200, description = "The filesystem node's metadata", body = FindNodeMetadataResponse),
+    (status = 400, description = "Neither an inode nor a name given", body = mogh_error::Serror),
     (status = 404, description = "Failed to find node with given parameters", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror),
   ),
@@ -266,30 +287,34 @@ pub struct FindNodeMetadata {
   /// interpolation (see the request docs).
   #[serde(default)]
   pub interpolated: bool,
-  /// The secret environments to interpolate, applied in order.
-  /// On name collisions, later environments win.
+  /// The secret environments to interpolate, applied in order:
+  /// later environments win on name collisions. Each is expanded
+  /// to its ancestors first (root first, each environment kept
+  /// once, where it first appears), so a child always wins over
+  /// its ancestors, even one listed after it.
   /// The client must be granted every environment by policy.
   #[serde(default)]
   pub environments: Vec<String>,
 }
 
 impl FindNodeMetadata {
+  /// [FindNode::with_inode], for the metadata.
   pub fn with_inode(
     filesystem: FilesystemId,
     inode: u64,
     interpolated: bool,
     environments: Vec<String>,
   ) -> FindNodeMetadata {
-    FindNodeMetadata {
+    FindNode::with_inode(
       filesystem,
-      inode: inode.into(),
-      parent: None,
-      name: None,
+      inode,
       interpolated,
       environments,
-    }
+    )
+    .into()
   }
 
+  /// [FindNode::with_parent_name], for the metadata.
   pub fn with_parent_name(
     filesystem: FilesystemId,
     parent: u64,
@@ -297,14 +322,14 @@ impl FindNodeMetadata {
     interpolated: bool,
     environments: Vec<String>,
   ) -> FindNodeMetadata {
-    FindNodeMetadata {
+    FindNode::with_parent_name(
       filesystem,
-      parent: parent.into(),
-      name: name.into().into(),
-      inode: None,
+      parent,
+      name,
       interpolated,
       environments,
-    }
+    )
+    .into()
   }
 
   /// The equivalent [FindNode] lookup (the server resolves both
@@ -317,6 +342,20 @@ impl FindNodeMetadata {
       name: self.name,
       interpolated: self.interpolated,
       environments: self.environments,
+    }
+  }
+}
+
+/// The same lookup, for the metadata.
+impl From<FindNode> for FindNodeMetadata {
+  fn from(find: FindNode) -> FindNodeMetadata {
+    FindNodeMetadata {
+      filesystem: find.filesystem,
+      inode: find.inode,
+      parent: find.parent,
+      name: find.name,
+      interpolated: find.interpolated,
+      environments: find.environments,
     }
   }
 }
@@ -335,13 +374,16 @@ pub type FindNodeMetadataResponse = NodeListItem;
   request_body(content = FindNodeWithPath),
   responses(
     (status = 200, description = "The filesystem node", body = FindNodeWithPathResponse),
-    (status = 404, description = "Failed to find node with given id", body = mogh_error::Serror),
+    (status = 404, description = "Failed to find a node at the given path", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror),
   ),
 )]
 pub fn find_node_with_path() {}
 
 /// Find a node using the path. Response: [NodeEntity].
+///
+/// Only active nodes of an active filesystem are found (404
+/// otherwise).
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -357,8 +399,11 @@ pub struct FindNodeWithPath {
   /// Whether to interpolate secrets into file contents
   #[serde(default)]
   pub interpolated: bool,
-  /// The secret environments to interpolate, applied in order.
-  /// On name collisions, later environments win.
+  /// The secret environments to interpolate, applied in order:
+  /// later environments win on name collisions. Each is expanded
+  /// to its ancestors first (root first, each environment kept
+  /// once, where it first appears), so a child always wins over
+  /// its ancestors, even one listed after it.
   /// The client must be granted every environment by policy.
   #[serde(default)]
   pub environments: Vec<String>,
@@ -468,7 +513,7 @@ pub struct FilesystemFileEntry {
   /// The file's raw contents (no secret interpolation).
   pub data: String,
   /// The file permission integer, when explicitly set (null: the
-  /// file default, 0o644).
+  /// file default, delivered 0o600 by tmpfs mounts).
   pub perm: Option<u16>,
   /// The file's interpolation mode.
   pub interpolation: InterpolationMode,
@@ -477,3 +522,69 @@ pub struct FilesystemFileEntry {
 /// Response for [GetFilesystemFiles].
 #[typeshare]
 pub type GetFilesystemFilesResponse = Vec<FilesystemFileEntry>;
+
+#[cfg(test)]
+mod tests {
+  use serde_json::json;
+
+  use super::*;
+
+  /// The two lookups and their conversion: by inode, or by parent
+  /// inode + name, the other fields left unset.
+  #[test]
+  fn find_node_lookups() {
+    let filesystem = FilesystemId(String::from("fs_test"));
+    let environments = vec![String::from("prod")];
+    let by_inode = json!({
+      "filesystem": "fs_test",
+      "inode": 7,
+      "parent": null,
+      "name": null,
+      "interpolated": true,
+      "environments": ["prod"],
+    });
+    let by_name = json!({
+      "filesystem": "fs_test",
+      "inode": null,
+      "parent": 3,
+      "name": "app.toml",
+      "interpolated": false,
+      "environments": [],
+    });
+    fn json(value: &impl Serialize) -> serde_json::Value {
+      serde_json::to_value(value).unwrap()
+    }
+    let find = FindNode::with_inode(
+      filesystem.clone(),
+      7,
+      true,
+      environments.clone(),
+    );
+    assert_eq!(json(&find), by_inode);
+    let metadata = FindNodeMetadata::with_inode(
+      filesystem.clone(),
+      7,
+      true,
+      environments,
+    );
+    assert_eq!(json(&metadata), by_inode);
+    assert_eq!(json(&metadata.into_find_node()), by_inode);
+    let find = FindNode::with_parent_name(
+      filesystem.clone(),
+      3,
+      "app.toml",
+      false,
+      Vec::new(),
+    );
+    assert_eq!(json(&find), by_name);
+    let metadata = FindNodeMetadata::with_parent_name(
+      filesystem,
+      3,
+      "app.toml",
+      false,
+      Vec::new(),
+    );
+    assert_eq!(json(&metadata), by_name);
+    assert_eq!(json(&metadata.into_find_node()), by_name);
+  }
+}

@@ -158,8 +158,7 @@ pub enum SecretProviderKind {
 )]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub enum SecretProviderSortBy {
-  /// Sort by creation time, oldest first. Default
-  /// (the previous fixed ordering of this listing).
+  /// Sort by creation time, oldest first. Default.
   #[default]
   CreatedAt,
   /// Sort by name (case insensitive), A to Z.

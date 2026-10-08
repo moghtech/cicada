@@ -20,12 +20,18 @@ use crate::{
   request_body(content = CreateSecret),
   responses(
     (status = 200, description = "The created secret", body = CreateSecretResponse),
+    (status = 409, description = "The encryption key is archived or awaits initialization", body = mogh_error::Serror),
+    (status = 503, description = "The encryption key fails to load (its KMS / key provider cannot be reached)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn create_secret() {}
 
-/// Create secret. Response: [CreateSecretResponse].
+/// Create secret. Its value encrypts under the environment's key,
+/// which must be usable first, so no secret is left without data:
+/// 409 for an archived key or one awaiting initialization, 503 for
+/// one failing to load (its KMS / key provider cannot be reached),
+/// the reason in the message. Response: [CreateSecretResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -69,12 +75,17 @@ pub type CreateSecretResponse = SecretEntity;
   request_body(content = UpdateSecret),
   responses(
     (status = 200, description = "The updated secret", body = UpdateSecretResponse),
+    (status = 400, description = "The secret is archived, or in an archived environment: restore it first", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn update_secret() {}
 
 /// Update a secret. Response: [UpdateSecretResponse].
+///
+/// A secret moved to another environment while the update runs
+/// makes it fail with 409; retry. An archived secret, or a secret
+/// in an archived environment, is a 400: restore it first.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -115,12 +126,18 @@ pub type UpdateSecretResponse = SecretEntity;
   request_body(content = UpdateSecretData),
   responses(
     (status = 200, description = "The updated secret", body = UpdateSecretDataResponse),
+    (status = 400, description = "The secret is archived, or in an archived environment: restore it first", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn update_secret_data() {}
 
 /// Update a secret's encrypted data. Response: [UpdateSecretDataResponse].
+///
+/// A secret moved to another environment, or rotated onto another
+/// encryption key, while the write runs makes it fail with 409;
+/// retry. An archived secret, or a secret in an archived
+/// environment, is a 400: restore it first.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -171,6 +188,9 @@ pub fn update_environment_env_file() {}
 /// description actually changed. Secrets missing from the
 /// file are left alone unless `delete_unlisted` is set, which
 /// deletes them with the usual archive-before-delete semantics.
+/// Creates (and value updates of secrets without data yet)
+/// encrypt under the environment's key, which must be usable
+/// before any write (409 / 503, as at [CreateSecret]).
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -178,7 +198,9 @@ pub fn update_environment_env_file() {}
 #[response(UpdateEnvironmentEnvFileResponse)]
 #[error(mogh_error::Error)]
 pub struct UpdateEnvironmentEnvFile {
-  /// The environment the env file applies to.
+  /// The environment the env file applies to, by id or path
+  /// (`app/prod`). To a client scoped to specific environments, one
+  /// that does not exist is the same 403 as one it may not write.
   pub environment: EnvironmentId,
   /// The environment's local secrets in .env syntax.
   pub env_file: String,
@@ -215,6 +237,7 @@ pub struct UpdateEnvironmentEnvFileResponse {
   request_body(content = RotateSecretEnvelopeKey),
   responses(
     (status = 200, description = "The updated secret", body = RotateSecretEnvelopeKeyResponse),
+    (status = 400, description = "The secret is archived, or in an archived environment: restore it first", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -223,7 +246,8 @@ pub fn rotate_secret_envelope_key() {}
 /// Rotate a secret's envelope encryption key. Compare-and-swap on
 /// the envelope it read: a value write (or re-key) committed in
 /// between makes this fail with 409 rather than reverting it; retry.
-/// Response: [RotateSecretEnvelopeKeyResponse].
+/// An archived secret, or a secret in an archived environment, is a
+/// 400: restore it first. Response: [RotateSecretEnvelopeKeyResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -249,6 +273,7 @@ pub type RotateSecretEnvelopeKeyResponse = SecretEntity;
   request_body(content = DeleteSecret),
   responses(
     (status = 200, description = "The deleted secret", body = SecretEntity),
+    (status = 403, description = "No secret write in the environment, or the secret is archived and the client is not an admin", body = mogh_error::Serror),
     (status = 404, description = "Secret not found", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
@@ -259,7 +284,10 @@ pub fn delete_secret() {}
 ///
 /// An active secret is moved to the archive, from which it can be
 /// restored ([RestoreSecret]) or deleted again. Deleting an already
-/// archived secret removes it permanently.
+/// archived secret removes it permanently, which takes an admin:
+/// anyone else's is refused (403). A secret moved to
+/// another environment while the delete runs makes it fail with
+/// 409; retry.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -296,8 +324,9 @@ pub fn batch_delete_secrets() {}
 ///
 /// Secrets in environments the client cannot write are filtered
 /// out of the batch rather than refusing it (the response only
-/// holds what was deleted). An id matching no secret fails the
-/// whole request (404), like [DeleteSecret] would.
+/// holds what was deleted), and for non-admin clients so are
+/// archived secrets: only an admin purges. An id matching no secret
+/// fails the whole request (404), like [DeleteSecret] would.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -333,7 +362,8 @@ pub fn restore_secret() {}
 ///
 /// If an active secret took the name in the environment in the
 /// meantime, the restored secret is renamed with a ` (restored)`
-/// suffix.
+/// suffix. A secret moved to another environment while the restore
+/// runs makes it fail with 409; retry.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

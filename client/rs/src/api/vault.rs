@@ -1,6 +1,6 @@
 //! OpenAPI documentation for Core's Vault / OpenBao compatible
 //! API, following the empty stub pattern of the
-//! [read](crate::api::read) / [write](mod@crate::api::write)
+//! [read](mod@crate::api::read) / [write](mod@crate::api::write)
 //! apis: each endpoint is an empty fn carrying a
 //! `#[utoipa::path]` annotation, gathered by
 //! [CicadaVaultApi](crate::api::vault::CicadaVaultApi) and
@@ -283,7 +283,7 @@ pub fn token_revoke_self() {}
   get,
   path = "/secret/data/{path}",
   tag = TAG,
-  description = "Read a secret. `<environment>` is the environment's path (`app/prod`), and reads see its effective secrets: `<environment>/<name>` returns the value of the secret under the `value` field, its own or inherited from the nearest ancestor holding the name; `<environment>` alone is the read only Map mode view — every secret the environment sees, its ancestors' included (the nearest wins), as one name -> value map. Old versions of archived (soft deleted) secrets stay readable.",
+  description = "Read a secret. `<environment>` is the environment's path (`app/prod`), and reads see its effective secrets: `<environment>/<name>` returns the value of the secret under the `value` field, its own or inherited from the nearest ancestor holding the name; `<environment>` alone is the read only Map mode view — every secret the environment sees, its ancestors' included (the nearest wins), as one name -> value map. Old versions of archived (soft deleted) secrets stay readable. A soft deleted or destroyed version answers 404 with its metadata (`deletion_time` set, or `destroyed: true`) and `data` null, as on Vault.",
   params(
     ("path" = String, Path, description = "`<environment>` or `<environment>/<name>`: the longest leading part that is an environment's path (`app/prod`) the client can read is the environment, the rest the name (which may contain `/`)"),
     ("version" = Option<i32>, Query, description = "Read this version of the secret's checkpoint chain instead of the current value"),
@@ -292,7 +292,7 @@ pub fn token_revoke_self() {}
   responses(
     (status = 200, description = "`data.data` holds the value(s), `data.metadata` the version", body = VaultEnvelope),
     (status = 403, description = "Environment not granted by policy", body = VaultErrors),
-    (status = 404, description = "No secret at the path (empty `errors`)", body = VaultErrors),
+    (status = 404, description = "No secret at the path (empty `errors`), or a deleted / destroyed version (its metadata, `data` null)", body = VaultErrors),
   ),
 )]
 pub fn read_kv_secret() {}
@@ -335,7 +335,7 @@ pub fn delete_kv_secret() {}
   get,
   path = "/secret/metadata/{path}",
   tag = TAG,
-  description = "Secret metadata: the full version map of the checkpoint chain. `?list=true`, or the LIST method, instead lists what is under the path: the environment's child environments the client can read, as folders, and its own secret names, folded at `/` like Vault folders (inherited names are not listed). An environment the client cannot read lists only the folders leading down to the environments it is granted beneath it.",
+  description = "Secret metadata: the full version map of the checkpoint chain, destroyed versions included (`destroyed: true`). `?list=true`, or the LIST method, instead lists what is under the path: the environment's child environments the client can read, as folders, and its own secret names, folded at `/` like Vault folders (inherited names are not listed). An environment the client cannot read lists only the folders leading down to the environments it is granted beneath it.",
   params(
     ("path" = String, Path, description = "`<environment>/<name>` (or `<environment>` for LIST)"),
     ("list" = Option<bool>, Query, description = "`true` lists child names instead of reading metadata"),
@@ -401,7 +401,7 @@ pub fn delete_kv_versions() {}
   post,
   path = "/secret/undelete/{path}",
   tag = TAG,
-  description = "Restore the archived secret with its version history intact. If an active secret took the name in the meantime, the restore renames with a ` (restored)` suffix, reported as a warning.",
+  description = "Restore the archived secret with its version history intact (destroyed versions stay destroyed). If an active secret took the name in the meantime, the restore renames with a ` (restored)` suffix, reported as a warning.",
   request_body(content = KvVersionsBody),
   params(
     ("path" = String, Path, description = "`<environment>/<name>`"),
@@ -419,7 +419,7 @@ pub fn undelete_kv_secret() {}
   post,
   path = "/secret/destroy/{path}",
   tag = TAG,
-  description = "Permanently remove the given versions (deletes the checkpoints). The current version is refused — its value lives on the secret itself; delete the secret instead.",
+  description = "Permanently erase the given versions' data, as on Vault: each version stays in the metadata with `destroyed: true` (its checkpoint kept as a tombstone), and reading it back answers 404 with its metadata. Versions already destroyed, or not in the chain, are skipped. The current version is refused — its value lives on the secret itself; delete the secret instead.",
   request_body(content = KvVersionsBody),
   params(
     ("path" = String, Path, description = "`<environment>/<name>`"),

@@ -14,16 +14,17 @@ use crate::api::read::CicadaReadRequest;
   request_body(content = GetCounts),
   responses(
     (status = 200, description = "The resource counts", body = GetCountsResponse),
+    (status = 403, description = "Users only", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn get_counts() {}
 
 /// Get counts of active (non archived) resources, for dashboards;
-/// cheaper than listing. The filesystem, file, environment, secret
-/// and mapping counts only cover what the client's policies grant.
-/// The access counts (users, devices, ...) are admin only: null
-/// for everyone else.
+/// cheaper than listing. Users only (devices are refused). The
+/// filesystem, file, environment, secret and mapping counts only
+/// cover what the client's policies grant. The access counts
+/// (users, devices, ...) are admin only: null for everyone else.
 /// Response: [GetCountsResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]

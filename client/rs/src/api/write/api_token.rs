@@ -41,7 +41,10 @@ pub struct CreateApiToken {
   /// clamped to [60, 86400].
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub ttl_seconds: Option<I64>,
-  /// Optional label stored on the token row.
+  /// Optional label stored on the token row. A non-empty label
+  /// follows the api key name rule: not blank, at most 200
+  /// characters, no control characters (400 Bad Request
+  /// otherwise).
   #[serde(default)]
   pub name: String,
 }

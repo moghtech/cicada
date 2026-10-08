@@ -26,7 +26,7 @@ use crate::{
 pub fn list_environments() {}
 
 /// List secret environments, each with the calling client's read /
-/// write access to it. Response: [ListEnvironmentsResponse].
+/// write access to it.
 /// Lists the active environments the client may read secrets in:
 /// every environment for admins, the policy-granted ones for
 /// everyone else (`read` is always true on a listed environment,

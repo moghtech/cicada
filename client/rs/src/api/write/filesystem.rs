@@ -22,12 +22,16 @@ use crate::{
   request_body(content = CreateFilesystem),
   responses(
     (status = 200, description = "The created filesystem", body = CreateFilesystemResponse),
+    (status = 403, description = "Admin only", body = mogh_error::Serror),
+    (status = 409, description = "The encryption key is archived or awaits initialization", body = mogh_error::Serror),
+    (status = 503, description = "The encryption key fails to load (its KMS / key provider cannot be reached)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn create_filesystem() {}
 
-/// Create a filesystem. Response: [CreateFilesystemResponse].
+/// Create a filesystem. Admin only.
+/// Response: [CreateFilesystemResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -60,7 +64,11 @@ pub struct CreateFilesystem {
   pub interpolation: Option<InterpolationMode>,
   /// The filesystem-wide encryption key for file data.
   /// Default: the current global default key, resolved and stored
-  /// at creation.
+  /// at creation. It must be usable, as at
+  /// [CreateEnvironment](crate::api::write::CreateEnvironment),
+  /// else nothing is created: 409 for an archived key or one
+  /// awaiting initialization, 503 for one failing to load (its KMS
+  /// / key provider cannot be reached), the reason in the message.
   pub encryption_key: Option<EncryptionKeyId>,
   /// Populate the filesystem from a source on this filesystem
   /// provider (requires `repo` too): a git repository, or a
@@ -106,12 +114,18 @@ pub type CreateFilesystemResponse = FilesystemRecord;
   request_body(content = UpdateFilesystem),
   responses(
     (status = 200, description = "The updated filesystem", body = UpdateFilesystemResponse),
+    (status = 403, description = "Filesystem write not granted, or an admin-only field", body = mogh_error::Serror),
+    (status = 409, description = "The encryption key is archived or awaits initialization", body = mogh_error::Serror),
+    (status = 503, description = "The encryption key fails to load (its KMS / key provider cannot be reached)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn update_filesystem() {}
 
-/// Update a filesystem. Response: [UpdateFilesystemResponse].
+/// Update a filesystem. Takes write permission on the filesystem
+/// (403 otherwise); the source fields, `encryption_key` and a
+/// rename (a `name` other than the current one) take an admin
+/// (403). Response: [UpdateFilesystemResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -128,6 +142,10 @@ pub struct UpdateFilesystem {
   /// either: they separate mount specs, their parameters and hook
   /// selectors, and start the query of a `cicada://` path (400).
   /// At most 255 bytes (400).
+  ///
+  /// A rename takes an admin (403 otherwise): devices mount the
+  /// filesystem by name, so it moves the mount on every device.
+  /// Re-sending the current name is no rename.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub name: Option<String>,
   /// The default checkpointing mode
@@ -154,6 +172,7 @@ pub struct UpdateFilesystem {
   /// `unrotated_nodes` count — and sending the key again (even
   /// unchanged) rotates the remainder. Requires admin (like the
   /// environment-wide key), not just filesystem write permission.
+  /// It must be usable first, as at [CreateFilesystem] (409 / 503).
   #[serde(skip_serializing_if = "Option::is_none")]
   pub encryption_key: Option<EncryptionKeyId>,
   /// Move the source onto this filesystem provider (or, together
@@ -209,6 +228,7 @@ pub type UpdateFilesystemResponse = FilesystemRecord;
   request_body(content = RefreshFilesystem),
   responses(
     (status = 200, description = "The refreshed filesystem", body = RefreshFilesystemResponse),
+    (status = 403, description = "Admin only", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -216,7 +236,9 @@ pub fn refresh_filesystem() {}
 
 /// Fetch the filesystem's source and sync now, instead
 /// of waiting for the provider's next poll. Errors if the
-/// filesystem has no source. Admin only.
+/// filesystem has no source. The files encrypt under the
+/// filesystem's key, which must be usable before anything changes
+/// (409 / 503, as at [CreateFilesystem]). Admin only.
 /// Response: [RefreshFilesystemResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
@@ -243,6 +265,7 @@ pub type RefreshFilesystemResponse = FilesystemRecord;
   request_body(content = DeleteFilesystem),
   responses(
     (status = 200, description = "The deleted filesystem", body = DeleteFilesystemResponse),
+    (status = 403, description = "No write access to the filesystem, or it is archived and the client is not an admin", body = mogh_error::Serror),
     (status = 404, description = "Filesystem not found", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
@@ -253,7 +276,8 @@ pub fn delete_filesystem() {}
 ///
 /// An active filesystem is moved to the archive, from which it can
 /// be restored ([RestoreFilesystem]) or deleted again. Deleting an
-/// already archived filesystem removes it permanently.
+/// already archived filesystem removes it permanently, which takes
+/// an admin: anyone else's is refused (403).
 ///
 /// WARNING. Permanent deletion also deletes all nodes on the
 /// filesystem, including archived ones.
@@ -293,7 +317,8 @@ pub fn batch_delete_filesystems() {}
 ///
 /// For non-admin clients, ids without filesystem write permission
 /// are filtered out (check the response for what actually
-/// deleted). Ids matching no filesystem are ignored.
+/// deleted), and so are archived ids: only an admin purges. Ids
+/// matching no filesystem are ignored.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

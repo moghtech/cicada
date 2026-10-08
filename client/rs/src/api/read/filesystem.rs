@@ -87,12 +87,19 @@ pub type ListFilesystemsResponse = Vec<FilesystemRecord>;
   request_body(content = GetFilesystem),
   responses(
     (status = 200, description = "The requested filesystem", body = FilesystemRecord),
+    (status = 403, description = "The client is not granted the filesystem (or, scoped by policy, no such filesystem exists)", body = mogh_error::Serror),
+    (status = 404, description = "Failed to find filesystem with given parameters", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn get_filesystem() {}
 
-/// Get a specific filesystem by id or name. Response: [GetFilesystemResponse].
+/// Get a specific active filesystem by id or name.
+/// FORBIDDEN (403) unless the client may read it: to a client whose
+/// policies grant specific filesystems, a reference outside its
+/// grants is the same 403 whether or not the filesystem exists (an
+/// id it is granted stays a 404 once archived).
+/// Response: [GetFilesystemResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

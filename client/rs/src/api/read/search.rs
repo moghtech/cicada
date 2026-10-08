@@ -25,12 +25,14 @@ use crate::{
   request_body(content = Search),
   responses(
     (status = 200, description = "List of search results", body = SearchResponse),
+    (status = 403, description = "Users only", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn search() {}
 
-/// Search resources. Response: [SearchResponse].
+/// Search resources. Users only (devices are refused).
+/// Response: [SearchResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -38,7 +40,10 @@ pub fn search() {}
 #[response(SearchResponse)]
 #[error(mogh_error::Error)]
 pub struct Search {
-  /// The search keyword to match resources by name
+  /// The search keyword to match resources by name. Its whitespace
+  /// separated terms shorter than 3 characters are ignored (no name
+  /// index can serve them), and a keyword without a longer term
+  /// matches nothing: every category comes back empty.
   pub keyword: String,
 }
 
@@ -68,7 +73,7 @@ pub struct SearchResponse {
   /// for non-admin users.
   pub filesystem_providers: Vec<FilesystemProviderRecord>,
   /// Secret mappings whose name matches, narrowed to granted
-  /// environments.
+  /// environments (mappings of archived environments excluded).
   pub secret_mappings: Vec<SecretMappingRecord>,
   /// Filesystems whose name matches, narrowed to granted
   /// filesystems.

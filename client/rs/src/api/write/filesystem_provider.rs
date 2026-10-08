@@ -24,6 +24,7 @@ use crate::{
   request_body(content = CreateFilesystemProvider),
   responses(
     (status = 200, description = "The created filesystem provider", body = CreateFilesystemProviderResponse),
+    (status = 403, description = "Admin only (the host path fields take a super admin)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -49,7 +50,7 @@ pub fn create_filesystem_provider() {}
 #[response(CreateFilesystemProviderResponse)]
 #[error(mogh_error::Error)]
 pub struct CreateFilesystemProvider {
-  /// The name of the filesystem provider
+  /// The name of the filesystem provider: trimmed, and not empty (400).
   pub name: String,
   /// The kind of filesystem provider. Default: `Git`.
   pub kind: Option<FilesystemProviderKind>,
@@ -121,6 +122,7 @@ pub type CreateFilesystemProviderResponse = FilesystemProviderRecord;
   request_body(content = UpdateFilesystemProvider),
   responses(
     (status = 200, description = "The updated filesystem provider", body = UpdateFilesystemProviderResponse),
+    (status = 403, description = "Admin only (some changes take a super admin)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -237,6 +239,7 @@ pub type UpdateFilesystemProviderResponse = FilesystemProviderRecord;
   request_body(content = UpdateFilesystemProviderEncryptionKey),
   responses(
     (status = 200, description = "The updated filesystem provider", body = UpdateFilesystemProviderEncryptionKeyResponse),
+    (status = 403, description = "Admin only", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -245,7 +248,8 @@ pub fn update_filesystem_provider_encryption_key() {}
 /// Move a filesystem provider's stored inline credential onto
 /// another encryption key, re-encrypting its envelope key with
 /// the new master key. No-op for providers without a stored
-/// credential. Admin only.
+/// credential. The key must exist and be active (400 for an
+/// archived one). Admin only.
 ///
 /// Compare-and-swap on the credential it read. An
 /// [UpdateFilesystemProvider] storing a fresh credential in
@@ -280,6 +284,7 @@ pub type UpdateFilesystemProviderEncryptionKeyResponse =
   request_body(content = RotateFilesystemProviderEnvelopeKey),
   responses(
     (status = 200, description = "The updated filesystem provider", body = RotateFilesystemProviderEnvelopeKeyResponse),
+    (status = 403, description = "Admin only", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -320,6 +325,7 @@ pub type RotateFilesystemProviderEnvelopeKeyResponse =
   request_body(content = RefreshFilesystemProvider),
   responses(
     (status = 200, description = "The refreshed filesystem provider", body = RefreshFilesystemProviderResponse),
+    (status = 403, description = "Admin only", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -355,6 +361,7 @@ pub type RefreshFilesystemProviderResponse = FilesystemProviderRecord;
   request_body(content = TestFilesystemProvider),
   responses(
     (status = 200, description = "The test result", body = TestFilesystemProviderResponse),
+    (status = 403, description = "Admin only", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -404,6 +411,7 @@ pub struct TestFilesystemProviderResponse {
   request_body(content = DeleteFilesystemProvider),
   responses(
     (status = 200, description = "The deleted filesystem provider", body = DeleteFilesystemProviderResponse),
+    (status = 403, description = "Admin only", body = mogh_error::Serror),
     (status = 404, description = "Filesystem provider not found", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
@@ -420,7 +428,8 @@ pub fn delete_filesystem_provider() {}
 /// ([RestoreFilesystemProvider]) or deleted again. Deleting an
 /// already archived provider removes it permanently, releasing
 /// the sources (the filesystems become ordinary writable
-/// filesystems with their current content). Admin only.
+/// filesystems with their current content). Either way, a sync of
+/// the provider in flight finishes first. Admin only.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -446,6 +455,7 @@ pub type DeleteFilesystemProviderResponse = FilesystemProviderRecord;
   request_body(content = BatchDeleteFilesystemProviders),
   responses(
     (status = 200, description = "The deleted filesystem providers", body = [FilesystemProviderRecord]),
+    (status = 403, description = "Admin only", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -481,6 +491,7 @@ pub type BatchDeleteFilesystemProvidersResponse =
   request_body(content = RestoreFilesystemProvider),
   responses(
     (status = 200, description = "The restored filesystem provider", body = RestoreFilesystemProviderResponse),
+    (status = 403, description = "Admin only", body = mogh_error::Serror),
     (status = 404, description = "Filesystem provider not found", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
@@ -517,6 +528,7 @@ pub type RestoreFilesystemProviderResponse = FilesystemProviderRecord;
   request_body(content = BatchRestoreFilesystemProviders),
   responses(
     (status = 200, description = "The restored filesystem providers", body = [FilesystemProviderRecord]),
+    (status = 403, description = "Admin only", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]

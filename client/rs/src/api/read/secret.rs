@@ -20,6 +20,7 @@ use crate::{
   request_body(content = ListSecrets),
   responses(
     (status = 200, description = "List of secrets", body = [SecretListItem]),
+    (status = 403, description = "Users only", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -74,13 +75,18 @@ pub type ListSecretsResponse = Vec<SecretListItem>;
   request_body(content = GetSecret),
   responses(
     (status = 200, description = "The secret", body = GetSecretResponse),
-    (status = 404, description = "Failed to find secret with given id", body = mogh_error::Serror),
+    (status = 403, description = "The secret's environment is not granted", body = mogh_error::Serror),
+    (status = 404, description = "Failed to find secret with given id (or it is archived, to a non admin)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror),
   ),
 )]
 pub fn get_secret() {}
 
-/// Get a secret. Response: [SecretEntity].
+/// Get a secret, with its decrypted data. FORBIDDEN unless the
+/// client may read secrets in the secret's environment. An archived
+/// secret, or one in an archived environment, is served to admins
+/// only: to anyone else it is the 404 of a missing one.
+/// Response: [SecretEntity].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -106,7 +112,8 @@ pub type GetSecretResponse = SecretEntity;
   request_body(content = GetSecretInfo),
   responses(
     (status = 200, description = "The secret info", body = GetSecretInfoResponse),
-    (status = 404, description = "Failed to find secret with given id", body = mogh_error::Serror),
+    (status = 403, description = "Not a user client, or the environment is not granted", body = mogh_error::Serror),
+    (status = 404, description = "Failed to find secret with given id (or it is archived, to a non admin)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror),
   ),
 )]
@@ -114,10 +121,10 @@ pub fn get_secret_info() {}
 
 /// Get a secret's list info (name, environment, encryption key) by
 /// id, without fetching or decrypting its data, for rendering
-/// references cheaply. Visible to any authenticated client, like
-/// [ListSecrets]. Response: [GetSecretInfoResponse].
-/// Users only (devices are refused); FORBIDDEN unless the client
-/// may read secrets in the secret's environment.
+/// references cheaply. Users only (devices are refused), like
+/// [ListSecrets]; FORBIDDEN unless the client may read secrets in
+/// the secret's environment. Archived secrets are admins only, as
+/// on [GetSecret]. Response: [GetSecretInfoResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -205,14 +212,19 @@ pub fn get_environment_env_file() {}
 /// secret mappings are included (see `local_only`), with
 /// interpolation's priority: within an environment local secrets
 /// outrank the mapping chain (in position order), and the
-/// environments are applied in order — when several hold the same
-/// secret name, the later environment's entry (value and
-/// description) wins. A secret's description is written as `#`
+/// expanded environments are applied in order — when several hold
+/// the same secret name, the later environment's entry (value and
+/// description) wins. The expansion keeps each environment once,
+/// where it first appears, so a child always wins over its
+/// ancestors, even one listed after it. A secret's description is written as `#`
 /// comment lines directly above its entry (one line per
 /// description line); mapping entries carry the mapping's name as
 /// description, and inherited entries are annotated
-/// `via environment '<path>'` above their own description. Values
-/// needing it are double quoted, with `\n` style escapes. A
+/// `via environment '<path>'` above their own description. A value
+/// containing `$` is single quoted, which Compose, systemd and
+/// dotenv libraries read literally (no `$NAME` substitution),
+/// unless it holds a `'` or a line break; other values needing it
+/// are double quoted, with `\n` style escapes. A
 /// single environment's `local_only` file round trips through
 /// [UpdateEnvironmentEnvFile](crate::api::write::UpdateEnvironmentEnvFile)
 /// without changes. Response: [GetEnvironmentEnvFileResponse].
@@ -226,7 +238,9 @@ pub struct GetEnvironmentEnvFile {
   /// The environments to export, each by id or path (`app/prod`),
   /// applied in order: later environments win on secret name
   /// collisions. Each is expanded to its ancestor chain (root
-  /// first) beneath it. Must not be empty.
+  /// first) beneath it, each environment kept once, where it first
+  /// appears: a child always wins over its ancestors, even one
+  /// listed after it. Must not be empty.
   pub environments: Vec<String>,
   /// Only export the requested environments' own local secrets,
   /// leaving out entries resolved through secret mappings and
@@ -268,7 +282,7 @@ pub fn get_environment_secrets() {}
 /// same merge as [GetEnvironmentEnvFile] (each environment
 /// expanded to its ancestor chain, mapping entries included, local
 /// secrets outranking them, later environments winning
-/// collisions) without the `.env` rendering, so values
+/// collisions, a child always over its ancestors) without the `.env` rendering, so values
 /// arrive verbatim. For consumers that deliver secrets as
 /// individual files (the periphery secret directory mount) or
 /// otherwise need name / value pairs rather than a dotenv file.
@@ -284,7 +298,9 @@ pub struct GetEnvironmentSecrets {
   /// The environments to export, each by id or path (`app/prod`),
   /// applied in order: later environments win on secret name
   /// collisions. Each is expanded to its ancestor chain (root
-  /// first) beneath it. Must not be empty.
+  /// first) beneath it, each environment kept once, where it first
+  /// appears: a child always wins over its ancestors, even one
+  /// listed after it. Must not be empty.
   pub environments: Vec<String>,
   /// Only export the requested environments' own local secrets,
   /// leaving out entries resolved through secret mappings and

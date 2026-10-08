@@ -23,6 +23,7 @@ use crate::{
   request_body(content = CreateSecretProvider),
   responses(
     (status = 200, description = "The created secret provider", body = CreateSecretProviderResponse),
+    (status = 403, description = "Admin only (`token_path` takes a super admin)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -47,7 +48,7 @@ pub fn create_secret_provider() {}
 #[response(CreateSecretProviderResponse)]
 #[error(mogh_error::Error)]
 pub struct CreateSecretProvider {
-  /// The name of the secret provider
+  /// The name of the secret provider: trimmed, and not empty (400).
   pub name: String,
   /// The kind of secret provider
   pub kind: SecretProviderKind,
@@ -124,6 +125,7 @@ pub type CreateSecretProviderResponse = SecretProviderRecord;
   request_body(content = UpdateSecretProvider),
   responses(
     (status = 200, description = "The updated secret provider", body = UpdateSecretProviderResponse),
+    (status = 403, description = "Admin only (some changes take a super admin)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -228,6 +230,7 @@ pub type UpdateSecretProviderResponse = SecretProviderRecord;
   request_body(content = UpdateSecretProviderEncryptionKey),
   responses(
     (status = 200, description = "The updated secret provider", body = UpdateSecretProviderEncryptionKeyResponse),
+    (status = 403, description = "Admin only", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -235,7 +238,8 @@ pub fn update_secret_provider_encryption_key() {}
 
 /// Move a secret provider's stored inline credential onto another
 /// encryption key, re-encrypting its envelope key with the new
-/// master key. No-op for providers using `token_path`. Admin only.
+/// master key. No-op for providers using `token_path`. The key must
+/// exist and be active (400 for an archived one). Admin only.
 ///
 /// Compare-and-swap on the credential it read: an
 /// [UpdateSecretProvider] storing a fresh credential in between
@@ -270,6 +274,7 @@ pub type UpdateSecretProviderEncryptionKeyResponse =
   request_body(content = RotateSecretProviderEnvelopeKey),
   responses(
     (status = 200, description = "The updated secret provider", body = RotateSecretProviderEnvelopeKeyResponse),
+    (status = 403, description = "Admin only", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -310,6 +315,7 @@ pub type RotateSecretProviderEnvelopeKeyResponse =
   request_body(content = TestSecretProvider),
   responses(
     (status = 200, description = "The test result", body = TestSecretProviderResponse),
+    (status = 403, description = "Admin only", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -348,6 +354,7 @@ pub struct TestSecretProviderResponse {}
   request_body(content = DeleteSecretProvider),
   responses(
     (status = 200, description = "The deleted secret provider", body = DeleteSecretProviderResponse),
+    (status = 403, description = "Admin only", body = mogh_error::Serror),
     (status = 404, description = "Secret provider not found", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
@@ -387,6 +394,7 @@ pub type DeleteSecretProviderResponse = SecretProviderRecord;
   request_body(content = BatchDeleteSecretProviders),
   responses(
     (status = 200, description = "The deleted secret providers", body = [SecretProviderRecord]),
+    (status = 403, description = "Admin only", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -422,6 +430,7 @@ pub type BatchDeleteSecretProvidersResponse =
   request_body(content = RestoreSecretProvider),
   responses(
     (status = 200, description = "The restored secret provider", body = RestoreSecretProviderResponse),
+    (status = 403, description = "Admin only", body = mogh_error::Serror),
     (status = 404, description = "Secret provider not found", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
@@ -458,6 +467,7 @@ pub type RestoreSecretProviderResponse = SecretProviderRecord;
   request_body(content = BatchRestoreSecretProviders),
   responses(
     (status = 200, description = "The restored secret providers", body = [SecretProviderRecord]),
+    (status = 403, description = "Admin only", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]

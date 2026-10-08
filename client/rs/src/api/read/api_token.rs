@@ -47,6 +47,7 @@ pub struct GetApiTokenInfo {}
   request_body(content = ListApiTokens),
   responses(
     (status = 200, description = "List of api tokens", body = [ApiTokenRecord]),
+    (status = 403, description = "Users only", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -57,6 +58,7 @@ pub fn list_api_tokens() {}
 /// lazily, so they are never listed; a revoked token is deleted
 /// outright. The token strings themselves are returned exactly
 /// once at mint time and cannot be listed.
+/// Users only (devices are refused).
 /// Response: [ListApiTokensResponse].
 #[typeshare]
 #[derive(Debug, Clone, Default, Serialize, Deserialize, Resolve)]

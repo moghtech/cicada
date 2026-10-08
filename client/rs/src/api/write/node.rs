@@ -21,12 +21,19 @@ use crate::{
   request_body(content = CreateNode),
   responses(
     (status = 200, description = "The created node", body = CreateNodeResponse),
+    (status = 409, description = "The encryption key is archived or awaits initialization", body = mogh_error::Serror),
+    (status = 503, description = "The encryption key fails to load (its KMS / key provider cannot be reached)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn create_node() {}
 
-/// Create filesystem node. Response: [CreateNodeResponse].
+/// Create filesystem node. A file's data encrypts under the
+/// filesystem's key, which must be usable first, so no file is
+/// left without data: 409 for an archived key or one awaiting
+/// initialization, 503 for one failing to load (its KMS / key
+/// provider cannot be reached), the reason in the message.
+/// Response: [CreateNodeResponse].
 #[typeshare]
 #[derive(Debug, Clone, Default, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -51,9 +58,11 @@ pub struct CreateNode {
   pub name: String,
   /// The file permission integer.
   /// Usually represented as octet like 0o644.
-  /// If not provided, will use defaults:
-  /// - Folder: 0o755
-  /// - File: 0o644
+  /// If not provided, tmpfs mounts deliver the node private to
+  /// their owner (FUSE mounts show 0o755 / 0o644, and let in only
+  /// their own uids):
+  /// - Folder: 0o700
+  /// - File: 0o600
   pub perm: Option<u16>,
   /// The kind of node.
   /// - Folder
@@ -91,8 +100,11 @@ pub struct CreateNode {
   /// Whether to interpolate secrets into returned file contents
   #[serde(default)]
   pub interpolated: bool,
-  /// The secret environments to interpolate, applied in order.
-  /// On name collisions, later environments win.
+  /// The secret environments to interpolate, applied in order:
+  /// later environments win on name collisions. Each is expanded
+  /// to its ancestors first (root first, each environment kept
+  /// once, where it first appears), so a child always wins over
+  /// its ancestors, even one listed after it.
   /// The client must be granted every environment by policy.
   #[serde(default)]
   pub environments: Vec<String>,
@@ -116,12 +128,16 @@ pub type CreateNodeResponse = NodeEntity;
   request_body(content = UpdateNode),
   responses(
     (status = 200, description = "The updated node", body = UpdateNodeResponse),
+    (status = 400, description = "The node is archived, or on an archived filesystem: restore it first", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn update_node() {}
 
 /// Update a filesystem node. Response: [UpdateNodeResponse].
+///
+/// An archived node, or a node on an archived filesystem, is a 400:
+/// restore it first.
 #[typeshare]
 #[derive(Debug, Clone, Default, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -146,9 +162,11 @@ pub struct UpdateNode {
   pub name: Option<String>,
   /// The file permission integer.
   /// Usually represented as octet like 0o644.
-  /// If not provided, will use defaults:
-  /// - Folder: 0o755
-  /// - File: 0o644
+  /// If not provided, tmpfs mounts deliver the node private to
+  /// their owner (FUSE mounts show 0o755 / 0o644, and let in only
+  /// their own uids):
+  /// - Folder: 0o700
+  /// - File: 0o600
   #[serde(skip_serializing_if = "Option::is_none")]
   pub perm: Option<u16>,
   /// The file checkpointing mode
@@ -168,8 +186,11 @@ pub struct UpdateNode {
   /// Whether to interpolate secrets into returned file contents
   #[serde(skip_serializing_if = "Option::is_none")]
   pub interpolated: Option<bool>,
-  /// The secret environments to interpolate, applied in order.
-  /// On name collisions, later environments win.
+  /// The secret environments to interpolate, applied in order:
+  /// later environments win on name collisions. Each is expanded
+  /// to its ancestors first (root first, each environment kept
+  /// once, where it first appears), so a child always wins over
+  /// its ancestors, even one listed after it.
   /// The client must be granted every environment by policy.
   #[serde(default)]
   pub environments: Vec<String>,
@@ -189,6 +210,7 @@ pub type UpdateNodeResponse = NodeEntity;
   request_body(content = UpdateNodeData),
   responses(
     (status = 200, description = "The updated node", body = UpdateNodeDataResponse),
+    (status = 400, description = "The node is archived, or on an archived filesystem: restore it first", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -196,7 +218,9 @@ pub fn update_node_data() {}
 
 /// Update a filesystem node's encrypted data. Response: [UpdateNodeDataResponse].
 ///
-/// Only files hold data: the request is a 400 on a folder.
+/// Only files hold data: the request is a 400 on a folder. An
+/// archived file, or a file on an archived filesystem, is a 400
+/// too: restore it first.
 #[typeshare]
 #[derive(Debug, Clone, Default, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -223,8 +247,11 @@ pub struct UpdateNodeData {
   /// Whether to interpolate secrets into returned file contents
   #[serde(default)]
   pub interpolated: bool,
-  /// The secret environments to interpolate, applied in order.
-  /// On name collisions, later environments win.
+  /// The secret environments to interpolate, applied in order:
+  /// later environments win on name collisions. Each is expanded
+  /// to its ancestors first (root first, each environment kept
+  /// once, where it first appears), so a child always wins over
+  /// its ancestors, even one listed after it.
   /// The client must be granted every environment by policy.
   #[serde(default)]
   pub environments: Vec<String>,
@@ -244,6 +271,7 @@ pub type UpdateNodeDataResponse = NodeEntity;
   request_body(content = UpdateNodeDataBytes),
   responses(
     (status = 200, description = "The updated node", body = UpdateNodeDataBytesResponse),
+    (status = 404, description = "No active file with the inode on the filesystem", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -256,7 +284,17 @@ pub fn update_node_data_bytes() {}
 /// Only files hold data: the request is a 400 on a folder. File
 /// contents are text: a write leaving them invalid UTF-8 (binary
 /// data, or a chunk ending inside a multi-byte character) is a 400
-/// too, and nothing is stored.
+/// too, and nothing is stored. A file whose encryption key awaits
+/// initialization is a 409: the contents to write into cannot be
+/// read. The inode addresses active files only: an archived one is
+/// a 404, and one archived while the write runs a 400.
+///
+/// The chunk is spliced into the file's current contents and the
+/// whole file written back, as a compare-and-swap on the contents
+/// read: a write landing on the file in between (another device or
+/// client) is never dropped. The splice is redone on the newer
+/// contents, and a file that keeps changing is a 409 after a few
+/// attempts; retry.
 #[typeshare]
 #[derive(Debug, Clone, Default, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -287,8 +325,11 @@ pub struct UpdateNodeDataBytes {
   /// Whether to interpolate secrets into returned file contents
   #[serde(default)]
   pub interpolated: bool,
-  /// The secret environments to interpolate, applied in order.
-  /// On name collisions, later environments win.
+  /// The secret environments to interpolate, applied in order:
+  /// later environments win on name collisions. Each is expanded
+  /// to its ancestors first (root first, each environment kept
+  /// once, where it first appears), so a child always wins over
+  /// its ancestors, even one listed after it.
   /// The client must be granted every environment by policy.
   #[serde(default)]
   pub environments: Vec<String>,
@@ -308,6 +349,7 @@ pub type UpdateNodeDataBytesResponse = NodeEntity;
   request_body(content = RotateNodeEnvelopeKey),
   responses(
     (status = 200, description = "The updated node", body = RotateNodeEnvelopeKeyResponse),
+    (status = 400, description = "The node is archived, or on an archived filesystem: restore it first", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -316,7 +358,8 @@ pub fn rotate_node_envelope_key() {}
 /// Rotate a filesystem node's envelope encryption key. Compare-and-swap
 /// on the envelope it read: a content write (or re-key) committed in
 /// between makes this fail with 409 rather than reverting it; retry.
-/// Response: [RotateNodeEnvelopeKeyResponse].
+/// An archived node, or a node on an archived filesystem, is a 400:
+/// restore it first. Response: [RotateNodeEnvelopeKeyResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -329,8 +372,11 @@ pub struct RotateNodeEnvelopeKey {
   /// Whether to interpolate secrets into returned file contents
   #[serde(default)]
   pub interpolated: bool,
-  /// The secret environments to interpolate, applied in order.
-  /// On name collisions, later environments win.
+  /// The secret environments to interpolate, applied in order:
+  /// later environments win on name collisions. Each is expanded
+  /// to its ancestors first (root first, each environment kept
+  /// once, where it first appears), so a child always wins over
+  /// its ancestors, even one listed after it.
   /// The client must be granted every environment by policy.
   #[serde(default)]
   pub environments: Vec<String>,
@@ -389,8 +435,11 @@ pub struct MoveNode {
   pub parent: Option<U64>,
   /// Whether to interpolate secrets into returned file contents
   pub interpolated: Option<bool>,
-  /// The secret environments to interpolate, applied in order.
-  /// On name collisions, later environments win.
+  /// The secret environments to interpolate, applied in order:
+  /// later environments win on name collisions. Each is expanded
+  /// to its ancestors first (root first, each environment kept
+  /// once, where it first appears), so a child always wins over
+  /// its ancestors, even one listed after it.
   /// The client must be granted every environment by policy.
   #[serde(default)]
   pub environments: Vec<String>,
@@ -456,6 +505,7 @@ pub type CopyNodeResponse = NodeEntity;
   request_body(content = DeleteNode),
   responses(
     (status = 200, description = "The deleted nodes", body = [NodeEntity]),
+    (status = 403, description = "No write access to the filesystem, or the node is archived and the client is not an admin", body = mogh_error::Serror),
     (status = 404, description = "Node not found", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
@@ -467,7 +517,8 @@ pub fn delete_node() {}
 /// An active node is moved to the archive (folders take their whole
 /// subtree along, unless `move_children` is passed), from which it
 /// can be restored ([RestoreNode]) or deleted again. Deleting an
-/// already archived node removes it (and its subtree) permanently.
+/// already archived node removes it (and its subtree) permanently,
+/// which takes an admin: anyone else's is refused (403).
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -489,8 +540,11 @@ pub struct DeleteNode {
   /// Whether to interpolate secrets into returned file contents
   #[serde(default)]
   pub interpolated: bool,
-  /// The secret environments to interpolate, applied in order.
-  /// On name collisions, later environments win.
+  /// The secret environments to interpolate, applied in order:
+  /// later environments win on name collisions. Each is expanded
+  /// to its ancestors first (root first, each environment kept
+  /// once, where it first appears), so a child always wins over
+  /// its ancestors, even one listed after it.
   /// The client must be granted every environment by policy.
   #[serde(default)]
   pub environments: Vec<String>,
@@ -521,9 +575,10 @@ pub fn batch_delete_nodes() {}
 ///
 /// For non-admin clients, ids without filesystem write permission
 /// are filtered out (check the response for what actually
-/// deleted). Any other failure — an unknown id, or an active node
-/// on a provider-managed filesystem — refuses the whole request
-/// before anything is deleted.
+/// deleted), and so are archived ids: only an admin purges. Any
+/// other failure — an unknown id, or an active node on a
+/// provider-managed filesystem — refuses the whole request before
+/// anything is deleted.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -536,8 +591,11 @@ pub struct BatchDeleteNodes {
   /// Whether to interpolate secrets into returned file contents
   #[serde(default)]
   pub interpolated: bool,
-  /// The secret environments to interpolate, applied in order.
-  /// On name collisions, later environments win.
+  /// The secret environments to interpolate, applied in order:
+  /// later environments win on name collisions. Each is expanded
+  /// to its ancestors first (root first, each environment kept
+  /// once, where it first appears), so a child always wins over
+  /// its ancestors, even one listed after it.
   /// The client must be granted every environment by policy.
   #[serde(default)]
   pub environments: Vec<String>,
@@ -584,8 +642,11 @@ pub struct RestoreNode {
   /// Whether to interpolate secrets into returned file contents
   #[serde(default)]
   pub interpolated: bool,
-  /// The secret environments to interpolate, applied in order.
-  /// On name collisions, later environments win.
+  /// The secret environments to interpolate, applied in order:
+  /// later environments win on name collisions. Each is expanded
+  /// to its ancestors first (root first, each environment kept
+  /// once, where it first appears), so a child always wins over
+  /// its ancestors, even one listed after it.
   /// The client must be granted every environment by policy.
   #[serde(default)]
   pub environments: Vec<String>,
@@ -635,8 +696,11 @@ pub struct BatchRestoreNodes {
   /// Whether to interpolate secrets into returned file contents
   #[serde(default)]
   pub interpolated: bool,
-  /// The secret environments to interpolate, applied in order.
-  /// On name collisions, later environments win.
+  /// The secret environments to interpolate, applied in order:
+  /// later environments win on name collisions. Each is expanded
+  /// to its ancestors first (root first, each environment kept
+  /// once, where it first appears), so a child always wins over
+  /// its ancestors, even one listed after it.
   /// The client must be granted every environment by policy.
   #[serde(default)]
   pub environments: Vec<String>,
@@ -677,8 +741,9 @@ pub struct SyncFilesystemFile {
   /// under the filesystem's encryption key.
   pub data: String,
   /// The file permission integer, usually represented as octal
-  /// like 0o644. Unset means the file default (0o644): syncing a
-  /// file without a perm clears an explicit one.
+  /// like 0o644. Unset means the file default (delivered 0o600 by
+  /// tmpfs mounts): syncing a file without a perm clears an
+  /// explicit one.
   pub perm: Option<u16>,
   /// The file's interpolation mode. Unset means `Inherit` (from
   /// the filesystem option): syncing a file without a mode resets
@@ -702,7 +767,14 @@ pub struct SyncFilesystemFile {
 /// the usual archive-before-delete semantics.
 ///
 /// Filesystems populated by a filesystem provider refuse the sync
-/// (400): their files change through the source.
+/// (400): their files change through the source. Creates encrypt
+/// under the filesystem's key, which must be usable before any
+/// write (409 / 503, as at [CreateNode]).
+///
+/// The changes are written in chunks of up to 256 nodes, each in
+/// one transaction: a failure part way keeps (and audits) the
+/// chunks written before it, and the next sync applies what is
+/// still missing.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

@@ -31,12 +31,14 @@ use crate::{
   request_body(content = ListEncryptionKeys),
   responses(
     (status = 200, description = "List of encryption keys", body = [EncryptionKeyEntity]),
+    (status = 403, description = "Users only", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn list_encryption_keys() {}
 
-/// List encryption keys. Response: [ListEncryptionKeysResponse].
+/// List encryption keys. Users only (devices are refused).
+/// Response: [ListEncryptionKeysResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -81,6 +83,7 @@ pub type ListEncryptionKeysResponse = Vec<EncryptionKeyEntity>;
   request_body(content = ListArchivedEncryptionKeys),
   responses(
     (status = 200, description = "List of archived encryption keys", body = [EncryptionKeyEntity]),
+    (status = 403, description = "Admin only", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -122,13 +125,16 @@ pub type ListArchivedEncryptionKeysResponse =
   request_body(content = GetEncryptionKey),
   responses(
     (status = 200, description = "The encryption key", body = GetEncryptionKeyResponse),
-    (status = 404, description = "Failed to find encryption key with given id", body = mogh_error::Serror),
+    (status = 403, description = "Users only", body = mogh_error::Serror),
+    (status = 404, description = "Failed to find encryption key with given id (or it is archived, to a non admin)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror),
   ),
 )]
 pub fn get_encryption_key() {}
 
-/// Get an encryption key. Response: [EncryptionKeyEntity].
+/// Get an encryption key. Users only (devices are refused).
+/// An archived key is served to admins only: to anyone else it is
+/// the 404 of a missing one. Response: [EncryptionKeyEntity].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -154,6 +160,7 @@ pub type GetEncryptionKeyResponse = EncryptionKeyEntity;
   request_body(content = GetEncryptionKeyUsage),
   responses(
     (status = 200, description = "The encryption key usage", body = GetEncryptionKeyUsageResponse),
+    (status = 403, description = "Admin only", body = mogh_error::Serror),
     (status = 404, description = "Failed to find encryption key with given id", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror),
   ),
@@ -223,7 +230,7 @@ pub struct GetEncryptionKeyUsageResponse {
   request_body(content = WrapKey),
   responses(
     (status = 200, description = "The wrapped blob", body = WrapKeyResponse),
-    (status = 403, description = "The key does not hold the kms flag", body = mogh_error::Serror),
+    (status = 403, description = "Not a user client, or the key does not hold the kms flag", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -236,11 +243,11 @@ pub fn wrap_key() {}
 /// rests on this Core, and the blob is only usable through
 /// [UnwrapKey] with the same key.
 ///
-/// Any enabled user may call this naming a flagged key; a key
-/// without the flag is refused (403), an archived one too (409 by
-/// id; names address active keys, so its name is 404 — either way
-/// wrap / unwrap resume on restore). Every call is audited against
-/// the key.
+/// Any enabled user may call this naming a flagged key (devices
+/// are refused, 403); a key without the flag is refused (403), an
+/// archived one too (409 by id; names address active keys, so its
+/// name is 404 — either way wrap / unwrap resume on restore).
+/// Every call is audited against the key.
 /// Response: [WrapKeyResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
@@ -284,7 +291,7 @@ pub struct WrapKeyResponse {
   request_body(content = UnwrapKey),
   responses(
     (status = 200, description = "The unwrapped key material", body = UnwrapKeyResponse),
-    (status = 403, description = "The key does not hold the kms flag", body = mogh_error::Serror),
+    (status = 403, description = "Not a user client, or the key does not hold the kms flag", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -292,8 +299,8 @@ pub fn unwrap_key() {}
 
 /// Unwrap a [WrapKey] blob back into the key material, under the
 /// same encryption key (and `context`) that wrapped it. The same
-/// gates as [WrapKey]: any enabled user, the `kms` flag, active
-/// key, every call audited against the key.
+/// gates as [WrapKey]: any enabled user (no device), the `kms`
+/// flag, active key, every call audited against the key.
 /// Response: [UnwrapKeyResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]

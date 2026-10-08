@@ -19,12 +19,14 @@ use crate::{
   request_body(content = ListKeyProviders),
   responses(
     (status = 200, description = "List of key providers", body = [KeyProviderRecord]),
+    (status = 403, description = "Users only", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn list_key_providers() {}
 
-/// List key providers. Response: [ListKeyProvidersResponse].
+/// List key providers. Users only (devices are refused).
+/// Response: [ListKeyProvidersResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -65,6 +67,7 @@ pub type ListKeyProvidersResponse = Vec<KeyProviderRecord>;
   request_body(content = ListArchivedKeyProviders),
   responses(
     (status = 200, description = "List of archived key providers", body = [KeyProviderRecord]),
+    (status = 403, description = "Admin only", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -105,13 +108,17 @@ pub type ListArchivedKeyProvidersResponse = Vec<KeyProviderRecord>;
   request_body(content = GetKeyProvider),
   responses(
     (status = 200, description = "The key provider", body = GetKeyProviderResponse),
-    (status = 404, description = "Failed to find key provider with given id", body = mogh_error::Serror),
+    (status = 403, description = "Users only", body = mogh_error::Serror),
+    (status = 404, description = "Failed to find key provider with given id (or it is archived, to a non admin)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror),
   ),
 )]
 pub fn get_key_provider() {}
 
-/// Get a key provider. Response: [GetKeyProviderResponse].
+/// Get a key provider. Users only (devices are refused).
+/// An archived provider is served to admins only: to anyone else
+/// it is the 404 of a missing one.
+/// Response: [GetKeyProviderResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

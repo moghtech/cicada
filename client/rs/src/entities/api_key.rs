@@ -8,7 +8,7 @@ use crate::entities::{Iso8601Timestamp, user::UserId};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct ApiKeyRecord {
-  /// The unique user login id
+  /// The unique api key id
   pub id: ApiKeyId,
   /// The user which this api key is for
   pub user: UserId,

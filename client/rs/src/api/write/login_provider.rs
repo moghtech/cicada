@@ -17,6 +17,7 @@ use crate::{
   request_body(content = RotateLoginProviderEnvelopeKey),
   responses(
     (status = 200, description = "The updated login provider", body = RotateLoginProviderEnvelopeKeyResponse),
+    (status = 403, description = "Super admin only", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]

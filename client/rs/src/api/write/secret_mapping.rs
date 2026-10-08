@@ -24,6 +24,7 @@ use crate::{
   request_body(content = CreateSecretMapping),
   responses(
     (status = 200, description = "The created secret mapping", body = CreateSecretMappingResponse),
+    (status = 403, description = "Admin only", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -42,7 +43,8 @@ pub fn create_secret_mapping() {}
 #[error(mogh_error::Error)]
 pub struct CreateSecretMapping {
   /// The name of the secret mapping.
-  /// Must be unique within its environment.
+  /// Must be unique within its environment. Trimmed; empty or
+  /// longer than 255 bytes is refused (400).
   pub name: String,
   /// The environment this mapping serves.
   pub environment: EnvironmentId,
@@ -83,13 +85,19 @@ pub type CreateSecretMappingResponse = SecretMappingRecord;
   request_body(content = UpdateSecretMapping),
   responses(
     (status = 200, description = "The updated secret mapping", body = UpdateSecretMappingResponse),
+    (status = 403, description = "Admin only", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn update_secret_mapping() {}
 
 /// Update a secret mapping. Fields left null are unchanged.
-/// Updating drops the mapping's cached values. Admin only.
+/// Changing the provider, mode or path verifies the result against
+/// the remote store before it is stored, exactly as
+/// [CreateSecretMapping] does (a failure is a 400 and changes
+/// nothing); the other fields, and those three left null or sent
+/// with their current value, never reach the remote. Updating drops
+/// the mapping's cached values. Admin only.
 /// Response: [UpdateSecretMappingResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
@@ -100,10 +108,12 @@ pub fn update_secret_mapping() {}
 pub struct UpdateSecretMapping {
   /// The secret mapping ID
   pub id: SecretMappingId,
-  /// The name of the secret mapping
+  /// Rename the secret mapping. Trimmed; empty or longer than 255
+  /// bytes is refused (400).
   #[serde(skip_serializing_if = "Option::is_none")]
   pub name: Option<String>,
-  /// Move the mapping into another environment.
+  /// Move the mapping into another environment, by id or path
+  /// (`app/prod`). The mapping stores its id.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub environment: Option<EnvironmentId>,
   /// Move the mapping onto another secret provider.
@@ -141,6 +151,7 @@ pub type UpdateSecretMappingResponse = SecretMappingRecord;
   request_body(content = TestSecretMapping),
   responses(
     (status = 200, description = "The test result", body = TestSecretMappingResponse),
+    (status = 403, description = "Admin only", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -181,6 +192,7 @@ pub struct TestSecretMappingResponse {
   request_body(content = DeleteSecretMapping),
   responses(
     (status = 200, description = "The deleted secret mapping", body = DeleteSecretMappingResponse),
+    (status = 403, description = "Admin only", body = mogh_error::Serror),
     (status = 404, description = "Secret mapping not found", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
@@ -216,6 +228,7 @@ pub type DeleteSecretMappingResponse = SecretMappingRecord;
   request_body(content = BatchDeleteSecretMappings),
   responses(
     (status = 200, description = "The deleted secret mappings", body = [SecretMappingRecord]),
+    (status = 403, description = "Admin only", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]

@@ -2,8 +2,8 @@ use serde::{Deserialize, Serialize};
 use typeshare::typeshare;
 
 use crate::entities::{
-  EncryptedData, Iso8601Timestamp, encryption_key::EncryptionKeyId,
-  node::NodeId, secret::SecretId,
+  Iso8601Timestamp, encryption_key::EncryptionKeyId, node::NodeId,
+  secret::SecretId,
 };
 
 /// Checkpoints queryable as a list
@@ -56,32 +56,6 @@ pub struct CheckpointEntity {
   pub updated_at: Iso8601Timestamp,
 }
 
-/// Checkpoints stored on the database, with encrypted data. Core's
-/// own row type: no api request returns it (they return
-/// [CheckpointEntity] and the list items), so it is neither
-/// typeshared nor in the OpenAPI schema.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CheckpointRecord {
-  /// The unique checkpoint id
-  pub id: CheckpointId,
-  /// The associated node or secret
-  pub target: CheckpointTarget,
-  /// The optional name of the checkpoint
-  pub name: String,
-  /// The optional description for the checkpoint
-  pub description: String,
-  /// The master encryption key for this secret, if set.
-  /// If this is not null while data is, it means
-  /// the encryption key is not initialized.
-  pub encryption_key: EncryptionKeyId,
-  /// Data associated with the checkpoint.
-  pub data: EncryptedData,
-  /// Created at as ISO8601 timestamp.
-  pub created_at: Iso8601Timestamp,
-  /// Updated at as ISO8601 timestamp.
-  pub updated_at: Iso8601Timestamp,
-}
-
 #[typeshare(serialized_as = "string")]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -96,15 +70,6 @@ crate::resource_id!(CheckpointId, "ckpt");
 pub enum CheckpointTarget {
   Node(NodeId),
   Secret(SecretId),
-}
-
-impl CheckpointTarget {
-  pub fn associated_data(&self) -> &String {
-    match self {
-      CheckpointTarget::Node(id) => &id.0,
-      CheckpointTarget::Secret(id) => &id.0,
-    }
-  }
 }
 
 /// The sortable [crate::api::read::ListCheckpoints] columns. The

@@ -20,12 +20,14 @@ use crate::{
   request_body(content = CreateOnboardingKey),
   responses(
     (status = 200, description = "The created onboarding key", body = CreateOnboardingKeyResponse),
+    (status = 403, description = "Admin only", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn create_onboarding_key() {}
 
-/// Create an onboarding key. Response: [CreateOnboardingKeyResponse].
+/// Create an onboarding key. Admin only.
+/// Response: [CreateOnboardingKeyResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -33,7 +35,8 @@ pub fn create_onboarding_key() {}
 #[response(CreateOnboardingKeyResponse)]
 #[error(mogh_error::Error)]
 pub struct CreateOnboardingKey {
-  /// The name of the onboarding_key
+  /// The name of the onboarding key. Stored trimmed; empty or over
+  /// 255 bytes is refused (400 Bad Request).
   pub name: String,
   /// Optionally specify an existing private key (an Ed25519 key:
   /// pkcs8, or 32 characters or fewer used as the key itself),
@@ -55,7 +58,8 @@ pub struct CreateOnboardingKey {
   #[serde(default)]
   pub device_key_max_age_secs: U64,
   /// Devices which onboard using this key will automatically
-  /// get these groups.
+  /// get these groups. Stored trimmed, without empty or repeated
+  /// groups.
   pub groups: Option<Vec<String>>,
   /// Source ip whitelist: CIDR ranges (`10.0.0.0/8`) or bare ips
   /// from which requests presenting this key are accepted.
@@ -90,12 +94,14 @@ pub struct CreateOnboardingKeyResponse {
   request_body(content = UpdateOnboardingKey),
   responses(
     (status = 200, description = "The updated onboarding key", body = UpdateOnboardingKeyResponse),
+    (status = 403, description = "Admin only", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn update_onboarding_key() {}
 
-/// Update an onboarding key. Response: [UpdateOnboardingKeyResponse].
+/// Update an onboarding key. Admin only.
+/// Response: [UpdateOnboardingKeyResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -105,7 +111,8 @@ pub fn update_onboarding_key() {}
 pub struct UpdateOnboardingKey {
   /// The onboarding_key ID
   pub id: OnboardingKeyId,
-  /// The name of the onboarding key
+  /// The name of the onboarding key, under [CreateOnboardingKey]'s
+  /// rule.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub name: Option<String>,
   /// The onboarding key public key: an Ed25519 key, PEM or base64
@@ -116,7 +123,7 @@ pub struct UpdateOnboardingKey {
   #[serde(skip_serializing_if = "Option::is_none")]
   pub enabled: Option<bool>,
   /// Devices which onboard using this key will automatically
-  /// get these groups.
+  /// get these groups, normalized like [CreateOnboardingKey]'s.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub groups: Option<Vec<String>>,
   /// Source ip whitelist: CIDR ranges (`10.0.0.0/8`) or bare ips
@@ -146,13 +153,15 @@ pub type UpdateOnboardingKeyResponse = OnboardingKeyRecord;
   request_body(content = DeleteOnboardingKey),
   responses(
     (status = 200, description = "The deleted onboarding key", body = DeleteOnboardingKeyResponse),
+    (status = 403, description = "Admin only", body = mogh_error::Serror),
     (status = 404, description = "OnboardingKey not found", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn delete_onboarding_key() {}
 
-/// Delete a onboarding_key. Response: [DeleteOnboardingKeyResponse].
+/// Delete an onboarding key. Admin only.
+/// Response: [DeleteOnboardingKeyResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -178,12 +187,14 @@ pub type DeleteOnboardingKeyResponse = OnboardingKeyRecord;
   request_body(content = BatchDeleteOnboardingKeys),
   responses(
     (status = 200, description = "The deleted onboarding keys", body = [OnboardingKeyRecord]),
+    (status = 403, description = "Admin only", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn batch_delete_onboarding_keys() {}
 
-/// Batch delete onboarding keys. Response: [BatchDeleteOnboardingKeysResponse].
+/// Batch delete onboarding keys. Admin only.
+/// Response: [BatchDeleteOnboardingKeysResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

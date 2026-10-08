@@ -21,12 +21,14 @@ use crate::{
   request_body(content = CreatePolicy),
   responses(
     (status = 200, description = "The created policy", body = CreatePolicyResponse),
+    (status = 403, description = "Admin only", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn create_policy() {}
 
-/// Create a policy. Response: [CreatePolicyResponse].
+/// Create a policy. Admin only.
+/// Response: [CreatePolicyResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -34,12 +36,14 @@ pub fn create_policy() {}
 #[response(CreatePolicyResponse)]
 #[error(mogh_error::Error)]
 pub struct CreatePolicy {
-  /// The name of the policy
+  /// The name of the policy. Stored trimmed; empty or over 255
+  /// bytes is refused (400 Bad Request).
   pub name: String,
   /// Whether the policy is enabled / active.
   #[serde(default = "default_enabled")]
   pub enabled: bool,
-  /// The groups to which this policy applies.
+  /// The groups to which this policy applies. Stored trimmed,
+  /// without empty or repeated groups.
   pub groups: Option<Vec<String>>,
   /// Filesystems the groups can access. Duplicate ids are
   /// ignored.
@@ -88,12 +92,14 @@ pub type CreatePolicyResponse = PolicyRecord;
   request_body(content = UpdatePolicy),
   responses(
     (status = 200, description = "The updated policy", body = UpdatePolicyResponse),
+    (status = 403, description = "Admin only", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn update_policy() {}
 
-/// Update a policy. Response: [UpdatePolicyResponse].
+/// Update a policy. Admin only.
+/// Response: [UpdatePolicyResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -103,13 +109,14 @@ pub fn update_policy() {}
 pub struct UpdatePolicy {
   /// The policy ID
   pub id: PolicyId,
-  /// The name of the policy
+  /// The name of the policy, under [CreatePolicy]'s rule.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub name: Option<String>,
   /// Whether the policy is enabled / active
   #[serde(skip_serializing_if = "Option::is_none")]
   pub enabled: Option<bool>,
-  /// The groups to which this policy applies.
+  /// The groups to which this policy applies, normalized like
+  /// [CreatePolicy]'s.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub groups: Option<Vec<String>>,
   /// Filesystems the groups can access, replacing the list.
@@ -156,13 +163,15 @@ pub type UpdatePolicyResponse = PolicyRecord;
   request_body(content = DeletePolicy),
   responses(
     (status = 200, description = "The deleted policy", body = DeletePolicyResponse),
+    (status = 403, description = "Admin only", body = mogh_error::Serror),
     (status = 404, description = "Policy not found", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn delete_policy() {}
 
-/// Delete a policy. Response: [DeletePolicyResponse].
+/// Delete a policy. Admin only.
+/// Response: [DeletePolicyResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -188,12 +197,14 @@ pub type DeletePolicyResponse = PolicyRecord;
   request_body(content = BatchDeletePolicies),
   responses(
     (status = 200, description = "The deleted policies", body = [PolicyRecord]),
+    (status = 403, description = "Admin only", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn batch_delete_policies() {}
 
-/// Batch delete policies. Response: [BatchDeletePoliciesResponse].
+/// Batch delete policies. Admin only.
+/// Response: [BatchDeletePoliciesResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

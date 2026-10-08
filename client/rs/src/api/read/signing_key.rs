@@ -17,13 +17,15 @@ use crate::{
   request_body(content = ListSigningKeys),
   responses(
     (status = 200, description = "List of signing keys", body = [SigningKeyRecord]),
+    (status = 403, description = "Users only", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn list_signing_keys() {}
 
 /// List the calling user's signing keys (created with the auth
-/// api's `CreateSigningKey`). Response: [ListSigningKeysResponse].
+/// api's `CreateSigningKey`). Users only (devices are refused).
+/// Response: [ListSigningKeysResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

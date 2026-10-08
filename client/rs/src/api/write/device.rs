@@ -21,12 +21,14 @@ use crate::{
   request_body(content = CreateDevice),
   responses(
     (status = 200, description = "The created device", body = CreateDeviceResponse),
+    (status = 403, description = "Admin users and onboarding keys only", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn create_device() {}
 
-/// Create a device. Response: [CreateDeviceResponse].
+/// Create a device. Admin users and onboarding keys only.
+/// Response: [CreateDeviceResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -34,7 +36,8 @@ pub fn create_device() {}
 #[response(CreateDeviceResponse)]
 #[error(mogh_error::Error)]
 pub struct CreateDevice {
-  /// The name of the device
+  /// The name of the device. Stored trimmed; empty or over 255
+  /// bytes is refused (400 Bad Request).
   pub name: String,
   /// The public keys of the device (at least one): Ed25519 keys,
   /// PEM or base64 spki der (400 otherwise). A request signed by
@@ -43,7 +46,8 @@ pub struct CreateDevice {
   /// Whether device is enabled. Default: true
   #[serde(default = "default_enabled")]
   pub enabled: bool,
-  /// The groups this device is a member of
+  /// The groups this device is a member of. Stored trimmed,
+  /// without empty or repeated groups.
   #[serde(default)]
   pub groups: Vec<String>,
   /// Source ip whitelist: CIDR ranges (`10.0.0.0/8`) or bare ips
@@ -77,12 +81,14 @@ pub type CreateDeviceResponse = DeviceRecord;
   request_body(content = UpdateDevice),
   responses(
     (status = 200, description = "The updated device", body = UpdateDeviceResponse),
+    (status = 403, description = "Admin only", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn update_device() {}
 
-/// Update a device. Response: [UpdateDeviceResponse].
+/// Update a device. Admin only.
+/// Response: [UpdateDeviceResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -92,7 +98,7 @@ pub fn update_device() {}
 pub struct UpdateDevice {
   /// The device ID
   pub id: DeviceId,
-  /// The name of the device
+  /// The name of the device, under [CreateDevice]'s rule.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub name: Option<String>,
   /// Replace the public keys of the device (at least one): Ed25519
@@ -105,7 +111,8 @@ pub struct UpdateDevice {
   /// Whether the device is enabled / has access.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub enabled: Option<bool>,
-  /// The groups this device is a member of
+  /// The groups this device is a member of, normalized like
+  /// [CreateDevice]'s.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub groups: Option<Vec<String>>,
   /// Source ip whitelist: CIDR ranges (`10.0.0.0/8`) or bare ips
@@ -226,13 +233,15 @@ pub struct RetireOtherDevicePublicKeysResponse {
   request_body(content = DeleteDevice),
   responses(
     (status = 200, description = "The deleted device", body = DeleteDeviceResponse),
+    (status = 403, description = "Admin only", body = mogh_error::Serror),
     (status = 404, description = "Device not found", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn delete_device() {}
 
-/// Delete a device. Response: [DeleteDeviceResponse].
+/// Delete a device. Admin only.
+/// Response: [DeleteDeviceResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -258,12 +267,14 @@ pub type DeleteDeviceResponse = DeviceRecord;
   request_body(content = BatchDeleteDevices),
   responses(
     (status = 200, description = "The deleted devices", body = [DeviceRecord]),
+    (status = 403, description = "Admin only", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn batch_delete_devices() {}
 
-/// Batch delete devices. Response: [BatchDeleteDevicesResponse].
+/// Batch delete devices. Admin only.
+/// Response: [BatchDeleteDevicesResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -289,6 +300,7 @@ pub type BatchDeleteDevicesResponse = Vec<DeviceRecord>;
   request_body(content = SendDeviceCommand),
   responses(
     (status = 200, description = "Whether the command was delivered", body = SendDeviceCommandResponse),
+    (status = 403, description = "Admin only", body = mogh_error::Serror),
     (status = 404, description = "Device not found", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
@@ -298,7 +310,7 @@ pub fn send_device_command() {}
 /// Send a command to a connected device over its websocket.
 /// Delivery is best-effort: for a device that is not connected
 /// the command is dropped, not queued (`delivered: false`) — the
-/// device's periodic reconcile sync is the durable path.
+/// device's periodic reconcile sync is the durable path. Admin only.
 /// Response: [SendDeviceCommandResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]

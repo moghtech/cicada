@@ -17,12 +17,14 @@ use crate::{
   request_body(content = ListPolicies),
   responses(
     (status = 200, description = "List of policies", body = [PolicyRecord]),
+    (status = 403, description = "Admin only", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn list_policies() {}
 
-/// List policies. Response: [ListPoliciesResponse].
+/// List policies. Admin only.
+/// Response: [ListPoliciesResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -63,12 +65,14 @@ pub type ListPoliciesResponse = Vec<PolicyRecord>;
   request_body(content = GetPolicy),
   responses(
     (status = 200, description = "The requested policy", body = PolicyRecord),
+    (status = 403, description = "Admin only", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn get_policy() {}
 
-/// Get a specific policy by id or name. Response: [GetPolicyResponse].
+/// Get a specific policy by id or name. Admin only.
+/// Response: [GetPolicyResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

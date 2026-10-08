@@ -17,6 +17,7 @@ use crate::{
   request_body(content = ListLoginProviders),
   responses(
     (status = 200, description = "List of login providers", body = [LoginProviderRecord]),
+    (status = 403, description = "Super admin only", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]

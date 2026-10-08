@@ -17,12 +17,14 @@ use crate::{
   request_body(content = ListApiKeys),
   responses(
     (status = 200, description = "List of api keys", body = [ApiKeyRecord]),
+    (status = 403, description = "Users only", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn list_api_keys() {}
 
-/// List api keys. Response: [ListApiKeysResponse].
+/// List api keys. Users only (devices are refused).
+/// Response: [ListApiKeysResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

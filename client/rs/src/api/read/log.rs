@@ -16,16 +16,18 @@ use crate::{
 #[utoipa::path(
   post,
   path = "/read/ListLogs",
-  description = "List audit logs. Admin only.",
+  description = "List audit logs, at most 1000 per page. Admin only.",
   request_body(content = ListLogs),
   responses(
     (status = 200, description = "List of audit logs", body = [LogRecord]),
+    (status = 403, description = "Admin only", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn list_logs() {}
 
-/// List audit logs, most recent first. Admin only.
+/// List audit logs, most recent first, at most 1000 per page (see
+/// `limit`). Admin only.
 /// Response: [ListLogsResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
@@ -93,7 +95,9 @@ pub struct ListLogs {
   #[serde(default)]
   pub terms: Vec<String>,
   /// Paginate, with `limit` items per page. Default: `30`.
-  /// An explicit `0` disables pagination, returning all items.
+  /// At most `1000`: unlike the other listings, an explicit `0`
+  /// does not return everything but pages of 1000, as does any
+  /// larger limit. Page through the rest.
   pub limit: Option<u32>,
   /// The zero-indexed page to fetch. Default: `0` (the first page).
   /// A page past the end of the list comes back empty.
@@ -122,6 +126,7 @@ pub type ListLogsResponse = Vec<LogRecord>;
   request_body(content = GetActivity),
   responses(
     (status = 200, description = "The activity summary", body = GetActivityResponse),
+    (status = 403, description = "Admin only", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]

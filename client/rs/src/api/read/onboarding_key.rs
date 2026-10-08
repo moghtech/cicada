@@ -19,12 +19,14 @@ use crate::{
   request_body(content = ListOnboardingKeys),
   responses(
     (status = 200, description = "List of onboarding keys", body = [OnboardingKeyRecord]),
+    (status = 403, description = "Admin only", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn list_onboarding_keys() {}
 
-/// List onboarding keys. Response: [ListOnboardingKeysResponse].
+/// List onboarding keys. Admin only.
+/// Response: [ListOnboardingKeysResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -65,13 +67,15 @@ pub type ListOnboardingKeysResponse = Vec<OnboardingKeyRecord>;
   request_body(content = GetOnboardingKey),
   responses(
     (status = 200, description = "The onboarding key", body = GetOnboardingKeyResponse),
+    (status = 403, description = "Admin only", body = mogh_error::Serror),
     (status = 404, description = "Failed to find onboarding key with given id", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror),
   ),
 )]
 pub fn get_onboarding_key() {}
 
-/// Get an onboarding key by id. Response: [OnboardingKeyRecord].
+/// Get an onboarding key by id. Admin only.
+/// Response: [OnboardingKeyRecord].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

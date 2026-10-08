@@ -24,6 +24,7 @@ use crate::{
   request_body(content = ListArchive),
   responses(
     (status = 200, description = "The archive listing", body = [ArchiveItem]),
+    (status = 403, description = "Users only", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]

@@ -17,12 +17,14 @@ use crate::{
   request_body(content = CreateUser),
   responses(
     (status = 200, description = "The created user", body = CreateUserResponse),
+    (status = 403, description = "Admin only (the admin flags take a super admin)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn create_user() {}
 
-/// Create a local user with username and password. Response: [CreateUserResponse].
+/// Create a local user with username and password. Admin only.
+/// Response: [CreateUserResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -30,7 +32,8 @@ pub fn create_user() {}
 #[response(CreateUserResponse)]
 #[error(mogh_error::Error)]
 pub struct CreateUser {
-  /// The username of the user
+  /// The username of the user: 1 to 100 characters, ASCII letters
+  /// and digits, `.`, `_`, `@` and `-` (400 Bad Request otherwise).
   pub username: String,
   /// The password of the user. Without one (absent or empty),
   /// the user can only log in through an external provider until
@@ -41,7 +44,8 @@ pub struct CreateUser {
   /// Whether user is enabled. Default: true
   #[serde(default = "default_enabled")]
   pub enabled: bool,
-  /// The groups to assign to user
+  /// The groups to assign to user. Stored trimmed, without empty
+  /// or repeated groups.
   pub groups: Option<Vec<String>>,
   /// User has full API access as an administrator.
   /// Only a super admin can create a user with this set.
@@ -76,6 +80,7 @@ pub type CreateUserResponse = UserEntity;
   request_body(content = UpdateUser),
   responses(
     (status = 200, description = "The updated user", body = UpdateUserResponse),
+    (status = 403, description = "Admin only (the admin flags take a super admin)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -96,7 +101,8 @@ pub fn update_user() {}
 pub struct UpdateUser {
   /// The user ID
   pub id: UserId,
-  /// The username of the user
+  /// The username of the user, under [CreateUser]'s rule (400 Bad
+  /// Request otherwise).
   #[serde(skip_serializing_if = "Option::is_none")]
   pub username: Option<String>,
   /// Whether user is enabled. Disabling the last enabled super
@@ -105,8 +111,9 @@ pub struct UpdateUser {
   /// [UserWorkload](crate::entities::user::UserWorkload).
   #[serde(skip_serializing_if = "Option::is_none")]
   pub enabled: Option<bool>,
-  /// The groups to assign to user. Refused for a workload user
-  /// (400 Bad Request), like `admin` and `super_admin`.
+  /// The groups to assign to user, normalized like
+  /// [CreateUser]'s. Refused for a workload user (400 Bad
+  /// Request), like `admin` and `super_admin`.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub groups: Option<Vec<String>>,
   /// User has full API access as an administrator.
@@ -146,6 +153,7 @@ pub type UpdateUserResponse = UserEntity;
   request_body(content = DeleteUser),
   responses(
     (status = 200, description = "The deleted user", body = DeleteUserResponse),
+    (status = 403, description = "Admin only, never oneself (a super admin takes a super admin)", body = mogh_error::Serror),
     (status = 404, description = "User not found", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
@@ -181,6 +189,7 @@ pub type DeleteUserResponse = UserEntity;
   request_body(content = BatchDeleteUsers),
   responses(
     (status = 200, description = "The deleted users", body = [UserEntity]),
+    (status = 403, description = "Admin only", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]

@@ -268,7 +268,9 @@ pub enum EncryptionKeyKind {
   /// wrapped blob on the row), a secret in an OpenStack Key
   /// Manager (Barbican, its secret ref on the row), a KV version 2
   /// secret in a HashiCorp Vault or OpenBao (Vault, its KV
-  /// location on the row). The key is fetched (or unwrapped)
+  /// location on the row), or wrapped by an encryption key on
+  /// another Cicada Core through its WrapKey api (Cicada, the
+  /// wrapped blob on the row). The key is fetched (or unwrapped)
   /// through the provider on first use
   /// after each startup, so database access alone cannot decrypt
   /// and no key material has to be re-entered on restart.
@@ -306,8 +308,7 @@ impl EncryptionKeyKind {
 )]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub enum EncryptionKeySortBy {
-  /// Sort by creation time, oldest first. Default
-  /// (the previous fixed ordering of this listing).
+  /// Sort by creation time, oldest first. Default.
   #[default]
   CreatedAt,
   /// Sort by name (case insensitive), A to Z.

@@ -18,9 +18,11 @@ use crate::entities::{
 /// reach `app/prod`.
 ///
 /// A read layers the requested environments (each expanded to its
-/// ancestor chain, root first; later ones win) into the secret
-/// map; within one environment, local secrets resolve first, then
-/// its mappings in position order (first match wins).
+/// ancestor chain, root first, each environment kept once where it
+/// first appears; later ones win, so a child always wins over its
+/// ancestors) into the secret map; within one environment, local
+/// secrets resolve first, then its mappings in position order
+/// (first match wins).
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

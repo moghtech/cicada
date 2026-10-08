@@ -20,12 +20,13 @@ use crate::{
   request_body(content = ListFilesystemProviders),
   responses(
     (status = 200, description = "List of filesystem providers", body = [FilesystemProviderRecord]),
+    (status = 403, description = "Users only", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn list_filesystem_providers() {}
 
-/// List filesystem providers.
+/// List filesystem providers. Users only (devices are refused).
 /// Response: [ListFilesystemProvidersResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
@@ -68,6 +69,7 @@ pub type ListFilesystemProvidersResponse =
   request_body(content = ListArchivedFilesystemProviders),
   responses(
     (status = 200, description = "List of archived filesystem providers", body = [FilesystemProviderRecord]),
+    (status = 403, description = "Admin only", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -109,13 +111,16 @@ pub type ListArchivedFilesystemProvidersResponse =
   request_body(content = GetFilesystemProvider),
   responses(
     (status = 200, description = "The filesystem provider", body = GetFilesystemProviderResponse),
-    (status = 404, description = "Filesystem provider not found", body = mogh_error::Serror),
+    (status = 403, description = "Users only", body = mogh_error::Serror),
+    (status = 404, description = "Filesystem provider not found (or archived, to a non admin)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn get_filesystem_provider() {}
 
-/// Get a filesystem provider.
+/// Get a filesystem provider. Users only (devices are refused).
+/// An archived provider is served to admins only: to anyone else
+/// it is the 404 of a missing one.
 /// Response: [GetFilesystemProviderResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]

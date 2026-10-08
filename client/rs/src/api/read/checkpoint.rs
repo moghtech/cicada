@@ -16,16 +16,32 @@ use crate::{
 #[utoipa::path(
   post,
   path = "/read/ListCheckpoints",
-  description = "List available checkpoints for a file",
+  description = "List the checkpoints of a file or secret",
   request_body(content = ListCheckpoints),
   responses(
     (status = 200, description = "List of checkpoints", body = [CheckpointListItem]),
+    (status = 403, description = "Not a user client, or the target's filesystem / environment is not granted", body = mogh_error::Serror),
+    (status = 404, description = "Failed to find the target (or it is archived, to a non admin)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn list_checkpoints() {}
 
-/// List checkpoints. Response: [ListCheckpointsResponse].
+/// List the checkpoints of a file or secret.
+/// Response: [ListCheckpointsResponse].
+///
+/// Checkpoint history is for users: devices are refused
+/// (FORBIDDEN). A user needs read access to the target, a file on a
+/// filesystem their policies grant or a secret in an environment
+/// they grant (FORBIDDEN otherwise). The history of an archived
+/// target (a file on an archived filesystem and a secret in an
+/// archived environment included) is served to admins only: to
+/// anyone else the target is the 404 of a missing one. Managing
+/// checkpoints is admin-only.
+///
+/// A version destroyed through the Vault API keeps only a
+/// tombstone for the KV metadata: it is not listed here, and the
+/// checkpoint reads and writes by id answer 404 for it.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -64,16 +80,23 @@ pub type ListCheckpointsResponse = Vec<CheckpointListItem>;
 #[utoipa::path(
   post,
   path = "/read/GetCheckpoint",
-  description = "Get a specific checkpoint by id",
+  description = "Get a specific checkpoint by id, with its data",
   request_body(content = GetCheckpoint),
   responses(
     (status = 200, description = "The requested checkpoint", body = GetCheckpointResponse),
+    (status = 403, description = "Not a user client, or the target's filesystem / environment is not granted", body = mogh_error::Serror),
+    (status = 404, description = "Failed to find checkpoint with given id (or its target is archived, to a non admin)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn get_checkpoint() {}
 
-/// Get a specific checkpoint by id. Response: [GetCheckpointResponse].
+/// Get a specific checkpoint by id, with its decrypted data.
+/// Response: [GetCheckpointResponse].
+///
+/// Users only, with read access to the checkpoint's target, like
+/// [ListCheckpoints] (FORBIDDEN otherwise; a checkpoint of an
+/// archived target is admins only, a 404 to anyone else).
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -99,7 +122,8 @@ pub type GetCheckpointResponse = CheckpointEntity;
   request_body(content = GetCheckpointInfo),
   responses(
     (status = 200, description = "The checkpoint info", body = GetCheckpointInfoResponse),
-    (status = 404, description = "Failed to find checkpoint with given id", body = mogh_error::Serror),
+    (status = 403, description = "Not a user client, or the target's filesystem / environment is not granted", body = mogh_error::Serror),
+    (status = 404, description = "Failed to find checkpoint with given id (or its target is archived, to a non admin)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror),
   ),
 )]
@@ -107,7 +131,10 @@ pub fn get_checkpoint_info() {}
 
 /// Get a checkpoint's list info (name, target, timestamps) by id,
 /// without fetching or decrypting its data, for rendering
-/// references cheaply. Response: [GetCheckpointInfoResponse].
+/// references cheaply. Users only, with read access to the
+/// checkpoint's target, like [ListCheckpoints] (FORBIDDEN
+/// otherwise; a checkpoint of an archived target is admins only,
+/// a 404 to anyone else). Response: [GetCheckpointInfoResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

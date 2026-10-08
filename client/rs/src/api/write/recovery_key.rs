@@ -21,6 +21,7 @@ use crate::{
   request_body(content = CreateRecoveryKey),
   responses(
     (status = 200, description = "The created recovery key, with its private key", body = CreateRecoveryKeyResponse),
+    (status = 403, description = "Admin only", body = mogh_error::Serror),
     (status = 404, description = "Device not found", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
@@ -69,6 +70,7 @@ pub struct CreateRecoveryKeyResponse {
   request_body(content = DeleteRecoveryKey),
   responses(
     (status = 200, description = "The deleted recovery key", body = DeleteRecoveryKeyResponse),
+    (status = 403, description = "Admin only", body = mogh_error::Serror),
     (status = 404, description = "Recovery key not found", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
@@ -102,6 +104,7 @@ pub type DeleteRecoveryKeyResponse = RecoveryKeyRecord;
   request_body(content = BatchDeleteRecoveryKeys),
   responses(
     (status = 200, description = "The deleted recovery keys", body = [RecoveryKeyRecord]),
+    (status = 403, description = "Admin only", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]

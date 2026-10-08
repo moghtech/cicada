@@ -22,6 +22,7 @@ use crate::{
   request_body(content = CreateKeyProvider),
   responses(
     (status = 200, description = "The created key provider", body = CreateKeyProviderResponse),
+    (status = 403, description = "Admin only (the credential file paths take a super admin)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -44,7 +45,7 @@ pub fn create_key_provider() {}
 #[response(CreateKeyProviderResponse)]
 #[error(mogh_error::Error)]
 pub struct CreateKeyProvider {
-  /// The name of the key provider
+  /// The name of the key provider: trimmed, and not empty (400).
   pub name: String,
   /// The kind of key provider
   pub kind: KeyProviderKind,
@@ -153,6 +154,7 @@ pub type CreateKeyProviderResponse = KeyProviderRecord;
   request_body(content = UpdateKeyProvider),
   responses(
     (status = 200, description = "The updated key provider", body = UpdateKeyProviderResponse),
+    (status = 403, description = "Admin only (some changes take a super admin)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -175,10 +177,20 @@ pub fn update_key_provider() {}
 /// loaded stay cached; Uninitialize one to force a reload).
 /// Admin only; setting or changing a credential file path takes
 /// a super admin (403), clearing one (an empty string) does not.
-/// Changing anything but the name of a provider the app key (or a
-/// key holding a login provider's client secret) loads through,
-/// directly or down its chain, takes a super admin too (403): it
-/// decides whether the login providers' client secrets can be read.
+/// While any encryption key lives on the provider (archived ones
+/// included), changing its connection or credential takes a super
+/// admin too (403): `endpoint`, `auth_endpoint`, `credential_id`,
+/// the inline `credential` / `certificate` / `certificate_key`
+/// (any sent, cleared included) and the credential file paths.
+/// Every load of those keys goes through its endpoint, which is
+/// handed their location on the KMS (a Cicada provider: the
+/// wrapped key blob). A rename, and moving the stored credential
+/// to another bootstrap key ([UpdateKeyProviderEncryptionKey]),
+/// stay any admin's. Changing anything but the name of a provider
+/// the app key (or a key holding a login provider's client secret)
+/// loads through, directly or down its chain, takes a super admin
+/// too (403): it decides whether the login providers' client
+/// secrets can be read.
 ///
 /// Changing `endpoint`, or a Barbican provider's `auth_endpoint`,
 /// needs the credential again in the same request, since the
@@ -274,10 +286,11 @@ pub struct UpdateKeyProvider {
   #[serde(skip_serializing_if = "Option::is_none")]
   pub encryption_key: Option<EncryptionKeyId>,
   /// Update the path to the bearer token / application credential
-  /// secret / Vault token file on the Core host. An empty string
-  /// clears it: a provider on files still needs a credential file
-  /// (OvhKms this or `certificate_path`, Barbican / Vault this),
-  /// else 400. Only a path being set switches a provider holding
+  /// secret / Vault token / Cicada api secret or signing key file
+  /// on the Core host. An empty string clears it: a provider on
+  /// files still needs a credential file (OvhKms this or
+  /// `certificate_path`, Barbican / Vault / Cicada this), else
+  /// 400. Only a path being set switches a provider holding
   /// an inline credential to files; clearing one does not.
   ///
   /// Setting or changing a credential file path (this,
@@ -316,6 +329,7 @@ pub type UpdateKeyProviderResponse = KeyProviderRecord;
   request_body(content = UpdateKeyProviderEncryptionKey),
   responses(
     (status = 200, description = "The updated key provider", body = UpdateKeyProviderEncryptionKeyResponse),
+    (status = 403, description = "Admin only (a provider app secrets load through takes a super admin)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -362,6 +376,7 @@ pub type UpdateKeyProviderEncryptionKeyResponse = KeyProviderRecord;
   request_body(content = RotateKeyProviderEnvelopeKey),
   responses(
     (status = 200, description = "The updated key provider", body = RotateKeyProviderEnvelopeKeyResponse),
+    (status = 403, description = "Admin only (a provider app secrets load through takes a super admin)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -403,6 +418,7 @@ pub type RotateKeyProviderEnvelopeKeyResponse = KeyProviderRecord;
   request_body(content = TestKeyProvider),
   responses(
     (status = 200, description = "The test result", body = TestKeyProviderResponse),
+    (status = 403, description = "Admin only", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -410,9 +426,11 @@ pub fn test_key_provider() {}
 
 /// Test a key provider against its KMS: verifies the endpoint and
 /// credential authenticate. Vault / Barbican probe the auth
-/// endpoint; OvhKms unwraps one of the provider's keys (the call
-/// key loading makes, needing only `unwrapKey`), so it requires a
-/// key on the provider. Admin only.
+/// endpoint; Cicada asks the remote Core for its info
+/// (`GetCoreInfo`, refusing this Core's own endpoint), even right
+/// after the remote refused the credential; OvhKms unwraps one of
+/// the provider's keys (the call key loading makes, needing only
+/// `unwrapKey`), so it requires a key on the provider. Admin only.
 /// Response: [TestKeyProviderResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
@@ -442,6 +460,7 @@ pub struct TestKeyProviderResponse {}
   request_body(content = DeleteKeyProvider),
   responses(
     (status = 200, description = "The deleted key provider", body = DeleteKeyProviderResponse),
+    (status = 403, description = "Admin only", body = mogh_error::Serror),
     (status = 404, description = "Key provider not found", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
@@ -483,6 +502,7 @@ pub type DeleteKeyProviderResponse = KeyProviderRecord;
   request_body(content = BatchDeleteKeyProviders),
   responses(
     (status = 200, description = "The deleted key providers", body = [KeyProviderRecord]),
+    (status = 403, description = "Admin only", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -517,6 +537,7 @@ pub type BatchDeleteKeyProvidersResponse = Vec<KeyProviderRecord>;
   request_body(content = RestoreKeyProvider),
   responses(
     (status = 200, description = "The restored key provider", body = RestoreKeyProviderResponse),
+    (status = 403, description = "Admin only", body = mogh_error::Serror),
     (status = 404, description = "Key provider not found", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
@@ -552,6 +573,7 @@ pub type RestoreKeyProviderResponse = KeyProviderRecord;
   request_body(content = BatchRestoreKeyProviders),
   responses(
     (status = 200, description = "The restored key providers", body = [KeyProviderRecord]),
+    (status = 403, description = "Admin only", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]

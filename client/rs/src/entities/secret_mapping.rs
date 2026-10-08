@@ -67,9 +67,10 @@ pub struct SecretMappingRecord {
   ///
   /// Vault Path mode names stay under this location: a name whose
   /// `/`-separated components are not all non-empty and other than
-  /// `.` / `..`, or that contains `%`, `?` or `#`, is never
-  /// requested and resolves as a missing secret (so
-  /// `${../other-team/password}` cannot read outside the mapping).
+  /// `.` / `..`, or that contains `%`, `?`, `#`, `\` or a control
+  /// character, is never requested and resolves as a missing secret
+  /// (so `${../other-team/password}` cannot read outside the
+  /// mapping).
   pub path: String,
   /// Path mode, Vault providers only:
   /// The key within each fetched KV secret holding the value.
@@ -130,8 +131,7 @@ pub enum SecretMappingMode {
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub enum SecretMappingSortBy {
   /// Sort by the interpolation precedence: grouped by
-  /// environment, position chain order within it. Default
-  /// (the previous fixed ordering of this listing).
+  /// environment, position chain order within it. Default.
   #[default]
   Position,
   /// Sort by name (case insensitive), A to Z.

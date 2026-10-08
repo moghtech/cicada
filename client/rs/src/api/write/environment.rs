@@ -20,6 +20,9 @@ use crate::{
   request_body(content = CreateEnvironment),
   responses(
     (status = 200, description = "The created environment", body = CreateEnvironmentResponse),
+    (status = 403, description = "Admin only", body = mogh_error::Serror),
+    (status = 409, description = "The encryption key is archived or awaits initialization", body = mogh_error::Serror),
+    (status = 503, description = "The encryption key fails to load (its KMS / key provider cannot be reached)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -52,7 +55,11 @@ pub struct CreateEnvironment {
   pub description: String,
   /// The environment-wide encryption key for secret data.
   /// Default: the current global default key, resolved and stored
-  /// at creation.
+  /// at creation. It must be usable, else nothing is created: 409
+  /// for an archived key or one awaiting initialization, 503 for
+  /// one failing to load (its KMS / key provider cannot be reached,
+  /// a Disk key file is missing), the reason in the message; 400
+  /// for a key that does not exist.
   pub encryption_key: Option<EncryptionKeyId>,
 }
 
@@ -70,6 +77,9 @@ pub type CreateEnvironmentResponse = EnvironmentRecord;
   request_body(content = UpdateEnvironment),
   responses(
     (status = 200, description = "The updated environment", body = UpdateEnvironmentResponse),
+    (status = 403, description = "Admin only", body = mogh_error::Serror),
+    (status = 409, description = "The encryption key is archived or awaits initialization", body = mogh_error::Serror),
+    (status = 503, description = "The encryption key fails to load (its KMS / key provider cannot be reached)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -109,7 +119,8 @@ pub struct UpdateEnvironment {
   /// onto the key. A failure part way leaves the remaining secrets
   /// on their previous keys — surfaced by the record's
   /// `unrotated_secrets` count — and sending the key again (even
-  /// unchanged) rotates the remainder.
+  /// unchanged) rotates the remainder. It must be usable first, as
+  /// at [CreateEnvironment] (409 / 503).
   #[serde(skip_serializing_if = "Option::is_none")]
   pub encryption_key: Option<EncryptionKeyId>,
 }
@@ -128,6 +139,7 @@ pub type UpdateEnvironmentResponse = EnvironmentRecord;
   request_body(content = DeleteEnvironment),
   responses(
     (status = 200, description = "The deleted environment", body = DeleteEnvironmentResponse),
+    (status = 403, description = "Admin only", body = mogh_error::Serror),
     (status = 404, description = "Environment not found", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
@@ -175,6 +187,7 @@ pub type DeleteEnvironmentResponse = EnvironmentRecord;
   request_body(content = BatchDeleteEnvironments),
   responses(
     (status = 200, description = "The deleted environments", body = [EnvironmentRecord]),
+    (status = 403, description = "Admin only", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -207,6 +220,7 @@ pub type BatchDeleteEnvironmentsResponse = Vec<EnvironmentRecord>;
   request_body(content = RestoreEnvironment),
   responses(
     (status = 200, description = "The restored environment", body = RestoreEnvironmentResponse),
+    (status = 403, description = "Admin only", body = mogh_error::Serror),
     (status = 404, description = "Environment not found", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
@@ -245,6 +259,7 @@ pub type RestoreEnvironmentResponse = EnvironmentRecord;
   request_body(content = BatchRestoreEnvironments),
   responses(
     (status = 200, description = "The restored environments", body = [EnvironmentRecord]),
+    (status = 403, description = "Admin only", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]

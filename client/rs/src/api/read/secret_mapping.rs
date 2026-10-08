@@ -23,12 +23,16 @@ use crate::{
   request_body(content = ListSecretMappings),
   responses(
     (status = 200, description = "List of secret mappings", body = [SecretMappingRecord]),
+    (status = 403, description = "Users only", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn list_secret_mappings() {}
 
-/// List secret mappings.
+/// List secret mappings. Users only (devices are refused).
+/// Non-admin users see the mappings of the environments their
+/// policies grant, and never those of an archived environment,
+/// which are served to admins only (as [GetSecretMapping] has it).
 /// Response: [ListSecretMappingsResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
@@ -78,13 +82,17 @@ pub type ListSecretMappingsResponse = Vec<SecretMappingRecord>;
   request_body(content = GetSecretMapping),
   responses(
     (status = 200, description = "The secret mapping", body = GetSecretMappingResponse),
-    (status = 404, description = "Secret mapping not found", body = mogh_error::Serror),
+    (status = 403, description = "Not a user client, or the environment is not granted", body = mogh_error::Serror),
+    (status = 404, description = "Secret mapping not found (or its environment is archived, to a non admin)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn get_secret_mapping() {}
 
-/// Get a secret mapping.
+/// Get a secret mapping. Users only (devices are refused), with
+/// read on the mapping's environment (403 otherwise). A mapping of
+/// an archived environment is served to admins only: to anyone
+/// else it is the 404 of a missing one.
 /// Response: [GetSecretMappingResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]

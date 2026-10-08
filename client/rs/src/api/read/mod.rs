@@ -137,18 +137,22 @@ pub struct GetCoreInfoResponse {
 #[utoipa::path(
   post,
   path = "/read/GetUsername",
-  description = "Get a user's username by ID.",
+  description = "Get a user's username and avatar by ID.",
   request_body(content = GetUsername),
   responses(
-    (status = 200, description = "The user's username", body = GetUsernameResponse),
-    (status = 403, description = "User not found", body = mogh_error::Serror),
+    (status = 200, description = "The user's username and avatar", body = GetUsernameResponse),
+    (status = 400, description = "Malformed user id", body = mogh_error::Serror),
+    (status = 403, description = "Users only", body = mogh_error::Serror),
+    (status = 404, description = "User not found", body = mogh_error::Serror),
+    (status = 500, description = "Request failed", body = mogh_error::Serror),
   ),
 )]
 pub fn get_username() {}
 
-/// Gets the username of a specific user.
+/// Gets the username and avatar of any user, for any user client
+/// (devices are refused, 403). A malformed id is a 400, an id
+/// matching no user a 404.
 /// Response: [GetUsernameResponse].
-/// Users only (devices are refused).
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -167,6 +171,6 @@ pub struct GetUsername {
 pub struct GetUsernameResponse {
   /// The username of the user.
   pub username: String,
-  /// An optional icon for the user.
+  /// The link to the user's avatar, null when the user has none.
   pub avatar: Option<String>,
 }
