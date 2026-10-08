@@ -20,35 +20,28 @@ use axum::{
 };
 use cicada_client::{
   api::ws::{
-    CoreWsFrame, DeviceWsFrame, MAX_DECLARED_MOUNTS,
-    MAX_MESSAGE_BYTES, MAX_MOUNT_ENVIRONMENTS, MountInfo,
-    WS_CLOSE_PROTOCOL_MISMATCH, WS_PROTOCOL, WsHello, WsRequest,
-    WsResponse, WsWelcome, normalize_mounts,
+    CoreWsFrame, DeviceWsFrame, KICK_KEY_REMOVED,
+    MAX_DECLARED_MOUNTS, MAX_MESSAGE_BYTES, MAX_MOUNT_ENVIRONMENTS,
+    MAX_MOUNT_FIELD_BYTES, MountInfo, WS_CLOSE_PROTOCOL_MISMATCH,
+    WS_PROTOCOL, WsHello, WsRequest, WsResponse, WsWelcome,
+    clamp_hello_label, normalize_mounts,
   },
-  entities::{
-    device::DeviceRecord, filesystem::FilesystemId,
-    typeid::ResourceId as _,
-  },
+  entities::device::DeviceRecord,
 };
 use futures_util::{SinkExt as _, StreamExt as _, stream::SplitSink};
-use mogh_error::{
-  AddStatusCodeError as _,
-  anyhow::{Context as _, anyhow},
-};
+use mogh_error::{AddStatusCodeError as _, anyhow::anyhow};
 use serde_json::Value;
 use tokio::sync::{Semaphore, mpsc};
 use tracing::Instrument as _;
 
 use crate::{
   auth::middleware::{Client, DeviceSession},
-  db::{
-    query::{
-      environment::{
-        expand_ids_with_ancestors, resolve_environment_refs,
-      },
-      filesystem::get_filesystem,
+  db::query::{
+    self,
+    environment::{
+      expand_ids_with_ancestors, resolve_environment_refs,
     },
-    sql::maybe_id,
+    filesystem::get_filesystem,
   },
   permission::client_access,
   ws::registry::{DeviceConnection, Interest},
@@ -86,6 +79,8 @@ const MAX_CONCURRENT_REQUESTS: usize = 32;
 /// Outbound frame buffer; request tasks await capacity, which is
 /// the connection's natural backpressure.
 const OUTBOUND_BUFFER: usize = 256;
+/// How long Core waits for the device to answer its close.
+const CLOSE_REPLY_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub fn router() -> Router {
   Router::new()
@@ -258,7 +253,7 @@ async fn connection(
   reader(&mut stream, &conn, &device).await;
 
   conn.cancel(None);
-  let _ = writer.await;
+  close(writer, &mut stream).await;
   registry::remove(&conn);
   registry::persist_last_seen(&conn).await;
 
@@ -288,7 +283,7 @@ fn declared_mounts(
   let (mounts, truncated) = normalize_mounts(mounts);
   if truncated {
     warn!(
-      "DEVICE WS | {} ({}) | declared {declared} mounts, keeping the first {} | at most {MAX_DECLARED_MOUNTS} mounts of at most {MAX_MOUNT_ENVIRONMENTS} environments each are subscribed to change events",
+      "DEVICE WS | {} ({}) | declared {declared} mounts, keeping the first {} | at most {MAX_DECLARED_MOUNTS} mounts of at most {MAX_MOUNT_ENVIRONMENTS} environments each, none longer than {MAX_MOUNT_FIELD_BYTES} bytes, are subscribed to change events",
       device.name,
       device.id.0,
       mounts.len()
@@ -297,7 +292,10 @@ fn declared_mounts(
   mounts
 }
 
-/// The first application frame must be Hello. Control frames
+/// The first application frame must be Hello, its `version` and
+/// `agent` cut to
+/// [MAX_HELLO_LABEL_BYTES](cicada_client::api::ws::MAX_HELLO_LABEL_BYTES)
+/// (they are logged and shown on the device). Control frames
 /// (ping / pong) may interleave.
 async fn read_hello(
   stream: &mut (
@@ -309,7 +307,13 @@ async fn read_hello(
     match stream.next().await {
       Some(Ok(Message::Text(text))) => {
         return match serde_json::from_str::<DeviceWsFrame>(&text) {
-          Ok(DeviceWsFrame::Hello(hello)) => Ok(hello),
+          Ok(DeviceWsFrame::Hello(mut hello)) => {
+            clamp_hello_label(&mut hello.version);
+            if let Some(agent) = &mut hello.agent {
+              clamp_hello_label(agent);
+            }
+            Ok(hello)
+          }
           Ok(_) => Err(anyhow!("First frame must be Hello").into()),
           Err(e) => {
             Err(anyhow!("Unparseable first frame: {e}").into())
@@ -450,7 +454,7 @@ pub(crate) fn session_still_valid(
     .iter()
     .find(|key| key.public_key == public_key)
   else {
-    return Err("device public key removed");
+    return Err(KICK_KEY_REMOVED);
   };
   // Nor may a session outlive its key: the reconnect is refused
   // (403) until the device recovers.
@@ -702,13 +706,38 @@ fn too_large_response(
   }
 }
 
+/// Ends a connection once its reader stopped and it was cancelled:
+/// waits for the `writer` ([writer_task]) to send what is queued and
+/// a normal close, then for the device's answering close (the
+/// closing handshake, bounded by [CLOSE_REPLY_TIMEOUT]), before the
+/// socket is dropped.
+async fn close(
+  writer: tokio::task::JoinHandle<bool>,
+  stream: &mut futures_util::stream::SplitStream<WebSocket>,
+) {
+  if !writer.await.unwrap_or(false) {
+    return;
+  }
+  let _ = tokio::time::timeout(CLOSE_REPLY_TIMEOUT, async {
+    while let Some(Ok(message)) = stream.next().await {
+      if matches!(message, Message::Close(_)) {
+        break;
+      }
+    }
+  })
+  .await;
+}
+
 /// Owns the socket sink: drains outbound frames, coalesces and
-/// sends pending change events after a debounce, and pings.
+/// sends pending change events after a debounce, and pings. Once
+/// the connection is cancelled, sends what is already queued and a
+/// normal close, returning whether it could (false once the sink
+/// failed: the peer is gone).
 async fn writer_task(
   mut sink: SplitSink<WebSocket, Message>,
   mut outbound: mpsc::Receiver<CoreWsFrame>,
   conn: Arc<DeviceConnection>,
-) {
+) -> bool {
   let mut ping = tokio::time::interval(PING_INTERVAL);
   ping
     .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -785,19 +814,26 @@ async fn writer_task(
   }
   // On a cancellation / channel-closed exit, flush anything
   // already queued (the courtesy Kick, tail responses) and close
-  // gracefully. A failed sink skips this: the peer is gone.
-  if sink_ok {
-    while let Ok(frame) = outbound.try_recv() {
-      if send_frame(&mut sink, &frame).await.is_err() {
-        return;
-      }
-    }
-    let _ = tokio::time::timeout(
-      SEND_TIMEOUT,
-      sink.send(Message::Close(None)),
-    )
-    .await;
+  // with a normal close. A failed sink skips this: the peer is gone.
+  if !sink_ok {
+    return false;
   }
+  while let Ok(frame) = outbound.try_recv() {
+    if send_frame(&mut sink, &frame).await.is_err() {
+      return false;
+    }
+  }
+  matches!(
+    tokio::time::timeout(
+      SEND_TIMEOUT,
+      sink.send(Message::Close(Some(CloseFrame {
+        code: axum::extract::ws::close_code::NORMAL,
+        reason: Default::default(),
+      }))),
+    )
+    .await,
+    Ok(Ok(()))
+  )
 }
 
 async fn send_frame(
@@ -948,7 +984,9 @@ pub(crate) async fn resolve_interest_checked(
       // environments matter by name immediately (their secrets
       // interpolate into other mounts).
       Err(e) if e.status == StatusCode::NOT_FOUND => {
-        match archived_filesystem_ids(filesystem).await {
+        match query::filesystem::archived_ids_by_reference(filesystem)
+          .await
+        {
           Ok(ids) => interest.archived_filesystems.extend(
             ids
               .into_iter()
@@ -1022,36 +1060,11 @@ pub(crate) async fn resolve_interest_checked(
   (interest, exact)
 }
 
-/// The archived filesystems a mount's filesystem reference (id or
-/// name) names: several can share a name once archived. A reference
-/// that is some filesystem's id names that one only, whatever
-/// other names spell it (the id wins, as in `get_filesystem`).
-async fn archived_filesystem_ids(
-  id_or_name: &str,
-) -> mogh_error::Result<Vec<FilesystemId>> {
-  let ids = sqlx::query_scalar::<_, uuid::Uuid>(
-    "SELECT id FROM filesystems
-     WHERE archived IS NOT NULL
-       AND (id = $1 OR (
-         name = $2
-         AND NOT EXISTS(SELECT 1 FROM filesystems WHERE id = $1)
-       ))",
-  )
-  .bind(maybe_id::<FilesystemId>(id_or_name))
-  .bind(id_or_name)
-  .fetch_all(crate::db::pool())
-  .await
-  .context("Failed to query archived filesystems")?;
-  Ok(
-    ids
-      .into_iter()
-      .map(|id| FilesystemId::from_u128(id.as_u128()))
-      .collect(),
-  )
-}
-
 #[cfg(test)]
 mod tests {
+  use cicada_client::{
+    api::ws::MAX_HELLO_LABEL_BYTES, entities::typeid::ResourceId as _,
+  };
   use futures_util::stream;
 
   use super::*;
@@ -1192,6 +1205,147 @@ mod tests {
     assert!(mounts.iter().all(
       |mount| mount.environments.len() == MAX_MOUNT_ENVIRONMENTS
     ));
+    // A mount carrying an oversized string is neither resolved nor
+    // stored (nor copied into every device listing).
+    let oversized = MountInfo {
+      filesystem: Some(String::from("app")),
+      environments: Vec::new(),
+      kind: cicada_client::api::ws::MountKind::Tmpfs,
+      mountpoint: "/".repeat(60 << 20),
+      rw: false,
+    };
+    let kept = MountInfo {
+      mountpoint: String::from("/run/cicada/app"),
+      ..oversized.clone()
+    };
+    assert_eq!(
+      declared_mounts(&device, vec![oversized, kept.clone()]),
+      [kept]
+    );
+  }
+
+  /// The Hello's `version` and `agent` are shown on the device and
+  /// logged: cut to the cap whatever the device sent.
+  #[tokio::test]
+  async fn read_hello_clamps_labels() {
+    let mut frames =
+      stream::iter(vec![text(&DeviceWsFrame::Hello(WsHello {
+        protocol: WS_PROTOCOL,
+        version: "9".repeat(1 << 20),
+        agent: Some("x".repeat(1 << 20)),
+        mounts: Vec::new(),
+      }))]);
+    let hello = read_hello(&mut frames).await.unwrap();
+    assert_eq!(hello.version.len(), MAX_HELLO_LABEL_BYTES);
+    assert_eq!(hello.agent.unwrap().len(), MAX_HELLO_LABEL_BYTES);
+  }
+
+  /// A cancelled connection closes normally: the device gets what
+  /// was queued (the kick saying why), then a close with the normal
+  /// code, and the connection ends once the device answered it, not
+  /// at the bound.
+  #[tokio::test]
+  async fn cancelled_connections_close_normally() {
+    use tokio_tungstenite::tungstenite::{
+      self, protocol::frame::coding::CloseCode,
+    };
+
+    let (conn_tx, mut conns) = mpsc::unbounded_channel();
+    let (closed_tx, mut closed) = mpsc::unbounded_channel();
+    let app = Router::new().route(
+      "/",
+      axum::routing::any(move |upgrade: WebSocketUpgrade| {
+        let conn_tx = conn_tx.clone();
+        let closed_tx = closed_tx.clone();
+        async move {
+          upgrade.on_upgrade(move |socket| async move {
+            let (sink, mut stream) = socket.split();
+            let (outbound, outbound_rx) =
+              mpsc::channel(OUTBOUND_BUFFER);
+            let now = chrono::Utc::now();
+            let device = DeviceRecord {
+              id:
+                cicada_client::entities::device::DeviceId::from_u128(
+                  2,
+                ),
+              name: String::from("closing"),
+              public_keys: Vec::new(),
+              enabled: true,
+              groups: Vec::new(),
+              connected: true,
+              periphery_version: None,
+              agent: None,
+              mounts: Vec::new(),
+              last_seen_at: None,
+              cidr_whitelist: Vec::new(),
+              created_at: now,
+              updated_at: now,
+              key_max_age_secs: 0,
+            };
+            let conn = DeviceConnection::new(
+              device,
+              String::from("closing-public-key"),
+              None,
+              IpAddr::from([127, 0, 0, 1]),
+              String::from("test"),
+              None,
+              Vec::new(),
+              Interest::none(),
+              outbound,
+            );
+            let writer = tokio::spawn(writer_task(
+              sink,
+              outbound_rx,
+              conn.clone(),
+            ));
+            let _ = conn_tx.send(conn.clone());
+            // As the reader stops on it.
+            conn.cancelled().await;
+            let begun = std::time::Instant::now();
+            close(writer, &mut stream).await;
+            let _ = closed_tx.send(begun.elapsed());
+          })
+        }
+      }),
+    );
+    let listener =
+      tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await });
+
+    let (mut socket, _) =
+      tokio_tungstenite::connect_async(format!("ws://{addr}/"))
+        .await
+        .unwrap();
+    let conn = conns.recv().await.unwrap();
+    conn.cancel(Some(registry::KICK_SHUTDOWN));
+
+    match socket.next().await {
+      Some(Ok(tungstenite::Message::Text(text))) => {
+        match serde_json::from_str::<CoreWsFrame>(text.as_str()) {
+          Ok(CoreWsFrame::Kick(kick)) => {
+            assert_eq!(kick.reason, registry::KICK_SHUTDOWN)
+          }
+          frame => panic!("expected the kick, got {frame:?}"),
+        }
+      }
+      message => panic!("expected the kick, got {message:?}"),
+    }
+    match socket.next().await {
+      Some(Ok(tungstenite::Message::Close(Some(frame)))) => {
+        assert_eq!(frame.code, CloseCode::Normal)
+      }
+      message => panic!("expected a normal close, got {message:?}"),
+    }
+    // Reading on sends the device's answering close, and the
+    // connection ends.
+    while let Some(Ok(_)) = socket.next().await {}
+    let waited =
+      tokio::time::timeout(Duration::from_secs(5), closed.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(waited < CLOSE_REPLY_TIMEOUT, "{waited:?}");
   }
 
   #[tokio::test]

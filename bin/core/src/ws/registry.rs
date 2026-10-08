@@ -13,7 +13,9 @@ use std::{
 
 use chrono::{DateTime, Utc};
 use cicada_client::{
-  api::ws::{ChangeEvent, CoreWsFrame, MountInfo, WsKick},
+  api::ws::{
+    ChangeEvent, CoreWsFrame, KICK_SUPERSEDED, MountInfo, WsKick,
+  },
   entities::device::{DeviceId, DeviceRecord},
 };
 use dashmap::DashMap;
@@ -37,6 +39,9 @@ pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 const LAST_SEEN_FLUSH_INTERVAL: std::time::Duration =
   std::time::Duration::from_secs(60);
 
+/// How many devices one statement of a last_seen flush writes.
+const LAST_SEEN_FLUSH_CHUNK: usize = 1000;
+
 /// The filesystems / environments a connection's [ChangeEvent]s
 /// are filtered by, resolved from the declared mounts intersected
 /// with the device's policies. Refreshed by every policy write for
@@ -52,8 +57,8 @@ pub struct Interest {
   pub filesystems: HashSet<String>,
   /// Declared + permitted filesystem ids that are archived. They
   /// serve nothing, and no write to one emits an event but its
-  /// restore ([super::events::change_events]), which must reach
-  /// the devices mounting it.
+  /// restore ([crate::api::write::WriteRequest::change_events]),
+  /// which must reach the devices mounting it.
   pub archived_filesystems: HashSet<String>,
   /// Declared + permitted environment ids.
   pub environments: HashSet<String>,
@@ -311,7 +316,7 @@ impl DeviceConnection {
 /// past its own half-dead old session).
 pub fn insert(conn: Arc<DeviceConnection>) {
   if let Some(old) = REGISTRY.insert(conn.device.id.0.clone(), conn) {
-    old.cancel(Some("superseded by a newer connection"));
+    old.cancel(Some(KICK_SUPERSEDED));
   }
 }
 
@@ -347,31 +352,59 @@ pub fn is_empty() -> bool {
   REGISTRY.is_empty()
 }
 
-/// Kicks every connection and flushes their last_seen — the
+/// The reason every connection is kicked with when Core stops.
+pub const KICK_SHUTDOWN: &str = "core is shutting down";
+
+/// How long [shutdown_all] waits for the connections to close.
+const SHUTDOWN_CLOSE_WAIT: std::time::Duration =
+  std::time::Duration::from_secs(5);
+
+/// Closes every connection and flushes their last_seen — the
 /// shutdown path, so devices learn Core is going away instead of
 /// waiting out the silence timeout, and `last_seen_at` is not up
-/// to a flush interval stale across the restart.
+/// to a flush interval stale across the restart. Each connection
+/// gets a [KICK_SHUTDOWN] kick, then a normal close, on its own
+/// tasks. Returns once every connection has closed (they leave the
+/// registry then), or after [SHUTDOWN_CLOSE_WAIT].
 pub async fn shutdown_all() {
-  let conns = connections();
+  shutdown(connections(), SHUTDOWN_CLOSE_WAIT).await
+}
+
+/// [shutdown_all] for `conns`, waiting `close_wait` at most.
+pub async fn shutdown(
+  conns: Vec<Arc<DeviceConnection>>,
+  close_wait: std::time::Duration,
+) {
   if conns.is_empty() {
     return;
   }
   for conn in &conns {
-    conn.cancel(Some("core is shutting down"));
+    conn.cancel(Some(KICK_SHUTDOWN));
   }
   // Bounded: last_seen is telemetry, and a SIGTERM with the
   // database down (a plausible reason to be restarting) must not
   // stall exit on per-device query timeouts.
   let _ = tokio::time::timeout(
     std::time::Duration::from_secs(3),
-    futures_util::future::join_all(
-      conns.iter().map(|conn| persist_last_seen(conn)),
-    ),
+    persist_last_seen_all(&conns),
   )
   .await;
-  // A moment for the writer tasks to drain the Kick + Close
-  // frames before the process exits.
-  tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+  // Bounded too: a device which never answers the close is
+  // dropped with the process.
+  let _ = tokio::time::timeout(close_wait, async {
+    while conns.iter().any(is_registered) {
+      tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+  })
+  .await;
+}
+
+/// Whether `conn` is still the registered connection of its device:
+/// a connection leaves the registry once it has closed.
+fn is_registered(conn: &Arc<DeviceConnection>) -> bool {
+  REGISTRY
+    .get(&conn.device.id.0)
+    .is_some_and(|registered| Arc::ptr_eq(&registered, conn))
 }
 
 /// Kicks the device's connection if one is live. Called by the
@@ -408,6 +441,27 @@ pub async fn persist_last_seen(conn: &DeviceConnection) {
       "Failed to persist last_seen for device {}: {:#}",
       conn.device.id.0, e.error
     );
+  }
+}
+
+/// Persists the connections' last_seen, [LAST_SEEN_FLUSH_CHUNK]
+/// devices per statement, swallowing (but logging) failures like
+/// [persist_last_seen].
+pub async fn persist_last_seen_all(conns: &[Arc<DeviceConnection>]) {
+  for chunk in conns.chunks(LAST_SEEN_FLUSH_CHUNK) {
+    let seen = chunk
+      .iter()
+      .map(|conn| (conn.device.id.clone(), conn.last_seen()))
+      .collect::<Vec<_>>();
+    if let Err(e) =
+      crate::db::query::device::set_devices_last_seen(&seen).await
+    {
+      warn!(
+        "Failed to persist last_seen for {} devices: {:#}",
+        seen.len(),
+        e.error
+      );
+    }
   }
 }
 
@@ -462,9 +516,7 @@ pub fn note_device_seen(device: &DeviceRecord) -> bool {
 pub async fn flush_last_seen_loop() {
   loop {
     tokio::time::sleep(LAST_SEEN_FLUSH_INTERVAL).await;
-    for conn in connections() {
-      persist_last_seen(&conn).await;
-    }
+    persist_last_seen_all(&connections()).await;
   }
 }
 

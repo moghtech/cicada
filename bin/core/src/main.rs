@@ -1,13 +1,20 @@
 #[macro_use]
 extern crate tracing;
 
-use tracing::Instrument as _;
+use std::{net::SocketAddr, time::Duration};
 
-use cicada_client::entities::config::core::CoreConfig;
+use futures_util::FutureExt as _;
+use mogh_server::axum_server::Handle;
+use tokio::{
+  signal::unix::{Signal, SignalKind, signal},
+  task::JoinHandle,
+};
+use tracing::Instrument as _;
 
 use crate::config::{core_config, init_core_keys};
 
 mod api;
+mod audit;
 mod auth;
 mod clients;
 mod config;
@@ -17,12 +24,17 @@ mod env_file;
 mod filesystem_providers;
 mod health;
 mod interpolate;
+mod names;
 mod permission;
 mod secret_providers;
 mod supporter;
 mod ws;
 
-async fn app() -> mogh_error::Result<()> {
+/// How long the requests in flight get to finish once Core is told
+/// to stop.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
+
+async fn app(handle: Handle<SocketAddr>) -> mogh_error::Result<()> {
   let startup_span = info_span!("CoreStartup");
   let config = core_config();
 
@@ -45,15 +57,12 @@ async fn app() -> mogh_error::Result<()> {
       (false, false) => info!("{:?}", config.sanitized()),
     }
 
-    // Setting zero for max attempts would refuse every
-    // authentication attempt, locking the instance out.
-    if config.auth_rate_limit_max_attempts < 1 {
-      return Err(mogh_error::Error::msg(
-        "[FATAL] Invalid 'auth_rate_limit_max_attempts' config: must be at \
-         least 1 (use 'auth_rate_limit_disabled' to turn the \
-         limiter off)",
-      ));
-    }
+    // A limiter locking the instance out, or one silently off.
+    crate::config::check_auth_rate_limit(config)
+      .map_err(|e| mogh_error::Error::msg(format!("[FATAL] {e:#}")))?;
+    // A database pool which can't run a query.
+    crate::config::check_database_pool(config)
+      .map_err(|e| mogh_error::Error::msg(format!("[FATAL] {e:#}")))?;
 
     // The tolerance is also the replay window of a captured signed
     // request: a minute is plenty for any clock NTP keeps.
@@ -82,7 +91,7 @@ async fn app() -> mogh_error::Result<()> {
         mogh_error::Error::msg(format!("[FATAL] {e:#}"))
       })?;
     info!("Signed Request Hosts: {signed_request_hosts:?}");
-    if config.host == CoreConfig::default().host {
+    if crate::config::is_example_host(&config.host) {
       warn!(
         "'host' (CICADA_HOST) is the example value. Devices and \
         signing keys sign their requests for the address they reach \
@@ -173,6 +182,15 @@ async fn app() -> mogh_error::Result<()> {
         .instrument(info_span!("SyncWorkloadUsers")),
     );
 
+    // Remove the repository caches no filesystem source references
+    // (left behind by provider purges while Core was down, say).
+    // Each provider's caches go under its sync lock. Never blocks
+    // startup.
+    tokio::spawn(
+      crate::filesystem_providers::git::sweep_caches()
+        .instrument(info_span!("SweepRepositoryCaches")),
+    );
+
     // The loops below run for the process lifetime, and their
     // spans with them: log context only, never exported (a span
     // exports once it closes). They are roots rather than children
@@ -199,7 +217,7 @@ async fn app() -> mogh_error::Result<()> {
     // and then hourly. Zero days keeps the trail forever.
     if config.audit_log_retention_days > 0 {
       tokio::spawn(
-        crate::api::audit::prune_loop(
+        crate::audit::prune_loop(
           config.audit_log_retention_days,
         )
         .instrument(info_span!(parent: None, "AuditLogPrune")),
@@ -211,7 +229,7 @@ async fn app() -> mogh_error::Result<()> {
   .instrument(startup_span)
   .await?;
 
-  mogh_server::serve_app(api::app(), config, None)
+  mogh_server::serve_app(api::app(), config, handle)
     .await
     .map_err(Into::into)
 }
@@ -229,24 +247,109 @@ async fn main() -> mogh_error::Result<()> {
   let config = core_config();
   mogh_logger::init(&config.logging)?;
 
-  let mut term_signal = tokio::signal::unix::signal(
-    tokio::signal::unix::SignalKind::terminate(),
-  )?;
+  let mut signals = ShutdownSignals::listen([
+    (SignalKind::terminate(), "SIGTERM"),
+    (SignalKind::interrupt(), "SIGINT"),
+  ])?;
+  let handle = Handle::new();
+  let mut server = tokio::spawn(app(handle.clone()));
 
   let res = tokio::select! {
-    res = tokio::spawn(app()) => match res {
-      Ok(res) => res,
-      Err(e) => Err(e.into()),
-    },
-    _ = term_signal.recv() => {
-      // Tell connected devices Core is going away (they reconnect
-      // with backoff) and flush their liveness before exiting.
-      crate::ws::registry::shutdown_all().await;
-      Ok(())
+    res = &mut server => joined(res),
+    signal = signals.recv() => {
+      shut_down(signal, &handle, server, &mut signals).await
     }
   };
   flush_traces().await;
   res
+}
+
+/// The signals Core stops on.
+struct ShutdownSignals([(Signal, &'static str); 2]);
+
+impl ShutdownSignals {
+  /// Listens for the `signals` (kind, name) from now on.
+  fn listen(
+    signals: [(SignalKind, &'static str); 2],
+  ) -> std::io::Result<Self> {
+    let [(first, first_name), (second, second_name)] = signals;
+    Ok(Self([
+      (signal(first)?, first_name),
+      (signal(second)?, second_name),
+    ]))
+  }
+
+  /// The name of the next of the signals received.
+  async fn recv(&mut self) -> &'static str {
+    let [(first, first_name), (second, second_name)] = &mut self.0;
+    tokio::select! {
+      _ = first.recv() => first_name,
+      _ = second.recv() => second_name,
+    }
+  }
+}
+
+/// Stops Core gracefully once `signal` arrived: the server stops
+/// accepting connections and lets the requests in flight finish
+/// ([drain], [SHUTDOWN_GRACE] at most, a second signal cuts it
+/// short), then the device websockets close with a normal close
+/// ([shutdown_all](crate::ws::registry::shutdown_all)), and Core
+/// exits. A Core still starting up, which serves nothing yet, stops
+/// at once.
+async fn shut_down(
+  signal: &str,
+  handle: &Handle<SocketAddr>,
+  server: JoinHandle<mogh_error::Result<()>>,
+  signals: &mut ShutdownSignals,
+) -> mogh_error::Result<()> {
+  if handle.listening().now_or_never().flatten().is_none() {
+    info!("{signal} received during startup, stopping");
+    server.abort();
+    return Ok(());
+  }
+  info!(
+    "{signal} received, shutting down: waiting up to {}s for the \
+    requests in flight (send it again to stop at once)",
+    SHUTDOWN_GRACE.as_secs()
+  );
+  let res =
+    drain(handle, server, SHUTDOWN_GRACE, signals.recv()).await;
+  // Tell connected devices Core is going away (they reconnect
+  // with backoff) and flush their liveness before exiting.
+  crate::ws::registry::shutdown_all().await;
+  info!("Shut down");
+  res
+}
+
+/// Stops the server gracefully: it accepts no more connections, and
+/// the requests in flight get to finish, for `grace` at most or
+/// until `cut_short` resolves (then they are dropped). Returns once
+/// the server stopped.
+async fn drain(
+  handle: &Handle<SocketAddr>,
+  mut server: JoinHandle<mogh_error::Result<()>>,
+  grace: Duration,
+  cut_short: impl Future,
+) -> mogh_error::Result<()> {
+  handle.graceful_shutdown(Some(grace));
+  tokio::select! {
+    res = &mut server => joined(res),
+    _ = cut_short => {
+      warn!("Stopping without waiting for the requests in flight");
+      handle.shutdown();
+      joined(server.await)
+    }
+  }
+}
+
+/// The result of the server task.
+fn joined(
+  res: Result<mogh_error::Result<()>, tokio::task::JoinError>,
+) -> mogh_error::Result<()> {
+  match res {
+    Ok(res) => res,
+    Err(e) => Err(e.into()),
+  }
 }
 
 /// Exports the spans still queued for the OTLP endpoint before the
@@ -258,5 +361,169 @@ async fn flush_traces() {
     Ok(Ok(())) => {}
     Ok(Err(e)) => warn!("Failed to flush traces | {e:#}"),
     Err(e) => warn!("Failed to flush traces | {e:?}"),
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use std::time::Instant;
+
+  use super::*;
+
+  /// Each of the signals is received, by its name. (User signals
+  /// here: the test process keeps its own SIGINT / SIGTERM.)
+  #[tokio::test]
+  async fn shutdown_signals_are_received() {
+    let mut signals = ShutdownSignals::listen([
+      (SignalKind::user_defined1(), "SIGUSR1"),
+      (SignalKind::user_defined2(), "SIGUSR2"),
+    ])
+    .unwrap();
+    assert!(signals.recv().now_or_never().is_none());
+    for (signal, name) in
+      [(libc::SIGUSR2, "SIGUSR2"), (libc::SIGUSR1, "SIGUSR1")]
+    {
+      // SAFETY: raises a signal the listener above handles.
+      assert_eq!(unsafe { libc::raise(signal) }, 0);
+      let received =
+        tokio::time::timeout(Duration::from_secs(5), signals.recv())
+          .await
+          .unwrap();
+      assert_eq!(received, name);
+    }
+  }
+
+  struct Local;
+
+  impl mogh_server::ServerConfig for Local {
+    fn bind_ip(&self) -> &str {
+      "127.0.0.1"
+    }
+    fn port(&self) -> u16 {
+      0
+    }
+  }
+
+  /// Serves `/slow` (half a second, announcing itself on `started`)
+  /// and `/stuck` (never answers) as Core serves its app.
+  async fn serve(
+    started: tokio::sync::mpsc::UnboundedSender<()>,
+  ) -> (
+    Handle<SocketAddr>,
+    JoinHandle<mogh_error::Result<()>>,
+    String,
+  ) {
+    let app = axum::Router::new()
+      .route(
+        "/slow",
+        axum::routing::get(move || async move {
+          let _ = started.send(());
+          tokio::time::sleep(Duration::from_millis(500)).await;
+          "done"
+        }),
+      )
+      .route(
+        "/stuck",
+        axum::routing::get(|| async {
+          std::future::pending::<()>().await;
+          "never"
+        }),
+      );
+    let handle = Handle::new();
+    let server = tokio::spawn({
+      let handle = handle.clone();
+      async move {
+        mogh_server::serve_app(app, Local, handle)
+          .await
+          .map_err(Into::into)
+      }
+    });
+    let addr = handle.listening().await.unwrap();
+    (handle, server, format!("http://{addr}"))
+  }
+
+  /// Stopping lets the requests in flight finish while new
+  /// connections are refused, and returns once they did. A request
+  /// outlasting the grace is dropped at its end, or once the stop is
+  /// cut short.
+  #[tokio::test]
+  async fn draining_finishes_the_requests_in_flight() {
+    let (started_tx, mut started) =
+      tokio::sync::mpsc::unbounded_channel();
+    let (handle, server, url) = serve(started_tx).await;
+    let slow = tokio::spawn(
+      reqwest::Client::new().get(format!("{url}/slow")).send(),
+    );
+    started.recv().await.unwrap();
+    let begun = Instant::now();
+    let drained = tokio::spawn(async move {
+      drain(
+        &handle,
+        server,
+        Duration::from_secs(20),
+        std::future::pending::<()>(),
+      )
+      .await
+    });
+    // The listener closes at once, the request is still running.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+      reqwest::Client::new()
+        .get(format!("{url}/slow"))
+        .send()
+        .await
+        .is_err(),
+      "a new connection was accepted while stopping"
+    );
+    let response = slow.await.unwrap().unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    assert_eq!(response.text().await.unwrap(), "done");
+    drained.await.unwrap().unwrap();
+    assert!(begun.elapsed() < Duration::from_secs(10));
+
+    // A request which never finishes: dropped once the grace ends...
+    let (started_tx, _started) =
+      tokio::sync::mpsc::unbounded_channel();
+    let (handle, server, url) = serve(started_tx).await;
+    let stuck = tokio::spawn(
+      reqwest::Client::new().get(format!("{url}/stuck")).send(),
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let begun = Instant::now();
+    drain(
+      &handle,
+      server,
+      Duration::from_millis(300),
+      std::future::pending::<()>(),
+    )
+    .await
+    .unwrap();
+    let took = begun.elapsed();
+    assert!(
+      took >= Duration::from_millis(300)
+        && took < Duration::from_secs(10),
+      "{took:?}"
+    );
+    assert!(stuck.await.unwrap().is_err());
+
+    // ...or once the stop is cut short (a second signal).
+    let (started_tx, _started) =
+      tokio::sync::mpsc::unbounded_channel();
+    let (handle, server, url) = serve(started_tx).await;
+    let stuck = tokio::spawn(
+      reqwest::Client::new().get(format!("{url}/stuck")).send(),
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let begun = Instant::now();
+    drain(
+      &handle,
+      server,
+      Duration::from_secs(60),
+      tokio::time::sleep(Duration::from_millis(200)),
+    )
+    .await
+    .unwrap();
+    assert!(begun.elapsed() < Duration::from_secs(10));
+    assert!(stuck.await.unwrap().is_err());
   }
 }

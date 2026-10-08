@@ -1,8 +1,11 @@
 use std::{path::PathBuf, sync::OnceLock};
 
 use cicada_client::entities::config::{
-  core::{CoreConfig, DatabaseConfig, Env},
-  logger::LogConfig,
+  IgnoredEnvVar,
+  core::{CoreConfig, DatabaseConfig, ENV_ALIASES, Env},
+  default_config_keywords, env_list,
+  logger::LogEnv,
+  resolve_env_aliases,
 };
 use colored::Colorize as _;
 use mogh_auth_client::config::{
@@ -94,9 +97,7 @@ pub fn signed_request_hosts(
 pub fn core_config() -> &'static CoreConfig {
   static CORE_CONFIG: OnceLock<CoreConfig> = OnceLock::new();
   CORE_CONFIG.get_or_init(|| {
-    let env: Env = match envy::from_env()
-      .context("Failed to parse Cicada Core environment")
-    {
+    let (env, log_env) = match read_env(std::env::vars()) {
       Ok(env) => env,
       Err(e) => {
         panic!("{e:?}");
@@ -110,8 +111,8 @@ pub fn core_config() -> &'static CoreConfig {
       );
       CoreConfig::default()
     } else {
-      let config_keywords = env
-        .cicada_config_keywords
+      let config_keywords = config_keywords(&env);
+      let config_keywords = config_keywords
         .iter()
         .map(String::as_str)
         .collect::<Vec<_>>();
@@ -138,27 +139,125 @@ pub fn core_config() -> &'static CoreConfig {
       .expect("Failed at parsing config from paths")
     };
 
-    apply_env_overrides(env, config)
+    apply_env_overrides(env, &log_env, config)
   })
+}
+
+/// Core's variables among `vars`, and the logging ones it shares
+/// with Periphery. A field set under both of its names (an alias
+/// and the canonical one) is read under one, with a warning
+/// ([resolve_env_aliases]), rather than fail the environment.
+fn read_env(
+  vars: impl IntoIterator<Item = (String, String)>,
+) -> mogh_error::anyhow::Result<(Env, LogEnv)> {
+  let (vars, ignored) = resolve_env_aliases(vars, ENV_ALIASES);
+  for IgnoredEnvVar { used, ignored } in ignored {
+    // Before logger init: printed like the other startup notes.
+    println!(
+      "{}: Both {used} and {ignored} are set, using {used} and ignoring {ignored}",
+      "WARN".yellow(),
+    );
+  }
+  let env = envy::from_iter(vars.clone())
+    .context("Failed to parse Cicada Core environment")?;
+  let log_env = envy::from_iter(vars)
+    .context("Failed to parse Cicada Core logging environment")?;
+  Ok((env, log_env))
+}
+
+/// Startup refuses an auth rate limiter which wouldn't do what it
+/// says: zero attempts refuses every authentication attempt,
+/// locking the instance out, and a zero window forgets every
+/// failure at once, turning the limiter off unannounced (which
+/// `auth_rate_limit_disabled` is for, and then the window counts
+/// for nothing).
+pub fn check_auth_rate_limit(
+  config: &CoreConfig,
+) -> mogh_error::anyhow::Result<()> {
+  if config.auth_rate_limit_max_attempts < 1 {
+    return Err(mogh_error::anyhow::anyhow!(
+      "Invalid 'auth_rate_limit_max_attempts' config: must be at \
+       least 1 (use 'auth_rate_limit_disabled' to turn the \
+       limiter off)"
+    ));
+  }
+  if !config.auth_rate_limit_disabled
+    && config.auth_rate_limit_window_seconds < 1
+  {
+    return Err(mogh_error::anyhow::anyhow!(
+      "Invalid 'auth_rate_limit_window_seconds' config: must be at \
+       least 1 (use 'auth_rate_limit_disabled' to turn the \
+       limiter off)"
+    ));
+  }
+  Ok(())
+}
+
+/// The longest `database.statement_timeout_secs`: Postgres takes
+/// `statement_timeout` in milliseconds up to `i32::MAX`.
+pub const MAX_STATEMENT_TIMEOUT_SECS: u64 = i32::MAX as u64 / 1000;
+
+/// Startup refuses a database pool which can't work: no connection
+/// at all (`database.max_connections` 0) runs no query, and a
+/// `database.statement_timeout_secs` past what Postgres takes fails
+/// every connection.
+pub fn check_database_pool(
+  config: &CoreConfig,
+) -> mogh_error::anyhow::Result<()> {
+  if config.database.max_connections < 1 {
+    return Err(mogh_error::anyhow::anyhow!(
+      "Invalid 'database.max_connections' config: must be at least 1"
+    ));
+  }
+  if config.database.statement_timeout_secs
+    > MAX_STATEMENT_TIMEOUT_SECS
+  {
+    return Err(mogh_error::anyhow::anyhow!(
+      "Invalid 'database.statement_timeout_secs' config: at most \
+       {MAX_STATEMENT_TIMEOUT_SECS} (0 sets none)"
+    ));
+  }
+  Ok(())
+}
+
+/// Whether `host` is the example value of the config, however it
+/// is written (a trailing slash, the default port, another case):
+/// by the host requests are signed for ([cicada_client::url_host]).
+pub fn is_example_host(host: &str) -> bool {
+  match (
+    cicada_client::url_host(host),
+    cicada_client::url_host(&CoreConfig::default().host),
+  ) {
+    (Ok(host), Ok(example)) => host == example,
+    _ => false,
+  }
+}
+
+/// `CICADA_CONFIG_KEYWORDS`, its entries trimmed ([env_list]). Left
+/// blank it counts as unset, the default patterns, rather than as
+/// one matching no file.
+fn config_keywords(env: &Env) -> Vec<String> {
+  env_list(Some(env.cicada_config_keywords.clone()))
+    .unwrap_or_else(default_config_keywords)
 }
 
 /// The config with the environment's overrides applied: each set
 /// variable replaces its field, and a `_FILE` variant (a path to a
 /// file holding the value, eg. a docker / kubernetes secret) takes
-/// precedence over the plain variable.
-fn apply_env_overrides(env: Env, config: CoreConfig) -> CoreConfig {
+/// precedence over the plain variable. A list variable's entries
+/// are trimmed, and one left blank counts as unset ([env_list]).
+fn apply_env_overrides(
+  env: Env,
+  log_env: &LogEnv,
+  config: CoreConfig,
+) -> CoreConfig {
   CoreConfig {
     title: env.cicada_title.unwrap_or(config.title),
     host: env.cicada_host.unwrap_or(config.host),
-    // Blank entries (a trailing comma in the variable) name no
-    // address.
-    extra_hosts: env
-      .cicada_extra_hosts
-      .unwrap_or(config.extra_hosts)
-      .into_iter()
-      .map(|address| address.trim().to_string())
-      .filter(|address| !address.is_empty())
-      .collect(),
+    // The config file's blank entries name no address either.
+    extra_hosts: env_list(env.cicada_extra_hosts).unwrap_or_else(
+      || env_list(Some(config.extra_hosts)).unwrap_or_default(),
+    ),
     port: env.cicada_port.unwrap_or(config.port),
     bind_ip: env.cicada_bind_ip.unwrap_or(config.bind_ip),
     jwt_secret: maybe_read_item_from_file(
@@ -191,6 +290,12 @@ fn apply_env_overrides(env: Env, config: CoreConfig) -> CoreConfig {
       db_name: env
         .cicada_database_db_name
         .unwrap_or(config.database.db_name),
+      max_connections: env
+        .cicada_database_max_connections
+        .unwrap_or(config.database.max_connections),
+      statement_timeout_secs: env
+        .cicada_database_statement_timeout_secs
+        .unwrap_or(config.database.statement_timeout_secs),
     },
     local_auth: env.cicada_local_auth.unwrap_or(config.local_auth),
     // The username set to nothing (an empty variable, or an empty
@@ -213,9 +318,10 @@ fn apply_env_overrides(env: Env, config: CoreConfig) -> CoreConfig {
     enable_new_users: env
       .cicada_enable_new_users
       .unwrap_or(config.enable_new_users),
-    lock_login_credentials_for: env
-      .cicada_lock_login_credentials_for
-      .unwrap_or(config.lock_login_credentials_for),
+    lock_login_credentials_for: env_list(
+      env.cicada_lock_login_credentials_for,
+    )
+    .unwrap_or(config.lock_login_credentials_for),
     oidc: OidcConfig {
       enabled: env.cicada_oidc_enabled.unwrap_or(config.oidc.enabled),
       provider: env
@@ -239,23 +345,20 @@ fn apply_env_overrides(env: Env, config: CoreConfig) -> CoreConfig {
         .unwrap_or(config.oidc.use_full_email),
       additional_audiences: maybe_read_list_from_file(
         env.cicada_oidc_additional_audiences_file,
-        env.cicada_oidc_additional_audiences,
+        env_list(env.cicada_oidc_additional_audiences),
       )
       .unwrap_or(config.oidc.additional_audiences),
       auto_redirect: env
         .cicada_oidc_auto_redirect
         .unwrap_or(config.oidc.auto_redirect),
-      additional_scopes: env
-        .cicada_oidc_additional_scopes
+      additional_scopes: env_list(env.cicada_oidc_additional_scopes)
         .unwrap_or(config.oidc.additional_scopes),
       groups_claim: env
         .cicada_oidc_groups_claim
         .unwrap_or(config.oidc.groups_claim),
-      allowed_groups: env
-        .cicada_oidc_allowed_groups
+      allowed_groups: env_list(env.cicada_oidc_allowed_groups)
         .unwrap_or(config.oidc.allowed_groups),
-      admin_groups: env
-        .cicada_oidc_admin_groups
+      admin_groups: env_list(env.cicada_oidc_admin_groups)
         .unwrap_or(config.oidc.admin_groups),
     },
     github_oauth: NamedOauthConfig {
@@ -292,8 +395,7 @@ fn apply_env_overrides(env: Env, config: CoreConfig) -> CoreConfig {
       enabled: env
         .cicada_oidc_token_exchange_enabled
         .unwrap_or(config.oidc_token_exchange.enabled),
-      audiences: env
-        .cicada_oidc_token_exchange_audiences
+      audiences: env_list(env.cicada_oidc_token_exchange_audiences)
         .unwrap_or(config.oidc_token_exchange.audiences),
       max_token_age_secs: env
         .cicada_oidc_token_exchange_max_token_age_secs
@@ -303,9 +405,10 @@ fn apply_env_overrides(env: Env, config: CoreConfig) -> CoreConfig {
       enabled: env
         .cicada_google_oauth_token_exchange_enabled
         .unwrap_or(config.google_oauth_token_exchange.enabled),
-      audiences: env
-        .cicada_google_oauth_token_exchange_audiences
-        .unwrap_or(config.google_oauth_token_exchange.audiences),
+      audiences: env_list(
+        env.cicada_google_oauth_token_exchange_audiences,
+      )
+      .unwrap_or(config.google_oauth_token_exchange.audiences),
       max_token_age_secs: env
         .cicada_google_oauth_token_exchange_max_token_age_secs
         .unwrap_or(
@@ -329,14 +432,12 @@ fn apply_env_overrides(env: Env, config: CoreConfig) -> CoreConfig {
     auth_rate_limit_window_seconds: env
       .cicada_auth_rate_limit_window_seconds
       .unwrap_or(config.auth_rate_limit_window_seconds),
-    trusted_proxies: env
-      .cicada_trusted_proxies
+    trusted_proxies: env_list(env.cicada_trusted_proxies)
       .unwrap_or(config.trusted_proxies),
     header_read_timeout_secs: env
       .cicada_header_read_timeout_secs
       .unwrap_or(config.header_read_timeout_secs),
-    cors_allowed_origins: env
-      .cicada_cors_allowed_origins
+    cors_allowed_origins: env_list(env.cicada_cors_allowed_origins)
       .unwrap_or(config.cors_allowed_origins),
     cors_allow_credentials: env
       .cicada_cors_allow_credentials
@@ -350,35 +451,13 @@ fn apply_env_overrides(env: Env, config: CoreConfig) -> CoreConfig {
     audit_log_retention_days: env
       .cicada_audit_log_retention_days
       .unwrap_or(config.audit_log_retention_days),
-    logging: LogConfig {
-      level: env.cicada_logging_level.unwrap_or(config.logging.level),
-      stdio: env.cicada_logging_stdio.unwrap_or(config.logging.stdio),
-      pretty: env
-        .cicada_logging_pretty
-        .unwrap_or(config.logging.pretty),
-      location: env
-        .cicada_logging_location
-        .unwrap_or(config.logging.location),
-      ansi: env.cicada_logging_ansi.unwrap_or(config.logging.ansi),
-      timestamps: env
-        .cicada_logging_timestamps
-        .unwrap_or(config.logging.timestamps),
-      otlp_endpoint: env
-        .cicada_logging_otlp_endpoint
-        .unwrap_or(config.logging.otlp_endpoint),
-      opentelemetry_service_name: env
-        .cicada_logging_opentelemetry_service_name
-        .unwrap_or(config.logging.opentelemetry_service_name),
-      opentelemetry_scope_name: env
-        .cicada_logging_opentelemetry_scope_name
-        .unwrap_or(config.logging.opentelemetry_scope_name),
-    },
-    pretty_startup_config: env
-      .cicada_pretty_startup_config
-      .unwrap_or(config.pretty_startup_config),
-    unsafe_unsanitized_startup_config: env
-      .cicada_unsafe_unsanitized_startup_config
-      .unwrap_or(config.unsafe_unsanitized_startup_config),
+    logging: log_env.logging(config.logging),
+    pretty_startup_config: log_env
+      .pretty_startup_config(config.pretty_startup_config),
+    unsafe_unsanitized_startup_config: log_env
+      .unsafe_unsanitized_startup_config(
+        config.unsafe_unsanitized_startup_config,
+      ),
     ssl_enabled: env.cicada_ssl_enabled.unwrap_or(config.ssl_enabled),
     ssl_key_file: env
       .cicada_ssl_key_file
@@ -401,6 +480,9 @@ fn apply_env_overrides(env: Env, config: CoreConfig) -> CoreConfig {
       .unwrap_or(config.ui_index_force_no_cache),
   }
 }
+
+#[cfg(test)]
+mod shipped_files;
 
 #[cfg(test)]
 mod tests {
@@ -452,7 +534,11 @@ mod tests {
         .map(|(key, value)| (key.to_string(), value)),
     )
     .unwrap();
-    let config = apply_env_overrides(env, CoreConfig::default());
+    let config = apply_env_overrides(
+      env,
+      &LogEnv::default(),
+      CoreConfig::default(),
+    );
     std::fs::remove_dir_all(&dir).unwrap();
     assert_eq!(config.oidc.client_id, "oidc-id");
     assert_eq!(config.oidc.client_secret, "oidc-secret");
@@ -468,8 +554,240 @@ mod tests {
       String::from("plain-secret"),
     )])
     .unwrap();
-    let config = apply_env_overrides(env, CoreConfig::default());
+    let config = apply_env_overrides(
+      env,
+      &LogEnv::default(),
+      CoreConfig::default(),
+    );
     assert_eq!(config.oidc.client_secret, "plain-secret");
+  }
+
+  /// The logging variables, read like Periphery reads them
+  /// ([LogEnv]), apply over the config file's logging and the
+  /// startup config log switches.
+  #[test]
+  fn logging_env_overrides_apply() {
+    use cicada_client::entities::config::logger::{
+      LogConfig, LogLevel,
+    };
+    let log_env: LogEnv = envy::from_iter(
+      [
+        ("CICADA_LOGGING_LEVEL", "debug"),
+        ("CICADA_LOGGING_PRETTY", "true"),
+        ("CICADA_LOGGING_OTLP_ENDPOINT", "http://otel:4318"),
+        ("CICADA_PRETTY_STARTUP_CONFIG", "true"),
+        ("CICADA_UNSAFE_UNSANITIZED_STARTUP_CONFIG", "true"),
+      ]
+      .map(|(key, value)| (key.to_string(), value.to_string())),
+    )
+    .unwrap();
+    let env = || -> Env {
+      envy::from_iter(std::iter::empty::<(String, String)>()).unwrap()
+    };
+    let config =
+      apply_env_overrides(env(), &log_env, CoreConfig::default());
+    assert_eq!(config.logging.level, LogLevel::Debug);
+    assert!(config.logging.pretty);
+    assert_eq!(config.logging.otlp_endpoint, "http://otel:4318");
+    assert_eq!(
+      config.logging.opentelemetry_service_name,
+      LogConfig::default().opentelemetry_service_name
+    );
+    assert!(config.pretty_startup_config);
+    assert!(config.unsafe_unsanitized_startup_config);
+    // Unset: the config file's values.
+    let file = CoreConfig {
+      logging: LogConfig {
+        level: LogLevel::Warn,
+        ..Default::default()
+      },
+      pretty_startup_config: true,
+      ..Default::default()
+    };
+    let config = apply_env_overrides(env(), &LogEnv::default(), file);
+    assert_eq!(config.logging.level, LogLevel::Warn);
+    assert!(config.pretty_startup_config);
+    assert!(!config.unsafe_unsanitized_startup_config);
+  }
+
+  /// A variable set under both of its names (a serde alias and the
+  /// canonical one, eg. from an old compose file and a new one)
+  /// doesn't fail the environment (a panic before logging is set
+  /// up): the canonical name wins, unless it is set but blank.
+  #[test]
+  fn env_aliases_set_with_their_canonical_names_resolve() {
+    let read = |vars: &[(&str, &str)]| {
+      read_env(
+        vars
+          .iter()
+          .map(|(key, value)| (key.to_string(), value.to_string())),
+      )
+      .map(|(env, _)| env)
+    };
+    let env = read(&[
+      ("CICADA_GITHUB_OAUTH_ID", "old-id"),
+      ("CICADA_GITHUB_OAUTH_CLIENT_ID", "new-id"),
+      ("cicada_google_oauth_client_secret_file", "/run/new"),
+      ("CICADA_GOOGLE_OAUTH_SECRET_FILE", "/run/old"),
+      ("CICADA_CONFIG_PATH", "/config/old"),
+      ("CICADA_CONFIG_PATHS", "/config/new"),
+      ("CICADA_CONFIG_KEYWORD", "*old.*"),
+      ("CICADA_CONFIG_KEYWORDS", "*new.*"),
+    ])
+    .unwrap();
+    assert_eq!(
+      env.cicada_github_oauth_client_id.as_deref(),
+      Some("new-id")
+    );
+    assert_eq!(
+      env.cicada_google_oauth_client_secret_file,
+      Some(PathBuf::from("/run/new"))
+    );
+    assert_eq!(
+      env.cicada_config_paths,
+      [PathBuf::from("/config/new")]
+    );
+    assert_eq!(env.cicada_config_keywords, ["*new.*"]);
+    // A blank canonical name doesn't shadow the alias.
+    let env = read(&[
+      ("CICADA_GITHUB_OAUTH_CLIENT_SECRET", " "),
+      ("CICADA_GITHUB_OAUTH_SECRET", "old-secret"),
+    ])
+    .unwrap();
+    assert_eq!(
+      env.cicada_github_oauth_client_secret.as_deref(),
+      Some("old-secret")
+    );
+    // Either name alone, as before.
+    let env = read(&[("CICADA_GOOGLE_OAUTH_ID", "id")]).unwrap();
+    assert_eq!(
+      env.cicada_google_oauth_client_id.as_deref(),
+      Some("id")
+    );
+  }
+
+  /// The limiter needs at least one attempt and a window of at least
+  /// a second (a 0 window forgets every failure at once, which turns
+  /// the limiter off unannounced), unless it is disabled.
+  #[test]
+  fn auth_rate_limit_is_validated() {
+    let check = |max_attempts: u16, window: u64, disabled: bool| {
+      check_auth_rate_limit(&CoreConfig {
+        auth_rate_limit_max_attempts: max_attempts,
+        auth_rate_limit_window_seconds: window,
+        auth_rate_limit_disabled: disabled,
+        ..Default::default()
+      })
+    };
+    check(5, 15, false).unwrap();
+    check(1, 1, false).unwrap();
+    let e = format!("{:#}", check(0, 15, false).unwrap_err());
+    assert!(e.contains("auth_rate_limit_max_attempts"), "{e}");
+    let e = format!("{:#}", check(5, 0, false).unwrap_err());
+    assert!(e.contains("auth_rate_limit_window_seconds"), "{e}");
+    // A disabled limiter's window counts for nothing.
+    check(5, 0, true).unwrap();
+  }
+
+  /// The database pool settings: their defaults (a config file
+  /// without them included), the environment's overrides, and the
+  /// startup check (at least one connection, a timeout Postgres
+  /// takes).
+  #[test]
+  fn database_pool_settings_are_read_and_validated() {
+    use cicada_client::entities::config::core::DatabaseConfig;
+    let defaults = CoreConfig::default().database;
+    assert_eq!(
+      (defaults.max_connections, defaults.statement_timeout_secs),
+      (10, 0)
+    );
+    let from_file = serde_json::from_value::<DatabaseConfig>(
+      serde_json::json!({ "uri": "postgres://db:5432/cicada" }),
+    )
+    .unwrap();
+    assert_eq!(
+      (from_file.max_connections, from_file.statement_timeout_secs),
+      (10, 0)
+    );
+    let from_file =
+      serde_json::from_value::<DatabaseConfig>(serde_json::json!({
+        "max_connections": 4,
+        "statement_timeout_secs": 60,
+      }))
+      .unwrap();
+    assert_eq!(
+      (from_file.max_connections, from_file.statement_timeout_secs),
+      (4, 60)
+    );
+
+    let with_env = |vars: &[(&str, &str)]| {
+      let env: Env = envy::from_iter(
+        vars
+          .iter()
+          .map(|(key, value)| (key.to_string(), value.to_string())),
+      )
+      .unwrap();
+      let mut config = CoreConfig::default();
+      config.database.max_connections = 4;
+      config.database.statement_timeout_secs = 60;
+      apply_env_overrides(env, &LogEnv::default(), config)
+    };
+    // Unset, the file's values stay.
+    let config = with_env(&[]);
+    assert_eq!(
+      (
+        config.database.max_connections,
+        config.database.statement_timeout_secs
+      ),
+      (4, 60)
+    );
+    let config = with_env(&[
+      ("CICADA_DATABASE_MAX_CONNECTIONS", "25"),
+      ("CICADA_DATABASE_STATEMENT_TIMEOUT_SECS", "0"),
+    ]);
+    assert_eq!(
+      (
+        config.database.max_connections,
+        config.database.statement_timeout_secs
+      ),
+      (25, 0)
+    );
+
+    let check = |max_connections: u32,
+                 statement_timeout_secs: u64| {
+      let mut config = CoreConfig::default();
+      config.database.max_connections = max_connections;
+      config.database.statement_timeout_secs = statement_timeout_secs;
+      check_database_pool(&config)
+    };
+    check(10, 0).unwrap();
+    check(1, MAX_STATEMENT_TIMEOUT_SECS).unwrap();
+    let e = format!("{:#}", check(0, 0).unwrap_err());
+    assert!(e.contains("database.max_connections"), "{e}");
+    let e = format!(
+      "{:#}",
+      check(10, MAX_STATEMENT_TIMEOUT_SECS + 1).unwrap_err()
+    );
+    assert!(e.contains("database.statement_timeout_secs"), "{e}");
+  }
+
+  /// The example `host` is recognized however it is written.
+  #[test]
+  fn example_host_is_recognized() {
+    for host in [
+      "https://cicada.example.com",
+      "https://cicada.example.com/",
+      "https://Cicada.Example.com:443",
+    ] {
+      assert!(is_example_host(host), "{host}");
+    }
+    for host in [
+      "https://cicada.mycorp.com",
+      "https://cicada.example.com:8443",
+      "",
+    ] {
+      assert!(!is_example_host(host), "{host}");
+    }
   }
 
   /// The init admin's username and password come from the file
@@ -494,7 +812,11 @@ mod tests {
           .map(|(key, value)| (key.to_string(), value.clone())),
       )
       .unwrap();
-      apply_env_overrides(env, CoreConfig::default())
+      apply_env_overrides(
+        env,
+        &LogEnv::default(),
+        CoreConfig::default(),
+      )
     };
 
     // Nothing set: no init admin, the default password.
@@ -542,6 +864,7 @@ mod tests {
       .unwrap();
       let config = apply_env_overrides(
         env,
+        &LogEnv::default(),
         CoreConfig {
           init_admin_username: Some(String::from("from-file")),
           ..Default::default()
@@ -555,8 +878,12 @@ mod tests {
     )])
     .unwrap();
     assert_eq!(
-      apply_env_overrides(env, CoreConfig::default())
-        .init_admin_username,
+      apply_env_overrides(
+        env,
+        &LogEnv::default(),
+        CoreConfig::default()
+      )
+      .init_admin_username,
       None
     );
     // The config file's own value applies without a variable, and
@@ -566,6 +893,7 @@ mod tests {
         .unwrap();
     let from_config = apply_env_overrides(
       env.clone(),
+      &LogEnv::default(),
       CoreConfig {
         init_admin_username: Some(String::from("config-admin")),
         ..Default::default()
@@ -577,6 +905,7 @@ mod tests {
     );
     let from_config = apply_env_overrides(
       env,
+      &LogEnv::default(),
       CoreConfig {
         init_admin_username: Some(String::new()),
         ..Default::default()
@@ -584,6 +913,101 @@ mod tests {
     );
     assert_eq!(from_config.init_admin_username, None);
     std::fs::remove_dir_all(&dir).unwrap();
+  }
+
+  /// Every list variable is comma separated: each entry trimmed,
+  /// blank ones dropped, so `a, b,` is `a` and `b` (the consumers
+  /// compare entries exactly). A variable left blank counts as
+  /// unset: the config file's list stays.
+  #[test]
+  fn list_overrides_are_trimmed() {
+    let config = |vars: &[(&str, &str)], config: CoreConfig| {
+      let env: Env = envy::from_iter(
+        vars
+          .iter()
+          .map(|(key, value)| (key.to_string(), value.to_string())),
+      )
+      .unwrap();
+      apply_env_overrides(env, &LogEnv::default(), config)
+    };
+    let lists = [
+      "CICADA_LOCK_LOGIN_CREDENTIALS_FOR",
+      "CICADA_OIDC_ADDITIONAL_AUDIENCES",
+      "CICADA_OIDC_ADDITIONAL_SCOPES",
+      "CICADA_OIDC_ALLOWED_GROUPS",
+      "CICADA_OIDC_ADMIN_GROUPS",
+      "CICADA_OIDC_TOKEN_EXCHANGE_AUDIENCES",
+      "CICADA_GOOGLE_OAUTH_TOKEN_EXCHANGE_AUDIENCES",
+      "CICADA_TRUSTED_PROXIES",
+      "CICADA_CORS_ALLOWED_ORIGINS",
+      "CICADA_EXTRA_HOSTS",
+    ];
+    let all = |config: &CoreConfig| {
+      [
+        config.lock_login_credentials_for.clone(),
+        config.oidc.additional_audiences.clone(),
+        config.oidc.additional_scopes.clone(),
+        config.oidc.allowed_groups.clone(),
+        config.oidc.admin_groups.clone(),
+        config.oidc_token_exchange.audiences.clone(),
+        config.google_oauth_token_exchange.audiences.clone(),
+        config.trusted_proxies.clone(),
+        config.cors_allowed_origins.clone(),
+        config.extra_hosts.clone(),
+      ]
+    };
+    let set = lists.map(|name| (name, " a, b ,, "));
+    for (name, list) in
+      lists.iter().zip(all(&config(&set, Default::default())))
+    {
+      assert_eq!(list, ["a", "b"], "{name}");
+    }
+    // Blank: the config file's list stays (for `allowed_groups`, an
+    // empty list would admit everyone, a blank entry no one).
+    let file = CoreConfig {
+      lock_login_credentials_for: vec![String::from("file")],
+      oidc: OidcConfig {
+        additional_audiences: vec![String::from("file")],
+        additional_scopes: vec![String::from("file")],
+        allowed_groups: vec![String::from("file")],
+        admin_groups: vec![String::from("file")],
+        ..Default::default()
+      },
+      oidc_token_exchange: TokenExchangeConfig {
+        audiences: vec![String::from("file")],
+        ..Default::default()
+      },
+      google_oauth_token_exchange: TokenExchangeConfig {
+        audiences: vec![String::from("file")],
+        ..Default::default()
+      },
+      trusted_proxies: vec![String::from("file")],
+      cors_allowed_origins: vec![String::from("file")],
+      extra_hosts: vec![String::from("file")],
+      ..Default::default()
+    };
+    let keywords = |value: &str| {
+      config_keywords(
+        &envy::from_iter([(
+          String::from("CICADA_CONFIG_KEYWORDS"),
+          String::from(value),
+        )])
+        .unwrap(),
+      )
+    };
+    assert_eq!(
+      keywords(" *config.*, *local.* ,"),
+      ["*config.*", "*local.*"]
+    );
+    for blank in ["", " ", " , "] {
+      assert_eq!(keywords(blank), ["*config.*"], "{blank:?}");
+      let set = lists.map(|name| (name, blank));
+      for (name, list) in
+        lists.iter().zip(all(&config(&set, file.clone())))
+      {
+        assert_eq!(list, ["file"], "{name} = {blank:?}");
+      }
+    }
   }
 
   /// `CICADA_EXTRA_HOSTS` is a comma separated list, and signed
@@ -597,7 +1021,11 @@ mod tests {
           .map(|(key, value)| (key.to_string(), value.to_string())),
       )
       .unwrap();
-      apply_env_overrides(env, CoreConfig::default())
+      apply_env_overrides(
+        env,
+        &LogEnv::default(),
+        CoreConfig::default(),
+      )
     };
 
     // Only `host` by default.
