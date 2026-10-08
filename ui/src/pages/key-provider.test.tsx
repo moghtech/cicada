@@ -13,8 +13,6 @@ const mocks = vi.hoisted(() => ({
   superAdmin: { value: false },
 }));
 
-// The app entry (mounts the app and imports its styles).
-vi.mock("@/main", () => ({ CICADA_BASE_URL: "http://cicada.test" }));
 vi.mock("mogh_auth_client", async () => ({
   LOGIN_TOKENS: (await import("@/test/login-tokens")).fakeLoginTokens(),
 }));
@@ -86,6 +84,7 @@ const APP_ON_PROVIDER = key({
 function serve(
   provider: Types.KeyProviderRecord,
   keys: Types.EncryptionKeyEntity[] = [key({ id: "app", app: true })],
+  archived: Types.EncryptionKeyEntity[] = [],
 ) {
   mocks.read.mockImplementation(async (type) => {
     switch (type) {
@@ -95,6 +94,8 @@ function serve(
         return provider;
       case "ListEncryptionKeys":
         return keys;
+      case "ListArchivedEncryptionKeys":
+        return archived;
       case "ListKeyProviders":
         return [provider];
       default:
@@ -490,5 +491,112 @@ describe("KeyProviderPage super admin gate", () => {
       expect(screen.getByDisplayValue(ENDPOINT)).toBeDisabled(),
     );
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+});
+
+describe("KeyProviderPage keys living on the provider", () => {
+  /** An External key on PROVIDER (not the app key). */
+  const ON_PROVIDER = key({
+    id: "on",
+    name: "on-provider",
+    kind: Types.EncryptionKeyKind.External,
+    provider: PROVIDER.id,
+  });
+  const LOCKED = /encryption keys live on this provider/;
+  const credentialInput = () =>
+    screen.getByPlaceholderText("Vault token (or AppRole secret id)");
+
+  it("locks the connection and credential of a provider a key lives on", async () => {
+    serve(PROVIDER, [ON_PROVIDER]);
+    renderProvider();
+    expect((await screen.findAllByText(LOCKED)).length).toBeGreaterThan(0);
+    expect(screen.getByDisplayValue(ENDPOINT)).toBeDisabled();
+    expect(credentialInput()).toBeDisabled();
+    // Only those fields: renaming and the bootstrap key move stay
+    // open, so the config itself is not locked.
+    expect(screen.queryByText("Super admin only")).not.toBeInTheDocument();
+  });
+
+  it("counts an archived key living on it", async () => {
+    serve(PROVIDER, [], [{ ...ON_PROVIDER, archived: "2026-09-23T11:00:00Z" }]);
+    renderProvider();
+    expect((await screen.findAllByText(LOCKED)).length).toBeGreaterThan(0);
+    expect(screen.getByDisplayValue(ENDPOINT)).toBeDisabled();
+  });
+
+  it("leaves a provider no key lives on open", async () => {
+    serve(
+      PROVIDER,
+      [key({ id: "elsewhere", provider: "kp2" })],
+      [{ ...ON_PROVIDER, provider: "kp2", archived: "2026-09-23T11:00:00Z" }],
+    );
+    renderProvider();
+    await endpointInput();
+    await waitFor(() =>
+      expect(mocks.read).toHaveBeenCalledWith(
+        "ListArchivedEncryptionKeys",
+        expect.anything(),
+      ),
+    );
+    expect(credentialInput()).toBeEnabled();
+    expect(screen.queryByText(LOCKED)).not.toBeInTheDocument();
+  });
+
+  it("leaves it to a super admin", async () => {
+    mocks.superAdmin.value = true;
+    serve(PROVIDER, [ON_PROVIDER]);
+    renderProvider();
+    await endpointInput();
+    expect(credentialInput()).toBeEnabled();
+    expect(screen.queryByText(LOCKED)).not.toBeInTheDocument();
+  });
+});
+
+describe("KeyProviderPage switching providers", () => {
+  it("starts the next provider from its own record", async () => {
+    const other = {
+      ...PROVIDER,
+      id: "kp2",
+      name: "provider-two",
+      endpoint: "https://vault.two",
+    } as Types.KeyProviderRecord;
+    mocks.read.mockImplementation(async (type, params) => {
+      switch (type) {
+        case "GetCoreInfo":
+          return { title: "Cicada" };
+        case "GetKeyProvider":
+          return (params as { id: string }).id === other.id ? other : PROVIDER;
+        case "ListEncryptionKeys":
+        case "ListArchivedEncryptionKeys":
+          return [];
+        default:
+          throw new Error(`unexpected read ${type}`);
+      }
+    });
+    const { navigate } = renderApp(<KeyProviderPage />, {
+      path: "/key-providers/:keyProvider",
+      at: "/key-providers/kp1",
+    });
+    fireEvent.change(await endpointInput(), {
+      target: { value: "https://vault.typed" },
+    });
+    fireEvent.change(
+      screen.getByPlaceholderText("Vault token (or AppRole secret id)"),
+      { target: { value: "typed-token" } },
+    );
+
+    // The omni search links straight to the other provider.
+    await navigate("/key-providers/kp2");
+    const endpoint = (await screen.findByDisplayValue(
+      "https://vault.two",
+    )) as HTMLInputElement;
+    await waitFor(() => expect(endpoint).toBeEnabled());
+    expect(
+      screen.getByPlaceholderText("Vault token (or AppRole secret id)"),
+    ).toHaveValue("");
+    expect(screen.queryByDisplayValue("typed-token")).not.toBeInTheDocument();
+    expect(
+      screen.queryByText("Enter the credential again"),
+    ).not.toBeInTheDocument();
   });
 });

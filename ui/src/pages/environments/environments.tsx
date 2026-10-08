@@ -1,6 +1,6 @@
 import { TablePagination } from "@/components/pagination";
 import { keepPreviousData } from "@tanstack/react-query";
-import { DataTable, SearchInput, Page } from "mogh_ui";
+import { DataTable, SearchInput, SortableHeader, Page } from "mogh_ui";
 import CreateEnvironment from "@/create/environment";
 import {
   useInvalidate,
@@ -10,7 +10,7 @@ import {
   useWrite,
 } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
-import { useListPage } from "@/lib/list";
+import { type ListColumn, updatedAtColumn, useListPage } from "@/lib/list";
 import { Badge, Group, Text } from "@mantine/core";
 import { Types } from "cicada_client";
 import ResourceLink, { EnvironmentLink } from "@/components/resource-link";
@@ -76,83 +76,12 @@ const EnvironmentsPage = () => {
         data={data ?? []}
         {...tableSortProps}
         selectOptions={selectOptions}
-        columns={[
-          {
-            header: "Name",
-            id: Types.EnvironmentSortBy.Name,
-            accessorKey: "path",
-            enableSorting: false,
-            cell: ({ row }) => (
-              <EnvironmentLink
-                id={row.original.id}
-                path={row.original.path ?? row.original.name}
-                indent={
-                  tree
-                    ? listedAncestors(
-                        row.original.path ?? row.original.name,
-                        listed,
-                      )
-                    : undefined
-                }
-              />
-            ),
-          },
-          {
-            header: "Encryption Key",
-            accessorKey: "encryption_key",
-            cell: ({ row }) => (
-              <Group gap="xs" wrap="nowrap">
-                {row.original.encryption_key && (
-                  <ResourceLink
-                    type="EncryptionKey"
-                    id={row.original.encryption_key}
-                  />
-                )}
-                {Number(row.original.unrotated_secrets ?? 0) > 0 && (
-                  <Badge color="yellow" variant="light">
-                    {row.original.unrotated_secrets} unrotated
-                  </Badge>
-                )}
-              </Group>
-            ),
-          },
-          {
-            header: "Access",
-            accessorKey: "id",
-            enableSorting: false,
-            cell: ({ row }) =>
-              // Only granted environments are listed, so every
-              // row is at least readable.
-              row.original.write ? (
-                <Badge variant="light" color="green">
-                  Read / Write
-                </Badge>
-              ) : (
-                <Badge variant="light" color="blue">
-                  Read
-                </Badge>
-              ),
-          },
-          {
-            header: "Description",
-            accessorKey: "description",
-            cell: ({ row }) => (
-              <Text className="text-ellipsis" maw={{ base: 200, lg: 300 }}>
-                {row.original.description || (
-                  <Text c="dimmed" span>
-                    No description
-                  </Text>
-                )}
-              </Text>
-            ),
-          },
-          {
-            header: "Updated At",
-            accessorKey: "updated_at",
-            cell: ({ row }) =>
-              new Date(row.original.updated_at).toLocaleString(),
-          },
-        ]}
+        columns={environmentColumns(
+          tree
+            ? (environment) =>
+                listedAncestors(environment.path ?? environment.name, listed)
+            : undefined,
+        )}
       />
     );
   }, [data, selectOptions, tableSortProps, tree]);
@@ -184,3 +113,79 @@ const EnvironmentsPage = () => {
 };
 
 export default EnvironmentsPage;
+
+/** The columns of an environments table, shared by the list page and
+ * the environment page's children: the path link (indented by
+ * `indent`, for a tree), the encryption key with its unrotated
+ * count, the access, the description and the update time. The name
+ * (path order) and the update time sort through the server's keys. */
+export function environmentColumns(
+  indent?: (environment: Types.EnvironmentRecord) => number,
+): ListColumn<Types.EnvironmentRecord>[] {
+  return [
+    {
+      header: ({ column }) => <SortableHeader column={column} title="Name" />,
+      id: Types.EnvironmentSortBy.Name,
+      accessorKey: "path",
+      cell: ({ row }) => (
+        <EnvironmentLink
+          id={row.original.id}
+          path={row.original.path ?? row.original.name}
+          indent={indent?.(row.original)}
+        />
+      ),
+    },
+    {
+      header: "Encryption Key",
+      accessorKey: "encryption_key",
+      enableSorting: false,
+      cell: ({ row }) => (
+        <Group gap="xs" wrap="nowrap">
+          {row.original.encryption_key && (
+            <ResourceLink
+              type="EncryptionKey"
+              id={row.original.encryption_key}
+            />
+          )}
+          {Number(row.original.unrotated_secrets ?? 0) > 0 && (
+            <Badge color="yellow" variant="light">
+              {row.original.unrotated_secrets} unrotated
+            </Badge>
+          )}
+        </Group>
+      ),
+    },
+    {
+      header: "Access",
+      accessorKey: "id",
+      enableSorting: false,
+      cell: ({ row }) =>
+        // Only granted environments are listed, so every row is at
+        // least readable.
+        row.original.write ? (
+          <Badge variant="light" color="green">
+            Read / Write
+          </Badge>
+        ) : (
+          <Badge variant="light" color="blue">
+            Read
+          </Badge>
+        ),
+    },
+    {
+      header: "Description",
+      accessorKey: "description",
+      enableSorting: false,
+      cell: ({ row }) => (
+        <Text className="text-ellipsis" maw={{ base: 200, lg: 300 }}>
+          {row.original.description || (
+            <Text c="dimmed" span>
+              No description
+            </Text>
+          )}
+        </Text>
+      ),
+    },
+    updatedAtColumn<Types.EnvironmentRecord>(Types.EnvironmentSortBy.UpdatedAt),
+  ];
+}

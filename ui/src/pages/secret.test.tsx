@@ -9,8 +9,6 @@ const mocks = vi.hoisted(() => ({
   write: vi.fn<(type: string, params: unknown) => Promise<unknown>>(),
 }));
 
-// The app entry (mounts the app and imports its styles).
-vi.mock("@/main", () => ({ CICADA_BASE_URL: "http://cicada.test" }));
 vi.mock("mogh_auth_client", async () => ({
   LOGIN_TOKENS: (await import("@/test/login-tokens")).fakeLoginTokens(),
 }));
@@ -39,7 +37,14 @@ vi.mock("mogh_ui", async (importOriginal) => ({
 // in these tests.
 vi.mock("@/components/checkpoint-table", () => ({ default: () => null }));
 vi.mock("@/components/logs-table", () => ({ default: () => null }));
-vi.mock("@/components/resource-selector", () => ({ default: () => null }));
+// The environment selector is a button picking OTHER_ENVIRONMENT.
+vi.mock("@/components/resource-selector", () => ({
+  default: ({ onSelect }: { onSelect: (id: string) => void }) => (
+    <button onClick={() => onSelect(OTHER_ENVIRONMENT)}>Environment</button>
+  ),
+}));
+
+const OTHER_ENVIRONMENT = "other-id";
 
 const SECRET = {
   id: "secret-id",
@@ -50,13 +55,18 @@ const SECRET = {
   data: "postgres://db",
 };
 
-function serve() {
-  mocks.read.mockImplementation(async (type) => {
+/** Another secret in the same environment. */
+const OTHER_SECRET = { ...SECRET, id: "other-secret-id", name: "API_KEY" };
+
+function serve(secret: object = SECRET) {
+  mocks.read.mockImplementation(async (type, params) => {
     switch (type) {
       case "GetCoreInfo":
         return { title: "Cicada" };
       case "GetSecret":
-        return SECRET;
+        return (params as { id: string }).id === OTHER_SECRET.id
+          ? OTHER_SECRET
+          : secret;
       case "GetEnvironment":
         return {
           id: "prod-id",
@@ -72,6 +82,7 @@ function serve() {
     }
   });
   mocks.write.mockImplementation(async (type, params) => {
+    if (type === "RestoreSecret") return { ...secret, archived: undefined };
     if (type !== "UpdateSecret") throw new Error(`unexpected write ${type}`);
     return { ...SECRET, ...(params as object) };
   });
@@ -116,6 +127,78 @@ describe("SecretPage rename", () => {
       expect(mocks.write).toHaveBeenCalledWith("UpdateSecret", {
         id: "secret-id",
         name: "DB_URI",
+      }),
+    );
+  });
+});
+
+describe("SecretPage move", () => {
+  it("does not carry a picked environment to the next secret", async () => {
+    serve();
+    const { navigate } = renderApp(<SecretPage />, {
+      path: "/secrets/:secret",
+      at: "/secrets/secret-id",
+    });
+    fireEvent.click(await screen.findByRole("button", { name: "Environment" }));
+    expect(screen.getByRole("button", { name: "Move Secret" })).toBeEnabled();
+
+    // The omni search links straight to the other secret.
+    await navigate("/secrets/other-secret-id");
+    await screen.findAllByText("API_KEY");
+    expect(screen.getByRole("button", { name: "Move Secret" })).toBeDisabled();
+  });
+});
+
+describe("SecretPage envelope", () => {
+  it("rotates the secret's envelope", async () => {
+    serve();
+    mocks.write.mockImplementation(async (type) => {
+      if (type !== "RotateSecretEnvelopeKey") {
+        throw new Error(`unexpected write ${type}`);
+      }
+      return SECRET;
+    });
+    renderApp(<SecretPage />, {
+      path: "/secrets/:secret",
+      at: "/secrets/secret-id",
+    });
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Rotate Envelope" }),
+    );
+    await vi.waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith("RotateSecretEnvelopeKey", {
+        id: "secret-id",
+      }),
+    );
+  });
+});
+
+describe("SecretPage archived", () => {
+  it("is view only, offering the restore", async () => {
+    serve({ ...SECRET, archived: "2026-10-07T10:00:00Z" });
+    renderApp(<SecretPage />, {
+      path: "/secrets/:secret",
+      at: "/secrets/secret-id",
+    });
+    expect(
+      await screen.findByText("Archived: restore it first to edit it"),
+    ).toBeInTheDocument();
+    // The environment is writable: the restore is offered, the edits
+    // are not (Core refuses them until the restore).
+    const restore = await screen.findByRole("button", { name: "Restore" });
+    expect(screen.queryByTitle("Rename")).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Move Secret" }),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Reset" })).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: "Rotate Envelope" }),
+    ).toBeNull();
+
+    fireEvent.click(restore);
+    await vi.waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith("RestoreSecret", {
+        id: "secret-id",
       }),
     );
   });

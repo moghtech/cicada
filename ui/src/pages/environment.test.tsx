@@ -20,8 +20,6 @@ const mocks = vi.hoisted(() => ({
   admin: true,
 }));
 
-// The app entry (mounts the app and imports its styles).
-vi.mock("@/main", () => ({ CICADA_BASE_URL: "http://cicada.test" }));
 vi.mock("mogh_auth_client", async () => ({
   LOGIN_TOKENS: (await import("@/test/login-tokens")).fakeLoginTokens(),
 }));
@@ -149,7 +147,7 @@ const renderPage = (at: string) =>
 /** The Configuration section's rows. The children table renders
  * its "Encryption Key" column header as a `p` too, but inside a
  * `th`; the row label is the one outside any header cell. */
-async function configRow(label: "Parent" | "Encryption Key") {
+async function configRow(label: "Description" | "Parent" | "Encryption Key") {
   const cells = await screen.findAllByText(label, { selector: "p" });
   const cell = cells.find((cell) => !cell.closest("th"));
   return within(cell!.parentElement as HTMLElement);
@@ -235,6 +233,44 @@ describe("EnvironmentPage configuration", () => {
     await vi.waitFor(() => expect(mocks.write).toHaveBeenCalled());
     expect(key.getByRole("button", { name: "key-two" })).toBeInTheDocument();
     expect(key.getByRole("button", { name: "Save" })).toBeEnabled();
+  });
+
+  it("saves the description, following the record again", async () => {
+    serve();
+    renderPage("/environments/prod-id");
+
+    const description = await configRow("Description");
+    const input = await description.findByRole("textbox", {
+      name: "Description",
+    });
+    expect(description.getByRole("button", { name: "Save" })).toBeDisabled();
+    fireEvent.change(input, { target: { value: "Production overrides" } });
+    fireEvent.click(description.getByRole("button", { name: "Save" }));
+    await vi.waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith("UpdateEnvironment", {
+        id: "prod-id",
+        description: "Production overrides",
+      }),
+    );
+    // The saved record ends the draft.
+    await vi.waitFor(() =>
+      expect(description.getByRole("button", { name: "Save" })).toBeDisabled(),
+    );
+    expect(input).toHaveValue("Production overrides");
+  });
+
+  it("shows a member the description, without the input", async () => {
+    mocks.admin = false;
+    ENVIRONMENTS[1] = {
+      ...ENVIRONMENTS[1],
+      description: "Production overrides",
+    };
+    serve();
+    renderPage("/environments/prod-id");
+
+    const description = await configRow("Description");
+    expect(description.getByText("Production overrides")).toBeInTheDocument();
+    expect(description.queryByRole("textbox")).not.toBeInTheDocument();
   });
 
   it("hides the environment's own subtree from the parent options", async () => {

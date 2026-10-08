@@ -1,0 +1,130 @@
+import { installDomShims, renderApp } from "@/test/render";
+import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { Types } from "cicada_client";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import OnboardingKeyPage from "./onboarding-key";
+
+const mocks = vi.hoisted(() => ({
+  read: vi.fn<(type: string, params: unknown) => Promise<unknown>>(),
+  write: vi.fn<(type: string, params: unknown) => Promise<unknown>>(),
+}));
+
+vi.mock("mogh_auth_client", async () => ({
+  LOGIN_TOKENS: (await import("@/test/login-tokens")).fakeLoginTokens(),
+}));
+vi.mock("@mantine/notifications", () => ({
+  notifications: { show: vi.fn() },
+}));
+vi.mock("cicada_client", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("cicada_client")>();
+  return {
+    ...actual,
+    CicadaClient: () => ({
+      read: mocks.read,
+      write: mocks.write,
+      getUser: async () => ({ id: "admin", admin: true }),
+    }),
+  };
+});
+// The logs below the settings have their own reads and no part in
+// these tests.
+vi.mock("@/components/logs-table", () => ({ default: () => null }));
+
+const onboardingKey = (
+  over: Partial<Types.OnboardingKeyRecord>,
+): Types.OnboardingKeyRecord => ({
+  id: "ok1",
+  name: "key-one",
+  public_key: "MCowBQYDK2VwAyEAkm0q3lbBqVgNn6mRzQAQ0UQZdUXBi9wOyKCSi6ijt5s=",
+  enabled: true,
+  groups: [],
+  cidr_whitelist: [],
+  created_at: "2026-09-23T10:00:00Z",
+  updated_at: "2026-09-23T10:00:00Z",
+  ...over,
+});
+
+/** Core's reads over `keys`, by id. */
+function serve(keys: Types.OnboardingKeyRecord[]) {
+  mocks.read.mockImplementation(async (type, params) => {
+    switch (type) {
+      case "GetCoreInfo":
+        return { title: "Cicada" };
+      case "GetOnboardingKey":
+        return keys.find((key) => key.id === (params as { id: string }).id);
+      case "ListGroups":
+        return [];
+      default:
+        throw new Error(`unexpected read ${type}`);
+    }
+  });
+}
+
+/** Types a group into the groups input (which takes input only
+ * while focused) and adds it. */
+function addGroup(group: string) {
+  const input = screen.getByPlaceholderText("Select or create groups");
+  input.focus();
+  fireEvent.change(input, { target: { value: group } });
+  fireEvent.keyDown(input, { key: "Enter" });
+}
+
+beforeAll(installDomShims);
+afterEach(() => vi.clearAllMocks());
+
+describe("OnboardingKeyPage switching keys", () => {
+  it("starts the next key from its own record", async () => {
+    serve([onboardingKey({}), onboardingKey({ id: "ok2", name: "key-two" })]);
+    const { navigate } = renderApp(<OnboardingKeyPage />, {
+      path: "/onboarding-keys/:onboardingKey",
+      at: "/onboarding-keys/ok1",
+    });
+    await screen.findByText("key-one");
+    addGroup("ops");
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Save groups" })).toBeEnabled(),
+    );
+
+    // The other key holds the same (no) groups: nothing on the page
+    // tells the records apart but the id.
+    await navigate("/onboarding-keys/ok2");
+    await screen.findByText("key-two");
+    expect(screen.getByRole("button", { name: "Save groups" })).toBeDisabled();
+    expect(screen.queryByText("ops")).not.toBeInTheDocument();
+  });
+});
+
+describe("OnboardingKeyPage groups", () => {
+  it("keeps a group name holding a comma whole", async () => {
+    // An LDAP-style group, as OIDC group mapping hands them out.
+    serve([onboardingKey({ groups: ["cn=ops,ou=groups", "devs"] })]);
+    renderApp(<OnboardingKeyPage />, {
+      path: "/onboarding-keys/:onboardingKey",
+      at: "/onboarding-keys/ok1",
+    });
+    expect(await screen.findByText("cn=ops,ou=groups")).toBeInTheDocument();
+    expect(screen.getByText("devs")).toBeInTheDocument();
+    expect(screen.queryByText("cn=ops")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Save groups" })).toBeDisabled();
+  });
+
+  it("saves the groups as the list they are", async () => {
+    serve([onboardingKey({ groups: ["cn=ops,ou=groups"] })]);
+    mocks.write.mockResolvedValue(onboardingKey({}));
+    renderApp(<OnboardingKeyPage />, {
+      path: "/onboarding-keys/:onboardingKey",
+      at: "/onboarding-keys/ok1",
+    });
+    await screen.findByText("cn=ops,ou=groups");
+    addGroup("devs");
+    const save = screen.getByRole("button", { name: "Save groups" });
+    await waitFor(() => expect(save).toBeEnabled());
+    fireEvent.click(save);
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith("UpdateOnboardingKey", {
+        id: "ok1",
+        groups: ["cn=ops,ou=groups", "devs"],
+      }),
+    );
+  });
+});

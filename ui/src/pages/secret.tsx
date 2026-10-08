@@ -1,4 +1,10 @@
-import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
+import {
+  useInvalidate,
+  useRead,
+  useSetTitle,
+  useUser,
+  useWrite,
+} from "@/lib/hooks";
 import { Button, Group, Text } from "@mantine/core";
 import { useNavigate, useParams } from "react-router-dom";
 import { History } from "lucide-react";
@@ -22,8 +28,15 @@ import CheckpointTable from "@/components/checkpoint-table";
 import ConfirmCheckpointSave from "@/components/confirm-checkpoint-save";
 import LogsSection from "@/components/logs-table";
 import { validateSecretName } from "@/create/secret";
+import { keyedByParam } from "@/lib/keyed-page";
+import { RestoreButton } from "@/components/record-details";
+import RotateEnvelopeButton from "@/components/rotate-envelope";
 
-export default function SecretPage() {
+/** Keyed by the secret id ([keyedByParam]): the value draft and a
+ * picked move target belong to one secret. */
+export default keyedByParam("secret", SecretPage);
+
+function SecretPage() {
   const { secret: _secret } = useParams() as {
     secret: string;
   };
@@ -44,6 +57,12 @@ export default function SecretPage() {
     { enabled: !!secret?.environment },
   ).data;
   const write = environment?.write ?? false;
+  // An archived secret takes no edits (Core answers them 400) until
+  // it is restored: view only, offering the restore.
+  const archived = !!secret?.archived;
+  const editable = write && !archived;
+  // Deleting an archived secret is permanent, which takes an admin.
+  const isAdmin = useUser().data?.admin ?? false;
 
   // The value draft lives only in memory: secret material never
   // sits in localStorage (see create/encryption-key.tsx). Gated on
@@ -86,11 +105,41 @@ export default function SecretPage() {
     },
   });
 
+  // A fresh data key, with the key's current cipher: the value stays
+  // as it is.
+  const { mutate: rotateEnvelope, isPending: rotateEnvelopePending } = useWrite(
+    "RotateSecretEnvelopeKey",
+    {
+      onSuccess: () => {
+        inv(["GetSecret"], ["FindSecret"], ["ListSecrets"]);
+        notifications.show({
+          message: "Rotated the secret's envelope.",
+          color: "green",
+        });
+      },
+    },
+  );
+
+  const { mutate: restoreSecret, isPending: restorePending } = useWrite(
+    "RestoreSecret",
+    {
+      onSuccess: () => {
+        notifications.show({ message: "Restored secret.", color: "green" });
+        inv(["GetSecret"], ["ListSecrets"], ["ListArchive"]);
+      },
+    },
+  );
+
   const { mutateAsync: deleteSecret, isPending: deleteSecretPending } =
     useWrite("DeleteSecret", {
       onSuccess: () => {
-        notifications.show({ message: "Secret deleted.", color: "green" });
-        inv(["ListSecrets"]);
+        notifications.show({
+          message: archived
+            ? "Permanently deleted secret."
+            : "Moved secret to the Archive.",
+          color: "green",
+        });
+        inv(["ListSecrets"], ["ListArchive"]);
         nav(`/environments/${secret?.environment ?? ""}`);
       },
     });
@@ -98,7 +147,7 @@ export default function SecretPage() {
   return (
     <PageGuard
       isPending={isPending}
-      error={!secret ? "404: No file found" : undefined}
+      error={!secret ? "404: No secret found" : undefined}
     >
       {secret && (
         <EntityPage
@@ -127,9 +176,9 @@ export default function SecretPage() {
               />
             }
             icon={ICONS.Secret}
-            intent={missingKey ? "Critical" : "Good"}
+            intent={missingKey || archived ? "Critical" : "Good"}
             onRename={
-              write
+              editable
                 ? async (name) => {
                     // Core's name rule, checked before the request
                     // like the create form does.
@@ -147,11 +196,17 @@ export default function SecretPage() {
                 : undefined
             }
             action={
-              write && (
+              write &&
+              (!archived || isAdmin) && (
                 <ConfirmDelete
                   entityType="Secret"
                   name={secret?.name ?? "Unknown"}
-                  note="The secret moves to the Archive, where it can be restored or permanently deleted."
+                  action={archived ? "Permanently Delete" : undefined}
+                  note={
+                    archived
+                      ? "The secret and its checkpoints are deleted for good."
+                      : "The secret moves to the Archive, where it can be restored or permanently deleted."
+                  }
                   onConfirm={async () => deleteSecret({ id: secret.id })}
                   loading={deleteSecretPending}
                   disabled={false}
@@ -161,7 +216,7 @@ export default function SecretPage() {
             }
           />
 
-          {write ? (
+          {editable ? (
             <Group>
               <Button
                 leftSection={<History size="1rem" />}
@@ -192,6 +247,14 @@ export default function SecretPage() {
               >
                 Move Secret
               </Button>
+              {/* Nothing to rotate while the key is not loaded. */}
+              {typeof secret.data === "string" && (
+                <RotateEnvelopeButton
+                  target="secret"
+                  onRotate={() => rotateEnvelope({ id: secret.id })}
+                  loading={rotateEnvelopePending}
+                />
+              )}
             </Group>
           ) : (
             <Group gap="xs">
@@ -200,8 +263,16 @@ export default function SecretPage() {
                 {environment?.path ?? secret.environment_name}
               </Text>
               <Text c="dimmed" ml="md">
-                View only
+                {archived
+                  ? "Archived: restore it first to edit it"
+                  : "View only"}
               </Text>
+              {archived && write && (
+                <RestoreButton
+                  onClick={() => restoreSecret({ id: secret.id })}
+                  loading={restorePending}
+                />
+              )}
             </Group>
           )}
 
@@ -225,10 +296,12 @@ export default function SecretPage() {
               <MonacoEditor
                 language={languageFromPath(secret.name)}
                 value={
-                  write ? (data ?? secret.data ?? "") : (secret.data ?? "")
+                  editable ? (data ?? secret.data ?? "") : (secret.data ?? "")
                 }
-                onValueChange={write ? (data) => setEdit({ data }) : undefined}
-                readOnly={!write}
+                onValueChange={
+                  editable ? (data) => setEdit({ data }) : undefined
+                }
+                readOnly={!editable}
               />
               <CheckpointTable target={{ type: "Secret", id: secret.id }} />
             </>

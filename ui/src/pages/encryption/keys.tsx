@@ -62,6 +62,8 @@ export function EncryptionKeysTable({
   } = useListPage({
     tableKey,
     sortKeys: Object.values(Types.EncryptionKeySortBy),
+    // The page and selection belong to one provider's listing.
+    deps: [provider?.id],
   });
   const { data } = useRead(
     "ListEncryptionKeys",
@@ -152,6 +154,9 @@ export function EncryptionKeysTable({
             cell: ({ row }) =>
               row.original.initialized ? (
                 <Badge color="green.8">Ready</Badge>
+              ) : !isAdmin ? (
+                // Initializing is admin only.
+                <Badge color="red">Uninitialized</Badge>
               ) : (
                 <InitializeEncryptionKey
                   key_id={row.original.id}
@@ -177,13 +182,16 @@ export function EncryptionKeysTable({
         ]}
       />
     ),
-    [data, provider, selectOptions, tableKey, tableSortProps],
+    [data, isAdmin, provider, selectOptions, tableKey, tableSortProps],
   );
 
   return (
     <>
       <Group>
-        {isAdmin && <CreateEncryptionKey provider={provider} />}
+        {/* An archived provider takes no new keys (restore it first). */}
+        {isAdmin && !provider?.archived && (
+          <CreateEncryptionKey provider={provider} />
+        )}
         {isAdmin && (
           <BatchDelete
             entity="Encryption Key"

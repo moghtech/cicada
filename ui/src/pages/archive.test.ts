@@ -1,10 +1,6 @@
 import { Types } from "cicada_client";
 import { describe, expect, it, vi } from "vitest";
-import { ARCHIVE_KINDS, TYPE_ORDER, type ArchivedType } from "./archive";
-
-// The page module imports the app's hooks, which import `@/main`
-// (the app entry: mounts the app and its styles).
-vi.mock("@/main", () => ({ CICADA_BASE_URL: "http://cicada.test" }));
+import { ARCHIVE_KINDS, batchRequests, type ArchivedType } from "./archive";
 
 /** Every archived type the page knows. Typed as a complete record
  * so adding a member to `ArchivedType` fails this file to compile
@@ -84,39 +80,103 @@ describe("ARCHIVE_KINDS", () => {
   });
 });
 
-describe("TYPE_ORDER", () => {
-  const at = (type: ArchivedType) => {
-    const i = TYPE_ORDER.indexOf(type);
-    expect(i, `${type} missing from TYPE_ORDER`).toBeGreaterThanOrEqual(0);
-    return i;
-  };
-  const before = (a: ArchivedType, b: ArchivedType) =>
-    expect(at(a), `${a} must restore before ${b}`).toBeLessThan(at(b));
+/** One selected row of every archived type, plus an External key
+ * (living on a key provider) next to the plain key. */
+const ROWS = [
+  ...ALL.map((type) => ({ type, id: `${type} id` })),
+  { type: "Encryption Key" as const, id: "external key id", keyProvider: "kp" },
+];
 
-  it("is a permutation of the archived types", () => {
-    expect(TYPE_ORDER).toHaveLength(ALL.length);
-    expect(new Set(TYPE_ORDER).size).toBe(ALL.length);
-    expect(sorted(TYPE_ORDER)).toEqual(sorted(ALL));
+/** The steps of the batch requests for `action` over ROWS, the
+ * encryption keys told apart by whether they live on a provider. */
+function steps(action: "batchRestore" | "batchDelete") {
+  return batchRequests(action, ROWS).map(({ type, ids }) =>
+    type === "Encryption Key"
+      ? ids.includes("external key id")
+        ? "External Key"
+        : "Key"
+      : type,
+  );
+}
+
+type Step = Exclude<ArchivedType, "Encryption Key"> | "External Key" | "Key";
+
+describe("batchRequests", () => {
+  const order = (action: "batchRestore" | "batchDelete") => {
+    const sent = steps(action);
+    const at = (step: Step) => {
+      const i = sent.indexOf(step);
+      expect(
+        i,
+        `${step} missing from the ${action} order`,
+      ).toBeGreaterThanOrEqual(0);
+      return i;
+    };
+    return (a: Step, b: Step) =>
+      expect(at(a), `${action}: ${a} must go before ${b}`).toBeLessThan(at(b));
+  };
+
+  it("sends every selected id once, one request per step", () => {
+    for (const action of ["batchRestore", "batchDelete"] as const) {
+      const requests = batchRequests(action, ROWS);
+      expect(requests.flatMap(({ ids }) => ids).sort()).toEqual(
+        ROWS.map(({ id }) => id).sort(),
+      );
+      expect(requests.every(({ ids }) => ids.length > 0)).toBe(true);
+    }
   });
 
-  it("restores providers before what references them", () => {
-    before("Key Provider", "Encryption Key");
+  it("restores what an item references before it", () => {
+    const before = order("batchRestore");
+    // A provider's credential needs its key active.
+    before("Key", "Key Provider");
+    before("Key", "Secret Provider");
+    before("Key", "Filesystem Provider");
+    before("External Key", "Secret Provider");
+    before("External Key", "Filesystem Provider");
+    // An External key needs its key provider active.
+    before("Key Provider", "External Key");
     before("Filesystem Provider", "Filesystem");
     before("Secret Provider", "Environment");
     before("Secret Provider", "Secret");
-  });
-
-  it("restores encryption keys before the filesystems using them", () => {
-    before("Encryption Key", "Filesystem");
-  });
-
-  it("restores filesystems before their nodes", () => {
+    for (const key of ["Key", "External Key"] as const) {
+      before(key, "Filesystem");
+      before(key, "Environment");
+      before(key, "Folder");
+      before(key, "File");
+      before(key, "Secret");
+    }
     before("Filesystem", "Folder");
     before("Filesystem", "File");
     before("Folder", "File");
+    before("Environment", "Secret");
   });
 
-  it("restores environments before their secrets", () => {
-    before("Environment", "Secret");
+  it("purges what references an item before it", () => {
+    const before = order("batchDelete");
+    // The foreign keys hold a key until everything under it is gone.
+    for (const key of ["Key", "External Key"] as const) {
+      before("Secret", key);
+      before("File", key);
+      before("Folder", key);
+      before("Environment", key);
+      before("Filesystem", key);
+      before("Secret Provider", key);
+      before("Filesystem Provider", key);
+    }
+    // A key provider refuses to go while keys live on it, and holds
+    // its bootstrap key.
+    before("External Key", "Key Provider");
+    before("Key Provider", "Key");
+    // A filesystem holds its provider; nodes and secrets go with
+    // their filesystem / environment.
+    before("Filesystem", "Filesystem Provider");
+    before("File", "Folder");
+    before("Folder", "Filesystem");
+    before("Secret", "Environment");
+  });
+
+  it("purges in the reverse of the restore order", () => {
+    expect(steps("batchDelete")).toEqual(steps("batchRestore").reverse());
   });
 });

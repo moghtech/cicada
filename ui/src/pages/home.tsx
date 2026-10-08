@@ -2,7 +2,7 @@ import ActivityChart from "@/components/activity-chart";
 import { LogsTable } from "@/components/logs-table";
 import { useRead, useSetTitle, useUser } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
-import { ACTOR_LABELS } from "@/lib/log";
+import { ACTOR_ICONS, ACTOR_LABELS, actorLink } from "@/lib/log";
 import {
   Badge,
   Box,
@@ -429,25 +429,6 @@ const WINDOWS = [
   { label: "90 days", value: "90" },
 ];
 
-const ACTOR_ICONS: Record<Types.ClientType, LucideIcon> = {
-  User: ICONS.User,
-  Device: ICONS.Device,
-  OnboardingKey: ICONS.OnboardingKey,
-  RecoveryKey: ICONS.RecoveryKey,
-  System: ICONS.Core,
-};
-
-/** The actor pages. Recovery keys have none: their actor is named
- * after the device they recovered, the id is the key's. Nor does
- * Core's own work (System). */
-const ACTOR_PATHS: Record<Types.ClientType, string | undefined> = {
-  User: "/users",
-  Device: "/devices",
-  OnboardingKey: "/onboarding-keys",
-  RecoveryKey: undefined,
-  System: undefined,
-};
-
 /** The logs page, narrowed by the given url filters of the logs
  * table (`users`, `devices`, `onboarding_keys`, `filesystems`,
  * `environments`, `methods`, `failed`). */
@@ -556,9 +537,7 @@ function ActivitySection() {
               icon: ACTOR_ICONS[actor.kind],
               iconLabel: ACTOR_LABELS[actor.kind],
               name: actor.name,
-              path:
-                ACTOR_PATHS[actor.kind] &&
-                `${ACTOR_PATHS[actor.kind]}/${actor.id}`,
+              path: actorLink(actor),
               value: actor.requests,
               errors: actor.errors,
               errorsPath: failedActorLogsPath(actor),
@@ -655,8 +634,9 @@ interface RankingRow {
   icon?: LucideIcon;
   /** The icon's tooltip, eg. the kind of client. */
   iconLabel?: string;
-  /** Null when the resource has since been permanently deleted. */
-  name: string | undefined;
+  /** Null when the resource has since been permanently deleted (the
+   * wire sends `null`, though typeshare types it optional). */
+  name: string | null | undefined;
   archived?: boolean;
   /** Where the name links, none: plain text. */
   path?: string;
@@ -692,7 +672,7 @@ function FailedBadge({ errors, path }: { errors: number; path?: string }) {
 
 /** A ranked list with a proportional bar per row (one hue: the
  * bars are a single series, the row is the identity). */
-function Ranking({
+export function Ranking({
   title,
   icon: Icon,
   rows,
@@ -726,7 +706,7 @@ function Ranking({
                     <row.icon size="0.9rem" style={{ flexShrink: 0 }} />
                   </Tooltip>
                 )}
-                {row.name === undefined ? (
+                {row.name == null ? (
                   <Text fz="sm" c="dimmed" fs="italic">
                     Deleted
                   </Text>

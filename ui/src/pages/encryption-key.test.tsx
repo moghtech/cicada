@@ -1,5 +1,6 @@
 import { installDomShims, renderApp } from "@/test/render";
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { notifications } from "@mantine/notifications";
 import { Types } from "cicada_client";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import EncryptionKeyPage from "./encryption-key";
@@ -10,8 +11,6 @@ const mocks = vi.hoisted(() => ({
   superAdmin: { value: false },
 }));
 
-// The app entry (mounts the app and imports its styles).
-vi.mock("@/main", () => ({ CICADA_BASE_URL: "http://cicada.test" }));
 vi.mock("mogh_auth_client", async () => ({
   LOGIN_TOKENS: (await import("@/test/login-tokens")).fakeLoginTokens(),
 }));
@@ -46,6 +45,9 @@ vi.mock("@/components/resource-selector", () => ({
 }));
 vi.mock("@/components/initialize-encryption-key", () => ({
   default: () => null,
+}));
+vi.mock("@mantine/notifications", () => ({
+  notifications: { show: vi.fn() },
 }));
 
 const KEY: Types.EncryptionKeyEntity = {
@@ -84,6 +86,13 @@ const CHAINED_KEY: Types.EncryptionKeyEntity = {
   kind: Types.EncryptionKeyKind.External,
   provider: PROVIDER.id,
   self_loading: false,
+};
+
+/** An External key whose provider's bootstrap key is archived:
+ * never loaded until that key is restored. */
+const ARCHIVED_CHAIN_KEY: Types.EncryptionKeyEntity = {
+  ...CHAINED_KEY,
+  name: "key-archived-chain",
 };
 
 /** A Memory key: it waits for its key material after a restart. */
@@ -142,11 +151,6 @@ function serve(
   key: Types.EncryptionKeyEntity,
   usage: Types.GetEncryptionKeyUsageResponse,
   other: Types.EncryptionKeyEntity = OTHER_KEY,
-  /** The listed keys and providers (the app key's chain). */
-  lists: {
-    keys?: Types.EncryptionKeyEntity[];
-    providers?: Types.KeyProviderRecord[];
-  } = {},
 ) {
   mocks.read.mockImplementation(async (type, params) => {
     const id = (params as { id?: string }).id;
@@ -161,9 +165,9 @@ function serve(
       case "GetKeyProvider":
         return PROVIDER;
       case "ListEncryptionKeys":
-        return lists.keys ?? [key, other];
+        return [key, other];
       case "ListKeyProviders":
-        return lists.providers ?? [PROVIDER];
+        return [PROVIDER];
       default:
         throw new Error(`unexpected read ${type}`);
     }
@@ -343,6 +347,40 @@ describe("EncryptionKeyPage kms flag", () => {
     expect(await screen.findByText("KMS")).toBeInTheDocument();
   });
 
+  it("leaves archiving and purging a kms key to super admins", async () => {
+    serve({ ...KEY, kms: true }, emptyUsage());
+    renderKey();
+    const button = await deleteButton();
+    await screen.findByText(/^Nothing uses this key yet/);
+    expect(button).toBeDisabled();
+  });
+
+  it("leaves purging an archived kms key to super admins", async () => {
+    serve({ ...KEY, kms: true, archived: ARCHIVED_AT }, emptyUsage());
+    renderKey();
+    const button = await deleteButton();
+    // The (admin) user is in, and nothing references the key.
+    await screen.findByRole("button", { name: "Restore" });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(button).toBeDisabled();
+  });
+
+  it("lets a super admin purge an archived kms key", async () => {
+    mocks.superAdmin.value = true;
+    serve({ ...KEY, kms: true, archived: ARCHIVED_AT }, emptyUsage());
+    renderKey();
+    const button = await deleteButton();
+    await waitFor(() => expect(button).toBeEnabled());
+  });
+
+  it("lets a super admin archive a kms key", async () => {
+    mocks.superAdmin.value = true;
+    serve({ ...KEY, kms: true }, emptyUsage());
+    renderKey();
+    const button = await deleteButton();
+    await waitFor(() => expect(button).toBeEnabled());
+  });
+
   it("lets a super admin set the kms flag", async () => {
     mocks.superAdmin.value = true;
     mocks.write.mockResolvedValue({ ...KEY, kms: true });
@@ -372,11 +410,26 @@ describe("EncryptionKeyPage restart warnings", () => {
     renderKey();
     expect(
       await screen.findByText(
-        /This key doesn't load by itself after a restart \(a Memory key, or an External key whose provider chain ends at one\)\. .*until it loads again \(initialize it, or the Memory key its provider chain ends at\)\./,
+        /This key doesn't load by itself after a restart \(Memory or archived key in chain\)\. .*until it is loaded\./,
       ),
     ).toBeInTheDocument();
     // The details say so too.
     expect(screen.getByText("Loads by Itself")).toBeInTheDocument();
+  });
+
+  it("warns on an External key whose provider chain runs through an archived key", async () => {
+    // The server's self_loading is false for an archived key on the
+    // chain too (it is never loaded): the text names both reasons.
+    serve(ARCHIVED_CHAIN_KEY, emptyUsage());
+    renderKey();
+    expect(
+      await screen.findByText(
+        /This key doesn't load by itself after a restart \(Memory or archived key in chain\)\./,
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/runs through an archived one/),
+    ).toBeInTheDocument();
   });
 
   it("warns on a Memory key", async () => {
@@ -418,7 +471,7 @@ describe("EncryptionKeyPage restart warnings", () => {
     ).toBeInTheDocument();
     expect(
       screen.getByText(
-        /The target key doesn't load by itself after a restart.*until the target key loads again/,
+        /The target key doesn't load by itself after a restart \(Memory or archived key in chain\)\. .*until the target key is loaded\./,
       ),
     ).toBeInTheDocument();
   });
@@ -480,6 +533,18 @@ describe("EncryptionKeyPage uninitialize", () => {
     ).not.toBeInTheDocument();
   });
 
+  it("leaves uninitializing a kms key to super admins", async () => {
+    serve({ ...MEMORY_KEY, kms: true }, emptyUsage());
+    renderKey();
+    await deleteButton();
+    expect(await uninitializeButton()).toBeDisabled();
+    expect(
+      screen.getByText(
+        "Other Cores wrap their keys under this key (kms flag): uninitializing it takes a super admin.",
+      ),
+    ).toBeInTheDocument();
+  });
+
   it("lets an admin uninitialize any other key", async () => {
     serve(MEMORY_KEY, emptyUsage());
     renderKey();
@@ -524,9 +589,15 @@ describe("EncryptionKeyPage Disk key file", () => {
 
 describe("EncryptionKeyPage key provider move", () => {
   const LOCKED =
-    /The app secrets \(TOTP, login provider client secrets\) load through this key: only a super admin can move it\./;
+    /Only a super admin can move a key to another provider: every load of the key goes through its provider/;
   /** An External key on PROVIDER which loads by itself. */
   const EXTERNAL_KEY = { ...CHAINED_KEY, self_loading: true };
+
+  it("leaves moving any External key to super admins", async () => {
+    serve(EXTERNAL_KEY, emptyUsage());
+    renderKey();
+    expect(await screen.findByText(LOCKED)).toBeInTheDocument();
+  });
 
   it("leaves moving the app key to super admins", async () => {
     serve({ ...EXTERNAL_KEY, app: true }, emptyUsage());
@@ -534,33 +605,13 @@ describe("EncryptionKeyPage key provider move", () => {
     expect(await screen.findByText(LOCKED)).toBeInTheDocument();
   });
 
-  it("leaves moving a key the app key loads through to super admins", async () => {
-    // app -> provider kp0 -> bootstrap key k1 (this key).
-    const appKey = {
-      ...EXTERNAL_KEY,
-      id: "app",
-      name: "app-key",
-      app: true,
-      provider: "kp0",
-    };
-    serve(EXTERNAL_KEY, emptyUsage(), OTHER_KEY, {
-      keys: [appKey, EXTERNAL_KEY],
-      providers: [{ ...PROVIDER, id: "kp0", encryption_key: "k1" }, PROVIDER],
-    });
-    renderKey();
-    expect(await screen.findByText(LOCKED)).toBeInTheDocument();
-  });
-
-  it("lets an admin move any other key", async () => {
+  it("lets a super admin move a key", async () => {
+    mocks.superAdmin.value = true;
     serve(EXTERNAL_KEY, emptyUsage());
     renderKey();
     await screen.findByText(/Move key initialization to another/);
-    await waitFor(() =>
-      expect(mocks.read).toHaveBeenCalledWith(
-        "ListKeyProviders",
-        expect.anything(),
-      ),
-    );
+    await appKeySwitch();
+    await waitFor(async () => expect(await appKeySwitch()).toBeEnabled());
     expect(screen.queryByText(LOCKED)).not.toBeInTheDocument();
   });
 
@@ -571,5 +622,113 @@ describe("EncryptionKeyPage key provider move", () => {
     await appKeySwitch();
     await waitFor(async () => expect(await appKeySwitch()).toBeEnabled());
     expect(screen.queryByText(LOCKED)).not.toBeInTheDocument();
+  });
+});
+
+describe("EncryptionKeyPage switching keys", () => {
+  it("does not carry a picked move target to the next key", async () => {
+    const third: Types.EncryptionKeyEntity = {
+      ...KEY,
+      id: "k3",
+      name: "key-three",
+    };
+    mocks.read.mockImplementation(async (type, params) => {
+      const id = (params as { id?: string }).id;
+      switch (type) {
+        case "GetEncryptionKey": {
+          const found = [KEY, OTHER_KEY, third].find((k) => k.id === id);
+          if (!found) throw new Error(`unexpected key ${id}`);
+          return found;
+        }
+        case "GetEncryptionKeyUsage":
+          return archivedUsage(true);
+        case "ListEncryptionKeys":
+          return [KEY, OTHER_KEY, third];
+        default:
+          throw new Error(`unexpected read ${type}`);
+      }
+    });
+    const { navigate } = renderApp(<EncryptionKeyPage />, {
+      path: "/encryption-keys/:encryptionKey",
+      at: "/encryption-keys/k1",
+    });
+    await screen.findByRole("button", { name: "Select target key" });
+
+    await navigate("/encryption-keys/k3");
+    await screen.findAllByText("key-three", { exact: false });
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Select target key" }),
+    );
+    await waitFor(() =>
+      expect(screen.getAllByRole("button", { name: "Move" })[0]).toBeEnabled(),
+    );
+
+    // Back to the first key, whose reads are cached: the page swaps
+    // records without a loading state in between.
+    await navigate("/encryption-keys/k1");
+    await screen.findAllByText("key-one", { exact: false });
+    expect(screen.getAllByRole("button", { name: "Move" })[0]).toBeDisabled();
+  });
+});
+
+describe("EncryptionKeyPage supporter key", () => {
+  /** Usage holding only the supporter key (an app secret). */
+  const supporterUsage = () =>
+    ({
+      ...emptyUsage(),
+      supporter_key: true,
+      in_use: true,
+    }) as Types.GetEncryptionKeyUsageResponse;
+
+  it("lists the supporter key among what the key encrypts", async () => {
+    serve(KEY, supporterUsage());
+    renderKey();
+    expect(await screen.findByText("Supporter Key")).toBeInTheDocument();
+    expect(
+      screen.getByRole("link", { name: /supporter key/i }),
+    ).toHaveAttribute("href", "/supporter");
+  });
+
+  it("names it in the bulk move", async () => {
+    mocks.superAdmin.value = true;
+    serve(KEY, supporterUsage());
+    mocks.write.mockResolvedValue({
+      filesystems: 0,
+      environments: 0,
+      nodes: 0,
+      secrets: 0,
+      checkpoints: 0,
+      secret_providers: 0,
+      filesystem_providers: 0,
+      key_providers: 0,
+      login_providers: 0,
+      users: 0,
+      supporter_key: 1,
+    });
+    renderKey();
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Select target key" }),
+    );
+    const move = screen.getAllByRole("button", { name: "Move" })[0];
+    await waitFor(() => expect(move).toBeEnabled());
+    fireEvent.click(move);
+    fireEvent.click(screen.getByRole("button", { name: "Confirm" }));
+    await waitFor(() =>
+      expect(notifications.show).toHaveBeenCalledWith(
+        expect.objectContaining({
+          message: expect.stringMatching(/supporter key/),
+        }),
+      ),
+    );
+  });
+
+  it("names it in an unfinished app secret move", async () => {
+    serve({ ...KEY, app: true, unrotated_app_secrets: 1 }, emptyUsage());
+    renderKey();
+    expect(
+      await screen.findByText(
+        /supporter key\) is still under its previous key/,
+      ),
+    ).toBeInTheDocument();
   });
 });

@@ -1,10 +1,17 @@
 import FilesystemSourceLink from "@/components/filesystem-source-link";
-import { syncFailing } from "@/lib/filesystem";
+import RotateEnvelopeButton from "@/components/rotate-envelope";
+import {
+  parsePerm,
+  permError,
+  permString,
+  syncFailing,
+} from "@/lib/filesystem";
 import {
   requestErrorMessage,
   useInvalidate,
   useRead,
   useSetTitle,
+  useUser,
   useWrite,
 } from "@/lib/hooks";
 import {
@@ -56,20 +63,6 @@ interface FileConfig {
   interpolation: Types.InterpolationMode;
 }
 
-/** A draft permission: three or four octal digits, the `0o`
- * prefix optional. */
-const PERM_REGEX = /^(?:0o)?[0-7]{3,4}$/;
-
-/** The inline error for an invalid draft permission. Empty (no
- * change) and valid octals pass. */
-const permError = (perm: string) =>
-  !perm || PERM_REGEX.test(perm)
-    ? undefined
-    : "Enter an octal permission like 0o644.";
-
-/** The numeric permission the API expects, parsed as octal. */
-const parsePerm = (perm: string) => parseInt(perm.replace(/^0o/, ""), 8);
-
 export default function FilePage({
   filesystem,
   node,
@@ -110,7 +103,7 @@ export default function FilePage({
   });
   const original = useMemo<FileConfig>(
     () => ({
-      perm: node?.perm ? `0o${node.perm.toString(8)}` : "",
+      perm: permString(node?.perm),
       checkpointing: node?.checkpointing ?? Types.CheckpointingMode.Inherit,
       interpolation: node?.interpolation ?? Types.InterpolationMode.Inherit,
     }),
@@ -153,6 +146,21 @@ export default function FilePage({
     },
   });
 
+  // A fresh data key, with the key's current cipher: the contents
+  // stay as they are.
+  const { mutate: rotateEnvelope, isPending: rotateEnvelopePending } = useWrite(
+    "RotateNodeEnvelopeKey",
+    {
+      onSuccess: () => {
+        inv(["ListNodes"], ["FindNode"], ["GetNode"]);
+        notifications.show({
+          message: "Rotated the file's envelope.",
+          color: "green",
+        });
+      },
+    },
+  );
+
   const { mutateAsync: deleteNode, isPending: deleteNodePending } = useWrite(
     "DeleteNode",
     {
@@ -170,10 +178,18 @@ export default function FilePage({
   const useInterpolatedNode =
     interpolated && !interpolatedErrorMessage && !!interpolatedNode;
 
+  // Without write access to the filesystem (its `write`, from the
+  // client's grants), the file is view only.
+  const write = filesystem?.write ?? false;
   // A filesystem sourced from a filesystem provider changes at the
   // source: the file's contents, name and permission are read only
   // here.
   const managed = !!filesystem?.provider;
+  // The node tree takes writes: contents, name, permission, delete.
+  const editable = write && !managed;
+  // A manual sync takes an admin (filesystem write is not enough), as
+  // on the folder page.
+  const isAdmin = useUser().data?.admin ?? false;
   // Another Cicada Core also sets the files' interpolation modes
   // (the remote file's own, or Disabled for rendered files): the
   // server refuses a change here.
@@ -213,25 +229,29 @@ export default function FilePage({
               : "Good"
         }
         onRename={
-          managed
-            ? undefined
-            : async (name) => node && (await updateNode({ id: node?.id, name }))
+          editable
+            ? async (name) => node && (await updateNode({ id: node?.id, name }))
+            : undefined
         }
         action={
-          <ConfirmDelete
-            entityType="File"
-            name={node?.name ?? "Unknown"}
-            note="The file moves to the Archive, where it can be restored or permanently deleted."
-            onConfirm={async () => node && deleteNode({ id: node.id })}
-            loading={deleteNodePending}
-            disabled={managed}
-            iconOnly
-          />
+          write && (
+            <ConfirmDelete
+              entityType="File"
+              name={node?.name ?? "Unknown"}
+              note="The file moves to the Archive, where it can be restored or permanently deleted."
+              onConfirm={async () => node && deleteNode({ id: node.id })}
+              loading={deleteNodePending}
+              disabled={managed}
+              iconOnly
+            />
+          )
         }
       />
       <Group>
-        {filesystem && managed && <SyncFilesystem filesystem={filesystem.id} />}
-        {!managed && (
+        {filesystem && managed && isAdmin && (
+          <SyncFilesystem filesystem={filesystem.id} />
+        )}
+        {editable && (
           <>
             <Button
               leftSection={<History size="1rem" />}
@@ -360,11 +380,11 @@ export default function FilePage({
                   : (data ?? node.data ?? "")
               }
               onValueChange={
-                useInterpolatedNode || managed
+                useInterpolatedNode || !editable
                   ? undefined
                   : (data) => setEdit({ data })
               }
-              readOnly={useInterpolatedNode || managed}
+              readOnly={useInterpolatedNode || !editable}
             />
 
             <CheckpointTable target={{ type: "Node", id: node.id }} mt="md" />
@@ -399,7 +419,7 @@ export default function FilePage({
               });
             }
           }}
-          disabled={false}
+          disabled={!write}
           groups={{
             "": [
               // The permission comes from the source (the git
@@ -427,6 +447,7 @@ export default function FilePage({
                               }
                               placeholder="0o644"
                               error={permError(perm)}
+                              disabled={!write}
                               w={{ base: "100%", sm: "400" }}
                             />
                           </ConfigItem>
@@ -459,6 +480,7 @@ export default function FilePage({
                             value={checkpointing}
                             onChange={(checkpointing) => set({ checkpointing })}
                             inherit={filesystem?.checkpointing}
+                            disabled={!write}
                             w={{ base: "100%", sm: "400" }}
                           />
                         </ConfigItem>
@@ -484,7 +506,7 @@ export default function FilePage({
                         value={interpolation}
                         onChange={(interpolation) => set({ interpolation })}
                         inherit={filesystem?.interpolation}
-                        disabled={remoteModes}
+                        disabled={remoteModes || !write}
                         w={{ base: "100%", sm: "400" }}
                       />
                     </ConfigItem>
@@ -498,7 +520,7 @@ export default function FilePage({
                   ["encryption_key" as any]: () => (
                     <ConfigItem
                       label="Encryption Key"
-                      description="The key the file contents are encrypted under. The in-use key is filesystem-wide: change it on the filesystem, which rotates every file."
+                      description="The key the file contents are encrypted under. The in-use key is filesystem-wide: change it on the filesystem, which rotates every file. Rotate Envelope re-encrypts the contents under a fresh data key with the key's current cipher, which finishes a cipher switch for this file."
                     >
                       <Group gap="sm">
                         {node.encryption_key ? (
@@ -514,6 +536,17 @@ export default function FilePage({
                             Pending rotation to the filesystem key
                           </Badge>
                         )}
+                        {/* Nothing to rotate without contents, nor
+                            while the key is not loaded. */}
+                        {write &&
+                          node.encryption_key &&
+                          typeof node.data === "string" && (
+                            <RotateEnvelopeButton
+                              target="file"
+                              onRotate={() => rotateEnvelope({ id: node.id })}
+                              loading={rotateEnvelopePending}
+                            />
+                          )}
                       </Group>
                     </ConfigItem>
                   ),

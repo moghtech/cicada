@@ -1,4 +1,8 @@
-import InfoRow from "@/components/info-row";
+import {
+  ProviderAuthRow,
+  providerConnectionFields,
+  runProviderSave,
+} from "@/components/provider-config";
 import { KIND_MODULES, kindDescription, kindLabel } from "@/kinds/key-provider";
 import {
   useInvalidate,
@@ -11,6 +15,9 @@ import { ICONS } from "@/lib/icons";
 import { hostPathDescription } from "@/lib/host-paths";
 import {
   appKeyLoadChain,
+  KEYS_LIVE_ON_SUPER_ADMIN,
+  keysLiveOn,
+  kmsHttpWarning,
   planKeyProviderSave,
   type ProviderConfig,
 } from "@/lib/key-provider";
@@ -25,8 +32,9 @@ import {
   EntityPage,
   PageGuard,
   Section,
+  InfoRow,
 } from "mogh_ui";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import ConfirmDelete from "@/components/confirm-delete";
 import {
@@ -39,10 +47,16 @@ import LogsSection from "@/components/logs-table";
 import EndpointReentryNotice from "@/components/endpoint-reentry";
 import { EncryptionKeysTable } from "@/pages/encryption/keys";
 import { forbiddenMessage } from "@/lib/hooks";
-import { AUTH_MODE_LABELS, authModeOf, labelsFor } from "@/lib/kind-modules";
+import { authModeOf, labelsFor } from "@/lib/kind-modules";
 import { cicadaCredentialError, httpEndpointWarning } from "@/lib/cicada";
+import { keyedByParam } from "@/lib/keyed-page";
 
-export default function KeyProviderPage() {
+/** Keyed by the provider id ([keyedByParam]): the config draft (a
+ * typed credential included), a 403 lock and the keys table's
+ * selection belong to one provider. */
+export default keyedByParam("keyProvider", KeyProviderPage);
+
+function KeyProviderPage() {
   const { keyProvider: _keyProvider } = useParams() as {
     keyProvider: string;
   };
@@ -97,8 +111,18 @@ export default function KeyProviderPage() {
     walkChain && provider && chain.providers.has(provider.id)
       ? chain.appKey?.name
       : undefined;
+  // Only a super admin changes the connection or credential of a
+  // provider encryption keys live on, archived ones included: every
+  // load of them goes through its endpoint. Renaming it and moving
+  // its stored credential to another bootstrap key stay any admin's.
+  const { data: archivedKeys } = useRead(
+    "ListArchivedEncryptionKeys",
+    { limit: 0 },
+    { enabled: !!provider && walkChain },
+  );
+  const connectionLocked =
+    walkChain && !!provider && keysLiveOn(provider, keys, archivedKeys);
   const [forbidden, setForbidden] = useState<string>();
-  useEffect(() => setForbidden(undefined), [_keyProvider]);
   const superAdminOnly = guardedBy
     ? `The app key '${guardedBy}' loads through this provider: only a super admin can change its connection or credential, or move its credential to another bootstrap key. Renaming and testing it stay any admin's.`
     : forbidden;
@@ -184,13 +208,11 @@ export default function KeyProviderPage() {
   /** See [planKeyProviderSave]. */
   const save = async () => {
     if (!provider) return;
-    const plan = planKeyProviderSave(provider, update);
-    if (plan.error) {
-      notifications.show({ message: plan.error, color: "red" });
-      throw new Error(plan.error);
-    }
-    if (plan.update) await updateProvider(plan.update);
-    if (plan.moveKey) await updateProviderEncryptionKey(plan.moveKey);
+    await runProviderSave(
+      planKeyProviderSave(provider, update),
+      updateProvider,
+      updateProviderEncryptionKey,
+    );
     setUpdate({});
   };
 
@@ -268,11 +290,7 @@ export default function KeyProviderPage() {
               {/* Records are redacted for non-admins: the auth mode
                   reads as signing key there, so it shows to admins. */}
               {isAdmin && KIND_MODULES[provider.kind]?.auth && (
-                <InfoRow label="Auth">
-                  {provider.credential_id
-                    ? `${AUTH_MODE_LABELS.ApiKey} ${provider.credential_id}`
-                    : AUTH_MODE_LABELS.SigningKey}
-                </InfoRow>
+                <ProviderAuthRow credentialId={provider.credential_id} />
               )}
               <CredentialRow
                 credentialSet={provider.credential_set}
@@ -299,6 +317,7 @@ export default function KeyProviderPage() {
             update={update}
             setUpdate={setUpdate}
             disabled={!isAdmin || archived || !!superAdminOnly}
+            locked={connectionLocked ? KEYS_LIVE_ON_SUPER_ADMIN : undefined}
             isAdmin={isAdmin}
             superAdmin={superAdmin}
             onSave={save}
@@ -318,6 +337,7 @@ function ProviderConfig({
   update,
   setUpdate,
   disabled,
+  locked,
   isAdmin,
   superAdmin,
   onSave,
@@ -326,6 +346,9 @@ function ProviderConfig({
   update: Partial<ProviderConfig>;
   setUpdate: React.Dispatch<React.SetStateAction<Partial<ProviderConfig>>>;
   disabled: boolean;
+  /** Why the viewer may not change the connection or credential
+   * (the bootstrap key of the stored credential stays open). */
+  locked?: string;
   /** The auth mode (Cicada) is only known from an admin's
    * (unredacted) record. */
   isAdmin: boolean;
@@ -342,7 +365,6 @@ function ProviderConfig({
   const mode = update.auth_mode ?? storedMode;
   // The credential inputs follow the draft auth mode (Cicada).
   const labels = labelsFor(module, auth ? mode : undefined);
-  const credentialId = labels.credentialId;
   const original: ProviderConfig = {
     ...provider,
     auth_endpoint: provider.auth_endpoint ?? "",
@@ -365,7 +387,10 @@ function ProviderConfig({
   const resend = reentry.required && !!update.resend_credential_files;
   const httpWarning = auth
     ? httpEndpointWarning(update.endpoint ?? provider.endpoint, mode, "key")
-    : null;
+    : kmsHttpWarning(
+        update.endpoint ?? provider.endpoint,
+        update.auth_endpoint ?? provider.auth_endpoint,
+      );
   const credentialError =
     auth && update.credential
       ? cicadaCredentialError(update.credential, mode)
@@ -383,6 +408,9 @@ function ProviderConfig({
     update.certificate_key_path ||
     resend
   );
+  /** A credential input's description, with why it is disabled. */
+  const withLock = (description: string) =>
+    locked ? `${description} ${locked}` : description;
   const pem = (
     key: "certificate" | "certificate_key",
     set: (value: Partial<ProviderConfig>) => void,
@@ -390,7 +418,7 @@ function ProviderConfig({
     description: string,
     placeholder: string,
   ) => (
-    <ConfigItem label={label} description={description}>
+    <ConfigItem label={label} description={withLock(description)}>
       <Textarea
         value={update[key] ?? ""}
         onChange={(e) => set({ [key]: e.currentTarget.value })}
@@ -398,7 +426,7 @@ function ProviderConfig({
         autosize
         minRows={2}
         maxRows={6}
-        disabled={disabled || files}
+        disabled={disabled || files || !!locked}
         w={{ base: "100%", sm: 400 }}
       />
     </ConfigItem>
@@ -417,43 +445,15 @@ function ProviderConfig({
         "": [
           {
             label: "Connection",
-            fields: {
-              endpoint: {
-                label: labels.endpoint,
-                placeholder: labels.endpointPlaceholder,
-                description: labels.endpointDescription,
-              },
-              ["http_warning" as any]: () =>
-                httpWarning && (
-                  <Alert color="yellow" title="Unencrypted endpoint">
-                    {httpWarning}
-                  </Alert>
-                ),
-              auth_endpoint: {
-                label: "Keystone Auth Endpoint",
-                placeholder: "https://keystone.example.com:5000",
-                description:
-                  "The Keystone identity endpoint the application credential authenticates against.",
-                type: "string",
-                hidden: !barbican,
-              },
-              // Admins only: the record is redacted for anyone else.
-              auth_mode: {
-                label: "Auth",
-                description: auth?.descriptions[mode],
-                options: Object.entries(AUTH_MODE_LABELS).map(
-                  ([value, label]) => ({ value, label }),
-                ),
-                hidden: !auth || !isAdmin,
-              },
-              credential_id: {
-                label: credentialId?.label,
-                placeholder: credentialId?.placeholder,
-                description: credentialId?.description,
-                type: "string",
-                hidden: !credentialId || (!!auth && !isAdmin),
-              },
-            },
+            fields: providerConnectionFields<ProviderConfig>({
+              labels,
+              httpWarning,
+              authEndpoint: barbican,
+              auth,
+              mode,
+              isAdmin,
+              locked,
+            }),
           },
           {
             label: "Credential",
@@ -525,13 +525,15 @@ function ProviderConfig({
               credential: (_, set) => (
                 <ConfigItem
                   label={`New ${labels.credential}`}
-                  description="Stored encrypted under the bootstrap key selected above. Leave empty to keep the current credential."
+                  description={withLock(
+                    "Stored encrypted under the bootstrap key selected above. Leave empty to keep the current credential.",
+                  )}
                 >
                   <PasswordInput
                     value={update.credential ?? ""}
                     onChange={(e) => set({ credential: e.currentTarget.value })}
                     placeholder={labels.credentialPlaceholder}
-                    disabled={disabled || files}
+                    disabled={disabled || files || !!locked}
                     error={credentialError}
                     w={{ base: "100%", sm: 400 }}
                   />

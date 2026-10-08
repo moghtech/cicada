@@ -1,4 +1,8 @@
-import InfoRow from "@/components/info-row";
+import {
+  ProviderAuthRow,
+  providerConnectionFields,
+  runProviderSave,
+} from "@/components/provider-config";
 import {
   useInvalidate,
   useRead,
@@ -8,7 +12,6 @@ import {
 } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
 import {
-  Alert,
   Button,
   Group,
   PasswordInput,
@@ -26,6 +29,7 @@ import {
   EntityPage,
   PageGuard,
   Section,
+  InfoRow,
 } from "mogh_ui";
 import { useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
@@ -49,10 +53,16 @@ import {
   kindLabel,
   kindModule,
 } from "@/kinds/filesystem-provider";
-import { AUTH_MODE_LABELS, authModeOf, labelsFor } from "@/lib/kind-modules";
+import { authModeOf, labelsFor } from "@/lib/kind-modules";
 import { cicadaCredentialError, httpEndpointWarning } from "@/lib/cicada";
+import { keyedByParam } from "@/lib/keyed-page";
 
-export default function FilesystemProviderPage() {
+/** Keyed by the provider id ([keyedByParam]): the config draft (a
+ * typed credential included), the tested repository and its refs,
+ * and the filesystems table's selection belong to one provider. */
+export default keyedByParam("filesystemProvider", FilesystemProviderPage);
+
+function FilesystemProviderPage() {
   const { filesystemProvider: _filesystemProvider } = useParams() as {
     filesystemProvider: string;
   };
@@ -160,13 +170,11 @@ export default function FilesystemProviderPage() {
   /** See [planFilesystemProviderSave]. */
   const save = async () => {
     if (!provider) return;
-    const plan = planFilesystemProviderSave(provider, update, superAdmin);
-    if (plan.error) {
-      notifications.show({ message: plan.error, color: "red" });
-      throw new Error(plan.error);
-    }
-    if (plan.update) await updateProvider(plan.update);
-    if (plan.moveKey) await updateProviderEncryptionKey(plan.moveKey);
+    await runProviderSave(
+      planFilesystemProviderSave(provider, update, superAdmin),
+      updateProvider,
+      updateProviderEncryptionKey,
+    );
     setUpdate({});
   };
 
@@ -236,11 +244,7 @@ export default function FilesystemProviderPage() {
               {/* Records are redacted for non-admins: the auth mode
                   reads as signing key there, so it shows to admins. */}
               {isAdmin && kindModule(provider.kind).auth && (
-                <InfoRow label="Auth">
-                  {provider.credential_id
-                    ? `${AUTH_MODE_LABELS.ApiKey} ${provider.credential_id}`
-                    : AUTH_MODE_LABELS.SigningKey}
-                </InfoRow>
+                <ProviderAuthRow credentialId={provider.credential_id} />
               )}
               <CredentialRow
                 credentialSet={provider.credential_set}
@@ -314,7 +318,6 @@ function ProviderConfig({
   const mode = update.auth_mode ?? storedMode;
   // The credential inputs follow the draft auth mode (Cicada).
   const labels = labelsFor(module, auth ? mode : undefined);
-  const credentialId = labels.credentialId;
   // Git: no credential at all is valid (public repositories).
   const clearable = module.credentialSources.includes("None");
   const original: ProviderConfig = {
@@ -361,35 +364,19 @@ function ProviderConfig({
         "": [
           {
             label: "Connection",
-            fields: {
-              endpoint: {
-                label: labels.endpoint,
-                placeholder: labels.endpointPlaceholder,
-                description: endpointDescription(provider.kind, superAdmin),
-              },
-              ["http_warning" as any]: () =>
-                httpWarning && (
-                  <Alert color="yellow" title="Unencrypted endpoint">
-                    {httpWarning}
-                  </Alert>
-                ),
-              // Admins only: the record is redacted for anyone else.
-              auth_mode: {
-                label: "Auth",
-                description: auth?.descriptions[mode],
-                options: Object.entries(AUTH_MODE_LABELS).map(
-                  ([value, label]) => ({ value, label }),
-                ),
-                hidden: !auth || !isAdmin,
-              },
-              credential_id: {
-                label: credentialId?.label,
-                placeholder: credentialId?.placeholder,
-                description: credentialId?.description,
-                type: "string",
-                hidden: !credentialId || !isAdmin,
-              },
-            },
+            // Only the Cicada kind (with auth modes) has a credential
+            // id: it shows to admins only, like on the other pages.
+            fields: providerConnectionFields<ProviderConfig>({
+              labels,
+              endpointDescription: endpointDescription(
+                provider.kind,
+                superAdmin,
+              ),
+              httpWarning,
+              auth,
+              mode,
+              isAdmin,
+            }),
           },
           {
             label: "Credential",

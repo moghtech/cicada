@@ -5,6 +5,7 @@ import KeyMaxAgeSelector from "@/components/key-max-age-selector";
 import LogsSection from "@/components/logs-table";
 import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
+import { keyedByParam } from "@/lib/keyed-page";
 import { publicKeyError, publicKeyValue } from "@/lib/signing-key";
 import { ActionIcon, Group, Text, TextInput } from "@mantine/core";
 import { notifications } from "@mantine/notifications";
@@ -13,7 +14,12 @@ import { EnableSwitch, EntityHeader, EntityPage, PageGuard } from "mogh_ui";
 import { useEffect, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 
-export default function OnboardingKeyPage() {
+/** Keyed by the key id ([keyedByParam]): the unsaved public key,
+ * groups, key max age and source ips belong to one key (their reset
+ * effects below only follow a change of the saved values). */
+export default keyedByParam("onboardingKey", OnboardingKeyPage);
+
+function OnboardingKeyPage() {
   const { onboardingKey: _onboardingKey } = useParams() as {
     onboardingKey: string;
   };
@@ -58,24 +64,24 @@ export default function OnboardingKeyPage() {
   );
   const savedWhitelist = onboardingKey?.cidr_whitelist ?? [];
   const [whitelist, setWhitelist] = useState<string[]>(savedWhitelist);
-  // Keyed on the joined list, not the array identity: a refetch
-  // (eg. after toggling enabled) must not discard an unsaved edit.
-  const savedWhitelistKey = savedWhitelist.join(",");
+  // Keyed on the list's value (as JSON), not the array identity: a
+  // refetch (eg. after toggling enabled) must not discard an unsaved
+  // edit.
+  const savedWhitelistKey = JSON.stringify(savedWhitelist);
   useEffect(
-    () => setWhitelist(savedWhitelistKey ? savedWhitelistKey.split(",") : []),
+    () => setWhitelist(JSON.parse(savedWhitelistKey)),
     [savedWhitelistKey],
   );
   const whitelistChanged =
     whitelist.length !== savedWhitelist.length ||
     whitelist.some((entry, i) => entry !== savedWhitelist[i]);
-  // Same shape for the groups the key hands its devices.
+  // Same shape for the groups the key hands its devices. Never a
+  // joined string: group names are free text, a comma included (an
+  // LDAP-style group from an OIDC claim).
   const savedGroups = onboardingKey?.groups ?? [];
   const [groups, setGroups] = useState<string[]>(savedGroups);
-  const savedGroupsKey = savedGroups.join(",");
-  useEffect(
-    () => setGroups(savedGroupsKey ? savedGroupsKey.split(",") : []),
-    [savedGroupsKey],
-  );
+  const savedGroupsKey = JSON.stringify(savedGroups);
+  useEffect(() => setGroups(JSON.parse(savedGroupsKey)), [savedGroupsKey]);
   const groupsChanged =
     groups.length !== savedGroups.length ||
     groups.some((entry, i) => entry !== savedGroups[i]);
@@ -126,6 +132,7 @@ export default function OnboardingKeyPage() {
             />
 
             <ActionIcon
+              aria-label="Save public key"
               onClick={() =>
                 publicKey &&
                 updateOnboardingKey({
@@ -166,6 +173,7 @@ export default function OnboardingKeyPage() {
             />
 
             <ActionIcon
+              aria-label="Save groups"
               onClick={() =>
                 updateOnboardingKey({
                   id: onboardingKey.id,
@@ -191,6 +199,7 @@ export default function OnboardingKeyPage() {
             />
 
             <ActionIcon
+              aria-label="Save device key max age"
               onClick={() =>
                 updateOnboardingKey({
                   id: onboardingKey.id,
@@ -215,6 +224,7 @@ export default function OnboardingKeyPage() {
             />
 
             <ActionIcon
+              aria-label="Save source ips"
               onClick={() =>
                 updateOnboardingKey({
                   id: onboardingKey.id,

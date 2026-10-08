@@ -9,6 +9,7 @@ import {
   useInvalidate,
   useRead,
   useSetTitle,
+  useUser,
   useWriteAny,
   type WriteAny,
 } from "@/lib/hooks";
@@ -60,6 +61,9 @@ type ArchivedRow = {
   files?: number;
   /** Secrets in an archived environment (restored / deleted with it). */
   secrets?: number;
+  /** The key provider an archived External key lives on (see
+   * [BATCH_ORDER]). */
+  keyProvider?: string;
 };
 
 /** What an archived item carries along, e.g. `2 folders, 3 files`. */
@@ -220,33 +224,75 @@ export const ARCHIVE_KINDS: Record<ArchivedType, ArchiveKind> = {
   }),
 };
 
-/** Cross-type order for batch actions: providers restore before
- * their dependents (an encryption key restore requires its key
- * provider active). Purges reuse the order, though theirs is
- * order-independent (already-cascaded ids are tolerated). */
-export const TYPE_ORDER = completeOrder([
-  "Filesystem Provider",
-  "Key Provider",
-  "Secret Provider",
-  "Encryption Key",
-  "Filesystem",
-  "Environment",
-  "Folder",
-  "File",
-  "Secret",
+/** One step of the batch actions: the selected rows of `type`
+ * (for encryption keys, `onProvider` picks the External keys living
+ * on a key provider, or the others). */
+type BatchStep = { type: ArchivedType; onProvider?: boolean };
+
+/**
+ * The cross-type order of the batch actions, as the references
+ * between archived items require. Restores walk it forwards: what
+ * an item references comes back first (a provider's credential
+ * needs its key active, an External key its key provider, a
+ * filesystem its provider and key, a node its filesystem, a secret
+ * its environment). Purges walk it backwards: what references an
+ * item goes first (the foreign keys hold a key until everything
+ * under it is purged and a filesystem provider until its
+ * filesystems are, and a key provider refuses to go while keys
+ * live on it).
+ *
+ * Keys and key providers reference each other (an External key
+ * lives on a key provider, a provider's credential rests under a
+ * bootstrap key), so the keys are split: the ones on a provider
+ * restore after the key providers, the others before every
+ * provider. A key provider whose bootstrap key is an External key
+ * of the same selection still takes a second batch.
+ */
+const BATCH_ORDER = completeSteps([
+  { type: "Encryption Key", onProvider: false },
+  { type: "Key Provider" },
+  { type: "Encryption Key", onProvider: true },
+  { type: "Filesystem Provider" },
+  { type: "Secret Provider" },
+  { type: "Filesystem" },
+  { type: "Environment" },
+  { type: "Folder" },
+  { type: "File" },
+  { type: "Secret" },
 ]);
 
-type MissingFrom<T extends readonly ArchivedType[]> = Exclude<
+type MissingFrom<T extends readonly BatchStep[]> = Exclude<
   ArchivedType,
-  T[number]
+  T[number]["type"]
 >;
 /** Checks at compile time that the order lists every ArchivedType:
  * a missing type's ids would silently never be sent. */
-function completeOrder<const T extends readonly ArchivedType[]>(
+function completeSteps<const T extends readonly BatchStep[]>(
   order: T &
     ([MissingFrom<T>] extends [never] ? unknown : { missing: MissingFrom<T> }),
-): readonly ArchivedType[] {
+): readonly BatchStep[] {
   return order;
+}
+
+/** The batch requests of `action` over the selected rows: one per
+ * step of [BATCH_ORDER] holding any (restores forwards, purges
+ * backwards). */
+export function batchRequests(
+  action: "batchRestore" | "batchDelete",
+  rows: { type: ArchivedType; id: string; keyProvider?: string }[],
+): { type: ArchivedType; ids: string[] }[] {
+  const steps =
+    action === "batchRestore" ? BATCH_ORDER : [...BATCH_ORDER].reverse();
+  return steps.flatMap(({ type, onProvider }) => {
+    const ids = rows
+      .filter(
+        (row) =>
+          row.type === type &&
+          (onProvider === undefined || !!row.keyProvider === onProvider),
+      )
+      .map((row) => row.id);
+    return ids.length ? [{ type, ids }] : [];
+  });
 }
 
 /** Location of an archived node, linking to the parent folder it would
@@ -290,6 +336,9 @@ export default function ArchivePage() {
   useSetTitle("Archive");
 
   const inv = useInvalidate();
+  // Permanent deletes take an admin (Core refuses anyone else's): a
+  // policy writer archives and restores only.
+  const isAdmin = useUser().data?.admin ?? false;
 
   // One request for the whole archive: names, locations and
   // counts resolve server side, the admin-only sections are
@@ -381,6 +430,7 @@ export default function ArchivePage() {
               name: entry.item.name,
               location: entry.item.kind,
               archived: entry.item.archived,
+              keyProvider: entry.item.provider,
             };
         }
       }) ?? [],
@@ -512,23 +562,17 @@ export default function ArchivePage() {
   );
 
   // Batch actions on the selected rows: the batch endpoint for each
-  // archived type, hit once per type present in the selection.
+  // archived type, hit once per step of the selection in the
+  // action's order (see [BATCH_ORDER]).
   const [batchPending, setBatchPending] = useState(false);
   const batch = async (
     action: "batchRestore" | "batchDelete",
     message: (count: number) => string,
   ) => {
-    const byType = new Map<ArchivedType, string[]>();
-    for (const row of selectedRows) {
-      byType.set(row.type, [...(byType.get(row.type) ?? []), row.id]);
-    }
     setBatchPending(true);
     try {
-      for (const type of TYPE_ORDER) {
-        const ids = byType.get(type);
-        if (ids) {
-          await batchWrite.write(ARCHIVE_KINDS[type][action], { ids });
-        }
+      for (const { type, ids } of batchRequests(action, selectedRows)) {
+        await batchWrite.write(ARCHIVE_KINDS[type][action], { ids });
       }
       // The count is the selection size: for non-admins the batch
       // endpoints silently filter unauthorized ids, so this can
@@ -576,21 +620,23 @@ export default function ArchivePage() {
           >
             Restore
           </Button>
-          <BatchDelete
-            action="Permanently Delete"
-            entity="Item"
-            items={selectedRows}
-            selectedIds={selectedRows.map((row) => row.id)}
-            label={(row) => `${row.type}: ${row.name}`}
-            onDelete={() =>
-              batch(
-                "batchDelete",
-                (count) =>
-                  `Permanently deleted ${count} item${count === 1 ? "" : "s"}.`,
-              )
-            }
-            loading={batchPending}
-          />
+          {isAdmin && (
+            <BatchDelete
+              action="Permanently Delete"
+              entity="Item"
+              items={selectedRows}
+              selectedIds={selectedRows.map((row) => row.id)}
+              label={(row) => `${row.type}: ${row.name}`}
+              onDelete={() =>
+                batch(
+                  "batchDelete",
+                  (count) =>
+                    `Permanently deleted ${count} item${count === 1 ? "" : "s"}.`,
+                )
+              }
+              loading={batchPending}
+            />
+          )}
           <SearchInput value={search} onSearch={setSearch} />
         </Group>
       }
@@ -693,15 +739,17 @@ export default function ArchivePage() {
                 >
                   Restore
                 </Button>
-                <ConfirmDelete
-                  iconOnly
-                  action="Permanently Delete"
-                  entityType={row.original.type}
-                  name={row.original.name}
-                  info={purgeInfo(row.original)}
-                  onConfirm={() => purge(row.original)}
-                  loading={purgePending && purgingId === row.original.id}
-                />
+                {isAdmin && (
+                  <ConfirmDelete
+                    iconOnly
+                    action="Permanently Delete"
+                    entityType={row.original.type}
+                    name={row.original.name}
+                    info={purgeInfo(row.original)}
+                    onConfirm={() => purge(row.original)}
+                    loading={purgePending && purgingId === row.original.id}
+                  />
+                )}
               </Group>
             ),
           },
@@ -729,13 +777,15 @@ export default function ArchivePage() {
           >
             Restore
           </Menu.Item>
-          <Menu.Item
-            color="red"
-            leftSection={<ICONS.Delete size="1rem" />}
-            onClick={() => contextMenu && setPurgeTarget(contextMenu.row)}
-          >
-            Permanently Delete
-          </Menu.Item>
+          {isAdmin && (
+            <Menu.Item
+              color="red"
+              leftSection={<ICONS.Delete size="1rem" />}
+              onClick={() => contextMenu && setPurgeTarget(contextMenu.row)}
+            >
+              Permanently Delete
+            </Menu.Item>
+          )}
         </Menu.Dropdown>
       </Menu>
 

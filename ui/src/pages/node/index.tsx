@@ -1,7 +1,7 @@
 import { useRead } from "@/lib/hooks";
 import { useParams } from "react-router-dom";
 import { lazy, useEffect } from "react";
-import { Center, Text } from "@mantine/core";
+import { Center, Loader, Text } from "@mantine/core";
 import { useDisclosure, useLocalStorage } from "@mantine/hooks";
 
 const Folder = lazy(() => import("@/pages/node/folder"));
@@ -21,7 +21,11 @@ const NodePage = () => {
   // The page always loads the raw node. The interpolated contents
   // are a separate query on the file page, so an interpolation
   // failure (missing secret / environment) doesn't break the page.
-  const { data: node, error: nodeError } = useRead(
+  const {
+    data: node,
+    error: nodeError,
+    isPending: nodePending,
+  } = useRead(
     "FindNode",
     { filesystem: _filesystem, inode, interpolated: false },
     { enabled: inode > 1 },
@@ -57,6 +61,13 @@ const NodePage = () => {
         environments={environments}
         setEnvironments={setEnvironments}
       />
+    );
+  } else if (nodePending) {
+    // Not found only once the read answered.
+    return (
+      <Center>
+        <Loader />
+      </Center>
     );
   } else {
     return (

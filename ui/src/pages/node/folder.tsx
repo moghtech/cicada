@@ -13,13 +13,22 @@ import {
 import CreateNode from "@/create/node";
 import {
   CONTENT_MODE_DESCRIPTIONS,
+  parsePerm,
+  permError,
+  permString,
   RENDERED_SECRETS_WARNING,
   syncFailing,
   validateRemoteEnvironments,
 } from "@/lib/filesystem";
 import { kindModule } from "@/kinds/filesystem-provider";
 import RemoteEnvironmentsInput from "@/components/remote-environments-input";
-import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
+import {
+  useInvalidate,
+  useRead,
+  useSetTitle,
+  useUser,
+  useWrite,
+} from "@/lib/hooks";
 import { timestampColumns, useListPage } from "@/lib/list";
 import { formatBytes } from "@/lib/format";
 import { ICONS } from "@/lib/icons";
@@ -32,6 +41,7 @@ import {
   Select,
   Stack,
   Text,
+  TextInput,
 } from "@mantine/core";
 import { useLocalStorage } from "@mantine/hooks";
 import { notifications } from "@mantine/notifications";
@@ -55,6 +65,14 @@ import { keepPreviousData } from "@tanstack/react-query";
  * handler maps it to `clear_source`. */
 const CLEAR_SOURCE = "__clear__";
 
+/**
+ * View model for a folder's Config.
+ * `perm` is edited as an octal string like `0o755`.
+ */
+interface FolderConfig {
+  perm: string;
+}
+
 const FolderPage = ({
   filesystem,
   node,
@@ -66,6 +84,10 @@ const FolderPage = ({
 
   const nav = useNavigate();
   const inv = useInvalidate();
+  // The source, the filesystem-wide key, a manual sync and a rename
+  // (devices mount the filesystem by name) take an admin
+  // (filesystem write permission is not enough).
+  const isAdmin = useUser().data?.admin ?? false;
   const { mutateAsync: deleteFilesystem, isPending: deleteFilesystemPending } =
     useWrite("DeleteFilesystem", {
       onSuccess: () => {
@@ -74,7 +96,7 @@ const FolderPage = ({
           message: "Moved filesystem to the Archive.",
           color: "green",
         });
-        nav("/");
+        nav("/filesystems");
       },
     });
   const { mutateAsync: updateFilesystem } = useWrite("UpdateFilesystem", {
@@ -123,8 +145,26 @@ const FolderPage = ({
     [children],
   );
   const { mutateAsync: updateNode } = useWrite("UpdateNode", {
-    onSuccess: () => inv(["ListNodes"], ["FindNode"]),
+    onSuccess: () => {
+      inv(["ListNodes"], ["FindNode"]);
+      notifications.show({
+        message: "Saved changes to folder.",
+        color: "green",
+      });
+    },
   });
+
+  // The folder's own config (a folder page, not the root).
+  const [folderUpdate, setFolderUpdate] = useLocalStorage<
+    Partial<FolderConfig>
+  >({
+    key: `node-${node?.id}-config-v1`,
+    defaultValue: {},
+  });
+  const folderOriginal = useMemo<FolderConfig>(
+    () => ({ perm: permString(node?.perm) }),
+    [node],
+  );
   const { mutateAsync: deleteFolder, isPending: deleteFolderPending } =
     useWrite("DeleteNode", {
       onSuccess: () => {
@@ -156,13 +196,19 @@ const FolderPage = ({
   const { mutateAsync: moveNode } = useWrite("MoveNode", {
     onSuccess: () => {
       notifications.show({ message: "Moved node.", color: "green" });
-      inv(["ListNodes"]);
+      inv(["ListNodes"], ["FindNode"]);
     },
   });
 
+  // Without write access to the filesystem (its `write`, from the
+  // client's grants), the page is view only.
+  const write = filesystem?.write ?? false;
   // A filesystem sourced from a filesystem provider changes at the
   // source: the node write controls are disabled.
   const managed = !!filesystem?.provider;
+  // The node tree takes writes: create, rename, move (drag and drop
+  // included), copy, delete, permissions.
+  const editable = write && !managed;
   // Files still encrypted under a key other than the filesystem's:
   // an unfinished / failed filesystem key rotation, an unhealthy
   // state finished by saving the filesystem's key again.
@@ -212,15 +258,17 @@ const FolderPage = ({
         icon={node ? ICONS.Folder : ICONS.Filesystem}
         intent={unrotated > 0 || syncFailing(filesystem) ? "Warning" : "Good"}
         onRename={
-          node && managed
-            ? undefined
-            : async (name) =>
-                node
-                  ? await updateNode({ id: node?.id, name })
-                  : filesystem &&
-                    (await updateFilesystem({ id: filesystem?.id, name }))
+          node
+            ? editable
+              ? async (name) => await updateNode({ id: node.id, name })
+              : undefined
+            : isAdmin && filesystem
+              ? async (name) =>
+                  await updateFilesystem({ id: filesystem.id, name })
+              : undefined
         }
         action={
+          write &&
           !(node && managed) && (
             <ConfirmDelete
               entityType={node ? "Folder" : "Filesystem"}
@@ -247,7 +295,9 @@ const FolderPage = ({
                 ? ". Finish the rotation to bring them onto the filesystem key."
                 : ". Set the filesystem's encryption key below to rotate them onto it."}
             </Text>
-            {filesystem.encryption_key && (
+            {/* Saving the key again takes an admin, like any key
+                change. */}
+            {filesystem.encryption_key && isAdmin && (
               <Button
                 size="xs"
                 color="yellow"
@@ -266,9 +316,11 @@ const FolderPage = ({
         </Alert>
       )}
       <Group>
-        {filesystem && managed && <SyncFilesystem filesystem={filesystem.id} />}
+        {filesystem && managed && isAdmin && (
+          <SyncFilesystem filesystem={filesystem.id} />
+        )}
         {filesystem &&
-          !managed &&
+          editable &&
           Object.values(Types.NodeKind).map((kind) => (
             <CreateNode
               key={kind}
@@ -277,24 +329,26 @@ const FolderPage = ({
               parent={node?.inode ?? 1}
             />
           ))}
-        <BatchDelete
-          entity="File"
-          items={children}
-          selectedIds={selectedIds}
-          label={(node) => {
-            const Icon = ICONS[node.kind];
-            return (
-              <Flex align="center" gap="0.4rem">
-                <Icon size="1rem" />
-                <Text fw="bold">{node.name}</Text>
-                <Text opacity={0.6}>({node.kind})</Text>
-              </Flex>
-            );
-          }}
-          note="The files move to the Archive, where they can be restored or permanently deleted."
-          onDelete={(ids) => batchDelete({ ids })}
-          disabled={managed}
-        />
+        {write && (
+          <BatchDelete
+            entity="File"
+            items={children}
+            selectedIds={selectedIds}
+            label={(node) => {
+              const Icon = ICONS[node.kind];
+              return (
+                <Flex align="center" gap="0.4rem">
+                  <Icon size="1rem" />
+                  <Text fw="bold">{node.name}</Text>
+                  <Text opacity={0.6}>({node.kind})</Text>
+                </Flex>
+              );
+            }}
+            note="The files move to the Archive, where they can be restored or permanently deleted."
+            onDelete={(ids) => batchDelete({ ids })}
+            disabled={managed}
+          />
+        )}
 
         <TablePagination
           page={page}
@@ -310,27 +364,34 @@ const FolderPage = ({
         onRowClick={(node) =>
           nav(`/filesystems/${filesystem?.id}/${node.inode}`)
         }
-        onRowContextMenu={nodeContextMenu.open}
-        rowProps={(node) => ({
-          ...nodeDragSourceProps(node.id),
-          ...(node.kind === Types.NodeKind.Folder
-            ? nodeDropTargetProps({
-                targetNodeId: node.id,
-                highlight: (row, on) => {
-                  row.style.background = on
-                    ? "var(--mantine-color-blue-light)"
-                    : "";
-                },
-                onMoveNode: (id) =>
-                  moveNode({
-                    id,
-                    filesystem: node.filesystem,
-                    parent: node.inode,
-                  }),
+        // Copy, rename, move and delete, and moves by drag and drop:
+        // node tree writes.
+        onRowContextMenu={editable ? nodeContextMenu.open : undefined}
+        rowProps={
+          editable
+            ? (node) => ({
+                ...nodeDragSourceProps(node.id),
+                ...(node.kind === Types.NodeKind.Folder
+                  ? nodeDropTargetProps({
+                      targetNodeId: node.id,
+                      highlight: (row, on) => {
+                        row.style.background = on
+                          ? "var(--mantine-color-blue-light)"
+                          : "";
+                      },
+                      onMoveNode: (id) =>
+                        moveNode({
+                          id,
+                          filesystem: node.filesystem,
+                          parent: node.inode,
+                        }),
+                    })
+                  : {}),
               })
-            : {}),
-        })}
-        selectOptions={selectOptions}
+            : undefined
+        }
+        // The selection serves the batch delete.
+        selectOptions={write ? selectOptions : undefined}
         columns={[
           {
             header: ({ column }) => (
@@ -438,7 +499,7 @@ const FolderPage = ({
                   },
             );
           }}
-          disabled={false}
+          disabled={!write}
           groups={{
             "": [
               {
@@ -453,6 +514,7 @@ const FolderPage = ({
                       <Select
                         value={showSource ? "Filesystem Provider" : "Local"}
                         data={["Local", "Filesystem Provider"]}
+                        disabled={!isAdmin}
                         onChange={(mode) =>
                           setUpdate({
                             ...update,
@@ -477,6 +539,7 @@ const FolderPage = ({
                           type="FilesystemProvider"
                           selected={provider}
                           onSelect={(provider) => set({ provider })}
+                          disabled={!isAdmin}
                           targetProps={{
                             w: { base: "85%", lg: 400 },
                           }}
@@ -485,6 +548,7 @@ const FolderPage = ({
                     )),
                   repo: {
                     hidden: !showSource,
+                    disabled: !isAdmin,
                     label: source.repo.label,
                     description: source.repo.description,
                     placeholder: source.repo.placeholder,
@@ -492,6 +556,7 @@ const FolderPage = ({
                   },
                   git_ref: {
                     hidden: !showSource || !source.gitRef,
+                    disabled: !isAdmin,
                     label: "Branch / Tag",
                     description:
                       "The specific branch or tag to use. Empty: the remote HEAD.",
@@ -500,6 +565,7 @@ const FolderPage = ({
                   },
                   subpath: {
                     hidden: !showSource,
+                    disabled: !isAdmin,
                     label: source.subpath.label,
                     description: source.subpath.description,
                     placeholder: source.subpath.placeholder,
@@ -531,6 +597,7 @@ const FolderPage = ({
                               set({ source_environments })
                             }
                             error={environmentsError}
+                            disabled={!isAdmin}
                           />
                           {rendered && (
                             <Alert
@@ -554,11 +621,14 @@ const FolderPage = ({
                       label="Encryption Key"
                       description="The filesystem-wide encryption key. Every file encrypts under this key; saving a change rotates all files (and their checkpoints) onto it."
                     >
+                      {/* No auto select: a keyless filesystem adopts the
+                          default key on its first file write, and a
+                          preselected key would be an unsaved change. */}
                       <ResourceSelector
                         type="EncryptionKey"
                         selected={encryption_key || undefined}
                         onSelect={(encryption_key) => set({ encryption_key })}
-                        autoSelect="default"
+                        disabled={!isAdmin}
                         targetProps={{ w: { base: "100%", sm: "400" } }}
                       />
                     </ConfigItem>
@@ -591,6 +661,7 @@ const FolderPage = ({
                             value={checkpointing}
                             onChange={(checkpointing) => set({ checkpointing })}
                             excludeInherit
+                            disabled={!write}
                             w={{ base: "100%", sm: "400" }}
                           />
                         </ConfigItem>
@@ -614,8 +685,70 @@ const FolderPage = ({
                         value={interpolation}
                         onChange={(interpolation) => set({ interpolation })}
                         excludeInherit
+                        disabled={!write}
                         w={{ base: "100%", sm: "400" }}
                       />
+                    </ConfigItem>
+                  ),
+                },
+              },
+            ],
+          }}
+        />
+      )}
+
+      {node && (
+        <Config
+          title="Config"
+          icon={<ICONS.Config size="1.2rem" />}
+          original={folderOriginal}
+          update={folderUpdate}
+          setUpdate={setFolderUpdate}
+          onSave={async () => {
+            const { perm } = folderUpdate;
+            // Throwing keeps the draft (and its inline error), like
+            // a failed request would.
+            if (perm && permError(perm)) {
+              notifications.show({
+                message: "Fix the folder permission before saving.",
+                color: "red",
+              });
+              throw new Error("Invalid folder permission");
+            }
+            if (perm) {
+              await updateNode({ id: node.id, perm: parsePerm(perm) });
+            }
+          }}
+          // The permission comes from the source on a managed
+          // filesystem.
+          disabled={!editable}
+          groups={{
+            "": [
+              {
+                label: "Permission",
+                labelHidden: true,
+                fields: {
+                  perm: (perm, set) => (
+                    <ConfigItem
+                      label="Permission"
+                      description={
+                        managed
+                          ? "The folder permission, set by the filesystem's source."
+                          : "The folder permission, as an octal like 0o755, which mounts give the folder."
+                      }
+                    >
+                      {editable ? (
+                        <TextInput
+                          aria-label="Permission"
+                          value={perm}
+                          onChange={(e) => set({ perm: e.currentTarget.value })}
+                          placeholder="0o755"
+                          error={permError(perm)}
+                          w={{ base: "100%", sm: "400" }}
+                        />
+                      ) : (
+                        <Text c="dimmed">{perm || "Default"}</Text>
+                      )}
                     </ConfigItem>
                   ),
                 },

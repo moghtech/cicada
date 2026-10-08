@@ -9,7 +9,8 @@ import FilesystemProviderPage from "./filesystem-provider";
 import SecretProviderPage from "./secret-provider";
 
 /** The endpoint re-entry rule on the secret and filesystem provider
- * pages (the key provider page has its own tests). */
+ * pages, and their drafts staying with their provider (the key
+ * provider page has its own tests). */
 
 const mocks = vi.hoisted(() => ({
   read: vi.fn<(type: string, params: unknown) => Promise<unknown>>(),
@@ -17,8 +18,6 @@ const mocks = vi.hoisted(() => ({
   superAdmin: { value: false },
 }));
 
-// The app entry (mounts the app and imports its styles).
-vi.mock("@/main", () => ({ CICADA_BASE_URL: "http://cicada.test" }));
 vi.mock("mogh_auth_client", async () => ({
   LOGIN_TOKENS: (await import("@/test/login-tokens")).fakeLoginTokens(),
 }));
@@ -370,5 +369,86 @@ describe("Cicada provider pages", () => {
     ).toBeInTheDocument();
     // Signing key auth: nothing reusable travels.
     expect(screen.queryByText(/the API secret/)).not.toBeInTheDocument();
+  });
+});
+
+describe("Provider pages switching providers", () => {
+  /** Serves the records by id, as Core does. */
+  function serveAll(records: { id: string }[]) {
+    mocks.read.mockImplementation(async (type, params) => {
+      switch (type) {
+        case "GetCoreInfo":
+          return { title: "Cicada" };
+        case "GetSecretProvider":
+        case "GetFilesystemProvider":
+          return records.find(
+            (record) => record.id === (params as { id: string }).id,
+          );
+        default:
+          throw new Error(`unexpected read ${type}`);
+      }
+    });
+  }
+
+  it("starts the next secret provider from its own record", async () => {
+    const other = {
+      ...BARBICAN,
+      id: "sp3",
+      name: "barbican-two",
+      endpoint: "https://keymanager.two",
+    };
+    serveAll([BARBICAN, other]);
+    const { navigate } = renderApp(<SecretProviderPage />, {
+      path: "/secret-providers/:secretProvider",
+      at: "/secret-providers/sp1",
+    });
+    fireEvent.change(await input("https://keymanager.test"), {
+      target: { value: "https://keymanager.typed" },
+    });
+    fireEvent.change(
+      screen.getByPlaceholderText("The Keystone application credential secret"),
+      { target: { value: "typed-secret" } },
+    );
+
+    await navigate("/secret-providers/sp3");
+    await input("https://keymanager.two");
+    expect(
+      screen.getByPlaceholderText("The Keystone application credential secret"),
+    ).toHaveValue("");
+    expect(
+      screen.queryByDisplayValue("https://keymanager.typed"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByText(/enter the Application Credential Secret again/),
+    ).not.toBeInTheDocument();
+  });
+
+  it("starts the next filesystem provider from its own record", async () => {
+    const other = {
+      ...GIT,
+      id: "fp3",
+      name: "gitea",
+      endpoint: "https://git.two",
+    } as Types.FilesystemProviderRecord;
+    serveAll([GIT, other]);
+    const { navigate } = renderApp(<FilesystemProviderPage />, {
+      path: "/filesystem-providers/:filesystemProvider",
+      at: "/filesystem-providers/fp1",
+    });
+    fireEvent.change(await input("https://github.test"), {
+      target: { value: "https://git.typed" },
+    });
+    expect(
+      await screen.findByText(/enter the https token again below/),
+    ).toBeInTheDocument();
+
+    await navigate("/filesystem-providers/fp3");
+    await input("https://git.two");
+    expect(
+      screen.queryByDisplayValue("https://git.typed"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByText(/enter the https token again below/),
+    ).not.toBeInTheDocument();
   });
 });

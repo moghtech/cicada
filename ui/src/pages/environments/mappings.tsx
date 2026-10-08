@@ -45,6 +45,9 @@ const SecretMappingsTable = ({
   } = useListPage({
     tableKey,
     sortKeys: Object.values(Types.SecretMappingSortBy),
+    // The page reuses this table from one environment (or provider)
+    // to the next: the page and selection belong to one listing.
+    deps: [environment, provider],
   });
   const { data } = useRead(
     "ListSecretMappings",

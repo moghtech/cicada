@@ -101,14 +101,11 @@ export default function PoliciesPage() {
             ),
           },
           {
-            header: ({ column }) => (
-              <SortableHeader
-                column={column}
-                title="All Environments"
-                sortDescFirst
-              />
-            ),
+            // No server sort key: a sortable header would show an
+            // order the listing doesn't have.
+            header: "All Environments",
             accessorKey: "all_environments",
+            enableSorting: false,
             cell: ({ row }) => (
               <EnabledBadge enabled={row.original.all_environments} />
             ),
@@ -141,14 +138,11 @@ export default function PoliciesPage() {
             ),
           },
           {
-            header: ({ column }) => (
-              <SortableHeader
-                column={column}
-                title="All Filesystems"
-                sortDescFirst
-              />
-            ),
+            // No server sort key: a sortable header would show an
+            // order the listing doesn't have.
+            header: "All Filesystems",
             accessorKey: "all_filesystems",
+            enableSorting: false,
             cell: ({ row }) => (
               <EnabledBadge enabled={row.original.all_filesystems} />
             ),

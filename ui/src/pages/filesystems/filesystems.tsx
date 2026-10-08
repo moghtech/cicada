@@ -2,7 +2,13 @@ import { TablePagination } from "@/components/pagination";
 import { keepPreviousData } from "@tanstack/react-query";
 import { DataTable, SearchInput, SortableHeader, Page } from "mogh_ui";
 import CreateFilesystem from "@/create/filesystem";
-import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
+import {
+  useInvalidate,
+  useRead,
+  useSetTitle,
+  useUser,
+  useWrite,
+} from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
 import { timestampColumns, useListPage } from "@/lib/list";
 import ResourceLink from "@/components/resource-link";
@@ -27,6 +33,7 @@ export default function FilesystemsPage() {
  * from one provider (the provider page's filesystems section). */
 export function FilesystemsTable({ provider }: { provider?: string }) {
   const inv = useInvalidate();
+  const isAdmin = useUser().data?.admin ?? false;
 
   const tableKey = provider
     ? "provider-filesystems-table-v1"
@@ -44,6 +51,8 @@ export function FilesystemsTable({ provider }: { provider?: string }) {
   } = useListPage({
     tableKey,
     sortKeys: Object.values(Types.FilesystemSortBy),
+    // The page and selection belong to one provider's listing.
+    deps: [provider],
   });
   const { data } = useRead(
     "ListFilesystems",
@@ -133,7 +142,7 @@ export function FilesystemsTable({ provider }: { provider?: string }) {
   return (
     <>
       <Group>
-        <CreateFilesystem />
+        {isAdmin && <CreateFilesystem />}
         <BatchDelete
           entity="Filesystem"
           items={data}

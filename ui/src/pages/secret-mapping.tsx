@@ -1,4 +1,3 @@
-import InfoRow from "@/components/info-row";
 import {
   allowedModes,
   kindLabel,
@@ -33,6 +32,7 @@ import {
   fmtUpperCamelcase,
   PageGuard,
   Section,
+  InfoRow,
 } from "mogh_ui";
 import { useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
@@ -87,13 +87,14 @@ export default function SecretMappingPage() {
   const { mutateAsync: deleteMapping, isPending: deletePending } = useWrite(
     "DeleteSecretMapping",
     {
-      onSuccess: () => {
+      onSuccess: (deleted) => {
         invalidate();
         notifications.show({
           message: "Deleted secret mapping.",
           color: "green",
         });
-        nav("/environments");
+        // Back to the environment the mapping served.
+        nav(`/environments/${deleted.environment}`);
       },
     },
   );

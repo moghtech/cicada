@@ -11,7 +11,7 @@ import {
   useWrite,
 } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
-import { Alert, Button, PasswordInput, Stack } from "@mantine/core";
+import { Button, PasswordInput, Stack } from "@mantine/core";
 import { notifications } from "@mantine/notifications";
 import { Types } from "cicada_client";
 import {
@@ -30,7 +30,11 @@ import {
   type SecretProviderConfig as ProviderConfig,
 } from "@/lib/secret-provider";
 import EndpointReentryNotice from "@/components/endpoint-reentry";
-import InfoRow from "@/components/info-row";
+import {
+  ProviderAuthRow,
+  providerConnectionFields,
+  runProviderSave,
+} from "@/components/provider-config";
 import ConfirmDelete from "@/components/confirm-delete";
 import {
   ArchiveStatusRow,
@@ -40,10 +44,16 @@ import {
 import ResourceSelector from "@/components/resource-selector";
 import LogsSection from "@/components/logs-table";
 import SecretMappingsTable from "@/pages/environments/mappings";
-import { AUTH_MODE_LABELS, authModeOf, labelsFor } from "@/lib/kind-modules";
+import { authModeOf, labelsFor } from "@/lib/kind-modules";
 import { cicadaCredentialError, httpEndpointWarning } from "@/lib/cicada";
+import { keyedByParam } from "@/lib/keyed-page";
 
-export default function SecretProviderPage() {
+/** Keyed by the provider id ([keyedByParam]): the config draft (a
+ * typed credential included) and the mappings table's selection
+ * belong to one provider. */
+export default keyedByParam("secretProvider", SecretProviderPage);
+
+function SecretProviderPage() {
   const { secretProvider: _secretProvider } = useParams() as {
     secretProvider: string;
   };
@@ -149,13 +159,11 @@ export default function SecretProviderPage() {
   /** See [planSecretProviderSave]. */
   const save = async () => {
     if (!provider) return;
-    const plan = planSecretProviderSave(provider, update);
-    if (plan.error) {
-      notifications.show({ message: plan.error, color: "red" });
-      throw new Error(plan.error);
-    }
-    if (plan.update) await updateProvider(plan.update);
-    if (plan.moveKey) await updateProviderEncryptionKey(plan.moveKey);
+    await runProviderSave(
+      planSecretProviderSave(provider, update),
+      updateProvider,
+      updateProviderEncryptionKey,
+    );
     setUpdate({});
   };
 
@@ -222,11 +230,7 @@ export default function SecretProviderPage() {
               {/* Records are redacted for non-admins: the auth mode
                   reads as signing key there, so it shows to admins. */}
               {isAdmin && KIND_MODULES[provider.kind]?.auth && (
-                <InfoRow label="Auth">
-                  {provider.credential_id
-                    ? `${AUTH_MODE_LABELS.ApiKey} ${provider.credential_id}`
-                    : AUTH_MODE_LABELS.SigningKey}
-                </InfoRow>
+                <ProviderAuthRow credentialId={provider.credential_id} />
               )}
               <CredentialRow
                 credentialSet={provider.credential_set}
@@ -294,7 +298,6 @@ function ProviderConfig({
   const mode = update.auth_mode ?? storedMode;
   // The credential inputs follow the draft auth mode (Cicada).
   const labels = labelsFor(module, auth ? mode : undefined);
-  const credentialId = labels.credentialId;
   const original: ProviderConfig = {
     ...provider,
     auth_endpoint: provider.auth_endpoint ?? "",
@@ -330,43 +333,14 @@ function ProviderConfig({
         "": [
           {
             label: "Connection",
-            fields: {
-              endpoint: {
-                label: labels.endpoint,
-                placeholder: labels.endpointPlaceholder,
-                description: labels.endpointDescription,
-              },
-              ["http_warning" as any]: () =>
-                httpWarning && (
-                  <Alert color="yellow" title="Unencrypted endpoint">
-                    {httpWarning}
-                  </Alert>
-                ),
-              auth_endpoint: {
-                label: "Keystone Auth Endpoint",
-                placeholder: "https://keystone.example.com:5000",
-                description:
-                  "The Keystone identity endpoint the application credential authenticates against.",
-                type: "string",
-                hidden: !barbican,
-              },
-              // Admins only: the record is redacted for anyone else.
-              auth_mode: {
-                label: "Auth",
-                description: auth?.descriptions[mode],
-                options: Object.entries(AUTH_MODE_LABELS).map(
-                  ([value, label]) => ({ value, label }),
-                ),
-                hidden: !auth || !isAdmin,
-              },
-              credential_id: {
-                label: credentialId?.label,
-                placeholder: credentialId?.placeholder,
-                description: credentialId?.description,
-                type: "string",
-                hidden: !credentialId || (!!auth && !isAdmin),
-              },
-            },
+            fields: providerConnectionFields<ProviderConfig>({
+              labels,
+              httpWarning,
+              authEndpoint: barbican,
+              auth,
+              mode,
+              isAdmin,
+            }),
           },
           {
             label: "Credential",

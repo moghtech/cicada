@@ -1,4 +1,3 @@
-import InfoRow from "@/components/info-row";
 import InitializeEncryptionKey from "@/components/initialize-encryption-key";
 import {
   CIPHER_OPTIONS,
@@ -18,7 +17,7 @@ import {
 } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
 import { DISK_PATH_SUPER_ADMIN, hostPathDescription } from "@/lib/host-paths";
-import { appKeyLoadChain } from "@/lib/key-provider";
+import { PROVIDER_MOVE_SUPER_ADMIN } from "@/lib/key-provider";
 import { Alert, Badge, Button, Group, Stack, Text } from "@mantine/core";
 import { useLocalStorage } from "@mantine/hooks";
 import { notifications } from "@mantine/notifications";
@@ -34,6 +33,7 @@ import {
   PageGuard,
   Section,
   SortableHeader,
+  InfoRow,
 } from "mogh_ui";
 import { ReactNode, useMemo, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
@@ -44,8 +44,13 @@ import {
   TimestampRows,
 } from "@/components/record-details";
 import LogsSection from "@/components/logs-table";
+import { keyedByParam } from "@/lib/keyed-page";
 
-export default function EncryptionKeyPage() {
+/** Keyed by the key id ([keyedByParam]): the bulk move's picked
+ * target and source belong to one key. */
+export default keyedByParam("encryptionKey", EncryptionKeyPage);
+
+function EncryptionKeyPage() {
   const { encryptionKey: _encryptionKey } = useParams() as {
     encryptionKey: string;
   };
@@ -163,31 +168,16 @@ export default function EncryptionKeyPage() {
   // (recovery codes aside) and every stored login provider unusable
   // for everyone until it loads again. So does a key a login
   // provider's client secret still rests under (and a key either
-  // loads through, which only the server knows: it answers 403).
+  // loads through, which only the server knows: it answers 403),
+  // and a key holding the kms flag (the Cores wrapped under it
+  // cannot load their keys meanwhile).
   const holdsClientSecrets = (usage?.login_providers.length ?? 0) > 0;
   const uninitLocked =
     (!!encryptionKey?.app || holdsClientSecrets) && !superAdmin;
-  // Moving an External key onto another provider takes a super
-  // admin too when the app secrets load through the key: the app
-  // key, a key holding client secrets, or a key on the app key's
-  // load chain (the holders' chains only the server knows: 403).
-  const walkChain = isAdmin && !superAdmin && external;
-  const { data: allKeys } = useRead(
-    "ListEncryptionKeys",
-    { limit: 0 },
-    { enabled: walkChain },
-  );
-  const { data: allProviders } = useRead(
-    "ListKeyProviders",
-    { limit: 0 },
-    { enabled: walkChain },
-  );
-  const providerLocked =
-    !superAdmin &&
-    (uninitLocked ||
-      (walkChain &&
-        !!encryptionKey &&
-        appKeyLoadChain(allKeys, allProviders).keys.has(encryptionKey.id)));
+  const kmsLocked = !!encryptionKey?.kms && !superAdmin;
+  // Moving an External key onto another provider always takes a
+  // super admin: every load of the key goes through its provider.
+  const providerLocked = !superAdmin;
 
   return (
     <PageGuard
@@ -237,12 +227,15 @@ export default function EncryptionKeyPage() {
                   // Archiving waits only on active items (usage
                   // lists archived ones too); the purge of an
                   // archived key on anything still referencing it.
-                  // Archiving the app key takes a super admin.
+                  // Archiving the app key takes a super admin, and
+                  // so do archiving and purging a kms key.
                   disabled={
                     usage
-                      ? archived
-                        ? total > 0
-                        : usage.in_use || (!!encryptionKey.app && !superAdmin)
+                      ? kmsLocked ||
+                        (archived
+                          ? total > 0
+                          : usage.in_use ||
+                            (!!encryptionKey.app && !superAdmin))
                       : true
                   }
                   iconOnly
@@ -297,7 +290,7 @@ export default function EncryptionKeyPage() {
                         icon={<ICONS.Clear size="1rem" />}
                         onClick={() => uninit({ id: encryptionKey.id })}
                         loading={uninitPending}
-                        disabled={uninitLocked}
+                        disabled={uninitLocked || kmsLocked}
                         confirmProps={{ variant: "filled", color: "red" }}
                       >
                         Uninitialize
@@ -311,11 +304,13 @@ export default function EncryptionKeyPage() {
                 !archived &&
                 manageable &&
                 encryptionKey.initialized &&
-                uninitLocked && (
+                (uninitLocked || kmsLocked) && (
                   <Text size="sm" c="dimmed">
                     {encryptionKey.app
                       ? "This is the app key: uninitializing it takes a super admin."
-                      : "Login provider client secrets rest under this key: uninitializing it takes a super admin."}
+                      : uninitLocked
+                        ? "Login provider client secrets rest under this key: uninitializing it takes a super admin."
+                        : "Other Cores wrap their keys under this key (kms flag): uninitializing it takes a super admin."}
                   </Text>
                 )}
               <EncryptionKeyKindInfo
@@ -351,6 +346,7 @@ export default function EncryptionKeyPage() {
               inUse={total > 0}
               totpUsers={usage.users.length}
               loginProviders={usage.login_providers.length}
+              supporterKey={usage.supporter_key}
               superAdmin={superAdmin}
             />
           )}
@@ -398,8 +394,8 @@ function EncryptionKeyConfig({
   /** The current provider's kind (External keys), once loaded:
    * the server only moves a key between providers of one kind. */
   providerKind: Types.KeyProviderKind | undefined;
-  /** The app secrets load through the key: only a super admin
-   * moves it onto another provider. */
+  /** Only a super admin moves an External key onto another
+   * provider. */
   providerLocked: boolean;
   update: Partial<Types.EncryptionKeyEntity>;
   setUpdate: React.Dispatch<
@@ -506,11 +502,7 @@ function EncryptionKeyConfig({
                       providerLabel
                         ? `Move key initialization to another ${providerLabel} provider's credentials.`
                         : "Move key initialization to another provider of the same kind's credentials."
-                    }${
-                      providerLocked
-                        ? " The app secrets (TOTP, login provider client secrets) load through this key: only a super admin can move it."
-                        : ""
-                    }`}
+                    }${providerLocked ? ` ${PROVIDER_MOVE_SUPER_ADMIN}` : ""}`}
                   >
                     <ResourceSelector
                       type="KeyProvider"
@@ -729,6 +721,16 @@ function EncryptionKeyUsage({
           icon: <ICONS.User size="1rem" />,
         })}
       />
+
+      {usage.supporter_key && (
+        <UsageSection title="Supporter Key" count={1}>
+          <UsageLink
+            to="/supporter"
+            icon={<ICONS.Supporter size="1rem" />}
+            name="The supporter key set on the Supporter page"
+          />
+        </UsageSection>
+      )}
     </Section>
   );
 }
@@ -768,8 +770,8 @@ function UnfinishedAppMove({
       <Group justify="space-between">
         <Text size="sm">
           {unrotated === 1
-            ? "1 app secret (a user TOTP secret or login provider client secret) is still under its previous key"
-            : `${unrotated} app secrets (user TOTP secrets, login provider client secrets) are still under their previous keys`}
+            ? "1 app secret (a user TOTP secret, a login provider client secret or the supporter key) is still under its previous key"
+            : `${unrotated} app secrets (user TOTP secrets, login provider client secrets, the supporter key) are still under their previous keys`}
           : the last move onto the app key failed part way. Fix the cause, then
           finish the move
           {superAdmin
@@ -793,8 +795,12 @@ function UnfinishedAppMove({
 }
 
 /** Counts app secrets for the bulk move notes, e.g. "2 user TOTP
- * secrets and 1 login provider client secret". */
-function appSecretsText(users: number, loginProviders: number) {
+ * secrets, 1 login provider client secret and the supporter key". */
+function appSecretsText(
+  users: number,
+  loginProviders: number,
+  supporterKey: boolean,
+) {
   const parts = [];
   if (users > 0) {
     parts.push(`${users} user TOTP secret${users === 1 ? "" : "s"}`);
@@ -804,7 +810,10 @@ function appSecretsText(users: number, loginProviders: number) {
       `${loginProviders} login provider client secret${loginProviders === 1 ? "" : "s"}`,
     );
   }
-  return parts.join(" and ");
+  if (supporterKey) parts.push("the supporter key");
+  return parts.length > 1
+    ? `${parts.slice(0, -1).join(", ")} and ${parts.at(-1)}`
+    : (parts[0] ?? "");
 }
 
 /** Whether the key loads by itself after a Core restart (the
@@ -816,9 +825,11 @@ function loadsByItself(key: Types.EncryptionKeyEntity) {
 }
 
 /** Why app secrets on a key (see [loadsByItself]) need an operator
- * after a restart, following "This key" / "The target key". */
+ * after a restart, following "This key" / "The target key". Names
+ * both reasons the server's `self_loading` is false for: a Memory
+ * key or an archived (never loaded) key on the load chain. */
 const NOT_SELF_LOADING =
-  "doesn't load by itself after a restart (Memory key in chain)";
+  "doesn't load by itself after a restart (Memory or archived key in chain)";
 
 /** What app secrets on a key which doesn't load by itself mean
  * after a restart. `memory`: the key is a Memory key itself, else
@@ -879,10 +890,10 @@ function MoveNote({
         {notSelfLoading && (
           <Text size="sm">
             {secrets
-              ? `${secrets} will move too. `
+              ? `${secrets.charAt(0).toUpperCase()}${secrets.slice(1)} will move too. `
               : flag
                 ? ""
-                : "Any app secrets on the source key (user TOTP secrets, login provider client secrets) move too. "}
+                : "Any app secrets on the source key (user TOTP secrets, login provider client secrets, the supporter key) move too. "}
             {`${target.charAt(0).toUpperCase()}${target.slice(1)} ${NOT_SELF_LOADING}. `}
             {restartConsequence(target, targetMemory)}
           </Text>
@@ -897,6 +908,7 @@ function BulkMove({
   inUse,
   totpUsers,
   loginProviders,
+  supporterKey,
   superAdmin,
 }: {
   encryptionKey: Types.EncryptionKeyEntity;
@@ -905,6 +917,8 @@ function BulkMove({
   totpUsers: number;
   /** Login providers whose client secret rests under this key. */
   loginProviders: number;
+  /** Whether the supporter key rests under this key. */
+  supporterKey: boolean;
   superAdmin: boolean;
 }) {
   const inv = useInvalidate();
@@ -925,7 +939,7 @@ function BulkMove({
     { enabled: !!source },
   );
   const isApp = !!encryptionKey.app;
-  const secrets = appSecretsText(totpUsers, loginProviders);
+  const secrets = appSecretsText(totpUsers, loginProviders, supporterKey);
   const targetLoaded = !!target && targetKey?.id === target;
   const targetNotSelfLoading = targetLoaded && !loadsByItself(targetKey);
   const targetMemory =
@@ -947,7 +961,8 @@ function BulkMove({
           `${moved.secrets} secrets, ${moved.checkpoints} checkpoints, ` +
           `${moved.secret_providers + moved.filesystem_providers} provider credentials, ` +
           `${moved.key_providers} key provider credentials, ${moved.login_providers} login provider client secrets ` +
-          `and ${moved.users} user TOTP secrets.`,
+          `and ${moved.users} user TOTP secrets.` +
+          (moved.supporter_key ? " The supporter key moved too." : ""),
         color: "green",
       });
       inv(

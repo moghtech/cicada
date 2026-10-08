@@ -24,7 +24,7 @@ import {
   PageGuard,
   SearchInput,
   Section,
-  SortableHeader,
+  InfoRow,
 } from "mogh_ui";
 import { useNavigate, useParams } from "react-router-dom";
 import BatchDelete from "@/components/batch-delete";
@@ -33,12 +33,13 @@ import ResourceSelector from "@/components/resource-selector";
 import ResourceLink, { EnvironmentLink } from "@/components/resource-link";
 import EnvironmentPath from "@/components/environment-path";
 import FullEnvironmentModal from "@/components/full-environment-modal";
-import InfoRow from "@/components/info-row";
+import DescriptionInput from "@/components/description-input";
 import LogsSection from "@/components/logs-table";
 import { TablePagination } from "@/components/pagination";
 import CreateEnvironment from "@/create/environment";
-import { updatedAtColumn, useListPage } from "@/lib/list";
+import { useListPage } from "@/lib/list";
 import SecretsTable from "@/pages/environments/secrets";
+import { environmentColumns } from "@/pages/environments/environments";
 import SecretMappingsTable from "@/pages/environments/mappings";
 import { useEffect, useMemo, useState } from "react";
 
@@ -208,7 +209,10 @@ export default function EnvironmentPage() {
             description="The local secrets in the environment. Interpolation resolves them first, before the external secret mapping chain below."
             mt="md"
           >
-            <SecretsTable environment={environment.id} />
+            <SecretsTable
+              environment={environment.id}
+              write={environment.write ?? false}
+            />
           </Section>
 
           <Section
@@ -299,77 +303,9 @@ function ChildrenSection({
         data={data ?? []}
         {...tableSortProps}
         selectOptions={selectOptions}
-        columns={[
-          {
-            // All rows are direct children, so the path order the
-            // key sorts by is their name order.
-            header: ({ column }) => (
-              <SortableHeader column={column} title="Name" />
-            ),
-            id: Types.EnvironmentSortBy.Name,
-            accessorKey: "path",
-            cell: ({ row }) => (
-              <EnvironmentLink
-                id={row.original.id}
-                path={pathOf(row.original)}
-              />
-            ),
-          },
-          {
-            header: "Encryption Key",
-            accessorKey: "encryption_key",
-            enableSorting: false,
-            cell: ({ row }) => (
-              <Group gap="xs" wrap="nowrap">
-                {row.original.encryption_key && (
-                  <ResourceLink
-                    type="EncryptionKey"
-                    id={row.original.encryption_key}
-                  />
-                )}
-                {Number(row.original.unrotated_secrets ?? 0) > 0 && (
-                  <Badge color="yellow" variant="light">
-                    {row.original.unrotated_secrets} unrotated
-                  </Badge>
-                )}
-              </Group>
-            ),
-          },
-          {
-            header: "Access",
-            accessorKey: "id",
-            enableSorting: false,
-            cell: ({ row }) =>
-              // Only granted environments are listed, so every
-              // row is at least readable.
-              row.original.write ? (
-                <Badge variant="light" color="green">
-                  Read / Write
-                </Badge>
-              ) : (
-                <Badge variant="light" color="blue">
-                  Read
-                </Badge>
-              ),
-          },
-          {
-            header: "Description",
-            accessorKey: "description",
-            enableSorting: false,
-            cell: ({ row }) => (
-              <Text className="text-ellipsis" maw={{ base: 200, lg: 300 }}>
-                {row.original.description || (
-                  <Text c="dimmed" span>
-                    No description
-                  </Text>
-                )}
-              </Text>
-            ),
-          },
-          updatedAtColumn<Types.EnvironmentRecord>(
-            Types.EnvironmentSortBy.UpdatedAt,
-          ),
-        ]}
+        // All rows are direct children, so the path order the name
+        // sorts by is their name order.
+        columns={environmentColumns()}
       />
     ),
     [data, selectOptions, tableSortProps],
@@ -407,9 +343,9 @@ function ChildrenSection({
   );
 }
 
-/** The environment-wide configuration: the parent the environment
- * inherits from, and the encryption key every secret in the
- * environment encrypts under. */
+/** The environment-wide configuration: the description, the parent
+ * the environment inherits from, and the encryption key every secret
+ * in the environment encrypts under. */
 function Config({
   environment,
   editable,
@@ -448,10 +384,18 @@ function Config({
     <Section
       title="Configuration"
       icon={<ICONS.Config size="1.3rem" />}
-      description="The parent environment this one inherits from (moving it moves its whole subtree, and changes every path in it), and the encryption key every local secret encrypts under (changing it rotates all secrets onto the new key)."
+      description="The environment's description, the parent environment this one inherits from (moving it moves its whole subtree, and changes every path in it), and the encryption key every local secret encrypts under (changing it rotates all secrets onto the new key)."
       mt="md"
     >
       <Stack gap="md">
+        <InfoRow label="Description" align="center">
+          <DescriptionInput
+            description={environment.description}
+            editable={editable}
+            onSave={(description) => onSave({ description })}
+            saving={saving}
+          />
+        </InfoRow>
         <InfoRow label="Parent" align="center">
           {editable ? (
             <Group>

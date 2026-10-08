@@ -25,9 +25,14 @@ import { keepPreviousData } from "@tanstack/react-query";
  * and creates are locked to it. */
 export default function SecretsTable({
   environment,
+  write,
 }: {
   /** The environment id. */
   environment: string;
+  /** The user's write access to the environment (the page's
+   * `GetEnvironment` record carries it): every listed secret is in
+   * it. */
+  write: boolean;
 }) {
   const inv = useInvalidate();
 
@@ -52,10 +57,6 @@ export default function SecretsTable({
     { environments: [environment], ...params },
     { placeholderData: keepPreviousData },
   );
-  // Per environment read / write access of the current user.
-  const { data: environmentAccess } = useRead("ListEnvironments", { limit: 0 });
-  const canWrite = (environment: string) =>
-    environmentAccess?.find((e) => e.id === environment)?.write ?? false;
   const { mutate: updateSecret } = useWrite("UpdateSecret", {
     onSuccess: (secret) => {
       notifications.show({ message: "Updated secret.", color: "green" });
@@ -92,7 +93,7 @@ export default function SecretsTable({
         selectOptions={{
           ...selectOptions,
           // Only rows the user can write (delete) are selectable.
-          canSelectRow: (row) => canWrite(row.original.environment),
+          canSelectRow: () => write,
         }}
         columns={[
           {
@@ -120,7 +121,7 @@ export default function SecretsTable({
                 id={row.original.id}
                 name={row.original.name}
                 environment={row.original.environment_name ?? ""}
-                write={canWrite(row.original.environment)}
+                write={write}
               />
             ),
           },
@@ -146,7 +147,7 @@ export default function SecretsTable({
             header: "Description",
             accessorKey: "description",
             cell: ({ row }) => {
-              if (!canWrite(row.original.environment)) {
+              if (!write) {
                 return (
                   <Text className="text-ellipsis" maw={{ base: 200, lg: 300 }}>
                     {row.original.description || (
@@ -190,13 +191,13 @@ export default function SecretsTable({
         ]}
       />
     ),
-    [data, selectOptions, environmentAccess, tableSortProps],
+    [data, selectOptions, write, tableSortProps],
   );
 
   return (
     <>
       <Group>
-        <CreateSecret environment={environment} />
+        {write && <CreateSecret environment={environment} />}
         <BatchDelete
           entity="Secret"
           items={data}
@@ -205,7 +206,7 @@ export default function SecretsTable({
           note="The secrets move to the Archive, where they can be restored or permanently deleted."
         />
 
-        <EnvFileModal environment={environment} write={canWrite(environment)} />
+        <EnvFileModal environment={environment} write={write} />
         <SearchInput value={search} onSearch={setSearch} />
 
         <TablePagination page={page} setPage={setPage} count={data?.length} />

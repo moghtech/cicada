@@ -9,8 +9,6 @@ const mocks = vi.hoisted(() => ({
   write: vi.fn<(type: string, params: unknown) => Promise<unknown>>(),
 }));
 
-// The app entry (mounts the app and imports its styles).
-vi.mock("@/main", () => ({ CICADA_BASE_URL: "http://cicada.test" }));
 vi.mock("mogh_auth_client", async () => ({
   LOGIN_TOKENS: (await import("@/test/login-tokens")).fakeLoginTokens(),
 }));
@@ -72,6 +70,48 @@ describe("SigningKeyTable", () => {
       page: 0,
       terms: [],
     });
+  });
+
+  it("renames a key", async () => {
+    serve();
+    renderApp(<SigningKeyTable />);
+    fireEvent.click(await screen.findByRole("button", { name: "terraform" }));
+    const input = await screen.findByRole("textbox", { name: "Name" });
+    // The create form's rule: a blank name is refused before sending.
+    fireEvent.change(input, { target: { value: "  " } });
+    expect(await screen.findByText("Name cannot be empty")).toBeInTheDocument();
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(mocks.write).not.toHaveBeenCalled();
+
+    fireEvent.change(input, { target: { value: "ci deploys" } });
+    fireEvent.click(screen.getByTitle("Save name"));
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith("UpdateSigningKey", {
+        id: KEY.id,
+        name: "ci deploys",
+      }),
+    );
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("textbox", { name: "Name" }),
+      ).not.toBeInTheDocument(),
+    );
+  });
+
+  it("keeps the rename open when it fails", async () => {
+    serve();
+    mocks.write.mockRejectedValue({
+      status: 409,
+      result: { error: "A signing key with this name already exists" },
+    });
+    renderApp(<SigningKeyTable />);
+    fireEvent.click(await screen.findByRole("button", { name: "terraform" }));
+    const input = await screen.findByRole("textbox", { name: "Name" });
+    fireEvent.change(input, { target: { value: "taken" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(mocks.write).toHaveBeenCalled());
+    await waitFor(() => expect(input).toBeEnabled());
+    expect(screen.getByRole("textbox", { name: "Name" })).toHaveValue("taken");
   });
 
   it("disables a key", async () => {

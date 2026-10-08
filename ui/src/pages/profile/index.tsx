@@ -25,6 +25,7 @@ import {
   useManageAuth,
 } from "mogh_ui";
 import ApiKeyTable from "@/pages/profile/api-keys";
+import ApiTokenTable from "@/pages/profile/api-tokens";
 import SigningKeyTable from "@/pages/profile/signing-keys";
 
 export default function ProfilePage() {
@@ -178,6 +179,16 @@ function ProfileInner({ user }: { user: Types.UserEntity }) {
         withBorder
       >
         <ApiKeyTable noBorder />
+      </Section>
+
+      <Section
+        title="API Tokens"
+        titleFz="h3"
+        icon={<ICONS.Key size="1.2rem" />}
+        description="Short lived tokens minted from your api keys (CreateApiToken), which work like the key until they expire. Revoking one stops it authenticating immediately."
+        withBorder
+      >
+        <ApiTokenTable noBorder />
       </Section>
     </Page>
   );
