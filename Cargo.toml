@@ -14,8 +14,7 @@ repository = "https://github.com/moghtech/cicada"
 homepage = "https://mogh.tech/cicada"
 
 [workspace.dependencies]
-# Members pick the clients they use (`async`, `sync`).
-cicada_client = { version = "0.22.0", default-features = false }
+cicada_client = { version = "0.23.0", default-features = false }
 
 # MOGH
 mogh_config = { version = "3.0.3", features = ["cicada"] }
@@ -82,7 +81,7 @@ uuid = { version = "1.27.0", features = ["v7", "serde"] }
 typeshare = "1.0.5"
 colored = "3.1.1"
 dashmap = "6.2.1"
-gix = { version = "0.88.0", features = [
+gix = { version = "0.89.0", features = [
   "blocking-network-client",
   "blocking-http-transport-reqwest-rust-tls",
 ] }

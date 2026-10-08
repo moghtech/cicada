@@ -262,23 +262,33 @@ impl Git {
 /// location. The whole cause chain is kept, down to OS errors.
 ///
 /// gix walks native sources including I/O payloads, so an
-/// `io::Error` carrying a custom error shows up twice in a row: once
-/// as the `io::Error` (whose Display is its payload's) and again as
-/// the payload itself. Other wrappers repeat their source the same
-/// way, so a segment whose text equals the one before it is dropped.
+/// `io::Error` carrying a custom error shows up twice: once as the
+/// `io::Error` (whose Display is its payload's) and again as the
+/// payload itself. When the payload is itself a gix error (as the
+/// http transport's are), its alternate Display already holds its
+/// whole cause chain, which gix then walks again. A segment whose
+/// text the segments after it already spell out is dropped.
 fn gix_error(
   error: impl Into<gix::Error>,
 ) -> mogh_error::anyhow::Error {
   let error: gix::Error = error.into();
-  let mut segments = error
+  let segments = error
     .iter_errors_with_locations()
     .map(|source| format!("{source:#}"))
     .collect::<Vec<_>>();
-  segments.dedup();
+  let segments = segments
+    .iter()
+    .enumerate()
+    .filter(|(i, segment)| {
+      let rest = segments[i + 1..].join(": ");
+      rest != **segment && !rest.starts_with(&format!("{segment}: "))
+    })
+    .map(|(_, segment)| segment.as_str())
+    .collect::<Vec<_>>();
   mogh_error::anyhow::Error::msg(segments.join(": "))
 }
 
-/// `.context(..)` for gix results: gix 0.88 errors (`gix::Exn`) are
+/// `.context(..)` for gix results: gix errors (`gix::Exn`) are
 /// not `std::error::Error`, and `gix::Error`'s Display carries
 /// call-site locations, so both go through [gix_error] first.
 trait GixContext<T> {
@@ -345,7 +355,7 @@ fn credentials(
   token: Option<SecretString>,
 ) -> impl FnMut(
   gix::credentials::helper::Action,
-) -> gix::credentials::protocol::Result {
+) -> gix::Result<Option<gix::credentials::protocol::Outcome>> {
   let endpoint = origin(endpoint.into());
   move |action| match action {
     gix::credentials::helper::Action::Get(context) => {
@@ -1217,12 +1227,15 @@ mod tests {
         && refused.contains("Connection refused"),
       "{refused}"
     );
-    let segments = refused.split(": ").collect::<Vec<_>>();
-    for (i, segment) in segments.iter().enumerate() {
-      assert!(
-        !segments[i + 1..].contains(segment),
-        "segment {segment:?} repeats in {refused}"
-      );
+    // Nor a nested gix error's chain and the chain walked after it.
+    for text in [&connect, &refused] {
+      let segments = text.split(": ").collect::<Vec<_>>();
+      for (i, segment) in segments.iter().enumerate() {
+        assert!(
+          !segments[i + 1..].contains(segment),
+          "segment {segment:?} repeats in {text}"
+        );
+      }
     }
     for text in [&bad_id, &connect, &refused] {
       assert!(!text.contains(", at "), "{text}");
