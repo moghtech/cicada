@@ -12,9 +12,9 @@ Through `mogh_config` (feature `cicada`), `cicada://` paths do the
 same with no code: `cicada://my-app/config.yaml?env=app/prod` loads a
 file, `cicada://.env?env=app/prod` the environments as an env file.
 Environments are addressed by id or path (`app/prod`): they form a
-tree and a child inherits its parents, so one path replaces the old
-`base+prod` stack. `+` still layers several (`env=app/prod+app2/prod`),
-later wins on collisions.
+tree and a child inherits its parents, so `app/prod` alone covers
+`app`. `+` layers several (`env=app/prod+app2/prod`), later wins on
+collisions, and a child always wins over its ancestors.
 
 ## Example
 
@@ -105,17 +105,21 @@ for the process lifetime.
 # alias; when both are set, `CICADA_CORE_ADDRESS` wins (with a warning).
 # Requests are signed for its host, so it has to be an address Core
 # is configured with: its `host`, or one of its `extra_hosts`.
-CICADA_ADDRESS=https://cicada.example.com
+CICADA_CORE_ADDRESS=https://cicada.example.com
 # The device key (Ed25519), generated when the file is missing.
 # Mount /config/keys to the app container for auth persistence.
 # Only a `file:` key can rotate. An existing key file is never
 # replaced: one holding no Ed25519 key is an error.
-# Default: file:/config/keys/cperiphery.key
-CICADA_PRIVATE_KEY=file:/config/keys/cperiphery.key
-# The same as CICADA_PRIVATE_KEY=file:<path>.
-CICADA_PRIVATE_KEY_FILE=/config/keys/cperiphery.key
+# Default: file:/config/keys/cicada.key (not Periphery's
+# cperiphery.key: an app sharing a keys volume with a Periphery is a
+# device of its own).
+CICADA_PRIVATE_KEY=file:/config/keys/cicada.key
+# The same as CICADA_PRIVATE_KEY=file:<path>, and wins over
+# CICADA_PRIVATE_KEY when both are set, as every `_FILE` variable
+# wins over its plain one.
+CICADA_PRIVATE_KEY_FILE=/config/keys/cicada.key
 # Only required on first auth onboard (and persisted keys).
-# Either the key itself, or a file holding it (the key wins when
+# Either the key itself, or a file holding it (the file wins when
 # both are set).
 CICADA_ONBOARDING_KEY=O_..._O
 CICADA_ONBOARDING_KEY_FILE=/run/secrets/onboarding_key
@@ -126,14 +130,14 @@ CICADA_DEVICE_CIDR_WHITELIST=
 # Secret environments to use when `load` / `load_env*` are given none,
 # each by id or path, in order (later wins on collisions), `,` or `+`
 # separated. A child inherits its parents, so `app/prod` alone
-# replaces the old `base,prod` stack. Default: none.
+# covers `app`. Default: none.
 # The device must be granted these environments by policy.
 # (Periphery reads the same variable name as env file *mount* specs.)
 CICADA_ENVIRONMENTS=app/prod
 # A single-use recovery key from the device page, for when Core
 # refuses the device key (expired, or replaced). Used on the first
 # load; remove it once used. Either the key, or a file holding it
-# (the key wins when both are set).
+# (the file wins when both are set).
 CICADA_RECOVERY_KEY=R_..._R
 CICADA_RECOVERY_KEY_FILE=/run/secrets/recovery_key
 # Rotate the device key once it is this old (30d, 12h; at least 60s).
@@ -163,7 +167,8 @@ CICADA_SYNC_DEBOUNCE_MS=500
 # Re-fetch every loaded entry on this interval (5m, 1h) as a backstop
 # against a missed notification. Each pass re-reads every file (an
 # audited content read each); environment stacks are only re-read when
-# their fingerprint moved. Default: empty (off)
+# their fingerprint moved. At least 1s: a shorter one (0) is raised to
+# it, so leave it empty to turn it off. Default: empty (off)
 CICADA_SYNC_INTERVAL=
 # Websocket liveness and reconnection, in seconds. Defaults: 50, 300
 CICADA_WS_SILENCE_TIMEOUT_SECS=50
@@ -175,6 +180,21 @@ CICADA_CORE_TLS_INSECURE_SKIP_VERIFY=false
 CICADA_CORE_CONNECT_TIMEOUT_SECS=5
 CICADA_CORE_REQUEST_TIMEOUT_SECS=10
 ```
+
+## The client
+
+The loader runs on `cicada_client`'s device runtime (feature
+`device`), which signs with the blocking client,
+`cicada_client::sync::CicadaClient` (feature `sync`), and nothing
+else: the async `cicada_client::CicadaClient` is not compiled for
+the loader. The client's features are additive, so an application
+loading its configuration through the loader (or `mogh_config`'s
+`cicada` feature) which also calls Cicada with the async client
+keeps it async, `.await`ed as usual.
+
+`cicada_loader::cicada()` hands out the loader's own client, the
+blocking one: under an async runtime, use it inside
+`tokio::task::spawn_blocking`.
 
 ## Paths
 

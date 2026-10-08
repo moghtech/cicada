@@ -34,8 +34,9 @@ impl std::fmt::Debug for EnvVar {
 /// Loads the given environments merged in order (later ones win on
 /// secret name collisions, entries resolved through secret mappings
 /// included) in `.env` syntax, as Core renders it: `NAME=value`
-/// lines, descriptions as `#` comments above them, values double
-/// quoted with escapes where needed. The same as
+/// lines, descriptions as `#` comments above them, values containing
+/// `$` single quoted (literal) when they hold no `'` or line break,
+/// other values double quoted with escapes where needed. The same as
 /// [crate::load] of the reserved path `.env`. An empty list means
 /// the environments in `CICADA_ENVIRONMENTS`.
 ///

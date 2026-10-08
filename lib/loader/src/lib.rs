@@ -21,8 +21,8 @@
 //! // interpolated with the given secret environments, each by id
 //! // or path (an empty list means those in `CICADA_ENVIRONMENTS`).
 //! // Environments form a tree and a child inherits its parents, so
-//! // one path like `app/prod` replaces the old `base` + `prod`
-//! // stack; several paths still layer in order, later wins.
+//! // one path like `app/prod` covers `app` too; several paths layer
+//! // in order, later wins (a child always over its ancestors).
 //! let contents = cicada_loader::load(
 //!   std::path::Path::new("my-app/config.yaml"),
 //!   vec!["app/prod".into()],
@@ -94,8 +94,8 @@ use std::{
 
 use anyhow::Context as _;
 use cicada_client::{
-  CicadaClient,
   device::{Device, DeviceConfig, MaxAge},
+  sync::CicadaClient,
 };
 
 mod background;
@@ -183,7 +183,8 @@ static STARTED: Mutex<Option<(DeviceConfig, Arc<Device>)>> =
 /// Core refuses on a refresh (its grant revoked, the file or
 /// environment gone) leaves the cache, so loading it again returns
 /// that refusal. Past 256 loaded entries with more filesystems and
-/// environments than Core can be told about, every load fetches.
+/// environments than Core can be told about, or with an environment
+/// stack of more than 64 environments, every load fetches.
 pub fn load(
   path: &Path,
   environments: Vec<String>,
@@ -211,7 +212,9 @@ pub fn load_from_env(path: &Path) -> anyhow::Result<String> {
 /// from the environment ([config::Env]). This includes the key
 /// generation, the authentication check and the device onboarding
 /// when necessary. Take it per request: a key rotation replaces it
-/// with one signing with the new key.
+/// with one signing with the new key. It is the blocking client:
+/// under an async runtime, use it inside
+/// `tokio::task::spawn_blocking`.
 pub fn cicada() -> anyhow::Result<Arc<CicadaClient>> {
   loader()?.device.client()
 }

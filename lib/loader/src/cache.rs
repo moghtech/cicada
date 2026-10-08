@@ -30,7 +30,6 @@ use std::{
 
 use anyhow::Context as _;
 use cicada_client::{
-  CicadaClient,
   api::{
     read::{
       FindNodeWithPath, GetEnvironmentEnvFile, GetEnvironmentSecrets,
@@ -41,6 +40,7 @@ use cicada_client::{
   device::Device,
   entities::{device::DEVICE_KEY_EXPIRED, filesystem::FilesystemId},
   reqwest::StatusCode,
+  sync::CicadaClient,
 };
 use tracing::{debug, error, info, warn};
 use zeroize::Zeroizing;

@@ -64,20 +64,24 @@ pub struct Env {
   /// existing key file is never replaced: one which holds no
   /// Ed25519 key is an error.
   ///
-  /// Default: file:/config/keys/cperiphery.key
+  /// Default: file:/config/keys/cicada.key (not Periphery's
+  /// `cperiphery.key`: an application sharing a keys volume with a
+  /// Periphery is a device of its own).
   #[serde(default = "default_private_key")]
   pub cicada_private_key: String,
   /// The path of the private key file, the same as
   /// `CICADA_PRIVATE_KEY=file:<path>` (generated when missing,
-  /// rotatable). Takes precedence over `CICADA_PRIVATE_KEY`.
+  /// rewritten by key rotation). Takes precedence over
+  /// `CICADA_PRIVATE_KEY`, as every `_FILE` variable does over its
+  /// plain one.
   #[serde(default, deserialize_with = "empty_is_none")]
   pub cicada_private_key_file: Option<PathBuf>,
   /// Provide an onboarding key to use with the new Device
   /// creation flow.
   #[serde(default, deserialize_with = "empty_is_none")]
   pub cicada_onboarding_key: Option<String>,
-  /// A file holding `CICADA_ONBOARDING_KEY` (trimmed), read when
-  /// that variable is unset: when both are set, the variable wins.
+  /// A file holding `CICADA_ONBOARDING_KEY` (trimmed). When both
+  /// are set, the file wins.
   #[serde(default, deserialize_with = "empty_is_none")]
   pub cicada_onboarding_key_file: Option<PathBuf>,
   /// A single-use recovery key an admin created on the device page,
@@ -87,8 +91,8 @@ pub struct Env {
   /// private key.
   #[serde(default, deserialize_with = "empty_is_none")]
   pub cicada_recovery_key: Option<String>,
-  /// A file holding `CICADA_RECOVERY_KEY` (trimmed), read when that
-  /// variable is unset: when both are set, the variable wins.
+  /// A file holding `CICADA_RECOVERY_KEY` (trimmed). When both are
+  /// set, the file wins.
   #[serde(default, deserialize_with = "empty_is_none")]
   pub cicada_recovery_key_file: Option<PathBuf>,
   /// The device name to onboard as.
@@ -158,7 +162,8 @@ pub struct Env {
   /// Re-fetch every loaded entry on this interval (`5m`, `1h`) as a
   /// backstop against a missed notification. Each pass is an
   /// audited content read per entry, so it is off by default
-  /// (empty).
+  /// (empty). At least `1s`: a shorter one (`0`) is raised to it,
+  /// as Periphery does, so it never re-fetches in a loop.
   #[serde(default)]
   pub cicada_sync_interval: String,
 }
@@ -246,16 +251,14 @@ impl Env {
       .context("Failed to parse the CICADA_... environment")
   }
 
+  /// Applies the `_FILE` variables, each winning over its plain
+  /// variable.
   fn resolve_files(&mut self) -> anyhow::Result<()> {
-    if self.cicada_onboarding_key.is_none()
-      && let Some(path) = &self.cicada_onboarding_key_file
-    {
+    if let Some(path) = &self.cicada_onboarding_key_file {
       self.cicada_onboarding_key =
         Some(read_file_var("CICADA_ONBOARDING_KEY_FILE", path)?);
     }
-    if self.cicada_recovery_key.is_none()
-      && let Some(path) = &self.cicada_recovery_key_file
-    {
+    if let Some(path) = &self.cicada_recovery_key_file {
       self.cicada_recovery_key =
         Some(read_file_var("CICADA_RECOVERY_KEY_FILE", path)?);
     }
@@ -321,7 +324,8 @@ impl Env {
     }
   }
 
-  /// The parsed `CICADA_SYNC_INTERVAL`, `None` when empty.
+  /// The parsed `CICADA_SYNC_INTERVAL`, `None` when empty, at least
+  /// [MIN_SYNC_INTERVAL].
   pub(crate) fn sync_interval(
     &self,
   ) -> anyhow::Result<Option<Duration>> {
@@ -329,11 +333,19 @@ impl Env {
     if raw.is_empty() {
       return Ok(None);
     }
-    cicada_client::entities::config::parse_duration(raw)
-      .map(Some)
-      .with_context(|| {
-        format!("Invalid CICADA_SYNC_INTERVAL: '{raw}'")
-      })
+    let interval =
+      cicada_client::entities::config::parse_duration(raw)
+        .with_context(|| {
+          format!("Invalid CICADA_SYNC_INTERVAL: '{raw}'")
+        })?;
+    if interval < MIN_SYNC_INTERVAL {
+      warn!(
+        "CICADA_SYNC_INTERVAL = '{raw}' is below the {}s minimum, using the minimum",
+        MIN_SYNC_INTERVAL.as_secs()
+      );
+      return Ok(Some(MIN_SYNC_INTERVAL));
+    }
+    Ok(Some(interval))
   }
 
   pub(crate) fn device_config(&self) -> anyhow::Result<DeviceConfig> {
@@ -459,6 +471,11 @@ fn read_file_var(
 /// The prefix of the variables [Env] reads.
 const PREFIX: &str = "CICADA_";
 
+/// The shortest `CICADA_SYNC_INTERVAL`: a zero one would re-fetch
+/// every loaded entry in a loop (Periphery floors its `sync=` the
+/// same way).
+const MIN_SYNC_INTERVAL: Duration = Duration::from_secs(1);
+
 /// A switch: `true` / `false`, and the usual spellings of each
 /// (`1` / `0`, `yes` / `no`, `on` / `off`), in any case.
 fn parse_flag(raw: &str) -> Result<bool, String> {
@@ -494,7 +511,7 @@ where
 }
 
 fn default_private_key() -> String {
-  String::from("file:/config/keys/cperiphery.key")
+  String::from("file:/config/keys/cicada.key")
 }
 
 fn default_connect_timeout_secs() -> u64 {
@@ -667,7 +684,12 @@ mod tests {
     assert!(env.cicada_environments.is_empty());
     assert_eq!(env.cicada_core_connect_timeout_secs, 5);
     assert_eq!(env.cicada_core_request_timeout_secs, 10);
-    assert_eq!(env.cicada_private_key, default_private_key());
+    // Its own file, not Periphery's `cperiphery.key`: an app and a
+    // Periphery sharing a keys volume are two devices.
+    assert_eq!(
+      env.cicada_private_key,
+      "file:/config/keys/cicada.key"
+    );
     assert_eq!(env.cicada_ws_silence_timeout_secs, 50);
     assert_eq!(env.cicada_ws_reconnect_max_backoff_secs, 300);
     assert_eq!(env.cicada_sync_debounce_ms, 500);
@@ -860,34 +882,97 @@ mod tests {
     );
   }
 
-  /// A `_FILE` variable is read only when the plain one is unset.
+  /// A zero interval would re-fetch every entry in a loop: it is
+  /// raised to the floor, as Periphery does.
   #[test]
-  fn the_plain_variable_wins_over_its_file() {
-    let file = std::env::temp_dir().join(format!(
-      "cicada-loader-onboarding-{}",
+  fn sync_interval_is_floored() {
+    let core = ("CICADA_CORE_ADDRESS", "https://cicada.example.com");
+    for raw in ["0", "0s", "0m"] {
+      assert_eq!(
+        env(&[core, ("CICADA_SYNC_INTERVAL", raw)])
+          .sync_interval()
+          .unwrap(),
+        Some(Duration::from_secs(1)),
+        "{raw}"
+      );
+    }
+    assert_eq!(
+      env(&[core, ("CICADA_SYNC_INTERVAL", "1s")])
+        .sync_interval()
+        .unwrap(),
+      Some(Duration::from_secs(1))
+    );
+  }
+
+  /// Every `_FILE` variable wins over its plain variable, as on
+  /// Periphery. The private key file is the key's own path (a
+  /// `file:` key, which rotation rewrites), never read here.
+  #[test]
+  fn the_file_wins_over_its_plain_variable() {
+    let dir = std::env::temp_dir().join(format!(
+      "cicada-loader-file-vars-{}",
       std::process::id()
     ));
-    std::fs::write(&file, " O_from_file_O\n").unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    let onboarding = dir.join("onboarding");
+    std::fs::write(&onboarding, " O_from_file_O\n").unwrap();
+    let recovery = dir.join("recovery");
+    std::fs::write(&recovery, "R_from_file_R\n").unwrap();
+    // Need not exist: generated on the first load.
+    let key = dir.join("device.key");
     let core = ("CICADA_CORE_ADDRESS", "https://cicada.example.com");
-    let path = file.display().to_string();
+    let (onboarding, recovery, key) = (
+      onboarding.display().to_string(),
+      recovery.display().to_string(),
+      key.display().to_string(),
+    );
+
+    // Alone, a file is read.
     let mut parsed =
-      env(&[core, ("CICADA_ONBOARDING_KEY_FILE", &path)]);
+      env(&[core, ("CICADA_ONBOARDING_KEY_FILE", &onboarding)]);
     parsed.resolve_files().unwrap();
     assert_eq!(
       parsed.cicada_onboarding_key.as_deref(),
       Some("O_from_file_O")
     );
+
+    // With both set, the files win.
     let mut parsed = env(&[
       core,
       ("CICADA_ONBOARDING_KEY", "O_plain_O"),
-      ("CICADA_ONBOARDING_KEY_FILE", &path),
+      ("CICADA_ONBOARDING_KEY_FILE", &onboarding),
+      ("CICADA_RECOVERY_KEY", "R_plain_R"),
+      ("CICADA_RECOVERY_KEY_FILE", &recovery),
+      ("CICADA_PRIVATE_KEY", "inline-private-key"),
+      ("CICADA_PRIVATE_KEY_FILE", &key),
+    ]);
+    parsed.resolve_files().unwrap();
+    assert_eq!(
+      parsed.cicada_onboarding_key.as_deref(),
+      Some("O_from_file_O")
+    );
+    assert_eq!(
+      parsed.cicada_recovery_key.as_deref(),
+      Some("R_from_file_R")
+    );
+    assert_eq!(parsed.cicada_private_key, format!("file:{key}"));
+
+    // Without the files, the plain variables apply.
+    let mut parsed = env(&[
+      core,
+      ("CICADA_ONBOARDING_KEY", "O_plain_O"),
+      ("CICADA_RECOVERY_KEY", "R_plain_R"),
     ]);
     parsed.resolve_files().unwrap();
     assert_eq!(
       parsed.cicada_onboarding_key.as_deref(),
       Some("O_plain_O")
     );
-    let _ = std::fs::remove_file(file);
+    assert_eq!(
+      parsed.cicada_recovery_key.as_deref(),
+      Some("R_plain_R")
+    );
+    let _ = std::fs::remove_dir_all(dir);
   }
 
   #[test]
