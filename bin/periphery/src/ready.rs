@@ -97,14 +97,27 @@ static READY: AtomicBool = AtomicBool::new(false);
 static READY_NOTIFY: LazyLock<Notify> = LazyLock::new(Notify::new);
 
 fn write_marker() {
-  let path = marker_path();
-  if let Err(e) = write_marker_at(&path) {
+  if !write_marker_unless(&marker_path(), crate::should_shutdown()) {
+    return;
+  }
+  READY.store(true, Ordering::SeqCst);
+  READY_NOTIFY.notify_waiters();
+}
+
+/// Writes the marker at `path`, unless `shutting_down`: shutdown
+/// cleared it for good, the mounts are being cleared, so a first
+/// sync finishing after that never reports them ready. Whether it
+/// got past that (the write itself may still fail, warned about).
+fn write_marker_unless(path: &Path, shutting_down: bool) -> bool {
+  if shutting_down {
+    return false;
+  }
+  if let Err(e) = write_marker_at(path) {
     warn!("Failed to write ready marker {path:?} | {e}");
   } else {
     info!("All mounts are ready | wrote ready marker {path:?}");
   }
-  READY.store(true, Ordering::SeqCst);
-  READY_NOTIFY.notify_waiters();
+  true
 }
 
 /// Resolves once every configured mount has reported ready for the
@@ -186,11 +199,23 @@ mod tests {
     );
   }
 
+  /// Shutdown clears the marker for good: a first sync finishing
+  /// after it (the mounts are being cleared by then) used to write
+  /// it again, and nothing removed it before the process exited.
+  #[test]
+  fn never_writes_once_shutdown_began() {
+    let dir = crate::test_util::temp_root("ready-shutdown");
+    let path = dir.join("ready");
+    assert!(!write_marker_unless(&path, true));
+    assert!(!path.exists());
+    assert!(write_marker_unless(&path, false));
+    assert!(path.is_file());
+    std::fs::remove_dir_all(&dir).unwrap();
+  }
+
   #[test]
   fn writes_creating_parents_and_clears() {
-    let dir = std::env::temp_dir()
-      .join(format!("cicada-ready-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = crate::test_util::temp_root("ready");
     let path = dir.join("state/deep/ready");
 
     write_marker_at(&path).unwrap();

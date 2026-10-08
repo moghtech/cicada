@@ -1,4 +1,6 @@
-//! Symlink-safe filesystem primitives for the tmpfs targets.
+//! Symlink-safe filesystem primitives for everything periphery
+//! writes into a mount: tmpfs filesystem mounts (their sync, and
+//! the shutdown clear) and environment mounts.
 //!
 //! Periphery usually runs as root while the mount tree is owned by
 //! the mount uid, so anything it does *by path* is a race a mount
@@ -32,9 +34,29 @@ use anyhow::Context as _;
 
 use crate::filesystem::NAME_MAX;
 
+/// Prefix of the temporary names used while moving entries: a
+/// tmpfs sync's moves, and the directories [Dir::remove_all] moves
+/// up. Never pushed, see `tmpfs::sync::is_move_tmp`.
+pub(crate) const MOVE_TMP_PREFIX: &str = ".cicada-move-";
+
 /// Flags every open here carries: never follow a symlink at the
-/// final component, never leak the fd into a child.
-const BASE_FLAGS: i32 = libc::O_NOFOLLOW | libc::O_CLOEXEC;
+/// final component, never leak the fd into a child, and never wait:
+/// a FIFO the mount user swaps in for a file (between a walk's kind
+/// check and its open) would block the open until its other end
+/// opens, hanging the sync or the shutdown clear. Regular files
+/// and directories ignore the flag.
+const BASE_FLAGS: i32 =
+  libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
+
+/// How many directory levels below a mount periphery walks, syncs
+/// and writes. Configuration is never nested this deep (paths that
+/// deep are near PATH_MAX already, and Core's own walk of a remote
+/// Cicada tree stops at the same depth), but a mount user makes a
+/// chain of any depth in seconds (`mkdir d && cd d` in a loop).
+/// Every walk of the local tree is bounded by it, in stack and in
+/// descriptors held (one per level): one recursing all the way
+/// down overflows a mount thread's stack, aborting the agent.
+pub(crate) const MAX_DEPTH: usize = 256;
 
 /// An open directory: the anchor every relative operation resolves
 /// against.
@@ -269,22 +291,42 @@ impl Dir {
   /// `rel` is the path of the entry `name` as `skip` knows it, and
   /// each file below is passed as `rel` joined with its path from
   /// there. Periphery's own earlier writes are left out this way.
+  /// A tree nested deeper than [MAX_DEPTH] is not walked to the
+  /// bottom: an error.
   pub(crate) fn holds_contents_except(
     &self,
     name: &OsStr,
     rel: &Path,
     skip: &dyn Fn(&Path) -> bool,
   ) -> io::Result<bool> {
+    self.holds_contents_below(name, rel, skip, 1)
+  }
+
+  /// [Dir::holds_contents_except] of an entry `depth` levels below
+  /// where the walk started.
+  fn holds_contents_below(
+    &self,
+    name: &OsStr,
+    rel: &Path,
+    skip: &dyn Fn(&Path) -> bool,
+    depth: usize,
+  ) -> io::Result<bool> {
     let stat = self.stat(name)?;
     match stat.kind {
       Kind::File => Ok(stat.size > 0 && !skip(rel)),
+      Kind::Dir if depth >= MAX_DEPTH => {
+        Err(io::Error::other(format!(
+          "{rel:?} is nested deeper than {MAX_DEPTH} directories"
+        )))
+      }
       Kind::Dir => {
         let dir = self.open_dir(Path::new(name))?;
         for entry in dir.entries()? {
-          if dir.holds_contents_except(
+          if dir.holds_contents_below(
             &entry,
             &rel.join(&entry),
             skip,
+            depth + 1,
           )? {
             return Ok(true);
           }
@@ -369,21 +411,87 @@ impl Dir {
   /// Removes the entry `name` whatever it is, recursing into a
   /// directory through its descriptor (so a subdirectory swapped
   /// for a symlink mid-way is unlinked, not descended into).
+  ///
+  /// Never more than [MAX_DEPTH] levels down: a directory that deep
+  /// is moved up into the directory being removed (it is going
+  /// away all the same) and removed from there, so a chain of any
+  /// depth goes, that many levels at a time.
   pub(crate) fn remove_all(&self, name: &OsStr) -> io::Result<()> {
+    if self.kind(name)? != Kind::Dir {
+      return self.unlink(name);
+    }
+    let top = self.open_dir(Path::new(name))?;
+    // Emptying a read-only directory unprivileged needs its write
+    // bit; it is about to go, so nothing to put back.
+    let hold = top.hold_writable()?;
+    let mut pending = top.entries()?;
+    let mut moved = 0;
+    while let Some(entry) = pending.pop() {
+      top.remove_below(&entry, &top, 2, &mut pending, &mut moved)?;
+    }
+    self.rmdir(name)?;
+    hold.discard();
+    Ok(())
+  }
+
+  /// [Dir::remove_all] of this directory's entry `name`, `depth`
+  /// levels below the parent of `top`, the directory being removed,
+  /// whose entries left to remove are `pending`. A directory at
+  /// [MAX_DEPTH] is not entered but moved up into `top`, under a
+  /// free name (counting from `moved`) added to `pending`.
+  fn remove_below(
+    &self,
+    name: &OsStr,
+    top: &Dir,
+    depth: usize,
+    pending: &mut Vec<OsString>,
+    moved: &mut usize,
+  ) -> io::Result<()> {
     match self.kind(name)? {
+      Kind::Dir if depth >= MAX_DEPTH => {
+        // A move's temporary name: should the removal fail half
+        // way, a scan never pushes it.
+        let prefix = format!("{MOVE_TMP_PREFIX}remove-");
+        let to = top.free_name(&prefix, moved)?;
+        // Moving a directory to another parent rewrites its `..`:
+        // unprivileged, that needs its write bit too.
+        let _hold =
+          self.open_dir(Path::new(name))?.hold_writable()?;
+        self.rename(name, top, &to)?;
+        pending.push(to);
+        Ok(())
+      }
       Kind::Dir => {
         let dir = self.open_dir(Path::new(name))?;
-        // Emptying a read-only directory unprivileged needs its
-        // write bit; it is about to go, so nothing to put back.
         let hold = dir.hold_writable()?;
         for entry in dir.entries()? {
-          dir.remove_all(&entry)?;
+          dir.remove_below(&entry, top, depth + 1, pending, moved)?;
         }
         self.rmdir(name)?;
         hold.discard();
         Ok(())
       }
       Kind::File | Kind::Other => self.unlink(name),
+    }
+  }
+
+  /// A name free in this directory to move an entry to:
+  /// `<prefix><n>`, `n` counting up from `next`.
+  pub(crate) fn free_name(
+    &self,
+    prefix: &str,
+    next: &mut usize,
+  ) -> io::Result<OsString> {
+    loop {
+      let name = OsString::from(format!("{prefix}{next}"));
+      *next += 1;
+      match self.stat(&name) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+          return Ok(name);
+        }
+        Ok(_) => {}
+        Err(e) => return Err(e),
+      }
     }
   }
 
@@ -414,7 +522,7 @@ impl Dir {
 /// beyond efficiency: chown and chmod fire inotify IN_ATTRIB even
 /// when nothing changed, and apply asserts owner / perm on every
 /// node every sync — done unconditionally, every sync would wake
-/// the local change watcher ([super::super::watch]) and re-sync in
+/// the local change watcher ([crate::filesystem::tmpfs::watch]) and re-sync in
 /// a loop, forever.
 pub(crate) fn set_owner_perm(
   file: &File,
@@ -524,7 +632,7 @@ impl WriteHolds {
 }
 
 /// The temp name a file is staged under before the rename into
-/// place. Matches [super::is_scratch]: never pushed, and — for rw
+/// place. Matches [crate::filesystem::tmpfs::sync::is_scratch]: never pushed, and — for rw
 /// mounts — never pruned out from under a concurrent write.
 fn staging_name(name: &OsStr) -> OsString {
   hidden_name(name, ".cicada-sync", NAME_MAX)
@@ -537,8 +645,10 @@ fn staging_name(name: &OsStr) -> OsString {
 /// written. Too long for it, the name keeps a prefix of itself,
 /// then `~` and a hash of the whole name, so it stays distinct per
 /// name and still starts with `.` and ends with `suffix`, which is
-/// all the scratch / base file matchers ([super::is_scratch],
-/// [super::is_base_file]) and the reserved secret file names go by.
+/// all the scratch / base file matchers
+/// ([crate::filesystem::tmpfs::sync::is_scratch],
+/// `tmpfs::sync::is_base_file`) and the reserved
+/// secret file names go by.
 pub(super) fn hidden_name(
   name: &OsStr,
   suffix: &str,
@@ -552,7 +662,8 @@ pub(super) fn hidden_name(
     return hidden;
   }
   // 64 bits of the name's SHA-256, as 16 hex digits.
-  let hash = super::digest(bytes)[..8]
+  use sha2::Digest as _;
+  let hash = sha2::Sha256::digest(bytes)[..8]
     .iter()
     .map(|byte| format!("{byte:02x}"))
     .collect::<String>();
@@ -813,7 +924,8 @@ fn replace(
 
 /// Reads the regular file `name` in `dir` without following a
 /// symlink at any component. `Ok(None)` when there is no regular
-/// file there.
+/// file there. The mode comes with every permission bit (setuid,
+/// setgid and sticky included), as [set_owner_perm] applies them.
 pub(crate) fn read_file(
   dir: &Dir,
   name: &Path,
@@ -836,11 +948,12 @@ pub(crate) fn read_file(
   file
     .read_to_end(&mut data)
     .with_context(|| format!("Failed to read {name:?}"))?;
-  Ok(Some((metadata.mode() & 0o777, data)))
+  Ok(Some((metadata.mode() & 0o7777, data)))
 }
 
 /// Truncates the regular file `name` in `dir` to zero length,
-/// keeping its inode. A symlink is left alone (and reported).
+/// keeping its inode. A symlink, or anything else that is not a
+/// regular file, is left alone (and reported).
 pub(crate) fn truncate_file(
   dir: &Dir,
   name: &OsStr,
@@ -848,7 +961,12 @@ pub(crate) fn truncate_file(
   let rel = Path::new(name);
   let flags = libc::O_WRONLY | libc::O_TRUNC;
   match dir.open_file(rel, flags, 0) {
-    Ok(_) => Ok(()),
+    Ok(file) => match file.metadata() {
+      Ok(metadata) if !metadata.is_file() => Err(io::Error::other(
+        "not a regular file, refusing to truncate it",
+      )),
+      result => result.map(drop),
+    },
     // Unprivileged, a read-only file (an ro mount) is truncated
     // with its owner write bit lifted, and put back after.
     Err(e)
@@ -875,11 +993,7 @@ mod tests {
   use super::*;
 
   fn temp_root(name: &str) -> PathBuf {
-    let root = std::env::temp_dir()
-      .join(format!("cicada-fs-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).unwrap();
-    root
+    crate::test_util::temp_root(&format!("fs-{name}"))
   }
 
   #[test]
@@ -1070,6 +1184,60 @@ mod tests {
     std::fs::remove_dir_all(&root).unwrap();
   }
 
+  /// The mount user can swap a FIFO in for a file between a walk's
+  /// kind check and its open: an open waiting for the other end
+  /// hung the sync thread (or the shutdown clear) for good. Opens
+  /// never wait, and a FIFO is no regular file to read, truncate or
+  /// rewrite.
+  #[test]
+  fn fifos_never_block_an_open() {
+    let root = temp_root("fifo");
+    let fifo =
+      CString::new(root.join("fifo").as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o644) }, 0);
+    let dir = Dir::open(&root).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+      let name = OsStr::new("fifo");
+      let uid = unsafe { libc::getuid() };
+      let gid = unsafe { libc::getgid() };
+      tx.send((
+        read_file(&dir, Path::new(name)).map_err(|e| e.to_string()),
+        truncate_file(&dir, name).map_err(|e| e.to_string()),
+        write_preserving_inode(&dir, name, b"x", uid, gid, 0o644)
+          .map_err(|e| e.to_string()),
+      ))
+      .unwrap();
+    });
+    let (read, truncated, written) = rx
+      .recv_timeout(std::time::Duration::from_secs(10))
+      .expect("an open waited on the FIFO");
+    assert_eq!(read, Ok(None));
+    assert!(truncated.is_err());
+    assert!(written.is_err());
+    std::fs::remove_dir_all(&root).unwrap();
+  }
+
+  /// A chain of directories far deeper than any configuration
+  /// used to overflow a mount thread's stack in these recursive
+  /// walks, aborting the whole agent — again on every restart, as
+  /// the chain stays. However deep, it is now removed, and the walk
+  /// that only looks gives up with an error.
+  #[test]
+  fn deep_chains_are_removed_without_overflowing_the_stack() {
+    use crate::test_util::{deep_chain, on_mount_stack};
+    let root = temp_root("deep");
+    deep_chain(&root, 10_000, b"x");
+    let dir = Dir::open(&root).unwrap();
+    on_mount_stack(move || {
+      let e = dir.holds_contents(OsStr::new("d")).unwrap_err();
+      assert!(e.to_string().contains("deeper than"), "{e}");
+      dir.remove_all(OsStr::new("d")).unwrap();
+      assert!(dir.entries().unwrap().is_empty());
+    });
+    std::fs::remove_dir_all(&root).unwrap();
+  }
+
   #[test]
   fn hidden_names_always_fit() {
     let suffix = ".cicada-sync";
@@ -1090,7 +1258,9 @@ mod tests {
       let name = name.to_str().unwrap();
       assert!(name.starts_with(".aaaa") && name.ends_with(suffix));
       assert!(name.contains('~'));
-      assert!(super::super::is_scratch(OsStr::new(name)));
+      assert!(crate::filesystem::tmpfs::sync::is_scratch(
+        OsStr::new(name)
+      ));
       assert_eq!(hidden(&long), name, "deterministic");
     }
     let a = format!("{}a", "x".repeat(NAME_MAX - 1));

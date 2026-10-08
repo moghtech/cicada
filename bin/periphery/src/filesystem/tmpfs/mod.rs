@@ -27,12 +27,11 @@ pub fn mount(
   ready: &crate::ready::Token,
   pending: &mut crate::hooks::SyncChanges,
 ) -> anyhow::Result<()> {
-  let uid = options.uid.unwrap_or_else(|| unsafe { libc::getuid() });
-  let gid = options.gid.unwrap_or_else(|| unsafe { libc::getgid() });
+  let (uid, gid) = crate::options::owner(options.uid, options.gid);
 
   if !options.allow.is_empty() {
     warn!(
-      "[TMPFS] Filesystem {}: 'allow' uids cannot be enforced on tmpfs mounts and are ignored | use kind=fuse for per-uid access control",
+      "[TMPFS] Filesystem {}: 'allow' uids are ignored on tmpfs mounts, which only their owner reads | give the mount to the reading user with uid=, or use kind=fuse to let several uids in",
       options.name
     );
   }
@@ -302,12 +301,16 @@ fn remove_stale(path: &Path, root: &Path) -> anyhow::Result<()> {
   let metadata = path.symlink_metadata().with_context(|| {
     format!("Failed to read metadata of {path:?}")
   })?;
-  if metadata.is_dir() {
-    std::fs::remove_dir_all(path)
+  let removed = if metadata.is_dir() {
+    // Not std's remove_dir_all, which recurses once per level: the
+    // old mount's user may have left a chain deep enough to
+    // overflow the stack (see MAX_DEPTH).
+    let (dir, name) = crate::filesystem::safe::Dir::of_target(path)?;
+    dir.remove_all(name)
   } else {
     std::fs::remove_file(path)
-  }
-  .with_context(|| format!("Failed to remove {path:?}"))
+  };
+  removed.with_context(|| format!("Failed to remove {path:?}"))
 }
 
 /// Whether the path is RAM backed: its own tmpfs mount, or a
@@ -323,14 +326,29 @@ pub fn is_on_tmpfs(path: &Path) -> anyhow::Result<bool> {
   Ok(stat.f_type as i64 == TMPFS_MAGIC)
 }
 
+/// The mode of a file whose node has no `perm` in Cicada: its
+/// owner's alone (the mount's `uid=`, or the Periphery user), so
+/// other local users read nothing a mount delivers by default.
+pub(super) const DEFAULT_FILE_PERM: u32 = 0o600;
+
+/// The mode of a folder whose node has no `perm` in Cicada, and of
+/// the mount directory itself (which has no node), entered by its
+/// owner alone. Inside a directory mount, a `perm` set in Cicada
+/// still applies to its own file or folder, and reaches no other
+/// local user through this directory.
+pub(super) const DEFAULT_FOLDER_PERM: u32 = 0o700;
+
+/// The mode of the mount directory: [DEFAULT_FOLDER_PERM], write
+/// bits off for a read-only mount.
 fn root_mode(rw: bool) -> u32 {
-  mask_rw(0o755, rw)
+  mask_rw(DEFAULT_FOLDER_PERM, rw)
 }
 
 /// Without rw, strip all write bits so mount users cannot modify
 /// contents. Root ignores them when syncing; an unprivileged
 /// periphery lifts its owner write bit for the duration of each of
-/// its own writes and puts it back (see `WriteHold` in sync/fs.rs).
+/// its own writes and puts it back (see
+/// [crate::filesystem::safe::WriteHold]).
 fn mask_rw(perm: u32, rw: bool) -> u32 {
   if rw { perm } else { perm & !0o222 }
 }
@@ -341,10 +359,7 @@ mod tests {
 
   #[test]
   fn clear_conflicts_replaces_stale_entries_inside_root_only() {
-    let root = std::env::temp_dir()
-      .join(format!("cicada-tmpfs-conflicts-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).unwrap();
+    let root = crate::test_util::temp_root("tmpfs-conflicts");
 
     // A file target was at root/Testo, now a directory is needed
     // there as parent of root/Testo/config.yaml.
@@ -367,6 +382,29 @@ mod tests {
     std::fs::create_dir_all(root.join("Testo")).unwrap();
     clear_conflicts(&root.join("Testo"), true, &root).unwrap();
     assert!(root.join("Testo").is_dir());
+
+    // A stale directory holding a chain too deep for a recursive
+    // walk on a mount thread's stack still goes (std's
+    // remove_dir_all, release built, overflows it at 30k levels).
+    {
+      let mut level =
+        crate::filesystem::safe::Dir::open(&root.join("Testo"))
+          .unwrap();
+      for _ in 0..30_000 {
+        level.mkdir(std::ffi::OsStr::new("d"), 0o755).unwrap();
+        level = level.open_dir(Path::new("d")).unwrap();
+      }
+    }
+    let stale = root.clone();
+    std::thread::Builder::new()
+      .stack_size(2 << 20)
+      .spawn(move || {
+        clear_conflicts(&stale.join("Testo"), false, &stale).unwrap()
+      })
+      .unwrap()
+      .join()
+      .unwrap();
+    assert!(!root.join("Testo").exists());
 
     // Outside the root, conflicts are errors, not removals.
     let outside = root.join("outside");

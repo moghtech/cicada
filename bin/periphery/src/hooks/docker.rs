@@ -23,7 +23,7 @@ use serde::Deserialize;
 
 use super::{
   HookChange, ParseContext,
-  http::excerpt,
+  http::{body_start, excerpt},
   signal::{Signal, parse_signal},
   spec::HookParams,
 };
@@ -494,7 +494,7 @@ impl DockerAction {
 /// whatever came back.
 async fn error_message(response: Response) -> String {
   let status: StatusCode = response.status();
-  let body = response.text().await.unwrap_or_default();
+  let body = body_start(response).await;
   match serde_json::from_str::<DockerError>(&body) {
     Ok(error) => error.message,
     Err(_) if body.trim().is_empty() => status.to_string(),

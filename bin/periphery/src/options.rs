@@ -219,7 +219,11 @@ pub(crate) fn parse_bool_value(
 }
 
 /// The `mount=` (or `local=`) parameter. An absolute value is taken
-/// as is. A relative one resolves under the mount root (for
+/// as is, without `..`: every check on a mountpoint (never the
+/// mount root or one of its parents, never inside another mount, a
+/// secret directory's foreign entries) compares paths component by
+/// component, so `/run/cicada/..` would pass them all while meaning
+/// `/run`. A relative one resolves under the mount root (for
 /// filesystems, under the filesystem's own directory there), so it
 /// must stay inside: `..` would escape it, defeating the
 /// per-filesystem layout. Only plain name components are accepted
@@ -233,6 +237,11 @@ fn validate_relative_mount(mount: &str) -> anyhow::Result<&Path> {
   }
   let path = Path::new(mount);
   if path.is_absolute() {
+    if has_parent_dir(path) {
+      return Err(anyhow!(
+        "Invalid mount={mount} | an absolute mountpoint may not contain '..', which the checks on mountpoints cannot see through | give the path without it"
+      ));
+    }
     return Ok(path);
   }
   if path.components().any(|component| {
@@ -331,22 +340,45 @@ fn default_mountpoint(
   })
 }
 
+/// Whether the path has a `..` component.
+fn has_parent_dir(path: &Path) -> bool {
+  path
+    .components()
+    .any(|component| component == Component::ParentDir)
+}
+
 /// The resolved mountpoint may not be the mount root itself, nor
 /// one of its parents. A mount owns everything at its mountpoint:
 /// a tmpfs filesystem mount prunes what is not in its source, a
 /// secret directory holds exactly its secrets. So a mountpoint of
 /// `/run/cicada` (or `/run`, or `/`) would put every other mount's
 /// files, and whatever else lives there, under one mount's control.
+/// Compared component by component, so a mount root holding `..`
+/// is refused too (see [validate_relative_mount]).
 fn validate_mountpoint(
   mountpoint: &Path,
   root: &Path,
 ) -> anyhow::Result<()> {
+  if has_parent_dir(root) {
+    return Err(anyhow!(
+      "Invalid default_mount_root {root:?} | it may not contain '..', which the checks on mountpoints cannot see through | give the path without it"
+    ));
+  }
   if root.starts_with(mountpoint) {
     return Err(anyhow!(
       "Invalid mountpoint {mountpoint:?} | it is the mount root {root:?} itself, or one of its parents, which the mount would take ownership of | mount into a directory below the root instead"
     ));
   }
   Ok(())
+}
+
+/// The owner of a mount's files: its `uid=` / `gid=`, each
+/// defaulting to periphery's own.
+pub fn owner(uid: Option<u32>, gid: Option<u32>) -> (u32, u32) {
+  (
+    uid.unwrap_or_else(|| unsafe { libc::getuid() }),
+    gid.unwrap_or_else(|| unsafe { libc::getgid() }),
+  )
 }
 
 /// The `uid=` / `gid=` parameters. An omitted gid inherits the uid.
@@ -464,9 +496,15 @@ impl FilesystemMountOptions {
       .map(|(f, s)| (f.trim(), s.trim()))
       .unwrap_or((filesystem_spec, ""));
 
+    // An id wins over a name spelling it, as in Core: a name is any
+    // single component, an id's included, and one write grant is
+    // enough to rename a filesystem. Matched in one pass (in Core's
+    // list order, by name), a filesystem renamed to another's id
+    // would take over that one's mounts.
     let filesystem = filesystems
       .iter()
-      .find(|fs| fs.name == name_or_id || fs.id.0 == name_or_id)
+      .find(|fs| fs.id.0 == name_or_id)
+      .or_else(|| filesystems.iter().find(|fs| fs.name == name_or_id))
       .with_context(|| {
         format!("No filesystem found matching {name_or_id}")
       })?;
@@ -758,8 +796,9 @@ pub struct EnvironmentMountOptions {
   pub name: String,
   /// The environments merged into the mount, each by id or path
   /// (`app/prod`: a child inherits its ancestors, so one path
-  /// replaces the old `base,prod` stack), passed to Core in order:
-  /// later environments win on secret name collisions.
+  /// covers `app` too), passed to Core in order: later
+  /// environments win on secret name collisions, and a child over
+  /// its ancestors wherever they are listed.
   ///
   /// Without `mount=`, one environment is written under its path
   /// (`<root>/app/prod/.env`); several keep the `-` joined name
@@ -891,6 +930,7 @@ mod tests {
       interpolation: Default::default(),
       encryption_key: None,
       unrotated_nodes: 0,
+      write: false,
       provider: None,
       repo: None,
       link: None,
@@ -904,6 +944,28 @@ mod tests {
       created_at: Default::default(),
       updated_at: Default::default(),
     }]
+  }
+
+  /// A filesystem can be named after another's id (a single
+  /// component, so a valid name), and renaming one takes only
+  /// write access to it. A spec addressing a filesystem by id must
+  /// still get that one, whichever is listed first (Core lists by
+  /// name): an id wins over a name spelling it, as in Core.
+  #[test]
+  fn an_id_wins_over_a_name_spelling_it() {
+    let [a] = filesystems_named("app");
+    let [mut b] = filesystems_named("other");
+    b.id = FilesystemId("id-2".into());
+    b.name = a.id.0.clone();
+    let filesystems = [b, a];
+    let resolved =
+      FilesystemMountOptions::parse("id-1", &filesystems).unwrap();
+    assert_eq!(resolved.filesystem.0, "id-1");
+    assert_eq!(resolved.name, "app");
+    // A name nothing claims as an id still resolves by name.
+    let resolved =
+      FilesystemMountOptions::parse("app", &filesystems).unwrap();
+    assert_eq!(resolved.filesystem.0, "id-1");
   }
 
   #[test]
@@ -970,13 +1032,21 @@ mod tests {
     );
     assert_eq!(
       FilesystemMountOptions::parse(
-        "app|mount=/custom/../app",
+        "app|mount=/custom/app",
         &filesystems
       )
       .unwrap()
       .local_mountpoint,
-      PathBuf::from("/custom/../app")
+      PathBuf::from("/custom/app")
     );
+    // Absolute, but holding `..`: refused (see
+    // rejects_mountpoints_at_or_above_the_mount_root).
+    let err = FilesystemMountOptions::parse(
+      "app|mount=/custom/../app",
+      &filesystems,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("'..'"), "{err}");
   }
 
   /// The name comes from Core and decides the mount's directory
@@ -1076,6 +1146,35 @@ mod tests {
     let err =
       EnvironmentMountOptions::parse("env1|mount=").unwrap_err();
     assert!(err.to_string().contains("empty mount="), "{err}");
+
+    // The checks compare paths component by component: a `..` in
+    // an absolute mount= passes them while meaning the root's
+    // parent (or the root itself), which a tmpfs mount would then
+    // own and prune.
+    let name =
+      Path::new(&root).file_name().unwrap().to_str().unwrap();
+    for spec in [
+      format!("app|mount={root}/.."),
+      format!("app|mount={root}/../{name}"),
+      format!("app|mount={root}/x/../.."),
+    ] {
+      let err = FilesystemMountOptions::parse(&spec, &filesystems)
+        .unwrap_err();
+      assert!(
+        err.to_string().contains("'..'"),
+        "spec {spec:?}: {err}"
+      );
+    }
+    for spec in [
+      format!("env1|kind=dir|mount={root}/x/../.."),
+      format!("env1|kind=dir|mount={root}/.."),
+    ] {
+      let err = EnvironmentMountOptions::parse(&spec).unwrap_err();
+      assert!(
+        err.to_string().contains("'..'"),
+        "spec {spec:?}: {err}"
+      );
+    }
   }
 
   #[test]

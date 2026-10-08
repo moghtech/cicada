@@ -9,7 +9,10 @@
 //! signaled; kernels without them fall back to `kill(2)`.
 
 use std::{
-  collections::HashSet, fmt, io, path::PathBuf, time::Duration,
+  collections::HashSet,
+  fmt, io,
+  path::{Path, PathBuf},
+  time::Duration,
 };
 
 use anyhow::{Context as _, anyhow};
@@ -121,9 +124,9 @@ impl KillAction {
           .trim()
           .parse::<i32>()
           .map_err(|e| anyhow!("Invalid pid={pid} | {e}"))?;
-        if pid <= 0 {
+        if pid <= 1 {
           return Err(anyhow!(
-            "Invalid pid={pid} | expected a positive pid"
+            "Invalid pid={pid} | expected a pid above 1, PID 1 being the namespace's init"
           ));
         }
         if pid == std::process::id() as i32 {
@@ -190,30 +193,10 @@ impl KillAction {
     let own = std::process::id() as i32;
     let targets: Vec<(i32, Option<Proc>)> = match &self.target {
       KillTarget::Pid(pid) => vec![(*pid, None)],
-      KillTarget::PidFile(path) => {
-        let pid = std::fs::read_to_string(path)
-          .map_err(|e| e.to_string())
-          .and_then(|contents| {
-            contents.trim().parse::<i32>().map_err(|e| e.to_string())
-          });
-        match pid {
-          Ok(pid) if pid > 0 && pid != own => vec![(pid, None)],
-          Ok(pid) => {
-            warn!(
-              "[HOOK] kill: pidfile {} holds pid {pid}, not a process to signal",
-              path.display()
-            );
-            return Ok(());
-          }
-          Err(e) => {
-            warn!(
-              "[HOOK] kill: cannot read a pid from {} ({e}) | is the application running?",
-              path.display()
-            );
-            return Ok(());
-          }
-        }
-      }
+      KillTarget::PidFile(path) => match pid_from_file(path, own) {
+        Some(pid) => vec![(pid, None)],
+        None => return Ok(()),
+      },
       KillTarget::Comm(comm) => {
         let table = read_process_table()?;
         select_outermost(&table, comm, own)
@@ -351,6 +334,37 @@ enum Outcome {
   Gone,
   Reused,
   Denied,
+}
+
+/// The pid in the pidfile at `path`, read when the hook fires, if
+/// it names a process to signal: warned about otherwise. The file
+/// lives where the application writes it, a path its user (often
+/// less privileged than periphery) controls, so neither the
+/// namespace's init (PID 1) nor periphery itself is ever taken
+/// from it.
+fn pid_from_file(path: &Path, own: i32) -> Option<i32> {
+  let pid = std::fs::read_to_string(path)
+    .map_err(|e| e.to_string())
+    .and_then(|contents| {
+      contents.trim().parse::<i32>().map_err(|e| e.to_string())
+    });
+  match pid {
+    Ok(pid) if pid > 1 && pid != own => Some(pid),
+    Ok(pid) => {
+      warn!(
+        "[HOOK] kill: pidfile {} holds pid {pid}, not a process to signal (PID 1 and periphery itself never are)",
+        path.display()
+      );
+      None
+    }
+    Err(e) => {
+      warn!(
+        "[HOOK] kill: cannot read a pid from {} ({e}) | is the application running?",
+        path.display()
+      );
+      None
+    }
+  }
 }
 
 fn send(
@@ -521,11 +535,30 @@ mod tests {
     assert!(table.iter().any(|process| process.pid == own));
   }
 
+  /// The pidfile lives where the application writes it, a path its
+  /// (usually less privileged) user controls: it must not point
+  /// periphery's signal at the namespace's init, or at periphery.
+  #[test]
+  fn pidfiles_never_name_init_or_periphery() {
+    let dir = crate::test_util::temp_root("hook-pidfile");
+    let pidfile = dir.join("app.pid");
+    let own = std::process::id() as i32;
+    let read = |contents: String| {
+      std::fs::write(&pidfile, contents).unwrap();
+      pid_from_file(&pidfile, own)
+    };
+    assert_eq!(read("1\n".into()), None);
+    assert_eq!(read("0".into()), None);
+    assert_eq!(read("-5".into()), None);
+    assert_eq!(read(format!("{own}")), None);
+    assert_eq!(read("not a pid".into()), None);
+    assert_eq!(read(" 4242\n".into()), Some(4242));
+    std::fs::remove_dir_all(&dir).unwrap();
+  }
+
   #[tokio::test]
   async fn signals_the_process_in_a_pidfile() {
-    let dir = std::env::temp_dir()
-      .join(format!("cicada-hook-kill-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = crate::test_util::temp_root("hook-kill");
     let mut child = std::process::Command::new("sleep")
       .arg("30")
       .spawn()

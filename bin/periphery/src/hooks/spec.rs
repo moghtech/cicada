@@ -699,6 +699,8 @@ mod tests {
     assert_eq!(action.target, KillTarget::Pid(4242));
     assert!(parse("app|kill=HUP|pid=1|comm=x").is_err());
     assert!(parse("app|kill=HUP|pid=0").is_err());
+    // The namespace's init: never stopped by a config change.
+    assert!(parse("app|kill=HUP|pid=1").is_err());
     assert!(parse("app|kill=HUP|pid=abc").is_err());
     assert!(
       parse(&format!("app|kill=HUP|pid={}", std::process::id()))
@@ -808,9 +810,7 @@ mod tests {
 
   #[test]
   fn http_url_from_a_file() {
-    let dir = std::env::temp_dir()
-      .join(format!("cicada-hook-spec-url-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = crate::test_util::temp_root("hook-spec-url");
     let file = dir.join("webhook.url");
     let spec = format!("app|http=file:{}", file.display());
 

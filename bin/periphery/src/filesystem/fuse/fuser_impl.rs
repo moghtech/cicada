@@ -54,10 +54,13 @@ fn errno_for_inode(e: &anyhow::Error, fallback: Errno) -> Errno {
   }
 }
 
-/// The errno for a failed rename request: EEXIST when the name was
-/// taken meanwhile (409), ENOENT when a node or the destination
-/// folder is gone (404).
-fn rename_errno(e: &anyhow::Error) -> Errno {
+/// The errno for a failed request creating or renaming an entry by
+/// name (create, mkdir, rename): EEXIST when the name was taken
+/// meanwhile, by another process or device (409), ENOENT when a
+/// node or the destination folder is gone (404). Tolerant callers
+/// (`mkdir -p`, an `O_CREAT` retry) rely on those, where EIO fails
+/// them.
+fn entry_errno(e: &anyhow::Error) -> Errno {
   if has_status(e, StatusCode::CONFLICT) {
     Errno::EEXIST
   } else if has_status(e, StatusCode::NOT_FOUND) {
@@ -103,6 +106,15 @@ fn plan_truncate(current: u64, new_size: u64) -> TruncatePlan {
     },
     std::cmp::Ordering::Less => TruncatePlan::Shrink,
   }
+}
+
+/// Whether a write sending its bytes from `start`, to a file Core
+/// holds `size` bytes of, grows the file past [MAX_GROWN_SIZE] by
+/// zero filling the gap before `start`: Core fills it, as for the
+/// truncate this amounts to, so it is refused the same way (see
+/// [plan_truncate]), with EFBIG.
+fn grows_past_limit(start: u64, size: u64) -> bool {
+  start > size && start > MAX_GROWN_SIZE
 }
 
 /// Renames Core has no equivalent for: swapping two names
@@ -492,17 +504,26 @@ impl Filesystem for FuseFs {
       reply.error(Errno::ENOENT);
       return;
     }
-    // The snapshot taken at open, fetched (once) when the handle
-    // has none: opened for writing, or dropped by a write since.
+    // The snapshot taken at open, else (opened for writing, or
+    // dropped by a write since) the one another handle of the file
+    // shares, or one fetched now: kept on the handle either way.
     let snapshot = match self.handle_snapshot(fh) {
       Some(snapshot) => snapshot,
-      None => match self.api.read(FindNode::with_inode(
-        self.filesystem.clone(),
-        ino,
-        self.interpolated,
-        self.environments.clone(),
-      )) {
-        Ok(node) => self.cache_snapshot(fh, node),
+      None => match self.shared_snapshot(ino, || {
+        self
+          .api
+          .read(FindNode::with_inode(
+            self.filesystem.clone(),
+            ino,
+            self.interpolated,
+            self.environments.clone(),
+          ))
+          .map(|node| self.snapshot(node))
+      }) {
+        Ok(snapshot) => {
+          self.attach_snapshot(fh, snapshot.clone());
+          snapshot
+        }
         Err(e) => {
           debug!(
             "READ FAILED: Could not find node | inode: {ino} | {e:#}"
@@ -574,12 +595,7 @@ impl Filesystem for FuseFs {
     // node exists: a metadata read, which fetches no contents and
     // leaves no audit record.
     if writing {
-      let item = match self.api.read(FindNodeMetadata::with_inode(
-        self.filesystem.clone(),
-        ino,
-        false,
-        Vec::new(),
-      )) {
+      let item = match self.raw_metadata(ino) {
         Ok(item) => item,
         Err(e) => {
           debug!(
@@ -620,15 +636,22 @@ impl Filesystem for FuseFs {
       return;
     }
     // Verifies the node exists, and is the one fetch a read-only
-    // open pays: every read of this handle is served from it.
-    match self.api.read(FindNode::with_inode(
-      self.filesystem.clone(),
-      ino,
-      self.interpolated,
-      self.environments.clone(),
-    )) {
-      Ok(node) => {
-        let fh = self.open_handle(ino, Some(node), false, false);
+    // open pays (none while another handle of the file shares its
+    // snapshot, see SharedSnapshots): every read of this handle is
+    // served from it.
+    match self.shared_snapshot(ino, || {
+      self
+        .api
+        .read(FindNode::with_inode(
+          self.filesystem.clone(),
+          ino,
+          self.interpolated,
+          self.environments.clone(),
+        ))
+        .map(|node| self.snapshot(node))
+    }) {
+      Ok(snapshot) => {
+        let fh = self.open_handle(ino, Some(snapshot), false, false);
         reply.opened(fh, FopenFlags::empty());
       }
       Err(e) => {
@@ -736,7 +759,13 @@ impl Filesystem for FuseFs {
         let attr = self.node_to_file_attr(&node);
         // Created empty: the snapshot is exact until a write
         // drops it.
-        let fh = self.open_handle(node.inode, Some(node), true, true);
+        let inode = node.inode;
+        let fh = self.open_handle(
+          inode,
+          Some(self.snapshot(node)),
+          true,
+          true,
+        );
         reply.created(
           &FuseFs::TTL,
           &attr,
@@ -749,7 +778,7 @@ impl Filesystem for FuseFs {
         error!(
           "CREATE FAILED: Could not create node | parent: {parent} | name: {name} | {e:#}"
         );
-        reply.error(errno_for(&e, Errno::EIO));
+        reply.error(entry_errno(&e));
       }
     }
   }
@@ -793,7 +822,7 @@ impl Filesystem for FuseFs {
         error!(
           "MKDIR FAILED: Could not create folder | parent: {parent} | name: {name} | {e:#}"
         );
-        reply.error(errno_for(&e, Errno::EIO));
+        reply.error(entry_errno(&e));
       }
     }
   }
@@ -825,6 +854,35 @@ impl Filesystem for FuseFs {
       data,
       self.is_open(fh),
     );
+    // Past the limit only: the size takes a request.
+    if let Some((start, _)) = &plan.send
+      && *start > MAX_GROWN_SIZE
+    {
+      let refused = match self.raw_metadata(ino) {
+        Ok(node) if grows_past_limit(*start, node.size) => {
+          error!(
+            "WRITE FAILED: Refusing to zero fill node from {} to {start} bytes, over the {MAX_GROWN_SIZE} byte limit of a truncate | inode: {ino}",
+            node.size
+          );
+          Some(Errno::EFBIG)
+        }
+        Ok(_) => None,
+        Err(e) => {
+          error!(
+            "WRITE FAILED: Could not find node | inode: {ino} | {e:#}"
+          );
+          Some(errno_for_inode(&e, Errno::EIO))
+        }
+      };
+      if let Some(errno) = refused {
+        // Nothing was sent: what the handle held stays held.
+        if let Some(held) = plan.send_held.or(plan.taken) {
+          self.hold(fh, held);
+        }
+        reply.error(errno);
+        return;
+      }
+    }
     if let Some(held) = plan.send_held
       && let Err(errno) = self.send_held(ino, fh, held, "WRITE")
     {
@@ -896,12 +954,7 @@ impl Filesystem for FuseFs {
 
     // The id and the raw size are needed up front: contents are
     // fetched only when a truncate shrinks the file.
-    let node = match self.api.read(FindNodeMetadata::with_inode(
-      self.filesystem.clone(),
-      ino,
-      false,
-      Vec::new(),
-    )) {
+    let node = match self.raw_metadata(ino) {
       Ok(node) => node,
       Err(e) => {
         debug!(
@@ -1023,22 +1076,10 @@ impl Filesystem for FuseFs {
       reply.error(Errno::EINVAL);
       return;
     };
-    // Only the id is needed: no contents, no interpolation.
-    let node = match self.api.read(
-      FindNodeMetadata::with_parent_name(
-        self.filesystem.clone(),
-        parent,
-        name,
-        false,
-        Vec::new(),
-      ),
-    ) {
+    let node = match self.child_metadata(parent, name, "RENAME") {
       Ok(node) => node,
-      Err(e) => {
-        debug!(
-          "RENAME FAILED: Could not find node | parent: {parent} | name: {name} | {e:#}"
-        );
-        reply.error(errno_for(&e, Errno::ENOENT));
+      Err(errno) => {
+        reply.error(errno);
         return;
       }
     };
@@ -1146,6 +1187,44 @@ impl FuseFs {
       })
   }
 
+  /// The raw metadata of the node `ino`: no contents, no
+  /// interpolation.
+  fn raw_metadata(&self, ino: u64) -> anyhow::Result<NodeListItem> {
+    self.api.read(FindNodeMetadata::with_inode(
+      self.filesystem.clone(),
+      ino,
+      false,
+      Vec::new(),
+    ))
+  }
+
+  /// The raw metadata of `parent`'s entry `name` (see
+  /// [Self::raw_metadata]): all a rename or a removal needs, its id
+  /// and kind. A failure is logged as `op`'s and comes back as the
+  /// errno to reply with, ENOENT for a node Core does not have.
+  fn child_metadata(
+    &self,
+    parent: u64,
+    name: &str,
+    op: &str,
+  ) -> Result<NodeListItem, Errno> {
+    self
+      .api
+      .read(FindNodeMetadata::with_parent_name(
+        self.filesystem.clone(),
+        parent,
+        name,
+        false,
+        Vec::new(),
+      ))
+      .map_err(|e| {
+        debug!(
+          "{op} FAILED: Could not find node | parent: {parent} | name: {name} | {e:#}"
+        );
+        errno_for(&e, Errno::ENOENT)
+      })
+  }
+
   /// The mode of the node the kernel means by `ino`, a metadata
   /// read (see [super::OpenFile]) except for the root without
   /// `path=`, which is no node.
@@ -1155,13 +1234,7 @@ impl FuseFs {
       return Ok(self.root.perm);
     }
     self
-      .api
-      .read(FindNodeMetadata::with_inode(
-        self.filesystem.clone(),
-        ino,
-        false,
-        Vec::new(),
-      ))
+      .raw_metadata(ino)
       .map(|item| self.item_to_file_attr(&item).perm)
       .map_err(|e| {
         debug!(
@@ -1362,7 +1435,7 @@ impl FuseFs {
         error!(
           "RENAME FAILED: Could not rename node | parent: {parent} | name: {name} | {e:#}"
         );
-        rename_errno(&e)
+        entry_errno(&e)
       })
   }
 
@@ -1407,7 +1480,7 @@ impl FuseFs {
           "RENAME FAILED: Could not read node | inode: {} | {e:#}",
           source.inode
         );
-        return Err(rename_errno(&e));
+        return Err(entry_errno(&e));
       }
     };
     if let Err(e) = self.api.write_discarding(UpdateNodeData {
@@ -1421,7 +1494,7 @@ impl FuseFs {
         "RENAME FAILED: Could not replace node contents | inode: {} | {e:#}",
         existing.inode
       );
-      return Err(rename_errno(&e));
+      return Err(entry_errno(&e));
     }
     self.invalidate(existing.inode);
     let perm = |item: &NodeListItem| {
@@ -1438,7 +1511,7 @@ impl FuseFs {
         "RENAME FAILED: Could not update node permissions | inode: {} | {e:#}",
         existing.inode
       );
-      return Err(rename_errno(&e));
+      return Err(entry_errno(&e));
     }
     if let Err(e) = self.api.write_discarding(DeleteNode {
       id: source.id.clone(),
@@ -1450,7 +1523,7 @@ impl FuseFs {
         "RENAME FAILED: Could not delete renamed node | inode: {} | {e:#}",
         source.inode
       );
-      return Err(rename_errno(&e));
+      return Err(entry_errno(&e));
     }
     self.invalidate(source.inode);
     Ok(())
@@ -1511,7 +1584,7 @@ impl FuseFs {
           "{op} FAILED: Could not delete folder | inode: {} | {e:#}",
           existing.inode
         );
-        rename_errno(&e)
+        entry_errno(&e)
       })
   }
 
@@ -1541,22 +1614,10 @@ impl FuseFs {
       reply.error(Errno::EINVAL);
       return;
     };
-    // Only the id is needed: no contents, no interpolation.
-    let node = match self.api.read(
-      FindNodeMetadata::with_parent_name(
-        self.filesystem.clone(),
-        parent,
-        name,
-        false,
-        Vec::new(),
-      ),
-    ) {
+    let node = match self.child_metadata(parent, name, op) {
       Ok(node) => node,
-      Err(e) => {
-        debug!(
-          "{op} FAILED: Could not find node | parent: {parent} | name: {name} | {e:#}"
-        );
-        reply.error(errno_for(&e, Errno::ENOENT));
+      Err(errno) => {
+        reply.error(errno);
         return;
       }
     };
@@ -1669,6 +1730,28 @@ mod tests {
     );
   }
 
+  /// A write at a far offset (`dd seek=`, `pwrite`) has Core zero
+  /// fill the gap: past the truncate limit, the file could no
+  /// longer come back over the websocket. Refused like the truncate
+  /// it amounts to; writes at or before the end never are.
+  #[test]
+  fn writes_past_the_end_obey_the_truncate_limit() {
+    assert!(grows_past_limit(MAX_GROWN_SIZE + 1, 0));
+    assert!(grows_past_limit(12 << 20, 1024));
+    // Up to the limit, like a truncate.
+    assert!(!grows_past_limit(MAX_GROWN_SIZE, 0));
+    assert!(!grows_past_limit(4096, 0));
+    // At or before the end of a file already past it: no gap.
+    assert!(!grows_past_limit(
+      MAX_GROWN_SIZE + 10,
+      MAX_GROWN_SIZE + 10
+    ));
+    assert!(!grows_past_limit(
+      MAX_GROWN_SIZE + 1,
+      MAX_GROWN_SIZE + 10
+    ));
+  }
+
   #[test]
   fn truncate_plans_grow_shrink_or_leave_the_file() {
     // Rewriting (and checkpointing) an unchanged size was the bug.
@@ -1723,18 +1806,21 @@ mod tests {
     );
   }
 
+  /// Create, mkdir and rename all map Core's answers this way: a
+  /// create racing another writer for the name (409) used to fail
+  /// with EIO, as did one whose folder was gone (404).
   #[test]
-  fn rename_conflicts_are_eexist() {
+  fn entry_conflicts_are_eexist() {
     assert_eq!(
-      rename_errno(&status(StatusCode::CONFLICT)),
+      entry_errno(&status(StatusCode::CONFLICT)),
       Errno::EEXIST
     );
     assert_eq!(
-      rename_errno(&status(StatusCode::NOT_FOUND)),
+      entry_errno(&status(StatusCode::NOT_FOUND)),
       Errno::ENOENT
     );
     assert_eq!(
-      rename_errno(&status(StatusCode::INTERNAL_SERVER_ERROR)),
+      entry_errno(&status(StatusCode::INTERNAL_SERVER_ERROR)),
       Errno::EIO
     );
   }
@@ -1750,7 +1836,7 @@ mod tests {
       errno_for_inode(&too_large, Errno::ENOENT),
       Errno::EFBIG
     );
-    assert_eq!(rename_errno(&too_large), Errno::EFBIG);
+    assert_eq!(entry_errno(&too_large), Errno::EFBIG);
     assert_eq!(
       errno_for(&status(StatusCode::BAD_REQUEST), Errno::EIO),
       Errno::EIO

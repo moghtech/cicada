@@ -11,7 +11,7 @@
 //! the loop self-quenches instead: the echo wake runs one extra
 //! change-gated sync, which finds nothing to push or pull, writes
 //! nothing, and the events stop. This makes a no-op sync touching
-//! NOTHING a hard invariant: [sync::set_owner_perm] skipping
+//! NOTHING a hard invariant: [crate::filesystem::safe::set_owner_perm] skipping
 //! matching values is load-bearing here, because chown / chmod
 //! fire IN_ATTRIB even when they change nothing, and [sync] used
 //! to assert owner / perm on every node every sync — an infinite
@@ -186,42 +186,17 @@ fn ignored(path: &Path) -> bool {
 mod tests {
   use std::{path::PathBuf, time::Duration};
 
-  use cicada_client::entities::filesystem::FilesystemId;
   use notify::event::{
     AccessKind, CreateKind, ModifyKind, RemoveKind,
   };
 
   use super::*;
   use crate::{
-    options::{MountKind, Transport},
-    ws::WakeReason,
+    test_util::filesystem_options as options, ws::WakeReason,
   };
 
-  fn options(mountpoint: PathBuf) -> FilesystemMountOptions {
-    FilesystemMountOptions {
-      name: "test".into(),
-      filesystem: FilesystemId("test".into()),
-      remote_path: None,
-      local_mountpoint: mountpoint,
-      kind: MountKind::Tmpfs,
-      rw: true,
-      interpolated: false,
-      environments: Vec::new(),
-      uid: None,
-      gid: None,
-      allow: Vec::new(),
-      sync_interval: Duration::from_secs(60),
-      clear_on_shutdown: true,
-      transport: Transport::Ws,
-    }
-  }
-
   fn temp_root(name: &str) -> PathBuf {
-    let root = std::env::temp_dir()
-      .join(format!("cicada-watch-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).unwrap();
-    root
+    crate::test_util::temp_root(&format!("watch-{name}"))
   }
 
   fn event(kind: EventKind, path: &Path) -> Event {

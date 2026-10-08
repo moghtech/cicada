@@ -2,7 +2,7 @@ use std::path::Path;
 
 use anyhow::Context as _;
 
-use super::sync::{Dir, truncate_file};
+use crate::filesystem::safe::{Dir, MAX_DEPTH, truncate_file};
 
 /// Empties every file inside the tmpfs, leaving the mount, the folder
 /// tree and the files themselves in place. The tmpfs lifecycle is
@@ -72,55 +72,138 @@ pub(crate) fn truncate_target(path: &Path) -> anyhow::Result<()> {
 /// into folders. Symlinks and special files are removed, they cannot
 /// hold synced contents and are not preserved by sync anyway. The
 /// walk goes through directory descriptors, so a symlink planted in
-/// the tree is never followed out of it.
+/// the tree is never followed out of it, and stops at [MAX_DEPTH]:
+/// nothing is synced deeper.
+///
+/// Best effort: an entry that fails is warned about and the walk
+/// goes on, so every other file is still cleared (one gone by then
+/// needs no clearing); the failures make the error.
 pub fn truncate_files(dir: &Path) -> anyhow::Result<()> {
   let root = Dir::open(dir)
     .with_context(|| format!("Failed to open directory {dir:?}"))?;
-  truncate_all(&root, dir)
+  match truncate_all(&root, dir, 1) {
+    0 => Ok(()),
+    failed => Err(anyhow::anyhow!(
+      "{failed} entries could not be cleared (see the warnings above)"
+    )),
+  }
 }
 
-fn truncate_all(dir: &Dir, desc: &Path) -> anyhow::Result<()> {
-  use super::sync::Kind;
-  let entries = dir
-    .entries()
-    .with_context(|| format!("Failed to read directory {desc:?}"))?;
+/// [truncate_files] of `dir`, whose entries are `depth` levels
+/// below the walk's start (described as `desc`). Returns how many
+/// entries failed, each warned about.
+fn truncate_all(dir: &Dir, desc: &Path, depth: usize) -> usize {
+  use crate::filesystem::safe::Kind;
+  let entries = match dir.entries() {
+    Ok(entries) => entries,
+    Err(e) => {
+      warn!("[TMPFS] Failed to read directory {desc:?} | {e}");
+      return 1;
+    }
+  };
+  let mut failed = 0;
   // Unprivileged, unlinking from a read-only directory (an ro
   // mount) needs its write bit: lifted on the first removal, put
   // back at the end.
   let mut hold = None;
   for name in entries {
     let path = desc.join(&name);
-    match dir.kind(&name) {
-      Ok(Kind::Dir) => {
-        let child = dir
-          .open_dir(Path::new(&name))
-          .with_context(|| format!("Failed to open {path:?}"))?;
-        truncate_all(&child, &path)?;
+    let result = match dir.kind(&name) {
+      Ok(Kind::Dir) if depth >= MAX_DEPTH => {
+        warn!(
+          "[TMPFS] Not clearing below {path:?}: nested deeper than {MAX_DEPTH} directories, where nothing is synced"
+        );
+        Ok(())
       }
-      Ok(Kind::File) => truncate_file(dir, &name)
-        .with_context(|| format!("Failed to truncate {path:?}"))?,
+      Ok(Kind::Dir) => match dir.open_dir(Path::new(&name)) {
+        Ok(child) => {
+          failed += truncate_all(&child, &path, depth + 1);
+          Ok(())
+        }
+        Err(e) => Err(anyhow::Error::from(e)),
+      },
+      Ok(Kind::File) => truncate_file(dir, &name),
       Ok(Kind::Other) => {
         if hold.is_none() {
-          hold = Some(dir.hold_writable().with_context(|| {
-            format!("Failed to make {desc:?} writable")
-          })?);
+          hold = dir.hold_writable().map(Some).unwrap_or_else(|e| {
+            warn!("[TMPFS] Failed to make {desc:?} writable | {e}");
+            None
+          });
         }
-        dir
-          .unlink(&name)
-          .with_context(|| format!("Failed to remove {path:?}"))?
+        dir.unlink(&name).map_err(Into::into)
       }
-      Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+      Err(e) => Err(e.into()),
+    };
+    match result {
+      Ok(()) => {}
+      // Gone since the listing: nothing left to clear.
+      Err(e)
+        if e.downcast_ref::<std::io::Error>().is_some_and(|e| {
+          e.kind() == std::io::ErrorKind::NotFound
+        }) => {}
       Err(e) => {
-        return Err(e).with_context(|| {
-          format!("Failed to read metadata of {path:?}")
-        });
+        warn!("[TMPFS] Failed to clear {path:?} | {e:#}");
+        failed += 1;
       }
     }
   }
-  if let Some(hold) = hold {
-    hold.release().with_context(|| {
-      format!("Failed to put back the mode of {desc:?}")
-    })?;
+  if let Some(hold) = hold
+    && let Err(e) = hold.release()
+  {
+    warn!("[TMPFS] Failed to put back the mode of {desc:?} | {e}");
+    failed += 1;
   }
-  Ok(())
+  failed
+}
+
+#[cfg(test)]
+mod tests {
+  use std::os::unix::fs::PermissionsExt as _;
+
+  use super::*;
+
+  /// One entry failing (here a directory the walk cannot open)
+  /// used to stop the whole shutdown clear, leaving every file the
+  /// walk had not reached yet with its contents in RAM. Each
+  /// failure is reported, and the walk goes on.
+  #[test]
+  fn clearing_goes_on_past_failing_entries() {
+    // Root opens a directory whatever its mode.
+    if unsafe { libc::geteuid() } == 0 {
+      return;
+    }
+    let root = crate::test_util::temp_root("clear-partial");
+    std::fs::create_dir(root.join("sub")).unwrap();
+    // Around the failing directory in any listing order.
+    std::fs::write(root.join("sub/before.txt"), "secret").unwrap();
+    std::fs::create_dir(root.join("sub/locked")).unwrap();
+    std::fs::write(root.join("sub/locked/inner.txt"), "secret")
+      .unwrap();
+    std::fs::write(root.join("sub/after.txt"), "secret").unwrap();
+    std::fs::write(root.join("top.txt"), "secret").unwrap();
+    let mode = |path: &str, mode| {
+      std::fs::set_permissions(
+        root.join(path),
+        std::fs::Permissions::from_mode(mode),
+      )
+      .unwrap()
+    };
+    mode("sub/locked", 0o000);
+
+    let e = truncate_files(&root).unwrap_err();
+    assert!(
+      format!("{e:#}").contains("could not be cleared"),
+      "{e:#}"
+    );
+    for file in ["sub/before.txt", "sub/after.txt", "top.txt"] {
+      assert_eq!(
+        std::fs::read(root.join(file)).unwrap(),
+        b"",
+        "{file}"
+      );
+    }
+
+    mode("sub/locked", 0o755);
+    std::fs::remove_dir_all(&root).unwrap();
+  }
 }

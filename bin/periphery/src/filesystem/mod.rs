@@ -5,6 +5,7 @@ use anyhow::Context as _;
 use crate::options::{FilesystemMountOptions, MountKind};
 
 pub mod fuse;
+pub mod safe;
 pub mod tmpfs;
 
 /// NAME_MAX on Linux: the longest name, in bytes, a directory

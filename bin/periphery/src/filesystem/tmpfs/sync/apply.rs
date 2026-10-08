@@ -1,5 +1,6 @@
 //! Mirroring the remote tree into the mount: moves, prune, apply.
-//! Everything goes through [Dir] descriptors (see [super::fs]):
+//! Everything goes through [Dir] descriptors (see
+//! [crate::filesystem::safe]):
 //! the mount user owns the tree and periphery runs as root, so a
 //! symlink it plants must never be followed. Without root, the
 //! read-only modes of an ro mount are lifted only while writing
@@ -16,14 +17,20 @@ use anyhow::Context as _;
 use cicada_client::entities::node::NodeKind;
 
 use super::{
-  MOVE_TMP_PREFIX, Node, RemoteNode, RemoteTree,
-  fs::{
-    Dir, Kind, WriteHold, WriteHolds, WriteOutcome, set_owner_perm,
-    write_preserving_inode,
-  },
-  is_base_file, is_scratch,
+  MOVE_TMP_PREFIX, RemoteNode, RemoteTree, TreeScan, is_base_file,
+  is_move_tmp, is_scratch,
 };
-use crate::{hooks::SyncChanges, options::FilesystemMountOptions};
+use crate::{
+  filesystem::{
+    safe::{
+      Dir, Kind, MAX_DEPTH, WriteHold, WriteHolds, WriteOutcome,
+      set_owner_perm, write_preserving_inode,
+    },
+    tmpfs::DEFAULT_FOLDER_PERM,
+  },
+  hooks::SyncChanges,
+  options::FilesystemMountOptions,
+};
 
 /// Splits a relative node path into its parent (possibly empty)
 /// and name.
@@ -54,11 +61,11 @@ fn mkdir_p(
             "Failed to remove {name:?} in the way of a directory"
           )
         })?;
-        dir.mkdir(name, 0o755)?;
+        dir.mkdir(name, DEFAULT_FOLDER_PERM)?;
       }
       Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
         holds.hold(&dir)?;
-        dir.mkdir(name, 0o755)?;
+        dir.mkdir(name, DEFAULT_FOLDER_PERM)?;
       }
       Err(e) => return Err(e.into()),
     }
@@ -137,19 +144,24 @@ pub(super) fn apply_moves(
   let mut holds = WriteHolds::default();
   holds.hold(root)?;
 
-  // Phase 1: deepest sources first, out to temporary names.
+  // Phase 1: deepest sources first, out to temporary names. Free
+  // ones: an interrupted earlier move may have left its own behind
+  // (pruned after this).
   moves.sort_by_key(|(old, _)| {
     std::cmp::Reverse(old.components().count())
   });
   let mut staged = Vec::new();
-  for (i, (old, new)) in moves.into_iter().enumerate() {
-    let tmp = format!("{MOVE_TMP_PREFIX}{i}");
+  let mut next = 0;
+  for (old, new) in moves {
+    let tmp = root
+      .free_name(MOVE_TMP_PREFIX, &mut next)
+      .context("Failed to pick a temporary name")?;
     let (parent, name) = split(&old)?;
     root
       .open_dir(parent)
       .and_then(|dir| {
         holds.hold(&dir)?;
-        dir.rename(name, root, OsStr::new(&tmp))
+        dir.rename(name, root, &tmp)
       })
       .with_context(|| {
         format!("Failed to move {old:?} to {tmp:?}")
@@ -179,7 +191,7 @@ pub(super) fn apply_moves(
           .with_context(|| format!("Failed to stat {new:?}"));
       }
     }
-    root.rename(OsStr::new(&tmp), &dir, name).with_context(|| {
+    root.rename(&tmp, &dir, name).with_context(|| {
       format!("Failed to move {tmp:?} to {new:?}")
     })?;
     changes.moved(1);
@@ -195,18 +207,24 @@ pub(super) fn apply_moves(
 /// kind (file vs folder) does not match. Mismatches are recreated by
 /// [apply_into]. With `rw`, editor scratch files and the persisted sync
 /// state are left alone (an ro mount keeps neither). Symlinks never
-/// match anything and are always removed.
+/// match anything and are always removed, as is what an interrupted
+/// move left under a temporary name (see [apply_moves]).
 ///
-/// `scanned` is the local scan the push planned from (rw only):
-/// with it, only entries that scan saw are removed. One created
-/// while the sync was running is not in Cicada yet exactly because
-/// the push did not know about it, and deleting it would lose it.
-/// It is pushed on the next pass instead.
+/// `scan` is the local scan the push planned from (rw only): with
+/// it, only entries that scan saw are removed. One created while
+/// the sync was running is not in Cicada yet exactly because the
+/// push did not know about it, and deleting it would lose it. It is
+/// pushed on the next pass instead. The same goes for the files the
+/// push left local ([TreeScan::left_local]), which never get into
+/// Cicada.
 ///
 /// Records the removals into `changes` as they happen, plus
 /// whether any file kept held contents (see [SyncChanges]): this
 /// walk sees every entry of the tree, including the ones
 /// [apply_into] leaves alone.
+///
+/// A directory [MAX_DEPTH] levels down is not entered: nothing is
+/// synced below it.
 #[instrument(
   "TmpfsPrune",
   skip_all,
@@ -217,10 +235,11 @@ pub(super) fn prune_into(
   rel_dir: &Path,
   desired: &HashMap<PathBuf, RemoteNode>,
   rw: bool,
-  scanned: Option<&HashMap<PathBuf, Node>>,
+  scan: Option<&TreeScan>,
   changes: &mut SyncChanges,
 ) -> anyhow::Result<()> {
-  prune_dir(dir, rel_dir, desired, rw, scanned, changes)
+  let depth = rel_dir.components().count() + 1;
+  prune_dir(dir, rel_dir, depth, desired, rw, scan, changes)
 }
 
 /// [prune_into] fresh changes, returned.
@@ -230,20 +249,22 @@ pub(super) fn prune(
   rel_dir: &Path,
   desired: &HashMap<PathBuf, RemoteNode>,
   rw: bool,
-  scanned: Option<&HashMap<PathBuf, Node>>,
+  scan: Option<&TreeScan>,
 ) -> anyhow::Result<SyncChanges> {
   let mut changes = SyncChanges::default();
-  prune_into(dir, rel_dir, desired, rw, scanned, &mut changes)?;
+  prune_into(dir, rel_dir, desired, rw, scan, &mut changes)?;
   Ok(changes)
 }
 
-/// The recursive body of [prune_into], one call per directory.
+/// The recursive body of [prune_into], one call per directory, its
+/// entries `depth` levels below the mount.
 fn prune_dir(
   dir: &Dir,
   rel_dir: &Path,
+  depth: usize,
   desired: &HashMap<PathBuf, RemoteNode>,
   rw: bool,
-  scanned: Option<&HashMap<PathBuf, Node>>,
+  scan: Option<&TreeScan>,
   changes: &mut SyncChanges,
 ) -> anyhow::Result<()> {
   let entries = dir.entries().with_context(|| {
@@ -268,25 +289,42 @@ fn prune_dir(
     };
     let kind = stat.kind;
     match (desired.get(&rel).map(|r| r.node.kind), kind) {
+      // Nothing is fetched below it either.
+      (Some(NodeKind::Folder), Kind::Dir) if depth >= MAX_DEPTH => {}
       (Some(NodeKind::Folder), Kind::Dir) => {
         let child = dir
           .open_dir(Path::new(&name))
           .with_context(|| format!("Failed to open {rel:?}"))?;
-        prune_dir(&child, &rel, desired, rw, scanned, changes)?
+        prune_dir(
+          &child,
+          &rel,
+          depth + 1,
+          desired,
+          rw,
+          scan,
+          changes,
+        )?
       }
       (Some(NodeKind::File), Kind::File) => {
         changes.seen(&rel, stat.size)
       }
-      // Appeared after the push was planned (symlinks and special
-      // files aside — those are never in a scan, and never ours).
+      // Appeared after the push was planned (symlinks, special
+      // files and moves' temporary names aside — those are never in
+      // a scan, and never pushed).
       _ if matches!(kind, Kind::Dir | Kind::File)
-        && scanned
-          .is_some_and(|scanned| !scanned.contains_key(&rel)) =>
+        && !is_move_tmp(&name)
+        && scan
+          .is_some_and(|scan| !scan.local.contains_key(&rel)) =>
       {
         debug!(
           "Leaving {rel:?}, which appeared while syncing | it is pushed on the next sync"
         );
       }
+      // Left local by the push (warned about there), and still not
+      // in Cicada.
+      (None, Kind::File)
+        if scan
+          .is_some_and(|scan| scan.left_local.contains(&rel)) => {}
       _ => {
         if hold.is_none() {
           hold = Some(dir.hold_writable().with_context(|| {
@@ -392,9 +430,10 @@ pub(super) fn apply_into(
           }
           Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             hold_parent(&mut holds)?;
-            parent.mkdir(name, 0o755).with_context(|| {
-              format!("Failed to create directory {rel:?}")
-            })?;
+            // Private until its own mode is asserted below.
+            parent.mkdir(name, DEFAULT_FOLDER_PERM).with_context(
+              || format!("Failed to create directory {rel:?}"),
+            )?;
             changes.created(rel);
           }
           Err(e) => {
@@ -890,6 +929,100 @@ mod tests {
     std::fs::remove_dir_all(&root).unwrap();
   }
 
+  /// The mount user's chain of directories far deeper than any
+  /// configuration (see [MAX_DEPTH]), through
+  /// the sync's walks on a mount thread's stack: the shutdown clear
+  /// and the rw scan stop at the bound (nothing periphery writes
+  /// lies deeper, nothing deeper is pushed), and prune removes the
+  /// chain whatever its depth, at the top as well as below a tree
+  /// as deep as the walks go. Below the bound itself, nothing is
+  /// synced, and nothing pruned.
+  #[test]
+  fn deep_chains_are_cleared_scanned_and_pruned_safely() {
+    use crate::test_util::{deep_chain, on_mount_stack};
+    let root = temp_root("deep-chain");
+    deep_chain(&root, 10_000, b"x");
+    let dir = Dir::open(&root).unwrap();
+    let mount = root.clone();
+    let dir = on_mount_stack(move || {
+      super::super::super::clear::truncate_files(&mount).unwrap();
+      let local = scan_local(&dir).unwrap();
+      assert_eq!(local.len(), MAX_DEPTH);
+      let pruned =
+        prune(&dir, Path::new(""), &HashMap::new(), false, None)
+          .unwrap();
+      assert_eq!(pruned.removed, 1);
+      assert!(dir.entries().unwrap().is_empty());
+      dir
+    });
+
+    // Cicada's folders down to just above the bound, the chain
+    // below them.
+    deep_chain(&root, 10_000, b"x");
+    let chain = |depth| std::iter::repeat_n("d", depth).collect();
+    let desired = |levels| {
+      (1..=levels)
+        .map(|depth| (chain(depth), remote(folder(), depth as u64)))
+        .collect::<HashMap<PathBuf, _>>()
+    };
+    let above = desired(MAX_DEPTH - 1);
+    let dir = on_mount_stack(move || {
+      let pruned =
+        prune(&dir, Path::new(""), &above, false, None).unwrap();
+      assert_eq!(pruned.removed, 1);
+      dir
+    });
+    let bottom = dir.open_dir(&chain(MAX_DEPTH - 1)).unwrap();
+    assert!(bottom.entries().unwrap().is_empty());
+
+    // Down to the bound: what lies below it is left alone.
+    dir.remove_all(OsStr::new("d")).unwrap();
+    deep_chain(&root, 10_000, b"x");
+    let all = desired(MAX_DEPTH);
+    let dir = on_mount_stack(move || {
+      let pruned =
+        prune(&dir, Path::new(""), &all, false, None).unwrap();
+      assert_eq!(pruned.removed, 0);
+      dir
+    });
+    let below = dir.open_dir(&chain(MAX_DEPTH)).unwrap();
+    assert_eq!(below.entries().unwrap(), [OsStr::new("d")]);
+    dir.remove_all(OsStr::new("d")).unwrap();
+
+    std::fs::remove_dir_all(&root).unwrap();
+  }
+
+  /// Perm bits above 0o777 (setuid / setgid / sticky: FUSE mounts
+  /// store them, Core takes any perm) are applied as they are, and
+  /// read back the same way: an rw pass used to see them stripped,
+  /// a local change, and push the stripped perm to Cicada.
+  #[test]
+  fn special_perm_bits_round_trip() {
+    use super::super::{Node, plan::plan};
+    let root = temp_root("special-perms");
+    let dir = Dir::open(&root).unwrap();
+    let uid = unsafe { libc::getuid() };
+    let gid = unsafe { libc::getgid() };
+    let synced = HashMap::from([
+      (PathBuf::from("tool"), remote(file(0o4755, "#!/bin/sh"), 2)),
+      (PathBuf::from("drop"), remote(Node::folder(0o1777), 3)),
+      (PathBuf::from("drop/x"), remote(file(0o644, "x"), 4)),
+    ]);
+    apply(&dir, &synced, uid, gid, true, None).unwrap();
+    let local = scan_local(&dir).unwrap();
+    let remote = RemoteTree {
+      root_inode: 1,
+      nodes: HashMap::from([
+        (PathBuf::from("tool"), remote(file(0o4755, "#!/bin/sh"), 2)),
+        (PathBuf::from("drop"), remote(Node::folder(0o1777), 3)),
+        (PathBuf::from("drop/x"), remote(file(0o644, "x"), 4)),
+      ]),
+    };
+    let ops = plan(&synced, &local, &remote);
+    assert!(ops.is_empty(), "{ops:?}");
+    std::fs::remove_dir_all(&root).unwrap();
+  }
+
   #[test]
   fn clear_and_refill_keep_inodes() {
     let root = temp_root("clear");
@@ -946,6 +1079,58 @@ mod tests {
     assert!(update.held_contents);
     assert!(update.fires(true));
     assert!(update.fires(false));
+
+    std::fs::remove_dir_all(&root).unwrap();
+  }
+
+  /// What a move interrupted between its two phases leaves behind
+  /// (an error, or the process killed): a stale copy under a
+  /// temporary name, never pushed. It used to stay forever in an rw
+  /// mount (never in a scan, it passed as "appeared while
+  /// syncing"), and a later move picking the same name failed on it
+  /// every pass. It is pruned, and moves pick a free name.
+  #[test]
+  fn interrupted_moves_leave_nothing_behind() {
+    let root = temp_root("move-leftovers");
+    let dir = Dir::open(&root).unwrap();
+    let uid = unsafe { libc::getuid() };
+    let gid = unsafe { libc::getgid() };
+    let base = HashMap::from([
+      (PathBuf::from("a"), remote(folder(), 2)),
+      (PathBuf::from("a/x"), remote(file(0o644, "x"), 3)),
+    ]);
+    apply(&dir, &base, uid, gid, true, None).unwrap();
+    std::fs::create_dir(root.join(".cicada-move-0")).unwrap();
+    std::fs::write(root.join(".cicada-move-0/secret"), "s").unwrap();
+    std::fs::write(root.join(".cicada-move-1"), "stale").unwrap();
+
+    // a moved to b in Cicada: the move goes around the leftovers.
+    let remote = RemoteTree {
+      root_inode: 1,
+      nodes: HashMap::from([
+        (PathBuf::from("b"), remote(folder(), 2)),
+        (PathBuf::from("b/x"), remote(file(0o644, "x"), 3)),
+      ]),
+    };
+    let a_ino = ino(&root.join("a"));
+    let mut moved = SyncChanges::default();
+    apply_moves(&dir, &base, &remote, &mut moved).unwrap();
+    // a, and a/x, a move of its own, carried along.
+    assert_eq!(moved.moved, 2);
+    assert_eq!(ino(&root.join("b")), a_ino);
+
+    // An rw pass with a scan (which never holds them) prunes them.
+    let scanned = scan_local(&dir).unwrap();
+    assert!(!scanned.keys().any(|rel| is_move_tmp(rel.as_os_str())));
+    prune(
+      &dir,
+      Path::new(""),
+      &remote.nodes,
+      true,
+      Some(&super::super::test_support::scan(&scanned)),
+    )
+    .unwrap();
+    assert_eq!(dir.entries().unwrap(), [OsStr::new("b")]);
 
     std::fs::remove_dir_all(&root).unwrap();
   }
@@ -1025,6 +1210,61 @@ mod tests {
     std::fs::remove_dir_all(&root).unwrap();
   }
 
+  /// What a mount delivers without perms in Cicada is its owner's
+  /// alone: the mount directory and folders `0700`, files `0600`,
+  /// write bits off on a read-only mount, so other local users read
+  /// nothing. A perm set in Cicada still applies to its own node,
+  /// behind the owner-only mount directory.
+  #[test]
+  fn mounts_are_private_by_default() {
+    use super::super::{Node, fetch::node_mode};
+    let uid = unsafe { libc::getuid() };
+    let gid = unsafe { libc::getgid() };
+    let tree = HashMap::from([
+      (
+        PathBuf::from("conf.d"),
+        remote(Node::folder(node_mode(NodeKind::Folder, None)), 2),
+      ),
+      (
+        PathBuf::from("conf.d/secret.yaml"),
+        remote(
+          Node::file(
+            node_mode(NodeKind::File, None),
+            b"a: 1".to_vec(),
+          ),
+          3,
+        ),
+      ),
+      (
+        PathBuf::from("public.yaml"),
+        remote(
+          Node::file(
+            node_mode(NodeKind::File, Some(0o644)),
+            b"b".to_vec(),
+          ),
+          4,
+        ),
+      ),
+    ]);
+    for (rw, folder, file, public) in
+      [(true, 0o700, 0o600, 0o644), (false, 0o500, 0o400, 0o444)]
+    {
+      let root = temp_root(&format!("private-{rw}"));
+      let dir = Dir::open(&root).unwrap();
+      let mode = |rel: &str| {
+        root.join(rel).metadata().unwrap().mode() & 0o7777
+      };
+      apply(&dir, &tree, uid, gid, rw, None).unwrap();
+      assert_eq!(mode(""), folder, "mount directory, rw={rw}");
+      assert_eq!(mode("conf.d"), folder, "folder, rw={rw}");
+      assert_eq!(mode("conf.d/secret.yaml"), file, "file, rw={rw}");
+      assert_eq!(mode("public.yaml"), public, "perm, rw={rw}");
+      // Cleanup through an rw pass, which opens the tree back up.
+      apply(&dir, &tree, uid, gid, true, None).unwrap();
+      std::fs::remove_dir_all(&root).unwrap();
+    }
+  }
+
   /// An ro mount synced by an unprivileged periphery (the test
   /// user): the read-only modes it asserts must not lock it out of
   /// its own tree, and must be back in place after every step. Root
@@ -1056,7 +1296,7 @@ mod tests {
     apply(&dir, &v1, uid, gid, false, None).unwrap();
     assert_eq!(read("config.yaml"), b"a: 1");
     assert_eq!(read("conf.d/extra.yaml"), b"b: 1");
-    assert_eq!(mode(""), 0o555);
+    assert_eq!(mode(""), 0o500);
     assert_eq!(mode("conf.d"), 0o555);
     assert_eq!(mode("config.yaml"), 0o444);
     assert_eq!(mode("conf.d/extra.yaml"), 0o400);
@@ -1097,7 +1337,7 @@ mod tests {
     assert_eq!(ino(&root.join("conf.d")), conf_d_ino);
     assert!(!root.join("conf.d/extra.yaml").exists());
     assert_eq!(read("conf.d/other.yaml"), b"c: 1");
-    assert_eq!(mode(""), 0o555);
+    assert_eq!(mode(""), 0o500);
     assert_eq!(mode("conf.d"), 0o555);
     assert_eq!(mode("config.yaml"), 0o444);
     assert_eq!(mode("conf.d/other.yaml"), 0o444);
@@ -1124,7 +1364,7 @@ mod tests {
       "{err:#}"
     );
     assert!(root.join("new-dir").is_dir());
-    assert_eq!(mode(""), 0o555);
+    assert_eq!(mode(""), 0o500);
     assert_eq!(mode("new-dir"), 0o555);
 
     // The clear=false sync state and the shutdown clear go
@@ -1133,12 +1373,12 @@ mod tests {
     options.clear_on_shutdown = false;
     save_base(&options, &Remote::Tree(v2)).unwrap();
     assert!(root.join(".cicada-base").is_file());
-    assert_eq!(mode(""), 0o555);
+    assert_eq!(mode(""), 0o500);
     super::super::super::clear::truncate_files(&root).unwrap();
     assert_eq!(read("config.yaml"), b"");
     assert_eq!(read("conf.d/other.yaml"), b"");
     assert_eq!(ino(&root.join("config.yaml")), config_ino);
-    assert_eq!(mode(""), 0o555);
+    assert_eq!(mode(""), 0o500);
     assert_eq!(mode("config.yaml"), 0o444);
 
     // Cleanup: an rw pass (pruning the read-only `new-dir` and
@@ -1146,7 +1386,7 @@ mod tests {
     prune(&dir, Path::new(""), &v1, true, None).unwrap();
     apply(&dir, &v1, uid, gid, true, None).unwrap();
     assert!(!root.join("new-dir").exists());
-    assert_eq!(mode(""), 0o755);
+    assert_eq!(mode(""), 0o700);
     std::fs::remove_dir_all(&root).unwrap();
   }
 

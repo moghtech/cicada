@@ -22,8 +22,12 @@ pub(super) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// How much of a response body a log line carries.
 const EXCERPT_LEN: usize = 1024;
+/// The most of a response body a hook reads: enough for the log
+/// excerpt, or Docker's JSON error message. A url answering with
+/// something large is never read into memory whole.
+const BODY_READ_LIMIT: usize = 64 * 1024;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct HttpAction {
   /// `http=`: the url, or the file holding it.
   pub url: UrlSource,
@@ -43,6 +47,40 @@ pub struct HttpAction {
   /// `unix=`: send over this unix socket instead of TCP.
   pub unix: Option<PathBuf>,
   client: Client,
+}
+
+/// Never derived: the url can carry credentials, the headers and
+/// the bearer are tokens, the body may hold one. Shows the request
+/// as [HttpAction::describe] does, the header names (a value only
+/// as the file it is read from) and the body's size.
+impl std::fmt::Debug for HttpAction {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    let value = |source: &ValueSource| match source {
+      ValueSource::Literal(_) => String::from("<redacted>"),
+      ValueSource::File(path) => format!("file:{}", path.display()),
+    };
+    f.debug_struct("HttpAction")
+      .field("request", &self.describe())
+      .field(
+        "headers",
+        &self
+          .headers
+          .iter()
+          .map(|(name, source)| format!("{name}: {}", value(source)))
+          .collect::<Vec<_>>(),
+      )
+      .field("bearer", &self.bearer.as_ref().map(value))
+      .field(
+        "body",
+        &self
+          .body
+          .as_ref()
+          .map(|body| format!("{} bytes", body.len())),
+      )
+      .field("content_type", &self.content_type)
+      .field("timeout", &self.timeout)
+      .finish_non_exhaustive()
+  }
 }
 
 /// A header (or bearer) value: given inline, or read from a file
@@ -338,7 +376,7 @@ impl HttpAction {
       anyhow!("http: {what} failed | {}", e.without_url())
     })?;
     let status = response.status();
-    let body = response.text().await.unwrap_or_default();
+    let body = body_start(response).await;
     classify(status, &what, &body)
   }
 }
@@ -386,6 +424,25 @@ pub(super) fn render_body(
     .replace("{{mountpoints}}", &change.mountpoints())
     .replace("{{environments}}", &change.environments())
     .replace("{{trigger}}", change.trigger.as_str())
+}
+
+/// The start of `response`'s body, at most [BODY_READ_LIMIT] bytes
+/// of it, as text (invalid UTF-8 replaced). Empty when it cannot be
+/// read.
+pub(super) async fn body_start(
+  mut response: reqwest::Response,
+) -> String {
+  let mut body = Vec::new();
+  while body.len() < BODY_READ_LIMIT {
+    match response.chunk().await {
+      Ok(Some(chunk)) => {
+        let room = BODY_READ_LIMIT - body.len();
+        body.extend_from_slice(&chunk[..chunk.len().min(room)]);
+      }
+      Ok(None) | Err(_) => break,
+    }
+  }
+  String::from_utf8_lossy(&body).into_owned()
 }
 
 /// The start of a response body, escaped, for one log line.
@@ -589,9 +646,7 @@ mod tests {
 
   #[tokio::test]
   async fn sends_headers_bearer_and_rendered_body() {
-    let dir = std::env::temp_dir()
-      .join(format!("cicada-hook-http-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = crate::test_util::temp_root("hook-http");
     let token = dir.join("token");
     std::fs::write(&token, "tok-1\n").unwrap();
 
@@ -634,9 +689,7 @@ mod tests {
 
   #[tokio::test]
   async fn url_file_is_reread_and_never_shown() {
-    let dir = std::env::temp_dir()
-      .join(format!("cicada-hook-url-file-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = crate::test_util::temp_root("hook-url-file");
     let file = dir.join("webhook.url");
     let (base, mut requests) =
       serve(vec![(204, ""), (500, "boom")]).await;
@@ -755,9 +808,7 @@ mod tests {
 
   #[tokio::test]
   async fn over_a_unix_socket() {
-    let dir = std::env::temp_dir()
-      .join(format!("cicada-hook-unix-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = crate::test_util::temp_root("hook-unix");
     let socket = dir.join("hook.sock");
     let mut requests = serve_unix(&socket, vec![(200, "")]).await;
     let hook = action(
@@ -771,6 +822,39 @@ mod tests {
     hook.run(&change()).await.unwrap();
     assert_eq!(requests.recv().await.unwrap().path, "/-/reload");
     std::fs::remove_dir_all(&dir).unwrap();
+  }
+
+  /// A hook never reads a whole large response into memory: its
+  /// start is all the log (or Docker's error message) needs.
+  #[tokio::test]
+  async fn response_bodies_are_read_up_to_a_limit() {
+    let big: &'static str =
+      Box::leak("x".repeat(4 * BODY_READ_LIMIT).into_boxed_str());
+    let (url, _) = serve(vec![(500, big)]).await;
+    let response = reqwest::get(url).await.unwrap();
+    assert_eq!(body_start(response).await.len(), BODY_READ_LIMIT);
+    let (url, _) = serve(vec![(500, "short")]).await;
+    let response = reqwest::get(url).await.unwrap();
+    assert_eq!(body_start(response).await, "short");
+  }
+
+  /// Nothing prints a hook action's Debug today, but one `{:?}`
+  /// must not leak its tokens or the credentials of its url.
+  #[test]
+  fn debug_never_shows_credentials() {
+    let debug = format!(
+      "{:?} {:?}",
+      action(
+        "https://user:hunter2@example.com/reload?token=t0p",
+        "header=X-Api-Key: k3y|header=X-From-File: file:/run/key|body=b0dy",
+      ),
+      action("https://example.com/reload", "bearer=s3cret"),
+    );
+    for secret in ["hunter2", "t0p", "s3cret", "k3y", "b0dy"] {
+      assert!(!debug.contains(secret), "{secret} in {debug}");
+    }
+    assert!(debug.contains("x-api-key"), "{debug}");
+    assert!(debug.contains("file:/run/key"), "{debug}");
   }
 
   #[test]

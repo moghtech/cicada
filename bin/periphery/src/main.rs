@@ -20,6 +20,10 @@ mod mount;
 mod options;
 mod ready;
 mod secrets;
+#[cfg(test)]
+mod shipped_files;
+#[cfg(test)]
+mod test_util;
 mod ws;
 
 /// Core requests for the given transport: the supervised
@@ -263,10 +267,15 @@ async fn main() -> anyhow::Result<()> {
             "Timed out waiting for filesystems to stop | clearing mount contents and exiting"
           );
           tokio::task::block_in_place(mount::clear_all);
+          ready::clear_marker();
           tokio::task::block_in_place(flush_traces_blocking);
           std::process::exit(1);
         }
       }
+      // Once more: a mount's first sync could have ended (and
+      // written the marker) between the clear above and its check
+      // of the shutdown.
+      ready::clear_marker();
       Ok(())
     },
   };

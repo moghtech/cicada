@@ -203,6 +203,17 @@ impl MountTrigger {
     *self.0.dirty.lock().expect("trigger lock poisoned") = false;
   }
 
+  /// Clears the dirty flag, returning whether it was set: a
+  /// [MountTrigger::wait] that never blocks, for a FUSE mount, which
+  /// has no sync loop to wake but must learn of the changes its
+  /// shared snapshots cannot outlive (see
+  /// [crate::filesystem::fuse]).
+  pub fn take_dirty(&self) -> bool {
+    std::mem::take(
+      &mut *self.0.dirty.lock().expect("trigger lock poisoned"),
+    )
+  }
+
   /// Marks this mount dirty directly, waking a concurrent
   /// [MountTrigger::wait]. Used by the local change watcher —
   /// pushed change events route through their interest instead.

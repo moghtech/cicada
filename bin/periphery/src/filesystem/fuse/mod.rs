@@ -1,7 +1,7 @@
 use std::{
   collections::HashMap,
   sync::{
-    Arc, Mutex,
+    Arc, Mutex, Weak,
     atomic::{AtomicU64, Ordering},
   },
   time::{Duration, SystemTime, UNIX_EPOCH},
@@ -51,6 +51,9 @@ pub struct FuseFs {
   /// The next handle number. Never 0: that is the "no handle"
   /// value the root directory is opened with.
   next_handle: AtomicU64,
+  /// The contents snapshot each open file's handles share, see
+  /// [SharedSnapshots].
+  snapshots: SharedSnapshots,
 }
 
 /// One open file, keyed by the handle the kernel passes back on
@@ -59,11 +62,13 @@ pub struct FuseFs {
 /// The kernel reads in chunks (128K typically), and every chunk
 /// used to be a full `FindNode` — a content read Core audits and,
 /// for interpolated mounts, re-resolves — so reading a file cost
-/// one fetch per chunk. The contents are fetched once at `open`
-/// and served from here until `release`: `read` slices them,
-/// `getattr` with a handle sizes from them. A write or truncate on
-/// the inode drops every handle's snapshot (the next read fetches
-/// afresh), and handles opened for writing start without one.
+/// one fetch per chunk. The contents are fetched once at `open`,
+/// or taken from another open handle of the same file (see
+/// [SharedSnapshots]), and served from here until `release`: `read`
+/// slices them, `getattr` with a handle sizes from them. A write or
+/// truncate on the inode drops every handle's snapshot (the next
+/// read fetches afresh), and handles opened for writing start
+/// without one.
 ///
 /// Attribute-only operations without a handle (`lookup`, `getattr`
 /// from `ls -l` / `stat`, the id lookups of `rename` / `unlink`)
@@ -204,12 +209,12 @@ struct PendingSave {
   created: bool,
 }
 
-/// An open handle's contents snapshot: the node's attributes and
-/// its bytes, taken out of the fetched entity so the handle holds
-/// only what `read` and `getattr` serve, in a buffer wiped when
-/// the last handle referencing it closes (or a write drops it).
-/// The kernel keeps its own copy in the page cache after a reply;
-/// that is the host's to protect, like a tmpfs.
+/// An open file's contents snapshot: the node's attributes and its
+/// bytes, taken out of the fetched entity so the handles hold only
+/// what `read` and `getattr` serve, in a buffer wiped when the last
+/// handle referencing it closes (or a write drops it). The kernel
+/// keeps its own copy in the page cache after a reply; that is the
+/// host's to protect, like a tmpfs.
 struct Snapshot {
   attr: fuser::FileAttr,
   /// None when the node exists but its contents could not be
@@ -223,6 +228,108 @@ impl Snapshot {
     Snapshot {
       attr,
       data: node.data.map(|data| Zeroizing::new(data.into_bytes())),
+    }
+  }
+}
+
+/// The contents snapshot of each open file, shared by its handles:
+/// an `open` (or a `read` on a handle holding none) takes the one
+/// another handle of the same inode holds, rather than fetching and
+/// decrypting a copy of its own, one Core content read (audited)
+/// each. Only weak references are kept here, so a snapshot is
+/// dropped, and wiped, once the last handle holding it closes or a
+/// write drops it, and the next open fetches afresh.
+///
+/// A shared snapshot stands until something may have changed the
+/// file: a write through this mount ([FuseFs::invalidate]), or the
+/// change events Core pushes for the filesystem (its environments
+/// too, when interpolated), a reconnect and **Force sync**, all of
+/// which mark `changes` (see [crate::ws::MountTrigger]). Handles
+/// holding it keep reading it, so a reader never sees the contents
+/// switch mid-file; later opens fetch. Nothing is shared while the
+/// device websocket is down (`live`), since no event could then
+/// tell that a snapshot went stale.
+struct SharedSnapshots {
+  inner: Mutex<SharedInner>,
+  changes: crate::ws::MountTrigger,
+  /// Whether change events can reach this mount right now.
+  live: fn() -> bool,
+}
+
+#[derive(Default)]
+struct SharedInner {
+  /// Bumped by every change learned of, so a fetch which started
+  /// before it shares nothing ([SharedSnapshots::publish]).
+  epoch: u64,
+  by_inode: HashMap<u64, Weak<Snapshot>>,
+}
+
+impl SharedSnapshots {
+  fn new(
+    changes: crate::ws::MountTrigger,
+    live: fn() -> bool,
+  ) -> Self {
+    SharedSnapshots {
+      inner: Mutex::default(),
+      changes,
+      live,
+    }
+  }
+
+  fn lock(&self) -> std::sync::MutexGuard<'_, SharedInner> {
+    let mut inner =
+      self.inner.lock().expect("shared snapshots lock poisoned");
+    // A change pushed since the last look: whatever is shared may
+    // be stale.
+    if self.changes.take_dirty() {
+      inner.epoch += 1;
+      inner.by_inode.clear();
+    }
+    inner
+  }
+
+  /// The snapshot another handle of `ino` holds, if it is still
+  /// current and may be shared. Otherwise the epoch to [publish] the
+  /// fresh fetch under.
+  ///
+  /// [publish]: SharedSnapshots::publish
+  fn lookup(&self, ino: u64) -> Result<Arc<Snapshot>, u64> {
+    let inner = self.lock();
+    if (self.live)()
+      && let Some(snapshot) =
+        inner.by_inode.get(&ino).and_then(Weak::upgrade)
+    {
+      return Ok(snapshot);
+    }
+    Err(inner.epoch)
+  }
+
+  /// Shares `snapshot`, fetched under `epoch`, with the opens that
+  /// follow, unless a change came in since the fetch began: its
+  /// contents may predate that change.
+  fn publish(&self, ino: u64, snapshot: &Arc<Snapshot>, epoch: u64) {
+    let mut inner = self.lock();
+    if inner.epoch == epoch && (self.live)() {
+      inner.by_inode.insert(ino, Arc::downgrade(snapshot));
+    }
+  }
+
+  /// A write through this mount changed `ino`.
+  fn invalidate(&self, ino: u64) {
+    let mut inner = self.lock();
+    inner.epoch += 1;
+    inner.by_inode.remove(&ino);
+  }
+
+  /// Forgets `ino` once no handle holds its snapshot any more.
+  fn prune(&self, ino: u64) {
+    let mut inner = self.lock();
+    if inner
+      .by_inode
+      .get(&ino)
+      .is_some_and(|snapshot| snapshot.strong_count() == 0)
+    {
+      inner.by_inode.remove(&ino);
     }
   }
 }
@@ -256,8 +363,7 @@ impl FuseFs {
     }: FilesystemMountOptions,
     ready: &'static crate::ready::Token,
   ) -> anyhow::Result<()> {
-    let uid = uid.unwrap_or_else(|| unsafe { libc::getuid() });
-    let gid = gid.unwrap_or_else(|| unsafe { libc::getgid() });
+    let (uid, gid) = crate::options::owner(uid, gid);
 
     info!(
       "[FUSE] Mounting {name} ({}) to {mountpoint:?} as {uid}:{gid} with envs={}, rw={rw}",
@@ -318,6 +424,10 @@ impl FuseFs {
     ];
     config.acl = fuser::SessionACL::All;
 
+    // The change events the shared snapshots must not outlive: the
+    // filesystem's, and with interpolation its environments'.
+    let changes =
+      crate::ws::register_trigger(Some(id.0.clone()), interpolated);
     let fs = FuseFs {
       api: crate::api(transport),
       filesystem: id,
@@ -338,6 +448,10 @@ impl FuseFs {
       ready,
       handles: Mutex::new(HashMap::new()),
       next_handle: AtomicU64::new(1),
+      snapshots: SharedSnapshots::new(
+        changes,
+        crate::ws::is_connected,
+      ),
     };
 
     // Before mount, make sure any existing mount is cleaned up.
@@ -395,15 +509,15 @@ impl FuseFs {
     item_to_file_attr(item, self.root.uid, self.root.gid)
   }
 
-  /// Registers an open file, with its contents when they were
-  /// fetched (read-only opens), and returns the new handle. A
-  /// handle that already changed the contents (`create`, an
-  /// `open(O_TRUNC)` that truncated) starts `dirty`, though not
-  /// `written`.
+  /// Registers an open file, with its contents snapshot when it
+  /// has one (read-only opens, fetched or shared, see
+  /// [SharedSnapshots]), and returns the new handle. A handle that
+  /// already changed the contents (`create`, an `open(O_TRUNC)` that
+  /// truncated) starts `dirty`, though not `written`.
   fn open_handle(
     &self,
     ino: u64,
-    node: Option<NodeEntity>,
+    snapshot: Option<Arc<Snapshot>>,
     dirty: bool,
     created: bool,
   ) -> fuser::FileHandle {
@@ -412,7 +526,7 @@ impl FuseFs {
       fh,
       OpenFile {
         ino,
-        snapshot: node.map(|node| Arc::new(self.snapshot(node))),
+        snapshot,
         held: None,
         dirty,
         written: false,
@@ -491,8 +605,26 @@ impl FuseFs {
     }
   }
 
-  fn snapshot(&self, node: NodeEntity) -> Snapshot {
-    Snapshot::new(node, self.root.uid, self.root.gid)
+  fn snapshot(&self, node: NodeEntity) -> Arc<Snapshot> {
+    Arc::new(Snapshot::new(node, self.root.uid, self.root.gid))
+  }
+
+  /// The contents snapshot of `ino` another open handle shares (see
+  /// [SharedSnapshots]), or else the one `fetch` produces, shared
+  /// from now on.
+  fn shared_snapshot<E>(
+    &self,
+    ino: u64,
+    fetch: impl FnOnce() -> Result<Arc<Snapshot>, E>,
+  ) -> Result<Arc<Snapshot>, E> {
+    match self.snapshots.lookup(ino) {
+      Ok(shared) => Ok(shared),
+      Err(epoch) => {
+        let snapshot = fetch()?;
+        self.snapshots.publish(ino, &snapshot, epoch);
+        Ok(snapshot)
+      }
+    }
   }
 
   /// The contents snapshot of an open handle, if it holds one.
@@ -508,27 +640,26 @@ impl FuseFs {
       .and_then(|open| open.snapshot.clone())
   }
 
-  /// Stores freshly fetched contents on an open handle (a handle
-  /// opened for writing, or one whose snapshot a write dropped).
-  /// Unknown handles (the root's 0) are left alone.
-  fn cache_snapshot(
+  /// Keeps a snapshot on an open handle which had none (opened for
+  /// writing, or its snapshot dropped by a write since). Unknown
+  /// handles (the root's 0) are left alone.
+  fn attach_snapshot(
     &self,
     fh: fuser::FileHandle,
-    node: NodeEntity,
-  ) -> Arc<Snapshot> {
-    let snapshot = Arc::new(self.snapshot(node));
+    snapshot: Arc<Snapshot>,
+  ) {
     if let Some(open) = self
       .handles
       .lock()
       .expect("handles lock poisoned")
       .get_mut(&fh.0)
     {
-      open.snapshot = Some(snapshot.clone());
+      open.snapshot = Some(snapshot);
     }
-    snapshot
   }
 
-  /// Drops every handle's snapshot of `ino`: its contents changed.
+  /// Drops every handle's snapshot of `ino`, and stops sharing it:
+  /// its contents changed.
   fn invalidate(&self, ino: u64) {
     for open in self
       .handles
@@ -540,6 +671,7 @@ impl FuseFs {
         open.snapshot = None;
       }
     }
+    self.snapshots.invalidate(ino);
   }
 
   /// Takes the tail held back on `fh` (see [HeldTail]), with the
@@ -635,11 +767,17 @@ impl FuseFs {
   }
 
   fn close_handle(&self, fh: fuser::FileHandle) {
-    self
+    let closed = self
       .handles
       .lock()
       .expect("handles lock poisoned")
       .remove(&fh.0);
+    // Its snapshot (dropped with it) may have been the file's last.
+    if let Some(closed) = closed {
+      let ino = closed.ino;
+      drop(closed);
+      self.snapshots.prune(ino);
+    }
   }
 }
 
@@ -775,7 +913,176 @@ mod tests {
       ready: crate::ready::Token::new("test".into()),
       handles: Mutex::new(HashMap::new()),
       next_handle: AtomicU64::new(1),
+      snapshots: SharedSnapshots::new(
+        crate::ws::unregistered_trigger(),
+        || true,
+      ),
     }
+  }
+
+  /// A contents snapshot of file `ino` holding `data`.
+  fn test_snapshot(ino: u64, data: &str) -> Arc<Snapshot> {
+    Arc::new(Snapshot {
+      attr: file_attr(
+        ino,
+        NodeKind::File,
+        None,
+        data.len() as u64,
+        Default::default(),
+        Default::default(),
+        0,
+        0,
+      ),
+      data: Some(Zeroizing::new(data.as_bytes().to_vec())),
+    })
+  }
+
+  /// Opens of a file share one snapshot (one Core read, one
+  /// decrypted copy) while a handle holds it. Once the last one
+  /// closes it is gone, wiped, and the next open fetches.
+  #[test]
+  fn opens_of_a_file_share_one_snapshot() {
+    let fs = fuse_fs(1);
+    let fetches = std::cell::Cell::new(0);
+    let fetch = || {
+      fetches.set(fetches.get() + 1);
+      Ok::<_, ()>(test_snapshot(5, "v1"))
+    };
+    let first = fs.shared_snapshot(5, fetch).unwrap();
+    let a = fs.open_handle(5, Some(first.clone()), false, false);
+    let second = fs.shared_snapshot(5, fetch).unwrap();
+    assert!(Arc::ptr_eq(&first, &second));
+    assert_eq!(fetches.get(), 1);
+    let b = fs.open_handle(5, Some(second), false, false);
+    // Another file has its own.
+    let other = fs
+      .shared_snapshot(6, || Ok::<_, ()>(test_snapshot(6, "x")))
+      .unwrap();
+    assert!(!Arc::ptr_eq(&first, &other));
+
+    // Closing one handle leaves it shared by the other.
+    fs.close_handle(a);
+    assert!(Arc::ptr_eq(
+      &fs.shared_snapshot(5, fetch).unwrap(),
+      &first
+    ));
+    assert_eq!(fetches.get(), 1);
+    // The last close drops it: the next open fetches.
+    let weak = Arc::downgrade(&first);
+    drop(first);
+    fs.close_handle(b);
+    assert!(weak.upgrade().is_none());
+    assert!(
+      !fs.snapshots.inner.lock().unwrap().by_inode.contains_key(&5)
+    );
+    fs.shared_snapshot(5, fetch).unwrap();
+    assert_eq!(fetches.get(), 2);
+  }
+
+  /// A write through the mount ends the sharing: the file's handles
+  /// drop their snapshot (their next read fetches), so does the next
+  /// open, and a fetch a write lands during shares nothing, its
+  /// contents maybe predating the write.
+  #[test]
+  fn a_write_stops_sharing_the_snapshot() {
+    let fs = fuse_fs(1);
+    let shared = fs
+      .shared_snapshot(5, || Ok::<_, ()>(test_snapshot(5, "v1")))
+      .unwrap();
+    let fh = fs.open_handle(5, Some(shared), false, false);
+    fs.invalidate(5);
+    assert!(fs.handle_snapshot(fh).is_none());
+    let fetched = std::cell::Cell::new(0);
+    let fetch = || {
+      fetched.set(fetched.get() + 1);
+      Ok::<_, ()>(test_snapshot(5, "v2"))
+    };
+    let fresh = fs.shared_snapshot(5, fetch).unwrap();
+    fs.attach_snapshot(fh, fresh);
+    assert_eq!(fetched.get(), 1);
+    // Shared again from there.
+    fs.shared_snapshot(5, fetch).unwrap();
+    assert_eq!(fetched.get(), 1);
+
+    let straddling = fs
+      .shared_snapshot(7, || {
+        fs.invalidate(7);
+        Ok::<_, ()>(test_snapshot(7, "maybe stale"))
+      })
+      .unwrap();
+    let held = fs.open_handle(7, Some(straddling), false, false);
+    assert!(fs.shared_snapshot(7, || Err(())).is_err());
+    fs.close_handle(held);
+    fs.close_handle(fh);
+  }
+
+  /// A change Core pushes for the filesystem (or a reconnect, or
+  /// Force sync, which mark the mount's trigger the same way) ends
+  /// the sharing too, as for a fetch it arrives during. The handles
+  /// reading the old snapshot keep it, so no reader sees the
+  /// contents switch mid-file.
+  #[test]
+  fn a_change_event_stops_sharing_snapshots() {
+    let fs = fuse_fs(1);
+    let old = fs
+      .shared_snapshot(5, || Ok::<_, ()>(test_snapshot(5, "v1")))
+      .unwrap();
+    let fh = fs.open_handle(5, Some(old.clone()), false, false);
+    fs.snapshots.changes.wake();
+    let fetched = std::cell::Cell::new(0);
+    let new = fs
+      .shared_snapshot(5, || {
+        fetched.set(fetched.get() + 1);
+        Ok::<_, ()>(test_snapshot(5, "v2"))
+      })
+      .unwrap();
+    assert_eq!(fetched.get(), 1);
+    assert!(!Arc::ptr_eq(&old, &new));
+    // The open handle reads on what it opened with.
+    assert!(Arc::ptr_eq(&fs.handle_snapshot(fh).unwrap(), &old));
+    // The fresh snapshot is the one shared now.
+    let reopened = fs.open_handle(5, Some(new.clone()), false, false);
+    assert!(Arc::ptr_eq(
+      &fs.shared_snapshot(5, || Err(())).unwrap(),
+      &new
+    ));
+
+    let straddling = fs
+      .shared_snapshot(6, || {
+        fs.snapshots.changes.wake();
+        Ok::<_, ()>(test_snapshot(6, "maybe stale"))
+      })
+      .unwrap();
+    let held = fs.open_handle(6, Some(straddling), false, false);
+    assert!(fs.shared_snapshot(6, || Err(())).is_err());
+    for handle in [fh, reopened, held] {
+      fs.close_handle(handle);
+    }
+  }
+
+  /// While the device websocket is down, no event could tell that a
+  /// snapshot went stale: nothing is shared, every open fetches.
+  #[test]
+  fn nothing_is_shared_without_change_events() {
+    let mut fs = fuse_fs(1);
+    fs.snapshots =
+      SharedSnapshots::new(crate::ws::unregistered_trigger(), || {
+        false
+      });
+    let first = fs
+      .shared_snapshot(5, || Ok::<_, ()>(test_snapshot(5, "v1")))
+      .unwrap();
+    let fh = fs.open_handle(5, Some(first.clone()), false, false);
+    let fetched = std::cell::Cell::new(false);
+    let second = fs
+      .shared_snapshot(5, || {
+        fetched.set(true);
+        Ok::<_, ()>(test_snapshot(5, "v1"))
+      })
+      .unwrap();
+    assert!(fetched.get());
+    assert!(!Arc::ptr_eq(&first, &second));
+    fs.close_handle(fh);
   }
 
   #[test]

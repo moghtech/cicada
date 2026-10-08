@@ -17,11 +17,14 @@ use std::{
 use anyhow::Context as _;
 use cicada_client::entities::node::{NodeId, NodeKind};
 
-use super::{
-  BASE_FILE_SUFFIX, Node, Remote, RemoteNode, RemoteTree,
-  fs::{Dir, hidden_name, is_symlink_error},
+use super::{BASE_FILE_SUFFIX, Node, Remote, RemoteNode, RemoteTree};
+use crate::{
+  filesystem::{
+    NAME_MAX,
+    safe::{Dir, hidden_name, is_symlink_error},
+  },
+  options::FilesystemMountOptions,
 };
-use crate::{filesystem::NAME_MAX, options::FilesystemMountOptions};
 
 /// Appended to the base file's name for the temp file it is
 /// written to before the rename into place (see [save_base]).
@@ -219,6 +222,11 @@ fn read_base(path: &Path) -> anyhow::Result<Option<Vec<u8>>> {
       }
       Err(e) => return Err(e.into()),
     };
+  if !file.metadata()?.is_file() {
+    return Err(anyhow::anyhow!(
+      "sync state is not a regular file, ignoring"
+    ));
+  }
   let mut bytes = Vec::new();
   file.read_to_end(&mut bytes)?;
   Ok(Some(bytes))
@@ -425,6 +433,18 @@ mod tests {
         .is_file()
     );
     assert_eq!(std::fs::read(root.join("elsewhere")).unwrap(), b"{}");
+
+    // Nor does a FIFO planted there hang the start.
+    std::fs::remove_file(root.join(".cicada-base")).unwrap();
+    let fifo = std::ffi::CString::new(
+      root
+        .join(".cicada-base")
+        .into_os_string()
+        .into_encoded_bytes(),
+    )
+    .unwrap();
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    assert!(load_base(&options).is_none());
 
     std::fs::remove_dir_all(&root).unwrap();
   }

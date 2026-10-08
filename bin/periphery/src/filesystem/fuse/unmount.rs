@@ -53,8 +53,19 @@ pub fn unmount(
       .stdout(std::process::Stdio::null())
       .stderr(std::process::Stdio::null());
   };
-  let mut child = child.spawn()?;
-  let timeout = Duration::from_secs(2);
+  wait_or_kill(child.spawn()?, Duration::from_secs(2))
+}
+
+/// Waits up to `timeout` for `child` to exit, then kills it and
+/// leaves it to a thread to reap once gone: unwaited, it would stay
+/// a zombie for the life of the process (periphery is PID 1 in its
+/// images, where nothing else reaps), and one stuck in the kernel
+/// (a hung FUSE mount) only dies when that call returns, which the
+/// shutdown must not wait on.
+fn wait_or_kill(
+  mut child: std::process::Child,
+  timeout: Duration,
+) -> std::io::Result<std::process::ExitStatus> {
   let start = std::time::Instant::now();
   loop {
     if let Some(status) = child.try_wait()? {
@@ -62,11 +73,40 @@ pub fn unmount(
     }
     if start.elapsed() >= timeout {
       let _ = child.kill();
+      std::thread::spawn(move || child.wait());
       return Err(std::io::Error::new(
         std::io::ErrorKind::TimedOut,
-        "fusermount3 timed out after 2s",
+        format!("fusermount3 timed out after {timeout:?}"),
       ));
     }
     std::thread::sleep(Duration::from_millis(50));
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  /// A timed out fusermount3 is killed, and reaped once gone: left
+  /// unwaited, it stayed a zombie for the life of the process
+  /// (periphery is PID 1 in its images, where nothing else reaps).
+  #[test]
+  fn a_timed_out_child_is_reaped() {
+    let child = std::process::Command::new("sleep")
+      .arg("30")
+      .spawn()
+      .unwrap();
+    let proc = format!("/proc/{}", child.id());
+    let e =
+      wait_or_kill(child, Duration::from_millis(100)).unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
+    let start = std::time::Instant::now();
+    while Path::new(&proc).exists() {
+      assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "{proc} was never reaped"
+      );
+      std::thread::sleep(Duration::from_millis(20));
+    }
   }
 }

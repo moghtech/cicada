@@ -7,7 +7,7 @@ use std::{
   path::{Path, PathBuf},
 };
 
-use crate::filesystem::tmpfs::sync::WriteOutcome;
+use crate::filesystem::safe::WriteOutcome;
 
 /// The changes made to a mount's target since the hooks last heard
 /// of it, recorded by the writers (env file, secret directory, tmpfs

@@ -1,7 +1,7 @@
 //! Executing a plan against Cicada: the push side of an rw sync.
 
 use std::{
-  collections::HashMap,
+  collections::{HashMap, HashSet},
   path::{Path, PathBuf},
 };
 
@@ -101,6 +101,25 @@ fn refused_as_too_large(
   true
 }
 
+/// The contents of the file at `rel` as text: Cicada stores files
+/// as UTF-8. Anything else (a database, a compiled file the app
+/// writes into the mount) is left where it is — local, unpushed —
+/// with a warning naming it, like an oversized file
+/// ([fits_in_one_request]): pushed, it would fail again on every
+/// retry, failing the whole pass, the pull included.
+fn text(rel: &Path, data: Vec<u8>) -> Option<String> {
+  match String::from_utf8(data) {
+    Ok(text) => Some(text),
+    Err(e) => {
+      warn!(
+        "Not pushing {rel:?} to Cicada: its contents are not UTF-8 text ({}), which Cicada cannot store | the file stays on this device only",
+        e.utf8_error()
+      );
+      None
+    }
+  }
+}
+
 /// The size of `request` as JSON, which is what goes over the
 /// wire: escaping can make it several times the raw contents (a
 /// `"` is two bytes, a control character six).
@@ -148,6 +167,20 @@ fn resolve_parent(
   }
 }
 
+/// What [execute] did with a plan.
+#[derive(Debug, Default)]
+pub(super) struct PushOutcome {
+  /// Whether any change reached Cicada (the remote tree is then
+  /// fetched again).
+  pub(super) pushed: bool,
+  /// The new local files the push left where they are, unpushed
+  /// (too large for one request, or contents Cicada cannot store).
+  /// Not in Cicada, they must survive the prune that follows: they
+  /// stay on this device only, and are tried (and warned about)
+  /// again on every pass.
+  pub(super) left_local: HashSet<PathBuf>,
+}
+
 #[instrument(
   "TmpfsPush",
   skip_all,
@@ -157,7 +190,8 @@ pub(super) fn execute(
   options: &FilesystemMountOptions,
   remote: &RemoteTree,
   ops: Vec<Op>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<PushOutcome> {
+  let mut outcome = PushOutcome::default();
   // Inodes of folders created in this pass,
   // so their children can be created under them.
   let mut created = HashMap::<PathBuf, u64>::new();
@@ -168,13 +202,13 @@ pub(super) fn execute(
         let parent = resolve_parent(&rel, remote, &created)?;
         let data = match node.kind {
           NodeKind::Folder => None,
-          NodeKind::File => {
-            Some(String::from_utf8(node.data).with_context(|| {
-              format!(
-                "Cannot push {rel:?}, contents are not valid UTF-8"
-              )
-            })?)
-          }
+          NodeKind::File => match text(&rel, node.data) {
+            Some(text) => Some(text),
+            None => {
+              outcome.left_local.insert(rel);
+              continue;
+            }
+          },
         };
         let name = rel
           .file_name()
@@ -193,6 +227,7 @@ pub(super) fn execute(
           ..Default::default()
         };
         if !fits_in_one_request(options.transport, &rel, &request) {
+          outcome.left_local.insert(rel);
           continue;
         }
         info!("Creating {rel:?} in Cicada");
@@ -203,6 +238,7 @@ pub(super) fn execute(
           Err(e)
             if refused_as_too_large(options.transport, &rel, &e) =>
           {
+            outcome.left_local.insert(rel);
             continue;
           }
           Err(e) => {
@@ -211,12 +247,13 @@ pub(super) fn execute(
             );
           }
         };
+        outcome.pushed = true;
         created.insert(rel, entity.inode);
       }
       Op::UpdateData { rel, id, data } => {
-        let data = String::from_utf8(data).with_context(|| {
-          format!("Cannot push {rel:?}, contents are not valid UTF-8")
-        })?;
+        let Some(data) = text(&rel, data) else {
+          continue;
+        };
         let request = UpdateNodeData {
           id,
           data,
@@ -229,7 +266,7 @@ pub(super) fn execute(
         }
         info!("Updating {rel:?} contents in Cicada");
         match crate::api(options.transport).write(request) {
-          Ok(_) => {}
+          Ok(_) => outcome.pushed = true,
           Err(e)
             if refused_as_too_large(options.transport, &rel, &e) => {}
           Err(e) => {
@@ -250,6 +287,7 @@ pub(super) fn execute(
           .with_context(|| {
             format!("Failed to update {rel:?} permissions")
           })?;
+        outcome.pushed = true;
       }
       Op::Delete { rel, id } => {
         info!("Deleting {rel:?} in Cicada");
@@ -261,11 +299,12 @@ pub(super) fn execute(
             environments: options.environments.clone(),
           })
           .with_context(|| format!("Failed to delete {rel:?}"))?;
+        outcome.pushed = true;
       }
     }
   }
 
-  Ok(())
+  Ok(outcome)
 }
 
 #[cfg(test)]
@@ -355,6 +394,47 @@ mod tests {
     let other = anyhow::anyhow!("no")
       .context(cicada_client::reqwest::StatusCode::BAD_REQUEST);
     assert!(!refused_as_too_large(Transport::Http, rel, &other));
+  }
+
+  /// Contents that are not UTF-8 (a sqlite database, a `.pyc` the
+  /// app writes into an rw mount) cannot be stored in Cicada. Such a
+  /// file is left local with a warning, like an oversized one, and
+  /// the rest of the plan goes through: failing the whole plan would
+  /// fail every pass, the pull included, for as long as the file is
+  /// there.
+  #[test]
+  fn contents_cicada_cannot_store_are_left_local() {
+    let options = super::super::test_support::options(PathBuf::from(
+      "/nonexistent",
+    ));
+    let remote = RemoteTree {
+      root_inode: 1,
+      nodes: HashMap::from([(
+        PathBuf::from("text.txt"),
+        remote(super::super::test_support::file(0o644, "text"), 2),
+      )]),
+    };
+    let ops = vec![
+      Op::Create {
+        rel: PathBuf::from("app.db"),
+        node: super::super::Node::file(0o644, vec![0xff, 0xfe]),
+      },
+      Op::UpdateData {
+        rel: PathBuf::from("text.txt"),
+        id: cicada_client::entities::node::NodeId("id-2".into()),
+        data: vec![0xff],
+      },
+    ];
+    let outcome = execute(&options, &remote, ops).unwrap();
+    // Nothing reached Cicada: no need to fetch it again.
+    assert!(!outcome.pushed);
+    // The new file must survive the prune after the push. The edit
+    // of a file Cicada has needs no such care: prune keeps a path
+    // Cicada has.
+    assert_eq!(
+      outcome.left_local,
+      HashSet::from([PathBuf::from("app.db")])
+    );
   }
 
   #[test]

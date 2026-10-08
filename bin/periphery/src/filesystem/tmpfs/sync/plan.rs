@@ -3,18 +3,18 @@
 //! decides what to push.
 
 use std::{
-  collections::{BTreeSet, HashMap},
+  collections::{BTreeSet, HashMap, HashSet},
   path::{Path, PathBuf},
 };
 
 use anyhow::Context as _;
-use cicada_client::entities::node::NodeId;
+use cicada_client::entities::node::{NodeId, NodeKind};
 
 use super::{
-  Node, RemoteNode, RemoteTree,
-  fs::{Dir, Kind, read_file},
-  is_base_file, is_move_tmp, is_scratch, same_opt,
+  Node, RemoteNode, RemoteTree, is_base_file, is_move_tmp,
+  is_scratch, same_opt,
 };
+use crate::filesystem::safe::{Dir, Kind, MAX_DEPTH, read_file};
 
 /// The single file target at `path`, if there is a regular file
 /// there (a symlink is never read through).
@@ -31,15 +31,17 @@ pub(super) fn scan_local_file(
 /// Everything below the mount root, read through descriptors so a
 /// symlink planted by the mount user (to `/etc/shadow`, say) is
 /// never followed — and so never pushed to Cicada as an "edit".
+/// Nothing below [MAX_DEPTH] levels is read, nor pushed.
 #[instrument("TmpfsScanLocal", skip_all)]
 pub(super) fn scan_local(
   root: &Dir,
 ) -> anyhow::Result<HashMap<PathBuf, Node>> {
   use std::os::unix::fs::MetadataExt as _;
   let mut local = HashMap::new();
+  // With the depth of the directory's entries.
   let mut stack =
-    vec![(PathBuf::new(), root.open_dir(Path::new(""))?)];
-  while let Some((rel_dir, dir)) = stack.pop() {
+    vec![(PathBuf::new(), root.open_dir(Path::new(""))?, 1)];
+  while let Some((rel_dir, dir, depth)) = stack.pop() {
     let entries = dir.entries().with_context(|| {
       format!("Failed to read directory {rel_dir:?}")
     })?;
@@ -57,6 +59,8 @@ pub(super) fn scan_local(
             dir.open_dir(Path::new(&name)).with_context(|| {
               format!("Failed to open directory {rel:?}")
             })?;
+          // Every permission bit, as apply sets them (see
+          // read_file).
           let perm = child
             .as_file()
             .metadata()
@@ -64,8 +68,14 @@ pub(super) fn scan_local(
               format!("Failed to read metadata of {rel:?}")
             })?
             .mode()
-            & 0o777;
-          stack.push((rel.clone(), child));
+            & 0o7777;
+          if depth < MAX_DEPTH {
+            stack.push((rel.clone(), child, depth + 1));
+          } else {
+            warn!(
+              "Not syncing below {rel:?}: nested deeper than {MAX_DEPTH} directories"
+            );
+          }
           local.insert(rel, Node::folder(perm));
         }
         Ok(Kind::File) => {
@@ -117,6 +127,13 @@ pub(super) enum Op {
 /// base. Returns the operations which bring Cicada up to date with
 /// local changes. Creates / updates come parents first, deletes come
 /// children first.
+///
+/// Where Cicada's version is kept, nothing below it is pushed either
+/// when the push would contradict it: a local kind change (file <->
+/// folder) takes its subtree with it, and nothing is created in a
+/// folder Cicada does not have (deleted there, or a file). Either
+/// would delete Cicada's files under a folder kept, or be refused
+/// on every pass before anything is pulled.
 #[instrument(
   "TmpfsPlan",
   skip_all,
@@ -141,11 +158,28 @@ pub(super) fn plan(
 
   let mut ops = Vec::new();
   let mut deletes = Vec::new();
+  // Paths not pushed with everything below them: a local kind
+  // change, or a path created in a folder Cicada does not have.
+  let mut not_pushed = HashSet::<PathBuf>::new();
+  // Folders this plan creates, for the creates below them.
+  let mut new_folders = HashSet::<PathBuf>::new();
 
   for (_, rel) in paths {
     let b = base.get(&rel).map(|b| &b.node);
     let l = local.get(&rel);
     let r = remote.nodes.get(&rel);
+    if rel
+      .ancestors()
+      .skip(1)
+      .any(|ancestor| not_pushed.contains(ancestor))
+    {
+      continue;
+    }
+    if let (Some(l), Some(b)) = (l, b)
+      && l.kind != b.kind
+    {
+      not_pushed.insert(rel.clone());
+    }
     if r.is_some_and(|r| r.unfetched) {
       // Cicada's contents are unknown (see RemoteNode::unfetched):
       // a local change there would overwrite whatever they are,
@@ -174,10 +208,28 @@ pub(super) fn plan(
         id: r.id.clone(),
       }),
       (None, None) => {}
-      (Some(l), None) => ops.push(Op::Create {
-        rel,
-        node: l.clone(),
-      }),
+      (Some(l), None) => {
+        let parent = rel.parent().unwrap_or(Path::new(""));
+        let in_a_folder = parent.as_os_str().is_empty()
+          || new_folders.contains(parent)
+          || remote.nodes.get(parent).is_some_and(|parent| {
+            parent.node.kind == NodeKind::Folder
+          });
+        if !in_a_folder {
+          warn!(
+            "Conflict: {rel:?} was created locally in a folder Cicada does not have (deleted there, or a file) | keeping the Cicada version"
+          );
+          not_pushed.insert(rel);
+          continue;
+        }
+        if l.kind == NodeKind::Folder {
+          new_folders.insert(rel.clone());
+        }
+        ops.push(Op::Create {
+          rel,
+          node: l.clone(),
+        })
+      }
       (Some(l), Some(r)) => {
         if l.kind != r.node.kind {
           warn!(
@@ -368,6 +420,89 @@ mod tests {
       ]),
     };
     assert!(plan(&base, &local, &remote).is_empty());
+  }
+
+  /// A local kind change (file <-> folder) is never pushed, Cicada's
+  /// version is kept: nor is anything below it. A folder the mount
+  /// replaced with a file used to push the deletion of every file
+  /// Cicada had in it; a file replaced with a folder, the creation
+  /// of files under one of Cicada's files, refused (400) on every
+  /// pass before anything was pulled.
+  #[test]
+  fn plan_pushes_nothing_below_a_local_kind_change() {
+    let tree = |nodes: Vec<(&str, RemoteNode)>| RemoteTree {
+      root_inode: 1,
+      nodes: nodes
+        .into_iter()
+        .map(|(rel, node)| (PathBuf::from(rel), node))
+        .collect(),
+    };
+    let local = |nodes: Vec<(&str, Node)>| {
+      nodes
+        .into_iter()
+        .map(|(rel, node)| (PathBuf::from(rel), node))
+        .collect::<HashMap<_, _>>()
+    };
+
+    // Folder -> file.
+    let synced = || {
+      tree(vec![
+        ("d", remote(folder(), 2)),
+        ("d/a", remote(file(0o644, "a"), 3)),
+      ])
+    };
+    let ops = plan(
+      &synced().nodes,
+      &local(vec![("d", file(0o644, "now a file"))]),
+      &synced(),
+    );
+    assert!(ops.is_empty(), "{ops:?}");
+
+    // File -> folder.
+    let synced = || tree(vec![("d", remote(file(0o644, "d"), 2))]);
+    let ops = plan(
+      &synced().nodes,
+      &local(vec![
+        ("d", folder()),
+        ("d/x", file(0o644, "x")),
+        ("d/sub", folder()),
+        ("d/sub/y", file(0o644, "y")),
+      ]),
+      &synced(),
+    );
+    assert!(ops.is_empty(), "{ops:?}");
+  }
+
+  /// Nothing is created in a folder Cicada does not have: deleted
+  /// there, or turned into a file, while the mount added to it. The
+  /// create would be refused on every pass (no such folder, or a
+  /// file), before anything was pulled; Cicada wins instead, as in
+  /// any conflict.
+  #[test]
+  fn plan_creates_nothing_in_a_folder_cicada_does_not_have() {
+    let base =
+      HashMap::from([(PathBuf::from("d"), remote(folder(), 2))]);
+    let local = HashMap::from([
+      (PathBuf::from("d"), folder()),
+      (PathBuf::from("d/new"), file(0o644, "new")),
+      (PathBuf::from("d/sub"), folder()),
+      (PathBuf::from("d/sub/x"), file(0o644, "x")),
+    ]);
+    let deleted = RemoteTree {
+      root_inode: 1,
+      nodes: HashMap::new(),
+    };
+    let ops = plan(&base, &local, &deleted);
+    assert!(ops.is_empty(), "{ops:?}");
+    let now_a_file = RemoteTree {
+      root_inode: 1,
+      nodes: HashMap::from([(
+        PathBuf::from("d"),
+        remote(file(0o644, "d"), 2),
+      )]),
+    };
+    let ops = plan(&base, &local, &now_a_file);
+    assert!(ops.is_empty(), "{ops:?}");
   }
 
   /// A file too large to fetch has unknown contents in Cicada:

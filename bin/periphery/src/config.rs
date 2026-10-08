@@ -3,8 +3,12 @@ use std::{path::PathBuf, sync::OnceLock, time::Duration};
 use cicada_client::{
   api::read::ListFilesystems,
   entities::config::{
-    logger::{LogConfig, LogLevel},
-    periphery::{Env, PeripheryConfig, sanitize_hook_spec},
+    IgnoredEnvVar, default_config_keywords, env_list,
+    logger::{LogEnv, LogLevel},
+    periphery::{
+      ENV_ALIASES, Env, PeripheryConfig, sanitize_hook_spec,
+    },
+    resolve_env_aliases,
   },
 };
 use colored::Colorize;
@@ -185,10 +189,9 @@ pub fn periphery_config() -> &'static PeripheryConfig {
   static PERIPHERY_CONFIG: OnceLock<PeripheryConfig> =
     OnceLock::new();
   PERIPHERY_CONFIG.get_or_init(|| {
-    let env: Env = envy::from_env()
-      .expect("failed to parse cicada periphery environment");
+    let (env, log_env) = read_env(std::env::vars());
 
-    let config_paths = env.cicada_config_paths;
+    let config_paths = &env.cicada_config_paths;
 
     let config = if config_paths.is_empty() {
       println!(
@@ -202,15 +205,14 @@ pub fn periphery_config() -> &'static PeripheryConfig {
           .iter()
           .map(PathBuf::as_path)
           .collect::<Vec<_>>(),
-        match_wildcards: &env
-          .cicada_config_keywords
+        match_wildcards: &config_keywords(&env)
           .iter()
           .map(String::as_str)
           .collect::<Vec<_>>(),
         include_file_name: ".cicadainclude",
         merge_nested: env.cicada_merge_nested_config,
         extend_array: env.cicada_extend_config_arrays,
-        debug_print: env
+        debug_print: log_env
           .cicada_logging_level
           .map(|level| {
             matches!(level, LogLevel::Debug | LogLevel::Trace)
@@ -221,128 +223,141 @@ pub fn periphery_config() -> &'static PeripheryConfig {
       .expect("failed at parsing config from paths")
     };
 
-    PeripheryConfig {
-      core_address: core_address_from_env(
-        env.cicada_core_address,
-        env.cicada_address,
-      )
-      .unwrap_or(config.core_address),
-      core_tls_insecure_skip_verify: env
-        .cicada_core_tls_insecure_skip_verify
-        .unwrap_or(config.core_tls_insecure_skip_verify),
-      core_connect_timeout_secs: env
-        .cicada_core_connect_timeout_secs
-        .unwrap_or(config.core_connect_timeout_secs),
-      core_request_timeout_secs: env
-        .cicada_core_request_timeout_secs
-        .unwrap_or(config.core_request_timeout_secs),
-      default_transport: env
-        .cicada_default_transport
-        .unwrap_or(config.default_transport),
-      ws_silence_timeout_secs: env
-        .cicada_ws_silence_timeout_secs
-        .unwrap_or(config.ws_silence_timeout_secs),
-      ws_reconnect_max_backoff_secs: env
-        .cicada_ws_reconnect_max_backoff_secs
-        .unwrap_or(config.ws_reconnect_max_backoff_secs),
-      sync_debounce_ms: env
-        .cicada_sync_debounce_ms
-        .unwrap_or(config.sync_debounce_ms),
-      hook_debounce_ms: env
-        .cicada_hook_debounce_ms
-        .unwrap_or(config.hook_debounce_ms),
-      private_key: maybe_read_item_from_file(
-        env.cicada_private_key_file,
-        env.cicada_private_key,
-      )
-      .unwrap_or(config.private_key),
-      recovery_key: maybe_read_item_from_file(
-        env.cicada_recovery_key_file,
-        env.cicada_recovery_key,
-      )
-      .or(config.recovery_key),
-      onboarding_key: maybe_read_item_from_file(
-        env.cicada_onboarding_key_file,
-        env.cicada_onboarding_key,
-      )
-      .or(config.onboarding_key),
-      device_name: env
-        .cicada_device_name
-        .unwrap_or(config.device_name),
-      device_cidr_whitelist: normalize_cidr_whitelist(
-        env
-          .cicada_device_cidr_whitelist
-          .unwrap_or(config.device_cidr_whitelist),
-      ),
-      key_rotation_interval: env
-        .cicada_key_rotation_interval
-        .unwrap_or(config.key_rotation_interval),
-      default_mount_root: env
-        .cicada_default_mount_root
-        .unwrap_or(config.default_mount_root),
-      default_mount_root_perm: env
-        .cicada_default_mount_root_perm
-        .unwrap_or(config.default_mount_root_perm),
-      default_mount_root_user: env
-        .cicada_default_mount_root_user
-        .unwrap_or(config.default_mount_root_user),
-      default_mount_root_group: env
-        .cicada_default_mount_root_group
-        .unwrap_or(config.default_mount_root_group),
-      ready_marker: env
-        .cicada_ready_marker
-        .unwrap_or(config.ready_marker),
-      auto_shutdown: env
-        .cicada_auto_shutdown
-        .unwrap_or(config.auto_shutdown),
-      default_sync_interval: env
-        .cicada_default_sync_interval
-        .unwrap_or(config.default_sync_interval),
-      filesystems: env
-        .cicada_filesystems
-        .unwrap_or(config.filesystems),
-      environments: env
-        .cicada_environments
-        .unwrap_or(config.environments),
-      hooks: env.cicada_hooks.unwrap_or(config.hooks),
-      docker_host: env
-        .cicada_docker_host
-        .unwrap_or(config.docker_host),
-      logging: LogConfig {
-        level: env
-          .cicada_logging_level
-          .unwrap_or(config.logging.level),
-        stdio: env
-          .cicada_logging_stdio
-          .unwrap_or(config.logging.stdio),
-        pretty: env
-          .cicada_logging_pretty
-          .unwrap_or(config.logging.pretty),
-        location: env
-          .cicada_logging_location
-          .unwrap_or(config.logging.location),
-        ansi: env.cicada_logging_ansi.unwrap_or(config.logging.ansi),
-        timestamps: env
-          .cicada_logging_timestamps
-          .unwrap_or(config.logging.timestamps),
-        otlp_endpoint: env
-          .cicada_logging_otlp_endpoint
-          .unwrap_or(config.logging.otlp_endpoint),
-        opentelemetry_service_name: env
-          .cicada_logging_opentelemetry_service_name
-          .unwrap_or(config.logging.opentelemetry_service_name),
-        opentelemetry_scope_name: env
-          .cicada_logging_opentelemetry_scope_name
-          .unwrap_or(config.logging.opentelemetry_scope_name),
-      },
-      pretty_startup_config: env
-        .cicada_pretty_startup_config
-        .unwrap_or(config.pretty_startup_config),
-      unsafe_unsanitized_startup_config: env
-        .cicada_unsafe_unsanitized_startup_config
-        .unwrap_or(config.unsafe_unsanitized_startup_config),
-    }
+    apply_env_overrides(env, &log_env, config)
   })
+}
+
+/// Periphery's variables among `vars`, and the logging ones it
+/// shares with Core. A field set under both of its names (an alias
+/// and the canonical one) is read under one, with a warning
+/// ([resolve_env_aliases]), rather than fail the environment.
+fn read_env(
+  vars: impl IntoIterator<Item = (String, String)>,
+) -> (Env, LogEnv) {
+  let (vars, ignored) = resolve_env_aliases(vars, ENV_ALIASES);
+  for IgnoredEnvVar { used, ignored } in ignored {
+    // Before logger init: printed like the other startup notes.
+    println!(
+      "{}: Both {used} and {ignored} are set, using {used} and ignoring {ignored}",
+      "WARN".yellow(),
+    );
+  }
+  let env = envy::from_iter(vars.clone())
+    .expect("failed to parse cicada periphery environment");
+  let log_env = envy::from_iter(vars)
+    .expect("failed to parse cicada periphery logging environment");
+  (env, log_env)
+}
+
+/// `CICADA_CONFIG_KEYWORDS`, its entries trimmed ([env_list]). Left
+/// blank it counts as unset, the default patterns, rather than as
+/// one matching no file.
+fn config_keywords(env: &Env) -> Vec<String> {
+  env_list(Some(env.cicada_config_keywords.clone()))
+    .unwrap_or_else(default_config_keywords)
+}
+
+/// The config with the environment's overrides applied: each set
+/// variable replaces its field, and a `_FILE` variant (a path to a
+/// file holding the value, or for the private key the key file
+/// itself, see [private_key_from_env]) takes precedence over the
+/// plain variable. A list variable's entries are trimmed, blank ones
+/// dropped, and one left blank counts as unset ([env_list]): the
+/// config file's list stays.
+fn apply_env_overrides(
+  env: Env,
+  log_env: &LogEnv,
+  config: PeripheryConfig,
+) -> PeripheryConfig {
+  PeripheryConfig {
+    core_address: core_address_from_env(
+      env.cicada_core_address,
+      env.cicada_address,
+    )
+    .unwrap_or(config.core_address),
+    core_tls_insecure_skip_verify: env
+      .cicada_core_tls_insecure_skip_verify
+      .unwrap_or(config.core_tls_insecure_skip_verify),
+    core_connect_timeout_secs: env
+      .cicada_core_connect_timeout_secs
+      .unwrap_or(config.core_connect_timeout_secs),
+    core_request_timeout_secs: env
+      .cicada_core_request_timeout_secs
+      .unwrap_or(config.core_request_timeout_secs),
+    default_transport: env
+      .cicada_default_transport
+      .unwrap_or(config.default_transport),
+    ws_silence_timeout_secs: env
+      .cicada_ws_silence_timeout_secs
+      .unwrap_or(config.ws_silence_timeout_secs),
+    ws_reconnect_max_backoff_secs: env
+      .cicada_ws_reconnect_max_backoff_secs
+      .unwrap_or(config.ws_reconnect_max_backoff_secs),
+    sync_debounce_ms: env
+      .cicada_sync_debounce_ms
+      .unwrap_or(config.sync_debounce_ms),
+    hook_debounce_ms: env
+      .cicada_hook_debounce_ms
+      .unwrap_or(config.hook_debounce_ms),
+    private_key: private_key_from_env(
+      env.cicada_private_key_file,
+      env.cicada_private_key,
+    )
+    .unwrap_or(config.private_key),
+    recovery_key: maybe_read_item_from_file(
+      env.cicada_recovery_key_file,
+      env.cicada_recovery_key,
+    )
+    .or(config.recovery_key),
+    onboarding_key: maybe_read_item_from_file(
+      env.cicada_onboarding_key_file,
+      env.cicada_onboarding_key,
+    )
+    .or(config.onboarding_key),
+    device_name: env.cicada_device_name.unwrap_or(config.device_name),
+    // Trimmed, the file's too: `10.0.0.0/8, ` is one range, not an
+    // invalid entry Core refuses the onboarding for.
+    device_cidr_whitelist: env_list(env.cicada_device_cidr_whitelist)
+      .or_else(|| env_list(Some(config.device_cidr_whitelist)))
+      .unwrap_or_default(),
+    key_rotation_interval: env
+      .cicada_key_rotation_interval
+      .unwrap_or(config.key_rotation_interval),
+    default_mount_root: env
+      .cicada_default_mount_root
+      .unwrap_or(config.default_mount_root),
+    default_mount_root_perm: env
+      .cicada_default_mount_root_perm
+      .unwrap_or(config.default_mount_root_perm),
+    default_mount_root_user: env
+      .cicada_default_mount_root_user
+      .unwrap_or(config.default_mount_root_user),
+    default_mount_root_group: env
+      .cicada_default_mount_root_group
+      .unwrap_or(config.default_mount_root_group),
+    ready_marker: env
+      .cicada_ready_marker
+      .unwrap_or(config.ready_marker),
+    auto_shutdown: env
+      .cicada_auto_shutdown
+      .unwrap_or(config.auto_shutdown),
+    default_sync_interval: env
+      .cicada_default_sync_interval
+      .unwrap_or(config.default_sync_interval),
+    filesystems: env_list(env.cicada_filesystems)
+      .unwrap_or(config.filesystems),
+    environments: env_list(env.cicada_environments)
+      .unwrap_or(config.environments),
+    hooks: env_list(env.cicada_hooks).unwrap_or(config.hooks),
+    docker_host: env.cicada_docker_host.unwrap_or(config.docker_host),
+    logging: log_env.logging(config.logging),
+    pretty_startup_config: log_env
+      .pretty_startup_config(config.pretty_startup_config),
+    unsafe_unsanitized_startup_config: log_env
+      .unsafe_unsanitized_startup_config(
+        config.unsafe_unsanitized_startup_config,
+      ),
+  }
 }
 
 /// `CICADA_CORE_ADDRESS`, or its documented alias
@@ -381,16 +396,22 @@ fn core_address_from_env(
   }
 }
 
-/// Trims the configured device whitelist and drops empty entries:
-/// `CICADA_DEVICE_CIDR_WHITELIST="10.0.0.0/8, "` (a trailing comma,
-/// or a stray space) is a list of one range, not an invalid entry
-/// that makes Core refuse the onboarding request forever.
-fn normalize_cidr_whitelist(whitelist: Vec<String>) -> Vec<String> {
-  whitelist
-    .into_iter()
-    .map(|entry| entry.trim().to_string())
-    .filter(|entry| !entry.is_empty())
-    .collect()
+/// `CICADA_PRIVATE_KEY_FILE` names the key file itself, the same as
+/// `CICADA_PRIVATE_KEY=file:<path>`: the key is generated there when
+/// missing and rewritten there by key rotation, which a key read
+/// in from the file could not do. It wins over
+/// `CICADA_PRIVATE_KEY`, as every `_FILE` variable wins over its
+/// plain one. Set but blank, it counts as unset.
+fn private_key_from_env(
+  file: Option<PathBuf>,
+  key: Option<String>,
+) -> Option<String> {
+  match file {
+    Some(path) if !path.to_string_lossy().trim().is_empty() => {
+      Some(format!("file:{}", path.display()))
+    }
+    _ => key,
+  }
 }
 
 #[cfg(test)]
@@ -452,17 +473,198 @@ mod tests {
     );
   }
 
+  /// The logging variables, read like Core reads them ([LogEnv]),
+  /// apply over the config file's logging and the startup config
+  /// log switches.
   #[test]
-  fn cidr_whitelist_entries_are_trimmed_and_empties_dropped() {
-    assert_eq!(
-      normalize_cidr_whitelist(vec![
-        "10.0.0.0/8".into(),
-        " 192.168.0.1 ".into(),
-        " ".into(),
-        String::new(),
-      ]),
-      vec!["10.0.0.0/8".to_string(), "192.168.0.1".to_string()]
+  fn logging_env_overrides_apply() {
+    use cicada_client::entities::config::logger::LogConfig;
+    let log_env: LogEnv = envy::from_iter(
+      [
+        ("CICADA_LOGGING_LEVEL", "debug"),
+        ("CICADA_LOGGING_ANSI", "false"),
+        ("CICADA_LOGGING_OTLP_ENDPOINT", "http://otel:4318"),
+        ("CICADA_PRETTY_STARTUP_CONFIG", "true"),
+      ]
+      .map(|(key, value)| (key.to_string(), value.to_string())),
+    )
+    .unwrap();
+    let env = || -> Env {
+      envy::from_iter(std::iter::empty::<(String, String)>()).unwrap()
+    };
+    let config = apply_env_overrides(
+      env(),
+      &log_env,
+      PeripheryConfig::default(),
     );
-    assert!(normalize_cidr_whitelist(Vec::new()).is_empty());
+    assert_eq!(config.logging.level, LogLevel::Debug);
+    assert!(!config.logging.ansi);
+    assert_eq!(config.logging.otlp_endpoint, "http://otel:4318");
+    assert!(config.pretty_startup_config);
+    assert!(!config.unsafe_unsanitized_startup_config);
+    // Unset: the config file's values.
+    let file = PeripheryConfig {
+      logging: LogConfig {
+        level: LogLevel::Warn,
+        ..Default::default()
+      },
+      unsafe_unsanitized_startup_config: true,
+      ..Default::default()
+    };
+    let config = apply_env_overrides(env(), &LogEnv::default(), file);
+    assert_eq!(config.logging.level, LogLevel::Warn);
+    assert!(config.logging.ansi);
+    assert!(config.unsafe_unsanitized_startup_config);
+  }
+
+  /// A spec list set under both of its names (`CICADA_HOOK` and
+  /// `CICADA_HOOKS`, say) doesn't fail the environment (a panic
+  /// before logging is set up): the canonical name wins.
+  #[test]
+  fn env_aliases_set_with_their_canonical_names_resolve() {
+    let (env, _) = read_env(
+      [
+        ("CICADA_HOOK", "old|docker=old"),
+        ("CICADA_HOOKS", "new|docker=new"),
+        ("CICADA_CONFIG_PATH", "/config/old"),
+        ("CICADA_CONFIG_PATHS", "/config/new"),
+        ("CICADA_FILESYSTEMS", "app"),
+      ]
+      .map(|(key, value)| (key.to_string(), value.to_string())),
+    );
+    assert_eq!(env.cicada_hooks.unwrap(), ["new|docker=new"]);
+    assert_eq!(
+      env.cicada_config_paths,
+      [PathBuf::from("/config/new")]
+    );
+    assert_eq!(env.cicada_filesystems.unwrap(), ["app"]);
+  }
+
+  /// A list variable set but blank (a compose default left empty)
+  /// counts as unset, as on Core: the config file's list stays,
+  /// rather than an empty one overriding it (for the whitelist,
+  /// silently onboarding without one). Entries are trimmed and blank
+  /// ones dropped either way: `10.0.0.0/8, ` is one range, not an
+  /// invalid entry Core refuses the onboarding for.
+  #[test]
+  fn blank_list_variables_leave_the_config_lists() {
+    let file = || PeripheryConfig {
+      device_cidr_whitelist: vec!["10.0.0.0/8".into(), " ".into()],
+      filesystems: vec!["app".into()],
+      environments: vec!["app/prod".into()],
+      hooks: vec!["app|docker=app".into()],
+      ..Default::default()
+    };
+    let apply = |vars: &[(&str, &str)]| {
+      let (env, log_env) = read_env(
+        vars
+          .iter()
+          .map(|(key, value)| (key.to_string(), value.to_string())),
+      );
+      apply_env_overrides(env, &log_env, file())
+    };
+    let config = apply(&[
+      ("CICADA_DEVICE_CIDR_WHITELIST", ""),
+      ("CICADA_FILESYSTEMS", " "),
+      ("CICADA_ENVIRONMENTS", ";"),
+      ("CICADA_HOOKS", ""),
+    ]);
+    assert_eq!(config.device_cidr_whitelist, ["10.0.0.0/8"]);
+    assert_eq!(config.filesystems, ["app"]);
+    assert_eq!(config.environments, ["app/prod"]);
+    assert_eq!(config.hooks, ["app|docker=app"]);
+    let config = apply(&[
+      (
+        "CICADA_DEVICE_CIDR_WHITELIST",
+        " 192.168.0.1 , ,10.1.0.0/16",
+      ),
+      ("CICADA_FILESYSTEMS", "other; more"),
+    ]);
+    assert_eq!(
+      config.device_cidr_whitelist,
+      ["192.168.0.1", "10.1.0.0/16"]
+    );
+    assert_eq!(config.filesystems, ["other", "more"]);
+
+    // Left blank, the config file patterns are the default ones,
+    // not one matching no file.
+    let keywords = |value: &str| {
+      config_keywords(
+        &read_env([(
+          "CICADA_CONFIG_KEYWORDS".to_string(),
+          value.to_string(),
+        )])
+        .0,
+      )
+    };
+    assert_eq!(keywords(" "), default_config_keywords());
+    assert_eq!(keywords("a.toml , b.*,"), ["a.toml", "b.*"]);
+  }
+
+  /// Every `_FILE` variable wins over its plain variable, as in the
+  /// loader. `CICADA_PRIVATE_KEY_FILE` names the key file rather
+  /// than reading it in: the same `file:` key as
+  /// `CICADA_PRIVATE_KEY=file:<path>`, generated there when missing
+  /// and rewritten there by key rotation.
+  #[test]
+  fn file_variables_win_and_the_key_file_is_a_path() {
+    let dir = crate::test_util::temp_root("config-file-variables");
+    let onboarding = dir.join("onboarding");
+    std::fs::write(&onboarding, " O_from_file_O\n").unwrap();
+    let recovery = dir.join("recovery");
+    std::fs::write(&recovery, "R_from_file_R\n").unwrap();
+    // Need not exist: Periphery generates it.
+    let key = dir.join("device.key");
+    let (onboarding, recovery, key) = (
+      onboarding.display().to_string(),
+      recovery.display().to_string(),
+      key.display().to_string(),
+    );
+    let apply = |vars: &[(&str, &str)]| {
+      let (env, log_env) = read_env(
+        vars
+          .iter()
+          .map(|(key, value)| (key.to_string(), value.to_string())),
+      );
+      apply_env_overrides(env, &log_env, PeripheryConfig::default())
+    };
+
+    let config = apply(&[
+      ("CICADA_PRIVATE_KEY", "inline-private-key"),
+      ("CICADA_PRIVATE_KEY_FILE", &key),
+      ("CICADA_ONBOARDING_KEY", "O_plain_O"),
+      ("CICADA_ONBOARDING_KEY_FILE", &onboarding),
+      ("CICADA_RECOVERY_KEY", "R_plain_R"),
+      ("CICADA_RECOVERY_KEY_FILE", &recovery),
+    ]);
+    assert_eq!(config.private_key, format!("file:{key}"));
+    assert_eq!(
+      config.onboarding_key.as_deref(),
+      Some("O_from_file_O")
+    );
+    assert_eq!(config.recovery_key.as_deref(), Some("R_from_file_R"));
+
+    // The key file alone, and the plain variables alone.
+    let config = apply(&[("CICADA_PRIVATE_KEY_FILE", &key)]);
+    assert_eq!(config.private_key, format!("file:{key}"));
+    let config = apply(&[
+      ("CICADA_PRIVATE_KEY", "inline-private-key"),
+      ("CICADA_ONBOARDING_KEY", "O_plain_O"),
+    ]);
+    assert_eq!(config.private_key, "inline-private-key");
+    assert_eq!(config.onboarding_key.as_deref(), Some("O_plain_O"));
+
+    // A blank key file variable is unset.
+    let config = apply(&[
+      ("CICADA_PRIVATE_KEY", "inline-private-key"),
+      ("CICADA_PRIVATE_KEY_FILE", " "),
+    ]);
+    assert_eq!(config.private_key, "inline-private-key");
+    let config = apply(&[("CICADA_PRIVATE_KEY_FILE", "")]);
+    assert_eq!(
+      config.private_key,
+      PeripheryConfig::default().private_key
+    );
+    std::fs::remove_dir_all(dir).unwrap();
   }
 }

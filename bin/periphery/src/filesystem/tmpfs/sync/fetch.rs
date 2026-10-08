@@ -17,6 +17,10 @@ use cicada_client::{
 };
 
 use super::{Node, Remote, RemoteNode, RemoteTree};
+use crate::filesystem::{
+  safe::MAX_DEPTH,
+  tmpfs::{DEFAULT_FILE_PERM, DEFAULT_FOLDER_PERM},
+};
 use crate::options::FilesystemMountOptions;
 
 /// File contents already read from Cicada, keyed by node id.
@@ -166,6 +170,21 @@ fn scope(options: &FilesystemMountOptions) -> anyhow::Result<Scope> {
   })
 }
 
+/// A node's mode as the mount can hold it: Core takes any perm, but
+/// only the permission bits (setuid, setgid and sticky included)
+/// exist on disk, and the local side is read back that way. Others
+/// would differ from it on every pass: reapplied each time, and on
+/// an rw mount pushed back stripped, as a local change. Without a
+/// perm, the private default of its kind
+/// ([DEFAULT_FILE_PERM] / [DEFAULT_FOLDER_PERM]).
+pub(super) fn node_mode(kind: NodeKind, perm: Option<u16>) -> u32 {
+  let default = match kind {
+    NodeKind::File => DEFAULT_FILE_PERM,
+    NodeKind::Folder => DEFAULT_FOLDER_PERM,
+  };
+  perm.map_or(default, |perm| u32::from(perm) & 0o7777)
+}
+
 fn has_components(path: &Path) -> bool {
   path
     .components()
@@ -251,7 +270,7 @@ fn fetch_file(
   };
   check_decrypted(&entity.data, &entity.encryption_key, rel)?;
   let node = Node::file(
-    item.perm.unwrap_or(0o644) as u32,
+    node_mode(NodeKind::File, item.perm),
     entity.data.map(String::into_bytes).unwrap_or_default(),
   );
   cache.insert(item, &node);
@@ -298,9 +317,10 @@ pub(super) fn fetch(
   };
 
   let mut nodes = HashMap::new();
-  let mut stack = vec![(root_inode, PathBuf::new())];
+  // With the depth of the folder's nodes below the mount.
+  let mut stack = vec![(root_inode, PathBuf::new(), 1)];
 
-  while let Some((parent, rel)) = stack.pop() {
+  while let Some((parent, rel, depth)) = stack.pop() {
     let items = crate::api(options.transport)
       .read(ListNodes::all(options.filesystem.clone(), parent))
       .with_context(|| {
@@ -328,8 +348,19 @@ pub(super) fn fetch(
       let rel = rel.join(&item.name);
       let (node, unfetched) = match item.kind {
         NodeKind::Folder => {
-          stack.push((item.inode, rel.clone()));
-          (Node::folder(item.perm.unwrap_or(0o755) as u32), false)
+          // No deeper than the local walks go (see MAX_DEPTH).
+          if depth < MAX_DEPTH {
+            stack.push((item.inode, rel.clone(), depth + 1));
+          } else {
+            warn!(
+              "Filesystem {}: not syncing below {rel:?}, nested deeper than {MAX_DEPTH} folders",
+              options.name
+            );
+          }
+          (
+            Node::folder(node_mode(NodeKind::Folder, item.perm)),
+            false,
+          )
         }
         NodeKind::File => {
           seen.insert(item.id.0.clone());
@@ -338,7 +369,7 @@ pub(super) fn fetch(
             // Kind and mode only, see RemoteNode::unfetched.
             None => (
               Node::file(
-                item.perm.unwrap_or(0o644) as u32,
+                node_mode(NodeKind::File, item.perm),
                 Vec::new(),
               ),
               true,
@@ -388,6 +419,29 @@ mod tests {
   };
 
   use super::{super::test_support::file, *};
+
+  /// Only the bits a mode holds on disk: anything else in Core's
+  /// perm (type bits, say) would never read back locally.
+  #[test]
+  fn modes_keep_the_permission_bits() {
+    use NodeKind::{File, Folder};
+    assert_eq!(node_mode(File, Some(0o644)), 0o644);
+    assert_eq!(node_mode(File, Some(0o600)), 0o600);
+    assert_eq!(node_mode(File, Some(0o4755)), 0o4755);
+    assert_eq!(node_mode(Folder, Some(0o1777)), 0o1777);
+    assert_eq!(node_mode(File, Some(0o100644)), 0o644);
+  }
+
+  /// Without a perm in Cicada, a node is its owner's alone: other
+  /// local users read nothing a mount delivers by default. A perm
+  /// set in Cicada applies as set.
+  #[test]
+  fn nodes_without_a_perm_are_private() {
+    assert_eq!(node_mode(NodeKind::File, None), 0o600);
+    assert_eq!(node_mode(NodeKind::Folder, None), 0o700);
+    assert_eq!(node_mode(NodeKind::File, Some(0o644)), 0o644);
+    assert_eq!(node_mode(NodeKind::Folder, Some(0o755)), 0o755);
+  }
 
   fn item(id: &str, updated_at: &str) -> NodeListItem {
     NodeListItem {

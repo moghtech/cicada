@@ -30,7 +30,7 @@ use zeroize::Zeroizing;
 
 use crate::{
   config::periphery_config,
-  filesystem::tmpfs::sync::{
+  filesystem::safe::{
     Dir, Kind, set_owner_perm, write_preserving_inode,
   },
   hooks::SyncChanges,
@@ -87,8 +87,7 @@ pub fn mount(
   ready: &crate::ready::Token,
   pending: &mut SyncChanges,
 ) -> anyhow::Result<()> {
-  let uid = options.uid.unwrap_or_else(|| unsafe { libc::getuid() });
-  let gid = options.gid.unwrap_or_else(|| unsafe { libc::getgid() });
+  let (uid, gid) = crate::options::owner(options.uid, options.gid);
   let label = options.format.label();
 
   info!(
@@ -554,11 +553,7 @@ mod tests {
   use super::*;
 
   fn temp_root(name: &str) -> PathBuf {
-    let root = std::env::temp_dir()
-      .join(format!("cicada-env-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).unwrap();
-    root
+    crate::test_util::temp_root(&format!("env-{name}"))
   }
 
   fn files(entries: &[(&str, &str)]) -> Vec<SecretFile> {

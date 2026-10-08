@@ -863,9 +863,7 @@ pub fn clear_all() {
 mod tests {
   use super::*;
 
-  use crate::{
-    filesystem::tmpfs::sync::WriteOutcome, options::Transport,
-  };
+  use crate::{filesystem::safe::WriteOutcome, options::Transport};
 
   /// [after_pass] of `result`, expecting a pass the loop goes on
   /// from.
@@ -1057,9 +1055,7 @@ mod tests {
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
     let own_uid = unsafe { libc::getuid() };
-    let dir = std::env::temp_dir()
-      .join(format!("cicada-root-perm-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = crate::test_util::temp_root("root-perm");
     let mode =
       |path: &Path| std::fs::metadata(path).unwrap().mode() & 0o7777;
 
@@ -1130,10 +1126,7 @@ mod tests {
   fn tolerates_root_owned_by_another_uid() {
     use std::os::unix::fs::PermissionsExt as _;
 
-    let dir = std::env::temp_dir()
-      .join(format!("cicada-root-other-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = crate::test_util::temp_root("root-other");
     // Owned by nobody (65534), traversable and writable by others.
     std::os::unix::fs::chown(&dir, Some(65534), Some(65534)).unwrap();
     std::fs::set_permissions(

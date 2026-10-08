@@ -6,8 +6,9 @@
 //! - [push]: executing a plan against Cicada (rw).
 //! - [apply]: moves, prune and apply of the remote tree locally.
 //! - [base]: persisting the last synced tree across restarts.
-//! - [fs]: the symlink-safe filesystem primitives everything
-//!   local goes through.
+//!
+//! Everything local goes through the symlink-safe primitives of
+//! [crate::filesystem::safe].
 
 use std::{
   collections::{HashMap, HashSet},
@@ -22,15 +23,11 @@ use crate::options::FilesystemMountOptions;
 mod apply;
 mod base;
 mod fetch;
-mod fs;
 mod plan;
 mod push;
 
+use crate::filesystem::safe::{Dir, MOVE_TMP_PREFIX};
 pub use base::base_file_path;
-pub(crate) use fs::{
-  Dir, Kind, WriteOutcome, set_owner_perm, truncate_file,
-  write_preserving_inode,
-};
 
 use fetch::ContentCache;
 
@@ -45,8 +42,6 @@ pub struct SyncOutcome {
   pub changed_meanwhile: bool,
 }
 
-/// Prefix of the temporary names used while moving entries.
-const MOVE_TMP_PREFIX: &str = ".cicada-move-";
 /// Suffix of the persisted base snapshot (see [base_file_path]).
 const BASE_FILE_SUFFIX: &str = ".cicada-base";
 
@@ -165,6 +160,9 @@ struct TreeScan {
   local: HashMap<PathBuf, Node>,
   /// Whether anything was pushed (the remote tree was re-fetched).
   pushed: bool,
+  /// New files the push left local (see
+  /// [push::PushOutcome::left_local]): prune keeps them.
+  left_local: HashSet<PathBuf>,
 }
 
 /// [TreeScan] of a single file target.
@@ -339,15 +337,15 @@ impl<'a> Syncer<'a> {
         if let Some(base) = base {
           apply::apply_moves(&root, base, &tree, changes)?;
         }
-        let scanned = scan.as_ref().map(|scan| &scan.local);
         apply::prune_into(
           &root,
           Path::new(""),
           &tree.nodes,
           self.options.rw,
-          scanned,
+          scan.as_ref(),
           changes,
         )?;
+        let scanned = scan.as_ref().map(|scan| &scan.local);
         let keep =
           scanned.map(|scanned| keep_local(base, scanned, &tree));
         apply::apply_into(
@@ -509,8 +507,12 @@ impl<'a> Syncer<'a> {
     };
     let local = plan::scan_local(root)?;
     let ops = plan::plan(base, &local, remote);
-    let pushed = self.execute_ops(remote, ops)?;
-    Ok(Some(TreeScan { local, pushed }))
+    let outcome = self.execute_ops(remote, ops)?;
+    Ok(Some(TreeScan {
+      local,
+      pushed: outcome.pushed,
+      left_local: outcome.left_local,
+    }))
   }
 
   /// Single file equivalent of [Syncer::push_tree].
@@ -533,35 +535,37 @@ impl<'a> Syncer<'a> {
       root_inode: 0,
       nodes: HashMap::new(),
     };
-    let pushed = self.execute_ops(&tree, ops)?;
-    Ok(Some(FileScan { local, pushed }))
+    let outcome = self.execute_ops(&tree, ops)?;
+    Ok(Some(FileScan {
+      local,
+      pushed: outcome.pushed,
+    }))
   }
 
   fn execute_ops(
     &self,
     remote: &RemoteTree,
     ops: Vec<plan::Op>,
-  ) -> anyhow::Result<bool> {
+  ) -> anyhow::Result<push::PushOutcome> {
     if ops.is_empty() {
-      return Ok(false);
+      return Ok(push::PushOutcome::default());
     }
     info!(
       "Filesystem {}: pushing {} local change(s) to Cicada",
       self.options.name,
       ops.len()
     );
-    push::execute(self.options, remote, ops)?;
-    Ok(true)
+    push::execute(self.options, remote, ops)
   }
 }
 
 /// Scratch files which should never be pushed to Cicada,
 /// nor pruned out from under a running editor. Includes the
 /// syncer's own staging files (`.<name>.cicada-sync`, see
-/// [write_preserving_inode]): with rw they survive prune so a
+/// [write_preserving_inode](crate::filesystem::safe::write_preserving_inode)): with rw they survive prune so a
 /// crash between write and rename leaves them for the next write
 /// to replace, without rw prune removes them.
-pub(super) fn is_scratch(name: &OsStr) -> bool {
+pub(crate) fn is_scratch(name: &OsStr) -> bool {
   let name = name.to_string_lossy();
   name.ends_with(".cicada-sync")
     || name.ends_with('~')
@@ -595,7 +599,7 @@ mod tests {
     apply::{apply, prune},
     plan::{Op, plan, scan_local},
     test_support::{
-      file, ino, options, remote, temp_root, unfetched,
+      file, ino, options, remote, scan, temp_root, unfetched,
     },
     *,
   };
@@ -671,8 +675,14 @@ mod tests {
     assert!(keep.contains(Path::new("pushed.txt")));
     // Cicada moved away from the scan there, so Cicada wins.
     assert!(!keep.contains(Path::new("remote.txt")));
-    prune(&dir, Path::new(""), &tree.nodes, true, Some(&scanned))
-      .unwrap();
+    prune(
+      &dir,
+      Path::new(""),
+      &tree.nodes,
+      true,
+      Some(&scan(&scanned)),
+    )
+    .unwrap();
     apply(&dir, &tree.nodes, uid, gid, true, Some(&keep)).unwrap();
 
     assert_eq!(read("kept.txt"), b"edited during sync");
@@ -747,9 +757,14 @@ mod tests {
     };
     assert!(plan(&base, &scanned, &tree).is_empty());
     let keep = keep_local(Some(&base), &scanned, &tree);
-    let pruned =
-      prune(&dir, Path::new(""), &tree.nodes, true, Some(&scanned))
-        .unwrap();
+    let pruned = prune(
+      &dir,
+      Path::new(""),
+      &tree.nodes,
+      true,
+      Some(&scan(&scanned)),
+    )
+    .unwrap();
     assert_eq!(pruned.removed, 0);
     let applied =
       apply(&dir, &tree.nodes, uid, gid, true, Some(&keep)).unwrap();
@@ -819,6 +834,74 @@ mod tests {
     std::fs::remove_dir_all(&root).unwrap();
   }
 
+  /// A file Cicada cannot store (contents not UTF-8: a database, a
+  /// compiled file the app writes into an rw mount) used to fail
+  /// the whole push, and with it every pass: nothing from Cicada
+  /// landed for as long as the file was there. It is left local
+  /// instead, through prune and apply, and the pull goes on.
+  #[test]
+  fn files_cicada_cannot_store_stay_local_and_the_pull_goes_on() {
+    let root = temp_root("not-utf8");
+    let dir = Dir::open(&root).unwrap();
+    let uid = unsafe { libc::getuid() };
+    let gid = unsafe { libc::getgid() };
+    let read = |rel: &str| std::fs::read(root.join(rel)).unwrap();
+
+    let base = HashMap::from([
+      (PathBuf::from("app.yaml"), remote(file(0o644, "v1"), 2)),
+      (PathBuf::from("notes.txt"), remote(file(0o644, "text"), 3)),
+    ]);
+    apply(&dir, &base, uid, gid, true, None).unwrap();
+
+    // The app writes binary data: a new file, and over a file
+    // Cicada has. Cicada changes app.yaml meanwhile.
+    std::fs::write(root.join("app.db"), [0xff, 0xfe, 0x00]).unwrap();
+    std::fs::write(root.join("notes.txt"), [0xc3, 0x28]).unwrap();
+    let fetched = || RemoteTree {
+      root_inode: 1,
+      nodes: HashMap::from([
+        (PathBuf::from("app.yaml"), remote(file(0o644, "v2"), 2)),
+        (PathBuf::from("notes.txt"), remote(file(0o644, "text"), 3)),
+      ]),
+    };
+    let tree = fetched();
+    let options = options(root.clone());
+    let push = |local: HashMap<PathBuf, Node>, base| {
+      let ops = plan(base, &local, &tree);
+      assert_eq!(ops.len(), 2, "{ops:?}");
+      let outcome = push::execute(&options, &tree, ops).unwrap();
+      // Nothing reached Cicada, so nothing to fetch again.
+      assert!(!outcome.pushed);
+      TreeScan {
+        local,
+        pushed: outcome.pushed,
+        left_local: outcome.left_local,
+      }
+    };
+    let scan = push(scan_local(&dir).unwrap(), &base);
+
+    // The pull goes on, around the files left local.
+    prune(&dir, Path::new(""), &tree.nodes, true, Some(&scan))
+      .unwrap();
+    let keep = keep_local(Some(&base), &scan.local, &tree);
+    apply(&dir, &tree.nodes, uid, gid, true, Some(&keep)).unwrap();
+    assert_eq!(read("app.yaml"), b"v2");
+    assert_eq!(read("app.db"), [0xff, 0xfe, 0x00]);
+    assert_eq!(read("notes.txt"), [0xc3, 0x28]);
+    // Nothing changed under the sync: no immediate re-sync.
+    let after = scan_local(&dir).unwrap();
+    assert!(!tree_changed_during_sync(&after, &scan.local, &tree));
+
+    // The next pass plans (and leaves) the same, losing nothing.
+    let base = next_base(Some(&base), fetched());
+    let scan = push(after, &base.nodes);
+    prune(&dir, Path::new(""), &tree.nodes, true, Some(&scan))
+      .unwrap();
+    assert_eq!(read("app.db"), [0xff, 0xfe, 0x00]);
+
+    std::fs::remove_dir_all(&root).unwrap();
+  }
+
   /// The same window for a single file target.
   #[test]
   fn local_edits_during_a_file_sync_survive() {
@@ -858,12 +941,9 @@ mod tests {
 /// Fixtures shared by the submodules' tests.
 #[cfg(test)]
 mod test_support {
-  use std::{path::PathBuf, time::Duration};
-
-  use cicada_client::entities::filesystem::FilesystemId;
+  use std::path::PathBuf;
 
   use super::*;
-  use crate::options::MountKind;
 
   pub(super) fn file(perm: u32, data: &str) -> Node {
     Node::file(perm, data.as_bytes().to_vec())
@@ -890,33 +970,20 @@ mod test_support {
     }
   }
 
-  pub(super) fn options(
-    mountpoint: PathBuf,
-  ) -> FilesystemMountOptions {
-    FilesystemMountOptions {
-      name: "test".into(),
-      filesystem: FilesystemId("test".into()),
-      remote_path: None,
-      local_mountpoint: mountpoint,
-      kind: MountKind::Tmpfs,
-      rw: true,
-      interpolated: false,
-      environments: Vec::new(),
-      uid: None,
-      gid: None,
-      allow: Vec::new(),
-      sync_interval: Duration::from_secs(60),
-      clear_on_shutdown: true,
-      transport: crate::options::Transport::Ws,
+  pub(super) use crate::test_util::filesystem_options as options;
+
+  /// The [TreeScan] of a push that saw `local` and left nothing
+  /// local.
+  pub(super) fn scan(local: &HashMap<PathBuf, Node>) -> TreeScan {
+    TreeScan {
+      local: local.clone(),
+      pushed: true,
+      left_local: HashSet::new(),
     }
   }
 
   pub(super) fn temp_root(name: &str) -> PathBuf {
-    let root = std::env::temp_dir()
-      .join(format!("cicada-tmpfs-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).unwrap();
-    root
+    crate::test_util::temp_root(&format!("tmpfs-{name}"))
   }
 
   pub(super) fn ino(path: &Path) -> u64 {
