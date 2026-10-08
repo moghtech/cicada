@@ -11,9 +11,13 @@ use mogh_pki::EncodedKeyPair;
 use mogh_resolver::Resolve;
 
 use crate::{
-  api::write::{WriteArgs, expires_at_from_millis},
-  auth::normalize_cidr_whitelist,
-  db::query::{self, onboarding_key::CreateOnboardingKeyQuery},
+  api::write::WriteArgs,
+  auth::{normalize_cidr_whitelist, normalize_opt_cidr_whitelist},
+  db::{
+    query::{self, onboarding_key::CreateOnboardingKeyQuery},
+    sql::expires_at_from_millis,
+  },
+  names::{normalize_groups, validate_label},
 };
 
 impl Resolve<WriteArgs> for CreateOnboardingKey {
@@ -34,6 +38,7 @@ impl Resolve<WriteArgs> for CreateOnboardingKey {
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
+    let name = validate_label("onboarding key", &self.name)?;
 
     let (private_key, chosen) = if let Some(private_key) =
       self.private_key
@@ -67,9 +72,9 @@ impl Resolve<WriteArgs> for CreateOnboardingKey {
 
     let created = query::onboarding_key::create_onboarding_key(
       CreateOnboardingKeyQuery {
-        name: self.name,
+        name,
         enabled: self.enabled,
-        groups: self.groups,
+        groups: self.groups.map(normalize_groups),
         public_key,
         expires_at: expires,
         cidr_whitelist: normalize_cidr_whitelist(
@@ -109,10 +114,12 @@ impl Resolve<WriteArgs> for UpdateOnboardingKey {
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
-    if let Some(cidr_whitelist) = self.cidr_whitelist.take() {
-      self.cidr_whitelist =
-        Some(normalize_cidr_whitelist(cidr_whitelist)?);
+    if let Some(name) = self.name.as_deref() {
+      self.name = Some(validate_label("onboarding key", name)?);
     }
+    self.groups = self.groups.take().map(normalize_groups);
+    self.cidr_whitelist =
+      normalize_opt_cidr_whitelist(self.cidr_whitelist.take())?;
     query::onboarding_key::update_onboarding_key(self).await
   }
 }

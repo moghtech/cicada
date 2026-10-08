@@ -2,8 +2,6 @@ use axum::http::StatusCode;
 use cicada_client::{
   api::write::*,
   entities::{
-    EncryptedData,
-    encryption_key::EncryptionKeyId,
     filesystem_provider::{
       FilesystemProviderId, FilesystemProviderKind,
       FilesystemProviderRecord,
@@ -17,11 +15,17 @@ use mogh_resolver::Resolve;
 
 use crate::{
   api::write::{
-    WriteArgs, credential_id_moved, encryption_key::is_super_admin,
-    endpoint_moved, ensure_credential_id_reentered,
-    ensure_credential_id_unchanged, ensure_credential_reentered,
-    ensure_host_path_allowed, ensure_probed_endpoint_unchanged,
-    merged_credential_id, restore_all_in_tx, trimmed,
+    WriteArgs,
+    encryption_key::is_super_admin,
+    ensure_host_path_allowed,
+    provider_rules::{
+      CicadaIdentityUpdate, canonical_cicada_credential,
+      credential_id_moved, endpoint_moved, ensure_cicada_connection,
+      ensure_cicada_identity_unchanged,
+      ensure_credential_id_reentered, ensure_credential_reentered,
+      merged_credential_id, seal_provider_credential,
+    },
+    restore_all_in_tx, trimmed,
   },
   clients::{
     ProviderCredential,
@@ -38,10 +42,9 @@ use crate::{
     },
     sql::{id_uuid, new_id},
   },
-  encryption::{
-    encrypt_data, rotate_encryption_key, rotate_envelope_key,
-  },
-  filesystem_providers::{cicada, git, sync_lock, sync_provider},
+  encryption::move_provider_credential,
+  filesystem_providers::{cicada, git, sync_locks, sync_provider},
+  names::validate_plain_name,
 };
 
 /// The endpoint rule of a provider kind: Cicada endpoints are
@@ -62,7 +65,7 @@ fn ensure_kind_endpoint(
       ensure_endpoint_allowed(client, endpoint, current)
     }
     FilesystemProviderKind::Cicada => {
-      cicada_client_rules::ensure_cicada_endpoint(endpoint)
+      ensure_cicada_connection(Some(endpoint), None)
     }
   }
 }
@@ -82,33 +85,15 @@ fn ensure_kind_credential_id(
         .status_code(StatusCode::BAD_REQUEST),
     ),
     FilesystemProviderKind::Cicada => {
-      cicada_client_rules::validate_api_key_id(credential_id)
-        .status_code(StatusCode::BAD_REQUEST)
+      ensure_cicada_connection(None, Some(credential_id))
     }
   }
-}
-
-/// A Cicada credential, parsed for the auth mode `credential_id`
-/// selects, in its canonical stored form.
-fn canonical_cicada_credential(
-  credential_id: Option<&str>,
-  credential: &str,
-) -> mogh_error::Result<String> {
-  Ok(
-    cicada_client_rules::canonical_credential(
-      credential_id,
-      credential,
-    )
-    .context("Invalid Cicada credential")
-    .status_code(StatusCode::BAD_REQUEST)?
-    .to_string(),
-  )
 }
 
 /// The default automatic sync interval, in seconds.
 const DEFAULT_POLL_INTERVAL_SECS: u64 = 300;
 
-use super::credential_encryption_key;
+use super::provider_rules::credential_encryption_key;
 
 /// Cleartext http would send the token as plaintext basic auth;
 /// https and local paths (`file://`, mainly for tests) are fine.
@@ -189,10 +174,12 @@ impl Resolve<WriteArgs> for CreateFilesystemProvider {
     )
   )]
   async fn resolve(
-    self,
+    mut self,
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
+    self.name =
+      validate_plain_name("filesystem provider", &self.name)?;
 
     let kind = self.kind.unwrap_or(FilesystemProviderKind::Git);
     let endpoint = trimmed(Some(self.endpoint))
@@ -202,7 +189,7 @@ impl Resolve<WriteArgs> for CreateFilesystemProvider {
     ensure_kind_endpoint(client, kind, &endpoint, None)?;
     let credential_id = trimmed(self.credential_id);
     ensure_kind_credential_id(kind, credential_id.as_deref())?;
-    let credential = self.credential.filter(|c| !c.is_empty());
+    let credential = trimmed(self.credential);
     let token_path = trimmed(self.token_path);
     ensure_host_path_allowed(
       client,
@@ -234,10 +221,13 @@ impl Resolve<WriteArgs> for CreateFilesystemProvider {
       FilesystemProviderKind::Git => credential,
       FilesystemProviderKind::Cicada => {
         let credential = match (credential, &token_path) {
-          (Some(credential), _) => Some(canonical_cicada_credential(
-            credential_id.as_deref(),
-            &credential,
-          )?),
+          (Some(credential), _) => Some(
+            canonical_cicada_credential(
+              credential_id.as_deref(),
+              &credential,
+            )?
+            .to_string(),
+          ),
           (None, Some(_)) => None,
           (None, None) => {
             return Err(
@@ -293,12 +283,10 @@ impl Resolve<WriteArgs> for CreateFilesystemProvider {
       );
     let (encryption_key, credential) = match credential {
       Some(credential) => {
-        let encryption_key =
-          credential_encryption_key(self.encryption_key, None)
-            .await?;
-        let encrypted = encrypt_data(
-          &encryption_key.0,
-          credential.as_bytes(),
+        let (encryption_key, encrypted) = seal_provider_credential(
+          self.encryption_key,
+          None,
+          &credential,
           &provider_id.0,
         )
         .await?;
@@ -350,11 +338,15 @@ impl Resolve<WriteArgs> for UpdateFilesystemProvider {
     let provider =
       query::filesystem_provider::get_filesystem_provider(&self.id.0)
         .await?;
+    self.name = self
+      .name
+      .map(|name| validate_plain_name("filesystem provider", &name))
+      .transpose()?;
     let poll_interval_secs = self
       .poll_interval_secs
       .map(query::filesystem_provider::validate_poll_interval)
       .transpose()?;
-    let credential = self.credential.take().filter(|c| !c.is_empty());
+    let credential = trimmed(self.credential.take());
     self.endpoint = trimmed(self.endpoint)
       .map(|endpoint| endpoint.trim_end_matches('/').to_string());
     self.token_path = trimmed(self.token_path);
@@ -442,16 +434,20 @@ impl Resolve<WriteArgs> for UpdateFilesystemProvider {
     let validated_credential_id =
       (cicada_kind && reentered).then(|| merged_id.clone());
     let credential = match credential {
-      Some(credential) if cicada_kind => {
-        Some(canonical_cicada_credential(
+      Some(credential) if cicada_kind => Some(
+        canonical_cicada_credential(
           merged_id.as_deref(),
           &credential,
-        )?)
-      }
+        )?
+        .to_string(),
+      ),
       credential => credential,
     };
     // A Cicada provider moving to another endpoint or credential is
-    // verified like at create, before anything is stored.
+    // verified like at create, before anything is stored. Whenever
+    // the probe fires, the rules above guarantee the request carries
+    // the credential (inline, or a super admin's token_path): a
+    // stored credential is never probed against a new endpoint.
     let mut probed_endpoint = None;
     if cicada_kind
       && (endpoint_moved(
@@ -467,13 +463,15 @@ impl Resolve<WriteArgs> for UpdateFilesystemProvider {
         (None, Some(token_path)) => {
           ProviderCredential::File(token_path.clone())
         }
-        (None, None) => ProviderCredential::Inline(
-          crate::filesystem_providers::resolve_token(&provider)
-            .await?
-            .context(
-              "Cicada filesystem providers require a credential",
-            )?,
-        ),
+        (None, None) => {
+          return Err(
+            anyhow!(
+              "A Cicada filesystem provider is verified with the \
+              credential the update carries"
+            )
+            .into(),
+          );
+        }
       };
       let endpoint =
         self.endpoint.as_deref().unwrap_or(&provider.endpoint);
@@ -507,14 +505,10 @@ impl Resolve<WriteArgs> for UpdateFilesystemProvider {
     }
     let credential = match credential {
       Some(credential) => {
-        let encryption_key = credential_encryption_key(
+        let (encryption_key, encrypted) = seal_provider_credential(
           encryption_key,
           provider.encryption_key.clone(),
-        )
-        .await?;
-        let encrypted = encrypt_data(
-          &encryption_key.0,
-          credential.as_bytes(),
+          &credential,
           &provider.id.0,
         )
         .await?;
@@ -576,28 +570,19 @@ impl Resolve<WriteArgs> for UpdateFilesystemProvider {
             reentered,
           )?;
           if cicada_kind {
-            ensure_credential_id_reentered(
-              credential_id_moved(
-                stored.credential_id.as_deref(),
-                credential_id.as_deref(),
-                clear_credential_id,
-              ),
-              reentered,
-            )?;
-            ensure_credential_id_unchanged(
-              validated_credential_id
-                .as_ref()
-                .map(|validated| validated.as_deref()),
-              merged_credential_id(
-                stored.credential_id.as_deref(),
-                credential_id.as_deref(),
-                clear_credential_id,
-              ),
-            )?;
-            ensure_probed_endpoint_unchanged(
-              probed_endpoint.as_deref(),
-              endpoint.as_deref(),
+            ensure_cicada_identity_unchanged(
+              stored.credential_id.as_deref(),
               &stored.endpoint,
+              &CicadaIdentityUpdate {
+                credential_id: credential_id.as_deref(),
+                clear_credential_id,
+                reentered,
+                validated_credential_id: validated_credential_id
+                  .as_ref()
+                  .map(|validated| validated.as_deref()),
+                probed_endpoint: probed_endpoint.as_deref(),
+                endpoint: endpoint.as_deref(),
+              },
             )?;
           }
           Ok(())
@@ -607,6 +592,13 @@ impl Resolve<WriteArgs> for UpdateFilesystemProvider {
     // Before the resync: its remote calls must not reuse a token of
     // the old endpoint / credential.
     forget_tokens(&updated.id.0);
+    // The repository caches are keyed by clone url: those of the old
+    // endpoint are no source's any more.
+    if updated.kind == FilesystemProviderKind::Git
+      && updated.endpoint != provider.endpoint
+    {
+      git::collect_caches(&updated.id.0).await;
+    }
     if resync && updated.archived.is_none() {
       // Best effort: failures land in the source statuses instead
       // of failing the update.
@@ -650,39 +642,6 @@ fn resync_needed(
 
 //
 
-/// Write a re-wrapped credential back, compare-and-swap on the
-/// envelope it was read from (`expected_key`, the wrapped DEK).
-/// It's the same guard `encryption::rotation` uses for every other
-/// envelope move.
-///
-/// Without it an UpdateFilesystemProvider committing a fresh
-/// credential between this handler's read and its write would be
-/// silently reverted to the old one, and the syncs would keep
-/// working until the old token is revoked remotely.
-pub(crate) async fn store_moved_credential(
-  id: &FilesystemProviderId,
-  encryption_key: &EncryptionKeyId,
-  data: EncryptedData,
-  expected_key: &str,
-) -> mogh_error::Result<FilesystemProviderRecord> {
-  if !query::filesystem_provider::update_filesystem_provider_credential_if(
-    id,
-    encryption_key,
-    data,
-    expected_key,
-  )
-  .await?
-  {
-    return Err(
-      anyhow!(
-        "Filesystem provider credential changed concurrently, retry"
-      )
-      .status_code(StatusCode::CONFLICT),
-    );
-  }
-  query::filesystem_provider::get_filesystem_provider(&id.0).await
-}
-
 impl Resolve<WriteArgs> for UpdateFilesystemProviderEncryptionKey {
   #[instrument(
     "UpdateFilesystemProviderEncryptionKey",
@@ -701,34 +660,19 @@ impl Resolve<WriteArgs> for UpdateFilesystemProviderEncryptionKey {
     let provider =
       query::filesystem_provider::get_filesystem_provider(&self.id.0)
         .await?;
-    let Some(data) =
-      query::filesystem_provider::get_filesystem_provider_credential(
-        &provider.id,
-      )
-      .await?
-    else {
-      // Nothing stored to move.
+    // Nothing stored to move.
+    if !provider.credential_set {
       return Ok(provider);
-    };
-    let encryption_key = provider.encryption_key.as_ref().context(
-      "Filesystem provider has a credential but no encryption key",
-    )?;
-    let expected_key = data.key.clone();
-    // Re encrypt the envelope key with the new master key.
-    let data = rotate_encryption_key(
-      &encryption_key.0,
-      data,
-      &provider.id.0,
-      &self.encryption_key.0,
-    )
-    .await?;
-    store_moved_credential(
-      &provider.id,
-      &self.encryption_key,
-      data,
-      &expected_key,
-    )
-    .await
+    }
+    // Read from the database, like at create: the process key map
+    // still serves a key archived on another instance (400).
+    let to =
+      credential_encryption_key(Some(self.encryption_key), None)
+        .await?;
+    // Only the wrapped data key is re-encrypted, under the new key.
+    move_provider_credential(provider, Some(&to)).await?;
+    query::filesystem_provider::get_filesystem_provider(&self.id.0)
+      .await
   }
 }
 
@@ -751,30 +695,10 @@ impl Resolve<WriteArgs> for RotateFilesystemProviderEnvelopeKey {
     let provider =
       query::filesystem_provider::get_filesystem_provider(&self.id.0)
         .await?;
-    let Some(data) =
-      query::filesystem_provider::get_filesystem_provider_credential(
-        &provider.id,
-      )
-      .await?
-    else {
-      // Nothing stored to rotate.
-      return Ok(provider);
-    };
-    let encryption_key = provider.encryption_key.as_ref().context(
-      "Filesystem provider has a credential but no encryption key",
-    )?;
-    let expected_key = data.key.clone();
-    // Re encrypt the credential with a fresh envelope key.
-    let data =
-      rotate_envelope_key(&encryption_key.0, data, &provider.id.0)
-        .await?;
-    store_moved_credential(
-      &provider.id,
-      encryption_key,
-      data,
-      &expected_key,
-    )
-    .await
+    // A fresh data key under the same key (nothing stored: no-op).
+    move_provider_credential(provider, None).await?;
+    query::filesystem_provider::get_filesystem_provider(&self.id.0)
+      .await
   }
 }
 
@@ -880,31 +804,38 @@ impl Resolve<WriteArgs> for DeleteFilesystemProvider {
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
-    let provider =
-      query::filesystem_provider::get_filesystem_provider(&self.id.0)
-        .await?;
-    forget_tokens(&provider.id.0);
-    if provider.archived.is_none() {
-      // First delete archives; sources (and the cache) are kept.
-      return query::filesystem_provider::delete_filesystem_provider(
-        self.id.0,
-      )
-      .await;
-    }
-    // Purge: release the sources under the sync lock (an in-flight
-    // sync must not write to the released filesystems), then drop
-    // the repository cache.
-    let lock = sync_lock(&provider.id.0);
-    let guard = lock.lock().await;
-    let purged =
-      query::filesystem_provider::delete_filesystem_provider(
-        self.id.0,
-      )
-      .await?;
-    drop(guard);
-    git::remove_cache(&purged.id.0).await;
-    Ok(purged)
+    forget_tokens(&self.id.0);
+    delete_providers(vec![self.id])
+      .await?
+      .pop()
+      .context("No FilesystemProvider matching given ID")
+      .status_code(StatusCode::NOT_FOUND)
   }
+}
+
+/// The delete of [DeleteFilesystemProvider] /
+/// [BatchDeleteFilesystemProviders]: the first delete archives
+/// (sources and repository cache kept), a delete of an archived
+/// provider purges it, releasing its sources, then drops its cache.
+/// Which one is decided on the rows the query locks, so the sync
+/// locks of every provider named are held around it (an in-flight
+/// sync must not write to the released filesystems): a purge never
+/// runs beside a sync, whatever a concurrent delete or restore did
+/// since the request arrived.
+async fn delete_providers(
+  ids: Vec<FilesystemProviderId>,
+) -> mogh_error::Result<Vec<FilesystemProviderRecord>> {
+  let guards = sync_locks(ids.iter().map(|id| id.0.as_str())).await;
+  let deletes =
+    query::filesystem_provider::batch_delete_filesystem_providers(
+      ids,
+    )
+    .await?;
+  drop(guards);
+  for id in &deletes.purged {
+    git::remove_cache(&id.0).await;
+  }
+  Ok(deletes.deleted)
 }
 
 //
@@ -923,36 +854,10 @@ impl Resolve<WriteArgs> for BatchDeleteFilesystemProviders {
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
-    // Already-archived ids get purged: take their sync locks (so
-    // in-flight syncs finish before the sources release) and drop
-    // their repository caches afterwards.
-    let mut purging = Vec::new();
-    for id in &self.ids {
-      if let Ok(provider) =
-        query::filesystem_provider::get_filesystem_provider(&id.0)
-          .await
-        && provider.archived.is_some()
-      {
-        purging.push(id.0.clone());
-      }
-    }
-    let mut guards = Vec::with_capacity(purging.len());
-    for id in &purging {
-      guards.push(sync_lock(id).lock_owned().await);
-    }
     for id in &self.ids {
       forget_tokens(&id.0);
     }
-    let deleted =
-      query::filesystem_provider::batch_delete_filesystem_providers(
-        self.ids,
-      )
-      .await?;
-    drop(guards);
-    for id in &purging {
-      git::remove_cache(id).await;
-    }
-    Ok(deleted)
+    delete_providers(self.ids).await
   }
 }
 

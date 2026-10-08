@@ -2,7 +2,6 @@ use axum::http::StatusCode;
 use cicada_client::{
   api::write::*,
   entities::{
-    EncryptedData,
     encryption_key::EncryptionKeyId,
     key_provider::{
       KeyProviderId, KeyProviderKind, KeyProviderRecord,
@@ -17,12 +16,18 @@ use secrecy::ExposeSecret as _;
 
 use crate::{
   api::write::{
-    WriteArgs, credential_id_moved,
+    WriteArgs,
     encryption_key::{is_super_admin, super_admin_for},
-    endpoint_moved, ensure_credential_id_reentered,
-    ensure_credential_id_unchanged, ensure_credential_reentered,
-    ensure_host_path_allowed, ensure_probed_endpoint_unchanged,
-    merged_credential_id, restore_all_in_tx, trimmed,
+    ensure_host_path_allowed,
+    provider_rules::{
+      CicadaIdentityUpdate, canonical_cicada_credential,
+      credential_id_moved, endpoint_moved,
+      ensure_barbican_connection, ensure_cicada_connection,
+      ensure_cicada_identity_unchanged,
+      ensure_credential_id_reentered, ensure_credential_reentered,
+      merged_credential_id,
+    },
+    restore_all_in_tx, trimmed,
   },
   clients::{KeyCredential, cicada, ensure_endpoint_no_userinfo},
   db::{
@@ -40,8 +45,9 @@ use crate::{
       ensure_bootstrap_key, probe_key_provider,
       resolve_provider_credential,
     },
-    rotate_encryption_key, rotate_envelope_key,
+    move_provider_credential,
   },
+  names::validate_plain_name,
 };
 
 /// Kind specific connection requirements, applied to the final
@@ -66,33 +72,14 @@ fn validate_kind_config(
       }
     }
     KeyProviderKind::Barbican => {
-      if auth_endpoint.is_none() {
-        return Err(
-          anyhow!(
-            "Barbican kind requires 'auth_endpoint' (Keystone identity endpoint)"
-          )
-          .status_code(StatusCode::BAD_REQUEST),
-        );
-      }
-      if credential_id.is_none() {
-        return Err(
-          anyhow!(
-            "Barbican kind requires 'credential_id' (Keystone application credential id)"
-          )
-          .status_code(StatusCode::BAD_REQUEST),
-        );
-      }
+      ensure_barbican_connection(auth_endpoint, credential_id)?;
     }
     KeyProviderKind::Vault => {}
     KeyProviderKind::Cicada => {
       // Another Cicada Core. http stays allowed like the other
       // kinds, warned on: the wrapped key material transits on
       // every wrap and unwrap.
-      cicada::ensure_cicada_endpoint(endpoint)?;
-      if let Some(credential_id) = credential_id {
-        cicada::validate_api_key_id(credential_id)
-          .status_code(StatusCode::BAD_REQUEST)?;
-      }
+      ensure_cicada_connection(Some(endpoint), credential_id)?;
     }
   }
   Ok(())
@@ -330,8 +317,11 @@ async fn encrypt_credential(
   inline: &KeyCredential,
   provider_id: &str,
 ) -> mogh_error::Result<cicada_client::entities::EncryptedData> {
-  let payload = serde_json::to_vec(inline)
-    .context("Failed to serialize key provider credential")?;
+  // The plaintext credential, wiped once sealed.
+  let payload = mogh_encryption::Zeroizing::new(
+    serde_json::to_vec(inline)
+      .context("Failed to serialize key provider credential")?,
+  );
   encrypt_data(&bootstrap.0, &payload, &provider_id)
     .await
     .map_err(|e| {
@@ -397,6 +387,51 @@ struct Reentry {
 /// `endpoint`, or a Barbican provider's `auth_endpoint` (Keystone,
 /// which is sent the application credential secret). The request
 /// values are the normalized ones (None = left out).
+/// The plain http warnings of an OvhKms / Barbican / Vault key
+/// provider (allowed, for in-cluster setups such as an OpenBao over
+/// plain http): the KMS credential and the key material cross the
+/// hop unencrypted (the KMS credential to a Barbican provider's
+/// Keystone auth endpoint too), and responses can be forged. The
+/// Cicada kind warns through [cicada::warn_http] instead, which
+/// knows its credential modes.
+fn kms_http_warnings(
+  kind: KeyProviderKind,
+  name: &str,
+  endpoint: &str,
+  auth_endpoint: Option<&str>,
+) -> Vec<String> {
+  use crate::clients::cicada::credential::plain_http_warning;
+  let what = format!("{kind} key provider '{name}'");
+  let mut warnings = Vec::new();
+  warnings.extend(plain_http_warning(
+    &what,
+    endpoint,
+    "the KMS credential and the key material",
+  ));
+  if let Some(auth_endpoint) = auth_endpoint {
+    warnings.extend(plain_http_warning(
+      &format!("{what} (auth endpoint)"),
+      auth_endpoint,
+      "the KMS credential",
+    ));
+  }
+  warnings
+}
+
+/// Logs [kms_http_warnings].
+fn warn_kms_http(
+  kind: KeyProviderKind,
+  name: &str,
+  endpoint: &str,
+  auth_endpoint: Option<&str>,
+) {
+  for warning in
+    kms_http_warnings(kind, name, endpoint, auth_endpoint)
+  {
+    warn!("{warning}");
+  }
+}
+
 fn repointed(
   stored: &KeyProviderRecord,
   endpoint: Option<&str>,
@@ -470,12 +505,24 @@ impl ConnectionUpdate {
   }
 
   /// Whether the update changes anything but the name of `stored`:
-  /// a field counts only when it differs from the stored value
+  /// its connection ([ConnectionUpdate::changes_connection]) or the
+  /// bootstrap key of its inline credential.
+  fn changes(&self, stored: &KeyProviderRecord) -> bool {
+    self.changes_connection(stored)
+      || self.encryption_key.as_ref().is_some_and(|key| {
+        stored.encryption_key.as_ref().is_none_or(|s| s.0 != key.0)
+      })
+  }
+
+  /// Whether the update changes how `stored` connects: its
+  /// endpoint or Keystone auth endpoint, credential id, inline
+  /// credential or certificate parts, or credential file paths. A
+  /// field counts only when it differs from the stored value
   /// (normalized: trimmed, "" clearing an optional one), so
   /// re-sending unchanged values (Terraform sends `endpoint` on
   /// every update) is not a change. An inline credential part
   /// always is.
-  fn changes(&self, stored: &KeyProviderRecord) -> bool {
+  fn changes_connection(&self, stored: &KeyProviderRecord) -> bool {
     /// An optional text field: None = left out, "" = clear.
     fn changed(
       sent: &Option<String>,
@@ -503,10 +550,40 @@ impl ConnectionUpdate {
         &self.certificate_key_path,
         &stored.certificate_key_path,
       )
-      || self.encryption_key.as_ref().is_some_and(|key| {
-        stored.encryption_key.as_ref().is_none_or(|s| s.0 != key.0)
-      })
   }
+}
+
+/// A super admin's (403 for any other admin) when encryption keys
+/// live on the key provider (`keys`: active or archived ones) and
+/// the update changes how it connects
+/// ([ConnectionUpdate::changes_connection]). Every load of those
+/// keys goes through the provider's endpoint, which is handed the
+/// key's location on the KMS (a Cicada provider: the wrapped key
+/// blob), so a plain admin pointing it at their own server could
+/// capture the keys. A rename, and moving the stored credential to
+/// another bootstrap key, stay any admin's. Checked on the early
+/// read, and again on the locked row
+/// ([query::key_provider::update_key_provider]).
+fn ensure_may_reconnect(
+  client: &crate::auth::middleware::Client,
+  provider: &KeyProviderRecord,
+  keys: bool,
+) -> mogh_error::Result<()> {
+  if !keys || is_super_admin(client) {
+    return Ok(());
+  }
+  Err(
+    anyhow!(
+      "Only a super admin can change the endpoint, credential or \
+      credential files of key provider '{}': encryption keys live on \
+      it (archived ones included), and every load of them goes \
+      through its endpoint, which is handed their location on the \
+      KMS (or their wrapped material). Renaming it and moving its \
+      stored credential to another bootstrap key stay any admin's",
+      provider.name
+    )
+    .status_code(StatusCode::FORBIDDEN),
+  )
 }
 
 impl Resolve<WriteArgs> for CreateKeyProvider {
@@ -529,10 +606,11 @@ impl Resolve<WriteArgs> for CreateKeyProvider {
     )
   )]
   async fn resolve(
-    self,
+    mut self,
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
+    self.name = validate_plain_name("key provider", &self.name)?;
 
     let endpoint = trimmed(Some(self.endpoint))
       .context("Key provider requires 'endpoint'")
@@ -620,12 +698,10 @@ impl Resolve<WriteArgs> for CreateKeyProvider {
         if matches!(self.kind, KeyProviderKind::Cicada) =>
       {
         if let Some(token) = &inline.token {
-          let canonical = cicada::canonical_credential(
+          let canonical = canonical_cicada_credential(
             credential_id.as_deref(),
             token.expose_secret(),
-          )
-          .context("Invalid Cicada credential")
-          .status_code(StatusCode::BAD_REQUEST)?;
+          )?;
           inline.token =
             Some(secrecy::SecretString::from(canonical.to_string()));
         }
@@ -639,6 +715,13 @@ impl Resolve<WriteArgs> for CreateKeyProvider {
         &endpoint,
         credential_id.as_deref(),
         "key material",
+      );
+    } else {
+      warn_kms_http(
+        self.kind,
+        &self.name,
+        &endpoint,
+        auth_endpoint.as_deref(),
       );
     }
     let bootstrap = match (&inline, self.encryption_key) {
@@ -769,6 +852,10 @@ impl Resolve<WriteArgs> for UpdateKeyProvider {
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
+    self.name = self
+      .name
+      .map(|name| validate_plain_name("key provider", &name))
+      .transpose()?;
     let provider =
       query::key_provider::get_key_provider(&self.id.0).await?;
     // Anything but the name changes how the keys on the provider
@@ -786,6 +873,19 @@ impl Resolve<WriteArgs> for UpdateKeyProvider {
         "update the connection or credential of",
       )
       .await?;
+    }
+    // Any provider encryption keys live on (archived ones too):
+    // its connection is a super admin's. A fast 403 before the
+    // probe; decided on the locked row below.
+    if connection.changes_connection(&provider)
+      && !is_super_admin(client)
+    {
+      ensure_may_reconnect(
+        client,
+        &provider,
+        query::key_provider::key_provider_in_use(&provider.id, true)
+          .await?,
+      )?;
     }
     if self.auth_endpoint.is_some()
       && !matches!(provider.kind, KeyProviderKind::Barbican)
@@ -905,12 +1005,10 @@ impl Resolve<WriteArgs> for UpdateKeyProvider {
     let inline = match inline {
       Some(mut inline) if cicada_kind => {
         if let Some(token) = &inline.token {
-          let canonical = cicada::canonical_credential(
+          let canonical = canonical_cicada_credential(
             merged_id.as_deref(),
             token.expose_secret(),
-          )
-          .context("Invalid Cicada credential")
-          .status_code(StatusCode::BAD_REQUEST)?;
+          )?;
           inline.token =
             Some(secrecy::SecretString::from(canonical.to_string()));
         }
@@ -959,6 +1057,18 @@ impl Resolve<WriteArgs> for UpdateKeyProvider {
       self.endpoint.as_deref(),
       self.auth_endpoint.as_deref(),
     );
+    // The Cicada kind warns with its probe, below.
+    if repoint && !cicada_kind {
+      warn_kms_http(
+        provider.kind,
+        &provider.name,
+        self.endpoint.as_deref().unwrap_or(&provider.endpoint),
+        self
+          .auth_endpoint
+          .as_deref()
+          .or(provider.auth_endpoint.as_deref()),
+      );
+    }
     let ovh = matches!(provider.kind, KeyProviderKind::OvhKms);
     // The stored envelope the new inline credential keeps parts
     // of, which guards its store.
@@ -1151,7 +1261,7 @@ impl Resolve<WriteArgs> for UpdateKeyProvider {
       clears,
       // Decisive: the gates comparing with the stored values, again
       // on the locked row.
-      |stored| {
+      |stored, keys| {
         if unchanged_connection
           && !is_super_admin(client)
           && connection.changes(stored)
@@ -1166,6 +1276,9 @@ impl Resolve<WriteArgs> for UpdateKeyProvider {
             )
             .status_code(StatusCode::CONFLICT),
           );
+        }
+        if connection.changes_connection(stored) {
+          ensure_may_reconnect(client, stored, keys)?;
         }
         for ((field, current), path) in [
           ("token_path", &stored.token_path),
@@ -1205,31 +1318,19 @@ impl Resolve<WriteArgs> for UpdateKeyProvider {
           );
         }
         if cicada_kind {
-          // The credential id rules, again on the locked row: a
-          // changed id still needs the credential in this request,
-          // the id the credential was parsed (and probed) under
-          // must still be the merged result, and the endpoint the
-          // probe verified must still be the row's.
-          ensure_credential_id_reentered(
-            credential_id_moved(
-              stored.credential_id.as_deref(),
-              request_credential_id.as_deref(),
-              clears.credential_id,
-            ),
-            reentry.inline || reentry.files,
-          )?;
-          ensure_credential_id_unchanged(
-            validated_credential_id.as_ref().map(|id| id.as_deref()),
-            merged_credential_id(
-              stored.credential_id.as_deref(),
-              request_credential_id.as_deref(),
-              clears.credential_id,
-            ),
-          )?;
-          ensure_probed_endpoint_unchanged(
-            probed_endpoint.as_deref(),
-            endpoint.as_deref(),
+          ensure_cicada_identity_unchanged(
+            stored.credential_id.as_deref(),
             &stored.endpoint,
+            &CicadaIdentityUpdate {
+              credential_id: request_credential_id.as_deref(),
+              clear_credential_id: clears.credential_id,
+              reentered: reentry.inline || reentry.files,
+              validated_credential_id: validated_credential_id
+                .as_ref()
+                .map(|id| id.as_deref()),
+              probed_endpoint: probed_endpoint.as_deref(),
+              endpoint: endpoint.as_deref(),
+            },
           )?;
         }
         Ok(())
@@ -1248,37 +1349,6 @@ impl Resolve<WriteArgs> for UpdateKeyProvider {
 }
 
 //
-
-/// Write a re-wrapped credential back, compare-and-swap on the
-/// envelope it was read from (`expected_key`, the wrapped DEK).
-/// It's the same guard `encryption::rotation` uses for every other
-/// envelope move.
-///
-/// Without it an UpdateKeyProvider committing a fresh credential
-/// between this handler's read and its write would be silently
-/// reverted to the old one, and the provider would keep working
-/// until the old credential is destroyed remotely.
-pub(crate) async fn store_moved_credential(
-  id: &KeyProviderId,
-  bootstrap: &EncryptionKeyId,
-  data: EncryptedData,
-  expected_key: &str,
-) -> mogh_error::Result<KeyProviderRecord> {
-  if !query::key_provider::update_key_provider_credential_if(
-    id,
-    bootstrap,
-    data,
-    expected_key,
-  )
-  .await?
-  {
-    return Err(
-      anyhow!("Key provider credential changed concurrently, retry")
-        .status_code(StatusCode::CONFLICT),
-    );
-  }
-  query::key_provider::get_key_provider(&id.0).await
-}
 
 impl Resolve<WriteArgs> for UpdateKeyProviderEncryptionKey {
   #[instrument(
@@ -1303,36 +1373,16 @@ impl Resolve<WriteArgs> for UpdateKeyProviderEncryptionKey {
       "move the credential of",
     )
     .await?;
-    let Some(data) =
-      query::key_provider::get_key_provider_credential(&provider.id)
-        .await?
-    else {
-      // Nothing stored to move: credential-file providers no-op.
+    // Nothing stored to move: credential-file providers no-op.
+    if !provider.credential_set {
       return Ok(provider);
-    };
+    }
     let bootstrap =
       bootstrap_key(&self.encryption_key, Some(&provider.id)).await?;
-    let current = provider.encryption_key.as_ref().context(
-      "Key provider has a credential but no bootstrap key",
-    )?;
-    let expected_key = data.key.clone();
-
-    // Re encrypt the envelope key with the new master key.
-    let data = rotate_encryption_key(
-      &current.0,
-      data,
-      &provider.id.0,
-      &bootstrap.id.0,
-    )
-    .await?;
-
-    store_moved_credential(
-      &provider.id,
-      &bootstrap.id,
-      data,
-      &expected_key,
-    )
-    .await
+    // Only the wrapped data key is re-encrypted, under the new
+    // bootstrap key.
+    move_provider_credential(provider, Some(&bootstrap.id)).await?;
+    query::key_provider::get_key_provider(&self.id.0).await
   }
 }
 
@@ -1360,29 +1410,10 @@ impl Resolve<WriteArgs> for RotateKeyProviderEnvelopeKey {
       "rewrap the credential of",
     )
     .await?;
-    let Some(data) =
-      query::key_provider::get_key_provider_credential(&provider.id)
-        .await?
-    else {
-      // Nothing stored to rotate: credential-file providers no-op.
-      return Ok(provider);
-    };
-    let bootstrap = provider.encryption_key.as_ref().context(
-      "Key provider has a credential but no bootstrap key",
-    )?;
-    let expected_key = data.key.clone();
-
-    // Re encrypt the credential with a fresh envelope key.
-    let data =
-      rotate_envelope_key(&bootstrap.0, data, &provider.id.0).await?;
-
-    store_moved_credential(
-      &provider.id,
-      bootstrap,
-      data,
-      &expected_key,
-    )
-    .await
+    // A fresh data key under the same bootstrap key (nothing stored:
+    // credential-file providers no-op).
+    move_provider_credential(provider, None).await?;
+    query::key_provider::get_key_provider(&self.id.0).await
   }
 }
 
@@ -1404,6 +1435,9 @@ impl Resolve<WriteArgs> for TestKeyProvider {
     client.admin_only()?;
     let provider =
       query::key_provider::get_key_provider(&self.id.0).await?;
+    // A Test reaches the remote even right after a refusal: the
+    // remote side may have been fixed since.
+    crate::clients::cicada::clear_backoff(&provider.id.0);
     probe_key_provider(&provider, None).await.map_err(|e| {
       e.error.context(format!(
         "Key provider '{}' verification failed",
@@ -1523,5 +1557,60 @@ impl Resolve<WriteArgs> for BatchRestoreKeyProviders {
       cicada::forget_tokens(&id.0);
     }
     Ok(response)
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  /// Every key provider kind on plain http warns that its KMS
+  /// credential and key material travel unencrypted (a Barbican
+  /// provider's auth endpoint, the credential), like the Cicada
+  /// kind does; https never warns.
+  #[test]
+  fn kms_providers_on_plain_http_warn() {
+    for kind in [
+      KeyProviderKind::Vault,
+      KeyProviderKind::Barbican,
+      KeyProviderKind::OvhKms,
+    ] {
+      let warnings = kms_http_warnings(
+        kind,
+        "kms",
+        " HTTP://kms.internal:8200",
+        None,
+      );
+      assert_eq!(warnings.len(), 1, "{kind}");
+      assert!(
+        warnings[0]
+          .starts_with(&format!("{kind} key provider 'kms'")),
+        "{}",
+        warnings[0]
+      );
+      assert!(
+        warnings[0].contains(
+          "the KMS credential and the key material travel unencrypted"
+        ),
+        "{}",
+        warnings[0]
+      );
+      assert!(
+        kms_http_warnings(kind, "kms", "https://kms.internal", None)
+          .is_empty()
+      );
+    }
+    let warnings = kms_http_warnings(
+      KeyProviderKind::Barbican,
+      "kms",
+      "https://barbican.internal",
+      Some("http://keystone.internal:5000"),
+    );
+    assert_eq!(warnings.len(), 1);
+    assert!(
+      warnings[0].contains("(auth endpoint) uses plain http"),
+      "{}",
+      warnings[0]
+    );
   }
 }

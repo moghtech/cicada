@@ -3,7 +3,9 @@ use cicada_client::api::write::{
   RetireOtherDevicePublicKeys, RetireOtherDevicePublicKeysResponse,
   SendDeviceCommand, SendDeviceCommandResponse, UpdateDevice,
 };
-use cicada_client::api::ws::{CoreWsFrame, WsCommand};
+use cicada_client::api::ws::{
+  CoreWsFrame, KICK_KEY_REMOVED, WsCommand,
+};
 use cicada_client::entities::device::DeviceRecord;
 use mogh_auth_server::middleware::check_cidr_whitelist;
 use mogh_error::{
@@ -14,8 +16,12 @@ use mogh_resolver::Resolve;
 
 use crate::{
   api::write::WriteArgs,
-  auth::{middleware::Client, normalize_cidr_whitelist},
+  auth::{
+    middleware::Client, normalize_cidr_whitelist,
+    normalize_opt_cidr_whitelist,
+  },
   db::query,
+  names::{normalize_groups, validate_label},
   ws::registry,
 };
 
@@ -39,6 +45,9 @@ impl Resolve<WriteArgs> for CreateDevice {
     client.not_device()?;
     client.not_recovery_key()?;
     client.only_admin_users()?;
+    // Also the name a periphery onboarding picks for itself
+    // (CICADA_DEVICE_NAME).
+    self.name = validate_label("device", &self.name)?;
     // If called by onboarding key, make sure it gets exactly
     // these groups, and if no specific whitelist passed then also the
     // onboarding key's source ip whitelist.
@@ -58,6 +67,7 @@ impl Resolve<WriteArgs> for CreateDevice {
         self.cidr_whitelist = key.cidr_whitelist.clone();
       }
     }
+    self.groups = normalize_groups(std::mem::take(&mut self.groups));
     self.cidr_whitelist = normalize_cidr_whitelist(std::mem::take(
       &mut self.cidr_whitelist,
     ))?;
@@ -102,10 +112,12 @@ impl Resolve<WriteArgs> for UpdateDevice {
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
-    if let Some(cidr_whitelist) = self.cidr_whitelist.take() {
-      self.cidr_whitelist =
-        Some(normalize_cidr_whitelist(cidr_whitelist)?);
+    if let Some(name) = self.name.as_deref() {
+      self.name = Some(validate_label("device", name)?);
     }
+    self.groups = self.groups.take().map(normalize_groups);
+    self.cidr_whitelist =
+      normalize_opt_cidr_whitelist(self.cidr_whitelist.take())?;
     let device = query::device::update_device(self).await?;
     // Any update can affect the session (enabled, groups → policy
     // resolution, the key it was signed with): kick the live
@@ -263,7 +275,7 @@ impl Resolve<WriteArgs> for RetireOtherDevicePublicKeys {
       registry::kick_key(
         &device.id.0,
         &key.public_key,
-        "device public key removed",
+        KICK_KEY_REMOVED,
       );
     }
     Ok(RetireOtherDevicePublicKeysResponse { retired })

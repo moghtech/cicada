@@ -4,7 +4,10 @@ use cicada_client::api::write::{
 use mogh_resolver::Resolve;
 
 use crate::{
-  api::write::WriteArgs, db::query, ws::events::PolicyChange,
+  api::write::WriteArgs,
+  db::query,
+  names::{normalize_groups, validate_label},
+  ws::events::PolicyChange,
 };
 
 //
@@ -27,10 +30,13 @@ impl Resolve<WriteArgs> for CreatePolicy {
     )
   )]
   async fn resolve(
-    self,
+    mut self,
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
+    self.name = validate_label("policy", &self.name)?;
+    // Before the change events are targeted at them.
+    self.groups = self.groups.take().map(normalize_groups);
     // Policy writes target their change events themselves, see
     // PolicyChange.
     let change = PolicyChange::before(
@@ -65,10 +71,14 @@ impl Resolve<WriteArgs> for UpdatePolicy {
     )
   )]
   async fn resolve(
-    self,
+    mut self,
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
+    if let Some(name) = self.name.as_deref() {
+      self.name = Some(validate_label("policy", name)?);
+    }
+    self.groups = self.groups.take().map(normalize_groups);
     let change = PolicyChange::before(
       std::slice::from_ref(&self.id),
       self.groups.as_deref().unwrap_or_default(),

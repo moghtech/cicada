@@ -1,5 +1,3 @@
-use std::collections::HashSet;
-
 use cicada_client::{
   api::write::{
     BatchDeleteUsers, CreateUser, DeleteUser, UpdateUser,
@@ -12,8 +10,9 @@ use mogh_resolver::Resolve;
 
 use crate::{
   api::write::WriteArgs,
-  auth::{CicadaAuthImpl, normalize_cidr_whitelist},
-  db::query,
+  auth::{CicadaAuthImpl, normalize_opt_cidr_whitelist},
+  db::{query, records::UserRecord},
+  names::normalize_groups,
 };
 
 /// Only a super admin may delete a super admin (as only a super
@@ -26,6 +25,53 @@ fn ensure_super_admin_deletable(
     return Err(
       anyhow!("Only a super admin can delete a super admin")
         .status_code(StatusCode::FORBIDDEN),
+    );
+  }
+  Ok(())
+}
+
+/// The rules of an update that depend on the target's row. They
+/// run on the row read up front (the early refusal), and again on
+/// the row the update locks under the super admin guard
+/// ([query::user::update_user_checked]): a target promoted in
+/// between must not let a plain admin's edit through.
+/// `rule_fields`: the update sets `enabled`, `groups`, `admin` or
+/// `super_admin`.
+fn ensure_may_update_target(
+  caller: &UserEntity,
+  rule_fields: bool,
+  target: &UserRecord,
+) -> mogh_error::Result<()> {
+  // Any edit of a super admin by another user is the super
+  // admin's privilege: disabling (or renaming / regrouping) one
+  // would otherwise be a lockout by the back door. The last super
+  // admin can only be demoted or disabled by another super admin,
+  // and never by themselves (self edits strip the flags).
+  if target.id != caller.id
+    && !caller.super_admin
+    && target.super_admin
+  {
+    return Err(
+      anyhow!("Only a super admin can update a super admin")
+        .status_code(StatusCode::FORBIDDEN),
+    );
+  }
+  // What a workload user can do is defined by its rule alone,
+  // applied again on every token exchange and whenever the rule
+  // is saved: an edit here would silently last until the next
+  // one. That includes `enabled`, the state of the rule and its
+  // issuer (disable the rule to stop its workloads): a user
+  // disabled here would be enabled again by the next save of any
+  // rule of its issuer. The super admin flag is never a
+  // workload's. Renaming it and its ip whitelist stay the
+  // admin's.
+  if target.workload.is_some() && rule_fields {
+    return Err(
+      anyhow!(
+        "The groups, admin flag and enabled state of a workload \
+        user are set by its trusted issuer rule"
+      )
+      .status_code(StatusCode::BAD_REQUEST),
     );
   }
   Ok(())
@@ -79,10 +125,9 @@ impl Resolve<WriteArgs> for CreateUser {
     )?;
 
     CicadaAuthImpl.validate_username(&self.username)?;
-    if let Some(cidr_whitelist) = self.cidr_whitelist.take() {
-      self.cidr_whitelist =
-        Some(normalize_cidr_whitelist(cidr_whitelist)?);
-    }
+    self.groups = self.groups.take().map(normalize_groups);
+    self.cidr_whitelist =
+      normalize_opt_cidr_whitelist(self.cidr_whitelist.take())?;
 
     // Without a password the user can only log in through an
     // external provider (the empty hash means password login is
@@ -129,10 +174,14 @@ impl Resolve<WriteArgs> for UpdateUser {
     WriteArgs { client, ip, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
-    if let Some(cidr_whitelist) = self.cidr_whitelist.take() {
-      self.cidr_whitelist =
-        Some(normalize_cidr_whitelist(cidr_whitelist)?);
+    // A rename follows CreateUser's rule, as the auth surface's
+    // own rename does.
+    if let Some(username) = &self.username {
+      CicadaAuthImpl.validate_username(username)?;
     }
+    self.groups = self.groups.take().map(normalize_groups);
+    self.cidr_whitelist =
+      normalize_opt_cidr_whitelist(self.cidr_whitelist.take())?;
     let caller = client.as_user()?;
     let target = query::user::get_user(&self.id.0).await?;
     if self.id == caller.id {
@@ -156,54 +205,29 @@ impl Resolve<WriteArgs> for UpdateUser {
           .status_code(StatusCode::BAD_REQUEST),
         );
       }
-    } else if !caller.super_admin {
-      // Granting and revoking another user's admin / super admin
-      // flags is the super admin's privilege...
-      if self.admin.is_some() || self.super_admin.is_some() {
-        return Err(
-          anyhow!(
-            "Only a super admin can change another user's admin or \
-            super admin flags"
-          )
-          .status_code(StatusCode::FORBIDDEN),
-        );
-      }
-      // ...and so is any edit of a super admin at all: disabling
-      // (or renaming / regrouping) one would otherwise be a
-      // lockout by the back door. The last super admin can only
-      // be demoted or disabled by another super admin, and never
-      // by themselves (self edits strip the flags above).
-      if target.super_admin {
-        return Err(
-          anyhow!("Only a super admin can update a super admin")
-            .status_code(StatusCode::FORBIDDEN),
-        );
-      }
-    }
-    // What a workload user can do is defined by its rule alone,
-    // applied again on every token exchange and whenever the rule
-    // is saved: an edit here would silently last until the next
-    // one. That includes `enabled`, the state of the rule and its
-    // issuer (disable the rule to stop its workloads): a user
-    // disabled here would be enabled again by the next save of any
-    // rule of its issuer. The super admin flag is never a
-    // workload's. Renaming it and its ip whitelist stay the
-    // admin's.
-    if target.workload.is_some()
-      && (self.enabled.is_some()
-        || self.groups.is_some()
-        || self.admin.is_some()
-        || self.super_admin.is_some())
+    } else if !caller.super_admin
+      && (self.admin.is_some() || self.super_admin.is_some())
     {
+      // Granting and revoking another user's admin / super admin
+      // flags is the super admin's privilege (and so is any edit
+      // of a super admin, see ensure_may_update_target).
       return Err(
         anyhow!(
-          "The groups, admin flag and enabled state of a workload \
-          user are set by its trusted issuer rule"
+          "Only a super admin can change another user's admin or \
+          super admin flags"
         )
-        .status_code(StatusCode::BAD_REQUEST),
+        .status_code(StatusCode::FORBIDDEN),
       );
     }
-    let user = query::user::update_user(self).await?;
+    let rule_fields = self.enabled.is_some()
+      || self.groups.is_some()
+      || self.admin.is_some()
+      || self.super_admin.is_some();
+    let check = |target: &UserRecord| {
+      ensure_may_update_target(caller, rule_fields, target)
+    };
+    check(&target)?;
+    let user = query::user::update_user_checked(self, check).await?;
     query::user::user_entity(user).await
   }
 }
@@ -231,9 +255,14 @@ impl Resolve<WriteArgs> for DeleteUser {
           .status_code(StatusCode::FORBIDDEN),
       );
     }
-    let target = query::user::get_user(&self.id.0).await?;
-    ensure_super_admin_deletable(caller, target.super_admin)?;
-    let user = query::user::delete_user(self.id).await?;
+    // Checked on the row read now for the early refusal, and again
+    // on the row the delete locks (see ensure_may_update_target).
+    let check = |target: &UserRecord| {
+      ensure_super_admin_deletable(caller, target.super_admin)
+    };
+    check(&query::user::get_user(&self.id.0).await?)?;
+    let user =
+      query::user::delete_user_checked(self.id, check).await?;
     Ok(query::user::deleted_user_entity(user))
   }
 }
@@ -263,26 +292,13 @@ impl Resolve<WriteArgs> for BatchDeleteUsers {
       .collect::<Vec<_>>();
     // Like the other batch deletes, ids the caller cannot delete —
     // super admins, for a caller who is not one — are filtered out
-    // rather than refusing the batch. Ids matching no user stay
+    // rather than refusing the batch, by the delete itself on the
+    // rows it finds under the super admin guard (see
+    // ensure_super_admin_deletable). Ids matching no user stay
     // ignored by the delete.
-    let ids = if caller.super_admin {
-      ids
-    } else {
-      let protected = query::user::list_users_by_ids(&ids)
-        .await?
-        .into_iter()
-        .filter(|user| {
-          ensure_super_admin_deletable(caller, user.super_admin)
-            .is_err()
-        })
-        .map(|user| user.id.0)
-        .collect::<HashSet<_>>();
-      ids
-        .into_iter()
-        .filter(|id| !protected.contains(&id.0))
-        .collect()
-    };
-    let users = query::user::batch_delete_users(ids).await?;
+    let users =
+      query::user::batch_delete_users(ids, !caller.super_admin)
+        .await?;
     Ok(
       users
         .into_iter()

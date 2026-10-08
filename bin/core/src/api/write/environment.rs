@@ -7,10 +7,9 @@ use cicada_client::entities::environment::EnvironmentId;
 use mogh_resolver::Resolve;
 
 use crate::{
-  api::write::{
-    WriteArgs, names::validate_environment_name, restore_all_in_tx,
-  },
+  api::write::{WriteArgs, restore_all_in_tx},
   db::{query, sql::id_uuid},
+  names::validate_environment_name,
 };
 
 // An environment's name is one segment of its path, which
@@ -50,12 +49,7 @@ impl Resolve<WriteArgs> for CreateEnvironment {
     }
     // A chosen key must be usable before it is adopted.
     if let Some(key) = &self.encryption_key {
-      crate::encryption::encryption_keys()
-        .get_or_insert(&key.0)
-        .await
-        .map_err(|e| {
-          e.error.context("Encryption key is not usable")
-        })?;
+      crate::encryption::usable_encryption_key(&key.0).await?;
     }
     let mut created =
       query::environment::create_environment(self).await?;
@@ -92,12 +86,7 @@ impl Resolve<WriteArgs> for UpdateEnvironment {
     // The environment-wide key must be usable before it is
     // adopted: every secret rotates onto it below.
     if let Some(key) = &self.encryption_key {
-      crate::encryption::encryption_keys()
-        .get_or_insert(&key.0)
-        .await
-        .map_err(|e| {
-          e.error.context("Encryption key is not usable")
-        })?;
+      crate::encryption::usable_encryption_key(&key.0).await?;
     }
     let updated =
       query::environment::update_environment(&self).await?;

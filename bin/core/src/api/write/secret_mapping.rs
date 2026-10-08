@@ -79,7 +79,7 @@ fn validate_mapping_config(
           .status_code(StatusCode::BAD_REQUEST),
         );
       }
-      return super::names::normalize_environment_reference(
+      return crate::names::normalize_environment_reference(
         "path", path,
       );
     }
@@ -110,6 +110,22 @@ async fn active_provider(
   Ok(provider)
 }
 
+/// Proves the mapping against the remote store (Map mode reads the
+/// map; Path mode verifies auth), at create and whenever an update
+/// changes what the remote serves: any failure is a 400.
+async fn verify_mapping(
+  mapping: &SecretMappingRecord,
+  provider: &SecretProviderRecord,
+) -> mogh_error::Result<()> {
+  test_mapping(mapping, provider)
+    .await
+    .map_err(|e| {
+      e.error.context("Secret mapping verification failed")
+    })
+    .status_code(StatusCode::BAD_REQUEST)?;
+  Ok(())
+}
+
 impl Resolve<WriteArgs> for CreateSecretMapping {
   #[instrument(
     "CreateSecretMapping",
@@ -130,6 +146,7 @@ impl Resolve<WriteArgs> for CreateSecretMapping {
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
+    let name = crate::names::validate_mapping_name(&self.name)?;
     // The environment must exist and be active.
     let environment =
       query::environment::get_environment(&self.environment.0)
@@ -156,7 +173,7 @@ impl Resolve<WriteArgs> for CreateSecretMapping {
         cicada_client::entities::secret_mapping::SecretMappingId::from_u128(
           id.as_u128(),
         ),
-      name: self.name.clone(),
+      name: name.clone(),
       environment: environment.id.clone(),
       environment_name: environment.path.clone(),
       provider: provider.id.clone(),
@@ -167,17 +184,12 @@ impl Resolve<WriteArgs> for CreateSecretMapping {
       created_at: Default::default(),
       updated_at: Default::default(),
     };
-    test_mapping(&candidate, &provider)
-      .await
-      .map_err(|e| {
-        e.error.context("Secret mapping verification failed")
-      })
-      .status_code(StatusCode::BAD_REQUEST)?;
+    verify_mapping(&candidate, &provider).await?;
 
     query::secret_mapping::create_secret_mapping(
       CreateSecretMappingQuery {
         id,
-        name: self.name,
+        name,
         environment: id_uuid(&environment.id)?,
         provider: id_uuid(&provider.id)?,
         position,
@@ -218,14 +230,21 @@ impl Resolve<WriteArgs> for UpdateSecretMapping {
     if let Some(position) = self.position {
       i64_field(position, "position")?;
     }
-    // A destination environment must exist and be active.
+    // A name is required: an empty one is refused, not a clear.
+    if let Some(name) = &self.name {
+      self.name = Some(crate::names::validate_mapping_name(name)?);
+    }
+    // A destination environment must exist and be active, by id or
+    // path: the mapping moves to its id.
     if let Some(environment) = &self.environment
       && *environment != mapping.environment
     {
-      query::environment::get_environment(&environment.0)
-        .await
-        .map_err(|e| e.error.context("Environment not found"))
-        .status_code(StatusCode::BAD_REQUEST)?;
+      let destination =
+        query::environment::get_environment(&environment.0)
+          .await
+          .map_err(|e| e.error.context("Environment not found"))
+          .status_code(StatusCode::BAD_REQUEST)?;
+      self.environment = Some(destination.id);
     }
     let provider = active_provider(
       self.provider.as_ref().unwrap_or(&mapping.provider),
@@ -233,21 +252,40 @@ impl Resolve<WriteArgs> for UpdateSecretMapping {
     .await?;
     self.path = self.path.map(|p| p.trim().to_string());
     self.field = self.field.map(|f| f.trim().to_string());
+    let mode = self.mode.unwrap_or(mapping.mode);
+    // An empty string clears the field.
+    let field = match &self.field {
+      Some(field) => Some(field.clone()).filter(|f| !f.is_empty()),
+      None => mapping.field.clone(),
+    };
     // Validate the merged config, so the update cannot flip mode
     // or blank fields into a combination create would reject.
     let path = validate_mapping_config(
       provider.kind,
-      self.mode.unwrap_or(mapping.mode),
+      mode,
       self.path.as_deref().unwrap_or(&mapping.path),
-      // An empty string clears the field.
-      match &self.field {
-        Some(field) => Some(field.as_str()).filter(|f| !f.is_empty()),
-        None => mapping.field.as_deref(),
-      },
+      field.as_deref(),
     )?;
-    // Store the normalized path (a stored one kept across a move to
-    // a Cicada provider included).
-    if path != mapping.path {
+    // A changed provider, mode or path is verified against the
+    // remote store before it is stored, as at create (fields left
+    // null, or sent unchanged, never reach the remote).
+    if provider.id.0 != mapping.provider.0
+      || mode != mapping.mode
+      || path != mapping.path
+    {
+      let candidate = SecretMappingRecord {
+        provider: provider.id.clone(),
+        mode,
+        path: path.clone(),
+        field,
+        ..mapping.clone()
+      };
+      verify_mapping(&candidate, &provider).await?;
+    }
+    // Store the normalized path: a sent one always (even when it
+    // normalizes to the stored one), a stored one when a move to a
+    // Cicada provider normalizes it.
+    if self.path.is_some() || path != mapping.path {
       self.path = Some(path);
     }
     let updated =

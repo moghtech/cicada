@@ -3,6 +3,7 @@ use cicada_client::api::write::{
   RenewApiTokenResponse, RevokeApiToken,
 };
 use cicada_client::entities::NoData;
+use mogh_auth_server::AuthImpl as _;
 use mogh_error::{
   AddStatusCodeError as _, StatusCode, anyhow::anyhow,
 };
@@ -10,9 +11,12 @@ use mogh_resolver::Resolve;
 
 use crate::{
   api::write::WriteArgs,
-  auth::token::{
-    TokenSession, mint_api_token_for_key, renew_api_token,
-    revoke_api_token,
+  auth::{
+    CicadaAuthImpl,
+    token::{
+      TokenSession, mint_api_token_for_key, renew_api_token,
+      revoke_api_token,
+    },
   },
   db::query,
 };
@@ -46,6 +50,12 @@ impl Resolve<WriteArgs> for CreateApiToken {
         .status_code(StatusCode::BAD_REQUEST),
       );
     };
+    // The label is optional, and otherwise follows the rule of the
+    // key names (at most 200 characters, no control characters):
+    // ListApiTokens shows it.
+    if !self.name.is_empty() {
+      CicadaAuthImpl.validate_api_key_name(&self.name)?;
+    }
     let minted = mint_api_token_for_key(
       api_key.id.clone(),
       client.as_user()?.clone(),

@@ -2,8 +2,6 @@ use axum::http::StatusCode;
 use cicada_client::{
   api::write::*,
   entities::{
-    EncryptedData,
-    encryption_key::EncryptionKeyId,
     secret_provider::{
       SecretProviderId, SecretProviderKind, SecretProviderRecord,
     },
@@ -16,11 +14,18 @@ use mogh_resolver::Resolve;
 
 use crate::{
   api::write::{
-    WriteArgs, credential_id_moved, encryption_key::is_super_admin,
-    endpoint_moved, ensure_credential_id_reentered,
-    ensure_credential_id_unchanged, ensure_credential_reentered,
-    ensure_host_path_allowed, ensure_probed_endpoint_unchanged,
-    merged_credential_id, restore_all_in_tx, trimmed,
+    WriteArgs,
+    encryption_key::is_super_admin,
+    ensure_host_path_allowed,
+    provider_rules::{
+      CicadaIdentityUpdate, canonical_cicada_credential,
+      credential_id_moved, endpoint_moved,
+      ensure_barbican_connection, ensure_cicada_connection,
+      ensure_cicada_identity_unchanged,
+      ensure_credential_id_reentered, ensure_credential_reentered,
+      merged_credential_id, seal_provider_credential,
+    },
+    restore_all_in_tx, trimmed,
   },
   clients::{cicada, ensure_endpoint_no_userinfo},
   db::{
@@ -32,9 +37,8 @@ use crate::{
     },
     sql::{i64_field, id_uuid, new_id},
   },
-  encryption::{
-    encrypt_data, rotate_encryption_key, rotate_envelope_key,
-  },
+  encryption::move_provider_credential,
+  names::validate_plain_name,
   secret_providers::{invalidate_provider_mappings, probe_provider},
 };
 
@@ -61,63 +65,19 @@ fn validate_kind_config(
         .status_code(StatusCode::BAD_REQUEST),
     );
   }
-  if matches!(kind, SecretProviderKind::Cicada) {
+  match kind {
     // http stays allowed, as for Vault (in-cluster setups).
-    cicada::ensure_cicada_endpoint(endpoint)?;
-    if let Some(credential_id) = credential_id {
-      cicada::validate_api_key_id(credential_id)
-        .status_code(StatusCode::BAD_REQUEST)?;
+    SecretProviderKind::Cicada => {
+      ensure_cicada_connection(Some(endpoint), credential_id)
     }
+    SecretProviderKind::Barbican => {
+      ensure_barbican_connection(auth_endpoint, credential_id)
+    }
+    _ => Ok(()),
   }
-  if matches!(kind, SecretProviderKind::Barbican) {
-    if auth_endpoint.is_none() {
-      return Err(
-        anyhow!(
-          "Barbican kind requires 'auth_endpoint' (Keystone identity endpoint)"
-        )
-        .status_code(StatusCode::BAD_REQUEST),
-      );
-    }
-    if credential_id.is_none() {
-      return Err(
-        anyhow!(
-          "Barbican kind requires 'credential_id' (Keystone application credential id)"
-        )
-        .status_code(StatusCode::BAD_REQUEST),
-      );
-    }
-  }
-  Ok(())
 }
 
-use super::credential_encryption_key;
-
-/// The stored inline credential of a secret provider, decrypted
-/// (a probe of the provider under changed config).
-async fn resolve_stored_credential(
-  provider: &SecretProviderRecord,
-) -> mogh_error::Result<secrecy::SecretString> {
-  let encryption_key = provider.encryption_key.as_ref().context(
-    "Secret provider has an inline credential but no encryption key",
-  )?;
-  let data = query::secret_provider::get_secret_provider_credential(
-    &provider.id,
-  )
-  .await?
-  .context(
-    "Secret provider inline credential missing from database",
-  )?;
-  let value = crate::encryption::decrypt_string(
-    &encryption_key.0,
-    data,
-    &provider.id.0,
-  )
-  .await?
-  .context(
-    "Secret provider credential encryption key is not initialized",
-  )?;
-  Ok(secrecy::SecretString::from(value.to_string()))
-}
+use super::provider_rules::credential_encryption_key;
 
 /// The endpoint re-entry rule ([ensure_credential_reentered]) for
 /// an update of `stored` moving `endpoint` / `auth_endpoint` (the
@@ -160,10 +120,11 @@ impl Resolve<WriteArgs> for CreateSecretProvider {
     )
   )]
   async fn resolve(
-    self,
+    mut self,
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
+    self.name = validate_plain_name("secret provider", &self.name)?;
 
     let endpoint = trimmed(Some(self.endpoint))
       .context("Secret provider requires 'endpoint'")
@@ -171,7 +132,7 @@ impl Resolve<WriteArgs> for CreateSecretProvider {
     // `http://` stays allowed here: an in-cluster OpenBao over
     // plain http is a common (and contained) deployment.
     ensure_endpoint_no_userinfo(&endpoint)?;
-    let credential = self.credential.filter(|c| !c.is_empty());
+    let credential = trimmed(self.credential);
     let token_path = trimmed(self.token_path);
     // Before the probe below reads the file.
     ensure_host_path_allowed(
@@ -223,12 +184,10 @@ impl Resolve<WriteArgs> for CreateSecretProvider {
         if matches!(self.kind, SecretProviderKind::Cicada) =>
       {
         Some(
-          cicada::canonical_credential(
+          canonical_cicada_credential(
             credential_id.as_deref(),
             &credential,
-          )
-          .context("Invalid Cicada credential")
-          .status_code(StatusCode::BAD_REQUEST)?
+          )?
           .to_string(),
         )
       }
@@ -281,12 +240,10 @@ impl Resolve<WriteArgs> for CreateSecretProvider {
     let id = new_id();
     let (encryption_key, credential) = match credential {
       Some(credential) => {
-        let encryption_key =
-          credential_encryption_key(self.encryption_key, None)
-            .await?;
-        let encrypted = encrypt_data(
-          &encryption_key.0,
-          credential.as_bytes(),
+        let (encryption_key, encrypted) = seal_provider_credential(
+          self.encryption_key,
+          None,
+          &credential,
           &SecretProviderId::from_u128(id.as_u128()).0,
         )
         .await?;
@@ -338,6 +295,10 @@ impl Resolve<WriteArgs> for UpdateSecretProvider {
     client.admin_only()?;
     let provider =
       query::secret_provider::get_secret_provider(&self.id.0).await?;
+    self.name = self
+      .name
+      .map(|name| validate_plain_name("secret provider", &name))
+      .transpose()?;
     if let Some(ttl) = self.cache_ttl_secs {
       i64_field(ttl, "cache_ttl_secs")?;
     }
@@ -351,7 +312,7 @@ impl Resolve<WriteArgs> for UpdateSecretProvider {
         .status_code(StatusCode::BAD_REQUEST),
       );
     }
-    let credential = self.credential.take().filter(|c| !c.is_empty());
+    let credential = trimmed(self.credential.take());
     self.endpoint = trimmed(self.endpoint);
     self.auth_endpoint = trimmed(self.auth_endpoint);
     for endpoint in
@@ -425,12 +386,10 @@ impl Resolve<WriteArgs> for UpdateSecretProvider {
       (cicada_kind && reentered).then(|| merged_id.clone());
     let credential = match credential {
       Some(credential) if cicada_kind => Some(
-        cicada::canonical_credential(
+        canonical_cicada_credential(
           merged_id.as_deref(),
           &credential,
-        )
-        .context("Invalid Cicada credential")
-        .status_code(StatusCode::BAD_REQUEST)?
+        )?
         .to_string(),
       ),
       credential => credential,
@@ -447,7 +406,10 @@ impl Resolve<WriteArgs> for UpdateSecretProvider {
     }
     // A Cicada provider moving to another endpoint or credential is
     // verified like at create (another Core, and the credential
-    // authenticates there), before anything is stored.
+    // authenticates there), before anything is stored. Whenever the
+    // probe fires, the rules above guarantee the request carries the
+    // credential (inline, or a super admin's token_path): a stored
+    // credential is never probed against a new endpoint.
     let mut probed_endpoint = None;
     if cicada_kind
       && (endpoint_moved(
@@ -479,19 +441,9 @@ impl Resolve<WriteArgs> for UpdateSecretProvider {
           .or(provider.token_path.clone()),
         ..provider.clone()
       };
-      let credential = match &credential {
-        Some(credential) => {
-          Some(secrecy::SecretString::from(credential.clone()))
-        }
-        // The stored inline credential (re-parsed under the merged
-        // credential id), or the (new) token file.
-        None
-          if self.token_path.is_none() && provider.credential_set =>
-        {
-          Some(resolve_stored_credential(&provider).await?)
-        }
-        None => None,
-      };
+      // Inline, or the (new) token file the candidate names.
+      let credential =
+        credential.clone().map(secrecy::SecretString::from);
       probed_endpoint = Some(candidate.endpoint.clone());
       probe_provider(&candidate, credential)
         .await
@@ -502,14 +454,10 @@ impl Resolve<WriteArgs> for UpdateSecretProvider {
     }
     let credential = match credential {
       Some(credential) => {
-        let encryption_key = credential_encryption_key(
+        let (encryption_key, encrypted) = seal_provider_credential(
           encryption_key,
           provider.encryption_key.clone(),
-        )
-        .await?;
-        let encrypted = encrypt_data(
-          &encryption_key.0,
-          credential.as_bytes(),
+          &credential,
           &provider.id.0,
         )
         .await?;
@@ -544,28 +492,19 @@ impl Resolve<WriteArgs> for UpdateSecretProvider {
           reentered,
         )?;
         if cicada_kind {
-          ensure_credential_id_reentered(
-            credential_id_moved(
-              stored.credential_id.as_deref(),
-              credential_id.as_deref(),
-              clear_credential_id,
-            ),
-            reentered,
-          )?;
-          ensure_credential_id_unchanged(
-            validated_credential_id
-              .as_ref()
-              .map(|validated| validated.as_deref()),
-            merged_credential_id(
-              stored.credential_id.as_deref(),
-              credential_id.as_deref(),
-              clear_credential_id,
-            ),
-          )?;
-          ensure_probed_endpoint_unchanged(
-            probed_endpoint.as_deref(),
-            endpoint.as_deref(),
+          ensure_cicada_identity_unchanged(
+            stored.credential_id.as_deref(),
             &stored.endpoint,
+            &CicadaIdentityUpdate {
+              credential_id: credential_id.as_deref(),
+              clear_credential_id,
+              reentered,
+              validated_credential_id: validated_credential_id
+                .as_ref()
+                .map(|validated| validated.as_deref()),
+              probed_endpoint: probed_endpoint.as_deref(),
+              endpoint: endpoint.as_deref(),
+            },
           )?;
         }
         Ok(())
@@ -580,39 +519,6 @@ impl Resolve<WriteArgs> for UpdateSecretProvider {
 }
 
 //
-
-/// Write a re-wrapped credential back, compare-and-swap on the
-/// envelope it was read from (`expected_key`, the wrapped DEK).
-/// It's the same guard `encryption::rotation` uses for every other
-/// envelope move.
-///
-/// Without it an UpdateSecretProvider committing a fresh
-/// credential between this handler's read and its write would be
-/// silently reverted to the old one, and the provider would keep
-/// working until the old secret is destroyed remotely.
-pub(crate) async fn store_moved_credential(
-  id: &SecretProviderId,
-  encryption_key: &EncryptionKeyId,
-  data: EncryptedData,
-  expected_key: &str,
-) -> mogh_error::Result<SecretProviderRecord> {
-  if !query::secret_provider::update_secret_provider_credential_if(
-    id,
-    encryption_key,
-    data,
-    expected_key,
-  )
-  .await?
-  {
-    return Err(
-      anyhow!(
-        "Secret provider credential changed concurrently, retry"
-      )
-      .status_code(StatusCode::CONFLICT),
-    );
-  }
-  query::secret_provider::get_secret_provider(&id.0).await
-}
 
 impl Resolve<WriteArgs> for UpdateSecretProviderEncryptionKey {
   #[instrument(
@@ -631,36 +537,18 @@ impl Resolve<WriteArgs> for UpdateSecretProviderEncryptionKey {
     client.admin_only()?;
     let provider =
       query::secret_provider::get_secret_provider(&self.id.0).await?;
-    let Some(data) =
-      query::secret_provider::get_secret_provider_credential(
-        &provider.id,
-      )
-      .await?
-    else {
-      // Nothing stored to move: token_path providers no-op.
+    // Nothing stored to move: token_path providers no-op.
+    if !provider.credential_set {
       return Ok(provider);
-    };
-    let encryption_key = provider.encryption_key.as_ref().context(
-      "Secret provider has a credential but no encryption key",
-    )?;
-    let expected_key = data.key.clone();
-
-    // Re encrypt the envelope key with the new master key.
-    let data = rotate_encryption_key(
-      &encryption_key.0,
-      data,
-      &provider.id.0,
-      &self.encryption_key.0,
-    )
-    .await?;
-
-    store_moved_credential(
-      &provider.id,
-      &self.encryption_key,
-      data,
-      &expected_key,
-    )
-    .await
+    }
+    // Read from the database, like at create: the process key map
+    // still serves a key archived on another instance (400).
+    let to =
+      credential_encryption_key(Some(self.encryption_key), None)
+        .await?;
+    // Only the wrapped data key is re-encrypted, under the new key.
+    move_provider_credential(provider, Some(&to)).await?;
+    query::secret_provider::get_secret_provider(&self.id.0).await
   }
 }
 
@@ -682,32 +570,10 @@ impl Resolve<WriteArgs> for RotateSecretProviderEnvelopeKey {
     client.admin_only()?;
     let provider =
       query::secret_provider::get_secret_provider(&self.id.0).await?;
-    let Some(data) =
-      query::secret_provider::get_secret_provider_credential(
-        &provider.id,
-      )
-      .await?
-    else {
-      // Nothing stored to rotate: token_path providers no-op.
-      return Ok(provider);
-    };
-    let encryption_key = provider.encryption_key.as_ref().context(
-      "Secret provider has a credential but no encryption key",
-    )?;
-    let expected_key = data.key.clone();
-
-    // Re encrypt the credential with a fresh envelope key.
-    let data =
-      rotate_envelope_key(&encryption_key.0, data, &provider.id.0)
-        .await?;
-
-    store_moved_credential(
-      &provider.id,
-      encryption_key,
-      data,
-      &expected_key,
-    )
-    .await
+    // A fresh data key under the same key (nothing stored:
+    // token_path providers no-op).
+    move_provider_credential(provider, None).await?;
+    query::secret_provider::get_secret_provider(&self.id.0).await
   }
 }
 

@@ -29,8 +29,9 @@ use crate::{
       resolve_provider_credential,
     },
     new_verification, read_or_create_key_file,
-    rotate_app_secrets_onto_key,
+    rotate_app_secrets_onto_key, usable_encryption_key,
   },
+  names::validate_plain_name,
 };
 
 /// The app key guards the app secrets (users' TOTP secrets, login
@@ -61,7 +62,8 @@ pub(super) fn super_admin_for(
 
 /// [super_admin_for], with the kms flag's own rationale: the flag
 /// opens the key to every enabled user through WrapKey / UnwrapKey,
-/// and unsetting it cuts off every Core wrapped under it.
+/// and unsetting it (or unloading, archiving or purging the key)
+/// cuts off every Core wrapped under it.
 pub(super) fn super_admin_for_kms(
   client: &crate::auth::middleware::Client,
   action: &str,
@@ -74,7 +76,8 @@ pub(super) fn super_admin_for_kms(
       anyhow!(
         "Only a super admin can {action}: a flagged key serves \
         every enabled user through WrapKey / UnwrapKey, and \
-        unsetting the flag cuts off every Core wrapped under it"
+        unsetting the flag (or unloading, archiving or deleting \
+        the key) cuts off every Core wrapped under it"
       )
       .status_code(StatusCode::FORBIDDEN),
     )
@@ -87,6 +90,30 @@ pub(super) fn is_super_admin(
   client: &crate::auth::middleware::Client,
 ) -> bool {
   client.as_user().is_ok_and(|user| user.super_admin)
+}
+
+/// A super admin's (403 for any other admin): moving an External
+/// key onto another key provider. Every load of the key goes
+/// through its provider, which is handed the key's location on the
+/// KMS (a Cicada provider: the wrapped key blob), so a plain admin
+/// moving it onto a provider they point at their own server could
+/// capture the key. Checked on the early read, and again on the
+/// locked row ([query::encryption_key::update_encryption_key_guarded]).
+fn super_admin_for_provider_move(
+  client: &crate::auth::middleware::Client,
+) -> mogh_error::Result<()> {
+  if is_super_admin(client) {
+    return Ok(());
+  }
+  Err(
+    anyhow!(
+      "Only a super admin can move an External key to another key \
+      provider: every load of the key goes through its provider, \
+      which is handed the key's location on the KMS (or its wrapped \
+      material), so the provider decides who can capture the key"
+    )
+    .status_code(StatusCode::FORBIDDEN),
+  )
 }
 
 /// A super admin's (403 for any other admin) when the key guards
@@ -165,6 +192,29 @@ async fn external_key_provider(
   active_key_provider(&id).await.map(Some)
 }
 
+/// A super admin's (403 for any other admin): a create adopting
+/// the key a Vault location already holds. The create answers with
+/// the key's material, which the location may hold for another
+/// key (on this Core or another), so adopting it hands out a key
+/// that already exists. A location holding nothing yet stays any
+/// admin's.
+fn super_admin_for_adoption(
+  super_admin: bool,
+  kv_location: &str,
+) -> mogh_error::Result<()> {
+  if super_admin {
+    return Ok(());
+  }
+  Err(
+    anyhow!(
+      "Only a super admin can create a key on a Vault location that \
+      already holds a key ('{kv_location}'): the create adopts that \
+      key and returns its material. Pick another 'path' for a new key"
+    )
+    .status_code(StatusCode::FORBIDDEN),
+  )
+}
+
 const PATH_REQUIRED_VAULT: &str = "Keys on a Vault provider require 'path' (KV v2 location, `mount/sub/path`)";
 const KEY_ID_REQUIRED_OKMS: &str = "Keys on an OvhKms provider require 'key_id' (the service key id wrapping the master key)";
 const KEY_ID_REQUIRED_CICADA: &str = "Keys on a Cicada provider require 'key_id': the remote encryption key (id or name) whose WrapKey wraps the master key. It must hold the kms flag there.";
@@ -173,13 +223,16 @@ const NO_PROVIDED_KEY_OKMS: &str = "OvhKms keys are generated inside the KMS and
 
 /// Put an External key on its provider's KMS: generate it there
 /// (OvhKms), store the generated / provided key (Barbican, or a
-/// Vault location holding nothing
-/// yet), or adopt the key an existing location already holds
-/// (refusing a provided key that differs). Also proves the
+/// Vault location holding nothing yet, create-only), or adopt the
+/// key an existing location already holds (refusing a provided key
+/// that differs, and a Vault secret that holds no key). Adopting
+/// takes a super admin (`super_admin`, 403 otherwise, see
+/// [super_admin_for_adoption]). Also proves the
 /// provider's config and credential work before anything is
 /// encrypted under the key. Returns the key to verify against
 /// (adopted or KMS-generated keys replace the passed one), its
 /// encoding, and the location kept in the row's `key` column.
+#[allow(clippy::too_many_arguments)]
 async fn create_external_key(
   provider: &KeyProviderRecord,
   name: &str,
@@ -188,6 +241,7 @@ async fn create_external_key(
   provided: bool,
   key: Key,
   encoded_key: Zeroizing<String>,
+  super_admin: bool,
 ) -> mogh_error::Result<(Key, Zeroizing<String>, String)> {
   use KeyProviderKind::*;
   // The request is vetted before the provider's credential (and
@@ -216,6 +270,21 @@ async fn create_external_key(
   }
   .transpose()
   .status_code(StatusCode::BAD_REQUEST)?;
+  // The location reaches the KV url: it must stay under its mount,
+  // like the Path mode names of the secret mappings.
+  if let Some(location) = &location
+    && !crate::clients::vault::valid_path_mode_name(
+      location.trim_matches('/'),
+    )
+  {
+    return Err(
+      anyhow!(
+        "Invalid Vault 'path': it must not contain empty, '.' or \
+        '..' path components, '%', '?' or '#'"
+      )
+      .status_code(StatusCode::BAD_REQUEST),
+    );
+  }
   let credential = resolve_provider_credential(provider).await?;
   let adopt = |what: &str, existing: &str, key: &Key| {
     adopt_existing_key(what, existing, provided.then_some(key))
@@ -271,28 +340,71 @@ async fn create_external_key(
       (key, encoded_key, blob)
     }
     Vault => {
+      use crate::clients::vault::KeyLocation;
       let location = location.context("unreachable")?;
       let vault = crate::clients::vault::Vault::from_key_provider(
         provider, &location, credential,
       )
       .status_code(StatusCode::BAD_REQUEST)?;
-      let (key, encoded_key) = match vault
-        .fetch_key()
-        .await
-        .context("Failed to read Vault key location")?
-      {
-        Some(existing) => {
-          adopt("The Vault secret at path", &existing, &key)?
-        }
-        None => {
-          vault
+      let kv_location = vault.kv_location();
+      let read = async || {
+        vault
+          .fetch_key_location()
+          .await
+          .context("Failed to read Vault key location")
+      };
+      // Create-only, like a Disk key file: a key already at the
+      // location is adopted, anything else there is never written
+      // over, and of two creates racing for one location the
+      // second adopts the first's key instead of replacing it (the
+      // write is a KV v2 check-and-set).
+      let found = match read().await? {
+        KeyLocation::Empty => {
+          if vault
             .store_key(&encoded_key)
             .await
-            .context("Failed to store key in Vault")?;
-          (key, encoded_key)
+            .context("Failed to store key in Vault")?
+          {
+            return Ok((key, encoded_key, kv_location));
+          }
+          // Refused: the location was taken since the read, or
+          // holds a deleted / destroyed version.
+          read().await?
         }
+        found => found,
       };
-      (key, encoded_key, vault.kv_location())
+      match found {
+        KeyLocation::Key(existing) => {
+          // Before the material (or a provided key's comparison
+          // with it) goes anywhere.
+          super_admin_for_adoption(super_admin, &kv_location)?;
+          let (key, encoded_key) =
+            adopt("The Vault secret at path", &existing, &key)?;
+          (key, encoded_key, kv_location)
+        }
+        KeyLocation::Foreign => {
+          return Err(
+            anyhow!(
+              "The Vault secret at '{kv_location}' has no 'key' \
+              field, so it is not a Cicada key, and Cicada never \
+              writes over an existing secret. Pick another 'path'"
+            )
+            .status_code(StatusCode::CONFLICT),
+          );
+        }
+        KeyLocation::Empty => {
+          return Err(
+            anyhow!(
+              "Vault refused to create the key secret at \
+              '{kv_location}' and holds no readable secret there: \
+              its current version may be deleted or destroyed. \
+              Cicada never writes over an existing secret: \
+              undelete it, or pick another 'path'"
+            )
+            .status_code(StatusCode::CONFLICT),
+          );
+        }
+      }
     }
   })
 }
@@ -328,6 +440,8 @@ impl Resolve<WriteArgs> for CreateEncryptionKey {
         "flag a key for the WrapKey / UnwrapKey api",
       )?;
     }
+
+    self.name = validate_plain_name("encryption key", &self.name)?;
 
     // Parse or generate key
     let provided_key = trimmed(self.key.take());
@@ -412,6 +526,7 @@ impl Resolve<WriteArgs> for CreateEncryptionKey {
           provided_key.is_some(),
           key,
           encoded_key,
+          is_super_admin(client),
         )
         .await?;
         self.key = Some(location);
@@ -539,6 +654,10 @@ impl Resolve<WriteArgs> for UpdateEncryptionKey {
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
+    self.name = self
+      .name
+      .map(|name| validate_plain_name("encryption key", &name))
+      .transpose()?;
     let encryption_key =
       query::encryption_key::get_encryption_key(&self.id.0).await?;
     // `true` always takes a super admin (it moves the app secrets,
@@ -627,16 +746,11 @@ impl Resolve<WriteArgs> for UpdateEncryptionKey {
       let (current, target) = if target.0 == current.0 {
         (None, None)
       } else {
-        // Where the key loads from decides whether what rests under
-        // it can be read after the next load (and the new provider
-        // is handed its location on the KMS): a super admin's for
-        // a key guarding the login providers' client secrets.
-        ensure_may_change_login_secret_key(
-          client,
-          &encryption_key.id,
-          "move to another key provider",
-        )
-        .await?;
+        // Where the key loads from decides who is handed its
+        // location (or wrapped material) on every load, and whether
+        // what rests under it can be read after the next one: a
+        // super admin's, checked again on the locked row below.
+        super_admin_for_provider_move(client)?;
         tokio::try_join!(
           query::key_provider::get_key_provider(&current.0),
           active_key_provider(target)
@@ -665,7 +779,7 @@ impl Resolve<WriteArgs> for UpdateEncryptionKey {
     let make_app = self.app == Some(true);
     if make_app
       && let Err(e) =
-        encryption_keys().get_or_insert(&encryption_key.id.0).await
+        usable_encryption_key(&encryption_key.id.0).await
     {
       return Err(if is_not_initialized(&e) {
         e.error
@@ -683,8 +797,14 @@ impl Resolve<WriteArgs> for UpdateEncryptionKey {
     // The record carries the key material of Database kind keys:
     // only the create response (the one chance to back it up)
     // returns it, updates answer with the entity like reads do.
-    let key =
-      query::encryption_key::update_encryption_key(self).await?;
+    // Decisive for a move: the provider the locked row holds. A
+    // plain admin re-sending the provider the early read showed,
+    // after a super admin moved the key since, would move it back.
+    let key = query::encryption_key::update_encryption_key_guarded(
+      self,
+      || super_admin_for_provider_move(client),
+    )
+    .await?;
     // A loaded key follows the change at once: new data under it
     // uses the new cipher, existing data decrypts by its marker.
     if let Some(cipher) = cipher {
@@ -799,6 +919,18 @@ impl Resolve<WriteArgs> for UninitializeEncryptionKey {
       "uninitialize",
     )
     .await?;
+    // So is unloading a key holding the kms flag: the Cores wrapped
+    // under it cannot load their keys until it loads again (a
+    // Memory key only once initialized).
+    if !is_super_admin(client)
+      && query::encryption_key::is_kms_encryption_key(&self.id)
+        .await?
+    {
+      super_admin_for_kms(
+        client,
+        "uninitialize a key holding the kms flag",
+      )?;
+    }
     let removed = encryption_keys().remove(&self.id.0);
     // Login providers whose client secret rests under the key are
     // unusable from here on (until it loads again).
@@ -849,9 +981,25 @@ impl Resolve<WriteArgs> for RotateEncryptionKey {
     ensure_may_change_login_secret_key(client, &self.from, "rotate")
       .await?;
     let super_admin = is_super_admin(client);
+    // Nothing may move onto an archived key (its archive needs it
+    // unused), and the key map cannot tell: a key archived on
+    // another Core instance, or while a load of it was in flight,
+    // stays loaded here. The re-point checks again under a lock.
+    let to_key =
+      query::encryption_key::get_encryption_key(&self.to.0).await?;
+    if to_key.archived.is_some() {
+      return Err(
+        anyhow!(
+          "Encryption key '{}' is archived. Restore it before \
+          rotating onto it.",
+          to_key.name
+        )
+        .status_code(StatusCode::BAD_REQUEST),
+      );
+    }
     // Both keys must be usable before touching any rows.
-    encryption_keys().get_or_insert(&self.from.0).await?;
-    encryption_keys().get_or_insert(&self.to.0).await?;
+    usable_encryption_key(&self.from.0).await?;
+    usable_encryption_key(&self.to.0).await?;
 
     // Inline credentials of key providers bootstrapped by `from`
     // move onto `to`, which must not load through any of them (the
@@ -863,8 +1011,6 @@ impl Resolve<WriteArgs> for RotateEncryptionKey {
       )
       .await?;
     if !dependent_providers.is_empty() {
-      let to_key =
-        query::encryption_key::get_encryption_key(&self.to.0).await?;
       let provider_ids = dependent_providers
         .iter()
         .map(|provider| provider.id.clone())
@@ -953,7 +1099,8 @@ impl Resolve<WriteArgs> for RotateEncryptionKey {
 /// Purging an archived key needs no check, the database restricts
 /// the delete while anything (archived items included) references
 /// it. Archiving clears the default and app flags; archiving the app
-/// key takes a super admin (checked under the same lock).
+/// key, and archiving or purging a key holding the kms flag, take a
+/// super admin (checked under the same lock).
 impl Resolve<WriteArgs> for DeleteEncryptionKey {
   #[instrument(
     "DeleteEncryptionKey",
@@ -1045,7 +1192,9 @@ impl Resolve<WriteArgs> for RestoreEncryptionKey {
 /// The provider-must-be-active rule of [RestoreEncryptionKey]: a
 /// remote key loads through its provider, so restoring it while
 /// the provider sits in the archive would only yield an
-/// unloadable key. Shared with the batch restore.
+/// unloadable key. A pre-check for its message: the restore itself
+/// checks again with the provider locked (as the batch restore
+/// does, on its transaction).
 async fn ensure_key_provider_active(
   id: &EncryptionKeyId,
 ) -> mogh_error::Result<()> {
@@ -1101,11 +1250,13 @@ impl Resolve<WriteArgs> for BatchRestoreEncryptionKeys {
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
+    // Only the transaction's connection: a pool query here would
+    // hold it while waiting on a second one. The restore checks the
+    // provider itself, locked ([RestoreEncryptionKey]'s rule).
     let restored = restore_all_in_tx(self.ids, |tx, id| {
-      Box::pin(async move {
-        ensure_key_provider_active(&id).await?;
-        query::encryption_key::restore_encryption_key_on(tx, id).await
-      })
+      Box::pin(query::encryption_key::restore_encryption_key_on(
+        tx, id,
+      ))
     })
     .await?;
     // Initialization only once the batch committed: a key

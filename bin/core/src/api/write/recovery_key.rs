@@ -10,11 +10,11 @@ use mogh_pki::EncodedKeyPair;
 use mogh_resolver::Resolve;
 
 use crate::{
-  api::write::{WriteArgs, expires_at_from_millis},
+  api::write::WriteArgs,
   auth::middleware::Client,
   db::{
     query::{self, recovery_key::CreateRecoveryKeyQuery},
-    sql::id_uuid,
+    sql::{expires_at_from_millis, id_uuid},
   },
   ws::registry,
 };

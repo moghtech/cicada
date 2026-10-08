@@ -3,12 +3,10 @@ use cicada_client::api::write::*;
 use futures_util::future::BoxFuture;
 use mogh_error::anyhow::Context as _;
 use mogh_error::{
-  AddStatusCode as _, AddStatusCodeError as _, Json, Response,
-  StatusCode,
+  AddStatusCodeError as _, Json, Response, StatusCode,
 };
 use mogh_resolver::Resolve;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use sqlx::{Postgres, Transaction};
 use strum::{Display, EnumDiscriminants, EnumIter};
 use tracing::Instrument as _;
@@ -16,14 +14,13 @@ use typeshare::typeshare;
 use ulid::Ulid;
 
 use cicada_client::entities::{
-  Iso8601Timestamp,
   log::{LogOperation, LogTargetKind},
   typeid::decode_any,
 };
 
 use crate::{
   api::Variant,
-  api::audit::{self, AuditTarget},
+  audit::{self, AuditTarget},
   auth::{
     middleware::{ApiKeySession, Client, DeviceSession},
     token::TokenSession,
@@ -36,14 +33,17 @@ pub mod checkpoint;
 pub mod device;
 pub mod encryption_key;
 pub mod environment;
+mod events;
 pub mod filesystem;
 pub mod filesystem_provider;
+mod folder_sync;
 pub mod key_provider;
 pub mod login_provider;
-pub(crate) mod names;
 pub mod node;
 pub mod onboarding_key;
+mod owned_credential;
 pub mod policy;
+mod provider_rules;
 pub mod recovery_key;
 pub mod secret;
 pub mod secret_mapping;
@@ -68,29 +68,6 @@ pub struct WriteArgs {
   /// session's key for tunneled requests).
   /// [RetireOtherDevicePublicKeys] keeps it and removes the rest.
   pub(crate) device_key: Option<DeviceSession>,
-}
-
-/// An `expires` request field (unix milliseconds, 0 for never) as
-/// the stored expiry. A value outside chrono's range would wrap
-/// negative and land as "never expires": refused (400) instead.
-///
-/// The one rule for every credential carrying an `expires`: api
-/// keys (the auth api's `CreateApiKey`), onboarding keys and
-/// recovery keys.
-pub(crate) fn expires_at_from_millis(
-  millis: u64,
-) -> mogh_error::Result<Option<Iso8601Timestamp>> {
-  if millis == 0 {
-    return Ok(None);
-  }
-  i64::try_from(millis)
-    .ok()
-    .and_then(|millis| Iso8601Timestamp::from_timestamp(millis / 1_000, 0))
-    .map(Some)
-    .context(
-      "Invalid 'expires': not a representable unix millisecond timestamp",
-    )
-    .status_code(StatusCode::BAD_REQUEST)
 }
 
 /// Span field helpers for the handlers' `#[instrument]` fields:
@@ -175,137 +152,6 @@ pub(crate) fn ensure_host_path_allowed(
   )
 }
 
-/// Whether an update moves an endpoint field: the request's
-/// normalized value (None = left out) is set and differs from the
-/// stored one.
-pub(crate) fn endpoint_moved(
-  new: Option<&str>,
-  stored: Option<&str>,
-) -> bool {
-  new.is_some_and(|new| Some(new) != stored)
-}
-
-/// The endpoint re-entry rule of the secret, key and filesystem
-/// providers: Core sends a provider's credential (the inline one or
-/// the credential files' contents) to the endpoints it names, so an
-/// update moving one of them (`endpoint`, a Barbican provider's
-/// `auth_endpoint`) on a provider holding a credential is refused
-/// (400) unless the same request enters the credential again
-/// (`reentered`): an inline credential, or, from a super admin
-/// only, the credential file path(s). The stored credential is
-/// never sent to an endpoint the admin who sets it could not read
-/// it from. A provider holding no credential moves freely.
-///
-/// The handlers run it twice: on their early read, for a fast 400
-/// before anything is encrypted, and on the row locked by the
-/// update's transaction (the decisive check: an update committed in
-/// between, storing a credential or moving the endpoint, is seen).
-pub(crate) fn ensure_credential_reentered(
-  moved: bool,
-  holds_credential: bool,
-  reentered: bool,
-) -> mogh_error::Result<()> {
-  if !moved || !holds_credential || reentered {
-    return Ok(());
-  }
-  Err(
-    mogh_error::anyhow::anyhow!(
-      "Changing the endpoint needs the credential again in the same \
-      request (the stored one is never sent to a new endpoint): send \
-      'credential', or as a super admin the credential file path"
-    )
-    .status_code(StatusCode::BAD_REQUEST),
-  )
-}
-
-/// The `credential_id` a Cicada provider update leaves: None when
-/// cleared (`clear`: an empty string sent), else the request's
-/// normalized value, else the stored one.
-pub(crate) fn merged_credential_id<'a>(
-  stored: Option<&'a str>,
-  request: Option<&'a str>,
-  clear: bool,
-) -> Option<&'a str> {
-  if clear { None } else { request.or(stored) }
-}
-
-/// Whether a Cicada provider update changes its `credential_id`:
-/// the remote api key, or the auth mode (set = api key, cleared =
-/// signing key).
-pub(crate) fn credential_id_moved(
-  stored: Option<&str>,
-  request: Option<&str>,
-  clear: bool,
-) -> bool {
-  merged_credential_id(stored, request, clear) != stored
-}
-
-/// The credential id rule of the Cicada providers: changing
-/// `credential_id` needs the credential again in the same request
-/// (`reentered`, as for [ensure_credential_reentered]). The stored
-/// credential belongs to the old key (an api secret is per key), or
-/// to the other auth mode (the formats are disjoint), so kept it
-/// could only fail — each attempt a counted auth failure on the
-/// remote.
-pub(crate) fn ensure_credential_id_reentered(
-  moved: bool,
-  reentered: bool,
-) -> mogh_error::Result<()> {
-  if !moved || reentered {
-    return Ok(());
-  }
-  Err(
-    mogh_error::anyhow::anyhow!(
-      "Changing 'credential_id' (the remote api key, or the auth \
-      mode) needs the credential again in the same request (the \
-      stored one belongs to the old key): send 'credential', or as a \
-      super admin the credential file path"
-    )
-    .status_code(StatusCode::BAD_REQUEST),
-  )
-}
-
-/// The race check of a Cicada provider update re-entering the
-/// credential: it was parsed / probed against `validated` (the
-/// credential id merged from the early read); on the locked row the
-/// merge must give the same id, else a concurrent update changed it
-/// (409).
-pub(crate) fn ensure_credential_id_unchanged(
-  validated: Option<Option<&str>>,
-  locked: Option<&str>,
-) -> mogh_error::Result<()> {
-  match validated {
-    Some(validated) if validated != locked => Err(
-      mogh_error::anyhow::anyhow!(
-        "The provider's 'credential_id' changed concurrently; retry"
-      )
-      .status_code(StatusCode::CONFLICT),
-    ),
-    _ => Ok(()),
-  }
-}
-
-/// The race check of a Cicada provider update that probed the
-/// remote: the locked row must still hold the endpoint the probe
-/// verified (a concurrent update moving it would otherwise have the
-/// new credential stored against an endpoint it was never probed
-/// with), else 409.
-pub(crate) fn ensure_probed_endpoint_unchanged(
-  probed: Option<&str>,
-  request: Option<&str>,
-  stored: &str,
-) -> mogh_error::Result<()> {
-  match probed {
-    Some(probed) if request.unwrap_or(stored) != probed => Err(
-      mogh_error::anyhow::anyhow!(
-        "The provider's endpoint changed concurrently; retry"
-      )
-      .status_code(StatusCode::CONFLICT),
-    ),
-    _ => Ok(()),
-  }
-}
-
 /// The batch restore loop shared by the BatchRestore* handlers,
 /// all or nothing: one transaction for the whole batch, `restore`
 /// applied per id in request order on it, and the first failure
@@ -340,50 +186,6 @@ pub(crate) async fn restore_all_in_tx<I, T>(
     .await
     .context("Failed to commit batch restore transaction")?;
   Ok(restored)
-}
-
-/// The encryption key for a secret / filesystem provider's inline
-/// credential: the requested key (checked to exist and be active),
-/// the provider's current key, or the instance default key. Key
-/// providers bootstrap differently (see [key_provider]), and login
-/// providers' client secrets are app secrets, always sealed under
-/// the app key ([crate::encryption::seal_app_secret]).
-pub(crate) async fn credential_encryption_key(
-  requested: Option<
-    cicada_client::entities::encryption_key::EncryptionKeyId,
-  >,
-  current: Option<
-    cicada_client::entities::encryption_key::EncryptionKeyId,
-  >,
-) -> mogh_error::Result<
-  cicada_client::entities::encryption_key::EncryptionKeyId,
-> {
-  use mogh_error::{
-    AddStatusCodeError as _, StatusCode, anyhow::anyhow,
-  };
-  if let Some(id) = requested {
-    let key =
-      crate::db::query::encryption_key::get_encryption_key(&id.0)
-        .await?;
-    if key.archived.is_some() {
-      return Err(
-        anyhow!(
-          "Encryption key '{}' is archived. Restore it before use.",
-          key.name
-        )
-        .status_code(StatusCode::BAD_REQUEST),
-      );
-    }
-    return Ok(key.id);
-  }
-  if let Some(id) = current {
-    return Ok(id);
-  }
-  Ok(
-    crate::db::query::encryption_key::default_encryption_key()
-      .await?
-      .id,
-  )
 }
 
 #[typeshare]
@@ -707,7 +509,7 @@ impl WriteRequest {
       // The environment-level record; the resolver records one
       // Create / Update / Delete per secret it actually changed.
       UpdateEnvironmentEnvFile(r) => {
-        AuditTarget::id(Environment, &r.environment)
+        AuditTarget::environment_ref(&r.environment.0)
       }
       RotateSecretEnvelopeKey(r) => AuditTarget::id(Secret, &r.id),
       DeleteSecret(r) => AuditTarget::id(Secret, &r.id),
@@ -882,7 +684,7 @@ impl WriteRequest {
   /// The operation class recorded to the audit trail. Delete
   /// records on archivable resources are refined to Archive at
   /// record time when the request archived instead of removed
-  /// (see `api::audit`). Exhaustive on purpose: new request
+  /// (see `crate::audit`). Exhaustive on purpose: new request
   /// variants must pick a class here.
   fn audit_operation(&self) -> LogOperation {
     use WriteRequestMethod::*;
@@ -1033,10 +835,8 @@ async fn variant_handler(
   Path(Variant { variant }): Path<Variant>,
   Json(params): Json<serde_json::Value>,
 ) -> mogh_error::Result<axum::response::Response> {
-  let req: WriteRequest = serde_json::from_value(json!({
-    "type": variant,
-    "params": params,
-  }))?;
+  let req: WriteRequest =
+    crate::api::request_from_variant(&variant, params)?;
   handler(client, ip, api_key, token, device_key, headers, Json(req))
     .await
 }
@@ -1131,7 +931,7 @@ pub(crate) async fn dispatch(
   let change_events = if crate::ws::registry::is_empty() {
     Vec::new()
   } else {
-    crate::ws::events::change_events(&request).await
+    request.change_events().await
   };
   let res = request
     .resolve(&WriteArgs {
@@ -1233,22 +1033,6 @@ mod tests {
   use cicada_client::entities::typeid::encode;
 
   use super::*;
-
-  /// 0 is "never expires", a sane millisecond timestamp converts,
-  /// and a value chrono cannot represent is refused with 400
-  /// rather than quietly becoming a never-expiring credential.
-  #[test]
-  fn expires_at_refuses_unrepresentable_timestamps() {
-    assert_eq!(expires_at_from_millis(0).unwrap(), None);
-    assert_eq!(
-      expires_at_from_millis(1_700_000_000_000).unwrap(),
-      Iso8601Timestamp::from_timestamp(1_700_000_000, 0)
-    );
-    for invalid in [u64::MAX, u64::MAX / 1_000, 1 << 60] {
-      let err = expires_at_from_millis(invalid).unwrap_err();
-      assert_eq!(err.status, StatusCode::BAD_REQUEST, "{invalid}");
-    }
-  }
 
   #[tokio::test]
   async fn lift_created_id_reads_flat_and_nested_ids() {

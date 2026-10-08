@@ -7,7 +7,7 @@ use cicada_client::{
   },
   entities::{
     CheckpointingMode, InterpolationMode,
-    filesystem::FilesystemId,
+    filesystem::{FilesystemId, FilesystemRecord},
     filesystem_provider::{
       FilesystemProviderId, FilesystemProviderKind,
       FilesystemProviderRecord,
@@ -19,19 +19,17 @@ use mogh_error::{AddStatusCode, AddStatusCodeError};
 use mogh_resolver::Resolve;
 
 use crate::{
-  api::write::{
-    WriteArgs, names::validate_filesystem_name, restore_all_in_tx,
-    trimmed,
-  },
+  api::write::{WriteArgs, restore_all_in_tx, trimmed},
   auth::middleware::Client,
   db::query::{
     self, filesystem::SourceChange, filesystem_source::Source,
   },
   filesystem_providers::{
-    cicada, git, sync_filesystem, sync_lock, validate_subpath,
+    cicada, git, sync_filesystem, sync_locks, validate_subpath,
   },
+  names::validate_filesystem_name,
   permission::{
-    ensure_client_filesystem_permission, filter_permitted,
+    ensure_client_filesystem_permission, filter_permitted, purge_mode,
   },
 };
 
@@ -177,14 +175,27 @@ fn ensure_concrete_modes(
 async fn source_change_guards(
   providers: [Option<&str>; 2],
 ) -> Vec<tokio::sync::OwnedMutexGuard<()>> {
-  let mut ids: Vec<&str> = providers.into_iter().flatten().collect();
-  ids.sort_unstable();
-  ids.dedup();
-  let mut guards = Vec::with_capacity(ids.len());
-  for id in ids {
-    guards.push(sync_lock(id).lock_owned().await);
+  sync_locks(providers.into_iter().flatten()).await
+}
+
+/// The sync lock of the filesystem's source provider (none for a
+/// filesystem without a source), re-read inside the lock in case
+/// the source moved to another provider while waiting for it.
+async fn source_sync_guard(
+  filesystem: &FilesystemId,
+) -> mogh_error::Result<Vec<tokio::sync::OwnedMutexGuard<()>>> {
+  loop {
+    let provider = query::filesystem_source::get_source(filesystem)
+      .await?
+      .map(|source| source.provider.0);
+    let guards = sync_locks(provider.as_deref()).await;
+    let now = query::filesystem_source::get_source(filesystem)
+      .await?
+      .map(|source| source.provider.0);
+    if now == provider {
+      return Ok(guards);
+    }
   }
-  guards
 }
 
 impl Resolve<WriteArgs> for CreateFilesystem {
@@ -228,6 +239,14 @@ impl Resolve<WriteArgs> for CreateFilesystem {
         query::encryption_key::maybe_default_encryption_key()
           .await?
           .map(|key| key.id);
+    }
+    // A chosen key must be usable before it is adopted (like
+    // CreateEnvironment): an archived key, or one awaiting
+    // initialization or failing to load, would leave a filesystem
+    // no file can be written to. Before the source is verified, so
+    // a doomed create pays for no remote probe.
+    if let Some(key) = &self.encryption_key {
+      crate::encryption::usable_encryption_key(&key.0).await?;
     }
     // Normalize and verify the source fields: a source is the
     // provider + repo pair, optionally with a ref / subpath.
@@ -283,9 +302,11 @@ impl Resolve<WriteArgs> for CreateFilesystem {
       // of the returned record rather than failing the (already
       // verified) create.
       let _ = sync_filesystem(&created.id).await;
-      return query::filesystem::get_filesystem(created.id.0).await;
+      return query::filesystem::get_filesystem(created.id.0)
+        .await
+        .map(written);
     }
-    Ok(created)
+    Ok(written(created))
   }
 }
 
@@ -362,19 +383,29 @@ impl Resolve<WriteArgs> for UpdateFilesystem {
     )
     .await?;
     if let Some(name) = &self.name {
-      self.name = Some(validate_filesystem_name(name)?);
+      let name = validate_filesystem_name(name)?;
+      // Devices mount filesystems by name: a rename moves the mount
+      // on every device, which takes an admin (re-sending the
+      // current name is no rename).
+      if !client.is_admin_user()
+        && query::filesystem::fetch_any(&self.id).await?.name != name
+      {
+        return Err(
+          anyhow!(
+            "Renaming a filesystem takes an admin: devices mount it by \
+            name"
+          )
+          .status_code(StatusCode::FORBIDDEN),
+        );
+      }
+      self.name = Some(name);
     }
     ensure_concrete_modes(self.checkpointing, self.interpolation)?;
 
     // The filesystem-wide key must be usable before it is
     // adopted: every node rotates onto it below.
     if let Some(key) = &self.encryption_key {
-      crate::encryption::encryption_keys()
-        .get_or_insert(&key.0)
-        .await
-        .map_err(|e| {
-          e.error.context("Encryption key is not usable")
-        })?;
+      crate::encryption::usable_encryption_key(&key.0).await?;
     }
 
     // Resolve the requested source change: merge the given fields
@@ -497,7 +528,7 @@ impl Resolve<WriteArgs> for UpdateFilesystem {
         }
         _ => None,
       };
-      let guards = loop {
+      let (guards, previous_provider) = loop {
         let previous_provider =
           query::filesystem_source::get_source(&self.id)
             .await?
@@ -511,7 +542,7 @@ impl Resolve<WriteArgs> for UpdateFilesystem {
           .await?
           .map(|source| source.provider.0);
         if now == previous_provider {
-          break guards;
+          break (guards, previous_provider);
         }
       };
       let resync = matches!(
@@ -520,6 +551,12 @@ impl Resolve<WriteArgs> for UpdateFilesystem {
       );
       let updated =
         query::filesystem::update_filesystem(&self, change).await?;
+      // The repository cache of the source just replaced / released
+      // goes when no other source uses it, still under the previous
+      // provider's sync lock.
+      if let Some(previous) = &previous_provider {
+        git::collect_caches_locked(previous).await;
+      }
       drop(guards);
       if resync {
         // Best effort, like the create's initial sync: failures
@@ -537,13 +574,22 @@ impl Resolve<WriteArgs> for UpdateFilesystem {
     // the remainder on their old keys, surfaced by the record's
     // `unrotated_nodes` count.
     if let Some(key) = &self.encryption_key {
+      // Under the source's sync lock: a sync writes its files under
+      // the keys it read when it started, so one running alongside
+      // the rotation would put the files it writes afterwards back
+      // on the old key. The rotation waits for an in-flight sync
+      // and then converges what it wrote; a later sync reads the
+      // new key.
+      let _guard = source_sync_guard(&self.id).await?;
       crate::encryption::rotate_filesystem_encryption_key(
         &self.id, key,
       )
       .await?;
-      return query::filesystem::fetch_any(&self.id).await;
+      return query::filesystem::fetch_any(&self.id)
+        .await
+        .map(written);
     }
-    Ok(updated)
+    Ok(written(updated))
   }
 }
 
@@ -571,7 +617,9 @@ impl Resolve<WriteArgs> for RefreshFilesystem {
         filesystem.name
       ))
     })?;
-    query::filesystem::get_filesystem(self.id.0).await
+    query::filesystem::get_filesystem(self.id.0)
+      .await
+      .map(written)
   }
 }
 
@@ -596,7 +644,33 @@ impl Resolve<WriteArgs> for DeleteFilesystem {
       true,
     )
     .await?;
-    query::filesystem::delete_filesystem(self.id).await
+    // An archived filesystem is purged by an admin only (403
+    // otherwise, see purge_mode).
+    let deleted = query::filesystem::delete_filesystem_with(
+      self.id,
+      purge_mode(client, false),
+    )
+    .await?;
+    collect_source_caches(std::slice::from_ref(&deleted));
+    Ok(written(deleted))
+  }
+}
+
+/// After filesystem deletes: a purge drops its source, and the
+/// repository cache the source used goes when no other source uses
+/// it. In the background, under each provider's sync lock (a sync
+/// in flight finishes first); a delete that only archived leaves
+/// the source, and its cache, in place.
+fn collect_source_caches(deleted: &[FilesystemRecord]) {
+  let mut providers = deleted
+    .iter()
+    .filter_map(|filesystem| filesystem.provider.as_ref())
+    .map(|provider| provider.0.clone())
+    .collect::<Vec<_>>();
+  providers.sort_unstable();
+  providers.dedup();
+  for provider in providers {
+    tokio::spawn(async move { git::collect_caches(&provider).await });
   }
 }
 
@@ -616,7 +690,16 @@ impl Resolve<WriteArgs> for BatchDeleteFilesystems {
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     let ids = permitted_filesystem_ids(client, self.ids).await?;
-    query::filesystem::batch_delete_filesystems(ids).await
+    // Archived filesystems are purged by an admin only: for anyone
+    // else they are left out like the ids the client may not write
+    // (see purge_mode).
+    let deleted = query::filesystem::batch_delete_filesystems_with(
+      ids,
+      purge_mode(client, true),
+    )
+    .await?;
+    collect_source_caches(&deleted);
+    Ok(all_written(deleted))
   }
 }
 
@@ -641,7 +724,9 @@ impl Resolve<WriteArgs> for RestoreFilesystem {
       true,
     )
     .await?;
-    query::filesystem::restore_filesystem(self.id).await
+    query::filesystem::restore_filesystem(self.id)
+      .await
+      .map(written)
   }
 }
 
@@ -665,7 +750,23 @@ impl Resolve<WriteArgs> for BatchRestoreFilesystems {
       Box::pin(query::filesystem::restore_filesystem_on(tx, id))
     })
     .await
+    .map(all_written)
   }
+}
+
+/// A filesystem record answered to the client that just wrote it:
+/// every filesystem write takes write access (or an admin), so the
+/// per-client flag is set (see [FilesystemRecord::write]).
+fn written(mut filesystem: FilesystemRecord) -> FilesystemRecord {
+  filesystem.write = true;
+  filesystem
+}
+
+/// [written] for the batch writes.
+fn all_written(
+  filesystems: Vec<FilesystemRecord>,
+) -> Vec<FilesystemRecord> {
+  filesystems.into_iter().map(written).collect()
 }
 
 /// The filesystem ids (request order kept) the client can write,

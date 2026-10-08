@@ -10,8 +10,8 @@ use cicada_client::{
   entities::{
     checkpoint::CheckpointTarget,
     encryption_key::EncryptionKeyId,
-    environment::EnvironmentRecord,
-    log::{LogOperation, LogTargetKind},
+    environment::{EnvironmentId, EnvironmentRecord},
+    log::LogTargetKind,
     secret::{SecretEntity, SecretId},
     typeid::ResourceId as _,
   },
@@ -22,31 +22,28 @@ use mogh_error::{
 use mogh_resolver::Resolve;
 
 use crate::{
-  api::{
-    audit::{self, AuditTarget},
-    write::{
-      WriteArgs, WriteRequestMethod, names::validate_secret_name,
-      restore_all_in_tx,
-    },
-  },
+  api::write::{WriteArgs, WriteRequestMethod, restore_all_in_tx},
+  audit::{self, AuditTarget},
   auth::middleware::Client,
   db::{
     query::{
       self,
-      checkpoint::CreateCheckpointQuery,
       secret::{CreateSecretData, CreateSecretQuery},
     },
+    records::SecretRecord,
     sql::new_id,
   },
   encryption::{
-    decrypt_secret, decrypt_secrets_lossy, encrypt_data,
-    encryption_keys, rotate_envelope_key, rotate_secret_onto_key,
-    strict_secret_value,
+    decrypt_secret, decrypt_secrets_lossy, encrypt_checkpoint,
+    encrypt_data, rotate_envelope_key, rotate_secret_onto_key,
+    strict_secret_value, usable_encryption_key,
   },
   env_file,
+  names::validate_secret_name,
   permission::{
-    ensure_client_secret_permission,
-    ensure_client_secret_permissions, filter_permitted,
+    client_secret_access, ensure_client_secret_permission,
+    ensure_client_secret_permissions, filter_permitted, purge_mode,
+    writable_environment,
   },
 };
 
@@ -61,6 +58,18 @@ async fn environment_write_key(
   }
   let id = query::encryption_key::default_encryption_key().await?.id;
   query::environment::pin_encryption_key(&environment.id, &id).await
+}
+
+/// The secret a write acts on, once the client may write secrets in
+/// its environment (403 otherwise, 404 for an unknown id).
+async fn writable_secret(
+  client: &Client,
+  id: &SecretId,
+) -> mogh_error::Result<SecretRecord> {
+  let secret = query::secret::get_secret(&id.0).await?;
+  ensure_client_secret_permission(client, &secret.environment, true)
+    .await?;
+  Ok(secret)
 }
 
 impl Resolve<WriteArgs> for CreateSecret {
@@ -104,19 +113,27 @@ impl Resolve<WriteArgs> for CreateSecret {
     )
     .await?;
     let encryption_key = environment_write_key(&environment).await?;
-    encryption_keys()
-      .get_or_insert(&encryption_key.0)
-      .await
-      .map_err(|e| e.error.context("Encryption key is not usable"))?;
+    usable_encryption_key(&encryption_key.0).await?;
 
     // The value goes in with the row (see
     // query::secret::create_secret): the id is generated up front,
-    // as the data's associated data.
+    // as the data's associated data. The checkpoint recording it
+    // encrypts the value on its own.
     let id = SecretId::from_u128(new_id().as_u128());
-    let data = encrypt_data(
-      &encryption_key.0,
-      self.data.unwrap_or_default().as_bytes(),
-      &id.0,
+    let plaintext = self.data.unwrap_or_default();
+    let data =
+      encrypt_data(&encryption_key.0, plaintext.as_bytes(), &id.0)
+        .await?;
+    let checkpoint = encrypt_checkpoint(
+      CheckpointTarget::Secret(id.clone()),
+      Some(
+        self
+          .checkpoint_name
+          .unwrap_or_else(|| String::from("Create secret")),
+      ),
+      self.checkpoint_description,
+      encryption_key.clone(),
+      plaintext.as_bytes(),
     )
     .await?;
     let secret = query::secret::create_secret(
@@ -129,10 +146,7 @@ impl Resolve<WriteArgs> for CreateSecret {
         id,
         encryption_key,
         data,
-        checkpoint_name: self
-          .checkpoint_name
-          .unwrap_or_else(|| String::from("Create secret")),
-        checkpoint_description: self.checkpoint_description,
+        checkpoint,
       },
     )
     .await?;
@@ -175,6 +189,13 @@ impl Resolve<WriteArgs> for UpdateSecret {
     environments.extend(moving.cloned());
     ensure_client_secret_permissions(client, &environments, true)
       .await?;
+    // Archived (or in an archived environment): restore it first.
+    query::secret::ensure_writable(
+      &current.name,
+      current.archived.is_some(),
+      &current.environment,
+    )
+    .await?;
     // The destination must exist and be active.
     let destination = match moving {
       Some(environment) => Some(
@@ -184,8 +205,11 @@ impl Resolve<WriteArgs> for UpdateSecret {
     };
     // A new name or environment must not collide with a child
     // environment there: checked by the update itself (see
-    // query::secret::update_secret).
-    let mut secret = query::secret::update_secret(self).await?;
+    // query::secret::update_secret), which also refuses (409) a
+    // secret moved off the environment checked here meanwhile.
+    let mut secret =
+      query::secret::update_secret(self, &current.environment)
+        .await?;
     // A moved secret adopts the destination's environment-wide key:
     // rotate the data envelope (checkpoints first) so the secret
     // cannot stay pinned to the source environment's key.
@@ -230,11 +254,12 @@ impl Resolve<WriteArgs> for UpdateSecretData {
     self,
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    let current = query::secret::get_secret(&self.id.0).await?;
-    ensure_client_secret_permission(
-      client,
+    let current = writable_secret(client, &self.id).await?;
+    // Archived (or in an archived environment): restore it first.
+    query::secret::ensure_writable(
+      &current.name,
+      current.archived.is_some(),
       &current.environment,
-      true,
     )
     .await?;
 
@@ -256,18 +281,24 @@ impl Resolve<WriteArgs> for UpdateSecretData {
       &self.id.0,
     )
     .await?;
-
-    let secret = query::secret::update_secret_data_checkpointed(
-      self.id.clone(),
+    // The checkpoint encrypts the value on its own.
+    let checkpoint = encrypt_checkpoint(
+      CheckpointTarget::Secret(self.id.clone()),
+      self.checkpoint_name,
+      self.checkpoint_description,
       encryption_key.clone(),
-      data.clone(),
-      CreateCheckpointQuery {
-        target: CheckpointTarget::Secret(self.id),
-        name: self.checkpoint_name,
-        description: self.checkpoint_description,
-        encryption_key,
-        data,
-      },
+      self.data.as_bytes(),
+    )
+    .await?;
+
+    // Re-checked under the secret's lock: still in the environment
+    // checked above, still taking this key (409 otherwise).
+    let secret = query::secret::update_secret_data_checkpointed(
+      self.id,
+      &current.environment,
+      encryption_key,
+      data,
+      checkpoint,
     )
     .await?;
 
@@ -293,13 +324,13 @@ impl Resolve<WriteArgs> for UpdateEnvironmentEnvFile {
   ) -> Result<Self::Response, Self::Error> {
     let entries = env_file::parse(&self.env_file)?;
 
-    ensure_client_secret_permission(client, &self.environment, true)
-      .await?;
-
-    // The environment must exist and be active.
-    let environment =
-      query::environment::get_environment(&self.environment.0)
-        .await?;
+    // The environment must exist and be active, by id or path,
+    // resolved once: every write below goes to its id.
+    let environment = writable_environment(
+      &client_secret_access(client).await?,
+      &self.environment.0,
+    )
+    .await?;
 
     // The environment's current secrets, decrypted strictly: a
     // value that cannot be decrypted cannot be diffed, and a
@@ -405,9 +436,7 @@ impl Resolve<WriteArgs> for UpdateEnvironmentEnvFile {
         *value_changed && secret.encryption_key.is_none()
       }) {
       let key = environment_write_key(&environment).await?;
-      encryption_keys().get_or_insert(&key.0).await.map_err(|e| {
-        e.error.context("Encryption key is not usable")
-      })?;
+      usable_encryption_key(&key.0).await?;
       Some(key)
     } else {
       None
@@ -429,18 +458,25 @@ impl Resolve<WriteArgs> for UpdateEnvironmentEnvFile {
         let id = SecretId::from_u128(new_id().as_u128());
         let data =
           encrypt_data(&key.0, entry.value.as_bytes(), &id.0).await?;
+        let checkpoint = encrypt_checkpoint(
+          CheckpointTarget::Secret(id.clone()),
+          Some(String::from("Create secret")),
+          None,
+          key.clone(),
+          entry.value.as_bytes(),
+        )
+        .await?;
         let secret = query::secret::create_secret(
           CreateSecretQuery {
             name: entry.name.clone(),
-            environment: self.environment.clone(),
+            environment: environment.id.clone(),
             description: entry.description.clone(),
           },
           CreateSecretData {
             id,
             encryption_key: key,
             data,
-            checkpoint_name: String::from("Create secret"),
-            checkpoint_description: None,
+            checkpoint,
           },
         )
         .await?;
@@ -453,12 +489,15 @@ impl Resolve<WriteArgs> for UpdateEnvironmentEnvFile {
         updates
       {
         if description_changed {
-          query::secret::update_secret(UpdateSecret {
-            id: secret.id.clone(),
-            name: None,
-            environment: None,
-            description: Some(entry.description.clone()),
-          })
+          query::secret::update_secret(
+            UpdateSecret {
+              id: secret.id.clone(),
+              name: None,
+              environment: None,
+              description: Some(entry.description.clone()),
+            },
+            &environment.id,
+          )
           .await?;
         }
         if value_changed {
@@ -477,17 +516,20 @@ impl Resolve<WriteArgs> for UpdateEnvironmentEnvFile {
             &secret.id.0,
           )
           .await?;
+          let checkpoint = encrypt_checkpoint(
+            CheckpointTarget::Secret(secret.id.clone()),
+            None,
+            None,
+            key.clone(),
+            entry.value.as_bytes(),
+          )
+          .await?;
           query::secret::update_secret_data_checkpointed(
             secret.id.clone(),
-            key.clone(),
-            data.clone(),
-            CreateCheckpointQuery {
-              target: CheckpointTarget::Secret(secret.id.clone()),
-              name: None,
-              description: None,
-              encryption_key: key,
-              data,
-            },
+            &environment.id,
+            key,
+            data,
+            checkpoint,
           )
           .await?;
         }
@@ -497,7 +539,17 @@ impl Resolve<WriteArgs> for UpdateEnvironmentEnvFile {
       }
 
       for secret in deletes {
-        query::secret::delete_secret(secret.id.0.clone()).await?;
+        // Archive only: a secret another request archived since the
+        // listing stays in the archive, never purged by this.
+        if query::secret::archive_secret_in(
+          secret.id.clone(),
+          &environment.id,
+        )
+        .await?
+        .is_none()
+        {
+          continue;
+        }
         delete_targets
           .extend(AuditTarget::id(LogTargetKind::Secret, &secret.id));
         response.deleted.push(secret.name.clone());
@@ -508,40 +560,15 @@ impl Resolve<WriteArgs> for UpdateEnvironmentEnvFile {
     .await;
 
     // One audit record per secret actually changed, alongside the
-    // request-level record the write dispatch adds on the
-    // environment. Deletes are refined to Archive at record time
-    // like everywhere else.
-    let method = WriteRequestMethod::UpdateEnvironmentEnvFile;
-    if !create_targets.is_empty() {
-      audit::record(
-        LogOperation::Create,
-        method,
-        client,
-        *ip,
-        create_targets,
-        None,
-      );
-    }
-    if !update_targets.is_empty() {
-      audit::record(
-        LogOperation::Update,
-        method,
-        client,
-        *ip,
-        update_targets,
-        None,
-      );
-    }
-    if !delete_targets.is_empty() {
-      audit::record(
-        LogOperation::Delete,
-        method,
-        client,
-        *ip,
-        delete_targets,
-        None,
-      );
-    }
+    // request-level record on the environment.
+    audit::record_changes(
+      WriteRequestMethod::UpdateEnvironmentEnvFile,
+      client,
+      *ip,
+      create_targets,
+      update_targets,
+      delete_targets,
+    );
 
     res?;
     Ok(response)
@@ -563,11 +590,12 @@ impl Resolve<WriteArgs> for RotateSecretEnvelopeKey {
     self,
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    let mut secret = query::secret::get_secret(&self.id.0).await?;
-    ensure_client_secret_permission(
-      client,
+    let mut secret = writable_secret(client, &self.id).await?;
+    // Archived (or in an archived environment): restore it first.
+    query::secret::ensure_writable(
+      &secret.name,
+      secret.archived.is_some(),
       &secret.environment,
-      true,
     )
     .await?;
 
@@ -614,14 +642,15 @@ impl Resolve<WriteArgs> for DeleteSecret {
     self,
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    let secret = query::secret::get_secret(&self.id.0).await?;
-    ensure_client_secret_permission(
-      client,
+    let secret = writable_secret(client, &self.id).await?;
+    // Archived by the delete's lock, it is purged by an admin only
+    // (403 otherwise, see purge_mode).
+    let deleted = query::secret::delete_secret_in_with(
+      self.id,
       &secret.environment,
-      true,
+      purge_mode(client, false),
     )
     .await?;
-    let deleted = query::secret::delete_secret(self.id.0).await?;
     decrypt_secret(deleted).await
   }
 }
@@ -641,24 +670,32 @@ impl Resolve<WriteArgs> for BatchDeleteSecrets {
     self,
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    let ids = permitted_secret_ids(client, self.ids).await?;
-    if ids.is_empty() {
+    let secrets = permitted_secrets(client, self.ids).await?;
+    if secrets.is_empty() {
       return Ok(Vec::new());
     }
-    let deleted = query::secret::batch_delete_secrets(ids).await?;
+    // Archived secrets are purged by an admin only: for anyone else
+    // they are left out like the ids the client may not write (see
+    // purge_mode).
+    let deleted = query::secret::batch_delete_secrets_in_with(
+      secrets,
+      purge_mode(client, true),
+    )
+    .await?;
     Ok(decrypt_secrets_lossy(deleted).await)
   }
 }
 
-/// The secret ids (request order kept) the client can write, for
-/// the batch delete / restore: ids in environments the client
-/// cannot write are filtered out, while an unknown id fails the
-/// batch (as the single id request would) — see
-/// [filter_permitted].
-async fn permitted_secret_ids(
+/// The secret ids (request order kept) the client can write, each
+/// with the environment it was authorized on (which the batch
+/// delete / restore re-check under the row locks), for the batch
+/// delete / restore: ids in environments the client cannot write
+/// are filtered out, while an unknown id fails the batch (as the
+/// single id request would) — see [filter_permitted].
+async fn permitted_secrets(
   client: &Client,
   ids: Vec<SecretId>,
-) -> mogh_error::Result<Vec<SecretId>> {
+) -> mogh_error::Result<Vec<(SecretId, EnvironmentId)>> {
   // One listing for the whole batch: the gate only needs each
   // secret's environment.
   let environments = query::secret::list_secrets_by_ids(&ids)
@@ -675,7 +712,7 @@ async fn permitted_secret_ids(
         .status_code(StatusCode::NOT_FOUND)?;
       ensure_client_secret_permission(client, environment, true)
         .await?;
-      Ok(id)
+      Ok((id, environment.clone()))
     }
   })
   .await
@@ -696,14 +733,10 @@ impl Resolve<WriteArgs> for RestoreSecret {
     self,
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    let secret = query::secret::get_secret(&self.id.0).await?;
-    ensure_client_secret_permission(
-      client,
-      &secret.environment,
-      true,
-    )
-    .await?;
-    let restored = query::secret::restore_secret(self.id).await?;
+    let secret = writable_secret(client, &self.id).await?;
+    let restored =
+      query::secret::restore_secret_in(self.id, &secret.environment)
+        .await?;
     decrypt_secret(restored).await
   }
 }
@@ -723,11 +756,16 @@ impl Resolve<WriteArgs> for BatchRestoreSecrets {
     self,
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    let ids = permitted_secret_ids(client, self.ids).await?;
-    let restored = restore_all_in_tx(ids, |tx, id| {
-      Box::pin(query::secret::restore_secret_on(tx, id))
-    })
-    .await?;
+    let secrets = permitted_secrets(client, self.ids).await?;
+    let restored =
+      restore_all_in_tx(secrets, |tx, (id, environment)| {
+        Box::pin(query::secret::restore_secret_on(
+          tx,
+          id,
+          environment,
+        ))
+      })
+      .await?;
     Ok(decrypt_secrets_lossy(restored).await)
   }
 }
