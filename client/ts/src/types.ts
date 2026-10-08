@@ -154,7 +154,7 @@ export type UserId = string;
 
 /** Call the Cicada API using API keys. */
 export interface ApiKeyRecord {
-	/** The unique user login id */
+	/** The unique api key id */
 	id: ApiKeyId;
 	/** The user which this api key is for */
 	user: UserId;
@@ -265,7 +265,9 @@ export enum EncryptionKeyKind {
 	 * wrapped blob on the row), a secret in an OpenStack Key
 	 * Manager (Barbican, its secret ref on the row), a KV version 2
 	 * secret in a HashiCorp Vault or OpenBao (Vault, its KV
-	 * location on the row). The key is fetched (or unwrapped)
+	 * location on the row), or wrapped by an encryption key on
+	 * another Cicada Core through its WrapKey api (Cicada, the
+	 * wrapped blob on the row). The key is fetched (or unwrapped)
 	 * through the provider on first use
 	 * after each startup, so database access alone cannot decrypt
 	 * and no key material has to be re-entered on restart.
@@ -409,9 +411,11 @@ export type EnvironmentId = string;
  * reach `app/prod`.
  * 
  * A read layers the requested environments (each expanded to its
- * ancestor chain, root first; later ones win) into the secret
- * map; within one environment, local secrets resolve first, then
- * its mappings in position order (first match wins).
+ * ancestor chain, root first, each environment kept once where it
+ * first appears; later ones win, so a child always wins over its
+ * ancestors) into the secret map; within one environment, local
+ * secrets resolve first, then its mappings in position order
+ * (first match wins).
  */
 export interface EnvironmentRecord {
 	/** The unique environment id */
@@ -690,6 +694,15 @@ export interface FilesystemRecord {
 	 */
 	unrotated_nodes?: U64;
 	/**
+	 * Whether the requesting client can write to the filesystem:
+	 * create, edit, move and delete (archive / restore) its files and
+	 * folders, and change its modes (`filesystem_write` policy, or
+	 * admin). While `provider` is set, the node tree still refuses
+	 * writes (the source is the source of truth). Derived per client,
+	 * read-only.
+	 */
+	write?: boolean;
+	/**
 	 * The filesystem provider this filesystem sources its content
 	 * from — the provider carries the endpoint and credential.
 	 * Null = a hand-managed (local) filesystem; set together with
@@ -736,7 +749,10 @@ export interface FilesystemRecord {
 	 * The last successful sync. Git: the commit. Cicada: an opaque
 	 * sync stamp (tree digest and remote filesystem id, plus the
 	 * remote environments' fingerprint for rendered contents).
-	 * Read-only sync status.
+	 * While a sync writes, and after one that failed part-way, a
+	 * placeholder matching no commit or stamp (git: the all-zero
+	 * id), so the next sync reconciles in full. Read-only sync
+	 * status.
 	 */
 	synced_commit?: string;
 	/**
@@ -948,9 +964,11 @@ export interface NodeEntity {
 	/**
 	 * The file permission integer.
 	 * Usually represented as octet like 0o644.
-	 * If not provided, will use defaults:
-	 * - Folder: 0o755
-	 * - File: 0o644
+	 * If not provided, tmpfs mounts deliver the node private to
+	 * their owner (FUSE mounts show 0o755 / 0o644, and let in only
+	 * their own uids):
+	 * - Folder: 0o700
+	 * - File: 0o600
 	 */
 	perm?: number;
 	/**
@@ -1255,9 +1273,10 @@ export interface SecretMappingRecord {
 	 * 
 	 * Vault Path mode names stay under this location: a name whose
 	 * `/`-separated components are not all non-empty and other than
-	 * `.` / `..`, or that contains `%`, `?` or `#`, is never
-	 * requested and resolves as a missing secret (so
-	 * `${../other-team/password}` cannot read outside the mapping).
+	 * `.` / `..`, or that contains `%`, `?`, `#`, `\` or a control
+	 * character, is never requested and resolves as a missing secret
+	 * (so `${../other-team/password}` cannot read outside the
+	 * mapping).
 	 */
 	path: string;
 	/**
@@ -1865,16 +1884,18 @@ export interface NodeListItem {
 	filesystem: FilesystemId;
 	/** The inode number */
 	inode: U64;
-	/** The parent node ID */
+	/** The parent inode number */
 	parent: U64;
 	/** The name of the node */
 	name: string;
 	/**
 	 * The file permission integer.
 	 * Usually represented as octet like 0o644.
-	 * If not provided, will use defaults:
-	 * - Folder: 0o755
-	 * - File: 0o644
+	 * If not provided, tmpfs mounts deliver the node private to
+	 * their owner (FUSE mounts show 0o755 / 0o644, and let in only
+	 * their own uids):
+	 * - Folder: 0o700
+	 * - File: 0o600
 	 */
 	perm?: number;
 	/**
@@ -1997,7 +2018,7 @@ export interface FilesystemFileEntry {
 	data: string;
 	/**
 	 * The file permission integer, when explicitly set (null: the
-	 * file default, 0o644).
+	 * file default, delivered 0o600 by tmpfs mounts).
 	 */
 	perm?: number;
 	/** The file's interpolation mode. */
@@ -2915,7 +2936,8 @@ export interface BatchDeleteApiKeys {
 }
 
 /**
- * Batch delete checkpoints. Response: [BatchDeleteCheckpointsResponse].
+ * Batch delete checkpoints. Admin only.
+ * Response: [BatchDeleteCheckpointsResponse].
  * 
  * Refused as a whole (400, naming it) if any checkpoint in the
  * batch is its target's newest, see [DeleteCheckpoint].
@@ -2925,7 +2947,10 @@ export interface BatchDeleteCheckpoints {
 	ids: CheckpointId[];
 }
 
-/** Batch delete devices. Response: [BatchDeleteDevicesResponse]. */
+/**
+ * Batch delete devices. Admin only.
+ * Response: [BatchDeleteDevicesResponse].
+ */
 export interface BatchDeleteDevices {
 	/** The device IDs */
 	ids: DeviceId[];
@@ -2938,9 +2963,11 @@ export interface BatchDeleteDevices {
  * 
  * One transaction over the whole batch. A key still in use by
  * active items (or an unknown id) refuses the request, leaving
- * every key in it untouched. Archived items do not count: they
- * cannot be restored until their key is (409), and they block
- * its permanent deletion (400) until purged.
+ * every key in it untouched, and so does a key only a super admin
+ * may delete (403: the app key, a key holding the `kms` flag).
+ * Archived items do not count: they cannot be restored until
+ * their key is (409), and they block its permanent deletion (400)
+ * until purged.
  */
 export interface BatchDeleteEncryptionKeys {
 	/** The encryption key IDs */
@@ -2974,7 +3001,8 @@ export interface BatchDeleteFilesystemProviders {
  * 
  * For non-admin clients, ids without filesystem write permission
  * are filtered out (check the response for what actually
- * deleted). Ids matching no filesystem are ignored.
+ * deleted), and so are archived ids: only an admin purges. Ids
+ * matching no filesystem are ignored.
  */
 export interface BatchDeleteFilesystems {
 	/** The filesystem IDs */
@@ -2999,9 +3027,10 @@ export interface BatchDeleteKeyProviders {
  * 
  * For non-admin clients, ids without filesystem write permission
  * are filtered out (check the response for what actually
- * deleted). Any other failure — an unknown id, or an active node
- * on a provider-managed filesystem — refuses the whole request
- * before anything is deleted.
+ * deleted), and so are archived ids: only an admin purges. Any
+ * other failure — an unknown id, or an active node on a
+ * provider-managed filesystem — refuses the whole request before
+ * anything is deleted.
  */
 export interface BatchDeleteNodes {
 	/** The node IDs */
@@ -3009,20 +3038,29 @@ export interface BatchDeleteNodes {
 	/** Whether to interpolate secrets into returned file contents */
 	interpolated?: boolean;
 	/**
-	 * The secret environments to interpolate, applied in order.
-	 * On name collisions, later environments win.
+	 * The secret environments to interpolate, applied in order:
+	 * later environments win on name collisions. Each is expanded
+	 * to its ancestors first (root first, each environment kept
+	 * once, where it first appears), so a child always wins over
+	 * its ancestors, even one listed after it.
 	 * The client must be granted every environment by policy.
 	 */
 	environments?: string[];
 }
 
-/** Batch delete onboarding keys. Response: [BatchDeleteOnboardingKeysResponse]. */
+/**
+ * Batch delete onboarding keys. Admin only.
+ * Response: [BatchDeleteOnboardingKeysResponse].
+ */
 export interface BatchDeleteOnboardingKeys {
 	/** The onboarding key IDs */
 	ids: OnboardingKeyId[];
 }
 
-/** Batch delete policies. Response: [BatchDeletePoliciesResponse]. */
+/**
+ * Batch delete policies. Admin only.
+ * Response: [BatchDeletePoliciesResponse].
+ */
 export interface BatchDeletePolicies {
 	/** The policy IDs */
 	ids: PolicyId[];
@@ -3064,8 +3102,9 @@ export interface BatchDeleteSecretProviders {
  * 
  * Secrets in environments the client cannot write are filtered
  * out of the batch rather than refusing it (the response only
- * holds what was deleted). An id matching no secret fails the
- * whole request (404), like [DeleteSecret] would.
+ * holds what was deleted), and for non-admin clients so are
+ * archived secrets: only an admin purges. An id matching no secret
+ * fails the whole request (404), like [DeleteSecret] would.
  */
 export interface BatchDeleteSecrets {
 	/** The secret IDs */
@@ -3190,8 +3229,11 @@ export interface BatchRestoreNodes {
 	/** Whether to interpolate secrets into returned file contents */
 	interpolated?: boolean;
 	/**
-	 * The secret environments to interpolate, applied in order.
-	 * On name collisions, later environments win.
+	 * The secret environments to interpolate, applied in order:
+	 * later environments win on name collisions. Each is expanded
+	 * to its ancestors first (root first, each environment kept
+	 * once, where it first appears), so a child always wins over
+	 * its ancestors, even one listed after it.
 	 * The client must be granted every environment by policy.
 	 */
 	environments?: string[];
@@ -3265,7 +3307,12 @@ export interface CreateApiToken {
 	 * clamped to [60, 86400].
 	 */
 	ttl_seconds?: I64;
-	/** Optional label stored on the token row. */
+	/**
+	 * Optional label stored on the token row. A non-empty label
+	 * follows the api key name rule: not blank, at most 200
+	 * characters, no control characters (400 Bad Request
+	 * otherwise).
+	 */
 	name?: string;
 }
 
@@ -3290,9 +3337,15 @@ export interface CreateApiTokenResponse {
 	renewable: boolean;
 }
 
-/** Create a device. Response: [CreateDeviceResponse]. */
+/**
+ * Create a device. Admin users and onboarding keys only.
+ * Response: [CreateDeviceResponse].
+ */
 export interface CreateDevice {
-	/** The name of the device */
+	/**
+	 * The name of the device. Stored trimmed; empty or over 255
+	 * bytes is refused (400 Bad Request).
+	 */
 	name: string;
 	/**
 	 * The public keys of the device (at least one): Ed25519 keys,
@@ -3302,7 +3355,10 @@ export interface CreateDevice {
 	public_keys: string[];
 	/** Whether device is enabled. Default: true */
 	enabled: boolean;
-	/** The groups this device is a member of */
+	/**
+	 * The groups this device is a member of. Stored trimmed,
+	 * without empty or repeated groups.
+	 */
 	groups?: string[];
 	/**
 	 * Source ip whitelist: CIDR ranges (`10.0.0.0/8`) or bare ips
@@ -3323,11 +3379,13 @@ export interface CreateDevice {
  * Create an encryption key. External keys are created on a key
  * provider, which holds the KMS connection and credential and
  * whose kind (OvhKms / Barbican / Vault / Cicada) decides where
- * the key lives.
+ * the key lives. Admin only; a Disk key, adopting the key a Vault
+ * location already holds, and the `kms` flag take a super admin
+ * (see `path`, `kms`).
  * Response: [CreateEncryptionKeyResponse].
  */
 export interface CreateEncryptionKey {
-	/** The name of the encryption key */
+	/** The name of the encryption key: trimmed, and not empty (400). */
 	name: string;
 	/**
 	 * The kind of encryption key. For External keys the
@@ -3338,10 +3396,12 @@ export interface CreateEncryptionKey {
 	/**
 	 * Optional pre-existing base64url encoded key.
 	 * If not provided, one will be generated.
-	 * For Disk kind, only used when the file at `path`
-	 * does not exist yet (it is written there).
-	 * For External keys on a Vault provider, only used when no
-	 * secret exists at `path` yet (it is written there).
+	 * For Disk kind, written to `path` when no file exists there
+	 * yet; an existing file must hold this same key (400
+	 * otherwise). For External keys on a Vault provider likewise:
+	 * written to `path` when no secret exists there yet, and a key
+	 * secret already there must hold this same key (400
+	 * otherwise).
 	 * Not supported on an OvhKms provider, which generates the
 	 * key inside the KMS.
 	 */
@@ -3353,7 +3413,13 @@ export interface CreateEncryptionKey {
 	 * For External keys on a Vault provider (required), the KV v2
 	 * location (`mount/sub/path`) to hold the key. If a secret with
 	 * a `key` field already exists there, the key is loaded from
-	 * it, otherwise the key is written to it.
+	 * it, otherwise the key is written to it, create-only (KV v2
+	 * check-and-set): of two creates racing for one location, the
+	 * second loads the first's key. A secret without a `key` field,
+	 * or one whose current version is deleted or destroyed, is
+	 * never written over (409). A location with an empty, `.` or
+	 * `..` component, `%`, `?` or `#` is refused (400): it must stay
+	 * under its mount.
 	 * Refused (400) for Memory / Database keys and for External
 	 * keys on OvhKms / Barbican / Cicada providers, which have no
 	 * location to name.
@@ -3361,8 +3427,12 @@ export interface CreateEncryptionKey {
 	 * A Disk key's path is super admin only (403 for other
 	 * admins), so creating a Disk key takes a super admin: Core
 	 * reads (or writes) the file at the path, which could
-	 * otherwise name any file on the Core host. (A Vault
-	 * provider's KV location is not a host path: any admin.)
+	 * otherwise name any file on the Core host. A Vault provider's
+	 * KV location is not a host path: any admin creates a key on a
+	 * location holding nothing yet, but adopting the key a location
+	 * already holds (a lost race included) is super admin only (403
+	 * before any key material is returned), since the response
+	 * carries the material of a key that already exists.
 	 */
 	path?: string;
 	/**
@@ -3441,12 +3511,19 @@ export interface CreateEnvironment {
 	/**
 	 * The environment-wide encryption key for secret data.
 	 * Default: the current global default key, resolved and stored
-	 * at creation.
+	 * at creation. It must be usable, else nothing is created: 409
+	 * for an archived key or one awaiting initialization, 503 for
+	 * one failing to load (its KMS / key provider cannot be reached,
+	 * a Disk key file is missing), the reason in the message; 400
+	 * for a key that does not exist.
 	 */
 	encryption_key?: EncryptionKeyId;
 }
 
-/** Create a filesystem. Response: [CreateFilesystemResponse]. */
+/**
+ * Create a filesystem. Admin only.
+ * Response: [CreateFilesystemResponse].
+ */
 export interface CreateFilesystem {
 	/**
 	 * The name of the filesystem. Devices mount it at
@@ -3480,7 +3557,11 @@ export interface CreateFilesystem {
 	/**
 	 * The filesystem-wide encryption key for file data.
 	 * Default: the current global default key, resolved and stored
-	 * at creation.
+	 * at creation. It must be usable, as at
+	 * [CreateEnvironment](crate::api::write::CreateEnvironment),
+	 * else nothing is created: 409 for an archived key or one
+	 * awaiting initialization, 503 for one failing to load (its KMS
+	 * / key provider cannot be reached), the reason in the message.
 	 */
 	encryption_key?: EncryptionKeyId;
 	/**
@@ -3539,7 +3620,7 @@ export interface CreateFilesystem {
  * Response: [CreateFilesystemProviderResponse].
  */
 export interface CreateFilesystemProvider {
-	/** The name of the filesystem provider */
+	/** The name of the filesystem provider: trimmed, and not empty (400). */
 	name: string;
 	/** The kind of filesystem provider. Default: `Git`. */
 	kind?: FilesystemProviderKind;
@@ -3622,7 +3703,7 @@ export interface CreateFilesystemProvider {
  * Response: [CreateKeyProviderResponse].
  */
 export interface CreateKeyProvider {
-	/** The name of the key provider */
+	/** The name of the key provider: trimmed, and not empty (400). */
 	name: string;
 	/** The kind of key provider */
 	kind: KeyProviderKind;
@@ -3739,7 +3820,14 @@ export interface CreateKeyProvider {
 	certificate_key_path?: string;
 }
 
-/** Create filesystem node. Response: [CreateNodeResponse]. */
+/**
+ * Create filesystem node. A file's data encrypts under the
+ * filesystem's key, which must be usable first, so no file is
+ * left without data: 409 for an archived key or one awaiting
+ * initialization, 503 for one failing to load (its KMS / key
+ * provider cannot be reached), the reason in the message.
+ * Response: [CreateNodeResponse].
+ */
 export interface CreateNode {
 	/**
 	 * The filesystem ID. It must exist and not be archived: an
@@ -3763,9 +3851,11 @@ export interface CreateNode {
 	/**
 	 * The file permission integer.
 	 * Usually represented as octet like 0o644.
-	 * If not provided, will use defaults:
-	 * - Folder: 0o755
-	 * - File: 0o644
+	 * If not provided, tmpfs mounts deliver the node private to
+	 * their owner (FUSE mounts show 0o755 / 0o644, and let in only
+	 * their own uids):
+	 * - Folder: 0o700
+	 * - File: 0o600
 	 */
 	perm?: number;
 	/**
@@ -3812,16 +3902,25 @@ export interface CreateNode {
 	/** Whether to interpolate secrets into returned file contents */
 	interpolated?: boolean;
 	/**
-	 * The secret environments to interpolate, applied in order.
-	 * On name collisions, later environments win.
+	 * The secret environments to interpolate, applied in order:
+	 * later environments win on name collisions. Each is expanded
+	 * to its ancestors first (root first, each environment kept
+	 * once, where it first appears), so a child always wins over
+	 * its ancestors, even one listed after it.
 	 * The client must be granted every environment by policy.
 	 */
 	environments?: string[];
 }
 
-/** Create an onboarding key. Response: [CreateOnboardingKeyResponse]. */
+/**
+ * Create an onboarding key. Admin only.
+ * Response: [CreateOnboardingKeyResponse].
+ */
 export interface CreateOnboardingKey {
-	/** The name of the onboarding_key */
+	/**
+	 * The name of the onboarding key. Stored trimmed; empty or over
+	 * 255 bytes is refused (400 Bad Request).
+	 */
 	name: string;
 	/**
 	 * Optionally specify an existing private key (an Ed25519 key:
@@ -3847,7 +3946,8 @@ export interface CreateOnboardingKey {
 	device_key_max_age_secs?: U64;
 	/**
 	 * Devices which onboard using this key will automatically
-	 * get these groups.
+	 * get these groups. Stored trimmed, without empty or repeated
+	 * groups.
 	 */
 	groups?: string[];
 	/**
@@ -3870,13 +3970,22 @@ export interface CreateOnboardingKeyResponse {
 	created: OnboardingKeyRecord;
 }
 
-/** Create a policy. Response: [CreatePolicyResponse]. */
+/**
+ * Create a policy. Admin only.
+ * Response: [CreatePolicyResponse].
+ */
 export interface CreatePolicy {
-	/** The name of the policy */
+	/**
+	 * The name of the policy. Stored trimmed; empty or over 255
+	 * bytes is refused (400 Bad Request).
+	 */
 	name: string;
 	/** Whether the policy is enabled / active. */
 	enabled: boolean;
-	/** The groups to which this policy applies. */
+	/**
+	 * The groups to which this policy applies. Stored trimmed,
+	 * without empty or repeated groups.
+	 */
 	groups?: string[];
 	/**
 	 * Filesystems the groups can access. Duplicate ids are
@@ -3943,7 +4052,13 @@ export interface CreateRecoveryKeyResponse {
 	created: RecoveryKeyRecord;
 }
 
-/** Create secret. Response: [CreateSecretResponse]. */
+/**
+ * Create secret. Its value encrypts under the environment's key,
+ * which must be usable first, so no secret is left without data:
+ * 409 for an archived key or one awaiting initialization, 503 for
+ * one failing to load (its KMS / key provider cannot be reached),
+ * the reason in the message. Response: [CreateSecretResponse].
+ */
 export interface CreateSecret {
 	/**
 	 * The name of the secret. It must survive env file syntax.
@@ -3980,7 +4095,8 @@ export interface CreateSecret {
 export interface CreateSecretMapping {
 	/**
 	 * The name of the secret mapping.
-	 * Must be unique within its environment.
+	 * Must be unique within its environment. Trimmed; empty or
+	 * longer than 255 bytes is refused (400).
 	 */
 	name: string;
 	/** The environment this mapping serves. */
@@ -4031,7 +4147,7 @@ export interface CreateSecretMapping {
  * Response: [CreateSecretProviderResponse].
  */
 export interface CreateSecretProvider {
-	/** The name of the secret provider */
+	/** The name of the secret provider: trimmed, and not empty (400). */
 	name: string;
 	/** The kind of secret provider */
 	kind: SecretProviderKind;
@@ -4108,9 +4224,15 @@ export interface CreateSecretProvider {
 	cache_ttl_secs?: U64;
 }
 
-/** Create a local user with username and password. Response: [CreateUserResponse]. */
+/**
+ * Create a local user with username and password. Admin only.
+ * Response: [CreateUserResponse].
+ */
 export interface CreateUser {
-	/** The username of the user */
+	/**
+	 * The username of the user: 1 to 100 characters, ASCII letters
+	 * and digits, `.`, `_`, `@` and `-` (400 Bad Request otherwise).
+	 */
 	username: string;
 	/**
 	 * The password of the user. Without one (absent or empty),
@@ -4122,7 +4244,10 @@ export interface CreateUser {
 	avatar?: string;
 	/** Whether user is enabled. Default: true */
 	enabled: boolean;
-	/** The groups to assign to user */
+	/**
+	 * The groups to assign to user. Stored trimmed, without empty
+	 * or repeated groups.
+	 */
 	groups?: string[];
 	/**
 	 * User has full API access as an administrator.
@@ -4145,7 +4270,8 @@ export interface CreateUser {
 }
 
 /**
- * Delete a checkpoint. Response: [DeleteCheckpointResponse].
+ * Delete a checkpoint. Admin only.
+ * Response: [DeleteCheckpointResponse].
  * 
  * A target's newest checkpoint cannot be deleted (400): its value
  * is the target's current contents, and for secrets its number is
@@ -4158,7 +4284,10 @@ export interface DeleteCheckpoint {
 	id: CheckpointId;
 }
 
-/** Delete a device. Response: [DeleteDeviceResponse]. */
+/**
+ * Delete a device. Admin only.
+ * Response: [DeleteDeviceResponse].
+ */
 export interface DeleteDevice {
 	/** The device ID */
 	id: DeviceId;
@@ -4181,6 +4310,12 @@ export interface DeleteDevice {
  * row locked, so a write pinning the key cannot slip between
  * them. It either lands first (and the delete is refused) or
  * waits for the archive.
+ * 
+ * Archiving the app key takes a super admin (403 for other
+ * admins), and so do archiving and permanently deleting a key
+ * holding the `kms` flag (it survives the archive): the Cores
+ * wrapped under it pause until the key is restored, and lose
+ * their keys for good once it is purged.
  */
 export interface DeleteEncryptionKey {
 	/** The encryption key id */
@@ -4215,7 +4350,8 @@ export interface DeleteEnvironment {
  * 
  * An active filesystem is moved to the archive, from which it can
  * be restored ([RestoreFilesystem]) or deleted again. Deleting an
- * already archived filesystem removes it permanently.
+ * already archived filesystem removes it permanently, which takes
+ * an admin: anyone else's is refused (403).
  * 
  * WARNING. Permanent deletion also deletes all nodes on the
  * filesystem, including archived ones.
@@ -4236,7 +4372,8 @@ export interface DeleteFilesystem {
  * ([RestoreFilesystemProvider]) or deleted again. Deleting an
  * already archived provider removes it permanently, releasing
  * the sources (the filesystems become ordinary writable
- * filesystems with their current content). Admin only.
+ * filesystems with their current content). Either way, a sync of
+ * the provider in flight finishes first. Admin only.
  */
 export interface DeleteFilesystemProvider {
 	/** The filesystem provider id */
@@ -4266,7 +4403,8 @@ export interface DeleteKeyProvider {
  * An active node is moved to the archive (folders take their whole
  * subtree along, unless `move_children` is passed), from which it
  * can be restored ([RestoreNode]) or deleted again. Deleting an
- * already archived node removes it (and its subtree) permanently.
+ * already archived node removes it (and its subtree) permanently,
+ * which takes an admin: anyone else's is refused (403).
  */
 export interface DeleteNode {
 	/** The node id */
@@ -4285,20 +4423,29 @@ export interface DeleteNode {
 	/** Whether to interpolate secrets into returned file contents */
 	interpolated?: boolean;
 	/**
-	 * The secret environments to interpolate, applied in order.
-	 * On name collisions, later environments win.
+	 * The secret environments to interpolate, applied in order:
+	 * later environments win on name collisions. Each is expanded
+	 * to its ancestors first (root first, each environment kept
+	 * once, where it first appears), so a child always wins over
+	 * its ancestors, even one listed after it.
 	 * The client must be granted every environment by policy.
 	 */
 	environments?: string[];
 }
 
-/** Delete a onboarding_key. Response: [DeleteOnboardingKeyResponse]. */
+/**
+ * Delete an onboarding key. Admin only.
+ * Response: [DeleteOnboardingKeyResponse].
+ */
 export interface DeleteOnboardingKey {
 	/** The onboarding_key ID */
 	id: OnboardingKeyId;
 }
 
-/** Delete a policy. Response: [DeletePolicyResponse]. */
+/**
+ * Delete a policy. Admin only.
+ * Response: [DeletePolicyResponse].
+ */
 export interface DeletePolicy {
 	/** The policy ID */
 	id: PolicyId;
@@ -4318,7 +4465,10 @@ export interface DeleteRecoveryKey {
  * 
  * An active secret is moved to the archive, from which it can be
  * restored ([RestoreSecret]) or deleted again. Deleting an already
- * archived secret removes it permanently.
+ * archived secret removes it permanently, which takes an admin:
+ * anyone else's is refused (403). A secret moved to
+ * another environment while the delete runs makes it fail with
+ * 409; retry.
  */
 export interface DeleteSecret {
 	/** The secret id */
@@ -4397,6 +4547,10 @@ export interface EncryptedData {
  * Query using either:
  * - inode number (ino)
  * - name (parent inode number defaults to 1)
+ * 
+ * Any other field given must match as well. A request with
+ * neither an inode nor a name is a 400. Only active nodes of an
+ * active filesystem are found (404 otherwise).
  */
 export interface FindNode {
 	/** Filesystem id */
@@ -4413,8 +4567,11 @@ export interface FindNode {
 	/** Whether to interpolate secrets into file contents */
 	interpolated?: boolean;
 	/**
-	 * The secret environments to interpolate, applied in order.
-	 * On name collisions, later environments win.
+	 * The secret environments to interpolate, applied in order:
+	 * later environments win on name collisions. Each is expanded
+	 * to its ancestors first (root first, each environment kept
+	 * once, where it first appears), so a child always wins over
+	 * its ancestors, even one listed after it.
 	 * The client must be granted every environment by policy.
 	 */
 	environments?: string[];
@@ -4452,14 +4609,22 @@ export interface FindNodeMetadata {
 	 */
 	interpolated?: boolean;
 	/**
-	 * The secret environments to interpolate, applied in order.
-	 * On name collisions, later environments win.
+	 * The secret environments to interpolate, applied in order:
+	 * later environments win on name collisions. Each is expanded
+	 * to its ancestors first (root first, each environment kept
+	 * once, where it first appears), so a child always wins over
+	 * its ancestors, even one listed after it.
 	 * The client must be granted every environment by policy.
 	 */
 	environments?: string[];
 }
 
-/** Find a node using the path. Response: [NodeEntity]. */
+/**
+ * Find a node using the path. Response: [NodeEntity].
+ * 
+ * Only active nodes of an active filesystem are found (404
+ * otherwise).
+ */
 export interface FindNodeWithPath {
 	/** Filesystem id */
 	filesystem: FilesystemId;
@@ -4468,8 +4633,11 @@ export interface FindNodeWithPath {
 	/** Whether to interpolate secrets into file contents */
 	interpolated?: boolean;
 	/**
-	 * The secret environments to interpolate, applied in order.
-	 * On name collisions, later environments win.
+	 * The secret environments to interpolate, applied in order:
+	 * later environments win on name collisions. Each is expanded
+	 * to its ancestors first (root first, each environment kept
+	 * once, where it first appears), so a child always wins over
+	 * its ancestors, even one listed after it.
 	 * The client must be granted every environment by policy.
 	 */
 	environments?: string[];
@@ -4621,7 +4789,14 @@ export interface GetApiTokenInfoResponse {
 	ttl_seconds: I64;
 }
 
-/** Get a specific checkpoint by id. Response: [GetCheckpointResponse]. */
+/**
+ * Get a specific checkpoint by id, with its decrypted data.
+ * Response: [GetCheckpointResponse].
+ * 
+ * Users only, with read access to the checkpoint's target, like
+ * [ListCheckpoints] (FORBIDDEN otherwise; a checkpoint of an
+ * archived target is admins only, a 404 to anyone else).
+ */
 export interface GetCheckpoint {
 	/** Checkpoint id */
 	id: CheckpointId;
@@ -4630,7 +4805,10 @@ export interface GetCheckpoint {
 /**
  * Get a checkpoint's list info (name, target, timestamps) by id,
  * without fetching or decrypting its data, for rendering
- * references cheaply. Response: [GetCheckpointInfoResponse].
+ * references cheaply. Users only, with read access to the
+ * checkpoint's target, like [ListCheckpoints] (FORBIDDEN
+ * otherwise; a checkpoint of an archived target is admins only,
+ * a 404 to anyone else). Response: [GetCheckpointInfoResponse].
  */
 export interface GetCheckpointInfo {
 	/** Checkpoint id */
@@ -4658,10 +4836,10 @@ export interface GetCoreInfoResponse {
 
 /**
  * Get counts of active (non archived) resources, for dashboards;
- * cheaper than listing. The filesystem, file, environment, secret
- * and mapping counts only cover what the client's policies grant.
- * The access counts (users, devices, ...) are admin only: null
- * for everyone else.
+ * cheaper than listing. Users only (devices are refused). The
+ * filesystem, file, environment, secret and mapping counts only
+ * cover what the client's policies grant. The access counts
+ * (users, devices, ...) are admin only: null for everyone else.
  * Response: [GetCountsResponse].
  */
 export interface GetCounts {
@@ -4697,7 +4875,10 @@ export interface GetCountsResponse {
 	access?: AccessCounts;
 }
 
-/** Get a device by id. Response: [DeviceRecord]. */
+/**
+ * Get a device by id. Admin only.
+ * Response: [DeviceRecord].
+ */
 export interface GetDevice {
 	/** The device id */
 	id: DeviceId;
@@ -4737,7 +4918,11 @@ export interface GetDevicePublicKeyInfoResponse {
 	expires_in_seconds?: I64;
 }
 
-/** Get an encryption key. Response: [EncryptionKeyEntity]. */
+/**
+ * Get an encryption key. Users only (devices are refused).
+ * An archived key is served to admins only: to anyone else it is
+ * the 404 of a missing one. Response: [EncryptionKeyEntity].
+ */
 export interface GetEncryptionKey {
 	/** The encryption key id */
 	id: EncryptionKeyId;
@@ -4823,14 +5008,19 @@ export interface GetEnvironment {
  * secret mappings are included (see `local_only`), with
  * interpolation's priority: within an environment local secrets
  * outrank the mapping chain (in position order), and the
- * environments are applied in order — when several hold the same
- * secret name, the later environment's entry (value and
- * description) wins. A secret's description is written as `#`
+ * expanded environments are applied in order — when several hold
+ * the same secret name, the later environment's entry (value and
+ * description) wins. The expansion keeps each environment once,
+ * where it first appears, so a child always wins over its
+ * ancestors, even one listed after it. A secret's description is written as `#`
  * comment lines directly above its entry (one line per
  * description line); mapping entries carry the mapping's name as
  * description, and inherited entries are annotated
- * `via environment '<path>'` above their own description. Values
- * needing it are double quoted, with `\n` style escapes. A
+ * `via environment '<path>'` above their own description. A value
+ * containing `$` is single quoted, which Compose, systemd and
+ * dotenv libraries read literally (no `$NAME` substitution),
+ * unless it holds a `'` or a line break; other values needing it
+ * are double quoted, with `\n` style escapes. A
  * single environment's `local_only` file round trips through
  * [UpdateEnvironmentEnvFile](crate::api::write::UpdateEnvironmentEnvFile)
  * without changes. Response: [GetEnvironmentEnvFileResponse].
@@ -4840,7 +5030,9 @@ export interface GetEnvironmentEnvFile {
 	 * The environments to export, each by id or path (`app/prod`),
 	 * applied in order: later environments win on secret name
 	 * collisions. Each is expanded to its ancestor chain (root
-	 * first) beneath it. Must not be empty.
+	 * first) beneath it, each environment kept once, where it first
+	 * appears: a child always wins over its ancestors, even one
+	 * listed after it. Must not be empty.
 	 */
 	environments: string[];
 	/**
@@ -4866,7 +5058,7 @@ export interface GetEnvironmentEnvFileResponse {
  * same merge as [GetEnvironmentEnvFile] (each environment
  * expanded to its ancestor chain, mapping entries included, local
  * secrets outranking them, later environments winning
- * collisions) without the `.env` rendering, so values
+ * collisions, a child always over its ancestors) without the `.env` rendering, so values
  * arrive verbatim. For consumers that deliver secrets as
  * individual files (the periphery secret directory mount) or
  * otherwise need name / value pairs rather than a dotenv file.
@@ -4878,7 +5070,9 @@ export interface GetEnvironmentSecrets {
 	 * The environments to export, each by id or path (`app/prod`),
 	 * applied in order: later environments win on secret name
 	 * collisions. Each is expanded to its ancestor chain (root
-	 * first) beneath it. Must not be empty.
+	 * first) beneath it, each environment kept once, where it first
+	 * appears: a child always wins over its ancestors, even one
+	 * listed after it. Must not be empty.
 	 */
 	environments: string[];
 	/**
@@ -4930,7 +5124,14 @@ export interface GetEnvironmentsFingerprintResponse {
 	volatile: boolean;
 }
 
-/** Get a specific filesystem by id or name. Response: [GetFilesystemResponse]. */
+/**
+ * Get a specific active filesystem by id or name.
+ * FORBIDDEN (403) unless the client may read it: to a client whose
+ * policies grant specific filesystems, a reference outside its
+ * grants is the same 403 whether or not the filesystem exists (an
+ * id it is granted stays a 404 once archived).
+ * Response: [GetFilesystemResponse].
+ */
 export interface GetFilesystem {
 	/** Filesystem id or name */
 	id: string;
@@ -4962,7 +5163,9 @@ export interface GetFilesystemFiles {
 }
 
 /**
- * Get a filesystem provider.
+ * Get a filesystem provider. Users only (devices are refused).
+ * An archived provider is served to admins only: to anyone else
+ * it is the 404 of a missing one.
  * Response: [GetFilesystemProviderResponse].
  */
 export interface GetFilesystemProvider {
@@ -4970,39 +5173,65 @@ export interface GetFilesystemProvider {
 	id: FilesystemProviderId;
 }
 
-/** Get a key provider. Response: [GetKeyProviderResponse]. */
+/**
+ * Get a key provider. Users only (devices are refused).
+ * An archived provider is served to admins only: to anyone else
+ * it is the 404 of a missing one.
+ * Response: [GetKeyProviderResponse].
+ */
 export interface GetKeyProvider {
 	/** The key provider id */
 	id: KeyProviderId;
 }
 
-/** Get a node. Response: [NodeEntity]. */
+/**
+ * Get a node. Response: [NodeEntity].
+ * 
+ * A node of an archived filesystem is a 404, like a missing one.
+ * An archived node (on an active filesystem) is served to admins
+ * only: to anyone else it is the same 404.
+ */
 export interface GetNode {
 	/** The node id */
 	id: NodeId;
 	/** Whether to interpolate secrets into file contents */
 	interpolated?: boolean;
 	/**
-	 * The secret environments to interpolate, applied in order.
-	 * On name collisions, later environments win.
+	 * The secret environments to interpolate, applied in order:
+	 * later environments win on name collisions. Each is expanded
+	 * to its ancestors first (root first, each environment kept
+	 * once, where it first appears), so a child always wins over
+	 * its ancestors, even one listed after it.
 	 * The client must be granted every environment by policy.
 	 */
 	environments?: string[];
 }
 
-/** Get an onboarding key by id. Response: [OnboardingKeyRecord]. */
+/**
+ * Get an onboarding key by id. Admin only.
+ * Response: [OnboardingKeyRecord].
+ */
 export interface GetOnboardingKey {
 	/** The onboarding key id */
 	id: OnboardingKeyId;
 }
 
-/** Get a specific policy by id or name. Response: [GetPolicyResponse]. */
+/**
+ * Get a specific policy by id or name. Admin only.
+ * Response: [GetPolicyResponse].
+ */
 export interface GetPolicy {
 	/** Policy id or name */
 	id: string;
 }
 
-/** Get a secret. Response: [SecretEntity]. */
+/**
+ * Get a secret, with its decrypted data. FORBIDDEN unless the
+ * client may read secrets in the secret's environment. An archived
+ * secret, or one in an archived environment, is served to admins
+ * only: to anyone else it is the 404 of a missing one.
+ * Response: [SecretEntity].
+ */
 export interface GetSecret {
 	/** The secret id */
 	id: SecretId;
@@ -5011,10 +5240,10 @@ export interface GetSecret {
 /**
  * Get a secret's list info (name, environment, encryption key) by
  * id, without fetching or decrypting its data, for rendering
- * references cheaply. Visible to any authenticated client, like
- * [ListSecrets]. Response: [GetSecretInfoResponse].
- * Users only (devices are refused); FORBIDDEN unless the client
- * may read secrets in the secret's environment.
+ * references cheaply. Users only (devices are refused), like
+ * [ListSecrets]; FORBIDDEN unless the client may read secrets in
+ * the secret's environment. Archived secrets are admins only, as
+ * on [GetSecret]. Response: [GetSecretInfoResponse].
  */
 export interface GetSecretInfo {
 	/** The secret id */
@@ -5022,7 +5251,10 @@ export interface GetSecretInfo {
 }
 
 /**
- * Get a secret mapping.
+ * Get a secret mapping. Users only (devices are refused), with
+ * read on the mapping's environment (403 otherwise). A mapping of
+ * an archived environment is served to admins only: to anyone
+ * else it is the 404 of a missing one.
  * Response: [GetSecretMappingResponse].
  */
 export interface GetSecretMapping {
@@ -5030,22 +5262,31 @@ export interface GetSecretMapping {
 	id: SecretMappingId;
 }
 
-/** Get a secret provider. Response: [GetSecretProviderResponse]. */
+/**
+ * Get a secret provider. Users only (devices are refused).
+ * An archived provider is served to admins only: to anyone else
+ * it is the 404 of a missing one.
+ * Response: [GetSecretProviderResponse].
+ */
 export interface GetSecretProvider {
 	/** The secret provider id */
 	id: SecretProviderId;
 }
 
-/** Get a specific user by id or name. Response: [GetUserResponse]. */
+/**
+ * Get a specific user by id or name. Admin only.
+ * Response: [GetUserResponse].
+ */
 export interface GetUser {
 	/** User id or name */
 	id: string;
 }
 
 /**
- * Gets the username of a specific user.
+ * Gets the username and avatar of any user, for any user client
+ * (devices are refused, 403). A malformed id is a 400, an id
+ * matching no user a 404.
  * Response: [GetUsernameResponse].
- * Users only (devices are refused).
  */
 export interface GetUsername {
 	/** The id of the user */
@@ -5056,7 +5297,7 @@ export interface GetUsername {
 export interface GetUsernameResponse {
 	/** The username of the user. */
 	username: string;
-	/** An optional icon for the user. */
+	/** The link to the user's avatar, null when the user has none. */
 	avatar?: string;
 }
 
@@ -5079,7 +5320,7 @@ export interface GetVersionResponse {
  * For Memory keys, required after every Core startup.
  * For remote KMS keys, a manual override: submit the backed up
  * key from the create response when the KMS is unreachable or
- * gone.
+ * gone. Admin only.
  * Response: [InitializeEncryptionKeyResponse].
  */
 export interface InitializeEncryptionKey {
@@ -5111,7 +5352,10 @@ export enum ApiKeySortBy {
 	UpdatedAt = "UpdatedAt",
 }
 
-/** List api keys. Response: [ListApiKeysResponse]. */
+/**
+ * List api keys. Users only (devices are refused).
+ * Response: [ListApiKeysResponse].
+ */
 export interface ListApiKeys {
 	/**
 	 * Only list entries whose name contains every term as a
@@ -5161,6 +5405,7 @@ export enum ApiTokenSortBy {
  * lazily, so they are never listed; a revoked token is deleted
  * outright. The token strings themselves are returned exactly
  * once at mint time and cannot be listed.
+ * Users only (devices are refused).
  * Response: [ListApiTokensResponse].
  */
 export interface ListApiTokens {
@@ -5387,7 +5632,23 @@ export enum CheckpointSortBy {
 	UpdatedAt = "UpdatedAt",
 }
 
-/** List checkpoints. Response: [ListCheckpointsResponse]. */
+/**
+ * List the checkpoints of a file or secret.
+ * Response: [ListCheckpointsResponse].
+ * 
+ * Checkpoint history is for users: devices are refused
+ * (FORBIDDEN). A user needs read access to the target, a file on a
+ * filesystem their policies grant or a secret in an environment
+ * they grant (FORBIDDEN otherwise). The history of an archived
+ * target (a file on an archived filesystem and a secret in an
+ * archived environment included) is served to admins only: to
+ * anyone else the target is the 404 of a missing one. Managing
+ * checkpoints is admin-only.
+ * 
+ * A version destroyed through the Vault API keeps only a
+ * tombstone for the KV metadata: it is not listed here, and the
+ * checkpoint reads and writes by id answer 404 for it.
+ */
 export interface ListCheckpoints {
 	/** Get checkpoints for this node (file) or secret */
 	target: CheckpointTarget;
@@ -5437,7 +5698,10 @@ export enum DeviceSortBy {
 	UpdatedAt = "UpdatedAt",
 }
 
-/** List devices. Response: [ListDevicesResponse]. */
+/**
+ * List devices. Admin only.
+ * Response: [ListDevicesResponse].
+ */
 export interface ListDevices {
 	/**
 	 * Only list entries whose name contains every term as a
@@ -5469,10 +5733,7 @@ export interface ListDevices {
  * serialized variant names double as the UI table's column ids.
  */
 export enum EncryptionKeySortBy {
-	/**
-	 * Sort by creation time, oldest first. Default
-	 * (the previous fixed ordering of this listing).
-	 */
+	/** Sort by creation time, oldest first. Default. */
 	CreatedAt = "CreatedAt",
 	/** Sort by name (case insensitive), A to Z. */
 	Name = "Name",
@@ -5482,7 +5743,10 @@ export enum EncryptionKeySortBy {
 	UpdatedAt = "UpdatedAt",
 }
 
-/** List encryption keys. Response: [ListEncryptionKeysResponse]. */
+/**
+ * List encryption keys. Users only (devices are refused).
+ * Response: [ListEncryptionKeysResponse].
+ */
 export interface ListEncryptionKeys {
 	/**
 	 * Only list entries whose name contains every term as a
@@ -5532,7 +5796,7 @@ export enum EnvironmentSortBy {
 
 /**
  * List secret environments, each with the calling client's read /
- * write access to it. Response: [ListEnvironmentsResponse].
+ * write access to it.
  * Lists the active environments the client may read secrets in:
  * every environment for admins, the policy-granted ones for
  * everyone else (`read` is always true on a listed environment,
@@ -5574,10 +5838,7 @@ export interface ListEnvironments {
  * serialized variant names double as the UI table's column ids.
  */
 export enum FilesystemProviderSortBy {
-	/**
-	 * Sort by creation time, oldest first. Default
-	 * (the previous fixed ordering of this listing).
-	 */
+	/** Sort by creation time, oldest first. Default. */
 	CreatedAt = "CreatedAt",
 	/** Sort by name (case insensitive), A to Z. */
 	Name = "Name",
@@ -5590,7 +5851,7 @@ export enum FilesystemProviderSortBy {
 }
 
 /**
- * List filesystem providers.
+ * List filesystem providers. Users only (devices are refused).
  * Response: [ListFilesystemProvidersResponse].
  */
 export interface ListFilesystemProviders {
@@ -5693,10 +5954,7 @@ export interface ListGroups {
  * serialized variant names double as the UI table's column ids.
  */
 export enum KeyProviderSortBy {
-	/**
-	 * Sort by creation time, oldest first. Default
-	 * (the previous fixed ordering of this listing).
-	 */
+	/** Sort by creation time, oldest first. Default. */
 	CreatedAt = "CreatedAt",
 	/** Sort by name (case insensitive), A to Z. */
 	Name = "Name",
@@ -5708,7 +5966,10 @@ export enum KeyProviderSortBy {
 	UpdatedAt = "UpdatedAt",
 }
 
-/** List key providers. Response: [ListKeyProvidersResponse]. */
+/**
+ * List key providers. Users only (devices are refused).
+ * Response: [ListKeyProvidersResponse].
+ */
 export interface ListKeyProviders {
 	/**
 	 * Only list entries whose name contains every term as a
@@ -5762,7 +6023,8 @@ export enum LogSortBy {
 }
 
 /**
- * List audit logs, most recent first. Admin only.
+ * List audit logs, most recent first, at most 1000 per page (see
+ * `limit`). Admin only.
  * Response: [ListLogsResponse].
  */
 export interface ListLogs {
@@ -5837,7 +6099,9 @@ export interface ListLogs {
 	terms?: string[];
 	/**
 	 * Paginate, with `limit` items per page. Default: `30`.
-	 * An explicit `0` disables pagination, returning all items.
+	 * At most `1000`: unlike the other listings, an explicit `0`
+	 * does not return everything but pages of 1000, as does any
+	 * larger limit. Page through the rest.
 	 */
 	limit?: number;
 	/**
@@ -5885,7 +6149,12 @@ export enum NodeSortBy {
 	Size = "Size",
 }
 
-/** List filesystem nodes. Response: [ListNodesResponse]. */
+/**
+ * List filesystem nodes. Response: [ListNodesResponse].
+ * 
+ * The filesystem must be active: an archived filesystem's nodes
+ * are served by none of the node reads (404) until it is restored.
+ */
 export interface ListNodes {
 	/** Filesystem id */
 	filesystem: FilesystemId;
@@ -5934,7 +6203,10 @@ export enum OnboardingKeySortBy {
 	UpdatedAt = "UpdatedAt",
 }
 
-/** List onboarding keys. Response: [ListOnboardingKeysResponse]. */
+/**
+ * List onboarding keys. Admin only.
+ * Response: [ListOnboardingKeysResponse].
+ */
 export interface ListOnboardingKeys {
 	/**
 	 * Only list entries whose name contains every term as a
@@ -5980,7 +6252,10 @@ export enum PolicySortBy {
 	UpdatedAt = "UpdatedAt",
 }
 
-/** List policies. Response: [ListPoliciesResponse]. */
+/**
+ * List policies. Admin only.
+ * Response: [ListPoliciesResponse].
+ */
 export interface ListPolicies {
 	/**
 	 * Only list entries whose name contains every term as a
@@ -6024,8 +6299,7 @@ export interface ListRecoveryKeys {
 export enum SecretMappingSortBy {
 	/**
 	 * Sort by the interpolation precedence: grouped by
-	 * environment, position chain order within it. Default
-	 * (the previous fixed ordering of this listing).
+	 * environment, position chain order within it. Default.
 	 */
 	Position = "Position",
 	/** Sort by name (case insensitive), A to Z. */
@@ -6039,7 +6313,10 @@ export enum SecretMappingSortBy {
 }
 
 /**
- * List secret mappings.
+ * List secret mappings. Users only (devices are refused).
+ * Non-admin users see the mappings of the environments their
+ * policies grant, and never those of an archived environment,
+ * which are served to admins only (as [GetSecretMapping] has it).
  * Response: [ListSecretMappingsResponse].
  */
 export interface ListSecretMappings {
@@ -6083,10 +6360,7 @@ export interface ListSecretMappings {
  * serialized variant names double as the UI table's column ids.
  */
 export enum SecretProviderSortBy {
-	/**
-	 * Sort by creation time, oldest first. Default
-	 * (the previous fixed ordering of this listing).
-	 */
+	/** Sort by creation time, oldest first. Default. */
 	CreatedAt = "CreatedAt",
 	/** Sort by name (case insensitive), A to Z. */
 	Name = "Name",
@@ -6098,7 +6372,10 @@ export enum SecretProviderSortBy {
 	UpdatedAt = "UpdatedAt",
 }
 
-/** List secret providers. Response: [ListSecretProvidersResponse]. */
+/**
+ * List secret providers. Users only (devices are refused).
+ * Response: [ListSecretProvidersResponse].
+ */
 export interface ListSecretProviders {
 	/**
 	 * Only list entries whose name contains every term as a
@@ -6202,7 +6479,8 @@ export enum SigningKeySortBy {
 
 /**
  * List the calling user's signing keys (created with the auth
- * api's `CreateSigningKey`). Response: [ListSigningKeysResponse].
+ * api's `CreateSigningKey`). Users only (devices are refused).
+ * Response: [ListSigningKeysResponse].
  */
 export interface ListSigningKeys {
 	/**
@@ -6264,7 +6542,10 @@ export enum UserSortBy {
 	UpdatedAt = "UpdatedAt",
 }
 
-/** List users. Response: [ListUsersResponse]. */
+/**
+ * List users. Admin only.
+ * Response: [ListUsersResponse].
+ */
 export interface ListUsers {
 	/**
 	 * Only list users whose username contains every term as a
@@ -6326,8 +6607,11 @@ export interface MoveNode {
 	/** Whether to interpolate secrets into returned file contents */
 	interpolated?: boolean;
 	/**
-	 * The secret environments to interpolate, applied in order.
-	 * On name collisions, later environments win.
+	 * The secret environments to interpolate, applied in order:
+	 * later environments win on name collisions. Each is expanded
+	 * to its ancestors first (root first, each environment kept
+	 * once, where it first appears), so a child always wins over
+	 * its ancestors, even one listed after it.
 	 * The client must be granted every environment by policy.
 	 */
 	environments?: string[];
@@ -6354,7 +6638,9 @@ export interface RecoverDevice {
 /**
  * Fetch the filesystem's source and sync now, instead
  * of waiting for the provider's next poll. Errors if the
- * filesystem has no source. Admin only.
+ * filesystem has no source. The files encrypt under the
+ * filesystem's key, which must be usable before anything changes
+ * (409 / 503, as at [CreateFilesystem]). Admin only.
  * Response: [RefreshFilesystemResponse].
  */
 export interface RefreshFilesystem {
@@ -6396,7 +6682,7 @@ export interface RenewApiTokenResponse {
 }
 
 /**
- * Restore an archived encryption key.
+ * Restore an archived encryption key. Admin only.
  * Response: [RestoreEncryptionKeyResponse].
  * 
  * If an active key took the name in the meantime, the restored key
@@ -6479,8 +6765,11 @@ export interface RestoreNode {
 	/** Whether to interpolate secrets into returned file contents */
 	interpolated?: boolean;
 	/**
-	 * The secret environments to interpolate, applied in order.
-	 * On name collisions, later environments win.
+	 * The secret environments to interpolate, applied in order:
+	 * later environments win on name collisions. Each is expanded
+	 * to its ancestors first (root first, each environment kept
+	 * once, where it first appears), so a child always wins over
+	 * its ancestors, even one listed after it.
 	 * The client must be granted every environment by policy.
 	 */
 	environments?: string[];
@@ -6491,7 +6780,8 @@ export interface RestoreNode {
  * 
  * If an active secret took the name in the environment in the
  * meantime, the restored secret is renamed with a ` (restored)`
- * suffix.
+ * suffix. A secret moved to another environment while the restore
+ * runs makes it fail with 409; retry.
  */
 export interface RestoreSecret {
 	/** The secret id */
@@ -6558,7 +6848,8 @@ export interface RevokeApiToken {
  * Rotate a checkpoint's envelope encryption key. Compare-and-swap
  * on the envelope it read: a rotation committed in between (eg. a
  * key-wide one) makes this fail with 409 rather than reverting it;
- * retry. Response: [RotateCheckpointEnvelopeKeyResponse].
+ * retry. Admin only.
+ * Response: [RotateCheckpointEnvelopeKeyResponse].
  */
 export interface RotateCheckpointEnvelopeKey {
 	/** The checkpoint id */
@@ -6569,11 +6860,17 @@ export interface RotateCheckpointEnvelopeKey {
  * Move everything encrypted with the `from` key onto the `to` key:
  * nodes, secrets, checkpoints, secret / filesystem provider
  * credentials, the KMS credentials of key providers bootstrapped
- * by `from`, login provider client secrets and users' TOTP secrets
- * have their envelope keys re-encrypted under the new master (the
- * data itself is not re-encrypted, so this is cheap), and
+ * by `from`, login provider client secrets, users' TOTP secrets
+ * and the supporter key have their envelope keys re-encrypted
+ * under the new master (the data itself is not re-encrypted, so
+ * this is cheap, and it keeps the cipher it was written with),
+ * and
  * filesystems and environments pointing at `from` as their default
- * key are re-pointed. Both keys must be usable (initialized).
+ * key are re-pointed. Both keys must be usable (409 for one
+ * awaiting initialization or an archived `from`, 503 for one
+ * failing to load: its KMS / key provider cannot be reached), and
+ * `to` active: an archived `to` is refused (400; 409 when it is
+ * archived while the rotation runs, before the re-point).
  * Moving key provider credentials requires `to` not to load
  * through any of those providers (an External `to` on one of
  * them, or on a provider chained behind one, would load through
@@ -6692,7 +6989,8 @@ export interface RotateLoginProviderEnvelopeKey {
  * Rotate a filesystem node's envelope encryption key. Compare-and-swap
  * on the envelope it read: a content write (or re-key) committed in
  * between makes this fail with 409 rather than reverting it; retry.
- * Response: [RotateNodeEnvelopeKeyResponse].
+ * An archived node, or a node on an archived filesystem, is a 400:
+ * restore it first. Response: [RotateNodeEnvelopeKeyResponse].
  */
 export interface RotateNodeEnvelopeKey {
 	/** The node id */
@@ -6700,8 +6998,11 @@ export interface RotateNodeEnvelopeKey {
 	/** Whether to interpolate secrets into returned file contents */
 	interpolated?: boolean;
 	/**
-	 * The secret environments to interpolate, applied in order.
-	 * On name collisions, later environments win.
+	 * The secret environments to interpolate, applied in order:
+	 * later environments win on name collisions. Each is expanded
+	 * to its ancestors first (root first, each environment kept
+	 * once, where it first appears), so a child always wins over
+	 * its ancestors, even one listed after it.
 	 * The client must be granted every environment by policy.
 	 */
 	environments?: string[];
@@ -6711,7 +7012,8 @@ export interface RotateNodeEnvelopeKey {
  * Rotate a secret's envelope encryption key. Compare-and-swap on
  * the envelope it read: a value write (or re-key) committed in
  * between makes this fail with 409 rather than reverting it; retry.
- * Response: [RotateSecretEnvelopeKeyResponse].
+ * An archived secret, or a secret in an archived environment, is a
+ * 400: restore it first. Response: [RotateSecretEnvelopeKeyResponse].
  */
 export interface RotateSecretEnvelopeKey {
 	/** The secret id */
@@ -6734,9 +7036,17 @@ export interface RotateSecretProviderEnvelopeKey {
 	id: SecretProviderId;
 }
 
-/** Search resources. Response: [SearchResponse]. */
+/**
+ * Search resources. Users only (devices are refused).
+ * Response: [SearchResponse].
+ */
 export interface Search {
-	/** The search keyword to match resources by name */
+	/**
+	 * The search keyword to match resources by name. Its whitespace
+	 * separated terms shorter than 3 characters are ignored (no name
+	 * index can serve them), and a keyword without a longer term
+	 * matches nothing: every category comes back empty.
+	 */
 	keyword: string;
 }
 
@@ -6776,7 +7086,7 @@ export interface SearchResponse {
 	filesystem_providers: FilesystemProviderRecord[];
 	/**
 	 * Secret mappings whose name matches, narrowed to granted
-	 * environments.
+	 * environments (mappings of archived environments excluded).
 	 */
 	secret_mappings: SecretMappingRecord[];
 	/**
@@ -6836,7 +7146,7 @@ export type DeviceCommand =
  * Send a command to a connected device over its websocket.
  * Delivery is best-effort: for a device that is not connected
  * the command is dropped, not queued (`delivered: false`) — the
- * device's periodic reconcile sync is the durable path.
+ * device's periodic reconcile sync is the durable path. Admin only.
  * Response: [SendDeviceCommandResponse].
  */
 export interface SendDeviceCommand {
@@ -6872,8 +7182,9 @@ export interface SyncFilesystemFile {
 	data: string;
 	/**
 	 * The file permission integer, usually represented as octal
-	 * like 0o644. Unset means the file default (0o644): syncing a
-	 * file without a perm clears an explicit one.
+	 * like 0o644. Unset means the file default (delivered 0o600 by
+	 * tmpfs mounts): syncing a file without a perm clears an
+	 * explicit one.
 	 */
 	perm?: number;
 	/**
@@ -6901,7 +7212,14 @@ export interface SyncFilesystemFile {
  * the usual archive-before-delete semantics.
  * 
  * Filesystems populated by a filesystem provider refuse the sync
- * (400): their files change through the source.
+ * (400): their files change through the source. Creates encrypt
+ * under the filesystem's key, which must be usable before any
+ * write (409 / 503, as at [CreateNode]).
+ * 
+ * The changes are written in chunks of up to 256 nodes, each in
+ * one transaction: a failure part way keeps (and audits) the
+ * chunks written before it, and the next sync applies what is
+ * still missing.
  */
 export interface SyncFilesystemFiles {
 	/**
@@ -6981,9 +7299,11 @@ export interface TestFilesystemProviderResponse {
 /**
  * Test a key provider against its KMS: verifies the endpoint and
  * credential authenticate. Vault / Barbican probe the auth
- * endpoint; OvhKms unwraps one of the provider's keys (the call
- * key loading makes, needing only `unwrapKey`), so it requires a
- * key on the provider. Admin only.
+ * endpoint; Cicada asks the remote Core for its info
+ * (`GetCoreInfo`, refusing this Core's own endpoint), even right
+ * after the remote refused the credential; OvhKms unwraps one of
+ * the provider's keys (the call key loading makes, needing only
+ * `unwrapKey`), so it requires a key on the provider. Admin only.
  * Response: [TestKeyProviderResponse].
  */
 export interface TestKeyProvider {
@@ -7038,14 +7358,17 @@ export interface TestSecretProviderResponse {
 }
 
 /**
- * Uninitialize an in-memory encryption key after it has been initialized.
+ * Uninitialize an encryption key: drop its material from Core's
+ * memory. A Memory key then awaits initialization again; any
+ * other kind loads again on next use (from its file, row or KMS).
  * Admin only; the app key takes a super admin, as unloading it
  * takes every app secret with it (TOTP logins, stored login
  * providers) until it is initialized again. So does a key a login
  * provider's client secret still rests under, and any key on the
  * load chain of either (a bootstrap key of a key provider they
  * load through): their providers show as disabled until it loads
- * again.
+ * again. So does a key holding the `kms` flag: the Cores wrapped
+ * under it cannot load their keys until it loads again.
  * Response: [UninitializeEncryptionKeyResponse].
  */
 export interface UninitializeEncryptionKey {
@@ -7056,9 +7379,10 @@ export interface UninitializeEncryptionKey {
 /** Response for [UninitializeEncryptionKey]. */
 export interface UninitializeEncryptionKeyResponse {
 	/**
-	 * Whether an initialized encryption key was removed.
-	 * It may be `false` because:
-	 * - The encryption key was not initialized.
+	 * Whether loaded key material was removed.
+	 * It is `false` because:
+	 * - The encryption key was not loaded (a Memory key awaiting
+	 * initialization, or any key not used since startup).
 	 * - There is no encryption key at id.
 	 */
 	removed: boolean;
@@ -7067,8 +7391,8 @@ export interface UninitializeEncryptionKeyResponse {
 /**
  * Unwrap a [WrapKey] blob back into the key material, under the
  * same encryption key (and `context`) that wrapped it. The same
- * gates as [WrapKey]: any enabled user, the `kms` flag, active
- * key, every call audited against the key.
+ * gates as [WrapKey]: any enabled user (no device), the `kms`
+ * flag, active key, every call audited against the key.
  * Response: [UnwrapKeyResponse].
  */
 export interface UnwrapKey {
@@ -7121,7 +7445,10 @@ export interface UpdateApiKey {
 	cidr_whitelist?: string[];
 }
 
-/** Update a checkpoint. Response: [UpdateCheckpointResponse]. */
+/**
+ * Update a checkpoint. Admin only.
+ * Response: [UpdateCheckpointResponse].
+ */
 export interface UpdateCheckpoint {
 	/** The checkpoint ID */
 	id: CheckpointId;
@@ -7134,7 +7461,7 @@ export interface UpdateCheckpoint {
 /**
  * Update a checkpoint's encryption key. Compare-and-swap on the
  * envelope it read: a rotation committed in between makes this fail
- * with 409 rather than reverting it; retry.
+ * with 409 rather than reverting it; retry. Admin only.
  * Response: [UpdateCheckpointEncryptionKeyResponse].
  */
 export interface UpdateCheckpointEncryptionKey {
@@ -7144,11 +7471,14 @@ export interface UpdateCheckpointEncryptionKey {
 	encryption_key: EncryptionKeyId;
 }
 
-/** Update a device. Response: [UpdateDeviceResponse]. */
+/**
+ * Update a device. Admin only.
+ * Response: [UpdateDeviceResponse].
+ */
 export interface UpdateDevice {
 	/** The device ID */
 	id: DeviceId;
-	/** The name of the device */
+	/** The name of the device, under [CreateDevice]'s rule. */
 	name?: string;
 	/**
 	 * Replace the public keys of the device (at least one): Ed25519
@@ -7160,7 +7490,10 @@ export interface UpdateDevice {
 	public_keys?: string[];
 	/** Whether the device is enabled / has access. */
 	enabled?: boolean;
-	/** The groups this device is a member of */
+	/**
+	 * The groups this device is a member of, normalized like
+	 * [CreateDevice]'s.
+	 */
 	groups?: string[];
 	/**
 	 * Source ip whitelist: CIDR ranges (`10.0.0.0/8`) or bare ips
@@ -7183,7 +7516,7 @@ export interface UpdateDevice {
  * Update an encryption key. An archived key cannot be made the
  * default or the app key (400), and a `default` / `app` flag
  * change racing the key's archive fails with 409: the archive
- * won, and an archived key holds neither flag.
+ * won, and an archived key holds neither flag. Admin only.
  * Response: [UpdateEncryptionKeyResponse].
  */
 export interface UpdateEncryptionKey {
@@ -7217,9 +7550,11 @@ export interface UpdateEncryptionKey {
 	 * provider must reach the same remote Core. Refused (400) when the new
 	 * provider's credential loads through this key (a loop).
 	 * 
-	 * Super admin only (403 for other admins) when the key guards
-	 * the login providers' client secrets: the app key, a key a
-	 * client secret rests under, or a key on either's load chain.
+	 * Super admin only (403 for other admins): every load of the
+	 * key goes through its provider, which is handed the key's
+	 * location on the KMS (a Cicada provider: the wrapped key
+	 * blob). Re-sending the current provider is no move, open to
+	 * any admin.
 	 */
 	provider?: KeyProviderId;
 	/**
@@ -7240,7 +7575,8 @@ export interface UpdateEncryptionKey {
 	 * 
 	 * Every app secret under another key then moves onto it (only
 	 * the wrapped data keys are re-encrypted). The key must be
-	 * loaded first (409 while it awaits initialization). A move
+	 * loaded first (409 while it awaits initialization, 503 while
+	 * it fails to load). A move
 	 * that fails part way keeps the flag, leaves the remainder on
 	 * their previous keys (counted by the entity's
 	 * `unrotated_app_secrets`) and errors; sending `true` again
@@ -7266,14 +7602,18 @@ export interface UpdateEncryptionKey {
 	 * unsets it, cutting those Cores off (their keys stop loading).
 	 * Any number of keys may hold the flag. Super admin only
 	 * whenever it changes the flag (`true`, or `false` on a key
-	 * holding it).
+	 * holding it), and so are uninitializing, archiving and
+	 * permanently deleting a key holding it.
 	 */
 	kms?: boolean;
 	/**
 	 * Switch the cipher new data under the key is encrypted with.
 	 * Existing data keeps its cipher (recorded on each ciphertext)
-	 * and still decrypts; the envelope key rotations re-encrypt
-	 * it under the new cipher.
+	 * and still decrypts. The per-item envelope rotations
+	 * (`RotateNodeEnvelopeKey`, `RotateSecretEnvelopeKey`,
+	 * `RotateCheckpointEnvelopeKey`, ...) re-encrypt an item's data
+	 * under the new cipher; the key-wide and filesystem /
+	 * environment wide rotations only rewrap its data key.
 	 */
 	cipher?: EncryptionKeyCipher;
 }
@@ -7310,7 +7650,8 @@ export interface UpdateEnvironment {
 	 * onto the key. A failure part way leaves the remaining secrets
 	 * on their previous keys — surfaced by the record's
 	 * `unrotated_secrets` count — and sending the key again (even
-	 * unchanged) rotates the remainder.
+	 * unchanged) rotates the remainder. It must be usable first, as
+	 * at [CreateEnvironment] (409 / 503).
 	 */
 	encryption_key?: EncryptionKeyId;
 }
@@ -7327,9 +7668,16 @@ export interface UpdateEnvironment {
  * description actually changed. Secrets missing from the
  * file are left alone unless `delete_unlisted` is set, which
  * deletes them with the usual archive-before-delete semantics.
+ * Creates (and value updates of secrets without data yet)
+ * encrypt under the environment's key, which must be usable
+ * before any write (409 / 503, as at [CreateSecret]).
  */
 export interface UpdateEnvironmentEnvFile {
-	/** The environment the env file applies to. */
+	/**
+	 * The environment the env file applies to, by id or path
+	 * (`app/prod`). To a client scoped to specific environments, one
+	 * that does not exist is the same 403 as one it may not write.
+	 */
 	environment: EnvironmentId;
 	/** The environment's local secrets in .env syntax. */
 	env_file: string;
@@ -7356,7 +7704,12 @@ export interface UpdateEnvironmentEnvFileResponse {
 	unchanged: string[];
 }
 
-/** Update a filesystem. Response: [UpdateFilesystemResponse]. */
+/**
+ * Update a filesystem. Takes write permission on the filesystem
+ * (403 otherwise); the source fields, `encryption_key` and a
+ * rename (a `name` other than the current one) take an admin
+ * (403). Response: [UpdateFilesystemResponse].
+ */
 export interface UpdateFilesystem {
 	/** The filesystem ID */
 	id: FilesystemId;
@@ -7368,6 +7721,10 @@ export interface UpdateFilesystem {
 	 * either: they separate mount specs, their parameters and hook
 	 * selectors, and start the query of a `cicada://` path (400).
 	 * At most 255 bytes (400).
+	 * 
+	 * A rename takes an admin (403 otherwise): devices mount the
+	 * filesystem by name, so it moves the mount on every device.
+	 * Re-sending the current name is no rename.
 	 */
 	name?: string;
 	/**
@@ -7397,6 +7754,7 @@ export interface UpdateFilesystem {
 	 * `unrotated_nodes` count — and sending the key again (even
 	 * unchanged) rotates the remainder. Requires admin (like the
 	 * environment-wide key), not just filesystem write permission.
+	 * It must be usable first, as at [CreateFilesystem] (409 / 503).
 	 */
 	encryption_key?: EncryptionKeyId;
 	/**
@@ -7547,7 +7905,8 @@ export interface UpdateFilesystemProvider {
  * Move a filesystem provider's stored inline credential onto
  * another encryption key, re-encrypting its envelope key with
  * the new master key. No-op for providers without a stored
- * credential. Admin only.
+ * credential. The key must exist and be active (400 for an
+ * archived one). Admin only.
  * 
  * Compare-and-swap on the credential it read. An
  * [UpdateFilesystemProvider] storing a fresh credential in
@@ -7580,10 +7939,20 @@ export interface UpdateFilesystemProviderEncryptionKey {
  * loaded stay cached; Uninitialize one to force a reload).
  * Admin only; setting or changing a credential file path takes
  * a super admin (403), clearing one (an empty string) does not.
- * Changing anything but the name of a provider the app key (or a
- * key holding a login provider's client secret) loads through,
- * directly or down its chain, takes a super admin too (403): it
- * decides whether the login providers' client secrets can be read.
+ * While any encryption key lives on the provider (archived ones
+ * included), changing its connection or credential takes a super
+ * admin too (403): `endpoint`, `auth_endpoint`, `credential_id`,
+ * the inline `credential` / `certificate` / `certificate_key`
+ * (any sent, cleared included) and the credential file paths.
+ * Every load of those keys goes through its endpoint, which is
+ * handed their location on the KMS (a Cicada provider: the
+ * wrapped key blob). A rename, and moving the stored credential
+ * to another bootstrap key ([UpdateKeyProviderEncryptionKey]),
+ * stay any admin's. Changing anything but the name of a provider
+ * the app key (or a key holding a login provider's client secret)
+ * loads through, directly or down its chain, takes a super admin
+ * too (403): it decides whether the login providers' client
+ * secrets can be read.
  * 
  * Changing `endpoint`, or a Barbican provider's `auth_endpoint`,
  * needs the credential again in the same request, since the
@@ -7679,10 +8048,11 @@ export interface UpdateKeyProvider {
 	encryption_key?: EncryptionKeyId;
 	/**
 	 * Update the path to the bearer token / application credential
-	 * secret / Vault token file on the Core host. An empty string
-	 * clears it: a provider on files still needs a credential file
-	 * (OvhKms this or `certificate_path`, Barbican / Vault this),
-	 * else 400. Only a path being set switches a provider holding
+	 * secret / Vault token / Cicada api secret or signing key file
+	 * on the Core host. An empty string clears it: a provider on
+	 * files still needs a credential file (OvhKms this or
+	 * `certificate_path`, Barbican / Vault / Cicada this), else
+	 * 400. Only a path being set switches a provider holding
 	 * an inline credential to files; clearing one does not.
 	 * 
 	 * Setting or changing a credential file path (this,
@@ -7732,7 +8102,12 @@ export interface UpdateKeyProviderEncryptionKey {
 	encryption_key: EncryptionKeyId;
 }
 
-/** Update a filesystem node. Response: [UpdateNodeResponse]. */
+/**
+ * Update a filesystem node. Response: [UpdateNodeResponse].
+ * 
+ * An archived node, or a node on an archived filesystem, is a 400:
+ * restore it first.
+ */
 export interface UpdateNode {
 	/** The node id */
 	id: NodeId;
@@ -7754,9 +8129,11 @@ export interface UpdateNode {
 	/**
 	 * The file permission integer.
 	 * Usually represented as octet like 0o644.
-	 * If not provided, will use defaults:
-	 * - Folder: 0o755
-	 * - File: 0o644
+	 * If not provided, tmpfs mounts deliver the node private to
+	 * their owner (FUSE mounts show 0o755 / 0o644, and let in only
+	 * their own uids):
+	 * - Folder: 0o700
+	 * - File: 0o600
 	 */
 	perm?: number;
 	/**
@@ -7778,8 +8155,11 @@ export interface UpdateNode {
 	/** Whether to interpolate secrets into returned file contents */
 	interpolated?: boolean;
 	/**
-	 * The secret environments to interpolate, applied in order.
-	 * On name collisions, later environments win.
+	 * The secret environments to interpolate, applied in order:
+	 * later environments win on name collisions. Each is expanded
+	 * to its ancestors first (root first, each environment kept
+	 * once, where it first appears), so a child always wins over
+	 * its ancestors, even one listed after it.
 	 * The client must be granted every environment by policy.
 	 */
 	environments?: string[];
@@ -7788,7 +8168,9 @@ export interface UpdateNode {
 /**
  * Update a filesystem node's encrypted data. Response: [UpdateNodeDataResponse].
  * 
- * Only files hold data: the request is a 400 on a folder.
+ * Only files hold data: the request is a 400 on a folder. An
+ * archived file, or a file on an archived filesystem, is a 400
+ * too: restore it first.
  */
 export interface UpdateNodeData {
 	/** The node id */
@@ -7809,8 +8191,11 @@ export interface UpdateNodeData {
 	/** Whether to interpolate secrets into returned file contents */
 	interpolated?: boolean;
 	/**
-	 * The secret environments to interpolate, applied in order.
-	 * On name collisions, later environments win.
+	 * The secret environments to interpolate, applied in order:
+	 * later environments win on name collisions. Each is expanded
+	 * to its ancestors first (root first, each environment kept
+	 * once, where it first appears), so a child always wins over
+	 * its ancestors, even one listed after it.
 	 * The client must be granted every environment by policy.
 	 */
 	environments?: string[];
@@ -7824,7 +8209,17 @@ export interface UpdateNodeData {
  * Only files hold data: the request is a 400 on a folder. File
  * contents are text: a write leaving them invalid UTF-8 (binary
  * data, or a chunk ending inside a multi-byte character) is a 400
- * too, and nothing is stored.
+ * too, and nothing is stored. A file whose encryption key awaits
+ * initialization is a 409: the contents to write into cannot be
+ * read. The inode addresses active files only: an archived one is
+ * a 404, and one archived while the write runs a 400.
+ * 
+ * The chunk is spliced into the file's current contents and the
+ * whole file written back, as a compare-and-swap on the contents
+ * read: a write landing on the file in between (another device or
+ * client) is never dropped. The splice is redone on the newer
+ * contents, and a file that keeps changing is a 409 after a few
+ * attempts; retry.
  */
 export interface UpdateNodeDataBytes {
 	/** The filesystem id */
@@ -7849,18 +8244,27 @@ export interface UpdateNodeDataBytes {
 	/** Whether to interpolate secrets into returned file contents */
 	interpolated?: boolean;
 	/**
-	 * The secret environments to interpolate, applied in order.
-	 * On name collisions, later environments win.
+	 * The secret environments to interpolate, applied in order:
+	 * later environments win on name collisions. Each is expanded
+	 * to its ancestors first (root first, each environment kept
+	 * once, where it first appears), so a child always wins over
+	 * its ancestors, even one listed after it.
 	 * The client must be granted every environment by policy.
 	 */
 	environments?: string[];
 }
 
-/** Update an onboarding key. Response: [UpdateOnboardingKeyResponse]. */
+/**
+ * Update an onboarding key. Admin only.
+ * Response: [UpdateOnboardingKeyResponse].
+ */
 export interface UpdateOnboardingKey {
 	/** The onboarding_key ID */
 	id: OnboardingKeyId;
-	/** The name of the onboarding key */
+	/**
+	 * The name of the onboarding key, under [CreateOnboardingKey]'s
+	 * rule.
+	 */
 	name?: string;
 	/**
 	 * The onboarding key public key: an Ed25519 key, PEM or base64
@@ -7871,7 +8275,7 @@ export interface UpdateOnboardingKey {
 	enabled?: boolean;
 	/**
 	 * Devices which onboard using this key will automatically
-	 * get these groups.
+	 * get these groups, normalized like [CreateOnboardingKey]'s.
 	 */
 	groups?: string[];
 	/**
@@ -7889,15 +8293,21 @@ export interface UpdateOnboardingKey {
 	device_key_max_age_secs?: U64;
 }
 
-/** Update a policy. Response: [UpdatePolicyResponse]. */
+/**
+ * Update a policy. Admin only.
+ * Response: [UpdatePolicyResponse].
+ */
 export interface UpdatePolicy {
 	/** The policy ID */
 	id: PolicyId;
-	/** The name of the policy */
+	/** The name of the policy, under [CreatePolicy]'s rule. */
 	name?: string;
 	/** Whether the policy is enabled / active */
 	enabled?: boolean;
-	/** The groups to which this policy applies. */
+	/**
+	 * The groups to which this policy applies, normalized like
+	 * [CreatePolicy]'s.
+	 */
 	groups?: string[];
 	/**
 	 * Filesystems the groups can access, replacing the list.
@@ -7935,7 +8345,13 @@ export interface UpdatePolicy {
 	secret_write?: boolean;
 }
 
-/** Update a secret. Response: [UpdateSecretResponse]. */
+/**
+ * Update a secret. Response: [UpdateSecretResponse].
+ * 
+ * A secret moved to another environment while the update runs
+ * makes it fail with 409; retry. An archived secret, or a secret
+ * in an archived environment, is a 400: restore it first.
+ */
 export interface UpdateSecret {
 	/** The secret id */
 	id: SecretId;
@@ -7957,7 +8373,14 @@ export interface UpdateSecret {
 	description?: string;
 }
 
-/** Update a secret's encrypted data. Response: [UpdateSecretDataResponse]. */
+/**
+ * Update a secret's encrypted data. Response: [UpdateSecretDataResponse].
+ * 
+ * A secret moved to another environment, or rotated onto another
+ * encryption key, while the write runs makes it fail with 409;
+ * retry. An archived secret, or a secret in an archived
+ * environment, is a 400: restore it first.
+ */
 export interface UpdateSecretData {
 	/** The secret id */
 	id: SecretId;
@@ -7971,15 +8394,26 @@ export interface UpdateSecretData {
 
 /**
  * Update a secret mapping. Fields left null are unchanged.
- * Updating drops the mapping's cached values. Admin only.
+ * Changing the provider, mode or path verifies the result against
+ * the remote store before it is stored, exactly as
+ * [CreateSecretMapping] does (a failure is a 400 and changes
+ * nothing); the other fields, and those three left null or sent
+ * with their current value, never reach the remote. Updating drops
+ * the mapping's cached values. Admin only.
  * Response: [UpdateSecretMappingResponse].
  */
 export interface UpdateSecretMapping {
 	/** The secret mapping ID */
 	id: SecretMappingId;
-	/** The name of the secret mapping */
+	/**
+	 * Rename the secret mapping. Trimmed; empty or longer than 255
+	 * bytes is refused (400).
+	 */
 	name?: string;
-	/** Move the mapping into another environment. */
+	/**
+	 * Move the mapping into another environment, by id or path
+	 * (`app/prod`). The mapping stores its id.
+	 */
 	environment?: EnvironmentId;
 	/** Move the mapping onto another secret provider. */
 	provider?: SecretProviderId;
@@ -8091,7 +8525,8 @@ export interface UpdateSecretProvider {
 /**
  * Move a secret provider's stored inline credential onto another
  * encryption key, re-encrypting its envelope key with the new
- * master key. No-op for providers using `token_path`. Admin only.
+ * master key. No-op for providers using `token_path`. The key must
+ * exist and be active (400 for an archived one). Admin only.
  * 
  * Compare-and-swap on the credential it read: an
  * [UpdateSecretProvider] storing a fresh credential in between
@@ -8148,7 +8583,10 @@ export interface UpdateSigningKey {
 export interface UpdateUser {
 	/** The user ID */
 	id: UserId;
-	/** The username of the user */
+	/**
+	 * The username of the user, under [CreateUser]'s rule (400 Bad
+	 * Request otherwise).
+	 */
 	username?: string;
 	/**
 	 * Whether user is enabled. Disabling the last enabled super
@@ -8158,8 +8596,9 @@ export interface UpdateUser {
 	 */
 	enabled?: boolean;
 	/**
-	 * The groups to assign to user. Refused for a workload user
-	 * (400 Bad Request), like `admin` and `super_admin`.
+	 * The groups to assign to user, normalized like
+	 * [CreateUser]'s. Refused for a workload user (400 Bad
+	 * Request), like `admin` and `super_admin`.
 	 */
 	groups?: string[];
 	/**
@@ -8196,11 +8635,11 @@ export interface UpdateUser {
  * rests on this Core, and the blob is only usable through
  * [UnwrapKey] with the same key.
  * 
- * Any enabled user may call this naming a flagged key; a key
- * without the flag is refused (403), an archived one too (409 by
- * id; names address active keys, so its name is 404 — either way
- * wrap / unwrap resume on restore). Every call is audited against
- * the key.
+ * Any enabled user may call this naming a flagged key (devices
+ * are refused, 403); a key without the flag is refused (403), an
+ * archived one too (409 by id; names address active keys, so its
+ * name is 404 — either way wrap / unwrap resume on restore).
+ * Every call is audited against the key.
  * Response: [WrapKeyResponse].
  */
 export interface WrapKey {
@@ -8337,9 +8776,9 @@ export type ReadRequest =
 export enum Timelength {
 	/** `1-sec` */
 	OneSecond = "1-sec",
-	/** `1-sec` */
+	/** `2-sec` */
 	TwoSeconds = "2-sec",
-	/** `1-sec` */
+	/** `3-sec` */
 	ThreeSeconds = "3-sec",
 	/** `5-sec` */
 	FiveSeconds = "5-sec",

@@ -326,7 +326,7 @@ export function CicadaClient(url: string, options: InitOptions) {
      * const user = await cicada.getUser();
      * ```
      *
-     * https://docs.rs/cicada_client/latest/cicada_client/api/user/index.html
+     * https://docs.rs/cicada_client/latest/cicada_client/entities/user/struct.UserEntity.html
      */
     getUser,
     /**
