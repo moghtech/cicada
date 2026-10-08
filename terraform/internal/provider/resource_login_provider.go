@@ -29,6 +29,7 @@ var (
 	_ resource.ResourceWithValidateConfig = &loginProviderResource{}
 )
 
+// ExternalLoginKind, checked by TestEnumsMatchTheApiTypes.
 var loginProviderKinds = []string{"Oidc", "Github", "Google"}
 
 func newLoginProviderResource() resource.Resource { return &loginProviderResource{} }
@@ -431,50 +432,18 @@ func clearClientSecret(plan, state types.String) bool {
 	return plan.IsNull() && !state.IsNull()
 }
 
-// findLoginProviders lists the stored providers match accepts.
-func findLoginProviders(ctx context.Context, c *client.Client, match func(*client.LoginProvider) bool) ([]client.LoginProvider, error) {
-	var records []client.LoginProvider
-	if err := c.Read(ctx, "ListLoginProviders", map[string]any{}, &records); err != nil {
-		return nil, err
-	}
-	var found []client.LoginProvider
-	for i := range records {
-		if match(&records[i]) {
-			found = append(found, records[i])
-		}
-	}
-	return found, nil
-}
-
 // loginProviderIdMatch matches a provider by its auth id or its
 // record id, either of which identifies it.
 func loginProviderIdMatch(id string) func(*client.LoginProvider) bool {
 	return func(p *client.LoginProvider) bool { return p.ProviderId == id || p.Id == id }
 }
 
-// findLoginProvider looks the stored provider up by its auth id or
-// its record id. nil when there is none (deleted outside Terraform).
-func findLoginProvider(ctx context.Context, c *client.Client, id string) (*client.LoginProvider, error) {
-	found, err := findLoginProviders(ctx, c, loginProviderIdMatch(id))
-	if err != nil || len(found) == 0 {
-		return nil, err
-	}
-	return &found[0], nil
-}
-
 // settle re-reads the record after a create / update and fills the
 // model.
 func (r *loginProviderResource) settle(ctx context.Context, plan *loginProviderModel, providerId string, diags *diag.Diagnostics) {
-	record, err := findLoginProvider(ctx, r.client, providerId)
-	if err != nil {
-		diags.AddError("Failed to read login provider", err.Error())
-		return
+	if record := storedAfterWrite(ctx, r.client, "ListLoginProviders", "login provider", providerId, loginProviderIdMatch(providerId), diags); record != nil {
+		plan.fromApi(ctx, record, diags)
 	}
-	if record == nil {
-		diags.AddError("Login provider missing after write", "The provider "+providerId+" was written but is not stored.")
-		return
-	}
-	plan.fromApi(ctx, record, diags)
 }
 
 func (r *loginProviderResource) Create(ctx context.Context, req resource.CreateRequest, res *resource.CreateResponse) {
@@ -526,7 +495,7 @@ func (r *loginProviderResource) Read(ctx context.Context, req resource.ReadReque
 	if res.Diagnostics.HasError() {
 		return
 	}
-	record, err := findLoginProvider(ctx, r.client, state.Id.ValueString())
+	record, err := findStoredOne(ctx, r.client, "ListLoginProviders", loginProviderIdMatch(state.Id.ValueString()))
 	if err != nil {
 		res.Diagnostics.AddError("Failed to read login provider", err.Error())
 		return

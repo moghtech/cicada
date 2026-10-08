@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -566,5 +567,46 @@ func TestNameLengthCaps(t *testing.T) {
 	}
 	if found != len(caps) {
 		t.Errorf("found %d of the %d resources", found, len(caps))
+	}
+}
+
+// TestRequestTimeoutSetting checks `request_timeout_secs` resolves
+// like the other provider settings: the provider block, else
+// CICADA_REQUEST_TIMEOUT_SECS, else 60 seconds; 0 counts as unset,
+// and a value which is no whole number of seconds is refused.
+func TestRequestTimeoutSetting(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		config types.Int64
+		env    string
+		want   time.Duration // 0: refused
+	}{
+		{"default", types.Int64Null(), "", 60 * time.Second},
+		{"configured", types.Int64Value(600), "", 600 * time.Second},
+		{"configured over the environment", types.Int64Value(600), "30", 600 * time.Second},
+		{"environment", types.Int64Null(), "900", 900 * time.Second},
+		{"environment, padded", types.Int64Null(), " 900 ", 900 * time.Second},
+		{"0 configured is unset", types.Int64Value(0), "120", 120 * time.Second},
+		{"0 in the environment is unset", types.Int64Null(), "0", 60 * time.Second},
+		{"not a number", types.Int64Null(), "10m", 0},
+		{"negative", types.Int64Null(), "-5", 0},
+		{"unknown", types.Int64Unknown(), "", 0},
+	} {
+		var diags diag.Diagnostics
+		got := resolveRequestTimeout(c.config, func(name string) string {
+			if name == "CICADA_REQUEST_TIMEOUT_SECS" {
+				return c.env
+			}
+			return ""
+		}, &diags)
+		if c.want == 0 {
+			if !diags.HasError() {
+				t.Errorf("%s: resolved %v, want an error", c.name, got)
+			}
+			continue
+		}
+		if diags.HasError() || got != c.want {
+			t.Errorf("%s: resolved %v (%v), want %v", c.name, got, diags, c.want)
+		}
 	}
 }

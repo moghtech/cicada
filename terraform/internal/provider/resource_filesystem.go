@@ -95,7 +95,7 @@ func (r *filesystemResource) Schema(_ context.Context, _ resource.SchemaRequest,
 			"from a git repository, or from a filesystem on another Cicada Core, instead of managing nodes " +
 			"by hand.\n\n~> Destroying a filesystem archives it " +
 			"(restorable in the Cicada UI); purging it from the Archive page (or deleting it again through " +
-			"the API) permanently deletes it and every node on it.",
+			"the API), which takes an admin, permanently deletes it and every node on it.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				MarkdownDescription: "The filesystem id (`fs_...`).",
@@ -103,26 +103,29 @@ func (r *filesystemResource) Schema(_ context.Context, _ resource.SchemaRequest,
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"name": schema.StringAttribute{
-				MarkdownDescription: "The name of the filesystem. Must be unique. At most 255 bytes.",
-				Required:            true,
-				Validators:          []validator.String{noSurroundingSpace, maxBytes(maxNameBytes)},
+				MarkdownDescription: "The name of the filesystem. Must be unique. At most 255 bytes. Devices mount " +
+					"the filesystem by name, so renaming it moves the mount on every device and takes an admin key " +
+					"(`403` otherwise).",
+				Required:   true,
+				Validators: []validator.String{noSurroundingSpace, maxBytes(maxNameBytes), filesystemNameRules},
 			},
 			"checkpointing": schema.StringAttribute{
-				MarkdownDescription: "Default checkpointing mode for files on the filesystem: `Enabled` or `Disabled`.",
-				Optional:            true,
-				Computed:            true,
-				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
-				Validators:          []validator.String{stringvalidator.OneOf("Enabled", "Disabled")},
+				MarkdownDescription: "Default checkpointing mode for files on the filesystem: `Enabled` or `Disabled`." +
+					keptWhenRemoved,
+				Optional:      true,
+				Computed:      true,
+				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+				Validators:    []validator.String{stringvalidator.OneOf(explicitCheckpointingModes...)},
 			},
 			"interpolation": schema.StringAttribute{
 				MarkdownDescription: "Default secret interpolation mode for files on the filesystem: " +
 					"`Brackets` (`[[SECRET]]`), `CurlyBrackets` (`{{SECRET}}`), `EnvVar` (`${SECRET}`) or `Disabled`. " +
 					"Omitted on a filesystem created with a `Cicada` source, it defaults to the remote " +
-					"filesystem's mode.",
+					"filesystem's mode." + keptWhenRemoved,
 				Optional:      true,
 				Computed:      true,
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
-				Validators:    []validator.String{stringvalidator.OneOf("Brackets", "CurlyBrackets", "EnvVar", "Disabled")},
+				Validators:    []validator.String{stringvalidator.OneOf(explicitInterpolationModes...)},
 			},
 			"encryption_key": schema.StringAttribute{
 				MarkdownDescription: "The filesystem-wide encryption key id (`enckey_...`): every file on the " +
@@ -172,9 +175,10 @@ func (r *filesystemResource) Schema(_ context.Context, _ resource.SchemaRequest,
 			"link": schema.StringAttribute{
 				MarkdownDescription: "The full URL of the source repository (the provider's endpoint joined " +
 					"with `repo`), eg. `https://github.com/org/configs`, or for a `Cicada` source the remote " +
-					"filesystem's page on the remote Core. Read-only; null for local filesystems.",
-				Computed:      true,
-				PlanModifiers: []planmodifier.String{useStateUnlessChanged{deps: []string{"filesystem_provider", "repo"}}},
+					"filesystem's page on the remote Core. Read-only; null for local filesystems. Unknown in " +
+					"the plan of any update of the filesystem, since the provider's endpoint may change in the " +
+					"same apply.",
+				Computed: true,
 			},
 			"git_ref": schema.StringAttribute{
 				MarkdownDescription: "`Git` providers only: the branch / tag synced from. Defaults to the " +

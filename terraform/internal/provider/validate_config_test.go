@@ -813,11 +813,14 @@ func TestNormalizedAttributesAreGuarded(t *testing.T) {
 		},
 		&filesystemProviderResource{}: {"endpoint": endpoint, "credential_id": space, "token_path": space},
 		&encryptionKeyResource{}:      {"path": space, "key_id": space},
-		&secretMappingResource{}:      {"environment": envId, "path": emptyOk, "field": space},
+		&secretMappingResource{}:      {"name": space, "environment": envId, "path": emptyOk, "field": space},
 		&filesystemResource{}:         {"name": space},
 		&nodeResource{}:               {"name": space},
 		&secretResource{}:             {"name": space, "environment": envId},
 		&environmentResource{}:        {"name": space, "parent": envId},
+		&deviceResource{}:             {"name": space},
+		&onboardingKeyResource{}:      {"name": space},
+		&policyResource{}:             {"name": space},
 	}
 	for r, attrs := range guarded {
 		s := resourceSchemaOf(t, r)
@@ -840,6 +843,16 @@ func TestNormalizedAttributesAreGuarded(t *testing.T) {
 	sa, ok := attr.(interface{ SetValidators() []validator.Set })
 	if !ok || !hasValidator(ctx, sa.SetValidators(), want) {
 		t.Errorf("policy environments: not guarded by %q", want.Description(ctx))
+	}
+
+	// So does every set of groups, which Core trims.
+	want = setvalidator.ValueStringsAre(space)
+	for _, r := range []resource.Resource{&userResource{}, &deviceResource{}, &policyResource{}, &onboardingKeyResource{}} {
+		attr := resourceSchemaOf(t, r).Attributes["groups"]
+		sa, ok := attr.(interface{ SetValidators() []validator.Set })
+		if !ok || !hasValidator(ctx, sa.SetValidators(), want) {
+			t.Errorf("%T.groups: not guarded by %q", r, want.Description(ctx))
+		}
 	}
 }
 

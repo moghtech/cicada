@@ -21,10 +21,11 @@ import (
 )
 
 var (
-	_ resource.Resource                = &nodeResource{}
-	_ resource.ResourceWithConfigure   = &nodeResource{}
-	_ resource.ResourceWithImportState = &nodeResource{}
-	_ resource.ResourceWithModifyPlan  = &nodeResource{}
+	_ resource.Resource                   = &nodeResource{}
+	_ resource.ResourceWithConfigure      = &nodeResource{}
+	_ resource.ResourceWithImportState    = &nodeResource{}
+	_ resource.ResourceWithModifyPlan     = &nodeResource{}
+	_ resource.ResourceWithValidateConfig = &nodeResource{}
 )
 
 func newNodeResource() resource.Resource { return &nodeResource{} }
@@ -105,7 +106,7 @@ func (r *nodeResource) Schema(_ context.Context, _ resource.SchemaRequest, res *
 			"name": schema.StringAttribute{
 				MarkdownDescription: "The file / folder name. Must be unique within the parent folder. At most 255 bytes.",
 				Required:            true,
-				Validators:          []validator.String{noSurroundingSpace, maxBytes(maxNameBytes)},
+				Validators:          []validator.String{noSurroundingSpace, maxBytes(maxNameBytes), nodeNameRules},
 			},
 			"kind": schema.StringAttribute{
 				MarkdownDescription: "`File` or `Folder`. Defaults to `Folder`.",
@@ -113,12 +114,13 @@ func (r *nodeResource) Schema(_ context.Context, _ resource.SchemaRequest, res *
 				Computed:            true,
 				Default:             stringdefault.StaticString("Folder"),
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.RequiresReplace()},
-				Validators:          []validator.String{stringvalidator.OneOf("File", "Folder")},
+				Validators:          []validator.String{stringvalidator.OneOf(nodeKinds...)},
 			},
 			"perm": schema.StringAttribute{
 				MarkdownDescription: "Unix permission bits in octal notation, eg. `\"0644\"` " +
 					"(HCL numbers have no octal form, so a bare `0644` would be decimal). " +
-					"Defaults to `0755` for folders and `0644` for files.",
+					"Without one, tmpfs mounts deliver folders `0700` and files `0600`, private to the " +
+					"mount's owner." + keptWhenRemoved,
 				Optional: true,
 				Computed: true,
 				PlanModifiers: []planmodifier.String{
@@ -130,19 +132,21 @@ func (r *nodeResource) Schema(_ context.Context, _ resource.SchemaRequest, res *
 				)},
 			},
 			"checkpointing": schema.StringAttribute{
-				MarkdownDescription: "Checkpointing mode: `Inherit` (from the filesystem, default), `Enabled` or `Disabled`.",
-				Optional:            true,
-				Computed:            true,
-				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
-				Validators:          []validator.String{stringvalidator.OneOf("Inherit", "Enabled", "Disabled")},
-			},
-			"interpolation": schema.StringAttribute{
-				MarkdownDescription: "Secret interpolation mode (files only): `Inherit` (from the filesystem, default), " +
-					"`Brackets` (`[[SECRET]]`), `CurlyBrackets` (`{{SECRET}}`), `EnvVar` (`${SECRET}`) or `Disabled`.",
+				MarkdownDescription: "Checkpointing mode: `Inherit` (from the filesystem, default), `Enabled` or `Disabled`." +
+					keptWhenRemoved,
 				Optional:      true,
 				Computed:      true,
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
-				Validators:    []validator.String{stringvalidator.OneOf("Inherit", "Brackets", "CurlyBrackets", "EnvVar", "Disabled")},
+				Validators:    []validator.String{stringvalidator.OneOf(checkpointingModes...)},
+			},
+			"interpolation": schema.StringAttribute{
+				MarkdownDescription: "Secret interpolation mode (files only): `Inherit` (from the filesystem, default), " +
+					"`Brackets` (`[[SECRET]]`), `CurlyBrackets` (`{{SECRET}}`), `EnvVar` (`${SECRET}`) or `Disabled`." +
+					keptWhenRemoved,
+				Optional:      true,
+				Computed:      true,
+				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+				Validators:    []validator.String{stringvalidator.OneOf(interpolationModes...)},
 			},
 			"data": schema.StringAttribute{
 				MarkdownDescription: "File contents (files only), stored un-interpolated. " +
@@ -154,9 +158,9 @@ func (r *nodeResource) Schema(_ context.Context, _ resource.SchemaRequest, res *
 			"encryption_key": schema.StringAttribute{
 				MarkdownDescription: "Encryption key id (`enckey_...`) the node data is encrypted under. " +
 					"Read-only: the in-use key is filesystem-wide, managed on the `cicada_filesystem` " +
-					"(changing it there rotates every file).",
-				Computed:      true,
-				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+					"(changing it there rotates every file). Unknown in the plan of any update of the node, " +
+					"since the filesystem's key may rotate in the same apply.",
+				Computed: true,
 			},
 			"synced_oid": schema.StringAttribute{
 				MarkdownDescription: "The git blob this node's data was synced from, when the filesystem " +
@@ -175,10 +179,25 @@ func (r *nodeResource) Schema(_ context.Context, _ resource.SchemaRequest, res *
 	}
 }
 
+// ValidateConfig refuses `data` on a folder at plan time (`kind`
+// defaults to `Folder`): Create and Update refuse it too, mid-apply.
+func (r *nodeResource) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, res *resource.ValidateConfigResponse) {
+	var kind, data types.String
+	res.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("kind"), &kind)...)
+	res.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("data"), &data)...)
+	if res.Diagnostics.HasError() || kind.IsUnknown() || data.IsNull() {
+		return
+	}
+	if kind.IsNull() || kind.ValueString() == "Folder" {
+		res.Diagnostics.AddAttributeError(path.Root("data"), "Folders cannot have data",
+			"`data` is only valid for nodes with `kind = \"File\"` (`kind` defaults to `Folder`).")
+	}
+}
+
 // ModifyPlan turns the plan back into a no-op when the only remaining
-// difference is `updated_at` having been marked unknown, eg. when `perm`
-// was respelled ("0644" -> "644") and permSpellingInsensitive already
-// restored its state value.
+// differences are `updated_at` and `encryption_key` having been marked
+// unknown, eg. when `perm` was respelled ("0644" -> "644") and
+// permSpellingInsensitive already restored its state value.
 func (r *nodeResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, res *resource.ModifyPlanResponse) {
 	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() {
 		return
@@ -190,6 +209,9 @@ func (r *nodeResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRe
 		return
 	}
 	plan.UpdatedAt = state.UpdatedAt
+	if plan.EncryptionKey.IsUnknown() {
+		plan.EncryptionKey = state.EncryptionKey
+	}
 	if reflect.DeepEqual(plan, state) {
 		res.Diagnostics.Append(res.Plan.Set(ctx, &plan)...)
 	}
@@ -264,21 +286,37 @@ func (r *nodeResource) Update(ctx context.Context, req resource.UpdateRequest, r
 	}
 	id := state.Id.ValueString()
 
+	// Each write only goes out with the fields that changed: a
+	// data-only change is one UpdateNodeData (one audit row, one
+	// change event for the devices), and a sent `parent` takes the
+	// filesystem's tree lock, so it only travels on a move.
 	var node client.Node
-	body := map[string]any{
-		"id":            id,
-		"parent":        plan.Parent.ValueInt64(),
-		"name":          plan.Name.ValueString(),
-		"perm":          permBody(plan.Perm, &res.Diagnostics),
-		"checkpointing": optString(plan.Checkpointing),
-		"interpolation": optString(plan.Interpolation),
+	written := false
+	body := map[string]any{"id": id}
+	if !plan.Parent.Equal(state.Parent) {
+		body["parent"] = plan.Parent.ValueInt64()
+	}
+	if !plan.Name.Equal(state.Name) {
+		body["name"] = plan.Name.ValueString()
+	}
+	if !plan.Perm.Equal(state.Perm) {
+		body["perm"] = permBody(plan.Perm, &res.Diagnostics)
+	}
+	if !plan.Checkpointing.Equal(state.Checkpointing) {
+		body["checkpointing"] = optString(plan.Checkpointing)
+	}
+	if !plan.Interpolation.Equal(state.Interpolation) {
+		body["interpolation"] = optString(plan.Interpolation)
 	}
 	if res.Diagnostics.HasError() {
 		return
 	}
-	if err := r.client.Write(ctx, "UpdateNode", body, &node); err != nil {
-		res.Diagnostics.AddError("Failed to update node", err.Error())
-		return
+	if len(body) > 1 {
+		if err := r.client.Write(ctx, "UpdateNode", body, &node); err != nil {
+			res.Diagnostics.AddError("Failed to update node", err.Error())
+			return
+		}
+		written = true
 	}
 
 	// Data is a separate write. It encrypts under the node's
@@ -294,6 +332,14 @@ func (r *nodeResource) Update(ctx context.Context, req resource.UpdateRequest, r
 			res.Diagnostics.AddError("Failed to update node data", err.Error())
 			return
 		}
+		written = true
+	}
+	if !written {
+		// Nothing to write (`data` dropped from the config, which leaves
+		// the stored contents unmanaged): the state stands, without them.
+		state.Data = plan.Data
+		res.Diagnostics.Append(res.State.Set(ctx, &state)...)
+		return
 	}
 
 	data := plan.Data

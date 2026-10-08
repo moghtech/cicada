@@ -87,7 +87,7 @@ func (d *loginProviderDataSource) Read(ctx context.Context, req datasource.ReadR
 		name := m.Name.ValueString()
 		match, what = func(p *client.LoginProvider) bool { return p.Name == name }, "named "+strconv.Quote(name)
 	}
-	records, err := findLoginProviders(ctx, d.client, match)
+	records, err := findStored(ctx, d.client, "ListLoginProviders", match)
 	if err != nil {
 		res.Diagnostics.AddError("Failed to list login providers", err.Error())
 		return
@@ -127,8 +127,27 @@ type trustedIssuerDataSourceModel struct {
 	Audiences       types.Set    `tfsdk:"audiences"`
 	MaxTokenAgeSecs types.Int64  `tfsdk:"max_token_age_secs"`
 	RuleNames       types.List   `tfsdk:"rule_names"`
-	CreatedAt       types.String `tfsdk:"created_at"`
-	UpdatedAt       types.String `tfsdk:"updated_at"`
+	// The rules in full (rule_names spells their names alone).
+	Rules     []trustedIssuerRuleDataModel `tfsdk:"rules"`
+	CreatedAt types.String                 `tfsdk:"created_at"`
+	UpdatedAt types.String                 `tfsdk:"updated_at"`
+}
+
+// trustedIssuerRuleDataModel is one rule of a trusted issuer, as the
+// data source exposes it.
+type trustedIssuerRuleDataModel struct {
+	Id           types.String             `tfsdk:"id"`
+	Name         types.String             `tfsdk:"name"`
+	Enabled      types.Bool               `tfsdk:"enabled"`
+	Claims       []workloadClaimDataModel `tfsdk:"claims"`
+	Groups       types.Set                `tfsdk:"groups"`
+	Admin        types.Bool               `tfsdk:"admin"`
+	TokenTtlSecs types.Int64              `tfsdk:"token_ttl_secs"`
+}
+
+type workloadClaimDataModel struct {
+	Claim   types.String `tfsdk:"claim"`
+	Pattern types.String `tfsdk:"pattern"`
 }
 
 func (d *trustedIssuerDataSource) Metadata(_ context.Context, req datasource.MetadataRequest, res *datasource.MetadataResponse) {
@@ -152,8 +171,29 @@ func (d *trustedIssuerDataSource) Schema(_ context.Context, _ datasource.SchemaR
 			"audiences":          computedStringSet("The audiences the tokens must carry."),
 			"max_token_age_secs": computedInt64("The maximum age of an accepted token (0: until it expires)."),
 			"rule_names":         computedStringList("The names of the issuer's rules, in order."),
-			"created_at":         computedString("Creation time (ISO 8601)."),
-			"updated_at":         computedString("Last update time (ISO 8601)."),
+			"rules": schema.ListNestedAttribute{
+				MarkdownDescription: "The issuer's rules, in order: `id`, `name`, `enabled`, `claims` (each a `claim` " +
+					"and the `pattern` its value must match), `groups`, `admin` and `token_ttl_secs`.",
+				Computed: true,
+				NestedObject: schema.NestedAttributeObject{Attributes: map[string]schema.Attribute{
+					"id":      computedString("The rule id (its user follows it)."),
+					"name":    computedString("The rule name."),
+					"enabled": computedBool("Whether the rule's workloads can exchange tokens."),
+					"claims": schema.ListNestedAttribute{
+						MarkdownDescription: "The claims a token must match, every one.",
+						Computed:            true,
+						NestedObject: schema.NestedAttributeObject{Attributes: map[string]schema.Attribute{
+							"claim":   computedString("The claim name; nested claims use a dotted path."),
+							"pattern": computedString("The value to match, `*` matching any run of characters."),
+						}},
+					},
+					"groups":         computedStringSet("The groups the rule's user has."),
+					"admin":          computedBool("Whether the rule's user is an admin."),
+					"token_ttl_secs": computedInt64("The lifetime of the tokens the rule's workloads get, in seconds."),
+				}},
+			},
+			"created_at": computedString("Creation time (ISO 8601)."),
+			"updated_at": computedString("Last update time (ISO 8601)."),
 		},
 	}
 }
@@ -176,7 +216,7 @@ func (d *trustedIssuerDataSource) Read(ctx context.Context, req datasource.ReadR
 		name := m.Name.ValueString()
 		match, what = func(r *client.TrustedIssuerRecord) bool { return r.Issuer.Name == name }, "named "+strconv.Quote(name)
 	}
-	records, err := findTrustedIssuers(ctx, d.client, match)
+	records, err := findStored(ctx, d.client, "ListTrustedIssuers", match)
 	if err != nil {
 		res.Diagnostics.AddError("Failed to list trusted issuers", err.Error())
 		return
@@ -202,6 +242,22 @@ func (d *trustedIssuerDataSource) Read(ctx context.Context, req datasource.ReadR
 		names = append(names, rule.Name)
 	}
 	m.RuleNames = stringListValue(ctx, names, &res.Diagnostics)
+	m.Rules = make([]trustedIssuerRuleDataModel, 0, len(issuer.Rules))
+	for _, rule := range issuer.Rules {
+		claims := make([]workloadClaimDataModel, 0, len(rule.Claims))
+		for _, claim := range rule.Claims {
+			claims = append(claims, workloadClaimDataModel{Claim: types.StringValue(claim.Claim), Pattern: types.StringValue(claim.Pattern)})
+		}
+		m.Rules = append(m.Rules, trustedIssuerRuleDataModel{
+			Id:           types.StringValue(rule.Id),
+			Name:         types.StringValue(rule.Name),
+			Enabled:      types.BoolValue(rule.Enabled),
+			Claims:       claims,
+			Groups:       stringSetValue(ctx, rule.Groups, &res.Diagnostics),
+			Admin:        types.BoolValue(rule.Admin),
+			TokenTtlSecs: types.Int64Value(rule.TokenTtlSecs),
+		})
+	}
 	m.CreatedAt = types.StringValue(found.CreatedAt)
 	m.UpdatedAt = types.StringValue(found.UpdatedAt)
 	res.Diagnostics.Append(res.State.Set(ctx, &m)...)

@@ -15,10 +15,12 @@ import (
 	dschema "github.com/hashicorp/terraform-plugin-framework/datasource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/providerserver"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	rschema "github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 
 	"github.com/moghtech/terraform-provider-cicada/internal/client"
@@ -348,4 +350,189 @@ func errorsContain(diags diag.Diagnostics, text string) bool {
 		}
 	}
 	return false
+}
+
+// plannedChange is what planResourceChange planned: the planned state
+// (zero for a refused plan), the diagnostics, and the attributes the
+// plan replaces the resource for.
+type plannedChange[M any] struct {
+	model   M
+	diags   []*tfprotov6.Diagnostic
+	replace []string
+}
+
+// refused reports whether some error diagnostic of the plan is on
+// attribute and contains text.
+func (p plannedChange[M]) refused(attribute, text string) bool {
+	for _, d := range p.diags {
+		if d.Severity == tfprotov6.DiagnosticSeverityError && attributeName(d.Attribute) == attribute &&
+			(strings.Contains(d.Summary, text) || strings.Contains(d.Detail, text)) {
+			return true
+		}
+	}
+	return false
+}
+
+// errors are the plan's error diagnostics, spelled for a test failure.
+func (p plannedChange[M]) errors() []string {
+	var out []string
+	for _, d := range p.diags {
+		if d.Severity == tfprotov6.DiagnosticSeverityError {
+			out = append(out, attributeName(d.Attribute)+": "+d.Summary+": "+d.Detail)
+		}
+	}
+	return out
+}
+
+// attributeName is the top level attribute an attribute path starts
+// at, "" for none.
+func attributeName(p *tftypes.AttributePath) string {
+	if p == nil || len(p.Steps()) == 0 {
+		return ""
+	}
+	if name, ok := p.Steps()[0].(tftypes.AttributeName); ok {
+		return string(name)
+	}
+	return ""
+}
+
+// planResourceChange plans the resource typeName (r) through the
+// provider server, as Terraform does: prior is the state (nil plans a
+// create, as Terraform also does for the create half of a
+// replacement), set the configured attributes (every other one null).
+// The proposed new state is Terraform's: the configuration, with the
+// prior values of the computed attributes it leaves null.
+func planResourceChange[M any](t *testing.T, typeName string, r resource.Resource, prior *M, set map[string]tftypes.Value) plannedChange[M] {
+	t.Helper()
+	ctx := context.Background()
+	s := resourceSchemaOf(t, r)
+	typ := s.Type().TerraformType(ctx)
+	config := rawObject(t, typ, set)
+	priorRaw := tftypes.NewValue(typ, nil)
+	if prior != nil {
+		priorRaw = stateOf(t, s, *prior).Raw
+	}
+	dynamic := func(v tftypes.Value) *tfprotov6.DynamicValue {
+		t.Helper()
+		dv, err := tfprotov6.NewDynamicValue(typ, v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &dv
+	}
+	server := providerserver.NewProtocol6(New("test")())()
+	res, err := server.PlanResourceChange(ctx, &tfprotov6.PlanResourceChangeRequest{
+		TypeName:         typeName,
+		PriorState:       dynamic(priorRaw),
+		ProposedNewState: dynamic(proposedNewState(t, s, priorRaw, config)),
+		Config:           dynamic(config),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := plannedChange[M]{diags: res.Diagnostics}
+	for _, p := range res.RequiresReplace {
+		out.replace = append(out.replace, attributeName(p))
+	}
+	sort.Strings(out.replace)
+	if res.PlannedState == nil {
+		return out
+	}
+	raw, err := res.PlannedState.Unmarshal(typ)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !raw.IsNull() {
+		if diags := (tfsdk.Plan{Schema: s, Raw: raw}).Get(ctx, &out.model); diags.HasError() {
+			t.Fatal(diags)
+		}
+	}
+	return out
+}
+
+// proposedNewState is Terraform's proposed new state (objchange's
+// ProposedNew), for the top level attributes: the configured value, or
+// for a computed attribute left null, the prior one (null at creation).
+func proposedNewState(t *testing.T, s rschema.Schema, prior, config tftypes.Value) tftypes.Value {
+	t.Helper()
+	var configured, priorValues map[string]tftypes.Value
+	if err := config.As(&configured); err != nil {
+		t.Fatal(err)
+	}
+	if !prior.IsNull() {
+		if err := prior.As(&priorValues); err != nil {
+			t.Fatal(err)
+		}
+	}
+	values := make(map[string]tftypes.Value, len(configured))
+	for name, v := range configured {
+		values[name] = v
+		if p, ok := priorValues[name]; ok && v.IsNull() && s.Attributes[name].IsComputed() {
+			values[name] = p
+		}
+	}
+	return tftypes.NewValue(config.Type(), values)
+}
+
+// refreshThroughServer refreshes the resource typeName (r) from prior
+// through the provider server, as Terraform's refresh does, with the
+// provider configured for the fake Core answering handlers (which
+// gains the GetVersion the provider verifies its credentials with):
+// the refreshed state (nil when the resource is gone), and the
+// diagnostics. Unlike runRead, it carries Terraform's private state,
+// which a Read may write.
+func refreshThroughServer[M any](t *testing.T, typeName string, r resource.Resource, prior M, handlers map[string]fakeHandler) (*M, []*tfprotov6.Diagnostic) {
+	t.Helper()
+	ctx := context.Background()
+	handlers["/read/GetVersion"] = respond(client.Version{Version: "test"})
+	srv := httptest.NewServer(&fakeCore{t: t, handlers: handlers})
+	t.Cleanup(srv.Close)
+
+	server := providerserver.NewProtocol6(New("test")())()
+	schemas, err := server.GetProviderSchema(ctx, &tfprotov6.GetProviderSchemaRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	providerType := schemas.Provider.ValueType()
+	config, err := tfprotov6.NewDynamicValue(providerType, rawObject(t, providerType, map[string]tftypes.Value{
+		"address": tfString(srv.URL), "api_key": tfString("key"), "api_secret": tfString("secret"),
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	configured, err := server.ConfigureProvider(ctx, &tfprotov6.ConfigureProviderRequest{Config: &config})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range configured.Diagnostics {
+		if d.Severity == tfprotov6.DiagnosticSeverityError {
+			t.Fatalf("configure: %s: %s", d.Summary, d.Detail)
+		}
+	}
+
+	s := resourceSchemaOf(t, r)
+	typ := s.Type().TerraformType(ctx)
+	current, err := tfprotov6.NewDynamicValue(typ, stateOf(t, s, prior).Raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := server.ReadResource(ctx, &tfprotov6.ReadResourceRequest{TypeName: typeName, CurrentState: &current})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.NewState == nil {
+		return nil, res.Diagnostics
+	}
+	raw, err := res.NewState.Unmarshal(typ)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if raw.IsNull() {
+		return nil, res.Diagnostics
+	}
+	var out M
+	if diags := (tfsdk.State{Schema: s, Raw: raw}).Get(ctx, &out); diags.HasError() {
+		t.Fatal(diags)
+	}
+	return &out, res.Diagnostics
 }

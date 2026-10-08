@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/netip"
 	"net/url"
+	"reflect"
 	"regexp"
 	"strconv"
 	"strings"
@@ -105,7 +106,10 @@ func updatedAtAttr() schema.StringAttribute {
 // UseStateForUnknown) unless one of the named string attributes it
 // derives from is changing, in which case the server recomputes it and
 // it stays unknown. A null state value is not planned either: the
-// server may fill it in on the next write.
+// server may fill it in on the next write. Only for attributes the
+// resource's own attributes decide: one derived from another
+// resource's record (an environment's path, a secret's key) has no
+// plan modifier, so it is unknown in the plan of every update.
 type useStateUnlessChanged struct{ deps []string }
 
 func (m useStateUnlessChanged) Description(context.Context) string {
@@ -130,12 +134,6 @@ func (m useStateUnlessChanged) keepState(ctx context.Context, plan tfsdk.Plan, s
 		}
 	}
 	return true
-}
-
-func (m useStateUnlessChanged) PlanModifyString(ctx context.Context, req planmodifier.StringRequest, res *planmodifier.StringResponse) {
-	if m.keepState(ctx, req.Plan, req.State, req.PlanValue, req.StateValue, req.ConfigValue, &res.Diagnostics) {
-		res.PlanValue = req.StateValue
-	}
 }
 
 func (m useStateUnlessChanged) PlanModifyInt64(ctx context.Context, req planmodifier.Int64Request, res *planmodifier.Int64Response) {
@@ -194,13 +192,27 @@ var environmentId = stringvalidator.RegexMatches(
 		"or the `cicada_environment` data source's `id`",
 )
 
-// The provider / key kinds the API accepts, spelled once for the
-// `kind` validators.
+// The enum values the API accepts, spelled once for the validators.
+// Each copies a Rust enum (named in its comment), and
+// TestEnumsMatchTheApiTypes checks it against that enum's typeshare
+// export in client/ts/src/types.ts.
 var (
-	secretProviderKinds     = []string{"Vault", "Barbican", "Cicada"}
-	filesystemProviderKinds = []string{"Git", "Cicada"}
-	keyProviderKinds        = []string{"OvhKms", "Barbican", "Vault", "Cicada"}
-	encryptionKeyKinds      = []string{"Memory", "Disk", "Database", "External"}
+	secretProviderKinds     = []string{"Vault", "Barbican", "Cicada"}            // SecretProviderKind
+	filesystemProviderKinds = []string{"Git", "Cicada"}                          // FilesystemProviderKind
+	keyProviderKinds        = []string{"OvhKms", "Barbican", "Vault", "Cicada"}  // KeyProviderKind
+	encryptionKeyKinds      = []string{"Memory", "Disk", "Database", "External"} // EncryptionKeyKind
+	encryptionKeyCiphers    = []string{"XChaCha20Poly1305", "Aes256Gcm"}         // EncryptionKeyCipher
+	nodeKinds               = []string{"File", "Folder"}                         // NodeKind
+	secretMappingModes      = []string{"Map", "Path"}                            // SecretMappingMode
+
+	// CheckpointingMode and InterpolationMode.
+	checkpointingModes = []string{"Inherit", "Enabled", "Disabled"}
+	interpolationModes = []string{"Inherit", "Brackets", "CurlyBrackets", "EnvVar", "Disabled"}
+	// Every mode but `Inherit`: a filesystem's own modes have nothing to
+	// inherit from, and a folder's per-file entries leave it out (it is
+	// the reset-to default, which the server can't tell from none).
+	explicitCheckpointingModes = []string{"Enabled", "Disabled"}
+	explicitInterpolationModes = []string{"Brackets", "CurlyBrackets", "EnvVar", "Disabled"}
 )
 
 // A remote Cicada api key (`K_..._K`) and its secret (`S_..._S`), as Core
@@ -398,6 +410,94 @@ func cicadaHttpWarning(endpoint types.String, what, carries string, diags *diag.
 			"`credential_id`, the api secret and tokens travel in the clear too). Use https.")
 }
 
+// providerTarget is where a provider's stored credential goes: its
+// `endpoint`, a `Barbican` provider's Keystone `auth_endpoint` (null for
+// the kinds without one) and a `Cicada` provider's remote api key,
+// `credential_id` (null: signing key auth).
+type providerTarget struct {
+	kind                                 string
+	endpoint, authEndpoint, credentialId types.String
+}
+
+// credentialReentered is the credential re-entry rule the secret, key
+// and filesystem providers share. An update moving where the stored
+// credential goes — a new `endpoint`, a `Barbican` provider's new
+// `auth_endpoint`, or a `Cicada` provider's new `credential_id`
+// (another remote api key, or the auth mode, which the stored
+// credential does not belong to) — carries the configured credential
+// again: Core refuses the change otherwise (400), so the stored one
+// never reaches the new endpoint, and a credential file path counts
+// only from a super-admin key, even unchanged. Any other update sends
+// the credential only when it changes, so an unrelated one (a rename)
+// neither re-verifies a `Cicada` provider against the remote nor
+// reverts a credential changed outside Terraform.
+func credentialReentered(plan, state providerTarget) bool {
+	return !plan.endpoint.Equal(state.endpoint) ||
+		(plan.kind == "Barbican" && !plan.authEndpoint.Equal(state.authEndpoint)) ||
+		(plan.kind == "Cicada" && !plan.credentialId.Equal(state.credentialId))
+}
+
+// movedCredentialKey is the encryption key a provider update moves the
+// stored inline credential onto, or "": the planned key when it differs
+// from the one the credential rests under (both known), and `unchanged`
+// — the credential, its parts, where it is sent (credentialReentered
+// and `credential_id`) and its source (no credential file in state) all
+// stay as they are. Such a move goes through the provider's own
+// Update*ProviderEncryptionKey (providerRequests), which re-encrypts
+// the stored credential under the new key without it being sent: any
+// admin may do that (but on a key provider the app secrets load
+// through), while Core counts a re-sent credential as a credential
+// change (on a key provider encryption keys live on, a super admin's),
+// verifies it again against a `Cicada` remote, and resyncs a filesystem
+// provider's sourced filesystems.
+func movedCredentialKey(planned, prior types.String, unchanged bool) string {
+	if !unchanged || planned.IsNull() || planned.IsUnknown() || prior.IsNull() || prior.IsUnknown() ||
+		planned.Equal(prior) {
+		return ""
+	}
+	return planned.ValueString()
+}
+
+// providerRequests is what a provider resource's Update sends: `move`
+// (its Update*ProviderEncryptionKey) moving the stored inline
+// credential onto `moveTo` when set (see movedCredentialKey), then
+// `update` with `body`, unless the move is all the plan changes (`body`
+// is `noop`, what an unchanged plan sends).
+type providerRequests struct {
+	what, update, move string
+	id, moveTo         string
+	body, noop         map[string]any
+}
+
+// send runs the requests, each answer decoded into out (the provider
+// record), so out ends as the last one. The move goes first, so a
+// refused move changes nothing; `moved` runs between the two with out
+// holding the moved provider, to record it in state: an update failing
+// after the move leaves state matching Core.
+func (p providerRequests) send(ctx context.Context, c *client.Client, out any, moved func(), diags *diag.Diagnostics) bool {
+	if p.moveTo != "" {
+		if err := c.Write(ctx, p.move, map[string]any{"id": p.id, "encryption_key": p.moveTo}, out); err != nil {
+			diags.AddError("Failed to move the "+p.what+"'s credential onto encryption key "+p.moveTo, err.Error())
+			return false
+		}
+		if reflect.DeepEqual(p.body, p.noop) {
+			return true
+		}
+		moved()
+	}
+	if err := c.Write(ctx, p.update, p.body, out); err != nil {
+		diags.AddError("Failed to update "+p.what, err.Error())
+		return false
+	}
+	return true
+}
+
+// keptWhenRemoved closes the description of an optional attribute whose
+// default Core picks at creation (planned from state since): removing
+// it from the configuration plans no change.
+const keptWhenRemoved = " Removing it from the configuration keeps the current value (no change is planned): " +
+	"set it explicitly to change it back."
+
 // optString returns a *string for a request body: nil when the value is null / unknown.
 func optString(v types.String) *string {
 	if v.IsNull() || v.IsUnknown() {
@@ -490,6 +590,13 @@ func cidrWhitelistValidators() []validator.Set {
 	return []validator.Set{setvalidator.ValueStringsAre(noSurroundingSpace, cidrOrIp{})}
 }
 
+// groupsValidators are the element validators every `groups` set
+// shares: the API trims each group and drops empty ones, so a group
+// it would normalize has to fail at plan time too.
+func groupsValidators() []validator.Set {
+	return []validator.Set{setvalidator.ValueStringsAre(noSurroundingSpace)}
+}
+
 // cidrOrIp checks a source ip whitelist entry: CIDR notation
 // (`10.0.0.0/8`, `fd00::/8`) or a bare ip address (`10.0.0.1`, `::1`),
 // which matches only that address — the two forms Cicada parses.
@@ -526,9 +633,10 @@ func (v cidrOrIp) ValidateString(ctx context.Context, req validator.StringReques
 	}
 }
 
-// The longest names Core accepts, in bytes (bin/core/src/api/write/names.rs):
+// The longest names Core accepts, in bytes (bin/core/src/names.rs):
 // a filesystem, node or environment name is one path component (most
-// filesystems' NAME_MAX), a secret name may be a Vault style path.
+// filesystems' NAME_MAX), and device, onboarding key and policy names
+// share its cap; a secret name may be a Vault style path.
 const (
 	maxNameBytes       = 255
 	maxSecretNameBytes = 1024
@@ -554,6 +662,130 @@ func (m maxBytes) ValidateString(ctx context.Context, req validator.StringReques
 		res.Diagnostics.AddAttributeError(req.Path, "Name too long",
 			fmt.Sprintf("The name is %d bytes long: it %s.", n, m.Description(ctx)))
 	}
+}
+
+// nameRules checks a name against the rules Core's names.rs applies
+// beyond trimming (noSurroundingSpace) and its length (maxBytes), so a
+// name Core refuses (400) fails the plan instead of the apply.
+type nameRules struct {
+	// kind names the record in the errors ("filesystem").
+	kind string
+	// component: a single path component — not `.` or `..`, without
+	// `/` or NUL characters.
+	component bool
+	// reserved are characters the kind's names must not contain, and
+	// why.
+	reserved, why string
+	// secret: representable in env file syntax (no `=` or line
+	// breaks, not starting with `#`, `export ` or a byte order mark),
+	// and without `:`.
+	secret bool
+}
+
+var (
+	nodeNameRules       = nameRules{kind: "node", component: true}
+	filesystemNameRules = nameRules{kind: "filesystem", component: true, reserved: ",|;?\r\n",
+		why: "they separate mount specs, their parameters and hook selectors, and start the query of a cicada:// path"}
+	environmentNameRules = nameRules{kind: "environment", component: true, reserved: "+,&|;?=\r\n",
+		why: "they separate specs, their parameters and the environment lists of mount specs, CICADA_ENVIRONMENTS " +
+			"and cicada:// paths"}
+	secretNameRules = nameRules{kind: "secret", secret: true}
+)
+
+func (r nameRules) Description(context.Context) string {
+	switch {
+	case r.secret:
+		return "must survive env file syntax (no `=` or line breaks, not starting with `#`, `export ` or a byte " +
+			"order mark) and must not contain `:`"
+	case r.reserved != "":
+		return "must be a single path component (not `.` or `..`, without `/` or NUL characters) without any of " +
+			r.listed() + " or line breaks"
+	default:
+		return "must be a single path component: not `.` or `..`, and without `/` or NUL characters"
+	}
+}
+
+func (r nameRules) MarkdownDescription(ctx context.Context) string {
+	return r.Description(ctx)
+}
+
+// listed spells the reserved characters but the line breaks.
+func (r nameRules) listed() string {
+	var chars []string
+	for _, c := range r.reserved {
+		if c != '\r' && c != '\n' {
+			chars = append(chars, string(c))
+		}
+	}
+	return "`" + strings.Join(chars, " ") + "`"
+}
+
+// problem is why Core refuses name (trimmed first, as Core does), or
+// "".
+func (r nameRules) problem(name string) string {
+	name = strings.TrimSpace(name)
+	if r.component && (name == "." || name == ".." || strings.ContainsAny(name, "/\x00")) {
+		return "A " + r.kind + " name must be a single path component: not `.` or `..`, and without `/` or NUL characters."
+	}
+	if r.reserved != "" && strings.ContainsAny(name, r.reserved) {
+		return "A " + r.kind + " name must not contain any of " + r.listed() + " or line breaks: " + r.why + "."
+	}
+	if r.secret {
+		if name != "" && !representableName(name) {
+			return "A secret name must survive env file syntax: no `=` or line breaks, and not starting with `#`, " +
+				"`export ` or a byte order mark."
+		}
+		if strings.Contains(name, ":") {
+			return "A secret name must not contain `:`, which separates the name from the missing value behaviour " +
+				"in interpolation references (`[[NAME:-default]]`): such a secret could never be interpolated."
+		}
+	}
+	return ""
+}
+
+func (r nameRules) ValidateString(ctx context.Context, req validator.StringRequest, res *validator.StringResponse) {
+	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
+		return
+	}
+	if problem := r.problem(req.ConfigValue.ValueString()); problem != "" {
+		res.Diagnostics.AddAttributeError(req.Path, "Invalid "+r.kind+" name",
+			fmt.Sprintf("%q: %s", req.ConfigValue.ValueString(), problem))
+	}
+}
+
+// usernameRule is the auth api's username rule (mogh validate_username):
+// 1 to 100 of ASCII letters and digits, `.`, `_`, `-` and `@`.
+var usernameRule = stringvalidator.RegexMatches(
+	regexp.MustCompile(`^[a-zA-Z0-9._@-]{1,100}$`),
+	"must be 1 to 100 characters of ASCII letters, digits, `.`, `_`, `-` and `@`",
+)
+
+// filesystemId checks an attribute taking a filesystem id: Core
+// resolves only ids (`fs_...`) there, so a name fails the apply.
+var filesystemId = stringvalidator.RegexMatches(
+	regexp.MustCompile(`^fs_\S+$`),
+	"must be a filesystem id (`fs_...`), not a name: reference `cicada_filesystem.<name>.id` "+
+		"or the `cicada_filesystem` data source's `id`",
+)
+
+// notBlank refuses a value Core would take for no value at all (empty
+// or whitespace only), where omitting it means something else; `omit`
+// says what.
+type notBlank struct{ omit string }
+
+func (v notBlank) Description(context.Context) string {
+	return "must not be empty or whitespace only: " + v.omit
+}
+
+func (v notBlank) MarkdownDescription(ctx context.Context) string {
+	return v.Description(ctx)
+}
+
+func (v notBlank) ValidateString(ctx context.Context, req validator.StringRequest, res *validator.StringResponse) {
+	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() || strings.TrimSpace(req.ConfigValue.ValueString()) != "" {
+		return
+	}
+	res.Diagnostics.AddAttributeError(req.Path, "Blank value", "The value "+v.Description(ctx)+".")
 }
 
 // The `key_max_age_secs` / `device_key_max_age_secs` range Core
@@ -652,8 +884,9 @@ func (permSpellingInsensitive) PlanModifyString(_ context.Context, req planmodif
 
 // archivable is implemented by the client entity types Cicada archives
 // before deleting (archive-before-delete). A Get* read of an archived
-// record either 404s (filesystems, environments) or returns the
-// record with `archived` set (nodes, secrets, keys, providers).
+// record either 404s (filesystems, environments, and to a non-admin
+// key every archived record) or returns the record with `archived` set
+// (nodes, secrets, keys, providers, to an admin key).
 type archivable interface{ IsArchived() bool }
 
 // readEntity fetches a resource's entity for Read. A 404 — or an
@@ -692,6 +925,50 @@ func deleteManaged(ctx context.Context, c *client.Client, reqType, id, label str
 	if err := c.Manage(ctx, reqType, map[string]any{"id": id}, nil); err != nil && !client.IsNotFound(err) {
 		diags.AddError("Failed to delete "+label, err.Error())
 	}
+}
+
+// findStored lists the records the auth api stores (listReq: the
+// login providers, the trusted issuers) and keeps the ones match
+// accepts, in the listing's order.
+func findStored[T any](ctx context.Context, c *client.Client, listReq string, match func(*T) bool) ([]T, error) {
+	var records []T
+	if err := c.Read(ctx, listReq, map[string]any{}, &records); err != nil {
+		return nil, err
+	}
+	var found []T
+	for i := range records {
+		if match(&records[i]) {
+			found = append(found, records[i])
+		}
+	}
+	return found, nil
+}
+
+// findStoredOne is the first record findStored keeps, nil when none
+// matches.
+func findStoredOne[T any](ctx context.Context, c *client.Client, listReq string, match func(*T) bool) (*T, error) {
+	found, err := findStored(ctx, c, listReq, match)
+	if err != nil || len(found) == 0 {
+		return nil, err
+	}
+	return &found[0], nil
+}
+
+// storedAfterWrite is the record (label: "login provider") with the
+// auth id a management write just stored, which the resource's state
+// is settled from; nil, with an error, when it cannot be listed or is
+// missing.
+func storedAfterWrite[T any](ctx context.Context, c *client.Client, listReq, label, id string, match func(*T) bool, diags *diag.Diagnostics) *T {
+	record, err := findStoredOne(ctx, c, listReq, match)
+	if err != nil {
+		diags.AddError("Failed to read "+label, err.Error())
+		return nil
+	}
+	if record == nil {
+		diags.AddError(strings.ToUpper(label[:1])+label[1:]+" missing after write",
+			"The "+label+" "+id+" was written but is not stored.")
+	}
+	return record
 }
 
 // named is implemented by the client entity types the data sources

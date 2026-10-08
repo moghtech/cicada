@@ -106,23 +106,31 @@ func (r *keyProviderResource) Schema(_ context.Context, _ resource.SchemaRequest
 			"~> Core reads the credential files and sends what it reads to the KMS, so setting or changing " +
 			"`token_path` / `certificate_path` / `certificate_key_path` needs a **super-admin** key (403 " +
 			"otherwise). The provider only sends a path when it changes (or is removed, which needs no " +
-			"elevation), or with a new endpoint (below), so other updates work with an admin key.\n\n" +
+			"elevation unless encryption keys live on the provider, below), or with a new endpoint (below), " +
+			"so other updates work with an admin key.\n\n" +
 			"~> Changing `endpoint` (or a `Barbican` provider's `auth_endpoint`) needs the credential again " +
 			"in the same request, so the stored one is never sent to a new endpoint (400 otherwise). The " +
 			"provider sends the configured credential along with such a change: the inline parts work with " +
-			"an admin key, while the credential file paths count only from a **super-admin** key, even " +
-			"unchanged. With a plain-admin key, repoint a file-based provider by switching it to an inline " +
-			"`credential` in the same apply.\n\n" +
+			"an admin key while no encryption key lives on the provider (below), while the credential file " +
+			"paths count only from a **super-admin** key, even unchanged. With a plain-admin key, repoint a " +
+			"file-based provider no key lives on yet by switching it to an inline `credential` in the same " +
+			"apply.\n\n" +
 			"~> Changing a `Cicada` provider's `credential_id` (another remote api key, or the auth mode) " +
 			"needs the credential again in the same request too, since the stored one belongs to the old " +
 			"key (400 otherwise): the provider sends the configured credential along, and a `token_path` " +
 			"counts only from a **super-admin** key. Rotate a key by creating a new one on the remote, " +
 			"setting `credential_id` and the credential to it in one apply, then deleting the old one.\n\n" +
-			"~> A provider the app key (or a key holding a login provider's client secret) loads through, " +
-			"directly or down its chain, decides whether logins with TOTP and stored login providers work, " +
-			"so any update to it except a rename needs a **super-admin** key (403 otherwise). The provider " +
-			"sends `endpoint`, `auth_endpoint`, `credential_id` and the inline credential only when they " +
-			"change (and the credential with a new endpoint, above), so a rename works with an admin key.\n\n" +
+			"~> Every load of the encryption keys living on a provider goes through its endpoint, which is " +
+			"handed their location on the KMS (or their wrapped material), so while any key lives on it " +
+			"(archived ones included) changing `endpoint`, `auth_endpoint`, `credential_id`, the inline " +
+			"credential parts or the credential file paths needs a **super-admin** key (403 otherwise). A " +
+			"new `encryption_key` alone moves the stored credential onto it (`UpdateKeyProviderEncryptionKey`) " +
+			"without sending it, which an admin key may do. A provider the app key (or a key holding a login " +
+			"provider's client secret) loads through, directly or down its chain, decides whether logins " +
+			"with TOTP and stored login providers work, so any update to it except a rename needs one. The " +
+			"provider sends `endpoint`, `auth_endpoint`, `credential_id` and the inline credential only " +
+			"when they change (and the credential with a new endpoint, above), so a rename works with an " +
+			"admin key.\n\n" +
 			"Creating a `Vault` / `Barbican` / `Cicada` provider verifies the credential against the KMS, so " +
 			"it must be reachable from Cicada Core at apply time (`OvhKms` is exercised when its first key is " +
 			"created). A `Cicada` provider is verified again on every update carrying the credential or " +
@@ -131,9 +139,9 @@ func (r *keyProviderResource) Schema(_ context.Context, _ resource.SchemaRequest
 			"updates in place (keys already loaded stay cached until Core restarts or they are " +
 			"uninitialized), and removing a credential part or file path from the config clears it, eg. " +
 			"an `OvhKms` provider dropping `token_path` for mTLS only. The inline credential is write-only, " +
-			"so an update sends it only when a part, `encryption_key` or the endpoint changes (or the " +
-			"provider switches from credential files): one changed outside Terraform is not restored " +
-			"by unrelated updates. It then sends the `OvhKms` inline credential as exactly the configured " +
+			"so an update sends it only when a part or the endpoint changes (or the provider switches from " +
+			"credential files), under the planned `encryption_key`: one changed outside Terraform is not " +
+			"restored by unrelated updates. It then sends the `OvhKms` inline credential as exactly the configured " +
 			"parts, so a stored part the config leaves out is cleared, including one stored before an " +
 			"import. A destroy archives the provider, and " +
 			"is refused while an active encryption key lives on it (destroy the keys first — their archived " +
@@ -147,6 +155,7 @@ func (r *keyProviderResource) Schema(_ context.Context, _ resource.SchemaRequest
 			"name": schema.StringAttribute{
 				MarkdownDescription: "The name of the key provider. Must be unique.",
 				Required:            true,
+				Validators:          []validator.String{noSurroundingSpace},
 			},
 			"kind": schema.StringAttribute{
 				MarkdownDescription: "`OvhKms`, `Barbican`, `Vault` (also OpenBao) or `Cicada` (another Cicada Core).",
@@ -163,7 +172,8 @@ func (r *keyProviderResource) Schema(_ context.Context, _ resource.SchemaRequest
 					"unencrypted on every wrap and unwrap and can be forged on the way, and in api key mode " +
 					"the api secret and tokens too). " +
 					"Changing it sends the configured credential along (Core refuses a new endpoint " +
-					"without it; the credential file paths count only from a **super-admin** key).",
+					"without it; the credential file paths count only from a **super-admin** key), and " +
+					"needs a **super-admin** key while encryption keys live on the provider.",
 				Required:   true,
 				Validators: []validator.String{noSurroundingSpace},
 			},
@@ -172,7 +182,8 @@ func (r *keyProviderResource) Schema(_ context.Context, _ resource.SchemaRequest
 					"used to authenticate, eg. `https://keystone.example.com:5000` (the application " +
 					"credential secret is sent there). Changing it needs the credential again, as a new " +
 					"`endpoint` does (Core refuses it otherwise), so the configured credential is sent " +
-					"along (the credential file paths count only from a **super-admin** key).",
+					"along (the credential file paths count only from a **super-admin** key). Changing it " +
+					"needs a **super-admin** key while encryption keys live on the provider.",
 				Optional:   true,
 				Validators: []validator.String{noSurroundingSpace},
 			},
@@ -190,7 +201,8 @@ func (r *keyProviderResource) Schema(_ context.Context, _ resource.SchemaRequest
 					"`Cicada` kind (optional): the remote api key (`K_..._K`), selecting api key auth with the " +
 					"credential holding its secret (`S_..._S`); null selects signing key auth. Changing it on " +
 					"a `Cicada` provider sends the configured credential along (Core needs it again: the " +
-					"stored one belongs to the old key; a `token_path` counts only from a **super-admin** key).",
+					"stored one belongs to the old key; a `token_path` counts only from a **super-admin** key). " +
+					"Changing it needs a **super-admin** key while encryption keys live on the provider.",
 				Optional:   true,
 				Validators: []validator.String{noSurroundingSpace},
 			},
@@ -202,7 +214,8 @@ func (r *keyProviderResource) Schema(_ context.Context, _ resource.SchemaRequest
 					"the private key of a signing key of the remote user (base64 PKCS#8 der as the remote's " +
 					"profile page shows it, or PEM; checked against the mode at plan time, never echoed). " +
 					"Write-only: never read back from the API. Cannot be combined with the " +
-					"credential file path fields.",
+					"credential file path fields. Changing it needs a **super-admin** key while encryption keys " +
+					"live on the provider.",
 				Optional:   true,
 				Sensitive:  true,
 				Validators: []validator.String{stringvalidator.ConflictsWith(keyProviderFilePaths...)},
@@ -211,14 +224,16 @@ func (r *keyProviderResource) Schema(_ context.Context, _ resource.SchemaRequest
 				MarkdownDescription: "`OvhKms` kind only: the mTLS access certificate PEM, stored on the " +
 					"Cicada database encrypted under `encryption_key`. May also hold the private key " +
 					"(combined PEM) when `certificate_key` is not set. Write-only. Cannot be combined " +
-					"with the credential file path fields.",
+					"with the credential file path fields. Changing it needs a **super-admin** key while " +
+					"encryption keys live on the provider.",
 				Optional:   true,
 				Sensitive:  true,
 				Validators: []validator.String{stringvalidator.ConflictsWith(keyProviderFilePaths...)},
 			},
 			"certificate_key": schema.StringAttribute{
 				MarkdownDescription: "`OvhKms` kind only: the private key PEM for `certificate`, when it is " +
-					"not combined into it. Write-only.",
+					"not combined into it. Write-only. Changing it needs a **super-admin** key while encryption " +
+					"keys live on the provider.",
 				Optional:  true,
 				Sensitive: true,
 				Validators: []validator.String{
@@ -229,7 +244,11 @@ func (r *keyProviderResource) Schema(_ context.Context, _ resource.SchemaRequest
 				MarkdownDescription: "The bootstrap key (`enckey_...`, any kind) the inline credential is " +
 					"encrypted under. An `External` key chains this provider behind its own provider; one whose " +
 					"chain leads back to this provider is refused. Required alongside `credential` / " +
-					"`certificate`; null when credential files are used.",
+					"`certificate`; null when credential files are used. Changing it alone moves the stored " +
+					"credential onto the new key (`UpdateKeyProviderEncryptionKey`) without sending it, which " +
+					"an admin key may do (a **super-admin** key on a provider the app key, or a key holding a " +
+					"login provider's client secret, loads through); with a changed part or endpoint it goes " +
+					"along with the credential.",
 				Optional: true,
 			},
 			"token_path": schema.StringAttribute{
@@ -241,9 +260,10 @@ func (r *keyProviderResource) Schema(_ context.Context, _ resource.SchemaRequest
 					"secret id when `credential_id` is set. `Cicada` kind (one of `token_path` / `credential` " +
 					"required): path to a file holding the api secret (with `credential_id`) or the signing " +
 					"key's private key. Alternatively store the credential inline with " +
-					"`credential`. Setting or changing it needs a **super-admin** key, and so does changing " +
-					"`endpoint` / `auth_endpoint` (or a `Cicada` provider's `credential_id`) while keeping it " +
-					"(the path is sent again as the credential re-entry).",
+					"`credential`. Setting or changing it needs a **super-admin** key (removing it too, while " +
+					"encryption keys live on the provider), and so does changing `endpoint` / `auth_endpoint` " +
+					"(or a `Cicada` provider's `credential_id`) while keeping it (the path is sent again as the " +
+					"credential re-entry).",
 				Optional:   true,
 				Validators: []validator.String{noSurroundingSpace},
 			},
@@ -251,8 +271,9 @@ func (r *keyProviderResource) Schema(_ context.Context, _ resource.SchemaRequest
 				MarkdownDescription: "`OvhKms` kind only (one of `token_path` / `certificate_path` required): " +
 					"path to a PEM file on the Cicada Core host containing the mTLS access certificate. " +
 					"May also hold the private key (combined PEM) when `certificate_key_path` is not set. " +
-					"Setting or changing it needs a **super-admin** key, and so does changing `endpoint` " +
-					"while keeping it (the path is sent again as the credential re-entry).",
+					"Setting or changing it needs a **super-admin** key (removing it too, while encryption keys " +
+					"live on the provider), and so does changing `endpoint` while keeping it (the path is sent " +
+					"again as the credential re-entry).",
 				Optional:   true,
 				Validators: []validator.String{noSurroundingSpace},
 			},
@@ -260,7 +281,8 @@ func (r *keyProviderResource) Schema(_ context.Context, _ resource.SchemaRequest
 				MarkdownDescription: "`OvhKms` kind only (optional): path to a PEM file on the Cicada Core " +
 					"host containing the private key for the mTLS access certificate, when it is not " +
 					"combined into `certificate_path`. Setting or changing it needs a **super-admin** key " +
-					"(and it is sent again with `certificate_path` when `endpoint` changes).",
+					"(removing it too, while encryption keys live on the provider; and it is sent again with " +
+					"`certificate_path` when `endpoint` changes).",
 				Optional: true,
 				Validators: []validator.String{
 					noSurroundingSpace,
@@ -403,29 +425,56 @@ func (r *keyProviderResource) Update(ctx context.Context, req resource.UpdateReq
 	if res.Diagnostics.HasError() {
 		return
 	}
-	body := keyProviderUpdateBody(&plan, &state)
 	var provider client.KeyProvider
-	if err := r.client.Write(ctx, "UpdateKeyProvider", body, &provider); err != nil {
-		res.Diagnostics.AddError("Failed to update key provider", err.Error())
+	requests := providerRequests{
+		what: "key provider", update: "UpdateKeyProvider", move: "UpdateKeyProviderEncryptionKey",
+		id: state.Id.ValueString(), moveTo: keyProviderCredentialMove(&plan, &state),
+		body: keyProviderUpdateBody(&plan, &state), noop: keyProviderUpdateBody(&state, &state),
+	}
+	if !requests.send(ctx, r.client, &provider, func() {
+		moved := state
+		moved.fromApi(&provider)
+		res.Diagnostics.Append(res.State.Set(ctx, &moved)...)
+	}, &res.Diagnostics) {
 		return
 	}
 	plan.fromApi(&provider)
 	res.Diagnostics.Append(res.State.Set(ctx, &plan)...)
 }
 
+// keyProviderCredentialMove is the bootstrap key an update moves the
+// stored inline credential onto through UpdateKeyProviderEncryptionKey,
+// "" when it sends the credential itself or leaves it alone: a new
+// `encryption_key` with every part, the target and the source
+// unchanged (see movedCredentialKey).
+func keyProviderCredentialMove(plan, state *keyProviderModel) string {
+	inline := !plan.Credential.IsNull() || !plan.Certificate.IsNull()
+	unchanged := inline && !credentialReentered(plan.target(), state.target()) &&
+		plan.CredentialId.Equal(state.CredentialId) && plan.Credential.Equal(state.Credential) &&
+		plan.Certificate.Equal(state.Certificate) && plan.CertificateKey.Equal(state.CertificateKey) &&
+		state.TokenPath.IsNull() && state.CertificatePath.IsNull() && state.CertificateKeyPath.IsNull()
+	return movedCredentialKey(plan.EncryptionKey, state.EncryptionKey, unchanged)
+}
+
 // keyProviderUpdateBody is the UpdateKeyProvider body for a plan over
-// the prior state. Core takes a connection or credential field of a
-// provider the app key (or a key holding a login provider's client
-// secret) loads through only from a super admin, whenever the request
-// carries it, and a file path from one on any provider. So `endpoint`,
+// the prior state. Core takes a change to a connection or credential
+// field of a provider encryption keys live on only from a super admin
+// (and any such field of a provider the app key, or a key holding a
+// login provider's client secret, loads through, whenever the request
+// carries it), and a file path from one on any provider. So `endpoint`,
 // `auth_endpoint`, `credential_id`, the inline credential and the paths
 // only travel when they change (or go along with a new endpoint — or a
 // `Cicada` provider's new `credential_id` — as the credential re-entry
 // Core requires), and a rename, or any other update leaving them alone,
-// works with an admin key.
+// works with an admin key. A new bootstrap key alone sends no
+// credential either: UpdateKeyProviderEncryptionKey moves the stored
+// one (keyProviderCredentialMove).
 func keyProviderUpdateBody(plan, state *keyProviderModel) map[string]any {
 	kind := plan.Kind.ValueString()
-	reentered := keyProviderRepointed(plan, state) || keyProviderRekeyed(plan, state)
+	// A new endpoint (or Cicada credential_id) re-sends the configured
+	// source, the `OvhKms` inline parts as exactly the configured set,
+	// so the request holds the complete credential.
+	reentered := credentialReentered(plan.target(), state.target())
 	body := map[string]any{
 		"id":   state.Id.ValueString(),
 		"name": plan.Name.ValueString(),
@@ -445,12 +494,13 @@ func keyProviderUpdateBody(plan, state *keyProviderModel) map[string]any {
 	if !plan.Credential.IsNull() || !plan.Certificate.IsNull() {
 		// The inline parts are write-only: state holds the configured
 		// ones last sent (none after an import). They travel when they
-		// change, with a new bootstrap key (Core re-encrypts under it,
-		// and `encryption_key` may only go along with a part), on the
-		// switch from credential files, and with a new endpoint (or
-		// `Cicada` credential_id); a credential changed outside
-		// Terraform stays until then.
-		if reentered || keyProviderInlineChanged(plan, state) {
+		// change (with the planned bootstrap key, which may only go
+		// along with a part), on the switch from credential files, and
+		// with a new endpoint (or `Cicada` credential_id); a credential
+		// changed outside Terraform stays until then. A new bootstrap
+		// key alone moves the stored credential instead
+		// (keyProviderCredentialMove).
+		if keyProviderCredentialMove(plan, state) == "" && (reentered || keyProviderInlineChanged(plan, state)) {
 			if kind == "OvhKms" {
 				// The planned token / certificate are the whole inline
 				// credential: a part the config leaves out is always
@@ -506,27 +556,10 @@ func keyProviderInlineChanged(plan, state *keyProviderModel) bool {
 		!state.TokenPath.IsNull() || !state.CertificatePath.IsNull() || !state.CertificateKeyPath.IsNull()
 }
 
-// keyProviderRepointed reports whether an update changes where the
-// credential is sent: `endpoint`, or a `Barbican` provider's Keystone
-// `auth_endpoint`. Core refuses that on a provider holding a
-// credential unless the same request carries the credential again, so
-// the stored one never reaches the new endpoint: the update then
-// re-sends the configured source, the inline parts (the `OvhKms` ones
-// as exactly the configured set, so the request holds the complete
-// credential) or every configured file path, which count only from a
-// super-admin key, even unchanged.
-func keyProviderRepointed(plan, state *keyProviderModel) bool {
-	return !plan.Endpoint.Equal(state.Endpoint) ||
-		(plan.Kind.ValueString() == "Barbican" && !plan.AuthEndpoint.Equal(state.AuthEndpoint))
-}
-
-// keyProviderRekeyed reports whether an update changes a `Cicada`
-// provider's `credential_id`: another remote api key, or the auth mode
-// (set: api key, null: signing key). The stored credential belongs to
-// the old key or mode, so Core refuses the change unless the same
-// request carries the credential again, as for a new endpoint.
-func keyProviderRekeyed(plan, state *keyProviderModel) bool {
-	return plan.Kind.ValueString() == "Cicada" && !plan.CredentialId.Equal(state.CredentialId)
+// target is where the provider's stored credential goes (see
+// credentialReentered).
+func (m *keyProviderModel) target() providerTarget {
+	return providerTarget{m.Kind.ValueString(), m.Endpoint, m.AuthEndpoint, m.CredentialId}
 }
 
 // putChangedPath adds a credential file path to an UpdateKeyProvider

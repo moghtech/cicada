@@ -69,8 +69,9 @@ func (r *deviceResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"name": schema.StringAttribute{
-				MarkdownDescription: "The name of the device.",
+				MarkdownDescription: "The name of the device. Must be unique. At most 255 bytes.",
 				Required:            true,
+				Validators:          []validator.String{noSurroundingSpace, maxBytes(maxNameBytes)},
 			},
 			"public_keys": schema.SetAttribute{
 				MarkdownDescription: "The device's public keys, any of which authenticates its requests; at least " +
@@ -106,6 +107,7 @@ func (r *deviceResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 				Optional:            true,
 				Computed:            true,
 				Default:             setdefault.StaticValue(emptyStringSet()),
+				Validators:          groupsValidators(),
 			},
 			"cidr_whitelist": schema.SetAttribute{
 				MarkdownDescription: "Source ip whitelist: CIDR ranges (`10.0.0.0/8`) or bare ips from which " +

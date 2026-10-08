@@ -12,11 +12,10 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
-	"github.com/hashicorp/terraform-plugin-framework/resource/schema/boolplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/setdefault"
-	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/moghtech/terraform-provider-cicada/internal/client"
@@ -81,8 +80,9 @@ func (r *userResource) Schema(_ context.Context, _ resource.SchemaRequest, res *
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"username": schema.StringAttribute{
-				MarkdownDescription: "The username. Must be unique.",
+				MarkdownDescription: "The username: 1 to 100 ASCII letters, digits, `.`, `_`, `@` or `-`. Must be unique.",
 				Required:            true,
+				Validators:          []validator.String{usernameRule},
 			},
 			"password": schema.StringAttribute{
 				MarkdownDescription: "Initial password: 8 characters up to 72 bytes (bcrypt ignores anything " +
@@ -94,11 +94,19 @@ func (r *userResource) Schema(_ context.Context, _ resource.SchemaRequest, res *
 				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
 			},
 			"avatar": schema.StringAttribute{
-				MarkdownDescription: "Avatar image URL. Cannot be changed after creation.",
-				Optional:            true,
-				Computed:            true,
-				Default:             stringdefault.StaticString(""),
-				PlanModifiers:       []planmodifier.String{stringplanmodifier.RequiresReplace()},
+				MarkdownDescription: "Avatar image URL. Cannot be changed after creation: a configured different " +
+					"value replaces the user, while leaving it out keeps the stored one (eg. the avatar an " +
+					"external sign up recorded, on an imported user).",
+				Optional: true,
+				Computed: true,
+				// No default: an omitted avatar plans the stored one, so an
+				// import never plans a replacement over it. UseStateForUnknown
+				// goes first, so the unknown the framework plans an omitted
+				// computed attribute as on any change is never compared.
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.UseStateForUnknown(),
+					stringplanmodifier.RequiresReplaceIfConfigured(),
+				},
 			},
 			"enabled": schema.BoolAttribute{
 				MarkdownDescription: "Whether the user can log in / use the API. Defaults to `true`.",
@@ -112,18 +120,21 @@ func (r *userResource) Schema(_ context.Context, _ resource.SchemaRequest, res *
 				Optional:            true,
 				Computed:            true,
 				Default:             setdefault.StaticValue(emptyStringSet()),
+				Validators:          groupsValidators(),
 			},
 			"admin": schema.BoolAttribute{
-				MarkdownDescription: "Full API access as an administrator.",
-				Optional:            true,
-				Computed:            true,
-				PlanModifiers:       []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()},
+				MarkdownDescription: "Full API access as an administrator. Defaults to `false`: removing it from " +
+					"the configuration demotes the user, an imported admin included.",
+				Optional: true,
+				Computed: true,
+				Default:  booldefault.StaticBool(false),
 			},
 			"super_admin": schema.BoolAttribute{
-				MarkdownDescription: "Can elevate or demote the `admin` / `super_admin` of other users.",
-				Optional:            true,
-				Computed:            true,
-				PlanModifiers:       []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()},
+				MarkdownDescription: "Can elevate or demote the `admin` / `super_admin` of other users. Defaults " +
+					"to `false`: removing it from the configuration demotes the user, an imported super admin included.",
+				Optional: true,
+				Computed: true,
+				Default:  booldefault.StaticBool(false),
 			},
 			"cidr_whitelist": schema.SetAttribute{
 				MarkdownDescription: "Source ip whitelist: CIDR ranges (`10.0.0.0/8`) or bare ips from which " +
@@ -184,7 +195,10 @@ func userCreatePlanned(plan userModel, state *userModel) bool {
 // whenever the apply would send it: a failed replacement would
 // otherwise delete the user first. A user the plan keeps is left
 // alone whatever its password, so a config holding a password stored
-// before the 72 byte limit (which still logs in) keeps planning.
+// before the 72 byte limit (which still logs in) keeps planning. A
+// replacement forced with -replace or a taint is covered too:
+// Terraform plans its create half again with a null prior state,
+// which this sees as a create.
 func (r *userResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, res *resource.ModifyPlanResponse) {
 	if req.Plan.Raw.IsNull() {
 		return
@@ -268,10 +282,10 @@ func (r *userResource) Update(ctx context.Context, req resource.UpdateRequest, r
 	}
 	// `admin` / `super_admin` are super-admin-only: Core 403s any
 	// caller that is not a super admin when either is present, even
-	// when the value does not change anything. Both plan from state
-	// (UseStateForUnknown), so they are known on every update —
-	// send them only when the elevation actually changes, and an
-	// admin api key can keep managing the rest of the user.
+	// when the value does not change anything. Both default to
+	// false, so they are known on every update — send them only
+	// when the elevation actually changes, and an admin api key can
+	// keep managing the rest of the user.
 	if sendElevation(plan.Admin, state.Admin) {
 		body["admin"] = plan.Admin.ValueBool()
 	}
@@ -286,9 +300,35 @@ func (r *userResource) Update(ctx context.Context, req resource.UpdateRequest, r
 		res.Diagnostics.AddError("Failed to update user", err.Error())
 		return
 	}
+	// Core drops `enabled`, `admin` and `super_admin` from a user's
+	// update of itself, applying the rest: on the provider's own user
+	// such a change would otherwise fail as an inconsistent result.
+	// State records what Core stored, and the error says why.
+	if dropped := droppedSelfFlags(body, &user); len(dropped) > 0 {
+		res.Diagnostics.AddAttributeError(path.Root(strings.Trim(dropped[0], "`")), "Cannot change the flags of the provider's own user",
+			fmt.Sprintf("Cicada does not let a user change its own %s: it drops them from the update and applies the "+
+				"rest, and %q is the user this provider authenticates as. Change them with another admin's key, or "+
+				"configure the stored value.", strings.Join(dropped, " / "), user.Username))
+	}
 	plan.fromApi(ctx, &user, &res.Diagnostics)
 	plan.Password = state.Password
 	res.Diagnostics.Append(res.State.Set(ctx, &plan)...)
+}
+
+// droppedSelfFlags lists the flags an UpdateUser body sent which the
+// updated user does not hold: Core drops `enabled`, `admin` and
+// `super_admin` from a user's update of itself.
+func droppedSelfFlags(body map[string]any, user *client.User) []string {
+	var dropped []string
+	for _, flag := range []struct {
+		name   string
+		stored bool
+	}{{"enabled", user.Enabled}, {"admin", user.Admin}, {"super_admin", user.SuperAdmin}} {
+		if sent, ok := body[flag.name].(bool); ok && sent != flag.stored {
+			dropped = append(dropped, "`"+flag.name+"`")
+		}
+	}
+	return dropped
 }
 
 // sendElevation reports whether an `admin` / `super_admin` value

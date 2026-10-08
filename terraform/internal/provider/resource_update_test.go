@@ -117,7 +117,10 @@ func TestFilesystemProviderUpdateBody(t *testing.T) {
 		{"endpoint, stays public", filesystemProviderValue(nil, nil, nil), moveTo(filesystemProviderValue(nil, nil, nil)), "endpoint,id,name,poll_interval_secs"},
 		{"endpoint, token dropped", filesystemProviderValue(token, key, nil), moveTo(filesystemProviderValue(nil, nil, nil)), "clear_credential,endpoint,id,name,poll_interval_secs"},
 		{"new token", filesystemProviderValue(token, key, nil), filesystemProviderValue(ptr("ghp_2"), key, nil), "credential,encryption_key,id,name,poll_interval_secs"},
-		{"token to another key", filesystemProviderValue(token, key, nil), filesystemProviderValue(token, ptr("enckey_2"), nil), "credential,encryption_key,id,name,poll_interval_secs"},
+		// A new key alone leaves the credential out: the stored one
+		// moves (TestProviderCredentialKeyMoves), syncing nothing.
+		{"token to another key", filesystemProviderValue(token, key, nil), filesystemProviderValue(token, ptr("enckey_2"), nil), "id,name,poll_interval_secs"},
+		{"new token under another key", filesystemProviderValue(token, key, nil), filesystemProviderValue(ptr("ghp_2"), ptr("enckey_2"), nil), "credential,encryption_key,id,name,poll_interval_secs"},
 		{"token after an import", imported, filesystemProviderValue(token, key, nil), "credential,encryption_key,id,name,poll_interval_secs"},
 		{"token to file", filesystemProviderValue(token, key, nil), filesystemProviderValue(nil, nil, ptr("/etc/token")), "id,name,poll_interval_secs,token_path"},
 		{"same file", filesystemProviderValue(nil, nil, ptr("/etc/token")), filesystemProviderValue(nil, nil, ptr("/etc/token")), "id,name,poll_interval_secs"},
@@ -242,6 +245,27 @@ func cicadaSecretProviderValue(credentialId *string, credential string) secretPr
 
 // cicadaSecretProviderFileValue is a `Cicada` provider reading its
 // credential from a file.
+// withCredential / withEncryptionKey / renamedSecretProvider change
+// one attribute of a secret provider value ("" credential: none in
+// state, as after an import).
+func withCredential(m secretProviderModel, credential string) secretProviderModel {
+	m.Credential = types.StringValue(credential)
+	if credential == "" {
+		m.Credential = types.StringNull()
+	}
+	return m
+}
+
+func withEncryptionKey(m secretProviderModel, key string) secretProviderModel {
+	m.EncryptionKey = types.StringValue(key)
+	return m
+}
+
+func renamedSecretProvider(m secretProviderModel) secretProviderModel {
+	m.Name = types.StringValue(m.Name.ValueString() + "-2")
+	return m
+}
+
 func cicadaSecretProviderFileValue(credentialId *string) secretProviderModel {
 	m := cicadaSecretProviderValue(credentialId, "")
 	m.Credential, m.EncryptionKey = types.StringNull(), types.StringNull()
@@ -250,16 +274,23 @@ func cicadaSecretProviderFileValue(credentialId *string) secretProviderModel {
 }
 
 // TestSecretProviderUpdateBody checks `credential_id` only travels when
-// it changes ("" clears it), `auth_endpoint` only for Barbican, and
-// `token_path` only when it changes, replaces a stored inline
-// credential (setting or changing a file path takes a super admin), or
+// it changes ("" clears it), `auth_endpoint` only for Barbican, and the
+// credential source — the inline `credential` (with its
+// `encryption_key`) or `token_path` — only when it changes, switches
+// the source (setting or changing a file path takes a super admin), or
 // goes along with a new `endpoint` / Barbican `auth_endpoint` / Cicada
-// `credential_id` as the credential re-entry Core requires for it.
+// `credential_id` as the credential re-entry Core requires for it. An
+// unrelated update (a rename) never re-sends the inline credential,
+// which a `Cicada` provider verifies against the remote.
 func TestSecretProviderUpdateBody(t *testing.T) {
 	fake, c := newFakeCore(t, map[string]fakeHandler{
 		"/write/UpdateSecretProvider": respond(client.SecretProvider{
 			Id: "secprov_1", Name: "vault", Kind: "Vault", Endpoint: "https://vault.example.com",
 			EncryptionKey: ptr("enckey_1"), CacheTtlSecs: 120, CreatedAt: testTime, UpdatedAt: testTime,
+		}),
+		"/write/UpdateSecretProviderEncryptionKey": respond(client.SecretProvider{
+			Id: "secprov_1", Name: "vault", Kind: "Vault", Endpoint: "https://vault.example.com",
+			CredentialSet: true, EncryptionKey: ptr("enckey_2"), CacheTtlSecs: 120, CreatedAt: testTime, UpdatedAt: testTime,
 		}),
 	})
 	r := &secretProviderResource{baseResource{client: c}}
@@ -279,9 +310,16 @@ func TestSecretProviderUpdateBody(t *testing.T) {
 		{"barbican file", barbicanFile, barbicanFile, "auth_endpoint,cache_ttl_secs,endpoint,id,name"},
 		{"barbican file, endpoint moved", barbicanFile, moved(barbicanFile), "auth_endpoint,cache_ttl_secs,endpoint,id,name,token_path"},
 		{"barbican file, auth endpoint moved", barbicanFile, barbicanFileReauth, "auth_endpoint,cache_ttl_secs,endpoint,id,name,token_path"},
-		{"unchanged approle", secretProviderValue("Vault", ptr("role")), secretProviderValue("Vault", ptr("role")), "cache_ttl_secs,credential,encryption_key,endpoint,id,name"},
-		{"approle dropped", secretProviderValue("Vault", ptr("role")), secretProviderValue("Vault", nil), "cache_ttl_secs,credential,credential_id,encryption_key,endpoint,id,name"},
-		{"barbican", secretProviderValue("Barbican", ptr("app")), secretProviderValue("Barbican", ptr("app")), "auth_endpoint,cache_ttl_secs,credential,encryption_key,endpoint,id,name"},
+		{"unchanged approle", secretProviderValue("Vault", ptr("role")), secretProviderValue("Vault", ptr("role")), "cache_ttl_secs,endpoint,id,name"},
+		{"approle dropped", secretProviderValue("Vault", ptr("role")), secretProviderValue("Vault", nil), "cache_ttl_secs,credential_id,endpoint,id,name"},
+		{"barbican", secretProviderValue("Barbican", ptr("app")), secretProviderValue("Barbican", ptr("app")), "auth_endpoint,cache_ttl_secs,endpoint,id,name"},
+		{"new credential", secretProviderValue("Vault", nil), withCredential(secretProviderValue("Vault", nil), "token-2"), "cache_ttl_secs,credential,encryption_key,endpoint,id,name"},
+		// A new key alone sends no UpdateSecretProvider: the stored
+		// credential moves (TestProviderCredentialKeyMoves).
+		{"credential to another key", secretProviderValue("Vault", nil), withEncryptionKey(secretProviderValue("Vault", nil), "enckey_2"), ""},
+		{"new credential under another key", secretProviderValue("Vault", nil), withEncryptionKey(withCredential(secretProviderValue("Vault", nil), "token-2"), "enckey_2"), "cache_ttl_secs,credential,encryption_key,endpoint,id,name"},
+		{"imported (credential never read back)", withCredential(secretProviderValue("Vault", nil), ""), secretProviderValue("Vault", nil), "cache_ttl_secs,credential,encryption_key,endpoint,id,name"},
+		{"cicada renamed, inline", cicadaSecretProviderValue(ptr("K_a_K"), "S_a_S"), renamedSecretProvider(cicadaSecretProviderValue(ptr("K_a_K"), "S_a_S")), "cache_ttl_secs,endpoint,id,name"},
 		{"same token file", secretProviderFileValue("/etc/vault-token"), secretProviderFileValue("/etc/vault-token"), "cache_ttl_secs,endpoint,id,name"},
 		{"other token file", secretProviderFileValue("/etc/vault-token"), secretProviderFileValue("/etc/vault-token2"), "cache_ttl_secs,endpoint,id,name,token_path"},
 		{"inline to file", secretProviderValue("Vault", nil), secretProviderFileValue("/etc/vault-token"), "cache_ttl_secs,endpoint,id,name,token_path"},
@@ -339,6 +377,10 @@ func TestKeyProviderUpdateBody(t *testing.T) {
 			Id: "keyprov_1", Name: "kms", Kind: "Vault", Endpoint: "https://vault.example.com",
 			CreatedAt: testTime, UpdatedAt: testTime,
 		}),
+		"/write/UpdateKeyProviderEncryptionKey": respond(client.KeyProvider{
+			Id: "keyprov_1", Name: "kms", Kind: "Vault", Endpoint: "https://vault.example.com",
+			CredentialSet: true, EncryptionKey: ptr("enckey_2"), CreatedAt: testTime, UpdatedAt: testTime,
+		}),
 	})
 	r := &keyProviderResource{baseResource{client: c}}
 	inline := keyProviderModel{
@@ -354,6 +396,8 @@ func TestKeyProviderUpdateBody(t *testing.T) {
 	inlineNewToken.Credential = types.StringValue("token-2")
 	inlineNewKey := inline
 	inlineNewKey.EncryptionKey = types.StringValue("enckey_2")
+	inlineNewTokenNewKey := inlineNewToken
+	inlineNewTokenNewKey.EncryptionKey = inlineNewKey.EncryptionKey
 	// State holds no write-only part after an import.
 	imported := inline
 	imported.Credential = types.StringNull()
@@ -417,7 +461,10 @@ func TestKeyProviderUpdateBody(t *testing.T) {
 		{"barbican inline renamed", barbicanInline, renamed(barbicanInline), "id,name"},
 		// The inline credential travels whole when it changes.
 		{"inline, new token", inline, inlineNewToken, inlineParts + ",id,name"},
-		{"inline, other bootstrap key", inline, inlineNewKey, inlineParts + ",id,name"},
+		// A new bootstrap key alone sends no UpdateKeyProvider: the
+		// stored credential moves (TestProviderCredentialKeyMoves).
+		{"inline, other bootstrap key", inline, inlineNewKey, ""},
+		{"inline, new token under another bootstrap key", inline, inlineNewTokenNewKey, inlineParts + ",id,name"},
 		{"inline after an import", imported, inline, inlineParts + ",id,name"},
 		{"ovh inline, new certificate", ovhInline, ovhNewCertificate, inlineParts + ",id,name"},
 		{"inline to files", inline, files, "id,name,token_path"},
@@ -470,9 +517,13 @@ func TestKeyProviderUpdateBody(t *testing.T) {
 
 // TestKeyProviderRenameNeedsNoSuperAdmin runs updates against a Core
 // that refuses (403) any connection or credential field on the
-// provider, as it does for a plain admin on one the app key loads
-// through: a rename of every kind and credential source goes through,
-// while a new endpoint is refused.
+// provider, as it does for a plain admin on one encryption keys live
+// on (the field changing; any sent inline part counts) or one the app
+// key loads through (the field sent at all): a rename of every kind
+// and credential source goes through, and so does a new bootstrap key
+// for an inline credential (moved by UpdateKeyProviderEncryptionKey,
+// which any admin may send on a provider keys live on), while a new
+// endpoint is refused.
 func TestKeyProviderRenameNeedsNoSuperAdmin(t *testing.T) {
 	guarded := []string{
 		"endpoint", "auth_endpoint", "credential_id", "credential", "certificate", "certificate_key",
@@ -483,12 +534,19 @@ func TestKeyProviderRenameNeedsNoSuperAdmin(t *testing.T) {
 			for _, field := range guarded {
 				// Null deserializes as absent.
 				if v, sent := params[field]; sent && v != nil {
-					return http.StatusForbidden, map[string]any{"error": "Only a super admin can update the connection or credential of a key provider the app secrets load through"}
+					return http.StatusForbidden, map[string]any{"error": "Only a super admin can change the endpoint, credential or credential files of key provider 'okms': encryption keys live on it"}
 				}
 			}
 			return http.StatusOK, client.KeyProvider{
 				Id: "keyprov_1", Name: params["name"].(string), Kind: "Vault", Endpoint: "https://vault.example.com",
 				CreatedAt: testTime, UpdatedAt: testTime,
+			}
+		},
+		"/write/UpdateKeyProviderEncryptionKey": func(params map[string]any) (int, any) {
+			key := params["encryption_key"].(string)
+			return http.StatusOK, client.KeyProvider{
+				Id: "keyprov_1", Name: "renamed", Kind: "Vault", Endpoint: "https://vault.example.com",
+				CredentialSet: true, EncryptionKey: &key, CreatedAt: testTime, UpdatedAt: testTime,
 			}
 		},
 	})
@@ -525,6 +583,13 @@ func TestKeyProviderRenameNeedsNoSuperAdmin(t *testing.T) {
 		planned.Name = types.StringValue("renamed")
 		if _, diags := runUpdate(t, r, prior, planned); diags.HasError() {
 			t.Errorf("%s: rename refused: %v", name, diags)
+		}
+		if !prior.EncryptionKey.IsNull() {
+			rekeyed := prior
+			rekeyed.EncryptionKey = types.StringValue("enckey_2")
+			if out, diags := runUpdate(t, r, prior, rekeyed); diags.HasError() || out.EncryptionKey != rekeyed.EncryptionKey {
+				t.Errorf("%s: a new bootstrap key refused: %v (state %v)", name, diags, out.EncryptionKey)
+			}
 		}
 		moved := planned
 		moved.Endpoint = types.StringValue("https://kms-2.example.com")
@@ -843,7 +908,10 @@ func nodeValue(data *string) nodeModel {
 
 // TestNodeUpdateWritesDataSeparately checks the contents only go out
 // (as their own UpdateNodeData write) when they change, and that an
-// unchanged value stays as planned in state.
+// unchanged value stays as planned in state; UpdateNode only goes out
+// with the metadata fields that changed (a sent `parent` takes the
+// filesystem's tree lock), so a data-only change is one write, and
+// dropping `data` from the config (unmanaged) writes nothing.
 func TestNodeUpdateWritesDataSeparately(t *testing.T) {
 	stored := client.Node{
 		Id: "node_1", Filesystem: "fs_1", Inode: 2, Parent: 1, Name: "app.env", Perm: ptr[uint16](0o644),
@@ -868,6 +936,9 @@ func TestNodeUpdateWritesDataSeparately(t *testing.T) {
 	if paths := strings.Join(fake.paths(), " "); paths != "/write/UpdateNode" {
 		t.Errorf("unchanged data was written: %s", paths)
 	}
+	if keys := keysOf(fake.sent("/write/UpdateNode")); keys != "id,perm" {
+		t.Errorf("metadata body keys %s, want only the changed perm", keys)
+	}
 	if out.Data.ValueString() != "A=1" {
 		t.Errorf("state data %q, want the planned value", out.Data.ValueString())
 	}
@@ -877,14 +948,29 @@ func TestNodeUpdateWritesDataSeparately(t *testing.T) {
 	if diags.HasError() {
 		t.Fatal(diags)
 	}
-	if paths := strings.Join(fake.paths(), " "); paths != "/write/UpdateNode /write/UpdateNodeData" {
+	if paths := strings.Join(fake.paths(), " "); paths != "/write/UpdateNodeData" {
 		t.Errorf("data change requests: %s", paths)
 	}
 	if body := fake.sent("/write/UpdateNodeData"); body["data"] != "B=2" || body["id"] != "node_1" {
 		t.Errorf("data body: %v", body)
 	}
-	if out.Data.ValueString() != "B=2" {
-		t.Errorf("state data %q", out.Data.ValueString())
+	if out.Data.ValueString() != "B=2" || out.EncryptionKey.ValueString() != "enckey_1" || out.Perm.ValueString() != "0644" {
+		t.Errorf("state %+v", out)
+	}
+
+	// `data` dropped from the config: unmanaged, nothing is written.
+	fake.reset()
+	unmanaged := nodeValue(nil)
+	unmanaged.EncryptionKey, unmanaged.UpdatedAt = types.StringUnknown(), types.StringUnknown()
+	out, diags = runUpdate(t, r, nodeValue(ptr("A=1")), unmanaged)
+	if diags.HasError() {
+		t.Fatal(diags)
+	}
+	if paths := fake.paths(); len(paths) != 0 {
+		t.Errorf("unmanaged data: sent %v", paths)
+	}
+	if !out.Data.IsNull() || out.EncryptionKey.ValueString() != "enckey_1" || out.UpdatedAt.ValueString() != testTime {
+		t.Errorf("unmanaged data: state %+v", out)
 	}
 }
 
@@ -918,7 +1004,7 @@ func TestSecretUpdateBody(t *testing.T) {
 	described := secretValue("env_1", ptr("x"))
 	described.Description = types.StringValue("db")
 	_, _ = runUpdate(t, r, secretValue("env_1", ptr("x")), described)
-	if keys := keysOf(fake.sent("/write/UpdateSecret")); keys != "description,id,name" {
+	if keys := keysOf(fake.sent("/write/UpdateSecret")); keys != "description,id" {
 		t.Errorf("describe body: %s", keys)
 	}
 	if fake.sent("/write/UpdateSecretData") != nil {
@@ -932,7 +1018,7 @@ func TestSecretUpdateBody(t *testing.T) {
 	if diags.HasError() {
 		t.Fatal(diags)
 	}
-	if body := fake.sent("/write/UpdateSecret"); keysOf(body) != "description,environment,id,name" || body["environment"] != "env_2" {
+	if body := fake.sent("/write/UpdateSecret"); keysOf(body) != "environment,id" || body["environment"] != "env_2" {
 		t.Errorf("move body: %v", body)
 	}
 	if body := fake.sent("/write/UpdateSecretData"); body["data"] != "new" {
@@ -941,6 +1027,37 @@ func TestSecretUpdateBody(t *testing.T) {
 	// UpdateSecretData skips the environment name lookup: carried over.
 	if out.EnvironmentName.ValueString() != "app/prod" {
 		t.Errorf("environment_name %q", out.EnvironmentName.ValueString())
+	}
+
+	// A data-only change is one UpdateSecretData; the environment's
+	// path, which it does not look up, stays the state's.
+	fake.reset()
+	rewritten := secretValue("env_1", ptr("new"))
+	rewritten.EnvironmentName, rewritten.EncryptionKey = types.StringUnknown(), types.StringUnknown()
+	out, diags = runUpdate(t, r, secretValue("env_1", ptr("x")), rewritten)
+	if diags.HasError() {
+		t.Fatal(diags)
+	}
+	if paths := strings.Join(fake.paths(), " "); paths != "/write/UpdateSecretData" {
+		t.Errorf("data-only change requests: %s", paths)
+	}
+	if out.EnvironmentName.ValueString() != "app" || out.EncryptionKey.ValueString() != "enckey_1" {
+		t.Errorf("data-only change state: %+v", out)
+	}
+
+	// `data` dropped from the config: unmanaged, nothing is written.
+	fake.reset()
+	unmanaged := secretValue("env_1", nil)
+	unmanaged.EnvironmentName, unmanaged.EncryptionKey = types.StringUnknown(), types.StringUnknown()
+	out, diags = runUpdate(t, r, secretValue("env_1", ptr("x")), unmanaged)
+	if diags.HasError() {
+		t.Fatal(diags)
+	}
+	if paths := fake.paths(); len(paths) != 0 {
+		t.Errorf("unmanaged data: sent %v", paths)
+	}
+	if !out.Data.IsNull() || out.EnvironmentName.ValueString() != "app" || out.EncryptionKey.ValueString() != "enckey_1" {
+		t.Errorf("unmanaged data: state %+v", out)
 	}
 }
 
@@ -1407,5 +1524,69 @@ func TestOnboardingKeyUpdateKeepsPrivateKey(t *testing.T) {
 	}
 	if out.PrivateKey.ValueString() != "O_secret_O" || out.Name.ValueString() != "renamed" {
 		t.Errorf("state: %+v", out)
+	}
+}
+
+// TestImportedOnboardingKeyExpiresPlan checks an imported onboarding
+// key with an expiry plans no replacement with the natural config,
+// which leaves out the `expires` it cannot change: an omitted value
+// keeps the stored one, and only a configured different value (`0`
+// included) replaces the key.
+func TestImportedOnboardingKeyExpiresPlan(t *testing.T) {
+	const expires = int64(1798761600000) // 2027-01-01T00:00:00Z
+	imported := onboardingKeyModel{
+		Id: types.StringValue("onbkey_1"), Name: types.StringValue("app"), PrivateKey: types.StringNull(),
+		PublicKey: types.StringValue("pub"), Enabled: types.BoolValue(true), Expires: types.Int64Value(expires),
+		ExpiresAt: types.StringValue("2027-01-01T00:00:00Z"), Groups: mustSet(t), CidrWhitelist: mustSet(t),
+		DeviceKeyMaxAgeSecs: types.Int64Value(0), CreatedAt: types.StringValue(testTime), UpdatedAt: types.StringValue(testTime),
+	}
+	for _, c := range []struct {
+		name    string
+		set     map[string]tftypes.Value
+		replace string
+	}{
+		{"expires omitted", map[string]tftypes.Value{"name": tfString("app")}, ""},
+		{"expires omitted, renamed", map[string]tftypes.Value{"name": tfString("renamed")}, ""},
+		{"same expiry", map[string]tftypes.Value{"name": tfString("app"), "expires": tftypes.NewValue(tftypes.Number, expires)}, ""},
+		{"no expiry", map[string]tftypes.Value{"name": tfString("app"), "expires": tftypes.NewValue(tftypes.Number, 0)}, "expires"},
+	} {
+		out := planResourceChange(t, "cicada_onboarding_key", &onboardingKeyResource{}, &imported, c.set)
+		if errs := out.errors(); len(errs) > 0 {
+			t.Errorf("%s: %v", c.name, errs)
+			continue
+		}
+		if replace := strings.Join(out.replace, ","); replace != c.replace {
+			t.Errorf("%s: replaced for %q, want %q", c.name, replace, c.replace)
+		}
+		if c.replace == "" && out.model.Expires.ValueInt64() != expires {
+			t.Errorf("%s: planned expires %v", c.name, out.model.Expires)
+		}
+	}
+}
+
+// TestOnboardingKeyRenamePlan checks an update of an onboarding key
+// whose private key Cicada generated (`private_key` omitted, held in
+// state) plans in place: the omitted key is planned from state, never
+// as a change replacing the key.
+func TestOnboardingKeyRenamePlan(t *testing.T) {
+	prior := onboardingKeyModel{
+		Id: types.StringValue("onbkey_1"), Name: types.StringValue("app"), PrivateKey: types.StringValue("O_secret_O"),
+		PublicKey: types.StringValue("pub"), Enabled: types.BoolValue(true), Expires: types.Int64Value(0),
+		ExpiresAt: types.StringNull(), Groups: mustSet(t), CidrWhitelist: mustSet(t),
+		DeviceKeyMaxAgeSecs: types.Int64Value(0), CreatedAt: types.StringValue(testTime), UpdatedAt: types.StringValue(testTime),
+	}
+	out := planResourceChange(t, "cicada_onboarding_key", &onboardingKeyResource{}, &prior, map[string]tftypes.Value{"name": tfString("renamed")})
+	if errs := out.errors(); len(errs) > 0 {
+		t.Fatal(errs)
+	}
+	if len(out.replace) > 0 || out.model.PrivateKey.ValueString() != "O_secret_O" {
+		t.Errorf("rename: replaced for %v, planned private key kept=%v", out.replace, out.model.PrivateKey.ValueString() == "O_secret_O")
+	}
+	// Another configured key replaces it.
+	out = planResourceChange(t, "cicada_onboarding_key", &onboardingKeyResource{}, &prior, map[string]tftypes.Value{
+		"name": tfString("app"), "private_key": tfString("O_other_O"),
+	})
+	if strings.Join(out.replace, ",") != "private_key" {
+		t.Errorf("new private key: replaced for %v", out.replace)
 	}
 }

@@ -75,8 +75,9 @@ func (r *policyResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"name": schema.StringAttribute{
-				MarkdownDescription: "The name of the policy. Must be unique.",
+				MarkdownDescription: "The name of the policy. Must be unique. At most 255 bytes.",
 				Required:            true,
+				Validators:          []validator.String{noSurroundingSpace, maxBytes(maxNameBytes)},
 			},
 			"enabled": schema.BoolAttribute{
 				MarkdownDescription: "Whether the policy is active. Defaults to `true`.",
@@ -90,6 +91,7 @@ func (r *policyResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 				Optional:            true,
 				Computed:            true,
 				Default:             setdefault.StaticValue(emptyStringSet()),
+				Validators:          groupsValidators(),
 			},
 			"filesystems": schema.SetAttribute{
 				MarkdownDescription: "Filesystem ids (`fs_...`) the groups can access. Ignored while `all_filesystems` is set.",
@@ -97,6 +99,7 @@ func (r *policyResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 				Optional:            true,
 				Computed:            true,
 				Default:             setdefault.StaticValue(emptyStringSet()),
+				Validators:          []validator.Set{setvalidator.ValueStringsAre(filesystemId)},
 			},
 			"all_filesystems": schema.BoolAttribute{
 				MarkdownDescription: "Grant every filesystem, current and future, instead of `filesystems`. Defaults to `false`.",

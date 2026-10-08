@@ -32,6 +32,9 @@ var (
 	_ resource.ResourceWithValidateConfig = &trustedIssuerResource{}
 )
 
+// The `source` tags of mogh_auth_client's `TrustedIssuerKeys`, kept by
+// hand: client/ts/src/types.ts aliases the auth types to the
+// mogh_auth_client package, so TestEnumsMatchTheApiTypes can't see them.
 var trustedIssuerKeySources = []string{"Discovery", "JwksUri", "Static"}
 
 func newTrustedIssuerResource() resource.Resource { return &trustedIssuerResource{} }
@@ -241,6 +244,8 @@ func (r *trustedIssuerResource) Schema(_ context.Context, _ resource.SchemaReque
 									"claim": schema.StringAttribute{
 										MarkdownDescription: "The claim name; nested claims use a dotted path.",
 										Required:            true,
+										// The auth api trims it.
+										Validators: []validator.String{noSurroundingSpace},
 									},
 									"pattern": schema.StringAttribute{
 										MarkdownDescription: "The value to match, `*` matching any run of characters.",
@@ -447,48 +452,16 @@ func issuerBody(ctx context.Context, m *trustedIssuerModel, id string, prior []w
 	}
 }
 
-// findTrustedIssuers lists the stored issuers match accepts.
-func findTrustedIssuers(ctx context.Context, c *client.Client, match func(*client.TrustedIssuerRecord) bool) ([]client.TrustedIssuerRecord, error) {
-	var records []client.TrustedIssuerRecord
-	if err := c.Read(ctx, "ListTrustedIssuers", map[string]any{}, &records); err != nil {
-		return nil, err
-	}
-	var found []client.TrustedIssuerRecord
-	for i := range records {
-		if match(&records[i]) {
-			found = append(found, records[i])
-		}
-	}
-	return found, nil
-}
-
 // trustedIssuerIdMatch matches an issuer by its auth id or its record
 // id, either of which identifies it.
 func trustedIssuerIdMatch(id string) func(*client.TrustedIssuerRecord) bool {
 	return func(r *client.TrustedIssuerRecord) bool { return r.IssuerId == id || r.Id == id }
 }
 
-// findTrustedIssuer looks the stored issuer up by its auth id or its
-// record id. nil when there is none.
-func findTrustedIssuer(ctx context.Context, c *client.Client, id string) (*client.TrustedIssuerRecord, error) {
-	found, err := findTrustedIssuers(ctx, c, trustedIssuerIdMatch(id))
-	if err != nil || len(found) == 0 {
-		return nil, err
-	}
-	return &found[0], nil
-}
-
 func (r *trustedIssuerResource) settle(ctx context.Context, plan *trustedIssuerModel, issuerId string, diags *diag.Diagnostics) {
-	record, err := findTrustedIssuer(ctx, r.client, issuerId)
-	if err != nil {
-		diags.AddError("Failed to read trusted issuer", err.Error())
-		return
+	if record := storedAfterWrite(ctx, r.client, "ListTrustedIssuers", "trusted issuer", issuerId, trustedIssuerIdMatch(issuerId), diags); record != nil {
+		plan.fromApi(ctx, record, diags)
 	}
-	if record == nil {
-		diags.AddError("Trusted issuer missing after write", "The issuer "+issuerId+" was written but is not stored.")
-		return
-	}
-	plan.fromApi(ctx, record, diags)
 }
 
 func (r *trustedIssuerResource) Create(ctx context.Context, req resource.CreateRequest, res *resource.CreateResponse) {
@@ -537,7 +510,7 @@ func (r *trustedIssuerResource) Read(ctx context.Context, req resource.ReadReque
 	if res.Diagnostics.HasError() {
 		return
 	}
-	record, err := findTrustedIssuer(ctx, r.client, state.Id.ValueString())
+	record, err := findStoredOne(ctx, r.client, "ListTrustedIssuers", trustedIssuerIdMatch(state.Id.ValueString()))
 	if err != nil {
 		res.Diagnostics.AddError("Failed to read trusted issuer", err.Error())
 		return
@@ -586,7 +559,7 @@ func (r *trustedIssuerResource) Update(ctx context.Context, req resource.UpdateR
 // them the rules' users, for the next apply, refreshed or not. When
 // the issuer can't be read, the prior state stays.
 func (r *trustedIssuerResource) recordStored(ctx context.Context, state *trustedIssuerModel, out *tfsdk.State, diags *diag.Diagnostics) {
-	record, err := findTrustedIssuer(ctx, r.client, state.Id.ValueString())
+	record, err := findStoredOne(ctx, r.client, "ListTrustedIssuers", trustedIssuerIdMatch(state.Id.ValueString()))
 	if err != nil || record == nil {
 		return
 	}

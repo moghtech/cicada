@@ -95,7 +95,7 @@ func (r *secretResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 			"name": schema.StringAttribute{
 				MarkdownDescription: "The name of the secret, as used in interpolation placeholders. At most 1024 bytes.",
 				Required:            true,
-				Validators:          []validator.String{noSurroundingSpace, maxBytes(maxSecretNameBytes)},
+				Validators:          []validator.String{noSurroundingSpace, maxBytes(maxSecretNameBytes), secretNameRules},
 			},
 			"environment": schema.StringAttribute{
 				MarkdownDescription: "The environment id (`env_...`) the secret belongs to. Reference a " +
@@ -107,9 +107,9 @@ func (r *secretResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 			"environment_name": schema.StringAttribute{
 				MarkdownDescription: "The path of the environment the secret belongs to (`app/prod`: " +
 					"ancestor names joined by `/`). Read-only; may be null until the next refresh after " +
-					"a create, and follows a rename / reparent of the environment on refresh.",
-				Computed:      true,
-				PlanModifiers: []planmodifier.String{useStateUnlessChanged{deps: []string{"environment"}}},
+					"a create, and follows a rename / reparent of the environment on refresh. Unknown in " +
+					"the plan of any update of the secret, since the environment may be renamed in the same apply.",
+				Computed: true,
 			},
 			"description": schema.StringAttribute{
 				MarkdownDescription: "An optional description.",
@@ -126,9 +126,9 @@ func (r *secretResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 			},
 			"encryption_key": schema.StringAttribute{
 				MarkdownDescription: "Encryption key id (`enckey_...`) the secret data is wrapped under. " +
-					"Read-only: the key is environment-wide and set on the environment.",
-				Computed:      true,
-				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+					"Read-only: the key is environment-wide and set on the environment. Unknown in the plan " +
+					"of any update of the secret, since the environment's key may rotate in the same apply.",
+				Computed: true,
 			},
 			"created_at": createdAtAttr(),
 			"updated_at": updatedAtAttr(),
@@ -188,25 +188,35 @@ func (r *secretResource) Update(ctx context.Context, req resource.UpdateRequest,
 	}
 	id := state.Id.ValueString()
 
+	// Each write only goes out with the fields that changed: a
+	// data-only change is one UpdateSecretData (one audit row), never
+	// a no-op UpdateSecret beside it.
 	var secret client.Secret
-	body := map[string]any{
-		"id":          id,
-		"name":        plan.Name.ValueString(),
-		"description": plan.Description.ValueString(),
+	written := false
+	body := map[string]any{"id": id}
+	if !plan.Name.Equal(state.Name) {
+		body["name"] = plan.Name.ValueString()
+	}
+	if !plan.Description.Equal(state.Description) {
+		body["description"] = plan.Description.ValueString()
 	}
 	// Only send the environment on a move: the server treats a sent
 	// environment as a destination to resolve and check permissions on.
 	if !plan.Environment.Equal(state.Environment) {
 		body["environment"] = plan.Environment.ValueString()
 	}
-	if err := r.client.Write(ctx, "UpdateSecret", body, &secret); err != nil {
-		res.Diagnostics.AddError("Failed to update secret", err.Error())
-		return
-	}
-
 	// UpdateSecret responds with the environment name resolved;
-	// UpdateSecretData skips the lookup, so carry it over.
-	envName := secret.EnvironmentName
+	// UpdateSecretData skips the lookup, so carry it over (the state's
+	// without an UpdateSecret, refreshed on the next read).
+	envName := state.EnvironmentName.ValueString()
+	if len(body) > 1 {
+		if err := r.client.Write(ctx, "UpdateSecret", body, &secret); err != nil {
+			res.Diagnostics.AddError("Failed to update secret", err.Error())
+			return
+		}
+		written = true
+		envName = secret.EnvironmentName
+	}
 
 	dataChanged := !plan.Data.IsNull() && !plan.Data.Equal(state.Data)
 	if dataChanged {
@@ -218,6 +228,14 @@ func (r *secretResource) Update(ctx context.Context, req resource.UpdateRequest,
 			res.Diagnostics.AddError("Failed to update secret data", err.Error())
 			return
 		}
+		written = true
+	}
+	if !written {
+		// Nothing to write (`data` dropped from the config, which leaves
+		// the stored value unmanaged): the state stands, without it.
+		state.Data = plan.Data
+		res.Diagnostics.Append(res.State.Set(ctx, &state)...)
+		return
 	}
 	if secret.EnvironmentName == "" {
 		secret.EnvironmentName = envName

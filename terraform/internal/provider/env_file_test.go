@@ -66,6 +66,19 @@ func TestParseEnvFile(t *testing.T) {
 			},
 		},
 		{
+			// The server single quotes a value containing `$` when it
+			// holds no `'` or line break, and double quotes the others.
+			name:    "dollar values as the server quotes them",
+			content: "A='pa$$word'\nB='${HOME}/x y'\nC='a\\$b'\nD=\"it's $5\"\nE=\"$a\\nb\"\n",
+			want: []envFileEntry{
+				entry("A", "pa$$word", ""),
+				entry("B", "${HOME}/x y", ""),
+				entry("C", "a\\$b", ""),
+				entry("D", "it's $5", ""),
+				entry("E", "$a\nb", ""),
+			},
+		},
+		{
 			name:    "no trailing newline",
 			content: "A=1",
 			want:    []envFileEntry{entry("A", "1", "")},
@@ -135,7 +148,7 @@ func TestRenderEnvFile(t *testing.T) {
 		"\n" +
 		"# a described secret\n" +
 		"BRAVO=\"bravo value\"\n" +
-		"CHARLIE=charlie\n" +
+		"CHARLIE='charlie$1'\n" +
 		"\n" +
 		"# multi\n" +
 		"# line\n" +
@@ -291,5 +304,63 @@ func TestEnvFileDelete(t *testing.T) {
 	r.Delete(context.Background(), resource.DeleteRequest{State: state}, &res)
 	if res.Diagnostics.HasError() || len(gone.paths()) != 1 {
 		t.Errorf("gone environment: %v %v", res.Diagnostics, gone.paths())
+	}
+}
+
+// TestEnvFileRoundTripsDollarValues checks the resource round trip of
+// values holding `$`, which Core's export single quotes (no `'` or line
+// break in them) or double quotes (the others): the apply's read-back
+// finds every written value, and a refresh keeps the file as written
+// (no drift), while a value changed outside Terraform still surfaces as
+// Core's rendering of it.
+func TestEnvFileRoundTripsDollarValues(t *testing.T) {
+	written := "# database\nDB_PASSWORD=pa$$word\nTEMPLATE=\"${HOME}/x y\"\nPRICE='$5'\nQUOTE=\"it's $5\"\nPLAIN=plain\n"
+	// Core's export of the same secrets (bin/core/src/env_file.rs
+	// write_value), sorted by name.
+	exported := "# database\nDB_PASSWORD='pa$$word'\nPLAIN=plain\nPRICE='$5'\nQUOTE=\"it's $5\"\nTEMPLATE='${HOME}/x y'\n"
+	handlers := func(export string) map[string]fakeHandler {
+		return map[string]fakeHandler{
+			"/write/UpdateEnvironmentEnvFile": respond(client.EnvFileChanges{
+				Created: []string{"DB_PASSWORD", "PLAIN", "PRICE", "QUOTE", "TEMPLATE"},
+			}),
+			"/read/GetEnvironmentEnvFile": respond(client.EnvFile{EnvFile: export}),
+		}
+	}
+	model := environmentEnvFileModel{
+		Environment: types.StringValue("env_1"), EnvFile: types.StringValue(written), DeleteUnlisted: types.BoolValue(false),
+	}
+
+	// The apply: written, then read back without a "did not stick".
+	fake, c := newFakeCore(t, handlers(exported))
+	created, stored, diags := runCreate(t, &environmentEnvFileResource{baseResource{client: c}}, model)
+	if diags.HasError() || len(diags.Warnings()) > 0 || !stored {
+		t.Fatalf("create: stored %v, %v", stored, diags)
+	}
+	if sent := fake.sent("/write/UpdateEnvironmentEnvFile")["env_file"]; sent != written {
+		t.Errorf("sent env file %q, want the configured one", sent)
+	}
+
+	// A refresh keeps the configured text: the values match.
+	refreshed, protoDiags := refreshThroughServer(t, "cicada_environment_env_file", &environmentEnvFileResource{}, created, handlers(exported))
+	if len(protoDiags) > 0 || refreshed == nil {
+		t.Fatalf("refresh: %v %v", refreshed, protoDiags)
+	}
+	if refreshed.EnvFile.ValueString() != written {
+		t.Errorf("refresh: env file %q, want the written one (no drift)", refreshed.EnvFile.ValueString())
+	}
+
+	// A value changed outside Terraform surfaces as Core renders it.
+	drifted := strings.Replace(exported, "DB_PASSWORD='pa$$word'", "DB_PASSWORD='pa$$word2'", 1)
+	refreshed, protoDiags = refreshThroughServer(t, "cicada_environment_env_file", &environmentEnvFileResource{}, created, handlers(drifted))
+	if len(protoDiags) > 0 || refreshed == nil {
+		t.Fatalf("drift refresh: %v %v", refreshed, protoDiags)
+	}
+	entries, err := parseEnvFile(refreshed.EnvFile.ValueString())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(refreshed.EnvFile.ValueString(), "DB_PASSWORD='pa$$word2'\n") ||
+		envFileByName(entries)["DB_PASSWORD"].value != "pa$$word2" || envFileByName(entries)["TEMPLATE"].value != "${HOME}/x y" {
+		t.Errorf("drift refresh: env file %q", refreshed.EnvFile.ValueString())
 	}
 }

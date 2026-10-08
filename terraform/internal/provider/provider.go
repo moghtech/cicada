@@ -5,14 +5,18 @@ import (
 	"errors"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
+	"time"
 
+	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/provider"
 	"github.com/hashicorp/terraform-plugin-framework/provider/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/moghtech/terraform-provider-cicada/internal/client"
@@ -38,6 +42,8 @@ type providerModel struct {
 	Jwt       types.String `tfsdk:"jwt"`
 	// A signing key's private key.
 	SigningKey types.String `tfsdk:"signing_key"`
+	// How long a request may take, in seconds.
+	RequestTimeoutSecs types.Int64 `tfsdk:"request_timeout_secs"`
 }
 
 func (p *cicadaProvider) Metadata(_ context.Context, _ provider.MetadataRequest, res *provider.MetadataResponse) {
@@ -51,7 +57,7 @@ func (p *cicadaProvider) Schema(_ context.Context, _ provider.SchemaRequest, res
 			"devices, keys and users through the Cicada Core API.\n\n" +
 			"Authenticate with one of an API key pair or a signing key (both created on the user profile " +
 			"page) or a JWT. Every option can also be set through the environment: `CICADA_ADDRESS`, " +
-			"`CICADA_API_KEY`, `CICADA_API_SECRET`, `CICADA_JWT`, `CICADA_SIGNING_KEY` " +
+			"`CICADA_API_KEY`, `CICADA_API_SECRET`, `CICADA_JWT`, `CICADA_SIGNING_KEY`, `CICADA_REQUEST_TIMEOUT_SECS` " +
 			"(an empty value in the provider block counts as unset). The kind of " +
 			"credential set in the provider block wins over the environment's other kinds (a `CICADA_JWT` in " +
 			"the environment does not replace a configured `api_key`, nor `CICADA_API_KEY` a configured " +
@@ -91,6 +97,19 @@ func (p *cicadaProvider) Schema(_ context.Context, _ provider.SchemaRequest, res
 					"pair or a JWT. Env: `CICADA_SIGNING_KEY`.",
 				Optional:  true,
 				Sensitive: true,
+			},
+			"request_timeout_secs": schema.Int64Attribute{
+				MarkdownDescription: "How long a request to Core may take, its response included, in seconds " +
+					"(`0` counts as unset). Defaults to 60. Core answers some writes only after long inline work, " +
+					"so raise it for big repositories or many records: creating a sourced `cicada_filesystem` or " +
+					"changing its source (a clone and a full sync), updating a `cicada_filesystem_provider` " +
+					"(which resyncs every filesystem it sources), and changing a filesystem's or an " +
+					"environment's `encryption_key` (which rotates every file or secret under it). A request " +
+					"that times out may still complete in Core: a create then leaves a record Terraform did not " +
+					"record, which the next apply's create collides with (`409`), so import it. " +
+					"Env: `CICADA_REQUEST_TIMEOUT_SECS`.",
+				Optional:   true,
+				Validators: []validator.Int64{int64validator.AtLeast(0)},
 			},
 		},
 	}
@@ -176,6 +195,36 @@ func resolveCredentials(cfg providerModel, getenv func(string) string, diags *di
 	return c
 }
 
+// resolveRequestTimeout resolves `request_timeout_secs` like the other
+// settings: the provider block, else CICADA_REQUEST_TIMEOUT_SECS, else
+// client.DefaultTimeout. 0 counts as unset (a module passing a
+// variable defaulting to 0 has not set it).
+func resolveRequestTimeout(v types.Int64, getenv func(string) string, diags *diag.Diagnostics) time.Duration {
+	if v.IsUnknown() {
+		diags.AddAttributeError(path.Root("request_timeout_secs"), "Unknown provider configuration",
+			"The provider cannot be configured with an unknown value for request_timeout_secs. Set it "+
+				"statically or through the CICADA_REQUEST_TIMEOUT_SECS environment variable.")
+		return 0
+	}
+	if secs := v.ValueInt64(); secs > 0 {
+		return time.Duration(secs) * time.Second
+	}
+	env := strings.TrimSpace(getenv("CICADA_REQUEST_TIMEOUT_SECS"))
+	if env == "" {
+		return client.DefaultTimeout
+	}
+	secs, err := strconv.ParseInt(env, 10, 64)
+	if err != nil || secs < 0 {
+		diags.AddError("Invalid CICADA_REQUEST_TIMEOUT_SECS",
+			"CICADA_REQUEST_TIMEOUT_SECS must be a whole number of seconds, eg. 600.")
+		return 0
+	}
+	if secs == 0 {
+		return client.DefaultTimeout
+	}
+	return time.Duration(secs) * time.Second
+}
+
 func (p *cicadaProvider) Configure(ctx context.Context, req provider.ConfigureRequest, res *provider.ConfigureResponse) {
 	var cfg providerModel
 	res.Diagnostics.Append(req.Config.Get(ctx, &cfg)...)
@@ -184,6 +233,7 @@ func (p *cicadaProvider) Configure(ctx context.Context, req provider.ConfigureRe
 	}
 
 	creds := resolveCredentials(cfg, os.Getenv, &res.Diagnostics)
+	timeout := resolveRequestTimeout(cfg.RequestTimeoutSecs, os.Getenv, &res.Diagnostics)
 	if res.Diagnostics.HasError() {
 		return
 	}
@@ -207,6 +257,7 @@ func (p *cicadaProvider) Configure(ctx context.Context, req provider.ConfigureRe
 		ApiSecret:  creds.apiSecret,
 		Jwt:        creds.jwt,
 		SigningKey: creds.signingKey,
+		Timeout:    timeout,
 	})
 	if err != nil {
 		res.Diagnostics.AddError("Invalid provider configuration", err.Error())

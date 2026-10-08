@@ -13,6 +13,9 @@ type Filesystem struct {
 	// Nodes still encrypted under a key other than EncryptionKey:
 	// nonzero marks an unfinished / failed key rotation.
 	UnrotatedNodes int64 `json:"unrotated_nodes"`
+	// Whether the caller can write to the filesystem (its grants, or
+	// admin). Derived per caller: exposed on the data source only.
+	Write bool `json:"write"`
 	// The source: `Provider` + `Repo` are set together; nil
 	// `Provider` means a local (hand-managed) filesystem. Repo is
 	// the git repository path, or the remote filesystem (id or name)
@@ -125,10 +128,30 @@ type Device struct {
 	// Which agent holds the connection: nil is Periphery,
 	// "cicada_loader" an application loading its configuration
 	// in-process.
-	Agent      *string `json:"agent"`
-	LastSeenAt *string `json:"last_seen_at"`
-	CreatedAt  string  `json:"created_at"`
-	UpdatedAt  string  `json:"updated_at"`
+	Agent *string `json:"agent"`
+	// The mounts the connected device declared. Live state, not
+	// persisted: empty while disconnected.
+	Mounts     []DeviceMount `json:"mounts"`
+	LastSeenAt *string       `json:"last_seen_at"`
+	CreatedAt  string        `json:"created_at"`
+	UpdatedAt  string        `json:"updated_at"`
+}
+
+// DeviceMount is one mount a connected device declared.
+type DeviceMount struct {
+	// The mounted filesystem (id or name), nil for an environment
+	// mount.
+	Filesystem *string `json:"filesystem"`
+	// The environments (id or path, in application order) the mount
+	// interpolates with, or serves as an env file / secret directory.
+	Environments []string `json:"environments"`
+	// `Tmpfs`, `Fuse`, `EnvFile`, `SecretDir` or `Loader`.
+	Kind string `json:"kind"`
+	// The mountpoint on the device (a cicada path, or `.env`, for a
+	// `Loader`).
+	Mountpoint string `json:"mountpoint"`
+	// Whether the mount pushes local changes back to Core.
+	Rw bool `json:"rw"`
 }
 
 type EncryptionKey struct {
@@ -153,6 +176,10 @@ type EncryptionKey struct {
 	// Cicada Cores wrap their master keys under it. Survives the
 	// archive.
 	Kms bool `json:"kms"`
+	// Whether the key loads by itself after a Core restart: false for
+	// a Memory key, and for an External key whose provider chain ends
+	// at a Memory key (or runs through an archived one).
+	SelfLoading bool `json:"self_loading"`
 	// Archive timestamp: non-nil marks a soft-deleted record
 	// (Cicada archives before delete).
 	Archived  *string `json:"archived"`
@@ -257,14 +284,23 @@ type CreateOnboardingKeyResponse struct {
 }
 
 type User struct {
-	Id            string   `json:"id"`
-	Username      string   `json:"username"`
-	Avatar        string   `json:"avatar"`
-	Enabled       bool     `json:"enabled"`
-	Groups        []string `json:"groups"`
-	Admin         bool     `json:"admin"`
-	SuperAdmin    bool     `json:"super_admin"`
-	CidrWhitelist []string `json:"cidr_whitelist"`
+	Id       string `json:"id"`
+	Username string `json:"username"`
+	Avatar   string `json:"avatar"`
+	Enabled  bool   `json:"enabled"`
+	// Whether the user has a password set (never the password).
+	Password bool `json:"password"`
+	// The external logins linked to the user.
+	ExternalLogins []ExternalLogin `json:"external_logins"`
+	// Whether the user is enrolled in passkey / TOTP 2FA.
+	Passkey bool `json:"passkey"`
+	Totp    bool `json:"totp"`
+	// Whether the user's external logins skip 2FA.
+	ExternalSkip2fa bool     `json:"external_skip_2fa"`
+	Groups          []string `json:"groups"`
+	Admin           bool     `json:"admin"`
+	SuperAdmin      bool     `json:"super_admin"`
+	CidrWhitelist   []string `json:"cidr_whitelist"`
 	// Set on the user of a workload identity rule, nil on every
 	// other user.
 	Workload  *UserWorkload `json:"workload"`
@@ -282,6 +318,27 @@ type UserWorkload struct {
 	IssuerId string `json:"issuer_id"`
 	// The id of the rule within the issuer.
 	RuleId string `json:"rule_id"`
+	// The subject (`sub`) of the latest token exchanged for the user.
+	LastSubject string `json:"last_subject"`
+}
+
+// ExternalLogin is a login provider link of a user.
+type ExternalLogin struct {
+	Id string `json:"id"`
+	// The auth id of the login provider: a stored provider's, or the
+	// reserved id (`oidc` / `github` / `google`) of a Core config one.
+	ProviderId string `json:"provider_id"`
+	// `Oidc`, `Github` or `Google`.
+	Kind string `json:"kind"`
+	// The user's id at the provider.
+	ExternalId string `json:"external_id"`
+	// The groups the login mapped onto the user (OIDC group mapping).
+	Groups []string `json:"groups"`
+	// Whether the provider had the user in its admin groups on the
+	// latest login.
+	Admin     bool   `json:"admin"`
+	CreatedAt string `json:"created_at"`
+	UpdatedAt string `json:"updated_at"`
 }
 
 type Environment struct {

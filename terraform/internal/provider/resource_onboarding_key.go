@@ -98,8 +98,9 @@ func (r *onboardingKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"name": schema.StringAttribute{
-				MarkdownDescription: "The name of the onboarding key.",
+				MarkdownDescription: "The name of the onboarding key. Must be unique. At most 255 bytes.",
 				Required:            true,
+				Validators:          []validator.String{noSurroundingSpace, maxBytes(maxNameBytes)},
 			},
 			"private_key": schema.StringAttribute{
 				MarkdownDescription: "The onboarding private key, an Ed25519 key. If omitted, Cicada generates one " +
@@ -107,10 +108,16 @@ func (r *onboardingKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 					"Ed25519 seed itself (it is not PKCS#8, and is passed on as it is). A key of your own is given " +
 					"in that raw form too (up to 32 characters, used as the seed), or as PKCS#8 (PEM or base64 " +
 					"DER) of an Ed25519 key. Cicada stores only the public key.",
-				Optional:      true,
-				Computed:      true,
-				Sensitive:     true,
-				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace(), stringplanmodifier.UseStateForUnknown()},
+				Optional:  true,
+				Computed:  true,
+				Sensitive: true,
+				// UseStateForUnknown first: the framework plans an omitted
+				// (generated) key as unknown on any change, which
+				// RequiresReplace would take for a new key.
+				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown(), stringplanmodifier.RequiresReplace()},
+				// Core generates a key for a blank one, which the planned
+				// value would then contradict.
+				Validators: []validator.String{notBlank{omit: "leave it out to have Cicada generate the key"}},
 			},
 			"public_key": schema.StringAttribute{
 				MarkdownDescription: "The public key (Ed25519, as the base64 of its SPKI der), which onboarding " +
@@ -126,12 +133,19 @@ func (r *onboardingKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 			},
 			"expires": schema.Int64Attribute{
 				MarkdownDescription: "Expiry as a unix timestamp in milliseconds (kept to the second). " +
-					"`0` (default) means no expiry. Cannot be changed after creation.",
-				Optional:      true,
-				Computed:      true,
-				Default:       int64default.StaticInt64(0),
-				PlanModifiers: []planmodifier.Int64{int64planmodifier.RequiresReplace()},
-				Validators:    []validator.Int64{int64validator.AtLeast(0)},
+					"`0` (default) means no expiry. Cannot be changed after creation: a configured different " +
+					"value (`0` included) replaces the key, while leaving it out keeps the stored expiry " +
+					"(eg. on an imported key).",
+				Optional: true,
+				Computed: true,
+				// No default (an omitted value creates the key without an
+				// expiry): an omitted value plans the stored one, so an
+				// import never plans a replacement over it.
+				PlanModifiers: []planmodifier.Int64{
+					int64planmodifier.UseStateForUnknown(),
+					int64planmodifier.RequiresReplaceIfConfigured(),
+				},
+				Validators: []validator.Int64{int64validator.AtLeast(0)},
 			},
 			"expires_at": schema.StringAttribute{
 				MarkdownDescription: "Expiry time (ISO 8601), or null for no expiry.",
@@ -144,6 +158,7 @@ func (r *onboardingKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 				Optional:            true,
 				Computed:            true,
 				Default:             setdefault.StaticValue(emptyStringSet()),
+				Validators:          groupsValidators(),
 			},
 			"cidr_whitelist": schema.SetAttribute{
 				MarkdownDescription: "Source ip whitelist: CIDR ranges (`10.0.0.0/8`) or bare ips from which " +

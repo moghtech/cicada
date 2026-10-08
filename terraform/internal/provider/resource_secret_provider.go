@@ -106,9 +106,13 @@ func (r *secretProviderResource) Schema(_ context.Context, _ resource.SchemaRequ
 			"something changed) — see the Credential permissions section of the Secrets docs. Barbican " +
 			"needs nothing beyond its standard list + payload read access.\n\n" +
 			"Creating the provider verifies the credential against the remote store (a `Cicada` provider " +
-			"also on every update carrying the credential or changing its endpoint or `credential_id` — " +
-			"an inline `credential` is sent with every update — and never accepts this Core's own " +
-			"address), so the store must be reachable from Cicada Core at apply time. Only " +
+			"also on every update carrying the credential or changing its endpoint or `credential_id`, " +
+			"and never accepts this Core's own address), so the store must be reachable from Cicada " +
+			"Core at apply time. The inline `credential` is write-only, so an update only sends it when " +
+			"it or the endpoint (or a `Cicada` provider's `credential_id`) changes, or on the switch from " +
+			"`token_path`: a credential changed outside Terraform is not restored by unrelated updates. A " +
+			"new `encryption_key` alone moves the stored credential onto it " +
+			"(`UpdateSecretProviderEncryptionKey`) without sending or verifying it. Only " +
 			"`kind` forces a replacement; everything else updates in place (updates drop cached values). " +
 			"A destroy archives the provider: resolution through its mappings is suspended, but the " +
 			"mappings keep their environment claims until the provider is permanently deleted from the " +
@@ -122,6 +126,7 @@ func (r *secretProviderResource) Schema(_ context.Context, _ resource.SchemaRequ
 			"name": schema.StringAttribute{
 				MarkdownDescription: "The name of the secret provider. Must be unique.",
 				Required:            true,
+				Validators:          []validator.String{noSurroundingSpace},
 			},
 			"kind": schema.StringAttribute{
 				MarkdownDescription: "`Vault` (also OpenBao), `Barbican` or `Cicada` (another Cicada Core).",
@@ -178,8 +183,10 @@ func (r *secretProviderResource) Schema(_ context.Context, _ resource.SchemaRequ
 			},
 			"encryption_key": schema.StringAttribute{
 				MarkdownDescription: "The encryption key (`enckey_...`) `credential` is encrypted under. " +
-					"Defaults to the last created key. Only valid with `credential`; null when `token_path` " +
-					"is used.",
+					"Defaults to the key the credential already rests under, else the default encryption key (the " +
+					"one with `default = true`, else the most recently created). Only valid with `credential`; null when `token_path` " +
+					"is used. Changing it alone moves the stored credential onto the new key " +
+					"(`UpdateSecretProviderEncryptionKey`) without sending it.",
 				Optional: true,
 				Computed: true,
 				Validators: []validator.String{
@@ -204,7 +211,7 @@ func (r *secretProviderResource) Schema(_ context.Context, _ resource.SchemaRequ
 			},
 			"cache_ttl_secs": schema.Int64Attribute{
 				MarkdownDescription: "How long fetched values are served from the Cicada Core memory cache " +
-					"before being fetched again, in seconds (`0` or more). Defaults to `120`.",
+					"before being fetched again, in seconds (`0` or more). Defaults to `120`." + keptWhenRemoved,
 				Optional:      true,
 				Computed:      true,
 				PlanModifiers: []planmodifier.Int64{int64planmodifier.UseStateForUnknown()},
@@ -313,22 +320,63 @@ func (r *secretProviderResource) Update(ctx context.Context, req resource.Update
 	if res.Diagnostics.HasError() {
 		return
 	}
+	var provider client.SecretProvider
+	requests := providerRequests{
+		what: "secret provider", update: "UpdateSecretProvider", move: "UpdateSecretProviderEncryptionKey",
+		id: state.Id.ValueString(), moveTo: secretProviderCredentialMove(&plan, &state),
+		body: secretProviderUpdateBody(&plan, &state), noop: secretProviderUpdateBody(&state, &state),
+	}
+	if !requests.send(ctx, r.client, &provider, func() {
+		moved := state
+		moved.fromApi(&provider)
+		res.Diagnostics.Append(res.State.Set(ctx, &moved)...)
+	}, &res.Diagnostics) {
+		return
+	}
+	plan.fromApi(&provider)
+	res.Diagnostics.Append(res.State.Set(ctx, &plan)...)
+}
+
+// secretProviderCredentialMove is the encryption key an update moves
+// the stored inline credential onto through
+// UpdateSecretProviderEncryptionKey, "" when it sends the credential
+// itself or leaves it alone: a new `encryption_key` with the
+// credential, its target and its source unchanged (see
+// movedCredentialKey).
+func secretProviderCredentialMove(plan, state *secretProviderModel) string {
+	unchanged := !plan.Credential.IsNull() && plan.Credential.Equal(state.Credential) && state.TokenPath.IsNull() &&
+		!credentialReentered(plan.target(), state.target()) && plan.CredentialId.Equal(state.CredentialId)
+	return movedCredentialKey(plan.EncryptionKey, state.EncryptionKey, unchanged)
+}
+
+// secretProviderUpdateBody is the UpdateSecretProvider body for a plan
+// over the prior state.
+func secretProviderUpdateBody(plan, state *secretProviderModel) map[string]any {
 	body := map[string]any{
 		"id":             state.Id.ValueString(),
 		"name":           plan.Name.ValueString(),
 		"endpoint":       plan.Endpoint.ValueString(),
 		"cache_ttl_secs": optInt64(plan.CacheTtlSecs),
 	}
-	// Exactly one credential source is set (schema validated). The
-	// API treats each as a switch to that source, so re-sending the
-	// planned credential keeps the stored one in sync and applies
-	// source / key changes.
+	// Exactly one credential source is set (schema validated), and the
+	// API treats each as a switch to that source. The source travels
+	// when it changes, and as the re-entry a new endpoint (or Cicada
+	// api key / auth mode) needs (credentialReentered).
+	reentered := credentialReentered(plan.target(), state.target())
 	if !plan.Credential.IsNull() {
-		body["credential"] = plan.Credential.ValueString()
-		// `encryption_key` may only accompany `credential`.
-		body["encryption_key"] = optString(plan.EncryptionKey)
-	} else if secretProviderRepointed(&plan, &state) || secretProviderRekeyed(&plan, &state) ||
-		!plan.TokenPath.Equal(state.TokenPath) || !state.EncryptionKey.IsNull() {
+		// The credential is write-only: state holds the one last sent
+		// (none after an import, so the configured one is sent once).
+		// It also travels on the switch from `token_path`. A new key
+		// alone moves the stored credential instead
+		// (secretProviderCredentialMove); with the credential or its
+		// target changing too, the key goes along with it
+		// (`encryption_key` may only accompany `credential`).
+		if secretProviderCredentialMove(plan, state) == "" && (reentered || !plan.Credential.Equal(state.Credential) ||
+			!plan.EncryptionKey.Equal(state.EncryptionKey) || !state.TokenPath.IsNull()) {
+			body["credential"] = plan.Credential.ValueString()
+			body["encryption_key"] = optString(plan.EncryptionKey)
+		}
+	} else if reentered || !plan.TokenPath.Equal(state.TokenPath) || !state.EncryptionKey.IsNull() {
 		// `token_path` only travels when it changes, to switch off a
 		// stored inline credential (state holds its key), or as the
 		// credential re-entry a new endpoint (or Cicada api key / auth
@@ -350,35 +398,13 @@ func (r *secretProviderResource) Update(ctx context.Context, req resource.Update
 	if !plan.CredentialId.Equal(state.CredentialId) {
 		body["credential_id"] = plan.CredentialId.ValueString()
 	}
-	var provider client.SecretProvider
-	if err := r.client.Write(ctx, "UpdateSecretProvider", body, &provider); err != nil {
-		res.Diagnostics.AddError("Failed to update secret provider", err.Error())
-		return
-	}
-	plan.fromApi(&provider)
-	res.Diagnostics.Append(res.State.Set(ctx, &plan)...)
+	return body
 }
 
-// secretProviderRepointed reports whether an update changes where the
-// credential is sent: `endpoint`, or a `Barbican` provider's Keystone
-// `auth_endpoint` (the application credential secret goes there).
-// Core refuses an endpoint change on a provider holding a credential
-// unless the same request carries the credential again, so the stored
-// one never reaches the new endpoint: the update then re-sends the
-// configured source. An inline `credential` always travels anyway; a
-// `token_path` counts only from a super-admin key, even unchanged.
-func secretProviderRepointed(plan, state *secretProviderModel) bool {
-	return !plan.Endpoint.Equal(state.Endpoint) ||
-		(plan.Kind.ValueString() == "Barbican" && !plan.AuthEndpoint.Equal(state.AuthEndpoint))
-}
-
-// secretProviderRekeyed reports whether an update changes a `Cicada`
-// provider's `credential_id`: another remote api key, or the auth mode
-// (set: api key, null: signing key). The stored credential belongs to
-// the old key or mode, so Core refuses the change unless the same
-// request carries the credential again, as for a new endpoint.
-func secretProviderRekeyed(plan, state *secretProviderModel) bool {
-	return plan.Kind.ValueString() == "Cicada" && !plan.CredentialId.Equal(state.CredentialId)
+// target is where the provider's stored credential goes (see
+// credentialReentered).
+func (m *secretProviderModel) target() providerTarget {
+	return providerTarget{m.Kind.ValueString(), m.Endpoint, m.AuthEndpoint, m.CredentialId}
 }
 
 func (r *secretProviderResource) Delete(ctx context.Context, req resource.DeleteRequest, res *resource.DeleteResponse) {

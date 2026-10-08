@@ -77,11 +77,12 @@ func (r *environmentResource) Schema(_ context.Context, _ resource.SchemaRequest
 			"carries the old value in that apply and the next plan reports it changed outside Terraform. " +
 			"Reference child environments by `id` where the value matters within the apply, and record " +
 			"the new paths with `apply -refresh-only` (or the next apply) after such a change.\n\n" +
-			"A destroy archives an active environment (restorable in the Cicada UI); destroying it again " +
-			"deletes it permanently along with its secrets and mappings. Cicada refuses (409) to archive " +
-			"an environment that still has active children, and to delete one permanently while any " +
-			"child remains; the destroy fails and the resource stays in state, so destroy the children " +
-			"first (children referencing this resource's `id` are ordered first by Terraform anyway).",
+			"A destroy archives the environment (restorable in the Cicada UI). An archived environment " +
+			"reads as gone, so Terraform never deletes it permanently: purge it, with its secrets and " +
+			"mappings, from the Archive page or with a second delete through the API. Cicada refuses " +
+			"(409) to archive an environment that still has active children; the destroy fails and the " +
+			"resource stays in state, so destroy the children first (children referencing this " +
+			"resource's `id` are ordered first by Terraform anyway).",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				MarkdownDescription: "The environment id (`env_...`).",
@@ -95,7 +96,7 @@ func (r *environmentResource) Schema(_ context.Context, _ resource.SchemaRequest
 					"path component (not empty, not `.` / `..`, no `/` or NUL), without the separators of the " +
 					"environment list / spec grammars (`+`, `,`, `&`, `|`, `;`, `?`, `=`, line breaks). At most 255 bytes.",
 				Required:   true,
-				Validators: []validator.String{noSurroundingSpace, maxBytes(maxNameBytes)},
+				Validators: []validator.String{noSurroundingSpace, maxBytes(maxNameBytes), environmentNameRules},
 			},
 			"parent": schema.StringAttribute{
 				MarkdownDescription: "The parent environment id (`env_...`), typically " +
@@ -113,9 +114,13 @@ func (r *environmentResource) Schema(_ context.Context, _ resource.SchemaRequest
 					"`name` and `parent`. Interpolation requests (`cicada_node` with `environments`), the " +
 					"`cicada_secret` / `cicada_environment` data sources and the Vault compatible API " +
 					"address environments by path. Renaming or moving an ancestor changes it too, which " +
-					"state only picks up on the next refresh (reference the `id` where that matters).",
-				Computed:      true,
-				PlanModifiers: []planmodifier.String{useStateUnlessChanged{deps: []string{"name", "parent"}}},
+					"state only picks up on the next refresh (reference the `id` where that matters). " +
+					"Unknown in the plan of any update of the environment, since an ancestor changed in " +
+					"the same apply changes it.",
+				// No plan modifier: planned from state, the update answering
+				// the path an ancestor's rename gave it would contradict the
+				// plan. Unchanged, the plan keeps it.
+				Computed: true,
 			},
 			"description": schema.StringAttribute{
 				MarkdownDescription: "An optional description.",

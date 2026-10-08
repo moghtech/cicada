@@ -113,7 +113,7 @@ func (r *filesystemFolderResource) Schema(_ context.Context, _ resource.SchemaRe
 			"permissions": schema.MapAttribute{
 				MarkdownDescription: "Unix permission bits per path, in octal notation, eg. " +
 					"`{ \"run.sh\" = \"0755\" }`. Paths must also be in `files`. Files without an " +
-					"entry get (and are reset to) the default, `0644`.",
+					"entry get (and are reset to) no perm, which tmpfs mounts deliver as `0600`.",
 				Optional:    true,
 				ElementType: types.StringType,
 				Validators: []validator.Map{
@@ -133,9 +133,7 @@ func (r *filesystemFolderResource) Schema(_ context.Context, _ resource.SchemaRe
 					// No explicit `Inherit`: it is the reset-to default, and
 					// the server cannot tell an explicit one from none, so an
 					// entry saying it could never round trip.
-					mapvalidator.ValueStringsAre(stringvalidator.OneOf(
-						"Brackets", "CurlyBrackets", "EnvVar", "Disabled",
-					)),
+					mapvalidator.ValueStringsAre(stringvalidator.OneOf(explicitInterpolationModes...)),
 				},
 			},
 			"delete_unlisted": schema.BoolAttribute{

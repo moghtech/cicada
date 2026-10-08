@@ -18,9 +18,10 @@ import (
 )
 
 var (
-	_ resource.Resource                = &environmentEnvFileResource{}
-	_ resource.ResourceWithConfigure   = &environmentEnvFileResource{}
-	_ resource.ResourceWithImportState = &environmentEnvFileResource{}
+	_ resource.Resource                   = &environmentEnvFileResource{}
+	_ resource.ResourceWithConfigure      = &environmentEnvFileResource{}
+	_ resource.ResourceWithImportState    = &environmentEnvFileResource{}
+	_ resource.ResourceWithValidateConfig = &environmentEnvFileResource{}
 )
 
 func newEnvironmentEnvFileResource() resource.Resource { return &environmentEnvFileResource{} }
@@ -152,6 +153,33 @@ func (r *environmentEnvFileResource) read(ctx context.Context, environment strin
 		return nil, fmt.Errorf("failed to parse the environment's env file: %w", err)
 	}
 	return entries, nil
+}
+
+// ValidateConfig parses a known `env_file` at plan time, with the
+// names Core refuses only when it writes the secrets (CreateSecret's
+// `:` rule, the 1024 byte cap), so a bad file fails before anything is
+// written. The errors never repeat a value.
+func (r *environmentEnvFileResource) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, res *resource.ValidateConfigResponse) {
+	var envFile types.String
+	res.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("env_file"), &envFile)...)
+	if res.Diagnostics.HasError() || envFile.IsNull() || envFile.IsUnknown() {
+		return
+	}
+	entries, err := parseEnvFile(envFile.ValueString())
+	if err != nil {
+		res.Diagnostics.AddAttributeError(path.Root("env_file"), "Invalid env file", err.Error())
+		return
+	}
+	for _, entry := range entries {
+		problem := secretNameRules.problem(entry.name)
+		if problem == "" && len(entry.name) > maxSecretNameBytes {
+			problem = fmt.Sprintf("A secret name must be at most %d bytes long.", maxSecretNameBytes)
+		}
+		if problem != "" {
+			res.Diagnostics.AddAttributeError(path.Root("env_file"), "Invalid secret name in env file",
+				fmt.Sprintf("%q: %s", entry.name, problem))
+		}
+	}
 }
 
 func (r *environmentEnvFileResource) Create(ctx context.Context, req resource.CreateRequest, res *resource.CreateResponse) {

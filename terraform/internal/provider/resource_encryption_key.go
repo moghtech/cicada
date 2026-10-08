@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
 	"strings"
 
@@ -24,6 +25,7 @@ var (
 	_ resource.Resource                = &encryptionKeyResource{}
 	_ resource.ResourceWithConfigure   = &encryptionKeyResource{}
 	_ resource.ResourceWithImportState = &encryptionKeyResource{}
+	_ resource.ResourceWithModifyPlan  = &encryptionKeyResource{}
 )
 
 func newEncryptionKeyResource() resource.Resource { return &encryptionKeyResource{} }
@@ -92,12 +94,13 @@ func isExternalKeyKind(kind string) bool {
 
 // inferExternalKind lets `kind` be omitted when `key_provider` is
 // set: a key on a provider can only be `External`. It only infers at
-// creation; an existing key keeps the kind in state (which the
-// framework has already copied into the plan), its kind being fixed,
-// so `key_provider` appearing on a non-External key is refused here
-// at plan time — without the explicit `kind = "External"` (a
-// replacement) the update could not apply it. A `Default` cannot do
-// this: it does not see the rest of the config.
+// creation; an existing key keeps the kind in state, its kind being
+// fixed (planned here: on any change the framework plans the omitted
+// computed `kind` as unknown, which RequiresReplace would take for a
+// new kind), so `key_provider` appearing on a non-External key is
+// refused here at plan time — without the explicit `kind = "External"`
+// (a replacement) the update could not apply it. A `Default` cannot
+// do this: it does not see the rest of the config.
 type inferExternalKind struct{}
 
 func (inferExternalKind) Description(context.Context) string {
@@ -128,7 +131,9 @@ func (inferExternalKind) PlanModifyString(ctx context.Context, req planmodifier.
 			res.Diagnostics.AddAttributeError(path.Root("key_provider"), "Key provider is only valid for External encryption keys",
 				fmt.Sprintf("The key is a `%s` key, and a key's kind is fixed: set `kind = \"External\"` explicitly to replace it with an `External` key on this provider.",
 					req.StateValue.ValueString()))
+			return
 		}
+		res.PlanValue = req.StateValue
 		return
 	}
 	if !keyProviderSet {
@@ -147,7 +152,8 @@ func (r *encryptionKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 	res.Schema = schema.Schema{
 		MarkdownDescription: "A Cicada encryption key. Node and secret data is envelope encrypted under a master key.\n\n" +
 			"- `Memory` keys are held in memory only and must be initialized through the API " +
-			"(`InitializeEncryptionKey`) after every Cicada Core restart.\n" +
+			"(`InitializeEncryptionKey`, or Initialize on the key's page) after every Cicada Core restart, " +
+			"with their material: `key`, required at creation (see `key`).\n" +
 			"- `Disk` keys are loaded from a base64 encoded key file on the Cicada Core host, at `path`. " +
 			"If the file does not exist it is created with the (generated or provided) key. Setting or " +
 			"changing a `Disk` key's `path` needs a **super-admin** key (403 otherwise), so creating a " +
@@ -198,6 +204,7 @@ func (r *encryptionKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 			"name": schema.StringAttribute{
 				MarkdownDescription: "The name of the encryption key. Must be unique.",
 				Required:            true,
+				Validators:          []validator.String{noSurroundingSpace},
 			},
 			"kind": schema.StringAttribute{
 				MarkdownDescription: "`Memory`, `Disk`, `Database` or `External` (a key living in the KMS of a " +
@@ -216,22 +223,30 @@ func (r *encryptionKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 			"cipher": schema.StringAttribute{
 				MarkdownDescription: "The AEAD cipher new data under the key is encrypted with: `XChaCha20Poly1305` " +
 					"(the default) or `Aes256Gcm`. Changeable in place: existing data keeps the cipher it was written " +
-					"with (recorded on each ciphertext) until its envelope is rotated.",
+					"with (recorded on each ciphertext) until its envelope is rotated." + keptWhenRemoved,
 				Optional:      true,
 				Computed:      true,
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
-				Validators:    []validator.String{stringvalidator.OneOf("XChaCha20Poly1305", "Aes256Gcm")},
+				Validators:    []validator.String{stringvalidator.OneOf(encryptionKeyCiphers...)},
 			},
 			"key": schema.StringAttribute{
-				MarkdownDescription: "`Disk` / `Database` / `External` kinds only: the base64url encoded 32 byte master key. " +
-					"If omitted, one is generated. For `Disk` keys, and `External` keys on a `Vault` " +
+				MarkdownDescription: "The 32 byte master key, base64url encoded (padded or unpadded; checked at plan time). " +
+					"**Required to create a `Memory` key**, whose material lives only in Core's memory: it is " +
+					"what initializes the key after every Core restart, so keep it where you can reach it then " +
+					"(it is also kept, sensitive, in the state). Generate it with a `random_bytes` resource of " +
+					"`length = 32`, converted to the base64url alphabet: " +
+					"`replace(replace(random_bytes.<name>.base64, \"+\", \"-\"), \"/\", \"_\")`. " +
+					"If omitted on the other kinds, one is generated. For `Disk` keys, and `External` keys on a `Vault` " +
 					"provider, it is only used when the key file / KV secret does not exist yet; on a " +
 					"`Barbican` or `Cicada` provider it is stored / wrapped as is. " +
 					"Refused for `External` keys on an `OvhKms` provider (the key is generated inside the KMS; " +
-					"migrate existing data with key rotation instead). The key is never read back from the API.",
+					"migrate existing data with key rotation instead). The key is never read back from the API, " +
+					"and Terraform does not keep the copy of a generated key Core returns at creation (an " +
+					"`External` key's disaster-recovery copy): set `key` to hold one.",
 				Optional:      true,
 				Sensitive:     true,
 				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
+				Validators:    []validator.String{masterKey{}},
 			},
 			"path": schema.StringAttribute{
 				MarkdownDescription: "`Disk` kind (required): path to the base64 encoded key file " +
@@ -242,7 +257,10 @@ func (r *encryptionKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 					"`key_provider`'s KMS, required on a `Vault` provider and refused on " +
 					"`OvhKms` / `Barbican` / `Cicada` (which have no location to name). `Vault` provider: the KV v2 location " +
 					"(`mount/sub/path`) to hold the key. If a secret with a `key` field already exists " +
-					"there, the key is loaded from it, otherwise the key is written to it. The location " +
+					"there, the key is loaded from it, which needs a **super-admin** key (the create returns " +
+					"that existing key's material), otherwise the key is written to it (create-only: " +
+					"a secret without a `key` field, or with a deleted current version, is never written " +
+					"over and fails the create). The location " +
 					"of an `External` key is fixed at creation and never read back from the API: changing " +
 					"it replaces the key.",
 				Optional:   true,
@@ -266,7 +284,9 @@ func (r *encryptionKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 					"omitted. Can be changed in place to another provider of the same kind " +
 					"(eg. the same Vault reached through a different credential; a `Cicada` key's wrapped blob " +
 					"only unwraps at the remote key that wrapped it, so the new provider must reach the same " +
-					"remote Core); the key's location on the KMS is unchanged.",
+					"remote Core); the key's location on the KMS is unchanged. Changing it needs a " +
+					"**super-admin** key (403 otherwise), since every load of the key goes through its " +
+					"provider, which is handed the key's location (or wrapped material).",
 				Optional:   true,
 				Validators: []validator.String{noSurroundingSpace},
 			},
@@ -325,8 +345,9 @@ func (r *encryptionKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 					"data rests under. Any number of keys may hold the flag, and it survives the archive " +
 					"(wrap / unwrap refuse an archived key, and resume on restore). Unsetting it cuts the " +
 					"Cores wrapped under the key off: their keys stop loading. Changing it needs a " +
-					"**super-admin** key, so other updates leave it out; like `default` and `app`, a flag " +
-					"changed outside Terraform is taken back by the next apply.",
+					"**super-admin** key, so other updates leave it out, and so does destroying a flagged " +
+					"key (archiving it pauses those Cores); like `default` and `app`, a flag changed outside " +
+					"Terraform is taken back by the next apply.",
 				Optional: true,
 				Computed: true,
 				Default:  booldefault.StaticBool(false),
@@ -353,6 +374,88 @@ func (r *encryptionKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 	}
 }
 
+// masterKey checks a configured `key` the way Core decodes it
+// (decode_master_key): a 32 byte key, base64url encoded, padded or
+// unpadded, surrounding whitespace ignored. A blank value is no key
+// (Core generates one, which ModifyPlan refuses for a `Memory` key).
+// The key is sensitive: no refusal repeats any of it.
+type masterKey struct{}
+
+func (masterKey) Description(context.Context) string {
+	return "must be a 32 byte key, base64url encoded (padded or unpadded)"
+}
+
+func (v masterKey) MarkdownDescription(ctx context.Context) string {
+	return v.Description(ctx)
+}
+
+func (v masterKey) ValidateString(ctx context.Context, req validator.StringRequest, res *validator.StringResponse) {
+	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
+		return
+	}
+	key := strings.TrimSpace(req.ConfigValue.ValueString())
+	if key == "" || validMasterKey(key) {
+		return
+	}
+	res.Diagnostics.AddAttributeError(req.Path, "Invalid encryption key material",
+		"`key` "+v.Description(ctx)+": the alphabet has `-` and `_` where standard base64 has `+` and `/`. "+
+			"From a `random_bytes` resource of `length = 32`: "+
+			"`replace(replace(random_bytes.<name>.base64, \"+\", \"-\"), \"/\", \"_\")`; "+
+			"on a shell: `openssl rand -base64 32 | tr '+/' '-_'`.")
+}
+
+// validMasterKey reports whether Core decodes the trimmed key: padded
+// to a multiple of 4, strict base64url (canonical trailing bits) of
+// exactly 32 bytes.
+func validMasterKey(key string) bool {
+	// Go's decoder skips line breaks, Core's does not.
+	if strings.ContainsAny(key, "\r\n") {
+		return false
+	}
+	for len(key)%4 != 0 {
+		key += "="
+	}
+	decoded, err := base64.URLEncoding.Strict().DecodeString(key)
+	return err == nil && len(decoded) == 32
+}
+
+// memoryKeyMaterial is why a `Memory` key is created with its
+// material, and how to supply it.
+const memoryKeyMaterial = "A `Memory` key's material lives only in Cicada Core's memory: after every Core restart the " +
+	"key, and every record encrypted under it, stays unreadable until the material is submitted again (Initialize " +
+	"on the key's page, or InitializeEncryptionKey). Without `key`, Core generates the material and returns it " +
+	"only in the create response, which Terraform does not keep, so the next restart would lose it and the data " +
+	"with it. Set `key` to a 32 byte key, base64url encoded, eg. from a `random_bytes` resource of `length = 32`: " +
+	"`key = replace(replace(random_bytes.<name>.base64, \"+\", \"-\"), \"/\", \"_\")`. It stays in the " +
+	"state (sensitive): keep a copy you can reach when Core restarts."
+
+// memoryKeyWithoutMaterial reports a `Memory` key planned without its
+// material: `key` null or blank (Core generates one for a blank key).
+// An unknown `kind` or `key` is checked once known (by Create).
+func memoryKeyWithoutMaterial(kind, key types.String) bool {
+	return kind.ValueString() == "Memory" && !key.IsUnknown() && strings.TrimSpace(key.ValueString()) == ""
+}
+
+// ModifyPlan refuses to create a `Memory` key without `key` (see
+// memoryKeyMaterial). It only checks a plan creating the key: a
+// create, or the create half of a replacement, which Terraform plans
+// with a null prior state. A key the plan keeps is left alone, so an
+// existing (eg. imported) `Memory` key without `key` keeps planning.
+func (r *encryptionKeyResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, res *resource.ModifyPlanResponse) {
+	if req.Plan.Raw.IsNull() || !req.State.Raw.IsNull() {
+		return
+	}
+	var kind, key types.String
+	res.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("kind"), &kind)...)
+	res.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("key"), &key)...)
+	if res.Diagnostics.HasError() {
+		return
+	}
+	if memoryKeyWithoutMaterial(kind, key) {
+		res.Diagnostics.AddAttributeError(path.Root("key"), "Key is required for Memory encryption keys", memoryKeyMaterial)
+	}
+}
+
 func (r *encryptionKeyResource) Create(ctx context.Context, req resource.CreateRequest, res *resource.CreateResponse) {
 	var plan encryptionKeyModel
 	res.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
@@ -361,9 +464,9 @@ func (r *encryptionKeyResource) Create(ctx context.Context, req resource.CreateR
 	}
 	kind := plan.Kind.ValueString()
 	external := isExternalKeyKind(kind)
-	if kind == "Memory" && !plan.Key.IsNull() {
-		res.Diagnostics.AddAttributeError(path.Root("key"), "Key is not valid for Memory encryption keys",
-			"`Memory` keys are initialized at runtime through the API, not at creation.")
+	// ModifyPlan's check, for a `kind` unknown at plan time.
+	if memoryKeyWithoutMaterial(plan.Kind, plan.Key) {
+		res.Diagnostics.AddAttributeError(path.Root("key"), "Key is required for Memory encryption keys", memoryKeyMaterial)
 		return
 	}
 	// `path` is the key file of a `Disk` key or the remote location of
@@ -410,12 +513,13 @@ func (r *encryptionKeyResource) Create(ctx context.Context, req resource.CreateR
 		"app":      plan.App.ValueBool(),
 		"kms":      plan.Kms.ValueBool(),
 	}
-	// CreateEncryptionKey returns the full record, which includes the key material for
-	// Disk and Database keys; only the entity fields are kept. A key
-	// created as the app key moves every app secret onto itself; a
-	// move failing part way does not fail the create (the response
-	// is the only copy of a Memory key's material): the key holds the
-	// flag either way, and the entity read below counts what is left.
+	// CreateEncryptionKey returns the full record, which includes the
+	// key material of every kind (the only copy of a generated one,
+	// which is why a `Memory` key is created with its `key`); only the
+	// entity fields are kept. A key created as the app key moves every
+	// app secret onto itself; a move failing part way does not fail
+	// the create: the key holds the flag either way, and the entity
+	// read below counts what is left.
 	var key client.EncryptionKey
 	if err := r.client.Write(ctx, "CreateEncryptionKey", body, &key); err != nil {
 		res.Diagnostics.AddError("Failed to create encryption key", err.Error())

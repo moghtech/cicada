@@ -79,16 +79,32 @@ func (d *filesystemDataSource) Schema(_ context.Context, _ datasource.SchemaRequ
 			"interpolation":       computedString("Default interpolation mode."),
 			"encryption_key":      computedString("Default encryption key id."),
 			"unrotated_nodes":     computedInt64("The number of nodes (archived included) still encrypted under a key other than `encryption_key`. Nonzero marks an unfinished / failed key rotation."),
+			"write":               computedBool("Whether the caller can write to the filesystem: create, edit, move and delete its files and change its modes. A sourced filesystem still refuses file writes."),
 			"filesystem_provider": computedString("The filesystem provider (a git host, or another Cicada Core) this filesystem sources its content from, or null for a hand-managed one."),
 			"repo":                computedString("The source on the provider (a git repository path, appended to its endpoint to form the clone URL, or the remote filesystem of a `Cicada` provider, by id or name), or null."),
 			"link":                computedString("The full URL of the source repository (the provider's endpoint joined with `repo`), or the remote filesystem's page on the remote Core (`Cicada`), or null for a hand-managed filesystem."),
 			"git_ref":             computedString("The branch / tag synced from (`Git` providers), or null (the remote HEAD)."),
 			"subpath":             computedString("The source subfolder — or single file — the filesystem materializes (empty: the source root)."),
 			"source_environments": computedStringList("`Cicada` sources: the remote environments the remote Core renders the files with, in order (empty: raw files, interpolated locally)."),
+			"synced_commit":       computedString("Sourced filesystems: the commit (`Git`) or remote revision (`Cicada`) the files were last synced from, or null."),
+			"last_sync":           computedString("Sourced filesystems: when the last sync attempt finished (ISO 8601), or null."),
+			"last_error":          computedString("Sourced filesystems: why the last sync failed, or null when it succeeded."),
 			"created_at":          computedString("Creation time (ISO 8601)."),
 			"updated_at":          computedString("Last update time (ISO 8601)."),
 		},
 	}
+}
+
+// filesystemDataSourceModel extends the resource's fields with the
+// sync status of a sourced filesystem (live state, which changes
+// outside Terraform's control) and the caller's write access,
+// exposed on the data source only.
+type filesystemDataSourceModel struct {
+	filesystemModel
+	Write        types.Bool   `tfsdk:"write"`
+	SyncedCommit types.String `tfsdk:"synced_commit"`
+	LastSync     types.String `tfsdk:"last_sync"`
+	LastError    types.String `tfsdk:"last_error"`
 }
 
 func (d *filesystemDataSource) ConfigValidators(_ context.Context) []datasource.ConfigValidator {
@@ -96,7 +112,7 @@ func (d *filesystemDataSource) ConfigValidators(_ context.Context) []datasource.
 }
 
 func (d *filesystemDataSource) Read(ctx context.Context, req datasource.ReadRequest, res *datasource.ReadResponse) {
-	var m filesystemModel
+	var m filesystemDataSourceModel
 	res.Diagnostics.Append(req.Config.Get(ctx, &m)...)
 	if res.Diagnostics.HasError() {
 		return
@@ -111,6 +127,10 @@ func (d *filesystemDataSource) Read(ctx context.Context, req datasource.ReadRequ
 		return
 	}
 	m.fromApi(ctx, &fs, &res.Diagnostics)
+	m.Write = types.BoolValue(fs.Write)
+	m.SyncedCommit = types.StringPointerValue(fs.SyncedCommit)
+	m.LastSync = types.StringPointerValue(fs.LastSync)
+	m.LastError = types.StringPointerValue(fs.LastError)
 	res.Diagnostics.Append(res.State.Set(ctx, &m)...)
 }
 
@@ -161,8 +181,10 @@ func (d *nodeDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, r
 				Optional:            true,
 			},
 			"interpolated": schema.BoolAttribute{
-				MarkdownDescription: "Interpolate secrets into `data`. Defaults to `false`.",
-				Optional:            true,
+				MarkdownDescription: "Interpolate secrets into `data`. Defaults to `false`. A secret the " +
+					"file uses whose encryption key awaits initialization fails the read with 409, naming the " +
+					"key, rather than falling back to an inherited value, a mapping or the `:-` default.",
+				Optional: true,
 			},
 			"environments": schema.ListAttribute{
 				MarkdownDescription: "Secret environments to interpolate, by id or path (`app/prod`), applied in " +
@@ -440,8 +462,29 @@ type deviceDataSourceModel struct {
 	PeripheryVersion types.String `tfsdk:"periphery_version"`
 	Agent            types.String `tfsdk:"agent"`
 	LastSeenAt       types.String `tfsdk:"last_seen_at"`
-	CreatedAt        types.String `tfsdk:"created_at"`
-	UpdatedAt        types.String `tfsdk:"updated_at"`
+	// The public keys with their lifetimes, and the declared mounts
+	// (live state).
+	PublicKeyDetails []devicePublicKeyModel `tfsdk:"public_key_details"`
+	Mounts           []deviceMountModel     `tfsdk:"mounts"`
+	CreatedAt        types.String           `tfsdk:"created_at"`
+	UpdatedAt        types.String           `tfsdk:"updated_at"`
+}
+
+// devicePublicKeyModel is one of a device's public keys with its
+// lifetime.
+type devicePublicKeyModel struct {
+	PublicKey types.String `tfsdk:"public_key"`
+	CreatedAt types.String `tfsdk:"created_at"`
+	ExpiresAt types.String `tfsdk:"expires_at"`
+}
+
+// deviceMountModel is one mount a connected device declared.
+type deviceMountModel struct {
+	Filesystem   types.String `tfsdk:"filesystem"`
+	Environments types.List   `tfsdk:"environments"`
+	Kind         types.String `tfsdk:"kind"`
+	Mountpoint   types.String `tfsdk:"mountpoint"`
+	Rw           types.Bool   `tfsdk:"rw"`
 }
 
 func (d *deviceDataSource) Metadata(_ context.Context, req datasource.MetadataRequest, res *datasource.MetadataResponse) {
@@ -463,8 +506,30 @@ func (d *deviceDataSource) Schema(_ context.Context, _ datasource.SchemaRequest,
 			"periphery_version": computedString("The version the connected device's agent reported (the Periphery version, or the `agent`'s crate version), or null while disconnected."),
 			"agent":             computedString("Which agent holds the device's connection: `cicada_loader` for an application loading its configuration in-process; null for Periphery, and while disconnected (check `connected`)."),
 			"last_seen_at":      computedString("When the device was last seen (ISO 8601): while it holds a websocket, its last inbound frame (flushed periodically, and at connect / disconnect); without one, its latest signed http request (throttled). Null if it was never seen."),
-			"created_at":        computedString("Creation time (ISO 8601)."),
-			"updated_at":        computedString("Last update time (ISO 8601)."),
+			"public_key_details": schema.ListNestedAttribute{
+				MarkdownDescription: "The device public keys with their lifetimes: `public_key`, `created_at` (when it was " +
+					"added) and `expires_at` (when it stops authenticating, null when the device's keys never expire).",
+				Computed: true,
+				NestedObject: schema.NestedAttributeObject{Attributes: map[string]schema.Attribute{
+					"public_key": computedString("The public key (Ed25519, base64 SPKI)."),
+					"created_at": computedString("When the key was added (ISO 8601)."),
+					"expires_at": computedString("When the key stops authenticating (ISO 8601), or null."),
+				}},
+			},
+			"mounts": schema.ListNestedAttribute{
+				MarkdownDescription: "The mounts the connected device declared. Live state, refreshed on every read: " +
+					"empty while disconnected.",
+				Computed: true,
+				NestedObject: schema.NestedAttributeObject{Attributes: map[string]schema.Attribute{
+					"filesystem":   computedString("The mounted filesystem (id or name), or null for an environment mount."),
+					"environments": computedStringList("The environments (id or path, in order) the mount interpolates with, or serves as an env file / secret directory."),
+					"kind":         computedString("`Tmpfs`, `Fuse`, `EnvFile`, `SecretDir` or `Loader` (an application holding the content in memory)."),
+					"mountpoint":   computedString("The mountpoint on the device (for a `Loader`: the cicada path, or `.env`)."),
+					"rw":           computedBool("Whether the mount pushes local changes back to Core."),
+				}},
+			},
+			"created_at": computedString("Creation time (ISO 8601)."),
+			"updated_at": computedString("Last update time (ISO 8601)."),
 		},
 	}
 }
@@ -491,6 +556,24 @@ func (d *deviceDataSource) Read(ctx context.Context, req datasource.ReadRequest,
 	m.PeripheryVersion = types.StringPointerValue(device.PeripheryVersion)
 	m.Agent = types.StringPointerValue(device.Agent)
 	m.LastSeenAt = types.StringPointerValue(device.LastSeenAt)
+	m.PublicKeyDetails = make([]devicePublicKeyModel, 0, len(device.PublicKeys))
+	for _, key := range device.PublicKeys {
+		m.PublicKeyDetails = append(m.PublicKeyDetails, devicePublicKeyModel{
+			PublicKey: types.StringValue(key.PublicKey),
+			CreatedAt: types.StringValue(key.CreatedAt),
+			ExpiresAt: types.StringPointerValue(key.ExpiresAt),
+		})
+	}
+	m.Mounts = make([]deviceMountModel, 0, len(device.Mounts))
+	for _, mount := range device.Mounts {
+		m.Mounts = append(m.Mounts, deviceMountModel{
+			Filesystem:   types.StringPointerValue(mount.Filesystem),
+			Environments: stringListValue(ctx, mount.Environments, &res.Diagnostics),
+			Kind:         types.StringValue(mount.Kind),
+			Mountpoint:   types.StringValue(mount.Mountpoint),
+			Rw:           types.BoolValue(mount.Rw),
+		})
+	}
 	m.CreatedAt = types.StringValue(device.CreatedAt)
 	m.UpdatedAt = types.StringValue(device.UpdatedAt)
 	res.Diagnostics.Append(res.State.Set(ctx, &m)...)
@@ -516,6 +599,7 @@ type encryptionKeyDataSourceModel struct {
 	Kms                 types.Bool   `tfsdk:"kms"`
 	UnrotatedAppSecrets types.Int64  `tfsdk:"unrotated_app_secrets"`
 	Initialized         types.Bool   `tfsdk:"initialized"`
+	SelfLoading         types.Bool   `tfsdk:"self_loading"`
 	CreatedAt           types.String `tfsdk:"created_at"`
 	UpdatedAt           types.String `tfsdk:"updated_at"`
 }
@@ -540,6 +624,7 @@ func (d *encryptionKeyDataSource) Schema(_ context.Context, _ datasource.SchemaR
 			"kms":                   computedBool("Whether the key serves the WrapKey / UnwrapKey api: other Cicada Cores (`Cicada` kind key providers) wrap their keys under it. Survives the archive."),
 			"unrotated_app_secrets": computedInt64("On the app key: the number of app secrets still resting under another key. Nonzero marks an unfinished / failed move onto it; 0 on every other key."),
 			"initialized":           computedBool("Whether the key is currently loaded in Core memory (`Memory` keys need initialization after restart; `External` keys load themselves from the KMS on first use). Always true for `Disk` / `Database` keys."),
+			"self_loading":          computedBool("Whether the key loads by itself after a Core restart: false for a `Memory` key, and for an `External` key whose provider chain ends at a `Memory` key (or runs through an archived one), which wait for an admin to initialize them. The app key fallback only picks keys which do."),
 			"created_at":            computedString("Creation time (ISO 8601)."),
 			"updated_at":            computedString("Last update time (ISO 8601)."),
 		},
@@ -574,6 +659,7 @@ func (d *encryptionKeyDataSource) Read(ctx context.Context, req datasource.ReadR
 	m.Kms = types.BoolValue(key.Kms)
 	m.UnrotatedAppSecrets = types.Int64Value(key.UnrotatedAppSecrets)
 	m.Initialized = initializedValue(key)
+	m.SelfLoading = types.BoolValue(key.SelfLoading)
 	m.CreatedAt = types.StringValue(key.CreatedAt)
 	m.UpdatedAt = types.StringValue(key.UpdatedAt)
 	res.Diagnostics.Append(res.State.Set(ctx, &m)...)
@@ -1002,8 +1088,32 @@ type userDataSourceModel struct {
 	Admin         types.Bool   `tfsdk:"admin"`
 	SuperAdmin    types.Bool   `tfsdk:"super_admin"`
 	CidrWhitelist types.Set    `tfsdk:"cidr_whitelist"`
-	CreatedAt     types.String `tfsdk:"created_at"`
-	UpdatedAt     types.String `tfsdk:"updated_at"`
+	// The login state: booleans and links, never a credential.
+	PasswordSet     types.Bool           `tfsdk:"password_set"`
+	Totp            types.Bool           `tfsdk:"totp"`
+	Passkey         types.Bool           `tfsdk:"passkey"`
+	ExternalSkip2fa types.Bool           `tfsdk:"external_skip_2fa"`
+	ExternalLogins  []externalLoginModel `tfsdk:"external_logins"`
+	Workload        *userWorkloadModel   `tfsdk:"workload"`
+	CreatedAt       types.String         `tfsdk:"created_at"`
+	UpdatedAt       types.String         `tfsdk:"updated_at"`
+}
+
+// externalLoginModel is a user's link to a login provider.
+type externalLoginModel struct {
+	ProviderId types.String `tfsdk:"provider_id"`
+	Kind       types.String `tfsdk:"kind"`
+	ExternalId types.String `tfsdk:"external_id"`
+	Groups     types.Set    `tfsdk:"groups"`
+	Admin      types.Bool   `tfsdk:"admin"`
+	CreatedAt  types.String `tfsdk:"created_at"`
+}
+
+// userWorkloadModel marks the user of a workload identity rule.
+type userWorkloadModel struct {
+	IssuerId    types.String `tfsdk:"issuer_id"`
+	RuleId      types.String `tfsdk:"rule_id"`
+	LastSubject types.String `tfsdk:"last_subject"`
 }
 
 func (d *userDataSource) Metadata(_ context.Context, req datasource.MetadataRequest, res *datasource.MetadataResponse) {
@@ -1014,16 +1124,43 @@ func (d *userDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, r
 	res.Schema = schema.Schema{
 		MarkdownDescription: "Look up a user by `id` or `username`.",
 		Attributes: map[string]schema.Attribute{
-			"id":             lookupString("The user id (`user_...`)."),
-			"username":       lookupString("The username."),
-			"avatar":         computedString("Avatar URL, or empty."),
-			"enabled":        computedBool("Whether the user is enabled."),
-			"groups":         computedStringSet("The groups the user belongs to."),
-			"admin":          computedBool("Whether the user is an admin."),
-			"super_admin":    computedBool("Whether the user is a super admin."),
-			"cidr_whitelist": computedStringSet("Source ip whitelist (CIDR ranges / bare ips) for the user's logins and API calls; empty allows all ips."),
-			"created_at":     computedString("Creation time (ISO 8601)."),
-			"updated_at":     computedString("Last update time (ISO 8601)."),
+			"id":                lookupString("The user id (`user_...`)."),
+			"username":          lookupString("The username."),
+			"avatar":            computedString("Avatar URL, or empty."),
+			"enabled":           computedBool("Whether the user is enabled."),
+			"groups":            computedStringSet("The groups the user belongs to."),
+			"admin":             computedBool("Whether the user is an admin."),
+			"super_admin":       computedBool("Whether the user is a super admin."),
+			"cidr_whitelist":    computedStringSet("Source ip whitelist (CIDR ranges / bare ips) for the user's logins and API calls; empty allows all ips."),
+			"password_set":      computedBool("Whether the user has a password set."),
+			"totp":              computedBool("Whether the user is enrolled in TOTP 2FA."),
+			"passkey":           computedBool("Whether the user is enrolled in passkey 2FA."),
+			"external_skip_2fa": computedBool("Whether the user's external logins skip 2FA."),
+			"external_logins": schema.ListNestedAttribute{
+				MarkdownDescription: "The login providers linked to the user.",
+				Computed:            true,
+				NestedObject: schema.NestedAttributeObject{Attributes: map[string]schema.Attribute{
+					"provider_id": computedString("The auth id of the login provider (a stored provider's, or `oidc` / `github` / `google` for one from the Core config)."),
+					"kind":        computedString("`Oidc`, `Github` or `Google`."),
+					"external_id": computedString("The user's id at the provider (the OIDC subject, the GitHub / Google user id)."),
+					"groups":      computedStringSet("The groups the login mapped onto the user (OIDC group mapping)."),
+					"admin":       computedBool("Whether the provider had the user in its admin groups on the latest login."),
+					"created_at":  computedString("When the login was linked (ISO 8601)."),
+				}},
+			},
+			"workload": schema.SingleNestedAttribute{
+				MarkdownDescription: "On the user of a workload identity rule (see `cicada_trusted_issuer`): the " +
+					"`issuer_id`, the `rule_id` and the `last_subject` (the `sub` of the latest token exchanged " +
+					"for the user). Null on every other user.",
+				Computed: true,
+				Attributes: map[string]schema.Attribute{
+					"issuer_id":    computedString("The auth id of the trusted issuer the rule belongs to."),
+					"rule_id":      computedString("The id of the rule within the issuer."),
+					"last_subject": computedString("The subject (`sub`) of the latest token exchanged for the user."),
+				},
+			},
+			"created_at": computedString("Creation time (ISO 8601)."),
+			"updated_at": computedString("Last update time (ISO 8601)."),
 		},
 	}
 }
@@ -1055,6 +1192,29 @@ func (d *userDataSource) Read(ctx context.Context, req datasource.ReadRequest, r
 	m.Admin = types.BoolValue(user.Admin)
 	m.SuperAdmin = types.BoolValue(user.SuperAdmin)
 	m.CidrWhitelist = stringSetValue(ctx, user.CidrWhitelist, &res.Diagnostics)
+	m.PasswordSet = types.BoolValue(user.Password)
+	m.Totp = types.BoolValue(user.Totp)
+	m.Passkey = types.BoolValue(user.Passkey)
+	m.ExternalSkip2fa = types.BoolValue(user.ExternalSkip2fa)
+	m.ExternalLogins = make([]externalLoginModel, 0, len(user.ExternalLogins))
+	for _, login := range user.ExternalLogins {
+		m.ExternalLogins = append(m.ExternalLogins, externalLoginModel{
+			ProviderId: types.StringValue(login.ProviderId),
+			Kind:       types.StringValue(login.Kind),
+			ExternalId: types.StringValue(login.ExternalId),
+			Groups:     stringSetValue(ctx, login.Groups, &res.Diagnostics),
+			Admin:      types.BoolValue(login.Admin),
+			CreatedAt:  types.StringValue(login.CreatedAt),
+		})
+	}
+	m.Workload = nil
+	if w := user.Workload; w != nil {
+		m.Workload = &userWorkloadModel{
+			IssuerId:    types.StringValue(w.IssuerId),
+			RuleId:      types.StringValue(w.RuleId),
+			LastSubject: types.StringValue(w.LastSubject),
+		}
+	}
 	m.CreatedAt = types.StringValue(user.CreatedAt)
 	m.UpdatedAt = types.StringValue(user.UpdatedAt)
 	res.Diagnostics.Append(res.State.Set(ctx, &m)...)

@@ -9,11 +9,27 @@ terraform {
 # or with CICADA_API_KEY / CICADA_API_SECRET.
 provider "cicada" {}
 
-# A fresh Cicada has no encryption key. Database keys are for development only;
-# use a Memory key (initialized after each Core start) in production, or a
-# Disk key (loaded from a file on the Core host) to keep the key off the database.
-# Setting a Disk key's `path` needs a super-admin key, like every
-# attribute naming a file on the Core host (`token_path`, ...).
+# New installs come with the Disk key "Local" (default + app key), unless Core
+# skips it (`skip_first_key_creation`); this example brings its own.
+# Database keys are for development only. In production use a Disk key
+# (loaded from a file on the Core host, keeping the key off the database) or
+# a Memory key, held in Core's memory only and initialized with its material
+# after each Core start. Setting a Disk key's `path` needs a super-admin key,
+# like every attribute naming a file on the Core host (`token_path`, ...).
+# A Memory key is created with its material as `key` (the plan refuses one
+# without: Terraform does not keep a generated one), eg. from the random
+# provider, converted to base64url:
+#
+#   resource "random_bytes" "main" {
+#     length = 32
+#   }
+#
+#   resource "cicada_encryption_key" "main" {
+#     name = "tf-main-key"
+#     kind = "Memory"
+#     key  = replace(replace(random_bytes.main.base64, "+", "-"), "/", "_")
+#     lifecycle { create_before_destroy = true }
+#   }
 #
 # `tofu destroy` archives everything encrypted under the key, then the
 # key itself. The archived records keep referencing it: restore the key

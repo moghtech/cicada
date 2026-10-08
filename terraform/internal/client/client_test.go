@@ -321,3 +321,39 @@ func TestForeignErrorBody(t *testing.T) {
 		t.Fatalf("foreign error body: %v", err)
 	}
 }
+
+// TestRequestTimeout checks the request timeout: 60 seconds unless
+// configured, and a request outlasting a configured one fails.
+func TestRequestTimeout(t *testing.T) {
+	c, err := New(Config{Address: "http://x", ApiKey: "k", ApiSecret: "s"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.http.Timeout != DefaultTimeout || DefaultTimeout != 60*time.Second {
+		t.Fatalf("default timeout %v", c.http.Timeout)
+	}
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-release:
+		case <-time.After(5 * time.Second):
+		}
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer srv.Close()
+	defer close(release)
+	c, err = New(Config{Address: srv.URL, ApiKey: "k", ApiSecret: "s", Timeout: 50 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.http.Timeout != 50*time.Millisecond {
+		t.Fatalf("configured timeout %v", c.http.Timeout)
+	}
+	start := time.Now()
+	if err := c.Read(context.Background(), "GetVersion", nil, nil); err == nil {
+		t.Fatal("a request outlasting the timeout must fail")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("the request ran %v", elapsed)
+	}
+}

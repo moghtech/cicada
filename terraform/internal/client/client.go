@@ -57,7 +57,18 @@ type Config struct {
 	SigningKey string
 	// Optional http client override.
 	HttpClient *http.Client
+	// How long a request may take, its response included:
+	// DefaultTimeout when 0. Ignored with HttpClient.
+	Timeout time.Duration
 }
+
+// DefaultTimeout is how long a request may take unless configured.
+// Core answers some writes only after long inline work: a sourced
+// filesystem's create or source change (a clone and a full sync), a
+// filesystem provider update resyncing every filesystem it sources,
+// and a filesystem's or environment's key change rotating every file
+// or secret under it.
+const DefaultTimeout = 60 * time.Second
 
 // idleConnTimeout is how long the default http client keeps an idle
 // connection for reuse. Core closes a kept-alive http/1 connection
@@ -143,7 +154,11 @@ func New(cfg Config) (*Client, error) {
 	if hc == nil {
 		transport := http.DefaultTransport.(*http.Transport).Clone()
 		transport.IdleConnTimeout = idleConnTimeout
-		hc = &http.Client{Timeout: 60 * time.Second, Transport: transport}
+		timeout := cfg.Timeout
+		if timeout <= 0 {
+			timeout = DefaultTimeout
+		}
+		hc = &http.Client{Timeout: timeout, Transport: transport}
 		// A redirect is reported, never followed: whatever it points at
 		// would be sent the credential (net/http keeps the api key
 		// headers also for another host), and a signature is made for

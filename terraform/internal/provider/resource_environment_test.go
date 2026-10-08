@@ -207,8 +207,8 @@ func TestEnvironmentUpdateSendsOnlyChanges(t *testing.T) {
 	update := func(t *testing.T, prior, planned environmentResourceModel) environmentResourceModel {
 		t.Helper()
 		fake.stored = storedEnvironment(prior.Name.ValueString(), optString(prior.Parent))
-		// A plan whose name / parent changes has `path` unknown
-		// (useStateUnlessChanged); `updated_at` always is.
+		// An update plans `path` unknown (an ancestor changed in the
+		// same apply changes it), like `updated_at`.
 		planned.Path = types.StringUnknown()
 		planned.UpdatedAt = types.StringUnknown()
 		state := tfsdk.State{Schema: s}

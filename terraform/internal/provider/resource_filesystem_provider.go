@@ -150,6 +150,7 @@ func (r *filesystemProviderResource) Schema(_ context.Context, _ resource.Schema
 			"name": schema.StringAttribute{
 				MarkdownDescription: "The name of the filesystem provider. Must be unique.",
 				Required:            true,
+				Validators:          []validator.String{noSurroundingSpace},
 			},
 			"kind": schema.StringAttribute{
 				MarkdownDescription: "The provider kind: `Git` (a git host) or `Cicada` (another Cicada " +
@@ -187,7 +188,7 @@ func (r *filesystemProviderResource) Schema(_ context.Context, _ resource.Schema
 			},
 			"poll_interval_secs": schema.Int64Attribute{
 				MarkdownDescription: "Seconds between automatic syncs, at most `3153600000` (100 years); " +
-					"`0` syncs only on a manual Refresh from the UI. Defaults to `300`.",
+					"`0` syncs only on a manual Refresh from the UI. Defaults to `300`." + keptWhenRemoved,
 				Optional:      true,
 				Computed:      true,
 				PlanModifiers: []planmodifier.Int64{int64planmodifier.UseStateForUnknown()},
@@ -210,7 +211,10 @@ func (r *filesystemProviderResource) Schema(_ context.Context, _ resource.Schema
 			},
 			"encryption_key": schema.StringAttribute{
 				MarkdownDescription: "The encryption key (`enckey_...`) `credential` is encrypted under. " +
-					"Defaults to the last created key. Only valid with `credential`; null otherwise.",
+					"Defaults to the key the credential already rests under, else the default encryption key (the " +
+					"one with `default = true`, else the most recently created). Only valid with `credential`; null otherwise. " +
+					"Changing it alone moves the stored credential onto the new key " +
+					"(`UpdateFilesystemProviderEncryptionKey`) without sending it, so no sourced filesystem syncs.",
 				Optional: true,
 				Computed: true,
 				Validators: []validator.String{
@@ -329,14 +333,34 @@ func (r *filesystemProviderResource) Update(ctx context.Context, req resource.Up
 	if res.Diagnostics.HasError() {
 		return
 	}
-	body := filesystemProviderUpdateBody(&plan, &state)
 	var provider client.FilesystemProvider
-	if err := r.client.Write(ctx, "UpdateFilesystemProvider", body, &provider); err != nil {
-		res.Diagnostics.AddError("Failed to update filesystem provider", err.Error())
+	requests := providerRequests{
+		what: "filesystem provider", update: "UpdateFilesystemProvider", move: "UpdateFilesystemProviderEncryptionKey",
+		id: state.Id.ValueString(), moveTo: filesystemProviderCredentialMove(&plan, &state),
+		body: filesystemProviderUpdateBody(&plan, &state), noop: filesystemProviderUpdateBody(&state, &state),
+	}
+	if !requests.send(ctx, r.client, &provider, func() {
+		moved := state
+		moved.fromApi(&provider)
+		res.Diagnostics.Append(res.State.Set(ctx, &moved)...)
+	}, &res.Diagnostics) {
 		return
 	}
 	plan.fromApi(&provider)
 	res.Diagnostics.Append(res.State.Set(ctx, &plan)...)
+}
+
+// filesystemProviderCredentialMove is the encryption key an update
+// moves the stored inline credential onto through
+// UpdateFilesystemProviderEncryptionKey, "" when it sends the
+// credential itself or leaves it alone: a new `encryption_key` with
+// the credential, its target and its source unchanged (see
+// movedCredentialKey). Unlike a re-sent credential, the move syncs no
+// sourced filesystem.
+func filesystemProviderCredentialMove(plan, state *filesystemProviderModel) string {
+	unchanged := !plan.Credential.IsNull() && plan.Credential.Equal(state.Credential) && state.TokenPath.IsNull() &&
+		!credentialReentered(plan.target(), state.target()) && plan.CredentialId.Equal(state.CredentialId)
+	return movedCredentialKey(plan.EncryptionKey, state.EncryptionKey, unchanged)
 }
 
 // filesystemProviderUpdateBody is the UpdateFilesystemProvider body
@@ -377,16 +401,18 @@ func filesystemProviderUpdateBody(plan, state *filesystemProviderModel) map[stri
 	if rekeyed {
 		body["credential_id"] = plan.CredentialId.ValueString()
 	}
-	reentered := repointed || (cicada && rekeyed)
+	reentered := credentialReentered(plan.target(), state.target())
 	// At most one credential source is set (schema validated), and
 	// the API treats each as a switch to that source.
 	switch {
 	case !plan.Credential.IsNull():
-		// A new credential, or the stored one moving to another key
-		// (`encryption_key` may only accompany `credential`). The
-		// credential is never read back, so after an import state
-		// holds none and the configured one is sent once.
-		if reentered || !plan.Credential.Equal(state.Credential) || !plan.EncryptionKey.Equal(state.EncryptionKey) {
+		// A new credential, under the planned key (`encryption_key`
+		// may only accompany `credential`). The credential is never
+		// read back, so after an import state holds none and the
+		// configured one is sent once. A new key alone moves the
+		// stored credential instead (filesystemProviderCredentialMove).
+		if filesystemProviderCredentialMove(plan, state) == "" &&
+			(reentered || !plan.Credential.Equal(state.Credential) || !plan.EncryptionKey.Equal(state.EncryptionKey)) {
 			body["credential"] = plan.Credential.ValueString()
 			body["encryption_key"] = optString(plan.EncryptionKey)
 		}
@@ -403,6 +429,12 @@ func filesystemProviderUpdateBody(plan, state *filesystemProviderModel) map[stri
 		}
 	}
 	return body
+}
+
+// target is where the provider's stored credential goes (see
+// credentialReentered): filesystem providers have no `auth_endpoint`.
+func (m *filesystemProviderModel) target() providerTarget {
+	return providerTarget{m.Kind.ValueString(), m.Endpoint, types.StringNull(), m.CredentialId}
 }
 
 func (r *filesystemProviderResource) Delete(ctx context.Context, req resource.DeleteRequest, res *resource.DeleteResponse) {

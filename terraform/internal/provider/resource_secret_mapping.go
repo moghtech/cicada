@@ -99,8 +99,10 @@ func (r *secretMappingResource) Schema(_ context.Context, _ resource.SchemaReque
 			"credential serves any number of paths on the same store.\n\n" +
 			"A name interpolated with the environment resolves through its mapping chain in ascending " +
 			"`position` order whenever no local secret in the environment matches first.\n\n" +
-			"Creating the mapping verifies it against the remote store, so the store must be reachable " +
-			"from Cicada Core at apply time. Everything updates in place. A destroy deletes the mapping " +
+			"Creating the mapping, and changing its `secret_provider`, `mode` or `path`, verifies it against " +
+			"the remote store (a failure changes nothing), so the store must be reachable from Cicada Core " +
+			"at apply time then; a rename or a new `environment`, `position` or `field` never contacts it. " +
+			"Everything updates in place. A destroy deletes the mapping " +
 			"permanently; the environment falls back to the remaining chain.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
@@ -109,8 +111,10 @@ func (r *secretMappingResource) Schema(_ context.Context, _ resource.SchemaReque
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"name": schema.StringAttribute{
-				MarkdownDescription: "The name of the secret mapping. Must be unique within its environment.",
-				Required:            true,
+				MarkdownDescription: "The name of the secret mapping. Must be unique within its environment, " +
+					"not empty, without leading / trailing whitespace, and at most 255 bytes.",
+				Required:   true,
+				Validators: []validator.String{noSurroundingSpace, maxBytes(maxNameBytes)},
 			},
 			"environment": schema.StringAttribute{
 				MarkdownDescription: "The environment id (`env_...`) the mapping serves, typically " +
@@ -120,9 +124,10 @@ func (r *secretMappingResource) Schema(_ context.Context, _ resource.SchemaReque
 				Validators: []validator.String{environmentId},
 			},
 			"environment_name": schema.StringAttribute{
-				MarkdownDescription: "The path of the environment the mapping serves (`app/prod`). Read-only.",
-				Computed:            true,
-				PlanModifiers:       []planmodifier.String{useStateUnlessChanged{deps: []string{"environment"}}},
+				MarkdownDescription: "The path of the environment the mapping serves (`app/prod`). Read-only; " +
+					"unknown in the plan of any update of the mapping, since the environment may be renamed " +
+					"in the same apply.",
+				Computed: true,
 			},
 			"position": schema.Int64Attribute{
 				MarkdownDescription: "The mapping's place in the environment's fallback chain: local " +
@@ -147,7 +152,7 @@ func (r *secretMappingResource) Schema(_ context.Context, _ resource.SchemaReque
 				Optional:   true,
 				Computed:   true,
 				Default:    stringdefault.StaticString("Map"),
-				Validators: []validator.String{stringvalidator.OneOf("Map", "Path")},
+				Validators: []validator.String{stringvalidator.OneOf(secretMappingModes...)},
 			},
 			"path": schema.StringAttribute{
 				MarkdownDescription: "`Vault` providers (required): the KV v2 location `mount/sub/path`. In " +

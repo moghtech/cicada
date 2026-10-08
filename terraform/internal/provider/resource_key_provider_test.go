@@ -130,9 +130,11 @@ func TestKeyProviderUpdateClearsDroppedFields(t *testing.T) {
 			map[string]*string{"credential": token, "certificate": cert, "encryption_key": ptr("enckey_1")},
 		},
 		{
-			// A new bootstrap key sends the whole configured credential.
-			"inline token, other bootstrap key",
-			keyProviderValue(token, nil, nil, nil, nil),
+			// A new bootstrap key with a changed part sends the whole
+			// configured credential under it (a new key alone moves the
+			// stored one, TestProviderCredentialKeyMoves).
+			"inline certificate dropped, other bootstrap key",
+			keyProviderValue(token, cert, nil, nil, nil),
 			func() keyProviderModel {
 				v := keyProviderValue(token, nil, nil, nil, nil)
 				v.EncryptionKey = types.StringValue("enckey_2")

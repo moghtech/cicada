@@ -165,9 +165,10 @@ func TestUserUpdateElevation(t *testing.T) {
 	}
 }
 
-// TestUserCreateElevation checks that Create still sends both flags:
-// creating an admin needs a super-admin caller anyway, and the server
-// defaults them when they are absent.
+// TestUserCreateElevation checks that Create sends both flags, `false`
+// (their default) included: Core refuses only a granted flag from a
+// caller who is not a super admin, so an admin key still creates
+// plain users.
 func TestUserCreateElevation(t *testing.T) {
 	ctx := context.Background()
 	s := userSchema(ctx, t)
@@ -273,7 +274,10 @@ func TestUserPasswordPlan(t *testing.T) {
 // replaces the user.
 func TestUserReplaceAttributes(t *testing.T) {
 	ctx := context.Background()
-	replaces := stringplanmodifier.RequiresReplace().Description(ctx)
+	replaces := map[string]bool{
+		stringplanmodifier.RequiresReplace().Description(ctx):             true,
+		stringplanmodifier.RequiresReplaceIfConfigured().Description(ctx): true,
+	}
 	var found []string
 	for name, attribute := range userSchema(ctx, t).Attributes {
 		var descriptions []string
@@ -294,7 +298,7 @@ func TestUserReplaceAttributes(t *testing.T) {
 			t.Fatalf("attribute %s: add its type here", name)
 		}
 		for _, d := range descriptions {
-			if d == replaces {
+			if replaces[d] {
 				found = append(found, name)
 			}
 		}
@@ -349,5 +353,159 @@ func TestUserImportRefusesWorkloadUsers(t *testing.T) {
 		if diags.HasError() || imported.ValueString() != id {
 			t.Fatalf("%s: imported %v, %v", id, imported, diags)
 		}
+	}
+}
+
+// TestImportedUserAvatarPlan checks an imported user (whose `avatar`
+// an external sign up recorded) plans no replacement with the natural
+// config, which leaves out the attribute it cannot change: an omitted
+// `avatar` keeps the stored one, and only a configured different value
+// replaces the user.
+func TestImportedUserAvatarPlan(t *testing.T) {
+	imported := withNullCollections(userModel{
+		Id: types.StringValue("user_1"), Username: types.StringValue("octo"), Avatar: types.StringValue("https://a"),
+		Enabled: types.BoolValue(true), Groups: mustSet(t), Admin: types.BoolValue(false), SuperAdmin: types.BoolValue(false),
+		CidrWhitelist: mustSet(t), CreatedAt: types.StringValue(testTime), UpdatedAt: types.StringValue(testTime),
+	})
+	for _, c := range []struct {
+		name    string
+		set     map[string]tftypes.Value
+		replace string
+	}{
+		{"avatar omitted", map[string]tftypes.Value{"username": tfString("octo")}, ""},
+		{"avatar omitted, renamed", map[string]tftypes.Value{"username": tfString("octocat")}, ""},
+		{"same avatar", map[string]tftypes.Value{"username": tfString("octo"), "avatar": tfString("https://a")}, ""},
+		{"another avatar", map[string]tftypes.Value{"username": tfString("octo"), "avatar": tfString("https://b")}, "avatar"},
+	} {
+		out := planResourceChange(t, "cicada_user", &userResource{}, &imported, c.set)
+		if errs := out.errors(); len(errs) > 0 {
+			t.Errorf("%s: %v", c.name, errs)
+			continue
+		}
+		if replace := strings.Join(out.replace, ","); replace != c.replace {
+			t.Errorf("%s: replaced for %q, want %q", c.name, replace, c.replace)
+		}
+		if c.replace == "" && out.model.Avatar.ValueString() != "https://a" {
+			t.Errorf("%s: planned avatar %v", c.name, out.model.Avatar)
+		}
+	}
+	// A new user without one plans none (the record says "").
+	out := planResourceChange[userModel](t, "cicada_user", &userResource{}, nil, map[string]tftypes.Value{"username": tfString("new")})
+	if errs := out.errors(); len(errs) > 0 {
+		t.Errorf("create: %v", errs)
+	}
+}
+
+// TestUserSelfUpdateFlags checks a change to the provider's own user's
+// `enabled` / `admin` / `super_admin`, which Core drops from a user's
+// update of itself (the rest applies), fails with an error saying so,
+// recording what Core stored, instead of Terraform's "inconsistent
+// result after apply".
+func TestUserSelfUpdateFlags(t *testing.T) {
+	self := client.User{
+		Id: "user_1", Username: "terraform", Enabled: true, Admin: true, SuperAdmin: true,
+		CreatedAt: testTime, UpdatedAt: testTime,
+	}
+	fake, c := newFakeCore(t, map[string]fakeHandler{
+		// Core: the flags dropped, the rest applied.
+		"/write/UpdateUser": func(params map[string]any) (int, any) {
+			stored := self
+			if name, ok := params["username"].(string); ok {
+				stored.Username = name
+			}
+			return http.StatusOK, stored
+		},
+	})
+	r := &userResource{baseResource{client: c}}
+	prior := withNullCollections(userModel{
+		Id: types.StringValue("user_1"), Username: types.StringValue("terraform"), Avatar: types.StringValue(""),
+		Enabled: types.BoolValue(true), Groups: mustSet(t), Admin: types.BoolValue(true), SuperAdmin: types.BoolValue(true),
+		CidrWhitelist: mustSet(t), CreatedAt: types.StringValue(testTime), UpdatedAt: types.StringValue(testTime),
+	})
+	for _, c := range []struct {
+		name   string
+		change func(*userModel)
+		says   string
+	}{
+		{"disable", func(m *userModel) { m.Enabled = types.BoolValue(false) }, "`enabled`"},
+		{"demote", func(m *userModel) { m.Admin = types.BoolValue(false) }, "`admin`"},
+		{"drop super admin", func(m *userModel) { m.SuperAdmin = types.BoolValue(false) }, "`super_admin`"},
+	} {
+		fake.reset()
+		planned := prior
+		planned.Username = types.StringValue("terraform-2")
+		c.change(&planned)
+		out, diags := runUpdate(t, r, prior, planned)
+		if !errorsContain(diags, "its own") || !errorsContain(diags, c.says) {
+			t.Errorf("%s: diagnostics %v", c.name, diags)
+		}
+		// State records what Core stored: the rename, not the flag.
+		if out.Username.ValueString() != "terraform-2" || !out.Enabled.ValueBool() || !out.Admin.ValueBool() || !out.SuperAdmin.ValueBool() {
+			t.Errorf("%s: state %+v", c.name, out)
+		}
+	}
+	// Another user's flags apply as sent: no error.
+	fake.reset()
+	planned := prior
+	planned.Username = types.StringValue("terraform")
+	if _, diags := runUpdate(t, r, prior, planned); diags.HasError() {
+		t.Errorf("unchanged flags: %v", diags)
+	}
+}
+
+// TestUserElevationDefaultsToFalse checks `admin` / `super_admin`
+// default to false: removed from the configuration they plan a
+// demotion (`admin: true → false`), an imported admin user's included
+// (the import reads the stored flags back), while a user holding
+// neither plans no change and a configured `true` keeps the flag.
+func TestUserElevationDefaultsToFalse(t *testing.T) {
+	str := types.StringValue
+	user := func(admin, superAdmin bool) userModel {
+		return withNullCollections(userModel{
+			Id: str("user_1"), Username: str("alice"), Avatar: str(""), Enabled: types.BoolValue(true), Groups: mustSet(t),
+			Admin: types.BoolValue(admin), SuperAdmin: types.BoolValue(superAdmin), CidrWhitelist: mustSet(t),
+			CreatedAt: str(testTime), UpdatedAt: str(testTime),
+		})
+	}
+	for _, c := range []struct {
+		name              string
+		prior             userModel
+		set               map[string]tftypes.Value
+		admin, superAdmin bool
+		changes           bool
+	}{
+		{"admin removed", user(true, false), map[string]tftypes.Value{"username": tfString("alice")}, false, false, true},
+		{"imported super admin, flags omitted", user(true, true), map[string]tftypes.Value{"username": tfString("alice")}, false, false, true},
+		{"super_admin removed", user(true, true), map[string]tftypes.Value{"username": tfString("alice"), "admin": tfBool(true)}, true, false, true},
+		{"admin kept", user(true, false), map[string]tftypes.Value{"username": tfString("alice"), "admin": tfBool(true)}, true, false, false},
+		{"plain user, flags omitted", user(false, false), map[string]tftypes.Value{"username": tfString("alice")}, false, false, false},
+	} {
+		prior := c.prior
+		out := planResourceChange(t, "cicada_user", &userResource{}, &prior, c.set)
+		if errs := out.errors(); len(errs) > 0 {
+			t.Errorf("%s: %v", c.name, errs)
+			continue
+		}
+		if len(out.replace) > 0 {
+			t.Errorf("%s: replaced for %v", c.name, out.replace)
+		}
+		if out.model.Admin.IsUnknown() || out.model.Admin.ValueBool() != c.admin ||
+			out.model.SuperAdmin.IsUnknown() || out.model.SuperAdmin.ValueBool() != c.superAdmin {
+			t.Errorf("%s: planned admin=%v super_admin=%v, want %v / %v", c.name, out.model.Admin, out.model.SuperAdmin,
+				c.admin, c.superAdmin)
+		}
+		// An update bumps `updated_at`: unknown exactly when the
+		// plan changes the user.
+		if out.model.UpdatedAt.IsUnknown() != c.changes {
+			t.Errorf("%s: planned updated_at %v, want a change = %v", c.name, out.model.UpdatedAt, c.changes)
+		}
+	}
+	// A new user without the flags plans both false, known.
+	out := planResourceChange[userModel](t, "cicada_user", &userResource{}, nil, map[string]tftypes.Value{"username": tfString("new")})
+	if errs := out.errors(); len(errs) > 0 {
+		t.Fatalf("create: %v", errs)
+	}
+	if out.model.Admin != types.BoolValue(false) || out.model.SuperAdmin != types.BoolValue(false) {
+		t.Errorf("create: planned admin=%v super_admin=%v, want false / false", out.model.Admin, out.model.SuperAdmin)
 	}
 }
