@@ -1,12 +1,12 @@
 //! Client for another Cicada Core: the remote side of the `Cicada`
 //! secret provider and filesystem provider kinds.
 //!
-//! Core's own `cicada_client::CicadaClient` is compiled blocking
-//! here (feature `core`), so this is an async reqwest client of its
-//! own. Requests are the typed `cicada_client` read requests,
-//! posted to `{endpoint}/read/{Variant}`; responses parse into small
-//! local structs that tolerate fields a newer or older remote adds
-//! or lacks.
+//! An async reqwest client of its own rather than `cicada_client`'s,
+//! for the auth modes and the hardening below: requests are the
+//! typed `cicada_client` read requests, posted to
+//! `{endpoint}/read/{Variant}`; responses parse into small local
+//! structs that tolerate fields a newer or older remote adds or
+//! lacks.
 //!
 //! Auth follows the provider's `credential_id` (see [credential]):
 //! api key mode exchanges the key for short-lived api tokens (the
@@ -39,7 +39,10 @@ use mogh_resolver::HasResponse;
 use secrecy::{ExposeSecret as _, SecretString};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use crate::clients::{ProviderCredential, http_client_builder};
+use crate::clients::{
+  CachedToken, ProviderCredential, TokenCache, http_client_builder,
+  json_error, read_capped, truncate,
+};
 
 pub mod credential;
 pub mod kms;
@@ -201,16 +204,9 @@ struct AuthKey {
   credential: [u8; 32],
 }
 
-struct CachedToken {
-  token: SecretString,
-  expires_at: Instant,
-}
-
-/// Cached api tokens. Each slot is locked around the mint only, so
-/// N concurrent misses of one provider mint one token.
-type TokenSlot = Arc<tokio::sync::Mutex<Option<CachedToken>>>;
-static TOKENS: LazyLock<DashMap<AuthKey, TokenSlot>> =
-  LazyLock::new(Default::default);
+/// Cached api tokens, by [AuthKey]: N concurrent misses of one
+/// provider mint one token.
+static TOKENS: TokenCache<AuthKey> = TokenCache::new();
 
 /// Credentials the remote refused recently: calls fail locally
 /// (with the remote's message) until the instant passes.
@@ -245,7 +241,7 @@ fn signed_permits(origin: &str) -> Arc<tokio::sync::Semaphore> {
 /// expire within the hour, and deleting the remote api key cuts
 /// them off at once.
 pub fn forget_tokens(provider_id: &str) {
-  TOKENS.retain(|key, _| key.provider != provider_id);
+  TOKENS.retain(|key| key.provider != provider_id);
   AUTH_BACKOFFS.retain(|key, _| key.provider != provider_id);
 }
 
@@ -327,9 +323,11 @@ fn set_endpoint_backoff(origin: &str, message: &str) {
 //  CLIENT
 // ================
 
-/// The reqwest client of every remote Cicada call: no redirects,
-/// idle connections dropped before the remote Core drops them (it
-/// closes idle keep-alives at 30s).
+/// The reqwest client of every remote Cicada call: no redirects at
+/// all (not even the same-origin ones the other external clients
+/// follow: a Core answers none, and a signed request is bound to
+/// its path), idle connections dropped before the remote Core drops
+/// them (it closes idle keep-alives at 30s).
 fn http_client() -> anyhow::Result<reqwest::Client> {
   static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
   if let Some(client) = CLIENT.get() {
@@ -394,6 +392,30 @@ impl RemoteCicada {
     credential: ProviderCredential,
   ) -> anyhow::Result<RemoteCicada> {
     RemoteCicada::new(None, endpoint, credential_id, credential)
+  }
+
+  /// The client a provider's probe reaches the remote with: a
+  /// [RemoteCicada::candidate] for a credential not stored yet
+  /// (`candidate`) or a provider not created yet (empty
+  /// `provider_id`), which must neither be served from nor populate
+  /// the stored provider's tokens; else the stored provider's.
+  pub fn for_probe(
+    provider_id: &str,
+    endpoint: &str,
+    credential_id: Option<&str>,
+    credential: ProviderCredential,
+    candidate: bool,
+  ) -> anyhow::Result<RemoteCicada> {
+    if candidate || provider_id.is_empty() {
+      RemoteCicada::candidate(endpoint, credential_id, credential)
+    } else {
+      RemoteCicada::for_provider(
+        provider_id,
+        endpoint,
+        credential_id,
+        credential,
+      )
+    }
   }
 
   fn new(
@@ -478,11 +500,13 @@ impl RemoteCicada {
         variant,
       )
       .await?;
-    serde_json::from_slice(&bytes).with_context(|| {
-      format!(
-        "Failed to parse the remote Cicada Core's {variant} response"
-      )
-    })
+    serde_json::from_slice(&bytes).map_err(json_error).with_context(
+      || {
+        format!(
+          "Failed to parse the remote Cicada Core's {variant} response"
+        )
+      },
+    )
   }
 
   /// One authenticated request, retried once where a retry can
@@ -599,11 +623,13 @@ impl RemoteCicada {
   ) -> anyhow::Result<Zeroizing<Vec<u8>>> {
     let status = response.status();
     if status.is_success() {
-      return read_capped(response, cap).await.with_context(|| {
-        format!(
-          "Failed to read the remote Cicada Core's {what} response"
-        )
-      });
+      return read_capped(response, cap, transport_error)
+        .await
+        .with_context(|| {
+          format!(
+            "Failed to read the remote Cicada Core's {what} response"
+          )
+        });
     }
     if status.is_redirection() {
       return Err(anyhow!(
@@ -740,23 +766,15 @@ impl RemoteCicada {
       *own = Some(minted.token.clone());
       return Ok(minted.token);
     }
-    // The shard guard drops at the end of the statement: only the
-    // slot's own lock is held across the mint.
-    let slot = TOKENS.entry(key.clone()).or_default().clone();
-    let mut cached = slot.lock().await;
     // A valid token is served whatever the backoffs: token calls
     // never pass the remote's auth limiter.
-    if let Some(token) = &*cached
-      && token.expires_at > Instant::now()
-    {
-      return Ok(token.token.clone());
-    }
-    // Waiters behind a refused mint fail fast.
-    check_backoffs(key, &self.origin)?;
-    let minted = self.mint(auth, key, hops).await?;
-    let token = minted.token.clone();
-    *cached = Some(minted);
-    Ok(token)
+    TOKENS
+      .get_or_mint(key, || async {
+        // Waiters behind a refused mint fail fast.
+        check_backoffs(key, &self.origin)?;
+        self.mint(auth, key, hops).await
+      })
+      .await
   }
 
   /// Drop `token` from the cache (compare and clear: a token a
@@ -771,15 +789,7 @@ impl RemoteCicada {
       }
       return;
     }
-    let Some(slot) = TOKENS.get(key).map(|slot| slot.clone()) else {
-      return;
-    };
-    let mut cached = slot.lock().await;
-    if cached.as_ref().is_some_and(|cached| {
-      cached.token.expose_secret() == token.expose_secret()
-    }) {
-      *cached = None;
-    }
+    TOKENS.drop_token(key, token.expose_secret()).await;
   }
 
   /// Exchange the api key for a token at the remote's
@@ -865,16 +875,17 @@ impl RemoteCicada {
         _ => anyhow!("CreateApiToken | {status} | {message}"),
       });
     }
-    let bytes = read_capped(response, TOKEN_CAP).await?;
-    let minted: Minted = serde_json::from_slice(&bytes).context(
-      "Failed to parse the remote CreateApiToken response",
-    )?;
+    let bytes =
+      read_capped(response, TOKEN_CAP, transport_error).await?;
+    let minted: Minted =
+      serde_json::from_slice(&bytes).map_err(json_error).context(
+        "Failed to parse the remote CreateApiToken response",
+      )?;
     let minted = Zeroizing::new(minted.token);
-    Ok(CachedToken {
-      token: SecretString::from(minted.to_string()),
-      expires_at: Instant::now()
-        + Duration::from_secs(ttl_seconds as u64).mul_f64(0.9),
-    })
+    Ok(CachedToken::leased(
+      SecretString::from(minted.to_string()),
+      Duration::from_secs(ttl_seconds as u64),
+    ))
   }
 
   // ================
@@ -972,7 +983,7 @@ impl RemoteCicada {
     if !response.status().is_success() {
       return false;
     }
-    read_capped(response, PUBLIC_KEY_CAP)
+    read_capped(response, PUBLIC_KEY_CAP, transport_error)
       .await
       .is_ok_and(|served| {
         std::str::from_utf8(&served)
@@ -1392,7 +1403,9 @@ fn transport_error(e: reqwest::Error) -> anyhow::Error {
 /// a body of another shape is never echoed.
 async fn remote_message(response: reqwest::Response) -> String {
   let status = response.status();
-  let Ok(bytes) = read_capped(response, ERROR_BODY_CAP).await else {
+  let Ok(bytes) =
+    read_capped(response, ERROR_BODY_CAP, transport_error).await
+  else {
     return format!("{status} (unreadable response)");
   };
   let Ok(serror) = mogh_error::try_deserialize_serror_bytes(&bytes)
@@ -1405,48 +1418,6 @@ async fn remote_message(response: reqwest::Response) -> String {
     message.push_str(&trace);
   }
   truncate(message, MAX_REMOTE_MESSAGE_BYTES)
-}
-
-fn truncate(mut message: String, max: usize) -> String {
-  if message.len() <= max {
-    return message;
-  }
-  let end = (0..=max)
-    .rev()
-    .find(|at| message.is_char_boundary(*at))
-    .unwrap_or_default();
-  message.truncate(end);
-  message.push_str("... (truncated)");
-  message
-}
-
-/// Read the body, refusing one over `cap` (by its declared length,
-/// else as it streams in).
-async fn read_capped(
-  mut response: reqwest::Response,
-  cap: usize,
-) -> anyhow::Result<Zeroizing<Vec<u8>>> {
-  let too_large = || anyhow!("The response exceeds {cap} bytes");
-  if let Some(length) = response.content_length()
-    && length > cap as u64
-  {
-    return Err(too_large());
-  }
-  let mut body = Zeroizing::new(Vec::with_capacity(
-    response
-      .content_length()
-      .map(|length| length as usize)
-      .unwrap_or_default(),
-  ));
-  while let Some(chunk) =
-    response.chunk().await.map_err(transport_error)?
-  {
-    if body.len() + chunk.len() > cap {
-      return Err(too_large());
-    }
-    body.extend_from_slice(&chunk);
-  }
-  Ok(body)
 }
 
 /// The remote is not configured with the host of the endpoint,

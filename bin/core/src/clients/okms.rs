@@ -6,7 +6,8 @@ use secrecy::{ExposeSecret as _, SecretString};
 use serde::{Deserialize, Serialize};
 
 use crate::clients::{
-  KeyCredential, ProviderCredential, ensure_success,
+  KeyCredential, ProviderCredential, SMALL_ANSWER_CAP, send_json,
+  url_with_segments,
 };
 
 /// The mTLS identity source: PEM files on the Core host (with the
@@ -154,28 +155,16 @@ impl Okms {
     let key_id = key_id
       .as_deref()
       .context("OvhKms encryption key missing 'key_id'")?;
-    let request = self
-      .client()
-      .await?
-      .post(format!(
-        "{endpoint}/api/{kms_id}/v1/servicekey/{key_id}/{operation}"
-      ))
-      .json(body);
-    let response = self
-      .authorize(request)
-      .await?
-      .send()
-      .await
-      .context("Failed to reach OVH KMS endpoint")?;
-    let response = ensure_success(
-      response,
+    let url = operation_url(endpoint, kms_id, key_id, operation)?;
+    let request = self.client().await?.post(url).json(body);
+    send_json(
+      self.authorize(request).await?,
+      "OVH KMS endpoint",
       &format!("OVH KMS {operation} failed"),
+      "Failed to parse OVH KMS response body",
+      SMALL_ANSWER_CAP,
     )
-    .await?;
-    response
-      .json()
-      .await
-      .context("Failed to parse OVH KMS response body")
+    .await
   }
 
   /// Attach the bearer token, when the provider has one (mTLS
@@ -213,6 +202,24 @@ impl Okms {
       .build()
       .context("Failed to build OVH KMS http client")
   }
+}
+
+/// The url of an operation on the service key: the KMS domain and
+/// key ids (UUIDs, from the provider / key config) each go in as one
+/// encoded path segment, so neither can point the call elsewhere.
+fn operation_url(
+  endpoint: &str,
+  kms_id: &str,
+  key_id: &str,
+  operation: &str,
+) -> mogh_error::anyhow::Result<reqwest::Url> {
+  url_with_segments(
+    &format!("{endpoint}/api"),
+    [kms_id, "v1", "servicekey", key_id]
+      .into_iter()
+      .chain(operation.split('/')),
+  )
+  .context("Invalid OVH KMS 'kms_id' / 'key_id'")
 }
 
 /// Go servers emit padded standard base64 for byte fields,
@@ -253,4 +260,86 @@ struct DecryptDataKeyRequest<'a> {
 struct DecryptDataKeyResponse {
   /// Standard base64 encoded raw key bytes.
   plaintext: String,
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  /// The data key answers are read up to a cap: an endless body
+  /// fails fast instead of being buffered until the client timeout.
+  #[tokio::test]
+  async fn endless_answers_are_cut_off() {
+    use crate::db::tests::cicada_mock::MockCore;
+    let mock = MockCore::start().await;
+    let okms = Okms {
+      endpoint: mock.endpoint(),
+      kms_id: String::from("kms"),
+      key_id: Some(String::from("key")),
+      token: Some(ProviderCredential::Inline("token".into())),
+      certificate: None,
+    };
+    mock.script_stream(
+      "/api/kms/v1/servicekey/key/datakey/decrypt",
+      64 << 10,
+      usize::MAX,
+    );
+    let error = tokio::time::timeout(
+      std::time::Duration::from_secs(10),
+      okms.decrypt_datakey("blob"),
+    )
+    .await
+    .expect("cut off, not read to the end")
+    .unwrap_err();
+    assert!(format!("{error:#}").contains("exceeds"), "{error:#}");
+  }
+
+  /// A transport error names no url (the endpoint and ids are
+  /// admin-only config).
+  #[tokio::test]
+  async fn transport_errors_carry_no_url() {
+    let okms = Okms {
+      endpoint: String::from("http://127.0.0.1:1"),
+      kms_id: String::from("the-kms-id"),
+      key_id: Some(String::from("the-key-id")),
+      token: Some(ProviderCredential::Inline("token".into())),
+      certificate: None,
+    };
+    let error = format!(
+      "{:#}",
+      okms.decrypt_datakey("blob").await.unwrap_err()
+    );
+    assert!(
+      error.contains("Failed to reach OVH KMS endpoint"),
+      "{error}"
+    );
+    for leak in ["127.0.0.1", "the-kms-id", "the-key-id", "/api/"] {
+      assert!(!error.contains(leak), "{leak}: {error}");
+    }
+  }
+
+  #[test]
+  fn operation_urls_keep_the_ids_in_their_segments() {
+    let endpoint = "https://eu-west-rbx.okms.ovh.net";
+    let kms = "5b4ea2b2-6ed7-4ad6-a6b7-1e9c4ff2b2b0";
+    let key = "2f6d1a64-0bd0-4f02-9a3c-0b3ae1d0f3e1";
+    assert_eq!(
+      operation_url(endpoint, kms, key, "datakey/decrypt")
+        .unwrap()
+        .to_string(),
+      format!(
+        "{endpoint}/api/{kms}/v1/servicekey/{key}/datakey/decrypt"
+      )
+    );
+    for key in ["../../other/v1/servicekey/x", "x?y", "a\\..\\b"] {
+      let url = operation_url(endpoint, kms, key, "datakey").unwrap();
+      let segments = url.path_segments().unwrap().collect::<Vec<_>>();
+      assert_eq!(segments.len(), 6, "{key:?} -> {url}");
+      assert_eq!(segments[..4], ["api", kms, "v1", "servicekey"]);
+      assert_eq!(segments[5], "datakey", "{url}");
+      assert_eq!(url.query(), None, "{url}");
+    }
+    assert!(operation_url(endpoint, kms, "..", "datakey").is_err());
+    assert!(operation_url(endpoint, "", key, "datakey").is_err());
+  }
 }

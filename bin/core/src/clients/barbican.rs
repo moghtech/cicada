@@ -11,8 +11,14 @@ use serde_json::json;
 use futures_util::{StreamExt as _, TryStreamExt as _, stream};
 
 use crate::clients::{
-  FAN_OUT, ProviderCredential, ensure_success, http_client,
+  FAN_OUT, PAYLOAD_CAP, ProviderCredential, SMALL_ANSWER_CAP,
+  ensure_success, http_client, read_text, send_json, send_request,
+  url_with_segments,
 };
+
+/// The remotes named in transport errors (see [send_request]).
+const KEY_MANAGER: &str = "Barbican endpoint";
+const KEYSTONE: &str = "Keystone auth endpoint";
 
 /// Client for the OpenStack Key Manager (Barbican) v1 REST
 /// API, used to store / fetch the base64url encoded master key of
@@ -91,24 +97,21 @@ impl Barbican {
   ) -> mogh_error::anyhow::Result<String> {
     let client = http_client("Barbican")?;
     let token = self.token(&client).await?;
-    let response = client
-      .post(format!("{}/v1/secrets", self.endpoint))
-      .header("X-Auth-Token", token.expose_secret())
-      .json(&StoreSecretRequest {
-        name,
-        payload,
-        payload_content_type: "text/plain",
-      })
-      .send()
-      .await
-      .context("Failed to reach Barbican endpoint")?;
-    let response =
-      ensure_success(response, "Barbican store secret failed")
-        .await?;
-    let res: StoreSecretResponse = response
-      .json()
-      .await
-      .context("Failed to parse Barbican store secret response")?;
+    let res: StoreSecretResponse = send_json(
+      client
+        .post(format!("{}/v1/secrets", self.endpoint))
+        .header("X-Auth-Token", token.expose_secret())
+        .json(&StoreSecretRequest {
+          name,
+          payload,
+          payload_content_type: "text/plain",
+        }),
+      KEY_MANAGER,
+      "Barbican store secret failed",
+      "Failed to parse Barbican store secret response",
+      SMALL_ANSWER_CAP,
+    )
+    .await?;
     Ok(res.secret_ref)
   }
 
@@ -118,23 +121,22 @@ impl Barbican {
     &self,
     secret_ref: &str,
   ) -> mogh_error::anyhow::Result<Zeroizing<String>> {
-    let id = secret_id(secret_ref)?;
+    let url = payload_url(&self.endpoint, secret_ref)?;
     let client = http_client("Barbican")?;
     let token = self.token(&client).await?;
-    let response = client
-      .get(format!("{}/v1/secrets/{id}/payload", self.endpoint))
-      .header("X-Auth-Token", token.expose_secret())
-      .header("Accept", "text/plain")
-      .send()
-      .await
-      .context("Failed to reach Barbican endpoint")?;
+    let response = send_request(
+      client
+        .get(url)
+        .header("X-Auth-Token", token.expose_secret())
+        .header("Accept", "text/plain"),
+      KEY_MANAGER,
+    )
+    .await?;
     let response =
       ensure_success(response, "Barbican fetch secret failed")
         .await?;
-    response
-      .text()
+    read_text(response, PAYLOAD_CAP)
       .await
-      .map(Zeroizing::new)
       .context("Failed to read Barbican secret payload")
   }
 
@@ -160,22 +162,23 @@ impl Barbican {
     let secret = self.credential_secret.value().await.context(
       "Failed to read Barbican application credential secret",
     )?;
-    let response = client
-      .post(format!("{}/v3/auth/tokens", self.auth_endpoint))
-      .json(&json!({
-        "auth": {
-          "identity": {
-            "methods": ["application_credential"],
-            "application_credential": {
-              "id": self.credential_id,
-              "secret": secret.expose_secret(),
+    let response = send_request(
+      client
+        .post(format!("{}/v3/auth/tokens", self.auth_endpoint))
+        .json(&json!({
+          "auth": {
+            "identity": {
+              "methods": ["application_credential"],
+              "application_credential": {
+                "id": self.credential_id,
+                "secret": secret.expose_secret(),
+              }
             }
           }
-        }
-      }))
-      .send()
-      .await
-      .context("Failed to reach Keystone auth endpoint")?;
+        })),
+      KEYSTONE,
+    )
+    .await?;
     let response =
       ensure_success(response, "Keystone authentication failed")
         .await?;
@@ -222,6 +225,22 @@ fn secret_id(secret_ref: &str) -> mogh_error::anyhow::Result<&str> {
     .context("Invalid Barbican secret ref")
 }
 
+/// The payload url of the secret a ref names, on the configured
+/// endpoint. The id comes from the remote (a listing, or the ref
+/// stored at key creation), so it goes in as one encoded path
+/// segment: whatever it holds, the request stays a payload read
+/// of one secret.
+fn payload_url(
+  endpoint: &str,
+  secret_ref: &str,
+) -> mogh_error::anyhow::Result<reqwest::Url> {
+  url_with_segments(
+    &format!("{endpoint}/v1/secrets"),
+    [secret_id(secret_ref)?, "payload"],
+  )
+  .context("Invalid Barbican secret ref")
+}
+
 /// A Key Manager session holding one Keystone token for many calls.
 pub struct BarbicanSession {
   client: reqwest::Client,
@@ -250,25 +269,25 @@ impl BarbicanSession {
     else {
       return Ok(None);
     };
-    let id = secret_id(&secret_ref)?;
-    let response = self
-      .client
-      .get(format!("{}/v1/secrets/{id}/payload", self.endpoint))
-      .header("X-Auth-Token", self.token.expose_secret())
-      .header("Accept", "text/plain")
-      .send()
-      .await
-      .context("Failed to reach Barbican endpoint")?;
+    let url = payload_url(&self.endpoint, &secret_ref)?;
+    let response = send_request(
+      self
+        .client
+        .get(url)
+        .header("X-Auth-Token", self.token.expose_secret())
+        .header("Accept", "text/plain"),
+      KEY_MANAGER,
+    )
+    .await?;
     let response = ensure_success(
       response,
       "Barbican fetch secret payload failed",
     )
     .await?;
-    response
-      .text()
+    read_text(response, PAYLOAD_CAP)
       .await
       .context("Failed to read Barbican secret payload")
-      .map(|payload| Some(Zeroizing::new(payload)))
+      .map(Some)
   }
 
   /// (name, secret_ref) of every secret, paged through the full
@@ -301,21 +320,18 @@ impl BarbicanSession {
       {
         query.push(("name", name.to_string()));
       }
-      let response = self
-        .client
-        .get(format!("{}/v1/secrets", self.endpoint))
-        .query(&query)
-        .header("X-Auth-Token", self.token.expose_secret())
-        .send()
-        .await
-        .context("Failed to reach Barbican endpoint")?;
-      let response =
-        ensure_success(response, "Barbican list secrets failed")
-          .await?;
-      let res: ListSecretsResponse = response
-        .json()
-        .await
-        .context("Failed to parse Barbican list secrets response")?;
+      let res: ListSecretsResponse = send_json(
+        self
+          .client
+          .get(format!("{}/v1/secrets", self.endpoint))
+          .query(&query)
+          .header("X-Auth-Token", self.token.expose_secret()),
+        KEY_MANAGER,
+        "Barbican list secrets failed",
+        "Failed to parse Barbican list secrets response",
+        PAYLOAD_CAP,
+      )
+      .await?;
       let count = res.secrets.len();
       for secret in res.secrets {
         if let Some(name) = secret.name {
@@ -378,14 +394,15 @@ impl BarbicanSession {
 
   /// Cheap authenticated probe of the Key Manager.
   pub async fn probe(&self) -> mogh_error::anyhow::Result<()> {
-    let response = self
-      .client
-      .get(format!("{}/v1/secrets", self.endpoint))
-      .query(&[("limit", "1")])
-      .header("X-Auth-Token", self.token.expose_secret())
-      .send()
-      .await
-      .context("Failed to reach Barbican endpoint")?;
+    let response = send_request(
+      self
+        .client
+        .get(format!("{}/v1/secrets", self.endpoint))
+        .query(&[("limit", "1")])
+        .header("X-Auth-Token", self.token.expose_secret()),
+      KEY_MANAGER,
+    )
+    .await?;
     ensure_success(response, "Barbican probe failed").await?;
     Ok(())
   }
@@ -430,6 +447,163 @@ struct StoreSecretResponse {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  /// A redirect to another origin is never followed: a 307 would
+  /// re-send the Keystone login, application credential secret
+  /// included, to its target.
+  #[tokio::test]
+  async fn cross_origin_redirects_are_refused_and_never_followed() {
+    use crate::db::tests::cicada_mock::MockCore;
+    let keystone = MockCore::start().await;
+    let target = MockCore::start().await;
+    keystone.script_with_headers(
+      "/v3/auth/tokens",
+      axum::http::StatusCode::TEMPORARY_REDIRECT,
+      &[(
+        "location",
+        &format!("{}/v3/auth/tokens", target.endpoint()),
+      )],
+      "",
+    );
+    let barbican = Barbican::with_credential(
+      Some(keystone.endpoint()),
+      Some(keystone.endpoint()),
+      Some(String::from("app-credential-id")),
+      ProviderCredential::Inline("app-credential-secret".into()),
+    )
+    .unwrap();
+    let error = format!(
+      "{:#}",
+      barbican.session().await.err().expect("refused")
+    );
+    assert!(error.contains("redirect"), "{error}");
+    assert!(target.seen().is_empty(), "{:#?}", target.seen());
+  }
+
+  /// Listings and payloads are read up to a cap: an endless body
+  /// fails fast instead of being buffered until the client timeout.
+  #[tokio::test]
+  async fn endless_answers_are_cut_off() {
+    use crate::db::tests::cicada_mock::MockCore;
+    const IN_TIME: std::time::Duration =
+      std::time::Duration::from_secs(10);
+    let mock = MockCore::start().await;
+    let barbican = Barbican::with_credential(
+      Some(mock.endpoint()),
+      Some(mock.endpoint()),
+      Some(String::from("app-credential-id")),
+      ProviderCredential::Inline("app-credential-secret".into()),
+    )
+    .unwrap();
+    let keystone = || {
+      mock.script_with_headers(
+        "/v3/auth/tokens",
+        axum::http::StatusCode::CREATED,
+        &[("x-subject-token", "keystone-token")],
+        "",
+      )
+    };
+
+    keystone();
+    mock.script_stream("/v1/secrets", 64 << 10, usize::MAX);
+    let error = tokio::time::timeout(IN_TIME, async {
+      barbican.session().await?.list_secret_names("app/").await
+    })
+    .await
+    .expect("cut off, not read to the end")
+    .unwrap_err();
+    assert!(format!("{error:#}").contains("exceeds"), "{error:#}");
+
+    keystone();
+    mock.script_stream(
+      "/v1/secrets/some-id/payload",
+      64 << 10,
+      usize::MAX,
+    );
+    let error = tokio::time::timeout(
+      IN_TIME,
+      barbican.fetch_secret("https://x/v1/secrets/some-id"),
+    )
+    .await
+    .expect("cut off, not read to the end")
+    .unwrap_err();
+    assert!(format!("{error:#}").contains("exceeds"), "{error:#}");
+  }
+
+  /// A transport error names no url (the endpoints are admin-only
+  /// config): neither Keystone's nor the Key Manager's.
+  #[tokio::test]
+  async fn transport_errors_carry_no_url() {
+    use crate::db::tests::cicada_mock::MockCore;
+    let keystone = MockCore::start().await;
+    let closed = "http://127.0.0.2:1";
+    for (endpoint, auth_endpoint) in [
+      (closed.to_string(), closed.to_string()),
+      (closed.to_string(), keystone.endpoint()),
+    ] {
+      keystone.script_with_headers(
+        "/v3/auth/tokens",
+        axum::http::StatusCode::CREATED,
+        &[("x-subject-token", "keystone-token")],
+        "",
+      );
+      let barbican = Barbican::with_credential(
+        Some(endpoint),
+        Some(auth_endpoint),
+        Some(String::from("app-credential-id")),
+        ProviderCredential::Inline("app-credential-secret".into()),
+      )
+      .unwrap();
+      let error = format!(
+        "{:#}",
+        barbican
+          .fetch_secret("https://x/v1/secrets/the-secret-id")
+          .await
+          .unwrap_err()
+      );
+      assert!(error.contains("Failed to reach"), "{error}");
+      for leak in ["127.0.0.", "the-secret-id", "/v1/", "/v3/"] {
+        assert!(!error.contains(leak), "{leak}: {error}");
+      }
+    }
+  }
+
+  /// A secret ref's id is one path segment on the configured
+  /// endpoint, whatever the ref (stored, or listed by the remote)
+  /// holds.
+  #[test]
+  fn payload_urls_stay_on_one_secret() {
+    let endpoint = "https://keymanager.example.com:9311";
+    let path = |secret_ref: &str| {
+      payload_url(endpoint, secret_ref).map(|url| url.to_string())
+    };
+    assert_eq!(
+      path("https://internal:9311/v1/secrets/0b7c1a2e-uuid").unwrap(),
+      "https://keymanager.example.com:9311/v1/secrets/0b7c1a2e-uuid/payload"
+    );
+    assert_eq!(
+      path("https://internal:9311/v1/secrets/0b7c1a2e-uuid/")
+        .unwrap(),
+      "https://keymanager.example.com:9311/v1/secrets/0b7c1a2e-uuid/payload"
+    );
+    for secret_ref in [
+      "https://x/v1/secrets/..\\..\\v1\\orders",
+      "https://x/v1/secrets/id?x=",
+      "https://x/v1/secrets/id#x",
+      "https://x/v1/secrets/.\t.",
+      "https://x/v1/secrets/%2e%2e",
+    ] {
+      let url = payload_url(endpoint, secret_ref).unwrap();
+      let segments = url.path_segments().unwrap().collect::<Vec<_>>();
+      assert_eq!(segments.len(), 4, "{secret_ref:?} -> {url}");
+      assert_eq!(segments[..2], ["v1", "secrets"], "{url}");
+      assert_eq!(segments[3], "payload", "{url}");
+      assert_eq!(url.query(), None, "{url}");
+    }
+    for secret_ref in ["", "https://x/v1/secrets/..", "https://x/."] {
+      assert!(path(secret_ref).is_err(), "{secret_ref:?}");
+    }
+  }
 
   #[test]
   fn prefix_names_strip_sort_dedupe_and_drop_substring_hits() {

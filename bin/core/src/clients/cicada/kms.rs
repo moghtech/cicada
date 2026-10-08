@@ -57,6 +57,7 @@ pub fn decode_blob(blob: &str) -> anyhow::Result<EncryptedData> {
     .decode(body.as_bytes())
     .context("Not a WrapKey blob (invalid base64)")?;
   serde_json::from_slice(&json)
+    .map_err(crate::clients::json_error)
     .context("Not a WrapKey blob (invalid envelope)")
 }
 
@@ -103,12 +104,20 @@ mod tests {
       "ck1:aGk=", // valid base64, not an envelope
       &format!("ck2:{}", "a".repeat(40)),
       &format!("ck1:{}", "a".repeat(MAX_BLOB_BYTES + 8)),
+      // Valid base64 of JSON of another type: serde's own message
+      // would quote it.
+      &format!("ck1:{}", BASE64.encode(br#""echoed-ciphertext""#)),
+      &format!(
+        "ck1:{}",
+        BASE64.encode(br#"{"key": "echoed-ciphertext"}"#)
+      ),
     ] {
       let error = format!("{:#}", decode_blob(bad).unwrap_err());
       assert!(error.contains("blob"), "{error}");
       if bad.len() > 16 {
         assert!(!error.contains(&bad[8..16]), "echoed: {error}");
       }
+      assert!(!error.contains("echoed-ciphertext"), "{error}");
     }
   }
 }

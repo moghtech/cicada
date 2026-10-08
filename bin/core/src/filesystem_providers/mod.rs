@@ -43,11 +43,11 @@ use crate::{
     query::{
       self,
       filesystem_source::Source,
-      node::{CreateNodeData, CreateNodeQuery},
+      node::{CreateNodeData, NewNode, NewNodeParent, SyncDataWrite},
     },
     sql::new_id,
   },
-  encryption::{decrypt_string, encrypt_data, encryption_keys},
+  encryption::{decrypt_string, encrypt_data, usable_encryption_key},
 };
 
 pub mod cicada;
@@ -99,6 +99,23 @@ pub fn sync_lock(provider_id: &str) -> Arc<tokio::sync::Mutex<()>> {
     .clone()
 }
 
+/// The [sync_lock]s of several providers, each taken once, in id
+/// order: a request naming a provider twice cannot wait on itself,
+/// and requests over the same providers queue up instead of
+/// deadlocking.
+pub async fn sync_locks<'a>(
+  provider_ids: impl IntoIterator<Item = &'a str>,
+) -> Vec<tokio::sync::OwnedMutexGuard<()>> {
+  let mut ids = provider_ids.into_iter().collect::<Vec<_>>();
+  ids.sort_unstable();
+  ids.dedup();
+  let mut guards = Vec::with_capacity(ids.len());
+  for id in ids {
+    guards.push(sync_lock(id).lock_owned().await);
+  }
+  guards
+}
+
 /// The provider's credential (git: the https token; Cicada: the
 /// api secret or signing key): the decrypted inline credential,
 /// the token file's contents, or None (anonymous git).
@@ -134,6 +151,16 @@ pub async fn resolve_token(
     )),
     None => Ok(None),
   }
+}
+
+/// Whether a synced entry's name may become a node as it is: the
+/// name the API would store (`validate_name`, trimmed, at most 255
+/// bytes) is the name itself. Any other name could never be created
+/// through the API, fail the node insert, or be held under another
+/// name, so the source walks skip it.
+pub(crate) fn valid_node_name(name: &str) -> bool {
+  crate::names::validate_name("node", name).ok().as_deref()
+    == Some(name)
 }
 
 /// Path-component rule shared by git repos and every kind's
@@ -310,7 +337,7 @@ async fn fetch_and_sync(
 
   match failures.len() {
     0 => Ok(()),
-    1 => Err(anyhow!("{}", failures[0]).into()),
+    1 => Err(anyhow!("{}", source_error(&failures[0])).into()),
     failed => Err(
       anyhow!(
         "{failed} of {} filesystem(s) failed to sync; \
@@ -322,19 +349,40 @@ async fn fetch_and_sync(
   }
 }
 
-/// Record (and log) one source's sync failure.
+/// How much of a source's sync error is kept: it is stored in
+/// `filesystems.last_error` (served on every filesystem record, and
+/// rewritten on every poll while the failure lasts), logged, and
+/// returned by the request that synced. Errors naming files are
+/// bounded where they are built (`cicada::failed_files`); this caps
+/// every error, whatever it carries.
+const MAX_SOURCE_ERROR_BYTES: usize = 4096;
+
+/// A sync error as it is kept, see [MAX_SOURCE_ERROR_BYTES].
+fn source_error(message: &str) -> String {
+  crate::clients::truncate(
+    message.to_string(),
+    MAX_SOURCE_ERROR_BYTES,
+  )
+}
+
+/// Record (and log) one source's sync failure, capped
+/// ([source_error]).
 async fn fail_source(
   provider: &FilesystemProviderRecord,
   source: &Source,
   message: &str,
 ) -> mogh_error::Result<()> {
+  let message = source_error(message);
   warn!(
     "Filesystem provider '{}' failed to sync filesystem '{}' \
     | {message}",
     provider.name, source.filesystem.0
   );
-  query::filesystem_source::update_source_status(source, Err(message))
-    .await
+  query::filesystem_source::update_source_status(
+    source,
+    Err(&message),
+  )
+  .await
 }
 
 /// The key a sync writes the filesystem's files under: the
@@ -390,7 +438,7 @@ impl Contents<'_> {
     plan: &SyncPlan,
   ) -> mogh_error::Result<()> {
     match self {
-      Contents::Git(_) => Ok(()),
+      Contents::Git(contents) => contents.before_writes().await,
       Contents::Cicada(contents) => {
         contents.before_writes(plan).await
       }
@@ -425,10 +473,7 @@ pub(crate) async fn prepare(
           .context("Filesystem is archived or no longer exists")
       })?;
   let encryption_key = sync_write_key(&filesystem).await?;
-  encryption_keys()
-    .get_or_insert(&encryption_key.0)
-    .await
-    .map_err(|e| e.error.context("Encryption key is not usable"))?;
+  usable_encryption_key(&encryption_key.0).await?;
   let nodes =
     query::node::list_filesystem_nodes(&source.filesystem).await?;
   Ok(Prepared {
@@ -438,9 +483,11 @@ pub(crate) async fn prepare(
 }
 
 /// Reconcile the filesystem's nodes (as [prepare]d) against the
-/// desired tree. Returns the files whose content could not be
-/// fetched (Cicada: each skipped, keeping its previous content,
-/// while the others apply); git fails the sync instead.
+/// desired tree, written in chunks of a transaction each
+/// ([SYNC_CHUNK_NODES]). Returns the files whose content could not
+/// be fetched (Cicada: each skipped, keeping its previous content,
+/// while the others apply); git fails the sync instead, keeping
+/// what it wrote before.
 pub(crate) async fn apply_tree(
   source: &Source,
   prepared: Prepared,
@@ -472,133 +519,131 @@ pub(crate) async fn apply_tree(
   }
   contents.before_writes(&plan).await?;
   let mut failures = Vec::new();
+  let SyncPlan {
+    archive,
+    create_folders,
+    create_files,
+    update_files,
+    update_meta,
+  } = plan;
 
   // Archives first (freeing conflicting names), then folders
-  // shallow-first, then files.
-  for id in plan.archive {
-    query::node::delete_node(id, filesystem_id, None).await?;
+  // shallow-first, then files, each in chunks ([SYNC_CHUNK_NODES]).
+  for chunk in archive.chunks(SYNC_CHUNK_NODES) {
+    // Archive only: removals stay recoverable even when another
+    // request archived a node since the listing.
+    query::node::archive_nodes(chunk.to_vec(), filesystem_id).await?;
   }
 
-  // Folder path -> inode, for parent resolution. Seeded from the
-  // surviving folders, extended as folders are created.
-  let mut folder_inodes: HashMap<String, u64> = actual
-    .iter()
-    .filter(|(_, node)| matches!(node.kind, NodeKind::Folder))
-    .map(|(path, node)| (path.clone(), node.inode))
-    .collect();
-  let parent_of = |folder_inodes: &HashMap<String, u64>,
-                   path: &str|
-   -> mogh_error::Result<u64> {
-    match path.rsplit_once('/') {
-      None => Ok(1),
-      Some((parent, _)) => folder_inodes
-        .get(parent)
-        .copied()
-        .with_context(|| {
-          format!("Missing synced parent folder '{parent}'")
-        })
-        .map_err(Into::into),
+  let mut creates =
+    CreateBatch::new(filesystem_id, 1, surviving_folders(&actual));
+  let queued = async {
+    for path in create_folders {
+      creates.folder(path).await?;
     }
-  };
-
-  for path in plan.create_folders {
-    let parent = parent_of(&folder_inodes, &path)?;
-    let name = path.rsplit('/').next().unwrap_or(&path).to_string();
-    let node = query::node::create_node(CreateNodeQuery {
-      filesystem: filesystem_id.clone(),
-      parent,
-      name,
-      kind: NodeKind::Folder,
-      perm: None,
-      checkpointing: None,
-      interpolation: None,
-    })
-    .await?;
-    folder_inodes.insert(path, node.inode);
-  }
-
-  for file in plan.create_files {
-    // Read the content before creating the node: non-UTF-8 (or
-    // oversized) files are skipped entirely.
-    let fetched = match contents.fetch(&file).await {
-      Ok(Some(fetched)) => fetched,
-      Ok(None) => continue,
-      Err(e) if contents.isolates_failures() => {
-        failures.push(format!("'{}': {:#}", file.path, e.error));
-        continue;
-      }
-      Err(e) => return Err(e),
-    };
-    let parent = parent_of(&folder_inodes, &file.path)?;
-    let name = file
-      .path
-      .rsplit('/')
-      .next()
-      .unwrap_or(&file.path)
-      .to_string();
-    // Encrypted before the row exists (the id is its associated
-    // data) and inserted with it, so no reader ever sees the file
-    // without its contents.
-    let id = NodeId::from_u128(new_id().as_u128());
-    let data =
-      encrypt_data(&encryption_key.0, fetched.data.as_bytes(), &id.0)
+    for file in create_files {
+      // Read the content before creating the node: non-UTF-8 (or
+      // oversized) files are skipped entirely.
+      let fetched = match contents.fetch(&file).await {
+        Ok(Some(fetched)) => fetched,
+        Ok(None) => continue,
+        Err(e) if contents.isolates_failures() => {
+          failures.push(format!("'{}': {:#}", file.path, e.error));
+          continue;
+        }
+        Err(e) => return Err(e),
+      };
+      // Encrypted before the row exists (the id is its associated
+      // data) and inserted with it, so no reader ever sees the file
+      // without its contents.
+      let id = NodeId::from_u128(new_id().as_u128());
+      let data = encrypt_data(
+        &encryption_key.0,
+        fetched.data.as_bytes(),
+        &id.0,
+      )
+      .await?;
+      creates
+        .file(
+          file.path,
+          file.perm,
+          file.interpolation,
+          CreateNodeData {
+            id,
+            encryption_key: encryption_key.clone(),
+            data,
+            size: fetched.data.len() as u64,
+            checkpoint: None,
+            synced_oid: Some(fetched.marker),
+          },
+        )
         .await?;
-    query::node::create_file_node(
-      CreateNodeQuery {
-        filesystem: filesystem_id.clone(),
-        parent,
-        name,
-        kind: NodeKind::File,
-        perm: file.perm,
-        checkpointing: None,
-        interpolation: file.interpolation,
-      },
-      CreateNodeData {
+    }
+    Ok::<_, mogh_error::Error>(())
+  }
+  .await;
+  // Whatever stopped the queue, what it queued before is written:
+  // git fails the sync on the first file it cannot read, keeping
+  // the files before it (the placeholder stamp keeps the sync from
+  // being skipped later).
+  let flushed = creates.flush().await;
+  queued?;
+  flushed?;
+
+  let mut writes = Vec::new();
+  let mut bytes = 0;
+  let queued = async {
+    for (id, file) in update_files {
+      let fetched = match contents.fetch(&file).await {
+        Ok(Some(fetched)) => fetched,
+        // Became non-UTF-8 / oversized: keep the previous contents.
+        Ok(None) => continue,
+        Err(e) if contents.isolates_failures() => {
+          failures.push(format!("'{}': {:#}", file.path, e.error));
+          continue;
+        }
+        Err(e) => return Err(e),
+      };
+      let node_key =
+        key_by_node.get(&id.0).unwrap_or(&encryption_key).clone();
+      let data =
+        encrypt_data(&node_key.0, fetched.data.as_bytes(), &id.0)
+          .await?;
+      let size = fetched.data.len() as u64;
+      writes.push(SyncDataWrite {
         id,
-        encryption_key: encryption_key.clone(),
+        encryption_key: node_key,
         data,
-        size: fetched.data.len() as u64,
-        checkpoint: None,
-        synced_oid: Some(fetched.marker),
-      },
-    )
-    .await?;
-  }
-
-  for (id, file) in plan.update_files {
-    let fetched = match contents.fetch(&file).await {
-      Ok(Some(fetched)) => fetched,
-      // Became non-UTF-8 / oversized: keep the previous contents.
-      Ok(None) => continue,
-      Err(e) if contents.isolates_failures() => {
-        failures.push(format!("'{}': {:#}", file.path, e.error));
-        continue;
-      }
-      Err(e) => return Err(e),
-    };
-    let node_key =
-      key_by_node.get(&id.0).unwrap_or(&encryption_key).clone();
-    let data =
-      encrypt_data(&node_key.0, fetched.data.as_bytes(), &id.0)
+        size,
+        synced_oid: fetched.marker,
+        perm: file.perm,
+        interpolation: file.interpolation,
+      });
+      bytes += size;
+      if writes.len() >= SYNC_CHUNK_NODES || bytes >= SYNC_CHUNK_BYTES
+      {
+        bytes = 0;
+        query::node::update_nodes_from_sync(std::mem::take(
+          &mut writes,
+        ))
         .await?;
-    query::node::update_node_from_sync(
-      id,
-      node_key,
-      data,
-      fetched.data.len() as u64,
-      &fetched.marker,
-      file.perm,
-      file.interpolation,
-    )
-    .await?;
+      }
+    }
+    Ok::<_, mogh_error::Error>(())
   }
+  .await;
+  let flushed = query::node::update_nodes_from_sync(writes).await;
+  queued?;
+  flushed?;
 
-  for (id, file) in plan.update_meta {
-    query::node::update_node_meta_from_sync(
-      id,
+  for chunk in update_meta.chunks(SYNC_CHUNK_NODES) {
+    query::node::update_nodes_meta_from_sync(
+      crate::db::pool(),
       filesystem_id,
-      file.perm,
-      file.interpolation,
+      chunk
+        .iter()
+        .map(|(id, file)| (id.clone(), file.perm, file.interpolation))
+        .collect(),
     )
     .await?;
   }
@@ -610,6 +655,184 @@ pub(crate) async fn apply_tree(
   );
 
   Ok(failures)
+}
+
+/// How many nodes one transaction of a sync writes at most (the
+/// provider syncs and the folder sync, SyncFilesystemFiles): their
+/// creates, archives and writes go in chunks of this many, instead
+/// of a transaction per node.
+pub(crate) const SYNC_CHUNK_NODES: usize = 256;
+
+/// How many bytes of file contents a chunk of creates or writes
+/// holds at most before it is written, whatever its node count
+/// ([SYNC_CHUNK_NODES]): a sync keeps one chunk in memory. A file
+/// larger than this goes alone.
+pub(crate) const SYNC_CHUNK_BYTES: u64 = 8 * 1024 * 1024;
+
+/// The surviving folders of a sync's listing (path -> inode): where
+/// the paths it creates resolve their parents.
+pub(crate) fn surviving_folders(
+  actual: &HashMap<String, reconcile::ActualNode>,
+) -> HashMap<String, u64> {
+  actual
+    .iter()
+    .filter(|(_, node)| matches!(node.kind, NodeKind::Folder))
+    .map(|(path, node)| (path.clone(), node.inode))
+    .collect()
+}
+
+/// A node a [CreateBatch] wrote.
+pub(crate) struct CreatedNode {
+  /// Its path, as queued.
+  pub path: String,
+  pub id: NodeId,
+  /// A file, rather than a folder.
+  pub file: bool,
+}
+
+/// The creates of a sync, queued shallow-first and written a chunk
+/// at a time ([query::node::create_nodes], see [SYNC_CHUNK_NODES]):
+/// a queued path finds its parent among the folders that exist or
+/// were queued before it.
+pub(crate) struct CreateBatch<'a> {
+  filesystem: &'a FilesystemId,
+  /// The parent of a top-level path: the root (1), or the folder
+  /// sync's target folder.
+  base: u64,
+  /// Folder path -> inode, of the folders that exist.
+  folders: HashMap<String, u64>,
+  /// The queued nodes, by path.
+  queued: Vec<(String, NewNode)>,
+  /// Queued folder path -> its position in `queued`.
+  queued_folders: HashMap<String, usize>,
+  queued_bytes: u64,
+}
+
+impl<'a> CreateBatch<'a> {
+  pub(crate) fn new(
+    filesystem: &'a FilesystemId,
+    base: u64,
+    folders: HashMap<String, u64>,
+  ) -> CreateBatch<'a> {
+    CreateBatch {
+      filesystem,
+      base,
+      folders,
+      queued: Vec::new(),
+      queued_folders: HashMap::new(),
+      queued_bytes: 0,
+    }
+  }
+
+  fn parent_of(
+    &self,
+    path: &str,
+  ) -> mogh_error::Result<NewNodeParent> {
+    let Some((parent, _)) = path.rsplit_once('/') else {
+      return Ok(NewNodeParent::Inode(self.base));
+    };
+    if let Some(position) = self.queued_folders.get(parent) {
+      return Ok(NewNodeParent::Batch(*position));
+    }
+    self
+      .folders
+      .get(parent)
+      .copied()
+      .map(NewNodeParent::Inode)
+      .with_context(|| {
+        format!("Missing synced parent folder '{parent}'")
+      })
+      .map_err(Into::into)
+  }
+
+  /// Queue a folder. Returns what a chunk written on the way
+  /// created ([CreateBatch::flush]).
+  pub(crate) async fn folder(
+    &mut self,
+    path: String,
+  ) -> mogh_error::Result<Vec<CreatedNode>> {
+    let parent = self.parent_of(&path)?;
+    self.queued_folders.insert(path.clone(), self.queued.len());
+    let name = path.rsplit('/').next().unwrap_or(&path).to_string();
+    self.queued.push((
+      path,
+      NewNode {
+        parent,
+        name,
+        perm: None,
+        interpolation: None,
+        file: None,
+      },
+    ));
+    self.flush_if_full().await
+  }
+
+  /// Queue a file with its contents. Returns what a chunk written
+  /// on the way created ([CreateBatch::flush]).
+  pub(crate) async fn file(
+    &mut self,
+    path: String,
+    perm: Option<u16>,
+    interpolation: Option<cicada_client::entities::InterpolationMode>,
+    data: CreateNodeData,
+  ) -> mogh_error::Result<Vec<CreatedNode>> {
+    let parent = self.parent_of(&path)?;
+    let name = path.rsplit('/').next().unwrap_or(&path).to_string();
+    self.queued_bytes += data.size;
+    self.queued.push((
+      path,
+      NewNode {
+        parent,
+        name,
+        perm,
+        interpolation,
+        file: Some(data),
+      },
+    ));
+    self.flush_if_full().await
+  }
+
+  async fn flush_if_full(
+    &mut self,
+  ) -> mogh_error::Result<Vec<CreatedNode>> {
+    if self.queued.len() >= SYNC_CHUNK_NODES
+      || self.queued_bytes >= SYNC_CHUNK_BYTES
+    {
+      self.flush().await
+    } else {
+      Ok(Vec::new())
+    }
+  }
+
+  /// Write the queued nodes, in one transaction: what they created.
+  /// A failed chunk is dropped (its transaction rolled back).
+  pub(crate) async fn flush(
+    &mut self,
+  ) -> mogh_error::Result<Vec<CreatedNode>> {
+    if self.queued.is_empty() {
+      return Ok(Vec::new());
+    }
+    self.queued_folders.clear();
+    self.queued_bytes = 0;
+    let (paths, nodes): (Vec<_>, Vec<_>) =
+      std::mem::take(&mut self.queued).into_iter().unzip();
+    let files = nodes
+      .iter()
+      .map(|node| node.file.is_some())
+      .collect::<Vec<_>>();
+    let created =
+      query::node::create_nodes(self.filesystem, nodes).await?;
+    let mut nodes = Vec::with_capacity(created.len());
+    for ((path, file), (id, inode)) in
+      paths.into_iter().zip(files).zip(created)
+    {
+      if !file {
+        self.folders.insert(path.clone(), inode);
+      }
+      nodes.push(CreatedNode { path, id, file });
+    }
+    Ok(nodes)
+  }
 }
 
 /// The background sync loop: every tick, sync the providers whose
@@ -650,5 +873,23 @@ pub async fn poll_loop() {
         let _ = sync_provider_locked(&provider.id, guard).await;
       });
     }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  /// Whatever a sync error carries, what is kept of it is bounded.
+  #[test]
+  fn source_errors_are_capped() {
+    assert_eq!(source_error("short"), "short");
+    let kept = source_error(&"é".repeat(MAX_SOURCE_ERROR_BYTES));
+    assert!(kept.ends_with("... (truncated)"), "{kept}");
+    assert!(
+      kept.len() <= MAX_SOURCE_ERROR_BYTES + "... (truncated)".len(),
+      "{}",
+      kept.len()
+    );
   }
 }

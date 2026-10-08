@@ -297,6 +297,28 @@ pub fn ensure_cicada_endpoint(
   Ok(())
 }
 
+/// The warning for a provider reached over plain http (allowed,
+/// for in-cluster setups), None for any other endpoint: `travels`
+/// names what crosses the hop unencrypted, where responses can be
+/// forged too. `what` names the provider. Shared by every provider
+/// kind that warns ([warn_http] for the Cicada kinds).
+pub fn plain_http_warning(
+  what: &str,
+  endpoint: &str,
+  travels: &str,
+) -> Option<String> {
+  endpoint
+    .trim()
+    .to_ascii_lowercase()
+    .starts_with("http://")
+    .then(|| {
+      format!(
+        "{what} uses plain http: {travels} travel unencrypted, and \
+        responses can be forged (use https)"
+      )
+    })
+}
+
 /// Warn of a Cicada provider over plain http (allowed, like for
 /// Vault, for in-cluster setups): what it transfers (`content`:
 /// secret values, file contents) travels unencrypted and can be
@@ -308,20 +330,15 @@ pub fn warn_http(
   credential_id: Option<&str>,
   content: &str,
 ) {
-  if !endpoint.trim().to_ascii_lowercase().starts_with("http://") {
-    return;
-  }
-  if credential_id.is_some_and(|id| !id.trim().is_empty()) {
-    warn!(
-      "{what} uses plain http: the api secret, the api tokens and \
-      the {content} travel unencrypted, and responses can be forged \
-      (use https)"
-    );
-  } else {
-    warn!(
-      "{what} uses plain http: the {content} travel unencrypted, \
-      and responses can be forged (use https)"
-    );
+  let travels =
+    if credential_id.is_some_and(|id| !id.trim().is_empty()) {
+      format!("the api secret, the api tokens and the {content}")
+    } else {
+      format!("the {content}")
+    };
+  if let Some(warning) = plain_http_warning(what, endpoint, &travels)
+  {
+    warn!("{warning}");
   }
 }
 

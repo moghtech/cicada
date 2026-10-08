@@ -585,13 +585,9 @@ async fn forgotten_tokens_are_minted_anew() {
   remote.environment_secrets("app").await.unwrap();
   remote.environment_secrets("app").await.unwrap();
   assert_eq!(mock.mints(), 1);
-  assert!(
-    TOKENS.iter().any(|entry| entry.key().provider == provider)
-  );
+  assert!(TOKENS.any(|key| key.provider == provider));
   forget_tokens(provider);
-  assert!(
-    !TOKENS.iter().any(|entry| entry.key().provider == provider)
-  );
+  assert!(!TOKENS.any(|key| key.provider == provider));
   remote.environment_secrets("app").await.unwrap();
   assert_eq!(mock.mints(), 2);
 }
@@ -618,9 +614,7 @@ async fn candidates_never_populate_the_caches() {
   candidate().probe().await.unwrap();
   candidate().probe().await.unwrap();
   assert_eq!(mock.mints(), 2, "nothing shared between candidates");
-  assert!(
-    !TOKENS.iter().any(|entry| entry.key().endpoint == endpoint)
-  );
+  assert!(!TOKENS.any(|key| key.endpoint == endpoint));
   let mint = &mock.seen_at("/write/CreateApiToken")[0];
   assert_eq!(
     serde_json::from_slice::<serde_json::Value>(&mint.body).unwrap(),
@@ -993,12 +987,16 @@ async fn remote_messages_echo_only_capped_serrors() {
 #[tokio::test]
 async fn capped_reads_refuse_oversize_bodies() {
   let body = "x".repeat(100);
-  let error = read_capped(response(StatusCode::OK, body.clone()), 99)
-    .await
-    .unwrap_err();
+  let error = read_capped(
+    response(StatusCode::OK, body.clone()),
+    99,
+    transport_error,
+  )
+  .await
+  .unwrap_err();
   assert!(format!("{error:#}").contains("exceeds 99 bytes"));
   assert_eq!(
-    read_capped(response(StatusCode::OK, body), 100)
+    read_capped(response(StatusCode::OK, body), 100, transport_error)
       .await
       .unwrap()
       .len(),
@@ -1010,12 +1008,17 @@ async fn capped_reads_refuse_oversize_bodies() {
   mock.script_stream("/stream", 1024, 64);
   let streamed = reqwest::get(&url).await.unwrap();
   assert_eq!(streamed.content_length(), None);
-  let error = read_capped(streamed, 10_000).await.unwrap_err();
+  let error = read_capped(streamed, 10_000, transport_error)
+    .await
+    .unwrap_err();
   assert!(format!("{error:#}").contains("exceeds 10000 bytes"));
   mock.script_stream("/stream", 1024, 64);
   let streamed = reqwest::get(&url).await.unwrap();
   assert_eq!(
-    read_capped(streamed, 1 << 20).await.unwrap().len(),
+    read_capped(streamed, 1 << 20, transport_error)
+      .await
+      .unwrap()
+      .len(),
     65536
   );
 }

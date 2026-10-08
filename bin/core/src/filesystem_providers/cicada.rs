@@ -45,13 +45,11 @@ use sha2::{Digest as _, Sha256};
 use super::{
   Contents, Fetched, apply_tree, prepare,
   reconcile::{SyncFile, SyncPlan, paths_by_node},
+  valid_node_name,
 };
 use crate::{
-  api::write::names::{
-    normalize_environment_reference, validate_filesystem_name,
-    validate_name,
-  },
   clients::{
+    MAX_WALK_DEPTH, MAX_WALK_NODES, MAX_WALK_PATH_BYTES,
     ProviderCredential,
     cicada::{
       MAX_REMOTE_FILE_BYTES, RemoteCicada, RemoteFilesystem,
@@ -59,16 +57,10 @@ use crate::{
     },
   },
   db::query::{self, filesystem_source::Source},
+  names::{
+    normalize_environment_reference, validate_filesystem_name,
+  },
 };
-
-/// The most remote nodes one source walks, so a huge (or hostile)
-/// remote tree cannot exhaust memory.
-const MAX_REMOTE_NODES: usize = 100_000;
-
-/// How deep a remote tree may nest, and how many bytes its paths
-/// may add up to (a deep tree's paths grow quadratically).
-const MAX_WALK_DEPTH: usize = 256;
-const MAX_WALK_PATH_BYTES: usize = 256 << 20;
 
 /// The most remote environments a rendered source lists.
 pub const MAX_SOURCE_ENVIRONMENTS: usize = 32;
@@ -606,21 +598,35 @@ fn kept_mode(local: Option<&str>) -> Option<InterpolationMode> {
     .map(|_| InterpolationMode::Disabled)
 }
 
+/// How many failed files a sync error names; the rest are counted.
+const MAX_NAMED_FAILURES: usize = 10;
+
 /// Files that could not be fetched keep their previous content,
 /// the others applied; the sync still fails (and retries), naming
-/// them.
+/// them — the first [MAX_NAMED_FAILURES], counting the rest: the
+/// error lands in `filesystems.last_error` on every poll, the logs
+/// and the audit log.
 fn failed_files(failures: Vec<String>) -> mogh_error::Result<()> {
   match failures.len() {
     0 => Ok(()),
     1 => Err(anyhow!("Failed to sync {}", failures[0]).into()),
-    n => Err(
-      anyhow!(
-        "Failed to sync {n} files (they keep their previous \
-        content): {}",
-        failures.join(" | ")
+    n => {
+      let mut named =
+        failures[..n.min(MAX_NAMED_FAILURES)].join(" | ");
+      if n > MAX_NAMED_FAILURES {
+        named.push_str(&format!(
+          " | ... and {} more",
+          n - MAX_NAMED_FAILURES
+        ));
+      }
+      Err(
+        anyhow!(
+          "Failed to sync {n} files (they keep their previous \
+          content): {named}"
+        )
+        .into(),
       )
-      .into(),
-    ),
+    }
   }
 }
 
@@ -897,7 +903,7 @@ async fn locate(
     .collect::<Vec<_>>();
   for (index, segment) in segments.iter().enumerate() {
     let node = remote
-      .list_nodes(&fs.id, parent, Some(segment), MAX_REMOTE_NODES)
+      .list_nodes(&fs.id, parent, Some(segment), MAX_WALK_NODES)
       .await?
       .into_iter()
       .next()
@@ -965,20 +971,18 @@ async fn walk_inner(
   let mut visited = HashSet::from([root]);
   let mut folders = vec![(root, String::new(), 0usize)];
   while let Some((inode, prefix, depth)) = folders.pop() {
-    let budget = MAX_REMOTE_NODES.saturating_sub(listed);
+    let budget = MAX_WALK_NODES.saturating_sub(listed);
     for node in remote.list_nodes(&fs.id, inode, None, budget).await?
     {
       listed += 1;
-      if listed > MAX_REMOTE_NODES {
+      if listed > MAX_WALK_NODES {
         return Err(anyhow!(
-          "The remote tree holds more than {MAX_REMOTE_NODES} nodes"
+          "The remote tree holds more than {MAX_WALK_NODES} nodes"
         ));
       }
       // A name the local tree could not hold (or would hold under
       // another name) is skipped.
-      if validate_name("node", &node.name).ok().as_deref()
-        != Some(node.name.as_str())
-      {
+      if !valid_node_name(&node.name) {
         warn!(
           "Skipping remote node {:?}: not a valid local node name",
           node.name
@@ -1211,6 +1215,37 @@ impl SyncStamp {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  /// However many files fail, the error naming them stays bounded:
+  /// it lands in `filesystems.last_error` on every poll (served on
+  /// every filesystem record), the logs and the audit log.
+  #[test]
+  fn failed_files_are_named_within_bounds() {
+    let failures = (0..1000)
+      .map(|i| format!("'dir/file-{i}.env': could not decrypt it"))
+      .collect::<Vec<_>>();
+    let error =
+      format!("{:#}", failed_files(failures).unwrap_err().error);
+    assert!(
+      error.starts_with("Failed to sync 1000 files"),
+      "{error}"
+    );
+    assert!(error.contains("'dir/file-0.env'"), "{error}");
+    assert!(error.contains("and 990 more"), "{error}");
+    assert!(!error.contains("'dir/file-10.env'"), "{error}");
+    assert!(error.len() < 1024, "{}", error.len());
+    // A few are all named.
+    let error = format!(
+      "{:#}",
+      failed_files(vec![
+        String::from("'a': x"),
+        String::from("'b': y")
+      ])
+      .unwrap_err()
+      .error
+    );
+    assert!(error.ends_with("'a': x | 'b': y"), "{error}");
+  }
 
   fn node(
     id: &str,

@@ -2,7 +2,8 @@
 //! (no `git` binary on the Core host). Each repository sourced
 //! from a provider keeps a bare copy under the provider's cache
 //! directory — purely a cache: it can be cleared (or live on a
-//! tmpfs) and is refetched on the next sync. Transport is https
+//! tmpfs) and is refetched on the next sync, and one that piled up
+//! packs is re-cloned ([MAX_CACHE_PACKS]). Transport is https
 //! (or local paths, mainly for tests), authenticated with an
 //! optional token sent as the basic-auth password (GitHub /
 //! GitLab / Gitea all accept token-as-password).
@@ -15,6 +16,10 @@ use std::time::Duration;
 
 use mogh_error::anyhow::{Context as _, anyhow};
 use secrecy::{ExposeSecret as _, SecretString};
+
+use crate::clients::{
+  MAX_WALK_DEPTH, MAX_WALK_NODES, MAX_WALK_PATH_BYTES,
+};
 
 /// A file in the synced tree: its path relative to the source
 /// subpath (`/` joined), blob id, and executable bit.
@@ -94,6 +99,15 @@ const FETCH_TIMEOUT: Duration = Duration::from_secs(300);
 /// transport limit above applies first.
 const LS_REMOTE_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// A repository cache holding more packs than this is re-cloned by
+/// its next fetch. Every fetch that brings changes adds a pack, and
+/// the objects of the commits it replaces stay behind in the older
+/// ones (history is never read again); gix has no repack / gc. Past
+/// the limit the fetch removes the cache and starts over as a fresh
+/// shallow clone: one pack, holding only the commits synced now.
+/// git's own `gc.autoPackLimit` defaults to the same 50.
+const MAX_CACHE_PACKS: usize = 50;
+
 pub struct Git {
   /// Clone URL: https, or a local path / `file://` URL.
   endpoint: String,
@@ -103,6 +117,8 @@ pub struct Git {
   token: Option<SecretString>,
   /// The repository's bare cache directory.
   cache_dir: PathBuf,
+  /// See [MAX_CACHE_PACKS] (lowered by the tests).
+  max_packs: usize,
 }
 
 impl Git {
@@ -115,7 +131,15 @@ impl Git {
       endpoint: endpoint.trim().to_string(),
       token,
       cache_dir,
+      max_packs: MAX_CACHE_PACKS,
     }
+  }
+
+  /// [Git::new] with another pack limit than [MAX_CACHE_PACKS].
+  #[cfg(test)]
+  fn with_max_packs(mut self, max_packs: usize) -> Git {
+    self.max_packs = max_packs;
+    self
   }
 
   /// The remote's refs (full names) with their target commits,
@@ -140,10 +164,14 @@ impl Git {
   }
 
   /// Fetch the refs into the bare cache repository (created on
-  /// first use) and resolve each to its commit id. Refs the
-  /// remote no longer has are absent from the result (the caller
-  /// fails just the sources using them), so one deleted branch
-  /// does not stop the repo's other sources from syncing.
+  /// first use, re-cloned past [MAX_CACHE_PACKS]) and resolve each
+  /// to its commit id. Refs the remote no longer has are absent
+  /// from the result (the caller fails just the sources using
+  /// them), so one deleted branch does not stop the repo's other
+  /// sources from syncing.
+  ///
+  /// The caller holds the lock its cache is used under (the
+  /// provider's sync lock): a re-clone removes the cache first.
   pub async fn fetch(
     &self,
     refs: Vec<GitRef>,
@@ -155,9 +183,24 @@ impl Git {
     let endpoint = self.endpoint.clone();
     let token = self.token.clone();
     let cache_dir = self.cache_dir.clone();
+    let max_packs = self.max_packs;
     let interrupt = Arc::new(AtomicBool::new(false));
     let flag = interrupt.clone();
     let task = tokio::task::spawn_blocking(move || {
+      if pack_count(&cache_dir) > max_packs {
+        // Removed whole: the fetch below starts over from the
+        // remote, a fresh shallow clone (see [MAX_CACHE_PACKS]).
+        info!(
+          "Re-cloning the repository cache at {cache_dir:?}: it \
+          holds more than {max_packs} packs"
+        );
+        std::fs::remove_dir_all(&cache_dir).with_context(|| {
+          format!(
+            "Failed to remove the repository cache at {cache_dir:?} \
+            for a re-clone"
+          )
+        })?;
+      }
       fetch_blocking(&endpoint, token, &cache_dir, refs, &flag)
     });
     match tokio::time::timeout(FETCH_TIMEOUT, task).await {
@@ -176,16 +219,20 @@ impl Git {
   /// The files under `subpath` of the tree at `commit`, from the
   /// local cache (fetch first). A subpath naming a single file
   /// yields just that file, placed at the root. Symlinks,
-  /// submodules and non-UTF-8 file names are skipped with a
-  /// warning.
+  /// submodules, non-UTF-8 names and names `valid_name` refuses
+  /// (the node name rule: a node the API could not create) are
+  /// skipped with a warning, a folder's with its whole subtree. The
+  /// walk is bounded ([MAX_WALK_NODES], [MAX_WALK_DEPTH],
+  /// [MAX_WALK_PATH_BYTES]): a tree over a bound fails it.
   pub async fn tree(
     &self,
     commit: String,
     subpath: String,
+    valid_name: fn(&str) -> bool,
   ) -> mogh_error::anyhow::Result<Vec<GitFile>> {
     let cache_dir = self.cache_dir.clone();
     tokio::task::spawn_blocking(move || {
-      tree_blocking(&cache_dir, &commit, &subpath)
+      tree_blocking(&cache_dir, &commit, &subpath, valid_name)
     })
     .await
     .context("Git tree task panicked")?
@@ -250,6 +297,21 @@ impl<T, E: Into<gix::Error>> GixContext<T> for Result<T, E> {
   }
 }
 
+/// How many packs the bare cache repository holds (0 when it does
+/// not exist yet).
+pub(crate) fn pack_count(cache_dir: &Path) -> usize {
+  std::fs::read_dir(cache_dir.join("objects").join("pack"))
+    .map(|entries| {
+      entries
+        .filter_map(Result::ok)
+        .filter(|entry| {
+          entry.path().extension().is_some_and(|ext| ext == "pack")
+        })
+        .count()
+    })
+    .unwrap_or(0)
+}
+
 /// Open the bare cache repository, initializing it on first use.
 /// Opened isolated: the Core host's git configuration must not
 /// influence syncs.
@@ -272,15 +334,27 @@ fn open_cache(
   open(cache_dir)
 }
 
-/// The credentials callback: answer every `Get` with the token as
-/// the basic-auth password (any username works for forge tokens).
+/// The credentials callback: answer a `Get` for the endpoint's own
+/// scheme, host and port with the token as the basic-auth password
+/// (any username works for forge tokens), and nothing for any other
+/// url. gix follows the first redirect of a handshake and asks again
+/// for the url it led to (dropping the identity when the host
+/// changed): the token must not follow it to another host.
 fn credentials(
+  endpoint: &str,
   token: Option<SecretString>,
 ) -> impl FnMut(
   gix::credentials::helper::Action,
 ) -> gix::credentials::protocol::Result {
+  let endpoint = origin(endpoint.into());
   move |action| match action {
     gix::credentials::helper::Action::Get(context) => {
+      let same_origin = endpoint.is_some()
+        && context.url.as_ref().and_then(|url| origin(url.as_ref()))
+          == endpoint;
+      if !same_origin {
+        return Ok(None);
+      }
       Ok(token.as_ref().map(|token| {
         gix::credentials::protocol::Outcome {
           identity: gix::sec::identity::Account {
@@ -297,6 +371,16 @@ fn credentials(
   }
 }
 
+/// The scheme, host (lowercased) and port (or the scheme's default)
+/// of a url; None without a host.
+fn origin(
+  url: &gix::bstr::BStr,
+) -> Option<(gix::url::Scheme, String, Option<u16>)> {
+  let url = gix::url::parse(url).ok()?;
+  let host = url.host()?.to_ascii_lowercase();
+  Some((url.scheme.clone(), host, url.port_or_default()))
+}
+
 fn ls_remote_blocking(
   endpoint: &str,
   token: Option<SecretString>,
@@ -309,7 +393,7 @@ fn ls_remote_blocking(
   let connection = remote
     .connect(gix::remote::Direction::Fetch)
     .gix_context("Failed to connect to the git remote")?
-    .with_credentials(credentials(token));
+    .with_credentials(credentials(endpoint, token));
   let (ref_map, _) = connection
     .ref_map(
       gix::progress::Discard,
@@ -391,7 +475,7 @@ fn fetch_blocking(
   let connection = remote
     .connect(gix::remote::Direction::Fetch)
     .gix_context("Failed to connect to the git remote")?
-    .with_credentials(credentials(token));
+    .with_credentials(credentials(endpoint, token));
   let outcome = connection
     .prepare_fetch(gix::progress::Discard, Default::default())
     .gix_context("Failed to negotiate the git fetch")?
@@ -440,6 +524,7 @@ fn tree_blocking(
   cache_dir: &Path,
   commit: &str,
   subpath: &str,
+  valid_name: fn(&str) -> bool,
 ) -> mogh_error::anyhow::Result<Vec<GitFile>> {
   let repo = open_cache(cache_dir)?;
   let id = gix::ObjectId::from_hex(commit.as_bytes())
@@ -468,6 +553,12 @@ fn tree_blocking(
       EntryKind::Blob | EntryKind::BlobExecutable => {
         let name =
           subpath.rsplit('/').next().unwrap_or(subpath).to_string();
+        if !valid_name(&name) {
+          return Err(anyhow!(
+            "The subpath's file name {name:?} is not a valid node \
+            name"
+          ));
+        }
         return Ok(vec![GitFile {
           path: name,
           oid: entry.oid().to_string(),
@@ -498,72 +589,95 @@ fn tree_blocking(
       }
     }
   }
-  let mut files = Vec::new();
-  walk_tree(&repo, &tree, String::new(), &mut files)?;
-  Ok(files)
+  walk_tree(&repo, tree.id, valid_name)
 }
 
+/// The files of the tree, walked iteratively (an explicit stack, not
+/// the blocking thread's) within the walk bounds, like the Cicada
+/// walk: every entry counts, and an entry over a bound fails the
+/// whole walk — an incomplete tree must never reach the plan, which
+/// would archive everything missing from it.
 fn walk_tree(
   repo: &gix::Repository,
-  tree: &gix::Tree<'_>,
-  prefix: String,
-  files: &mut Vec<GitFile>,
-) -> mogh_error::anyhow::Result<()> {
-  for entry in tree.iter() {
-    let entry = entry.gix_context("Failed to read a tree entry")?;
-    let Ok(name) = std::str::from_utf8(entry.filename()) else {
-      warn!(
-        "Skipping git entry with non UTF-8 name under '{prefix}'"
-      );
-      continue;
-    };
-    // A well-formed tree never holds these, but a crafted /
-    // un-fscked repository can: such names would collide with
-    // real paths in the planner or create junk nodes.
-    if name.is_empty()
-      || name == "."
-      || name == ".."
-      || name.contains(['/', '\\', '\0'])
-    {
-      warn!(
-        "Skipping unsafe git entry name {name:?} under '{prefix}'"
-      );
-      continue;
-    }
-    let path = if prefix.is_empty() {
-      name.to_string()
-    } else {
-      format!("{prefix}/{name}")
-    };
-    use gix::object::tree::EntryKind;
-    match entry.mode().kind() {
-      EntryKind::Tree => {
-        let subtree = repo
-          .find_object(entry.oid())
-          .gix_context("Failed to read a subtree")?
-          .try_into_tree()
-          .map_err(|_| anyhow!("Tree entry is not a tree"))?;
-        walk_tree(repo, &subtree, path, files)?;
+  root: gix::ObjectId,
+  valid_name: fn(&str) -> bool,
+) -> mogh_error::anyhow::Result<Vec<GitFile>> {
+  use gix::object::tree::EntryKind;
+  let mut files = Vec::new();
+  let mut walked = 0usize;
+  let mut path_bytes = 0usize;
+  let mut trees = vec![(root, String::new(), 0usize)];
+  while let Some((id, prefix, depth)) = trees.pop() {
+    let tree = repo
+      .find_object(id)
+      .gix_context("Failed to read a subtree")?
+      .try_into_tree()
+      .map_err(|_| anyhow!("Tree entry is not a tree"))?;
+    for entry in tree.iter() {
+      let entry = entry.gix_context("Failed to read a tree entry")?;
+      walked += 1;
+      if walked > MAX_WALK_NODES {
+        return Err(anyhow!(
+          "The git tree holds more than {MAX_WALK_NODES} entries"
+        ));
       }
-      EntryKind::Blob | EntryKind::BlobExecutable => {
-        files.push(GitFile {
-          path,
-          oid: entry.oid().to_string(),
-          executable: matches!(
-            entry.mode().kind(),
-            EntryKind::BlobExecutable
-          ),
-        });
+      let Ok(name) = std::str::from_utf8(entry.filename()) else {
+        warn!(
+          "Skipping git entry with non UTF-8 name under '{prefix}'"
+        );
+        continue;
+      };
+      // A well-formed tree never holds most of these, but a crafted
+      // / un-fscked repository can: such names would collide with
+      // real paths in the planner, fail the node insert, or become
+      // nodes the API could never create (the node name rule).
+      if name.contains('\\') || !valid_name(name) {
+        warn!(
+          "Skipping git entry {name:?} under '{prefix}': not a \
+          valid node name"
+        );
+        continue;
       }
-      EntryKind::Link => {
-        warn!("Skipping git symlink '{path}' (not supported)");
+      let path = if prefix.is_empty() {
+        name.to_string()
+      } else {
+        format!("{prefix}/{name}")
+      };
+      path_bytes += path.len();
+      if path_bytes > MAX_WALK_PATH_BYTES {
+        return Err(anyhow!(
+          "The git tree's paths exceed {MAX_WALK_PATH_BYTES} bytes"
+        ));
       }
-      EntryKind::Commit => {
-        warn!("Skipping git submodule '{path}' (not supported)");
+      match entry.mode().kind() {
+        EntryKind::Tree => {
+          if depth + 1 > MAX_WALK_DEPTH {
+            return Err(anyhow!(
+              "The git tree is deeper than {MAX_WALK_DEPTH} folders"
+            ));
+          }
+          trees.push((entry.oid().to_owned(), path, depth + 1));
+        }
+        EntryKind::Blob | EntryKind::BlobExecutable => {
+          files.push(GitFile {
+            path,
+            oid: entry.oid().to_string(),
+            executable: matches!(
+              entry.mode().kind(),
+              EntryKind::BlobExecutable
+            ),
+          });
+        }
+        EntryKind::Link => {
+          warn!("Skipping git symlink '{path}' (not supported)");
+        }
+        EntryKind::Commit => {
+          warn!("Skipping git submodule '{path}' (not supported)");
+        }
       }
     }
   }
-  Ok(())
+  Ok(files)
 }
 
 fn blob_blocking(
@@ -593,6 +707,7 @@ fn blob_blocking(
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::filesystem_providers::valid_node_name;
 
   fn sh(dir: &Path, args: &[&str]) {
     let ok = std::process::Command::new(args[0])
@@ -680,8 +795,10 @@ mod tests {
 
     // Tree at subpath: files with paths + exec bits, binary and
     // nested included, and the v1 tag shows the old contents.
-    let mut tree =
-      git.tree(head.clone(), "configs".into()).await.unwrap();
+    let mut tree = git
+      .tree(head.clone(), "configs".into(), valid_node_name)
+      .await
+      .unwrap();
     tree.sort_by(|a, b| a.path.cmp(&b.path));
     let paths: Vec<_> =
       tree.iter().map(|f| f.path.as_str()).collect();
@@ -699,7 +816,10 @@ mod tests {
     let bin =
       tree.iter().find(|f| f.path == "blob.bin").unwrap().clone();
     assert_eq!(git.blob(bin.oid).await.unwrap(), None);
-    let old = git.tree(v1, "configs".into()).await.unwrap();
+    let old = git
+      .tree(v1, "configs".into(), valid_node_name)
+      .await
+      .unwrap();
     let old_app =
       old.iter().find(|f| f.path == "app.env").unwrap().clone();
     assert_eq!(
@@ -708,14 +828,22 @@ mod tests {
     );
 
     // Root subpath + missing subpath.
-    let root = git.tree(head.clone(), "".into()).await.unwrap();
+    let root = git
+      .tree(head.clone(), "".into(), valid_node_name)
+      .await
+      .unwrap();
     assert!(root.iter().any(|f| f.path == "root.txt"));
-    assert!(git.tree(head.clone(), "missing".into()).await.is_err());
+    assert!(
+      git
+        .tree(head.clone(), "missing".into(), valid_node_name)
+        .await
+        .is_err()
+    );
 
     // A subpath naming a single file yields just that file at the
     // root (basename only), keeping its exec bit.
     let single = git
-      .tree(head.clone(), "configs/app.env".into())
+      .tree(head.clone(), "configs/app.env".into(), valid_node_name)
       .await
       .unwrap();
     assert_eq!(single.len(), 1);
@@ -725,8 +853,10 @@ mod tests {
       git.blob(single[0].oid.clone()).await.unwrap().as_deref(),
       Some("A=2\n")
     );
-    let script =
-      git.tree(head, "configs/run.sh".into()).await.unwrap();
+    let script = git
+      .tree(head, "configs/run.sh".into(), valid_node_name)
+      .await
+      .unwrap();
     assert_eq!(script[0].path, "run.sh");
     assert!(script[0].executable);
 
@@ -737,7 +867,10 @@ mod tests {
     sh(&work, &["git", "commit", "-m", "three"]);
     let resolved = git.fetch(vec![GitRef::Head]).await.unwrap();
     let head2 = resolved[&GitRef::Head].clone();
-    let tree2 = git.tree(head2, "configs".into()).await.unwrap();
+    let tree2 = git
+      .tree(head2, "configs".into(), valid_node_name)
+      .await
+      .unwrap();
     let app2 =
       tree2.iter().find(|f| f.path == "app.env").unwrap().clone();
     assert_eq!(
@@ -746,6 +879,305 @@ mod tests {
     );
 
     let _ = std::fs::remove_dir_all(&base);
+  }
+
+  /// Every fetch bringing changes adds a pack to the cache; past
+  /// the limit the next fetch re-clones it: one pack again, holding
+  /// only the commit synced now (the replaced commits are gone),
+  /// with the synced tree intact.
+  #[tokio::test]
+  async fn caches_past_the_pack_limit_are_recloned() {
+    if !std::process::Command::new("git")
+      .arg("--version")
+      .output()
+      .is_ok_and(|out| out.status.success())
+    {
+      eprintln!("SKIP caches_past_the_pack_limit_are_recloned");
+      return;
+    }
+    let base = std::env::temp_dir()
+      .join(format!("cicada-git-packs-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let work = base.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    sh(&work, &["git", "init", "-b", "main"]);
+    let cache = base.join("cache");
+    let git = Git::new(work.to_str().unwrap(), None, cache.clone())
+      .with_max_packs(3);
+    let mut commits = Vec::new();
+    for i in 1..=4 {
+      std::fs::write(work.join("app.env"), format!("A={i}\n"))
+        .unwrap();
+      sh(&work, &["git", "add", "."]);
+      sh(&work, &["git", "commit", "-m", &format!("c{i}")]);
+      commits.push(
+        git.fetch(vec![GitRef::Head]).await.unwrap()[&GitRef::Head]
+          .clone(),
+      );
+      assert_eq!(pack_count(&cache), i, "after fetch {i}");
+    }
+    // The first commit is still in the cache (an older pack).
+    assert!(
+      git
+        .tree(commits[0].clone(), String::new(), valid_node_name)
+        .await
+        .is_ok()
+    );
+
+    // Past the limit (4 > 3): the next fetch re-clones.
+    std::fs::write(work.join("app.env"), "A=5\n").unwrap();
+    sh(&work, &["git", "add", "."]);
+    sh(&work, &["git", "commit", "-m", "c5"]);
+    let head = git.fetch(vec![GitRef::Head]).await.unwrap()
+      [&GitRef::Head]
+      .clone();
+    assert_eq!(pack_count(&cache), 1);
+    let tree = git
+      .tree(head, String::new(), valid_node_name)
+      .await
+      .unwrap();
+    assert_eq!(
+      git.blob(tree[0].oid.clone()).await.unwrap().as_deref(),
+      Some("A=5\n")
+    );
+    let error = format!(
+      "{:#}",
+      git
+        .tree(commits[0].clone(), String::new(), valid_node_name)
+        .await
+        .unwrap_err()
+    );
+    assert!(error.contains("missing"), "{error}");
+
+    // Under the limit again: fetches add packs as before.
+    std::fs::write(work.join("app.env"), "A=6\n").unwrap();
+    sh(&work, &["git", "add", "."]);
+    sh(&work, &["git", "commit", "-m", "c6"]);
+    git.fetch(vec![GitRef::Head]).await.unwrap();
+    assert_eq!(pack_count(&cache), 2);
+    let _ = std::fs::remove_dir_all(&base);
+  }
+
+  /// Runs `git` in `dir` with `input` on stdin: its trimmed stdout.
+  fn git_with_input(
+    dir: &Path,
+    args: &[&str],
+    input: &str,
+  ) -> String {
+    use std::io::Write as _;
+    let mut child = std::process::Command::new("git")
+      .args(args)
+      .current_dir(dir)
+      .stdin(std::process::Stdio::piped())
+      .stdout(std::process::Stdio::piped())
+      .env("GIT_AUTHOR_NAME", "t")
+      .env("GIT_AUTHOR_EMAIL", "t@t")
+      .env("GIT_COMMITTER_NAME", "t")
+      .env("GIT_COMMITTER_EMAIL", "t@t")
+      .spawn()
+      .unwrap();
+    child
+      .stdin
+      .take()
+      .unwrap()
+      .write_all(input.as_bytes())
+      .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{args:?}: {out:?}");
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+  }
+
+  /// A repository (under a fresh temp dir named after `test`) whose
+  /// HEAD commit holds the tree `build` makes with `git mktree`,
+  /// fetched into a cache: the git client and that commit. None
+  /// (the test skips) without the `git` CLI.
+  async fn crafted_repo(
+    test: &str,
+    build: impl FnOnce(&dyn Fn(&str) -> String, &str) -> String,
+  ) -> Option<(Git, String, PathBuf)> {
+    if !std::process::Command::new("git")
+      .arg("--version")
+      .output()
+      .is_ok_and(|out| out.status.success())
+    {
+      eprintln!("SKIP {test}: `git --version` failed");
+      return None;
+    }
+    let base = std::env::temp_dir()
+      .join(format!("cicada-git-{test}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let work = base.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    sh(&work, &["git", "init", "-b", "main"]);
+    let blob =
+      git_with_input(&work, &["hash-object", "-w", "--stdin"], "x\n");
+    let mktree = |entries: &str| {
+      git_with_input(&work, &["mktree", "-z", "--missing"], entries)
+    };
+    let tree = build(&mktree, &blob);
+    let commit = git_with_input(
+      &work,
+      &["commit-tree", &tree, "-m", "crafted"],
+      "",
+    );
+    sh(&work, &["git", "update-ref", "refs/heads/main", &commit]);
+    let git =
+      Git::new(work.to_str().unwrap(), None, base.join("cache"));
+    let resolved = git.fetch(vec![GitRef::Head]).await.unwrap();
+    assert_eq!(resolved[&GitRef::Head], commit);
+    Some((git, commit, base))
+  }
+
+  /// `git mktree -z` input: NUL-terminated `mode type oid\tname`
+  /// entries.
+  fn entries(entries: &[(&str, &str, &str)]) -> String {
+    entries
+      .iter()
+      .map(|(mode, oid, name)| {
+        let kind = if *mode == "040000" { "tree" } else { "blob" };
+        format!("{mode} {kind} {oid}\t{name}\0")
+      })
+      .collect()
+  }
+
+  /// Entries the API could never create as nodes (surrounding
+  /// whitespace, over 255 bytes) are skipped, a folder's whole
+  /// subtree with it, like the Cicada walk does: they would fail the
+  /// node insert, or become nodes no device can materialize.
+  #[tokio::test]
+  async fn entry_names_follow_the_node_name_rule() {
+    let long = "x".repeat(300);
+    let Some((git, commit, base)) =
+      crafted_repo("names", |mktree, blob| {
+        let inner =
+          mktree(&entries(&[("100644", blob, "inner.txt")]));
+        mktree(&entries(&[
+          ("100644", blob, "ok.txt"),
+          ("100644", blob, "pad "),
+          ("100644", blob, " lead"),
+          ("100644", blob, &long),
+          ("100644", blob, "back\\slash"),
+          ("040000", &inner, " dir"),
+          ("040000", &inner, "dir"),
+        ]))
+      })
+      .await
+    else {
+      return;
+    };
+    let mut paths = git
+      .tree(commit, String::new(), valid_node_name)
+      .await
+      .unwrap()
+      .into_iter()
+      .map(|file| file.path)
+      .collect::<Vec<_>>();
+    paths.sort();
+    assert_eq!(paths, ["dir/inner.txt", "ok.txt"]);
+    let _ = std::fs::remove_dir_all(&base);
+  }
+
+  /// The walk is bounded like the Cicada walk: a tree nested deeper
+  /// than [MAX_WALK_DEPTH] folders fails the walk (instead of
+  /// recursing on the blocking thread's stack).
+  #[tokio::test]
+  async fn deep_trees_are_refused() {
+    let Some((git, commit, base)) =
+      crafted_repo("deep", |mktree, blob| {
+        let mut tree = mktree(&entries(&[("100644", blob, "f")]));
+        for _ in 0..300 {
+          tree = mktree(&entries(&[("040000", &tree, "d")]));
+        }
+        tree
+      })
+      .await
+    else {
+      return;
+    };
+    let error = format!(
+      "{:#}",
+      git
+        .tree(commit, String::new(), valid_node_name)
+        .await
+        .unwrap_err()
+    );
+    assert!(error.contains("deeper than"), "{error}");
+    let _ = std::fs::remove_dir_all(&base);
+  }
+
+  /// A tree whose entries add up to more than the walk takes (here
+  /// a small repository fanning one subtree out 400 x 400 times) is
+  /// refused instead of materialized.
+  #[tokio::test]
+  async fn huge_trees_are_refused() {
+    let Some((git, commit, base)) =
+      crafted_repo("huge", |mktree, blob| {
+        let names =
+          (0..400).map(|i| format!("e{i}")).collect::<Vec<_>>();
+        let files = names
+          .iter()
+          .map(|name| ("100644", blob, name.as_str()))
+          .collect::<Vec<_>>();
+        let leaf = mktree(&entries(&files));
+        let folders = names
+          .iter()
+          .map(|name| ("040000", leaf.as_str(), name.as_str()))
+          .collect::<Vec<_>>();
+        mktree(&entries(&folders))
+      })
+      .await
+    else {
+      return;
+    };
+    let error = format!(
+      "{:#}",
+      git
+        .tree(commit, String::new(), valid_node_name)
+        .await
+        .unwrap_err()
+    );
+    assert!(error.contains("more than"), "{error}");
+    let _ = std::fs::remove_dir_all(&base);
+  }
+
+  /// The token answers only for the endpoint's own scheme, host and
+  /// port: gix asks again for the url a redirect led to, and the
+  /// token must not follow it to another host.
+  #[test]
+  fn credentials_answer_only_for_the_endpoint() {
+    use gix::credentials::helper::Action;
+    let mut credentials = credentials(
+      "https://git.example.com/org/repo.git",
+      Some(SecretString::from(String::from("forge-token"))),
+    );
+    let mut ask = |url: Option<&str>| {
+      credentials(Action::Get(gix::credentials::protocol::Context {
+        url: url.map(Into::into),
+        ..Default::default()
+      }))
+      .unwrap()
+      .map(|outcome| outcome.identity.password)
+    };
+    for url in [
+      "https://git.example.com/org/repo.git",
+      "https://GIT.example.com:443/other/repo.git",
+    ] {
+      assert_eq!(
+        ask(Some(url)).as_deref(),
+        Some("forge-token"),
+        "{url}"
+      );
+    }
+    for url in [
+      Some("https://evil.example.com/org/repo.git"),
+      Some("https://git.example.com:8443/org/repo.git"),
+      Some("http://git.example.com/org/repo.git"),
+      Some("https://git.example.com.evil.example/org/repo.git"),
+      Some("not a url"),
+      None,
+    ] {
+      assert_eq!(ask(url), None, "{url:?}");
+    }
   }
 
   /// gix 0.88 appends each frame's call site (a cargo registry
@@ -763,7 +1195,10 @@ mod tests {
     );
     let bad_id = format!(
       "{:#}",
-      git.tree("zz".into(), String::new()).await.unwrap_err()
+      git
+        .tree("zz".into(), String::new(), valid_node_name)
+        .await
+        .unwrap_err()
     );
     assert!(bad_id.starts_with("Invalid commit id: "), "{bad_id}");
     let connect = format!("{:#}", git.ls_remote().await.unwrap_err());

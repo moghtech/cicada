@@ -610,19 +610,15 @@ pub async fn probe_provider(
         .await?
     }
     SecretProviderKind::Cicada => {
-      // A candidate (a credential not stored yet, or a provider not
-      // created yet) must neither be served from nor populate the
-      // stored provider's tokens.
-      let remote = if overridden || provider.id.0.is_empty() {
-        cicada::RemoteCicada::candidate(
-          &provider.endpoint,
-          provider.credential_id.as_deref(),
-          credential,
-        )?
-      } else {
-        remote_cicada(provider, credential)?
-      };
-      remote.probe().await?
+      cicada::RemoteCicada::for_probe(
+        &provider.id.0,
+        &provider.endpoint,
+        provider.credential_id.as_deref(),
+        credential,
+        overridden,
+      )?
+      .probe()
+      .await?
     }
   }
   Ok(())
@@ -676,14 +672,19 @@ fn parse_map(
     );
   }
   let mut map = HashMap::new();
-  for line in payload.lines() {
+  for (index, line) in payload.lines().enumerate() {
     let line = line.trim();
     if line.is_empty() || line.starts_with('#') {
       continue;
     }
+    // Named by number only: the payload is the secret material (a
+    // multi-line value such as a PEM key breaks the format), and the
+    // error reaches the reader, the logs and the audit log.
     let (key, value) = line.split_once('=').with_context(|| {
       format!(
-        "Invalid map payload line (expected JSON object or KEY=VALUE lines): {line}"
+        "Invalid map payload line {} (expected a JSON object or \
+        KEY=VALUE lines)",
+        index + 1
       )
     })?;
     map.insert(
@@ -745,5 +746,28 @@ mod tests {
 
     assert!(parse_map("not a map").is_err());
     assert!(parse_map("").is_err());
+  }
+
+  /// The payload is the secret material (eg. a PEM key pasted as a
+  /// value spans lines): a malformed line is named by its number,
+  /// never echoed into the error, which reaches the reader, the logs
+  /// and the audit log.
+  #[test]
+  fn malformed_map_payload_lines_are_never_echoed() {
+    for payload in [
+      "A=1\nsupersecretvalue",
+      "# comment\nA=1\n\nsupersecretvalue\nB=2",
+      "TLS_KEY=-----BEGIN PRIVATE KEY-----\nsupersecretvalue\n-----END PRIVATE KEY-----",
+    ] {
+      let error =
+        format!("{:#}", parse_map(payload).unwrap_err().error);
+      assert!(!error.contains("supersecretvalue"), "{error}");
+      assert!(error.contains("line "), "{error}");
+    }
+    let error = format!(
+      "{:#}",
+      parse_map("A=1\nsupersecretvalue").unwrap_err().error
+    );
+    assert!(error.contains("line 2"), "{error}");
   }
 }
