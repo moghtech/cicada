@@ -1,10 +1,10 @@
 # Application Loader
 
-Applications built in Rust can read their configuration out of Cicada **directly**, with no Periphery agent or mount on the host. The [`cicada_loader`](https://crates.io/crates/cicada_loader) crate loads files with their secrets interpolated, and secret environments themselves, over the Cicada API. Applications built on the [`mogh_config`](https://crates.io/crates/mogh_config) configuration library (such as [Komodo](https://komo.do/)) get the same with no code, by listing `cicada://` paths where they accept configuration files (see the [Komodo example](../intro.md#loading-komodo-configuration-from-cicada)).
+Applications built in Rust can read their configuration out of Cicada **directly**, with no Periphery agent or mount on the host. The [`cicada_loader`](https://crates.io/crates/cicada_loader) crate loads files with their secrets interpolated, and secret environments themselves, over the Cicada API. Applications built on the [`mogh_config`](https://crates.io/crates/mogh_config) configuration library (such as [Komodo](https://komo.do/)) get the same with no code, by listing `cicada://` paths where they accept configuration files (see the [Komodo example](./intro.md#loading-komodo-configuration-from-cicada)).
 
 - **It authenticates as a Cicada device**: an Ed25519 key pair generated on first use signs every request the way Periphery does, and an onboarding key is presented until Core knows the device.
-- **It is a device like any other**: granted access by [policy](../access-control.md) through its groups, listed on the device page, cut off by disabling it, recorded in the [audit log](../audit-logs.md), and with the [background](#background) running, [rotating its key](./connect-devices.mdx#key-rotation) and receiving change notifications.
-- **It upgrades independently of Core**, the same way Periphery does (see [Upgrading Core and devices](./connect-devices.mdx#upgrading-core-and-devices)).
+- **It is a device like any other**: granted access by [policy](./access-control.md) through its groups, listed on the device page, cut off by disabling it, recorded in the [audit log](./audit-logs.md), and with the [background](#background) running, [rotating its key](./setup/connect-devices.mdx#key-rotation) and receiving change notifications.
+- **It upgrades independently of Core**, the same way Periphery does (see [Upgrading Core and devices](./setup/connect-devices.mdx#upgrading-core-and-devices)).
 - **`mogh_config` applications get it with no code**: the library carries the loader (re-exported as `mogh_config::cicada`) and loads every `cicada://` path through it.
 
 ## Paths
@@ -13,9 +13,9 @@ A cicada path names the filesystem first (name or id), then the file inside it: 
 
 | Path | Loads |
 |---|---|
-| `cicada://my-app/config.yaml?env=app/prod` | `config.yaml` at the root of filesystem `my-app`, interpolated with `app/prod`. A child environment [inherits](../secrets.md#environments) its parents, so `app/prod` already covers `app`. |
-| `cicada://my-app/config.yaml?env=app/prod+eu` | The same, with `+` layering several environments: later ones win on secret name collisions. |
-| `cicada://.env?env=app/prod` | The environments themselves, merged in order, in `.env` syntax as Core renders it (the same content as an [environment file mount](../mounts.md#environment-file-mounts)). The path `.env` is reserved for this and needs at least one environment. |
+| `cicada://my-app/config.yaml?env=app/prod` | `config.yaml` at the root of filesystem `my-app`, interpolated with `app/prod`. A child environment [inherits](./secrets.md#environments) its parents, so `app/prod` already covers `app`. |
+| `cicada://my-app/config.yaml?env=app/prod+eu` | The same, with `+` layering several environments: later ones win on secret name collisions, and a child over its ancestors wherever they are listed (see [Layering several environments](./secrets.md#layering-several-environments)). |
+| `cicada://.env?env=app/prod` | The environments themselves, merged in order, in `.env` syntax as Core renders it (the same content as an [environment file mount](./mounts.md#environment-file-mounts)). The path `.env` is reserved for this and needs at least one environment. |
 | `cicada://fs_01K6.../config.yaml` | The same file by filesystem id. A filesystem that happens to be called `.env` stays addressable by its id. |
 
 ### Environment stacks as a configuration source
@@ -75,6 +75,7 @@ let vars = cicada_loader::load_env_vars(vec!["app/prod".into()])?;
 Loads are blocking, process wide, and strict about a refused device:
 
 - Blocking, so under an async runtime they belong in a blocking task; safe to call from several threads, returning `anyhow` errors naming the failing step.
+- The loader brings `cicada_client`'s blocking client (`cicada_client::sync::CicadaClient`, feature `sync`) and not the async one. The client's features are additive, so an application that also calls Cicada through the async `cicada_client::CicadaClient` keeps awaiting it.
 - The first load initializes the loader from the `CICADA_...` environment: key generation, onboarding or recovery, and a key rotation left half done by a previous run.
 - While Core refuses the device itself (disabled, an unknown or expired key), a load fails with what Core answered and Core is asked again 15 seconds later at the earliest, however often the application loads: Core counts every refused request against the device's IP.
 
@@ -84,25 +85,25 @@ Everything is configured through environment variables. A variable set but empty
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `CICADA_CORE_ADDRESS` (alias `CICADA_ADDRESS`) | required | Core's address. Requests are signed for its host, so it has to be Core's `host` or one of its [`extra_hosts`](./advanced.mdx#signed-request-hosts). |
-| `CICADA_PRIVATE_KEY` | `file:/config/keys/cperiphery.key` | The device's Ed25519 key: a `file:` path (generated when missing, the only kind that can rotate) or an inline key. `CICADA_PRIVATE_KEY_FILE=<path>` is the same as `file:<path>`. An existing empty key file fails the load rather than standing in for the all-zero key everyone knows. Mount the key directory as a volume so the device persists across restarts. |
-| `CICADA_ONBOARDING_KEY` / `_FILE` | none | The [onboarding key](./connect-devices.mdx#create-an-onboarding-key) to register with when Core does not know the device, or a file holding it (the key wins when both are set). |
+| `CICADA_CORE_ADDRESS` (alias `CICADA_ADDRESS`) | required | Core's address. Requests are signed for its host, so it has to be Core's `host` or one of its [`extra_hosts`](./setup/advanced.mdx#signed-request-hosts). |
+| `CICADA_PRIVATE_KEY` | `file:/config/keys/cicada.key` | The device's Ed25519 key: a `file:` path (generated when missing, the only kind that can rotate) or an inline key. The default is not Periphery's `cperiphery.key`, so an application sharing a keys volume with a Periphery is a device of its own. `CICADA_PRIVATE_KEY_FILE=<path>` is the same as `file:<path>`, and wins when both are set, as every `_FILE` variable does. An existing empty key file fails the load rather than standing in for the all-zero key everyone knows. Mount the key directory as a volume so the device persists across restarts. |
+| `CICADA_ONBOARDING_KEY` / `_FILE` | none | The [onboarding key](./setup/connect-devices.mdx#create-an-onboarding-key) to register with when Core does not know the device, or a file holding it (the file wins when both are set). |
 | `CICADA_DEVICE_NAME` | none | The device name to onboard as. |
 | `CICADA_DEVICE_CIDR_WHITELIST` | none | Source ip whitelist to onboard with, comma separated; empty inherits the onboarding key's. |
 | `CICADA_ENVIRONMENTS` | none | The environments (by id or path) used when a load is given none, separated with `,` or `+` as in Periphery's `env=`. Periphery reads the same name as env file *mount* specs, so a container running both needs separate environments. |
-| `CICADA_RECOVERY_KEY` / `_FILE` | none | A single-use [recovery key](./connect-devices.mdx#recovery-keys), used on the first load when Core refuses the device key, or a file holding it (the key wins when both are set). Needs a `file:` key. Remove it once used. |
+| `CICADA_RECOVERY_KEY` / `_FILE` | none | A single-use [recovery key](./setup/connect-devices.mdx#recovery-keys), used on the first load when Core refuses the device key, or a file holding it (the file wins when both are set). Needs a `file:` key. Remove it once used. |
 | `CICADA_KEY_ROTATION_INTERVAL` | off | Rotate the device key once it is this old (`30d`, at least `60s`). Implies `CICADA_BACKGROUND`. |
 | `CICADA_BACKGROUND` | unset | `true` runs the [background](#background) from the first load, `false` never does; unset runs it when `CICADA_EXIT_ON_CHANGE` or `CICADA_KEY_ROTATION_INTERVAL` needs it. |
 | `CICADA_EXIT_ON_CHANGE` | `false` | `true` exits the process with code `75` when loaded configuration changes, a number with that code (`0` included: it exits too). Implies `CICADA_BACKGROUND`. See [Change notifications](#change-notifications). |
 | `CICADA_SYNC_DEBOUNCE_MS` | `500` | How long a burst of change notifications settles before re-fetching. |
-| `CICADA_SYNC_INTERVAL` | off | Re-fetch every loaded entry on this interval (`5m`) as a backstop. Each pass re-reads every file (an audited content read each), and environment stacks only when their fingerprint moved. |
+| `CICADA_SYNC_INTERVAL` | off | Re-fetch every loaded entry on this interval (`5m`) as a backstop. Each pass re-reads every file (an audited content read each), and environment stacks only when their fingerprint moved. At least `1s`: a shorter one (`0`) is raised to it, so leave it empty to turn it off. |
 | `CICADA_WS_SILENCE_TIMEOUT_SECS` / `CICADA_WS_RECONNECT_MAX_BACKOFF_SECS` | `50` / `300` | Websocket liveness and reconnection, as for Periphery. |
 | `CICADA_CORE_TLS_INSECURE_SKIP_VERIFY` | `false` | Skip TLS certificate validation of Core. Testing only: Core is then not authenticated at all. |
 | `CICADA_CORE_CONNECT_TIMEOUT_SECS` / `CICADA_CORE_REQUEST_TIMEOUT_SECS` | `5` / `10` | Request timeouts. |
 
 ## Background
 
-Loads alone need no background: each one is a signed request to Core, and the key rotates at startup when it is due. The optional **background** adds what Periphery has: one websocket to Core carrying pushed change notifications and the device commands from the device page (**Rotate key**, **Force sync**), scheduled [key rotation](./connect-devices.mdx#key-rotation) on `CICADA_KEY_ROTATION_INTERVAL` and before a [key max age](./connect-devices.mdx#key-expiry) expires the key, and a cache of everything loaded.
+Loads alone need no background: each one is a signed request to Core, and the key rotates at startup when it is due. The optional **background** adds what Periphery has: one websocket to Core carrying pushed change notifications and the device commands from the device page (**Rotate key**, **Force sync**), scheduled [key rotation](./setup/connect-devices.mdx#key-rotation) on `CICADA_KEY_ROTATION_INTERVAL` and before a [key max age](./setup/connect-devices.mdx#key-expiry) expires the key, and a cache of everything loaded.
 
 ```mermaid
 flowchart LR
@@ -135,8 +136,8 @@ It runs once per process: once the environment started it, `spawn()` hands back 
 <details>
 <summary>The 256-entry declaration limit and failure modes</summary>
 
-- Core subscribes the connection to the change events of what the loader declares: every loaded file and environment stack (what the device page shows under **mounts**). A declaration holds at most 256 entries; past that it is truncated, keeping one entry per filesystem and environment first.
-- A process that loads more than 256 entries spread over more filesystems and environments than fit cannot get change events for all of them, and then every load fetches from Core.
+- Core subscribes the connection to the change events of what the loader declares: every loaded file and environment stack (what the device page shows under **mounts**). A declaration holds at most 256 entries; past that it is truncated, keeping one entry per filesystem and environment first. An entry keeps at most 64 environments of its stack, and one naming a path, filesystem or environment longer than 4096 bytes is left out of it.
+- A process that loads more than 256 entries spread over more filesystems and environments than fit, or a stack of more than 64 environments, cannot get change events for all of them, and then every load fetches from Core.
 - Should one of the background's tasks end on its own, the background stops with an error in the log and loads fetch from Core again.
 - An initialization error ends the `spawn()` thread, is logged, comes back from `Handle::join()`, and every load reports it too; the background may then be started again.
 
@@ -182,7 +183,7 @@ Applications that cannot reload at runtime exit instead and let their restart po
 
 - The exit is immediate and flushes nothing else, so spans the application's tracing exporter still has queued are lost unless an `on_change` callback flushes them first (with `mogh_logger`, `mogh_logger::shutdown()`).
 - Callbacks run one after the other, before subscribers are notified and before the exit; a callback that panics is contained and logged, and the rest still run. Keep them quick: a slow callback delays the next refresh.
-- Applications that cannot embed the loader at all are reloaded or restarted from the outside: Periphery's [change hooks](../mounts.md#reload-and-restart-hooks) restart a container, call a reload endpoint, run a command or send a signal once a mount's contents changed.
+- Applications that cannot embed the loader at all are reloaded or restarted from the outside: Periphery's [change hooks](./mounts.md#change-hooks) restart a container, call a reload endpoint, run a command or send a signal once a mount's contents changed.
 
 ## On the device page
 

@@ -30,6 +30,7 @@ The reference syntax is set per filesystem and overridden per file, so you can p
 Files default to `Inherit`, taking the mode from their filesystem. A filesystem has nothing to inherit from, so setting one to `Inherit` is refused with `400`.
 
 - A reference ends at the mode's closing delimiter and splits at its first `:` (see [missing secrets](#missing-secrets)), so Core refuses `:` in secret names.
+- A closing delimiter right after a reference stays literal, so `{"port": {{PORT}}}` delivers `{"port": 5432}`. An opener right before one reads as an escape instead (`[[[PORT]]]` is the literal `[[PORT]]`), so separate them with a space (`[ [[PORT]] ]`).
 - A name containing `]` cannot be referenced in `Brackets` mode, nor one containing `}` in `CurlyBrackets` or `EnvVar` mode, and a name containing the mode's opener (`[[`, `{{` or `${`) reads as a nested reference.
 - Such names are allowed, since the other modes and the env file exports serve them, so pick the mode accordingly.
 
@@ -43,7 +44,7 @@ Set `Disabled` when a file should be delivered byte-for-byte as stored. Files [r
 
 ## Which secrets are available
 
-Interpolation resolves against the secret environments selected on the mount with `env=`, in order, with later environments winning on name collisions. Each is first expanded to its ancestors (a child [inherits](./secrets.md#environments) its parents), so `env=app/prod` resolves `app/prod` over `app`.
+Interpolation resolves against the secret environments selected on the mount with `env=`. Each is first expanded to its ancestors (a child [inherits](./secrets.md#environments) its parents), then they apply in order, the later one winning on name collisions. So `env=app/prod` resolves `app/prod` over `app`, and a child wins over its ancestors even when one is listed after it (see [Layering several environments](./secrets.md#layering-several-environments)).
 
 ```toml
 filesystems = ["app|env=app/prod"]
@@ -65,6 +66,12 @@ What happens when a name doesn't exist in the selected environments is set per r
 | `[[DB_PASSWORD:?set this in the prod environment]]` | Interpolation fails with your custom message |
 
 Delivery fails loudly by default rather than handing your service a config with a hole in it, and the error shows up in the Periphery logs. Use `:-` defaults for optional values.
+
+A secret whose [encryption key](./encryption.md#memory-keys) awaits initialization is not missing, only unreadable. A read that would use it fails with `409` naming the key, whatever the reference's modifier, until the key is initialized.
+
+- It is never replaced by the value an ancestor holds, by what a mapping of its environment resolves, or by the `:-` default, any of which would hand the device a different value than the one stored.
+- A name a later environment wins is read from there as usual, since the unreadable secret would not be used.
+- Every interpolated read behaves the same: mounts, `GetNode` and the other file reads, and files [rendered for another Cicada Core](./filesystems.md#raw-or-rendered-contents), which keep their previous content there until the read succeeds.
 
 ## Interpolated vs raw delivery
 

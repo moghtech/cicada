@@ -30,9 +30,10 @@ const FeatureList: FeatureItem[] = [
     to: "/docs/secrets",
     description: (
       <>
-        Store secrets in environments like base, dev, and prod. Layer
-        environments per deployment, and rotate a value once to update every
-        device on its next sync. Vault-compatible API for existing integrations.
+        Store secrets in a tree of environments like app, app/dev, and
+        app/prod, where each child inherits its parents. Rotate a value once to
+        update every device on its next sync. Vault-compatible API for existing
+        integrations.
       </>
     ),
   },

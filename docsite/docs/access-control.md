@@ -19,14 +19,15 @@ User sign-on supports **username/password** and **OAuth (GitHub, Google, and gen
 
 | Flag | Grants | Who sets it | Guard |
 |---|---|---|---|
-| `enabled` | Access at all. A disabled user cannot log in, has no API access, and an open session stops working: the login token is refused with `401`, on `/auth/manage` too, so no password change, key creation or 2FA edit outlives the flag | An admin. New sign-ups start disabled until an admin enables them, unless `enable_new_users` is set | A user cannot disable themself. The last super admin cannot be disabled (`409`) |
-| `admin` | Full API access. Admins bypass policy checks entirely | A super admin, on another user | Users cannot change their own flags. Revoking it from the last super admin is refused (`409`) |
+| `enabled` | Access at all. A disabled user cannot log in, has no API access, and an open session stops working: the login token is refused with `401`, on `/auth/manage` too, so no password change, key creation or 2FA edit outlives the flag | An admin. New sign-ups start disabled until an admin enables them, unless `enable_new_users` is set | A user cannot disable themself: `enabled` in their own `UpdateUser` is ignored, and the rest applies. The last super admin cannot be disabled (`409`) |
+| `admin` | Full API access. Admins bypass policy checks entirely | A super admin, on another user | Users cannot change their own flags, which their own `UpdateUser` ignores. Revoking it from the last super admin is refused (`409`) |
 | `super_admin` | Grants and revokes *other* users' `admin` and `super_admin` flags, and is the only user who can edit or delete a super admin | A super admin, on another user | The last super admin (enabled, with both flags) can never be demoted, disabled or deleted: `409 Conflict`, and a batch delete containing them is refused whole |
 
 The last-super-admin guard keeps someone around who can grant the flags. Some writes take a super admin instead of an admin:
 
 - the flags above, on `UpdateUser` and on `CreateUser`,
 - the [app key](./encryption.md#app-secrets), and the keys and key providers the login providers' client secrets load through,
+- moving an encryption key to another key provider, and changing the connection or credential of a [key provider](./encryption.md#verifying-updating-and-deleting-a-provider) any key lives on,
 - [login providers and trusted issuers](./setup/advanced.mdx#stored-login-providers),
 - a super admin's API keys and signing keys, beyond disabling or deleting one,
 - the fields naming [paths on the Core host](#paths-on-the-core-host).
@@ -56,7 +57,7 @@ Machines can act as users too, without a stored credential. With [workload ident
 - The UI keeps the login tokens of every account you sign in to on a browser, so the user menu can **switch accounts** without re-entering credentials, or log any of them out individually.
 - The browser's tabs share these tokens, each tab with its own current account.
 - Logging an account out in one tab logs it out of every tab. A tab showing that account goes to the login page at once, dropping what it had loaded, decrypted secrets included, as switching accounts does.
-- A tab whose token Core refuses (expired, its user deleted, or outside the user's IP whitelist) goes to the login page without sending the token again, since every refused request counts against the [login rate limit](./setup/advanced.mdx#sessions) of its IP.
+- A tab whose token Core refuses (expired, its user deleted, or outside the user's IP whitelist) goes to the login page without sending the token again, since every refused request but an expired session's counts against the [login rate limit](./setup/advanced.mdx#rate-limiting) of its IP.
 - A disabled user's tab instead shows *User Not Enabled*, since Core still lets a user read its own account, and keeps checking until the user is enabled again or logs out. Everything else refuses the token.
 
 </details>
@@ -103,7 +104,7 @@ resource "cicada_secret_provider" "vault" {
 
 The reason is what Core does with the file. Whoever sets both the path and the endpoint can make Core read any file its process can read and send it to a server of their choice. That includes the JWT secret, which is enough to forge a super admin's session, as well as the database password and Disk key files. The rule keeps that power with super admins, who hold every privilege anyway, so the [Terraform provider](./ecosystem/terraform.md) needs a super admin's API key for these fields.
 
-Clearing a path needs no super admin, since Core then reads nothing, and neither does sending the stored value back unchanged, which is no change; admins keep every other field of these resources.
+Clearing a path needs no super admin, since Core then reads nothing, and neither does sending the stored value back unchanged, which is no change; admins keep every other field of these resources. A key provider an encryption key lives on is the exception: changing its connection or credential, a cleared path included, takes a super admin ([Verifying, updating and deleting a provider](./encryption.md#verifying-updating-and-deleting-a-provider)).
 
 ### Changing a provider's endpoint
 
@@ -243,6 +244,7 @@ The whitelist is only as trustworthy as the client IP Core sees, so behind a rev
 
 A group is just a name, with nothing to create. Assign the same name to users, devices, onboarding keys, and policies, and it connects them.
 
+- Names match exactly, so each group is stored trimmed, and empty or repeated groups are dropped.
 - The Groups page shows every group with what is attached to it.
 - A user's or device's page lists the policies reaching it through its groups, disabled ones flagged, since only enabled policies grant anything.
 
@@ -254,10 +256,10 @@ A **policy** grants its groups access to resources. Policies are additive: effec
 |---|---|
 | `filesystems` | Read access to these filesystems' contents |
 | `all_filesystems` | Read access to *every* filesystem, current and future, bypassing the `filesystems` list |
-| `filesystem_write` | Also create, edit, move, and delete files in them |
+| `filesystem_write` | Also create, edit, move, and delete (archive and restore) files in them, change the filesystems' modes, and archive and restore the filesystems themselves. Renaming a filesystem (devices mount it by name) and deleting for good, the second delete of an archived file or filesystem, take an admin |
 | `environments` | Read secrets in these environments, values included, and what they inherit through the env file exports, Vault API reads and interpolation into files |
 | `all_environments` | Read secrets, values included, in *every* environment, current and future, bypassing the `environments` list |
-| `secret_write` | Also create, update, and delete secrets in them |
+| `secret_write` | Also create, update, and delete (archive and restore) secrets in them. Deleting an archived secret for good takes an admin, as does destroying versions through the [Vault API](./ecosystem/vault-api.md#versions-delete-undelete-destroy) |
 
 ```hcl
 resource "cicada_policy" "app_servers" {
@@ -270,7 +272,9 @@ resource "cicada_policy" "app_servers" {
 }
 ```
 
-The `all_*` toggles keep the list they bypass, so switching one off restores the previous selection, and `filesystem_write` / `secret_write` apply across an `all_*` grant as they do across a list.
+The `all_*` toggles keep the list they bypass, so switching one off restores the previous selection, and `filesystem_write` / `secret_write` apply across an `all_*` grant as they do across a list. Neither grants the permanent delete: a policy writer's second delete of an archived filesystem, file or secret is a `403`, and its batch deletes leave archived ids out.
+
+Environment and filesystem records tell each client what it holds: an environment's `read` / `write`, and a filesystem's `write`. The UI follows them, so a file, folder or secret page without the write grant is view only.
 
 ### A read grant is a grant of plaintext values
 
@@ -300,14 +304,16 @@ Environments form a [tree](./secrets.md#environments), and grants flow *up* it, 
 
 ### What policies do not cover
 
-Everything *not* covered by policies is admin-only, meaning users, devices, policies themselves, onboarding keys, [encryption keys](./encryption.md), and [checkpoints](./checkpoints.md). Instance metadata sits in a middle read tier.
+Everything *not* covered by policies is admin-only, meaning users, devices, policies themselves, onboarding keys, [encryption keys](./encryption.md), and managing [checkpoints](./checkpoints.md). Instance metadata sits in a middle read tier, and checkpoint history follows the read grant on its file or secret.
 
 | Tier | Who | Sees |
 |---|---|---|
-| Admin-only kinds | Admins | Users, devices, policies, onboarding keys, groups (`ListGroups`, like the users, devices and policies it joins), encryption keys and checkpoints, and the full records of instance metadata |
+| Admin-only kinds | Admins | Users, devices, policies, onboarding keys, groups (`ListGroups`, like the users, devices and policies it joins), encryption keys, the checkpoint writes, and the full records of instance metadata |
+| [Checkpoint history](./checkpoints.md#reading-checkpoints) | **Users** granted the file's filesystem or the secret's environment | `ListCheckpoints`, `GetCheckpointInfo` and `GetCheckpoint` on that file or secret. Devices get a `403`, even on a grant |
+| [Archived resources](./checkpoints.md#archive) by id | Admins | Archived files, secrets, providers and encryption keys, the files of an archived filesystem, the secrets and secret mappings of an archived environment, and their checkpoints. Everyone else gets the `404` of a missing resource, granted or not, while the [Archive page](./checkpoints.md#the-archive-page) still lists what their policies grant |
 | Instance metadata (encryption keys, key providers, secret providers, filesystem providers) | Any **user** | Identity and status only, enough to list it and resolve names for a filesystem's key selector or a mapping's provider link. Connection config (endpoints, credential references, key file paths) comes back blank |
-| [Secret mappings](./secrets.md) | Users granted the environment | Mappings follow their environment: a user sees the mappings of environments their policies grant |
-| Rendered content | Devices (Periphery) | Interpolated files, environment files, change fingerprints. Never provider topology, secret inventories, usernames or groups, which are user-only; devices and onboarding keys read no instance metadata at all |
+| [Secret mappings](./secrets.md) | Users granted the environment | Mappings follow their environment: a user sees the mappings of environments their policies grant, and those of an archived environment are listed to admins only |
+| Rendered content | Devices (Periphery) | Interpolated files, environment files, change fingerprints. Never provider topology, secret inventories, checkpoint history, usernames or groups, which are user-only; devices and onboarding keys read no instance metadata at all |
 | A *granted* sourced filesystem's record | Anyone granted that filesystem | Its repo link (provider endpoint + repo path, or the remote Cicada filesystem's page): metadata of an entity the client was explicitly granted, never a credential |
 
 One ability sits outside the tiers. An encryption key a super admin flags [`kms`](./encryption.md#serving-as-a-kms) serves the key-wrapping reads `WrapKey` / `UnwrapKey` to **any enabled user** (devices and onboarding keys still get a `403`): the flag is the whole grant, no policy takes part or is needed, and every user or device call, refused ones included, lands in the [audit trail](./audit-logs.md) against the key. Setting and unsetting the flag is super admin only, and giving each consuming Core its own [remote identity](#remote-cicada-identities) keeps the trail saying which Core wrapped what.

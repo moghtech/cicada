@@ -2,7 +2,7 @@
 
 A **Filesystem** is a named tree of folders and files defined centrally in Cicada, with the contents stored [encrypted at rest](./encryption.md) like secrets, so they can hold sensitive information inline. You edit them in the Core UI or over the API, and devices mount the result locally without raw data touching any disk.
 
-A filesystem's name is its mount directory on devices, so it is a single path component of at most 255 bytes without `,`, `|`, `;`, `?` or a line break, the separators of mount specs: see the [name rules](./ecosystem/api.md#name-rules) for the full list and the `=` / `*` hook caveat.
+A filesystem's name is its mount directory on devices, so it is a single path component of at most 255 bytes without `,`, `|`, `;`, `?` or a line break, the separators of mount specs: see the [name rules](./ecosystem/api.md#name-rules) for the full list and the `=` / `*` hook caveat. Renaming a filesystem moves its mount on every device, so it takes an admin: a policy's `filesystem_write` covers the other settings, not the name.
 
 ## Configuration
 
@@ -10,7 +10,7 @@ Each folder or file carries its own settings, and the filesystem holds the defau
 
 | Setting | Default | Meaning | Set on |
 |---|---|---|---|
-| **Permission** | `0755` for folders, `0644` for files | Octal mode (like `0644`) applied on delivery. With the mount-level `uid` / `gid` options, it controls which local users can read each file. | file, folder |
+| **Permission** | none: tmpfs mounts deliver `0700` folders and `0600` files | Octal mode (like `0644`) applied on delivery. Who reads a mount on the device is set by its `uid` / `gid`, see [Local file permissions](./mounts.md#local-file-permissions). | file, folder |
 | **Checkpointing mode** | `Inherit` on nodes | Whether edits to the file automatically record version history, see [Checkpoints](./checkpoints.md). `Enabled` or `Disabled` on the filesystem. | filesystem, folder, file |
 | **Interpolation mode** | `Inherit` on nodes | How secret references in the file are written, e.g. `[[SECRET_NAME]]`, see [Templates](./templates.md). `Brackets`, `CurlyBrackets`, `EnvVar` or `Disabled` on the filesystem. | filesystem, folder, file |
 
@@ -34,7 +34,7 @@ filesystems = ["app|env=app/prod"]
 
 ## Encryption key
 
-The [encryption key](./encryption.md) protecting file contents is **filesystem-wide**: every file encrypts under it, chosen at creation (defaulting to the global default key) and changed on the filesystem's config page, which rotates every file and its checkpoints in one operation. Each file still shows the key its data is under, read-only, and it differs from the filesystem's key only while a rotation is unfinished, for example when a file's previous key was unavailable part way through. Such a filesystem is flagged unhealthy with the affected files marked *Unrotated*, and saving its key again rotates the remainder.
+The [encryption key](./encryption.md) protecting file contents is **filesystem-wide**: every file encrypts under it, chosen at creation (defaulting to the global default key) and changed on the filesystem's config page, which rotates every file and its checkpoints in one operation. Either way the key must be usable: an archived key, or one awaiting initialization, is refused with `409`, and one failing to load (its KMS or key provider unreachable) with `503`. Each file still shows the key its data is under, read-only, and it differs from the filesystem's key only while a rotation is unfinished, for example when a file's previous key was unavailable part way through. Such a filesystem is flagged unhealthy with the affected files marked *Unrotated*, and saving its key again rotates the remainder.
 
 ## Terraform
 
@@ -145,14 +145,41 @@ Changing the endpoint of a provider holding a credential needs the credential ag
 
 A git provider's endpoint is the host's base URL, and each source names a repository path on it (`org/configs`), appended to form the clone URL.
 
-- The executable bit maps to `0755`, everything else gets the defaults.
-- The https token is optional, since public repositories need none. A plain `http://` endpoint is refused with `400`, and Core follows no redirect from `https` to plain `http`, so the token never travels unencrypted, and a host redirecting that way fails to sync.
+- The https token is optional, since public repositories need none. A plain `http://` endpoint is refused with `400`, and Core follows no redirect from `https` to plain `http`, so the token never travels unencrypted, and a host redirecting that way fails to sync. The token is only ever sent to the endpoint's own host and port: a redirect to another host that asks for credentials fails the sync instead.
 - An endpoint that is not an `https://` URL (a local path or a `file://` URL, which git clones straight off the Core host) takes a **super admin**, like `token_path`, since it points Core at its own disk.
 - Core keeps a bare clone of each synced repository under `repo_cache_path`. It is purely a cache, safe to clear at any time and fine on tmpfs, and anything missing is refetched on the next sync.
+- A repository's clone is removed once no filesystem sources it any more: when a source moves to another repository or is cleared, when the last filesystem sourcing it is permanently deleted, when the provider's endpoint changes (clones are kept per clone URL), and by a sweep when Core starts. Archived filesystems keep their clone for a restore. A removal waits for a sync in flight on the provider.
+- Every sync bringing changes adds a pack to the clone. Once it holds more than **50** packs, the next sync re-clones it, fresh and shallow.
 
 ```toml title="core.config.toml"
 repo_cache_path = "/repo-cache" # CICADA_REPO_CACHE_PATH
 ```
+
+#### What a git sync mirrors
+
+A sync fetches each ref shallow (depth 1, history is never read) and materializes the text files of the tree at its commit. What the API could not hold as a node is left out, with a warning in Core's log.
+
+| In the repository | In the filesystem |
+|---|---|
+| A UTF-8 text file up to **256 MiB** | A file, encrypted under the filesystem's key, with the default permissions, or `0755` when executable. |
+| A binary (non-UTF-8) file, or one over 256 MiB | Skipped: never created, and a file that turns binary or oversized keeps its previous content. |
+| A symlink or a submodule | Skipped. As the subpath itself, it fails the sync. |
+| A name that is not a valid node name: surrounding whitespace, over 255 bytes, a `\`, not UTF-8 | Skipped, a folder with everything under it. As the name of a single-file subpath, it fails the sync. |
+| An empty folder | Not mirrored: folders come from the files listed under them. |
+| A file deleted or renamed | Archived here, and a renamed one created under its new path. |
+
+- A tree with more than 100 000 entries, folders nested more than 256 deep, or paths adding up to more than 256 MiB fails the sync, and the filesystem stays as it is.
+- Over https, each request of a sync must finish within 30 seconds, and a whole fetch within 5 minutes, so the first sync of a very large repository can fail on the transfer.
+- A repository path is made of plain components: none empty, `.` or `..` (percent-encoded or not), and no whitespace, `?`, `#` or `\`. Anything else is refused with `400`.
+
+<details>
+<summary>Sync status</summary>
+
+- The sync status (`synced_commit`) is the commit the source last synced. A ref still at that commit skips the source, and a file whose blob is unchanged (`synced_oid`) is not rewritten.
+- While a sync writes, and after one that failed part-way, the status holds the all-zero id instead, so the next sync reconciles the whole tree, wherever the ref points by then.
+- A sync writes its changes in chunks of up to 256 files and folders, each in one transaction, so one that fails part-way keeps the chunks written before it.
+
+</details>
 
 ### Cicada filesystems
 
@@ -268,7 +295,7 @@ Rendered contents store the remote secrets on this Core, encrypted under the fil
 
 ## Deleting is archiving
 
-Deleting a file, folder, or filesystem moves it to the **archive** rather than destroying it, where the data stays encrypted in the database and can be inspected or restored later (see [Checkpoints and Archive](./checkpoints.md)). An archived file or folder stays where it was archived, so moving it is refused with `400` until it is restored.
+Deleting a file, folder, or filesystem moves it to the **archive** rather than destroying it, where the data stays encrypted in the database and can be inspected or restored later (see [Checkpoints and Archive](./checkpoints.md)). An archived file or folder stays as it was archived: moving, renaming or writing it, or a file of an archived filesystem, is refused with `400` until it is restored.
 
 ## Delivery
 

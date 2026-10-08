@@ -53,6 +53,6 @@ If that material is lost, no backup brings the encrypted data back. Store it in 
 ## Recovery, in order
 
 1. Restore the Postgres dump, with only the database service running.
-2. Restore your Core config file, if you use one, and the `keys` volume, or at least the Disk key files on it (`local.ec` and any you added). Core's own key pair can be left out: Core generates a new one, which no device or other client depends on.
+2. Restore your Core config file, if you use one, and the `keys` volume, or at least the Disk key files on it (`local.ec` and any you added). Core's own key pair can be left out: Core generates a new one, which no device or other client depends on. The restored files must belong to `65532:65532`, the user the image runs Core as (`chown -R 65532:65532`, see [Container user](./advanced.mdx#container-user)).
 3. Start Core (`docker compose -p cicada -f cicada/core.compose.yaml up -d`), log in, and initialize each Memory encryption key. Disk keys load from their files on their own. One whose file is missing is reported in the startup log, and reads and writes under it fail with the reason until the file is back.
 4. Devices whose keys the restored database still knows reconnect and resume syncing on their own. A device whose own key was lost needs a [recovery key](./connect-devices.mdx#recovery-keys), or deleting so it onboards anew. So does a device that rotated its key after the dump was taken, since the restored database only knows its retired key.

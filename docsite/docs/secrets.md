@@ -48,6 +48,20 @@ resource "cicada_secret" "database_uri" {
 }
 ```
 
+### Layering several environments
+
+A read can name several environments, as `env=app/prod+shared` on a mount or a list in the API. Each is first expanded to its ancestors, root first, skipping any environment already in the list, so every environment appears once, at its first place. The result applies in order, and on a name collision the later environment wins.
+
+| Requested | Applied in order, the last winning |
+|---|---|
+| `app/prod` | `app`, `app/prod` |
+| `app/prod+shared` | `app`, `app/prod`, `shared` |
+| `shared+app/prod` | `shared`, `app`, `app/prod` |
+| `app/prod+app` | `app`, `app/prod`, the trailing `app` being already in place |
+
+- A child always wins over its ancestors, wherever they are listed.
+- Among unrelated environments the one listed later wins, together with the ancestors it brings: in `shared+app/prod`, `app` wins over `shared`.
+
 ### Environment name rules
 
 An environment's `name` is one path segment, and its **path** is the ancestor names joined by `/`.
@@ -72,7 +86,6 @@ Environments are the unit of access control: a [policy](./access-control.md#poli
 ### Renaming, moving and archiving
 
 - Mounts, interpolation requests and the [Vault compatible API](./ecosystem/vault-api.md) address environments by path, so renaming or moving one (changing its parent) changes those paths for its whole subtree.
-- Several environments can still be layered explicitly in one request (`app/prod+app2/prod`, later ones winning), each expanded to its ancestors first.
 - An environment with active children is not archived until they are (or in the same batch), and a child is restored only under an active parent, which a batch restore brings back first whatever order it lists them in.
 
 ## Environment files
@@ -95,6 +108,7 @@ STRIPE_KEY=sk_live_..
 | Line | Meaning |
 |---|---|
 | `DATABASE_URI=postgres://…` | One secret per `NAME=value` line. Values needing it are double quoted, with `\n` style escapes. |
+| `DB_PASSWORD='pa$$word'` | A value containing `$` is single quoted, so it is read literally instead of substituted, unless it also holds a `'` or a line break (see [Environment file mounts](./mounts.md#environment-file-mounts)). |
 | `# Primary Postgres, read-write user` | `#` comment lines directly above an entry are its description, one comment line per description line, reset by a blank line. |
 | `export STRIPE_KEY=sk_live_..` | Accepted on import: the `export ` prefix is dropped. |
 | A leading byte order mark | Accepted on import, as editors on Windows save it. |
@@ -163,7 +177,7 @@ Secrets support [checkpoints](./checkpoints.md) for version history, and deletin
 | Need | Mechanism |
 |---|---|
 | Version history | [Checkpoints](./checkpoints.md) |
-| Undo a delete | Deleting archives the secret, restore it from the [archive](./checkpoints.md#archive) |
+| Undo a delete | Deleting archives the secret, restore it from the [archive](./checkpoints.md#archive). An archived secret (or one of an archived environment) takes no edits until then: they answer `400` |
 | Destroy for good | Purge the archive entry; the encrypted value stays recoverable until then |
 
 ## Secret Providers
@@ -235,6 +249,8 @@ Endpoints are plain base URLs. [Filesystem providers](./filesystems.md) and [key
 | `http://openbao.svc:8200` | Yes, plain `http://` stays allowed for in-cluster OpenBao and for Cicada Cores, secret and [filesystem](./filesystems.md#cicada-filesystems) providers alike (mind the [warning](#cicada-secrets) for Cicada). A [git filesystem provider](./filesystems.md#git-filesystems) refuses it. |
 | `https://user:password@vault.example.com` | No, `400`: the credential belongs in the credential field, where it is encrypted and kept out of logs. |
 
+Vault, Barbican (with its Keystone endpoint) and OVH KMS endpoints may redirect within their own origin, the same scheme, host and port: Core follows such a redirect, credential included, for up to 3 hops. A redirect to another origin would carry the credential to wherever it points, so Core never follows one, and the request fails with an error asking for the endpoint's final address. A Vault HA standby node answering `307` with the address of the active node on another host (the default when it does not forward requests) fails the same way, so point the endpoint at the cluster's load balancer or active node. A Cicada provider follows no redirect at all.
+
 Changing a provider's `endpoint`, or a Barbican provider's `auth_endpoint` (the Keystone endpoint its application credential secret is sent to), needs its credential again in the same update, since Core never sends a stored credential to a new endpoint; the rules, including a Cicada provider's `credential_id`, are in [Changing a provider's endpoint](./access-control.md#changing-a-providers-endpoint).
 
 ### Caching, archive and testing
@@ -245,6 +261,7 @@ Changing a provider's `endpoint`, or a Barbican provider's `auth_endpoint` (the 
 - Providers and environments archive-before-delete instead: archiving a provider suspends its mappings while keeping their config, archiving an environment stops it resolving while its secrets wait for restore, and purging either deletes them.
 - Creating a provider verifies the credential against the store, and **Test Provider** re-checks any time.
 - Creating a mapping (and **Test Mapping**) verifies the location in Map mode by fetching the map and listing its names. Path mode verifies only authentication, so a wrong `path` resolves no names.
+- Updating a mapping's provider, mode or path verifies the result the same way before anything is stored, and a failure is a `400` that changes nothing, as at creation. A rename, a move to another environment, a new position or a new `field` never contacts the store, and neither does a provider, mode or path sent with its current value.
 
 ### Credential permissions
 
@@ -269,7 +286,7 @@ Reads a **KV version 2** secrets engine in [HashiCorp Vault](https://www.vaultpr
 | **Field** (`field`) | mapping | Path mode only. The key within each fetched KV secret holding the value. Default `value`. |
 
 :::info
-A Path mode lookup builds a request path from the placeholder name, so the name is checked first. Every `/`-separated component must be non-empty and not `.` or `..`, and the name must not contain `%`, `?` or `#`. A failing name never reaches the provider and resolves to nothing, with one warning per interpolation, so `${../other-team/password}` cannot read outside the mapping's location.
+A Path mode lookup builds a request path from the placeholder name, so the name is checked first. Every `/`-separated component must be non-empty and not `.` or `..`, and the name must not contain `%`, `?`, `#`, `\` or control characters (tabs, line breaks). A failing name never reaches the provider and resolves to nothing, with one warning per interpolation, so `${../other-team/password}` cannot read outside the mapping's location.
 :::
 
 #### Token policy

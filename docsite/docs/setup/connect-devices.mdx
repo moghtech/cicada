@@ -10,7 +10,7 @@ Rather than registering every device by hand, create an **onboarding key** on th
 - Devices onboarded with the key take the key's **groups**, which is what ties them to [policies](../access-control.md): set the groups on the key and every device it onboards comes up with the right access.
 - Keys take an expiry (1 day, 7 days, 30 days, or never), can be restricted to [source IPs](../access-control.md#source-ip-whitelists), and can be disabled or deleted at any time. They are reusable until then, and can only ever register devices.
 - A key can set a **device key max age**, which every device it onboards gets, so their keys [expire](#key-expiry) unless rotated.
-- Instead of generating one, the dialog takes a **pre-existing key** of 32 characters, such as one already deployed to machines. It is used as the Ed25519 private key itself (the 32 byte seed), without any key derivation, so only a random value is safe: a chosen phrase can be brute forced from the public key. A value Core cannot use as a key is refused with `400`.
+- Instead of generating one, the dialog takes a **pre-existing key**, such as one already deployed to machines: an Ed25519 private key (base64 PKCS#8 or PEM, as `openssl genpkey -algorithm ed25519` writes it), or a value of 32 characters or fewer. Such a value is used as the private key itself (the 32 byte seed, zero padded), without any key derivation, so only a random value is safe: a chosen phrase can be brute forced from the public key. A value Core cannot use as a key is refused with `400`.
 
 The same key in [Terraform](../ecosystem/terraform.md):
 
@@ -33,7 +33,7 @@ output "onboarding_key" {
 
 ## Run Periphery with Docker Compose
 
-The recommended setup uses tmpfs mounts under `/run/cicada`, which needs no special privileges since `/run` is already a RAM-backed tmpfs. The images serve tmpfs and environment mounts; [FUSE mounts](../mounts.md#fuse-mounts) run from the [binary on the host](#fuse-mounts).
+The recommended setup uses tmpfs mounts under `/run/cicada`, which needs no special privileges since `/run` is already a RAM-backed tmpfs. The images serve tmpfs and environment mounts; [FUSE mounts](../mounts.md#fuse-mounts) run from the [binary on the host](#fuse-mounts). What a mount delivers is readable by its owner alone, so give each mount the uid of the application reading it with `uid=` (see [Local file permissions](../mounts.md#local-file-permissions)).
 
 ```bash
 wget -P cicada https://raw.githubusercontent.com/moghtech/cicada/main/compose/periphery.compose.yaml
@@ -64,11 +64,12 @@ Set the environment in the compose file. Every variable here is also a field of 
 | `CICADA_FILESYSTEMS` | The filesystem [mount specs](../mounts.md), separated by `;` or newlines. |
 | `CICADA_ENVIRONMENTS` | [Environment file mounts](../mounts.md#environment-file-mounts), separated the same way. |
 | `CICADA_DEVICE_CIDR_WHITELIST` | Comma separated CIDR ranges / IPs. Registers the device with its own [source IP whitelist](../access-control.md#source-ip-whitelists), inheriting the onboarding key's when empty. |
-| `CICADA_HOOKS`, `CICADA_DOCKER_HOST` | [Reload and restart hooks](../mounts.md#reload-and-restart-hooks) for the containers reading the mounts. `docker=` actions need the Docker socket bound into the container, or `CICADA_DOCKER_HOST` pointing at a socket proxy. |
+| `CICADA_HOOKS`, `CICADA_DOCKER_HOST` | [Change hooks](../mounts.md#change-hooks) for the containers reading the mounts. `docker=` actions need the Docker socket bound into the container, or `CICADA_DOCKER_HOST` pointing at a socket proxy. |
 | `CICADA_RECOVERY_KEY` | A single-use [recovery key](#recovery-keys), with a `_FILE` form too. |
+| `CICADA_PRIVATE_KEY_FILE` | Another path for the device key's file than the images' `/config/keys/cperiphery.key`. The key is generated there on first start and rewritten there by [key rotation](#key-rotation), the same as `CICADA_PRIVATE_KEY=file:<path>`. |
 | `CICADA_AUTO_SHUTDOWN` | Take Periphery down once every mount is ready, see [Auto Shutdown](#auto-shutdown). |
 
-When both a variable and its `_FILE` form are set, Periphery reads the file.
+When both a variable and its `_FILE` form are set, the `_FILE` form wins: Periphery reads the file, or for the private key uses it as the key file.
 
 ### Onboarding first start
 
@@ -159,7 +160,7 @@ filesystems = [
 CICADA_CONFIG_PATH=/etc/cicada/periphery.config.toml cperiphery
 ```
 
-- The private key file is generated on first run if missing. `private_key` defaults to `file:/etc/cicada/keys/cperiphery.key`; the Docker images use `file:/config/keys/cperiphery.key`.
+- The private key file is generated on first run if missing. `private_key` defaults to `file:/etc/cicada/keys/cperiphery.key`; the Docker images use `file:/config/keys/cperiphery.key`. `CICADA_PRIVATE_KEY_FILE=<path>` is the same as `file:<path>`.
 - An empty key file, or an empty inline key, stops Periphery at startup instead of standing in for the all-zero key, whose public key everyone knows. A device that ran on such a file used that key: delete the file, and give the device a [recovery key](#recovery-keys) to register the new one it generates.
 - On SIGTERM, Periphery pushes pending `rw` changes, clears tmpfs contents unless `clear=false`, and leaves the mounts in place.
 
@@ -283,9 +284,9 @@ Shutting down, `auto_shutdown` included, starts no rotation, and one already run
 
 - Any earlier copy of the key file (a backup, a volume snapshot, a leaked image layer) is useless from the next rotation on. That holds even if someone used such a copy to register a key of their own before then: the final step removes every key but the new one in a single transaction, and the Periphery logs a warning naming any key it did not expect to retire.
 - It does not lock out whoever holds the current key at that moment, who could run the same protocol. A key known to be compromised is still handled by disabling or deleting the device.
-- Rotation needs a `file:` key, like the default `file:/config/keys/cperiphery.key` of the Docker images. It is unavailable when the key is passed inline, and that includes `CICADA_PRIVATE_KEY_FILE`, which reads the file's contents in as the key.
+- Rotation needs a `file:` key, like the default `file:/config/keys/cperiphery.key` of the Docker images, or the path given as `CICADA_PRIVATE_KEY_FILE`. It is unavailable when the key is passed inline.
 - A device whose keys are managed by [Terraform](../ecosystem/terraform.md) should either not rotate, or ignore changes to `public_keys` (see the `lifecycle` block above).
-- An application embedding the [loader](./application-loader.md) rotates the same way (its `CICADA_PRIVATE_KEY_FILE` is a `file:` key, so it can).
+- An application embedding the [loader](../application-loader.md) rotates the same way, with the same key settings.
 
 </details>
 
@@ -323,7 +324,7 @@ A **recovery key** restores a device whose own key no longer works because it ex
 - A recovery key Core refuses (used, expired, or unknown) is set aside and presented again after five minutes at the earliest, or when Periphery restarts; an unknown device meanwhile onboards if it has an onboarding key.
 - Without a recovery key, a Periphery whose key file was lost cannot onboard again under the same name, since Core reports the name taken. It logs that and retries with backoff until the device gets a recovery key or is deleted.
 
-The device page lists its recovery keys as active, expired or consumed, and they are deleted with the device. Devices that are applications embedding the [loader](./application-loader.md) recover the same way, on their first load.
+The device page lists its recovery keys as active, expired or consumed, and they are deleted with the device. Devices that are applications embedding the [loader](../application-loader.md) recover the same way, on their first load.
 
 ## Device connection
 
@@ -348,14 +349,14 @@ Periphery holds one websocket to Core (`/ws`) carrying its API traffic by defaul
 
 The connection makes devices observable and steerable from Core.
 
-- Each device's page in the UI shows whether it is **connected**, when it was **last seen**, the agent and **version** it runs (Periphery, or `cicada_loader` for an [application loading its configuration directly](./application-loader.md)), and the **mounts** it declared (`Loader` entries for files and environment stacks an application holds in memory).
+- Each device's page in the UI shows whether it is **connected**, when it was **last seen**, the agent and **version** it runs (Periphery, or `cicada_loader` for an [application loading its configuration directly](../application-loader.md)), and the **mounts** it declared (`Loader` entries for files and environment stacks an application holds in memory).
 - **Force sync** on a connected device's page pushes an immediate full sync of every mount, bypassing the change-detection gates.
 
 See the annotated [periphery.config.toml](https://github.com/moghtech/cicada/blob/main/config/periphery.config.toml) for full details.
 
 ### HTTP transport fallback
 
-Where websockets cannot be carried reliably, set `default_transport = "http"` and mount syncs ride plain signed HTTP requests instead. Individual mounts pick their own with the `transport=ws|http` [spec parameter](../mounts.md#spec-parameters). Onboarding works over HTTP too, and startup no longer waits for a websocket.
+Where websockets cannot be carried reliably, set `default_transport = "http"` and mount syncs ride plain signed HTTP requests instead. Individual mounts pick their own with the `transport=ws|http` [spec parameter](../mounts.md#spec-parameters). Onboarding works over HTTP too, and startup does not wait for a websocket.
 
 ```toml
 default_transport = "http"     # CICADA_DEFAULT_TRANSPORT, default "ws"
@@ -368,7 +369,7 @@ default_sync_interval = "60s"  # CICADA_DEFAULT_SYNC_INTERVAL: http mounts poll 
 
 ## Upgrading Core and devices
 
-Core and its devices upgrade independently. Devices here means Periphery and applications embedding the [loader](./application-loader.md). Releases keep the request signatures and the websocket protocol devices use stable, so a device keeps working across Core upgrades and can be upgraded at its own pace. The release notes call out any exception.
+Core and its devices upgrade independently. Devices here means Periphery and applications embedding the [loader](../application-loader.md). Releases keep the request signatures and the websocket protocol devices use stable, so a device keeps working across Core upgrades and can be upgraded at its own pace. The release notes call out any exception.
 
 - **Core**: [back up](./backup.md) the database first. Core migrates the database on start, and migrations only run forward.
 - **While Core restarts**, devices keep serving their last-synced mounts and reconnect with backoff, as whenever the [connection](#device-connection) is down. On reconnect they run a full sync, so nothing changed in between is missed.

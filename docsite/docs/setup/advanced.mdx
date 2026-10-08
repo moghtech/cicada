@@ -15,7 +15,25 @@ Core and Periphery read configuration from environment variables and config file
 | `CICADA_CONFIG_DEBUG` | Core only. Prints extra logs on startup to debug config loading. | `false` |
 
 - Secret-bearing options also accept a `_FILE` variant (`CICADA_DATABASE_PASSWORD_FILE`) for docker secrets.
+- List options take a comma separated variable (`CICADA_OIDC_ALLOWED_GROUPS="admins, developers"`). Each entry is trimmed and blank ones are dropped, and a variable left blank counts as unset, so the config file's list stays.
+- Some variables also have a second name (`CICADA_CONFIG_PATH` for `CICADA_CONFIG_PATHS`, `CICADA_GITHUB_OAUTH_ID` for `CICADA_GITHUB_OAUTH_CLIENT_ID`). With both set, the full name is used and the other ignored with a warning at startup, unless the full name is set but blank.
 - A `.env` file in the working directory is also loaded.
+
+### General options
+
+Core listens on every interface at port `9220`, and names itself after the `title` in the UI's browser tab.
+
+```toml title="core.config.toml"
+title = "Cicada"
+port = 9220
+bind_ip = "[::]"
+```
+
+| Option | Variable | Default | Meaning |
+|---|---|---|---|
+| `title` | `CICADA_TITLE` | `Cicada` | The deployment's name: the UI's browser page title, also returned by `GetCoreInfo` |
+| `port` | `CICADA_PORT` | `9220` | The port Core serves on, plain HTTP or [HTTPS](#https). The image's health check (`ccore --health`) probes the configured port |
+| `bind_ip` | `CICADA_BIND_IP` | `[::]` | The address Core binds to. The default takes IPv4 and IPv6 connections on every interface; a host with IPv6 disabled needs `0.0.0.0`, and `127.0.0.1` keeps Core reachable only from its own host, such as a reverse proxy beside it |
 
 ## Authentication providers
 
@@ -64,7 +82,7 @@ OIDC has a few extra knobs.
 <summary>Password length, username derivation and credentials in URLs</summary>
 
 - 72 bytes is the most bcrypt reads (characters outside ASCII take 2 to 4 bytes each), so a longer password is refused rather than silently cut. A password stored before that limit still logs in.
-- A valid username is ASCII letters and digits, `.`, `_`, `@` and `-`, at most 100 characters. Otherwise every other character becomes `-` (`John Smith` signs up as `John-Smith`), and a name that still does not fit is replaced by the provider's slug and random characters. A name already taken gets a random suffix.
+- A valid username is ASCII letters and digits, `.`, `_`, `@` and `-`, at most 100 characters. An admin creating or renaming a user gets a `400` for anything else. A provider sign-up instead turns every other character into `-` (`John Smith` signs up as `John-Smith`), and a name that still does not fit is replaced by the provider's slug and random characters. A name already taken gets a random suffix.
 - The provider's discovery document and keys are public, so there is nothing to authenticate with a credential in `oidc.provider` or `oidc.redirect_host`. It would show in plain text in Core's logs and, through `redirect_host`, in every browser's login redirect.
 
 </details>
@@ -371,6 +389,7 @@ Users can additionally enroll **passkeys** and **TOTP** two-factor from their pr
 |---|---|
 | TOTP secret | An [app secret](../encryption.md#app-secrets), stored encrypted under the app key, or, when none is chosen, a key that loads by itself at startup (not a Memory key). TOTP enrollment needs one of those. |
 | Recovery | Enrolling shows ten single-use recovery codes, which log in when the authenticator, or the key holding the secret, is unavailable. |
+| Unreadable passkey | A stored passkey Core can't read (a row edited by hand, say) still counts as enrolled: the logins it guards are refused with `503` and the reason, rather than completed with the password or provider login alone. The user can still unenroll it from a [recent](#sessions) session; otherwise clear the user's `passkey` column in the database. |
 | Skip 2FA for external logins | On by default. Changing it takes a [recent login](#sessions). While it is off, [token exchange](#token-exchange) at `POST /auth/token` and the [Vault API's JWT login](../ecosystem/vault-api.md#authentication) refuse the user, since neither can ask for the second factor. |
 | Failed codes | Refused TOTP and recovery codes (wrong, already used, or sent from outside the user's [source IP whitelist](../access-control.md#source-ip-whitelists)) are limited per user: after 10 failures within 15 minutes, further codes are refused with `429` until the oldest failure leaves the window, whatever IP they come from and even with the [auth rate limit](#sessions) disabled. |
 
@@ -430,7 +449,7 @@ A failed external login sends the browser back to the login page with the reason
 
 ### Rate limiting
 
-Login attempts are rate limited per client (`5` failed attempts per `15` seconds by default), tuned with `auth_rate_limit_max_attempts` / `auth_rate_limit_window_seconds`, or disabled with `auth_rate_limit_disabled = true` behind your own protection. On top of that, a user's [second factor codes](#two-factor-authentication) are limited per user.
+Login attempts are rate limited per client (`5` failed attempts per `15` seconds by default), tuned with `auth_rate_limit_max_attempts` / `auth_rate_limit_window_seconds` (both at least `1`, or Core refuses to start), or disabled with `auth_rate_limit_disabled = true` behind your own protection. On top of that, a user's [second factor codes](#two-factor-authentication) are limited per user.
 
 | Aspect | Rule |
 |---|---|
@@ -438,6 +457,7 @@ Login attempts are rate limited per client (`5` failed attempts per `15` seconds
 | Attempts in flight | The password, second factor and passkey steps also count the attempts still running. At most the limit of them run at once per client, and more wait for one to finish, so a burst of guesses sent together gets no more tries than the limit. |
 | Long windows | Hours apply in full. |
 | A step with nothing to complete | No login pending on the session, or expired: refused without counting. Anyone can make a browser send one (the UI redeems a `?redeem_ready=true` link on page load), so such links cannot use up an IP's attempts. |
+| An expired session | A session token Core issued whose time has run out is refused with `401` without counting, so a tab left open past its session cannot lock its IP out of logging in again. A token that does not verify counts: a forged or malformed one, or one from before a restart without a set `jwt_secret`. |
 
 ### Login sessions
 
@@ -541,13 +561,24 @@ A reverse proxy or load balancer that keeps idle connections to Core for reuse h
 | AWS Application Load Balancer | Keeps them for its idle timeout (60 seconds by default): a few seconds more, `65` |
 
 - A longer timeout also gives slow clients longer, which matters little where only the proxy can reach Core, since a proxy reads each request's headers before it forwards them.
-- Periphery, applications embedding the [loader](./application-loader.md) and the [Terraform provider](../ecosystem/terraform.md) drop their idle connections to Core after 20 seconds on their own, so a `header_read_timeout_secs` above 20 (or `0`) keeps them clear of the race too.
+- Periphery, applications embedding the [loader](../application-loader.md) and the [Terraform provider](../ecosystem/terraform.md) drop their idle connections to Core after 20 seconds on their own, so a `header_read_timeout_secs` above 20 (or `0`) keeps them clear of the race too.
 - On the Periphery side, keep `core_request_timeout_secs` (default `10`) low: it bounds each request over the device websocket, and a long timeout hangs filesystem operations that long against a slow Core. An *unreachable* Core fails fast on its own, erroring immediately while the websocket is down, and Periphery reconnects with backoff (`ws_silence_timeout_secs`, `ws_reconnect_max_backoff_secs`).
 - For mounts on the [http transport](./connect-devices.mdx#http-transport-fallback) there is no connection to observe, so keep `core_connect_timeout_secs` low too.
 
+## Stopping Core
+
+Core stops gracefully on `SIGTERM`, which `docker stop` sends, and on `SIGINT` (Ctrl+C).
+
+1. It accepts no new connections, and lets the requests in flight finish, for up to 30 seconds.
+2. It closes the device websockets with a normal close, telling each device it is going away. Devices reconnect with backoff.
+3. It exits.
+
+- A second signal stops it at once, dropping the requests still in flight.
+- Docker kills a container 10 seconds after `docker stop` by default. Give the Core service `stop_grace_period: 35s` to allow the full 30 seconds.
+
 ## Signed requests
 
-Devices (Periphery, and applications using the [loader](./application-loader.md)) and the clients of users' [signing keys](../ecosystem/api.md#signing-keys) (the [Terraform provider](../ecosystem/terraform.md), the Rust client, other Cores' [Cicada providers](../secrets.md#cicada-secrets)) authenticate by signing each request with an Ed25519 key. Core verifies a signature with the signer's public key, the only part of the key it stores. Nothing Core holds can sign a request for a client, and a client needs no key of Core's. Two things on Core's side decide whether a signed request is accepted: the address it is signed for, and its timestamp.
+Devices (Periphery, and applications using the [loader](../application-loader.md)) and the clients of users' [signing keys](../ecosystem/api.md#signing-keys) (the [Terraform provider](../ecosystem/terraform.md), the Rust client, other Cores' [Cicada providers](../secrets.md#cicada-secrets)) authenticate by signing each request with an Ed25519 key. Core verifies a signature with the signer's public key, the only part of the key it stores. Nothing Core holds can sign a request for a client, and a client needs no key of Core's. Two things on Core's side decide whether a signed request is accepted: the address it is signed for, and its timestamp.
 
 | Error (`401`) | Cause | Fix |
 |---|---|---|
@@ -610,15 +641,44 @@ skip_first_key_creation = false            # CICADA_SKIP_FIRST_KEY_CREATION
 
 Set `skip_first_key_creation = true` to start without one and create the keys yourself, for example when every key is to live on a KMS from the start.
 
+## Container user
+
+The Core images run Core as the non-root user `65532:65532` (distroless's `nonroot`). It owns the two folders Core writes to in the image, and everything Core reads has to be readable by it.
+
+| Path | What Core does there | What it needs |
+|---|---|---|
+| `/config/keys`, the `keys` volume | Writes its [key pair](#core-key-pair) and the [first encryption key](#first-encryption-key) on first start, reads them on every start | Owned by `65532`. A new named volume takes that owner from the image; a host folder bound there needs `chown -R 65532:65532 <folder>` first |
+| `repo_cache_path`, `/repo-cache` by default | Keeps the repository caches of git [filesystem providers](../filesystems.md#filesystem-providers) | Owned by `65532`, as in the image. A volume mounted there keeps the caches across container recreation |
+| The `path` of another [Disk key](../encryption.md#disk-keys) | Writes the key file when the key is created, reads it on every start | A folder `65532` can write to |
+| Config files, the [HTTPS](#https) key and certificate, the [credential files](../access-control.md#paths-on-the-core-host) of providers | Reads | Readable by `65532` |
+
+<details>
+<summary>A volume owned by another user</summary>
+
+- Core stops at startup on a key pair it cannot read, naming the file: `Invalid private key path: "/config/keys/ccore.key": Permission denied (os error 13)`. Give the volume to Core's user, for example after restoring it from a backup as root:
+
+```bash
+docker run --rm -v cicada_keys:/keys alpine chown -R 65532:65532 /keys
+```
+
+- To run Core as another user (compose `user:`), give that user the same paths.
+
+</details>
+
 ## Database
 
 ```toml title="core.config.toml"
 database.uri = "postgres://cicada-database:5432/cicada"
 database.username = "cicada"     # overrides credentials in the uri
 database.password = "..."
+database.db_name = "cicada"      # the database, when the uri names none
+database.max_connections = 10    # connections Core keeps open, at least 1
+database.statement_timeout_secs = 0   # cancel longer statements, 0 for none
 ```
 
-Core needs **PostgreSQL 15 or newer** (the example compose runs 18). If the configured database does not exist, Core creates it on startup (the user needs `CREATEDB`, or create it manually). Migrations are embedded in the binary and run automatically, and they install the `pg_trgm` extension, which backs name search.
+Core runs at most `max_connections` queries at once (`CICADA_DATABASE_MAX_CONNECTIONS`, default `10`). With `statement_timeout_secs` (`CICADA_DATABASE_STATEMENT_TIMEOUT_SECS`) above `0`, Postgres cancels any statement of Core's that runs longer, startup migrations included; `0`, the default, leaves the server's own `statement_timeout`, which is no limit unless the server sets one.
+
+Core needs **PostgreSQL 15 or newer** (the example compose runs 18). If the configured database does not exist, Core creates it on startup (the user needs `CREATEDB`, or create it manually). Migrations are embedded in the binary and run automatically, and they install the `pg_trgm` extension, which backs name search. Core's connections report the `application_name` `cicada-core` (in `pg_stat_activity` and the server log), unless the uri sets one (`?application_name=...`).
 
 ```sql
 -- Simplest: make Core's user the owner of its database. The owner holds
@@ -641,6 +701,8 @@ CREATE EXTENSION pg_trgm;
 | `permission denied to create extension "pg_trgm"` | Core's user lacks `CREATE` on the **database**, not only on a schema. A database Core created is owned by its user, which has it. | Make Core's user the owner, grant `CREATE` on the database, or install the extension beforehand. Managed services may need it allow-listed first: on Azure Database for PostgreSQL flexible server, add `pg_trgm` to the `azure.extensions` server parameter. |
 | The isolation level is not READ COMMITTED | The pin did not reach Postgres, for example because a pooler dropped it, and the database or role default is another level. | Keep the database and role default at READ COMMITTED, the Postgres default. |
 | `unsupported startup parameter: extra_float_digits`, then `unsupported startup parameter in options: default_transaction_isolation` | A stock PgBouncer refuses Core's connection. | List both in `ignore_startup_parameters` (below). |
+| The statement timeout is not the configured one | `statement_timeout_secs` is set, but a pooler dropped the option Core sets it with. | Set the timeout on Core's role instead (`ALTER ROLE cicada SET statement_timeout = '30s'`), and `statement_timeout_secs` back to `0`. |
+| `database.max_connections` or `database.statement_timeout_secs` is invalid | `max_connections` is `0`, or `statement_timeout_secs` is over `2147483`, the most Postgres takes. | Correct the value. |
 
 <details>
 <summary>Why Core pins READ COMMITTED</summary>
@@ -658,7 +720,7 @@ The pin never reaches Postgres through PgBouncer, in session and transaction poo
 ignore_startup_parameters = extra_float_digits,options
 ```
 
-PgBouncer then drops the option, so keep the database and role default at READ COMMITTED, the Postgres default, which Core's startup check confirms. `track_extra_parameters` does not help either: PgBouncer accepts the option there but never applies it, since it re-applies only parameters that Postgres reports back to clients, and `default_transaction_isolation` is not one of them.
+PgBouncer then drops the option, so keep the database and role default at READ COMMITTED, the Postgres default, which Core's startup check confirms. It drops the `statement_timeout` Core sets for `statement_timeout_secs` too: set that on Core's role instead. `track_extra_parameters` does not help either: PgBouncer accepts the option there but never applies it, since it re-applies only parameters that Postgres reports back to clients, and `default_transaction_isolation` is not one of them.
 
 </details>
 
@@ -667,15 +729,23 @@ PgBouncer then drops the option, so keep the database and role default at READ C
 ```toml title="core.config.toml"
 logging.level = "info"        # error / warn / info / debug / trace
 logging.stdio = "standard"    # standard / json / none (none silences stdout)
+logging.pretty = false        # multi-line, more readable records
+logging.location = false      # name the code each record comes from
+logging.ansi = true           # colors
+logging.timestamps = true
 logging.otlp_endpoint = ""    # export traces via OpenTelemetry OTLP
+logging.opentelemetry_service_name = "Cicada"  # the service name traces carry
+logging.opentelemetry_scope_name = "Cicada"
 pretty_startup_config = true  # multi-line startup config log
 ```
 
-Both Core and Periphery log their sanitized resolved config on startup, useful for verifying what actually loaded. `unsafe_unsanitized_startup_config = true` logs it unredacted, and should never be left on.
+Both Core and Periphery log their sanitized resolved config on startup, useful for verifying what actually loaded: secrets are redacted, and so are credentials in an address (`https://user:token@otel.example.com`, the OTLP endpoint included). `unsafe_unsanitized_startup_config = true` logs it unredacted, and should never be left on.
 
 - `logging.otlp_endpoint` takes a collector's OTLP/HTTP traces URL. One without a path (`http://otel-collector:4318`) gets the standard `/v1/traces` appended, one with a path is used as given, and port `4317`, the OTLP gRPC port, gets a warning at startup, since the export speaks HTTP only (usually on port `4318`). Core and Periphery send the spans still queued when they shut down.
 - Set on both Core and Periphery, their traces join up: Periphery spans each sync pass and connection attempt, sends that span's W3C `traceparent` with the Core requests it makes, and Core parents its own spans under it, so one trace shows a mount syncing end to end. The context also propagates over the [http transport](./connect-devices.mdx#http-transport-fallback) via the standard header.
 - Core takes a `traceparent` from devices only, so user sessions and API key callers cannot choose which trace its spans join. Core's write API spans carry the operator and addressed resource, never secret material.
+- The tracing backend lists the spans under `logging.opentelemetry_service_name`, so give each deployment its own name to tell them apart.
+- Each option has its variable: `CICADA_LOGGING_` and the option's name in capitals (`CICADA_LOGGING_PRETTY`, `CICADA_LOGGING_OPENTELEMETRY_SERVICE_NAME`).
 
 ## Audit logs
 

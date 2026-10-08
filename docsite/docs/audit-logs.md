@@ -9,7 +9,7 @@ Every write and every read that can reveal content leaves a record, and metadata
 | Event class | Recorded? | Operation / method examples |
 |---|---|---|
 | **Every write**: creates, updates, moves, restores, rotations and deletes, succeeded or failed, with the error message kept on failures | yes | `Create` / `Update` / `Archive` / `Delete`; `CreateSecret`, `UpdateFilesystem`, `CopyNode` |
-| **Content-revealing reads**: decrypted secret values, file contents, checkpoint contents, and the key material a [`kms`-flagged key](./encryption.md#serving-as-a-kms) wraps and unwraps (each call recorded against the key, refused ones too) | yes | `Read`; `GetSecret`, `GetNode`, `VaultKvRead`, `WrapKey` |
+| **Content-revealing reads**: decrypted secret values, file contents, checkpoint contents, and the key material a [`kms`-flagged key](./encryption.md#serving-as-a-kms) wraps and unwraps (each call recorded against the key, refused ones too) | yes | `Read`; `GetSecret`, `GetNode`, `GetFilesystemFiles`, `VaultKvRead`, `WrapKey` |
 | **Metadata reads** (listings, info and config lookups, counts, search) and folder reads, which return no file contents | no: they fire on every page view and would drown the trail in noise | |
 | **`/auth` writes**: everything that changes how someone can log in or what they may do | yes | the auth request (`CreateApiKey`, `UpdatePassword`) or the flow (`ExternalLoginCallback`, `LinkExternalLogin`, `TokenExchange`, `VaultJwtLogin`) |
 | **Workload user syncs**: users a trusted issuer's rules disable, enable again or delete | yes, one record per user | `Update` / `Delete`; `UpdateTrustedIssuer`, `DeleteTrustedIssuer`, `SyncWorkloadUsers` |
@@ -68,6 +68,7 @@ Each record carries the following fields.
 
 - A name snapshot is stored whole up to 1024 bytes, which fits every name the API accepts. A longer one, such as a very deep environment path or an over-long name in a failed request, is cut to 1024 bytes: its beginning, then `…` and 16 hex characters of the full name's SHA-256, so two long names that share their beginning stay apart. The exact `target_names` filter and term search see the cut name.
 - File reads and writes always target the individual file, however the request referenced it (id, inode, parent + name, or path), and carry the owning filesystem, so filtering by a filesystem surfaces its files too.
+- The folder pair is the exception: `GetFilesystemFiles`, which returns every file under a folder, is one record targeting the filesystem, and `SyncFilesystemFiles` records an `Update` of the filesystem besides one record for each file it created, changed or deleted.
 - That holds for the two requests addressing a file indirectly: a partial write (`UpdateNodeDataBytes`, what FUSE writes use) targets the file it wrote, and a `CopyNode` targets the copy it created, so the new file's history starts with the copy that made it.
 - A read of a child environment serves what it [inherits](./secrets.md#environments), so the ancestors it read through are recorded too. An interpolated file read lists them root first, ahead of the environment inheriting them (`app`, `app/prod`).
 - An environment export (`GetEnvironmentEnvFile` / `GetEnvironmentSecrets`, except with `local_only`) or a Vault environment map read keeps the environment as the target, by id even when requested by path, and lists its ancestors as its environments.
@@ -112,7 +113,7 @@ The logs are **admin-only**, on the UI's **Logs** page or over the `ListLogs` AP
 | `methods` | methods, exactly (`GetNode`, `CreateSecret`): what the dashboard's method ranking links with |
 | `failed` | `true` lists the failed requests alone, the ones the dashboard counts as errors; `false` the successful ones; unset both |
 | `terms` | case-insensitive substrings of the method, actor name, target name, IP and, on failed requests, the error message (its first 1024 characters) |
-| `limit`, `page`, `sort_by`, `sort_desc` | the usual [pagination and sorting](./ecosystem/api.md#pagination-search-and-sorting). `sort_by` takes `CreatedAt` (the default) or `Method`. |
+| `limit`, `page`, `sort_by`, `sort_desc` | the usual [pagination and sorting](./ecosystem/api.md#pagination-search-and-sorting), at most 1000 entries per page: `limit: 0` and larger limits page by 1000. `sort_by` takes `CreatedAt` (the default) or `Method`. |
 
 ```bash
 curl https://cicada.example.com/read \

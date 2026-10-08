@@ -31,6 +31,8 @@ On its first start Core also creates the install's first [encryption key](../enc
 a Disk key named **Local** whose key file lands in the `keys` volume (`/config/keys/local.ec`).
 The volume is part of your [backup](./backup.md) from then on.
 
+The image runs Core as the non-root user `65532:65532`, which must be able to write to the `keys` volume. A new named volume, as in the compose file, takes that owner from the image. A host folder bound there instead needs `chown -R 65532:65532 <folder>` first. See [Container user](./advanced.mdx#container-user) for everything Core reads and writes.
+
 The image ships a healthcheck: `ccore --health` probes Core's own API (`/version` on the configured port) and reports healthy once it answers, after migrations have run. Other containers wait on it with `depends_on: cicada-core: condition: service_healthy`. It covers only Core itself, not the database or the providers behind it, so an outage there does not make the orchestrator cycle the container.
 
 ```mdx-code-block
@@ -56,7 +58,7 @@ environment:
   CICADA_INIT_ADMIN_PASSWORD: changeme   # or CICADA_INIT_ADMIN_PASSWORD_FILE, a docker secret
 ```
 
-- The init admin is created on a start that finds no user at all, as an enabled super admin. Once any user exists the setting does nothing, so leave it in place or drop it, as you like. Change the password after the first login: Core warns while it is the default `changeme`.
+- The init admin is created on a start that finds no user at all, as an enabled super admin. Once any user exists the setting does nothing, so leave it in place or drop it, as you like. Change the password after the first login: Core warns when it creates the user with the default `changeme`.
 - To close registration once you've claimed the first account, set `CICADA_DISABLE_USER_REGISTRATION=true`.
 - The example compose enables `CICADA_LOCAL_AUTH` (username/password). The init admin needs it, since it logs in with its password.
 - OAuth (GitHub, Google) and generic OIDC sign-on are configured in [Advanced setup](./advanced.mdx#authentication-providers).
@@ -65,7 +67,7 @@ environment:
 
 1. **Create a filesystem and secrets.** Define your [config files](../filesystems.md) and [secrets](../secrets.md) in the UI. Everything stored is [encrypted at rest](../encryption.md) under a named key, the **Local** key Core created on its first start unless you choose another.
 2. **Connect a device.** Setup the Periphery agent and mount files, as described in [Connect Devices](./connect-devices.mdx).
-3. **Choose where your keys live.** The Local key's file sits on the Core host disk. You can also create a [Memory key](./encryption#memory-keys) (re-entered after every restart), or use an [external KMS](../encryption.md#key-providers). You can always re-encryption data with different keys using a [bulk move](../encryption.md#rotation).
+3. **Choose where your keys live.** The Local key's file sits on the Core host disk. You can also create a [Memory key](./encryption#memory-keys) (re-entered after every restart), or use an [external KMS](../encryption.md#key-providers). You can always re-encrypt data with different keys using a [bulk move](../encryption.md#rotation).
 
 ```mdx-code-block
 import DocCardList from '@theme/DocCardList';

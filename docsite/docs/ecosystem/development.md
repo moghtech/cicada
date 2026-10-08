@@ -36,6 +36,7 @@ host = "http://localhost:9220"
 port = 9220
 jwt_secret = "dev-only-secret-of-at-least-32-bytes"  # openssl rand -base64 48
 private_key = "file:.dev/keys/core.key"
+first_key_path = ".dev/keys/local.ec"
 
 database.uri = "postgres://localhost:5432/cicada"
 database.username = "cicada"
@@ -61,6 +62,7 @@ Why these values:
 
 - Periphery signs its requests for its `core_address`, which is Core's `host` here. Any other address it should reach Core at, such as `http://127.0.0.1:9220`, goes in Core's `extra_hosts` (see [Signed request hosts](../setup/advanced.mdx#signed-request-hosts)).
 - A `jwt_secret` under 32 bytes works, but Core logs a warning about it.
+- `first_key_path` puts the [first encryption key](../setup/advanced.mdx#first-encryption-key) beside the dev keys. Its default, `/config/keys/local.ec`, is the container's path: outside a container Core usually cannot write there, and starts without an encryption key until you create one.
 - The UI dev server (port `3220`) is another origin than Core, hence the CORS options, but the same site (`localhost`), so the login flows' session cookie reaches Core without `session_allow_cross_site` (see [Login sessions](../setup/advanced.mdx#login-sessions)).
 
 Create `ui/.env.development` with the following contents.
@@ -129,16 +131,36 @@ There is a suite per part of the project.
 | Part | Command | Needs |
 |---|---|---|
 | Core: unit tests plus the database suite | `DATABASE_URL=postgres://cicada:cicada@localhost:5432/cicada cargo test -p cicada_core` | A live Postgres |
+| Core: some database suites only, comma separated | `CICADA_DB_SUITE=logs_suite DATABASE_URL=postgres://cicada:cicada@localhost:5432/cicada cargo test -p cicada_core full_db_suite` | A live Postgres |
 | Periphery: unit tests | `cargo test -p cicada_periphery` | No services (a mount test is `#[ignore]`d, since it needs root) |
-| Client: the shared device runtime (blocking client) | `cargo test -p cicada_client --features device` | Nothing |
-| Client: the async websocket tests | `cargo test -p cicada_client --features ws` | Nothing: they run against an in-process fake Core |
+| Client: both clients, the websocket and the device runtime | `cargo test -p cicada_client --all-features` | Nothing: they run against in-process fakes of Core |
+| Client: each client alone | `cargo test -p cicada_client` (async) and `cargo test -p cicada_client --no-default-features --features sync` (blocking) | Nothing |
 | Application loader: unit tests and doctests | `cargo test -p cicada_loader --all-targets && cargo test -p cicada_loader --doc` | Nothing |
 | Web UI: types, formatting, and the vitest suite | `cd ui && npm run typecheck && npm run format:check && npx vitest --run` | `npm install` in `ui/` |
 | Terraform provider | `cd terraform && go vet ./... && go test ./...` | Go |
 
-Core's database tests are one big `#[sqlx::test]` called `full_db_suite`, running ~50 suites in sequence against a scratch database, so **suite order is a contract**: new coverage appends to the end of the suite it belongs to rather than slotting into the middle. Never run **two `full_db_suite`s at once** against the same Postgres, since they compete for the connection pool and flake with `PoolTimedOut`.
+Core's database tests are one big `#[sqlx::test]` called `full_db_suite`, running its ~115 suites in sequence against a scratch database, so **suite order is a contract**: new coverage appends to the end of the suite it belongs to rather than slotting into the middle. Never run **two `full_db_suite`s at once** against the same Postgres, since they compete for the connection pool and flake with `PoolTimedOut`.
+
+- A failing suite does not stop the run: the suites after it still run, and the test fails at the end listing every failed suite with its panic message.
+- `CICADA_DB_SUITE` runs only the named suites, and the two whose results other suites take (`encryption_keys_suite`, `nodes_suite`). A suite relying on rows an earlier one leaves needs that one named too, eg. `CICADA_DB_SUITE=users_suite,groups_suite`.
 
 The docs build is worth running before touching [docsite/](#docsite-development), since `cd docsite && npm run build` fails on broken links, which nothing else catches.
+
+## Releasing
+
+Core and Periphery read their own configuration through [`mogh_config`](https://crates.io/crates/mogh_config) with its `cicada` feature (the `cicada://` config paths), and that feature depends on the **published** `cicada_loader`, which depends on the published `cicada_client`. The workspace's `[patch.crates-io]` points both at their local copies (`lib/loader`, `client/rs`), but cargo applies a patch only while the local version still satisfies `mogh_config`'s requirement. A new version of the client and the loader is released in this order:
+
+| Step | Release | Because |
+|---|---|---|
+| 1 | `cicada_client` (`client/rs`) | `cicada_loader` depends on it |
+| 2 | `cicada_loader` (`lib/loader`) | `mogh_config`'s `cicada` feature depends on it |
+| 3 | `mogh_config`, requiring the new `cicada_loader` | A loader minor (`0.x`) version is a `mogh_config` major release |
+| 4 | The workspace: the `cicada_client` and `mogh_config` requirements in the root `Cargo.toml` | `mogh_config`'s loader is the local one again |
+
+- Until step 4, a workspace whose `client/rs` and `lib/loader` already carry the new version builds `mogh_config` with the previous **published** loader and client, next to the local client: the `cicada://` config source inside Core and Periphery runs the old client code. The only sign is cargo's warning that the patch "was not used in the crate graph".
+- After step 4, `cargo tree -i cicada_loader` shows the one local copy (`lib/loader`) under `mogh_config`, and `Cargo.lock` lists `cicada_client` and `cicada_loader` once each, with no `source =` line.
+- `client/rs`, `lib/loader` and the TypeScript client (`client/ts`, released to npm) carry one version: `cargo test -p cicada_client --test versions` fails while they differ.
+- The client's features are additive, and each user enables its own: the loader, and with it `mogh_config`'s `cicada` feature, only `device`, which brings the blocking client and not the async one. Before releasing the client, test the feature sets its users build: `cargo test -p cicada_client` (the async client), with `--no-default-features --features sync`, with `--features device`, and with `--all-features`.
 
 ## Docsite Development
 

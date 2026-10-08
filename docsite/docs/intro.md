@@ -6,10 +6,10 @@ slug: /intro
 
 Cicada is an application for managing encrypted secrets and configuration files, and delivering them to your servers, services, and containers.
 
-- [**Secret store and connector**](./secrets.md): Put secrets in environments like `app1/dev` and `app1/prod`. Connect environments with [external stores](./secrets.md#secret-providers) (Vault / OpenBao, another Cicada Core).
+- [**Secret store and connector**](./secrets.md): Put secrets in environments like `app1/dev` and `app1/prod`. Connect environments with [external stores](./secrets.md#secret-providers) (Vault / OpenBao, OpenStack Barbican, another Cicada Core).
 - [**Files and Templates**](./filesystems.md): Manage virtual folders and files locally, or [sync](./filesystems.md#filesystem-providers) them from git. Reference secrets inline (`[[SECRET_NAME]]`) and Cicada interpolates them into the delivered files.
 - [**Checkpoint and roll back**](./checkpoints.md): Version history for files and secrets via checkpoints. Deletes archive rather than destroy.
-- [**Encrypt everything at rest**](./encryption.md): Manage encryption keys held in memory, on disk, or anchored to an external KMS (OVHcloud KMS, OpenStack Barbican, or Vault / OpenBao).
+- [**Encrypt everything at rest**](./encryption.md): Manage encryption keys held in memory, on disk, or anchored to an external KMS (OVHcloud KMS, OpenStack Barbican, Vault / OpenBao, or another Cicada Core).
 - [**Deliver in memory**](./mounts.md): Files are delivered to applications through RAM-backed tmpfs (or live over FUSE), so raw secrets never touch any disk.
 - [**Manage access centrally**](./access-control.md): Policies grant groups of users and devices specific filesystems and secret environments, read-only or read-write. All sensitive reads and writes are available for audit from the logs.
 
@@ -60,6 +60,7 @@ services:
   cperiphery:
     image: ghcr.io/moghtech/cicada-periphery:0
     restart: unless-stopped
+    init: true
     volumes:
       # Authenticate using private key file
       - keys:/config/keys
@@ -124,6 +125,7 @@ services:
   cperiphery:
     image: ghcr.io/moghtech/cicada-periphery:0
     restart: unless-stopped
+    init: true
     volumes:
       # Authenticate using private key file
       - keys:/config/keys
@@ -133,9 +135,10 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock:ro
     environment:
       CICADA_CORE_ADDRESS: https://cicada.example.com
-      # Renders prometheus under /run/cicada/prometheus.
+      # Renders prometheus under /run/cicada/prometheus, readable by
+      # the image's user (nobody, 65534) alone.
       # The prod host is identical, with 'dev' replaced by 'prod'.
-      CICADA_FILESYSTEMS: "prometheus|env=prometheus/dev"
+      CICADA_FILESYSTEMS: "prometheus|env=prometheus/dev|uid=65534"
       # Restarts the 'prometheus' container once the rendered file changed
       CICADA_HOOKS: "prometheus|docker=prometheus"
 
@@ -148,7 +151,7 @@ The `env=` parameter is the only difference between the deployments. Secret name
 
 - Editing the config or a secret re-renders within a second, and the hook restarts Prometheus automatically.
 - The hook fires only when the bytes on disk actually changed, so a Periphery restart or upgrade leaves Prometheus running. 
-- Prometheus can also reload over API call instead. The hook can use `http=http://prometheus:9090/-/reload` with `--web.enable-lifecycle`, which needs no Docker socket. See [Reload and restart hooks](./mounts.md#reload-and-restart-hooks).
+- Prometheus can also reload over API call instead. The hook can use `http=http://prometheus:9090/-/reload` with `--web.enable-lifecycle`, which needs no Docker socket. See [Change hooks](./mounts.md#change-hooks).
 - The tmpfs lifecycle is independent of Periphery. Mounts to containers survive agent restarts without breaking, and contents clear on shutdown by default.
 
 ## Short-lived jobs
@@ -177,6 +180,7 @@ services:
 
   cperiphery:
     image: ghcr.io/moghtech/cicada-periphery:0
+    init: true
     volumes:
       # Authenticate using private key file
       - keys:/config/keys
@@ -248,7 +252,7 @@ services:
       CICADA_ONBOARDING_KEY: O_XXXXXXXXXXXXXXXXXXXXXXXXXXXX_O
       CICADA_DEVICE_NAME: komodo
     volumes:
-      # Komodo mounts this already, and the Cicada device key joins it at 'cperiphery.key'
+      # Komodo mounts this already, and the Cicada device key joins it at 'cicada.key'
       - keys:/config/keys
 ```
 
@@ -256,12 +260,12 @@ Komodo Core fetches the file at startup and Cicada resolves the placeholders fro
 
 Komodo (or whatever application) connects to Cicada as a **device**, just like Periphery.
 
-- Authenticates with an Ed25519 key pair generated on first use, and support the onboarding key flow.
+- Authenticates with an Ed25519 key pair generated on first use, and supports the onboarding key flow.
 - Granted access by [policy](./access-control.md), listed in the UI with its mounts, can be cut off by disabling it, and all activity is recorded in the [audit log](./audit-logs.md) next to other devices.
 - Rotates its key on the interval or from the device page, and recovers with a [recovery key](./setup/connect-devices.mdx#recovery-keys).
 - With the background thread enabled (by using `CICADA_EXIT_ON_CHANGE`), Komodo gets notified when the configuration changes.
 
-Anything built on the same `mogh_config` library integrates the same way, taking a `cicada://` path wherever it accepts config file paths. Rust applications can also use the [loader crate](./setup/application-loader.md) directly, loading files or whole secret environments.
+Anything built on the same `mogh_config` library integrates the same way, taking a `cicada://` path wherever it accepts config file paths. Rust applications can also use the [loader crate](./application-loader.md) directly, loading files or whole secret environments.
 
 See [Application Loader](./application-loader.md) for the full reference.
 

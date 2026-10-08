@@ -42,7 +42,7 @@ flowchart LR
 | Write, delete, undelete, destroy | Local to the addressed environment: writing an inherited name creates the environment's own override, and deleting a name it only inherits is a `404` (delete it where it lives) |
 | Name vs child collision | A secret named `prod` or `prod/..` in `app` and a child environment `app/prod` cannot coexist, since the path would always resolve to the child: Cicada refuses whichever comes second |
 | Creating environments | Never implicit, since an environment carries its [encryption key](../encryption.md): a path under no environment is refused (`404`, or `403` for a scoped client), so create environments over the [native API](./api.md) or UI first |
-| Access control | [Identical](../access-control.md) to the native API: policies grant environments, and writes require `secret_write` |
+| Access control | [Identical](../access-control.md) to the native API: policies grant environments, writes require `secret_write`, and the permanent removals (destroy, the second metadata delete) take an admin |
 
 So if `app/prod` resolves `DB_PASSWORD` through a mapping while `app` stores `DB_PASSWORD`, interpolation and env-file exports serve the mapping's value, but `secret/data/app/prod/DB_PASSWORD` serves `app`'s.
 
@@ -66,7 +66,7 @@ The two read shapes match the **Path** and **Map** modes of Cicada's own secret 
 
 ## Versions, delete, undelete, destroy
 
-KV v2 versioning maps onto Cicada's [checkpoints and archive](../checkpoints.md): versions are the secret's checkpoint chain, delete and undelete are archive and restore, and destroy deletes checkpoints.
+KV v2 versioning maps onto Cicada's [checkpoints and archive](../checkpoints.md): versions are the secret's checkpoint chain, delete and undelete are archive and restore, and destroy erases a version's checkpoint data while the version stays listed.
 
 | Vault operation | Cicada effect | Notes |
 |---|---|---|
@@ -74,8 +74,8 @@ KV v2 versioning maps onto Cicada's [checkpoints and archive](../checkpoints.md)
 | Write with `options.cas` | Compared with the version the path reads and metadata report | A mismatch is Vault's `400 check-and-set parameter did not match the current version`: re-read and retry |
 | `DELETE secret/data/...`, or `POST secret/delete/...` naming the current version | **Archives** the secret | Cicada archives the whole secret, so only the current version can be soft deleted. Reading it back (`?version=N`) answers `404` with the version's metadata, `deletion_time` set and no data, until undeleted; a write to the path meanwhile starts a new secret at version 1 |
 | `POST secret/undelete/...` | **Restores** it | Old versions stay readable while the [encryption key](../encryption.md#deleting-is-archiving) is not archived, like Vault's soft delete (an archived key answers `409`, for the reads and the undelete, until it is restored). If an active secret took the name meanwhile, the restore adds a ` (restored)` suffix, reported as a Vault warning |
-| `POST secret/destroy/...` | Permanently deletes the named versions' checkpoints | The current version is refused, since its value lives on the secret itself: delete the secret instead. Version numbers never rewind, and a number is never handed out twice |
-| `DELETE secret/metadata/...` | The two-stage delete in one endpoint | The first call archives the active secret, and a second call on the archived secret removes it permanently |
+| `POST secret/destroy/...` | Permanently erases the named versions' data, which takes an admin (`403 permission denied` otherwise; secret writers soft delete instead) | As on Vault, each version stays in the metadata with `destroyed: true`, reading it back (`?version=N`) answers `404` with its metadata and no data, and no undelete brings it back. The current version is refused, since its value lives on the secret itself: delete the secret instead. Version numbers never rewind, and a number is never handed out twice |
+| `DELETE secret/metadata/...` | The two-stage delete in one endpoint | The first call archives the active secret, and a second call on the archived secret removes it permanently, which takes an admin (`403` otherwise) |
 
 Content reads and writes here are recorded in the [audit logs](../audit-logs.md) exactly like their native counterparts. A secret read records the secret it served, so it shows on the secret's page and on the page of the environment holding it, which is an ancestor for an inherited read. An environment map read records the environment and the ancestors it inherits from, so it shows on their pages too, and a read that found nothing records the name in the addressed environment.
 
@@ -85,7 +85,7 @@ Content reads and writes here are recorded in the [audit logs](../audit-logs.md)
 - For an environment without an active secret of its own under the name, the current version is the one it sees up the tree: an inherited active one, or else its own soft-deleted one (an ancestor's soft-deleted one does not count). So `cas=0` ("create only") is refused on a path that reads as existing, and a write naming the inherited (or deleted) version creates the environment's own secret, whose versions start again at 1.
 - Writes are serialized inside Core per secret, so two writers sending `cas=N` at once cannot both win, and the loser gets the `400` to re-read and retry. Plain writes are serialized too, so two first writes of a new name both land, as versions 1 and 2, the way Vault takes both.
 - **Deleted secrets are not inherited.** Only active secrets are read through a child path. A secret soft deleted in `app` is reachable, its old versions and metadata included, only through `app`'s own paths (`secret/data/app/NAME?version=N`, `secret/metadata/app/NAME`), never through `app/prod`, so a client granted `app/prod` alone cannot read what was deleted above it. `app/prod`'s own soft-deleted secret stays reachable at its own path, unless `app` holds an active secret of the same name, which the path then reads, versions and metadata included.
-- Deleting checkpoints through the native API follows the destroy rule (the newest checkpoint is refused), so version numbers never rewind there either.
+- Deleting checkpoints through the native API follows the destroy rule (the newest checkpoint is refused), so version numbers never rewind there either. A version deleted that way drops out of the metadata, where a destroyed one stays listed.
 
 </details>
 
@@ -119,7 +119,7 @@ curl -X POST https://cicada.example.com/vault/v1/auth/jwt/login \
 #              "metadata": {"role": "deploy", "username": "..."}, "policies": ["default"], ...}}
 ```
 
-Any authentication failure returns Vault's `403 permission denied`. Static API key tokens, AppRole logins and JWT logins are failure-rate-limited per client IP like every other credential (see [Advanced Setup](../setup/advanced.mdx#sessions)), and once the limit trips the answer is `429 Too Many Requests` rather than another `403` or `400`, so a client hammering a wrong key can tell them apart; a `T_.._T` token or a Cicada session token presented as `X-Vault-Token` is not counted, since both are high entropy and cost no bcrypt to check, so a wrong or expired one simply gets `403`.
+A token that fails authentication gets Vault's `403 permission denied`, and a failed login a `400`, as on Vault: `invalid role or secret ID` for AppRole, `error validating token: …` for JWT. Static API key tokens, AppRole logins and JWT logins are failure-rate-limited per client IP like every other credential (see [Advanced Setup](../setup/advanced.mdx#sessions)), and once the limit trips the answer is `429 Too Many Requests` rather than another `403` or `400`, so a client hammering a wrong key can tell them apart; a `T_.._T` token or a Cicada session token presented as `X-Vault-Token` is not counted, since both are high entropy and cost no bcrypt to check, so a wrong or expired one simply gets `403`.
 
 <details>
 <summary>JWT login details</summary>
@@ -165,6 +165,7 @@ The surface is one KV v2 mount, and the quirks Vault clients rely on are honored
 |---|---|
 | `sys/mounts` management, policies, namespaces, other engines | Not implemented: paths outside the mount return `404`, and unsupported methods on its paths `405` |
 | Unauthenticated endpoints | `sys/health`, `sys/seal-status` and `sys/leader`, as on Vault itself, so load balancer checks and `vault status` work unchanged |
+| Mount discovery | `GET sys/internal/ui/mounts/secret`, which the `kv` subcommands of the CLIs call first, reports the one mount as KV v2 to any authenticated token; any other mount path answers `403` |
 | Secret metadata | Read-only: `GET secret/metadata/...` reports fixed settings (`cas_required: false`, `max_versions: 0`, `delete_version_after: 0s`, `custom_metadata: null`), and metadata writes (`POST` / `PUT` / `PATCH secret/metadata/...`, i.e. `vault kv metadata put` / `patch`) answer `405` |
 | Custom metadata, version limits, `cas_required` | Cannot be set per secret, so External Secrets Operator's PushSecret, which tags the secrets it writes through custom metadata, is unsupported; its reading side works |
 | Missing KV paths | `404` with an empty `errors` array, as Vault reports them |
