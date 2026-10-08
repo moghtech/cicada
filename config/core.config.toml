@@ -70,18 +70,6 @@ port = 9220
 ## Default: [::]
 bind_ip = "[::]"
 
-## Core's own private key (X25519). The key pair only identifies this
-## Core to other Cores: its public key is served at `/public_key` and
-## by `GetCoreInfo`, for a Core using this one as a provider to check
-## that the endpoint is not itself. No request is signed for it or
-## verified with it, and devices and other clients do not use it:
-## losing or changing it is harmless.
-## If using `file:/path/to/file` and the file doesn't exist yet,
-## Core will generate and write new key to the path.
-## Env: CICADA_PRIVATE_KEY or CICADA_PRIVATE_KEY_FILE
-## Default: file:/config/keys/ccore.key
-private_key = "file:/config/keys/ccore.key"
-
 ################
 # AUTH / LOGIN #
 ################

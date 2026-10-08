@@ -9,10 +9,11 @@
 //! and `/read/{Variant}` / `GET /user` authenticated by an api token
 //! or a request signature, verified like Core does (the Ed25519
 //! signature over the signed request message, made for the mock's
-//! host, each signature accepted once). Its key pair only
-//! identifies it (`GET /public_key`, `GetCoreInfo`), as Core's does:
-//! no client fetches it. Failures answer mogh `Serror` bodies, counted auth
-//! failures with the rate limiter's "attempts remaining" marker.
+//! host, each signature accepted once). Its id only tells it from
+//! another Core (`GET /id`, `GetCoreInfo`), as Core's does: no
+//! client fetches it. Failures answer mogh `Serror` bodies, counted
+//! auth failures with the rate limiter's "attempts remaining"
+//! marker.
 //! A `/prefix` path prefix is stripped first, like a reverse proxy
 //! in front of the remote. Every request is recorded, and answers
 //! can be scripted per path ahead of the default behavior.
@@ -34,7 +35,7 @@ use axum::{
   http::{HeaderMap, Method, StatusCode, header},
   response::{IntoResponse as _, Response},
 };
-use mogh_pki::{EncodedKeyPair, PkiKind, SpkiPublicKey};
+use mogh_pki::{PkiKind, SpkiPublicKey};
 
 /// The api key (and its secret) the mock mints tokens for.
 pub(crate) const MOCK_API_KEY: &str = "K_mock_key_K";
@@ -86,7 +87,8 @@ struct MockState {
   /// The host signed requests are accepted for: the one the mock
   /// listens on, as the client derives it from the endpoint.
   host: String,
-  key: Mutex<EncodedKeyPair>,
+  /// What `/id` and `GetCoreInfo` answer.
+  id: Mutex<String>,
   seen: Mutex<Vec<Seen>>,
   script: Mutex<Vec<(String, Scripted)>>,
   api_keys: Mutex<Vec<(String, String)>>,
@@ -110,10 +112,8 @@ impl MockCore {
     let addr = listener.local_addr().unwrap();
     let state = Arc::new(MockState {
       host: addr.to_string(),
-      // As Core's: an X25519 pair, which only identifies it.
-      key: Mutex::new(
-        EncodedKeyPair::generate(PkiKind::Mutual).unwrap(),
-      ),
+      // As Core's: an id which only tells it from another Core.
+      id: Mutex::new(crate::config::random_core_id()),
       seen: Default::default(),
       script: Default::default(),
       api_keys: Mutex::new(vec![(
@@ -138,11 +138,10 @@ impl MockCore {
     format!("http://{}", self.addr)
   }
 
-  /// Identify as this key pair from now on (what `/public_key` and
-  /// `GetCoreInfo` answer): a remote restarted with another key, or
-  /// one which is this Core.
-  pub fn set_key(&self, key: EncodedKeyPair) {
-    *self.state.key.lock().unwrap() = key;
+  /// Answer with this id from now on (`/id` and `GetCoreInfo`): a
+  /// remote whose database moved, or one which is this Core.
+  pub fn set_id(&self, id: &str) {
+    *self.state.id.lock().unwrap() = id.to_string();
   }
 
   /// Every request so far, in arrival order.
@@ -397,14 +396,9 @@ async fn handle(
     .and_then(|value| value.to_str().ok())
     .map(str::to_string);
   match (&parts.method, path.as_str()) {
-    (&Method::GET, "/public_key") => state
-      .key
-      .lock()
-      .unwrap()
-      .public
-      .as_str()
-      .to_string()
-      .into_response(),
+    (&Method::GET, "/id") => {
+      state.id.lock().unwrap().clone().into_response()
+    }
     (&Method::POST, "/write/CreateApiToken") => {
       let header = |name: &str| {
         parts
@@ -455,11 +449,10 @@ async fn handle(
       }
       match (method, path) {
         (&Method::POST, "/read/GetCoreInfo") => {
-          let public_key =
-            state.key.lock().unwrap().public.as_str().to_string();
+          let id = state.id.lock().unwrap().clone();
           Json(serde_json::json!({
             "title": "mock",
-            "public_key": public_key,
+            "id": id,
           }))
           .into_response()
         }

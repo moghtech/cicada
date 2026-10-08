@@ -85,6 +85,36 @@ pub async fn init() -> mogh_error::Result<()> {
   Ok(())
 }
 
+/// Derives the id of the Cicada this database holds, which Core
+/// serves as its own (`GET /id`, `GetCoreInfo`): an opaque hash of
+/// the Postgres cluster's system identifier and the database's oid.
+/// The Core instances sharing a database share it, and a database
+/// restored into another cluster or database gets a new one, which
+/// is harmless: nothing keeps it, it only tells one Core from
+/// another. Fails on a role that may not call
+/// `pg_control_system()` (every role may, unless revoked).
+pub async fn derive_core_id(
+  pool: &PgPool,
+) -> mogh_error::Result<String> {
+  use sha2::Digest as _;
+  let (cluster, database): (String, String) = sqlx::query_as(
+    "SELECT system_identifier::text, (SELECT oid::text FROM \
+    pg_database WHERE datname = current_database()) FROM \
+    pg_control_system()",
+  )
+  .fetch_one(pool)
+  .await
+  .context(
+    "Failed to query the database's identity (pg_control_system)",
+  )?;
+  let mut hasher = sha2::Sha256::new();
+  hasher.update(b"cicada-core-id\n");
+  hasher.update(cluster.as_bytes());
+  hasher.update(b"\n");
+  hasher.update(database.as_bytes());
+  Ok(data_encoding::HEXLOWER.encode(&hasher.finalize()))
+}
+
 /// The oldest Postgres the schema supports, as `server_version_num`:
 /// 15 (`NULLS NOT DISTINCT` on the audit log's read dedupe index;
 /// the key-chain walk's `CYCLE` clause needs 14).

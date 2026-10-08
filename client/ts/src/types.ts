@@ -4863,11 +4863,12 @@ export interface GetCoreInfoResponse {
 	/** The title assigned to this core api. */
 	title: string;
 	/**
-	 * Core's public key. It only tells one Core from another (a
-	 * Core using this one as a provider checks it is not itself):
-	 * no request is signed for it, and no client needs it.
+	 * Core's id. It only tells one Core from another (a Core using
+	 * this one as a provider checks it is not itself): derived from
+	 * Core's database, so the instances sharing one share it. No
+	 * client needs it.
 	 */
-	public_key: string;
+	id: string;
 	/**
 	 * Whether a group reads the environment and the filesystem named
 	 * like it without a policy (implied group access). False when

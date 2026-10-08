@@ -175,13 +175,13 @@ async fn signed_requests_verify_on_the_path_relative_to_the_endpoint()
     mock.seen_at("/read/GetCoreInfo")[0].signer.as_deref(),
     Some(key.public.as_str())
   );
-  // The remote's public key is asked for by the probe alone, to
-  // tell the remote from this Core: nothing is signed for it, and
-  // the request for it carries no credential.
-  let public_key = mock.seen_at("/public_key");
-  assert_eq!(public_key.len(), 1);
-  assert_eq!(public_key[0].method, Method::GET);
-  assert!(public_key[0].signer.is_none());
+  // The remote's id is asked for by the probe alone, to tell the
+  // remote from this Core: nothing is signed for it, and the
+  // request for it carries no credential.
+  let id = mock.seen_at("/id");
+  assert_eq!(id.len(), 1);
+  assert_eq!(id[0].method, Method::GET);
+  assert!(id[0].signer.is_none());
 }
 
 /// A request the remote refuses for the time it was signed at is
@@ -270,17 +270,17 @@ async fn retries_are_signed_anew() {
   );
 }
 
-/// A remote's own key pair only identifies it: one restarted with
-/// another key takes the signed requests as before, nothing is
-/// refetched or retried.
+/// A remote's own id only tells it from another Core: one whose id
+/// changed (its database restored elsewhere) takes the signed
+/// requests as before, nothing is refetched or retried.
 #[tokio::test]
-async fn a_remote_with_another_key_changes_nothing() {
+async fn a_remote_with_another_id_changes_nothing() {
   let mock = MockCore::start().await;
   let key = signing_key();
   let remote =
     signing_remote("sp_unit_rekey", &mock.endpoint(), &key);
   remote.environment_secrets("app").await.unwrap();
-  mock.set_key(EncodedKeyPair::generate(PkiKind::Mutual).unwrap());
+  mock.set_id(&crate::config::random_core_id());
   remote.environment_secrets("app").await.unwrap();
 
   let seen = mock.seen();
@@ -661,21 +661,20 @@ async fn candidates_never_populate_the_caches() {
       seen.signer.as_deref() == Some(key.public.as_str())
     }
     // Asked without a credential.
-    "/public_key" => seen.signer.is_none(),
+    "/id" => seen.signer.is_none(),
     _ => false,
   }));
-  assert_eq!(signing.seen_at("/public_key").len(), 2);
+  assert_eq!(signing.seen_at("/id").len(), 2);
 }
 
-/// The probe refuses an endpoint that is this Core itself (its
-/// public key is this Core's), in both modes, before it presents
-/// the credential: the one of a remote user is none this Core
-/// knows, and its refusal would count against this Core's own
-/// address.
+/// The probe refuses an endpoint that is this Core itself (its id
+/// is this Core's), in both modes, before it presents the
+/// credential: the one of a remote user is none this Core knows,
+/// and its refusal would count against this Core's own address.
 #[tokio::test]
 async fn the_probe_refuses_this_core_itself() {
   let mock = MockCore::start().await;
-  mock.set_key((**crate::config::core_keys().load()).clone());
+  mock.set_id(crate::config::core_id());
   let key = signing_key();
   let error = failure(
     RemoteCicada::candidate(
@@ -689,12 +688,8 @@ async fn the_probe_refuses_this_core_itself() {
   );
   assert!(error.contains("this Cicada Core itself"), "{error}");
   let seen = mock.seen();
-  assert_eq!(
-    seen.len(),
-    1,
-    "only its public key was read: {seen:#?}"
-  );
-  assert_eq!(seen[0].path, "/public_key");
+  assert_eq!(seen.len(), 1, "only its id was read: {seen:#?}");
+  assert_eq!(seen[0].path, "/id");
   assert!(seen[0].signer.is_none());
 
   let error = failure(

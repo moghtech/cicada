@@ -12,7 +12,7 @@ use crate::{
     CicadaAuthImpl,
     middleware::{Client, authenticate_request_with_tokens},
   },
-  config::{core_config, core_keys},
+  config::{core_config, core_id},
 };
 
 pub(crate) mod read;
@@ -112,10 +112,7 @@ pub fn app() -> Router {
   Router::new()
     .merge(serve_docs("Cicada API Docs", &CicadaApi::openapi()))
     .route("/version", get(|| async { env!("CARGO_PKG_VERSION") }))
-    .route(
-      "/public_key",
-      get(|| async { core_keys().load().public().to_string() }),
-    )
+    .route("/id", get(|| async { core_id() }))
     .nest("/auth", auth_router())
     .nest("/supporter", supporter_router())
     .nest("/user", user_router())

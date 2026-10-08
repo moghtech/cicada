@@ -1136,7 +1136,7 @@ async fn cicada_reentry(
   );
   // A connection that is this Core itself is refused on update too.
   let this_core = MockCore::start().await;
-  this_core.set_key((**crate::config::core_keys().load()).clone());
+  this_core.set_id(crate::config::core_id());
   failed_past_the_rules(
     UpdateSecretProvider {
       endpoint: Some(this_core.endpoint()),

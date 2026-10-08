@@ -364,9 +364,9 @@ pub(super) async fn signing_keys_suite() {
   .unwrap();
 
   // Refused: a key in use (as a signing key, anyone's, or a
-  // device's: the registry) 409, an X25519 key (as Core's own is,
-  // and every signing key before they were Ed25519 keys) and
-  // anything but a public key 400.
+  // device's: the registry) 409, an X25519 key (as every signing
+  // key was before they were Ed25519 keys) and anything but a
+  // public key 400.
   for (label, public_key, expected) in [
     (
       "duplicate",
@@ -379,12 +379,8 @@ pub(super) async fn signing_keys_suite() {
       StatusCode::CONFLICT,
     ),
     (
-      "core key",
-      crate::config::core_keys()
-        .load()
-        .public
-        .as_str()
-        .to_string(),
+      "x25519 key",
+      test_x25519_public_key(),
       StatusCode::BAD_REQUEST,
     ),
     (

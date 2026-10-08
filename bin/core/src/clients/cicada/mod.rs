@@ -908,7 +908,7 @@ impl RemoteCicada {
     #[derive(Deserialize)]
     struct CoreInfo {
       #[serde(default)]
-      public_key: String,
+      id: String,
     }
     #[derive(Deserialize)]
     struct RemoteUser {
@@ -928,15 +928,16 @@ impl RemoteCicada {
     // Asked before the credential is presented: this Core would
     // refuse the one of a remote user, and count that against its
     // own address.
-    if self.serves_public_key(&own_public_key()).await {
+    if self.serves_id(own_id()).await {
       return Err(this_core());
     }
     let info: CoreInfo =
       self.read(&GetCoreInfo {}, METADATA_CAP, TIMEOUT).await?;
-    // A Core's public key only identifies it: the one behind the
-    // endpoint has this Core's own when it is this Core. Also where
-    // `/public_key` is not passed on to it.
-    if info.public_key.trim() == own_public_key() {
+    // A Core's id only tells it from another: the one behind the
+    // endpoint has this Core's own when it is this Core (the
+    // instances sharing a database share it). Also where `/id` is
+    // not passed on to it.
+    if info.id.trim() == own_id() {
       return Err(this_core());
     }
     // Best effort: warn when the remote user is an admin (a
@@ -963,17 +964,17 @@ impl RemoteCicada {
     Ok(())
   }
 
-  /// Whether the Core behind the endpoint says its public key is
-  /// `public_key` (`GET /public_key`, which takes no credential).
-  /// Best effort: an endpoint which doesn't answer it is told what
-  /// is wrong with it by the requests which follow.
-  async fn serves_public_key(&self, public_key: &str) -> bool {
-    const PUBLIC_KEY_CAP: usize = 4 << 10;
+  /// Whether the Core behind the endpoint says its id is `id`
+  /// (`GET /id`, which takes no credential). Best effort: an
+  /// endpoint which doesn't answer it is told what is wrong with it
+  /// by the requests which follow.
+  async fn serves_id(&self, id: &str) -> bool {
+    const ID_CAP: usize = 4 << 10;
     let Ok(client) = http_client() else {
       return false;
     };
     let Ok(response) = client
-      .get(format!("{}/public_key", self.endpoint))
+      .get(format!("{}/id", self.endpoint))
       .timeout(Duration::from_secs(10))
       .send()
       .await
@@ -983,11 +984,11 @@ impl RemoteCicada {
     if !response.status().is_success() {
       return false;
     }
-    read_capped(response, PUBLIC_KEY_CAP, transport_error)
+    read_capped(response, ID_CAP, transport_error)
       .await
       .is_ok_and(|served| {
         std::str::from_utf8(&served)
-          .is_ok_and(|served| served.trim() == public_key)
+          .is_ok_and(|served| served.trim() == id)
       })
   }
 
@@ -1368,14 +1369,9 @@ pub fn valid_remote_id(id: &str) -> bool {
     })
 }
 
-/// This Core's own public key (base64 spki der, as `GetCoreInfo`
-/// answers it).
-fn own_public_key() -> String {
-  crate::config::core_keys()
-    .load()
-    .public
-    .as_str()
-    .to_string()
+/// This Core's own id (as `GetCoreInfo` answers it).
+fn own_id() -> &'static str {
+  crate::config::core_id()
 }
 
 /// A sensitive header value (redacted by reqwest's Debug).

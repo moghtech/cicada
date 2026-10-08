@@ -13,53 +13,65 @@ use mogh_auth_client::config::{
 };
 use mogh_config::ConfigLoader;
 use mogh_error::anyhow::Context as _;
-use mogh_pki::RotatableKeyPair;
 use mogh_secret_file::{
   maybe_read_item_from_file, maybe_read_list_from_file,
 };
 
-/// Core's key pair, which only identifies this Core (its public
-/// key tells one Core from another): no request is verified with
-/// it. An X25519 pair, as it always was.
+/// This Core's id, which only tells one Core from another: served
+/// at `GET /id` and by `GetCoreInfo`, for another Core using this
+/// one as a provider to check the endpoint is not itself. No
+/// request is verified with it, and no client needs it.
 ///
-/// Loaded by [init_core_keys] at startup. Panics when the
-/// `private_key` config is no key Core can use, which startup
-/// reports as an error before anything gets here.
-pub fn core_keys() -> &'static RotatableKeyPair {
-  init_core_keys().expect("Core's key pair is loaded at startup")
+/// Derived from the database by [init_core_id] at startup (the
+/// instances sharing a database share it), before anything gets
+/// here. The tests, which run without a startup, get a random one.
+pub fn core_id() -> &'static str {
+  #[cfg(test)]
+  {
+    CORE_ID.get_or_init(random_core_id)
+  }
+  #[cfg(not(test))]
+  {
+    CORE_ID.get().expect("Core's id is derived at startup")
+  }
 }
 
-/// Loads Core's key pair (once), for startup to fail with an error
-/// on a `private_key` Core can't use, such as an Ed25519 key.
-pub fn init_core_keys()
--> mogh_error::anyhow::Result<&'static RotatableKeyPair> {
-  static CORE_KEYS: OnceLock<Result<RotatableKeyPair, String>> =
-    OnceLock::new();
-  CORE_KEYS
-    .get_or_init(|| {
-      // The tests run without a config (the default key file is
-      // outside their reach): a key pair of their own, in memory.
-      #[cfg(test)]
-      let private_key =
-        mogh_pki::EncodedKeyPair::generate(mogh_pki::PkiKind::Mutual)
-          .unwrap()
-          .private
-          .as_str()
-          .to_string();
-      #[cfg(not(test))]
-      let private_key = core_config().private_key.clone();
-      RotatableKeyPair::from_private_key_spec(
-        mogh_pki::PkiKind::Mutual,
-        &private_key,
-      )
-      .map_err(|e| format!("{e:#}"))
-    })
-    .as_ref()
-    .map_err(|e| {
-      mogh_error::anyhow::anyhow!(
-        "Invalid 'private_key' config (Core's own key pair is an X25519 pair, or a 'file:' path to have one generated) | {e}"
-      )
-    })
+static CORE_ID: OnceLock<String> = OnceLock::new();
+
+/// Derives Core's id from the database
+/// ([derive_core_id](crate::db::derive_core_id)), once the pool is
+/// up: an opaque hash of the Postgres cluster's identifier and the
+/// database's oid, so nothing is configured or stored for it. A
+/// role that may not ask (`pg_control_system()` revoked from
+/// PUBLIC) leaves this process with a random id of its own, with a
+/// warning: the probe of a Cicada provider pointing at another
+/// instance on the same database then takes it for another Core.
+pub async fn init_core_id() -> &'static str {
+  if let Some(id) = CORE_ID.get() {
+    return id;
+  }
+  let id = match crate::db::derive_core_id(crate::db::pool()).await {
+    Ok(id) => id,
+    Err(e) => {
+      warn!(
+        "Failed to derive Core's id from the database, using one \
+        for this process alone (a Cicada provider pointing at \
+        another Core instance on this database is not refused as \
+        this Core itself). Core's role needs EXECUTE on \
+        pg_control_system(), which every role has unless revoked | \
+        {:#}",
+        e.error
+      );
+      random_core_id()
+    }
+  };
+  CORE_ID.get_or_init(|| id)
+}
+
+/// A random id in the form of a derived one (64 lowercase hex
+/// characters): the fallback of [init_core_id], and the tests'.
+pub fn random_core_id() -> String {
+  data_encoding::HEXLOWER.encode(&rand::random::<[u8; 32]>())
 }
 
 /// The hosts Core takes signed requests for (devices, signing keys,
@@ -266,11 +278,6 @@ fn apply_env_overrides(
     )
     .unwrap_or(config.jwt_secret),
     jwt_ttl: env.cicada_jwt_ttl.unwrap_or(config.jwt_ttl),
-    private_key: maybe_read_item_from_file(
-      env.cicada_private_key_file,
-      env.cicada_private_key,
-    )
-    .unwrap_or(config.private_key),
     database: DatabaseConfig {
       uri: maybe_read_item_from_file(
         env.cicada_database_uri_file,

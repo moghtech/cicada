@@ -125,10 +125,11 @@ pub struct GetCoreInfo {}
 pub struct GetCoreInfoResponse {
   /// The title assigned to this core api.
   pub title: String,
-  /// Core's public key. It only tells one Core from another (a
-  /// Core using this one as a provider checks it is not itself):
-  /// no request is signed for it, and no client needs it.
-  pub public_key: String,
+  /// Core's id. It only tells one Core from another (a Core using
+  /// this one as a provider checks it is not itself): derived from
+  /// Core's database, so the instances sharing one share it. No
+  /// client needs it.
+  pub id: String,
   /// Whether a group reads the environment and the filesystem named
   /// like it without a policy (implied group access). False when
   /// the Core config sets `disable_implied_group_access`.

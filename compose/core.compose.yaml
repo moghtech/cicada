@@ -9,10 +9,9 @@ services:
     ports:
       - 9220:9220
     volumes:
-      ## Core's key pair and the first encryption key ("Local",
-      ## local.ec), both generated on first start. Back it up with
-      ## the database: data under the Local key is unreadable
-      ## without local.ec.
+      ## The first encryption key ("Local", local.ec), generated on
+      ## first start. Back it up with the database: data under the
+      ## Local key is unreadable without local.ec.
       ## Core runs as uid / gid 65532, which must own what is
       ## mounted here: a new named volume takes the image folder's
       ## owner, a host folder needs `chown -R 65532:65532 <folder>`.

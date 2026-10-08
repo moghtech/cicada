@@ -31,9 +31,9 @@ The key is **entity-wide**: every file encrypts under its filesystem's key (see 
 A new install has no encryption key, so Core creates one on its first start: a [Disk key](#disk-keys) named **Local**, holding both the *Default* and the *App Key* flag, with its key file generated at `first_key_path`. Everything can be stored, TOTP enrolled and a login provider's client secret kept from the first login on, and the creation is recorded in the [audit trail](./audit-logs.md) with Core itself as the actor (method `CreateFirstEncryptionKey`).
 
 ```toml title="core.config.toml"
-## Where the first key's file is generated: on the `keys` volume,
-## beside Core's own key pair. Running Core outside Docker, point it
-## at a directory Core can write (created if missing).
+## Where the first key's file is generated: on the `keys` volume.
+## Running Core outside Docker, point it at a directory Core can
+## write (created if missing).
 first_key_path = "/config/keys/local.ec" # CICADA_FIRST_KEY_PATH
 
 ## Start without a first key. The install then has no encryption

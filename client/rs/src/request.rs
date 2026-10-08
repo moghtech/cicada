@@ -412,10 +412,10 @@ macro_rules! client {
         self.text("/version")$($await)*
       }
 
-      /// Core's public key (`/public_key`). It only identifies a
-      /// Core: no request is signed for it, and no client needs it.
-      pub $($async)? fn public_key(&self) -> anyhow::Result<String> {
-        self.text("/public_key")$($await)*
+      /// Core's id (`/id`), unauthenticated. It only tells one Core
+      /// from another: no client needs it.
+      pub $($async)? fn id(&self) -> anyhow::Result<String> {
+        self.text("/id")$($await)*
       }
 
       /// A read request (`POST /read`), signed.
@@ -630,7 +630,7 @@ macro_rules! client {
         let _ = self.version()$($await)*;
       }
 
-      /// A plain text endpoint (`/version`, `/public_key`): an
+      /// A plain text endpoint (`/version`, `/id`): an
       /// unsigned `GET`.
       $($async)? fn text(
         &self,
@@ -754,7 +754,7 @@ macro_rules! client {
       }
     }
 
-    /// The plain-text endpoints (`/version`, `/public_key`) return
+    /// The plain-text endpoints (`/version`, `/id`) return
     /// their value only on success: a 4xx/5xx body (an error page,
     /// a proxy response) must never be mistaken for one.
     $($async)? fn text_response(

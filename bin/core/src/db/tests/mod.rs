@@ -49,6 +49,7 @@ pub(crate) mod cicada_mock;
 mod cicada_remote;
 mod cidr;
 mod content_reads;
+mod core_id;
 mod devices;
 mod encryption;
 mod encryption_keys;
@@ -91,6 +92,7 @@ use checkpoints::*;
 use cicada_remote::*;
 use cidr::*;
 use content_reads::*;
+use core_id::*;
 use devices::*;
 use encryption::*;
 use encryption_keys::*;
@@ -546,6 +548,8 @@ async fn full_db_suite(pool: PgPool) {
   suite!(suites, first_key_suite());
   // On the empty users table of a new install, left empty.
   suite!(suites, init_admin_suite());
+  // Reads the catalog only.
+  suite!(suites, core_id_suite());
   suite!(suites, bootstrap_race_suite());
   suite!(suites, users_suite());
   let encryption_key = suite!(suites, input encryption_keys_suite());

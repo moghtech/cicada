@@ -11,7 +11,7 @@ use ulid::Ulid;
 
 use cicada_client::entities::log::{LogOperation, LogTargetKind};
 
-use crate::config::{core_config, core_keys};
+use crate::config::{core_config, core_id};
 use crate::{
   api::Variant,
   audit::{self, AuditTarget, NodeLocator},
@@ -520,7 +520,7 @@ impl Resolve<ReadArgs> for GetCoreInfo {
     let config = core_config();
     let info = GetCoreInfoResponse {
       title: config.title.clone(),
-      public_key: core_keys().load().public.to_string(),
+      id: core_id().to_string(),
       implied_group_access: !config.disable_implied_group_access,
     };
     Ok(info)

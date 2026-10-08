@@ -622,21 +622,16 @@ Every signed request carries the time it was signed, and Core refuses one furthe
 | The exact same signature a second time within that window | Refused, which is how long a captured request stays fresh. Only on the instance that saw it, and until that instance restarts. |
 | Raising the tolerance | Up to `60000` (a minute) for clients whose clocks drift. Core refuses to start with more. |
 
-## Core key pair
+## Core id
 
-Core has an X25519 key pair of its own, which only identifies it to other Cores: its public key is served at `/public_key` and in the `GetCoreInfo` read, and its one use is the check that the endpoint of a [Cicada provider](../secrets.md#cicada-secrets) is another Core, not this one. No request is signed for it or verified with it, and devices and other clients do not use it at all. Losing or changing the key is harmless: without the file, Core generates a new key on its next start, and nothing else has to change.
+Core has an id, which only tells one Core from another: it is served at `GET /id` and in the `GetCoreInfo` read, and its one use is the check that the endpoint of a [Cicada provider](../secrets.md#cicada-secrets) is another Core, not this one. Devices and other clients do not use it. Nothing is configured or stored for it: the id is derived from the database (the Postgres cluster's identifier and the database's oid, hashed), so Core instances sharing a database share it, and a database restored into another Postgres gets a new one, which is harmless.
 
-```toml title="core.config.toml"
-private_key = "file:/config/keys/ccore.key"   # CICADA_PRIVATE_KEY, generated there on first start
-```
-
-- Two Cores should not share one though, for example through a copied `keys` volume, since each would take a provider pointing at the other for one pointing at itself.
-- An empty key, an existing empty key file, or a key that is not an X25519 key stops Core at startup. Delete an empty key file for Core to generate a key.
-- A key given inline is read as PEM or base64 PKCS#8 (`openssl genpkey -algorithm X25519`), and a value of 32 characters or fewer as the raw key bytes.
+- Core logs the id at startup (`Core Id: ...`).
+- Deriving it calls `pg_control_system()`, which every Postgres role may call unless that was revoked. A role that may not leaves Core with an id of its own per process, with a warning at startup: a provider pointing at another instance on the same database is then not refused as this Core itself. `GRANT EXECUTE ON FUNCTION pg_control_system() TO <user>` brings the shared id back.
 
 ## First encryption key
 
-A new install gets its first [encryption key](../encryption.md#the-first-key) when Core starts with no key at all: a Disk key named **Local**, holding the *Default* and *App Key* flags, with its key file generated at `first_key_path`. Unlike Core's key pair, that file matters: it is the only copy of the key's material, so the `keys` volume is part of your [backup](./backup.md).
+A new install gets its first [encryption key](../encryption.md#the-first-key) when Core starts with no key at all: a Disk key named **Local**, holding the *Default* and *App Key* flags, with its key file generated at `first_key_path`. That file matters: it is the only copy of the key's material, so the `keys` volume is part of your [backup](./backup.md).
 
 ```toml title="core.config.toml"
 first_key_path = "/config/keys/local.ec"   # CICADA_FIRST_KEY_PATH
@@ -651,7 +646,7 @@ The Core images run Core as the non-root user `65532:65532` (distroless's `nonro
 
 | Path | What Core does there | What it needs |
 |---|---|---|
-| `/config/keys`, the `keys` volume | Writes its [key pair](#core-key-pair) and the [first encryption key](#first-encryption-key) on first start, reads them on every start | Owned by `65532`. A new named volume takes that owner from the image; a host folder bound there needs `chown -R 65532:65532 <folder>` first |
+| `/config/keys`, the `keys` volume | Writes the [first encryption key](#first-encryption-key)'s file on first start, reads it on every start | Owned by `65532`. A new named volume takes that owner from the image; a host folder bound there needs `chown -R 65532:65532 <folder>` first |
 | `repo_cache_path`, `/repo-cache` by default | Keeps the repository caches of git [filesystem providers](../filesystems.md#filesystem-providers) | Owned by `65532`, as in the image. A volume mounted there keeps the caches across container recreation |
 | The `path` of another [Disk key](../encryption.md#disk-keys) | Writes the key file when the key is created, reads it on every start | A folder `65532` can write to |
 | Config files, the [HTTPS](#https) key and certificate, the [credential files](../access-control.md#paths-on-the-core-host) of providers | Reads | Readable by `65532` |
@@ -659,7 +654,7 @@ The Core images run Core as the non-root user `65532:65532` (distroless's `nonro
 <details>
 <summary>A volume owned by another user</summary>
 
-- Core stops at startup on a key pair it cannot read, naming the file: `Invalid private key path: "/config/keys/ccore.key": Permission denied (os error 13)`. Give the volume to Core's user, for example after restoring it from a backup as root:
+- Core starts, but logs the key file it cannot write or read, ending in `Permission denied (os error 13)`: `Failed to create the first encryption key` on a new install, `Failed to initialize encryption key 'Local' (kind: Disk)` on a later start, and nothing encrypted under the key can be read until the file can. Give the volume to Core's user, for example after restoring it from a backup as root:
 
 ```bash
 docker run --rm -v cicada_keys:/keys alpine chown -R 65532:65532 /keys

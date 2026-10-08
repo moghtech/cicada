@@ -8,9 +8,7 @@ use serde::Deserialize;
 
 use crate::entities::{
   Timelength,
-  config::{
-    EnvAlias, logger::LogConfig, redact_unless_file, sanitize_address,
-  },
+  config::{EnvAlias, logger::LogConfig, sanitize_address},
 };
 
 /// # Cicada Core Environment Variables
@@ -76,11 +74,6 @@ pub struct Env {
   pub cicada_jwt_secret_file: Option<PathBuf>,
   /// Override `jwt_ttl`
   pub cicada_jwt_ttl: Option<Timelength>,
-
-  /// Override `private_key`
-  pub cicada_private_key: Option<String>,
-  /// Override `private_key` with file
-  pub cicada_private_key_file: Option<PathBuf>,
 
   /// Override `database.uri`
   pub cicada_database_uri: Option<String>,
@@ -356,23 +349,6 @@ pub struct CoreConfig {
   /// Default: `[::]`.
   #[serde(default = "default_core_bind_ip")]
   pub bind_ip: String,
-
-  /// Core's key pair (X25519), which only identifies this Core: its
-  /// public key is served at `/public_key` and by `GetCoreInfo`, for
-  /// another Core using this one as a provider to check it is not
-  /// itself. No request is verified with it, and no client needs it:
-  /// signed requests are Ed25519 signatures, verified with the
-  /// signer's public key alone.
-  ///
-  /// Supports openssl generated pem file, `openssl genpkey -algorithm X25519 -out private.key`.
-  /// To load from file, use `private_key = "file:/path/to/private.key"`.
-  ///
-  /// If a file is specified and does not exist, will try to generate one at the path
-  /// and use it going forward.
-  ///
-  /// Default: file:/config/keys/ccore.key
-  #[serde(default = "default_private_key")]
-  pub private_key: String,
 
   /// Configure database connection
   #[serde(default)]
@@ -730,10 +706,6 @@ fn default_core_bind_ip() -> String {
   "[::]".to_string()
 }
 
-fn default_private_key() -> String {
-  String::from("file:/config/keys/ccore.key")
-}
-
 fn default_jwt_ttl() -> Timelength {
   Timelength::OneDay
 }
@@ -784,7 +756,6 @@ impl Default for CoreConfig {
       bind_ip: default_core_bind_ip(),
       jwt_secret: Default::default(),
       jwt_ttl: default_jwt_ttl(),
-      private_key: default_private_key(),
       database: Default::default(),
       local_auth: Default::default(),
       init_admin_username: Default::default(),
@@ -848,7 +819,6 @@ impl CoreConfig {
       bind_ip: config.bind_ip,
       jwt_secret: empty_or_redacted(&config.jwt_secret),
       jwt_ttl: config.jwt_ttl,
-      private_key: redact_unless_file(&self.private_key),
       database: config.database.sanitized(),
       local_auth: config.local_auth,
       init_admin_username: config.init_admin_username,
@@ -1298,14 +1268,12 @@ mod tests {
     }
   }
 
-  /// Every secret the startup log would show is redacted, a
-  /// `file:` private key (a path) stays readable.
+  /// Every secret the startup log would show is redacted.
   #[test]
   fn core_config_sanitized_redacts_secrets() {
     let r = redacted();
     let mut config = CoreConfig {
       jwt_secret: String::from("jwt-secret"),
-      private_key: String::from("inline-private-key"),
       init_admin_username: Some(String::from("admin")),
       init_admin_password: String::from("hunter2"),
       database: DatabaseConfig {
@@ -1323,7 +1291,6 @@ mod tests {
     config.github_oauth.client_secret = String::from("gh-secret");
     let sanitized = config.sanitized();
     assert_eq!(sanitized.jwt_secret, r);
-    assert_eq!(sanitized.private_key, r);
     assert_eq!(
       sanitized.database.uri,
       format!("postgres://db:5432/cicada?password={r}")
@@ -1370,11 +1337,8 @@ mod tests {
       config.sanitized().logging.otlp_endpoint,
       "http://otel-collector:4318"
     );
-    // Empty stays empty (not set), a key file path stays visible.
+    // Empty stays empty (not set).
     config.jwt_secret = String::new();
-    config.private_key = String::from("file:/config/keys/core.key");
-    let sanitized = config.sanitized();
-    assert_eq!(sanitized.jwt_secret, "");
-    assert_eq!(sanitized.private_key, "file:/config/keys/core.key");
+    assert_eq!(config.sanitized().jwt_secret, "");
   }
 }

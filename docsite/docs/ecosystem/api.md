@@ -581,7 +581,7 @@ Core answers two unauthenticated `GET`s. There is no dedicated health route, sin
 | Route | Returns | As a read |
 |---|---|---|
 | `GET /version` | The Core version string | `GetVersion` |
-| `GET /public_key` | Core's own public key, which only identifies a Core to other Cores (see [Core key pair](../setup/advanced.mdx#core-key-pair)): no request is signed for it or verified with it | `GetCoreInfo`, which also returns the deployment `title` |
+| `GET /id` | Core's id, which only tells one Core from another (see [Core id](../setup/advanced.mdx#core-id)): derived from its database, so Core instances sharing one share it | `GetCoreInfo`, which also returns the deployment `title` |
 
 ## OpenAPI docs
 

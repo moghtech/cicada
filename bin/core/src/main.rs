@@ -11,7 +11,7 @@ use tokio::{
 };
 use tracing::Instrument as _;
 
-use crate::config::{core_config, init_core_keys};
+use crate::config::core_config;
 
 mod api;
 mod audit;
@@ -76,12 +76,6 @@ async fn app(handle: Handle<SocketAddr>) -> mogh_error::Result<()> {
       )));
     }
 
-    // Init + log public key. A private key Core can't use stops
-    // the startup here.
-    let core_keys = init_core_keys()
-      .map_err(|e| mogh_error::Error::msg(format!("[FATAL] {e:#}")))?;
-    info!("Public Key: {}", core_keys.load().public);
-
     // Signed requests (devices, signing keys) are made for the
     // host of the address the client reaches Core at, and accepted
     // for these: an address without a host is a startup error,
@@ -118,6 +112,10 @@ async fn app(handle: Handle<SocketAddr>) -> mogh_error::Result<()> {
       })?;
 
     db::init().await?;
+
+    // Core's id (`/id`, `GetCoreInfo`) is derived from the database
+    // it runs on: the instances sharing one share it.
+    info!("Core Id: {}", crate::config::init_core_id().await);
 
     // Init supporter key
     mogh_supporter::server::init::<crate::auth::CicadaAuthImpl>()

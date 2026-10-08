@@ -35,7 +35,6 @@ Add `.dev/core.config.toml` with the following contents.
 host = "http://localhost:9220"
 port = 9220
 jwt_secret = "dev-only-secret-of-at-least-32-bytes"  # openssl rand -base64 48
-private_key = "file:.dev/keys/core.key"
 first_key_path = ".dev/keys/local.ec"
 
 database.uri = "postgres://localhost:5432/cicada"
