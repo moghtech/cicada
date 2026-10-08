@@ -160,10 +160,11 @@ pub async fn resolve_api_token(
     .await?
     .ok_or_else(invalid)?;
 
+  // Expired at the instant itself, like every credential.
   let now = chrono::Utc::now();
-  if auth.expires_at < now
+  if auth.expires_at <= now
     || !auth.key_enabled
-    || auth.key_expires.is_some_and(|expires| expires < now)
+    || auth.key_expires.is_some_and(|expires| expires <= now)
   {
     return Err(invalid());
   }

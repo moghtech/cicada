@@ -1,6 +1,6 @@
 //! A new install has no user, and whoever signs up first becomes the
-//! super admin. This means a race to the sign up form on any instance 
-//! others can reach, and a form to fill in for every install an automation 
+//! super admin. This means a race to the sign up form on any instance
+//! others can reach, and a form to fill in for every install an automation
 //! deploys. `init_admin_username` (with `init_admin_password`) has Core
 //! create that user itself when it starts, before it takes
 //! requests. It is created only while no user who can sign in exists,
@@ -13,7 +13,6 @@
 
 use cicada_client::entities::{
   config::core::DEFAULT_INIT_ADMIN_PASSWORD, log::LogOperation,
-  user::UserRecord,
 };
 use mogh_auth_server::AuthImpl as _;
 use mogh_error::anyhow::Context as _;
@@ -22,7 +21,7 @@ use tracing::{info, warn};
 use crate::{
   auth::{CicadaAuthImpl, audit},
   config::core_config,
-  db::query,
+  db::{query, records::UserRecord},
 };
 
 /// The audit method the creation is recorded under, by the

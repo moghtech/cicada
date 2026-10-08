@@ -23,8 +23,9 @@ pub fn verify_status(
   if !key.enabled {
     return Err(invalid());
   }
+  // Expired at the instant itself, like every credential.
   if let Some(expires) = key.expires_at
-    && expires < chrono::Utc::now()
+    && expires <= chrono::Utc::now()
   {
     return Err(invalid());
   }

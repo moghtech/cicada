@@ -38,7 +38,7 @@ use cicada_client::{
 };
 
 use mogh_auth_server::{
-  AuthImpl, DynFuture, RequestAuthentication,
+  AcceptedSignature, AuthImpl, DynFuture, RequestAuthentication,
   middleware::authenticate_request, provider::jwt::JwtProvider,
   user::BoxAuthUser,
 };
@@ -99,11 +99,22 @@ impl AuthImpl for SigningAuth {
             .status_code(StatusCode::UNAUTHORIZED),
         );
       };
-      // As Core's override: after the body arrived.
-      super::replay::check_headers_within(req.headers(), WINDOW_MS)?;
       req.extensions_mut().insert(SignedBy(public_key));
       Ok(req)
     })
+  }
+
+  /// As Core's: once the body arrived and the signer authenticated.
+  fn accept_signed_request(
+    &self,
+    accepted: AcceptedSignature,
+  ) -> DynFuture<mogh_error::Result<()>> {
+    let res = super::replay::check_fresh_within(
+      &accepted.signature,
+      accepted.timestamp,
+      WINDOW_MS,
+    );
+    Box::pin(async move { res })
   }
 
   fn jwt_provider(&self) -> &JwtProvider {
@@ -254,21 +265,15 @@ async fn device_signatures_verify_end_to_end() {
 
   // ==== the client's signed POST ====
 
-  // Core's features make the client blocking (its own runtime):
-  // built, used and dropped off the async runtime.
-  let private_key = device.private.clone();
-  let state = tokio::task::spawn_blocking(move || {
-    CicadaClient::builder(
-      format!("http://{addr}"),
-      ClientType::Device,
-      &private_key,
-    )
-    .build()
-    .unwrap()
-    .get_client_state()
-  })
-  .await
-  .unwrap();
+  let state = CicadaClient::builder(
+    format!("http://{addr}"),
+    ClientType::Device,
+    &device.private,
+  )
+  .build()
+  .unwrap()
+  .get_client_state()
+  .await;
   match state {
     CicadaClientState::Ok => {}
     CicadaClientState::OtherError(e) => panic!("{e:#}"),

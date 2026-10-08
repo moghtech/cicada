@@ -24,7 +24,6 @@ use std::time::Duration;
 use cicada_client::entities::{
   log::{LogOperation, LogTargetKind},
   trusted_issuer::TrustedIssuerId,
-  user::UserRecord,
 };
 use mogh_auth_client::config::{TrustedIssuer, TrustedIssuerKeys};
 use mogh_auth_server::provider::workload::{
@@ -32,18 +31,21 @@ use mogh_auth_server::provider::workload::{
 };
 
 use crate::{
-  api::audit::AuditTarget,
+  audit::AuditTarget,
   auth::{audit, load_cache::LoadCache},
   clients::ensure_url_no_userinfo,
   config::core_config,
-  db::query::{
-    trusted_issuer as query,
-    user::{
-      WorkloadRuleGrant, WorkloadSync, WorkloadUser,
-      WorkloadUserChange,
-      get_or_create_workload_user as get_or_create,
-      prune_workload_users,
+  db::{
+    query::{
+      trusted_issuer as query,
+      user::{
+        WorkloadRuleGrant, WorkloadSync, WorkloadUser,
+        WorkloadUserChange,
+        get_or_create_workload_user as get_or_create,
+        prune_workload_users,
+      },
     },
+    records::UserRecord,
   },
 };
 

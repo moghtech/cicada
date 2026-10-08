@@ -5,8 +5,9 @@
 //!
 //! The hooks receive ids, never the request: [layer] runs on the
 //! nested router and puts what a record needs (the client ip, the
-//! request method, the caller when the request carries a session
-//! jwt) in a task local, which the hooks read through [record]. A
+//! request method, the caller when a management request carries a
+//! session jwt) in a task local, which the hooks read through
+//! [record]. A
 //! request carrying an api key instead (the provider and issuer
 //! management, for automation) is named by the credential override
 //! once it has verified the key ([set_actor]), and a request whose
@@ -49,7 +50,7 @@ use mogh_auth_server::{
 use mogh_error::{AddStatusCodeError as _, anyhow::anyhow};
 use uuid::Uuid;
 
-use crate::api::audit::{AuditActor, AuditTarget, record_actor};
+use crate::audit::{AuditActor, AuditTarget, record_actor};
 
 /// What the records of one auth request share.
 #[derive(Clone)]
@@ -63,8 +64,9 @@ struct RequestContext {
   /// the callback of an external login completing a link
   /// (`LinkExternalLogin`). Names the records from then on.
   refined_method: Arc<OnceLock<String>>,
-  /// The caller: the user of the session jwt the request carries,
-  /// or of its api key once verified ([set_actor]).
+  /// The caller of a management request: the user of the session
+  /// jwt it carries, or of its api key once verified
+  /// ([set_actor]).
   actor: Arc<OnceLock<Uuid>>,
   /// Core's own work outside any request ([system_scoped]): records
   /// name the `System` actor.
@@ -87,15 +89,22 @@ tokio::task_local! {
 /// runs the request inside it. The jwt is only decoded, never
 /// authenticated here: the auth server does that, and a request
 /// with a bad one is refused before any hook could record.
+///
+/// Only a management request acts for the session it carries. A jwt
+/// riding on any other request (a login, a sign up, an external
+/// login's callback, a token exchange), which the auth server
+/// ignores there, names nobody: those records name the user the
+/// hook acted for, who logged in, was created or linked.
 pub async fn layer(
   RequestIp(ip): RequestIp,
   req: Request,
   next: Next,
 ) -> Response {
+  let manage = super::middleware::is_manage_path(req.uri().path());
   // As the auth server reads it: `Bearer <jwt>` (the scheme in any
   // case) or the bare jwt.
-  let actor = extract_request_jwt(req.headers())
-    .ok()
+  let actor = manage
+    .then(|| extract_request_jwt(req.headers()).ok().flatten())
     .flatten()
     .and_then(|jwt| {
       get_jwt_user_id(&super::CicadaAuthImpl, &jwt).ok()
@@ -250,9 +259,10 @@ fn method_of(path: &str) -> String {
 /// Records what a hook did, for the request it runs in.
 ///
 /// `subject` is the user the hook acted for, and stands in as the
-/// actor when the request carries no session: the browser
-/// navigations of an external login (a sign up, a link), and the
-/// token exchange. The actor of a sign up is the user it created.
+/// actor of every request but a management one (which names the
+/// caller, see [layer]): a login, a sign up, the browser
+/// navigations of an external login (a link), and the token
+/// exchange. The actor of a sign up is the user it created.
 /// Nothing is recorded outside a request, or without anyone to
 /// attribute it to.
 pub fn record(

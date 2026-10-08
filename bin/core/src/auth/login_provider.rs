@@ -45,7 +45,7 @@ use mogh_error::{
 use zeroize::Zeroize as _;
 
 use crate::{
-  api::audit::AuditTarget,
+  audit::AuditTarget,
   auth::load_cache::LoadCache,
   clients::ensure_url_no_userinfo,
   config::core_config,

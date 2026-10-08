@@ -27,19 +27,22 @@
 //! whose body is held back until the original's entry would have
 //! expired is refused either way.
 //!
-//! Only signatures which verified are remembered (a forged one
-//! can't fill the cache or block a real one). Per Core instance
-//! and in memory: behind a load balancer spreading requests over
-//! several instances (or right after a restart) a replay can land
-//! where the signature wasn't seen, TLS stays the primary
-//! protection.
+//! Only signatures which verified, of signers which authenticated,
+//! are remembered (a forged one can't fill the cache or block a
+//! real one). Per Core instance and in memory: behind a load
+//! balancer spreading requests over several instances (or right
+//! after a restart) a replay can land where the signature wasn't
+//! seen, TLS stays the primary protection.
 //!
-//! The request apis check it in the credential override
-//! ([CicadaAuthImpl](super::CicadaAuthImpl)'s
-//! `handle_request_authentication`, which has the headers). The
-//! auth management api's hook sees no headers: [layer] keeps the
-//! request's signature in a task local for it
-//! ([check_manage_signature]).
+//! The check is the auth server's `accept_signed_request` hook
+//! ([CicadaAuthImpl](super::CicadaAuthImpl)'s), which each of its
+//! middlewares (the request apis', the auth management api's, the
+//! supporter api's) calls once for every signed request, once the
+//! signer authenticated (after its database lookups), right before
+//! the request is handled. The auth server hands it the signature
+//! it verified: a signed request whose signature headers can't be
+//! read back is refused (401) before, never taken for one with
+//! nothing to check.
 
 use std::{
   collections::HashMap,
@@ -180,12 +183,17 @@ pub fn check_fresh(
   signature: &str,
   timestamp: i64,
 ) -> mogh_error::Result<()> {
-  check_fresh_at(
-    signature,
-    timestamp,
-    now_ms(),
-    configured_window_ms(),
-  )
+  check_fresh_within(signature, timestamp, configured_window_ms())
+}
+
+/// [check_fresh] with a request accepted up to `window_ms` after its
+/// timestamp.
+pub(super) fn check_fresh_within(
+  signature: &str,
+  timestamp: i64,
+  window_ms: i64,
+) -> mogh_error::Result<()> {
+  check_fresh_at(signature, timestamp, now_ms(), window_ms)
 }
 
 fn check_fresh_at(
@@ -220,14 +228,6 @@ fn check_fresh_at(
   }
 }
 
-/// The signature and timestamp of a signed request's headers, if
-/// it carries them. Only meaningful once the signature verified.
-pub fn signature_of(headers: &HeaderMap) -> Option<(String, i64)> {
-  let signature = headers.get(API_SIGNATURE_HEADER)?.to_str().ok()?;
-  let timestamp = timestamp_of(headers)?;
-  Some((signature.to_string(), timestamp))
-}
-
 fn timestamp_of(headers: &HeaderMap) -> Option<i64> {
   headers
     .get(API_TIMESTAMP_HEADER)?
@@ -236,24 +236,6 @@ fn timestamp_of(headers: &HeaderMap) -> Option<i64> {
     .trim()
     .parse()
     .ok()
-}
-
-/// [check_fresh] for a verified signed request, by its headers.
-/// Nothing to check without them.
-pub fn check_headers(headers: &HeaderMap) -> mogh_error::Result<()> {
-  check_headers_within(headers, configured_window_ms())
-}
-
-pub(super) fn check_headers_within(
-  headers: &HeaderMap,
-  window_ms: i64,
-) -> mogh_error::Result<()> {
-  match signature_of(headers) {
-    Some((signature, timestamp)) => {
-      check_fresh_at(&signature, timestamp, now_ms(), window_ms)
-    }
-    None => Ok(()),
-  }
 }
 
 /// The timestamp of a request whose body the auth server reads to
@@ -347,29 +329,6 @@ fn deadline_body(
     },
   );
   Body::from_stream(stream)
-}
-
-tokio::task_local! {
-  static MANAGE_SIGNATURE: Option<(String, i64)>;
-}
-
-/// The middleware on the `/auth` router: runs the request with its
-/// signature (if any) at hand for [check_manage_signature].
-pub async fn layer(req: Request, next: Next) -> Response {
-  let signature = signature_of(req.headers());
-  MANAGE_SIGNATURE.scope(signature, next.run(req)).await
-}
-
-/// [check_fresh] for the auth management request in progress, once
-/// its signature verified. Outside [layer] (no request), or for a
-/// request without a signature, there is nothing to check.
-pub fn check_manage_signature() -> mogh_error::Result<()> {
-  match MANAGE_SIGNATURE.try_with(Clone::clone) {
-    Ok(Some((signature, timestamp))) => {
-      check_fresh(&signature, timestamp)
-    }
-    _ => Ok(()),
-  }
 }
 
 #[cfg(test)]
@@ -548,16 +507,42 @@ mod tests {
     futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx))
   }
 
+  /// A verified request always carries its signature: the auth
+  /// server refuses (401) one whose signature headers can't be read
+  /// back, rather than hand the hook nothing to check. The hook
+  /// refuses a signature it has seen.
+  #[tokio::test]
+  async fn missing_signatures_fail_closed() {
+    use mogh_auth_server::{
+      AcceptedSignature, AuthImpl as _, RequestAuthentication,
+      middleware::accepted_signature,
+    };
+    let signed =
+      RequestAuthentication::PublicKey(String::from("key"));
+    let err = accepted_signature(&signed, &HeaderMap::new())
+      .err()
+      .unwrap();
+    assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+    let accepted = AcceptedSignature {
+      public_key: String::from("key"),
+      host: String::from("cicada.example.com"),
+      timestamp: now_ms(),
+      nonce: String::from("nonce"),
+      signature: format!("replay-test-{}", uuid::Uuid::new_v4()),
+    };
+    let auth = super::super::CicadaAuthImpl;
+    auth.accept_signed_request(accepted.clone()).await.unwrap();
+    let err = auth.accept_signed_request(accepted).await.unwrap_err();
+    assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+  }
+
   #[test]
-  fn headers_carry_the_signature() {
+  fn headers_carry_the_timestamp() {
     let mut headers = HeaderMap::new();
-    assert_eq!(signature_of(&headers), None);
-    headers.insert(API_SIGNATURE_HEADER, "abc".parse().unwrap());
-    assert_eq!(signature_of(&headers), None);
+    assert_eq!(timestamp_of(&headers), None);
+    headers.insert(API_TIMESTAMP_HEADER, "abc".parse().unwrap());
+    assert_eq!(timestamp_of(&headers), None);
     headers.insert(API_TIMESTAMP_HEADER, " 12 ".parse().unwrap());
-    assert_eq!(
-      signature_of(&headers),
-      Some((String::from("abc"), 12))
-    );
+    assert_eq!(timestamp_of(&headers), Some(12));
   }
 }

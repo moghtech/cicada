@@ -15,8 +15,9 @@ pub fn verify_status(key: &ApiKeyRecord) -> mogh_error::Result<()> {
     );
   }
 
+  // Expired at the instant itself, like every credential.
   if let Some(expires) = key.expires_at
-    && expires < chrono::Utc::now()
+    && expires <= chrono::Utc::now()
   {
     return Err(
       anyhow!("Invalid client credentials")

@@ -13,7 +13,7 @@ use cicada_client::entities::{
   user::UserEntity,
 };
 use mogh_auth_server::{
-  RequestAuthentication,
+  AuthImpl as _, RequestAuthentication,
   middleware::{
     check_cidr_whitelist, extract_request_jwt, get_jwt_user_id,
     verify_api_key_secret_async,
@@ -23,6 +23,7 @@ use mogh_error::{
   AddStatusCode as _, AddStatusCodeError as _,
   anyhow::{Context as _, anyhow},
 };
+use mogh_rate_limit::WithFailureRateLimit as _;
 
 use crate::{
   auth::CicadaAuthImpl,
@@ -200,6 +201,27 @@ impl Client {
       Err(
         anyhow!("This method is admin-only")
           .status_code(StatusCode::FORBIDDEN),
+      )
+    }
+  }
+
+  /// [Client::admin_only], and the admin must be a super admin.
+  /// Login providers and trusted issuers are managed by super
+  /// admins only, over the auth api (see `AuthUser::is_admin`): a
+  /// provider can mint admins, an issuer hands out tokens. Holds
+  /// the providers' and issuers' listings, and the rotation of a
+  /// provider's client secret, to that bar (the key it rests under
+  /// is the app key's, see `UpdateEncryptionKey`).
+  pub fn super_admin_only(&self) -> mogh_error::Result<()> {
+    self.admin_only()?;
+    if self.as_user()?.super_admin {
+      Ok(())
+    } else {
+      Err(
+        anyhow!(
+          "Only a super admin can manage login providers and trusted issuers"
+        )
+        .status_code(StatusCode::FORBIDDEN),
       )
     }
   }
@@ -412,8 +434,9 @@ pub async fn get_client_from_auth(
             );
           }
 
+          // Expired at the instant itself, like every credential.
           if let Some(expires) = onboarding_key.expires_at
-            && expires < chrono::Utc::now()
+            && expires <= chrono::Utc::now()
           {
             return Err(
               anyhow!("Invalid client credentials")
@@ -520,11 +543,63 @@ pub async fn find_verify_api_key(
   Ok(key)
 }
 
+/// `401` for a request whose session jwt (the Authorization bearer,
+/// which the auth server takes over any other credential) only
+/// expired ([session_jwt_expired](super::session_jwt_expired)),
+/// answered here rather than by the auth server, which would count
+/// it against the auth rate limiter for the ip. A stale tab keeps
+/// polling with its expired session: as failures, those would lock
+/// the ip out of logging in again. A jwt which doesn't verify
+/// (forged, malformed) is left to the auth server, and counts.
+pub fn refuse_expired_session(
+  headers: &HeaderMap,
+) -> mogh_error::Result<()> {
+  match extract_request_jwt(headers) {
+    Ok(Some(jwt)) if super::session_jwt_expired(&jwt) => Err(
+      anyhow!("The session has expired, log in again")
+        .status_code(StatusCode::UNAUTHORIZED),
+    ),
+    _ => Ok(()),
+  }
+}
+
+/// Whether a request of the `/auth` router, by its path there
+/// (without `/auth`), is one of the auth management api's: the only
+/// requests there which a session jwt authenticates.
+pub fn is_manage_path(path: &str) -> bool {
+  path.trim_start_matches('/').split('/').next() == Some("manage")
+}
+
+/// [refuse_expired_session] for the routers whose requests the auth
+/// server authenticates itself: the `/supporter` router, and the
+/// management requests of the `/auth` router (`MANAGE_ONLY`). The
+/// request apis check in [authenticate_request_with_tokens].
+pub async fn refuse_expired_sessions<const MANAGE_ONLY: bool>(
+  req: axum::extract::Request,
+  next: axum::middleware::Next,
+) -> axum::response::Response {
+  use axum::response::IntoResponse as _;
+  if MANAGE_ONLY && !is_manage_path(req.uri().path()) {
+    return next.run(req).await;
+  }
+  match refuse_expired_session(req.headers()) {
+    Err(e) => e.into_response(),
+    Ok(()) => next.run(req).await,
+  }
+}
+
 /// [mogh_auth_server::middleware::authenticate_request] extended
 /// with short lived api token support: a `T_..` token (in
 /// `X-API-TOKEN`, or as the Authorization bearer) authenticates
 /// from the token store; anything else takes the standard jwt /
 /// api key / signature path.
+///
+/// A token is rate limited like the auth server limits the other
+/// credentials: a client the auth rate limiter locked out for its
+/// ip is refused (429) before the lookup, and a token presented but
+/// not taken (malformed, unknown, expired, refused) counts as a
+/// failure. An expired session jwt does not
+/// ([refuse_expired_session]).
 pub async fn authenticate_request_with_tokens<
   const REQUIRE_USER_ENABLED: bool,
 >(
@@ -533,17 +608,29 @@ pub async fn authenticate_request_with_tokens<
   mut req: axum::extract::Request,
   next: axum::middleware::Next,
 ) -> mogh_error::Result<axum::response::Response> {
-  let Some(token) = api_token_from_headers(req.headers())? else {
-    return mogh_auth_server::middleware::authenticate_request::<
-      crate::auth::CicadaAuthImpl,
-      REQUIRE_USER_ENABLED,
-    >(ip, uri, req, next)
-    .await;
+  let token = match api_token_from_headers(req.headers()) {
+    Ok(None) => {
+      refuse_expired_session(req.headers())?;
+      return mogh_auth_server::middleware::authenticate_request::<
+        crate::auth::CicadaAuthImpl,
+        REQUIRE_USER_ENABLED,
+      >(ip, uri, req, next)
+      .await;
+    }
+    Ok(Some(token)) => Ok(token),
+    Err(e) => Err(e),
   };
-  let (client, session) = crate::auth::token::resolve_api_token(
-    &token,
-    ip.0,
-    REQUIRE_USER_ENABLED,
+  let (client, session) = async {
+    crate::auth::token::resolve_api_token(
+      &token?,
+      ip.0,
+      REQUIRE_USER_ENABLED,
+    )
+    .await
+  }
+  .with_failure_rate_limit_using_ip(
+    CicadaAuthImpl.general_rate_limiter(),
+    &ip.0,
   )
   .await?;
   req.extensions_mut().insert(client);
