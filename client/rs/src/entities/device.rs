@@ -30,7 +30,10 @@ pub struct DeviceRecord {
   /// Whether device is enabled.
   /// Disabled devices cannot access any files.
   pub enabled: bool,
-  /// The groups to which this device belongs.
+  /// The groups to which this device belongs. They grant the access
+  /// of the enabled policies naming them, and read access to the
+  /// environment and the filesystem named like each of them
+  /// (implied group access).
   pub groups: Vec<String>,
   /// Whether the device's websocket is currently connected to
   /// this Core. Live state, not persisted.

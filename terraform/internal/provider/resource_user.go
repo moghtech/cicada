@@ -67,7 +67,8 @@ func (r *userResource) Metadata(_ context.Context, req resource.MetadataRequest,
 func (r *userResource) Schema(_ context.Context, _ resource.SchemaRequest, res *resource.SchemaResponse) {
 	res.Schema = schema.Schema{
 		MarkdownDescription: "A local Cicada user. Users get access to filesystems and secrets through " +
-			"the policies of their groups, or through `admin`.\n\n" +
+			"their groups (the access of the groups' policies, and read access to the environment and the " +
+			"filesystem named like each group), or through `admin`.\n\n" +
 			"The password can only be set at creation: changing it replaces the user. " +
 			"Users change their own password from the profile page.\n\n" +
 			"The user of a workload identity rule (see `cicada_trusted_issuer`) cannot be imported: " +
@@ -115,12 +116,14 @@ func (r *userResource) Schema(_ context.Context, _ resource.SchemaRequest, res *
 				Default:             booldefault.StaticBool(true),
 			},
 			"groups": schema.SetAttribute{
-				MarkdownDescription: "The groups the user belongs to.",
-				ElementType:         types.StringType,
-				Optional:            true,
-				Computed:            true,
-				Default:             setdefault.StaticValue(emptyStringSet()),
-				Validators:          groupsValidators(),
+				MarkdownDescription: "The groups the user belongs to. They grant the access of the enabled " +
+					"policies naming them, and read access to the environment and the filesystem named like each " +
+					"of them (implied group access).",
+				ElementType: types.StringType,
+				Optional:    true,
+				Computed:    true,
+				Default:     setdefault.StaticValue(emptyStringSet()),
+				Validators:  groupsValidators(),
 			},
 			"admin": schema.BoolAttribute{
 				MarkdownDescription: "Full API access as an administrator. Defaults to `false`: removing it from " +

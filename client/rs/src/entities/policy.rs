@@ -7,7 +7,11 @@ use crate::entities::{
 };
 
 /// Give groups access to filesystems and nodes, and to the
-/// secrets of secret environments.
+/// secrets of secret environments. A group also reads the
+/// environment whose path is its name and the filesystem of its
+/// name without a policy (implied group access, unless the Core
+/// config sets `disable_implied_group_access`): policies grant
+/// write access, and access to anything named otherwise.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

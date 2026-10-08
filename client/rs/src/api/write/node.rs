@@ -105,7 +105,7 @@ pub struct CreateNode {
   /// to its ancestors first (root first, each environment kept
   /// once, where it first appears), so a child always wins over
   /// its ancestors, even one listed after it.
-  /// The client must be granted every environment by policy.
+  /// The client must be granted every environment.
   #[serde(default)]
   pub environments: Vec<String>,
 }
@@ -191,7 +191,7 @@ pub struct UpdateNode {
   /// to its ancestors first (root first, each environment kept
   /// once, where it first appears), so a child always wins over
   /// its ancestors, even one listed after it.
-  /// The client must be granted every environment by policy.
+  /// The client must be granted every environment.
   #[serde(default)]
   pub environments: Vec<String>,
 }
@@ -252,7 +252,7 @@ pub struct UpdateNodeData {
   /// to its ancestors first (root first, each environment kept
   /// once, where it first appears), so a child always wins over
   /// its ancestors, even one listed after it.
-  /// The client must be granted every environment by policy.
+  /// The client must be granted every environment.
   #[serde(default)]
   pub environments: Vec<String>,
 }
@@ -330,7 +330,7 @@ pub struct UpdateNodeDataBytes {
   /// to its ancestors first (root first, each environment kept
   /// once, where it first appears), so a child always wins over
   /// its ancestors, even one listed after it.
-  /// The client must be granted every environment by policy.
+  /// The client must be granted every environment.
   #[serde(default)]
   pub environments: Vec<String>,
 }
@@ -377,7 +377,7 @@ pub struct RotateNodeEnvelopeKey {
   /// to its ancestors first (root first, each environment kept
   /// once, where it first appears), so a child always wins over
   /// its ancestors, even one listed after it.
-  /// The client must be granted every environment by policy.
+  /// The client must be granted every environment.
   #[serde(default)]
   pub environments: Vec<String>,
 }
@@ -440,7 +440,7 @@ pub struct MoveNode {
   /// to its ancestors first (root first, each environment kept
   /// once, where it first appears), so a child always wins over
   /// its ancestors, even one listed after it.
-  /// The client must be granted every environment by policy.
+  /// The client must be granted every environment.
   #[serde(default)]
   pub environments: Vec<String>,
 }
@@ -545,7 +545,7 @@ pub struct DeleteNode {
   /// to its ancestors first (root first, each environment kept
   /// once, where it first appears), so a child always wins over
   /// its ancestors, even one listed after it.
-  /// The client must be granted every environment by policy.
+  /// The client must be granted every environment.
   #[serde(default)]
   pub environments: Vec<String>,
 }
@@ -596,7 +596,7 @@ pub struct BatchDeleteNodes {
   /// to its ancestors first (root first, each environment kept
   /// once, where it first appears), so a child always wins over
   /// its ancestors, even one listed after it.
-  /// The client must be granted every environment by policy.
+  /// The client must be granted every environment.
   #[serde(default)]
   pub environments: Vec<String>,
 }
@@ -647,7 +647,7 @@ pub struct RestoreNode {
   /// to its ancestors first (root first, each environment kept
   /// once, where it first appears), so a child always wins over
   /// its ancestors, even one listed after it.
-  /// The client must be granted every environment by policy.
+  /// The client must be granted every environment.
   #[serde(default)]
   pub environments: Vec<String>,
 }
@@ -701,7 +701,7 @@ pub struct BatchRestoreNodes {
   /// to its ancestors first (root first, each environment kept
   /// once, where it first appears), so a child always wins over
   /// its ancestors, even one listed after it.
-  /// The client must be granted every environment by policy.
+  /// The client must be granted every environment.
   #[serde(default)]
   pub environments: Vec<String>,
 }

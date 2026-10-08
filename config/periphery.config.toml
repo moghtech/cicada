@@ -210,8 +210,8 @@ private_key = "file:/etc/cicada/keys/cperiphery.key"
 ## applied in order (`env=app/prod,shared/prod`), so when the same secret name
 ## exists in several, the later environment wins (a child still wins over an
 ## ancestor listed after it: the ancestor is already in place, before the
-## child). The device must be granted each environment by a policy. Without
-## `env`, no secrets are available to interpolate.
+## child). The device must be granted each environment. Without `env`, no
+## secrets are available to interpolate.
 ##
 ## Example:
 ##
@@ -245,7 +245,7 @@ filesystems = []
 ## A child environment inherits its parents (`app/prod` already covers
 ## `app`, and wins over it even when `app` is listed after it), and entries resolved through the environments' secret
 ## mappings are included, local secrets taking priority. The device
-## must be granted read on every listed environment by a policy.
+## must be granted read on every listed environment.
 ##
 ## After the environments, the order of the parameters does not matter:
 ## - `kind` (or `format`): the layout. `env` (default) writes one file

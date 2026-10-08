@@ -154,7 +154,7 @@ data "cicada_environment" "prod" {
 
 ### Policies
 
-`cicada_policy` grants groups filesystems and environments. An environment grant reveals the secrets' values (secret reads, env file exports, Vault API reads and interpolation), not just their use in files, and `secret_write` adds creating, updating and deleting them.
+`cicada_policy` grants groups filesystems and environments. An environment grant reveals the secrets' values (secret reads, env file exports, Vault API reads and interpolation), not just their use in files, and `secret_write` adds creating, updating and deleting them. A group reads the environment and the filesystem named like it without a `cicada_policy` ([implied access](../access-control.md#implied-access)), so policies are for anything named otherwise, and for write access.
 
 ```hcl
 resource "cicada_policy" "app_readers" {
@@ -300,7 +300,7 @@ resource "cicada_user" "deployer" {
 
 ### Devices and onboarding keys
 
-`cicada_onboarding_key` is the credential new Periphery devices start with: they come up in its `groups`, granted by policy. `cicada_device` registers a device whose key pair you made yourself.
+`cicada_onboarding_key` is the credential new Periphery devices start with: they come up in its `groups`, with what those are [granted](../access-control.md#groups). `cicada_device` registers a device whose key pair you made yourself.
 
 ```hcl
 resource "cicada_onboarding_key" "app" {

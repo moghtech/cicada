@@ -4,9 +4,9 @@ Enable applications to load their configuration straight from
 [Cicada](https://github.com/moghtech/cicada): files interpolated
 with secrets, and secret environments themselves. The process
 authenticates as a Cicada **device** with its own key pair, and is a
-device like any other: granted access by policy, listed on the device
-page, rotating its key, recovering with a recovery key, notified of
-changes.
+device like any other: granted access through its groups, listed on
+the device page, rotating its key, recovering with a recovery key,
+notified of changes.
 
 Through `mogh_config` (feature `cicada`), `cicada://` paths do the
 same with no code: `cicada://my-app/config.yaml?env=app/prod` loads a
@@ -131,7 +131,7 @@ CICADA_DEVICE_CIDR_WHITELIST=
 # each by id or path, in order (later wins on collisions), `,` or `+`
 # separated. A child inherits its parents, so `app/prod` alone
 # covers `app`. Default: none.
-# The device must be granted these environments by policy.
+# The device must be granted these environments.
 # (Periphery reads the same variable name as env file *mount* specs.)
 CICADA_ENVIRONMENTS=app/prod
 # A single-use recovery key from the device page, for when Core

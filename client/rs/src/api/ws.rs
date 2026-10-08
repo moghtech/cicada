@@ -380,11 +380,12 @@ pub enum ChangeEvent {
   /// informational.
   EnvironmentsChanged { ids: Vec<EnvironmentId> },
   /// Something that can change what any of the device's mounts
-  /// are served: a policy write that grants or revokes what the
-  /// device's mounts declare (Core sends it only to the devices
-  /// whose resolved interest changed), or a change Core could not
-  /// narrow down (it then errs on the side of resyncing). Treat
-  /// every mount as dirty.
+  /// are served: a write that grants or revokes what the device's
+  /// mounts declare (a policy write, or an environment / filesystem
+  /// create, rename or restore moving a group's implied access;
+  /// Core sends it only to the devices whose resolved interest
+  /// changed), or a change Core could not narrow down (it then errs
+  /// on the side of resyncing). Treat every mount as dirty.
   AllChanged,
 }
 

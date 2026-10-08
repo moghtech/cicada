@@ -53,8 +53,8 @@ impl Resolve<ReadArgs> for ListArchivedFilesystems {
     ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
     let page = Page::api(self.limit, self.page);
-    // Non admin clients only see archived filesystems their
-    // policies grant them.
+    // Non admin clients only see archived filesystems they are
+    // granted.
     let access = client_filesystem_access(client).await?;
     let mut filesystems =
       query::filesystem::list_archived_filesystems(

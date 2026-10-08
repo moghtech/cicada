@@ -41,7 +41,7 @@ impl std::fmt::Debug for EnvVar {
 /// the environments in `CICADA_ENVIRONMENTS`.
 ///
 /// An audited content read of every listed environment; the device
-/// must be granted them by policy.
+/// must be granted them.
 pub fn load_env(environments: Vec<String>) -> anyhow::Result<String> {
   let loader = loader()?;
   let environments = loader.env.default_environments(environments);

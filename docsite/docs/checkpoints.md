@@ -59,7 +59,7 @@ For high-churn files where history is noise, set the file's (or filesystem's) ch
 
 ### Reading checkpoints
 
-Checkpoint history is for **users** who can read the file or secret: a [policy](./access-control.md) granting the file's filesystem or the secret's environment grants its checkpoints too. Devices get a `403` on all three reads, even on a grant, since they only ever serve the current contents.
+Checkpoint history is for **users** who can read the file or secret: read access to the file's filesystem or the secret's environment, however it is [granted](./access-control.md), grants its checkpoints too. Devices get a `403` on all three reads, even on a grant, since they only ever serve the current contents.
 
 | Read | Returns |
 |---|---|
@@ -138,7 +138,7 @@ curl https://cicada.example.com/read/ListArchive \
 # => [{ "type": "Node", "item": { ... } }, { "type": "Secret", "item": { ... } }, ...]
 ```
 
-The page is backed by the `ListArchive` read, returning the same rows tagged by kind (`Filesystem`, `Node`, `Environment`, `Secret`, `SecretProvider`, `FilesystemProvider`, `KeyProvider`, `EncryptionKey`), most recently archived first. Filesystems, nodes, environments, and secrets are narrowed to what your [policies](./access-control.md) grant, the provider and encryption key sections are admin-only (omitted for everyone else, not an error), and devices cannot call it. The rows carry what the page shows, since only admins can open an archived resource itself.
+The page is backed by the `ListArchive` read, returning the same rows tagged by kind (`Filesystem`, `Node`, `Environment`, `Secret`, `SecretProvider`, `FilesystemProvider`, `KeyProvider`, `EncryptionKey`), most recently archived first. Filesystems, nodes, environments, and secrets are narrowed to what you are [granted](./access-control.md), the provider and encryption key sections are admin-only (omitted for everyone else, not an error), and devices cannot call it. The rows carry what the page shows, since only admins can open an archived resource itself.
 
 Per-kind listings with the usual [search and pagination](./ecosystem/api.md#pagination-search-and-sorting) exist too: `ListArchivedFilesystems`, `ListArchivedNodes` (optionally per filesystem), `ListArchivedEnvironments`, `ListArchivedSecrets`, and the admin-only `ListArchivedSecretProviders`, `ListArchivedFilesystemProviders`, `ListArchivedKeyProviders`, `ListArchivedEncryptionKeys`.
 

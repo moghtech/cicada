@@ -37,7 +37,7 @@ pub fn list_archive() {}
 /// User clients only — devices are rejected, like the other
 /// cross-kind aggregate reads (Search, GetCounts). Each kind keeps
 /// the permission rules of its ListArchived* request: filesystems /
-/// nodes / environments / secrets narrow to the client's policies,
+/// nodes / environments / secrets narrow to the client's grants,
 /// while the provider and encryption key sections are included only
 /// for admins (omitted for everyone else, not an error).
 #[typeshare]

@@ -2,7 +2,8 @@ use serde::{Deserialize, Serialize};
 use typeshare::typeshare;
 
 use crate::entities::{
-  device::DeviceId, onboarding_key::OnboardingKeyId,
+  device::DeviceId, environment::EnvironmentId,
+  filesystem::FilesystemId, onboarding_key::OnboardingKeyId,
   policy::PolicyId, user::UserId,
 };
 
@@ -21,4 +22,14 @@ pub struct GroupEntity {
   pub policies: Vec<PolicyId>,
   /// The onboarding keys with this group attached
   pub onboarding_keys: Vec<OnboardingKeyId>,
+  /// The environment whose path is the group's name, which the
+  /// group's users and devices read without a policy (implied
+  /// access, read only). Null when there is none, or when the Core
+  /// config sets `disable_implied_group_access`.
+  pub environment: Option<EnvironmentId>,
+  /// The filesystem named like the group, which the group's users
+  /// and devices read without a policy (implied access, read
+  /// only). Null when there is none, or when the Core config sets
+  /// `disable_implied_group_access`.
+  pub filesystem: Option<FilesystemId>,
 }

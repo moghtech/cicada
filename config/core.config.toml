@@ -485,6 +485,20 @@ cors_allow_credentials = false
 ## Default: false
 session_allow_cross_site = false
 
+##########
+# Access #
+##########
+
+## A group reads the environment whose path is the group's name and
+## the filesystem of the group's name, with no policy: users and
+## devices in group 'app1' read the environment 'app1' and the
+## filesystem 'app1'. Disable to take every grant from policies, eg.
+## when group names come from an OIDC provider's 'groups_claim' and
+## must not reach an environment or filesystem by matching its name.
+## Env: CICADA_DISABLE_IMPLIED_GROUP_ACCESS
+## Default: false
+disable_implied_group_access = false
+
 #########
 # Audit #
 #########

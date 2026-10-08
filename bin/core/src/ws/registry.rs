@@ -44,9 +44,10 @@ const LAST_SEEN_FLUSH_CHUNK: usize = 1000;
 
 /// The filesystems / environments a connection's [ChangeEvent]s
 /// are filtered by, resolved from the declared mounts intersected
-/// with the device's policies. Refreshed by every policy write for
-/// the devices it concerns ([super::events::PolicyChange]), and
-/// alongside the periodic device recheck.
+/// with the device's grants (its policies and implied access).
+/// Refreshed by every access change for the devices it concerns
+/// ([super::events::AccessChange]), and alongside the periodic
+/// device recheck.
 ///
 /// The derived `Default` is the blank value resolution starts
 /// from: with `permitted_environments: None` (every environment)
@@ -66,9 +67,10 @@ pub struct Interest {
   /// environment that does not exist yet): match any permitted
   /// environment rather than silently missing its creation.
   pub env_wildcard: bool,
-  /// Every environment id the device's policies grant, for
-  /// [Self::env_wildcard] matching. `None` when the policies
-  /// grant every environment (`all_environments`).
+  /// Every environment id the device is granted (by policy, or
+  /// implied by its groups), for [Self::env_wildcard] matching.
+  /// `None` when a policy grants every environment
+  /// (`all_environments`).
   pub permitted_environments: Option<HashSet<String>>,
 }
 
@@ -86,9 +88,9 @@ impl Interest {
   /// Whether the two interests cover the same served contents:
   /// the same filesystems and environments. The rest only steers
   /// which future events match (the wildcard, the permitted set,
-  /// archived filesystems serving nothing), so a policy write
-  /// changing only that changes nothing the device's mounts serve
-  /// ([super::events::PolicyChange]).
+  /// archived filesystems serving nothing), so an access change
+  /// altering only that changes nothing the device's mounts serve
+  /// ([super::events::AccessChange]).
   pub fn serves_same(&self, other: &Interest) -> bool {
     self.filesystems == other.filesystems
       && self.environments == other.environments

@@ -42,7 +42,7 @@ flowchart LR
 | Write, delete, undelete, destroy | Local to the addressed environment: writing an inherited name creates the environment's own override, and deleting a name it only inherits is a `404` (delete it where it lives) |
 | Name vs child collision | A secret named `prod` or `prod/..` in `app` and a child environment `app/prod` cannot coexist, since the path would always resolve to the child: Cicada refuses whichever comes second |
 | Creating environments | Never implicit, since an environment carries its [encryption key](../encryption.md): a path under no environment is refused (`404`, or `403` for a scoped client), so create environments over the [native API](./api.md) or UI first |
-| Access control | [Identical](../access-control.md) to the native API: policies grant environments, writes require `secret_write`, and the permanent removals (destroy, the second metadata delete) take an admin |
+| Access control | [Identical](../access-control.md) to the native API: policies and [implied access](../access-control.md#implied-access) grant environments, writes require a policy's `secret_write`, and the permanent removals (destroy, the second metadata delete) take an admin |
 
 So if `app/prod` resolves `DB_PASSWORD` through a mapping while `app` stores `DB_PASSWORD`, interpolation and env-file exports serve the mapping's value, but `secret/data/app/prod/DB_PASSWORD` serves `app`'s.
 
@@ -59,7 +59,7 @@ The two read shapes match the **Path** and **Map** modes of Cicada's own secret 
 
 - Resolution follows the client's grants: of the environments along a path, the longest one the client can read is the one addressed, so an environment a client is not granted never changes how the paths it can use resolve.
 - Listing follows them too: a client granted only `app/prod` sees `app/` at the root and `prod/` under `app`, the way down to what it may read, and nothing else of `app`. The way down passes through environments in between as well: granted `app` and `app/prod/x` but not `app/prod`, `LIST secret/metadata/app/prod` lists `x/`.
-- A client whose policies grant it particular environments cannot probe which other environments exist. A path under no environment at all gets the same `403 Permission denied` as a path under an environment it is not granted, and for an ungranted environment the `403` comes before anything else about the request is checked (a missing secret name, the body, the method).
+- A client granted particular environments cannot probe which other environments exist. A path under no environment at all gets the same `403 Permission denied` as a path under an environment it is not granted, and for an ungranted environment the `403` comes before anything else about the request is checked (a missing secret name, the body, the method).
 - Unscoped clients (admins, and policies with all environments) see every environment anyway and get a plain `404` for a missing one.
 
 </details>

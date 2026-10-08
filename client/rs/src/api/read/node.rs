@@ -131,7 +131,7 @@ pub struct GetNode {
   /// to its ancestors first (root first, each environment kept
   /// once, where it first appears), so a child always wins over
   /// its ancestors, even one listed after it.
-  /// The client must be granted every environment by policy.
+  /// The client must be granted every environment.
   #[serde(default)]
   pub environments: Vec<String>,
 }
@@ -192,7 +192,7 @@ pub struct FindNode {
   /// to its ancestors first (root first, each environment kept
   /// once, where it first appears), so a child always wins over
   /// its ancestors, even one listed after it.
-  /// The client must be granted every environment by policy.
+  /// The client must be granted every environment.
   #[serde(default)]
   pub environments: Vec<String>,
 }
@@ -292,7 +292,7 @@ pub struct FindNodeMetadata {
   /// to its ancestors first (root first, each environment kept
   /// once, where it first appears), so a child always wins over
   /// its ancestors, even one listed after it.
-  /// The client must be granted every environment by policy.
+  /// The client must be granted every environment.
   #[serde(default)]
   pub environments: Vec<String>,
 }
@@ -404,7 +404,7 @@ pub struct FindNodeWithPath {
   /// to its ancestors first (root first, each environment kept
   /// once, where it first appears), so a child always wins over
   /// its ancestors, even one listed after it.
-  /// The client must be granted every environment by policy.
+  /// The client must be granted every environment.
   #[serde(default)]
   pub environments: Vec<String>,
 }

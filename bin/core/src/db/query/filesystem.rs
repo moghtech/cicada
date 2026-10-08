@@ -156,7 +156,7 @@ pub async fn list_all_filesystems(
 }
 
 /// [list_all_filesystems] narrowed to the given ids: the listing
-/// for a non admin client, whose policies grant `ids`.
+/// for a non admin client, granted `ids`.
 pub async fn list_filesystems_by_ids(
   ids: Vec<uuid::Uuid>,
   terms: &[String],

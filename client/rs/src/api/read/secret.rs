@@ -28,7 +28,7 @@ pub fn list_secrets() {}
 
 /// List secrets. Response: [ListSecretsResponse].
 /// Users only (devices are refused). Non admin users only see the
-/// environments their policies grant: `environments` is narrowed
+/// environments they are granted: `environments` is narrowed
 /// to the granted ones, and an empty `environments` lists the
 /// granted ones.
 #[typeshare]

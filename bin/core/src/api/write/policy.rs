@@ -7,7 +7,7 @@ use crate::{
   api::write::WriteArgs,
   db::query,
   names::{normalize_groups, validate_label},
-  ws::events::PolicyChange,
+  ws::events::AccessChange,
 };
 
 //
@@ -38,8 +38,8 @@ impl Resolve<WriteArgs> for CreatePolicy {
     // Before the change events are targeted at them.
     self.groups = self.groups.take().map(normalize_groups);
     // Policy writes target their change events themselves, see
-    // PolicyChange.
-    let change = PolicyChange::before(
+    // AccessChange.
+    let change = AccessChange::before(
       &[],
       self.groups.as_deref().unwrap_or_default(),
     )
@@ -79,7 +79,7 @@ impl Resolve<WriteArgs> for UpdatePolicy {
       self.name = Some(validate_label("policy", name)?);
     }
     self.groups = self.groups.take().map(normalize_groups);
-    let change = PolicyChange::before(
+    let change = AccessChange::before(
       std::slice::from_ref(&self.id),
       self.groups.as_deref().unwrap_or_default(),
     )
@@ -107,7 +107,7 @@ impl Resolve<WriteArgs> for DeletePolicy {
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
     let change =
-      PolicyChange::before(std::slice::from_ref(&self.id), &[]).await;
+      AccessChange::before(std::slice::from_ref(&self.id), &[]).await;
     let policy = query::policy::delete_policy(self.id).await?;
     change.publish().await;
     Ok(policy)
@@ -130,7 +130,7 @@ impl Resolve<WriteArgs> for BatchDeletePolicies {
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
-    let change = PolicyChange::before(&self.ids, &[]).await;
+    let change = AccessChange::before(&self.ids, &[]).await;
     let policies =
       query::policy::batch_delete_policies(self.ids).await?;
     change.publish().await;

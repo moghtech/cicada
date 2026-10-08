@@ -23,7 +23,7 @@ pub fn get_counts() {}
 /// Get counts of active (non archived) resources, for dashboards;
 /// cheaper than listing. Users only (devices are refused). The
 /// filesystem, file, environment, secret and mapping counts only
-/// cover what the client's policies grant. The access counts
+/// cover what the client is granted. The access counts
 /// (users, devices, ...) are admin only: null for everyone else.
 /// Response: [GetCountsResponse].
 #[typeshare]

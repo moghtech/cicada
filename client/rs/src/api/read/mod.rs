@@ -129,6 +129,10 @@ pub struct GetCoreInfoResponse {
   /// Core using this one as a provider checks it is not itself):
   /// no request is signed for it, and no client needs it.
   pub public_key: String,
+  /// Whether a group reads the environment and the filesystem named
+  /// like it without a policy (implied group access). False when
+  /// the Core config sets `disable_implied_group_access`.
+  pub implied_group_access: bool,
 }
 
 //

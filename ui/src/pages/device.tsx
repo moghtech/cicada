@@ -8,7 +8,13 @@ import KeyMaxAgeSelector from "@/components/key-max-age-selector";
 import ResourceLink, { EnvironmentLink } from "@/components/resource-link";
 import LogsSection from "@/components/logs-table";
 import CreateRecoveryKey from "@/create/recovery-key";
-import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
+import {
+  useImpliedGroupAccess,
+  useInvalidate,
+  useRead,
+  useSetTitle,
+  useWrite,
+} from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
 import { publicKeyError, publicKeyValue } from "@/lib/signing-key";
 import {
@@ -47,6 +53,7 @@ export default function DevicePage() {
   const nav = useNavigate();
 
   const { data: device, isPending } = useRead("GetDevice", { id: _device });
+  const impliedGroupAccess = useImpliedGroupAccess();
 
   const [update, setUpdate] = useLocalStorage({
     key: `${device?.id}-update-v1`,
@@ -305,7 +312,12 @@ export default function DevicePage() {
                     groups: (groups, set) => (
                       <ConfigItem
                         label="Groups"
-                        description="Add the device to a group to inherit its filesystem and secret access policies."
+                        description={
+                          "Add the device to a group to inherit its filesystem and secret access policies." +
+                          (impliedGroupAccess
+                            ? " A group also reads the environment and filesystem named like it."
+                            : "")
+                        }
                       >
                         <GroupMultiSelector
                           value={groups}

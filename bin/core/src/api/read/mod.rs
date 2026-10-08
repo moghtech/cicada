@@ -521,6 +521,7 @@ impl Resolve<ReadArgs> for GetCoreInfo {
     let info = GetCoreInfoResponse {
       title: config.title.clone(),
       public_key: core_keys().load().public.to_string(),
+      implied_group_access: !config.disable_implied_group_access,
     };
     Ok(info)
   }

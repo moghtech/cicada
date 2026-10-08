@@ -753,14 +753,69 @@ pub(super) async fn users_suite() {
 pub(super) async fn groups_suite() {
   // alice (admins) exists from users_suite; the dev-access
   // policy (devs) was deleted in policies_suite.
-  let groups =
-    query::group::list_groups(&[], Page::ALL).await.unwrap();
+  let groups = query::group::list_groups(&[], Page::ALL, true)
+    .await
+    .unwrap();
   let admins = groups
     .iter()
     .find(|g| g.name == "admins")
     .expect("admins group should exist");
   assert_eq!(admins.users.len(), 1);
   assert!(!groups.iter().any(|g| g.name == "devs"));
+  assert!(
+    admins.environment.is_none() && admins.filesystem.is_none()
+  );
+
+  // A group carries its implied targets: the active environment at
+  // its path and the active filesystem of its name (none with
+  // implied access off, or once archived).
+  let env = environment("grp-implied").await;
+  let fs = filesystem("grp-implied").await;
+  let policy = query::policy::create_policy(
+    cicada_client::api::write::CreatePolicy {
+      name: String::from("grp-implied"),
+      enabled: true,
+      groups: Some(vec![String::from("grp-implied")]),
+      filesystems: None,
+      all_filesystems: false,
+      environments: None,
+      all_environments: false,
+      filesystem_write: false,
+      secret_write: false,
+    },
+  )
+  .await
+  .unwrap();
+  let implied = async |implied: bool| {
+    let group = query::group::list_groups(
+      &[String::from("grp-implied")],
+      Page::ALL,
+      implied,
+    )
+    .await
+    .unwrap()
+    .into_iter()
+    .find(|g| g.name == "grp-implied")
+    .expect("grp-implied group should exist");
+    (
+      group.environment.map(|id| id.0),
+      group.filesystem.map(|id| id.0),
+    )
+  };
+  assert_eq!(
+    implied(true).await,
+    (Some(env.0.clone()), Some(fs.id.0.clone()))
+  );
+  assert_eq!(implied(false).await, (None, None));
+  query::filesystem::delete_filesystem(fs.id.clone())
+    .await
+    .unwrap();
+  assert_eq!(implied(true).await, (Some(env.0.clone()), None));
+
+  query::policy::delete_policy(policy.id).await.unwrap();
+  // Archived above: the second delete purges.
+  query::filesystem::delete_filesystem(fs.id).await.unwrap();
+  purge_env(&env).await;
 }
 
 /// GetUsername names any user for any user client, with the user's

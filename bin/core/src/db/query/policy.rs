@@ -9,22 +9,19 @@ use cicada_client::{
   },
 };
 use mogh_error::{
-  AddStatusCode as _, AddStatusCodeError as _, StatusCode,
-  anyhow::Context as _,
+  AddStatusCode as _, StatusCode, anyhow::Context as _,
 };
-use sqlx::{Postgres, Transaction};
+use sqlx::{Postgres, Row as _, Transaction};
 
 use crate::db::sql::{id_uuid, ids_uuid, maybe_id};
-use crate::{
-  auth::middleware::Client,
-  db::{
-    pool,
-    row::policy_record,
-    sql::{
-      InsertBuilder, Page, Sort, SortKeys, SortWhitelist,
-      UpdateBuilder, bind_terms, query_dyn, set_fields,
-      set_opt_fields, terms_clause,
-    },
+use crate::db::{
+  pool,
+  query::group::ImpliedGrants,
+  row::policy_record,
+  sql::{
+    InsertBuilder, Page, Sort, SortKeys, SortWhitelist,
+    UpdateBuilder, bind_terms, query_dyn, set_fields, set_opt_fields,
+    terms_clause,
   },
 };
 use cicada_client::entities::typeid::ResourceId as _;
@@ -61,7 +58,7 @@ fn environments_col(table: &str) -> String {
 /// every policy select — reads and write read-backs alike, so a
 /// write's response has the same shape as a Get, and the
 /// per-request permission resolution
-/// ([list_policies_for_client]) costs one round trip.
+/// ([list_grants_for_groups]) costs one round trip.
 pub(crate) fn record_cols(table: &str) -> String {
   format!(
     "{table}.*, {}, {}",
@@ -188,41 +185,65 @@ pub async fn list_all_policies(
   .collect()
 }
 
-pub async fn list_policies_for_client(
-  client: &Client,
-) -> mogh_error::Result<Vec<PolicyRecord>> {
-  let groups = match client {
-    Client::User(user) => &user.groups,
-    Client::Device(device) => &device.groups,
-    Client::OnboardingKey(_) => {
-      return Err(
-        mogh_error::anyhow::anyhow!(
-          "OnboardingKey clients do not have policies"
-        )
-        .status_code(StatusCode::FORBIDDEN),
-      );
-    }
-    Client::RecoveryKey(..) => {
-      return Err(
-        mogh_error::anyhow::anyhow!(
-          "RecoveryKey clients do not have policies"
-        )
-        .status_code(StatusCode::FORBIDDEN),
-      );
-    }
-  };
-  query_dyn(format!(
-    "SELECT {cols} FROM policies
-     WHERE enabled = TRUE AND groups && $1",
+/// A client's grants (see [crate::permission]) in one statement:
+/// the enabled policies naming one of `groups`, and with `implied`
+/// the active environments / filesystems named like one of them
+/// ([ImpliedGrants]).
+pub async fn list_grants_for_groups(
+  groups: &[String],
+  implied: bool,
+) -> mogh_error::Result<(Vec<PolicyRecord>, ImpliedGrants)> {
+  if groups.is_empty() {
+    return Ok((Vec::new(), ImpliedGrants::default()));
+  }
+  let implied_groups: &[String] = if implied { groups } else { &[] };
+  // A row per policy, each carrying the implied ids (uncorrelated,
+  // so looked up once); with no policy, the left join's lone row
+  // carries them with null policy columns. The implied lookups run
+  // on the unique indexes of the active paths and names.
+  let rows = query_dyn(format!(
+    "SELECT
+       ARRAY(SELECT id FROM environments
+             WHERE path = ANY($2) AND archived IS NULL)
+         AS implied_environments,
+       ARRAY(SELECT id FROM filesystems
+             WHERE name = ANY($2) AND archived IS NULL)
+         AS implied_filesystems,
+       p.*
+     FROM (SELECT 1) AS one
+     LEFT JOIN LATERAL (
+       SELECT {cols} FROM policies
+       WHERE enabled = TRUE AND groups && $1
+     ) p ON TRUE",
     cols = record_cols("policies"),
   ))
-  .bind(groups.clone())
+  .bind(groups)
+  .bind(implied_groups)
   .fetch_all(pool())
   .await
-  .context("Failed to query policies")?
-  .iter()
-  .map(policy_record)
-  .collect()
+  .context("Failed to query the grants of groups")?;
+  let mut implied = ImpliedGrants::default();
+  let mut policies = Vec::with_capacity(rows.len());
+  for (i, row) in rows.iter().enumerate() {
+    if i == 0 {
+      implied = ImpliedGrants {
+        environments: row
+          .try_get::<Vec<Uuid>, _>("implied_environments")?
+          .into_iter()
+          .map(|id| EnvironmentId::from_u128(id.as_u128()))
+          .collect(),
+        filesystems: row
+          .try_get::<Vec<Uuid>, _>("implied_filesystems")?
+          .into_iter()
+          .map(|id| FilesystemId::from_u128(id.as_u128()))
+          .collect(),
+      };
+    }
+    if row.try_get::<Option<Uuid>, _>("id")?.is_some() {
+      policies.push(policy_record(row)?);
+    }
+  }
+  Ok((policies, implied))
 }
 
 /// The policy with the id or name; the id match wins over a name

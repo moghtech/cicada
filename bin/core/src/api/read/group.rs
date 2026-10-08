@@ -18,6 +18,7 @@ impl Resolve<ReadArgs> for ListGroups {
     query::group::list_groups(
       &self.terms,
       Page::api(self.limit, self.page),
+      crate::permission::implied_group_access(),
     )
     .await
   }

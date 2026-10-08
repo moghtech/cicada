@@ -13,9 +13,11 @@ use crate::entities::{
 /// Environments form a tree. A child inherits its ancestors: a
 /// read of `app/prod` layers `app` first, then `app/prod` (later
 /// wins), so the shared secrets live in the parent and the child
-/// overrides. Grants flow up, never down: a policy granting
-/// `app/prod` reads what it inherits, one granting `app` does not
-/// reach `app/prod`.
+/// overrides. Grants flow up, never down: a grant of `app/prod`
+/// reads what it inherits, one of `app` does not reach `app/prod`.
+/// A group reads the environment whose path is its name without a
+/// policy (implied group access, read only): group `app/prod`
+/// reads `app/prod`, group `app` reads `app` alone.
 ///
 /// A read layers the requested environments (each expanded to its
 /// ancestor chain, root first, each environment kept once where it
@@ -60,7 +62,8 @@ pub struct EnvironmentRecord {
   #[serde(default)]
   pub unrotated_secrets: U64,
   /// Whether the requesting client can read secrets in the
-  /// environment (granted the environment by policy, or admin).
+  /// environment (granted the environment by policy, in a group of
+  /// the environment's path, or admin).
   /// Derived per client, read-only.
   #[serde(default)]
   pub read: bool,

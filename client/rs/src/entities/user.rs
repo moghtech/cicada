@@ -22,7 +22,10 @@ pub struct UserListItem {
   // ===============
   // = PERMISSIONS =
   // ===============
-  /// The groups to which this user belongs.
+  /// The groups to which this user belongs. They grant the access
+  /// of the enabled policies naming them, and read access to the
+  /// environment and the filesystem named like each of them
+  /// (implied group access).
   pub groups: Vec<String>,
   /// User has full API access as an administrator.
   pub admin: bool,
@@ -80,7 +83,10 @@ pub struct UserEntity {
   // ===============
   // = PERMISSIONS =
   // ===============
-  /// The groups to which this user belongs.
+  /// The groups to which this user belongs. They grant the access
+  /// of the enabled policies naming them, and read access to the
+  /// environment and the filesystem named like each of them
+  /// (implied group access).
   pub groups: Vec<String>,
   /// User has full API access as an administrator.
   pub admin: bool,

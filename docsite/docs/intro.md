@@ -11,7 +11,7 @@ Cicada is an application for managing encrypted secrets and configuration files,
 - [**Checkpoint and roll back**](./checkpoints.md): Version history for files and secrets via checkpoints. Deletes archive rather than destroy.
 - [**Encrypt everything at rest**](./encryption.md): Manage encryption keys held in memory, on disk, or anchored to an external KMS (OVHcloud KMS, OpenStack Barbican, Vault / OpenBao, or another Cicada Core).
 - [**Deliver in memory**](./mounts.md): Files are delivered to applications through RAM-backed tmpfs (or live over FUSE), so raw secrets never touch any disk.
-- [**Manage access centrally**](./access-control.md): Policies grant groups of users and devices specific filesystems and secret environments, read-only or read-write. All sensitive reads and writes are available for audit from the logs.
+- [**Manage access centrally**](./access-control.md): Groups of users and devices read the filesystem and secret environment of their own name, and policies grant them any others, read-only or read-write. All sensitive reads and writes are available for audit from the logs.
 
 There is no limit to the number of devices you can connect, and there never will be.
 
@@ -261,7 +261,8 @@ Komodo Core fetches the file at startup and Cicada resolves the placeholders fro
 Komodo (or whatever application) connects to Cicada as a **device**, just like Periphery.
 
 - Authenticates with an Ed25519 key pair generated on first use, and supports the onboarding key flow.
-- Granted access by [policy](./access-control.md), listed in the UI with its mounts, can be cut off by disabling it, and all activity is recorded in the [audit log](./audit-logs.md) next to other devices.
+- Granted access through its groups: in the group `komodo` (from its onboarding key, say) it reads the `komodo` filesystem and environment with no policy ([implied access](./access-control.md#implied-access)).
+- Listed in the UI with its mounts, can be cut off by disabling it, and all activity is recorded in the [audit log](./audit-logs.md) next to other devices.
 - Rotates its key on the interval or from the device page, and recovers with a [recovery key](./setup/connect-devices.mdx#recovery-keys).
 - With the background thread enabled (by using `CICADA_EXIT_ON_CHANGE`), Komodo gets notified when the configuration changes.
 
@@ -271,7 +272,7 @@ See [Application Loader](./application-loader.md) for the full reference.
 
 ## Centralized access control
 
-Access is granted through **policies**, which give groups access to environments and filesystems.
+Access is granted through **policies**, which give groups access to environments and filesystems, and through the groups' own names: a group reads the environment and the filesystem named like it without a policy ([implied access](./access-control.md#implied-access)).
 
 - **Groups** are what users and devices both belong to.
 - **Environments** let the groups read the secrets in those environments, values included, and optionally manage them.

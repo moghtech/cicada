@@ -104,7 +104,7 @@ impl Resolve<ReadArgs> for ListSecrets {
     // interpolated nodes), never the secret inventory.
     client.users_only()?;
     // Non admin clients only list secrets in the environments
-    // their policies grant: a request naming environments is
+    // they are granted: a request naming environments is
     // narrowed to the granted ones, a request naming none lists
     // the granted ones (and nothing when there are none — an
     // empty filter would mean every environment).
@@ -545,7 +545,7 @@ impl Resolve<ReadArgs> for ListArchivedSecrets {
     ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
     // Non admin clients only see archived secrets in environments
-    // their policies grant them.
+    // they are granted.
     let environments = granted_environments(client)
       .await?
       .as_deref()

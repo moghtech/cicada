@@ -2,7 +2,7 @@
 
 A **Filesystem** is a named tree of folders and files defined centrally in Cicada, with the contents stored [encrypted at rest](./encryption.md) like secrets, so they can hold sensitive information inline. You edit them in the Core UI or over the API, and devices mount the result locally without raw data touching any disk.
 
-A filesystem's name is its mount directory on devices, so it is a single path component of at most 255 bytes without `,`, `|`, `;`, `?` or a line break, the separators of mount specs: see the [name rules](./ecosystem/api.md#name-rules) for the full list and the `=` / `*` hook caveat. Renaming a filesystem moves its mount on every device, so it takes an admin: a policy's `filesystem_write` covers the other settings, not the name.
+A filesystem's name is its mount directory on devices, so it is a single path component of at most 255 bytes without `,`, `|`, `;`, `?` or a line break, the separators of mount specs: see the [name rules](./ecosystem/api.md#name-rules) for the full list and the `=` / `*` hook caveat. Renaming a filesystem moves its mount on every device, and changes which group reads it through [implied access](./access-control.md#implied-access), so it takes an admin: a policy's `filesystem_write` covers the other settings, not the name.
 
 ## Configuration
 
@@ -30,7 +30,7 @@ filesystems = ["app|env=app/prod"]
 
 - [Environments form a tree](./secrets.md#environments), and a child inherits its parents: shared values live once in `app`, `app/staging` and `app/prod` override only what differs, `env=app/prod` resolves against both, and the template file is identical everywhere.
 - Several environments can be listed, `,`- or `+`-separated, for values that do not share a parent (`env=app/prod,shared/prod`). They apply in order, and when a name exists in several, **the later one wins**.
-- A mount with no `env=` has no secrets available at all: templates only resolve against environments you select explicitly, and that the device is granted by policy. The exception is a filesystem [rendered by another Cicada Core](#raw-or-rendered-contents), whose files arrive with the secrets already in them.
+- A mount with no `env=` has no secrets available at all: templates only resolve against environments you select explicitly, and that the device is [granted](./access-control.md). The exception is a filesystem [rendered by another Cicada Core](#raw-or-rendered-contents), whose files arrive with the secrets already in them.
 
 ## Encryption key
 

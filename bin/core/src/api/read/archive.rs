@@ -31,7 +31,7 @@ impl Resolve<ReadArgs> for ListArchive {
     // GetCounts): a user surface, not for devices.
     client.users_only()?;
     // Non admin clients only see the archives of filesystems /
-    // environments their policies grant them (see
+    // environments they are granted (see
     // ListArchivedFilesystems, ListArchivedNodes,
     // ListArchivedEnvironments and ListArchivedSecrets).
     let (filesystem_access, secret_access) = tokio::try_join!(

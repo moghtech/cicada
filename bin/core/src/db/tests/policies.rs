@@ -1361,3 +1361,349 @@ pub(super) async fn filesystem_write_flag_suite() {
   .await
   .unwrap();
 }
+
+/// Implied group access ([query::group::ImpliedGrants]): a group
+/// reads the active environment at its path and the active
+/// filesystem of its name without a policy, for users and devices
+/// alike. Read only, exact (no descendants, no id or trimmed
+/// spelling), following renames, not covering archived rows, on top
+/// of the policies, and off with `disable_implied_group_access`
+/// (the [crate::permission::grants_of] flag).
+pub(super) async fn implied_access_suite() {
+  use cicada_client::{
+    api::{
+      read::ListEnvironments,
+      write::{UpdateEnvironment, UpdateFilesystem},
+    },
+    entities::{device::DeviceRecord, filesystem::FilesystemId},
+  };
+  use mogh_error::StatusCode;
+  use mogh_resolver::Resolve as _;
+
+  use crate::{
+    auth::middleware::Client,
+    db::query::filesystem::SourceChange,
+    encryption::Interpolation,
+    permission::{
+      client_interpolation, client_secret_access,
+      ensure_client_filesystem_permission,
+      ensure_client_secret_permission, grants_of,
+      list_filesystems_for_client, readable_environment,
+    },
+  };
+
+  let device = |groups: &[&str]| {
+    Client::Device(DeviceRecord {
+      id: cicada_client::entities::device::DeviceId::from_u128(
+        crate::db::sql::new_id().as_u128(),
+      ),
+      name: String::from("implied-device"),
+      public_keys: Vec::new(),
+      enabled: true,
+      groups: groups.iter().map(|g| g.to_string()).collect(),
+      connected: false,
+      periphery_version: None,
+      agent: None,
+      mounts: Vec::new(),
+      last_seen_at: None,
+      created_at: chrono::Utc::now(),
+      updated_at: chrono::Utc::now(),
+      cidr_whitelist: Vec::new(),
+      key_max_age_secs: 0,
+    })
+  };
+  let reads_env = async |client: &Client, env: &EnvironmentId| {
+    ensure_client_secret_permission(client, env, false)
+      .await
+      .map_err(|e| e.status)
+  };
+  let writes_env = async |client: &Client, env: &EnvironmentId| {
+    ensure_client_secret_permission(client, env, true)
+      .await
+      .map_err(|e| e.status)
+  };
+  let reads_fs = async |client: &Client, fs: &FilesystemId| {
+    ensure_client_filesystem_permission(client, fs.clone(), false)
+      .await
+      .map_err(|e| e.status)
+  };
+  let writes_fs = async |client: &Client, fs: &FilesystemId| {
+    ensure_client_filesystem_permission(client, fs.clone(), true)
+      .await
+      .map_err(|e| e.status)
+  };
+  let denied = Err(StatusCode::FORBIDDEN);
+  let resolved = |interpolation: Interpolation| match interpolation {
+    Interpolation::Enabled { environments } => {
+      environments.into_iter().map(|e| e.0).collect::<Vec<_>>()
+    }
+    other => panic!("expected enabled interpolation, got {other:?}"),
+  };
+
+  let env = environment("imp-app").await;
+  let prod =
+    query::environment::create_environment(CreateEnvironment {
+      parent: Some(env.clone()),
+      name: String::from("prod"),
+      description: String::new(),
+      encryption_key: None,
+    })
+    .await
+    .unwrap()
+    .id;
+  let other_env = environment("imp-other").await;
+  let fs = filesystem("imp-app").await;
+  let other_fs = filesystem("imp-other").await;
+
+  let user =
+    user_client("implied-user", false, vec![String::from("imp-app")])
+      .await;
+  let member = device(&["imp-app"]);
+
+  // The group's namesakes: read, never write, for the user and the
+  // device alike. Nothing else.
+  for client in [&user, &member] {
+    assert_eq!(reads_env(client, &env).await, Ok(()));
+    assert_eq!(reads_fs(client, &fs.id).await, Ok(()));
+    assert_eq!(writes_env(client, &env).await, denied);
+    assert_eq!(writes_fs(client, &fs.id).await, denied);
+    assert_eq!(reads_env(client, &other_env).await, denied);
+    assert_eq!(reads_fs(client, &other_fs.id).await, denied);
+    // Grants flow up, never down: the child stays out of reach.
+    assert_eq!(reads_env(client, &prod).await, denied);
+  }
+
+  // The scoped listings carry them, read only.
+  let listed = list_filesystems_for_client(
+    &user,
+    &[],
+    Page::ALL,
+    Default::default(),
+    None,
+  )
+  .await
+  .unwrap();
+  assert_eq!(
+    listed
+      .iter()
+      .map(|f| (f.id.0.as_str(), f.write))
+      .collect::<Vec<_>>(),
+    [(fs.id.0.as_str(), false)]
+  );
+  let environments = ListEnvironments {
+    terms: vec![String::from("imp-")],
+    parent: None,
+    limit: Some(0),
+    page: None,
+    sort_by: Default::default(),
+    sort_desc: None,
+  }
+  .resolve(&read_args(user.clone()))
+  .await
+  .unwrap();
+  assert_eq!(
+    environments
+      .iter()
+      .map(|e| (e.path.as_str(), e.read, e.write))
+      .collect::<Vec<_>>(),
+    [("imp-app", true, false)]
+  );
+
+  // Interpolation takes the namesake, and refuses the child.
+  assert_eq!(
+    resolved(
+      client_interpolation(
+        &member,
+        true,
+        vec![String::from("imp-app")]
+      )
+      .await
+      .unwrap()
+    ),
+    [env.0.as_str()]
+  );
+  assert_eq!(
+    client_interpolation(
+      &member,
+      true,
+      vec![String::from("imp-app/prod")]
+    )
+    .await
+    .unwrap_err()
+    .status,
+    StatusCode::FORBIDDEN
+  );
+
+  // A group of the child's path reads the child, and through it
+  // what it inherits, but not the parent itself, and no filesystem
+  // (filesystem names hold no `/`).
+  let prod_member = device(&["imp-app/prod"]);
+  assert_eq!(reads_env(&prod_member, &prod).await, Ok(()));
+  assert_eq!(reads_env(&prod_member, &env).await, denied);
+  assert_eq!(reads_fs(&prod_member, &fs.id).await, denied);
+  assert_eq!(
+    resolved(
+      client_interpolation(
+        &prod_member,
+        true,
+        vec![String::from("imp-app/prod")]
+      )
+      .await
+      .unwrap()
+    ),
+    [env.0.clone(), prod.0.clone()]
+  );
+
+  // Exact matches only: another case, a reference spelling (slashes
+  // around the path, the id), or whitespace reach nothing.
+  for group in [
+    String::from("Imp-App"),
+    String::from("/imp-app/"),
+    String::from(" imp-app"),
+    env.0.clone(),
+    fs.id.0.clone(),
+  ] {
+    let client = device(&[group.as_str()]);
+    assert_eq!(reads_env(&client, &env).await, denied, "{group}");
+    assert_eq!(reads_fs(&client, &fs.id).await, denied, "{group}");
+  }
+
+  // The access follows the names: renamed away, the group loses
+  // it; renamed back, it has it again.
+  let rename_env = |name: &str| UpdateEnvironment {
+    id: env.clone(),
+    name: Some(String::from(name)),
+    parent: None,
+    description: None,
+    encryption_key: None,
+  };
+  let rename_fs = |name: &str| UpdateFilesystem {
+    source_environments: None,
+    id: fs.id.clone(),
+    name: Some(String::from(name)),
+    checkpointing: None,
+    interpolation: None,
+    encryption_key: None,
+    provider: None,
+    repo: None,
+    git_ref: None,
+    subpath: None,
+    clear_source: None,
+  };
+  query::environment::update_environment(&rename_env("imp-moved"))
+    .await
+    .unwrap();
+  query::filesystem::update_filesystem(
+    &rename_fs("imp-moved"),
+    SourceChange::Keep,
+  )
+  .await
+  .unwrap();
+  assert_eq!(reads_env(&member, &env).await, denied);
+  assert_eq!(reads_fs(&member, &fs.id).await, denied);
+  // The child moved with its parent: `imp-moved/prod` now.
+  assert_eq!(reads_env(&prod_member, &prod).await, denied);
+  // The new names imply access to their own namesake groups.
+  let moved = device(&["imp-moved", "imp-moved/prod"]);
+  assert_eq!(reads_env(&moved, &env).await, Ok(()));
+  assert_eq!(reads_env(&moved, &prod).await, Ok(()));
+  assert_eq!(reads_fs(&moved, &fs.id).await, Ok(()));
+  query::environment::update_environment(&rename_env("imp-app"))
+    .await
+    .unwrap();
+  query::filesystem::update_filesystem(
+    &rename_fs("imp-app"),
+    SourceChange::Keep,
+  )
+  .await
+  .unwrap();
+  assert_eq!(reads_env(&member, &env).await, Ok(()));
+  assert_eq!(reads_fs(&member, &fs.id).await, Ok(()));
+  assert_eq!(reads_env(&prod_member, &prod).await, Ok(()));
+
+  // Archived rows are not covered (a policy grant outlives the
+  // archive, implied access does not): FORBIDDEN by id, until the
+  // restore brings it back.
+  query::environment::delete_environment(prod.clone())
+    .await
+    .unwrap();
+  query::filesystem::delete_filesystem(fs.id.clone())
+    .await
+    .unwrap();
+  assert_eq!(reads_env(&prod_member, &prod).await, denied);
+  assert_eq!(reads_fs(&member, &fs.id).await, denied);
+  // By id, the archived environment is FORBIDDEN to the client only
+  // implied it, where a policy grant (by id, outliving the archive)
+  // answers the NOT_FOUND of a missing environment.
+  let archive_policy = query::policy::create_policy(CreatePolicy {
+    name: String::from("implied-archive-grant"),
+    enabled: true,
+    groups: Some(vec![String::from("imp-archive-grant")]),
+    filesystems: None,
+    all_filesystems: false,
+    environments: Some(vec![prod.clone()]),
+    all_environments: false,
+    filesystem_write: false,
+    secret_write: false,
+  })
+  .await
+  .unwrap();
+  let by_id = async |client: &Client| {
+    let access = client_secret_access(client).await.unwrap();
+    readable_environment(&access, &prod.0)
+      .await
+      .map(|_| ())
+      .map_err(|e| e.status)
+  };
+  assert_eq!(by_id(&prod_member).await, denied);
+  assert_eq!(
+    by_id(&device(&["imp-archive-grant"])).await,
+    Err(StatusCode::NOT_FOUND)
+  );
+  query::policy::delete_policy(archive_policy.id)
+    .await
+    .unwrap();
+  query::environment::restore_environment(prod.clone())
+    .await
+    .unwrap();
+  query::filesystem::restore_filesystem(fs.id.clone())
+    .await
+    .unwrap();
+  assert_eq!(reads_env(&prod_member, &prod).await, Ok(()));
+  assert_eq!(reads_fs(&member, &fs.id).await, Ok(()));
+
+  // A policy adds write on top, and its removal leaves the read.
+  let policy = query::policy::create_policy(CreatePolicy {
+    name: String::from("implied-writers"),
+    enabled: true,
+    groups: Some(vec![String::from("imp-app")]),
+    filesystems: Some(vec![fs.id.clone()]),
+    all_filesystems: false,
+    environments: Some(vec![env.clone()]),
+    all_environments: false,
+    filesystem_write: true,
+    secret_write: true,
+  })
+  .await
+  .unwrap();
+  assert_eq!(writes_env(&member, &env).await, Ok(()));
+  assert_eq!(writes_fs(&member, &fs.id).await, Ok(()));
+  query::policy::delete_policy(policy.id).await.unwrap();
+  assert_eq!(writes_env(&member, &env).await, denied);
+  assert_eq!(reads_env(&member, &env).await, Ok(()));
+
+  // `disable_implied_group_access`: the policies alone grant.
+  let groups = [String::from("imp-app")];
+  let on = grants_of(&groups, true).await.unwrap();
+  assert!(on.secret_access().can_read(&env));
+  assert!(on.filesystem_access().can_read(&fs.id));
+  let off = grants_of(&groups, false).await.unwrap();
+  assert!(!off.secret_access().can_read(&env));
+  assert!(!off.filesystem_access().can_read(&fs.id));
+
+  for id in [&prod, &env, &other_env] {
+    purge_env(id).await;
+  }
+  purge_fs(&fs.id).await;
+  purge_fs(&other_fs.id).await;
+}

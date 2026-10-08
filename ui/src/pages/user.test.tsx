@@ -1,7 +1,15 @@
 import { installDomShims, renderApp } from "@/test/render";
 import { screen, waitFor } from "@testing-library/react";
 import { Types } from "cicada_client";
-import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import {
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 import UserPage from "./user";
 
 const mocks = vi.hoisted(() => ({
@@ -69,11 +77,11 @@ const WORKLOAD: Types.UserWorkload = {
 beforeAll(installDomShims);
 afterEach(() => vi.clearAllMocks());
 
-function serve(served: Types.UserEntity) {
+function serve(served: Types.UserEntity, { implied = true } = {}) {
   mocks.read.mockImplementation(async (type) => {
     switch (type) {
       case "GetCoreInfo":
-        return { title: "Cicada" };
+        return { title: "Cicada", implied_group_access: implied };
       case "GetUser":
         return served;
       default:
@@ -120,5 +128,39 @@ describe("UserPage", () => {
     expect(
       screen.getByText("Disabled users cannot log in and have no API access."),
     ).toBeInTheDocument();
+  });
+});
+
+describe("UserPage groups", () => {
+  const POLICIES_ONLY =
+    "Add the user to a group to inherit its filesystem and secret access policies.";
+
+  // A title left by an earlier test would pass for this one's.
+  beforeEach(() => {
+    document.title = "";
+  });
+
+  /** Core's info is read: the title follows it, as the implied
+   * group access flag does. */
+  async function coreInfoRead() {
+    await waitFor(() => expect(document.title).toBe("someone | User | Cicada"));
+  }
+
+  it("says a group reads the environment and filesystem named like it", async () => {
+    serve(user({}));
+    renderUser();
+    await coreInfoRead();
+    expect(
+      await screen.findByText(
+        `${POLICIES_ONLY} A group also reads the environment and filesystem named like it.`,
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("names the policies alone while implied group access is disabled", async () => {
+    serve(user({}), { implied: false });
+    renderUser();
+    await coreInfoRead();
+    expect(await screen.findByText(POLICIES_ONLY)).toBeInTheDocument();
   });
 });

@@ -255,12 +255,14 @@ func (r *trustedIssuerResource) Schema(_ context.Context, _ resource.SchemaReque
 							},
 						},
 						"groups": schema.SetAttribute{
-							MarkdownDescription: "The groups the rule's user has, and with them its policies.",
-							ElementType:         types.StringType,
-							Optional:            true,
-							Computed:            true,
-							Default:             setdefault.StaticValue(emptyStringSet()),
-							Validators:          []validator.Set{setvalidator.ValueStringsAre(noSurroundingSpace)},
+							MarkdownDescription: "The groups the rule's user has, and with them the access of " +
+								"their policies and read access to the environment and the filesystem named like " +
+								"each group.",
+							ElementType: types.StringType,
+							Optional:    true,
+							Computed:    true,
+							Default:     setdefault.StaticValue(emptyStringSet()),
+							Validators:  []validator.Set{setvalidator.ValueStringsAre(noSurroundingSpace)},
 						},
 						"admin": schema.BoolAttribute{
 							MarkdownDescription: "Whether the rule's user is an admin. Defaults to `false`.",

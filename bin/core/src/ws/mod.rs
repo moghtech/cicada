@@ -911,7 +911,7 @@ async fn send_message(
 
 /// The filesystems / environments this connection's events filter
 /// by: the declared mounts resolved and intersected with the
-/// device's policies. Never fails — resolution errors just narrow
+/// device's grants (its policies and implied access). Never fails — resolution errors just narrow
 /// the subscription (the periodic reconcile sync stays the
 /// correctness backstop).
 pub(crate) async fn resolve_interest(
@@ -923,8 +923,8 @@ pub(crate) async fn resolve_interest(
 
 /// [resolve_interest], and whether every lookup behind it
 /// succeeded. A failure narrows the interest, which then cannot
-/// tell whether a policy write changed anything
-/// ([events::PolicyChange]).
+/// tell whether an access change altered anything
+/// ([events::AccessChange]).
 pub(crate) async fn resolve_interest_checked(
   client: &Client,
   mounts: &[MountInfo],

@@ -100,7 +100,12 @@ export interface DeviceRecord {
 	 * Disabled devices cannot access any files.
 	 */
 	enabled: boolean;
-	/** The groups to which this device belongs. */
+	/**
+	 * The groups to which this device belongs. They grant the access
+	 * of the enabled policies naming them, and read access to the
+	 * environment and the filesystem named like each of them
+	 * (implied group access).
+	 */
 	groups: string[];
 	/**
 	 * Whether the device's websocket is currently connected to
@@ -406,9 +411,11 @@ export type EnvironmentId = string;
  * Environments form a tree. A child inherits its ancestors: a
  * read of `app/prod` layers `app` first, then `app/prod` (later
  * wins), so the shared secrets live in the parent and the child
- * overrides. Grants flow up, never down: a policy granting
- * `app/prod` reads what it inherits, one granting `app` does not
- * reach `app/prod`.
+ * overrides. Grants flow up, never down: a grant of `app/prod`
+ * reads what it inherits, one of `app` does not reach `app/prod`.
+ * A group reads the environment whose path is its name without a
+ * policy (implied group access, read only): group `app/prod`
+ * reads `app/prod`, group `app` reads `app` alone.
  * 
  * A read layers the requested environments (each expanded to its
  * ancestor chain, root first, each environment kept once where it
@@ -460,7 +467,8 @@ export interface EnvironmentRecord {
 	unrotated_secrets?: U64;
 	/**
 	 * Whether the requesting client can read secrets in the
-	 * environment (granted the environment by policy, or admin).
+	 * environment (granted the environment by policy, in a group of
+	 * the environment's path, or admin).
 	 * Derived per client, read-only.
 	 */
 	read?: boolean;
@@ -1070,7 +1078,11 @@ export type PolicyId = string;
 
 /**
  * Give groups access to filesystems and nodes, and to the
- * secrets of secret environments.
+ * secrets of secret environments. A group also reads the
+ * environment whose path is its name and the filesystem of its
+ * name without a policy (implied group access, unless the Core
+ * config sets `disable_implied_group_access`): policies grant
+ * write access, and access to anything named otherwise.
  */
 export interface PolicyRecord {
 	/** The unique policy id */
@@ -1636,7 +1648,12 @@ export interface UserEntity {
 	totp: boolean;
 	/** Allow external logins to skip 2fa. */
 	external_skip_2fa: boolean;
-	/** The groups to which this user belongs. */
+	/**
+	 * The groups to which this user belongs. They grant the access
+	 * of the enabled policies naming them, and read access to the
+	 * environment and the filesystem named like each of them
+	 * (implied group access).
+	 */
 	groups: string[];
 	/** User has full API access as an administrator. */
 	admin: boolean;
@@ -2260,6 +2277,20 @@ export interface GroupEntity {
 	policies: PolicyId[];
 	/** The onboarding keys with this group attached */
 	onboarding_keys: OnboardingKeyId[];
+	/**
+	 * The environment whose path is the group's name, which the
+	 * group's users and devices read without a policy (implied
+	 * access, read only). Null when there is none, or when the Core
+	 * config sets `disable_implied_group_access`.
+	 */
+	environment?: EnvironmentId;
+	/**
+	 * The filesystem named like the group, which the group's users
+	 * and devices read without a policy (implied access, read
+	 * only). Null when there is none, or when the Core config sets
+	 * `disable_implied_group_access`.
+	 */
+	filesystem?: FilesystemId;
 }
 
 /** Response for [ListGroups]. */
@@ -2685,7 +2716,12 @@ export interface UserListItem {
 	 * Disabled users cannot log in and have no API access.
 	 */
 	enabled: boolean;
-	/** The groups to which this user belongs. */
+	/**
+	 * The groups to which this user belongs. They grant the access
+	 * of the enabled policies naming them, and read access to the
+	 * environment and the filesystem named like each of them
+	 * (implied group access).
+	 */
 	groups: string[];
 	/** User has full API access as an administrator. */
 	admin: boolean;
@@ -3043,7 +3079,7 @@ export interface BatchDeleteNodes {
 	 * to its ancestors first (root first, each environment kept
 	 * once, where it first appears), so a child always wins over
 	 * its ancestors, even one listed after it.
-	 * The client must be granted every environment by policy.
+	 * The client must be granted every environment.
 	 */
 	environments?: string[];
 }
@@ -3234,7 +3270,7 @@ export interface BatchRestoreNodes {
 	 * to its ancestors first (root first, each environment kept
 	 * once, where it first appears), so a child always wins over
 	 * its ancestors, even one listed after it.
-	 * The client must be granted every environment by policy.
+	 * The client must be granted every environment.
 	 */
 	environments?: string[];
 }
@@ -3907,7 +3943,7 @@ export interface CreateNode {
 	 * to its ancestors first (root first, each environment kept
 	 * once, where it first appears), so a child always wins over
 	 * its ancestors, even one listed after it.
-	 * The client must be granted every environment by policy.
+	 * The client must be granted every environment.
 	 */
 	environments?: string[];
 }
@@ -4428,7 +4464,7 @@ export interface DeleteNode {
 	 * to its ancestors first (root first, each environment kept
 	 * once, where it first appears), so a child always wins over
 	 * its ancestors, even one listed after it.
-	 * The client must be granted every environment by policy.
+	 * The client must be granted every environment.
 	 */
 	environments?: string[];
 }
@@ -4572,7 +4608,7 @@ export interface FindNode {
 	 * to its ancestors first (root first, each environment kept
 	 * once, where it first appears), so a child always wins over
 	 * its ancestors, even one listed after it.
-	 * The client must be granted every environment by policy.
+	 * The client must be granted every environment.
 	 */
 	environments?: string[];
 }
@@ -4614,7 +4650,7 @@ export interface FindNodeMetadata {
 	 * to its ancestors first (root first, each environment kept
 	 * once, where it first appears), so a child always wins over
 	 * its ancestors, even one listed after it.
-	 * The client must be granted every environment by policy.
+	 * The client must be granted every environment.
 	 */
 	environments?: string[];
 }
@@ -4638,7 +4674,7 @@ export interface FindNodeWithPath {
 	 * to its ancestors first (root first, each environment kept
 	 * once, where it first appears), so a child always wins over
 	 * its ancestors, even one listed after it.
-	 * The client must be granted every environment by policy.
+	 * The client must be granted every environment.
 	 */
 	environments?: string[];
 }
@@ -4832,13 +4868,19 @@ export interface GetCoreInfoResponse {
 	 * no request is signed for it, and no client needs it.
 	 */
 	public_key: string;
+	/**
+	 * Whether a group reads the environment and the filesystem named
+	 * like it without a policy (implied group access). False when
+	 * the Core config sets `disable_implied_group_access`.
+	 */
+	implied_group_access: boolean;
 }
 
 /**
  * Get counts of active (non archived) resources, for dashboards;
  * cheaper than listing. Users only (devices are refused). The
  * filesystem, file, environment, secret and mapping counts only
- * cover what the client's policies grant. The access counts
+ * cover what the client is granted. The access counts
  * (users, devices, ...) are admin only: null for everyone else.
  * Response: [GetCountsResponse].
  */
@@ -5126,10 +5168,10 @@ export interface GetEnvironmentsFingerprintResponse {
 
 /**
  * Get a specific active filesystem by id or name.
- * FORBIDDEN (403) unless the client may read it: to a client whose
- * policies grant specific filesystems, a reference outside its
- * grants is the same 403 whether or not the filesystem exists (an
- * id it is granted stays a 404 once archived).
+ * FORBIDDEN (403) unless the client may read it: to a client
+ * granted specific filesystems, a reference outside its grants is
+ * the same 403 whether or not the filesystem exists (an id a
+ * policy grants it stays a 404 once archived).
  * Response: [GetFilesystemResponse].
  */
 export interface GetFilesystem {
@@ -5202,7 +5244,7 @@ export interface GetNode {
 	 * to its ancestors first (root first, each environment kept
 	 * once, where it first appears), so a child always wins over
 	 * its ancestors, even one listed after it.
-	 * The client must be granted every environment by policy.
+	 * The client must be granted every environment.
 	 */
 	environments?: string[];
 }
@@ -5447,7 +5489,7 @@ export interface ListApiTokens {
  * User clients only — devices are rejected, like the other
  * cross-kind aggregate reads (Search, GetCounts). Each kind keeps
  * the permission rules of its ListArchived* request: filesystems /
- * nodes / environments / secrets narrow to the client's policies,
+ * nodes / environments / secrets narrow to the client's grants,
  * while the provider and encryption key sections are included only
  * for admins (omitted for everyone else, not an error).
  */
@@ -5638,8 +5680,8 @@ export enum CheckpointSortBy {
  * 
  * Checkpoint history is for users: devices are refused
  * (FORBIDDEN). A user needs read access to the target, a file on a
- * filesystem their policies grant or a secret in an environment
- * they grant (FORBIDDEN otherwise). The history of an archived
+ * filesystem they are granted or a secret in an environment they
+ * are granted (FORBIDDEN otherwise). The history of an archived
  * target (a file on an archived filesystem and a secret in an
  * archived environment included) is served to admins only: to
  * anyone else the target is the 404 of a missing one. Managing
@@ -5798,9 +5840,10 @@ export enum EnvironmentSortBy {
  * List secret environments, each with the calling client's read /
  * write access to it.
  * Lists the active environments the client may read secrets in:
- * every environment for admins, the policy-granted ones for
- * everyone else (`read` is always true on a listed environment,
- * `write` follows the policies). Response: [ListEnvironmentsResponse].
+ * every environment for admins, the granted ones for everyone
+ * else, by policy or implied by a group of the environment's path
+ * (`read` is always true on a listed environment, `write` follows
+ * the policies). Response: [ListEnvironmentsResponse].
  */
 export interface ListEnvironments {
 	/**
@@ -6314,8 +6357,8 @@ export enum SecretMappingSortBy {
 
 /**
  * List secret mappings. Users only (devices are refused).
- * Non-admin users see the mappings of the environments their
- * policies grant, and never those of an archived environment,
+ * Non-admin users see the mappings of the environments they are
+ * granted, and never those of an archived environment,
  * which are served to admins only (as [GetSecretMapping] has it).
  * Response: [ListSecretMappingsResponse].
  */
@@ -6420,7 +6463,7 @@ export enum SecretSortBy {
 /**
  * List secrets. Response: [ListSecretsResponse].
  * Users only (devices are refused). Non admin users only see the
- * environments their policies grant: `environments` is narrowed
+ * environments they are granted: `environments` is narrowed
  * to the granted ones, and an empty `environments` lists the
  * granted ones.
  */
@@ -6612,7 +6655,7 @@ export interface MoveNode {
 	 * to its ancestors first (root first, each environment kept
 	 * once, where it first appears), so a child always wins over
 	 * its ancestors, even one listed after it.
-	 * The client must be granted every environment by policy.
+	 * The client must be granted every environment.
 	 */
 	environments?: string[];
 }
@@ -6770,7 +6813,7 @@ export interface RestoreNode {
 	 * to its ancestors first (root first, each environment kept
 	 * once, where it first appears), so a child always wins over
 	 * its ancestors, even one listed after it.
-	 * The client must be granted every environment by policy.
+	 * The client must be granted every environment.
 	 */
 	environments?: string[];
 }
@@ -7003,7 +7046,7 @@ export interface RotateNodeEnvelopeKey {
 	 * to its ancestors first (root first, each environment kept
 	 * once, where it first appears), so a child always wins over
 	 * its ancestors, even one listed after it.
-	 * The client must be granted every environment by policy.
+	 * The client must be granted every environment.
 	 */
 	environments?: string[];
 }
@@ -8160,7 +8203,7 @@ export interface UpdateNode {
 	 * to its ancestors first (root first, each environment kept
 	 * once, where it first appears), so a child always wins over
 	 * its ancestors, even one listed after it.
-	 * The client must be granted every environment by policy.
+	 * The client must be granted every environment.
 	 */
 	environments?: string[];
 }
@@ -8196,7 +8239,7 @@ export interface UpdateNodeData {
 	 * to its ancestors first (root first, each environment kept
 	 * once, where it first appears), so a child always wins over
 	 * its ancestors, even one listed after it.
-	 * The client must be granted every environment by policy.
+	 * The client must be granted every environment.
 	 */
 	environments?: string[];
 }
@@ -8249,7 +8292,7 @@ export interface UpdateNodeDataBytes {
 	 * to its ancestors first (root first, each environment kept
 	 * once, where it first appears), so a child always wins over
 	 * its ancestors, even one listed after it.
-	 * The client must be granted every environment by policy.
+	 * The client must be granted every environment.
 	 */
 	environments?: string[];
 }
@@ -8697,11 +8740,12 @@ export type ChangeEvent =
 }}
 	/**
 	 * Something that can change what any of the device's mounts
-	 * are served: a policy write that grants or revokes what the
-	 * device's mounts declare (Core sends it only to the devices
-	 * whose resolved interest changed), or a change Core could not
-	 * narrow down (it then errs on the side of resyncing). Treat
-	 * every mount as dirty.
+	 * are served: a write that grants or revokes what the device's
+	 * mounts declare (a policy write, or an environment / filesystem
+	 * create, rename or restore moving a group's implied access;
+	 * Core sends it only to the devices whose resolved interest
+	 * changed), or a change Core could not narrow down (it then errs
+	 * on the side of resyncing). Treat every mount as dirty.
 	 */
 	| { type: "AllChanged", params?: undefined };
 

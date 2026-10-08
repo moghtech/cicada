@@ -389,6 +389,13 @@ export function useSetTitle(more?: string) {
   }, [title]);
 }
 
+/** Whether a group reads the environment and the filesystem named
+ * like it without a policy (implied group access, which Core's
+ * config can disable). False until Core's info has loaded. */
+export function useImpliedGroupAccess(): boolean {
+  return useRead("GetCoreInfo", {}).data?.implied_group_access ?? false;
+}
+
 // ============== SELECTORS ==============
 
 /** The option page size for search driven selector dropdowns. */

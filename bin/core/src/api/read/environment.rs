@@ -21,8 +21,8 @@ impl Resolve<ReadArgs> for ListEnvironments {
     self,
     ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
-    // Non admin clients only see the environments their policies
-    // grant (all of them with `all_environments`): every listed
+    // Non admin clients only see the environments they are granted
+    // (all of them with `all_environments`): every listed
     // environment is readable, write follows the access.
     let access = client_secret_access(client).await?;
     let page = Page::api(self.limit, self.page);
@@ -101,8 +101,8 @@ impl Resolve<ReadArgs> for ListArchivedEnvironments {
     self,
     ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
-    // Non admin clients only see archived environments their
-    // policies grant them.
+    // Non admin clients only see archived environments they are
+    // granted.
     let access = client_secret_access(client).await?;
     let ids =
       access.granted().as_deref().map(ids_uuid).transpose()?;

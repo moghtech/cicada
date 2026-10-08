@@ -4,6 +4,7 @@ import CidrWhitelistInput from "@/components/cidr-whitelist-input";
 import GroupMultiSelector from "@/components/group-multi-selector";
 import LogsSection from "@/components/logs-table";
 import {
+  useImpliedGroupAccess,
   useInvalidate,
   useRead,
   useSetTitle,
@@ -34,6 +35,7 @@ export default function UserPage() {
 
   const client = useUser().data;
   const { data: user, isPending } = useRead("GetUser", { id: _user });
+  const impliedGroupAccess = useImpliedGroupAccess();
 
   const [update, setUpdate] = useLocalStorage({
     key: `${user?.id}-update-v1`,
@@ -186,7 +188,7 @@ export default function UserPage() {
               user.admin
                 ? `This user is ${
                     user.super_admin ? "a super admin" : "an admin"
-                  } with full access. The policies of their groups are listed for reference only.`
+                  } with full access. The access their groups grant is listed for reference only.`
                 : undefined
             }
           />
@@ -258,7 +260,10 @@ export default function UserPage() {
                         description={
                           user.workload
                             ? "The groups of a workload user are set by its workload identity rule, on the trusted issuer."
-                            : "Add the user to a group to inherit its filesystem and secret access policies."
+                            : "Add the user to a group to inherit its filesystem and secret access policies." +
+                              (impliedGroupAccess
+                                ? " A group also reads the environment and filesystem named like it."
+                                : "")
                         }
                       >
                         <GroupMultiSelector

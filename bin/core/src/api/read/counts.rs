@@ -17,8 +17,8 @@ impl Resolve<ReadArgs> for GetCounts {
     // use for instance-wide counts (and count families their
     // reads are refused on).
     client.users_only()?;
-    // Non admin clients only count the filesystems their policies
-    // grant, matching what ListFilesystems shows them — and only
+    // Non admin clients only count the filesystems they are
+    // granted, matching what ListFilesystems shows them — and only
     // the environments, secrets and secret mappings of their
     // granted environments (the mappings of active ones), matching
     // the scoped listings (a global count would be an oracle

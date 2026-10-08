@@ -1,4 +1,5 @@
 import {
+  useImpliedGroupAccess,
   useInvalidate,
   useRead,
   useSetTitle,
@@ -260,6 +261,7 @@ function ChildrenSection({
 }) {
   const inv = useInvalidate();
   const isAdmin = useUser().data?.admin ?? false;
+  const impliedGroupAccess = useImpliedGroupAccess();
 
   const tableKey = "environment-children-table-v1";
   const {
@@ -315,7 +317,12 @@ function ChildrenSection({
     <Section
       title="Children"
       icon={<ICONS.Environment size="1.3rem" />}
-      description={`Environments nested under this one, at ${pathOf(environment)}/<name>. A child inherits this environment's secrets and mappings beneath its own. Policies granting this environment do not reach its children: grant them separately.`}
+      description={
+        `Environments nested under this one, at ${pathOf(environment)}/<name>. A child inherits this environment's secrets and mappings beneath its own. ` +
+        (impliedGroupAccess
+          ? `Policies granting this environment do not reach its children, nor does the group ${pathOf(environment)}: grant them separately. The group named like a child's path reads it without a policy.`
+          : "Policies granting this environment do not reach its children: grant them separately.")
+      }
       mt="md"
       isPending={isPending}
     >
@@ -361,6 +368,7 @@ function Config({
   }) => Promise<unknown>;
   saving: boolean;
 }) {
+  const impliedGroupAccess = useImpliedGroupAccess();
   const [newParent, setNewParent] = useState<string>();
   const [newKey, setNewKey] = useState<string>();
   const unrotated = Number(environment.unrotated_secrets ?? 0);
@@ -384,7 +392,12 @@ function Config({
     <Section
       title="Configuration"
       icon={<ICONS.Config size="1.3rem" />}
-      description="The environment's description, the parent environment this one inherits from (moving it moves its whole subtree, and changes every path in it), and the encryption key every local secret encrypts under (changing it rotates all secrets onto the new key)."
+      description={
+        "The environment's description, the parent environment this one inherits from (moving it moves its whole subtree, and changes every path in it), and the encryption key every local secret encrypts under (changing it rotates all secrets onto the new key)." +
+        (impliedGroupAccess
+          ? " The group named like an environment's path reads it without a policy, so a rename or move changes which groups read this environment and its descendants."
+          : "")
+      }
       mt="md"
     >
       <Stack gap="md">

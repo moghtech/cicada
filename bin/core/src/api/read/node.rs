@@ -273,7 +273,7 @@ impl Resolve<ReadArgs> for ListArchivedNodes {
   ) -> Result<Self::Response, Self::Error> {
     let page = Page::api(self.limit, self.page);
     // Non admin clients only see archived nodes on filesystems
-    // their policies grant them.
+    // they are granted.
     let filesystems = if let Some(filesystem) = self.filesystem {
       ensure_client_filesystem_permission(
         client,

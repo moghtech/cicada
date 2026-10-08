@@ -59,7 +59,8 @@ func (r *deviceResource) Metadata(_ context.Context, req resource.MetadataReques
 func (r *deviceResource) Schema(_ context.Context, _ resource.SchemaRequest, res *resource.SchemaResponse) {
 	res.Schema = schema.Schema{
 		MarkdownDescription: "A Cicada device (a Periphery instance). Devices authenticate with their key pair " +
-			"and receive access to filesystems through the policies of their groups. " +
+			"and receive access to filesystems and secrets through their groups (the access of the groups' " +
+			"policies, and read access to the environment and the filesystem named like each group). " +
 			"Devices are usually onboarded automatically with a `cicada_onboarding_key`; use this resource " +
 			"to register a device with known public keys directly.",
 		Attributes: map[string]schema.Attribute{
@@ -102,12 +103,14 @@ func (r *deviceResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 				Default:             booldefault.StaticBool(true),
 			},
 			"groups": schema.SetAttribute{
-				MarkdownDescription: "The groups the device belongs to.",
-				ElementType:         types.StringType,
-				Optional:            true,
-				Computed:            true,
-				Default:             setdefault.StaticValue(emptyStringSet()),
-				Validators:          groupsValidators(),
+				MarkdownDescription: "The groups the device belongs to. They grant the access of the enabled " +
+					"policies naming them, and read access to the environment and the filesystem named like each " +
+					"of them (implied group access).",
+				ElementType: types.StringType,
+				Optional:    true,
+				Computed:    true,
+				Default:     setdefault.StaticValue(emptyStringSet()),
+				Validators:  groupsValidators(),
 			},
 			"cidr_whitelist": schema.SetAttribute{
 				MarkdownDescription: "Source ip whitelist: CIDR ranges (`10.0.0.0/8`) or bare ips from which " +

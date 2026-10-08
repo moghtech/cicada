@@ -43,10 +43,16 @@ impl WriteRequest {
   ///   an initialization up without an event.
   /// - CreateFilesystem: a new filesystem is empty, and devices
   ///   resolve their mounts at startup; its first node writes emit.
+  ///   The devices it gives implied access to (a group of its name)
+  ///   hear from its resolver, below.
   /// - Policy writes: whether one changes what a device's mounts
   ///   serve takes resolving the device's interest again after the
   ///   write, so the policy resolvers publish their own events
-  ///   ([crate::ws::events::PolicyChange]).
+  ///   ([crate::ws::events::AccessChange]). So do the environment /
+  ///   filesystem creates, renames and restores, for the devices
+  ///   whose implied access they move (a group named like the
+  ///   environment's path, or the filesystem), on top of the
+  ///   events below.
   /// - Writes to an archived filesystem (its nodes included): it
   ///   serves nothing. Its restore alone announces it, reaching the
   ///   devices that mount it (their interest keeps the archived

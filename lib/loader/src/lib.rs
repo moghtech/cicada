@@ -5,9 +5,10 @@
 //! The process authenticates as a Cicada **device** with its own
 //! key pair (generated on first use), onboarding itself with an
 //! onboarding key when Core does not know it yet. From there it is
-//! a device like any other: granted access by policy, listed on the
-//! device page, rotating its key on a schedule or on request,
-//! recovering with a recovery key, receiving change notifications.
+//! a device like any other: granted access through its groups,
+//! listed on the device page, rotating its key on a schedule or on
+//! request, recovering with a recovery key, receiving change
+//! notifications.
 //!
 //! Everything is configured through `CICADA_...` environment
 //! variables, see [config::Env]; the loader is initialized once per

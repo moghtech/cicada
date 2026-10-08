@@ -14,19 +14,31 @@ use mogh_error::AddStatusCodeError as _;
 
 use crate::{
   auth::middleware::Client,
+  config::core_config,
   db::{
     query::{
-      filesystem::list_all_filesystems,
-      policy::list_policies_for_client,
+      filesystem::list_all_filesystems, group::ImpliedGrants,
+      policy::list_grants_for_groups,
     },
     sql::{Page, Purge, Sort},
   },
   encryption::Interpolation,
 };
 
+/// Whether a group reads the environment whose path is its name and
+/// the filesystem of its name without a policy (see
+/// [ImpliedGrants]): unless the Core config sets
+/// `disable_implied_group_access`.
+pub fn implied_group_access() -> bool {
+  !core_config().disable_implied_group_access
+}
+
 /// The filesystems a client can read / write. `None` means every
 /// filesystem: admins, or an enabled policy with `all_filesystems`
-/// (and, for `write`, `filesystem_write` too).
+/// (and, for `write`, `filesystem_write` too). Otherwise `read`
+/// holds what the enabled policies grant and what the client's
+/// groups imply ([ImpliedGrants]), `write` what the policies with
+/// `filesystem_write` grant (implied access is read only).
 pub struct FilesystemAccess {
   pub read: Option<HashSet<String>>,
   pub write: Option<HashSet<String>>,
@@ -69,7 +81,9 @@ impl FilesystemAccess {
   /// [readable_filesystem]): to a client scoped to specific
   /// filesystems, unless it is the id of one the client is granted
   /// (archived since: a purge drops the grant), which tells it
-  /// nothing it does not already know.
+  /// nothing it does not already know. Only a policy grant outlives
+  /// the archive: implied access covers active filesystems alone,
+  /// so an archived one is FORBIDDEN to a client only implied it.
   pub fn hides_missing(&self, reference: &str) -> bool {
     self.read.is_some()
       && !crate::db::sql::maybe_id::<FilesystemId>(reference)
@@ -84,8 +98,8 @@ impl FilesystemAccess {
 /// read, else FORBIDDEN. To a client scoped to specific
 /// filesystems, a filesystem that does not exist is the same
 /// FORBIDDEN as one it is not granted, so it cannot probe which
-/// names exist outside its grants. An id it is granted stays a 404
-/// once archived (see [FilesystemAccess::hides_missing]), and
+/// names exist outside its grants. An id a policy grants it stays a
+/// 404 once archived (see [FilesystemAccess::hides_missing]), and
 /// unscoped clients (admins, `all_filesystems`) see everything
 /// anyway and get the 404. Like [readable_environment].
 pub async fn readable_filesystem(
@@ -117,8 +131,9 @@ pub async fn readable_filesystem(
 
 /// Filesystem access is granted per filesystem. Admins have all
 /// access. Otherwise, reading a filesystem needs an enabled policy
-/// granting it (by list, or `all_filesystems`), and writing needs
-/// one with `filesystem_write` as well.
+/// granting it (by list, or `all_filesystems`) or a group of its
+/// name ([ImpliedGrants]), and writing needs a policy with
+/// `filesystem_write` as well.
 pub async fn client_filesystem_access(
   client: &Client,
 ) -> mogh_error::Result<FilesystemAccess> {
@@ -130,13 +145,12 @@ pub async fn client_filesystem_access(
       write: None,
     });
   }
-  let policies = list_policies_for_client(client).await?;
-  Ok(filesystem_access_from(&policies))
+  Ok(client_grants(client).await?.filesystem_access())
 }
 
-/// Both accesses from one policy listing, for callers needing
-/// filesystem and secret scopes at once (eg. ws interest
-/// resolution).
+/// Both accesses from one resolution of the client's grants, for
+/// callers needing filesystem and secret scopes at once (eg. ws
+/// interest resolution).
 pub async fn client_access(
   client: &Client,
 ) -> mogh_error::Result<(FilesystemAccess, SecretAccess)> {
@@ -154,53 +168,108 @@ pub async fn client_access(
       },
     ));
   }
-  let policies = list_policies_for_client(client).await?;
-  Ok((
-    filesystem_access_from(&policies),
-    secret_access_from(&policies),
-  ))
+  let grants = client_grants(client).await?;
+  Ok((grants.filesystem_access(), grants.secret_access()))
 }
 
-fn filesystem_access_from(
-  policies: &[PolicyRecord],
-) -> FilesystemAccess {
-  FilesystemAccess {
-    read: granted_set(
-      policies.iter(),
-      |p| &p.filesystems,
-      |p| p.all_filesystems,
+/// What a non admin client's groups grant: the enabled policies
+/// naming them, and the read access they imply ([ImpliedGrants]).
+pub(crate) struct Grants {
+  policies: Vec<PolicyRecord>,
+  implied: ImpliedGrants,
+}
+
+impl Grants {
+  pub(crate) fn filesystem_access(&self) -> FilesystemAccess {
+    FilesystemAccess {
+      read: granted_set(
+        self.policies.iter(),
+        |p| &p.filesystems,
+        |p| p.all_filesystems,
+        &self.implied.filesystems,
+      ),
+      // Implied access is read only.
+      write: granted_set(
+        self.policies.iter().filter(|p| p.filesystem_write),
+        |p| &p.filesystems,
+        |p| p.all_filesystems,
+        &[],
+      ),
+    }
+  }
+
+  pub(crate) fn secret_access(&self) -> SecretAccess {
+    SecretAccess {
+      read: granted_set(
+        self.policies.iter(),
+        |p| &p.environments,
+        |p| p.all_environments,
+        &self.implied.environments,
+      ),
+      // Implied access is read only.
+      write: granted_set(
+        self.policies.iter().filter(|p| p.secret_write),
+        |p| &p.environments,
+        |p| p.all_environments,
+        &[],
+      ),
+    }
+  }
+}
+
+/// The groups a client's access derives from (see [Grants]).
+/// Onboarding and recovery key clients have none (FORBIDDEN): they
+/// only onboard / recover a device.
+fn client_groups(client: &Client) -> mogh_error::Result<&[String]> {
+  match client {
+    Client::User(user) => Ok(&user.groups),
+    Client::Device(device) => Ok(&device.groups),
+    Client::OnboardingKey(_) => Err(
+      mogh_error::anyhow::anyhow!(
+        "OnboardingKey clients do not have policies"
+      )
+      .status_code(StatusCode::FORBIDDEN),
     ),
-    write: granted_set(
-      policies.iter().filter(|p| p.filesystem_write),
-      |p| &p.filesystems,
-      |p| p.all_filesystems,
+    Client::RecoveryKey(..) => Err(
+      mogh_error::anyhow::anyhow!(
+        "RecoveryKey clients do not have policies"
+      )
+      .status_code(StatusCode::FORBIDDEN),
     ),
   }
 }
 
-fn secret_access_from(policies: &[PolicyRecord]) -> SecretAccess {
-  SecretAccess {
-    read: granted_set(
-      policies.iter(),
-      |p| &p.environments,
-      |p| p.all_environments,
-    ),
-    write: granted_set(
-      policies.iter().filter(|p| p.secret_write),
-      |p| &p.environments,
-      |p| p.all_environments,
-    ),
-  }
+/// The [Grants] of a non admin client, implied access following the
+/// Core config ([implied_group_access]).
+async fn client_grants(
+  client: &Client,
+) -> mogh_error::Result<Grants> {
+  grants_of(client_groups(client)?, implied_group_access()).await
 }
 
-/// Unions the ids the policies grant, `None` as soon as one of
-/// them grants everything.
+/// The [Grants] of `groups`, the implied half only with `implied`:
+/// [client_grants] with the config flag as a parameter.
+pub(crate) async fn grants_of(
+  groups: &[String],
+  implied: bool,
+) -> mogh_error::Result<Grants> {
+  let (policies, implied) =
+    list_grants_for_groups(groups, implied).await?;
+  Ok(Grants { policies, implied })
+}
+
+/// Unions the ids the policies grant and the `implied` ones, `None`
+/// as soon as one of the policies grants everything.
 fn granted_set<'a, Id: ResourceId + 'a>(
   policies: impl Iterator<Item = &'a PolicyRecord>,
   ids: impl Fn(&'a PolicyRecord) -> &'a Vec<Id>,
   all: impl Fn(&PolicyRecord) -> bool,
+  implied: &[Id],
 ) -> Option<HashSet<String>> {
-  let mut granted = HashSet::new();
+  let mut granted = implied
+    .iter()
+    .map(|id| id.id_str().to_string())
+    .collect::<HashSet<_>>();
   for policy in policies {
     if all(policy) {
       return None;
@@ -211,10 +280,10 @@ fn granted_set<'a, Id: ResourceId + 'a>(
   Some(granted)
 }
 
-/// The filesystems the client's policies grant reads on, for the
-/// surfaces scoped in SQL (the filesystem listing, archived
-/// listings, counts, search): `None` when unscoped (admin /
-/// `all_filesystems`). A shortcut for
+/// The filesystems the client may read (by policy, or implied by
+/// its groups), for the surfaces scoped in SQL (the filesystem
+/// listing, archived listings, counts, search): `None` when
+/// unscoped (admin / `all_filesystems`). A shortcut for
 /// [FilesystemAccess::granted] when nothing else about the access
 /// is needed — otherwise load it once with
 /// [client_filesystem_access].
@@ -224,10 +293,10 @@ pub async fn granted_filesystems(
   Ok(client_filesystem_access(client).await?.granted())
 }
 
-/// The environments the client's policies grant secret reads in,
-/// for the surfaces scoped in SQL (archived listings, secret
-/// mapping listing, counts): `None` when unscoped (admin /
-/// `all_environments`). A shortcut for [SecretAccess::granted]
+/// The environments the client may read secrets in (by policy, or
+/// implied by its groups), for the surfaces scoped in SQL (archived
+/// listings, secret mapping listing, counts): `None` when unscoped
+/// (admin / `all_environments`). A shortcut for [SecretAccess::granted]
 /// when nothing else about the access is needed — otherwise load
 /// it once with [client_secret_access].
 pub async fn granted_environments(
@@ -339,8 +408,8 @@ where
 /// environments (by id or path, see
 /// [crate::db::query::environment::resolve_environment_refs])
 /// resolve to active environment ids (request order kept), the
-/// client must be granted every requested environment by policy,
-/// and each is then expanded to its ancestor chain (root first,
+/// client must be granted every requested environment (by policy,
+/// or implied by a group of its path), and each is then expanded to its ancestor chain (root first,
 /// see [crate::db::query::environment::expand_ids_with_ancestors])
 /// so a child inherits its parents beneath its own secrets.
 ///
@@ -407,6 +476,10 @@ pub async fn client_interpolation(
 /// The environments a client can read / write secrets in. `None`
 /// means every environment: admins, or an enabled policy with
 /// `all_environments` (and, for `write`, `secret_write` too).
+/// Otherwise `read` holds what the enabled policies grant and what
+/// the client's groups imply ([ImpliedGrants]), `write` what the
+/// policies with `secret_write` grant (implied access is read
+/// only).
 pub struct SecretAccess {
   pub read: Option<HashSet<String>>,
   pub write: Option<HashSet<String>>,
@@ -438,7 +511,10 @@ impl SecretAccess {
   /// [readable_environment]): to a client scoped to specific
   /// environments, unless it is the id of one the client is
   /// granted (archived since: a purge drops the grant), which
-  /// tells it nothing it does not already know.
+  /// tells it nothing it does not already know. Only a policy grant
+  /// outlives the archive: implied access covers active
+  /// environments alone, so an archived one is FORBIDDEN to a
+  /// client only implied it.
   pub fn hides_missing(&self, reference: &str) -> bool {
     self.read.is_some()
       && !crate::db::sql::maybe_id::<EnvironmentId>(reference)
@@ -454,8 +530,8 @@ impl SecretAccess {
 /// specific environments, an environment that does not exist is
 /// the same FORBIDDEN as one it is not granted, so it cannot probe
 /// which paths exist outside its grants (as ListEnvironments'
-/// `parent` does not let it). An id it is granted stays a 404 once
-/// archived (see [SecretAccess::hides_missing]), and unscoped
+/// `parent` does not let it). An id a policy grants it stays a 404
+/// once archived (see [SecretAccess::hides_missing]), and unscoped
 /// clients (admins, `all_environments`) see everything anyway and
 /// get the 404.
 pub async fn readable_environment(
@@ -509,8 +585,9 @@ async fn permitted_environment(
 
 /// Secret access is granted per environment. Admins have all access.
 /// Otherwise, reading a secret needs an enabled policy granting the
-/// environment (by list, or `all_environments`), and writing
-/// (create / update / delete) needs one with `secret_write` as well.
+/// environment (by list, or `all_environments`) or a group of the
+/// environment's path ([ImpliedGrants]), and writing (create /
+/// update / delete) needs a policy with `secret_write` as well.
 pub async fn client_secret_access(
   client: &Client,
 ) -> mogh_error::Result<SecretAccess> {
@@ -522,8 +599,7 @@ pub async fn client_secret_access(
       write: None,
     });
   }
-  let policies = list_policies_for_client(client).await?;
-  Ok(secret_access_from(&policies))
+  Ok(client_grants(client).await?.secret_access())
 }
 
 /// Ensures the client can read (or write, with `write = true`)

@@ -1,6 +1,6 @@
 # Access Control
 
-Cicada has a granular access control model to provide clients access only to intended data and capabilities. **Users** and **devices** are assigned **groups**, and **policies** grant groups access to [environments](./secrets.md) and [filesystems](./filesystems.md).
+Cicada has a granular access control model to provide clients access only to intended data and capabilities. **Users** and **devices** are assigned **groups**. A group reads the environment and the filesystem named like it ([implied access](#implied-access)), and **policies** grant groups any [environments](./secrets.md) and [filesystems](./filesystems.md), read only or with write.
 
 ```mermaid
 flowchart LR
@@ -9,6 +9,8 @@ flowchart LR
   G --> P[Policies]
   P -->|"read, filesystem_write"| F[Filesystems]
   P -->|"read, secret_write"| E[Environments and secrets]
+  G -.->|"same name, read"| F
+  G -.->|"same name, read"| E
 ```
 
 ## Users
@@ -136,7 +138,7 @@ A provider sends its stored credential to its endpoint, so an admin allowed to e
 
 A [Cicada secret provider](./secrets.md#cicada-secrets), [filesystem provider](./filesystems.md#cicada-filesystems) or [key provider](./encryption.md#cicada-keys) acts on the remote Core as one of that Core's users, with exactly that user's grants there. Give it a user of its own, able to read what this Core sources and nothing else.
 
-1. **On the remote, create a dedicated user without admin**, in a group of its own, with a policy granting read only (no `secret_write` or `filesystem_write`) on the environments mapped from here (a grant covers what they inherit, so their ancestors' values come along), the filesystems sourced from here, and for a [rendered](./filesystems.md#raw-or-rendered-contents) source the environments it lists. Admins bypass policies, so a provider acting as one could read everything on the remote, and Core logs a warning when it finds one. A user serving a [key provider](./encryption.md#cicada-keys) needs no policy at all: the remote key's [`kms` flag](./encryption.md#serving-as-a-kms) is itself the grant.
+1. **On the remote, create a dedicated user without admin**, in a group of its own, with a policy granting read only (no `secret_write` or `filesystem_write`) on the environments mapped from here (a grant covers what they inherit, so their ancestors' values come along), the filesystems sourced from here, and for a [rendered](./filesystems.md#raw-or-rendered-contents) source the environments it lists. A user needing only one environment, say `app/prod`, can be in the group `app/prod` instead, which reads it with no policy ([implied access](#implied-access)). Admins bypass policies, so a provider acting as one could read everything on the remote, and Core logs a warning when it finds one. A user serving a [key provider](./encryption.md#cicada-keys) needs no policy at all: the remote key's [`kms` flag](./encryption.md#serving-as-a-kms) is itself the grant.
 2. **Pin both to this Core's egress IPs**: set the user's [source IP whitelist](#source-ip-whitelists), and give the key below the same list.
 3. **Sign in to the remote as that user** (it needs a password, or a login provider, for this), open **Profile**, and create one key per provider, so each can be rotated or revoked on its own. An **API key**'s `K_…_K` is the provider's `credential_id` and its `S_…_S` the provider's credential. For a **signing key**, leave `credential_id` empty and either paste the private key the remote shows once into the provider's credential, or, better, generate the pair on this Core's host and register only its public key on the remote, so the private key never crosses the network.
 
@@ -242,15 +244,74 @@ The whitelist is only as trustworthy as the client IP Core sees, so behind a rev
 
 ## Groups
 
-A group is just a name, with nothing to create. Assign the same name to users, devices, onboarding keys, and policies, and it connects them.
+A group is just a name, with nothing to create. Assign the same name to users, devices, onboarding keys, and policies, and it connects them. A group also reads the environment and the filesystem named like it, with no policy ([implied access](#implied-access)).
 
 - Names match exactly, so each group is stored trimmed, and empty or repeated groups are dropped.
-- The Groups page shows every group with what is attached to it.
-- A user's or device's page lists the policies reaching it through its groups, disabled ones flagged, since only enabled policies grant anything.
+- The **Access** section of a user's or device's page lists the environment and filesystem each of its groups reads by name, and the policies reaching it through them, disabled ones flagged since only enabled policies grant anything.
+- `ListGroups` (admins) returns every group in use with its users, devices, policies and onboarding keys, and the `environment` / `filesystem` it reads by name.
+
+### Implied access
+
+A group reads the environment whose path is the group's name and the filesystem of the group's name, without any policy. Users and devices in the group `app1` read the environment `app1` and the filesystem `app1`, so an application whose group, environment and filesystem share one name needs no policy to read them. The match is exact and case sensitive, and covers active environments and filesystems only.
+
+```hcl
+resource "cicada_environment" "app1" {
+  name = "app1"
+}
+
+resource "cicada_filesystem" "app1" {
+  name = "app1"
+}
+
+# No cicada_policy: the devices this key onboards read both.
+resource "cicada_onboarding_key" "app1" {
+  name   = "app1"
+  groups = ["app1"]
+}
+```
+
+| Group | Reads the environment | Reads the filesystem |
+|---|---|---|
+| `app1` | `app1` alone, nothing below it such as `app1/prod` | `app1` |
+| `app1/prod` | `app1/prod`, and through it what it inherits from `app1` | None, since a filesystem name holds no `/` |
+| `App1` | Not `app1`: the match is case sensitive | Not `app1` |
+| `/app1/`, or the id of `app1` (`env_01m0...`) | Not `app1`: a group is never resolved like a reference | Not `app1` |
+
+- **Read only.** It is the read grant a policy's `environments` and `filesystems` lists give, [plaintext values](#a-read-grant-is-a-grant-of-plaintext-values) included: secret reads, env file exports, Vault API reads and interpolation into files, and the filesystem's files. Writing takes a policy with `secret_write` / `filesystem_write`.
+- **On top of policies.** A client holds the union of both. Admins hold everything anyway, and an `all_environments` / `all_filesystems` policy grants every one either way.
+- **Every client.** Users however they authenticate (sessions, API keys and tokens, the Vault API, workload and OIDC users alike), and devices, with the groups an onboarding key gave them.
+- **Pushed to devices.** An environment or filesystem create, rename, reparent or restore that moves a group's implied access re-resolves what each connected device is served, and sends the catch-all [change event](./mounts.md#when-hooks-run) to the devices it changes, as a policy write does.
+- **Redundant policies.** A policy that only repeats it (group `app1`, environment `app1`, filesystem `app1`, no write flag) adds nothing and can be deleted.
+- **In the API.** `ListGroups` entries carry the group's `environment` / `filesystem` ids, `null` when nothing is named like it, and `GetCoreInfo` returns `implied_group_access`.
+
+Setting `disable_implied_group_access` in the Core config takes every grant from policies instead (see [Advanced Setup](./setup/advanced.mdx#implied-group-access)). `ListGroups` then returns `environment` / `filesystem` as `null`, and `GetCoreInfo` answers `implied_group_access: false`.
+
+```toml title="core.config.toml"
+disable_implied_group_access = true   # CICADA_DISABLE_IMPLIED_GROUP_ACCESS, false by default
+```
+
+<details>
+<summary>Group names from an OIDC provider</summary>
+
+- [OIDC group mapping](./setup/advanced.mdx#oidc-group-mapping) copies every group the provider reports onto the user as it is named there, not only the `allowed_groups`, so a provider group named like an environment's path or a filesystem reads it. Whoever creates or names groups at the provider then decides what Cicada grants.
+- Set `disable_implied_group_access` when the provider's group names are not fully under your control.
+- The groups of a [workload identity](./setup/advanced.mdx#workload-identity) rule are set by a super admin or in the Core config, so they reach an environment or filesystem by name only the way any group an admin sets does.
+
+</details>
+
+<details>
+<summary>Renames, restores and archived environments or filesystems</summary>
+
+- Policies grant by id, so a renamed environment keeps its policies. Implied access follows the name instead: renaming or reparenting an environment (which moves the paths of its whole subtree), renaming a filesystem, or a restore that adds the ` (restored)` suffix changes which group reads it.
+- Creating an environment or filesystem named like a group grants that group at once.
+- Only admins create environments and filesystems, rename them or move an environment, and only admins edit groups, an OIDC provider's group mapping aside (above).
+- Archived environments and filesystems are not covered: archiving one ends the access, and a restore brings it back, under the name it is restored with. Meanwhile a client reading it only through its group treats it like any environment or filesystem it is not granted: `403` by id, where a policy grant answers the `404` of a missing one, and absent from that client's [Archive page](./checkpoints.md#the-archive-page).
+
+</details>
 
 ## Policies
 
-A **policy** grants its groups access to resources. Policies are additive: effective access is the union of all enabled policies covering a client's groups, there are no deny rules, and disabling a policy instantly revokes what it granted.
+A **policy** grants its groups access to resources. Policies are additive: effective access is the union of a client's [implied access](#implied-access) and all enabled policies covering its groups, there are no deny rules, and disabling a policy instantly revokes what it granted. A read-only policy granting a group just the environment and the filesystem named like it repeats implied access, so it is not needed.
 
 | Field | Grants |
 |---|---|
@@ -278,14 +339,14 @@ Environment and filesystem records tell each client what it holds: an environmen
 
 ### A read grant is a grant of plaintext values
 
-- A read grant on an environment is a grant of its **plaintext values**, not only of interpolation: a granted client reads the environment's own secrets through `GetSecret` and `FindSecret` (and their info through `GetSecretInfo`). Grant an environment only to groups that may see its values.
+- A read grant on an environment is a grant of its **plaintext values**, not only of interpolation: a granted client reads the environment's own secrets through `GetSecret` and `FindSecret` (and their info through `GetSecretInfo`). Grant an environment, by policy or by naming a group after its path, only to groups that may see its values.
 - What the environment inherits from its ancestors comes through the merged reads: the env file exports, [Vault API](./ecosystem/vault-api.md) reads and interpolation into files, where the environment's own secret wins over an ancestor's of the same name.
 - The secret reads stay with the environment itself, so a grant of `app/prod` alone gets a `403` for `GetSecret` on a secret stored in `app`, and a `404` from `FindSecret` on `app/prod` for a name it only inherits. An ancestor's secret that the child overrides is out of that grant's reach entirely.
 - A filesystem [rendered by another Cicada Core](./filesystems.md#raw-or-rendered-contents) holds that Core's secret values in its files, so a read grant on it grants those values too.
 
 ### Grants and the environment tree
 
-Environments form a [tree](./secrets.md#environments), and grants flow *up* it, never down. `all_environments` covers every environment at any depth.
+Environments form a [tree](./secrets.md#environments), and grants, implied ones included, flow *up* it, never down. `all_environments` covers every environment at any depth.
 
 | Grant | Sees |
 |---|---|
@@ -310,9 +371,9 @@ Everything *not* covered by policies is admin-only, meaning users, devices, poli
 |---|---|---|
 | Admin-only kinds | Admins | Users, devices, policies, onboarding keys, groups (`ListGroups`, like the users, devices and policies it joins), encryption keys, the checkpoint writes, and the full records of instance metadata |
 | [Checkpoint history](./checkpoints.md#reading-checkpoints) | **Users** granted the file's filesystem or the secret's environment | `ListCheckpoints`, `GetCheckpointInfo` and `GetCheckpoint` on that file or secret. Devices get a `403`, even on a grant |
-| [Archived resources](./checkpoints.md#archive) by id | Admins | Archived files, secrets, providers and encryption keys, the files of an archived filesystem, the secrets and secret mappings of an archived environment, and their checkpoints. Everyone else gets the `404` of a missing resource, granted or not, while the [Archive page](./checkpoints.md#the-archive-page) still lists what their policies grant |
+| [Archived resources](./checkpoints.md#archive) by id | Admins | Archived files, secrets, providers and encryption keys, the files of an archived filesystem, the secrets and secret mappings of an archived environment, and their checkpoints. Everyone else gets the `404` of a missing resource, granted or not, while the [Archive page](./checkpoints.md#the-archive-page) still lists what they are granted |
 | Instance metadata (encryption keys, key providers, secret providers, filesystem providers) | Any **user** | Identity and status only, enough to list it and resolve names for a filesystem's key selector or a mapping's provider link. Connection config (endpoints, credential references, key file paths) comes back blank |
-| [Secret mappings](./secrets.md) | Users granted the environment | Mappings follow their environment: a user sees the mappings of environments their policies grant, and those of an archived environment are listed to admins only |
+| [Secret mappings](./secrets.md) | Users granted the environment | Mappings follow their environment: a user sees the mappings of the environments they are granted, and those of an archived environment are listed to admins only |
 | Rendered content | Devices (Periphery) | Interpolated files, environment files, change fingerprints. Never provider topology, secret inventories, checkpoint history, usernames or groups, which are user-only; devices and onboarding keys read no instance metadata at all |
 | A *granted* sourced filesystem's record | Anyone granted that filesystem | Its repo link (provider endpoint + repo path, or the remote Cicada filesystem's page): metadata of an entity the client was explicitly granted, never a credential |
 
@@ -359,4 +420,4 @@ resource "cicada_policy" "prod_operators" {
 }
 ```
 
-Developers edit templates and manage dev secrets (reading what `app/dev` inherits from `app` along the way) but cannot touch `app/prod` values. Production devices, onboarded with a key carrying the `prod-servers` group, deliver fully resolved config but cannot modify anything. Operators rotate prod secrets without any filesystem access, and nobody outside `prod-servers`, `operators`, and admins can read a prod secret. Nobody is granted `app` itself, so its shared values are only ever read through the stages.
+Developers edit templates and manage dev secrets (reading what `app/dev` inherits from `app` along the way) but cannot touch `app/prod` values. Production devices, onboarded with a key carrying the `prod-servers` group, deliver fully resolved config but cannot modify anything. Operators rotate prod secrets without any filesystem access. With no group named `app/prod`, nobody outside `prod-servers`, `operators`, and admins can read a prod secret, and with none named `app`, nobody is granted `app` itself, so its shared values are only ever read through the stages. A group of either name would read that environment through [implied access](#implied-access) (one named `app` the `app` filesystem too), so keep those names out of the groups, or set `disable_implied_group_access`.

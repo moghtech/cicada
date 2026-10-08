@@ -10,6 +10,7 @@ use crate::{
   api::write::{WriteArgs, restore_all_in_tx},
   db::{query, sql::id_uuid},
   names::validate_environment_name,
+  ws::events::AccessChange,
 };
 
 // An environment's name is one segment of its path, which
@@ -18,6 +19,12 @@ use crate::{
 // name rule (not empty, not `.` / `..`, no `/` or NUL) applies,
 // and the separators of the environment list grammars are refused
 // (see validate_environment_name).
+//
+// The path also decides which group reads the environment without
+// a policy (implied access): the creates, renames / reparents and
+// restores tell the devices of the groups whose access they move
+// (AccessChange). An archive needs nothing of it: the archived
+// environment's own change events reach the devices reading it.
 
 impl Resolve<WriteArgs> for CreateEnvironment {
   #[instrument(
@@ -53,6 +60,7 @@ impl Resolve<WriteArgs> for CreateEnvironment {
     }
     let mut created =
       query::environment::create_environment(self).await?;
+    AccessChange::implied_moved(vec![created.path.clone()]).await;
     // The creator is an admin.
     created.read = true;
     created.write = true;
@@ -88,8 +96,17 @@ impl Resolve<WriteArgs> for UpdateEnvironment {
     if let Some(key) = &self.encryption_key {
       crate::encryption::usable_encryption_key(&key.0).await?;
     }
+    // A rename or reparent moves the subtree's paths.
+    let change = if self.name.is_some() || self.parent.is_some() {
+      Some(AccessChange::before_environment(&self.id).await)
+    } else {
+      None
+    };
     let updated =
       query::environment::update_environment(&self).await?;
+    if let Some(change) = change {
+      change.publish_with(vec![updated.path.clone()]).await;
+    }
     // Setting the environment-wide encryption key — even to its
     // current value — rotates every secret still on another key,
     // which also finishes a previously failed partial rotation.
@@ -167,7 +184,10 @@ impl Resolve<WriteArgs> for RestoreEnvironment {
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
-    query::environment::restore_environment(self.id).await
+    let restored =
+      query::environment::restore_environment(self.id).await?;
+    AccessChange::implied_moved(vec![restored.path.clone()]).await;
+    Ok(restored)
   }
 }
 
@@ -204,6 +224,13 @@ impl Resolve<WriteArgs> for BatchRestoreEnvironments {
         .position(|requested| id_uuid(requested).ok() == uuid)
     };
     restored.sort_by_key(|environment| position(&environment.id));
+    AccessChange::implied_moved(
+      restored
+        .iter()
+        .map(|environment| environment.path.clone())
+        .collect(),
+    )
+    .await;
     Ok(restored)
   }
 }

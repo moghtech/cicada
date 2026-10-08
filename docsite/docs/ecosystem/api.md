@@ -412,7 +412,7 @@ curl https://cicada.example.com/read/GetActivity \
 | Request | Returns | Notes |
 |---|---|---|
 | `Search` | Names across every kind at once for one `keyword`, narrowed to what the client may see | The keyword's whitespace separated terms shorter than 3 characters are ignored, since no name index can serve them, so a keyword without a longer term finds nothing. Environments match by path and rank by it, so a full path finds that environment first. Scoped to granted filesystems (filesystems, nodes) and granted environments (environments, secrets, mappings) before the per-kind limit. Archived parents hide their children, as in `ListSecrets` and `GetCounts`. The admin-only kinds (policies, devices, onboarding keys, users by username) come back for admins and empty for everyone else |
-| `GetCounts` | Counts of active resources, for dashboards | Filesystem, file, environment, secret and mapping counts cover only what the client's policies grant. The `access` counts (users, devices and live connections, onboarding keys, policies, api keys, signing keys) are admin only, null otherwise |
+| `GetCounts` | Counts of active resources, for dashboards | Filesystem, file, environment, secret and mapping counts cover only what the client is granted. The `access` counts (users, devices and live connections, onboarding keys, policies, api keys, signing keys) are admin only, null otherwise |
 | `GetActivity` | A per-day series of successful reads, successful writes and failed requests, plus the busiest actors, methods, filesystems and environments | Admin only. `days` defaults to 7 (up to 90), `timezone` is an IANA zone (default UTC, an unknown zone a `400`), `top` is the length of each ranking (default 10, up to 100). A file's requests count for its filesystem; a secret's requests, and file reads interpolated with an environment, for the environment. Figures count audit records: deduped reads count as their `count`, and a request recorded against several resources once per resource |
 
 ### Devices and keys
@@ -547,12 +547,30 @@ curl https://cicada.example.com/auth/manage/CreateTrustedIssuer \
 | `UpdateTrustedIssuer` | Also applies the issuer's rules to their users: a removed rule's user is deleted, a disabled rule's user disabled, and with a disabled issuer all of them (see [Workload identity](../setup/advanced.mdx#workload-identity)). An update answered with an error may already be in effect, since the auth server stores the issuer before its last step, so read it back before retrying |
 | Workload users | A workload user's `groups`, `admin` and `enabled` are its rule's, and `UpdateUser` refuses them (and `super_admin`) with `400` |
 
+### Groups
+
+`ListGroups` returns every group in use with what it connects: the users, devices, policies and onboarding keys naming it, and the environment and filesystem it reads by [implied access](../access-control.md#implied-access). It is admin only, like the users, devices and policies it joins.
+
+```bash
+curl https://cicada.example.com/read/ListGroups \
+  --header "Content-Type: application/json" \
+  --header "X-Api-Key: your_api_key" \
+  --header "X-Api-Secret: your_api_secret" \
+  --data '{ "terms": ["app1"] }'
+# => [{ "name": "app1", "users": [], "devices": ["dev_..."], "policies": [],
+#       "onboarding_keys": ["onbkey_..."], "environment": "env_...", "filesystem": "fs_..." },
+#     { "name": "app1/prod", ..., "environment": "env_...", "filesystem": null }]
+```
+
+- `environment` is the id of the active environment whose path is the group's name, and `filesystem` the id of the active filesystem of its name, each `null` when there is none.
+- With [`disable_implied_group_access`](../setup/advanced.mdx#implied-group-access) set, both are always `null`, and `GetCoreInfo` returns `implied_group_access: false` (`true` otherwise).
+
 ### Who may call what
 
 | Level | Requests | Otherwise |
 |---|---|---|
 | User only | `Search`, `GetCounts`, `ListArchive`, `ListSecrets`, `GetSecretInfo`, `GetUsername`, `WrapKey` / `UnwrapKey`, the caller's own `ListApiKeys`, `ListApiTokens` and `ListSigningKeys`, the instance-metadata reads (encryption keys, the secret, filesystem and key provider reads, and the secret mapping reads), and the checkpoint reads (`ListCheckpoints`, `GetCheckpointInfo`, `GetCheckpoint`, which also take read access to the file or secret) | Device and onboarding-key clients get a `403` |
-| Admin only (reads) | The user, device, onboarding key, recovery key and policy reads (`ListUsers` / `GetUser`, `ListDevices` / `GetDevice`, `ListOnboardingKeys` / `GetOnboardingKey`, `ListRecoveryKeys`, `ListPolicies` / `GetPolicy`), `GetEncryptionKeyUsage`, the archive listings of providers and encryption keys (`ListArchivedSecretProviders`, `ListArchivedFilesystemProviders`, `ListArchivedKeyProviders`, `ListArchivedEncryptionKeys`), `ListGroups`, `ListLogs`, `GetActivity` | `403` |
+| Admin only (reads) | The user, device, onboarding key, recovery key and policy reads (`ListUsers` / `GetUser`, `ListDevices` / `GetDevice`, `ListOnboardingKeys` / `GetOnboardingKey`, `ListRecoveryKeys`, `ListPolicies` / `GetPolicy`), `GetEncryptionKeyUsage`, the archive listings of providers and encryption keys (`ListArchivedSecretProviders`, `ListArchivedFilesystemProviders`, `ListArchivedKeyProviders`, `ListArchivedEncryptionKeys`), [`ListGroups`](#groups), `ListLogs`, `GetActivity` | `403` |
 | Admin only (writes) | Managing users, devices, onboarding keys, recovery keys, policies, environments, encryption keys, secret, filesystem and key providers, and secret mappings, `SendDeviceCommand`, `CreateFilesystem`, `RefreshFilesystem`, the source and `encryption_key` fields of `UpdateFilesystem` and a filesystem rename (its `name`, since devices mount filesystems by name), the checkpoint writes, and the permanent delete (the second delete) of a filesystem, file or secret, which batch deletes by anyone else leave out. `CreateDevice` also takes an onboarding key, and some fields take a super admin (host paths, the app and `kms` flags, the admin flags), as each request's docs say | `403` |
 | Super admin only | `ListLoginProviders` and `ListTrustedIssuers`, which carry the providers' and issuers' configuration (`GetEncryptionKeyUsage` hands admins the login providers without it) | `403` |
 
@@ -672,8 +690,8 @@ The status codes follow one convention across the whole API.
 - A non-admin on an admin-only request, or an admin on a write only a super admin may make: user flags, the [app key](../encryption.md#app-secrets) and the keys and key providers guarding the login providers' client secrets, a super admin's API keys and signing keys, [paths on the Core host](../access-control.md#paths-on-the-core-host).
 - A device on a [user-only](#who-may-call-what) request, an API key or signing key on an account request of `/auth/manage`, a device, onboarding or recovery key on `/auth/manage` at all, or a disabled device.
 - A request from outside a source IP whitelist (except a password login's, a `401`).
-- On the requests that address an environment for its secrets (`GetEnvironment`, `FindSecret`, the env file, secrets and fingerprint reads, interpolated reads, and the secret writes), a client whose policies grant specific environments gets it for any environment outside its grants whether or not that environment exists, so it cannot probe paths it is not granted.
-- Likewise on the requests that address a filesystem (`GetFilesystem` by id or name, and the reads and writes of its files), a client whose policies grant specific filesystems gets it for any filesystem outside its grants whether or not that filesystem exists.
+- On the requests that address an environment for its secrets (`GetEnvironment`, `FindSecret`, the env file, secrets and fingerprint reads, interpolated reads, and the secret writes), a client granted specific environments, rather than all of them, gets it for any environment outside its grants whether or not that environment exists, so it cannot probe paths it is not granted.
+- Likewise on the requests that address a filesystem (`GetFilesystem` by id or name, and the reads and writes of its files), a client granted specific filesystems gets it for any filesystem outside its grants whether or not that filesystem exists.
 
 **`409`**
 

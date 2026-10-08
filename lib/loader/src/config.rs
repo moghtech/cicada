@@ -109,7 +109,7 @@ pub struct Env {
   /// functions use when given none, in order (later environments
   /// win on secret name collisions), separated with `,` or `+`
   /// like Periphery's `env=` (Core refuses both in environment
-  /// names). The device must be granted them by policy. Default:
+  /// names). The device must be granted them. Default:
   /// none.
   ///
   /// Periphery reads a variable of the same name as environment

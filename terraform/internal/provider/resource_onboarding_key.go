@@ -153,12 +153,14 @@ func (r *onboardingKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"groups": schema.SetAttribute{
-				MarkdownDescription: "Groups given to devices onboarded with this key.",
-				ElementType:         types.StringType,
-				Optional:            true,
-				Computed:            true,
-				Default:             setdefault.StaticValue(emptyStringSet()),
-				Validators:          groupsValidators(),
+				MarkdownDescription: "Groups given to devices onboarded with this key, and with them the access " +
+					"of the groups' policies and read access to the environment and the filesystem named like each " +
+					"group.",
+				ElementType: types.StringType,
+				Optional:    true,
+				Computed:    true,
+				Default:     setdefault.StaticValue(emptyStringSet()),
+				Validators:  groupsValidators(),
 			},
 			"cidr_whitelist": schema.SetAttribute{
 				MarkdownDescription: "Source ip whitelist: CIDR ranges (`10.0.0.0/8`) or bare ips from which " +

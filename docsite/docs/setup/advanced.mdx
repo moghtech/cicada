@@ -110,6 +110,10 @@ The mapping happens at login time, so a change at the provider reaches Cicada on
 
 Unlinking the login, or deleting a stored provider, takes away what it mapped: the groups it put on the user, and the admin flag if the provider had the user in its admin groups (unless another of the user's logins does too, or the user is a super admin). Deleting a compromised provider therefore revokes what it handed out.
 
+:::warning
+The mapping copies every group the provider reports as it is named there, and a group named like an environment's path or a filesystem reads it with no policy ([implied access](../access-control.md#implied-access)). Unless the provider's group names are fully under your control, set [`disable_implied_group_access`](#implied-group-access) to take every grant from policies.
+:::
+
 ### Stored login providers
 
 Any number of further OIDC / GitHub / Google providers can be stored on the database, next to the read-only ones from the config. **Super admins** manage them on the sidebar's **Login** page (each provider has its own page, with its redirect URI, configuration and the [logins](../audit-logs.md) through it), with the [Terraform provider](../ecosystem/terraform.md)'s `cicada_login_provider`, or over the auth API. Only super admins, since a login provider can sign users up and, through `admin_groups`, make them admins.
@@ -345,7 +349,7 @@ A rule has to identify the workload. A pattern of only `*` matches any value, an
 
 #### The rule's user
 
-Each rule acts as **its own user**, `workload-<rule name>`, created on the rule's first use. [Policies](../access-control.md) grant a workload access through its groups like anyone else, and the audit log names it.
+Each rule acts as **its own user**, `workload-<rule name>`, created on the rule's first use. Its groups grant a workload access like anyone else's, through [policies](../access-control.md#policies) and [implied access](../access-control.md#implied-access), and the audit log names it.
 
 | Aspect | Behavior |
 |---|---|
@@ -746,6 +750,16 @@ Both Core and Periphery log their sanitized resolved config on startup, useful f
 - Core takes a `traceparent` from devices only, so user sessions and API key callers cannot choose which trace its spans join. Core's write API spans carry the operator and addressed resource, never secret material.
 - The tracing backend lists the spans under `logging.opentelemetry_service_name`, so give each deployment its own name to tell them apart.
 - Each option has its variable: `CICADA_LOGGING_` and the option's name in capitals (`CICADA_LOGGING_PRETTY`, `CICADA_LOGGING_OPENTELEMETRY_SERVICE_NAME`).
+
+## Implied group access
+
+A group reads the environment whose path is its name and the filesystem of its name with no policy ([implied access](../access-control.md#implied-access)): users and devices in the group `app1` read the environment `app1` and the filesystem `app1`. It is on by default.
+
+```toml title="core.config.toml"
+disable_implied_group_access = false   # CICADA_DISABLE_IMPLIED_GROUP_ACCESS
+```
+
+Set `disable_implied_group_access = true` to take every grant from policies, for example when group names come from an OIDC provider's [`groups_claim`](#oidc-group-mapping), which copies them as the provider names them, or are otherwise not fully under your control. The groups of [workload identity](#workload-identity) rules need no such care: super admins or this config set them, like any group an admin sets. `GetCoreInfo` reports the setting as `implied_group_access`, `false` when it is disabled.
 
 ## Audit logs
 

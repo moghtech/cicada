@@ -79,9 +79,9 @@ const FeatureList: FeatureItem[] = [
     to: "/docs/access-control",
     description: (
       <>
-        Policies grant groups of users and devices access to specific
-        filesystems and secret environments, read-only or read-write.
-        Disable a device to cut its access instantly.
+        Groups of users and devices read the filesystem and secret
+        environment of their own name, and policies grant them any others,
+        read-only or read-write. Disable a device to cut its access instantly.
       </>
     ),
   },

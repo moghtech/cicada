@@ -30,8 +30,8 @@ use crate::{
 pub fn list_secret_mappings() {}
 
 /// List secret mappings. Users only (devices are refused).
-/// Non-admin users see the mappings of the environments their
-/// policies grant, and never those of an archived environment,
+/// Non-admin users see the mappings of the environments they are
+/// granted, and never those of an archived environment,
 /// which are served to admins only (as [GetSecretMapping] has it).
 /// Response: [ListSecretMappingsResponse].
 #[typeshare]

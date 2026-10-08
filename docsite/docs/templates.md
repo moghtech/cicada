@@ -53,7 +53,7 @@ filesystems = ["app|env=app/prod"]
 Two things must both be true for a secret to resolve.
 
 1. The environment is listed in the mount's `env=` parameter, or is an ancestor of one that is.
-2. The device is granted the listed environment by a [policy](./access-control.md) (a grant on `app/prod` covers what it inherits from `app`).
+2. The device is granted the listed environment, by a [policy](./access-control.md#policies) or through a group named like its path ([implied access](./access-control.md#implied-access)). A grant on `app/prod` covers what it inherits from `app`.
 
 ## Missing secrets
 

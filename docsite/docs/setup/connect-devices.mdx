@@ -7,7 +7,7 @@ A **device** is any machine running the Cicada **Periphery** agent. It authentic
 Rather than registering every device by hand, create an **onboarding key** on the UI's Onboarding Keys page (admin only). Devices presenting it register themselves on first start.
 
 - The key is shown **once** at creation. Save it then.
-- Devices onboarded with the key take the key's **groups**, which is what ties them to [policies](../access-control.md): set the groups on the key and every device it onboards comes up with the right access.
+- Devices onboarded with the key take the key's **groups**, which is what ties them to [policies](../access-control.md#policies) and to the environment and filesystem named like each group ([implied access](../access-control.md#implied-access)): set the groups on the key and every device it onboards comes up with the right access.
 - Keys take an expiry (1 day, 7 days, 30 days, or never), can be restricted to [source IPs](../access-control.md#source-ip-whitelists), and can be disabled or deleted at any time. They are reusable until then, and can only ever register devices.
 - A key can set a **device key max age**, which every device it onboards gets, so their keys [expire](#key-expiry) unless rotated.
 - Instead of generating one, the dialog takes a **pre-existing key**, such as one already deployed to machines: an Ed25519 private key (base64 PKCS#8 or PEM, as `openssl genpkey -algorithm ed25519` writes it), or a value of 32 characters or fewer. Such a value is used as the private key itself (the 32 byte seed, zero padded), without any key derivation, so only a random value is safe: a chosen phrase can be brute forced from the public key. A value Core cannot use as a key is refused with `400`.
@@ -181,7 +181,7 @@ Bind mounting a FUSE mount into a container is fragile: a Periphery restart recr
 
 ## Managing devices
 
-Devices appear on the UI's Devices page. Disabling one instantly cuts off all file access and closes its live connection, and its groups can be edited to change what its policies grant. A deleted device must re-onboard before connecting again. Keep the device's clock synchronized (NTP), since every signed request carries a timestamp.
+Devices appear on the UI's Devices page. Disabling one instantly cuts off all file access and closes its live connection, and its groups can be edited to change what it is [granted](../access-control.md#groups). A deleted device must re-onboard before connecting again. Keep the device's clock synchronized (NTP), since every signed request carries a timestamp.
 
 | Core's answer | Meaning | Periphery does |
 |---|---|---|

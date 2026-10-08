@@ -64,10 +64,14 @@ func (r *policyResource) Metadata(_ context.Context, req resource.MetadataReques
 func (r *policyResource) Schema(_ context.Context, _ resource.SchemaRequest, res *resource.SchemaResponse) {
 	res.Schema = schema.Schema{
 		MarkdownDescription: "A Cicada access policy. Policies grant groups (of users and devices) access to " +
-			"filesystems and to secret environments.\n\n" +
+			"filesystems and to secret environments. A group already reads the environment whose `path` is " +
+			"its name and the filesystem of its name without a policy (implied group access, unless the Core " +
+			"config sets `disable_implied_group_access`): a policy grants write access, and access to " +
+			"anything named otherwise.\n\n" +
 			"~> An environment grant is a read grant on the secrets' **values**, not only their use in " +
 			"interpolation: the groups can read each secret through the secret reads, env file exports and " +
-			"the Vault compatible API. `secret_write` adds create / update / delete.",
+			"the Vault compatible API. `secret_write` adds create / update / delete. Implied group access " +
+			"reads the values too.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				MarkdownDescription: "The policy id (`policy_...`).",

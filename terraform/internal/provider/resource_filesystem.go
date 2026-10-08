@@ -91,7 +91,8 @@ func (r *filesystemResource) Metadata(_ context.Context, req resource.MetadataRe
 func (r *filesystemResource) Schema(_ context.Context, _ resource.SchemaRequest, res *resource.SchemaResponse) {
 	res.Schema = schema.Schema{
 		MarkdownDescription: "A Cicada filesystem. Files and folders (`cicada_node`) live inside a filesystem, " +
-			"and policies grant groups access to it. Set `filesystem_provider` + `repo` to populate the filesystem " +
+			"and policies grant groups access to it (the group named like the filesystem reads it without a " +
+			"policy). Set `filesystem_provider` + `repo` to populate the filesystem " +
 			"from a git repository, or from a filesystem on another Cicada Core, instead of managing nodes " +
 			"by hand.\n\n~> Destroying a filesystem archives it " +
 			"(restorable in the Cicada UI); purging it from the Archive page (or deleting it again through " +
@@ -105,7 +106,8 @@ func (r *filesystemResource) Schema(_ context.Context, _ resource.SchemaRequest,
 			"name": schema.StringAttribute{
 				MarkdownDescription: "The name of the filesystem. Must be unique. At most 255 bytes. Devices mount " +
 					"the filesystem by name, so renaming it moves the mount on every device and takes an admin key " +
-					"(`403` otherwise).",
+					"(`403` otherwise). A rename also changes which group reads the filesystem without a policy " +
+					"(the group named like it).",
 				Required:   true,
 				Validators: []validator.String{noSurroundingSpace, maxBytes(maxNameBytes), filesystemNameRules},
 			},

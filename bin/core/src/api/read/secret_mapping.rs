@@ -20,7 +20,7 @@ impl Resolve<ReadArgs> for ListSecretMappings {
   ) -> Result<Self::Response, Self::Error> {
     client.users_only()?;
     // Mappings hang off environments: non-admins see exactly the
-    // mappings of environments their policies grant, scoped in
+    // mappings of environments they are granted, scoped in
     // SQL before paging and terms. Those of an archived
     // environment are the archive's (they go with its purge), so
     // admins only, as GetSecretMapping has it.

@@ -31,6 +31,7 @@ use crate::{
   permission::{
     ensure_client_filesystem_permission, filter_permitted, purge_mode,
   },
+  ws::events::AccessChange,
 };
 
 /// The source's provider, which must be active to source from.
@@ -296,16 +297,19 @@ impl Resolve<WriteArgs> for CreateFilesystem {
     // No lock needed around the insert: a provider sync running
     // concurrently read its sources before this filesystem
     // existed, and the immediate sync below serializes normally.
-    let created = query::filesystem::create_filesystem(self).await?;
+    let mut created =
+      query::filesystem::create_filesystem(self).await?;
     if sourced {
       // Populate right away. Failures land in the source status
       // of the returned record rather than failing the (already
       // verified) create.
       let _ = sync_filesystem(&created.id).await;
-      return query::filesystem::get_filesystem(created.id.0)
-        .await
-        .map(written);
+      created =
+        query::filesystem::get_filesystem(created.id.0).await?;
     }
+    // A group of its name reads it (implied access): after the first
+    // sync, so its devices find the files in place.
+    AccessChange::implied_moved(vec![created.name.clone()]).await;
     Ok(written(created))
   }
 }
@@ -510,6 +514,14 @@ impl Resolve<WriteArgs> for UpdateFilesystem {
     } else {
       SourceChange::Keep
     };
+    // A rename moves which group reads the filesystem (implied
+    // access, a group of its name).
+    let access = match &self.name {
+      Some(_) => {
+        Some(AccessChange::before_filesystem(&self.id).await)
+      }
+      None => None,
+    };
     let updated = if matches!(change, SourceChange::Keep)
       && !clear_source
     {
@@ -567,6 +579,9 @@ impl Resolve<WriteArgs> for UpdateFilesystem {
         updated
       }
     };
+    if let Some(access) = access {
+      access.publish_with(vec![updated.name.clone()]).await;
+    }
     // Setting the filesystem-wide encryption key — even to its
     // current value — rotates every node still on another key,
     // which also finishes a previously failed partial rotation.
@@ -724,9 +739,12 @@ impl Resolve<WriteArgs> for RestoreFilesystem {
       true,
     )
     .await?;
-    query::filesystem::restore_filesystem(self.id)
-      .await
-      .map(written)
+    let restored =
+      query::filesystem::restore_filesystem(self.id).await?;
+    // A group of its name reads it again (implied access), under
+    // its restored name.
+    AccessChange::implied_moved(vec![restored.name.clone()]).await;
+    Ok(written(restored))
   }
 }
 
@@ -746,11 +764,18 @@ impl Resolve<WriteArgs> for BatchRestoreFilesystems {
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     let ids = permitted_filesystem_ids(client, self.ids).await?;
-    restore_all_in_tx(ids, |tx, id| {
+    let restored = restore_all_in_tx(ids, |tx, id| {
       Box::pin(query::filesystem::restore_filesystem_on(tx, id))
     })
-    .await
-    .map(all_written)
+    .await?;
+    AccessChange::implied_moved(
+      restored
+        .iter()
+        .map(|filesystem| filesystem.name.clone())
+        .collect(),
+    )
+    .await;
+    Ok(all_written(restored))
   }
 }
 

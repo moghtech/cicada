@@ -365,9 +365,9 @@ pub(super) async fn ws_interest_suite() {
     .await
     .unwrap();
 
-  // Onboarding keys have no policies (list_policies_for_client is
-  // FORBIDDEN for them): the resolution never fails, it yields
-  // the empty interest.
+  // Onboarding keys have no grants (their access resolution is
+  // FORBIDDEN): the resolution never fails, it yields the empty
+  // interest.
   let onboarding_record =
     query::onboarding_key::create_onboarding_key(
       query::onboarding_key::CreateOnboardingKeyQuery {
@@ -419,13 +419,15 @@ pub(super) async fn ws_interest_suite() {
   // What policy writes and filesystem restores send the devices
   // whose interest they change.
   ws_policy_change_suite().await;
+  // What the writes moving a group's implied access send them.
+  ws_implied_access_suite().await;
 }
 
 /// Which connected devices a write's events reach when it changes
 /// what they are permitted rather than what they are served, over
 /// the write dispatch (events computed, write resolved, events
 /// published):
-/// - A policy write ([crate::ws::events::PolicyChange]) sends the
+/// - A policy write ([crate::ws::events::AccessChange]) sends the
 ///   catch-all event only to the devices whose mounts it grants or
 ///   revokes a filesystem or environment for, never to a device
 ///   outside the policy's groups (before or after the write), nor
@@ -691,7 +693,7 @@ async fn ws_policy_change_suite() {
   // before the write revoking its mount: its connect-time interest
   // (and its reconnect sync) predate the revoke, so it gets the
   // event with the devices resolved before the write.
-  let change = events::PolicyChange::before(
+  let change = events::AccessChange::before(
     std::slice::from_ref(&policy.id),
     &[],
   )
@@ -711,7 +713,7 @@ async fn ws_policy_change_suite() {
 
   // Device c reconnects after the write granting its mount back
   // committed: its connect-time interest has the grant already.
-  let change = events::PolicyChange::before(
+  let change = events::AccessChange::before(
     std::slice::from_ref(&policy.id),
     &[],
   )
@@ -733,7 +735,7 @@ async fn ws_policy_change_suite() {
   // before the write revoking fs_b: served the same by the
   // declaration resolved before the write, but not by the one it
   // holds.
-  let change = events::PolicyChange::before(
+  let change = events::AccessChange::before(
     std::slice::from_ref(&policy.id),
     &[],
   )
@@ -831,6 +833,326 @@ async fn ws_policy_change_suite() {
   purge_fs(&fs_b.id).await;
   purge_env(&env_a).await;
   purge_env(&env_other).await;
+}
+
+/// What the environment / filesystem writes moving a group's
+/// implied access ([crate::ws::events::AccessChange]) send the
+/// connected devices, over the write dispatch: the catch-all event
+/// to the devices of a group named like the environment's path or
+/// the filesystem (before the write, or after it) whose mounts it
+/// changes, never to the devices of other groups, nor to one whose
+/// mounts are served the same.
+async fn ws_implied_access_suite() {
+  use cicada_client::api::{
+    write::{
+      BatchRestoreEnvironments, CreateDevice, CreateFilesystem,
+      DeleteEnvironment, DeleteFilesystem, RestoreFilesystem,
+      UpdateEnvironment, UpdateFilesystem,
+    },
+    ws::{ChangeEvent, MountInfo, MountKind},
+  };
+
+  use crate::{
+    api::write::WriteRequest,
+    auth::middleware::Client,
+    ws::{
+      registry::{self, DeviceConnection},
+      resolve_interest,
+    },
+  };
+
+  let admin = user_client("ws-implied-admin", true, Vec::new()).await;
+  let dispatch = async |request: WriteRequest| {
+    crate::api::write::dispatch(
+      request,
+      admin.clone(),
+      TEST_IP,
+      None,
+      None,
+      None,
+    )
+    .await
+    .unwrap();
+  };
+  let device = |name: &str, group: &str| {
+    query::device::create_device(CreateDevice {
+      name: format!("ws-implied-{name}"),
+      public_keys: vec![test_public_key(&format!(
+        "ws-implied-{name}-pk"
+      ))],
+      enabled: true,
+      groups: vec![String::from(group)],
+      cidr_whitelist: Vec::new(),
+      key_max_age_secs: 0,
+    })
+  };
+  // The filesystem `ws-imp`, interpolating the environment
+  // `ws-imp`.
+  let mounts = || {
+    vec![MountInfo {
+      filesystem: Some(String::from("ws-imp")),
+      environments: vec![String::from("ws-imp")],
+      kind: MountKind::Fuse,
+      mountpoint: String::from("/run/cicada/ws-imp"),
+      rw: false,
+    }]
+  };
+  let connect =
+    async |record: cicada_client::entities::device::DeviceRecord,
+           mounts: Vec<MountInfo>| {
+      let interest =
+        resolve_interest(&Client::Device(record.clone()), &mounts)
+          .await;
+      // No writer task drains the events: they stay pending.
+      let (outbound, _) = tokio::sync::mpsc::channel(8);
+      let conn = DeviceConnection::new(
+        record,
+        String::from("ws-implied-pk"),
+        None,
+        TEST_IP,
+        String::from("test"),
+        None,
+        mounts,
+        interest,
+        outbound,
+      );
+      registry::insert(conn.clone());
+      conn
+    };
+  let pending = |conn: &DeviceConnection| {
+    registry::lock(&conn.pending_events).drain()
+  };
+  // What the periodic recheck does: the stored interest resolved
+  // again, silently.
+  let recheck = async |conn: &DeviceConnection| {
+    let mounts = registry::lock(&conn.mounts).clone();
+    let interest =
+      resolve_interest(&Client::Device(conn.device.clone()), &mounts)
+        .await;
+    *registry::lock(&conn.interest) = interest;
+  };
+  let all = vec![ChangeEvent::AllChanged];
+  // The creates go through their resolvers, which take a usable
+  // key.
+  let key = seeded_memory_key("ws-implied-key", 91).await;
+
+  // Device a's group is named like its mounts, device b's is not
+  // (it mounts the same, ungranted), device c's group is a name
+  // the environment moves to below.
+  let device_a = device("a", "ws-imp").await.unwrap();
+  let device_b = device("b", "ws-imp-other").await.unwrap();
+  let device_c = device("c", "ws-imp-moved").await.unwrap();
+  let conn_a = connect(device_a.clone(), mounts()).await;
+  let conn_b = connect(device_b.clone(), mounts()).await;
+  let conn_c = connect(device_c.clone(), mounts()).await;
+
+  // Creating the environment: device a reads its mount's
+  // environment now, device b still does not.
+  dispatch(WriteRequest::CreateEnvironment(CreateEnvironment {
+    parent: None,
+    name: String::from("ws-imp"),
+    description: String::new(),
+    encryption_key: Some(key.id.clone()),
+  }))
+  .await;
+  let env = find_environment_by_path("ws-imp")
+    .await
+    .unwrap()
+    .unwrap()
+    .id;
+  assert_eq!(pending(&conn_a), all);
+  assert!(!pending(&conn_b).contains(&ChangeEvent::AllChanged));
+  assert!(!pending(&conn_c).contains(&ChangeEvent::AllChanged));
+  assert_eq!(
+    registry::lock(&conn_a.interest).environments,
+    [env.0.clone()].into()
+  );
+
+  // Creating the filesystem: device a alone (no filesystem create
+  // announces anything else).
+  dispatch(WriteRequest::CreateFilesystem(CreateFilesystem {
+    encryption_key: Some(key.id.clone()),
+    ..filesystem_body("ws-imp")
+  }))
+  .await;
+  let fs = query::filesystem::get_filesystem(String::from("ws-imp"))
+    .await
+    .unwrap();
+  assert_eq!(pending(&conn_a), all);
+  assert!(pending(&conn_b).is_empty());
+  assert!(pending(&conn_c).is_empty());
+  assert_eq!(
+    registry::lock(&conn_a.interest).filesystems,
+    [fs.id.0.clone()].into()
+  );
+
+  // Renaming the environment moves its implied access from device
+  // a's group to device c's: device c, mounting `ws-imp`, is served
+  // the same (nothing), device a loses the environment.
+  let rename_env = |name: &str| {
+    WriteRequest::UpdateEnvironment(UpdateEnvironment {
+      id: env.clone(),
+      name: Some(String::from(name)),
+      parent: None,
+      description: None,
+      encryption_key: None,
+    })
+  };
+  dispatch(rename_env("ws-imp-moved")).await;
+  assert_eq!(pending(&conn_a), all);
+  assert!(pending(&conn_b).is_empty());
+  assert!(!pending(&conn_c).contains(&ChangeEvent::AllChanged));
+  assert!(registry::lock(&conn_a.interest).environments.is_empty());
+  // Device c's group reads it now (resolved at the publish, by the
+  // name the write moved the access to).
+  assert!(
+    registry::lock(&conn_c.interest)
+      .permitted_environments
+      .as_ref()
+      .unwrap()
+      .contains(&env.0)
+  );
+  // Renamed back: device a reads it again.
+  dispatch(rename_env("ws-imp")).await;
+  assert_eq!(pending(&conn_a), all);
+  assert!(pending(&conn_b).is_empty());
+  assert!(!pending(&conn_c).contains(&ChangeEvent::AllChanged));
+
+  // Renaming the filesystem away and back: device a each time.
+  let rename_fs = |name: &str| {
+    WriteRequest::UpdateFilesystem(UpdateFilesystem {
+      source_environments: None,
+      id: fs.id.clone(),
+      name: Some(String::from(name)),
+      checkpointing: None,
+      interpolation: None,
+      encryption_key: None,
+      provider: None,
+      repo: None,
+      git_ref: None,
+      subpath: None,
+      clear_source: None,
+    })
+  };
+  dispatch(rename_fs("ws-imp-renamed")).await;
+  assert_eq!(pending(&conn_a), all);
+  assert!(pending(&conn_b).is_empty());
+  assert!(pending(&conn_c).is_empty());
+  assert!(registry::lock(&conn_a.interest).filesystems.is_empty());
+  dispatch(rename_fs("ws-imp")).await;
+  assert_eq!(pending(&conn_a), all);
+  assert!(pending(&conn_b).is_empty());
+  assert!(pending(&conn_c).is_empty());
+
+  // An archived filesystem is not implied: once the recheck drops
+  // it from device a's interest, only the restore's own refresh
+  // brings it back to the device.
+  dispatch(WriteRequest::DeleteFilesystem(DeleteFilesystem {
+    id: fs.id.clone(),
+  }))
+  .await;
+  assert_eq!(
+    pending(&conn_a),
+    vec![ChangeEvent::FilesystemChanged { id: fs.id.clone() }]
+  );
+  recheck(&conn_a).await;
+  {
+    let interest = registry::lock(&conn_a.interest);
+    assert!(interest.filesystems.is_empty());
+    assert!(interest.archived_filesystems.is_empty());
+  }
+  dispatch(WriteRequest::RestoreFilesystem(RestoreFilesystem {
+    id: fs.id.clone(),
+  }))
+  .await;
+  assert_eq!(pending(&conn_a), all);
+  assert!(pending(&conn_b).is_empty());
+  assert!(pending(&conn_c).is_empty());
+
+  // Likewise the environment, through the batch restore.
+  dispatch(WriteRequest::DeleteEnvironment(DeleteEnvironment {
+    id: env.clone(),
+  }))
+  .await;
+  assert!(!pending(&conn_a).is_empty());
+  recheck(&conn_a).await;
+  assert!(registry::lock(&conn_a.interest).environments.is_empty());
+  pending(&conn_b);
+  pending(&conn_c);
+  dispatch(WriteRequest::BatchRestoreEnvironments(
+    BatchRestoreEnvironments {
+      ids: vec![env.clone()],
+    },
+  ))
+  .await;
+  assert_eq!(pending(&conn_a), all);
+  assert!(!pending(&conn_b).contains(&ChangeEvent::AllChanged));
+  assert!(!pending(&conn_c).contains(&ChangeEvent::AllChanged));
+
+  // Renaming a parent moves its subtree, and with it the implied
+  // access of the groups named like any path in it: device d
+  // (group `ws-imp/child`) mounts the child's env file.
+  let device_d = device("d", "ws-imp/child").await.unwrap();
+  let conn_d = connect(
+    device_d.clone(),
+    vec![MountInfo {
+      filesystem: None,
+      environments: vec![String::from("ws-imp/child")],
+      kind: MountKind::EnvFile,
+      mountpoint: String::from("/run/cicada/ws-imp/child/.env"),
+      rw: false,
+    }],
+  )
+  .await;
+  dispatch(WriteRequest::CreateEnvironment(CreateEnvironment {
+    parent: Some(env.clone()),
+    name: String::from("child"),
+    description: String::new(),
+    encryption_key: Some(key.id.clone()),
+  }))
+  .await;
+  let child = find_environment_by_path("ws-imp/child")
+    .await
+    .unwrap()
+    .unwrap()
+    .id;
+  assert_eq!(pending(&conn_d), all);
+  // The child's create moves nothing for the parent's group.
+  assert!(!pending(&conn_a).contains(&ChangeEvent::AllChanged));
+  // The child reads what it inherits from its parent.
+  assert_eq!(
+    registry::lock(&conn_d.interest).environments,
+    [env.0.clone(), child.0.clone()].into()
+  );
+  pending(&conn_b);
+  pending(&conn_c);
+  dispatch(rename_env("ws-imp-moved")).await;
+  assert_eq!(pending(&conn_d), all);
+  assert_eq!(pending(&conn_a), all);
+  assert!(registry::lock(&conn_d.interest).environments.is_empty());
+  dispatch(rename_env("ws-imp")).await;
+  assert_eq!(pending(&conn_d), all);
+  assert_eq!(pending(&conn_a), all);
+  assert_eq!(
+    registry::lock(&conn_d.interest).environments,
+    [env.0.clone(), child.0.clone()].into()
+  );
+
+  for (conn, device) in [
+    (&conn_a, &device_a),
+    (&conn_b, &device_b),
+    (&conn_c, &device_c),
+    (&conn_d, &device_d),
+  ] {
+    registry::remove(conn);
+    query::device::delete_device(device.id.0.clone())
+      .await
+      .unwrap();
+  }
+  purge_fs(&fs.id).await;
+  purge_env(&child).await;
+  purge_env(&env).await;
+  purge_key(&key.id).await;
 }
 
 /// Core's shutdown ([registry::shutdown]) closes every device

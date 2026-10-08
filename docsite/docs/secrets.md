@@ -76,16 +76,16 @@ Secret names are unique *within* an environment, so the same name can exist in m
 
 ### Access control
 
-Environments are the unit of access control: a [policy](./access-control.md#policies) grants groups the right to read an environment's secrets, **values included** (secret reads, env file exports, the Vault API and interpolation alike), and optionally to manage them (`secret_write`). Grants flow *up* the tree, never down, and creating and configuring environments is admin-only, since an environment carries its encryption key.
+Environments are the unit of access control: a [policy](./access-control.md#policies) grants groups the right to read an environment's secrets, **values included** (secret reads, env file exports, the Vault API and interpolation alike), and optionally to manage them (`secret_write`). A group named like an environment's path also reads it with no policy ([implied access](./access-control.md#implied-access)). Grants flow *up* the tree, never down, and creating and configuring environments is admin-only, since an environment carries its encryption key.
 
-| Group granted | Reads `app`'s secrets | Reads `app/prod`'s secrets |
+| Group | Reads `app`'s secrets | Reads `app/prod`'s secrets |
 |---|---|---|
-| `app/prod` | What `app/prod` inherits, through the exports, the Vault API and interpolation (the secret reads by id or name stay with `app/prod`'s own secrets) | Yes |
-| `app` | Yes | No |
+| Granted `app/prod`, or named `app/prod` | What `app/prod` inherits, through the exports, the Vault API and interpolation (the secret reads by id or name stay with `app/prod`'s own secrets) | Yes |
+| Granted `app`, or named `app` | Yes | No |
 
 ### Renaming, moving and archiving
 
-- Mounts, interpolation requests and the [Vault compatible API](./ecosystem/vault-api.md) address environments by path, so renaming or moving one (changing its parent) changes those paths for its whole subtree.
+- Mounts, interpolation requests and the [Vault compatible API](./ecosystem/vault-api.md) address environments by path, so renaming or moving one (changing its parent) changes those paths for its whole subtree, and with them which groups read those environments through [implied access](./access-control.md#implied-access).
 - An environment with active children is not archived until they are (or in the same batch), and a child is restored only under an active parent, which a batch restore brings back first whatever order it lists them in.
 
 ## Environment files
@@ -195,7 +195,7 @@ flowchart LR
   m0 -.-|"cached per mapping for cache_ttl_secs"| cache["Core memory cache"]
 ```
 
-Each selected environment resolves this way, ancestors first with the child's result on top, so local secrets double as an override for external providers. An environment holds any number of mappings, ordered by **position** (creation order breaks ties), which runs up to 2^63 - 1 (`9223372036854775807`; a larger one is refused with `400`). Access control is unchanged: a policy granting an environment grants its mapping-backed values too.
+Each selected environment resolves this way, ancestors first with the child's result on top, so local secrets double as an override for external providers. An environment holds any number of mappings, ordered by **position** (creation order breaks ties), which runs up to 2^63 - 1 (`9223372036854775807`; a larger one is refused with `400`). Access control is unchanged: a grant of an environment grants its mapping-backed values too.
 
 ```hcl
 resource "cicada_secret_provider" "vault" {
@@ -421,7 +421,7 @@ To rotate without a gap:
 
 - The remote environment's **full resolved view**: the secrets it inherits from its ancestors, its own, and the values the remote's own secret mappings resolve for it.
 - Local secrets still win. A secret the local environment holds itself outranks the mapping, while the mapping outranks everything the local environment inherits from its own ancestors, so mapping `app/prod` onto a remote environment lets the remote's whole view, what it inherits included, override the local `app`.
-- One read grant on the remote environment, which a policy grants together with what it inherits, serves values, names and change detection. Mounts follow the remote through its fingerprint (`GetEnvironmentsFingerprint`), which covers what the remote environment inherits, holds and maps, and when that is volatile, because one of the remote's own mappings cannot be fingerprinted, the local one is volatile too (see [Credential permissions](#credential-permissions)).
+- One read grant on the remote environment, which covers what it inherits, serves values, names and change detection. Mounts follow the remote through its fingerprint (`GetEnvironmentsFingerprint`), which covers what the remote environment inherits, holds and maps, and when that is volatile, because one of the remote's own mappings cannot be fingerprinted, the local one is volatile too (see [Credential permissions](#credential-permissions)).
 - Mappings can chain across Cores, `A` mapping an environment of `B` that maps one of `C`, up to 3 hops. Each request carries its hop count, and the remote refuses one past 3 hops with `508 Loop Detected`, so mappings between Cores that form a loop fail fast instead of recursing. Never map Cores onto each other in a cycle: with warm caches a loop does not fail, each Core serves the other what it cached, and stale values circle between them instead.
 
 <details>

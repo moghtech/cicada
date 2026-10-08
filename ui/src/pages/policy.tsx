@@ -2,7 +2,13 @@ import ConfirmDelete from "@/components/confirm-delete";
 import GroupMultiSelector from "@/components/group-multi-selector";
 import IdMultiSelector from "@/components/id-multi-selector";
 import LogsSection from "@/components/logs-table";
-import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
+import {
+  useImpliedGroupAccess,
+  useInvalidate,
+  useRead,
+  useSetTitle,
+  useWrite,
+} from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
 import { useLocalStorage } from "@mantine/hooks";
 import { notifications } from "@mantine/notifications";
@@ -29,6 +35,7 @@ export default function PolicyPage() {
   });
 
   useSetTitle(policy ? policy.name + " | Policy" : undefined);
+  const impliedGroupAccess = useImpliedGroupAccess();
 
   const { mutateAsync: updatePolicy } = useWrite("UpdatePolicy", {
     onSuccess: () => {
@@ -77,7 +84,13 @@ export default function PolicyPage() {
               <ConfirmDelete
                 entityType="Policy"
                 name={policy.name}
-                note="The groups lose the access this policy granted. This cannot be undone."
+                note={
+                  "The groups lose the access this policy granted." +
+                  (impliedGroupAccess
+                    ? " A group still reads the environment and filesystem named like it."
+                    : "") +
+                  " This cannot be undone."
+                }
                 onConfirm={async () => deletePolicy({ id: policy.id })}
                 loading={deletePending}
                 iconOnly

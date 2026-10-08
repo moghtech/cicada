@@ -141,7 +141,7 @@ environments = [
 - A spec starts with one or more environments (id or path, `,`- or `+`-separated), each first expanded to the ancestors it inherits, then merged in order with later ones winning on collisions. An environment already in the list keeps its first place, so a child wins over its ancestors wherever they are listed (see [Layering several environments](./secrets.md#layering-several-environments)).
 - Entries resolved through [secret mappings](./secrets.md#secret-providers) are included, local secrets taking priority, and secret descriptions become `#` comments above their entries.
 - A value containing `$` is written single quoted (`DB_PASSWORD='pa$$word'`). Compose's `env_file:`, systemd and dotenv libraries read a single quoted value literally, where compose and the dotenv libraries that expand variables would substitute `$word` in an unquoted or double quoted one.
-- The device must be granted every listed environment by [policy](./access-control.md). An application that can load in-process gets the same content without a file through the [loader](./application-loader.md).
+- The device must be [granted](./access-control.md) every listed environment. An application that can load in-process gets the same content without a file through the [loader](./application-loader.md).
 
 | Parameter | Aliases | Default | Meaning |
 |---|---|---|---|
@@ -305,7 +305,7 @@ flowchart LR
 
 **Core's catch-all event type**
 
-- These events reach a device only when a policy write grants or revokes one of the filesystems or environments its mounts declare. A policy save that leaves what the device's mounts are served unchanged does not trigger it.
+- These events reach a device only when a write grants or revokes one of the filesystems or environments its mounts declare: a policy write, or an environment or filesystem create, rename, reparent or restore that moves a group's [implied access](./access-control.md#implied-access). A write that leaves what the device's mounts are served unchanged does not trigger it.
 - When a database error keeps Core from telling what a write changed, Core logs a warning and sends the catch-all anyway, to the device in question for a policy write and to every device for a node write, so every FUSE hook fires.
 - Core does not exclude the originating device from its events, so a hook on a writable FUSE mount fires on the application's own writes, and Periphery warns about that at startup.
 

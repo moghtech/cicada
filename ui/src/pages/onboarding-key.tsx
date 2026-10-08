@@ -3,7 +3,13 @@ import ConfirmDelete from "@/components/confirm-delete";
 import GroupMultiSelector from "@/components/group-multi-selector";
 import KeyMaxAgeSelector from "@/components/key-max-age-selector";
 import LogsSection from "@/components/logs-table";
-import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
+import {
+  useImpliedGroupAccess,
+  useInvalidate,
+  useRead,
+  useSetTitle,
+  useWrite,
+} from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
 import { keyedByParam } from "@/lib/keyed-page";
 import { publicKeyError, publicKeyValue } from "@/lib/signing-key";
@@ -32,6 +38,7 @@ function OnboardingKeyPage() {
   });
 
   useSetTitle(onboardingKey ? onboardingKey.name + " | Onboarding" : undefined);
+  const impliedGroupAccess = useImpliedGroupAccess();
 
   const { mutateAsync: updateOnboardingKey } = useWrite("UpdateOnboardingKey", {
     onSuccess: () => {
@@ -169,7 +176,12 @@ function OnboardingKeyPage() {
               maw="90vw"
               value={groups}
               onChange={setGroups}
-              description="Devices onboarded with this key join these groups, and through them the policies granting access."
+              description={
+                "Devices onboarded with this key join these groups, and through them the policies granting access." +
+                (impliedGroupAccess
+                  ? " A group also reads the environment and filesystem named like it."
+                  : "")
+              }
             />
 
             <ActionIcon

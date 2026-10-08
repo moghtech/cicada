@@ -352,7 +352,7 @@ pub struct PeripheryConfig {
   /// (`app/prod` already covers `app`), and entries resolved
   /// through the environments' secret mappings are included, local
   /// secrets taking priority. The device must be granted read on
-  /// every listed environment by a policy.
+  /// every listed environment.
   ///
   /// After the environments, the order of the parameters does not
   /// matter:
@@ -464,7 +464,7 @@ pub struct PeripheryConfig {
   /// in order (`env=app/prod,app2/prod`), so when the same secret name exists in
   /// several, the later environment wins (a child still wins over an ancestor
   /// listed after it: the ancestor is already in place, before the child). The
-  /// device must be granted each listed environment by a policy. Without `env`,
+  /// device must be granted each listed environment. Without `env`,
   /// no secrets are available to interpolate.
   ///
   /// Example:

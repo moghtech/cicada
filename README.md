@@ -20,7 +20,7 @@ For an application that needs a structured config file, you can store the conten
 - **Config files** live in virtual filesystems, edited in the UI or synced from git, and can reference secrets inline (`[[SECRET_NAME]]`).
 - **Your apps** (along with Komodo and all Mogh apps) can load config directly from Cicada as a device, by using a cicada uri: `cicada://app1/config.yaml?env=shared+app1/prod`
 - **Periphery** is a stateless agent run as a sidecar alongside applications. It connects to Cicada as a device, and mounts the requested environments and filesystems on tmpfs. This allows for broad compatibility with applications and runtimes.
-- **Policies** grant groups (users / devices) access to specific environments and filesystems
+- **Policies** grant groups (users / devices) access to specific environments and filesystems, and a group reads the environment and filesystem of its own name without one
 - **Encryption keys** are held in memory, on disk, or anchored to an external KMS (OVHcloud KMS, OpenStack Barbican, Vault / OpenBao, or another Cicada Core). All data is tied to an encryption key, and can be rotated via the API or the UI.
 - **Checkpoints** keep version history, deletes archive rather than destroy, and writes and secret reads land in the audit log.
 - **Full API coverage**, with Rust and TypeScript clients, a Vault compatible KV API, and a Terraform / OpenTofu provider.

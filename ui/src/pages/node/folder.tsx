@@ -23,6 +23,7 @@ import {
 import { kindModule } from "@/kinds/filesystem-provider";
 import RemoteEnvironmentsInput from "@/components/remote-environments-input";
 import {
+  useImpliedGroupAccess,
   useInvalidate,
   useRead,
   useSetTitle,
@@ -88,6 +89,7 @@ const FolderPage = ({
   // (devices mount the filesystem by name) take an admin
   // (filesystem write permission is not enough).
   const isAdmin = useUser().data?.admin ?? false;
+  const impliedGroupAccess = useImpliedGroupAccess();
   const { mutateAsync: deleteFilesystem, isPending: deleteFilesystemPending } =
     useWrite("DeleteFilesystem", {
       onSuccess: () => {
@@ -463,6 +465,11 @@ const FolderPage = ({
         <Config
           title="Config"
           icon={<ICONS.Config size="1.2rem" />}
+          description={
+            impliedGroupAccess
+              ? `The group named ${filesystem.name} reads this filesystem without a policy, so a rename changes which group reads it.`
+              : undefined
+          }
           original={filesystem}
           update={update}
           setUpdate={setUpdate}

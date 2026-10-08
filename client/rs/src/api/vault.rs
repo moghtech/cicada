@@ -291,7 +291,7 @@ pub fn token_revoke_self() {}
   ),
   responses(
     (status = 200, description = "`data.data` holds the value(s), `data.metadata` the version", body = VaultEnvelope),
-    (status = 403, description = "Environment not granted by policy", body = VaultErrors),
+    (status = 403, description = "Environment not granted", body = VaultErrors),
     (status = 404, description = "No secret at the path (empty `errors`), or a deleted / destroyed version (its metadata, `data` null)", body = VaultErrors),
   ),
 )]
@@ -310,7 +310,7 @@ pub fn read_kv_secret() {}
   responses(
     (status = 200, description = "The created version's metadata", body = VaultEnvelope),
     (status = 400, description = "Bad payload, or check-and-set mismatch", body = VaultErrors),
-    (status = 403, description = "Environment write not granted by policy", body = VaultErrors),
+    (status = 403, description = "Environment write not granted", body = VaultErrors),
   ),
 )]
 pub fn write_kv_secret() {}

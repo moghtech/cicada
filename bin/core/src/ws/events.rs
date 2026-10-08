@@ -1,12 +1,13 @@
 //! The in-process change-event bus: writes (and Core's own
 //! reconciliation) publish [ChangeEvent]s, fanned out to connected
-//! devices whose declared interest matches. Policy writes, which
-//! change the interest itself, queue theirs for the devices they
-//! change instead ([PolicyChange]). Events carry no
-//! content — a device reacts by running its (change-gated) sync
-//! over its socket — and delivery is best-effort: devices bound
-//! staleness with a periodic reconcile, so a dropped or coalesced
-//! event is never a correctness problem.
+//! devices whose declared interest matches. Writes changing access
+//! (policy writes, and the environment / filesystem writes moving a
+//! group's implied access), which change the interest itself, queue
+//! theirs for the devices they change instead ([AccessChange]).
+//! Events carry no content — a device reacts by running its
+//! (change-gated) sync over its socket — and delivery is
+//! best-effort: devices bound staleness with a periodic reconcile,
+//! so a dropped or coalesced event is never a correctness problem.
 //!
 //! If multi-core ever happens, [publish] is the seam where a
 //! cross-instance channel (eg. Postgres LISTEN/NOTIFY) slots in.
@@ -15,12 +16,16 @@ use std::{collections::HashSet, sync::Arc};
 
 use cicada_client::{
   api::ws::{ChangeEvent, MountInfo},
-  entities::{policy::PolicyId, typeid::ResourceId as _},
+  entities::{
+    environment::EnvironmentId, filesystem::FilesystemId,
+    policy::PolicyId, typeid::ResourceId as _,
+  },
 };
 use futures_util::{StreamExt as _, stream};
 
 use crate::auth::middleware::Client;
 use crate::db::query;
+use crate::permission::implied_group_access;
 use crate::ws::{
   registry::{self, DeviceConnection, Interest},
   resolve_interest_checked,
@@ -46,34 +51,39 @@ pub fn publish_many(events: Vec<ChangeEvent>) {
   }
 }
 
-/// How many connections a policy write resolves the interest of
+/// How many connections an access change resolves the interest of
 /// at once.
-const POLICY_RESOLVE_CONCURRENCY: usize = 8;
+const ACCESS_RESOLVE_CONCURRENCY: usize = 8;
 
-/// What a policy write changes for the connected devices. The
-/// catch-all [ChangeEvent::AllChanged] goes only to the devices
-/// whose mounts the write grants or revokes something for: sent to
-/// every device, it would resync every mount and fire every FUSE
-/// mount's change hooks on each policy save.
+/// What a write changing access changes for the connected devices:
+/// a policy write, or an environment / filesystem write moving
+/// which group reads what by name ([ImpliedGrants]). The catch-all
+/// [ChangeEvent::AllChanged] goes only to the devices whose mounts
+/// the write grants or revokes something for: sent to every device,
+/// it would resync every mount and fire every FUSE mount's change
+/// hooks on each policy save.
 ///
-/// Taken [before](PolicyChange::before) the write, it resolves the
-/// interest of every connected device sharing a group with the
-/// policies (a policy grants nothing to any other device).
-/// [Published](PolicyChange::publish) once the write succeeded, it
+/// Taken [before](AccessChange::before) the write, it resolves the
+/// interest of every connected device the write can affect (a
+/// policy grants nothing to a device outside its groups, a name
+/// implies nothing to a device without a group of that name).
+/// [Published](AccessChange::publish) once the write succeeded, it
 /// resolves them again and compares what their mounts are served
 /// ([Interest::serves_same]). A device that connected, or declared
 /// other mounts, after the first resolution is compared with the
 /// interest it stores instead, which was resolved when it connected
 /// (or declared them) and, like the sync it ran then, can predate
-/// the write. A resolution failing either time
-/// cannot tell, so that device gets the event anyway. The new
-/// interest also replaces the connection's, so the write narrows
-/// or widens the device's events right away instead of at its next
-/// periodic recheck.
-pub struct PolicyChange {
-  /// The groups whose devices the write can affect, `None` for
-  /// every device.
-  affected: Option<HashSet<String>>,
+/// the write. So is a device only found at the publish, by a name
+/// the write moved access to ([AccessChange::publish_with]). A
+/// resolution failing either time cannot tell, so that device gets
+/// the event anyway. The new interest also replaces the
+/// connection's, so the write narrows or widens the device's events
+/// right away instead of at its next periodic recheck.
+///
+/// [ImpliedGrants]: crate::db::query::group::ImpliedGrants
+pub struct AccessChange {
+  /// The devices the write can affect, `None` for every device.
+  affected: Option<Affected>,
   /// The connections the write can affect, each with the mounts
   /// its interest was resolved from and that interest (`None` when
   /// the resolution failed).
@@ -81,25 +91,156 @@ pub struct PolicyChange {
     Vec<(Arc<DeviceConnection>, Vec<MountInfo>, Option<Interest>)>,
 }
 
-impl PolicyChange {
-  /// Resolves, before the write, the interest of the connections
-  /// it can affect: the devices sharing a group with `groups` (the
-  /// groups the write sets) or with the current groups of
-  /// `policies` (the policies it updates or deletes).
+/// The devices an [AccessChange] concerns: those with one of
+/// `groups` (the groups of a policy), or with a group at or under
+/// one of `paths` (the environment paths / filesystem names whose
+/// implied access the write moves, see [at_or_under]).
+#[derive(Default)]
+struct Affected {
+  groups: HashSet<String>,
+  paths: Vec<String>,
+}
+
+impl Affected {
+  fn concerns(&self, groups: &[String]) -> bool {
+    groups.iter().any(|group| {
+      self.groups.contains(group)
+        || self.paths.iter().any(|path| at_or_under(group, path))
+    })
+  }
+}
+
+/// Whether `group` is `path` or a path below it (`app/prod` is
+/// under `app`, `app2` is not): moving an environment moves its
+/// subtree, and with it the implied access of the groups named
+/// like any environment in it. For a filesystem name, which holds
+/// no `/`, the groups below it match as well: their devices only
+/// get resolved again for nothing.
+fn at_or_under(group: &str, path: &str) -> bool {
+  group
+    .strip_prefix(path)
+    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+impl AccessChange {
+  /// Resolves, before a policy write, the interest of the
+  /// connections it can affect: the devices sharing a group with
+  /// `groups` (the groups the write sets) or with the current
+  /// groups of `policies` (the policies it updates or deletes).
   pub async fn before(
     policies: &[PolicyId],
     groups: &[String],
-  ) -> PolicyChange {
+  ) -> AccessChange {
     // Nothing to resolve, nor to look the groups up for: a device
     // connecting during the write is compared at the publish,
     // whatever its groups.
     if registry::is_empty() {
-      return PolicyChange {
-        affected: None,
-        before: Vec::new(),
-      };
+      return AccessChange::everyone();
     }
-    let affected = affected_groups(policies, groups).await;
+    let affected =
+      affected_groups(policies, groups).await.map(|groups| {
+        Affected {
+          groups,
+          paths: Vec::new(),
+        }
+      });
+    AccessChange::resolve(affected).await
+  }
+
+  /// Resolves, before an environment rename or reparent, the
+  /// interest of the devices with a group at or under its current
+  /// path ([at_or_under]): the write moves their implied access
+  /// away. The path it moves to goes to
+  /// [publish_with](AccessChange::publish_with). Nothing to do
+  /// when implied access is off.
+  pub async fn before_environment(
+    id: &EnvironmentId,
+  ) -> AccessChange {
+    if !implied_group_access() {
+      return AccessChange::nobody();
+    }
+    if registry::is_empty() {
+      return AccessChange::everyone();
+    }
+    match query::environment::fetch_any(id).await {
+      Ok(environment) => {
+        AccessChange::before_paths(vec![environment.path]).await
+      }
+      // An unknown or malformed id fails the write itself.
+      Err(e) if e.status.is_client_error() => AccessChange::nobody(),
+      Err(e) => {
+        warn!(
+          "Failed to look up the environment a write moves the implied access of, resolving every connected device | {:#}",
+          e.error
+        );
+        AccessChange::resolve(None).await
+      }
+    }
+  }
+
+  /// [before_environment](AccessChange::before_environment) for a
+  /// filesystem rename: the devices with a group of its current
+  /// name.
+  pub async fn before_filesystem(id: &FilesystemId) -> AccessChange {
+    if !implied_group_access() {
+      return AccessChange::nobody();
+    }
+    if registry::is_empty() {
+      return AccessChange::everyone();
+    }
+    match query::filesystem::fetch_any(id).await {
+      Ok(filesystem) => {
+        AccessChange::before_paths(vec![filesystem.name]).await
+      }
+      Err(e) if e.status.is_client_error() => AccessChange::nobody(),
+      Err(e) => {
+        warn!(
+          "Failed to look up the filesystem a write moves the implied access of, resolving every connected device | {:#}",
+          e.error
+        );
+        AccessChange::resolve(None).await
+      }
+    }
+  }
+
+  async fn before_paths(paths: Vec<String>) -> AccessChange {
+    AccessChange::resolve(Some(Affected {
+      groups: HashSet::new(),
+      paths,
+    }))
+    .await
+  }
+
+  /// After a write creating or restoring environments /
+  /// filesystems: refreshes the devices with a group at or under
+  /// their `paths` (environment paths, filesystem names), which it
+  /// gave implied access to. Like a device connecting during a
+  /// write, each compares its new interest with the one it stores.
+  pub async fn implied_moved(paths: Vec<String>) {
+    AccessChange::nobody().publish_with(paths).await
+  }
+
+  /// No device affected (yet): see
+  /// [publish_with](AccessChange::publish_with).
+  fn nobody() -> AccessChange {
+    AccessChange {
+      affected: Some(Affected::default()),
+      before: Vec::new(),
+    }
+  }
+
+  /// No connection to resolve before the write: every device that
+  /// connects during it is compared at the publish.
+  fn everyone() -> AccessChange {
+    AccessChange {
+      affected: None,
+      before: Vec::new(),
+    }
+  }
+
+  /// Resolves the interest of the connections `affected` concerns
+  /// (every connection with `None`).
+  async fn resolve(affected: Option<Affected>) -> AccessChange {
     let conns = registry::connections()
       .into_iter()
       .filter(|conn| {
@@ -116,10 +257,10 @@ impl PolicyChange {
         .await;
         (conn, mounts, exact.then_some(interest))
       })
-      .buffer_unordered(POLICY_RESOLVE_CONCURRENCY)
+      .buffer_unordered(ACCESS_RESOLVE_CONCURRENCY)
       .collect()
       .await;
-    PolicyChange { affected, before }
+    AccessChange { affected, before }
   }
 
   /// After the write succeeded: resolves again the interest of the
@@ -128,10 +269,26 @@ impl PolicyChange {
   /// [ChangeEvent::AllChanged] for the connections whose mounts are
   /// served something else now.
   pub async fn publish(self) {
-    let PolicyChange { affected, before } = self;
+    self.publish_with(Vec::new()).await
+  }
+
+  /// [publish](AccessChange::publish), the devices with a group at
+  /// or under one of `paths` affected too: the environment paths /
+  /// filesystem names the write moved implied access to, known only
+  /// once it ran (ignored when implied access is off).
+  pub async fn publish_with(self, paths: Vec<String>) {
+    let AccessChange {
+      mut affected,
+      before,
+    } = self;
+    if let Some(affected) = &mut affected
+      && implied_group_access()
+    {
+      affected.paths.extend(paths);
+    }
     // The connections registered since (a device connecting or
-    // reconnecting during the write), which [PolicyChange::before]
-    // did not resolve.
+    // reconnecting during the write), or only found now, which
+    // [AccessChange::before] did not resolve.
     let joined = {
       let resolved = before
         .iter()
@@ -155,36 +312,35 @@ impl PolicyChange {
       .chain(joined);
     stream::iter(conns)
       .for_each_concurrent(
-        POLICY_RESOLVE_CONCURRENCY,
+        ACCESS_RESOLVE_CONCURRENCY,
         |(conn, before)| refresh_interest(conn, before),
       )
       .await;
   }
 }
 
-/// Whether a policy write affecting the devices of the `affected`
-/// groups (`None`: every device) can change what the connection's
-/// device is permitted.
+/// Whether a write affecting the `affected` devices (`None`: every
+/// device) can change what the connection's device is permitted.
 fn can_affect(
-  affected: Option<&HashSet<String>>,
+  affected: Option<&Affected>,
   conn: &DeviceConnection,
 ) -> bool {
-  affected.is_none_or(|affected| {
-    conn.device.groups.iter().any(|g| affected.contains(g))
-  })
+  affected
+    .is_none_or(|affected| affected.concerns(&conn.device.groups))
 }
 
-/// Resolves a connection's interest after a policy write, stores
+/// Resolves a connection's interest after an access change, stores
 /// it, and queues [ChangeEvent::AllChanged] when its mounts are
 /// served something else than before the write, or when that
 /// cannot be told.
 ///
-/// `before` holds the mounts [PolicyChange::before] resolved the
+/// `before` holds the mounts [AccessChange::before] resolved the
 /// interest from, and that interest. Without it (the connection
-/// registered since), or when the connection declared other mounts
-/// since (a repeat Hello), the baseline is the interest the
-/// connection stores: resolved from its current declaration when
-/// it was made, possibly before the write.
+/// registered since, or only found at the publish), or when the
+/// connection declared other mounts since (a repeat Hello), the
+/// baseline is the interest the connection stores: resolved from
+/// its current declaration when it was made, possibly before the
+/// write.
 async fn refresh_interest(
   conn: Arc<DeviceConnection>,
   before: Option<(Vec<MountInfo>, Option<Interest>)>,
@@ -229,7 +385,7 @@ async fn refresh_interest(
   };
   let changed = changed.unwrap_or_else(|| {
     warn!(
-      "DEVICE WS | {} ({}) | could not resolve whether a policy write changed what the device's mounts are served, sending it the catch-all event",
+      "DEVICE WS | {} ({}) | could not resolve whether an access change altered what the device's mounts are served, sending it the catch-all event",
       conn.device.name, conn.device.id.0
     );
     true
@@ -268,5 +424,38 @@ async fn affected_groups(
       );
       None
     }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  /// A path concerns the groups naming it or a path below it, never
+  /// one merely sharing its prefix; exact groups match themselves
+  /// alone.
+  #[test]
+  fn affected_matches_groups_at_or_under_its_paths() {
+    let groups = |groups: &[&str]| {
+      groups.iter().map(|g| g.to_string()).collect::<Vec<_>>()
+    };
+    let paths = Affected {
+      groups: HashSet::new(),
+      paths: vec![String::from("app")],
+    };
+    assert!(paths.concerns(&groups(&["app"])));
+    assert!(paths.concerns(&groups(&["other", "app/prod"])));
+    assert!(paths.concerns(&groups(&["app/prod/eu"])));
+    assert!(!paths.concerns(&groups(&["app2", "ap", "App"])));
+    assert!(!paths.concerns(&groups(&["/app", "prod/app"])));
+    assert!(!paths.concerns(&[]));
+
+    let exact = Affected {
+      groups: [String::from("app")].into(),
+      paths: Vec::new(),
+    };
+    assert!(exact.concerns(&groups(&["app"])));
+    assert!(!exact.concerns(&groups(&["app/prod"])));
+    assert!(!Affected::default().concerns(&groups(&["app"])));
   }
 }

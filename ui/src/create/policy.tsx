@@ -2,7 +2,7 @@ import CreateDraftPopover, {
   DraftFormHeader,
 } from "@/components/create-draft-popover";
 import { EnableSwitch } from "mogh_ui";
-import { useInvalidate, useWrite } from "@/lib/hooks";
+import { useImpliedGroupAccess, useInvalidate, useWrite } from "@/lib/hooks";
 import { Button, Group, Stack, TextInput } from "@mantine/core";
 import { useForm } from "@mantine/form";
 import { notifications } from "@mantine/notifications";
@@ -46,6 +46,7 @@ function CreatePolicyForm({
   setDraft: (draft: PolicyDraft) => void;
 }) {
   const inv = useInvalidate();
+  const impliedGroupAccess = useImpliedGroupAccess();
   const { mutate, isPending } = useWrite("CreatePolicy", {
     onSuccess: ({}) => {
       notifications.show({
@@ -93,7 +94,12 @@ function CreatePolicyForm({
       <GroupMultiSelector
         {...form.getInputProps("groups")}
         label="Groups"
-        description="Select groups which gain access by this policy."
+        description={
+          "Select groups which gain access by this policy." +
+          (impliedGroupAccess
+            ? " A group already reads the environment and filesystem named like it."
+            : "")
+        }
         comboboxProps={{ withinPortal: false }}
         key={form.key("groups")}
       />

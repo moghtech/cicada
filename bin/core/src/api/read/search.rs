@@ -17,7 +17,7 @@ impl Resolve<ReadArgs> for Search {
     // metadata devices are refused on — a UI surface, users only.
     client.users_only()?;
     // Admins search everything. Others only see filesystems /
-    // nodes their policies grant, and none of the admin-only
+    // nodes they are granted, and none of the admin-only
     // categories (policies, devices, onboarding keys, users). The
     // narrowing happens inside the search queries, before the per
     // category limit, so permitted matches are never crowded out.

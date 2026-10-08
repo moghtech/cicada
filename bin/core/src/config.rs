@@ -445,6 +445,9 @@ fn apply_env_overrides(
     session_allow_cross_site: env
       .cicada_session_allow_cross_site
       .unwrap_or(config.session_allow_cross_site),
+    disable_implied_group_access: env
+      .cicada_disable_implied_group_access
+      .unwrap_or(config.disable_implied_group_access),
     audit_read_dedupe_disabled: env
       .cicada_audit_read_dedupe_disabled
       .unwrap_or(config.audit_read_dedupe_disabled),
@@ -1097,5 +1100,31 @@ mod tests {
       );
       assert!(!e.contains("secret"), "{e}");
     }
+  }
+
+  /// Implied group access is on unless the config or
+  /// `CICADA_DISABLE_IMPLIED_GROUP_ACCESS` turns it off.
+  #[test]
+  fn implied_group_access_env_override() {
+    let with = |vars: &[(&str, &str)]| {
+      let env: Env = envy::from_iter(
+        vars
+          .iter()
+          .map(|(key, value)| (key.to_string(), value.to_string())),
+      )
+      .unwrap();
+      apply_env_overrides(
+        env,
+        &LogEnv::default(),
+        CoreConfig::default(),
+      )
+      .disable_implied_group_access
+    };
+    assert!(!with(&[]));
+    assert!(with(&[("CICADA_DISABLE_IMPLIED_GROUP_ACCESS", "true")]));
+    assert!(!with(&[(
+      "CICADA_DISABLE_IMPLIED_GROUP_ACCESS",
+      "false"
+    )]));
   }
 }

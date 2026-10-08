@@ -32,8 +32,8 @@ pub fn list_checkpoints() {}
 ///
 /// Checkpoint history is for users: devices are refused
 /// (FORBIDDEN). A user needs read access to the target, a file on a
-/// filesystem their policies grant or a secret in an environment
-/// they grant (FORBIDDEN otherwise). The history of an archived
+/// filesystem they are granted or a secret in an environment they
+/// are granted (FORBIDDEN otherwise). The history of an archived
 /// target (a file on an archived filesystem and a secret in an
 /// archived environment included) is served to admins only: to
 /// anyone else the target is the 404 of a missing one. Managing

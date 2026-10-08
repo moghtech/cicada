@@ -215,6 +215,9 @@ pub struct Env {
   /// Override `session_allow_cross_site`
   pub cicada_session_allow_cross_site: Option<bool>,
 
+  /// Override `disable_implied_group_access`
+  pub cicada_disable_implied_group_access: Option<bool>,
+
   /// Override `audit_read_dedupe_disabled`
   pub cicada_audit_read_dedupe_disabled: Option<bool>,
   /// Override `audit_log_retention_days`
@@ -581,6 +584,21 @@ pub struct CoreConfig {
   #[serde(default)]
   pub session_allow_cross_site: bool,
 
+  // ==========
+  // = Access =
+  // ==========
+  /// Turn off implied group access: every grant then comes from a
+  /// policy. Otherwise a group reads the environment whose path is
+  /// the group's name and the filesystem of the group's name, with
+  /// no policy: users and devices in group `app1` read the
+  /// environment `app1` and the filesystem `app1`. Turn it off when
+  /// group names come from elsewhere, eg. an OIDC provider's
+  /// `groups_claim`, and must not reach an environment or
+  /// filesystem by matching its name.
+  /// Default: false
+  #[serde(default)]
+  pub disable_implied_group_access: bool,
+
   // =========
   // = Audit =
   // =========
@@ -794,6 +812,7 @@ impl Default for CoreConfig {
       cors_allowed_origins: Default::default(),
       cors_allow_credentials: Default::default(),
       session_allow_cross_site: Default::default(),
+      disable_implied_group_access: Default::default(),
       audit_read_dedupe_disabled: Default::default(),
       audit_log_retention_days: default_audit_log_retention_days(),
       logging: Default::default(),
@@ -864,6 +883,8 @@ impl CoreConfig {
       cors_allowed_origins: config.cors_allowed_origins,
       cors_allow_credentials: config.cors_allow_credentials,
       session_allow_cross_site: config.session_allow_cross_site,
+      disable_implied_group_access: config
+        .disable_implied_group_access,
       audit_read_dedupe_disabled: config.audit_read_dedupe_disabled,
       audit_log_retention_days: config.audit_log_retention_days,
       ssl_enabled: config.ssl_enabled,

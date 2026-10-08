@@ -128,7 +128,7 @@ pub async fn list_all_environments(
 }
 
 /// The active environments among the given ids: the listing of a
-/// client whose policies grant specific environments (see
+/// client granted specific environments (see
 /// [crate::permission::granted_environments]). Optionally only the
 /// children of `parent`.
 pub async fn list_environments_by_ids(

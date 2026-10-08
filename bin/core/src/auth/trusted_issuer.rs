@@ -14,8 +14,8 @@
 //! it arrives.
 //!
 //! The user of a rule ([get_or_create_workload_user]) is an
-//! ordinary user to the rest of Cicada: policies grant its groups
-//! access, the audit trail names it. What sets it apart is that
+//! ordinary user to the rest of Cicada: its groups grant it access
+//! (their policies, and implied access), the audit trail names it. What sets it apart is that
 //! the rule alone defines it, see
 //! [UserWorkload](cicada_client::entities::user::UserWorkload).
 
