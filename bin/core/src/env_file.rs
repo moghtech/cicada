@@ -5,8 +5,9 @@
 //! secret's description, one comment line per description line;
 //! a blank line detaches preceding comments. Values are unquoted,
 //! single quoted (literal), or double quoted with `\n` / `\r` /
-//! `\t` / `\"` / `\\` escapes; serialization double quotes any
-//! value that would not survive unquoted. The two directions
+//! `\t` / `\"` / `\\` escapes; serialization single quotes a value
+//! containing `$` when it can (see [write_value]) and double quotes
+//! any other value that would not survive unquoted. The two directions
 //! round trip: parsing a serialized file yields the same
 //! (name, value, description) triples, so an exported file can be
 //! edited and imported back with only real edits registering as
@@ -226,11 +227,21 @@ pub fn serialize(
   Ok(out)
 }
 
-/// Write a value, double quoting when it would not survive an
-/// unquoted round trip (whitespace gets trimmed, `#` starts a
-/// comment on some dotenv dialects, quotes would be read as
-/// quoting).
+/// Write a value. One containing `$` is single quoted when it holds
+/// no `'` and no line break: Compose's `env_file:`, systemd and
+/// dotenv libraries take a single quoted value literally, where
+/// they would substitute `$NAME` / `${NAME}` in an unquoted or
+/// double quoted one. Any other value is double quoted when it
+/// would not survive an unquoted round trip (whitespace gets
+/// trimmed, `#` starts a comment on some dotenv dialects, quotes
+/// would be read as quoting), else written as is.
 fn write_value(out: &mut String, value: &str) {
+  if value.contains('$') && !value.contains(['\'', '\n', '\r']) {
+    out.push('\'');
+    out.push_str(value);
+    out.push('\'');
+    return;
+  }
   let needs_quoting = value.chars().any(|c| {
     c.is_whitespace() || matches!(c, '"' | '\'' | '#' | '\\')
   });
@@ -384,9 +395,41 @@ mod tests {
       entry("ESCAPES", "line1\nline2\ttabbed \"quoted\" \\ #tag", ""),
       entry("SINGLE", "it's quoted", "described"),
       entry("HASH", "not # a comment", ""),
+      entry("DOLLAR", "pa$$word", ""),
+      entry("DOLLAR_SPACED", " ${HOME} \\ #x\t$ ", ""),
+      entry("DOLLAR_QUOTE", "it's $5", ""),
+      entry("DOLLAR_LINES", "$a\n$b\r", ""),
     ];
     let serialized = serialize(entries.clone()).unwrap();
     assert_eq!(parse(&serialized).unwrap(), entries);
+  }
+
+  #[test]
+  fn single_quotes_dollar_values() {
+    let out = serialize([
+      entry("A", "pa$$word", ""),
+      entry("B", "${HOME}/x y", ""),
+      entry("C", "a\\$b", ""),
+      // Not representable single quoted: double quoted as before.
+      entry("D", "it's $5", ""),
+      entry("E", "$a\nb", ""),
+      entry("F", "$a\rb", ""),
+      // No `$`: unchanged.
+      entry("G", "plain", ""),
+      entry("H", "has space", ""),
+    ])
+    .unwrap();
+    assert_eq!(
+      out,
+      "A='pa$$word'\n\
+      B='${HOME}/x y'\n\
+      C='a\\$b'\n\
+      D=\"it's $5\"\n\
+      E=\"$a\\nb\"\n\
+      F=\"$a\\rb\"\n\
+      G=plain\n\
+      H=\"has space\"\n"
+    );
   }
 
   #[test]

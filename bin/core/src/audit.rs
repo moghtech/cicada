@@ -39,6 +39,30 @@ use crate::{
   },
 };
 
+/// An error with its causes, as `{:#}` renders them, for a message
+/// a caller or the audit log reads. A failure the auth rate limiter
+/// counted ([mogh_rate_limit::FailedAttempt]) ends at the limiter's
+/// note, which already repeats the causes below it:
+/// `Invalid api key | You have 4 attempts remaining`, not that
+/// followed by `: Invalid api key` again.
+pub(crate) fn error_text(
+  error: &mogh_error::anyhow::Error,
+) -> String {
+  let failed_attempt = error
+    .downcast_ref::<mogh_rate_limit::FailedAttempt>()
+    .map(ToString::to_string);
+  let mut parts = Vec::new();
+  for cause in error.chain() {
+    let text = cause.to_string();
+    let last = failed_attempt.as_deref() == Some(text.as_str());
+    parts.push(text);
+    if last {
+      break;
+    }
+  }
+  parts.join(": ")
+}
+
 /// How often the retention pass runs after the one at startup.
 /// Hourly: rows cross the day-granular cutoff slowly, and a pass
 /// on an already pruned table is one cheap index probe.
@@ -109,7 +133,8 @@ pub struct AuditTarget {
   locator: Option<NodeLocator>,
   /// The owning filesystem, recorded on node targeted rows so the
   /// filesystem target filter surfaces them. Filled by enrichment
-  /// for id referenced nodes.
+  /// for id referenced nodes (before the resolve for deletes, see
+  /// [snapshot_names]).
   filesystem: Option<Uuid>,
   /// The environments an interpolated file read applied, by
   /// reference (id or path) as the request gave them (in order).
@@ -119,7 +144,8 @@ pub struct AuditTarget {
   /// The environment a secret target belongs to, by id, when the
   /// request names it (see [AuditTarget::in_environment]);
   /// resolved to a name by enrichment. Secret targets referenced by
-  /// id learn theirs from the row instead.
+  /// id learn theirs from the row instead (a delete before it
+  /// resolves, see [snapshot_names]).
   environment: Option<Uuid>,
   /// [environments](Self::environments) / [environment](Self::environment)
   /// resolved, set by enrichment.
@@ -128,6 +154,10 @@ pub struct AuditTarget {
   /// (see [AuditTarget::inheriting]): enrichment records their
   /// ancestors too.
   inherits: bool,
+  /// An Environment target referenced by path (see
+  /// [AuditTarget::environment_ref]): enrichment resolves it to the
+  /// environment's id.
+  resolves: bool,
 }
 
 impl AuditTarget {
@@ -148,6 +178,7 @@ impl AuditTarget {
       environment: None,
       resolved_environments: Vec::new(),
       inherits: false,
+      resolves: false,
     })
   }
 
@@ -158,6 +189,24 @@ impl AuditTarget {
   pub fn named(mut self, name: impl Into<String>) -> AuditTarget {
     self.name = Some(name.into());
     self
+  }
+
+  /// An Environment target referenced by id or path, as the
+  /// requests taking either give it (UpdateEnvironmentEnvFile): a
+  /// path resolves to the environment's id in enrichment, so the
+  /// environment's own trail (filtered by id) finds the request.
+  /// One no active environment has keeps the path alone.
+  pub fn environment_ref(reference: &str) -> Option<AuditTarget> {
+    AuditTarget::id(
+      LogTargetKind::Environment,
+      &EnvironmentId(reference.to_string()),
+    )
+    .or_else(|| {
+      let mut target =
+        AuditTarget::name(LogTargetKind::Environment, reference)?;
+      target.resolves = true;
+      Some(target)
+    })
   }
 
   /// The targets for a batch request's typed ids.
@@ -184,6 +233,7 @@ impl AuditTarget {
       environment: None,
       resolved_environments: Vec::new(),
       inherits: false,
+      resolves: false,
     })
   }
 
@@ -204,6 +254,7 @@ impl AuditTarget {
       environment: None,
       resolved_environments: Vec::new(),
       inherits: false,
+      resolves: false,
     })
   }
 
@@ -231,6 +282,7 @@ impl AuditTarget {
         environment: None,
         resolved_environments: Vec::new(),
         inherits: false,
+        resolves: false,
       }
       .interpolating(interpolated, &environments),
     )
@@ -316,55 +368,77 @@ pub fn attach_created_id(targets: &mut [AuditTarget], id: Uuid) {
   }
 }
 
-/// Whether a delete of the kind keeps the row (archives it), so
-/// the record can still look its name up afterwards; the other
-/// kinds are removed outright. Mirrors `target_archived`.
-fn archives_on_delete(kind: LogTargetKind) -> bool {
-  matches!(
-    kind,
-    LogTargetKind::Filesystem
-      | LogTargetKind::Node
-      | LogTargetKind::Environment
-      | LogTargetKind::Secret
-      | LogTargetKind::FilesystemProvider
-      | LogTargetKind::SecretProvider
-      | LogTargetKind::KeyProvider
-      | LogTargetKind::EncryptionKey
-  )
+/// What [snapshot_names] takes from a target's row: its name, and
+/// for a node its filesystem, for a secret its environment.
+struct Snapshot {
+  name: String,
+  filesystem: Option<Uuid>,
+  environment: Option<Uuid>,
 }
 
 /// Names the id targets of a delete which have no name yet, from
-/// their rows while they are there: a hard deleted row (a user, a
-/// login provider) is gone by the time the record is written, and
-/// its name with it. Archiving kinds keep the row and are left to
-/// the enrichment, which leaves a name it finds in place. The
-/// lookups run concurrently, so a batch delete pays one round
-/// trip, not one per id.
+/// their rows while they are there: a removed row is gone by the
+/// time the record is written, and its name with it. That is a
+/// hard deleted kind (a user, a login provider) and the second
+/// delete of an archiving kind alike, which purges what the first
+/// archived (and only the record learns which one happened). Node
+/// targets keep their filesystem and secret targets their
+/// environment the same way, which the enrichment would otherwise
+/// look up; it leaves what it finds here in place. The lookups run
+/// concurrently, so a batch delete pays one round trip, not one per
+/// id.
 pub async fn snapshot_names(targets: &mut [AuditTarget]) {
   let lookups = targets.iter().map(|target| async move {
-    match target.id {
-      Some(id)
-        if target.name.is_none()
-          && !archives_on_delete(target.kind) =>
-      {
-        target_name(target.kind, id)
-          .await
-          .inspect_err(|e| {
-            error!(
-              "Failed to snapshot the audit log target name: {:#}",
-              e.error
-            )
+    let id = match target.id {
+      Some(id) if target.name.is_none() => id,
+      _ => return None,
+    };
+    let snapshot = match target.kind {
+      LogTargetKind::Node => node_audit_info(id).await.map(|info| {
+        info.map(|(name, filesystem, _)| Snapshot {
+          name,
+          filesystem: Some(filesystem),
+          environment: None,
+        })
+      }),
+      LogTargetKind::Secret => {
+        secret_audit_info(id).await.map(|info| {
+          info.map(|(name, environment, _)| Snapshot {
+            name,
+            filesystem: None,
+            environment: Some(environment),
           })
-          .ok()
-          .flatten()
+        })
       }
-      _ => None,
-    }
+      kind => target_name(kind, id).await.map(|name| {
+        name.map(|name| Snapshot {
+          name,
+          filesystem: None,
+          environment: None,
+        })
+      }),
+    };
+    snapshot
+      .inspect_err(|e| {
+        error!(
+          "Failed to snapshot the audit log target name: {:#}",
+          e.error
+        )
+      })
+      .ok()
+      .flatten()
   });
-  let names = futures_util::future::join_all(lookups).await;
-  for (target, name) in targets.iter_mut().zip(names) {
-    if let Some(name) = name {
-      target.name = Some(name);
+  let snapshots = futures_util::future::join_all(lookups).await;
+  for (target, snapshot) in targets.iter_mut().zip(snapshots) {
+    let Some(snapshot) = snapshot else {
+      continue;
+    };
+    target.name = Some(snapshot.name);
+    if snapshot.filesystem.is_some() {
+      target.filesystem = snapshot.filesystem;
+    }
+    if snapshot.environment.is_some() {
+      target.environment = snapshot.environment;
     }
   }
 }
@@ -449,6 +523,31 @@ pub fn record(
   )
 }
 
+/// The per-resource records of a request applying a diff (an env
+/// file import, a folder sync): one Create / Update / Delete record
+/// per resource it actually changed, beside the request-level
+/// record the write dispatch adds. Deletes are refined to Archive
+/// at record time like everywhere else. An empty list records
+/// nothing.
+pub fn record_changes(
+  method: impl std::fmt::Display + Copy,
+  client: &Client,
+  ip: IpAddr,
+  created: Vec<AuditTarget>,
+  updated: Vec<AuditTarget>,
+  deleted: Vec<AuditTarget>,
+) {
+  for (operation, targets) in [
+    (LogOperation::Create, created),
+    (LogOperation::Update, updated),
+    (LogOperation::Delete, deleted),
+  ] {
+    if !targets.is_empty() {
+      record(operation, method, client, ip, targets, None);
+    }
+  }
+}
+
 /// [record] for a caller holding the actor rather than the request
 /// client (the auth surface, see `auth::audit`).
 pub fn record_actor(
@@ -469,7 +568,7 @@ pub fn record_actor(
     name: actor_name,
   } = actor;
   let method = method.to_string();
-  let error = error.map(|e| crate::api::error_text(&e.error));
+  let error = error.map(|e| error_text(&e.error));
 
   tokio::spawn(async move {
     let actor_name = match actor_name {
@@ -759,11 +858,14 @@ pub(crate) async fn enrich(
   // environment inherits records the ancestors it read through
   // beside the environment itself, which stays the target: by id,
   // a path reference resolved to it (so the environment's own
-  // trail, filtered by id, finds the read). One no active
-  // environment has keeps the reference alone (the request failed
-  // on it anyway).
+  // trail, filtered by id, finds the read). A path referenced
+  // write (see [AuditTarget::environment_ref]) resolves the same
+  // way, without ancestors. One no active environment has keeps
+  // the reference alone (the request failed on it anyway).
   for target in &mut targets {
-    if target.kind != LogTargetKind::Environment || !target.inherits {
+    if target.kind != LogTargetKind::Environment
+      || !(target.inherits || target.resolves)
+    {
       continue;
     }
     let reference = match (target.id, &target.name) {
@@ -791,6 +893,9 @@ pub(crate) async fn enrich(
     if target.id.is_none() {
       target.id = environment.id.to_u128().ok().map(Uuid::from_u128);
       target.name = Some(environment.path.clone());
+    }
+    if !target.inherits {
+      continue;
     }
     match expand_with_ancestors(std::slice::from_ref(&environment.id))
       .await

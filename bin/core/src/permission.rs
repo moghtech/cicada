@@ -19,7 +19,7 @@ use crate::{
       filesystem::list_all_filesystems,
       policy::list_policies_for_client,
     },
-    sql::{Page, Sort},
+    sql::{Page, Purge, Sort},
   },
   encryption::Interpolation,
 };
@@ -45,6 +45,17 @@ impl FilesystemAccess {
       .as_ref()
       .is_none_or(|write| write.contains(&filesystem.0))
   }
+  /// Fills the per-client write flag of filesystem records served
+  /// to the client (see [FilesystemRecord::write]): every read and
+  /// listing of them sets it.
+  pub fn mark<'a>(
+    &self,
+    filesystems: impl IntoIterator<Item = &'a mut FilesystemRecord>,
+  ) {
+    for filesystem in filesystems {
+      filesystem.write = self.can_write(&filesystem.id);
+    }
+  }
   /// The readable filesystems as ids, for the scoped list surfaces
   /// (see [granted_filesystems]): `None` when unscoped.
   pub fn granted(&self) -> Option<Vec<FilesystemId>> {
@@ -52,6 +63,55 @@ impl FilesystemAccess {
       .read
       .as_ref()
       .map(|read| read.iter().cloned().map(FilesystemId).collect())
+  }
+  /// Whether a reference (id or name) resolving to no active
+  /// filesystem is refused FORBIDDEN rather than NOT_FOUND (see
+  /// [readable_filesystem]): to a client scoped to specific
+  /// filesystems, unless it is the id of one the client is granted
+  /// (archived since: a purge drops the grant), which tells it
+  /// nothing it does not already know.
+  pub fn hides_missing(&self, reference: &str) -> bool {
+    self.read.is_some()
+      && !crate::db::sql::maybe_id::<FilesystemId>(reference)
+        .is_some_and(|id| {
+          self.can_read(&FilesystemId::from_u128(id.as_u128()))
+        })
+  }
+}
+
+/// An active filesystem by id or name (see
+/// [crate::db::query::filesystem::get_filesystem]) the client may
+/// read, else FORBIDDEN. To a client scoped to specific
+/// filesystems, a filesystem that does not exist is the same
+/// FORBIDDEN as one it is not granted, so it cannot probe which
+/// names exist outside its grants. An id it is granted stays a 404
+/// once archived (see [FilesystemAccess::hides_missing]), and
+/// unscoped clients (admins, `all_filesystems`) see everything
+/// anyway and get the 404. Like [readable_environment].
+pub async fn readable_filesystem(
+  access: &FilesystemAccess,
+  reference: &str,
+) -> mogh_error::Result<FilesystemRecord> {
+  let denied = || {
+    mogh_error::anyhow::anyhow!("Permission denied")
+      .status_code(StatusCode::FORBIDDEN)
+  };
+  match crate::db::query::filesystem::get_filesystem(
+    reference.to_string(),
+  )
+  .await
+  {
+    Ok(filesystem) if access.can_read(&filesystem.id) => {
+      Ok(filesystem)
+    }
+    Ok(_) => Err(denied()),
+    Err(e)
+      if e.status == StatusCode::NOT_FOUND
+        && access.hides_missing(reference) =>
+    {
+      Err(denied())
+    }
+    Err(e) => Err(e),
   }
 }
 
@@ -176,6 +236,8 @@ pub async fn granted_environments(
   Ok(client_secret_access(client).await?.granted())
 }
 
+/// The filesystems the client may read, with its write flag on each
+/// (see [FilesystemAccess::mark]).
 pub async fn list_filesystems_for_client(
   client: &Client,
   terms: &[String],
@@ -183,17 +245,22 @@ pub async fn list_filesystems_for_client(
   sort: Sort<FilesystemSortBy>,
   provider: Option<&FilesystemProviderId>,
 ) -> mogh_error::Result<Vec<FilesystemRecord>> {
-  let Some(filesystems) = granted_filesystems(client).await? else {
-    return list_all_filesystems(terms, page, sort, provider).await;
+  let access = client_filesystem_access(client).await?;
+  let mut filesystems = match access.granted() {
+    None => list_all_filesystems(terms, page, sort, provider).await?,
+    Some(filesystems) => {
+      crate::db::query::filesystem::list_filesystems_by_ids(
+        crate::db::sql::ids_uuid(&filesystems)?,
+        terms,
+        page,
+        sort,
+        provider,
+      )
+      .await?
+    }
   };
-  crate::db::query::filesystem::list_filesystems_by_ids(
-    crate::db::sql::ids_uuid(&filesystems)?,
-    terms,
-    page,
-    sort,
-    provider,
-  )
-  .await
+  access.mark(&mut filesystems);
+  Ok(filesystems)
 }
 
 pub async fn ensure_client_filesystem_permission(
@@ -214,6 +281,20 @@ pub async fn ensure_client_filesystem_permission(
     mogh_error::anyhow::anyhow!("Permission denied")
       .status_code(StatusCode::FORBIDDEN),
   )
+}
+
+/// What a delete by the client may do with what is already archived
+/// (see [Purge]): admins purge it; every other client archives and
+/// restores only, a single delete of an archived row refused (403),
+/// a batch delete leaving it as it is.
+pub fn purge_mode(client: &Client, batch: bool) -> Purge {
+  if client.is_admin_user() {
+    Purge::Allowed
+  } else if batch {
+    Purge::Skipped
+  } else {
+    Purge::Refused
+  }
 }
 
 /// Gates evaluated at once by [filter_permitted]: each does two or
@@ -381,16 +462,40 @@ pub async fn readable_environment(
   access: &SecretAccess,
   reference: &str,
 ) -> mogh_error::Result<EnvironmentRecord> {
+  permitted_environment(access, reference, false).await
+}
+
+/// [readable_environment] for writing secrets: an active
+/// environment by id or path the client may write secrets in, else
+/// FORBIDDEN, a missing one to a client scoped to specific
+/// environments included.
+pub async fn writable_environment(
+  access: &SecretAccess,
+  reference: &str,
+) -> mogh_error::Result<EnvironmentRecord> {
+  permitted_environment(access, reference, true).await
+}
+
+async fn permitted_environment(
+  access: &SecretAccess,
+  reference: &str,
+  write: bool,
+) -> mogh_error::Result<EnvironmentRecord> {
   let denied = || {
     mogh_error::anyhow::anyhow!("Permission denied")
       .status_code(StatusCode::FORBIDDEN)
   };
+  let permitted = |environment: &EnvironmentId| {
+    if write {
+      access.can_write(environment)
+    } else {
+      access.can_read(environment)
+    }
+  };
   match crate::db::query::environment::get_environment(reference)
     .await
   {
-    Ok(environment) if access.can_read(&environment.id) => {
-      Ok(environment)
-    }
+    Ok(environment) if permitted(&environment.id) => Ok(environment),
     Ok(_) => Err(denied()),
     Err(e)
       if e.status == StatusCode::NOT_FOUND
@@ -470,9 +575,16 @@ pub async fn ensure_client_secret_permissions(
   )
 }
 
+/// The checkpoint reads' gate on their target: the client may read
+/// the file's filesystem / the secret's environment (403), and an
+/// archived target (see [hide_archived]: a node on an archived
+/// filesystem, a secret in an archived environment included) is
+/// served to admins only, `missing` (the read's own not found
+/// message) to everyone else.
 pub async fn ensure_client_checkpoint_target_permission(
   client: &Client,
   target: &CheckpointTarget,
+  missing: &str,
 ) -> mogh_error::Result<()> {
   match target {
     CheckpointTarget::Node(id) => {
@@ -482,6 +594,13 @@ pub async fn ensure_client_checkpoint_target_permission(
         client,
         node.filesystem.clone(),
         false,
+      )
+      .await?;
+      hide_archived_node(
+        client,
+        node.archived.is_some(),
+        &node.filesystem,
+        missing,
       )
       .await
     }
@@ -493,7 +612,68 @@ pub async fn ensure_client_checkpoint_target_permission(
         &secret.environment,
         false,
       )
+      .await?;
+      hide_archived_in_environment(
+        client,
+        secret.archived.is_some(),
+        &secret.environment,
+        missing,
+      )
       .await
     }
   }
+}
+
+/// Archived rows belong to the archive, which only admins browse
+/// (and restore from): a by-id read of one answers every other
+/// client the 404 of a row that does not exist, `missing` being
+/// the lookup's own not found message. The reads call it after
+/// their permission check, so a client the row is not granted to
+/// still gets the 403 it would for an active row.
+pub fn hide_archived(
+  client: &Client,
+  archived: bool,
+  missing: &str,
+) -> mogh_error::Result<()> {
+  if archived && !client.is_admin_user() {
+    return Err(
+      mogh_error::anyhow::anyhow!("{missing}")
+        .status_code(StatusCode::NOT_FOUND),
+    );
+  }
+  Ok(())
+}
+
+/// [hide_archived] for a secret or secret mapping in `environment`:
+/// archived itself (`archived`), or carried by its archived
+/// environment.
+pub async fn hide_archived_in_environment(
+  client: &Client,
+  archived: bool,
+  environment: &EnvironmentId,
+  missing: &str,
+) -> mogh_error::Result<()> {
+  if client.is_admin_user() {
+    return Ok(());
+  }
+  let archived = archived
+    || crate::db::query::environment::is_archived(environment)
+      .await?;
+  hide_archived(client, archived, missing)
+}
+
+/// [hide_archived] for a node on `filesystem`: archived itself
+/// (`archived`), or carried by its archived filesystem.
+pub async fn hide_archived_node(
+  client: &Client,
+  archived: bool,
+  filesystem: &FilesystemId,
+  missing: &str,
+) -> mogh_error::Result<()> {
+  if client.is_admin_user() {
+    return Ok(());
+  }
+  let archived = archived
+    || crate::db::query::filesystem::is_archived(filesystem).await?;
+  hide_archived(client, archived, missing)
 }

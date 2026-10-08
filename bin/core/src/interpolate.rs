@@ -1,36 +1,65 @@
 use std::collections::HashMap;
 
 use cicada_client::entities::{
-  InterpolationMode, environment::EnvironmentId,
-  secret::SecretRecord, secret_mapping::SecretMappingRecord,
+  InterpolationMode, encryption_key::EncryptionKeyId,
+  environment::EnvironmentId, secret_mapping::SecretMappingRecord,
   secret_provider::SecretProviderRecord,
 };
 use futures_util::{TryStreamExt, stream::FuturesUnordered};
 use mogh_encryption::Zeroizing;
-use mogh_error::anyhow::{self, anyhow};
+use mogh_error::{
+  AddStatusCodeError as _, StatusCode,
+  anyhow::{self, anyhow},
+};
 
 use crate::{
-  db::query::secret::list_secrets_matching,
-  db::query::secret_mapping::mappings_for_environments,
+  db::{
+    query::{
+      self, secret::list_secrets_matching,
+      secret_mapping::mappings_for_environments,
+    },
+    records::SecretRecord,
+  },
   encryption::{decrypt_secret_value, into_plain},
   secret_providers::SecretValue,
 };
 
 /// A local secret as interpolation sees it: its name, environment
-/// and decrypted value (None when its key awaits initialization),
-/// wiped on drop.
+/// and value (None when it holds no data), wiped on drop.
 #[derive(Clone)]
 pub struct LocalSecret {
   pub name: String,
   pub environment: EnvironmentId,
-  pub data: Option<SecretValue>,
+  pub data: Option<LocalValue>,
+}
+
+/// A local secret's value, or the key it cannot be read without.
+#[derive(Clone)]
+pub enum LocalValue {
+  Value(SecretValue),
+  /// The secret's encryption key (by id) awaits initialization:
+  /// the secret is there, but its value cannot be read.
+  Uninitialized(EncryptionKeyId),
 }
 
 impl LocalSecret {
   async fn decrypt(
     mut secret: SecretRecord,
   ) -> mogh_error::Result<LocalSecret> {
-    let data = decrypt_secret_value(&mut secret).await?;
+    // Data is only ever stored together with the key it is under
+    // (secrets_data_keyed), so a keyed secret decrypting to
+    // nothing is one whose key awaits initialization.
+    let encryption_key = secret.encryption_key.clone();
+    let data = match (
+      decrypt_secret_value(&mut secret).await?,
+      encryption_key,
+    ) {
+      (Some(value), _) => Some(LocalValue::Value(value)),
+      (None, Some(encryption_key)) => {
+        Some(LocalValue::Uninitialized(encryption_key))
+      }
+      (None, None) => None,
+    };
     Ok(LocalSecret {
       name: secret.name,
       environment: secret.environment,
@@ -43,7 +72,16 @@ impl LocalSecret {
 pub type SecretValues = HashMap<String, SecretValue>;
 
 /// The local secrets by (name, environment id), wiped on drop.
-pub type LocalValues = HashMap<(String, String), SecretValue>;
+pub type LocalValues = HashMap<(String, String), LocalValue>;
+
+/// A secret interpolation would use but cannot read, its
+/// encryption key awaiting initialization.
+#[derive(Debug, Clone)]
+pub struct UninitializedSecret {
+  pub name: String,
+  pub environment: EnvironmentId,
+  pub encryption_key: EncryptionKeyId,
+}
 
 /// The per-environment mapping fallback chains, keyed by
 /// environment id, each in resolution order (see
@@ -53,10 +91,10 @@ type MappingChains =
 
 /// Flattens decrypted secrets into a (name, environment id) ->
 /// value map for per-environment resolution. Secrets in
-/// environments not listed are dropped. A secret whose encryption
-/// key is not initialized (data is None) is treated as absent:
-/// the name falls through to the environment's mapping chain and
-/// the missing behaviors, rather than serving an empty string.
+/// environments not listed are dropped, and so are secrets holding
+/// no data at all. A secret whose encryption key awaits
+/// initialization is kept: it holds its name in its environment
+/// like any other (see [resolve_secret_values]).
 pub fn secrets_by_name_environment(
   secrets: Vec<LocalSecret>,
   environments: &[EnvironmentId],
@@ -76,43 +114,96 @@ pub fn secrets_by_name_environment(
 /// precedence, then its mapping chain is tried in order (first
 /// mapping holding the name wins). Names no environment resolves
 /// are absent from the result (the missing behaviors apply).
+///
+/// A name whose winning local secret cannot be read (its key
+/// awaits initialization) fails the resolution, every such name
+/// listed in the error: it is never served from an earlier
+/// environment, its own mapping chain or a default instead, which
+/// would hand out another value than the one stored for it.
 pub fn resolve_secret_values(
   names: &[String],
   environments: &[EnvironmentId],
   local: &LocalValues,
   chains: &MappingChains,
   mapping_values: &HashMap<String, SecretValues>,
-) -> SecretValues {
+) -> Result<SecretValues, Vec<UninitializedSecret>> {
   let mut values = HashMap::new();
+  let mut uninitialized = Vec::new();
   for name in names {
     for environment in environments.iter().rev() {
-      let value = local
-        .get(&(name.clone(), environment.0.clone()))
-        .or_else(|| {
-          chains.get(&environment.0).and_then(|chain| {
-            chain.iter().find_map(|(mapping, _)| {
-              mapping_values
-                .get(&mapping.id.0)
-                .and_then(|values| values.get(name))
-            })
-          })
-        });
-      if let Some(value) = value {
+      match local.get(&(name.clone(), environment.0.clone())) {
+        Some(LocalValue::Value(value)) => {
+          values.insert(name.clone(), value.clone());
+          break;
+        }
+        Some(LocalValue::Uninitialized(encryption_key)) => {
+          uninitialized.push(UninitializedSecret {
+            name: name.clone(),
+            environment: environment.clone(),
+            encryption_key: encryption_key.clone(),
+          });
+          break;
+        }
+        None => {}
+      }
+      let mapped = chains.get(&environment.0).and_then(|chain| {
+        chain.iter().find_map(|(mapping, _)| {
+          mapping_values
+            .get(&mapping.id.0)
+            .and_then(|values| values.get(name))
+        })
+      });
+      if let Some(value) = mapped {
         values.insert(name.clone(), value.clone());
         break;
       }
     }
   }
-  values
+  if uninitialized.is_empty() {
+    Ok(values)
+  } else {
+    Err(uninitialized)
+  }
+}
+
+/// The `409` for the names [resolve_secret_values] could not read,
+/// each naming its encryption key (and the secret, by environment
+/// path): initializing the key is what resolves it.
+async fn uninitialized_error(
+  secrets: Vec<UninitializedSecret>,
+) -> mogh_error::Error {
+  let mut messages = Vec::with_capacity(secrets.len());
+  for secret in secrets {
+    let encryption_key = query::encryption_key::get_encryption_key(
+      &secret.encryption_key.0,
+    )
+    .await
+    .map(|encryption_key| encryption_key.name)
+    .unwrap_or(secret.encryption_key.0);
+    let environment =
+      query::environment::fetch_any(&secret.environment)
+        .await
+        .map(|environment| environment.path)
+        .unwrap_or(secret.environment.0);
+    messages.push(format!(
+      "Encryption key '{encryption_key}' awaits initialization: \
+      secret '{}' in environment '{environment}' cannot be read",
+      secret.name
+    ));
+  }
+  anyhow!("{}", messages.join(" | "))
+    .context("Interpolation failed")
+    .status_code(StatusCode::CONFLICT)
 }
 
 /// The names a mapping can still contribute, in the order given:
 /// those no local secret holds in the mapping's environment or any
 /// later one (later environments win, and within an environment
-/// local beats the chain — see [resolve_secret_values]). A local
-/// secret in an earlier environment does not exclude a name: the
-/// mapping outranks it. Mappings with no residual names are never
-/// queried.
+/// local beats the chain — see [resolve_secret_values]), one whose
+/// key awaits initialization included (it settles the name too, as
+/// an error). A local secret in an earlier environment does not
+/// exclude a name: the mapping outranks it. Mappings with no
+/// residual names are never queried.
 fn residual_names(
   names: &[String],
   environments: &[EnvironmentId],
@@ -206,7 +297,9 @@ pub async fn interpolate_secrets(
   environments: &[EnvironmentId],
 ) -> mogh_error::Result<String> {
   // All regexes use group 1 as the optional escape indicator
-  // and group 2 as the variable content.
+  // and group 2 as the variable content. The bracket modes' group 3
+  // consumes the third closing delimiter of an escape; after a
+  // reference it is literal text the replacement keeps.
   let var_regex = match mode {
     InterpolationMode::Brackets => {
       regex::Regex::new(r"\[(\[)?\[([^\]]+)\]\](\])?").unwrap()
@@ -336,13 +429,18 @@ pub async fn interpolate_secrets(
     .try_collect::<HashMap<_, _>>()
     .await?;
 
-  let secrets = resolve_secret_values(
+  let secrets = match resolve_secret_values(
     &secret_names,
     environments,
     &local,
     &chains,
     &mapping_values,
-  );
+  ) {
+    Ok(secrets) => secrets,
+    Err(uninitialized) => {
+      return Err(uninitialized_error(uninitialized).await);
+    }
+  };
 
   let mut errors = Vec::new();
 
@@ -363,6 +461,9 @@ pub async fn interpolate_secrets(
       return unescaped;
     }
 
+    // `{"port": {{PORT}}}` keeps its closing brace.
+    let trail = caps.get(3).map_or("", |m| m.as_str());
+
     let capture = caps[2].trim();
 
     if capture.contains(opener) {
@@ -370,7 +471,7 @@ pub async fn interpolate_secrets(
       errors.push(format!(
         "Nested placeholder in '{capture}' is not supported (placeholders do not nest)"
       ));
-      return Default::default();
+      return trail.to_string();
     }
 
     let (secret_name, missing_behavior) = capture
@@ -386,12 +487,12 @@ pub async fn interpolate_secrets(
 
     if let Some(value) = secrets.get(secret_name) {
       trace!(name = secret_name, "Found secret");
-      return value.to_string();
+      return format!("{}{trail}", value.as_str());
     }
 
     trace!(name = secret_name, "Did not find matching secret");
 
-    missing_value(secret_name, missing_behavior, &mut errors)
+    missing_value(secret_name, missing_behavior, &mut errors) + trail
   });
 
   if errors.is_empty() {
@@ -418,7 +519,19 @@ mod tests {
     LocalSecret {
       name: name.into(),
       environment: EnvironmentId(environment.into()),
-      data: Some(Zeroizing::new(format!("{name}@{environment}"))),
+      data: Some(LocalValue::Value(Zeroizing::new(format!(
+        "{name}@{environment}"
+      )))),
+    }
+  }
+
+  /// A secret whose key (`cold`) awaits initialization.
+  fn uninitialized(name: &str, environment: &str) -> LocalSecret {
+    LocalSecret {
+      data: Some(LocalValue::Uninitialized(EncryptionKeyId(
+        String::from("cold"),
+      ))),
+      ..secret(name, environment)
     }
   }
 
@@ -491,7 +604,8 @@ mod tests {
       &local,
       &MappingChains::new(),
       &HashMap::new(),
-    );
+    )
+    .unwrap();
     assert_eq!(*values["A"], "A@prod");
     assert_eq!(*values["B"], "B@base");
     // Not in requested environments
@@ -505,7 +619,8 @@ mod tests {
       &local,
       &MappingChains::new(),
       &HashMap::new(),
-    );
+    )
+    .unwrap();
     assert_eq!(*values["A"], "A@base");
   }
 
@@ -517,37 +632,79 @@ mod tests {
   }
 
   #[test]
-  fn uninitialized_key_secrets_fall_through() {
-    let environments = envs(&["prod"]);
-    // A's key is not initialized (data None): the name must not
-    // resolve to "" but fall through to the mapping chain, and be
-    // missing when no mapping holds it either.
-    let mut uninitialized = secret("A", "prod");
-    uninitialized.data = None;
-    let mut b = secret("B", "prod");
-    b.data = None;
+  fn uninitialized_key_secrets_fail_resolution() {
+    let environments = envs(&["base", "prod"]);
+    let mut empty = secret("E", "prod");
+    empty.data = None;
     let local = secrets_by_name_environment(
-      vec![uninitialized, b, secret("C", "prod")],
+      vec![
+        uninitialized("A", "prod"),
+        secret("A", "base"),
+        uninitialized("B", "prod"),
+        uninitialized("C", "base"),
+        secret("C", "prod"),
+        uninitialized("D", "base"),
+        empty,
+        secret("E", "base"),
+      ],
       &environments,
     );
-    assert_eq!(local.len(), 1);
+    // Held: the unreadable secrets keep their names, the one
+    // holding no data at all is dropped.
+    assert_eq!(local.len(), 7);
+    // B's mapping on prod would hold it, D's on prod too.
     let mapping = claim("p1", "prod", 0);
     let chains =
       MappingChains::from([("prod".to_string(), vec![mapping])]);
     let mapping_values = HashMap::from([(
       "p1".to_string(),
-      HashMap::from([("A".to_string(), value("A@p1"))]),
+      HashMap::from([
+        ("B".to_string(), value("B@p1")),
+        ("D".to_string(), value("D@p1")),
+      ]),
     )]);
-    let values = resolve_secret_values(
-      &names(&["A", "B", "C"]),
-      &environments,
-      &local,
-      &chains,
-      &mapping_values,
+    let resolve = |names_: &[&str]| {
+      resolve_secret_values(
+        &names(names_),
+        &environments,
+        &local,
+        &chains,
+        &mapping_values,
+      )
+    };
+    // A would be read from prod: never the earlier base value
+    // instead. B would be read from prod too: never its own
+    // mapping chain instead (local beats the chain).
+    let error = resolve(&["A", "B", "C"]).unwrap_err();
+    assert_eq!(
+      error
+        .iter()
+        .map(|secret| (
+          secret.name.as_str(),
+          secret.environment.0.as_str(),
+          secret.encryption_key.0.as_str()
+        ))
+        .collect::<Vec<_>>(),
+      [("A", "prod", "cold"), ("B", "prod", "cold")]
     );
-    assert_eq!(*values["A"], "A@p1");
-    assert!(!values.contains_key("B"));
+    // An unreadable secret a later environment outranks is not
+    // read, so it fails nothing: C from prod's local, D from
+    // prod's mapping. E (no data) is absent in prod, so base's.
+    let values = resolve(&["C", "D", "E"]).unwrap();
     assert_eq!(*values["C"], "C@prod");
+    assert_eq!(*values["D"], "D@p1");
+    assert_eq!(*values["E"], "E@base");
+    // The mapping is never asked for a name an unreadable secret
+    // settles in its environment.
+    assert_eq!(
+      residual_names(
+        &names(&["A", "B", "D"]),
+        &environments,
+        &local,
+        &EnvironmentId("prod".into())
+      ),
+      names(&["D"])
+    );
   }
 
   #[tokio::test]
@@ -583,6 +740,56 @@ mod tests {
     assert_eq!(out, "${NOT_A_SECRET}");
   }
 
+  #[tokio::test]
+  async fn a_closing_delimiter_after_a_reference_is_kept() {
+    // No environments: nothing is looked up, the `:-` defaults
+    // stand in for the values.
+    for (mode, data, expected) in [
+      // A reference followed by a literal closing delimiter keeps
+      // it (regression: it was swallowed as if escaped).
+      (
+        InterpolationMode::CurlyBrackets,
+        r#"{"port": {{PORT:-5432}}}"#,
+        r#"{"port": 5432}"#,
+      ),
+      (
+        InterpolationMode::CurlyBrackets,
+        "{a: {b: {{X:-v}}}}",
+        "{a: {b: v}}",
+      ),
+      (InterpolationMode::Brackets, "[1, [[X:-2]]]", "[1, 2]"),
+      (InterpolationMode::Brackets, "[[X:-v]]]]", "v]]"),
+      (InterpolationMode::EnvVar, "{${X:-v}}", "{v}"),
+      // The tripled escape still unescapes, and the unbalanced
+      // forms keep their output.
+      (InterpolationMode::CurlyBrackets, "{{{KEEP}}}", "{{KEEP}}"),
+      (InterpolationMode::CurlyBrackets, "{{{KEEP}}}}", "{{KEEP}}}"),
+      (InterpolationMode::Brackets, "[[[KEEP]]]", "[[KEEP]]"),
+      (InterpolationMode::Brackets, "[[[KEEP]]", "[[KEEP]]"),
+      (InterpolationMode::Brackets, "[[[KEEP]]]]", "[[KEEP]]]"),
+      (InterpolationMode::EnvVar, "$${KEEP}}", "${KEEP}}"),
+    ] {
+      let out = interpolate_secrets(
+        Zeroizing::new(data.to_string()),
+        mode,
+        &[],
+      )
+      .await
+      .unwrap();
+      assert_eq!(out, expected, "{mode:?}: {data}");
+    }
+    // Without a default the missing name is still an error.
+    let error = interpolate_secrets(
+      Zeroizing::new(String::from("{{X}}}")),
+      InterpolationMode::CurlyBrackets,
+      &[],
+    )
+    .await
+    .unwrap_err();
+    let error = format!("{:#}", error.error);
+    assert!(error.contains("Missing secret 'X'"), "{error}");
+  }
+
   #[test]
   fn providers_layer_with_local_secrets() {
     let environments = envs(&["base", "prod"]);
@@ -608,7 +815,8 @@ mod tests {
       &local,
       &chains,
       &mapping_values,
-    );
+    )
+    .unwrap();
     // Mapping in the later environment beats local in an earlier one.
     assert_eq!(*values["A"], "A@p1");
     // Local beats the mapping within the same environment.
@@ -702,7 +910,8 @@ mod tests {
       &HashMap::new(),
       &chains,
       &mapping_values,
-    );
+    )
+    .unwrap();
     assert_eq!(*values["A"], "A@p1");
     assert_eq!(*values["B"], "B@p2");
   }
@@ -724,7 +933,8 @@ mod tests {
       &HashMap::new(),
       &chains,
       &mapping_values,
-    );
+    )
+    .unwrap();
     assert!(values.is_empty());
   }
 

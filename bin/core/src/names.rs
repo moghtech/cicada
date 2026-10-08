@@ -1,5 +1,7 @@
-//! What a filesystem, a node, an environment or a secret may be
-//! called.
+//! What a filesystem, a node, an environment, a secret, a secret
+//! mapping, a device, an onboarding key or a policy may be called,
+//! and the group tags users, devices, policies and onboarding keys
+//! carry.
 //! Enforced at the api boundary (400) rather than the database,
 //! so the reason reaches the client.
 
@@ -11,10 +13,11 @@ use mogh_error::{
 /// filesystem and environment names. Most filesystems cap a file
 /// name at 255 bytes (`NAME_MAX`), so a longer node or filesystem
 /// name could never materialize on a device; environments follow
-/// the same rule (a name is one segment of the environment's path).
-/// It also keeps the names well inside the btree index entry limit
-/// (about 2.7 kB), which failed longer names with a 500 (54000),
-/// and their audit rows with them.
+/// the same rule (a name is one segment of the environment's path),
+/// and so do the [labels](validate_label). It also keeps the names
+/// well inside the btree index entry limit (about 2.7 kB), which
+/// failed longer names with a 500 (54000), and their audit rows
+/// with them.
 pub(crate) const MAX_NAME_BYTES: usize = 255;
 
 /// The longest secret name, in bytes: secrets may be addressed by
@@ -39,6 +42,42 @@ fn ensure_name_length(
     );
   }
   Ok(())
+}
+
+/// Validates the name of a device, an onboarding key or a policy,
+/// returning it trimmed: not empty, at most [MAX_NAME_BYTES] long.
+/// These names only label the row (lists, audit rows, the client
+/// a request authenticated as), so no character is reserved, but
+/// `web` and `web ` must not be two names, nor `""` one at all.
+/// `kind` names the resource in the error.
+pub(crate) fn validate_label(
+  kind: &str,
+  name: &str,
+) -> mogh_error::Result<String> {
+  let name = name.trim();
+  ensure_name_length(kind, name, MAX_NAME_BYTES)?;
+  if name.is_empty() {
+    return Err(
+      anyhow!("Invalid {kind} name: a name must not be empty.")
+        .status_code(StatusCode::BAD_REQUEST),
+    );
+  }
+  Ok(name.to_string())
+}
+
+/// The group tags of a user, a device, a policy or an onboarding
+/// key as they are stored: each trimmed, empty ones dropped, and
+/// repeats dropped (the first kept). Policies apply by exact group
+/// overlap, so `ops ` on a device would silently miss the `ops`
+/// policy, and an empty group would match every other one.
+pub(crate) fn normalize_groups(groups: Vec<String>) -> Vec<String> {
+  crate::db::query::user::dedupe(
+    groups
+      .into_iter()
+      .map(|group| group.trim().to_string())
+      .filter(|group| !group.is_empty())
+      .collect(),
+  )
 }
 
 /// Validates a node name, returning it trimmed: the single path
@@ -238,6 +277,44 @@ pub(crate) fn validate_secret_name(
   Ok(name.to_string())
 }
 
+/// Validates a secret mapping name, returning it trimmed. The name
+/// is a label: errors and logs name the mapping by it, and the UI
+/// and Terraform tell an environment's mappings apart by it, so it
+/// may hold any character, but an empty one names nothing. At most
+/// [MAX_NAME_BYTES] long, which keeps it inside the btree entry
+/// limit of the `(environment, name)` index.
+pub(crate) fn validate_mapping_name(
+  name: &str,
+) -> mogh_error::Result<String> {
+  let name = name.trim();
+  ensure_name_length("secret mapping", name, MAX_NAME_BYTES)?;
+  if name.is_empty() {
+    return Err(
+      anyhow!("Invalid secret mapping name: it must not be empty.")
+        .status_code(StatusCode::BAD_REQUEST),
+    );
+  }
+  Ok(name.to_string())
+}
+
+/// Validates the name of a resource no grammar addresses by path
+/// (an encryption key, a key / secret / filesystem provider),
+/// returning it trimmed: not empty. Over-long names are refused
+/// centrally (the index entry limit, 400).
+pub(crate) fn validate_plain_name(
+  kind: &str,
+  name: &str,
+) -> mogh_error::Result<String> {
+  let name = name.trim();
+  if name.is_empty() {
+    return Err(
+      anyhow!("Invalid {kind} name: a name must not be empty.")
+        .status_code(StatusCode::BAD_REQUEST),
+    );
+  }
+  Ok(name.to_string())
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -301,6 +378,29 @@ mod tests {
   }
 
   #[test]
+  fn labels_are_trimmed_and_not_empty() {
+    assert_eq!(validate_label("device", " web 1 ").unwrap(), "web 1");
+    // No character is reserved.
+    for name in ["a/b", "a,b", "..", "a|b;c"] {
+      assert_eq!(validate_label("policy", name).unwrap(), name);
+    }
+    for name in ["", " ", "\t\n"] {
+      let err = validate_label("device", name).unwrap_err();
+      assert_eq!(err.status, StatusCode::BAD_REQUEST, "{name:?}");
+      assert!(format!("{:#}", err.error).contains("device name"));
+    }
+  }
+
+  #[test]
+  fn groups_are_trimmed_and_deduped() {
+    let groups = [" ops", "", "dev", "ops ", "  ", "dev", "a b"]
+      .map(String::from)
+      .to_vec();
+    assert_eq!(normalize_groups(groups), ["ops", "dev", "a b"]);
+    assert!(normalize_groups(vec![String::from(" ")]).is_empty());
+  }
+
+  #[test]
   fn node_names_keep_the_path_component_rule_only() {
     for name in ["a+b", "a,b", "a|b", "a;b", "a?b", "a&b", "a=b"] {
       assert_eq!(validate_name("node", name).unwrap(), name);
@@ -311,10 +411,11 @@ mod tests {
   fn names_are_length_capped() {
     // Bytes, not chars: 'é' is two.
     let at_cap = "a".repeat(MAX_NAME_BYTES);
-    let validators: [fn(&str) -> mogh_error::Result<String>; 3] = [
+    let validators: [fn(&str) -> mogh_error::Result<String>; 4] = [
       |name| validate_name("node", name),
       validate_filesystem_name,
       validate_environment_name,
+      |name| validate_label("device", name),
     ];
     for validate in validators {
       assert_eq!(validate(&at_cap).unwrap(), at_cap);
@@ -337,6 +438,34 @@ mod tests {
   }
 
   #[test]
+  fn mapping_names_are_trimmed_labels() {
+    assert_eq!(
+      validate_mapping_name(" vault kv ").unwrap(),
+      "vault kv"
+    );
+    // A label: path separators and the other names' reserved
+    // characters are fine.
+    for name in ["a/b", "a:b", "a=b", "a,b|c"] {
+      assert_eq!(validate_mapping_name(name).unwrap(), name);
+    }
+    for name in ["", "   ", "\n"] {
+      let err = validate_mapping_name(name).unwrap_err();
+      assert_eq!(err.status, StatusCode::BAD_REQUEST, "{name:?}");
+      assert!(
+        format!("{:#}", err.error)
+          .contains("Invalid secret mapping name"),
+        "{name:?}"
+      );
+    }
+    let at_cap = "m".repeat(MAX_NAME_BYTES);
+    assert_eq!(validate_mapping_name(&at_cap).unwrap(), at_cap);
+    assert_eq!(
+      status(validate_mapping_name(&format!("{at_cap}m"))),
+      StatusCode::BAD_REQUEST
+    );
+  }
+
+  #[test]
   fn secret_names_refuse_the_interpolation_separator() {
     assert_eq!(validate_secret_name(" DB_URL ").unwrap(), "DB_URL");
     // `/` (Vault folders), dots, and the closing delimiters of the
@@ -351,5 +480,25 @@ mod tests {
       status(validate_secret_name("A=B")),
       StatusCode::BAD_REQUEST
     );
+  }
+  #[test]
+  fn plain_names_are_trimmed_and_non_empty() {
+    assert_eq!(
+      validate_plain_name("encryption key", " prod ").unwrap(),
+      "prod"
+    );
+    // No path rule: these names address nothing by path.
+    assert_eq!(
+      validate_plain_name("key provider", "eu/vault.v2").unwrap(),
+      "eu/vault.v2"
+    );
+    for name in ["", "  ", "\n\t"] {
+      assert_eq!(
+        validate_plain_name("key provider", name)
+          .unwrap_err()
+          .status,
+        StatusCode::BAD_REQUEST
+      );
+    }
   }
 }
