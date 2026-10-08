@@ -975,6 +975,131 @@ pub(super) async fn node_writes_suite() {
   assert_eq!(seen, None, "the copy was visible before its data");
   assert_eq!(copied.unwrap().data.as_deref(), Some("all at once"));
 
+  // ==== a byte write needs the contents it splices into ====
+
+  // Under a key awaiting initialization (the Memory key dropped
+  // from the process, as after a restart), the contents cannot be
+  // read: the byte write refuses (409, like the strict reads)
+  // rather than splicing into an empty file, which would replace
+  // the contents should the key be initialized before it encrypts.
+  let kept = CreateNode {
+    filesystem: fs.id.clone(),
+    parent: 1,
+    name: String::from("kept.txt"),
+    kind: NodeKind::File,
+    data: Some(String::from("hello")),
+    ..Default::default()
+  }
+  .resolve(&admin)
+  .await
+  .unwrap();
+  crate::encryption::encryption_keys().remove(&key.id.0);
+  let err = UpdateNodeDataBytes {
+    filesystem: fs.id.clone(),
+    inode: kept.inode,
+    data: b" world".to_vec(),
+    offset: 5,
+    ..Default::default()
+  }
+  .resolve(&admin)
+  .await
+  .unwrap_err();
+  assert_eq!(err.status, StatusCode::CONFLICT);
+  assert!(
+    format!("{:#}", err.error).contains("is not initialized"),
+    "{:#}",
+    err.error
+  );
+  // Initialized again, the contents are as they were, and the
+  // byte write lands on them.
+  crate::encryption::encryption_keys().insert(
+    key.id.0.clone(),
+    mogh_encryption::Key::from_bytes(&mut [61; 32]),
+    Default::default(),
+  );
+  let read = || async {
+    decrypt_node(
+      query::node::get_node(&kept.id.0).await.unwrap(),
+      &Interpolation::Disabled,
+    )
+    .await
+    .unwrap()
+    .data
+  };
+  assert_eq!(read().await.as_deref(), Some("hello"));
+  UpdateNodeDataBytes {
+    filesystem: fs.id.clone(),
+    inode: kept.inode,
+    data: b" world".to_vec(),
+    offset: 5,
+    ..Default::default()
+  }
+  .resolve(&admin)
+  .await
+  .unwrap();
+  assert_eq!(read().await.as_deref(), Some("hello world"));
+
+  // ==== concurrent byte writes both land ====
+
+  // A byte write splices its chunk into the contents it read and
+  // writes the whole file back. Another write committing in between
+  // must not be dropped: here it commits while the byte write (which
+  // has read and spliced by then) waits on the node's row lock, so
+  // the byte write's compare-and-swap on the envelope it read fails,
+  // and it reads and splices again.
+  let mut blocker = crate::db::pool().begin().await.unwrap();
+  sqlx::query("SELECT 1 FROM nodes WHERE id = $1 FOR NO KEY UPDATE")
+    .bind(crate::db::sql::id_uuid(&kept.id).unwrap())
+    .execute(&mut *blocker)
+    .await
+    .unwrap();
+  let write = UpdateNodeDataBytes {
+    filesystem: fs.id.clone(),
+    inode: kept.inode,
+    data: b"J".to_vec(),
+    offset: 0,
+    ..Default::default()
+  }
+  .resolve(&admin);
+  let interleave = {
+    let (key, kept) = (key.id.clone(), kept.id.clone());
+    async move {
+      let mut waiting = false;
+      for _ in 0..250 {
+        waiting = sqlx::query_scalar::<_, bool>(
+          "SELECT EXISTS(SELECT 1 FROM pg_stat_activity
+           WHERE datname = current_database()
+             AND wait_event_type = 'Lock')",
+        )
+        .fetch_one(crate::db::pool())
+        .await
+        .unwrap();
+        if waiting {
+          break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20))
+          .await;
+      }
+      assert!(waiting, "the byte write never waited on the node");
+      let appended = encrypt_data(&key.0, b"hello world!", &kept.0)
+        .await
+        .unwrap();
+      query::node::update_node_data_on(
+        &mut *blocker,
+        kept,
+        key,
+        appended,
+        12,
+      )
+      .await
+      .unwrap();
+      blocker.commit().await.unwrap();
+    }
+  };
+  let (written, ()) = tokio::join!(write, interleave);
+  assert_eq!(written.unwrap().data.as_deref(), Some("Jello world!"));
+  assert_eq!(read().await.as_deref(), Some("Jello world!"));
+
   purge_fs(&quiet_fs.id).await;
   purge_fs(&fs.id).await;
   purge_key(&key.id).await;
@@ -999,7 +1124,7 @@ pub(super) async fn node_size_suite() {
   };
   use mogh_resolver::Resolve as _;
 
-  use crate::encryption::{encrypt_data, rotate_envelope_key};
+  use crate::encryption::encrypt_data;
 
   let client = user_client("size-admin", true, Vec::new()).await;
   let admin = write_args(client.clone());
@@ -1101,14 +1226,23 @@ pub(super) async fn node_size_suite() {
     .unwrap();
   assert_ne!(after.key, before.key, "envelope re-wrapped");
   assert_eq!(size_of(file.id.clone()).await, 18);
-  // ...and the guarded write-back the key rotations use.
-  let rewrapped =
-    rotate_envelope_key(&key.id.0, after.clone(), &file.id.0)
-      .await
-      .unwrap();
+  // ...and the guarded write-back the key rotations use, which
+  // moves the wrapped data key alone.
+  let rewrapped = crate::encryption::rotate_encryption_key(
+    &key.id.0,
+    after.clone(),
+    &file.id.0,
+    &key.id.0,
+  )
+  .await
+  .unwrap();
   assert!(
-    query::node::update_node_data_if(
-      &file.id, &key.id, rewrapped, &after.key
+    query::data_key::rewrap_data_key_if(
+      query::data_key::EnvelopeTable::Nodes,
+      crate::db::sql::id_uuid(&file.id).unwrap(),
+      &key.id,
+      &rewrapped,
+      &after.key
     )
     .await
     .unwrap()
@@ -1263,4 +1397,351 @@ pub(super) async fn node_size_suite() {
   purge_fs(&fs.id).await;
   purge_env(&env).await;
   purge_key(&key.id).await;
+}
+
+/// Interpolated reads keep a literal closing delimiter right after
+/// a reference (`{"port": {{PORT}}}` stays valid JSON), in both
+/// bracket modes, while the tripled escapes still unescape.
+pub(super) async fn interpolation_delimiters_suite() {
+  use cicada_client::{
+    api::{
+      read::FindNode,
+      write::{CreateNode, CreateSecret},
+    },
+    entities::InterpolationMode,
+  };
+  use mogh_resolver::Resolve as _;
+
+  let client = user_client("delim-admin", true, Vec::new()).await;
+  let admin = write_args(client.clone());
+  let reader = read_args(client);
+  let key = seeded_memory_key("delim-key", 63).await;
+  let fs = query::filesystem::create_filesystem(
+    cicada_client::api::write::CreateFilesystem {
+      interpolation: Some(InterpolationMode::CurlyBrackets),
+      encryption_key: Some(key.id.clone()),
+      ..filesystem_body("delim-fs")
+    },
+  )
+  .await
+  .unwrap();
+  let env =
+    query::environment::create_environment(CreateEnvironment {
+      parent: None,
+      name: String::from("delim-env"),
+      description: String::new(),
+      encryption_key: Some(key.id.clone()),
+    })
+    .await
+    .unwrap()
+    .id;
+  CreateSecret {
+    name: String::from("PORT"),
+    environment: env.clone(),
+    description: String::new(),
+    data: Some(String::from("5432")),
+    checkpoint_name: None,
+    checkpoint_description: None,
+  }
+  .resolve(&admin)
+  .await
+  .unwrap();
+
+  let read = |name: &str, mode: InterpolationMode, data: &str| {
+    let (fs, admin, reader) = (fs.id.clone(), &admin, &reader);
+    let (name, data) = (name.to_string(), data.to_string());
+    async move {
+      let file = CreateNode {
+        filesystem: fs.clone(),
+        parent: 1,
+        name,
+        kind: NodeKind::File,
+        interpolation: Some(mode),
+        data: Some(data),
+        ..Default::default()
+      }
+      .resolve(admin)
+      .await
+      .unwrap();
+      FindNode::with_inode(
+        fs,
+        file.inode,
+        true,
+        vec![String::from("delim-env")],
+      )
+      .resolve(reader)
+      .await
+      .unwrap()
+      .data
+      .unwrap()
+    }
+  };
+
+  assert_eq!(
+    read(
+      "delim.json",
+      InterpolationMode::CurlyBrackets,
+      r#"{"port": {{PORT}}, "lit": "{{{PORT}}}", "db": {"port": {{PORT}}}}"#,
+    )
+    .await,
+    r#"{"port": 5432, "lit": "{{PORT}}", "db": {"port": 5432}}"#
+  );
+  assert_eq!(
+    read(
+      "delim.toml",
+      InterpolationMode::Brackets,
+      "ports = [1, [[PORT]]]\nlit = \"[[[PORT]]]\"\n",
+    )
+    .await,
+    "ports = [1, 5432]\nlit = \"[[PORT]]\"\n"
+  );
+
+  purge_fs(&fs.id).await;
+  purge_env(&env).await;
+  purge_key(&key.id).await;
+}
+
+/// A secret an interpolated read would use whose encryption key
+/// awaits initialization fails the read with 409 naming the key:
+/// never the inherited value of an ancestor, nor a `:-` default.
+/// One a later environment outranks is not read, so it fails
+/// nothing.
+pub(super) async fn interpolation_uninitialized_key_suite() {
+  use cicada_client::{
+    api::{
+      read::FindNode,
+      write::{CreateNode, CreateSecret},
+    },
+    entities::InterpolationMode,
+  };
+  use mogh_resolver::Resolve as _;
+
+  let client = user_client("pending-admin", true, Vec::new()).await;
+  let admin = write_args(client.clone());
+  let reader = read_args(client);
+  let live = seeded_memory_key("pending-live", 64).await;
+  let cold = seeded_memory_key("pending-cold", 65).await;
+  let fs = query::filesystem::create_filesystem(
+    cicada_client::api::write::CreateFilesystem {
+      interpolation: Some(InterpolationMode::Brackets),
+      encryption_key: Some(live.id.clone()),
+      ..filesystem_body("pending-fs")
+    },
+  )
+  .await
+  .unwrap();
+  let environment =
+    |name: &str, parent: Option<EnvironmentId>, key| {
+      let name = name.to_string();
+      async move {
+        query::environment::create_environment(CreateEnvironment {
+          parent,
+          name,
+          description: String::new(),
+          encryption_key: Some(key),
+        })
+        .await
+        .unwrap()
+        .id
+      }
+    };
+  let base = environment("pending-base", None, live.id.clone()).await;
+  let prod =
+    environment("pending-prod", Some(base.clone()), cold.id.clone())
+      .await;
+  let other =
+    environment("pending-other", None, live.id.clone()).await;
+  for (environment, name, data) in [
+    (&base, "SHARED", "from-base"),
+    (&base, "BASE_ONLY", "base-only"),
+    (&prod, "SHARED", "from-prod"),
+    (&prod, "PROD_ONLY", "prod-only"),
+    (&prod, "OUTRANKED", "from-prod"),
+    (&other, "OUTRANKED", "from-other"),
+  ] {
+    CreateSecret {
+      name: String::from(name),
+      environment: environment.clone(),
+      description: String::new(),
+      data: Some(String::from(data)),
+      checkpoint_name: None,
+      checkpoint_description: None,
+    }
+    .resolve(&admin)
+    .await
+    .unwrap();
+  }
+
+  let file = |name: &str, data: &str| {
+    let (fs, admin) = (fs.id.clone(), &admin);
+    let (name, data) = (name.to_string(), data.to_string());
+    async move {
+      CreateNode {
+        filesystem: fs,
+        parent: 1,
+        name,
+        kind: NodeKind::File,
+        data: Some(data),
+        ..Default::default()
+      }
+      .resolve(admin)
+      .await
+      .unwrap()
+      .inode
+    }
+  };
+  let shared = file("shared.env", "V=[[SHARED]]").await;
+  let defaulted =
+    file("default.env", "V=[[PROD_ONLY:-fallback]]").await;
+  let unaffected =
+    file("unaffected.env", "B=[[BASE_ONLY]]\nO=[[OUTRANKED]]").await;
+  let read = |inode: u64, environments: &[&str]| {
+    let (fs, reader) = (fs.id.clone(), &reader);
+    let environments = environments
+      .iter()
+      .map(ToString::to_string)
+      .collect::<Vec<_>>();
+    async move {
+      FindNode::with_inode(fs, inode, true, environments)
+        .resolve(reader)
+        .await
+        .map(|node| node.data.unwrap())
+    }
+  };
+  let prod_path = "pending-base/pending-prod";
+
+  // Loaded: prod's values win over base's.
+  assert_eq!(
+    read(shared, &[prod_path]).await.unwrap(),
+    "V=from-prod"
+  );
+
+  // Uninitialized: the read fails with 409 naming the key.
+  assert!(crate::encryption::encryption_keys().remove(&cold.id.0));
+  for inode in [shared, defaulted] {
+    let error = read(inode, &[prod_path]).await.unwrap_err();
+    assert_eq!(error.status, mogh_error::StatusCode::CONFLICT);
+    let message = format!("{:#}", error.error);
+    assert!(
+      message.contains(
+        "Encryption key 'pending-cold' awaits initialization"
+      ) && message.contains(prod_path),
+      "{message}"
+    );
+  }
+  // What the cold secrets don't decide still reads: a name only
+  // base holds, and one a later environment outranks.
+  assert_eq!(
+    read(unaffected, &[prod_path, "pending-other"])
+      .await
+      .unwrap(),
+    "B=base-only\nO=from-other"
+  );
+
+  purge_fs(&fs.id).await;
+  for environment in [&prod, &base, &other] {
+    purge_env(environment).await;
+  }
+  purge_key(&cold.id).await;
+  purge_key(&live.id).await;
+}
+
+/// A cross-filesystem move re-homes the subtree a layer at a time
+/// (one inode range and one UPDATE per layer, db/query/node.rs
+/// move_node): every node, archived descendants included, lands on
+/// the target under its own re-homed parent, with a fresh inode
+/// from the target's counter, distinct from every other.
+pub(super) async fn cross_filesystem_move_suite() {
+  use std::collections::{HashMap, HashSet};
+
+  use crate::db::sql::id_uuid;
+
+  let source = filesystem("move-layers-src").await;
+  let target = filesystem("move-layers-dst").await;
+  // The target's counter is already in use.
+  node(&target.id, 1, "move-layers-existing", NodeKind::Folder).await;
+  let top = node(&source.id, 1, "top", NodeKind::Folder).await;
+  let a = node(&source.id, top.inode, "a", NodeKind::Folder).await;
+  let b = node(&source.id, top.inode, "b", NodeKind::Folder).await;
+  node(&source.id, top.inode, "c", NodeKind::Folder).await;
+  node(&source.id, top.inode, "f.txt", NodeKind::File).await;
+  node(&source.id, a.inode, "x.txt", NodeKind::File).await;
+  let y = node(&source.id, a.inode, "y.txt", NodeKind::File).await;
+  let z = node(&source.id, b.inode, "z", NodeKind::Folder).await;
+  node(&source.id, z.inode, "w.txt", NodeKind::File).await;
+  query::node::delete_node(y.id.clone(), &source.id, None)
+    .await
+    .unwrap();
+
+  let moved = query::node::move_node(
+    cicada_client::api::write::MoveNode {
+      id: top.id.clone(),
+      filesystem: Some(target.id.clone()),
+      parent: None,
+      interpolated: None,
+      environments: Vec::new(),
+    },
+    &source.id,
+  )
+  .await
+  .unwrap();
+  assert_eq!(moved.filesystem.0, target.id.0);
+  assert_eq!(moved.parent, 1);
+
+  let rows: Vec<(String, i64, i64, bool)> = sqlx::query_as(
+    "SELECT name, inode, parent, archived IS NOT NULL FROM nodes \
+    WHERE filesystem = $1",
+  )
+  .bind(id_uuid(&target.id).unwrap())
+  .fetch_all(crate::db::pool())
+  .await
+  .unwrap();
+  let by_name = rows
+    .iter()
+    .map(|(name, inode, parent, archived)| {
+      (name.as_str(), (*inode, *parent, *archived))
+    })
+    .collect::<HashMap<_, _>>();
+  assert_eq!(by_name.len(), 10, "{rows:?}");
+  let inode = |name: &str| by_name[name].0;
+  assert_eq!(inode("top"), moved.inode as i64);
+  for (child, parent) in [
+    ("top", None),
+    ("a", Some("top")),
+    ("b", Some("top")),
+    ("c", Some("top")),
+    ("f.txt", Some("top")),
+    ("x.txt", Some("a")),
+    ("y.txt", Some("a")),
+    ("z", Some("b")),
+    ("w.txt", Some("z")),
+  ] {
+    assert_eq!(
+      by_name[child].1,
+      parent.map(inode).unwrap_or(1),
+      "{child}'s parent"
+    );
+  }
+  assert!(by_name["y.txt"].2, "the archived file moved archived");
+  let inodes = rows.iter().map(|row| row.1).collect::<HashSet<_>>();
+  assert_eq!(inodes.len(), rows.len(), "distinct inodes");
+  let counter: i64 = sqlx::query_scalar(
+    "SELECT last_inode FROM inode_counters WHERE filesystem = $1",
+  )
+  .bind(id_uuid(&target.id).unwrap())
+  .fetch_one(crate::db::pool())
+  .await
+  .unwrap();
+  assert_eq!(Some(&counter), inodes.iter().max());
+  let left: i64 = sqlx::query_scalar(
+    "SELECT count(*) FROM nodes WHERE filesystem = $1",
+  )
+  .bind(id_uuid(&source.id).unwrap())
+  .fetch_one(crate::db::pool())
+  .await
+  .unwrap();
+  assert_eq!(left, 0);
+
+  purge_fs(&source.id).await;
+  purge_fs(&target.id).await;
 }

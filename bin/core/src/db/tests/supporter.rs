@@ -61,11 +61,8 @@ pub(super) async fn supporter_suite() {
     .unwrap();
 
   // The api, mounted as Core mounts it.
-  let app = Router::new().nest(
-    "/supporter",
-    mogh_supporter::server::router::<CicadaAuthImpl>()
-      .layer(axum::middleware::from_fn(crate::auth::replay::layer)),
-  );
+  let app =
+    Router::new().nest("/supporter", crate::api::supporter_router());
   let send = |path: &str, jwt: &str, body: serde_json::Value| {
     let mut request = axum::http::Request::post(path)
       .header("content-type", "application/json")

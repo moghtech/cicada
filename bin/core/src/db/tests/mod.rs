@@ -3,6 +3,9 @@
 //! Run with a Postgres server available:
 //! `DATABASE_URL=postgres://user:pass@localhost:5432/postgres cargo test -p cicada_core`
 //!
+//! Some suites only, comma separated (see [runner::SELECTION_VAR]):
+//! `CICADA_DB_SUITE=logs_suite cargo test -p cicada_core full_db_suite`
+//!
 //! `#[sqlx::test]` creates an isolated database per test. The query
 //! layer uses a process-global pool, so all scenarios run
 //! sequentially inside a single test ([full_db_suite]), split by
@@ -16,7 +19,7 @@ use cicada_client::{
   },
   entities::{
     EncryptedData,
-    checkpoint::CheckpointTarget,
+    checkpoint::{CheckpointId, CheckpointTarget},
     environment::EnvironmentId,
     external_login::ExternalLoginKind,
     node::{NodeId, NodeKind},
@@ -59,13 +62,16 @@ mod guards;
 mod init_admin;
 mod key_providers;
 mod key_rotation;
+mod labels;
 mod listing;
 mod login_providers;
 mod logs;
 mod nodes;
 mod policies;
+mod read_gates;
 mod recovery_keys;
 mod rewrap_races;
+mod runner;
 mod schema_checks;
 mod secret_mappings;
 mod secret_providers;
@@ -73,6 +79,7 @@ mod signing_keys;
 mod supporter;
 mod tokens;
 mod users;
+pub(crate) mod vault_mock;
 mod workload_identity;
 mod ws;
 
@@ -97,11 +104,13 @@ use guards::*;
 use init_admin::*;
 use key_providers::*;
 use key_rotation::*;
+use labels::*;
 use listing::*;
 use login_providers::*;
 use logs::*;
 use nodes::*;
 use policies::*;
+use read_gates::*;
 use recovery_keys::*;
 use rewrap_races::*;
 use schema_checks::*;
@@ -121,6 +130,13 @@ fn encrypted_data(tag: &str) -> EncryptedData {
     data: format!("{tag}-data"),
     data_nonce: format!("{tag}-data-nonce"),
   }
+}
+
+/// A fresh checkpoint id, for the fixtures planting checkpoints
+/// with placeholder envelopes ([encrypted_data]); real ones come
+/// from [encrypt_checkpoint](crate::encryption::encrypt_checkpoint).
+fn checkpoint_id() -> CheckpointId {
+  CheckpointId::from_u128(crate::db::sql::new_id().as_u128())
 }
 
 /// A public key for a test device: a valid Ed25519 public key in
@@ -251,7 +267,7 @@ async fn node(
   parent: u64,
   name: &str,
   kind: NodeKind,
-) -> cicada_client::entities::node::NodeRecord {
+) -> crate::db::records::NodeRecord {
   query::node::create_node(query::node::CreateNodeQuery {
     filesystem: filesystem.clone(),
     parent,
@@ -426,8 +442,34 @@ async fn purge_key(
   crate::encryption::encryption_keys().remove(&id.0);
 }
 
+/// Runs a suite of [full_db_suite] through its [runner], named
+/// after its function: `suite!(suites, users_suite())`. `input`
+/// runs a suite whose result later suites take, whatever the
+/// selection ([runner::Suites::input]); a suite taking `&result` is
+/// skipped (and reported) when that one failed.
+macro_rules! suite {
+  ($suites:ident, input $suite:ident()) => {
+    $suites.input(stringify!($suite), $suite()).await
+  };
+  ($suites:ident, $suite:ident(&$input:ident)) => {
+    match &$input.value {
+      Some(input) => {
+        $suites.run(stringify!($suite), $suite(input)).await
+      }
+      None => $suites.skip(stringify!($suite), $input.suite),
+    }
+  };
+  ($suites:ident, $suite:ident()) => {
+    $suites.run(stringify!($suite), $suite()).await
+  };
+}
+
 /// The one database test: every suite runs in order on the shared
-/// pool.
+/// pool. A failing suite does not stop the run: its panic is caught
+/// ([runner]), the suites after it still run, and the test fails at
+/// the end listing every failed suite with its panic message.
+/// [runner::SELECTION_VAR] runs the named suites only (and the
+/// input suites, whose results others take), for local iteration.
 ///
 /// The order is a contract, not a convenience — suites share one
 /// database and several depend on what earlier ones left behind:
@@ -449,10 +491,17 @@ async fn purge_key(
 ///   sorting suites, which reuse the provider fixtures they leave.
 /// - `filesystem_providers_suite` leaves the managed filesystem
 ///   `managed_archive_purge_suite` purges.
+/// - `git_partial_sync_suite` after `filesystem_providers_suite`
+///   (which counts provider rows from an empty table); it purges
+///   the nodes its syncs archive, since `archive_suite` asserts an
+///   empty node archive. `repo_cache_gc_suite` likewise purges
+///   every filesystem and provider it creates.
 /// - `logs_suite`, `logs_retention_suite` and `audit_enrich_suite`
 ///   in that order: each starts on the empty logs table the
 ///   previous one leaves, and audit rows are counted per method
 ///   name, so a suite must not reuse another's.
+///   `logs_id_filter_suite` and `logs_page_cap_suite` follow: they
+///   delete their own rows.
 /// - `ws_interest_suite` after `permissions_suite` (the interest
 ///   is the permission layer applied to declared mounts) and
 ///   `resolver_guards_suite` after `metadata_read_suite`: both
@@ -478,106 +527,145 @@ async fn purge_key(
 /// and a suite's fixtures outlive it unless it purges them.
 #[sqlx::test(migrator = "crate::db::MIGRATOR")]
 async fn full_db_suite(pool: PgPool) {
+  use crate::api::{vault_auth_suite, vault_kv_suite};
+
   crate::db::set_pool(pool);
 
   // Stack: this one future is only ~18 KiB, but in unoptimized
   // builds every level of the poll chain keeps all of its
   // temporaries alive, and the peak was measured at 2-3 MiB —
-  // past the 2 MiB test-thread default (boxing each suite here
-  // bought ~1 MiB, no more). `.cargo/config.toml` reserves 16 MiB
-  // per test thread instead, so suites can keep growing.
+  // past the 2 MiB test-thread default (boxing each suite, as the
+  // runner does, bought ~1 MiB, no more). `.cargo/config.toml`
+  // reserves 16 MiB per test thread instead, so suites can keep
+  // growing.
+
+  let mut suites = runner::Suites::from_env();
 
   // First: it needs the empty encryption_keys table of a new
   // install.
-  first_key_suite().await;
+  suite!(suites, first_key_suite());
   // On the empty users table of a new install, left empty.
-  init_admin_suite().await;
-  bootstrap_race_suite().await;
-  users_suite().await;
-  let encryption_key = encryption_keys_suite().await;
-  default_encryption_key_suite(&encryption_key).await;
-  let filesystem = nodes_suite().await;
-  checkpoints_suite(&encryption_key).await;
-  checkpoint_versions_suite(&encryption_key).await;
-  api_tokens_suite().await;
-  list_api_tokens_suite().await;
-  pagination_suite().await;
-  search_suite().await;
-  secret_providers_suite().await;
-  key_providers_suite().await;
-  key_chain_suite().await;
-  self_loading_suite().await;
-  filesystem_providers_suite().await;
-  managed_archive_purge_suite().await;
-  batch_restore_suite().await;
-  batch_restore_families_suite().await;
-  batch_permission_filter_suite().await;
-  batch_delete_suite().await;
-  archive_visibility_suite().await;
-  inode_allocation_suite().await;
-  node_writes_suite().await;
-  node_size_suite().await;
-  key_initialization_suite().await;
-  encryption_key_delete_suite().await;
-  encryption_key_usage_suite(&encryption_key).await;
-  filesystem_key_rotation_suite(&encryption_key).await;
-  environments_suite(&encryption_key).await;
-  environment_tree_suite().await;
-  devices_suite().await;
-  device_keys_suite().await;
-  device_key_expiry_suite().await;
-  recovery_keys_suite().await;
-  archive_suite().await;
-  policies_suite(&filesystem).await;
-  groups_suite().await;
-  logs_suite().await;
-  logs_retention_suite().await;
-  audit_enrich_suite().await;
-  permissions_suite().await;
-  ws_interest_suite().await;
-  token_auth_suite().await;
-  auth_client_suite().await;
-  api_key_auth_suite().await;
-  cidr_whitelist_suite().await;
-  metadata_read_suite().await;
-  resolver_guards_suite().await;
-  encryption_suite().await;
-  secret_move_rotation_suite().await;
-  fingerprint_suite(&encryption_key).await;
-  env_file_suite().await;
-  folder_sync_suite().await;
-  sorting_suite().await;
-  admin_gate_suite().await;
-  app_key_gate_suite().await;
-  kms_flag_gate_suite().await;
-  login_secret_gate_suite().await;
-  supporter_suite().await;
-  filesystem_update_gate_suite().await;
-  content_read_guard_suite().await;
-  read_audit_suite().await;
-  key_wide_rotation_suite().await;
-  secret_mapping_update_suite().await;
-  schema_checks_suite().await;
-  host_path_gate_suite().await;
-  endpoint_reentry_suite().await;
-  lookup_and_validation_suite().await;
-  lock_races_suite().await;
-  move_races_suite().await;
-  rewrap_races_suite().await;
-  crate::api::vault_kv_suite().await;
-  crate::api::vault_auth_suite().await;
-  workload_identity_suite().await;
-  auth_audit_suite().await;
+  suite!(suites, init_admin_suite());
+  suite!(suites, bootstrap_race_suite());
+  suite!(suites, users_suite());
+  let encryption_key = suite!(suites, input encryption_keys_suite());
+  suite!(suites, default_encryption_key_suite(&encryption_key));
+  let filesystem = suite!(suites, input nodes_suite());
+  suite!(suites, checkpoints_suite(&encryption_key));
+  suite!(suites, checkpoint_versions_suite(&encryption_key));
+  suite!(suites, checkpoint_aad_suite());
+  suite!(suites, api_tokens_suite());
+  suite!(suites, list_api_tokens_suite());
+  suite!(suites, pagination_suite());
+  suite!(suites, search_suite());
+  suite!(suites, secret_providers_suite());
+  suite!(suites, key_providers_suite());
+  suite!(suites, key_chain_suite());
+  suite!(suites, self_loading_suite());
+  suite!(suites, filesystem_providers_suite());
+  suite!(suites, managed_archive_purge_suite());
+  suite!(suites, git_partial_sync_suite());
+  suite!(suites, repo_cache_gc_suite());
+  suite!(suites, batched_sync_writes_suite());
+  suite!(suites, sync_key_rotation_suite());
+  suite!(suites, batch_restore_suite());
+  suite!(suites, batch_restore_families_suite());
+  suite!(suites, batch_permission_filter_suite());
+  suite!(suites, batch_delete_suite());
+  suite!(suites, archive_visibility_suite());
+  suite!(suites, inode_allocation_suite());
+  suite!(suites, node_writes_suite());
+  suite!(suites, node_size_suite());
+  suite!(suites, interpolation_delimiters_suite());
+  suite!(suites, interpolation_uninitialized_key_suite());
+  suite!(suites, key_initialization_suite());
+  suite!(suites, encryption_key_delete_suite());
+  suite!(suites, encryption_key_usage_suite(&encryption_key));
+  suite!(suites, filesystem_key_rotation_suite(&encryption_key));
+  suite!(suites, environments_suite(&encryption_key));
+  suite!(suites, environment_tree_suite());
+  suite!(suites, devices_suite());
+  suite!(suites, device_keys_suite());
+  suite!(suites, device_key_expiry_suite());
+  suite!(suites, recovery_keys_suite());
+  suite!(suites, archive_suite());
+  suite!(suites, wide_subtree_layer_suite());
+  suite!(suites, archived_node_pages_suite());
+  suite!(suites, archived_write_suite());
+  suite!(suites, purge_gate_suite());
+  suite!(suites, cross_filesystem_move_suite());
+  suite!(suites, policies_suite(&filesystem));
+  suite!(suites, groups_suite());
+  suite!(suites, username_suite());
+  suite!(suites, logs_suite());
+  suite!(suites, logs_retention_suite());
+  suite!(suites, audit_enrich_suite());
+  suite!(suites, logs_id_filter_suite());
+  suite!(suites, logs_page_cap_suite());
+  suite!(suites, permissions_suite());
+  suite!(suites, filesystem_write_flag_suite());
+  suite!(suites, ws_interest_suite());
+  suite!(suites, ws_shutdown_suite());
+  suite!(suites, token_auth_suite());
+  suite!(suites, token_rate_limit_suite());
+  suite!(suites, auth_client_suite());
+  suite!(suites, api_key_auth_suite());
+  suite!(suites, cidr_whitelist_suite());
+  suite!(suites, metadata_read_suite());
+  suite!(suites, resolver_guards_suite());
+  suite!(suites, encryption_suite());
+  suite!(suites, secret_move_rotation_suite());
+  suite!(suites, secret_rechecks_suite());
+  suite!(suites, fingerprint_suite(&encryption_key));
+  suite!(suites, env_file_suite());
+  suite!(suites, folder_sync_suite());
+  suite!(suites, batched_folder_sync_suite());
+  suite!(suites, sorting_suite());
+  suite!(suites, admin_gate_suite());
+  suite!(suites, read_gate_suite());
+  suite!(suites, app_key_gate_suite());
+  suite!(suites, kms_flag_gate_suite());
+  suite!(suites, login_secret_gate_suite());
+  suite!(suites, key_provider_gate_suite());
+  suite!(suites, supporter_suite());
+  suite!(suites, expired_session_suite());
+  suite!(suites, filesystem_update_gate_suite());
+  suite!(suites, content_read_guard_suite());
+  suite!(suites, archived_read_suite());
+  suite!(suites, read_audit_suite());
+  suite!(suites, key_wide_rotation_suite());
+  suite!(suites, chunked_rotation_suite());
+  suite!(suites, rewrap_updated_at_suite());
+  suite!(suites, secret_mapping_update_suite());
+  suite!(suites, schema_checks_suite());
+  suite!(suites, host_path_gate_suite());
+  suite!(suites, endpoint_reentry_suite());
+  suite!(suites, lookup_and_validation_suite());
+  suite!(suites, labels_suite());
+  suite!(suites, lock_races_suite());
+  suite!(suites, move_races_suite());
+  suite!(suites, rewrap_races_suite());
+  suite!(suites, filesystem_provider_delete_races_suite());
+  suite!(suites, vault_key_create_suite());
+  suite!(suites, key_provider_test_backoff_suite());
+  suite!(suites, plain_names_suite());
+  suite!(suites, vault_kv_suite());
+  suite!(suites, vault_auth_suite());
+  suite!(suites, workload_identity_suite());
+  suite!(suites, auth_audit_suite());
+  suite!(suites, auth_audit_foreign_session_suite());
+  suite!(suites, unreadable_passkey_suite());
   // After the workload identity suite (whose prune takes every
   // workload user without a rule, the one here included).
-  signing_keys_suite().await;
-  workload_sync_audit_suite().await;
+  suite!(suites, signing_keys_suite());
+  suite!(suites, workload_sync_audit_suite());
   // Last: they leave more super admins behind. The remainder
   // suite needs an instance holding no other app secret, which the
   // login providers suite leaves.
-  login_providers_suite().await;
-  app_key_remainder_suite().await;
-  cicada_remote_suite().await;
+  suite!(suites, login_providers_suite());
+  suite!(suites, app_key_remainder_suite());
+  suite!(suites, cicada_remote_suite());
+  suites.finish();
 }
 
 /// A user client for the permission / resolver suites: a freshly

@@ -377,6 +377,30 @@ pub(super) async fn token_auth_suite() {
       .await
       .expect_err("minting without an api key session must fail");
     assert_eq!(err.status, StatusCode::BAD_REQUEST);
+    // A label follows the api key name rule (at most 200
+    // characters, no control characters); none at all is fine.
+    for name in [
+      "t".repeat(201),
+      String::from("deploy\nFAKE LOG LINE"),
+      String::from("deploy\u{1b}[2J"),
+      String::from("   "),
+    ] {
+      let err = CreateApiToken {
+        ttl_seconds: None,
+        name: name.clone(),
+      }
+      .resolve(&key_args)
+      .await
+      .unwrap_err();
+      assert_eq!(err.status, StatusCode::BAD_REQUEST, "{name:?}");
+    }
+    CreateApiToken {
+      ttl_seconds: None,
+      name: String::new(),
+    }
+    .resolve(&key_args)
+    .await
+    .unwrap();
     let created = CreateApiToken {
       ttl_seconds: None,
       name: String::from("resolver"),
@@ -649,4 +673,114 @@ pub(super) async fn list_api_tokens_suite() {
   // Cleanup: the users cascade their keys and tokens away.
   query::user::delete_user(user.id).await.unwrap();
   query::user::delete_user(other.id).await.unwrap();
+}
+
+/// A short lived api token is a credential like the others on the
+/// request apis: a bad one (in `X-API-TOKEN`, or as the bearer)
+/// counts against the auth rate limiter by client ip, and a client
+/// the limiter locked out is refused (429) before any lookup, a
+/// valid token included, as the auth server does for a jwt, an api
+/// key or a signature.
+pub(super) async fn token_rate_limit_suite() {
+  use axum::{
+    Router, body::Body, extract::ConnectInfo, http::StatusCode,
+    routing::post,
+  };
+  use tower::ServiceExt as _;
+
+  use crate::auth::token::mint_api_token;
+
+  let user = query::user::create_user(CreateUser {
+    username: String::from("token-rate-limit-user"),
+    password: None,
+    avatar: None,
+    enabled: true,
+    groups: None,
+    admin: Some(false),
+    super_admin: None,
+    cidr_whitelist: None,
+  })
+  .await
+  .unwrap();
+  query::api_key::create_api_key(query::api_key::CreateApiKeyQuery {
+    user: user.id.clone(),
+    name: String::from("token-rate-limit-key"),
+    key: String::from("K_token_rate_limit_K"),
+    secret: bcrypt::hash("token-rate-limit-secret", 4).unwrap(),
+    enabled: true,
+    expires_at: None,
+    cidr_whitelist: Vec::new(),
+  })
+  .await
+  .unwrap();
+  let token = mint_api_token(
+    String::from("K_token_rate_limit_K"),
+    String::from("token-rate-limit-secret"),
+    TEST_IP,
+    String::from("rate-limit"),
+    None,
+  )
+  .await
+  .unwrap()
+  .token;
+
+  let app =
+    Router::new().route("/", post(|| async { "ok" })).layer(
+      axum::middleware::from_fn(
+        crate::auth::middleware::authenticate_request_with_tokens::<
+          true,
+        >,
+      ),
+    );
+  let send = |ip: std::net::IpAddr, header: &str, value: String| {
+    let mut request = axum::http::Request::post("/")
+      .header(header, value)
+      .body(Body::empty())
+      .unwrap();
+    request
+      .extensions_mut()
+      .insert(ConnectInfo(std::net::SocketAddr::new(ip, 12345)));
+    let app = app.clone();
+    async move { app.oneshot(request).await.unwrap().status() }
+  };
+  let ip = |last: u8| {
+    std::net::IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, last))
+  };
+  let bogus =
+    || format!("{}bogus_T", crate::auth::token::TOKEN_PREFIX);
+
+  // A valid token goes through.
+  assert_eq!(
+    send(ip(62), "x-api-token", token.clone()).await,
+    StatusCode::OK
+  );
+  // Bad tokens are counted, in either header...
+  let max_attempts =
+    crate::config::core_config().auth_rate_limit_max_attempts;
+  for attempt in 0..max_attempts {
+    let (header, value) = if attempt % 2 == 0 {
+      ("x-api-token", bogus())
+    } else {
+      ("authorization", format!("Bearer {}", bogus()))
+    };
+    assert_eq!(
+      send(ip(62), header, value).await,
+      StatusCode::UNAUTHORIZED,
+      "attempt {attempt}"
+    );
+  }
+  // ...until the client is locked out, a valid token included.
+  assert_eq!(
+    send(ip(62), "x-api-token", bogus()).await,
+    StatusCode::TOO_MANY_REQUESTS
+  );
+  assert_eq!(
+    send(ip(62), "x-api-token", token.clone()).await,
+    StatusCode::TOO_MANY_REQUESTS
+  );
+  // Other clients are not.
+  assert_eq!(
+    send(ip(63), "authorization", format!("Bearer {token}")).await,
+    StatusCode::OK
+  );
 }

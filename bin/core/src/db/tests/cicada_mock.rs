@@ -75,7 +75,11 @@ enum Scripted {
     body: String,
   },
   /// A chunked body without a content length.
-  Stream { chunk: usize, chunks: usize },
+  Stream {
+    status: StatusCode,
+    chunk: usize,
+    chunks: usize,
+  },
 }
 
 struct MockState {
@@ -241,12 +245,25 @@ impl MockCore {
     chunk: usize,
     chunks: usize,
   ) {
-    self
-      .state
-      .script
-      .lock()
-      .unwrap()
-      .push((String::from(path), Scripted::Stream { chunk, chunks }));
+    self.script_stream_status(path, StatusCode::OK, chunk, chunks);
+  }
+
+  /// [MockCore::script_stream], answered with `status`.
+  pub fn script_stream_status(
+    &self,
+    path: &str,
+    status: StatusCode,
+    chunk: usize,
+    chunks: usize,
+  ) {
+    self.state.script.lock().unwrap().push((
+      String::from(path),
+      Scripted::Stream {
+        status,
+        chunk,
+        chunks,
+      },
+    ));
   }
 }
 
@@ -357,13 +374,17 @@ async fn handle(
       }
       return response.body(Body::from(body)).unwrap();
     }
-    Some(Scripted::Stream { chunk, chunks }) => {
+    Some(Scripted::Stream {
+      status,
+      chunk,
+      chunks,
+    }) => {
       let stream = futures_util::stream::iter(
         (0..chunks)
           .map(move |_| Ok::<_, std::io::Error>(vec![b'x'; chunk])),
       );
       return Response::builder()
-        .status(StatusCode::OK)
+        .status(status)
         .body(Body::from_stream(stream))
         .unwrap();
     }

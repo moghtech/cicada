@@ -9,8 +9,9 @@ use super::*;
 fn ws_session_stands() {
   use std::net::{IpAddr, Ipv4Addr};
 
-  use cicada_client::entities::device::{
-    DeviceId, DevicePublicKey, DeviceRecord,
+  use cicada_client::{
+    api::ws::KICK_KEY_REMOVED,
+    entities::device::{DeviceId, DevicePublicKey, DeviceRecord},
   };
 
   use crate::ws::session_still_valid;
@@ -65,7 +66,7 @@ fn ws_session_stands() {
     // with a current key.
     (
       changed(|d| d.public_keys = vec![key("ws-session-new-pk")]),
-      "device public key removed",
+      KICK_KEY_REMOVED,
     ),
     // The dispatch resolves permissions from the connect-time
     // groups, so this must re-authenticate, not just re-resolve
@@ -799,7 +800,7 @@ async fn ws_policy_change_suite() {
       id: fs_b.id.clone(),
     }),
   ] {
-    assert!(events::change_events(&request).await.is_empty());
+    assert!(request.change_events().await.is_empty());
   }
   // ...but its restore does, reaching device a alone.
   dispatch(WriteRequest::RestoreFilesystem(RestoreFilesystem {
@@ -830,4 +831,109 @@ async fn ws_policy_change_suite() {
   purge_fs(&fs_b.id).await;
   purge_env(&env_a).await;
   purge_env(&env_other).await;
+}
+
+/// Core's shutdown ([registry::shutdown]) closes every device
+/// connection: each is kicked saying Core is going away, and the
+/// shutdown returns as soon as they have all closed (a connection
+/// leaves the registry then), not at its bound. A connection which
+/// never closes holds it up to the bound only.
+pub(super) async fn ws_shutdown_suite() {
+  use std::time::{Duration, Instant};
+
+  use cicada_client::{
+    api::ws::CoreWsFrame,
+    entities::device::{DeviceId, DeviceRecord},
+  };
+
+  use crate::ws::registry::{
+    self, DeviceConnection, Interest, KICK_SHUTDOWN,
+  };
+
+  let open = || {
+    let now = chrono::Utc::now();
+    let device = DeviceRecord {
+      id: DeviceId::from_u128(crate::db::sql::new_id().as_u128()),
+      name: String::from("ws-shutdown-device"),
+      public_keys: Vec::new(),
+      enabled: true,
+      groups: Vec::new(),
+      connected: true,
+      periphery_version: None,
+      agent: None,
+      mounts: Vec::new(),
+      last_seen_at: None,
+      cidr_whitelist: Vec::new(),
+      created_at: now,
+      updated_at: now,
+      key_max_age_secs: 0,
+    };
+    let (outbound, outbound_rx) = tokio::sync::mpsc::channel(8);
+    let conn = DeviceConnection::new(
+      device,
+      String::from("ws-shutdown-public-key"),
+      None,
+      TEST_IP,
+      String::from("test"),
+      None,
+      Vec::new(),
+      Interest::none(),
+      outbound,
+    );
+    registry::insert(conn.clone());
+    (conn, outbound_rx)
+  };
+
+  // Connections whose tasks close them once cancelled, as a live
+  // connection's do (after its close handshake).
+  let closing = (0..3)
+    .map(|_| {
+      let (conn, outbound_rx) = open();
+      let task = tokio::spawn({
+        let conn = conn.clone();
+        async move {
+          conn.cancelled().await;
+          tokio::time::sleep(Duration::from_millis(50)).await;
+          registry::remove(&conn);
+        }
+      });
+      (conn, outbound_rx, task)
+    })
+    .collect::<Vec<_>>();
+  let started = Instant::now();
+  registry::shutdown(
+    closing.iter().map(|(conn, ..)| conn.clone()).collect(),
+    Duration::from_secs(30),
+  )
+  .await;
+  assert!(
+    started.elapsed() < Duration::from_secs(10),
+    "waited {:?}, not for the connections to close",
+    started.elapsed()
+  );
+  for (conn, mut outbound_rx, task) in closing {
+    task.await.unwrap();
+    assert!(conn.is_cancelled());
+    match outbound_rx.try_recv() {
+      Ok(CoreWsFrame::Kick(kick)) => {
+        assert_eq!(kick.reason, KICK_SHUTDOWN)
+      }
+      frame => panic!("expected the shutdown kick, got {frame:?}"),
+    }
+    assert!(registry::get(&conn.device.id.0).is_none());
+  }
+
+  // One which never closes: waited for up to the bound.
+  let (stuck, _outbound_rx) = open();
+  let started = Instant::now();
+  registry::shutdown(vec![stuck.clone()], Duration::from_millis(300))
+    .await;
+  let waited = started.elapsed();
+  assert!(
+    waited >= Duration::from_millis(300)
+      && waited < Duration::from_secs(10),
+    "{waited:?}"
+  );
+  assert!(stuck.is_cancelled());
+  registry::remove(&stuck);
 }

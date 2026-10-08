@@ -6,17 +6,18 @@ use cicada_client::{
       FindNode, FindNodeMetadata, FindNodeWithPath, FindSecret,
       GetCheckpoint, GetCheckpointInfo, GetEnvironment,
       GetEnvironmentEnvFile, GetEnvironmentSecrets,
-      GetEnvironmentsFingerprint, GetNode, GetSecret, GetSecretInfo,
-      ListCheckpoints, ListSecrets,
+      GetEnvironmentsFingerprint, GetFilesystem, GetNode, GetSecret,
+      GetSecretInfo, ListCheckpoints, ListSecrets,
     },
     write::{
-      CreateFilesystem, CreateNode, CreateSecret, UpdateSecretData,
+      CreateFilesystem, CreateNode, CreateSecret,
+      UpdateNodeDataBytes, UpdateSecretData,
     },
   },
   entities::{
     checkpoint::CheckpointId,
     encryption_key::EncryptionKeyId,
-    filesystem::FilesystemRecord,
+    filesystem::{FilesystemId, FilesystemRecord},
     log::{LogOperation, LogRecord, LogTargetKind},
     node::NodeEntity,
     secret::SecretEntity,
@@ -150,6 +151,8 @@ fn list_checkpoints(target: CheckpointTarget) -> ListCheckpoints {
 /// environment and one filesystem, read-only: GetSecret, the three
 /// checkpoint reads (for both target kinds), GetNode, FindNode and
 /// FindNodeWithPath return contents on the grant and 403 off it.
+/// The checkpoint reads are the member's only: a device gets 403
+/// on the grant too.
 /// By-id reads are not inheritance choke points: a grant on a
 /// child environment does not reach its parent's secrets.
 pub(super) async fn content_read_guard_suite() {
@@ -285,6 +288,31 @@ pub(super) async fn content_read_guard_suite() {
   }
   versions.sort();
   assert_eq!(versions, ["granted", "granted-v1"]);
+  // Checkpoint history is for users: a device granted the
+  // environment reads the secret (above), never its history.
+  forbidden(
+    "ListCheckpoints by a device",
+    list_checkpoints(CheckpointTarget::Secret(s_granted.id.clone()))
+      .resolve(&args(&device))
+      .await
+      .map(drop),
+  );
+  for id in &granted_checkpoints {
+    forbidden(
+      "GetCheckpointInfo by a device",
+      GetCheckpointInfo { id: id.clone() }
+        .resolve(&args(&device))
+        .await
+        .map(drop),
+    );
+    forbidden(
+      "GetCheckpoint by a device",
+      GetCheckpoint { id: id.clone() }
+        .resolve(&args(&device))
+        .await
+        .map(drop),
+    );
+  }
 
   // Off the grant: all three refuse, for every version.
   forbidden(
@@ -404,6 +432,90 @@ pub(super) async fn content_read_guard_suite() {
   .await
   .unwrap();
   assert_eq!(by_name.id.0, f_granted.id.0);
+
+  // The documented lookup: an inode, or a name under `parent`,
+  // which defaults to the root (1). A name alone never matches a
+  // node in another folder, even with no node of that name at the
+  // root, and a request naming neither inode nor name is a 400
+  // rather than whichever node comes first.
+  let folder = CreateNode {
+    filesystem: fs_granted.id.clone(),
+    parent: 1,
+    name: String::from("cread-dir"),
+    kind: cicada_client::entities::node::NodeKind::Folder,
+    ..Default::default()
+  }
+  .resolve(&write_args(fixtures.admin.clone()))
+  .await
+  .unwrap();
+  for name in ["cread.txt", "nested-only.txt"] {
+    CreateNode {
+      filesystem: fs_granted.id.clone(),
+      parent: folder.inode,
+      name: String::from(name),
+      kind: cicada_client::entities::node::NodeKind::File,
+      data: Some(String::from("nested")),
+      ..Default::default()
+    }
+    .resolve(&write_args(fixtures.admin.clone()))
+    .await
+    .unwrap();
+  }
+  let by_name = |name: &str| FindNode {
+    inode: None,
+    parent: None,
+    name: Some(String::from(name)),
+    ..find_node(&fs_granted, 0)
+  };
+  for client in [&member, &fixtures.admin] {
+    let found =
+      by_name("cread.txt").resolve(&args(client)).await.unwrap();
+    assert_eq!(found.id.0, f_granted.id.0);
+    let metadata = FindNodeMetadata {
+      filesystem: fs_granted.id.clone(),
+      inode: None,
+      parent: None,
+      name: Some(String::from("cread.txt")),
+      interpolated: false,
+      environments: Vec::new(),
+    }
+    .resolve(&args(client))
+    .await
+    .unwrap();
+    assert_eq!(metadata.id.0, f_granted.id.0);
+    let err = by_name("nested-only.txt")
+      .resolve(&args(client))
+      .await
+      .unwrap_err();
+    assert_eq!(err.status, StatusCode::NOT_FOUND);
+    for (label, inode, parent) in
+      [("no selector", None, None), ("parent alone", None, Some(1))]
+    {
+      let err = FindNode {
+        inode,
+        parent,
+        name: None,
+        ..find_node(&fs_granted, 0)
+      }
+      .resolve(&args(client))
+      .await
+      .unwrap_err();
+      assert_eq!(err.status, StatusCode::BAD_REQUEST, "{label}");
+      let err = FindNodeMetadata {
+        filesystem: fs_granted.id.clone(),
+        inode,
+        parent,
+        name: None,
+        interpolated: false,
+        environments: Vec::new(),
+      }
+      .resolve(&args(client))
+      .await
+      .unwrap_err();
+      assert_eq!(err.status, StatusCode::BAD_REQUEST, "{label}");
+    }
+  }
+
   let by_id = GetNode {
     id: f_granted.id.clone(),
     interpolated: false,
@@ -438,6 +550,24 @@ pub(super) async fn content_read_guard_suite() {
       .unwrap()
       .len(),
     1
+  );
+  // A device granted the filesystem reads the file, not its
+  // history.
+  forbidden(
+    "GetCheckpoint (node) by a device",
+    GetCheckpoint {
+      id: node_checkpoints[0].clone(),
+    }
+    .resolve(&args(&device))
+    .await
+    .map(drop),
+  );
+  forbidden(
+    "ListCheckpoints (node) by a device",
+    list_checkpoints(CheckpointTarget::Node(f_granted.id.clone()))
+      .resolve(&args(&device))
+      .await
+      .map(drop),
   );
 
   // Off the grant: every way of addressing the file refuses, and
@@ -510,10 +640,100 @@ pub(super) async fn content_read_guard_suite() {
       .map(drop),
   );
 
+  // ==== filesystems by reference: no existence oracle ====
+
+  // By id or name, a scoped client cannot tell a filesystem it is
+  // not granted from one that does not exist: both are 403. Names
+  // and ids of granted filesystems resolve.
+  let nowhere =
+    FilesystemId::from_u128(crate::db::sql::new_id().as_u128());
+  for client in [&member, &device] {
+    for reference in [&fs_granted.id.0, &fs_granted.name] {
+      let filesystem = GetFilesystem {
+        id: reference.clone(),
+      }
+      .resolve(&args(client))
+      .await
+      .unwrap();
+      assert_eq!(filesystem.id.0, fs_granted.id.0, "{reference}");
+    }
+    for reference in [
+      fs_other.id.0.as_str(),
+      fs_other.name.as_str(),
+      nowhere.0.as_str(),
+      "cread-fs-nope",
+    ] {
+      forbidden(
+        &format!("GetFilesystem {reference}"),
+        GetFilesystem {
+          id: reference.to_string(),
+        }
+        .resolve(&args(client))
+        .await
+        .map(drop),
+      );
+    }
+  }
+  // An admin sees every filesystem anyway: a missing one is a 404.
+  for reference in [nowhere.0.as_str(), "cread-fs-nope"] {
+    let err = GetFilesystem {
+      id: reference.to_string(),
+    }
+    .resolve(&args(&fixtures.admin))
+    .await
+    .unwrap_err();
+    assert_eq!(err.status, StatusCode::NOT_FOUND, "{reference}");
+  }
+  // A byte write addresses its file by filesystem id + inode: the
+  // filesystem's grant is checked before the node is looked up, so
+  // a filesystem that does not exist is the same 403 as one the
+  // client may not write.
+  for filesystem in [&fs_other.id, &fs_granted.id, &nowhere] {
+    forbidden(
+      &format!("UpdateNodeDataBytes on {}", filesystem.0),
+      UpdateNodeDataBytes {
+        filesystem: filesystem.clone(),
+        inode: f_other.inode,
+        data: b"x".to_vec(),
+        offset: 0,
+        ..Default::default()
+      }
+      .resolve(&write_args(member.clone()))
+      .await
+      .map(drop),
+    );
+  }
+
+  // Archived (the grant stays), the granted filesystem's id is a
+  // 404 to the member, which knows the id anyway, while its name is
+  // the 403 of any reference to nothing.
+  query::filesystem::delete_filesystem(fs_granted.id.clone())
+    .await
+    .unwrap();
+  let err = GetFilesystem {
+    id: fs_granted.id.0.clone(),
+  }
+  .resolve(&args(&member))
+  .await
+  .unwrap_err();
+  assert_eq!(err.status, StatusCode::NOT_FOUND);
+  forbidden(
+    "GetFilesystem by the name of an archived filesystem",
+    GetFilesystem {
+      id: fs_granted.name.clone(),
+    }
+    .resolve(&args(&member))
+    .await
+    .map(drop),
+  );
   query::policy::delete_policy(policy.id.clone())
     .await
     .unwrap();
-  purge_fs(&fs_granted.id).await;
+
+  // Already archived: one more delete purges it.
+  query::filesystem::delete_filesystem(fs_granted.id.clone())
+    .await
+    .unwrap();
   purge_fs(&fs_other.id).await;
   // Children before their parent.
   for environment in [&env_child, &env_other, &env_granted] {
@@ -855,5 +1075,463 @@ pub(super) async fn read_audit_suite() {
   purge_fs(&fs.id).await;
   purge_env(&env_a).await;
   purge_env(&env_b).await;
+  purge_key(&key.id).await;
+}
+
+/// Archived rows are the archive's: a by-id read of one is served
+/// to admins only, and answers everyone else (a member granted the
+/// row, a non-admin granted everything, a granted device) the 404
+/// of a missing row. That covers the rows an archived container
+/// carries (a node on an archived filesystem, a secret or mapping
+/// in an archived environment) and the checkpoint reads of all of
+/// them. A client not granted the row keeps the 403 it gets for an
+/// active one, and the active rows next to them stay readable.
+pub(super) async fn archived_read_suite() {
+  use cicada_client::{
+    api::read::{
+      GetCounts, GetEncryptionKey, GetFilesystemProvider,
+      GetKeyProvider, GetSecretMapping, GetSecretProvider,
+      ListSecretMappings, Search,
+    },
+    entities::{
+      filesystem_provider::FilesystemProviderKind,
+      key_provider::KeyProviderKind,
+      secret_mapping::{SecretMappingId, SecretMappingMode},
+      secret_provider::{SecretProviderId, SecretProviderKind},
+    },
+  };
+
+  use crate::db::{
+    query::{
+      filesystem_provider as fp, key_provider as kp,
+      secret_mapping as sm, secret_provider as sp,
+    },
+    sql::new_id,
+  };
+
+  let key = seeded_memory_key("aread-key", 96).await;
+  let admin = user_client("aread-admin", true, Vec::new()).await;
+  let fixtures = Fixtures {
+    admin: admin.clone(),
+    key: key.id.clone(),
+  };
+  let member = user_client(
+    "aread-member",
+    false,
+    vec![String::from("aread-group")],
+  )
+  .await;
+  let unscoped = user_client(
+    "aread-unscoped",
+    false,
+    vec![String::from("aread-all-group")],
+  )
+  .await;
+  let outsider =
+    user_client("aread-outsider", false, Vec::new()).await;
+  let device = Client::Device(
+    query::device::create_device(
+      cicada_client::api::write::CreateDevice {
+        name: String::from("aread-device"),
+        public_keys: vec![test_public_key("aread-device-pk")],
+        enabled: true,
+        groups: vec![String::from("aread-group")],
+        cidr_whitelist: Vec::new(),
+        key_max_age_secs: 0,
+      },
+    )
+    .await
+    .unwrap(),
+  );
+
+  let env = fixtures.environment("aread-env", None).await;
+  let env_x = fixtures.environment("aread-env-archived", None).await;
+  let s_live = fixtures.secret("aread-live", &env, "live").await;
+  let s_arch =
+    fixtures.secret("aread-archived", &env, "archived").await;
+  let s_carried =
+    fixtures.secret("aread-carried", &env_x, "carried").await;
+  let fs = fixtures.filesystem("aread-fs").await;
+  let fs_x = fixtures.filesystem("aread-fs-archived").await;
+  let f_live = fixtures.file(&fs, "aread-live.txt", "live").await;
+  let f_arch =
+    fixtures.file(&fs, "aread-archived.txt", "archived").await;
+  let f_carried =
+    fixtures.file(&fs_x, "aread-carried.txt", "carried").await;
+
+  let secret_provider = async |name: &str| {
+    sp::create_secret_provider(sp::CreateSecretProviderQuery {
+      id: new_id(),
+      name: String::from(name),
+      kind: SecretProviderKind::Vault,
+      endpoint: String::from("https://vault.example.com:8200"),
+      auth_endpoint: None,
+      credential_id: None,
+      token_path: Some(String::from("/run/secrets/vault-token")),
+      encryption_key: None,
+      credential: None,
+      cache_ttl_secs: 120,
+    })
+    .await
+    .unwrap()
+  };
+  let sp_live = secret_provider("aread-sp").await;
+  let sp_x = secret_provider("aread-sp-archived").await;
+  let mapping = async |name: &str,
+                       environment: &EnvironmentId,
+                       provider: &SecretProviderId| {
+    sm::create_secret_mapping(sm::CreateSecretMappingQuery {
+      id: new_id(),
+      name: String::from(name),
+      environment: crate::db::sql::id_uuid(environment).unwrap(),
+      provider: crate::db::sql::id_uuid(provider).unwrap(),
+      position: 0,
+      mode: SecretMappingMode::Map,
+      path: format!("secret/data/{name}"),
+      field: None,
+    })
+    .await
+    .unwrap()
+    .id
+  };
+  // An archived provider leaves its mappings to their (active)
+  // environment's readers; an archived environment takes its own.
+  let m_live: SecretMappingId =
+    mapping("aread-m-live", &env, &sp_x.id).await;
+  let m_carried: SecretMappingId =
+    mapping("aread-m-carried", &env_x, &sp_live.id).await;
+  let fs_provider = fp::create_filesystem_provider(
+    fp::CreateFilesystemProviderQuery {
+      credential_id: None,
+      id: new_id(),
+      name: String::from("aread-fp"),
+      kind: FilesystemProviderKind::Git,
+      endpoint: String::from("https://git.example.com"),
+      poll_interval_secs: 60,
+      token_path: Some(String::from("/run/secrets/git-token")),
+      encryption_key: None,
+      credential: None,
+    },
+  )
+  .await
+  .unwrap();
+  let key_provider =
+    kp::create_key_provider(kp::CreateKeyProviderQuery {
+      id: new_id(),
+      name: String::from("aread-kp"),
+      kind: KeyProviderKind::Vault,
+      endpoint: String::from("http://127.0.0.1:8200"),
+      auth_endpoint: None,
+      kms_id: None,
+      credential_id: None,
+      token_path: Some(String::from("/var/lib/cicada/vault-token")),
+      certificate_path: None,
+      certificate_key_path: None,
+      encryption_key: None,
+      credential: None,
+    })
+    .await
+    .unwrap();
+  let key_x = disk_key("aread-key-archived").await;
+
+  let policies = [
+    query::policy::create_policy(CreatePolicy {
+      name: String::from("aread-policy"),
+      enabled: true,
+      groups: Some(vec![String::from("aread-group")]),
+      filesystems: Some(vec![fs.id.clone(), fs_x.id.clone()]),
+      all_filesystems: false,
+      environments: Some(vec![env.clone(), env_x.clone()]),
+      all_environments: false,
+      filesystem_write: false,
+      secret_write: false,
+    })
+    .await
+    .unwrap(),
+    query::policy::create_policy(CreatePolicy {
+      name: String::from("aread-all-policy"),
+      enabled: true,
+      groups: Some(vec![String::from("aread-all-group")]),
+      filesystems: None,
+      all_filesystems: true,
+      environments: None,
+      all_environments: true,
+      filesystem_write: false,
+      secret_write: false,
+    })
+    .await
+    .unwrap(),
+  ];
+
+  // Archive (first stage deletes).
+  query::secret::delete_secret(s_arch.id.0.clone())
+    .await
+    .unwrap();
+  query::node::delete_node(f_arch.id.clone(), &fs.id, None)
+    .await
+    .unwrap();
+  query::environment::delete_environment(env_x.clone())
+    .await
+    .unwrap();
+  query::filesystem::delete_filesystem(fs_x.id.clone())
+    .await
+    .unwrap();
+  sp::delete_secret_provider(sp_x.id.0.clone()).await.unwrap();
+  fp::delete_filesystem_provider(fs_provider.id.0.clone())
+    .await
+    .unwrap();
+  kp::delete_key_provider(key_provider.id.0.clone())
+    .await
+    .unwrap();
+  query::encryption_key::delete_encryption_key(key_x.id.0.clone())
+    .await
+    .unwrap();
+
+  let checkpoint = async |target: CheckpointTarget| {
+    checkpoint_ids(target).await.remove(0)
+  };
+  let checkpoint_reads = async |target: CheckpointTarget| {
+    let id = checkpoint(target.clone()).await;
+    vec![
+      ReadRequest::ListCheckpoints(list_checkpoints(target)),
+      ReadRequest::GetCheckpointInfo(GetCheckpointInfo {
+        id: id.clone(),
+      }),
+      ReadRequest::GetCheckpoint(GetCheckpoint { id }),
+    ]
+  };
+  let get_node = |id: &cicada_client::entities::node::NodeId| {
+    ReadRequest::GetNode(GetNode {
+      id: id.clone(),
+      interpolated: false,
+      environments: Vec::new(),
+    })
+  };
+
+  // The by-id reads of archived rows, and of rows an archived
+  // container carries.
+  let mut archived = vec![
+    ReadRequest::GetSecret(GetSecret {
+      id: s_arch.id.clone(),
+    }),
+    ReadRequest::GetSecretInfo(GetSecretInfo {
+      id: s_arch.id.clone(),
+    }),
+    ReadRequest::GetSecret(GetSecret {
+      id: s_carried.id.clone(),
+    }),
+    ReadRequest::GetSecretInfo(GetSecretInfo {
+      id: s_carried.id.clone(),
+    }),
+    ReadRequest::GetSecretMapping(GetSecretMapping {
+      id: m_carried.clone(),
+    }),
+    ReadRequest::GetSecretProvider(GetSecretProvider {
+      id: sp_x.id.clone(),
+    }),
+    ReadRequest::GetFilesystemProvider(GetFilesystemProvider {
+      id: fs_provider.id.clone(),
+    }),
+    ReadRequest::GetKeyProvider(GetKeyProvider {
+      id: key_provider.id.clone(),
+    }),
+    ReadRequest::GetEncryptionKey(GetEncryptionKey {
+      id: key_x.id.clone(),
+    }),
+    get_node(&f_arch.id),
+  ];
+  for target in [
+    CheckpointTarget::Node(f_arch.id.clone()),
+    CheckpointTarget::Node(f_carried.id.clone()),
+    CheckpointTarget::Secret(s_arch.id.clone()),
+    CheckpointTarget::Secret(s_carried.id.clone()),
+  ] {
+    archived.extend(checkpoint_reads(target).await);
+  }
+  // Their active neighbours.
+  let mut active = vec![
+    ReadRequest::GetSecret(GetSecret {
+      id: s_live.id.clone(),
+    }),
+    ReadRequest::GetSecretInfo(GetSecretInfo {
+      id: s_live.id.clone(),
+    }),
+    ReadRequest::GetSecretMapping(GetSecretMapping {
+      id: m_live.clone(),
+    }),
+    ReadRequest::GetSecretProvider(GetSecretProvider {
+      id: sp_live.id.clone(),
+    }),
+    get_node(&f_live.id),
+  ];
+  for target in [
+    CheckpointTarget::Node(f_live.id.clone()),
+    CheckpointTarget::Secret(s_live.id.clone()),
+  ] {
+    active.extend(checkpoint_reads(target).await);
+  }
+
+  let status =
+    async |request: &ReadRequest, client: &Client| match request
+      .clone()
+      .resolve(&read_args(client.clone()))
+      .await
+    {
+      Ok(_) => StatusCode::OK,
+      Err(e) => e.status,
+    };
+  for request in &archived {
+    let method = crate::api::read::ReadRequestMethod::from(request);
+    assert_eq!(
+      status(request, &admin).await,
+      StatusCode::OK,
+      "admin {method}"
+    );
+    for (label, client) in
+      [("member", &member), ("unscoped", &unscoped)]
+    {
+      assert_eq!(
+        status(request, client).await,
+        StatusCode::NOT_FOUND,
+        "{label} {method}"
+      );
+    }
+  }
+  for request in &active {
+    let method = crate::api::read::ReadRequestMethod::from(request);
+    for (label, client) in [
+      ("admin", &admin),
+      ("member", &member),
+      ("unscoped", &unscoped),
+    ] {
+      assert_eq!(
+        status(request, client).await,
+        StatusCode::OK,
+        "{label} {method}"
+      );
+    }
+  }
+  // A granted device reads the active secret and file, not the
+  // archived ones.
+  for (request, expected) in [
+    (&archived[0], StatusCode::NOT_FOUND),
+    (&archived[2], StatusCode::NOT_FOUND),
+    (&archived[9], StatusCode::NOT_FOUND),
+    (&active[0], StatusCode::OK),
+    (&active[4], StatusCode::OK),
+  ] {
+    let method = crate::api::read::ReadRequestMethod::from(request);
+    assert_eq!(status(request, &device).await, expected, "{method}");
+  }
+  // Not granted: the 403 an active row gets, archived or not.
+  for request in [
+    &archived[0],
+    &archived[1],
+    &archived[2],
+    &archived[4],
+    &archived[9],
+    &archived[10],
+    &archived[12],
+    &active[0],
+    &active[4],
+  ] {
+    let method = crate::api::read::ReadRequestMethod::from(request);
+    assert_eq!(
+      status(request, &outsider).await,
+      StatusCode::FORBIDDEN,
+      "outsider {method}"
+    );
+  }
+
+  // The listings follow the by-id reads: the mapping of the
+  // archived environment is listed to admins only, scoped or
+  // unscoped members get the active environment's alone (also when
+  // filtering on the archived environment), and their mapping
+  // count matches what they are listed. Search shows it to nobody,
+  // like the secrets of an archived environment.
+  let listed =
+    async |client: &Client, environment: Option<EnvironmentId>| {
+      ListSecretMappings {
+        terms: Vec::new(),
+        limit: Some(0),
+        page: None,
+        sort_by: Default::default(),
+        sort_desc: None,
+        provider: None,
+        environment,
+      }
+      .resolve(&read_args(client.clone()))
+      .await
+      .unwrap()
+      .into_iter()
+      .map(|mapping| mapping.id.0)
+      .collect::<Vec<_>>()
+    };
+  for (label, client, archived_listed) in [
+    ("admin", &admin, true),
+    ("member", &member, false),
+    ("unscoped", &unscoped, false),
+  ] {
+    let ids = listed(client, None).await;
+    assert!(ids.contains(&m_live.0), "{label}: active environment");
+    assert_eq!(
+      ids.contains(&m_carried.0),
+      archived_listed,
+      "{label}: archived environment"
+    );
+    assert_eq!(
+      listed(client, Some(env_x.clone()))
+        .await
+        .contains(&m_carried.0),
+      archived_listed,
+      "{label}: filtered on the archived environment"
+    );
+    let counts = GetCounts {}
+      .resolve(&read_args(client.clone()))
+      .await
+      .unwrap();
+    assert_eq!(
+      counts.secret_mappings as usize,
+      ids.len(),
+      "{label}: count"
+    );
+    let found = Search {
+      keyword: String::from("aread-m-"),
+    }
+    .resolve(&read_args(client.clone()))
+    .await
+    .unwrap()
+    .secret_mappings
+    .into_iter()
+    .map(|mapping| mapping.id.0)
+    .collect::<Vec<_>>();
+    assert!(found.contains(&m_live.0), "{label}: search");
+    assert!(!found.contains(&m_carried.0), "{label}: search");
+  }
+
+  // Cleanup: the environments take their secrets and mappings,
+  // the filesystems their files; the archived rows go with one
+  // more delete.
+  for policy in policies {
+    query::policy::delete_policy(policy.id).await.unwrap();
+  }
+  purge_env(&env).await;
+  query::environment::delete_environment(env_x).await.unwrap();
+  purge_fs(&fs.id).await;
+  query::filesystem::delete_filesystem(fs_x.id).await.unwrap();
+  // The active provider archives first.
+  sp::delete_secret_provider(sp_live.id.0.clone())
+    .await
+    .unwrap();
+  for provider in [sp_live.id, sp_x.id] {
+    sp::delete_secret_provider(provider.0).await.unwrap();
+  }
+  fp::delete_filesystem_provider(fs_provider.id.0)
+    .await
+    .unwrap();
+  kp::delete_key_provider(key_provider.id.0).await.unwrap();
+  query::encryption_key::delete_encryption_key(key_x.id.0)
+    .await
+    .unwrap();
   purge_key(&key.id).await;
 }

@@ -343,6 +343,35 @@ pub(super) async fn search_suite() {
   assert_eq!(res.secrets.len(), 1);
   assert_eq!(res.secrets[0].name, "alpha-config");
 
+  // Terms shorter than 3 characters are ignored (they could use no
+  // trigram index): a keyword without a longer one matches nothing,
+  // and the longer terms of one that has one match on their own.
+  for keyword in ["al", " AL ", "al ph", "a l p"] {
+    let res =
+      query::search::search(String::from(keyword), None, None, true)
+        .await
+        .unwrap();
+    assert!(
+      res.filesystems.is_empty()
+        && res.secrets.is_empty()
+        && res.nodes.is_empty()
+        && res.environments.is_empty(),
+      "{keyword:?}"
+    );
+  }
+  let res = query::search::search(
+    String::from("al ALPHA-config"),
+    None,
+    None,
+    true,
+  )
+  .await
+  .unwrap();
+  assert_eq!(
+    res.secrets.iter().map(|s| &s.name).collect::<Vec<_>>(),
+    vec!["alpha-config"],
+  );
+
   // Typo tolerance via trigram similarity (no substring match).
   let res = query::search::search(
     String::from("alpha-cofnig"),
@@ -827,6 +856,7 @@ pub(super) async fn sorting_suite() {
     cp::create_checkpoint_on(
       crate::db::pool(),
       cp::CreateCheckpointQuery {
+        id: checkpoint_id(),
         target: CheckpointTarget::Node(file.id.clone()),
         name: Some(String::from(name)),
         description: Some(String::from(description)),
@@ -1340,6 +1370,7 @@ pub(super) async fn sorting_suite() {
           None,
           None,
           None,
+          false,
         )
         .await
         .unwrap()

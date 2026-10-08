@@ -672,9 +672,7 @@ pub(super) async fn login_providers_suite() {
 
   // ==== group / admin mapping ====
 
-  async fn user(
-    id: &str,
-  ) -> cicada_client::entities::user::UserRecord {
+  async fn user(id: &str) -> crate::db::records::UserRecord {
     query::user::get_user(id).await.unwrap()
   }
   fn groups(groups: &[&str]) -> Vec<String> {

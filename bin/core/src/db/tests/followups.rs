@@ -13,7 +13,7 @@ use cicada_client::{
     CheckpointingMode, InterpolationMode,
     encryption_key::EncryptionKeyKind, filesystem::FilesystemId,
     filesystem_provider::FilesystemProviderKind,
-    key_provider::KeyProviderKind, node::NodeRecord,
+    key_provider::KeyProviderKind,
     secret_provider::SecretProviderKind,
   },
 };
@@ -23,6 +23,7 @@ use mogh_resolver::Resolve as _;
 use super::*;
 use crate::db::{
   pool,
+  records::NodeRecord,
   sql::{InsertBuilder, id_uuid, new_id},
 };
 
@@ -728,14 +729,10 @@ pub(super) async fn lookup_and_validation_suite() {
       error: None,
     })
   };
-  let max_name = (0..crate::api::write::names::MAX_SECRET_NAME_BYTES
-    / 32)
+  let max_name = (0..crate::names::MAX_SECRET_NAME_BYTES / 32)
     .map(|_| format!("{:032x}", rand::random::<u128>()))
     .collect::<String>();
-  assert_eq!(
-    max_name.len(),
-    crate::api::write::names::MAX_SECRET_NAME_BYTES
-  );
+  assert_eq!(max_name.len(), crate::names::MAX_SECRET_NAME_BYTES);
   let wide = (0..1000)
     .map(|_| Some(uuid::Uuid::now_v7()))
     .collect::<Vec<_>>();

@@ -157,7 +157,7 @@ pub(super) async fn key_providers_suite() {
     ),
     kp::UpdateCredential::Clear,
     kp::ClearFields::default(),
-    |_| Ok(()),
+    |_, _| Ok(()),
     |_| Ok(()),
   )
   .await
@@ -189,7 +189,7 @@ pub(super) async fn key_providers_suite() {
       None,
     ),
     kp::ClearFields::default(),
-    |_| Ok(()),
+    |_, _| Ok(()),
     |_| Ok(()),
   )
   .await
@@ -214,7 +214,7 @@ pub(super) async fn key_providers_suite() {
       Some(String::from("kms-key")),
     ),
     kp::ClearFields::default(),
-    |_| Ok(()),
+    |_, _| Ok(()),
     |_| Ok(()),
   )
   .await
@@ -238,7 +238,7 @@ pub(super) async fn key_providers_suite() {
       Some(String::from("switched-key")),
     ),
     kp::ClearFields::default(),
-    |_| Ok(()),
+    |_, _| Ok(()),
     |_| Ok(()),
   )
   .await
@@ -522,15 +522,14 @@ pub(super) async fn key_providers_suite() {
     .await
     .unwrap()
   );
-  let refused =
-    crate::api::write::key_provider::store_moved_credential(
-      &cas.id,
-      &bootstrap2.id,
-      encrypted_data("kms-cas-moved"),
-      &read.key,
-    )
-    .await
-    .expect_err("a move from a stale read must not land");
+  let refused = crate::encryption::store_moved_credential(
+    &cas,
+    &bootstrap2.id,
+    encrypted_data("kms-cas-moved"),
+    &read.key,
+  )
+  .await
+  .expect_err("a move from a stale read must not land");
   assert_eq!(refused.status, axum::http::StatusCode::CONFLICT);
   let current = kp::get_key_provider_credential(&cas.id)
     .await
@@ -550,15 +549,15 @@ pub(super) async fn key_providers_suite() {
     bootstrap.id.0
   );
   // Guarded on the envelope the row actually holds, it lands.
-  let moved =
-    crate::api::write::key_provider::store_moved_credential(
-      &cas.id,
-      &bootstrap2.id,
-      encrypted_data("kms-cas-moved"),
-      &current.key,
-    )
-    .await
-    .unwrap();
+  crate::encryption::store_moved_credential(
+    &cas,
+    &bootstrap2.id,
+    encrypted_data("kms-cas-moved"),
+    &current.key,
+  )
+  .await
+  .unwrap();
+  let moved = kp::get_key_provider(&cas.id.0).await.unwrap();
   assert_eq!(moved.encryption_key.unwrap().0, bootstrap2.id.0);
   assert_eq!(
     kp::get_key_provider_credential(&cas.id)
@@ -819,7 +818,7 @@ async fn key_provider_clears_suite(
       token_path: true,
       ..Default::default()
     },
-    |_| Ok(()),
+    |_, _| Ok(()),
     crate::api::write::key_provider::validate_updated_provider,
   )
   .await
@@ -1533,4 +1532,69 @@ pub(super) async fn self_loading_suite() {
   purge_key(&memory.id).await;
   purge_key(&database.id).await;
   purge_key(&disk.id).await;
+}
+
+/// TestKeyProvider reaches a remote Cicada Core even right after
+/// the remote refused the provider's credential, like every other
+/// Cicada Test action: the remote side may have been fixed since,
+/// and the backoff would otherwise fail the Test locally.
+pub(super) async fn key_provider_test_backoff_suite() {
+  use cicada_client::{
+    api::write::TestKeyProvider,
+    entities::key_provider::KeyProviderKind,
+  };
+  use mogh_error::StatusCode;
+  use mogh_resolver::Resolve as _;
+
+  use super::cicada_mock::{MOCK_API_KEY, MOCK_API_SECRET, MockCore};
+  use crate::db::query::key_provider as kp;
+
+  let admin =
+    write_args(user_client("kptb-admin", true, Vec::new()).await);
+  let mock = MockCore::start().await;
+  let token = std::env::temp_dir().join(format!(
+    "cicada-test-{}-kptb-secret",
+    crate::db::sql::new_id()
+  ));
+  std::fs::write(&token, MOCK_API_SECRET).unwrap();
+  let provider =
+    kp::create_key_provider(kp::CreateKeyProviderQuery {
+      id: crate::db::sql::new_id(),
+      name: String::from("kptb-cicada"),
+      kind: KeyProviderKind::Cicada,
+      endpoint: mock.endpoint(),
+      auth_endpoint: None,
+      kms_id: None,
+      credential_id: Some(String::from(MOCK_API_KEY)),
+      token_path: Some(token.to_string_lossy().to_string()),
+      certificate_path: None,
+      certificate_key_path: None,
+      encryption_key: None,
+      credential: None,
+    })
+    .await
+    .unwrap();
+  let test = || TestKeyProvider {
+    id: provider.id.clone(),
+  };
+
+  // The remote refuses the api key once (a disabled key, say)...
+  mock.script_error(
+    "/write/CreateApiToken",
+    StatusCode::UNAUTHORIZED,
+    "Invalid api key",
+  );
+  let refused = test().resolve(&admin).await.expect_err("refused");
+  let message = format!("{:#}", refused.error);
+  assert!(message.contains("refused the api key"), "{message}");
+  // ...and is fixed: the next Test reaches it and passes.
+  test().resolve(&admin).await.unwrap();
+  assert_eq!(mock.seen_at("/write/CreateApiToken").len(), 2);
+
+  for _ in 0..2 {
+    kp::delete_key_provider(provider.id.0.clone())
+      .await
+      .unwrap();
+  }
+  std::fs::remove_file(token).unwrap();
 }

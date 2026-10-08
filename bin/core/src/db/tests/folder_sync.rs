@@ -342,6 +342,56 @@ pub(super) async fn folder_sync_suite() {
   let logs = wait_logs("SyncFilesystemFiles", expected_logs).await;
   assert_eq!(logs.len(), expected_logs);
 
+  // Removals archive, never purge: a node another request archives
+  // after the sync listed it stays in the archive. The archive in
+  // flight (the tree lock held, the node stamped, not committed),
+  // the sync reads the node active and plans it for archive, waits
+  // for the tree lock, then finds it archived and leaves it there,
+  // where the two-stage delete would purge it.
+  sync(
+    admin.clone(),
+    "race",
+    vec![file("keep.txt", "K", None), file("gone.txt", "G", None)],
+    false,
+  )
+  .await
+  .unwrap();
+  let gone = query::node::find_node_with_path(
+    cicada_client::api::read::FindNodeWithPath {
+      filesystem: fs.id.clone(),
+      path: std::path::PathBuf::from("/race/gone.txt"),
+      interpolated: false,
+      environments: Vec::new(),
+    },
+  )
+  .await
+  .unwrap();
+  let mut archive = crate::db::pool().begin().await.unwrap();
+  query::node::lock_trees(
+    &mut archive,
+    [crate::db::sql::id_uuid(&fs.id).unwrap()],
+  )
+  .await
+  .unwrap();
+  sqlx::query("UPDATE nodes SET archived = now() WHERE id = $1")
+    .bind(crate::db::sql::id_uuid(&gone.id).unwrap())
+    .execute(&mut *archive)
+    .await
+    .unwrap();
+  let syncing = tokio::spawn(sync(
+    admin.clone(),
+    "race",
+    vec![file("keep.txt", "K", None)],
+    true,
+  ));
+  assert_blocked(&syncing, "the sync").await;
+  archive.commit().await.unwrap();
+  let res = syncing.await.unwrap().unwrap();
+  assert!(res.deleted.is_empty(), "{:?}", res.deleted);
+  assert_eq!(res.unchanged, ["keep.txt"]);
+  let gone = query::node::get_node(&gone.id.0).await.unwrap();
+  assert!(gone.archived.is_some(), "still in the archive");
+
   // A missing filesystem is a 404, never an empty listing — and an
   // archived one serves nothing either: its nodes' rows are not
   // archived with it, so the read checks the filesystem itself.
@@ -359,4 +409,121 @@ pub(super) async fn folder_sync_suite() {
     .unwrap();
   let err = read(admin.clone(), "").await.unwrap_err();
   assert_eq!(err.status, StatusCode::NOT_FOUND);
+}
+
+/// The folder sync writes in chunks of a transaction each too
+/// (`SYNC_CHUNK_NODES`): 300 files in three folders create in 2
+/// transactions and change in 2, with every created file
+/// checkpointed (the filesystem's mode) and every changed one
+/// checkpointed again, the response and the audit trail naming each
+/// node across the chunks.
+pub(super) async fn batched_folder_sync_suite() {
+  use super::filesystem_providers::NodeWriteTransactions;
+
+  let admin =
+    user_client("foldersync-batch-admin", true, Vec::new()).await;
+  let key = seeded_memory_key("foldersync-batch-key", 74).await;
+  let fs = keyed_filesystem("foldersync-batch-fs", &key.id).await;
+  let files = |generation: u32| {
+    (0..3)
+      .flat_map(|d| {
+        (0..100).map(move |f| SyncFilesystemFile {
+          path: format!("d{d}/f{f:02}.txt"),
+          data: format!("{d}/{f} v{generation}"),
+          // Every 10th file gets a perm on the change.
+          perm: (generation > 1 && f % 10 == 0).then_some(0o600),
+          interpolation: None,
+        })
+      })
+      .collect::<Vec<_>>()
+  };
+  let sync = async |files: Vec<SyncFilesystemFile>| {
+    SyncFilesystemFiles {
+      filesystem: fs.id.clone(),
+      path: String::new(),
+      files,
+      delete_unlisted: true,
+    }
+    .resolve(&write_args(admin.clone()))
+    .await
+  };
+  // The checkpoints of the filesystem's nodes: how many, and the
+  // highest version.
+  let checkpoints = async || -> (i64, Option<i32>) {
+    sqlx::query_as(
+      "SELECT count(*), max(c.version) FROM checkpoints c \
+      JOIN nodes n ON n.id = c.node_id WHERE n.filesystem = $1",
+    )
+    .bind(crate::db::sql::id_uuid(&fs.id).unwrap())
+    .fetch_one(crate::db::pool())
+    .await
+    .unwrap()
+  };
+  // This suite's audit rows, once `count` landed (recorded on a
+  // spawned task).
+  let audited = async |count: i64| {
+    for _ in 0..250 {
+      let landed: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM logs \
+        WHERE method = 'SyncFilesystemFiles' AND actor_name = $1",
+      )
+      .bind("foldersync-batch-admin")
+      .fetch_one(crate::db::pool())
+      .await
+      .unwrap();
+      if landed >= count {
+        assert_eq!(landed, count);
+        return;
+      }
+      tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("timed out waiting for {count} audit rows");
+  };
+
+  let writes = NodeWriteTransactions::install().await;
+
+  // 303 nodes, 256 a transaction.
+  let res = sync(files(1)).await.unwrap();
+  assert_eq!(writes.count("INSERT").await, 2);
+  assert_eq!(res.created.len(), 300);
+  assert_eq!(res.created[0], "d0/f00.txt");
+  assert_eq!(res.created[299], "d2/f99.txt");
+  assert_eq!(checkpoints().await, (300, Some(1)));
+  audited(303).await;
+
+  // 300 changed files (30 with a new perm), 256 a transaction.
+  writes.clear().await;
+  let res = sync(files(2)).await.unwrap();
+  assert_eq!(writes.count("UPDATE").await, 2);
+  assert_eq!(writes.count("INSERT").await, 0);
+  assert_eq!(res.updated.len(), 300);
+  assert!(res.created.is_empty() && res.unchanged.is_empty());
+  assert_eq!(checkpoints().await, (600, Some(2)));
+  audited(603).await;
+  let read = GetFilesystemFiles {
+    filesystem: fs.id.clone(),
+    path: String::from("d1"),
+  }
+  .resolve(&read_args(admin.clone()))
+  .await
+  .unwrap();
+  assert_eq!(read.len(), 100);
+  assert_eq!(read[10].path, "f10.txt");
+  assert_eq!(read[10].data, "1/10 v2");
+  assert_eq!(read[10].perm, Some(0o600));
+  assert_eq!(read[11].perm, None);
+  writes.remove().await;
+
+  // Cleanup: the filesystem (its nodes and checkpoints with it), the
+  // key, and the audit rows (other suites count by method).
+  purge_fs(&fs.id).await;
+  purge_key(&key.id).await;
+  sqlx::query(
+    "DELETE FROM logs \
+    WHERE method = 'SyncFilesystemFiles' AND actor_name = $1",
+  )
+  .bind("foldersync-batch-admin")
+  .execute(crate::db::pool())
+  .await
+  .unwrap();
 }

@@ -1113,27 +1113,106 @@ pub(super) async fn kms_flag_gate_suite() {
   assert!(!untouched.kms);
   assert!(is_kms(k1.id.clone()).await);
 
-  // The flag survives the archive (unlike default / app) and the
-  // restore; a super admin takes it off.
-  let archived = DeleteEncryptionKey { id: k1.id.clone() }
+  // Unloading, archiving and purging a flagged key cut off the
+  // Cores wrapped under it (for good, once purged), like unsetting
+  // the flag: a super admin's, as for the app key. A refused batch
+  // leaves every key in it untouched.
+  forbidden(
+    UninitializeEncryptionKey { id: k1.id.clone() }
+      .resolve(&write_args(admin.clone()))
+      .await,
+    "UninitializeEncryptionKey of a kms key",
+  );
+  assert!(crate::encryption::encryption_keys().contains(&k1.id.0));
+  forbidden(
+    DeleteEncryptionKey { id: k1.id.clone() }
+      .resolve(&write_args(admin.clone()))
+      .await,
+    "DeleteEncryptionKey archiving a kms key",
+  );
+  forbidden(
+    BatchDeleteEncryptionKeys {
+      ids: vec![k2.id.clone(), k1.id.clone()],
+    }
     .resolve(&write_args(admin.clone()))
+    .await,
+    "BatchDeleteEncryptionKeys with a kms key",
+  );
+  let archived = |id: EncryptionKeyId| async move {
+    query::encryption_key::get_encryption_key(&id.0)
+      .await
+      .unwrap()
+      .archived
+      .is_some()
+  };
+  assert!(!archived(k1.id.clone()).await);
+  assert!(!archived(k2.id.clone()).await);
+  // The flag survives the archive (unlike default / app) and the
+  // restore.
+  let archived_key = DeleteEncryptionKey { id: k1.id.clone() }
+    .resolve(&write_args(super_admin.clone()))
     .await
     .unwrap();
-  assert!(archived.archived.is_some() && archived.kms);
+  assert!(archived_key.archived.is_some() && archived_key.kms);
+  forbidden(
+    DeleteEncryptionKey { id: k1.id.clone() }
+      .resolve(&write_args(admin.clone()))
+      .await,
+    "DeleteEncryptionKey purging an archived kms key",
+  );
+  forbidden(
+    BatchDeleteEncryptionKeys {
+      ids: vec![k1.id.clone()],
+    }
+    .resolve(&write_args(admin.clone()))
+    .await,
+    "BatchDeleteEncryptionKeys purging an archived kms key",
+  );
+  assert!(archived(k1.id.clone()).await);
   let restored = RestoreEncryptionKey { id: k1.id.clone() }
     .resolve(&write_args(admin.clone()))
     .await
     .unwrap();
   assert!(restored.archived.is_none() && restored.kms);
+  crate::encryption::encryption_keys().insert(
+    k1.id.0.clone(),
+    mogh_encryption::Key::from_bytes(&mut [111; 32]),
+    Default::default(),
+  );
+  let unloaded = UninitializeEncryptionKey { id: k1.id.clone() }
+    .resolve(&write_args(super_admin.clone()))
+    .await
+    .unwrap();
+  assert!(unloaded.removed);
+  // A super admin takes the flag off; then any admin archives and
+  // purges the key again.
   let unset = set_kms_key(&k1.id, false)
     .resolve(&write_args(super_admin.clone()))
     .await
     .unwrap();
   assert!(!unset.kms);
-
-  for key in [&k1, &k2, &created] {
-    purge_key(&key.id).await;
+  for _ in 0..2 {
+    DeleteEncryptionKey { id: k1.id.clone() }
+      .resolve(&write_args(admin.clone()))
+      .await
+      .unwrap();
   }
+  assert!(
+    query::encryption_key::find_encryption_key(&k1.id.0)
+      .await
+      .is_err()
+  );
+  // A super admin purges a flagged key.
+  for _ in 0..2 {
+    DeleteEncryptionKey {
+      id: created.id.clone(),
+    }
+    .resolve(&write_args(super_admin.clone()))
+    .await
+    .unwrap();
+  }
+
+  purge_key(&k2.id).await;
 }
 
 /// UpdateFilesystem's conditional admin gate: filesystem write
@@ -1226,27 +1305,44 @@ pub(super) async fn filesystem_update_gate_suite() {
   .unwrap_err();
   assert_eq!(err.status, StatusCode::FORBIDDEN);
 
-  // With filesystem write, the settings go through (a rename, and
-  // back, so the fixture keeps its name).
+  // With filesystem write, the settings go through, the current
+  // name re-sent along with them (no rename).
   set_write(true).await.unwrap();
   let updated = as_member(UpdateFilesystem {
     checkpointing: Some(CheckpointingMode::Disabled),
+    name: Some(String::from("fs-gate")),
     ..update_fs()
   })
   .await
   .unwrap();
   assert_eq!(updated.checkpointing, CheckpointingMode::Disabled);
-  let renamed = as_member(UpdateFilesystem {
+  // A rename moves the filesystem's mount on every device: it takes
+  // an admin.
+  let err = as_member(UpdateFilesystem {
     name: Some(String::from("fs-gate-renamed")),
     ..update_fs()
   })
   .await
+  .unwrap_err();
+  assert_eq!(err.status, StatusCode::FORBIDDEN);
+  assert_eq!(
+    query::filesystem::fetch_any(&fs.id).await.unwrap().name,
+    "fs-gate"
+  );
+  // An admin renames (and back, so the fixture keeps its name).
+  let renamed = UpdateFilesystem {
+    name: Some(String::from("fs-gate-renamed")),
+    ..update_fs()
+  }
+  .resolve(&write_args(admin.clone()))
+  .await
   .unwrap();
   assert_eq!(renamed.name, "fs-gate-renamed");
-  as_member(UpdateFilesystem {
+  UpdateFilesystem {
     name: Some(String::from("fs-gate")),
     ..update_fs()
-  })
+  }
+  .resolve(&write_args(admin.clone()))
   .await
   .unwrap();
 
@@ -1984,6 +2080,17 @@ pub(super) async fn login_secret_gate_suite() {
       &format!("UpdateApiKey {what} a super admin's key"),
     );
   }
+  let err = update(Some(true), None, None)
+    .resolve(&write_args(admin.clone()))
+    .await
+    .unwrap_err();
+  assert!(
+    format!("{:#}", err.error).contains(
+      "Only a super admin can update a super admin's api key"
+    ),
+    "{:#}",
+    err.error
+  );
   let stored =
     query::api_key::find_api_key(key.key.clone()).await.unwrap();
   assert!(!stored.enabled);
@@ -2039,4 +2146,355 @@ pub(super) async fn login_secret_gate_suite() {
   .await
   .unwrap();
   assert!(!held);
+}
+
+/// The key exfiltration gates: an External key loads through its
+/// key provider, whose endpoint is handed the key's location (a
+/// Cicada provider: the wrapped key blob) on every load. So moving
+/// an External key onto another provider, and changing the
+/// connection or credential of a provider any encryption key lives
+/// on (archived ones included), take a super admin; a rename, and
+/// moving the provider's stored credential to another bootstrap
+/// key, stay any admin's. Both are decided again on the locked row,
+/// shown with a deterministic interleaving.
+pub(super) async fn key_provider_gate_suite() {
+  use cicada_client::entities::{
+    encryption_key::EncryptionKeyRecord,
+    key_provider::KeyProviderRecord,
+  };
+
+  use crate::db::{
+    query::{encryption_key as ek, key_provider as kp},
+    sql::{id_uuid, new_id},
+  };
+
+  let admin = user_client("kpg-admin", true, Vec::new()).await;
+  let super_admin = super_admin_client("kpg-super").await;
+  fn forbidden<T>(result: mogh_error::Result<T>, what: &str) {
+    match result {
+      Ok(_) => panic!("{what} must refuse a plain admin"),
+      Err(e) => {
+        assert_eq!(e.status, StatusCode::FORBIDDEN, "{what}");
+        assert!(
+          format!("{:#}", e.error).contains("Only a super admin"),
+          "{what}: {:#}",
+          e.error
+        );
+      }
+    }
+  }
+  let root = seeded_memory_key("kpg-root", 141).await;
+  let root_2 = seeded_memory_key("kpg-root-2", 142).await;
+  // A Vault provider whose inline credential really is sealed
+  // under `root` (the stored credential move rewraps it).
+  let provider = |name: &'static str| {
+    let root = root.id.clone();
+    async move {
+      let id = new_id();
+      let credential = crate::encryption::encrypt_data(
+        &root.0,
+        br#"{"token":"kpg-token"}"#,
+        &KeyProviderId::from_u128(id.as_u128()).0,
+      )
+      .await
+      .unwrap();
+      kp::create_key_provider(kp::CreateKeyProviderQuery {
+        id,
+        name: String::from(name),
+        kind: KeyProviderKind::Vault,
+        endpoint: String::from("http://127.0.0.1:8200"),
+        auth_endpoint: None,
+        kms_id: None,
+        credential_id: None,
+        token_path: None,
+        certificate_path: None,
+        certificate_key_path: None,
+        encryption_key: Some(id_uuid(&root).unwrap()),
+        credential: Some(credential),
+      })
+      .await
+      .unwrap()
+    }
+  };
+  async fn external_key(
+    name: &str,
+    provider: &KeyProviderRecord,
+  ) -> EncryptionKeyRecord {
+    ek::create_encryption_key(ek::CreateEncryptionKeyQuery {
+      kind: EncryptionKeyKind::External,
+      path: None,
+      key: Some(format!("secret/cicada/{name}")),
+      provider: Some(id_uuid(&provider.id).unwrap()),
+      ..disk_key_query(name)
+    })
+    .await
+    .unwrap()
+  }
+  let update_provider = |id: &KeyProviderId| UpdateKeyProvider {
+    id: id.clone(),
+    name: None,
+    endpoint: None,
+    auth_endpoint: None,
+    credential_id: None,
+    credential: None,
+    certificate: None,
+    certificate_key: None,
+    encryption_key: None,
+    token_path: None,
+    certificate_path: None,
+    certificate_key_path: None,
+  };
+  let move_key = |id: &EncryptionKeyId, provider: &KeyProviderId| {
+    UpdateEncryptionKey {
+      provider: Some(provider.clone()),
+      default: None,
+      ..set_default_key(id, false)
+    }
+  };
+  let endpoint_of = |id: KeyProviderId| async move {
+    kp::get_key_provider(&id.0).await.unwrap().endpoint
+  };
+  let provider_of = |id: EncryptionKeyId| async move {
+    ek::get_encryption_key(&id.0)
+      .await
+      .unwrap()
+      .provider
+      .unwrap()
+      .0
+  };
+
+  // `used` holds an active key, `archived_only` an archived one;
+  // nothing lives on `spare` or `unused`.
+  let used = provider("kpg-used").await;
+  let archived_only = provider("kpg-archived-only").await;
+  let spare = provider("kpg-spare").await;
+  let unused = provider("kpg-unused").await;
+  let key = external_key("kpg-key", &used).await;
+  let archived_key =
+    external_key("kpg-archived-key", &archived_only).await;
+  ek::delete_encryption_key(archived_key.id.0.clone())
+    .await
+    .unwrap();
+
+  // ==== moving an External key onto another provider ====
+
+  forbidden(
+    move_key(&key.id, &spare.id)
+      .resolve(&write_args(admin.clone()))
+      .await,
+    "UpdateEncryptionKey moving a key to another provider",
+  );
+  assert_eq!(provider_of(key.id.clone()).await, used.id.0);
+  // Re-sending its current provider moves nothing: any admin.
+  move_key(&key.id, &used.id)
+    .resolve(&write_args(admin.clone()))
+    .await
+    .unwrap();
+  // A super admin moves it (and back).
+  move_key(&key.id, &spare.id)
+    .resolve(&write_args(super_admin.clone()))
+    .await
+    .unwrap();
+  assert_eq!(provider_of(key.id.clone()).await, spare.id.0);
+  move_key(&key.id, &used.id)
+    .resolve(&write_args(super_admin.clone()))
+    .await
+    .unwrap();
+  // Decided on the locked row: a super admin's move committing
+  // while a plain admin re-sends the provider the early read
+  // showed would otherwise be undone by it.
+  {
+    let mut holder = crate::db::pool().begin().await.unwrap();
+    sqlx::query(
+      "UPDATE encryption_keys SET provider = $2 WHERE id = $1",
+    )
+    .bind(id_uuid(&key.id).unwrap())
+    .bind(id_uuid(&spare.id).unwrap())
+    .execute(&mut *holder)
+    .await
+    .unwrap();
+    let task = {
+      let args = write_args(admin.clone());
+      let update = move_key(&key.id, &used.id);
+      tokio::spawn(async move { update.resolve(&args).await })
+    };
+    assert_blocked(&task, "the re-sent provider").await;
+    holder.commit().await.unwrap();
+    forbidden(
+      task.await.unwrap(),
+      "UpdateEncryptionKey moving a key back on the locked row",
+    );
+    assert_eq!(provider_of(key.id.clone()).await, spare.id.0);
+    move_key(&key.id, &used.id)
+      .resolve(&write_args(super_admin.clone()))
+      .await
+      .unwrap();
+  }
+
+  // ==== the connection of a provider keys live on ====
+
+  let credential_of = |id: KeyProviderId| async move {
+    kp::get_key_provider_credential(&id)
+      .await
+      .unwrap()
+      .map(|credential| credential.key)
+  };
+  for (provider, what) in [
+    (&used, "an active key"),
+    (&archived_only, "an archived key"),
+  ] {
+    let credential = credential_of(provider.id.clone()).await;
+    assert!(credential.is_some());
+    for (update, field) in [
+      (
+        UpdateKeyProvider {
+          endpoint: Some(String::from("http://attacker.example.com")),
+          // Re-entered, so the endpoint rule passes.
+          credential: Some(String::from("kpg-attacker-token")),
+          ..update_provider(&provider.id)
+        },
+        "endpoint",
+      ),
+      (
+        UpdateKeyProvider {
+          credential_id: Some(String::from("kpg-role")),
+          ..update_provider(&provider.id)
+        },
+        "credential_id",
+      ),
+      (
+        UpdateKeyProvider {
+          credential: Some(String::from("kpg-attacker-token")),
+          ..update_provider(&provider.id)
+        },
+        "credential",
+      ),
+      (
+        UpdateKeyProvider {
+          credential: Some(String::new()),
+          ..update_provider(&provider.id)
+        },
+        "credential clear",
+      ),
+    ] {
+      forbidden(
+        update.resolve(&write_args(admin.clone())).await,
+        &format!(
+          "UpdateKeyProvider {field} of a provider holding {what}"
+        ),
+      );
+    }
+    let stored = kp::get_key_provider(&provider.id.0).await.unwrap();
+    assert_eq!(stored.endpoint, "http://127.0.0.1:8200", "{what}");
+    assert_eq!(stored.credential_id, None, "{what}");
+    assert_eq!(
+      credential_of(provider.id.clone()).await,
+      credential,
+      "{what}"
+    );
+  }
+  // A rename stays any admin's, re-sending the stored connection
+  // (as Terraform sends `endpoint` on every update) included.
+  let renamed = UpdateKeyProvider {
+    name: Some(String::from("kpg-used-renamed")),
+    endpoint: Some(String::from(" http://127.0.0.1:8200 ")),
+    credential_id: Some(String::new()),
+    ..update_provider(&used.id)
+  }
+  .resolve(&write_args(admin.clone()))
+  .await
+  .unwrap();
+  assert_eq!(renamed.name, "kpg-used-renamed");
+  assert_eq!(renamed.endpoint, "http://127.0.0.1:8200");
+  // So does moving its stored credential to another bootstrap key.
+  let moved = UpdateKeyProviderEncryptionKey {
+    id: used.id.clone(),
+    encryption_key: root_2.id.clone(),
+  }
+  .resolve(&write_args(admin.clone()))
+  .await
+  .unwrap();
+  assert_eq!(
+    moved.encryption_key.map(|key| key.0),
+    Some(root_2.id.0.clone())
+  );
+  // A provider nothing lives on stays any admin's to repoint.
+  UpdateKeyProvider {
+    endpoint: Some(String::from("http://127.0.0.2:8200")),
+    credential: Some(String::from("kpg-spare-token")),
+    ..update_provider(&spare.id)
+  }
+  .resolve(&write_args(admin.clone()))
+  .await
+  .unwrap();
+  assert_eq!(
+    endpoint_of(spare.id.clone()).await,
+    "http://127.0.0.2:8200"
+  );
+  // A super admin repoints a provider keys live on.
+  UpdateKeyProvider {
+    endpoint: Some(String::from("http://127.0.0.3:8200")),
+    credential: Some(String::from("kpg-used-token")),
+    ..update_provider(&used.id)
+  }
+  .resolve(&write_args(super_admin.clone()))
+  .await
+  .unwrap();
+  assert_eq!(
+    endpoint_of(used.id.clone()).await,
+    "http://127.0.0.3:8200"
+  );
+  // Decided on the locked row: a key moving onto the provider while
+  // the update waits for it is seen (its foreign key check holds
+  // the provider row until it commits), though the early read
+  // showed none.
+  {
+    let mut holder = crate::db::pool().begin().await.unwrap();
+    sqlx::query(
+      "UPDATE encryption_keys SET provider = $2 WHERE id = $1",
+    )
+    .bind(id_uuid(&key.id).unwrap())
+    .bind(id_uuid(&unused.id).unwrap())
+    .execute(&mut *holder)
+    .await
+    .unwrap();
+    let task = {
+      let args = write_args(admin.clone());
+      let update = UpdateKeyProvider {
+        endpoint: Some(String::from("http://attacker.example.com")),
+        credential: Some(String::from("kpg-attacker-token")),
+        ..update_provider(&unused.id)
+      };
+      tokio::spawn(async move { update.resolve(&args).await })
+    };
+    assert_blocked(&task, "the repoint of a provider gaining a key")
+      .await;
+    holder.commit().await.unwrap();
+    forbidden(
+      task.await.unwrap(),
+      "UpdateKeyProvider endpoint on the locked row",
+    );
+    assert_eq!(
+      endpoint_of(unused.id.clone()).await,
+      "http://127.0.0.1:8200"
+    );
+  }
+
+  // ==== cleanup ====
+
+  purge_key(&key.id).await;
+  ek::delete_encryption_key(archived_key.id.0.clone())
+    .await
+    .unwrap();
+  for provider in [&used, &archived_only, &spare, &unused] {
+    kp::delete_key_provider(provider.id.0.clone())
+      .await
+      .unwrap();
+    kp::delete_key_provider(provider.id.0.clone())
+      .await
+      .unwrap();
+  }
+  for key in [&root, &root_2] {
+    purge_key(&key.id).await;
+  }
 }

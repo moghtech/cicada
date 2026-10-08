@@ -95,13 +95,21 @@ pub(super) async fn encryption_suite() {
     decrypt_data(&cold.id.0, data.clone(), &ad).await.unwrap();
   assert!(missing.is_none());
   // Encrypting has no "absent" outcome: the uninitialized key is
-  // a plain error (no status of its own, so 500 at the api), and
-  // it is recognizable as the not-initialized case.
+  // a plain error (no status of its own), recognizable as the
+  // not-initialized case. The writes check the key first
+  // (usable_encryption_key), which answers 409 for it.
   let err = encrypt_data(&cold.id.0, b"x", &ad).await.unwrap_err();
   assert_eq!(
     err.status,
     mogh_error::StatusCode::INTERNAL_SERVER_ERROR
   );
+  assert!(crate::encryption::is_not_initialized(&err));
+  let Err(err) =
+    crate::encryption::usable_encryption_key(&cold.id.0).await
+  else {
+    panic!("an uninitialized key is not usable");
+  };
+  assert_eq!(err.status, mogh_error::StatusCode::CONFLICT);
   assert!(crate::encryption::is_not_initialized(&err));
 
   // ==== ciphers and format markers ====
@@ -505,6 +513,255 @@ pub(super) async fn secret_move_rotation_suite() {
       .await
       .unwrap();
     crate::encryption::encryption_keys().remove(&key.0);
+  }
+}
+
+/// Secret writes re-check, under the secret's lock, the decisions
+/// their handler took on its own read of the secret before the
+/// write: the environment the write was authorized on (a secret
+/// moved off it meanwhile is a conflict, 409, never a write in an
+/// environment the caller was not checked on), and for a value
+/// write the key the value was sealed under (a secret moved or
+/// re-keyed onto another one meanwhile is a conflict too, never
+/// put back on the key it was rotated off).
+pub(super) async fn secret_rechecks_suite() {
+  use cicada_client::api::write::{
+    CreateSecret, UpdateEnvironment, UpdateSecret,
+  };
+  use mogh_error::StatusCode;
+  use mogh_resolver::Resolve as _;
+
+  let admin = user_client("recheck-admin", true, Vec::new()).await;
+  let args = write_args(admin.clone());
+  let k1 = seeded_memory_key("recheck-k1", 35).await;
+  let k2 = seeded_memory_key("recheck-k2", 36).await;
+  let create_env = async |name: &str, key: &cicada_client::entities::encryption_key::EncryptionKeyRecord| {
+    query::environment::create_environment(CreateEnvironment {
+      parent: None,
+      name: String::from(name),
+      description: String::new(),
+      encryption_key: Some(key.id.clone()),
+    })
+    .await
+    .unwrap()
+    .id
+  };
+  let env_a = create_env("recheck-a", &k1).await;
+  let env_b = create_env("recheck-b", &k2).await;
+  let secret = CreateSecret {
+    name: String::from("RECHECK"),
+    environment: env_a.clone(),
+    description: String::new(),
+    data: Some(String::from("v1")),
+    checkpoint_name: None,
+    checkpoint_description: None,
+  }
+  .resolve(&args)
+  .await
+  .unwrap();
+  let id = secret.id.clone();
+  let value = async || {
+    crate::encryption::decrypt_secret(
+      query::secret::get_secret(&id.0).await.unwrap(),
+    )
+    .await
+    .unwrap()
+  };
+  let write = async |environment: &EnvironmentId,
+                     key: &cicada_client::entities::encryption_key::EncryptionKeyRecord,
+                     value: &str| {
+    let data = crate::encryption::encrypt_data(
+      &key.id.0,
+      value.as_bytes(),
+      &secret.id.0,
+    )
+    .await
+    .unwrap();
+    let checkpoint = crate::encryption::encrypt_checkpoint(
+      CheckpointTarget::Secret(secret.id.clone()),
+      None,
+      None,
+      key.id.clone(),
+      value.as_bytes(),
+    )
+    .await
+    .unwrap();
+    query::secret::update_secret_data_checkpointed(
+      secret.id.clone(),
+      environment,
+      key.id.clone(),
+      data,
+      checkpoint,
+    )
+    .await
+  };
+  let conflict = |what: &str, result: mogh_error::Result<()>| {
+    let err = result.expect_err(what);
+    assert_eq!(err.status, StatusCode::CONFLICT, "{what}");
+    assert!(
+      format!("{:#}", err.error).contains("concurrently"),
+      "{what}: {:#}",
+      err.error
+    );
+  };
+
+  // The handlers' reads: the secret in A, under K1. Then the move
+  // to B lands first, rotating it onto K2.
+  UpdateSecret {
+    id: secret.id.clone(),
+    name: None,
+    environment: Some(env_b.clone()),
+    description: None,
+  }
+  .resolve(&args)
+  .await
+  .unwrap();
+  let moved = value().await;
+  assert_eq!(moved.environment.0, env_b.0);
+  assert_eq!(moved.encryption_key.as_ref().unwrap().0, k2.id.0);
+
+  // Every write authorized on A refuses, and nothing changes.
+  conflict(
+    "value write",
+    write(&env_a, &k1, "stale").await.map(drop),
+  );
+  conflict(
+    "update",
+    query::secret::update_secret(
+      UpdateSecret {
+        id: secret.id.clone(),
+        name: Some(String::from("RECHECK_RENAMED")),
+        environment: None,
+        description: Some(String::from("stale")),
+      },
+      &env_a,
+    )
+    .await
+    .map(drop),
+  );
+  conflict(
+    "delete",
+    query::secret::delete_secret_in(secret.id.clone(), &env_a)
+      .await
+      .map(drop),
+  );
+  conflict(
+    "batch delete",
+    query::secret::batch_delete_secrets_in(vec![(
+      secret.id.clone(),
+      env_a.clone(),
+    )])
+    .await
+    .map(drop),
+  );
+  let current = value().await;
+  assert_eq!(current.data.as_deref(), Some("v1"));
+  assert_eq!(current.encryption_key.as_ref().unwrap().0, k2.id.0);
+  assert_eq!(current.name, "RECHECK");
+  assert_eq!(current.description, "");
+  assert!(current.archived.is_none());
+
+  // Authorized on B, a value sealed under K1 (read before the move
+  // rotated it) refuses as well: written, it would put the secret
+  // back on A's key.
+  conflict("stale key", write(&env_b, &k1, "stale").await.map(drop));
+  // So does one sealed before an environment re-key of B onto K1.
+  UpdateEnvironment {
+    id: env_b.clone(),
+    parent: None,
+    name: None,
+    description: None,
+    encryption_key: Some(k1.id.clone()),
+  }
+  .resolve(&args)
+  .await
+  .unwrap();
+  assert_eq!(
+    value().await.encryption_key.as_ref().unwrap().0,
+    k1.id.0
+  );
+  conflict("re-keyed", write(&env_b, &k2, "stale").await.map(drop));
+  assert_eq!(value().await.data.as_deref(), Some("v1"));
+  // On the current environment and key, the write lands.
+  let written = write(&env_b, &k1, "v2").await.unwrap();
+  assert_eq!(written.encryption_key.as_ref().unwrap().0, k1.id.0);
+  assert_eq!(value().await.data.as_deref(), Some("v2"));
+
+  // A restore authorized on A, of the secret archived in B.
+  query::secret::delete_secret_in(secret.id.clone(), &env_b)
+    .await
+    .unwrap();
+  conflict(
+    "restore",
+    query::secret::restore_secret_in(secret.id.clone(), &env_a)
+      .await
+      .map(drop),
+  );
+  assert!(value().await.archived.is_some());
+  query::secret::restore_secret_in(secret.id.clone(), &env_b)
+    .await
+    .unwrap();
+  // And the delete on the right environment archives, then purges.
+  for _ in 0..2 {
+    query::secret::delete_secret_in(secret.id.clone(), &env_b)
+      .await
+      .unwrap();
+  }
+  assert_eq!(
+    query::secret::get_secret(&secret.id.0)
+      .await
+      .unwrap_err()
+      .status,
+    StatusCode::NOT_FOUND
+  );
+
+  // An env file import's `delete_unlisted` archives, never purges:
+  // a secret another request archives after the import listed it
+  // stays in the archive. The archive in flight (the row stamped,
+  // not committed), the import reads the secret active and plans
+  // its removal, waits for the row, then finds it archived and
+  // leaves it there, where the two-stage delete would purge it.
+  let raced = CreateSecret {
+    name: String::from("RECHECK_RACED"),
+    environment: env_a.clone(),
+    description: String::new(),
+    data: Some(String::from("r")),
+    checkpoint_name: None,
+    checkpoint_description: None,
+  }
+  .resolve(&args)
+  .await
+  .unwrap();
+  let mut archive = crate::db::pool().begin().await.unwrap();
+  sqlx::query("UPDATE secrets SET archived = now() WHERE id = $1")
+    .bind(crate::db::sql::id_uuid(&raced.id).unwrap())
+    .execute(&mut *archive)
+    .await
+    .unwrap();
+  let importing = tokio::spawn({
+    let (admin, environment) = (admin.clone(), env_a.clone());
+    async move {
+      cicada_client::api::write::UpdateEnvironmentEnvFile {
+        environment,
+        env_file: String::new(),
+        delete_unlisted: true,
+      }
+      .resolve(&write_args(admin))
+      .await
+    }
+  });
+  assert_blocked(&importing, "the import").await;
+  archive.commit().await.unwrap();
+  let res = importing.await.unwrap().unwrap();
+  assert!(res.deleted.is_empty(), "{:?}", res.deleted);
+  let raced = query::secret::get_secret(&raced.id.0).await.unwrap();
+  assert!(raced.archived.is_some(), "still in the archive");
+
+  for environment in [&env_a, &env_b] {
+    purge_env(environment).await;
+  }
+  for key in [&k1, &k2] {
+    purge_key(&key.id).await;
   }
 }
 
@@ -1015,6 +1272,195 @@ pub(super) async fn env_file_suite() {
     .await
     .unwrap();
 
+  // By path (surrounding `/` dropped like every path lookup): the
+  // environment resolves once and every write lands in it, creates
+  // included, and the request-level audit record targets its id.
+  let by_path = |client: crate::auth::middleware::Client,
+                 environment: &str,
+                 env_file: &str| {
+    let request = UpdateEnvironmentEnvFile {
+      environment: EnvironmentId(String::from(environment)),
+      env_file: String::from(env_file),
+      delete_unlisted: false,
+    };
+    async move { request.resolve(&write_args(client)).await }
+  };
+  let res = by_path(admin.clone(), "/envfile-env/", "BY_PATH=p\n")
+    .await
+    .unwrap();
+  assert_eq!(res.created, ["BY_PATH"]);
+  let by_path_secret =
+    query::secret::find_active_secret(&env.id, "BY_PATH")
+      .await
+      .unwrap()
+      .unwrap();
+  assert_eq!(by_path_secret.environment.0, env.id.0);
+  // A writer granted the environment by policy writes by path
+  // too...
+  let writer_policy = query::policy::create_policy(CreatePolicy {
+    all_filesystems: false,
+    all_environments: false,
+    name: String::from("envfile-writer"),
+    enabled: true,
+    groups: Some(vec![String::from("envfile-writer")]),
+    filesystems: None,
+    environments: Some(vec![env.id.clone()]),
+    filesystem_write: false,
+    secret_write: true,
+  })
+  .await
+  .unwrap();
+  let writer = user_client(
+    "envfile-writer",
+    false,
+    vec![String::from("envfile-writer")],
+  )
+  .await;
+  let res = by_path(writer.clone(), "envfile-env", "BY_PATH=q\n")
+    .await
+    .unwrap();
+  assert_eq!(res.updated, ["BY_PATH"]);
+  // ...while one that does not exist is FORBIDDEN to it (only
+  // unscoped clients get the 404), and without the write flag the
+  // granted one is too.
+  let err = by_path(writer.clone(), "envfile-env/nope", "A=1\n")
+    .await
+    .unwrap_err();
+  assert_eq!(err.status, StatusCode::FORBIDDEN);
+  let err = by_path(admin.clone(), "envfile-env/nope", "A=1\n")
+    .await
+    .unwrap_err();
+  assert_eq!(err.status, StatusCode::NOT_FOUND);
+  query::policy::update_policy(UpdatePolicy {
+    id: writer_policy.id.clone(),
+    name: None,
+    enabled: None,
+    groups: None,
+    filesystems: None,
+    all_filesystems: None,
+    environments: None,
+    all_environments: None,
+    filesystem_write: None,
+    secret_write: Some(false),
+  })
+  .await
+  .unwrap();
+  let err = by_path(writer.clone(), "envfile-env", "BY_PATH=x\n")
+    .await
+    .unwrap_err();
+  assert_eq!(err.status, StatusCode::FORBIDDEN);
+  query::policy::delete_policy(writer_policy.id)
+    .await
+    .unwrap();
+  crate::api::write::dispatch(
+    crate::api::write::WriteRequest::UpdateEnvironmentEnvFile(
+      UpdateEnvironmentEnvFile {
+        environment: EnvironmentId(String::from("envfile-env")),
+        env_file: String::from("BY_PATH=r\n"),
+        delete_unlisted: false,
+      },
+    ),
+    admin.clone(),
+    TEST_IP,
+    None,
+    None,
+    None,
+  )
+  .await
+  .unwrap();
+  let env_uuid = crate::db::sql::id_uuid(&env.id).unwrap();
+  let mut recorded = Vec::new();
+  for _ in 0..250 {
+    recorded = query::log::list_logs(
+      query::log::LogFilters {
+        targets: vec![env_uuid],
+        target_kinds: vec![
+          cicada_client::entities::log::LogTargetKind::Environment,
+        ],
+        methods: vec![String::from("UpdateEnvironmentEnvFile")],
+        ..Default::default()
+      },
+      &[],
+      Page::ALL,
+      Default::default(),
+    )
+    .await
+    .unwrap();
+    if !recorded.is_empty() {
+      break;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+  }
+  assert_eq!(recorded.len(), 1, "the request-level record by id");
+  let target = recorded[0].target.as_ref().unwrap();
+  assert_eq!(target.id.as_deref(), Some(env.id.0.as_str()));
+  assert_eq!(target.name.as_deref(), Some("envfile-env"));
+  // Back to the file the rest of the suite expects.
+  let res = update(
+    admin.clone(),
+    "# The database url\nDB_URL=postgres://db/app2\n",
+    true,
+  )
+  .await
+  .unwrap();
+  assert_eq!(res.deleted, ["BY_PATH"]);
+
+  // Several environments merge in request order (their secrets read
+  // in one query), a later one winning a name they share. One
+  // listed twice wins again at its second place under `local_only`,
+  // while the inheriting export expands each environment once, at
+  // its first place.
+  let mut merged = Vec::new();
+  for (name, env_file) in [
+    ("envfile-x", "SHARED=x\nONLY_X=1\n"),
+    ("envfile-y", "SHARED=y\nONLY_Y=1\n"),
+  ] {
+    let id =
+      query::environment::create_environment(CreateEnvironment {
+        parent: None,
+        name: String::from(name),
+        description: String::new(),
+        encryption_key: Some(key.id.clone()),
+      })
+      .await
+      .unwrap()
+      .id;
+    by_path(admin.clone(), name, env_file).await.unwrap();
+    merged.push(id);
+  }
+  for (environments, local_only, shared) in [
+    (&["envfile-x", "envfile-y"][..], true, "y"),
+    (&["envfile-y", "envfile-x"][..], true, "x"),
+    (&["envfile-x", "envfile-y", "envfile-x"][..], true, "x"),
+    (&["envfile-x", "envfile-y", "envfile-x"][..], false, "y"),
+  ] {
+    let entries = GetEnvironmentSecrets {
+      environments: environments
+        .iter()
+        .map(|e| e.to_string())
+        .collect(),
+      local_only,
+    }
+    .resolve(&read_args(admin.clone()))
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|e| (e.name, e.value))
+    .collect::<Vec<_>>();
+    assert_eq!(
+      entries,
+      [
+        ("ONLY_X".into(), "1".into()),
+        ("ONLY_Y".into(), "1".into()),
+        ("SHARED".into(), String::from(shared)),
+      ],
+      "{environments:?} local_only={local_only}"
+    );
+  }
+  for id in &merged {
+    purge_env(id).await;
+  }
+
   // Refusals.
   let err = update(admin.clone(), "NOT AN ENV LINE\n", false)
     .await
@@ -1071,6 +1517,7 @@ pub(super) async fn env_file_suite() {
       environment: None,
       description: None,
     },
+    &env.id,
   )
   .await
   .unwrap();

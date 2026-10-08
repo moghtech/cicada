@@ -58,6 +58,64 @@ pub(super) async fn devices_suite() {
     query::device::get_device(&device.id.0).await.unwrap();
   assert_eq!(fetched.last_seen_at, Some(t1));
 
+  // The periodic flush writes every connected device in one
+  // statement (chunked), as monotonic: each device moves to its
+  // own stamp, never backwards, a repeated id to its latest, and
+  // none of it reads as a config change.
+  let t2 = t1 + chrono::Duration::seconds(50);
+  let other = query::device::create_device(CreateDevice {
+    name: String::from("suite-device-flushed"),
+    public_keys: vec![test_public_key("suite-device-flushed-key")],
+    enabled: true,
+    groups: Vec::new(),
+    cidr_whitelist: Vec::new(),
+    key_max_age_secs: 0,
+  })
+  .await
+  .unwrap();
+  query::device::set_devices_last_seen(&[
+    (device.id.clone(), t0),
+    (other.id.clone(), t2),
+    (other.id.clone(), t0),
+  ])
+  .await
+  .unwrap();
+  let fetched =
+    query::device::get_device(&device.id.0).await.unwrap();
+  assert_eq!(fetched.last_seen_at, Some(t1));
+  assert_eq!(fetched.updated_at, created_updated_at);
+  let fetched_other =
+    query::device::get_device(&other.id.0).await.unwrap();
+  assert_eq!(fetched_other.last_seen_at, Some(t2));
+  assert_eq!(fetched_other.updated_at, other.updated_at);
+  query::device::set_devices_last_seen(&[]).await.unwrap();
+  // The registry's flush of live connections goes through it.
+  let flushed =
+    |device: &cicada_client::entities::device::DeviceRecord,
+     key: &str| {
+      DeviceConnection::new(
+        device.clone(),
+        test_public_key(key),
+        None,
+        TEST_IP,
+        String::from("9.9.9"),
+        None,
+        Vec::new(),
+        Interest::default(),
+        tokio::sync::mpsc::channel(1).0,
+      )
+    };
+  let before = chrono::Utc::now() - chrono::Duration::seconds(1);
+  registry::persist_last_seen_all(&[flushed(
+    &fetched_other,
+    "suite-device-flushed-key",
+  )])
+  .await;
+  let fetched_other =
+    query::device::get_device(&other.id.0).await.unwrap();
+  assert!(fetched_other.last_seen_at > Some(before));
+  query::device::delete_device(other.id.0).await.unwrap();
+
   // A raw config-column change still bumps updated_at through the
   // trigger (no explicit updated_at in the statement).
   tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -196,7 +254,7 @@ pub(super) async fn devices_suite() {
   let env = environment("device-events-env").await;
 
   // Node writes resolve the owning filesystem.
-  let events = crate::ws::events::change_events(
+  let events = WriteRequest::change_events(
     &WriteRequest::DeleteNode(DeleteNode {
       id: node.id.clone(),
       move_children: None,
@@ -224,14 +282,13 @@ pub(super) async fn devices_suite() {
     })
   };
   assert_eq!(
-    crate::ws::events::change_events(&create_secret(env.clone()))
-      .await,
+    WriteRequest::change_events(&create_secret(env.clone())).await,
     vec![ChangeEvent::EnvironmentsChanged {
       ids: vec![env.clone()]
     }]
   );
   assert_eq!(
-    crate::ws::events::change_events(&create_secret(EnvironmentId(
+    WriteRequest::change_events(&create_secret(EnvironmentId(
       String::from("no-such-environment")
     )))
     .await,
@@ -241,13 +298,13 @@ pub(super) async fn devices_suite() {
   // A cross filesystem move announces the source (via the node)
   // AND the destination filesystem.
   let fs2 = filesystem("device-events-fs2").await;
-  let events = crate::ws::events::change_events(
-    &WriteRequest::MoveNode(cicada_client::api::write::MoveNode {
+  let events = WriteRequest::change_events(&WriteRequest::MoveNode(
+    cicada_client::api::write::MoveNode {
       id: node.id.clone(),
       filesystem: Some(fs2.id.clone()),
       ..Default::default()
-    }),
-  )
+    },
+  ))
   .await;
   assert_eq!(
     events,
@@ -265,13 +322,11 @@ pub(super) async fn devices_suite() {
     format!("{prefix}_{}", suffix.to_uppercase()),
   );
   assert_eq!(
-    crate::ws::events::change_events(
-      &WriteRequest::DeleteFilesystem(
-        cicada_client::api::write::DeleteFilesystem {
-          id: sloppy.clone()
-        }
-      )
-    )
+    WriteRequest::change_events(&WriteRequest::DeleteFilesystem(
+      cicada_client::api::write::DeleteFilesystem {
+        id: sloppy.clone()
+      }
+    ))
     .await,
     vec![ChangeEvent::FilesystemChanged { id: fs.id.clone() }],
   );
@@ -279,7 +334,7 @@ pub(super) async fn devices_suite() {
   // Filesystem references resolve names too; an unknown reference
   // emits nothing (the write itself fails on it).
   assert_eq!(
-    crate::ws::events::change_events(&WriteRequest::CreateNode(
+    WriteRequest::change_events(&WriteRequest::CreateNode(
       cicada_client::api::write::CreateNode {
         filesystem: cicada_client::entities::filesystem::FilesystemId(
           String::from("device-events-fs")
@@ -291,7 +346,7 @@ pub(super) async fn devices_suite() {
     vec![ChangeEvent::FilesystemChanged { id: fs.id.clone() }],
   );
   assert!(
-    crate::ws::events::change_events(&WriteRequest::CreateNode(
+    WriteRequest::change_events(&WriteRequest::CreateNode(
       cicada_client::api::write::CreateNode {
         filesystem: cicada_client::entities::filesystem::FilesystemId(
           String::from("no-such-filesystem")
@@ -315,7 +370,7 @@ pub(super) async fn devices_suite() {
   .await
   .unwrap();
   assert_eq!(
-    crate::ws::events::change_events(&WriteRequest::DeleteSecret(
+    WriteRequest::change_events(&WriteRequest::DeleteSecret(
       cicada_client::api::write::DeleteSecret {
         id: secret.id.clone()
       }
@@ -344,33 +399,29 @@ pub(super) async fn devices_suite() {
     .await
     .unwrap();
   assert_eq!(
-    crate::ws::events::change_events(
-      &WriteRequest::BatchRestoreNodes(
-        cicada_client::api::write::BatchRestoreNodes {
-          ids: vec![node.id.clone(), node2.id.clone()],
-          interpolated: false,
-          environments: Vec::new(),
-        }
-      )
-    )
+    WriteRequest::change_events(&WriteRequest::BatchRestoreNodes(
+      cicada_client::api::write::BatchRestoreNodes {
+        ids: vec![node.id.clone(), node2.id.clone()],
+        interpolated: false,
+        environments: Vec::new(),
+      }
+    ))
     .await,
     vec![ChangeEvent::FilesystemChanged { id: fs.id.clone() }],
   );
   assert_eq!(
-    crate::ws::events::change_events(
-      &WriteRequest::BatchRestoreSecrets(
-        cicada_client::api::write::BatchRestoreSecrets {
-          ids: vec![secret.id.clone()],
-        }
-      )
-    )
+    WriteRequest::change_events(&WriteRequest::BatchRestoreSecrets(
+      cicada_client::api::write::BatchRestoreSecrets {
+        ids: vec![secret.id.clone()],
+      }
+    ))
     .await,
     vec![ChangeEvent::EnvironmentsChanged {
       ids: vec![env.clone()]
     }],
   );
   assert_eq!(
-    crate::ws::events::change_events(
+    WriteRequest::change_events(
       &WriteRequest::BatchRestoreSecretProviders(
         cicada_client::api::write::BatchRestoreSecretProviders {
           ids: vec![
@@ -385,7 +436,7 @@ pub(super) async fn devices_suite() {
     vec![ChangeEvent::EnvironmentsChanged { ids: Vec::new() }],
   );
   assert!(
-    crate::ws::events::change_events(
+    WriteRequest::change_events(
       &WriteRequest::BatchRestoreKeyProviders(
         cicada_client::api::write::BatchRestoreKeyProviders {
           ids: vec![
@@ -415,7 +466,7 @@ pub(super) async fn devices_suite() {
     ),
   ] {
     assert_eq!(
-      crate::ws::events::change_events(&request).await,
+      WriteRequest::change_events(&request).await,
       Vec::new(),
     );
   }
@@ -431,13 +482,13 @@ pub(super) async fn devices_suite() {
     )
   };
   assert_eq!(
-    crate::ws::events::change_events(&env_file(env.clone())).await,
+    WriteRequest::change_events(&env_file(env.clone())).await,
     vec![ChangeEvent::EnvironmentsChanged {
       ids: vec![env.clone()]
     }],
   );
   assert!(
-    crate::ws::events::change_events(&env_file(EnvironmentId(
+    WriteRequest::change_events(&env_file(EnvironmentId(
       String::from("no-such-environment")
     )))
     .await
@@ -447,7 +498,7 @@ pub(super) async fn devices_suite() {
   // Policy writes target their events in the resolvers instead
   // (ws_policy_change_suite).
   assert_eq!(
-    crate::ws::events::change_events(&WriteRequest::CreatePolicy(
+    WriteRequest::change_events(&WriteRequest::CreatePolicy(
       CreatePolicy {
         all_filesystems: false,
         all_environments: false,
@@ -466,7 +517,7 @@ pub(super) async fn devices_suite() {
 
   // A request with nothing device-served attached emits nothing.
   assert!(
-    crate::ws::events::change_events(&WriteRequest::RevokeApiToken(
+    WriteRequest::change_events(&WriteRequest::RevokeApiToken(
       RevokeApiToken { id: None }
     ))
     .await
@@ -498,6 +549,7 @@ pub(super) async fn device_keys_suite() {
       AddDevicePublicKey, CreateDevice, CreateOnboardingKey,
       RetireOtherDevicePublicKeys, UpdateDevice, UpdateOnboardingKey,
     },
+    ws::{CoreWsFrame, KICK_KEY_REMOVED, KICK_SUPERSEDED},
   };
   use mogh_auth_server::RequestAuthentication;
   use mogh_resolver::Resolve as _;
@@ -833,7 +885,7 @@ pub(super) async fn device_keys_suite() {
   // ==== the kick follows the retired keys ====
 
   let connect = |public_key: &str| {
-    let (outbound, _rx) = tokio::sync::mpsc::channel(8);
+    let (outbound, rx) = tokio::sync::mpsc::channel(8);
     let conn = DeviceConnection::new(
       device.clone(),
       String::from(public_key),
@@ -846,8 +898,19 @@ pub(super) async fn device_keys_suite() {
       outbound,
     );
     registry::insert(conn.clone());
-    conn
+    (conn, rx)
   };
+  // The device runtime matches the kick reasons (link.rs): Core
+  // must send the shared texts.
+  let kicked_with =
+    |rx: &mut tokio::sync::mpsc::Receiver<CoreWsFrame>| loop {
+      match rx.try_recv() {
+        Ok(CoreWsFrame::Kick(kick)) => break kick.reason,
+        // Events queued before the kick.
+        Ok(_) => continue,
+        Err(e) => panic!("expected a kick frame: {e}"),
+      }
+    };
   AddDevicePublicKey {
     public_key: key_d.clone(),
   }
@@ -855,7 +918,7 @@ pub(super) async fn device_keys_suite() {
   .await
   .unwrap();
   // A session on the kept key survives the others' retirement...
-  let current = connect(&key_c);
+  let (current, mut current_rx) = connect(&key_c);
   RetireOtherDevicePublicKeys {}
     .resolve(&args(device_client.clone(), &key_c))
     .await
@@ -868,12 +931,16 @@ pub(super) async fn device_keys_suite() {
   .resolve(&args(device_client.clone(), &key_c))
   .await
   .unwrap();
-  let retiring = connect(&key_d);
+  // (Newest wins: the earlier session is superseded.)
+  let (retiring, mut retiring_rx) = connect(&key_d);
+  assert!(current.is_cancelled());
+  assert_eq!(kicked_with(&mut current_rx), KICK_SUPERSEDED);
   RetireOtherDevicePublicKeys {}
     .resolve(&args(device_client.clone(), &key_c))
     .await
     .unwrap();
   assert!(retiring.is_cancelled());
+  assert_eq!(kicked_with(&mut retiring_rx), KICK_KEY_REMOVED);
   registry::remove(&retiring);
 
   // ==== UpdateDevice replaces the list ====

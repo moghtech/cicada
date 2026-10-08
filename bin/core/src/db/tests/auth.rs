@@ -510,6 +510,12 @@ pub(super) async fn auth_client_suite() {
     ] {
       let err = update(&owner, id).await.unwrap_err();
       assert_eq!(err.status, StatusCode::FORBIDDEN, "{label}");
+      assert!(
+        format!("{:#}", err.error)
+          .contains("This api key belongs to another user"),
+        "{label}: {:#}",
+        err.error
+      );
     }
     // The key stayed untouched.
     assert!(
@@ -549,7 +555,9 @@ pub(super) async fn auth_client_suite() {
     );
 
     // The auth surface's own DeleteApiKey checks ownership by key
-    // string through the same rows (401 for an unknown key).
+    // string through the same rows: another user's key is 403, an
+    // unknown one 404 (like DeleteSigningKey: the key is what the
+    // request addresses, not its credential, so no 401).
     let manage = mint(&owner, "auth-suite-manage").await.unwrap();
     assert_eq!(
       CicadaAuthImpl
@@ -558,14 +566,23 @@ pub(super) async fn auth_client_suite() {
         .unwrap(),
       owner.as_user().unwrap().id.0
     );
-    let err = CicadaAuthImpl
-      .get_api_key_owner_id(String::from("K_auth_suite_unknown_K"))
+    let delete = async |user: &Client, key: &str| {
+      mogh_auth_server::api::manage::api_key::delete_api_key(
+        &CicadaAuthImpl,
+        &user.as_user().unwrap().id.0,
+        String::from(key),
+      )
       .await
-      .unwrap_err();
-    assert_eq!(err.status, StatusCode::UNAUTHORIZED);
-    query::api_key::batch_delete_api_keys(vec![manage.id])
-      .await
-      .unwrap();
+    };
+    let err = delete(&other, &manage.key).await.unwrap_err();
+    assert_eq!(err.status, StatusCode::FORBIDDEN);
+    let err =
+      delete(&owner, "K_auth_suite_unknown_K").await.unwrap_err();
+    assert_eq!(err.status, StatusCode::NOT_FOUND);
+    delete(&owner, &manage.key).await.unwrap();
+    // Deleted already (a stale page, a retried script): 404 too.
+    let err = delete(&owner, &manage.key).await.unwrap_err();
+    assert_eq!(err.status, StatusCode::NOT_FOUND);
   }
 
   // ==== access counts: connected comes from the live registry ====
@@ -1777,4 +1794,400 @@ pub(super) async fn api_key_auth_suite() {
     .unwrap();
     assert_eq!(err.status, StatusCode::UNAUTHORIZED, "deleted user");
   }
+}
+
+/// A stored passkey Cicada can't read (a format another version
+/// wrote, a row edited by hand) fails closed. The auth server takes
+/// the `None` it gets for it ([AuthUser](crate::auth::AuthUser)'s
+/// `passkey`) for "not enrolled" and asks for no second factor, so
+/// Cicada's `record_login` refuses the login that leaves it out:
+/// the password alone never logs the user in. Through the auth
+/// server's own password login, then the hook for the other kinds.
+pub(super) async fn unreadable_passkey_suite() {
+  use axum::{
+    Router, body::Body, extract::ConnectInfo, http::StatusCode,
+  };
+  use mogh_auth_server::{
+    AuthImpl, DynFuture, Login, LoginKind, RequestAuthentication,
+    SecondFactor,
+    provider::{jwt::JwtProvider, passkey::PasskeyProvider},
+    user::BoxAuthUser,
+  };
+  use mogh_rate_limit::RateLimiter;
+  use tower::ServiceExt as _;
+
+  use crate::auth::CicadaAuthImpl;
+
+  /// Cicada's auth with its password login on, which the tests'
+  /// config keeps off.
+  struct PasswordLogins;
+
+  impl AuthImpl for PasswordLogins {
+    fn new() -> Self {
+      PasswordLogins
+    }
+    fn app_name(&self) -> &'static str {
+      CicadaAuthImpl.app_name()
+    }
+    fn host(&self) -> &str {
+      CicadaAuthImpl.host()
+    }
+    fn get_user(
+      &self,
+      user_id: String,
+    ) -> DynFuture<mogh_error::Result<BoxAuthUser>> {
+      CicadaAuthImpl.get_user(user_id)
+    }
+    fn handle_request_authentication(
+      &self,
+      auth: RequestAuthentication,
+      ip: std::net::IpAddr,
+      require_user_enabled: bool,
+      req: axum::extract::Request,
+    ) -> DynFuture<mogh_error::Result<axum::extract::Request>> {
+      CicadaAuthImpl.handle_request_authentication(
+        auth,
+        ip,
+        require_user_enabled,
+        req,
+      )
+    }
+    fn jwt_provider(&self) -> &JwtProvider {
+      CicadaAuthImpl.jwt_provider()
+    }
+    fn passkey_provider(&self) -> Option<&PasskeyProvider> {
+      CicadaAuthImpl.passkey_provider()
+    }
+    fn general_rate_limiter(&self) -> &RateLimiter {
+      CicadaAuthImpl.general_rate_limiter()
+    }
+    fn local_login_rate_limiter(&self) -> &RateLimiter {
+      CicadaAuthImpl.local_login_rate_limiter()
+    }
+    fn local_auth_enabled(&self) -> bool {
+      true
+    }
+    fn find_user_with_username(
+      &self,
+      username: String,
+    ) -> DynFuture<mogh_error::Result<Option<BoxAuthUser>>> {
+      CicadaAuthImpl.find_user_with_username(username)
+    }
+    fn record_login(
+      &self,
+      login: Login,
+    ) -> DynFuture<mogh_error::Result<()>> {
+      CicadaAuthImpl.record_login(login)
+    }
+  }
+
+  // An ip of its own: the refusals count against it.
+  let ip =
+    std::net::IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 61));
+  const PASSWORD: &str = "unreadable-passkey-password";
+  let user = query::user::create_user(CreateUser {
+    username: String::from("unreadable-passkey-user"),
+    password: Some(bcrypt::hash(PASSWORD, 4).unwrap()),
+    avatar: None,
+    enabled: true,
+    groups: None,
+    admin: None,
+    super_admin: None,
+    cidr_whitelist: None,
+  })
+  .await
+  .unwrap();
+  let user_uuid =
+    crate::db::sql::parse_id::<UserId>(&user.id.0).unwrap();
+  sqlx::query(
+    "UPDATE users SET passkey = '{\"bogus\": 1}'::jsonb WHERE id = $1",
+  )
+  .bind(user_uuid)
+  .execute(crate::db::pool())
+  .await
+  .unwrap();
+  // The auth server sees no passkey...
+  assert!(
+    CicadaAuthImpl
+      .find_user_with_username(user.username.clone())
+      .await
+      .unwrap()
+      .unwrap()
+      .passkey()
+      .is_none()
+  );
+
+  let app = Router::new()
+    .nest(
+      "/auth",
+      mogh_auth_server::api::router::<PasswordLogins>()
+        .layer(axum::middleware::from_fn(crate::auth::audit::layer)),
+    )
+    .layer(mogh_server::session::memory_session_layer(
+      crate::config::core_config(),
+    ));
+  let login = |password: &str| {
+    let mut request =
+      axum::http::Request::post("/auth/login/LoginLocalUser")
+        .header("content-type", "application/json")
+        .body(Body::from(
+          serde_json::json!({
+            "username": user.username,
+            "password": password,
+          })
+          .to_string(),
+        ))
+        .unwrap();
+    request
+      .extensions_mut()
+      .insert(ConnectInfo(std::net::SocketAddr::new(ip, 12345)));
+    let app = app.clone();
+    async move {
+      let response = app.oneshot(request).await.unwrap();
+      let status = response.status();
+      let body =
+        axum::body::to_bytes(response.into_body(), usize::MAX)
+          .await
+          .unwrap();
+      (status, String::from_utf8(body.to_vec()).unwrap())
+    }
+  };
+
+  // ...so the right password would be the whole login. Refused,
+  // with the reason, and no session or jwt is issued.
+  let (status, body) = login(PASSWORD).await;
+  assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+  assert!(body.contains("passkey can't be read"), "{body}");
+  assert!(!body.contains("\"jwt\""), "{body}");
+  // A wrong password is still just that: the refusal never tells a
+  // guesser anything about the account.
+  let (status, body) = login("wrong-password").await;
+  assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+  assert!(!body.contains("passkey"), "{body}");
+  // A refused login is not recorded.
+  tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+  let recorded: i64 = sqlx::query_scalar(
+    "SELECT COUNT(*) FROM logs WHERE actor_id = $1",
+  )
+  .bind(user_uuid)
+  .fetch_one(crate::db::pool())
+  .await
+  .unwrap();
+  assert_eq!(recorded, 0);
+
+  // The hook, for the other logins.
+  let login_of = |kind: LoginKind, second_factor| {
+    CicadaAuthImpl.record_login(Login::of(
+      &crate::auth::AuthUser::from(user.clone()),
+      ip,
+      kind,
+      second_factor,
+      CicadaAuthImpl.jwt_provider().default_expires_at().unwrap(),
+    ))
+  };
+  let provider = || LoginKind::Provider {
+    provider_id: String::from("oidc"),
+    provider_name: String::from("Corp OIDC"),
+  };
+  // A provider login of a user who skips the second factor there
+  // (the default) never asked for it: let through...
+  login_of(provider(), None).await.unwrap();
+  // ...and refused once the user requires it for external logins.
+  sqlx::query(
+    "UPDATE users SET external_skip_2fa = FALSE WHERE id = $1",
+  )
+  .bind(user_uuid)
+  .execute(crate::db::pool())
+  .await
+  .unwrap();
+  let err = login_of(provider(), None).await.unwrap_err();
+  assert_eq!(err.status, StatusCode::SERVICE_UNAVAILABLE);
+  // A login completing a second factor the user also enrolled
+  // (TOTP) is one.
+  login_of(LoginKind::Local, Some(SecondFactor::Totp))
+    .await
+    .unwrap();
+  // Clearing the passkey (unenrolling it) restores the password
+  // login.
+  sqlx::query("UPDATE users SET passkey = NULL WHERE id = $1")
+    .bind(user_uuid)
+    .execute(crate::db::pool())
+    .await
+    .unwrap();
+  login_of(LoginKind::Local, None).await.unwrap();
+}
+
+/// An expired session jwt (one of Core's which verifies, its `exp`
+/// past) is refused (401, saying so) without counting against the
+/// auth rate limiter: a stale tab polling with it doesn't lock its
+/// ip out of logging in again. A forged or malformed jwt still
+/// counts. On the three surfaces where the auth server
+/// authenticates a jwt: the request apis, the auth management api
+/// and the supporter api, mounted as Core mounts them.
+pub(super) async fn expired_session_suite() {
+  use axum::{
+    Router, body::Body, extract::ConnectInfo, http::StatusCode,
+    routing::post,
+  };
+  use mogh_auth_server::{
+    AuthImpl as _,
+    provider::jwt::{DEFAULT_ISS_AUD, JwtClaims, JwtProvider},
+  };
+  use tower::ServiceExt as _;
+
+  use crate::auth::{
+    CicadaAuthImpl, session_jwt_expired, sign_session_jwt,
+  };
+
+  let user = query::user::create_user(CreateUser {
+    username: String::from("expired-session-user"),
+    password: None,
+    avatar: None,
+    enabled: true,
+    groups: None,
+    admin: Some(false),
+    super_admin: None,
+    cidr_whitelist: None,
+  })
+  .await
+  .unwrap();
+  let now = chrono::Utc::now().timestamp() as u64;
+  let valid = CicadaAuthImpl
+    .jwt_provider()
+    .encode_sub(&user.id.0)
+    .unwrap()
+    .jwt;
+  // Expired an hour ago, well past the clock skew tolerance.
+  let expired =
+    sign_session_jwt(&user.id.0, now - 7_200, now - 3_600);
+  // Past its `exp`, but within the tolerance: still a session.
+  let just_expired = sign_session_jwt(&user.id.0, now - 60, now - 5);
+  // Signed with another secret, current or expired: forged.
+  const OTHER_SECRET: &[u8] = b"expired-session-suite-another-secret";
+  let forged = JwtProvider::new(OTHER_SECRET, 60_000)
+    .encode_sub(&user.id.0)
+    .unwrap()
+    .jwt;
+  let forged_expired = jsonwebtoken::encode(
+    &jsonwebtoken::Header::default(),
+    &JwtClaims {
+      sub: user.id.0.clone(),
+      iss: DEFAULT_ISS_AUD.to_string(),
+      aud: DEFAULT_ISS_AUD.to_string(),
+      iat: now - 7_200,
+      exp: now - 3_600,
+      auth_time: None,
+    },
+    &jsonwebtoken::EncodingKey::from_secret(OTHER_SECRET),
+  )
+  .unwrap();
+  const MALFORMED: &str = "not-a-jwt";
+
+  assert!(session_jwt_expired(&expired));
+  for jwt in [&valid, &just_expired, &forged, &forged_expired] {
+    assert!(!session_jwt_expired(jwt), "{jwt}");
+  }
+  assert!(!session_jwt_expired(MALFORMED));
+  assert!(!session_jwt_expired(""));
+
+  let app =
+    Router::new()
+      .route("/read", post(|| async { "ok" }))
+      .route_layer(axum::middleware::from_fn(
+        crate::auth::middleware::authenticate_request_with_tokens::<
+          true,
+        >,
+      ))
+      .nest("/auth", crate::api::auth_router())
+      .nest("/supporter", crate::api::supporter_router())
+      .layer(mogh_server::session::memory_session_layer(
+        crate::config::core_config(),
+      ));
+  let send = |ip: std::net::IpAddr, path: &str, jwt: &str| {
+    let mut request = axum::http::Request::post(path)
+      .header("content-type", "application/json")
+      .header("authorization", format!("Bearer {jwt}"))
+      .body(Body::from("{}"))
+      .unwrap();
+    request
+      .extensions_mut()
+      .insert(ConnectInfo(std::net::SocketAddr::new(ip, 12345)));
+    let app = app.clone();
+    async move {
+      let response = app.oneshot(request).await.unwrap();
+      let status = response.status();
+      let body =
+        axum::body::to_bytes(response.into_body(), usize::MAX)
+          .await
+          .unwrap();
+      (status, String::from_utf8_lossy(&body).into_owned())
+    }
+  };
+  // An ip of its own per surface and case: the refusals count
+  // against it.
+  let ip = |last: u8| {
+    std::net::IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, last))
+  };
+  let max_attempts =
+    crate::config::core_config().auth_rate_limit_max_attempts;
+
+  for (path, last) in [
+    ("/read", 80),
+    ("/auth/manage/GetUserId", 81),
+    ("/supporter/read/GetSupporterKeyInfo", 82),
+  ] {
+    // The expired session, well past the limiter's budget: refused
+    // every time, saying why, and never locked out...
+    for attempt in 0..max_attempts + 2 {
+      let (status, body) = send(ip(last), path, &expired).await;
+      assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "{path} attempt {attempt}: {body}"
+      );
+      assert!(body.contains("session has expired"), "{path}: {body}");
+    }
+    // ...so a valid session from the same ip still gets in (the
+    // supporter info is for super admins: 403).
+    let (status, body) = send(ip(last), path, &valid).await;
+    assert!(
+      status != StatusCode::UNAUTHORIZED
+        && status != StatusCode::TOO_MANY_REQUESTS,
+      "{path}: {status} {body}"
+    );
+
+    // Forged and malformed jwts count...
+    let forging = ip(last + 10);
+    for attempt in 0..max_attempts {
+      let jwt = [forged.as_str(), &forged_expired, MALFORMED]
+        [attempt as usize % 3];
+      let (status, body) = send(forging, path, jwt).await;
+      assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "{path} attempt {attempt}: {body}"
+      );
+      assert!(
+        !body.contains("session has expired"),
+        "{path}: {body}"
+      );
+    }
+    // ...until the ip is locked out, a valid session included. An
+    // expired one is still told it expired (it would be refused
+    // either way, a 401 sends the tab to log in again).
+    for jwt in [&forged, &valid] {
+      assert_eq!(
+        send(forging, path, jwt).await.0,
+        StatusCode::TOO_MANY_REQUESTS,
+        "{path}"
+      );
+    }
+    assert_eq!(
+      send(forging, path, &expired).await.0,
+      StatusCode::UNAUTHORIZED,
+      "{path}"
+    );
+  }
+
+  query::user::delete_user(user.id).await.unwrap();
 }

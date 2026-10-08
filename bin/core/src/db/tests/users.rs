@@ -762,3 +762,52 @@ pub(super) async fn groups_suite() {
   assert_eq!(admins.users.len(), 1);
   assert!(!groups.iter().any(|g| g.name == "devs"));
 }
+
+/// GetUsername names any user for any user client, with the user's
+/// avatar (null when the user has none): the UI's account switcher
+/// shows both for each signed in account.
+pub(super) async fn username_suite() {
+  use cicada_client::api::read::GetUsername;
+  use mogh_resolver::Resolve as _;
+
+  let create = async |username: &str, avatar: Option<&str>| {
+    query::user::create_user(CreateUser {
+      username: String::from(username),
+      password: None,
+      avatar: avatar.map(String::from),
+      enabled: true,
+      groups: None,
+      admin: Some(false),
+      super_admin: None,
+      cidr_whitelist: None,
+    })
+    .await
+    .unwrap()
+  };
+  let pictured =
+    create("uname-pictured", Some("https://example.com/me.png"))
+      .await;
+  let plain = create("uname-plain", None).await;
+  let reader =
+    read_args(user_client("uname-reader", false, Vec::new()).await);
+
+  let read = GetUsername {
+    user_id: pictured.id.0.clone(),
+  }
+  .resolve(&reader)
+  .await
+  .unwrap();
+  assert_eq!(read.username, "uname-pictured");
+  assert_eq!(
+    read.avatar.as_deref(),
+    Some("https://example.com/me.png")
+  );
+  let read = GetUsername {
+    user_id: plain.id.0.clone(),
+  }
+  .resolve(&reader)
+  .await
+  .unwrap();
+  assert_eq!(read.username, "uname-plain");
+  assert_eq!(read.avatar, None);
+}

@@ -155,6 +155,10 @@ pub(super) async fn encryption_keys_suite()
     use mogh_resolver::Resolve as _;
     let args =
       write_args(user_client("ek-kind-ops", true, Vec::new()).await);
+    // Moving a key takes a super admin (admin_gates'
+    // key_provider_gate_suite): the kind rule is the next refusal.
+    let super_args =
+      write_args(super_admin_client("ek-kind-ops-super").await);
     let refused = UpdateEncryptionKey {
       kms: None,
       id: vault.id.clone(),
@@ -165,7 +169,7 @@ pub(super) async fn encryption_keys_suite()
       app: None,
       cipher: None,
     }
-    .resolve(&args)
+    .resolve(&super_args)
     .await
     .expect_err("provider kind mismatch");
     assert_eq!(refused.status, axum::http::StatusCode::BAD_REQUEST);
@@ -570,6 +574,7 @@ pub(super) async fn encryption_key_usage_suite(
   query::checkpoint::create_checkpoint_on(
     crate::db::pool(),
     query::checkpoint::CreateCheckpointQuery {
+      id: checkpoint_id(),
       target: CheckpointTarget::Secret(secret.id.clone()),
       name: None,
       description: None,
@@ -607,12 +612,19 @@ pub(super) async fn encryption_key_usage_suite(
       .len(),
     1
   );
-  let secret_records =
-    ek::list_secret_records_by_encryption_key(&encryption_key.id)
-      .await
-      .unwrap();
-  assert_eq!(secret_records.len(), 1);
-  assert!(secret_records[0].data.is_some());
+  // The rotation's view of them: the wrapped data keys alone.
+  let data_keys = query::data_key::list_data_keys(
+    &query::data_key::DataKeySet::Under(
+      query::data_key::EnvelopeTable::Secrets,
+      &encryption_key.id,
+    ),
+    None,
+    query::data_key::PAGE,
+  )
+  .await
+  .unwrap();
+  assert_eq!(data_keys.len(), 1);
+  assert!(!data_keys[0].key.is_empty());
   assert!(
     ek::list_filesystems_by_encryption_key(&other.id)
       .await
@@ -818,6 +830,325 @@ pub(super) async fn filesystem_key_rotation_suite(
   )
   .await
   .unwrap();
+
+  // ==== the chosen key must be usable: 409 / 503 ====
+
+  // One check (usable_encryption_key) for every write about to use
+  // a key, with one answer: 409 for a key archived or awaiting
+  // initialization, 503 for one failing to load (its KMS / key
+  // provider unreachable, a key file missing), the reason in the
+  // message, and nothing written (a filesystem would otherwise
+  // accept no file until its key is set again, a secret or file
+  // be left without data).
+  {
+    use axum::http::StatusCode;
+    use cicada_client::{
+      api::write::{
+        CreateEnvironment, CreateFilesystem, CreateNode,
+        CreateSecret, RotateEncryptionKey, UpdateEnvironment,
+        UpdateFilesystem,
+      },
+      entities::{
+        encryption_key::{EncryptionKeyId, EncryptionKeyKind},
+        key_provider::KeyProviderKind,
+        node::NodeKind,
+      },
+    };
+    use mogh_resolver::Resolve as _;
+    use query::key_provider as kp;
+
+    let admin = write_args(
+      user_client("fs-create-key-admin", true, Vec::new()).await,
+    );
+    let archived = seeded_memory_key("fs-create-archived", 72).await;
+    ek::delete_encryption_key(archived.id.0.clone())
+      .await
+      .unwrap();
+    // As the archive api does: the loaded key is evicted.
+    crate::encryption::encryption_keys().remove(&archived.id.0);
+    let uninitialized =
+      ek::create_encryption_key(ek::CreateEncryptionKeyQuery {
+        kind: EncryptionKeyKind::Memory,
+        path: None,
+        ..disk_key_query("fs-create-uninitialized")
+      })
+      .await
+      .unwrap();
+    // Its key file does not exist.
+    let unloadable = disk_key("fs-create-unloadable").await;
+    // An External key whose KMS cannot be reached: nothing listens
+    // on its provider's endpoint any more.
+    let closed = {
+      let listener =
+        std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+      listener.local_addr().unwrap().port()
+    };
+    let token = std::env::temp_dir().join(format!(
+      "cicada-test-{}-unreachable-token",
+      crate::db::sql::new_id()
+    ));
+    std::fs::write(&token, "test-token").unwrap();
+    let unreachable_provider =
+      kp::create_key_provider(kp::CreateKeyProviderQuery {
+        id: crate::db::sql::new_id(),
+        name: String::from("fs-create-unreachable"),
+        kind: KeyProviderKind::Vault,
+        endpoint: format!("http://127.0.0.1:{closed}"),
+        auth_endpoint: None,
+        kms_id: None,
+        credential_id: None,
+        token_path: Some(token.to_string_lossy().to_string()),
+        certificate_path: None,
+        certificate_key_path: None,
+        encryption_key: None,
+        credential: None,
+      })
+      .await
+      .unwrap();
+    let unreachable =
+      ek::create_encryption_key(ek::CreateEncryptionKeyQuery {
+        kind: EncryptionKeyKind::External,
+        path: None,
+        key: Some(String::from(
+          "secret/cicada/fs-create-unreachable",
+        )),
+        provider: Some(
+          crate::db::sql::id_uuid(&unreachable_provider.id).unwrap(),
+        ),
+        ..disk_key_query("fs-create-unreachable")
+      })
+      .await
+      .unwrap();
+    let usable = seeded_memory_key("fs-create-usable", 73).await;
+    // An environment and a filesystem on the usable key, for the
+    // updates setting another one.
+    let env =
+      query::environment::create_environment(CreateEnvironment {
+        parent: None,
+        name: String::from("env-usable-target"),
+        description: String::new(),
+        encryption_key: Some(usable.id.clone()),
+      })
+      .await
+      .unwrap();
+    let fs = keyed_filesystem("fs-usable-target", &usable.id).await;
+    let unknown = EncryptionKeyId::from_u128(7);
+    fn refused<T>(
+      result: mogh_error::Result<T>,
+      status: StatusCode,
+      what: &str,
+    ) {
+      let Err(err) = result else {
+        panic!("{what} must be refused");
+      };
+      assert_eq!(err.status, status, "{what}: {:#}", err.error);
+      assert!(
+        format!("{:#}", err.error)
+          .contains("Encryption key is not usable"),
+        "{what}: {:#}",
+        err.error
+      );
+    }
+    for (label, key, status) in [
+      ("archived", &archived.id, StatusCode::CONFLICT),
+      ("uninitialized", &uninitialized.id, StatusCode::CONFLICT),
+      (
+        "unloadable",
+        &unloadable.id,
+        StatusCode::SERVICE_UNAVAILABLE,
+      ),
+      (
+        "unreachable",
+        &unreachable.id,
+        StatusCode::SERVICE_UNAVAILABLE,
+      ),
+      ("unknown", &unknown, StatusCode::BAD_REQUEST),
+    ] {
+      let name = format!("fs-create-{label}");
+      refused(
+        CreateFilesystem {
+          encryption_key: Some(key.clone()),
+          ..filesystem_body(&name)
+        }
+        .resolve(&admin)
+        .await,
+        status,
+        &format!("CreateFilesystem on the {label} key"),
+      );
+      assert_eq!(
+        query::filesystem::get_filesystem(name)
+          .await
+          .unwrap_err()
+          .status,
+        StatusCode::NOT_FOUND,
+        "{label}: nothing is created"
+      );
+      refused(
+        CreateEnvironment {
+          parent: None,
+          name: format!("env-create-{label}"),
+          description: String::new(),
+          encryption_key: Some(key.clone()),
+        }
+        .resolve(&admin)
+        .await,
+        status,
+        &format!("CreateEnvironment on the {label} key"),
+      );
+      refused(
+        UpdateEnvironment {
+          id: env.id.clone(),
+          name: None,
+          parent: None,
+          description: None,
+          encryption_key: Some(key.clone()),
+        }
+        .resolve(&admin)
+        .await,
+        status,
+        &format!("UpdateEnvironment onto the {label} key"),
+      );
+      refused(
+        UpdateFilesystem {
+          id: fs.id.clone(),
+          name: None,
+          checkpointing: None,
+          interpolation: None,
+          encryption_key: Some(key.clone()),
+          provider: None,
+          repo: None,
+          git_ref: None,
+          subpath: None,
+          clear_source: None,
+          source_environments: None,
+        }
+        .resolve(&admin)
+        .await,
+        status,
+        &format!("UpdateFilesystem onto the {label} key"),
+      );
+      // A rotation's target, once it exists and is active.
+      if !matches!(label, "archived" | "unknown") {
+        refused(
+          RotateEncryptionKey {
+            from: usable.id.clone(),
+            to: key.clone(),
+          }
+          .resolve(&admin)
+          .await,
+          status,
+          &format!("RotateEncryptionKey onto the {label} key"),
+        );
+      }
+    }
+    // Nothing moved off the usable key.
+    assert_eq!(
+      query::environment::get_environment(&env.id.0)
+        .await
+        .unwrap()
+        .encryption_key
+        .map(|key| key.0),
+      Some(usable.id.0.clone())
+    );
+    // A secret or a file encrypting under its container's key: the
+    // same answers, nothing created.
+    let cold = seeded_memory_key("fs-create-cold", 74).await;
+    for (label, key, status) in [
+      ("cold", &cold.id, StatusCode::CONFLICT),
+      (
+        "unreachable",
+        &unreachable.id,
+        StatusCode::SERVICE_UNAVAILABLE,
+      ),
+    ] {
+      let env =
+        query::environment::create_environment(CreateEnvironment {
+          parent: None,
+          name: format!("env-data-{label}"),
+          description: String::new(),
+          encryption_key: Some(key.clone()),
+        })
+        .await
+        .unwrap();
+      let fs =
+        keyed_filesystem(&format!("fs-data-{label}"), key).await;
+      // Loaded until here: then it awaits initialization again.
+      crate::encryption::encryption_keys().remove(&cold.id.0);
+      refused(
+        CreateSecret {
+          name: String::from("SECRET"),
+          environment: env.id.clone(),
+          description: String::new(),
+          data: Some(String::from("value")),
+          checkpoint_name: None,
+          checkpoint_description: None,
+        }
+        .resolve(&admin)
+        .await,
+        status,
+        &format!("CreateSecret under the {label} key"),
+      );
+      refused(
+        CreateNode {
+          filesystem: fs.id.clone(),
+          parent: 1,
+          name: String::from("file.txt"),
+          kind: NodeKind::File,
+          data: Some(String::from("contents")),
+          ..Default::default()
+        }
+        .resolve(&admin)
+        .await,
+        status,
+        &format!("CreateNode under the {label} key"),
+      );
+      assert!(
+        query::node::list_filesystem_nodes(&fs.id)
+          .await
+          .unwrap()
+          .iter()
+          .all(|node| node.name != "file.txt"),
+        "{label}: no file is created"
+      );
+      purge_fs(&fs.id).await;
+      purge_env(&env.id).await;
+    }
+    // A usable key creates the filesystem on it.
+    let created = CreateFilesystem {
+      encryption_key: Some(usable.id.clone()),
+      ..filesystem_body("fs-create-usable")
+    }
+    .resolve(&admin)
+    .await
+    .unwrap();
+    assert_eq!(
+      created.encryption_key.as_ref().map(|key| key.0.as_str()),
+      Some(usable.id.0.as_str())
+    );
+
+    purge_fs(&created.id).await;
+    purge_fs(&fs.id).await;
+    purge_env(&env.id).await;
+    // Already archived: one more delete purges it.
+    ek::delete_encryption_key(archived.id.0.clone())
+      .await
+      .unwrap();
+    for key in [
+      &uninitialized.id,
+      &unloadable.id,
+      &unreachable.id,
+      &usable.id,
+      &cold.id,
+    ] {
+      purge_key(key).await;
+    }
+    for _ in 0..2 {
+      kp::delete_key_provider(unreachable_provider.id.0.clone())
+        .await
+        .unwrap();
+    }
+    std::fs::remove_file(token).unwrap();
+  }
 }
 
 /// Initialize / Uninitialize: a Memory key created through the
@@ -1315,6 +1646,7 @@ async fn archived_references(admin: &crate::api::write::WriteArgs) {
   query::checkpoint::create_checkpoint_on(
     crate::db::pool(),
     query::checkpoint::CreateCheckpointQuery {
+      id: checkpoint_id(),
       target: CheckpointTarget::Node(stray.id.clone()),
       name: None,
       description: None,
@@ -1352,6 +1684,7 @@ async fn archived_references(admin: &crate::api::write::WriteArgs) {
   query::checkpoint::create_checkpoint_on(
     crate::db::pool(),
     query::checkpoint::CreateCheckpointQuery {
+      id: checkpoint_id(),
       target: CheckpointTarget::Secret(secret.id.clone()),
       name: None,
       description: None,
@@ -1664,4 +1997,333 @@ async fn archived_references(admin: &crate::api::write::WriteArgs) {
   purge_fs(&other_fs.id).await;
   purge_key(&key.id).await;
   purge_key(&other.id).await;
+}
+
+/// External keys on a Vault provider are created only where
+/// nothing else lives: a location holding a key is adopted, a
+/// secret without a `key` field is refused (409) and left as it
+/// is, and the write is create-only (KV v2 check-and-set), so of
+/// two creates racing for one location the second adopts the
+/// first's key instead of replacing it. A location whose current
+/// version is deleted is refused too, never written over.
+pub(super) async fn vault_key_create_suite() {
+  use cicada_client::{
+    api::write::CreateEncryptionKey,
+    entities::{
+      encryption_key::EncryptionKeyKind,
+      key_provider::KeyProviderKind,
+    },
+  };
+  use mogh_error::StatusCode;
+  use mogh_resolver::Resolve as _;
+  use query::{encryption_key as ek, key_provider as kp};
+  use serde_json::json;
+
+  let vault = super::vault_mock::MockVault::start().await;
+  let token = std::env::temp_dir().join(format!(
+    "cicada-test-{}-vault-token",
+    crate::db::sql::new_id()
+  ));
+  std::fs::write(&token, "test-token").unwrap();
+  let provider =
+    kp::create_key_provider(kp::CreateKeyProviderQuery {
+      id: crate::db::sql::new_id(),
+      name: String::from("vkc-vault"),
+      kind: KeyProviderKind::Vault,
+      endpoint: vault.endpoint(),
+      auth_endpoint: None,
+      kms_id: None,
+      credential_id: None,
+      token_path: Some(token.to_string_lossy().to_string()),
+      certificate_path: None,
+      certificate_key_path: None,
+      encryption_key: None,
+      credential: None,
+    })
+    .await
+    .unwrap();
+  let admin =
+    write_args(user_client("vkc-admin", true, Vec::new()).await);
+  // Adopting a location's key returns its material: a super admin's.
+  let super_admin = write_args(super_admin_client("vkc-super").await);
+  fn adoption_refused<T: std::fmt::Debug>(
+    result: mogh_error::Result<T>,
+    what: &str,
+  ) {
+    let e = result.expect_err(what);
+    assert_eq!(e.status, StatusCode::FORBIDDEN, "{what}");
+    assert!(
+      format!("{:#}", e.error).contains(
+        "Only a super admin can create a key on a Vault location that \
+        already holds a key"
+      ),
+      "{what}: {:#}",
+      e.error
+    );
+  }
+  let create = |name: &str, path: &str, key: Option<String>| {
+    CreateEncryptionKey {
+      name: String::from(name),
+      kind: EncryptionKeyKind::External,
+      key,
+      path: Some(String::from(path)),
+      provider: Some(provider.id.clone()),
+      key_id: None,
+      default: false,
+      app: false,
+      kms: false,
+      cipher: None,
+    }
+  };
+
+  // A fresh location: the key is written there, create-only.
+  let fresh = create("vkc-fresh", "secret/vkc/fresh", None)
+    .resolve(&admin)
+    .await
+    .unwrap();
+  let writes = vault.writes();
+  assert_eq!(writes.len(), 1);
+  assert_eq!(writes[0].0, "secret/vkc/fresh");
+  assert_eq!(writes[0].1.pointer("/options/cas"), Some(&json!(0)));
+  assert_eq!(
+    vault.get("secret/vkc/fresh"),
+    Some(json!({ "key": fresh.key.as_deref().unwrap() }))
+  );
+
+  // A location holding a key: adopted by a super admin, nothing
+  // written. A plain admin gets 403 and no key (nor material),
+  // also with the key itself provided.
+  adoption_refused(
+    create("vkc-adopted", "secret/vkc/fresh", None)
+      .resolve(&admin)
+      .await,
+    "a plain admin adopting a location's key",
+  );
+  adoption_refused(
+    create("vkc-adopted", "secret/vkc/fresh", fresh.key.clone())
+      .resolve(&admin)
+      .await,
+    "a plain admin adopting a location's key it provides",
+  );
+  assert!(ek::find_encryption_key("vkc-adopted").await.is_err());
+  let adopted = create("vkc-adopted", "secret/vkc/fresh", None)
+    .resolve(&super_admin)
+    .await
+    .unwrap();
+  assert_eq!(adopted.key, fresh.key);
+  assert_eq!(vault.writes().len(), 1);
+
+  // A secret without a `key` field: refused, and left as it is.
+  vault.put("secret/vkc/foreign", json!({ "foo": "bar" }));
+  let refused = create("vkc-foreign", "secret/vkc/foreign", None)
+    .resolve(&admin)
+    .await
+    .expect_err("a secret without a key field");
+  assert_eq!(
+    refused.status,
+    StatusCode::CONFLICT,
+    "{:#}",
+    refused.error
+  );
+  assert_eq!(
+    vault.get("secret/vkc/foreign"),
+    Some(json!({ "foo": "bar" }))
+  );
+  assert_eq!(vault.writes().len(), 1);
+  assert!(ek::find_encryption_key("vkc-foreign").await.is_err());
+
+  // Another create's key lands between the read and the write: the
+  // write is refused, and the key adopts the winner's material
+  // instead of replacing it, so both keys hold what Vault holds.
+  // An adoption all the same: a plain admin's create gets 403.
+  let winner = mogh_encryption::Key::generate().to_base64url();
+  vault
+    .race("secret/vkc/race-admin", json!({ "key": winner.as_str() }));
+  adoption_refused(
+    create("vkc-raced", "secret/vkc/race-admin", None)
+      .resolve(&admin)
+      .await,
+    "a plain admin's create losing the race",
+  );
+  assert!(ek::find_encryption_key("vkc-raced").await.is_err());
+  vault.race("secret/vkc/race", json!({ "key": winner.as_str() }));
+  let raced = create("vkc-raced", "secret/vkc/race", None)
+    .resolve(&super_admin)
+    .await
+    .unwrap();
+  assert_eq!(raced.key.as_deref(), Some(winner.as_str()));
+  assert_eq!(
+    vault.get("secret/vkc/race"),
+    Some(json!({ "key": winner.as_str() }))
+  );
+  // It loads (and verifies) from Vault.
+  crate::encryption::encryption_keys().remove(&raced.id.0);
+  crate::encryption::encryption_keys()
+    .get_or_insert(&raced.id.0)
+    .await
+    .unwrap();
+  // A provided key losing such a race is refused like any key
+  // differing from the location's.
+  vault.race(
+    "secret/vkc/race-provided",
+    json!({ "key": winner.as_str() }),
+  );
+  let provided = mogh_encryption::Key::generate().to_base64url();
+  let refused = create(
+    "vkc-race-provided",
+    "secret/vkc/race-provided",
+    Some(provided.to_string()),
+  )
+  .resolve(&super_admin)
+  .await
+  .expect_err("a provided key losing the race");
+  assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+  assert_eq!(
+    vault.get("secret/vkc/race-provided"),
+    Some(json!({ "key": winner.as_str() }))
+  );
+
+  // A location escaping its mount: refused before Vault is asked.
+  let writes = vault.writes().len();
+  for path in ["secret/../sys/policy", "secret//vkc", "secret/./vkc"]
+  {
+    let refused = create("vkc-escape", path, None)
+      .resolve(&admin)
+      .await
+      .expect_err("a path escaping its mount");
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{path}");
+  }
+  assert_eq!(vault.writes().len(), writes);
+
+  // A location whose current version is deleted: refused, not
+  // written over.
+  vault.put("secret/vkc/deleted", json!({ "key": winner.as_str() }));
+  vault.delete_current("secret/vkc/deleted");
+  let refused = create("vkc-deleted", "secret/vkc/deleted", None)
+    .resolve(&admin)
+    .await
+    .expect_err("a deleted current version");
+  assert_eq!(
+    refused.status,
+    StatusCode::CONFLICT,
+    "{:#}",
+    refused.error
+  );
+  assert_eq!(vault.get("secret/vkc/deleted"), None);
+
+  for key in [&fresh, &adopted, &raced] {
+    purge_key(&key.id).await;
+  }
+  for _ in 0..2 {
+    kp::delete_key_provider(provider.id.0.clone())
+      .await
+      .unwrap();
+  }
+  std::fs::remove_file(token).unwrap();
+}
+
+/// Encryption key and provider names are trimmed and never empty,
+/// like every other resource name (no path rule: nothing addresses
+/// them by path).
+pub(super) async fn plain_names_suite() {
+  use cicada_client::{
+    api::write::{
+      CreateEncryptionKey, CreateFilesystemProvider,
+      CreateKeyProvider, CreateSecretProvider, UpdateEncryptionKey,
+    },
+    entities::{
+      encryption_key::EncryptionKeyKind,
+      filesystem_provider::FilesystemProviderKind,
+      key_provider::KeyProviderKind,
+      secret_provider::SecretProviderKind,
+    },
+  };
+  use mogh_error::StatusCode;
+  use mogh_resolver::Resolve as _;
+
+  let admin = write_args(super_admin_client("pn-super").await);
+  fn bad_request<T>(result: mogh_error::Result<T>, what: &str) {
+    match result {
+      Ok(_) => panic!("{what} must be refused"),
+      Err(e) => {
+        assert_eq!(e.status, StatusCode::BAD_REQUEST, "{what}")
+      }
+    }
+  }
+  let key = |name: &str| CreateEncryptionKey {
+    name: String::from(name),
+    kind: EncryptionKeyKind::Memory,
+    key: None,
+    path: None,
+    provider: None,
+    key_id: None,
+    default: false,
+    app: false,
+    kms: false,
+    cipher: None,
+  };
+  bad_request(key("  ").resolve(&admin).await, "a blank key name");
+  let trimmed = key(" pn-key ").resolve(&admin).await.unwrap();
+  assert_eq!(trimmed.name, "pn-key");
+  bad_request(
+    UpdateEncryptionKey {
+      name: Some(String::from(" \t")),
+      ..set_default_key(&trimmed.id, false)
+    }
+    .resolve(&admin)
+    .await,
+    "a blank key rename",
+  );
+  bad_request(
+    CreateKeyProvider {
+      name: String::from(""),
+      kind: KeyProviderKind::Vault,
+      endpoint: String::from("https://pn.invalid"),
+      auth_endpoint: None,
+      kms_id: None,
+      credential_id: None,
+      credential: Some(String::from("token")),
+      certificate: None,
+      certificate_key: None,
+      encryption_key: Some(trimmed.id.clone()),
+      token_path: None,
+      certificate_path: None,
+      certificate_key_path: None,
+    }
+    .resolve(&admin)
+    .await,
+    "a blank key provider name",
+  );
+  bad_request(
+    CreateSecretProvider {
+      name: String::from("  "),
+      kind: SecretProviderKind::Vault,
+      endpoint: String::from("https://pn.invalid"),
+      auth_endpoint: None,
+      credential_id: None,
+      credential: Some(String::from("token")),
+      encryption_key: None,
+      token_path: None,
+      cache_ttl_secs: None,
+    }
+    .resolve(&admin)
+    .await,
+    "a blank secret provider name",
+  );
+  bad_request(
+    CreateFilesystemProvider {
+      credential_id: None,
+      name: String::from("\n"),
+      kind: Some(FilesystemProviderKind::Git),
+      endpoint: String::from("https://pn.invalid"),
+      poll_interval_secs: None,
+      credential: None,
+      encryption_key: None,
+      token_path: None,
+    }
+    .resolve(&admin)
+    .await,
+    "a blank filesystem provider name",
+  );
+  purge_key(&trimmed.id).await;
 }

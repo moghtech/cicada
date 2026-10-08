@@ -247,6 +247,7 @@ pub(super) async fn logs_suite() {
       ips: vec!["10.0.0.0/8".parse().unwrap()],
       methods: vec![String::from("DeleteSecret")],
       failed: Some(true),
+      environment_ids: None,
     },
     &[],
     Page::ALL,
@@ -1426,7 +1427,7 @@ pub(super) async fn logs_suite() {
     .unwrap();
 }
 
-/// The `api::audit` record / enrich glue over the query layer:
+/// The `audit` record / enrich glue over the query layer:
 /// the record-time Delete → Archive refinement, folder read
 /// suppression, node locator resolution and its fallbacks, and
 /// created-id attachment. `audit::record` spawns its writes, so
@@ -1446,10 +1447,8 @@ pub(super) async fn audit_enrich_suite() {
   };
 
   use crate::{
-    api::{
-      audit::{self, AuditTarget, NodeLocator},
-      read::ReadRequest,
-    },
+    api::read::ReadRequest,
+    audit::{self, AuditTarget, NodeLocator},
     db::query::{log::LogFilters, node::CreateNodeQuery},
     db::sql::new_id,
   };
@@ -1515,6 +1514,139 @@ pub(super) async fn audit_enrich_suite() {
   );
   let logs = wait_logs("AuditEnrichDeleteRemoves", 1).await;
   assert_eq!(logs[0].operation, LogOperation::Delete);
+
+  // Through the write dispatch, which snapshots what a delete
+  // targets before it resolves: the purge (the second delete)
+  // keeps the name like the archive before it, a node its
+  // filesystem and a secret its environment.
+  {
+    use cicada_client::api::write::{
+      DeleteFilesystem, DeleteNode, DeleteSecret,
+    };
+
+    use crate::api::write::WriteRequest;
+
+    let fs = filesystem("audit-enrich-purge-fs").await;
+    let file =
+      node(&fs.id, 1, "audit-enrich-purge.txt", NodeKind::File).await;
+    let env = super::environment("audit-enrich-purge-env").await;
+    let secret = query::secret::create_secret_without_data(
+      query::secret::CreateSecretQuery {
+        name: String::from("audit-enrich-purge-secret"),
+        environment: env.clone(),
+        description: String::new(),
+      },
+    )
+    .await
+    .unwrap();
+    let uuid_of =
+      |id: &str| uuid::Uuid::from_u128(decode_any(id).unwrap());
+    let twice = |request: WriteRequest| {
+      let client = client.clone();
+      async move {
+        for _ in 0..2 {
+          crate::api::write::dispatch(
+            request.clone(),
+            client.clone(),
+            TEST_IP,
+            None,
+            None,
+            None,
+          )
+          .await
+          .unwrap();
+        }
+      }
+    };
+    // The archive record, then the purge record.
+    let records = |method: &'static str, target: uuid::Uuid| async move {
+      for _ in 0..250 {
+        let mut logs = query::log::list_logs(
+          LogFilters {
+            targets: vec![target],
+            methods: vec![String::from(method)],
+            ..Default::default()
+          },
+          &[],
+          Page::ALL,
+          Default::default(),
+        )
+        .await
+        .unwrap();
+        if logs.len() >= 2 {
+          logs.sort_by_key(|log| {
+            log.operation != LogOperation::Archive
+          });
+          assert_eq!(logs[0].operation, LogOperation::Archive);
+          assert_eq!(logs[1].operation, LogOperation::Delete);
+          return logs;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20))
+          .await;
+      }
+      panic!("timed out waiting for the {method} records");
+    };
+
+    twice(WriteRequest::DeleteNode(DeleteNode {
+      id: file.id.clone(),
+      move_children: None,
+      interpolated: false,
+      environments: Vec::new(),
+    }))
+    .await;
+    for log in records("DeleteNode", uuid_of(&file.id.0)).await {
+      let target = log.target.unwrap();
+      assert_eq!(
+        target.name.as_deref(),
+        Some("audit-enrich-purge.txt"),
+        "{:?}",
+        log.operation
+      );
+      assert_eq!(
+        target.filesystem.as_ref().map(|fs| fs.0.as_str()),
+        Some(fs.id.0.as_str()),
+        "{:?}",
+        log.operation
+      );
+    }
+
+    twice(WriteRequest::DeleteSecret(DeleteSecret {
+      id: secret.id.clone(),
+    }))
+    .await;
+    for log in records("DeleteSecret", uuid_of(&secret.id.0)).await {
+      let target = log.target.unwrap();
+      assert_eq!(
+        target.name.as_deref(),
+        Some("audit-enrich-purge-secret"),
+        "{:?}",
+        log.operation
+      );
+      assert_eq!(target.environments.len(), 1, "{:?}", log.operation);
+      assert_eq!(
+        target.environments[0].name,
+        "audit-enrich-purge-env"
+      );
+      assert_eq!(
+        target.environments[0].id.as_ref().map(|id| id.0.as_str()),
+        Some(env.0.as_str())
+      );
+    }
+
+    twice(WriteRequest::DeleteFilesystem(DeleteFilesystem {
+      id: fs.id.clone(),
+    }))
+    .await;
+    for log in records("DeleteFilesystem", uuid_of(&fs.id.0)).await {
+      assert_eq!(
+        log.target.unwrap().name.as_deref(),
+        Some("audit-enrich-purge-fs"),
+        "{:?}",
+        log.operation
+      );
+    }
+    super::purge_env(&env).await;
+  }
 
   // Fixtures for the node paths: a folder and a file inside it.
   let fs = filesystem("audit-enrich-node-fs").await;
@@ -2577,6 +2709,396 @@ pub(super) async fn logs_retention_suite() {
 
   // Purge so later suites see an unchanged db.
   sqlx::query("DELETE FROM logs")
+    .execute(crate::db::pool())
+    .await
+    .unwrap();
+}
+
+/// The `targets` / `involving` filters in created_at order run as
+/// per-column lookups (db/query/log.rs list_logs): they must give
+/// the pages the single `OR` predicate gave, for every page size,
+/// direction, companion filter and environment hint, through both
+/// environment paths (the recent window, 8 rows under test, and
+/// the full GIN read); and a quiet id's lookups must be index
+/// scans on the id's column, not a walk of the whole trail by
+/// created_at. Inserts its own rows (the newest of the trail, with
+/// created_at ties) and deletes them.
+pub(super) async fn logs_id_filter_suite() {
+  use cicada_client::entities::log::{LogOperation, LogSortBy};
+  use uuid::Uuid;
+
+  use crate::db::query::log::LogFilters;
+  use crate::db::sql::new_id;
+
+  struct Row {
+    id: Uuid,
+    created_at: chrono::DateTime<chrono::Utc>,
+    operation: LogOperation,
+    actor: Uuid,
+    target: Option<Uuid>,
+    filesystem: Option<Uuid>,
+    environments: Vec<Uuid>,
+    failed: bool,
+  }
+
+  let fs = new_id();
+  let node_a = new_id();
+  let node_b = new_id();
+  let prod = new_id();
+  let staging = new_id();
+  let quiet_env = new_id();
+  let secret = new_id();
+  let quiet_secret = new_id();
+  let device = new_id();
+  let user = new_id();
+  let environments = [prod, staging, quiet_env];
+
+  // Whole seconds a day ahead: the newest rows of the trail (so the
+  // window holds them), stored exactly, three rows per second (ties
+  // fall to the id).
+  let base = chrono::DateTime::from_timestamp(
+    chrono::Utc::now().timestamp() + 86_400,
+    0,
+  )
+  .unwrap();
+  let mut rows = Vec::new();
+  for i in 0..60_i64 {
+    let (operation, actor, target, filesystem, environments) =
+      match i % 6 {
+        // A node write.
+        0 => {
+          (LogOperation::Update, user, Some(node_a), Some(fs), vec![])
+        }
+        // A device reading a secret of prod.
+        1 => {
+          (LogOperation::Read, device, Some(secret), None, vec![prod])
+        }
+        // An interpolated file read through staging and its parent.
+        2 => (
+          LogOperation::Read,
+          device,
+          Some(node_b),
+          Some(fs),
+          vec![prod, staging],
+        ),
+        // A write to the device.
+        3 => (LogOperation::Update, user, Some(device), None, vec![]),
+        // A write to prod itself, busy in the older half only.
+        4 if i < 30 => {
+          (LogOperation::Update, user, Some(prod), None, vec![])
+        }
+        4 => {
+          (LogOperation::Create, user, Some(secret), None, vec![prod])
+        }
+        // A targetless read.
+        _ => (LogOperation::Read, device, None, None, vec![]),
+      };
+    rows.push(Row {
+      id: new_id(),
+      created_at: base + chrono::TimeDelta::seconds(i / 3),
+      operation,
+      actor,
+      target,
+      filesystem,
+      environments,
+      failed: i % 7 == 0,
+    });
+  }
+  for row in &rows {
+    sqlx::query(
+      "INSERT INTO logs (id, operation, method, actor_type, actor_id, \
+        actor_name, ip, target_id, target_filesystem, \
+        target_environments, target_environment_names, error, \
+        created_at, updated_at) \
+      VALUES ($1, $2, $3, 'User', $4, 'id-filter', '10.9.8.7', $5, \
+        $6, $7, $8, $9, $10, $10)",
+    )
+    .bind(row.id)
+    .bind(row.operation.as_ref())
+    .bind(format!("IdFilter{}", row.operation.as_ref()))
+    .bind(row.actor)
+    .bind(row.target)
+    .bind(row.filesystem)
+    .bind((!row.environments.is_empty()).then(|| row.environments.clone()))
+    .bind((!row.environments.is_empty()).then(|| {
+      row.environments.iter().map(Uuid::to_string).collect::<Vec<_>>()
+    }))
+    .bind(row.failed.then_some("boom"))
+    .bind(row.created_at)
+    .execute(crate::db::pool())
+    .await
+    .unwrap();
+  }
+
+  // What the other filters keep of a row, beside the id filter.
+  #[derive(Debug, Clone, Copy)]
+  enum Companion {
+    None,
+    Reads,
+    Failed,
+    // A search term: the method names carry the operation.
+    ReadTerm,
+    // The other id filter (`involving` beside `targets`).
+    Involving(Uuid),
+  }
+  let id_match = |row: &Row, ids: &[Uuid], involving: bool| {
+    row.target.is_some_and(|target| ids.contains(&target))
+      || row.filesystem.is_some_and(|fs| ids.contains(&fs))
+      || row.environments.iter().any(|env| ids.contains(env))
+      || (involving && ids.contains(&row.actor))
+  };
+  // The page the single predicate gave, over the rows above.
+  let expected = |ids: &[Uuid],
+                  involving: bool,
+                  companion: Companion,
+                  descending: bool,
+                  page: Page| {
+    let mut hits = rows
+      .iter()
+      .filter(|row| {
+        id_match(row, ids, involving)
+          && match companion {
+            Companion::None => true,
+            Companion::Reads | Companion::ReadTerm => {
+              row.operation == LogOperation::Read
+            }
+            Companion::Failed => row.failed,
+            Companion::Involving(id) => id_match(row, &[id], true),
+          }
+      })
+      .map(|row| (row.created_at, row.id))
+      .collect::<Vec<_>>();
+    hits.sort_unstable();
+    if descending {
+      hits.reverse();
+    }
+    page.slice(hits.into_iter().map(|(_, id)| id).collect())
+  };
+
+  let cases = [
+    ("quiet secret", vec![quiet_secret], false),
+    ("secret", vec![secret], false),
+    ("filesystem", vec![fs], false),
+    ("node", vec![node_a], false),
+    ("prod", vec![prod], false),
+    ("staging", vec![staging], false),
+    ("quiet environment", vec![quiet_env], false),
+    ("filesystem + prod", vec![fs, prod], false),
+    (
+      "mixed, repeated",
+      vec![secret, staging, node_b, staging],
+      false,
+    ),
+    ("device as target", vec![device], false),
+    ("involving device", vec![device], true),
+    ("involving user", vec![user], true),
+    ("involving prod", vec![prod], true),
+    ("involving quiet", vec![quiet_env, quiet_secret], true),
+  ];
+  for (name, ids, involving) in &cases {
+    let companions = [
+      Companion::None,
+      Companion::Reads,
+      Companion::Failed,
+      Companion::ReadTerm,
+      Companion::Involving(device),
+    ];
+    for companion in companions {
+      if *involving && matches!(companion, Companion::Involving(_)) {
+        continue;
+      }
+      // The api's hint, and none (every id looked up as an
+      // environment too).
+      for hint in [true, false] {
+        for descending in [true, false] {
+          for limit in [0, 4, 9] {
+            for page in 0.. {
+              let page = Page { limit, page };
+              let mut filters = LogFilters {
+                environment_ids: hint.then(|| {
+                  ids
+                    .iter()
+                    .filter(|id| environments.contains(id))
+                    .copied()
+                    .collect()
+                }),
+                ..Default::default()
+              };
+              if *involving {
+                filters.involving = ids.clone();
+              } else {
+                filters.targets = ids.clone();
+              }
+              let mut terms = Vec::new();
+              match companion {
+                Companion::None => {}
+                Companion::Reads => {
+                  filters.operations = vec![LogOperation::Read]
+                }
+                Companion::Failed => filters.failed = Some(true),
+                Companion::ReadTerm => {
+                  terms.push(String::from("IdFilterRead"))
+                }
+                Companion::Involving(id) => {
+                  filters.involving = vec![id]
+                }
+              }
+              let listed = query::log::list_logs(
+                filters,
+                &terms,
+                page,
+                Sort::api(LogSortBy::CreatedAt, Some(descending)),
+              )
+              .await
+              .unwrap()
+              .into_iter()
+              .map(|log| {
+                Uuid::from_u128(
+                  cicada_client::entities::typeid::decode_any(
+                    &log.id.0,
+                  )
+                  .unwrap(),
+                )
+              })
+              .collect::<Vec<_>>();
+              let want = expected(
+                ids, *involving, companion, descending, page,
+              );
+              assert_eq!(
+                listed, want,
+                "{name} / {companion:?} / hint {hint} / descending \
+                {descending} / {page:?}"
+              );
+              // One page past the end, then stop.
+              if limit == 0 || want.is_empty() {
+                break;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // A quiet secret's and a quiet device's pages are index lookups
+  // on their columns, never the created_at walk the single
+  // predicate planned (which reads the whole trail when the id has
+  // no rows). Sequential and bitmap scans off: on the suite's small
+  // tables they'd win either way, and the walk is what's measured.
+  for (filters, index) in [
+    (
+      LogFilters {
+        targets: vec![quiet_secret],
+        environment_ids: Some(Vec::new()),
+        ..Default::default()
+      },
+      "logs_target",
+    ),
+    (
+      LogFilters {
+        involving: vec![device],
+        environment_ids: Some(Vec::new()),
+        ..Default::default()
+      },
+      "logs_actor",
+    ),
+  ] {
+    let mut tx = crate::db::pool().begin().await.unwrap();
+    sqlx::query("SET LOCAL enable_seqscan = off")
+      .execute(&mut *tx)
+      .await
+      .unwrap();
+    sqlx::query("SET LOCAL enable_bitmapscan = off")
+      .execute(&mut *tx)
+      .await
+      .unwrap();
+    let plan = query::log::explain_list_logs(
+      &mut tx,
+      filters,
+      &[],
+      Page::api(None, None),
+      Sort::default(),
+    )
+    .await
+    .unwrap()
+    .join("\n");
+    tx.rollback().await.unwrap();
+    assert!(plan.contains(&format!("using {index} ")), "{plan}");
+    assert!(!plan.contains("logs_created_at"), "{plan}");
+  }
+
+  sqlx::query("DELETE FROM logs WHERE id = ANY($1)")
+    .bind(rows.iter().map(|row| row.id).collect::<Vec<_>>())
+    .execute(crate::db::pool())
+    .await
+    .unwrap();
+}
+
+/// ListLogs answers at most 1000 rows per request: `limit: 0`
+/// (everything for the other listings) and larger limits page by
+/// 1000, and the pages after the first stay reachable.
+pub(super) async fn logs_page_cap_suite() {
+  use cicada_client::api::read::ListLogs;
+  use mogh_resolver::Resolve as _;
+
+  // 1003 rows of a method no other suite records, one a second,
+  // ahead of the rest of the trail.
+  sqlx::query(
+    "INSERT INTO logs (id, operation, method, actor_type, actor_id, \
+      actor_name, ip, created_at, updated_at) \
+    SELECT gen_random_uuid(), 'Read', 'PageCap', 'User', \
+      gen_random_uuid(), 'page-cap', '10.9.8.7', \
+      now() + interval '2 days' + i * interval '1 second', \
+      now() + interval '2 days' + i * interval '1 second' \
+    FROM generate_series(1, 1003) AS i",
+  )
+  .execute(crate::db::pool())
+  .await
+  .unwrap();
+
+  let admin =
+    read_args(user_client("page-cap-admin", true, Vec::new()).await);
+  let list = async |limit: Option<u32>, page: Option<u32>| {
+    ListLogs {
+      operations: Vec::new(),
+      actors: Vec::new(),
+      targets: Vec::new(),
+      involving: Vec::new(),
+      target_kinds: Vec::new(),
+      target_names: Vec::new(),
+      ips: Vec::new(),
+      methods: vec![String::from("PageCap")],
+      failed: None,
+      terms: Vec::new(),
+      limit,
+      page,
+      sort_by: Default::default(),
+      sort_desc: None,
+    }
+    .resolve(&admin)
+    .await
+    .unwrap()
+    .len()
+  };
+  for (limit, page, rows) in [
+    // Everything, or more than the cap: one page of 1000.
+    (Some(0), None, 1000),
+    (Some(5000), None, 1000),
+    (Some(1000), None, 1000),
+    // The rest is paged through.
+    (Some(0), Some(1), 3),
+    (Some(5000), Some(1), 3),
+    (Some(1000), Some(1), 3),
+    (Some(0), Some(2), 0),
+    // Below the cap, as before.
+    (None, None, 30),
+    (Some(999), None, 999),
+    (Some(999), Some(1), 4),
+  ] {
+    assert_eq!(list(limit, page).await, rows, "{limit:?} / {page:?}");
+  }
+
+  sqlx::query("DELETE FROM logs WHERE method = 'PageCap'")
     .execute(crate::db::pool())
     .await
     .unwrap();

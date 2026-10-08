@@ -26,7 +26,7 @@ use crate::db::{
     encryption_key as ek, filesystem_provider as fp,
     key_provider as kp, secret_mapping as sm, secret_provider as sp,
   },
-  sql::{conflict_on_unique_violation, id_uuid, new_id},
+  sql::{conflict_on_unique_violation, id_uuid, new_id, query_dyn},
 };
 
 /// The client error a raw statement's failure maps to, and its
@@ -454,6 +454,101 @@ pub(super) async fn schema_checks_suite() {
   )
   .await
   .unwrap();
+  // The envelope's four columns are all or none.
+  refused_check(
+    "UPDATE nodes SET data_key_nonce = NULL WHERE id = $1",
+    id_uuid(&file.id).unwrap(),
+    "nodes_data_envelope",
+  )
+  .await;
+  refused_check(
+    "UPDATE secrets SET data_key_nonce = NULL WHERE id = $1",
+    id_uuid(&secret.id).unwrap(),
+    "secrets_data_envelope",
+  )
+  .await;
+  // A checkpoint has exactly one target, an environment is never
+  // its own parent.
+  refused_check(
+    "INSERT INTO checkpoints (id, encryption_key, data_key, \
+      data_key_nonce, data_data, data_data_nonce, created_at, \
+      updated_at) \
+    SELECT $1, id, 'k', 'n', 'd', 'n', now(), now() \
+    FROM encryption_keys LIMIT 1",
+    new_id(),
+    "checkpoints_one_target",
+  )
+  .await;
+  // A live checkpoint holds its whole envelope and key, a destroyed
+  // version's tombstone none of it.
+  let checkpoint = query::checkpoint::create_checkpoint_on(
+    crate::db::pool(),
+    query::checkpoint::CreateCheckpointQuery {
+      id: checkpoint_id(),
+      target: CheckpointTarget::Secret(secret.id.clone()),
+      name: None,
+      description: None,
+      encryption_key: key.id.clone(),
+      data: encrypted_data("sc-checkpoint"),
+    },
+  )
+  .await
+  .unwrap();
+  let checkpoint_uuid = id_uuid(&checkpoint.id).unwrap();
+  refused_check(
+    "UPDATE checkpoints SET data_key = NULL WHERE id = $1",
+    checkpoint_uuid,
+    "checkpoints_destroyed_no_data",
+  )
+  .await;
+  refused_check(
+    "UPDATE checkpoints SET destroyed_at = now() WHERE id = $1",
+    checkpoint_uuid,
+    "checkpoints_destroyed_no_data",
+  )
+  .await;
+  refused_check(
+    "UPDATE checkpoints SET destroyed_at = now(), \
+    encryption_key = NULL, data_key = NULL, data_key_nonce = NULL, \
+    data_data = NULL WHERE id = $1",
+    checkpoint_uuid,
+    "checkpoints_destroyed_no_data",
+  )
+  .await;
+  sqlx::query(
+    "UPDATE checkpoints SET destroyed_at = now(), \
+    encryption_key = NULL, data_key = NULL, data_key_nonce = NULL, \
+    data_data = NULL, data_data_nonce = NULL WHERE id = $1",
+  )
+  .bind(checkpoint_uuid)
+  .execute(crate::db::pool())
+  .await
+  .unwrap();
+  refused_check(
+    "UPDATE environments SET parent = id WHERE id = $1",
+    id_uuid(&env).unwrap(),
+    "environments_not_own_parent",
+  )
+  .await;
+  // The supporter tables hold one row each.
+  refused_check(
+    "INSERT INTO supporter_key (id, encryption_key, data_key, \
+      data_key_nonce, data_data, data_data_nonce, created_at, \
+      updated_at) \
+    SELECT 2, id, 'k', 'n', 'd', 'n', now(), now() \
+    FROM encryption_keys WHERE $1::uuid IS NOT NULL LIMIT 1",
+    new_id(),
+    "supporter_key_singleton",
+  )
+  .await;
+  refused_check(
+    "INSERT INTO supporter_branding (id, branding, created_at, \
+      updated_at) \
+    SELECT 2, '{}', now(), now() WHERE $1::uuid IS NOT NULL",
+    new_id(),
+    "supporter_branding_singleton",
+  )
+  .await;
   refused_check(
     "UPDATE secrets SET encryption_key = NULL WHERE id = $1",
     id_uuid(&secret.id).unwrap(),
@@ -499,6 +594,104 @@ pub(super) async fn schema_checks_suite() {
       .unrotated_nodes,
     0
   );
+  // The unrotated counts read the two index ranges around the
+  // container's key, never a walk over every keyed row of the
+  // container (each filesystem / environment read pays for them):
+  // rows under a lower or a higher key than the container's, or a
+  // container without a key, count what `IS DISTINCT FROM` counted.
+  let (fs_uuid, env_uuid) =
+    (id_uuid(&fs.id).unwrap(), id_uuid(&env).unwrap());
+  let (file_uuid, secret_uuid) =
+    (id_uuid(&file.id).unwrap(), id_uuid(&secret.id).unwrap());
+  let env_key: Option<uuid::Uuid> = sqlx::query_scalar(
+    "SELECT encryption_key FROM environments WHERE id = $1",
+  )
+  .bind(env_uuid)
+  .fetch_one(crate::db::pool())
+  .await
+  .unwrap();
+  // `other` is newer, so its uuid (v7) is the higher one.
+  let (key_uuid, other_uuid) =
+    (id_uuid(&key.id).unwrap(), id_uuid(&other.id).unwrap());
+  let set_key =
+    async |table: &str, id: uuid::Uuid, key: Option<uuid::Uuid>| {
+      query_dyn(format!(
+        "UPDATE {table} SET encryption_key = $1 WHERE id = $2"
+      ))
+      .bind(key)
+      .bind(id)
+      .execute(crate::db::pool())
+      .await
+      .unwrap();
+    };
+  for (container_key, row_key, unrotated) in [
+    (Some(key_uuid), key_uuid, 0),
+    (Some(other_uuid), key_uuid, 1),
+    (Some(key_uuid), other_uuid, 1),
+    (None, key_uuid, 1),
+  ] {
+    set_key("filesystems", fs_uuid, container_key).await;
+    set_key("environments", env_uuid, container_key).await;
+    set_key("nodes", file_uuid, Some(row_key)).await;
+    set_key("secrets", secret_uuid, Some(row_key)).await;
+    assert_eq!(
+      query::filesystem::get_filesystem(fs.id.0.clone())
+        .await
+        .unwrap()
+        .unrotated_nodes,
+      unrotated,
+      "{container_key:?} / {row_key}"
+    );
+    assert_eq!(
+      query::environment::get_environment(&env.0)
+        .await
+        .unwrap()
+        .unrotated_secrets,
+      unrotated,
+      "{container_key:?} / {row_key}"
+    );
+  }
+  set_key("filesystems", fs_uuid, Some(key_uuid)).await;
+  set_key("environments", env_uuid, env_key).await;
+  set_key("nodes", file_uuid, Some(key_uuid)).await;
+  set_key("secrets", secret_uuid, Some(key_uuid)).await;
+  let mut tx = crate::db::pool().begin().await.unwrap();
+  for setting in ["enable_seqscan", "enable_bitmapscan"] {
+    query_dyn(format!("SET LOCAL {setting} = off"))
+      .execute(&mut *tx)
+      .await
+      .unwrap();
+  }
+  for (table, id) in
+    [("filesystems", fs_uuid), ("environments", env_uuid)]
+  {
+    let cols = if table == "filesystems" {
+      query::filesystem::record_cols(table)
+    } else {
+      query::environment::record_cols(table)
+    };
+    let plan: Vec<String> = query_dyn(format!(
+      "EXPLAIN (COSTS OFF) SELECT {cols} FROM {table} WHERE id = $1"
+    ))
+    .bind(id)
+    .fetch_all(&mut *tx)
+    .await
+    .unwrap()
+    .iter()
+    .map(|row| sqlx::Row::get(row, 0))
+    .collect();
+    let plan = plan.join("\n");
+    for range in ["<", ">"] {
+      assert!(
+        plan.contains(&format!(
+          "AND (encryption_key {range} {table}.encryption_key))"
+        )),
+        "{plan}"
+      );
+    }
+    assert!(!plan.contains("IS DISTINCT FROM"), "{plan}");
+  }
+  tx.rollback().await.unwrap();
   query::secret::delete_secret(secret.id.0.clone())
     .await
     .unwrap();
@@ -516,6 +709,47 @@ pub(super) async fn schema_checks_suite() {
   purge_key(&key.id).await;
 
   cicada_checks().await;
+
+  // A NUL in a text value (Postgres text cannot hold U+0000; only
+  // names refuse it up front) is the client's mistake on both
+  // dispatch paths: 400, not a 500.
+  let err = crate::api::read::dispatch(
+    crate::api::read::ReadRequest::ListSecrets(
+      cicada_client::api::read::ListSecrets {
+        environments: Vec::new(),
+        terms: vec![String::from("a\0b")],
+        limit: None,
+        page: None,
+        sort_by: Default::default(),
+        sort_desc: None,
+      },
+    ),
+    admin.client.clone(),
+    TEST_IP,
+    None,
+    None,
+  )
+  .await
+  .unwrap_err();
+  assert_eq!(err.status, StatusCode::BAD_REQUEST, "{:#}", err.error);
+  let err = crate::api::write::dispatch(
+    crate::api::write::WriteRequest::CreateEnvironment(
+      cicada_client::api::write::CreateEnvironment {
+        name: String::from("sc-nul-env"),
+        parent: None,
+        description: String::from("a\0b"),
+        encryption_key: None,
+      },
+    ),
+    admin.client.clone(),
+    TEST_IP,
+    None,
+    None,
+    None,
+  )
+  .await
+  .unwrap_err();
+  assert_eq!(err.status, StatusCode::BAD_REQUEST, "{:#}", err.error);
 
   // 2.2: a token's user is its key's user; the table no longer
   // repeats it.
@@ -547,6 +781,14 @@ pub(super) async fn schema_checks_suite() {
       "(archived) WHERE (archived IS NOT NULL)",
     ),
     ("secrets_environment_name", "(environment, name)"),
+    (
+      "checkpoints_node",
+      "(node_id, created_at DESC) WHERE (node_id IS NOT NULL)",
+    ),
+    (
+      "checkpoints_secret",
+      "(secret_id, created_at DESC) WHERE (secret_id IS NOT NULL)",
+    ),
   ] {
     let found: String = sqlx::query_scalar(
       "SELECT indexdef FROM pg_indexes WHERE indexname = $1",
@@ -557,6 +799,15 @@ pub(super) async fn schema_checks_suite() {
     .unwrap();
     assert!(found.ends_with(def), "{index}: {found}");
   }
+  // Nothing searches checkpoint names across targets.
+  let trigram: Option<String> = sqlx::query_scalar(
+    "SELECT indexname::text FROM pg_indexes \
+    WHERE indexname = 'checkpoints_name_trgm'",
+  )
+  .fetch_optional(crate::db::pool())
+  .await
+  .unwrap();
+  assert!(trigram.is_none());
 }
 
 /// The flag writes on a key archived after the handler's check:
@@ -742,6 +993,20 @@ async fn credential_registry_checks() {
     kind("registry-onboarding-pk").await.as_deref(),
     Some("OnboardingKey")
   );
+  // Key lifetimes are never negative.
+  refused_check(
+    "UPDATE devices SET key_max_age_secs = -1 WHERE id = $1",
+    id_uuid(&device.id).unwrap(),
+    "devices_key_max_age_nonneg",
+  )
+  .await;
+  refused_check(
+    "UPDATE onboarding_keys SET device_key_max_age_secs = -1 \
+    WHERE id = $1",
+    id_uuid(&onboarding.id).unwrap(),
+    "onboarding_keys_device_key_max_age_nonneg",
+  )
+  .await;
   // An update of the key moves its entry.
   sqlx::query(
     "UPDATE onboarding_keys SET public_key = 'registry-onboarding-pk2' \

@@ -684,27 +684,26 @@ pub(super) async fn workload_sync_audit_suite() {
       ),
     )
   };
-  let user_rows =
-    |user: &cicada_client::entities::user::UserRecord| {
-      let target = crate::db::sql::id_uuid(&user.id).unwrap();
-      async move {
-        query::log::list_logs(
-          LogFilters {
-            targets: vec![target],
-            target_kinds: vec![LogTargetKind::User],
-            ..Default::default()
-          },
-          &[],
-          Page::ALL,
-          Default::default(),
-        )
-        .await
-        .unwrap()
-      }
-    };
+  let user_rows = |user: &crate::db::records::UserRecord| {
+    let target = crate::db::sql::id_uuid(&user.id).unwrap();
+    async move {
+      query::log::list_logs(
+        LogFilters {
+          targets: vec![target],
+          target_kinds: vec![LogTargetKind::User],
+          ..Default::default()
+        },
+        &[],
+        Page::ALL,
+        Default::default(),
+      )
+      .await
+      .unwrap()
+    }
+  };
   // Recording runs on spawned tasks: wait for `count`, then a
   // moment more to see nothing else lands.
-  let settled = |user: cicada_client::entities::user::UserRecord,
+  let settled = |user: crate::db::records::UserRecord,
                  count: usize| async move {
     for _ in 0..250 {
       if user_rows(&user).await.len() >= count {

@@ -574,7 +574,7 @@ pub(super) async fn permissions_suite() {
   {
     use cicada_client::entities::log::{LogOperation, LogTargetKind};
 
-    use crate::api::audit::{self, AuditTarget};
+    use crate::audit::{self, AuditTarget};
     let method = "PermTreeInterpolatedRead";
     audit::record(
       LogOperation::Read,
@@ -968,12 +968,15 @@ pub(super) async fn permissions_suite() {
   // Nor does a secret move into it, even past the resolver's
   // check (which a concurrent archive can follow): the update
   // requires the destination active under its own lock.
-  let err = query::secret::update_secret(UpdateSecret {
-    id: tree_secret.id.clone(),
-    name: None,
-    environment: Some(tree_prod.id.clone()),
-    description: None,
-  })
+  let err = query::secret::update_secret(
+    UpdateSecret {
+      id: tree_secret.id.clone(),
+      name: None,
+      environment: Some(tree_prod.id.clone()),
+      description: None,
+    },
+    &tree_dev.id,
+  )
   .await
   .unwrap_err();
   assert_eq!(err.status, StatusCode::NOT_FOUND);
@@ -1162,4 +1165,199 @@ pub(super) async fn permissions_suite() {
       .unwrap();
     query::environment::delete_environment(env).await.unwrap();
   }
+}
+
+/// The per-client `write` flag of filesystem records
+/// (`FilesystemRecord::write`): every read and listing fills it
+/// from the caller's grants (admins: always set), and the write
+/// responses set it for the client that just wrote.
+pub(super) async fn filesystem_write_flag_suite() {
+  use cicada_client::{
+    api::{
+      read::{
+        ArchiveItem, GetFilesystem, ListArchive,
+        ListArchivedFilesystems, ListFilesystems, Search,
+      },
+      write::{
+        DeleteFilesystem, RestoreFilesystem, UpdateFilesystem,
+      },
+    },
+    entities::{
+      CheckpointingMode,
+      filesystem::{FilesystemId, FilesystemRecord},
+    },
+  };
+  use mogh_resolver::Resolve as _;
+
+  use crate::auth::middleware::Client;
+
+  let admin = user_client("wflag-admin", true, Vec::new()).await;
+  let member = user_client(
+    "wflag-member",
+    false,
+    vec![String::from("wflag-group")],
+  )
+  .await;
+  let read_only = filesystem("wflag-read").await;
+  let writable = filesystem("wflag-write").await;
+  // Two policies of the member's group: one grants reading its
+  // filesystem, the other writing its own.
+  for (name, granted, filesystem_write) in [
+    ("wflag-reads", &read_only, false),
+    ("wflag-writes", &writable, true),
+  ] {
+    query::policy::create_policy(CreatePolicy {
+      name: String::from(name),
+      enabled: true,
+      groups: Some(vec![String::from("wflag-group")]),
+      filesystems: Some(vec![granted.id.clone()]),
+      all_filesystems: false,
+      environments: None,
+      all_environments: false,
+      filesystem_write,
+      secret_write: false,
+    })
+    .await
+    .unwrap();
+  }
+  // The flags of the two filesystems among `records`, (read only,
+  // writable); None when one is not listed.
+  let flags = |records: Vec<&FilesystemRecord>| {
+    let flag = |id: &FilesystemId| {
+      records.iter().find(|r| r.id == *id).map(|r| r.write)
+    };
+    (flag(&read_only.id), flag(&writable.id))
+  };
+
+  // By id.
+  let get = async |client: &Client, id: &FilesystemId| {
+    GetFilesystem { id: id.0.clone() }
+      .resolve(&read_args(client.clone()))
+      .await
+      .unwrap()
+      .write
+  };
+  assert!(!get(&member, &read_only.id).await);
+  assert!(get(&member, &writable.id).await);
+  // By name too.
+  assert!(
+    !GetFilesystem {
+      id: String::from("wflag-read")
+    }
+    .resolve(&read_args(member.clone()))
+    .await
+    .unwrap()
+    .write
+  );
+  assert!(get(&admin, &read_only.id).await);
+  assert!(get(&admin, &writable.id).await);
+
+  // Listed and searched.
+  let list = async |client: &Client| {
+    ListFilesystems {
+      terms: vec![String::from("wflag-")],
+      limit: Some(0),
+      page: None,
+      sort_by: Default::default(),
+      sort_desc: None,
+      provider: None,
+    }
+    .resolve(&read_args(client.clone()))
+    .await
+    .unwrap()
+  };
+  assert_eq!(
+    flags(list(&member).await.iter().collect()),
+    (Some(false), Some(true))
+  );
+  assert_eq!(
+    flags(list(&admin).await.iter().collect()),
+    (Some(true), Some(true))
+  );
+  let found = Search {
+    keyword: String::from("wflag-"),
+  }
+  .resolve(&read_args(member.clone()))
+  .await
+  .unwrap();
+  assert_eq!(
+    flags(found.filesystems.iter().collect()),
+    (Some(false), Some(true))
+  );
+
+  // The writer's own writes answer the flag set.
+  let updated = UpdateFilesystem {
+    id: writable.id.clone(),
+    name: None,
+    checkpointing: Some(CheckpointingMode::Disabled),
+    interpolation: None,
+    encryption_key: None,
+    provider: None,
+    repo: None,
+    git_ref: None,
+    subpath: None,
+    source_environments: None,
+    clear_source: None,
+  }
+  .resolve(&write_args(member.clone()))
+  .await
+  .unwrap();
+  assert!(updated.write);
+  let archived = DeleteFilesystem {
+    id: writable.id.clone(),
+  }
+  .resolve(&write_args(member.clone()))
+  .await
+  .unwrap();
+  assert!(archived.archived.is_some() && archived.write);
+  DeleteFilesystem {
+    id: read_only.id.clone(),
+  }
+  .resolve(&write_args(admin.clone()))
+  .await
+  .unwrap();
+
+  // The archive listings, for the member's grants.
+  let archived = ListArchivedFilesystems {
+    terms: vec![String::from("wflag-")],
+    limit: Some(0),
+    page: None,
+  }
+  .resolve(&read_args(member.clone()))
+  .await
+  .unwrap();
+  assert_eq!(
+    flags(archived.iter().map(|item| &item.filesystem).collect()),
+    (Some(false), Some(true))
+  );
+  let archive = ListArchive {}
+    .resolve(&read_args(member.clone()))
+    .await
+    .unwrap();
+  assert_eq!(
+    flags(
+      archive
+        .iter()
+        .filter_map(|item| match item {
+          ArchiveItem::Filesystem(item) => Some(&item.filesystem),
+          _ => None,
+        })
+        .collect()
+    ),
+    (Some(false), Some(true))
+  );
+
+  let restored = RestoreFilesystem {
+    id: writable.id.clone(),
+  }
+  .resolve(&write_args(member.clone()))
+  .await
+  .unwrap();
+  assert!(restored.archived.is_none() && restored.write);
+  RestoreFilesystem {
+    id: read_only.id.clone(),
+  }
+  .resolve(&write_args(admin.clone()))
+  .await
+  .unwrap();
 }

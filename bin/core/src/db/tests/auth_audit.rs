@@ -833,3 +833,132 @@ pub(super) async fn auth_audit_suite() {
       .all(|provider| provider.name != "Credentials SSO")
   );
 }
+
+/// A session jwt riding on a request that doesn't act for a session
+/// (a login, a sign up, a token exchange: the auth server ignores
+/// it there) names nobody: the records name the user the hook acted
+/// for, who logged in or was created. Only the management api acts
+/// for the session's user.
+pub(super) async fn auth_audit_foreign_session_suite() {
+  use axum::{
+    Router, body::Body, extract::ConnectInfo, routing::post,
+  };
+  use cicada_client::entities::log::LogOperation;
+  use mogh_auth_server::{AuthImpl as _, Login, LoginKind};
+  use tower::ServiceExt as _;
+
+  use crate::auth::CicadaAuthImpl;
+
+  let create = |username: &str| {
+    query::user::create_user(CreateUser {
+      username: String::from(username),
+      password: None,
+      avatar: None,
+      enabled: true,
+      groups: None,
+      admin: None,
+      super_admin: None,
+      cidr_whitelist: None,
+    })
+  };
+  let carol = create("auth-audit-foreign-carol").await.unwrap();
+  let mallory = create("auth-audit-foreign-mallory").await.unwrap();
+  let mallory_jwt = CicadaAuthImpl
+    .jwt_provider()
+    .encode_sub(&mallory.id.0)
+    .unwrap()
+    .jwt;
+
+  let login = |kind: LoginKind| {
+    Login::of(
+      &crate::auth::AuthUser::from(carol.clone()),
+      TEST_IP,
+      kind,
+      None,
+      CicadaAuthImpl.jwt_provider().default_expires_at().unwrap(),
+    )
+  };
+  let local_login = login(LoginKind::Local);
+  let workload_login = login(LoginKind::Workload {
+    issuer_id: String::from("wlIssuerForeign01"),
+    issuer_name: String::from("Foreign CI"),
+    rule_id: String::from("wlRuleForeign0001"),
+    rule_name: String::from("Deploy"),
+  });
+  let app = Router::new()
+    .route(
+      "/login/LoginLocalUser",
+      post(move || async move {
+        CicadaAuthImpl.record_login(local_login).await.map(|_| "ok")
+      }),
+    )
+    .route(
+      "/token",
+      post(move || async move {
+        CicadaAuthImpl
+          .record_login(workload_login)
+          .await
+          .map(|_| "ok")
+      }),
+    )
+    .route(
+      "/login/SignUpLocalUser",
+      post(|| async {
+        CicadaAuthImpl
+          .sign_up_local_user(
+            String::from("auth-audit-foreign-signup"),
+            String::from("hashed"),
+            false,
+          )
+          .await
+      }),
+    )
+    .layer(axum::middleware::from_fn(crate::auth::audit::layer));
+  let send = |path: &str| {
+    let mut request = axum::http::Request::post(path)
+      .header("authorization", format!("Bearer {mallory_jwt}"))
+      .body(Body::empty())
+      .unwrap();
+    request
+      .extensions_mut()
+      .insert(ConnectInfo(std::net::SocketAddr::new(TEST_IP, 12345)));
+    let app = app.clone();
+    async move { app.oneshot(request).await.unwrap().status() }
+  };
+  // The rows of the request (by method) made after `before` of them.
+  let rows_of = async |method: &str, count: usize| {
+    let logs = wait_logs(method, count).await;
+    logs
+      .into_iter()
+      .filter(|log| {
+        log.actor.id == carol.id.0
+          || log.actor.id == mallory.id.0
+          || log.actor.name == "auth-audit-foreign-signup"
+      })
+      .collect::<Vec<_>>()
+  };
+
+  let local_before = wait_logs("LoginLocalUser", 0).await.len();
+  assert_eq!(send("/login/LoginLocalUser").await, 200);
+  let rows = rows_of("LoginLocalUser", local_before + 1).await;
+  assert_eq!(rows.len(), 1);
+  assert_eq!(rows[0].operation, LogOperation::Login);
+  assert_eq!(rows[0].actor.id, carol.id.0);
+
+  let token_before = wait_logs("TokenExchange", 0).await.len();
+  assert_eq!(send("/token").await, 200);
+  let rows = rows_of("TokenExchange", token_before + 1).await;
+  assert_eq!(rows.len(), 1);
+  assert_eq!(rows[0].actor.id, carol.id.0);
+
+  let sign_up_before = wait_logs("SignUpLocalUser", 0).await.len();
+  assert_eq!(send("/login/SignUpLocalUser").await, 200);
+  let rows = rows_of("SignUpLocalUser", sign_up_before + 1).await;
+  assert_eq!(rows.len(), 1);
+  assert_eq!(rows[0].operation, LogOperation::Create);
+  assert_eq!(rows[0].actor.name, "auth-audit-foreign-signup");
+  assert_eq!(
+    rows[0].target.as_ref().unwrap().id.as_deref(),
+    Some(rows[0].actor.id.as_str())
+  );
+}

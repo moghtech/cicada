@@ -119,7 +119,10 @@ pub(super) async fn secret_providers_suite() {
   ))
   .await
   .unwrap();
-  assert_eq!(sm::count_secret_mappings(None).await.unwrap(), 2);
+  assert_eq!(
+    sm::count_secret_mappings(None, false).await.unwrap(),
+    2
+  );
 
   // Mapping names are scoped to their environment: a duplicate in
   // the same environment fails, the same name elsewhere is fine.
@@ -150,7 +153,10 @@ pub(super) async fn secret_providers_suite() {
   sm::delete_secret_mapping(namesake.id.0.clone())
     .await
     .unwrap();
-  assert_eq!(sm::count_secret_mappings(None).await.unwrap(), 2);
+  assert_eq!(
+    sm::count_secret_mappings(None, false).await.unwrap(),
+    2
+  );
 
   // Listing, provider / environment filters.
   assert_eq!(
@@ -160,7 +166,8 @@ pub(super) async fn secret_providers_suite() {
       Default::default(),
       None,
       None,
-      None
+      None,
+      false
     )
     .await
     .unwrap()
@@ -174,7 +181,8 @@ pub(super) async fn secret_providers_suite() {
       Default::default(),
       Some(&barbican.id),
       None,
-      None
+      None,
+      false
     )
     .await
     .unwrap()
@@ -188,7 +196,8 @@ pub(super) async fn secret_providers_suite() {
       Default::default(),
       None,
       Some(&sp_dev),
-      None
+      None,
+      false
     )
     .await
     .unwrap()
@@ -564,7 +573,10 @@ pub(super) async fn secret_providers_suite() {
   .unwrap();
   assert_eq!(deleted.len(), 1);
   assert_eq!(deleted[0].id.0, extra.id.0);
-  assert_eq!(sm::count_secret_mappings(None).await.unwrap(), 0);
+  assert_eq!(
+    sm::count_secret_mappings(None, false).await.unwrap(),
+    0
+  );
 
   // A credential move is compare-and-swap on the envelope it read
   // (like every other envelope move): an UpdateSecretProvider that
@@ -601,15 +613,14 @@ pub(super) async fn secret_providers_suite() {
     .await
     .unwrap()
   );
-  let refused =
-    crate::api::write::secret_provider::store_moved_credential(
-      &cas.id,
-      &key.id,
-      encrypted_data("sp-cas-moved"),
-      &read.key,
-    )
-    .await
-    .expect_err("a move from a stale read must not land");
+  let refused = crate::encryption::store_moved_credential(
+    &cas,
+    &key.id,
+    encrypted_data("sp-cas-moved"),
+    &read.key,
+  )
+  .await
+  .expect_err("a move from a stale read must not land");
   assert_eq!(refused.status, axum::http::StatusCode::CONFLICT);
   let current = sp::get_secret_provider_credential(&cas.id)
     .await
@@ -620,8 +631,8 @@ pub(super) async fn secret_providers_suite() {
     "the concurrent credential survives the refused move"
   );
   // Guarded on the envelope the row actually holds, it lands.
-  crate::api::write::secret_provider::store_moved_credential(
-    &cas.id,
+  crate::encryption::store_moved_credential(
+    &cas,
     &key.id,
     encrypted_data("sp-cas-moved"),
     &current.key,

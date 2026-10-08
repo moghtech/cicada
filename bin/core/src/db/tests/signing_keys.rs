@@ -193,9 +193,7 @@ fn manage_request(
   )
 }
 
-fn jwt_of(
-  user: &cicada_client::entities::user::UserRecord,
-) -> String {
+fn jwt_of(user: &crate::db::records::UserRecord) -> String {
   use mogh_auth_server::AuthImpl as _;
   CicadaAuthImpl
     .jwt_provider()
@@ -208,7 +206,7 @@ async fn create_user(
   username: &str,
   admin: bool,
   super_admin: bool,
-) -> cicada_client::entities::user::UserRecord {
+) -> crate::db::records::UserRecord {
   query::user::create_user(CreateUser {
     username: String::from(username),
     password: None,
@@ -224,7 +222,7 @@ async fn create_user(
 }
 
 async fn keys_of(
-  user: &cicada_client::entities::user::UserRecord,
+  user: &crate::db::records::UserRecord,
 ) -> Vec<SigningKeyRecord> {
   query::signing_key::list_signing_keys(
     user.id.clone(),
@@ -758,6 +756,94 @@ pub(super) async fn signing_keys_suite() {
     StatusCode::UNAUTHORIZED,
     "manage replay"
   );
+  // So is one of the supporter api, authenticated the same way.
+  let first = signed_request(
+    &Signed::user(&generated_private),
+    Method::POST,
+    "/supporter/read/GetSupporterKey",
+    serde_json::json!({ "nonce": mogh_supporter::fixture::NONCE })
+      .to_string()
+      .as_bytes(),
+  );
+  let (parts, body) = first.into_parts();
+  let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+  let first = axum::http::Request::from_parts(
+    parts.clone(),
+    Body::from(body.clone()),
+  );
+  let mut second =
+    axum::http::Request::from_parts(parts, Body::from(body));
+  second
+    .extensions_mut()
+    .insert(ConnectInfo(SocketAddr::new(next_ip(), 12345)));
+  let (status, body) = send(&app, first).await;
+  assert_eq!(status, StatusCode::OK, "{body}");
+  assert_eq!(
+    send(&app, second).await.0,
+    StatusCode::UNAUTHORIZED,
+    "supporter replay"
+  );
+  // The check is the auth server's own hook, which every one of its
+  // middlewares calls: the routers mounted without any of Core's
+  // layers on them (but the session the auth server needs) refuse
+  // a replay just the same, they can't let one through.
+  {
+    let bare = Router::new()
+      .nest(
+        "/auth",
+        mogh_auth_server::api::router::<CicadaAuthImpl>(),
+      )
+      .nest(
+        "/supporter",
+        mogh_supporter::server::router::<CicadaAuthImpl>(),
+      )
+      .layer(mogh_server::session::memory_session_layer(
+        crate::config::core_config(),
+      ));
+    let first = manage_request(
+      &generated_private,
+      "GetUserId",
+      serde_json::json!({}),
+    );
+    let mut second =
+      axum::http::Request::post("/auth/manage/GetUserId")
+        .body(Body::from("{}"))
+        .unwrap();
+    *second.headers_mut() = first.headers().clone();
+    second
+      .extensions_mut()
+      .insert(ConnectInfo(SocketAddr::new(next_ip(), 12345)));
+    let (status, body) = send(&bare, first).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+      send(&bare, second).await.0,
+      StatusCode::UNAUTHORIZED,
+      "bare manage replay"
+    );
+    let body =
+      serde_json::json!({ "nonce": mogh_supporter::fixture::NONCE })
+        .to_string();
+    let first = signed_request(
+      &Signed::user(&generated_private),
+      Method::POST,
+      "/supporter/read/GetSupporterKey",
+      body.as_bytes(),
+    );
+    let mut second =
+      axum::http::Request::post("/supporter/read/GetSupporterKey")
+        .body(Body::from(body.clone()))
+        .unwrap();
+    *second.headers_mut() = first.headers().clone();
+    second
+      .extensions_mut()
+      .insert(ConnectInfo(SocketAddr::new(next_ip(), 12345)));
+    assert_eq!(send(&bare, first).await.0, StatusCode::OK);
+    assert_eq!(
+      send(&bare, second).await.0,
+      StatusCode::UNAUTHORIZED,
+      "bare supporter replay"
+    );
+  }
   // A device's key: a credential, not for this.
   let (status, body) = send(
     &app,
@@ -921,6 +1007,12 @@ pub(super) async fn signing_keys_suite() {
     .await
     .unwrap_err();
   assert_eq!(err.status, StatusCode::FORBIDDEN);
+  assert!(
+    format!("{:#}", err.error)
+      .contains("This signing key belongs to another user"),
+    "{:#}",
+    err.error
+  );
   // The owner, and an admin on a plain user's key.
   update(&supplied_key, Some("sigkey-supplied-2"), None)
     .resolve(&write_args(owner_client.clone()))
@@ -951,6 +1043,13 @@ pub(super) async fn signing_keys_suite() {
     .await
     .unwrap_err();
   assert_eq!(err.status, StatusCode::FORBIDDEN, "re-arm");
+  assert!(
+    format!("{:#}", err.error).contains(
+      "Only a super admin can update a super admin's signing key"
+    ),
+    "{:#}",
+    err.error
+  );
   let err =
     update(&super_key, Some("sigkey-super-renamed"), Some(false))
       .resolve(&write_args(admin_client.clone()))
@@ -1107,9 +1206,7 @@ pub(super) async fn signing_keys_suite() {
 /// Noise message), of credentials which could authenticate
 /// otherwise. The write layer stores none of them anymore: here
 /// they are rows from before.
-async fn unusable_public_keys(
-  user: &cicada_client::entities::user::UserRecord,
-) {
+async fn unusable_public_keys(user: &crate::db::records::UserRecord) {
   let count = || async {
     query::signing_key::count_unusable_public_keys()
       .await

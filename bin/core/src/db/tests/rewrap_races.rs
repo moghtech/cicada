@@ -193,15 +193,15 @@ pub(super) async fn rewrap_races_suite() {
   let target = CheckpointTarget::Secret(secret.id.clone());
   let checkpoint = query::checkpoint::create_checkpoint_on(
     pool(),
-    query::checkpoint::CreateCheckpointQuery {
-      target: target.clone(),
-      name: None,
-      description: None,
-      encryption_key: key.id.clone(),
-      data: encrypt_data(&key.id.0, b"c1", target.associated_data())
-        .await
-        .unwrap(),
-    },
+    crate::encryption::encrypt_checkpoint(
+      target.clone(),
+      None,
+      None,
+      key.id.clone(),
+      b"c1",
+    )
+    .await
+    .unwrap(),
   )
   .await
   .unwrap();
@@ -221,7 +221,7 @@ pub(super) async fn rewrap_races_suite() {
     let moved = rotate_encryption_key(
       &from.0,
       current.data,
-      target.associated_data(),
+      &checkpoint.id.0,
       &to.0,
     )
     .await
@@ -382,6 +382,9 @@ pub(super) async fn rewrap_races_suite() {
       .is_none()
   );
 
+  // ==== provider credential moves ====
+  provider_credential_moves(&admin_client, &key.id, &other.id).await;
+
   // ==== CLEANUP ====
   for _ in 0..2 {
     kp::delete_key_provider(provider.id.0.clone())
@@ -393,4 +396,252 @@ pub(super) async fn rewrap_races_suite() {
   purge_env(&env).await;
   purge_key(&key.id).await;
   purge_key(&other.id).await;
+}
+
+/// The provider credential moves (Update*ProviderEncryptionKey,
+/// Rotate*ProviderEnvelopeKey) read the key with the envelope, so a
+/// credential moved since the provider was read moves on from where
+/// it is, never unwrapped with the stale key (a 500 before); a move
+/// racing another one is the documented 409, the other move kept;
+/// and the target key is checked active in the database (400), not
+/// by the process key map, which still serves an archived key.
+async fn provider_credential_moves(
+  admin_client: &crate::auth::middleware::Client,
+  key: &EncryptionKeyId,
+  other: &EncryptionKeyId,
+) {
+  use cicada_client::entities::{
+    secret_provider::{SecretProviderId, SecretProviderKind},
+    typeid::ResourceId as _,
+  };
+
+  use crate::db::query::{
+    filesystem_provider as fp, secret_provider as sp,
+  };
+
+  let admin = write_args(admin_client.clone());
+  let third = seeded_memory_key("rr-third", 173).await;
+  let provider_uuid = new_id();
+  let provider_id =
+    SecretProviderId::from_u128(provider_uuid.as_u128());
+  let credential =
+    encrypt_data(&key.0, b"rr-credential", &provider_id.0)
+      .await
+      .unwrap();
+  let provider =
+    sp::create_secret_provider(sp::CreateSecretProviderQuery {
+      id: provider_uuid,
+      name: String::from("rr-sp"),
+      kind: SecretProviderKind::Vault,
+      endpoint: String::from("https://rr-sp.invalid"),
+      auth_endpoint: None,
+      credential_id: None,
+      token_path: None,
+      encryption_key: Some(id_uuid(key).unwrap()),
+      credential: Some(credential),
+      cache_ttl_secs: 60,
+    })
+    .await
+    .unwrap();
+  let plaintext = async || {
+    let (stored_key, data) =
+      sp::get_secret_provider_credential_with_key(&provider.id)
+        .await
+        .unwrap();
+    let stored_key = stored_key.unwrap();
+    let plain = crate::encryption::decrypt_string(
+      &stored_key.0,
+      data.unwrap(),
+      &provider.id.0,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    (stored_key.0, plain.to_string())
+  };
+
+  // Read under `key`, then moved onto `other` by someone else: the
+  // move from the stale record still lands, from `other`.
+  let stale = sp::get_secret_provider(&provider.id.0).await.unwrap();
+  UpdateSecretProviderEncryptionKey {
+    id: provider.id.clone(),
+    encryption_key: other.clone(),
+  }
+  .resolve(&admin)
+  .await
+  .unwrap();
+  crate::encryption::move_provider_credential(stale, Some(&third.id))
+    .await
+    .unwrap();
+  assert_eq!(
+    plaintext().await,
+    (third.id.0.clone(), String::from("rr-credential"))
+  );
+
+  // A move waiting on a concurrent one's row lock: 409, the other
+  // one kept.
+  let (_, data) =
+    sp::get_secret_provider_credential_with_key(&provider.id)
+      .await
+      .unwrap();
+  let data = data.unwrap();
+  let read_key = data.key.clone();
+  let moved =
+    rotate_encryption_key(&third.id.0, data, &provider.id.0, &key.0)
+      .await
+      .unwrap();
+  let mut holder = pool().begin().await.unwrap();
+  sqlx::query(
+    "UPDATE secret_providers SET encryption_key = $2, \
+    credential_key = $3, credential_key_nonce = $4, \
+    credential_data = $5, credential_data_nonce = $6 \
+    WHERE id = $1 AND credential_key = $7",
+  )
+  .bind(provider_uuid)
+  .bind(id_uuid(key).unwrap())
+  .bind(moved.key)
+  .bind(moved.key_nonce)
+  .bind(moved.data)
+  .bind(moved.data_nonce)
+  .bind(&read_key)
+  .execute(&mut *holder)
+  .await
+  .unwrap();
+  let task = {
+    let args = write_args(admin_client.clone());
+    let request = UpdateSecretProviderEncryptionKey {
+      id: provider.id.clone(),
+      encryption_key: other.clone(),
+    };
+    tokio::spawn(async move { request.resolve(&args).await })
+  };
+  assert_blocked(&task, "the credential move").await;
+  holder.commit().await.unwrap();
+  conflict(task.await.unwrap(), "a move racing another move");
+  assert_eq!(plaintext().await.0, key.0);
+
+  // An archived target, still loaded here: refused, nothing moved.
+  let archived = seeded_memory_key("rr-archived", 174).await;
+  crate::db::query::encryption_key::delete_encryption_key(
+    archived.id.0.clone(),
+  )
+  .await
+  .unwrap();
+  crate::encryption::encryption_keys().insert(
+    archived.id.0.clone(),
+    mogh_encryption::Key::from_bytes(&mut [174; 32]),
+    Default::default(),
+  );
+  let refused = UpdateSecretProviderEncryptionKey {
+    id: provider.id.clone(),
+    encryption_key: archived.id.clone(),
+  }
+  .resolve(&admin)
+  .await
+  .expect_err("an archived target");
+  assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+  assert_eq!(plaintext().await.0, key.0);
+  let fs_uuid = new_id();
+  let fs_credential = encrypt_data(
+    &key.0,
+    b"rr-token",
+    &cicada_client::entities::filesystem_provider::FilesystemProviderId::from_u128(
+      fs_uuid.as_u128(),
+    )
+    .0,
+  )
+  .await
+  .unwrap();
+  let fs_provider =
+    fp::create_filesystem_provider(fp::CreateFilesystemProviderQuery {
+      credential_id: None,
+      id: fs_uuid,
+      name: String::from("rr-fp"),
+      kind: cicada_client::entities::filesystem_provider::FilesystemProviderKind::Git,
+      endpoint: String::from("https://rr-fp.invalid"),
+      poll_interval_secs: 0,
+      token_path: None,
+      encryption_key: Some(id_uuid(key).unwrap()),
+      credential: Some(fs_credential),
+    })
+    .await
+    .unwrap();
+  let refused = UpdateFilesystemProviderEncryptionKey {
+    id: fs_provider.id.clone(),
+    encryption_key: archived.id.clone(),
+  }
+  .resolve(&admin)
+  .await
+  .expect_err("an archived target");
+  assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+
+  // A key load through a provider record read before its
+  // credential moved: unwrapped under the bootstrap key it rests
+  // under now.
+  let kp_uuid = new_id();
+  let kp_id =
+    cicada_client::entities::key_provider::KeyProviderId::from_u128(
+      kp_uuid.as_u128(),
+    );
+  let kms_credential = encrypt_data(
+    &key.0,
+    &serde_json::to_vec(&crate::clients::KeyCredential {
+      token: Some(secrecy::SecretString::from("rr-kms-token")),
+      certificate: None,
+    })
+    .unwrap(),
+    &kp_id.0,
+  )
+  .await
+  .unwrap();
+  let kms = kp::create_key_provider(kp::CreateKeyProviderQuery {
+    id: kp_uuid,
+    name: String::from("rr-kms"),
+    kind: KeyProviderKind::Vault,
+    endpoint: String::from("https://rr-kms.invalid"),
+    auth_endpoint: None,
+    kms_id: None,
+    credential_id: None,
+    token_path: None,
+    certificate_path: None,
+    certificate_key_path: None,
+    encryption_key: Some(id_uuid(key).unwrap()),
+    credential: Some(kms_credential),
+  })
+  .await
+  .unwrap();
+  crate::encryption::move_provider_credential(
+    kms.clone(),
+    Some(other),
+  )
+  .await
+  .unwrap();
+  let loaded =
+    crate::encryption::key_provider::resolve_provider_credential(
+      &kms,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+  assert_eq!(
+    secrecy::ExposeSecret::expose_secret(&loaded.token.unwrap()),
+    "rr-kms-token"
+  );
+
+  for _ in 0..2 {
+    sp::delete_secret_provider(provider.id.0.clone())
+      .await
+      .unwrap();
+    fp::delete_filesystem_provider(fs_provider.id.0.clone())
+      .await
+      .unwrap();
+    kp::delete_key_provider(kms.id.0.clone()).await.unwrap();
+  }
+  purge_key(&third.id).await;
+  crate::db::query::encryption_key::delete_encryption_key(
+    archived.id.0.clone(),
+  )
+  .await
+  .unwrap();
+  crate::encryption::encryption_keys().remove(&archived.id.0);
 }

@@ -17,8 +17,9 @@ pub(super) async fn resolver_guards_suite() {
         ListOnboardingKeys, Search,
       },
       write::{
-        BatchDeleteSecrets, DeleteDevice, DeleteUser, UpdateDevice,
-        UpdateFilesystem, UpdateNode, UpdateSecretData, UpdateUser,
+        BatchDeleteSecrets, BatchDeleteUsers, DeleteDevice,
+        DeleteUser, UpdateDevice, UpdateFilesystem, UpdateNode,
+        UpdateSecretData, UpdateUser,
       },
       ws::CoreWsFrame,
     },
@@ -107,6 +108,49 @@ pub(super) async fn resolver_guards_suite() {
   .resolve(&wargs(&admin))
   .await
   .unwrap();
+
+  // ==== users: a rename follows the username rule ====
+
+  // CreateUser's rule, which the auth surface's own rename runs
+  // too: not empty, at most 100 characters, `a-z A-Z 0-9 . _ @ -`
+  // only. 400 whoever is renamed, and nothing is written.
+  let rename = |id: &UserId, username: String| UpdateUser {
+    id: id.clone(),
+    username: Some(username),
+    enabled: None,
+    groups: None,
+    admin: None,
+    super_admin: None,
+    cidr_whitelist: None,
+  };
+  for username in [
+    String::new(),
+    String::from(" "),
+    "a".repeat(300),
+    String::from("guard\nmember"),
+    String::from("guard member"),
+  ] {
+    for id in [&member_id, &admin_id] {
+      let err = rename(id, username.clone())
+        .resolve(&wargs(&admin))
+        .await
+        .unwrap_err();
+      assert_eq!(err.status, StatusCode::BAD_REQUEST, "{username:?}");
+    }
+  }
+  assert_eq!(
+    query::user::get_user(&member_id.0).await.unwrap().username,
+    "guard-member"
+  );
+  let renamed = rename(&member_id, String::from("guard.member@x"))
+    .resolve(&wargs(&admin))
+    .await
+    .unwrap();
+  assert_eq!(renamed.username, "guard.member@x");
+  rename(&member_id, String::from("guard-member"))
+    .resolve(&wargs(&admin))
+    .await
+    .unwrap();
 
   // ==== users: the super admin's privileges ====
 
@@ -234,6 +278,127 @@ pub(super) async fn resolver_guards_suite() {
     .unwrap();
   assert!(!demoted.admin);
 
+  // ==== users: the target rules hold under the guard's lock ====
+
+  // Who may edit or delete whom is decided again on the target's
+  // row as the write locks it, under the guard's lock: a target
+  // promoted to super admin while a plain admin's write waits for
+  // the lock is refused (403), or spared by a batch, like one
+  // promoted before the write, rather than edited on the strength
+  // of the read before it.
+
+  /// Holds the guard's lock (as a concurrent guarded write would),
+  /// waits until `write` queues behind it, then promotes `target`
+  /// to super admin and lets the write go.
+  async fn promoted_meanwhile<T>(
+    target: &UserId,
+    write: impl std::future::Future<Output = T>,
+  ) -> T {
+    let pool = crate::db::pool();
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+      .bind(query::user::SUPER_ADMIN_LOCK)
+      .execute(&mut *tx)
+      .await
+      .unwrap();
+    let target = crate::db::sql::id_uuid(target).unwrap();
+    let promote = async move {
+      let mut polls = 0;
+      while sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM pg_locks
+         WHERE locktype = 'advisory' AND NOT granted
+         AND database = (
+           SELECT oid FROM pg_database
+           WHERE datname = current_database()
+         )",
+      )
+      .fetch_one(pool)
+      .await
+      .unwrap()
+        == 0
+      {
+        polls += 1;
+        assert!(polls < 500, "the write never queued for the lock");
+        tokio::time::sleep(std::time::Duration::from_millis(10))
+          .await;
+      }
+      sqlx::query(
+        "UPDATE users SET admin = TRUE, super_admin = TRUE
+         WHERE id = $1",
+      )
+      .bind(target)
+      .execute(&mut *tx)
+      .await
+      .unwrap();
+      tx.commit().await.unwrap();
+    };
+    tokio::join!(write, promote).0
+  }
+  let raced = async |username: &str| {
+    query::user::create_user(CreateUser {
+      username: String::from(username),
+      password: None,
+      avatar: None,
+      enabled: true,
+      groups: None,
+      admin: None,
+      super_admin: None,
+      cidr_whitelist: None,
+    })
+    .await
+    .unwrap()
+  };
+  let raced_update = raced("guard-raced-update").await;
+  let err = promoted_meanwhile(
+    &raced_update.id,
+    UpdateUser {
+      id: raced_update.id.clone(),
+      username: None,
+      enabled: Some(false),
+      groups: None,
+      admin: None,
+      super_admin: None,
+      cidr_whitelist: None,
+    }
+    .resolve(&wargs(&admin)),
+  )
+  .await
+  .unwrap_err();
+  assert_eq!(err.status, StatusCode::FORBIDDEN);
+  assert!(
+    query::user::get_user(&raced_update.id.0)
+      .await
+      .unwrap()
+      .enabled
+  );
+  let raced_delete = raced("guard-raced-delete").await;
+  let err = promoted_meanwhile(
+    &raced_delete.id,
+    DeleteUser {
+      id: raced_delete.id.clone(),
+    }
+    .resolve(&wargs(&admin)),
+  )
+  .await
+  .unwrap_err();
+  assert_eq!(err.status, StatusCode::FORBIDDEN);
+  query::user::get_user(&raced_delete.id.0).await.unwrap();
+  let raced_batch = raced("guard-raced-batch").await;
+  let deleted = promoted_meanwhile(
+    &raced_batch.id,
+    BatchDeleteUsers {
+      ids: vec![raced_batch.id.clone()],
+    }
+    .resolve(&wargs(&admin)),
+  )
+  .await
+  .unwrap();
+  assert!(deleted.is_empty(), "{deleted:?}");
+  query::user::get_user(&raced_batch.id.0).await.unwrap();
+  for user in [raced_update, raced_delete, raced_batch] {
+    query::user::delete_user(user.id).await.unwrap();
+  }
+
   // ==== users: the last super admin stays ====
 
   // Demoting, disabling or deleting the last acting super admin
@@ -292,10 +457,10 @@ pub(super) async fn resolver_guards_suite() {
   assert_eq!(err.status, StatusCode::CONFLICT);
   // A batch holding the last one is refused whole: the plain
   // user in it survives too.
-  let err = query::user::batch_delete_users(vec![
-    plain.id.clone(),
-    super_record.id.clone(),
-  ])
+  let err = query::user::batch_delete_users(
+    vec![plain.id.clone(), super_record.id.clone()],
+    false,
+  )
   .await
   .unwrap_err();
   assert_eq!(err.status, StatusCode::CONFLICT);

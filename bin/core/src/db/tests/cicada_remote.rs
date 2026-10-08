@@ -879,10 +879,12 @@ async fn remote_kms(
     .await
     .expect_err("an unknown key");
   assert_eq!(refused.status, StatusCode::NOT_FOUND);
+  // Archiving a flagged key is a super admin's (it pauses every
+  // Core wrapped under it).
   DeleteEncryptionKey {
     id: kms_key.id.clone(),
   }
-  .resolve(admin)
+  .resolve(&super_admin)
   .await
   .unwrap();
   let refused = wrap(&kms_key.id.0, &material, "")
@@ -1143,10 +1145,10 @@ async fn remote_secrets(
   let local_signed =
     keyed_environment("crs-local-signed", None, key).await;
 
-  // Through the handler: verified against the remote, the path
-  // stored normalized; by id works too.
+  // Through the handler: verified against the remote, the name
+  // trimmed, the path stored normalized; by id works too.
   let mapping = CreateSecretMapping {
-    name: String::from("crs-map-api"),
+    name: String::from(" crs-map-api "),
     environment: local.clone(),
     provider: api.id.clone(),
     position: None,
@@ -1157,6 +1159,7 @@ async fn remote_secrets(
   .resolve(admin)
   .await
   .unwrap();
+  assert_eq!(mapping.name, "crs-map-api");
   assert_eq!(mapping.path, "crs-remote/prod");
   assert_eq!(mapping.mode, SecretMappingMode::Map);
   let mapping_signed = CreateSecretMapping {
@@ -1183,7 +1186,8 @@ async fn remote_secrets(
   }
   // A remote environment the remote user cannot read (missing, or
   // not granted) is refused at the create: nothing is stored.
-  let mappings = sm::count_secret_mappings(None).await.unwrap();
+  let mappings =
+    sm::count_secret_mappings(None, false).await.unwrap();
   for path in ["crs-missing", "crs-local"] {
     bad_request(
       CreateSecretMapping {
@@ -1201,7 +1205,7 @@ async fn remote_secrets(
     );
   }
   assert_eq!(
-    sm::count_secret_mappings(None).await.unwrap(),
+    sm::count_secret_mappings(None, false).await.unwrap(),
     mappings
   );
 

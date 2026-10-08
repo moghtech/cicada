@@ -1347,12 +1347,25 @@ pub(super) async fn batch_restore_families_suite() {
   .unwrap();
   assert_eq!(restored.len(), 1);
   assert!(restored[0].archived.is_none());
-  let restored = BatchRestoreEncryptionKeys {
-    ids: vec![local.id.clone(), remote.id.clone()],
+  // On a busy pool: the batch runs on its transaction's one
+  // connection, and must not wait on a second one while holding it
+  // (concurrent batches would each hold one and wait for another).
+  let pool = crate::db::pool();
+  let mut held = Vec::new();
+  for _ in 1..pool.options().get_max_connections() {
+    held.push(pool.acquire().await.unwrap());
   }
-  .resolve(&admin)
+  let restored = tokio::time::timeout(
+    std::time::Duration::from_secs(5),
+    BatchRestoreEncryptionKeys {
+      ids: vec![local.id.clone(), remote.id.clone()],
+    }
+    .resolve(&admin),
+  )
   .await
+  .expect("the batch restore waited on a second connection")
   .unwrap();
+  drop(held);
   assert_eq!(
     restored.iter().map(|k| k.id.0.as_str()).collect::<Vec<_>>(),
     [local.id.0.as_str(), remote.id.0.as_str()]
@@ -1796,27 +1809,20 @@ pub(super) async fn batch_delete_suite() {
   // row it cannot decrypt would silently drop out of it.
   let mut checkpoints = Vec::new();
   for tag in ["bd-cp1", "bd-cp2", "bd-cp3"] {
-    let data = crate::encryption::encrypt_data(
-      &key.id.0,
+    let checkpoint = crate::encryption::encrypt_checkpoint(
+      CheckpointTarget::Node(file.id.clone()),
+      Some(String::from(tag)),
+      None,
+      key.id.clone(),
       tag.as_bytes(),
-      &file.id.0,
     )
     .await
     .unwrap();
     checkpoints.push(
-      cp::create_checkpoint_on(
-        crate::db::pool(),
-        cp::CreateCheckpointQuery {
-          target: CheckpointTarget::Node(file.id.clone()),
-          name: Some(String::from(tag)),
-          description: None,
-          encryption_key: key.id.clone(),
-          data,
-        },
-      )
-      .await
-      .unwrap()
-      .id,
+      cp::create_checkpoint_on(crate::db::pool(), checkpoint)
+        .await
+        .unwrap()
+        .id,
     );
   }
   let err = BatchDeleteCheckpoints {
@@ -2232,16 +2238,20 @@ pub(super) async fn batch_delete_suite() {
 /// without them (not an error), and a policied user sees exactly
 /// the archived filesystems / nodes / environments / secrets the
 /// policies grant — through `ListArchive` and the per-kind
-/// resolvers alike.
+/// resolvers alike. And the nodes of an archived filesystem are
+/// served by no node read until the filesystem is restored.
 pub(super) async fn archive_visibility_suite() {
   use axum::http::StatusCode;
   use cicada_client::{
     api::read::{
-      ArchiveItem, ListArchive, ListArchivedEnvironments,
-      ListArchivedFilesystems, ListArchivedNodes,
-      ListArchivedSecretProviders, ListArchivedSecrets,
+      ArchiveItem, FindNode, FindNodeMetadata, FindNodeWithPath,
+      GetFilesystemFiles, GetNode, ListArchive,
+      ListArchivedEnvironments, ListArchivedFilesystems,
+      ListArchivedNodes, ListArchivedSecretProviders,
+      ListArchivedSecrets, ListNodes,
     },
     entities::{
+      filesystem::FilesystemId,
       filesystem_provider::FilesystemProviderKind,
       key_provider::KeyProviderKind,
       secret_provider::SecretProviderKind,
@@ -2254,6 +2264,7 @@ pub(super) async fn archive_visibility_suite() {
       filesystem_provider as fp, key_provider as kp,
       secret_provider as sp,
     },
+    records::NodeRecord,
     sql::new_id,
   };
 
@@ -2289,6 +2300,12 @@ pub(super) async fn archive_visibility_suite() {
   let fs_xd = filesystem("av-fs-archived-denied").await;
   let n_g = node(&fs_g.id, 1, "av-g.txt", NodeKind::File).await;
   let n_d = node(&fs_d.id, 1, "av-d.txt", NodeKind::File).await;
+  // A tree on the granted filesystem that gets archived, for the
+  // node reads.
+  let xg_dir =
+    node(&fs_xg.id, 1, "av-xg-dir", NodeKind::Folder).await;
+  let xg_file =
+    node(&fs_xg.id, xg_dir.inode, "av-xg.txt", NodeKind::File).await;
   let env_g = environment("av-env-granted").await;
   let env_d = environment("av-env-denied").await;
   let env_x = environment("av-env-archived").await;
@@ -2644,6 +2661,143 @@ pub(super) async fn archive_visibility_suite() {
   .unwrap_err();
   assert_eq!(err.status, StatusCode::FORBIDDEN);
 
+  // ==== an archived filesystem's nodes are served by nothing ====
+
+  // Archiving a filesystem leaves its nodes' rows as they were (a
+  // restore brings the tree back), so every node read checks the
+  // filesystem itself: whether listed, found by inode, parent +
+  // name or path, or fetched by id, the node of an archived
+  // filesystem is a 404 (like GetFilesystem and GetFilesystemFiles)
+  // to an admin and a granted client alike, until the filesystem
+  // is restored.
+  async fn node_reads(
+    args: &crate::api::ReadArgs,
+    filesystem: &FilesystemId,
+    folder: &NodeRecord,
+    file: &NodeRecord,
+  ) -> Vec<(&'static str, StatusCode)> {
+    fn status<T>(result: mogh_error::Result<T>) -> StatusCode {
+      match result {
+        Ok(_) => StatusCode::OK,
+        Err(e) => e.status,
+      }
+    }
+    let find = || FindNode {
+      filesystem: filesystem.clone(),
+      inode: Some(file.inode),
+      parent: None,
+      name: None,
+      interpolated: false,
+      environments: Vec::new(),
+    };
+    vec![
+      (
+        "ListNodes (root)",
+        status(
+          ListNodes::all(filesystem.clone(), 1).resolve(args).await,
+        ),
+      ),
+      (
+        "ListNodes (folder)",
+        status(
+          ListNodes::all(filesystem.clone(), folder.inode)
+            .resolve(args)
+            .await,
+        ),
+      ),
+      (
+        "GetNode",
+        status(
+          GetNode {
+            id: file.id.clone(),
+            interpolated: false,
+            environments: Vec::new(),
+          }
+          .resolve(args)
+          .await,
+        ),
+      ),
+      ("FindNode (inode)", status(find().resolve(args).await)),
+      (
+        "FindNode (parent + name)",
+        status(
+          FindNode {
+            inode: None,
+            parent: Some(folder.inode),
+            name: Some(file.name.clone()),
+            ..find()
+          }
+          .resolve(args)
+          .await,
+        ),
+      ),
+      (
+        "FindNodeMetadata",
+        status(
+          FindNodeMetadata::with_inode(
+            filesystem.clone(),
+            file.inode,
+            false,
+            Vec::new(),
+          )
+          .resolve(args)
+          .await,
+        ),
+      ),
+      (
+        "FindNodeWithPath",
+        status(
+          FindNodeWithPath {
+            filesystem: filesystem.clone(),
+            path: format!("/{}/{}", folder.name, file.name).into(),
+            interpolated: false,
+            environments: Vec::new(),
+          }
+          .resolve(args)
+          .await,
+        ),
+      ),
+    ]
+  }
+  for (label, args) in [
+    ("admin", &admin),
+    ("member", &member),
+    ("unscoped", &unscoped),
+  ] {
+    let reads = node_reads(args, &fs_xg.id, &xg_dir, &xg_file).await;
+    assert!(
+      reads
+        .iter()
+        .all(|(_, status)| *status == StatusCode::NOT_FOUND),
+      "{label}: {reads:?}"
+    );
+    let err = GetFilesystemFiles {
+      filesystem: fs_xg.id.clone(),
+      path: String::new(),
+    }
+    .resolve(args)
+    .await
+    .unwrap_err();
+    assert_eq!(err.status, StatusCode::NOT_FOUND, "{label}");
+  }
+  query::filesystem::restore_filesystem(fs_xg.id.clone())
+    .await
+    .unwrap();
+  for (label, args) in [
+    ("admin", &admin),
+    ("member", &member),
+    ("unscoped", &unscoped),
+  ] {
+    let reads = node_reads(args, &fs_xg.id, &xg_dir, &xg_file).await;
+    assert!(
+      reads.iter().all(|(_, status)| *status == StatusCode::OK),
+      "{label}: {reads:?}"
+    );
+  }
+  query::filesystem::delete_filesystem(fs_xg.id.clone())
+    .await
+    .unwrap();
+
   // Cleanup: purge the archived rows, then the active fixtures.
   for f in [&fs_xg, &fs_xd] {
     query::filesystem::delete_filesystem(f.id.clone())
@@ -2667,4 +2821,842 @@ pub(super) async fn archive_visibility_suite() {
   query::encryption_key::delete_encryption_key(key.id.0.clone())
     .await
     .unwrap();
+}
+
+/// A subtree layer wider than half the protocol's bind cap (65,535
+/// parameters): the layer walk binds the folders as two arrays, so
+/// archiving and purging a folder with 32,768 child folders works.
+/// It bound two parameters per folder, and failed (500) as "too
+/// many arguments" on the second layer's read.
+pub(super) async fn wide_subtree_layer_suite() {
+  const WIDTH: i64 = 32_768;
+  let fs = filesystem("wide-layer-fs").await;
+  let top = node(&fs.id, 1, "wide-top", NodeKind::Folder).await;
+  // The children in one statement, on inodes past the counter,
+  // which moves past them.
+  sqlx::query(
+    "WITH counter AS (\
+      UPDATE inode_counters SET last_inode = last_inode + $3 \
+      WHERE filesystem = $1 RETURNING last_inode - $3 AS base\
+    ) \
+    INSERT INTO nodes (id, filesystem, inode, parent, name, kind, \
+      created_at, updated_at) \
+    SELECT gen_random_uuid(), $1, base + i, $2, 'wide-' || i, \
+      'Folder', now(), now() \
+    FROM counter, generate_series(1, $3) AS i",
+  )
+  .bind(crate::db::sql::id_uuid(&fs.id).unwrap())
+  .bind(top.inode as i64)
+  .bind(WIDTH)
+  .execute(crate::db::pool())
+  .await
+  .unwrap();
+
+  let archived =
+    query::node::delete_node(top.id.clone(), &fs.id, None)
+      .await
+      .unwrap();
+  assert_eq!(archived.len() as i64, WIDTH + 1);
+  assert!(archived.iter().all(|node| node.archived.is_some()));
+  let purged = query::node::delete_node(top.id.clone(), &fs.id, None)
+    .await
+    .unwrap();
+  assert_eq!(purged.len() as i64, WIDTH + 1);
+  let left: i64 = sqlx::query_scalar(
+    "SELECT count(*) FROM nodes WHERE filesystem = $1",
+  )
+  .bind(crate::db::sql::id_uuid(&fs.id).unwrap())
+  .fetch_one(crate::db::pool())
+  .await
+  .unwrap();
+  assert_eq!(left, 0);
+  purge_fs(&fs.id).await;
+}
+
+/// The node archive pages its roots before walking their subtrees
+/// (db/query/node.rs list_archived_nodes): every page of one root
+/// carries that root's own descendant counts, in the order of the
+/// full listing, and the descendants are only walked from the
+/// page's roots (the roots CTE ends in the page's LIMIT; it read
+/// and counted every archived subtree before).
+pub(super) async fn archived_node_pages_suite() {
+  let fs = filesystem("archived-pages-fs").await;
+  // pages-a: a folder holding a folder (with a file) and a file;
+  // pages-b: a folder holding a file; pages-c.txt: a lone file.
+  let a = node(&fs.id, 1, "pages-a", NodeKind::Folder).await;
+  let a_sub = node(&fs.id, a.inode, "sub", NodeKind::Folder).await;
+  node(&fs.id, a_sub.inode, "x.txt", NodeKind::File).await;
+  node(&fs.id, a.inode, "y.txt", NodeKind::File).await;
+  let b = node(&fs.id, 1, "pages-b", NodeKind::Folder).await;
+  node(&fs.id, b.inode, "z.txt", NodeKind::File).await;
+  let c = node(&fs.id, 1, "pages-c.txt", NodeKind::File).await;
+  for root in [&a, &b, &c] {
+    query::node::delete_node(root.id.clone(), &fs.id, None)
+      .await
+      .unwrap();
+  }
+
+  let only_fs = || Some(vec![fs.id.clone()]);
+  let summary = |items: Vec<
+    cicada_client::entities::node::ArchivedNodeListItem,
+  >| {
+    items
+      .into_iter()
+      .map(|item| (item.node.name, item.folders, item.files))
+      .collect::<Vec<_>>()
+  };
+  // Newest archive first.
+  let all = summary(
+    query::node::list_archived_nodes(only_fs(), &[], Page::ALL)
+      .await
+      .unwrap(),
+  );
+  assert_eq!(
+    all,
+    vec![
+      (String::from("pages-c.txt"), 0, 0),
+      (String::from("pages-b"), 0, 1),
+      (String::from("pages-a"), 1, 2),
+    ]
+  );
+  for (page, expected) in all.iter().enumerate() {
+    let listed = summary(
+      query::node::list_archived_nodes(
+        only_fs(),
+        &[],
+        Page {
+          limit: 1,
+          page: page as u32,
+        },
+      )
+      .await
+      .unwrap(),
+    );
+    assert_eq!(listed, vec![expected.clone()], "page {page}");
+  }
+  assert!(
+    query::node::list_archived_nodes(
+      only_fs(),
+      &[],
+      Page { limit: 1, page: 3 }
+    )
+    .await
+    .unwrap()
+    .is_empty()
+  );
+  // The terms narrow the roots before the page is cut.
+  assert_eq!(
+    summary(
+      query::node::list_archived_nodes(
+        only_fs(),
+        &[String::from("pages-a")],
+        Page { limit: 1, page: 0 },
+      )
+      .await
+      .unwrap()
+    ),
+    vec![(String::from("pages-a"), 1, 2)]
+  );
+
+  let plan = query::node::explain_list_archived_nodes(
+    only_fs(),
+    &[],
+    Page { limit: 1, page: 0 },
+  )
+  .await
+  .unwrap();
+  let roots = plan
+    .iter()
+    .position(|line| line.trim() == "CTE roots")
+    .expect("a roots CTE");
+  assert!(
+    plan[roots + 1].trim_start().starts_with("->  Limit"),
+    "{}",
+    plan.join("\n")
+  );
+
+  for root in [&a, &b, &c] {
+    query::node::delete_node(root.id.clone(), &fs.id, None)
+      .await
+      .unwrap();
+  }
+  purge_fs(&fs.id).await;
+}
+
+/// Writes change active nodes and secrets only: an archived node or
+/// secret, a node on an archived filesystem and a secret in an
+/// archived environment answer every write but the restore and the
+/// purge with a 400 asking to restore first, and keep their
+/// contents. The resolvers refuse up front; the queries refuse on
+/// the row they lock, which is what holds when the archive lands
+/// between a resolver's read and its write.
+pub(super) async fn archived_write_suite() {
+  use axum::http::StatusCode;
+  use cicada_client::{
+    api::write::{
+      CreateNode, CreateSecret, DeleteNode, RestoreNode,
+      RestoreSecret, RotateNodeEnvelopeKey, RotateSecretEnvelopeKey,
+      UpdateNode, UpdateNodeData, UpdateNodeDataBytes, UpdateSecret,
+      UpdateSecretData,
+    },
+    entities::{
+      CheckpointingMode, node::NodeEntity, secret::SecretEntity,
+    },
+  };
+  use mogh_resolver::Resolve as _;
+
+  let key = seeded_memory_key("awrite-key", 95).await;
+  let admin =
+    write_args(user_client("awrite-admin", true, Vec::new()).await);
+  let environment = async |name: &str| {
+    query::environment::create_environment(CreateEnvironment {
+      parent: None,
+      name: String::from(name),
+      description: String::new(),
+      encryption_key: Some(key.id.clone()),
+    })
+    .await
+    .unwrap()
+    .id
+  };
+  let file = async |filesystem: &cicada_client::entities::filesystem::FilesystemId,
+                    name: &str| {
+    CreateNode {
+      filesystem: filesystem.clone(),
+      parent: 1,
+      name: String::from(name),
+      kind: NodeKind::File,
+      data: Some(String::from("kept")),
+      ..Default::default()
+    }
+    .resolve(&admin)
+    .await
+    .unwrap()
+  };
+  let secret = async |name: &str, environment: &EnvironmentId| {
+    CreateSecret {
+      name: String::from(name),
+      environment: environment.clone(),
+      description: String::new(),
+      data: Some(String::from("kept")),
+      checkpoint_name: None,
+      checkpoint_description: None,
+    }
+    .resolve(&admin)
+    .await
+    .unwrap()
+  };
+
+  let fs = keyed_filesystem("awrite-fs", &key.id).await;
+  let fs_x = keyed_filesystem("awrite-fs-archived", &key.id).await;
+  let env = environment("awrite-env").await;
+  let env_x = environment("awrite-env-archived").await;
+  let f_arch: NodeEntity = file(&fs.id, "awrite-archived.txt").await;
+  let f_carried: NodeEntity =
+    file(&fs_x.id, "awrite-carried.txt").await;
+  let s_arch: SecretEntity = secret("awrite-archived", &env).await;
+  let s_carried: SecretEntity =
+    secret("awrite-carried", &env_x).await;
+
+  query::node::delete_node(f_arch.id.clone(), &fs.id, None)
+    .await
+    .unwrap();
+  query::secret::delete_secret(s_arch.id.0.clone())
+    .await
+    .unwrap();
+  query::filesystem::delete_filesystem(fs_x.id.clone())
+    .await
+    .unwrap();
+  query::environment::delete_environment(env_x.clone())
+    .await
+    .unwrap();
+
+  fn refused<T>(
+    label: &str,
+    result: mogh_error::Result<T>,
+    first: &str,
+  ) {
+    let Err(e) = result else {
+      panic!("{label}: the write went through");
+    };
+    assert_eq!(e.status, StatusCode::BAD_REQUEST, "{label}: {e:#?}");
+    let message = format!("{:#}", e.error);
+    assert!(
+      message.contains(&format!("restore {first} first")),
+      "{label}: {message}"
+    );
+  }
+
+  // ==== the resolvers ====
+
+  for (node, first) in
+    [(&f_arch, "it"), (&f_carried, "the filesystem")]
+  {
+    refused(
+      "UpdateNode (rename)",
+      UpdateNode {
+        id: node.id.clone(),
+        name: Some(String::from("awrite-renamed.txt")),
+        ..Default::default()
+      }
+      .resolve(&admin)
+      .await,
+      first,
+    );
+    refused(
+      "UpdateNode (mode)",
+      UpdateNode {
+        id: node.id.clone(),
+        checkpointing: Some(CheckpointingMode::Disabled),
+        ..Default::default()
+      }
+      .resolve(&admin)
+      .await,
+      first,
+    );
+    refused(
+      "UpdateNodeData",
+      UpdateNodeData {
+        id: node.id.clone(),
+        data: String::from("changed"),
+        ..Default::default()
+      }
+      .resolve(&admin)
+      .await,
+      first,
+    );
+    refused(
+      "RotateNodeEnvelopeKey",
+      RotateNodeEnvelopeKey {
+        id: node.id.clone(),
+        interpolated: false,
+        environments: Vec::new(),
+      }
+      .resolve(&admin)
+      .await,
+      first,
+    );
+  }
+  // The byte writes address active nodes by inode: an archived one
+  // is not found there.
+  let err = UpdateNodeDataBytes {
+    filesystem: fs.id.clone(),
+    inode: f_arch.inode,
+    offset: 0,
+    data: b"changed".to_vec(),
+    ..Default::default()
+  }
+  .resolve(&admin)
+  .await
+  .unwrap_err();
+  assert_eq!(err.status, StatusCode::NOT_FOUND);
+
+  for (secret, first) in
+    [(&s_arch, "it"), (&s_carried, "the environment")]
+  {
+    refused(
+      "UpdateSecret (rename)",
+      UpdateSecret {
+        id: secret.id.clone(),
+        name: Some(String::from("awrite-renamed")),
+        environment: None,
+        description: None,
+      }
+      .resolve(&admin)
+      .await,
+      first,
+    );
+    refused(
+      "UpdateSecret (description)",
+      UpdateSecret {
+        id: secret.id.clone(),
+        name: None,
+        environment: None,
+        description: Some(String::from("changed")),
+      }
+      .resolve(&admin)
+      .await,
+      first,
+    );
+    refused(
+      "UpdateSecretData",
+      UpdateSecretData {
+        id: secret.id.clone(),
+        data: String::from("changed"),
+        checkpoint_name: None,
+        checkpoint_description: None,
+      }
+      .resolve(&admin)
+      .await,
+      first,
+    );
+    refused(
+      "RotateSecretEnvelopeKey",
+      RotateSecretEnvelopeKey {
+        id: secret.id.clone(),
+      }
+      .resolve(&admin)
+      .await,
+      first,
+    );
+  }
+
+  // ==== the queries, as when the archive lands after the read ====
+
+  for (node, filesystem, first) in [
+    (&f_arch, &fs.id, "it"),
+    (&f_carried, &fs_x.id, "the filesystem"),
+  ] {
+    refused(
+      "update_node",
+      query::node::update_node(
+        UpdateNode {
+          id: node.id.clone(),
+          perm: Some(0o600),
+          ..Default::default()
+        },
+        filesystem,
+      )
+      .await,
+      first,
+    );
+    refused(
+      "update_node_data_checkpointed",
+      query::node::update_node_data_checkpointed(
+        node.id.clone(),
+        filesystem,
+        key.id.clone(),
+        encrypted_data("awrite-node"),
+        7,
+        None,
+      )
+      .await,
+      first,
+    );
+    refused(
+      "update_node_envelope",
+      query::node::update_node_envelope(
+        node.id.clone(),
+        key.id.clone(),
+        encrypted_data("awrite-node-envelope"),
+        "",
+      )
+      .await,
+      first,
+    );
+  }
+  for (secret, environment, first) in [
+    (&s_arch, &env, "it"),
+    (&s_carried, &env_x, "the environment"),
+  ] {
+    refused(
+      "update_secret",
+      query::secret::update_secret(
+        UpdateSecret {
+          id: secret.id.clone(),
+          name: None,
+          environment: None,
+          description: Some(String::from("changed")),
+        },
+        environment,
+      )
+      .await,
+      first,
+    );
+    refused(
+      "update_secret_data_checkpointed",
+      query::secret::update_secret_data_checkpointed(
+        secret.id.clone(),
+        environment,
+        key.id.clone(),
+        encrypted_data("awrite-secret"),
+        query::checkpoint::CreateCheckpointQuery {
+          id: checkpoint_id(),
+          target: CheckpointTarget::Secret(secret.id.clone()),
+          name: None,
+          description: None,
+          encryption_key: key.id.clone(),
+          data: encrypted_data("awrite-secret"),
+        },
+      )
+      .await,
+      first,
+    );
+    refused(
+      "update_secret_envelope",
+      query::secret::update_secret_envelope(
+        secret.id.clone(),
+        key.id.clone(),
+        encrypted_data("awrite-secret-envelope"),
+        "",
+      )
+      .await,
+      first,
+    );
+  }
+
+  // Nothing changed: the contents and names are the archived ones.
+  for node in [&f_arch, &f_carried] {
+    let stored = query::node::get_node(&node.id.0).await.unwrap();
+    assert_eq!(stored.name, node.name);
+    assert_eq!(
+      crate::encryption::decrypt_node(
+        stored,
+        &crate::encryption::Interpolation::Disabled
+      )
+      .await
+      .unwrap()
+      .data
+      .as_deref(),
+      Some("kept")
+    );
+  }
+  for secret in [&s_arch, &s_carried] {
+    let stored =
+      query::secret::get_secret(&secret.id.0).await.unwrap();
+    assert_eq!(stored.name, secret.name);
+    assert_eq!(stored.description, "");
+    assert_eq!(
+      crate::encryption::decrypt_secret(stored)
+        .await
+        .unwrap()
+        .data
+        .as_deref(),
+      Some("kept")
+    );
+  }
+
+  // ==== restored, they take writes again ====
+
+  RestoreNode {
+    id: f_arch.id.clone(),
+    interpolated: false,
+    environments: Vec::new(),
+  }
+  .resolve(&admin)
+  .await
+  .unwrap();
+  let written = UpdateNodeData {
+    id: f_arch.id.clone(),
+    data: String::from("changed"),
+    ..Default::default()
+  }
+  .resolve(&admin)
+  .await
+  .unwrap();
+  assert_eq!(written.data.as_deref(), Some("changed"));
+  RestoreSecret {
+    id: s_arch.id.clone(),
+  }
+  .resolve(&admin)
+  .await
+  .unwrap();
+  let written = UpdateSecretData {
+    id: s_arch.id.clone(),
+    data: String::from("changed"),
+    checkpoint_name: None,
+    checkpoint_description: None,
+  }
+  .resolve(&admin)
+  .await
+  .unwrap();
+  assert_eq!(written.data.as_deref(), Some("changed"));
+
+  // The purge stays open to an archived node of an archived
+  // filesystem.
+  DeleteNode {
+    id: f_carried.id.clone(),
+    move_children: None,
+    interpolated: false,
+    environments: Vec::new(),
+  }
+  .resolve(&admin)
+  .await
+  .unwrap();
+  let purged = DeleteNode {
+    id: f_carried.id.clone(),
+    move_children: None,
+    interpolated: false,
+    environments: Vec::new(),
+  }
+  .resolve(&admin)
+  .await
+  .unwrap();
+  assert_eq!(purged.len(), 1);
+  assert_eq!(
+    query::node::get_node(&f_carried.id.0)
+      .await
+      .unwrap_err()
+      .status,
+    StatusCode::NOT_FOUND
+  );
+
+  purge_fs(&fs.id).await;
+  query::filesystem::delete_filesystem(fs_x.id).await.unwrap();
+  purge_env(&env).await;
+  query::environment::delete_environment(env_x).await.unwrap();
+  purge_key(&key.id).await;
+}
+
+/// Permanent deletes take an admin: a policy writer (user or
+/// device) archives and restores filesystems, files and secrets,
+/// but its second delete of an archived one is a 403 (nothing
+/// purged), and its batch deletes leave the archived ids out (the
+/// batch filter contract), archiving the active ones. An admin
+/// purges as before.
+pub(super) async fn purge_gate_suite() {
+  use axum::http::StatusCode;
+  use cicada_client::{
+    api::write::{
+      BatchDeleteFilesystems, BatchDeleteNodes, BatchDeleteSecrets,
+      CreateDevice, DeleteFilesystem, DeleteNode, DeleteSecret,
+      RestoreFilesystem, RestoreNode, RestoreSecret,
+    },
+    entities::{node::NodeId, secret::SecretId},
+  };
+  use mogh_resolver::Resolve as _;
+
+  let admin =
+    write_args(user_client("pgate-admin", true, Vec::new()).await);
+  let writer = write_args(
+    user_client("pgate-writer", false, vec![String::from("pgate")])
+      .await,
+  );
+  let device = write_args(crate::auth::middleware::Client::Device(
+    query::device::create_device(CreateDevice {
+      name: String::from("pgate-device"),
+      public_keys: vec![test_public_key("pgate-device-pk")],
+      enabled: true,
+      groups: vec![String::from("pgate")],
+      cidr_whitelist: Vec::new(),
+      key_max_age_secs: 0,
+    })
+    .await
+    .unwrap(),
+  ));
+
+  let fs = filesystem("pgate-fs").await;
+  let fs_a = filesystem("pgate-fs-a").await;
+  let fs_b = filesystem("pgate-fs-b").await;
+  let env = environment("pgate-env").await;
+  let policy = query::policy::create_policy(CreatePolicy {
+    name: String::from("pgate-policy"),
+    enabled: true,
+    groups: Some(vec![String::from("pgate")]),
+    filesystems: Some(vec![
+      fs.id.clone(),
+      fs_a.id.clone(),
+      fs_b.id.clone(),
+    ]),
+    all_filesystems: false,
+    environments: Some(vec![env.clone()]),
+    all_environments: false,
+    filesystem_write: true,
+    secret_write: true,
+  })
+  .await
+  .unwrap();
+
+  let forbidden = |label: &str, status: Option<StatusCode>| {
+    assert_eq!(status, Some(StatusCode::FORBIDDEN), "{label}");
+  };
+  let node_state = async |id: &NodeId| {
+    query::node::get_node(&id.0)
+      .await
+      .ok()
+      .map(|node| node.archived.is_some())
+  };
+  let secret_state = async |id: &SecretId| {
+    query::secret::get_secret(&id.0)
+      .await
+      .ok()
+      .map(|secret| secret.archived.is_some())
+  };
+  let delete_node = |id: &NodeId| DeleteNode {
+    id: id.clone(),
+    move_children: None,
+    interpolated: false,
+    environments: Vec::new(),
+  };
+
+  // ==== files ====
+
+  let n1 = node(&fs.id, 1, "pgate-1.txt", NodeKind::File).await;
+  let n2 = node(&fs.id, 1, "pgate-2.txt", NodeKind::File).await;
+  let n3 = node(&fs.id, 1, "pgate-3.txt", NodeKind::File).await;
+  // Archive, refused purge (user and device), restore, archive.
+  delete_node(&n1.id).resolve(&writer).await.unwrap();
+  assert_eq!(node_state(&n1.id).await, Some(true));
+  for (label, client) in [("writer", &writer), ("device", &device)] {
+    forbidden(
+      label,
+      delete_node(&n1.id)
+        .resolve(client)
+        .await
+        .err()
+        .map(|e| e.status),
+    );
+  }
+  assert_eq!(node_state(&n1.id).await, Some(true));
+  RestoreNode {
+    id: n1.id.clone(),
+    interpolated: false,
+    environments: Vec::new(),
+  }
+  .resolve(&writer)
+  .await
+  .unwrap();
+  assert_eq!(node_state(&n1.id).await, Some(false));
+  delete_node(&n1.id).resolve(&writer).await.unwrap();
+  // A batch: the active id is archived, the archived one left out.
+  delete_node(&n2.id).resolve(&writer).await.unwrap();
+  let deleted = BatchDeleteNodes {
+    ids: vec![n2.id.clone(), n3.id.clone()],
+    interpolated: false,
+    environments: Vec::new(),
+  }
+  .resolve(&writer)
+  .await
+  .unwrap();
+  assert_eq!(
+    deleted.iter().map(|n| n.id.0.as_str()).collect::<Vec<_>>(),
+    [n3.id.0.as_str()]
+  );
+  for id in [&n1.id, &n2.id, &n3.id] {
+    assert_eq!(node_state(id).await, Some(true));
+  }
+  // An admin purges, single and batch.
+  delete_node(&n1.id).resolve(&admin).await.unwrap();
+  BatchDeleteNodes {
+    ids: vec![n2.id.clone(), n3.id.clone()],
+    interpolated: false,
+    environments: Vec::new(),
+  }
+  .resolve(&admin)
+  .await
+  .unwrap();
+  for id in [&n1.id, &n2.id, &n3.id] {
+    assert_eq!(node_state(id).await, None);
+  }
+
+  // ==== secrets ====
+
+  let secret = async |name: &str| {
+    query::secret::create_secret_without_data(
+      query::secret::CreateSecretQuery {
+        name: String::from(name),
+        environment: env.clone(),
+        description: String::new(),
+      },
+    )
+    .await
+    .unwrap()
+    .id
+  };
+  let s1 = secret("pgate-1").await;
+  let s2 = secret("pgate-2").await;
+  let s3 = secret("pgate-3").await;
+  DeleteSecret { id: s1.clone() }
+    .resolve(&writer)
+    .await
+    .unwrap();
+  forbidden(
+    "secret purge",
+    DeleteSecret { id: s1.clone() }
+      .resolve(&writer)
+      .await
+      .err()
+      .map(|e| e.status),
+  );
+  assert_eq!(secret_state(&s1).await, Some(true));
+  RestoreSecret { id: s1.clone() }
+    .resolve(&writer)
+    .await
+    .unwrap();
+  assert_eq!(secret_state(&s1).await, Some(false));
+  DeleteSecret { id: s2.clone() }
+    .resolve(&writer)
+    .await
+    .unwrap();
+  let deleted = BatchDeleteSecrets {
+    ids: vec![s2.clone(), s3.clone()],
+  }
+  .resolve(&writer)
+  .await
+  .unwrap();
+  assert_eq!(
+    deleted.iter().map(|s| s.id.0.as_str()).collect::<Vec<_>>(),
+    [s3.0.as_str()]
+  );
+  assert_eq!(secret_state(&s2).await, Some(true));
+  assert_eq!(secret_state(&s3).await, Some(true));
+  DeleteSecret { id: s2.clone() }
+    .resolve(&admin)
+    .await
+    .unwrap();
+  assert_eq!(secret_state(&s2).await, None);
+
+  // ==== filesystems ====
+
+  let fs_state =
+    async |id: &cicada_client::entities::filesystem::FilesystemId| {
+      query::filesystem::fetch_any(id)
+        .await
+        .ok()
+        .map(|filesystem| filesystem.archived.is_some())
+    };
+  DeleteFilesystem {
+    id: fs_a.id.clone(),
+  }
+  .resolve(&writer)
+  .await
+  .unwrap();
+  forbidden(
+    "filesystem purge",
+    DeleteFilesystem {
+      id: fs_a.id.clone(),
+    }
+    .resolve(&writer)
+    .await
+    .err()
+    .map(|e| e.status),
+  );
+  assert_eq!(fs_state(&fs_a.id).await, Some(true));
+  RestoreFilesystem {
+    id: fs_a.id.clone(),
+  }
+  .resolve(&writer)
+  .await
+  .unwrap();
+  assert_eq!(fs_state(&fs_a.id).await, Some(false));
+  DeleteFilesystem {
+    id: fs_b.id.clone(),
+  }
+  .resolve(&writer)
+  .await
+  .unwrap();
+  let deleted = BatchDeleteFilesystems {
+    ids: vec![fs_a.id.clone(), fs_b.id.clone()],
+  }
+  .resolve(&writer)
+  .await
+  .unwrap();
+  assert_eq!(
+    deleted.iter().map(|f| f.id.0.as_str()).collect::<Vec<_>>(),
+    [fs_a.id.0.as_str()]
+  );
+  assert_eq!(fs_state(&fs_a.id).await, Some(true));
+  assert_eq!(fs_state(&fs_b.id).await, Some(true));
+  BatchDeleteFilesystems {
+    ids: vec![fs_a.id.clone(), fs_b.id.clone()],
+  }
+  .resolve(&admin)
+  .await
+  .unwrap();
+  assert_eq!(fs_state(&fs_a.id).await, None);
+  assert_eq!(fs_state(&fs_b.id).await, None);
+
+  query::policy::delete_policy(policy.id).await.unwrap();
+  purge_fs(&fs.id).await;
+  purge_env(&env).await;
 }
