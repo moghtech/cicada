@@ -23,7 +23,6 @@ export const Barbican: KeyProviderKindModule = {
         ? "Credential secret file path is required"
         : null,
   },
-  secretFields: ["credential"],
   Fields: BarbicanConnectionFields,
   CredentialFields: ({ form, credentialSource }) =>
     credentialSource === "Database" ? (

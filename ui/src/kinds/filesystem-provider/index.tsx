@@ -1,3 +1,5 @@
+import { TextInput } from "@mantine/core";
+import { type UseFormReturnType } from "@mantine/form";
 import { Types } from "cicada_client";
 import { Cicada } from "./cicada";
 import { Git } from "./git";
@@ -132,6 +134,30 @@ export function endpointDescription(
   return module.localEndpoints && !superAdmin
     ? `${description} Only a super admin can use a local path on the Core host instead.`
     : description;
+}
+
+/** The create form's connection input of a filesystem provider: the
+ * endpoint, labelled and described by the selected kind (with the
+ * local path option a super admin has on kinds allowing one). */
+export function EndpointField({
+  form,
+  superAdmin,
+}: {
+  form: UseFormReturnType<CreateFilesystemProviderValues>;
+  superAdmin: boolean;
+}) {
+  const kind = form.getValues().kind;
+  const labels = kindModule(kind).labels;
+  return (
+    <TextInput
+      {...form.getInputProps("endpoint")}
+      withAsterisk
+      label={labels.endpoint}
+      description={endpointDescription(kind, superAdmin)}
+      placeholder={labels.endpointPlaceholder}
+      key={form.key("endpoint")}
+    />
+  );
 }
 
 /** Merge the module validators, gated on their kind being selected. */

@@ -1,4 +1,5 @@
 import { useRead, useUser } from "@/lib/hooks";
+import { capSearchChars } from "@/lib/search";
 import { ICONS } from "@/lib/icons";
 import {
   spotlight,
@@ -13,18 +14,25 @@ import { useNavigate } from "react-router-dom";
 
 const ITEM_LIMIT = 7;
 
-/** The fewest characters a search term needs: the server ignores
- * shorter terms (no name index serves them), so a query without a
- * longer one finds nothing. */
+/** The fewest letters or digits in a row a search term needs: the
+ * server ignores a term without such a run (its trigram index matches
+ * nothing shorter, nor punctuation), so a query without one finds
+ * nothing. */
 export const MIN_SEARCH_TERM_LENGTH = 3;
 
-/** Whether the server searches the query: it holds a whitespace
- * separated term of at least {@link MIN_SEARCH_TERM_LENGTH}
- * characters. */
+/** A run of {@link MIN_SEARCH_TERM_LENGTH} letters or digits (Core's
+ * `char::is_alphanumeric`: alphabetic or numeric). */
+const SEARCHABLE_RUN = new RegExp(
+  `[\\p{Alphabetic}\\p{N}]{${MIN_SEARCH_TERM_LENGTH},}`,
+  "u",
+);
+
+/** Whether the server searches the query (Core's
+ * `searchable_keyword`): a whitespace separated term holds a run of
+ * {@link MIN_SEARCH_TERM_LENGTH} letters or digits. `---` or `a-b`
+ * search nothing; `db_password` or `v1.2.3` do. */
 export function searchable(query: string) {
-  return query
-    .split(/\s+/)
-    .some((term) => [...term].length >= MIN_SEARCH_TERM_LENGTH);
+  return query.split(/\s+/).some((term) => SEARCHABLE_RUN.test(term));
 }
 
 export function useOmniSearch(): {
@@ -43,7 +51,13 @@ export function useOmniSearch(): {
     [navigate],
   );
 
-  const [search, setSearch] = useState("");
+  const [search, setSearchState] = useState("");
+  // Never over Core's cap on the keyword (256 characters): typing
+  // past it stops, as an input's maxLength would.
+  const setSearch = useCallback(
+    (value: string) => setSearchState(capSearchChars(value)),
+    [],
+  );
   const searchTerms = useMemo(
     () =>
       search

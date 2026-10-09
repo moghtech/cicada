@@ -1,9 +1,11 @@
+import { VAULT_SETTING_INPUTS } from "@/kinds/shared/connections";
 import {
   AUTH_MODE_LABELS,
   type AuthMode,
   type KindAuthModes,
   type ProviderKindLabels,
 } from "@/lib/kind-modules";
+import { VAULT_SETTING_FIELDS, type VaultSettingField } from "@/lib/vault";
 import { Alert } from "@mantine/core";
 import { notifications } from "@mantine/notifications";
 import { type ConfigGroupArgs, InfoRow } from "mogh_ui";
@@ -20,8 +22,10 @@ import { type ReactNode } from "react";
  * endpoint (`authEndpoint`: shown when true, left out when
  * undefined), the auth mode of a kind with auth modes and the
  * credential id, both for admins only where the kind has auth
- * modes (the record is redacted for anyone else). `locked` (why)
- * disables them all, its reason added to each description. */
+ * modes (the record is redacted for anyone else), and a Vault
+ * provider's settings (`vault`, left out for any other kind; the
+ * draft holds `""` for a setting cleared, the api's clear). `locked`
+ * (why) disables them all, its reason added to each description. */
 export function providerConnectionFields<T>({
   labels,
   endpointDescription = labels.endpointDescription,
@@ -30,6 +34,7 @@ export function providerConnectionFields<T>({
   auth,
   mode,
   isAdmin,
+  vault,
   locked,
 }: {
   /** The kind's labels for the draft auth mode. */
@@ -40,6 +45,13 @@ export function providerConnectionFields<T>({
   auth: KindAuthModes | undefined;
   mode: AuthMode;
   isAdmin: boolean;
+  /** A Vault provider's settings: the draft's errors (see
+   * [vaultSettingErrors]), and what a new namespace or KV mount moves
+   * (the provider's mappings, or its keys). */
+  vault?: {
+    errors: Record<VaultSettingField, string | null>;
+    moves: string;
+  };
   /** Why the viewer may not change the connection, if so. */
   locked?: string;
 }): ConfigGroupArgs<T>["fields"] {
@@ -99,6 +111,27 @@ export function providerConnectionFields<T>({
       hidden: !credentialId || (!!auth && !isAdmin),
       disabled,
     },
+    ...(vault &&
+      Object.fromEntries(
+        VAULT_SETTING_FIELDS.map((field) => {
+          const input = VAULT_SETTING_INPUTS[field];
+          return [
+            field,
+            {
+              label: input.label,
+              placeholder: input.placeholder,
+              description: describe(
+                field === "approle_mount"
+                  ? input.description
+                  : `${input.description} ${vault.moves}`,
+              ),
+              type: "string",
+              disabled,
+              error: vault.errors[field],
+            },
+          ];
+        }),
+      )),
   };
   // The page-only `http_warning` row is no field of the record.
   return fields as unknown as ConfigGroupArgs<T>["fields"];

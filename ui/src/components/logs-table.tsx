@@ -39,6 +39,7 @@ import {
   targetLabel,
   targetLink,
 } from "@/lib/log";
+import { SCROLLING_PILLS } from "@/lib/form";
 
 /** The environments the record concerns, under the target: a
  * secret's environment, an interpolated file read's environments
@@ -156,15 +157,7 @@ const useFilterList = (key: string, url: boolean) =>
 const useFilterValue = (key: string, url: boolean) =>
   useFilter(key, url, VALUE_CODEC);
 
-const MULTI_SELECT_STYLES = {
-  pillsList: {
-    flexWrap: "nowrap" as const,
-    overflowX: "auto" as const,
-    scrollbarWidth: "none" as const,
-  },
-  pill: { flexShrink: 0 },
-  inputField: { width: 160 },
-};
+const MULTI_SELECT_STYLES = { ...SCROLLING_PILLS, inputField: { width: 160 } };
 
 /**
  * Pin the listing to one resource, or one operation. The lock is
@@ -333,6 +326,10 @@ export function LogsTable({
         tableKey={tableKey}
         mah={mah}
         data={data ?? []}
+        // Keyed by record: the listing polls and new records shift
+        // the rows, which must not hand a row's cells (an open
+        // tooltip) to another record.
+        getRowId={(log) => log.id}
         {...tableSortProps}
         columns={[
           {

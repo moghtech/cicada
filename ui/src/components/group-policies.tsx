@@ -78,6 +78,13 @@ export function GroupPoliciesSection({
         <DataTable
           tableKey={tableKey}
           data={rows}
+          // Keyed by policy / group: a policy change reorders the
+          // rows, and each row's grants are its own components.
+          getRowId={(row) =>
+            row.kind === "Policy"
+              ? `policy:${row.policy.id}`
+              : `implied:${row.group.name}`
+          }
           columns={[
             {
               header: "Policy",

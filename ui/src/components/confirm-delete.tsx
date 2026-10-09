@@ -1,7 +1,8 @@
 import { ActionIcon, Button, Flex, Modal, Text } from "@mantine/core";
 import { useDisclosure } from "@mantine/hooks";
 import { Trash2 } from "lucide-react";
-import { ReactNode, useRef } from "react";
+import { useSingleFlight } from "mogh_ui";
+import { ReactNode } from "react";
 
 /** Control the modal externally (eg. from a context menu): no trigger
  * button renders, and the types require `onClose` alongside `opened`;
@@ -41,19 +42,12 @@ const ConfirmDelete = ({
   const close = controlled ? (onClose ?? (() => {})) : internalClose;
   const formatted_et = entityType ? ` ${entityType}` : "";
   // One delete at a time: a second press before `loading` shows
-  // would send it twice, and a second delete purges an archived row
-  // (as ConfirmSave guards its save).
-  const inFlight = useRef(false);
-  const confirm = () => {
-    if (inFlight.current) return;
-    inFlight.current = true;
+  // would send it twice, and a second delete purges an archived row.
+  const confirm = useSingleFlight(() =>
     onConfirm()
       .then(close)
-      .catch((err) => console.error(err))
-      .finally(() => {
-        inFlight.current = false;
-      });
-  };
+      .catch((err) => console.error(err)),
+  );
   return (
     <>
       <Modal
@@ -83,7 +77,13 @@ const ConfirmDelete = ({
         </Flex>
       </Modal>
       {controlled ? null : iconOnly ? (
-        <ActionIcon disabled={disabled} onClick={open} size="xl">
+        <ActionIcon
+          disabled={disabled}
+          onClick={open}
+          size="xl"
+          // Its name, as the full button's text would read.
+          aria-label={`${action}${formatted_et}`}
+        >
           <Trash2 size="1.3rem" />
         </ActionIcon>
       ) : (

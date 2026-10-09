@@ -6,24 +6,83 @@ import {
   Text,
   Tooltip,
 } from "@mantine/core";
-import { useDisclosure, useLocalStorage } from "@mantine/hooks";
+import { useDraft } from "@/lib/drafts";
+import { useDisclosure } from "@mantine/hooks";
 import { Plus, X } from "lucide-react";
-import { useShiftKeyListener } from "mogh_ui";
+import { HoldOpen, useHoldOpen, useShiftKeyListener } from "mogh_ui";
 import { type ReactNode } from "react";
 
 /**
- * A create form in a popover, with its in-progress values persisted:
- * the dropdown unmounts on close, so the draft lives here (in
- * localStorage under `draftKey`) and is restored when reopened. A
- * form holding secret material strips it from what it saves.
+ * A create form in a popover, opened by a button labelled `label`.
+ * While the form shows a value only once (mogh_ui's `RevealOnce` with
+ * `confirmSaved`, eg. a new secret), the popover holds open
+ * (`HoldOpen`): neither a click outside, Escape nor its button closes
+ * it, only the form's own Done.
+ */
+export function CreatePopover({
+  label,
+  width = 500,
+  shortcut = true,
+  scroll = true,
+  children,
+}: {
+  /** The button opening the form, eg. "Create Provider". */
+  label: string;
+  width?: number;
+  /** Shift+N opens the form; off on a page where another create
+   * button holds the shortcut. */
+  shortcut?: boolean;
+  /** The dropdown scrolls when the form outgrows it. */
+  scroll?: boolean;
+  children: (close: () => void) => ReactNode;
+}) {
+  const [opened, { open, close, toggle }] = useDisclosure(false);
+  const { held, setHeld } = useHoldOpen();
+  useShiftKeyListener("N", () => shortcut && open());
+  return (
+    <Popover
+      opened={opened}
+      position="bottom-start"
+      offset={16}
+      width={String(width)}
+      onChange={toggle}
+      closeOnClickOutside={!held}
+      closeOnEscape={!held}
+      trapFocus
+    >
+      <Popover.Target>
+        <Button
+          onClick={held ? open : toggle}
+          leftSection={<Plus size="1rem" />}
+        >
+          {label}
+        </Button>
+      </Popover.Target>
+      <Popover.Dropdown
+        p="1rem"
+        mah="calc(100vh - 300px)"
+        style={scroll ? { overflowY: "auto" } : undefined}
+      >
+        <HoldOpen.Provider value={setHeld}>{children(close)}</HoldOpen.Provider>
+      </Popover.Dropdown>
+    </Popover>
+  );
+}
+
+/**
+ * A create form in a popover (`CreatePopover`), with its in-progress
+ * values persisted: the dropdown unmounts on close, so the draft
+ * lives here (the signed in user's draft `draftKey`, `lib/drafts.ts`)
+ * and is restored when reopened. A form holding secret material
+ * strips it from what it saves.
  */
 export default function CreateDraftPopover<D>({
   label,
-  width = 500,
+  width,
   draftKey,
   emptyDraft,
-  shortcut = true,
-  scroll = true,
+  shortcut,
+  scroll,
   children,
 }: {
   /** The button opening the form, eg. "Create Provider". */
@@ -42,35 +101,16 @@ export default function CreateDraftPopover<D>({
     setDraft: (draft: D) => void;
   }) => ReactNode;
 }) {
-  const [opened, { open, close, toggle }] = useDisclosure(false);
-  useShiftKeyListener("N", () => shortcut && open());
-  const [draft, setDraft] = useLocalStorage<D>({
-    key: draftKey,
-    defaultValue: emptyDraft,
-    getInitialValueInEffect: false,
-  });
+  const [draft, setDraft] = useDraft<D>(draftKey, emptyDraft);
   return (
-    <Popover
-      opened={opened}
-      position="bottom-start"
-      offset={16}
-      width={String(width)}
-      onChange={toggle}
-      trapFocus
+    <CreatePopover
+      label={label}
+      width={width}
+      shortcut={shortcut}
+      scroll={scroll}
     >
-      <Popover.Target>
-        <Button onClick={toggle} leftSection={<Plus size="1rem" />}>
-          {label}
-        </Button>
-      </Popover.Target>
-      <Popover.Dropdown
-        p="1rem"
-        mah="calc(100vh - 300px)"
-        style={scroll ? { overflowY: "auto" } : undefined}
-      >
-        {children({ close, draft, setDraft })}
-      </Popover.Dropdown>
-    </Popover>
+      {(close) => children({ close, draft, setDraft })}
+    </CreatePopover>
   );
 }
 

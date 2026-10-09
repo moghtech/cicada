@@ -1,4 +1,9 @@
-import { useInvalidate, useRead, useWrite } from "@/lib/hooks";
+import {
+  requestErrorMessage,
+  useInvalidate,
+  useRead,
+  useWrite,
+} from "@/lib/hooks";
 import {
   Button,
   Center,
@@ -31,11 +36,16 @@ export default function EditSecretModal({
   const [opened, { open, close }] = useDisclosure(false);
   const inv = useInvalidate();
 
-  const { data: secret, isPending } = useRead(
-    "GetSecret",
-    { id },
-    { enabled: opened },
-  );
+  const {
+    data: secret,
+    isPending,
+    error,
+  } = useRead("GetSecret", { id }, { enabled: opened });
+  // A failed read (the environment's key not loaded after a restart,
+  // a 403, a 502) is no empty secret: never an empty editor in its
+  // place, which a writer could save over the real value. (A failed
+  // refetch keeps the value already loaded.)
+  const loadError = secret === undefined ? error : null;
 
   const [edited, setEdited] = useState<string | undefined>(undefined);
 
@@ -76,15 +86,22 @@ export default function EditSecretModal({
           </Center>
         ) : (
           <Stack>
-            <Textarea
-              value={edited ?? secret?.data ?? ""}
-              onChange={(e) => setEdited(e.target.value)}
-              placeholder={write ? "Input data..." : "No data"}
-              resize="vertical"
-              readOnly={!write}
-              styles={{ input: { minHeight: 200, fontFamily: "monospace" } }}
-            />
-            {write && (
+            {loadError ? (
+              <Text c="red" fz="sm">
+                {requestErrorMessage(loadError, "Failed to read the secret.")}
+              </Text>
+            ) : (
+              <Textarea
+                value={edited ?? secret?.data ?? ""}
+                onChange={(e) => setEdited(e.target.value)}
+                placeholder={write ? "Input data..." : "No data"}
+                resize="vertical"
+                readOnly={!write}
+                aria-label={`${name} data`}
+                styles={{ input: { minHeight: 200, fontFamily: "monospace" } }}
+              />
+            )}
+            {write && !loadError && (
               <Button
                 leftSection={<ICONS.Save size="1rem" />}
                 onClick={() =>

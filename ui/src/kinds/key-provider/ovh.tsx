@@ -53,7 +53,6 @@ export const OvhKms: KeyProviderKindModule = {
         ? "Certificate key requires a certificate path"
         : null,
   },
-  secretFields: ["credential", "certificate", "certificate_key"],
   Fields: ({ form }) => (
     <>
       <TextInput

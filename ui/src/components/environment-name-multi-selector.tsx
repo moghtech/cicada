@@ -1,6 +1,7 @@
 import { useRead, useSelectorSearch } from "@/lib/hooks";
 import { TagsInput, TagsInputProps } from "@mantine/core";
 import { useState } from "react";
+import { SCROLLING_PILLS } from "@/lib/form";
 
 export interface EnvironmentNameMultiSelectorProps extends Omit<
   TagsInputProps,
@@ -25,15 +26,7 @@ export default function EnvironmentNameMultiSelector(
       // again against the un-debounced input would flash empty.
       filter={({ options }) => options}
       maw={400}
-      styles={{
-        pillsList: {
-          flexWrap: "nowrap",
-          overflowX: "auto",
-          scrollbarWidth: "none",
-        },
-        pill: { flexShrink: 0 },
-        inputField: { maxWidth: 140 },
-      }}
+      styles={{ ...SCROLLING_PILLS, inputField: { maxWidth: 140 } }}
       searchValue={search}
       onSearchChange={(search) => setSearch(search)}
       clearable

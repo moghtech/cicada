@@ -1,4 +1,5 @@
 import { TextInput } from "@mantine/core";
+import { vaultLocationError } from "@/kinds/shared/connections";
 import type { EncryptionKeyKindModule } from ".";
 
 /** Everything HashiCorp Vault / OpenBao specific about an External
@@ -11,19 +12,17 @@ export const Vault: EncryptionKeyKindModule = {
     path: "",
   },
   validate: {
-    path: (path) => {
+    path: (path, _, provider) => {
       const trimmed = path?.trim().replace(/^\/+|\/+$/g, "") ?? "";
       if (!trimmed) return "KV path is required for keys on a Vault provider";
-      if (!trimmed.includes("/")) {
+      // Core's rule: it stays under its mount, like a secret mapping's
+      // path.
+      const location = vaultLocationError(trimmed);
+      if (location) return location;
+      // Under the provider's KV mount the path is the location under
+      // it; without one, its first segment names the mount.
+      if (!provider?.kv_mount && !trimmed.includes("/")) {
         return "KV path needs the full location of the key secret (mount/sub/path)";
-      }
-      if (
-        /[%?#]/.test(trimmed) ||
-        trimmed
-          .split("/")
-          .some((part) => !part || part === "." || part === "..")
-      ) {
-        return "KV path must stay under its mount: no empty, '.' or '..' components, '%', '?' or '#'";
       }
       return null;
     },
@@ -37,7 +36,7 @@ export const Vault: EncryptionKeyKindModule = {
       withAsterisk
       label="KV Path"
       placeholder="secret/cicada/master-key"
-      description="The KV v2 location to hold the key. An existing key secret there is loaded instead; any other secret there is never written over."
+      description="The KV v2 location to hold the key: mount/sub/path, or sub/path under the provider's KV mount. An existing key secret there is loaded instead; any other secret there is never written over."
       key={form.key("path")}
     />
   ),

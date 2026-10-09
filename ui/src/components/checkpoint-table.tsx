@@ -44,6 +44,8 @@ export default function CheckpointTable({
         tableKey="checkpoints-table-v2"
         mah="max(250px, calc(100vh - 880px))"
         data={data ?? []}
+        // Keyed by checkpoint: a new one (every save) shifts the rows.
+        getRowId={(checkpoint) => checkpoint.id}
         {...tableSortProps}
         columns={[
           {

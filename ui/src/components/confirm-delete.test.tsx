@@ -33,4 +33,17 @@ describe("ConfirmDelete", () => {
     );
     expect(onConfirm).toHaveBeenCalledTimes(2);
   });
+
+  it("names its icon-only button as the full button would read", () => {
+    renderApp(
+      <ConfirmDelete
+        entityType="Secret"
+        name="TOKEN"
+        onConfirm={async () => {}}
+        iconOnly
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Delete Secret" }));
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+  });
 });

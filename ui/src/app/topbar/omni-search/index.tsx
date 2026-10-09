@@ -17,6 +17,7 @@ export default function OmniSearch() {
         onClick={() => spotlight.open()}
         hiddenFrom="lg"
         size="xl"
+        aria-label="Search"
       >
         <ICONS.Search size="1.3rem" />
       </ActionIcon>
@@ -75,7 +76,8 @@ export function OmniSearchSpotlight() {
       <Spotlight.ActionsList>
         {tooShort && (
           <Text c="dimmed" size="sm" px="md" py="xs">
-            Type at least {MIN_SEARCH_TERM_LENGTH} characters to search.
+            Type at least {MIN_SEARCH_TERM_LENGTH} letters or digits in a row to
+            search.
           </Text>
         )}
         {actions.map((group) => (

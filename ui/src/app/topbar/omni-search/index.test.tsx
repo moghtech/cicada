@@ -8,7 +8,9 @@ const mocks = vi.hoisted(() => ({
   read: vi.fn<(type: string, params: unknown) => Promise<unknown>>(),
 }));
 
-vi.mock("mogh_auth_client", async () => ({
+vi.mock("mogh_auth_client", async (importOriginal) => ({
+  // The real module (isTokenRefusal, ...), with a fake store.
+  ...(await importOriginal<typeof import("mogh_auth_client")>()),
   LOGIN_TOKENS: (await import("@/test/login-tokens")).fakeLoginTokens(),
 }));
 vi.mock("cicada_client", async (importOriginal) => {
@@ -49,6 +51,9 @@ async function closeAndReopen() {
   return screen.findByPlaceholderText("search...");
 }
 
+/** The hint for a query the server would not search. */
+const TOO_SHORT = "Type at least 3 letters or digits in a row to search.";
+
 describe("OmniSearch", () => {
   it("opens no search of its own, however many buttons the topbar shows", async () => {
     mocks.read.mockResolvedValue([]);
@@ -60,6 +65,14 @@ describe("OmniSearch", () => {
     );
     act(() => spotlight.open());
     expect(screen.queryAllByPlaceholderText("search...")).toHaveLength(0);
+  });
+
+  it("names the small screen's icon button", () => {
+    renderApp(<OmniSearch />);
+    // The icon-only button (below lg) next to the labelled one.
+    expect(
+      screen.getByRole("button", { name: "Search", hidden: true }),
+    ).toBeInTheDocument();
   });
 
   it("reads the filesystems only to name the files a search found", async () => {
@@ -128,11 +141,11 @@ describe("OmniSearch", () => {
     renderApp(<OmniSearchSpotlight />);
     act(() => spotlight.open());
     const input = await screen.findByPlaceholderText("search...");
-    for (const value of ["ab", "ab cd", " a b "]) {
+    // Core searches a term only by a run of 3 letters or digits:
+    // punctuation alone, or split runs, find nothing.
+    for (const value of ["ab", "ab cd", " a b ", "---", "a-b", "ab.cd"]) {
       fireEvent.change(input, { target: { value } });
-      expect(
-        await screen.findByText("Type at least 3 characters to search."),
-      ).toBeInTheDocument();
+      expect(await screen.findByText(TOO_SHORT)).toBeInTheDocument();
       // Past the debounce: still nothing sent.
       await act(() => new Promise((resolve) => setTimeout(resolve, 300)));
       expect(mocks.read).not.toHaveBeenCalledWith("Search", expect.anything());
@@ -142,9 +155,28 @@ describe("OmniSearch", () => {
     await waitFor(() =>
       expect(mocks.read).toHaveBeenCalledWith("Search", { keyword: "ab cde" }),
     );
-    expect(
-      screen.queryByText("Type at least 3 characters to search."),
-    ).not.toBeInTheDocument();
+    expect(screen.queryByText(TOO_SHORT)).not.toBeInTheDocument();
+    // A run inside punctuation searches too.
+    fireEvent.change(input, { target: { value: "--- db_password" } });
+    await waitFor(() =>
+      expect(mocks.read).toHaveBeenCalledWith("Search", {
+        keyword: "--- db_password",
+      }),
+    );
+  });
+
+  it("never sends more than Core's 256 characters", async () => {
+    mocks.read.mockResolvedValue([]);
+    renderApp(<OmniSearchSpotlight />);
+    act(() => spotlight.open());
+    const input = await screen.findByPlaceholderText("search...");
+    fireEvent.change(input, { target: { value: "é".repeat(300) } });
+    expect(input).toHaveValue("é".repeat(256));
+    await waitFor(() =>
+      expect(mocks.read).toHaveBeenCalledWith("Search", {
+        keyword: "é".repeat(256),
+      }),
+    );
   });
 
   it("clears the query on close unless switched off, remembering the choice", async () => {

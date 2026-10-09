@@ -14,6 +14,7 @@ import {
   type ProviderKindLabels,
 } from "@/lib/kind-modules";
 import { validateRemoteEnvironmentRef } from "@/lib/environment";
+import { vaultLocationError } from "@/kinds/shared/connections";
 
 /** All create form values are strings, except the selected kind
  * and credential source. Kind specific fields are listed
@@ -26,6 +27,11 @@ export type CreateSecretProviderValues = {
   endpoint: string;
   auth_endpoint: string;
   credential_id: string;
+  /** Vault only (sent for no other kind): the provider's Vault
+   * settings, empty when unset. */
+  namespace: string;
+  kv_mount: string;
+  approle_mount: string;
   /** Kinds with auth modes (Cicada): how the provider authenticates,
    * which decides whether `credential_id` is sent. */
   auth_mode: AuthMode;
@@ -136,11 +142,14 @@ export function takesField(
 }
 
 /** Labels for a secret mapping's `path` input. What the path means
- * depends on the provider kind (unknown until one is selected)
- * and the mapping mode. */
+ * depends on the provider kind (unknown until one is selected),
+ * the mapping mode, and a Vault provider's `kvMount`: under one, the
+ * path is the location under that mount, which a Path mode mapping
+ * may leave empty (its names directly under the mount). */
 export function mappingPathInput(
   kind: Types.SecretProviderKind | undefined,
   mode: Types.SecretMappingMode,
+  kvMount?: string | null,
 ): {
   label: string;
   placeholder: string;
@@ -150,6 +159,16 @@ export function mappingPathInput(
   const map = mode === Types.SecretMappingMode.Map;
   switch (kind) {
     case Types.SecretProviderKind.Vault:
+      if (kvMount) {
+        return {
+          label: "KV Path",
+          placeholder: map ? "path/to/map-secret" : "path/to/folder",
+          description: map
+            ? `The KV v2 secret holding the name -> value map, under the KV mount ${kvMount}`
+            : `Each name is read at this location under the KV mount ${kvMount}: path/{name}. Empty: the names directly under the mount`,
+          required: map,
+        };
+      }
       return {
         label: "KV Path",
         placeholder: map ? "mount/path/to/map-secret" : "mount/path/to/folder",
@@ -194,18 +213,32 @@ export function mappingPathInput(
 }
 
 /** Validate a secret mapping's `path` against the provider kind
- * and mode, matching the server's requirements. */
+ * and mode, matching the server's requirements. Under a Vault
+ * provider's `kvMount` the path is the location under that mount
+ * (see [mappingPathInput]); without one, its first segment names the
+ * mount. */
 export function validateMappingPath(
   path: string,
   kind: Types.SecretProviderKind | undefined,
   mode: Types.SecretMappingMode,
+  kvMount?: string | null,
 ): string | null {
   const map = mode === Types.SecretMappingMode.Map;
   switch (kind) {
     case Types.SecretProviderKind.Vault: {
       const trimmed = path?.trim().replace(/^\/+|\/+$/g, "") ?? "";
-      if (!trimmed) return "KV path is required for Vault providers";
-      if (map && !trimmed.includes("/")) {
+      if (!trimmed) {
+        // Under a KV mount a Path mode mapping may read the names
+        // directly under it; a map is a secret at a location.
+        return kvMount && !map
+          ? null
+          : "KV path is required for Vault providers";
+      }
+      // Core's rule (it refuses the rest with this message): the path
+      // reaches the KV url and must stay under its mount.
+      const location = vaultLocationError(trimmed);
+      if (location) return location;
+      if (map && !kvMount && !trimmed.includes("/")) {
         return "Map mode needs the full location of the map secret (mount/sub/path)";
       }
       return null;

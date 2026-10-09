@@ -2,6 +2,7 @@ import { useRead, useSelectorSearch } from "@/lib/hooks";
 import { MultiSelect, MultiSelectProps } from "@mantine/core";
 import { Types } from "cicada_client";
 import { useEffect, useState } from "react";
+import { SCROLLING_PILLS } from "@/lib/form";
 
 export type IdMultiSelectorType =
   "Device" | "Environment" | "Filesystem" | "OnboardingKey" | "User";
@@ -116,12 +117,7 @@ export default function IdMultiSelector({
       // again against the un-debounced input would flash empty.
       filter={({ options }) => options}
       styles={{
-        pillsList: {
-          flexWrap: "nowrap",
-          overflowX: "auto",
-          scrollbarWidth: "none",
-        },
-        pill: { flexShrink: 0 },
+        ...SCROLLING_PILLS,
         inputField: { width: resource.inputWidth },
       }}
       searchable

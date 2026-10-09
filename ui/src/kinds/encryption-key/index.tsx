@@ -12,6 +12,18 @@ export type CreateEncryptionKeyValues = Record<string, string> & {
   kind: Types.EncryptionKeyKind;
 };
 
+/** What a module's validators know of the selected key provider
+ * beyond its kind: a Vault provider's KV mount, under which the key's
+ * `path` is the location. */
+export type KeyProviderSettings = Pick<Types.KeyProviderRecord, "kv_mount">;
+
+/** A provider kind specific field's validator. */
+type KindValidator = (
+  value: string,
+  values: CreateEncryptionKeyValues,
+  provider?: KeyProviderSettings,
+) => string | null;
+
 /** Everything the frontend needs to support External keys on one
  * key provider kind beyond the shared name / kind / key / provider
  * fields. The KMS connection and credential live on the key
@@ -28,13 +40,10 @@ export interface EncryptionKeyKindModule {
    * the kinds that have one (Vault's KV location), listed here
    * like any other. */
   initialValues: Record<string, string>;
-  /** Validators for the provider kind specific fields.
-   * Only run while an External key on this provider kind is
-   * being created. */
-  validate: Record<
-    string,
-    (value: string, values: CreateEncryptionKeyValues) => string | null
-  >;
+  /** Validators for the provider kind specific fields, given the
+   * selected provider's settings. Only run while an External key on
+   * this provider kind is being created. */
+  validate: Record<string, KindValidator>;
   /** Inputs rendered below the provider selector while selected. */
   Fields?: (props: {
     form: UseFormReturnType<CreateEncryptionKeyValues>;
@@ -136,11 +145,22 @@ export function kindInitialValues(): Record<string, string> {
   );
 }
 
-/** The validators of the selected provider kind's module; none
- * while no External key on a known provider kind is being
- * created. */
+/** The validators of the selected provider kind's module, given the
+ * selected `provider`'s settings; none while no External key on a
+ * known provider kind is being created. */
 export function kindValidators(
   providerKind: Types.KeyProviderKind | undefined,
-): EncryptionKeyKindModule["validate"] {
-  return providerModule(providerKind)?.validate ?? {};
+  provider?: KeyProviderSettings,
+): Record<
+  string,
+  (value: string, values: CreateEncryptionKeyValues) => string | null
+> {
+  const validate = providerModule(providerKind)?.validate ?? {};
+  return Object.fromEntries(
+    Object.entries(validate).map(([field, check]) => [
+      field,
+      (value: string, values: CreateEncryptionKeyValues) =>
+        check(value, values, provider),
+    ]),
+  );
 }

@@ -1,6 +1,7 @@
 import { useRead, useSelectorSearch } from "@/lib/hooks";
 import { TagsInput, TagsInputProps } from "@mantine/core";
 import { useState } from "react";
+import { SCROLLING_PILLS } from "@/lib/form";
 
 export interface GroupMultiSelectorProps extends Omit<TagsInputProps, "data"> {}
 
@@ -19,15 +20,7 @@ export default function GroupMultiSelector(props: GroupMultiSelectorProps) {
       // Options are already narrowed by the server; filtering them
       // again against the un-debounced input would flash empty.
       filter={({ options }) => options}
-      styles={{
-        pillsList: {
-          flexWrap: "nowrap",
-          overflowX: "auto",
-          scrollbarWidth: "none",
-        },
-        pill: { flexShrink: 0 },
-        inputField: { width: 160 },
-      }}
+      styles={{ ...SCROLLING_PILLS, inputField: { width: 160 } }}
       searchValue={search}
       onSearchChange={(search) => setSearch(search)}
       clearable

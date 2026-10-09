@@ -18,6 +18,7 @@ import {
 } from "@mantine/core";
 import { notifications } from "@mantine/notifications";
 import { Types } from "cicada_client";
+import { useSingleFlight } from "mogh_ui";
 import {
   Dispatch,
   MouseEvent,
@@ -31,7 +32,10 @@ import {
 /** Suggest a copy name with ` (copy)` inserted before the file extension
  * (`config.toml` -> `config (copy).toml`), numbered to avoid
  * collisions with `siblings`. */
-function copyName(node: Types.NodeListItem, siblings: Types.NodeListItem[]) {
+export function copyName(
+  node: Types.NodeListItem,
+  siblings: Types.NodeListItem[],
+) {
   const dot =
     node.kind === Types.NodeKind.File ? node.name.lastIndexOf(".") : -1;
   const stem = dot > 0 ? node.name.slice(0, dot) : node.name;
@@ -158,19 +162,14 @@ function NodeContextMenu({
     input.setSelectionRange(cursor, cursor);
   }, [mode]);
 
-  // Ref guard: a second Enter / click can land before React re-renders
-  // with the disabled/loading flags set.
-  const inFlight = useRef(false);
+  // One request at a time, the rename / copy and the move alike: a
+  // second Enter / click can land before React re-renders with the
+  // disabled / loading flags set.
+  const oneAtATime = useSingleFlight((task: () => Promise<void>) => task());
 
   const submit = async () => {
     if (!state || !state.input) return;
-    if (inFlight.current) return;
-    inFlight.current = true;
-    try {
-      await submitInner(state);
-    } finally {
-      inFlight.current = false;
-    }
+    await oneAtATime(() => submitInner(state));
   };
 
   const submitInner = async (state: NodeContextMenuState) => {
@@ -199,20 +198,19 @@ function NodeContextMenu({
 
   const moveTo = async (parent: number) => {
     if (!state || parent === state.node.parent) return;
-    if (inFlight.current) return;
-    inFlight.current = true;
-    try {
-      await moveNode({
-        id: state.node.id,
-        filesystem: state.node.filesystem,
-        parent,
-      });
-      setState(null);
-    } catch {
-      // Notified by useWrite. Keep the menu open to pick another location.
-    } finally {
-      inFlight.current = false;
-    }
+    await oneAtATime(async () => {
+      try {
+        await moveNode({
+          id: state.node.id,
+          filesystem: state.node.filesystem,
+          parent,
+        });
+        setState(null);
+      } catch {
+        // Notified by useWrite. Keep the menu open to pick another
+        // location.
+      }
+    });
   };
 
   return (
@@ -360,6 +358,7 @@ function NodeContextMenu({
                   size="lg"
                   onClick={submit}
                   loading={pending}
+                  aria-label="Save name"
                 >
                   <ICONS.Save size="1rem" />
                 </ActionIcon>

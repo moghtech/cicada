@@ -1,7 +1,7 @@
 import { Types } from "cicada_client";
 import { type SecretProviderKindModule } from ".";
-import { apiKeyIdError, CICADA_AUTH, cicadaEndpointError } from "@/lib/cicada";
-import { CicadaAddressField } from "@/kinds/shared/connections";
+import { apiKeyIdError, cicadaEndpointError } from "@/lib/cicada";
+import { CICADA_AUTH, CicadaAddressField } from "@/kinds/shared/connections";
 
 /** Everything Cicada (another Cicada Core) specific in the
  * frontend: create form fields + validation. The provider

@@ -1,85 +1,37 @@
 import { ICONS } from "@/lib/icons";
-import {
-  Badge,
-  Center,
-  HoverCard,
-  Select,
-  SelectProps,
-  Text,
-} from "@mantine/core";
 import { Types } from "cicada_client";
+import { ModeSelector, type ModeSelectorProps } from "./mode-selector";
 
-const LABELS = {
+const MODES = Object.values(Types.InterpolationMode);
+
+/** What each mode's references look like. */
+const LABELS: Record<Types.InterpolationMode, string> = {
   Inherit: "Inherit",
   Brackets: "Brackets: [[SECRET]]",
   CurlyBrackets: "Curly Brackets: {{SECRET}}",
   EnvVar: "Env Var: ${SECRET}",
   Disabled: "Disabled",
 };
-const INHERIT_LABELS = {
-  Inherit: "Inherit",
+
+/** The reference alone, after "Inherit: ". */
+const INHERIT_LABELS: Partial<Record<Types.InterpolationMode, string>> = {
   Brackets: "[[SECRET]]",
   CurlyBrackets: "{{SECRET}}",
   EnvVar: "${SECRET}",
-  Disabled: "Disabled",
 };
 
-const ALL = Object.values(Types.InterpolationMode).map((mode) => ({
-  label: LABELS[mode],
-  value: mode,
-}));
-const EXCLUDE_INHERIT = ALL.filter(
-  (mode) => mode.value !== Types.InterpolationMode.Inherit,
-);
-
-export interface InterpolationModeSelectorProps extends Omit<
-  Omit<SelectProps, "data">,
-  "onChange"
-> {
-  excludeInherit?: boolean;
-  inherit?: Types.InterpolationMode;
-  onChange?: (interpolation: Types.InterpolationMode) => void;
-}
-
-export default function InterpolationModeSelector({
-  excludeInherit,
-  inherit,
-  onChange,
-  ...props
-}: InterpolationModeSelectorProps) {
+/** A file's or filesystem's interpolation mode ([ModeSelector]). */
+export default function InterpolationModeSelector(
+  props: ModeSelectorProps<Types.InterpolationMode>,
+) {
   return (
-    <Select
-      leftSection={
-        <HoverCard position="bottom-start" offset={12}>
-          <HoverCard.Target>
-            <Badge px="0.15rem" py="0.1rem">
-              <Center>
-                <ICONS.Interpolation size="1rem" />
-              </Center>
-            </Badge>
-          </HoverCard.Target>
-          <HoverCard.Dropdown>
-            <Text>Interpolation mode</Text>
-          </HoverCard.Dropdown>
-        </HoverCard>
-      }
-      data={
-        excludeInherit
-          ? EXCLUDE_INHERIT
-          : ALL.map((mode) =>
-              mode.value === Types.InterpolationMode.Inherit
-                ? {
-                    label: inherit
-                      ? "Inherit: " + INHERIT_LABELS[inherit]
-                      : "Inherit",
-                    value: Types.InterpolationMode.Inherit,
-                  }
-                : mode,
-            )
-      }
-      onChange={(value) =>
-        value && onChange?.(value as Types.InterpolationMode)
-      }
+    <ModeSelector
+      modes={MODES}
+      inheritMode={Types.InterpolationMode.Inherit}
+      labels={LABELS}
+      inheritLabels={INHERIT_LABELS}
+      icon={<ICONS.Interpolation size="1rem" />}
+      title="Interpolation mode"
       {...props}
     />
   );

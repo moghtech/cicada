@@ -1,12 +1,8 @@
 import { PasswordInput, TextInput } from "@mantine/core";
-import { type KeyProviderKindModule } from ".";
-import {
-  apiKeyIdError,
-  CICADA_AUTH,
-  cicadaCredentialError,
-  cicadaEndpointError,
-} from "@/lib/cicada";
-import { CicadaAddressField } from "@/kinds/shared/connections";
+import { type CreateKeyProviderValues, type KeyProviderKindModule } from ".";
+import { apiKeyIdError, cicadaEndpointError } from "@/lib/cicada";
+import { credentialValidators } from "@/lib/kind-modules";
+import { CICADA_AUTH, CicadaAddressField } from "@/kinds/shared/connections";
 
 /** Everything Cicada (another Cicada Core as the KMS) specific in
  * the frontend: create form fields + validation, and the provider
@@ -21,18 +17,8 @@ export const Cicada: KeyProviderKindModule = {
     endpoint: (endpoint) => cicadaEndpointError(endpoint),
     credential_id: (credential_id, values) =>
       values.auth_mode === "SigningKey" ? null : apiKeyIdError(credential_id),
-    credential: (credential, values) =>
-      values.credential_source === "Database"
-        ? !credential
-          ? "Credential is required"
-          : cicadaCredentialError(credential, values.auth_mode ?? "ApiKey")
-        : null,
-    token_path: (token_path, values) =>
-      values.credential_source === "File" && !token_path?.trim()
-        ? "Credential file path is required"
-        : null,
+    ...credentialValidators<CreateKeyProviderValues>(() => CICADA_AUTH),
   },
-  secretFields: ["credential"],
   Fields: CicadaAddressField,
   CredentialFields: ({ form, credentialSource, authMode }) => {
     const labels = CICADA_AUTH.labels[authMode];

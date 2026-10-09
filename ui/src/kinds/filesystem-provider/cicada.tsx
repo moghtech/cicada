@@ -1,5 +1,6 @@
 import { type FilesystemProviderKindModule } from ".";
-import { apiKeyIdError, CICADA_AUTH, cicadaEndpointError } from "@/lib/cicada";
+import { apiKeyIdError, cicadaEndpointError } from "@/lib/cicada";
+import { CICADA_AUTH } from "@/kinds/shared/connections";
 
 /** Everything Cicada (another Cicada Core) specific in the frontend:
  * the remote Core's http(s) address, and a credential authenticating

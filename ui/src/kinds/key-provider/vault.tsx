@@ -24,7 +24,6 @@ export const Vault: KeyProviderKindModule = {
         ? "Token file path is required for Vault providers"
         : null,
   },
-  secretFields: ["credential"],
   Fields: VaultConnectionFields,
   CredentialFields: ({ form, credentialSource }) =>
     credentialSource === "Database" ? (

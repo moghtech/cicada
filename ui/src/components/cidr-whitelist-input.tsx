@@ -9,6 +9,7 @@ import {
 import { useDisclosure } from "@mantine/hooks";
 import { Pencil } from "lucide-react";
 import { useState } from "react";
+import { SCROLLING_PILLS } from "@/lib/form";
 
 export interface CidrWhitelistInputProps extends Omit<
   TagsInputProps,
@@ -36,29 +37,27 @@ export default function CidrWhitelistInput({
         onChange(value.map((entry) => entry.trim()).filter(Boolean))
       }
       splitChars={[",", " "]}
-      styles={{
-        pillsList: {
-          flexWrap: "nowrap",
-          overflowX: "auto",
-          scrollbarWidth: "none",
-        },
-      }}
+      styles={SCROLLING_PILLS}
       {...props}
     />
   );
 }
 
 /** The whitelist summarized in a table cell, with an inline popover
- * editor. */
+ * editor. The editor stays open until the save went through: a list
+ * the server refuses (a malformed entry) is still there to fix. */
 export function CidrWhitelistCell({
   value,
   onSave,
 }: {
   value: string[];
-  onSave: (value: string[]) => void;
+  /** Rejects when the save fails (the write's notification says
+   * why). */
+  onSave: (value: string[]) => Promise<unknown>;
 }) {
   const [opened, { open, close }] = useDisclosure(false);
   const [draft, setDraft] = useState<string[]>(value);
+  const [saving, setSaving] = useState(false);
   return (
     <Popover
       opened={opened}
@@ -90,9 +89,12 @@ export function CidrWhitelistCell({
           <CidrWhitelistInput value={draft} onChange={setDraft} autoFocus />
           <Button
             size="compact-sm"
+            loading={saving}
             onClick={() => {
-              onSave(draft);
-              close();
+              setSaving(true);
+              onSave(draft)
+                .then(close, () => {})
+                .finally(() => setSaving(false));
             }}
           >
             Save

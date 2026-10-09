@@ -25,6 +25,11 @@ export type CreateKeyProviderValues = {
   auth_endpoint: string;
   kms_id: string;
   credential_id: string;
+  /** Vault only (sent for no other kind): the provider's Vault
+   * settings, empty when unset. */
+  namespace: string;
+  kv_mount: string;
+  approle_mount: string;
   /** Kinds with auth modes (Cicada): how the provider authenticates,
    * which decides whether `credential_id` is sent. */
   auth_mode: AuthMode;
@@ -71,9 +76,6 @@ export interface KeyProviderKindModule {
     credentialSource: CredentialSource;
     authMode: AuthMode;
   }) => ReactNode;
-  /** Form fields holding secret material, stripped from the
-   * localStorage draft by the create form. */
-  secretFields: string[];
   /** Labels for the provider page's config inputs. */
   labels: ProviderKindLabels;
   /** The kind's auth modes (Cicada): an Auth select follows the
@@ -110,12 +112,6 @@ export function kindLabel(kind: Types.KeyProviderKind): string {
     case Types.KeyProviderKind.Cicada:
       return "Cicada";
   }
-}
-
-/** Every registered module's secret form fields, stripped from
- * the persisted create-form draft. */
-export function kindSecretFields(): string[] {
-  return Object.values(KIND_MODULES).flatMap((module) => module.secretFields);
 }
 
 /** Merge the module validators, gated on their kind being selected. */

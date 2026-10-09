@@ -1,6 +1,5 @@
 import { useRead, useSelectorSearch } from "@/lib/hooks";
 import {
-  ActionIcon,
   Badge,
   Button,
   ButtonProps,
@@ -11,12 +10,13 @@ import {
   Text,
 } from "@mantine/core";
 import { Types } from "cicada_client";
-import { ChevronsUpDown } from "lucide-react";
-import { ReactNode, useEffect } from "react";
+import { ReactNode, useEffect, useId } from "react";
 import { ICONS } from "@/lib/icons";
 import {
   ColorIntention,
   hexColorByIntention,
+  pickerTargetProps,
+  SearchPicker,
   useSearchCombobox,
 } from "mogh_ui";
 
@@ -141,7 +141,7 @@ interface BaseProps extends ComboboxProps {
    * cannot move under). */
   filter?: (item: ResourceSelectorItem) => boolean;
   /** The dropdown text when no option matches. */
-  emptyText?: ReactNode;
+  emptyText?: string;
 }
 
 /** The props each resource type adds. */
@@ -176,9 +176,9 @@ type AllProps = BaseProps & {
 
 /**
  * Select a single resource by id, with options searched server
- * side as the user types. The selection is resolved by id, so
- * the label holds while the search narrows the options away
- * from it.
+ * side as the user types (mogh_ui's `SearchPicker`). The selection
+ * is resolved by id, so the label holds while the search narrows
+ * the options away from it.
  */
 export default function ResourceSelector(props: ResourceSelectorProps) {
   const {
@@ -205,7 +205,8 @@ export default function ResourceSelector(props: ResourceSelectorProps) {
   const resource = RESOURCES[type];
   const Icon = ICONS[type];
 
-  const { search, setSearch, combobox } = useSearchCombobox();
+  const picker = useSearchCombobox();
+  const { search, combobox } = picker;
   const searchParams = useSelectorSearch(search);
   const listParams = {
     ...searchParams,
@@ -254,6 +255,13 @@ export default function ResourceSelector(props: ResourceSelectorProps) {
     autoId && !selected && onSelect?.(autoId);
   }, [autoId, selected]);
 
+  // The field's label and description belong to the target button:
+  // it is announced as "<label> <value>", not by its value alone.
+  const id = useId();
+  const labelId = label ? `${id}-label` : undefined;
+  const valueId = `${id}-value`;
+  const descriptionId = description ? `${id}-description` : undefined;
+
   const itemLabel = resource.label ?? ((item: Item) => item.name);
   const itemIntention = resource.intention ?? (() => "Good");
   const intention: ColorIntention = selectedItem
@@ -261,9 +269,10 @@ export default function ResourceSelector(props: ResourceSelectorProps) {
     : "None";
 
   const Selector = (
-    <Combobox
-      store={combobox}
+    <SearchPicker
+      picker={picker}
       width="target"
+      position={position}
       onOptionSubmit={(id, props) => {
         if (id !== selected) {
           onSelect?.(id);
@@ -271,91 +280,68 @@ export default function ResourceSelector(props: ResourceSelectorProps) {
         }
         combobox.closeDropdown();
       }}
-      position={position}
-      {...comboboxProps}
-    >
-      <Combobox.Target>
+      target={
         <Button
-          justify="space-between"
+          {...pickerTargetProps(combobox)}
           w="100%"
-          rightSection={
-            <Group gap="xs" ml="sm" wrap="nowrap">
-              {clearable && (
-                <ActionIcon
-                  size="sm"
-                  variant="filled"
-                  color="red"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onSelect?.("");
-                  }}
-                  disabled={disabled || !selected}
-                >
-                  <ICONS.Clear size="0.8rem" />
-                </ActionIcon>
-              )}
-              <ChevronsUpDown size="1rem" />
-            </Group>
-          }
-          onClick={() => combobox.toggleDropdown()}
+          // Beside the clear button (a row), a long value ellipsizes
+          // rather than pushing it out.
+          miw={0}
           disabled={disabled}
           loading={isPending}
+          aria-labelledby={labelId && `${labelId} ${valueId}`}
+          aria-describedby={descriptionId}
           {...targetProps}
         >
           <Group gap="0.5rem" wrap="nowrap">
             <Icon size="1rem" color={hexColorByIntention(intention)} />
-            <Text className="text-ellipsis">
+            <Text id={valueId} className="text-ellipsis">
               {(selectedItem && itemLabel(selectedItem)) ||
                 (placeholder ?? resource.placeholder)}
             </Text>
           </Group>
         </Button>
-      </Combobox.Target>
-
-      <Combobox.Dropdown>
-        <Combobox.Search
-          value={search}
-          onChange={(e) => setSearch(e.target.value)}
-          leftSection={<ICONS.Search size="1rem" style={{ marginRight: 6 }} />}
-          placeholder="Search"
-        />
-        <Combobox.Options mah={224} style={{ overflowY: "auto" }}>
-          {filtered.map((item) => (
-            <Combobox.Option key={item.id} value={item.id}>
-              <Group gap="xs">
-                <Icon
-                  size="1rem"
-                  color={hexColorByIntention(itemIntention(item))}
-                />
-                <Text>{itemLabel(item)}</Text>
-                {resource.badge?.(item)}
-              </Group>
-            </Combobox.Option>
-          ))}
-          {filtered.length === 0 && (
-            <Combobox.Empty>
-              {pageHidden
-                ? search
-                  ? "No options here: narrow the search to find more."
-                  : "No options here: search by name to find more."
-                : emptyText}
-            </Combobox.Empty>
-          )}
-        </Combobox.Options>
-      </Combobox.Dropdown>
-    </Combobox>
+      }
+      empty={filtered.length === 0}
+      emptyText={
+        pageHidden
+          ? search
+            ? "No options here: narrow the search to find more."
+            : "No options here: search by name to find more."
+          : emptyText
+      }
+      // A button of its own beside the target (not nested in it):
+      // selects the empty id.
+      onClear={clearable ? () => onSelect?.("") : undefined}
+      canClear={!disabled && !!selected}
+      clearLabel="Clear selection"
+      {...comboboxProps}
+    >
+      {filtered.map((item) => (
+        <Combobox.Option key={item.id} value={item.id}>
+          <Group gap="xs">
+            <Icon
+              size="1rem"
+              color={hexColorByIntention(itemIntention(item))}
+            />
+            <Text>{itemLabel(item)}</Text>
+            {resource.badge?.(item)}
+          </Group>
+        </Combobox.Option>
+      ))}
+    </SearchPicker>
   );
 
   if (label || description) {
     return (
       <Stack gap="0.1rem">
         {label && (
-          <Text size="sm" fw="600">
+          <Text id={labelId} size="sm" fw="600">
             {label}
           </Text>
         )}
         {description && (
-          <Text size="xs" c="dimmed">
+          <Text id={descriptionId} size="xs" c="dimmed">
             {description}
           </Text>
         )}
