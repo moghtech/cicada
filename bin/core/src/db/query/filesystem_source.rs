@@ -5,7 +5,8 @@
 //! keeps provider and repo set together.
 
 use cicada_client::entities::{
-  filesystem::FilesystemId, filesystem_provider::FilesystemProviderId,
+  encryption_key::EncryptionKeyId, filesystem::FilesystemId,
+  filesystem_provider::FilesystemProviderId, typeid::ResourceId as _,
 };
 use mogh_error::anyhow::Context as _;
 use sqlx::{PgTransaction, Row as _, postgres::PgRow};
@@ -13,7 +14,7 @@ use sqlx::{PgTransaction, Row as _, postgres::PgRow};
 use crate::db::{
   pool,
   row::get_id,
-  sql::{id_uuid, query_dyn},
+  sql::{id_uuid, ids_uuid, query_dyn},
 };
 
 /// A sourced filesystem's source columns, as the sync engine and
@@ -64,9 +65,10 @@ const SOURCE_COLS: &str = "id, provider, repo, git_ref, subpath, \
 /// / subpath / environments keeps its sync status; a changed one
 /// resets it, so the next sync reconciles. (The nodes' synced
 /// markers stay either way: every marker identifies its content —
-/// git blob ids and rendered `ci1:` markers are content addressed,
-/// `cicada:` fallbacks name one remote node version — so equal
-/// markers mean equal content under any source.)
+/// git blob ids and rendered `ci2:` markers are content addressed
+/// (the latter keyed with the filesystem's key), `cicada:`
+/// fallbacks name one remote node version — so equal markers mean
+/// equal content under any source.)
 ///
 /// `reset_modes`: a move from a Cicada provider to a git one
 /// resets the synced nodes' interpolation modes to `Inherit` (the
@@ -123,7 +125,10 @@ pub async fn set_source(
 /// source), releasing it back to a hand-managed filesystem: its
 /// nodes' synced markers are cleared, so a later re-source
 /// reconciles hand edits against git instead of trusting stale
-/// oids.
+/// oids. Only the rows holding one are written (a folder never
+/// does), and the marker alone is no content change: their
+/// `updated_at`, the devices' content cache key, stays (see
+/// `envelope_bump_updated_at`).
 pub async fn clear_source(
   tx: &mut PgTransaction<'_>,
   filesystem: &FilesystemId,
@@ -141,7 +146,8 @@ pub async fn clear_source(
   .rows_affected();
   if released > 0 {
     sqlx::query(
-      "UPDATE nodes SET synced_oid = NULL WHERE filesystem = $1",
+      "UPDATE nodes SET synced_oid = NULL \
+      WHERE filesystem = $1 AND synced_oid IS NOT NULL",
     )
     .bind(id_uuid(filesystem)?)
     .execute(&mut **tx)
@@ -302,7 +308,8 @@ pub async fn set_synced_commit(
 /// to be purged, but only for providers that ARE archived (an
 /// active provider in a batch is only archived, keeping its
 /// sources): clear the source columns and the nodes' synced
-/// markers, so the filesystems become ordinary hand-managed ones.
+/// markers (only the rows holding one, see [clear_source]), so the
+/// filesystems become ordinary hand-managed ones.
 pub async fn release_provider_sources(
   tx: &mut PgTransaction<'_>,
   provider_ids: &[uuid::Uuid],
@@ -323,7 +330,7 @@ pub async fn release_provider_sources(
   if !released.is_empty() {
     sqlx::query(
       "UPDATE nodes SET synced_oid = NULL \
-      WHERE filesystem = ANY($1)",
+      WHERE filesystem = ANY($1) AND synced_oid IS NOT NULL",
     )
     .bind(&released)
     .execute(&mut **tx)
@@ -331,4 +338,38 @@ pub async fn release_provider_sources(
     .context("Failed to clear synced markers")?;
   }
   Ok(())
+}
+
+/// The providers sourcing a filesystem whose key is one of `keys`,
+/// or which holds nodes under one: the syncs a key-wide rotation off
+/// a key, or its archive, must not run beside, since a sync writes
+/// its files under the keys it read when it started (the node's own
+/// on an update, the filesystem's on a create). Archived filesystems
+/// count too: a rotation moves their nodes as well, and an archived
+/// filesystem still names its key. One pass over the sourced
+/// filesystems (`filesystems_provider`), each probed on
+/// `nodes_fs_key`.
+pub async fn source_providers_of_keys(
+  keys: &[EncryptionKeyId],
+) -> mogh_error::Result<Vec<FilesystemProviderId>> {
+  let providers: Vec<uuid::Uuid> = sqlx::query_scalar(
+    "SELECT DISTINCT f.provider FROM filesystems f \
+    WHERE f.provider IS NOT NULL \
+      AND (f.encryption_key = ANY($1) \
+        OR EXISTS (SELECT 1 FROM nodes n \
+          WHERE n.filesystem = f.id \
+            AND n.encryption_key = ANY($1)))",
+  )
+  .bind(ids_uuid(keys)?)
+  .fetch_all(pool())
+  .await
+  .context(
+    "Failed to list the providers sourcing the key's filesystems",
+  )?;
+  Ok(
+    providers
+      .into_iter()
+      .map(|id| FilesystemProviderId::from_u128(id.as_u128()))
+      .collect(),
+  )
 }

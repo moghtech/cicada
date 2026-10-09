@@ -134,7 +134,11 @@ table, with a checksum per file.
   `TRUNCATE`s a credential table must truncate the registry with
   it — row triggers do not fire on TRUNCATE.
 - **References**: `ON DELETE CASCADE` for owned children,
-  `ON DELETE RESTRICT` for encryption keys.
+  `ON DELETE RESTRICT` for encryption keys. A column referencing
+  an encryption key also gets the `refuse_archived_encryption_key`
+  trigger (insert, and update of that column): its foreign key
+  alone lets a write racing the key's archive land on the archived
+  key. `schema_checks` fails for a reference without it.
 - Table and column names are snake_case; avoid reserved words
   (`users` not `user`, `user_id` for FK columns).
 
@@ -148,7 +152,7 @@ table, with a checksum per file.
   `FOR SHARE` on its destination folder, and the next level is
   then read on a fresh READ COMMITTED snapshot — so a child
   committed mid-walk is seen and taken along (see
-  `collect_subtree_layers` in `db/query/node.rs`). A single
+  `collect_subtree_layers` in `db/query/node/tree.rs`). A single
   `WITH RECURSIVE` write computes the subtree from one snapshot
   and cannot re-scan after waiting out those locks: it would
   leave a child created mid-archive active under an archived

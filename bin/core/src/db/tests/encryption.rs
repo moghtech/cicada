@@ -95,14 +95,11 @@ pub(super) async fn encryption_suite() {
     decrypt_data(&cold.id.0, data.clone(), &ad).await.unwrap();
   assert!(missing.is_none());
   // Encrypting has no "absent" outcome: the uninitialized key is
-  // a plain error (no status of its own), recognizable as the
-  // not-initialized case. The writes check the key first
-  // (usable_encryption_key), which answers 409 for it.
+  // an error, recognizable as the not-initialized case, with the
+  // key-usable status every load answers with (409), as the check
+  // the writes make first (usable_encryption_key) does.
   let err = encrypt_data(&cold.id.0, b"x", &ad).await.unwrap_err();
-  assert_eq!(
-    err.status,
-    mogh_error::StatusCode::INTERNAL_SERVER_ERROR
-  );
+  assert_eq!(err.status, mogh_error::StatusCode::CONFLICT);
   assert!(crate::encryption::is_not_initialized(&err));
   let Err(err) =
     crate::encryption::usable_encryption_key(&cold.id.0).await
@@ -592,6 +589,7 @@ pub(super) async fn secret_rechecks_suite() {
       key.id.clone(),
       data,
       checkpoint,
+      None,
     )
     .await
   };
@@ -1045,6 +1043,77 @@ pub(super) async fn env_file_suite() {
   assert!(res.created.is_empty() && res.updated.is_empty());
   assert!(res.deleted.is_empty());
   assert_eq!(res.unchanged.len(), 2);
+  // Descriptions: one typed with a trailing space or Windows line
+  // endings is stored as the export writes it, and a row stored
+  // before that rule (planted raw here) reads as unchanged when its
+  // unedited export comes back.
+  {
+    use cicada_client::api::write::{CreateSecret, UpdateSecret};
+    let described =
+      query::environment::create_environment(CreateEnvironment {
+        parent: None,
+        name: String::from("envfile-described"),
+        description: String::new(),
+        encryption_key: Some(key.id.clone()),
+      })
+      .await
+      .unwrap();
+    let created = CreateSecret {
+      name: String::from("DESCRIBED"),
+      environment: described.id.clone(),
+      description: String::from(
+        "Database password \r\nsecond\rthird",
+      ),
+      data: Some(String::from("pw")),
+      checkpoint_name: None,
+      checkpoint_description: None,
+    }
+    .resolve(&write_args(admin.clone()))
+    .await
+    .unwrap();
+    assert_eq!(
+      created.description,
+      "Database password\nsecond\nthird"
+    );
+    query::secret::update_secret(
+      UpdateSecret {
+        id: created.id.clone(),
+        name: None,
+        environment: None,
+        description: Some(String::from(
+          "Stored before \r\nthe rule ",
+        )),
+      },
+      &described.id,
+    )
+    .await
+    .unwrap();
+    let file = GetEnvironmentEnvFile {
+      environments: vec![String::from("envfile-described")],
+      local_only: true,
+    }
+    .resolve(&read_args(admin.clone()))
+    .await
+    .unwrap()
+    .env_file;
+    assert!(!file.contains('\r'), "{file:?}");
+    let res = UpdateEnvironmentEnvFile {
+      environment: described.id.clone(),
+      env_file: file,
+      delete_unlisted: true,
+    }
+    .resolve(&write_args(admin.clone()))
+    .await
+    .unwrap();
+    assert!(res.updated.is_empty(), "{:?}", res.updated);
+    assert_eq!(res.unchanged, ["DESCRIBED"]);
+    // Archived, then purged: the key is deleted at the end.
+    for _ in 0..2 {
+      query::environment::delete_environment(described.id.clone())
+        .await
+        .unwrap();
+    }
+  }
   // ...saved with a byte order mark too (as editors on Windows
   // do), which is not part of the first name: nothing is created
   // under a name carrying it, nor the real one deleted.
@@ -1362,6 +1431,7 @@ pub(super) async fn env_file_suite() {
     ),
     admin.clone(),
     TEST_IP,
+    None,
     None,
     None,
     None,

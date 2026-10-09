@@ -705,6 +705,7 @@ pub(super) async fn login_providers_suite() {
       report: sync(Some(groups(&["devs", "ops"])), Some(false)),
       stored_provider: false,
     }),
+    false,
   )
   .await
   .unwrap();
@@ -911,6 +912,7 @@ pub(super) async fn login_providers_suite() {
       report: sync(None, Some(true)),
       stored_provider: false,
     }),
+    false,
   )
   .await
   .unwrap();
@@ -986,6 +988,53 @@ pub(super) async fn login_providers_suite() {
     .await
     .unwrap()
   );
+
+  // ==== a stored configuration that no longer parses ====
+
+  // A row the auth server no longer understands (an upgrade
+  // changed the configuration's shape) is left out of the listing,
+  // logged, as the login page leaves it out, instead of failing the
+  // listing of every provider; it still deletes by its id, the
+  // delete mapping no configuration.
+  let broken =
+    lp::create_provider(oidc("lpBroken00000001", "s3cret"))
+      .await
+      .unwrap();
+  let broken_uuid = crate::db::sql::id_uuid(&broken.id).unwrap();
+  // The kind stays one the schema allows; a field changed type.
+  sqlx::query(
+    "UPDATE login_providers \
+    SET config = jsonb_set(config, '{params,enabled}', '\"yes\"') \
+    WHERE id = $1",
+  )
+  .bind(broken_uuid)
+  .execute(crate::db::pool())
+  .await
+  .unwrap();
+  let listed = lpq::list_login_providers().await.unwrap();
+  assert!(
+    listed.iter().all(|provider| provider.id.0 != broken.id.0),
+    "the unparseable provider is left out"
+  );
+  assert!(
+    listed
+      .iter()
+      .any(|provider| provider.provider_id == "lpGithub00000001"),
+    "the other providers are listed"
+  );
+  let deleted = lp::delete_provider(String::from("lpBroken00000001"))
+    .await
+    .unwrap();
+  assert_eq!(deleted.id.0, broken.id.0);
+  assert_eq!(deleted.name, "OIDC lpBroken00000001");
+  let gone: bool = sqlx::query_scalar(
+    "SELECT NOT EXISTS (SELECT 1 FROM login_providers WHERE id = $1)",
+  )
+  .bind(broken_uuid)
+  .fetch_one(crate::db::pool())
+  .await
+  .unwrap();
+  assert!(gone, "the delete committed");
 
   // Leave the instance as found for the suites after this one.
   lp::delete_provider(String::from("lpGithub00000001"))

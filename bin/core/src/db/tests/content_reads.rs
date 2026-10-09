@@ -1171,6 +1171,9 @@ pub(super) async fn archived_read_suite() {
       encryption_key: None,
       credential: None,
       cache_ttl_secs: 120,
+      namespace: None,
+      kv_mount: None,
+      approle_mount: None,
     })
     .await
     .unwrap()
@@ -1229,6 +1232,9 @@ pub(super) async fn archived_read_suite() {
       certificate_key_path: None,
       encryption_key: None,
       credential: None,
+      namespace: None,
+      kv_mount: None,
+      approle_mount: None,
     })
     .await
     .unwrap();

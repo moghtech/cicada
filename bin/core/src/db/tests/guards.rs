@@ -197,8 +197,8 @@ pub(super) async fn resolver_guards_suite() {
     .await
     .unwrap();
   assert!(minted.admin && !minted.super_admin);
-  // No password (absent or empty) is accepted: the user has no
-  // password login until they set one, external logins only.
+  // No password (absent or empty) is accepted, though the user
+  // then has no way to log in (see CreateUser's `password`).
   for password in [None, Some(String::new())] {
     let passwordless = CreateUser {
       username: format!("guard-passwordless-{}", password.is_some()),
@@ -1031,6 +1031,7 @@ pub(super) async fn resolver_guards_suite() {
       None,
       None,
       None,
+      None,
     )
     .await
   };
@@ -1162,6 +1163,7 @@ pub(super) async fn resolver_guards_suite() {
       client: admin.clone(),
       token: Some(session.clone()),
       device_key: None,
+      found_node: Default::default(),
     })
     .await
     .unwrap();

@@ -722,6 +722,7 @@ pub(super) async fn device_keys_suite() {
     device_key: Some(DeviceSession {
       public_key: String::from(signed_with),
     }),
+    authenticated_at: None,
   };
 
   // Not for users: admins set the list with UpdateDevice.
@@ -794,6 +795,7 @@ pub(super) async fn device_keys_suite() {
     device_key: Some(DeviceSession {
       public_key: String::from(signed_with),
     }),
+    found_node: Default::default(),
   };
   let err = GetDevicePublicKeyInfo {}
     .resolve(&read_args(admin.clone(), &key_a))

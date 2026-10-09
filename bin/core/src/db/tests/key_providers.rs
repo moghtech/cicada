@@ -54,6 +54,9 @@ pub(super) async fn key_providers_suite() {
       certificate_key_path: None,
       encryption_key,
       credential,
+      namespace: None,
+      kv_mount: None,
+      approle_mount: None,
     }
   }
 
@@ -74,6 +77,9 @@ pub(super) async fn key_providers_suite() {
       token_path,
       certificate_path: None,
       certificate_key_path: None,
+      namespace: None,
+      kv_mount: None,
+      approle_mount: None,
     }
   }
 
@@ -593,6 +599,9 @@ pub(super) async fn key_providers_suite() {
     token_path: Some(String::from("/var/lib/cicada/vault-token")),
     certificate_path: None,
     certificate_key_path: None,
+    namespace: None,
+    kv_mount: None,
+    approle_mount: None,
   };
   let refused =
     create_with_userinfo("https://token@vault.example.com")
@@ -669,6 +678,9 @@ async fn key_provider_clears_suite(
       token_path: None,
       certificate_path: None,
       certificate_key_path: None,
+      namespace: None,
+      kv_mount: None,
+      approle_mount: None,
     }
   }
 
@@ -691,6 +703,9 @@ async fn key_provider_clears_suite(
       token_path: None,
       certificate_path: None,
       certificate_key_path: None,
+      namespace: None,
+      kv_mount: None,
+      approle_mount: None,
     }
   }
 
@@ -845,6 +860,9 @@ async fn key_provider_clears_suite(
       certificate_key_path: None,
       encryption_key: None,
       credential: None,
+      namespace: None,
+      kv_mount: None,
+      approle_mount: None,
     })
     .await
     .unwrap();
@@ -931,6 +949,9 @@ async fn key_provider_clears_suite(
         crate::db::sql::id_uuid(&bootstrap.id).unwrap(),
       ),
       credential: Some(encrypted_data("vault-clear")),
+      namespace: None,
+      kv_mount: None,
+      approle_mount: None,
     })
     .await
     .unwrap();
@@ -997,6 +1018,9 @@ pub(super) async fn key_chain_suite() {
       certificate_key_path: None,
       encryption_key: Some(id_uuid(&bootstrap.id).unwrap()),
       credential: Some(encrypted_data(name)),
+      namespace: None,
+      kv_mount: None,
+      approle_mount: None,
     })
     .await
     .unwrap()
@@ -1240,6 +1264,9 @@ pub(super) async fn key_chain_suite() {
     token_path: None,
     certificate_path: None,
     certificate_key_path: None,
+    namespace: None,
+    kv_mount: None,
+    approle_mount: None,
   }
   .resolve(&args)
   .await
@@ -1335,6 +1362,9 @@ pub(super) async fn self_loading_suite() {
       certificate_key_path: None,
       encryption_key: bootstrap.map(|key| id_uuid(&key.id).unwrap()),
       credential: bootstrap.map(|_| encrypted_data(name)),
+      namespace: None,
+      kv_mount: None,
+      approle_mount: None,
     })
     .await
     .unwrap()
@@ -1571,6 +1601,9 @@ pub(super) async fn key_provider_test_backoff_suite() {
       certificate_key_path: None,
       encryption_key: None,
       credential: None,
+      namespace: None,
+      kv_mount: None,
+      approle_mount: None,
     })
     .await
     .unwrap();

@@ -74,6 +74,7 @@ pub(super) async fn users_suite() {
       report: Default::default(),
       stored_provider: false,
     }),
+    false,
   )
   .await
   .unwrap();
@@ -127,6 +128,7 @@ pub(super) async fn users_suite() {
       report: Default::default(),
       stored_provider: false,
     }),
+    false,
   )
   .await
   .expect_err("duplicate external id should fail");
@@ -435,24 +437,14 @@ pub(super) async fn users_suite() {
     sealed_outside(
       CicadaAuthImpl.get_user(id.clone()).await.unwrap(),
     );
-    sealed_outside(
-      crate::auth::audit::scoped(
-        TEST_IP,
-        "UnenrollTotp",
-        None,
+    let in_request = |method: &'static str| {
+      mogh_auth_server::scope_request_context(
+        mogh_auth_server::RequestContext::new(TEST_IP, method, None),
         CicadaAuthImpl.get_user(id.clone()),
       )
-      .await
-      .unwrap(),
-    );
-    let checking = crate::auth::audit::scoped(
-      TEST_IP,
-      "CompleteTotpLogin",
-      None,
-      CicadaAuthImpl.get_user(id.clone()),
-    )
-    .await
-    .unwrap();
+    };
+    sealed_outside(in_request("UnenrollTotp").await.unwrap());
+    let checking = in_request("CompleteTotpLogin").await.unwrap();
     assert_eq!(checking.totp_secret(), Some(SECRET));
     assert!(
       query::user::get_user_entity(id.clone()).await.unwrap().totp
@@ -467,11 +459,14 @@ pub(super) async fn users_suite() {
       .unwrap()
     );
 
-    // A login's code check, through the auth server's own router:
-    // the first factor (which Cicada's config keeps off in the
+    // A login's code check, through the auth router as Core serves
+    // it: the first factor (which Cicada's config keeps off in the
     // tests) is played by a route leaving the session as the
-    // password login does.
-    let totp_login = |code: String| {
+    // password login does. The code goes to the request's own route
+    // (`/login/CompleteTotpLogin`), or with `root` to the untyped
+    // root, the body naming the request: the secret is decrypted for
+    // the request as the auth server names it, either way.
+    let totp_login = |code: String, root: bool| {
       use axum::{
         Router, body::Body, extract::ConnectInfo, routing::post,
       };
@@ -498,8 +493,7 @@ pub(super) async fn users_suite() {
           )
           .nest(
             "/auth",
-            mogh_auth_server::api::router::<CicadaAuthImpl>()
-              .layer(axum::middleware::from_fn(crate::auth::audit::layer)),
+            crate::api::auth_router(),
           )
           .layer(mogh_server::session::memory_session_layer(
             crate::config::core_config(),
@@ -533,12 +527,22 @@ pub(super) async fn users_suite() {
           .next()
           .unwrap()
           .to_string();
-        let response = app
-          .oneshot(request(
+        let (path, body) = if root {
+          (
+            "/auth/login",
+            serde_json::json!({
+              "type": "CompleteTotpLogin",
+              "params": { "code": code },
+            }),
+          )
+        } else {
+          (
             "/auth/login/CompleteTotpLogin",
-            Some(&cookie),
-            serde_json::json!({ "code": code }).to_string(),
-          ))
+            serde_json::json!({ "code": code }),
+          )
+        };
+        let response = app
+          .oneshot(request(path, Some(&cookie), body.to_string()))
           .await
           .unwrap();
         let status = response.status();
@@ -559,7 +563,23 @@ pub(super) async fn users_suite() {
         .generate_current()
         .to_string()
     };
-    let (status, body) = totp_login(current_code()).await;
+    // The next step's code: accepted one step either side, and
+    // after the current one (a step is used once, in order).
+    let next_code = || {
+      let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+      CicadaAuthImpl
+        .make_totp(
+          BASE32_NOPAD.decode(SECRET.as_bytes()).unwrap(),
+          None,
+        )
+        .unwrap()
+        .generate(now + 30)
+        .to_string()
+    };
+    let (status, body) = totp_login(current_code(), false).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let jwt = serde_json::from_str::<serde_json::Value>(&body)
       .unwrap()["jwt"]
@@ -570,9 +590,12 @@ pub(super) async fn users_suite() {
       CicadaAuthImpl.jwt_provider().decode_sub(&jwt).unwrap(),
       id
     );
-    // Recorded as the user's login. The row goes again: the logs
+    // Through the untyped root as well.
+    let (status, body) = totp_login(next_code(), true).await;
+    assert_eq!(status, StatusCode::OK, "root form: {body}");
+    // Recorded as the user's logins. The rows go again: the logs
     // suite counts the rows from an empty table.
-    let logins = wait_logs("CompleteTotpLogin", 1).await;
+    let logins = wait_logs("CompleteTotpLogin", 2).await;
     assert_eq!(
       logins[0].operation,
       cicada_client::entities::log::LogOperation::Login
@@ -596,7 +619,7 @@ pub(super) async fn users_suite() {
     // Never decodes into a TOTP key.
     assert!(BASE32_NOPAD.decode(reported.as_bytes()).is_err());
     assert_eq!(sealed.hashed_totp_recovery_codes(), hashes);
-    let (status, body) = totp_login(current_code()).await;
+    let (status, body) = totp_login(current_code(), false).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     assert!(body.contains("Log in with a recovery code"), "{body}");
     // Loading the user for anything else works.

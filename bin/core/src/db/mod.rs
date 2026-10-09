@@ -52,8 +52,9 @@ pub async fn init() -> mogh_error::Result<()> {
   if options.get_database().is_none() {
     options = options.database(&config.database.db_name);
   }
+  let base = pin_read_committed(name_application(options));
   let options = with_statement_timeout(
-    pin_read_committed(name_application(options)),
+    base.clone(),
     config.database.statement_timeout_secs,
   );
 
@@ -73,10 +74,7 @@ pub async fn init() -> mogh_error::Result<()> {
 
   info!("Connected to database. Running migrations...");
 
-  MIGRATOR
-    .run(&pool)
-    .await
-    .context("Failed to run database migrations")?;
+  run_migrations(&MIGRATOR, &migration_options(base)).await?;
 
   info!("Migrations complete. Database is ready to use.");
 
@@ -88,9 +86,8 @@ pub async fn init() -> mogh_error::Result<()> {
 /// Derives the id of the Cicada this database holds, which Core
 /// serves as its own (`GET /id`, `GetCoreInfo`): an opaque hash of
 /// the Postgres cluster's system identifier and the database's oid.
-/// The Core instances sharing a database share it, and a database
-/// restored into another cluster or database gets a new one, which
-/// is harmless: nothing keeps it, it only tells one Core from
+/// It survives restarts, and a database restored into another
+/// cluster or database gets a new one, which is harmless: nothing keeps it, it only tells one Core from
 /// another. Fails on a role that may not call
 /// `pg_control_system()` (every role may, unless revoked).
 pub async fn derive_core_id(
@@ -193,6 +190,41 @@ fn with_statement_timeout(
   options.options([("statement_timeout", format!("{secs}s"))])
 }
 
+/// The options of the connection the migrations run on: the pool's
+/// ([pin_read_committed], the application name), with a
+/// `statement_timeout` of 0 rather than the pool's
+/// `database.statement_timeout_secs` (60 by default). A migration
+/// on a big table (an index, a rewrite) may run longer, and one
+/// cancelled stops every start at it. The startup option outranks a
+/// role or database default too; a pooler dropping it (see
+/// [pin_read_committed]) leaves the server's own, as for the pool.
+fn migration_options(options: PgConnectOptions) -> PgConnectOptions {
+  options.options([("statement_timeout", "0")])
+}
+
+/// Runs `migrator` on a connection of its own, opened with
+/// `options` ([migration_options]) and closed after, so no pool
+/// connection ever runs without the statement timeout. (A pool of
+/// one rather than a bare connection: `Migrator::run` over a
+/// `&mut PgConnection` makes Core's startup future fail the `Send`
+/// bound of the spawn running it.)
+async fn run_migrations(
+  migrator: &sqlx::migrate::Migrator,
+  options: &PgConnectOptions,
+) -> mogh_error::Result<()> {
+  let pool = PgPoolOptions::new()
+    .max_connections(1)
+    .connect_with(options.clone())
+    .await
+    .context("Failed to connect to database for the migrations")?;
+  let migrated = migrator
+    .run(&pool)
+    .await
+    .context("Failed to run database migrations");
+  pool.close().await;
+  migrated.map_err(Into::into)
+}
+
 /// The `statement_timeout` a pool connection runs with, in
 /// milliseconds (`0` for none).
 async fn pool_statement_timeout_ms(
@@ -234,7 +266,7 @@ fn check_statement_timeout(
       ignore_startup_parameters lists 'options'. Connect Core to \
       Postgres directly, or set the timeout on Core's role instead \
       (ALTER ROLE <user> SET statement_timeout = '{secs}s') and \
-      leave 'database.statement_timeout_secs' at 0."
+      'database.statement_timeout_secs' to 0 (its default is 60)."
     )
     .into(),
   )
@@ -311,6 +343,15 @@ fn check_read_committed(
 /// Connects the pool of up to `max_connections` connections
 /// (`database.max_connections`), creating the configured database
 /// first if it does not exist yet.
+///
+/// sqlx's `test_before_acquire` stays on (its default): every idle
+/// connection handed out is pinged first, a round trip per query
+/// (most queries acquire their own). That is what replaces the
+/// connections a database restart or failover broke before a query
+/// runs on one; turned off (with a `max_lifetime` / `idle_timeout`),
+/// the first query on each broken connection would fail instead.
+/// Invisible on a local socket, a few milliseconds per request
+/// against a remote managed Postgres.
 async fn connect(
   options: PgConnectOptions,
   max_connections: u32,
@@ -567,6 +608,59 @@ mod version_tests {
       check_statement_timeout(30, ms).unwrap_err().error
     );
     assert!(message.contains("PgBouncer"), "{message}");
+  }
+
+  /// The migrations run on their own connection without the pool's
+  /// statement_timeout: a migration running longer than
+  /// `database.statement_timeout_secs` (60 by default) is not
+  /// cancelled, which would stop every start at it. On a pool
+  /// connection (1 s here) the same migration is.
+  #[sqlx::test(migrations = false)]
+  async fn migrations_run_without_the_statement_timeout(
+    _pool_options: PgPoolOptions,
+    connect_options: PgConnectOptions,
+  ) {
+    let dir = std::env::temp_dir()
+      .join(format!("cicada-test-{}-migrations", sql::new_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+      dir.join("1_slow.sql"),
+      "SELECT pg_sleep(1.5); CREATE TABLE slow_migration (id INT);",
+    )
+    .unwrap();
+    let migrator =
+      sqlx::migrate::Migrator::new(dir.as_path()).await.unwrap();
+    let base = pin_read_committed(name_application(connect_options));
+
+    // As the pool runs (and the migrations ran): cancelled, 57014.
+    // The failed run keeps its advisory lock on that connection:
+    // closed with the pool.
+    let pool = connect(with_statement_timeout(base.clone(), 1), 1)
+      .await
+      .unwrap();
+    let err = migrator.run(&pool).await.unwrap_err();
+    assert!(format!("{err}").contains("statement timeout"), "{err}");
+    pool.close().await;
+
+    run_migrations(&migrator, &migration_options(base.clone()))
+      .await
+      .unwrap();
+    let pool =
+      connect(with_statement_timeout(base, 1), 1).await.unwrap();
+    let applied: i64 = sqlx::query_scalar(
+      "SELECT count(*) FROM _sqlx_migrations WHERE success",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(applied, 1);
+    sqlx::query("SELECT id FROM slow_migration")
+      .fetch_all(&pool)
+      .await
+      .unwrap();
+    // The pool's connections keep their timeout.
+    assert_eq!(pool_statement_timeout_ms(&pool).await.unwrap(), 1000);
+    std::fs::remove_dir_all(dir).unwrap();
   }
 
   #[test]

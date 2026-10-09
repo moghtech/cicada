@@ -80,6 +80,9 @@ pub(super) async fn secret_mapping_update_suite() {
       encryption_key: None,
       credential: None,
       cache_ttl_secs: 60,
+      namespace: None,
+      kv_mount: None,
+      approle_mount: None,
     })
     .await
     .unwrap()

@@ -230,7 +230,7 @@ pub(super) async fn supporter_suite() {
     .await
     .unwrap()
     .unwrap();
-  assert_eq!(stored, cicada_key);
+  assert_eq!(*stored, cicada_key);
   // The key's usage.
   assert!(
     ek::encryption_key_in_use(crate::db::pool(), &app_key.id)
@@ -281,7 +281,8 @@ pub(super) async fn supporter_suite() {
       .load_stored_supporter_key()
       .await
       .unwrap()
-      .unwrap(),
+      .unwrap()
+      .as_str(),
     cicada_key
   );
 
@@ -309,7 +310,8 @@ pub(super) async fn supporter_suite() {
       .load_stored_supporter_key()
       .await
       .unwrap()
-      .unwrap(),
+      .unwrap()
+      .as_str(),
     cicada_key
   );
 

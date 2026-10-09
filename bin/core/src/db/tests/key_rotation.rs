@@ -175,6 +175,9 @@ pub(super) async fn key_wide_rotation_suite() {
       encryption_key: Some(crate::db::sql::id_uuid(&k1.id).unwrap()),
       credential: Some(credential),
       cache_ttl_secs: 60,
+      namespace: None,
+      kv_mount: None,
+      approle_mount: None,
     })
     .await
     .unwrap();
@@ -814,6 +817,36 @@ pub(super) async fn rewrap_updated_at_suite() {
   .unwrap();
   let secret_target = CheckpointTarget::Secret(secret.id.clone());
   let file_target = CheckpointTarget::Node(file.id.clone());
+  // A secret provider whose inline credential rests under k2 (the
+  // key-wide rotation below moves it): its updated_at goes into the
+  // fingerprint of every environment mapped through it.
+  let provider_uuid = crate::db::sql::new_id();
+  let provider =
+    sp::create_secret_provider(sp::CreateSecretProviderQuery {
+      id: provider_uuid,
+      name: String::from("ru-provider"),
+      kind: SecretProviderKind::Vault,
+      endpoint: String::from("https://vault.ru.invalid"),
+      auth_endpoint: None,
+      credential_id: None,
+      token_path: None,
+      encryption_key: Some(crate::db::sql::id_uuid(&k2.id).unwrap()),
+      credential: Some(
+        crate::encryption::encrypt_data(
+          &k2.id.0,
+          b"ru-credential",
+          &SecretProviderId::from_u128(provider_uuid.as_u128()).0,
+        )
+        .await
+        .unwrap(),
+      ),
+      cache_ttl_secs: 60,
+      namespace: None,
+      kv_mount: None,
+      approle_mount: None,
+    })
+    .await
+    .unwrap();
 
   // The stamps a rewrap must keep (the secret's, the file's and
   // their checkpoints'), the key everything rests under, and the
@@ -919,7 +952,7 @@ pub(super) async fn rewrap_updated_at_suite() {
   assert_eq!(fingerprint().await, fingerprint_before);
 
   // Key-wide: k2 -> k3.
-  RotateEncryptionKey {
+  let moved = RotateEncryptionKey {
     from: k2.id.clone(),
     to: k3.id.clone(),
   }
@@ -929,6 +962,16 @@ pub(super) async fn rewrap_updated_at_suite() {
   check_under(&k3.id).await;
   assert_eq!(stamps().await, before);
   assert_eq!(fingerprint().await, fingerprint_before);
+  // The provider's credential moved with it, and its rewrap is no
+  // change of the provider either.
+  assert_eq!(moved.secret_providers, 1);
+  let rotated =
+    sp::get_secret_provider(&provider.id.0).await.unwrap();
+  assert_eq!(
+    rotated.encryption_key.as_ref().map(|key| &key.0),
+    Some(&k3.id.0)
+  );
+  assert_eq!(rotated.updated_at, provider.updated_at);
 
   // A subtree brought along under another key (the cross
   // filesystem move's rotation): the folder's back onto k1.
@@ -1046,6 +1089,114 @@ pub(super) async fn rewrap_updated_at_suite() {
   .await;
   assert!(stamp().await > start, "a new ciphertext nonce bumps");
 
+  // The same narrow exception on the credential tables: the secret
+  // provider here (key and login providers share its trigger
+  // function) and a filesystem provider (its own, which also skips
+  // the sync stamp).
+  let filesystem_provider =
+    crate::db::query::filesystem_provider::create_filesystem_provider(
+      crate::db::query::filesystem_provider::CreateFilesystemProviderQuery {
+        id: crate::db::sql::new_id(),
+        name: String::from("ru-fs-provider"),
+        kind: cicada_client::entities::filesystem_provider::FilesystemProviderKind::Git,
+        endpoint: String::from("https://git.ru.invalid"),
+        credential_id: None,
+        poll_interval_secs: 300,
+        token_path: None,
+        encryption_key: Some(crate::db::sql::id_uuid(&k3.id).unwrap()),
+        credential: Some(encrypted_data("ru-fs-provider")),
+      },
+    )
+    .await
+    .unwrap();
+  for (table, id) in [
+    (
+      "secret_providers",
+      crate::db::sql::id_uuid(&provider.id).unwrap(),
+    ),
+    (
+      "filesystem_providers",
+      crate::db::sql::id_uuid(&filesystem_provider.id).unwrap(),
+    ),
+  ] {
+    let stamp = async || -> chrono::DateTime<chrono::Utc> {
+      sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT updated_at FROM {table} WHERE id = $1"
+      )))
+      .bind(id)
+      .fetch_one(crate::db::pool())
+      .await
+      .unwrap()
+    };
+    let raw = async |set: &str| {
+      sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE {table} SET {set} WHERE id = $1"
+      )))
+      .bind(id)
+      .execute(crate::db::pool())
+      .await
+      .unwrap();
+    };
+    let start = stamp().await;
+    raw(
+      "credential_key = credential_key || '-moved', \
+      credential_key_nonce = 'ru-key-nonce', \
+      encryption_key = encryption_key",
+    )
+    .await;
+    assert_eq!(
+      stamp().await,
+      start,
+      "{table}: a bare rewrap keeps it"
+    );
+    raw("credential_key = 'ru-moved-2', name = name || '-renamed'")
+      .await;
+    let renamed = stamp().await;
+    assert!(renamed > start, "{table}: a rewrap with a rename bumps");
+    raw(
+      "credential_key = 'ru-moved-3', credential_data_nonce = 'n2'",
+    )
+    .await;
+    assert!(stamp().await > renamed, "{table}: a new nonce bumps");
+  }
+  let functions: Vec<(String, String)> = sqlx::query_as(
+    "SELECT t.tgrelid::regclass::text, p.proname::text
+     FROM pg_trigger t JOIN pg_proc p ON p.oid = t.tgfoid
+     WHERE t.tgname LIKE '%_updated_at'
+       AND t.tgrelid::regclass::text IN ('key_providers',
+         'login_providers', 'secret_providers', 'filesystem_providers')
+     ORDER BY 1",
+  )
+  .fetch_all(crate::db::pool())
+  .await
+  .unwrap();
+  assert_eq!(
+    functions,
+    [
+      (
+        "filesystem_providers",
+        "filesystem_providers_bump_updated_at"
+      ),
+      ("key_providers", "credential_bump_updated_at"),
+      ("login_providers", "credential_bump_updated_at"),
+      ("secret_providers", "credential_bump_updated_at"),
+    ]
+    .map(|(table, function)| (
+      table.to_string(),
+      function.to_string()
+    ))
+  );
+  for _ in 0..2 {
+    sp::delete_secret_provider(provider.id.0.clone())
+      .await
+      .unwrap();
+    crate::db::query::filesystem_provider::delete_filesystem_provider(
+      filesystem_provider.id.0.clone(),
+    )
+    .await
+    .unwrap();
+  }
+
   // Leave nothing on the keys for later suites.
   purge_fs(&fs.id).await;
   query::secret::delete_secret(secret.id.0.clone())
@@ -1055,4 +1206,157 @@ pub(super) async fn rewrap_updated_at_suite() {
     .await
     .unwrap();
   purge_env(&env.id).await;
+}
+
+/// An envelope whose data layer no longer opens with its own data
+/// key (another row's data spliced in) is not moved onto a new key
+/// as if it were readable where the whole envelope is at hand (a
+/// checkpoint's own rotation, the credentials and app secrets): the
+/// rewrap (mogh_encryption's envelope_rewrap) decrypts the data
+/// layer too, so the move fails and the row keeps its key. The
+/// paged rotations of a key's / container's rows move the key half
+/// alone (the data never leaves the row): they still check that the
+/// data key unwraps to 32 bytes.
+pub(super) async fn unreadable_data_rotation_suite() {
+  use cicada_client::entities::EncryptedData;
+  use mogh_encryption::{Key, aead};
+
+  use crate::{
+    db::sql::{encrypted_data_update, id_uuid},
+    encryption::{
+      rewrap_data_key, rotate_encryption_key,
+      rotate_environment_encryption_key,
+    },
+  };
+
+  let admin =
+    write_args(user_client("ud-admin", true, Vec::new()).await);
+  let k1 = seeded_memory_key("ud-k1", 61).await;
+  let k2 = seeded_memory_key("ud-k2", 62).await;
+  let env = CreateEnvironment {
+    name: String::from("ud-env"),
+    parent: None,
+    description: String::new(),
+    encryption_key: Some(k1.id.clone()),
+  }
+  .resolve(&admin)
+  .await
+  .unwrap();
+  let create = async |name: &str| {
+    CreateSecret {
+      name: String::from(name),
+      environment: env.id.clone(),
+      description: String::new(),
+      data: Some(format!("{name}-value")),
+      checkpoint_name: None,
+      checkpoint_description: None,
+    }
+    .resolve(&admin)
+    .await
+    .unwrap()
+  };
+  let broken = create("UD_BROKEN").await;
+  let fine = create("UD_FINE").await;
+  let checkpoint_of = async |id: &SecretId| {
+    query::checkpoint::list_checkpoint_records(
+      CheckpointTarget::Secret(id.clone()),
+    )
+    .await
+    .unwrap()
+    .remove(0)
+  };
+  // The broken checkpoint's data key over the other one's data.
+  let broken_checkpoint = checkpoint_of(&broken.id).await;
+  let fine_checkpoint = checkpoint_of(&fine.id).await;
+  let spliced = EncryptedData {
+    key: broken_checkpoint.data.key.clone(),
+    key_nonce: broken_checkpoint.data.key_nonce.clone(),
+    data: fine_checkpoint.data.data.clone(),
+    data_nonce: fine_checkpoint.data.data_nonce.clone(),
+  };
+
+  // The rewrap itself refuses it.
+  let err = rotate_encryption_key(
+    &k1.id.0,
+    spliced.clone(),
+    &broken_checkpoint.id.0,
+    &k2.id.0,
+  )
+  .await
+  .unwrap_err();
+  assert!(
+    format!("{:#}", err.error).contains("does not decrypt"),
+    "{:#}",
+    err.error
+  );
+  // Stored so, the checkpoint's own rotation fails, and it stays
+  // under its key.
+  encrypted_data_update(
+    "checkpoints",
+    id_uuid(&k1.id).unwrap(),
+    spliced,
+  )
+  .fetch_updated(
+    id_uuid(&broken_checkpoint.id).unwrap(),
+    crate::db::pool(),
+  )
+  .await
+  .unwrap()
+  .expect("the checkpoint to update");
+  let refused = UpdateCheckpointEncryptionKey {
+    id: broken_checkpoint.id.clone(),
+    encryption_key: k2.id.clone(),
+  }
+  .resolve(&admin)
+  .await
+  .unwrap_err();
+  assert!(
+    format!("{:#}", refused.error).contains("does not decrypt"),
+    "{:#}",
+    refused.error
+  );
+  assert_eq!(
+    query::checkpoint::get_checkpoint(&broken_checkpoint.id.0)
+      .await
+      .unwrap()
+      .encryption_key
+      .0,
+    k1.id.0
+  );
+
+  // The key half alone: a data key which isn't 32 bytes is refused.
+  let short = aead::encrypt(
+    &[1u8; 16],
+    &Key::from_bytes(&mut [61; 32]),
+    &fine.id.0,
+    Default::default(),
+  )
+  .unwrap();
+  let err = rewrap_data_key(
+    &k1.id.0,
+    EncryptedData {
+      key: short.data,
+      key_nonce: short.nonce,
+      data: String::new(),
+      data_nonce: String::new(),
+    },
+    &fine.id.0,
+    &k2.id.0,
+  )
+  .await
+  .unwrap_err();
+  assert!(
+    format!("{:#}", err.error).contains("not 32 bytes"),
+    "{:#}",
+    err.error
+  );
+  // The environment's (paged) rotation moves both secrets and their
+  // checkpoints by their key halves: the spliced checkpoint's data
+  // stays as unreadable as it was.
+  assert_eq!(
+    rotate_environment_encryption_key(&env.id, &k2.id)
+      .await
+      .unwrap(),
+    2
+  );
 }

@@ -19,7 +19,8 @@ use crate::db::{
   records::UserRecord,
   row::{external_login_record, user_record},
   sql::{
-    InsertBuilder, conflict_on_unique_violation, id_uuid, parse_id,
+    InsertBuilder, UpdateBuilder, conflict_on_unique_violation,
+    id_uuid, parse_id,
   },
 };
 
@@ -150,8 +151,65 @@ pub async fn link_external_login(
   Ok(login)
 }
 
+/// The refusal of an unlink which would leave the user without a
+/// way to log in (no password, no other linked provider), as the
+/// auth server words it.
+fn only_way_to_log_in() -> mogh_error::Error {
+  anyhow!("Cannot remove the only way to log in")
+    .status_code(StatusCode::BAD_REQUEST)
+}
+
+/// Removes the user's local login (its password), refused (400)
+/// unless a linked provider remains to log in with. Decided on the
+/// locked user row, so it can't race an unlink of the last provider
+/// ([unlink_external_login]) into leaving the account without a
+/// login: of two such requests sent at once, the second sees what
+/// the first left.
+pub async fn unlink_local_login(
+  user_id: String,
+) -> mogh_error::Result<UserRecord> {
+  let user_id = parse_id::<UserId>(&user_id)?;
+  let mut tx = pool()
+    .begin()
+    .await
+    .context("Failed to begin database transaction")?;
+  sqlx::query("SELECT 1 FROM users WHERE id = $1 FOR UPDATE")
+    .bind(user_id)
+    .execute(&mut *tx)
+    .await
+    .context("Failed to lock user")?;
+  let linked: bool = sqlx::query_scalar(
+    "SELECT EXISTS (SELECT 1 FROM external_logins WHERE user_id = $1)",
+  )
+  .bind(user_id)
+  .fetch_one(&mut *tx)
+  .await
+  .context("Failed to query the user's external logins")?;
+  if !linked {
+    return Err(only_way_to_log_in());
+  }
+  let mut update = UpdateBuilder::new("users");
+  // The empty hash means password login is not set up.
+  update.set("password", String::new());
+  let user = update
+    .fetch_updated(user_id, &mut *tx)
+    .await
+    .context("Failed to remove the user's password")?
+    .as_ref()
+    .map(user_record)
+    .context("No user found with given ID")
+    .status_code(StatusCode::NOT_FOUND)??;
+  tx.commit()
+    .await
+    .context("Failed to commit the local login removal")?;
+  Ok(user)
+}
+
 /// Removes the user's link to the provider, taking what it mapped
-/// onto the user with it (see [remove_link_grants]).
+/// onto the user with it (see [remove_link_grants]). Refused (400)
+/// when it is the user's only way to log in (no password, no other
+/// linked provider), decided on the locked user row (see
+/// [unlink_local_login]).
 pub async fn unlink_external_login(
   user_id: String,
   provider_id: String,
@@ -166,11 +224,21 @@ pub async fn unlink_external_login(
   // here, and a later one waits and finds the link gone. The grant
   // removal alone only waits on the users its WHERE already
   // matches, which misses what the sync is about to grant.
-  sqlx::query("SELECT 1 FROM users WHERE id = $1 FOR UPDATE")
-    .bind(user_id)
-    .execute(&mut *tx)
-    .await
-    .context("Failed to lock user")?;
+  let keeps_a_login: Option<bool> = sqlx::query_scalar(
+    "SELECT password <> '' OR EXISTS (
+       SELECT 1 FROM external_logins
+       WHERE user_id = $1 AND provider_id <> $2
+     )
+     FROM users WHERE id = $1 FOR UPDATE",
+  )
+  .bind(user_id)
+  .bind(&provider_id)
+  .fetch_optional(&mut *tx)
+  .await
+  .context("Failed to lock user")?;
+  if keeps_a_login == Some(false) {
+    return Err(only_way_to_log_in());
+  }
   remove_link_grants(&mut tx, Some(user_id), &provider_id).await?;
   let login = sqlx::query(
     "DELETE FROM external_logins

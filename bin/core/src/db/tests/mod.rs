@@ -50,6 +50,7 @@ mod cicada_remote;
 mod cidr;
 mod content_reads;
 mod core_id;
+mod decisions;
 mod devices;
 mod encryption;
 mod encryption_keys;
@@ -61,17 +62,21 @@ mod folder_sync;
 mod followups;
 mod guards;
 mod init_admin;
+mod key_archive_races;
 mod key_providers;
 mod key_rotation;
+mod key_status;
 mod labels;
 mod listing;
 mod login_providers;
 mod logs;
 mod nodes;
 mod policies;
+mod provider_credentials;
 mod read_gates;
 mod recovery_keys;
 mod rewrap_races;
+mod rotation_sync;
 mod runner;
 mod schema_checks;
 mod secret_mappings;
@@ -82,6 +87,7 @@ mod tokens;
 mod users;
 pub(crate) mod vault_mock;
 mod workload_identity;
+mod write_api;
 mod ws;
 
 use admin_gates::*;
@@ -93,6 +99,7 @@ use cicada_remote::*;
 use cidr::*;
 use content_reads::*;
 use core_id::*;
+use decisions::*;
 use devices::*;
 use encryption::*;
 use encryption_keys::*;
@@ -102,19 +109,25 @@ use filesystem_providers::*;
 use first_key::*;
 use folder_sync::*;
 use followups::*;
+// For the Vault suites, which live in `api::vault`.
+pub(crate) use followups::assert_blocked;
 use guards::*;
 use init_admin::*;
+use key_archive_races::*;
 use key_providers::*;
 use key_rotation::*;
+use key_status::*;
 use labels::*;
 use listing::*;
 use login_providers::*;
 use logs::*;
 use nodes::*;
 use policies::*;
+use provider_credentials::*;
 use read_gates::*;
 use recovery_keys::*;
 use rewrap_races::*;
+use rotation_sync::*;
 use schema_checks::*;
 use secret_mappings::*;
 use secret_providers::*;
@@ -123,6 +136,7 @@ use supporter::*;
 use tokens::*;
 use users::*;
 use workload_identity::*;
+use write_api::*;
 use ws::*;
 
 fn encrypted_data(tag: &str) -> EncryptedData {
@@ -370,6 +384,7 @@ fn write_args(
     api_key: None,
     token: None,
     device_key: None,
+    authenticated_at: None,
   }
 }
 
@@ -405,6 +420,7 @@ fn read_args(
     client,
     token: None,
     device_key: None,
+    found_node: Default::default(),
   }
 }
 
@@ -529,7 +545,13 @@ macro_rules! suite {
 /// and a suite's fixtures outlive it unless it purges them.
 #[sqlx::test(migrator = "crate::db::MIGRATOR")]
 async fn full_db_suite(pool: PgPool) {
-  use crate::api::{vault_auth_suite, vault_kv_suite};
+  use crate::api::{
+    read::suites::{
+      environment_list_suite, grant_resolution_suite,
+      node_info_suite, node_lookup_suite, read_bounds_suite,
+    },
+    vault_auth_suite, vault_kv_suite,
+  };
 
   crate::db::set_pool(pool);
 
@@ -606,6 +628,7 @@ async fn full_db_suite(pool: PgPool) {
   suite!(suites, audit_enrich_suite());
   suite!(suites, logs_id_filter_suite());
   suite!(suites, logs_page_cap_suite());
+  suite!(suites, log_error_cap_suite());
   suite!(suites, permissions_suite());
   suite!(suites, implied_access_suite());
   suite!(suites, filesystem_write_flag_suite());
@@ -634,15 +657,30 @@ async fn full_db_suite(pool: PgPool) {
   suite!(suites, key_provider_gate_suite());
   suite!(suites, supporter_suite());
   suite!(suites, expired_session_suite());
+  suite!(suites, end_user_sessions_suite());
+  suite!(suites, unlink_guard_suite());
+  suite!(suites, workload_credentials_suite());
   suite!(suites, filesystem_update_gate_suite());
   suite!(suites, content_read_guard_suite());
   suite!(suites, archived_read_suite());
   suite!(suites, read_audit_suite());
+  suite!(suites, read_bounds_suite());
+  suite!(suites, environment_list_suite());
+  suite!(suites, node_lookup_suite());
+  suite!(suites, grant_resolution_suite());
+  suite!(suites, node_info_suite());
   suite!(suites, key_wide_rotation_suite());
   suite!(suites, chunked_rotation_suite());
   suite!(suites, rewrap_updated_at_suite());
+  suite!(suites, unreadable_data_rotation_suite());
   suite!(suites, secret_mapping_update_suite());
   suite!(suites, schema_checks_suite());
+  // After the schema checks, whose plans read the statistics
+  // of the tables these suites add rows to.
+  suite!(suites, key_status_suite());
+  suite!(suites, provider_credentials_suite());
+  suite!(suites, key_rotation_sync_suite());
+  suite!(suites, key_archive_sync_suite());
   suite!(suites, host_path_gate_suite());
   suite!(suites, endpoint_reentry_suite());
   suite!(suites, lookup_and_validation_suite());
@@ -650,10 +688,34 @@ async fn full_db_suite(pool: PgPool) {
   suite!(suites, lock_races_suite());
   suite!(suites, move_races_suite());
   suite!(suites, rewrap_races_suite());
+  suite!(suites, key_archive_races_suite());
   suite!(suites, filesystem_provider_delete_races_suite());
   suite!(suites, vault_key_create_suite());
   suite!(suites, key_provider_test_backoff_suite());
   suite!(suites, plain_names_suite());
+  // The write api rules of the 2026-10-08 audit: after the audit
+  // suites (some count the records these leave).
+  suite!(suites, onboarding_key_minting_suite());
+  suite!(suites, api_key_responses_suite());
+  suite!(suites, canonical_id_guard_suite());
+  suite!(suites, refused_key_client_audit_suite());
+  suite!(suites, copy_node_rules_suite());
+  suite!(suites, create_user_password_suite());
+  suite!(suites, partial_commit_events_suite());
+  suite!(suites, batch_gate_queries_suite());
+  suite!(suites, batch_delete_order_suite());
+  suite!(suites, referenced_provider_rules_suite());
+  suite!(suites, refresh_status_suite());
+  suite!(suites, test_action_status_suite());
+  suite!(suites, batch_answer_order_suite());
+  // The rules decided after the audit (FX-C-D1).
+  suite!(suites, chosen_onboarding_key_suite());
+  suite!(suites, node_perm_range_suite());
+  suite!(suites, uninitialized_key_node_read_suite());
+  suite!(suites, vault_settings_suite());
+  suite!(suites, nested_path_state_suite());
+  suite!(suites, recent_login_http_suite());
+  suite!(suites, recent_login_suite());
   suite!(suites, vault_kv_suite());
   suite!(suites, vault_auth_suite());
   suite!(suites, workload_identity_suite());

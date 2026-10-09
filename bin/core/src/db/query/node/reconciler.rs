@@ -8,15 +8,17 @@
 //! statement: one statement (and one cached plan) whatever its size,
 //! clear of the protocol's 65,535 parameter cap.
 
+use std::collections::HashMap;
+
 use cicada_client::entities::{
   EncryptedData, InterpolationMode,
   encryption_key::EncryptionKeyId,
   filesystem::FilesystemId,
-  node::{NodeId, NodeKind},
+  node::{NodeId, NodeKind, NodeListItem},
   typeid::ResourceId as _,
 };
 use mogh_error::{
-  StatusCode,
+  AddStatusCode as _, StatusCode,
   anyhow::{Context as _, anyhow},
 };
 use uuid::Uuid;
@@ -63,6 +65,15 @@ pub struct NewNode {
 /// destination ([ensure_active_folder_destination]); and the inode
 /// counter, one range for the batch. Returns each node's id and
 /// inode, in order.
+///
+/// A reconciler encrypts a new file under its filesystem's key as
+/// it read it before this transaction, and a provider sync keeps
+/// that key for its whole run ([CreateNodeData::encryption_key]):
+/// a filesystem rotation re-keys the filesystem first, then waits
+/// for the sync in flight (its provider's sync lock) and converges
+/// what it wrote. So the key is not compared with the filesystem's
+/// here; a key archived since the read is refused all the same
+/// (the `refuse_archived_encryption_key` trigger, a 409).
 ///
 /// [create_node]: super::crud::create_node
 /// [create_file_node]: super::crud::create_file_node
@@ -236,16 +247,107 @@ pub struct SyncDataWrite {
   pub interpolation: Option<InterpolationMode>,
 }
 
+/// The 409 of a write whose contents were encrypted under a key
+/// that is no longer the one a write to the node takes.
+fn key_changed(name: &str) -> mogh_error::Error {
+  mogh_error::Error::from(anyhow!(
+    "Node '{name}' changed encryption key concurrently, try again"
+  ))
+  .status_code(StatusCode::CONFLICT)
+}
+
+/// A reconciler's write lands on a node it locked ([lock_nodes])
+/// only while the node is still on `filesystem`, the one its sync
+/// planned on ([ensure_still_on]), and active: a node archived in
+/// between is a conflict (409), the next sync plans against the
+/// tree as it is then.
+fn ensure_on_active(
+  node: &NodeListItem,
+  filesystem: Uuid,
+) -> mogh_error::Result<()> {
+  ensure_still_on(&node.name, &node.filesystem, filesystem)?;
+  if node.archived.is_some() {
+    return Err(
+      mogh_error::Error::from(anyhow!(
+        "Node '{}' was archived concurrently, try again",
+        node.name
+      ))
+      .status_code(StatusCode::CONFLICT),
+    );
+  }
+  Ok(())
+}
+
+/// New contents land on a node only while `key`, the key the
+/// caller encrypted them under from its earlier read, is still the
+/// key a write to the node takes: its own, or `filesystem_key` for
+/// a file without data. A changed key is a conflict (409): written
+/// anyway, the file would go back onto the key a rotation just
+/// moved it off (an archived one included, which the
+/// `refuse_archived_encryption_key` trigger refuses on its own).
+fn ensure_current_key(
+  node: &NodeListItem,
+  key: Uuid,
+  filesystem_key: Option<Uuid>,
+) -> mogh_error::Result<()> {
+  let current = match &node.encryption_key {
+    Some(own) => Some(id_uuid(own)?),
+    None => filesystem_key,
+  };
+  if current != Some(key) {
+    return Err(key_changed(&node.name));
+  }
+  Ok(())
+}
+
 /// The data writes of the filesystem provider reconciler, in one
-/// statement: the encrypted contents, the source version marker
+/// transaction: the encrypted contents, the source version marker
 /// they came from, the perm, and the interpolation mode when the
-/// source sets it. A node gone in between fails the batch.
+/// source sets it.
+///
+/// The sync encrypted the contents before this transaction, under
+/// the keys of its listing ([SyncDataWrite::encryption_key]): a
+/// file's own key, or for a file without data the filesystem's
+/// (which a filesystem rotation converges after the sync, see
+/// [create_nodes]). A chunk is written a while later, so each file
+/// is written only while it is still an active node on
+/// `filesystem` ([ensure_on_active]) and, holding data, still under
+/// the key the sync read: a file moved onto another key since (by
+/// a rotation running beside the sync) is a conflict (409), as is
+/// any other change, and a node gone in between is a 404. The batch
+/// is refused whole, and the next poll plans against the tree as it
+/// is then. Written anyway, the chunk would move its files back
+/// onto the rotated-off key after the rotation reported them moved,
+/// and onto an archived key once that key's archive followed (which
+/// the `refuse_archived_encryption_key` trigger refuses on its
+/// own).
+///
+/// Locks, like [update_files_checkpointed]: the filesystem's tree
+/// lock, then the files in id order ([lock_nodes]).
 pub async fn update_nodes_from_sync(
+  filesystem: &FilesystemId,
   writes: Vec<SyncDataWrite>,
 ) -> mogh_error::Result<()> {
   if writes.is_empty() {
     return Ok(());
   }
+  let filesystem = id_uuid(filesystem)?;
+  let mut tx = pool()
+    .begin()
+    .await
+    .context("Failed to start transaction")?;
+  lock_trees(&mut tx, [filesystem]).await?;
+  let locked = lock_nodes(
+    &mut tx,
+    writes
+      .iter()
+      .map(|write| id_uuid(&write.id))
+      .collect::<mogh_error::Result<_>>()?,
+  )
+  .await?
+  .into_iter()
+  .map(|node| (node.id.0.clone(), node))
+  .collect::<HashMap<_, _>>();
   let expected = writes.len() as u64;
   let mut ids = Vec::with_capacity(writes.len());
   let mut keys = Vec::with_capacity(writes.len());
@@ -258,8 +360,19 @@ pub async fn update_nodes_from_sync(
   let mut perms = Vec::with_capacity(writes.len());
   let mut interpolations = Vec::with_capacity(writes.len());
   for write in writes {
+    let node = locked
+      .get(&write.id.0)
+      .context("Synced node disappeared")
+      .status_code(StatusCode::NOT_FOUND)?;
+    let key = id_uuid(&write.encryption_key)?;
+    ensure_on_active(node, filesystem)?;
+    if let Some(own) = &node.encryption_key
+      && id_uuid(own)? != key
+    {
+      return Err(key_changed(&node.name));
+    }
     ids.push(id_uuid(&write.id)?);
-    keys.push(id_uuid(&write.encryption_key)?);
+    keys.push(key);
     data_keys.push(write.data.key);
     data_key_nonces.push(write.data.key_nonce);
     data_datas.push(write.data.data);
@@ -294,37 +407,45 @@ pub async fn update_nodes_from_sync(
   .bind(synced_oids)
   .bind(perms)
   .bind(interpolations)
-  .execute(pool())
+  .execute(&mut *tx)
   .await
   .context("Failed to write synced node data")?
   .rows_affected();
+  // Every row is locked and checked above: a mismatch is a bug,
+  // never a race.
   if updated != expected {
     return Err(anyhow!("Synced node disappeared").into());
   }
+  tx.commit()
+    .await
+    .context("Failed to commit synced node data")?;
   Ok(())
 }
 
 /// One data write of the filesystem provider reconciler, see
-/// [update_nodes_from_sync]. Test fixtures only.
+/// [update_nodes_from_sync], leaving the node's perm and mode as
+/// they are. Test fixtures only.
 #[cfg(test)]
 pub async fn update_node_from_sync(
+  filesystem: &FilesystemId,
   id: NodeId,
   encryption_key: EncryptionKeyId,
   data: EncryptedData,
   size: u64,
   synced_oid: &str,
-  perm: Option<u16>,
-  interpolation: Option<InterpolationMode>,
 ) -> mogh_error::Result<()> {
-  update_nodes_from_sync(vec![SyncDataWrite {
-    id,
-    encryption_key,
-    data,
-    size,
-    synced_oid: synced_oid.to_string(),
-    perm,
-    interpolation,
-  }])
+  update_nodes_from_sync(
+    filesystem,
+    vec![SyncDataWrite {
+      id,
+      encryption_key,
+      data,
+      size,
+      synced_oid: synced_oid.to_string(),
+      perm: None,
+      interpolation: None,
+    }],
+  )
   .await
 }
 
@@ -460,7 +581,7 @@ pub async fn update_files_checkpointed(
   .await?
   .into_iter()
   .map(|node| (node.id.0.clone(), node))
-  .collect::<std::collections::HashMap<_, _>>();
+  .collect::<HashMap<_, _>>();
   // The key a write to a node without its own takes.
   let filesystem_key =
     if locked.values().any(|node| node.encryption_key.is_none()) {
@@ -500,31 +621,10 @@ pub async fn update_files_checkpointed(
         mogh_error::Error::from(anyhow!(message)).status_code(status),
       );
     };
-    ensure_still_on(&node.name, &node.filesystem, filesystem)?;
-    if node.archived.is_some() {
-      return Err(
-        mogh_error::Error::from(anyhow!(
-          "Node '{}' was archived concurrently, try again",
-          node.name
-        ))
-        .status_code(StatusCode::CONFLICT),
-      );
-    }
+    ensure_on_active(node, filesystem)?;
     if let Some((data, size, checkpoint)) = write.data {
       let key = id_uuid(&write.encryption_key)?;
-      let current = match &node.encryption_key {
-        Some(own) => Some(id_uuid(own)?),
-        None => filesystem_key,
-      };
-      if current != Some(key) {
-        return Err(
-          mogh_error::Error::from(anyhow!(
-            "Node '{}' changed encryption key concurrently, try again",
-            node.name
-          ))
-          .status_code(StatusCode::CONFLICT),
-        );
-      }
+      ensure_current_key(node, key, filesystem_key)?;
       ids.push(id_uuid(&write.id)?);
       keys.push(key);
       data_keys.push(data.key);

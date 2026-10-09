@@ -110,6 +110,7 @@ pub(super) async fn device_key_expiry_suite() {
       device_key: Some(DeviceSession {
         public_key: expiry_key.clone(),
       }),
+      found_node: Default::default(),
     })
     .await
     .unwrap();
@@ -470,10 +471,23 @@ pub(super) async fn recovery_keys_suite() {
     None,
     None,
     None,
+    None,
   )
   .await
   .unwrap_err();
   assert_eq!(err.status, StatusCode::FORBIDDEN);
+  // Recorded against the recovery key with its error, like every
+  // refused write (a record per target: the request's device and
+  // the one the key recovers, the same here). Removed again: the
+  // trail checks below count the rows they plant.
+  let recorded = wait_logs("CreateRecoveryKey", 2).await;
+  assert!(recorded.iter().all(|log| {
+    log.actor.kind == ClientType::RecoveryKey && log.error.is_some()
+  }));
+  sqlx::query("DELETE FROM logs WHERE actor_type = 'RecoveryKey'")
+    .execute(crate::db::pool())
+    .await
+    .unwrap();
   let err = crate::api::read::dispatch(
     ReadRequest::ListRecoveryKeys(ListRecoveryKeys {
       device: device.id.clone(),

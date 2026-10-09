@@ -18,7 +18,8 @@
 --   on every List* endpoint (one `name ILIKE $n` clause per term;
 --   `ILIKE ALL(array)` is not indexable) and the Search endpoint's
 --   substring + similarity matching, cannot use btree indexes.
---   Trigram GIN indexes serve both.
+--   Trigram GIN indexes serve both, except where another index
+--   narrows a listing first (a user's api / signing keys).
 --   pg_trgm is a trusted contrib extension, bundled in
 --   the standard postgres images and available on managed
 --   providers.
@@ -154,6 +155,23 @@ CREATE TABLE key_providers (
   -- its secret S_.._S). NULL = the credential is the private key of
   -- a signing key of the remote user.
   credential_id   TEXT,
+  -- Vault: the namespace (sent as X-Vault-Namespace with every
+  -- request, the AppRole login included), the path the KV v2
+  -- engine is mounted at (NULL: the first segment of a key's
+  -- path names the mount) and the AppRole auth mount, auth/
+  -- included (NULL: auth/approle). Written without surrounding
+  -- slashes or whitespace, as the write api takes them.
+  namespace       TEXT,
+  kv_mount        TEXT,
+  approle_mount   TEXT,
+  CONSTRAINT key_providers_vault_settings CHECK (
+    (kind = 'Vault' OR (
+      namespace IS NULL AND kv_mount IS NULL AND approle_mount IS NULL
+    ))
+    AND namespace ~ '^[^/[:space:]](.*[^/[:space:]])?$'
+    AND kv_mount ~ '^[^/[:space:]](.*[^/[:space:]])?$'
+    AND approle_mount ~ '^auth/[^/[:space:]](.*[^/[:space:]])?$'
+  ),
   -- Credential files on the Core host: the bearer token / AppRole
   -- secret id / application credential secret / Cicada api secret
   -- or signing key, and for OvhKms the mTLS access certificate PEM
@@ -358,6 +376,13 @@ CREATE TABLE users (
   -- The subject (`sub`) of the latest token exchanged for the
   -- user: which repository / run / service account used it last.
   workload_subject   TEXT NOT NULL DEFAULT '',
+  -- Ended login sessions: a session jwt issued before this time is
+  -- refused (401, uncounted), but the one whose SHA-256 (hex) is
+  -- `sessions_kept`. Set by a change of how the user logs in
+  -- (password, 2FA, an unlinked login: the session making it is
+  -- kept) and by EndUserSessions (none kept). NULL: none ended.
+  sessions_valid_after TIMESTAMPTZ,
+  sessions_kept      TEXT NOT NULL DEFAULT '',
   created_at         TIMESTAMPTZ NOT NULL,
   updated_at         TIMESTAMPTZ NOT NULL,
   CONSTRAINT users_workload CHECK (
@@ -531,8 +556,11 @@ CREATE TABLE api_keys (
   UNIQUE (user_id, name)
 );
 
-CREATE INDEX api_keys_name_trgm
-  ON api_keys USING GIN (name gin_trgm_ops);
+-- No trigram index on name: the one name search (the `terms`
+-- filter of a user's key listing) is narrowed by user_id first,
+-- through the (user_id, name) unique index, and Search does not
+-- cover api keys, so the planner could never choose one. The same
+-- holds for signing_keys.
 
 -- Short lived tokens minted from api keys (the write api's
 -- CreateApiToken, and the Vault compatible API's AppRole login). A
@@ -557,10 +585,11 @@ CREATE INDEX api_tokens_api_key ON api_tokens(api_key_id);
 CREATE INDEX api_tokens_expires ON api_tokens(expires_at);
 
 -- Key pairs users authenticate requests with (mogh_auth signing
--- keys): the user keeps the private key and signs each request
--- (X-API-SIGNATURE / X-API-TIMESTAMP, a Noise IK message for Core's
--- key over the method, path and query, timestamp and body hash);
--- Core stores the public key and recognizes the signer by it. The
+-- keys): the user keeps the private key and signs each request (an
+-- Ed25519 signature, X-API-SIGNATURE, over the host, method, path
+-- and query, timestamp, nonce and body of the request); Core
+-- stores the public key and verifies the signature with it alone,
+-- holding no key of its own which could sign for the user. The
 -- same rules as api_keys: the owner's names unique, enabled,
 -- expiry, a source ip whitelist on top of the user's. No secret is
 -- stored.
@@ -581,9 +610,6 @@ CREATE TABLE signing_keys (
   updated_at  TIMESTAMPTZ NOT NULL,
   UNIQUE (user_id, name)
 );
-
-CREATE INDEX signing_keys_name_trgm
-  ON signing_keys USING GIN (name gin_trgm_ops);
 
 CREATE TABLE devices (
   id          UUID PRIMARY KEY,
@@ -899,7 +925,12 @@ CREATE TABLE nodes (
   -- inode allocation for real nodes starts at 2.
   parent          BIGINT NOT NULL DEFAULT 1,
   name            TEXT NOT NULL,
-  perm            INTEGER,
+  -- The unix mode a device applies: the permission bits and
+  -- setuid / setgid / sticky, at most 0o7777 (4095) as the write api
+  -- takes it. A value out of the range is refused here rather than
+  -- wrapped or masked when read.
+  perm            INTEGER
+    CONSTRAINT nodes_perm_range CHECK (perm BETWEEN 0 AND 4095),
   kind            TEXT NOT NULL DEFAULT 'Folder'
     CHECK (kind IN ('Folder', 'File')),
   checkpointing   TEXT NOT NULL DEFAULT 'Inherit'
@@ -1341,6 +1372,23 @@ CREATE TABLE secret_providers (
   -- its secret S_.._S). NULL = the credential is the private key of
   -- a signing key of the remote user.
   credential_id   TEXT,
+  -- Vault: the namespace (sent as X-Vault-Namespace with every
+  -- request, the AppRole login included), the path the KV v2
+  -- engine is mounted at (NULL: the first segment of a mapping's
+  -- path names the mount) and the AppRole auth mount, auth/
+  -- included (NULL: auth/approle). Written without surrounding
+  -- slashes or whitespace, as the write api takes them.
+  namespace       TEXT,
+  kv_mount        TEXT,
+  approle_mount   TEXT,
+  CONSTRAINT secret_providers_vault_settings CHECK (
+    (kind = 'Vault' OR (
+      namespace IS NULL AND kv_mount IS NULL AND approle_mount IS NULL
+    ))
+    AND namespace ~ '^[^/[:space:]](.*[^/[:space:]])?$'
+    AND kv_mount ~ '^[^/[:space:]](.*[^/[:space:]])?$'
+    AND approle_mount ~ '^auth/[^/[:space:]](.*[^/[:space:]])?$'
+  ),
   -- The credential (Vault token / AppRole secret id, Barbican
   -- application credential secret, Cicada api secret / signing
   -- key) is stored one of two ways:
@@ -1505,8 +1553,18 @@ CREATE TABLE logs (
   -- for the 'System' actor.
   ip           INET NOT NULL,
   -- The resource the request addressed, if any: kind, plus id
-  -- and/or name depending on how the request referenced it.
-  target_type  TEXT,
+  -- and/or name depending on how the request referenced it. An
+  -- enum like every other (the LogTargetKind strings): audit rows
+  -- outlive code versions (90 days by default, forever with the
+  -- retention off), so a variant renamed or dropped takes the
+  -- migration mapping the old rows with it, or the logs listing
+  -- would fail on them.
+  target_type  TEXT CHECK (target_type IN ('Filesystem', 'Node',
+    'Secret', 'Environment', 'SecretProvider', 'SecretMapping',
+    'FilesystemProvider', 'KeyProvider', 'LoginProvider',
+    'TrustedIssuer', 'EncryptionKey', 'Checkpoint', 'Policy', 'User',
+    'Device', 'OnboardingKey', 'RecoveryKey', 'ApiKey', 'ApiToken',
+    'SigningKey')),
   target_id    UUID,
   target_name  TEXT,
   -- Node targeted rows carry their owning filesystem, so the
@@ -1701,12 +1759,43 @@ BEGIN
 END;
 $$;
 
+-- The provider tables holding a credential envelope (key, login and
+-- secret providers; filesystem providers in their own function
+-- below) bump updated_at on every UPDATE but a rewrap of the
+-- credential, like the envelope tables (envelope_bump_updated_at
+-- below): a key rotation moves its wrapped data key onto another
+-- master key over the same ciphertext (its nonce unchanged) and
+-- changes nothing else. That is no change of the provider, and a
+-- bump would move what is computed from it (a secret provider's
+-- updated_at goes into the fingerprint of every environment mapped
+-- through it, so remote Cores and devices would re-render them all
+-- for nothing). The rows are small: compared whole, as json.
+CREATE FUNCTION credential_bump_updated_at() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+  IF NEW.credential_key IS DISTINCT FROM OLD.credential_key
+     AND NEW.credential_data_nonce
+       IS NOT DISTINCT FROM OLD.credential_data_nonce
+     AND to_jsonb(NEW) - ARRAY['updated_at', 'encryption_key',
+       'credential_key', 'credential_key_nonce', 'credential_data']
+     IS NOT DISTINCT FROM
+     to_jsonb(OLD) - ARRAY['updated_at', 'encryption_key',
+       'credential_key', 'credential_key_nonce', 'credential_data']
+  THEN
+    NEW.updated_at = OLD.updated_at;
+    RETURN NEW;
+  END IF;
+  NEW.updated_at = now();
+  RETURN NEW;
+END;
+$$;
+
 CREATE TRIGGER encryption_keys_updated_at
   BEFORE UPDATE ON encryption_keys
   FOR EACH ROW EXECUTE FUNCTION bump_updated_at();
 CREATE TRIGGER key_providers_updated_at
   BEFORE UPDATE ON key_providers
-  FOR EACH ROW EXECUTE FUNCTION bump_updated_at();
+  FOR EACH ROW EXECUTE FUNCTION credential_bump_updated_at();
 -- users.workload_subject is telemetry (which workload used the
 -- user last, rewritten by every token exchange of a rule matched
 -- by many repositories / refs), not a change of the user: like
@@ -1734,7 +1823,7 @@ CREATE TRIGGER external_logins_updated_at
   FOR EACH ROW EXECUTE FUNCTION bump_updated_at();
 CREATE TRIGGER login_providers_updated_at
   BEFORE UPDATE ON login_providers
-  FOR EACH ROW EXECUTE FUNCTION bump_updated_at();
+  FOR EACH ROW EXECUTE FUNCTION credential_bump_updated_at();
 CREATE TRIGGER trusted_issuers_updated_at
   BEFORE UPDATE ON trusted_issuers
   FOR EACH ROW EXECUTE FUNCTION bump_updated_at();
@@ -1785,15 +1874,23 @@ CREATE TRIGGER recovery_keys_updated_at
 -- Like the devices trigger, these compare the row MINUS the
 -- status columns, so a future config column bumps updated_at by
 -- default and only new status columns need adding to the
--- exclusion.
+-- exclusion. A filesystem provider's credential rewrap is no
+-- change either (see credential_bump_updated_at).
 CREATE FUNCTION filesystem_providers_bump_updated_at()
 RETURNS trigger
 LANGUAGE plpgsql AS
 $$
+DECLARE
+  unchanged TEXT[] := ARRAY['updated_at', 'last_sync'];
 BEGIN
-  IF to_jsonb(NEW) - 'updated_at' - 'last_sync'
-     IS DISTINCT FROM
-     to_jsonb(OLD) - 'updated_at' - 'last_sync'
+  IF NEW.credential_key IS DISTINCT FROM OLD.credential_key
+     AND NEW.credential_data_nonce
+       IS NOT DISTINCT FROM OLD.credential_data_nonce
+  THEN
+    unchanged := unchanged || ARRAY['encryption_key',
+      'credential_key', 'credential_key_nonce', 'credential_data'];
+  END IF;
+  IF to_jsonb(NEW) - unchanged IS DISTINCT FROM to_jsonb(OLD) - unchanged
   THEN
     NEW.updated_at = now();
   END IF;
@@ -1843,6 +1940,10 @@ CREATE TRIGGER environments_updated_at
 -- The rows are compared as copies with the envelope's key half, the
 -- ciphertext and updated_at cleared: a comparison including the
 -- ciphertext would detoast it (a whole file, per rewrapped row).
+-- A node's synced marker cleared (or set) alone is no modification
+-- either: the source release clears every marker of the filesystem
+-- (filesystem_source.rs), and a bump would have devices refetch the
+-- whole tree, though no contents changed.
 -- Every other UPDATE bumps, one changing nothing included.
 CREATE FUNCTION envelope_bump_updated_at() RETURNS trigger
 LANGUAGE plpgsql AS
@@ -1851,6 +1952,26 @@ DECLARE
   new_row RECORD;
   old_row RECORD;
 BEGIN
+  -- Nested: an expression naming synced_oid only plans on nodes.
+  IF TG_TABLE_NAME = 'nodes' THEN
+    IF NEW.synced_oid IS DISTINCT FROM OLD.synced_oid
+       AND NEW.data_key IS NOT DISTINCT FROM OLD.data_key
+       AND NEW.data_data_nonce IS NOT DISTINCT FROM OLD.data_data_nonce
+    THEN
+      new_row := NEW;
+      old_row := OLD;
+      new_row.updated_at := NULL;
+      old_row.updated_at := NULL;
+      new_row.synced_oid := NULL;
+      old_row.synced_oid := NULL;
+      new_row.data_data := NULL;
+      old_row.data_data := NULL;
+      IF new_row IS NOT DISTINCT FROM old_row THEN
+        NEW.updated_at = OLD.updated_at;
+        RETURN NEW;
+      END IF;
+    END IF;
+  END IF;
   IF NEW.data_key IS DISTINCT FROM OLD.data_key
      AND NEW.data_data_nonce IS NOT DISTINCT FROM OLD.data_data_nonce
   THEN
@@ -1890,7 +2011,7 @@ CREATE TRIGGER policies_updated_at
   FOR EACH ROW EXECUTE FUNCTION bump_updated_at();
 CREATE TRIGGER secret_providers_updated_at
   BEFORE UPDATE ON secret_providers
-  FOR EACH ROW EXECUTE FUNCTION bump_updated_at();
+  FOR EACH ROW EXECUTE FUNCTION credential_bump_updated_at();
 CREATE TRIGGER secret_mappings_updated_at
   BEFORE UPDATE ON secret_mappings
   FOR EACH ROW EXECUTE FUNCTION bump_updated_at();
@@ -1903,3 +2024,110 @@ CREATE TRIGGER supporter_branding_updated_at
 CREATE TRIGGER logs_updated_at
   BEFORE UPDATE ON logs
   FOR EACH ROW EXECUTE FUNCTION bump_updated_at();
+
+-- Nothing takes a new reference to an archived encryption key. A
+-- key is archived only while no active item references it (the
+-- in-use check of batch_delete_encryption_keys_checked, run with
+-- the key row locked FOR UPDATE), and is not loaded until it is
+-- restored: whatever was newly stored under it would read as
+-- uninitialized. A write checks its key before its transaction (the
+-- data is encrypted first; a provider sync encrypts a whole chunk
+-- from its listing), and its foreign key does not close the gap:
+-- the FOR KEY SHARE lock of the reference check waits out an
+-- archive holding the key row, then passes on the archived row,
+-- which still exists. This check takes the same lock and reads the
+-- row the lock was granted on (under READ COMMITTED a lock that
+-- waited returns the row as the archive left it): a write either
+-- locks the key first, and is then an active reference the
+-- archive's in-use check waits for and sees, or follows the archive
+-- and is refused (409 through conflict_on_unique_violation, on
+-- 'encryption_key_active').
+--
+-- It guards every column naming the key data or a credential rests
+-- under (nodes, secrets, checkpoints, the filesystem / environment
+-- default keys, the providers' credentials, the app secrets), on
+-- an insert and on a row moving onto another key. A write keeping
+-- its row's key takes no new reference (the archive needed that
+-- row archived or moved off first), and a restore moves no key: it
+-- checks its keys itself (ensure_keys_active).
+CREATE FUNCTION refuse_archived_encryption_key() RETURNS trigger
+LANGUAGE plpgsql AS $$
+DECLARE
+  new_key UUID;
+  old_key UUID;
+  key_name TEXT;
+  key_archived BOOLEAN;
+BEGIN
+  IF TG_TABLE_NAME = 'users' THEN
+    new_key := NEW.totp_encryption_key;
+    IF TG_OP = 'UPDATE' THEN
+      old_key := OLD.totp_encryption_key;
+    END IF;
+  ELSE
+    new_key := NEW.encryption_key;
+    IF TG_OP = 'UPDATE' THEN
+      old_key := OLD.encryption_key;
+    END IF;
+  END IF;
+  IF new_key IS NULL OR new_key IS NOT DISTINCT FROM old_key THEN
+    RETURN NEW;
+  END IF;
+  -- No `archived` filter in the WHERE: a row filtered out on the
+  -- statement's snapshot is never locked, so the wait (and the
+  -- re-read after it) would not happen.
+  SELECT name, archived IS NOT NULL INTO key_name, key_archived
+    FROM encryption_keys WHERE id = new_key FOR KEY SHARE;
+  IF key_archived THEN
+    RAISE EXCEPTION 'Encryption key ''%'' is archived: nothing can '
+      'be stored under it until it is restored (if it was archived '
+      'while this write was under way, retry)', key_name
+      USING ERRCODE = 'check_violation',
+        CONSTRAINT = 'encryption_key_active';
+  END IF;
+  RETURN NEW;
+END $$;
+
+CREATE TRIGGER key_providers_active_encryption_key
+  BEFORE INSERT OR UPDATE OF encryption_key ON key_providers
+  FOR EACH ROW WHEN (NEW.encryption_key IS NOT NULL)
+  EXECUTE FUNCTION refuse_archived_encryption_key();
+CREATE TRIGGER users_active_encryption_key
+  BEFORE INSERT OR UPDATE OF totp_encryption_key ON users
+  FOR EACH ROW WHEN (NEW.totp_encryption_key IS NOT NULL)
+  EXECUTE FUNCTION refuse_archived_encryption_key();
+CREATE TRIGGER login_providers_active_encryption_key
+  BEFORE INSERT OR UPDATE OF encryption_key ON login_providers
+  FOR EACH ROW WHEN (NEW.encryption_key IS NOT NULL)
+  EXECUTE FUNCTION refuse_archived_encryption_key();
+CREATE TRIGGER filesystem_providers_active_encryption_key
+  BEFORE INSERT OR UPDATE OF encryption_key ON filesystem_providers
+  FOR EACH ROW WHEN (NEW.encryption_key IS NOT NULL)
+  EXECUTE FUNCTION refuse_archived_encryption_key();
+CREATE TRIGGER filesystems_active_encryption_key
+  BEFORE INSERT OR UPDATE OF encryption_key ON filesystems
+  FOR EACH ROW WHEN (NEW.encryption_key IS NOT NULL)
+  EXECUTE FUNCTION refuse_archived_encryption_key();
+CREATE TRIGGER nodes_active_encryption_key
+  BEFORE INSERT OR UPDATE OF encryption_key ON nodes
+  FOR EACH ROW WHEN (NEW.encryption_key IS NOT NULL)
+  EXECUTE FUNCTION refuse_archived_encryption_key();
+CREATE TRIGGER environments_active_encryption_key
+  BEFORE INSERT OR UPDATE OF encryption_key ON environments
+  FOR EACH ROW WHEN (NEW.encryption_key IS NOT NULL)
+  EXECUTE FUNCTION refuse_archived_encryption_key();
+CREATE TRIGGER secrets_active_encryption_key
+  BEFORE INSERT OR UPDATE OF encryption_key ON secrets
+  FOR EACH ROW WHEN (NEW.encryption_key IS NOT NULL)
+  EXECUTE FUNCTION refuse_archived_encryption_key();
+CREATE TRIGGER checkpoints_active_encryption_key
+  BEFORE INSERT OR UPDATE OF encryption_key ON checkpoints
+  FOR EACH ROW WHEN (NEW.encryption_key IS NOT NULL)
+  EXECUTE FUNCTION refuse_archived_encryption_key();
+CREATE TRIGGER secret_providers_active_encryption_key
+  BEFORE INSERT OR UPDATE OF encryption_key ON secret_providers
+  FOR EACH ROW WHEN (NEW.encryption_key IS NOT NULL)
+  EXECUTE FUNCTION refuse_archived_encryption_key();
+CREATE TRIGGER supporter_key_active_encryption_key
+  BEFORE INSERT OR UPDATE OF encryption_key ON supporter_key
+  FOR EACH ROW WHEN (NEW.encryption_key IS NOT NULL)
+  EXECUTE FUNCTION refuse_archived_encryption_key();

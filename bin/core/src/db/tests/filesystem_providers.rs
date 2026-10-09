@@ -425,21 +425,44 @@ pub(super) async fn filesystem_providers_suite() {
   )
   .await
   .unwrap();
+  // A sync writes under the filesystem's key, pinning a keyless
+  // filesystem first (sync_write_key).
+  query::filesystem::pin_encryption_key(&fs_a.id, &key_id)
+    .await
+    .unwrap();
   query::node::update_node_from_sync(
+    &fs_a.id,
     node.id.clone(),
     key_id.clone(),
     encrypted_data("blob"),
     4,
     "oid-1",
-    None,
-    None,
   )
   .await
   .unwrap();
 
+  // A folder beside it, which never holds a marker.
+  let folder = query::node::create_node(
+    crate::db::query::node::CreateNodeQuery {
+      filesystem: fs_a.id.clone(),
+      parent: 1,
+      name: String::from("synced-dir"),
+      kind: NodeKind::Folder,
+      perm: None,
+      checkpointing: None,
+      interpolation: None,
+    },
+  )
+  .await
+  .unwrap();
+  let synced_stamp =
+    query::node::get_node(&node.id.0).await.unwrap().updated_at;
+
   // Clearing the source releases the filesystem: it is
   // hand-managed again, and its synced markers are cleared so a
-  // later re-source must not trust the stale oids.
+  // later re-source must not trust the stale oids. No contents
+  // change: the files keep their updated_at (the devices' content
+  // cache key), and rows without a marker are not even written.
   let released = query::filesystem::update_filesystem(
     &empty_update(&fs_a.id),
     SourceChange::Clear,
@@ -455,6 +478,14 @@ pub(super) async fn filesystem_providers_suite() {
   );
   let released = query::node::get_node(&node.id.0).await.unwrap();
   assert!(released.synced_oid.is_none());
+  assert_eq!(released.updated_at, synced_stamp);
+  assert_eq!(
+    query::node::get_node(&folder.id.0)
+      .await
+      .unwrap()
+      .updated_at,
+    folder.updated_at
+  );
 
   // Re-source and re-mark for the archive / purge flow below.
   set_source(source(
@@ -467,16 +498,18 @@ pub(super) async fn filesystem_providers_suite() {
   .await
   .unwrap();
   query::node::update_node_from_sync(
+    &fs_a.id,
     node.id.clone(),
     key_id.clone(),
     encrypted_data("blob"),
     4,
     "oid-1",
-    None,
-    None,
   )
   .await
   .unwrap();
+
+  let remarked_stamp =
+    query::node::get_node(&node.id.0).await.unwrap().updated_at;
 
   // Archiving the provider keeps the sources (the guard still
   // names the archived holder).
@@ -538,6 +571,14 @@ pub(super) async fn filesystem_providers_suite() {
   );
   let node = query::node::get_node(&node.id.0).await.unwrap();
   assert!(node.synced_oid.is_none());
+  assert_eq!(node.updated_at, remarked_stamp);
+  assert_eq!(
+    query::node::get_node(&folder.id.0)
+      .await
+      .unwrap()
+      .updated_at,
+    folder.updated_at
+  );
 
   // A credential move is compare-and-swap on the envelope it read
   // (like every other envelope move): an UpdateFilesystemProvider

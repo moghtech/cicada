@@ -14,6 +14,7 @@ use mogh_error::{
 };
 use sqlx::{Postgres, Transaction};
 
+use super::container::Container;
 use crate::db::query::filesystem_source::{
   Source, clear_source, set_source,
 };
@@ -53,38 +54,10 @@ fn provider_kind_col(table: &str) -> String {
   )
 }
 
-/// Selects the count of nodes (archived included) still holding
-/// data under a key other than the filesystem's alongside `*` (as
-/// `unrotated_nodes`), so records carry the derived rotation
-/// health (see row::filesystem_record). `table` names / aliases
-/// the filesystems table in the surrounding query. Served by the
-/// partial `nodes_fs_key` index, whose predicate names the key (a
-/// node holds data exactly when it names one: `nodes_data_keyed`).
-/// Every filesystem read pays for it (each inheriting file read
-/// too), so "another key" is the two index ranges below and above
-/// the filesystem's key, which hold only the unrotated nodes
-/// (normally none): `IS DISTINCT FROM` is no index range, and walks
-/// every keyed node of the filesystem; neither is an `OR` of the
-/// two ranges. A filesystem without a key counts all keyed nodes.
-fn unrotated_nodes_col(table: &str) -> String {
-  format!(
-    "(CASE WHEN {table}.encryption_key IS NULL THEN \
-      (SELECT COUNT(*) FROM nodes n \
-      WHERE n.filesystem = {table}.id AND n.encryption_key IS NOT NULL) \
-    ELSE \
-      (SELECT COUNT(*) FROM nodes n \
-      WHERE n.filesystem = {table}.id \
-      AND n.encryption_key < {table}.encryption_key) \
-      + (SELECT COUNT(*) FROM nodes n \
-      WHERE n.filesystem = {table}.id \
-      AND n.encryption_key > {table}.encryption_key) \
-    END) AS unrotated_nodes"
-  )
-}
-
 /// `{table}.*` plus the derived [provider_endpoint_col],
-/// [provider_kind_col] and [unrotated_nodes_col]: the column list
-/// of every select and `RETURNING` mapped by
+/// [provider_kind_col] and `unrotated_nodes`
+/// ([Container::unrotated_col]): the column list of every select
+/// and `RETURNING` mapped by
 /// row::filesystem_record, which requires them all, so a write's
 /// read-back has the same shape as a Get. `table` names / aliases
 /// the filesystems table in the query.
@@ -93,7 +66,7 @@ pub(crate) fn record_cols(table: &str) -> String {
     "{table}.*, {}, {}, {}",
     provider_endpoint_col(table),
     provider_kind_col(table),
-    unrotated_nodes_col(table),
+    Container::Filesystem.unrotated_col(table),
   )
 }
 
@@ -310,17 +283,9 @@ pub async fn ensure_active(
 pub async fn is_archived(
   id: &FilesystemId,
 ) -> mogh_error::Result<bool> {
-  Ok(
-    sqlx::query_scalar::<_, bool>(
-      "SELECT EXISTS (
-         SELECT 1 FROM filesystems
-         WHERE id = $1 AND archived IS NOT NULL)",
-    )
-    .bind(id_uuid(id)?)
-    .fetch_one(pool())
+  Container::Filesystem
+    .is_archived(pool(), id_uuid(id)?)
     .await
-    .context("Failed to query database for filesystem")?,
-  )
 }
 
 /// The filesystems among `ids` that are archived (`archived`) or
@@ -341,33 +306,71 @@ pub async fn ids_in_state(
   .map_err(Into::into)
 }
 
-/// The archived filesystems a reference (id or name) names: several
-/// can share a name once archived. A reference that is some
-/// filesystem's id names that one only, whatever other names spell
-/// it (the id wins, as in [get_filesystem]).
-pub async fn archived_ids_by_reference(
-  id_or_name: &str,
-) -> mogh_error::Result<Vec<FilesystemId>> {
+/// The filesystems a device's declared references (ids or names)
+/// name, for its event interest
+/// ([resolve_interest](crate::ws::resolve_interest_checked)), in one
+/// query whatever their number. A reference names the active
+/// filesystem [get_filesystem] resolves it to (the id match wins:
+/// names are free text, and one can spell another filesystem's id),
+/// and when there is none, the archived filesystems it names
+/// (several can share a name once archived; a reference which is
+/// some filesystem's id names that one only).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ReferencedFilesystems {
+  pub active: Vec<FilesystemId>,
+  pub archived: Vec<FilesystemId>,
+}
+
+/// See [ReferencedFilesystems].
+pub async fn referenced_filesystems(
+  references: &[&str],
+) -> mogh_error::Result<ReferencedFilesystems> {
   use cicada_client::entities::typeid::ResourceId as _;
-  let ids = sqlx::query_scalar::<_, uuid::Uuid>(
-    "SELECT id FROM filesystems
-     WHERE archived IS NOT NULL
-       AND (id = $1 OR (
-         name = $2
-         AND NOT EXISTS(SELECT 1 FROM filesystems WHERE id = $1)
-       ))",
+  let mut referenced = ReferencedFilesystems::default();
+  if references.is_empty() {
+    return Ok(referenced);
+  }
+  let ids = references
+    .iter()
+    .map(|reference| maybe_id::<FilesystemId>(reference))
+    .collect::<Vec<_>>();
+  let rows = sqlx::query_as::<_, (uuid::Uuid, bool)>(
+    "WITH refs AS (
+       SELECT * FROM UNNEST($1::text[], $2::uuid[])
+         WITH ORDINALITY AS r(name, id, ord)
+     ),
+     active AS (
+       SELECT DISTINCT ON (refs.ord) refs.ord, f.id
+       FROM refs JOIN filesystems f
+         ON (f.id = refs.id OR f.name = refs.name)
+        AND f.archived IS NULL
+       ORDER BY refs.ord, (f.id = refs.id) IS TRUE DESC
+     )
+     SELECT id, TRUE FROM active
+     UNION ALL
+     SELECT f.id, FALSE
+     FROM refs JOIN filesystems f
+       ON f.archived IS NOT NULL
+      AND (f.id = refs.id OR (
+        f.name = refs.name
+        AND NOT EXISTS(SELECT 1 FROM filesystems x WHERE x.id = refs.id)
+      ))
+     WHERE NOT EXISTS(SELECT 1 FROM active a WHERE a.ord = refs.ord)",
   )
-  .bind(maybe_id::<FilesystemId>(id_or_name))
-  .bind(id_or_name)
+  .bind(references)
+  .bind(ids)
   .fetch_all(pool())
   .await
-  .context("Failed to query archived filesystems")?;
-  Ok(
-    ids
-      .into_iter()
-      .map(|id| FilesystemId::from_u128(id.as_u128()))
-      .collect(),
-  )
+  .context("Failed to look up the referenced filesystems")?;
+  for (id, active) in rows {
+    let id = FilesystemId::from_u128(id.as_u128());
+    if active {
+      referenced.active.push(id);
+    } else {
+      referenced.archived.push(id);
+    }
+  }
+  Ok(referenced)
 }
 
 /// Create the filesystem, its (already normalized and verified)
@@ -423,47 +426,15 @@ pub async fn fetch_any(
 /// filesystem created before any encryption key existed): the
 /// first file write (by the api, or a git sync) pins the
 /// filesystem-wide key, so every later file lands on the same one.
-///
-/// Returns the filesystem's key after the pin: `key`, or the one a
-/// concurrent pin (or an update) set first, which the caller then
-/// encrypts under instead. Read in its own statement after the
-/// update, so under READ COMMITTED it sees a concurrent pin the
-/// update waited for.
+/// Returns the filesystem's key after the pin, see
+/// [Container::pin_key].
 pub async fn pin_encryption_key(
   id: &FilesystemId,
   key: &cicada_client::entities::encryption_key::EncryptionKeyId,
 ) -> mogh_error::Result<
   cicada_client::entities::encryption_key::EncryptionKeyId,
 > {
-  use cicada_client::entities::typeid::ResourceId as _;
-  let id = id_uuid(id)?;
-  sqlx::query(
-    "UPDATE filesystems SET encryption_key = $2
-     WHERE id = $1 AND encryption_key IS NULL",
-  )
-  .bind(id)
-  .bind(id_uuid(key)?)
-  .execute(pool())
-  .await
-  .context("Failed to pin filesystem encryption key")?;
-  let pinned: Option<uuid::Uuid> = sqlx::query_scalar(
-    "SELECT encryption_key FROM filesystems WHERE id = $1",
-  )
-  .bind(id)
-  .fetch_optional(pool())
-  .await
-  .context("Failed to query filesystem encryption key")?
-  .context("Failed to find filesystem with given parameters.")
-  .status_code(StatusCode::NOT_FOUND)?;
-  Ok(match pinned {
-    Some(pinned) => {
-      cicada_client::entities::encryption_key::EncryptionKeyId::from_u128(
-        pinned.as_u128(),
-      )
-    }
-    // Cleared again in between: write under the requested key.
-    None => key.clone(),
-  })
+  Container::Filesystem.pin_key(id_uuid(id)?, key).await
 }
 
 /// How an update changes the filesystem's source, resolved by the
@@ -660,6 +631,7 @@ pub async fn restore_filesystem_on(
     "",
     |query| query,
     &filesystem.name,
+    Some(crate::names::MAX_NAME_BYTES),
   )
   .await?;
 

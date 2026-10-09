@@ -1552,6 +1552,7 @@ pub(super) async fn audit_enrich_suite() {
             None,
             None,
             None,
+            None,
           )
           .await
           .unwrap();
@@ -2050,6 +2051,97 @@ pub(super) async fn audit_enrich_suite() {
   assert_eq!(
     decode_any(&target.filesystem.as_ref().unwrap().0).unwrap(),
     fs_uuid.as_u128()
+  );
+
+  // A read records the node its resolver found
+  // (ReadArgs::found_node) rather than looking it up again: the
+  // FindNode resolver hands the node over...
+  let locator = || {
+    AuditTarget::node(NodeLocator::Find(FindNode::with_parent_name(
+      fs.id.clone(),
+      folder.inode,
+      "audit-enrich-readme.md",
+      false,
+      Vec::new(),
+    )))
+    .unwrap()
+  };
+  {
+    use mogh_resolver::Resolve as _;
+    let args = super::read_args(client.clone());
+    FindNode::with_parent_name(
+      fs.id.clone(),
+      folder.inode,
+      "audit-enrich-readme.md",
+      false,
+      Vec::new(),
+    )
+    .resolve(&args)
+    .await
+    .unwrap();
+    let targets = audit::with_found_node(
+      vec![locator()],
+      args.found_node.get().unwrap(),
+    )
+    .unwrap();
+    audit::record(
+      LogOperation::Read,
+      "AuditEnrichLocatorResolved",
+      &client,
+      TEST_IP,
+      targets,
+      None,
+    );
+    let logs = wait_logs("AuditEnrichLocatorResolved", 1).await;
+    let target = logs[0].target.as_ref().unwrap();
+    assert_eq!(
+      decode_any(target.id.as_ref().unwrap()).unwrap(),
+      file_uuid.as_u128()
+    );
+    assert_eq!(
+      target.name.as_deref(),
+      Some("audit-enrich-readme.md")
+    );
+    assert_eq!(
+      decode_any(&target.filesystem.as_ref().unwrap().0).unwrap(),
+      fs_uuid.as_u128()
+    );
+  }
+  // ...and the record targets it as found, with no lookup: a found
+  // node the database doesn't have (the locator would find the file
+  // above) is recorded as it was found. A found folder is no record.
+  let found_id = new_id();
+  let targets = audit::with_found_node(
+    vec![locator()],
+    &audit::FoundNode::new(
+      found_id,
+      "audit-enrich-found.md",
+      fs_uuid,
+      false,
+    ),
+  )
+  .unwrap();
+  audit::record(
+    LogOperation::Read,
+    "AuditEnrichLocatorFound",
+    &client,
+    TEST_IP,
+    targets,
+    None,
+  );
+  let logs = wait_logs("AuditEnrichLocatorFound", 1).await;
+  let target = logs[0].target.as_ref().unwrap();
+  assert_eq!(
+    decode_any(target.id.as_ref().unwrap()).unwrap(),
+    found_id.as_u128()
+  );
+  assert_eq!(target.name.as_deref(), Some("audit-enrich-found.md"));
+  assert!(
+    audit::with_found_node(
+      vec![locator()],
+      &audit::FoundNode::new(found_id, "docs", fs_uuid, true),
+    )
+    .is_none()
   );
 
   // An interpolated read records the environments applied: the
@@ -3099,6 +3191,63 @@ pub(super) async fn logs_page_cap_suite() {
   }
 
   sqlx::query("DELETE FROM logs WHERE method = 'PageCap'")
+    .execute(crate::db::pool())
+    .await
+    .unwrap();
+}
+
+/// A failed request's error is stored cut to its first 4 KiB: an
+/// error can echo what the request sent (every environment a refused
+/// export named, the text a parse stopped at), and the record is the
+/// backstop that keeps one request from writing an outsized row.
+/// The kept start says what failed, the end how long it was.
+pub(super) async fn log_error_cap_suite() {
+  use cicada_client::entities::{ClientType, log::LogOperation};
+
+  use crate::db::query::log::{CreateLogQuery, MAX_LOG_ERROR_BYTES};
+
+  let record = async |error: String| {
+    query::log::create_log(CreateLogQuery {
+      operation: LogOperation::Update,
+      method: String::from("LogErrorCap"),
+      actor_type: ClientType::User,
+      actor_id: crate::db::sql::new_id(),
+      actor_name: String::from("log-error-cap"),
+      ip: TEST_IP,
+      target_type: None,
+      target_id: None,
+      target_name: None,
+      target_filesystem: None,
+      target_environments: Vec::new(),
+      login_expires_at: None,
+      read_dedupe_disabled: false,
+      error: Some(error),
+    })
+    .await
+    .unwrap()
+    .error
+    .unwrap()
+  };
+  // An error echoing a megabyte of input.
+  let echoed = format!(
+    "Permission denied for environments: {}",
+    "ünicode/environment, ".repeat(50_000)
+  );
+  let stored = record(echoed.clone()).await;
+  assert!(stored.len() <= MAX_LOG_ERROR_BYTES, "{}", stored.len());
+  assert!(
+    stored.starts_with("Permission denied for environments: ü")
+  );
+  assert!(
+    stored.ends_with(&format!("… (cut from {} bytes)", echoed.len())),
+    "stored {} bytes",
+    stored.len()
+  );
+  // What fits is stored whole.
+  let whole = "x".repeat(MAX_LOG_ERROR_BYTES);
+  assert_eq!(record(whole.clone()).await, whole);
+
+  sqlx::query("DELETE FROM logs WHERE method = 'LogErrorCap'")
     .execute(crate::db::pool())
     .await
     .unwrap();

@@ -1,9 +1,67 @@
 use super::*;
 
+/// A test router shaped like the nested auth router (paths without
+/// `/auth`, routes playing the auth server calling a hook) under
+/// the request context the auth server scopes for each request:
+/// the client ip, the request by the name the auth server gives it
+/// (its last path segment; `ExternalCallback` for a callback,
+/// `TokenExchange` for `/token`), and on a management request the
+/// user of its session jwt (which the auth server sets once the
+/// request authenticated). Then Cicada's own layer, as Core's
+/// [auth_router](crate::api::auth_router) has it.
+fn as_the_auth_server(router: axum::Router) -> axum::Router {
+  router
+    .layer(axum::middleware::from_fn(crate::auth::audit::refinable))
+    .layer(axum::middleware::from_fn(scope_as_the_auth_server))
+}
+
+async fn scope_as_the_auth_server(
+  mogh_auth_server::request_ip::RequestIp(ip): mogh_auth_server::request_ip::RequestIp,
+  req: axum::extract::Request,
+  next: axum::middleware::Next,
+) -> axum::response::Response {
+  use mogh_auth_server::{
+    AuthImpl as _, RequestContext, context,
+    middleware::extract_request_jwt, scope_request_context,
+  };
+  let path = req.uri().path().trim_matches('/').to_string();
+  let method: &'static str = if path.ends_with("/callback") {
+    context::EXTERNAL_CALLBACK
+  } else if path == "token" {
+    context::TOKEN_EXCHANGE
+  } else {
+    // A few names per test process.
+    Box::leak(
+      path
+        .rsplit('/')
+        .next()
+        .unwrap_or_default()
+        .to_string()
+        .into_boxed_str(),
+    )
+  };
+  let user_id = path
+    .starts_with("manage/")
+    .then(|| extract_request_jwt(req.headers()).ok().flatten())
+    .flatten()
+    .and_then(|jwt| {
+      crate::auth::CicadaAuthImpl
+        .jwt_provider()
+        .decode_sub(&jwt)
+        .ok()
+    });
+  scope_request_context(
+    RequestContext::new(ip, method, user_id),
+    next.run(req),
+  )
+  .await
+}
+
 /// The auth surface's audit trail: writes the auth server makes
 /// through the hooks are recorded against the request they run
-/// in (its ip, method and session), as a `/write` request would
-/// be, and hooks running outside a request record nothing.
+/// in (its ip, method and authenticated caller, the auth server's
+/// request context), as a `/write` request would be, and hooks
+/// running outside a request record nothing.
 pub(super) async fn auth_audit_suite() {
   use axum::{
     Router, body::Body, extract::ConnectInfo, routing::post,
@@ -137,116 +195,98 @@ pub(super) async fn auth_audit_suite() {
   .await
   .unwrap();
 
-  // A router shaped like the nested auth router: the layer sees
-  // the path without `/auth`, and the handler plays the auth
-  // server calling a hook for the session's user.
+  // A router shaped like the nested auth router, under the auth
+  // server's request context ([as_the_auth_server]): the handler
+  // plays the auth server calling a hook for the session's user.
   let alice_id = alice.id.0.clone();
-  let alice_lower_id = alice.id.0.clone();
   let alice_link_id = alice.id.0.clone();
   let route_link_provider_id = link_provider_id.clone();
-  let app = Router::new()
-    .route(
-      "/login/LoginLocalUser",
-      post(move || async move {
-        CicadaAuthImpl.record_login(local_login).await.map(|_| "ok")
-      }),
-    )
-    .route(
-      "/external/corp/callback",
-      post(move || async move {
-        CicadaAuthImpl
-          .record_login(provider_login)
-          .await
-          .map(|_| "ok")
-      }),
-    )
-    .route(
-      "/token",
-      post(move || async move {
-        CicadaAuthImpl
-          .record_login(workload_login)
-          .await
-          .map(|_| "ok")
-      }),
-    )
-    .route(
-      "/manage/CreateApiKey",
-      post(move || async move {
-        CicadaAuthImpl
-          .create_api_key(
-            alice_id,
-            mogh_auth_client::api::manage::CreateApiKey {
-              name: String::from("audited-key"),
-              expires: 0,
-              cidr_whitelist: Vec::new(),
+  let app = as_the_auth_server(
+    Router::new()
+      .route(
+        "/login/LoginLocalUser",
+        post(move || async move {
+          CicadaAuthImpl.record_login(local_login).await.map(|_| "ok")
+        }),
+      )
+      .route(
+        "/external/corp/callback",
+        post(move || async move {
+          CicadaAuthImpl
+            .record_login(provider_login)
+            .await
+            .map(|_| "ok")
+        }),
+      )
+      .route(
+        "/token",
+        post(move || async move {
+          CicadaAuthImpl
+            .record_login(workload_login)
+            .await
+            .map(|_| "ok")
+        }),
+      )
+      .route(
+        "/manage/CreateApiKey",
+        post(move || async move {
+          CicadaAuthImpl
+            .create_api_key(
+              alice_id,
+              mogh_auth_client::api::manage::CreateApiKey {
+                name: String::from("audited-key"),
+                expires: 0,
+                cidr_whitelist: Vec::new(),
+              },
+              String::from("K_auditedkey_K"),
+              String::from("hashed"),
+            )
+            .await
+            .map(|_| "ok")
+        }),
+      )
+      .route(
+        "/login/SignUpLocalUser",
+        post(|| async {
+          CicadaAuthImpl
+            .sign_up_local_user(
+              String::from("auth-audit-signup"),
+              String::from("hashed"),
+              false,
+            )
+            .await
+        }),
+      )
+      .route(
+        "/external/audit-link/callback",
+        post(move || async move {
+          // As the auth server completes a link: the link hook, then
+          // the sync of the provider's report. The hooks' bodies are
+          // called (the server's own info type can't be built here).
+          link_external_login_recorded(
+            alice_link_id.clone(),
+            ExternalLoginLink {
+              provider_id: route_link_provider_id.clone(),
+              kind: ExternalLoginKind::Oidc,
+              external_id: String::from("auth-audit-alice-sub"),
+              report: Default::default(),
+              stored_provider: true,
             },
-            String::from("K_auditedkey_K"),
-            String::from("hashed"),
           )
-          .await
-          .map(|_| "ok")
-      }),
-    )
-    .route(
-      "/manage/CreateApiKeyLowercaseBearer",
-      post(move || async move {
-        CicadaAuthImpl
-          .create_api_key(
-            alice_lower_id,
-            mogh_auth_client::api::manage::CreateApiKey {
-              name: String::from("audited-key-lowercase"),
-              expires: 0,
-              cidr_whitelist: Vec::new(),
+          .await?;
+          sync_external_user_recorded(
+            alice_link_id,
+            route_link_provider_id,
+            ExternalUserReport {
+              groups: Some(vec![String::from("audit-linked")]),
+              admin: None,
             },
-            String::from("K_auditedkeylower_K"),
-            String::from("hashed"),
           )
           .await
           .map(|_| "ok")
-      }),
-    )
-    .route(
-      "/login/SignUpLocalUser",
-      post(|| async {
-        CicadaAuthImpl
-          .sign_up_local_user(
-            String::from("auth-audit-signup"),
-            String::from("hashed"),
-            false,
-          )
-          .await
-      }),
-    )
-    .route(
-      "/external/audit-link/callback",
-      post(move || async move {
-        // As the auth server completes a link: the link hook, then
-        // the sync of the provider's report. The hooks' bodies are
-        // called (the server's own info type can't be built here).
-        link_external_login_recorded(
-          alice_link_id.clone(),
-          ExternalLoginLink {
-            provider_id: route_link_provider_id.clone(),
-            kind: ExternalLoginKind::Oidc,
-            external_id: String::from("auth-audit-alice-sub"),
-            report: Default::default(),
-            stored_provider: true,
-          },
-        )
-        .await?;
-        sync_external_user_recorded(
-          alice_link_id,
-          route_link_provider_id,
-          ExternalUserReport {
-            groups: Some(vec![String::from("audit-linked")]),
-            admin: None,
-          },
-        )
-        .await
-        .map(|_| "ok")
-      }),
-    )
-    .layer(axum::middleware::from_fn(crate::auth::audit::layer));
+        }),
+      ),
+  );
   let request = |path: &str, jwt: Option<&str>| {
     let mut request = axum::http::Request::post(path);
     if let Some(jwt) = jwt {
@@ -280,19 +320,6 @@ pub(super) async fn auth_audit_suite() {
   assert_eq!(target.kind, LogTargetKind::ApiKey);
   assert_eq!(target.name.as_deref(), Some("audited-key"));
   assert!(target.id.is_some());
-
-  // The `Bearer` scheme in any case, as the auth server reads it:
-  // the session still names the actor.
-  let mut lowercase =
-    request("/manage/CreateApiKeyLowercaseBearer", None);
-  lowercase.headers_mut().insert(
-    "authorization",
-    format!("bearer  {jwt}").parse().unwrap(),
-  );
-  let response = app.clone().oneshot(lowercase).await.unwrap();
-  assert_eq!(response.status(), 200);
-  let logs = wait_logs("CreateApiKeyLowercaseBearer", 1).await;
-  assert_eq!(logs[0].actor.id, alice.id.0);
 
   // A sign up carries no session: the created user is its own
   // actor and target.
@@ -418,7 +445,7 @@ pub(super) async fn auth_audit_suite() {
   assert_eq!(logs[0].method, "TokenExchange");
 
   // A link completed through the callback of an external login:
-  // the layer named the request for the login a callback usually
+  // the trail names the request for the login a callback usually
   // completes, the link hook renames it after the update it makes,
   // and the sync of the provider's report that follows in the same
   // request goes by that name too. The user is the actor (the
@@ -523,40 +550,60 @@ pub(super) async fn auth_audit_suite() {
       .status,
     401
   );
-  // Through the layer, as the auth server serves a key request:
-  // the override names the caller, the hook records the row.
-  let keyed = Router::new()
-    .route(
-      "/manage/CreateTrustedIssuer",
-      post(move || async move {
-        CicadaAuthImpl
-          .get_user_id_from_request_authentication(
-            key_auth("audit-key-secret"),
-            TEST_IP,
+  // As the auth server serves a key request: the override
+  // authenticates the key, the server names its user as the caller
+  // of the request (played here), and the hook records the row.
+  let as_the_caller = |method: &'static str, user_id: String| {
+    move |fut| {
+      mogh_auth_server::scope_request_context(
+        mogh_auth_server::RequestContext::new(
+          TEST_IP,
+          method,
+          Some(user_id),
+        ),
+        fut,
+      )
+    }
+  };
+  let keyed = as_the_auth_server(
+    Router::new()
+      .route(
+        "/manage/CreateTrustedIssuer",
+        post(move || async move {
+          let user_id = CicadaAuthImpl
+            .get_user_id_from_request_authentication(
+              key_auth("audit-key-secret"),
+              TEST_IP,
+            )
+            .await?;
+          as_the_caller("CreateTrustedIssuer", user_id)(
+            CicadaAuthImpl.create_trusted_issuer(issuer_fixture(
+              "wlIssuerAuditKey1",
+            )),
           )
-          .await?;
-        CicadaAuthImpl
-          .create_trusted_issuer(issuer_fixture("wlIssuerAuditKey1"))
           .await
           .map(|_| "ok")
-      }),
-    )
-    .route(
-      "/manage/DeleteTrustedIssuer",
-      post(move || async move {
-        CicadaAuthImpl
-          .get_user_id_from_request_authentication(
-            key_auth("audit-key-secret"),
-            TEST_IP,
+        }),
+      )
+      .route(
+        "/manage/DeleteTrustedIssuer",
+        post(move || async move {
+          let user_id = CicadaAuthImpl
+            .get_user_id_from_request_authentication(
+              key_auth("audit-key-secret"),
+              TEST_IP,
+            )
+            .await?;
+          as_the_caller("DeleteTrustedIssuer", user_id)(
+            CicadaAuthImpl.delete_trusted_issuer(String::from(
+              "wlIssuerAuditKey1",
+            )),
           )
-          .await?;
-        CicadaAuthImpl
-          .delete_trusted_issuer(String::from("wlIssuerAuditKey1"))
           .await
           .map(|_| "ok")
-      }),
-    )
-    .layer(axum::middleware::from_fn(crate::auth::audit::layer));
+        }),
+      ),
+  );
   let response = keyed
     .clone()
     .oneshot(request("/manage/CreateTrustedIssuer", None))
@@ -613,6 +660,7 @@ pub(super) async fn auth_audit_suite() {
     ),
     dispatch_client,
     TEST_IP,
+    None,
     None,
     None,
     None,
@@ -681,11 +729,7 @@ pub(super) async fn auth_audit_suite() {
   // see the workload identity / login provider suites), and the
   // refusal never echoes the credential.
   let served = Router::new()
-    .nest(
-      "/auth",
-      mogh_auth_server::api::router::<CicadaAuthImpl>()
-        .layer(axum::middleware::from_fn(crate::auth::audit::layer)),
-    )
+    .nest("/auth", crate::api::auth_router())
     .layer(mogh_server::session::memory_session_layer(
       crate::config::core_config(),
     ));
@@ -885,35 +929,36 @@ pub(super) async fn auth_audit_foreign_session_suite() {
     rule_id: String::from("wlRuleForeign0001"),
     rule_name: String::from("Deploy"),
   });
-  let app = Router::new()
-    .route(
-      "/login/LoginLocalUser",
-      post(move || async move {
-        CicadaAuthImpl.record_login(local_login).await.map(|_| "ok")
-      }),
-    )
-    .route(
-      "/token",
-      post(move || async move {
-        CicadaAuthImpl
-          .record_login(workload_login)
-          .await
-          .map(|_| "ok")
-      }),
-    )
-    .route(
-      "/login/SignUpLocalUser",
-      post(|| async {
-        CicadaAuthImpl
-          .sign_up_local_user(
-            String::from("auth-audit-foreign-signup"),
-            String::from("hashed"),
-            false,
-          )
-          .await
-      }),
-    )
-    .layer(axum::middleware::from_fn(crate::auth::audit::layer));
+  let app = as_the_auth_server(
+    Router::new()
+      .route(
+        "/login/LoginLocalUser",
+        post(move || async move {
+          CicadaAuthImpl.record_login(local_login).await.map(|_| "ok")
+        }),
+      )
+      .route(
+        "/token",
+        post(move || async move {
+          CicadaAuthImpl
+            .record_login(workload_login)
+            .await
+            .map(|_| "ok")
+        }),
+      )
+      .route(
+        "/login/SignUpLocalUser",
+        post(|| async {
+          CicadaAuthImpl
+            .sign_up_local_user(
+              String::from("auth-audit-foreign-signup"),
+              String::from("hashed"),
+              false,
+            )
+            .await
+        }),
+      ),
+  );
   let send = |path: &str| {
     let mut request = axum::http::Request::post(path)
       .header("authorization", format!("Bearer {mallory_jwt}"))

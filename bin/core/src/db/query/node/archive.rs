@@ -658,6 +658,7 @@ async fn restore_one(
     " AND filesystem = $2 AND parent = $3",
     |query| query.bind(filesystem).bind(parent),
     name,
+    Some(crate::names::MAX_NAME_BYTES),
   )
   .await?;
 

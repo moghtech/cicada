@@ -1,7 +1,10 @@
-//! The inline credential envelope the provider tables share (secret,
-//! key, filesystem and login providers): the four `credential_*`
-//! columns and the `encryption_key` they rest under, read, swapped,
-//! cleared and restored the same way on each table.
+//! The provider tables (secret, key, filesystem and login
+//! providers): the inline credential envelope they share (the four
+//! `credential_*` columns and the `encryption_key` they rest under,
+//! read, stored, swapped, cleared and restored the same way on each
+//! table), and the plain listings, counts and lookups of the three
+//! archivable ones, written once over the table name and the row
+//! mapper.
 
 use cicada_client::entities::{
   EncryptedData, encryption_key::EncryptionKeyId,
@@ -16,8 +19,15 @@ use uuid::Uuid;
 use crate::db::{
   pool,
   row::keyed_credential,
-  sql::{free_restored_name, id_uuid, query_dyn},
+  sql::{
+    Page, Sort, SortWhitelist, bind_terms, free_restored_name,
+    id_uuid, query_dyn, terms_clause,
+  },
 };
+
+/// A row mapper of a provider table (row::secret_provider_record
+/// and its siblings).
+pub type ProviderMapper<T> = fn(&PgRow) -> mogh_error::Result<T>;
 
 /// A provider table holding an inline credential envelope.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,6 +67,162 @@ impl ProviderTable {
       ProviderTable::Filesystem => "FilesystemProvider",
       ProviderTable::Login => "LoginProvider",
     }
+  }
+
+  // The listings below are the archivable tables' (secret, key and
+  // filesystem providers): login providers are never archived.
+
+  /// A page of the active providers matching every term, in
+  /// `sort`'s order.
+  pub async fn list_active<S: SortWhitelist, T>(
+    self,
+    terms: &[String],
+    page: Page,
+    sort: Sort<S>,
+    map: ProviderMapper<T>,
+  ) -> mogh_error::Result<Vec<T>> {
+    let (limit, offset) = page.binds();
+    let order = sort.order();
+    let terms_sql = terms_clause("name", 3, terms);
+    bind_terms(
+      query_dyn(format!(
+        "SELECT * FROM {} \
+        WHERE archived IS NULL{terms_sql} \
+        ORDER BY {order} \
+        LIMIT NULLIF($1, 0) OFFSET $2",
+        self.table()
+      ))
+      .bind(limit)
+      .bind(offset),
+      terms,
+    )
+    .fetch_all(pool())
+    .await
+    .with_context(|| {
+      format!("Failed to query for {}s", self.type_name())
+    })?
+    .iter()
+    .map(map)
+    .collect()
+  }
+
+  /// A page of the archived providers matching every term, the
+  /// most recently archived first.
+  pub async fn list_archived<T>(
+    self,
+    terms: &[String],
+    page: Page,
+    map: ProviderMapper<T>,
+  ) -> mogh_error::Result<Vec<T>> {
+    let (limit, offset) = page.binds();
+    let terms_sql = terms_clause("name", 3, terms);
+    bind_terms(
+      query_dyn(format!(
+        "SELECT * FROM {} \
+        WHERE archived IS NOT NULL{terms_sql} \
+        ORDER BY archived DESC, id \
+        LIMIT NULLIF($1, 0) OFFSET $2",
+        self.table()
+      ))
+      .bind(limit)
+      .bind(offset),
+      terms,
+    )
+    .fetch_all(pool())
+    .await
+    .with_context(|| {
+      format!("Failed to query for archived {}s", self.type_name())
+    })?
+    .iter()
+    .map(map)
+    .collect()
+  }
+
+  /// How many active providers the table holds.
+  pub async fn count_active(self) -> mogh_error::Result<i64> {
+    sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!(
+      "SELECT COUNT(*) FROM {} WHERE archived IS NULL",
+      self.table()
+    )))
+    .fetch_one(pool())
+    .await
+    .with_context(|| format!("Failed to count {}s", self.noun()))
+    .map_err(Into::into)
+  }
+
+  /// The provider by id, archived or not (404 for an unknown id).
+  pub async fn get<T>(
+    self,
+    id: Uuid,
+    map: ProviderMapper<T>,
+  ) -> mogh_error::Result<T> {
+    let noun = self.noun();
+    query_dyn(format!("SELECT * FROM {} WHERE id = $1", self.table()))
+      .bind(id)
+      .fetch_optional(pool())
+      .await
+      .with_context(|| {
+        format!("Failed to query database for {noun}")
+      })?
+      .as_ref()
+      .map(map)
+      .with_context(|| format!("No {noun} found with given ID"))
+      .status_code(StatusCode::NOT_FOUND)?
+  }
+
+  /// Stores the (encrypted) inline credential under the key, with
+  /// the `also` assignments (the credential files it replaces, eg.
+  /// `, token_path = NULL`), on the caller's executor. With
+  /// `expected`, a compare-and-swap on the stored envelope's
+  /// wrapped DEK (409 when the row holds another one, see
+  /// [store_credential_if]); without, an overwrite (404 for an
+  /// unknown id). The updated row.
+  pub async fn store_credential<'e, E>(
+    self,
+    executor: E,
+    id: Uuid,
+    encryption_key: &EncryptionKeyId,
+    credential: EncryptedData,
+    also: &'static str,
+    expected: Option<&str>,
+  ) -> mogh_error::Result<PgRow>
+  where
+    E: sqlx::Executor<'e, Database = Postgres>,
+  {
+    let noun = self.noun();
+    query_dyn(format!(
+      "UPDATE {} SET encryption_key = $2, \
+      credential_key = $3, credential_key_nonce = $4, \
+      credential_data = $5, credential_data_nonce = $6{also} \
+      WHERE id = $1 AND ($7::TEXT IS NULL OR credential_key = $7) \
+      RETURNING *",
+      self.table()
+    ))
+    .bind(id)
+    .bind(id_uuid(encryption_key)?)
+    .bind(credential.key)
+    .bind(credential.key_nonce)
+    .bind(credential.data)
+    .bind(credential.data_nonce)
+    .bind(expected)
+    .fetch_optional(executor)
+    .await
+    .with_context(|| format!("Failed to store {noun} credential"))?
+    .ok_or_else(|| match expected {
+      Some(_) => {
+        let noun = self.capitalized_noun();
+        anyhow!("{noun} credential changed concurrently, retry")
+          .status_code(StatusCode::CONFLICT)
+      }
+      None => anyhow!("No {noun} found with given ID")
+        .status_code(StatusCode::NOT_FOUND),
+    })
+  }
+
+  /// [ProviderTable::noun] starting a sentence.
+  fn capitalized_noun(self) -> String {
+    let noun = self.noun();
+    format!("{}{}", noun[..1].to_uppercase(), &noun[1..])
   }
 }
 
@@ -173,14 +339,9 @@ pub async fn restore_provider_on(
   })
   .status_code(StatusCode::NOT_FOUND)?;
   if !locked.try_get::<bool, _>("archived")? {
-    let noun = table.noun();
     return Err(
-      anyhow!(
-        "{}{} is not archived",
-        noun[..1].to_uppercase(),
-        &noun[1..]
-      )
-      .status_code(StatusCode::BAD_REQUEST),
+      anyhow!("{} is not archived", table.capitalized_noun())
+        .status_code(StatusCode::BAD_REQUEST),
     );
   }
   // The key its credential is encrypted under may have been
@@ -194,6 +355,8 @@ pub async fn restore_provider_on(
     "",
     |query| query,
     &locked.try_get::<String, _>("name")?,
+    // Plain names: no cap of their own.
+    None,
   )
   .await?;
   query_dyn(format!(

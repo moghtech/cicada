@@ -479,9 +479,13 @@ pub(super) async fn workload_identity_suite() {
   let manage = mogh_auth_server::api::manage::issuer::update_issuer;
   let mut disabled = github.clone();
   disabled.rules[0].enabled = false;
-  manage(&crate::auth::CicadaAuthImpl, &super_admin_user, disabled)
-    .await
-    .unwrap();
+  manage(
+    std::sync::Arc::new(crate::auth::CicadaAuthImpl),
+    &super_admin_user,
+    disabled,
+  )
+  .await
+  .unwrap();
   let off = query::user::get_user(&user.id.0).await.unwrap();
   assert!(!off.enabled && !off.admin && off.groups.is_empty());
   // ...where the sync applies a stored issuer as it is stored, not
@@ -496,7 +500,7 @@ pub(super) async fn workload_identity_suite() {
   assert!(!query::user::get_user(&user.id.0).await.unwrap().enabled);
   // ...and enabled again with it.
   manage(
-    &crate::auth::CicadaAuthImpl,
+    std::sync::Arc::new(crate::auth::CicadaAuthImpl),
     &super_admin_user,
     github.clone(),
   )
@@ -511,7 +515,8 @@ pub(super) async fn workload_identity_suite() {
     "password = 'hash'",
     // A complete TOTP envelope, under a key that exists.
     "totp_encryption_key = \
-      (SELECT id FROM encryption_keys ORDER BY created_at LIMIT 1), \
+      (SELECT id FROM encryption_keys WHERE archived IS NULL \
+        ORDER BY created_at LIMIT 1), \
       totp_key = 'k', totp_key_nonce = 'n', \
       totp_data = 'd', totp_data_nonce = 'n'",
     "passkey = '{}'",
@@ -666,19 +671,20 @@ pub(super) async fn workload_sync_audit_suite() {
   })
   .await
   .unwrap();
-  let saver_uuid = crate::db::sql::id_uuid(&saver.id).unwrap();
   let saver_auth = crate::auth::AuthUser::from(
     query::user::get_user(&saver.id.0).await.unwrap(),
   );
   // A save as the auth api makes it (the update hook, then
   // `sync_workload_users`), in a request of the saver.
   let save = |issuer: TrustedIssuer| {
-    audit::scoped(
-      TEST_IP,
-      "UpdateTrustedIssuer",
-      Some(saver_uuid),
+    mogh_auth_server::scope_request_context(
+      mogh_auth_server::RequestContext::new(
+        TEST_IP,
+        "UpdateTrustedIssuer",
+        Some(saver.id.0.clone()),
+      ),
       mogh_auth_server::api::manage::issuer::update_issuer(
-        &CicadaAuthImpl,
+        std::sync::Arc::new(CicadaAuthImpl),
         &saver_auth,
         issuer,
       ),
@@ -820,10 +826,12 @@ pub(super) async fn workload_sync_audit_suite() {
 
   // The issuer deleted: its remaining user goes with it, a Delete
   // row of the delete.
-  audit::scoped(
-    TEST_IP,
-    "DeleteTrustedIssuer",
-    Some(saver_uuid),
+  mogh_auth_server::scope_request_context(
+    mogh_auth_server::RequestContext::new(
+      TEST_IP,
+      "DeleteTrustedIssuer",
+      Some(saver.id.0.clone()),
+    ),
     CicadaAuthImpl
       .delete_trusted_issuer(String::from("wlIssuerSyncAud1")),
   )
@@ -851,17 +859,160 @@ pub(super) async fn workload_sync_audit_suite() {
     })
     .await
     .unwrap();
-  audit::system_scoped("SyncWorkloadUsers", async {
-    let pruned =
-      query::user::prune_workload_users(&[]).await.unwrap();
-    assert!(pruned.iter().any(|user| user.id.0 == stray.id.0));
-    ti::record_workload_sync(&query::user::WorkloadSync {
-      deleted: pruned,
-      ..Default::default()
-    });
-  })
-  .await;
+  // The auth server's hook, at the end of its sync of every issuer
+  // (no issuer of the Core config in the tests).
+  audit::system_scoped(
+    "SyncWorkloadUsers",
+    CicadaAuthImpl.remove_workload_users_except(Vec::new()),
+  )
+  .await
+  .unwrap();
+  assert!(query::user::get_user(&stray.id.0).await.is_err());
   let rows = settled(stray.clone(), 1).await;
   assert_eq!(rows[0].operation, LogOperation::Delete);
   assert_eq!(rows[0].actor.kind, ClientType::System);
+}
+
+/// The user of an admin workload rule administers, but creates no
+/// credential (C1-3): onboarding and recovery keys, devices and new
+/// public keys of one, users with a password are refused (403),
+/// which would outlive the rule. Its other admin writes go through.
+pub(super) async fn workload_credentials_suite() {
+  use cicada_client::api::write::{
+    CreateDevice, CreateOnboardingKey, CreateRecoveryKey,
+    UpdateDevice,
+  };
+  use mogh_error::StatusCode;
+  use mogh_resolver::Resolve as _;
+
+  let (workload, _) = query::user::get_or_create_workload_user(
+    query::user::WorkloadUser {
+      issuer_id: String::from("wlCredIssuer0001"),
+      rule_id: String::from("wlCredAdminRule1"),
+      rule_name: String::from("Credential Admin"),
+      groups: Vec::new(),
+      admin: true,
+      subject: String::from("repo:org/app"),
+      stored_issuer: false,
+    },
+  )
+  .await
+  .unwrap();
+  let workload = write_args(crate::auth::middleware::Client::User(
+    query::user::get_user_entity(workload.id.0.clone())
+      .await
+      .unwrap(),
+  ));
+  let device = query::device::create_device(CreateDevice {
+    name: String::from("wl-cred-device"),
+    public_keys: vec![test_public_key("wl-cred-device")],
+    enabled: true,
+    groups: Vec::new(),
+    cidr_whitelist: Vec::new(),
+    key_max_age_secs: 0,
+  })
+  .await
+  .unwrap();
+  let forbidden = |res: mogh_error::Result<()>, label: &str| {
+    let e = res.expect_err(label);
+    assert_eq!(e.status, StatusCode::FORBIDDEN, "{label}");
+    assert!(
+      format!("{:#}", e.error).contains("can't create credentials"),
+      "{label}"
+    );
+  };
+  forbidden(
+    CreateOnboardingKey {
+      name: String::from("wl-cred-onboarding"),
+      private_key: None,
+      enabled: true,
+      expires: 0,
+      device_key_max_age_secs: 0,
+      groups: None,
+      cidr_whitelist: None,
+    }
+    .resolve(&workload)
+    .await
+    .map(|_| ()),
+    "an onboarding key",
+  );
+  forbidden(
+    CreateRecoveryKey {
+      device: device.id.clone(),
+      expires: 0,
+    }
+    .resolve(&workload)
+    .await
+    .map(|_| ()),
+    "a recovery key",
+  );
+  forbidden(
+    CreateDevice {
+      name: String::from("wl-cred-new-device"),
+      public_keys: vec![test_public_key("wl-cred-new-device")],
+      enabled: true,
+      groups: Vec::new(),
+      cidr_whitelist: Vec::new(),
+      key_max_age_secs: 0,
+    }
+    .resolve(&workload)
+    .await
+    .map(|_| ()),
+    "a device",
+  );
+  let update = |public_keys: Option<Vec<String>>| UpdateDevice {
+    id: device.id.clone(),
+    name: Some(String::from("wl-cred-renamed")),
+    public_keys,
+    enabled: None,
+    groups: None,
+    cidr_whitelist: None,
+    key_max_age_secs: None,
+  };
+  forbidden(
+    update(Some(vec![test_public_key("wl-cred-own-key")]))
+      .resolve(&workload)
+      .await
+      .map(|_| ()),
+    "a device's public keys",
+  );
+  forbidden(
+    CreateUser {
+      username: String::from("wl-cred-user"),
+      password: Some(String::from("a-password-of-some-length")),
+      avatar: None,
+      enabled: true,
+      groups: None,
+      admin: None,
+      super_admin: None,
+      cidr_whitelist: None,
+    }
+    .resolve(&workload)
+    .await
+    .map(|_| ()),
+    "a user with a password",
+  );
+  // What creates no credential stays the admin's.
+  update(None).resolve(&workload).await.unwrap();
+  CreateUser {
+    username: String::from("wl-cred-passwordless"),
+    password: None,
+    avatar: None,
+    enabled: true,
+    groups: None,
+    admin: None,
+    super_admin: None,
+    cidr_whitelist: None,
+  }
+  .resolve(&workload)
+  .await
+  .unwrap();
+  // No workload user left behind: its issuer is stored nowhere, so
+  // the later suites' prunes would take it.
+  sqlx::query(
+    "DELETE FROM users WHERE workload_issuer = 'wlCredIssuer0001'",
+  )
+  .execute(crate::db::pool())
+  .await
+  .unwrap();
 }

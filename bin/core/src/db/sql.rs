@@ -41,6 +41,12 @@ use uuid::Uuid;
 /// - the archived key flags check (23514 on
 ///   `encryption_keys_flags_active`) to 409 CONFLICT: a default /
 ///   app flag write that raced the key's archive, which won.
+/// - the archived key reference check (23514 on
+///   `encryption_key_active`, raised by the
+///   `refuse_archived_encryption_key` trigger) to 409 CONFLICT
+///   with the trigger's message: a write storing data or a
+///   credential under a key archived since the handler checked it.
+///   The retry picks its key afresh.
 /// - any other CHECK violation (23514) to 400 BAD REQUEST naming the
 ///   constraint: the handlers validate the same rules up front
 ///   (value ranges, envelope shapes), so what reaches the database
@@ -185,6 +191,13 @@ pub fn conflict_on_unique_violation(
               "A concurrent archive of the key won; retry the request",
             ),
           ))
+        }
+        // A write under a key whose archive committed after the
+        // handler's check (the trigger's message names the key).
+        Some("23514")
+          if db.constraint() == Some("encryption_key_active") =>
+        {
+          Some((StatusCode::CONFLICT, db.message().to_string()))
         }
         // Any other CHECK: the handlers validate the same rules up
         // front, so this is a request that slipped past them (or
@@ -605,8 +618,8 @@ pub enum Purge {
   Refused,
   /// Archived rows are left as they are: a batch delete by a
   /// client that may not purge, which drops them like the ids it
-  /// lacks permission for (see
-  /// [crate::permission::filter_permitted]).
+  /// lacks permission for (the batch rule: only permission failures
+  /// are skipped).
   Skipped,
 }
 
@@ -899,13 +912,73 @@ pub fn like_patterns(terms: &[String]) -> Vec<String> {
   terms.iter().map(|term| like_pattern(term)).collect()
 }
 
+/// The most search terms a listing takes (the `terms` of the List*
+/// reads): each is one `ILIKE` Postgres evaluates per row, see
+/// [terms_clause].
+pub const MAX_SEARCH_TERMS: usize = 10;
+
+/// The longest search term, and the longest Search keyword, in
+/// characters. Postgres case folds an `ILIKE` pattern on every
+/// comparison and builds the trigram set of a `%` / `similarity()`
+/// argument on every call, so a term's length multiplies what each
+/// compared row costs: a 2 MB keyword cost ~140 ms of CPU per row.
+/// A name search never needs more than this.
+pub const MAX_SEARCH_TERM_CHARS: usize = 256;
+
+/// Refuses (400) search terms past the caps every query taking
+/// them relies on: more than [MAX_SEARCH_TERMS] terms, or one
+/// longer than [MAX_SEARCH_TERM_CHARS] characters. The read
+/// dispatch checks every request's terms with it before the
+/// request resolves (`ReadRequest::check_bounds`), so no query
+/// building a [terms_clause] (or matching [terms_match]) sees
+/// unbounded terms. The error never repeats a term.
+pub fn check_search_terms(
+  terms: &[String],
+) -> mogh_error::Result<()> {
+  if terms.len() > MAX_SEARCH_TERMS {
+    return Err(
+      anyhow!(
+        "Too many search terms: {}, at most {MAX_SEARCH_TERMS}",
+        terms.len()
+      )
+      .status_code(StatusCode::BAD_REQUEST),
+    );
+  }
+  for term in terms {
+    check_search_term("A search term", term)?;
+  }
+  Ok(())
+}
+
+/// Refuses (400) one search term (or the Search keyword) longer
+/// than [MAX_SEARCH_TERM_CHARS] characters, see
+/// [check_search_terms]. `what` names it in the error, which never
+/// repeats it. Counting stops right past the cap, so an oversized
+/// term costs no more to refuse than an allowed one.
+pub fn check_search_term(
+  what: &str,
+  term: &str,
+) -> mogh_error::Result<()> {
+  if term.chars().nth(MAX_SEARCH_TERM_CHARS).is_some() {
+    return Err(
+      anyhow!(
+        "{what} is too long: at most {MAX_SEARCH_TERM_CHARS} \
+        characters"
+      )
+      .status_code(StatusCode::BAD_REQUEST),
+    );
+  }
+  Ok(())
+}
+
 /// SQL fragment of ` AND {column} ILIKE $n` clauses, one per
 /// search term, numbered from `first` (the position after the
 /// query's fixed binds; [bind_terms] the patterns last). Entries
 /// match when the column contains every term as a (case
 /// insensitive) substring; no terms adds no clauses. Written as
 /// individual clauses rather than `ILIKE ALL(array)` because only
-/// these are served by the trigram indexes (0001_init.sql).
+/// these are served by the trigram indexes (0001_init.sql). The
+/// terms come bounded ([check_search_terms]).
 pub fn terms_clause(
   column: &str,
   first: usize,
@@ -954,10 +1027,16 @@ pub fn query_dyn(
 }
 
 /// The candidate names for restoring an archived resource: the
-/// original name, then 100 [restored_name] variants.
-fn restored_name_candidates(base: &str) -> Vec<String> {
+/// original name, then the [restored_name] variants of 100
+/// attempts which fit `max_bytes`.
+fn restored_name_candidates(
+  base: &str,
+  max_bytes: Option<usize>,
+) -> Vec<String> {
   std::iter::once(base.to_string())
-    .chain((1..=100).map(move |attempt| restored_name(base, attempt)))
+    .chain((1..=100).filter_map(move |attempt| {
+      restored_name(base, attempt, max_bytes)
+    }))
     .collect()
 }
 
@@ -973,16 +1052,26 @@ pub type NamesQuery =
 /// set for nodes; empty for globally named tables) whose binds
 /// `bind_scope` appends after the candidates. Runs on the
 /// restore's transaction, after the row is locked. A base name
-/// with every variant taken is a bad request rather than a
-/// collision with the partial unique index (a raw 500).
+/// with every variant taken (or none fitting) is a bad request
+/// rather than a collision with the partial unique index (a raw
+/// 500).
+///
+/// `max_bytes` is the cap of the table's names, as the api enforces
+/// it on every create and rename ([crate::names]: 255 bytes for
+/// nodes, filesystems and environments, 1024 for secrets; None for
+/// the plain names of keys and providers, which have none of their
+/// own): the variants are shortened to fit it, so a restore never
+/// brings back a name no write could set (a node name a device
+/// could never materialize).
 pub async fn free_restored_name(
   tx: &mut Transaction<'_, Postgres>,
   table: &str,
   scope_sql: &str,
   bind_scope: impl FnOnce(NamesQuery) -> NamesQuery,
   base: &str,
+  max_bytes: Option<usize>,
 ) -> mogh_error::Result<String> {
-  let candidates = restored_name_candidates(base);
+  let candidates = restored_name_candidates(base, max_bytes);
   let query = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
     "SELECT name FROM {table} \
     WHERE name = ANY($1) AND archived IS NULL{scope_sql}"
@@ -1000,9 +1089,13 @@ pub async fn free_restored_name(
     .into_iter()
     .find(|candidate| !taken.contains(candidate))
     .ok_or_else(|| {
+      let cap = max_bytes
+        .map(|max| format!(" of at most {max} bytes"))
+        .unwrap_or_default();
       mogh_error::Error::from(anyhow!(
-        "Failed to find a free restored name for '{base}'. \
-        Rename or delete some of the '(restored)' entries."
+        "Failed to find a free restored name{cap} for '{base}'. \
+        Rename or delete the active one holding the name, or some \
+        of the '(restored)' entries."
       ))
       .status_code(StatusCode::BAD_REQUEST)
     })
@@ -1011,20 +1104,44 @@ pub async fn free_restored_name(
 /// The name to try on the `attempt`-th collision when restoring an
 /// archived resource whose name was taken in the meantime:
 /// `data.json` -> `data (restored).json` -> `data (restored 2).json`.
-/// The marker goes before the file extension (a final `.suffix`,
-/// ignoring a leading dot as in `.env`).
-pub fn restored_name(name: &str, attempt: u32) -> String {
+/// The marker goes before the extension of the name's last `/`
+/// segment (its final `.suffix`, ignoring the segment's leading
+/// dot as in `.env`): a secret named like a path keeps its earlier
+/// segments, its folders on the Vault api, as they are
+/// (`v1.2/key` -> `v1.2/key (restored)`).
+///
+/// With `max_bytes`, the part of the last segment before the
+/// marker is shortened (on a character boundary, trailing
+/// whitespace dropped) so the name fits; None when even one
+/// character of it would not (the marker and the extension take
+/// the whole cap).
+fn restored_name(
+  name: &str,
+  attempt: u32,
+  max_bytes: Option<usize>,
+) -> Option<String> {
   let marker = if attempt <= 1 {
     String::from(" (restored)")
   } else {
     format!(" (restored {attempt})")
   };
-  match name.rfind('.') {
-    Some(i) if i > 0 => {
-      format!("{}{marker}{}", &name[..i], &name[i..])
+  let segment = name.rfind('/').map_or(0, |slash| slash + 1);
+  let split = match name[segment..].rfind('.') {
+    Some(dot) if dot > 0 => segment + dot,
+    _ => name.len(),
+  };
+  let (mut stem, extension) = name.split_at(split);
+  if let Some(max) = max_bytes {
+    let budget = max.checked_sub(marker.len() + extension.len())?;
+    if stem.len() > budget {
+      stem = stem[..stem.floor_char_boundary(budget)].trim_end();
+      // Never into (or onto) the earlier segments.
+      if stem.len() <= segment {
+        return None;
+      }
     }
-    _ => format!("{name}{marker}"),
   }
+  Some(format!("{stem}{marker}{extension}"))
 }
 
 #[cfg(test)]
@@ -1035,6 +1152,32 @@ mod tests {
   };
 
   use super::*;
+
+  /// Search terms are bounded in count and in characters (not
+  /// bytes: a multi-byte term as long as the cap passes), and the
+  /// refusal never repeats the term.
+  #[test]
+  fn search_terms_are_bounded() {
+    let longest = "é".repeat(MAX_SEARCH_TERM_CHARS);
+    check_search_terms(&[]).unwrap();
+    check_search_terms(&vec![longest.clone(); MAX_SEARCH_TERMS])
+      .unwrap();
+    check_search_term("The keyword", &longest).unwrap();
+    let too_long = format!("{longest}secret-looking-tail");
+    for refused in [
+      check_search_terms(&vec![
+        String::from("a");
+        MAX_SEARCH_TERMS + 1
+      ]),
+      check_search_terms(&[String::from("a"), too_long.clone()]),
+      check_search_term("The keyword", &too_long),
+    ] {
+      let e = refused.unwrap_err();
+      assert_eq!(e.status, StatusCode::BAD_REQUEST);
+      let message = format!("{:#}", e.error);
+      assert!(!message.contains("secret-looking-tail"), "{message}");
+    }
+  }
 
   /// 0 is "never expires", a sane millisecond timestamp converts,
   /// and a value chrono cannot represent is refused with 400
@@ -1183,20 +1326,76 @@ mod tests {
 
   #[test]
   fn restored_names_go_before_the_extension() {
-    assert_eq!(restored_name("data.json", 1), "data (restored).json");
+    let restored = |name: &str, attempt| {
+      restored_name(name, attempt, None).unwrap()
+    };
+    assert_eq!(restored("data.json", 1), "data (restored).json");
+    assert_eq!(restored("data.json", 2), "data (restored 2).json");
     assert_eq!(
-      restored_name("data.json", 2),
-      "data (restored 2).json"
-    );
-    assert_eq!(
-      restored_name("archive.tar.gz", 1),
+      restored("archive.tar.gz", 1),
       "archive.tar (restored).gz"
     );
+    assert_eq!(restored("Dockerfile", 1), "Dockerfile (restored)");
+    assert_eq!(restored(".env", 1), ".env (restored)");
+    assert_eq!(restored("my-fs", 3), "my-fs (restored 3)");
+    // The extension of the last `/` segment only: an earlier
+    // segment (a Vault folder) is never split.
+    assert_eq!(restored("v1.2/key", 1), "v1.2/key (restored)");
     assert_eq!(
-      restored_name("Dockerfile", 1),
-      "Dockerfile (restored)"
+      restored("app/db/creds.json", 1),
+      "app/db/creds (restored).json"
     );
-    assert_eq!(restored_name(".env", 1), ".env (restored)");
-    assert_eq!(restored_name("my-fs", 3), "my-fs (restored 3)");
+    assert_eq!(restored("app.d/.env", 2), "app.d/.env (restored 2)");
+  }
+
+  /// A restored name fits the cap of its kind: the stem before the
+  /// marker is shortened (whole characters, never into an earlier
+  /// segment), the extension kept; no variant fits when nothing of
+  /// the last segment's stem would remain.
+  #[test]
+  fn restored_names_fit_the_name_cap() {
+    let max = crate::names::MAX_NAME_BYTES;
+    let long = format!("{}.yaml", "a".repeat(250));
+    let restored = restored_name(&long, 1, Some(max)).unwrap();
+    assert_eq!(restored.len(), max);
+    assert!(restored.ends_with("a (restored).yaml"), "{restored}");
+    let restored = restored_name(&long, 100, Some(max)).unwrap();
+    assert_eq!(restored.len(), max);
+    assert!(
+      restored.ends_with("a (restored 100).yaml"),
+      "{restored}"
+    );
+    // Short names are untouched by the cap.
+    assert_eq!(
+      restored_name("data.json", 1, Some(max)).unwrap(),
+      "data (restored).json"
+    );
+    // Multi-byte characters are cut whole: the budget (244 bytes)
+    // ends inside a two byte one, which goes.
+    let wide = format!("x{}", "é".repeat(127));
+    let restored = restored_name(&wide, 1, Some(max)).unwrap();
+    assert_eq!(restored, format!("x{} (restored)", "é".repeat(121)));
+    // Trailing whitespace of the cut stem goes.
+    let spaced = format!("{} {}", "b".repeat(243), "c".repeat(11));
+    let restored = restored_name(&spaced, 1, Some(max)).unwrap();
+    assert_eq!(restored, format!("{} (restored)", "b".repeat(243)));
+    // A secret name: only its last segment shortens.
+    let secret_max = crate::names::MAX_SECRET_NAME_BYTES;
+    let path = format!("{}/{}", "f".repeat(900), "k".repeat(123));
+    let restored = restored_name(&path, 1, Some(secret_max)).unwrap();
+    assert_eq!(restored.len(), secret_max);
+    assert!(
+      restored.starts_with(&format!("{}/k", "f".repeat(900))),
+      "{restored}"
+    );
+    // Nothing of the last segment would remain: no variant.
+    let deep = format!("{}/k", "f".repeat(1015));
+    assert_eq!(restored_name(&deep, 1, Some(secret_max)), None);
+    let all_extension = format!("x.{}", "e".repeat(250));
+    assert_eq!(restored_name(&all_extension, 1, Some(max)), None);
+    assert_eq!(
+      restored_name_candidates(&all_extension, Some(max)),
+      std::slice::from_ref(&all_extension)
+    );
   }
 }

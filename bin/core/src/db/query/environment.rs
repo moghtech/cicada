@@ -16,6 +16,7 @@ use mogh_error::{
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
+use super::container::Container;
 use crate::db::sql::{
   archive_or_purge, free_restored_name, id_uuid, ids_uuid, maybe_id,
 };
@@ -29,39 +30,17 @@ use crate::db::{
   },
 };
 
-/// Selects the count of secrets (archived included) still holding
-/// data under a key other than the environment's alongside `*` (as
-/// `unrotated_secrets`), so records carry the derived rotation
-/// health (see row::environment_record). `table` names / aliases
-/// the environments table in the surrounding query. Served by the
-/// partial `secrets_env_key` index, whose predicate names the key
-/// (a secret holds data exactly when it names one:
-/// `secrets_data_keyed`). As two index ranges around the
-/// environment's key, like filesystem::unrotated_nodes_col (every
-/// interpolated read resolves environment records).
-fn unrotated_secrets_col(table: &str) -> String {
-  format!(
-    "(CASE WHEN {table}.encryption_key IS NULL THEN \
-      (SELECT COUNT(*) FROM secrets s \
-      WHERE s.environment = {table}.id AND s.encryption_key IS NOT NULL) \
-    ELSE \
-      (SELECT COUNT(*) FROM secrets s \
-      WHERE s.environment = {table}.id \
-      AND s.encryption_key < {table}.encryption_key) \
-      + (SELECT COUNT(*) FROM secrets s \
-      WHERE s.environment = {table}.id \
-      AND s.encryption_key > {table}.encryption_key) \
-    END) AS unrotated_secrets"
-  )
-}
-
-/// `{table}.*` plus the derived [unrotated_secrets_col]: the
-/// column list of every select and `RETURNING` mapped by
+/// `{table}.*` plus the derived `unrotated_secrets`
+/// ([Container::unrotated_col]): the column list of every select
+/// and `RETURNING` mapped by
 /// row::environment_record, which requires it, so a write's
 /// read-back has the same shape as a Get. `table` names / aliases
 /// the environments table in the query.
 pub(crate) fn record_cols(table: &str) -> String {
-  format!("{table}.*, {}", unrotated_secrets_col(table))
+  format!(
+    "{table}.*, {}",
+    Container::Environment.unrotated_col(table)
+  )
 }
 
 /// The path as its segments (case folded), the sort key of the
@@ -302,17 +281,9 @@ pub async fn fetch_any(
 pub async fn is_archived(
   id: &EnvironmentId,
 ) -> mogh_error::Result<bool> {
-  Ok(
-    sqlx::query_scalar::<_, bool>(
-      "SELECT EXISTS (
-         SELECT 1 FROM environments
-         WHERE id = $1 AND archived IS NOT NULL)",
-    )
-    .bind(id_uuid(id)?)
-    .fetch_one(pool())
+  Container::Environment
+    .is_archived(pool(), id_uuid(id)?)
     .await
-    .context("Failed to query database for environment")?,
-  )
 }
 
 /// [get_environment] over many references at once, in one query:
@@ -368,9 +339,19 @@ pub async fn resolve_environment_refs(
 }
 
 /// The candidate environment paths of a Vault KV path, longest
-/// first: `a/b/c` -> `["a/b/c", "a/b", "a"]`.
+/// first: `a/b/c` -> `["a/b/c", "a/b", "a"]`. They stop before the
+/// first empty segment (`a//b` -> `["a"]`): environment names are
+/// never empty, so no environment path goes on past one, while the
+/// secret name after the environment may still hold empty segments
+/// (a native name like `a//b`). The candidates grow with the square
+/// of the segments they span, and an empty segment costs a request
+/// a single byte.
 fn path_prefix_candidates(segments: &[&str]) -> Vec<String> {
-  (1..=segments.len())
+  let spanned = segments
+    .iter()
+    .take_while(|segment| !segment.is_empty())
+    .count();
+  (1..=spanned)
     .rev()
     .map(|end| segments[..end].join("/"))
     .collect()
@@ -1011,35 +992,12 @@ pub async fn update_environment(
 /// first secret write pins the environment-wide key, so every
 /// later secret lands on the same one. Returns the environment's
 /// key after the pin, which a concurrent pin may have set first
-/// (see `query::filesystem::pin_encryption_key`).
+/// (see [Container::pin_key]).
 pub async fn pin_encryption_key(
   id: &EnvironmentId,
   key: &EncryptionKeyId,
 ) -> mogh_error::Result<EncryptionKeyId> {
-  use cicada_client::entities::typeid::ResourceId as _;
-  let id = id_uuid(id)?;
-  sqlx::query(
-    "UPDATE environments SET encryption_key = $2
-     WHERE id = $1 AND encryption_key IS NULL",
-  )
-  .bind(id)
-  .bind(id_uuid(key)?)
-  .execute(pool())
-  .await
-  .context("Failed to pin environment encryption key")?;
-  let pinned: Option<uuid::Uuid> = sqlx::query_scalar(
-    "SELECT encryption_key FROM environments WHERE id = $1",
-  )
-  .bind(id)
-  .fetch_optional(pool())
-  .await
-  .context("Failed to query environment encryption key")?
-  .context("No environment found with given ID")
-  .status_code(StatusCode::NOT_FOUND)?;
-  Ok(match pinned {
-    Some(pinned) => EncryptionKeyId::from_u128(pinned.as_u128()),
-    None => key.clone(),
-  })
+  Container::Environment.pin_key(id_uuid(id)?, key).await
 }
 
 /// Archive-before-delete: an already archived environment is
@@ -1221,6 +1179,7 @@ pub async fn restore_environment_on(
     " AND parent IS NOT DISTINCT FROM $2",
     |query| query.bind(parent_uuid),
     &environment.name,
+    Some(crate::names::MAX_NAME_BYTES),
   )
   .await?;
   if let Some((parent, parent_uuid)) =
@@ -1297,6 +1256,17 @@ mod tests {
     );
     assert_eq!(path_prefix_candidates(&["a"]), ["a"]);
     assert!(path_prefix_candidates(&[]).is_empty());
+    // No environment path goes on past an empty segment (names are
+    // never empty): the candidates stop before the first one, so a
+    // run of empty segments (`a////…//b`) costs nothing.
+    assert_eq!(path_prefix_candidates(&["a", "", "b"]), ["a"]);
+    assert_eq!(
+      path_prefix_candidates(&["a", "b", "", "", "c"]),
+      ["a/b", "a"]
+    );
+    assert!(path_prefix_candidates(&["", "a"]).is_empty());
+    let many = vec![""; 60_000];
+    assert!(path_prefix_candidates(&many).is_empty());
   }
 
   #[test]

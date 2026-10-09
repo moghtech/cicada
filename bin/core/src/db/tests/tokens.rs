@@ -270,7 +270,14 @@ pub(super) async fn token_auth_suite() {
     _ => panic!("expected a user client"),
   }
 
-  // Disabling the parent key cuts the token off immediately...
+  // A token nobody minted is a guess: refused, and counted.
+  let err = resolve_failure("T_made_up_T").await;
+  assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+  assert!(!err.is_uncounted());
+
+  // Disabling the parent key cuts the token off immediately: the
+  // token is authentic, so the refusal counts nothing against the
+  // ip...
   sqlx::query("UPDATE api_keys SET enabled = FALSE WHERE id = $1")
     .bind(key_uuid)
     .execute(crate::db::pool())
@@ -278,6 +285,7 @@ pub(super) async fn token_auth_suite() {
     .unwrap();
   let err = resolve_failure(&minted.token).await;
   assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+  assert!(err.is_uncounted());
   sqlx::query("UPDATE api_keys SET enabled = TRUE WHERE id = $1")
     .bind(key_uuid)
     .execute(crate::db::pool())
@@ -295,6 +303,7 @@ pub(super) async fn token_auth_suite() {
   .unwrap();
   let err = resolve_failure(&minted.token).await;
   assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+  assert!(err.is_uncounted());
   sqlx::query("UPDATE api_keys SET expires_at = NULL WHERE id = $1")
     .bind(key_uuid)
     .execute(crate::db::pool())
@@ -314,7 +323,8 @@ pub(super) async fn token_auth_suite() {
   .await
   .unwrap();
   let err = resolve_failure(&minted.token).await;
-  assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+  assert_eq!(err.status, StatusCode::FORBIDDEN);
+  assert!(err.is_uncounted());
   resolve_api_token(&minted.token, TEST_IP, false)
     .await
     .unwrap();
@@ -370,6 +380,7 @@ pub(super) async fn token_auth_suite() {
       token: None,
       device_key: None,
       ip: TEST_IP,
+      authenticated_at: None,
     };
     // Any other auth kind cannot mint.
     let err = CreateApiToken::default()
@@ -420,12 +431,14 @@ pub(super) async fn token_auth_suite() {
       token: Some(session.clone()),
       device_key: None,
       ip: TEST_IP,
+      authenticated_at: None,
     };
     let info = GetApiTokenInfo {}
       .resolve(&ReadArgs {
         client: client.clone(),
         token: Some(session.clone()),
         device_key: None,
+        found_node: Default::default(),
       })
       .await
       .unwrap();

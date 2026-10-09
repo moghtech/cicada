@@ -458,17 +458,45 @@ pub fn truncate_log_name(name: String, max: usize) -> String {
   format!("{}{suffix}", &name[..end])
 }
 
+/// The longest `error` a log row stores, in bytes. An error can echo
+/// what the request sent (a refused export names each environment it
+/// was given, up to 64 of 4096 bytes; a parse error the text it
+/// stopped at), so the record keeps the start, which says what
+/// failed, and cuts the rest ([truncate_log_error]): the backstop
+/// that keeps one request from writing an outsized row, whatever its
+/// error says. The caller got the whole error; the log line of a
+/// server error has it whole too.
+pub const MAX_LOG_ERROR_BYTES: usize = 4096;
+
+/// `error` cut to at most `max` bytes (on a char boundary), when
+/// longer: the kept start, then `… (cut from N bytes)` naming the
+/// full length.
+pub fn truncate_log_error(error: String, max: usize) -> String {
+  if error.len() <= max {
+    return error;
+  }
+  let suffix = format!("… (cut from {} bytes)", error.len());
+  let mut end = max.saturating_sub(suffix.len());
+  while !error.is_char_boundary(end) {
+    end -= 1;
+  }
+  format!("{}{suffix}", &error[..end])
+}
+
 pub async fn create_log(
   body: CreateLogQuery,
 ) -> mogh_error::Result<LogRecord> {
   let target_name = body
     .target_name
     .map(|name| truncate_log_name(name, MAX_LOG_TARGET_NAME_BYTES));
+  let error = body
+    .error
+    .map(|error| truncate_log_error(error, MAX_LOG_ERROR_BYTES));
   // Successful reads carry the dedupe window start; writes and
   // failed requests always insert a fresh row (read_window NULL,
   // so the partial unique index never matches them).
   let read_window = if body.operation == LogOperation::Read
-    && body.error.is_none()
+    && error.is_none()
     && !body.read_dedupe_disabled
   {
     use chrono::DurationRound as _;
@@ -522,7 +550,7 @@ pub async fn create_log(
     .set("target_filesystem", body.target_filesystem)
     .set("target_environments", environment_ids)
     .set("target_environment_names", environment_names)
-    .set("error", body.error)
+    .set("error", error)
     .set("login_expires_at", body.login_expires_at);
   insert
     .fetch_created(pool())
@@ -681,7 +709,24 @@ pub async fn node_audit_info(
 
 #[cfg(test)]
 mod tests {
-  use super::truncate_log_name;
+  use super::{truncate_log_error, truncate_log_name};
+
+  #[test]
+  fn log_errors_truncate_on_char_boundaries() {
+    assert_eq!(truncate_log_error("short".into(), 64), "short");
+    let exact = "e".repeat(64);
+    assert_eq!(truncate_log_error(exact.clone(), 64), exact);
+    let cut = truncate_log_error("e".repeat(100), 64);
+    assert!(cut.len() <= 64, "{cut}");
+    let (kept, tail) = cut.split_once('…').unwrap();
+    assert_eq!(tail, " (cut from 100 bytes)");
+    assert_eq!(kept, "e".repeat(64 - "… (cut from 100 bytes)".len()));
+    // Never splits a multi-byte char.
+    let cut = truncate_log_error("é".repeat(100), 64);
+    assert!(cut.len() <= 64, "{cut}");
+    assert!(cut.ends_with("… (cut from 200 bytes)"), "{cut}");
+    assert!(cut.starts_with('é'), "{cut}");
+  }
 
   #[test]
   fn log_names_truncate_on_char_boundaries() {

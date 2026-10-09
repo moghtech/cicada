@@ -19,9 +19,8 @@ use crate::db::{
   row::filesystem_provider_record,
   sql::{
     InsertBuilder, Page, Sort, SortKeys, SortWhitelist,
-    UpdateBuilder, archive_or_purge, bind_terms, id_uuid, ids_uuid,
-    parse_id, query_dyn, set_credential_envelope, set_fields,
-    set_opt_fields, terms_clause,
+    UpdateBuilder, archive_or_purge, id_uuid, ids_uuid, parse_id,
+    set_credential_envelope, set_fields, set_opt_fields,
   },
 };
 
@@ -83,78 +82,34 @@ pub async fn list_all_filesystem_providers(
   page: Page,
   sort: Sort<FilesystemProviderSortBy>,
 ) -> mogh_error::Result<Vec<FilesystemProviderRecord>> {
-  let (limit, offset) = page.binds();
-  let order = sort.order();
-  let terms_sql = terms_clause("name", 3, terms);
-  bind_terms(
-    query_dyn(format!(
-      "SELECT * FROM filesystem_providers \
-      WHERE archived IS NULL{terms_sql} \
-      ORDER BY {order} \
-      LIMIT NULLIF($1, 0) OFFSET $2"
-    ))
-    .bind(limit)
-    .bind(offset),
-    terms,
-  )
-  .fetch_all(pool())
-  .await
-  .context("Failed to query for FilesystemProviders")?
-  .iter()
-  .map(filesystem_provider_record)
-  .collect()
+  ProviderTable::Filesystem
+    .list_active(terms, page, sort, filesystem_provider_record)
+    .await
 }
 
 pub async fn list_archived_filesystem_providers(
   terms: &[String],
   page: Page,
 ) -> mogh_error::Result<Vec<FilesystemProviderRecord>> {
-  let (limit, offset) = page.binds();
-  let terms_sql = terms_clause("name", 3, terms);
-  bind_terms(
-    query_dyn(format!(
-      "SELECT * FROM filesystem_providers \
-      WHERE archived IS NOT NULL{terms_sql} \
-      ORDER BY archived DESC, id \
-      LIMIT NULLIF($1, 0) OFFSET $2"
-    ))
-    .bind(limit)
-    .bind(offset),
-    terms,
-  )
-  .fetch_all(pool())
-  .await
-  .context("Failed to query for archived FilesystemProviders")?
-  .iter()
-  .map(filesystem_provider_record)
-  .collect()
+  ProviderTable::Filesystem
+    .list_archived(terms, page, filesystem_provider_record)
+    .await
 }
 
 /// Active filesystem provider count.
 pub async fn count_filesystem_providers() -> mogh_error::Result<i64> {
-  Ok(
-    sqlx::query_scalar::<_, i64>(
-      "SELECT COUNT(*) FROM filesystem_providers \
-      WHERE archived IS NULL",
-    )
-    .fetch_one(pool())
-    .await
-    .context("Failed to count filesystem providers")?,
-  )
+  ProviderTable::Filesystem.count_active().await
 }
 
 pub async fn get_filesystem_provider(
   filesystem_provider_id: &str,
 ) -> mogh_error::Result<FilesystemProviderRecord> {
-  sqlx::query("SELECT * FROM filesystem_providers WHERE id = $1")
-    .bind(parse_id::<FilesystemProviderId>(filesystem_provider_id)?)
-    .fetch_optional(pool())
+  ProviderTable::Filesystem
+    .get(
+      parse_id::<FilesystemProviderId>(filesystem_provider_id)?,
+      filesystem_provider_record,
+    )
     .await
-    .context("Failed to query database for filesystem provider")?
-    .as_ref()
-    .map(filesystem_provider_record)
-    .context("No filesystem provider found with given ID")
-    .status_code(StatusCode::NOT_FOUND)?
 }
 
 /// The active providers due for an automatic sync: a nonzero poll
@@ -318,7 +273,10 @@ pub async fn update_filesystem_provider(
   get_filesystem_provider(&body.id.0).await
 }
 
-/// The stored inline credential envelope, if set.
+/// The stored inline credential envelope, if set. Test fixtures
+/// only: the credential is read with the key it rests under
+/// ([provider_credential](crate::encryption::provider_credential)).
+#[cfg(test)]
 pub async fn get_filesystem_provider_credential(
   id: &FilesystemProviderId,
 ) -> mogh_error::Result<Option<EncryptedData>> {
@@ -366,6 +324,8 @@ pub async fn update_filesystem_provider_credential_if(
   .await
 }
 
+/// Stores the inline credential (replacing a token file), see
+/// [ProviderTable::store_credential].
 async fn set_provider_credential<'e, E>(
   executor: E,
   id: Uuid,
@@ -375,32 +335,17 @@ async fn set_provider_credential<'e, E>(
 where
   E: sqlx::Executor<'e, Database = sqlx::Postgres>,
 {
-  let updated = sqlx::query(
-    "UPDATE filesystem_providers SET encryption_key = $2, \
-    credential_key = $3, credential_key_nonce = $4, \
-    credential_data = $5, credential_data_nonce = $6, \
-    token_path = NULL \
-    WHERE id = $1",
-  )
-  .bind(id)
-  .bind(id_uuid(encryption_key)?)
-  .bind(credential.key)
-  .bind(credential.key_nonce)
-  .bind(credential.data)
-  .bind(credential.data_nonce)
-  .execute(executor)
-  .await
-  .context("Failed to store filesystem provider credential")?
-  .rows_affected();
-  if updated == 0 {
-    return Err(
-      mogh_error::Error::from(anyhow!(
-        "No filesystem provider found with given ID"
-      ))
-      .status_code(StatusCode::NOT_FOUND),
-    );
-  }
-  Ok(())
+  ProviderTable::Filesystem
+    .store_credential(
+      executor,
+      id,
+      encryption_key,
+      credential,
+      ", token_path = NULL",
+      None,
+    )
+    .await
+    .map(|_| ())
 }
 
 /// Stamp the provider's last sync time, which schedules the next

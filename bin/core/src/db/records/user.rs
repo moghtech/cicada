@@ -66,6 +66,17 @@ pub struct UserRecord {
   /// Set on the user of a workload identity rule, null on every
   /// other user. See [UserWorkload].
   pub workload: Option<UserWorkload>,
+  // ============
+  // = SESSIONS =
+  // ============
+  /// The user's login sessions (session jwts) issued before this
+  /// time are ended, but the [Self::sessions_kept] one. None: none
+  /// ended.
+  pub sessions_valid_after: Option<Iso8601Timestamp>,
+  /// The SHA-256 (hex) of the session jwt kept when the others
+  /// ended: the one which changed the password or 2FA. Empty when
+  /// every session issued before [Self::sessions_valid_after] ended.
+  pub sessions_kept: String,
   // ===============
   // = TIMESTAMPS =
   // ===============
@@ -97,6 +108,9 @@ impl UserRecord {
     }
     if let Some(passkey) = self.passkey.as_mut() {
       *passkey = serde_json::json!("redacted")
+    }
+    if !self.sessions_kept.is_empty() {
+      self.sessions_kept = String::from("redacted");
     }
   }
 }
@@ -139,6 +153,8 @@ mod tests {
       super_admin: false,
       cidr_whitelist: vec![String::from("10.0.0.0/8")],
       workload: None,
+      sessions_valid_after: None,
+      sessions_kept: String::new(),
       created_at: Default::default(),
       updated_at: Default::default(),
     }

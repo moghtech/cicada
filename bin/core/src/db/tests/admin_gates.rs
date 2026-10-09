@@ -96,6 +96,9 @@ fn gate(method: WriteRequestMethod) -> Gate {
       cidr_whitelist: None,
     })),
     M::DeleteUser => Admin(R::DeleteUser(DeleteUser { id: user() })),
+    // A user's own sessions are theirs to end: covered by
+    // end_user_sessions_suite.
+    M::EndUserSessions => Other,
     M::BatchDeleteUsers => {
       Admin(R::BatchDeleteUsers(BatchDeleteUsers {
         ids: vec![user()],
@@ -430,6 +433,9 @@ fn gate(method: WriteRequestMethod) -> Gate {
         encryption_key: None,
         token_path: Some(String::from("/run/secrets/gatecheck")),
         cache_ttl_secs: None,
+        namespace: None,
+        kv_mount: None,
+        approle_mount: None,
       }))
     }
     M::UpdateSecretProvider => {
@@ -443,6 +449,9 @@ fn gate(method: WriteRequestMethod) -> Gate {
         encryption_key: None,
         token_path: None,
         cache_ttl_secs: None,
+        namespace: None,
+        kv_mount: None,
+        approle_mount: None,
       }))
     }
     M::UpdateSecretProviderEncryptionKey => {
@@ -502,6 +511,9 @@ fn gate(method: WriteRequestMethod) -> Gate {
         token_path: Some(String::from("/run/secrets/gatecheck")),
         certificate_path: None,
         certificate_key_path: None,
+        namespace: None,
+        kv_mount: None,
+        approle_mount: None,
       }))
     }
     M::UpdateKeyProvider => {
@@ -518,6 +530,9 @@ fn gate(method: WriteRequestMethod) -> Gate {
         token_path: None,
         certificate_path: None,
         certificate_key_path: None,
+        namespace: None,
+        kv_mount: None,
+        approle_mount: None,
       }))
     }
     M::UpdateKeyProviderEncryptionKey => {
@@ -1561,6 +1576,9 @@ pub(super) async fn login_secret_gate_suite() {
       certificate_key_path: None,
       encryption_key: Some(id_uuid(&bootstrap.id).unwrap()),
       credential: Some(encrypted_data(name)),
+      namespace: None,
+      kv_mount: None,
+      approle_mount: None,
     })
     .await
     .unwrap()
@@ -1578,6 +1596,9 @@ pub(super) async fn login_secret_gate_suite() {
     token_path: None,
     certificate_path: None,
     certificate_key_path: None,
+    namespace: None,
+    kv_mount: None,
+    approle_mount: None,
   };
   let endpoint_of = |id: KeyProviderId| async move {
     kp::get_key_provider(&id.0).await.unwrap().endpoint
@@ -2211,6 +2232,9 @@ pub(super) async fn key_provider_gate_suite() {
         certificate_key_path: None,
         encryption_key: Some(id_uuid(&root).unwrap()),
         credential: Some(credential),
+        namespace: None,
+        kv_mount: None,
+        approle_mount: None,
       })
       .await
       .unwrap()
@@ -2243,6 +2267,9 @@ pub(super) async fn key_provider_gate_suite() {
     token_path: None,
     certificate_path: None,
     certificate_key_path: None,
+    namespace: None,
+    kv_mount: None,
+    approle_mount: None,
   };
   let move_key = |id: &EncryptionKeyId, provider: &KeyProviderId| {
     UpdateEncryptionKey {

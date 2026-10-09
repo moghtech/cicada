@@ -22,8 +22,7 @@ use crate::db::{
   row::secret_provider_record,
   sql::{
     InsertBuilder, Page, Sort, SortKeys, SortWhitelist,
-    UpdateBuilder, bind_terms, query_dyn, set_fields, set_opt_fields,
-    terms_clause,
+    UpdateBuilder, set_fields, set_opt_fields,
   },
 };
 
@@ -64,77 +63,34 @@ pub async fn list_all_secret_providers(
   page: Page,
   sort: Sort<SecretProviderSortBy>,
 ) -> mogh_error::Result<Vec<SecretProviderRecord>> {
-  let (limit, offset) = page.binds();
-  let order = sort.order();
-  let terms_sql = terms_clause("name", 3, terms);
-  bind_terms(
-    query_dyn(format!(
-      "SELECT * FROM secret_providers \
-      WHERE archived IS NULL{terms_sql} \
-      ORDER BY {order} \
-      LIMIT NULLIF($1, 0) OFFSET $2"
-    ))
-    .bind(limit)
-    .bind(offset),
-    terms,
-  )
-  .fetch_all(pool())
-  .await
-  .context("Failed to query for SecretProviders")?
-  .iter()
-  .map(secret_provider_record)
-  .collect()
+  ProviderTable::Secret
+    .list_active(terms, page, sort, secret_provider_record)
+    .await
 }
 
 pub async fn list_archived_secret_providers(
   terms: &[String],
   page: Page,
 ) -> mogh_error::Result<Vec<SecretProviderRecord>> {
-  let (limit, offset) = page.binds();
-  let terms_sql = terms_clause("name", 3, terms);
-  bind_terms(
-    query_dyn(format!(
-      "SELECT * FROM secret_providers \
-      WHERE archived IS NOT NULL{terms_sql} \
-      ORDER BY archived DESC, id \
-      LIMIT NULLIF($1, 0) OFFSET $2"
-    ))
-    .bind(limit)
-    .bind(offset),
-    terms,
-  )
-  .fetch_all(pool())
-  .await
-  .context("Failed to query for archived SecretProviders")?
-  .iter()
-  .map(secret_provider_record)
-  .collect()
+  ProviderTable::Secret
+    .list_archived(terms, page, secret_provider_record)
+    .await
 }
 
 /// Active secret provider count.
 pub async fn count_secret_providers() -> mogh_error::Result<i64> {
-  Ok(
-    sqlx::query_scalar::<_, i64>(
-      "SELECT COUNT(*) FROM secret_providers WHERE archived IS NULL",
-    )
-    .fetch_one(pool())
-    .await
-    .context("Failed to count secret providers")?,
-  )
+  ProviderTable::Secret.count_active().await
 }
 
 pub async fn get_secret_provider(
   secret_provider_id: &str,
 ) -> mogh_error::Result<SecretProviderRecord> {
-  sqlx::query("SELECT * FROM secret_providers WHERE id = $1")
-    .bind(parse_id::<SecretProviderId>(secret_provider_id)?)
-    .fetch_optional(pool())
+  ProviderTable::Secret
+    .get(
+      parse_id::<SecretProviderId>(secret_provider_id)?,
+      secret_provider_record,
+    )
     .await
-    .context("Failed to query database for secret provider")?
-    .as_ref()
-    .map(secret_provider_record)
-    .context("No secret provider found with given ID")
-    .status_code(StatusCode::NOT_FOUND)?
 }
 
 pub struct CreateSecretProviderQuery {
@@ -146,6 +102,10 @@ pub struct CreateSecretProviderQuery {
   pub endpoint: String,
   pub auth_endpoint: Option<String>,
   pub credential_id: Option<String>,
+  /// The Vault settings, validated (None for other kinds).
+  pub namespace: Option<String>,
+  pub kv_mount: Option<String>,
+  pub approle_mount: Option<String>,
   pub token_path: Option<String>,
   pub encryption_key: Option<Uuid>,
   pub credential: Option<EncryptedData>,
@@ -163,6 +123,9 @@ pub async fn create_secret_provider(
     endpoint,
     auth_endpoint,
     credential_id,
+    namespace,
+    kv_mount,
+    approle_mount,
     token_path,
     encryption_key,
     cache_ttl_secs,
@@ -232,6 +195,17 @@ pub async fn update_secret_provider(
   if clear_credential_id {
     update.set("credential_id", Option::<String>::None);
   }
+  // The Vault settings, as the request sends them (the handler
+  // validated them): "" clears one, absent leaves it.
+  for (column, value) in [
+    ("namespace", body.namespace),
+    ("kv_mount", body.kv_mount),
+    ("approle_mount", body.approle_mount),
+  ] {
+    if let Some(value) = value {
+      update.set(column, (!value.is_empty()).then_some(value));
+    }
+  }
   let mut provider = update
     .fetch_updated(id, &mut *tx)
     .await
@@ -269,7 +243,10 @@ pub async fn update_secret_provider(
   Ok(provider)
 }
 
-/// The stored inline credential envelope, if set.
+/// The stored inline credential envelope, if set. Test fixtures
+/// only: the credential is read with the key it rests under
+/// ([provider_credential](crate::encryption::provider_credential)).
+#[cfg(test)]
 pub async fn get_secret_provider_credential(
   id: &SecretProviderId,
 ) -> mogh_error::Result<Option<EncryptedData>> {
@@ -317,6 +294,8 @@ pub async fn update_secret_provider_credential_if(
   .await
 }
 
+/// Stores the inline credential (replacing a token file), see
+/// [ProviderTable::store_credential].
 async fn set_credential_columns<'e, E>(
   executor: E,
   id: Uuid,
@@ -326,26 +305,17 @@ async fn set_credential_columns<'e, E>(
 where
   E: sqlx::Executor<'e, Database = sqlx::Postgres>,
 {
-  sqlx::query(
-    "UPDATE secret_providers SET encryption_key = $2, \
-    credential_key = $3, credential_key_nonce = $4, \
-    credential_data = $5, credential_data_nonce = $6, \
-    token_path = NULL \
-    WHERE id = $1 RETURNING *",
-  )
-  .bind(id)
-  .bind(id_uuid(encryption_key)?)
-  .bind(credential.key)
-  .bind(credential.key_nonce)
-  .bind(credential.data)
-  .bind(credential.data_nonce)
-  .fetch_optional(executor)
-  .await
-  .context("Failed to store secret provider credential")?
-  .as_ref()
-  .map(secret_provider_record)
-  .context("No secret provider found with given ID")
-  .status_code(StatusCode::NOT_FOUND)?
+  let row = ProviderTable::Secret
+    .store_credential(
+      executor,
+      id,
+      encryption_key,
+      credential,
+      ", token_path = NULL",
+      None,
+    )
+    .await?;
+  secret_provider_record(&row)
 }
 
 /// Archive-before-delete: an already archived secret provider is

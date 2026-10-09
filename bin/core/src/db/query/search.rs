@@ -16,19 +16,27 @@ use crate::db::{
   sql::{ids_uuid, like_pattern, query_dyn},
 };
 
-/// The fewest characters a search term needs. pg_trgm indexes match
-/// on trigrams, so a shorter term (`%ab%`) cannot use them, and
-/// would scan every node and secret on each keystroke of a search.
+/// The fewest alphanumeric characters in a row a search term needs.
+/// pg_trgm indexes match on the trigrams of a term's words, its runs
+/// of alphanumeric characters (punctuation separates them), so a
+/// term without a run this long yields no trigram the indexes could
+/// look up (`%ab%`, `---`, `a-b`): the GIN scan then visits every
+/// entry, and the search would scan every node and secret on each
+/// keystroke.
 pub const MIN_SEARCH_TERM_CHARS: usize = 3;
 
-/// The keyword a search matches: its whitespace separated terms of
-/// at least [MIN_SEARCH_TERM_CHARS] characters, joined by single
-/// spaces (the shorter ones are ignored). None when no term is
-/// that long: the search matches nothing.
+/// The keyword a search matches: its whitespace separated terms
+/// holding a run of at least [MIN_SEARCH_TERM_CHARS] alphanumeric
+/// characters, joined by single spaces (the others are ignored).
+/// None when no term has one: the search matches nothing.
 fn searchable_keyword(keyword: &str) -> Option<String> {
   let terms = keyword
     .split_whitespace()
-    .filter(|term| term.chars().count() >= MIN_SEARCH_TERM_CHARS)
+    .filter(|term| {
+      term
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|word| word.chars().count() >= MIN_SEARCH_TERM_CHARS)
+    })
     .collect::<Vec<_>>();
   (!terms.is_empty()).then(|| terms.join(" "))
 }
@@ -37,9 +45,10 @@ fn searchable_keyword(keyword: &str) -> Option<String> {
 /// ranked in SQL via pg_trgm (the `*_trgm` indexes): a name matches
 /// when it contains the keyword as a (case insensitive) substring or is
 /// trigram-similar to it (typo tolerance); substring matches rank
-/// first, then by similarity. Terms shorter than
-/// [MIN_SEARCH_TERM_CHARS] are ignored, and a keyword without a
-/// longer one matches nothing (see [searchable_keyword]). Archived
+/// first, then by similarity. Terms without a run of
+/// [MIN_SEARCH_TERM_CHARS] alphanumeric characters are ignored, and
+/// a keyword without such a term matches nothing (see
+/// [searchable_keyword]). Archived
 /// rows never appear, nor do the secrets and secret mappings of an
 /// archived environment or the nodes of an archived filesystem
 /// (the parent's archive entry is what restores them).
@@ -333,9 +342,11 @@ mod tests {
 
   #[test]
   fn short_terms_are_ignored() {
-    for keyword in
-      ["", "   ", "a", "ab", " ab ", "a b", "ab cd ef", "äö"]
-    {
+    for keyword in [
+      "", "   ", "a", "ab", " ab ", "a b", "ab cd ef", "äö",
+      // No run of three alphanumeric characters: no trigram.
+      "---", "...", "___", "a-b", "ab.cd", "a_b_c", "--- ab",
+    ] {
       assert_eq!(searchable_keyword(keyword), None, "{keyword:?}");
     }
     for (keyword, searched) in [
@@ -347,6 +358,11 @@ mod tests {
       // Characters, not bytes.
       ("äöü", "äöü"),
       ("app/prod", "app/prod"),
+      // One run is enough; the term is matched whole.
+      ("a-b-cde", "a-b-cde"),
+      ("--- app ...", "app"),
+      ("db_password", "db_password"),
+      ("v1.2.3 x86", "x86"),
     ] {
       assert_eq!(
         searchable_keyword(keyword).as_deref(),

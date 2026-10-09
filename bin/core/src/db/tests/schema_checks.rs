@@ -196,6 +196,9 @@ pub(super) async fn schema_checks_suite() {
     encryption_key: None,
     token_path: Some(String::from("/run/secrets/sc-sp")),
     cache_ttl_secs: Some(u64::MAX),
+    namespace: None,
+    kv_mount: None,
+    approle_mount: None,
   }
   .resolve(&admin)
   .await
@@ -218,6 +221,9 @@ pub(super) async fn schema_checks_suite() {
       encryption_key: None,
       credential: None,
       cache_ttl_secs: 60,
+      namespace: None,
+      kv_mount: None,
+      approle_mount: None,
     })
     .await
     .unwrap();
@@ -231,6 +237,9 @@ pub(super) async fn schema_checks_suite() {
     encryption_key: None,
     token_path: None,
     cache_ttl_secs: Some(i64::MAX as u64 + 1),
+    namespace: None,
+    kv_mount: None,
+    approle_mount: None,
   }
   .resolve(&admin)
   .await
@@ -332,6 +341,9 @@ pub(super) async fn schema_checks_suite() {
     encryption_key: Some(key_uuid),
     credential: None,
     cache_ttl_secs: 60,
+    namespace: None,
+    kv_mount: None,
+    approle_mount: None,
   })
   .await
   .expect_err("a key without a credential envelope is refused");
@@ -379,6 +391,9 @@ pub(super) async fn schema_checks_suite() {
     certificate_key_path: None,
     encryption_key: Some(key_uuid),
     credential: None,
+    namespace: None,
+    kv_mount: None,
+    approle_mount: None,
   })
   .await
   .expect_err("a stray bootstrap key pointer is refused");
@@ -474,7 +489,7 @@ pub(super) async fn schema_checks_suite() {
       data_key_nonce, data_data, data_data_nonce, created_at, \
       updated_at) \
     SELECT $1, id, 'k', 'n', 'd', 'n', now(), now() \
-    FROM encryption_keys LIMIT 1",
+    FROM encryption_keys WHERE archived IS NULL LIMIT 1",
     new_id(),
     "checkpoints_one_target",
   )
@@ -655,41 +670,68 @@ pub(super) async fn schema_checks_suite() {
   set_key("environments", env_uuid, env_key).await;
   set_key("nodes", file_uuid, Some(key_uuid)).await;
   set_key("secrets", secret_uuid, Some(key_uuid)).await;
+  // The plan is read for how each count scans, not matched as
+  // text: on statistics the earlier suites leave stale (and
+  // autovacuum refreshes at its own times), near equal costs could
+  // flip a count to another index with the container as a filter,
+  // which failed a text match once in five runs. The tables are
+  // analyzed first (in the check's transaction, rolled back with
+  // it), and each range count must scan an index of the children
+  // with its range as an index condition, whichever index and scan
+  // type the planner takes: neither `IS DISTINCT FROM` (no index
+  // range) nor an `OR` of the two ranges (a filter) can be one.
   let mut tx = crate::db::pool().begin().await.unwrap();
+  sqlx::query("ANALYZE filesystems, environments, nodes, secrets")
+    .execute(&mut *tx)
+    .await
+    .unwrap();
   for setting in ["enable_seqscan", "enable_bitmapscan"] {
     query_dyn(format!("SET LOCAL {setting} = off"))
       .execute(&mut *tx)
       .await
       .unwrap();
   }
-  for (table, id) in
-    [("filesystems", fs_uuid), ("environments", env_uuid)]
-  {
+  for (table, children, id) in [
+    ("filesystems", "nodes", fs_uuid),
+    ("environments", "secrets", env_uuid),
+  ] {
     let cols = if table == "filesystems" {
       query::filesystem::record_cols(table)
     } else {
       query::environment::record_cols(table)
     };
-    let plan: Vec<String> = query_dyn(format!(
-      "EXPLAIN (COSTS OFF) SELECT {cols} FROM {table} WHERE id = $1"
-    ))
-    .bind(id)
-    .fetch_all(&mut *tx)
-    .await
-    .unwrap()
-    .iter()
-    .map(|row| sqlx::Row::get(row, 0))
-    .collect();
-    let plan = plan.join("\n");
+    let plan: serde_json::Value = sqlx::Row::get(
+      &query_dyn(format!(
+        "EXPLAIN (COSTS OFF, FORMAT JSON) \
+        SELECT {cols} FROM {table} WHERE id = $1"
+      ))
+      .bind(id)
+      .fetch_one(&mut *tx)
+      .await
+      .unwrap(),
+      0,
+    );
+    let mut nodes = Vec::new();
+    plan_nodes(&plan, &mut nodes);
     for range in ["<", ">"] {
+      let condition =
+        format!("(encryption_key {range} {table}.encryption_key)");
       assert!(
-        plan.contains(&format!(
-          "AND (encryption_key {range} {table}.encryption_key))"
-        )),
-        "{plan}"
+        nodes.iter().any(|node| {
+          node["Index Name"]
+            .as_str()
+            .is_some_and(|index| index.starts_with(children))
+            && node["Index Cond"]
+              .as_str()
+              .is_some_and(|cond| cond.contains(&condition))
+        }),
+        "{range}: {plan:#}"
       );
     }
-    assert!(!plan.contains("IS DISTINCT FROM"), "{plan}");
+    assert!(
+      !plan.to_string().contains("IS DISTINCT FROM"),
+      "{plan:#}"
+    );
   }
   tx.rollback().await.unwrap();
   query::secret::delete_secret(secret.id.0.clone())
@@ -709,6 +751,8 @@ pub(super) async fn schema_checks_suite() {
   purge_key(&key.id).await;
 
   cicada_checks().await;
+  archived_key_guard_coverage().await;
+  log_target_kinds_and_node_perms().await;
 
   // A NUL in a text value (Postgres text cannot hold U+0000; only
   // names refuse it up front) is the client's mistake on both
@@ -743,6 +787,7 @@ pub(super) async fn schema_checks_suite() {
     ),
     admin.client.clone(),
     TEST_IP,
+    None,
     None,
     None,
     None,
@@ -799,15 +844,172 @@ pub(super) async fn schema_checks_suite() {
     .unwrap();
     assert!(found.ends_with(def), "{index}: {found}");
   }
-  // Nothing searches checkpoint names across targets.
-  let trigram: Option<String> = sqlx::query_scalar(
+  // Nothing searches checkpoint names across targets, nor api key
+  // or signing key names but within one user's keys (narrowed by
+  // the (user_id, name) unique index first): no trigram index the
+  // planner could never use.
+  let trigram: Vec<String> = sqlx::query_scalar(
     "SELECT indexname::text FROM pg_indexes \
-    WHERE indexname = 'checkpoints_name_trgm'",
+    WHERE indexname IN ('checkpoints_name_trgm', \
+      'api_keys_name_trgm', 'signing_keys_name_trgm')",
   )
-  .fetch_optional(crate::db::pool())
+  .fetch_all(crate::db::pool())
   .await
   .unwrap();
-  assert!(trigram.is_none());
+  assert!(trigram.is_empty(), "{trigram:?}");
+}
+
+/// Every LogTargetKind is a `logs.target_type` the enum CHECK takes
+/// and the logs listing maps back, an unknown one is refused (400
+/// through the mapping): an audit row outlives code versions, so a
+/// kind the code no longer knows must never be stored. And
+/// `nodes.perm` holds the u16 range the api takes and the mapper
+/// reads it back as, nothing it would wrap.
+async fn log_target_kinds_and_node_perms() {
+  use cicada_client::entities::log::LogTargetKind::{self, *};
+  // Exhaustive: a new variant fails to compile here until it is
+  // listed (in the array too, and in the CHECK).
+  let listed = |kind: LogTargetKind| match kind {
+    Filesystem | Node | Secret | Environment | SecretProvider
+    | SecretMapping | FilesystemProvider | KeyProvider
+    | LoginProvider | TrustedIssuer | EncryptionKey | Checkpoint
+    | Policy | User | Device | OnboardingKey | RecoveryKey
+    | ApiKey | ApiToken | SigningKey => kind,
+  };
+  let kinds = [
+    Filesystem,
+    Node,
+    Secret,
+    Environment,
+    SecretProvider,
+    SecretMapping,
+    FilesystemProvider,
+    KeyProvider,
+    LoginProvider,
+    TrustedIssuer,
+    EncryptionKey,
+    Checkpoint,
+    Policy,
+    User,
+    Device,
+    OnboardingKey,
+    RecoveryKey,
+    ApiKey,
+    ApiToken,
+    SigningKey,
+  ]
+  .map(listed);
+  for kind in kinds {
+    sqlx::query(
+      "INSERT INTO logs (id, operation, method, actor_type, \
+        actor_id, actor_name, ip, target_type, created_at, \
+        updated_at) \
+      VALUES ($1, 'Read', 'SchemaCheckTargetKinds', 'System', \
+        '00000000-0000-0000-0000-000000000000', 'Core', '0.0.0.0', \
+        $2, now(), now())",
+    )
+    .bind(new_id())
+    .bind(kind.as_ref())
+    .execute(crate::db::pool())
+    .await
+    .unwrap();
+  }
+  let logs = query::log::list_logs(
+    query::log::LogFilters::default(),
+    &[String::from("SchemaCheckTargetKinds")],
+    Page::ALL,
+    Default::default(),
+  )
+  .await
+  .unwrap();
+  let mut mapped = logs
+    .iter()
+    .map(|log| log.target.as_ref().unwrap().kind)
+    .collect::<Vec<_>>();
+  mapped.sort_by_key(|kind| kind.as_ref().to_string());
+  let mut expected = kinds.to_vec();
+  expected.sort_by_key(|kind| kind.as_ref().to_string());
+  assert_eq!(mapped, expected);
+  refused_check(
+    "INSERT INTO logs (id, operation, method, actor_type, actor_id, \
+      actor_name, ip, target_type, created_at, updated_at) \
+    VALUES ($1, 'Read', 'SchemaCheckTargetKinds', 'System', \
+      '00000000-0000-0000-0000-000000000000', 'Core', '0.0.0.0', \
+      'Retired', now(), now())",
+    new_id(),
+    "logs_target_type_check",
+  )
+  .await;
+  sqlx::query(
+    "DELETE FROM logs WHERE method = 'SchemaCheckTargetKinds'",
+  )
+  .execute(crate::db::pool())
+  .await
+  .unwrap();
+
+  let fs = filesystem("sc-perm-fs").await;
+  let folder = node(
+    &fs.id,
+    1,
+    "sc-perm",
+    cicada_client::entities::node::NodeKind::Folder,
+  )
+  .await;
+  let folder_uuid = id_uuid(&folder.id).unwrap();
+  // A file mode, at most 0o7777 (D25).
+  for sql in [
+    "UPDATE nodes SET perm = 4096 WHERE id = $1",
+    "UPDATE nodes SET perm = 65536 WHERE id = $1",
+    "UPDATE nodes SET perm = -1 WHERE id = $1",
+  ] {
+    refused_check(sql, folder_uuid, "nodes_perm_range").await;
+  }
+  sqlx::query("UPDATE nodes SET perm = 4095 WHERE id = $1")
+    .bind(folder_uuid)
+    .execute(crate::db::pool())
+    .await
+    .unwrap();
+  let read = query::node::get_node_list_item(folder.id.clone())
+    .await
+    .unwrap();
+  assert_eq!(read.perm, Some(0o7777));
+  purge_fs(&fs.id).await;
+}
+
+/// Every column referencing an encryption key carries the
+/// `refuse_archived_encryption_key` trigger, on insert and on an
+/// update of that column: a table (or key column) added without it
+/// would let its writes land on a key being archived (see the
+/// key_archive_races suite).
+async fn archived_key_guard_coverage() {
+  let references: Vec<(String, String)> = sqlx::query_as(
+    "SELECT c.conrelid::regclass::text, a.attname::text
+     FROM pg_constraint c
+     JOIN pg_attribute a
+       ON a.attrelid = c.conrelid AND a.attnum = ANY (c.conkey)
+     WHERE c.contype = 'f'
+       AND c.confrelid = 'encryption_keys'::regclass
+     ORDER BY 1, 2",
+  )
+  .fetch_all(crate::db::pool())
+  .await
+  .unwrap();
+  assert_eq!(references.len(), 11, "{references:?}");
+  let guarded: Vec<(String, String)> = sqlx::query_as(
+    "SELECT t.tgrelid::regclass::text, a.attname::text
+     FROM pg_trigger t
+     JOIN pg_proc p ON p.oid = t.tgfoid
+     JOIN pg_attribute a
+       ON a.attrelid = t.tgrelid AND a.attnum = ANY (t.tgattr)
+     WHERE p.proname = 'refuse_archived_encryption_key'
+       -- BEFORE (2) ROW (1), on INSERT (4) and UPDATE (16).
+       AND t.tgtype & (1 | 2 | 4 | 16) = (1 | 2 | 4 | 16)
+     ORDER BY 1, 2",
+  )
+  .fetch_all(crate::db::pool())
+  .await
+  .unwrap();
+  assert_eq!(guarded, references);
 }
 
 /// The flag writes on a key archived after the handler's check:
@@ -1077,6 +1279,9 @@ async fn cicada_checks() {
       encryption_key: None,
       credential: None,
       cache_ttl_secs: 60,
+      namespace: None,
+      kv_mount: None,
+      approle_mount: None,
     })
     .await
     .unwrap();
@@ -1255,6 +1460,9 @@ async fn cicada_checks() {
     token_path: Some(String::from("/run/secrets/sc-kms")),
     certificate_path: None,
     certificate_key_path: None,
+    namespace: None,
+    kv_mount: None,
+    approle_mount: None,
   };
   for (request, field) in [
     (
@@ -1420,4 +1628,28 @@ async fn cicada_checks() {
     .execute(crate::db::pool())
     .await
     .unwrap();
+}
+
+/// Every node of an `EXPLAIN (FORMAT JSON)` plan (the objects with a
+/// "Node Type"), subplans included, depth first.
+fn plan_nodes<'a>(
+  value: &'a serde_json::Value,
+  nodes: &mut Vec<&'a serde_json::Value>,
+) {
+  match value {
+    serde_json::Value::Array(items) => {
+      for item in items {
+        plan_nodes(item, nodes);
+      }
+    }
+    serde_json::Value::Object(map) => {
+      if map.contains_key("Node Type") {
+        nodes.push(value);
+      }
+      for item in map.values() {
+        plan_nodes(item, nodes);
+      }
+    }
+    _ => {}
+  }
 }

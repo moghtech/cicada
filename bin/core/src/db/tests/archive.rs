@@ -368,6 +368,45 @@ pub(super) async fn archive_suite() {
   assert_eq!(restored[0].name, "root (restored).txt");
   assert_eq!(restored[0].parent, 1);
 
+  // The renamed node fits the cap of node names (a device could
+  // never materialize a longer one): the stem shortens, the
+  // extension stays.
+  let long = format!("{}.yaml", "l".repeat(250));
+  let long_file =
+    create_node(fs.id.clone(), 1, &long, NodeKind::File)
+      .await
+      .unwrap();
+  query::node::delete_node(
+    NodeId(long_file.id.0.clone()),
+    &long_file.filesystem,
+    None,
+  )
+  .await
+  .unwrap();
+  let twin = create_node(fs.id.clone(), 1, &long, NodeKind::File)
+    .await
+    .unwrap();
+  let restored = query::node::restore_node(
+    NodeId(long_file.id.0.clone()),
+    &long_file.filesystem,
+  )
+  .await
+  .unwrap();
+  assert_eq!(restored[0].name.len(), crate::names::MAX_NAME_BYTES);
+  assert!(
+    restored[0].name.ends_with("l (restored).yaml"),
+    "{}",
+    restored[0].name
+  );
+  // Purged again: the suite counts the filesystem's nodes.
+  for id in [&long_file.id, &twin.id] {
+    for _ in 0..2 {
+      query::node::delete_node(NodeId(id.0.clone()), &fs.id, None)
+        .await
+        .unwrap();
+    }
+  }
+
   // A node archived on its own merges into the archive entry of a
   // folder archived later; restoring just the node reparents it to
   // the filesystem root (its parent is not active)
@@ -513,6 +552,46 @@ pub(super) async fn archive_suite() {
     .expect_err("restoring an active secret should fail");
   assert_eq!(err.status, StatusCode::BAD_REQUEST);
   assert!(format!("{:#}", err.error).contains("not archived"));
+
+  // A secret named like a Vault path keeps its folders: the marker
+  // goes into the last segment (never `v1 (restored).2/key`), and
+  // the renamed secret fits the cap of secret names.
+  let path_name = format!("{}/{}", "f".repeat(900), "k".repeat(123));
+  for (name, expected) in [
+    ("v1.2/key", String::from("v1.2/key (restored)")),
+    (
+      path_name.as_str(),
+      format!("{}/{} (restored)", "f".repeat(900), "k".repeat(112)),
+    ),
+  ] {
+    let create = || {
+      query::secret::create_secret_without_data(
+        query::secret::CreateSecretQuery {
+          name: String::from(name),
+          environment: archive_env.clone(),
+          description: String::new(),
+        },
+      )
+    };
+    let archived = create().await.unwrap();
+    query::secret::delete_secret(archived.id.0.clone())
+      .await
+      .unwrap();
+    let twin = create().await.unwrap();
+    let restored = query::secret::restore_secret(archived.id.clone())
+      .await
+      .unwrap();
+    assert_eq!(restored.name, expected);
+    assert!(
+      restored.name.len() <= crate::names::MAX_SECRET_NAME_BYTES
+    );
+    // Purged again: the suite counts the environment's secrets.
+    for id in [&archived.id, &twin.id] {
+      for _ in 0..2 {
+        query::secret::delete_secret(id.0.clone()).await.unwrap();
+      }
+    }
+  }
 
   // ==== ENCRYPTION KEYS ====
 
@@ -1038,7 +1117,7 @@ pub(super) async fn batch_restore_families_suite() {
   }
 
   // Read-only access: like the other batch writes, the ids the
-  // client cannot write are filtered out (see filter_permitted)
+  // client cannot write are filtered out (see the permission gate)
   // rather than refusing the request — nothing moves.
   let restored = BatchRestoreSecrets { ids: ids() }
     .resolve(&reader)
@@ -1157,6 +1236,9 @@ pub(super) async fn batch_restore_families_suite() {
       encryption_key: None,
       credential: None,
       cache_ttl_secs: 120,
+      namespace: None,
+      kv_mount: None,
+      approle_mount: None,
     })
     .await
     .unwrap();
@@ -1269,6 +1351,9 @@ pub(super) async fn batch_restore_families_suite() {
       certificate_key_path: None,
       encryption_key: None,
       credential: None,
+      namespace: None,
+      kv_mount: None,
+      approle_mount: None,
     })
     .await
     .unwrap();
@@ -1392,7 +1477,7 @@ pub(super) async fn batch_restore_families_suite() {
 }
 
 /// The non-admin batch node / filesystem contract after the
-/// `filter_permitted` convention: ids the client cannot write are
+/// `the permission gate` convention: ids the client cannot write are
 /// dropped silently (request order kept), while an unknown id
 /// refuses the whole request before anything happens; the
 /// interpolation settings are validated before any write, so a
@@ -1955,6 +2040,9 @@ pub(super) async fn batch_delete_suite() {
         encryption_key: None,
         credential: None,
         cache_ttl_secs: 120,
+        namespace: None,
+        kv_mount: None,
+        approle_mount: None,
       })
       .await
       .unwrap()
@@ -2058,6 +2146,9 @@ pub(super) async fn batch_delete_suite() {
       certificate_key_path: None,
       encryption_key: None,
       credential: None,
+      namespace: None,
+      kv_mount: None,
+      approle_mount: None,
     })
     .await
     .unwrap()
@@ -2362,6 +2453,9 @@ pub(super) async fn archive_visibility_suite() {
       encryption_key: None,
       credential: None,
       cache_ttl_secs: 120,
+      namespace: None,
+      kv_mount: None,
+      approle_mount: None,
     })
     .await
     .unwrap();
@@ -2394,6 +2488,9 @@ pub(super) async fn archive_visibility_suite() {
       certificate_key_path: None,
       encryption_key: None,
       credential: None,
+      namespace: None,
+      kv_mount: None,
+      approle_mount: None,
     })
     .await
     .unwrap();
@@ -3278,6 +3375,7 @@ pub(super) async fn archived_write_suite() {
           encryption_key: key.id.clone(),
           data: encrypted_data("awrite-secret"),
         },
+        None,
       )
       .await,
       first,

@@ -7,13 +7,14 @@ use cicada_client::{
   },
 };
 use mogh_error::{AddStatusCode, StatusCode, anyhow::Context as _};
+use sqlx::Row as _;
 
 use crate::db::sql::{
   conflict_on_unique_violation, id_uuid, ids_uuid,
 };
 use crate::db::{
   pool,
-  row::{api_key_record, api_key_record_no_secret},
+  row::api_key_record,
   sql::{
     InsertBuilder, Page, Sort, SortKeys, SortWhitelist,
     UpdateBuilder, bind_terms, query_dyn, set_fields, set_opt_fields,
@@ -83,10 +84,13 @@ pub async fn list_api_keys(
   .await
   .context("Failed to query database for api keys")?
   .iter()
-  .map(api_key_record_no_secret)
+  .map(api_key_record)
   .collect()
 }
 
+/// The api key `key`, any status (401 when there is none), without
+/// the hash of its secret: [find_hashed_api_key] is the credential
+/// check's.
 pub async fn find_api_key(
   key: String,
 ) -> mogh_error::Result<ApiKeyRecord> {
@@ -99,6 +103,34 @@ pub async fn find_api_key(
     .map(api_key_record)
     .context("Api key not found")
     .status_code(StatusCode::UNAUTHORIZED)?
+}
+
+/// An api key with the bcrypt hash of its secret: what the
+/// credential check verifies a presented secret against. The hash
+/// stays in Core: the api's [ApiKeyRecord] has no field for it.
+pub struct HashedApiKey {
+  pub record: ApiKeyRecord,
+  pub hashed_secret: String,
+}
+
+/// The api key `key` with its secret's hash, any status (disabled,
+/// expired), None when there is none.
+pub async fn find_hashed_api_key(
+  key: String,
+) -> mogh_error::Result<Option<HashedApiKey>> {
+  sqlx::query("SELECT * FROM api_keys WHERE key = $1")
+    .bind(key)
+    .fetch_optional(pool())
+    .await
+    .context("Failed to query database for api key")?
+    .as_ref()
+    .map(|row| {
+      Ok(HashedApiKey {
+        record: api_key_record(row)?,
+        hashed_secret: row.try_get("secret")?,
+      })
+    })
+    .transpose()
 }
 
 pub struct CreateApiKeyQuery {
@@ -134,19 +166,52 @@ pub async fn create_api_key(
     .map(|row| api_key_record(&row))?
 }
 
+/// [update_api_key_checked] without a check: the fixtures', which
+/// set up a key as they need it.
+#[cfg(test)]
 pub async fn update_api_key(
   body: UpdateApiKey,
 ) -> mogh_error::Result<ApiKeyRecord> {
+  update_api_key_checked(body, |_| Ok(())).await
+}
+
+/// [update_api_key] once `check` passed on the credential's access as the
+/// update's transaction locked its row (see
+/// [super::owned_credential::lock_access]): what the update grants
+/// is decided on what it changes, not on an earlier read a
+/// concurrent update may have outdated. A key that does not exist
+/// is the update's 404, unchecked.
+pub async fn update_api_key_checked(
+  body: UpdateApiKey,
+  check: impl FnOnce(
+    &super::owned_credential::CredentialAccess,
+  ) -> mogh_error::Result<()>,
+) -> mogh_error::Result<ApiKeyRecord> {
+  let id = id_uuid(&body.id)?;
+  let mut tx = pool()
+    .begin()
+    .await
+    .context("Failed to start transaction")?;
+  if let Some(access) =
+    super::owned_credential::lock_access::<ApiKeyId>(&mut tx, id)
+      .await?
+  {
+    check(&access)?;
+  }
   let mut update = UpdateBuilder::new("api_keys");
   set_opt_fields!(update, body: { name, enabled, cidr_whitelist });
-  update
-    .fetch_updated(id_uuid(&body.id)?, pool())
+  let key = update
+    .fetch_updated(id, &mut *tx)
     .await
     .context("Failed to update api key")?
     .as_ref()
     .map(api_key_record)
     .context("Failed to find api key with given parameters.")
-    .status_code(StatusCode::NOT_FOUND)?
+    .status_code(StatusCode::NOT_FOUND)??;
+  tx.commit()
+    .await
+    .context("Failed to commit api key update")?;
+  Ok(key)
 }
 
 pub async fn delete_api_key_with_key(

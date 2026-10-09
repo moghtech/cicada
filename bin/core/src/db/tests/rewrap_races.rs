@@ -323,6 +323,9 @@ pub(super) async fn rewrap_races_suite() {
       certificate_key_path: None,
       encryption_key: None,
       credential: None,
+      namespace: None,
+      kv_mount: None,
+      approle_mount: None,
     })
     .await
     .unwrap();
@@ -361,6 +364,9 @@ pub(super) async fn rewrap_races_suite() {
       token_path: Some(String::from("/run/secrets/rr-kp-2")),
       certificate_path: None,
       certificate_key_path: None,
+      namespace: None,
+      kv_mount: None,
+      approle_mount: None,
     };
     tokio::spawn(async move { update.resolve(&args).await })
   };
@@ -440,6 +446,9 @@ async fn provider_credential_moves(
       encryption_key: Some(id_uuid(key).unwrap()),
       credential: Some(credential),
       cache_ttl_secs: 60,
+      namespace: None,
+      kv_mount: None,
+      approle_mount: None,
     })
     .await
     .unwrap();
@@ -607,6 +616,9 @@ async fn provider_credential_moves(
     certificate_key_path: None,
     encryption_key: Some(id_uuid(key).unwrap()),
     credential: Some(kms_credential),
+    namespace: None,
+    kv_mount: None,
+    approle_mount: None,
   })
   .await
   .unwrap();

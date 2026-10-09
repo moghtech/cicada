@@ -33,6 +33,9 @@ pub(super) async fn secret_providers_suite() {
       encryption_key: None,
       credential: None,
       cache_ttl_secs: 120,
+      namespace: None,
+      kv_mount: None,
+      approle_mount: None,
     }
   }
   fn mapping_query(
@@ -83,6 +86,9 @@ pub(super) async fn secret_providers_suite() {
       encryption_key: None,
       credential: None,
       cache_ttl_secs: 60,
+      namespace: None,
+      kv_mount: None,
+      approle_mount: None,
     })
     .await
     .unwrap();
@@ -361,6 +367,9 @@ pub(super) async fn secret_providers_suite() {
       encryption_key: None,
       token_path: None,
       cache_ttl_secs: Some(300),
+      namespace: None,
+      kv_mount: None,
+      approle_mount: None,
     },
     sp::UpdateCredential::Inline(
       key.id.clone(),
@@ -402,6 +411,9 @@ pub(super) async fn secret_providers_suite() {
       encryption_key: None,
       token_path: Some(String::from("/run/secrets/vault-token")),
       cache_ttl_secs: None,
+      namespace: None,
+      kv_mount: None,
+      approle_mount: None,
     },
     sp::UpdateCredential::File,
     false,
@@ -430,6 +442,9 @@ pub(super) async fn secret_providers_suite() {
       encryption_key: None,
       token_path: None,
       cache_ttl_secs: None,
+      namespace: None,
+      kv_mount: None,
+      approle_mount: None,
     },
     sp::UpdateCredential::Keep,
     false,
@@ -452,6 +467,9 @@ pub(super) async fn secret_providers_suite() {
       encryption_key: None,
       token_path: None,
       cache_ttl_secs: None,
+      namespace: None,
+      kv_mount: None,
+      approle_mount: None,
     },
     sp::UpdateCredential::Keep,
     false,
@@ -471,6 +489,9 @@ pub(super) async fn secret_providers_suite() {
       encryption_key: None,
       token_path: None,
       cache_ttl_secs: None,
+      namespace: None,
+      kv_mount: None,
+      approle_mount: None,
     },
     sp::UpdateCredential::Keep,
     true,
@@ -594,6 +615,9 @@ pub(super) async fn secret_providers_suite() {
       encryption_key: Some(crate::db::sql::id_uuid(&key.id).unwrap()),
       credential: Some(encrypted_data("sp-cas")),
       cache_ttl_secs: 120,
+      namespace: None,
+      kv_mount: None,
+      approle_mount: None,
     })
     .await
     .unwrap();
@@ -669,6 +693,9 @@ pub(super) async fn secret_providers_suite() {
     encryption_key: None,
     token_path: Some(String::from("/run/secrets/vault-token")),
     cache_ttl_secs: None,
+    namespace: None,
+    kv_mount: None,
+    approle_mount: None,
   }
   .resolve(&args)
   .await
@@ -692,6 +719,9 @@ pub(super) async fn secret_providers_suite() {
     encryption_key: None,
     token_path: None,
     cache_ttl_secs: None,
+    namespace: None,
+    kv_mount: None,
+    approle_mount: None,
   }
   .resolve(&args)
   .await
@@ -721,6 +751,9 @@ pub(super) async fn secret_providers_suite() {
     encryption_key: None,
     token_path: Some(String::from("/run/secrets/vault-token")),
     cache_ttl_secs: None,
+    namespace: None,
+    kv_mount: None,
+    approle_mount: None,
   }
   .resolve(&args)
   .await
@@ -754,6 +787,9 @@ pub(super) async fn secret_providers_suite() {
       encryption_key: None,
       token_path: None,
       cache_ttl_secs: None,
+      namespace: None,
+      kv_mount: None,
+      approle_mount: None,
     }
   };
   let providers = sp::count_secret_providers().await.unwrap();

@@ -10,14 +10,14 @@ use mogh_error::{
   AddStatusCode, StatusCode,
   anyhow::{Context as _, anyhow},
 };
-use sqlx::postgres::PgRow;
+use sqlx::{Row as _, postgres::PgRow};
 use uuid::Uuid;
 
 use super::credential::ProviderTable;
 use crate::db::{
   pool,
   row::{
-    login_provider_config, login_provider_record,
+    get_id, login_provider_config, login_provider_record,
     login_provider_record_with, login_provider_token_exchange,
     opt_envelope,
   },
@@ -55,16 +55,42 @@ fn stored_login_provider(
 }
 
 /// The stored login providers in creation order (the order of the
-/// login page's buttons).
+/// login page's buttons). A row that no longer maps (a stored
+/// configuration the auth server no longer understands, after an
+/// upgrade changed its shape) is logged, naming the provider, and
+/// left out, as the login page leaves it out
+/// ([list_stored_login_providers]): one bad row must not fail the
+/// listing of every other provider. It stays deletable by its id
+/// ([delete_login_provider] maps no configuration), or fixable by
+/// an update storing a configuration in the current shape.
 pub async fn list_login_providers()
 -> mogh_error::Result<Vec<LoginProviderRecord>> {
-  sqlx::query("SELECT * FROM login_providers ORDER BY created_at, id")
+  Ok(
+    sqlx::query(
+      "SELECT * FROM login_providers ORDER BY created_at, id",
+    )
     .fetch_all(pool())
     .await
     .context("Failed to query for LoginProviders")?
     .iter()
-    .map(login_provider_record)
-    .collect()
+    .filter_map(|row| {
+      login_provider_record(row)
+        .inspect_err(|e| {
+          warn!(
+            "Skipping login provider {:?} ({:?}): its stored \
+            configuration no longer maps; update or delete it \
+            by that id | {:#}",
+            row
+              .try_get::<String, _>("provider_id")
+              .unwrap_or_default(),
+            row.try_get::<String, _>("name").unwrap_or_default(),
+            e.error
+          )
+        })
+        .ok()
+    })
+    .collect(),
+  )
 }
 
 /// [list_login_providers] with the configuration and the client
@@ -305,30 +331,50 @@ pub async fn list_login_providers_with_secret_off_key(
   .collect()
 }
 
+/// What a deleted login provider was, for the audit record: read
+/// straight off the deleted row, the stored configuration left
+/// unparsed.
+#[derive(Debug)]
+pub struct DeletedLoginProvider {
+  pub id: LoginProviderId,
+  pub name: String,
+}
+
 /// Deletes the stored provider along with every user's link to it,
 /// in one transaction. The links take what they mapped onto their
 /// users (groups, the admin flag) with them, see
 /// [remove_link_grants](crate::db::query::user::remove_link_grants):
 /// access the provider granted does not outlive it. Users whose
 /// only login was this provider can then no longer log in.
+///
+/// Returns only what needs no configuration: a provider whose
+/// stored configuration no longer parses (which the listing skips)
+/// deletes all the same, where mapping the deleted row into a
+/// record failed and rolled the delete back.
 pub async fn delete_login_provider(
   provider_id: &str,
-) -> mogh_error::Result<LoginProviderRecord> {
+) -> mogh_error::Result<DeletedLoginProvider> {
   let mut tx = pool()
     .begin()
     .await
     .context("Failed to start transaction")?;
   let provider = sqlx::query(
-    "DELETE FROM login_providers WHERE provider_id = $1 RETURNING *",
+    "DELETE FROM login_providers WHERE provider_id = $1 \
+    RETURNING id, name",
   )
   .bind(provider_id)
   .fetch_optional(&mut *tx)
   .await
   .context("Failed to delete login provider")?
-  .as_ref()
-  .map(login_provider_record)
+  .map(|row| -> mogh_error::Result<_> {
+    Ok(DeletedLoginProvider {
+      id: get_id::<LoginProviderId>(&row, "id")?,
+      name: row.try_get("name")?,
+    })
+  })
+  .transpose()?
   .ok_or_else(|| anyhow!("No login provider found with given ID"))
-  .status_code(StatusCode::NOT_FOUND)??;
+  .status_code(StatusCode::NOT_FOUND)?;
   crate::db::query::user::remove_link_grants(
     &mut tx,
     None,

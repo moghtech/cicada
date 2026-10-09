@@ -212,7 +212,11 @@ where
 /// commits. That conflicts with the `FOR UPDATE` the key's archive
 /// takes ([batch_delete_encryption_keys_checked]), so a concurrent
 /// archive either commits first (seen here as archived) or waits
-/// and then sees the restored items as active references.
+/// and then sees the restored items as active references. A
+/// restore moves no key column, so the trigger guarding every
+/// write that takes a new key reference
+/// (`refuse_archived_encryption_key`) never fires for it: this is
+/// its check.
 pub async fn ensure_keys_active(
   tx: &mut Transaction<'_, Postgres>,
   keys: &[uuid::Uuid],
@@ -979,6 +983,8 @@ pub async fn restore_encryption_key_on(
     "",
     |query| query,
     &encryption_key.name,
+    // A plain name: no cap of its own.
+    None,
   )
   .await?;
 
@@ -1149,15 +1155,19 @@ pub async fn repoint_encryption_key(
 /// transaction and the key rows locked `FOR UPDATE`.
 ///
 /// The lock is what makes the check hold. A write that pins a key
-/// (a node, secret, checkpoint or provider credential row
-/// referencing it) takes a `FOR KEY SHARE` lock on the key's row
-/// through its foreign key, and so does a restore bringing items
-/// that reference it back ([ensure_keys_active]); both conflict
-/// with `FOR UPDATE`: such a write either commits before the lock
-/// is granted, or waits for the archive to commit. Check
-/// and archive as separate statements would let a first write
-/// land on a key that is being archived, leaving active rows on a
-/// key that startup skips (data reading as uninitialized).
+/// (a node, secret, checkpoint, container or credential row taking
+/// a reference to it) passes the `refuse_archived_encryption_key`
+/// trigger, which locks the key's row `FOR KEY SHARE` and refuses
+/// an archived key, and a restore bringing items that reference it
+/// back does the same itself ([ensure_keys_active]). `FOR KEY
+/// SHARE` conflicts with `FOR UPDATE`: such a write either locks
+/// the key first, and the in-use check here then waits for it and
+/// sees its reference, or follows the archive and is refused (409).
+/// The foreign key's own lock is no such check: it waits out the
+/// archive, then passes on the archived row, which still exists.
+/// Check and archive as separate statements would let a first
+/// write land on a key that is being archived, leaving active rows
+/// on a key that startup skips (data reading as uninitialized).
 ///
 /// An active key that active items still reference is a 400, an
 /// unknown id is a 404. Archiving the active app key, and

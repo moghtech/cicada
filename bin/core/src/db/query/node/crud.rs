@@ -18,13 +18,14 @@ use mogh_error::{
   AddStatusCode as _, StatusCode,
   anyhow::{Context as _, anyhow},
 };
-use sqlx::{Postgres, Transaction};
+use sqlx::{Postgres, Row as _, Transaction, postgres::PgRow};
 use uuid::Uuid;
 
 use super::tree::{
   ensure_active_folder_destination, ensure_no_reparent_cycle,
   lock_destination, lock_node_on, lock_trees,
 };
+use crate::db::query::container::Container;
 use crate::db::{
   pool,
   records::NodeRecord,
@@ -150,6 +151,26 @@ pub async fn get_served_node(
   .status_code(StatusCode::NOT_FOUND)?
 }
 
+/// [get_served_node] without the contents (GetNodeInfo): the list
+/// columns of a node on an active filesystem, the data envelope
+/// never read.
+pub async fn get_served_node_list_item(
+  id: &NodeId,
+) -> mogh_error::Result<NodeListItem> {
+  query_dyn(format!(
+    "SELECT {NODE_LIST_COLS} FROM nodes \
+    WHERE id = $1 AND {ON_ACTIVE_FILESYSTEM}"
+  ))
+  .bind(id_uuid(id)?)
+  .fetch_optional(pool())
+  .await
+  .context("Failed to query database for node")?
+  .as_ref()
+  .map(node_list_item)
+  .context("No node found with given ID")
+  .status_code(StatusCode::NOT_FOUND)?
+}
+
 pub async fn get_node_list_item(
   id: NodeId,
 ) -> mogh_error::Result<NodeListItem> {
@@ -166,17 +187,41 @@ pub async fn get_node_list_item(
   .status_code(StatusCode::NOT_FOUND)?
 }
 
-/// The active node on an active filesystem (see
+/// The list items of the nodes `ids` (archived ones included, on
+/// any filesystem) which exist, in no particular order: the batch
+/// writes read their nodes in one query rather than one lookup
+/// each.
+pub async fn list_node_list_items(
+  ids: &[Uuid],
+) -> mogh_error::Result<Vec<NodeListItem>> {
+  query_dyn(format!(
+    "SELECT {NODE_LIST_COLS} FROM nodes WHERE id = ANY($1)"
+  ))
+  .bind(ids)
+  .fetch_all(pool())
+  .await
+  .context("Failed to query database for nodes")?
+  .iter()
+  .map(node_list_item)
+  .collect()
+}
+
+/// The statement of the node lookups by inode / name, selecting
+/// `cols`: the one [find_node] and [find_node_list_item] both run,
+/// so the narrow lookup always finds the node the content lookup
+/// would. It finds the active node on an active filesystem (see
 /// [ON_ACTIVE_FILESYSTEM]) matching the lookup: by `inode`, or by
 /// `name` under `parent` — the root (1) when no parent is given, as
 /// documented. Whatever else is given must match too. A request
 /// with neither an inode nor a name is a 400: it would match every
 /// node (and a parent alone every child), served as whichever came
-/// first. The audit enrichment resolves the node read through here
-/// too, so it records the node the read served.
-pub async fn find_node(
+/// first.
+fn find_node_statement(
+  cols: &str,
   body: FindNode,
-) -> mogh_error::Result<NodeRecord> {
+) -> mogh_error::Result<
+  sqlx::query::Query<'static, Postgres, sqlx::postgres::PgArguments>,
+> {
   if body.inode.is_none() && body.name.is_none() {
     return Err(
       mogh_error::Error::from(anyhow!(
@@ -190,43 +235,111 @@ pub async fn find_node(
     (None, None) => Some(1),
     (_, parent) => parent,
   };
-  query_dyn(format!(
-    "SELECT * FROM nodes
-     WHERE filesystem = $1
-       AND archived IS NULL
-       AND {ON_ACTIVE_FILESYSTEM}
-       AND ($2::bigint IS NULL OR inode = $2)
-       AND ($3::bigint IS NULL OR parent = $3)
-       AND ($4::text IS NULL OR name = $4)
-     ORDER BY inode
-     LIMIT 1"
-  ))
-  .bind(id_uuid(&body.filesystem)?)
-  .bind(body.inode.map(|i| i as i64))
-  .bind(parent.map(|p| p as i64))
-  .bind(body.name)
-  .fetch_optional(pool())
-  .await
-  .context("Failed to query database")?
-  .as_ref()
-  .map(node_record)
-  .context("Failed to find Node with given parameters.")
-  .status_code(StatusCode::NOT_FOUND)?
+  Ok(
+    query_dyn(format!(
+      "SELECT {cols} FROM nodes
+       WHERE filesystem = $1
+         AND archived IS NULL
+         AND {ON_ACTIVE_FILESYSTEM}
+         AND ($2::bigint IS NULL OR inode = $2)
+         AND ($3::bigint IS NULL OR parent = $3)
+         AND ($4::text IS NULL OR name = $4)
+       ORDER BY inode
+       LIMIT 1"
+    ))
+    .bind(id_uuid(&body.filesystem)?)
+    .bind(body.inode.map(|i| i as i64))
+    .bind(parent.map(|p| p as i64))
+    .bind(body.name),
+  )
 }
 
+/// The node a lookup by inode / name finds, whole: its data
+/// envelope (the file's encrypted contents) included, for the
+/// reads serving them. See [find_node_statement].
+pub async fn find_node(
+  body: FindNode,
+) -> mogh_error::Result<NodeRecord> {
+  find_node_statement("*", body)?
+    .fetch_optional(pool())
+    .await
+    .context("Failed to query database")?
+    .as_ref()
+    .map(node_record)
+    .context("Failed to find Node with given parameters.")
+    .status_code(StatusCode::NOT_FOUND)?
+}
+
+/// [find_node] without the contents: the [NODE_LIST_COLS] of the
+/// same node, its stored plaintext `size` included, for the reads
+/// that never decrypt (FindNodeMetadata without interpolation, the
+/// audit record of a failed read). The data envelope never leaves
+/// the database.
+pub async fn find_node_list_item(
+  body: FindNode,
+) -> mogh_error::Result<NodeListItem> {
+  find_node_statement(NODE_LIST_COLS, body)?
+    .fetch_optional(pool())
+    .await
+    .context("Failed to query database")?
+    .as_ref()
+    .map(node_list_item)
+    .context("Failed to find Node with given parameters.")
+    .status_code(StatusCode::NOT_FOUND)?
+}
+
+/// The node at the path, whole (see [find_node]).
 pub async fn find_node_with_path(
   body: FindNodeWithPath,
 ) -> mogh_error::Result<NodeRecord> {
-  let components = body
-    .path
-    .components()
-    .filter_map(|c| match c {
-      std::path::Component::Normal(s) => {
-        s.to_str().map(|s| s.to_string())
+  node_record(&find_node_row_with_path(body, "*").await?)
+}
+
+/// The node at the path without its contents (see
+/// [find_node_list_item]).
+pub async fn find_node_list_item_with_path(
+  body: FindNodeWithPath,
+) -> mogh_error::Result<NodeListItem> {
+  node_list_item(
+    &find_node_row_with_path(body, NODE_LIST_COLS).await?,
+  )
+}
+
+/// The row of the active node at the path with `cols`, on an active
+/// filesystem only (see [ON_ACTIVE_FILESYSTEM]): the path walked
+/// from the root inode (1) one component at a time, each node on
+/// the way read for its inode alone. A leading `/` and `.` mean
+/// nothing here; a `..` (or a Windows drive prefix) is refused
+/// (400) rather than dropped, which read `config/../app.env` as
+/// `config/app.env`.
+async fn find_node_row_with_path(
+  body: FindNodeWithPath,
+  cols: &str,
+) -> mogh_error::Result<PgRow> {
+  let mut components = Vec::new();
+  for component in body.path.components() {
+    match component {
+      std::path::Component::Normal(name) => {
+        let name = name.to_str().ok_or_else(|| {
+          mogh_error::Error::from(anyhow!("Path is not valid UTF-8"))
+            .status_code(StatusCode::BAD_REQUEST)
+        })?;
+        components.push(name.to_string());
       }
-      _ => None,
-    })
-    .collect::<Vec<_>>();
+      std::path::Component::RootDir
+      | std::path::Component::CurDir => {}
+      std::path::Component::ParentDir
+      | std::path::Component::Prefix(_) => {
+        return Err(
+          mogh_error::Error::from(anyhow!(
+            "A node path walks down from the filesystem's root: \
+            it may not hold '..' or a drive prefix"
+          ))
+          .status_code(StatusCode::BAD_REQUEST),
+        );
+      }
+    }
+  }
 
   if components.is_empty() {
     return Err(
@@ -236,13 +349,12 @@ pub async fn find_node_with_path(
   }
 
   let filesystem = id_uuid(&body.filesystem)?;
-  // Walk the path from the root inode (1), one component at a time,
-  // on an active filesystem only (see [ON_ACTIVE_FILESYSTEM]).
   let mut parent: i64 = 1;
   let last = components.len() - 1;
   for (i, component) in components.into_iter().enumerate() {
+    let cols = if i == last { cols } else { "inode" };
     let row = query_dyn(format!(
-      "SELECT * FROM nodes
+      "SELECT {cols} FROM nodes
        WHERE filesystem = $1 AND parent = $2 AND name = $3
          AND archived IS NULL AND {ON_ACTIVE_FILESYSTEM}
        LIMIT 1"
@@ -261,11 +373,10 @@ pub async fn find_node_with_path(
         .status_code(StatusCode::NOT_FOUND),
       );
     };
-    let node = node_record(&row)?;
     if i == last {
-      return Ok(node);
+      return Ok(row);
     }
-    parent = node.inode as i64;
+    parent = row.try_get::<i64, _>("inode")?;
   }
   unreachable!("components is non-empty")
 }
@@ -367,6 +478,13 @@ pub async fn create_file_node(
 }
 
 /// [create_node] / [create_file_node], the contents optional.
+///
+/// Unlike a secret's create, the file's key is not compared with
+/// its filesystem's: a copy (CopyNode) keeps the source file's key,
+/// which is not the filesystem's while a rotation of it is under
+/// way (the re-run of the rotation moves the copy with the rest).
+/// A key archived since the caller chose it is refused all the same
+/// (the `refuse_archived_encryption_key` trigger, a 409).
 async fn insert_node(
   body: CreateNodeQuery,
   data: Option<CreateNodeData>,
@@ -448,69 +566,33 @@ async fn insert_node(
   Ok(created)
 }
 
-/// Writes change active nodes only (400 otherwise): an archived
-/// node, or a node on an archived filesystem, stays as it was
-/// archived until it is restored, which (with the purge) is the
-/// only write left to it.
-fn ensure_node_active(
-  name: &str,
-  archived: bool,
-  filesystem_archived: bool,
-) -> mogh_error::Result<()> {
-  let message = if archived {
-    format!("Node '{name}' is archived: restore it first")
-  } else if filesystem_archived {
-    format!(
-      "Node '{name}' is on an archived filesystem: restore the \
-      filesystem first"
-    )
-  } else {
-    return Ok(());
-  };
-  Err(
-    mogh_error::Error::from(anyhow!(message))
-      .status_code(StatusCode::BAD_REQUEST),
-  )
-}
-
-/// [ensure_node_active] up front, from the caller's read of the
-/// node, so a refused write does no work first (encrypting, pinning
-/// the filesystem's key). The write checks again on the node row it
-/// locks ([ensure_active_on]).
+/// Writes change active nodes only (400 otherwise), checked up
+/// front from the caller's read of the node, so a refused write
+/// does no work first (encrypting, pinning the filesystem's key).
+/// The write checks again on the node row it locks
+/// ([ensure_active_on]). See [Container::ensure_child_writable].
 pub async fn ensure_writable(
   name: &str,
   archived: bool,
   filesystem: &FilesystemId,
 ) -> mogh_error::Result<()> {
-  let filesystem_archived = !archived
-    && crate::db::query::filesystem::is_archived(filesystem).await?;
-  ensure_node_active(name, archived, filesystem_archived)
+  Container::Filesystem
+    .ensure_child_writable(name, archived, id_uuid(filesystem)?)
+    .await
 }
 
-/// [ensure_node_active] in the write's transaction, `archived`
-/// read on the node row it holds locked: an archive committing
-/// first is seen, one committing later waits for the write. The
-/// filesystem's state is read after that lock; a filesystem
-/// archived after the read only follows the write.
+/// [ensure_writable] in the write's transaction, `archived` read on
+/// the node row it holds locked, see
+/// [Container::ensure_child_active_on].
 pub(super) async fn ensure_active_on(
   tx: &mut Transaction<'_, Postgres>,
   name: &str,
   archived: bool,
   filesystem: Uuid,
 ) -> mogh_error::Result<()> {
-  if archived {
-    return ensure_node_active(name, true, false);
-  }
-  let filesystem_archived: bool = sqlx::query_scalar(
-    "SELECT EXISTS (
-       SELECT 1 FROM filesystems
-       WHERE id = $1 AND archived IS NOT NULL)",
-  )
-  .bind(filesystem)
-  .fetch_one(&mut **tx)
-  .await
-  .context("Failed to query database for filesystem")?;
-  ensure_node_active(name, false, filesystem_archived)
+  Container::Filesystem
+    .ensure_child_active_on(tx, name, archived, filesystem)
+    .await
 }
 
 /// `filesystem` is the one the caller authorized the update on

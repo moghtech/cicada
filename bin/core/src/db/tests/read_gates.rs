@@ -138,6 +138,7 @@ fn read_gate(method: ReadRequestMethod) -> ReadGate {
     | M::ListArchivedFilesystems
     | M::ListNodes
     | M::GetNode
+    | M::GetNodeInfo
     | M::FindNode
     | M::FindNodeMetadata
     | M::FindNodeWithPath

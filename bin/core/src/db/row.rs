@@ -189,6 +189,8 @@ pub fn user_record(r: &PgRow) -> mogh_error::Result<UserRecord> {
     super_admin: r.try_get("super_admin")?,
     cidr_whitelist: r.try_get("cidr_whitelist")?,
     workload: user_workload(r)?,
+    sessions_valid_after: r.try_get("sessions_valid_after")?,
+    sessions_kept: r.try_get("sessions_kept")?,
     created_at: get_ts(r, "created_at")?,
     updated_at: get_ts(r, "updated_at")?,
   })
@@ -319,13 +321,15 @@ pub fn login_provider_record_with(
   })
 }
 
+/// An api key row as the api serves it: everything but the bcrypt
+/// hash of its secret, which only the credential check reads
+/// ([crate::db::query::api_key::find_hashed_api_key]).
 pub fn api_key_record(r: &PgRow) -> mogh_error::Result<ApiKeyRecord> {
   Ok(ApiKeyRecord {
     id: get_id::<ApiKeyId>(r, "id")?,
     user: get_id::<UserId>(r, "user_id")?,
     name: r.try_get("name")?,
     key: r.try_get("key")?,
-    secret: r.try_get("secret")?,
     enabled: r.try_get("enabled")?,
     expires_at: get_opt_ts(r, "expires_at")?,
     cidr_whitelist: r.try_get("cidr_whitelist")?,
@@ -365,16 +369,6 @@ pub fn signing_key_record(
     created_at: get_ts(r, "created_at")?,
     updated_at: get_ts(r, "updated_at")?,
   })
-}
-
-/// Api key row without exposing the secret
-/// (replaces `SELECT * OMIT secret`).
-pub fn api_key_record_no_secret(
-  r: &PgRow,
-) -> mogh_error::Result<ApiKeyRecord> {
-  let mut record = api_key_record(r)?;
-  record.secret = None;
-  Ok(record)
 }
 
 pub fn device_record(r: &PgRow) -> mogh_error::Result<DeviceRecord> {
@@ -543,7 +537,14 @@ pub fn node_list_item(r: &PgRow) -> mogh_error::Result<NodeListItem> {
     inode: r.try_get::<i64, _>("inode")? as u64,
     parent: r.try_get::<i64, _>("parent")? as u64,
     name: r.try_get("name")?,
-    perm: r.try_get::<Option<i32>, _>("perm")?.map(|p| p as u16),
+    perm: r
+      .try_get::<Option<i32>, _>("perm")?
+      .map(|perm| {
+        u16::try_from(perm).with_context(|| {
+          format!("Invalid node perm in database: {perm}")
+        })
+      })
+      .transpose()?,
     kind: get_enum(r, "kind")?,
     checkpointing: get_enum(r, "checkpointing")?,
     interpolation: get_enum(r, "interpolation")?,
@@ -693,8 +694,9 @@ pub fn filesystem_provider_record(
     poll_interval_secs: r.try_get::<i64, _>("poll_interval_secs")?
       as u64,
     // The credential envelope itself is never mapped onto the
-    // record: it is write-only over the API, and read via
-    // get_filesystem_provider_credential when syncing.
+    // record: it is write-only over the API, and read with the key
+    // it rests under when syncing
+    // (crate::encryption::provider_credential).
     credential_set: r
       .try_get::<Option<String>, _>("credential_data")?
       .is_some(),
@@ -721,6 +723,9 @@ pub fn key_provider_record(
     auth_endpoint: r.try_get("auth_endpoint")?,
     kms_id: r.try_get("kms_id")?,
     credential_id: r.try_get("credential_id")?,
+    namespace: r.try_get("namespace")?,
+    kv_mount: r.try_get("kv_mount")?,
+    approle_mount: r.try_get("approle_mount")?,
     // The credential envelope itself is never mapped onto the
     // record: it is write-only over the API, and read via
     // get_key_provider_credential when loading a key.
@@ -750,9 +755,13 @@ pub fn secret_provider_record(
     endpoint: r.try_get("endpoint")?,
     auth_endpoint: r.try_get("auth_endpoint")?,
     credential_id: r.try_get("credential_id")?,
+    namespace: r.try_get("namespace")?,
+    kv_mount: r.try_get("kv_mount")?,
+    approle_mount: r.try_get("approle_mount")?,
     // The credential envelope itself is never mapped onto the
-    // record: it is write-only over the API, and read via
-    // get_secret_provider_credential when resolving.
+    // record: it is write-only over the API, and read with the key
+    // it rests under when resolving
+    // (crate::encryption::provider_credential).
     credential_set: r
       .try_get::<Option<String>, _>("credential_data")?
       .is_some(),
@@ -848,10 +857,9 @@ pub fn log_record(r: &PgRow) -> mogh_error::Result<LogRecord> {
       let kind = parse_enum::<
         cicada_client::entities::log::LogTargetKind,
       >(&kind)?;
-      let id =
-        r.try_get::<Option<Uuid>, _>("target_id")?.and_then(|id| {
-          kind.id_prefix().map(|prefix| encode(prefix, id.as_u128()))
-        });
+      let id = r
+        .try_get::<Option<Uuid>, _>("target_id")?
+        .map(|id| encode(kind.id_prefix(), id.as_u128()));
       // The interpolated environments are stored as parallel id /
       // name arrays (NULL when the read interpolated nothing).
       let environment_ids = r

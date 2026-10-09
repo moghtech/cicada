@@ -25,6 +25,9 @@ pub(super) async fn encryption_keys_suite()
       certificate_key_path: None,
       encryption_key: None,
       credential: None,
+      namespace: None,
+      kv_mount: None,
+      approle_mount: None,
     }
   }
   fn key_query(
@@ -432,6 +435,9 @@ pub(super) async fn default_encryption_key_suite(
         certificate_key_path: None,
         encryption_key: bootstrap,
         credential: bootstrap.map(|_| encrypted_data("app-chain")),
+        namespace: None,
+        kv_mount: None,
+        approle_mount: None,
       }
     };
     let external_query =
@@ -902,6 +908,9 @@ pub(super) async fn filesystem_key_rotation_suite(
         certificate_key_path: None,
         encryption_key: None,
         credential: None,
+        namespace: None,
+        kv_mount: None,
+        approle_mount: None,
       })
       .await
       .unwrap();
@@ -1706,6 +1715,9 @@ async fn archived_references(admin: &crate::api::write::WriteArgs) {
       encryption_key: key_uuid,
       credential: Some(encrypted_data("ar-sp")),
       cache_ttl_secs: 120,
+      namespace: None,
+      kv_mount: None,
+      approle_mount: None,
     })
     .await
     .unwrap();
@@ -1738,6 +1750,9 @@ async fn archived_references(admin: &crate::api::write::WriteArgs) {
       certificate_key_path: None,
       encryption_key: key_uuid,
       credential: Some(encrypted_data("ar-kp")),
+      namespace: None,
+      kv_mount: None,
+      approle_mount: None,
     })
     .await
     .unwrap();
@@ -2039,6 +2054,9 @@ pub(super) async fn vault_key_create_suite() {
       certificate_key_path: None,
       encryption_key: None,
       credential: None,
+      namespace: None,
+      kv_mount: None,
+      approle_mount: None,
     })
     .await
     .unwrap();
@@ -2183,15 +2201,26 @@ pub(super) async fn vault_key_create_suite() {
     Some(json!({ "key": winner.as_str() }))
   );
 
-  // A location escaping its mount: refused before Vault is asked.
+  // A location escaping its mount: refused before Vault is asked,
+  // the message naming the whole rule (a mapping's path's).
   let writes = vault.writes().len();
-  for path in ["secret/../sys/policy", "secret//vkc", "secret/./vkc"]
-  {
+  for path in [
+    "secret/../sys/policy",
+    "secret//vkc",
+    "secret/./vkc",
+    "secret\\vkc",
+    "secret/v\tkc",
+  ] {
     let refused = create("vkc-escape", path, None)
       .resolve(&admin)
       .await
       .expect_err("a path escaping its mount");
-    assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{path}");
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{path:?}");
+    let message = format!("{:#}", refused.error);
+    assert!(
+      message.ends_with("'%', '?', '#', '\\' or control characters"),
+      "{message}"
+    );
   }
   assert_eq!(vault.writes().len(), writes);
 
@@ -2289,6 +2318,9 @@ pub(super) async fn plain_names_suite() {
       token_path: None,
       certificate_path: None,
       certificate_key_path: None,
+      namespace: None,
+      kv_mount: None,
+      approle_mount: None,
     }
     .resolve(&admin)
     .await,
@@ -2305,6 +2337,9 @@ pub(super) async fn plain_names_suite() {
       encryption_key: None,
       token_path: None,
       cache_ttl_secs: None,
+      namespace: None,
+      kv_mount: None,
+      approle_mount: None,
     }
     .resolve(&admin)
     .await,

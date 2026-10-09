@@ -53,9 +53,9 @@ use crate::db::{
 /// cycle (a restore only re-parents its root to the filesystem
 /// root) and their row locks order them against the rest. The
 /// reconcilers' batched creates and data writes ([create_nodes],
-/// [update_files_checkpointed]) take it all the same: each locks
-/// several rows, which an archive locks too, layer by layer, in
-/// another order.
+/// [update_nodes_from_sync], [update_files_checkpointed]) take it
+/// all the same: each locks several rows, which an archive locks
+/// too, layer by layer, in another order.
 ///
 /// It is what makes a reparent's cycle check
 /// ([ensure_no_reparent_cycle]) sound: no other write changes a
@@ -83,6 +83,7 @@ use crate::db::{
 ///
 /// [allocate_inode]: super::crud::allocate_inode
 /// [create_nodes]: super::reconciler::create_nodes
+/// [update_nodes_from_sync]: super::reconciler::update_nodes_from_sync
 /// [update_files_checkpointed]: super::reconciler::update_files_checkpointed
 pub(crate) async fn lock_trees(
   tx: &mut Transaction<'_, Postgres>,

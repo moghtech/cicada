@@ -1,8 +1,14 @@
 //! A Vault / OpenBao KV v2 stand-in for the Vault key and mapping
 //! suites: `GET` / `POST /v1/{mount}/data/{path}`, the write
 //! honouring check-and-set (`options.cas`) as Vault does, every
-//! write recorded, and the auth probe (`GET
-//! /v1/auth/token/lookup-self`). The token is not checked.
+//! write recorded, the metadata of a secret (`GET
+//! /v1/{mount}/metadata/{path}`, its version) and the listing of a
+//! folder (the same with `?list=true`: the names right under it,
+//! folders with a trailing `/`), and the auth probe (`GET
+//! /v1/auth/token/lookup-self`). The token is not checked; the
+//! namespace can be ([MockVault::require_namespace]): a request
+//! without it is refused like Vault refuses a token outside its
+//! namespace (403).
 
 use std::{
   collections::HashMap,
@@ -36,6 +42,8 @@ struct MockState {
   races: Mutex<HashMap<String, Map<String, Value>>>,
   /// Every write: the location and the request body.
   writes: Mutex<Vec<(String, Value)>>,
+  /// The `X-Vault-Namespace` every request must carry, when set.
+  namespace: Mutex<Option<String>>,
 }
 
 /// The mock, served on a loopback port until the test runtime
@@ -106,6 +114,12 @@ impl MockVault {
   pub fn writes(&self) -> Vec<(String, Value)> {
     self.state.writes.lock().unwrap().clone()
   }
+
+  /// Refuse (403) every request not sent in `namespace`.
+  pub fn require_namespace(&self, namespace: &str) {
+    *self.state.namespace.lock().unwrap() =
+      Some(namespace.to_string());
+  }
 }
 
 fn not_found() -> Response {
@@ -119,8 +133,66 @@ async fn handle(
 ) -> Response {
   let method = request.method().clone();
   let path = request.uri().path().to_string();
+  if let Some(namespace) = &*state.namespace.lock().unwrap()
+    && request
+      .headers()
+      .get("x-vault-namespace")
+      .and_then(|value| value.to_str().ok())
+      != Some(namespace.as_str())
+  {
+    return (
+      StatusCode::FORBIDDEN,
+      Json(json!({ "errors": ["permission denied"] })),
+    )
+      .into_response();
+  }
   if method == Method::GET && path == "/v1/auth/token/lookup-self" {
     return Json(json!({ "data": {} })).into_response();
+  }
+  if method == Method::GET
+    && let Some((mount, location)) = path
+      .strip_prefix("/v1/")
+      .and_then(|rest| rest.split_once("/metadata/"))
+  {
+    let location = format!("{mount}/{location}");
+    let list = request.uri().query().is_some_and(|query| {
+      query.split('&').any(|q| q == "list=true")
+    });
+    let secrets = state.secrets.lock().unwrap();
+    if list {
+      let prefix = format!("{}/", location.trim_end_matches('/'));
+      let mut keys = secrets
+        .keys()
+        .filter_map(|key| key.strip_prefix(&prefix))
+        .map(|rest| match rest.split_once('/') {
+          Some((folder, _)) => format!("{folder}/"),
+          None => rest.to_string(),
+        })
+        .collect::<Vec<_>>();
+      keys.sort();
+      keys.dedup();
+      if keys.is_empty() {
+        return not_found();
+      }
+      return Json(json!({ "data": { "keys": keys } }))
+        .into_response();
+    }
+    return match secrets.get(&location) {
+      Some(secret) => Json(json!({
+        "data": {
+          "current_version": secret.version,
+          "updated_time": format!("v{}", secret.version),
+          "versions": {
+            secret.version.to_string(): {
+              "deletion_time": if secret.data.is_some() { "" } else { "deleted" },
+              "destroyed": false,
+            }
+          }
+        }
+      }))
+      .into_response(),
+      None => not_found(),
+    };
   }
   let Some((mount, location)) = path
     .strip_prefix("/v1/")

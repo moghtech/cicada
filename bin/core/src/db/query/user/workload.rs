@@ -461,17 +461,17 @@ pub async fn delete_workload_users(
 }
 
 /// Deletes the workload users whose rule exists nowhere anymore:
-/// not on a stored trusted issuer (those are cleaned up by their
-/// own writes, this covers rows edited behind the api), and not
-/// among `static_rules`, the (issuer id, rule id) pairs of the
-/// Core config, which can only be compared at startup. Such a user
+/// not among `live_rules`, the (issuer id, rule id) pairs in effect
+/// (the auth server's listing of the Core config's and the stored
+/// issuers), and not on a stored trusted issuer either (one saved
+/// since that listing, or a row edited behind the api). Such a user
 /// can do nothing (no rule issues it tokens), it is only clutter.
 /// Returns the users deleted.
 pub async fn prune_workload_users(
-  static_rules: &[(String, String)],
+  live_rules: &[(String, String)],
 ) -> mogh_error::Result<Vec<WorkloadUserChange>> {
   let (issuers, rules): (Vec<_>, Vec<_>) =
-    static_rules.iter().cloned().unzip();
+    live_rules.iter().cloned().unzip();
   sqlx::query(
     "DELETE FROM users u
      WHERE u.workload_issuer IS NOT NULL

@@ -17,8 +17,8 @@ pub(super) async fn first_key_suite() {
   use crate::{
     db::query::log::LogFilters,
     encryption::{
-      FIRST_KEY_NAME, create_first_key, decode_master_key,
-      encryption_keys, verify_master_key,
+      FIRST_KEY_NAME, create_first_key, encryption_keys,
+      verify_master_key,
     },
   };
 
@@ -56,7 +56,7 @@ pub(super) async fn first_key_suite() {
     &created.verification,
     created.verification_encrypted.clone(),
     created.verification_nonce.clone(),
-    &decode_master_key(&material).unwrap(),
+    &mogh_encryption::Key::decode(&material).unwrap(),
   )
   .expect("the key file holds the created key's material");
   #[cfg(unix)]
@@ -147,7 +147,7 @@ pub(super) async fn first_key_suite() {
     &adopted.verification,
     adopted.verification_encrypted.clone(),
     adopted.verification_nonce.clone(),
-    &decode_master_key(&material).unwrap(),
+    &mogh_encryption::Key::decode(&material).unwrap(),
   )
   .expect("the adopted key is the file's key");
   assert_eq!(std::fs::read_to_string(&path).unwrap(), material);

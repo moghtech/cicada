@@ -111,6 +111,9 @@ fn update_sp(id: &SecretProviderId) -> UpdateSecretProvider {
     encryption_key: None,
     token_path: None,
     cache_ttl_secs: None,
+    namespace: None,
+    kv_mount: None,
+    approle_mount: None,
   }
 }
 
@@ -128,6 +131,9 @@ fn update_kp(id: &KeyProviderId) -> UpdateKeyProvider {
     token_path: None,
     certificate_path: None,
     certificate_key_path: None,
+    namespace: None,
+    kv_mount: None,
+    approle_mount: None,
   }
 }
 
@@ -169,6 +175,9 @@ fn kp_query(
     certificate_key_path: None,
     encryption_key: None,
     credential: None,
+    namespace: None,
+    kv_mount: None,
+    approle_mount: None,
   }
 }
 
@@ -212,6 +221,9 @@ pub(super) async fn endpoint_reentry_suite() {
       encryption_key: None,
       credential: None,
       cache_ttl_secs: 60,
+      namespace: None,
+      kv_mount: None,
+      approle_mount: None,
     })
     .await
     .unwrap();
@@ -315,6 +327,9 @@ pub(super) async fn endpoint_reentry_suite() {
       encryption_key: None,
       credential: None,
       cache_ttl_secs: 60,
+      namespace: None,
+      kv_mount: None,
+      approle_mount: None,
     })
     .await
     .unwrap();
@@ -963,6 +978,9 @@ async fn cicada_reentry(
       encryption_key: None,
       credential: None,
       cache_ttl_secs: 60,
+      namespace: None,
+      kv_mount: None,
+      approle_mount: None,
     })
     .await
     .unwrap();

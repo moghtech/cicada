@@ -416,11 +416,97 @@ pub(super) async fn ws_interest_suite() {
   purge_env(&env_a).await;
   purge_env(&env_b).await;
 
+  referenced_filesystems_resolve_each_reference().await;
   // What policy writes and filesystem restores send the devices
   // whose interest they change.
   ws_policy_change_suite().await;
   // What the writes moving a group's implied access send them.
   ws_implied_access_suite().await;
+}
+
+/// The filesystems a device's declared references name, all in one
+/// query ([query::filesystem::referenced_filesystems]), as one
+/// lookup per reference resolved them: an active filesystem by id
+/// or by name, the id winning over a name spelling it; else the
+/// archived filesystems the reference names, several sharing a name
+/// or one by id; nothing for an unknown reference.
+async fn referenced_filesystems_resolve_each_reference() {
+  use cicada_client::entities::filesystem::FilesystemId;
+  use query::filesystem::referenced_filesystems;
+
+  let active = filesystem("ws-ref-active").await;
+  // Named like another filesystem's id.
+  let spelled = filesystem(&active.id.0).await;
+  let archived_a = filesystem("ws-ref-archived").await;
+  query::filesystem::delete_filesystem(archived_a.id.clone())
+    .await
+    .unwrap();
+  let archived_b = filesystem("ws-ref-archived").await;
+  query::filesystem::delete_filesystem(archived_b.id.clone())
+    .await
+    .unwrap();
+  let by_id = filesystem("ws-ref-by-id").await;
+  query::filesystem::delete_filesystem(by_id.id.clone())
+    .await
+    .unwrap();
+  // An archived filesystem sharing the name of an active one.
+  let shadowed = filesystem("ws-ref-shadow").await;
+  query::filesystem::delete_filesystem(shadowed.id.clone())
+    .await
+    .unwrap();
+  let shadowing = filesystem("ws-ref-shadow").await;
+
+  let sorted = |mut ids: Vec<FilesystemId>| {
+    ids.sort_by(|a, b| a.0.cmp(&b.0));
+    ids
+  };
+  let resolved = referenced_filesystems(&[
+    "ws-ref-active",
+    &spelled.id.0,
+    // The id of `active`, the name of `spelled`: the id wins.
+    &active.id.0,
+    "ws-ref-archived",
+    &by_id.id.0,
+    "ws-ref-shadow",
+    "ws-ref-unknown",
+  ])
+  .await
+  .unwrap();
+  assert_eq!(
+    sorted(resolved.active),
+    sorted(vec![
+      active.id.clone(),
+      spelled.id.clone(),
+      active.id.clone(),
+      shadowing.id.clone(),
+    ])
+  );
+  assert_eq!(
+    sorted(resolved.archived),
+    sorted(vec![
+      archived_a.id.clone(),
+      archived_b.id.clone(),
+      by_id.id.clone(),
+    ])
+  );
+  assert_eq!(
+    referenced_filesystems(&[]).await.unwrap(),
+    Default::default()
+  );
+  assert_eq!(
+    referenced_filesystems(&["ws-ref-unknown"]).await.unwrap(),
+    Default::default()
+  );
+
+  for id in [&active.id, &spelled.id, &shadowing.id] {
+    purge_fs(id).await;
+  }
+  for id in [&archived_a.id, &archived_b.id, &by_id.id, &shadowed.id]
+  {
+    query::filesystem::delete_filesystem(id.clone())
+      .await
+      .unwrap();
+  }
 }
 
 /// Which connected devices a write's events reach when it changes
@@ -467,9 +553,12 @@ async fn ws_policy_change_suite() {
       None,
       None,
       None,
+      None,
     )
     .await
     .unwrap();
+    // The write's events are queued off its request.
+    crate::ws::events::published().await;
   };
   let device = |name: &str, group: &str| {
     query::device::create_device(CreateDevice {
@@ -705,7 +794,8 @@ async fn ws_policy_change_suite() {
   ]))
   .await
   .unwrap();
-  change.publish().await;
+  change.publish();
+  events::published().await;
   assert_eq!(pending(&conn_a), all);
   assert_eq!(pending(&conn_b), all);
   assert_eq!(pending(&conn_c), all);
@@ -726,7 +816,8 @@ async fn ws_policy_change_suite() {
   .unwrap();
   let conn_c =
     connect(device_c.clone(), vec![fuse("ws-pc-fs-a", &[])]).await;
-  change.publish().await;
+  change.publish();
+  events::published().await;
   assert_eq!(pending(&conn_a), all);
   assert_eq!(pending(&conn_b), all);
   assert!(pending(&conn_c).is_empty());
@@ -746,7 +837,8 @@ async fn ws_policy_change_suite() {
   ]))
   .await
   .unwrap();
-  change.publish().await;
+  change.publish();
+  events::published().await;
   assert_eq!(pending(&conn_a), all);
   assert_eq!(pending(&conn_b), all);
   assert!(pending(&conn_c).is_empty());
@@ -870,9 +962,12 @@ async fn ws_implied_access_suite() {
       None,
       None,
       None,
+      None,
     )
     .await
     .unwrap();
+    // The write's events are queued off its request.
+    crate::ws::events::published().await;
   };
   let device = |name: &str, group: &str| {
     query::device::create_device(CreateDevice {

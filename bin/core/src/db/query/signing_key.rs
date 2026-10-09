@@ -187,19 +187,52 @@ pub async fn create_signing_key(
     .map(|row| signing_key_record(&row))?
 }
 
+/// [update_signing_key_checked] without a check: the fixtures', which
+/// set up a key as they need it.
+#[cfg(test)]
 pub async fn update_signing_key(
   body: UpdateSigningKey,
 ) -> mogh_error::Result<SigningKeyRecord> {
+  update_signing_key_checked(body, |_| Ok(())).await
+}
+
+/// [update_signing_key] once `check` passed on the credential's access as the
+/// update's transaction locked its row (see
+/// [super::owned_credential::lock_access]): what the update grants
+/// is decided on what it changes, not on an earlier read a
+/// concurrent update may have outdated. A key that does not exist
+/// is the update's 404, unchecked.
+pub async fn update_signing_key_checked(
+  body: UpdateSigningKey,
+  check: impl FnOnce(
+    &super::owned_credential::CredentialAccess,
+  ) -> mogh_error::Result<()>,
+) -> mogh_error::Result<SigningKeyRecord> {
+  let id = id_uuid(&body.id)?;
+  let mut tx = pool()
+    .begin()
+    .await
+    .context("Failed to start transaction")?;
+  if let Some(access) =
+    super::owned_credential::lock_access::<SigningKeyId>(&mut tx, id)
+      .await?
+  {
+    check(&access)?;
+  }
   let mut update = UpdateBuilder::new("signing_keys");
   set_opt_fields!(update, body: { name, enabled, cidr_whitelist });
-  update
-    .fetch_updated(id_uuid(&body.id)?, pool())
+  let key = update
+    .fetch_updated(id, &mut *tx)
     .await
     .context("Failed to update signing key")?
     .as_ref()
     .map(signing_key_record)
     .context("Failed to find signing key with given parameters.")
-    .status_code(StatusCode::NOT_FOUND)?
+    .status_code(StatusCode::NOT_FOUND)??;
+  tx.commit()
+    .await
+    .context("Failed to commit signing key update")?;
+  Ok(key)
 }
 
 /// Deletes the signing key with the public key, 404 when there is

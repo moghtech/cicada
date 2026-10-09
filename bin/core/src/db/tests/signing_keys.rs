@@ -543,6 +543,36 @@ pub(super) async fn signing_keys_suite() {
   .await;
   assert_eq!(status, StatusCode::OK, "{body}");
   assert_eq!(body["username"], "sigkey-owner");
+  // Authentication reads the user's row alone; `/user` hands the
+  // caller's external logins out with it all the same.
+  assert_eq!(body["external_logins"], serde_json::json!([]));
+  query::user::link_external_login(
+    owner.id.clone(),
+    query::user::ExternalLoginLink {
+      provider_id: String::from("oidc"),
+      kind: ExternalLoginKind::Oidc,
+      external_id: String::from("sigkey-owner-sub"),
+      report: Default::default(),
+      stored_provider: false,
+    },
+  )
+  .await
+  .unwrap();
+  let (status, body) = send(
+    &app,
+    signed_request(
+      &Signed::user(&generated_private),
+      Method::GET,
+      "/user",
+      b"",
+    ),
+  )
+  .await;
+  assert_eq!(status, StatusCode::OK, "{body}");
+  assert_eq!(
+    body["external_logins"][0]["provider_id"], "oidc",
+    "{body}"
+  );
   let rename = serde_json::json!({
     "type": "UpdateSigningKey",
     "params": { "id": generated.id.0, "name": "sigkey-renamed" },
@@ -679,7 +709,7 @@ pub(super) async fn signing_keys_suite() {
   set_enabled(false).await.unwrap();
   let (status, _) =
     get_version(&app, &Signed::user(&generated_private)).await;
-  assert_eq!(status, StatusCode::UNAUTHORIZED, "disabled user");
+  assert_eq!(status, StatusCode::FORBIDDEN, "disabled user");
   let (status, body) = send(
     &app,
     signed_request(

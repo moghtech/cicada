@@ -218,6 +218,9 @@ async fn cached_secret_provider(
     encryption_key,
     credential,
     cache_ttl_secs,
+    namespace: None,
+    kv_mount: None,
+    approle_mount: None,
   })
   .await
   .unwrap()
@@ -736,8 +739,8 @@ pub(super) async fn cicada_remote_suite() {
   let message = format!("{:#}", error.error);
   assert!(message.contains("refused this credential"), "{message}");
 
-  // A disabled remote user: the provider's Test fails (its cached
-  // token stops working, the mint for a new one is refused).
+  // A disabled remote user: the provider's Test fails, saying so
+  // (its cached token is refused with 403 "User is not enabled").
   query::user::update_user(UpdateUser {
     id: remote_user.id.clone(),
     username: None,
@@ -756,7 +759,10 @@ pub(super) async fn cicada_remote_suite() {
   .await
   .expect_err("a disabled remote user");
   let message = format!("{:#}", error.error);
-  assert!(message.contains("refused the api key"), "{message}");
+  assert!(
+    message.contains("remote user of this credential is disabled"),
+    "{message}"
+  );
 
   server.abort();
   std::fs::remove_file(signing_file).unwrap();
@@ -966,6 +972,9 @@ async fn remote_kms(
     certificate_key_path: None,
     encryption_key: Some(id_uuid(bootstrap).unwrap()),
     credential: Some(credential),
+    namespace: None,
+    kv_mount: None,
+    approle_mount: None,
   })
   .await
   .unwrap();
@@ -1714,7 +1723,7 @@ async fn remote_filesystems(
         node
           .synced_oid
           .as_deref()
-          .is_some_and(|m| m.starts_with("ci1:")),
+          .is_some_and(|m| m.starts_with("ci2:")),
         "{:?}",
         node.synced_oid
       );
@@ -1724,6 +1733,18 @@ async fn remote_filesystems(
     content(admin_client, &app_local, None).await,
     "db=pw2\nextra=1\n"
   );
+  // The marker's content id is keyed (with the filesystem's key),
+  // never the bare sha256 of the rendered bytes, which hold the
+  // remote secret.
+  let bare = {
+    use sha2::Digest as _;
+    sha2::Sha256::digest(b"db=pw2\nextra=1\n")
+      .iter()
+      .map(|b| format!("{b:02x}"))
+      .collect::<String>()
+  };
+  let app_marker = mirrored["app.conf"].synced_oid.clone().unwrap();
+  assert!(!app_marker.contains(&bare), "{app_marker}");
   let escaped = mirrored["escaped.conf"].id.clone();
   assert_eq!(
     content(admin_client, &escaped, None).await,
@@ -1775,6 +1796,33 @@ async fn remote_filesystems(
   let refreshed_again = refresh(admin, &mirror.id).await.unwrap();
   assert_ne!(refreshed_again.synced_commit, refreshed.synced_commit);
   assert_eq!(writes(&mirror.id).await, after);
+  // The markers are keyed with the filesystem's key: rotating it
+  // refetches every rendered file once and marks it under the new
+  // key (the contents unchanged); the refresh after that rewrites
+  // nothing.
+  let rotated_key =
+    seeded_memory_key("crs-marker-rotated", 181).await;
+  UpdateFilesystem {
+    encryption_key: Some(rotated_key.id.clone()),
+    ..update_fs(&mirror.id)
+  }
+  .resolve(admin)
+  .await
+  .unwrap();
+  let rotated = refresh(admin, &mirror.id).await.unwrap();
+  assert_ne!(rotated.synced_commit, refreshed_again.synced_commit);
+  let after_rotation = writes(&mirror.id).await;
+  for (path, (_, marker)) in &after_rotation {
+    if marker.as_deref().is_some_and(|m| m.starts_with("ci2:")) {
+      assert_ne!(marker, &after[path].1, "{path}");
+    }
+  }
+  assert_eq!(
+    content(admin_client, &app_local, None).await,
+    "db=pw3\nextra=1\n"
+  );
+  refresh(admin, &mirror.id).await.unwrap();
+  assert_eq!(writes(&mirror.id).await, after_rotation);
   // A file the remote fails to render (a secret it lacks) keeps
   // its previous content, the others apply, and the error names
   // it; once the remote holds the secret, the file follows.

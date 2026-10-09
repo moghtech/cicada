@@ -129,8 +129,9 @@ pub(super) async fn cidr_whitelist_suite() {
     resolve_jwt(OUTSIDE).await,
     "jwt, outside user whitelist",
   );
-  // The credential failures stay 401: a forged / foreign jwt, and a
-  // disabled user when the route requires an enabled one.
+  // The credential failures stay 401: a forged / foreign jwt. A
+  // disabled user (when the route requires an enabled one) is 403,
+  // uncounted: the credential authenticated.
   fn unauthorized<T>(result: mogh_error::Result<T>, label: &str) {
     match result {
       Ok(_) => panic!("{label} must be refused"),
@@ -161,7 +162,13 @@ pub(super) async fn cidr_whitelist_suite() {
     })
   };
   set_enabled(false).await.unwrap();
-  unauthorized(resolve_jwt(INSIDE).await, "jwt, disabled user");
+  let refused = resolve_jwt(INSIDE).await.err().unwrap();
+  assert_eq!(
+    refused.status,
+    StatusCode::FORBIDDEN,
+    "jwt, disabled user"
+  );
+  assert!(refused.is_uncounted(), "jwt, disabled user");
   // Outside the whitelist is checked first: 403 even when disabled.
   forbidden(resolve_jwt(OUTSIDE).await, "jwt, disabled user outside");
   let Authenticated { client, .. } = get_client_from_auth(
@@ -379,6 +386,7 @@ pub(super) async fn cidr_whitelist_suite() {
     api_key: None,
     token: None,
     device_key: None,
+    authenticated_at: None,
   };
   let onboarded = CreateDevice {
     name: String::from("cidr-onboarded-device"),
@@ -614,11 +622,12 @@ pub(super) async fn cidr_whitelist_suite() {
   }
   // A chosen onboarding private key mogh_pki refuses (the all-zero
   // key, a key everyone knows) is the caller's to fix: 400, not
-  // 500.
+  // 500. 32 bytes: a shorter one is refused before mogh_pki sees
+  // it (chosen_onboarding_key_suite).
   bad_request(
     CreateOnboardingKey {
       name: String::from("cidr-onboarding-key-zero"),
-      private_key: Some(String::from("\u{0}")),
+      private_key: Some("\u{0}".repeat(32)),
       enabled: true,
       expires: 0,
       groups: None,

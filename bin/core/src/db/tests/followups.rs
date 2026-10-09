@@ -32,7 +32,7 @@ use crate::db::{
 const BLOCKED_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// `task` must be waiting on a lock: see [assert_all_blocked].
-pub(super) async fn assert_blocked<T>(
+pub(crate) async fn assert_blocked<T>(
   task: &tokio::task::JoinHandle<T>,
   what: &str,
 ) {
@@ -48,7 +48,7 @@ pub(super) async fn assert_blocked<T>(
 /// [BLOCKED_TIMEOUT]. Deterministic, unlike a sleep: the holder
 /// commits only once the interleaving the case describes is in
 /// place.
-async fn assert_all_blocked(
+pub(super) async fn assert_all_blocked(
   tasks: &[tokio::task::AbortHandle],
   what: &str,
 ) {
@@ -114,6 +114,9 @@ pub(super) async fn host_path_gate_suite() {
     encryption_key: None,
     token_path: Some(String::from(token_path)),
     cache_ttl_secs: None,
+    namespace: None,
+    kv_mount: None,
+    approle_mount: None,
   };
   forbidden(
     create_sp("/etc/cicada/jwt-secret")
@@ -142,6 +145,9 @@ pub(super) async fn host_path_gate_suite() {
       encryption_key: None,
       credential: None,
       cache_ttl_secs: 60,
+      namespace: None,
+      kv_mount: None,
+      approle_mount: None,
     })
     .await
     .unwrap();
@@ -155,6 +161,9 @@ pub(super) async fn host_path_gate_suite() {
     encryption_key: None,
     token_path: token_path.map(String::from),
     cache_ttl_secs: None,
+    namespace: None,
+    kv_mount: None,
+    approle_mount: None,
   };
   forbidden(
     update_sp(Some("/etc/shadow"))
@@ -193,6 +202,9 @@ pub(super) async fn host_path_gate_suite() {
       token_path: token.map(String::from),
       certificate_path: cert.map(String::from),
       certificate_key_path: cert.map(|_| String::from("/etc/fu.key")),
+      namespace: None,
+      kv_mount: None,
+      approle_mount: None,
     }
   };
   forbidden(
@@ -230,6 +242,9 @@ pub(super) async fn host_path_gate_suite() {
       certificate_key_path: None,
       encryption_key: None,
       credential: None,
+      namespace: None,
+      kv_mount: None,
+      approle_mount: None,
     })
     .await
     .unwrap();
@@ -246,6 +261,9 @@ pub(super) async fn host_path_gate_suite() {
     token_path: token_path.map(String::from),
     certificate_path: None,
     certificate_key_path: None,
+    namespace: None,
+    kv_mount: None,
+    approle_mount: None,
   };
   forbidden(
     update_kp(Some("/etc/passwd"))
@@ -990,6 +1008,9 @@ pub(super) async fn lock_races_suite() {
       certificate_key_path: None,
       encryption_key: None,
       credential: None,
+      namespace: None,
+      kv_mount: None,
+      approle_mount: None,
     })
     .await
     .unwrap();
@@ -1067,6 +1088,9 @@ pub(super) async fn lock_races_suite() {
     certificate_key_path: None,
     encryption_key: None,
     credential: None,
+    namespace: None,
+    kv_mount: None,
+    approle_mount: None,
   })
   .await
   .unwrap();
@@ -1389,6 +1413,7 @@ pub(super) async fn lock_races_suite() {
   let sign_up = tokio::spawn(query::user::sign_up_user(
     sign_up_body("fu-race-signup"),
     Some(link("fu-race-oidc", "fu-sub-1")),
+    false,
   ));
   assert_blocked(&sign_up, "the sign up").await;
   delete.commit().await.unwrap();
@@ -1417,6 +1442,7 @@ pub(super) async fn lock_races_suite() {
   let user_id = query::user::sign_up_user(
     sign_up_body("fu-race-signup-2"),
     Some(link("fu-race-oidc-2", "fu-sub-2")),
+    false,
   )
   .await
   .unwrap();
@@ -1480,6 +1506,7 @@ pub(super) async fn lock_races_suite() {
         report: ExternalUserReport::default(),
         ..link(provider_id, &format!("{provider_id}-sub"))
       }),
+      false,
     )
     .await
     .unwrap()
@@ -1599,8 +1626,19 @@ pub(super) async fn lock_races_suite() {
   delete.await.unwrap().unwrap();
   assert_revoked(&user_id).await;
 
-  // So does an unlink.
+  // So does an unlink. Of a user with a password: a user's only
+  // way to log in is never unlinked (unlink_guard_suite).
   let user_id = linked_user("fu-race-oidc-5", "fu-race-sync-5").await;
+  sqlx::query("UPDATE users SET password = 'hashed' WHERE id = $1")
+    .bind(
+      crate::db::sql::parse_id::<cicada_client::entities::user::UserId>(
+        &user_id,
+      )
+      .unwrap(),
+    )
+    .execute(pool())
+    .await
+    .unwrap();
   let sync = sync_in_flight(&user_id, "fu-race-oidc-5").await;
   let unlink = tokio::spawn(query::user::unlink_external_login(
     user_id.clone(),

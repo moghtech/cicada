@@ -10,7 +10,7 @@ use sqlx::Row as _;
 
 use crate::db::{
   pool,
-  sql::{id_uuid, query_dyn},
+  sql::{id_uuid, ids_uuid, query_dyn},
 };
 
 /// The id of a credential a user owns.
@@ -56,4 +56,73 @@ pub async fn find_owner_role<Id: OwnedCredentialId>(
       ))
     })
     .transpose()
+}
+
+/// [find_owner_role] for many credentials at once (a batch delete):
+/// the owner and its super admin flag of each credential which
+/// exists, by credential id. One query for the batch.
+pub async fn find_owner_roles<Id: OwnedCredentialId>(
+  ids: &[Id],
+) -> mogh_error::Result<
+  std::collections::HashMap<uuid::Uuid, (UserId, bool)>,
+> {
+  let ids = ids_uuid(ids)?;
+  query_dyn(format!(
+    "SELECT k.id, u.id AS owner, u.super_admin FROM {} k \
+    JOIN users u ON u.id = k.user_id WHERE k.id = ANY($1)",
+    Id::TABLE
+  ))
+  .bind(&ids)
+  .fetch_all(pool())
+  .await
+  .with_context(|| {
+    format!("Failed to query database for {} owners", Id::LABEL)
+  })?
+  .iter()
+  .map(|row| {
+    let id: uuid::Uuid = row.try_get("id")?;
+    let owner: uuid::Uuid = row.try_get("owner")?;
+    Ok((
+      id,
+      (
+        UserId::from_u128(owner.as_u128()),
+        row.try_get("super_admin")?,
+      ),
+    ))
+  })
+  .collect()
+}
+
+/// What an owned credential lets in now: whether it is enabled,
+/// and its source ip whitelist (empty: every address).
+pub struct CredentialAccess {
+  pub enabled: bool,
+  pub cidr_whitelist: Vec<String>,
+}
+
+/// The access of the credential `id`, its row locked (`FOR UPDATE`)
+/// for the transaction `tx`, for an update to decide on what it
+/// grants before it writes (see
+/// `api::write::owned_credential::widening_gate`). None when no
+/// credential has the id.
+pub async fn lock_access<Id: OwnedCredentialId>(
+  tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+  id: uuid::Uuid,
+) -> mogh_error::Result<Option<CredentialAccess>> {
+  query_dyn(format!(
+    "SELECT enabled, cidr_whitelist FROM {} WHERE id = $1 \
+    FOR UPDATE",
+    Id::TABLE
+  ))
+  .bind(id)
+  .fetch_optional(&mut **tx)
+  .await
+  .with_context(|| format!("Failed to lock {}", Id::LABEL))?
+  .map(|row| {
+    Ok(CredentialAccess {
+      enabled: row.try_get("enabled")?,
+      cidr_whitelist: row.try_get("cidr_whitelist")?,
+    })
+  })
+  .transpose()
 }

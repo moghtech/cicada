@@ -7,7 +7,7 @@ use cicada_client::entities::{
   encryption_key::EncryptionKeyId,
   user::{UserId, UserListItem},
 };
-use mogh_auth_client::passkey::Passkey;
+use mogh_auth_server::passkey::Passkey;
 use mogh_error::{
   AddStatusCode, AddStatusCodeError, StatusCode,
   anyhow::{Context as _, anyhow},
@@ -181,6 +181,35 @@ pub async fn remove_totp_recovery_code(
     );
   }
   Ok(())
+}
+
+/// Stores the passkey a login with it used, with its new signature
+/// counter, only while the user's stored passkey is still that
+/// credential (its `cred_id`): an unenrollment or a re-enrollment
+/// made while the login was under way is never written over with
+/// the passkey it replaced. False when it wasn't.
+pub async fn update_user_passkey_counter(
+  id: &str,
+  passkey: &Passkey,
+) -> mogh_error::Result<bool> {
+  let passkey = serde_json::to_value(passkey)
+    .context("Failed to serialize the passkey")?;
+  let credential = passkey["cred"]["cred_id"].clone();
+  if credential.is_null() {
+    return Err(anyhow!("The passkey has no credential id").into());
+  }
+  let updated = sqlx::query(
+    "UPDATE users SET passkey = $1 \
+     WHERE id = $2 AND passkey -> 'cred' -> 'cred_id' = $3",
+  )
+  .bind(&passkey)
+  .bind(parse_id::<UserId>(id)?)
+  .bind(credential)
+  .execute(pool())
+  .await
+  .context("Failed to update the user's passkey counter")?
+  .rows_affected();
+  Ok(updated == 1)
 }
 
 pub async fn update_user_passkey(

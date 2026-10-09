@@ -10,7 +10,10 @@ use cicada_client::{
     user::{UserEntity, UserId, UserListItem, UserSortBy},
   },
 };
-use mogh_error::{AddStatusCode, StatusCode, anyhow::Context as _};
+use mogh_error::{
+  AddStatusCode, AddStatusCodeError as _, StatusCode,
+  anyhow::{Context as _, anyhow},
+};
 use uuid::Uuid;
 
 use super::{
@@ -148,6 +151,15 @@ pub(crate) fn deleted_user_entity(user: UserRecord) -> UserEntity {
   entity(user, Vec::new())
 }
 
+/// The caller a request authenticated as, from its row alone: the
+/// [UserEntity] without its external logins, which no permission
+/// check reads, so authenticating a request costs one query, not
+/// two. The one place the caller's own entity leaves the api
+/// (`GET /user`) loads them ([get_user_entity]).
+pub(crate) fn authenticated_user(user: UserRecord) -> UserEntity {
+  entity(user, Vec::new())
+}
+
 fn entity(
   user: UserRecord,
   external_logins: Vec<ExternalLoginRecord>,
@@ -184,6 +196,39 @@ pub async fn get_user(
     .map(user_record)
     .context("No user found with given ID")
     .status_code(StatusCode::NOT_FOUND)?
+}
+
+/// Ends the user's login sessions issued until now: from the next
+/// whole second (session jwts carry whole second `iat`s, a token of
+/// this second may predate the change), but the one whose SHA-256
+/// (hex) is `kept`, if any. NOT_FOUND for no such user.
+pub async fn end_user_sessions(
+  user_id: &str,
+  kept: Option<String>,
+) -> mogh_error::Result<()> {
+  let valid_after = chrono::DateTime::from_timestamp(
+    chrono::Utc::now().timestamp().saturating_add(1),
+    0,
+  )
+  .context("The time is out of range")?;
+  let updated = sqlx::query(
+    "UPDATE users SET sessions_valid_after = $2, sessions_kept = $3 \
+     WHERE id = $1",
+  )
+  .bind(parse_id::<UserId>(user_id)?)
+  .bind(valid_after)
+  .bind(kept.unwrap_or_default())
+  .execute(pool())
+  .await
+  .context("Failed to end the user's sessions")?
+  .rows_affected();
+  if updated == 0 {
+    return Err(
+      anyhow!("No user found with given ID")
+        .status_code(StatusCode::NOT_FOUND),
+    );
+  }
+  Ok(())
 }
 
 /// Counts the users who can sign in. The users of workload identity
@@ -224,12 +269,18 @@ pub async fn find_user_with_username(
 /// The insert therefore runs inside the [SuperAdminGuard]'s advisory lock
 /// and counts the users again inside its transaction. `body` is handed that
 /// authoritative answer, so the loser of the race is created as a
-/// plain user.
+/// plain user, and only when the flow's registration is open: with
+/// `registration_disabled` (the auth server let the sign up through
+/// on its own pre-check that no users exist, which two simultaneous
+/// first sign ups both pass) a sign up which is not the first is
+/// refused (401 "User registration is disabled", as the auth server
+/// refuses one when users exist), never created.
 ///
 /// [sync_external_user]: super::external_login::sync_external_user
 pub async fn sign_up_user(
   body: impl FnOnce(bool) -> CreateUser,
   external_login: Option<ExternalLoginLink>,
+  registration_disabled: bool,
 ) -> mogh_error::Result<String> {
   let mut guard = SuperAdminGuard::begin().await?;
   if let Some(link) = &external_login {
@@ -244,6 +295,12 @@ pub async fn sign_up_user(
     .fetch_one(&mut *guard.tx)
     .await
     .context("Failed to query database for user")?;
+  if users != 0 && registration_disabled {
+    return Err(
+      anyhow!("User registration is disabled")
+        .status_code(StatusCode::UNAUTHORIZED),
+    );
+  }
   let insert = user_insert(body(users == 0));
   // These run outside the /write dispatcher (the /auth surface),
   // so a signup race on the unique columns maps to 409 here.

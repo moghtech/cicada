@@ -1253,13 +1253,12 @@ pub(super) async fn node_size_suite() {
     .await
     .unwrap();
   query::node::update_node_from_sync(
+    &fs.id,
     copy.id.clone(),
     key.id.clone(),
     synced,
     6,
     "size-oid",
-    None,
-    None,
   )
   .await
   .unwrap();

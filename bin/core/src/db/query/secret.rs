@@ -17,6 +17,7 @@ use mogh_error::{
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
+use super::container::Container;
 use crate::db::sql::{
   Purge, archive_or_purge, free_restored_name, id_uuid, ids_uuid,
   parse_id,
@@ -347,69 +348,33 @@ async fn lock_secrets_in(
     .collect()
 }
 
-/// Writes change active secrets only (400 otherwise): an archived
-/// secret, or a secret in an archived environment, stays as it was
-/// archived until it is restored, which (with the purge) is the
-/// only write left to it.
-fn ensure_secret_active(
-  name: &str,
-  archived: bool,
-  environment_archived: bool,
-) -> mogh_error::Result<()> {
-  let message = if archived {
-    format!("Secret '{name}' is archived: restore it first")
-  } else if environment_archived {
-    format!(
-      "Secret '{name}' is in an archived environment: restore the \
-      environment first"
-    )
-  } else {
-    return Ok(());
-  };
-  Err(
-    mogh_error::Error::from(anyhow!(message))
-      .status_code(StatusCode::BAD_REQUEST),
-  )
-}
-
-/// [ensure_secret_active] up front, from the caller's read of the
-/// secret, so a refused write does no work first (encrypting,
-/// pinning the environment's key). The write checks again on the
-/// secret row it locks ([ensure_active_on]).
+/// Writes change active secrets only (400 otherwise), checked up
+/// front from the caller's read of the secret, so a refused write
+/// does no work first (encrypting, pinning the environment's key).
+/// The write checks again on the secret row it locks
+/// ([ensure_active_on]). See [Container::ensure_child_writable].
 pub async fn ensure_writable(
   name: &str,
   archived: bool,
   environment: &EnvironmentId,
 ) -> mogh_error::Result<()> {
-  let environment_archived =
-    !archived && super::environment::is_archived(environment).await?;
-  ensure_secret_active(name, archived, environment_archived)
+  Container::Environment
+    .ensure_child_writable(name, archived, id_uuid(environment)?)
+    .await
 }
 
-/// [ensure_secret_active] in the write's transaction, `archived`
-/// read on the secret row it holds locked: an archive committing
-/// first is seen, one committing later waits for the write. The
-/// environment's state is read after that lock; an environment
-/// archived after the read only follows the write.
+/// [ensure_writable] in the write's transaction, `archived` read on
+/// the secret row it holds locked, see
+/// [Container::ensure_child_active_on].
 async fn ensure_active_on(
   tx: &mut Transaction<'_, Postgres>,
   name: &str,
   archived: bool,
   environment: Uuid,
 ) -> mogh_error::Result<()> {
-  if archived {
-    return ensure_secret_active(name, true, false);
-  }
-  let environment_archived: bool = sqlx::query_scalar(
-    "SELECT EXISTS (
-       SELECT 1 FROM environments
-       WHERE id = $1 AND archived IS NOT NULL)",
-  )
-  .bind(environment)
-  .fetch_one(&mut **tx)
-  .await
-  .context("Failed to query database for environment")?;
-  ensure_secret_active(name, false, environment_archived)
+  Container::Environment
+    .ensure_child_active_on(tx, name, archived, environment)
+    .await
 }
 
 /// Creates the secret in an active environment, with its value:
@@ -422,6 +387,12 @@ async fn ensure_active_on(
 /// transaction, under the environment's share lock, so a
 /// concurrent child environment create cannot take the name
 /// meanwhile.
+///
+/// The value is encrypted under the environment's key, read before
+/// this transaction: under the same lock, a key that is no longer
+/// the environment's is a conflict (409, retry). Created anyway, the
+/// secret would land on the key a rotation just moved the
+/// environment off (and the rotation's report would miss it).
 pub async fn create_secret(
   body: CreateSecretQuery,
   data: CreateSecretData,
@@ -457,6 +428,26 @@ async fn insert_secret(
     StatusCode::BAD_REQUEST,
   )
   .await?;
+  if let Some(data) = &data {
+    // Read under the share lock just taken: no re-key of the
+    // environment commits before this transaction does.
+    let current: Option<Uuid> = sqlx::query_scalar(
+      "SELECT encryption_key FROM environments WHERE id = $1",
+    )
+    .bind(id_uuid(&body.environment)?)
+    .fetch_one(&mut *tx)
+    .await
+    .context("Failed to query database for environment")?;
+    if current != Some(id_uuid(&data.encryption_key)?) {
+      return Err(
+        mogh_error::Error::from(anyhow!(
+          "The environment changed encryption key concurrently, \
+          try again"
+        ))
+        .status_code(StatusCode::CONFLICT),
+      );
+    }
+  }
   let mut insert = match &data {
     Some(data) => {
       InsertBuilder::with_id("secrets", id_uuid(&data.id)?)
@@ -603,12 +594,22 @@ pub async fn update_secret_data(
 /// conflict too (409, retry): written anyway, the secret would go
 /// back to the key a move or an environment re-key just rotated it
 /// off.
+///
+/// With `expected_version`, the write is a check-and-set (the Vault
+/// KV api's `cas`): it lands only while the secret's newest version
+/// (the highest of its checkpoint chain, destroyed versions
+/// included) is that one, else a 400 in Vault's words. Checked on
+/// the locked row: every writer adding a version locks the secret
+/// first (the version trigger takes it FOR UPDATE), so the version
+/// read here stays the newest until this commits, whoever writes
+/// (a native write, another Core instance).
 pub async fn update_secret_data_checkpointed(
   id: SecretId,
   environment: &EnvironmentId,
   encryption_key: EncryptionKeyId,
   data: EncryptedData,
   checkpoint: super::checkpoint::CreateCheckpointQuery,
+  expected_version: Option<i32>,
 ) -> mogh_error::Result<SecretRecord> {
   let mut tx = pool()
     .begin()
@@ -646,6 +647,24 @@ pub async fn update_secret_data_checkpointed(
       ))
       .status_code(StatusCode::CONFLICT),
     );
+  }
+  if let Some(expected) = expected_version {
+    let version: i32 = sqlx::query_scalar(
+      "SELECT COALESCE(MAX(version), 0) FROM checkpoints
+       WHERE secret_id = $1",
+    )
+    .bind(locked.id)
+    .fetch_one(&mut *tx)
+    .await
+    .context("Failed to query database for the secret's version")?;
+    if version != expected {
+      return Err(
+        mogh_error::Error::from(anyhow!(
+          "check-and-set parameter did not match the current version"
+        ))
+        .status_code(StatusCode::BAD_REQUEST),
+      );
+    }
   }
   let secret =
     update_secret_data_on(&mut *tx, id, encryption_key, data).await?;
@@ -1051,6 +1070,7 @@ pub async fn restore_secret_on(
     " AND environment = $2",
     |query| query.bind(environment),
     &secret.name,
+    Some(crate::names::MAX_SECRET_NAME_BYTES),
   )
   .await?;
   // A child environment may have taken the name (as a folder)
