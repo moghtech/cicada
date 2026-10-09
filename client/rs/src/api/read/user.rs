@@ -34,6 +34,8 @@ pub fn list_users() {}
 pub struct ListUsers {
   /// Only list users whose username contains every term as a
   /// case insensitive substring. Empty: no username filter.
+  /// At most 10 terms of at most 256 characters each: more is a
+  /// 400.
   #[serde(default)]
   pub terms: Vec<String>,
   /// Paginate, with `limit` items per page. Default: `30`.

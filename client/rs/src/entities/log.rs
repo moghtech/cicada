@@ -54,8 +54,9 @@ pub struct LogRecord {
   pub ip: String,
   /// The resource the request addressed, if it addressed one.
   pub target: Option<LogTarget>,
-  /// The error message when the request failed. Null for
-  /// successful requests.
+  /// The error message when the request failed, its first 4 KiB
+  /// when longer (ending `… (cut from N bytes)`: an error can echo
+  /// what the request sent). Null for successful requests.
   pub error: Option<String>,
   /// When the credential this Login row issued expires: the
   /// session jwt's ttl, or a workload exchange's rule ttl capped
@@ -248,7 +249,7 @@ pub enum LogTargetKind {
 
 impl LogTargetKind {
   /// The [ResourceId::PREFIX] for ids of this kind.
-  pub fn id_prefix(self) -> Option<&'static str> {
+  pub fn id_prefix(self) -> &'static str {
     use crate::entities::{
       api_key::ApiKeyId, api_token::ApiTokenId,
       checkpoint::CheckpointId, device::DeviceId,
@@ -263,28 +264,28 @@ impl LogTargetKind {
       trusted_issuer::TrustedIssuerId, user::UserId,
     };
     match self {
-      LogTargetKind::Filesystem => Some(FilesystemId::PREFIX),
-      LogTargetKind::Node => Some(NodeId::PREFIX),
-      LogTargetKind::Secret => Some(SecretId::PREFIX),
-      LogTargetKind::Environment => Some(EnvironmentId::PREFIX),
-      LogTargetKind::SecretProvider => Some(SecretProviderId::PREFIX),
-      LogTargetKind::SecretMapping => Some(SecretMappingId::PREFIX),
+      LogTargetKind::Filesystem => FilesystemId::PREFIX,
+      LogTargetKind::Node => NodeId::PREFIX,
+      LogTargetKind::Secret => SecretId::PREFIX,
+      LogTargetKind::Environment => EnvironmentId::PREFIX,
+      LogTargetKind::SecretProvider => SecretProviderId::PREFIX,
+      LogTargetKind::SecretMapping => SecretMappingId::PREFIX,
       LogTargetKind::FilesystemProvider => {
-        Some(FilesystemProviderId::PREFIX)
+        FilesystemProviderId::PREFIX
       }
-      LogTargetKind::KeyProvider => Some(KeyProviderId::PREFIX),
-      LogTargetKind::LoginProvider => Some(LoginProviderId::PREFIX),
-      LogTargetKind::TrustedIssuer => Some(TrustedIssuerId::PREFIX),
-      LogTargetKind::EncryptionKey => Some(EncryptionKeyId::PREFIX),
-      LogTargetKind::Checkpoint => Some(CheckpointId::PREFIX),
-      LogTargetKind::Policy => Some(PolicyId::PREFIX),
-      LogTargetKind::User => Some(UserId::PREFIX),
-      LogTargetKind::Device => Some(DeviceId::PREFIX),
-      LogTargetKind::OnboardingKey => Some(OnboardingKeyId::PREFIX),
-      LogTargetKind::RecoveryKey => Some(RecoveryKeyId::PREFIX),
-      LogTargetKind::ApiKey => Some(ApiKeyId::PREFIX),
-      LogTargetKind::ApiToken => Some(ApiTokenId::PREFIX),
-      LogTargetKind::SigningKey => Some(SigningKeyId::PREFIX),
+      LogTargetKind::KeyProvider => KeyProviderId::PREFIX,
+      LogTargetKind::LoginProvider => LoginProviderId::PREFIX,
+      LogTargetKind::TrustedIssuer => TrustedIssuerId::PREFIX,
+      LogTargetKind::EncryptionKey => EncryptionKeyId::PREFIX,
+      LogTargetKind::Checkpoint => CheckpointId::PREFIX,
+      LogTargetKind::Policy => PolicyId::PREFIX,
+      LogTargetKind::User => UserId::PREFIX,
+      LogTargetKind::Device => DeviceId::PREFIX,
+      LogTargetKind::OnboardingKey => OnboardingKeyId::PREFIX,
+      LogTargetKind::RecoveryKey => RecoveryKeyId::PREFIX,
+      LogTargetKind::ApiKey => ApiKeyId::PREFIX,
+      LogTargetKind::ApiToken => ApiTokenId::PREFIX,
+      LogTargetKind::SigningKey => SigningKeyId::PREFIX,
     }
   }
 }

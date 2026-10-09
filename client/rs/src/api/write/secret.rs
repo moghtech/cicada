@@ -33,7 +33,7 @@ pub fn create_secret() {}
 /// one failing to load (its KMS / key provider cannot be reached),
 /// the reason in the message. Response: [CreateSecretResponse].
 #[typeshare]
-#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
+#[derive(Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[empty_traits(CicadaWriteRequest)]
 #[response(CreateSecretResponse)]
@@ -60,6 +60,15 @@ pub struct CreateSecret {
   /// Save the checkpoint with this description
   pub checkpoint_description: Option<String>,
 }
+
+crate::redact::debug_redacting!(CreateSecret {
+  name,
+  environment,
+  description,
+  data: secret,
+  checkpoint_name,
+  checkpoint_description,
+});
 
 /// Response for [CreateSecret].
 #[typeshare]
@@ -139,7 +148,7 @@ pub fn update_secret_data() {}
 /// retry. An archived secret, or a secret in an archived
 /// environment, is a 400: restore it first.
 #[typeshare]
-#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
+#[derive(Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[empty_traits(CicadaWriteRequest)]
 #[response(UpdateSecretDataResponse)]
@@ -156,6 +165,13 @@ pub struct UpdateSecretData {
   #[serde(skip_serializing_if = "Option::is_none")]
   pub checkpoint_description: Option<String>,
 }
+
+crate::redact::debug_redacting!(UpdateSecretData {
+  id,
+  data: secret,
+  checkpoint_name,
+  checkpoint_description,
+});
 
 /// Response for [UpdateSecretData].
 #[typeshare]
@@ -192,7 +208,7 @@ pub fn update_environment_env_file() {}
 /// encrypt under the environment's key, which must be usable
 /// before any write (409 / 503, as at [CreateSecret]).
 #[typeshare]
-#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
+#[derive(Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[empty_traits(CicadaWriteRequest)]
 #[response(UpdateEnvironmentEnvFileResponse)]
@@ -210,6 +226,12 @@ pub struct UpdateEnvironmentEnvFile {
   #[serde(default)]
   pub delete_unlisted: bool,
 }
+
+crate::redact::debug_redacting!(UpdateEnvironmentEnvFile {
+  environment,
+  env_file: secret,
+  delete_unlisted,
+});
 
 /// Response for [UpdateEnvironmentEnvFile]: the names of the
 /// secrets each part of the edit touched.

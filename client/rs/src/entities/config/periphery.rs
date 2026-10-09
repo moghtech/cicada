@@ -1,191 +1,24 @@
 //! # Configuring the Cicada Periphery Agent
 //!
-//! The periphery configuration is passed in two ways:
-//! 1. Environment Variables ([Env])
-//! 2. Configuration File ([PeripheryConfig])
-//!
-//! The final configuration is built by combining parameters
-//! passed through the different methods. The priority of the args is
-//! strictly hierarchical, meaning params passed with [Env] have top priority,
-//! followed by those passed in the configuration file.
-//!
+//! Periphery loads its configuration ([PeripheryConfig]) from the
+//! files (or folders) `CICADA_CONFIG_PATHS` names, then applies the
+//! environment over them: each field has a variable, `CICADA_` and
+//! the field's path uppercased (`device_name` is
+//! `CICADA_DEVICE_NAME`, `logging.level` is `CICADA_LOGGING_LEVEL`),
+//! and every variable can be given as a file instead
+//! (`CICADA_ONBOARDING_KEY_FILE`, eg. a docker secret;
+//! `CICADA_PRIVATE_KEY_FILE` names the key file itself). A variable
+//! set blank counts as unset. Periphery's `config::env` module lists
+//! the variables (mogh_config's `EnvSource`).
 
 use std::path::PathBuf;
 
 use serde::Deserialize;
 
 use crate::entities::config::{
-  EnvAlias, REDACTED, empty_or_redacted, logger::LogConfig,
-  redact_unless_file, sanitize_address,
+  empty_or_redacted, logger::LogConfig, redact_unless_file,
+  redact_url_credentials, sanitize_address,
 };
-
-/// # Periphery Environment Variables
-///
-/// The variables should be passed in the traditional `UPPER_SNAKE_CASE` format,
-/// although the lower case format can still be parsed.
-///
-/// The logging variables (`CICADA_LOGGING_*`, `CICADA_PRETTY_STARTUP_CONFIG`,
-/// `CICADA_UNSAFE_UNSANITIZED_STARTUP_CONFIG`) are read into [LogEnv](super::logger::LogEnv), the same
-/// for Core and Periphery.
-#[derive(Debug, Deserialize)]
-pub struct Env {
-  /// Specify the config paths (files or folders) used to build up the
-  /// final [PeripheryConfig].
-  /// If not provided, will use Default config.
-  #[serde(default, alias = "cicada_config_path")]
-  pub cicada_config_paths: Vec<PathBuf>,
-
-  /// If specifying folders, use this to narrow down which
-  /// files will be matched to parse into the final [PeripheryConfig].
-  /// Only files inside the folders which have names containing a keywords
-  /// provided to `config_keywords` will be included.
-  /// Keywords support wildcard matching syntax.
-  #[serde(
-    default = "super::default_config_keywords",
-    alias = "cicada_config_keyword"
-  )]
-  pub cicada_config_keywords: Vec<String>,
-
-  /// Will merge nested config object (eg. secrets, providers) across multiple
-  /// config files. Default: `true`
-  #[serde(default = "super::default_merge_nested_config")]
-  pub cicada_merge_nested_config: bool,
-
-  /// Will extend config arrays (eg. `allowed_ips`, `passkeys`) across multiple config files.
-  /// Default: `true`
-  #[serde(default = "super::default_extend_config_arrays")]
-  pub cicada_extend_config_arrays: bool,
-
-  /// Override `core_address`
-  pub cicada_core_address: Option<String>,
-  /// Alias of `CICADA_CORE_ADDRESS`.
-  /// When both are set, `CICADA_CORE_ADDRESS` wins and periphery
-  /// warns (they are merged in the periphery's config loading, not
-  /// by serde: a serde alias makes envy fail to parse the
-  /// environment when both variables are present).
-  pub cicada_address: Option<String>,
-  /// Override `core_tls_insecure_skip_verify`
-  pub cicada_core_tls_insecure_skip_verify: Option<bool>,
-  /// Override `core_connect_timeout_secs`
-  pub cicada_core_connect_timeout_secs: Option<u64>,
-  /// Override `core_request_timeout_secs`
-  pub cicada_core_request_timeout_secs: Option<u64>,
-  /// Override `default_transport`
-  pub cicada_default_transport: Option<String>,
-  /// Override `ws_silence_timeout_secs`
-  pub cicada_ws_silence_timeout_secs: Option<u64>,
-  /// Override `ws_reconnect_max_backoff_secs`
-  pub cicada_ws_reconnect_max_backoff_secs: Option<u64>,
-  /// Override `sync_debounce_ms`
-  pub cicada_sync_debounce_ms: Option<u64>,
-  /// Override `hook_debounce_ms`
-  pub cicada_hook_debounce_ms: Option<u64>,
-  /// Override `docker_host`
-  pub cicada_docker_host: Option<String>,
-
-  /// Override `private_key`
-  pub cicada_private_key: Option<String>,
-  /// Override `private_key` with the key file's path, the same as
-  /// `private_key = "file:<path>"`: the key is generated there when
-  /// missing and rewritten there by key rotation. Wins over
-  /// `CICADA_PRIVATE_KEY`, as every `_FILE` variable wins over its
-  /// plain one.
-  pub cicada_private_key_file: Option<PathBuf>,
-  /// Override `onboarding_key`
-  pub cicada_onboarding_key: Option<String>,
-  /// Override `onboarding_key` from file (trimmed). Wins over
-  /// `CICADA_ONBOARDING_KEY`.
-  pub cicada_onboarding_key_file: Option<PathBuf>,
-  /// Override `recovery_key`
-  pub cicada_recovery_key: Option<String>,
-  /// Override `recovery_key` from file (trimmed). Wins over
-  /// `CICADA_RECOVERY_KEY`.
-  pub cicada_recovery_key_file: Option<PathBuf>,
-  /// Override `device_name`
-  pub cicada_device_name: Option<String>,
-  /// Override `device_cidr_whitelist` (comma separated)
-  pub cicada_device_cidr_whitelist: Option<Vec<String>>,
-  /// Override `key_rotation_interval`
-  pub cicada_key_rotation_interval: Option<String>,
-
-  /// Override `filesystems`.
-  ///
-  /// Filesystem specs are separated by `;` (or newlines), since `,`
-  /// is used for lists inside a spec (`env=app/prod,app2/prod`). Eg:
-  /// `CICADA_FILESYSTEMS="app1|env=app/prod; app2|env=app/dev"`
-  #[serde(
-    alias = "cicada_filesystem",
-    default,
-    deserialize_with = "deserialize_filesystem_specs"
-  )]
-  pub cicada_filesystems: Option<Vec<String>>,
-  /// Override `environments`.
-  ///
-  /// Environment file mount specs are separated by `;` (or
-  /// newlines), like `CICADA_FILESYSTEMS`. Eg:
-  /// `CICADA_ENVIRONMENTS="prod|mount=app.env; base,dev|mount=dev.env"`
-  #[serde(
-    alias = "cicada_environment",
-    default,
-    deserialize_with = "deserialize_filesystem_specs"
-  )]
-  pub cicada_environments: Option<Vec<String>>,
-  /// Override `hooks`.
-  ///
-  /// Hook specs are separated by `;` (or newlines), like
-  /// `CICADA_FILESYSTEMS`. Eg:
-  /// `CICADA_HOOKS="app+prod|docker=app|signal=HUP; prometheus|http=http://prometheus:9090/-/reload"`.
-  /// A value holding a `;` (a header, an `exec=` argument) can
-  /// only be passed through the config file.
-  #[serde(
-    alias = "cicada_hook",
-    default,
-    deserialize_with = "deserialize_filesystem_specs"
-  )]
-  pub cicada_hooks: Option<Vec<String>>,
-  /// Override `default_sync_interval`
-  pub cicada_default_sync_interval: Option<String>,
-  /// Override `default_mount_root`
-  pub cicada_default_mount_root: Option<PathBuf>,
-  /// Override `default_mount_root_perm`
-  pub cicada_default_mount_root_perm: Option<String>,
-  /// Override `default_mount_root_user`
-  pub cicada_default_mount_root_user: Option<String>,
-  /// Override `default_mount_root_group`
-  pub cicada_default_mount_root_group: Option<String>,
-  /// Override `ready_marker`
-  pub cicada_ready_marker: Option<PathBuf>,
-  /// Override `auto_shutdown`
-  pub cicada_auto_shutdown: Option<String>,
-}
-
-/// The second names of [Env]'s variables (its `#[serde(alias)]`s),
-/// which Periphery cuts down to one when both are set
-/// ([resolve_env_aliases](super::resolve_env_aliases)). Every alias
-/// of [Env] has to be listed: a test holds it to that.
-/// (`CICADA_ADDRESS` is no serde alias, see [Env::cicada_address].)
-pub const ENV_ALIASES: &[EnvAlias] = &[
-  EnvAlias {
-    canonical: "CICADA_CONFIG_PATHS",
-    alias: "CICADA_CONFIG_PATH",
-  },
-  EnvAlias {
-    canonical: "CICADA_CONFIG_KEYWORDS",
-    alias: "CICADA_CONFIG_KEYWORD",
-  },
-  EnvAlias {
-    canonical: "CICADA_FILESYSTEMS",
-    alias: "CICADA_FILESYSTEM",
-  },
-  EnvAlias {
-    canonical: "CICADA_ENVIRONMENTS",
-    alias: "CICADA_ENVIRONMENT",
-  },
-  EnvAlias {
-    canonical: "CICADA_HOOKS",
-    alias: "CICADA_HOOK",
-  },
-];
 
 /// # Periphery Configuration File
 ///
@@ -207,7 +40,9 @@ pub struct PeripheryConfig {
   ///
   /// Keep this low. Filesystem requests are served by synchronous calls
   /// to Core, and a long timeout means every filesystem operation
-  /// hangs that long when Core is unreachable.
+  /// hangs that long when Core is unreachable. At least `1`: `0`
+  /// would time every connection out at once, and is refused at
+  /// startup.
   ///
   /// Default: `5`
   #[serde(default = "default_core_connect_timeout_secs")]
@@ -217,7 +52,9 @@ pub struct PeripheryConfig {
   ///
   /// Keep this low. Filesystem requests are served by synchronous calls
   /// to Core, and a long timeout means every filesystem operation
-  /// hangs that long when Core is unresponsive.
+  /// hangs that long when Core is unresponsive. At least `1`: `0`
+  /// would time every request out at once, and is refused at
+  /// startup.
   ///
   /// Default: `10`
   #[serde(default = "default_core_request_timeout_secs")]
@@ -232,6 +69,13 @@ pub struct PeripheryConfig {
   /// startup no longer requires it, and mounts fall back to their
   /// `sync` interval when it is down — consider a shorter
   /// `default_sync_interval` (or per-mount `sync=`) then.
+  ///
+  /// Both transports reach Core through the same proxy: the one
+  /// `HTTPS_PROXY` (for an https Core), `HTTP_PROXY` (http) or
+  /// `ALL_PROXY` name, unless `NO_PROXY` names Core. The websocket
+  /// takes an `http://` proxy only (a `CONNECT` tunnel): behind an
+  /// `https://` or socks proxy, name Core in `NO_PROXY` or use
+  /// `"http"`.
   ///
   /// Default: `ws`
   #[serde(default = "default_transport")]
@@ -283,6 +127,10 @@ pub struct PeripheryConfig {
   /// and use it going forward. An existing key file is never
   /// replaced: one which holds no Ed25519 key is an error.
   /// `CICADA_PRIVATE_KEY_FILE=<path>` is the same as `file:<path>`.
+  /// An inline key (no `file:`) is PKCS#8 (PEM or base64 DER) or
+  /// exactly 32 raw bytes: a shorter raw value, which anyone could
+  /// find from the public key, or one reading as a path is an
+  /// error.
   ///
   /// Default: `file:/etc/cicada/keys/cperiphery.key`
   /// (the Docker images override this to `file:/config/keys/cperiphery.key`).
@@ -410,7 +258,7 @@ pub struct PeripheryConfig {
   ///   "env5|kind=dir|mount=app5", # one file per secret under /run/cicada/app5/
   /// ]
   /// ```
-  #[serde(default)]
+  #[serde(default, deserialize_with = "spec_list")]
   pub environments: Vec<String>,
 
   /// Specify the filesystems to mount using `filesystem_name|mount=/path/to/mount|uid=$UID|gid=$GID|rw=true` syntax.
@@ -434,7 +282,12 @@ pub struct PeripheryConfig {
   ///   duration, eg. `sync=90` (seconds), `sync=30s`, `sync=5m`, `sync=2h`, `sync=1d`
   ///   (default: `default_sync_interval`). If the mountpoint is already on a tmpfs
   ///   (eg. `default_mount_root = "/run/cicada"`) it is used as is, no privileges needed.
-  ///   Otherwise a tmpfs is mounted there, which requires root / CAP_SYS_ADMIN.
+  ///   Otherwise a tmpfs is mounted there, which requires root / CAP_SYS_ADMIN. In a
+  ///   container, a tmpfs mounted below a bound in mount root reaches the host only
+  ///   through shared propagation (`:rshared`, Kubernetes `mountPropagation:
+  ///   Bidirectional`): without it the mount is refused, since the applications would
+  ///   never see it. A mount root on a tmpfs the applications share (the host's
+  ///   `/run/cicada`) needs neither.
   ///   When `path` names a single file, the mount target is that file rather than a
   ///   directory, eg. `netbird|path=config.yaml` syncs to `/run/cicada/netbird/config.yaml`.
   ///   This requires the target to be under an existing tmpfs.
@@ -449,13 +302,16 @@ pub struct PeripheryConfig {
   ///   state is then kept alongside (in a `.cicada-base` file), so with `rw=true` edits
   ///   made while periphery was not running are pushed on the next start.
   ///   With `rw=true`, local changes are pushed back to Cicada on each sync. If a file
-  ///   changed both locally and in Cicada in between, the Cicada version wins. With
+  ///   changed both locally and in Cicada in between, the Cicada version wins. A local
+  ///   file larger than one Core request carries (2 MiB over http, 64 MiB over the
+  ///   websocket) stays on the device unread: never pushed, nor removed. With
   ///   `clear=true` (the default), changes made while periphery is not running are lost.
   ///   `rw=true` cannot be combined with `interpolated=true` (it would write resolved
   ///   secrets back into the source).
   /// - `fuse`: serves the filesystem live over FUSE, opening a file hits Cicada Core
   ///   (reads of an open file are served from the contents fetched at open, which
-  ///   further opens of the file share until a write or a change event).
+  ///   further opens of the file share for 10 seconds at most, and until a write or a
+  ///   change event).
   ///   Only the binary on the host serves it: the container images carry no FUSE.
   ///
   /// Secret environments: `env=app/prod` (also `environments=`) selects the secret
@@ -482,7 +338,7 @@ pub struct PeripheryConfig {
   ///   "app9|env=app/prod",                         # tmpfs at /run/cicada/app9 with secrets from 'app/prod' (and 'app', which it inherits)
   /// ]
   /// ```
-  #[serde(default)]
+  #[serde(default, deserialize_with = "spec_list")]
   pub filesystems: Vec<String>,
 
   /// Change hooks: what to do once a mount's contents changed on
@@ -521,7 +377,11 @@ pub struct PeripheryConfig {
   ///   time the hook fires, and so is the url of `http=file:<path>`
   ///   (checked at startup when the file exists), for a webhook
   ///   whose token is part of the url's path (Slack, Discord,
-  ///   Portainer): logs show only the file's path. The body may
+  ///   Portainer): logs show only the file's path. A url file inside
+  ///   a mount (or the mount root) cannot be combined with
+  ///   `bearer=`, `header=` or `unix=` (the hook is refused): its url
+  ///   is whatever that filesystem's writers put there, so `body=`
+  ///   goes wherever it points, and no local credential may. The body may
   ///   hold `{{now}}` (RFC 3339, UTC), `{{mounts}}`,
   ///   `{{mountpoints}}`, `{{environments}}` and `{{trigger}}`,
   ///   replaced literally.
@@ -538,7 +398,10 @@ pub struct PeripheryConfig {
   ///   named by one of `pid=`, `pidfile=` (read when the hook
   ///   fires) or `comm=` (every process with that command name
   ///   whose parent is not named the same, so a master and not its
-  ///   workers). PID 1 is never a target.
+  ///   workers). PID 1 is never a target. A `pidfile=` must be a
+  ///   regular file (a symlink at its name is refused), and the
+  ///   process it names must run as the pidfile's owner or as a
+  ///   `uid=` of the hook's mounts, or it is not signaled.
   ///
   /// Common parameters: `debounce=` (a duration: `500ms`, `2s`,
   /// `1m`; a bare number is seconds) overrides `hook_debounce_ms`
@@ -547,8 +410,11 @@ pub struct PeripheryConfig {
   /// `exec=` takes the same durations.
   ///
   /// A hook fires when a sync pass wrote different bytes, and for
-  /// FUSE mounts (which write nothing) on the change events Core
-  /// pushes. On a mount's first sync after a start it fires only
+  /// FUSE mounts (which write nothing) once what the mount serves
+  /// moved, as the change events Core pushes tell: its environments'
+  /// fingerprint for an environments change, the listing of its
+  /// `path=` folder for a filesystem change, any change for a whole
+  /// filesystem mount. On a mount's first sync after a start it fires only
   /// when the target already held different, non-empty contents:
   /// with the default `clear=true` the shutdown truncated every
   /// file, so a periphery restart never restarts the applications;
@@ -573,7 +439,7 @@ pub struct PeripheryConfig {
   ///   "app|kill=HUP|comm=app",                            # a sidecar sharing the PID namespace
   /// ]
   /// ```
-  #[serde(default)]
+  #[serde(default, deserialize_with = "spec_list")]
   pub hooks: Vec<String>,
 
   /// Where the Docker API is for `docker=` hooks, in `DOCKER_HOST`
@@ -614,6 +480,18 @@ pub struct PeripheryConfig {
   /// the root may be shared with other periphery instances or other
   /// software. Clean them up by hand.
   ///
+  /// Below the root, each target is reached from the root one
+  /// directory at a time, never following a symlink: a stale
+  /// symlink (or file) in a target's place is removed, and a
+  /// directory on the way owned by anyone but root or the periphery
+  /// user (a leftover of another setup) makes that mount refuse to
+  /// start, naming it: remove it or chown it. So peripheries sharing
+  /// a root run as the same user (or root) when their targets share
+  /// directories. An absolute `mount=` elsewhere is the operator's
+  /// path, resolved normally (its last component following a
+  /// symlink): it must sit in a directory only root or the periphery
+  /// user can change.
+  ///
   /// Default: `/run/cicada`
   #[serde(default = "default_mount_root")]
   pub default_mount_root: PathBuf,
@@ -623,7 +501,8 @@ pub struct PeripheryConfig {
   ///
   /// When empty, `0700` is used (only the periphery user, and root, eg.
   /// the container runtime bind mounting sub paths, can traverse it),
-  /// unless a mount grants access to another uid (`uid=` or `allow=`),
+  /// unless a mount grants access to another uid (`uid=`, or `allow=`
+  /// of a fuse mount),
   /// in which case `0711` (traversable but not listable) is used so
   /// those users can reach their files. An existing root keeps any
   /// group / other execute bits it already has (another periphery
@@ -826,8 +705,8 @@ impl PeripheryConfig {
         .iter()
         .map(|spec| sanitize_hook_spec(spec))
         .collect(),
-      docker_host: sanitize_url(&self.docker_host),
-      logging: self.logging.sanitized(),
+      docker_host: redact_url_credentials(&self.docker_host),
+      logging: super::logger::sanitized(&self.logging),
       pretty_startup_config: self.pretty_startup_config,
       unsafe_unsanitized_startup_config: self
         .unsafe_unsanitized_startup_config,
@@ -835,20 +714,45 @@ impl PeripheryConfig {
   }
 }
 
-/// Splits the `CICADA_FILESYSTEMS` env var into filesystem specs
-/// on `;` and newlines, dropping empty entries. Specs themselves
-/// use `,` for lists (`allow=`, `env=`), so it cannot be the separator.
-fn deserialize_filesystem_specs<'de, D>(
-  deserializer: D,
-) -> Result<Option<Vec<String>>, D::Error>
+/// The mount and hook specs ([PeripheryConfig::filesystems],
+/// [PeripheryConfig::environments], [PeripheryConfig::hooks]): a
+/// list as it is (a config file's array), or a string of specs
+/// separated by `;` or newlines (their variables, or an env file
+/// config source), each trimmed, blank ones dropped. Never by `,`,
+/// which the specs use for their own lists (`env=app/prod,app2/prod`,
+/// `allow=1001,1002`), so the string doesn't take the comma split of
+/// the other list fields.
+fn spec_list<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
 where
   D: serde::Deserializer<'de>,
 {
-  let raw = Option::<String>::deserialize(deserializer)?;
-  Ok(raw.map(|raw| split_filesystem_specs(&raw)))
+  struct Visitor;
+  impl<'de> serde::de::Visitor<'de> for Visitor {
+    type Value = Vec<String>;
+    fn expecting(
+      &self,
+      f: &mut std::fmt::Formatter,
+    ) -> std::fmt::Result {
+      f.write_str("a list of specs, or specs separated by ';'")
+    }
+    fn visit_str<E>(self, specs: &str) -> Result<Vec<String>, E> {
+      Ok(split_filesystem_specs(specs))
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(
+      self,
+      mut seq: A,
+    ) -> Result<Vec<String>, A::Error> {
+      let mut specs = Vec::new();
+      while let Some(spec) = seq.next_element()? {
+        specs.push(spec);
+      }
+      Ok(specs)
+    }
+  }
+  deserializer.deserialize_any(Visitor)
 }
 
-/// See [deserialize_filesystem_specs].
+/// See [spec_list].
 pub(crate) fn split_filesystem_specs(raw: &str) -> Vec<String> {
   raw
     .split([';', '\n'])
@@ -862,8 +766,8 @@ pub(crate) fn split_filesystem_specs(raw: &str) -> Vec<String> {
 /// values (unless a `file:` path), `header=` values (the name is
 /// kept, a `file:` path too), and the credentials and query of the
 /// `http=` url (unless an `http=file:` path) and of the docker
-/// `host=` (see [sanitize_url]). Everything else, the body and a
-/// url's path included, is kept as is.
+/// `host=` (see [redact_url_credentials]). Everything else, the body
+/// and a url's path included, is kept as is.
 ///
 /// Periphery's hook parser (`bin/periphery/src/hooks/spec.rs`)
 /// defines these keys: a new credential-bearing parameter there
@@ -902,254 +806,65 @@ fn sanitize_segment(segment: &str) -> String {
     // `http=file:<path>` names the file holding the url: a path,
     // kept like a `bearer=file:` one.
     "http" if value.starts_with("file:") => value.to_string(),
-    "http" | "host" => sanitize_url(value),
+    "http" | "host" => redact_url_credentials(value),
     _ => value.to_string(),
   };
   format!("{key}={sanitized}")
 }
 
-/// The url without its `user:password@`, with its query redacted
-/// (webhook tokens tend to live there) and its fragment kept, for
-/// logs.
-///
-/// A url that parses is sanitized exactly. One that does not, or
-/// one with an `@` past its parsed authority (an unencoded `/`,
-/// `?` or `#` in a password ends the authority early, so what
-/// parsed as the host and port was the credentials), has
-/// everything up to its last `@` replaced by the redaction marker
-/// (`https://<marker>@host/p`). The marker stays visible because
-/// that `@` may sit in the path, so what follows it is not always
-/// the host. When a `?` or `#` precedes that `@`, the rest may be
-/// the query and is redacted whole. Both over-redact rather than
-/// guess where the credentials end. Paths without a scheme
-/// (`/var/run/docker.sock`) are kept as is.
-pub fn sanitize_url(url: &str) -> String {
-  if let Ok(parsed) = reqwest::Url::parse(url)
-    && !parsed.cannot_be_a_base()
-    && !parsed.path().contains('@')
-    && !parsed.query().is_some_and(|query| query.contains('@'))
-    && !parsed
-      .fragment()
-      .is_some_and(|fragment| fragment.contains('@'))
-  {
-    return sanitize_parsed_url(&parsed);
-  }
-  sanitize_unparsed_url(url)
-}
-
-/// [sanitize_url] of a url whose credentials, if any, the parser
-/// found.
-fn sanitize_parsed_url(url: &reqwest::Url) -> String {
-  let mut url = url.clone();
-  let _ = url.set_username("");
-  let _ = url.set_password(None);
-  let query = url.query().is_some();
-  let fragment = url.fragment().map(str::to_string);
-  url.set_query(None);
-  url.set_fragment(None);
-  // Built as a string: `set_query` would percent-encode the marker.
-  let mut out = url.to_string();
-  if query {
-    out.push('?');
-    out.push_str(REDACTED);
-  }
-  if let Some(fragment) = fragment {
-    out.push('#');
-    out.push_str(&fragment);
-  }
-  out
-}
-
-/// [sanitize_url] of a url the parser could not be trusted with.
-fn sanitize_unparsed_url(url: &str) -> String {
-  // A scheme only when it looks like one: `://` may also sit in
-  // the query of a url without one.
-  let (prefix, rest) = match url.split_once("://") {
-    Some((scheme, rest))
-      if scheme.starts_with(|c: char| c.is_ascii_alphabetic())
-        && scheme.chars().all(|c| {
-          c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')
-        }) =>
-    {
-      (&url[..scheme.len() + 3], rest)
-    }
-    _ => ("", url),
-  };
-  let (rest, marker) = match rest.rsplit_once('@') {
-    // The `@` may end credentials holding a `?` or `#`, or sit in
-    // the query itself: what follows it cannot be told apart from
-    // the query.
-    Some((dropped, _)) if dropped.contains(['?', '#']) => {
-      return format!("{prefix}{REDACTED}");
-    }
-    // Marked rather than dropped silently: the `@` may sit in the
-    // path, so what follows it is not always the host.
-    Some((_, rest)) => (rest, format!("{REDACTED}@")),
-    None => (rest, String::new()),
-  };
-  let (rest, fragment) = match rest.split_once('#') {
-    Some((rest, fragment)) => (rest, Some(fragment)),
-    None => (rest, None),
-  };
-  let mut out = match rest.split_once('?') {
-    Some((rest, _)) => format!("{prefix}{marker}{rest}?{REDACTED}"),
-    None => format!("{prefix}{marker}{rest}"),
-  };
-  if let Some(fragment) = fragment {
-    out.push('#');
-    out.push_str(fragment);
-  }
-  out
-}
-
 #[cfg(test)]
 mod tests {
   use super::{
-    empty_or_redacted, sanitize_hook_spec, sanitize_url,
+    empty_or_redacted, redact_url_credentials, sanitize_hook_spec,
     split_filesystem_specs,
   };
 
-  /// [super::ENV_ALIASES] lists every alias of [super::Env], each
-  /// with the field it is an alias of.
+  /// The spec lists take a config file's array as it is, and a
+  /// string (a variable, an env file config source) split on `;` and
+  /// newlines only: the specs hold commas themselves.
   #[test]
-  fn env_aliases_are_all_listed() {
-    super::super::tests::assert_env_aliases_listed::<super::Env>(
-      include_str!("periphery.rs"),
-      super::ENV_ALIASES,
-    );
-  }
-
-  #[test]
-  fn env_var_parses_filesystem_specs() {
-    // envy is what periphery uses to read [super::Env].
-    let env: super::Env = envy::from_iter([(
-      "CICADA_FILESYSTEMS".to_string(),
-      "app1|env=base,prod;app2|allow=1001:rw,1002".to_string(),
-    )])
-    .unwrap();
+  fn spec_lists_take_a_list_or_a_separated_string() {
+    let config: super::PeripheryConfig =
+      serde_json::from_value(serde_json::json!({
+        "filesystems":
+          "app1|env=base,prod;app2|allow=1001:rw,1002\n\n app3 ;",
+        "environments": ["prod|mount=app.env", "base,dev|uid=1000;x"],
+        "hooks": "app+prod|docker=app|signal=HUP",
+      }))
+      .unwrap();
     assert_eq!(
-      env.cicada_filesystems.unwrap(),
-      vec![
-        "app1|env=base,prod".to_string(),
-        "app2|allow=1001:rw,1002".to_string()
-      ]
-    );
-    let env: super::Env =
-      envy::from_iter(Vec::<(String, String)>::new()).unwrap();
-    assert!(env.cicada_filesystems.is_none());
-    assert!(env.cicada_environments.is_none());
-  }
-
-  /// `CICADA_ADDRESS` is an alias of `CICADA_CORE_ADDRESS`, but
-  /// as a plain second field: as a serde alias, envy fails the
-  /// whole environment with "duplicate field" when both are set —
-  /// a panic before periphery has even initialized its logging.
-  /// Periphery merges them (canonical wins, with a warning).
-  #[test]
-  fn env_var_accepts_the_core_address_alias() {
-    let env: super::Env = envy::from_iter([
-      (
-        "CICADA_CORE_ADDRESS".to_string(),
-        "https://core.example.com".to_string(),
-      ),
-      (
-        "CICADA_ADDRESS".to_string(),
-        "https://alias.example.com".to_string(),
-      ),
-    ])
-    .unwrap();
-    assert_eq!(
-      env.cicada_core_address.as_deref(),
-      Some("https://core.example.com")
+      config.filesystems,
+      ["app1|env=base,prod", "app2|allow=1001:rw,1002", "app3"]
     );
     assert_eq!(
-      env.cicada_address.as_deref(),
-      Some("https://alias.example.com")
+      config.environments,
+      ["prod|mount=app.env", "base,dev|uid=1000;x"]
     );
-
-    let env: super::Env = envy::from_iter([(
-      "CICADA_ADDRESS".to_string(),
-      "https://alias.example.com".to_string(),
-    )])
-    .unwrap();
-    assert!(env.cicada_core_address.is_none());
-    assert_eq!(
-      env.cicada_address.as_deref(),
-      Some("https://alias.example.com")
+    assert_eq!(config.hooks, ["app+prod|docker=app|signal=HUP"]);
+    // Missing: none.
+    let config: super::PeripheryConfig =
+      serde_json::from_value(serde_json::json!({})).unwrap();
+    assert!(config.filesystems.is_empty() && config.hooks.is_empty());
+    // Anything else is an error, not a list.
+    assert!(
+      serde_json::from_value::<super::PeripheryConfig>(
+        serde_json::json!({ "hooks": 1 })
+      )
+      .is_err()
     );
-  }
-
-  #[test]
-  fn env_var_parses_environment_specs() {
-    let env: super::Env = envy::from_iter([(
-      "CICADA_ENVIRONMENTS".to_string(),
-      "prod|mount=app.env; base,dev|mount=dev.env|uid=1000"
-        .to_string(),
-    )])
-    .unwrap();
-    assert_eq!(
-      env.cicada_environments.unwrap(),
-      vec![
-        "prod|mount=app.env".to_string(),
-        "base,dev|mount=dev.env|uid=1000".to_string()
-      ]
-    );
-  }
-
-  #[test]
-  fn env_var_parses_hook_specs_and_knobs() {
-    let env: super::Env = envy::from_iter([
-      (
-        "CICADA_HOOKS".to_string(),
-        "app+prod|docker=app|signal=HUP; prometheus|http=http://prometheus:9090/-/reload\n*|exec=true"
-          .to_string(),
-      ),
-      ("CICADA_HOOK_DEBOUNCE_MS".to_string(), "250".to_string()),
-      (
-        "CICADA_DOCKER_HOST".to_string(),
-        "tcp://proxy:2375".to_string(),
-      ),
-    ])
-    .unwrap();
-    assert_eq!(
-      env.cicada_hooks.unwrap(),
-      vec![
-        "app+prod|docker=app|signal=HUP".to_string(),
-        "prometheus|http=http://prometheus:9090/-/reload".to_string(),
-        "*|exec=true".to_string(),
-      ]
-    );
-    assert_eq!(env.cicada_hook_debounce_ms, Some(250));
-    assert_eq!(
-      env.cicada_docker_host.as_deref(),
-      Some("tcp://proxy:2375")
-    );
-
-    // The singular alias alone.
-    let env: super::Env = envy::from_iter([(
-      "CICADA_HOOK".to_string(),
-      "app|docker=app".to_string(),
-    )])
-    .unwrap();
-    assert_eq!(
-      env.cicada_hooks.unwrap(),
-      vec!["app|docker=app".to_string()]
-    );
-    let env: super::Env =
-      envy::from_iter(Vec::<(String, String)>::new()).unwrap();
-    assert!(env.cicada_hooks.is_none());
-    assert_eq!(env.cicada_hook_debounce_ms, None);
   }
 
   #[test]
   fn sanitize_hook_spec_redacts_credentials() {
     let redacted = empty_or_redacted("x");
+    // The url's credentials and query are redacted the way every
+    // url in a log is (mogh_logger's redact_url_credentials).
     assert_eq!(
       sanitize_hook_spec(
         " app | http=https://user:pw@host:8443/hook?token=abc#frag | bearer=secret "
       ),
       format!(
-        "app|http=https://host:8443/hook?{redacted}#frag|bearer={redacted}"
+        "app|http=https://{redacted}@host:8443/hook?{redacted}#frag|bearer={redacted}"
       )
     );
     // file: values are paths, not secrets; header names are kept.
@@ -1161,8 +876,8 @@ mod tests {
         "app|http=http://host/p|bearer=file:/run/token|header=X-Token: {redacted}|header=X-File: file:/etc/f|header={redacted}"
       )
     );
-    // So is an http= url file's (sanitize_url would turn it into a
-    // file:// url).
+    // So is an http= url file's (the url redaction would turn it
+    // into a file:// url).
     assert_eq!(
       sanitize_hook_spec("app|http= file:/run/secrets/webhook.url "),
       "app|http=file:/run/secrets/webhook.url"
@@ -1183,22 +898,26 @@ mod tests {
     // with or without the `|` that would make it a parameter.
     assert_eq!(
       sanitize_hook_spec("http=https://u:p@host/hook?token=abc"),
-      format!("http=https://host/hook?{redacted}")
+      format!("http=https://{redacted}@host/hook?{redacted}")
     );
     assert_eq!(
       sanitize_hook_spec(
         "http=https://u:p@host/hook?t=1|method=PATCH"
       ),
-      format!("http=https://host/hook?{redacted}|method=PATCH")
+      format!(
+        "http=https://{redacted}@host/hook?{redacted}|method=PATCH"
+      )
     );
-    // The docker host= drops its credentials and query too.
+    // The docker host= hides its credentials and query too.
     assert_eq!(
       sanitize_hook_spec("app|docker=app|host=https://u:p@h:2376"),
-      "app|docker=app|host=https://h:2376/"
+      format!("app|docker=app|host=https://{redacted}@h:2376/")
     );
     assert_eq!(
       sanitize_hook_spec("app|docker=app|host=tcp://u:p@proxy?x=1"),
-      format!("app|docker=app|host=tcp://proxy?{redacted}")
+      format!(
+        "app|docker=app|host=tcp://{redacted}@proxy?{redacted}"
+      )
     );
     for spec in [
       "app|docker=app|host=unix:///var/run/docker.sock",
@@ -1209,89 +928,35 @@ mod tests {
     }
   }
 
+  /// The urls Cicada's configs log (the Core address, the docker
+  /// host, an otlp endpoint) go through mogh_logger's
+  /// redact_url_credentials, which owns the rule and its tests: a
+  /// credential never shows, an address without one is as written.
   #[test]
-  fn sanitize_url_never_shows_credentials() {
-    let redacted = empty_or_redacted("x");
-    assert_eq!(sanitize_url("https://h/p"), "https://h/p");
-    assert_eq!(sanitize_url("https://u@h"), "https://h/");
-    assert_eq!(
-      sanitize_url("user:pw@host/p"),
-      format!("{redacted}@host/p")
-    );
-    assert_eq!(sanitize_url("plain"), "plain");
-    assert_eq!(
-      sanitize_url("https://a:b@h?x=1"),
-      format!("https://h/?{redacted}")
-    );
-    assert_eq!(
-      sanitize_url("https://u:p@h/p?q=1#f"),
-      format!("https://h/p?{redacted}#f")
-    );
-    // An '@' in the password, and percent-encoded delimiters.
-    assert_eq!(
-      sanitize_url("https://admin:p@ss@host/p"),
-      "https://host/p"
-    );
-    assert_eq!(
-      sanitize_url("https://admin:a%2Fb%3Fc@host/p"),
-      "https://host/p"
-    );
-    // Sockets and hosts without credentials are kept.
+  fn logged_urls_never_show_credentials() {
+    for url in [
+      "https://admin:hunter2@grafana:3000/api/reload",
+      "https://admin:abc/hunter2==@grafana/hook?token=1#f",
+      "tcp://u:hunter2@proxy:2375",
+      "user:hunter2@host/p",
+      "https://host/hook?mail=a@b.c&token=hunter2",
+    ] {
+      for shown in [
+        redact_url_credentials(url),
+        super::super::sanitize_address(url),
+      ] {
+        assert!(!shown.contains("hunter2"), "{url} -> {shown}");
+      }
+    }
     for url in [
       "unix:///var/run/docker.sock",
       "/var/run/docker.sock",
       "tcp://h:2375",
-      "http://127.0.0.1:2375/",
+      "https://cicada.example.com",
+      "localhost:9120",
     ] {
-      assert_eq!(sanitize_url(url), url);
-    }
-    assert_eq!(
-      sanitize_url("tcp://u:p@proxy:2375"),
-      "tcp://proxy:2375"
-    );
-
-    // An unencoded '/', '?' or '#' in a password ends the authority
-    // early: the url does not parse (the password is read as a
-    // port), or parses with the credentials as host and port.
-    assert_eq!(
-      sanitize_url("https://admin:abc/def==@grafana:3000/api/reload"),
-      format!("https://{redacted}@grafana:3000/api/reload")
-    );
-    assert_eq!(
-      sanitize_url("https://admin:abc/def==@grafana/hook?token=1#f"),
-      format!("https://{redacted}@grafana/hook?{redacted}#f")
-    );
-    // An '@' in the path takes the same road, and the marker shows
-    // what follows it is not passed off as the host.
-    assert_eq!(
-      sanitize_url("https://api.example.com/users/@me/reload"),
-      format!("https://{redacted}@me/reload")
-    );
-    assert_eq!(
-      sanitize_url(
-        "https://hooks.example.com/notify/@channel?token=x"
-      ),
-      format!("https://{redacted}@channel?{redacted}")
-    );
-    for (url, secrets) in [
-      ("https://admin:ab?cd@host/p", ["ab", "cd"]),
-      ("https://admin:ab#cd@host/p", ["ab", "cd"]),
-      ("https://admin:12/34@host/p", ["12", "34"]),
-      ("https://admin:12?34@host/p", ["12", "34"]),
-      ("https://admin:12#34@host/p", ["12", "34"]),
-      ("https://tok/en@host/p", ["tok", "en"]),
-      // An '@' in the query: the whole query may follow it.
-      ("https://host/hook?mail=a@b.c&token=12", ["token", "12"]),
-      ("host/hook?next=https://a@b&token=12", ["token", "12"]),
-    ] {
-      let sanitized = sanitize_url(url);
-      for secret in secrets {
-        assert!(
-          !sanitized.contains(secret),
-          "{url} -> {sanitized} shows {secret}"
-        );
-      }
-      assert!(!sanitized.contains("admin"), "{url} -> {sanitized}");
+      assert_eq!(redact_url_credentials(url), url);
+      assert_eq!(super::super::sanitize_address(url), url);
     }
   }
 
@@ -1338,7 +1003,10 @@ mod tests {
     assert_eq!(sanitized.private_key, redacted);
     assert_eq!(sanitized.onboarding_key, Some(redacted.clone()));
     assert_eq!(sanitized.recovery_key, Some(String::new()));
-    assert_eq!(sanitized.docker_host, "tcp://proxy:2375");
+    assert_eq!(
+      sanitized.docker_host,
+      format!("tcp://{redacted}@proxy:2375")
+    );
     // The collector's credentials are not logged either.
     assert!(!format!("{sanitized:?}").contains("hunter2"));
     assert!(

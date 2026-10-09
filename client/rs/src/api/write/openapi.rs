@@ -10,6 +10,7 @@ use crate::api::write;
     write::update_user,
     write::delete_user,
     write::batch_delete_users,
+    write::end_user_sessions,
     // DEVICE
     write::create_device,
     write::update_device,

@@ -43,7 +43,7 @@ pub struct SecretListItem {
 
 /// Secrets over the API, with unencrypted data
 #[typeshare]
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct SecretEntity {
   /// The unique secret id
@@ -78,6 +78,19 @@ pub struct SecretEntity {
   #[cfg_attr(feature = "utoipa", schema(value_type = String))]
   pub updated_at: Iso8601Timestamp,
 }
+
+crate::redact::debug_redacting!(SecretEntity {
+  id,
+  name,
+  environment,
+  environment_name,
+  description,
+  encryption_key,
+  data: secret,
+  archived,
+  created_at,
+  updated_at,
+});
 
 #[typeshare(serialized_as = "string")]
 #[derive(Debug, Clone, Serialize, Deserialize)]

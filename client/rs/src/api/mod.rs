@@ -93,6 +93,8 @@
 //! }
 //! ```
 
+use serde::Serialize;
+
 pub mod read;
 /// OpenAPI documentation for the Vault / OpenBao compatible API
 /// (documentation stubs only, no typed request methods).
@@ -103,4 +105,23 @@ pub mod ws;
 
 pub mod auth {
   pub use mogh_auth_client::api::*;
+}
+
+/// The body naming its request type, `{ "type": .., "params": .. }`
+/// (see [Request body](self#request-body)), as the clients send it
+/// to `/read`, `/write` and the auth management api, and over the
+/// device websocket ([ws::WsRequest]). Serialized straight from the
+/// request, `type` first (Core reads the type before the parameters,
+/// without buffering them): never through a JSON tree, whose nodes
+/// cost many times the text, and never panicking on a request which
+/// doesn't serialize (a path which is not UTF-8), which is an error
+/// of the request instead.
+///
+/// No `Debug`: the parameters may hold secrets.
+#[derive(Serialize)]
+pub(crate) struct RequestBody<'a, P> {
+  /// The request type, eg. `GetFilesystem`.
+  pub(crate) r#type: &'a str,
+  /// Its parameters.
+  pub(crate) params: P,
 }

@@ -51,7 +51,10 @@ use crate::{
   API_TIMESTAMP_HEADER, API_TYPE_HEADER,
   api::{
     read::{GetEnvironmentsFingerprint, GetVersion},
-    ws::{CoreWsFrame, DeviceWsFrame, WS_PROTOCOL, WsWelcome},
+    ws::{
+      CoreWsFrame, DeviceWsFrame, MountInfo, MountKind, WS_PROTOCOL,
+      WsWelcome,
+    },
   },
   entities::device::{
     DEVICE_DISABLED, DEVICE_KEY_EXPIRED, DeviceId, DevicePublicKey,
@@ -101,6 +104,10 @@ struct State {
   expired_key: Option<String>,
   /// The device is disabled.
   disabled: bool,
+  /// The device's keys expire this many seconds after they are
+  /// added (its `key_max_age_secs`), and the live one in this many:
+  /// what GetDevicePublicKeyInfo answers. Never, when unset.
+  key_lifetime: Option<(i64, i64)>,
   /// What is in front of Core answers the next requests itself, one
   /// entry each: with the status, or not (`None`).
   script: VecDeque<Option<StatusCode>>,
@@ -110,9 +117,17 @@ struct State {
   lose_answer_to: Option<&'static str>,
   /// `{client type} {request} {status}` of every request.
   log: Vec<String>,
+  /// Core is one from before Hellos were acknowledged: its Welcome
+  /// says nothing of them.
+  old_core: bool,
+  /// The next repeat Hellos are lost on their way (no
+  /// acknowledgment comes back).
+  lose_hellos: usize,
+  /// `Hello {seq} {mounts}` of every repeat Hello the websocket got.
+  hellos: Vec<String>,
 }
 
-const WORLDS: usize = 60;
+const WORLDS: usize = 64;
 
 static WORLD: LazyLock<Vec<World>> = LazyLock::new(|| {
   (0..WORLDS)
@@ -311,13 +326,19 @@ async fn handle<const N: usize>(
       r#"{"version":"test"}"#.to_string()
     }
     (Who::Device(key), "GetDevicePublicKeyInfo") => {
+      let (max_age, expires_in) = match state.key_lifetime {
+        Some((max_age, expires_in)) => (max_age, Some(expires_in)),
+        None => (0, None),
+      };
       serde_json::json!({
         "public_key": key,
         "created_at": chrono::Utc::now(),
         "age_seconds": 1,
-        "max_age_seconds": 0,
-        "expires_at": null,
-        "expires_in_seconds": null,
+        "max_age_seconds": max_age,
+        "expires_at": expires_in.map(|secs| {
+          chrono::Utc::now() + chrono::Duration::seconds(secs)
+        }),
+        "expires_in_seconds": expires_in,
       })
       .to_string()
     }
@@ -341,7 +362,9 @@ async fn handle<const N: usize>(
 }
 
 /// The stand-in for Core's device websocket: answers the Hello with
-/// a Welcome and holds the connection.
+/// a Welcome and holds the connection, acknowledging the repeat
+/// Hellos with a Welcome carrying their `seq` as Core does (unless
+/// it is an [State::old_core], or loses them).
 async fn websocket<const N: usize>(
   Extension(who): Extension<Who>,
   upgrade: WebSocketUpgrade,
@@ -353,22 +376,48 @@ async fn websocket<const N: usize>(
     let Some(Ok(Message::Text(hello))) = socket.recv().await else {
       return;
     };
-    if !matches!(
-      serde_json::from_str(&hello),
-      Ok(DeviceWsFrame::Hello(_))
-    ) {
+    let Ok(DeviceWsFrame::Hello(hello)) =
+      serde_json::from_str(&hello)
+    else {
+      return;
+    };
+    let acknowledges = !state::<N>().old_core;
+    let welcome = |hello_seq: Option<u64>| {
+      let welcome = CoreWsFrame::Welcome(WsWelcome {
+        protocol: WS_PROTOCOL,
+        version: "test".into(),
+        device_id: DeviceId("dev_test".into()),
+        hello_seq: hello_seq.filter(|_| acknowledges),
+      });
+      Message::Text(serde_json::to_string(&welcome).unwrap().into())
+    };
+    if socket.send(welcome(hello.seq)).await.is_err() {
       return;
     }
-    let welcome = CoreWsFrame::Welcome(WsWelcome {
-      protocol: WS_PROTOCOL,
-      version: "test".into(),
-      device_id: DeviceId("dev_test".into()),
-    });
-    let welcome = serde_json::to_string(&welcome).unwrap();
-    if socket.send(Message::Text(welcome.into())).await.is_err() {
-      return;
+    while let Some(Ok(message)) = socket.recv().await {
+      let Message::Text(text) = message else {
+        continue;
+      };
+      let Ok(DeviceWsFrame::Hello(hello)) =
+        DeviceWsFrame::from_text(&text)
+      else {
+        continue;
+      };
+      let lost = {
+        let mut state = state::<N>();
+        state.hellos.push(format!(
+          "Hello {} {}",
+          hello.seq.unwrap_or_default(),
+          hello.mounts.len()
+        ));
+        let lost = state.lose_hellos > 0;
+        state.lose_hellos = state.lose_hellos.saturating_sub(1);
+        lost
+      };
+      if !lost && socket.send(welcome(hello.seq)).await.is_err() {
+        return;
+      }
     }
-    while let Some(Ok(_)) = socket.recv().await {}
   })
 }
 
@@ -384,12 +433,18 @@ async fn front<const N: usize>(req: Request, next: Next) -> Response {
     .to_string();
   let upgrade = req.uri().path() == "/ws";
   let version = req.uri().path() == "/version";
+  // The unsigned HEAD which opens a connection for a request to go
+  // out again over (mogh_auth_client's signed_post).
+  let head = (req.method() == axum::http::Method::HEAD)
+    .then(|| format!("HEAD {}", req.uri().path()));
   let (mut parts, body) = req.into_parts();
   let body = axum::body::to_bytes(body, 1 << 20)
     .await
     .unwrap_or_default();
   let request = if upgrade {
     String::from("GET /ws")
+  } else if let Some(head) = head {
+    head
   } else if version {
     String::from("GET /version")
   } else {
@@ -824,7 +879,11 @@ fn clocks_which_differ_are_not_a_refused_key() {
   assert!(format!("{e:#}").contains("NTP"), "{e:#}");
   assert_eq!(
     requests::<N>(),
-    ["Device GetVersion 401", "Device GetVersion 401"]
+    [
+      "Device GetVersion 401",
+      "HEAD /read 401",
+      "Device GetVersion 401"
+    ]
   );
   assert!(state::<N>().recovery_key.is_some());
 
@@ -1262,8 +1321,9 @@ fn a_refused_device_waits_before_it_asks_again() {
 
 /// A request Core refuses for its timestamp goes out once more,
 /// signed anew, over a connection which is open by then: one opened
-/// first, as Core closes the one a request came over whose body it
-/// did not read. It is not the recovery key Core refused.
+/// first (an unsigned HEAD of the endpoint, which carries no
+/// credential), as Core closes the one a request came over whose
+/// body it did not read. It is not the recovery key Core refused.
 #[test]
 fn a_request_signed_at_another_time_goes_out_again() {
   const N: usize = 16;
@@ -1290,7 +1350,7 @@ fn a_request_signed_at_another_time_goes_out_again() {
     requests::<N>(),
     [
       "RecoveryKey RecoverDevice 401",
-      "GET /version 200",
+      "HEAD /write 401",
       "RecoveryKey RecoverDevice 401",
     ]
   );
@@ -2457,7 +2517,7 @@ fn a_request_refused_for_its_time_holds_no_other_back() {
     requests[..requests.len() - 1]
       .iter()
       .all(|request| request == "Device GetVersion 401"
-        || request == "GET /version 200"),
+        || request == "HEAD /read 401"),
     "{requests:?}"
   );
 }
@@ -2974,4 +3034,178 @@ fn an_answer_to_the_question_stands_for_the_next_who_asks() {
   assert!(device.probe().1.is_ok());
   assert_eq!(requests::<N>(), ["Device GetVersion 200"]);
   assert!(!device.access_refused() && !device.refusal_stands());
+}
+
+/// A process which runs no rotation supervisor (the loader without
+/// its background) checks its key as it uses the device, when the
+/// supervisor's schedule says a check is due, and rotates it when a
+/// third of its lifetime is left: a long running application whose
+/// key expires under a max age keeps a current one. Between checks
+/// nothing is asked.
+#[test]
+fn a_device_without_the_supervisor_rotates_as_it_is_used() {
+  const N: usize = 60;
+  let address = serve::<N>(None);
+  let (device, key) = device("core-on-demand", &address, None, None);
+  let before = live_key(&device);
+  {
+    let mut state = state::<N>();
+    state.device_keys = vec![before.clone()];
+    // An hour's lifetime, ten minutes left: due.
+    state.key_lifetime = Some((3600, 600));
+  }
+  let rotation = super::rotation::OnDemand::new(
+    &device,
+    super::MaxAge::Known(Some(Duration::from_secs(3600))),
+  );
+
+  // Not due yet by the schedule (ten minutes for an hour's max
+  // age): nothing is asked.
+  rotation.check(&device);
+  assert!(requests::<N>().is_empty());
+  assert_eq!(live_key(&device), before);
+
+  // Due: the key is checked, and rotates.
+  rotation.due_now();
+  rotation.check(&device);
+  assert_eq!(
+    requests::<N>(),
+    [
+      "Device GetDevicePublicKeyInfo 200",
+      "Device AddDevicePublicKey 200",
+      "Device GetVersion 200",
+      "Device RetireOtherDevicePublicKeys 200",
+    ]
+  );
+  let after = live_key(&device);
+  assert_ne!(after, before);
+  assert_eq!(state::<N>().device_keys, std::slice::from_ref(&after));
+  assert!(!sibling(&key, ".next").exists());
+
+  // The next check waits for the schedule again.
+  rotation.check(&device);
+  assert!(requests::<N>().is_empty());
+
+  // A key with time left is checked and kept.
+  state::<N>().key_lifetime = Some((3600, 3000));
+  rotation.due_now();
+  rotation.check(&device);
+  assert_eq!(requests::<N>(), ["Device GetDevicePublicKeyInfo 200"]);
+  assert_eq!(live_key(&device), after);
+}
+
+/// The mounts a [LinkHooks::on_hello] heard of, in order.
+#[derive(Default)]
+struct Declared(Mutex<Vec<Vec<MountInfo>>>);
+
+impl super::LinkHooks for Declared {
+  fn on_hello(&self, mounts: &[MountInfo]) {
+    self.0.lock().unwrap().push(mounts.to_vec());
+  }
+}
+
+/// Runs the link of `device` (known to Core) with `hooks`, declares
+/// `mounts` once it is connected, and waits until the hooks heard
+/// Core holds them (`on_hello`), `then` some more.
+fn declare<const N: usize>(
+  device: &Arc<Device>,
+  hooks: &Arc<Declared>,
+  mounts: Vec<MountInfo>,
+  then: Duration,
+) {
+  let runtime = tokio::runtime::Builder::new_multi_thread()
+    .worker_threads(2)
+    .enable_all()
+    .build()
+    .unwrap();
+  super::install_crypto_provider();
+  let link_shutdown = Shutdown::new();
+  runtime.spawn(super::link::supervisor(
+    device.clone(),
+    link_shutdown.clone(),
+    hooks.clone(),
+  ));
+  runtime
+    .block_on(async {
+      tokio::time::timeout(
+        Duration::from_secs(10),
+        device.wait_connected(),
+      )
+      .await
+    })
+    .expect("connected")
+    .unwrap();
+  device.link().set_mounts(mounts);
+  let started = std::time::Instant::now();
+  while hooks.0.lock().unwrap().is_empty() {
+    assert!(
+      started.elapsed() < Duration::from_secs(30),
+      "{:?}",
+      state::<N>().hellos
+    );
+    std::thread::sleep(Duration::from_millis(50));
+  }
+  std::thread::sleep(then);
+  link_shutdown.trigger();
+  runtime.shutdown_timeout(Duration::from_secs(2));
+}
+
+fn loaded_mount(path: &str) -> MountInfo {
+  MountInfo {
+    filesystem: Some(String::from("app")),
+    environments: vec![String::from("app/prod")],
+    kind: MountKind::Loader,
+    mountpoint: format!("app/{path}"),
+    rw: false,
+  }
+}
+
+/// Core acknowledges the mount declarations it applied: the device
+/// tells its owner once Core holds one (`on_hello`), and sends one
+/// Core did not acknowledge again, so a declaration lost on its way
+/// (or one an older Core dropped) is not lost for good, and with it
+/// the change events of what it declared.
+#[test]
+fn a_declaration_core_did_not_acknowledge_goes_out_again() {
+  const N: usize = 61;
+  let address = serve::<N>(None);
+  let (device, _key) = device("core-declares", &address, None, None);
+  {
+    let mut state = state::<N>();
+    state.device_keys = vec![live_key(&device)];
+    state.lose_hellos = 1;
+  }
+  let hooks = Arc::new(Declared::default());
+  let mounts = vec![loaded_mount("late.yaml")];
+  declare::<N>(&device, &hooks, mounts.clone(), Duration::ZERO);
+  // The first went unanswered: the same declaration again, which
+  // Core acknowledged, and the owner heard of it once.
+  assert_eq!(state::<N>().hellos, ["Hello 1 1", "Hello 2 1"]);
+  assert_eq!(*hooks.0.lock().unwrap(), [mounts]);
+}
+
+/// A Core from before Hellos were acknowledged: its Welcome says
+/// nothing of them, so the device takes a declaration as Core's
+/// once it went out, as it did, and sends it once.
+#[test]
+fn a_core_which_does_not_acknowledge_is_told_once() {
+  const N: usize = 62;
+  let address = serve::<N>(None);
+  let (device, _key) =
+    device("core-declares-old", &address, None, None);
+  {
+    let mut state = state::<N>();
+    state.device_keys = vec![live_key(&device)];
+    state.old_core = true;
+  }
+  let hooks = Arc::new(Declared::default());
+  let mounts = vec![loaded_mount("config.yaml")];
+  declare::<N>(
+    &device,
+    &hooks,
+    mounts.clone(),
+    Duration::from_secs(2),
+  );
+  assert_eq!(state::<N>().hellos, ["Hello 1 1"]);
+  assert_eq!(*hooks.0.lock().unwrap(), [mounts]);
 }

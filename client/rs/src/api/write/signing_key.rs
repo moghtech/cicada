@@ -30,6 +30,12 @@ pub fn update_signing_key() {}
 /// (it can manage login providers and trusted issuers): another
 /// admin may only disable it (`enabled: false` alone) or delete it,
 /// 403 otherwise. The public key can't change: create another key.
+///
+/// Enabling the key again, or letting a network into its whitelist
+/// the stored one does not, needs, from a session, a login within
+/// `reauthentication_window_seconds` (403 "Reauthentication
+/// required" otherwise); an api key, its tokens and a signing key
+/// pass, and narrowing never asks.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

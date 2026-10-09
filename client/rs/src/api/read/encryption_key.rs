@@ -48,6 +48,8 @@ pub fn list_encryption_keys() {}
 pub struct ListEncryptionKeys {
   /// Only list entries whose name contains every term as a
   /// case insensitive substring. Empty: no name filter.
+  /// At most 10 terms of at most 256 characters each: more is a
+  /// 400.
   #[serde(default)]
   pub terms: Vec<String>,
   /// Only list remote keys on this key provider.
@@ -101,6 +103,8 @@ pub fn list_archived_encryption_keys() {}
 pub struct ListArchivedEncryptionKeys {
   /// Only list entries whose name contains every term as a
   /// case insensitive substring. Empty: no name filter.
+  /// At most 10 terms of at most 256 characters each: more is a
+  /// 400.
   #[serde(default)]
   pub terms: Vec<String>,
   /// Paginate, with `limit` items per page. Default: `30`.
@@ -250,7 +254,7 @@ pub fn wrap_key() {}
 /// Every call is audited against the key.
 /// Response: [WrapKeyResponse].
 #[typeshare]
-#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
+#[derive(Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[empty_traits(CicadaReadRequest)]
 #[response(WrapKeyResponse)]
@@ -270,9 +274,15 @@ pub struct WrapKey {
   pub context: String,
 }
 
+crate::redact::debug_redacting!(WrapKey {
+  key,
+  plaintext: secret,
+  context,
+});
+
 /// Response for [WrapKey].
 #[typeshare]
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct WrapKeyResponse {
   /// The wrapped blob, an opaque string. Store it whole: only
@@ -280,6 +290,8 @@ pub struct WrapKeyResponse {
   /// into the plaintext.
   pub blob: String,
 }
+
+crate::redact::debug_redacting!(WrapKeyResponse { blob: secret });
 
 //
 
@@ -303,7 +315,7 @@ pub fn unwrap_key() {}
 /// flag, active key, every call audited against the key.
 /// Response: [UnwrapKeyResponse].
 #[typeshare]
-#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
+#[derive(Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[empty_traits(CicadaReadRequest)]
 #[response(UnwrapKeyResponse)]
@@ -319,12 +331,22 @@ pub struct UnwrapKey {
   pub context: String,
 }
 
+crate::redact::debug_redacting!(UnwrapKey {
+  key,
+  blob: secret,
+  context,
+});
+
 /// Response for [UnwrapKey].
 #[typeshare]
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct UnwrapKeyResponse {
   /// The unwrapped key material, standard base64 (the [WrapKey]
   /// `plaintext`).
   pub plaintext: String,
 }
+
+crate::redact::debug_redacting!(UnwrapKeyResponse {
+  plaintext: secret,
+});

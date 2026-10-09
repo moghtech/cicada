@@ -1,7 +1,7 @@
 [package]
 name = "cicada_client"
 description = "Client for the Cicada configuration system"
-version = "0.23.0"
+version = "0.24.0"
 # The version test reads files of the repository around the crate.
 exclude = ["tests/versions.rs"]
 edition.workspace = true
@@ -16,10 +16,12 @@ default = ["async"]
 async = []
 # The blocking client, `cicada_client::sync::CicadaClient`.
 sync = ["reqwest/blocking", "mogh_auth_client/blocking"]
-logger = ["dep:mogh_logger"]
+# The logger itself (traces exported, their context sent along).
+# Without it the `logging` config types are there, not the logger.
+logger = ["mogh_logger/init"]
 utoipa = ["dep:utoipa", "mogh_auth_client/utoipa", "mogh_error/utoipa"]
 # The device websocket, opened with a client: needs `async` or `sync`.
-ws = ["dep:tokio-tungstenite", "dep:tokio", "dep:futures-util", "dep:rustls", "dep:tokio-rustls", "dep:rustls-native-certs"]
+ws = ["dep:tokio-tungstenite", "dep:tokio", "dep:futures-util", "dep:rustls", "dep:tokio-rustls", "dep:rustls-native-certs", "dep:tracing", "dep:hyper-util"]
 # The device runtime shared by Periphery and cicada_loader (onboarding,
 # recovery, key rotation, the supervised websocket link), on the
 # blocking client.
@@ -33,7 +35,7 @@ periphery = ["logger", "device"]
 # MOGH
 mogh_error = { workspace = true, features = ["axum"] }
 mogh_server = { workspace = true, optional = true }
-mogh_logger = { workspace = true, optional = true }
+mogh_logger.workspace = true
 async_timing_util.workspace = true
 # `pki`: the signed request helpers.
 mogh_auth_client = { workspace = true, features = ["pki"] }
@@ -49,12 +51,18 @@ rustls = { workspace = true, optional = true }
 # signed (the crates tokio-tungstenite makes it with).
 tokio-rustls = { workspace = true, optional = true }
 rustls-native-certs = { workspace = true, optional = true }
+# The proxy the http client takes (reqwest's rules), for the
+# websocket.
+hyper-util = { workspace = true, optional = true }
 rand = { workspace = true, optional = true }
 chrono.workspace = true
+# Bytes as base64 text on the wire (UpdateNodeDataBytes).
+data-encoding.workspace = true
 serde_json.workspace = true
 typeshare.workspace = true
 reqwest.workspace = true
-tracing.workspace = true
+# The websocket link and the device runtime log.
+tracing = { workspace = true, optional = true }
 serde.workspace = true
 strum.workspace = true
 http.workspace = true
@@ -65,7 +73,6 @@ http.workspace = true
 mogh_auth_server.workspace = true
 mogh_rate_limit.workspace = true
 axum.workspace = true
-envy.workspace = true
 # The async client's tests run on it.
 tokio.workspace = true
 

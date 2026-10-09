@@ -21,6 +21,7 @@ use crate::{
   request_body(content = CreateNode),
   responses(
     (status = 200, description = "The created node", body = CreateNodeResponse),
+    (status = 400, description = "An invalid name, a perm above 0o7777, or a parent that is no active folder", body = mogh_error::Serror),
     (status = 409, description = "The encryption key is archived or awaits initialization", body = mogh_error::Serror),
     (status = 503, description = "The encryption key fails to load (its KMS / key provider cannot be reached)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
@@ -35,7 +36,7 @@ pub fn create_node() {}
 /// provider cannot be reached), the reason in the message.
 /// Response: [CreateNodeResponse].
 #[typeshare]
-#[derive(Debug, Clone, Default, Serialize, Deserialize, Resolve)]
+#[derive(Clone, Default, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[empty_traits(CicadaWriteRequest)]
 #[response(CreateNodeResponse)]
@@ -56,7 +57,8 @@ pub struct CreateNode {
   /// and without `/` or NUL characters (400). At most 255 bytes
   /// (400).
   pub name: String,
-  /// The file permission integer.
+  /// The file permission integer, a file mode: at most 0o7777 (the
+  /// permission bits and setuid / setgid / sticky; 400 above).
   /// Usually represented as octet like 0o644.
   /// If not provided, tmpfs mounts deliver the node private to
   /// their owner (FUSE mounts show 0o755 / 0o644, and let in only
@@ -110,6 +112,22 @@ pub struct CreateNode {
   pub environments: Vec<String>,
 }
 
+crate::redact::debug_redacting!(CreateNode {
+  filesystem,
+  parent,
+  name,
+  perm,
+  kind,
+  checkpointing,
+  interpolation,
+  data: secret,
+  checkpoint,
+  checkpoint_name,
+  checkpoint_description,
+  interpolated,
+  environments,
+});
+
 fn default_parent() -> u64 {
   1
 }
@@ -128,7 +146,7 @@ pub type CreateNodeResponse = NodeEntity;
   request_body(content = UpdateNode),
   responses(
     (status = 200, description = "The updated node", body = UpdateNodeResponse),
-    (status = 400, description = "The node is archived, or on an archived filesystem: restore it first", body = mogh_error::Serror),
+    (status = 400, description = "The node is archived, or on an archived filesystem: restore it first; an invalid name or a perm above 0o7777", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -160,7 +178,8 @@ pub struct UpdateNode {
   /// or NUL characters (400). At most 255 bytes (400).
   #[serde(skip_serializing_if = "Option::is_none")]
   pub name: Option<String>,
-  /// The file permission integer.
+  /// The file permission integer, a file mode: at most 0o7777 (the
+  /// permission bits and setuid / setgid / sticky; 400 above).
   /// Usually represented as octet like 0o644.
   /// If not provided, tmpfs mounts deliver the node private to
   /// their owner (FUSE mounts show 0o755 / 0o644, and let in only
@@ -222,7 +241,7 @@ pub fn update_node_data() {}
 /// archived file, or a file on an archived filesystem, is a 400
 /// too: restore it first.
 #[typeshare]
-#[derive(Debug, Clone, Default, Serialize, Deserialize, Resolve)]
+#[derive(Clone, Default, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[empty_traits(CicadaWriteRequest)]
 #[response(UpdateNodeDataResponse)]
@@ -256,6 +275,16 @@ pub struct UpdateNodeData {
   #[serde(default)]
   pub environments: Vec<String>,
 }
+
+crate::redact::debug_redacting!(UpdateNodeData {
+  id,
+  data: secret,
+  checkpoint,
+  checkpoint_name,
+  checkpoint_description,
+  interpolated,
+  environments,
+});
 
 /// Response for [UpdateNodeData].
 #[typeshare]
@@ -296,7 +325,7 @@ pub fn update_node_data_bytes() {}
 /// contents, and a file that keeps changing is a 409 after a few
 /// attempts; retry.
 #[typeshare]
-#[derive(Debug, Clone, Default, Serialize, Deserialize, Resolve)]
+#[derive(Clone, Default, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[empty_traits(CicadaWriteRequest)]
 #[response(UpdateNodeDataBytesResponse)]
@@ -306,7 +335,15 @@ pub struct UpdateNodeDataBytes {
   pub filesystem: FilesystemId,
   /// The inode number.
   pub inode: U64,
-  /// The node data bytes
+  /// The bytes to write at `offset`, as standard base64 text on the
+  /// wire (padded). A number per byte, which this field was before
+  /// (and older peripheries still send), is read too.
+  #[serde(with = "base64_bytes")]
+  #[typeshare(serialized_as = "string")]
+  #[cfg_attr(
+    feature = "utoipa",
+    schema(value_type = String, format = Byte)
+  )]
   pub data: Vec<u8>,
   /// The update offset
   pub offset: U64,
@@ -335,9 +372,127 @@ pub struct UpdateNodeDataBytes {
   pub environments: Vec<String>,
 }
 
+crate::redact::debug_redacting!(UpdateNodeDataBytes {
+  filesystem,
+  inode,
+  data: secret,
+  offset,
+  checkpoint,
+  checkpoint_name,
+  checkpoint_description,
+  interpolated,
+  environments,
+});
+
 /// Response for [UpdateNodeDataBytes].
 #[typeshare]
 pub type UpdateNodeDataBytesResponse = NodeEntity;
+
+/// [UpdateNodeDataBytes::data] on the wire: standard base64 text
+/// (1.33 bytes of JSON per byte), not serde's default for bytes, a
+/// JSON array with a number per byte (3.5 bytes of JSON per byte of
+/// text, and a node of a JSON tree per byte for whatever reads it as
+/// one). Every chunk a FUSE mount writes travels this way.
+mod base64_bytes {
+  use data_encoding::BASE64;
+  use serde::{Deserializer, Serializer, de};
+
+  pub fn serialize<S: Serializer>(
+    bytes: &[u8],
+    serializer: S,
+  ) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(&BASE64.encode(bytes))
+  }
+
+  /// Base64 text, or the array of numbers older peripheries send.
+  pub fn deserialize<'de, D: Deserializer<'de>>(
+    deserializer: D,
+  ) -> Result<Vec<u8>, D::Error> {
+    deserializer.deserialize_any(Bytes)
+  }
+
+  struct Bytes;
+
+  impl<'de> de::Visitor<'de> for Bytes {
+    type Value = Vec<u8>;
+
+    fn expecting(
+      &self,
+      f: &mut std::fmt::Formatter,
+    ) -> std::fmt::Result {
+      f.write_str("base64 text, or an array of bytes")
+    }
+
+    fn visit_str<E: de::Error>(
+      self,
+      text: &str,
+    ) -> Result<Vec<u8>, E> {
+      // Not repeated: the bytes of a file.
+      BASE64.decode(text.as_bytes()).map_err(|e| {
+        E::custom(format_args!("invalid base64: {}", e.kind))
+      })
+    }
+
+    fn visit_seq<A: de::SeqAccess<'de>>(
+      self,
+      mut seq: A,
+    ) -> Result<Vec<u8>, A::Error> {
+      let mut bytes =
+        Vec::with_capacity(seq.size_hint().unwrap_or(0).min(1 << 20));
+      while let Some(byte) = seq.next_element::<u8>()? {
+        bytes.push(byte);
+      }
+      Ok(bytes)
+    }
+  }
+
+  #[cfg(test)]
+  mod tests {
+    use crate::api::write::UpdateNodeDataBytes;
+
+    /// The bytes go out as base64 text, and come back from it or from
+    /// the array of numbers older peripheries send. Text which is no
+    /// base64 is refused without repeating it.
+    #[test]
+    fn data_travels_as_base64() {
+      let request = UpdateNodeDataBytes {
+        data: b"hello\xff".to_vec(),
+        ..Default::default()
+      };
+      let json = serde_json::to_value(&request).unwrap();
+      assert_eq!(json["data"], "aGVsbG//");
+      let back: UpdateNodeDataBytes =
+        serde_json::from_value(json).unwrap();
+      assert_eq!(back.data, b"hello\xff");
+      let legacy: UpdateNodeDataBytes = serde_json::from_str(
+        r#"{"filesystem":"fs","inode":1,"offset":0,"data":[104,105,255]}"#,
+      )
+      .unwrap();
+      assert_eq!(legacy.data, b"hi\xff");
+      let empty: UpdateNodeDataBytes = serde_json::from_str(
+        r#"{"filesystem":"fs","inode":1,"offset":0,"data":""}"#,
+      )
+      .unwrap();
+      assert!(empty.data.is_empty());
+      let e = serde_json::from_str::<UpdateNodeDataBytes>(
+        r#"{"filesystem":"fs","inode":1,"offset":0,"data":"s3cr3t!!"}"#,
+      )
+      .unwrap_err()
+      .to_string();
+      assert!(e.contains("invalid base64"), "{e}");
+      assert!(!e.contains("s3cr3t"), "{e}");
+      for refused in [r#""data":[256]"#, r#""data":7"#] {
+        let text = format!(
+          r#"{{"filesystem":"fs","inode":1,"offset":0,{refused}}}"#
+        );
+        assert!(
+          serde_json::from_str::<UpdateNodeDataBytes>(&text).is_err(),
+          "{refused}"
+        );
+      }
+    }
+  }
+}
 
 //
 
@@ -469,9 +624,12 @@ pub fn copy_node() {}
 /// them, entirely server side, from a snapshot of the source tree
 /// (a copy landing inside the tree is not picked up again). File
 /// data is decrypted and re-encrypted per copy: envelopes bind to
-/// node ids, so ciphertext cannot be shared between nodes. Not
-/// transactional: a failure part way leaves the nodes copied so
-/// far in place. Response: [CopyNodeResponse].
+/// node ids, so ciphertext cannot be shared between nodes. An
+/// archived source (or one on an archived filesystem) is refused
+/// (400, restore it first), and so is, with 409, a source holding a
+/// file under an encryption key awaiting initialization, before
+/// anything is copied. Not transactional: a failure part way leaves
+/// the nodes copied so far in place. Response: [CopyNodeResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -720,7 +878,7 @@ pub type BatchRestoreNodesResponse = Vec<NodeEntity>;
   request_body(content = SyncFilesystemFiles),
   responses(
     (status = 200, description = "The applied changes", body = SyncFilesystemFilesResponse),
-    (status = 400, description = "Invalid file set", body = mogh_error::Serror),
+    (status = 400, description = "Invalid file set (a path, a repeated path, a perm above 0o7777)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -728,7 +886,7 @@ pub fn sync_filesystem_files() {}
 
 /// One declared file of a [SyncFilesystemFiles] request.
 #[typeshare]
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct SyncFilesystemFile {
   /// The file's path relative to the request's folder,
@@ -741,15 +899,22 @@ pub struct SyncFilesystemFile {
   /// under the filesystem's encryption key.
   pub data: String,
   /// The file permission integer, usually represented as octal
-  /// like 0o644. Unset means the file default (delivered 0o600 by
-  /// tmpfs mounts): syncing a file without a perm clears an
-  /// explicit one.
+  /// like 0o644, at most 0o7777 (400 above, nothing synced). Unset
+  /// means the file default (delivered 0o600 by tmpfs mounts):
+  /// syncing a file without a perm clears an explicit one.
   pub perm: Option<u16>,
   /// The file's interpolation mode. Unset means `Inherit` (from
   /// the filesystem option): syncing a file without a mode resets
   /// an explicit one.
   pub interpolation: Option<InterpolationMode>,
 }
+
+crate::redact::debug_redacting!(SyncFilesystemFile {
+  path,
+  data: secret,
+  perm,
+  interpolation,
+});
 
 /// Batch edit a filesystem folder to hold exactly the declared
 /// files (the terraform folder sync). Response:

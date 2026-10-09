@@ -23,20 +23,7 @@ crate::request::client! {
   async: [],
   await: [],
   client: reqwest::blocking::Client,
-  request: reqwest::blocking::RequestBuilder,
   response: reqwest::blocking::Response,
-  login: mogh_auth_client::request::blocking::login,
+  requests: mogh_auth_client::request::blocking,
   test: test,
-}
-
-/// The body of an error response, up to
-/// [MAX_ERROR_BODY_BYTES](crate::request::MAX_ERROR_BODY_BYTES).
-/// Empty when it can't be read.
-fn error_text(res: reqwest::blocking::Response) -> String {
-  use std::io::Read as _;
-  let mut body = Vec::new();
-  let _ = res
-    .take(crate::request::MAX_ERROR_BODY_BYTES as u64)
-    .read_to_end(&mut body);
-  String::from_utf8_lossy(&body).into_owned()
 }

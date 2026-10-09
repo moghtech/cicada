@@ -51,7 +51,7 @@ pub struct CreateApiToken {
 
 /// Response for [CreateApiToken].
 #[typeshare]
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct CreateApiTokenResponse {
   /// The `T_.._T` token. Returned exactly once; only its hash is
@@ -68,6 +68,13 @@ pub struct CreateApiTokenResponse {
   /// `max_expires`). Always true for a minted token.
   pub renewable: bool,
 }
+
+crate::redact::debug_redacting!(CreateApiTokenResponse {
+  token: secret,
+  expires,
+  max_expires,
+  renewable,
+});
 
 //
 

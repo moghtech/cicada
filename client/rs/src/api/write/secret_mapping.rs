@@ -151,7 +151,9 @@ pub type UpdateSecretMappingResponse = SecretMappingRecord;
   request_body(content = TestSecretMapping),
   responses(
     (status = 200, description = "The test result", body = TestSecretMappingResponse),
+    (status = 400, description = "The verification failed: the remote refused, or could not be reached", body = mogh_error::Serror),
     (status = 403, description = "Admin only", body = mogh_error::Serror),
+    (status = 409, description = "The stored credential rests under an encryption key awaiting initialization", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -159,7 +161,10 @@ pub fn test_secret_mapping() {}
 
 /// Test a secret mapping against its provider's remote store,
 /// bypassing the cache. Map mode fetches the map and returns the
-/// names it holds; Path mode verifies authentication. Admin only.
+/// names it holds; Path mode verifies authentication. A failed
+/// verification is a 400 (the remote refused, or could not be
+/// reached), a provider credential under an encryption key
+/// awaiting initialization a 409. Admin only.
 /// Response: [TestSecretMappingResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]

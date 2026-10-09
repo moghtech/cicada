@@ -3,7 +3,9 @@ use typeshare::typeshare;
 
 use crate::entities::{Iso8601Timestamp, user::UserId};
 
-/// Call the Cicada API using API keys.
+/// Call the Cicada API using API keys. The secret is shown once,
+/// when the key is created; its bcrypt hash never leaves Core, so no
+/// response carries it.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -17,8 +19,6 @@ pub struct ApiKeyRecord {
   pub name: String,
   /// Unique key associated with secret
   pub key: String,
-  /// Hash of the secret
-  pub secret: Option<String>,
   /// Whether api key is enabled.
   /// Disabled api keys cannot access the api.
   pub enabled: bool,

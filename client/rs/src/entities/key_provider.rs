@@ -65,6 +65,24 @@ pub struct KeyProviderRecord {
   /// credential is the private key of a signing key of the remote
   /// user, and every request is signed.
   pub credential_id: Option<String>,
+  /// For Vault providers (optional): the Vault namespace the
+  /// provider works in, sent as `X-Vault-Namespace` with every
+  /// request, the AppRole login included: eg. `admin` on HCP Vault
+  /// Dedicated, or a nested one such as `admin/team-a` (Vault
+  /// Enterprise). Null: the root namespace.
+  pub namespace: Option<String>,
+  /// For Vault providers (optional): the path the KV v2 secrets
+  /// engine is mounted at, for a mount at a nested path, eg.
+  /// `teams/a`: a Vault key's `path` is then the location under it.
+  /// Null: the first segment of a Vault key's `path` names the mount
+  /// (`secret/app`: the location `app` of the mount `secret`).
+  pub kv_mount: Option<String>,
+  /// For Vault providers (optional): the path the AppRole auth
+  /// method is mounted at, `auth/` included, used with
+  /// `credential_id` (AppRole auth): Core logs in at
+  /// `{approle_mount}/login`, eg. `auth/team-approle`. Null:
+  /// `auth/approle`.
+  pub approle_mount: Option<String>,
   /// Whether an inline credential is stored (encrypted) on the
   /// database. The credential itself is write-only and never
   /// returned. When false, the credential is read from the files
@@ -126,6 +144,9 @@ impl KeyProviderRecord {
     self.auth_endpoint = None;
     self.kms_id = None;
     self.credential_id = None;
+    self.namespace = None;
+    self.kv_mount = None;
+    self.approle_mount = None;
     self.token_path = None;
     self.certificate_path = None;
     self.certificate_key_path = None;

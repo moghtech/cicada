@@ -73,10 +73,6 @@ pub struct DeviceRecord {
   pub updated_at: Iso8601Timestamp,
 }
 
-impl DeviceRecord {
-  pub fn sanitize(&mut self) {}
-}
-
 #[typeshare(serialized_as = "string")]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

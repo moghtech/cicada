@@ -127,8 +127,7 @@ pub struct GetCoreInfoResponse {
   pub title: String,
   /// Core's id. It only tells one Core from another (a Core using
   /// this one as a provider checks it is not itself): derived from
-  /// Core's database, so the instances sharing one share it. No
-  /// client needs it.
+  /// Core's database, so it survives restarts. No client needs it.
   pub id: String,
   /// Whether a group reads the environment and the filesystem named
   /// like it without a policy (implied group access). False when

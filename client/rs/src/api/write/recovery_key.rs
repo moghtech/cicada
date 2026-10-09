@@ -32,6 +32,11 @@ pub fn create_recovery_key() {}
 /// periphery (`CICADA_RECOVERY_KEY`) when the device's own key no
 /// longer authenticates. Admin only. The private key is in the
 /// response and nowhere else. Response: [CreateRecoveryKeyResponse].
+///
+/// From a session, a login within `reauthentication_window_seconds`
+/// is needed (403 "Reauthentication required" otherwise): the key
+/// outlives the session. An api key, its tokens and a signing key
+/// pass.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -50,7 +55,7 @@ pub struct CreateRecoveryKey {
 
 /// Response for [CreateRecoveryKey].
 #[typeshare]
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct CreateRecoveryKeyResponse {
   /// The recovery private key, for the periphery's
@@ -59,6 +64,11 @@ pub struct CreateRecoveryKeyResponse {
   /// The created recovery key record
   pub created: RecoveryKeyRecord,
 }
+
+crate::redact::debug_redacting!(CreateRecoveryKeyResponse {
+  private_key: secret,
+  created,
+});
 
 //
 

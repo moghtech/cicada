@@ -4,7 +4,10 @@ use typeshare::typeshare;
 
 use crate::{
   api::write::CicadaWriteRequest,
-  entities::user::{UserEntity, UserId},
+  entities::{
+    NoData,
+    user::{UserEntity, UserId},
+  },
 };
 
 //
@@ -25,8 +28,13 @@ pub fn create_user() {}
 
 /// Create a local user with username and password. Admin only.
 /// Response: [CreateUserResponse].
+///
+/// Creating an admin or super admin needs, from a session, a login
+/// within `reauthentication_window_seconds` (403 "Reauthentication
+/// required" otherwise); an api key, its tokens and a signing key
+/// have no login and pass.
 #[typeshare]
-#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
+#[derive(Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[empty_traits(CicadaWriteRequest)]
 #[response(CreateUserResponse)]
@@ -35,9 +43,13 @@ pub struct CreateUser {
   /// The username of the user: 1 to 100 characters, ASCII letters
   /// and digits, `.`, `_`, `@` and `-` (400 Bad Request otherwise).
   pub username: String,
-  /// The password of the user. Without one (absent or empty),
-  /// the user can only log in through an external provider until
-  /// they set a password from their profile.
+  /// The password of the user. Without one (absent or empty), the
+  /// user cannot log in at all: no request sets another user's
+  /// password, and an external login (OIDC, GitHub, Google) only
+  /// reaches a user it is linked to, which only the logged in user
+  /// can link; an SSO login under the same name signs up a user of
+  /// its own (the name suffixed when it is taken). People who log
+  /// in through a provider sign up themselves.
   pub password: Option<String>,
   /// An avatar url for user icon.
   pub avatar: Option<String>,
@@ -61,6 +73,17 @@ pub struct CreateUser {
   /// Empty / absent means all ips allowed.
   pub cidr_whitelist: Option<Vec<String>>,
 }
+
+crate::redact::debug_redacting!(CreateUser {
+  username,
+  password: secret,
+  avatar,
+  enabled,
+  groups,
+  admin,
+  super_admin,
+  cidr_whitelist,
+});
 
 fn default_enabled() -> bool {
   true
@@ -92,6 +115,13 @@ pub fn update_user() {}
 /// own `admin` / `super_admin` flags (those fields are ignored on
 /// a self update); changing them on another user requires super
 /// admin (403 otherwise).
+///
+/// Enabling a user, granting admin or super admin, or letting a
+/// network into the whitelist the stored one does not (the caller's
+/// own included) needs, from a session, a login within
+/// `reauthentication_window_seconds` (403 "Reauthentication
+/// required" otherwise); an api key, its tokens and a signing key
+/// pass, and narrowing never asks.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -213,3 +243,46 @@ pub struct BatchDeleteUsers {
 /// Response for [BatchDeleteUsers].
 #[typeshare]
 pub type BatchDeleteUsersResponse = Vec<UserEntity>;
+
+//
+
+#[cfg(feature = "utoipa")]
+#[utoipa::path(
+  post,
+  path = "/write/EndUserSessions",
+  description = "End a user's login sessions (log out everywhere)",
+  request_body(content = EndUserSessions),
+  responses(
+    (status = 200, description = "The sessions were ended", body = EndUserSessionsResponse),
+    (status = 403, description = "Another user's sessions: admin only (a super admin's: a super admin)", body = mogh_error::Serror),
+    (status = 404, description = "User not found", body = mogh_error::Serror),
+    (status = 500, description = "Request failed", body = mogh_error::Serror)
+  ),
+)]
+pub fn end_user_sessions() {}
+
+/// End a user's login sessions: the session tokens Core issued for
+/// them (the UI's, a Vault client's jwt, a workload's exchanged
+/// token), logging them out everywhere. Ending your own ends the one
+/// making the request too. Api keys, signing keys and api tokens are
+/// separate credentials: they keep working (disable or delete them
+/// to stop them).
+///
+/// Any user ends their own sessions. Ending another user's is admin
+/// only, and a super admin's takes a super admin. Response:
+/// [EndUserSessionsResponse].
+#[typeshare]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Resolve)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[empty_traits(CicadaWriteRequest)]
+#[response(EndUserSessionsResponse)]
+#[error(mogh_error::Error)]
+pub struct EndUserSessions {
+  /// The user ID. None for the calling user.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub id: Option<UserId>,
+}
+
+/// Response for [EndUserSessions].
+#[typeshare]
+pub type EndUserSessionsResponse = NoData;

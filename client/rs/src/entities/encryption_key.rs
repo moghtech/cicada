@@ -118,7 +118,7 @@ impl EncryptionKeyEntity {
 /// These keys are themselves encrypted using an [EncryptionKeyRecord],
 /// which can point to an in-memory key or a remote KMS.
 #[typeshare]
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct EncryptionKeyRecord {
   /// The unique encryption key id
@@ -199,6 +199,26 @@ pub struct EncryptionKeyRecord {
   #[cfg_attr(feature = "utoipa", schema(value_type = String))]
   pub updated_at: Iso8601Timestamp,
 }
+
+crate::redact::debug_redacting!(EncryptionKeyRecord {
+  id,
+  cipher,
+  name,
+  kind,
+  path,
+  key: secret,
+  provider,
+  key_id,
+  verification,
+  verification_encrypted,
+  verification_nonce,
+  default,
+  app,
+  kms,
+  archived,
+  created_at,
+  updated_at,
+});
 
 #[typeshare(serialized_as = "string")]
 #[derive(Debug, Clone, Serialize, Deserialize)]

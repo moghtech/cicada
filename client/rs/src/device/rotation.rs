@@ -47,7 +47,10 @@
 //! On start, a leftover `<key>.old` resumes from step 5, a leftover
 //! `<key>.next` from step 2, and a key already past the interval
 //! rotates, all before the websocket link comes up (see
-//! [Device::rotation_startup]).
+//! [Device::rotation_startup]). From there the [supervisor] checks
+//! on a schedule; a process which runs none (the application loader
+//! without its background) makes the same checks as it uses the
+//! device, see [OnDemand].
 //!
 //! Shutdown starts no rotation, and one in flight stops at the next
 //! checkpoint (before step 4 or step 5) for the next start to
@@ -55,8 +58,8 @@
 //! periphery shutdown carries the final push of writable mounts.
 
 use std::{
-  sync::{Arc, Mutex, MutexGuard},
-  time::Duration,
+  sync::{Arc, Mutex, MutexGuard, TryLockError},
+  time::{Duration, Instant},
 };
 
 use mogh_error::anyhow::{self, Context as _, anyhow};
@@ -187,6 +190,38 @@ impl Device {
       return MaxAge::Unknown;
     }
     self.check_blocking()
+  }
+
+  /// One check of the schedule: a rotation an earlier attempt left
+  /// pending is resumed, otherwise the key is checked against Core
+  /// ([Self::check_blocking]). A check Core did not answer keeps
+  /// `max_age`, what an earlier one learned. Blocking.
+  fn checked_blocking(&self, max_age: MaxAge) -> MaxAge {
+    if self.keys.rotation_pending() {
+      self.rotate_logged("resuming an interrupted rotation", true);
+      return max_age;
+    }
+    match self.check_blocking() {
+      MaxAge::Unknown => max_age,
+      answered => answered,
+    }
+  }
+
+  /// For a process which runs no rotation [supervisor] (the
+  /// application loader without its background): warns when the
+  /// device's keys expire and this one can't rotate (not a file), so
+  /// the device loses access on a date. The startup check asks
+  /// nothing about a key which can't rotate: Core is asked here,
+  /// once. A key which can rotate is the caller's to warn about, as
+  /// it rotates only while the process uses the device ([OnDemand]).
+  /// Blocking.
+  pub fn warn_if_unrotatable_key_expires(&self) {
+    if self.keys.rotatable() {
+      return;
+    }
+    if let Some(info) = self.key_info_blocking() {
+      warn_unrotatable_expiry(&info);
+    }
   }
 
   /// Asks Core for the live key's age and rotates when [due].
@@ -493,6 +528,70 @@ impl std::fmt::Display for WaitsForAccess {
 
 impl std::error::Error for WaitsForAccess {}
 
+/// The checks of the rotation [supervisor], for a process which
+/// runs none: the application loader without its background, whose
+/// device works only while the application loads its
+/// configuration. [OnDemand::check], called on each use of the
+/// device, checks the key as often as the supervisor would (hourly,
+/// at least six times across a max age, every minute while Core has
+/// not said) and rotates it when due (its interval, or a third of
+/// its lifetime left), so the key stays current for as long as the
+/// process uses the device. One which stops using it rotates
+/// nothing: a key whose lifetime ends meanwhile expires (and the
+/// device needs a recovery key to come back), which is the caller's
+/// to warn about.
+pub struct OnDemand {
+  /// When the next check is due, and the max age the checks
+  /// learned.
+  next: Mutex<(Instant, MaxAge)>,
+}
+
+impl OnDemand {
+  /// The schedule from now on, after the startup check
+  /// ([Device::rotation_startup_blocking]) learned `max_age`.
+  pub fn new(device: &Device, max_age: MaxAge) -> OnDemand {
+    OnDemand {
+      next: Mutex::new((
+        Instant::now()
+          + next_check(device.rotation_interval, max_age),
+        max_age,
+      )),
+    }
+  }
+
+  /// Checks the key when the schedule says so, rotating it when due
+  /// (an error is logged, and the next check retries). Blocking: a
+  /// check asks Core, and a rotation takes a few requests, which the
+  /// use of the device that came at the right time waits for. A
+  /// check another thread is making is not waited for, and a key
+  /// which can't rotate (not a file) is not checked.
+  pub fn check(&self, device: &Device) {
+    if !device.keys.rotatable() {
+      return;
+    }
+    let mut next = match self.next.try_lock() {
+      Ok(next) => next,
+      Err(TryLockError::Poisoned(e)) => e.into_inner(),
+      Err(TryLockError::WouldBlock) => return,
+    };
+    let (at, max_age) = *next;
+    if Instant::now() < at {
+      return;
+    }
+    let max_age = device.checked_blocking(max_age);
+    *next = (
+      Instant::now() + next_check(device.rotation_interval, max_age),
+      max_age,
+    );
+  }
+
+  /// The next [Self::check] checks, for the tests.
+  #[cfg(test)]
+  pub(crate) fn due_now(&self) {
+    self.next.lock().unwrap().0 = Instant::now();
+  }
+}
+
 /// Whether a candidate of an earlier run waits at `<key>.next`, for
 /// [RotatableKeyPair::begin_rotation] to resume. One holding the
 /// live key (left by a commit which switched to it) or unreadable
@@ -629,20 +728,21 @@ pub async fn supervisor(device: Arc<Device>, mut max_age: MaxAge) {
   }
 }
 
-/// One scheduled check: a pending rotation is resumed, otherwise
-/// the key is checked. A check Core did not answer keeps what an
-/// earlier one learned.
+/// One scheduled check ([Device::checked_blocking]) on a blocking
+/// thread: a pending rotation is resumed, otherwise the key is
+/// checked. A check Core did not answer keeps what an earlier one
+/// learned.
 async fn checked(device: &Arc<Device>, max_age: MaxAge) -> MaxAge {
-  if device.keys.rotation_pending() {
-    rotate(device, "resuming an interrupted rotation", true).await;
+  if device.shutdown.is_triggered() {
     return max_age;
   }
   let checking = device.clone();
-  match tokio::task::spawn_blocking(move || checking.check_blocking())
-    .await
+  match tokio::task::spawn_blocking(move || {
+    checking.checked_blocking(max_age)
+  })
+  .await
   {
-    Ok(MaxAge::Unknown) => max_age,
-    Ok(answered) => answered,
+    Ok(max_age) => max_age,
     Err(e) => {
       error!("Device key check task failed | {e:?}");
       max_age
@@ -676,16 +776,22 @@ async fn unrotatable_supervisor(device: &Arc<Device>) {
         };
         if let Some(info) = info {
           warned = true;
-          if let Some(expires_at) = info.expires_at {
-            warn!(
-              "This device's keys expire ({}s after they are added), and this one at {expires_at}, but private_key is not a file (use `file:/path/to/key`), so it cannot rotate: the device loses access then, until it recovers with a recovery key",
-              info.max_age_seconds
-            );
-          }
+          warn_unrotatable_expiry(&info);
         }
       }
       _ = device.shutdown.triggered() => return,
     }
+  }
+}
+
+/// Warns when Core says the live key expires (`info`), for a key
+/// which can't rotate.
+fn warn_unrotatable_expiry(info: &GetDevicePublicKeyInfoResponse) {
+  if let Some(expires_at) = info.expires_at {
+    warn!(
+      "This device's keys expire ({}s after they are added), and this one at {expires_at}, but private_key is not a file (use `file:/path/to/key`), so it cannot rotate: the device loses access then, until it recovers with a recovery key",
+      info.max_age_seconds
+    );
   }
 }
 

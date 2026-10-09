@@ -32,6 +32,7 @@ use crate::api::read;
     // NODE
     read::list_nodes,
     read::get_node,
+    read::get_node_info,
     read::find_node,
     read::find_node_metadata,
     read::find_node_with_path,

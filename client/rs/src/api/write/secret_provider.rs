@@ -23,6 +23,7 @@ use crate::{
   request_body(content = CreateSecretProvider),
   responses(
     (status = 200, description = "The created secret provider", body = CreateSecretProviderResponse),
+    (status = 400, description = "Invalid config (eg. a Vault namespace / mount on another kind, or written with surrounding slashes), or the verification failed", body = mogh_error::Serror),
     (status = 403, description = "Admin only (`token_path` takes a super admin)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
@@ -42,7 +43,7 @@ pub fn create_secret_provider() {}
 /// Core itself), else 400.
 /// Response: [CreateSecretProviderResponse].
 #[typeshare]
-#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
+#[derive(Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[empty_traits(CicadaWriteRequest)]
 #[response(CreateSecretProviderResponse)]
@@ -83,6 +84,28 @@ pub struct CreateSecretProvider {
   /// private key of a signing key of the remote user (base64 PKCS#8
   /// or PEM), and every request is signed.
   pub credential_id: Option<String>,
+  /// Vault kind only (optional; 400 on other kinds): the Vault
+  /// namespace the provider works in, sent as `X-Vault-Namespace`
+  /// with every request, the AppRole login included: eg. `admin`
+  /// on HCP Vault Dedicated, or `admin/team-a`. Absent or empty:
+  /// the root namespace.
+  ///
+  /// Like `kv_mount` and `approle_mount`: written without
+  /// surrounding slashes or whitespace, each segment plain (no `.`,
+  /// `..` or empty segment, no `%`, `?`, `#`, `\` or control
+  /// characters; the namespace in printable ASCII), else 400.
+  pub namespace: Option<String>,
+  /// Vault kind only (optional): the path the KV v2 secrets engine is
+  /// mounted at, for a mount at a nested path, eg. `teams/a`: each
+  /// mapping's `path` is then the location under it. Absent or empty:
+  /// the first segment of each mapping's `path` names the mount
+  /// (`secret/app`).
+  pub kv_mount: Option<String>,
+  /// Vault kind only (optional): the path the AppRole auth method
+  /// is mounted at, starting with `auth/` (400 otherwise), used with
+  /// `credential_id`: Core logs in at `{approle_mount}/login`, eg.
+  /// `auth/team-approle`. Absent or empty: `auth/approle`.
+  pub approle_mount: Option<String>,
   /// The provider credential, stored on the database encrypted
   /// under `encryption_key`: the Vault token (or AppRole secret
   /// id when `credential_id` is set), the Barbican application
@@ -111,6 +134,21 @@ pub struct CreateSecretProvider {
   pub cache_ttl_secs: Option<U64>,
 }
 
+crate::redact::debug_redacting!(CreateSecretProvider {
+  name,
+  kind,
+  endpoint,
+  auth_endpoint,
+  credential_id,
+  namespace,
+  kv_mount,
+  approle_mount,
+  credential: secret,
+  encryption_key,
+  token_path,
+  cache_ttl_secs,
+});
+
 /// Response for [CreateSecretProvider].
 #[typeshare]
 pub type CreateSecretProviderResponse = SecretProviderRecord;
@@ -125,6 +163,7 @@ pub type CreateSecretProviderResponse = SecretProviderRecord;
   request_body(content = UpdateSecretProvider),
   responses(
     (status = 200, description = "The updated secret provider", body = UpdateSecretProviderResponse),
+    (status = 400, description = "Invalid config (eg. a Vault namespace / mount on another kind, or written with surrounding slashes), or a new endpoint without the credential", body = mogh_error::Serror),
     (status = 403, description = "Admin only (some changes take a super admin)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
@@ -154,7 +193,7 @@ pub fn update_secret_provider() {}
 /// before the update is stored, like at create.
 /// Response: [UpdateSecretProviderResponse].
 #[typeshare]
-#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
+#[derive(Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[empty_traits(CicadaWriteRequest)]
 #[response(UpdateSecretProviderResponse)]
@@ -187,6 +226,23 @@ pub struct UpdateSecretProvider {
   /// Barbican requires one); an absent field leaves it unchanged.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub credential_id: Option<String>,
+  /// Vault kind only: update the namespace (see
+  /// [CreateSecretProvider::namespace]'s rules). An empty string
+  /// clears it (the root namespace); an absent field leaves it
+  /// unchanged.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub namespace: Option<String>,
+  /// Vault kind only: update the KV v2 mount path, which each
+  /// mapping's `path` is read under. An empty string clears it (the
+  /// first segment of each mapping's `path` names the mount); an
+  /// absent field leaves it unchanged.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub kv_mount: Option<String>,
+  /// Vault kind only: update the AppRole auth mount path (`auth/`
+  /// included). An empty string clears it (`auth/approle`); an
+  /// absent field leaves it unchanged.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub approle_mount: Option<String>,
   /// Store an inline credential on the database (encrypted under
   /// `encryption_key` when given, else the provider's current
   /// key, else the instance default key), switching the
@@ -215,6 +271,21 @@ pub struct UpdateSecretProvider {
   #[serde(skip_serializing_if = "Option::is_none")]
   pub cache_ttl_secs: Option<U64>,
 }
+
+crate::redact::debug_redacting!(UpdateSecretProvider {
+  id,
+  name,
+  endpoint,
+  auth_endpoint,
+  credential_id,
+  namespace,
+  kv_mount,
+  approle_mount,
+  credential: secret,
+  encryption_key,
+  token_path,
+  cache_ttl_secs,
+});
 
 /// Response for [UpdateSecretProvider].
 #[typeshare]
@@ -315,7 +386,9 @@ pub type RotateSecretProviderEnvelopeKeyResponse =
   request_body(content = TestSecretProvider),
   responses(
     (status = 200, description = "The test result", body = TestSecretProviderResponse),
+    (status = 400, description = "The verification failed: the remote refused, or could not be reached", body = mogh_error::Serror),
     (status = 403, description = "Admin only", body = mogh_error::Serror),
+    (status = 409, description = "The stored credential rests under an encryption key awaiting initialization", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -324,7 +397,9 @@ pub fn test_secret_provider() {}
 /// Test a secret provider against its remote store: verifies the
 /// endpoint and credential authenticate. Use
 /// [crate::api::write::TestSecretMapping] to test a mapping's
-/// remote location. Admin only.
+/// remote location. A failed verification is a 400 (the remote
+/// refused, or could not be reached), a stored credential under an
+/// encryption key awaiting initialization a 409. Admin only.
 /// Response: [TestSecretProviderResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]

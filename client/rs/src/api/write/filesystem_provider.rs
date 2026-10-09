@@ -44,7 +44,7 @@ pub fn create_filesystem_provider() {}
 /// user, and the endpoint must not be this Core itself), else 400.
 /// Response: [CreateFilesystemProviderResponse].
 #[typeshare]
-#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
+#[derive(Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[empty_traits(CicadaWriteRequest)]
 #[response(CreateFilesystemProviderResponse)]
@@ -108,6 +108,17 @@ pub struct CreateFilesystemProvider {
   pub token_path: Option<String>,
 }
 
+crate::redact::debug_redacting!(CreateFilesystemProvider {
+  name,
+  kind,
+  endpoint,
+  credential_id,
+  poll_interval_secs,
+  credential: secret,
+  encryption_key,
+  token_path,
+});
+
 /// Response for [CreateFilesystemProvider].
 #[typeshare]
 pub type CreateFilesystemProviderResponse = FilesystemProviderRecord;
@@ -159,7 +170,7 @@ pub fn update_filesystem_provider() {}
 /// remote before the update is stored, like at create.
 /// Response: [UpdateFilesystemProviderResponse].
 #[typeshare]
-#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
+#[derive(Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[empty_traits(CicadaWriteRequest)]
 #[response(UpdateFilesystemProviderResponse)]
@@ -224,6 +235,18 @@ pub struct UpdateFilesystemProvider {
   #[serde(skip_serializing_if = "Option::is_none")]
   pub clear_credential: Option<bool>,
 }
+
+crate::redact::debug_redacting!(UpdateFilesystemProvider {
+  id,
+  name,
+  endpoint,
+  credential_id,
+  poll_interval_secs,
+  credential: secret,
+  encryption_key,
+  token_path,
+  clear_credential,
+});
 
 /// Response for [UpdateFilesystemProvider].
 #[typeshare]
@@ -361,7 +384,9 @@ pub type RefreshFilesystemProviderResponse = FilesystemProviderRecord;
   request_body(content = TestFilesystemProvider),
   responses(
     (status = 200, description = "The test result", body = TestFilesystemProviderResponse),
+    (status = 400, description = "The verification failed: the remote refused, or could not be reached", body = mogh_error::Serror),
     (status = 403, description = "Admin only", body = mogh_error::Serror),
+    (status = 409, description = "The stored credential rests under an encryption key awaiting initialization", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -372,7 +397,10 @@ pub fn test_filesystem_provider() {}
 /// endpoint, credentials and repository. Cicada: verifies the
 /// endpoint and the credential against the remote Core, and, when
 /// `repo` is given, that the remote filesystem is readable
-/// (`refs` is then empty). Admin only.
+/// (`refs` is then empty). A failed verification is a 400 (the
+/// remote refused, or could not be reached), a stored credential
+/// under an encryption key awaiting initialization a 409. Admin
+/// only.
 /// Response: [TestFilesystemProviderResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]

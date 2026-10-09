@@ -24,21 +24,21 @@ use http::{Method, StatusCode};
 use mogh_error::anyhow::{self, Context as _, anyhow};
 use mogh_error::deserialize_error;
 use serde::{Serialize, de::DeserializeOwned};
-use serde_json::{Value, json};
+use serde_json::value::RawValue;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_tungstenite::tungstenite::{
   Message, client::IntoClientRequest as _,
 };
 
 use crate::{
-  API_TYPE_HEADER,
+  API_TYPE_HEADER, RequestTooLarge,
   api::{
+    RequestBody,
     read::CicadaReadRequest,
     write::CicadaWriteRequest,
     ws::{
       ChangeEvent, CoreWsFrame, DeviceCommand, DeviceWsFrame,
-      WS_CLOSE_PROTOCOL_MISMATCH, WS_PROTOCOL, WsHello, WsRequest,
-      WsWelcome,
+      WS_CLOSE_PROTOCOL_MISMATCH, WS_PROTOCOL, WsHello, WsWelcome,
     },
   },
   request::Signer,
@@ -77,6 +77,11 @@ pub enum WsPush {
   /// Core is about to close the connection (device disabled,
   /// superseded connection, shutdown).
   Kick(String),
+  /// Core applied the repeat [WsHello] with this `seq`
+  /// ([WsWelcome::hello_seq](crate::api::ws::WsWelcome::hello_seq)):
+  /// the connection gets the change events of the mounts it declared
+  /// from here.
+  HelloApplied(u64),
 }
 
 #[derive(Debug, Clone)]
@@ -105,7 +110,7 @@ impl Default for WsConnectOptions {
 }
 
 type Pending =
-  Mutex<HashMap<u64, oneshot::Sender<(StatusCode, Value)>>>;
+  Mutex<HashMap<u64, oneshot::Sender<(StatusCode, Box<RawValue>)>>>;
 
 /// One live websocket session with Core. Cheap to clone; all
 /// clones share the connection.
@@ -113,7 +118,9 @@ type Pending =
 pub struct WsConnection {
   /// Core's answer to the Hello frame.
   pub welcome: WsWelcome,
-  outbound: mpsc::Sender<DeviceWsFrame>,
+  /// Frames for the writer, serialized (and checked against
+  /// [MAX_MESSAGE_BYTES]) by whoever sends them.
+  outbound: mpsc::Sender<String>,
   pending: Arc<Pending>,
   next_id: Arc<AtomicU64>,
   closed: watch::Receiver<bool>,
@@ -129,9 +136,10 @@ impl Signer {
     options: &WsConnectOptions,
   ) -> anyhow::Result<(WsConnection, mpsc::Receiver<WsPush>)> {
     let url = ws_url(&self.address)?;
-    // Bounded on this end too (Core applies the same cap at the
-    // upgrade). An oversized frame would otherwise be rejected
-    // mid-stream and could take the connection down with it.
+    // What this end receives is bounded as on Core (which applies
+    // the same cap at the upgrade). What it sends is checked frame
+    // by frame (frame_text): tungstenite bounds only what comes in,
+    // and Core closes the connection on a message over its cap.
     let config =
       tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
         .max_message_size(Some(MAX_MESSAGE_BYTES))
@@ -142,8 +150,12 @@ impl Signer {
         // signature after: Core takes a timestamp for about a
         // second, which the time to resolve, reach and greet it must
         // not use up.
-        let stream =
-          connect(&url, options.insecure_skip_verify).await?;
+        let stream = connect(
+          &url,
+          options.insecure_skip_verify,
+          &Proxies::from_system(),
+        )
+        .await?;
         let request = self.ws_request(&url)?;
         tokio_tungstenite::client_async_with_config(
           request,
@@ -157,7 +169,7 @@ impl Signer {
       .context("Timed out connecting to the Core websocket")??;
 
     // Handshake: Hello out, Welcome back.
-    let hello = serde_json::to_string(&DeviceWsFrame::Hello(hello))?;
+    let hello = frame_text(&DeviceWsFrame::Hello(hello))?;
     socket
       .send(Message::text(hello))
       .await
@@ -246,13 +258,23 @@ fn ws_url(address: &str) -> anyhow::Result<String> {
   Ok(format!("{scheme}://{}/ws", rest.trim_end_matches('/')))
 }
 
+/// The proxy rules of the http client (reqwest's): `HTTPS_PROXY`
+/// for a `wss` Core, `HTTP_PROXY` for a `ws` one, `ALL_PROXY` for
+/// either, unless `NO_PROXY` names Core (each also lowercase).
+type Proxies = hyper_util::client::proxy::matcher::Matcher;
+
 /// The connection to the host of a websocket url, as
 /// `tokio_tungstenite::connect_async_tls_with_config` opens it: the
 /// TCP connection, and for `wss` the TLS handshake over it. With
 /// `insecure_skip_verify`, Core's certificate is not verified.
+///
+/// Through the proxy `proxies` take for Core's address (the one the
+/// device's http requests to it go through), when there is one: a
+/// tunnel ([tunnel]), the TLS handshake with Core inside it.
 async fn connect(
   url: &str,
   insecure_skip_verify: bool,
+  proxies: &Proxies,
 ) -> anyhow::Result<
   tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
 > {
@@ -270,9 +292,12 @@ async fn connect(
   let port = url
     .port_or_known_default()
     .context("Core websocket url has no port")?;
-  let stream = tokio::net::TcpStream::connect((host, port))
-    .await
-    .context("Failed to connect to the Core websocket")?;
+  let stream = match proxy_for(url.scheme(), host, port, proxies)? {
+    Some(proxy) => tunnel(&proxy, host, port).await?,
+    None => tokio::net::TcpStream::connect((host, port))
+      .await
+      .context("Failed to connect to the Core websocket")?,
+  };
   if url.scheme() != "wss" {
     return Ok(tokio_tungstenite::MaybeTlsStream::Plain(stream));
   }
@@ -291,6 +316,127 @@ async fn connect(
     .await
     .context("Failed to connect to the Core websocket (TLS)")?;
   Ok(tokio_tungstenite::MaybeTlsStream::Rustls(stream))
+}
+
+/// The proxy `proxies` take for the Core at `host:port`, if any: the
+/// one the http client takes for the same address (`https` for
+/// `wss`, `http` for `ws`).
+fn proxy_for(
+  scheme: &str,
+  host: &str,
+  port: u16,
+  proxies: &Proxies,
+) -> anyhow::Result<
+  Option<hyper_util::client::proxy::matcher::Intercept>,
+> {
+  let scheme = if scheme == "wss" { "https" } else { "http" };
+  let host = if host.contains(':') {
+    format!("[{host}]")
+  } else {
+    host.to_string()
+  };
+  let address = format!("{scheme}://{host}:{port}/")
+    .parse::<http::Uri>()
+    .context(
+      "Core websocket url has no address a proxy could take",
+    )?;
+  Ok(proxies.intercept(&address))
+}
+
+/// A connection to `host:port` through the http `proxy`: a `CONNECT`
+/// tunnel, as the http client opens one for an https request through
+/// a proxy (the proxy's credentials, given in its url, as
+/// `Proxy-Authorization`). An `http://` proxy only: one reached over
+/// TLS (`https://`) or socks is refused, saying so.
+async fn tunnel(
+  proxy: &hyper_util::client::proxy::matcher::Intercept,
+  host: &str,
+  port: u16,
+) -> anyhow::Result<tokio::net::TcpStream> {
+  use tokio::io::AsyncWriteExt as _;
+  // Without the credentials, which the matcher took out of it.
+  let uri = proxy.uri();
+  if uri.scheme_str() != Some("http") {
+    anyhow::bail!(
+      "The Core websocket connects through an http:// proxy only, and the proxy for Core's address is {uri}: name Core's host in NO_PROXY, or use the http transport"
+    );
+  }
+  let proxy_host = uri.host().context("The proxy has no host")?;
+  let proxy_host = proxy_host
+    .strip_prefix('[')
+    .and_then(|host| host.strip_suffix(']'))
+    .unwrap_or(proxy_host);
+  let mut stream = tokio::net::TcpStream::connect((
+    proxy_host,
+    uri.port_u16().unwrap_or(80),
+  ))
+  .await
+  .with_context(|| format!("Failed to connect to the proxy {uri}"))?;
+  let authority = if host.contains(':') {
+    format!("[{host}]:{port}")
+  } else {
+    format!("{host}:{port}")
+  };
+  let mut request =
+    format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
+  if let Some(credentials) = proxy.basic_auth() {
+    request.push_str("Proxy-Authorization: ");
+    request.push_str(
+      credentials
+        .to_str()
+        .context("The proxy's credentials are no header value")?,
+    );
+    request.push_str("\r\n");
+  }
+  request.push_str("\r\n");
+  stream
+    .write_all(request.as_bytes())
+    .await
+    .with_context(|| {
+      format!("Failed to ask the proxy {uri} for Core")
+    })?;
+  let status =
+    tunnel_status(&mut stream).await.with_context(|| {
+      format!(
+        "The proxy {uri} gave no answer opening a tunnel to Core"
+      )
+    })?;
+  if !(200..300).contains(&status) {
+    anyhow::bail!(
+      "The proxy {uri} refused to open a tunnel to Core ({status})"
+    );
+  }
+  Ok(stream)
+}
+
+/// The status of a proxy's answer to `CONNECT`, read to the end of
+/// its head and not a byte further: what follows is the tunnel.
+async fn tunnel_status(
+  stream: &mut tokio::net::TcpStream,
+) -> anyhow::Result<u16> {
+  use tokio::io::AsyncReadExt as _;
+  let mut head = Vec::with_capacity(256);
+  while !head.ends_with(b"\r\n\r\n") {
+    anyhow::ensure!(
+      head.len() < 8 * 1024,
+      "Its answer's head is longer than 8 KiB"
+    );
+    let byte =
+      stream.read_u8().await.context("It closed the connection")?;
+    head.push(byte);
+  }
+  let line =
+    head.split(|byte| *byte == b'\n').next().unwrap_or_default();
+  let line = String::from_utf8_lossy(line);
+  let mut parts = line.split_whitespace();
+  match (parts.next(), parts.next().map(str::parse::<u16>)) {
+    (Some(version), Some(Ok(status)))
+      if version.starts_with("HTTP/1.") =>
+    {
+      Ok(status)
+    }
+    _ => anyhow::bail!("Its answer is no http response"),
+  }
 }
 
 /// The TLS configuration of the websocket: the root certificates of
@@ -325,10 +471,10 @@ fn tls_config() -> anyhow::Result<Arc<rustls::ClientConfig>> {
   Ok(CONFIG.get_or_init(|| config).clone())
 }
 
-/// The crypto provider the host installed
-/// (`device::install_crypto_provider`), or the one this crate is
-/// built with. Asking rustls for its default panics when a process
-/// has none.
+/// The crypto provider the process installed (its host's choice, or
+/// `device::install_crypto_provider`), or the one this crate is
+/// built with: nothing is installed for it. Asking rustls for its
+/// default panics when a process has none.
 fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
   rustls::crypto::CryptoProvider::get_default()
     .cloned()
@@ -454,14 +600,16 @@ impl WsConnection {
 
   /// Sends an updated Hello (mount declaration): Core replaces
   /// the connection's mounts and re-resolves its event
-  /// subscriptions.
+  /// subscriptions. One over [MAX_MESSAGE_BYTES] is not sent
+  /// ([RequestTooLarge]).
   pub async fn send_hello(
     &self,
     hello: WsHello,
   ) -> anyhow::Result<()> {
+    let text = frame_text(&DeviceWsFrame::Hello(hello))?;
     self
       .outbound
-      .send(DeviceWsFrame::Hello(hello))
+      .send(text)
       .await
       .map_err(|_| WsDisconnected.into())
   }
@@ -504,6 +652,11 @@ impl WsConnection {
     self.request(true, T::req_type(), request).await
   }
 
+  /// A request over the socket, its frame serialized once, straight
+  /// from `request` (never a JSON tree, nor a copy of its text per
+  /// layer of the frame), and refused unsent when it is over
+  /// [MAX_MESSAGE_BYTES] ([RequestTooLarge]): Core would close the
+  /// connection on it, failing every request in flight.
   async fn request<R: DeserializeOwned>(
     &self,
     write: bool,
@@ -511,6 +664,17 @@ impl WsConnection {
     request: impl Serialize,
   ) -> anyhow::Result<R> {
     let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+    let frame = frame_text(&RequestFrame {
+      msg: if write { "Write" } else { "Read" },
+      body: RequestFrameBody {
+        id,
+        request: RequestBody {
+          r#type: req_type,
+          params: request,
+        },
+        traceparent: crate::current_traceparent(),
+      },
+    })?;
     let (tx, rx) = oneshot::channel();
     {
       let mut pending =
@@ -524,19 +688,6 @@ impl WsConnection {
       }
       pending.insert(id, tx);
     }
-    let frame = WsRequest {
-      id,
-      request: json!({
-        "type": req_type,
-        "params": request,
-      }),
-      traceparent: crate::current_traceparent(),
-    };
-    let frame = if write {
-      DeviceWsFrame::Write(frame)
-    } else {
-      DeviceWsFrame::Read(frame)
-    };
     if self.outbound.send(frame).await.is_err() {
       self
         .pending
@@ -551,18 +702,158 @@ impl WsConnection {
       Ok(response) => response,
       Err(_) => return Err(WsDisconnected.into()),
     };
-    if status.is_success() {
-      serde_json::from_value(body)
-        .map_err(|e| anyhow!("{e:#?}").context(status))
-    } else {
-      Err(
-        deserialize_error(
-          serde_json::to_string(&body).unwrap_or_default(),
-        )
-        .context(status),
-      )
-    }
+    // As the http transport reads one (a refused success body's
+    // values are redacted from the error).
+    mogh_auth_client::request::parse_response(
+      status,
+      body.get().as_bytes(),
+    )
   }
+}
+
+/// A frame Core pushed, parsed so that what a newer Core adds (see
+/// [WS_PROTOCOL]) loses this device nothing it knows: a change event
+/// of a kind it doesn't know is taken for
+/// [ChangeEvent::AllChanged] (resync everything, rather than miss a
+/// change), the known events of the batch kept; a command or frame
+/// kind it doesn't know is skipped (`None` for a frame). Each is
+/// warned about, once per kind. An error is a frame which is no
+/// frame at all, or one of a known kind which doesn't parse.
+fn pushed_frame(
+  text: &str,
+) -> serde_json::Result<Option<CoreWsFrame>> {
+  use crate::api::ws::{WsCommand, WsEvents};
+  use serde::Deserialize;
+  #[derive(Deserialize)]
+  struct Frame<'a> {
+    msg: &'a str,
+    #[serde(borrow)]
+    body: &'a RawValue,
+  }
+  #[derive(Deserialize)]
+  struct Events<'a> {
+    #[serde(borrow)]
+    events: Vec<&'a RawValue>,
+  }
+  #[derive(Deserialize)]
+  struct Command<'a> {
+    #[serde(borrow)]
+    command: &'a RawValue,
+  }
+  let Frame { msg, body } = serde_json::from_str(text)?;
+  let body = body.get();
+  Ok(Some(match msg {
+    "Welcome" => CoreWsFrame::Welcome(serde_json::from_str(body)?),
+    "Response" => CoreWsFrame::Response(serde_json::from_str(body)?),
+    "Kick" => CoreWsFrame::Kick(serde_json::from_str(body)?),
+    "Event" => {
+      let Events { events } = serde_json::from_str(body)?;
+      let mut known = Vec::with_capacity(events.len());
+      for event in events {
+        match serde_json::from_str::<ChangeEvent>(event.get()) {
+          Ok(event) => known.push(event),
+          Err(_) => {
+            warn_unknown("change event", event.get());
+            if !known.contains(&ChangeEvent::AllChanged) {
+              known.push(ChangeEvent::AllChanged);
+            }
+          }
+        }
+      }
+      CoreWsFrame::Event(WsEvents { events: known })
+    }
+    "Command" => {
+      let Command { command } = serde_json::from_str(body)?;
+      match serde_json::from_str::<DeviceCommand>(command.get()) {
+        Ok(command) => CoreWsFrame::Command(WsCommand { command }),
+        Err(_) => {
+          warn_unknown("command", command.get());
+          return Ok(None);
+        }
+      }
+    }
+    msg => {
+      warn_unknown(
+        "frame",
+        &serde_json::json!({ "type": msg }).to_string(),
+      );
+      return Ok(None);
+    }
+  }))
+}
+
+/// Warns about a pushed `what` (its `{ "type": .. }` in `item`) this
+/// device doesn't know, once per process per kind: a newer Core
+/// sends it on every occasion.
+fn warn_unknown(what: &str, item: &str) {
+  #[derive(serde::Deserialize)]
+  struct Tagged {
+    r#type: String,
+  }
+  static WARNED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+  let kind = serde_json::from_str::<Tagged>(item)
+    .map(|tagged| tagged.r#type)
+    .unwrap_or_default();
+  // Shown escaped and cut: it comes from the wire.
+  let kind = kind.chars().take(64).collect::<String>();
+  let key = format!("{what} {kind}");
+  {
+    let mut warned = WARNED.lock().unwrap_or_else(|e| e.into_inner());
+    if warned.contains(&key) || warned.len() >= 64 {
+      tracing::debug!(
+        "Core pushed a {what} this device doesn't know: {}",
+        kind.escape_debug()
+      );
+      return;
+    }
+    warned.push(key);
+  }
+  let taken = match what {
+    "change event" => "taken for a change of everything (a resync)",
+    _ => "skipped",
+  };
+  tracing::warn!(
+    "Core pushed a {what} this device doesn't know ({}), {taken} | Core is newer than this device: update it",
+    kind.escape_debug()
+  );
+}
+
+/// A request frame, [DeviceWsFrame::Read] / [DeviceWsFrame::Write]
+/// of a [WsRequest](crate::api::ws::WsRequest), as its fields
+/// serialize: built from the request's params, so the frame's text
+/// is the one copy of them made.
+#[derive(Serialize)]
+struct RequestFrame<'a, P> {
+  /// `Read` or `Write`.
+  msg: &'static str,
+  body: RequestFrameBody<'a, P>,
+}
+
+/// The [WsRequest](crate::api::ws::WsRequest) of a [RequestFrame].
+#[derive(Serialize)]
+struct RequestFrameBody<'a, P> {
+  id: u64,
+  request: RequestBody<'a, P>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  traceparent: Option<String>,
+}
+
+/// The text of a frame to send, refused when it is over
+/// [MAX_MESSAGE_BYTES] ([RequestTooLarge]).
+fn frame_text(frame: &impl Serialize) -> anyhow::Result<String> {
+  let text = serde_json::to_string(frame)
+    .context("Failed to serialize the request")?;
+  if text.len() > MAX_MESSAGE_BYTES {
+    return Err(
+      RequestTooLarge {
+        size: text.len(),
+        limit: MAX_MESSAGE_BYTES,
+        websocket: true,
+      }
+      .into(),
+    );
+  }
+  Ok(text)
 }
 
 type WsStream = futures_util::stream::SplitStream<
@@ -605,8 +896,8 @@ async fn read_loop(
     };
     match message {
       Message::Text(text) => {
-        match serde_json::from_str::<CoreWsFrame>(&text) {
-          Ok(CoreWsFrame::Response(response)) => {
+        match pushed_frame(&text) {
+          Ok(Some(CoreWsFrame::Response(response))) => {
             let tx = {
               let mut pending =
                 pending.lock().expect("ws pending lock poisoned");
@@ -622,19 +913,26 @@ async fn read_loop(
               let _ = tx.send((status, response.body));
             }
           }
-          Ok(CoreWsFrame::Event(events)) => {
+          Ok(Some(CoreWsFrame::Event(events))) => {
             let _ = push.send(WsPush::Events(events.events)).await;
           }
-          Ok(CoreWsFrame::Command(command)) => {
+          Ok(Some(CoreWsFrame::Command(command))) => {
             let _ = push.send(WsPush::Command(command.command)).await;
           }
-          Ok(CoreWsFrame::Kick(kick)) => {
+          Ok(Some(CoreWsFrame::Kick(kick))) => {
             let _ = push.send(WsPush::Kick(kick.reason)).await;
           }
-          // A repeat Welcome (or unknown frame) is ignored.
-          Ok(CoreWsFrame::Welcome(_)) => {}
+          // A repeat Welcome acknowledges a repeat Hello.
+          Ok(Some(CoreWsFrame::Welcome(welcome))) => {
+            if let Some(seq) = welcome.hello_seq {
+              let _ = push.send(WsPush::HelloApplied(seq)).await;
+            }
+          }
+          // A frame of a newer Core this device doesn't know (warned
+          // about).
+          Ok(None) => {}
           Err(e) => {
-            tracing::debug!("Unparseable core ws frame: {e}");
+            tracing::warn!("Unparseable Core websocket frame | {e}");
           }
         }
       }
@@ -654,7 +952,7 @@ async fn read_loop(
 
 async fn write_loop(
   mut sink: WsSink,
-  mut outbound: mpsc::Receiver<DeviceWsFrame>,
+  mut outbound: mpsc::Receiver<String>,
   closed: Arc<watch::Sender<bool>>,
 ) {
   let mut closed_rx = closed.subscribe();
@@ -666,15 +964,7 @@ async fn write_loop(
         }
       }
       frame = outbound.recv() => {
-        let Some(frame) = frame else { break };
-        let text = match serde_json::to_string(&frame) {
-          Ok(text) => text,
-          // Unreachable: protocol frames always serialize.
-          Err(e) => {
-            tracing::error!("Failed to serialize ws frame: {e:?}");
-            continue;
-          }
-        };
+        let Some(text) = frame else { break };
         if sink.send(Message::text(text)).await.is_err() {
           break;
         }
@@ -811,6 +1101,71 @@ mod tests {
     .unwrap();
   }
 
+  /// What a newer Core adds to the frames it pushes loses the
+  /// device nothing it knows: an unknown change event is taken for
+  /// a change of everything, the batch's known events kept; an
+  /// unknown command or frame kind is skipped. Never the whole
+  /// batch dropped.
+  #[test]
+  fn unknown_pushes_are_read_tolerantly() {
+    let events = |text: &str| match pushed_frame(text).unwrap() {
+      Some(CoreWsFrame::Event(events)) => events.events,
+      other => panic!("not events: {other:?}"),
+    };
+    let fs = crate::entities::filesystem::FilesystemId("fs".into());
+    assert_eq!(
+      events(
+        r#"{"msg":"Event","body":{"events":[
+          {"type":"FilesystemChanged","params":{"id":"fs"}},
+          {"type":"SecretMappingsChanged","params":{"ids":["m"]}},
+          {"type":"AnotherOne"},
+          {"type":"EnvironmentsChanged","params":{"ids":[]}}
+        ]}}"#
+      ),
+      [
+        ChangeEvent::FilesystemChanged { id: fs.clone() },
+        ChangeEvent::AllChanged,
+        ChangeEvent::EnvironmentsChanged { ids: Vec::new() },
+      ]
+    );
+    // Known ones alone stay as they are.
+    assert_eq!(
+      events(
+        r#"{"msg":"Event","body":{"events":[{"type":"FilesystemChanged","params":{"id":"fs"}}]}}"#
+      ),
+      [ChangeEvent::FilesystemChanged { id: fs }]
+    );
+    assert!(matches!(
+      pushed_frame(
+        r#"{"msg":"Command","body":{"command":{"type":"ForceSync","params":{}}}}"#
+      ),
+      Ok(Some(CoreWsFrame::Command(_)))
+    ));
+    assert!(matches!(
+      pushed_frame(
+        r#"{"msg":"Command","body":{"command":{"type":"Reboot","params":{}}}}"#
+      ),
+      Ok(None)
+    ));
+    assert!(matches!(
+      pushed_frame(r#"{"body":{"x":1},"msg":"Telemetry"}"#),
+      Ok(None)
+    ));
+    // The known kinds parse as they did, in any key order.
+    assert!(matches!(
+      pushed_frame(r#"{"body":{"reason":"bye"},"msg":"Kick"}"#),
+      Ok(Some(CoreWsFrame::Kick(_)))
+    ));
+    for broken in [
+      "not json",
+      r#"{"msg":"Kick"}"#,
+      r#"{"msg":"Event","body":{"events":7}}"#,
+      r#"{"msg":"Response","body":{"id":"x"}}"#,
+    ] {
+      assert!(pushed_frame(broken).is_err(), "{broken}");
+    }
+  }
+
   #[test]
   fn ws_url_derives_scheme_and_path() {
     assert_eq!(
@@ -847,7 +1202,7 @@ mod connection_tests {
   use crate::CicadaClient;
   use crate::api::{
     read::GetVersion,
-    ws::{WsEvents, WsResponse},
+    ws::{WsEvents, WsRequest, WsResponse},
   };
   use crate::entities::{ClientType, device::DeviceId};
 
@@ -879,6 +1234,7 @@ mod connection_tests {
         protocol: WS_PROTOCOL,
         version: "test".into(),
         device_id: DeviceId("dev_test".into()),
+        hello_seq: None,
       });
       socket
         .send(Message::text(serde_json::to_string(&welcome).unwrap()))
@@ -906,6 +1262,7 @@ mod connection_tests {
           version: "test".into(),
           agent: None,
           mounts: Vec::new(),
+          seq: None,
         },
         &WsConnectOptions::default(),
       )
@@ -930,8 +1287,9 @@ mod connection_tests {
     socket: &mut ServerSocket,
     id: u64,
     status: u16,
-    body: Value,
+    body: serde_json::Value,
   ) {
+    let body = serde_json::value::to_raw_value(&body).unwrap();
     let frame =
       CoreWsFrame::Response(WsResponse { id, status, body });
     socket
@@ -944,7 +1302,11 @@ mod connection_tests {
   async fn round_trips_a_typed_read() {
     let (conn, _push) = serve(|mut socket| async move {
       let request = next_read(&mut socket).await;
-      assert_eq!(request.request["type"], "GetVersion");
+      // Sent as the tagged body, its type first.
+      assert_eq!(
+        request.request.get(),
+        r#"{"type":"GetVersion","params":{}}"#
+      );
       respond(
         &mut socket,
         request.id,
@@ -956,6 +1318,82 @@ mod connection_tests {
     .await;
     let response = conn.read(GetVersion {}).await.unwrap();
     assert_eq!(response.version, "9.9.9");
+  }
+
+  /// A request whose frame is over the message cap is refused
+  /// unsent: Core would close the connection on it. The connection
+  /// stays up, and the next request goes through.
+  #[tokio::test]
+  async fn an_oversized_request_is_not_sent() {
+    let (conn, _push) = serve(|mut socket| async move {
+      let request = next_read(&mut socket).await;
+      // The first frame which arrives is the next request's.
+      assert_eq!(
+        request.request.get(),
+        r#"{"type":"GetVersion","params":{}}"#
+      );
+      respond(
+        &mut socket,
+        request.id,
+        200,
+        json!({ "version": "9.9.9" }),
+      )
+      .await;
+    })
+    .await;
+    let e = conn
+      .read(crate::api::read::GetEnvironmentEnvFile {
+        environments: vec!["e".repeat(MAX_MESSAGE_BYTES)],
+        local_only: false,
+      })
+      .await
+      .unwrap_err();
+    let too_large = e.downcast_ref::<RequestTooLarge>().unwrap();
+    assert!(too_large.websocket);
+    assert!(too_large.size > MAX_MESSAGE_BYTES, "{e:#}");
+    // No status: over the websocket a 413 is Core's answer to a
+    // request it handled.
+    assert!(e.downcast_ref::<StatusCode>().is_none());
+    assert!(!conn.is_closed());
+    let response = conn.read(GetVersion {}).await.unwrap();
+    assert_eq!(response.version, "9.9.9");
+  }
+
+  /// A request frame is the text of the [DeviceWsFrame] it stands
+  /// for, which Core parses.
+  #[test]
+  fn request_frames_are_device_frames() {
+    for (write, traceparent) in
+      [(false, None), (true, Some(String::from("00-trace")))]
+    {
+      let params = json!({ "id": "n", "data": "x\"y" });
+      let request = crate::api::ws::WsRequest::new(
+        7,
+        "UpdateNodeData",
+        &params,
+        traceparent.clone(),
+      )
+      .unwrap();
+      let frame = if write {
+        DeviceWsFrame::Write(request)
+      } else {
+        DeviceWsFrame::Read(request)
+      };
+      let sent = frame_text(&RequestFrame {
+        msg: if write { "Write" } else { "Read" },
+        body: RequestFrameBody {
+          id: 7,
+          request: RequestBody {
+            r#type: "UpdateNodeData",
+            params: &params,
+          },
+          traceparent,
+        },
+      })
+      .unwrap();
+      assert_eq!(sent, serde_json::to_string(&frame).unwrap());
+      assert!(DeviceWsFrame::from_text(&sent).is_ok());
+    }
   }
 
   #[tokio::test]
@@ -1052,7 +1490,7 @@ mod connection_tests {
   /// never wait for an answer nobody will deliver.
   #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
   async fn a_request_racing_the_disconnect_fails_at_once() {
-    let (outbound, _outbound_rx) = mpsc::channel(64);
+    let (outbound, _outbound_rx) = mpsc::channel::<String>(64);
     let (closed_tx, closed) = watch::channel(false);
     let closed_tx = Arc::new(closed_tx);
     let conn = WsConnection {
@@ -1060,6 +1498,7 @@ mod connection_tests {
         protocol: WS_PROTOCOL,
         version: "test".into(),
         device_id: DeviceId("dev_test".into()),
+        hello_seq: None,
       },
       outbound,
       pending: Default::default(),
@@ -1087,6 +1526,130 @@ mod connection_tests {
       .unwrap()
       .unwrap_err();
     assert!(err.downcast_ref::<WsDisconnected>().is_some());
+  }
+
+  /// An http proxy for one connection: reads its `CONNECT`, hands
+  /// its head over, answers `status_line`, and for a 200 pipes the
+  /// tunnel to `target`.
+  async fn proxy(
+    target: std::net::SocketAddr,
+    status_line: &'static str,
+  ) -> (std::net::SocketAddr, oneshot::Receiver<String>) {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let listener =
+      tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (tx, rx) = oneshot::channel();
+    tokio::spawn(async move {
+      let (mut client, _) = listener.accept().await.unwrap();
+      let mut head = Vec::new();
+      while !head.ends_with(b"\r\n\r\n") {
+        head.push(client.read_u8().await.unwrap());
+      }
+      let _ = tx.send(String::from_utf8(head).unwrap());
+      client
+        .write_all(format!("{status_line}\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+      if status_line.contains(" 200 ") {
+        let mut core =
+          tokio::net::TcpStream::connect(target).await.unwrap();
+        let _ =
+          tokio::io::copy_bidirectional(&mut client, &mut core).await;
+      }
+    });
+    (address, rx)
+  }
+
+  /// The websocket reaches Core through the proxy the http client
+  /// takes for it (`HTTP_PROXY` / `HTTPS_PROXY`, the credentials in
+  /// its url sent as `Proxy-Authorization`), and straight when
+  /// `NO_PROXY` names Core. A proxy which refuses is an error naming
+  /// its answer, never its credentials; one which is no http:// proxy
+  /// is refused, saying so.
+  #[tokio::test]
+  async fn the_websocket_goes_through_the_http_clients_proxy() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    // A Core which echoes what it gets.
+    let core =
+      tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let core_address = core.local_addr().unwrap();
+    tokio::spawn(async move {
+      loop {
+        let (mut stream, _) = core.accept().await.unwrap();
+        tokio::spawn(async move {
+          let (mut read, mut write) = stream.split();
+          let _ = tokio::io::copy(&mut read, &mut write).await;
+        });
+      }
+    });
+    let url = format!("ws://{core_address}/ws");
+    let echoes = |stream: tokio_tungstenite::MaybeTlsStream<
+      tokio::net::TcpStream,
+    >| async move {
+      let tokio_tungstenite::MaybeTlsStream::Plain(mut stream) =
+        stream
+      else {
+        panic!("not a plain stream");
+      };
+      stream.write_all(b"ping").await.unwrap();
+      let mut answer = [0; 4];
+      stream.read_exact(&mut answer).await.unwrap();
+      assert_eq!(&answer, b"ping");
+    };
+
+    let (proxy_address, head) =
+      proxy(core_address, "HTTP/1.1 200 Connection established")
+        .await;
+    let proxies = Proxies::builder()
+      .http(format!("http://user:p%40ss@{proxy_address}"))
+      .build();
+    echoes(connect(&url, false, &proxies).await.unwrap()).await;
+    let head = head.await.unwrap();
+    assert!(
+      head
+        .starts_with(&format!("CONNECT {core_address} HTTP/1.1\r\n")),
+      "{head}"
+    );
+    // `user:p@ss`, percent-decoded as the http client sends it.
+    assert!(
+      head.contains("Proxy-Authorization: Basic dXNlcjpwQHNz\r\n"),
+      "{head}"
+    );
+
+    // NO_PROXY names Core: straight there.
+    let direct = Proxies::builder()
+      .http("http://127.0.0.1:1")
+      .no("127.0.0.1")
+      .build();
+    echoes(connect(&url, false, &direct).await.unwrap()).await;
+
+    // A refusal names the answer, not the credentials.
+    let (proxy_address, _head) = proxy(
+      core_address,
+      "HTTP/1.1 407 Proxy Authentication Required",
+    )
+    .await;
+    let refusing = Proxies::builder()
+      .http(format!("http://user:hunter2@{proxy_address}"))
+      .build();
+    let e = format!(
+      "{:#}",
+      connect(&url, false, &refusing).await.err().unwrap()
+    );
+    assert!(e.contains("(407)"), "{e}");
+    assert!(!e.contains("hunter2"), "{e}");
+
+    // A socks (or https://) proxy is not one the websocket takes.
+    let socks = Proxies::builder()
+      .http("socks5://user:hunter2@127.0.0.1:1")
+      .build();
+    let e = format!(
+      "{:#}",
+      connect(&url, false, &socks).await.err().unwrap()
+    );
+    assert!(e.contains("http:// proxy only"), "{e}");
+    assert!(!e.contains("hunter2"), "{e}");
   }
 
   /// A self signed certificate for `localhost` / `127.0.0.1` and its
@@ -1177,6 +1740,7 @@ EIGxcQhzx5XaEDl5fLIR9qPpBQ==
         protocol: WS_PROTOCOL,
         version: "test".into(),
         device_id: DeviceId("dev_test".into()),
+        hello_seq: None,
       });
       socket
         .send(Message::text(serde_json::to_string(&welcome).unwrap()))
@@ -1208,6 +1772,7 @@ EIGxcQhzx5XaEDl5fLIR9qPpBQ==
       version: "test".into(),
       agent: None,
       mounts: Vec::new(),
+      seq: None,
     };
     (client, hello)
   }

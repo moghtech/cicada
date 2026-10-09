@@ -41,6 +41,8 @@ pub fn list_environments() {}
 pub struct ListEnvironments {
   /// Only list entries whose path contains every term as a
   /// case insensitive substring. Empty: no path filter.
+  /// At most 10 terms of at most 256 characters each: more is a
+  /// 400.
   #[serde(default)]
   pub terms: Vec<String>,
   /// Only list the children of this environment (id or path).
@@ -128,6 +130,8 @@ pub fn list_archived_environments() {}
 pub struct ListArchivedEnvironments {
   /// Only list entries whose path contains every term as a
   /// case insensitive substring. Empty: no path filter.
+  /// At most 10 terms of at most 256 characters each: more is a
+  /// 400.
   #[serde(default)]
   pub terms: Vec<String>,
   /// Paginate, with `limit` items per page. Default: `30`.

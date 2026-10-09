@@ -1,4 +1,4 @@
-use std::{path::PathBuf, sync::OnceLock};
+use std::sync::OnceLock;
 
 use mogh_auth_client::config::{
   NamedOauthConfig, OidcConfig, TokenExchangeConfig, TrustedIssuer,
@@ -8,291 +8,21 @@ use serde::Deserialize;
 
 use crate::entities::{
   Timelength,
-  config::{EnvAlias, logger::LogConfig, sanitize_address},
+  config::{logger::LogConfig, sanitize_address},
 };
-
-/// # Cicada Core Environment Variables
-///
-/// You can override any fields of the [CoreConfig] by passing the associated
-/// environment variable. The variables should be passed in the traditional `UPPER_SNAKE_CASE` format,
-/// although the lower case format can still be parsed.
-///
-/// *Note.* The Cicada Core docker image includes the default core configuration found at
-/// [https://github.com/moghtech/cicada/blob/main/config/core.config.toml](https://github.com/moghtech/cicada/blob/main/config/core.config.toml).
-/// To configure the core api, you can either mount your own custom configuration file to
-/// `/config/config.toml` inside the container,
-/// or simply override whichever fields you need using the environment.
-///
-/// The logging variables (`CICADA_LOGGING_*`, `CICADA_PRETTY_STARTUP_CONFIG`,
-/// `CICADA_UNSAFE_UNSANITIZED_STARTUP_CONFIG`) are read into [LogEnv](super::logger::LogEnv), the same
-/// for Core and Periphery.
-#[derive(Debug, Clone, Deserialize)]
-pub struct Env {
-  /// Specify a custom config path for the core config toml.
-  /// Default: `/config`
-  #[serde(
-    default = "default_core_config_paths",
-    alias = "cicada_config_path"
-  )]
-  pub cicada_config_paths: Vec<PathBuf>,
-  /// If specifying folders, use this to narrow down which
-  /// files will be matched to parse into the final [CoreConfig].
-  /// Only files inside the folders which have names containing a keywords
-  /// provided to `config_keywords` will be included.
-  /// Keywords support wildcard matching syntax.
-  #[serde(
-    default = "super::default_config_keywords",
-    alias = "cicada_config_keyword"
-  )]
-  pub cicada_config_keywords: Vec<String>,
-  /// Will merge nested config objects across multiple
-  /// config files. Default: `true`
-  #[serde(default = "super::default_merge_nested_config")]
-  pub cicada_merge_nested_config: bool,
-  /// Will extend config arrays across multiple config files.
-  /// Default: `true`
-  #[serde(default = "super::default_extend_config_arrays")]
-  pub cicada_extend_config_arrays: bool,
-  /// Print some extra logs on startup to debug config loading issues.
-  #[serde(default)]
-  pub cicada_config_debug: bool,
-
-  /// Override `title`
-  pub cicada_title: Option<String>,
-  /// Override `host`
-  pub cicada_host: Option<String>,
-  /// Override `extra_hosts` (comma separated)
-  pub cicada_extra_hosts: Option<Vec<String>>,
-  /// Override `port`
-  pub cicada_port: Option<u16>,
-  /// Override `bind_ip`
-  pub cicada_bind_ip: Option<String>,
-
-  /// Override `jwt_secret`
-  pub cicada_jwt_secret: Option<String>,
-  /// Override `jwt_secret` from file
-  pub cicada_jwt_secret_file: Option<PathBuf>,
-  /// Override `jwt_ttl`
-  pub cicada_jwt_ttl: Option<Timelength>,
-
-  /// Override `database.uri`
-  pub cicada_database_uri: Option<String>,
-  /// Override `database.uri` with file
-  pub cicada_database_uri_file: Option<PathBuf>,
-  /// Override `database.username`
-  pub cicada_database_username: Option<String>,
-  /// Override `database.username` with file
-  pub cicada_database_username_file: Option<PathBuf>,
-  /// Override `database.password`
-  pub cicada_database_password: Option<String>,
-  /// Override `database.password` with file
-  pub cicada_database_password_file: Option<PathBuf>,
-  /// Override `database.db_name`
-  pub cicada_database_db_name: Option<String>,
-  /// Override `database.max_connections`
-  pub cicada_database_max_connections: Option<u32>,
-  /// Override `database.statement_timeout_secs`
-  pub cicada_database_statement_timeout_secs: Option<u64>,
-
-  /// Override `local_auth`
-  pub cicada_local_auth: Option<bool>,
-  /// Override `init_admin_username`
-  pub cicada_init_admin_username: Option<String>,
-  /// Override `init_admin_username` from file
-  pub cicada_init_admin_username_file: Option<PathBuf>,
-  /// Override `init_admin_password`
-  pub cicada_init_admin_password: Option<String>,
-  /// Override `init_admin_password` from file
-  pub cicada_init_admin_password_file: Option<PathBuf>,
-  /// Override `disable_user_registration`
-  pub cicada_disable_user_registration: Option<bool>,
-  /// Override `reauthentication_window_seconds`
-  pub cicada_reauthentication_window_seconds: Option<u64>,
-  /// Override `signed_request_timestamp_tolerance_ms`
-  pub cicada_signed_request_timestamp_tolerance_ms: Option<u64>,
-  /// Override `enable_new_users`
-  pub cicada_enable_new_users: Option<bool>,
-  /// Override `lock_login_credentials_for`
-  pub cicada_lock_login_credentials_for: Option<Vec<String>>,
-
-  /// Override `oidc.enabled`
-  pub cicada_oidc_enabled: Option<bool>,
-  /// Override `oidc.provider`
-  pub cicada_oidc_provider: Option<String>,
-  /// Override `oidc.redirect_host`
-  pub cicada_oidc_redirect_host: Option<String>,
-  /// Override `oidc.client_id`
-  pub cicada_oidc_client_id: Option<String>,
-  /// Override `oidc.client_id` from file
-  pub cicada_oidc_client_id_file: Option<PathBuf>,
-  /// Override `oidc.client_secret`
-  pub cicada_oidc_client_secret: Option<String>,
-  /// Override `oidc.client_secret` from file
-  pub cicada_oidc_client_secret_file: Option<PathBuf>,
-  /// Override `oidc.use_full_email`
-  pub cicada_oidc_use_full_email: Option<bool>,
-  /// Override `oidc.additional_audiences`
-  pub cicada_oidc_additional_audiences: Option<Vec<String>>,
-  /// Override `oidc.additional_audiences` from file
-  pub cicada_oidc_additional_audiences_file: Option<PathBuf>,
-  /// Override `oidc.auto_redirect`
-  pub cicada_oidc_auto_redirect: Option<bool>,
-  /// Override `oidc.additional_scopes`
-  pub cicada_oidc_additional_scopes: Option<Vec<String>>,
-  /// Override `oidc.groups_claim`
-  pub cicada_oidc_groups_claim: Option<String>,
-  /// Override `oidc.allowed_groups`
-  pub cicada_oidc_allowed_groups: Option<Vec<String>>,
-  /// Override `oidc.admin_groups`
-  pub cicada_oidc_admin_groups: Option<Vec<String>>,
-  /// Override `oidc_token_exchange.enabled`
-  pub cicada_oidc_token_exchange_enabled: Option<bool>,
-  /// Override `oidc_token_exchange.audiences`
-  pub cicada_oidc_token_exchange_audiences: Option<Vec<String>>,
-  /// Override `oidc_token_exchange.max_token_age_secs`
-  pub cicada_oidc_token_exchange_max_token_age_secs: Option<u64>,
-
-  /// Override `github_oauth.enabled`
-  pub cicada_github_oauth_enabled: Option<bool>,
-  /// Override `github_oauth.client_id` (alias `CICADA_GITHUB_OAUTH_ID`)
-  #[serde(alias = "cicada_github_oauth_id")]
-  pub cicada_github_oauth_client_id: Option<String>,
-  /// Override `github_oauth.client_id` from file (alias `CICADA_GITHUB_OAUTH_ID_FILE`)
-  #[serde(alias = "cicada_github_oauth_id_file")]
-  pub cicada_github_oauth_client_id_file: Option<PathBuf>,
-  /// Override `github_oauth.client_secret` (alias `CICADA_GITHUB_OAUTH_SECRET`)
-  #[serde(alias = "cicada_github_oauth_secret")]
-  pub cicada_github_oauth_client_secret: Option<String>,
-  /// Override `github_oauth.client_secret` from file (alias `CICADA_GITHUB_OAUTH_SECRET_FILE`)
-  #[serde(alias = "cicada_github_oauth_secret_file")]
-  pub cicada_github_oauth_client_secret_file: Option<PathBuf>,
-
-  /// Override `google_oauth.enabled`
-  pub cicada_google_oauth_enabled: Option<bool>,
-  /// Override `google_oauth.client_id` (alias `CICADA_GOOGLE_OAUTH_ID`)
-  #[serde(alias = "cicada_google_oauth_id")]
-  pub cicada_google_oauth_client_id: Option<String>,
-  /// Override `google_oauth.client_id` from file (alias `CICADA_GOOGLE_OAUTH_ID_FILE`)
-  #[serde(alias = "cicada_google_oauth_id_file")]
-  pub cicada_google_oauth_client_id_file: Option<PathBuf>,
-  /// Override `google_oauth.client_secret` (alias `CICADA_GOOGLE_OAUTH_SECRET`)
-  #[serde(alias = "cicada_google_oauth_secret")]
-  pub cicada_google_oauth_client_secret: Option<String>,
-  /// Override `google_oauth.client_secret` from file (alias `CICADA_GOOGLE_OAUTH_SECRET_FILE`)
-  #[serde(alias = "cicada_google_oauth_secret_file")]
-  pub cicada_google_oauth_client_secret_file: Option<PathBuf>,
-  /// Override `google_oauth_token_exchange.enabled`
-  pub cicada_google_oauth_token_exchange_enabled: Option<bool>,
-  /// Override `google_oauth_token_exchange.audiences`
-  pub cicada_google_oauth_token_exchange_audiences:
-    Option<Vec<String>>,
-  /// Override `google_oauth_token_exchange.max_token_age_secs`
-  pub cicada_google_oauth_token_exchange_max_token_age_secs:
-    Option<u64>,
-
-  /// Override `auth_rate_limit_disabled`
-  pub cicada_auth_rate_limit_disabled: Option<bool>,
-  /// Override `auth_rate_limit_max_attempts`
-  pub cicada_auth_rate_limit_max_attempts: Option<u16>,
-  /// Override `auth_rate_limit_window_seconds`
-  pub cicada_auth_rate_limit_window_seconds: Option<u64>,
-  /// Override `trusted_proxies`
-  pub cicada_trusted_proxies: Option<Vec<String>>,
-  /// Override `header_read_timeout_secs`
-  pub cicada_header_read_timeout_secs: Option<u64>,
-
-  /// Override `cors_allowed_origins`
-  pub cicada_cors_allowed_origins: Option<Vec<String>>,
-  /// Override `cors_allow_credentials`
-  pub cicada_cors_allow_credentials: Option<bool>,
-  /// Override `session_allow_cross_site`
-  pub cicada_session_allow_cross_site: Option<bool>,
-
-  /// Override `disable_implied_group_access`
-  pub cicada_disable_implied_group_access: Option<bool>,
-
-  /// Override `audit_read_dedupe_disabled`
-  pub cicada_audit_read_dedupe_disabled: Option<bool>,
-  /// Override `audit_log_retention_days`
-  pub cicada_audit_log_retention_days: Option<u32>,
-
-  /// Override `ssl_enabled`.
-  pub cicada_ssl_enabled: Option<bool>,
-  /// Override `ssl_key_file`
-  pub cicada_ssl_key_file: Option<String>,
-  /// Override `ssl_cert_file`
-  pub cicada_ssl_cert_file: Option<String>,
-
-  /// Override `repo_cache_path`
-  pub cicada_repo_cache_path: Option<String>,
-
-  /// Override `first_key_path`
-  pub cicada_first_key_path: Option<String>,
-  /// Override `skip_first_key_creation`
-  pub cicada_skip_first_key_creation: Option<bool>,
-
-  /// Override `ui_path`
-  pub cicada_ui_path: Option<String>,
-  /// Override `ui_index_force_no_cache`
-  pub cicada_ui_index_force_no_cache: Option<bool>,
-}
-
-/// The second names of [Env]'s variables (its `#[serde(alias)]`s),
-/// which Core cuts down to one when both are set
-/// ([resolve_env_aliases](super::resolve_env_aliases)). Every alias
-/// of [Env] has to be listed: a test holds it to that.
-pub const ENV_ALIASES: &[EnvAlias] = &[
-  EnvAlias {
-    canonical: "CICADA_CONFIG_PATHS",
-    alias: "CICADA_CONFIG_PATH",
-  },
-  EnvAlias {
-    canonical: "CICADA_CONFIG_KEYWORDS",
-    alias: "CICADA_CONFIG_KEYWORD",
-  },
-  EnvAlias {
-    canonical: "CICADA_GITHUB_OAUTH_CLIENT_ID",
-    alias: "CICADA_GITHUB_OAUTH_ID",
-  },
-  EnvAlias {
-    canonical: "CICADA_GITHUB_OAUTH_CLIENT_ID_FILE",
-    alias: "CICADA_GITHUB_OAUTH_ID_FILE",
-  },
-  EnvAlias {
-    canonical: "CICADA_GITHUB_OAUTH_CLIENT_SECRET",
-    alias: "CICADA_GITHUB_OAUTH_SECRET",
-  },
-  EnvAlias {
-    canonical: "CICADA_GITHUB_OAUTH_CLIENT_SECRET_FILE",
-    alias: "CICADA_GITHUB_OAUTH_SECRET_FILE",
-  },
-  EnvAlias {
-    canonical: "CICADA_GOOGLE_OAUTH_CLIENT_ID",
-    alias: "CICADA_GOOGLE_OAUTH_ID",
-  },
-  EnvAlias {
-    canonical: "CICADA_GOOGLE_OAUTH_CLIENT_ID_FILE",
-    alias: "CICADA_GOOGLE_OAUTH_ID_FILE",
-  },
-  EnvAlias {
-    canonical: "CICADA_GOOGLE_OAUTH_CLIENT_SECRET",
-    alias: "CICADA_GOOGLE_OAUTH_SECRET",
-  },
-  EnvAlias {
-    canonical: "CICADA_GOOGLE_OAUTH_CLIENT_SECRET_FILE",
-    alias: "CICADA_GOOGLE_OAUTH_SECRET_FILE",
-  },
-];
-
-fn default_core_config_paths() -> Vec<PathBuf> {
-  vec![PathBuf::from("/config")]
-}
 
 /// # Core Configuration File
 ///
-/// The Core API initializes it's configuration by reading the environment,
-/// parsing the [CoreConfig] schema from the file path specified by `env.cicada_config_path`,
-/// and then applying any config field overrides specified in the environment.
+/// Core loads its configuration from the files (or folders)
+/// `CICADA_CONFIG_PATHS` names (default `/config`), then applies the
+/// environment over them: each field has a variable, `CICADA_` and
+/// the field's path uppercased (`host` is `CICADA_HOST`,
+/// `database.uri` is `CICADA_DATABASE_URI`), and every variable can
+/// be given as a file instead (`CICADA_DATABASE_URI_FILE`, eg. a
+/// docker secret). A variable set blank counts as unset, a list
+/// variable is comma separated. `trusted_issuers` has none: config
+/// file only. Core's `config::env` module lists the variables
+/// (mogh_config's `EnvSource`).
 ///
 /// *Note.* The Cicada Core docker image includes the default core configuration found at
 /// [https://github.com/moghtech/cicada/blob/main/config/core.config.toml](https://github.com/moghtech/cicada/blob/main/config/core.config.toml).
@@ -398,9 +128,9 @@ pub struct CoreConfig {
   /// verifies the session tokens: a random secret of at least 32
   /// bytes (eg. `openssl rand -base64 48`). Anyone who knows or
   /// guesses it can issue tokens for any user, and a shorter one can
-  /// be guessed offline from any token: Core logs a warning for it.
-  /// Passing nothing or an empty string will cause one to be generated
-  /// (sessions then end on restart).
+  /// be guessed offline from any token: Core refuses to start with
+  /// one. Passing nothing or an empty string will cause one to be
+  /// generated (sessions then end on restart).
   /// Default: "" (empty string)
   #[serde(default)]
   pub jwt_secret: String,
@@ -637,6 +367,9 @@ pub struct CoreConfig {
   /// (source changes, filesystem purges, endpoint changes, and a
   /// sweep at startup), and re-cloned by its next sync once it
   /// holds more than 50 packs (one per sync bringing changes).
+  /// A fetch receiving more than 2 GiB fails (the files at the
+  /// synced ref are too large to sync): size it for the largest
+  /// synced tree plus the packs of later changes.
   /// Default: `/repo-cache`.
   #[serde(default = "default_repo_cache_path")]
   pub repo_cache_path: String,
@@ -839,7 +572,7 @@ impl CoreConfig {
         .reauthentication_window_seconds,
       signed_request_timestamp_tolerance_ms: config
         .signed_request_timestamp_tolerance_ms,
-      logging: config.logging.sanitized(),
+      logging: super::logger::sanitized(&config.logging),
       pretty_startup_config: config.pretty_startup_config,
       unsafe_unsanitized_startup_config: config
         .unsafe_unsanitized_startup_config,
@@ -909,11 +642,15 @@ pub struct DatabaseConfig {
   pub max_connections: u32,
   /// Every statement Core runs on its connections is cancelled
   /// after this many seconds (Postgres' `statement_timeout`, set
-  /// on each connection as it opens). `0` sets none, the server's
-  /// own `statement_timeout` applies (Postgres' default: no limit).
+  /// on each connection as it opens), so no request holds a pooled
+  /// connection indefinitely. `0` sets none, the server's own
+  /// `statement_timeout` applies (Postgres' default: no limit),
+  /// which is what a pooler dropping the option (PgBouncer) needs.
+  /// The startup migrations run on a connection of their own
+  /// without it, so a long one is never cancelled halfway.
   /// At most 2147483 (Postgres' limit, in milliseconds). Default:
-  /// `0`.
-  #[serde(default)]
+  /// `60`.
+  #[serde(default = "default_statement_timeout_secs")]
   pub statement_timeout_secs: u64,
 }
 
@@ -929,6 +666,10 @@ fn default_database_max_connections() -> u32 {
   10
 }
 
+fn default_statement_timeout_secs() -> u64 {
+  60
+}
+
 impl Default for DatabaseConfig {
   fn default() -> Self {
     Self {
@@ -937,7 +678,7 @@ impl Default for DatabaseConfig {
       password: Default::default(),
       db_name: default_database_db_name(),
       max_connections: default_database_max_connections(),
-      statement_timeout_secs: 0,
+      statement_timeout_secs: default_statement_timeout_secs(),
     }
   }
 }
@@ -1103,18 +844,12 @@ impl mogh_server::ServerConfig for &CoreConfig {
   fn ssl_cert_file(&self) -> &str {
     &self.ssl_cert_file
   }
-  /// Invalid entries fail closed to trusting no proxy (the socket
-  /// peer is the client ip). Core validates the list at startup
-  /// and refuses to start on an invalid entry, so this only
-  /// covers other `core` feature users.
-  fn trusted_proxies(&self) -> mogh_server::TrustedProxies {
+  /// An invalid entry is an error, which stops `serve_app` before
+  /// it binds (mogh_server also logs the policy in effect).
+  fn trusted_proxies(
+    &self,
+  ) -> mogh_error::anyhow::Result<mogh_server::TrustedProxies> {
     mogh_server::TrustedProxies::from_config(&self.trusted_proxies)
-      .unwrap_or_else(|e| {
-        tracing::error!(
-          "Invalid 'trusted_proxies' config, trusting no proxy | {e:#}"
-        );
-        mogh_server::TrustedProxies::None
-      })
   }
   fn header_read_timeout(&self) -> Option<std::time::Duration> {
     (self.header_read_timeout_secs != 0).then(|| {
@@ -1141,9 +876,6 @@ impl mogh_server::session::SessionConfig for &CoreConfig {
   fn host_env_field(&self) -> &str {
     "CICADA_HOST"
   }
-  fn expiry_seconds(&self) -> i64 {
-    60
-  }
   fn allow_cross_site(&self) -> bool {
     self.session_allow_cross_site
   }
@@ -1157,15 +889,15 @@ mod tests {
     empty_or_redacted("x")
   }
 
-  /// [ENV_ALIASES] lists every alias of [Env], each with the field
-  /// it is an alias of: alone they fail the environment as a
-  /// duplicate, resolved they read as the canonical name.
+  /// The login sessions keep mogh_server's idle expiry (3 minutes):
+  /// a pending login step pins its session for longer itself (the
+  /// round trip through a provider, a second factor), which the 60
+  /// seconds Core used to set cut short for everything else.
+  #[cfg(feature = "core")]
   #[test]
-  fn env_aliases_are_all_listed() {
-    super::super::tests::assert_env_aliases_listed::<Env>(
-      include_str!("core.rs"),
-      ENV_ALIASES,
-    );
+  fn login_sessions_keep_the_default_idle_expiry() {
+    use mogh_server::session::SessionConfig as _;
+    assert_eq!((&CoreConfig::default()).expiry_seconds(), 180);
   }
 
   /// The userinfo password and a `password` query parameter are

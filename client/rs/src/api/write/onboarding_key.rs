@@ -20,6 +20,7 @@ use crate::{
   request_body(content = CreateOnboardingKey),
   responses(
     (status = 200, description = "The created onboarding key", body = CreateOnboardingKeyResponse),
+    (status = 400, description = "A chosen private key that is neither PKCS#8 nor exactly 32 raw bytes, or reads as a key file's path; an invalid name, expiry, whitelist or key max age", body = mogh_error::Serror),
     (status = 403, description = "Admin only", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
@@ -28,8 +29,13 @@ pub fn create_onboarding_key() {}
 
 /// Create an onboarding key. Admin only.
 /// Response: [CreateOnboardingKeyResponse].
+///
+/// From a session, a login within `reauthentication_window_seconds`
+/// is needed (403 "Reauthentication required" otherwise): the key
+/// outlives the session. An api key, its tokens and a signing key
+/// pass.
 #[typeshare]
-#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
+#[derive(Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[empty_traits(CicadaWriteRequest)]
 #[response(CreateOnboardingKeyResponse)]
@@ -38,10 +44,14 @@ pub struct CreateOnboardingKey {
   /// The name of the onboarding key. Stored trimmed; empty or over
   /// 255 bytes is refused (400 Bad Request).
   pub name: String,
-  /// Optionally specify an existing private key (an Ed25519 key:
-  /// pkcs8, or 32 characters or fewer used as the key itself),
-  /// otherwise generate fresh key. This key is not stored directly,
-  /// only the public key.
+  /// Optionally specify an existing private key, otherwise Core
+  /// generates a fresh one. Only an Ed25519 private key as PKCS#8
+  /// (PEM or base64 DER) or exactly 32 raw bytes (used as the seed
+  /// itself) is taken: a shorter value (a guessable seed once zero
+  /// padded), a longer one that is no PKCS#8 key, or one that reads
+  /// as a key file's path is refused (400 Bad Request), never
+  /// repeating the value. This key is not stored directly, only
+  /// the public key.
   pub private_key: Option<String>,
   /// Whether onboarding key is enabled. Default: true
   #[serde(default = "default_enabled")]
@@ -67,13 +77,23 @@ pub struct CreateOnboardingKey {
   pub cidr_whitelist: Option<Vec<String>>,
 }
 
+crate::redact::debug_redacting!(CreateOnboardingKey {
+  name,
+  private_key: secret,
+  enabled,
+  expires,
+  device_key_max_age_secs,
+  groups,
+  cidr_whitelist,
+});
+
 fn default_enabled() -> bool {
   true
 }
 
 /// Response for [CreateOnboardingKey].
 #[typeshare]
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct CreateOnboardingKeyResponse {
   /// The private key (Ed25519): the generated `O_..._O` key, used
@@ -83,6 +103,11 @@ pub struct CreateOnboardingKeyResponse {
   /// The created onboarding key record
   pub created: OnboardingKeyRecord,
 }
+
+crate::redact::debug_redacting!(CreateOnboardingKeyResponse {
+  private_key: secret,
+  created,
+});
 
 //
 
@@ -102,6 +127,11 @@ pub fn update_onboarding_key() {}
 
 /// Update an onboarding key. Admin only.
 /// Response: [UpdateOnboardingKeyResponse].
+///
+/// A new `public_key` needs, from a session, a login within
+/// `reauthentication_window_seconds` (403 "Reauthentication
+/// required" otherwise), like the create; an api key, its tokens
+/// and a signing key pass.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

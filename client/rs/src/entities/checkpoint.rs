@@ -31,7 +31,7 @@ pub struct CheckpointListItem {
 
 /// Checkpoints over the API, with unencrypted data
 #[typeshare]
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct CheckpointEntity {
   /// The unique checkpoint id
@@ -55,6 +55,17 @@ pub struct CheckpointEntity {
   #[cfg_attr(feature = "utoipa", schema(value_type = String))]
   pub updated_at: Iso8601Timestamp,
 }
+
+crate::redact::debug_redacting!(CheckpointEntity {
+  id,
+  target,
+  name,
+  description,
+  encryption_key,
+  data: secret,
+  created_at,
+  updated_at,
+});
 
 #[typeshare(serialized_as = "string")]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

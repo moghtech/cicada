@@ -59,9 +59,16 @@ const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
 const HEALTHY_AFTER: Duration = Duration::from_secs(15);
 /// A repeat Hello waits this long past the throttle (and past the
 /// last change to the declaration) so a burst of changes collapses
-/// into one, and so the throttle is measured with a margin: Core
-/// times it between receipts and drops a fast one silently.
+/// into one. (Core makes one which arrives too soon wait for its
+/// turn rather than drop it, so this is no margin it depends on.)
 const REHELLO_SETTLE: Duration = Duration::from_secs(1);
+/// How long a repeat Hello waits for Core's acknowledgment (a Core
+/// which acknowledges them, see
+/// [WsWelcome::hello_seq](crate::api::ws::WsWelcome::hello_seq))
+/// before the declaration goes out again: twice the
+/// [HELLO_THROTTLE] a Hello may wait for its turn on Core. Sent
+/// again, it is coalesced there with whatever waits.
+const HELLO_ACK_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// What the link tells its owner. Every method has a no-op default;
 /// `()` implements it for owners that only request.
@@ -87,8 +94,10 @@ pub trait LinkHooks: Send + Sync + 'static {
   /// itself (the rotation is requested) before this is called;
   /// `ForceSync` is the owner's to act on.
   fn on_command(&self, _command: &DeviceCommand) {}
-  /// A repeat Hello went out with these mounts: Core subscribes the
-  /// connection to their change events once it processes it.
+  /// Core applied a repeat Hello declaring these mounts: the
+  /// connection gets their change events from here. Core says so
+  /// (it acknowledges each Hello it applies); a Core which doesn't
+  /// (an older one) is taken to apply it as it went out.
   fn on_hello(&self, _mounts: &[MountInfo]) {}
 }
 
@@ -255,12 +264,15 @@ impl Link {
     }
   }
 
-  fn hello_frame(&self, device: &Device) -> WsHello {
+  /// The Hello declaring the mounts now, the `seq`th of its
+  /// connection (the connect Hello's is 0).
+  fn hello_frame(&self, device: &Device, seq: u64) -> WsHello {
     WsHello {
       protocol: WS_PROTOCOL,
       version: device.config.version.clone(),
       agent: device.config.agent.clone(),
       mounts: self.mounts(),
+      seq: Some(seq),
     }
   }
 }
@@ -333,15 +345,17 @@ pub(crate) fn normalize_mounts(
     .iter()
     .flat_map(|mount| mount.environments.iter().cloned())
     .collect::<HashSet<_>>();
-  let mut oversized = Vec::<MountInfo>::new();
+  // Linear in the declaration, which the loader makes anew on
+  // every entry it adds or drops: a set of what was seen, as in
+  // Core's twin (crate::api::ws::normalize_mounts).
+  let mut oversized = HashSet::<MountInfo>::new();
+  let mut seen = HashSet::<MountInfo>::with_capacity(mounts.len());
   let mut unique = Vec::<MountInfo>::with_capacity(mounts.len());
   for mut mount in mounts {
     normalize_mount_environments(&mut mount);
     if !mount_fits(&mount) {
-      if !oversized.contains(&mount) {
-        oversized.push(mount);
-      }
-    } else if !unique.contains(&mount) {
+      oversized.insert(mount);
+    } else if seen.insert(mount.clone()) {
       unique.push(mount);
     }
   }
@@ -647,7 +661,7 @@ async fn connect(
     }
   };
 
-  let hello = device.link.hello_frame(device);
+  let hello = device.link.hello_frame(device, 0);
   let declared_mounts = hello.mounts.clone();
   let e = match client.connect_ws(hello, options).await {
     Ok((conn, push_rx)) => {
@@ -841,23 +855,40 @@ fn next_rehello(last: Option<Instant>, now: Instant) -> Instant {
 /// dies or the link shuts down (the connection is closed then, even
 /// a quiet one). Returns the reason when Core kicked the
 /// connection.
+///
+/// A Core which acknowledges repeat Hellos (its Welcome said so)
+/// answers each one it applied: the hooks hear of a declaration
+/// then, and one Core did not acknowledge within
+/// [HELLO_ACK_TIMEOUT] goes out again, so no declaration is lost
+/// (and with it the change events of what it declared).
 async fn run_connection(
   device: &Arc<Device>,
   hooks: &Arc<dyn LinkHooks>,
   conn: &WsConnection,
   mut push_rx: mpsc::Receiver<WsPush>,
   link_shutdown: &Shutdown,
-  mut declared_mounts: Vec<MountInfo>,
+  declared_mounts: Vec<MountInfo>,
 ) -> Option<String> {
   let link = &device.link;
   let mut kicked = None;
+  // Core said in its Welcome whether it acknowledges repeat Hellos.
+  let acknowledges = conn.welcome.hello_seq.is_some();
+  // The last declaration sent, the connect Hello's first (its
+  // Welcome acknowledged it).
+  let mut sent = (0, declared_mounts);
+  // When the last repeat Hello went out, while Core has not
+  // acknowledged it.
+  let mut unacknowledged: Option<Instant> = None;
+  // Core did not acknowledge it in time: the next repeat Hello goes
+  // out whatever it declares.
+  let mut send_again = false;
   // When the last repeat Hello went out on this connection (the
   // connect Hello does not count, Core accepts the first repeat at
   // once), and when the next may.
   let mut last_rehello: Option<Instant> = None;
   // The declaration may have moved between the connect Hello's
   // snapshot and now: re-declare.
-  let mut rehello_at = (link.mounts() != declared_mounts)
+  let mut rehello_at = (link.mounts() != sent.1)
     .then(|| next_rehello(None, Instant::now()));
   loop {
     tokio::select! {
@@ -880,6 +911,14 @@ async fn run_connection(
       push = push_rx.recv() => {
         match push {
           None => return kicked,
+          // Core holds the last declaration sent (an older one's
+          // acknowledgment is not this one's).
+          Some(WsPush::HelloApplied(seq)) => {
+            if unacknowledged.is_some() && seq == sent.0 {
+              unacknowledged = None;
+              hooks.on_hello(&sent.1);
+            }
+          }
           Some(push) => {
             if let Some(reason) =
               handle_push(device, hooks.as_ref(), push)
@@ -896,23 +935,48 @@ async fn run_connection(
         }
       }
       _ = tokio::time::sleep_until(
+        unacknowledged
+          .map_or_else(Instant::now, |sent| sent + HELLO_ACK_TIMEOUT)
+          .into()
+      ), if unacknowledged.is_some() && !send_again => {
+        debug!(
+          "Core did not acknowledge the mount declaration, sending it again"
+        );
+        send_again = true;
+        if rehello_at.is_none() {
+          rehello_at = Some(next_rehello(last_rehello, Instant::now()));
+        }
+      }
+      _ = tokio::time::sleep_until(
         rehello_at.unwrap_or_else(Instant::now).into()
       ), if rehello_at.is_some() => {
         rehello_at = None;
-        let hello = link.hello_frame(device);
-        if hello.mounts != declared_mounts {
+        let seq = sent.0 + 1;
+        let hello = link.hello_frame(device, seq);
+        if hello.mounts != sent.1 || send_again {
           debug!("Refreshing the mount declaration on Core");
           let mounts = hello.mounts.clone();
           // A failed send means the connection died: the closed
-          // arm takes it from here, draining what is queued.
-          if conn.send_hello(hello).await.is_err() {
+          // arm takes it from here, draining what is queued. Or the
+          // declaration is over what one message carries, and Core
+          // keeps the one before.
+          if let Err(e) = conn.send_hello(hello).await {
+            if e.is::<crate::RequestTooLarge>() {
+              warn!("Not declaring the mounts to Core | {e:#}");
+            }
             continue;
           }
           // Stamped after the send, which may have waited on the
           // outbound queue: the throttle counts from receipt.
-          last_rehello = Some(Instant::now());
-          declared_mounts = mounts;
-          hooks.on_hello(&declared_mounts);
+          let now = Instant::now();
+          last_rehello = Some(now);
+          send_again = false;
+          sent = (seq, mounts);
+          if acknowledges {
+            unacknowledged = Some(now);
+          } else {
+            hooks.on_hello(&sent.1);
+          }
         }
       }
     }
@@ -948,6 +1012,9 @@ fn handle_push(
       note_kick(&reason);
       Some(reason)
     }
+    // Only the live connection's acknowledgments mean anything (see
+    // run_connection).
+    WsPush::HelloApplied(_) => None,
   }
 }
 
@@ -1376,6 +1443,7 @@ mod tests {
               protocol: WS_PROTOCOL,
               version: "test".into(),
               device_id: DeviceId("dev_test".into()),
+              hello_seq: None,
             }),
           )
           .await;
@@ -1500,7 +1568,10 @@ mod tests {
         CoreWsFrame::Response(WsResponse {
           id,
           status: 200,
-          body: serde_json::json!({ "version": "9.9.9" }),
+          body: serde_json::value::to_raw_value(
+            &serde_json::json!({ "version": "9.9.9" }),
+          )
+          .unwrap(),
         }),
       )
       .await;

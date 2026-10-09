@@ -22,6 +22,7 @@ use crate::{
   request_body(content = CreateKeyProvider),
   responses(
     (status = 200, description = "The created key provider", body = CreateKeyProviderResponse),
+    (status = 400, description = "Invalid config (eg. a Vault namespace / mount on another kind, or written with surrounding slashes), or the verification failed", body = mogh_error::Serror),
     (status = 403, description = "Admin only (the credential file paths take a super admin)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
@@ -39,7 +40,7 @@ pub fn create_key_provider() {}
 /// `certificate_path`, `certificate_key_path`) take a super admin.
 /// Response: [CreateKeyProviderResponse].
 #[typeshare]
-#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
+#[derive(Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[empty_traits(CicadaWriteRequest)]
 #[response(CreateKeyProviderResponse)]
@@ -84,6 +85,28 @@ pub struct CreateKeyProvider {
   /// the private key of a signing key of the remote user (base64
   /// PKCS#8 or PEM), and every request is signed.
   pub credential_id: Option<String>,
+  /// Vault kind only (optional; 400 on other kinds): the Vault
+  /// namespace the provider works in, sent as `X-Vault-Namespace`
+  /// with every request, the AppRole login included: eg. `admin`
+  /// on HCP Vault Dedicated, or `admin/team-a`. Absent or empty:
+  /// the root namespace.
+  ///
+  /// Like `kv_mount` and `approle_mount`: written without
+  /// surrounding slashes or whitespace, each segment plain (no `.`,
+  /// `..` or empty segment, no `%`, `?`, `#`, `\` or control
+  /// characters; the namespace in printable ASCII), else 400.
+  pub namespace: Option<String>,
+  /// Vault kind only (optional): the path the KV v2 secrets engine
+  /// is mounted at, for a mount at a nested path, eg. `teams/a`:
+  /// the `path` of each key on the provider is then the location
+  /// under it. Absent or empty: the first segment of a key's `path`
+  /// names the mount (`secret/cicada/key`).
+  pub kv_mount: Option<String>,
+  /// Vault kind only (optional): the path the AppRole auth method
+  /// is mounted at, starting with `auth/` (400 otherwise), used with
+  /// `credential_id`: Core logs in at `{approle_mount}/login`, eg.
+  /// `auth/team-approle`. Absent or empty: `auth/approle`.
+  pub approle_mount: Option<String>,
   /// The provider credential, stored on the database encrypted
   /// under `encryption_key`: for OvhKms, the bearer token; for
   /// Barbican, the application credential secret; for Vault, the
@@ -140,6 +163,25 @@ pub struct CreateKeyProvider {
   pub certificate_key_path: Option<String>,
 }
 
+crate::redact::debug_redacting!(CreateKeyProvider {
+  name,
+  kind,
+  endpoint,
+  auth_endpoint,
+  kms_id,
+  credential_id,
+  namespace,
+  kv_mount,
+  approle_mount,
+  credential: secret,
+  certificate,
+  certificate_key,
+  encryption_key,
+  token_path,
+  certificate_path,
+  certificate_key_path,
+});
+
 /// Response for [CreateKeyProvider].
 #[typeshare]
 pub type CreateKeyProviderResponse = KeyProviderRecord;
@@ -154,6 +196,7 @@ pub type CreateKeyProviderResponse = KeyProviderRecord;
   request_body(content = UpdateKeyProvider),
   responses(
     (status = 200, description = "The updated key provider", body = UpdateKeyProviderResponse),
+    (status = 400, description = "Invalid config (eg. a Vault namespace / mount on another kind, or written with surrounding slashes), or a new endpoint without the credential", body = mogh_error::Serror),
     (status = 403, description = "Admin only (some changes take a super admin)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
@@ -180,8 +223,9 @@ pub fn update_key_provider() {}
 /// While any encryption key lives on the provider (archived ones
 /// included), changing its connection or credential takes a super
 /// admin too (403): `endpoint`, `auth_endpoint`, `credential_id`,
-/// the inline `credential` / `certificate` / `certificate_key`
-/// (any sent, cleared included) and the credential file paths.
+/// the Vault `namespace`, `kv_mount` and `approle_mount`, the
+/// inline `credential` / `certificate` / `certificate_key` (any
+/// sent, cleared included) and the credential file paths.
 /// Every load of those keys goes through its endpoint, which is
 /// handed their location on the KMS (a Cicada provider: the
 /// wrapped key blob). A rename, and moving the stored credential
@@ -214,7 +258,7 @@ pub fn update_key_provider() {}
 /// the credential inline.
 /// Response: [UpdateKeyProviderResponse].
 #[typeshare]
-#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
+#[derive(Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[empty_traits(CicadaWriteRequest)]
 #[response(UpdateKeyProviderResponse)]
@@ -250,6 +294,24 @@ pub struct UpdateKeyProvider {
   /// the update is stored.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub credential_id: Option<String>,
+  /// Vault kind only: update the namespace (see
+  /// [CreateKeyProvider::namespace]'s rules). An empty string clears
+  /// it (the root namespace); an absent field leaves it unchanged.
+  /// The keys on the provider are read in the new namespace.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub namespace: Option<String>,
+  /// Vault kind only: update the KV v2 mount path. An empty string
+  /// clears it (the first segment of a key's `path` names the
+  /// mount); an absent field leaves it unchanged. Every key on the
+  /// provider is read under the new mount: its stored `path` is
+  /// not rewritten.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub kv_mount: Option<String>,
+  /// Vault kind only: update the AppRole auth mount path (`auth/`
+  /// included). An empty string clears it (`auth/approle`); an
+  /// absent field leaves it unchanged.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub approle_mount: Option<String>,
   /// Store the KMS credential inline on the database (encrypted
   /// under `encryption_key` when given, else the provider's
   /// current bootstrap key), switching the provider off (and
@@ -314,6 +376,24 @@ pub struct UpdateKeyProvider {
   #[serde(skip_serializing_if = "Option::is_none")]
   pub certificate_key_path: Option<String>,
 }
+
+crate::redact::debug_redacting!(UpdateKeyProvider {
+  id,
+  name,
+  endpoint,
+  auth_endpoint,
+  credential_id,
+  namespace,
+  kv_mount,
+  approle_mount,
+  credential: secret,
+  certificate,
+  certificate_key,
+  encryption_key,
+  token_path,
+  certificate_path,
+  certificate_key_path,
+});
 
 /// Response for [UpdateKeyProvider].
 #[typeshare]
@@ -418,7 +498,9 @@ pub type RotateKeyProviderEnvelopeKeyResponse = KeyProviderRecord;
   request_body(content = TestKeyProvider),
   responses(
     (status = 200, description = "The test result", body = TestKeyProviderResponse),
+    (status = 400, description = "The verification failed: the remote refused, or could not be reached", body = mogh_error::Serror),
     (status = 403, description = "Admin only", body = mogh_error::Serror),
+    (status = 409, description = "The stored credential rests under an encryption key awaiting initialization", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -430,7 +512,10 @@ pub fn test_key_provider() {}
 /// (`GetCoreInfo`, refusing this Core's own endpoint), even right
 /// after the remote refused the credential; OvhKms unwraps one of
 /// the provider's keys (the call key loading makes, needing only
-/// `unwrapKey`), so it requires a key on the provider. Admin only.
+/// `unwrapKey`), so it requires a key on the provider. A failed
+/// verification is a 400 (the remote refused, or could not be
+/// reached), a stored credential under an encryption key awaiting
+/// initialization a 409. Admin only.
 /// Response: [TestKeyProviderResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]

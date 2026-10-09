@@ -36,6 +36,8 @@ pub fn list_key_providers() {}
 pub struct ListKeyProviders {
   /// Only list entries whose name contains every term as a
   /// case insensitive substring. Empty: no name filter.
+  /// At most 10 terms of at most 256 characters each: more is a
+  /// 400.
   #[serde(default)]
   pub terms: Vec<String>,
   /// Paginate, with `limit` items per page. Default: `30`.
@@ -85,6 +87,8 @@ pub fn list_archived_key_providers() {}
 pub struct ListArchivedKeyProviders {
   /// Only list entries whose name contains every term as a
   /// case insensitive substring. Empty: no name filter.
+  /// At most 10 terms of at most 256 characters each: more is a
+  /// 400.
   #[serde(default)]
   pub terms: Vec<String>,
   /// Paginate, with `limit` items per page. Default: `30`.

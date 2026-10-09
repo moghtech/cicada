@@ -70,7 +70,7 @@ pub struct NodeListItem {
 
 /// Nodes over the API, with unencrypted data
 #[typeshare]
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct NodeEntity {
   /// The unique node id
@@ -115,7 +115,11 @@ pub struct NodeEntity {
   /// equal content. Null on hand-managed nodes.
   pub synced_oid: Option<String>,
   /// Data associated with the node.
-  /// For files, this contains the file contents.
+  /// For files, this contains the file contents. Null for a folder
+  /// or a file holding no data. A read serving the contents
+  /// ([GetNode](crate::api::read::GetNode), `FindNode`,
+  /// `FindNodeWithPath`) answers 409 for a file whose encryption key
+  /// awaits initialization; a write's answer carries null then.
   pub data: Option<String>,
   /// When the node was archived (moved to the archive by a delete),
   /// as ISO8601 timestamp. Null for active nodes.
@@ -128,6 +132,24 @@ pub struct NodeEntity {
   #[cfg_attr(feature = "utoipa", schema(value_type = String))]
   pub updated_at: Iso8601Timestamp,
 }
+
+crate::redact::debug_redacting!(NodeEntity {
+  id,
+  filesystem,
+  inode,
+  parent,
+  name,
+  perm,
+  kind,
+  checkpointing,
+  interpolation,
+  encryption_key,
+  synced_oid,
+  data: secret,
+  archived,
+  created_at,
+  updated_at,
+});
 
 /// An archived subtree root in the archive listing, with counts of
 /// the archived descendants that restore / delete along with it.

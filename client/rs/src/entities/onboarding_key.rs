@@ -41,10 +41,6 @@ pub struct OnboardingKeyRecord {
   pub updated_at: Iso8601Timestamp,
 }
 
-impl OnboardingKeyRecord {
-  pub fn sanitize(&mut self) {}
-}
-
 #[typeshare(serialized_as = "string")]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

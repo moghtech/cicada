@@ -17,6 +17,12 @@
 //! take an api key pair or a token explicitly. See [api] for every
 //! credential Core accepts and the two request body shapes.
 //!
+//! Their default http client follows no redirect and gives up on a
+//! Core which doesn't answer: `CONNECT_TIMEOUT` (10 s) to connect,
+//! `DEFAULT_REQUEST_TIMEOUT` (a minute) per request, which the
+//! builder's `timeout` changes (or give it a reqwest client of your
+//! own with `reqwest`).
+//!
 //! ## Features
 //!
 //! The features are additive: a client is the same whatever else
@@ -53,19 +59,22 @@
 )]
 
 use http::Method;
-use mogh_error::anyhow::{self, Context as _};
+use mogh_error::anyhow;
 use mogh_pki::EncodedKeyPair;
 
 pub use reqwest;
 
 pub mod api;
 pub mod entities;
+mod redact;
 
 #[cfg(feature = "utoipa")]
 pub mod openapi;
 
 #[cfg(any(feature = "async", feature = "sync"))]
 mod request;
+#[cfg(any(feature = "async", feature = "sync"))]
+pub use request::{CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT};
 
 #[cfg(feature = "async")]
 mod async_client;
@@ -100,16 +109,61 @@ use {axum as _, mogh_auth_server as _, mogh_rate_limit as _};
 /// of a signed request (read before its signature is verified, the
 /// auth server's `signed_request_body_limit`), and axum's default
 /// body limit on the `/read` and `/write` JSON extractors. A larger
-/// body is refused `413` before any handler runs. The device
-/// websocket carries messages up to
+/// body is refused `413` before any handler runs, and the clients
+/// refuse to send one ([RequestTooLarge]). The device websocket
+/// carries messages up to
 /// [MAX_MESSAGE_BYTES](crate::api::ws::MAX_MESSAGE_BYTES) instead.
 pub const MAX_HTTP_BODY_BYTES: usize = 2 * 1024 * 1024;
+
+/// A request the client refused to send: as serialized for its
+/// transport (`size` bytes), it is over what that transport takes
+/// (`limit`): [MAX_HTTP_BODY_BYTES] for the body of an http request,
+/// [MAX_MESSAGE_BYTES](crate::api::ws::MAX_MESSAGE_BYTES) for a
+/// device websocket message. Nothing was sent, so nothing was
+/// handled.
+///
+/// Over http the error also carries `413` as its status (the
+/// outermost context, as Core's answer would): it means what Core's
+/// refusal of the body means. Over the websocket it carries no
+/// status: there a `413` is Core refusing to send the response of a
+/// request it handled, and an oversized message would have closed
+/// the connection, failing every request in flight on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RequestTooLarge {
+  /// The size of the request, in bytes.
+  pub size: usize,
+  /// What its transport takes, in bytes.
+  pub limit: usize,
+  /// Whether it was to go over the device websocket (else http).
+  pub websocket: bool,
+}
+
+impl std::fmt::Display for RequestTooLarge {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    let RequestTooLarge {
+      size,
+      limit,
+      websocket,
+    } = self;
+    let transport = if *websocket {
+      "one websocket message"
+    } else {
+      "an http request (the websocket transport carries more)"
+    };
+    write!(
+      f,
+      "The request is {size} bytes, more than the {limit} bytes Core takes in {transport}: not sent"
+    )
+  }
+}
+
+impl std::error::Error for RequestTooLarge {}
 
 /// The header a request carries its W3C trace context in
 /// (`mogh_logger::TRACEPARENT_HEADER`). Sent with the `logger`
 /// feature, when the process exports traces; other builds send
 /// none.
-pub const TRACEPARENT_HEADER: &str = "traceparent";
+pub const TRACEPARENT_HEADER: &str = mogh_logger::TRACEPARENT_HEADER;
 
 /// The header carrying a signed request's
 /// [ClientType](entities::ClientType).
@@ -182,32 +236,13 @@ pub fn signed_request_headers(
   path_and_query: &str,
   body: &[u8],
 ) -> anyhow::Result<[(&'static str, String); 5]> {
-  let timestamp = std::time::SystemTime::now()
-    .duration_since(std::time::UNIX_EPOCH)
-    .context("Failed to get system timestamp, which is required for request signature")?
-    .as_millis() as i64;
-  let nonce = mogh_auth_client::signature::random_nonce()?;
-  let request = SignedRequest {
+  mogh_auth_client::signature::signed_request_headers_with_keys(
+    keys,
     host,
-    method: method.as_str(),
+    method.as_str(),
     path_and_query,
-    timestamp,
-    nonce: &nonce,
     body,
-  };
-  request.check()?;
-  let signature = mogh_pki::signature::sign(
-    &keys.private,
-    request.message().as_bytes(),
   )
-  .context("Failed to generate request signature")?;
-  Ok([
-    (API_PUBLIC_KEY_HEADER, keys.public.as_str().to_string()),
-    (API_HOST_HEADER, host.to_string()),
-    (API_TIMESTAMP_HEADER, timestamp.to_string()),
-    (API_NONCE_HEADER, nonce),
-    (API_SIGNATURE_HEADER, signature),
-  ])
 }
 
 pub use mogh_auth_client::signature::{

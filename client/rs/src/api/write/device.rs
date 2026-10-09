@@ -21,7 +21,9 @@ use crate::{
   request_body(content = CreateDevice),
   responses(
     (status = 200, description = "The created device", body = CreateDeviceResponse),
+    (status = 400, description = "An invalid name, public key or cidr whitelist, or an onboarding device outside its own whitelist", body = mogh_error::Serror),
     (status = 403, description = "Admin users and onboarding keys only", body = mogh_error::Serror),
+    (status = 409, description = "The name or a public key is taken (a device onboarding again finds out it exists this way)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -29,6 +31,11 @@ pub fn create_device() {}
 
 /// Create a device. Admin users and onboarding keys only.
 /// Response: [CreateDeviceResponse].
+///
+/// From a session, a login within `reauthentication_window_seconds`
+/// is needed (403 "Reauthentication required" otherwise): the
+/// device's keys outlive the session. An onboarding key, an api key,
+/// its tokens and a signing key pass.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -89,6 +96,11 @@ pub fn update_device() {}
 
 /// Update a device. Admin only.
 /// Response: [UpdateDeviceResponse].
+///
+/// New `public_keys` need, from a session, a login within
+/// `reauthentication_window_seconds` (403 "Reauthentication
+/// required" otherwise); an api key, its tokens and a signing key
+/// pass.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

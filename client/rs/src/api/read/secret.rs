@@ -44,6 +44,8 @@ pub struct ListSecrets {
   pub environments: Vec<EnvironmentId>,
   /// Only list entries whose name contains every term as a
   /// case insensitive substring. Empty: no name filter.
+  /// At most 10 terms of at most 256 characters each: more is a
+  /// 400.
   #[serde(default)]
   pub terms: Vec<String>,
   /// Paginate, with `limit` items per page. Default: `30`.
@@ -199,6 +201,7 @@ pub type FindSecretResponse = SecretEntity;
   responses(
     (status = 200, description = "The env file", body = GetEnvironmentEnvFileResponse),
     (status = 404, description = "Failed to find an environment", body = mogh_error::Serror),
+    (status = 409, description = "A secret, or the credential of a secret mapping's provider, rests under an encryption key awaiting initialization", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror),
   ),
 )]
@@ -241,6 +244,7 @@ pub struct GetEnvironmentEnvFile {
   /// first) beneath it, each environment kept once, where it first
   /// appears: a child always wins over its ancestors, even one
   /// listed after it. Must not be empty.
+  /// At most 64, of at most 4096 bytes each: more is a 400.
   pub environments: Vec<String>,
   /// Only export the requested environments' own local secrets,
   /// leaving out entries resolved through secret mappings and
@@ -254,12 +258,16 @@ pub struct GetEnvironmentEnvFile {
 
 /// Response for [GetEnvironmentEnvFile].
 #[typeshare]
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct GetEnvironmentEnvFileResponse {
   /// The environments' secrets in .env syntax.
   pub env_file: String,
 }
+
+crate::redact::debug_redacting!(GetEnvironmentEnvFileResponse {
+  env_file: secret,
+});
 
 //
 
@@ -272,6 +280,7 @@ pub struct GetEnvironmentEnvFileResponse {
   responses(
     (status = 200, description = "The merged entries", body = [EnvironmentSecretEntry]),
     (status = 404, description = "Failed to find an environment", body = mogh_error::Serror),
+    (status = 409, description = "A secret, or the credential of a secret mapping's provider, rests under an encryption key awaiting initialization", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror),
   ),
 )]
@@ -301,6 +310,7 @@ pub struct GetEnvironmentSecrets {
   /// first) beneath it, each environment kept once, where it first
   /// appears: a child always wins over its ancestors, even one
   /// listed after it. Must not be empty.
+  /// At most 64, of at most 4096 bytes each: more is a 400.
   pub environments: Vec<String>,
   /// Only export the requested environments' own local secrets,
   /// leaving out entries resolved through secret mappings and
@@ -316,7 +326,7 @@ pub type GetEnvironmentSecretsResponse = Vec<EnvironmentSecretEntry>;
 
 /// One merged entry of [GetEnvironmentSecrets].
 #[typeshare]
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct EnvironmentSecretEntry {
   /// The secret name.
@@ -327,6 +337,12 @@ pub struct EnvironmentSecretEntry {
   /// note naming the mapping.
   pub description: String,
 }
+
+crate::redact::debug_redacting!(EnvironmentSecretEntry {
+  name,
+  value: secret,
+  description,
+});
 
 //
 
@@ -366,6 +382,7 @@ pub struct GetEnvironmentsFingerprint {
   /// The environments, each by id or path (`app/prod`), in the
   /// order the consumer applies them. Each is expanded to its
   /// ancestor chain, whose secrets it inherits. May be empty.
+  /// At most 64, of at most 4096 bytes each: more is a 400.
   #[serde(default)]
   pub environments: Vec<String>,
 }
@@ -410,6 +427,8 @@ pub fn list_archived_secrets() {}
 pub struct ListArchivedSecrets {
   /// Only list entries whose name contains every term as a
   /// case insensitive substring. Empty: no name filter.
+  /// At most 10 terms of at most 256 characters each: more is a
+  /// 400.
   #[serde(default)]
   pub terms: Vec<String>,
   /// Paginate, with `limit` items per page. Default: `30`.

@@ -13,23 +13,7 @@ crate::request::client! {
   async: [async],
   await: [.await],
   client: reqwest::Client,
-  request: reqwest::RequestBuilder,
   response: reqwest::Response,
-  login: mogh_auth_client::request::login,
+  requests: mogh_auth_client::request,
   test: tokio::test,
-}
-
-/// The body of an error response, up to
-/// [MAX_ERROR_BODY_BYTES](crate::request::MAX_ERROR_BODY_BYTES).
-/// Empty when it can't be read.
-async fn error_text(mut res: reqwest::Response) -> String {
-  use crate::request::MAX_ERROR_BODY_BYTES;
-  let mut body = Vec::new();
-  while body.len() < MAX_ERROR_BODY_BYTES
-    && let Ok(Some(chunk)) = res.chunk().await
-  {
-    let room = MAX_ERROR_BODY_BYTES - body.len();
-    body.extend_from_slice(&chunk[..chunk.len().min(room)]);
-  }
-  String::from_utf8_lossy(&body).into_owned()
 }

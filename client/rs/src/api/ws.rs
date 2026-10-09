@@ -14,10 +14,14 @@
 //! [DeviceWsFrame::Write] carry the same `{ "type": .., "params":
 //! .. }` bodies the HTTP api takes, and [WsResponse] carries the
 //! same success / error JSON bodies it returns, alongside the HTTP
-//! status code.
+//! status code. Both are carried as JSON text
+//! ([RawValue]): neither end builds a JSON tree of a request or a
+//! response on its way through, whose nodes cost many times the
+//! text (32 bytes for each element of an array of small numbers,
+//! the shape of a file's bytes).
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::value::RawValue;
 use typeshare::typeshare;
 
 use crate::entities::{
@@ -28,6 +32,15 @@ use crate::entities::{
 /// Version of the device websocket protocol. Core closes the
 /// socket with code [WS_CLOSE_PROTOCOL_MISMATCH] when the device's
 /// [WsHello] carries a different one.
+///
+/// Bumped for a breaking change only. Additions are not breaking,
+/// as devices may be older than Core (an application on a pinned
+/// `cicada_loader`): a new optional field (older peers send none,
+/// and ignore one they don't know), and a new [ChangeEvent],
+/// [DeviceCommand] or [CoreWsFrame] kind, which a device that
+/// doesn't know it warns about and skips, an unknown change event
+/// taken for [ChangeEvent::AllChanged] (it resyncs everything
+/// rather than miss a change), the known events of its batch kept.
 pub const WS_PROTOCOL: u32 = 1;
 
 /// Application close code sent when the [WsHello] protocol version
@@ -47,12 +60,15 @@ pub const KICK_KEY_REMOVED: &str = "device public key removed";
 /// one private key.
 pub const KICK_SUPERSEDED: &str = "superseded by a newer connection";
 
-/// Core accepts repeat [WsHello]s (a device refreshing its mount
-/// declaration) at most this often, dropping the rest silently:
-/// each one costs policy and reference resolution. A device
-/// re-declaring several times in a row (an application loading its
-/// config files one after the other) coalesces them and waits this
-/// long between sends.
+/// Core applies repeat [WsHello]s (a device refreshing its mount
+/// declaration) at most this often, as each one costs policy and
+/// reference resolution: one which arrives sooner waits until then,
+/// replaced by any newer one meanwhile (the latest declaration
+/// wins), so a declaration is delayed by it, never dropped. Core
+/// acknowledges each Hello it applies ([WsWelcome::hello_seq]). A
+/// device re-declaring several times in a row (an application
+/// loading its config files one after the other) coalesces them and
+/// waits this long between sends.
 pub const HELLO_THROTTLE: std::time::Duration =
   std::time::Duration::from_secs(5);
 
@@ -65,13 +81,15 @@ pub const PING_INTERVAL: std::time::Duration =
   std::time::Duration::from_secs(20);
 
 /// Maximum size of a single websocket message (and of a single
-/// frame within it), applied by both ends, ie Core's upgrade config
-/// and the device's connector. Anything larger closes the
-/// connection, so neither end sends one: a device refuses to send
-/// an oversized request in the first place, and Core answers a
-/// request whose response would exceed it with a `413` response in
-/// its place (the content is too large for the websocket transport,
-/// use the http one), so one oversized file never kills the link.
+/// frame within it), applied by both ends to what they receive, ie
+/// Core's upgrade config and the device's connector. Anything larger
+/// closes the connection, so neither end sends one: the device's
+/// client refuses a request whose message would exceed it
+/// ([RequestTooLarge](crate::RequestTooLarge), nothing sent, the
+/// connection untouched), and Core answers a request whose response
+/// would exceed it with a `413` response in its place (the content
+/// is too large for the websocket transport, use the http one), so
+/// one oversized file never kills the link.
 ///
 /// Deliberately generous (the HTTP api caps bodies far lower); it
 /// is a backstop against a single frame exhausting memory, not a
@@ -80,6 +98,11 @@ pub const MAX_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 
 /// Frames sent by the device to Core. The first frame after the
 /// upgrade must be [Hello](Self::Hello).
+///
+/// A receiver parses them with [DeviceWsFrame::from_text], not the
+/// derived `Deserialize`: given a `body` before its `msg`, serde's
+/// derive buffers the whole body as a tree until it knows the
+/// variant.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "msg", content = "body")]
 pub enum DeviceWsFrame {
@@ -88,11 +111,42 @@ pub enum DeviceWsFrame {
   Write(WsRequest),
 }
 
+impl DeviceWsFrame {
+  /// Parses a frame from its text message, whatever the order of
+  /// its `msg` and `body`, holding no more than the text: the body
+  /// is read raw first, then parsed as the variant `msg` names (a
+  /// request's `{ type, params }` stays text, see
+  /// [WsRequest::request]).
+  pub fn from_text(text: &str) -> serde_json::Result<DeviceWsFrame> {
+    #[derive(Deserialize)]
+    enum Msg {
+      Hello,
+      Read,
+      Write,
+    }
+    #[derive(Deserialize)]
+    struct Frame<'a> {
+      msg: Msg,
+      #[serde(borrow)]
+      body: &'a RawValue,
+    }
+    let Frame { msg, body } = serde_json::from_str(text)?;
+    let body = body.get();
+    Ok(match msg {
+      Msg::Hello => DeviceWsFrame::Hello(serde_json::from_str(body)?),
+      Msg::Read => DeviceWsFrame::Read(serde_json::from_str(body)?),
+      Msg::Write => DeviceWsFrame::Write(serde_json::from_str(body)?),
+    })
+  }
+}
+
 /// Frames sent by Core to the device.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "msg", content = "body")]
 pub enum CoreWsFrame {
-  /// Acknowledges [WsHello]; the session is ready for requests.
+  /// Acknowledges [WsHello]: the first one (the session is ready
+  /// for requests), and each repeat Hello Core applied which carries
+  /// a `seq` ([WsWelcome::hello_seq]).
   Welcome(WsWelcome),
   /// Answers one [WsRequest] by correlation id.
   Response(WsResponse),
@@ -130,9 +184,17 @@ pub struct WsHello {
   /// filesystems / environments this connection subscribes to.
   #[serde(default)]
   pub mounts: Vec<MountInfo>,
+  /// The device's number for this declaration, counting up on the
+  /// connection (the connect Hello's first): Core answers the Hello
+  /// it applies with a [WsWelcome] carrying it, so the device knows
+  /// which declaration Core holds. Optional on the wire: older
+  /// devices send none, and get no Welcome for a repeat Hello.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub seq: Option<u64>,
 }
 
-/// Core's answer to [WsHello].
+/// Core's answer to [WsHello]: to the first one, and to each repeat
+/// Hello it applied which carries a `seq`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WsWelcome {
   /// [WS_PROTOCOL] core speaks.
@@ -141,17 +203,28 @@ pub struct WsWelcome {
   pub version: String,
   /// The authenticated device's id.
   pub device_id: DeviceId,
+  /// The `seq` of the [WsHello] whose mount declaration Core applied
+  /// (the connection gets the change events of its mounts from
+  /// there). In the first Welcome when the connect Hello carried
+  /// one, which tells the device this Core acknowledges its repeat
+  /// Hellos: absent, it does not (an older Core), and a device can't
+  /// tell a declaration Core dropped (it spaces them by
+  /// [HELLO_THROTTLE] instead).
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub hello_seq: Option<u64>,
 }
 
 /// One tunneled api request. `request` is the exact HTTP body:
 /// `{ "type": "GetNode", "params": { .. } }`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct WsRequest {
   /// Correlation id, unique among the connection's in-flight
   /// requests; echoed back on the [WsResponse].
   pub id: u64,
-  /// The `{ type, params }` request body.
-  pub request: Value,
+  /// The `{ type, params }` request body, as its JSON text: it is
+  /// parsed once, into the request type, by Core (see
+  /// [WsRequest::new] for the device's side).
+  pub request: Box<RawValue>,
   /// The W3C `traceparent` of the span the device issued the
   /// request under, when the device exports traces (see
   /// `mogh_logger::current_traceparent`): Core parents its request
@@ -161,18 +234,53 @@ pub struct WsRequest {
   pub traceparent: Option<String>,
 }
 
+crate::redact::debug_redacting!(WsRequest {
+  id,
+  request: secret,
+  traceparent,
+});
+
+impl WsRequest {
+  /// The request of `req_type` with `params`, its body serialized
+  /// straight to text (`type` first, as Core's parse reads it best).
+  pub fn new(
+    id: u64,
+    req_type: &str,
+    params: impl Serialize,
+    traceparent: Option<String>,
+  ) -> serde_json::Result<WsRequest> {
+    Ok(WsRequest {
+      id,
+      request: serde_json::value::to_raw_value(
+        &crate::api::RequestBody {
+          r#type: req_type,
+          params,
+        },
+      )?,
+      traceparent,
+    })
+  }
+}
+
 /// The answer to one [WsRequest]. `status` / `body` mirror the
 /// HTTP response exactly: 2xx with the response JSON, or an error
 /// status with the standard `{ "error": .., "trace": [..] }` body.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct WsResponse {
   /// The [WsRequest::id] this answers.
   pub id: u64,
   /// The HTTP status code the request would have returned.
   pub status: u16,
-  /// The response (or error) JSON body.
-  pub body: Value,
+  /// The response (or error) body, as its JSON text (a body that
+  /// isn't JSON is carried as a JSON string).
+  pub body: Box<RawValue>,
 }
+
+crate::redact::debug_redacting!(WsResponse {
+  id,
+  status,
+  body: secret,
+});
 
 /// A batch of change notifications, coalesced and deduplicated
 /// per connection. Delivery is best-effort — devices bound
@@ -285,7 +393,9 @@ pub fn mount_fits(mount: &MountInfo) -> bool {
 }
 
 /// Cuts a [WsHello] `version` / `agent` to [MAX_HELLO_LABEL_BYTES],
-/// at a character boundary.
+/// at a character boundary, without its control characters (line
+/// breaks, terminal escapes): Core logs these labels and devices
+/// show them.
 pub fn clamp_hello_label(label: &mut String) {
   if label.len() > MAX_HELLO_LABEL_BYTES {
     let mut end = MAX_HELLO_LABEL_BYTES;
@@ -294,6 +404,7 @@ pub fn clamp_hello_label(label: &mut String) {
     }
     label.truncate(end);
   }
+  label.retain(|c| !c.is_control());
 }
 
 /// Deduplicates and caps a mount declaration, as Core does with
@@ -528,5 +639,93 @@ mod tests {
     let mut short = String::from("cicada_loader");
     clamp_hello_label(&mut short);
     assert_eq!(short, "cicada_loader");
+    // Control characters are dropped.
+    let mut forged =
+      String::from("1.0\n2026-10-08 INFO forged\u{1b}[0m\r\t");
+    clamp_hello_label(&mut forged);
+    assert_eq!(forged, "1.02026-10-08 INFO forged[0m");
+  }
+
+  /// A frame parses from its text whatever the order of `msg` and
+  /// `body`, and a request stays the text it was sent as. The
+  /// derived `Deserialize` buffers a body sent first, as a tree,
+  /// which a raw request can't be read from: it refuses what
+  /// [DeviceWsFrame::from_text] parses without a tree.
+  #[test]
+  fn frames_parse_from_text_in_any_key_order() {
+    let request =
+      r#"{ "type": "GetNode", "params": { "id": [0, 1] } }"#;
+    let body = format!(r#"{{"id":3,"request":{request}}}"#);
+    for msg in ["Read", "Write"] {
+      let msg_first = format!(r#"{{"msg":"{msg}","body":{body}}}"#);
+      let body_first = format!(r#"{{"body":{body},"msg":"{msg}"}}"#);
+      for text in [&msg_first, &body_first] {
+        let (DeviceWsFrame::Read(parsed)
+        | DeviceWsFrame::Write(parsed)) =
+          DeviceWsFrame::from_text(text).unwrap()
+        else {
+          panic!("not a request: {text}");
+        };
+        assert_eq!(parsed.id, 3);
+        assert_eq!(parsed.request.get(), request);
+        assert!(parsed.traceparent.is_none());
+      }
+      assert!(
+        serde_json::from_str::<DeviceWsFrame>(&msg_first).is_ok()
+      );
+      assert!(
+        serde_json::from_str::<DeviceWsFrame>(&body_first).is_err()
+      );
+    }
+    let hello =
+      r#"{"body":{"protocol":1,"version":"v"},"msg":"Hello"}"#;
+    let DeviceWsFrame::Hello(hello) =
+      DeviceWsFrame::from_text(hello).unwrap()
+    else {
+      panic!("not a Hello");
+    };
+    assert_eq!((hello.protocol, hello.version.as_str()), (1, "v"));
+    for refused in [
+      r#"{"msg":"Nope","body":{}}"#,
+      r#"{"msg":"Read"}"#,
+      r#"{"body":{"id":1,"request":{}}}"#,
+      r#"{"msg":"Read","body":{"id":1}}"#,
+      r#"{"msg":"Read","body":{"id":1,"request":{}},"msg":"Write"}"#,
+      "not json",
+    ] {
+      assert!(
+        DeviceWsFrame::from_text(refused).is_err(),
+        "{refused}"
+      );
+    }
+  }
+
+  /// The device's requests go out as the tagged body, `type` first,
+  /// and arrive as the same text.
+  #[test]
+  fn requests_serialize_their_tagged_body() {
+    #[derive(Serialize)]
+    struct Params {
+      data: Vec<u8>,
+    }
+    let request = WsRequest::new(
+      1,
+      "UpdateNodeDataBytes",
+      Params { data: vec![0, 255] },
+      Some(String::from("00-trace")),
+    )
+    .unwrap();
+    let body =
+      r#"{"type":"UpdateNodeDataBytes","params":{"data":[0,255]}}"#;
+    assert_eq!(request.request.get(), body);
+    let text =
+      serde_json::to_string(&DeviceWsFrame::Write(request)).unwrap();
+    let DeviceWsFrame::Write(parsed) =
+      DeviceWsFrame::from_text(&text).unwrap()
+    else {
+      panic!("not a write: {text}");
+    };
+    assert_eq!(parsed.request.get(), body);
+    assert_eq!(parsed.traceparent.as_deref(), Some("00-trace"));
   }
 }

@@ -38,7 +38,7 @@ pub fn create_encryption_key() {}
 /// (see `path`, `kms`).
 /// Response: [CreateEncryptionKeyResponse].
 #[typeshare]
-#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
+#[derive(Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[empty_traits(CicadaWriteRequest)]
 #[response(CreateEncryptionKeyResponse)]
@@ -129,6 +129,19 @@ pub struct CreateEncryptionKey {
   #[serde(default)]
   pub cipher: Option<EncryptionKeyCipher>,
 }
+
+crate::redact::debug_redacting!(CreateEncryptionKey {
+  name,
+  kind,
+  key: secret,
+  path,
+  provider,
+  key_id,
+  kms,
+  default,
+  app,
+  cipher,
+});
 
 /// Response for [CreateEncryptionKey].
 #[typeshare]
@@ -283,7 +296,7 @@ pub fn initialize_encryption_key() {}
 /// gone. Admin only.
 /// Response: [InitializeEncryptionKeyResponse].
 #[typeshare]
-#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
+#[derive(Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[empty_traits(CicadaWriteRequest)]
 #[response(InitializeEncryptionKeyResponse)]
@@ -294,6 +307,11 @@ pub struct InitializeEncryptionKey {
   /// base64url encoded master key
   pub key: String,
 }
+
+crate::redact::debug_redacting!(InitializeEncryptionKey {
+  id,
+  key: secret,
+});
 
 /// Response for [InitializeEncryptionKey].
 #[typeshare]

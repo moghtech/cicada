@@ -51,6 +51,8 @@ pub struct ListNodes {
   pub parent: U64,
   /// Only list entries whose name contains every term as a
   /// case insensitive substring. Empty: no name filter.
+  /// At most 10 terms of at most 256 characters each: more is a
+  /// 400.
   #[serde(default)]
   pub terms: Vec<String>,
   /// Paginate, with `limit` items per page. Default: `30`.
@@ -104,6 +106,8 @@ pub type ListNodesResponse = Vec<NodeListItem>;
     (status = 200, description = "The filesystem node", body = GetNodeResponse),
     (status = 403, description = "The filesystem (or an interpolated environment) is not granted", body = mogh_error::Serror),
     (status = 404, description = "Failed to find node with given id (or it is archived, to a non admin)", body = mogh_error::Serror),
+    (status = 409, description = "The file's encryption key awaits initialization (or is archived): its contents cannot be read until it is initialized", body = mogh_error::Serror),
+    (status = 503, description = "The file's encryption key fails to load (its KMS / key provider cannot be reached)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror),
   ),
 )]
@@ -114,6 +118,12 @@ pub fn get_node() {}
 /// A node of an archived filesystem is a 404, like a missing one.
 /// An archived node (on an active filesystem) is served to admins
 /// only: to anyone else it is the same 404.
+///
+/// A file whose encryption key awaits initialization is a 409
+/// naming the key and the file, never a file without `data`, which
+/// could be taken for an empty one (so are [FindNode] and
+/// [FindNodeWithPath]); [FindNodeMetadata] and [GetNodeInfo] serve
+/// it as usual.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -132,6 +142,7 @@ pub struct GetNode {
   /// once, where it first appears), so a child always wins over
   /// its ancestors, even one listed after it.
   /// The client must be granted every environment.
+  /// At most 64, of at most 4096 bytes each: more is a 400.
   #[serde(default)]
   pub environments: Vec<String>,
 }
@@ -145,6 +156,47 @@ pub type GetNodeResponse = NodeEntity;
 #[cfg(feature = "utoipa")]
 #[utoipa::path(
   post,
+  path = "/read/GetNodeInfo",
+  description = "Get a folder's or file's list info by id, without its contents",
+  request_body(content = GetNodeInfo),
+  responses(
+    (status = 200, description = "The node info", body = GetNodeInfoResponse),
+    (status = 403, description = "The filesystem is not granted", body = mogh_error::Serror),
+    (status = 404, description = "Failed to find node with given id (or it is archived, to a non admin)", body = mogh_error::Serror),
+    (status = 500, description = "Request failed", body = mogh_error::Serror),
+  ),
+)]
+pub fn get_node_info() {}
+
+/// Get a node's list info (filesystem, inode and parent, name,
+/// kind, stored size, archive stamp) by id, without fetching or
+/// decrypting its contents, for rendering references cheaply (a
+/// link to a file from an audit log record or a notification).
+/// FORBIDDEN unless the client may read the node's filesystem, as
+/// for [FindNodeMetadata]. Reveals no contents, so it is not audited
+/// like the content reads are. As on [GetNode], a node of an
+/// archived filesystem is a 404 like a missing one, and an archived
+/// node is served to admins only. Response: [GetNodeInfoResponse].
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[empty_traits(CicadaReadRequest)]
+#[response(GetNodeInfoResponse)]
+#[error(mogh_error::Error)]
+pub struct GetNodeInfo {
+  /// The node id
+  pub id: NodeId,
+}
+
+/// Response for [GetNodeInfo].
+#[typeshare]
+pub type GetNodeInfoResponse = NodeListItem;
+
+//
+
+#[cfg(feature = "utoipa")]
+#[utoipa::path(
+  post,
   path = "/read/FindNode",
   description = "Find a node by filesystem + inode OR filesystem + parent inode + name",
   request_body(content = FindNode),
@@ -152,6 +204,8 @@ pub type GetNodeResponse = NodeEntity;
     (status = 200, description = "The filesystem node", body = FindNodeResponse),
     (status = 400, description = "Neither an inode nor a name given", body = mogh_error::Serror),
     (status = 404, description = "Failed to find node with given parameters", body = mogh_error::Serror),
+    (status = 409, description = "The file's encryption key awaits initialization (or is archived): its contents cannot be read until it is initialized", body = mogh_error::Serror),
+    (status = 503, description = "The file's encryption key fails to load (its KMS / key provider cannot be reached)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror),
   ),
 )]
@@ -165,7 +219,8 @@ pub fn find_node() {}
 ///
 /// Any other field given must match as well. A request with
 /// neither an inode nor a name is a 400. Only active nodes of an
-/// active filesystem are found (404 otherwise).
+/// active filesystem are found (404 otherwise). A file whose
+/// encryption key awaits initialization is a 409, as on [GetNode].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -193,6 +248,7 @@ pub struct FindNode {
   /// once, where it first appears), so a child always wins over
   /// its ancestors, even one listed after it.
   /// The client must be granted every environment.
+  /// At most 64, of at most 4096 bytes each: more is a 400.
   #[serde(default)]
   pub environments: Vec<String>,
 }
@@ -293,6 +349,7 @@ pub struct FindNodeMetadata {
   /// once, where it first appears), so a child always wins over
   /// its ancestors, even one listed after it.
   /// The client must be granted every environment.
+  /// At most 64, of at most 4096 bytes each: more is a 400.
   #[serde(default)]
   pub environments: Vec<String>,
 }
@@ -375,6 +432,8 @@ pub type FindNodeMetadataResponse = NodeListItem;
   responses(
     (status = 200, description = "The filesystem node", body = FindNodeWithPathResponse),
     (status = 404, description = "Failed to find a node at the given path", body = mogh_error::Serror),
+    (status = 409, description = "The file's encryption key awaits initialization (or is archived): its contents cannot be read until it is initialized", body = mogh_error::Serror),
+    (status = 503, description = "The file's encryption key fails to load (its KMS / key provider cannot be reached)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror),
   ),
 )]
@@ -383,7 +442,8 @@ pub fn find_node_with_path() {}
 /// Find a node using the path. Response: [NodeEntity].
 ///
 /// Only active nodes of an active filesystem are found (404
-/// otherwise).
+/// otherwise). A file whose encryption key awaits initialization
+/// is a 409, as on [GetNode].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -405,6 +465,7 @@ pub struct FindNodeWithPath {
   /// once, where it first appears), so a child always wins over
   /// its ancestors, even one listed after it.
   /// The client must be granted every environment.
+  /// At most 64, of at most 4096 bytes each: more is a 400.
   #[serde(default)]
   pub environments: Vec<String>,
 }
@@ -445,6 +506,8 @@ pub struct ListArchivedNodes {
   pub filesystem: Option<FilesystemId>,
   /// Only list entries whose name contains every term as a
   /// case insensitive substring. Empty: no name filter.
+  /// At most 10 terms of at most 256 characters each: more is a
+  /// 400.
   #[serde(default)]
   pub terms: Vec<String>,
   /// Paginate, with `limit` items per page. Default: `30`.
@@ -504,7 +567,7 @@ pub struct GetFilesystemFiles {
 
 /// One file of a [GetFilesystemFilesResponse].
 #[typeshare]
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct FilesystemFileEntry {
   /// The file's path relative to the request's folder,
@@ -518,6 +581,13 @@ pub struct FilesystemFileEntry {
   /// The file's interpolation mode.
   pub interpolation: InterpolationMode,
 }
+
+crate::redact::debug_redacting!(FilesystemFileEntry {
+  path,
+  data: secret,
+  perm,
+  interpolation,
+});
 
 /// Response for [GetFilesystemFiles].
 #[typeshare]

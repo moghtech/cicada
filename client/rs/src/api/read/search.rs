@@ -44,6 +44,7 @@ pub struct Search {
   /// separated terms shorter than 3 characters are ignored (no name
   /// index can serve them), and a keyword without a longer term
   /// matches nothing: every category comes back empty.
+  /// At most 256 characters: a longer one is a 400.
   pub keyword: String,
 }
 

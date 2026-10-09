@@ -4,16 +4,27 @@
 //! ([Signer]), the bodies, the reading of Core's answers, and
 //! [client], the one source both clients and their request methods
 //! are written out from.
+//!
+//! Sending and reading is mogh_auth_client's (`request`, and
+//! `request::blocking` for the blocking client): a signed `POST` is
+//! its `SignedPost`, signed right before each attempt and sent once
+//! more, signed anew, when Core refused its timestamp
+//! (`signed_post`); answers are read with a limit (`json_response`,
+//! `read_body`), an error body up to its `MAX_ERROR_BODY_BYTES`, so
+//! whatever answers in Core's place is not read without end, and
+//! serde's errors never carry a value of a successful body.
 
-use http::{Method, StatusCode};
+use http::StatusCode;
+use mogh_auth_client::request::SignedPost;
 use mogh_error::anyhow::{self, Context as _, anyhow};
-use mogh_error::deserialize_error;
 use mogh_pki::{EncodedKeyPair, Pkcs8PrivateKey, PkiKind};
+use reqwest::header::HeaderValue;
 use serde::Serialize;
-use serde_json::json;
 
 use crate::{
-  API_TYPE_HEADER, CicadaClientState, entities::ClientType,
+  API_TYPE_HEADER, CicadaClientState,
+  api::{RequestBody, read::GetVersion},
+  entities::ClientType,
 };
 
 /// Where a client's requests go and how they are signed, whichever
@@ -69,17 +80,20 @@ impl Signer {
   }
 
   /// Signs a request to `path` with `method`, the scheme every
-  /// authenticated request shares (http `/read` / `/write` and the
-  /// websocket upgrade): an Ed25519 signature over the
+  /// authenticated request shares (the websocket upgrade here; the
+  /// http `/read` / `/write` go out as mogh_auth_client's
+  /// `SignedPost`, [Self::signed_post], signed the same way): an
+  /// Ed25519 signature over the
   /// [message](crate::SignedRequest::message) of this client's host,
   /// the method, path, the current timestamp, a new nonce and the
   /// sha256 of `body`, the exact bytes the request sends (empty for
   /// the upgrade). Returns the five headers which carry it
   /// ([crate::signed_request_headers]), to send with the client type
   /// in [API_TYPE_HEADER].
+  #[cfg(any(feature = "ws", test))]
   pub(crate) fn sign(
     &self,
-    method: &Method,
+    method: &http::Method,
     path: &str,
     body: &[u8],
   ) -> anyhow::Result<[(&'static str, String); 5]> {
@@ -89,46 +103,53 @@ impl Signer {
   }
 
   /// A signed request to `endpoint` (`/read`, `/write`,
-  /// `/auth/manage`): the JSON body, serialized once, and the
-  /// signature headers over the host / method / endpoint /
-  /// timestamp / nonce / body message. The signature covers exactly
-  /// the bytes sent, so they are sent as signed (never
-  /// re-serialized).
+  /// `/auth/manage`), for mogh_auth_client's `signed_post` to send:
+  /// the JSON body, serialized once (straight from `body`: one which
+  /// doesn't serialize is an error) and sent exactly as signed,
+  /// signed right before each attempt for this client's host and
+  /// the endpoint (the path Core receives: a reverse proxy strips a
+  /// path prefix of the address), with the client type and the
+  /// trace context sent along.
   pub(crate) fn signed_post(
     &self,
     endpoint: &str,
     body: &impl Serialize,
-  ) -> anyhow::Result<SignedPost> {
-    let body = serde_json::to_vec(body)
-      .context("Failed to serialize request body")?;
-    let mut headers = vec![
-      (API_TYPE_HEADER, self.client_type.as_ref().to_string()),
-      ("content-type", String::from("application/json")),
-    ];
-    headers.extend(self.sign(&Method::POST, endpoint, &body)?);
+  ) -> anyhow::Result<SignedPost<'_>> {
+    let mut post = SignedPost::new(
+      &format!("{}{endpoint}", self.address),
+      &self.keys,
+      body,
+    )?;
+    // Core would refuse it (413) after reading the start of it.
+    if post.body.len() > crate::MAX_HTTP_BODY_BYTES {
+      return Err(
+        anyhow::Error::new(crate::RequestTooLarge {
+          size: post.body.len(),
+          limit: crate::MAX_HTTP_BODY_BYTES,
+          websocket: false,
+        })
+        .context(StatusCode::PAYLOAD_TOO_LARGE),
+      );
+    }
+    post.host = self.host.clone();
+    post.path_and_query = endpoint.to_string();
+    post.headers.insert(
+      API_TYPE_HEADER,
+      HeaderValue::from_str(self.client_type.as_ref())
+        .context("Invalid client type")?,
+    );
     // The current span's trace context, when this process exports
     // traces (see mogh_logger's trace context helpers): Core joins
     // its handling of the request to the caller's trace.
     if let Some(traceparent) = crate::current_traceparent() {
-      headers.push((crate::TRACEPARENT_HEADER, traceparent));
+      post.headers.insert(
+        crate::TRACEPARENT_HEADER,
+        HeaderValue::from_str(&traceparent)
+          .context("Invalid trace context")?,
+      );
     }
-    Ok(SignedPost {
-      url: format!("{}{endpoint}", self.address),
-      headers,
-      body,
-    })
+    Ok(post)
   }
-}
-
-/// A signed `POST` ([Signer::signed_post]), for either http client
-/// to send as it is.
-pub(crate) struct SignedPost {
-  pub(crate) url: String,
-  /// The client type, the content type, the signature and the
-  /// trace context.
-  pub(crate) headers: Vec<(&'static str, String)>,
-  /// Exactly the bytes signed.
-  pub(crate) body: Vec<u8>,
 }
 
 /// The key pair of a private key requests are signed with: an
@@ -172,81 +193,125 @@ fn signed_host(address: &str) -> anyhow::Result<String> {
   })
 }
 
-/// How much of an error body is read: Core's errors are a few lines,
-/// and whatever answers in its place is not read without end. So of
-/// every answer which is no success: of a signed request, and of the
-/// plain text endpoints. And of the authentication probe's success,
-/// which is a line.
-pub(crate) const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+/// How much of a successful http answer of Core is read: enough for
+/// its largest, a file's contents. Core keeps files of up to 256 MiB
+/// (`MAX_FILE_BYTES` of its node writes), which go out as a JSON
+/// string: a few percent longer for typical text, up to twice for
+/// one of quotes and backslashes (control characters, six times,
+/// are where this gives out). The http transport is the one for
+/// what doesn't fit a message of the device websocket
+/// ([MAX_MESSAGE_BYTES](crate::api::ws::MAX_MESSAGE_BYTES), Core
+/// answers 413 there), so its cap is far above that one. Whatever
+/// answers in Core's place without end is not read further. An
+/// error body is read up to mogh_auth_client's
+/// `MAX_ERROR_BODY_BYTES` (64 KiB).
+pub(crate) const MAX_RESPONSE_BODY_BYTES: usize = 1024 * 1024 * 1024;
+
+// The http transport carries what the websocket can't.
+const _: () = assert!(
+  MAX_RESPONSE_BODY_BYTES >= 4 * crate::api::ws::MAX_MESSAGE_BYTES
+);
+
+/// How much of the authentication probe's success (GetVersion's
+/// answer, a line) and of the plain text endpoints' (`/version`,
+/// `/id`) is read.
+pub(crate) const MAX_SHORT_BODY_BYTES: usize =
+  mogh_auth_client::request::MAX_ERROR_BODY_BYTES;
 
 /// Where the auth management api is served, and signed for: the
 /// path Core receives, under the address.
 pub(crate) const AUTH_MANAGE_PATH: &str = "/auth/manage";
 
+/// How long the clients' default http client waits for a connection
+/// to Core (the name lookup, TCP and TLS).
+pub const CONNECT_TIMEOUT: std::time::Duration =
+  std::time::Duration::from_secs(10);
+
+/// How long a request of the clients' default http client may take,
+/// unless the builder sets another
+/// (`CicadaClientBuilder::timeout`): a Core (or whatever answers in
+/// its place) which takes the connection and never answers fails
+/// the request with a timeout, rather than holding the caller
+/// forever. Every request returns once Core did what it asks (none
+/// waits on anything to run), so a minute is plenty; a file's
+/// contents over a slow link may want more.
+///
+/// The async client counts it for the whole request, from the
+/// connection to the end of the answer's body. The blocking one
+/// (reqwest's blocking client) counts it for each wait: for the
+/// answer's head, then for each read of its body.
+pub const DEFAULT_REQUEST_TIMEOUT: std::time::Duration =
+  std::time::Duration::from_secs(60);
+
 /// The body naming its request type: `{type, params}`, the body of
 /// `/read`, `/write` and the auth management api (as
-/// mogh_auth_client sends that).
-pub(crate) fn request_body(
+/// mogh_auth_client sends that), serialized straight from `params`
+/// ([RequestBody]).
+pub(crate) fn request_body<P: Serialize>(
   req_type: &str,
-  params: impl Serialize,
-) -> serde_json::Value {
-  json!({
-    "type": req_type,
-    "params": params,
-  })
+  params: P,
+) -> RequestBody<'_, P> {
+  RequestBody {
+    r#type: req_type,
+    params,
+  }
 }
 
 /// The `/read` body probing authentication: GetVersion is the
 /// cheapest authenticated request.
-pub(crate) fn version_request() -> serde_json::Value {
-  request_body("GetVersion", json!({}))
+pub(crate) fn version_request() -> RequestBody<'static, GetVersion> {
+  request_body("GetVersion", GetVersion {})
 }
 
-/// What a success of the authentication probe says: Core takes the
-/// key where the answer is the one
-/// [GetVersion](crate::api::read::GetVersion) gets. Anything else
-/// with a success status is something answering in Core's place (a
-/// maintenance page, a catch-all route), which says nothing of the
-/// key: a device taking it for Core's word would switch to a key
-/// Core never saw.
-pub(crate) fn version_state(
-  status: StatusCode,
-  body: &str,
+/// What the authentication probe's answer says
+/// ([CicadaClient::get_client_state](crate::CicadaClient::get_client_state)):
+///
+/// - GetVersion's answer: Core takes the key. A success which is
+///   not that answer (a maintenance page, a catch-all route) is
+///   something answering in Core's place, which says nothing of the
+///   key: a device taking it for Core's word would switch to a key
+///   Core never saw.
+/// - 429: the client's ip is rate limited, whatever the key.
+/// - 401: Core doesn't know the key, unless it answers that the
+///   request is signed for a host Core is not configured as
+///   ([SIGNED_FOR_ANOTHER_HOST](crate::SIGNED_FOR_ANOTHER_HOST)), or
+///   at a time too far from its clock
+///   ([SIGNED_AT_ANOTHER_TIME](crate::SIGNED_AT_ANOTHER_TIME)). No
+///   key gets through then, so it is an error of its own, not
+///   credentials to replace.
+/// - Anything else is an error, its status the outermost context
+///   where Core answered.
+pub(crate) fn client_state(
+  answer: anyhow::Result<crate::api::read::GetVersionResponse>,
 ) -> CicadaClientState {
-  match serde_json::from_str::<crate::api::read::GetVersionResponse>(
-    body,
-  ) {
-    Ok(_) => CicadaClientState::Ok,
-    Err(_) => CicadaClientState::OtherError(
-      anyhow!(
-        "The answer to the authentication check is not one of Cicada Core: something else answers at this address"
+  let e = match answer {
+    Ok(_) => return CicadaClientState::Ok,
+    Err(e) => e,
+  };
+  match e.downcast_ref::<StatusCode>().copied() {
+    Some(StatusCode::TOO_MANY_REQUESTS) => {
+      CicadaClientState::RateLimited
+    }
+    Some(StatusCode::UNAUTHORIZED) => {
+      let refusal = format!("{e:#}");
+      if refusal.contains(crate::SIGNED_FOR_ANOTHER_HOST)
+        || refusal.contains(crate::SIGNED_AT_ANOTHER_TIME)
+      {
+        CicadaClientState::OtherError(e)
+      } else {
+        CicadaClientState::NotAuthenticated
+      }
+    }
+    // Not GetVersion's answer: none of the body is kept.
+    Some(status) if status.is_success() => {
+      CicadaClientState::OtherError(
+        anyhow!(
+          "The answer to the authentication check is not one of Cicada Core: something else answers at this address"
+        )
+        .context(status),
       )
-      .context(status),
-    ),
-  }
-}
-
-/// What a refusal of the authentication probe says. A 401 means
-/// Core doesn't know the client's key, unless it answers that the
-/// request is signed for a host Core is not configured as
-/// ([SIGNED_FOR_ANOTHER_HOST](crate::SIGNED_FOR_ANOTHER_HOST)), or
-/// at a time too far from its clock
-/// ([SIGNED_AT_ANOTHER_TIME](crate::SIGNED_AT_ANOTHER_TIME)). No key
-/// gets through then, so it is an error of its own, not credentials
-/// to replace.
-pub(crate) fn refused_state(
-  status: StatusCode,
-  body: String,
-) -> CicadaClientState {
-  let unknown_key = status == StatusCode::UNAUTHORIZED
-    && !body.contains(crate::SIGNED_FOR_ANOTHER_HOST)
-    && !body.contains(crate::SIGNED_AT_ANOTHER_TIME);
-  if unknown_key {
-    CicadaClientState::NotAuthenticated
-  } else {
-    CicadaClientState::OtherError(
-      deserialize_error(body).context(status),
-    )
+    }
+    _ => CicadaClientState::OtherError(e),
   }
 }
 
@@ -260,32 +325,27 @@ pub(crate) fn refused_state(
 ///   `async` or nothing.
 /// - `await`: what comes after each call which sends or reads,
 ///   `.await` or nothing.
-/// - `client`, `request`, `response`: reqwest's client, request
-///   builder and response of the transport.
-/// - `login`: the auth api's login call of the transport.
+/// - `client`, `response`: reqwest's client and response of the
+///   transport.
+/// - `requests`: mogh_auth_client's request functions for that
+///   client, `mogh_auth_client::request` or
+///   `mogh_auth_client::request::blocking`: the login, the signed
+///   posts and the bounded reading of the answers.
 /// - `test`: the attribute of the tests, `tokio::test` or `test`.
-///
-/// The module defines one function besides, `error_text(response)
-/// -> String`: the body of an error response, read up to
-/// [MAX_ERROR_BODY_BYTES], empty when it can't be read. The async
-/// and the blocking response read their bodies in their own ways.
 macro_rules! client {
   (
     $(#[$client_doc:meta])*
     async: [$($async:tt)?],
     await: [$($await:tt)*],
     client: $client:ty,
-    request: $request:ty,
     response: $response:ty,
-    login: $login:path,
+    requests: $($requests:ident)::+,
     test: $test:meta $(,)?
   ) => {
-    use ::http::StatusCode;
     use ::mogh_auth_client::api::{
       login::MoghAuthLoginRequest, manage::MoghAuthManageRequest,
     };
-    use ::mogh_error::anyhow::{self, Context as _, anyhow};
-    use ::mogh_error::deserialize_error;
+    use ::mogh_error::anyhow::{self, Context as _};
     use ::mogh_pki::Pkcs8PrivateKey;
     use ::serde::{Serialize, de::DeserializeOwned};
 
@@ -301,7 +361,11 @@ macro_rules! client {
         },
       },
       entities::ClientType,
-      request::{AUTH_MANAGE_PATH, Signer, request_body},
+      request::{
+        AUTH_MANAGE_PATH, CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT,
+        MAX_RESPONSE_BODY_BYTES, MAX_SHORT_BODY_BYTES, Signer,
+        request_body,
+      },
     };
 
     $(#[$client_doc])*
@@ -342,6 +406,7 @@ macro_rules! client {
           client_type,
           private_key,
           reqwest: None,
+          timeout: DEFAULT_REQUEST_TIMEOUT,
         }
       }
 
@@ -369,6 +434,15 @@ macro_rules! client {
       /// A request of the auth login api (`/auth/login`), as
       /// mogh_auth_client sends it: unsigned, it carries no key of
       /// this client.
+      ///
+      /// The default http client keeps no cookies, so a login with
+      /// a second factor (`LoginLocalUser` answering `Totp` or
+      /// `Passkey`, then `CompleteTotpLogin` / ...) can't complete:
+      /// its second step needs the session cookie of the first
+      /// (`401` "TOTP login has not been initiated"). For one, give
+      /// [CicadaClientBuilder::reqwest] a client with a cookie store
+      /// (reqwest's `cookies` feature,
+      /// `ClientBuilder::cookie_store(true)`).
       pub $($async)? fn auth_login<T>(
         &self,
         request: T,
@@ -377,8 +451,12 @@ macro_rules! client {
         T: Serialize + MoghAuthLoginRequest,
         T::Response: DeserializeOwned,
       {
-        $login(&self.reqwest, &self.signer.auth_address, request)
-          $($await)*
+        $($requests)::+::login(
+          &self.reqwest,
+          &self.signer.auth_address,
+          request,
+        )
+        $($await)*
       }
 
       /// A request of the auth management api (`/auth/manage`),
@@ -445,46 +523,27 @@ macro_rules! client {
       }
 
       /// Get client state based on an authenticated call to
-      /// [GetVersion](crate::api::read::GetVersion).
+      /// [GetVersion](crate::api::read::GetVersion), signed and
+      /// sent as [Self::read] sends one (see [Self::post]), its
+      /// answer read up to a line's worth
+      /// ([client_state](crate::request::client_state) says what
+      /// each answer means).
       pub $($async)? fn get_client_state(&self) -> CicadaClientState {
-        let mut signed_anew = false;
-        loop {
-          let request = match self
-            .signed_post("/read", &crate::request::version_request())
-          {
-            Ok(request) => request,
-            Err(e) => return CicadaClientState::OtherError(e),
-          };
-          let res = match request
-            .send()
-            $($await)*
-            .context("Failed to reach Cicada API")
-          {
-            Ok(res) => res,
-            Err(e) => return CicadaClientState::OtherError(e),
-          };
-          let status = res.status();
-          if status.is_success() {
-            return crate::request::version_state(
-              status,
-              &error_text(res)$($await)*,
-            );
-          }
-          if status == StatusCode::TOO_MANY_REQUESTS {
-            return CicadaClientState::RateLimited;
-          }
-          let body = error_text(res)$($await)*;
-          // The time to connect may have aged the timestamp: once
-          // more, as [Self::post] does.
-          if status == StatusCode::UNAUTHORIZED
-            && !signed_anew
-            && body.contains(crate::SIGNED_AT_ANOTHER_TIME)
-          {
-            signed_anew = true;
-            continue;
-          }
-          return crate::request::refused_state(status, body);
-        }
+        let post = match self
+          .signer
+          .signed_post("/read", &crate::request::version_request())
+        {
+          Ok(post) => post,
+          Err(e) => return CicadaClientState::OtherError(e),
+        };
+        crate::request::client_state(
+          $($requests)::+::signed_post(
+            &self.reqwest,
+            &post,
+            MAX_SHORT_BODY_BYTES,
+          )
+          $($await)*,
+        )
       }
 
       // ==============
@@ -561,34 +620,10 @@ macro_rules! client {
           .map(|_| ())
       }
 
-      /// The signed request to `endpoint` ([Signer::signed_post]),
-      /// ready to send.
-      fn signed_post<B: Serialize>(
-        &self,
-        endpoint: &str,
-        body: &B,
-      ) -> anyhow::Result<$request> {
-        let signed = self.signer.signed_post(endpoint, body)?;
-        let mut request = self.reqwest.post(signed.url);
-        for (header, value) in signed.headers {
-          request = request.header(header, value);
-        }
-        Ok(request.body(signed.body))
-      }
-
-      /// The signed request to `endpoint`, sent.
-      $($async)? fn send_signed<B: Serialize>(
-        &self,
-        endpoint: &str,
-        body: &B,
-      ) -> anyhow::Result<$response> {
-        self
-          .signed_post(endpoint, body)?
-          .send()
-          $($await)*
-          .context("Failed to reach Cicada API")
-      }
-
+      /// A signed request to `endpoint`, its answer read up to
+      /// [MAX_RESPONSE_BODY_BYTES] and parsed (mogh_auth_client's
+      /// `signed_post`, which keeps none of a body serde refuses).
+      ///
       /// A request is signed before it is sent, so the time to
       /// connect counts against Core's timestamp tolerance (a second
       /// by default). When Core says the timestamp is what it
@@ -596,42 +631,26 @@ macro_rules! client {
       /// ([SIGNED_AT_ANOTHER_TIME](crate::SIGNED_AT_ANOTHER_TIME),
       /// which it finds out before anything else and counts against
       /// nobody), the request goes out once more, signed anew, over
-      /// a connection which is open by then
-      /// ([Self::open_connection]).
+      /// a connection opened before (an unsigned `HEAD` of the
+      /// endpoint, no credential in it).
       $($async)? fn post<B: Serialize, R: DeserializeOwned>(
         &self,
         endpoint: &str,
         body: B,
       ) -> anyhow::Result<R> {
-        let res = self.send_signed(endpoint, &body)$($await)*?;
-        if res.status() != StatusCode::UNAUTHORIZED {
-          return json_response(res)$($await)*;
-        }
-        let refusal = error_text(res)$($await)*;
-        if !refusal.contains(crate::SIGNED_AT_ANOTHER_TIME) {
-          return Err(
-            deserialize_error(refusal)
-              .context(StatusCode::UNAUTHORIZED),
-          );
-        }
-        self.open_connection()$($await)*;
-        json_response(self.send_signed(endpoint, &body)$($await)*?)
-          $($await)*
-      }
-
-      /// Makes sure a connection to Core is open, for a request
-      /// signed anew to go out over at once. Core answers a
-      /// timestamp it refuses on the headers alone: a body it did
-      /// not read closed the connection the request came over, and
-      /// the next request would be signed before another one is set
-      /// up, as the first was. An unsigned `GET /version` opens it.
-      /// Best effort.
-      $($async)? fn open_connection(&self) {
-        let _ = self.version()$($await)*;
+        let post = self.signer.signed_post(endpoint, &body)?;
+        $($requests)::+::signed_post(
+          &self.reqwest,
+          &post,
+          MAX_RESPONSE_BODY_BYTES,
+        )
+        $($await)*
       }
 
       /// A plain text endpoint (`/version`, `/id`): an
-      /// unsigned `GET`.
+      /// unsigned `GET`. Its value only on success, read up to
+      /// [MAX_SHORT_BODY_BYTES]: an error page (of a proxy, say) is
+      /// never mistaken for one, nor a body without end read.
       $($async)? fn text(
         &self,
         endpoint: &str,
@@ -642,7 +661,26 @@ macro_rules! client {
           .send()
           $($await)*
           .context("Failed to reach Cicada API")?;
-        text_response(res, endpoint)$($await)*
+        let status = res.status();
+        if !status.is_success() {
+          let error = $($requests)::+::error_text(res)$($await)*;
+          return Err(
+            ::mogh_error::deserialize_error(error).context(status),
+          );
+        }
+        let body =
+          $($requests)::+::read_body(res, MAX_SHORT_BODY_BYTES)
+            $($await)*
+            .with_context(|| {
+              format!("Failed to read {endpoint} response")
+            })?;
+        anyhow::ensure!(
+          !body.truncated,
+          "The {endpoint} response is longer than {MAX_SHORT_BODY_BYTES} bytes: something else answers at this address"
+        );
+        String::from_utf8(body.bytes).with_context(|| {
+          format!("The {endpoint} response is not UTF-8 text")
+        })
       }
 
       /// A token call: an unsigned `POST` of the json `body` to
@@ -665,7 +703,8 @@ macro_rules! client {
           .send()
           $($await)*
           .context("Failed to reach Cicada API")?;
-        json_response(res)$($await)*
+        $($requests)::+::json_response(res, MAX_RESPONSE_BODY_BYTES)
+          $($await)*
       }
     }
 
@@ -703,14 +742,28 @@ macro_rules! client {
       client_type: ClientType,
       private_key: &'a Pkcs8PrivateKey,
       reqwest: Option<$client>,
+      timeout: std::time::Duration,
     }
 
     impl CicadaClientBuilder<'_> {
       /// Use a custom reqwest client instead of the default, which
-      /// follows no redirects: a signed request is made for one host
-      /// and path, and whatever redirects it would get its body.
+      /// follows no redirects (a signed request is made for one host
+      /// and path, and whatever redirects it would get its body), and
+      /// is bounded: [CONNECT_TIMEOUT](crate::CONNECT_TIMEOUT)
+      /// to connect,
+      /// [Self::timeout] per request. The given client keeps its own
+      /// redirect policy and timeouts.
       pub fn reqwest(mut self, reqwest: $client) -> Self {
         self.reqwest = Some(reqwest);
+        self
+      }
+
+      /// How long a request of the default http client may take:
+      /// [DEFAULT_REQUEST_TIMEOUT](crate::DEFAULT_REQUEST_TIMEOUT)
+      /// (a minute) unless set here, which says how it is counted.
+      /// A client given to [Self::reqwest] keeps its own.
+      pub fn timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.timeout = timeout;
         self
       }
 
@@ -723,52 +776,19 @@ macro_rules! client {
           client_type,
           private_key,
           reqwest,
+          timeout,
         } = self;
         let signer = Signer::new(&address, client_type, private_key)?;
         let reqwest = match reqwest {
           Some(reqwest) => reqwest,
           None => <$client>::builder()
             .redirect(::reqwest::redirect::Policy::none())
+            .connect_timeout(CONNECT_TIMEOUT)
+            .timeout(timeout)
             .build()
             .context("Failed to build the http client")?,
         };
         Ok(CicadaClient { reqwest, signer })
-      }
-    }
-
-    /// The shared success / error handling of every JSON request:
-    /// the body on success, the deserialized server error (with the
-    /// status attached as context) otherwise.
-    $($async)? fn json_response<R: DeserializeOwned>(
-      res: $response,
-    ) -> anyhow::Result<R> {
-      let status = res.status();
-      if status.is_success() {
-        match res.json()$($await)* {
-          Ok(res) => Ok(res),
-          Err(e) => Err(anyhow!("{e:#?}").context(status)),
-        }
-      } else {
-        let error = error_text(res)$($await)*;
-        Err(deserialize_error(error).context(status))
-      }
-    }
-
-    /// The plain-text endpoints (`/version`, `/id`) return
-    /// their value only on success: a 4xx/5xx body (an error page,
-    /// a proxy response) must never be mistaken for one.
-    $($async)? fn text_response(
-      res: $response,
-      endpoint: &str,
-    ) -> anyhow::Result<String> {
-      let status = res.status();
-      if status.is_success() {
-        res.text()$($await)*.with_context(|| {
-          format!("Failed to read {endpoint} response")
-        })
-      } else {
-        let error = error_text(res)$($await)*;
-        Err(deserialize_error(error).context(status))
       }
     }
 
@@ -778,9 +798,47 @@ macro_rules! client {
 
       use super::*;
       use crate::request::tests::{
-        AUTH_MANAGE_BODY, TOKEN_RESPONSES, assert_signed_auth_manage,
-        assert_token_calls, token_server,
+        AUTH_MANAGE_BODY, TOKEN_RESPONSES, USER_ID_RESPONSE,
+        assert_signed_auth_manage, assert_token_calls, silent_server,
+        token_server,
       };
+
+      /// A Core which takes the connection and never answers fails
+      /// the request once its timeout passed, rather than holding the
+      /// caller: a signed request, and a plain one.
+      #[$test]
+      $($async)? fn requests_time_out() {
+        let address = silent_server();
+        let keys =
+          EncodedKeyPair::generate(PkiKind::Signature).unwrap();
+        let client = CicadaClient::builder(
+          &address,
+          ClientType::User,
+          &keys.private,
+        )
+        .timeout(std::time::Duration::from_millis(300))
+        .build()
+        .unwrap();
+        let started = std::time::Instant::now();
+        let e = client
+          .read(crate::api::read::GetVersion {})
+          $($await)*
+          .unwrap_err();
+        let timed_out = |e: &anyhow::Error| {
+          e.chain().any(|e| {
+            e.downcast_ref::<::reqwest::Error>()
+              .is_some_and(::reqwest::Error::is_timeout)
+          })
+        };
+        assert!(timed_out(&e), "{e:#}");
+        let e = client.version()$($await)*.unwrap_err();
+        assert!(timed_out(&e), "{e:#}");
+        assert!(
+          started.elapsed() < std::time::Duration::from_secs(5),
+          "{:?}",
+          started.elapsed()
+        );
+      }
 
       /// The api token calls carry their own credential (the api
       /// key, or the token they act on) to their typed route,
@@ -838,29 +896,39 @@ macro_rules! client {
       /// (`/auth/manage`), with the untyped root's body.
       #[$test]
       $($async)? fn signing_key_clients_sign_auth_manage_as_users() {
+        let (address, received) =
+          token_server(vec![USER_ID_RESPONSE]);
         let user =
           EncodedKeyPair::generate(PkiKind::Signature).unwrap();
-        let client = CicadaClient::signing_key(
-          "https://cicada.example.com/",
-          &user.private,
-        )
-        .build()
-        .unwrap();
-        assert_eq!(client.signer.client_type, ClientType::User);
-        let request = client
-          .signed_post(
-            AUTH_MANAGE_PATH,
-            &request_body("GetUserId", AUTH_MANAGE_BODY),
-          )
-          .unwrap()
+        let client = CicadaClient::signing_key(&address, &user.private)
           .build()
           .unwrap();
-        assert_signed_auth_manage(
-          &user,
-          request.url().as_str(),
-          request.headers(),
-          request.body().unwrap().as_bytes().unwrap(),
+        assert_eq!(client.signer.client_type, ClientType::User);
+        let response =
+          client.auth_manage(AUTH_MANAGE_BODY)$($await)*.unwrap();
+        assert_eq!(response.id, "user-1");
+        let host = address.trim_start_matches("http://");
+        assert_signed_auth_manage(&user, host, &received.recv().unwrap());
+      }
+
+      /// The plain text endpoints read their answer with a limit:
+      /// a longer one (whatever answers in Core's place) is an error,
+      /// not read on.
+      #[$test]
+      $($async)? fn plain_text_answers_are_read_with_a_limit() {
+        let long: &'static str = Box::leak(
+          "x".repeat(MAX_SHORT_BODY_BYTES + 1).into_boxed_str(),
         );
+        let (address, _received) = token_server(vec!["0.23.0", long]);
+        let keys =
+          EncodedKeyPair::generate(PkiKind::Signature).unwrap();
+        let client =
+          CicadaClient::builder(&address, ClientType::User, &keys.private)
+            .build()
+            .unwrap();
+        assert_eq!(client.version()$($await)*.unwrap(), "0.23.0");
+        let e = client.version()$($await)*.unwrap_err();
+        assert!(format!("{e:#}").contains("longer than"), "{e:#}");
       }
     }
   };
@@ -870,7 +938,10 @@ pub(crate) use client;
 
 #[cfg(test)]
 pub(crate) mod tests {
+  use http::Method;
   use mogh_pki::{EncodedKeyPair, PkiKind, SpkiPublicKey};
+
+  use serde_json::json;
 
   use super::*;
   use crate::{
@@ -889,10 +960,12 @@ pub(crate) mod tests {
 
   /// A request [token_server] received.
   pub(crate) struct Received {
-    request_line: String,
+    pub(crate) request_line: String,
     /// Lowercase names.
-    headers: Vec<(String, String)>,
-    body: serde_json::Value,
+    pub(crate) headers: Vec<(String, String)>,
+    pub(crate) body: serde_json::Value,
+    /// The body as it came, which a signature covers.
+    pub(crate) raw_body: Vec<u8>,
   }
 
   /// What [token_server] answers the api token calls with, in the
@@ -952,12 +1025,30 @@ pub(crate) mod tests {
         tx.send(Received {
           request_line: request_line.trim_end().to_string(),
           headers,
-          body: serde_json::from_slice(&body).unwrap(),
+          body: serde_json::from_slice(&body)
+            .unwrap_or(serde_json::Value::Null),
+          raw_body: body,
         })
         .unwrap();
       }
     });
     (address, rx)
+  }
+
+  /// An http server which takes every connection and never answers,
+  /// holding it open. Returns its address.
+  pub(crate) fn silent_server() -> String {
+    let listener =
+      std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address =
+      format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+      let mut held = Vec::new();
+      for stream in listener.incoming() {
+        held.push(stream);
+      }
+    });
+    address
   }
 
   /// The api token calls a client made against [token_server]
@@ -1026,36 +1117,42 @@ pub(crate) mod tests {
     mogh_auth_client::api::manage::GetUserId =
     mogh_auth_client::api::manage::GetUserId {};
 
+  /// What [token_server] answers a signed `GetUserId`.
+  pub(crate) const USER_ID_RESPONSE: &str = r#"{"id":"user-1"}"#;
+
   /// A signed auth management request, as a signing key client of
-  /// `user` built it for `https://cicada.example.com`: to
-  /// `/auth/manage`, as a user, with the untyped root's body, and
-  /// signed by the user's key over exactly that.
+  /// `user` sent it to [token_server] at `host`: to `/auth/manage`,
+  /// as a user, with the untyped root's body, and signed by the
+  /// user's key for the host, over exactly that body.
   pub(crate) fn assert_signed_auth_manage(
     user: &EncodedKeyPair,
-    url: &str,
-    headers: &http::HeaderMap,
-    body: &[u8],
+    host: &str,
+    request: &Received,
   ) {
-    assert_eq!(url, "https://cicada.example.com/auth/manage");
+    assert_eq!(request.request_line, "POST /auth/manage HTTP/1.1");
     let header = |name: &str| {
-      headers.get(name).unwrap().to_str().unwrap().to_string()
+      request
+        .headers
+        .iter()
+        .find(|(header, _)| header == name)
+        .map(|(_, value)| value.clone())
+        .unwrap_or_else(|| panic!("no {name} header"))
     };
     assert_eq!(header(API_TYPE_HEADER), "User");
     assert_eq!(
-      serde_json::from_slice::<serde_json::Value>(body).unwrap(),
+      request.body,
       json!({ "type": "GetUserId", "params": {} })
     );
-    let signed = Signed::of(headers.iter().map(|(header, value)| {
-      (header.to_string(), value.to_str().unwrap().to_string())
-    }));
+    let signed = Signed::of(request.headers.iter().cloned());
     assert_eq!(signed.public_key, user.public.as_str());
+    assert_eq!(signed.host, host);
     signed
       .verify(
-        "cicada.example.com",
+        host,
         "POST",
         "/auth/manage",
         signed.timestamp,
-        body,
+        &request.raw_body,
       )
       .unwrap();
   }
@@ -1222,11 +1319,13 @@ pub(crate) mod tests {
     assert_ne!(first.signature, second.signature);
   }
 
-  /// A signed post carries the client type, the content type and
-  /// the signature over exactly the body it sends, to the endpoint
-  /// under the address.
+  /// A signed post goes to the endpoint under the address, and is
+  /// signed for the address' host and the endpoint itself (the path
+  /// Core receives: a reverse proxy strips the address' path
+  /// prefix), with the client type along and exactly the body it
+  /// sends.
   #[test]
-  fn signed_posts_send_the_bytes_they_sign() {
+  fn signed_posts_are_signed_for_what_core_receives() {
     let device =
       EncodedKeyPair::generate(PkiKind::Signature).unwrap();
     let signer = signer(
@@ -1236,36 +1335,93 @@ pub(crate) mod tests {
     );
     let post =
       signer.signed_post("/read", &version_request()).unwrap();
-    assert_eq!(post.url, "https://cicada.example.com/prefix/read");
     assert_eq!(
-      serde_json::from_slice::<serde_json::Value>(&post.body)
-        .unwrap(),
-      version_request()
+      post.url.as_str(),
+      "https://cicada.example.com/prefix/read"
     );
-    let header = |name: &str| {
-      post
-        .headers
-        .iter()
-        .find(|(header, _)| *header == name)
-        .map(|(_, value)| value.as_str())
-    };
-    assert_eq!(header(API_TYPE_HEADER), Some("Device"));
-    assert_eq!(header("content-type"), Some("application/json"));
-    let signed = Signed::of(
-      post
-        .headers
-        .iter()
-        .map(|(header, value)| (header.to_string(), value.clone())),
+    assert_eq!(post.host, "cicada.example.com");
+    assert_eq!(post.path_and_query, "/read");
+    assert_eq!(post.keys.public.as_str(), device.public.as_str());
+    // The tagged body, as its text: `type` first.
+    assert_eq!(
+      String::from_utf8(post.body.clone()).unwrap(),
+      r#"{"type":"GetVersion","params":{}}"#
     );
-    signed
-      .verify(
-        "cicada.example.com",
-        "POST",
-        "/read",
-        signed.timestamp,
-        &post.body,
-      )
+    assert_eq!(post.headers.get(API_TYPE_HEADER).unwrap(), "Device");
+  }
+
+  /// A body over what Core reads of an http request is not sent:
+  /// refused as Core would (413), and told apart as the client's
+  /// own refusal ([crate::RequestTooLarge]). One at the limit goes.
+  #[test]
+  fn signed_posts_over_the_body_limit_are_not_sent() {
+    let keys = EncodedKeyPair::generate(PkiKind::Signature).unwrap();
+    let signer =
+      signer("https://c.example.com", ClientType::Device, &keys);
+    // The envelope: `{"type":"T","params":"..."}`.
+    let envelope = r#"{"type":"T","params":""}"#.len();
+    let params = |len: usize| "x".repeat(len - envelope);
+    let limit = crate::MAX_HTTP_BODY_BYTES;
+    let at_limit = params(limit);
+    let post = signer
+      .signed_post("/write", &request_body("T", at_limit.as_str()))
       .unwrap();
+    assert_eq!(post.body.len(), limit);
+    let over = params(limit + 1);
+    let e = signer
+      .signed_post("/write", &request_body("T", over.as_str()))
+      .err()
+      .expect("an oversized body was signed to be sent");
+    assert_eq!(
+      e.downcast_ref::<StatusCode>(),
+      Some(&StatusCode::PAYLOAD_TOO_LARGE)
+    );
+    assert_eq!(
+      e.downcast_ref::<crate::RequestTooLarge>(),
+      Some(&crate::RequestTooLarge {
+        size: limit + 1,
+        limit,
+        websocket: false,
+      })
+    );
+  }
+
+  /// A request which doesn't serialize (a path which is not UTF-8)
+  /// is an error of the request, never a panic of the client: the
+  /// body goes straight from the request to its text.
+  #[cfg(unix)]
+  #[test]
+  fn a_request_which_does_not_serialize_is_an_error() {
+    use std::os::unix::ffi::OsStrExt as _;
+    let keys = EncodedKeyPair::generate(PkiKind::Signature).unwrap();
+    let signer =
+      signer("https://c.example.com", ClientType::Device, &keys);
+    let request = crate::api::read::FindNodeWithPath {
+      filesystem: crate::entities::filesystem::FilesystemId(
+        String::from("fs"),
+      ),
+      path: std::path::PathBuf::from(std::ffi::OsStr::from_bytes(
+        b"app/\xff.yaml",
+      )),
+      interpolated: false,
+      environments: Vec::new(),
+    };
+    let e = signer
+      .signed_post(
+        "/read",
+        &request_body("FindNodeWithPath", &request),
+      )
+      .err()
+      .expect("a path which is not UTF-8 serialized");
+    assert!(format!("{e:#}").contains("UTF-8"), "{e:#}");
+    let e = crate::api::ws::WsRequest::new(
+      1,
+      "FindNodeWithPath",
+      &request,
+      None,
+    )
+    .expect_err("a path which is not UTF-8 serialized");
+    assert!(e.to_string().contains("UTF-8"), "{e}");
   }
 
   /// A request is signed for the host of the address it is sent to,
@@ -1356,19 +1512,31 @@ pub(crate) mod tests {
   /// key gets through, and none is to be replaced.
   #[test]
   fn refusals_which_are_not_about_the_key_are_told_apart() {
-    let state = |status, body: &str| {
-      refused_state(
+    // Core's answer as the client reads it (mogh_auth_client's
+    // parse of an error body).
+    let answer = |status, body: &str| {
+      mogh_auth_client::request::parse_response(
         status,
-        serde_json::json!({ "error": body }).to_string(),
+        body.as_bytes(),
       )
+    };
+    let state = |status, body: &str| {
+      client_state(answer(
+        status,
+        &serde_json::json!({ "error": body }).to_string(),
+      ))
     };
     assert!(matches!(
       state(StatusCode::UNAUTHORIZED, "Invalid client credentials"),
       CicadaClientState::NotAuthenticated
     ));
     assert!(matches!(
-      refused_state(StatusCode::UNAUTHORIZED, String::new()),
+      client_state(answer(StatusCode::UNAUTHORIZED, "")),
       CicadaClientState::NotAuthenticated
+    ));
+    assert!(matches!(
+      state(StatusCode::TOO_MANY_REQUESTS, "Too many attempts"),
+      CicadaClientState::RateLimited
     ));
     for (status, body) in [
       (
@@ -1400,6 +1568,12 @@ pub(crate) mod tests {
   /// is no word on the key, with a success status or not.
   #[test]
   fn a_success_which_is_not_cores_authenticates_nothing() {
+    let version_state = |status, body: &str| {
+      client_state(mogh_auth_client::request::parse_response(
+        status,
+        body.as_bytes(),
+      ))
+    };
     assert!(matches!(
       version_state(StatusCode::OK, r#"{"version":"0.21.0"}"#),
       CicadaClientState::Ok
@@ -1479,6 +1653,35 @@ pub(crate) mod tests {
         "POST /read/GetApiTokenInfo HTTP/1.1"
       );
     }
+  }
+
+  /// The http transport carries what doesn't fit a websocket
+  /// message: an answer past the websocket's cap (a file of more
+  /// than 64 MiB, which Core keeps up to 256 MiB) is read whole.
+  #[cfg(feature = "async")]
+  #[tokio::test]
+  async fn answers_past_the_websocket_cap_are_read_over_http() {
+    let data = "x".repeat(crate::api::ws::MAX_MESSAGE_BYTES + 1024);
+    let answer: &'static str = Box::leak(
+      format!(r#"{{"env_file":"{data}"}}"#).into_boxed_str(),
+    );
+    let (address, _received) = token_server(vec![answer]);
+    let keys = EncodedKeyPair::generate(PkiKind::Signature).unwrap();
+    let client = crate::CicadaClient::builder(
+      &address,
+      ClientType::Device,
+      &keys.private,
+    )
+    .build()
+    .unwrap();
+    let response = client
+      .read(crate::api::read::GetEnvironmentEnvFile {
+        environments: vec![String::from("app")],
+        local_only: false,
+      })
+      .await
+      .unwrap();
+    assert_eq!(response.env_file.len(), data.len());
   }
 
   /// The async client's requests are `Send` futures: they can be
