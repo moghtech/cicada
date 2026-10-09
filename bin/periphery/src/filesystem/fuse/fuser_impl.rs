@@ -54,6 +54,28 @@ fn errno_for_inode(e: &anyhow::Error, fallback: Errno) -> Errno {
   }
 }
 
+/// Whether Core answered a read of a file's contents (FindNode) with
+/// what it answers for contents it cannot produce now: 409 (the
+/// file's encryption key awaits initialization, or is archived) or
+/// 503 (its KMS or key provider cannot be reached). The file exists:
+/// an I/O failure (EIO), never a missing or stale file. (A Core from
+/// before decision D28 served such a file with `data: null`, which
+/// a read answers with EIO as well.)
+fn contents_unavailable(e: &anyhow::Error) -> bool {
+  has_status(e, StatusCode::CONFLICT)
+    || has_status(e, StatusCode::SERVICE_UNAVAILABLE)
+}
+
+/// [errno_for_inode] of a read of a file's contents: EIO for the
+/// answers of [contents_unavailable].
+fn contents_errno(e: &anyhow::Error, fallback: Errno) -> Errno {
+  if contents_unavailable(e) {
+    Errno::EIO
+  } else {
+    errno_for_inode(e, fallback)
+  }
+}
+
 /// The errno for a failed request creating or renaming an entry by
 /// name (create, mkdir, rename): EEXIST when the name was taken
 /// meanwhile, by another process or device (409), ENOENT when a
@@ -524,6 +546,13 @@ impl Filesystem for FuseFs {
           self.attach_snapshot(fh, snapshot.clone());
           snapshot
         }
+        Err(e) if contents_unavailable(&e) => {
+          warn!(
+            "READ FAILED: The contents are not available (encryption key not initialized?) | inode: {ino} | {e:#}"
+          );
+          reply.error(Errno::EIO);
+          return;
+        }
         Err(e) => {
           debug!(
             "READ FAILED: Could not find node | inode: {ino} | {e:#}"
@@ -590,6 +619,8 @@ impl Filesystem for FuseFs {
       reply.opened(FileHandle(0), FopenFlags::empty());
       return;
     }
+    // A writing open may truncate (see InodeLocks).
+    let _ordered = writing.then(|| self.inode_locks.lock(ino));
     // A writing open starts without a snapshot (the first read
     // after a write fetches afresh), so it only needs to know the
     // node exists: a metadata read, which fetches no contents and
@@ -654,6 +685,12 @@ impl Filesystem for FuseFs {
         let fh = self.open_handle(ino, Some(snapshot), false, false);
         reply.opened(fh, FopenFlags::empty());
       }
+      Err(e) if contents_unavailable(&e) => {
+        warn!(
+          "OPEN FAILED: The contents are not available (encryption key not initialized?) | inode: {ino} | {e:#}"
+        );
+        reply.error(Errno::EIO);
+      }
       Err(e) => {
         debug!(
           "OPEN FAILED: Could not find node | inode: {ino} | {e:#}"
@@ -666,11 +703,12 @@ impl Filesystem for FuseFs {
   fn flush(
     &self,
     _req: &fuser::Request,
-    _ino: INodeNo,
+    INodeNo(ino): INodeNo,
     fh: FileHandle,
     _lock_owner: LockOwner,
     reply: ReplyEmpty,
   ) {
+    let _ordered = self.inode_locks.lock(self.resolve_ino(ino));
     // Writes go straight to Core, so nothing is buffered but an
     // incomplete character a write ended with (see HeldTail): sent
     // now, so `close` fails (EIO) when Core refuses it. A flush
@@ -696,13 +734,14 @@ impl Filesystem for FuseFs {
   fn release(
     &self,
     _req: &fuser::Request,
-    _ino: INodeNo,
+    INodeNo(ino): INodeNo,
     fh: FileHandle,
     _flags: OpenFlags,
     _lock_owner: Option<LockOwner>,
     _flush: bool,
     reply: ReplyEmpty,
   ) {
+    let _ordered = self.inode_locks.lock(self.resolve_ino(ino));
     // What no flush took: a truncate on open or a create without a
     // write after it, writes after the last flush (through an
     // mmap), or a flush whose checkpoint failed. Bytes still held
@@ -845,6 +884,7 @@ impl Filesystem for FuseFs {
       return;
     }
     let ino = self.resolve_ino(ino);
+    let _ordered = self.inode_locks.lock(ino);
 
     // A write through no known handle (never expected) has nowhere
     // to hold an incomplete character back: sent as is.
@@ -937,6 +977,7 @@ impl Filesystem for FuseFs {
       reply.attr(&FuseFs::TTL, &self.root);
       return;
     }
+    let _ordered = self.inode_locks.lock(ino);
 
     // Bytes held back on the file's handles (see HeldTail) are
     // written before its size changes, so the truncate sizes the
@@ -1384,7 +1425,7 @@ impl FuseFs {
         debug!(
           "SETATTR FAILED: Could not read node for truncate | inode: {ino} | {e:#}"
         );
-        return Err(errno_for_inode(&e, Errno::ENOENT));
+        return Err(contents_errno(&e, Errno::ENOENT));
       }
     };
     let mut current = current.into_bytes();
@@ -1480,7 +1521,13 @@ impl FuseFs {
           "RENAME FAILED: Could not read node | inode: {} | {e:#}",
           source.inode
         );
-        return Err(entry_errno(&e));
+        // Its contents unavailable (409, 503): an I/O failure, not
+        // a name taken meanwhile (EEXIST, entry_errno's 409).
+        return Err(if contents_unavailable(&e) {
+          Errno::EIO
+        } else {
+          entry_errno(&e)
+        });
       }
     };
     if let Err(e) = self.api.write_discarding(UpdateNodeData {
@@ -1804,6 +1851,38 @@ mod tests {
       errno_for_inode(&anyhow::anyhow!("no status"), Errno::ENOENT),
       Errno::ENOENT
     );
+  }
+
+  /// A file whose contents Core cannot produce now (its key awaits
+  /// initialization: 409 since D28, where Core used to serve it
+  /// with `data: null`; its KMS unreachable: 503) reads, opens and
+  /// truncates as an I/O failure, never as a missing or stale file;
+  /// everything else maps as for any inode request.
+  #[test]
+  fn unavailable_contents_are_eio() {
+    for answer in
+      [StatusCode::CONFLICT, StatusCode::SERVICE_UNAVAILABLE]
+    {
+      assert!(contents_unavailable(&status(answer)));
+      assert_eq!(
+        contents_errno(&status(answer), Errno::ENOENT),
+        Errno::EIO
+      );
+    }
+    // Before: open / read mapped a 409 to their fallback.
+    assert_eq!(
+      errno_for_inode(&status(StatusCode::CONFLICT), Errno::ENOENT),
+      Errno::ENOENT
+    );
+    assert_eq!(
+      contents_errno(&status(StatusCode::NOT_FOUND), Errno::ENOENT),
+      Errno::ESTALE
+    );
+    assert_eq!(
+      contents_errno(&status(StatusCode::FORBIDDEN), Errno::ENOENT),
+      Errno::ENOENT
+    );
+    assert!(!contents_unavailable(&status(StatusCode::NOT_FOUND)));
   }
 
   /// Create, mkdir and rename all map Core's answers this way: a

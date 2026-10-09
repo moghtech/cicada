@@ -1,17 +1,19 @@
-use std::{ffi::CString, os::unix::ffi::OsStrExt as _, path::Path};
+use std::{ffi::CString, path::Path};
 
 use anyhow::Context as _;
 
 use crate::{
-  config::periphery_config, options::FilesystemMountOptions,
+  config::periphery_config,
+  filesystem::{
+    safe::{Dir, Kind},
+    target::{Target, mount_tmpfs, on_tmpfs},
+  },
+  options::FilesystemMountOptions,
 };
 
 pub mod clear;
 pub mod sync;
 pub mod watch;
-
-/// TMPFS_MAGIC from linux/magic.h
-const TMPFS_MAGIC: i64 = 0x0102_1994;
 
 /// Keeps a RAM backed directory synced to the source filesystem.
 /// The mountpoint is used as is when it is already on a tmpfs (one
@@ -137,57 +139,51 @@ pub fn mount(
 }
 
 /// Ensures the mountpoint is a RAM backed directory, mounting a
-/// tmpfs if needed. Returns whether it is fresh (empty): a new mount
-/// or a directory just created, as opposed to one being reused.
+/// tmpfs if needed, and returns it opened (see
+/// [crate::filesystem::target]: below the mount `root` it is
+/// reached without following a symlink, and the tmpfs is mounted
+/// on exactly the directory reached), with whether it is fresh
+/// (empty): a new mount or a directory just created, as opposed to
+/// one being reused. On success the target is the mount's own (see
+/// [crate::mount::target_set_up]).
 pub(super) fn ensure_dir_target(
   options: &FilesystemMountOptions,
+  root: &Path,
   uid: u32,
   gid: u32,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<(bool, Dir)> {
   let mountpoint = &options.local_mountpoint;
-
-  clear_conflicts(
-    mountpoint,
-    true,
-    &periphery_config().default_mount_root,
-  )?;
-  let existed = mountpoint.exists();
-  crate::filesystem::ensure_mountpoint_dir(mountpoint)?;
+  let target = Target::ensure(mountpoint, root)?;
+  let created = target.ensure_dir()?;
+  let dir = target.open_dir().with_context(|| {
+    format!("Failed to open mountpoint {mountpoint:?}")
+  })?;
 
   // Already RAM backed: either a tmpfs from a previous run, or a
   // directory under an existing tmpfs such as /run. Use it as is,
   // no privileges needed. A directory just created under a parent
   // tmpfs is as fresh (empty) as a new mount.
-  if is_on_tmpfs(mountpoint)? {
-    if !existed {
+  if on_tmpfs(dir.as_file())
+    .with_context(|| format!("Failed to statfs {mountpoint:?}"))?
+  {
+    if created {
       info!(
         "[TMPFS] Created {mountpoint:?} on existing tmpfs for {}",
         options.name
       );
     }
-    return Ok(!existed);
+    crate::mount::target_set_up(mountpoint);
+    return Ok((created, dir));
   }
 
   let source = CString::new(options.name.as_str())
     .context("Filesystem name contains a null byte")?;
-  let target = CString::new(mountpoint.as_os_str().as_bytes())
-    .context("Mountpoint contains a null byte")?;
   let root_mode = root_mode(options.rw);
   let data =
     CString::new(format!("mode={root_mode:o},uid={uid},gid={gid}"))
       .expect("tmpfs mount data contains a null byte");
 
-  let result = unsafe {
-    libc::mount(
-      source.as_ptr(),
-      target.as_ptr(),
-      c"tmpfs".as_ptr(),
-      libc::MS_NOSUID | libc::MS_NODEV,
-      data.as_ptr() as *const libc::c_void,
-    )
-  };
-  if result != 0 {
-    let e = std::io::Error::last_os_error();
+  if let Err(e) = mount_tmpfs(&dir, &source, &data) {
     let permission = e.raw_os_error() == Some(libc::EPERM);
     let mut e = anyhow::Error::from(e);
     if permission {
@@ -204,32 +200,76 @@ pub(super) fn ensure_dir_target(
     options.name
   );
 
-  Ok(true)
+  // The descriptor still names the directory underneath: the fresh
+  // tmpfs is its name in the parent, looked up again.
+  let dir = target.open_dir().with_context(|| {
+    format!("Failed to open the tmpfs mounted at {mountpoint:?}")
+  })?;
+  check_reach(&dir, mountpoint)?;
+  crate::mount::target_set_up(mountpoint);
+  Ok((true, dir))
+}
+
+/// A tmpfs periphery mounted must reach the applications reading it.
+/// In a container, a bind mount is private by default (docker's
+/// `rprivate`, Kubernetes' `mountPropagation: None`): a tmpfs mounted
+/// into it stays in periphery's own mount namespace, while the host
+/// and every container binding the same directory keep seeing the
+/// directory underneath, empty or stale. The sync would succeed,
+/// the ready marker go up and the hooks fire over files nobody can
+/// read. So a tmpfs that does not propagate, under a directory bound
+/// in from elsewhere, is detached again and refused for good, the
+/// fix in the error. One under a filesystem's own root (a host whose
+/// root mount is private, the applications in its one namespace) is
+/// only warned about.
+fn check_reach(dir: &Dir, mountpoint: &Path) -> anyhow::Result<()> {
+  match crate::filesystem::target::reach(dir) {
+    Some(reach) if reach.shared => Ok(()),
+    Some(reach) if reach.parent_bound => {
+      if let Err(e) = crate::filesystem::target::unmount(dir) {
+        warn!(
+          "[TMPFS] Failed to detach the tmpfs at {mountpoint:?} again | {e}"
+        );
+      }
+      Err(
+        anyhow::anyhow!(
+          "[TMPFS] A tmpfs mounted at {mountpoint:?} stays inside this periphery's mount namespace: the directory it is in is bound in without shared propagation, so the host and the containers binding the same directory keep seeing the empty directory underneath | bind the mount root with shared propagation (docker: `:rshared`, Kubernetes: `mountPropagation: Bidirectional`), or use a mount root on a tmpfs the applications share (the host's /run/cicada, a Kubernetes emptyDir with medium: Memory), where no tmpfs needs mounting"
+        )
+        .context(crate::filesystem::Unrecoverable),
+      )
+    }
+    Some(_) => {
+      warn!(
+        "[TMPFS] The tmpfs mounted at {mountpoint:?} does not propagate to other mount namespaces (its parent mount is private) | fine for applications in this one (periphery on the host), invisible to containers binding the path"
+      );
+      Ok(())
+    }
+    None => {
+      debug!(
+        "[TMPFS] Cannot tell whether the tmpfs at {mountpoint:?} reaches other mount namespaces"
+      );
+      Ok(())
+    }
+  }
 }
 
 /// Ensures the parent of a single file target is a RAM backed
 /// directory. A tmpfs can only be mounted on a directory, so file
-/// targets must live on an existing tmpfs such as /run. Returns
-/// whether the target is fresh (did not exist yet).
+/// targets must live on an existing tmpfs such as /run. Returns the
+/// target reached (see [crate::filesystem::target]) with whether it
+/// is fresh (did not exist yet). On success the target is the
+/// mount's own (see [crate::mount::target_set_up]).
 pub(super) fn ensure_file_target(
   options: &FilesystemMountOptions,
-) -> anyhow::Result<bool> {
+  root: &Path,
+) -> anyhow::Result<(bool, Target)> {
   let mountpoint = &options.local_mountpoint;
-  let parent = mountpoint
-    .parent()
-    .filter(|parent| !parent.as_os_str().is_empty())
-    .with_context(|| {
-      format!("File target {mountpoint:?} has no parent directory")
-    })?;
-  clear_conflicts(
-    mountpoint,
-    false,
-    &periphery_config().default_mount_root,
-  )?;
-  std::fs::create_dir_all(parent).with_context(|| {
-    format!("Failed to create directory {parent:?}")
-  })?;
-  if !is_on_tmpfs(parent)? {
+  let target = Target::ensure(mountpoint, root)?;
+  target.clear_conflict(false)?;
+  let parent = mountpoint.parent().unwrap_or(Path::new("."));
+  if !on_tmpfs(target.parent.as_file())
+    .with_context(|| format!("Failed to statfs {parent:?}"))?
+  {
     return Err(
       anyhow::anyhow!(
         "[TMPFS] {parent:?} is not on a tmpfs | a single file target must be under an existing tmpfs, eg. default_mount_root = \"/run/cicada\""
@@ -237,93 +277,40 @@ pub(super) fn ensure_file_target(
       .context(crate::filesystem::Unrecoverable),
     );
   }
-  match mountpoint.symlink_metadata() {
-    Ok(metadata) if metadata.is_file() => Ok(false),
-    Ok(metadata) if metadata.is_dir() => Err(anyhow::anyhow!(
-      "[TMPFS] {mountpoint:?} is a directory, but the source path is a file"
-    )),
+  let fresh = match target.parent.stat(&target.name) {
+    Ok(stat) if stat.kind == Kind::File => false,
+    Ok(stat) if stat.kind == Kind::Dir => {
+      return Err(anyhow::anyhow!(
+        "[TMPFS] {mountpoint:?} is a directory, but the source path is a file"
+      ));
+    }
     Ok(_) => {
       // Symlink or special file: not ours, replace it.
-      std::fs::remove_file(mountpoint).with_context(|| {
+      target.parent.unlink(&target.name).with_context(|| {
         format!("Failed to remove {mountpoint:?}")
       })?;
-      Ok(true)
+      true
     }
-    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
-    Err(e) => Err(e).with_context(|| {
-      format!("Failed to read metadata of {mountpoint:?}")
-    }),
-  }
-}
-
-/// Removes entries left by an earlier configuration which are in the
-/// way of `target`: a file where one of its parent directories must
-/// be, or a file / directory of the wrong kind at the target itself
-/// (eg. after switching a mount between a folder and a single file,
-/// or moving a file target into a sub directory of its old name).
-///
-/// Only entries inside the default mount root are removed, as that
-/// tree is owned by periphery and holds nothing but synced copies.
-/// Anywhere else, a conflicting entry is an error.
-pub(crate) fn clear_conflicts(
-  target: &Path,
-  want_dir: bool,
-  root: &Path,
-) -> anyhow::Result<()> {
-  // Parents, outermost first.
-  let mut parents = target.ancestors().skip(1).collect::<Vec<_>>();
-  parents.reverse();
-  for parent in parents {
-    // Follows symlinks, a link to a directory is a fine parent.
-    if let Ok(metadata) = parent.metadata()
-      && !metadata.is_dir()
-    {
-      remove_stale(parent, root)?;
+    Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+    Err(e) => {
+      return Err(e).with_context(|| {
+        format!("Failed to read metadata of {mountpoint:?}")
+      });
     }
-  }
-  if let Ok(metadata) = target.metadata()
-    && metadata.is_dir() != want_dir
-  {
-    remove_stale(target, root)?;
-  }
-  Ok(())
-}
-
-fn remove_stale(path: &Path, root: &Path) -> anyhow::Result<()> {
-  if !path.starts_with(root) || path == root {
-    return Err(anyhow::anyhow!(
-      "{path:?} is in the way of the mount target and outside the mount root {root:?} | refusing to remove it, please move it out of the way"
-    ));
-  }
-  warn!(
-    "[TMPFS] Removing {path:?} left by an earlier configuration, it is in the way of the mount target"
-  );
-  let metadata = path.symlink_metadata().with_context(|| {
-    format!("Failed to read metadata of {path:?}")
-  })?;
-  let removed = if metadata.is_dir() {
-    // Not std's remove_dir_all, which recurses once per level: the
-    // old mount's user may have left a chain deep enough to
-    // overflow the stack (see MAX_DEPTH).
-    let (dir, name) = crate::filesystem::safe::Dir::of_target(path)?;
-    dir.remove_all(name)
-  } else {
-    std::fs::remove_file(path)
   };
-  removed.with_context(|| format!("Failed to remove {path:?}"))
+  crate::mount::target_set_up(mountpoint);
+  Ok((fresh, target))
 }
 
-/// Whether the path is RAM backed: its own tmpfs mount, or a
-/// directory inside a larger tmpfs (eg. under /run or /dev/shm).
-pub fn is_on_tmpfs(path: &Path) -> anyhow::Result<bool> {
-  let cpath = CString::new(path.as_os_str().as_bytes())
-    .context("Mountpoint contains a null byte")?;
-  let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
-  if unsafe { libc::statfs(cpath.as_ptr(), &mut stat) } != 0 {
-    return Err(std::io::Error::last_os_error())
-      .with_context(|| format!("Failed to statfs {path:?}"));
-  }
-  Ok(stat.f_type as i64 == TMPFS_MAGIC)
+/// The mount's target reached for a step that changes nothing on
+/// the way (see [crate::filesystem::target]).
+pub(super) fn resolve_target(
+  options: &FilesystemMountOptions,
+) -> anyhow::Result<Target> {
+  Target::resolve(
+    &options.local_mountpoint,
+    &periphery_config().default_mount_root,
+  )
 }
 
 /// The mode of a file whose node has no `perm` in Cicada: its
@@ -357,39 +344,44 @@ fn mask_rw(perm: u32, rw: bool) -> u32 {
 mod tests {
   use super::*;
 
+  /// Entries an earlier configuration left in the way of a target
+  /// below the root go: a file where a directory is needed on the
+  /// way or at the target, a directory where a file target goes.
+  /// Outside the root, they are errors, not removals.
   #[test]
-  fn clear_conflicts_replaces_stale_entries_inside_root_only() {
+  fn stale_entries_in_the_way_go_inside_the_root_only() {
     let root = crate::test_util::temp_root("tmpfs-conflicts");
+    let target =
+      |rel: &str| Target::ensure(&root.join(rel), &root).unwrap();
 
     // A file target was at root/Testo, now a directory is needed
     // there as parent of root/Testo/config.yaml.
     std::fs::write(root.join("Testo"), "old file target").unwrap();
-    clear_conflicts(&root.join("Testo/config.yaml"), false, &root)
-      .unwrap();
-    assert!(!root.join("Testo").exists());
+    target("Testo/config.yaml").clear_conflict(false).unwrap();
+    assert!(root.join("Testo").is_dir());
 
     // A directory mount was at root/Testo, now a file is wanted.
     std::fs::create_dir_all(root.join("Testo/inner")).unwrap();
-    clear_conflicts(&root.join("Testo"), false, &root).unwrap();
+    target("Testo").clear_conflict(false).unwrap();
     assert!(!root.join("Testo").exists());
 
     // A file is at root/Testo, now a directory is wanted.
     std::fs::write(root.join("Testo"), "file").unwrap();
-    clear_conflicts(&root.join("Testo"), true, &root).unwrap();
-    assert!(!root.join("Testo").exists());
+    assert!(target("Testo").ensure_dir().unwrap());
+    assert!(root.join("Testo").is_dir());
 
     // Matching kinds are left alone.
-    std::fs::create_dir_all(root.join("Testo")).unwrap();
-    clear_conflicts(&root.join("Testo"), true, &root).unwrap();
-    assert!(root.join("Testo").is_dir());
+    std::fs::write(root.join("Testo/kept"), "kept").unwrap();
+    assert!(!target("Testo").ensure_dir().unwrap());
+    target("Testo").clear_conflict(true).unwrap();
+    assert!(root.join("Testo/kept").exists());
+    std::fs::remove_file(root.join("Testo/kept")).unwrap();
 
     // A stale directory holding a chain too deep for a recursive
     // walk on a mount thread's stack still goes (std's
     // remove_dir_all, release built, overflows it at 30k levels).
     {
-      let mut level =
-        crate::filesystem::safe::Dir::open(&root.join("Testo"))
-          .unwrap();
+      let mut level = Dir::open(&root.join("Testo")).unwrap();
       for _ in 0..30_000 {
         level.mkdir(std::ffi::OsStr::new("d"), 0o755).unwrap();
         level = level.open_dir(Path::new("d")).unwrap();
@@ -399,22 +391,138 @@ mod tests {
     std::thread::Builder::new()
       .stack_size(2 << 20)
       .spawn(move || {
-        clear_conflicts(&stale.join("Testo"), false, &stale).unwrap()
+        Target::ensure(&stale.join("Testo"), &stale)
+          .unwrap()
+          .clear_conflict(false)
+          .unwrap()
       })
       .unwrap()
       .join()
       .unwrap();
     assert!(!root.join("Testo").exists());
 
-    // Outside the root, conflicts are errors, not removals.
+    // Outside the root, conflicts are errors, not removals: on the
+    // way to the target, and at it.
     let outside = root.join("outside");
     std::fs::write(&outside, "keep").unwrap();
-    let err =
-      clear_conflicts(&outside.join("x"), true, &root.join("Testo"))
-        .unwrap_err();
-    assert!(err.to_string().contains("refusing to remove"));
-    assert!(outside.exists());
+    let elsewhere = root.join("elsewhere");
+    let err = Target::ensure(&outside.join("x"), &elsewhere)
+      .err()
+      .unwrap();
+    assert!(err.to_string().contains("refusing to remove"), "{err}");
+    let err = Target::ensure(&outside, &elsewhere)
+      .unwrap()
+      .ensure_dir()
+      .unwrap_err();
+    assert!(err.to_string().contains("refusing to remove"), "{err}");
+    assert_eq!(std::fs::read(&outside).unwrap(), b"keep");
 
     std::fs::remove_dir_all(&root).unwrap();
+  }
+
+  /// Needs CAP_SYS_ADMIN, in a mount namespace whose mounts are
+  /// private (`unshare -rm <test binary> --ignored --exact ...`): a
+  /// tmpfs mounted into a directory bound in from elsewhere (the
+  /// container case) is detached again and refused for good, with
+  /// the fix; one under a filesystem's own root is kept.
+  #[test]
+  #[ignore]
+  fn a_tmpfs_that_stays_in_this_namespace_is_refused() {
+    let base = std::env::current_exe()
+      .unwrap()
+      .parent()
+      .unwrap()
+      .join(format!("cicada-tmpfs-reach-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let host = base.join("host");
+    let root = base.join("root");
+    std::fs::create_dir_all(&host).unwrap();
+    std::fs::create_dir_all(&root).unwrap();
+    let cpath = |path: &Path| {
+      CString::new(path.as_os_str().as_encoded_bytes()).unwrap()
+    };
+    // The mount root, bound in like a container's volume.
+    assert_eq!(
+      unsafe {
+        libc::mount(
+          cpath(&host).as_ptr(),
+          cpath(&root).as_ptr(),
+          std::ptr::null(),
+          libc::MS_BIND,
+          std::ptr::null(),
+        )
+      },
+      0
+    );
+    let options =
+      crate::test_util::filesystem_options(root.join("app"));
+    let (uid, gid) = crate::options::owner(None, None);
+    let err = ensure_dir_target(&options, &root, uid, gid)
+      .err()
+      .expect("the tmpfs was kept");
+    assert!(
+      err
+        .downcast_ref::<crate::filesystem::Unrecoverable>()
+        .is_some()
+    );
+    assert!(format!("{err:#}").contains("rshared"), "{err:#}");
+    // Detached again.
+    let app = Dir::open(&root.join("app")).unwrap();
+    assert!(!on_tmpfs(app.as_file()).unwrap());
+    drop(app);
+
+    assert_eq!(unsafe { libc::umount(cpath(&root).as_ptr()) }, 0);
+    std::fs::remove_dir_all(&base).unwrap();
+  }
+
+  /// Needs CAP_SYS_ADMIN: run as root, or in a user namespace
+  /// (`unshare -rm <test binary> --ignored --exact ...`). The tmpfs
+  /// goes on exactly the directory reached below the root, never
+  /// where a symlink on the way pointed. Next to the test binary,
+  /// which is on disk where the temp dir may be a tmpfs already.
+  #[test]
+  #[ignore]
+  fn a_tmpfs_is_mounted_on_the_directory_reached() {
+    let base = std::env::current_exe()
+      .unwrap()
+      .parent()
+      .unwrap()
+      .join(format!("cicada-tmpfs-mount-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let root = base.join("root");
+    let outside = base.join("outside");
+    std::fs::create_dir_all(outside.join("app")).unwrap();
+    std::fs::create_dir_all(&root).unwrap();
+    let on_disk = Dir::open(&root).unwrap();
+    assert!(
+      !on_tmpfs(on_disk.as_file()).unwrap(),
+      "the test binary's directory is on a tmpfs"
+    );
+    // A link on the way, as the old mount's user would plant it.
+    std::os::unix::fs::symlink(&outside, root.join("fs")).unwrap();
+    let options =
+      crate::test_util::filesystem_options(root.join("fs/app"));
+    let (uid, gid) = crate::options::owner(None, None);
+
+    let (fresh, dir) =
+      ensure_dir_target(&options, &root, uid, gid).unwrap();
+    assert!(fresh);
+    assert!(on_tmpfs(dir.as_file()).unwrap());
+    assert!(root.join("fs").symlink_metadata().unwrap().is_dir());
+    let outside_app = Dir::open(&outside.join("app")).unwrap();
+    assert!(!on_tmpfs(outside_app.as_file()).unwrap());
+    // The next pass reuses it.
+    let (fresh, again) =
+      ensure_dir_target(&options, &root, uid, gid).unwrap();
+    assert!(!fresh);
+    assert!(on_tmpfs(again.as_file()).unwrap());
+
+    drop((dir, again));
+    let path = CString::new(
+      root.join("fs/app").into_os_string().into_encoded_bytes(),
+    )
+    .unwrap();
+    assert_eq!(unsafe { libc::umount(path.as_ptr()) }, 0);
+    std::fs::remove_dir_all(&base).unwrap();
   }
 }

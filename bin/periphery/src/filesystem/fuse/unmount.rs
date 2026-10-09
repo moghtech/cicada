@@ -37,6 +37,21 @@ pub fn with_retries(mountpoint: &Path) {
   }
 }
 
+/// Detaches a dead FUSE mount at `mountpoint`, one left by an
+/// unclean exit (every lookup in it fails, ENOTCONN, which also
+/// makes a fresh mount there fail): a plain unmount, lazily when
+/// that fails (EBUSY while processes still hold files in it, the
+/// lazy one frees the path right away). Output suppressed: usually
+/// nothing is mounted there, and the failure is expected.
+pub fn detach_stale(mountpoint: &Path) {
+  match unmount(mountpoint, false, true) {
+    Ok(status) if status.success() => {}
+    _ => {
+      unmount(mountpoint, true, true).ok();
+    }
+  }
+}
+
 pub fn unmount(
   mountpoint: &Path,
   lazy: bool,

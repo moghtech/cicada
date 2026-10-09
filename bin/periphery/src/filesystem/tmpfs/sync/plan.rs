@@ -4,6 +4,7 @@
 
 use std::{
   collections::{BTreeSet, HashMap, HashSet},
+  ffi::OsStr,
   path::{Path, PathBuf},
 };
 
@@ -11,37 +12,89 @@ use anyhow::Context as _;
 use cicada_client::entities::node::{NodeId, NodeKind};
 
 use super::{
-  Node, RemoteNode, RemoteTree, is_base_file, is_move_tmp,
+  Contents, Node, RemoteNode, RemoteTree, is_base_file, is_move_tmp,
   is_scratch, same_opt,
 };
-use crate::filesystem::safe::{Dir, Kind, MAX_DEPTH, read_file};
+use crate::filesystem::safe::{
+  Dir, FileRead, Kind, MAX_DEPTH, is_absent, read_file,
+};
 
-/// The single file target at `path`, if there is a regular file
-/// there (a symlink is never read through).
+/// The single file target `name` in `dir` (the directory the pass
+/// reached it through), if there is a regular file there (a
+/// symlink is never read through). Larger than `limit`, it is not
+/// read, see [Node::unread].
 pub(super) fn scan_local_file(
-  path: &Path,
+  dir: &Dir,
+  name: &OsStr,
+  limit: u64,
 ) -> anyhow::Result<Option<Node>> {
-  let (dir, name) = Dir::of_target(path)?;
-  Ok(
-    read_file(&dir, Path::new(name))?
-      .map(|(perm, data)| Node::file(perm, data)),
-  )
+  Ok(read_file(dir, Path::new(name), limit)?.map(local_file))
+}
+
+/// The node of a local file as [read_file] found it.
+fn local_file(read: FileRead) -> Node {
+  match read {
+    FileRead::Read { perm, data } => Node::file(perm, data),
+    FileRead::TooLarge { perm, size } => Node::unread(perm, size),
+  }
 }
 
 /// Everything below the mount root, read through descriptors so a
 /// symlink planted by the mount user (to `/etc/shadow`, say) is
 /// never followed — and so never pushed to Cicada as an "edit".
 /// Nothing below [MAX_DEPTH] levels is read, nor pushed.
+///
+/// A file larger than `limit` (the most a Core request carries) is
+/// not read either: it could never be pushed, and the mount user
+/// decides how large their files are (a sparse 1 TiB file costs
+/// nothing to make). It is scanned as its size alone, see
+/// [Node::unread].
 #[instrument("TmpfsScanLocal", skip_all)]
 pub(super) fn scan_local(
   root: &Dir,
+  limit: u64,
 ) -> anyhow::Result<HashMap<PathBuf, Node>> {
   use std::os::unix::fs::MetadataExt as _;
   let mut local = HashMap::new();
-  // With the depth of the directory's entries.
-  let mut stack =
-    vec![(PathBuf::new(), root.open_dir(Path::new(""))?, 1)];
-  while let Some((rel_dir, dir, depth)) = stack.pop() {
+  // Paths, not descriptors (as the watcher walks): a wide directory
+  // must not hold one descriptor open per subdirectory waiting its
+  // turn, which thousands of them would exhaust for the whole
+  // process (its websocket, the other mounts). Each directory is
+  // opened from the root when its turn comes, without following a
+  // symlink on the way. With the depth of its entries.
+  let mut pending = vec![(PathBuf::new(), 1)];
+  while let Some((rel_dir, depth)) = pending.pop() {
+    let dir = match root.open_dir(&rel_dir) {
+      Ok(dir) => dir,
+      // Gone (or no longer a directory) since its parent was
+      // listed: as an entry gone between listing and stat.
+      Err(e) if !rel_dir.as_os_str().is_empty() && is_absent(&e) => {
+        continue;
+      }
+      Err(e) => {
+        return Err(e).with_context(|| {
+          format!("Failed to open directory {rel_dir:?}")
+        });
+      }
+    };
+    if !rel_dir.as_os_str().is_empty() {
+      // Every permission bit, as apply sets them (see read_file).
+      let perm = dir
+        .as_file()
+        .metadata()
+        .with_context(|| {
+          format!("Failed to read metadata of {rel_dir:?}")
+        })?
+        .mode()
+        & 0o7777;
+      local.insert(rel_dir.clone(), Node::folder(perm));
+      if depth > MAX_DEPTH {
+        warn!(
+          "Not syncing below {rel_dir:?}: nested deeper than {MAX_DEPTH} directories"
+        );
+        continue;
+      }
+    }
     let entries = dir.entries().with_context(|| {
       format!("Failed to read directory {rel_dir:?}")
     })?;
@@ -54,35 +107,12 @@ pub(super) fn scan_local(
       }
       let rel = rel_dir.join(&name);
       match dir.kind(&name) {
-        Ok(Kind::Dir) => {
-          let child =
-            dir.open_dir(Path::new(&name)).with_context(|| {
-              format!("Failed to open directory {rel:?}")
-            })?;
-          // Every permission bit, as apply sets them (see
-          // read_file).
-          let perm = child
-            .as_file()
-            .metadata()
-            .with_context(|| {
-              format!("Failed to read metadata of {rel:?}")
-            })?
-            .mode()
-            & 0o7777;
-          if depth < MAX_DEPTH {
-            stack.push((rel.clone(), child, depth + 1));
-          } else {
-            warn!(
-              "Not syncing below {rel:?}: nested deeper than {MAX_DEPTH} directories"
-            );
-          }
-          local.insert(rel, Node::folder(perm));
-        }
+        Ok(Kind::Dir) => pending.push((rel, depth + 1)),
         Ok(Kind::File) => {
-          if let Some((perm, data)) =
-            read_file(&dir, Path::new(&name))?
+          if let Some(read) =
+            read_file(&dir, Path::new(&name), limit)?
           {
-            local.insert(rel, Node::file(perm, data));
+            local.insert(rel, local_file(read));
           }
         }
         // Symlinks and special files cannot be represented
@@ -101,7 +131,8 @@ pub(super) fn scan_local(
   Ok(local)
 }
 
-#[derive(Debug)]
+/// A local change to push. Its `Debug` shows sizes, never
+/// contents.
 pub(super) enum Op {
   Create {
     rel: PathBuf,
@@ -110,7 +141,7 @@ pub(super) enum Op {
   UpdateData {
     rel: PathBuf,
     id: NodeId,
-    data: Vec<u8>,
+    data: Contents,
   },
   UpdatePerm {
     rel: PathBuf,
@@ -121,6 +152,23 @@ pub(super) enum Op {
     rel: PathBuf,
     id: NodeId,
   },
+}
+
+impl std::fmt::Debug for Op {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    match self {
+      Op::Create { rel, node } => {
+        write!(f, "Create {rel:?} {node:?}")
+      }
+      Op::UpdateData { rel, data, .. } => {
+        write!(f, "UpdateData {rel:?} ({} bytes)", data.len())
+      }
+      Op::UpdatePerm { rel, perm, .. } => {
+        write!(f, "UpdatePerm {rel:?} {perm:o}")
+      }
+      Op::Delete { rel, .. } => write!(f, "Delete {rel:?}"),
+    }
+  }
 }
 
 /// Three way comparison of local vs remote against the last synced
@@ -185,6 +233,15 @@ pub(super) fn plan(
       // a local change there would overwrite whatever they are,
       // never weighed against them. It waits, still a change
       // against the kept base, until they can be fetched.
+      continue;
+    }
+    if let Some(size) = l.and_then(|l| l.unread) {
+      // The local contents are unknown (see Node::unread), and no
+      // request could carry them: neither pushed, nor taken for a
+      // deletion.
+      warn!(
+        "Not pushing {rel:?} to Cicada: it is {size} bytes, more than a single Core request carries | the file stays on this device only"
+      );
       continue;
     }
     let r_node = r.map(|r| &r.node);
@@ -273,6 +330,12 @@ pub(super) fn plan_file(
   let Some(local) = local else {
     return Vec::new();
   };
+  if let Some(size) = local.unread {
+    warn!(
+      "Not pushing the file to Cicada: it is {size} bytes, more than a single Core request carries | it stays on this device only"
+    );
+    return Vec::new();
+  }
   if local.same(&base.node) {
     return Vec::new();
   }
@@ -305,9 +368,77 @@ pub(super) fn plan_file(
 #[cfg(test)]
 mod tests {
   use super::{
-    super::test_support::{file, folder, remote, unfetched},
+    super::test_support::{
+      LIMIT, file, folder, remote, temp_root, unfetched,
+    },
     *,
   };
+
+  /// What tells [wide_trees_scan_under_a_low_descriptor_limit]'s
+  /// process apart from a plain `--ignored` run.
+  const LOW_FD_LIMIT_CHILD: &str = "CICADA_TEST_LOW_FD_LIMIT_CHILD";
+
+  /// A wide tree scans with a few descriptors whatever its size:
+  /// the subdirectories waiting their turn are paths, not open
+  /// directories (one each would exhaust the process' descriptors,
+  /// its websocket's and the other mounts' included). The scan runs
+  /// in a process of its own (the test binary again, running
+  /// [wide_trees_scan_under_a_low_descriptor_limit_child] alone),
+  /// whose soft RLIMIT_NOFILE is 64 while 300 subdirectories wait.
+  #[test]
+  fn wide_trees_scan_under_a_low_descriptor_limit() {
+    let child = format!(
+      "{}::wide_trees_scan_under_a_low_descriptor_limit_child",
+      module_path!().split_once("::").unwrap().1
+    );
+    let output =
+      std::process::Command::new(std::env::current_exe().unwrap())
+        .args([&child, "--exact", "--ignored", "--test-threads=1"])
+        .env(LOW_FD_LIMIT_CHILD, "1")
+        .output()
+        .unwrap();
+    let report = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{report}");
+    assert!(report.contains("1 passed"), "{report}");
+  }
+
+  /// See [wide_trees_scan_under_a_low_descriptor_limit]. Lowers the
+  /// descriptor limit of its whole process, so it does nothing
+  /// unless that test started it.
+  #[test]
+  #[ignore = "run by wide_trees_scan_under_a_low_descriptor_limit"]
+  fn wide_trees_scan_under_a_low_descriptor_limit_child() {
+    if std::env::var_os(LOW_FD_LIMIT_CHILD).is_none() {
+      return;
+    }
+    const WIDTH: usize = 300;
+    let root = temp_root("scan-fd-limit");
+    for i in 0..WIDTH {
+      let sub = root.join(format!("d{i:03}"));
+      std::fs::create_dir_all(sub.join("inner")).unwrap();
+      std::fs::write(sub.join("inner/f.txt"), format!("{i}"))
+        .unwrap();
+    }
+    let dir = Dir::open(&root).unwrap();
+    let mut limit: libc::rlimit = unsafe { std::mem::zeroed() };
+    assert_eq!(
+      unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) },
+      0
+    );
+    limit.rlim_cur = 64;
+    assert_eq!(
+      unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) },
+      0
+    );
+    let local = scan_local(&dir, LIMIT).unwrap();
+    // Each subdirectory, its inner one and the file in it.
+    assert_eq!(local.len(), WIDTH * 3);
+    assert_eq!(
+      local[Path::new("d123/inner/f.txt")].data.as_slice(),
+      b"123"
+    );
+    std::fs::remove_dir_all(&root).unwrap();
+  }
 
   #[test]
   fn plan_pushes_local_changes_and_lets_remote_win_conflicts() {
@@ -399,6 +530,29 @@ mod tests {
         "delete deleted.txt",
       ]
     );
+  }
+
+  /// A plan names paths and sizes, never contents: it shows up in
+  /// logs and test failures.
+  #[test]
+  fn ops_never_show_contents() {
+    let local = file(0o600, "token=hunter2");
+    let shown = format!(
+      "{:?}",
+      [
+        Op::Create {
+          rel: PathBuf::from("a"),
+          node: local.clone(),
+        },
+        Op::UpdateData {
+          rel: PathBuf::from("b"),
+          id: NodeId("id".into()),
+          data: local.data.clone(),
+        },
+      ]
+    );
+    assert!(!shown.contains("hunter2"), "{shown}");
+    assert!(shown.contains("13 bytes"), "{shown}");
   }
 
   #[test]

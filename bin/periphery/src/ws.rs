@@ -14,7 +14,10 @@
 //!   mount loops wait on in place of a fixed sleep.
 
 use std::{
-  sync::{Arc, Condvar, Mutex, Weak},
+  sync::{
+    Arc, Condvar, Mutex, Weak,
+    atomic::{AtomicBool, Ordering},
+  },
   time::{Duration, Instant},
 };
 
@@ -64,7 +67,20 @@ pub fn shutdown_link() {
 /// set once per process (from `mount::mounts()` after option
 /// resolution), which re-Hellos over the live connection.
 pub fn set_mounts(mounts: Vec<MountInfo>) {
-  link().set_mounts(mounts);
+  let complete = link().set_mounts(mounts);
+  DECLARATION_COMPLETE.store(complete, Ordering::Relaxed);
+}
+
+/// Whether the declaration Core has names every filesystem and
+/// environment the mounts use (see [set_mounts]).
+static DECLARATION_COMPLETE: AtomicBool = AtomicBool::new(true);
+
+/// Whether Core pushes the change events of every filesystem and
+/// environment the mounts use: false when the declaration had to
+/// leave some out (past Core's caps). A FUSE mount must not trust
+/// events to say when what it serves went stale then.
+pub fn declaration_complete() -> bool {
+  DECLARATION_COMPLETE.load(Ordering::Relaxed)
 }
 
 /// Owns the websocket for the process lifetime: connect

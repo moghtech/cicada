@@ -4,7 +4,7 @@ use std::{
     Arc, Mutex, Weak,
     atomic::{AtomicU64, Ordering},
   },
-  time::{Duration, SystemTime, UNIX_EPOCH},
+  time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::Context as _;
@@ -54,6 +54,38 @@ pub struct FuseFs {
   /// The contents snapshot each open file's handles share, see
   /// [SharedSnapshots].
   snapshots: SharedSnapshots,
+  /// Orders the handlers that change a file or its handles, per
+  /// inode, see [InodeLocks].
+  inode_locks: InodeLocks,
+}
+
+/// Per inode, the handlers that change a file or the state of its
+/// handles (`write`, `flush`, `release`, `setattr`, a writing
+/// `open`) run one at a time, as they did when one thread served
+/// the whole mount: the kernel serializes the writes and truncates
+/// of an inode itself, but not a `flush` (the close of a duplicate
+/// descriptor) or a truncating `open` against them, and the bytes
+/// held back on a handle (see [HeldTail]) rely on that order.
+/// Everything else (lookups, attributes, listings, reads) runs
+/// concurrently. Striped: inodes sharing a stripe merely wait on
+/// each other.
+struct InodeLocks(Box<[Mutex<()>]>);
+
+impl InodeLocks {
+  const STRIPES: usize = 64;
+
+  fn new() -> InodeLocks {
+    InodeLocks(
+      (0..InodeLocks::STRIPES).map(|_| Mutex::new(())).collect(),
+    )
+  }
+
+  /// Held for the whole handler, Core round trip included.
+  fn lock(&self, ino: u64) -> std::sync::MutexGuard<'_, ()> {
+    self.0[(ino % InodeLocks::STRIPES as u64) as usize]
+      .lock()
+      .unwrap_or_else(|e| e.into_inner())
+  }
 }
 
 /// One open file, keyed by the handle the kernel passes back on
@@ -220,6 +252,9 @@ struct Snapshot {
   /// None when the node exists but its contents could not be
   /// produced (typically an encryption key awaiting initialization).
   data: Option<Zeroizing<Vec<u8>>>,
+  /// When it was fetched: shared no longer than
+  /// [SharedSnapshots::MAX_AGE] after.
+  fetched: Instant,
 }
 
 impl Snapshot {
@@ -228,6 +263,7 @@ impl Snapshot {
     Snapshot {
       attr,
       data: node.data.map(|data| Zeroizing::new(data.into_bytes())),
+      fetched: Instant::now(),
     }
   }
 }
@@ -244,11 +280,17 @@ impl Snapshot {
 /// file: a write through this mount ([FuseFs::invalidate]), or the
 /// change events Core pushes for the filesystem (its environments
 /// too, when interpolated), a reconnect and **Force sync**, all of
-/// which mark `changes` (see [crate::ws::MountTrigger]). Handles
-/// holding it keep reading it, so a reader never sees the contents
-/// switch mid-file; later opens fetch. Nothing is shared while the
-/// device websocket is down (`live`), since no event could then
-/// tell that a snapshot went stale.
+/// which mark `changes` (see [crate::ws::MountTrigger]) — and for
+/// [SharedSnapshots::MAX_AGE] at most. Some changes are never
+/// evented (a secret rotated in an external store behind a mapping,
+/// which Core only notices when asked), so the events alone would
+/// let one long open handle (a log shipper's) pin a stale snapshot
+/// for every open after it, restarts of the application included.
+/// Handles holding it keep reading it, so a reader never sees the
+/// contents switch mid-file; later opens fetch. Nothing is shared
+/// while no event could tell that a snapshot went stale (`live`):
+/// the device websocket down, or Core told about only part of the
+/// mounts (see [crate::ws::declaration_complete]).
 struct SharedSnapshots {
   inner: Mutex<SharedInner>,
   changes: crate::ws::MountTrigger,
@@ -265,6 +307,10 @@ struct SharedInner {
 }
 
 impl SharedSnapshots {
+  /// How long a snapshot is shared with later opens: the staleness
+  /// the kernel's attribute cache allows anyway ([FuseFs::TTL]).
+  const MAX_AGE: Duration = FuseFs::TTL;
+
   fn new(
     changes: crate::ws::MountTrigger,
     live: fn() -> bool,
@@ -298,6 +344,7 @@ impl SharedSnapshots {
     if (self.live)()
       && let Some(snapshot) =
         inner.by_inode.get(&ino).and_then(Weak::upgrade)
+      && snapshot.fetched.elapsed() < SharedSnapshots::MAX_AGE
     {
       return Ok(snapshot);
     }
@@ -336,6 +383,12 @@ impl SharedSnapshots {
 
 impl FuseFs {
   const TTL: Duration = Duration::from_secs(10);
+  /// The threads serving a mount's requests. Every lookup,
+  /// `getattr`, `open` and write is a Core round trip, so one
+  /// thread queued every process using the mount behind the
+  /// slowest of them (a large file, a slow secret store). Ordering
+  /// per inode is kept where it matters (see [InodeLocks]).
+  const SESSION_THREADS: usize = 4;
   /// The unit of `st_blocks`, which is always 512 bytes.
   const BLOCK_SIZE: u64 = 512;
   /// `st_blksize`, the preferred I/O size. Buffered writers size
@@ -412,17 +465,7 @@ impl FuseFs {
       }
     };
 
-    let mut config = fuser::Config::default();
-
-    config.mount_options = vec![
-      fuser::MountOption::FSName(name),
-      if rw {
-        fuser::MountOption::RW
-      } else {
-        fuser::MountOption::RO
-      },
-    ];
-    config.acl = fuser::SessionACL::All;
+    let config = FuseFs::session_config(name, rw);
 
     // The change events the shared snapshots must not outlive: the
     // filesystem's, and with interpolation its environments'.
@@ -448,30 +491,38 @@ impl FuseFs {
       ready,
       handles: Mutex::new(HashMap::new()),
       next_handle: AtomicU64::new(1),
-      snapshots: SharedSnapshots::new(
-        changes,
-        crate::ws::is_connected,
-      ),
+      snapshots: SharedSnapshots::new(changes, change_events_live),
+      inode_locks: InodeLocks::new(),
     };
 
     // Before mount, make sure any existing mount is cleaned up.
     // This may be possible if cicada periphery did not exit cleanly.
     // Without this, the situation would cause the mount to fail.
-    // Failed output is ignored, it is expected to fail because
-    // usually the mount won't exist.
-    //
-    // If the normal unmount fails (EBUSY when processes still hold
-    // files inside a dead mount), fall back to a lazy unmount, which
-    // detaches the old mount and frees the path for the fresh one.
-    match unmount::unmount(&mountpoint, false, true) {
-      Ok(status) if status.success() => {}
-      _ => {
-        unmount::unmount(&mountpoint, true, true).ok();
-      }
-    }
+    unmount::detach_stale(&mountpoint);
 
     fuser::mount(fs, mountpoint, &config)
       .context("Failed to mount FuseFs")
+  }
+
+  /// The session: the mount's name and mode, open to every uid the
+  /// mount lets in (checked per request, see [FuseFs::check_access]),
+  /// served by [FuseFs::SESSION_THREADS] threads reading the same
+  /// device (no cloned descriptor per thread: an extra /dev/fuse
+  /// open and an ioctl that could fail the mount, for little gain at
+  /// this count).
+  fn session_config(name: String, rw: bool) -> fuser::Config {
+    let mut config = fuser::Config::default();
+    config.mount_options = vec![
+      fuser::MountOption::FSName(name),
+      if rw {
+        fuser::MountOption::RW
+      } else {
+        fuser::MountOption::RO
+      },
+    ];
+    config.acl = fuser::SessionACL::All;
+    config.n_threads = Some(FuseFs::SESSION_THREADS);
+    config
   }
 
   fn check_access(
@@ -781,6 +832,13 @@ impl FuseFs {
   }
 }
 
+/// Whether the change events a shared snapshot relies on reach the
+/// mounts: the device websocket is up, and Core was told of every
+/// filesystem and environment the mounts use (see [SharedSnapshots]).
+fn change_events_live() -> bool {
+  crate::ws::is_connected() && crate::ws::declaration_complete()
+}
+
 /// See [FuseFs::resolve_ino]: the kernel's root inode (1) is the
 /// mount's `root`, any other inode passes through.
 fn resolve_ino(root: u64, ino: u64) -> u64 {
@@ -917,6 +975,7 @@ mod tests {
         crate::ws::unregistered_trigger(),
         || true,
       ),
+      inode_locks: InodeLocks::new(),
     }
   }
 
@@ -934,6 +993,7 @@ mod tests {
         0,
       ),
       data: Some(Zeroizing::new(data.as_bytes().to_vec())),
+      fetched: Instant::now(),
     })
   }
 
@@ -1083,6 +1143,89 @@ mod tests {
     assert!(fetched.get());
     assert!(!Arc::ptr_eq(&first, &second));
     fs.close_handle(fh);
+  }
+
+  /// A snapshot is shared for [SharedSnapshots::MAX_AGE] at most:
+  /// a change Core never pushes (a secret rotated in an external
+  /// store) used to stay invisible to every later open while any
+  /// handle held the old snapshot, a log shipper's keeping it for
+  /// days.
+  #[test]
+  fn shared_snapshots_age_out() {
+    let fs = fuse_fs(1);
+    let fetch = |age: Duration| {
+      move || {
+        let mut snapshot = Arc::into_inner(test_snapshot(5, "v1"))
+          .expect("a fresh snapshot");
+        snapshot.fetched = Instant::now() - age;
+        Ok::<_, ()>(Arc::new(snapshot))
+      }
+    };
+    let young = fs.shared_snapshot(5, fetch(Duration::ZERO)).unwrap();
+    let fh = fs.open_handle(5, Some(young.clone()), false, false);
+    assert!(Arc::ptr_eq(
+      &fs.shared_snapshot(5, || Err(())).unwrap(),
+      &young
+    ));
+    fs.close_handle(fh);
+    drop(young);
+
+    let old = fs
+      .shared_snapshot(
+        5,
+        fetch(SharedSnapshots::MAX_AGE + Duration::from_secs(1)),
+      )
+      .unwrap();
+    let fh = fs.open_handle(5, Some(old.clone()), false, false);
+    let fetched = std::cell::Cell::new(false);
+    let fresh = fs
+      .shared_snapshot(5, || {
+        fetched.set(true);
+        Ok::<_, ()>(test_snapshot(5, "v2"))
+      })
+      .unwrap();
+    assert!(fetched.get());
+    assert!(!Arc::ptr_eq(&old, &fresh));
+    // The handle reads on what it opened with.
+    assert!(Arc::ptr_eq(&fs.handle_snapshot(fh).unwrap(), &old));
+    fs.close_handle(fh);
+  }
+
+  /// A mount is served by several threads (it was one, queueing
+  /// every process on the mount behind each Core round trip).
+  #[test]
+  fn sessions_run_several_threads() {
+    let config = FuseFs::session_config("app".into(), false);
+    assert_eq!(config.n_threads, Some(FuseFs::SESSION_THREADS));
+    const { assert!(FuseFs::SESSION_THREADS > 1) };
+    assert_eq!(
+      config.mount_options,
+      [
+        fuser::MountOption::FSName("app".into()),
+        fuser::MountOption::RO
+      ]
+    );
+    assert_eq!(config.acl, fuser::SessionACL::All);
+  }
+
+  /// The changing handlers of one inode run one at a time, those of
+  /// other inodes alongside.
+  #[test]
+  fn inode_locks_order_one_inode_only() {
+    let locks = Arc::new(InodeLocks::new());
+    let held = locks.lock(5);
+    let (tx, rx) = std::sync::mpsc::channel();
+    for ino in [5, 6] {
+      let (locks, tx) = (locks.clone(), tx.clone());
+      std::thread::spawn(move || {
+        let _guard = locks.lock(ino);
+        tx.send(ino).unwrap();
+      });
+    }
+    assert_eq!(rx.recv_timeout(Duration::from_secs(10)), Ok(6));
+    assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+    drop(held);
+    assert_eq!(rx.recv_timeout(Duration::from_secs(10)), Ok(5));
   }
 
   #[test]

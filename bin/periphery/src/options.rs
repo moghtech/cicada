@@ -151,15 +151,20 @@ pub use cicada_client::entities::config::parse_duration;
 /// `(key, value)` pairs, in order, repeats included (the hook specs
 /// take a repeatable `header=`). Entries without a `=` are dropped
 /// with a warning: `app|rw` silently meaning something other than
-/// `app|rw=true` would be a trap.
+/// `app|rw=true` would be a trap. The warning shows the entry only
+/// when it reads as a parameter name ([reads_as_key]).
 pub(crate) fn parse_kv_pairs(rest: &str) -> Vec<(&str, &str)> {
   let mut pairs = Vec::new();
   for kv_pair in rest.split('|') {
     let kv_pair = kv_pair.trim();
     let Some((key, value)) = kv_pair.split_once('=') else {
-      if !kv_pair.is_empty() {
+      if reads_as_key(kv_pair) {
         warn!(
           "Ignoring spec parameter '{kv_pair}' without a value | write '{kv_pair}=true'"
+        );
+      } else if !kv_pair.is_empty() {
+        warn!(
+          "Ignoring a spec parameter without '=' (not shown: it does not read as a parameter name) | parameters are key=value"
         );
       }
       continue;
@@ -167,6 +172,21 @@ pub(crate) fn parse_kv_pairs(rest: &str) -> Vec<(&str, &str)> {
     pairs.push((key.trim(), value.trim()));
   }
   pairs
+}
+
+/// Whether a spec segment that is not a known parameter may be
+/// shown in a log line: only when it reads as a parameter name
+/// (lowercase letters and `_`, at most 20), a typo of one. Anything
+/// else may be a credential that lost its key: `Authorization:
+/// Bearer ...` pasted without `header=`, or a token whose base64
+/// `=` padding makes the segment parse as `token=` with the token
+/// as its key.
+pub(crate) fn reads_as_key(text: &str) -> bool {
+  !text.is_empty()
+    && text.len() <= 20
+    && text
+      .bytes()
+      .all(|byte| byte.is_ascii_lowercase() || byte == b'_')
 }
 
 /// [parse_kv_pairs] as a `key -> value` map. A repeated key keeps
@@ -571,6 +591,10 @@ impl FilesystemMountOptions {
       .map(|allow| {
         allow
           .split([',', '+'])
+          // `1001, 1002` (natural in TOML and CICADA_FILESYSTEMS)
+          // is two uids, as for env=.
+          .map(str::trim)
+          .filter(|uid| !uid.is_empty())
           .filter_map(|uid| {
             // `:rw` / `:ro` (case insensitive), read only by
             // default. Anything else warns and stays read only, so
@@ -579,6 +603,7 @@ impl FilesystemMountOptions {
             let (uid, rw) = uid
               .split_once(':')
               .map(|(uid, mode)| {
+                let (uid, mode) = (uid.trim(), mode.trim());
                 let rw = if mode.eq_ignore_ascii_case("rw") {
                   true
                 } else if mode.eq_ignore_ascii_case("ro") {
@@ -1201,6 +1226,17 @@ mod tests {
       allow("app|allow=1001:write,abc:rw,1002"),
       vec![(1001, false), (1002, false)]
     );
+    // Spaces around entries and modes are not part of them: `1002`
+    // was dropped (EACCES on every operation for that user), and
+    // `1001 :rw` too.
+    assert_eq!(
+      allow("app|kind=fuse|allow=1001, 1002:rw"),
+      vec![(1001, false), (1002, true)]
+    );
+    assert_eq!(
+      allow("app|kind=fuse|allow= 1001 : RW ,, 1002 + 1003: ro"),
+      vec![(1001, true), (1002, false), (1003, false)]
+    );
   }
 
   #[test]
@@ -1530,5 +1566,25 @@ mod tests {
       .unwrap()
       .rw
     );
+  }
+
+  /// A segment that is no known parameter is shown only when it
+  /// reads as a parameter name: anything else may be a credential
+  /// that lost its key.
+  #[test]
+  fn only_parameter_names_are_shown() {
+    for key in ["rw", "intepolated", "content_type", "token"] {
+      assert!(reads_as_key(key), "{key}");
+    }
+    for secret in [
+      "",
+      "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9",
+      "dGhpcyBpcyBhIHRva2VuIQ",
+      "ghp_0123456789abcdef",
+      "bearer:tok",
+      "a_parameter_name_too_long",
+    ] {
+      assert!(!reads_as_key(secret), "{secret}");
+    }
   }
 }

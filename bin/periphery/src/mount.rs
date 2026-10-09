@@ -1,6 +1,8 @@
 use std::{
+  collections::BTreeSet,
   os::unix::ffi::OsStrExt as _,
-  path::Path,
+  path::{Path, PathBuf},
+  sync::{Mutex, OnceLock},
   time::{Duration, Instant},
 };
 
@@ -335,20 +337,9 @@ fn ensure_mount_root(
   let config = periphery_config();
   let root = &config.default_mount_root;
 
-  // Mounts which grant other uids access need them to be able to
-  // traverse the root. Configuring a uid means the user intends
-  // exactly that, so without an explicit perm the root opens up
-  // just enough (execute only, no listing) when any mount needs it.
   let own_uid = unsafe { libc::getuid() };
   let needs_traversal =
-    all_options.iter().any(|options| {
-      let other_uid = options.uid.is_some_and(|uid| uid != own_uid);
-      (other_uid || !options.allow.is_empty())
-        && options.local_mountpoint.starts_with(root)
-    }) || environment_options.iter().any(|options| {
-      options.uid.is_some_and(|uid| uid != own_uid)
-        && options.local_mountpoint.starts_with(root)
-    });
+    needs_traversal(all_options, environment_options, root, own_uid);
 
   let perm = match config.default_mount_root_perm.trim() {
     "" => RootPerm::Default { needs_traversal },
@@ -380,6 +371,31 @@ fn ensure_mount_root(
   }
 
   Ok(())
+}
+
+/// Whether a mount below `root` grants a uid other than `own_uid`
+/// access, which then needs to traverse the root. Configuring a uid
+/// means the user intends exactly that, so without an explicit perm
+/// the root opens up just enough (execute only, no listing) when any
+/// mount needs it. A FUSE mount's `allow=` grants too; a tmpfs mount
+/// ignores it (warned about), so it opens nothing.
+fn needs_traversal(
+  all_options: &[FilesystemMountOptions],
+  environment_options: &[EnvironmentMountOptions],
+  root: &Path,
+  own_uid: u32,
+) -> bool {
+  let other =
+    |uid: Option<u32>| uid.is_some_and(|uid| uid != own_uid);
+  all_options.iter().any(|options| {
+    let allows =
+      matches!(options.kind, crate::options::MountKind::Fuse)
+        && !options.allow.is_empty();
+    (other(options.uid) || allows)
+      && options.local_mountpoint.starts_with(root)
+  }) || environment_options.iter().any(|options| {
+    other(options.uid) && options.local_mountpoint.starts_with(root)
+  })
 }
 
 /// How the mount root's permissions are decided.
@@ -733,6 +749,8 @@ pub async fn mounts() -> anyhow::Result<()> {
     accepted.push(*mount);
   }
 
+  ACCEPTED.set(accepted.clone()).ok();
+
   // The change hooks learn which mounts exist (the refused ones
   // never sync) before any mount thread can report a change. Their
   // config is parsed off the runtime: it may read certificate files.
@@ -836,24 +854,56 @@ pub async fn mounts() -> anyhow::Result<()> {
   }
 }
 
+/// The mounts accepted at startup ([mounts]): the only ones that
+/// run. Not the ones refused there, nested in (or duplicating)
+/// another.
+static ACCEPTED: OnceLock<Vec<Mount>> = OnceLock::new();
+
+/// The mountpoints whose mount set up its target, see
+/// [target_set_up].
+static SET_UP: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+/// Records that the mount at `mountpoint` set up its target (its
+/// ensure step succeeded): from here on what is there is the
+/// mount's own, which the shutdown-budget fallback ([clear_all])
+/// may clear. Never called for a mount that refused its target (a
+/// foreign directory, a path through someone else's directory) or
+/// gave up before reaching it.
+pub fn target_set_up(mountpoint: &Path) {
+  SET_UP
+    .lock()
+    .expect("set up mounts lock poisoned")
+    .insert(mountpoint.to_path_buf());
+}
+
 /// Best-effort clear of every mount configured to clear on
-/// shutdown, for the one path that skips the mounts' own cleanup.
+/// shutdown, for the one path that skips the mounts' own cleanup:
 /// the shutdown budget running out (see main.rs). Leaving secrets
 /// in a tmpfs that outlives this process is the worse outcome, so
 /// the tiny risk of racing a mount thread still finishing its
 /// final push is accepted here. The process exits immediately
 /// after.
+///
+/// Only the mounts that run and set up their target are cleared
+/// (see [target_set_up]): one refused at startup never owned what
+/// is at its mountpoint, which is exactly what its refusal
+/// protected (a `kind=dir|mount=/etc/nginx` would otherwise be
+/// emptied here after all).
 #[instrument("ClearAllMounts")]
 pub fn clear_all() {
-  let filesystem_options =
-    crate::config::loaded_filesystem_mount_options()
-      .unwrap_or_default();
-  let mounts =
-    filesystem_options.iter().map(Mount::Filesystem).chain(
-      environment_mount_options().iter().map(Mount::Environment),
-    );
+  if let Some(accepted) = ACCEPTED.get() {
+    clear_set_up(accepted);
+  }
+}
+
+/// [clear_all] of `mounts`.
+fn clear_set_up(mounts: &[Mount]) {
+  let set_up =
+    SET_UP.lock().expect("set up mounts lock poisoned").clone();
   for mount in mounts {
-    if mount.clear_on_shutdown() {
+    if mount.clear_on_shutdown()
+      && set_up.contains(mount.mountpoint())
+    {
       mount.clear();
     }
   }
@@ -1034,6 +1084,55 @@ mod tests {
     ));
   }
 
+  /// Only a grant to another uid opens the root for traversal: a
+  /// tmpfs mount's `allow=` grants nothing (the kind ignores it), and
+  /// used to turn the root from 0700 to 0711 for no consumer.
+  #[test]
+  fn only_real_grants_open_the_root() {
+    use crate::options::MountKind;
+    let root = Path::new("/run/cicada");
+    let own = 1000;
+    let mount =
+      |kind, uid, allow: Vec<(u32, bool)>| FilesystemMountOptions {
+        kind,
+        uid,
+        allow,
+        ..crate::test_util::filesystem_options(root.join("app"))
+      };
+    let needs = |mounts: &[FilesystemMountOptions]| {
+      needs_traversal(mounts, &[], root, own)
+    };
+    assert!(!needs(&[mount(MountKind::Tmpfs, None, vec![])]));
+    assert!(!needs(&[mount(MountKind::Tmpfs, Some(own), vec![])]));
+    assert!(!needs(&[mount(
+      MountKind::Tmpfs,
+      None,
+      vec![(1001, false)]
+    )]));
+    assert!(needs(&[mount(
+      MountKind::Fuse,
+      None,
+      vec![(1001, false)]
+    )]));
+    assert!(needs(&[mount(MountKind::Tmpfs, Some(1001), vec![])]));
+    // Outside the root, nothing to traverse.
+    let mut outside =
+      mount(MountKind::Fuse, Some(1001), vec![(1, true)]);
+    outside.local_mountpoint = "/srv/app".into();
+    assert!(!needs(&[outside]));
+    // An environment mount for another uid.
+    let env = |uid| EnvironmentMountOptions {
+      uid,
+      ..EnvironmentMountOptions::parse(&format!(
+        "app/prod|mount={}",
+        root.join("app/.env").display()
+      ))
+      .unwrap()
+    };
+    assert!(needs_traversal(&[], &[env(Some(1001))], root, own));
+    assert!(!needs_traversal(&[], &[env(None)], root, own));
+  }
+
   #[test]
   fn default_mode_keeps_existing_traversal_bits_only() {
     assert_eq!(default_root_mode(None, false), 0o700);
@@ -1203,5 +1302,61 @@ mod tests {
     assert_eq!(resolve_group("root").unwrap(), 0);
     assert_eq!(resolve_group("12345").unwrap(), 12345);
     assert!(resolve_group("no-such-group-cicada").is_err());
+  }
+
+  /// The shutdown-budget fallback used to clear every configured
+  /// mount, the ones refused at startup included: a secret
+  /// directory refused for holding foreign entries (a misconfigured
+  /// `mount=/etc/nginx`) was emptied after all. Only the mounts
+  /// that set up their target are cleared now.
+  #[test]
+  fn the_fallback_clear_leaves_refused_mounts_alone() {
+    let root = crate::test_util::temp_root("mount-clear-refused");
+    let spec = |path: &Path| -> &'static EnvironmentMountOptions {
+      Box::leak(Box::new(
+        EnvironmentMountOptions::parse(&format!(
+          "app/prod|kind=dir|mount={}",
+          path.display()
+        ))
+        .unwrap(),
+      ))
+    };
+    let read = |path: &Path| std::fs::read_to_string(path).unwrap();
+
+    // A foreign directory: its ensure refuses it, for good.
+    let foreign = root.join("nginx");
+    std::fs::create_dir_all(foreign.join("conf.d")).unwrap();
+    std::fs::write(foreign.join("nginx.conf"), "keep").unwrap();
+    std::fs::write(foreign.join("conf.d/site.conf"), "keep").unwrap();
+    let refused = spec(&foreign);
+    let err = crate::environment::ensure_target(refused).unwrap_err();
+    assert!(
+      err
+        .downcast_ref::<crate::filesystem::Unrecoverable>()
+        .is_some()
+    );
+
+    // One accepted, but stopped before setting up its target.
+    let idle = root.join("idle");
+    std::fs::create_dir_all(&idle).unwrap();
+    std::fs::write(idle.join("A"), "keep").unwrap();
+
+    // The mount's own secret directory, set up.
+    let own = root.join("secrets");
+    let owned = spec(&own);
+    crate::environment::ensure_target(owned).unwrap();
+    std::fs::write(own.join("DB_PASSWORD"), "hunter2").unwrap();
+
+    clear_set_up(&[
+      Mount::Environment(refused),
+      Mount::Environment(spec(&idle)),
+      Mount::Environment(owned),
+    ]);
+    assert_eq!(read(&foreign.join("nginx.conf")), "keep");
+    assert_eq!(read(&foreign.join("conf.d/site.conf")), "keep");
+    assert_eq!(read(&idle.join("A")), "keep");
+    assert_eq!(read(&own.join("DB_PASSWORD")), "");
+
+    std::fs::remove_dir_all(&root).unwrap();
   }
 }

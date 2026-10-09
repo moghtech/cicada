@@ -15,10 +15,8 @@
 use std::{fmt, path::PathBuf, time::Duration};
 
 use anyhow::{Context as _, anyhow};
-use cicada_client::{
-  entities::config::periphery::sanitize_url,
-  reqwest::{self, Client, Response, StatusCode},
-};
+use cicada_client::reqwest::{self, Client, Response, StatusCode};
+use mogh_logger::redact_url_credentials;
 use serde::Deserialize;
 
 use super::{
@@ -119,7 +117,7 @@ impl DockerHost {
       if rest.is_empty() {
         return Err(anyhow!(
           "Invalid docker host {:?} | no address",
-          sanitize_url(host)
+          redact_url_credentials(host)
         ));
       }
       let address = rest.rsplit_once('@').map_or(rest, |(_, a)| a);
@@ -135,7 +133,7 @@ impl DockerHost {
     }
     Err(anyhow!(
       "Invalid docker host {:?} | expected unix:///path/to/docker.sock, tcp://host:2375 or http://host:2375",
-      sanitize_url(host)
+      redact_url_credentials(host)
     ))
   }
 
@@ -155,12 +153,15 @@ impl DockerHost {
 /// both schemes drop them alike with a warning.
 fn http_base(url: &str, host: &str) -> anyhow::Result<String> {
   let mut url = reqwest::Url::parse(url).map_err(|e| {
-    anyhow!("Invalid docker host {:?} | {e}", sanitize_url(host))
+    anyhow!(
+      "Invalid docker host {:?} | {e}",
+      redact_url_credentials(host)
+    )
   })?;
   if !url.username().is_empty() || url.password().is_some() {
     warn!(
       "Ignoring the credentials in docker host {:?} | the Docker API takes none, and they would be logged",
-      sanitize_url(host)
+      redact_url_credentials(host)
     );
   }
   let _ = url.set_username("");
@@ -517,6 +518,7 @@ mod tests {
     let ctx = ParseContext {
       default_mount_root: std::path::Path::new("/run/cicada"),
       docker_host: host,
+      mountpoints: &[],
     };
     let mut params = HookParams::new(rest);
     DockerAction::parse(target, &mut params, &ctx).unwrap()

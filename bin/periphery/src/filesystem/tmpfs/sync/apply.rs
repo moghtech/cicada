@@ -26,6 +26,7 @@ use crate::{
       Dir, Kind, MAX_DEPTH, WriteHold, WriteHolds, WriteOutcome,
       set_owner_perm, write_preserving_inode,
     },
+    target::Target,
     tmpfs::DEFAULT_FOLDER_PERM,
   },
   hooks::SyncChanges,
@@ -321,10 +322,16 @@ fn prune_dir(
         );
       }
       // Left local by the push (warned about there), and still not
-      // in Cicada.
+      // in Cicada; or too large for any push, so never read (see
+      // Node::unread).
       (None, Kind::File)
-        if scan
-          .is_some_and(|scan| scan.left_local.contains(&rel)) => {}
+        if scan.is_some_and(|scan| {
+          scan.left_local.contains(&rel)
+            || scan
+              .local
+              .get(&rel)
+              .is_some_and(|l| l.unread.is_some())
+        }) => {}
       _ => {
         if hold.is_none() {
           hold = Some(dir.hold_writable().with_context(|| {
@@ -500,26 +507,26 @@ pub(super) fn apply(
   Ok(changes)
 }
 
-/// Single file equivalent of [apply_into]: writes the target in place
-/// when it exists (keeping its inode), creates it atomically otherwise.
+/// Single file equivalent of [apply_into]: writes the target (as
+/// the pass reached it) in place when it exists (keeping its
+/// inode), creates it atomically otherwise.
 pub(super) fn apply_file(
   options: &FilesystemMountOptions,
+  target: &Target,
   remote: &RemoteNode,
   uid: u32,
   gid: u32,
 ) -> anyhow::Result<WriteOutcome> {
-  let target = &options.local_mountpoint;
   let perm = super::super::mask_rw(remote.node.perm, options.rw);
-  let (dir, name) = Dir::of_target(target)?;
   write_preserving_inode(
-    &dir,
-    name,
+    &target.parent,
+    &target.name,
     &remote.node.data,
     uid,
     gid,
     perm,
   )
-  .with_context(|| format!("Failed to write {target:?}"))
+  .with_context(|| format!("Failed to write {:?}", target.path()))
 }
 
 #[cfg(test)]
@@ -529,13 +536,17 @@ mod tests {
   use super::{
     super::{
       Remote,
-      base::save_base,
+      base::{base_file_name, save_base},
       is_move_tmp,
       plan::{Op, plan_file, scan_local, scan_local_file},
-      test_support::{file, folder, ino, options, remote, temp_root},
+      test_support::{
+        LIMIT, file, file_target, folder, ino, options, remote,
+        temp_root,
+      },
     },
     *,
   };
+  use crate::filesystem::target::truncate_files;
 
   #[test]
   fn set_owner_perm_is_a_noop_when_already_matching() {
@@ -659,7 +670,7 @@ mod tests {
     assert!(!root.join(".stale.txt.swp").exists());
 
     // The local scan sees exactly the synced tree.
-    let local = scan_local(&dir).unwrap();
+    let local = scan_local(&dir, LIMIT).unwrap();
     assert_eq!(local.len(), 4);
     assert_eq!(
       local[&PathBuf::from("stale.txt")],
@@ -923,7 +934,7 @@ mod tests {
       mount.join("leak.txt"),
     )
     .unwrap();
-    let local = scan_local(&dir).unwrap();
+    let local = scan_local(&dir, LIMIT).unwrap();
     assert!(!local.contains_key(&PathBuf::from("leak.txt")));
 
     std::fs::remove_dir_all(&root).unwrap();
@@ -945,8 +956,8 @@ mod tests {
     let dir = Dir::open(&root).unwrap();
     let mount = root.clone();
     let dir = on_mount_stack(move || {
-      super::super::super::clear::truncate_files(&mount).unwrap();
-      let local = scan_local(&dir).unwrap();
+      truncate_files(&dir, &mount).unwrap();
+      let local = scan_local(&dir, LIMIT).unwrap();
       assert_eq!(local.len(), MAX_DEPTH);
       let pruned =
         prune(&dir, Path::new(""), &HashMap::new(), false, None)
@@ -1009,7 +1020,7 @@ mod tests {
       (PathBuf::from("drop/x"), remote(file(0o644, "x"), 4)),
     ]);
     apply(&dir, &synced, uid, gid, true, None).unwrap();
-    let local = scan_local(&dir).unwrap();
+    let local = scan_local(&dir, LIMIT).unwrap();
     let remote = RemoteTree {
       root_inode: 1,
       nodes: HashMap::from([
@@ -1040,7 +1051,7 @@ mod tests {
     let a_ino = ino(&root.join("sub/a.txt"));
     let b_ino = ino(&root.join("b.txt"));
 
-    super::super::super::clear::truncate_files(&root).unwrap();
+    truncate_files(&dir, &root).unwrap();
     assert!(root.join("sub").is_dir());
     assert_eq!(std::fs::read(root.join("sub/a.txt")).unwrap(), b"");
     assert_eq!(std::fs::read(root.join("b.txt")).unwrap(), b"");
@@ -1120,7 +1131,7 @@ mod tests {
     assert_eq!(ino(&root.join("b")), a_ino);
 
     // An rw pass with a scan (which never holds them) prunes them.
-    let scanned = scan_local(&dir).unwrap();
+    let scanned = scan_local(&dir, LIMIT).unwrap();
     assert!(!scanned.keys().any(|rel| is_move_tmp(rel.as_os_str())));
     prune(
       &dir,
@@ -1369,12 +1380,11 @@ mod tests {
 
     // The clear=false sync state and the shutdown clear go
     // through the read-only tree as well.
-    let mut options = options(root.clone());
-    options.clear_on_shutdown = false;
-    save_base(&options, &Remote::Tree(v2)).unwrap();
+    save_base(&dir, &base_file_name(None), &Remote::Tree(v2))
+      .unwrap();
     assert!(root.join(".cicada-base").is_file());
     assert_eq!(mode(""), 0o500);
-    super::super::super::clear::truncate_files(&root).unwrap();
+    truncate_files(&dir, &root).unwrap();
     assert_eq!(read("config.yaml"), b"");
     assert_eq!(read("conf.d/other.yaml"), b"");
     assert_eq!(ino(&root.join("config.yaml")), config_ino);
@@ -1396,12 +1406,13 @@ mod tests {
     let target = root.join("config.yaml");
     let mut options = options(target.clone());
     options.remote_path = Some(PathBuf::from("config.yaml"));
+    let reached = file_target(&target);
     let uid = unsafe { libc::getuid() };
     let gid = unsafe { libc::getgid() };
 
     // Created atomically, then updated in place.
     let v1 = remote(file(0o600, "a: 1"), 9);
-    apply_file(&options, &v1, uid, gid).unwrap();
+    apply_file(&options, &reached, &v1, uid, gid).unwrap();
     assert_eq!(std::fs::read(&target).unwrap(), b"a: 1");
     assert_eq!(
       target.metadata().unwrap().permissions().mode() & 0o777,
@@ -1409,24 +1420,25 @@ mod tests {
     );
     let first_ino = ino(&target);
     let v2 = remote(file(0o600, "a: 2"), 9);
-    apply_file(&options, &v2, uid, gid).unwrap();
+    apply_file(&options, &reached, &v2, uid, gid).unwrap();
     assert_eq!(std::fs::read(&target).unwrap(), b"a: 2");
     assert_eq!(ino(&target), first_ino);
 
     // Shutdown clear keeps the inode, refill restores it.
-    super::super::super::clear::truncate_files(&root).unwrap();
+    truncate_files(&reached.parent, &root).unwrap();
     assert_eq!(std::fs::read(&target).unwrap(), b"");
-    apply_file(&options, &v2, uid, gid).unwrap();
+    apply_file(&options, &reached, &v2, uid, gid).unwrap();
     assert_eq!(std::fs::read(&target).unwrap(), b"a: 2");
     assert_eq!(ino(&target), first_ino);
 
     // A local edit against an unchanged remote is pushed.
     std::fs::write(&target, "a: 3").unwrap();
-    let local = scan_local_file(&target).unwrap();
+    let local =
+      scan_local_file(&reached.parent, &reached.name, LIMIT).unwrap();
     let ops = plan_file(&v2, local.as_ref(), &v2);
     assert!(matches!(
       ops.as_slice(),
-      [Op::UpdateData { data, .. }] if data == b"a: 3"
+      [Op::UpdateData { data, .. }] if data.as_slice() == b"a: 3"
     ));
 
     // Changed on both sides: Cicada wins, nothing pushed.

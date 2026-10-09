@@ -111,7 +111,7 @@ pub(crate) fn is_symlink_error(e: &io::Error) -> bool {
 /// Whether the error says the path does not lead to an entry:
 /// nothing there, or a component above it is not a directory
 /// (which includes a symlink the walk refused to follow).
-fn is_absent(e: &io::Error) -> bool {
+pub(crate) fn is_absent(e: &io::Error) -> bool {
   e.kind() == io::ErrorKind::NotFound
     || is_symlink_error(e)
     || e.raw_os_error() == Some(libc::ENOTDIR)
@@ -152,10 +152,12 @@ pub(crate) fn is_root() -> bool {
 }
 
 impl Dir {
-  /// Opens `path` as a directory. This one path is resolved
-  /// normally — a configured mountpoint is operator controlled and
-  /// may legitimately go through a symlink — everything below it
-  /// is resolved without following any.
+  /// Opens `path` as a directory, resolved normally: the mount
+  /// root, or a mountpoint outside it, both the operator's (and so
+  /// may legitimately go through a symlink). Below the root a
+  /// target is reached from the root without following any, see
+  /// [crate::filesystem::target]; everything below a mount's own
+  /// directory is resolved relative to it, see the module docs.
   pub(crate) fn open(path: &Path) -> io::Result<Dir> {
     use std::os::unix::fs::OpenOptionsExt as _;
     std::fs::OpenOptions::new()
@@ -163,24 +165,6 @@ impl Dir {
       .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
       .open(path)
       .map(Dir)
-  }
-
-  /// Opens the parent directory of a file target, returning it
-  /// with the target's name.
-  pub(crate) fn of_target(
-    path: &Path,
-  ) -> anyhow::Result<(Dir, &OsStr)> {
-    let name = path
-      .file_name()
-      .with_context(|| format!("{path:?} has no file name"))?;
-    let parent = path
-      .parent()
-      .filter(|parent| !parent.as_os_str().is_empty())
-      .unwrap_or(Path::new("."));
-    let dir = Dir::open(parent).with_context(|| {
-      format!("Failed to open directory {parent:?}")
-    })?;
-    Ok((dir, name))
   }
 
   pub(crate) fn as_file(&self) -> &File {
@@ -767,11 +751,27 @@ pub(crate) fn write_preserving_inode(
   }
 }
 
-/// The contents of the open regular file `name`, read to the end.
-fn contents(
+/// What a regular file held before a write: its size, and whether
+/// it held exactly the data about to be written.
+struct Current {
+  size: u64,
+  same: bool,
+}
+
+/// How much of a file [same_bytes] reads at a time.
+const COMPARE_CHUNK: usize = 64 * 1024;
+
+/// What the open regular file `name` holds, compared to `data`
+/// (see [Current]). The file is the mount user's, so its size is
+/// theirs to choose (a sparse 1 TiB file costs nothing to make):
+/// it is compared first, and only a file of `data`'s length is
+/// read, a chunk at a time against `data`. Nothing is ever sized
+/// by the file.
+fn current(
   file: &mut File,
   name: &OsStr,
-) -> anyhow::Result<Vec<u8>> {
+  data: &[u8],
+) -> anyhow::Result<Current> {
   let metadata = file
     .metadata()
     .with_context(|| format!("Failed to stat {name:?}"))?;
@@ -780,11 +780,41 @@ fn contents(
       "{name:?} is not a regular file, refusing to write it"
     ));
   }
-  let mut current = Vec::with_capacity(metadata.len() as usize);
-  file
-    .read_to_end(&mut current)
-    .with_context(|| format!("Failed to read {name:?}"))?;
-  Ok(current)
+  let size = metadata.len();
+  let same = size == data.len() as u64
+    && same_bytes(file, data)
+      .with_context(|| format!("Failed to read {name:?}"))?;
+  Ok(Current { size, same })
+}
+
+/// Whether reading `file` on from its position yields exactly
+/// `data` and then ends. At most `data.len() + 1` bytes are read,
+/// into a buffer wiped afterwards: the file may hold a secret.
+fn same_bytes(file: &mut File, data: &[u8]) -> io::Result<bool> {
+  let mut chunk = zeroize::Zeroizing::new(vec![
+    0u8;
+    COMPARE_CHUNK
+      .min(data.len() + 1)
+  ]);
+  let mut offset = 0;
+  loop {
+    // One byte past `data` is enough to tell the file is longer.
+    let want = chunk.len().min(data.len() - offset + 1);
+    let read = match file.read(&mut chunk[..want]) {
+      Ok(read) => read,
+      Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+      Err(e) => return Err(e),
+    };
+    if read == 0 {
+      return Ok(offset == data.len());
+    }
+    if offset + read > data.len()
+      || chunk[..read] != data[offset..offset + read]
+    {
+      return Ok(false);
+    }
+    offset += read;
+  }
 }
 
 /// Rewrites the open file `name` in place when its contents differ
@@ -794,11 +824,11 @@ fn rewrite(
   name: &OsStr,
   data: &[u8],
 ) -> anyhow::Result<WriteOutcome> {
-  let current = contents(file, name)?;
-  if current == data {
+  let current = current(file, name, data)?;
+  if current.same {
     return Ok(WriteOutcome::Unchanged);
   }
-  // The read left the cursor at the end; truncation does not
+  // A comparison may have moved the cursor; truncation does not
   // move it back.
   file
     .set_len(0)
@@ -806,7 +836,7 @@ fn rewrite(
     .and_then(|_| file.write_all(data))
     .with_context(|| format!("Failed to write {name:?}"))?;
   Ok(WriteOutcome::Replaced {
-    previous_empty: current.is_empty(),
+    previous_empty: current.size == 0,
   })
 }
 
@@ -829,8 +859,8 @@ fn rewrite_read_only(
   let Ok(mut file) = dir.open_file(rel, libc::O_RDONLY, 0) else {
     return Ok(None);
   };
-  let current = contents(&mut file, name)?;
-  if current == data {
+  let current = current(&mut file, name, data)?;
+  if current.same {
     set_owner_perm(&file, uid, gid, perm).with_context(|| {
       format!("Failed to set owner / mode of {name:?}")
     })?;
@@ -850,7 +880,7 @@ fn rewrite_read_only(
   })?;
   hold.discard();
   Ok(Some(WriteOutcome::Replaced {
-    previous_empty: current.is_empty(),
+    previous_empty: current.size == 0,
   }))
 }
 
@@ -922,14 +952,28 @@ fn replace(
   Ok(WriteOutcome::Created)
 }
 
+/// What [read_file] found: a regular file, read or not.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum FileRead {
+  /// Its mode, with every permission bit (setuid, setgid and sticky
+  /// included, as [set_owner_perm] applies them), and its contents.
+  Read { perm: u32, data: Vec<u8> },
+  /// Larger than the limit asked for: its mode and size, its
+  /// contents left unread.
+  TooLarge { perm: u32, size: u64 },
+}
+
 /// Reads the regular file `name` in `dir` without following a
-/// symlink at any component. `Ok(None)` when there is no regular
-/// file there. The mode comes with every permission bit (setuid,
-/// setgid and sticky included), as [set_owner_perm] applies them.
+/// symlink at any component, unless it is larger than `limit`
+/// bytes (see [FileRead]). The file is the mount user's, so its
+/// size is theirs to choose: nothing is sized by it beyond the
+/// limit, and at most `limit + 1` bytes are read, should it grow
+/// meanwhile. `Ok(None)` when there is no regular file there.
 pub(crate) fn read_file(
   dir: &Dir,
   name: &Path,
-) -> anyhow::Result<Option<(u32, Vec<u8>)>> {
+  limit: u64,
+) -> anyhow::Result<Option<FileRead>> {
   let mut file = match dir.open_file(name, libc::O_RDONLY, 0) {
     Ok(file) => file,
     Err(e) if is_absent(&e) => return Ok(None),
@@ -944,11 +988,26 @@ pub(crate) fn read_file(
   if !metadata.is_file() {
     return Ok(None);
   }
+  let perm = metadata.mode() & 0o7777;
+  if metadata.len() > limit {
+    return Ok(Some(FileRead::TooLarge {
+      perm,
+      size: metadata.len(),
+    }));
+  }
   let mut data = Vec::with_capacity(metadata.len() as usize);
-  file
+  (&mut file)
+    .take(limit.saturating_add(1))
     .read_to_end(&mut data)
     .with_context(|| format!("Failed to read {name:?}"))?;
-  Ok(Some((metadata.mode() & 0o7777, data)))
+  if data.len() as u64 > limit {
+    // Grown past the limit since the stat.
+    return Ok(Some(FileRead::TooLarge {
+      perm,
+      size: data.len() as u64,
+    }));
+  }
+  Ok(Some(FileRead::Read { perm, data }))
 }
 
 /// Truncates the regular file `name` in `dir` to zero length,
@@ -1045,10 +1104,13 @@ mod tests {
         .is_err()
     );
     assert_eq!(
-      read_file(&dir, Path::new("dirlink/secret")).unwrap(),
+      read_file(&dir, Path::new("dirlink/secret"), u64::MAX).unwrap(),
       None
     );
-    assert_eq!(read_file(&dir, Path::new("link")).unwrap(), None);
+    assert_eq!(
+      read_file(&dir, Path::new("link"), u64::MAX).unwrap(),
+      None
+    );
 
     // Removal unlinks the link itself.
     dir.remove_all(OsStr::new("dirlink")).unwrap();
@@ -1202,7 +1264,8 @@ mod tests {
       let uid = unsafe { libc::getuid() };
       let gid = unsafe { libc::getgid() };
       tx.send((
-        read_file(&dir, Path::new(name)).map_err(|e| e.to_string()),
+        read_file(&dir, Path::new(name), u64::MAX)
+          .map_err(|e| e.to_string()),
         truncate_file(&dir, name).map_err(|e| e.to_string()),
         write_preserving_inode(&dir, name, b"x", uid, gid, 0o644)
           .map_err(|e| e.to_string()),
@@ -1294,6 +1357,104 @@ mod tests {
     replace(&dir, &name, b"v2", uid, gid, 0o600).unwrap();
     assert_eq!(std::fs::read(root.join(&name)).unwrap(), b"v2");
     assert_eq!(dir.entries().unwrap(), vec![name]);
+
+    std::fs::remove_dir_all(&root).unwrap();
+  }
+
+  /// The mount user decides how large a file in their mount is, and
+  /// a sparse 1 TiB file costs nothing to make: a write used to read
+  /// the current file whole into a buffer sized by it (an
+  /// allocation failure aborts the agent, every mount with it), and
+  /// so did a scan. A differing length is a change, written without
+  /// reading; an equal one is compared a chunk at a time; a scan
+  /// reads nothing over its limit.
+  #[test]
+  fn huge_sparse_files_are_never_read_whole() {
+    let root = temp_root("sparse");
+    let dir = Dir::open(&root).unwrap();
+    let uid = unsafe { libc::getuid() };
+    let gid = unsafe { libc::getgid() };
+    let name = OsStr::new("config.yaml");
+    let path = root.join(name);
+    let sparse = |len: u64| {
+      std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .unwrap()
+        .set_len(len)
+        .unwrap()
+    };
+    let tib = 1 << 40;
+
+    sparse(tib);
+    assert_eq!(
+      write_preserving_inode(&dir, name, b"a: 1", uid, gid, 0o600)
+        .unwrap(),
+      WriteOutcome::Replaced {
+        previous_empty: false
+      }
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), b"a: 1");
+
+    // Read-only (an ro mount, unprivileged): the same, through the
+    // read handle.
+    sparse(tib);
+    std::fs::set_permissions(&path, Permissions::from_mode(0o400))
+      .unwrap();
+    assert!(
+      write_preserving_inode(&dir, name, b"a: 1", uid, gid, 0o400)
+        .unwrap()
+        .changed()
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), b"a: 1");
+
+    // Same length: compared, not rewritten when equal.
+    assert_eq!(
+      write_preserving_inode(&dir, name, b"a: 1", uid, gid, 0o400)
+        .unwrap(),
+      WriteOutcome::Unchanged
+    );
+    assert!(
+      write_preserving_inode(&dir, name, b"a: 2", uid, gid, 0o400)
+        .unwrap()
+        .changed()
+    );
+    // Longer than the data by a byte, or shorter: changed.
+    let long = vec![b'x'; COMPARE_CHUNK * 2 + 1];
+    for data in [&long[..], &long[..long.len() - 1], b"x"] {
+      write_preserving_inode(&dir, name, data, uid, gid, 0o600)
+        .unwrap();
+      assert_eq!(std::fs::read(&path).unwrap(), data);
+      assert_eq!(
+        write_preserving_inode(&dir, name, data, uid, gid, 0o600)
+          .unwrap(),
+        WriteOutcome::Unchanged
+      );
+    }
+
+    // A scan over its limit: the size and mode, nothing read.
+    sparse(tib);
+    assert_eq!(
+      read_file(&dir, Path::new(name), 1 << 20).unwrap(),
+      Some(FileRead::TooLarge {
+        perm: 0o600,
+        size: tib
+      })
+    );
+    std::fs::write(&path, "small").unwrap();
+    assert_eq!(
+      read_file(&dir, Path::new(name), 5).unwrap(),
+      Some(FileRead::Read {
+        perm: 0o600,
+        data: b"small".to_vec()
+      })
+    );
+    assert!(matches!(
+      read_file(&dir, Path::new(name), 4).unwrap(),
+      Some(FileRead::TooLarge { size: 5, .. })
+    ));
 
     std::fs::remove_dir_all(&root).unwrap();
   }

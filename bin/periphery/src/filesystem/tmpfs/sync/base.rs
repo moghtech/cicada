@@ -9,7 +9,7 @@
 
 use std::{
   collections::HashMap,
-  ffi::OsString,
+  ffi::{OsStr, OsString},
   io::{Read as _, Write as _},
   path::{Component, Path, PathBuf},
 };
@@ -18,33 +18,36 @@ use anyhow::Context as _;
 use cicada_client::entities::node::{NodeId, NodeKind};
 
 use super::{BASE_FILE_SUFFIX, Node, Remote, RemoteNode, RemoteTree};
-use crate::{
-  filesystem::{
-    NAME_MAX,
-    safe::{Dir, hidden_name, is_symlink_error},
-  },
-  options::FilesystemMountOptions,
+use crate::filesystem::{
+  NAME_MAX,
+  safe::{Dir, hidden_name, is_symlink_error},
 };
 
 /// Appended to the base file's name for the temp file it is
 /// written to before the rename into place (see [save_base]).
 const BASE_TMP_SUFFIX: &str = ".tmp";
 
-/// Where the base snapshot is persisted: inside the mount for a
-/// directory target (`<mount>/.cicada-base`), next to the file for a
-/// file target (`<parent>/.<name>.cicada-base`, shortened for a
-/// long name so it and its temp file still fit NAME_MAX, see
+/// The most of a base file [load_base] reads. A base holds about
+/// 200 bytes per node, so this covers hundreds of thousands, far
+/// more than a mount syncs. The file sits in the mount user's
+/// directory: anything larger is theirs, and not read at all.
+const MAX_BASE_BYTES: u64 = 64 << 20;
+
+/// The name the base snapshot is persisted under, in the directory
+/// it is kept in: inside the mount for a directory target
+/// (`<mount>/.cicada-base`), next to the file for a single file
+/// target named `file` (`<parent>/.<file>.cicada-base`, shortened
+/// for a long name so it and its temp file still fit NAME_MAX, see
 /// [hidden_name]).
-pub fn base_file_path(mountpoint: &Path) -> Option<PathBuf> {
-  if mountpoint.is_dir() {
-    return Some(mountpoint.join(BASE_FILE_SUFFIX));
+pub fn base_file_name(file: Option<&OsStr>) -> OsString {
+  match file {
+    None => OsString::from(BASE_FILE_SUFFIX),
+    Some(file) => hidden_name(
+      file,
+      BASE_FILE_SUFFIX,
+      NAME_MAX - BASE_TMP_SUFFIX.len(),
+    ),
   }
-  let name = mountpoint.file_name()?.to_string_lossy();
-  Some(mountpoint.parent()?.join(hidden_name(
-    std::ffi::OsStr::new(&*name),
-    BASE_FILE_SUFFIX,
-    NAME_MAX - BASE_TMP_SUFFIX.len(),
-  )))
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -75,8 +78,12 @@ struct PersistedNode {
 
 const PERSISTED_BASE_VERSION: u32 = 1;
 
+/// Persists `base` as `name` in `dir` (see [base_file_name]): the
+/// directory a sync pass reached the target through, never a path
+/// resolved again.
 pub(super) fn save_base(
-  options: &FilesystemMountOptions,
+  dir: &Dir,
+  name: &OsStr,
   base: &Remote,
 ) -> anyhow::Result<()> {
   let to_persisted = |rel: &Path, r: &RemoteNode| PersistedNode {
@@ -105,13 +112,10 @@ pub(super) fn save_base(
       nodes: vec![to_persisted(Path::new(""), node)],
     },
   };
-  let path = base_file_path(&options.local_mountpoint)
-    .context("Mountpoint has no parent")?;
-  let (dir, name) = Dir::of_target(&path)?;
   // The root of an ro mount is read-only: lifted for the write by
   // an unprivileged periphery (see WriteHold), put back below.
   let hold = dir.hold_writable().with_context(|| {
-    format!("Failed to make the directory of {path:?} writable")
+    format!("Failed to make the directory of {name:?} writable")
   })?;
   // Append to the full name (with_extension would turn a file
   // target's `.config.yaml.cicada-base` into `.config.yaml.tmp`) so
@@ -140,27 +144,32 @@ pub(super) fn save_base(
   file
     .write_all(&serde_json::to_vec(&persisted)?)
     .with_context(|| format!("Failed to write {tmp:?}"))?;
-  dir.rename(&tmp, &dir, name).with_context(|| {
-    format!("Failed to rename {tmp:?} to {path:?}")
+  dir.rename(&tmp, dir, name).with_context(|| {
+    format!("Failed to rename {tmp:?} to {name:?}")
   })?;
   hold.release().with_context(|| {
     format!(
-      "Failed to put back the mode of the directory of {path:?}"
+      "Failed to put back the mode of the directory of {name:?}"
     )
   })
 }
 
-/// Loads a persisted base, if there is a valid one. Any problem just
-/// means the first sync is pull only, as without persistence.
+/// Loads the base persisted as `name` in `dir` (see [save_base]),
+/// if there is a valid one, for the filesystem mount `mount`. Any
+/// problem just means the first sync is pull only, as without
+/// persistence.
 pub(super) fn load_base(
-  options: &FilesystemMountOptions,
+  dir: &Dir,
+  name: &OsStr,
+  mount: &str,
 ) -> Option<Remote> {
-  let path = base_file_path(&options.local_mountpoint)?;
-  let bytes = match read_base(&path) {
+  let bytes = match read_base(dir, name) {
     Ok(Some(bytes)) => bytes,
     Ok(None) => return None,
     Err(e) => {
-      warn!("[TMPFS] Failed to read sync state {path:?} | {e:#}");
+      warn!(
+        "[TMPFS] Failed to read sync state {name:?} of {mount} | {e:#}"
+      );
       return None;
     }
   };
@@ -168,13 +177,15 @@ pub(super) fn load_base(
   {
     Ok(persisted) => persisted,
     Err(e) => {
-      warn!("[TMPFS] Ignoring invalid sync state {path:?} | {e}");
+      warn!(
+        "[TMPFS] Ignoring invalid sync state {name:?} of {mount} | {e}"
+      );
       return None;
     }
   };
   if persisted.version != PERSISTED_BASE_VERSION {
     warn!(
-      "[TMPFS] Ignoring sync state {path:?} with unknown version {}",
+      "[TMPFS] Ignoring sync state {name:?} of {mount} with unknown version {}",
       persisted.version
     );
     return None;
@@ -184,15 +195,14 @@ pub(super) fn load_base(
     match from_persisted(p, persisted.kind == PersistedKind::Tree) {
       Ok(node) => nodes.push(node),
       Err(e) => {
-        warn!("[TMPFS] Ignoring sync state {path:?} | {e}");
+        warn!(
+          "[TMPFS] Ignoring sync state {name:?} of {mount} | {e}"
+        );
         return None;
       }
     }
   }
-  info!(
-    "[TMPFS] Restored sync state for {} from {path:?}",
-    options.name
-  );
+  info!("[TMPFS] Restored sync state for {mount} from {name:?}");
   match persisted.kind {
     PersistedKind::Tree => Some(Remote::Tree(RemoteTree {
       root_inode: persisted.root_inode,
@@ -207,28 +217,41 @@ pub(super) fn load_base(
 /// The base file's bytes, read without following a symlink at its
 /// name (the mount user owns the directory and could plant one).
 /// `None` when there is no base file.
-fn read_base(path: &Path) -> anyhow::Result<Option<Vec<u8>>> {
-  let (dir, name) = Dir::of_target(path)?;
-  let mut file =
-    match dir.open_file(Path::new(name), libc::O_RDONLY, 0) {
-      Ok(file) => file,
-      Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-        return Ok(None);
-      }
-      Err(e) if is_symlink_error(&e) => {
-        return Err(anyhow::anyhow!(
-          "sync state is a symlink, ignoring"
-        ));
-      }
-      Err(e) => return Err(e.into()),
-    };
-  if !file.metadata()?.is_file() {
+fn read_base(
+  dir: &Dir,
+  name: &OsStr,
+) -> anyhow::Result<Option<Vec<u8>>> {
+  let file = match dir.open_file(Path::new(name), libc::O_RDONLY, 0) {
+    Ok(file) => file,
+    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+      return Ok(None);
+    }
+    Err(e) if is_symlink_error(&e) => {
+      return Err(anyhow::anyhow!(
+        "sync state is a symlink, ignoring"
+      ));
+    }
+    Err(e) => return Err(e.into()),
+  };
+  let metadata = file.metadata()?;
+  if !metadata.is_file() {
     return Err(anyhow::anyhow!(
       "sync state is not a regular file, ignoring"
     ));
   }
-  let mut bytes = Vec::new();
-  file.read_to_end(&mut bytes)?;
+  let too_large = || {
+    anyhow::anyhow!(
+      "sync state is larger than {MAX_BASE_BYTES} bytes, ignoring"
+    )
+  };
+  if metadata.len() > MAX_BASE_BYTES {
+    return Err(too_large());
+  }
+  let mut bytes = Vec::with_capacity(metadata.len() as usize);
+  file.take(MAX_BASE_BYTES + 1).read_to_end(&mut bytes)?;
+  if bytes.len() as u64 > MAX_BASE_BYTES {
+    return Err(too_large());
+  }
   Ok(Some(bytes))
 }
 
@@ -264,8 +287,9 @@ fn from_persisted(
       node: Node {
         kind: p.kind,
         perm: p.perm,
-        data: Vec::new(),
+        data: Default::default(),
         digest,
+        unread: None,
       },
       unfetched: false,
     },
@@ -295,16 +319,23 @@ mod tests {
     super::{
       apply::{apply, prune},
       plan::{Op, plan, scan_local},
-      test_support::{file, folder, options, remote, temp_root},
+      test_support::{LIMIT, file, folder, remote, temp_root},
     },
     *,
   };
 
+  /// The sync state of a directory target `dir`, as a pass keeps it.
+  fn save(dir: &Dir, base: &Remote) {
+    save_base(dir, &base_file_name(None), base).unwrap();
+  }
+
+  fn load(dir: &Dir) -> Option<Remote> {
+    load_base(dir, &base_file_name(None), "test")
+  }
+
   #[test]
   fn persisted_base_lets_next_start_push_interim_edits() {
     let root = temp_root("persist");
-    let mut options = options(root.clone());
-    options.clear_on_shutdown = false;
     let uid = unsafe { libc::getuid() };
     let gid = unsafe { libc::getgid() };
     let dir = Dir::open(&root).unwrap();
@@ -318,7 +349,7 @@ mod tests {
       ]),
     };
     apply(&dir, &tree.nodes, uid, gid, true, None).unwrap();
-    save_base(&options, &Remote::Tree(tree)).unwrap();
+    save(&dir, &Remote::Tree(tree));
     assert!(root.join(".cicada-base").is_file());
     assert_eq!(
       root.join(".cicada-base").metadata().unwrap().mode() & 0o777,
@@ -326,7 +357,7 @@ mod tests {
     );
 
     // "Restart": state comes back from disk, without contents.
-    let Some(Remote::Tree(base)) = load_base(&options) else {
+    let Some(Remote::Tree(base)) = load(&dir) else {
       panic!("expected a tree base");
     };
     assert_eq!(base.root_inode, 1);
@@ -341,7 +372,7 @@ mod tests {
 
     // Edited while periphery was down, Cicada unchanged: pushed.
     std::fs::write(root.join("a.txt"), "edited offline").unwrap();
-    let local = scan_local(&dir).unwrap();
+    let local = scan_local(&dir, LIMIT).unwrap();
     assert!(!local.contains_key(&PathBuf::from(".cicada-base")));
     let remote_now = RemoteTree {
       root_inode: 1,
@@ -355,7 +386,8 @@ mod tests {
     assert!(matches!(
       ops.as_slice(),
       [Op::UpdateData { rel, data, .. }]
-        if rel == Path::new("a.txt") && data == b"edited offline"
+        if rel == Path::new("a.txt")
+          && data.as_slice() == b"edited offline"
     ));
 
     // The base file survives an rw prune (only rw mounts keep
@@ -370,11 +402,11 @@ mod tests {
     prune(&dir, Path::new(""), &remote_now.nodes, false, None)
       .unwrap();
     assert!(!root.join(".cicada-base").exists());
-    save_base(&options, &Remote::Tree(remote_now)).unwrap();
+    save(&dir, &Remote::Tree(remote_now));
 
     // Garbage is ignored rather than trusted.
     std::fs::write(root.join(".cicada-base"), "{not json").unwrap();
-    assert!(load_base(&options).is_none());
+    assert!(load(&dir).is_none());
 
     // So is a well formed base whose paths point outside the
     // mount: it could move / overwrite a sibling mount's files.
@@ -399,13 +431,13 @@ mod tests {
       .unwrap()
     };
     write(&escaping);
-    assert!(load_base(&options).is_none());
+    assert!(load(&dir).is_none());
     escaping.nodes[0].rel = PathBuf::from("/etc/shadow");
     write(&escaping);
-    assert!(load_base(&options).is_none());
+    assert!(load(&dir).is_none());
     escaping.nodes[0].rel = PathBuf::from("fine.yaml");
     write(&escaping);
-    assert!(load_base(&options).is_some());
+    assert!(load(&dir).is_some());
 
     // A symlink planted at the base name is not read through.
     std::fs::remove_file(root.join(".cicada-base")).unwrap();
@@ -415,16 +447,15 @@ mod tests {
       root.join(".cicada-base"),
     )
     .unwrap();
-    assert!(load_base(&options).is_none());
+    assert!(load(&dir).is_none());
     // And saving replaces the link rather than following it.
-    save_base(
-      &options,
+    save(
+      &dir,
       &Remote::Tree(RemoteTree {
         root_inode: 1,
         nodes: HashMap::new(),
       }),
-    )
-    .unwrap();
+    );
     assert!(
       root
         .join(".cicada-base")
@@ -444,7 +475,7 @@ mod tests {
     )
     .unwrap();
     assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
-    assert!(load_base(&options).is_none());
+    assert!(load(&dir).is_none());
 
     std::fs::remove_dir_all(&root).unwrap();
   }
@@ -452,33 +483,54 @@ mod tests {
   #[test]
   fn long_file_targets_persist_their_base() {
     let root = temp_root("persist-long");
+    let dir = Dir::open(&root).unwrap();
     // A single file target named up to NAME_MAX: its base file and
     // the base's temp file are decorated names of it, which must
     // still fit.
-    let target = root.join("t".repeat(NAME_MAX));
-    let mut options = options(target.clone());
-    options.clear_on_shutdown = false;
-    let path = base_file_path(&target).unwrap();
-    assert_eq!(path.parent(), Some(root.as_path()));
-    let name = path.file_name().unwrap();
+    let target = OsString::from("t".repeat(NAME_MAX));
+    let name = base_file_name(Some(&target));
     assert!(name.len() + BASE_TMP_SUFFIX.len() <= NAME_MAX);
-    assert!(super::super::is_base_file(name));
+    assert!(super::super::is_base_file(&name));
 
-    save_base(&options, &Remote::File(remote(file(0o644, "v1"), 2)))
-      .unwrap();
-    assert!(path.is_file());
-    let Some(Remote::File(base)) = load_base(&options) else {
+    save_base(
+      &dir,
+      &name,
+      &Remote::File(remote(file(0o644, "v1"), 2)),
+    )
+    .unwrap();
+    assert!(root.join(&name).is_file());
+    let Some(Remote::File(base)) = load_base(&dir, &name, "test")
+    else {
       panic!("expected a file base");
     };
     assert_eq!(base.id.0, "id-2");
     assert!(base.node.same(&file(0o644, "v1")));
 
-    // A name with room keeps the plain decoration.
+    // A name with room keeps the plain decoration, and a directory
+    // target keeps it inside.
     assert_eq!(
-      base_file_path(&root.join("config.yaml")).unwrap(),
-      root.join(".config.yaml.cicada-base")
+      base_file_name(Some(OsStr::new("config.yaml"))),
+      ".config.yaml.cicada-base"
     );
+    assert_eq!(base_file_name(None), ".cicada-base");
 
+    std::fs::remove_dir_all(&root).unwrap();
+  }
+
+  /// The base file sits in the mount user's directory, so its size
+  /// is theirs to choose: one larger than any base is ignored
+  /// unread (the first sync is then pull only), however large.
+  #[test]
+  fn a_huge_base_file_is_never_read() {
+    let root = temp_root("persist-huge");
+    let dir = Dir::open(&root).unwrap();
+    std::fs::File::create(root.join(".cicada-base"))
+      .unwrap()
+      .set_len(1 << 40)
+      .unwrap();
+    assert!(load(&dir).is_none());
+    let err = read_base(&dir, &base_file_name(None)).unwrap_err();
+    assert!(err.to_string().contains("larger than"), "{err}");
     std::fs::remove_dir_all(&root).unwrap();
   }
 }

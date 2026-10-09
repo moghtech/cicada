@@ -513,6 +513,26 @@ mod tests {
     assert_eq!(cache.get(&item("a", t1)), None);
   }
 
+  /// An interpolated mount's contents are resolved secrets: the
+  /// cache hands out the buffer it holds (one copy, wiped when the
+  /// last holder drops it), where every pass used to copy every
+  /// file out of it into a plain Vec, left unwiped in freed memory.
+  #[test]
+  fn cached_contents_are_shared_and_wiped() {
+    let t1 = "2026-01-01T00:00:00Z";
+    let mut cache = ContentCache::default();
+    cache.enter("test", Scope::Static);
+    let node = file(0o600, "DB_PASSWORD=hunter2");
+    cache.insert(&item("a", t1), &node);
+    let served = cache.get(&item("a", t1)).unwrap().clone();
+    assert!(std::sync::Arc::ptr_eq(&served.data, &node.data));
+    let _: &zeroize::Zeroizing<Vec<u8>> = &served.data;
+    // Logs and panics show sizes only.
+    let shown = format!("{served:?}");
+    assert!(!shown.contains("hunter2"), "{shown}");
+    assert!(shown.contains("19"), "{shown}");
+  }
+
   /// A file Core refuses as too large (413) is warned about once
   /// and not asked for again until it changes, where failing the
   /// pass used to retry (and log) it forever.

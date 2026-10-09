@@ -20,20 +20,26 @@ use std::{
 };
 
 use anyhow::anyhow;
-use cicada_client::entities::config::periphery::sanitize_hook_spec;
+use cicada_client::entities::config::{
+  REDACTED, periphery::sanitize_hook_spec,
+};
 
 use super::{
   HookChange, MountRef, docker::DockerAction, exec::ExecAction,
   http::HttpAction, signal::KillAction,
 };
 use crate::options::{
-  parse_bool_value, parse_duration, parse_kv_pairs,
+  parse_bool_value, parse_duration, parse_kv_pairs, reads_as_key,
 };
 
 /// What parsing a spec needs from the periphery config.
 pub struct ParseContext<'a> {
   pub default_mount_root: &'a Path,
   pub docker_host: &'a str,
+  /// Every configured mount's mountpoint: what is below one (or
+  /// below the root) is a Cicada filesystem's content, not the
+  /// operator's (see [HttpAction::parse]).
+  pub mountpoints: &'a [PathBuf],
 }
 
 /// A parsed hook spec.
@@ -96,6 +102,66 @@ pub(super) type TestAction = std::sync::Arc<
 >;
 
 const ACTION_KEYS: [&str; 4] = ["docker", "http", "exec", "kill"];
+
+/// Every key a hook spec takes: the actions, their parameters (see
+/// [ActionSpec::params_hint]) and the common ones.
+const SPEC_KEYS: [&str; 22] = [
+  "docker",
+  "http",
+  "exec",
+  "kill",
+  "signal",
+  "timeout",
+  "t",
+  "host",
+  "all",
+  "method",
+  "header",
+  "bearer",
+  "body",
+  "content_type",
+  "insecure",
+  "ca",
+  "unix",
+  "pid",
+  "pidfile",
+  "comm",
+  "debounce",
+  "retries",
+];
+
+/// A hook spec as every log line and span shows it (the hook's
+/// label, the startup config, a parse failure):
+/// [sanitize_hook_spec], which redacts the values of the keys
+/// carrying credentials (`bearer=`, `header=`, the `http=` url's,
+/// `host=`), of the spec with every segment that is no hook
+/// parameter cut down first. Such a segment is a typo, possibly of
+/// a credential that lost its key (`Authorization: Bearer ...`
+/// without `header=`): its value is never shown, nor its key unless
+/// it reads as a parameter name ([reads_as_key]).
+pub fn hook_label(spec: &str) -> String {
+  let mut segments = spec.trim().split('|');
+  let selectors = segments.next().unwrap_or_default().to_string();
+  let segments = segments.map(|segment| {
+    let segment = segment.trim();
+    match segment.split_once('=') {
+      Some((key, _)) if SPEC_KEYS.contains(&key.trim()) => {
+        segment.to_string()
+      }
+      Some((key, _)) if reads_as_key(key.trim()) => {
+        format!("{}={REDACTED}", key.trim())
+      }
+      _ if segment.is_empty() => String::new(),
+      _ => REDACTED.to_string(),
+    }
+  });
+  sanitize_hook_spec(
+    &std::iter::once(selectors)
+      .chain(segments)
+      .collect::<Vec<_>>()
+      .join("|"),
+  )
+}
 
 impl ActionSpec {
   /// One attempt. `Ok` means done, including "warned and gave up"
@@ -243,14 +309,21 @@ impl<'a> HookParams<'a> {
     }
   }
 
-  /// Warns about every parameter nothing consumed.
+  /// Warns about every parameter nothing consumed, by its key, and
+  /// only when that reads as a parameter name ([reads_as_key]).
   pub(super) fn finish(self, hint: &str) {
     let mut warned = Vec::new();
     for (key, _) in &self.pairs {
       if !self.used.contains(key) && !warned.contains(key) {
-        warn!(
-          "Ignoring unknown hook spec parameter '{key}=' | {hint}"
-        );
+        if reads_as_key(key) {
+          warn!(
+            "Ignoring unknown hook spec parameter '{key}=' | {hint}"
+          );
+        } else {
+          warn!(
+            "Ignoring an unknown hook spec parameter (its key is not shown: it does not read as a parameter name) | {hint}"
+          );
+        }
         warned.push(key);
       }
     }
@@ -329,7 +402,7 @@ impl Hook {
         ctx,
       )?),
       "http" => {
-        ActionSpec::Http(HttpAction::parse(target, &mut params)?)
+        ActionSpec::Http(HttpAction::parse(target, &mut params, ctx)?)
       }
       "exec" => {
         ActionSpec::Exec(ExecAction::parse(target, &mut params)?)
@@ -363,7 +436,7 @@ impl Hook {
     params.finish(action.params_hint());
 
     Ok(Hook {
-      label: sanitize_hook_spec(spec),
+      label: hook_label(spec),
       selectors,
       action,
       debounce,
@@ -443,6 +516,7 @@ mod tests {
     ParseContext {
       default_mount_root: Path::new("/run/cicada"),
       docker_host: "unix:///var/run/docker.sock",
+      mountpoints: &[],
     }
   }
 
@@ -462,6 +536,7 @@ mod tests {
       filesystem: None,
       environments: Vec::new(),
       rw: false,
+      uid: None,
     }
   }
 
@@ -779,18 +854,22 @@ mod tests {
       )
     );
     assert!(!hook.label.contains("secret"));
-    // Credentials in the url (Basic authentication) are hidden too.
+    // Credentials in the url (Basic authentication) are hidden too,
+    // replaced by the marker (mogh_logger's redact_url_credentials).
     let basic = parse("app|http=https://u:p@x/hook?token=1").unwrap();
     assert_eq!(
       basic.label,
-      format!("app|http=https://x/hook?{marker}")
+      format!("app|http=https://{marker}@x/hook?{marker}")
     );
     assert!(!basic.label.contains("u:p@"));
     // So are the docker host='s: every credential-bearing key the
     // parser accepts (bearer, header, http, host) is covered.
     let docker =
       parse("app|docker=app|host=tcp://u:p@proxy:2375").unwrap();
-    assert_eq!(docker.label, "app|docker=app|host=tcp://proxy:2375");
+    assert_eq!(
+      docker.label,
+      format!("app|docker=app|host=tcp://{marker}@proxy:2375")
+    );
     // And a password the url parser cannot find.
     let odd = parse("app|http=https://a:b/c@x/hook").unwrap_err();
     assert!(!format!("{odd:#}").contains("b/c"), "{odd:#}");
@@ -805,6 +884,51 @@ mod tests {
     assert_eq!(
       file.label,
       "app|http=file:/nonexistent/webhook.url|method=PUT"
+    );
+  }
+
+  /// A segment the parser does not know is a typo, maybe of a
+  /// credential that lost its key: its value used to be logged
+  /// verbatim, at startup and on every run. Neither it nor (unless
+  /// it reads as one) its key is shown now.
+  #[test]
+  fn labels_never_show_unknown_segments() {
+    for (spec, shown, hidden) in [
+      (
+        "app|http=https://api.example/reload|Authorization: Bearer eyJhbGciOi.p.s",
+        "app|http=https://api.example/reload|".to_string() + REDACTED,
+        "eyJ",
+      ),
+      (
+        "app|http=https://x/|bearer:tok3n",
+        "app|http=https://x/|".to_string() + REDACTED,
+        "tok3n",
+      ),
+      (
+        "app|http=https://x/|token=tok3n",
+        format!("app|http=https://x/|token={REDACTED}"),
+        "tok3n",
+      ),
+      (
+        "app|http=https://x/|headers=X-Key: k3y",
+        format!("app|http=https://x/|headers={REDACTED}"),
+        "k3y",
+      ),
+      (
+        "app|http=https://x/|dGhpcyBpcyBhIHRva2VuIQ==",
+        "app|http=https://x/|".to_string() + REDACTED,
+        "dGhp",
+      ),
+    ] {
+      let hook = parse(spec).unwrap();
+      assert_eq!(hook.label, shown);
+      assert!(!hook.label.contains(hidden), "{}", hook.label);
+      assert_eq!(hook_label(spec), shown);
+    }
+    // Known parameters are shown as before.
+    assert_eq!(
+      hook_label("app|kill=HUP|pidfile=/run/app.pid|retries=2"),
+      "app|kill=HUP|pidfile=/run/app.pid|retries=2"
     );
   }
 
@@ -868,5 +992,49 @@ mod tests {
         .contains("Empty path")
     );
     std::fs::remove_dir_all(&dir).unwrap();
+  }
+
+  /// The url of `http=file:` is read from the file each run: inside
+  /// a mount, it is a Cicada filesystem's content, which its
+  /// writers (or, rw, the mount's local user) set. Local
+  /// credentials (bearer=, header=) or a local API (unix=) must not
+  /// go wherever they point: refused at parse.
+  #[test]
+  fn url_files_in_mounts_take_no_local_credentials() {
+    let mountpoints = [PathBuf::from("/srv/ops")];
+    let ctx = ParseContext {
+      mountpoints: &mountpoints,
+      ..ctx()
+    };
+    let parse = |spec: &str| Hook::parse(spec, &ctx);
+    for url_file in
+      ["/run/cicada/ops/rollout.url", "/srv/ops/hook.url"]
+    {
+      for local in [
+        "bearer=file:/var/run/secrets/kubernetes.io/serviceaccount/token",
+        "header=X-Api-Key: secret-key",
+        "unix=/var/run/docker.sock",
+      ] {
+        let spec = format!("app|http=file:{url_file}|{local}");
+        let err = format!("{:#}", parse(&spec).unwrap_err());
+        assert!(err.contains("inside"), "{spec}: {err}");
+        assert!(!err.contains("secret-key"), "{err}");
+      }
+      // The url alone (a Slack or Portainer webhook managed in
+      // Cicada) is fine, with a body too.
+      assert!(
+        parse(&format!(
+          "app|http=file:{url_file}|body={{{{mounts}}}}"
+        ))
+        .is_ok()
+      );
+    }
+    // Outside the mounts, the file is the operator's.
+    assert!(
+      parse(
+        "app|http=file:/etc/cicada/hook.url|bearer=t|unix=/run/x.sock"
+      )
+      .is_ok()
+    );
   }
 }

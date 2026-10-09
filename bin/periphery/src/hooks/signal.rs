@@ -7,10 +7,16 @@
 //! Signals go through a pidfd (`pidfd_open` + `pidfd_send_signal`),
 //! so a pid recycled between the process scan and the send is never
 //! signaled; kernels without them fall back to `kill(2)`.
+//!
+//! A pidfile is the application's, written as its user: periphery
+//! (root, usually) signals the process it names only when that
+//! user could signal it too, or it runs as a user the changed
+//! mounts are configured for (see [may_signal]).
 
 use std::{
   collections::HashSet,
-  fmt, io,
+  fmt,
+  io::{self, Read as _},
   path::{Path, PathBuf},
   time::Duration,
 };
@@ -24,6 +30,8 @@ use super::{HookChange, spec::HookParams};
 pub(super) const TIMEOUT_BOUND: Duration = Duration::from_secs(10);
 /// `TASK_COMM_LEN - 1`: what `/proc/<pid>/comm` holds.
 const COMM_LEN: usize = 15;
+/// The most of a pidfile read: a pid, whitespace around it.
+const PIDFILE_MAX: usize = 32;
 
 /// A signal by name and number.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,7 +97,9 @@ pub struct KillAction {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KillTarget {
   Pid(i32),
-  /// Read when the hook fires.
+  /// Read when the hook fires (a regular file, no symlink at the
+  /// name), naming a process of the file's owner or of a mount's
+  /// `uid=` (see [may_signal]).
   PidFile(PathBuf),
   /// Every process with this command name whose parent does not
   /// have it (a master, not its workers), periphery and its own
@@ -179,29 +189,36 @@ impl KillAction {
     format!("kill -{} {}", self.signal, self.target)
   }
 
-  pub async fn run(
-    &self,
-    _change: &HookChange,
-  ) -> anyhow::Result<()> {
+  pub async fn run(&self, change: &HookChange) -> anyhow::Result<()> {
     let action = self.clone();
-    tokio::task::spawn_blocking(move || action.send_all())
+    // The users the changed mounts are configured for (`uid=`).
+    let mount_users = change
+      .mounts
+      .iter()
+      .filter_map(|mount| mount.uid)
+      .collect::<Vec<_>>();
+    tokio::task::spawn_blocking(move || action.send_all(&mount_users))
       .await
       .context("kill: the signal task was cancelled")?
   }
 
-  fn send_all(&self) -> anyhow::Result<()> {
+  fn send_all(&self, mount_users: &[u32]) -> anyhow::Result<()> {
     let own = std::process::id() as i32;
-    let targets: Vec<(i32, Option<Proc>)> = match &self.target {
-      KillTarget::Pid(pid) => vec![(*pid, None)],
+    let targets: Vec<(i32, Check)> = match &self.target {
+      KillTarget::Pid(pid) => vec![(*pid, Check::None)],
       KillTarget::PidFile(path) => match pid_from_file(path, own) {
-        Some(pid) => vec![(pid, None)],
+        Some((pid, owner)) => {
+          let mut owners = vec![owner];
+          owners.extend_from_slice(mount_users);
+          vec![(pid, Check::Owners(owners))]
+        }
         None => return Ok(()),
       },
       KillTarget::Comm(comm) => {
         let table = read_process_table()?;
         select_outermost(&table, comm, own)
           .into_iter()
-          .map(|process| (process.pid, Some(process)))
+          .map(|process| (process.pid, Check::Same(process)))
           .collect()
       }
     };
@@ -213,8 +230,8 @@ impl KillAction {
       return Ok(());
     }
     let mut failed = None;
-    for (pid, expected) in targets {
-      match send(pid, self.signal.number, expected.as_ref()) {
+    for (pid, check) in targets {
+      match send(pid, self.signal.number, &check) {
         Ok(Outcome::Sent) => {
           info!("[HOOK] kill: sent {} to pid {pid}", self.signal)
         }
@@ -223,6 +240,10 @@ impl KillAction {
         }
         Ok(Outcome::Reused) => warn!(
           "[HOOK] kill: pid {pid} was recycled since the scan, not signaled"
+        ),
+        Ok(Outcome::Foreign { uid }) => warn!(
+          "[HOOK] kill: not signaling pid {pid} from {}: it runs as uid {uid}, neither the pidfile's owner nor a user its mounts are configured for (uid=) | whoever writes the pidfile only gets to signal their own processes",
+          self.target
         ),
         Ok(Outcome::Denied) => warn!(
           "[HOOK] kill: not permitted to signal pid {pid} | periphery needs the same uid as the process, or CAP_KILL"
@@ -329,28 +350,77 @@ pub(super) fn select_outermost(
     .collect()
 }
 
+/// What [send] checks of the process it pinned before signaling it.
+enum Check {
+  /// Nothing: a `pid=` the operator configured.
+  None,
+  /// It is still the process a scan found (a `comm=` match): same
+  /// command name and start time.
+  Same(Proc),
+  /// It runs as one of these users (see [may_signal]): a pidfile
+  /// target.
+  Owners(Vec<u32>),
+}
+
 enum Outcome {
   Sent,
   Gone,
   Reused,
   Denied,
+  /// A pidfile named a process of another user, see [Check::Owners].
+  Foreign {
+    uid: u32,
+  },
 }
 
-/// The pid in the pidfile at `path`, read when the hook fires, if
-/// it names a process to signal: warned about otherwise. The file
-/// lives where the application writes it, a path its user (often
-/// less privileged than periphery) controls, so neither the
-/// namespace's init (PID 1) nor periphery itself is ever taken
-/// from it.
-fn pid_from_file(path: &Path, own: i32) -> Option<i32> {
-  let pid = std::fs::read_to_string(path)
-    .map_err(|e| e.to_string())
-    .and_then(|contents| {
-      contents.trim().parse::<i32>().map_err(|e| e.to_string())
-    });
+/// Whether a pidfile target running with real uid `ruid` and saved
+/// uid `suid` may be signaled when `owners` are the pidfile's owner
+/// and the users its mounts are configured for. The pidfile is
+/// written by the application, often as a user less privileged
+/// than periphery: it only gets to name processes that user could
+/// signal itself (the kernel's own rule, by real or saved uid), or
+/// those of a user a changed mount is for (an application that
+/// writes its pidfile as root, then drops to the mount's user).
+fn may_signal(owners: &[u32], ruid: u32, suid: u32) -> bool {
+  owners.contains(&ruid) || owners.contains(&suid)
+}
+
+/// The real and saved uid of `pid`, from `/proc/<pid>/status`.
+fn process_uids(pid: i32) -> io::Result<(u32, u32)> {
+  let status =
+    std::fs::read_to_string(format!("/proc/{pid}/status"))?;
+  status
+    .lines()
+    .find_map(|line| line.strip_prefix("Uid:"))
+    .and_then(|uids| {
+      let uids = uids
+        .split_whitespace()
+        .map(str::parse::<u32>)
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+      Some((*uids.first()?, *uids.get(2)?))
+    })
+    .ok_or_else(|| {
+      io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("no Uid line in /proc/{pid}/status"),
+      )
+    })
+}
+
+/// The pid in the pidfile at `path` and the file's owner, read when
+/// the hook fires, if it names a process to signal: warned about
+/// otherwise. The file lives where the application writes it, a
+/// path its user (often less privileged than periphery) controls,
+/// so neither the namespace's init (PID 1) nor periphery itself is
+/// ever taken from it, and the process it names must be one its
+/// owner may signal ([may_signal], checked by [send]). Read with
+/// [read_pidfile].
+fn pid_from_file(path: &Path, own: i32) -> Option<(i32, u32)> {
+  let pid = read_pidfile(path).map_err(|e| format!("{e:#}"));
   match pid {
-    Ok(pid) if pid > 1 && pid != own => Some(pid),
-    Ok(pid) => {
+    Ok((pid, owner)) if pid > 1 && pid != own => Some((pid, owner)),
+    Ok((pid, _)) => {
       warn!(
         "[HOOK] kill: pidfile {} holds pid {pid}, not a process to signal (PID 1 and periphery itself never are)",
         path.display()
@@ -367,11 +437,34 @@ fn pid_from_file(path: &Path, own: i32) -> Option<i32> {
   }
 }
 
-fn send(
-  pid: i32,
-  signal: i32,
-  expected: Option<&Proc>,
-) -> io::Result<Outcome> {
+/// The pid in the pidfile at `path`, and the file's owner. A
+/// symlink at the name is not followed, and only a regular file is
+/// read, at most [PIDFILE_MAX] bytes: the application's user can
+/// put anything there, and a FIFO used to block the read (and a
+/// blocking-pool thread with it) for good. The open does not wait
+/// on one either.
+fn read_pidfile(path: &Path) -> anyhow::Result<(i32, u32)> {
+  use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+  let file = std::fs::OpenOptions::new()
+    .read(true)
+    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+    .open(path)?;
+  let metadata = file.metadata()?;
+  if !metadata.is_file() {
+    return Err(anyhow!("not a regular file"));
+  }
+  let mut contents = Vec::with_capacity(PIDFILE_MAX);
+  file
+    .take(PIDFILE_MAX as u64 + 1)
+    .read_to_end(&mut contents)?;
+  if contents.len() > PIDFILE_MAX {
+    return Err(anyhow!("longer than {PIDFILE_MAX} bytes"));
+  }
+  let pid = std::str::from_utf8(&contents)?.trim().parse::<i32>()?;
+  Ok((pid, metadata.uid()))
+}
+
+fn send(pid: i32, signal: i32, check: &Check) -> io::Result<Outcome> {
   let fd = unsafe {
     libc::syscall(
       libc::SYS_pidfd_open,
@@ -390,6 +483,11 @@ fn send(
         debug!(
           "[HOOK] kill: pidfd_open is unavailable ({e}), using kill(2)"
         );
+        // Without a pidfd the check races a recycled pid: best
+        // effort.
+        if let Some(refused) = refuse(pid, check)? {
+          return Ok(refused);
+        }
         send_with_kill(pid, signal)
       }
       _ => Err(e),
@@ -398,20 +496,10 @@ fn send(
   let fd = fd as libc::c_int;
   let result = (|| {
     // The pidfd pins the process: what /proc says now is what the
-    // signal reaches. A different start time means the pid was
-    // recycled since the scan.
-    if let Some(expected) = expected {
-      let current =
-        std::fs::read_to_string(format!("/proc/{pid}/stat"))
-          .ok()
-          .and_then(|stat| parse_stat(pid, &stat));
-      let same = current.is_some_and(|current| {
-        current.comm == expected.comm
-          && current.starttime == expected.starttime
-      });
-      if !same {
-        return Ok(Outcome::Reused);
-      }
+    // signal reaches (were the pid recycled meanwhile, the pidfd's
+    // process is gone and the send fails).
+    if let Some(refused) = refuse(pid, check)? {
+      return Ok(refused);
     }
     let sent = unsafe {
       libc::syscall(
@@ -429,6 +517,36 @@ fn send(
   })();
   unsafe { libc::close(fd) };
   result
+}
+
+/// What `check` says against signaling `pid`, if anything.
+fn refuse(pid: i32, check: &Check) -> io::Result<Option<Outcome>> {
+  match check {
+    Check::None => Ok(None),
+    // A different start time means the pid was recycled since the
+    // scan.
+    Check::Same(expected) => {
+      let current =
+        std::fs::read_to_string(format!("/proc/{pid}/stat"))
+          .ok()
+          .and_then(|stat| parse_stat(pid, &stat));
+      let same = current.is_some_and(|current| {
+        current.comm == expected.comm
+          && current.starttime == expected.starttime
+      });
+      Ok((!same).then_some(Outcome::Reused))
+    }
+    Check::Owners(owners) => match process_uids(pid) {
+      Ok((ruid, suid)) => Ok(
+        (!may_signal(owners, ruid, suid))
+          .then_some(Outcome::Foreign { uid: ruid }),
+      ),
+      Err(e) if e.kind() == io::ErrorKind::NotFound => {
+        Ok(Some(Outcome::Gone))
+      }
+      Err(e) => Err(e),
+    },
+  }
 }
 
 fn send_with_kill(pid: i32, signal: i32) -> io::Result<Outcome> {
@@ -543,6 +661,7 @@ mod tests {
     let dir = crate::test_util::temp_root("hook-pidfile");
     let pidfile = dir.join("app.pid");
     let own = std::process::id() as i32;
+    let me = unsafe { libc::geteuid() };
     let read = |contents: String| {
       std::fs::write(&pidfile, contents).unwrap();
       pid_from_file(&pidfile, own)
@@ -552,8 +671,86 @@ mod tests {
     assert_eq!(read("-5".into()), None);
     assert_eq!(read(format!("{own}")), None);
     assert_eq!(read("not a pid".into()), None);
-    assert_eq!(read(" 4242\n".into()), Some(4242));
+    assert_eq!(read(" 4242\n".into()), Some((4242, me)));
+    assert_eq!(read(format!("{}4242", " ".repeat(40))), None);
     std::fs::remove_dir_all(&dir).unwrap();
+  }
+
+  /// The application's user can put anything at the pidfile path: a
+  /// FIFO used to block the read (and a blocking-pool thread) for
+  /// good, every run; a symlink pointed periphery at another
+  /// process's pidfile. Neither is read now.
+  #[test]
+  fn pidfiles_are_regular_files_only() {
+    let dir = crate::test_util::temp_root("hook-pidfile-kinds");
+    let fifo = dir.join("fifo.pid");
+    let path =
+      std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes())
+        .unwrap();
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o644) }, 0);
+    let real = dir.join("real.pid");
+    std::fs::write(&real, "4242").unwrap();
+    let link = dir.join("link.pid");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (fifo_, link_) = (fifo.clone(), link.clone());
+    std::thread::spawn(move || {
+      tx.send((
+        read_pidfile(&fifo_).is_err(),
+        read_pidfile(&link_).is_err(),
+      ))
+      .unwrap()
+    });
+    let (fifo_refused, link_refused) = rx
+      .recv_timeout(Duration::from_secs(10))
+      .expect("reading the pidfile waited on the FIFO");
+    assert!(fifo_refused);
+    assert!(link_refused);
+    assert_eq!(read_pidfile(&real).unwrap().0, 4242);
+    std::fs::remove_dir_all(&dir).unwrap();
+  }
+
+  /// A pidfile names a process its owner may signal (or one of a
+  /// user its mounts are for), never anyone else's: it used to send
+  /// periphery's (root's) signal to any process in the namespace.
+  #[test]
+  fn pidfile_targets_must_belong_to_their_owner() {
+    assert!(may_signal(&[1000], 1000, 1000));
+    // Started by the owner, running setuid: the kernel lets the
+    // owner signal it too.
+    assert!(may_signal(&[1000], 1000, 0));
+    // Written as root, then dropped to the mount's user.
+    assert!(may_signal(&[0, 1000], 1000, 1000));
+    assert!(!may_signal(&[1000], 0, 0));
+    assert!(!may_signal(&[1000], 1001, 1001));
+    assert!(!may_signal(&[], 1000, 1000));
+
+    let me = unsafe { libc::getuid() };
+    assert_eq!(
+      process_uids(std::process::id() as i32).unwrap().0,
+      me
+    );
+
+    // Refused: the process stays, untouched.
+    let mut child = std::process::Command::new("sleep")
+      .arg("30")
+      .spawn()
+      .unwrap();
+    let pid = child.id() as i32;
+    let other = Check::Owners(vec![me.wrapping_add(1)]);
+    assert!(matches!(
+      send(pid, libc::SIGTERM, &other).unwrap(),
+      Outcome::Foreign { uid } if uid == me
+    ));
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(child.try_wait().unwrap().is_none());
+    // Its owner's: signaled.
+    let mine = Check::Owners(vec![me]);
+    assert!(matches!(
+      send(pid, libc::SIGTERM, &mine).unwrap(),
+      Outcome::Sent
+    ));
+    assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGTERM));
   }
 
   #[tokio::test]

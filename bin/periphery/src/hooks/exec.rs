@@ -188,8 +188,8 @@ impl OutputReader {
 
 /// The child's environment: the inherited one minus every
 /// `CICADA_*` variable (periphery's own can hold its private key
-/// or onboarding key, and envy reads them case insensitively), plus
-/// what changed.
+/// or onboarding key, and its config loading reads them case
+/// insensitively), plus what changed.
 pub(super) fn command_env(
   inherited: impl IntoIterator<Item = (OsString, OsString)>,
   change: &HookChange,
@@ -253,6 +253,7 @@ mod tests {
           filesystem: None,
           environments: vec!["app".into(), "prod".into()],
           rw: false,
+          uid: None,
         },
         MountRef {
           kind: cicada_client::api::ws::MountKind::Tmpfs,
@@ -261,6 +262,7 @@ mod tests {
           filesystem: None,
           environments: vec!["prod".into()],
           rw: false,
+          uid: None,
         },
       ],
       trigger: HookTrigger::Event,

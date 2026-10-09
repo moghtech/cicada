@@ -4,7 +4,10 @@ extern crate tracing;
 use std::time::Duration;
 
 use anyhow::Context as _;
-use cicada_client::entities::config::periphery::PeripheryConfig;
+use cicada_client::entities::config::{
+  logger::{LOG_APP, LogApp},
+  periphery::PeripheryConfig,
+};
 use tracing::Instrument;
 
 use crate::config::periphery_config;
@@ -52,14 +55,20 @@ async fn app() -> anyhow::Result<()> {
 
     let config = periphery_config();
 
+    // The hooks as their labels show them (see hooks::hook_label):
+    // a mistyped segment may be a credential that lost its key.
+    let sanitized = || PeripheryConfig {
+      hooks: config.hooks.iter().map(|spec| hooks::hook_label(spec)).collect(),
+      ..config.sanitized()
+    };
     match (
       config.pretty_startup_config,
       config.unsafe_unsanitized_startup_config,
     ) {
       (true, true) => info!("{:#?}", config),
-      (true, false) => info!("{:#?}", config.sanitized()),
+      (true, false) => info!("{:#?}", sanitized()),
       (false, true) => info!("{:?}", config),
-      (false, false) => info!("{:?}", config.sanitized()),
+      (false, false) => info!("{:?}", sanitized()),
     }
 
     // A marker left by a previous run (an unclean exit included)
@@ -191,8 +200,10 @@ fn set_non_dumpable() -> std::io::Result<()> {
   Ok(())
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+/// The config loads before the async runtime starts, with the
+/// blocking file I/O of its sources (a `cicada:` source is refused,
+/// see [config::periphery_config]).
+fn main() -> anyhow::Result<()> {
   // First thing, before the key is read from its file or `.env`.
   // The logger is not up yet: the outcome is logged below.
   let non_dumpable = set_non_dumpable();
@@ -200,7 +211,22 @@ async fn main() -> anyhow::Result<()> {
   dotenvy::dotenv().ok();
   let config = periphery_config();
 
-  mogh_logger::init(&config.logging)?;
+  tokio::runtime::Builder::new_multi_thread()
+    .enable_all()
+    .build()?
+    .block_on(run(config, non_dumpable))
+}
+
+/// Periphery, until it is told to stop (a signal, or
+/// `auto_shutdown`).
+async fn run(
+  config: &'static PeripheryConfig,
+  non_dumpable: std::io::Result<()>,
+) -> anyhow::Result<()> {
+  mogh_logger::init(config.logging.with_app(LogApp {
+    version: Some(env!("CARGO_PKG_VERSION")),
+    ..LOG_APP
+  }))?;
 
   match non_dumpable {
     Ok(()) => debug!(
@@ -298,10 +324,14 @@ fn flush_traces_blocking() {
 /// Core requests, so the budget follows the configured request
 /// timeout rather than sitting at a fixed 15s that a long timeout
 /// (or an unresponsive Core) blows through with the tmpfs still
-/// full.
+/// full. Saturating: a signal can arrive before `device::init`
+/// refused a timeout this large (its cap keeps it far from
+/// overflowing afterwards).
 fn shutdown_budget(config: &PeripheryConfig) -> Duration {
-  Duration::from_secs(15)
-    .max(Duration::from_secs(config.core_request_timeout_secs) * 2)
+  Duration::from_secs(15).max(
+    Duration::from_secs(config.core_request_timeout_secs)
+      .saturating_mul(2),
+  )
 }
 
 #[cfg(test)]
@@ -347,6 +377,8 @@ mod tests {
     assert_eq!(budget(10), Duration::from_secs(20));
     // A long request timeout must not blow the budget.
     assert_eq!(budget(60), Duration::from_secs(120));
+    // One a signal meets before device::init refused it saturates.
+    assert_eq!(budget(u64::MAX), Duration::MAX);
   }
 
   /// The auto shutdown timer only starts once every mount reported

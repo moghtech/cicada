@@ -1,11 +1,8 @@
-use std::path::Path;
-
-use anyhow::Context as _;
-
 use crate::options::{FilesystemMountOptions, MountKind};
 
 pub mod fuse;
 pub mod safe;
+pub mod target;
 pub mod tmpfs;
 
 /// NAME_MAX on Linux: the longest name, in bytes, a directory
@@ -48,7 +45,17 @@ pub fn mount(
   match options.kind {
     // Reports changes through Core's events, see crate::hooks.
     MountKind::Fuse => {
-      ensure_mountpoint_dir(&options.local_mountpoint)?;
+      // FUSE will happily mount over a regular file, producing a
+      // broken filesystem, so the mountpoint must be a directory.
+      // fuser mounts by path, which it resolves again: the walk
+      // here makes sure every directory on it below the mount root
+      // is one nobody but root and periphery can change, so the
+      // path still names the directory checked (see target).
+      target::Target::ensure(
+        &options.local_mountpoint,
+        &crate::config::periphery_config().default_mount_root,
+      )?
+      .ensure_dir()?;
       fuse::FuseFs::mount(options, ready)
     }
     MountKind::Tmpfs => tmpfs::mount(options, ready, pending),
@@ -81,48 +88,6 @@ pub fn unmount_all() {
       });
     }
   });
-}
-
-/// FUSE will happily mount over a regular file, producing a broken
-/// filesystem, so the mountpoint must be a directory before mounting.
-pub fn ensure_mountpoint_dir(
-  mountpoint: &Path,
-) -> anyhow::Result<()> {
-  let metadata = match mountpoint.metadata() {
-    Ok(metadata) => Ok(metadata),
-    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-      return std::fs::create_dir_all(mountpoint).with_context(
-        || {
-          format!(
-            "Failed to create mountpoint directory {mountpoint:?}"
-          )
-        },
-      );
-    }
-    Err(_) => {
-      // A dead FUSE mount left by an unclean exit makes metadata fail
-      // (ENOTCONN). Detach it the same way CicadaFs::mount cleans up
-      // stale mounts, then check again.
-      match fuse::unmount::unmount(mountpoint, false, true) {
-        Ok(status) if status.success() => {}
-        _ => {
-          fuse::unmount::unmount(mountpoint, true, true).ok();
-        }
-      }
-      mountpoint.metadata().with_context(|| {
-        format!(
-          "Failed to read metadata of mountpoint {mountpoint:?}"
-        )
-      })
-    }
-  }?;
-  if metadata.is_dir() {
-    Ok(())
-  } else {
-    Err(anyhow::anyhow!(
-      "Mountpoint {mountpoint:?} exists but is not a directory"
-    ))
-  }
 }
 
 #[cfg(test)]

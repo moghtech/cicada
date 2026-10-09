@@ -7,12 +7,11 @@ use std::{
 
 use anyhow::Context as _;
 use cicada_client::{
-  MAX_HTTP_BODY_BYTES,
+  MAX_HTTP_BODY_BYTES, RequestTooLarge,
   api::write::{CreateNode, DeleteNode, UpdateNode, UpdateNodeData},
   entities::node::NodeKind,
   ws::MAX_MESSAGE_BYTES,
 };
-use serde::Serialize;
 
 use super::{RemoteTree, plan::Op};
 use crate::options::{FilesystemMountOptions, Transport};
@@ -28,63 +27,31 @@ const FRAME_OVERHEAD: usize = 4096;
 /// name.
 const HTTP_ENVELOPE_OVERHEAD: usize = 256;
 
-/// The largest serialized request a push over `transport` sends:
-/// one websocket message ([MAX_MESSAGE_BYTES], Core applies the
-/// same cap at the upgrade), or one http body (Core reads at most
-/// [MAX_HTTP_BODY_BYTES] of it, before the signature is verified),
-/// envelope included.
-fn request_limit(transport: Transport) -> usize {
+/// The largest file a push over `transport` could send, envelope
+/// set aside: one websocket message ([MAX_MESSAGE_BYTES], Core
+/// applies the same cap at the upgrade), or one http body (Core
+/// reads at most [MAX_HTTP_BODY_BYTES] of it, before the signature
+/// is verified). What the scans read up to: a larger local file is
+/// left unread (see [super::plan::scan_local]). Whether a request
+/// fits is the client's exact check, at the send (see
+/// [refused_as_too_large]).
+pub(super) const fn request_limit(transport: Transport) -> usize {
   match transport {
     Transport::Ws => MAX_MESSAGE_BYTES - FRAME_OVERHEAD,
     Transport::Http => MAX_HTTP_BODY_BYTES - HTTP_ENVELOPE_OVERHEAD,
   }
 }
 
-/// Whether the request fits in one request over the transport
-/// ([request_limit]). Over the websocket an oversized frame is not
-/// just a failed request, it can take the whole connection down,
-/// and with it every mount's sync; over http Core refuses the body
-/// (413) before anything is handled. Either way it would fail again
-/// on every retry, failing the whole pass. So the file is left
-/// where it is — local, unpushed — with a warning naming it, and
-/// the rest of the plan goes through.
-fn fits_in_one_request(
-  transport: Transport,
-  rel: &Path,
-  request: &impl Serialize,
-) -> bool {
-  let hint = match transport {
-    Transport::Ws => "",
-    Transport::Http => {
-      " | Core reads at most 2 MiB of an http request, the websocket transport carries up to 64 MiB"
-    }
-  };
-  fits_within(rel, request, request_limit(transport), hint)
-}
-
-/// Whether `request` serializes to at most `limit` bytes, warning
-/// with the file's `rel` path (and `hint`) when it does not.
-fn fits_within(
-  rel: &Path,
-  request: &impl Serialize,
-  limit: usize,
-  hint: &str,
-) -> bool {
-  let len = serialized_len(request);
-  if len <= limit {
-    return true;
-  }
-  warn!(
-    "Not pushing {rel:?} to Cicada: it serializes to {len} bytes, over the {limit} byte limit of a single Core request | the file stays on this device only{hint}"
-  );
-  false
-}
-
-/// A push refused as too large over http: the body was refused
-/// (413) before anything was handled — by a proxy in front of Core
-/// with a lower limit than [request_limit] knows about. Left local
-/// with a warning like an oversized request ([fits_in_one_request]),
-/// rather than failing the pass on every retry. Over the websocket a
+/// A push refused as too large, the file then left where it is —
+/// local, unpushed — with a warning naming it, and the rest of the
+/// plan going through: it would fail again on every retry, failing
+/// the whole pass. Either the client refused the request unsent, its
+/// serialized size (escapes included: a `"` is two bytes, a control
+/// character six) over one websocket message or one http body
+/// ([RequestTooLarge]: over the websocket an oversized frame would
+/// have closed the connection, and with it every mount's sync), or,
+/// over http, a proxy in front of Core with a lower limit refused
+/// the body (413) before anything was handled. Over the websocket a
 /// 413 is Core refusing to send the response of a write it made, a
 /// failure of its own.
 fn refused_as_too_large(
@@ -92,6 +59,12 @@ fn refused_as_too_large(
   rel: &Path,
   e: &anyhow::Error,
 ) -> bool {
+  if let Some(too_large) = e.downcast_ref::<RequestTooLarge>() {
+    warn!(
+      "Not pushing {rel:?} to Cicada: {too_large} | the file stays on this device only"
+    );
+    return true;
+  }
   if transport != Transport::Http || !crate::api::too_large(e) {
     return false;
   }
@@ -105,44 +78,18 @@ fn refused_as_too_large(
 /// as UTF-8. Anything else (a database, a compiled file the app
 /// writes into the mount) is left where it is — local, unpushed —
 /// with a warning naming it, like an oversized file
-/// ([fits_in_one_request]): pushed, it would fail again on every
+/// ([refused_as_too_large]): pushed, it would fail again on every
 /// retry, failing the whole pass, the pull included.
-fn text(rel: &Path, data: Vec<u8>) -> Option<String> {
-  match String::from_utf8(data) {
-    Ok(text) => Some(text),
+fn text(rel: &Path, data: &[u8]) -> Option<String> {
+  match std::str::from_utf8(data) {
+    Ok(text) => Some(text.to_owned()),
     Err(e) => {
       warn!(
-        "Not pushing {rel:?} to Cicada: its contents are not UTF-8 text ({}), which Cicada cannot store | the file stays on this device only",
-        e.utf8_error()
+        "Not pushing {rel:?} to Cicada: its contents are not UTF-8 text ({e}), which Cicada cannot store | the file stays on this device only"
       );
       None
     }
   }
-}
-
-/// The size of `request` as JSON, which is what goes over the
-/// wire: escaping can make it several times the raw contents (a
-/// `"` is two bytes, a control character six).
-fn serialized_len(request: &impl Serialize) -> usize {
-  /// Sink that only counts the serialized bytes: measuring must
-  /// not allocate a second copy of a large file's contents.
-  struct Counter(usize);
-  impl std::io::Write for Counter {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-      self.0 += buf.len();
-      Ok(buf.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-      Ok(())
-    }
-  }
-  let mut counter = Counter(0);
-  // Unreachable: api requests always serialize. Measured as
-  // empty, the request goes out and fails at Core if at all.
-  if serde_json::to_writer(&mut counter, request).is_err() {
-    return 0;
-  }
-  counter.0
 }
 
 /// The inode of the folder a node at `rel` is created in: the
@@ -202,7 +149,7 @@ pub(super) fn execute(
         let parent = resolve_parent(&rel, remote, &created)?;
         let data = match node.kind {
           NodeKind::Folder => None,
-          NodeKind::File => match text(&rel, node.data) {
+          NodeKind::File => match text(&rel, &node.data) {
             Some(text) => Some(text),
             None => {
               outcome.left_local.insert(rel);
@@ -226,10 +173,6 @@ pub(super) fn execute(
           environments: options.environments.clone(),
           ..Default::default()
         };
-        if !fits_in_one_request(options.transport, &rel, &request) {
-          outcome.left_local.insert(rel);
-          continue;
-        }
         info!("Creating {rel:?} in Cicada");
         let entity = match crate::api(options.transport)
           .write(request)
@@ -251,7 +194,7 @@ pub(super) fn execute(
         created.insert(rel, entity.inode);
       }
       Op::UpdateData { rel, id, data } => {
-        let Some(data) = text(&rel, data) else {
+        let Some(data) = text(&rel, &data) else {
           continue;
         };
         let request = UpdateNodeData {
@@ -261,9 +204,6 @@ pub(super) fn execute(
           environments: options.environments.clone(),
           ..Default::default()
         };
-        if !fits_in_one_request(options.transport, &rel, &request) {
-          continue;
-        }
         info!("Updating {rel:?} contents in Cicada");
         match crate::api(options.transport).write(request) {
           Ok(_) => outcome.pushed = true,
@@ -314,68 +254,39 @@ mod tests {
     *,
   };
 
-  fn update(data: &str) -> UpdateNodeData {
-    UpdateNodeData {
-      id: cicada_client::entities::node::NodeId("id".into()),
-      data: data.into(),
-      ..Default::default()
-    }
-  }
-
+  /// What the scans read up to leaves room for the envelope of
+  /// one request over the transport: an http body holds 2 MiB, a
+  /// websocket message 64 MiB.
   #[test]
-  fn requests_are_measured_as_serialized() {
-    let n = 10_000;
-    let plain = serialized_len(&update(&"a".repeat(n)));
-    // Plain ASCII: the contents plus the request's other fields.
-    assert!(plain >= n && plain < n + 256, "{plain}");
-    // Every '"' escapes to two bytes, so the raw length would
-    // undercount by half.
-    let quotes = serialized_len(&update(&"\"".repeat(n)));
-    assert!(quotes >= 2 * n, "{quotes}");
-    assert_eq!(quotes - plain, n);
-  }
-
-  #[test]
-  fn the_limit_is_on_the_serialized_request() {
-    let rel = Path::new("config.yaml");
-    let request = update("contents");
-    let len = serialized_len(&request);
-    assert!(fits_within(rel, &request, len, ""));
-    assert!(!fits_within(rel, &request, len - 1, ""));
-
-    // Same raw length, under the limit: the escaped payload is
-    // refused, the plain one passes.
-    let limit = 1_000;
-    let raw = 600;
-    assert!(fits_within(rel, &update(&"a".repeat(raw)), limit, ""));
-    assert!(!fits_within(rel, &update(&"\"".repeat(raw)), limit, ""));
-  }
-
-  /// Over http a push has to fit Core's body limit (it is read
-  /// before the signature is verified, 413 above it), the envelope
-  /// included; the websocket carries far more.
-  #[test]
-  fn the_limit_depends_on_the_transport() {
-    let rel = Path::new("big.bin");
+  fn scans_read_at_most_what_a_request_carries() {
     assert!(request_limit(Transport::Http) < MAX_HTTP_BODY_BYTES);
     assert!(request_limit(Transport::Ws) < MAX_MESSAGE_BYTES);
-    // ~2.1 MB of contents: fine over the websocket, left local
-    // over http.
-    let request = update(&"a".repeat(2_100_000));
-    assert!(fits_in_one_request(Transport::Ws, rel, &request));
-    assert!(!fits_in_one_request(Transport::Http, rel, &request));
-    // The whole http body, as the client sends it, stays within
-    // the limit for a request just under it.
-    let limit = request_limit(Transport::Http);
-    let overhead = serialized_len(&update(""));
-    let request = update(&"a".repeat(limit - overhead));
-    assert!(fits_in_one_request(Transport::Http, rel, &request));
-    let body = serde_json::to_vec(&serde_json::json!({
-      "type": "UpdateNodeData",
-      "params": request,
-    }))
-    .unwrap();
-    assert!(body.len() <= MAX_HTTP_BODY_BYTES, "{}", body.len());
+    assert!(
+      request_limit(Transport::Http) < request_limit(Transport::Ws)
+    );
+  }
+
+  /// A request the client refused unsent as too large for its
+  /// transport (as it builds the error: over http with the 413 of
+  /// Core's own refusal on top) leaves the file local, whatever the
+  /// transport, and the warning names the sizes.
+  #[test]
+  fn requests_the_client_refuses_as_too_large_are_left_local() {
+    let rel = Path::new("big.bin");
+    let websocket = anyhow::Error::new(RequestTooLarge {
+      size: MAX_MESSAGE_BYTES + 1,
+      limit: MAX_MESSAGE_BYTES,
+      websocket: true,
+    })
+    .context("Failed to send the request");
+    assert!(refused_as_too_large(Transport::Ws, rel, &websocket));
+    let http = anyhow::Error::new(RequestTooLarge {
+      size: MAX_HTTP_BODY_BYTES + 1,
+      limit: MAX_HTTP_BODY_BYTES,
+      websocket: false,
+    })
+    .context(cicada_client::reqwest::StatusCode::PAYLOAD_TOO_LARGE);
+    assert!(refused_as_too_large(Transport::Http, rel, &http));
   }
 
   /// An http 413 (a proxy with a lower body limit) leaves the file
@@ -422,7 +333,9 @@ mod tests {
       Op::UpdateData {
         rel: PathBuf::from("text.txt"),
         id: cicada_client::entities::node::NodeId("id-2".into()),
-        data: vec![0xff],
+        data: std::sync::Arc::new(zeroize::Zeroizing::new(vec![
+          0xff,
+        ])),
       },
     ];
     let outcome = execute(&options, &remote, ops).unwrap();

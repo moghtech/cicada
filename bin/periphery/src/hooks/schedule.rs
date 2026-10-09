@@ -315,6 +315,7 @@ mod tests {
       filesystem: None,
       environments: Vec::new(),
       rw: false,
+      uid: None,
     }
   }
 

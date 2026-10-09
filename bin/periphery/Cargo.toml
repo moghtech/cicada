@@ -12,9 +12,11 @@ path = "src/main.rs"
 [dependencies]
 # LOCAL
 cicada_client = { workspace = true, features = ["periphery"] }
-mogh_secret_file.workspace = true
+# Without the `cicada` feature: Periphery's configuration never
+# comes from Cicada. A workspace build unifies Core's feature into
+# it, so the config loader refuses a `cicada:` source itself.
 mogh_config.workspace = true
-mogh_logger.workspace = true
+mogh_logger = { workspace = true, features = ["init"] }
 # EXTERNAL
 futures-util.workspace = true
 colored.workspace = true
@@ -23,12 +25,10 @@ dotenvy.workspace = true
 anyhow.workspace = true
 fuser.workspace = true
 tokio.workspace = true
-envy.workspace = true
 libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-notify.workspace = true
 zeroize.workspace = true
 shell-words.workspace = true
 chrono.workspace = true

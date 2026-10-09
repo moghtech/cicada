@@ -30,8 +30,12 @@ use zeroize::Zeroizing;
 
 use crate::{
   config::periphery_config,
-  filesystem::safe::{
-    Dir, Kind, set_owner_perm, write_preserving_inode,
+  filesystem::{
+    safe::{
+      Dir, Kind, set_owner_perm, truncate_file,
+      write_preserving_inode,
+    },
+    target::{Target, on_tmpfs, truncate_files},
   },
   hooks::SyncChanges,
   options::{EnvironmentFormat, EnvironmentMountOptions},
@@ -145,31 +149,33 @@ pub fn mount(
 /// may be bind mounted into containers, so the inodes stay in
 /// place (like tmpfs filesystem mounts). Also called on the
 /// shutdown-budget path (see [crate::mount::clear_all]), so it is
-/// safe to run twice.
+/// safe to run twice. The target is reached the way a sync reaches
+/// it (see [crate::filesystem::target]).
 #[instrument(
   "EnvironmentClear",
   skip_all,
   fields(environment = options.name)
 )]
 pub fn clear(options: &EnvironmentMountOptions) {
-  info!("[ENV] Clearing contents of {:?}", options.local_mountpoint);
-  let result = match options.format {
-    EnvironmentFormat::EnvFile => {
-      crate::filesystem::tmpfs::clear::truncate_target(
-        &options.local_mountpoint,
-      )
-    }
-    EnvironmentFormat::Dir => {
-      crate::filesystem::tmpfs::clear::truncate_files(
-        &options.local_mountpoint,
-      )
-    }
-  };
-  if let Err(e) = result {
-    warn!(
-      "[ENV] Failed to clear {:?} | {e}",
-      options.local_mountpoint
+  let mountpoint = &options.local_mountpoint;
+  info!("[ENV] Clearing contents of {mountpoint:?}");
+  let root = &periphery_config().default_mount_root;
+  let result =
+    Target::resolve(mountpoint, root).and_then(
+      |target| match options.format {
+        EnvironmentFormat::EnvFile => {
+          truncate_file(&target.parent, &target.name)
+        }
+        EnvironmentFormat::Dir => {
+          let dir = target.open_dir().with_context(|| {
+            format!("Failed to open directory {mountpoint:?}")
+          })?;
+          truncate_files(&dir, mountpoint)
+        }
+      },
     );
+  if let Err(e) = result {
+    warn!("[ENV] Failed to clear {mountpoint:?} | {e:#}");
   }
 }
 
@@ -177,44 +183,60 @@ pub fn clear(options: &EnvironmentMountOptions) {
 /// sync: the parent directory of a file target, the directory
 /// itself of a directory target. Stale entries of a wrong kind
 /// left inside the mount root by an earlier configuration are
-/// cleared. Unlike single file filesystem targets, a target outside
-/// a tmpfs is allowed (it may deliberately be placed on disk), but
-/// it is flagged: secrets are then written to persistent storage.
+/// cleared, and the target is reached without following a symlink
+/// below the root (see [crate::filesystem::target]). Unlike single
+/// file filesystem targets, a target outside a tmpfs is allowed (it
+/// may deliberately be placed on disk), but it is flagged: secrets
+/// are then written to persistent storage.
+///
+/// On success the target is the mount's own (see
+/// [crate::mount::target_set_up]).
 #[instrument(
   "EnvironmentEnsureTarget",
   skip_all,
   fields(environment = options.name)
 )]
-fn ensure_target(
+pub(crate) fn ensure_target(
   options: &EnvironmentMountOptions,
 ) -> anyhow::Result<()> {
-  let mountpoint = &options.local_mountpoint;
-  let root = &periphery_config().default_mount_root;
-  let want_dir = options.format == EnvironmentFormat::Dir;
-  crate::filesystem::tmpfs::clear_conflicts(
-    mountpoint, want_dir, root,
+  ensure_target_below(
+    options,
+    &periphery_config().default_mount_root,
   )?;
-  let dir = match options.format {
-    EnvironmentFormat::EnvFile => mountpoint
-      .parent()
-      .filter(|parent| !parent.as_os_str().is_empty())
-      .with_context(|| {
-        format!("File target {mountpoint:?} has no parent directory")
-      })?,
-    EnvironmentFormat::Dir => mountpoint.as_path(),
+  crate::mount::target_set_up(&options.local_mountpoint);
+  Ok(())
+}
+
+/// [ensure_target], `root` the mount root.
+fn ensure_target_below(
+  options: &EnvironmentMountOptions,
+  root: &Path,
+) -> anyhow::Result<()> {
+  let mountpoint = &options.local_mountpoint;
+  let target = Target::ensure(mountpoint, root)?;
+  let (dir, desc) = match options.format {
+    EnvironmentFormat::EnvFile => {
+      target.clear_conflict(false)?;
+      (None, mountpoint.parent().unwrap_or(mountpoint))
+    }
+    EnvironmentFormat::Dir => {
+      target.ensure_dir()?;
+      let dir = target.open_dir().with_context(|| {
+        format!("Failed to open directory {mountpoint:?}")
+      })?;
+      if !target.below_root() {
+        refuse_foreign_entries(&dir, mountpoint)?;
+      }
+      (Some(dir), mountpoint.as_path())
+    }
   };
-  std::fs::create_dir_all(dir)
-    .with_context(|| format!("Failed to create directory {dir:?}"))?;
-  if want_dir && !mountpoint.starts_with(root) {
-    refuse_foreign_entries(mountpoint)?;
-  }
-  match crate::filesystem::tmpfs::is_on_tmpfs(dir) {
+  match on_tmpfs(dir.as_ref().unwrap_or(&target.parent).as_file()) {
     Ok(true) => {}
     Ok(false) => warn!(
-      "[ENV] {dir:?} is not on a tmpfs | the secrets in {mountpoint:?} are written to persistent storage"
+      "[ENV] {desc:?} is not on a tmpfs | the secrets in {mountpoint:?} are written to persistent storage"
     ),
     Err(e) => warn!(
-      "[ENV] Failed to check whether {dir:?} is on a tmpfs | {e:#}"
+      "[ENV] Failed to check whether {desc:?} is on a tmpfs | {e}"
     ),
   }
   Ok(())
@@ -229,26 +251,35 @@ fn ensure_target(
 /// (an earlier run's secrets kept with `clear=false`, or stale
 /// ones to prune). Inside the mount root, everything is
 /// periphery's to remove.
-fn refuse_foreign_entries(mountpoint: &Path) -> anyhow::Result<()> {
-  let entries = std::fs::read_dir(mountpoint).with_context(|| {
+fn refuse_foreign_entries(
+  dir: &Dir,
+  mountpoint: &Path,
+) -> anyhow::Result<()> {
+  let entries = dir.entries().with_context(|| {
     format!("Failed to read directory {mountpoint:?}")
   })?;
-  for entry in entries {
-    let entry = entry.with_context(|| {
-      format!("Failed to read directory {mountpoint:?}")
-    })?;
+  for name in entries {
     // Not followed: a symlink is foreign whatever it points at.
-    let kind = entry.file_type().with_context(|| {
-      format!("Failed to read metadata of {:?}", entry.path())
-    })?;
-    if !kind.is_file() {
-      return Err(
-        anyhow::anyhow!(
-          "[ENV] {mountpoint:?} holds {:?}, which a secret directory never creates | refusing to empty a directory that is not the mount's own, use an empty directory or one holding only a previous run's secret files",
-          entry.file_name()
-        )
-        .context(crate::filesystem::Unrecoverable),
-      );
+    match dir.kind(&name) {
+      Ok(Kind::File) => {}
+      // Gone since the listing.
+      Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+      Err(e) => {
+        return Err(e).with_context(|| {
+          format!(
+            "Failed to read metadata of {:?}",
+            mountpoint.join(&name)
+          )
+        });
+      }
+      Ok(Kind::Dir | Kind::Other) => {
+        return Err(
+          anyhow::anyhow!(
+            "[ENV] {mountpoint:?} holds {name:?}, which a secret directory never creates | refusing to empty a directory that is not the mount's own, use an empty directory or one holding only a previous run's secret files"
+          )
+          .context(crate::filesystem::Unrecoverable),
+        );
+      }
     }
   }
   Ok(())
@@ -292,6 +323,10 @@ fn sync(
     cache.content.as_ref().context("No contents fetched")?;
 
   let mountpoint = &options.local_mountpoint;
+  let target = Target::resolve(
+    mountpoint,
+    &periphery_config().default_mount_root,
+  )?;
   match content {
     Content::EnvFile(env_file) => {
       // In place when the file exists (truncate + rewrite), so the
@@ -301,10 +336,9 @@ fn sync(
       // into place otherwise. Skipped when the contents are already
       // current, so an unchanged file keeps its mtime. Never
       // through a symlink.
-      let (dir, name) = Dir::of_target(mountpoint)?;
       let outcome = write_preserving_inode(
-        &dir,
-        name,
+        &target.parent,
+        &target.name,
         env_file.as_bytes(),
         uid,
         gid,
@@ -321,8 +355,12 @@ fn sync(
       }
     }
     Content::Dir(files) => {
+      let dir = target.open_dir().with_context(|| {
+        format!("Failed to open directory {mountpoint:?}")
+      })?;
       let (written, removed) = (changes.written, changes.removed);
       write_dir_into(
+        &dir,
         mountpoint,
         files,
         uid,
@@ -444,7 +482,8 @@ fn dir_mode(file_mode: u32) -> u32 {
   mode
 }
 
-/// Brings the directory at `mountpoint` to hold exactly `files`:
+/// Brings the directory `dir` (the mount's, as a pass reached it,
+/// at `mountpoint`) to hold exactly `files`:
 /// entries that are not a wanted secret file (a removed secret, a
 /// stale directory, a symlink, anything of another kind under a
 /// wanted name) are removed first, then every secret file is
@@ -455,6 +494,7 @@ fn dir_mode(file_mode: u32) -> u32 {
 /// from `file_mode` (see [dir_mode]). Records what was written and
 /// removed into `changes` as it happens (see [SyncChanges]).
 fn write_dir_into(
+  dir: &Dir,
   mountpoint: &Path,
   files: &[SecretFile],
   uid: u32,
@@ -462,9 +502,6 @@ fn write_dir_into(
   file_mode: u32,
   changes: &mut SyncChanges,
 ) -> anyhow::Result<()> {
-  let dir = Dir::open(mountpoint).with_context(|| {
-    format!("Failed to open directory {mountpoint:?}")
-  })?;
   set_owner_perm(dir.as_file(), uid, gid, dir_mode(file_mode))
     .with_context(|| {
       format!("Failed to set owner / mode of {mountpoint:?}")
@@ -512,7 +549,7 @@ fn write_dir_into(
 
   for file in files {
     let outcome = write_preserving_inode(
-      &dir,
+      dir,
       &file.name,
       file.value.as_bytes(),
       uid,
@@ -525,7 +562,8 @@ fn write_dir_into(
   Ok(())
 }
 
-/// [write_dir_into] fresh changes, returned.
+/// [write_dir_into] the directory at `mountpoint`, fresh changes
+/// returned.
 #[cfg(test)]
 fn write_dir(
   mountpoint: &Path,
@@ -536,6 +574,7 @@ fn write_dir(
 ) -> anyhow::Result<SyncChanges> {
   let mut changes = SyncChanges::default();
   write_dir_into(
+    &Dir::open(mountpoint)?,
     mountpoint,
     files,
     uid,
@@ -586,15 +625,17 @@ mod tests {
     let root = temp_root("foreign");
     let mount = root.join("secrets");
     std::fs::create_dir(&mount).unwrap();
-    refuse_foreign_entries(&mount).unwrap();
+    let refuse =
+      || refuse_foreign_entries(&Dir::open(&mount).unwrap(), &mount);
+    refuse().unwrap();
 
     // A previous run's secret files are fine.
     std::fs::write(mount.join("A"), "1").unwrap();
-    refuse_foreign_entries(&mount).unwrap();
+    refuse().unwrap();
 
     // A subdirectory is not, and the refusal is final.
     std::fs::create_dir(mount.join("sub")).unwrap();
-    let err = refuse_foreign_entries(&mount).unwrap_err();
+    let err = refuse().unwrap_err();
     assert!(
       err
         .downcast_ref::<crate::filesystem::Unrecoverable>()
@@ -605,7 +646,7 @@ mod tests {
     // Neither is a symlink, even to a regular file.
     std::os::unix::fs::symlink(mount.join("A"), mount.join("B"))
       .unwrap();
-    assert!(refuse_foreign_entries(&mount).is_err());
+    assert!(refuse().is_err());
 
     std::fs::remove_dir_all(&root).unwrap();
   }
@@ -754,7 +795,7 @@ mod tests {
     let ino = std::fs::metadata(mount.join("A")).unwrap().ino();
 
     // The shutdown clear truncates in place.
-    crate::filesystem::tmpfs::clear::truncate_files(&mount).unwrap();
+    truncate_files(&Dir::open(&mount).unwrap(), &mount).unwrap();
     assert_eq!(std::fs::read_to_string(mount.join("A")).unwrap(), "");
     assert_eq!(
       std::fs::metadata(mount.join("A")).unwrap().ino(),
@@ -802,6 +843,141 @@ mod tests {
     );
     assert_eq!(std::fs::read_dir(&mount).unwrap().count(), 2);
 
+    std::fs::remove_dir_all(&root).unwrap();
+  }
+
+  /// The scenario C6-14 guards, one step removed: below the mount
+  /// root, a symlink on the way to an environment mount, or in its
+  /// place, never receives the secrets. The ensure replaces it with
+  /// a real directory (the tree below the root is periphery's), and
+  /// nothing outside is chowned, pruned or written. (A link inside
+  /// a directory another user owns is refused before that, see
+  /// filesystem::target.)
+  #[test]
+  fn secrets_never_land_through_a_symlink_below_the_root() {
+    let base = temp_root("symlinked");
+    let root = base.join("root");
+    let outside = base.join("outside");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("tool"), "#!/bin/sh").unwrap();
+    let mode =
+      |path: &Path| std::fs::metadata(path).unwrap().mode() & 0o7777;
+    let outside_mode = mode(&outside);
+    let untouched = || {
+      assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 1);
+      assert_eq!(
+        std::fs::read(outside.join("tool")).unwrap(),
+        b"#!/bin/sh"
+      );
+      assert_eq!(mode(&outside), outside_mode);
+    };
+    let (uid, gid) = crate::options::owner(None, None);
+    let spec = |kind: &str, rel: &str| {
+      EnvironmentMountOptions::parse(&format!(
+        "app/prod|kind={kind}|mount={}",
+        root.join(rel).display()
+      ))
+      .unwrap()
+    };
+    let secrets = files(&[("DB_PASSWORD", "hunter2")]);
+    let sync_dir = |options: &EnvironmentMountOptions| {
+      let dir = Target::resolve(&options.local_mountpoint, &root)
+        .unwrap()
+        .open_dir()
+        .unwrap();
+      let mut changes = SyncChanges::default();
+      write_dir_into(
+        &dir,
+        &options.local_mountpoint,
+        &secrets,
+        uid,
+        gid,
+        0o600,
+        &mut changes,
+      )
+      .unwrap();
+    };
+
+    // On the way: <root>/app links out of the root.
+    std::os::unix::fs::symlink(&outside, root.join("app")).unwrap();
+    let dir_mount = spec("dir", "app/prod");
+    assert!(
+      Target::resolve(&dir_mount.local_mountpoint, &root).is_err()
+    );
+    ensure_target_below(&dir_mount, &root).unwrap();
+    sync_dir(&dir_mount);
+    assert!(root.join("app").symlink_metadata().unwrap().is_dir());
+    assert_eq!(
+      std::fs::read(root.join("app/prod/DB_PASSWORD")).unwrap(),
+      b"hunter2"
+    );
+    untouched();
+
+    // At the target: <root>/app/prod links out of the root.
+    std::fs::remove_dir_all(root.join("app/prod")).unwrap();
+    std::os::unix::fs::symlink(&outside, root.join("app/prod"))
+      .unwrap();
+    ensure_target_below(&dir_mount, &root).unwrap();
+    sync_dir(&dir_mount);
+    assert!(
+      root.join("app/prod").symlink_metadata().unwrap().is_dir()
+    );
+    untouched();
+
+    // An env file whose name links out of the root.
+    std::os::unix::fs::symlink(
+      outside.join("tool"),
+      root.join("app/.env"),
+    )
+    .unwrap();
+    let file_mount = spec("env", "app/.env");
+    ensure_target_below(&file_mount, &root).unwrap();
+    let target =
+      Target::resolve(&file_mount.local_mountpoint, &root).unwrap();
+    write_preserving_inode(
+      &target.parent,
+      &target.name,
+      b"DB_PASSWORD=hunter2",
+      uid,
+      gid,
+      0o600,
+    )
+    .unwrap();
+    assert!(
+      root.join("app/.env").symlink_metadata().unwrap().is_file()
+    );
+    untouched();
+
+    std::fs::remove_dir_all(&base).unwrap();
+  }
+
+  /// A secret file the mount user grew huge (sparse, 1 TiB, free to
+  /// make in a directory they own) used to be read whole before
+  /// every rewrite, aborting the agent. A differing size is a
+  /// change, rewritten without reading.
+  #[test]
+  fn write_dir_never_reads_a_huge_file_whole() {
+    let root = temp_root("write-dir-sparse");
+    let mount = root.join("secrets");
+    std::fs::create_dir(&mount).unwrap();
+    let uid = unsafe { libc::getuid() };
+    let gid = unsafe { libc::getgid() };
+    let secrets = files(&[("DB_PASSWORD", "hunter2")]);
+    write_dir(&mount, &secrets, uid, gid, 0o600).unwrap();
+    std::fs::OpenOptions::new()
+      .write(true)
+      .open(mount.join("DB_PASSWORD"))
+      .unwrap()
+      .set_len(1 << 40)
+      .unwrap();
+    let changes =
+      write_dir(&mount, &secrets, uid, gid, 0o600).unwrap();
+    assert_eq!(changes.written, 1);
+    assert_eq!(
+      std::fs::read_to_string(mount.join("DB_PASSWORD")).unwrap(),
+      "hunter2"
+    );
     std::fs::remove_dir_all(&root).unwrap();
   }
 }

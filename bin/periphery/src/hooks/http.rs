@@ -14,14 +14,21 @@ use cicada_client::reqwest::{
   header::{AUTHORIZATION, CONTENT_TYPE, HeaderName, HeaderValue},
 };
 
-use cicada_client::entities::config::periphery::sanitize_url;
+use mogh_logger::redact_url_credentials;
 
-use super::{HookChange, spec::HookParams};
+use super::{
+  HookChange,
+  spec::{HookParams, ParseContext},
+};
 
 pub(super) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// How much of a response body a log line carries.
 const EXCERPT_LEN: usize = 1024;
+/// The most of a `file:` value (a url, a token, a header value)
+/// read: far more than any of them, a bound on what a file someone
+/// else writes can make periphery read.
+const VALUE_FILE_LIMIT: usize = 64 * 1024;
 /// The most of a response body a hook reads: enough for the log
 /// excerpt, or Docker's JSON error message. A url answering with
 /// something large is never read into memory whole.
@@ -108,12 +115,62 @@ impl ValueSource {
   }
 }
 
-/// A `file:` value's contents, trimmed.
+/// A `file:` value's contents, trimmed (see [read_value_file]).
 async fn read_trimmed(path: &Path) -> anyhow::Result<String> {
-  tokio::fs::read_to_string(path)
+  let owned = path.to_path_buf();
+  tokio::task::spawn_blocking(move || read_value_file(&owned))
     .await
+    .context("The read of a file: value was cancelled")?
     .map(|contents| contents.trim().to_string())
     .with_context(|| format!("Failed to read {path:?}"))
+}
+
+/// The contents of a `file:` value (the url of `http=file:`, a
+/// `bearer=` or header value). The path is the operator's (a
+/// symlink on it is followed: a Kubernetes token is one), but the
+/// file may be written by someone else, a url file inside a mount
+/// by the mount's writers: only a regular file is read, at most
+/// [VALUE_FILE_LIMIT] bytes, and the open never waits (on a FIFO,
+/// it used to block a blocking-pool thread for good).
+fn read_value_file(path: &Path) -> anyhow::Result<String> {
+  use std::{io::Read as _, os::unix::fs::OpenOptionsExt as _};
+  let file = std::fs::OpenOptions::new()
+    .read(true)
+    .custom_flags(libc::O_NONBLOCK)
+    .open(path)?;
+  if !file.metadata()?.is_file() {
+    return Err(anyhow!("not a regular file"));
+  }
+  let mut contents = Vec::new();
+  file
+    .take(VALUE_FILE_LIMIT as u64 + 1)
+    .read_to_end(&mut contents)?;
+  if contents.len() > VALUE_FILE_LIMIT {
+    return Err(anyhow!("larger than {VALUE_FILE_LIMIT} bytes"));
+  }
+  Ok(String::from_utf8(contents)?)
+}
+
+/// Whether `path` is inside one of the mounts (or below the mount
+/// root): its contents are then a Cicada filesystem's, set by
+/// whoever may write that filesystem in Cicada (and, on an rw
+/// mount, by the mount's local user), not the operator's. Compared
+/// as given and, when it resolves, without symlinks.
+fn in_a_mount(path: &Path, ctx: &ParseContext<'_>) -> bool {
+  let inside = |path: &Path| {
+    std::iter::once(ctx.default_mount_root)
+      .chain(ctx.mountpoints.iter().map(PathBuf::as_path))
+      .any(|mount| {
+        path.starts_with(mount)
+          || std::fs::canonicalize(mount)
+            .is_ok_and(|mount| path.starts_with(mount))
+      })
+  };
+  let resolved = std::fs::canonicalize(path).ok().or_else(|| {
+    let parent = std::fs::canonicalize(path.parent()?).ok()?;
+    Some(parent.join(path.file_name()?))
+  });
+  inside(path) || resolved.is_some_and(|path| inside(&path))
 }
 
 /// The `http=` target: the url itself, or `file:<path>`, a file
@@ -187,9 +244,16 @@ fn check_file_url(
 }
 
 impl HttpAction {
+  /// Parses an `http=` action. A url file inside a mount (see
+  /// [in_a_mount]) takes no `bearer=`, `header=` or `unix=`: its
+  /// url is Cicada content, so whoever may write it would choose
+  /// where the device's local credentials go (a pod's service
+  /// account token, say), or which local API path a unix socket
+  /// hook calls.
   pub(super) fn parse(
     target: &str,
     params: &mut HookParams<'_>,
+    ctx: &ParseContext<'_>,
   ) -> anyhow::Result<HttpAction> {
     let url_file = target
       .strip_prefix("file:")
@@ -239,6 +303,24 @@ impl HttpAction {
       ));
     }
     let authorization = bearer.is_some() || has_authorization;
+    if let Some(path) = &url_file {
+      let local = [
+        ("bearer=", bearer.is_some()),
+        ("header=", !headers.is_empty()),
+        ("unix=", params.has("unix")),
+      ]
+      .into_iter()
+      .filter_map(|(key, set)| set.then_some(key))
+      .collect::<Vec<_>>();
+      if !local.is_empty() && in_a_mount(path, ctx) {
+        return Err(anyhow!(
+          "http=file:{} is inside a mount, so its url is a Cicada filesystem's content: refusing to send {} along to it | keep the url file outside the mounts and the mount root, or drop {}",
+          path.display(),
+          local.join(" / "),
+          local.join(" and ")
+        ));
+      }
+    }
     let url = match url_file {
       // Errors carry the url with its credentials and query
       // redacted: the refusal is logged.
@@ -246,7 +328,7 @@ impl HttpAction {
         check_url(target, authorization).map_err(|e| {
           anyhow!(
             "Invalid http= url {:?} | {e}",
-            sanitize_url(target)
+            redact_url_credentials(target)
           )
         })?,
       ),
@@ -256,7 +338,7 @@ impl HttpAction {
         // mounts, synced after the hooks are parsed: the hook is
         // kept, and its runs fail (retried like any failure) until
         // the file holds a url.
-        match std::fs::read_to_string(&path) {
+        match read_value_file(&path) {
           Ok(contents) if !contents.trim().is_empty() => {
             check_file_url(&path, contents.trim(), authorization)?;
           }
@@ -340,7 +422,7 @@ impl HttpAction {
     let url = match &self.url {
       // The same redaction as the hook's label (a serialized url
       // percent-encodes its credentials' delimiters).
-      UrlSource::Literal(url) => sanitize_url(url.as_str()),
+      UrlSource::Literal(url) => redact_url_credentials(url.as_str()),
       UrlSource::File(path) => format!("file:{}", path.display()),
     };
     let mut description = format!("{} {url}", self.method);
@@ -627,7 +709,12 @@ mod tests {
 
   fn action(url: &str, rest: &str) -> HttpAction {
     let mut params = HookParams::new(rest);
-    HttpAction::parse(url, &mut params).unwrap()
+    let ctx = ParseContext {
+      default_mount_root: Path::new("/run/cicada"),
+      docker_host: "unix:///var/run/docker.sock",
+      mountpoints: &[],
+    };
+    HttpAction::parse(url, &mut params, &ctx).unwrap()
   }
 
   fn change() -> HookChange {
@@ -639,6 +726,7 @@ mod tests {
         filesystem: None,
         environments: vec!["app".into(), "prod".into()],
         rw: false,
+        uid: None,
       }],
       trigger: HookTrigger::Sync,
     }
@@ -684,6 +772,47 @@ mod tests {
     // A token file gone at fire time is a (retryable) failure.
     std::fs::remove_file(&token).unwrap();
     assert!(action.run(&change()).await.is_err());
+    std::fs::remove_dir_all(&dir).unwrap();
+  }
+
+  /// A `file:` value may be written by someone else (a url file
+  /// inside a mount, say): a FIFO there used to block a
+  /// blocking-pool thread on every run, and a huge file was read
+  /// whole. Only a small regular file is read; the operator's path
+  /// may still go through a symlink (a Kubernetes token does).
+  #[test]
+  fn value_files_are_small_regular_files() {
+    let dir = crate::test_util::temp_root("hook-value-files");
+    let fifo = dir.join("fifo");
+    let path =
+      std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes())
+        .unwrap();
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let reading = fifo.clone();
+    std::thread::spawn(move || {
+      tx.send(read_value_file(&reading).is_err()).unwrap()
+    });
+    assert!(
+      rx.recv_timeout(Duration::from_secs(10))
+        .expect("reading a FIFO value file blocked")
+    );
+
+    let huge = dir.join("huge");
+    std::fs::File::create(&huge)
+      .unwrap()
+      .set_len(1 << 40)
+      .unwrap();
+    let err = read_value_file(&huge).unwrap_err();
+    assert!(err.to_string().contains("larger than"), "{err}");
+
+    let token = dir.join("token");
+    std::fs::write(&token, "t0ken\n").unwrap();
+    std::os::unix::fs::symlink(&token, dir.join("link")).unwrap();
+    assert_eq!(
+      read_value_file(&dir.join("link")).unwrap(),
+      "t0ken\n"
+    );
     std::fs::remove_dir_all(&dir).unwrap();
   }
 
@@ -865,12 +994,14 @@ mod tests {
     let cut = excerpt(&long);
     assert!(cut.ends_with('…'));
     assert!(cut.len() < long.len() + 8);
-    // The description redacts like the label.
+    // The description redacts like the label (mogh_logger's
+    // redact_url_credentials: the credentials and the query each
+    // replaced by the marker).
     let marker = empty_or_redacted("x");
     let hook = action("https://user:pw@host/p?q=1#f", "");
     assert_eq!(
       hook.describe(),
-      format!("POST https://host/p?{marker}#f")
+      format!("POST https://{marker}@host/p?{marker}#f")
     );
     let hook = action("http://host:8080/p", "");
     assert_eq!(hook.describe(), "POST http://host:8080/p");

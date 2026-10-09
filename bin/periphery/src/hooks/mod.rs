@@ -18,6 +18,7 @@
 //! shutdown.
 
 use std::{
+  collections::HashMap,
   fmt,
   path::PathBuf,
   sync::{Arc, Mutex, OnceLock},
@@ -41,13 +42,15 @@ mod docker;
 mod exec;
 mod http;
 mod schedule;
+mod served;
 mod signal;
 mod spec;
 
 pub use change::SyncChanges;
-pub use spec::{Hook, ParseContext};
+pub use spec::{Hook, ParseContext, hook_label};
 
 use schedule::{Completion, Launch, Scheduler, SlotConfig};
+use served::Probe;
 
 /// Retries a failed hook run gets by default (`retries=` overrides).
 pub const DEFAULT_RETRIES: u32 = 3;
@@ -68,6 +71,10 @@ pub struct MountRef {
   pub filesystem: Option<FilesystemId>,
   pub environments: Vec<String>,
   pub rw: bool,
+  /// The user the mount is configured for (`uid=`), if any: the
+  /// application reading it runs as that user, so a `kill=` hook
+  /// may signal its processes (see [signal]).
+  pub uid: Option<u32>,
 }
 
 impl MountRef {
@@ -79,6 +86,7 @@ impl MountRef {
       filesystem: Some(options.filesystem.clone()),
       environments: options.environments.clone(),
       rw: options.rw,
+      uid: options.uid,
     }
   }
 
@@ -90,6 +98,7 @@ impl MountRef {
       filesystem: None,
       environments: options.environments.clone(),
       rw: false,
+      uid: options.uid,
     }
   }
 
@@ -197,17 +206,33 @@ impl fmt::Display for HookChange {
 
 /// A FUSE mount, whose changes arrive as events rather than
 /// through a sync pass.
-struct EventMount {
+pub struct EventMount {
   mount: MountRef,
   filesystem: FilesystemId,
   interpolated: bool,
+  /// The folder it serves (`path=`), when not the whole filesystem.
+  path: Option<PathBuf>,
+  transport: crate::options::Transport,
+  /// What it served when last looked at, per [Probe] (see
+  /// [Dispatcher::moved]).
+  last: Mutex<HashMap<Probe, Vec<u8>>>,
 }
+
+/// How the dispatcher looks at what a FUSE mount serves:
+/// [served::probe], or a stand-in in tests.
+type ProbeFn = Arc<
+  dyn Fn(&EventMount, Probe) -> anyhow::Result<Option<Vec<u8>>>
+    + Send
+    + Sync,
+>;
 
 /// The one dispatcher of the process, see [init].
 pub struct Dispatcher {
   hooks: &'static [Hook],
   debounce: Duration,
+  /// The FUSE mounts some hook selects.
   event_mounts: Vec<EventMount>,
+  probe: ProbeFn,
   /// Reported changes waiting for the loop, deduped by mountpoint.
   /// Mount threads only ever take this lock for a push, so a
   /// running action never blocks them.
@@ -283,6 +308,7 @@ pub fn init(
       hooks,
       crate::config::hook_debounce(),
       event_mounts,
+      Arc::new(served::probe),
     ))
   });
   let task = tokio::spawn(dispatcher.clone().run());
@@ -304,6 +330,12 @@ fn event_mounts<'a>(
       mount: MountRef::filesystem(options),
       filesystem: options.filesystem.clone(),
       interpolated: options.interpolated,
+      path: options
+        .remote_path
+        .clone()
+        .filter(|path| path.components().count() > 0),
+      transport: options.transport,
+      last: Mutex::default(),
     })
     .collect()
 }
@@ -326,16 +358,17 @@ pub fn changed(mount: &MountRef) {
 }
 
 /// Core pushed a change of this filesystem: the FUSE mounts serving
-/// it changed. Called from the link task.
+/// it may serve something else now (see
+/// [Dispatcher::filesystem_changed]). Called from the link task.
 pub fn filesystem_changed(id: &FilesystemId) {
   if let Some(dispatcher) = DISPATCHER.get() {
     dispatcher.filesystem_changed(id);
   }
 }
 
-/// Core pushed a change of secret environments: every interpolated
-/// FUSE mount may serve different contents now (the event is
-/// coarse, ids are not matched against the mount's environments).
+/// Core pushed a change of secret environments: an interpolated
+/// FUSE mount may serve different contents now (see
+/// [Dispatcher::environments_changed]).
 pub fn environments_changed() {
   if let Some(dispatcher) = DISPATCHER.get() {
     dispatcher.environments_changed();
@@ -384,11 +417,20 @@ impl Dispatcher {
     hooks: &'static [Hook],
     debounce: Duration,
     event_mounts: Vec<EventMount>,
+    probe: ProbeFn,
   ) -> Dispatcher {
+    // A FUSE mount no hook selects needs no look at what it serves.
+    let event_mounts = event_mounts
+      .into_iter()
+      .filter(|event_mount| {
+        hooks.iter().any(|hook| hook.matches(&event_mount.mount))
+      })
+      .collect();
     Dispatcher {
       hooks,
       debounce,
       event_mounts,
+      probe,
       inbox: Mutex::new(Vec::new()),
       notify: Notify::new(),
       stop: Shutdown::new(),
@@ -396,30 +438,102 @@ impl Dispatcher {
     }
   }
 
-  /// A dispatcher outside the process global, for tests.
+  /// A dispatcher outside the process global, for tests, looking at
+  /// what the FUSE mounts serve through `probe`.
   #[cfg(test)]
   fn for_test(
     hooks: &'static [Hook],
     debounce: Duration,
     event_mounts: Vec<EventMount>,
+    probe: ProbeFn,
   ) -> Arc<Dispatcher> {
-    Arc::new(Dispatcher::new(hooks, debounce, event_mounts))
+    Arc::new(Dispatcher::new(hooks, debounce, event_mounts, probe))
   }
 
-  /// See [filesystem_changed].
-  fn filesystem_changed(&self, id: &FilesystemId) {
-    for event_mount in &self.event_mounts {
-      if &event_mount.filesystem == id {
+  /// See [filesystem_changed]. A mount of the whole filesystem
+  /// serves every change of it; one of a folder (`path=`) only the
+  /// changes below it, which its listing tells ([Probe::Listing]).
+  fn filesystem_changed(self: &Arc<Self>, id: &FilesystemId) {
+    for (index, event_mount) in self.event_mounts.iter().enumerate() {
+      if &event_mount.filesystem != id {
+        continue;
+      }
+      if event_mount.path.is_some() {
+        self.push_if_moved(index, Probe::Listing);
+      } else {
         self.push(event_mount.mount.clone(), HookTrigger::Event);
       }
     }
   }
 
-  /// See [environments_changed].
-  fn environments_changed(&self) {
-    for event_mount in &self.event_mounts {
+  /// See [environments_changed]. The event comes for any
+  /// environment a mount of the device names: an interpolated mount
+  /// changed only when the fingerprint of its own environments
+  /// moved ([Probe::Secrets]).
+  fn environments_changed(self: &Arc<Self>) {
+    for (index, event_mount) in self.event_mounts.iter().enumerate() {
       if event_mount.interpolated {
-        self.push(event_mount.mount.clone(), HookTrigger::Event);
+        self.push_if_moved(index, Probe::Secrets);
+      }
+    }
+  }
+
+  /// Queues the event mount `index` once [Dispatcher::moved] says
+  /// what `probe` concerns of it moved. Its Core requests run off
+  /// the runtime: called from the link task.
+  fn push_if_moved(self: &Arc<Self>, index: usize, probe: Probe) {
+    let dispatcher = self.clone();
+    tokio::spawn(async move {
+      let looking = dispatcher.clone();
+      let moved = tokio::task::spawn_blocking(move || {
+        looking.moved(index, probe)
+      })
+      .await
+      .unwrap_or(true);
+      if moved {
+        let mount = dispatcher.event_mounts[index].mount.clone();
+        dispatcher.push(mount, HookTrigger::Event);
+      }
+    });
+  }
+
+  /// Whether what `probe` concerns of the event mount `index` moved
+  /// since the last look (recorded for the next): true as well when
+  /// it cannot be told, the first time, or when the look fails, as
+  /// a hook firing once too often costs less than one missing a
+  /// change. Blocking.
+  fn moved(&self, index: usize, probe: Probe) -> bool {
+    let event_mount = &self.event_mounts[index];
+    match (self.probe)(event_mount, probe) {
+      Ok(Some(now)) => {
+        let mut last =
+          event_mount.last.lock().unwrap_or_else(|e| e.into_inner());
+        last.insert(probe, now.clone()).as_ref() != Some(&now)
+      }
+      Ok(None) => true,
+      Err(e) => {
+        debug!(
+          "[HOOK] Failed to look at what {} serves, taking it as changed | {e:#}",
+          event_mount.mount
+        );
+        true
+      }
+    }
+  }
+
+  /// What every event mount serves as the dispatcher starts, the
+  /// first look its events compare with. Off the runtime.
+  fn look_at_event_mounts(self: &Arc<Self>) {
+    for (index, event_mount) in self.event_mounts.iter().enumerate() {
+      let probes = [
+        (event_mount.interpolated).then_some(Probe::Secrets),
+        event_mount.path.is_some().then_some(Probe::Listing),
+      ];
+      for probe in probes.into_iter().flatten() {
+        let dispatcher = self.clone();
+        tokio::task::spawn_blocking(move || {
+          dispatcher.moved(index, probe)
+        });
       }
     }
   }
@@ -461,6 +575,7 @@ impl Dispatcher {
   /// The loop: reports in, launches out, completions back. Each
   /// launch runs on its own task, joined here.
   async fn run(self: Arc<Self>) {
+    self.look_at_event_mounts();
     let mut scheduler = Scheduler::new(
       self
         .hooks
@@ -644,6 +759,12 @@ mod tests {
     *,
   };
 
+  /// A probe that can never tell (every event fires), for the
+  /// tests that send no FUSE events.
+  fn untold() -> ProbeFn {
+    Arc::new(|_, _| Ok(None))
+  }
+
   fn mount(name: &str) -> MountRef {
     MountRef {
       kind: MountKind::EnvFile,
@@ -652,6 +773,7 @@ mod tests {
       filesystem: None,
       environments: vec![name.to_string()],
       rw: false,
+      uid: None,
     }
   }
 
@@ -737,6 +859,7 @@ mod tests {
       hooks(vec![hook]),
       Duration::from_secs(1),
       Vec::new(),
+      untold(),
     );
     let task = tokio::spawn(dispatcher.clone().run());
 
@@ -786,6 +909,7 @@ mod tests {
       hooks(vec![slow, fast]),
       Duration::from_millis(100),
       Vec::new(),
+      untold(),
     );
     let task = tokio::spawn(dispatcher.clone().run());
 
@@ -826,6 +950,7 @@ mod tests {
       hooks(vec![hook]),
       Duration::from_millis(100),
       Vec::new(),
+      untold(),
     );
     let task = tokio::spawn(dispatcher.clone().run());
 
@@ -877,8 +1002,10 @@ mod tests {
 
   /// Core's change events reach the FUSE mounts only (a tmpfs
   /// mount reports through its sync pass): a filesystem's event
-  /// its own mounts, an environments event the interpolated ones,
-  /// an everything event all of them.
+  /// its own mounts, an everything event all of them. (An
+  /// environments event, and a filesystem event for a `path=`
+  /// mount, first look at what the mount serves: see
+  /// fuse_hooks_fire_when_what_the_mount_serves_moved.)
   #[tokio::test(start_paused = true)]
   async fn events_route_to_the_fuse_mounts_only() {
     use crate::options::MountKind as Kind;
@@ -906,6 +1033,7 @@ mod tests {
       hooks(vec![hook]),
       Duration::from_millis(100),
       routed,
+      untold(),
     );
     let inbox = |dispatcher: &Dispatcher| {
       dispatcher
@@ -922,11 +1050,6 @@ mod tests {
     );
     dispatcher.filesystem_changed(&FilesystemId("other".into()));
     assert!(inbox(&dispatcher).is_empty());
-    dispatcher.environments_changed();
-    assert_eq!(
-      inbox(&dispatcher),
-      vec![(fuse_1.local_mountpoint.clone(), HookTrigger::Event)]
-    );
     dispatcher.all_changed();
     assert_eq!(
       inbox(&dispatcher),
@@ -951,7 +1074,7 @@ mod tests {
     // Through the loop: one run for the wave, with its trigger.
     let task = tokio::spawn(dispatcher.clone().run());
     dispatcher.filesystem_changed(&fuse_1.filesystem);
-    dispatcher.environments_changed();
+    dispatcher.filesystem_changed(&fuse_1.filesystem);
     tokio::time::sleep(Duration::from_millis(500)).await;
     let calls = recorder.calls();
     assert_eq!(calls.len(), 1);
@@ -959,6 +1082,160 @@ mod tests {
     assert_eq!(calls[0].trigger, HookTrigger::Event);
     dispatcher.stop.trigger();
     task.await.unwrap();
+  }
+
+  /// What a [ProbeFn] stand-in answers: per mount name and probe,
+  /// the current state (`Err` for a failing look), and how many
+  /// looks were taken.
+  type Answers = Arc<
+    Mutex<(
+      HashMap<(String, Probe), Result<Option<Vec<u8>>, ()>>,
+      usize,
+    )>,
+  >;
+
+  fn scripted(answers: &Answers) -> ProbeFn {
+    let answers = answers.clone();
+    Arc::new(move |event_mount: &EventMount, probe| {
+      let mut answers = answers.lock().unwrap();
+      answers.1 += 1;
+      answers
+        .0
+        .get(&(event_mount.mount.name.clone(), probe))
+        .cloned()
+        .unwrap_or(Ok(None))
+        .map_err(|()| anyhow::anyhow!("Core is down"))
+    })
+  }
+
+  fn answer(
+    answers: &Answers,
+    name: &str,
+    probe: Probe,
+    state: Result<Option<&[u8]>, ()>,
+  ) {
+    answers.lock().unwrap().0.insert(
+      (name.to_string(), probe),
+      state.map(|state| state.map(<[u8]>::to_vec)),
+    );
+  }
+
+  /// A FUSE mount's hooks fire when what it serves moved, not on the
+  /// event alone (C6-12): an environments event comes for any
+  /// environment a mount of the device names, and fires an
+  /// interpolated mount only once the fingerprint of its own
+  /// environments moved; a filesystem event fires a `path=` mount
+  /// only once the listing below its folder did. When that cannot
+  /// be told (no look yet, a volatile fingerprint, a failing look),
+  /// it fires, as before.
+  #[test]
+  fn fuse_hooks_fire_when_what_the_mount_serves_moved() {
+    use crate::options::MountKind as Kind;
+    let app = filesystem_options("app", Kind::Fuse, true);
+    let mut conf = filesystem_options("conf", Kind::Fuse, false);
+    conf.remote_path = Some(PathBuf::from("app1"));
+    let (hook, _) = Recorder::hook(
+      vec![MountSelector::All],
+      0,
+      Duration::ZERO,
+      None,
+    );
+    let answers = Answers::default();
+    let dispatcher = Dispatcher::for_test(
+      hooks(vec![hook]),
+      Duration::from_millis(100),
+      event_mounts([&app, &conf].into_iter()),
+      scripted(&answers),
+    );
+    let (app, conf) = (0, 1);
+    assert!(dispatcher.event_mounts[conf].path.is_some());
+
+    answer(&answers, "app", Probe::Secrets, Ok(Some(b"fp1")));
+    // No look yet: fires (and is the first look).
+    assert!(dispatcher.moved(app, Probe::Secrets));
+    // Another environment's change: same fingerprint, no run.
+    assert!(!dispatcher.moved(app, Probe::Secrets));
+    answer(&answers, "app", Probe::Secrets, Ok(Some(b"fp2")));
+    assert!(dispatcher.moved(app, Probe::Secrets));
+    assert!(!dispatcher.moved(app, Probe::Secrets));
+    // Volatile, or a failing look: fires every time, and the last
+    // state stands.
+    answer(&answers, "app", Probe::Secrets, Ok(None));
+    assert!(dispatcher.moved(app, Probe::Secrets));
+    assert!(dispatcher.moved(app, Probe::Secrets));
+    answer(&answers, "app", Probe::Secrets, Err(()));
+    assert!(dispatcher.moved(app, Probe::Secrets));
+    answer(&answers, "app", Probe::Secrets, Ok(Some(b"fp2")));
+    assert!(!dispatcher.moved(app, Probe::Secrets));
+
+    // A path= mount, by its listing.
+    answer(&answers, "conf", Probe::Listing, Ok(Some(b"l1")));
+    assert!(dispatcher.moved(conf, Probe::Listing));
+    assert!(!dispatcher.moved(conf, Probe::Listing));
+    answer(&answers, "conf", Probe::Listing, Ok(Some(b"l2")));
+    assert!(dispatcher.moved(conf, Probe::Listing));
+  }
+
+  /// Through the event entry points: the looks run off the runtime
+  /// (the link task calls them), and only a moved mount is queued.
+  /// The dispatcher's start takes the first look.
+  #[tokio::test]
+  async fn probed_events_queue_only_moved_mounts() {
+    use crate::options::MountKind as Kind;
+    let app = filesystem_options("app", Kind::Fuse, true);
+    let mut conf = filesystem_options("conf", Kind::Fuse, false);
+    conf.remote_path = Some(PathBuf::from("app1"));
+    let (hook, _) = Recorder::hook(
+      vec![MountSelector::All],
+      0,
+      Duration::ZERO,
+      None,
+    );
+    let answers = Answers::default();
+    answer(&answers, "app", Probe::Secrets, Ok(Some(b"fp1")));
+    answer(&answers, "conf", Probe::Listing, Ok(Some(b"l1")));
+    let dispatcher = Dispatcher::for_test(
+      hooks(vec![hook]),
+      Duration::from_secs(60),
+      event_mounts([&app, &conf].into_iter()),
+      scripted(&answers),
+    );
+    let looks = || answers.lock().unwrap().1;
+    let settle = async |looks_now: usize| {
+      let start = std::time::Instant::now();
+      while looks() < looks_now {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+      }
+      // The queueing follows the look on the same task.
+      tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let queued = |dispatcher: &Dispatcher| {
+      dispatcher
+        .take_inbox()
+        .into_iter()
+        .map(|(mount, _)| mount.name)
+        .collect::<Vec<_>>()
+    };
+    dispatcher.look_at_event_mounts();
+    settle(2).await;
+    assert!(queued(&dispatcher).is_empty());
+
+    // Unchanged: nothing queued.
+    dispatcher.environments_changed();
+    dispatcher.filesystem_changed(&conf.filesystem);
+    settle(4).await;
+    assert!(queued(&dispatcher).is_empty());
+
+    // Moved: queued.
+    answer(&answers, "app", Probe::Secrets, Ok(Some(b"fp2")));
+    dispatcher.environments_changed();
+    settle(5).await;
+    assert_eq!(queued(&dispatcher), ["app"]);
+    answer(&answers, "conf", Probe::Listing, Ok(Some(b"l2")));
+    dispatcher.filesystem_changed(&conf.filesystem);
+    settle(6).await;
+    assert_eq!(queued(&dispatcher), ["conf"]);
   }
 
   #[test]
