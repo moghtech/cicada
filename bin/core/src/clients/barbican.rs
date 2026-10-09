@@ -1,9 +1,11 @@
+use std::collections::HashSet;
+
 use cicada_client::entities::{
   key_provider::KeyProviderRecord,
   secret_provider::SecretProviderRecord,
 };
 use mogh_encryption::Zeroizing;
-use mogh_error::anyhow::Context as _;
+use mogh_error::anyhow::{Context as _, anyhow};
 use secrecy::{ExposeSecret as _, SecretString};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -19,6 +21,17 @@ use crate::clients::{
 /// The remotes named in transport errors (see [send_request]).
 const KEY_MANAGER: &str = "Barbican endpoint";
 const KEYSTONE: &str = "Keystone auth endpoint";
+
+/// The page size a listing asks for (Barbican's default
+/// `max_limit_paging`).
+const LIST_PAGE_LIMIT: usize = 100;
+
+/// The most secrets a listing holds, and the most pages it reads
+/// (the secrets at the page size asked for), see
+/// [BarbicanSession::list_meta]: the walk bound of the remote
+/// Cicada listing.
+const MAX_LISTED_SECRETS: usize = crate::clients::MAX_WALK_NODES;
+const MAX_LIST_PAGES: usize = MAX_LISTED_SECRETS / LIST_PAGE_LIMIT;
 
 /// Client for the OpenStack Key Manager (Barbican) v1 REST
 /// API, used to store / fetch the base64url encoded master key of
@@ -302,16 +315,41 @@ impl BarbicanSession {
   /// `limit` below what was asked (Barbican's `max_limit_paging`),
   /// and a clamped full page read as the last one would truncate
   /// the listing silently.
+  ///
+  /// Bounded like the remote Cicada listing: a page listing nothing
+  /// new (a server ignoring `offset`, eg. behind a proxy dropping
+  /// the query string) fails the listing, and so does one past
+  /// [MAX_LISTED_SECRETS] secrets or [MAX_LIST_PAGES] pages,
+  /// instead of paging forever while the listing grows.
   pub async fn list_meta(
     &self,
     name_filter: Option<&str>,
   ) -> mogh_error::anyhow::Result<Vec<(String, String)>> {
-    const LIMIT: usize = 100;
+    self
+      .list_meta_bounded(
+        name_filter,
+        MAX_LISTED_SECRETS,
+        MAX_LIST_PAGES,
+      )
+      .await
+  }
+
+  /// [BarbicanSession::list_meta] within the given bounds.
+  async fn list_meta_bounded(
+    &self,
+    name_filter: Option<&str>,
+    max_secrets: usize,
+    max_pages: usize,
+  ) -> mogh_error::anyhow::Result<Vec<(String, String)>> {
     let mut meta = Vec::new();
+    // Every secret ref listed so far: a page overlapping the one
+    // before (a secret created while paging shifts the listing)
+    // keeps its new entries, the overlap once.
+    let mut listed = HashSet::new();
     let mut offset = 0usize;
-    loop {
+    for _ in 0..max_pages {
       let mut query = vec![
-        ("limit", LIMIT.to_string()),
+        ("limit", LIST_PAGE_LIMIT.to_string()),
         ("offset", offset.to_string()),
         ("sort", "created:desc".to_string()),
       ];
@@ -333,10 +371,27 @@ impl BarbicanSession {
       )
       .await?;
       let count = res.secrets.len();
+      let mut new = 0;
       for secret in res.secrets {
+        if !listed.insert(secret.secret_ref.clone()) {
+          continue;
+        }
+        new += 1;
         if let Some(name) = secret.name {
           meta.push((name, secret.secret_ref));
         }
+      }
+      if count > 0 && new == 0 {
+        return Err(anyhow!(
+          "The Barbican listing repeats secrets it already listed \
+          (does the endpoint ignore the 'offset' parameter?)"
+        ));
+      }
+      if listed.len() > max_secrets {
+        return Err(anyhow!(
+          "The Barbican listing holds more than {max_secrets} \
+          secrets"
+        ));
       }
       offset += count;
       // An empty page is always terminal, whatever the server
@@ -347,12 +402,15 @@ impl BarbicanSession {
           (None, true) => false,
           // Neither reported: the short-page heuristic is all
           // that is left.
-          (None, false) => count < LIMIT,
+          (None, false) => count < LIST_PAGE_LIMIT,
         };
       if complete {
         return Ok(meta);
       }
     }
+    Err(anyhow!(
+      "The Barbican listing did not end within {max_pages} pages"
+    ))
   }
 
   /// Names of the secrets whose name starts with `prefix`, the
@@ -603,6 +661,121 @@ mod tests {
     for secret_ref in ["", "https://x/v1/secrets/..", "https://x/."] {
       assert!(path(secret_ref).is_err(), "{secret_ref:?}");
     }
+  }
+
+  /// A listing page as Barbican answers it: `refs` named after
+  /// themselves, a `next` href, no `total`.
+  fn page(refs: &[&str]) -> String {
+    serde_json::json!({
+      "secrets": refs
+        .iter()
+        .map(|id| serde_json::json!({
+          "secret_ref": format!("https://km/v1/secrets/{id}"),
+          "name": format!("app/{id}"),
+        }))
+        .collect::<Vec<_>>(),
+      "next": "https://km/v1/secrets?limit=100&offset=100",
+    })
+    .to_string()
+  }
+
+  /// A server answering every page with what it listed before (a
+  /// proxy dropping the query string, a buggy endpoint) fails the
+  /// listing at the first repeated page, instead of looping and
+  /// growing the listing forever; one that keeps paging new secrets
+  /// stops at the page and entry bounds.
+  #[tokio::test]
+  async fn listings_are_bounded() {
+    use crate::db::tests::cicada_mock::MockCore;
+    // A Key Manager of its own per case: scripted answers left
+    // unread must not reach the next case.
+    let session = || async {
+      let mock = MockCore::start().await;
+      mock.script_with_headers(
+        "/v3/auth/tokens",
+        axum::http::StatusCode::CREATED,
+        &[("x-subject-token", "keystone-token")],
+        "",
+      );
+      let session = Barbican::with_credential(
+        Some(mock.endpoint()),
+        Some(mock.endpoint()),
+        Some(String::from("app-credential-id")),
+        ProviderCredential::Inline("app-credential-secret".into()),
+      )
+      .unwrap()
+      .session()
+      .await
+      .unwrap();
+      (mock, session)
+    };
+
+    // The same page, over and over.
+    let (mock, session_1) = session().await;
+    for _ in 0..5 {
+      mock.script(
+        "/v1/secrets",
+        axum::http::StatusCode::OK,
+        &page(&["a", "b"]),
+      );
+    }
+    let error = tokio::time::timeout(
+      std::time::Duration::from_secs(10),
+      session_1.list_meta(Some("app/")),
+    )
+    .await
+    .expect("stopped, not looping")
+    .unwrap_err();
+    assert!(format!("{error:#}").contains("repeats"), "{error:#}");
+    assert_eq!(mock.seen_at("/v1/secrets").len(), 2);
+
+    // A page overlapping the one before (a secret created while
+    // paging shifts the listing by one) is fine: the new entries
+    // are kept, the overlap once.
+    let (mock, session_2) = session().await;
+    mock.script(
+      "/v1/secrets",
+      axum::http::StatusCode::OK,
+      &page(&["c", "d"]),
+    );
+    mock.script(
+      "/v1/secrets",
+      axum::http::StatusCode::OK,
+      &serde_json::json!({
+        "secrets": [
+          { "secret_ref": "https://km/v1/secrets/d", "name": "app/d" },
+          { "secret_ref": "https://km/v1/secrets/e", "name": "app/e" },
+        ],
+      })
+      .to_string(),
+    );
+    let listed = session_2.list_meta(Some("app/")).await.unwrap();
+    assert_eq!(
+      listed.into_iter().map(|(name, _)| name).collect::<Vec<_>>(),
+      ["app/c", "app/d", "app/e"]
+    );
+
+    // New secrets on every page: the page bound stops it.
+    let (mock, session_3) = session().await;
+    for n in 0..5 {
+      mock.script(
+        "/v1/secrets",
+        axum::http::StatusCode::OK,
+        &page(&[&format!("p{n}")]),
+      );
+    }
+    let error = session_3
+      .list_meta_bounded(Some("app/"), 100, 3)
+      .await
+      .unwrap_err();
+    assert!(format!("{error:#}").contains("3 pages"), "{error:#}");
+    assert_eq!(mock.seen_at("/v1/secrets").len(), 3);
+    // And the secrets bound.
+    let error = session_3
+      .list_meta_bounded(Some("app/"), 1, 100)
+      .await
+      .unwrap_err();
+    assert!(format!("{error:#}").contains("1 secrets"), "{error:#}");
   }
 
   #[test]

@@ -89,18 +89,18 @@ async fn seal_under<A: AssociatedData>(
   if let Err(e) =
     encryption_keys().get_or_insert(&encryption_key.id.0).await
   {
-    return Err(if is_not_initialized(&e) {
-      e.error
-        .context(format!(
-          "{which} awaits initialization: initialize it, or choose \
-          another app key"
-        ))
-        .status_code(StatusCode::CONFLICT)
+    // The status is the key-usable one (an archived or unknown key
+    // raced in after the pick is a 409 / 400 as anywhere else),
+    // the message this check's own.
+    let message = if is_not_initialized(&e) {
+      format!(
+        "{which} awaits initialization: initialize it, or choose \
+        another app key"
+      )
     } else {
-      e.error
-        .context(format!("{which} is unavailable"))
-        .status_code(StatusCode::SERVICE_UNAVAILABLE)
-    });
+      format!("{which} is unavailable")
+    };
+    return Err(e.error.context(message).status_code(e.status));
   }
   let sealed =
     encrypt_data(&encryption_key.id.0, plaintext, associated_data)

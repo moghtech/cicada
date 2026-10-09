@@ -14,10 +14,23 @@ use serde_json::json;
 use futures_util::{StreamExt as _, TryStreamExt as _, stream};
 
 use crate::clients::{
-  CachedToken, FAN_OUT, PAYLOAD_CAP, ProviderCredential,
+  CachedToken, FAN_OUT, MAX_WALK_DEPTH, MAX_WALK_NODES,
+  MAX_WALK_PATH_BYTES, PAYLOAD_CAP, ProviderCredential,
   SMALL_ANSWER_CAP, TokenCache, ensure_success, found_json,
   http_client, send_json, send_request, url_with_segments,
 };
+
+/// The bounds of a Path mode state's folder walk, see
+/// [Vault::path_states].
+#[derive(Clone, Copy)]
+struct WalkBounds {
+  /// Entries listed (names and folders), all folders together.
+  entries: usize,
+  /// Folders nested below the location.
+  depth: usize,
+  /// The names' path bytes, added up.
+  path_bytes: usize,
+}
 
 /// The KV field holding a Vault encryption key's base64url master key.
 const KEY_FIELD: &str = "key";
@@ -39,22 +52,75 @@ pub const DEFAULT_FIELD: &str = "value";
 
 const TOKEN_HEADER: &str = "X-Vault-Token";
 
+/// The header naming the namespace a request works in (Vault
+/// Enterprise, HCP Vault), see [VaultSettings::namespace].
+const NAMESPACE_HEADER: &str = "X-Vault-Namespace";
+
+/// The AppRole auth mount without one configured.
+pub const DEFAULT_APPROLE_MOUNT: &str = "auth/approle";
+
+/// A Vault provider's settings (decision D18), each optional: the
+/// namespace a provider works in, the path its KV v2 secrets
+/// engine is mounted at, and the path of its AppRole auth method.
+/// Validated by the write api (written without surrounding slashes,
+/// plain segments, see `provider_rules::validate_vault_setting`).
+#[derive(Clone, Copy, Default)]
+pub struct VaultSettings<'a> {
+  /// Sent as `X-Vault-Namespace` with every request, the AppRole
+  /// login included (eg. `admin` on HCP Vault Dedicated). None: the
+  /// root namespace.
+  pub namespace: Option<&'a str>,
+  /// The KV v2 mount a location is read under (eg. `teams/a`, a
+  /// nested one). None: the first segment of a location names its
+  /// mount (`secret/app`).
+  pub kv_mount: Option<&'a str>,
+  /// The AppRole auth method's mount, `auth/` included: the login
+  /// is `{approle_mount}/login`. None: [DEFAULT_APPROLE_MOUNT].
+  pub approle_mount: Option<&'a str>,
+}
+
+impl<'a> VaultSettings<'a> {
+  pub fn of_secret_provider(
+    record: &'a SecretProviderRecord,
+  ) -> VaultSettings<'a> {
+    VaultSettings {
+      namespace: record.namespace.as_deref(),
+      kv_mount: record.kv_mount.as_deref(),
+      approle_mount: record.approle_mount.as_deref(),
+    }
+  }
+
+  pub fn of_key_provider(
+    record: &'a KeyProviderRecord,
+  ) -> VaultSettings<'a> {
+    VaultSettings {
+      namespace: record.namespace.as_deref(),
+      kv_mount: record.kv_mount.as_deref(),
+      approle_mount: record.approle_mount.as_deref(),
+    }
+  }
+}
+
 /// The remote named in transport errors (see [send_request]).
 const VAULT: &str = "Vault endpoint";
 
 /// Where a cached AppRole token was minted: the secret provider
-/// id, the (normalized) endpoint it logged in at and the role id.
-/// A token is only ever reused by a client of the same provider
-/// pointing at the same Vault with the same role: after an
+/// id, the (normalized) endpoint it logged in at, the namespace and
+/// AppRole mount of the login, and the role id. A token is only
+/// ever reused by a client of the same provider pointing at the
+/// same Vault, namespace and mount with the same role: after an
 /// endpoint move, a client built from the old record (an
 /// interpolation in flight across the update) can still log in at
 /// the old endpoint and cache that token after [forget_token] ran,
 /// and keyed by the provider id alone the next client of the moved
-/// provider would send the old Vault's token to the new endpoint.
+/// provider would send the old Vault's token to the new endpoint
+/// (or a token of another namespace, which Vault refuses there).
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct TokenKey {
   provider: String,
   endpoint: String,
+  namespace: Option<String>,
+  approle_mount: String,
   role_id: String,
 }
 
@@ -82,16 +148,28 @@ pub fn forget_token(provider_id: &str) {
 pub struct Vault {
   /// Server address, eg. `https://vault.example.com:8200`
   endpoint: String,
-  /// The KV v2 secrets engine mount, eg. `secret`.
+  /// The namespace sent with every request (see [VaultSettings]).
+  namespace: Option<String>,
+  /// The KV v2 secrets engine mount, eg. `secret`, or a nested one
+  /// configured as the provider's `kv_mount` (`teams/a`).
   mount: String,
+  /// Whether `mount` is the provider's `kv_mount` (else the first
+  /// segment of `path`), for the errors' advice.
+  kv_mount: bool,
   /// The location under the mount: the map secret (Map mode) or
   /// the folder names are read under (Path mode, may be empty).
   location: String,
+  /// The configured path (slashes trimmed): the location, with the
+  /// mount as its first segment unless `kv_mount` is set. What a
+  /// Vault key stores as its location ([Vault::kv_location]).
+  path: String,
+  /// The AppRole auth method's mount, `auth/` included.
+  approle_mount: String,
   /// The Vault token (token auth) or the AppRole secret id (when
   /// `role_id` is set).
   credential: ProviderCredential,
   /// AppRole role id. When set, the client logs in through
-  /// `auth/approle/login` instead of using a static token.
+  /// `{approle_mount}/login` instead of using a static token.
   role_id: Option<String>,
   /// The token used for calls when AppRole tokens are not shared
   /// (static token clients, and AppRole clients without a
@@ -116,11 +194,12 @@ impl Vault {
     path: &str,
     credential: ProviderCredential,
   ) -> mogh_error::anyhow::Result<Vault> {
-    let mut vault = Vault::new(
+    let mut vault = Vault::with_settings(
       &record.endpoint,
       path,
       credential,
       record.credential_id.clone(),
+      VaultSettings::of_secret_provider(record),
     )?;
     vault.token_cache_key = Some(record.id.0.clone());
     Ok(vault)
@@ -145,32 +224,66 @@ impl Vault {
     kv_location: &str,
     credential: Option<crate::clients::KeyCredential>,
   ) -> mogh_error::anyhow::Result<Vault> {
-    Vault::new(
+    Vault::with_settings(
       &provider.endpoint,
       kv_location,
       crate::clients::key_provider_token(provider, credential)?,
       provider.credential_id.clone(),
+      VaultSettings::of_key_provider(provider),
     )
   }
 
+  /// A client with the default [VaultSettings] (the tests'; the
+  /// providers' clients take their record's, see
+  /// [Vault::from_provider] / [Vault::from_key_provider]).
+  #[cfg(test)]
   pub fn new(
     endpoint: &str,
     kv_path: &str,
     credential: ProviderCredential,
     role_id: Option<String>,
   ) -> mogh_error::anyhow::Result<Vault> {
+    Vault::with_settings(
+      endpoint,
+      kv_path,
+      credential,
+      role_id,
+      VaultSettings::default(),
+    )
+  }
+
+  /// `kv_path` is the location under the configured `kv_mount`, or
+  /// with none the mount and the location (`mount/sub/path`).
+  pub fn with_settings(
+    endpoint: &str,
+    kv_path: &str,
+    credential: ProviderCredential,
+    role_id: Option<String>,
+    settings: VaultSettings<'_>,
+  ) -> mogh_error::anyhow::Result<Vault> {
     // An empty path is allowed for auth-only probes, which read
     // no secret (mapping validation keeps KV accesses off such
     // clients).
     let path = kv_path.trim_matches('/');
-    let (mount, location) = match path.split_once('/') {
-      Some((mount, location)) => (mount, location),
-      None => (path, ""),
+    let (mount, location) = match settings.kv_mount {
+      Some(mount) => (mount.trim_matches('/'), path),
+      None => match path.split_once('/') {
+        Some((mount, location)) => (mount, location),
+        None => (path, ""),
+      },
     };
     Ok(Vault {
       endpoint: endpoint.trim_end_matches('/').to_string(),
+      namespace: settings.namespace.map(str::to_string),
       mount: mount.to_string(),
+      kv_mount: settings.kv_mount.is_some(),
       location: location.to_string(),
+      path: path.to_string(),
+      approle_mount: settings
+        .approle_mount
+        .unwrap_or(DEFAULT_APPROLE_MOUNT)
+        .trim_matches('/')
+        .to_string(),
       credential,
       role_id: role_id.filter(|role_id| !role_id.trim().is_empty()),
       token: tokio::sync::OnceCell::new(),
@@ -179,12 +292,21 @@ impl Vault {
   }
 
   /// The KV location the client points at, as stored on Vault
-  /// kind encryption key records.
+  /// kind encryption key records: the configured path (under the
+  /// provider's `kv_mount` when it has one).
   pub fn kv_location(&self) -> String {
-    if self.location.is_empty() {
-      self.mount.clone()
+    self.path.clone()
+  }
+
+  /// How a location is written, for the errors' advice.
+  fn location_form(&self) -> String {
+    if self.kv_mount {
+      format!(
+        "`sub/path` under the provider's `kv_mount` '{}'",
+        self.mount
+      )
     } else {
-      format!("{}/{}", self.mount, self.location)
+      String::from("`mount/sub/path`")
     }
   }
 
@@ -196,7 +318,8 @@ impl Vault {
   {
     if self.location.is_empty() {
       return Err(anyhow!(
-        "Vault Map mode 'path' needs the full location of the map secret (`mount/sub/path`)"
+        "Vault Map mode 'path' needs the full location of the map secret ({})",
+        self.location_form()
       ));
     }
     self
@@ -230,6 +353,12 @@ impl Vault {
     section: &str,
     name: Option<&str>,
   ) -> mogh_error::anyhow::Result<reqwest::Url> {
+    if self.mount.is_empty() {
+      return Err(anyhow!(
+        "Vault KV access needs a mount: set the provider's \
+        'kv_mount', or name the mount as the path's first segment"
+      ));
+    }
     let location = format!(
       "{}/v1/{}/{section}/{}",
       self.endpoint, self.mount, self.location
@@ -241,8 +370,7 @@ impl Vault {
     if !valid_path_mode_name(name) {
       return Err(anyhow!(
         "Invalid Vault secret name {name:?}: names must not \
-        contain empty, '.' or '..' path components, '%', '?', '#', \
-        '\\' or control characters"
+        contain {PATH_RULE}"
       ));
     }
     url_with_segments(&location, name.split('/'))
@@ -277,15 +405,38 @@ impl Vault {
     Ok(split_path_names(&listed, mapping_name).0)
   }
 
-  /// The Path mode remote state: each listed name's KV metadata
-  /// (see [Vault::read_kv_metadata]), at most [FAN_OUT] reads in
-  /// flight. Names whose secret disappeared between the listing
-  /// and the read are left out.
+  /// The Path mode remote state: the KV metadata (see
+  /// [Vault::read_kv_metadata]) of every secret under the
+  /// configured location, nested ones included, at most [FAN_OUT]
+  /// reads in flight. Names whose secret disappeared between the
+  /// listing and the read are left out.
+  ///
+  /// A placeholder may name a nested secret (`[[db/password]]`,
+  /// see [valid_path_mode_name]), and the state must change
+  /// whenever a value the mapping can serve does: a rotated nested
+  /// secret has to move the environments' fingerprint, which a
+  /// device compares before it refetches (C5-13, decision D19). So
+  /// the location's folders are walked ([Vault::path_state_names]),
+  /// bounded like the synced tree walks: [MAX_WALK_NODES] entries
+  /// listed, [MAX_WALK_DEPTH] folders deep, [MAX_WALK_PATH_BYTES]
+  /// of names. A location past a bound fails the state, and with it
+  /// makes the fingerprint volatile (the devices read in full)
+  /// rather than vouch for names it did not cover. The enumeration
+  /// ([Vault::path_mode_names]) stays the location's own names.
   pub async fn path_states(
     &self,
     mapping_name: &str,
   ) -> mogh_error::anyhow::Result<Vec<(String, String)>> {
-    let names = self.path_mode_names(mapping_name).await?;
+    let names = self
+      .path_state_names(
+        mapping_name,
+        WalkBounds {
+          entries: MAX_WALK_NODES,
+          depth: MAX_WALK_DEPTH,
+          path_bytes: MAX_WALK_PATH_BYTES,
+        },
+      )
+      .await?;
     // Collected before streaming: a lazily mapped iterator leaves
     // the future type higher-ranked over the name borrow, which
     // the spawned callers cannot prove Send.
@@ -359,7 +510,8 @@ impl Vault {
   ) -> mogh_error::anyhow::Result<bool> {
     if self.location.is_empty() {
       return Err(anyhow!(
-        "Vault encryption key 'path' needs the full location of the key secret (`mount/sub/path`)"
+        "Vault encryption key 'path' needs the full location of the key secret ({})",
+        self.location_form()
       ));
     }
     let response = self
@@ -408,33 +560,109 @@ impl Vault {
 
   /// The names directly under the configured location, from a KV
   /// v2 metadata LIST (no secret data is read). Folder entries
-  /// (trailing `/`) are skipped: Path mode names never nest.
-  /// Empty when the location does not exist. The token needs the
-  /// `list` capability on `{mount}/metadata/...`.
+  /// (trailing `/`) are skipped: the enumeration (the env file
+  /// export) serves the location's own names. Empty when the
+  /// location does not exist. The token needs the `list`
+  /// capability on `{mount}/metadata/...`.
   pub async fn list_names(
     &self,
   ) -> mogh_error::anyhow::Result<Vec<String>> {
-    let mut url = self.kv_url("metadata", None)?;
-    url.set_query(Some("list=true"));
-    let response = self.send(reqwest::Method::GET, url, None).await?;
-    let Some(res) = found_json::<ListKvResponse>(
-      response,
-      "Vault list KV names failed",
-      "Failed to parse Vault KV list response",
-      PAYLOAD_CAP,
-    )
-    .await?
-    else {
-      return Ok(Vec::new());
-    };
     Ok(
-      res
-        .data
-        .keys
+      self
+        .list_keys(None)
+        .await?
         .into_iter()
         .filter(|key| !key.ends_with('/'))
         .collect(),
     )
+  }
+
+  /// The keys a KV v2 metadata LIST answers for the configured
+  /// location, or a `folder` under it (a valid Path mode name):
+  /// names, and folders with their trailing `/`. Empty when there
+  /// is nothing there.
+  async fn list_keys(
+    &self,
+    folder: Option<&str>,
+  ) -> mogh_error::anyhow::Result<Vec<String>> {
+    let mut url = self.kv_url("metadata", folder)?;
+    url.set_query(Some("list=true"));
+    let response = self.send(reqwest::Method::GET, url, None).await?;
+    Ok(
+      found_json::<ListKvResponse>(
+        response,
+        "Vault list KV names failed",
+        "Failed to parse Vault KV list response",
+        PAYLOAD_CAP,
+      )
+      .await?
+      .map(|res| res.data.keys)
+      .unwrap_or_default(),
+    )
+  }
+
+  /// Every name a placeholder can read under the configured
+  /// location, a nested one by its path under it (`db/password`),
+  /// for [Vault::path_states]: the location listed, then each
+  /// folder it holds, breadth first, within `bounds` (past one, an
+  /// error saying which). A folder whose path no placeholder could
+  /// name ([valid_path_mode_name]) is not walked, and the names are
+  /// filtered like a request batch ([split_path_names]): what
+  /// cannot be read needs no state.
+  async fn path_state_names(
+    &self,
+    mapping_name: &str,
+    bounds: WalkBounds,
+  ) -> mogh_error::anyhow::Result<Vec<String>> {
+    let mut names = Vec::new();
+    // A folder's path under the location ("" for the location)
+    // and its depth.
+    let mut folders =
+      std::collections::VecDeque::from([(String::new(), 0usize)]);
+    let (mut listed, mut path_bytes) = (0usize, 0usize);
+    while let Some((folder, depth)) = folders.pop_front() {
+      let keys = self
+        .list_keys((!folder.is_empty()).then_some(folder.as_str()))
+        .await?;
+      listed += keys.len();
+      if listed > bounds.entries {
+        return Err(anyhow!(
+          "Vault location holds more than {} entries: its nested \
+          secrets are not tracked",
+          bounds.entries
+        ));
+      }
+      for key in keys {
+        let path = if folder.is_empty() {
+          key
+        } else {
+          format!("{folder}/{key}")
+        };
+        path_bytes += path.len();
+        if path_bytes > bounds.path_bytes {
+          return Err(anyhow!(
+            "Vault location's names add up to more than {} bytes: \
+            its nested secrets are not tracked",
+            bounds.path_bytes
+          ));
+        }
+        match path.strip_suffix('/') {
+          Some(nested) if valid_path_mode_name(nested) => {
+            if depth + 1 > bounds.depth {
+              return Err(anyhow!(
+                "Vault location is deeper than {} folders: its \
+                nested secrets are not tracked",
+                bounds.depth
+              ));
+            }
+            folders.push_back((nested.to_string(), depth + 1));
+          }
+          Some(_) => {}
+          None => names.push(path),
+        }
+      }
+    }
+    Ok(split_path_names(&names, mapping_name).0)
   }
 
   /// The KV v2 metadata of a Path mode name's secret (or, with
@@ -529,12 +757,14 @@ impl Vault {
   ) -> mogh_error::anyhow::Result<reqwest::Response> {
     let client = http_client("Vault")?;
     let token = self.token().await?;
+    let namespace = self.namespace.as_deref();
     let response = dispatch(
       &client,
       method.clone(),
       &url,
       body,
       token.expose_secret(),
+      namespace,
     )
     .await?;
     if response.status() == reqwest::StatusCode::FORBIDDEN
@@ -550,6 +780,7 @@ impl Vault {
         &url,
         body,
         token.expose_secret(),
+        namespace,
       )
       .await;
     }
@@ -563,6 +794,8 @@ impl Vault {
     Some(TokenKey {
       provider: self.token_cache_key.clone()?,
       endpoint: self.endpoint.clone(),
+      namespace: self.namespace.clone(),
+      approle_mount: self.approle_mount.clone(),
       role_id: self.role_id.clone()?,
     })
   }
@@ -628,8 +861,9 @@ impl Vault {
     Ok(self.approle_login().await?.0)
   }
 
-  /// Log in through `auth/approle/login`: the client token and its
-  /// lease duration in seconds (0 when it has none).
+  /// Log in through `{approle_mount}/login` (`auth/approle/login`
+  /// by default), in the namespace: the client token and its lease
+  /// duration in seconds (0 when it has none).
   async fn approle_login(
     &self,
   ) -> mogh_error::anyhow::Result<(SecretString, u64)> {
@@ -642,13 +876,20 @@ impl Vault {
       .value()
       .await
       .context("Failed to read Vault AppRole secret id")?;
+    let mut request = http_client("Vault")?
+      .post(format!(
+        "{}/v1/{}/login",
+        self.endpoint, self.approle_mount
+      ))
+      .json(&json!({
+        "role_id": role_id,
+        "secret_id": secret_id.expose_secret(),
+      }));
+    if let Some(namespace) = &self.namespace {
+      request = request.header(NAMESPACE_HEADER, namespace);
+    }
     let res: ApproleLoginResponse = send_json(
-      http_client("Vault")?
-        .post(format!("{}/v1/auth/approle/login", self.endpoint))
-        .json(&json!({
-          "role_id": role_id,
-          "secret_id": secret_id.expose_secret(),
-        })),
+      request,
       VAULT,
       "Vault AppRole login failed",
       "Failed to parse Vault AppRole login response",
@@ -695,6 +936,12 @@ fn split_path_names(
   (valid, invalid)
 }
 
+/// What [valid_path_mode_name] refuses, for every message naming the
+/// rule (a Path mode name, a mapping's path, a Vault key's location),
+/// so none lists less than it refuses.
+pub const PATH_RULE: &str = "empty, '.' or '..' path components, \
+  '%', '?', '#', '\\' or control characters";
+
 /// Whether a Path mode secret name may be interpolated into a KV
 /// path under the mapping's location.
 ///
@@ -717,8 +964,9 @@ fn split_path_names(
 ///
 /// Every '/'-separated component must be non-empty and be neither
 /// "." nor ".." — nesting itself is fine (`ok/sub` is a legitimate
-/// KV path), Path mode simply never *enumerates* nested names
-/// (see [Vault::list_names]).
+/// KV path): Path mode never *enumerates* nested names (see
+/// [Vault::list_names]), but its remote state covers them (see
+/// [Vault::path_states]).
 pub fn valid_path_mode_name(name: &str) -> bool {
   !name.is_empty()
     && !name.contains(['%', '?', '#', '\\'])
@@ -734,10 +982,14 @@ async fn dispatch(
   url: &reqwest::Url,
   body: Option<&serde_json::Value>,
   token: &str,
+  namespace: Option<&str>,
 ) -> mogh_error::anyhow::Result<reqwest::Response> {
   let mut request = client
     .request(method, url.clone())
     .header(TOKEN_HEADER, token);
+  if let Some(namespace) = namespace {
+    request = request.header(NAMESPACE_HEADER, namespace);
+  }
   if let Some(body) = body {
     request = request.json(body);
   }
@@ -818,15 +1070,13 @@ mod tests {
   use super::*;
 
   fn test_vault(location: &str) -> Vault {
-    Vault {
-      endpoint: String::from("https://vault.example.com:8200"),
-      mount: "secret".into(),
-      location: location.into(),
-      credential: ProviderCredential::Inline("token".into()),
-      role_id: None,
-      token: Default::default(),
-      token_cache_key: None,
-    }
+    Vault::new(
+      "https://vault.example.com:8200",
+      &format!("secret/{location}"),
+      ProviderCredential::Inline("token".into()),
+      None,
+    )
+    .unwrap()
   }
 
   #[test]
@@ -866,6 +1116,236 @@ mod tests {
     );
     // A name that would escape the location never becomes a url.
     assert!(path("sub", "data", Some("../x")).is_err());
+  }
+
+  /// A provider's `kv_mount` (D18) takes the whole path as the
+  /// location under it, a nested mount included; without one the
+  /// path's first segment is the mount, and no mount at all is no
+  /// url.
+  #[test]
+  fn kv_urls_under_a_configured_mount() {
+    let path = |kv_path: &str,
+                kv_mount: Option<&str>,
+                section: &str,
+                name: Option<&str>| {
+      Vault::with_settings(
+        "https://vault.example.com:8200",
+        kv_path,
+        ProviderCredential::Inline("token".into()),
+        None,
+        VaultSettings {
+          kv_mount,
+          ..Default::default()
+        },
+      )
+      .unwrap()
+      .kv_url(section, name)
+      .map(|url| url.path().to_string())
+    };
+    assert_eq!(
+      path("app", Some("teams/a"), "data", None).unwrap(),
+      "/v1/teams/a/data/app"
+    );
+    assert_eq!(
+      path("/app/sub/", Some("teams/a"), "data", Some("db/pw"))
+        .unwrap(),
+      "/v1/teams/a/data/app/sub/db/pw"
+    );
+    assert_eq!(
+      path("", Some("teams/a"), "metadata", None).unwrap(),
+      "/v1/teams/a/metadata/"
+    );
+    assert_eq!(
+      path("teams/a", None, "data", None).unwrap(),
+      "/v1/teams/data/a"
+    );
+    assert!(path("", None, "data", Some("x")).is_err());
+    // The stored location of a key: the path as configured.
+    for (kv_path, kv_mount) in
+      [("app/key", Some("teams/a")), ("secret/app/key", None)]
+    {
+      let vault = Vault::with_settings(
+        "https://vault.example.com:8200",
+        &format!("/{kv_path}/"),
+        ProviderCredential::Inline("token".into()),
+        None,
+        VaultSettings {
+          kv_mount,
+          ..Default::default()
+        },
+      )
+      .unwrap();
+      assert_eq!(vault.kv_location(), kv_path);
+    }
+  }
+
+  /// D19 (C5-13): a Path mode state walks the location's folders,
+  /// breadth first, a nested name by its path under the location;
+  /// a folder no placeholder can name is not walked; past a bound
+  /// the walk fails, naming the bound (the fingerprint then turns
+  /// volatile).
+  #[tokio::test]
+  async fn path_state_walks_are_bounded() {
+    use crate::db::tests::cicada_mock::MockCore;
+    use axum::http::StatusCode;
+    let mock = MockCore::start().await;
+    let vault = Vault::new(
+      &mock.endpoint(),
+      "secret/app",
+      ProviderCredential::Inline("hvs.token".into()),
+      None,
+    )
+    .unwrap();
+    let script = || {
+      for (path, keys) in [
+        ("/v1/secret/metadata/app", r#"["A", "db/", "a%b/"]"#),
+        ("/v1/secret/metadata/app/db", r#"["password", "x/"]"#),
+        ("/v1/secret/metadata/app/db/x", r#"["y"]"#),
+      ] {
+        mock.script(
+          path,
+          StatusCode::OK,
+          &format!(r#"{{"data": {{"keys": {keys}}}}}"#),
+        );
+      }
+    };
+    let walk = |entries, depth, path_bytes| {
+      vault.path_state_names(
+        "m",
+        WalkBounds {
+          entries,
+          depth,
+          path_bytes,
+        },
+      )
+    };
+
+    script();
+    let mut names = walk(100, 2, 1 << 20).await.unwrap();
+    names.sort();
+    assert_eq!(names, ["A", "db/password", "db/x/y"]);
+    // Never listed: the folder no placeholder could name.
+    assert!(
+      mock
+        .seen()
+        .iter()
+        .all(|request| !request.path.contains("a%25b"))
+    );
+
+    for (bounds, refused) in [
+      ((100, 1, 1 << 20), "deeper than 1 folders"),
+      ((4, 2, 1 << 20), "more than 4 entries"),
+      ((100, 2, 8), "more than 8 bytes"),
+    ] {
+      script();
+      let error = format!(
+        "{:#}",
+        walk(bounds.0, bounds.1, bounds.2).await.unwrap_err()
+      );
+      assert!(error.contains(refused), "{error}");
+    }
+  }
+
+  /// D18 (C5-6): a namespaced Vault with nested mounts (HCP Vault
+  /// Dedicated serves under the `admin` namespace; here a KV v2
+  /// engine at `teams/a` and an AppRole method at
+  /// `auth/team-approle`). Every request carries
+  /// `X-Vault-Namespace`, the AppRole login included; the KV urls
+  /// are under the configured mount, and the login goes to the
+  /// configured auth mount. A client without settings sends no
+  /// namespace and logs in at `auth/approle`.
+  #[tokio::test]
+  async fn namespaced_vaults_with_nested_mounts() {
+    use crate::db::tests::cicada_mock::MockCore;
+    use axum::http::StatusCode;
+    let mock = MockCore::start().await;
+    let ok = |path: &str, body: &str| {
+      mock.script(path, StatusCode::OK, body);
+    };
+    ok(
+      "/v1/auth/team-approle/login",
+      r#"{"auth": {"client_token": "hvs.ns", "lease_duration": 60}}"#,
+    );
+    ok(
+      "/v1/teams/a/data/app/db/password",
+      r#"{"data": {"data": {"value": "nested"}}}"#,
+    );
+    ok("/v1/teams/a/data/app", r#"{"data": {"data": {"A": "1"}}}"#);
+    ok(
+      "/v1/teams/a/metadata/app",
+      r#"{"data": {"keys": ["A", "db/"]}}"#,
+    );
+    ok("/v1/auth/token/lookup-self", r#"{"data": {}}"#);
+    let vault = Vault::with_settings(
+      &mock.endpoint(),
+      "app",
+      ProviderCredential::Inline("secret-id".into()),
+      Some(String::from("role")),
+      VaultSettings {
+        namespace: Some("admin/team-a"),
+        kv_mount: Some("teams/a"),
+        approle_mount: Some("auth/team-approle"),
+      },
+    )
+    .unwrap();
+    let value = vault
+      .fetch_value("db/password", DEFAULT_FIELD)
+      .await
+      .unwrap();
+    assert_eq!(value.as_deref().map(String::as_str), Some("nested"));
+    let map = vault.fetch_map().await.unwrap();
+    assert_eq!(map["A"].as_str(), "1");
+    assert_eq!(vault.list_names().await.unwrap(), ["A"]);
+    vault.probe().await.unwrap();
+
+    let seen = mock.seen();
+    assert_eq!(seen.len(), 5, "{seen:#?}");
+    for request in &seen {
+      assert_eq!(
+        request.header("x-vault-namespace"),
+        Some("admin/team-a"),
+        "{} {}",
+        request.method,
+        request.path
+      );
+    }
+    assert_eq!(mock.seen_at("/v1/auth/team-approle/login").len(), 1);
+    assert_eq!(
+      mock.seen_at("/v1/teams/a/data/app/db/password")[0]
+        .header("x-vault-token"),
+      Some("hvs.ns")
+    );
+
+    // The defaults: no namespace, the login at `auth/approle`.
+    let defaults = MockCore::start().await;
+    defaults.script(
+      "/v1/auth/approle/login",
+      StatusCode::OK,
+      r#"{"auth": {"client_token": "hvs.root"}}"#,
+    );
+    defaults.script(
+      "/v1/auth/token/lookup-self",
+      StatusCode::OK,
+      "{}",
+    );
+    Vault::new(
+      &defaults.endpoint(),
+      "secret/app",
+      ProviderCredential::Inline("secret-id".into()),
+      Some(String::from("role")),
+    )
+    .unwrap()
+    .probe()
+    .await
+    .unwrap();
+    let seen = defaults.seen();
+    assert_eq!(
+      seen.iter().map(|r| r.path.as_str()).collect::<Vec<_>>(),
+      ["/v1/auth/approle/login", "/v1/auth/token/lookup-self"]
+    );
+    assert!(
+      seen.iter().all(|r| r.header("x-vault-namespace").is_none())
+    );
   }
 
   /// Whatever a name holds, the url it is read at stays under the
@@ -1207,14 +1687,16 @@ mod tests {
 
   #[tokio::test]
   async fn token_reuse_is_per_provider_and_forgettable() {
-    let vault = |key: Option<&str>, role_id: Option<&str>| Vault {
-      endpoint: String::new(),
-      mount: "secret".into(),
-      location: String::new(),
-      credential: ProviderCredential::Inline("secret-id".into()),
-      role_id: role_id.map(str::to_string),
-      token: Default::default(),
-      token_cache_key: key.map(str::to_string),
+    let vault = |key: Option<&str>, role_id: Option<&str>| {
+      let mut vault = Vault::new(
+        "",
+        "secret",
+        ProviderCredential::Inline("secret-id".into()),
+        role_id.map(str::to_string),
+      )
+      .unwrap();
+      vault.token_cache_key = key.map(str::to_string);
+      vault
     };
     // Static token clients and clients without a cache key never
     // share.
@@ -1244,6 +1726,51 @@ mod tests {
     assert!(
       !APPROLE_TOKENS.any(|key| key.provider == "test-provider")
     );
+  }
+
+  /// An AppRole login answering a lease no clock can hold (a
+  /// hostile or broken Vault, or anything on the path of a plain
+  /// http endpoint) is reused for a capped lease: the read goes
+  /// through, the login's task never panics.
+  #[tokio::test]
+  async fn absurd_leases_never_panic_the_login() {
+    use crate::db::tests::cicada_mock::MockCore;
+    let vault_mock = MockCore::start().await;
+    vault_mock.script(
+      "/v1/auth/approle/login",
+      axum::http::StatusCode::OK,
+      r#"{"auth": {"client_token": "hvs.leased", "lease_duration": 18446744073709551615}}"#,
+    );
+    vault_mock.script(
+      "/v1/secret/data/team-a/x",
+      axum::http::StatusCode::OK,
+      r#"{"data": {"data": {"value": "read"}}}"#,
+    );
+    let mut vault = Vault::new(
+      &vault_mock.endpoint(),
+      "secret/team-a",
+      ProviderCredential::Inline("secret-id".into()),
+      Some(String::from("role")),
+    )
+    .unwrap();
+    vault.token_cache_key = Some(String::from("leased-provider"));
+    let value = vault.fetch_value("x", DEFAULT_FIELD).await.unwrap();
+    assert_eq!(value.as_deref().map(String::as_str), Some("read"));
+    let read = vault_mock.seen_at("/v1/secret/data/team-a/x");
+    assert_eq!(read[0].header("x-vault-token"), Some("hvs.leased"));
+    // Cached for the capped lease.
+    let expires_at = token_slot(&vault)
+      .unwrap()
+      .lock()
+      .await
+      .as_ref()
+      .and_then(|token| token.expires_at)
+      .expect("cached with an expiry");
+    assert!(
+      expires_at.saturating_duration_since(std::time::Instant::now())
+        <= crate::clients::MAX_TOKEN_LEASE
+    );
+    forget_token("leased-provider");
   }
 
   /// A token is bound to where it was minted: a client of the same
@@ -1279,12 +1806,46 @@ mod tests {
     );
     // The moved provider's client has its own, empty slot: it
     // would log in at its own endpoint, never reuse the old token.
+    // So has one logging in another namespace or at another AppRole
+    // mount (D18): Vault refuses a token outside its namespace.
+    let configured = |settings: VaultSettings<'_>| {
+      let mut vault = Vault::with_settings(
+        "https://old.example",
+        "secret",
+        ProviderCredential::Inline("secret-id".into()),
+        Some(String::from("r")),
+        settings,
+      )
+      .unwrap();
+      vault.token_cache_key = Some(String::from("moved-provider"));
+      vault
+    };
     for other in [
       vault("https://new.example", "r"),
       vault("https://old.example", "r2"),
+      configured(VaultSettings {
+        namespace: Some("admin"),
+        ..Default::default()
+      }),
+      configured(VaultSettings {
+        approle_mount: Some("auth/other-approle"),
+        ..Default::default()
+      }),
     ] {
       assert!(token_slot(&other).unwrap().lock().await.is_none());
     }
+    // Spelled out, the default AppRole mount is the same slot.
+    assert_eq!(
+      configured(VaultSettings {
+        approle_mount: Some(DEFAULT_APPROLE_MOUNT),
+        ..Default::default()
+      })
+      .token()
+      .await
+      .unwrap()
+      .expose_secret(),
+      "old-token"
+    );
     forget_token("moved-provider");
     assert!(
       !APPROLE_TOKENS.any(|key| key.provider == "moved-provider")

@@ -138,9 +138,25 @@ pub fn is_not_initialized(e: &mogh_error::Error) -> bool {
 
 /// The key, loaded for a write about to use it (adopt it as an
 /// entity-wide key, encrypt under it, rotate onto it): the one
-/// "key usable" check, [EncryptionKeys::get_or_insert] answering
-/// with the status of why it is not, the underlying reason kept in
-/// the message ("Encryption key is not usable: ..."):
+/// "key usable" check. A key that is not usable answers with the
+/// status of why ([load_error_status], which every load of a key
+/// answers with), the underlying reason kept in the message
+/// ("Encryption key is not usable: ...").
+pub async fn usable_encryption_key(
+  id: &str,
+) -> mogh_error::Result<LoadedKey> {
+  encryption_keys().get_or_insert(id).await.map_err(|e| {
+    e.error
+      .context("Encryption key is not usable")
+      .status_code(e.status)
+  })
+}
+
+/// The status of a key that failed to load, the one mapping of
+/// "why the key is not usable" ([EncryptionKeys::get_or_insert]
+/// answers every failure with it, so every load does: a write
+/// adopting or encrypting under the key, a decrypt, a rotation, the
+/// kms api):
 /// - 409 when the key is archived (restore it first) or awaits
 ///   initialization (a Memory key, or an External key whose
 ///   provider chain ends at one: initialize it), or another load of
@@ -150,23 +166,15 @@ pub fn is_not_initialized(e: &mogh_error::Error) -> bool {
 ///   material fails verification;
 /// - 400 for a key that does not exist (a reference naming no
 ///   resource), or a malformed id.
-pub async fn usable_encryption_key(
-  id: &str,
-) -> mogh_error::Result<LoadedKey> {
-  encryption_keys().get_or_insert(id).await.map_err(|e| {
-    let status = if is_not_initialized(&e) {
-      StatusCode::CONFLICT
-    } else {
-      match e.status {
-        StatusCode::CONFLICT | StatusCode::BAD_REQUEST => e.status,
-        StatusCode::NOT_FOUND => StatusCode::BAD_REQUEST,
-        _ => StatusCode::SERVICE_UNAVAILABLE,
-      }
-    };
-    e.error
-      .context("Encryption key is not usable")
-      .status_code(status)
-  })
+pub fn load_error_status(e: &mogh_error::Error) -> StatusCode {
+  if is_not_initialized(e) {
+    return StatusCode::CONFLICT;
+  }
+  match e.status {
+    StatusCode::CONFLICT | StatusCode::BAD_REQUEST => e.status,
+    StatusCode::NOT_FOUND => StatusCode::BAD_REQUEST,
+    _ => StatusCode::SERVICE_UNAVAILABLE,
+  }
 }
 
 /// How long a failed remote key load is remembered: every decrypt
@@ -175,36 +183,37 @@ pub async fn usable_encryption_key(
 /// cost one round trip per row).
 const FAILURE_TTL: Duration = Duration::from_secs(5);
 
-/// Decodes base64url encoded master key material as people supply
-/// it: in a request field (a created or initialized key), a Disk
-/// key file, or a remote store holding the key. Both the padded
-/// (44 characters, what Cicada hands out) and the unpadded (43)
-/// form of a 32 byte key are accepted, and surrounding whitespace
-/// is ignored. Anything else is refused with a message naming what
-/// is expected, never echoing the input.
-pub fn decode_master_key(
-  encoded: &str,
+/// Reads the key in a Disk key file, off the async runtime:
+/// [Key::read_file], which reads into a buffer wiped on drop and
+/// decodes it as [Key::decode] does (base64url or base64, padded or
+/// not, whitespace around it ignored). Errors name the path, never
+/// the contents, and keep the [std::io::Error] of a failed read
+/// ([key_file_unreadable]).
+pub async fn read_key_file(
+  path: &str,
 ) -> mogh_error::anyhow::Result<Key> {
-  const EXPECTED: &str =
-    "Expected a 32 byte key, base64url encoded (padded or unpadded)";
-  let encoded = encoded.trim();
-  // Normalize to the padded form the decoder expects. Sized up
-  // front: a reallocation would leave a copy of the material
-  // behind in the freed buffer.
-  let mut padded =
-    Zeroizing::new(String::with_capacity(encoded.len() + 3));
-  padded.push_str(encoded);
-  while !padded.len().is_multiple_of(4) {
-    padded.push('=');
+  let path = path.to_string();
+  tokio::task::spawn_blocking(move || Key::read_file(&path))
+    .await
+    .context("Failed to read key file")?
+}
+
+/// Whether [read_key_file] failed to read the file (rather than
+/// found no key in it).
+fn key_file_unreadable(e: &mogh_error::anyhow::Error) -> bool {
+  e.downcast_ref::<std::io::Error>().is_some()
+}
+
+/// A key file [read_key_file] refused, as the api answers it: one
+/// which could not be read keeps its error (500), one holding no key
+/// is the caller's to fix (400).
+fn key_file_error(e: mogh_error::anyhow::Error) -> mogh_error::Error {
+  if key_file_unreadable(&e) {
+    e.into()
+  } else {
+    e.context("The key file at path does not hold a key")
+      .status_code(StatusCode::BAD_REQUEST)
   }
-  let decoded = Zeroizing::new(
-    BASE64URL
-      .decode(padded.as_bytes())
-      .map_err(|e| anyhow!("{EXPECTED}: {e}"))?,
-  );
-  Key::from_slice(&decoded).with_context(|| {
-    format!("{EXPECTED}, got {} bytes", decoded.len())
-  })
 }
 
 /// The api's cipher choice as the encryption crate's.
@@ -240,13 +249,27 @@ pub struct EncryptionKeys {
   /// load (single flight) instead of each fetching and unwrapping
   /// it.
   loads: DashMap<String, Arc<Mutex<()>>>,
-  /// Recent remote load failures (when, message), see
+  /// Recent remote load failures (when, message, status), see
   /// [FAILURE_TTL].
-  failures: DashMap<String, (Instant, String)>,
+  failures: DashMap<String, (Instant, String, StatusCode)>,
 }
 
 impl EncryptionKeys {
+  /// The key, loaded on first use (and kept). A key failing to load
+  /// answers with the status of why it is not usable
+  /// ([load_error_status]): every caller maps a failure the same
+  /// way, whatever it goes on to do with the key.
   pub async fn get_or_insert(
+    &self,
+    id: &str,
+  ) -> mogh_error::Result<LoadedKey> {
+    self.get_or_load(id).await.map_err(|mut e| {
+      e.status = load_error_status(&e);
+      e
+    })
+  }
+
+  async fn get_or_load(
     &self,
     id: &str,
   ) -> mogh_error::Result<LoadedKey> {
@@ -281,7 +304,7 @@ impl EncryptionKeys {
       return Ok(key);
     }
     if let Some(failure) = self.failures.get(id) {
-      let (at, message) = failure.value();
+      let (at, message, status) = failure.value();
       if at.elapsed() < FAILURE_TTL {
         return Err(
           anyhow!("{message}")
@@ -291,7 +314,7 @@ impl EncryptionKeys {
               at.elapsed().as_secs(),
               FAILURE_TTL.as_secs()
             ))
-            .into(),
+            .status_code(*status),
         );
       }
     }
@@ -345,7 +368,7 @@ impl EncryptionKeys {
 
   async fn load(&self, id: &str) -> mogh_error::Result<LoadedKey> {
     // Keeping the status: an unknown key is a 404 (a malformed id
-    // a 400), which [usable_encryption_key] tells apart from a key
+    // a 400), which [load_error_status] tells apart from a key
     // failing to load.
     let encryption_key =
       query::encryption_key::get_encryption_key(id).await?;
@@ -401,7 +424,7 @@ impl EncryptionKeys {
         {
           self.failures.insert(
             id.to_string(),
-            (Instant::now(), format!("{:#}", e.error)),
+            (Instant::now(), format!("{:#}", e.error), e.status),
           );
         }
         Err(e)
@@ -454,20 +477,16 @@ async fn load_material(
         .path
         .as_deref()
         .context("Disk encryption key missing key file path")?;
-      let contents = Zeroizing::new(
-        tokio::fs::read_to_string(path)
-          .await
-          .context("Failed to read Disk encryption key file")?,
-      );
-      decode_master_key(&contents)
-        .context("Disk encryption key file does not hold a key")?
+      read_key_file(path)
+        .await
+        .context("Failed to load the Disk encryption key")?
     }
     EncryptionKeyKind::Database => {
       let key = encryption_key
         .key
         .as_deref()
         .context("Database encryption key missing stored key")?;
-      decode_master_key(key)?
+      Key::decode(key)?
     }
     EncryptionKeyKind::External => {
       let provider = key_provider_for(encryption_key).await?;
@@ -483,12 +502,10 @@ async fn load_material(
             .key
             .as_deref()
             .context("OvhKms encryption key missing wrapped key")?;
-          let raw = Zeroizing::new(
-            okms
-              .decrypt_datakey(wrapped)
-              .await
-              .context("Failed to unwrap OvhKms encryption key")?,
-          );
+          let raw = okms
+            .decrypt_datakey(wrapped)
+            .await
+            .context("Failed to unwrap OvhKms encryption key")?;
           Key::from_slice(&raw)
             .context("OVH KMS returned invalid master key length")?
         }
@@ -504,7 +521,7 @@ async fn load_material(
             .fetch_secret(secret_ref)
             .await
             .context("Failed to fetch Barbican encryption key")?;
-          decode_master_key(&contents)
+          Key::decode(&contents)
             .context("The Barbican secret does not hold a key")?
         }
         KeyProviderKind::Cicada => {
@@ -532,7 +549,7 @@ async fn load_material(
           // (create_external_key), decoded like every other kind.
           std::str::from_utf8(&contents)
             .ok()
-            .and_then(|text| decode_master_key(text).ok())
+            .and_then(|text| Key::decode(text).ok())
             .context("The Cicada blob does not hold a key")?
         }
         KeyProviderKind::Vault => {
@@ -550,7 +567,7 @@ async fn load_material(
             .context(
               "Vault holds no key secret at the stored KV location",
             )?;
-          decode_master_key(&contents).context(
+          Key::decode(&contents).context(
             "The Vault secret at the stored KV location does not hold a key",
           )?
         }
@@ -652,21 +669,30 @@ pub fn new_verification(
   Ok((BASE64URL.encode(&verification), encrypted))
 }
 
-/// An existing key store (a Disk key file, a remote location) is
-/// the source of truth: decode what it holds (400 when `what` does
-/// not hold a key) and refuse a provided key that differs (400).
-/// Returns the key with its encoding, as stored.
+/// An existing key store (a remote location) is the source of
+/// truth: decode what it holds (400 when `what` does not hold a
+/// key) and refuse a provided key that differs (400), see
+/// [adopt_key].
 pub fn adopt_existing_key(
   what: &str,
   existing: &str,
   provided: Option<&Key>,
 ) -> mogh_error::Result<(Key, Zeroizing<String>)> {
-  let encoded = Zeroizing::new(existing.trim().to_string());
-  let existing = decode_master_key(&encoded)
-    .with_context(|| {
-      format!("{what} does not hold a base64url encoded key")
-    })
+  let existing = Key::decode(existing)
+    .with_context(|| format!("{what} does not hold a key"))
     .status_code(StatusCode::BAD_REQUEST)?;
+  adopt_key(what, existing, provided)
+}
+
+/// An existing key (a Disk key file's, a remote location's) is the
+/// source of truth: a provided key that differs is refused (400).
+/// Returns the key with its encoding (base64url, padded: the form
+/// Cicada hands keys out in, whichever form the store holds).
+fn adopt_key(
+  what: &str,
+  existing: Key,
+  provided: Option<&Key>,
+) -> mogh_error::Result<(Key, Zeroizing<String>)> {
   if provided.is_some_and(|provided| *provided != existing) {
     return Err(
       anyhow!(
@@ -675,6 +701,7 @@ pub fn adopt_existing_key(
       .status_code(StatusCode::BAD_REQUEST),
     );
   }
+  let encoded = existing.to_base64url();
   Ok((existing, encoded))
 }
 
@@ -682,7 +709,7 @@ pub fn adopt_existing_key(
 pub struct KeyFile {
   /// The key the file holds, to verify against.
   pub key: Key,
-  /// Its encoding, as the file holds it.
+  /// Its encoding (base64url, padded).
   pub encoded: Zeroizing<String>,
   /// Whether this call created the file (else it adopted the key
   /// an existing file held).
@@ -703,10 +730,10 @@ pub async fn read_or_create_key_file(
   key: Key,
   provided: bool,
 ) -> mogh_error::Result<KeyFile> {
-  let adopt = |contents: Zeroizing<String>| {
-    adopt_existing_key(
+  let adopt = |existing: Key| {
+    adopt_key(
       "The key file at path",
-      &contents,
+      existing,
       provided.then_some(&key),
     )
     .map(|(key, encoded)| KeyFile {
@@ -715,86 +742,46 @@ pub async fn read_or_create_key_file(
       created: false,
     })
   };
-  match tokio::fs::read_to_string(path).await {
-    Ok(contents) => adopt(Zeroizing::new(contents)),
-    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+  match read_key_file(path).await {
+    Ok(existing) => adopt(existing),
+    Err(e)
+      if e.downcast_ref::<std::io::Error>().is_some_and(|e| {
+        e.kind() == std::io::ErrorKind::NotFound
+      }) =>
+    {
       let encoded = key.to_base64url();
-      match write_key_file(path, &encoded).await {
+      // Owner-only, never over an existing file (AlreadyExists),
+      // and complete or not at all: written beside the path, synced,
+      // then linked into place, its directory (and any it created)
+      // synced after.
+      match mogh_secret_file::write_new_async(
+        path,
+        encoded.as_bytes(),
+      )
+      .await
+      {
         Ok(()) => Ok(KeyFile {
           key,
           encoded,
           created: true,
         }),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-          let contents = tokio::fs::read_to_string(path)
-            .await
-            .context("Failed to read key file at path")?;
-          adopt(Zeroizing::new(contents))
+          adopt(read_key_file(path).await.map_err(key_file_error)?)
         }
+        // Rarely after the file is in place (its directory failed
+        // to sync): a retry then adopts it, which the error says.
         Err(e) => Err(
           mogh_error::anyhow::Error::from(e)
-            .context("Failed to create key file at path")
+            .context(
+              "Failed to create key file at path (if the file is \
+              there now, a retry adopts it)",
+            )
             .into(),
         ),
       }
     }
-    Err(e) => Err(
-      mogh_error::anyhow::Error::from(e)
-        .context("Failed to read key file at path")
-        .into(),
-    ),
+    Err(e) => Err(key_file_error(e)),
   }
-}
-
-/// Writes a new key file, readable by the owner only and never over
-/// an existing file (`AlreadyExists` when one is there). The key
-/// goes to a temporary file beside the path first, synced, then
-/// into place by a hard link, which fails rather than replace, so
-/// the path only ever holds a complete key file: a concurrent
-/// reader sees none or the whole, and a crash leaves at worst a
-/// stray `.tmp` beside it, never an empty key file at the path.
-/// Where the filesystem has no hard links, a rename does, after a
-/// check for an existing file.
-async fn write_key_file(
-  path: &str,
-  encoded_key: &str,
-) -> std::io::Result<()> {
-  use tokio::io::AsyncWriteExt as _;
-  let tmp = format!("{path}.{}.tmp", uuid::Uuid::new_v4().simple());
-  let mut options = tokio::fs::OpenOptions::new();
-  options.write(true).create_new(true);
-  #[cfg(unix)]
-  options.mode(0o600);
-  let written = async {
-    let mut file = options.open(&tmp).await?;
-    file.write_all(encoded_key.as_bytes()).await?;
-    file.sync_all().await?;
-    drop(file);
-    match tokio::fs::hard_link(&tmp, path).await {
-      Ok(()) => Ok(()),
-      Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-        Err(e)
-      }
-      // No hard links here (some network and FUSE filesystems):
-      // the best left is a rename after a look.
-      Err(_) => match tokio::fs::metadata(path).await {
-        Ok(_) => Err(std::io::Error::new(
-          std::io::ErrorKind::AlreadyExists,
-          "key file exists",
-        )),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-          tokio::fs::rename(&tmp, path).await
-        }
-        Err(e) => Err(e),
-      },
-    }
-  }
-  .await;
-  // The temporary file is gone either way: linked into place and
-  // left behind, renamed away (nothing to remove), or never
-  // published.
-  let _ = tokio::fs::remove_file(&tmp).await;
-  written
 }
 
 /// Verify candidate master key material by decrypting the stored
@@ -849,6 +836,43 @@ mod tests {
     assert!(!keys.contains("hot"));
   }
 
+  /// The one mapping of a failed key load: initialization and
+  /// archive / retry conflicts are 409, a key that does not exist
+  /// (or a malformed id) 400, any other failure to load (a KMS
+  /// unreachable or refusing, a key file missing, a verification
+  /// failure, a database error) 503.
+  #[test]
+  fn load_failures_map_to_the_key_usable_statuses() {
+    let failure = |status: StatusCode| {
+      anyhow!("Failed to load").status_code(status)
+    };
+    assert_eq!(
+      load_error_status(
+        &anyhow!(KEY_NOT_INITIALIZED)
+          .context("Failed to load the bootstrap key")
+          .status_code(StatusCode::INTERNAL_SERVER_ERROR)
+      ),
+      StatusCode::CONFLICT
+    );
+    for (status, expected) in [
+      (StatusCode::CONFLICT, StatusCode::CONFLICT),
+      (StatusCode::BAD_REQUEST, StatusCode::BAD_REQUEST),
+      (StatusCode::NOT_FOUND, StatusCode::BAD_REQUEST),
+      (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        StatusCode::SERVICE_UNAVAILABLE,
+      ),
+      (StatusCode::UNAUTHORIZED, StatusCode::SERVICE_UNAVAILABLE),
+      (StatusCode::BAD_GATEWAY, StatusCode::SERVICE_UNAVAILABLE),
+      (
+        StatusCode::SERVICE_UNAVAILABLE,
+        StatusCode::SERVICE_UNAVAILABLE,
+      ),
+    ] {
+      assert_eq!(load_error_status(&failure(status)), expected);
+    }
+  }
+
   /// UninitializeEncryptionKey's `removed`: only loaded material
   /// counts, not a Memory key merely known to await initialization
   /// (marked by any lookup since startup), nor an unknown id.
@@ -869,7 +893,9 @@ mod tests {
 
   /// Keys decode from both base64url forms: the padded one Cicada
   /// hands out and the unpadded one other tools produce (it once
-  /// failed with a bare "invalid length at 40").
+  /// failed with a bare "invalid length at 40"), and from standard
+  /// base64 (`+` / `/`, eg. `openssl rand -base64 32`), as
+  /// mogh_encryption's [Key::decode] reads key text.
   #[test]
   fn master_keys_decode_padded_or_unpadded() {
     let material = [42u8; Key::LEN];
@@ -878,6 +904,15 @@ mod tests {
     assert_eq!(padded.len(), 44);
     assert_eq!(unpadded.len(), 43);
     let expected = Key::from_slice(&material).unwrap();
+    // Standard base64 of other material (`+` / `/` where base64url
+    // has `-` / `_`).
+    let std_material = [0xfbu8; Key::LEN];
+    let std_alphabet = data_encoding::BASE64.encode(&std_material);
+    assert!(std_alphabet.contains(['+', '/']), "{std_alphabet}");
+    assert!(
+      Key::decode(&std_alphabet).unwrap()
+        == Key::from_slice(&std_material).unwrap()
+    );
     for encoded in [
       padded.clone(),
       unpadded.clone(),
@@ -885,7 +920,7 @@ mod tests {
       format!("{unpadded}\n"),
     ] {
       assert!(
-        decode_master_key(&encoded).unwrap() == expected,
+        Key::decode(&encoded).unwrap() == expected,
         "{encoded:?}"
       );
     }
@@ -894,17 +929,17 @@ mod tests {
     // with the expected shape spelled out and the input left out.
     let short = BASE64URL.encode(&[42u8; 16]);
     let long = BASE64URL.encode(&[42u8; 33]);
-    let std_alphabet = format!("+/{}", &unpadded[2..]);
+    let not_base64 = format!("*{}", &unpadded[1..]);
     for (encoded, detail) in [
       (short.as_str(), "got 16 bytes"),
       (short.trim_end_matches('='), "got 16 bytes"),
       (long.as_str(), "got 33 bytes"),
       (&unpadded[..41], "invalid"),
-      (std_alphabet.as_str(), "invalid symbol"),
+      (not_base64.as_str(), "invalid symbol"),
       ("", "got 0 bytes"),
     ] {
       let message =
-        format!("{:#}", decode_master_key(encoded).err().unwrap());
+        format!("{:#}", Key::decode(encoded).err().unwrap());
       assert!(
         message.starts_with("Expected a 32 byte key")
           && message.contains(detail),
@@ -934,7 +969,7 @@ mod tests {
     // and decodes it where it needs the key again.
     let first = Key::generate();
     let first_encoded = first.to_base64url();
-    let first = || decode_master_key(&first_encoded).unwrap();
+    let first = || Key::decode(&first_encoded).unwrap();
     let created =
       read_or_create_key_file(path, first(), false).await.unwrap();
     assert!(created.created);
@@ -969,7 +1004,9 @@ mod tests {
     // The race arm: the file appearing after the read found none
     // is an AlreadyExists at the write, and no temporary file
     // stays behind either way.
-    let err = write_key_file(path, "whatever").await.unwrap_err();
+    let err = mogh_secret_file::write_new_async(path, "whatever")
+      .await
+      .unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
     assert_eq!(
@@ -993,6 +1030,22 @@ mod tests {
       read_or_create_key_file(path, first(), true).await.unwrap();
     assert!(!same.created);
     assert_eq!(same.key, first());
+
+    // A path whose directories are not there yet (the first key's
+    // file outside the `keys` volume): they are created with it.
+    let nested = dir.join("nested").join("deeper").join("first.ec");
+    let nested_file = read_or_create_key_file(
+      nested.to_str().unwrap(),
+      Key::generate(),
+      false,
+    )
+    .await
+    .unwrap();
+    assert!(nested_file.created);
+    assert_eq!(
+      std::fs::read_to_string(&nested).unwrap(),
+      nested_file.encoded.as_str()
+    );
 
     // A file holding no key is refused as such.
     std::fs::write(path, "not a key").unwrap();

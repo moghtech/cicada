@@ -8,14 +8,13 @@
 
 use cicada_client::entities::EncryptedData;
 use mogh_encryption::{
-  AssociatedData, EnvelopeEncryptedData, Zeroizing, aead,
+  AssociatedData, EnvelopeEncryptedData, Key, Zeroizing, aead,
 };
-use mogh_error::{
-  AddStatusCodeError as _,
-  anyhow::{Context as _, anyhow},
-};
+use mogh_error::{AddStatusCodeError as _, anyhow::Context as _};
 
-use super::keys::{encryption_keys, is_not_initialized};
+use super::keys::{
+  encryption_keys, is_not_initialized, usable_encryption_key,
+};
 
 pub async fn encrypt_data<A: AssociatedData>(
   encryption_key_id: &str,
@@ -38,32 +37,30 @@ pub async fn encrypt_data<A: AssociatedData>(
   })
 }
 
-/// If Err, the key failed to load or decryption failed.
-/// If None, the encryption key awaits initialization.
-pub async fn decrypt_data<A: AssociatedData>(
+/// The master key `encryption_key_id` names, for a decrypt. `None`
+/// when it awaits initialization (Memory kind, or a remote key whose
+/// provider chain ends at one): its data reads as absent. Any other
+/// load failure (unreachable KMS, bad key file) is a real error:
+/// silently empty data would look like data loss.
+async fn master_for_decrypt(
   encryption_key_id: &str,
-  data: EncryptedData,
-  associated_data: &A,
-) -> mogh_error::Result<Option<Zeroizing<Vec<u8>>>> {
-  let master =
-    match encryption_keys().get_or_insert(encryption_key_id).await {
-      Ok(master) => master,
-      // A key awaiting initialization (Memory kind, or a remote key
-      // whose provider chain ends at one) reads as
-      // absent data. Any other load failure (unreachable KMS, bad
-      // key file) is a real error: silently empty data would look
-      // like data loss.
-      Err(e) if is_not_initialized(&e) => return Ok(None),
-      // Keeping the status: an archived key is a 409.
-      Err(e) => {
-        return Err(
-          e.error
-            .context("Failed to load encryption key")
-            .status_code(e.status),
-        );
-      }
-    };
-  let data = EnvelopeEncryptedData {
+) -> mogh_error::Result<Option<std::sync::Arc<Key>>> {
+  match encryption_keys().get_or_insert(encryption_key_id).await {
+    Ok(master) => Ok(Some(master.key.clone())),
+    Err(e) if is_not_initialized(&e) => Ok(None),
+    // Keeping the status, the key-usable one: an archived key is a
+    // 409, an unreachable KMS a 503.
+    Err(e) => Err(
+      e.error
+        .context("Failed to load encryption key")
+        .status_code(e.status),
+    ),
+  }
+}
+
+/// The stored envelope as mogh_encryption's.
+fn envelope_of(data: EncryptedData) -> EnvelopeEncryptedData {
+  EnvelopeEncryptedData {
     key: mogh_encryption::EncryptedData {
       data: data.key,
       nonce: data.key_nonce,
@@ -72,29 +69,45 @@ pub async fn decrypt_data<A: AssociatedData>(
       data: data.data,
       nonce: data.data_nonce,
     },
+  }
+}
+
+/// If Err, the key failed to load or decryption failed.
+/// If None, the encryption key awaits initialization.
+pub async fn decrypt_data<A: AssociatedData>(
+  encryption_key_id: &str,
+  data: EncryptedData,
+  associated_data: &A,
+) -> mogh_error::Result<Option<Zeroizing<Vec<u8>>>> {
+  let Some(master) = master_for_decrypt(encryption_key_id).await?
+  else {
+    return Ok(None);
   };
-  let data =
-    aead::envelope_decrypt(&data, &master.key, associated_data)?;
+  let data = aead::envelope_decrypt(
+    &envelope_of(data),
+    &master,
+    associated_data,
+  )?;
   Ok(Some(data))
 }
 
 /// [decrypt_data] for text: the plaintext as a string, wiped on
-/// drop like the bytes.
+/// drop like the bytes (checked as UTF-8 in place, no unwiped copy).
 pub async fn decrypt_string<A: AssociatedData>(
   encryption_key_id: &str,
   data: EncryptedData,
   associated_data: &A,
 ) -> mogh_error::Result<Option<Zeroizing<String>>> {
-  let Some(bytes) =
-    decrypt_data(encryption_key_id, data, associated_data).await?
+  let Some(master) = master_for_decrypt(encryption_key_id).await?
   else {
     return Ok(None);
   };
-  // Checked in place: `String::from_utf8` would hand the bytes to
-  // an error value that is never wiped.
-  let text = std::str::from_utf8(&bytes)
-    .map_err(|_| anyhow!("Decrypted data is not valid UTF-8"))?;
-  Ok(Some(Zeroizing::new(text.to_string())))
+  let text = aead::envelope_decrypt_string(
+    &envelope_of(data),
+    &master,
+    associated_data,
+  )?;
+  Ok(Some(text))
 }
 
 /// Hand a decrypted string over to an api response: the buffer
@@ -105,20 +118,65 @@ pub fn into_plain(mut data: Zeroizing<String>) -> String {
   std::mem::take(&mut *data)
 }
 
-/// Re-encrypts the envelope keys using new master. Does not re-encrypt the data itself, so its cheap.
+/// Moves the envelope onto another master key: its data key is
+/// unwrapped with the old master and wrapped again with the new
+/// master's cipher (mogh_encryption's
+/// [envelope_rewrap](aead::envelope_rewrap)), the data layer kept
+/// byte for byte, so it costs the same whatever the size of the
+/// data. The data layer is still decrypted (the plaintext dropped,
+/// wiped): an envelope whose data no longer opens with its key is an
+/// error, never moved onto the new key as if it were readable (a
+/// key-wide rotation reports such a row as failed, and it keeps its
+/// key).
+///
+/// Both keys load through [usable_encryption_key]: a key that is
+/// not usable answers with its status (409 awaiting initialization,
+/// 503 its KMS unreachable, 400 unknown).
 pub async fn rotate_encryption_key<A: AssociatedData>(
   encryption_key_id: &str,
   data: EncryptedData,
   associated_data: &A,
   new_encryption_key_id: &str,
 ) -> mogh_error::Result<EncryptedData> {
-  let old_master =
-    encryption_keys().get_or_insert(encryption_key_id).await?;
-  let new_master = encryption_keys()
-    .get_or_insert(new_encryption_key_id)
-    .await?;
-  // Decrypt just the envelope keys using old master
-  let key = aead::decrypt(
+  let old_master = usable_encryption_key(encryption_key_id).await?;
+  let new_master =
+    usable_encryption_key(new_encryption_key_id).await?;
+  let EnvelopeEncryptedData { key, data } = aead::envelope_rewrap(
+    &envelope_of(data),
+    &old_master.key,
+    &new_master.key,
+    associated_data,
+    new_master.cipher,
+  )?;
+  Ok(EncryptedData {
+    key: key.data,
+    key_nonce: key.nonce,
+    data: data.data,
+    data_nonce: data.nonce,
+  })
+}
+
+/// [rotate_encryption_key] for the key half of an envelope alone,
+/// its data layer left empty ([DataKeyRow::envelope]): the data key
+/// is unwrapped with the old master (32 bytes, or an error) and
+/// wrapped again with the new master's cipher, the data passed
+/// through untouched. The paged rotations of a key's / container's
+/// rows move envelopes so, the data never leaving its row (a file's
+/// contents can be large): they can't authenticate the data layer,
+/// so a row whose data no longer opens moves like the others, and
+/// fails on its next read as it would have before.
+///
+/// [DataKeyRow::envelope]: crate::db::query::data_key::DataKeyRow::envelope
+pub async fn rewrap_data_key<A: AssociatedData>(
+  encryption_key_id: &str,
+  data: EncryptedData,
+  associated_data: &A,
+  new_encryption_key_id: &str,
+) -> mogh_error::Result<EncryptedData> {
+  let old_master = usable_encryption_key(encryption_key_id).await?;
+  let new_master =
+    usable_encryption_key(new_encryption_key_id).await?;
+  let data_key = aead::decrypt(
     &mogh_encryption::EncryptedData {
       data: data.key,
       nonce: data.key_nonce,
@@ -126,13 +184,14 @@ pub async fn rotate_encryption_key<A: AssociatedData>(
     &old_master.key,
     associated_data,
   )?;
-  // Rewrapped with the new master's cipher; the data layer keeps
-  // the cipher it was written with.
+  let data_key = Key::from_slice(&data_key).context(
+    "The envelope's data key is not 32 bytes after decryption",
+  )?;
   let mogh_encryption::EncryptedData {
     data: key,
     nonce: key_nonce,
   } = aead::encrypt(
-    &key,
+    data_key.as_bytes(),
     &new_master.key,
     associated_data,
     new_master.cipher,
@@ -145,14 +204,31 @@ pub async fn rotate_encryption_key<A: AssociatedData>(
   })
 }
 
-/// Decrypts data, regenerates envelope key, re-encrypts
+/// Decrypts the data and encrypts it again under a fresh data key,
+/// on the same master key, which loads through
+/// [usable_encryption_key]: one awaiting initialization is a 409
+/// (initialize it), never a failure of its own.
 pub async fn rotate_envelope_key<A: AssociatedData>(
   encryption_key_id: &str,
   data: EncryptedData,
   associated_data: &A,
 ) -> mogh_error::Result<EncryptedData> {
-  let data = decrypt_data(encryption_key_id, data, associated_data)
-    .await?
-    .context("Cannot rotate envelope key without master key")?;
-  encrypt_data(encryption_key_id, &data, associated_data).await
+  let master = usable_encryption_key(encryption_key_id).await?;
+  let data = aead::envelope_decrypt(
+    &envelope_of(data),
+    &master.key,
+    associated_data,
+  )?;
+  let EnvelopeEncryptedData { key, data } = aead::envelope_encrypt(
+    &data,
+    &master.key,
+    associated_data,
+    master.cipher,
+  )?;
+  Ok(EncryptedData {
+    key: key.data,
+    key_nonce: key.nonce,
+    data: data.data,
+    data_nonce: data.nonce,
+  })
 }

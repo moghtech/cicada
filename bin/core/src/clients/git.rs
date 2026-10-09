@@ -11,7 +11,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use mogh_error::anyhow::{Context as _, anyhow};
@@ -99,6 +99,15 @@ const FETCH_TIMEOUT: Duration = Duration::from_secs(300);
 /// transport limit above applies first.
 const LS_REMOTE_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// The most a fetch may receive: the pack the remote sends for the
+/// refs' commits (depth 1, so every blob of their trees), whatever
+/// the blob size limit later skips ([MAX_BLOB_BYTES] applies only
+/// when a blob is read back). Past it the transfer is stopped and
+/// the fetch fails before the pack lands in the cache, which may
+/// live on a tmpfs: a ref holding multi-GB blobs would otherwise be
+/// downloaded into it on every change.
+const MAX_FETCH_BYTES: u64 = 2 << 30;
+
 /// A repository cache holding more packs than this is re-cloned by
 /// its next fetch. Every fetch that brings changes adds a pack, and
 /// the objects of the commits it replaces stay behind in the older
@@ -119,6 +128,8 @@ pub struct Git {
   cache_dir: PathBuf,
   /// See [MAX_CACHE_PACKS] (lowered by the tests).
   max_packs: usize,
+  /// See [MAX_FETCH_BYTES] (lowered by the tests).
+  max_fetch_bytes: u64,
 }
 
 impl Git {
@@ -132,6 +143,7 @@ impl Git {
       token,
       cache_dir,
       max_packs: MAX_CACHE_PACKS,
+      max_fetch_bytes: MAX_FETCH_BYTES,
     }
   }
 
@@ -139,6 +151,13 @@ impl Git {
   #[cfg(test)]
   fn with_max_packs(mut self, max_packs: usize) -> Git {
     self.max_packs = max_packs;
+    self
+  }
+
+  /// [Git::new] with another fetch budget than [MAX_FETCH_BYTES].
+  #[cfg(test)]
+  fn with_max_fetch_bytes(mut self, max_fetch_bytes: u64) -> Git {
+    self.max_fetch_bytes = max_fetch_bytes;
     self
   }
 
@@ -185,6 +204,7 @@ impl Git {
     let cache_dir = self.cache_dir.clone();
     let max_packs = self.max_packs;
     let interrupt = Arc::new(AtomicBool::new(false));
+    let budget = FetchBudget::new(self.max_fetch_bytes, &interrupt);
     let flag = interrupt.clone();
     let task = tokio::task::spawn_blocking(move || {
       if pack_count(&cache_dir) > max_packs {
@@ -201,7 +221,9 @@ impl Git {
           )
         })?;
       }
-      fetch_blocking(&endpoint, token, &cache_dir, refs, &flag)
+      fetch_blocking(
+        &endpoint, token, &cache_dir, refs, &flag, budget,
+      )
     });
     match tokio::time::timeout(FETCH_TIMEOUT, task).await {
       Ok(joined) => joined.context("Git fetch task panicked")?,
@@ -438,6 +460,7 @@ fn fetch_blocking(
   cache_dir: &Path,
   refs: Vec<GitRef>,
   interrupt: &AtomicBool,
+  budget: FetchBudget,
 ) -> mogh_error::anyhow::Result<HashMap<GitRef, String>> {
   let repo = open_cache(cache_dir)?;
   // Filter the requested refs against the remote's advertisement
@@ -494,8 +517,20 @@ fn fetch_blocking(
     .with_shallow(gix::remote::fetch::Shallow::DepthAtRemote(
       1.try_into().expect("nonzero"),
     ))
-    .receive(gix::progress::Discard, interrupt)
-    .gix_context("Failed to fetch from the git remote")?;
+    .receive(budget.clone(), interrupt)
+    .map_err(|e| match budget.exceeded() {
+      // Stopped by the budget, not failed: say so, rather than the
+      // interruption's error.
+      true => anyhow!(
+        "The fetch was stopped after {} bytes: the files at the \
+        synced ref are too large to sync (the repository's tree is \
+        fetched whole, whatever the subpath). Remove the large \
+        files from the ref, or sync from a repository without them",
+        budget.state.limit
+      ),
+      false => gix_error(e),
+    })
+    .context("Failed to fetch from the git remote")?;
 
   // Resolve each requested ref against the handshake's ref
   // listing (peeled ids so annotated tags resolve to commits).
@@ -528,6 +563,136 @@ fn fetch_blocking(
     }
   }
   Ok(resolved)
+}
+
+/// gix-pack's progress id of the pack bytes it reads
+/// (`gix_pack::bundle::write::ProgressId::ReadPackBytes`): the
+/// bytes a fetch receives.
+const READ_PACK_BYTES: gix::progress::Id = *b"BWRB";
+
+/// A fetch's progress, discarding everything but the count of the
+/// pack bytes received: past [MAX_FETCH_BYTES] (the limit given) it
+/// raises the fetch's interrupt flag, which gix checks on every
+/// read of the pack, so the transfer stops and the fetch fails
+/// before the pack is written into the cache (its temporary file
+/// removed). Clones share the count.
+#[derive(Clone)]
+struct FetchBudget {
+  state: Arc<BudgetState>,
+  /// Whether this progress counts toward the budget: gix's "read
+  /// pack" progress ([READ_PACK_BYTES]).
+  counts: bool,
+  /// This progress' own step, as the trait hands it out.
+  step: gix::progress::StepShared,
+}
+
+struct BudgetState {
+  limit: u64,
+  received: AtomicU64,
+  exceeded: AtomicBool,
+  interrupt: Arc<AtomicBool>,
+}
+
+impl FetchBudget {
+  fn new(limit: u64, interrupt: &Arc<AtomicBool>) -> FetchBudget {
+    FetchBudget {
+      state: Arc::new(BudgetState {
+        limit,
+        received: AtomicU64::new(0),
+        exceeded: AtomicBool::new(false),
+        interrupt: interrupt.clone(),
+      }),
+      counts: false,
+      step: Default::default(),
+    }
+  }
+
+  fn child(&self, counts: bool) -> FetchBudget {
+    FetchBudget {
+      state: self.state.clone(),
+      counts,
+      step: Default::default(),
+    }
+  }
+
+  /// Whether the fetch was stopped for receiving too much.
+  fn exceeded(&self) -> bool {
+    self.state.exceeded.load(Ordering::Relaxed)
+  }
+}
+
+impl gix::progress::Count for FetchBudget {
+  fn set(&self, step: gix::progress::Step) {
+    self.step.store(step, Ordering::Relaxed);
+  }
+
+  fn step(&self) -> gix::progress::Step {
+    self.step.load(Ordering::Relaxed)
+  }
+
+  fn inc_by(&self, step: gix::progress::Step) {
+    self.step.fetch_add(step, Ordering::Relaxed);
+    if !self.counts {
+      return;
+    }
+    let step = step as u64;
+    let received =
+      self.state.received.fetch_add(step, Ordering::Relaxed) + step;
+    if received > self.state.limit {
+      self.state.exceeded.store(true, Ordering::Relaxed);
+      self.state.interrupt.store(true, Ordering::Relaxed);
+    }
+  }
+
+  fn counter(&self) -> gix::progress::StepShared {
+    self.step.clone()
+  }
+}
+
+impl gix::progress::Progress for FetchBudget {
+  fn init(
+    &mut self,
+    _max: Option<gix::progress::Step>,
+    _unit: Option<gix::progress::Unit>,
+  ) {
+  }
+
+  fn set_name(&mut self, _name: String) {}
+
+  fn name(&self) -> Option<String> {
+    None
+  }
+
+  fn id(&self) -> gix::progress::Id {
+    if self.counts {
+      READ_PACK_BYTES
+    } else {
+      gix::progress::UNKNOWN
+    }
+  }
+
+  fn message(
+    &self,
+    _level: gix::progress::MessageLevel,
+    _message: String,
+  ) {
+  }
+}
+
+impl gix::progress::NestedProgress for FetchBudget {
+  type SubProgress = FetchBudget;
+
+  fn add_child(&mut self, _name: impl Into<String>) -> FetchBudget {
+    self.child(false)
+  }
+
+  fn add_child_with_id(
+    &mut self,
+    _name: impl Into<String>,
+    id: gix::progress::Id,
+  ) -> FetchBudget {
+    self.child(id == READ_PACK_BYTES)
+  }
 }
 
 fn tree_blocking(
@@ -965,6 +1130,70 @@ mod tests {
     sh(&work, &["git", "commit", "-m", "c6"]);
     git.fetch(vec![GitRef::Head]).await.unwrap();
     assert_eq!(pack_count(&cache), 2);
+    let _ = std::fs::remove_dir_all(&base);
+  }
+
+  /// A fetch receiving more than its byte budget is stopped and
+  /// fails, saying why, before the pack lands in the cache: none is
+  /// left there (nor a temporary one), and the cache still works
+  /// for a fetch within the budget.
+  #[tokio::test]
+  async fn fetches_past_the_byte_budget_are_stopped() {
+    if !std::process::Command::new("git")
+      .arg("--version")
+      .output()
+      .is_ok_and(|out| out.status.success())
+    {
+      eprintln!("SKIP fetches_past_the_byte_budget_are_stopped");
+      return;
+    }
+    let base = std::env::temp_dir()
+      .join(format!("cicada-git-budget-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let work = base.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    sh(&work, &["git", "init", "-b", "main"]);
+    // 1 MiB that does not compress (a pack holds it whole).
+    let mut state = 0x2545f4914f6cdd1du64;
+    let noise = (0..1 << 20)
+      .map(|_| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state as u8
+      })
+      .collect::<Vec<_>>();
+    std::fs::write(work.join("large.bin"), &noise).unwrap();
+    std::fs::write(work.join("app.env"), "A=1\n").unwrap();
+    sh(&work, &["git", "add", "."]);
+    sh(&work, &["git", "commit", "-m", "large"]);
+    let cache = base.join("cache");
+
+    let budget =
+      Git::new(work.to_str().unwrap(), None, cache.clone())
+        .with_max_fetch_bytes(256 << 10);
+    let error = format!(
+      "{:#}",
+      budget.fetch(vec![GitRef::Head]).await.unwrap_err()
+    );
+    assert!(error.contains("stopped after"), "{error}");
+    assert_eq!(pack_count(&cache), 0);
+    let left = std::fs::read_dir(cache.join("objects").join("pack"))
+      .map(|entries| entries.count())
+      .unwrap_or(0);
+    assert_eq!(left, 0, "nothing of the pack stays in the cache");
+
+    let head = Git::new(work.to_str().unwrap(), None, cache.clone())
+      .fetch(vec![GitRef::Head])
+      .await
+      .unwrap()[&GitRef::Head]
+      .clone();
+    assert_eq!(pack_count(&cache), 1);
+    let tree = Git::new(work.to_str().unwrap(), None, cache.clone())
+      .tree(head, String::new(), valid_node_name)
+      .await
+      .unwrap();
+    assert_eq!(tree.len(), 2);
     let _ = std::fs::remove_dir_all(&base);
   }
 

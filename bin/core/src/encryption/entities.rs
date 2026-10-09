@@ -16,7 +16,7 @@ use cicada_client::entities::{
 use futures_util::{StreamExt as _, stream::FuturesOrdered};
 use mogh_encryption::Zeroizing;
 use mogh_error::{
-  AddStatusCode as _, StatusCode,
+  AddStatusCode as _, AddStatusCodeError as _, StatusCode,
   anyhow::{Context as _, anyhow},
 };
 
@@ -26,7 +26,10 @@ use crate::db::{
   sql::new_id,
 };
 
-use super::envelope::{decrypt_string, encrypt_data, into_plain};
+use super::{
+  envelope::{decrypt_string, encrypt_data, into_plain},
+  keys::KEY_NOT_INITIALIZED,
+};
 
 /// Whether (and with which secret environments) to interpolate
 /// secrets into decrypted file contents.
@@ -55,9 +58,48 @@ fn inherits_filesystem_mode(
     && matches!(node.interpolation, InterpolationMode::Inherit)
 }
 
+/// How a node decrypt serves a file whose own encryption key awaits
+/// initialization.
+#[derive(Clone, Copy)]
+enum AwaitingKey {
+  /// Without its contents (`data: None`): the answers of writes
+  /// (the write committed, its answer must not fail over the
+  /// contents) and the lossy lists.
+  NoData,
+  /// A 409 naming the key and the file ([awaiting_key_conflict]):
+  /// the reads serving the contents, see [read_node].
+  Conflict,
+}
+
+/// The node as its api entity, its data decrypted (and
+/// interpolated): `data: None` for a file whose key awaits
+/// initialization. For the answers of writes; a read serving the
+/// contents takes [read_node].
 pub async fn decrypt_node(
   node: NodeRecord,
   interpolation: &Interpolation,
+) -> mogh_error::Result<NodeEntity> {
+  decrypt_node_as(node, interpolation, AwaitingKey::NoData).await
+}
+
+/// [decrypt_node] for the reads serving a file's contents (GetNode,
+/// FindNode, FindNodeWithPath): a file whose own key awaits
+/// initialization is a 409 naming the key and the file, its cause
+/// [KEY_NOT_INITIALIZED] (decision D28), as the secret exports and
+/// GetFilesystemFiles refuse it. A 200 with `data: null` could be
+/// taken for an empty file by a client which does not look at the
+/// key. A folder or a file holding no data is served as it is.
+pub async fn read_node(
+  node: NodeRecord,
+  interpolation: &Interpolation,
+) -> mogh_error::Result<NodeEntity> {
+  decrypt_node_as(node, interpolation, AwaitingKey::Conflict).await
+}
+
+async fn decrypt_node_as(
+  node: NodeRecord,
+  interpolation: &Interpolation,
+  awaiting: AwaitingKey,
 ) -> mogh_error::Result<NodeEntity> {
   let filesystem_mode =
     if inherits_filesystem_mode(&node, interpolation) {
@@ -68,7 +110,29 @@ pub async fn decrypt_node(
     } else {
       None
     };
-  decrypt_node_with(node, interpolation, filesystem_mode).await
+  decrypt_node_with(node, interpolation, filesystem_mode, awaiting)
+    .await
+}
+
+/// The 409 of a file read while its encryption key awaits
+/// initialization: the key named (not just its id: the admin's to
+/// initialize), the cause [KEY_NOT_INITIALIZED] so
+/// `is_not_initialized` sees it.
+async fn awaiting_key_conflict(
+  encryption_key: &EncryptionKeyId,
+  file: &str,
+) -> mogh_error::Error {
+  let name =
+    query::encryption_key::get_encryption_key(&encryption_key.0)
+      .await
+      .map(|key| key.name)
+      .unwrap_or_else(|_| encryption_key.0.clone());
+  anyhow!(KEY_NOT_INITIALIZED)
+    .context(format!(
+      "Encryption key '{name}' awaits initialization: the contents \
+      of file '{file}' cannot be read until it is initialized"
+    ))
+    .status_code(StatusCode::CONFLICT)
 }
 
 /// [decrypt_node] with the filesystem's interpolation mode already
@@ -79,6 +143,7 @@ async fn decrypt_node_with(
   mut node: NodeRecord,
   interpolation: &Interpolation,
   filesystem_mode: Option<InterpolationMode>,
+  awaiting: AwaitingKey,
 ) -> mogh_error::Result<NodeEntity> {
   let data = if let Some(data) = node.data.take() {
     let encryption_key = node
@@ -108,7 +173,14 @@ async fn decrypt_node_with(
           Some(into_plain(data))
         }
       }
-      None => None,
+      None => match awaiting {
+        AwaitingKey::NoData => None,
+        AwaitingKey::Conflict => {
+          return Err(
+            awaiting_key_conflict(encryption_key, &node.name).await,
+          );
+        }
+      },
     }
   } else {
     None
@@ -181,7 +253,13 @@ pub async fn decrypt_nodes_lossy(
       None => Ok(None),
     };
     async move {
-      decrypt_node_with(node, interpolation, filesystem_mode?).await
+      decrypt_node_with(
+        node,
+        interpolation,
+        filesystem_mode?,
+        AwaitingKey::NoData,
+      )
+      .await
     }
   })
   .await

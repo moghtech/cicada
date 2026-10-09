@@ -657,6 +657,14 @@ impl RemoteCicada {
           credential | {message}"
         ))
       }
+      // The remote's refusal of a credential which authenticated as
+      // a disabled user (403 "User is not enabled", counted nowhere).
+      StatusCode::FORBIDDEN if message.contains(USER_NOT_ENABLED) => {
+        Err(anyhow!(
+          "{what} | {status} | the remote user of this credential is \
+          disabled | {message}"
+        ))
+      }
       StatusCode::FORBIDDEN => {
         if limited && message.contains(COUNTED_FAILURE_MARKER) {
           // A source ip whitelist refusal, counted like a bad
@@ -934,9 +942,8 @@ impl RemoteCicada {
     let info: CoreInfo =
       self.read(&GetCoreInfo {}, METADATA_CAP, TIMEOUT).await?;
     // A Core's id only tells it from another: the one behind the
-    // endpoint has this Core's own when it is this Core (the
-    // instances sharing a database share it). Also where `/id` is
-    // not passed on to it.
+    // endpoint has this Core's own when it is this Core. Also where
+    // `/id` is not passed on to it.
     if info.id.trim() == own_id() {
       return Err(this_core());
     }
@@ -1082,9 +1089,12 @@ impl RemoteCicada {
     struct Wrapped {
       blob: String,
     }
-    // The request struct holds the one copy of the key material
-    // outside `Zeroizing` buffers: wiped before the result is even
-    // looked at.
+    // The request struct's copy of the key material (base64) is
+    // wiped before the result is even looked at, and the serialized
+    // body is a `Zeroizing` buffer. Not every copy is: reqwest takes
+    // an owned copy of the body it never wipes (each send, retries
+    // included), and so do hyper's write buffers and the TLS layer,
+    // all beyond reach here.
     use zeroize::Zeroize as _;
     let mut request = WrapKey {
       key: kek.to_string(),
@@ -1394,6 +1404,10 @@ fn transport_error(e: reqwest::Error) -> anyhow::Error {
     e.context("Failed to reach the remote Cicada Core")
   }
 }
+
+/// What a Cicada Core answers a credential which authenticated as a
+/// disabled user (the request apis' `user_not_enabled`).
+const USER_NOT_ENABLED: &str = "User is not enabled";
 
 /// The remote's own error message (a mogh `Serror` body), capped;
 /// a body of another shape is never echoed.

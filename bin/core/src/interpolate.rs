@@ -413,15 +413,20 @@ pub async fn interpolate_secrets(
         name = mapping.name,
         "Resolving names against secret mapping"
       );
+      // Keeping the status: a provider credential under a key
+      // awaiting initialization is the 409 a local secret under it
+      // gets, an unreachable key's KMS a 503.
       let values = crate::secret_providers::resolve_mapping_names(
         mapping, provider, &names,
       )
       .await
       .map_err(|e| {
-        e.error.context(format!(
-          "Secret mapping '{}' failed to resolve",
-          mapping.name
-        ))
+        e.error
+          .context(format!(
+            "Secret mapping '{}' failed to resolve",
+            mapping.name
+          ))
+          .status_code(e.status)
       })?;
       Ok::<_, mogh_error::Error>((mapping.id.0.clone(), values))
     })
@@ -565,6 +570,9 @@ mod tests {
         endpoint: String::new(),
         auth_endpoint: None,
         credential_id: None,
+        namespace: None,
+        kv_mount: None,
+        approle_mount: None,
         credential_set: false,
         encryption_key: None,
         token_path: Some(String::new()),

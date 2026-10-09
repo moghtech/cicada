@@ -41,7 +41,9 @@ use crate::db::query::{
 use crate::db::records::{SecretRecord, UserRecord};
 
 use super::{
-  envelope::{rotate_encryption_key, rotate_envelope_key},
+  envelope::{
+    rewrap_data_key, rotate_encryption_key, rotate_envelope_key,
+  },
   keys::usable_encryption_key,
 };
 
@@ -73,6 +75,14 @@ pub(crate) trait RotationRow {
   fn checkpoint_target(&self) -> Option<CheckpointTarget> {
     None
   }
+  /// Whether [take_envelope](RotationRow::take_envelope) gives the
+  /// key half of the envelope alone (the paged rotations never read
+  /// a row's data): it moves without its data layer being
+  /// authenticated ([rewrap_data_key]). A row handing over its
+  /// whole envelope has both layers checked
+  /// ([rotate_encryption_key]): one whose data no longer opens with
+  /// its key is a failure, reported, never moved as if readable.
+  const KEY_HALF_ONLY: bool = false;
   /// Writes the rewrapped envelope back under `key`, guarded on
   /// the wrapped DEK `expected_key` the envelope was read with.
   /// False when the guard failed.
@@ -118,6 +128,7 @@ impl<K> From<DataKeyRow> for DataKey<K> {
 
 impl<K: EnvelopeKind> RotationRow for DataKey<K> {
   const NOUN: &'static str = K::NOUN;
+  const KEY_HALF_ONLY: bool = true;
   fn name(&self) -> &str {
     &self.0.name
   }
@@ -516,13 +527,13 @@ async fn move_envelope<R: RotationRow>(
   to: &EncryptionKeyId,
 ) -> mogh_error::Result<Moved> {
   let expected_key = data.key.clone();
-  let data = rotate_encryption_key(
-    &from.0,
-    data,
-    row.associated_data(),
-    &to.0,
-  )
-  .await?;
+  let data = if R::KEY_HALF_ONLY {
+    rewrap_data_key(&from.0, data, row.associated_data(), &to.0)
+      .await?
+  } else {
+    rotate_encryption_key(&from.0, data, row.associated_data(), &to.0)
+      .await?
+  };
   Ok(if row.write_if(to, data, &expected_key).await? {
     Moved::Yes
   } else {
@@ -1224,7 +1235,7 @@ pub async fn rotate_checkpoint_encryption_keys(
   ));
   while let Some(checkpoints) = pages.next().await? {
     for DataKey(checkpoint, _) in checkpoints {
-      let data = rotate_encryption_key(
+      let data = rewrap_data_key(
         &checkpoint.encryption_key.0,
         checkpoint.envelope(),
         &checkpoint.associated_data,

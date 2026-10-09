@@ -127,6 +127,15 @@ pub(crate) const MAX_WALK_NODES: usize = 100_000;
 pub(crate) const MAX_WALK_DEPTH: usize = 256;
 pub(crate) const MAX_WALK_PATH_BYTES: usize = 256 << 20;
 
+/// The longest a minted token is reused for, whatever lease the
+/// remote answers with: Vault's default `max_lease_ttl` (768h). The
+/// lease is the remote's answer (Vault's `lease_duration` is any
+/// u64), and a lease too long for the clock must not panic the
+/// request adding it; a longer one only means a fresh login sooner
+/// than needed.
+pub(crate) const MAX_TOKEN_LEASE: Duration =
+  Duration::from_secs(32 * 24 * 60 * 60);
+
 /// A token minted for an external system (a Vault AppRole login, a
 /// remote Cicada api token), and until when it is reused: None for
 /// a token without a lease (dropped only when the remote refuses
@@ -139,12 +148,15 @@ pub(crate) struct CachedToken {
 impl CachedToken {
   /// A token reused until 90% of its lease has passed, so a call is
   /// never attempted with one about to expire. A zero lease means
-  /// none: reused until refused.
+  /// none: reused until refused. The lease is capped at
+  /// [MAX_TOKEN_LEASE] before it meets the clock.
   pub(crate) fn leased(token: SecretString, lease: Duration) -> Self {
+    let lease = lease.min(MAX_TOKEN_LEASE);
     CachedToken {
       token,
       expires_at: (!lease.is_zero())
-        .then(|| Instant::now() + lease.mul_f64(0.9)),
+        .then(|| Instant::now().checked_add(lease.mul_f64(0.9)))
+        .flatten(),
     }
   }
 
@@ -420,7 +432,11 @@ pub(crate) const SMALL_ANSWER_CAP: usize = 64 << 10;
 
 /// Read the body, refusing one over `cap` (by its declared length,
 /// else as it streams in). `transport_error` maps a failed read.
-/// Wiped on drop: answers carry secrets.
+/// Wiped on drop: answers carry secrets. A body arriving without a
+/// length (chunked, as Go's net/http sends anything past its 4 KB
+/// buffer) is grown by hand ([grow_wiped]): `Vec`'s own growth would
+/// free every smaller buffer unwiped, each a copy of the answer so
+/// far.
 pub(crate) async fn read_capped(
   mut response: reqwest::Response,
   cap: usize,
@@ -441,12 +457,34 @@ pub(crate) async fn read_capped(
   while let Some(chunk) =
     response.chunk().await.map_err(transport_error)?
   {
-    if body.len() + chunk.len() > cap {
+    let needed = body.len() + chunk.len();
+    if needed > cap {
       return Err(too_large());
     }
+    grow_wiped(&mut body, needed, cap);
     body.extend_from_slice(&chunk);
   }
   Ok(body)
+}
+
+/// Makes room for `needed` bytes in `buffer` without `Vec`'s
+/// growth, which frees the smaller buffer unwiped: past its
+/// capacity, the contents move to a new buffer twice as large (at
+/// most `cap`, at least `needed`), and the old one is dropped,
+/// wiped.
+fn grow_wiped(
+  buffer: &mut Zeroizing<Vec<u8>>,
+  needed: usize,
+  cap: usize,
+) {
+  if needed <= buffer.capacity() {
+    return;
+  }
+  let capacity = buffer.capacity().saturating_mul(2).min(cap);
+  let mut grown =
+    Zeroizing::new(Vec::with_capacity(capacity.max(needed)));
+  grown.extend_from_slice(buffer);
+  *buffer = grown;
 }
 
 /// A failed body read, without the url: the endpoint is admin-only
@@ -698,6 +736,26 @@ mod tests {
     assert!(left > Duration::from_secs(85), "{left:?}");
   }
 
+  /// The lease is the remote's answer: one too long to add to the
+  /// clock (Vault's `lease_duration` is any u64) is capped at
+  /// [MAX_TOKEN_LEASE], never a panic of the request minting it.
+  #[test]
+  fn absurd_leases_are_capped() {
+    let token = || SecretString::from(String::from("t"));
+    for lease in [
+      Duration::from_secs(u64::MAX),
+      Duration::MAX,
+      MAX_TOKEN_LEASE * 2,
+    ] {
+      let at = CachedToken::leased(token(), lease)
+        .expires_at
+        .expect("a lease, capped");
+      let left = at.saturating_duration_since(Instant::now());
+      assert!(left <= MAX_TOKEN_LEASE.mul_f64(0.9), "{left:?}");
+      assert!(left > MAX_TOKEN_LEASE.mul_f64(0.8), "{left:?}");
+    }
+  }
+
   /// Concurrent misses of one key mint once; a refused token is
   /// dropped only while it is the cached one.
   #[tokio::test]
@@ -731,6 +789,52 @@ mod tests {
     );
     CACHE.retain(|key| *key != "k");
     assert!(!CACHE.any(|key| *key == "k"));
+  }
+
+  /// Grown by hand, never by `Vec` (which would leave the smaller
+  /// buffers behind unwiped): twice the capacity, within the cap,
+  /// at least what is needed, the contents kept.
+  #[test]
+  fn buffers_grow_into_new_wiped_buffers() {
+    let mut buffer = Zeroizing::new(Vec::with_capacity(4));
+    buffer.extend_from_slice(b"abcd");
+    let before = buffer.as_ptr();
+    grow_wiped(&mut buffer, 4, 64);
+    assert_eq!(buffer.as_ptr(), before, "room left: no move");
+    grow_wiped(&mut buffer, 5, 64);
+    assert_eq!(buffer.capacity(), 8);
+    assert_eq!(buffer.as_slice(), b"abcd");
+    grow_wiped(&mut buffer, 40, 64);
+    assert_eq!(buffer.capacity(), 40);
+    grow_wiped(&mut buffer, 41, 64);
+    assert_eq!(buffer.capacity(), 64, "never past the cap");
+    let mut empty = Zeroizing::new(Vec::new());
+    grow_wiped(&mut empty, 3, 64);
+    assert!(empty.capacity() >= 3);
+  }
+
+  /// A chunked answer (no content length) is read whole across
+  /// the hand-made growth, and refused past the cap.
+  #[tokio::test]
+  async fn chunked_answers_are_read_whole_within_the_cap() {
+    use crate::db::tests::cicada_mock::MockCore;
+    let mock = MockCore::start().await;
+    let client = http_client("test").unwrap();
+    let url = format!("{}/chunked", mock.endpoint());
+    mock.script_stream("/chunked", 1000, 300);
+    let response = client.get(&url).send().await.unwrap();
+    assert!(response.content_length().is_none());
+    let body =
+      read_capped(response, 300_000, body_error).await.unwrap();
+    assert_eq!(body.len(), 300_000);
+    assert!(body.iter().all(|byte| *byte == b'x'));
+    assert!(body.capacity() <= 300_000);
+    mock.script_stream("/chunked", 1000, 301);
+    let response = client.get(&url).send().await.unwrap();
+    let error = read_capped(response, 300_000, body_error)
+      .await
+      .unwrap_err();
+    assert!(format!("{error:#}").contains("exceeds"), "{error:#}");
   }
 
   #[test]

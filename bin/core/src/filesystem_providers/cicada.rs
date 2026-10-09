@@ -15,10 +15,15 @@
 //!   `cicada:{remote node id}:{updated_at µs}`.
 //! - **Rendered** contents (`source_environments` set): the remote
 //!   interpolates the files against those remote environments. The
-//!   marker is content addressed, `ci1:{render input}:{sha256 of the
-//!   rendered bytes}`, so a remote secret change refetches the files
-//!   (the remote environments' fingerprint is in the stamp) but
-//!   rewrites only those whose rendered bytes changed.
+//!   marker is content addressed, `ci2:{marker key id}:{render
+//!   input}:{keyed hash of the rendered bytes}` ([MarkerKey]), so a
+//!   remote secret change refetches the files (the remote
+//!   environments' fingerprint is in the stamp) but rewrites only
+//!   those whose rendered bytes changed. The hash is keyed with a
+//!   secret derived from the filesystem's encryption key: the
+//!   rendered bytes hold the remote secrets, and a bare hash stored
+//!   beside the envelope would let anyone holding a database dump
+//!   test guesses of them offline.
 //!
 //! Every marker identifies its content (equal markers mean equal
 //! content), which the kept-marker rule of source changes relies on.
@@ -37,6 +42,11 @@ use cicada_client::entities::{
   InterpolationMode, filesystem_provider::FilesystemProviderRecord,
 };
 use futures_util::{StreamExt as _, stream};
+use hkdf::{
+  Hkdf,
+  hmac::{Hmac, KeyInit as _, Mac as _},
+};
+use mogh_encryption::{Key, Zeroizing};
 use mogh_error::AddStatusCodeError as _;
 use mogh_error::anyhow::{self, Context as _, anyhow};
 use secrecy::SecretString;
@@ -57,6 +67,7 @@ use crate::{
     },
   },
   db::query::{self, filesystem_source::Source},
+  encryption::usable_encryption_key,
   names::{
     normalize_environment_reference, validate_filesystem_name,
   },
@@ -82,8 +93,21 @@ const FETCH_CONCURRENCY: usize = 4;
 /// sticky bits reach devices.
 const PERM_MASK: u16 = 0o777;
 
-/// The marker prefix of rendered contents.
-const RENDERED_PREFIX: &str = "ci1:";
+/// The marker prefix of rendered contents: `ci2:{marker key
+/// id}:{render input}:{content id}`, see [MarkerKey].
+const RENDERED_PREFIX: &str = "ci2:";
+
+/// The prefix of the rendered markers from before they were keyed,
+/// `ci1:{render input}:{sha256 of the rendered bytes}`. Still read
+/// (the mode of a file kept as it is, the content id of a remote
+/// Core still writing them) but never trusted to skip a fetch, so
+/// the first sync after the upgrade replaces each one.
+const LEGACY_RENDERED_PREFIX: &str = "ci1:";
+
+/// The HKDF info of the marker keys (followed by the filesystem
+/// id), and the input of a marker key's id.
+const MARKER_KEY_INFO: &[u8] = b"cicada-rendered-marker-key/1\0";
+const MARKER_KEY_ID_INPUT: &[u8] = b"cicada-rendered-marker-key-id/1";
 
 // ================
 //  VALIDATION
@@ -438,6 +462,10 @@ async fn sync_rendered(
     .await?;
   let current =
     (!fingerprint.volatile).then(|| fingerprint.fingerprint.clone());
+  // Its id is in the stamp: after a key rotation every rendered
+  // file is refetched once, its marker replaced by one under the
+  // new key.
+  let marker_key = MarkerKey::for_source(source).await?;
   let inputs = files
     .iter()
     .map(|file| render_input(&file.base, &file.effective_mode))
@@ -446,6 +474,7 @@ async fn sync_rendered(
     digest: rendered_digest(
       &source.environments,
       current.as_deref(),
+      &marker_key.id,
       &files,
       &inputs,
     ),
@@ -486,8 +515,9 @@ async fn sync_rendered(
       })
       .and_then(|node| node.synced_oid.clone());
     let skip = pinned
-      && local.as_deref().and_then(rendered_input_of)
-        == Some(input.as_str())
+      && local
+        .as_deref()
+        .is_some_and(|local| marker_key.vouches(local, &input))
       && (file.effective_mode == "Disabled" || fingerprint_current);
     if skip {
       // Unchanged rendered content.
@@ -512,9 +542,11 @@ async fn sync_rendered(
   // hash), handled as it arrives: only changed content within the
   // budget is held for the writes, the rest is refetched then.
   let attempted = to_fetch.len();
+  let marker_key = &marker_key;
   let mut fetches = stream::iter(to_fetch.into_iter().map(
     |(file, local)| async move {
-      let result = fetch_rendered(remote, fs, source, &file).await;
+      let result =
+        fetch_rendered(remote, fs, source, marker_key, &file).await;
       (file, local, result)
     },
   ))
@@ -577,7 +609,10 @@ async fn sync_rendered(
     remote,
     fs,
     source,
-    render: Some(source.environments.as_slice()),
+    render: Some(Render {
+      environments: &source.environments,
+      marker_key,
+    }),
     first_paths,
     prefetched,
   });
@@ -594,7 +629,7 @@ async fn sync_rendered(
 /// content keeps its mode until rendered content replaces it.
 fn kept_mode(local: Option<&str>) -> Option<InterpolationMode> {
   local
-    .and_then(rendered_input_of)
+    .and_then(parse_rendered)
     .map(|_| InterpolationMode::Disabled)
 }
 
@@ -630,14 +665,21 @@ fn failed_files(failures: Vec<String>) -> mogh_error::Result<()> {
   }
 }
 
+/// What a rendered source renders with: the remote environments,
+/// and the key its markers are computed under.
+pub(crate) struct Render<'a> {
+  environments: &'a [String],
+  marker_key: &'a MarkerKey,
+}
+
 /// Where the sync reads remote content from, and what it checks
 /// before writing.
 pub(crate) struct CicadaContents<'a> {
   remote: &'a RemoteCicada,
   fs: &'a RemoteFilesystem,
   source: &'a Source,
-  /// Rendered contents: the remote environments. None = raw.
-  render: Option<&'a [String]>,
+  /// Rendered contents. None = raw.
+  render: Option<Render<'a>>,
   /// The paths of the walk the plan was made from.
   first_paths: HashSet<String>,
   /// Content fetched ahead of the writes (or the fetch's failure),
@@ -669,12 +711,12 @@ impl CicadaContents<'_> {
         &file.locator,
         &self.fs.id,
         file.size,
-        self.render,
+        self.render.as_ref().map(|render| render.environments),
       )
       .await?;
-    let marker = match self.render {
+    let marker = match &self.render {
       None => base_marker(&content.node),
-      Some(_) => rendered_marker(
+      Some(render) => render.marker_key.rendered_marker(
         &render_input(
           &base_marker(&content.node),
           &effective_mode(&content.node, self.fs),
@@ -797,6 +839,7 @@ async fn fetch_rendered(
   remote: &RemoteCicada,
   fs: &RemoteFilesystem,
   source: &Source,
+  marker_key: &MarkerKey,
   file: &RemoteFile,
 ) -> anyhow::Result<Option<Fetched>> {
   let content = remote
@@ -810,7 +853,7 @@ async fn fetch_rendered(
     .with_context(|| {
       format!("Rendering '{}' on the remote", file.path)
     })?;
-  let marker = rendered_marker(
+  let marker = marker_key.rendered_marker(
     &render_input(
       &base_marker(&content.node),
       &effective_mode(&content.node, fs),
@@ -1063,13 +1106,20 @@ fn valid_passthrough(marker: &str) -> bool {
 }
 
 /// What a remote file renders from: its content (for a rendered
-/// remote node, the hash its marker carries, so two filesystems
-/// rendering each other converge) and the mode it renders with.
-/// Excludes the environments: changing them rewrites only the
-/// files whose output changed.
+/// remote node, the content id its marker carries, so two
+/// filesystems rendering each other converge: the id is stable for
+/// stable content on the remote's side) and the mode it renders
+/// with. Excludes the environments: changing them rewrites only the
+/// files whose output changed. Independent of the local marker key,
+/// so the stamp's inputs survive a key rotation.
 fn render_input(base: &str, effective_mode: &str) -> String {
   let content_id = match parse_rendered(base) {
-    Some((_, sha)) => format!("sha256:{sha}"),
+    Some(Rendered {
+      key_id: None,
+      content,
+      ..
+    }) => format!("sha256:{content}"),
+    Some(Rendered { content, .. }) => format!("keyed:{content}"),
     None => base.to_string(),
   };
   let digest = Sha256::digest(
@@ -1081,28 +1131,145 @@ fn render_input(base: &str, effective_mode: &str) -> String {
   hex(&digest)[..32].to_string()
 }
 
-/// A rendered file's marker: the render input and the hash of the
-/// rendered bytes.
-fn rendered_marker(input: &str, data: &[u8]) -> String {
-  format!("{RENDERED_PREFIX}{input}:{}", hex(&Sha256::digest(data)))
+/// The key the content ids of a rendered source's markers are
+/// computed under: HMAC-SHA256 keyed with a secret derived
+/// (HKDF-SHA256) from the material of the filesystem's encryption
+/// key and bound to the filesystem. A rendered file holds the
+/// remote secrets resolved into it, and its marker rests unencrypted
+/// in `nodes.synced_oid` (served in every node listing): keyed, the
+/// marker is as opaque as the envelope beside it to whoever lacks
+/// the key, where a bare hash would let a database dump test
+/// guesses of the secrets offline. Deterministic per filesystem and
+/// key, so equal markers still mean equal content (the kept-marker
+/// rule, a mutual source's stable content id), and a key rotation
+/// changes the markers once: the key's [id](MarkerKey::id) is in
+/// every marker and in the stamp, so the next sync refetches each
+/// rendered file and marks it under the new key.
+pub(crate) struct MarkerKey {
+  mac: Hmac<Sha256>,
+  /// Names the key in the markers (16 hex of a keyed hash: tells
+  /// keys apart, reveals nothing of them).
+  id: String,
 }
 
-/// The render input of a rendered marker.
-fn rendered_input_of(marker: &str) -> Option<&str> {
-  parse_rendered(marker).map(|(input, _)| input)
+impl MarkerKey {
+  /// The marker key of the source's filesystem: derived from the
+  /// filesystem's encryption key, or the instance default for a
+  /// filesystem not keyed yet (its first sync pins that key, see
+  /// [sync_write_key](super::sync_write_key)). The key must be
+  /// usable: a rendered source can neither write nor vouch for
+  /// its files without it.
+  async fn for_source(
+    source: &Source,
+  ) -> mogh_error::Result<MarkerKey> {
+    let filesystem =
+      query::filesystem::get_filesystem(source.filesystem.0.clone())
+        .await
+        .map_err(|e| {
+          e.error
+            .context("Filesystem is archived or no longer exists")
+        })?;
+    let key = match filesystem.encryption_key {
+      Some(key) => key,
+      None => {
+        query::encryption_key::default_encryption_key().await?.id
+      }
+    };
+    let master = usable_encryption_key(&key.0).await?;
+    MarkerKey::derive(&master.key, &source.filesystem.0)
+      .map_err(Into::into)
+  }
+
+  fn derive(
+    master: &Key,
+    filesystem: &str,
+  ) -> anyhow::Result<MarkerKey> {
+    let mut derived = Zeroizing::new([0u8; 32]);
+    Hkdf::<Sha256>::new(None, master.as_bytes())
+      .expand_multi_info(
+        &[MARKER_KEY_INFO, filesystem.as_bytes()],
+        &mut derived[..],
+      )
+      .map_err(|_| anyhow!("Failed to derive the marker key"))?;
+    let mac = Hmac::<Sha256>::new_from_slice(&derived[..])
+      .map_err(|_| anyhow!("Failed to key the marker hash"))?;
+    let id = hex(
+      &mac
+        .clone()
+        .chain_update(MARKER_KEY_ID_INPUT)
+        .finalize()
+        .into_bytes(),
+    )[..16]
+      .to_string();
+    Ok(MarkerKey { mac, id })
+  }
+
+  /// The keyed hash of a rendered file's bytes.
+  fn content_id(&self, data: &[u8]) -> String {
+    hex(&self.mac.clone().chain_update(data).finalize().into_bytes())
+  }
+
+  /// A rendered file's marker: this key's id, the render input and
+  /// the keyed hash of the rendered bytes.
+  fn rendered_marker(&self, input: &str, data: &[u8]) -> String {
+    format!(
+      "{RENDERED_PREFIX}{}:{input}:{}",
+      self.id,
+      self.content_id(data)
+    )
+  }
+
+  /// Whether a local marker vouches for the rendered content of
+  /// `input` as is, so its fetch can be skipped: a marker of this
+  /// key for the same render input. Never a legacy marker, nor one
+  /// of another key (each is replaced by the next fetch).
+  fn vouches(&self, marker: &str, input: &str) -> bool {
+    parse_rendered(marker).is_some_and(|marker| {
+      marker.key_id == Some(self.id.as_str()) && marker.input == input
+    })
+  }
 }
 
-/// `ci1:{32 hex}:{64 hex}` into its parts.
-fn parse_rendered(marker: &str) -> Option<(&str, &str)> {
-  let (input, sha) =
-    marker.strip_prefix(RENDERED_PREFIX)?.split_once(':')?;
+/// A rendered marker's parts.
+struct Rendered<'a> {
+  /// The [MarkerKey] it was computed under; None for a legacy
+  /// (`ci1:`, unkeyed) marker.
+  key_id: Option<&'a str>,
+  input: &'a str,
+  content: &'a str,
+}
+
+/// `ci2:{16 hex}:{32 hex}:{64 hex}`, or the legacy
+/// `ci1:{32 hex}:{64 hex}`, into its parts.
+fn parse_rendered(marker: &str) -> Option<Rendered<'_>> {
   let is_hex = |value: &str, len: usize| {
     value.len() == len
       && value
         .bytes()
         .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
   };
-  (is_hex(input, 32) && is_hex(sha, 64)).then_some((input, sha))
+  if let Some(rest) = marker.strip_prefix(RENDERED_PREFIX) {
+    let mut parts = rest.split(':');
+    let (key_id, input, content) =
+      (parts.next()?, parts.next()?, parts.next()?);
+    return (parts.next().is_none()
+      && is_hex(key_id, 16)
+      && is_hex(input, 32)
+      && is_hex(content, 64))
+    .then_some(Rendered {
+      key_id: Some(key_id),
+      input,
+      content,
+    });
+  }
+  let (input, content) = marker
+    .strip_prefix(LEGACY_RENDERED_PREFIX)?
+    .split_once(':')?;
+  (is_hex(input, 32) && is_hex(content, 64)).then_some(Rendered {
+    key_id: None,
+    input,
+    content,
+  })
 }
 
 /// The mode the remote renders the node with: its own, else the
@@ -1141,10 +1308,12 @@ fn raw_digest(files: &[RemoteFile]) -> String {
 }
 
 /// The rendered tree's digest: the environments, their fingerprint
-/// (or `volatile`), and every file's path, render input and perm.
+/// (or `volatile`), the marker key's id, and every file's path,
+/// render input and perm.
 fn rendered_digest(
   environments: &[String],
   fingerprint: Option<&str>,
+  marker_key: &str,
   files: &[RemoteFile],
   inputs: &[String],
 ) -> String {
@@ -1164,6 +1333,7 @@ fn rendered_digest(
     format!("fingerprint {}\n", fingerprint.unwrap_or("volatile"))
       .as_bytes(),
   );
+  hasher.update(format!("marker key {marker_key}\n").as_bytes());
   for line in lines {
     hasher.update(line.as_bytes());
   }
@@ -1313,32 +1483,105 @@ mod tests {
     assert_eq!(unknown.own_mode, InterpolationMode::Inherit);
   }
 
+  /// The marker key of a filesystem under a test master key.
+  fn marker_key(byte: u8, filesystem: &str) -> MarkerKey {
+    MarkerKey::derive(&Key::from_bytes(&mut [byte; 32]), filesystem)
+      .unwrap()
+  }
+
   #[test]
   fn rendered_markers_round_trip_and_pass_through() {
+    let key = marker_key(1, "fs_a");
     let input = render_input("abc", "Brackets");
     assert_eq!(input.len(), 32);
-    let marker = rendered_marker(&input, b"db=pw");
-    assert_eq!(rendered_input_of(&marker), Some(input.as_str()));
+    let marker = key.rendered_marker(&input, b"db=pw");
+    let parsed = parse_rendered(&marker).unwrap();
+    assert_eq!(parsed.key_id, Some(key.id.as_str()));
+    assert_eq!(parsed.input, input);
+    assert!(key.vouches(&marker, &input));
     assert!(valid_passthrough(&marker));
-    assert!(marker.len() <= 128);
-    assert_eq!(rendered_input_of("ci1:short:sha"), None);
-    assert_eq!(rendered_input_of("0123abcd"), None);
+    assert!(marker.len() <= 128, "{}", marker.len());
+    assert!(parse_rendered("ci2:short:sha:x").is_none());
+    assert!(parse_rendered("0123abcd").is_none());
     // The input depends on the content and the mode only.
     assert_ne!(input, render_input("abd", "Brackets"));
     assert_ne!(input, render_input("abc", "Disabled"));
   }
 
+  /// The content id is a keyed hash: deterministic for one
+  /// filesystem and key (equal markers, equal content), different
+  /// under another key or filesystem, and never the bare sha256 a
+  /// database dump could test guesses against. A marker vouches
+  /// for its input under its own key only: after a key rotation
+  /// (or the upgrade from unkeyed `ci1:` markers) every file is
+  /// fetched again once.
+  #[test]
+  fn rendered_markers_are_keyed() {
+    let input = render_input("abc", "Brackets");
+    let data = b"DB_PASSWORD=123456";
+    let key = marker_key(1, "fs_a");
+    let marker = key.rendered_marker(&input, data);
+    assert_eq!(
+      marker,
+      marker_key(1, "fs_a").rendered_marker(&input, data)
+    );
+    let rotated = marker_key(2, "fs_a");
+    let other_fs = marker_key(1, "fs_b");
+    for other in [&rotated, &other_fs] {
+      let other_marker = other.rendered_marker(&input, data);
+      assert_ne!(
+        parse_rendered(&other_marker).unwrap().content,
+        parse_rendered(&marker).unwrap().content
+      );
+      assert_ne!(other.id, key.id);
+      assert!(!other.vouches(&marker, &input));
+    }
+    assert!(!marker.contains(&hex(&Sha256::digest(data))));
+    assert!(!key.vouches(&marker, &render_input("abd", "Brackets")));
+    // A legacy marker is read (a kept file's mode, a remote's
+    // content id) but never vouches.
+    let legacy = format!(
+      "{LEGACY_RENDERED_PREFIX}{input}:{}",
+      hex(&Sha256::digest(data))
+    );
+    assert!(parse_rendered(&legacy).unwrap().key_id.is_none());
+    assert_eq!(
+      kept_mode(Some(&legacy)),
+      Some(InterpolationMode::Disabled)
+    );
+    assert!(!key.vouches(&legacy, &input));
+  }
+
   #[test]
   fn rendered_inputs_converge_between_mutual_sources() {
     // A renders B's file, B renders A's: each side's input hashes
-    // the other's content hash, not its whole marker, so a stable
-    // content gives a stable input on both sides.
+    // the other's content id, not its whole marker, so a stable
+    // content gives a stable input on both sides (each side's
+    // content ids are stable under its own key).
+    let b_key = marker_key(2, "fs_b");
     let b_marker =
-      rendered_marker(&render_input("x", "Brackets"), b"b");
+      b_key.rendered_marker(&render_input("x", "Brackets"), b"b");
     let a_input = render_input(&b_marker, "Disabled");
     let b_marker_later =
-      rendered_marker(&render_input("y", "Brackets"), b"b");
+      b_key.rendered_marker(&render_input("y", "Brackets"), b"b");
     assert_eq!(a_input, render_input(&b_marker_later, "Disabled"));
+    // A remote still writing unkeyed markers converges too.
+    let legacy = |input: &str| {
+      format!(
+        "{LEGACY_RENDERED_PREFIX}{input}:{}",
+        hex(&Sha256::digest(b"b"))
+      )
+    };
+    assert_eq!(
+      render_input(
+        &legacy(&render_input("x", "Brackets")),
+        "Disabled"
+      ),
+      render_input(
+        &legacy(&render_input("y", "Brackets")),
+        "Disabled"
+      )
+    );
   }
 
   #[test]
@@ -1405,12 +1648,17 @@ mod tests {
     let inputs = [String::from("i")];
     let envs = [String::from("app/prod")];
     assert_ne!(
-      rendered_digest(&envs, Some("fp1"), &files, &inputs),
-      rendered_digest(&envs, Some("fp2"), &files, &inputs)
+      rendered_digest(&envs, Some("fp1"), "k1", &files, &inputs),
+      rendered_digest(&envs, Some("fp2"), "k1", &files, &inputs)
     );
     assert_ne!(
-      rendered_digest(&envs, Some("fp1"), &files, &inputs),
-      rendered_digest(&envs, None, &files, &inputs)
+      rendered_digest(&envs, Some("fp1"), "k1", &files, &inputs),
+      rendered_digest(&envs, None, "k1", &files, &inputs)
+    );
+    // A rotated marker key: every file is fetched again once.
+    assert_ne!(
+      rendered_digest(&envs, Some("fp1"), "k1", &files, &inputs),
+      rendered_digest(&envs, Some("fp1"), "k2", &files, &inputs)
     );
   }
 
@@ -1445,8 +1693,8 @@ mod tests {
 
   #[test]
   fn kept_files_keep_their_mode_until_rendered_content_lands() {
-    let rendered =
-      rendered_marker(&render_input("x", "Brackets"), b"d");
+    let rendered = marker_key(1, "fs_a")
+      .rendered_marker(&render_input("x", "Brackets"), b"d");
     assert_eq!(
       kept_mode(Some(&rendered)),
       Some(InterpolationMode::Disabled)

@@ -1,13 +1,15 @@
 //! Application level encryption: master keys ([keys]), the data
 //! envelopes under them ([envelope]), the entity decrypt helpers
-//! ([entities]), the key rotations ([rotation]), the sealing of
-//! app secrets under the app key ([app]) and the first key of a
-//! new install ([first_key]). The public surface is re-exported
+//! ([entities]), the providers' inline credentials ([credential]),
+//! the key rotations ([rotation]), the sealing of app secrets under
+//! the app key ([app]) and the first key of a new install
+//! ([first_key]). The public surface is re-exported
 //! here explicitly, so callers use `crate::encryption::<item>`
 //! paths; add to the lists below when a new item needs to be
 //! reachable from outside the module.
 
 mod app;
+mod credential;
 mod entities;
 mod envelope;
 mod first_key;
@@ -16,12 +18,16 @@ mod keys;
 mod rotation;
 
 pub use app::{seal_app_secret, seal_login_provider_secret};
+pub use credential::provider_credential;
 pub use entities::decrypt_secret_value;
 pub use entities::{
   Interpolation, decrypt_checkpoint, decrypt_checkpoints_lossy,
   decrypt_node, decrypt_nodes_lossy, decrypt_secret,
-  decrypt_secrets_lossy, encrypt_checkpoint, strict_secret_value,
+  decrypt_secrets_lossy, encrypt_checkpoint, read_node,
+  strict_secret_value,
 };
+#[cfg(test)]
+pub(crate) use envelope::rewrap_data_key;
 pub use envelope::{
   decrypt_data, decrypt_string, encrypt_data, into_plain,
   rotate_encryption_key, rotate_envelope_key,
@@ -31,9 +37,9 @@ pub use first_key::create_first_key_on_startup;
 pub(crate) use first_key::{FIRST_KEY_NAME, create_first_key};
 pub use keys::{
   LoadedKey, adopt_existing_key, convert_encryption_key,
-  decode_master_key, encryption_key_entities, encryption_key_entity,
-  encryption_keys, initialize_encryption_keys, is_not_initialized,
-  new_verification, read_or_create_key_file, set_self_loading,
+  encryption_key_entities, encryption_key_entity, encryption_keys,
+  initialize_encryption_keys, is_not_initialized, new_verification,
+  read_key_file, read_or_create_key_file, set_self_loading,
   usable_encryption_key, verify_master_key,
 };
 pub(crate) use rotation::move_provider_credential;

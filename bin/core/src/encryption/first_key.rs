@@ -4,10 +4,11 @@
 //! further takes a chosen app key). So Core creates one at startup
 //! when the install has none (archived ones included): a Disk key
 //! named `Local`, its file at the config's `first_key_path`
-//! (`/config/keys/local.ec` by default, beside Core's own key pair
-//! on the `keys` volume), holding the default and app flags. It is
-//! a regular key afterwards: rename it, move the flags, rotate off
-//! it, archive it. `skip_first_key_creation` opts out.
+//! (`/config/keys/local.ec` by default, on the `keys` volume, which
+//! backups must keep: the file is the key's only copy), holding the
+//! default and app flags. It is a regular key afterwards: rename
+//! it, move the flags, rotate off it, archive it.
+//! `skip_first_key_creation` opts out.
 //!
 //! The key file is the source of truth, as for every Disk key: a
 //! database wiped while the volume survived gets the key back with
@@ -25,7 +26,7 @@ use cicada_client::entities::{
   log::{LogOperation, LogTargetKind},
 };
 use mogh_encryption::Key;
-use mogh_error::{StatusCode, anyhow::Context as _};
+use mogh_error::StatusCode;
 use tracing::{info, warn};
 
 use crate::{
@@ -93,17 +94,8 @@ pub async fn create_first_key(
     return Ok(None);
   }
   // The key file's directory, when it is not there yet (a path
-  // outside the `keys` volume).
-  if let Some(parent) = std::path::Path::new(path).parent()
-    && !parent.as_os_str().is_empty()
-  {
-    tokio::fs::create_dir_all(parent).await.with_context(|| {
-      format!(
-        "Failed to create the key file's directory {}",
-        parent.display()
-      )
-    })?;
-  }
+  // outside the `keys` volume), is created (and synced) with the
+  // file.
   let KeyFile {
     key,
     encoded: _,

@@ -42,12 +42,15 @@ use crate::{
   db::{
     query::{
       self,
+      credential::ProviderTable,
       filesystem_source::Source,
       node::{CreateNodeData, NewNode, NewNodeParent, SyncDataWrite},
     },
     sql::new_id,
   },
-  encryption::{decrypt_string, encrypt_data, usable_encryption_key},
+  encryption::{
+    encrypt_data, provider_credential, usable_encryption_key,
+  },
 };
 
 pub mod cicada;
@@ -85,8 +88,10 @@ pub async fn ensure_filesystem_not_managed(
 const POLL_TICK: Duration = Duration::from_secs(30);
 
 /// One sync at a time per provider: Refresh, the poll loop, and
-/// source-mutating writes serialize instead of racing. Entries are
-/// never evicted — one `Arc<Mutex>` per provider ever synced is
+/// source-mutating writes serialize instead of racing. A lock of
+/// the process: one Core serves a database (decision D11; several
+/// would each sync every due provider at once). Entries are never
+/// evicted — one `Arc<Mutex>` per provider ever synced is
 /// negligible, and eviction would race lock acquisition.
 pub fn sync_lock(provider_id: &str) -> Arc<tokio::sync::Mutex<()>> {
   static LOCKS: OnceLock<
@@ -116,30 +121,61 @@ pub async fn sync_locks<'a>(
   guards
 }
 
+/// The [sync_lock]s a key-wide rotation off one of `keys` holds:
+/// those of the providers sourcing a filesystem on a key or holding
+/// nodes under one ([source_providers_of_keys]), re-read inside the
+/// locks until no other provider joined (a source set meanwhile on
+/// such a filesystem). A sync writes its files under the keys it
+/// read when it started, so one running beside the rotation would
+/// put the files it writes afterwards back on the old key; held, the
+/// rotation waits for a sync in flight and then moves what it
+/// wrote, and a later sync reads the new keys.
+///
+/// [source_providers_of_keys]: query::filesystem_source::source_providers_of_keys
+pub async fn key_sync_guard(
+  keys: &[EncryptionKeyId],
+) -> mogh_error::Result<Vec<tokio::sync::OwnedMutexGuard<()>>> {
+  loop {
+    let providers =
+      query::filesystem_source::source_providers_of_keys(keys)
+        .await?;
+    let guards = sync_locks(
+      providers.iter().map(|provider| provider.0.as_str()),
+    )
+    .await;
+    let now =
+      query::filesystem_source::source_providers_of_keys(keys)
+        .await?;
+    if now.iter().all(|provider| providers.contains(provider)) {
+      return Ok(guards);
+    }
+  }
+}
+
 /// The provider's credential (git: the https token; Cicada: the
-/// api secret or signing key): the decrypted inline credential,
-/// the token file's contents, or None (anonymous git).
+/// api secret or signing key): the inline credential, decrypted
+/// under the key it rests under now ([provider_credential]: 409
+/// while that key awaits initialization), the token file's
+/// contents, or None (anonymous git).
 pub async fn resolve_token(
   provider: &FilesystemProviderRecord,
 ) -> mogh_error::Result<Option<SecretString>> {
   if provider.credential_set {
-    let encryption_key = provider.encryption_key.as_ref().context(
-      "Filesystem provider has an inline credential but no encryption key",
-    )?;
-    let data =
-      query::filesystem_provider::get_filesystem_provider_credential(
-        &provider.id,
-      )
-      .await?
-      .context(
-        "Filesystem provider inline credential missing from database",
-      )?;
-    let token =
-      decrypt_string(&encryption_key.0, data, &provider.id.0)
-        .await?
+    let token = provider_credential(
+      ProviderTable::Filesystem,
+      &provider.id,
+    )
+    .await
+    .map_err(|e| {
+      e.error
         .context(
-          "Filesystem provider credential encryption key is not initialized",
-        )?;
+          "Failed to read the filesystem provider's credential",
+        )
+        .status_code(e.status)
+    })?
+    .context(
+      "Filesystem provider inline credential missing from database",
+    )?;
     return Ok(Some(SecretString::from(token.trim().to_string())));
   }
   match &provider.token_path {
@@ -623,16 +659,18 @@ pub(crate) async fn apply_tree(
       if writes.len() >= SYNC_CHUNK_NODES || bytes >= SYNC_CHUNK_BYTES
       {
         bytes = 0;
-        query::node::update_nodes_from_sync(std::mem::take(
-          &mut writes,
-        ))
+        query::node::update_nodes_from_sync(
+          filesystem_id,
+          std::mem::take(&mut writes),
+        )
         .await?;
       }
     }
     Ok::<_, mogh_error::Error>(())
   }
   .await;
-  let flushed = query::node::update_nodes_from_sync(writes).await;
+  let flushed =
+    query::node::update_nodes_from_sync(filesystem_id, writes).await;
   queued?;
   flushed?;
 
@@ -836,10 +874,16 @@ impl<'a> CreateBatch<'a> {
 }
 
 /// The background sync loop: every tick, sync the providers whose
-/// poll interval has elapsed. Spawned once at Core startup.
+/// poll interval has elapsed. Spawned once at Core startup. The
+/// tick also drops the expired entries of the secret provider
+/// cache ([ProviderCache::evict_expired]), so fetched values never
+/// stay resident more than a tick past their TTL.
+///
+/// [ProviderCache::evict_expired]: crate::secret_providers::ProviderCache::evict_expired
 pub async fn poll_loop() {
   loop {
     tokio::time::sleep(POLL_TICK).await;
+    crate::secret_providers::provider_cache().evict_expired();
     let due =
       match query::filesystem_provider::list_filesystem_providers_to_sync()
         .await

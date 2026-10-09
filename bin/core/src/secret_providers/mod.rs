@@ -15,39 +15,39 @@ use cicada_client::entities::{
 };
 use dashmap::DashMap;
 use mogh_encryption::Zeroizing;
-use mogh_error::anyhow::{Context as _, anyhow};
+use mogh_error::{
+  AddStatusCodeError as _,
+  anyhow::{Context as _, anyhow},
+};
 use secrecy::SecretString;
 
 use crate::clients::{
   ProviderCredential, barbican::Barbican, cicada, vault,
 };
-use crate::encryption::decrypt_string;
+use crate::db::query::credential::ProviderTable;
+use crate::encryption::provider_credential;
 
-/// Resolve the provider's credential source: decrypt the stored
-/// inline credential, or point at the `token_path` file.
+/// Resolve the provider's credential source: the stored inline
+/// credential, decrypted under the key it rests under now
+/// ([provider_credential]: 409 while that key awaits
+/// initialization), or the `token_path` file.
 async fn resolve_credential(
   provider: &SecretProviderRecord,
 ) -> mogh_error::Result<ProviderCredential> {
   if provider.credential_set {
-    let encryption_key =
-      provider.encryption_key.as_ref().context(
-        "Secret provider has an inline credential but no encryption key",
-      )?;
-    let data =
-      crate::db::query::secret_provider::get_secret_provider_credential(
-        &provider.id,
-      )
-      .await?
-      .context("Secret provider inline credential missing from database")?;
-    let value = decrypt_string(
-      &encryption_key.0,
-      data,
-      &provider.id.0,
-    )
-    .await?
-    .context(
-      "Secret provider credential encryption key is not initialized",
-    )?;
+    let value =
+      provider_credential(ProviderTable::Secret, &provider.id)
+        .await
+        .map_err(|e| {
+          e.error
+            .context(
+              "Failed to read the secret provider's credential",
+            )
+            .status_code(e.status)
+        })?
+        .context(
+          "Secret provider inline credential missing from database",
+        )?;
     Ok(ProviderCredential::Inline(SecretString::from(
       value.to_string(),
     )))
@@ -86,9 +86,34 @@ fn cicada_map_mode_only() -> mogh_error::Error {
 const MAX_FAILURE_TTL: Duration = Duration::from_secs(30);
 
 /// The fetched values, wiped when dropped (from the caches on
-/// invalidation / expiry, from the resolution maps when the
-/// interpolation is done).
+/// invalidation, or once expired by [ProviderCache::evict_expired];
+/// from the resolution maps when the interpolation is done).
 pub type SecretValue = Zeroizing<String>;
+
+/// When a cache entry was fetched, and for how long it is served:
+/// the provider's TTL at the fetch (a provider write drops its
+/// mappings' entries, see [invalidate_provider_mappings]). Kept as
+/// the pair rather than an expiry instant, since a TTL is any i64
+/// of seconds and the clock cannot hold every sum.
+#[derive(Clone, Copy)]
+struct Fresh {
+  at: Instant,
+  ttl: Duration,
+}
+
+impl Fresh {
+  /// Fetched now, served for `ttl`.
+  fn now(ttl: Duration) -> Fresh {
+    Fresh {
+      at: Instant::now(),
+      ttl,
+    }
+  }
+
+  fn fresh(&self) -> bool {
+    self.at.elapsed() < self.ttl
+  }
+}
 
 /// TTL cache of mapping fetches: whole maps for Map mode
 /// mappings, per-name values for Path mode ones. Path mode also
@@ -96,18 +121,18 @@ pub type SecretValue = Zeroizing<String>;
 /// does not hit the store on every read.
 #[derive(Default)]
 pub struct ProviderCache {
-  maps: DashMap<String, (HashMap<String, SecretValue>, Instant)>,
+  maps: DashMap<String, (HashMap<String, SecretValue>, Fresh)>,
   /// Path mode values by mapping id, then name.
   values:
-    DashMap<String, HashMap<String, (Option<SecretValue>, Instant)>>,
+    DashMap<String, HashMap<String, (Option<SecretValue>, Fresh)>>,
   /// Path mode name enumerations (env file export).
-  listings: DashMap<String, (Vec<String>, Instant)>,
+  listings: DashMap<String, (Vec<String>, Fresh)>,
   /// Remote state descriptions (change detection), see
   /// [mapping_remote_state].
-  remote_states: DashMap<String, (Vec<(String, String)>, Instant)>,
+  remote_states: DashMap<String, (Vec<(String, String)>, Fresh)>,
   /// Cicada mapping failures (by mapping id, then which call:
   /// "map" / "state"), see [MAX_FAILURE_TTL].
-  failures: DashMap<(String, &'static str), (String, Instant)>,
+  failures: DashMap<(String, &'static str), (String, Fresh)>,
   /// Bumped by [ProviderCache::invalidate]. A fetch started under
   /// the old config checks its generation before caching, so an
   /// in-flight result cannot repopulate the cache with values the
@@ -128,28 +153,51 @@ impl ProviderCache {
     self.failures.retain(|(id, _), _| id != mapping_id);
   }
 
+  /// Drop every expired entry, its values wiped with it: one
+  /// nothing reads again would otherwise keep its values (whole
+  /// remote maps) resident for the life of the process, although
+  /// nothing may serve them past the TTL, the operator's bound on
+  /// how long fetched values are held. The poll loop runs it every
+  /// tick ([crate::filesystem_providers::poll_loop]), so a value
+  /// outlives its TTL by a tick at most.
+  ///
+  /// The remote states stay: metadata only (no value is ever read
+  /// for them), they are the baseline the next state read compares
+  /// with, and a dropped one would read as a remote change, dropping
+  /// content still fresh.
+  pub fn evict_expired(&self) {
+    self.maps.retain(|_, (_, fetched)| fetched.fresh());
+    self.values.retain(|_, values| {
+      values.retain(|_, (_, fetched)| fetched.fresh());
+      !values.is_empty()
+    });
+    self.listings.retain(|_, (_, fetched)| fetched.fresh());
+    self.failures.retain(|_, (_, fetched)| fetched.fresh());
+  }
+
   /// A cached Cicada failure of the call, still fresh.
   fn failure(
     &self,
     mapping_id: &str,
     call: &'static str,
-    ttl: Duration,
   ) -> Option<mogh_error::Error> {
     let entry = self.failures.get(&(mapping_id.to_string(), call))?;
-    let (message, at) = entry.value();
-    (at.elapsed() < ttl.min(MAX_FAILURE_TTL))
+    let (message, fetched) = entry.value();
+    fetched
+      .fresh()
       .then(|| anyhow!("{message} (cached failure)").into())
   }
 
-  /// Cache a Cicada call's failure, unless it is a hop limit
-  /// refusal or seen while serving a forwarded request (both
-  /// depend on the request, not the remote), or the mapping was
-  /// invalidated meanwhile.
+  /// Cache a Cicada call's failure for the mapping's TTL (at most
+  /// [MAX_FAILURE_TTL]), unless it is a hop limit refusal or seen
+  /// while serving a forwarded request (both depend on the request,
+  /// not the remote), or the mapping was invalidated meanwhile.
   fn remember_failure(
     &self,
     mapping_id: &str,
     call: &'static str,
     generation: u64,
+    ttl: Duration,
     error: &mogh_error::Error,
   ) {
     // A failure seen while serving a request that came through
@@ -163,7 +211,10 @@ impl ProviderCache {
     }
     self.failures.insert(
       (mapping_id.to_string(), call),
-      (format!("{:#}", error.error), Instant::now()),
+      (
+        format!("{:#}", error.error),
+        Fresh::now(ttl.min(MAX_FAILURE_TTL)),
+      ),
     );
   }
 
@@ -235,7 +286,7 @@ pub async fn resolve_mapping_names(
       if let Some(values) = cache.values.get(&mapping.id.0) {
         for name in names {
           match values.get(name) {
-            Some((value, at)) if at.elapsed() < ttl => {
+            Some((value, fetched)) if fetched.fresh() => {
               if let Some(value) = value {
                 resolved.insert(name.clone(), value.clone());
               }
@@ -251,7 +302,7 @@ pub async fn resolve_mapping_names(
         // linger forever (only live keys are overwritten).
         if let Some(mut values) = cache.values.get_mut(&mapping.id.0)
         {
-          values.retain(|_, (_, at)| at.elapsed() < ttl);
+          values.retain(|_, (_, fetched)| fetched.fresh());
         }
         let generation = cache.generation(&mapping.id.0);
         let credential = resolve_credential(provider).await?;
@@ -268,7 +319,7 @@ pub async fn resolve_mapping_names(
               .values
               .entry(mapping.id.0.clone())
               .or_default()
-              .insert(name.clone(), (value.clone(), Instant::now()));
+              .insert(name.clone(), (value.clone(), Fresh::now(ttl)));
           }
           if let Some(value) = value {
             resolved.insert(name, value);
@@ -310,7 +361,7 @@ async fn cached_names(
 ) -> mogh_error::Result<Vec<String>> {
   let cache = provider_cache();
   if let Some(entry) = cache.listings.get(&mapping.id.0)
-    && entry.value().1.elapsed() < ttl
+    && entry.value().1.fresh()
   {
     return Ok(entry.value().0.clone());
   }
@@ -340,7 +391,7 @@ async fn cached_names(
   if generation == cache.generation(&mapping.id.0) {
     cache
       .listings
-      .insert(mapping.id.0.clone(), (names.clone(), Instant::now()));
+      .insert(mapping.id.0.clone(), (names.clone(), Fresh::now(ttl)));
   }
   Ok(names)
 }
@@ -359,12 +410,12 @@ pub async fn mapping_remote_state(
   let ttl = Duration::from_secs(provider.cache_ttl_secs);
   let cache = provider_cache();
   if let Some(entry) = cache.remote_states.get(&mapping.id.0)
-    && entry.value().1.elapsed() < ttl
+    && entry.value().1.fresh()
   {
     return Ok(entry.value().0.clone());
   }
   if provider.kind == SecretProviderKind::Cicada
-    && let Some(failure) = cache.failure(&mapping.id.0, "state", ttl)
+    && let Some(failure) = cache.failure(&mapping.id.0, "state")
   {
     return Err(failure);
   }
@@ -373,7 +424,13 @@ pub async fn mapping_remote_state(
   if provider.kind == SecretProviderKind::Cicada
     && let Err(e) = &state
   {
-    cache.remember_failure(&mapping.id.0, "state", generation, e);
+    cache.remember_failure(
+      &mapping.id.0,
+      "state",
+      generation,
+      ttl,
+      e,
+    );
   }
   let mut state = state?;
   state.sort();
@@ -399,7 +456,7 @@ pub async fn mapping_remote_state(
   if generation == cache.generation(&mapping.id.0) {
     cache
       .remote_states
-      .insert(mapping.id.0.clone(), (state.clone(), Instant::now()));
+      .insert(mapping.id.0.clone(), (state.clone(), Fresh::now(ttl)));
   }
   Ok(state)
 }
@@ -478,12 +535,12 @@ async fn cached_map(
 ) -> mogh_error::Result<HashMap<String, SecretValue>> {
   let cache = provider_cache();
   if let Some(entry) = cache.maps.get(&mapping.id.0)
-    && entry.value().1.elapsed() < ttl
+    && entry.value().1.fresh()
   {
     return Ok(entry.value().0.clone());
   }
   if provider.kind == SecretProviderKind::Cicada
-    && let Some(failure) = cache.failure(&mapping.id.0, "map", ttl)
+    && let Some(failure) = cache.failure(&mapping.id.0, "map")
   {
     return Err(failure);
   }
@@ -495,7 +552,7 @@ async fn cached_map(
   if provider.kind == SecretProviderKind::Cicada
     && let Err(e) = &map
   {
-    cache.remember_failure(&mapping.id.0, "map", generation, e);
+    cache.remember_failure(&mapping.id.0, "map", generation, ttl, e);
   }
   let map = map?;
   // A concurrent invalidate means this fetch ran under the old
@@ -503,7 +560,7 @@ async fn cached_map(
   if generation == cache.generation(&mapping.id.0) {
     cache
       .maps
-      .insert(mapping.id.0.clone(), (map.clone(), Instant::now()));
+      .insert(mapping.id.0.clone(), (map.clone(), Fresh::now(ttl)));
   }
   Ok(map)
 }
@@ -704,22 +761,24 @@ fn parse_map(
 mod tests {
   use super::*;
 
+  const HOUR: Duration = Duration::from_secs(3600);
+
   #[test]
   fn invalidate_clears_all_caches_and_bumps_generation() {
     let cache = ProviderCache::default();
     cache
       .maps
-      .insert("m".into(), (HashMap::new(), Instant::now()));
+      .insert("m".into(), (HashMap::new(), Fresh::now(HOUR)));
     cache.values.insert(
       "m".into(),
-      HashMap::from([("a".to_string(), (None, Instant::now()))]),
+      HashMap::from([("a".to_string(), (None, Fresh::now(HOUR)))]),
     );
     cache
       .listings
-      .insert("m".into(), (Vec::new(), Instant::now()));
+      .insert("m".into(), (Vec::new(), Fresh::now(HOUR)));
     cache
       .remote_states
-      .insert("m".into(), (Vec::new(), Instant::now()));
+      .insert("m".into(), (Vec::new(), Fresh::now(HOUR)));
     let generation = cache.generation("m");
 
     cache.invalidate("m");
@@ -729,6 +788,66 @@ mod tests {
     assert!(cache.listings.get("m").is_none());
     assert!(cache.remote_states.get("m").is_none());
     assert_eq!(cache.generation("m"), generation + 1);
+  }
+
+  /// Expired entries are dropped (their values wiped) by the
+  /// sweep, not kept until the mapping is read again: fresh ones
+  /// stay, and so do the remote states (metadata, the baseline of
+  /// change detection). A TTL of any size is fine.
+  #[test]
+  fn expired_entries_are_evicted() {
+    let cache = ProviderCache::default();
+    let value = || Zeroizing::new(String::from("secret"));
+    let expired = || Fresh::now(Duration::ZERO);
+    let forever = Fresh::now(Duration::from_secs(i64::MAX as u64));
+    assert!(forever.fresh());
+    cache.maps.insert(
+      "old".into(),
+      (HashMap::from([("A".into(), value())]), expired()),
+    );
+    cache.maps.insert(
+      "new".into(),
+      (HashMap::from([("A".into(), value())]), forever),
+    );
+    cache.values.insert(
+      "old".into(),
+      HashMap::from([("a".into(), (Some(value()), expired()))]),
+    );
+    cache.values.insert(
+      "mixed".into(),
+      HashMap::from([
+        ("a".into(), (Some(value()), expired())),
+        ("b".into(), (Some(value()), Fresh::now(HOUR))),
+      ]),
+    );
+    cache
+      .listings
+      .insert("old".into(), (vec![String::from("a")], expired()));
+    cache.failures.insert(
+      ("old".into(), "map"),
+      (String::from("failed"), expired()),
+    );
+    cache
+      .remote_states
+      .insert("old".into(), (Vec::new(), expired()));
+
+    cache.evict_expired();
+
+    assert!(cache.maps.get("old").is_none());
+    assert!(cache.maps.get("new").is_some());
+    assert!(cache.values.get("old").is_none());
+    assert_eq!(
+      cache
+        .values
+        .get("mixed")
+        .unwrap()
+        .keys()
+        .collect::<Vec<_>>(),
+      ["b"]
+    );
+    assert!(cache.listings.get("old").is_none());
+    assert!(cache.failures.is_empty());
+    assert!(cache.remote_states.get("old").is_some());
   }
 
   #[test]

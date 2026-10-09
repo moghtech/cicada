@@ -8,7 +8,7 @@ use cicada_client::entities::{
   encryption_key::EncryptionKeyRecord,
   key_provider::{KeyProviderId, KeyProviderKind, KeyProviderRecord},
 };
-use mogh_encryption::{EnvelopeEncryptedData, Key, Zeroizing, aead};
+use mogh_encryption::Key;
 use mogh_error::{
   AddStatusCodeError,
   anyhow::{Context as _, anyhow},
@@ -18,8 +18,8 @@ use crate::{
   clients::{
     KeyCredential, barbican::Barbican, okms::Okms, vault::Vault,
   },
-  db::query,
-  encryption::encryption_keys,
+  db::query::{self, credential::ProviderTable},
+  encryption::provider_credential,
 };
 
 /// Vet a bootstrap key for the inline credentials of `providers`
@@ -98,9 +98,10 @@ pub async fn active_key_provider(
   Ok(provider)
 }
 
-/// Resolve a key provider's inline credential: fetch the envelope,
-/// load the bootstrap key, decrypt and parse. None when the
-/// provider uses credential files on the Core host.
+/// Resolve a key provider's inline credential: decrypted under the
+/// bootstrap key it rests under now ([provider_credential]: 409
+/// while that key awaits initialization), then parsed. None when
+/// the provider uses credential files on the Core host.
 ///
 /// Returns an explicitly boxed `Send` future to break the
 /// `get_or_insert` -> `resolve_provider_credential` ->
@@ -121,42 +122,17 @@ pub fn resolve_provider_credential<'a>(
     if !provider.credential_set {
       return Ok(None);
     }
-    // The bootstrap key read with the envelope, not the record's:
-    // a credential moved onto another bootstrap key since the record
-    // was read unwraps under the key it rests under now.
-    let (bootstrap, data) =
-      query::key_provider::get_key_provider_credential_with_key(
-        &provider.id,
-      )
-      .await?;
-    let data = data.context(
-      "Key provider inline credential missing from database",
-    )?;
-    let bootstrap = bootstrap.context(
-      "Key provider has an inline credential but no bootstrap key",
-    )?;
-    let master = encryption_keys()
-      .get_or_insert(&bootstrap.0)
+    let data = provider_credential(ProviderTable::Key, &provider.id)
       .await
       .map_err(|e| {
-        e.error.context(
-          "Failed to load the bootstrap key holding the KMS credential",
-        )
-      })?;
-    let data = EnvelopeEncryptedData {
-      key: mogh_encryption::EncryptedData {
-        data: data.key,
-        nonce: data.key_nonce,
-      },
-      data: mogh_encryption::EncryptedData {
-        data: data.data,
-        nonce: data.data_nonce,
-      },
-    };
-    let bytes =
-      aead::envelope_decrypt(&data, &master.key, &provider.id.0)
-        .context("Failed to decrypt key provider credential")?;
-    serde_json::from_slice(&bytes)
+        e.error
+          .context("Failed to read the key provider's credential")
+          .status_code(e.status)
+      })?
+      .context(
+        "Key provider inline credential missing from database",
+      )?;
+    serde_json::from_str(&data)
       .map_err(crate::clients::json_error)
       .context("Invalid key provider credential payload")
       .map(Some)
@@ -205,21 +181,19 @@ pub async fn probe_key_provider(
         "OvhKms providers are verified through their keys: create a key on the provider first (its creation exercises the KMS)",
       )?;
       let wrapped = key.key.as_deref().context("unreachable")?;
-      let raw = Zeroizing::new(
-        Okms::from_provider(
-          provider,
-          key.key_id.clone(),
-          credential,
-        )?
-        .decrypt_datakey(wrapped)
-        .await
-        .with_context(|| {
-          format!(
-            "Failed to unwrap key '{}' through the provider",
-            key.name
-          )
-        })?,
-      );
+      let raw = Okms::from_provider(
+        provider,
+        key.key_id.clone(),
+        credential,
+      )?
+      .decrypt_datakey(wrapped)
+      .await
+      .with_context(|| {
+        format!(
+          "Failed to unwrap key '{}' through the provider",
+          key.name
+        )
+      })?;
       let raw = Key::from_slice(&raw)
         .context("OVH KMS returned invalid master key length")?;
       crate::encryption::verify_master_key(

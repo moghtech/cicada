@@ -24,30 +24,43 @@ pub enum CertificateSource {
 impl CertificateSource {
   /// The identity PEM bytes: certificate blocks with the private
   /// key appended, as `reqwest::Identity::from_pem` expects.
-  /// Wiped on drop (the private key is in there).
+  /// Wiped on drop (the private key is in there), as is every file
+  /// read on the way: the certificate file may hold the key too,
+  /// and the two files are joined into a buffer sized for both,
+  /// never grown (a grown buffer leaves its smaller copy behind
+  /// unwiped).
   async fn pem(
     &self,
   ) -> mogh_error::anyhow::Result<Zeroizing<Vec<u8>>> {
-    Ok(Zeroizing::new(match self {
-      Self::Inline(pem) => pem.expose_secret().as_bytes().to_vec(),
+    match self {
+      Self::Inline(pem) => {
+        Ok(Zeroizing::new(pem.expose_secret().as_bytes().to_vec()))
+      }
       Self::Files {
         certificate_path,
         key_path,
       } => {
-        let mut pem =
+        let certificate = Zeroizing::new(
           tokio::fs::read(certificate_path).await.context(
             "Failed to read OVH KMS access certificate file",
-          )?;
-        if let Some(key_path) = key_path {
-          let key = tokio::fs::read(key_path).await.context(
+          )?,
+        );
+        let Some(key_path) = key_path else {
+          return Ok(certificate);
+        };
+        let key =
+          Zeroizing::new(tokio::fs::read(key_path).await.context(
             "Failed to read OVH KMS access certificate key file",
-          )?;
-          pem.push(b'\n');
-          pem.extend_from_slice(&key);
-        }
-        pem
+          )?);
+        let mut pem = Zeroizing::new(Vec::with_capacity(
+          certificate.len() + 1 + key.len(),
+        ));
+        pem.extend_from_slice(&certificate);
+        pem.push(b'\n');
+        pem.extend_from_slice(&key);
+        Ok(pem)
       }
-    }))
+    }
   }
 }
 
@@ -114,31 +127,33 @@ impl Okms {
 
   /// Generate a fresh data key inside the KMS, wrapped by the
   /// remote service key (requires the `wrapKey` operation).
-  /// Returns the raw key bytes and the opaque wrapped blob
-  /// (a JWE token) to store on the encryption key record.
+  /// Returns the raw key bytes (wiped on drop: they are the master
+  /// key) and the opaque wrapped blob (a JWE token) to store on the
+  /// encryption key record.
   pub async fn generate_datakey(
     &self,
     name: &str,
-  ) -> mogh_error::anyhow::Result<(Vec<u8>, String)> {
+  ) -> mogh_error::anyhow::Result<(Zeroizing<Vec<u8>>, String)> {
     let res: GenerateDataKeyResponse = self
       .request("datakey", &GenerateDataKeyRequest { name, size: 256 })
       .await?;
     let plaintext = res
       .plaintext
       .context("OVH KMS datakey response missing plaintext")?;
-    Ok((decode_base64(&plaintext)?, res.key))
+    Ok((decode_base64(plaintext.expose_secret())?, res.key))
   }
 
   /// Unwrap a blob produced by [Okms::generate_datakey] (requires
-  /// the `unwrapKey` operation), returning the raw key bytes.
+  /// the `unwrapKey` operation), returning the raw key bytes, wiped
+  /// on drop.
   pub async fn decrypt_datakey(
     &self,
     key: &str,
-  ) -> mogh_error::anyhow::Result<Vec<u8>> {
+  ) -> mogh_error::anyhow::Result<Zeroizing<Vec<u8>>> {
     let res: DecryptDataKeyResponse = self
       .request("datakey/decrypt", &DecryptDataKeyRequest { key })
       .await?;
-    decode_base64(&res.plaintext)
+    decode_base64(res.plaintext.expose_secret())
   }
 
   async fn request<B: Serialize, R: for<'de> Deserialize<'de>>(
@@ -223,13 +238,27 @@ fn operation_url(
 }
 
 /// Go servers emit padded standard base64 for byte fields,
-/// but accept the unpadded variant defensively.
-fn decode_base64(value: &str) -> mogh_error::anyhow::Result<Vec<u8>> {
-  BASE64
-    .decode(value.as_bytes())
-    .or_else(|_| {
-      data_encoding::BASE64_NOPAD
-        .decode(value.trim_end_matches('=').as_bytes())
+/// but accept the unpadded variant defensively. The bytes are key
+/// material: decoded into a buffer of their own, wiped on drop,
+/// also when an attempt fails part way (`Encoding::decode` would
+/// free what it decoded before a bad symbol unwiped).
+fn decode_base64(
+  value: &str,
+) -> mogh_error::anyhow::Result<Zeroizing<Vec<u8>>> {
+  let decode = |encoding: &data_encoding::Encoding, value: &str| {
+    let len = encoding.decode_len(value.len()).ok()?;
+    let mut decoded = Zeroizing::new(vec![0u8; len]);
+    let len =
+      encoding.decode_mut(value.as_bytes(), &mut decoded).ok()?;
+    decoded.truncate(len);
+    Some(decoded)
+  };
+  decode(&BASE64, value)
+    .or_else(|| {
+      decode(
+        &data_encoding::BASE64_NOPAD,
+        value.trim_end_matches('='),
+      )
     })
     .context("Invalid base64 bytes in OVH KMS response")
 }
@@ -246,8 +275,9 @@ struct GenerateDataKeyRequest<'a> {
 struct GenerateDataKeyResponse {
   /// The wrapped data key blob (JWE token).
   key: String,
-  /// Standard base64 encoded raw key bytes.
-  plaintext: Option<String>,
+  /// Standard base64 encoded raw key bytes: the master key, so
+  /// wiped on drop.
+  plaintext: Option<SecretString>,
 }
 
 #[derive(Serialize)]
@@ -258,8 +288,9 @@ struct DecryptDataKeyRequest<'a> {
 
 #[derive(Deserialize)]
 struct DecryptDataKeyResponse {
-  /// Standard base64 encoded raw key bytes.
-  plaintext: String,
+  /// Standard base64 encoded raw key bytes: the master key, so
+  /// wiped on drop.
+  plaintext: SecretString,
 }
 
 #[cfg(test)]
@@ -292,6 +323,83 @@ mod tests {
     .expect("cut off, not read to the end")
     .unwrap_err();
     assert!(format!("{error:#}").contains("exceeds"), "{error:#}");
+  }
+
+  /// The data key comes back as Go encodes bytes (padded standard
+  /// base64), or unpadded; anything else is refused without being
+  /// echoed.
+  #[tokio::test]
+  async fn data_keys_decode_padded_or_unpadded() {
+    use crate::db::tests::cicada_mock::MockCore;
+    let mock = MockCore::start().await;
+    let okms = Okms {
+      endpoint: mock.endpoint(),
+      kms_id: String::from("kms"),
+      key_id: Some(String::from("key")),
+      token: Some(ProviderCredential::Inline("token".into())),
+      certificate: None,
+    };
+    let material = [0xfbu8; 32];
+    let padded = BASE64.encode(&material);
+    for plaintext in [padded.as_str(), padded.trim_end_matches('=')] {
+      mock.script(
+        "/api/kms/v1/servicekey/key/datakey/decrypt",
+        axum::http::StatusCode::OK,
+        &serde_json::json!({ "plaintext": plaintext }).to_string(),
+      );
+      let key = okms.decrypt_datakey("blob").await.unwrap();
+      assert_eq!(key.as_slice(), material.as_slice());
+    }
+    mock.script(
+      "/api/kms/v1/servicekey/key/datakey",
+      axum::http::StatusCode::OK,
+      &serde_json::json!({ "key": "jwe", "plaintext": padded })
+        .to_string(),
+    );
+    let (key, wrapped) = okms.generate_datakey("k").await.unwrap();
+    assert_eq!(key.as_slice(), material.as_slice());
+    assert_eq!(wrapped, "jwe");
+    mock.script(
+      "/api/kms/v1/servicekey/key/datakey/decrypt",
+      axum::http::StatusCode::OK,
+      r#"{"plaintext": "supersecret*value"}"#,
+    );
+    let error = format!(
+      "{:#}",
+      okms.decrypt_datakey("blob").await.unwrap_err()
+    );
+    assert!(error.contains("Invalid base64"), "{error}");
+    assert!(!error.contains("supersecret"), "{error}");
+  }
+
+  /// The access certificate and its key from two files: joined in
+  /// one PEM, the key after the certificate blocks.
+  #[tokio::test]
+  async fn certificate_files_join_into_one_pem() {
+    let dir = std::env::temp_dir().join(format!(
+      "cicada-okms-pem-{}",
+      uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let certificate = dir.join("cert.pem");
+    let key = dir.join("key.pem");
+    std::fs::write(&certificate, "CERTIFICATE").unwrap();
+    std::fs::write(&key, "PRIVATE KEY").unwrap();
+    let source =
+      |key_path: Option<&std::path::Path>| CertificateSource::Files {
+        certificate_path: certificate.to_str().unwrap().to_string(),
+        key_path: key_path
+          .map(|path| path.to_str().unwrap().to_string()),
+      };
+    assert_eq!(
+      source(Some(&key)).pem().await.unwrap().as_slice(),
+      b"CERTIFICATE\nPRIVATE KEY"
+    );
+    assert_eq!(
+      source(None).pem().await.unwrap().as_slice(),
+      b"CERTIFICATE"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
   }
 
   /// A transport error names no url (the endpoint and ids are
