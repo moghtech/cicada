@@ -21,7 +21,7 @@ User sign-on supports **username/password** and **OAuth (GitHub, Google, and gen
 
 | Flag | Grants | Who sets it | Guard |
 |---|---|---|---|
-| `enabled` | Access at all. A disabled user cannot log in, has no API access, and an open session stops working: the login token is refused with `401`, on `/auth/manage` too, so no password change, key creation or 2FA edit outlives the flag | An admin. New sign-ups start disabled until an admin enables them, unless `enable_new_users` is set | A user cannot disable themself: `enabled` in their own `UpdateUser` is ignored, and the rest applies. The last super admin cannot be disabled (`409`) |
+| `enabled` | Access at all. A disabled user cannot log in, has no API access, and an open session stops working: the login token (and every API key of the user) is refused with `403` *User is not enabled*, on `/auth/manage` too, without counting against the IP's login attempts, so no password change, key creation or 2FA edit outlives the flag | An admin. New sign-ups start disabled until an admin enables them, unless `enable_new_users` is set | A user cannot disable themself: `enabled` in their own `UpdateUser` is ignored, and the rest applies. The last super admin cannot be disabled (`409`) |
 | `admin` | Full API access. Admins bypass policy checks entirely | A super admin, on another user | Users cannot change their own flags, which their own `UpdateUser` ignores. Revoking it from the last super admin is refused (`409`) |
 | `super_admin` | Grants and revokes *other* users' `admin` and `super_admin` flags, and is the only user who can edit or delete a super admin | A super admin, on another user | The last super admin (enabled, with both flags) can never be demoted, disabled or deleted: `409 Conflict`, and a batch delete containing them is refused whole |
 
@@ -37,13 +37,13 @@ The last-super-admin guard keeps someone around who can grant the flags. Some wr
 ### The first user and `CreateUser`
 
 - The first user to sign up becomes an enabled super admin, or Core creates that user from the config: [`init_admin_username`](./setup/advanced.mdx#registration) names a user Core creates, with the same flags, on a start that finds no user.
-- The bootstrap is serialized across Core instances, so two sign-ups racing on an empty installation cannot both claim it, and the loser becomes a plain user. The init admin takes the same lock, and is not created at all when a sign-up gets there first.
-- Admins create users directly with `CreateUser` or the Users page, optionally without a password, in which case the user can only log in through an external provider until they set one.
+- The bootstrap is serialized in the database, so two sign-ups racing on an empty installation cannot both claim it, and the loser becomes a plain user. The init admin takes the same lock, and is not created at all when a sign-up gets there first.
+- Admins create users directly with `CreateUser` or the Users page, with a password the user then logs in with. A user created without a password cannot log in at all: no request sets another user's password, and an external login reaches only a user it is linked to, which only the logged in user can link. A person signing in through a provider under the same name gets a new user of their own (the name suffixed when it is taken), without the created user's groups or flags. People who log in through a provider sign up themselves (see [Registration](./setup/advanced.mdx#registration)), and an admin grants their access afterwards.
 
 ```hcl
 resource "cicada_user" "deployer" {
   username = "deployer"
-  password = var.deployer_password # create only; omit it for provider-only login
+  password = var.deployer_password # create only; without one the user cannot log in
   groups   = ["deployers"]
   # admin / super_admin need a super admin's key
 }
@@ -51,7 +51,7 @@ resource "cicada_user" "deployer" {
 
 ### Workload users
 
-Machines can act as users too, without a stored credential. With [workload identity](./setup/advanced.mdx#workload-identity), a CI job or Kubernetes service account exchanges its platform's token for a short-lived Cicada token and acts as the user of the rule it matched. That user gets its groups, admin flag and enabled state from the rule and its issuer alone, so a workload is stopped by disabling its rule or issuer (with a restart, for an issuer in the Core config), not the user, and `UpdateUser` refuses `enabled`, `groups`, `admin` and `super_admin` on it with `400`. It holds no login of its own, is never a super admin, and does not count as the first user.
+Machines can act as users too, without a stored credential. With [workload identity](./setup/advanced.mdx#workload-identity), a CI job or Kubernetes service account exchanges its platform's token for a short-lived Cicada token and acts as the user of the rule it matched. That user gets its groups, admin flag and enabled state from the rule and its issuer alone, so a workload is stopped by disabling its rule or issuer (with a restart, for an issuer in the Core config), not the user, and `UpdateUser` refuses `enabled`, `groups`, `admin` and `super_admin` on it with `400`. It holds no login of its own, is never a super admin, and does not count as the first user. It creates no credential either, whatever its rule grants: an admin rule's user is refused (`403`) onboarding keys or a new public key of one, recovery keys, devices or new public keys of one, and users with a password, any of which would outlive the rule.
 
 <details>
 <summary>Switching accounts in the UI</summary>
@@ -59,8 +59,17 @@ Machines can act as users too, without a stored credential. With [workload ident
 - The UI keeps the login tokens of every account you sign in to on a browser, so the user menu can **switch accounts** without re-entering credentials, or log any of them out individually.
 - The browser's tabs share these tokens, each tab with its own current account.
 - Logging an account out in one tab logs it out of every tab. A tab showing that account goes to the login page at once, dropping what it had loaded, decrypted secrets included, as switching accounts does.
-- A tab whose token Core refuses (expired, its user deleted, or outside the user's IP whitelist) goes to the login page without sending the token again, since every refused request but an expired session's counts against the [login rate limit](./setup/advanced.mdx#rate-limiting) of its IP.
+- A tab whose token Core refuses (expired, ended, its user deleted, or outside the user's IP whitelist) goes to the login page without sending the token again, since every refused request but an expired or ended session's counts against the [login rate limit](./setup/advanced.mdx#rate-limiting) of its IP.
 - A disabled user's tab instead shows *User Not Enabled*, since Core still lets a user read its own account, and keeps checking until the user is enabled again or logs out. Everything else refuses the token.
+
+</details>
+
+<details>
+<summary>Ending sessions</summary>
+
+- Changing how a user logs in (the password, enrolling or removing TOTP or a passkey, unlinking a login) ends every other login session of the user: their tokens are refused with `401` *The session has ended*, without counting against the IP's login attempts. The session which made the change stays, so the UI isn't logged out while it shows, say, the new recovery codes.
+- `EndUserSessions` ends all of a user's login sessions, the one making the request included (log out everywhere). Users end their own, admins anyone's, and a super admin's takes a super admin.
+- Login sessions are the tokens Core issues at a login: the UI's, a Vault client's JWT, a workload's exchanged token. API keys, signing keys and API tokens are separate credentials, none of this ends them: disable or delete them.
 
 </details>
 
@@ -371,7 +380,7 @@ Everything *not* covered by policies is admin-only, meaning users, devices, poli
 |---|---|---|
 | Admin-only kinds | Admins | Users, devices, policies, onboarding keys, groups (`ListGroups`, like the users, devices and policies it joins), encryption keys, the checkpoint writes, and the full records of instance metadata |
 | [Checkpoint history](./checkpoints.md#reading-checkpoints) | **Users** granted the file's filesystem or the secret's environment | `ListCheckpoints`, `GetCheckpointInfo` and `GetCheckpoint` on that file or secret. Devices get a `403`, even on a grant |
-| [Archived resources](./checkpoints.md#archive) by id | Admins | Archived files, secrets, providers and encryption keys, the files of an archived filesystem, the secrets and secret mappings of an archived environment, and their checkpoints. Everyone else gets the `404` of a missing resource, granted or not, while the [Archive page](./checkpoints.md#the-archive-page) still lists what they are granted |
+| [Archived resources](./checkpoints.md#archive) by id | Admins | Archived files, secrets, providers and encryption keys, the files of an archived filesystem, the secrets and secret mappings of an archived environment, and their checkpoints, as well as a soft-deleted secret's versions and metadata over the [Vault API](./ecosystem/vault-api.md#versions-delete-undelete-destroy). Everyone else gets the `404` of a missing resource, granted or not, while the [Archive page](./checkpoints.md#the-archive-page) still lists what they are granted |
 | Instance metadata (encryption keys, key providers, secret providers, filesystem providers) | Any **user** | Identity and status only, enough to list it and resolve names for a filesystem's key selector or a mapping's provider link. Connection config (endpoints, credential references, key file paths) comes back blank |
 | [Secret mappings](./secrets.md) | Users granted the environment | Mappings follow their environment: a user sees the mappings of the environments they are granted, and those of an archived environment are listed to admins only |
 | Rendered content | Devices (Periphery) | Interpolated files, environment files, change fingerprints. Never provider topology, secret inventories, checkpoint history, usernames or groups, which are user-only; devices and onboarding keys read no instance metadata at all |

@@ -10,7 +10,7 @@ Rather than registering every device by hand, create an **onboarding key** on th
 - Devices onboarded with the key take the key's **groups**, which is what ties them to [policies](../access-control.md#policies) and to the environment and filesystem named like each group ([implied access](../access-control.md#implied-access)): set the groups on the key and every device it onboards comes up with the right access.
 - Keys take an expiry (1 day, 7 days, 30 days, or never), can be restricted to [source IPs](../access-control.md#source-ip-whitelists), and can be disabled or deleted at any time. They are reusable until then, and can only ever register devices.
 - A key can set a **device key max age**, which every device it onboards gets, so their keys [expire](#key-expiry) unless rotated.
-- Instead of generating one, the dialog takes a **pre-existing key**, such as one already deployed to machines: an Ed25519 private key (base64 PKCS#8 or PEM, as `openssl genpkey -algorithm ed25519` writes it), or a value of 32 characters or fewer. Such a value is used as the private key itself (the 32 byte seed, zero padded), without any key derivation, so only a random value is safe: a chosen phrase can be brute forced from the public key. A value Core cannot use as a key is refused with `400`.
+- Instead of generating one, the dialog takes a **pre-existing key**, such as one already deployed to machines: an Ed25519 private key as PKCS#8 (base64 DER or PEM, as `openssl genpkey -algorithm ed25519` writes it), or exactly 32 raw bytes, like the generated `O_..._O` keys. Raw bytes are the private key itself (the 32 byte seed), without any key derivation, so only a random value is safe: a chosen phrase can be brute forced from the public key. Anything else is refused with `400`, naming the forms Core takes: a shorter value (it would be zero padded into the seed, so `prod` would be a key anyone can guess), a longer one that is no PKCS#8 key, or a value that reads as the path of a key file (`/run/secrets/onboarding`, `file:...`), which Core never reads.
 
 The same key in [Terraform](../ecosystem/terraform.md):
 
@@ -69,7 +69,7 @@ Set the environment in the compose file. Every variable here is also a field of 
 | `CICADA_PRIVATE_KEY_FILE` | Another path for the device key's file than the images' `/config/keys/cperiphery.key`. The key is generated there on first start and rewritten there by [key rotation](#key-rotation), the same as `CICADA_PRIVATE_KEY=file:<path>`. |
 | `CICADA_AUTO_SHUTDOWN` | Take Periphery down once every mount is ready, see [Auto Shutdown](#auto-shutdown). |
 
-When both a variable and its `_FILE` form are set, the `_FILE` form wins: Periphery reads the file, or for the private key uses it as the key file.
+Every variable also has a `_FILE` form, the path of a file holding its value (a docker secret, a mounted Kubernetes secret). When both a variable and its `_FILE` form are set, the `_FILE` form wins: Periphery reads the file, or for the private key uses it as the key file. A variable set blank counts as unset, and the other rules of [configuration sources](./advanced.mdx#configuration-sources) apply.
 
 ### Onboarding first start
 
@@ -141,7 +141,7 @@ auto_shutdown = "30s"  # CICADA_AUTO_SHUTDOWN
 
 ## Run the binary directly
 
-Periphery is a single static-config binary, `cperiphery`. Configure it with `CICADA_*` environment variables, or point `CICADA_CONFIG_PATH` at a TOML config file. The annotated [periphery.config.toml](https://github.com/moghtech/cicada/blob/main/config/periphery.config.toml) lists every option with its env var and default.
+Periphery is a single static-config binary, `cperiphery`. Configure it with `CICADA_*` environment variables, or point `CICADA_CONFIG_PATH` at a TOML config file. Its configuration is local: a `cicada://` config path (or one in a `.cicadainclude` file) is refused and Periphery does not start. The annotated [periphery.config.toml](https://github.com/moghtech/cicada/blob/main/config/periphery.config.toml) lists every option with its env var and default.
 
 ```toml title="/etc/cicada/periphery.config.toml"
 core_address = "https://cicada.example.com"
@@ -162,6 +162,7 @@ CICADA_CONFIG_PATH=/etc/cicada/periphery.config.toml cperiphery
 
 - The private key file is generated on first run if missing. `private_key` defaults to `file:/etc/cicada/keys/cperiphery.key`; the Docker images use `file:/config/keys/cperiphery.key`. `CICADA_PRIVATE_KEY_FILE=<path>` is the same as `file:<path>`.
 - An empty key file, or an empty inline key, stops Periphery at startup instead of standing in for the all-zero key, whose public key everyone knows. A device that ran on such a file used that key: delete the file, and give the device a [recovery key](#recovery-keys) to register the new one it generates.
+- An inline `private_key` (no `file:`) is PKCS#8 (PEM or base64 DER, as `openssl genpkey -algorithm ed25519` writes it) or exactly 32 raw bytes. A shorter raw value would be the key itself, one anyone can find from the device's public key, so it stops Periphery at startup, as does a value that reads as a path. Generate a key, or keep it in a key file, and register the new public key with a [recovery key](#recovery-keys).
 - On SIGTERM, Periphery pushes pending `rw` changes, clears tmpfs contents unless `clear=false`, and leaves the mounts in place.
 
 ### FUSE mounts

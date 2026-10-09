@@ -20,7 +20,7 @@ The kind of a key decides where the master key lives and what a breach yields.
 | [`Database`](#database-keys) | The key's own database row | Yes | Key and data together | No key material (it is in the database) | Development only |
 | [`External`](#key-providers) | A KMS reached through a key provider: OVH KMS, Barbican, Vault / OpenBao or another Cicada Core | Yes, unless its provider chain ends at a Memory key (`self_loading`) | Ciphertext plus wrapped blobs or refs, usable only through the KMS | Depends on the bootstrap key and the credential storage, see [Key providers](#key-providers) | An off-host key with automatic startup |
 
-The key is **entity-wide**: every file encrypts under its filesystem's key (see [Filesystems](./filesystems.md#encryption-key)), every secret under its environment's (see [Secrets](./secrets.md#environments)). Changing it rotates every item, and stragglers from an interrupted rotation surface as an unrotated count, finished by saving the key again. Two flags pick a key when none is named.
+The key is **entity-wide**: every file encrypts under its filesystem's key (see [Filesystems](./filesystems.md#encryption-key)), every secret under its environment's (see [Secrets](./secrets.md#environments)). Changing it rotates every item, and stragglers from an interrupted rotation surface as an unrotated count, finished by saving the key again (Terraform does so on the next apply). Two flags pick a key when none is named.
 
 - **Default key**: the key marked *Default*, or the most recently created active key when none is marked. At most one key holds the flag, and turning on a key's *Default Key* switch takes it off the previous holder.
 - **App key**: a separate flag, also held by at most one key, picking the key the [app secrets](#app-secrets) rest under (users' TOTP secrets, login provider client secrets, the supporter key).
@@ -270,14 +270,18 @@ resource "cicada_encryption_key" "vault" {
 |---|---|---|
 | Vault Address | `endpoint` | The server address, eg. `https://vault.example.com:8200`. |
 | Vault token | `credential` or `token_path` | Permitted to read (and, at key creation, write) the keys' KV locations. Inline (encrypted under the bootstrap key) or a file on the Core host. |
-| AppRole Role ID | `credential_id` | Optional. Set it to authenticate via [AppRole](https://developer.hashicorp.com/vault/docs/auth/approle) (`auth/approle/login`) instead of a static token; the credential then holds the **secret id**. |
-| KV Path (on the key) | `path` | The KV v2 location to hold the key, as `mount/sub/path`, eg. `secret/cicada/master-key`. Not a host path, so any admin may create a Vault key on a new location. |
+| AppRole Role ID | `credential_id` | Optional. Set it to authenticate via [AppRole](https://developer.hashicorp.com/vault/docs/auth/approle) instead of a static token; the credential then holds the **secret id**. |
+| Namespace | `namespace` | Optional. The Vault namespace the provider works in, sent as `X-Vault-Namespace` with every request, the AppRole login included: `admin` on HCP Vault Dedicated, or `admin/team-a`. Unset, the root namespace. |
+| KV Mount | `kv_mount` | Optional. The path the KV v2 secrets engine is mounted at, for a nested mount such as `teams/a`: each key's `path` is then the location under it. Unset, the first segment of a key's `path` names the mount. |
+| AppRole Mount | `approle_mount` | Optional. The path the AppRole auth method is mounted at, `auth/` included: Core logs in at `{approle_mount}/login`. Unset, `auth/approle`. |
+| KV Path (on the key) | `path` | The KV v2 location to hold the key, as `mount/sub/path`, eg. `secret/cicada/master-key`, or with a KV Mount the location under it (`cicada/master-key`). Not a host path, so any admin may create a Vault key on a new location. |
 
 - Like Disk key files, an existing secret at the location is the source of truth: a secret with a `key` field there is loaded and checked against any supplied key, otherwise the generated or supplied key is written there.
 - **Adopting a location's key takes a super admin** (`403` for an admin, before any key material is returned), since the create answers with the material of a key that already exists, perhaps another key's.
 - Nothing is ever written over. The write is create-only (KV v2 check-and-set), so of two creates racing for one location the second loads the first's key (an adoption, so a super admin's). A secret without a `key` field, or one whose current version is deleted or destroyed, is refused with `409`: pick another `path`.
 - Either way the create response returns the raw key **once**: save it as a disaster-recovery backup for **Initialize** if Vault access is lost. Creating the key reads or stores the secret immediately, proving the config works before anything is encrypted under it.
 - Startup loading, *Uninitialized* handling, Initialize / Uninitialize, archiving and restore all behave exactly as for [OVH KMS keys](#ovh-kms-keys).
+- The namespace and mounts follow the [secret providers'](./secrets.md#vault--openbao-secrets) rules (no surrounding slashes or whitespace, `400` otherwise; an empty string clears one on an update). They are part of the provider's connection: while keys live on it, changing one takes a super admin, like the endpoint. A key's stored `path` is not rewritten, so a new namespace or KV Mount reads every key of the provider there: move the secrets in Vault first.
 
 :::warning
 Deleting the KV secret (or the token losing read access to it) makes the key unrecoverable without the backed up create-response key. Archiving or deleting the key in Cicada never touches the Vault secret, so clean it up in Vault when the key is permanently deleted.
@@ -493,7 +497,7 @@ curl -X POST https://cicada.example.com/write/RotateEncryptionKey \
 #      "login_providers": 1, "users": 4, "supporter_key": 1, ... }
 ```
 
-- **Per filesystem.** Changing a filesystem's key rotates every file on it, archived and checkpoints included. A rotation that fails part way leaves the rest on their previous keys and flags the filesystem unhealthy with the unrotated count, and saving the key again rotates the remainder (see [Filesystems](./filesystems.md#encryption-key)).
+- **Per filesystem.** Changing a filesystem's key rotates every file on it, archived and checkpoints included. A rotation that fails part way leaves the rest on their previous keys and flags the filesystem unhealthy with the unrotated count, and saving the key again rotates the remainder (Terraform does so on the next apply; see [Filesystems](./filesystems.md#encryption-key)).
 - **Bulk move.** A key's page (`GetEncryptionKeyUsage`) shows everything encrypted with it: filesystems using it, files, secrets, checkpoints, secret / filesystem provider credentials, the KMS credentials of key providers it bootstraps, the [app secrets](#app-secrets) it holds (login provider client secrets, users' TOTP secrets, the supporter key), and archived items still holding ciphertext. From there admins move everything between keys in either direction, via `RotateEncryptionKey`.
 - **Flags.** The *Default* flag stays on the source key, while a move off the app key takes the *App Key* flag along and needs a super admin, as does a move carrying a login provider's client secret or off a key the app secrets load through (see [App secrets](#app-secrets)).
 - **Contents stay put.** A rotated file or secret keeps its `updated_at` (a mounted file's mtime): devices don't fetch it again and environment fingerprints hold still. Only the per-item envelope rotations (`RotateNodeEnvelopeKey`, `RotateSecretEnvelopeKey`), which re-encrypt the data, count as a change.

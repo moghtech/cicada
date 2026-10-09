@@ -259,7 +259,7 @@ Changing a provider's `endpoint`, or a Barbican provider's `auth_endpoint` (the 
 - Updating or deleting a mapping or provider drops the cache immediately.
 - Mappings are plain config, so deleting one takes effect at once and the environment falls back to the rest of the chain.
 - Providers and environments archive-before-delete instead: archiving a provider suspends its mappings while keeping their config, archiving an environment stops it resolving while its secrets wait for restore, and purging either deletes them.
-- Creating a provider verifies the credential against the store, and **Test Provider** re-checks any time.
+- Creating a provider verifies the credential against the store, and **Test Provider** re-checks any time. A failed check is a `400` like at creation (the store refused, or could not be reached), and one whose stored credential rests under an encryption key awaiting initialization a `409`.
 - Creating a mapping (and **Test Mapping**) verifies the location in Map mode by fetching the map and listing its names. Path mode verifies only authentication, so a wrong `path` resolves no names.
 - Updating a mapping's provider, mode or path verifies the result the same way before anything is stored, and a failure is a `400` that changes nothing, as at creation. A rename, a move to another environment, a new position or a new `field` never contacts the store, and neither does a provider, mode or path sent with its current value.
 
@@ -280,10 +280,15 @@ Reads a **KV version 2** secrets engine in [HashiCorp Vault](https://www.vaultpr
 | Setting | On | Meaning |
 |---|---|---|
 | **Vault Address** (`endpoint`) | provider | The server address, eg. `https://vault.example.com:8200`. |
-| **AppRole Role ID** (`credential_id`) | provider | Optional. Set it to authenticate via [AppRole](https://developer.hashicorp.com/vault/docs/auth/approle) (`auth/approle/login`) instead of a static token, in which case the credential holds the **secret id**. |
+| **Namespace** (`namespace`) | provider | Optional. The [namespace](https://developer.hashicorp.com/vault/docs/enterprise/namespaces) the provider works in, sent as `X-Vault-Namespace` with every request, the AppRole login included: `admin` on HCP Vault Dedicated, or a nested one such as `admin/team-a` on Vault Enterprise. Unset, the root namespace. |
+| **KV Mount** (`kv_mount`) | provider | Optional. The path the KV v2 secrets engine is mounted at, for a mount at a nested path such as `teams/a`: each mapping's `path` is then the location under it. Unset, the first segment of a mapping's `path` names the mount. |
+| **AppRole Role ID** (`credential_id`) | provider | Optional. Set it to authenticate via [AppRole](https://developer.hashicorp.com/vault/docs/auth/approle) instead of a static token, in which case the credential holds the **secret id**. |
+| **AppRole Mount** (`approle_mount`) | provider | Optional. The path the AppRole auth method is mounted at, `auth/` included: Core logs in at `{approle_mount}/login`. Unset, `auth/approle`. |
 | **Vault token**, or the AppRole secret id (`credential` / `token_path`) | provider | Supplied inline (encrypted under an encryption key) or as a file path on the **Core host**. |
-| **KV Path** (`path`) | mapping | The KV v2 location, `mount/sub/path`. In Map mode the KV secret there holds the name → value map. In Path mode each name is read at `path/{name}`, and `sub/path` may be omitted to read names directly under the mount. |
+| **KV Path** (`path`) | mapping | The KV v2 location, `mount/sub/path`, or with a **KV Mount** the location under it, `sub/path`. In Map mode the KV secret there holds the name → value map. In Path mode each name is read at `path/{name}`, and `sub/path` may be omitted to read names directly under the mount (under a KV Mount, the whole `path`). It stays under its mount like a Vault key's location: empty, `.` or `..` components and `%`, `?`, `#`, `\` or control characters are refused (`400`). |
 | **Field** (`field`) | mapping | Path mode only. The key within each fetched KV secret holding the value. Default `value`. |
+
+The namespace and the two mounts are written without surrounding slashes or whitespace, under the same component rule as `path` (the namespace in ASCII, the AppRole mount under `auth/`); anything else is refused with `400`, as are any of the three on another kind of provider. On an update an absent field stays, and an empty string clears it. Changing one is a plain update: they move nothing to another server, so the credential is not asked for again (unlike `endpoint`), but they change what every mapping of the provider reads.
 
 :::info
 A Path mode lookup builds a request path from the placeholder name, so the name is checked first. Every `/`-separated component must be non-empty and not `.` or `..`, and the name must not contain `%`, `?`, `#`, `\` or control characters (tabs, line breaks). A failing name never reaches the provider and resolves to nothing, with one warning per interpolation, so `${../other-team/password}` cannot read outside the mapping's location.
@@ -291,7 +296,7 @@ A Path mode lookup builds a request path from the placeholder name, so the name 
 
 #### Token policy
 
-The token's policy needs the capabilities its mappings actually use (per mapping, with `path` = `mount/sub/path`).
+The token's policy needs the capabilities its mappings actually use (per mapping, with `path` = `mount/sub/path`, or `{kv_mount}/{path}` under a KV Mount). In a namespace the policy lives in that namespace, and its paths are relative to it.
 
 | Purpose | Capability |
 | --- | --- |
@@ -299,15 +304,17 @@ The token's policy needs the capabilities its mappings actually use (per mapping
 | Values in Path mode | `read` on `{mount}/data/{sub/path}/*` |
 | Name enumeration in Path mode | `list` on `{mount}/metadata/{sub/path}` |
 | Change metadata in Map mode | `read` on `{mount}/metadata/{sub/path}` |
-| Change metadata in Path mode | `list` on `{mount}/metadata/{sub/path}` and `read` on `{mount}/metadata/{sub/path}/*` |
+| Change metadata in Path mode | `list` on `{mount}/metadata/{sub/path}`, and `read` and `list` on `{mount}/metadata/{sub/path}/*` (its folders are listed too, see below) |
 
 A complete Path mode policy for `secret/app` looks like this.
 
 ```hcl
 path "secret/data/app/*"     { capabilities = ["read"] }
 path "secret/metadata/app"   { capabilities = ["list"] }
-path "secret/metadata/app/*" { capabilities = ["read"] }
+path "secret/metadata/app/*" { capabilities = ["read", "list"] }
 ```
+
+A Path mode placeholder may name a nested secret (`[[db/password]]` reads `{path}/db/password`), so the mapping's change metadata covers nested secrets too: Core walks the location's folders, breadth first, and a rotated nested secret moves the [fingerprint](#change-detection) like a top-level one. The walk is bounded like a synced tree's: at most 100,000 entries listed, 256 folders deep and 256 MiB of names. Past a bound (or without `list` on the folders) the mapping has no change metadata, the fingerprint is `volatile`, and devices read the environment in full instead of trusting it. Name enumeration (the [env file](#environment-files) export) stays the location's own names.
 
 A Map mode mapping at `secret/app` needs this instead.
 

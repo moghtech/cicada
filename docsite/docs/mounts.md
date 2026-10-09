@@ -12,7 +12,7 @@ filesystems = [
 ]
 ```
 
-When passing specs through the `CICADA_FILESYSTEMS` env var, separate them with `;` or newlines (a `,` separates list values *inside* a spec).
+When passing specs as one string, through the `CICADA_FILESYSTEMS` env var (or its `_FILE`, or an env file config source), separate them with `;` or newlines (a `,` separates list values *inside* a spec). `CICADA_ENVIRONMENTS` and `CICADA_HOOKS` take theirs the same way.
 
 ```bash
 CICADA_FILESYSTEMS="app1|env=app/prod; app2|mount=/custom/app2"
@@ -54,6 +54,15 @@ With no `mount=`, the filesystem lands at `$default_mount_root/$name`. When a `p
 
 </details>
 
+<details>
+<summary>How a mountpoint is reached</summary>
+
+- Below `default_mount_root`, Periphery reaches every mountpoint from the root one directory at a time and never follows a symlink: a symlink (or a file) left where a mountpoint belongs is removed, and missing directories are created.
+- A directory on the way owned by anyone but root or the Periphery user, such as a leftover of another setup, makes that mount refuse to start, with an error naming it: remove it, or `chown` it to the Periphery user. Periphery instances sharing a root therefore run as the same user (or as root) when their mountpoints share directories.
+- An absolute `mount=` outside the root is the operator's own path, resolved normally, its last component following a symlink. Put it in a directory that only root or the Periphery user can change, never one an application's user can write to (`/home/app/...`).
+
+</details>
+
 ## Tmpfs mounts
 
 The default kind syncs the filesystem into a **RAM-backed tmpfs**, so secrets and config exist only in memory. Periphery holds a realtime websocket to Core, so a sync runs the moment something the mount serves changes and edits land within a second. The `sync` interval is a reconcile safety net on top, running a full sync at least that often to cover what push cannot detect, such as an unfingerprintable external provider or a dropped notification.
@@ -75,7 +84,7 @@ sequenceDiagram
 Every sync diffs cheap change metadata (node timestamps, a fingerprint of the interpolation environments) and re-reads only contents that changed, so syncs don't flood the [audit log](./audit-logs.md). While the Core connection is down, mounts keep serving their last-synced contents, and Periphery reconnects with backoff (a full sync runs on every reconnect). See [Device connection](./setup/connect-devices.mdx#device-connection) for the connection model and other configuration options.
 
 - A mountpoint already on a tmpfs is used as-is with no special privileges: the default root `/run/cicada` sits under `/run`, a tmpfs on any systemd distro, so the out-of-the-box setup needs no extra capabilities.
-- Otherwise Periphery mounts a tmpfs at the mountpoint itself, which requires root or `CAP_SYS_ADMIN`.
+- Otherwise Periphery mounts a tmpfs at the mountpoint itself, which requires root or `CAP_SYS_ADMIN`. In a container, a tmpfs mounted below a bound in mount root reaches the host (and the applications) only through shared propagation, `:rshared` on the bind or `mountPropagation: Bidirectional` in Kubernetes: without it Periphery refuses the mount and says so. A mount root on a tmpfs the applications share, such as the host's `/run/cicada`, needs neither.
 - Single-file delivery (`path=` naming a file) requires the target to already be under an existing tmpfs.
 - Read-only mounts (`rw=false`) need no root either: their files carry no write bits, so an unprivileged Periphery lifts the owner write bit only while writing and restores it right after, including when a sync fails half way. A sync with nothing to change never touches the tree; root ignores modes entirely.
 - Nothing nested deeper than 256 folders is synced, in either direction: Periphery warns and leaves it out.
@@ -113,7 +122,7 @@ Files larger than a transport can carry are skipped, never fatal:
 | `transport=http` fetch | no cap of its own | A mount with `transport=http` fetches the files the websocket cannot carry. |
 | A proxy in front of Core | its own limit (nginx's `client_max_body_size` defaults to 1 MB) | A push it refuses with `413` is skipped the same way. |
 
-A file skipped on fetch keeps whatever the mount holds at its path, and nothing is pushed for it until it can be fetched again, when a local edit made meanwhile is weighed against Cicada's version as usual.
+A local file over the push limit of its mount's transport is not even read: Periphery sees its size alone, never pushes it, never removes it (in Cicada or locally), and overwrites it only when Cicada's version of that path changes. A file skipped on fetch keeps whatever the mount holds at its path, and nothing is pushed for it until it can be fetched again, when a local edit made meanwhile is weighed against Cicada's version as usual.
 
 <details>
 <summary>Over-sized files on FUSE mounts</summary>
@@ -217,7 +226,7 @@ filesystems = [
 <details>
 <summary>Mount root permissions</summary>
 
-- Periphery ensures `0700` on `default_mount_root` at startup, relaxing to `0711` (traversable but not listable) only when a mount grants access to another uid.
+- Periphery ensures `0700` on `default_mount_root` at startup, relaxing to `0711` (traversable but not listable) only when a mount grants access to another uid (`uid=`, or `allow=` of a FUSE mount).
 - An existing root keeps any execute bits it already has for group and others, since another Periphery sharing it may have opened traversal for its own consumers; only read and write are stripped.
 - When the root is owned by another user, the default is left as is, provided it stays writable.
 - `default_mount_root_perm`, `default_mount_root_user` and `default_mount_root_group` override owner and permissions. An explicit setting is always applied, failing startup when it cannot be.
@@ -267,7 +276,7 @@ CICADA_HOOKS="app+prod|docker=app; prometheus|http=http://prometheus:9090/-/relo
 
 ### When hooks run
 
-A hook runs when a sync pass wrote different bytes to one of its mounts, or, for a FUSE mount, on the change events Core pushes for its filesystem. Changes are coalesced per hook, so an application with several mounts restarts once per change wave, and a failed run is retried unless a newer change arrived in the meantime.
+A hook runs when a sync pass wrote different bytes to one of its mounts, or, for a FUSE mount, once what the mount serves moved, as the change events Core pushes tell. Changes are coalesced per hook, so an application with several mounts restarts once per change wave, and a failed run is retried unless a newer change arrived in the meantime.
 
 ```mermaid
 flowchart LR
@@ -284,7 +293,7 @@ flowchart LR
 |---|---|
 | Tmpfs | A sync changed its tree: files written, removed or moved. A permission-only change is not a change, nor is a writable mount's own edit. |
 | Environment file, secret directory | A sync changed the file(s). |
-| FUSE (writes nothing) | Core's change events for its filesystem, a restore from the archive included; for an interpolated mount also any environment change the device receives, which is coarser. Also Core's catch-all event (below). Never on a reconnect or a **Force sync**. |
+| FUSE (writes nothing) | What the mount serves moved, as Core's change events tell: for a filesystem change (a restore from the archive included), any change for a whole-filesystem mount, and a change of the listing of its `path=` folder (a path, kind, mode, interpolation or update stamp below it) for one serving a folder; for an environment change, a change of its environments' fingerprint on an interpolated mount. A lookup that fails fires it rather than missing a change, and so does Core's catch-all event (below). Never on a reconnect or a **Force sync**. |
 
 <details>
 <summary>Details</summary>
@@ -431,6 +440,8 @@ A literal url's path is logged verbatim, and exported in the `HookRun` span when
 - The url is read from the file each time the hook fires, so a rotated url is picked up.
 - The file is read at startup too, and a bad url in it (not http or https, or credentials next to `bearer=` or an `Authorization` header) refuses the hook.
 - A file that is missing or empty at startup only warns, since it may be a secret one of Periphery's own mounts writes after the hooks are parsed. The hook's runs then fail (each retried up to `retries=` times, like any failed run) until it holds a url.
+- A url file inside a mount (or the mount root) cannot be combined with `bearer=`, `header=` or `unix=`: the hook is refused at startup. Its url is whatever that filesystem's writers put there, so a local credential would go wherever they point it; `body=` does go there, so keep secrets out of it.
+- Each `file:` value is read only as a small regular file (at most 64 KiB, never a FIFO); a symlink on the operator's path is followed.
 
 Keeping the url in Cicada itself, as a secret of a [secret directory](#secret-directory-mounts) mount:
 
@@ -466,7 +477,7 @@ hooks = [
 | Parameter | How the target is found |
 |---|---|
 | `pid=` | That pid, signaled as given. |
-| `pidfile=` | The file is read when the hook fires and its pid signaled as given; an unreadable file means the application is not running, and nothing is done. |
+| `pidfile=` | The file is read when the hook fires and its pid signaled as given; an unreadable file means the application is not running, and nothing is done. It must be a regular file (a symlink at its name is refused), and the process must run as the pidfile's owner or as a `uid=` of the hook's mounts, or it is not signaled: whoever can write the file can only name their own processes. |
 | `comm=` | Every process with that command name whose parent is not named the same, so `comm=nginx` signals the master and not each worker. Signals go through a pidfd with a start-time check, so a pid recycled between the scan and the send is never hit. |
 
 - Periphery and its own children are never targets, and neither is PID 1: `pid=1` is refused, and a pidfile holding 1 (or Periphery's pid) is skipped with a warning.
@@ -483,7 +494,7 @@ FUSE mode is not recommended to use with container mounts due to node stability.
 
 | Operation | Behavior |
 |---|---|
-| Open a file | Contents are fetched once on open and served from that snapshot until close. An open of a file that is already open shares its snapshot instead, one Core read and one decrypted copy for all of them, until a write through the mount or a change Core pushes for the filesystem; descriptors already open keep reading theirs. Once the last one closes, the next open fetches afresh. Only opening a file reads its contents. |
+| Open a file | Contents are fetched once on open and served from that snapshot until close. An open of a file that is already open shares its snapshot instead, one Core read and one decrypted copy for all of them, for 10 seconds at most and until a write through the mount or a change Core pushes for the filesystem; descriptors already open keep reading theirs. Once the last one closes, the next open fetches afresh. Only opening a file reads its contents. |
 | `ls -l`, `stat`, directory listing | The kernel caches directory entries and attributes for 10 seconds, so they can trail a change by that long. |
 | Attribute read (`stat`) | Fetches metadata only: Core reports the file size (measured after interpolation on an interpolated mount) without shipping contents. Cheap, and leaves no [audit](./audit-logs.md) record. |
 | `access(X_OK)` (`test -x`, `cd` into a folder) | Follows the owner's execute bit of the node's mode. |

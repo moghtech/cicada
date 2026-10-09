@@ -4,19 +4,21 @@ Core configuration beyond the quick start. The full annotated config files live 
 
 ## Configuration sources
 
-Core and Periphery read configuration from environment variables and config files, env vars taking priority. Every file option has a `CICADA_*` equivalent (`host` becomes `CICADA_HOST`).
+Core and Periphery read configuration from environment variables and config files, env vars taking priority. Every file option has a `CICADA_*` equivalent, `CICADA_` and the option's path in capitals (`host` becomes `CICADA_HOST`, `database.uri` becomes `CICADA_DATABASE_URI`), except Core's `trusted_issuers`, which only a config file sets.
 
 | Variable | Meaning | Default |
 |---|---|---|
-| `CICADA_CONFIG_PATHS` | The files or folders to load config from. TOML, JSON and YAML are all supported. | `/config` (Core) |
+| `CICADA_CONFIG_PATHS` | The files or folders to load config from. TOML, JSON and YAML are all supported. Core also takes a `cicada://` path, its config loaded from another Cicada like an [application's](../application-loader.md) (the healthcheck never loads one, see below); Periphery refuses one, listed or in an include file, and does not start: its configuration is local files and its environment. | `/config` (Core) |
 | `CICADA_CONFIG_KEYWORDS` | With folders given, only files matching these wildcard patterns load. | `*config.*` |
 | `CICADA_MERGE_NESTED_CONFIG` | How several config files combine: nested tables are merged. | `true` |
 | `CICADA_EXTEND_CONFIG_ARRAYS` | How several config files combine: arrays are extended. | `true` |
-| `CICADA_CONFIG_DEBUG` | Core only. Prints extra logs on startup to debug config loading. | `false` |
+| `CICADA_CONFIG_DEBUG` | Core only. Prints which config files and variables (by name, never their values) load, to debug config loading. Periphery prints the same with `CICADA_LOGGING_LEVEL=debug`. | `false` |
 
-- Secret-bearing options also accept a `_FILE` variant (`CICADA_DATABASE_PASSWORD_FILE`) for docker secrets.
-- List options take a comma separated variable (`CICADA_OIDC_ALLOWED_GROUPS="admins, developers"`). Each entry is trimmed and blank ones are dropped, and a variable left blank counts as unset, so the config file's list stays.
-- Some variables also have a second name (`CICADA_CONFIG_PATH` for `CICADA_CONFIG_PATHS`, `CICADA_GITHUB_OAUTH_ID` for `CICADA_GITHUB_OAUTH_CLIENT_ID`). With both set, the full name is used and the other ignored with a warning at startup, unless the full name is set but blank.
+- Every variable also has a `_FILE` form, the path of a file holding its value, such as a docker secret (`CICADA_DATABASE_PASSWORD_FILE=/run/secrets/db_password`). The file's contents, trimmed, win over the plain variable. A `_FILE` that can't be read stops the start, naming the variable and the path.
+- A variable set blank (nothing but spaces and commas, as compose's `${VAR:-}` leaves an unset one) counts as unset, whatever the option's type: the config file's value stays. Only Core's `CICADA_CONFIG_PATHS` takes blank as a value: no config file, rather than its default `/config`.
+- List options take a comma separated variable (`CICADA_OIDC_ALLOWED_GROUPS="admins, developers"`), each entry trimmed and blank ones dropped. Periphery's [mount and hook specs](../mounts.md) are separated by `;` or newlines instead, as the specs hold commas themselves.
+- Numbers and booleans are read trimmed, booleans in any case (`TRUE`), and variable names in any case (`cicada_host`). A value an option can't take stops the start with an error naming the variable and the option, never the value.
+- Some variables also have a second name (`CICADA_CONFIG_PATH` for `CICADA_CONFIG_PATHS`, `CICADA_GITHUB_OAUTH_ID` for `CICADA_GITHUB_OAUTH_CLIENT_ID`). With both set (either one in its `_FILE` form too), the full name is used and the other ignored with a warning at startup naming both, unless the full name is set but blank.
 - A `.env` file in the working directory is also loaded.
 
 ### General options
@@ -32,7 +34,7 @@ bind_ip = "[::]"
 | Option | Variable | Default | Meaning |
 |---|---|---|---|
 | `title` | `CICADA_TITLE` | `Cicada` | The deployment's name: the UI's browser page title, also returned by `GetCoreInfo` |
-| `port` | `CICADA_PORT` | `9220` | The port Core serves on, plain HTTP or [HTTPS](#https). The image's health check (`ccore --health`) probes the configured port |
+| `port` | `CICADA_PORT` | `9220` | The port Core serves on, plain HTTP or [HTTPS](#https). The image's health check (`ccore --health`) probes the configured port, read from the environment and the local config files only: when only a `cicada://` config path sets `port`, `bind_ip` or `ssl_enabled`, set them in the environment too |
 | `bind_ip` | `CICADA_BIND_IP` | `[::]` | The address Core binds to. The default takes IPv4 and IPv6 connections on every interface; a host with IPv6 disabled needs `0.0.0.0`, and `127.0.0.1` keeps Core reachable only from its own host, such as a reverse proxy beside it |
 
 ## Authentication providers
@@ -280,6 +282,8 @@ groups = ["deployers"]
 token_ttl_secs = 900
 ```
 
+Core holds the issuers of its config to the rules the API holds stored ones to, and refuses to start with one it would refuse: no audience, a rule without a claim besides `iss`, `aud` and the times, a rule whose patterns are all `*`, more than 64 rules, or a URL carrying credentials. The error names the issuer.
+
 The same issuer stored on the database with Terraform (`keys_source` defaults to `Discovery`).
 
 ```hcl title="main.tf"
@@ -425,16 +429,17 @@ jwt_secret = "..."   # at least 32 random bytes, empty means a random secret gen
 jwt_ttl = "1-day"
 ```
 
-The `jwt_secret` signs every session token: whoever knows it can issue a token for any user, and a short one can be guessed offline from any token. Use at least 32 random bytes (`openssl rand -base64 48`), the same on every Core instance; Core logs a warning when it first uses a shorter one. With an empty `jwt_secret`, Core generates a random secret on each start, so all sessions are invalidated whenever Core restarts. Set a fixed secret to keep users logged in across restarts.
+The `jwt_secret` signs every session token: whoever knows it can issue a token for any user, and a short one can be guessed offline from any token. Use at least 32 random bytes (`openssl rand -base64 48`), the same on every Core instance: Core refuses to start with a shorter one. With an empty `jwt_secret`, Core generates a random secret on each start, so all sessions are invalidated whenever Core restarts. Set a fixed secret to keep users logged in across restarts.
 
 ### Recent login
 
-Changes to how a user can log in, and to how anyone can, need a **recent login**: a session older than `reauthentication_window_seconds` (default `900`, `0` disables the check) gets `403` and has to log in again, second factor included. A leaked session token is then not enough to take an account over for good.
+Changes to how a user can log in, and to how anyone can, need a **recent login**: a session older than `reauthentication_window_seconds` (default `900`, `0` disables the check) gets `403` *Reauthentication required* and has to log in again, second factor included. A leaked session token is then not enough to take an account over for good, nor to mint an admin, an onboarding key or a device key that outlives it.
 
 | Change | Who may make it |
 |---|---|
 | The user's own logins: password, username, 2FA, linked logins, new API keys | A session with a recent login. An API key or [signing key](../ecosystem/api.md#signing-keys) has no login to be recent and is refused (`403`) whatever the window, creating keys included. |
 | How anyone logs in: login providers, trusted issuers | A session with a recent login, or a super admin's API key or signing key (the only one of these changes a key may make). |
+| Writes granting lasting access (the [write api](../ecosystem/api.md#who-may-call-what)): `CreateUser` of an admin or super admin; `UpdateUser` enabling a user, granting admin or super admin, or letting a new network into its whitelist (your own included); `UpdateApiKey` / `UpdateSigningKey` enabling a key again or widening its whitelist; `CreateOnboardingKey`, `UpdateOnboardingKey` with a `public_key`, `CreateRecoveryKey`, `CreateDevice`, `UpdateDevice` with `public_keys` | A session with a recent login, or a credential without a login: an API key, its API tokens, a signing key (the automation's, unaffected). Narrowing (disabling, a stricter whitelist, revoking) and the other writes need no recent login. |
 
 | Credential | When the login counts from |
 |---|---|
@@ -469,7 +474,7 @@ The login flows keep their state between requests in a short session, behind a c
 
 | Limit | Value |
 |---|---|
-| Idle | The session expires after 60 seconds without a request, so a login that stays longer at the provider starts over. |
+| Idle | The session expires after 3 minutes without a request. A login step in progress keeps it longer: the round trip of an external login through the provider and a second factor get 10 minutes, however long the provider takes. |
 | Second factor | Within 10 minutes of the password or external login it follows, however long the session is kept alive. |
 | Redeem | An external login that needs no second factor is redeemed within 2 minutes of the provider's callback. |
 | Sessions held | At most 10,000, in Core's memory, so a restart ends the logins in progress. When full, Core drops the ones closest to expiry, whose logins start over, so a flood of attempts cannot grow its memory without bound. |
@@ -573,12 +578,13 @@ A reverse proxy or load balancer that keeps idle connections to Core for reuse h
 
 Core stops gracefully on `SIGTERM`, which `docker stop` sends, and on `SIGINT` (Ctrl+C).
 
-1. It accepts no new connections, and lets the requests in flight finish, for up to 30 seconds.
-2. It closes the device websockets with a normal close, telling each device it is going away. Devices reconnect with backoff.
-3. It exits.
+1. It accepts no new connections, and closes the device websockets with a normal close, telling each device it is going away. Devices reconnect with backoff.
+2. It lets the requests in flight finish, for up to 30 seconds.
+3. It lets the work which outlives its request finish, for up to 10 more seconds: the requests devices tunneled over their websockets, a write whose client went away, and the audit records of the requests answered.
+4. It exits.
 
 - A second signal stops it at once, dropping the requests still in flight.
-- Docker kills a container 10 seconds after `docker stop` by default. Give the Core service `stop_grace_period: 35s` to allow the full 30 seconds.
+- Docker kills a container 10 seconds after `docker stop` by default. Give the Core service `stop_grace_period: 45s` to allow the full 40 seconds.
 
 ## Signed requests
 
@@ -624,10 +630,10 @@ Every signed request carries the time it was signed, and Core refuses one furthe
 
 ## Core id
 
-Core has an id, which only tells one Core from another: it is served at `GET /id` and in the `GetCoreInfo` read, and its one use is the check that the endpoint of a [Cicada provider](../secrets.md#cicada-secrets) is another Core, not this one. Devices and other clients do not use it. Nothing is configured or stored for it: the id is derived from the database (the Postgres cluster's identifier and the database's oid, hashed), so Core instances sharing a database share it, and a database restored into another Postgres gets a new one, which is harmless.
+Core has an id, which only tells one Core from another: it is served at `GET /id` and in the `GetCoreInfo` read, and its one use is the check that the endpoint of a [Cicada provider](../secrets.md#cicada-secrets) is another Core, not this one. Devices and other clients do not use it. Nothing is configured or stored for it: the id is derived from the database (the Postgres cluster's identifier and the database's oid, hashed), so it survives restarts, and a database restored into another Postgres gets a new one, which is harmless.
 
 - Core logs the id at startup (`Core Id: ...`).
-- Deriving it calls `pg_control_system()`, which every Postgres role may call unless that was revoked. A role that may not leaves Core with an id of its own per process, with a warning at startup: a provider pointing at another instance on the same database is then not refused as this Core itself. `GRANT EXECUTE ON FUNCTION pg_control_system() TO <user>` brings the shared id back.
+- Deriving it calls `pg_control_system()`, which every Postgres role may call unless that was revoked. A role that may not leaves Core with a random id until it stops, with a warning at startup: the check still recognizes this Core's own endpoint, but the id changes at every restart. `GRANT EXECUTE ON FUNCTION pg_control_system() TO <user>` brings the stable id back.
 
 ## First encryption key
 
@@ -672,10 +678,12 @@ database.username = "cicada"     # overrides credentials in the uri
 database.password = "..."
 database.db_name = "cicada"      # the database, when the uri names none
 database.max_connections = 10    # connections Core keeps open, at least 1
-database.statement_timeout_secs = 0   # cancel longer statements, 0 for none
+database.statement_timeout_secs = 60  # cancel longer statements, 0 for none
 ```
 
-Core runs at most `max_connections` queries at once (`CICADA_DATABASE_MAX_CONNECTIONS`, default `10`). With `statement_timeout_secs` (`CICADA_DATABASE_STATEMENT_TIMEOUT_SECS`) above `0`, Postgres cancels any statement of Core's that runs longer, startup migrations included; `0`, the default, leaves the server's own `statement_timeout`, which is no limit unless the server sets one.
+Core runs at most `max_connections` queries at once (`CICADA_DATABASE_MAX_CONNECTIONS`, default `10`). Postgres cancels any statement of Core's that runs longer than `statement_timeout_secs` (`CICADA_DATABASE_STATEMENT_TIMEOUT_SECS`, default `60`), so no request holds one of those connections indefinitely; `0` leaves the server's own `statement_timeout`, which is no limit unless the server sets one. The startup migrations run on a connection of their own without any timeout, so a long one on a big table is never cancelled halfway (behind a pooler that drops the option, the role's timeout applies to them too).
+
+**One Core per database.** Run a single Core process against a database, and restart it rather than run replicas behind a load balancer. What keeps Core's work in order is held in its process: provider syncs run one at a time per provider by a lock of the process (with several Cores each would sync every due provider at the same moment, their writes colliding on the same files), and so are the guards holding a key rotation or archive back while a sync is writing, the Vault API's write ordering, the replay memory of signed requests and the provider caches.
 
 Core needs **PostgreSQL 15 or newer** (the example compose runs 18). If the configured database does not exist, Core creates it on startup (the user needs `CREATEDB`, or create it manually). Migrations are embedded in the binary and run automatically, and they install the `pg_trgm` extension, which backs name search. Core's connections report the `application_name` `cicada-core` (in `pg_stat_activity` and the server log), unless the uri sets one (`?application_name=...`).
 
@@ -700,7 +708,7 @@ CREATE EXTENSION pg_trgm;
 | `permission denied to create extension "pg_trgm"` | Core's user lacks `CREATE` on the **database**, not only on a schema. A database Core created is owned by its user, which has it. | Make Core's user the owner, grant `CREATE` on the database, or install the extension beforehand. Managed services may need it allow-listed first: on Azure Database for PostgreSQL flexible server, add `pg_trgm` to the `azure.extensions` server parameter. |
 | The isolation level is not READ COMMITTED | The pin did not reach Postgres, for example because a pooler dropped it, and the database or role default is another level. | Keep the database and role default at READ COMMITTED, the Postgres default. |
 | `unsupported startup parameter: extra_float_digits`, then `unsupported startup parameter in options: default_transaction_isolation` | A stock PgBouncer refuses Core's connection. | List both in `ignore_startup_parameters` (below). |
-| The statement timeout is not the configured one | `statement_timeout_secs` is set, but a pooler dropped the option Core sets it with. | Set the timeout on Core's role instead (`ALTER ROLE cicada SET statement_timeout = '30s'`), and `statement_timeout_secs` back to `0`. |
+| The statement timeout is not the configured one | `statement_timeout_secs` is above `0` (the default is `60`), but a pooler dropped the option Core sets it with. | Set the timeout on Core's role instead (`ALTER ROLE cicada SET statement_timeout = '60s'`), and `statement_timeout_secs` to `0`. |
 | `database.max_connections` or `database.statement_timeout_secs` is invalid | `max_connections` is `0`, or `statement_timeout_secs` is over `2147483`, the most Postgres takes. | Correct the value. |
 
 <details>
@@ -719,7 +727,7 @@ The pin never reaches Postgres through PgBouncer, in session and transaction poo
 ignore_startup_parameters = extra_float_digits,options
 ```
 
-PgBouncer then drops the option, so keep the database and role default at READ COMMITTED, the Postgres default, which Core's startup check confirms. It drops the `statement_timeout` Core sets for `statement_timeout_secs` too: set that on Core's role instead. `track_extra_parameters` does not help either: PgBouncer accepts the option there but never applies it, since it re-applies only parameters that Postgres reports back to clients, and `default_transaction_isolation` is not one of them.
+PgBouncer then drops the option, so keep the database and role default at READ COMMITTED, the Postgres default, which Core's startup check confirms. It drops the `statement_timeout` Core sets for `statement_timeout_secs` too: set `statement_timeout_secs` to `0` and the timeout on Core's role instead. `track_extra_parameters` does not help either: PgBouncer accepts the option there but never applies it, since it re-applies only parameters that Postgres reports back to clients, and `default_transaction_isolation` is not one of them.
 
 </details>
 

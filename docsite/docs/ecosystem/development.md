@@ -60,7 +60,7 @@ device_name = "local"
 Why these values:
 
 - Periphery signs its requests for its `core_address`, which is Core's `host` here. Any other address it should reach Core at, such as `http://127.0.0.1:9220`, goes in Core's `extra_hosts` (see [Signed request hosts](../setup/advanced.mdx#signed-request-hosts)).
-- A `jwt_secret` under 32 bytes works, but Core logs a warning about it.
+- A `jwt_secret` under 32 bytes is refused: Core does not start with it.
 - `first_key_path` puts the [first encryption key](../setup/advanced.mdx#first-encryption-key) beside the dev keys. Its default, `/config/keys/local.ec`, is the container's path: outside a container Core usually cannot write there, and starts without an encryption key until you create one.
 - The UI dev server (port `3220`) is another origin than Core, hence the CORS options, but the same site (`localhost`), so the login flows' session cookie reaches Core without `session_allow_cross_site` (see [Login sessions](../setup/advanced.mdx#login-sessions)).
 
@@ -69,6 +69,8 @@ Create `ui/.env.development` with the following contents.
 ```ini title="ui/.env.development"
 VITE_CICADA_HOST=http://localhost:9220
 ```
+
+Only the UI dev server (`npm run dev`) reads this file. A `npm run build` from the same checkout, and the Docker images (their build context leaves `.env*` files out), still call the Core that serves the UI.
 
 Make sure your Rust toolchain is up to date and install the CLI tools.
 
@@ -147,7 +149,7 @@ The docs build is worth running before touching [docsite/](#docsite-development)
 
 ## Releasing
 
-Core and Periphery read their own configuration through [`mogh_config`](https://crates.io/crates/mogh_config) with its `cicada` feature (the `cicada://` config paths), and that feature depends on the **published** `cicada_loader`, which depends on the published `cicada_client`. The workspace's `[patch.crates-io]` points both at their local copies (`lib/loader`, `client/rs`), but cargo applies a patch only while the local version still satisfies `mogh_config`'s requirement. A new version of the client and the loader is released in this order:
+Core reads its own configuration through [`mogh_config`](https://crates.io/crates/mogh_config) with its `cicada` feature (the `cicada://` config paths), and that feature depends on the **published** `cicada_loader`, which depends on the published `cicada_client`. Periphery's manifest leaves the feature out (its configuration never comes from Cicada), but a workspace build unifies Core's feature into the one `mogh_config` both binaries link, so Periphery refuses a `cicada:` source itself; the release images build each binary on its own, so Periphery's carries no loader. The workspace's `[patch.crates-io]` points both at their local copies (`lib/loader`, `client/rs`), but cargo applies a patch only while the local version still satisfies `mogh_config`'s requirement. A new version of the client and the loader is released in this order:
 
 | Step | Release | Because |
 |---|---|---|
@@ -156,10 +158,14 @@ Core and Periphery read their own configuration through [`mogh_config`](https://
 | 3 | `mogh_config`, requiring the new `cicada_loader` | A loader minor (`0.x`) version is a `mogh_config` major release |
 | 4 | The workspace: the `cicada_client` and `mogh_config` requirements in the root `Cargo.toml` | `mogh_config`'s loader is the local one again |
 
-- Until step 4, a workspace whose `client/rs` and `lib/loader` already carry the new version builds `mogh_config` with the previous **published** loader and client, next to the local client: the `cicada://` config source inside Core and Periphery runs the old client code. The only sign is cargo's warning that the patch "was not used in the crate graph".
+- Until step 4, a workspace whose `client/rs` and `lib/loader` already carry the new version builds `mogh_config` with the previous **published** loader and client, next to the local client: the `cicada://` config source inside Core runs the old client code. The only sign is cargo's warning that the patch "was not used in the crate graph".
 - After step 4, `cargo tree -i cicada_loader` shows the one local copy (`lib/loader`) under `mogh_config`, and `Cargo.lock` lists `cicada_client` and `cicada_loader` once each, with no `source =` line.
 - `client/rs`, `lib/loader` and the TypeScript client (`client/ts`, released to npm) carry one version: `cargo test -p cicada_client --test versions` fails while they differ.
 - The client's features are additive, and each user enables its own: the loader, and with it `mogh_config`'s `cicada` feature, only `device`, which brings the blocking client and not the async one. Before releasing the client, test the feature sets its users build: `cargo test -p cicada_client` (the async client), with `--no-default-features --features sync`, with `--features device`, and with `--all-features`.
+
+### The UI's release date
+
+The supporter badge compares a supporter key's coverage with the date of the release the UI belongs to, never with the clock: the `releaseDate` of `ui/package.json`, a `YYYY-MM-DD` date. A production build of the UI (`npm run build`, as the images' UI stage runs it) fails without one, while the dev server and the tests fall back to today. The release commit that bumps the version (the workspace `version` of the root `Cargo.toml`: `ui/package.json`'s own `version` stays `0.0.0`) sets `releaseDate` to the day of the release, in that same commit. A later rebuild of the release (a refreshed base image, a self built image) then keeps the date its supporters' keys were checked against, rather than taking the day it was rebuilt.
 
 ## Docsite Development
 

@@ -34,7 +34,7 @@ filesystems = ["app|env=app/prod"]
 
 ## Encryption key
 
-The [encryption key](./encryption.md) protecting file contents is **filesystem-wide**: every file encrypts under it, chosen at creation (defaulting to the global default key) and changed on the filesystem's config page, which rotates every file and its checkpoints in one operation. Either way the key must be usable: an archived key, or one awaiting initialization, is refused with `409`, and one failing to load (its KMS or key provider unreachable) with `503`. Each file still shows the key its data is under, read-only, and it differs from the filesystem's key only while a rotation is unfinished, for example when a file's previous key was unavailable part way through. Such a filesystem is flagged unhealthy with the affected files marked *Unrotated*, and saving its key again rotates the remainder.
+The [encryption key](./encryption.md) protecting file contents is **filesystem-wide**: every file encrypts under it, chosen at creation (defaulting to the global default key) and changed on the filesystem's config page, which rotates every file and its checkpoints in one operation. Either way the key must be usable: an archived key, or one awaiting initialization, is refused with `409`, and one failing to load (its KMS or key provider unreachable) with `503`. Each file still shows the key its data is under, read-only, and it differs from the filesystem's key only while a rotation is unfinished, for example when a file's previous key was unavailable part way through. Such a filesystem is flagged unhealthy with the affected files marked *Unrotated*, and saving its key again rotates the remainder (Terraform does so on the next apply).
 
 ## Terraform
 
@@ -86,7 +86,7 @@ resource "cicada_filesystem_folder" "site" {
 ```
 
 - If the files hold only secret *references* like `[[DB_PASSWORD]]`, they are safe to commit alongside the terraform config. Otherwise gitignore them, just like environment files.
-- `parent` is an inode number, `1` for the filesystem root by default, so nesting means referencing another node's `inode`. `perm` is a string, since HCL numbers have no octal form.
+- `parent` is an inode number, `1` for the filesystem root by default, so nesting means referencing another node's `inode`. `perm` is a string, since HCL numbers have no octal form, and a file mode: at most `7777`, larger is refused with `400`.
 - Leaving `data` out entirely means terraform does not manage the contents at all, for files devices write through a [writable mount](./mounts.md#writable-mounts).
 
 If the files already live in a git repository, or on another Cicada Core, point a [filesystem provider](#filesystem-providers) at them instead of copying them through terraform.
@@ -150,6 +150,7 @@ A git provider's endpoint is the host's base URL, and each source names a reposi
 - Core keeps a bare clone of each synced repository under `repo_cache_path`. It is purely a cache, safe to clear at any time and fine on tmpfs, and anything missing is refetched on the next sync.
 - A repository's clone is removed once no filesystem sources it any more: when a source moves to another repository or is cleared, when the last filesystem sourcing it is permanently deleted, when the provider's endpoint changes (clones are kept per clone URL), and by a sweep when Core starts. Archived filesystems keep their clone for a restore. A removal waits for a sync in flight on the provider.
 - Every sync bringing changes adds a pack to the clone. Once it holds more than **50** packs, the next sync re-clones it, fresh and shallow.
+- A fetch receives the ref's whole tree, whatever the subpath and the file size limit below: one receiving more than **2 GiB** is stopped and fails the sync before anything lands in the clone, and the filesystem stays as it is. Size `repo_cache_path` for the largest synced tree plus the packs of later changes (on tmpfs, that is memory).
 
 ```toml title="core.config.toml"
 repo_cache_path = "/repo-cache" # CICADA_REPO_CACHE_PATH
@@ -277,7 +278,7 @@ Rendered files are never interpolated a second time here, since the remote alrea
 
 :::
 
-Each poll also reads the listed environments' change fingerprint from the remote, which the remote does not record. A rendered file's marker is the hash of its rendered bytes, so when secrets in those environments change, the poll fetches every file that interpolates again, but writes only those whose rendered bytes changed. Changing the list of environments likewise rewrites only the files whose output changed.
+Each poll also reads the listed environments' change fingerprint from the remote, which the remote does not record. A rendered file's marker carries a hash of its rendered bytes, so when secrets in those environments change, the poll fetches every file that interpolates again, but writes only those whose rendered bytes changed. Changing the list of environments likewise rewrites only the files whose output changed. The hash is keyed with a secret derived from this filesystem's encryption key: the rendered bytes hold the remote secrets, and the marker is stored unencrypted beside the file, so a plain hash would let anyone holding a database backup test guesses of those secrets. Rotating the filesystem's key therefore refetches every file once, and rewrites each under a new marker.
 
 | Situation | Remote reads per poll | Local writes |
 |---|---|---|
@@ -285,6 +286,7 @@ Each poll also reads the listed environments' change fingerprint from the remote
 | A remote file edited | plus one `GetNode` for it | that file |
 | A secret changed in the listed environments, in what they inherit, or in what their mappings resolve | plus one `GetNode` per file whose mode is not `Disabled` on the remote | the files whose rendered bytes changed |
 | The fingerprint is volatile | the row above, on every poll | the files whose rendered bytes changed |
+| This filesystem's encryption key rotated | one `GetNode` per file, once | every file, once (same content, new marker) |
 | Switching between raw and rendered | every file | every file |
 
 Each rendered read is recorded on the remote with the environments it interpolated. The remote reports the fingerprint volatile when one of its own secret mappings cannot be fingerprinted (see [Credential permissions](./secrets.md#credential-permissions)), so give the remote's providers the grants change detection needs, or expect every poll to render every file.

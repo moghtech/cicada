@@ -39,7 +39,7 @@ Signed requests share four properties, detailed under [Signed requests](#signed-
 - Core reads at most 2 MiB of a signed request's body to check it, and answers a larger one with `413`.
 - The signature format stays stable across releases, so Core, Periphery and applications embedding the [loader](../application-loader.md) [upgrade independently](../setup/connect-devices.mdx#upgrading-core-and-devices).
 
-Periphery tunnels its read/write traffic over a websocket at `/ws` (the upgrade request signed the same way), which also carries Core's pushed change notifications, and the signed HTTP form stays valid for device clients. A websocket message is capped at 64 MiB both ways: a tunneled request whose response would exceed it (a very large file, once JSON encoded) is answered with `413` instead, so the one request fails rather than the whole connection, and the content stays readable over HTTP.
+Periphery tunnels its read/write traffic over a websocket at `/ws` (the upgrade request signed the same way), which also carries Core's pushed change notifications, and the signed HTTP form stays valid for device clients. A websocket message is capped at 64 MiB both ways: a tunneled request whose response would exceed it (a very large file, once JSON encoded) is answered with `413` instead, so the one request fails rather than the whole connection, and the content stays readable over HTTP. A tunneled request which doesn't parse is answered `422`, as the HTTP routes answer it.
 
 ## `/auth` and `/auth/manage` {#auth-and-auth-manage}
 
@@ -51,7 +51,7 @@ Account self-service (password changes, two-factor enrolment, linking OAuth prov
 | `/auth/manage/{Create,Update,Delete}ExternalLoginProvider` and `...TrustedIssuer` | A session with a recent login, or a **super admin's** API key or signing key | Managing [login providers and trusted issuers](#login-providers-and-trusted-issuers), what the Terraform provider and scripts use |
 | `/auth/manage/GetUserId`, `DeleteApiKey`, `DeleteSigningKey`, and the `ListExternalLoginProviders` / `ListTrustedIssuers` listings (super admin) | A session, an API key or a signing key, with no recent login needed | The caller's id, deleting one of your own keys, reading the stored providers and issuers |
 
-An API key or signing key is refused with `403` on everything that changes how its user can log in, having no login to be recent, whatever `reauthentication_window_seconds` is set to. A device, onboarding or recovery key's signature is refused with `403` on `/auth/manage` at all, and an API token (read there as a malformed JWT) or a disabled user's credentials with `401`. Administrators manage keys through the RPC surface instead: `UpdateApiKey` / `BatchDeleteApiKeys` and `UpdateSigningKey` / `BatchDeleteSigningKeys` (see [API keys and signing keys](#api-keys-and-signing-keys)).
+An API key or signing key is refused with `403` on everything that changes how its user can log in, having no login to be recent, whatever `reauthentication_window_seconds` is set to. On the RPC surface, the writes granting lasting access (an admin user, onboarding / recovery / device keys, enabling a user or key again, widening a whitelist, granting admin) ask a session for the same recent login and pass an API key, its tokens or a signing key (see [Recent login](../setup/advanced.mdx#recent-login)). A device, onboarding or recovery key's signature is refused with `403` on `/auth/manage` at all, an API token (read there as a malformed JWT) with `401`, and a disabled user's credentials with `403` *User is not enabled* (not counted against the IP's login attempts: the credential itself is valid). Administrators manage keys through the RPC surface instead: `UpdateApiKey` / `BatchDeleteApiKeys` and `UpdateSigningKey` / `BatchDeleteSigningKeys` (see [API keys and signing keys](#api-keys-and-signing-keys)).
 
 ## `/supporter` {#supporter}
 
@@ -229,8 +229,8 @@ Core checks a signed request in this order.
 - **Host.** Otherwise the error starts `Signed for a host this server is not configured as: '<host>'`: the address belongs in Core's [`extra_hosts`](../setup/advanced.mdx#signed-request-hosts), and no other key would get through.
 - **Header form.** An Ed25519 public key in base64 SPKI, a nonce as above, a signature of 64 bytes, each header there once.
 - **Body deadline.** The body has until 30 seconds past the timestamp's window to arrive (the tolerance plus 30 seconds after the timestamp), enough for 2 MiB at about 70 KB/s. A body still arriving then is refused with `408`.
-- **Replay memory.** Core remembers each signature that verified for as long as a request carrying it could still complete (the tolerance plus 30 seconds after its timestamp), and refuses it a second time with `401`, however slowly the repeat sends its body. The memory is per Core instance and does not survive a restart. Behind a load balancer spreading requests over several instances, a replay can land on one that has not seen the signature, so TLS stays the protection against capturing requests in the first place.
-- **Disabled users.** A disabled user's key is a `401`, except on `/user`, which lets a disabled user read their own account, as the other credentials do. Deleting a user deletes their signing keys.
+- **Replay memory.** Core remembers each signature that verified for as long as a request carrying it could still complete (the tolerance plus 30 seconds after its timestamp), and refuses it a second time with `401`, however slowly the repeat sends its body. The memory is held by the Core process (one Core serves a database, see [Database](../setup/advanced.mdx#database)) and does not survive a restart: a replay sent right after one is not recognized, so TLS stays the protection against capturing requests in the first place.
+- **Disabled users.** A disabled user's key is a `403` *User is not enabled*, not counted against the IP's login attempts, except on `/user`, which lets a disabled user read their own account, as the other credentials do. Deleting a user deletes their signing keys.
 - **`X-API-TYPE`.** Not covered by the signature. It only tells Core which kind of credential to look the public key up in. A public key belongs to one credential of any kind, so a request relabeled with another type finds nothing (`401`), and an unknown type is a `401` too.
 
 </details>
@@ -301,7 +301,7 @@ A super admin's key can manage login providers and trusted issuers, so only a su
 
 ## Pagination, search, and sorting
 
-`List*` requests accept `limit` (items per page, default `30`, an explicit `0` disabling pagination), `page` (zero-indexed), and `terms`, a server-side search returning only entries whose name contains every term as a case-insensitive substring. Responses are bare arrays with no total, so a listing without `limit` returns only its first 30 entries: pass `limit: 0` for everything, or page until a page comes back short.
+`List*` requests accept `limit` (items per page, default `30`, an explicit `0` disabling pagination), `page` (zero-indexed), and `terms`, a server-side search returning only entries whose name contains every term as a case-insensitive substring: at most 10 terms of at most 256 characters each, a `400` otherwise. Responses are bare arrays with no total, so a listing without `limit` returns only its first 30 entries: pass `limit: 0` for everything, or page until a page comes back short.
 
 - `ListLogs` is the exception: it answers at most 1000 entries per request, since the audit trail grows without bound. `limit: 0` and any larger limit page by 1000, so page through the rest.
 
@@ -358,7 +358,8 @@ Names that end up in a filesystem path or an env file are checked on write, so a
 | **Filesystems** (`CreateFilesystem` / `UpdateFilesystem`) | 255 bytes | Empty, `.`, `..`, `/`, a NUL byte; and `,`, `\|`, `;`, `?`, a line break | Periphery mounts at `<default_mount_root>/<name>`, so the name must be a single path component. The separators split [mount specs](../mounts.md), their parameters and hook selectors, and start the query of a `cicada://` path |
 | **Nodes** (`CreateNode`, `UpdateNode`, `CopyNode`) | 255 bytes | Empty, `.`, `..`, `/`, a NUL byte (the separators stay legal) | The name becomes a file or directory under the mount |
 | **Environments** (`CreateEnvironment` / `UpdateEnvironment`) | 255 bytes | Empty, `.`, `..`, `/`, a NUL byte; and `+`, `,`, `&`, `\|`, `;`, `?`, `=`, a line break | The name is one segment of the environment's [path](../secrets.md#environments), which addresses it in mount specs (where it becomes a directory), over the [Vault API](./vault-api.md) and in interpolation requests. The separators split the environment lists in mount specs (`env=app/prod+shared`), the specs themselves, `CICADA_ENVIRONMENTS` and `cicada://…?env=` paths, none of which has an escape |
-| **Devices, onboarding keys, policies** (`CreateDevice` / `UpdateDevice`, `CreateOnboardingKey` / `UpdateOnboardingKey`, `CreatePolicy` / `UpdatePolicy`) | 255 bytes | Empty | The name only labels the record in lists and [audit logs](../audit-logs.md), so any character goes, but `web` and `web ` are one name. This covers the name a Periphery onboards under (`CICADA_DEVICE_NAME`) |
+| **Devices, onboarding keys, policies** (`CreateDevice` / `UpdateDevice`, `CreateOnboardingKey` / `UpdateOnboardingKey`, `CreatePolicy` / `UpdatePolicy`) | 255 bytes | Empty, a control character (line break, tab, escape) | The name only labels the record in lists, [audit logs](../audit-logs.md) and Core's log lines, so any printable character goes, but `web` and `web ` are one name. A control character would forge log lines. This covers the name a Periphery onboards under (`CICADA_DEVICE_NAME`) |
+| **Secret mappings, encryption keys, key / secret / filesystem providers** (their `Create*` / `Update*`) | 255 bytes for mappings (providers and keys: the index limit) | Empty, a control character (line break, tab, escape) | Labels like the row above: errors and Core's log lines name these records by them |
 | **Secrets** (`CreateSecret` / `UpdateSecret`, and the [Vault API](./vault-api.md) writes that reach them) | 1024 bytes | Empty, `=`, CR, LF, a leading `#`, `export ` or byte order mark (U+FEFF); and `:` | The name must be representable in a `.env` file. Every [template](../templates.md#missing-secrets) reference reads `:` as the start of its missing value behaviour (`[[NAME:-default]]`), so such a secret could never be interpolated. The cap leaves room for Vault style paths (`db/password`) |
 
 255 bytes is a file name's limit on most filesystems, since each of those names becomes one path component. A refusal is a `400 Invalid <kind> name: ...` (`Invalid filesystem name: ...`, `Invalid secret name: ...`).
@@ -411,7 +412,7 @@ curl https://cicada.example.com/read/GetActivity \
 
 | Request | Returns | Notes |
 |---|---|---|
-| `Search` | Names across every kind at once for one `keyword`, narrowed to what the client may see | The keyword's whitespace separated terms shorter than 3 characters are ignored, since no name index can serve them, so a keyword without a longer term finds nothing. Environments match by path and rank by it, so a full path finds that environment first. Scoped to granted filesystems (filesystems, nodes) and granted environments (environments, secrets, mappings) before the per-kind limit. Archived parents hide their children, as in `ListSecrets` and `GetCounts`. The admin-only kinds (policies, devices, onboarding keys, users by username) come back for admins and empty for everyone else |
+| `Search` | Names across every kind at once for one `keyword`, narrowed to what the client may see | The keyword is at most 256 characters (`400` above). Its whitespace separated terms without 3 letters or digits in a row are ignored (`ab`, but also `---` or `a-b`), since no name index can serve them, so a keyword without such a term finds nothing. Environments match by path and rank by it, so a full path finds that environment first. Scoped to granted filesystems (filesystems, nodes) and granted environments (environments, secrets, mappings) before the per-kind limit. Archived parents hide their children, as in `ListSecrets` and `GetCounts`. The admin-only kinds (policies, devices, onboarding keys, users by username) come back for admins and empty for everyone else |
 | `GetCounts` | Counts of active resources, for dashboards | Filesystem, file, environment, secret and mapping counts cover only what the client is granted. The `access` counts (users, devices and live connections, onboarding keys, policies, api keys, signing keys) are admin only, null otherwise |
 | `GetActivity` | A per-day series of successful reads, successful writes and failed requests, plus the busiest actors, methods, filesystems and environments | Admin only. `days` defaults to 7 (up to 90), `timezone` is an IANA zone (default UTC, an unknown zone a `400`), `top` is the length of each ranking (default 10, up to 100). A file's requests count for its filesystem; a secret's requests, and file reads interpolated with an environment, for the environment. Figures count audit records: deduped reads count as their `count`, and a request recorded against several resources once per resource |
 
@@ -436,6 +437,7 @@ curl https://cicada.example.com/write/SendDeviceCommand \
 | `RetireOtherDevicePublicKeys` | The device itself | Removes every key of the device except the one the request was signed with, in one transaction, returns the removed keys, and closes any session opened with one of them | `404` when the signing key itself is already gone. A request tunneled over the websocket is signed with its session's key, so a rotation sends it over plain HTTP under the new key |
 | `GetDevicePublicKeyInfo` | The device itself | Returns the key the request was signed with: its `created_at`, its `age_seconds` by Core's clock (what `key_rotation_interval` counts from), the device's `max_age_seconds` (`0` when keys never expire), and the key's `expires_at` and `expires_in_seconds` | |
 | `UpdateDevice` | Admin | Sets a device's `public_keys` outright | The admin's way to change a device's keys |
+| `CreateOnboardingKey` | Admin | Without a `private_key`, Core generates one (`O_..._O`, 32 random characters used as the key itself) and the response carries it once. A chosen `private_key` is an Ed25519 private key as PKCS#8 (PEM or base64 DER, as `openssl genpkey -algorithm ed25519` writes it) or exactly 32 raw bytes, used as the 32 byte seed itself | Any other value is a `400` *Invalid onboarding private key: give an Ed25519 private key as PKCS#8 (PEM or base64 DER) or exactly 32 raw bytes, or leave it empty to have one generated*, the reason below it and never the value: a shorter raw value (once zero padded into the seed, a short phrase was a key anyone could guess), a longer one that is no PKCS#8 key, one that reads as a key file's path (`/run/secrets/onboard`, `file:...`, `./key`: Core reads no key file for it), an X25519 key, the all-zero key |
 | `CreateRecoveryKey` | Admin | Takes a `device` and an optional `expires` in unix ms. The response carries the `R_..._R` private key once | `ListRecoveryKeys` (a device's keys, newest first), `DeleteRecoveryKey` and `BatchDeleteRecoveryKeys` are admin only too |
 | `RecoverDevice` | A recovery key | The one request a recovery key can sign. In one transaction it makes `public_key` the device's only key and sets the recovery key's `consumed_at` | `401` for an unknown, consumed or expired recovery key. A disabled device (`403`) and a `public_key` which is no Ed25519 public key (`400`) leave the recovery key unused |
 
@@ -459,7 +461,9 @@ curl https://cicada.example.com/write/MoveNode \
 | `CopyNode` | Copies a file or folder recursively, server side, as `name` under `parent` (default: the source's parent), re-encrypting each file since envelopes bind to node ids | Not transactional: a failure part way leaves the copies made so far. The [audit record](../audit-logs.md) targets the copy, not the source |
 | `MoveNode` | Moves a file or folder within a filesystem or into another (`filesystem`, `parent`) | The destination must be an active folder: an unknown or archived filesystem, or an unknown folder, is a `404`; an archived folder or a file is a `400`. An archived node is not moved (`400`, restore it first), nor a folder into its own subtree (`400`). A cross-filesystem move re-wraps the subtree under the destination's [encryption key](../encryption.md), so it is never left reporting unrotated files |
 | `UpdateNodeDataBytes` | Writes `data` at an `offset` by `filesystem` + `inode` instead of resending the whole contents, which FUSE writes use | File contents are text, so a write that would leave them invalid UTF-8 (binary data, or a chunk ending inside a multi-byte character) is refused with `400` and nothing is stored. Like every file write, it is audited against the file itself |
-| `SyncFilesystemFiles` | Makes the folder at `path` (created when missing, the root by default) hold exactly the declared `files`, each a relative `path` with its `data`, `perm` and `interpolation`: new files are created, and existing ones written only when something changed. With `delete_unlisted`, the folder's other nodes are deleted, [archive first](../checkpoints.md#archive). What [`cicada_filesystem_folder`](./terraform.md#files-and-folders) uses | `400` on a filesystem a provider populates, for a repeated path, or for a path that is also another's folder. A node of the other kind in a declared path's way (a file where a folder is needed, or the reverse) is replaced. Written in chunks of up to 256 nodes, a transaction each: a failure part way keeps the chunks before it. Audited as an `Update` of the filesystem, plus one record for each file it created, changed or deleted |
+| `SyncFilesystemFiles` | Makes the folder at `path` (created when missing, the root by default) hold exactly the declared `files`, each a relative `path` with its `data`, `perm` and `interpolation`: new files are created, and existing ones written only when something changed. With `delete_unlisted`, the folder's other nodes are deleted, [archive first](../checkpoints.md#archive). What [`cicada_filesystem_folder`](./terraform.md#files-and-folders) uses | `400` on a filesystem a provider populates, for a repeated path, for a path that is also another's folder, or for a `perm` above `0o7777`, before anything is written. A node of the other kind in a declared path's way (a file where a folder is needed, or the reverse) is replaced. Written in chunks of up to 256 nodes, a transaction each: a failure part way keeps the chunks before it. Audited as an `Update` of the filesystem, plus one record for each file it created, changed or deleted |
+
+A node's `perm` (`CreateNode`, `UpdateNode`, `SyncFilesystemFiles`) is a file mode: the permission bits and setuid / setgid / sticky, at most `0o7777` (`4095`). A larger value is a `400` *Invalid perm 0o10000: a file mode is at most 0o7777*, and nothing is written.
 
 Every check of a move runs under the locks of the move's own transaction, so a move racing another write on the same part of the tree waits for it and then decides on the result. Some of those races end in a retryable `409`, such as a node another request moved to a different filesystem meanwhile: read the tree again and retry. The same holds for an `UpdateNode` changing `parent` and a `DeleteNode` with `move_children`.
 
@@ -512,6 +516,7 @@ curl https://cicada.example.com/write/UpdateApiKey \
 | A non-admin touching someone else's key | `403`, whether the key exists or not |
 | `DeleteApiKey` on `/auth/manage` (your own key, by its `key`) | `403` for another user's key, `404` for an unknown or already deleted one, like `DeleteSigningKey` |
 | A batch delete holding keys the caller does not own | Those keys are silently dropped, per the [batch rule](../checkpoints.md#batch-restore-and-delete) that only permission failures are skipped |
+| The response | The key's record (id, name, key, status, expiry, source IPs). The secret is shown once, at creation; neither it nor its hash is ever returned |
 
 ### Login providers and trusted issuers
 
@@ -581,7 +586,7 @@ Core answers two unauthenticated `GET`s. There is no dedicated health route, sin
 | Route | Returns | As a read |
 |---|---|---|
 | `GET /version` | The Core version string | `GetVersion` |
-| `GET /id` | Core's id, which only tells one Core from another (see [Core id](../setup/advanced.mdx#core-id)): derived from its database, so Core instances sharing one share it | `GetCoreInfo`, which also returns the deployment `title` |
+| `GET /id` | Core's id, which only tells one Core from another (see [Core id](../setup/advanced.mdx#core-id)): derived from its database, so it survives restarts | `GetCoreInfo`, which also returns the deployment `title` |
 
 ## OpenAPI docs
 
@@ -632,14 +637,15 @@ const node = await cicada.read("GetNode", { id, interpolated: true, environments
 await cicada.write("UpdateSecretData", { id: secretId, data: "new-value" });
 ```
 
-Four reads address a file, three of them returning its contents, and `GetFilesystemFiles` returns a whole folder's.
+Five reads address a file, three of them returning its contents, and `GetFilesystemFiles` returns a whole folder's.
 
 | Request | Addressed by | Returns contents | Audited |
 |---|---|---|---|
-| `GetNode` | The node `id` | Yes: decrypted, with secrets interpolated when `interpolated` is set | Yes |
+| `GetNode` | The node `id` | Yes: decrypted, with secrets interpolated when `interpolated` is set. A file whose encryption key awaits initialization is a `409` naming the key and the file, never a file without `data` (which could be taken for an empty one); `503` when the key's KMS cannot be reached | Yes |
 | `FindNode` | `filesystem` + `inode`, or `parent` inode + `name` | Yes, as `GetNode` | Yes |
-| `FindNodeWithPath` | `filesystem` + `path` | Yes, as `GetNode` | Yes |
+| `FindNodeWithPath` | `filesystem` + `path`, walked from the filesystem's root (a leading `/` and `.` are ignored, a `..` is a `400`) | Yes, as `GetNode` | Yes |
 | `FindNodeMetadata` | The same parameters as `FindNode` | No: a `NodeListItem` whose `size` is the stored plaintext byte length or, with `interpolated`, the length after interpolation, which Core measures without returning the result | No, it reveals no contents. Periphery's FUSE mounts use it for `stat`-style reads |
+| `GetNodeInfo` | The node `id` | No: its `NodeListItem` (filesystem, inode and parent, name, kind, stored `size`), read without the contents. Gated by the filesystem grant like `FindNodeMetadata`; archived nodes as on `GetNode` | No, it reveals no contents. The UI resolves its links to a file through it |
 | `GetFilesystemFiles` | `filesystem` + the folder `path` (empty: the root) | Yes, for every file under the folder, sorted by path: raw, never interpolated, with each file's `perm` and `interpolation`. A file under an uninitialized key fails the whole request | Yes, one record targeting the filesystem |
 
 ## Error responses
@@ -677,6 +683,7 @@ The status codes follow one convention across the whole API.
 - A provider endpoint change (or a Cicada provider's `credential_id` change) that does not [re-enter the credential](../access-control.md#changing-a-providers-endpoint).
 - Any reference naming a resource that does not exist.
 - A NUL character (U+0000) in any text value, a search term or a description say, which the database cannot store.
+- More than 64 environments named by one read (the env file, secrets and fingerprint reads, and the `environments` of the node reads), or one reference longer than 4096 bytes; more than 10 `terms`, or a term or `Search` keyword longer than 256 characters. These are refused before anything is read or recorded.
 - A write that slips past these checks but breaks one of the database's own consistency rules, naming the rule (the database constraint).
 
 **`401`**
@@ -698,7 +705,8 @@ The status codes follow one convention across the whole API.
 - A name already taken, or a public key already in use by another credential.
 - A write that would leave the installation without a super admin.
 - An encryption key a write is about to use that is archived (restore it first) or awaits initialization (initialize it): an environment's or filesystem's key being set, the key a new secret or file encrypts under, or a rotation's keys. The same key failing to load otherwise is a `503`.
-- A read serving a secret whose encryption key awaits initialization: the env file and secrets exports, the [Vault compatible API](./vault-api.md), and an interpolated file read that would use it (see [Missing secrets](../templates.md#missing-secrets)), which names the key.
+- A read serving a file whose own encryption key awaits initialization (`GetNode`, `FindNode`, `FindNodeWithPath`, `GetFilesystemFiles`), naming the key and the file: never the file without its contents, which could be taken for an empty one. `FindNodeMetadata`, `GetNodeInfo` and the listings serve it as usual.
+- A read serving a secret whose encryption key awaits initialization: the env file and secrets exports, the [Vault compatible API](./vault-api.md), and an interpolated file read that would use it (see [Missing secrets](../templates.md#missing-secrets)), which names the key. The same goes for a [secret mapping](../secrets.md#secret-providers) whose provider's credential rests under such a key, on the exports and the interpolated reads through it (the error names the mapping and the key).
 - A write that lost a race with a concurrent change to the same resources: its transaction rolled back, so it can be retried. Setting a key's *Default* or *App Key* flag while another request archives the key is one such race.
 
 **`429`**

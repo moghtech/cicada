@@ -36,8 +36,8 @@ COPY ./config/core.config.toml /config/.default.config.toml
 COPY --from=ui /ui /app/ui
 
 # The directories Core writes to, owned by the non-root user it runs
-# as: its key pair and the first encryption key go to /config/keys,
-# the git repository caches to /repo-cache.
+# as: the first encryption key goes to /config/keys, the git
+# repository caches to /repo-cache.
 RUN install -d -o 65532 -g 65532 -m 0700 /config/keys /repo-cache
 
 # Run as a non-root user (the uid / gid of distroless's nonroot, as

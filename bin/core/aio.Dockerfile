@@ -24,17 +24,23 @@ FROM node:26-alpine AS ui-builder
 WORKDIR /builder
 COPY ./ui ./ui
 COPY ./client/ts ./client/ts
+# Core serves the UI: it calls the Core it was loaded from, whatever a
+# `.env*` file says (Vite takes a VITE_* process variable over them).
+ENV VITE_CICADA_HOST=""
 RUN cd client/ts && npm ci && npm run build
 RUN cd ui && npm ci && npm run build
 
 # The directories Core writes to, owned by the non-root user it runs
-# as: its key pair and the first encryption key go to /config/keys,
-# the git repository caches to /repo-cache.
+# as: the first encryption key goes to /config/keys, the git
+# repository caches to /repo-cache.
 FROM debian:trixie-slim AS dirs
 RUN install -d -o 65532 -g 65532 -m 0700 /dirs/config/keys /dirs/repo-cache
 
-# Copy binaries to distroless base
-FROM gcr.io/distroless/cc
+# Copy binaries to distroless base, pinned to the Debian release the
+# binary is built on (rust:*-trixie, and the dirs stage): the untagged
+# image follows distroless's default release, whose glibc may be older
+# than the one the binary was linked against.
+FROM gcr.io/distroless/cc-debian13
 
 # Setup an application directory
 WORKDIR /app

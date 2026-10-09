@@ -3,9 +3,6 @@
 
 FROM rust:1.98.0-bookworm AS builder
 
-# Surreal's rocksdb dep requires libclang
-RUN apt-get update && apt-get install -y libclang-dev
-
 RUN cargo install cargo-strip cargo-edit
 
 WORKDIR /builder

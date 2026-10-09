@@ -33,7 +33,7 @@ The volume is part of your [backup](./backup.md) from then on.
 
 The image runs Core as the non-root user `65532:65532`, which must be able to write to the `keys` volume. A new named volume, as in the compose file, takes that owner from the image. A host folder bound there instead needs `chown -R 65532:65532 <folder>` first. See [Container user](./advanced.mdx#container-user) for everything Core reads and writes.
 
-The image ships a healthcheck: `ccore --health` probes Core's own API (`/version` on the configured port) and reports healthy once it answers, after migrations have run. Other containers wait on it with `depends_on: cicada-core: condition: service_healthy`. It covers only Core itself, not the database or the providers behind it, so an outage there does not make the orchestrator cycle the container.
+The image ships a healthcheck: `ccore --health` probes Core's own API (`/version` on the configured port) and reports healthy once it answers, after migrations have run. Other containers wait on it with `depends_on: cicada-core: condition: service_healthy`. It covers only Core itself, not the database or the providers behind it, so an outage there does not make the orchestrator cycle the container. For the same reason it reads the port from the environment and the local config files, never from a `cicada://` config path (see [Configuration sources](./advanced.mdx#configuration-sources)).
 
 ```mdx-code-block
 import RemoteCodeFile from "@site/src/components/RemoteCodeFile";

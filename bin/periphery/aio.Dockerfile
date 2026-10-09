@@ -47,5 +47,5 @@ CMD [ "cperiphery" ]
 
 # Label for ghcr
 LABEL org.opencontainers.image.source="https://github.com/moghtech/cicada"
-LABEL org.opencontainers.image.description="Cidada Periphery"
+LABEL org.opencontainers.image.description="Cicada Periphery"
 LABEL org.opencontainers.image.licenses="GPL-3.0"

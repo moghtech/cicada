@@ -13,7 +13,7 @@ Every write and every read that can reveal content leaves a record, and metadata
 | **Metadata reads** (listings, info and config lookups, counts, search) and folder reads, which return no file contents | no: they fire on every page view and would drown the trail in noise | |
 | **`/auth` writes**: everything that changes how someone can log in or what they may do | yes | the auth request (`CreateApiKey`, `UpdatePassword`) or the flow (`ExternalLoginCallback`, `LinkExternalLogin`, `TokenExchange`, `VaultJwtLogin`) |
 | **Workload user syncs**: users a trusted issuer's rules disable, enable again or delete | yes, one record per user | `Update` / `Delete`; `UpdateTrustedIssuer`, `DeleteTrustedIssuer`, `SyncWorkloadUsers` |
-| **Logins**: one per session or token granted | yes | `Login`; `LoginLocalUser`, `CompleteTotpLogin` / `CompletePasskeyLogin`, `ExternalLoginCallback`, `TokenExchange`, `VaultJwtLogin` |
+| **Logins**: one per session or token granted | yes | `Login`; `LoginLocalUser`, `CompleteTotpLogin` / `CompletePasskeyLogin`, `ExternalLoginCallback`, `TokenExchange`, `VaultJwtLogin`, `VaultAppRoleLogin` |
 | **Refused logins** (a wrong password, a token no provider accepts) and requests the auth server refuses before they reach Cicada (bad input, a stale session) | no: Core's logs and rate limiting cover them | |
 
 The [Vault compatible API](./ecosystem/vault-api.md) is audited exactly like its native counterparts.
@@ -40,10 +40,10 @@ Saving a [trusted issuer](./setup/advanced.mdx#workload-identity) brings the use
 
 ### Logins
 
-Logins are recorded as `Login` operations, one per session or token granted: a password login (`LoginLocalUser`, or the request completing its second factor, `CompleteTotpLogin` / `CompletePasskeyLogin`), a login through a provider (`ExternalLoginCallback`, or the request completing its second factor), and the token exchanges of users and workloads (`TokenExchange`, or `VaultJwtLogin` over the Vault API).
+Logins are recorded as `Login` operations, one per session or token granted: a password login (`LoginLocalUser`, or the request completing its second factor, `CompleteTotpLogin` / `CompletePasskeyLogin`), a login through a provider (`ExternalLoginCallback`, or the request completing its second factor), the token exchanges of users and workloads (`TokenExchange`, or `VaultJwtLogin` over the Vault API), and the Vault API's AppRole login minting an [API token](./ecosystem/api.md#short-lived-api-tokens) from an API key (`VaultAppRoleLogin`). Its token's `renew-self` and `revoke-self` are recorded like the native `RenewApiToken` and `RevokeApiToken`, as an `Update` and a `Delete` of the token (`VaultRenewApiToken`, `VaultRevokeApiToken`).
 
 - The user who logged in is the actor, so a user's page lists their logins.
-- The target is the [login provider](./setup/advanced.mdx#stored-login-providers) or [trusted issuer](./setup/advanced.mdx#workload-identity) the login came through, so their pages list the logins through them. A password login has no target.
+- The target is the [login provider](./setup/advanced.mdx#stored-login-providers) or [trusted issuer](./setup/advanced.mdx#workload-identity) the login came through, so their pages list the logins through them, and for an AppRole login the API key. A password login has no target.
 - A provider or issuer from the Core config has no id, so its logins are recorded by name, which the `target_names` filter finds.
 - Each login records when the credential it issued expires (`login_expires_at`). The Login page and the provider and issuer page sections show it as an **Expires** column, with past expiries dimmed.
 - Disabling the user (or a workload's rule or issuer) cuts a credential off earlier than its stamp.
@@ -61,7 +61,7 @@ Each record carries the following fields.
 | **Target** | The resource addressed, by id and a name snapshot, taken before a delete removes the row, so a deleted user or provider still reads by name. Requests addressing several resources (batch deletes and restores) produce one record each. |
 | **Environments** | On secret records, the environment the secret belongs to. On interpolated file reads, the environments interpolated into the contents in the order applied (later ones win on collisions), the ancestors they inherit included. Each carries a name snapshot and the id it resolved to. |
 | **Count** | The number of identical requests the record covers, see [Read dedupe](#read-dedupe). Writes and failed requests always count `1`. |
-| **login_expires_at** | On `Login` records, when the credential issued expires: the session JWT's TTL, or a workload exchange's rule TTL capped at it, stamped at grant time. Null on every other operation. |
+| **login_expires_at** | On `Login` records, when the credential issued expires: the session JWT's TTL, or a workload exchange's rule TTL capped at it, stamped at grant time. For a login through a login provider it is estimated at the provider's callback: the UI redeems the login for its JWT up to 2 minutes later, which then expires that much later. Null on every other operation. |
 
 <details>
 <summary>Name snapshots, targets and environments in detail</summary>
@@ -129,4 +129,4 @@ In the UI:
 - **Login** page (sidebar): the logins alone. Each login provider's and trusted issuer's page lists the requests that touched it, the logins through it first of all.
 - **Bell** (topbar, admins): the latest writes to the environments, filesystems and encryption keys (creates, updates, archives and deletes of them, of their secrets, mappings, files and checkpoints, and of their providers, failed ones with their error) newest first, what was done and when, to what, and by whom, each linked to its page. Writes on the access side (users, logins, devices, policies, keys and tokens) stay on the Logs page. A dot marks writes by someone else (another user, a device, Core itself) since the dropdown was last opened, remembered per user and browser; your own writes never light it. **Show all** opens the Logs page filtered the same way.
 - **Dashboard** links: the **Errors** figure and each `failed` count in its rankings open the Logs page filtered to failures, narrowed to the user, device, onboarding key, filesystem, environment or method, so an error the dashboard counts is a click from its message.
-- **Status** column: a failed request's error message, the one the caller got, next to the `Error` badge, cut to the column with the full text on hover. Under the **Failed** filter a search term finds one kind of error (`in use`, `not found`; the message, not the HTTP status).
+- **Status** column: a failed request's error message, the one the caller got (its first 4 KiB, when an error echoing what the request sent runs longer), next to the `Error` badge, cut to the column with the full text on hover. Under the **Failed** filter a search term finds one kind of error (`in use`, `not found`; the message, not the HTTP status).

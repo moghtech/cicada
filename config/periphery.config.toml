@@ -9,12 +9,16 @@
 ## All fields with a "Default" provided are optional. If they are
 ## left out of the file, the "Default" value will be used.
 
-## Most fields can also be configured using environment variables.
-## Environment variables will override values set in this file.
-## A list field takes a separated variable (`,`, or `;` for the
-## mount and hook specs): each entry is trimmed, blank ones are
-## dropped, and a variable left blank counts as unset (the list in
-## this file stays).
+## Most fields can also be configured using environment variables
+## (the `Env:` lines below), which override the values set in this
+## file. Every variable can also be given as a file, eg.
+## CICADA_ONBOARDING_KEY_FILE=/run/secrets/onboarding_key (a docker
+## secret): its contents, trimmed, win over the plain variable
+## (CICADA_PRIVATE_KEY_FILE names the key file itself). A variable
+## left blank counts as unset (the value in this file stays).
+## A list field takes a separated variable (`,`, or `;` and newlines
+## for the mount and hook specs, which hold commas): each entry is
+## trimmed, blank ones are dropped.
 ## A variable with a second name (CICADA_CONFIG_PATH for
 ## CICADA_CONFIG_PATHS, CICADA_HOOK for CICADA_HOOKS, ...) set under
 ## both: the full name is used, the other ignored with a warning,
@@ -40,14 +44,14 @@ core_tls_insecure_skip_verify = false
 
 ## Timeout in seconds for establishing connections to Cicada Core.
 ## Keep this low, filesystem operations hang for up to this long
-## when Core is unreachable.
+## when Core is unreachable. At least 1 (0 is refused at startup).
 ## Env: CICADA_CORE_CONNECT_TIMEOUT_SECS
 ## Default: 5
 # core_connect_timeout_secs = 5
 
 ## Timeout in seconds for requests to Cicada Core.
 ## Keep this low, filesystem operations hang for up to this long
-## when Core is unresponsive.
+## when Core is unresponsive. At least 1 (0 is refused at startup).
 ## Env: CICADA_CORE_REQUEST_TIMEOUT_SECS
 ## Default: 10
 # core_request_timeout_secs = 10
@@ -60,6 +64,9 @@ core_tls_insecure_skip_verify = false
 ## for liveness / push wakes, but startup no longer requires it,
 ## and mounts fall back to their `sync` interval while it is
 ## down — consider a shorter `default_sync_interval` then.
+## Both reach Core through the proxy HTTPS_PROXY / HTTP_PROXY /
+## ALL_PROXY name, unless NO_PROXY names Core; the websocket takes
+## an http:// proxy only (https:// or socks: NO_PROXY or "http").
 ## Env: CICADA_DEFAULT_TRANSPORT
 ## Default: "ws"
 # default_transport = "ws"
@@ -101,7 +108,9 @@ core_tls_insecure_skip_verify = false
 ## Periphery will generate and write new key to the path. An existing
 ## key file is never replaced: one holding no Ed25519 key stops
 ## Periphery at startup. So does a path given without `file:`: it
-## would be taken for the key itself.
+## would be taken for the key itself. An inline key is PKCS#8 (PEM
+## or base64 DER) or exactly 32 raw bytes: a shorter raw value,
+## which anyone could find from the public key, stops it too.
 ## Env: CICADA_PRIVATE_KEY, or CICADA_PRIVATE_KEY_FILE=<path> (the
 ## same as file:<path>, and wins when both are set)
 ## Default: "file:/etc/cicada/keys/cperiphery.key"
@@ -176,7 +185,12 @@ private_key = "file:/etc/cicada/keys/cperiphery.key"
 ##   duration, eg. `sync=90` (seconds), `sync=30s`, `sync=5m`, `sync=2h`, `sync=1d`
 ##   (default: `default_sync_interval`). If the mountpoint is already on a tmpfs
 ##   (eg. `default_mount_root = "/run/cicada"`) it is used as is, no privileges needed.
-##   Otherwise a tmpfs is mounted there, which requires root / CAP_SYS_ADMIN.
+##   Otherwise a tmpfs is mounted there, which requires root / CAP_SYS_ADMIN. In a
+##   container, a tmpfs mounted below a bound in mount root reaches the host only
+##   through shared propagation (`:rshared`, Kubernetes `mountPropagation:
+##   Bidirectional`): without it the mount is refused, since the applications would
+##   never see it. A mount root on a tmpfs the applications share (the host's
+##   `/run/cicada`) needs neither.
 ##   When `path` names a single file, the mount target is that file rather than a
 ##   directory, eg. `netbird|path=config.yaml` syncs to `/run/cicada/netbird/config.yaml`.
 ##   This requires the target to be under an existing tmpfs.
@@ -191,13 +205,16 @@ private_key = "file:/etc/cicada/keys/cperiphery.key"
 ##   state is then kept alongside (in a `.cicada-base` file), so with `rw=true` edits
 ##   made while periphery was not running are pushed on the next start.
 ##   With `rw=true`, local changes are pushed back to Cicada on each sync. If a file
-##   changed both locally and in Cicada in between, the Cicada version wins. With
+##   changed both locally and in Cicada in between, the Cicada version wins. A local
+##   file larger than one Core request carries (2 MiB over http, 64 MiB over the
+##   websocket) stays on the device unread: never pushed, nor removed. With
 ##   `clear=true` (the default), changes made while periphery is not running are lost.
 ##   `rw=true` cannot be combined with `interpolated=true` (it would write resolved
 ##   secrets back into the source).
 ## - `fuse`: serves the filesystem live over FUSE, opening a file hits Cicada Core
 ##   (reads of an open file are served from the contents fetched at open, which
-##   further opens of the file share until a write or a change event).
+##   further opens of the file share for 10 seconds at most, and until a write or a
+##   change event).
 ##   Only the binary on the host serves it: the container images carry no FUSE.
 ##
 ## The `transport=` parameter overrides `default_transport` for one mount:
@@ -331,7 +348,11 @@ environments = []
 ##   so is the url of `http=file:<path>` (checked at startup when the
 ##   file exists). A webhook whose token is part of the url's path
 ##   (Slack, Discord, Portainer) belongs in such a file: logs show only
-##   its path. The body may hold `{{now}}` (RFC 3339, UTC), `{{mounts}}`,
+##   its path. A url file inside a mount (or the mount root) cannot be
+##   combined with `bearer=`, `header=` or `unix=` (the hook is
+##   refused): its url is whatever that filesystem's writers put there,
+##   so `body=` goes wherever it points, and no local credential may.
+##   The body may hold `{{now}}` (RFC 3339, UTC), `{{mounts}}`,
 ##   `{{mountpoints}}`, `{{environments}}` and `{{trigger}}`, replaced
 ##   literally.
 ## - `exec=<command line>`: a command, split like a shell would (quotes
@@ -346,7 +367,10 @@ environments = []
 ##   process periphery shares a PID namespace with, named by one of
 ##   `pid=`, `pidfile=` (read when the hook fires) or `comm=` (every
 ##   process with that command name whose parent is not named the
-##   same: a master, not its workers). PID 1 is never a target.
+##   same: a master, not its workers). PID 1 is never a target. A
+##   `pidfile=` must be a regular file (a symlink at its name is
+##   refused), and the process it names must run as the pidfile's
+##   owner or as a `uid=` of the hook's mounts, or it is not signaled.
 ##
 ## Common parameters: `debounce=` (a duration: `500ms`, `2s`, `1m`; a
 ## bare number is seconds) overrides `hook_debounce_ms` for the hook,
@@ -355,7 +379,10 @@ environments = []
 ## durations.
 ##
 ## A hook fires when a sync pass wrote different bytes, and for FUSE
-## mounts (which write nothing) on the change events Core pushes. On a
+## mounts (which write nothing) once what the mount serves moved, as
+## the change events Core pushes tell: its environments' fingerprint
+## for an environments change, the listing of its `path=` folder for a
+## filesystem change, any change for a whole filesystem mount. On a
 ## mount's first sync after a start it fires only when the target
 ## already held different, non-empty contents: with the default
 ## `clear=true` the shutdown truncated every file, so a periphery
@@ -417,6 +444,16 @@ default_sync_interval = "300s"
 ## moved to a custom `mount`) are left in place, never removed:
 ## the root may be shared with other periphery instances or other
 ## software. Clean them up by hand.
+## Below the root, each target is reached from the root one directory
+## at a time, never following a symlink: a stale symlink (or file) in
+## a target's place is removed, and a directory on the way owned by
+## anyone but root or the periphery user (a leftover of another setup)
+## makes that mount refuse to start, naming it: remove it or chown it.
+## So peripheries sharing a root run as the same user (or root) when
+## their targets share directories. An absolute `mount=` elsewhere is
+## the operator's path, resolved normally (its last component
+## following a symlink): it must sit in a directory only root or the
+## periphery user can change.
 ## Env: CICADA_DEFAULT_MOUNT_ROOT
 ## Default: `/run/cicada`
 default_mount_root = "/run/cicada"
@@ -425,7 +462,8 @@ default_mount_root = "/run/cicada"
 ## as an octal mode. The root is created if missing.
 ## When empty, `0700` is used (only the periphery user, and root, eg.
 ## the container runtime bind mounting sub paths, can traverse it),
-## unless a mount grants access to another uid (`uid=` or `allow=`),
+## unless a mount grants access to another uid (`uid=`, or `allow=` of
+## a fuse mount),
 ## in which case `0711` (traversable but not listable) is used so
 ## those users can reach their files. An existing root keeps any
 ## group / other execute bits it already has (another periphery

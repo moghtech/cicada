@@ -13,12 +13,15 @@
 ## as the default config at `/config/.default.config.toml`.
 ## Cicada Core can start with no external config file mounted.
 
-## Most fields can also be configured using environment variables.
-## Environment variables will override values set in this file.
+## Most fields can also be configured using environment variables
+## (the `Env:` lines below), which override the values set in this
+## file. Every variable can also be given as a file, eg.
+## CICADA_JWT_SECRET_FILE=/run/secrets/jwt_secret (a docker secret):
+## its contents, trimmed, win over the plain variable. A variable
+## left blank counts as unset (the value in this file stays).
 ## A list field takes a comma separated variable, eg.
 ## CICADA_OIDC_ALLOWED_GROUPS="admins, developers": each entry is
-## trimmed, blank ones are dropped, and a variable left blank counts
-## as unset (the list in this file stays).
+## trimmed, blank ones are dropped.
 ## A variable with a second name (CICADA_CONFIG_PATH for
 ## CICADA_CONFIG_PATHS, CICADA_GITHUB_OAUTH_ID for
 ## CICADA_GITHUB_OAUTH_CLIENT_ID, ...) set under both: the full name
@@ -140,7 +143,10 @@ reauthentication_window_seconds = 900
 ## Default: 1000
 signed_request_timestamp_tolerance_ms = 1000
 
-## Optionally provide a specific jwt secret.
+## Optionally provide a specific jwt secret: at least 32 random bytes
+## (eg. `openssl rand -base64 48`), the same on every Core instance.
+## Core refuses to start with a shorter one, which could be guessed
+## offline from any session token.
 ## Passing nothing or an empty string will cause one to be generated on every startup.
 ## This means users will have to log in again if Cicada restarts.
 ## Env: CICADA_JWT_SECRET or CICADA_JWT_SECRET_FILE
@@ -563,10 +569,14 @@ database.max_connections = 10
 
 ## Cancel every statement Core runs after this many seconds
 ## (Postgres' `statement_timeout`, set on each connection as it
-## opens). 0 sets none: the server's own applies, by default no limit.
+## opens), so no request holds a connection indefinitely. 0 sets
+## none: the server's own applies, by default no limit. Behind a
+## pooler which drops the option (PgBouncer), set it to 0 and the
+## timeout on Core's database role instead. The startup migrations
+## run on a connection of their own without it.
 ## Env: CICADA_DATABASE_STATEMENT_TIMEOUT_SECS
-## Default: 0
-database.statement_timeout_secs = 0
+## Default: 60
+database.statement_timeout_secs = 60
 
 ###########
 # LOGGING #
@@ -651,6 +661,8 @@ unsafe_unsanitized_startup_config = false
 ## and a tmpfs mount works — refetched on the next sync.
 ## A repository's cache is removed once no filesystem sources
 ## it any more, and re-cloned once it holds more than 50 packs.
+## A fetch receiving more than 2 GiB fails: size it for the largest
+## synced tree plus the packs of later changes.
 ## Env: CICADA_REPO_CACHE_PATH
 ## Default: /repo-cache
 repo_cache_path = "/repo-cache"
