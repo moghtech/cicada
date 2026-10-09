@@ -10,7 +10,7 @@ use mogh_pki::EncodedKeyPair;
 use mogh_resolver::Resolve;
 
 use crate::{
-  api::write::WriteArgs,
+  api::write::{WriteArgs, in_request_order},
   auth::middleware::Client,
   db::{
     query::{self, recovery_key::CreateRecoveryKeyQuery},
@@ -31,9 +31,13 @@ impl Resolve<WriteArgs> for CreateRecoveryKey {
   )]
   async fn resolve(
     self,
-    WriteArgs { client, .. }: &WriteArgs,
+    args @ WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
+    client.can_mint_credentials()?;
+    // A credential outliving the session: from a session, a recent
+    // login (D16).
+    args.require_recent_login()?;
     // 404 on an unknown device, before a key is minted for it.
     let device = query::device::get_device(&self.device.0).await?;
     let private_key = format!("R_{}_R", random_string(28));
@@ -85,7 +89,11 @@ impl Resolve<WriteArgs> for BatchDeleteRecoveryKeys {
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
-    query::recovery_key::batch_delete_recovery_keys(&self.ids).await
+    let mut deleted =
+      query::recovery_key::batch_delete_recovery_keys(&self.ids)
+        .await?;
+    in_request_order(&mut deleted, &self.ids, |key| &key.id);
+    Ok(deleted)
   }
 }
 

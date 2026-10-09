@@ -1,7 +1,7 @@
 use axum::{Extension, Router, extract::Path, routing::post};
 use cicada_client::api::read::*;
 use mogh_auth_server::request_ip::RequestIp;
-use mogh_error::{Json, Response};
+use mogh_error::{Json, Response, Variant, variant_request};
 use mogh_resolver::Resolve;
 use serde::{Deserialize, Serialize};
 use strum::{Display, EnumDiscriminants, EnumIter};
@@ -13,13 +13,15 @@ use cicada_client::entities::log::{LogOperation, LogTargetKind};
 
 use crate::config::{core_config, core_id};
 use crate::{
-  api::Variant,
   audit::{self, AuditTarget, NodeLocator},
   auth::{
     middleware::{Client, DeviceSession},
     token::TokenSession,
   },
-  db::query::user::get_user,
+  db::{
+    query::user::get_user,
+    sql::{check_search_term, check_search_terms},
+  },
 };
 
 pub mod api_key;
@@ -48,6 +50,10 @@ pub mod signing_key;
 pub mod trusted_issuer;
 pub mod user;
 
+/// The read suites run from `crate::db::tests`' full_db_suite.
+#[cfg(test)]
+pub(crate) mod suites;
+
 pub struct ReadArgs {
   pub(crate) client: Client,
   /// The token session when the request authenticated with a
@@ -57,6 +63,78 @@ pub struct ReadArgs {
   /// or the websocket session's key for tunneled requests), see
   /// [GetDevicePublicKeyInfo].
   pub(crate) device_key: Option<DeviceSession>,
+  /// The node a FindNode / FindNodeWithPath read found, set by its
+  /// resolver for the read's audit record, which then has nothing
+  /// to look up again ([audit::FoundNode]).
+  pub(crate) found_node: std::sync::OnceLock<audit::FoundNode>,
+}
+
+/// A record whose connection config only admins read: the
+/// providers (endpoints, credential ids, token and certificate
+/// paths) and the encryption keys (key locations). What goes is the
+/// record's own `redact_config`, next to its fields in
+/// cicada_client; every read serving these records (their List /
+/// Get reads, Search) applies it through [redact_for_client] /
+/// [served_record], so the tier is decided in one place and a new
+/// kind or surface takes it by implementing this.
+pub(crate) trait AdminConfig {
+  /// Strips the connection config, keeping the identity and status
+  /// the UI resolves references and renders selectors with.
+  fn redact(&mut self);
+  /// Whether the record is archived (the archive's: admins only).
+  fn archived(&self) -> bool;
+}
+
+macro_rules! admin_config {
+  ($($record:ty),* $(,)?) => {$(
+    impl AdminConfig for $record {
+      fn redact(&mut self) {
+        self.redact_config()
+      }
+      fn archived(&self) -> bool {
+        self.archived.is_some()
+      }
+    }
+  )*};
+}
+
+admin_config!(
+  cicada_client::entities::secret_provider::SecretProviderRecord,
+  cicada_client::entities::filesystem_provider::FilesystemProviderRecord,
+  cicada_client::entities::key_provider::KeyProviderRecord,
+  cicada_client::entities::encryption_key::EncryptionKeyEntity,
+);
+
+/// The redaction tier of the reads serving [AdminConfig] records:
+/// admins get them whole, every other client redacted.
+pub(crate) fn redact_for_client<T: AdminConfig>(
+  client: &Client,
+  records: &mut [T],
+) {
+  if client.is_admin_user() {
+    return;
+  }
+  for record in records {
+    record.redact();
+  }
+}
+
+/// The Get of an [AdminConfig] record: an archived one is the
+/// archive's (a non admin gets the 404 of a missing one, `missing`
+/// the lookup's own message, see [hide_archived]), and the rest is
+/// served on the tier of [redact_for_client].
+pub(crate) fn served_record<T: AdminConfig>(
+  client: &Client,
+  mut record: T,
+  missing: &str,
+) -> mogh_error::Result<T> {
+  crate::permission::hide_archived(
+    client,
+    record.archived(),
+    missing,
+  )?;
+  redact_for_client(client, std::slice::from_mut(&mut record));
+  Ok(record)
 }
 
 /// The sort for a listing whose rows are redacted for non admins:
@@ -126,6 +204,7 @@ pub(crate) enum ReadRequest {
   // ==== NODE ====
   ListNodes(ListNodes),
   GetNode(GetNode),
+  GetNodeInfo(GetNodeInfo),
   FindNode(FindNode),
   FindNodeMetadata(FindNodeMetadata),
   FindNodeWithPath(FindNodeWithPath),
@@ -245,6 +324,9 @@ impl ReadRequest {
       // when asked), never its contents: the FUSE attribute reads
       // go through it precisely so they stay off the audit trail.
       | FindNodeMetadata(_)
+      // The same list info by id: the node links of the UI (audit
+      // log targets, notifications) resolve through it.
+      | GetNodeInfo(_)
       | ListArchivedNodes(_)
       | ListCheckpoints(_)
       | GetCheckpointInfo(_)
@@ -334,6 +416,208 @@ impl ReadRequest {
     };
     Some(target.into_iter().collect())
   }
+
+  /// Refuses (400) a request whose input is past the bounds what
+  /// serving it costs depends on, before it resolves (and so
+  /// before anything about it is recorded): the List* reads'
+  /// search `terms`, each one an `ILIKE` per row, the Search
+  /// keyword, a trigram comparison per row (see
+  /// [check_search_terms]), and the environments a read names
+  /// (see [check_environment_references]). Exhaustive on purpose,
+  /// like [Self::audit_targets]: a new read taking such input must
+  /// bound it here.
+  ///
+  /// pub(crate) for the read suites.
+  pub(crate) fn check_bounds(&self) -> mogh_error::Result<()> {
+    use ReadRequest::*;
+    match self {
+      Search(r) => {
+        check_search_term("The Search keyword", &r.keyword)
+      }
+
+      GetEnvironmentEnvFile(r) => {
+        check_environment_references(&r.environments)
+      }
+      GetEnvironmentSecrets(r) => {
+        check_environment_references(&r.environments)
+      }
+      GetEnvironmentsFingerprint(r) => {
+        check_environment_references(&r.environments)
+      }
+      GetNode(r) => check_environment_references(&r.environments),
+      FindNode(r) => check_environment_references(&r.environments),
+      FindNodeMetadata(r) => {
+        check_environment_references(&r.environments)
+      }
+      FindNodeWithPath(r) => {
+        check_environment_references(&r.environments)
+      }
+
+      ListGroups(r) => check_search_terms(&r.terms),
+      ListUsers(r) => check_search_terms(&r.terms),
+      ListDevices(r) => check_search_terms(&r.terms),
+      ListOnboardingKeys(r) => check_search_terms(&r.terms),
+      ListPolicies(r) => check_search_terms(&r.terms),
+      ListFilesystems(r) => check_search_terms(&r.terms),
+      ListArchivedFilesystems(r) => check_search_terms(&r.terms),
+      ListNodes(r) => check_search_terms(&r.terms),
+      ListArchivedNodes(r) => check_search_terms(&r.terms),
+      ListCheckpoints(r) => check_search_terms(&r.terms),
+      ListEnvironments(r) => check_search_terms(&r.terms),
+      ListArchivedEnvironments(r) => check_search_terms(&r.terms),
+      ListSecrets(r) => check_search_terms(&r.terms),
+      ListArchivedSecrets(r) => check_search_terms(&r.terms),
+      ListSecretMappings(r) => check_search_terms(&r.terms),
+      ListSecretProviders(r) => check_search_terms(&r.terms),
+      ListArchivedSecretProviders(r) => check_search_terms(&r.terms),
+      ListFilesystemProviders(r) => check_search_terms(&r.terms),
+      ListArchivedFilesystemProviders(r) => {
+        check_search_terms(&r.terms)
+      }
+      ListKeyProviders(r) => check_search_terms(&r.terms),
+      ListArchivedKeyProviders(r) => check_search_terms(&r.terms),
+      ListEncryptionKeys(r) => check_search_terms(&r.terms),
+      ListArchivedEncryptionKeys(r) => check_search_terms(&r.terms),
+      ListApiKeys(r) => check_search_terms(&r.terms),
+      ListSigningKeys(r) => check_search_terms(&r.terms),
+      ListApiTokens(r) => check_search_terms(&r.terms),
+      ListLogs(r) => check_search_terms(&r.terms),
+
+      // Nothing unbounded to search with.
+      GetVersion(_)
+      | GetCoreInfo(_)
+      | GetUsername(_)
+      | GetCounts(_)
+      | ListArchive(_)
+      | GetUser(_)
+      | GetDevice(_)
+      | GetDevicePublicKeyInfo(_)
+      | GetOnboardingKey(_)
+      | ListRecoveryKeys(_)
+      | GetPolicy(_)
+      | GetFilesystem(_)
+      | GetNodeInfo(_)
+      | GetFilesystemFiles(_)
+      | GetCheckpoint(_)
+      | GetCheckpointInfo(_)
+      | GetEnvironment(_)
+      | GetSecret(_)
+      | GetSecretInfo(_)
+      | FindSecret(_)
+      | GetSecretMapping(_)
+      | GetSecretProvider(_)
+      | GetFilesystemProvider(_)
+      | GetKeyProvider(_)
+      | ListLoginProviders(_)
+      | ListTrustedIssuers(_)
+      | GetEncryptionKey(_)
+      | GetEncryptionKeyUsage(_)
+      | WrapKey(_)
+      | UnwrapKey(_)
+      | GetApiTokenInfo(_)
+      | GetActivity(_) => Ok(()),
+    }
+  }
+
+  /// The environment references of an environment export and
+  /// whether it serves what they inherit, for its records should
+  /// the export be refused on them (see [record_refused_export]).
+  /// None for every other read.
+  fn exported_environments(&self) -> Option<(Vec<String>, bool)> {
+    match self {
+      ReadRequest::GetEnvironmentEnvFile(r) => {
+        Some((r.environments.clone(), !r.local_only))
+      }
+      ReadRequest::GetEnvironmentSecrets(r) => {
+        Some((r.environments.clone(), !r.local_only))
+      }
+      _ => None,
+    }
+  }
+}
+
+/// The most environments a read names (the environment exports and
+/// fingerprint, the interpolation of the node reads): each one is
+/// resolved, permission checked, its secrets decrypted, and
+/// recorded on its own audit record.
+pub(crate) const MAX_REQUEST_ENVIRONMENTS: usize = 64;
+
+/// The longest environment reference (an id, or a path) a read
+/// takes, in bytes: as long as the Vault surface's whole path. A
+/// refusal names the references it refused.
+pub(crate) const MAX_ENVIRONMENT_REFERENCE_BYTES: usize = 4096;
+
+/// Refuses (400) the environments a read names past
+/// [MAX_REQUEST_ENVIRONMENTS] references or with one longer than
+/// [MAX_ENVIRONMENT_REFERENCE_BYTES]: such a request once had the
+/// audit task write a record per reference, each carrying the
+/// refusal naming every reference. The error never repeats a
+/// reference.
+fn check_environment_references(
+  references: &[String],
+) -> mogh_error::Result<()> {
+  use mogh_error::{AddStatusCodeError as _, anyhow::anyhow};
+  if references.len() > MAX_REQUEST_ENVIRONMENTS {
+    return Err(
+      anyhow!(
+        "Too many environments: {}, at most \
+        {MAX_REQUEST_ENVIRONMENTS}",
+        references.len()
+      )
+      .status_code(axum::http::StatusCode::BAD_REQUEST),
+    );
+  }
+  if references.iter().any(|reference| {
+    reference.len() > MAX_ENVIRONMENT_REFERENCE_BYTES
+  }) {
+    return Err(
+      anyhow!(
+        "An environment reference is too long: at most \
+        {MAX_ENVIRONMENT_REFERENCE_BYTES} bytes"
+      )
+      .status_code(axum::http::StatusCode::BAD_REQUEST),
+    );
+  }
+  Ok(())
+}
+
+/// The records of an environment export refused on the
+/// environments it named ([secret::EnvironmentRefusal]), one per
+/// environment named like a served export's: a refused
+/// environment's record carries the refusal of that environment
+/// alone, the others' that another one was refused. A record never
+/// carries the list of every refused reference (a request naming
+/// many made up environments once had every one of its records
+/// carry all of them).
+fn record_refused_export(
+  method: ReadRequestMethod,
+  client: &Client,
+  ip: std::net::IpAddr,
+  references: &[String],
+  inherits: bool,
+  refusal: &secret::EnvironmentRefusal,
+) {
+  let (refused, others): (Vec<String>, Vec<String>) = references
+    .iter()
+    .cloned()
+    .partition(|reference| refusal.refuses(reference));
+  for (references, error) in [
+    (refused, refusal.own_error()),
+    (others, refusal.others_error()),
+  ] {
+    let targets = environment_targets(&references, inherits);
+    if targets.is_empty() {
+      continue;
+    }
+    audit::record(
+      LogOperation::Read,
+      method,
+      client,
+      ip,
+      targets,
+      Some(&error),
+    );
+  }
 }
 
 /// The audit target of a wrap / unwrap call: the encryption key,
@@ -351,16 +635,19 @@ fn encryption_key_target(reference: &str) -> Option<AuditTarget> {
 
 /// Audit targets for an environment export: one per listed
 /// environment, by id when the reference is one, by name
-/// otherwise. `inherits` (an export without `local_only`, which
-/// serves the ancestors' secrets too) records each environment's
-/// ancestors on its record, see [AuditTarget::inheriting].
+/// otherwise, a repeated reference once. `inherits` (an export
+/// without `local_only`, which serves the ancestors' secrets too)
+/// records each environment's ancestors on its record, see
+/// [AuditTarget::inheriting].
 fn environment_targets(
   environments: &[String],
   inherits: bool,
 ) -> Vec<AuditTarget> {
   use cicada_client::entities::environment::EnvironmentId;
+  let mut seen = std::collections::HashSet::new();
   environments
     .iter()
+    .filter(|environment| seen.insert(environment.as_str()))
     .filter_map(|environment| {
       AuditTarget::id(
         LogTargetKind::Environment,
@@ -398,8 +685,7 @@ async fn variant_handler(
   Path(Variant { variant }): Path<Variant>,
   Json(params): Json<serde_json::Value>,
 ) -> mogh_error::Result<axum::response::Response> {
-  let req: ReadRequest =
-    crate::api::request_from_variant(&variant, params)?;
+  let req: ReadRequest = variant_request(&variant, params)?;
   handler(client, ip, token, device_key, headers, Json(req)).await
 }
 
@@ -460,6 +746,9 @@ pub(crate) async fn dispatch(
   // read api.
   client.not_onboarding_key()?;
   client.not_recovery_key()?;
+  // Input past its bounds is refused before anything resolves or
+  // is recorded.
+  request.check_bounds()?;
 
   let req_id = Ulid::generate();
   let method: ReadRequestMethod = (&request).into();
@@ -467,14 +756,25 @@ pub(crate) async fn dispatch(
   debug!("READ REQUEST {req_id} | METHOD: {method} | {client}");
 
   let targets = request.audit_targets();
+  let exported = request.exported_environments();
+  let args = ReadArgs {
+    client: client.clone(),
+    token,
+    device_key,
+    found_node: Default::default(),
+  };
   let res = request
-    .resolve(&ReadArgs {
-      client: client.clone(),
-      token,
-      device_key,
-    })
+    .resolve(&args)
     .await
     .map_err(crate::db::sql::conflict_on_unique_violation);
+  // The node a locator read found is recorded as found (a folder
+  // read is not recorded at all).
+  let targets = match (targets, args.found_node.get()) {
+    (Some(targets), Some(found)) => {
+      audit::with_found_node(targets, found)
+    }
+    (targets, _) => targets,
+  };
 
   if let Err(e) = &res {
     debug!(
@@ -483,15 +783,34 @@ pub(crate) async fn dispatch(
     );
   }
 
-  if let Some(targets) = targets {
-    audit::record(
+  // An export refused on the environments it named records each
+  // refusal on its own environment (see [record_refused_export]).
+  let refusal = match (&res, &exported) {
+    (Err(e), Some(_)) => {
+      e.error.downcast_ref::<secret::EnvironmentRefusal>()
+    }
+    _ => None,
+  };
+  match (targets, exported, refusal) {
+    (Some(_), Some((references, inherits)), Some(refusal)) => {
+      record_refused_export(
+        method,
+        &client,
+        ip,
+        &references,
+        inherits,
+        refusal,
+      )
+    }
+    (Some(targets), ..) => audit::record(
       LogOperation::Read,
       method,
       &client,
       ip,
       targets,
       res.as_ref().err(),
-    );
+    ),
+    (None, ..) => {}
   }
 
   res.map(|res| res.0)
@@ -603,11 +922,20 @@ mod tests {
         }),
         1,
       ),
-      // One record per listed environment, by id or by name.
+      // One record per listed environment, by id or by name, a
+      // repeated reference once.
       (
         ReadRequest::GetEnvironmentEnvFile(GetEnvironmentEnvFile {
           environments: environments.clone(),
           local_only: false,
+        }),
+        2,
+      ),
+      (
+        ReadRequest::GetEnvironmentEnvFile(GetEnvironmentEnvFile {
+          environments: [environments.clone(), environments.clone()]
+            .concat(),
+          local_only: true,
         }),
         2,
       ),
@@ -653,6 +981,61 @@ mod tests {
         id: SecretId(String::from("not-an-id")),
       })),
       Some(0)
+    );
+  }
+
+  /// The search input of the reads is bounded before they resolve
+  /// ([ReadRequest::check_bounds]): the List* `terms` (a sample
+  /// across the admin, scoped, own and archive listings and the
+  /// logs) and the Search keyword, 400 past the caps.
+  #[test]
+  fn search_input_is_bounded() {
+    use crate::db::sql::{MAX_SEARCH_TERM_CHARS, MAX_SEARCH_TERMS};
+    let request = |kind: &str, params: &serde_json::Value| {
+      serde_json::from_value::<ReadRequest>(serde_json::json!({
+        "type": kind,
+        "params": params,
+      }))
+      .unwrap()
+    };
+    let longest = "é".repeat(MAX_SEARCH_TERM_CHARS);
+    let too_long = format!("{longest}x");
+    for (kind, params) in [
+      ("ListUsers", serde_json::json!({})),
+      ("ListSecrets", serde_json::json!({})),
+      (
+        "ListNodes",
+        serde_json::json!({ "filesystem": FilesystemId::from_u128(1) }),
+      ),
+      ("ListArchivedSecrets", serde_json::json!({})),
+      ("ListApiTokens", serde_json::json!({})),
+      ("ListLogs", serde_json::json!({})),
+    ] {
+      let with = |terms: Vec<&str>| {
+        let mut params = params.clone();
+        params["terms"] = serde_json::json!(terms);
+        request(kind, &params).check_bounds()
+      };
+      with(vec![&longest; MAX_SEARCH_TERMS]).unwrap();
+      for refused in [
+        with(vec!["a"; MAX_SEARCH_TERMS + 1]),
+        with(vec!["a", &too_long]),
+      ] {
+        assert_eq!(
+          refused.unwrap_err().status,
+          axum::http::StatusCode::BAD_REQUEST,
+          "{kind}"
+        );
+      }
+    }
+    let search = |keyword: &str| {
+      request("Search", &serde_json::json!({ "keyword": keyword }))
+        .check_bounds()
+    };
+    search(&longest).unwrap();
+    assert_eq!(
+      search(&too_long).unwrap_err().status,
+      axum::http::StatusCode::BAD_REQUEST
     );
   }
 

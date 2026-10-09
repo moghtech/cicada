@@ -22,7 +22,9 @@ use mogh_resolver::Resolve;
 use crate::{
   api::write::{
     WriteArgs, WriteRequestMethod,
-    node::{ensure_writable_filesystem, filesystem_write_key},
+    node::{
+      ensure_writable_filesystem, file_contents, filesystem_write_key,
+    },
   },
   audit::{self, AuditTarget},
   db::{
@@ -34,8 +36,7 @@ use crate::{
     sql::new_id,
   },
   encryption::{
-    decrypt_data, encrypt_checkpoint, encrypt_data,
-    usable_encryption_key,
+    encrypt_checkpoint, encrypt_data, usable_encryption_key,
   },
   filesystem_providers::{
     CreateBatch, CreatedNode, SYNC_CHUNK_BYTES, SYNC_CHUNK_NODES,
@@ -112,6 +113,11 @@ impl Resolve<WriteArgs> for SyncFilesystemFiles {
     > = HashMap::with_capacity(self.files.len());
     for file in &self.files {
       validate_sync_path(&file.path)?;
+      super::node::validate_perm(file.perm)
+        .map_err(|e| {
+          e.error.context(format!("Invalid file {:?}", file.path))
+        })
+        .status_code(StatusCode::BAD_REQUEST)?;
       if declared.insert(file.path.as_str(), file).is_some() {
         return Err(
           mogh_error::anyhow::anyhow!(
@@ -298,18 +304,16 @@ impl Resolve<WriteArgs> for SyncFilesystemFiles {
         .get(file.path.as_str())
         .context("Declared file missing from the plan")?;
       let data_changed = match record.data.clone() {
+        // 409 for a key awaiting initialization, see file_contents.
         Some(data) => {
-          let current =
-            decrypt_data(&encryption_key.0, data, &record.id.0)
-              .await?
-              .with_context(|| {
-                format!(
-                  "The encryption key for file '{}' is not \
-                  initialized, so its contents cannot be diffed. \
-                  Initialize the key and try again.",
-                  file.path
-                )
-              })?;
+          let current = file_contents(
+            &encryption_key,
+            data,
+            &record.id,
+            &file.path,
+            "diffed",
+          )
+          .await?;
           current.as_slice() != entry.data.as_bytes()
         }
         None => !entry.data.is_empty(),
@@ -336,10 +340,11 @@ impl Resolve<WriteArgs> for SyncFilesystemFiles {
     // names), then folders shallow-first, then files — in chunks
     // of a transaction each (see SYNC_CHUNK_NODES), collecting the
     // audit targets of what actually happened: a failure part way
-    // leaves the earlier chunks applied and recorded (the failing
-    // one rolled back), and the error on the request-level
-    // (filesystem targeted) record. The next sync diffs again and
-    // only re-applies what is still missing.
+    // leaves the earlier chunks applied, recorded and announced to
+    // the devices (see committed; the failing one rolled back), and
+    // the error on the request-level (filesystem targeted) record.
+    // The next sync diffs again and only re-applies what is still
+    // missing.
     let mut create_targets = Vec::new();
     let mut update_targets = Vec::new();
     let mut delete_targets = Vec::new();
@@ -366,6 +371,7 @@ impl Resolve<WriteArgs> for SyncFilesystemFiles {
                 interpolation: None,
               })
               .await?;
+              super::committed();
               create_targets.extend(AuditTarget::id(
                 LogTargetKind::Node,
                 &node.id,
@@ -385,6 +391,9 @@ impl Resolve<WriteArgs> for SyncFilesystemFiles {
             .into_iter()
             .map(|id| id.0)
             .collect::<HashSet<_>>();
+        if !archived.is_empty() {
+          super::committed();
+        }
         for id in chunk.iter().filter(|id| archived.contains(&id.0)) {
           delete_targets
             .extend(AuditTarget::id(LogTargetKind::Node, id));
@@ -401,6 +410,10 @@ impl Resolve<WriteArgs> for SyncFilesystemFiles {
         surviving_folders(&scoped),
       );
       let mut record_created = |created: Vec<CreatedNode>| {
+        // A flushed batch of creates committed.
+        if !created.is_empty() {
+          super::committed();
+        }
         for node in created {
           create_targets
             .extend(AuditTarget::id(LogTargetKind::Node, &node.id));
@@ -494,6 +507,7 @@ impl Resolve<WriteArgs> for SyncFilesystemFiles {
             writes,
           )
           .await?;
+          super::committed();
           for id in &ids {
             update_targets
               .extend(AuditTarget::id(LogTargetKind::Node, id));

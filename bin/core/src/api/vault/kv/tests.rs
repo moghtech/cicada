@@ -103,8 +103,8 @@ async fn write(
     method,
     Extension(client.clone()),
     RequestIp(TEST_IP),
-    Path(String::from(path)),
-    Query(KvQuery::default()),
+    VaultPath(String::from(path)),
+    VaultQuery(KvQuery::default()),
     body,
   )
   .await
@@ -127,8 +127,8 @@ async fn get(
     Method::GET,
     Extension(client.clone()),
     RequestIp(TEST_IP),
-    Path(String::from(path)),
-    Query(KvQuery {
+    VaultPath(String::from(path)),
+    VaultQuery(KvQuery {
       version,
       list: None,
     }),
@@ -145,8 +145,8 @@ async fn delete(
     Method::DELETE,
     Extension(client.clone()),
     RequestIp(TEST_IP),
-    Path(String::from(path)),
-    Query(KvQuery::default()),
+    VaultPath(String::from(path)),
+    VaultQuery(KvQuery::default()),
     Bytes::new(),
   )
   .await
@@ -160,8 +160,8 @@ async fn get_metadata(
     Method::GET,
     Extension(client.clone()),
     RequestIp(TEST_IP),
-    Path(String::from(path)),
-    Query(KvQuery::default()),
+    VaultPath(String::from(path)),
+    VaultQuery(KvQuery::default()),
   )
   .await
 }
@@ -174,8 +174,8 @@ async fn delete_metadata(
     Method::DELETE,
     Extension(client.clone()),
     RequestIp(TEST_IP),
-    Path(String::from(path)),
-    Query(KvQuery::default()),
+    VaultPath(String::from(path)),
+    VaultQuery(KvQuery::default()),
   )
   .await
 }
@@ -188,8 +188,8 @@ async fn list(
     Method::from_bytes(b"LIST").unwrap(),
     Extension(client.clone()),
     RequestIp(TEST_IP),
-    Path(String::from(path)),
-    Query(KvQuery::default()),
+    VaultPath(String::from(path)),
+    VaultQuery(KvQuery::default()),
   )
   .await
 }
@@ -201,7 +201,7 @@ async fn undelete_path(
   undelete(
     Extension(client.clone()),
     RequestIp(TEST_IP),
-    Path(String::from(path)),
+    VaultPath(String::from(path)),
   )
   .await
 }
@@ -411,6 +411,122 @@ pub(crate) async fn vault_kv_suite() {
     "the Vault surface must not create environments",
   );
 
+  // The path is bounded before anything is looked up (400 above
+  // MAX_PATH_BYTES), whoever asks and whatever the route: its
+  // resolution looks up every prefix of the path, and a 60 KB
+  // request target of slashes once had Core build gigabytes of
+  // candidate prefixes. Under the bound, a run of empty segments
+  // resolves at the environment before the first one, the rest
+  // being the name.
+  let slashes = format!("kv-env/{}x", "/".repeat(60_000));
+  for client in [&admin, &outsider] {
+    assert_eq!(
+      err_status(get(client, &slashes, None).await),
+      StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+      err_status(put(client, &slashes, write_body("x")).await),
+      StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+      err_status(list(client, &slashes).await),
+      StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+      err_status(get_metadata(client, &slashes).await),
+      StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+      err_status(undelete_path(client, &slashes).await),
+      StatusCode::BAD_REQUEST
+    );
+  }
+  assert_eq!(
+    err_status(
+      get(&admin, &format!("kv-env/{}x", "/".repeat(4_000)), None)
+        .await
+    ),
+    StatusCode::NOT_FOUND
+  );
+
+  // A name with surrounding whitespace is a 400 for every method
+  // addressing one secret (names are stored trimmed: none has one,
+  // and a write would store the trimmed name). The existing `db`
+  // stays untouched. To a client not granted the environment the
+  // permission check answers first (403), so a path ending in
+  // whitespace tells nothing about where the environment ends.
+  for path in ["kv-env/app/db ", "kv-env/ app/db", "kv-env/app/db\t"]
+  {
+    assert_eq!(
+      err_status(put(&admin, path, write_body("x")).await),
+      StatusCode::BAD_REQUEST,
+      "{path:?}"
+    );
+    assert_eq!(
+      err_status(get(&admin, path, Some(1)).await),
+      StatusCode::BAD_REQUEST,
+      "{path:?}"
+    );
+    assert_eq!(
+      err_status(get_metadata(&admin, path).await),
+      StatusCode::BAD_REQUEST,
+      "{path:?}"
+    );
+    assert_eq!(
+      err_status(delete(&admin, path).await),
+      StatusCode::BAD_REQUEST,
+      "{path:?}"
+    );
+    assert_eq!(
+      err_status(undelete_path(&admin, path).await),
+      StatusCode::BAD_REQUEST,
+      "{path:?}"
+    );
+    for res in [
+      put(&outsider, path, write_body("x")).await,
+      get(&outsider, path, Some(1)).await,
+      get_metadata(&outsider, path).await,
+    ] {
+      assert_eq!(err_status(res), StatusCode::FORBIDDEN, "{path:?}");
+    }
+  }
+  let body =
+    body_json(get(&admin, "kv-env/app/db", None).await).await;
+  assert_eq!(body["data"]["data"]["value"], "three");
+
+  // An extractor's rejection answers in the Vault dialect
+  // (`{"errors": [...]}` with 400) rather than axum's plain text: an
+  // unparseable `?version=`, and a path that isn't UTF-8 once
+  // percent-decoded. The message names the parameter, never the
+  // value sent.
+  {
+    use tower::ServiceExt as _;
+    let app = axum::Router::new()
+      .route("/secret/data/{*path}", axum::routing::any(data))
+      .route("/secret/metadata/{*path}", axum::routing::any(metadata))
+      .route("/secret/metadata", axum::routing::any(metadata_root))
+      .layer(Extension(admin.clone()));
+    for (uri, named) in [
+      ("/secret/data/kv-env/app/db?version=abc", "version"),
+      ("/secret/metadata/kv-env/app/db?version=1.5", "version"),
+      ("/secret/metadata?version=nope&list=true", "version"),
+      ("/secret/data/kv-env/%FF", "path"),
+    ] {
+      let mut request = axum::http::Request::get(uri)
+        .body(axum::body::Body::empty())
+        .unwrap();
+      request.extensions_mut().insert(axum::extract::ConnectInfo(
+        std::net::SocketAddr::new(TEST_IP, 12345),
+      ));
+      let response = app.clone().oneshot(request).await.unwrap();
+      assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{uri}");
+      let body = response_json(response).await;
+      let error = body["errors"][0].as_str().unwrap_or_default();
+      assert!(error.contains(named), "{uri}: {body}");
+      assert!(!error.contains("abc") && !error.contains("nope"));
+    }
+  }
+
   // LIST folds names at '/' the way Vault lists folders, both as
   // the custom LIST method and as GET ?list=true.
   let body = body_json(list(&admin, "kv-env").await).await;
@@ -420,8 +536,8 @@ pub(crate) async fn vault_kv_suite() {
       Method::GET,
       Extension(admin.clone()),
       RequestIp(TEST_IP),
-      Path(String::from("kv-env/app")),
-      Query(KvQuery {
+      VaultPath(String::from("kv-env/app")),
+      VaultQuery(KvQuery {
         version: None,
         list: Some(String::from("true")),
       }),
@@ -437,8 +553,8 @@ pub(crate) async fn vault_kv_suite() {
         Method::POST,
         Extension(admin.clone()),
         RequestIp(TEST_IP),
-        Path(String::from("kv-env/app/db")),
-        Query(KvQuery::default()),
+        VaultPath(String::from("kv-env/app/db")),
+        VaultQuery(KvQuery::default()),
       )
       .await
     ),
@@ -628,7 +744,7 @@ pub(crate) async fn vault_kv_suite() {
     metadata_root(
       Method::from_bytes(b"LIST").unwrap(),
       Extension(nested.clone()),
-      Query(KvQuery::default()),
+      VaultQuery(KvQuery::default()),
     )
     .await,
   )
@@ -708,17 +824,59 @@ pub(crate) async fn vault_kv_suite() {
   assert_eq!(body["data"]["current_version"], 2);
   ok(delete_metadata(&admin, "kv-env/gone").await);
   // The child's own soft deleted secret stays reachable through
-  // the child, versions and metadata alike.
+  // the child, versions and metadata alike, for an admin. To
+  // everyone else it is the archive's, as its checkpoints are on
+  // the native api: the 404 of a missing secret (Vault's, no
+  // errors, no metadata), for every version and the metadata, and
+  // the refused read is recorded on the secret. Its undelete
+  // serves it to them again.
   ok(put(&admin, "kv-env/child/own", write_body("a")).await);
   ok(put(&admin, "kv-env/child/own", write_body("b")).await);
   ok(delete(&admin, "kv-env/child/own").await);
   let body =
-    body_json(get(&nested, "kv-env/child/own", Some(1)).await).await;
+    body_json(get(&admin, "kv-env/child/own", Some(1)).await).await;
   assert_eq!(body["data"]["data"]["value"], "a");
   let body =
-    body_json(get_metadata(&nested, "kv-env/child/own").await).await;
+    body_json(get_metadata(&admin, "kv-env/child/own").await).await;
   assert_eq!(body["data"]["current_version"], 2);
   assert_ne!(body["data"]["versions"]["2"]["deletion_time"], "");
+  for version in [1, 2] {
+    match get(&nested, "kv-env/child/own", Some(version)).await {
+      Ok(res) => panic!(
+        "version {version} of an archived secret was served to a \
+        non-admin: {}",
+        res.status()
+      ),
+      Err(e) => {
+        assert_eq!(e.status, StatusCode::NOT_FOUND, "{version}");
+        assert!(e.errors.is_empty(), "{version}: {:?}", e.errors);
+      }
+    }
+  }
+  match get_metadata(&nested, "kv-env/child/own").await {
+    Ok(res) => panic!(
+      "an archived secret's metadata was served to a non-admin: {}",
+      res.status()
+    ),
+    Err(e) => {
+      assert_eq!(e.status, StatusCode::NOT_FOUND);
+      assert!(e.errors.is_empty(), "{:?}", e.errors);
+    }
+  }
+  let own = query::secret::find_secret_any(&child.id, "own")
+    .await
+    .unwrap()
+    .unwrap();
+  let refused = wait_reads(vec![uuid_of(&own.id.0)], |log| {
+    log.actor.name == "kv-nested" && log.error.is_some()
+  })
+  .await;
+  assert_eq!(refused.target.unwrap().kind, LogTargetKind::Secret);
+  ok(undelete_path(&admin, "kv-env/child/own").await);
+  let body =
+    body_json(get(&nested, "kv-env/child/own", Some(1)).await).await;
+  assert_eq!(body["data"]["data"]["value"], "a");
+  ok(delete_metadata(&admin, "kv-env/child/own").await);
   ok(delete_metadata(&admin, "kv-env/child/own").await);
   // Read only on the child: its writes are refused.
   assert_eq!(
@@ -796,7 +954,7 @@ pub(crate) async fn vault_kv_suite() {
       Method::POST,
       Extension(client.clone()),
       RequestIp(TEST_IP),
-      Path(String::from("kv-env/app/destroyed")),
+      VaultPath(String::from("kv-env/app/destroyed")),
       Bytes::from(r#"{"versions": ["1"]}"#),
     )
   };
@@ -822,7 +980,7 @@ pub(crate) async fn vault_kv_suite() {
     delete_versions(
       Extension(parent_only.clone()),
       RequestIp(TEST_IP),
-      Path(String::from("kv-env/app/destroyed")),
+      VaultPath(String::from("kv-env/app/destroyed")),
       Bytes::from(r#"{"versions": [2]}"#),
     )
     .await,
@@ -989,7 +1147,7 @@ pub(crate) async fn vault_kv_suite() {
         delete_versions(
           Extension(outsider.clone()),
           RequestIp(TEST_IP),
-          Path(String::from(path)),
+          VaultPath(String::from(path)),
           Bytes::from(r#"{"versions": ["1"]}"#),
         )
         .await,
@@ -1008,7 +1166,7 @@ pub(crate) async fn vault_kv_suite() {
           Method::POST,
           Extension(outsider.clone()),
           RequestIp(TEST_IP),
-          Path(String::from(path)),
+          VaultPath(String::from(path)),
           Bytes::from(r#"{"versions": ["1"]}"#),
         )
         .await,
@@ -1161,7 +1319,7 @@ pub(crate) async fn vault_kv_suite() {
       delete_versions(
         Extension(admin.clone()),
         RequestIp(TEST_IP),
-        Path(String::from("kv-env/app/token")),
+        VaultPath(String::from("kv-env/app/token")),
         versions("[1]"),
       )
       .await,
@@ -1174,7 +1332,7 @@ pub(crate) async fn vault_kv_suite() {
         Method::POST,
         Extension(admin.clone()),
         RequestIp(TEST_IP),
-        Path(String::from("kv-env/app/token")),
+        VaultPath(String::from("kv-env/app/token")),
         versions("[3]"),
       )
       .await,
@@ -1186,7 +1344,7 @@ pub(crate) async fn vault_kv_suite() {
       Method::POST,
       Extension(admin.clone()),
       RequestIp(TEST_IP),
-      Path(String::from("kv-env/app/token")),
+      VaultPath(String::from("kv-env/app/token")),
       versions(r#"[1, "2"]"#),
     )
     .await,
@@ -1229,7 +1387,7 @@ pub(crate) async fn vault_kv_suite() {
       Method::POST,
       Extension(admin.clone()),
       RequestIp(TEST_IP),
-      Path(String::from("kv-env/app/token")),
+      VaultPath(String::from("kv-env/app/token")),
       versions("[1]"),
     )
     .await,
@@ -1242,7 +1400,7 @@ pub(crate) async fn vault_kv_suite() {
     delete_versions(
       Extension(admin.clone()),
       RequestIp(TEST_IP),
-      Path(String::from("kv-env/app/token")),
+      VaultPath(String::from("kv-env/app/token")),
       versions(r#"["3"]"#),
     )
     .await,
@@ -1311,6 +1469,86 @@ pub(crate) async fn vault_kv_suite() {
   ok(delete_metadata(&admin, "kv-env/app/cas-race").await);
   ok(delete_metadata(&admin, "kv-env/app/cas-race").await);
 
+  // `cas` holds against the native writers of the secret too,
+  // which never take this module's lock: a value update in flight
+  // (the secret's row held, its next version inserted) when the
+  // Vault write checks the version makes the write fail once it
+  // commits, as the check would have, rather than land over a
+  // version the client never saw.
+  ok(put(&admin, "kv-env/app/cas-native", write_body("v1")).await);
+  let secret =
+    query::secret::find_active_secret(&env.id, "app/cas-native")
+      .await
+      .unwrap()
+      .unwrap();
+  let mut native = crate::db::pool().begin().await.unwrap();
+  let value = crate::encryption::encrypt_data(
+    &key.id.0,
+    b"native",
+    &secret.id.0,
+  )
+  .await
+  .unwrap();
+  query::secret::update_secret_data_on(
+    &mut *native,
+    secret.id.clone(),
+    key.id.clone(),
+    value,
+  )
+  .await
+  .unwrap();
+  query::checkpoint::create_checkpoint_on(
+    &mut *native,
+    crate::encryption::encrypt_checkpoint(
+      cicada_client::entities::checkpoint::CheckpointTarget::Secret(
+        secret.id.clone(),
+      ),
+      None,
+      None,
+      key.id.clone(),
+      b"native",
+    )
+    .await
+    .unwrap(),
+  )
+  .await
+  .unwrap();
+  let vault = {
+    let admin = admin.clone();
+    tokio::spawn(async move {
+      put(&admin, "kv-env/app/cas-native", cas_body("vault", 1)).await
+    })
+  };
+  crate::db::tests::assert_blocked(&vault, "the Vault cas write")
+    .await;
+  native.commit().await.unwrap();
+  let refused = match vault.await.unwrap() {
+    Ok(res) => panic!("the cas write landed: {}", res.status()),
+    Err(refused) => refused,
+  };
+  assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+  assert!(
+    refused
+      .errors
+      .iter()
+      .any(|error| error
+        .contains("check-and-set parameter did not match")),
+    "{:?}",
+    refused.errors,
+  );
+  let body =
+    body_json(get(&admin, "kv-env/app/cas-native", None).await).await;
+  assert_eq!(body["data"]["data"]["value"], "native");
+  assert_eq!(body["data"]["metadata"]["version"], 2);
+  // Naming the version it now reads, the write lands.
+  let body = body_json(
+    put(&admin, "kv-env/app/cas-native", cas_body("vault", 2)).await,
+  )
+  .await;
+  assert_eq!(body["data"]["version"], 3);
+  ok(delete_metadata(&admin, "kv-env/app/cas-native").await);
+  ok(delete_metadata(&admin, "kv-env/app/cas-native").await);
+
   // So are plain writes, which are upserts: two first writes of
   // one name both land (the second as version 2) instead of one
   // failing on the unique index with a 409.
@@ -1345,7 +1583,7 @@ pub(crate) async fn vault_kv_suite() {
     metadata_root(
       Method::from_bytes(b"LIST").unwrap(),
       Extension(client.clone()),
-      Query(KvQuery::default()),
+      VaultQuery(KvQuery::default()),
     )
   };
   let body = body_json(root(&admin).await).await;
@@ -1365,7 +1603,7 @@ pub(crate) async fn vault_kv_suite() {
       metadata_root(
         Method::GET,
         Extension(admin.clone()),
-        Query(KvQuery::default()),
+        VaultQuery(KvQuery::default()),
       )
       .await,
     ),
@@ -1445,9 +1683,11 @@ pub(crate) async fn vault_kv_suite() {
   // ttl and the token keeps resolving.
   let body = body_json(
     crate::api::vault::renew_self(
+      Extension(token_client.clone()),
       Extension(crate::api::vault::VaultSession::ApiToken(
         session.clone(),
       )),
+      RequestIp(TEST_IP),
       headers.clone(),
       Bytes::from(r#"{"increment": "90m"}"#),
     )
@@ -1460,7 +1700,9 @@ pub(crate) async fn vault_kv_suite() {
   assert_eq!(
     err_status(
       crate::api::vault::renew_self(
+        Extension(admin.clone()),
         Extension(crate::api::vault::VaultSession::Static),
+        RequestIp(TEST_IP),
         HeaderMap::new(),
         Bytes::new()
       )
@@ -1470,17 +1712,21 @@ pub(crate) async fn vault_kv_suite() {
   );
   assert_eq!(
     err_status(
-      crate::api::vault::revoke_self(Extension(
-        crate::api::vault::VaultSession::Static
-      ))
+      crate::api::vault::revoke_self(
+        Extension(admin.clone()),
+        Extension(crate::api::vault::VaultSession::Static),
+        RequestIp(TEST_IP),
+      )
       .await
     ),
     StatusCode::BAD_REQUEST,
   );
   let res = ok(
-    crate::api::vault::revoke_self(Extension(
-      crate::api::vault::VaultSession::ApiToken(session),
-    ))
+    crate::api::vault::revoke_self(
+      Extension(token_client.clone()),
+      Extension(crate::api::vault::VaultSession::ApiToken(session)),
+      RequestIp(TEST_IP),
+    )
     .await,
   );
   assert_eq!(res.status(), StatusCode::NO_CONTENT);
@@ -1536,6 +1782,20 @@ fn paths_split_into_segments() {
   );
   assert!(path_segments("").is_err());
   assert!(path_segments("///").is_err());
+  // The path is bounded before it is split or looked up: at most
+  // MAX_PATH_BYTES, surrounding slashes included.
+  let longest = format!("app/{}", "x".repeat(MAX_PATH_BYTES - 4));
+  assert_eq!(segments(&longest).len(), 2);
+  for path in [
+    format!("{longest}y"),
+    format!("{longest}/"),
+    format!("app/{}x", "/".repeat(60_000)),
+  ] {
+    match path_segments(&path) {
+      Ok(_) => panic!("a {} byte path must be refused", path.len()),
+      Err(e) => assert_eq!(e.status, StatusCode::BAD_REQUEST),
+    }
+  }
 }
 
 #[test]

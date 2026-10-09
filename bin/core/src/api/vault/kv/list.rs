@@ -5,7 +5,6 @@ use std::collections::BTreeSet;
 
 use axum::{
   Extension,
-  extract::Query,
   http::{Method, StatusCode},
   response::Response,
 };
@@ -19,7 +18,7 @@ use crate::{
 };
 
 use super::{
-  super::{VaultError, respond},
+  super::{VaultError, VaultQuery, respond},
   KvQuery, denied, folders_below, granted_paths, is_list,
 };
 
@@ -90,7 +89,7 @@ pub(super) async fn list_names(
 pub async fn metadata_root(
   method: Method,
   Extension(client): Extension<Client>,
-  Query(query): Query<KvQuery>,
+  VaultQuery(query): VaultQuery<KvQuery>,
 ) -> Result<Response, VaultError> {
   if !is_list(&method, &query) {
     return Err(VaultError::new(

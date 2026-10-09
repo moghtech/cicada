@@ -3,12 +3,11 @@ use cicada_client::api::write::{
   CreateEnvironment, DeleteEnvironment, RestoreEnvironment,
   UpdateEnvironment,
 };
-use cicada_client::entities::environment::EnvironmentId;
 use mogh_resolver::Resolve;
 
 use crate::{
-  api::write::{WriteArgs, restore_all_in_tx},
-  db::{query, sql::id_uuid},
+  api::write::{WriteArgs, in_request_order, restore_all_in_tx},
+  db::query,
   names::validate_environment_name,
   ws::events::AccessChange,
 };
@@ -60,7 +59,7 @@ impl Resolve<WriteArgs> for CreateEnvironment {
     }
     let mut created =
       query::environment::create_environment(self).await?;
-    AccessChange::implied_moved(vec![created.path.clone()]).await;
+    AccessChange::implied_moved(vec![created.path.clone()]);
     // The creator is an admin.
     created.read = true;
     created.write = true;
@@ -104,8 +103,10 @@ impl Resolve<WriteArgs> for UpdateEnvironment {
     };
     let updated =
       query::environment::update_environment(&self).await?;
+    // Committed: announced even when the rotation below fails.
+    super::committed();
     if let Some(change) = change {
-      change.publish_with(vec![updated.path.clone()]).await;
+      change.publish_with(vec![updated.path.clone()]);
     }
     // Setting the environment-wide encryption key — even to its
     // current value — rotates every secret still on another key,
@@ -164,7 +165,13 @@ impl Resolve<WriteArgs> for BatchDeleteEnvironments {
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
-    query::environment::batch_delete_environments(self.ids).await
+    let mut deleted =
+      query::environment::batch_delete_environments(self.ids.clone())
+        .await?;
+    in_request_order(&mut deleted, &self.ids, |environment| {
+      &environment.id
+    });
+    Ok(deleted)
   }
 }
 
@@ -186,7 +193,7 @@ impl Resolve<WriteArgs> for RestoreEnvironment {
     client.admin_only()?;
     let restored =
       query::environment::restore_environment(self.id).await?;
-    AccessChange::implied_moved(vec![restored.path.clone()]).await;
+    AccessChange::implied_moved(vec![restored.path.clone()]);
     Ok(restored)
   }
 }
@@ -215,22 +222,15 @@ impl Resolve<WriteArgs> for BatchRestoreEnvironments {
       Box::pin(query::environment::restore_environment_on(tx, id))
     })
     .await?;
-    // Served in request order, like the other batch restores.
-    let position = |id: &EnvironmentId| {
-      let uuid = id_uuid(id).ok();
-      self
-        .ids
-        .iter()
-        .position(|requested| id_uuid(requested).ok() == uuid)
-    };
-    restored.sort_by_key(|environment| position(&environment.id));
+    in_request_order(&mut restored, &self.ids, |environment| {
+      &environment.id
+    });
     AccessChange::implied_moved(
       restored
         .iter()
         .map(|environment| environment.path.clone())
         .collect(),
-    )
-    .await;
+    );
     Ok(restored)
   }
 }

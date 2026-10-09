@@ -15,7 +15,7 @@ use mogh_error::{
 use mogh_resolver::Resolve;
 
 use crate::{
-  api::write::WriteArgs,
+  api::write::{WriteArgs, in_request_order},
   auth::{
     middleware::Client, normalize_cidr_whitelist,
     normalize_opt_cidr_whitelist,
@@ -39,12 +39,16 @@ impl Resolve<WriteArgs> for CreateDevice {
   )]
   async fn resolve(
     mut self,
-    WriteArgs { client, ip, .. }: &WriteArgs,
+    args @ WriteArgs { client, ip, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     // Only allow onboarding keys and admin level users
     client.not_device()?;
     client.not_recovery_key()?;
     client.only_admin_users()?;
+    // The device's public keys are credentials: from a session, a
+    // recent login (D16; an onboarding key has no login).
+    client.can_mint_credentials()?;
+    args.require_recent_login()?;
     // Also the name a periphery onboarding picks for itself
     // (CICADA_DEVICE_NAME).
     self.name = validate_label("device", &self.name)?;
@@ -109,9 +113,15 @@ impl Resolve<WriteArgs> for UpdateDevice {
   )]
   async fn resolve(
     mut self,
-    WriteArgs { client, .. }: &WriteArgs,
+    args @ WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
+    // New public keys are credentials (eg. the caller's own key on
+    // an existing device): from a session, a recent login (D16).
+    if self.public_keys.is_some() {
+      client.can_mint_credentials()?;
+      args.require_recent_login()?;
+    }
     if let Some(name) = self.name.as_deref() {
       self.name = Some(validate_label("device", name)?);
     }
@@ -164,11 +174,12 @@ impl Resolve<WriteArgs> for BatchDeleteDevices {
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
-    let devices =
-      query::device::batch_delete_devices(self.ids).await?;
+    let mut devices =
+      query::device::batch_delete_devices(self.ids.clone()).await?;
     for device in &devices {
       registry::kick(&device.id.0, "device deleted");
     }
+    in_request_order(&mut devices, &self.ids, |device| &device.id);
     Ok(devices)
   }
 }

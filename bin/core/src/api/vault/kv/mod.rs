@@ -23,7 +23,6 @@ use std::{collections::BTreeSet, net::IpAddr};
 use axum::{
   Extension,
   body::Bytes,
-  extract::{Path, Query},
   http::{Method, StatusCode},
   response::{IntoResponse, Response},
 };
@@ -45,7 +44,7 @@ use crate::{
   permission::{SecretAccess, client_secret_access},
 };
 
-use super::VaultError;
+use super::{VaultError, VaultPath, VaultQuery};
 
 mod delete;
 mod list;
@@ -73,9 +72,24 @@ pub struct KvQuery {
   list: Option<String>,
 }
 
+/// The longest path a KV request may address under `data/` etc.,
+/// in bytes: comfortably more than the longest secret name (1,024
+/// bytes, `names::MAX_SECRET_NAME_BYTES`) under a deep environment
+/// path. Hyper takes request targets of up to 64 KiB, and the path
+/// resolution looks up every prefix of the path (see
+/// [query::environment::find_path_prefixes]), so the path is
+/// bounded before anything else is done with it.
+const MAX_PATH_BYTES: usize = 4096;
+
 /// The `/`-separated segments of the path under `data/` etc.,
-/// which must name at least an environment.
+/// which must name at least an environment. A path longer than
+/// [MAX_PATH_BYTES] is a 400 before it is split or looked up.
 fn path_segments(path: &str) -> Result<Vec<&str>, VaultError> {
+  if path.len() > MAX_PATH_BYTES {
+    return Err(VaultError::bad_request(format!(
+      "path too long: at most {MAX_PATH_BYTES} bytes"
+    )));
+  }
   let path = path.trim_matches('/');
   if path.is_empty() {
     return Err(VaultError::bad_request(
@@ -121,7 +135,37 @@ async fn resolve_path(
     .or_else(|| candidates.first())
     .cloned()
     .ok_or_else(|| no_environment(&access))?;
-  Ok(split_name(&segments, environment, consumed, access))
+  let resolved = split_name(&segments, environment, consumed, access);
+  refuse_untrimmed_name(&resolved)?;
+  Ok(resolved)
+}
+
+/// A secret name with surrounding whitespace is a 400 on every
+/// method addressing one secret: Cicada trims a name when it
+/// stores it (`names::validate_secret_name`), so no secret has one
+/// to read, delete or restore, and a write would store the trimmed
+/// name, which the path never reads back (or answer 409 on an
+/// existing one). Checked on an environment the client can read
+/// only: an ungranted one answers the permission check's 403 first,
+/// whatever the name (see [visible]), so the answer never tells
+/// where an environment's path ends. A LIST's folder prefix is not
+/// a name and keeps its whitespace (`db /x` is a valid name).
+fn refuse_untrimmed_name(
+  resolved: &Resolved,
+) -> Result<(), VaultError> {
+  let (environment, name, access) = resolved;
+  match name {
+    Some(name)
+      if name.trim() != name.as_str()
+        && access.can_read(&environment.id) =>
+    {
+      Err(VaultError::bad_request(
+        "invalid secret name: secret names never begin or end with \
+         whitespace",
+      ))
+    }
+    _ => Ok(()),
+  }
 }
 
 /// [resolve_path] for a LIST, which may also stop at an
@@ -283,7 +327,9 @@ fn version_metadata(
 
 /// The Vault surface runs the native write resolvers as the
 /// request's client (it has no api key / token / device key of
-/// its own to pass).
+/// its own to pass). It reaches the secret writes only, none of
+/// which asks for a recent login (WriteArgs::require_recent_login),
+/// so no login time is carried.
 fn write_args(client: &Client, ip: IpAddr) -> WriteArgs {
   WriteArgs {
     client: client.clone(),
@@ -291,6 +337,7 @@ fn write_args(client: &Client, ip: IpAddr) -> WriteArgs {
     api_key: None,
     token: None,
     device_key: None,
+    authenticated_at: None,
   }
 }
 
@@ -324,8 +371,8 @@ pub async fn data(
   method: Method,
   Extension(client): Extension<Client>,
   RequestIp(ip): RequestIp,
-  Path(path): Path<String>,
-  Query(query): Query<KvQuery>,
+  VaultPath(path): VaultPath,
+  VaultQuery(query): VaultQuery<KvQuery>,
   body: Bytes,
 ) -> Result<Response, VaultError> {
   let (environment, name, access) =
@@ -405,8 +452,8 @@ pub async fn metadata(
   method: Method,
   Extension(client): Extension<Client>,
   RequestIp(ip): RequestIp,
-  Path(path): Path<String>,
-  Query(query): Query<KvQuery>,
+  VaultPath(path): VaultPath,
+  VaultQuery(query): VaultQuery<KvQuery>,
 ) -> Result<Response, VaultError> {
   if is_list(&method, &query) {
     let ((environment, name, access), granted) =
@@ -422,7 +469,8 @@ pub async fn metadata(
       // Folders (the environment level) hold no metadata.
       None => Err(VaultError::not_found()),
       Some(name) => {
-        read::read_metadata(&access, &environment, name).await
+        read::read_metadata(&client, &access, &environment, name)
+          .await
       }
     },
     // Full removal: archives the active secret, permanently

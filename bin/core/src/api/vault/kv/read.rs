@@ -26,7 +26,7 @@ use crate::{
   encryption::{
     decrypt_checkpoint, decrypt_secret, strict_secret_value,
   },
-  permission::SecretAccess,
+  permission::{SecretAccess, hide_archived},
 };
 
 use super::{
@@ -60,7 +60,10 @@ enum SecretRead {
 /// default field of cicada's own Vault provider client, so a
 /// cicada -> cicada roundtrip needs no configuration). `?version=N`
 /// reads an old version back, `?version=0` is the current one, like
-/// on Vault.
+/// on Vault. A soft deleted (archived) secret's versions are the
+/// archive's, served to admins only like its checkpoints on the
+/// native api ([hide_archived]): everyone else gets the 404 of a
+/// missing secret.
 pub(super) async fn read_secret(
   client: Client,
   access: &SecretAccess,
@@ -76,9 +79,15 @@ pub(super) async fn read_secret(
     {
       Ok(secret) => {
         let id = secret.id.clone();
-        let res = match version {
-          None => read_current(secret).await,
-          Some(version) => read_version(secret, version).await,
+        let res = match (
+          hide_archived(&client, secret.archived.is_some(), MISSING),
+          version,
+        ) {
+          (Err(e), _) => Err(e),
+          (Ok(()), None) => read_current(secret).await,
+          (Ok(()), Some(version)) => {
+            read_version(secret, version).await
+          }
         };
         (Some(id), res)
       }
@@ -162,14 +171,18 @@ fn version_not_found(metadata: Value) -> Response {
   response
 }
 
+/// The not found message of the KV secret lookups (answered as
+/// Vault's 404 with empty errors, see [kv_err]).
+const MISSING: &str = "Failed to find Secret with given parameters.";
+
 /// The secret a Path mode read serves, after the read permission
 /// check: the effective one, the nearest active one along the
 /// environment's ancestor chain (the grant on the addressed
 /// environment covers what it inherits). A versioned read also
 /// finds the addressed environment's own archived (soft deleted)
-/// one, whose old versions stay readable like on Vault; an
-/// ancestor's archived secret is not inherited (see
-/// [query::secret::find_secret_any_in_chain]).
+/// one, whose old versions stay readable to admins like on Vault
+/// (see [read_secret]); an ancestor's archived secret is not
+/// inherited (see [query::secret::find_secret_any_in_chain]).
 async fn find_secret(
   access: &SecretAccess,
   environment: &EnvironmentRecord,
@@ -183,9 +196,7 @@ async fn find_secret(
   } else {
     query::secret::find_active_secret_in_chain(&chain, name).await?
   };
-  secret
-    .context("Failed to find Secret with given parameters.")
-    .status_code(StatusCode::NOT_FOUND)
+  secret.context(MISSING).status_code(StatusCode::NOT_FOUND)
 }
 
 /// The current value of the active secret.
@@ -340,7 +351,11 @@ async fn read_environment_map(
 /// along the ancestor chain, like the reads; the addressed
 /// environment's own archived one when none is active, its current
 /// version reported deleted — never an ancestor's archived one).
+/// An archived secret's metadata is the archive's, like its
+/// versions: admins only, everyone else gets the 404 of a missing
+/// secret (see [read_secret]).
 pub(super) async fn read_metadata(
+  client: &Client,
   access: &SecretAccess,
   environment: &EnvironmentRecord,
   name: String,
@@ -352,6 +367,8 @@ pub(super) async fn read_metadata(
   )
   .await?
   .ok_or_else(VaultError::not_found)?;
+  hide_archived(client, secret.archived.is_some(), MISSING)
+    .map_err(kv_err)?;
   // Destroyed versions stay listed, `destroyed: true`, like on
   // Vault.
   let versions =

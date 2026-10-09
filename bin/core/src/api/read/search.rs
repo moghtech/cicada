@@ -2,9 +2,9 @@ use cicada_client::api::read::Search;
 use mogh_resolver::Resolve;
 
 use crate::{
-  api::read::ReadArgs,
+  api::read::{ReadArgs, redact_for_client},
   db::query,
-  permission::{client_filesystem_access, client_secret_access},
+  permission::client_access,
   ws::registry,
 };
 
@@ -22,14 +22,12 @@ impl Resolve<ReadArgs> for Search {
     // narrowing happens inside the search queries, before the per
     // category limit, so permitted matches are never crowded out.
     let include_admin = client.is_admin_user();
-    // Each access is resolved once: the filesystem grants scope
-    // the filesystem / node search, the secret grants the
-    // environment / secret / mapping search (all in SQL), and the
-    // secret access fills the environment flags below.
-    let (filesystem_access, access) = tokio::try_join!(
-      client_filesystem_access(client),
-      client_secret_access(client),
-    )?;
+    // Both accesses from one resolution of the client's grants: the
+    // filesystem grants scope the filesystem / node search, the
+    // secret grants the environment / secret / mapping search (all
+    // in SQL), and the secret access fills the environment flags
+    // below.
+    let (filesystem_access, access) = client_access(client).await?;
     let mut response = query::search::search(
       self.keyword,
       filesystem_access.granted(),
@@ -49,23 +47,13 @@ impl Resolve<ReadArgs> for Search {
       environment.read = true;
       environment.write = access.can_write(&environment.id);
     }
-    // The same tier the direct reads apply: non-admins get the
-    // metadata families with connection config redacted. Search
-    // results must never serve more than the list endpoints do.
-    if !client.is_admin_user() {
-      for key in &mut response.encryption_keys {
-        key.redact_config();
-      }
-      for provider in &mut response.key_providers {
-        provider.redact_config();
-      }
-      for provider in &mut response.secret_providers {
-        provider.redact_config();
-      }
-      for provider in &mut response.filesystem_providers {
-        provider.redact_config();
-      }
-    }
+    // The tier the direct reads apply: non-admins get the metadata
+    // families with connection config redacted. Search results
+    // must never serve more than the list endpoints do.
+    redact_for_client(client, &mut response.encryption_keys);
+    redact_for_client(client, &mut response.key_providers);
+    redact_for_client(client, &mut response.secret_providers);
+    redact_for_client(client, &mut response.filesystem_providers);
     Ok(response)
   }
 }

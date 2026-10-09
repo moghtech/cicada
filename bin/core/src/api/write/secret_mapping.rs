@@ -12,7 +12,9 @@ use mogh_error::{AddStatusCode, AddStatusCodeError};
 use mogh_resolver::Resolve;
 
 use crate::{
-  api::write::{WriteArgs, trimmed},
+  api::write::{
+    WriteArgs, in_request_order, provider_rules, same_id, trimmed,
+  },
   db::{
     query::{self, secret_mapping::CreateSecretMappingQuery},
     sql::{i64_field, id_uuid, new_id},
@@ -24,18 +26,43 @@ use crate::{
 /// values, applied at both create and update time, so an update
 /// cannot flip `mode` or blank `path` into a broken config. Returns
 /// the path to store (normalized for Cicada providers).
+///
+/// A Vault provider's `kv_mount` (`kv_mount`: whether it has one)
+/// makes the path the location under that mount, which a Path mode
+/// mapping may leave empty (its names directly under the mount);
+/// without one, the path's first segment names the mount.
 fn validate_mapping_config(
   kind: SecretProviderKind,
+  kv_mount: bool,
   mode: SecretMappingMode,
   path: &str,
   field: Option<&str>,
 ) -> mogh_error::Result<String> {
   match kind {
     SecretProviderKind::Vault => {
-      if path.trim_matches('/').is_empty() {
+      let location = path.trim_matches('/');
+      if location.is_empty() {
+        if kv_mount && matches!(mode, SecretMappingMode::Path) {
+          return Ok(String::new());
+        }
         return Err(
           anyhow!(
-            "Vault providers require 'path' (KV v2 location, `mount/sub/path`)"
+            "Vault providers require 'path' (KV v2 location: \
+            `mount/sub/path`, or `sub/path` under the provider's \
+            `kv_mount`)"
+          )
+          .status_code(StatusCode::BAD_REQUEST),
+        );
+      }
+      // The path reaches the KV url, where the url parser resolves
+      // dot segments: `kv/../../sys/...` would aim the provider's
+      // stored token at any Vault api path. It stays under its
+      // mount, like a Vault key's location and the Path mode names.
+      if !crate::clients::vault::valid_path_mode_name(location) {
+        return Err(
+          anyhow!(
+            "Invalid Vault 'path': it must not contain {}",
+            crate::clients::vault::PATH_RULE
           )
           .status_code(StatusCode::BAD_REQUEST),
         );
@@ -89,25 +116,13 @@ fn validate_mapping_config(
 
 /// The mapping's provider, required active for config changes
 /// (an archived provider does not resolve, so a mapping pointed
-/// at one could not be verified).
+/// at one could not be verified), see
+/// [provider_rules::active_provider].
 async fn active_provider(
   id: &cicada_client::entities::secret_provider::SecretProviderId,
 ) -> mogh_error::Result<SecretProviderRecord> {
-  let provider = query::secret_provider::get_secret_provider(&id.0)
+  provider_rules::active_provider(&id.0, "pointing mappings at it")
     .await
-    .map_err(|e| e.error.context("Secret provider not found"))
-    .status_code(StatusCode::BAD_REQUEST)?;
-  if provider.archived.is_some() {
-    return Err(
-      anyhow!(
-        "Secret provider '{}' is archived. Restore it before \
-        pointing mappings at it.",
-        provider.name
-      )
-      .status_code(StatusCode::BAD_REQUEST),
-    );
-  }
-  Ok(provider)
 }
 
 /// Proves the mapping against the remote store (Map mode reads the
@@ -160,6 +175,7 @@ impl Resolve<WriteArgs> for CreateSecretMapping {
     let field = trimmed(self.field);
     let path = validate_mapping_config(
       provider.kind,
+      provider.kv_mount.is_some(),
       mode,
       &trimmed(self.path).unwrap_or_default(),
       field.as_deref(),
@@ -237,7 +253,7 @@ impl Resolve<WriteArgs> for UpdateSecretMapping {
     // A destination environment must exist and be active, by id or
     // path: the mapping moves to its id.
     if let Some(environment) = &self.environment
-      && *environment != mapping.environment
+      && !same_id(environment, &mapping.environment)
     {
       let destination =
         query::environment::get_environment(&environment.0)
@@ -262,6 +278,7 @@ impl Resolve<WriteArgs> for UpdateSecretMapping {
     // or blank fields into a combination create would reject.
     let path = validate_mapping_config(
       provider.kind,
+      provider.kv_mount.is_some(),
       mode,
       self.path.as_deref().unwrap_or(&mapping.path),
       field.as_deref(),
@@ -323,10 +340,13 @@ impl Resolve<WriteArgs> for TestSecretMapping {
     crate::clients::cicada::clear_backoff(&provider.id.0);
     let names =
       test_mapping(&mapping, &provider).await.map_err(|e| {
-        e.error.context(format!(
-          "Secret mapping '{}' verification failed",
-          mapping.name
-        ))
+        provider_rules::test_failed(
+          e,
+          format!(
+            "Secret mapping '{}' verification failed",
+            mapping.name
+          ),
+        )
       })?;
     Ok(TestSecretMappingResponse { names })
   }
@@ -371,12 +391,92 @@ impl Resolve<WriteArgs> for BatchDeleteSecretMappings {
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
-    let deleted =
-      query::secret_mapping::batch_delete_secret_mappings(self.ids)
-        .await?;
+    let mut deleted =
+      query::secret_mapping::batch_delete_secret_mappings(
+        self.ids.clone(),
+      )
+      .await?;
     for mapping in &deleted {
       provider_cache().invalidate(&mapping.id.0);
     }
+    in_request_order(&mut deleted, &self.ids, |mapping| &mapping.id);
     Ok(deleted)
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  /// A Vault mapping's path stays under its KV mount: a dot segment,
+  /// an empty component or a character the url parser would
+  /// re-interpret is refused, like a Vault key's location. Nested
+  /// locations and surrounding slashes are fine.
+  #[test]
+  fn vault_mapping_paths_stay_under_their_mount() {
+    let validate = |path: &str| {
+      validate_mapping_config(
+        SecretProviderKind::Vault,
+        false,
+        SecretMappingMode::Map,
+        path,
+        None,
+      )
+    };
+    for path in ["kv/app", "/kv/app/", "secret/team/db", "kv"] {
+      assert_eq!(validate(path).unwrap(), path, "{path}");
+    }
+    for path in [
+      "kv/../../sys/policies/acl/admin",
+      "../auth/token/lookup-self",
+      "kv/./app",
+      "kv//app",
+      "kv/app%2f..",
+      "kv/app?list=true",
+      "kv/app#x",
+      "kv\\..\\sys",
+      "kv/a\tb",
+      "",
+      "/",
+    ] {
+      assert_eq!(
+        validate(path).unwrap_err().status,
+        StatusCode::BAD_REQUEST,
+        "{path:?}"
+      );
+    }
+  }
+
+  /// Under a provider's `kv_mount`, the path is the location under
+  /// it: a Path mode mapping may leave it empty (its names directly
+  /// under the mount), a Map mode one may not (the map is a secret
+  /// at a location), and the location rule holds as without one.
+  #[test]
+  fn vault_mapping_paths_under_a_configured_mount() {
+    let validate = |kv_mount: bool, mode, path: &str| {
+      validate_mapping_config(
+        SecretProviderKind::Vault,
+        kv_mount,
+        mode,
+        path,
+        None,
+      )
+    };
+    use SecretMappingMode::{Map, Path};
+    assert_eq!(validate(true, Path, "").unwrap(), "");
+    assert_eq!(validate(true, Path, "/").unwrap(), "");
+    assert_eq!(validate(true, Map, "app").unwrap(), "app");
+    for (kv_mount, mode, path) in [
+      (true, Map, ""),
+      (false, Path, ""),
+      (true, Path, "app/../x"),
+      (true, Map, "app?x"),
+    ] {
+      assert_eq!(
+        validate(kv_mount, mode, path).unwrap_err().status,
+        StatusCode::BAD_REQUEST,
+        "{kv_mount} {mode:?} {path:?}"
+      );
+    }
   }
 }

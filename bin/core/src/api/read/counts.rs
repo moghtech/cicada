@@ -4,7 +4,7 @@ use mogh_resolver::Resolve;
 use crate::{
   api::read::ReadArgs,
   db::{query, sql::ids_uuid},
-  permission::{granted_environments, granted_filesystems},
+  permission::client_access,
   ws::registry,
 };
 
@@ -23,14 +23,15 @@ impl Resolve<ReadArgs> for GetCounts {
     // granted environments (the mappings of active ones), matching
     // the scoped listings (a global count would be an oracle
     // against them).
-    let (filesystems, environments) = tokio::try_join!(
-      granted_filesystems(client),
-      granted_environments(client),
-    )?;
+    // Both from one resolution of the client's grants.
+    let (filesystems, environments) = client_access(client).await?;
     let filesystems =
-      filesystems.as_deref().map(ids_uuid).transpose()?;
-    let granted_environments =
-      environments.as_deref().map(ids_uuid).transpose()?;
+      filesystems.granted().as_deref().map(ids_uuid).transpose()?;
+    let granted_environments = environments
+      .granted()
+      .as_deref()
+      .map(ids_uuid)
+      .transpose()?;
     // The access control counts are an admin surface (the lists
     // they summarize are admin only).
     let access = async {

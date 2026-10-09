@@ -9,7 +9,7 @@ use cicada_client::{
     },
   },
   entities::{
-    CheckpointingMode,
+    CheckpointingMode, EncryptedData,
     checkpoint::CheckpointTarget,
     encryption_key::EncryptionKeyId,
     filesystem::{FilesystemId, FilesystemRecord},
@@ -17,6 +17,7 @@ use cicada_client::{
     typeid::ResourceId as _,
   },
 };
+use mogh_encryption::Zeroizing;
 use mogh_error::anyhow::Context as _;
 use mogh_error::{AddStatusCode, AddStatusCodeError as _};
 use mogh_resolver::Resolve;
@@ -32,7 +33,10 @@ const MAX_FILE_BYTES: usize = 256 * 1024 * 1024;
 const BYTE_WRITE_ATTEMPTS: usize = 5;
 
 use crate::{
-  api::write::{WriteArgs, restore_all_in_tx},
+  api::write::{
+    KeyedContainer, WriteArgs, container_write_key, in_request_order,
+    restore_all_in_tx,
+  },
   auth::middleware::Client,
   db::{
     query::{
@@ -45,12 +49,13 @@ use crate::{
   encryption::{
     Interpolation, decrypt_data, decrypt_node, decrypt_nodes_lossy,
     encrypt_checkpoint, encrypt_data, rotate_envelope_key,
+    usable_encryption_key,
   },
   filesystem_providers::ensure_filesystem_not_managed,
   names::validate_name,
   permission::{
-    client_interpolation, ensure_client_filesystem_permission,
-    filter_permitted, purge_mode,
+    client_filesystem_access, client_interpolation,
+    ensure_client_filesystem_permission, purge_mode,
   },
 };
 
@@ -69,19 +74,61 @@ fn ensure_file(kind: NodeKind) -> mogh_error::Result<()> {
   }
 }
 
+/// The largest node `perm`: a file mode is the permission bits and
+/// setuid / setgid / sticky. A higher value names no mode bit a
+/// device could apply (decision D25), so it is refused rather than
+/// stored for every device to mask its own way. The database holds
+/// the same range (`nodes_perm_range`).
+pub(crate) const MAX_PERM: u16 = 0o7777;
+
+/// Refuses a node `perm` above [MAX_PERM] (400), the value named
+/// in octal.
+pub(crate) fn validate_perm(
+  perm: Option<u16>,
+) -> mogh_error::Result<()> {
+  match perm {
+    Some(perm) if perm > MAX_PERM => Err(
+      mogh_error::anyhow::anyhow!(
+        "Invalid perm {perm:#o}: a file mode is at most {MAX_PERM:#o}"
+      )
+      .status_code(StatusCode::BAD_REQUEST),
+    ),
+    _ => Ok(()),
+  }
+}
+
+/// A file's current contents for a write that needs them (a byte
+/// write's splice, a copy, a folder sync's diff), decrypted under
+/// the node's key. A key awaiting initialization is a 409 saying
+/// the contents cannot be `action` until the key is initialized,
+/// like the strict reads: the contents are unknown then, never an
+/// empty file (which a write would store over them), nor a 500.
+pub(super) async fn file_contents(
+  encryption_key: &EncryptionKeyId,
+  data: EncryptedData,
+  node: &NodeId,
+  name: &str,
+  action: &str,
+) -> mogh_error::Result<Zeroizing<Vec<u8>>> {
+  decrypt_data(&encryption_key.0, data, &node.0)
+    .await?
+    .with_context(|| {
+      format!(
+        "The encryption key for file '{name}' is not initialized, \
+        so its contents cannot be {action}. Initialize the key and \
+        try again."
+      )
+    })
+    .status_code(StatusCode::CONFLICT)
+}
+
 /// The key a file write encrypts under when the node does not
-/// already have one: the filesystem-wide key. Filesystems created
-/// before any encryption key existed are keyless; they adopt the
-/// current default on the first file write, pinning the whole
-/// filesystem to it.
+/// already have one: the filesystem-wide key (see
+/// [container_write_key]).
 pub(super) async fn filesystem_write_key(
   filesystem: &FilesystemRecord,
 ) -> mogh_error::Result<EncryptionKeyId> {
-  if let Some(id) = filesystem.encryption_key.clone() {
-    return Ok(id);
-  }
-  let id = query::encryption_key::default_encryption_key().await?.id;
-  query::filesystem::pin_encryption_key(&filesystem.id, &id).await
+  container_write_key(KeyedContainer::Filesystem(filesystem)).await
 }
 
 /// The checks every node write runs on the filesystem it writes
@@ -140,6 +187,50 @@ async fn writable_node(
   Ok(node)
 }
 
+/// [writable_node] for a batch (BatchDeleteNodes / BatchRestoreNodes),
+/// request order kept: the batch's nodes read in one query, the
+/// client's access resolved once, and the managed guard checked once
+/// per filesystem. Nodes on filesystems the client cannot write are
+/// dropped (the batch rule: only permission failures are skipped);
+/// an unknown id (404) or a managed filesystem (400) fails the
+/// batch, as the single request would.
+async fn permitted_nodes(
+  client: &Client,
+  ids: Vec<NodeId>,
+  guard: ManagedGuard,
+) -> mogh_error::Result<Vec<NodeListItem>> {
+  let ids = crate::db::sql::ids_uuid(&ids)?;
+  let found = query::node::list_node_list_items(&ids)
+    .await?
+    .into_iter()
+    .map(|node| Ok((crate::db::sql::id_uuid(&node.id)?, node)))
+    .collect::<mogh_error::Result<std::collections::HashMap<_, _>>>(
+    )?;
+  let access = client_filesystem_access(client).await?;
+  let mut permitted = Vec::with_capacity(ids.len());
+  for id in ids {
+    let node = found
+      .get(&id)
+      .context("No node found with given ID")
+      .status_code(StatusCode::NOT_FOUND)?;
+    if access.can_write(&node.filesystem) {
+      permitted.push(node.clone());
+    }
+  }
+  let mut checked = std::collections::HashSet::new();
+  for node in &permitted {
+    let managed_guard = match guard {
+      ManagedGuard::Always => true,
+      ManagedGuard::UnlessArchived => node.archived.is_none(),
+      ManagedGuard::Never => false,
+    };
+    if managed_guard && checked.insert(node.filesystem.0.clone()) {
+      ensure_filesystem_not_managed(&node.filesystem).await?;
+    }
+  }
+  Ok(permitted)
+}
+
 impl Resolve<WriteArgs> for CreateNode {
   #[instrument(
     "CreateNode",
@@ -166,6 +257,7 @@ impl Resolve<WriteArgs> for CreateNode {
     ensure_writable_filesystem(client, &self.filesystem, true)
       .await?;
     self.name = validate_name("node", &self.name)?;
+    validate_perm(self.perm)?;
 
     // Validated before the create. The response settings must not
     // fail a request whose write already committed (the audit
@@ -303,6 +395,7 @@ impl Resolve<WriteArgs> for UpdateNode {
     if let Some(name) = &self.name {
       self.name = Some(validate_name("node", name)?);
     }
+    validate_perm(self.perm)?;
     let interpolation = client_interpolation(
       client,
       self.interpolated.unwrap_or_default(),
@@ -494,26 +587,30 @@ impl Resolve<WriteArgs> for UpdateNodeDataBytes {
       // What the compare-and-swap expects the node to still hold.
       let expected = node.data.as_ref().map(|data| data.key.clone());
 
-      let data =
-        match decrypt_node(node, &Default::default()).await?.data {
-          Some(data) => data.into_bytes(),
-          // A file without contents yet.
-          None if expected.is_none() => Vec::new(),
-          // Contents under a key awaiting initialization are unknown,
-          // not empty: spliced into an empty file, they would be
-          // replaced should the key be initialized before the write
-          // encrypts. 409 like the strict reads.
-          None => {
-            return Err(
-              mogh_error::anyhow::anyhow!(
-                "The encryption key for file '{name}' is not \
-              initialized, so its contents cannot be written at an \
-              offset. Initialize the key and try again."
-              )
-              .status_code(StatusCode::CONFLICT),
-            );
-          }
-        };
+      let data = match node.data {
+        // A file without contents yet.
+        None => Vec::new(),
+        // Contents under a key awaiting initialization are unknown,
+        // not empty: spliced into an empty file, they would be
+        // replaced should the key be initialized before the write
+        // encrypts (409, see file_contents).
+        Some(data) => {
+          let key = node
+            .encryption_key
+            .as_ref()
+            .context("Node has data but no encryption key")?;
+          std::mem::take(
+            &mut *file_contents(
+              key,
+              data,
+              &node_id,
+              &name,
+              "written at an offset",
+            )
+            .await?,
+          )
+        }
+      };
       let plaintext =
         splice_file_bytes(data, self.offset, &self.data)?;
 
@@ -719,6 +816,8 @@ impl Resolve<WriteArgs> for MoveNode {
     // if it left the filesystem authorized here in the meantime.
     let source = node.filesystem;
     let node = query::node::move_node(self, &source).await?;
+    // Committed: announced even when the rotation below fails.
+    super::committed();
     if node.filesystem.0 != source.0 {
       rekey_moved_subtree(&node).await?;
     }
@@ -845,32 +944,34 @@ impl Resolve<WriteArgs> for BatchDeleteNodes {
     )
     .await?;
     // Ids the client cannot write are filtered out; anything else
-    // (unknown id, managed filesystem) fails the batch — see
-    // filter_permitted.
-    let ids = filter_permitted(self.ids, |id| async move {
-      // See DeleteNode: archived nodes purge without touching
-      // the active tree, so the managed guard does not apply.
-      let node = writable_node(
-        client,
-        id.clone(),
-        ManagedGuard::UnlessArchived,
-      )
-      .await?;
-      // Re-checked under the delete's lock (409 if it moved).
-      Ok((id, node.filesystem))
-    })
-    .await?;
-    if ids.is_empty() {
+    // (unknown id, managed filesystem) fails the batch, see
+    // permitted_nodes. Archived nodes purge without touching the
+    // active tree, so the managed guard does not apply to them (see
+    // DeleteNode).
+    let nodes =
+      permitted_nodes(client, self.ids, ManagedGuard::UnlessArchived)
+        .await?;
+    if nodes.is_empty() {
       return Ok(Vec::new());
     }
     // Archived nodes are purged by an admin only: for anyone else
-    // they are left out like the ids above (see purge_mode).
+    // they are left out like the ids above (see purge_mode). Each
+    // node goes with the filesystem it was authorized on, checked
+    // again under the delete's lock (409 if it moved).
+    let requested =
+      nodes.iter().map(|node| node.id.clone()).collect::<Vec<_>>();
     let deleted = query::node::batch_delete_nodes_with(
-      ids,
+      nodes
+        .into_iter()
+        .map(|node| (node.id, node.filesystem))
+        .collect(),
       purge_mode(client, true),
     )
     .await?;
-    Ok(decrypt_nodes_lossy(deleted, &interpolation).await)
+    let mut deleted =
+      decrypt_nodes_lossy(deleted, &interpolation).await;
+    in_request_order(&mut deleted, &requested, |node| &node.id);
+    Ok(deleted)
   }
 }
 
@@ -937,16 +1038,19 @@ impl Resolve<WriteArgs> for BatchRestoreNodes {
     )
     .await?;
     // Ids the client cannot write are filtered out; anything else
-    // (unknown id, managed filesystem) fails the batch — see
-    // filter_permitted. The archive state rides along so the loop
+    // (unknown id, managed filesystem) fails the batch, see
+    // permitted_nodes. The archive state rides along so the loop
     // below needs no second fetch.
-    let nodes = filter_permitted(self.ids, |id| async move {
-      let node =
-        writable_node(client, id.clone(), ManagedGuard::Always)
-          .await?;
-      Ok((id, node.archived.is_some(), node.filesystem))
-    })
-    .await?;
+    let nodes =
+      permitted_nodes(client, self.ids, ManagedGuard::Always)
+        .await?
+        .into_iter()
+        .map(|node| {
+          (node.id, node.archived.is_some(), node.filesystem)
+        })
+        .collect::<Vec<_>>();
+    let requested =
+      nodes.iter().map(|(id, ..)| id.clone()).collect::<Vec<_>>();
     // Unlike RestoreNode, an id that is not archived is skipped
     // rather than an error: that covers plain active nodes, and
     // an id already restored along with an earlier id's subtree
@@ -980,7 +1084,10 @@ impl Resolve<WriteArgs> for BatchRestoreNodes {
       .into_iter()
       .flatten()
       .collect();
-    Ok(decrypt_nodes_lossy(restored, &interpolation).await)
+    let mut restored =
+      decrypt_nodes_lossy(restored, &interpolation).await;
+    in_request_order(&mut restored, &requested, |node| &node.id);
+    Ok(restored)
   }
 }
 
@@ -1005,6 +1112,17 @@ impl Resolve<WriteArgs> for CopyNode {
     // The copy lands in the same (source) filesystem.
     ensure_writable_filesystem(client, &source.filesystem, true)
       .await?;
+    // Archived (or on an archived filesystem): restore it first,
+    // like every other node write. The archive is not the active
+    // tree: an archived file copied would come back without a
+    // restore, an archived folder's subtree (archived with it, and
+    // skipped by the walk) not at all.
+    query::node::ensure_writable(
+      &source.name,
+      source.archived.is_some(),
+      &source.filesystem,
+    )
+    .await?;
     let name = validate_name("node", &self.name)?;
     let filesystem =
       query::filesystem::get_filesystem(source.filesystem.0.clone())
@@ -1055,7 +1173,26 @@ async fn copy_node_tree(
     }
   }
 
+  // Every file is decrypted and encrypted again under its key: the
+  // keys must all be usable before the first copy is made, so a key
+  // awaiting initialization (409) or unreachable (503) refuses the
+  // copy instead of leaving it half made.
+  let mut keys = std::collections::HashSet::new();
+  keys.extend(source.encryption_key.iter().map(|key| key.0.clone()));
+  keys.extend(
+    pending
+      .iter()
+      .filter_map(|node| node.encryption_key.as_ref())
+      .map(|key| key.0.clone()),
+  );
+  for key in &keys {
+    usable_encryption_key(key).await?;
+  }
+
   let root = copy_node(source, parent, name, filesystem).await?;
+  // Each copy commits on its own: announced as it lands, so a
+  // failure part way still tells the devices of the copies made.
+  super::committed();
 
   // Source folder inode -> its copy's inode, so every pending node
   // lands under the copy of its parent. Discovery order guarantees
@@ -1070,6 +1207,7 @@ async fn copy_node_tree(
     let name = record.name.clone();
     let source_inode = record.inode;
     let copied = copy_node(record, parent, name, filesystem).await?;
+    super::committed();
     if let NodeKind::Folder = copied.kind {
       copied_folders.insert(source_inode, copied.inode);
     }
@@ -1104,9 +1242,14 @@ async fn copy_node(
   else {
     return query::node::create_node(body).await;
   };
-  let bytes = decrypt_data(&encryption_key.0, data, &source.id.0)
-    .await?
-    .context("Cannot copy file: encryption key unavailable")?;
+  let bytes = file_contents(
+    &encryption_key,
+    data,
+    &source.id,
+    &source.name,
+    "copied",
+  )
+  .await?;
   let size = bytes.len() as u64;
   let id = NodeId::from_u128(new_id().as_u128());
   let data = encrypt_data(&encryption_key.0, &bytes, &id.0).await?;

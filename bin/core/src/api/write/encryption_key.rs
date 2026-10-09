@@ -17,18 +17,18 @@ use mogh_resolver::Resolve;
 
 use crate::{
   api::write::{
-    WriteArgs, ensure_host_path_allowed, restore_all_in_tx, trimmed,
+    WriteArgs, ensure_host_path_allowed, in_request_order,
+    provider_rules, restore_all_in_tx, same_id, trimmed,
   },
   db::query::{self, encryption_key::CreateEncryptionKeyQuery},
   encryption::{
-    adopt_existing_key, convert_encryption_key, decode_master_key,
+    adopt_existing_key, convert_encryption_key,
     encryption_key_entities, encryption_key_entity, encryption_keys,
     into_plain, is_not_initialized,
     key_provider::{
-      active_key_provider, ensure_bootstrap_key,
-      resolve_provider_credential,
+      ensure_bootstrap_key, resolve_provider_credential,
     },
-    new_verification, read_or_create_key_file,
+    new_verification, read_key_file, read_or_create_key_file,
     rotate_app_secrets_onto_key, usable_encryption_key,
   },
   names::validate_plain_name,
@@ -45,7 +45,7 @@ pub(super) fn super_admin_for(
   action: &str,
 ) -> mogh_error::Result<()> {
   client.admin_only()?;
-  if client.as_user()?.super_admin {
+  if client.is_super_admin_user() {
     Ok(())
   } else {
     Err(
@@ -69,7 +69,7 @@ pub(super) fn super_admin_for_kms(
   action: &str,
 ) -> mogh_error::Result<()> {
   client.admin_only()?;
-  if is_super_admin(client) {
+  if client.is_super_admin_user() {
     Ok(())
   } else {
     Err(
@@ -84,14 +84,6 @@ pub(super) fn super_admin_for_kms(
   }
 }
 
-/// Whether the client is a super admin (an api key acts as its
-/// user).
-pub(super) fn is_super_admin(
-  client: &crate::auth::middleware::Client,
-) -> bool {
-  client.as_user().is_ok_and(|user| user.super_admin)
-}
-
 /// A super admin's (403 for any other admin): moving an External
 /// key onto another key provider. Every load of the key goes
 /// through its provider, which is handed the key's location on the
@@ -102,7 +94,7 @@ pub(super) fn is_super_admin(
 fn super_admin_for_provider_move(
   client: &crate::auth::middleware::Client,
 ) -> mogh_error::Result<()> {
-  if is_super_admin(client) {
+  if client.is_super_admin_user() {
     return Ok(());
   }
   Err(
@@ -129,7 +121,7 @@ pub(super) async fn ensure_may_change_login_secret_key(
   verb: &str,
 ) -> mogh_error::Result<()> {
   client.admin_only()?;
-  if is_super_admin(client) {
+  if client.is_super_admin_user() {
     return Ok(());
   }
   use query::encryption_key::LoginSecretGuard;
@@ -189,7 +181,9 @@ async fn external_key_provider(
       "External kind requires 'provider': the key provider holding the KMS connection and credential the key lives on",
     )
     .status_code(StatusCode::BAD_REQUEST)?;
-  active_key_provider(&id).await.map(Some)
+  provider_rules::active_provider(&id.0, "creating keys on it")
+    .await
+    .map(Some)
 }
 
 /// A super admin's (403 for any other admin): a create adopting
@@ -215,7 +209,7 @@ fn super_admin_for_adoption(
   )
 }
 
-const PATH_REQUIRED_VAULT: &str = "Keys on a Vault provider require 'path' (KV v2 location, `mount/sub/path`)";
+const PATH_REQUIRED_VAULT: &str = "Keys on a Vault provider require 'path' (KV v2 location: `mount/sub/path`, or `sub/path` under the provider's `kv_mount`)";
 const KEY_ID_REQUIRED_OKMS: &str = "Keys on an OvhKms provider require 'key_id' (the service key id wrapping the master key)";
 const KEY_ID_REQUIRED_CICADA: &str = "Keys on a Cicada provider require 'key_id': the remote encryption key (id or name) whose WrapKey wraps the master key. It must hold the kms flag there.";
 const NO_PROVIDED_KEY_OKMS: &str = "OvhKms keys are generated inside the KMS and cannot use a pre-existing key. \
@@ -279,8 +273,8 @@ async fn create_external_key(
   {
     return Err(
       anyhow!(
-        "Invalid Vault 'path': it must not contain empty, '.' or \
-        '..' path components, '%', '?' or '#'"
+        "Invalid Vault 'path': it must not contain {}",
+        crate::clients::vault::PATH_RULE
       )
       .status_code(StatusCode::BAD_REQUEST),
     );
@@ -302,7 +296,6 @@ async fn create_external_key(
         .generate_datakey(name)
         .await
         .context("Failed to generate data key with OVH KMS")?;
-      let kms_key = Zeroizing::new(kms_key);
       let key = Key::from_slice(&kms_key)
         .context("OVH KMS returned invalid key length")?;
       let encoded_key = key.to_base64url();
@@ -447,7 +440,7 @@ impl Resolve<WriteArgs> for CreateEncryptionKey {
     let provided_key = trimmed(self.key.take());
     let cipher = self.cipher.unwrap_or_default();
     let mut key = match &provided_key {
-      Some(key) => decode_master_key(key)
+      Some(key) => Key::decode(key)
         .context("Invalid 'key'")
         .status_code(StatusCode::BAD_REQUEST)?,
       None => Key::generate(),
@@ -526,7 +519,7 @@ impl Resolve<WriteArgs> for CreateEncryptionKey {
           provided_key.is_some(),
           key,
           encoded_key,
-          is_super_admin(client),
+          client.is_super_admin_user(),
         )
         .await?;
         self.key = Some(location);
@@ -609,14 +602,8 @@ async fn verify_key_file(
   path: &str,
   encryption_key: &EncryptionKeyRecord,
 ) -> mogh_error::Result<()> {
-  let contents = Zeroizing::new(
-    tokio::fs::read_to_string(path)
-      .await
-      .context("Failed to read key file at path")
-      .status_code(StatusCode::BAD_REQUEST)?,
-  );
-  let key = decode_master_key(&contents)
-    .context("Key file at path does not hold a key")
+  let key = read_key_file(path)
+    .await
     .status_code(StatusCode::BAD_REQUEST)?;
   crate::encryption::verify_master_key(
     &encryption_key.verification,
@@ -672,7 +659,7 @@ impl Resolve<WriteArgs> for UpdateEncryptionKey {
       Some(false) if encryption_key.app => {
         super_admin_for(client, "unset the app key")?
       }
-      Some(false) if !is_super_admin(client) => self.app = None,
+      Some(false) if !client.is_super_admin_user() => self.app = None,
       _ => {}
     }
     // The kms flag follows the same pattern: `true` always takes a
@@ -691,7 +678,7 @@ impl Resolve<WriteArgs> for UpdateEncryptionKey {
         client,
         "unset a key's WrapKey / UnwrapKey flag",
       )?,
-      Some(false) if !is_super_admin(client) => self.kms = None,
+      Some(false) if !client.is_super_admin_user() => self.kms = None,
       _ => {}
     }
     if self.default == Some(true) && encryption_key.archived.is_some()
@@ -753,7 +740,10 @@ impl Resolve<WriteArgs> for UpdateEncryptionKey {
         super_admin_for_provider_move(client)?;
         tokio::try_join!(
           query::key_provider::get_key_provider(&current.0),
-          active_key_provider(target)
+          provider_rules::active_provider::<KeyProviderRecord>(
+            &target.0,
+            "moving keys onto it",
+          )
         )
         .map(|(current, target)| (Some(current), Some(target)))?
       };
@@ -857,7 +847,7 @@ impl Resolve<WriteArgs> for InitializeEncryptionKey {
     }
 
     // Get the decoded master key
-    let key = decode_master_key(&self.key)
+    let key = Key::decode(&self.key)
       .context("Invalid 'key'")
       .status_code(StatusCode::BAD_REQUEST)?;
 
@@ -922,7 +912,7 @@ impl Resolve<WriteArgs> for UninitializeEncryptionKey {
     // So is unloading a key holding the kms flag: the Cores wrapped
     // under it cannot load their keys until it loads again (a
     // Memory key only once initialized).
-    if !is_super_admin(client)
+    if !client.is_super_admin_user()
       && query::encryption_key::is_kms_encryption_key(&self.id)
         .await?
     {
@@ -964,7 +954,7 @@ impl Resolve<WriteArgs> for RotateEncryptionKey {
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
-    if self.from.0 == self.to.0 {
+    if same_id(&self.from, &self.to) {
       return Err(
         anyhow!("Cannot rotate a key onto itself")
           .status_code(StatusCode::BAD_REQUEST),
@@ -980,7 +970,7 @@ impl Resolve<WriteArgs> for RotateEncryptionKey {
     query::encryption_key::get_encryption_key(&self.from.0).await?;
     ensure_may_change_login_secret_key(client, &self.from, "rotate")
       .await?;
-    let super_admin = is_super_admin(client);
+    let super_admin = client.is_super_admin_user();
     // Nothing may move onto an archived key (its archive needs it
     // unused), and the key map cannot tell: a key archived on
     // another Core instance, or while a load of it was in flight,
@@ -1043,6 +1033,18 @@ impl Resolve<WriteArgs> for RotateEncryptionKey {
         self.from.0, self.to.0
       );
     }
+
+    // Under the sync locks of the providers sourcing filesystems on
+    // the old key, until the re-point below: a sync writes its files
+    // under the keys it read when it started, so one running
+    // alongside would put the files it writes afterwards back on
+    // `from` (and create new ones there). The rotation waits for a
+    // sync in flight and then moves what it wrote; a later sync
+    // reads the new keys.
+    let _syncs = crate::filesystem_providers::key_sync_guard(
+      std::slice::from_ref(&self.from),
+    )
+    .await?;
 
     // Envelope-rotate every row holding data under the old key
     // (the domain driver continues past per-row failures and
@@ -1115,10 +1117,17 @@ impl Resolve<WriteArgs> for DeleteEncryptionKey {
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
+    // Belt and braces to the archived key trigger: a provider sync
+    // in flight on the key's filesystems finishes first, as for a
+    // rotation (see key_sync_guard), rather than meet the archive.
+    let _syncs = crate::filesystem_providers::key_sync_guard(
+      std::slice::from_ref(&self.id),
+    )
+    .await?;
     let deleted =
       query::encryption_key::batch_delete_encryption_keys_checked(
         vec![self.id],
-        is_super_admin(client),
+        client.is_super_admin_user(),
       )
       .await?
       .pop()
@@ -1148,10 +1157,14 @@ impl Resolve<WriteArgs> for BatchDeleteEncryptionKeys {
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
-    let deleted =
+    // As DeleteEncryptionKey: the syncs on the keys' filesystems
+    // finish first.
+    let _syncs =
+      crate::filesystem_providers::key_sync_guard(&self.ids).await?;
+    let mut deleted =
       query::encryption_key::batch_delete_encryption_keys_checked(
-        self.ids,
-        is_super_admin(client),
+        self.ids.clone(),
+        client.is_super_admin_user(),
       )
       .await?
       .into_iter()
@@ -1160,7 +1173,8 @@ impl Resolve<WriteArgs> for BatchDeleteEncryptionKeys {
         encryption_keys().remove(&key.id.0);
         convert_encryption_key(key)
       })
-      .collect();
+      .collect::<Vec<_>>();
+    in_request_order(&mut deleted, &self.ids, |key| &key.id);
     Ok(deleted)
   }
 }
@@ -1253,7 +1267,7 @@ impl Resolve<WriteArgs> for BatchRestoreEncryptionKeys {
     // Only the transaction's connection: a pool query here would
     // hold it while waiting on a second one. The restore checks the
     // provider itself, locked ([RestoreEncryptionKey]'s rule).
-    let restored = restore_all_in_tx(self.ids, |tx, id| {
+    let restored = restore_all_in_tx(self.ids.clone(), |tx, id| {
       Box::pin(query::encryption_key::restore_encryption_key_on(
         tx, id,
       ))
@@ -1265,6 +1279,8 @@ impl Resolve<WriteArgs> for BatchRestoreEncryptionKeys {
     for key in &restored {
       initialize_restored_key(key).await;
     }
-    encryption_key_entities(restored).await
+    let mut restored = encryption_key_entities(restored).await?;
+    in_request_order(&mut restored, &self.ids, |key| &key.id);
+    Ok(restored)
   }
 }

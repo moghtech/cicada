@@ -4,7 +4,7 @@ use cicada_client::api::write::{
 use mogh_resolver::Resolve;
 
 use crate::{
-  api::write::WriteArgs,
+  api::write::{WriteArgs, in_request_order},
   db::query,
   names::{normalize_groups, validate_label},
   ws::events::AccessChange,
@@ -45,7 +45,7 @@ impl Resolve<WriteArgs> for CreatePolicy {
     )
     .await;
     let policy = query::policy::create_policy(self).await?;
-    change.publish().await;
+    change.publish();
     Ok(policy)
   }
 }
@@ -85,7 +85,7 @@ impl Resolve<WriteArgs> for UpdatePolicy {
     )
     .await;
     let policy = query::policy::update_policy(self).await?;
-    change.publish().await;
+    change.publish();
     Ok(policy)
   }
 }
@@ -109,7 +109,7 @@ impl Resolve<WriteArgs> for DeletePolicy {
     let change =
       AccessChange::before(std::slice::from_ref(&self.id), &[]).await;
     let policy = query::policy::delete_policy(self.id).await?;
-    change.publish().await;
+    change.publish();
     Ok(policy)
   }
 }
@@ -131,9 +131,10 @@ impl Resolve<WriteArgs> for BatchDeletePolicies {
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
     let change = AccessChange::before(&self.ids, &[]).await;
-    let policies =
-      query::policy::batch_delete_policies(self.ids).await?;
-    change.publish().await;
+    let mut policies =
+      query::policy::batch_delete_policies(self.ids.clone()).await?;
+    change.publish();
+    in_request_order(&mut policies, &self.ids, |policy| &policy.id);
     Ok(policies)
   }
 }

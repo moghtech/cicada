@@ -12,15 +12,15 @@ use crate::{
     query,
     sql::{Page, ids_uuid},
   },
-  permission::{client_filesystem_access, client_secret_access},
+  permission::client_access,
 };
 
 /// The whole archive in one request, merged most recently archived
 /// first. The policy scoped kinds (filesystems, nodes,
 /// environments, secrets) are listed with exactly the narrowing of
 /// their ListArchived* resolvers, from the client's filesystem /
-/// secret access resolved once each instead of once per resolver;
-/// the admin-only kinds delegate to theirs.
+/// secret access resolved once instead of once per resolver; the
+/// admin-only kinds delegate to theirs.
 impl Resolve<ReadArgs> for ListArchive {
   async fn resolve(
     self,
@@ -33,11 +33,10 @@ impl Resolve<ReadArgs> for ListArchive {
     // Non admin clients only see the archives of filesystems /
     // environments they are granted (see
     // ListArchivedFilesystems, ListArchivedNodes,
-    // ListArchivedEnvironments and ListArchivedSecrets).
-    let (filesystem_access, secret_access) = tokio::try_join!(
-      client_filesystem_access(client),
-      client_secret_access(client),
-    )?;
+    // ListArchivedEnvironments and ListArchivedSecrets), both from
+    // one resolution of the client's grants.
+    let (filesystem_access, secret_access) =
+      client_access(client).await?;
     let filesystems = filesystem_access.granted();
     let environments = secret_access
       .granted()

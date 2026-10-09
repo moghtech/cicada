@@ -28,10 +28,7 @@ use mogh_auth_server::{
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::{
-  auth::{CicadaAuthImpl, audit},
-  db::query::user::get_user_entity,
-};
+use crate::{auth::CicadaAuthImpl, db::query::user::get_user};
 
 use super::{VaultError, respond_auth};
 
@@ -66,19 +63,22 @@ fn parse_login(
 
 pub(super) async fn login(
   RequestIp(ip): RequestIp,
+  headers: axum::http::HeaderMap,
   // Bytes, not Json: Vault clients do not send a json content
   // type header.
   body: axum::body::Bytes,
 ) -> Result<Response, VaultError> {
+  // Before anything is parsed or counted (see
+  // refuse_cross_site_login): the exchange below counts a refused
+  // token on the limiter of every request.
+  super::refuse_cross_site_login(&headers)?;
   let (jwt, role) = parse_login(&body)?;
 
   // The auth server's exchange, run as the request of its surface
   // it stands for, so the hooks it reaches (the rule's user
   // created, a user's groups synced) record to the audit trail.
-  let exchanged = audit::scoped(
-    ip,
-    "VaultJwtLogin",
-    None,
+  let exchanged = mogh_auth_server::scope_request_context(
+    mogh_auth_server::RequestContext::new(ip, "VaultJwtLogin", None),
     exchange_token(
       &CicadaAuthImpl,
       ip,
@@ -93,7 +93,7 @@ pub(super) async fn login(
   .await
   .map_err(vault_error)?;
 
-  let user = get_user_entity(exchanged.user_id).await?;
+  let user = get_user(&exchanged.user_id).await?;
   let role_name = match &exchanged.login {
     ExchangedLogin::Provider { provider_name, .. } => provider_name,
     ExchangedLogin::Workload { rule_name, .. } => rule_name,
@@ -468,8 +468,9 @@ pub(super) mod tests {
     let login_body = |jwt: &str, role: Option<&str>| {
       Bytes::from(json!({ "jwt": jwt, "role": role }).to_string())
     };
-    let login_as =
-      |ip: IpAddr, body: Bytes| login(RequestIp(ip), body);
+    let login_as = |ip: IpAddr, body: Bytes| {
+      login(RequestIp(ip), axum::http::HeaderMap::new(), body)
+    };
     let auth = |response: Response| async move {
       let body = axum::body::to_bytes(response.into_body(), 1 << 16)
         .await

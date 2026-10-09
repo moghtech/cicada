@@ -1,6 +1,8 @@
 //! Which devices a write notifies: the [ChangeEvent]s of each
 //! [WriteRequest], which the dispatcher publishes on the websocket
-//! event bus ([crate::ws::events]) when the write succeeds.
+//! event bus ([crate::ws::events]) when the write succeeds, and a
+//! write committing in parts after each part
+//! ([super::committed]).
 
 use std::collections::HashSet;
 
@@ -21,7 +23,10 @@ impl WriteRequest {
   ///
   /// Computed BEFORE the write resolves — deletes need the rows
   /// (a node's owning filesystem, a secret's environment) still
-  /// present to narrow the event — and published only on success.
+  /// present to narrow the event — and published on success, or
+  /// after each part of a write committing in parts (see
+  /// [super::committed]), so a failure after one still announces
+  /// it.
   /// Lookups that fail fall back to a coarse event rather than
   /// dropping the change (a spurious event only costs a gated sync).
   ///
@@ -204,6 +209,7 @@ impl WriteRequest {
       | UpdateUser(_)
       | DeleteUser(_)
       | BatchDeleteUsers(_)
+      | EndUserSessions(_)
       | CreateDevice(_)
       | UpdateDevice(_)
       | AddDevicePublicKey(_)

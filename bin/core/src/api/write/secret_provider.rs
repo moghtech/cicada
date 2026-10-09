@@ -14,16 +14,14 @@ use mogh_resolver::Resolve;
 
 use crate::{
   api::write::{
-    WriteArgs,
-    encryption_key::is_super_admin,
-    ensure_host_path_allowed,
+    WriteArgs, ensure_host_path_allowed, in_request_order,
     provider_rules::{
-      CicadaIdentityUpdate, canonical_cicada_credential,
-      credential_id_moved, endpoint_moved,
-      ensure_barbican_connection, ensure_cicada_connection,
-      ensure_cicada_identity_unchanged,
-      ensure_credential_id_reentered, ensure_credential_reentered,
-      merged_credential_id, seal_provider_credential,
+      CicadaCredentialPlan, canonical_cicada_credential,
+      endpoint_moved, ensure_barbican_connection,
+      ensure_cicada_connection, ensure_credential_reentered,
+      ensure_host_paths_allowed, move_credential_to,
+      rotate_credential_envelope, seal_provider_credential,
+      test_failed, validate_vault_settings, vault_setting,
     },
     restore_all_in_tx, trimmed,
   },
@@ -37,7 +35,6 @@ use crate::{
     },
     sql::{i64_field, id_uuid, new_id},
   },
-  encryption::move_provider_credential,
   names::validate_plain_name,
   secret_providers::{invalidate_provider_mappings, probe_provider},
 };
@@ -77,8 +74,6 @@ fn validate_kind_config(
   }
 }
 
-use super::provider_rules::credential_encryption_key;
-
 /// The endpoint re-entry rule ([ensure_credential_reentered]) for
 /// an update of `stored` moving `endpoint` / `auth_endpoint` (the
 /// normalized request values, None = left out). The Barbican
@@ -113,6 +108,9 @@ impl Resolve<WriteArgs> for CreateSecretProvider {
       kind = ?self.kind,
       endpoint = self.endpoint,
       auth_endpoint = self.auth_endpoint,
+      namespace = self.namespace,
+      kv_mount = self.kv_mount,
+      approle_mount = self.approle_mount,
       inline_credential = self.credential.is_some(),
       encryption_key = super::span::id(&self.encryption_key),
       token_path = self.token_path,
@@ -177,6 +175,17 @@ impl Resolve<WriteArgs> for CreateSecretProvider {
       auth_endpoint.as_deref(),
       credential_id.as_deref(),
     )?;
+    validate_vault_settings(
+      matches!(self.kind, SecretProviderKind::Vault),
+      [
+        ("namespace", self.namespace.as_deref()),
+        ("kv_mount", self.kv_mount.as_deref()),
+        ("approle_mount", self.approle_mount.as_deref()),
+      ],
+    )?;
+    let namespace = vault_setting(self.namespace);
+    let kv_mount = vault_setting(self.kv_mount);
+    let approle_mount = vault_setting(self.approle_mount);
     // A Cicada credential is parsed for its auth mode before
     // anything reaches the remote, and stored canonical.
     let credential = match credential {
@@ -216,6 +225,9 @@ impl Resolve<WriteArgs> for CreateSecretProvider {
       endpoint: endpoint.clone(),
       auth_endpoint: auth_endpoint.clone(),
       credential_id: credential_id.clone(),
+      namespace: namespace.clone(),
+      kv_mount: kv_mount.clone(),
+      approle_mount: approle_mount.clone(),
       credential_set: false,
       encryption_key: None,
       token_path: token_path.clone(),
@@ -260,6 +272,9 @@ impl Resolve<WriteArgs> for CreateSecretProvider {
         endpoint,
         auth_endpoint,
         credential_id,
+        namespace,
+        kv_mount,
+        approle_mount,
         token_path,
         encryption_key,
         credential,
@@ -282,6 +297,9 @@ impl Resolve<WriteArgs> for UpdateSecretProvider {
       name = self.name,
       endpoint = self.endpoint,
       auth_endpoint = self.auth_endpoint,
+      namespace = self.namespace,
+      kv_mount = self.kv_mount,
+      approle_mount = self.approle_mount,
       credential_updated = self.credential.is_some(),
       encryption_key = super::span::id(&self.encryption_key),
       token_path = self.token_path,
@@ -312,6 +330,18 @@ impl Resolve<WriteArgs> for UpdateSecretProvider {
         .status_code(StatusCode::BAD_REQUEST),
       );
     }
+    // A Vault setting is a plain update: it changes where on the
+    // same Vault the provider reads (its namespace, mounts), never
+    // which server the stored credential goes to, so it needs no
+    // credential again. "" clears one, as for `credential_id`.
+    validate_vault_settings(
+      matches!(provider.kind, SecretProviderKind::Vault),
+      [
+        ("namespace", self.namespace.as_deref()),
+        ("kv_mount", self.kv_mount.as_deref()),
+        ("approle_mount", self.approle_mount.as_deref()),
+      ],
+    )?;
     let credential = trimmed(self.credential.take());
     self.endpoint = trimmed(self.endpoint);
     self.auth_endpoint = trimmed(self.auth_endpoint);
@@ -330,11 +360,13 @@ impl Resolve<WriteArgs> for UpdateSecretProvider {
       .is_some_and(|id| id.trim().is_empty());
     self.credential_id = trimmed(self.credential_id);
     self.token_path = trimmed(self.token_path);
-    ensure_host_path_allowed(
+    ensure_host_paths_allowed(
       client,
-      "token_path",
-      self.token_path.as_deref(),
-      provider.token_path.as_deref(),
+      &[(
+        "token_path",
+        self.token_path.as_deref(),
+        provider.token_path.as_deref(),
+      )],
     )?;
     if credential.is_some() && self.token_path.is_some() {
       return Err(
@@ -345,22 +377,26 @@ impl Resolve<WriteArgs> for UpdateSecretProvider {
     // A plain admin's `token_path` can only be the stored one (the
     // host path gate above): that does not enter the credential.
     let reentered = credential.is_some()
-      || (is_super_admin(client) && self.token_path.is_some());
+      || (client.is_super_admin_user() && self.token_path.is_some());
     ensure_repoint_allowed(
       &provider,
       self.endpoint.as_deref(),
       self.auth_endpoint.as_deref(),
       reentered,
     )?;
-    // Validate the merged config, so the update cannot blank
-    // fields into a combination create would reject (clearing the
-    // credential id on Barbican, which requires one, fails here).
-    let merged_id = merged_credential_id(
+    // The Cicada credential id rules, planned on this read and
+    // checked again on the locked row.
+    let mut plan = CicadaCredentialPlan::new(
+      matches!(provider.kind, SecretProviderKind::Cicada),
       provider.credential_id.as_deref(),
       self.credential_id.as_deref(),
       clear_credential_id,
-    )
-    .map(str::to_string);
+      reentered,
+      self.endpoint.as_deref(),
+    )?;
+    // Validate the merged config, so the update cannot blank
+    // fields into a combination create would reject (clearing the
+    // credential id on Barbican, which requires one, fails here).
     validate_kind_config(
       provider.kind,
       self.endpoint.as_deref().unwrap_or(&provider.endpoint),
@@ -368,32 +404,11 @@ impl Resolve<WriteArgs> for UpdateSecretProvider {
         .auth_endpoint
         .as_deref()
         .or(provider.auth_endpoint.as_deref()),
-      merged_id.as_deref(),
+      plan.merged_id(),
     )?;
-    let cicada_kind =
-      matches!(provider.kind, SecretProviderKind::Cicada);
-    let credential_id_changed = cicada_kind
-      && credential_id_moved(
-        provider.credential_id.as_deref(),
-        self.credential_id.as_deref(),
-        clear_credential_id,
-      );
-    ensure_credential_id_reentered(credential_id_changed, reentered)?;
-    // An inline Cicada credential is parsed against the merged
-    // credential id (the auth mode), and stored canonical. The locked
-    // row must still merge to that id.
-    let validated_credential_id =
-      (cicada_kind && reentered).then(|| merged_id.clone());
-    let credential = match credential {
-      Some(credential) if cicada_kind => Some(
-        canonical_cicada_credential(
-          merged_id.as_deref(),
-          &credential,
-        )?
-        .to_string(),
-      ),
-      credential => credential,
-    };
+    let credential = credential
+      .map(|credential| plan.stored_credential(credential))
+      .transpose()?;
     let encryption_key = self.encryption_key.take();
     if encryption_key.is_some() && credential.is_none() {
       return Err(
@@ -405,25 +420,12 @@ impl Resolve<WriteArgs> for UpdateSecretProvider {
       );
     }
     // A Cicada provider moving to another endpoint or credential is
-    // verified like at create (another Core, and the credential
-    // authenticates there), before anything is stored. Whenever the
-    // probe fires, the rules above guarantee the request carries the
-    // credential (inline, or a super admin's token_path): a stored
-    // credential is never probed against a new endpoint.
-    let mut probed_endpoint = None;
-    if cicada_kind
-      && (endpoint_moved(
-        self.endpoint.as_deref(),
-        Some(&provider.endpoint),
-      ) || reentered
-        || credential_id_changed)
-    {
-      let endpoint =
-        self.endpoint.clone().unwrap_or(provider.endpoint.clone());
+    // verified like at create, before anything is stored.
+    if let Some(endpoint) = plan.probe_endpoint(&provider.endpoint) {
       cicada::warn_http(
         &format!("Cicada secret provider '{}'", provider.name),
         &endpoint,
-        merged_id.as_deref(),
+        plan.merged_id(),
         "secret values",
       );
       // A re-sent token file replaces the stored inline credential.
@@ -433,7 +435,7 @@ impl Resolve<WriteArgs> for UpdateSecretProvider {
       let candidate = SecretProviderRecord {
         id: SecretProviderId(String::new()),
         endpoint,
-        credential_id: merged_id.clone(),
+        credential_id: plan.merged_id().map(str::to_string),
         credential_set,
         token_path: self
           .token_path
@@ -444,7 +446,6 @@ impl Resolve<WriteArgs> for UpdateSecretProvider {
       // Inline, or the (new) token file the candidate names.
       let credential =
         credential.clone().map(secrecy::SecretString::from);
-      probed_endpoint = Some(candidate.endpoint.clone());
       probe_provider(&candidate, credential)
         .await
         .map_err(|e| {
@@ -466,11 +467,10 @@ impl Resolve<WriteArgs> for UpdateSecretProvider {
       None if self.token_path.is_some() => UpdateCredential::File,
       None => UpdateCredential::Keep,
     };
-    let (endpoint, auth_endpoint, token_path, credential_id) = (
+    let (endpoint, auth_endpoint, token_path) = (
       self.endpoint.clone(),
       self.auth_endpoint.clone(),
       self.token_path.clone(),
-      self.credential_id.clone(),
     );
     let updated = query::secret_provider::update_secret_provider(
       self,
@@ -479,11 +479,13 @@ impl Resolve<WriteArgs> for UpdateSecretProvider {
       // Decisive: the gates comparing with the stored values, again
       // on the locked row.
       |stored| {
-        ensure_host_path_allowed(
+        ensure_host_paths_allowed(
           client,
-          "token_path",
-          token_path.as_deref(),
-          stored.token_path.as_deref(),
+          &[(
+            "token_path",
+            token_path.as_deref(),
+            stored.token_path.as_deref(),
+          )],
         )?;
         ensure_repoint_allowed(
           stored,
@@ -491,23 +493,10 @@ impl Resolve<WriteArgs> for UpdateSecretProvider {
           auth_endpoint.as_deref(),
           reentered,
         )?;
-        if cicada_kind {
-          ensure_cicada_identity_unchanged(
-            stored.credential_id.as_deref(),
-            &stored.endpoint,
-            &CicadaIdentityUpdate {
-              credential_id: credential_id.as_deref(),
-              clear_credential_id,
-              reentered,
-              validated_credential_id: validated_credential_id
-                .as_ref()
-                .map(|validated| validated.as_deref()),
-              probed_endpoint: probed_endpoint.as_deref(),
-              endpoint: endpoint.as_deref(),
-            },
-          )?;
-        }
-        Ok(())
+        plan.ensure_unchanged(
+          stored.credential_id.as_deref(),
+          &stored.endpoint,
+        )
       },
     )
     .await?;
@@ -535,20 +524,7 @@ impl Resolve<WriteArgs> for UpdateSecretProviderEncryptionKey {
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
-    let provider =
-      query::secret_provider::get_secret_provider(&self.id.0).await?;
-    // Nothing stored to move: token_path providers no-op.
-    if !provider.credential_set {
-      return Ok(provider);
-    }
-    // Read from the database, like at create: the process key map
-    // still serves a key archived on another instance (400).
-    let to =
-      credential_encryption_key(Some(self.encryption_key), None)
-        .await?;
-    // Only the wrapped data key is re-encrypted, under the new key.
-    move_provider_credential(provider, Some(&to)).await?;
-    query::secret_provider::get_secret_provider(&self.id.0).await
+    move_credential_to(&self.id.0, self.encryption_key).await
   }
 }
 
@@ -568,12 +544,7 @@ impl Resolve<WriteArgs> for RotateSecretProviderEnvelopeKey {
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
-    let provider =
-      query::secret_provider::get_secret_provider(&self.id.0).await?;
-    // A fresh data key under the same key (nothing stored:
-    // token_path providers no-op).
-    move_provider_credential(provider, None).await?;
-    query::secret_provider::get_secret_provider(&self.id.0).await
+    rotate_credential_envelope(&self.id.0).await
   }
 }
 
@@ -599,10 +570,13 @@ impl Resolve<WriteArgs> for TestSecretProvider {
     // remote side may have been fixed since.
     cicada::clear_backoff(&provider.id.0);
     probe_provider(&provider, None).await.map_err(|e| {
-      e.error.context(format!(
-        "Secret provider '{}' verification failed",
-        provider.name
-      ))
+      test_failed(
+        e,
+        format!(
+          "Secret provider '{}' verification failed",
+          provider.name
+        ),
+      )
     })?;
     Ok(TestSecretProviderResponse {})
   }
@@ -651,8 +625,15 @@ impl Resolve<WriteArgs> for BatchDeleteSecretProviders {
     for id in &self.ids {
       invalidate_provider_mappings(id).await;
     }
-    query::secret_provider::batch_delete_secret_providers(self.ids)
-      .await
+    let mut deleted =
+      query::secret_provider::batch_delete_secret_providers(
+        self.ids.clone(),
+      )
+      .await?;
+    in_request_order(&mut deleted, &self.ids, |provider| {
+      &provider.id
+    });
+    Ok(deleted)
   }
 }
 
@@ -697,12 +678,16 @@ impl Resolve<WriteArgs> for BatchRestoreSecretProviders {
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
-    let restored = restore_all_in_tx(self.ids, |tx, id| {
-      Box::pin(query::secret_provider::restore_secret_provider_on(
-        tx, id,
-      ))
-    })
-    .await?;
+    let mut restored =
+      restore_all_in_tx(self.ids.clone(), |tx, id| {
+        Box::pin(query::secret_provider::restore_secret_provider_on(
+          tx, id,
+        ))
+      })
+      .await?;
+    in_request_order(&mut restored, &self.ids, |provider| {
+      &provider.id
+    });
     // The configs may have been edited while archived. After the
     // commit: an invalidation for a restore that then rolls back
     // would be harmless but pointless.

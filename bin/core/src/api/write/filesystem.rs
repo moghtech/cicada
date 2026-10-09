@@ -12,6 +12,7 @@ use cicada_client::{
       FilesystemProviderId, FilesystemProviderKind,
       FilesystemProviderRecord,
     },
+    typeid::ResourceId as _,
   },
 };
 use mogh_error::anyhow::anyhow;
@@ -19,43 +20,38 @@ use mogh_error::{AddStatusCode, AddStatusCodeError};
 use mogh_resolver::Resolve;
 
 use crate::{
-  api::write::{WriteArgs, restore_all_in_tx, trimmed},
+  api::write::{
+    WriteArgs, in_request_order, provider_rules, restore_all_in_tx,
+    trimmed,
+  },
   auth::middleware::Client,
-  db::query::{
-    self, filesystem::SourceChange, filesystem_source::Source,
+  db::{
+    query::{
+      self, filesystem::SourceChange, filesystem_source::Source,
+    },
+    sql::id_uuid,
   },
   filesystem_providers::{
     cicada, git, sync_filesystem, sync_locks, validate_subpath,
   },
   names::validate_filesystem_name,
   permission::{
-    ensure_client_filesystem_permission, filter_permitted, purge_mode,
+    client_filesystem_access, ensure_client_filesystem_permission,
+    purge_mode,
   },
   ws::events::AccessChange,
 };
 
-/// The source's provider, which must be active to source from.
+/// The source's provider, which must be active to source from (see
+/// [provider_rules::active_provider]).
 async fn active_provider(
   provider: &FilesystemProviderId,
 ) -> mogh_error::Result<FilesystemProviderRecord> {
-  let provider =
-    query::filesystem_provider::get_filesystem_provider(&provider.0)
-      .await
-      .map_err(|e| {
-        e.error.context("Source filesystem provider not found")
-      })
-      .status_code(StatusCode::BAD_REQUEST)?;
-  if provider.archived.is_some() {
-    return Err(
-      anyhow!(
-        "Filesystem provider '{}' is archived. \
-        Restore it before sourcing filesystems from it.",
-        provider.name
-      )
-      .status_code(StatusCode::BAD_REQUEST),
-    );
-  }
-  Ok(provider)
+  provider_rules::active_provider(
+    &provider.0,
+    "sourcing filesystems from it",
+  )
+  .await
 }
 
 /// Normalize a merged source's fields by its provider's kind.
@@ -309,7 +305,7 @@ impl Resolve<WriteArgs> for CreateFilesystem {
     }
     // A group of its name reads it (implied access): after the first
     // sync, so its devices find the files in place.
-    AccessChange::implied_moved(vec![created.name.clone()]).await;
+    AccessChange::implied_moved(vec![created.name.clone()]);
     Ok(written(created))
   }
 }
@@ -579,8 +575,11 @@ impl Resolve<WriteArgs> for UpdateFilesystem {
         updated
       }
     };
+    // Committed (the update, a source change's resync): announced
+    // even when the rotation below fails.
+    super::committed();
     if let Some(access) = access {
-      access.publish_with(vec![updated.name.clone()]).await;
+      access.publish_with(vec![updated.name.clone()]);
     }
     // Setting the filesystem-wide encryption key — even to its
     // current value — rotates every node still on another key,
@@ -626,11 +625,17 @@ impl Resolve<WriteArgs> for RefreshFilesystem {
     client.admin_only()?;
     let filesystem =
       query::filesystem::get_filesystem(self.id.0.clone()).await?;
+    // The sync's status is kept: a filesystem without a source is
+    // the request's (400), a credential under a key awaiting
+    // initialization a 409, not a 500 like a failure of Core's.
     sync_filesystem(&filesystem.id).await.map_err(|e| {
-      e.error.context(format!(
-        "Filesystem '{}' refresh failed",
-        filesystem.name
-      ))
+      let status = e.status;
+      e.error
+        .context(format!(
+          "Filesystem '{}' refresh failed",
+          filesystem.name
+        ))
+        .status_code(status)
     })?;
     query::filesystem::get_filesystem(self.id.0)
       .await
@@ -709,12 +714,14 @@ impl Resolve<WriteArgs> for BatchDeleteFilesystems {
     // else they are left out like the ids the client may not write
     // (see purge_mode).
     let deleted = query::filesystem::batch_delete_filesystems_with(
-      ids,
+      ids.clone(),
       purge_mode(client, true),
     )
     .await?;
     collect_source_caches(&deleted);
-    Ok(all_written(deleted))
+    let mut deleted = all_written(deleted);
+    in_request_order(&mut deleted, &ids, |filesystem| &filesystem.id);
+    Ok(deleted)
   }
 }
 
@@ -743,7 +750,7 @@ impl Resolve<WriteArgs> for RestoreFilesystem {
       query::filesystem::restore_filesystem(self.id).await?;
     // A group of its name reads it again (implied access), under
     // its restored name.
-    AccessChange::implied_moved(vec![restored.name.clone()]).await;
+    AccessChange::implied_moved(vec![restored.name.clone()]);
     Ok(written(restored))
   }
 }
@@ -764,7 +771,7 @@ impl Resolve<WriteArgs> for BatchRestoreFilesystems {
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     let ids = permitted_filesystem_ids(client, self.ids).await?;
-    let restored = restore_all_in_tx(ids, |tx, id| {
+    let restored = restore_all_in_tx(ids.clone(), |tx, id| {
       Box::pin(query::filesystem::restore_filesystem_on(tx, id))
     })
     .await?;
@@ -773,9 +780,12 @@ impl Resolve<WriteArgs> for BatchRestoreFilesystems {
         .iter()
         .map(|filesystem| filesystem.name.clone())
         .collect(),
-    )
-    .await;
-    Ok(all_written(restored))
+    );
+    let mut restored = all_written(restored);
+    in_request_order(&mut restored, &ids, |filesystem| {
+      &filesystem.id
+    });
+    Ok(restored)
   }
 }
 
@@ -795,16 +805,23 @@ fn all_written(
 }
 
 /// The filesystem ids (request order kept) the client can write,
-/// for the batch delete / restore: unpermitted ids are filtered
-/// out, see [filter_permitted].
+/// for the batch delete / restore: the client's access resolved
+/// once for the batch, the ids it may not write dropped (the batch
+/// rule: only permission failures are skipped), a malformed id
+/// refused (400) as the single request would.
 async fn permitted_filesystem_ids(
   client: &Client,
   ids: Vec<FilesystemId>,
 ) -> mogh_error::Result<Vec<FilesystemId>> {
-  filter_permitted(ids, |id| async move {
-    ensure_client_filesystem_permission(client, id.clone(), true)
-      .await?;
-    Ok(id)
-  })
-  .await
+  let access = client_filesystem_access(client).await?;
+  let mut permitted = Vec::with_capacity(ids.len());
+  for id in ids {
+    // The granted ids are canonical: an id is checked as it decodes
+    // (see same_id).
+    let canonical = FilesystemId::from_u128(id_uuid(&id)?.as_u128());
+    if access.can_write(&canonical) {
+      permitted.push(id);
+    }
+  }
+  Ok(permitted)
 }

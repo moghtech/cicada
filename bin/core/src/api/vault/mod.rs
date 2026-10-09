@@ -36,7 +36,7 @@
 use std::{
   collections::HashMap,
   net::IpAddr,
-  sync::{LazyLock, Mutex},
+  sync::{Arc, LazyLock, Mutex},
   time::{Duration, Instant},
 };
 
@@ -52,24 +52,29 @@ use mogh_auth_server::{
   AuthImpl as _, RequestAuthentication,
   middleware::check_cidr_whitelist, request_ip::RequestIp,
 };
-use mogh_error::AddStatusCode as _;
 use mogh_error::anyhow::{Context as _, anyhow};
+use mogh_error::{AddStatusCode as _, AddStatusCodeError as _};
 use mogh_rate_limit::WithFailureRateLimit as _;
 use serde::Deserialize;
 use serde_json::json;
 use sha2::Digest as _;
 use ulid::Ulid;
 
-use crate::{
-  auth::{
-    CicadaAuthImpl,
-    middleware::{Authenticated, Client, get_client_from_auth},
-    token::{
-      TOKEN_PREFIX, TokenSession, mint_api_token, renew_api_token,
-      resolve_api_token, revoke_api_token,
-    },
+use cicada_client::entities::{
+  ClientType,
+  api_token::ApiTokenId,
+  log::{LogOperation, LogTargetKind},
+  typeid::ResourceId as _,
+};
+
+use crate::audit::{AuditActor, AuditTarget, record_actor};
+use crate::auth::{
+  CicadaAuthImpl,
+  middleware::{Authenticated, Client, get_client_from_auth},
+  token::{
+    MintedToken, TOKEN_PREFIX, TokenSession, mint_api_token,
+    renew_api_token, resolve_api_token, revoke_api_token,
   },
-  db::query::user::get_user_entity,
 };
 
 mod jwt;
@@ -88,7 +93,7 @@ pub const MOUNT: &str = "secret";
 pub fn router() -> Router {
   // sys/health and sys/seal-status are unauthenticated, like on
   // Vault itself (load balancer health checks, `vault status`).
-  Router::new()
+  let unauthenticated = Router::new()
     .route("/sys/health", get(sys_health))
     .route("/sys/seal-status", get(sys_seal_status))
     .route("/sys/leader", get(sys_leader))
@@ -102,7 +107,8 @@ pub fn router() -> Router {
     .route(
       "/auth/jwt/login",
       axum::routing::post(jwt::login).put(jwt::login),
-    )
+    );
+  hiding_server_errors(unauthenticated)
     .merge(
       Router::new()
         .route("/sys/internal/ui/mounts/{*path}", get(sys_mount))
@@ -177,10 +183,98 @@ pub(crate) fn respond_with_warnings(
   .into_response()
 }
 
+/// `router` (the routes answering without a token: the logins,
+/// sys/*) answering a server error (5xx) with its top-level message
+/// alone, its causes only in Core's log (target `mogh_error`), as the
+/// auth router's logins and the supporter api answer (L1-6:
+/// mogh_error's hide_server_error_details, in Message mode): a cause
+/// can name internals (a database error under a JWT login's user
+/// lookup), while the top-level message is Core's own or meant for
+/// the caller (a 503 "error validating token: ..."). The body stays
+/// in Vault's dialect ([in_vault_dialect]). The token routes keep
+/// their details, as the auth router's management api does: their
+/// middleware refuses with Vault's bare "permission denied" before
+/// anything else runs.
+fn hiding_server_errors(router: Router) -> Router {
+  router
+    .layer(mogh_error::hide_server_error_details(
+      mogh_error::ServerErrorDetail::Message,
+    ))
+    .layer(axum::middleware::map_response(in_vault_dialect))
+}
+
+/// The most of a hidden server error's body [in_vault_dialect]
+/// reads: the hiding layer wrote one message.
+const HIDDEN_ERROR_BODY_BYTES: usize = 64 * 1024;
+
+/// A server error the hiding layer rewrote (mogh's
+/// `{ "error", "trace": [] }`) in Vault's `{ "errors": [...] }`,
+/// which Vault clients read, with its message; anything unreadable
+/// as the status' reason.
+async fn in_vault_dialect(res: Response) -> Response {
+  if !res.status().is_server_error() {
+    return res;
+  }
+  let (parts, body) = res.into_parts();
+  let message = axum::body::to_bytes(body, HIDDEN_ERROR_BODY_BYTES)
+    .await
+    .ok()
+    .and_then(|body| {
+      mogh_error::try_deserialize_serror_bytes(&body).ok()
+    })
+    .map(|serror| serror.error)
+    .unwrap_or_else(|| {
+      parts
+        .status
+        .canonical_reason()
+        .unwrap_or("Server Error")
+        .to_string()
+    });
+  let mut res =
+    VaultError::new(parts.status, message).into_response();
+  // The full error stays for the outer layers, as the hiding layer
+  // left it.
+  *res.extensions_mut() = parts.extensions;
+  res
+}
+
 /// A Vault dialect error: `{"errors": [...]}` with the status.
 pub(crate) struct VaultError {
   status: StatusCode,
   errors: Vec<String>,
+  /// The error a server error (5xx) came from, whole, for the
+  /// response's [mogh_error::ServerError] extension (as a
+  /// [mogh_error::Error] response carries it): the detail hiding of
+  /// [hiding_server_errors] keeps its top-level message and logs the
+  /// rest. None for an error given as its message.
+  error: Option<Arc<mogh_error::anyhow::Error>>,
+}
+
+/// Refuses (403, before anything about the request is counted) a
+/// Vault login a web browser sent from another site, by the auth
+/// server's rule for its token exchanges
+/// ([is_cross_site_browser_request](mogh_auth_server::middleware::is_cross_site_browser_request):
+/// `Sec-Fetch-Site` other than `same-origin` / `none`, else an
+/// `Origin` which isn't Core's). The logins take a body of any
+/// content type ("Vault clients do not send a json content type"),
+/// so any page can have its visitors post a made up role or jwt
+/// with a `no-cors` fetch: counted on the limiter guarding every
+/// request of Cicada, that would get everybody behind the visitors'
+/// ip refused. Vault CLIs and agents send neither header.
+pub(crate) fn refuse_cross_site_login(
+  headers: &HeaderMap,
+) -> Result<(), VaultError> {
+  if mogh_auth_server::middleware::is_cross_site_browser_request(
+    &CicadaAuthImpl,
+    headers,
+  ) {
+    return Err(VaultError::new(
+      StatusCode::FORBIDDEN,
+      "a web browser sent this login from another site: Vault \
+      logins are refused to web pages of other sites",
+    ));
+  }
+  Ok(())
 }
 
 impl VaultError {
@@ -191,6 +285,7 @@ impl VaultError {
     VaultError {
       status,
       errors: vec![message.into()],
+      error: None,
     }
   }
 
@@ -199,6 +294,7 @@ impl VaultError {
     VaultError {
       status: StatusCode::NOT_FOUND,
       errors: Vec::new(),
+      error: None,
     }
   }
 
@@ -215,14 +311,71 @@ impl From<mogh_error::Error> for VaultError {
     VaultError {
       status: e.status,
       errors: vec![crate::audit::error_text(&e.error)],
+      error: Some(Arc::new(e.error)),
     }
   }
 }
 
 impl IntoResponse for VaultError {
   fn into_response(self) -> Response {
-    (self.status, Json(json!({ "errors": self.errors })))
-      .into_response()
+    // A server error's whole error (its message, when given as
+    // one), where the hiding layer finds it.
+    let error = self.status.is_server_error().then(|| {
+      self.error.unwrap_or_else(|| {
+        Arc::new(anyhow!("{}", self.errors.join("; ")))
+      })
+    });
+    let mut res =
+      (self.status, Json(json!({ "errors": self.errors })))
+        .into_response();
+    if let Some(error) = error {
+      res.extensions_mut().insert(mogh_error::ServerError(error));
+    }
+    res
+  }
+}
+
+/// [Path] answering its rejection (a path that isn't valid UTF-8
+/// once percent-decoded) in the Vault dialect, `{"errors": [...]}`
+/// with 400, like every other Vault error, rather than axum's plain
+/// text a Vault client can't read. The message never repeats the
+/// path.
+pub(crate) struct VaultPath(pub String);
+
+impl<S: Send + Sync> axum::extract::FromRequestParts<S>
+  for VaultPath
+{
+  type Rejection = VaultError;
+
+  async fn from_request_parts(
+    parts: &mut axum::http::request::Parts,
+    state: &S,
+  ) -> Result<Self, Self::Rejection> {
+    Path::<String>::from_request_parts(parts, state)
+      .await
+      .map(|Path(path)| VaultPath(path))
+      .map_err(|_| VaultError::bad_request("invalid path"))
+  }
+}
+
+/// [axum::extract::Query] answering its rejection (`?version=abc`)
+/// in the Vault dialect, like [VaultPath]. The message names the
+/// parameter, never its value.
+pub(crate) struct VaultQuery<T>(pub T);
+
+impl<S: Send + Sync, T: serde::de::DeserializeOwned>
+  axum::extract::FromRequestParts<S> for VaultQuery<T>
+{
+  type Rejection = VaultError;
+
+  async fn from_request_parts(
+    parts: &mut axum::http::request::Parts,
+    state: &S,
+  ) -> Result<Self, Self::Rejection> {
+    axum::extract::Query::<T>::from_request_parts(parts, state)
+      .await
+      .map(|axum::extract::Query(query)| VaultQuery(query))
+      .map_err(|e| VaultError::bad_request(e.body_text()))
   }
 }
 
@@ -388,10 +541,12 @@ async fn static_credential_client(
     let key = crate::db::query::api_key::find_api_key(key).await?;
     crate::auth::api_key::verify_status(&key)?;
     check_cidr_whitelist(ip, &key.cidr_whitelist)?;
-    let user = get_user_entity(key.user.0).await?;
+    let user =
+      crate::auth::middleware::authenticated_user(&key.user.0)
+        .await?;
     check_cidr_whitelist(ip, &user.cidr_whitelist)?;
     if !user.enabled {
-      return Err(anyhow!("User is disabled").into());
+      return Err(crate::auth::middleware::user_not_enabled());
     }
     return Ok(Client::User(user));
   }
@@ -425,11 +580,13 @@ fn split_token(token: &str) -> mogh_error::Result<(String, String)> {
     let (key, secret) = token.split_at(split + 2);
     return Ok((key.to_string(), secret.to_string()));
   }
+  // A 401, which counts against the ip like any other malformed
+  // credential (a 5xx would not count since mogh_rate_limit 3).
   Err(
     anyhow!(
       "X-Vault-Token must be a cicada api key as '<key>:<secret>'"
     )
-    .into(),
+    .status_code(StatusCode::UNAUTHORIZED),
   )
 }
 
@@ -488,7 +645,7 @@ async fn sys_leader() -> Response {
 /// Mount discovery: `vault kv` subcommands call this to learn the
 /// mount is KV v2 before building `data/` / `metadata/` paths.
 async fn sys_mount(
-  Path(path): Path<String>,
+  VaultPath(path): VaultPath,
 ) -> Result<Response, VaultError> {
   let path = path.trim_matches('/');
   if path != MOUNT && !path.starts_with(&format!("{MOUNT}/")) {
@@ -554,10 +711,12 @@ struct ApproleLoginBody {
 /// expiring, revocable token.
 async fn approle_login(
   RequestIp(ip): RequestIp,
+  headers: HeaderMap,
   // Bytes, not Json: Vault clients do not send a json content
   // type header.
   body: axum::body::Bytes,
 ) -> Result<Response, VaultError> {
+  refuse_cross_site_login(&headers)?;
   let body: ApproleLoginBody = serde_json::from_slice(&body)
     .map_err(|_| {
       VaultError::bad_request("unable to parse request body")
@@ -588,6 +747,7 @@ async fn approle_login(
       VaultError::bad_request("invalid role or secret ID")
     }
   })?;
+  record_approle_login(ip, &minted);
   let lease =
     (minted.expires - chrono::Utc::now()).num_seconds().max(0);
   Ok(respond_auth(json!({
@@ -604,6 +764,77 @@ async fn approle_login(
     "orphan": true,
     "num_uses": 0,
   })))
+}
+
+/// Records a granted AppRole login like every other login (one
+/// `Login` per session or token granted): by the key's user,
+/// targeting the api key it came through (as a provider or issuer
+/// login targets those), stamped with when the token expires. The
+/// native `CreateApiToken` is recorded too (a `Create`, by the
+/// write dispatch), so the moment and ip a key minted a credential
+/// reach the trail either way. Refused logins are not recorded
+/// (Core's logs and rate limiting cover them), like the others.
+fn record_approle_login(ip: IpAddr, minted: &MintedToken) {
+  let Ok(id) = minted.user.id.to_u128() else {
+    // An authenticated user always carries a well formed id.
+    error!("Invalid user id recording an AppRole login");
+    return;
+  };
+  record_actor(
+    LogOperation::Login,
+    "VaultAppRoleLogin",
+    AuditActor {
+      kind: ClientType::User,
+      id: uuid::Uuid::from_u128(id),
+      name: Some(minted.user.username.clone()),
+    },
+    ip,
+    AuditTarget::id(LogTargetKind::ApiKey, &minted.api_key)
+      .into_iter()
+      .collect(),
+    None,
+    Some(minted.expires),
+  );
+}
+
+/// The api token a token self operation acts on, as its record's
+/// target: the token the request presented, none for a static key
+/// or a session jwt (whose operation is refused).
+fn presented_token_target(
+  session: &VaultSession,
+) -> Option<AuditTarget> {
+  match session {
+    VaultSession::ApiToken(session) => AuditTarget::id(
+      LogTargetKind::ApiToken,
+      &ApiTokenId::from_u128(session.id.as_u128()),
+    ),
+    VaultSession::Static | VaultSession::Jwt { .. } => None,
+  }
+}
+
+/// Records a token self operation (renew-self / revoke-self) like
+/// its native counterpart's write (`RenewApiToken` /
+/// `RevokeApiToken`), succeeded or refused, the refusal's message
+/// kept.
+fn record_token_self(
+  operation: LogOperation,
+  method: &'static str,
+  client: &Client,
+  ip: IpAddr,
+  target: Option<AuditTarget>,
+  error: Option<&VaultError>,
+) {
+  let error = error.map(|e| {
+    anyhow!("{}", e.errors.join("; ")).status_code(e.status)
+  });
+  crate::audit::record(
+    operation,
+    method,
+    client,
+    ip,
+    target.into_iter().collect(),
+    error.as_ref(),
+  );
 }
 
 #[derive(Default, Deserialize)]
@@ -644,11 +875,32 @@ fn increment_seconds(
 
 /// Extends the presented token's lease (default ttl when no
 /// increment given), capped at its hard max — after which the
-/// client re-authenticates through AppRole login.
+/// client re-authenticates through AppRole login. Recorded like
+/// the native `RenewApiToken` (an `Update`, `VaultRenewApiToken`).
 async fn renew_self(
+  Extension(client): Extension<Client>,
   Extension(session): Extension<VaultSession>,
+  RequestIp(ip): RequestIp,
   headers: HeaderMap,
   body: axum::body::Bytes,
+) -> Result<Response, VaultError> {
+  let target = presented_token_target(&session);
+  let res = renew_presented_token(session, &headers, &body).await;
+  record_token_self(
+    LogOperation::Update,
+    "VaultRenewApiToken",
+    &client,
+    ip,
+    target,
+    res.as_ref().err(),
+  );
+  res
+}
+
+async fn renew_presented_token(
+  session: VaultSession,
+  headers: &HeaderMap,
+  body: &[u8],
 ) -> Result<Response, VaultError> {
   let session = match session {
     VaultSession::ApiToken(session) => session,
@@ -669,13 +921,13 @@ async fn renew_self(
   // Bytes, not Json: Vault clients do not send a json content
   // type header, and `bao token renew` sends no body at all.
   let body: RenewSelfBody =
-    serde_json::from_slice(&body).unwrap_or_default();
+    serde_json::from_slice(body).unwrap_or_default();
   let expires =
     renew_api_token(&session, increment_seconds(body.increment))
       .await?;
   let lease = (expires - chrono::Utc::now()).num_seconds().max(0);
   Ok(respond_auth(json!({
-    "client_token": presented_token(&headers),
+    "client_token": presented_token(headers),
     "accessor": "",
     "policies": ["default"],
     "token_policies": ["default"],
@@ -688,9 +940,32 @@ async fn renew_self(
   })))
 }
 
-/// Revokes the presented token immediately.
+/// Revokes the presented token immediately. Recorded like the
+/// native `RevokeApiToken` (a `Delete`, `VaultRevokeApiToken`),
+/// the token named before its row goes.
 async fn revoke_self(
+  Extension(client): Extension<Client>,
   Extension(session): Extension<VaultSession>,
+  RequestIp(ip): RequestIp,
+) -> Result<Response, VaultError> {
+  let mut targets = presented_token_target(&session)
+    .into_iter()
+    .collect::<Vec<_>>();
+  crate::audit::snapshot_names(&mut targets).await;
+  let res = revoke_presented_token(session).await;
+  record_token_self(
+    LogOperation::Delete,
+    "VaultRevokeApiToken",
+    &client,
+    ip,
+    targets.pop(),
+    res.as_ref().err(),
+  );
+  res
+}
+
+async fn revoke_presented_token(
+  session: VaultSession,
 ) -> Result<Response, VaultError> {
   let session = match session {
     VaultSession::ApiToken(session) => session,
@@ -781,6 +1056,89 @@ async fn lookup_self(
 mod tests {
   use super::*;
 
+  /// The routes answering without a token (the logins, sys/*) keep a
+  /// server error's causes to Core's log: their Vault dialect body
+  /// holds the top-level message alone (Core's own, or one meant for
+  /// the caller), and a server error built from no error its
+  /// status' reason. The token routes keep theirs whole.
+  #[tokio::test]
+  async fn unauthenticated_server_errors_hide_their_causes() {
+    use axum::{body::Body, routing::post};
+    use tower::ServiceExt as _;
+    async fn failing() -> Result<Response, VaultError> {
+      Err(
+        mogh_error::Error::from(
+          anyhow!("db.internal:5432 refused the connection")
+            .context("Failed to query database for user"),
+        )
+        .into(),
+      )
+    }
+    async fn unavailable() -> Result<Response, VaultError> {
+      Err(VaultError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "error validating token: the issuer's keys could not be \
+        fetched",
+      ))
+    }
+    async fn bare() -> StatusCode {
+      StatusCode::BAD_GATEWAY
+    }
+    let app = hiding_server_errors(
+      Router::new()
+        .route("/auth/jwt/login", post(failing))
+        .route("/sys/health", get(unavailable))
+        .route("/sys/leader", get(bare)),
+    )
+    .merge(Router::new().route("/secret/data/{*path}", get(failing)));
+    let answer = async |method: &str, path: &str| {
+      let response = app
+        .clone()
+        .oneshot(
+          axum::http::Request::builder()
+            .method(method)
+            .uri(path)
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+      let status = response.status();
+      let body = axum::body::to_bytes(response.into_body(), 1 << 16)
+        .await
+        .unwrap();
+      let body: serde_json::Value =
+        serde_json::from_slice(&body).unwrap();
+      (status, body)
+    };
+    assert_eq!(
+      answer("POST", "/auth/jwt/login").await,
+      (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        json!({ "errors": ["Failed to query database for user"] })
+      )
+    );
+    assert_eq!(
+      answer("GET", "/sys/health").await,
+      (
+        StatusCode::SERVICE_UNAVAILABLE,
+        json!({ "errors": [
+          "error validating token: the issuer's keys could not be fetched"
+        ] })
+      )
+    );
+    assert_eq!(
+      answer("GET", "/sys/leader").await,
+      (
+        StatusCode::BAD_GATEWAY,
+        json!({ "errors": ["Bad Gateway"] })
+      )
+    );
+    let (status, body) = answer("GET", "/secret/data/app/x").await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(body.to_string().contains("db.internal"), "{body}");
+  }
+
   #[test]
   fn tokens_split_on_colon_or_the_key_secret_boundary() {
     // The explicit `<key>:<secret>` form.
@@ -837,8 +1195,42 @@ mod test_suite {
     CreateUser, UpdateApiKey, UpdateUser,
   };
 
+  use cicada_client::entities::log::LogRecord;
+
   use super::*;
-  use crate::db::{query, tests::TEST_IP};
+  use crate::db::{query, sql::Page, tests::TEST_IP};
+
+  /// The user's audit records of `method`, once at least `count`
+  /// landed (recording runs on a spawned task), and a moment longer
+  /// so one too many would show.
+  async fn records_of(
+    user: uuid::Uuid,
+    method: &str,
+    count: usize,
+  ) -> Vec<LogRecord> {
+    let records = async || {
+      query::log::list_logs(
+        query::log::LogFilters {
+          actors: vec![user],
+          methods: vec![String::from(method)],
+          ..Default::default()
+        },
+        &[],
+        Page::ALL,
+        Default::default(),
+      )
+      .await
+      .unwrap()
+    };
+    for _ in 0..250 {
+      if records().await.len() >= count {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        return records().await;
+      }
+      tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("timed out waiting for {count} {method} record(s)");
+  }
 
   /// The Vault token auth: a static `key:secret` token resolves the
   /// key holder; a repeat presents from the bcrypt cache and still
@@ -1048,6 +1440,7 @@ mod test_suite {
     let approle = |ip: IpAddr, secret_id: &str| {
       approle_login(
         RequestIp(ip),
+        HeaderMap::new(),
         axum::body::Bytes::from(
           json!({"role_id": approle_key.key, "secret_id": secret_id})
             .to_string(),
@@ -1077,6 +1470,94 @@ mod test_suite {
       client_for_request(&minted, APPROLE_IP).await.unwrap();
     assert!(matches!(client, Client::User(u) if u.id.0 == user.id.0));
     assert!(matches!(session, VaultSession::ApiToken(_)));
+
+    // Recorded like every other login, one `Login` per token
+    // granted: by the key's user, targeting the api key, stamped
+    // with when the token expires. A second login's token then
+    // renews and revokes itself, recorded like the native
+    // RenewApiToken / RevokeApiToken (`Update` / `Delete` of the
+    // token, named before its row went).
+    let user_uuid = uuid::Uuid::from_u128(user.id.to_u128().unwrap());
+    let key_uuid =
+      uuid::Uuid::from_u128(approle_key.id.to_u128().unwrap());
+    let logins = records_of(user_uuid, "VaultAppRoleLogin", 1).await;
+    assert_eq!(logins.len(), 1, "{logins:?}");
+    assert_eq!(logins[0].operation, LogOperation::Login);
+    assert!(logins[0].login_expires_at.is_some());
+    assert!(logins[0].error.is_none());
+    let target = logins[0].target.as_ref().unwrap();
+    assert_eq!(target.kind, LogTargetKind::ApiKey);
+    assert_eq!(
+      target.id.as_deref().map(|id| {
+        uuid::Uuid::from_u128(
+          cicada_client::entities::typeid::decode_any(id).unwrap(),
+        )
+      }),
+      Some(key_uuid)
+    );
+    assert_eq!(target.name.as_deref(), Some("vault-approle-key"));
+    {
+      let Ok(response) = approle(APPROLE_IP, approle_secret).await
+      else {
+        panic!("a second approle login");
+      };
+      let body = axum::body::to_bytes(response.into_body(), 1 << 16)
+        .await
+        .unwrap();
+      let body: serde_json::Value =
+        serde_json::from_slice(&body).unwrap();
+      let mut headers = HeaderMap::new();
+      headers.insert(
+        "x-vault-token",
+        HeaderValue::from_str(
+          body["auth"]["client_token"].as_str().unwrap(),
+        )
+        .unwrap(),
+      );
+      let (client, session) =
+        client_for_request(&headers, APPROLE_IP).await.unwrap();
+      assert!(
+        renew_self(
+          Extension(client.clone()),
+          Extension(session.clone()),
+          RequestIp(APPROLE_IP),
+          headers.clone(),
+          axum::body::Bytes::new(),
+        )
+        .await
+        .is_ok()
+      );
+      assert!(
+        revoke_self(
+          Extension(client),
+          Extension(session),
+          RequestIp(APPROLE_IP)
+        )
+        .await
+        .is_ok()
+      );
+      assert_eq!(
+        records_of(user_uuid, "VaultAppRoleLogin", 2).await.len(),
+        2
+      );
+      for (method, operation) in [
+        ("VaultRenewApiToken", LogOperation::Update),
+        ("VaultRevokeApiToken", LogOperation::Delete),
+      ] {
+        let records = records_of(user_uuid, method, 1).await;
+        assert_eq!(records.len(), 1, "{method}: {records:?}");
+        assert_eq!(records[0].operation, operation, "{method}");
+        assert!(records[0].error.is_none(), "{method}");
+        let target = records[0].target.as_ref().unwrap();
+        assert_eq!(target.kind, LogTargetKind::ApiToken, "{method}");
+        assert_eq!(
+          target.name.as_deref(),
+          Some("approle login"),
+          "{method}"
+        );
+      }
+    }
+
     let vault_error =
       |result: Result<Response, VaultError>| match result {
         Ok(response) => {
@@ -1095,6 +1576,7 @@ mod test_suite {
       vault_error(
         approle_login(
           RequestIp(APPROLE_IP),
+          HeaderMap::new(),
           axum::body::Bytes::from("not json"),
         )
         .await
@@ -1104,6 +1586,67 @@ mod test_suite {
         vec![String::from("unable to parse request body")]
       )
     );
+    // A web page of another site having its visitors' browsers post
+    // logins (a `no-cors` fetch, a form): refused before anything is
+    // counted, so it can't lock everyone behind the visitors' ip out.
+    // By fetch metadata, and without it by the `Origin`.
+    {
+      const BROWSER_IP: IpAddr =
+        IpAddr::V4(Ipv4Addr::new(198, 51, 100, 12));
+      let cross_site = |name: &'static str, value: &str| {
+        let mut headers = HeaderMap::new();
+        headers.insert(name, HeaderValue::from_str(value).unwrap());
+        headers
+      };
+      for headers in [
+        cross_site("sec-fetch-site", "cross-site"),
+        cross_site("sec-fetch-site", "same-site"),
+        cross_site("origin", "https://evil.example"),
+      ] {
+        for attempt in 0..config.auth_rate_limit_max_attempts + 2 {
+          let (status, errors) = vault_error(
+            approle_login(
+              RequestIp(BROWSER_IP),
+              headers.clone(),
+              axum::body::Bytes::from(
+                json!({"role_id": approle_key.key, "secret_id": "x"})
+                  .to_string(),
+              ),
+            )
+            .await,
+          );
+          assert_eq!(status, StatusCode::FORBIDDEN, "{attempt}");
+          assert!(errors[0].contains("another site"), "{errors:?}");
+          let (status, _) = vault_error(
+            jwt::login(
+              RequestIp(BROWSER_IP),
+              headers.clone(),
+              axum::body::Bytes::from(r#"{"jwt":"a.b.c"}"#),
+            )
+            .await,
+          );
+          assert_eq!(status, StatusCode::FORBIDDEN, "{attempt}");
+        }
+      }
+      // The ip was never counted: its real login goes through, and
+      // so does one a page of Core itself sends.
+      assert!(approle(BROWSER_IP, approle_secret).await.is_ok());
+      assert!(
+        approle_login(
+          RequestIp(BROWSER_IP),
+          cross_site("sec-fetch-site", "same-origin"),
+          axum::body::Bytes::from(
+            json!({
+              "role_id": approle_key.key,
+              "secret_id": approle_secret,
+            })
+            .to_string(),
+          ),
+        )
+        .await
+        .is_ok()
+      );
+    }
     if !config.auth_rate_limit_disabled {
       const APPROLE_GUESSER: IpAddr =
         IpAddr::V4(Ipv4Addr::new(198, 51, 100, 8));
@@ -1267,7 +1810,7 @@ mod test_suite {
     .unwrap();
     refused(
       client_for_request(&headers, TEST_IP).await,
-      StatusCode::UNAUTHORIZED,
+      StatusCode::FORBIDDEN,
       "jwt, user disabled",
     );
     // A forged one is refused (cheaply: no bcrypt, no lookup).
@@ -1327,17 +1870,43 @@ mod test_suite {
     assert_eq!(body["data"]["renewable"], false);
     assert!(body["data"]["ttl"].as_i64().unwrap() > 0);
     assert_eq!(body["data"]["id"], jwt);
-    // Neither renewable nor revocable.
-    let (_, session) =
+    // Neither renewable nor revocable: both refusals recorded, with
+    // no token to target.
+    let (client, session) =
       client_for_request(&headers, TEST_IP).await.unwrap();
     let renewed = renew_self(
+      Extension(client.clone()),
       Extension(session.clone()),
+      RequestIp(TEST_IP),
       headers.clone(),
       axum::body::Bytes::new(),
     )
     .await;
     assert!(renewed.is_err());
-    assert!(revoke_self(Extension(session)).await.is_err());
+    assert!(
+      revoke_self(
+        Extension(client),
+        Extension(session),
+        RequestIp(TEST_IP)
+      )
+      .await
+      .is_err()
+    );
+    let workload_uuid =
+      uuid::Uuid::from_u128(workload.id.to_u128().unwrap());
+    for (method, error) in [
+      ("VaultRenewApiToken", "lease is not renewable"),
+      ("VaultRevokeApiToken", "cannot be revoked"),
+    ] {
+      let records = records_of(workload_uuid, method, 1).await;
+      assert_eq!(records.len(), 1, "{method}: {records:?}");
+      assert!(records[0].target.is_none(), "{method}");
+      assert!(
+        records[0].error.as_deref().unwrap().contains(error),
+        "{method}: {:?}",
+        records[0].error
+      );
+    }
     // Leave no rule-less workload user for the later suites.
     query::user::delete_user(workload.id).await.unwrap();
 

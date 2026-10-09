@@ -1,6 +1,8 @@
 use axum::http::StatusCode;
 use cicada_client::api::read::*;
-use cicada_client::entities::encryption_key::EncryptionKeyRecord;
+use cicada_client::entities::encryption_key::{
+  EncryptionKeyEntity, EncryptionKeyRecord,
+};
 use data_encoding::BASE64;
 use mogh_encryption::{EnvelopeEncryptedData, Zeroizing, aead};
 use mogh_error::anyhow::{Context as _, anyhow};
@@ -8,7 +10,8 @@ use mogh_error::{AddStatusCode as _, AddStatusCodeError as _};
 use mogh_resolver::Resolve;
 
 use crate::{
-  api::read::ReadArgs,
+  api::read::{ReadArgs, redact_for_client},
+  auth::middleware::Client,
   clients::cicada::kms,
   db::{
     pool, query,
@@ -16,8 +19,7 @@ use crate::{
   },
   encryption::{
     LoadedKey, convert_encryption_key, encryption_key_entities,
-    encryption_key_entity, encryption_keys, is_not_initialized,
-    set_self_loading,
+    encryption_keys, is_not_initialized, set_self_loading,
   },
   permission::hide_archived,
 };
@@ -47,7 +49,6 @@ impl Resolve<ReadArgs> for ListEncryptionKeys {
     ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.users_only()?;
-    let redact = !client.is_admin_user();
     let records = query::encryption_key::list_all_encryption_keys(
       &self.terms,
       Page::api(self.limit, self.page),
@@ -55,23 +56,31 @@ impl Resolve<ReadArgs> for ListEncryptionKeys {
       self.provider.as_ref(),
     )
     .await?;
-    let keys = if redact {
-      let mut keys = records
-        .into_iter()
-        .map(|key| {
-          let mut key = convert_encryption_key(key);
-          key.redact_config();
-          key
-        })
-        .collect::<Vec<_>>();
-      // Not secret: the Memory warnings need it.
-      set_self_loading(&mut keys).await?;
-      keys
-    } else {
-      encryption_key_entities(records).await?
-    };
-    Ok(keys)
+    served_keys(client, records).await
   }
+}
+
+/// The entities of `records` as `client` reads them: an admin's
+/// whole (the app key's unrotated secrets counted), everyone
+/// else's on the redaction tier ([redact_for_client]), without the
+/// count it would drop. `self_loading` is no secret (the Memory
+/// warnings need it): every client gets it.
+async fn served_keys(
+  client: &Client,
+  records: Vec<EncryptionKeyRecord>,
+) -> mogh_error::Result<Vec<EncryptionKeyEntity>> {
+  let mut keys = if client.is_admin_user() {
+    encryption_key_entities(records).await?
+  } else {
+    let mut keys = records
+      .into_iter()
+      .map(convert_encryption_key)
+      .collect::<Vec<_>>();
+    set_self_loading(&mut keys).await?;
+    keys
+  };
+  redact_for_client(client, &mut keys);
+  Ok(keys)
 }
 
 //
@@ -90,13 +99,11 @@ impl Resolve<ReadArgs> for GetEncryptionKey {
       key.archived.is_some(),
       "No encryption key found with given ID",
     )?;
-    if !client.is_admin_user() {
-      let mut key = convert_encryption_key(key);
-      key.redact_config();
-      set_self_loading(std::slice::from_mut(&mut key)).await?;
-      return Ok(key);
-    }
-    encryption_key_entity(key).await
+    served_keys(client, vec![key])
+      .await?
+      .pop()
+      .context("No encryption key found with given ID")
+      .status_code(StatusCode::NOT_FOUND)
   }
 }
 
@@ -164,12 +171,23 @@ impl Resolve<ReadArgs> for GetEncryptionKeyUsage {
         })
         .collect()
     };
-    // Admin only: every filesystem is writable to the caller.
+    // Admin only: every filesystem is writable to the caller, and
+    // every environment readable and writable (the per client
+    // flags every serving read fills, see FilesystemRecord::write
+    // and EnvironmentRecord::read / write).
     let filesystems = filesystems
       .into_iter()
       .map(|mut filesystem| {
         filesystem.write = true;
         filesystem
+      })
+      .collect();
+    let environments = environments
+      .into_iter()
+      .map(|mut environment| {
+        environment.read = true;
+        environment.write = true;
+        environment
       })
       .collect();
     Ok(GetEncryptionKeyUsageResponse {

@@ -1,9 +1,8 @@
 use cicada_client::api::write::*;
 use mogh_resolver::Resolve;
 
-use crate::{
-  api::write::WriteArgs, db::query,
-  encryption::move_provider_credential,
+use crate::api::write::{
+  WriteArgs, provider_rules::rotate_credential_envelope,
 };
 
 impl Resolve<WriteArgs> for RotateLoginProviderEnvelopeKey {
@@ -20,11 +19,8 @@ impl Resolve<WriteArgs> for RotateLoginProviderEnvelopeKey {
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.super_admin_only()?;
-    let provider =
-      query::login_provider::get_login_provider(&self.id.0).await?;
     // A fresh data key under the same key (providers without a
     // secret no-op).
-    move_provider_credential(provider, None).await?;
-    query::login_provider::get_login_provider(&self.id.0).await
+    rotate_credential_envelope(&self.id.0).await
   }
 }

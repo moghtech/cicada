@@ -3,12 +3,13 @@ use cicada_client::entities::filesystem_provider::FilesystemProviderSortBy;
 use mogh_resolver::Resolve;
 
 use crate::{
-  api::read::{ReadArgs, admin_sort},
+  api::read::{
+    ReadArgs, admin_sort, redact_for_client, served_record,
+  },
   db::{
     query,
     sql::{Page, Sort},
   },
-  permission::hide_archived,
 };
 
 impl Resolve<ReadArgs> for ListFilesystemProviders {
@@ -17,7 +18,8 @@ impl Resolve<ReadArgs> for ListFilesystemProviders {
     ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.users_only()?;
-    // Endpoints are redacted below for non admins.
+    // Endpoints are redacted for non admins: nor do they sort by
+    // them.
     let sort_by = admin_sort(
       client,
       self.sort_by,
@@ -30,11 +32,7 @@ impl Resolve<ReadArgs> for ListFilesystemProviders {
         Sort::api(sort_by, self.sort_desc),
       )
       .await?;
-    if !client.is_admin_user() {
-      for provider in &mut providers {
-        provider.redact_config();
-      }
-    }
+    redact_for_client(client, &mut providers);
     Ok(providers)
   }
 }
@@ -59,18 +57,11 @@ impl Resolve<ReadArgs> for GetFilesystemProvider {
     ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.users_only()?;
-    let mut provider =
-      query::filesystem_provider::get_filesystem_provider(&self.id.0)
-        .await?;
-    // Archived providers are the archive's: admins only.
-    hide_archived(
+    served_record(
       client,
-      provider.archived.is_some(),
+      query::filesystem_provider::get_filesystem_provider(&self.id.0)
+        .await?,
       "No filesystem provider found with given ID",
-    )?;
-    if !client.is_admin_user() {
-      provider.redact_config();
-    }
-    Ok(provider)
+    )
   }
 }

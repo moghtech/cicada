@@ -6,7 +6,7 @@ use cicada_client::api::write::{
 use mogh_resolver::Resolve;
 
 use crate::{
-  api::write::WriteArgs,
+  api::write::{WriteArgs, in_request_order},
   db::query,
   encryption::{
     decrypt_checkpoint, decrypt_checkpoints_lossy,
@@ -155,7 +155,12 @@ impl Resolve<WriteArgs> for BatchDeleteCheckpoints {
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
     let deleted =
-      query::checkpoint::batch_delete_checkpoints(self.ids).await?;
-    Ok(decrypt_checkpoints_lossy(deleted).await)
+      query::checkpoint::batch_delete_checkpoints(self.ids.clone())
+        .await?;
+    let mut deleted = decrypt_checkpoints_lossy(deleted).await;
+    in_request_order(&mut deleted, &self.ids, |checkpoint| {
+      &checkpoint.id
+    });
+    Ok(deleted)
   }
 }

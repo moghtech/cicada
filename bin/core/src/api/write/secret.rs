@@ -16,13 +16,18 @@ use cicada_client::{
     typeid::ResourceId as _,
   },
 };
+use mogh_config::normalize_env_description;
 use mogh_error::{
   AddStatusCode as _, StatusCode, anyhow::Context as _,
 };
 use mogh_resolver::Resolve;
 
 use crate::{
-  api::write::{WriteArgs, WriteRequestMethod, restore_all_in_tx},
+  api::write::{
+    KeyedContainer, WriteArgs, WriteRequestMethod,
+    container_write_key, in_request_order, restore_all_in_tx,
+    same_id,
+  },
   audit::{self, AuditTarget},
   auth::middleware::Client,
   db::{
@@ -31,7 +36,7 @@ use crate::{
       secret::{CreateSecretData, CreateSecretQuery},
     },
     records::SecretRecord,
-    sql::new_id,
+    sql::{id_uuid, new_id},
   },
   encryption::{
     decrypt_secret, decrypt_secrets_lossy, encrypt_checkpoint,
@@ -42,22 +47,17 @@ use crate::{
   names::validate_secret_name,
   permission::{
     client_secret_access, ensure_client_secret_permission,
-    ensure_client_secret_permissions, filter_permitted, purge_mode,
+    ensure_client_secret_permissions, purge_mode,
     writable_environment,
   },
 };
 
 /// The key a secret write in the environment encrypts under: the
-/// environment-wide key, pinned to the current default when the
-/// environment predates every encryption key.
+/// environment-wide key (see [container_write_key]).
 async fn environment_write_key(
   environment: &EnvironmentRecord,
 ) -> mogh_error::Result<EncryptionKeyId> {
-  if let Some(id) = environment.encryption_key.clone() {
-    return Ok(id);
-  }
-  let id = query::encryption_key::default_encryption_key().await?.id;
-  query::environment::pin_encryption_key(&environment.id, &id).await
+  container_write_key(KeyedContainer::Environment(environment)).await
 }
 
 /// The secret a write acts on, once the client may write secrets in
@@ -89,6 +89,10 @@ impl Resolve<WriteArgs> for CreateSecret {
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     self.name = validate_secret_name(&self.name)?;
+    // Stored as the env file export writes it (see
+    // normalize_env_description), so an export imported back
+    // unedited registers no change.
+    self.description = normalize_env_description(&self.description);
 
     ensure_client_secret_permission(client, &self.environment, true)
       .await?;
@@ -176,15 +180,18 @@ impl Resolve<WriteArgs> for UpdateSecret {
     if let Some(name) = &self.name {
       self.name = Some(validate_secret_name(name)?);
     }
+    // As CreateSecret stores it.
+    if let Some(description) = &self.description {
+      self.description = Some(normalize_env_description(description));
+    }
     // Needs access to the current environment, and the new one
     // when moving the secret between environments — checked before
     // the destination is looked up, so a client cannot tell a
     // missing destination from one it is not granted.
     let current = query::secret::get_secret(&self.id.0).await?;
-    let moving = self
-      .environment
-      .as_ref()
-      .filter(|environment| **environment != current.environment);
+    let moving = self.environment.as_ref().filter(|environment| {
+      !same_id(*environment, &current.environment)
+    });
     let mut environments = vec![current.environment.clone()];
     environments.extend(moving.cloned());
     ensure_client_secret_permissions(client, &environments, true)
@@ -210,6 +217,8 @@ impl Resolve<WriteArgs> for UpdateSecret {
     let mut secret =
       query::secret::update_secret(self, &current.environment)
         .await?;
+    // Committed: announced even when the rotation below fails.
+    super::committed();
     // A moved secret adopts the destination's environment-wide key:
     // rotate the data envelope (checkpoints first) so the secret
     // cannot stay pinned to the source environment's key.
@@ -241,69 +250,84 @@ impl Resolve<WriteArgs> for UpdateSecret {
 //
 
 impl Resolve<WriteArgs> for UpdateSecretData {
-  #[instrument(
-    "UpdateSecretData",
-    skip_all,
-    fields(
-      operator = %client,
-      secret = self.id.0,
-      checkpoint_name = self.checkpoint_name,
-    )
-  )]
   async fn resolve(
     self,
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    let current = writable_secret(client, &self.id).await?;
-    // Archived (or in an archived environment): restore it first.
-    query::secret::ensure_writable(
-      &current.name,
-      current.archived.is_some(),
-      &current.environment,
-    )
-    .await?;
-
-    // The secret's current key (only differing from the
-    // environment's mid rotation), or the environment-wide key
-    // for a secret without data yet.
-    let encryption_key = match current.encryption_key {
-      Some(id) => id,
-      None => {
-        let environment =
-          query::environment::fetch_any(&current.environment).await?;
-        environment_write_key(&environment).await?
-      }
-    };
-
-    let data = encrypt_data(
-      &encryption_key.0,
-      self.data.as_bytes(),
-      &self.id.0,
-    )
-    .await?;
-    // The checkpoint encrypts the value on its own.
-    let checkpoint = encrypt_checkpoint(
-      CheckpointTarget::Secret(self.id.clone()),
-      self.checkpoint_name,
-      self.checkpoint_description,
-      encryption_key.clone(),
-      self.data.as_bytes(),
-    )
-    .await?;
-
-    // Re-checked under the secret's lock: still in the environment
-    // checked above, still taking this key (409 otherwise).
-    let secret = query::secret::update_secret_data_checkpointed(
-      self.id,
-      &current.environment,
-      encryption_key,
-      data,
-      checkpoint,
-    )
-    .await?;
-
-    decrypt_secret(secret).await
+    update_secret_data(client, self, None).await
   }
+}
+
+/// [UpdateSecretData], which the Vault KV api's update of a secret
+/// runs too: its `cas` makes the write a check-and-set, landing
+/// only while the secret's newest version is `expected_version`,
+/// checked under the secret's lock with the rest
+/// ([query::secret::update_secret_data_checkpointed]).
+#[instrument(
+  "UpdateSecretData",
+  skip_all,
+  fields(
+    operator = %client,
+    secret = request.id.0,
+    checkpoint_name = request.checkpoint_name,
+  )
+)]
+pub(crate) async fn update_secret_data(
+  client: &Client,
+  request: UpdateSecretData,
+  expected_version: Option<i32>,
+) -> mogh_error::Result<SecretEntity> {
+  let current = writable_secret(client, &request.id).await?;
+  // Archived (or in an archived environment): restore it first.
+  query::secret::ensure_writable(
+    &current.name,
+    current.archived.is_some(),
+    &current.environment,
+  )
+  .await?;
+
+  // The secret's current key (only differing from the
+  // environment's mid rotation), or the environment-wide key for a
+  // secret without data yet.
+  let encryption_key = match current.encryption_key {
+    Some(id) => id,
+    None => {
+      let environment =
+        query::environment::fetch_any(&current.environment).await?;
+      environment_write_key(&environment).await?
+    }
+  };
+
+  let data = encrypt_data(
+    &encryption_key.0,
+    request.data.as_bytes(),
+    &request.id.0,
+  )
+  .await?;
+  // The checkpoint encrypts the value on its own.
+  let checkpoint = encrypt_checkpoint(
+    CheckpointTarget::Secret(request.id.clone()),
+    request.checkpoint_name,
+    request.checkpoint_description,
+    encryption_key.clone(),
+    request.data.as_bytes(),
+  )
+  .await?;
+
+  // Re-checked under the secret's lock: still in the environment
+  // checked above, still taking this key (409 otherwise), still at
+  // the expected version (400).
+  let secret = query::secret::update_secret_data_checkpointed(
+    request.id,
+    &current.environment,
+    encryption_key,
+    data,
+    checkpoint,
+    expected_version,
+  )
+  .await?;
+
+  decrypt_secret(secret).await
 }
 
 //
@@ -366,8 +390,12 @@ impl Resolve<WriteArgs> for UpdateEnvironmentEnvFile {
         Some(secret) => {
           let value_changed =
             secret.data.as_deref().unwrap_or_default() != entry.value;
+          // The file's descriptions are normalized by the parse; a
+          // row stored before descriptions were (trailing
+          // whitespace, a CR) reads the same as its export.
           let description_changed =
-            secret.description != entry.description;
+            normalize_env_description(&secret.description)
+              != entry.description;
           if value_changed || description_changed {
             updates.push((
               entry,
@@ -444,8 +472,10 @@ impl Resolve<WriteArgs> for UpdateEnvironmentEnvFile {
 
     // Apply the changes one secret at a time, collecting the audit
     // targets of what actually happened: a failure part way leaves
-    // the earlier changes applied and recorded, and the error on
-    // the request-level (environment targeted) record.
+    // the earlier changes applied, recorded and announced to the
+    // devices (each write commits on its own, see committed), and
+    // the error on the request-level (environment targeted)
+    // record.
     let mut create_targets = Vec::new();
     let mut update_targets = Vec::new();
     let mut delete_targets = Vec::new();
@@ -480,6 +510,7 @@ impl Resolve<WriteArgs> for UpdateEnvironmentEnvFile {
           },
         )
         .await?;
+        super::committed();
         create_targets
           .extend(AuditTarget::id(LogTargetKind::Secret, &secret.id));
         response.created.push(entry.name.clone());
@@ -499,6 +530,7 @@ impl Resolve<WriteArgs> for UpdateEnvironmentEnvFile {
             &environment.id,
           )
           .await?;
+          super::committed();
         }
         if value_changed {
           // The secret's current key (only differing from the
@@ -530,8 +562,10 @@ impl Resolve<WriteArgs> for UpdateEnvironmentEnvFile {
             key,
             data,
             checkpoint,
+            None,
           )
           .await?;
+          super::committed();
         }
         update_targets
           .extend(AuditTarget::id(LogTargetKind::Secret, &secret.id));
@@ -550,6 +584,7 @@ impl Resolve<WriteArgs> for UpdateEnvironmentEnvFile {
         {
           continue;
         }
+        super::committed();
         delete_targets
           .extend(AuditTarget::id(LogTargetKind::Secret, &secret.id));
         response.deleted.push(secret.name.clone());
@@ -674,6 +709,8 @@ impl Resolve<WriteArgs> for BatchDeleteSecrets {
     if secrets.is_empty() {
       return Ok(Vec::new());
     }
+    let requested =
+      secrets.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>();
     // Archived secrets are purged by an admin only: for anyone else
     // they are left out like the ids the client may not write (see
     // purge_mode).
@@ -682,40 +719,43 @@ impl Resolve<WriteArgs> for BatchDeleteSecrets {
       purge_mode(client, true),
     )
     .await?;
-    Ok(decrypt_secrets_lossy(deleted).await)
+    let mut deleted = decrypt_secrets_lossy(deleted).await;
+    in_request_order(&mut deleted, &requested, |secret| &secret.id);
+    Ok(deleted)
   }
 }
 
 /// The secret ids (request order kept) the client can write, each
 /// with the environment it was authorized on (which the batch
 /// delete / restore re-check under the row locks), for the batch
-/// delete / restore: ids in environments the client cannot write
-/// are filtered out, while an unknown id fails the batch (as the
-/// single id request would) — see [filter_permitted].
+/// delete / restore: one listing of the batch's secrets and the
+/// client's access resolved once, ids in environments the client
+/// cannot write dropped (the batch rule: only permission failures
+/// are skipped), while an unknown id fails the batch (404, as the
+/// single id request would).
 async fn permitted_secrets(
   client: &Client,
   ids: Vec<SecretId>,
 ) -> mogh_error::Result<Vec<(SecretId, EnvironmentId)>> {
-  // One listing for the whole batch: the gate only needs each
-  // secret's environment.
+  // The gate only needs each secret's environment. Keyed by the
+  // decoded id: a request's id may differ in case (see same_id).
   let environments = query::secret::list_secrets_by_ids(&ids)
     .await?
     .into_iter()
-    .map(|secret| (secret.id.0, secret.environment))
-    .collect::<HashMap<_, _>>();
-  filter_permitted(ids, |id| {
-    let environments = &environments;
-    async move {
-      let environment = environments
-        .get(&id.0)
-        .context("Secret not found")
-        .status_code(StatusCode::NOT_FOUND)?;
-      ensure_client_secret_permission(client, environment, true)
-        .await?;
-      Ok((id, environment.clone()))
+    .map(|secret| Ok((id_uuid(&secret.id)?, secret.environment)))
+    .collect::<mogh_error::Result<HashMap<_, _>>>()?;
+  let access = client_secret_access(client).await?;
+  let mut permitted = Vec::with_capacity(ids.len());
+  for id in ids {
+    let environment = environments
+      .get(&id_uuid(&id)?)
+      .context("Secret not found")
+      .status_code(StatusCode::NOT_FOUND)?;
+    if access.can_write(environment) {
+      permitted.push((id, environment.clone()));
     }
-  })
-  .await
+  }
+  Ok(permitted)
 }
 
 //
@@ -757,6 +797,8 @@ impl Resolve<WriteArgs> for BatchRestoreSecrets {
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     let secrets = permitted_secrets(client, self.ids).await?;
+    let requested =
+      secrets.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>();
     let restored =
       restore_all_in_tx(secrets, |tx, (id, environment)| {
         Box::pin(query::secret::restore_secret_on(
@@ -766,6 +808,8 @@ impl Resolve<WriteArgs> for BatchRestoreSecrets {
         ))
       })
       .await?;
-    Ok(decrypt_secrets_lossy(restored).await)
+    let mut restored = decrypt_secrets_lossy(restored).await;
+    in_request_order(&mut restored, &requested, |secret| &secret.id);
+    Ok(restored)
   }
 }

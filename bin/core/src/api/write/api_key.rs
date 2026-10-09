@@ -3,14 +3,13 @@ use mogh_resolver::Resolve;
 
 use crate::{
   api::write::{
-    WriteArgs,
+    WriteArgs, in_request_order,
     owned_credential::{
-      check_owned_credential_update,
-      ensure_owned_credential_permission,
+      check_owned_credential_update, permitted_owned_credentials,
+      widening_gate,
     },
   },
   db::query,
-  permission::filter_permitted,
 };
 
 // Managed by the owner or an admin, see
@@ -30,7 +29,7 @@ impl Resolve<WriteArgs> for UpdateApiKey {
   )]
   async fn resolve(
     mut self,
-    WriteArgs { client, .. }: &WriteArgs,
+    args @ WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     check_owned_credential_update(
       client,
@@ -40,7 +39,11 @@ impl Resolve<WriteArgs> for UpdateApiKey {
       &mut self.cidr_whitelist,
     )
     .await?;
-    query::api_key::update_api_key(self).await
+    // What the update grants is decided on the locked row.
+    let whitelist = self.cidr_whitelist.clone();
+    let gate =
+      widening_gate(args, self.enabled, whitelist.as_deref());
+    query::api_key::update_api_key_checked(self, gate).await
   }
 }
 
@@ -60,12 +63,11 @@ impl Resolve<WriteArgs> for BatchDeleteApiKeys {
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     // Keys the caller may not manage are dropped from the batch
-    // rather than failing it, see [filter_permitted].
-    let ids = filter_permitted(self.ids, |id| async move {
-      ensure_owned_credential_permission(client, &id, true).await?;
-      Ok(id)
-    })
-    .await?;
-    query::api_key::batch_delete_api_keys(ids).await
+    // rather than failing it, see [permitted_owned_credentials].
+    let ids = permitted_owned_credentials(client, self.ids).await?;
+    let mut deleted =
+      query::api_key::batch_delete_api_keys(ids.clone()).await?;
+    in_request_order(&mut deleted, &ids, |key| &key.id);
+    Ok(deleted)
   }
 }

@@ -1,9 +1,10 @@
 use axum::{Extension, Router, extract::Path, routing::post};
-use cicada_client::api::write::*;
+use cicada_client::api::{write::*, ws::ChangeEvent};
 use futures_util::future::BoxFuture;
 use mogh_error::anyhow::Context as _;
 use mogh_error::{
-  AddStatusCodeError as _, Json, Response, StatusCode,
+  AddStatusCodeError as _, Json, Response, StatusCode, Variant,
+  variant_request,
 };
 use mogh_resolver::Resolve;
 use serde::{Deserialize, Serialize};
@@ -14,18 +15,21 @@ use typeshare::typeshare;
 use ulid::Ulid;
 
 use cicada_client::entities::{
+  encryption_key::EncryptionKeyId,
+  environment::EnvironmentRecord,
+  filesystem::FilesystemRecord,
   log::{LogOperation, LogTargetKind},
-  typeid::decode_any,
+  typeid::{ResourceId, decode_any},
 };
 
 use crate::{
-  api::Variant,
   audit::{self, AuditTarget},
   auth::{
     middleware::{ApiKeySession, Client, DeviceSession},
     token::TokenSession,
   },
 };
+use mogh_auth_server::middleware::AuthenticatedAt;
 
 pub mod api_key;
 pub mod api_token;
@@ -68,6 +72,71 @@ pub struct WriteArgs {
   /// session's key for tunneled requests).
   /// [RetireOtherDevicePublicKeys] keeps it and removes the rest.
   pub(crate) device_key: Option<DeviceSession>,
+  /// When the user logged in, for a request authenticated with a
+  /// session jwt (`JwtClaims::authenticated_at`, as the auth server
+  /// attaches it: `AuthenticatedAt`). None for the credentials
+  /// without a login: api keys and their tokens, signing keys,
+  /// devices, onboarding and recovery keys. See
+  /// [WriteArgs::require_recent_login].
+  pub(crate) authenticated_at: Option<u64>,
+}
+
+impl WriteArgs {
+  /// Refuses (403 "Reauthentication required ...", the text
+  /// mogh_ui's reauthentication prompt recognizes) a write from a
+  /// session whose user logged in longer than
+  /// `reauthentication_window_seconds` ago (decision D16). For the
+  /// writes minting lasting access (an admin user, onboarding and
+  /// recovery keys, devices and device keys) and the ones widening
+  /// an existing credential's reach (enabling a user or a key again,
+  /// widening a whitelist, granting admin): the auth management api
+  /// asks the same of its credential changes, and without it a
+  /// leaked session jwt (valid for `jwt_ttl`, a day by default)
+  /// would mint lasting access long after the login. A credential
+  /// without a login (api keys, their tokens, signing keys: the
+  /// automation's) passes, as does a window of 0. Narrowing never
+  /// asks for it.
+  pub(crate) fn require_recent_login(
+    &self,
+  ) -> mogh_error::Result<()> {
+    mogh_auth_server::middleware::require_recent_login(
+      &crate::auth::CicadaAuthImpl,
+      self.authenticated_at,
+    )
+  }
+}
+
+/// Whether a source ip whitelist `new` lets in an address `stored`
+/// does not (D16's widening, see [WriteArgs::require_recent_login]):
+/// an empty whitelist lets in every address, so emptying a
+/// non-empty one widens it; otherwise an entry (a CIDR range or a
+/// bare ip) that no stored entry contains does. An entry that does
+/// not parse counts as widening (the write refuses it anyway).
+pub(crate) fn whitelist_widened(
+  stored: &[String],
+  new: &[String],
+) -> bool {
+  use ipnet::IpNet;
+  let parse = |entry: &str| {
+    let entry = entry.trim();
+    entry.parse::<IpNet>().ok().or_else(|| {
+      entry.parse::<std::net::IpAddr>().ok().map(IpNet::from)
+    })
+  };
+  if new.is_empty() {
+    return !stored.is_empty();
+  }
+  if stored.is_empty() {
+    return false;
+  }
+  let stored = stored
+    .iter()
+    .filter_map(|entry| parse(entry))
+    .collect::<Vec<_>>();
+  new.iter().any(|entry| match parse(entry) {
+    Some(net) => !stored.iter().any(|range| range.contains(&net)),
+    None => true,
+  })
 }
 
 /// Span field helpers for the handlers' `#[instrument]` fields:
@@ -95,6 +164,95 @@ pub(crate) mod span {
     list: &Option<Vec<impl ResourceId>>,
   ) -> Option<String> {
     list.as_deref().map(ids)
+  }
+}
+
+/// Whether two ids of one resource type name the same resource. Ids
+/// decode case insensitively (`user_01j…` and `user_01J…` are one
+/// row to every lookup), so a guard comparing a request's id with
+/// another one ("not yourself", "not onto itself") compares the
+/// decoded values: compared as strings, a re-cased id would walk
+/// past it. An id that does not decode is equal to its own string
+/// alone (its lookup fails with a 400 anyway).
+pub(crate) fn same_id<T: ResourceId>(a: &T, b: &T) -> bool {
+  match (a.to_u128(), b.to_u128()) {
+    (Ok(a), Ok(b)) => a == b,
+    _ => a.id_str() == b.id_str(),
+  }
+}
+
+/// The order of every batch write's answer (each BatchDelete* and
+/// BatchRestore*): the rows the request names, in the order it names
+/// them (an id named twice at its first place, ids compared as
+/// [same_id] compares them), then the rows the write took along
+/// without being named (a folder's or an environment's descendants),
+/// in the order the write returned them. The writes return database
+/// order (`UPDATE` / `DELETE ... RETURNING`, an archive's active
+/// rows apart from a purge's archived ones) or the order they ran
+/// in (parents first for environments), which follow neither; a
+/// client pairing the answer with its selection can rely on this.
+/// A stable sort, `id` reading a row's id.
+pub(crate) fn in_request_order<T, I: ResourceId>(
+  rows: &mut [T],
+  requested: &[I],
+  id: impl Fn(&T) -> &I,
+) {
+  let key = |id: &I| -> Result<u128, String> {
+    id.to_u128().map_err(|_| id.id_str().to_string())
+  };
+  let mut position = std::collections::HashMap::new();
+  for (index, id) in requested.iter().enumerate() {
+    position.entry(key(id)).or_insert(index);
+  }
+  rows.sort_by_cached_key(|row| {
+    position.get(&key(id(row))).copied().unwrap_or(usize::MAX)
+  });
+}
+
+/// A container whose writes encrypt under its container-wide key:
+/// a filesystem (its files) or an environment (its secrets).
+pub(crate) enum KeyedContainer<'a> {
+  Filesystem(&'a FilesystemRecord),
+  Environment(&'a EnvironmentRecord),
+}
+
+/// The key a write into the container encrypts under when the row
+/// written has none yet: the container's. A container created
+/// before any encryption key existed has none either: it adopts the
+/// current default on its first write, pinned for the whole
+/// container (a key pinned concurrently wins).
+pub(crate) async fn container_write_key(
+  container: KeyedContainer<'_>,
+) -> mogh_error::Result<EncryptionKeyId> {
+  let current = match container {
+    KeyedContainer::Filesystem(filesystem) => {
+      &filesystem.encryption_key
+    }
+    KeyedContainer::Environment(environment) => {
+      &environment.encryption_key
+    }
+  };
+  if let Some(id) = current {
+    return Ok(id.clone());
+  }
+  let id = crate::db::query::encryption_key::default_encryption_key()
+    .await?
+    .id;
+  match container {
+    KeyedContainer::Filesystem(filesystem) => {
+      crate::db::query::filesystem::pin_encryption_key(
+        &filesystem.id,
+        &id,
+      )
+      .await
+    }
+    KeyedContainer::Environment(environment) => {
+      crate::db::query::environment::pin_encryption_key(
+        &environment.id,
+        &id,
+      )
+      .await
+    }
   }
 }
 
@@ -137,9 +295,7 @@ pub(crate) fn ensure_host_path_allowed(
   let Some(new) = new.filter(|new| !new.is_empty()) else {
     return Ok(());
   };
-  if current == Some(new)
-    || client.as_user().is_ok_and(|user| user.super_admin)
-  {
+  if current == Some(new) || client.is_super_admin_user() {
     return Ok(());
   }
   Err(
@@ -209,6 +365,7 @@ pub(crate) enum WriteRequest {
   UpdateUser(UpdateUser),
   DeleteUser(DeleteUser),
   BatchDeleteUsers(BatchDeleteUsers),
+  EndUserSessions(EndUserSessions),
 
   // ==== DEVICE ====
   CreateDevice(CreateDevice),
@@ -375,6 +532,10 @@ impl WriteRequest {
       DeleteUser(r) => AuditTarget::id(User, &r.id),
       BatchDeleteUsers(r) => {
         return AuditTarget::ids(User, &r.ids);
+      }
+      // None: the caller's own, which the record's actor names.
+      EndUserSessions(r) => {
+        r.id.as_ref().and_then(|id| AuditTarget::id(User, id))
       }
 
       // ==== DEVICE ====
@@ -746,6 +907,7 @@ impl WriteRequest {
       // Everything else acts on an existing resource: updates,
       // moves, restores, rotations, refreshes, inits, tests.
       UpdateUser
+      | EndUserSessions
       | UpdateDevice
       | AddDevicePublicKey
       | RetireOtherDevicePublicKeys
@@ -831,14 +993,23 @@ async fn variant_handler(
   api_key: Option<Extension<ApiKeySession>>,
   token: Option<Extension<TokenSession>>,
   device_key: Option<Extension<DeviceSession>>,
+  authenticated_at: AuthenticatedAt,
   headers: axum::http::HeaderMap,
   Path(Variant { variant }): Path<Variant>,
   Json(params): Json<serde_json::Value>,
 ) -> mogh_error::Result<axum::response::Response> {
-  let req: WriteRequest =
-    crate::api::request_from_variant(&variant, params)?;
-  handler(client, ip, api_key, token, device_key, headers, Json(req))
-    .await
+  let req: WriteRequest = variant_request(&variant, params)?;
+  handler(
+    client,
+    ip,
+    api_key,
+    token,
+    device_key,
+    authenticated_at,
+    headers,
+    Json(req),
+  )
+  .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -848,6 +1019,10 @@ async fn handler(
   api_key: Option<Extension<ApiKeySession>>,
   token: Option<Extension<TokenSession>>,
   device_key: Option<Extension<DeviceSession>>,
+  // The login of a session (None for the credentials without one),
+  // attached by the auth middleware: see
+  // [WriteArgs::require_recent_login].
+  AuthenticatedAt(authenticated_at): AuthenticatedAt,
   headers: axum::http::HeaderMap,
   Json(request): Json<WriteRequest>,
 ) -> mogh_error::Result<axum::response::Response> {
@@ -865,7 +1040,9 @@ async fn handler(
       )
     },
   );
-  let res = tokio::spawn(
+  // Tracked: Core waits for a write whose client went away before
+  // it exits (crate::tasks).
+  let res = crate::tasks::spawn(
     dispatch(
       request,
       client,
@@ -873,6 +1050,7 @@ async fn handler(
       api_key.map(|Extension(api_key)| api_key),
       token.map(|Extension(token)| token),
       device_key.map(|Extension(device_key)| device_key),
+      authenticated_at,
     )
     .instrument(span),
   )
@@ -880,6 +1058,30 @@ async fn handler(
   .context("failure in spawned task");
 
   res?
+}
+
+tokio::task_local! {
+  /// The change events of the write [dispatch] is resolving, for
+  /// [committed].
+  static CHANGE_EVENTS: Vec<ChangeEvent>;
+}
+
+/// Announces the change events of the write being resolved now. A
+/// write committing its work in parts (a secret or a chunk of files
+/// at a time, a copy node by node, a move or rename before the key
+/// rotation following it) calls it after each commit: the devices
+/// then hear of what committed even when a later part fails the
+/// request, where the dispatcher's own publication, on success only,
+/// would leave them on the old contents until their next poll. A
+/// repeat costs nothing: the events pending on a device's
+/// connection are coalesced before they are sent (the event
+/// debounce of [crate::ws]). Outside a dispatch it does nothing (the
+/// Vault compatible api runs the resolvers itself and publishes its
+/// own events).
+pub(crate) fn committed() {
+  let _ = CHANGE_EVENTS.try_with(|events| {
+    crate::ws::events::publish_many(events.clone())
+  });
 }
 
 /// Transport-agnostic write dispatch: auditing, resolution, and
@@ -894,25 +1096,10 @@ pub(crate) async fn dispatch(
   api_key: Option<ApiKeySession>,
   token: Option<TokenSession>,
   device_key: Option<DeviceSession>,
+  authenticated_at: Option<u64>,
 ) -> mogh_error::Result<axum::response::Response> {
-  // An onboarding key exists to register its device and nothing
-  // else, and a recovery key to recover its device, so everything
-  // else is refused up front, like the read dispatcher's blanket
-  // guard. The handlers gate this as well, but the batch writes
-  // would answer an empty 200 [] instead of 403.
-  match (&client, &request) {
-    (Client::OnboardingKey(_), WriteRequest::CreateDevice(_))
-    | (Client::RecoveryKey(..), WriteRequest::RecoverDevice(_)) => {}
-    _ => {
-      client.not_onboarding_key()?;
-      client.not_recovery_key()?;
-    }
-  }
-
   let req_id = Ulid::generate();
   let method: WriteRequestMethod = (&request).into();
-
-  info!("WRITE REQUEST {req_id} | METHOD: {method} | {client}",);
 
   let mut targets = request.audit_targets();
   if let Client::RecoveryKey(_, device) = &client {
@@ -920,27 +1107,53 @@ pub(crate) async fn dispatch(
       .extend(AuditTarget::id(LogTargetKind::Device, &device.id));
   }
   let operation = request.audit_operation();
+
+  // An onboarding key exists to register its device and nothing
+  // else, and a recovery key to recover its device, so everything
+  // else is refused up front, like the read dispatcher's blanket
+  // guard. The handlers gate this as well, but the batch writes
+  // would answer an empty 200 [] instead of 403. Recorded like
+  // every other refused write: any other write of such a key is
+  // misuse by definition (a key leaked from an image, probing),
+  // and the trail filtered by the key has to show it.
+  if let Err(e) = key_client_guard(&client, &request) {
+    warn!(
+      "WRITE REQUEST {req_id} | METHOD: {method} | {client} | ERROR: {:#}",
+      e.error
+    );
+    audit::record(operation, method, &client, ip, targets, Some(&e));
+    return Err(e);
+  }
+
+  info!("WRITE REQUEST {req_id} | METHOD: {method} | {client}",);
+
   // The name of a row this request removes has to be taken now.
   if operation == LogOperation::Delete {
     audit::snapshot_names(&mut targets).await;
   }
   // Computed before the resolve: deletes need the rows still
-  // present to narrow the events. Published only on success.
-  // With no device connected there is nobody to notify, so the
-  // resolution (which may query) is skipped entirely.
+  // present to narrow the events. Published on success, and by a
+  // write committing in parts after each part ([committed]), so a
+  // failure after one still announces what committed. With no
+  // device connected there is nobody to notify, so the resolution
+  // (which may query) is skipped entirely.
   let change_events = if crate::ws::registry::is_empty() {
     Vec::new()
   } else {
     request.change_events().await
   };
-  let res = request
-    .resolve(&WriteArgs {
-      client: client.clone(),
-      ip,
-      api_key,
-      token,
-      device_key,
-    })
+  let res = CHANGE_EVENTS
+    .scope(
+      change_events.clone(),
+      request.resolve(&WriteArgs {
+        client: client.clone(),
+        ip,
+        api_key,
+        token,
+        device_key,
+        authenticated_at,
+      }),
+    )
     .await
     .map_err(crate::db::sql::conflict_on_unique_violation);
 
@@ -979,6 +1192,27 @@ pub(crate) async fn dispatch(
   );
 
   res.map(|res| res.0)
+}
+
+/// The writes an onboarding key or a recovery key may make at all:
+/// an onboarding key its device's registration (CreateDevice), a
+/// recovery key its device's recovery (RecoverDevice). 403 for
+/// anything else; every other client passes (the handlers gate
+/// them).
+fn key_client_guard(
+  client: &Client,
+  request: &WriteRequest,
+) -> mogh_error::Result<()> {
+  match (client, request) {
+    (Client::OnboardingKey(_), WriteRequest::CreateDevice(_))
+    | (Client::RecoveryKey(..), WriteRequest::RecoverDevice(_)) => {
+      Ok(())
+    }
+    _ => {
+      client.not_onboarding_key()?;
+      client.not_recovery_key()
+    }
+  }
 }
 
 /// Reads the created record's id out of a successful create
@@ -1033,6 +1267,103 @@ mod tests {
   use cicada_client::entities::typeid::encode;
 
   use super::*;
+
+  /// Ids are the same resource whatever the case of their suffix
+  /// (the prefix is part of the type and stays as it is); ids of
+  /// another value, or that don't decode, are not.
+  /// D16's widening of a source ip whitelist: what the new list
+  /// lets in that the stored one does not, an empty list letting in
+  /// every address.
+  #[test]
+  fn whitelists_widen_by_what_they_let_in() {
+    let widened = |stored: &[&str], new: &[&str]| {
+      let list = |entries: &[&str]| {
+        entries
+          .iter()
+          .map(|entry| entry.to_string())
+          .collect::<Vec<_>>()
+      };
+      super::whitelist_widened(&list(stored), &list(new))
+    };
+    // Emptied: every address.
+    assert!(widened(&["10.0.0.0/8"], &[]));
+    assert!(!widened(&[], &[]));
+    // From every address, any list narrows.
+    assert!(!widened(&[], &["10.0.0.0/8"]));
+    // Contained ranges and addresses narrow; the same entry stays.
+    assert!(!widened(&["10.0.0.0/8"], &["10.1.0.0/16", "10.2.3.4"]));
+    assert!(!widened(&["10.0.0.1"], &["10.0.0.1"]));
+    assert!(!widened(&["10.0.0.0/8", "fd00::/8"], &["fd00::1"]));
+    // A wider range, another network, what does not parse: wider.
+    assert!(widened(&["10.1.0.0/16"], &["10.0.0.0/8"]));
+    assert!(widened(&["10.0.0.0/8"], &["10.0.0.0/8", "192.168.1.1"]));
+    assert!(widened(&["10.0.0.0/8"], &["not an ip"]));
+  }
+
+  #[test]
+  fn same_id_compares_decoded_ids() {
+    use cicada_client::entities::user::UserId;
+    let id =
+      UserId::from_u128(0x0190_1234_5678_7abc_9def_0123_4567_89ab);
+    let recased = UserId(format!(
+      "user_{}",
+      id.0["user_".len()..].to_uppercase()
+    ));
+    assert_ne!(id, recased);
+    assert!(same_id(&id, &recased));
+    assert!(same_id(&recased, &id));
+    assert!(!same_id(&id, &UserId::from_u128(7)));
+    // Undecodable: equal to itself only.
+    let bad = UserId(String::from("user_not-an-id"));
+    assert!(same_id(&bad, &bad.clone()));
+    assert!(!same_id(&bad, &id));
+  }
+
+  /// A batch answer lists the requested rows as the request names
+  /// them (ids compared decoded, an id named twice at its first
+  /// place, an undecodable one by its string), then the rows taken
+  /// along unnamed, in the order the write returned them.
+  #[test]
+  fn batch_answers_follow_the_request_order() {
+    use cicada_client::entities::node::NodeId;
+    // Values whose encoding holds letters, so re-casing changes it.
+    let id = |n: u128| {
+      NodeId::from_u128(0x0190_1234_5678_7abc_9def_0123_4567_8900 + n)
+    };
+    let recased = |id: &NodeId| {
+      let (prefix, suffix) = id.0.rsplit_once('_').unwrap();
+      NodeId(format!("{prefix}_{}", suffix.to_uppercase()))
+    };
+    let undecodable = NodeId(String::from("node_not-an-id"));
+    let (a, b, folder) = (id(1), id(2), id(3));
+    let (child_1, child_2) = (id(4), id(5));
+    // As a delete returned them: database order, a purge's
+    // descendants first.
+    let mut rows = vec![
+      child_2.clone(),
+      a.clone(),
+      undecodable.clone(),
+      child_1.clone(),
+      folder.clone(),
+      b.clone(),
+    ];
+    let requested = [
+      b.clone(),
+      recased(&folder),
+      undecodable.clone(),
+      a.clone(),
+      b.clone(),
+    ];
+    assert_ne!(recased(&folder).0, folder.0);
+    in_request_order(&mut rows, &requested, |row| row);
+    assert_eq!(
+      rows.iter().map(|row| row.0.as_str()).collect::<Vec<_>>(),
+      [b, folder, undecodable, a, child_2, child_1]
+        .iter()
+        .map(|id| id.0.as_str())
+        .collect::<Vec<_>>()
+    );
+  }
 
   #[tokio::test]
   async fn lift_created_id_reads_flat_and_nested_ids() {

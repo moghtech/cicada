@@ -3,8 +3,8 @@ use std::collections::HashMap;
 use cicada_client::{
   api::read::{
     FilesystemFileEntry, FindNode, FindNodeMetadata,
-    FindNodeWithPath, GetFilesystemFiles, GetNode, ListArchivedNodes,
-    ListNodes,
+    FindNodeWithPath, GetFilesystemFiles, GetNode, GetNodeInfo,
+    ListArchivedNodes, ListNodes,
   },
   entities::{filesystem::FilesystemId, node::NodeKind},
 };
@@ -21,11 +21,14 @@ use crate::{
     query,
     sql::{Page, Sort},
   },
-  encryption::{Interpolation, decrypt_node, decrypt_string},
+  encryption::{
+    Interpolation, decrypt_node, decrypt_string, read_node,
+  },
   filesystem_providers::{reconcile, validate_subpath},
   permission::{
-    client_interpolation, ensure_client_filesystem_permission,
-    granted_filesystems, hide_archived,
+    client_access, client_interpolation_with,
+    ensure_client_filesystem_permission, granted_filesystems,
+    hide_archived,
   },
 };
 
@@ -34,20 +37,24 @@ use crate::{
 /// filesystem (403, checked before any lookup by inode, name or
 /// path, so a scoped client cannot probe a filesystem it is not
 /// granted), and the requested interpolation resolves (see
-/// [client_interpolation]).
+/// [client_interpolation_with]). Both from one resolution of the
+/// client's grants ([client_access]): a mount's every `lookup`,
+/// `getattr` and `open` comes through here.
 async fn readable_interpolation(
   client: &Client,
   filesystem: &FilesystemId,
   interpolated: bool,
   environments: Vec<String>,
 ) -> mogh_error::Result<Interpolation> {
-  ensure_client_filesystem_permission(
-    client,
-    filesystem.clone(),
-    false,
+  let (filesystem_access, secret_access) =
+    client_access(client).await?;
+  filesystem_access.ensure(filesystem, false)?;
+  client_interpolation_with(
+    &secret_access,
+    interpolated,
+    environments,
   )
-  .await?;
-  client_interpolation(client, interpolated, environments).await
+  .await
 }
 
 impl Resolve<ReadArgs> for ListNodes {
@@ -97,14 +104,43 @@ impl Resolve<ReadArgs> for GetNode {
       node.archived.is_some(),
       "No node found with given ID",
     )?;
-    decrypt_node(node, &interpolation).await
+    read_node(node, &interpolation).await
+  }
+}
+
+impl Resolve<ReadArgs> for GetNodeInfo {
+  async fn resolve(
+    self,
+    ReadArgs { client, .. }: &ReadArgs,
+  ) -> Result<Self::Response, Self::Error> {
+    // GetNode's rules without the contents: not served from an
+    // archived filesystem, the client granted the node's
+    // filesystem (as for FindNodeMetadata), an archived node the
+    // archive's (admins only). The row is read without its data
+    // envelope (nothing is decrypted), and the read is not audited.
+    let node =
+      query::node::get_served_node_list_item(&self.id).await?;
+    ensure_client_filesystem_permission(
+      client,
+      node.filesystem.clone(),
+      false,
+    )
+    .await?;
+    hide_archived(
+      client,
+      node.archived.is_some(),
+      "No node found with given ID",
+    )?;
+    Ok(node)
   }
 }
 
 impl Resolve<ReadArgs> for FindNode {
   async fn resolve(
     mut self,
-    ReadArgs { client, .. }: &ReadArgs,
+    ReadArgs {
+      client, found_node, ..
+    }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
     let interpolation = readable_interpolation(
       client,
@@ -114,7 +150,9 @@ impl Resolve<ReadArgs> for FindNode {
     )
     .await?;
     let node = query::node::find_node(self).await?;
-    decrypt_node(node, &interpolation).await
+    // For the audit record, see ReadArgs::found_node.
+    let _ = found_node.set(crate::audit::FoundNode::of(&node));
+    read_node(node, &interpolation).await
   }
 }
 
@@ -130,13 +168,18 @@ impl Resolve<ReadArgs> for FindNodeMetadata {
       std::mem::take(&mut self.environments),
     )
     .await?;
+    // Only an interpolated read needs the contents (of a file: its
+    // size is measured after interpolation). Without interpolation
+    // the node is looked up without them, served with its stored
+    // size: the attribute reads of a mount (FUSE `lookup` /
+    // `getattr`) never move a file's ciphertext out of Postgres.
+    if !matches!(interpolation, Interpolation::Enabled { .. }) {
+      return query::node::find_node_list_item(self.into_find_node())
+        .await;
+    }
     let node = query::node::find_node(self.into_find_node()).await?;
     let mut item = node.to_list_item();
-    // Only an interpolated file read needs the contents: its size
-    // is measured after interpolation. Everything else is served
-    // from the stored size without decrypting.
-    if matches!(interpolation, Interpolation::Enabled { .. })
-      && node.kind == NodeKind::File
+    if node.kind == NodeKind::File
       && node.data.is_some()
       && let Some(data) =
         decrypt_node(node, &interpolation).await?.data
@@ -150,7 +193,9 @@ impl Resolve<ReadArgs> for FindNodeMetadata {
 impl Resolve<ReadArgs> for FindNodeWithPath {
   async fn resolve(
     mut self,
-    ReadArgs { client, .. }: &ReadArgs,
+    ReadArgs {
+      client, found_node, ..
+    }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
     let interpolation = readable_interpolation(
       client,
@@ -160,7 +205,9 @@ impl Resolve<ReadArgs> for FindNodeWithPath {
     )
     .await?;
     let node = query::node::find_node_with_path(self).await?;
-    decrypt_node(node, &interpolation).await
+    // For the audit record, see ReadArgs::found_node.
+    let _ = found_node.set(crate::audit::FoundNode::of(&node));
+    read_node(node, &interpolation).await
   }
 }
 

@@ -30,13 +30,102 @@ use crate::{
   },
 };
 
+/// An environment export's (or the fingerprint's) refusal of the
+/// environments it named, which its error carries: the 404 of the
+/// first reference no active environment has (to an unscoped
+/// client), or the 403 of every reference the client may not read
+/// (to a scoped client, missing ones included, see
+/// [readable_environment]), each named once as the request gave
+/// it. The client reads the error as it always did; the read
+/// dispatch finds it in the error to record each refusal on the
+/// refused environment's own record (see
+/// `super::record_refused_export`), never the whole list on the
+/// record of every environment named.
+#[derive(Debug)]
+pub(crate) enum EnvironmentRefusal {
+  Missing(String),
+  Denied(Vec<String>),
+}
+
+impl std::fmt::Display for EnvironmentRefusal {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    match self {
+      EnvironmentRefusal::Missing(reference) => {
+        write!(f, "Failed to find environment '{reference}'")
+      }
+      EnvironmentRefusal::Denied(references) => write!(
+        f,
+        "Permission denied for secret read in environments: {}",
+        references.join(", ")
+      ),
+    }
+  }
+}
+
+impl std::error::Error for EnvironmentRefusal {}
+
+impl EnvironmentRefusal {
+  fn status(&self) -> StatusCode {
+    match self {
+      EnvironmentRefusal::Missing(_) => StatusCode::NOT_FOUND,
+      EnvironmentRefusal::Denied(_) => StatusCode::FORBIDDEN,
+    }
+  }
+
+  fn into_error(self) -> mogh_error::Error {
+    let status = self.status();
+    mogh_error::anyhow::Error::new(self).status_code(status)
+  }
+
+  /// Whether the refusal is of `reference` itself (as the request
+  /// gave it).
+  pub(crate) fn refuses(&self, reference: &str) -> bool {
+    match self {
+      EnvironmentRefusal::Missing(missing) => missing == reference,
+      EnvironmentRefusal::Denied(denied) => {
+        denied.iter().any(|denied| denied == reference)
+      }
+    }
+  }
+
+  /// The error recorded for a refused environment: the refusal of
+  /// that environment alone, which the record targets.
+  pub(crate) fn own_error(&self) -> mogh_error::Error {
+    match self {
+      EnvironmentRefusal::Missing(_) => {
+        anyhow!("Failed to find environment")
+      }
+      EnvironmentRefusal::Denied(_) => {
+        anyhow!("Permission denied for secret read")
+      }
+    }
+    .status_code(self.status())
+  }
+
+  /// The error recorded for the request's other environments,
+  /// which were not read because of the refused ones.
+  pub(crate) fn others_error(&self) -> mogh_error::Error {
+    match self {
+      EnvironmentRefusal::Missing(_) => anyhow!(
+        "Not read: another environment of the request was not found"
+      ),
+      EnvironmentRefusal::Denied(_) => anyhow!(
+        "Not read: another environment of the request was refused"
+      ),
+    }
+    .status_code(self.status())
+  }
+}
+
 /// Resolve each environment reference (id or path; it must exist
 /// and be active) in order, and check the client is granted secret
-/// read on every one. The references refused are named as the
-/// request gave them, and to a scoped client a missing environment
-/// is refused just like an ungranted one (403, see
+/// read on every one, refused as an [EnvironmentRefusal] naming
+/// each refused reference once. To a scoped client a missing
+/// environment is refused just like an ungranted one (403, see
 /// [readable_environment]) unless it is an id the client is
-/// granted; those, and unscoped clients, get the 404.
+/// granted; those, and unscoped clients, get the 404. An
+/// environment named again stays in the list: where it counts is
+/// the reader's rule (see [last_places], [expand_requested]).
 async fn resolve_permitted_environments(
   client: &Client,
   references: &[String],
@@ -45,7 +134,7 @@ async fn resolve_permitted_environments(
   let resolved =
     query::environment::resolve_environment_refs(references).await?;
   let mut environments = Vec::with_capacity(references.len());
-  let mut denied = Vec::new();
+  let mut denied: Vec<String> = Vec::new();
   for (reference, environment) in references.iter().zip(resolved) {
     match environment {
       Some(environment) if access.can_read(&environment.id) => {
@@ -53,21 +142,18 @@ async fn resolve_permitted_environments(
       }
       None if !access.hides_missing(reference) => {
         return Err(
-          anyhow!("Failed to find environment '{reference}'")
-            .status_code(StatusCode::NOT_FOUND),
+          EnvironmentRefusal::Missing(reference.clone()).into_error(),
         );
       }
-      _ => denied.push(reference.as_str()),
+      _ => {
+        if !denied.contains(reference) {
+          denied.push(reference.clone())
+        }
+      }
     }
   }
   if !denied.is_empty() {
-    return Err(
-      anyhow!(
-        "Permission denied for secret read in environments: {}",
-        denied.join(", ")
-      )
-      .status_code(StatusCode::FORBIDDEN),
-    );
+    return Err(EnvironmentRefusal::Denied(denied).into_error());
   }
   Ok(environments)
 }
@@ -282,11 +368,12 @@ async fn merged_environment_entries(
   let requested =
     resolve_permitted_environments(client, references).await?;
   let environments = if local_only {
-    requested
+    last_places(requested)
       .into_iter()
       .map(|environment| (environment, false))
       .collect()
   } else {
+    // Each environment (and ancestor) once, at its first place.
     expand_requested(requested).await?
   };
   let chains = if local_only {
@@ -301,7 +388,7 @@ async fn merged_environment_entries(
     .await?
   };
   // Every environment's local secrets in one query.
-  let secrets_by_environment =
+  let mut secrets_by_environment =
     query::secret::list_environments_secrets(
       &environments
         .iter()
@@ -329,21 +416,28 @@ async fn merged_environment_entries(
     let mut chain_entries = Vec::new();
     if let Some(chain) = chains.get(&environment.id.0) {
       for (mapping, provider) in chain {
+        // The enumeration's status is kept, as the interpolation
+        // keeps it: a provider credential under a key awaiting
+        // initialization is the 409 a local secret under that key
+        // gets, an unreachable key's KMS a 503, a refusal of the
+        // remote store a 400.
         let values = crate::secret_providers::fetch_mapping_entries(
           mapping, provider,
         )
         .await
         .map_err(|e| {
-          e.error.context(format!(
-            "Secret mapping '{}' failed to enumerate",
-            mapping.name
-          ))
+          e.error
+            .context(format!(
+              "Secret mapping '{}' failed to enumerate",
+              mapping.name
+            ))
+            .status_code(e.status)
         })?;
         let mut entries = Vec::with_capacity(values.len());
         for (name, value) in values {
           // Remote stores allow names env syntax cannot round
           // trip; one such name must not fail the whole export.
-          if !crate::env_file::representable_name(&name) {
+          if !crate::env_file::representable_env_name(&name) {
             warn!(
               "Skipping entry {name:?} from secret mapping '{}': not representable in env file syntax",
               mapping.name
@@ -357,16 +451,16 @@ async fn merged_environment_entries(
               "via secret mapping '{}'",
               mapping.name
             )),
+            ..Default::default()
           });
         }
         chain_entries.push(entries);
       }
     }
-    // Cloned, not taken: an environment listed twice (a repeated
-    // `local_only` reference) serves its secrets at each place.
+    // Taken: every environment is listed once (see [last_places]
+    // and [expand_requested]).
     let secrets = secrets_by_environment
-      .get(&environment.id.0)
-      .cloned()
+      .remove(&environment.id.0)
       .unwrap_or_default();
     let mut locals = Vec::with_capacity(secrets.len());
     for secret in secrets {
@@ -384,6 +478,7 @@ async fn merged_environment_entries(
         name: secret.name,
         value,
         description: annotate(secret.description),
+        ..Default::default()
       });
     }
     sources.push((chain_entries, locals));
@@ -399,6 +494,24 @@ async fn merged_environment_entries(
       .then_with(|| a.name.cmp(&b.name))
   });
   Ok(entries)
+}
+
+/// The environments in request order, each at its last place only
+/// (`x, y, x` -> `y, x`): a `local_only` export lets a later
+/// environment win the names they share, so an environment listed
+/// twice wins again at its second place, which its last place
+/// alone serves exactly the same, reading and decrypting it once.
+fn last_places(
+  environments: Vec<EnvironmentRecord>,
+) -> Vec<EnvironmentRecord> {
+  let mut seen = std::collections::HashSet::new();
+  let mut kept = environments
+    .into_iter()
+    .rev()
+    .filter(|environment| seen.insert(environment.id.0.clone()))
+    .collect::<Vec<_>>();
+  kept.reverse();
+  kept
 }
 
 /// The requested environments expanded to their ancestor chains
@@ -568,7 +681,7 @@ mod tests {
     EnvFileEntry {
       name: name.into(),
       value: value.into(),
-      description: String::new(),
+      ..Default::default()
     }
   }
 

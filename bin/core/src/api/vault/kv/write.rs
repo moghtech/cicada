@@ -43,17 +43,20 @@ static WRITE_LOCKS: LazyLock<
 /// update. KV v2 writes are upserts: two unlocked first writes of
 /// a name would both find nothing and both create, the loser
 /// failing on the unique index with a 409 where Vault takes both
-/// (last write wins). And `cas` is a compare-and-set, so the
-/// version check and the write that follows it must not interleave
-/// with another writer of the same secret: two `cas=0` creates
-/// would otherwise both pass the check.
+/// (last write wins), and two `cas=0` creates would both pass the
+/// version check, the loser failing the same way rather than with
+/// Vault's check-and-set error.
 ///
-/// Done in process, HA blocker: a Vault client talks to one
-/// Core, and the alternative (a database advisory lock) would buy
-/// cross-instance ordering that the rest of this surface does not
-/// promise either. With two Core instances each serializes its own
-/// writers, and a lost race still fails on the unique index (409)
-/// for a create, or with the next version for an update.
+/// An update's `cas` does not rest on this lock: the version is
+/// checked again on the secret's locked row at the write
+/// ([query::secret::update_secret_data_checkpointed]), so it holds
+/// against every writer of the secret, the native api's included,
+/// which never take this lock.
+///
+/// Done in process: one Core serves a database (several would each
+/// run their own provider syncs, see the docsite's Database
+/// section), so every writer of the Vault API is here; a lost create
+/// race still fails on the unique index (409).
 async fn write_guard(
   environment: &EnvironmentId,
   name: &str,
@@ -146,6 +149,9 @@ pub(super) async fn write_secret(
   let current =
     query::secret::find_active_secret(&environment.id, &name).await?;
 
+  // The version `cas` names, for the update to check again under
+  // the secret's lock (see [write_guard]).
+  let mut expected_version = None;
   if let Some(cas) = body.options.and_then(|options| options.cas) {
     // The version the path reads and reports: the environment's
     // own secret's, else the one it sees up the tree (an inherited
@@ -178,6 +184,7 @@ pub(super) async fn write_secret(
         "check-and-set parameter did not match the current version",
       ));
     }
+    expected_version = Some(current_version);
   }
 
   let secret_id = match current {
@@ -219,13 +226,16 @@ pub(super) async fn write_secret(
     }
     Some(secret) => {
       let secret_id = secret.id.clone();
-      let res = UpdateSecretData {
-        id: secret.id,
-        data: value,
-        checkpoint_name: None,
-        checkpoint_description: None,
-      }
-      .resolve(&write_args(&client, ip))
+      let res = crate::api::write::secret::update_secret_data(
+        &client,
+        UpdateSecretData {
+          id: secret.id,
+          data: value,
+          checkpoint_name: None,
+          checkpoint_description: None,
+        },
+        expected_version,
+      )
       .await;
       // The target id is known before the call: record it whether
       // or not the update succeeded.

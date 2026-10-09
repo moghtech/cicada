@@ -7,7 +7,6 @@ use std::net::IpAddr;
 use axum::{
   Extension,
   body::Bytes,
-  extract::Path,
   http::{Method, StatusCode},
   response::Response,
 };
@@ -31,7 +30,7 @@ use crate::{
 };
 
 use super::{
-  super::{VaultError, kv_err, respond_with_warnings},
+  super::{VaultError, VaultPath, kv_err, respond_with_warnings},
   no_content, permit, publish_environment_changed, resolve_path,
   target, visible, write_args,
 };
@@ -161,7 +160,7 @@ fn versions_body(body: &[u8]) -> Result<VersionsBody, VaultError> {
 pub async fn delete_versions(
   Extension(client): Extension<Client>,
   RequestIp(ip): RequestIp,
-  Path(path): Path<String>,
+  VaultPath(path): VaultPath,
   body: Bytes,
 ) -> Result<Response, VaultError> {
   let (environment, name, access) =
@@ -204,7 +203,7 @@ pub async fn delete_versions(
 pub async fn undelete(
   Extension(client): Extension<Client>,
   RequestIp(ip): RequestIp,
-  Path(path): Path<String>,
+  VaultPath(path): VaultPath,
 ) -> Result<Response, VaultError> {
   let (environment, name, access) =
     resolve_path(&client, &path).await?;
@@ -264,7 +263,7 @@ pub async fn destroy(
   method: Method,
   Extension(client): Extension<Client>,
   RequestIp(ip): RequestIp,
-  Path(path): Path<String>,
+  VaultPath(path): VaultPath,
   body: Bytes,
 ) -> Result<Response, VaultError> {
   if method != Method::POST && method != Method::PUT {
