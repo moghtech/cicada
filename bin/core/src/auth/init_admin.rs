@@ -15,7 +15,7 @@ use cicada_client::entities::{
   config::core::DEFAULT_INIT_ADMIN_PASSWORD, log::LogOperation,
 };
 use mogh_auth_server::AuthImpl as _;
-use mogh_error::anyhow::Context as _;
+
 use tracing::{info, warn};
 
 use crate::{
@@ -93,18 +93,14 @@ pub async fn create_init_admin(
   }
   CicadaAuthImpl.validate_username(username)?;
   CicadaAuthImpl.validate_password(password)?;
-  // bcrypt takes tens of milliseconds by design: off the runtime's
-  // threads, like the auth server hashes a sign up's password.
-  let hashed_password = {
-    let password = password.to_string();
-    let cost = CicadaAuthImpl.local_auth_bcrypt_cost();
-    tokio::task::spawn_blocking(move || {
-      bcrypt::hash(password.as_bytes(), cost)
-    })
-    .await
-    .context("Failed to hash the init admin's password")?
-    .context("Failed to hash the init admin's password")?
-  };
+  // Hashed as the auth server hashes a sign up's password (bcrypt
+  // takes tens of milliseconds by design): off the runtime's
+  // threads, within the budget logins share.
+  let hashed_password = mogh_auth_server::hash_password(
+    password,
+    CicadaAuthImpl.local_auth_bcrypt_cost(),
+  )
+  .await?;
   audit::system_scoped(METHOD, async {
     let Some(user) = query::user::create_first_user(
       username.to_string(),

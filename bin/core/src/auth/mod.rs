@@ -14,15 +14,17 @@ use cicada_client::{
     user::UserId,
   },
 };
-use mogh_auth_client::{
-  config::{ExternalLoginProvider, TrustedIssuer},
-  passkey::Passkey,
+use mogh_auth_client::config::{
+  ExternalLoginProvider, TrustedIssuer,
 };
 use mogh_auth_server::{
   AcceptedSignature, AuthImpl, Login, LoginKind,
   RequestAuthentication,
-  api_key::{AuthApiKey, BoxAuthApiKey},
-  middleware::{check_cidr_whitelist, get_jwt_user_id},
+  api_key::{
+    AuthApiKey, BoxAuthApiKey, StoredApiKey, StoredSigningKey,
+  },
+  middleware::check_cidr_whitelist,
+  passkey::Passkey,
   provider::{
     external::ExternalLoginInfo,
     jwt::JwtProvider,
@@ -44,16 +46,18 @@ use crate::{
   auth::audit::{
     record, record_granted_login, recorded, user_target,
   },
-  auth::middleware::{
-    Authenticated, deleted_user_unauthorized, find_verify_api_key,
-    get_client_from_auth,
+  auth::{
+    api_key::find_verify_api_key,
+    middleware::{
+      Authenticated, deleted_user_unauthorized, get_client_from_auth,
+      user_not_enabled,
+    },
   },
   config::core_config,
   db::{
     query::{
       api_key::{
         CreateApiKeyQuery, create_api_key, delete_api_key_with_key,
-        find_api_key,
       },
       signing_key::{
         CreateSigningKeyQuery, create_signing_key,
@@ -71,10 +75,10 @@ use crate::{
 pub mod api_key;
 pub mod audit;
 pub mod init_admin;
-mod load_cache;
 pub mod login_provider;
 pub mod middleware;
 pub mod replay;
+pub mod session;
 #[cfg(test)]
 mod signed_requests;
 pub mod signing_key;
@@ -83,63 +87,82 @@ pub mod trusted_issuer;
 
 /// Core's session jwts, signed with `jwt_secret` (a secret generated
 /// for the run when it is empty).
+///
+/// An expired one which verified is refused by the auth server
+/// without counting against the client's ip
+/// (`JwtProvider::decode_claims` marks it `uncounted`): it is no
+/// guess at a credential, and a tab left open past its session must
+/// not lock its ip out of logging in again.
 struct SessionJwts {
   /// Issues and verifies them: the auth server's
   /// [jwt_provider](AuthImpl::jwt_provider).
   provider: JwtProvider,
-  /// Verifies them as [Self::provider] does, all but their expiry:
-  /// it tells a session which only expired from a token which never
-  /// verified ([session_jwt_expired]).
-  ignoring_expiry: JwtProvider,
   /// The secret, for the suites to sign tokens of any age.
   #[cfg(test)]
   secret: String,
 }
 
-static SESSION_JWTS: LazyLock<SessionJwts> = LazyLock::new(|| {
-  let config = core_config();
-  let secret = if config.jwt_secret.is_empty() {
-    random_string(40)
-  } else {
-    config.jwt_secret.clone()
-  };
-  let ttl_ms = get_timelength_in_ms(
-    config.jwt_ttl.to_string().parse().unwrap_or_else(|e| {
-      warn!(
-        "Failed to parse 'jwt_ttl' | Using default of 1-day | {e:?}"
-      );
-      Timelength::OneDay
-    }),
-  );
-  let provider = JwtProvider::new(secret.as_bytes(), ttl_ms);
-  let mut validation = provider.validation().clone();
-  validation.validate_exp = false;
-  // The first one has already warned about a short secret.
-  let ignoring_expiry = tracing::subscriber::with_default(
-    tracing::subscriber::NoSubscriber::default(),
-    || JwtProvider::new(secret.as_bytes(), ttl_ms),
-  )
-  .with_validation(validation);
-  SessionJwts {
-    provider,
-    ignoring_expiry,
-    #[cfg(test)]
-    secret,
+impl SessionJwts {
+  /// Core's session jwts with `jwt_secret`, or with 40 random
+  /// characters for the run when it is empty (sessions then end on
+  /// restart). A configured secret shorter than
+  /// [MIN_SECRET_BYTES](mogh_auth_server::provider::jwt::MIN_SECRET_BYTES)
+  /// is refused ([JwtProvider::try_new]): anyone holding a session
+  /// (or a workload token) could guess it offline from their token
+  /// and sign one for any user.
+  fn new(
+    jwt_secret: &str,
+    jwt_ttl: cicada_client::entities::Timelength,
+  ) -> mogh_error::anyhow::Result<SessionJwts> {
+    let secret = if jwt_secret.is_empty() {
+      random_string(40)
+    } else {
+      jwt_secret.to_string()
+    };
+    let ttl_ms = get_timelength_in_ms(
+      jwt_ttl.to_string().parse().unwrap_or_else(|e| {
+        warn!(
+          "Failed to parse 'jwt_ttl' | Using default of 1-day | {e:?}"
+        );
+        Timelength::OneDay
+      }),
+    );
+    Ok(SessionJwts {
+      provider: JwtProvider::try_new(secret.as_bytes(), ttl_ms)?,
+      #[cfg(test)]
+      secret,
+    })
   }
-});
+}
 
-/// Whether `jwt` is one of Core's session jwts which verifies (its
-/// signature, `iss` / `aud`, not issued in the future) but has
-/// expired. Refused all the same, but not as a failed
-/// authentication: it is no guess at a credential, and a tab left
-/// open past its session must not lock its ip out of logging in
-/// again ([refuse_expired_session](middleware::refuse_expired_session)).
-/// A token which doesn't verify at all (forged, malformed, signed
-/// with another secret) is not one.
-pub fn session_jwt_expired(jwt: &str) -> bool {
-  let jwts = &*SESSION_JWTS;
-  jwts.provider.decode_claims(jwt).is_err()
-    && jwts.ignoring_expiry.decode_claims(jwt).is_ok()
+/// Built from the config on first use, which [check_session_jwts]
+/// makes at startup: Core does not start on a refused secret.
+static SESSION_JWTS: LazyLock<Result<SessionJwts, String>> =
+  LazyLock::new(|| {
+    let config = core_config();
+    SessionJwts::new(&config.jwt_secret, config.jwt_ttl)
+      .map_err(|e| format!("{e:#}"))
+  });
+
+/// Refuses a `jwt_secret` Core can't issue sessions with (shorter
+/// than 32 bytes), checked at startup with the rest of the config.
+pub fn check_session_jwts() -> mogh_error::anyhow::Result<()> {
+  match &*SESSION_JWTS {
+    Ok(_) => Ok(()),
+    Err(e) => Err(anyhow!("{e}")),
+  }
+}
+
+/// The session jwt provider. Where the secret was refused (Core
+/// does not start then, [check_session_jwts]) one which issues and
+/// accepts nothing.
+fn session_jwt_provider() -> &'static JwtProvider {
+  static REFUSED: LazyLock<JwtProvider> =
+    LazyLock::new(|| JwtProvider::new(&[], 0));
+  match &*SESSION_JWTS {
+    Ok(jwts) => &jwts.provider,
+    Err(_) => &REFUSED,
+  }
 }
 
 /// A session jwt for `user_id` with any `iat` / `exp` (unix
@@ -162,7 +185,7 @@ pub(crate) fn sign_session_jwt(
       auth_time: None,
     },
     &jsonwebtoken::EncodingKey::from_secret(
-      SESSION_JWTS.secret.as_bytes(),
+      SESSION_JWTS.as_ref().unwrap().secret.as_bytes(),
     ),
   )
   .unwrap()
@@ -172,7 +195,10 @@ pub(crate) fn sign_session_jwt(
 /// ([Login::token_expires]: the issued jwt's `exp` — a workload
 /// rule's `token_ttl_secs` capped at `jwt_ttl`, everything else
 /// `jwt_ttl`) as a timestamp for the audit row, saturating outside
-/// chrono's range.
+/// chrono's range. For an external (callback) login it is an
+/// estimate made at the callback: the jwt is only issued when the
+/// UI redeems the login, up to 2 minutes later (and expires that
+/// much later), or never when it isn't redeemed.
 fn login_expires_at(token_expires: u64) -> Iso8601Timestamp {
   chrono::DateTime::from_timestamp(
     i64::try_from(token_expires).unwrap_or(i64::MAX),
@@ -450,8 +476,10 @@ impl AuthUserImpl for AuthUser {
   /// The user of a workload identity rule. The auth server then
   /// refuses it the whole management api (passwords, 2FA, api keys,
   /// linked logins, ...): a workload must not mint itself a
-  /// credential that outlives its rule. Cicada's own api has no
-  /// request creating a credential for the caller.
+  /// credential that outlives its rule. Cicada's own requests
+  /// creating a credential for anyone (onboarding and recovery keys,
+  /// devices and their keys, users with a password) refuse it too
+  /// ([Client::can_mint_credentials](middleware::Client::can_mint_credentials)).
   fn is_workload(&self) -> bool {
     self.record.workload.is_some()
   }
@@ -463,22 +491,23 @@ impl AuthUserImpl for AuthUser {
   }
 }
 
-/// Trims a user supplied cidr whitelist (users, devices, api keys)
-/// and refuses invalid entries with 400, so a whitelist that would
-/// fail closed at request time (500) never reaches the database.
-///
-/// Entries that are empty after trimming are dropped rather than refused.
-/// The auth server's own api key whitelist normalization does the same.
+/// A cidr whitelist a client sent for a user, a device, an
+/// onboarding key or an owned credential's update, held to the rules
+/// of the auth server's api key and signing key whitelists
+/// ([mogh_auth_server::validations::normalize_cidr_whitelist]):
+/// entries trimmed, blank and repeated ones dropped, at most
+/// [MAX_CIDR_WHITELIST_ENTRIES](mogh_auth_server::validations::MAX_CIDR_WHITELIST_ENTRIES)
+/// of them, each valid (400 otherwise). So a whitelist which would
+/// fail closed at request time (500) never reaches the database, and
+/// none grows without bound: it is parsed again on every request of
+/// its holder (an onboarding key's holder names a device's).
 pub fn normalize_cidr_whitelist(
   cidr_whitelist: Vec<String>,
 ) -> mogh_error::Result<Vec<String>> {
-  let cidr_whitelist = cidr_whitelist
-    .into_iter()
-    .map(|entry| entry.trim().to_string())
-    .filter(|entry| !entry.is_empty())
-    .collect::<Vec<_>>();
-  CicadaAuthImpl.validate_cidr_whitelist(&cidr_whitelist)?;
-  Ok(cidr_whitelist)
+  mogh_auth_server::validations::normalize_cidr_whitelist(
+    &CicadaAuthImpl,
+    cidr_whitelist,
+  )
 }
 
 /// [normalize_cidr_whitelist] of an optional whitelist: `None`
@@ -582,8 +611,8 @@ fn external_login_link(info: ExternalLoginInfo) -> ExternalLoginLink {
 
 /// Links the login to the user, recorded against the request
 /// ([AuthImpl::link_external_login]). The auth server links in the
-/// callback of an external login, which the audit layer named for
-/// the login a callback usually completes (`ExternalLoginCallback`):
+/// callback of an external login, which the trail names for the
+/// login a callback usually completes (`ExternalLoginCallback`):
 /// the request is renamed after the update made instead,
 /// `LinkExternalLogin`, for this record and the sync of the
 /// provider's report that follows it ([audit::set_method]).
@@ -771,14 +800,15 @@ impl AuthImpl for CicadaAuthImpl {
   }
 
   /// The user, its TOTP secret decrypted ([AuthUser::load]) only
-  /// in the request checking a code ([TOTP_LOGIN_REQUEST]), the
-  /// one place the auth server reads the secret itself. Every other
-  /// request (the manage api, the other logins) only asks whether
-  /// TOTP is on and gets the secret [sealed](Totp::Sealed)
-  /// ([AuthUser::from]), so the plaintext never sits in memory
-  /// for them, and an unavailable key costs them nothing. A request
-  /// the audit layer did not name gets it sealed too, which fails
-  /// closed. When the secret can't be decrypted for a code check
+  /// in the request checking a code ([TOTP_LOGIN_REQUEST], as the
+  /// auth server names the request it handles: its request context,
+  /// whichever form of the login route it came by), the one place
+  /// the auth server reads the secret itself. Every other request
+  /// (the manage api, the other logins) only asks whether TOTP is on
+  /// and gets the secret [sealed](Totp::Sealed) ([AuthUser::from]),
+  /// so the plaintext never sits in memory for them, and an
+  /// unavailable key costs them nothing. A call outside a request of
+  /// the auth server gets it sealed too, which fails closed. When the secret can't be decrypted for a code check
   /// (the cause is logged), the check is refused (503) with a
   /// message pointing at the recovery codes.
   fn get_user(
@@ -792,8 +822,8 @@ impl AuthImpl for CicadaAuthImpl {
       let user = get_user(&user_id)
         .await
         .map_err(deleted_user_unauthorized)?;
-      let checking_code = audit::current_method().as_deref()
-        == Some(TOTP_LOGIN_REQUEST);
+      let checking_code =
+        audit::current_method() == Some(TOTP_LOGIN_REQUEST);
       let user = if checking_code {
         AuthUser::load(user).await
       } else {
@@ -860,7 +890,7 @@ impl AuthImpl for CicadaAuthImpl {
   > {
     Box::pin(async move {
       let Authenticated {
-        mut client,
+        client,
         api_key,
         device_key,
       } = get_client_from_auth(
@@ -870,9 +900,9 @@ impl AuthImpl for CicadaAuthImpl {
         req.headers(),
       )
       .await?;
-      // Sanitize the user for safety before
-      // attaching to the request handlers.
-      client.sanitize();
+      // Nothing secret to take out first: a user is its entity
+      // (no password hash or second factor in it), and the device /
+      // key records hold public keys only.
       req.extensions_mut().insert(client);
       if let Some(api_key) = api_key {
         req.extensions_mut().insert(api_key);
@@ -904,11 +934,12 @@ impl AuthImpl for CicadaAuthImpl {
   /// its signature is refused a second time
   /// ([Self::accept_signed_request]). Device, onboarding and
   /// recovery keys are refused (403). A disabled
-  /// user's still valid credential is refused as well (401), every
+  /// user's still valid credential is refused as well (403 "User is
+  /// not enabled", uncounted: the credential authenticated), every
   /// request `GetUserId` included, before the auth server's own
   /// check ([AuthUser]'s `is_enabled`, which would let `GetUserId`
   /// through and answer the rest 403), and so is a workload user's
-  /// signing key (they hold none).
+  /// signing key (they hold none: 401).
   fn get_user_id_from_request_authentication(
     &self,
     auth: RequestAuthentication,
@@ -916,9 +947,15 @@ impl AuthImpl for CicadaAuthImpl {
   ) -> mogh_auth_server::DynFuture<mogh_error::Result<String>> {
     Box::pin(async move {
       let mut signed = false;
+      // A session: checked against the sessions the user ended once
+      // the user is loaded.
+      let mut session = None;
       let user_id = match auth {
         RequestAuthentication::Jwt(jwt) => {
-          get_jwt_user_id(&CicadaAuthImpl, &jwt)?
+          let claims = session::claims(&jwt)?;
+          let user_id = claims.sub.clone();
+          session = Some((claims, jwt));
+          user_id
         }
         // Verified as the request apis verify a key: the secret,
         // and the key's own whitelist. The user's whitelist is the
@@ -962,15 +999,21 @@ impl AuthImpl for CicadaAuthImpl {
       let user = get_user(&user_id)
         .await
         .map_err(deleted_user_unauthorized)?;
-      if !user.enabled || (signed && user.workload.is_some()) {
+      if let Some((claims, jwt)) = &session {
+        session::check(&user, claims, jwt)?;
+      }
+      // Workload users hold no signing key (refused when created):
+      // one found anyway authenticates nothing.
+      if signed && user.workload.is_some() {
         return Err(
           anyhow!("Invalid client credentials")
-            .status_code(StatusCode::UNAUTHORIZED),
+            .status_code(StatusCode::UNAUTHORIZED)
+            .uncounted(),
         );
       }
-      // The records of this request name the caller (a session
-      // is named by the audit layer already).
-      audit::set_actor(&user_id);
+      if !user.enabled {
+        return Err(user_not_enabled());
+      }
       Ok(user_id)
     })
   }
@@ -980,7 +1023,7 @@ impl AuthImpl for CicadaAuthImpl {
   // =========
 
   fn jwt_provider(&self) -> &JwtProvider {
-    &SESSION_JWTS.provider
+    session_jwt_provider()
   }
 
   fn passkey_provider(&self) -> Option<&PasskeyProvider> {
@@ -1014,17 +1057,20 @@ impl AuthImpl for CicadaAuthImpl {
   /// `no_users_exist` is the auth server's own pre-check, which
   /// two simultaneous first sign ups both pass: the flags are
   /// decided again inside the insert instead (see
-  /// [sign_up_user_body]).
+  /// [sign_up_user_body]), and with local registration disabled the
+  /// loser is refused there ([sign_up_user]).
   fn sign_up_local_user(
     &self,
     username: String,
     hashed_password: String,
     _no_users_exist: bool,
   ) -> mogh_auth_server::DynFuture<mogh_error::Result<String>> {
+    let registration_disabled = self.local_registration_disabled();
     Box::pin(async move {
       let created = sign_up_user(
         sign_up_user_body(username, Some(hashed_password), None),
         None,
+        registration_disabled,
       )
       .await;
       record_sign_up(&created);
@@ -1206,7 +1252,10 @@ impl AuthImpl for CicadaAuthImpl {
     })
   }
 
-  /// See [Self::sign_up_local_user] on `no_users_exist`.
+  /// See [Self::sign_up_local_user] on `no_users_exist`; the
+  /// registration which decides the loser of a first sign up race
+  /// is the provider's ([AuthImpl::external_registration_disabled],
+  /// closed for a provider removed meanwhile).
   ///
   /// The groups the provider reports (OIDC group mapping) become
   /// the new user's groups, and a user in one of the provider's
@@ -1220,6 +1269,19 @@ impl AuthImpl for CicadaAuthImpl {
     _no_users_exist: bool,
   ) -> mogh_auth_server::DynFuture<mogh_error::Result<String>> {
     Box::pin(async move {
+      let provider = match login_provider::static_providers()
+        .into_iter()
+        .find(|provider| provider.id == info.provider_id)
+      {
+        Some(provider) => Some(provider),
+        None => {
+          login_provider::get_provider(info.provider_id.clone())
+            .await?
+        }
+      };
+      let registration_disabled = provider.is_none_or(|provider| {
+        CicadaAuthImpl.external_registration_disabled(&provider)
+      });
       let admin = info.admin == Some(true);
       let groups = info.groups.clone();
       let body =
@@ -1235,6 +1297,7 @@ impl AuthImpl for CicadaAuthImpl {
           }
         },
         Some(external_login_link(info)),
+        registration_disabled,
       )
       .await;
       record_sign_up(&created);
@@ -1359,6 +1422,14 @@ impl AuthImpl for CicadaAuthImpl {
     Box::pin(trusted_issuer::sync_workload_users(issuer_id, rules))
   }
 
+  /// See [trusted_issuer::remove_workload_users_except].
+  fn remove_workload_users_except(
+    &self,
+    live: Vec<mogh_auth_server::provider::workload::LiveIssuer>,
+  ) -> mogh_auth_server::DynFuture<mogh_error::Result<()>> {
+    Box::pin(trusted_issuer::remove_workload_users_except(live))
+  }
+
   fn delete_trusted_issuer(
     &self,
     id: String,
@@ -1413,16 +1484,9 @@ impl AuthImpl for CicadaAuthImpl {
         LogOperation::Update,
         Some(&user_id),
         |_| target,
-        // The empty hash means password login is not set up.
-        update_user_fields(
-          user_id.clone(),
-          UpdateUserFields {
-            password: Some(String::new()),
-            ..Default::default()
-          },
-        )
-        .await
-        .map(|_| ()),
+        // Refused when no linked provider remains, decided under
+        // the user's row lock.
+        unlink_local_login(user_id.clone()).await.map(|_| ()),
       )
     })
   }
@@ -1446,6 +1510,50 @@ impl AuthImpl for CicadaAuthImpl {
           .await
           .map(|_| ()),
       )
+    })
+  }
+
+  /// The passkey a login used, with the signature counter its
+  /// authenticator reported: no change of how the user logs in, so
+  /// nothing is recorded or ended. Written only while the user's
+  /// stored passkey is still that credential, never over an
+  /// unenrollment or a re-enrollment made during the login, which
+  /// is refused instead (409: the passkey it proved no longer is the
+  /// user's).
+  fn update_user_passkey_counter(
+    &self,
+    user_id: String,
+    passkey: Passkey,
+  ) -> mogh_auth_server::DynFuture<mogh_error::Result<()>> {
+    Box::pin(async move {
+      if update_user_passkey_counter(&user_id, &passkey).await? {
+        return Ok(());
+      }
+      Err(
+        anyhow!("The passkey changed while logging in, log in again")
+          .status_code(StatusCode::CONFLICT),
+      )
+    })
+  }
+
+  /// A change of how the user logs in (the password, TOTP or a
+  /// passkey enrolled or removed, a login unlinked) ends the user's
+  /// other sessions: a stolen session must not outlive the victim's
+  /// password change. The one which made the change is kept (see
+  /// [session]); a change made with an api key or signing key keeps
+  /// none.
+  fn credentials_changed(
+    &self,
+    user_id: String,
+    _change: mogh_auth_server::CredentialChange,
+    kept_jwt: Option<String>,
+  ) -> mogh_auth_server::DynFuture<mogh_error::Result<()>> {
+    Box::pin(async move {
+      end_user_sessions(
+        &user_id,
+        kept_jwt.as_deref().map(session::hash),
+      )
+      .await
     })
   }
 
@@ -1570,20 +1678,17 @@ impl AuthImpl for CicadaAuthImpl {
     cicada_client::MAX_HTTP_BODY_BYTES
   }
 
-  /// Core bounds a signed request by its own timestamp: its body
-  /// has to arrive within the tolerance plus
-  /// [MAX_SIGNED_BODY_WAIT_MS](replay::MAX_SIGNED_BODY_WAIT_MS) of
-  /// it ([replay::body_deadline], which every api reading a signed
-  /// body sits behind). The auth server counts from when the headers
-  /// arrived, up to a tolerance before the timestamp: its wait is
-  /// set no shorter than that deadline, which is the one in effect.
+  /// How long the body of a signed request may take once its
+  /// headers arrived (408 after):
+  /// [MAX_SIGNED_BODY_WAIT_MS](replay::MAX_SIGNED_BODY_WAIT_MS). The
+  /// headers arrive within the timestamp tolerance of the request's
+  /// own timestamp, so its body is in within the tolerance plus this
+  /// of it, the window [replay::check_fresh] holds a signature to.
+  /// The one deadline of a signed body: the auth server reads it
+  /// first wherever Core takes one (the request apis, `/auth/manage`,
+  /// `/supporter`).
   fn signed_request_body_timeout(&self) -> std::time::Duration {
-    let tolerance =
-      core_config().signed_request_timestamp_tolerance_ms;
-    std::time::Duration::from_millis(
-      replay::MAX_SIGNED_BODY_WAIT_MS
-        .saturating_add(tolerance.saturating_mul(2)),
-    )
+    std::time::Duration::from_millis(replay::MAX_SIGNED_BODY_WAIT_MS)
   }
 
   /// A signed request whose signer authenticated, right before it is
@@ -1653,9 +1758,30 @@ impl AuthImpl for CicadaAuthImpl {
     })
   }
 
-  /// The usable key (401 otherwise). Only reached by the auth
-  /// server's own request authentication, which Cicada overrides
-  /// (the same check, [signing_key::find_verify_signing_key]).
+  /// Any key with the public key, disabled and expired ones
+  /// included: the auth server's default `get_signing_key_owner_id`
+  /// answers from it (`DeleteSigningKey`, the create's pre-check: 404
+  /// when there is none).
+  fn find_signing_key(
+    &self,
+    public_key: String,
+  ) -> mogh_auth_server::DynFuture<
+    mogh_error::Result<Option<StoredSigningKey>>,
+  > {
+    Box::pin(async move {
+      Ok(
+        find_signing_key(&public_key)
+          .await?
+          .as_ref()
+          .map(signing_key::stored),
+      )
+    })
+  }
+
+  /// The usable key (401 otherwise): the default's check
+  /// ([verify_signing_key](mogh_auth_server::middleware::verify_signing_key):
+  /// found, unexpired), then the key enabled
+  /// ([signing_key::find_verify_signing_key]).
   fn get_signing_key(
     &self,
     public_key: String,
@@ -1671,22 +1797,6 @@ impl AuthImpl for CicadaAuthImpl {
           .into()
         },
       )
-    })
-  }
-
-  /// The owner of any key with the public key, disabled and
-  /// expired ones included (`DeleteSigningKey`, and the create's
-  /// pre-check): 404 when there is none.
-  fn get_signing_key_owner_id(
-    &self,
-    public_key: String,
-  ) -> mogh_auth_server::DynFuture<mogh_error::Result<String>> {
-    Box::pin(async move {
-      find_signing_key(&public_key)
-        .await?
-        .map(|key| key.user.0)
-        .context("No signing key found")
-        .status_code(StatusCode::NOT_FOUND)
     })
   }
 
@@ -1715,6 +1825,27 @@ impl AuthImpl for CicadaAuthImpl {
   // = API KEYS =
   // ============
 
+  /// Any api key with the key string, disabled and expired ones
+  /// included: the auth server's default `get_api_key_owner_id`
+  /// answers from it (the ownership check of its `DeleteApiKey`: 404
+  /// when there is none, here the key is the resource the request
+  /// addresses, not its credential).
+  fn find_api_key(
+    &self,
+    key: String,
+  ) -> mogh_auth_server::DynFuture<
+    mogh_error::Result<Option<StoredApiKey>>,
+  > {
+    Box::pin(async move {
+      Ok(api_key::find(key).await?.as_ref().map(api_key::stored))
+    })
+  }
+
+  /// The default's check
+  /// ([verify_api_key](mogh_auth_server::middleware::verify_api_key):
+  /// the secret on the auth server's bounded bcrypt pool, an unknown
+  /// key hashed all the same, then the expiry), then the key enabled
+  /// ([api_key::find_verify_api_key]). 401 for any refusal.
   fn get_api_key(
     &self,
     key: String,
@@ -1772,29 +1903,6 @@ impl AuthImpl for CicadaAuthImpl {
     })
   }
 
-  /// The ownership check in front of the auth surface's own
-  /// `DeleteApiKey`: a user may only delete their own keys (the
-  /// caller turns a mismatch into 403). Any key with the string,
-  /// disabled and expired ones included; 404 when there is none,
-  /// like `DeleteSigningKey`: here the key is the resource the
-  /// request addresses, not its credential, so not the 401 of the
-  /// credential lookup ([find_api_key]).
-  fn get_api_key_owner_id(
-    &self,
-    key: String,
-  ) -> mogh_auth_server::DynFuture<mogh_error::Result<String>> {
-    Box::pin(async move {
-      match find_api_key(key).await {
-        Ok(key) => Ok(key.user.0),
-        Err(e) if e.status == StatusCode::UNAUTHORIZED => Err(
-          anyhow!("No api key found")
-            .status_code(StatusCode::NOT_FOUND),
-        ),
-        Err(e) => Err(e),
-      }
-    })
-  }
-
   fn delete_api_key(
     &self,
     key: String,
@@ -1820,6 +1928,33 @@ impl AuthImpl for CicadaAuthImpl {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  /// A configured `jwt_secret` shorter than 32 bytes is refused (Core
+  /// doesn't start, see [check_session_jwts]); an empty one is a
+  /// random secret for the run, and a long one is used as given.
+  #[test]
+  fn short_jwt_secrets_are_refused() {
+    use cicada_client::entities::Timelength;
+    let e = SessionJwts::new("cicada2026", Timelength::OneDay)
+      .err()
+      .expect("a short secret is refused");
+    assert!(format!("{e:#}").contains("at least 32"), "{e:#}");
+    assert!(!format!("{e:#}").contains("cicada2026"), "{e:#}");
+    let random = SessionJwts::new("", Timelength::OneDay).unwrap();
+    assert_eq!(random.secret.len(), 40);
+    let configured = SessionJwts::new(
+      "a-configured-secret-of-at-least-32-bytes",
+      Timelength::OneDay,
+    )
+    .unwrap();
+    let jwt = configured.provider.encode_sub("user-1").unwrap().jwt;
+    assert_eq!(
+      configured.provider.decode_sub(&jwt).unwrap(),
+      "user-1"
+    );
+    // The default config (the suites') starts.
+    check_session_jwts().unwrap();
+  }
 
   /// Entries are trimmed, valid CIDR / bare ip entries (v4 and v6,
   /// IPv4-mapped included) pass, the empty whitelist passes (all
@@ -1864,6 +1999,42 @@ mod tests {
     assert_eq!(
       normalize_cidr_whitelist(vec![String::from("")]).unwrap(),
       Vec::<String>::new()
+    );
+    // Repeated entries are kept once, in their first place.
+    assert_eq!(
+      normalize_cidr_whitelist(vec![
+        String::from("10.0.0.0/8"),
+        String::from("::1"),
+        String::from(" 10.0.0.0/8"),
+      ])
+      .unwrap(),
+      ["10.0.0.0/8", "::1"]
+    );
+    // At most MAX_CIDR_WHITELIST_ENTRIES distinct entries: one
+    // more is refused (an onboarding key's holder names a device's
+    // whitelist, which every request of the device parses again).
+    let max =
+      mogh_auth_server::validations::MAX_CIDR_WHITELIST_ENTRIES;
+    let entries = |count: usize| {
+      (0..count)
+        .map(|i| format!("10.{}.{}.0/24", i / 256, i % 256))
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(
+      normalize_cidr_whitelist(entries(max)).unwrap().len(),
+      max
+    );
+    let mut repeated = entries(max);
+    repeated.extend(entries(max));
+    assert_eq!(
+      normalize_cidr_whitelist(repeated).unwrap().len(),
+      max
+    );
+    assert_eq!(
+      normalize_cidr_whitelist(entries(max + 1))
+        .unwrap_err()
+        .status,
+      axum::http::StatusCode::BAD_REQUEST
     );
     for invalid in
       ["nope", "10.0.0.0/33", "1.2.3", "10.0.0.0/8 10.0.0.0/8"]

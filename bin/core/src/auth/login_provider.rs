@@ -38,6 +38,7 @@ use mogh_auth_client::config::{
   ExternalLoginProvider, ExternalLoginProviderConfig, OidcConfig,
   TokenExchangeConfig,
 };
+use mogh_cache::LoadCache;
 use mogh_error::{
   AddStatusCodeError as _, StatusCode,
   anyhow::{Context as _, anyhow},
@@ -46,7 +47,6 @@ use zeroize::Zeroize as _;
 
 use crate::{
   audit::AuditTarget,
-  auth::load_cache::LoadCache,
   clients::ensure_url_no_userinfo,
   config::core_config,
   db::{
@@ -488,10 +488,11 @@ async fn seal_secret(
   Ok(UpdateSecret::Set(encryption_key.id, encrypted))
 }
 
-/// Deletes a stored provider and every user's link to it.
+/// Deletes a stored provider and every user's link to it, whether
+/// or not its stored configuration still parses.
 pub async fn delete_provider(
   provider_id: String,
-) -> mogh_error::Result<LoginProviderRecord> {
+) -> mogh_error::Result<query::DeletedLoginProvider> {
   let deleted = query::delete_login_provider(&provider_id).await;
   invalidate_cache();
   deleted

@@ -1,0 +1,802 @@
+//! Core's environment, read as the last config source by
+//! mogh_config's [EnvSource] (L2-11): each variable of
+//! [core_env_source] overrides one config field, whatever the config
+//! files hold. Every variable follows the [EnvSource] rules: names
+//! in any case, `<NAME>_FILE` holding the value in a file (eg. a
+//! docker secret, read trimmed, winning over `<NAME>`), a blank
+//! value counting as unset (the config file's value stays), the
+//! older names still read (with a warning when the current name is
+//! set too), and errors naming the variable, never its value.
+
+use std::{ffi::OsString, path::PathBuf};
+
+use mogh_config::{ConfigLoader, EnvSource};
+use serde::Deserialize;
+
+/// The settings of the config loading itself, read from the
+/// environment before the config files (they say which files).
+#[derive(Debug, Deserialize)]
+pub(super) struct LoaderEnv {
+  /// `CICADA_CONFIG_PATHS` (or `CICADA_CONFIG_PATH`): the config
+  /// files or folders, merged in order (later ones override earlier
+  /// ones). A `cicada://` path loads from another Cicada (never in
+  /// the health probe, see [super::probe_config]). Default:
+  /// `/config`, which in the image holds the bundled default config
+  /// (`/config/.default.config.toml`). Set blank, no config file is
+  /// loaded: the defaults, with the environment.
+  #[serde(default = "default_config_paths")]
+  pub config_paths: Vec<PathBuf>,
+  /// `CICADA_CONFIG_KEYWORDS` (or `CICADA_CONFIG_KEYWORD`): the
+  /// files of the config folders which load, those whose name
+  /// matches one of these wildcard patterns. Default: `*config.*`.
+  #[serde(default = "default_config_keywords")]
+  pub config_keywords: Vec<String>,
+  /// `CICADA_MERGE_NESTED_CONFIG`: merge nested config objects across
+  /// the config files. Default: `true`.
+  #[serde(default = "default_true")]
+  pub merge_nested_config: bool,
+  /// `CICADA_EXTEND_CONFIG_ARRAYS`: extend config arrays across the
+  /// config files. Default: `true`.
+  #[serde(default = "default_true")]
+  pub extend_config_arrays: bool,
+  /// `CICADA_CONFIG_DEBUG`: print which files and variables the
+  /// config is loaded from (the variables by name only).
+  #[serde(default)]
+  pub config_debug: bool,
+}
+
+fn default_config_paths() -> Vec<PathBuf> {
+  vec![PathBuf::from("/config")]
+}
+
+fn default_config_keywords() -> Vec<String> {
+  vec![String::from("*config.*")]
+}
+
+fn default_true() -> bool {
+  true
+}
+
+/// The variables of [LoaderEnv].
+pub(super) fn loader_env_source() -> EnvSource {
+  EnvSource::new("CICADA_")
+    .fields([
+      "config_paths",
+      "config_keywords",
+      "merge_nested_config",
+      "extend_config_arrays",
+      "config_debug",
+    ])
+    .alias("CICADA_CONFIG_PATH", "CICADA_CONFIG_PATHS")
+    .alias("CICADA_CONFIG_KEYWORD", "CICADA_CONFIG_KEYWORDS")
+    // Blank loads no config file, as it always did, rather than the
+    // default `/config`.
+    .allow_empty(["CICADA_CONFIG_PATHS"])
+}
+
+/// [LoaderEnv] from the environment `vars`.
+pub(super) fn loader_env(
+  vars: &[(OsString, OsString)],
+) -> mogh_config::Result<LoaderEnv> {
+  ConfigLoader {
+    paths: &[],
+    match_wildcards: &[],
+    include_file_name: "",
+    merge_nested: true,
+    extend_array: false,
+    debug_print: false,
+  }
+  .load_with_env(&loader_env_source().with_vars(vars.to_vec()))
+}
+
+/// The config fields with a variable named after them: `CICADA_`
+/// and the path, uppercased (`database.uri` is
+/// `CICADA_DATABASE_URI`). Listed rather than derived from the
+/// config type, which doesn't serialize. `trusted_issuers` (a list
+/// of tables) is only read from config files.
+const FIELDS: [&str; 75] = [
+  "title",
+  "host",
+  "extra_hosts",
+  "port",
+  "bind_ip",
+  "jwt_secret",
+  "jwt_ttl",
+  "database.uri",
+  "database.username",
+  "database.password",
+  "database.db_name",
+  "database.max_connections",
+  "database.statement_timeout_secs",
+  "local_auth",
+  "init_admin_username",
+  "init_admin_password",
+  "disable_user_registration",
+  "enable_new_users",
+  "lock_login_credentials_for",
+  "oidc.enabled",
+  "oidc.provider",
+  "oidc.redirect_host",
+  "oidc.client_id",
+  "oidc.client_secret",
+  "oidc.use_full_email",
+  "oidc.additional_audiences",
+  "oidc.auto_redirect",
+  "oidc.additional_scopes",
+  "oidc.groups_claim",
+  "oidc.allowed_groups",
+  "oidc.admin_groups",
+  "github_oauth.enabled",
+  "github_oauth.client_id",
+  "github_oauth.client_secret",
+  "google_oauth.enabled",
+  "google_oauth.client_id",
+  "google_oauth.client_secret",
+  "oidc_token_exchange.enabled",
+  "oidc_token_exchange.audiences",
+  "oidc_token_exchange.max_token_age_secs",
+  "google_oauth_token_exchange.enabled",
+  "google_oauth_token_exchange.audiences",
+  "google_oauth_token_exchange.max_token_age_secs",
+  "reauthentication_window_seconds",
+  "signed_request_timestamp_tolerance_ms",
+  "auth_rate_limit_disabled",
+  "auth_rate_limit_max_attempts",
+  "auth_rate_limit_window_seconds",
+  "trusted_proxies",
+  "header_read_timeout_secs",
+  "cors_allowed_origins",
+  "cors_allow_credentials",
+  "session_allow_cross_site",
+  "disable_implied_group_access",
+  "audit_read_dedupe_disabled",
+  "audit_log_retention_days",
+  "logging.level",
+  "logging.stdio",
+  "logging.pretty",
+  "logging.location",
+  "logging.ansi",
+  "logging.timestamps",
+  "logging.otlp_endpoint",
+  "logging.opentelemetry_service_name",
+  "logging.opentelemetry_scope_name",
+  "pretty_startup_config",
+  "unsafe_unsanitized_startup_config",
+  "ssl_enabled",
+  "ssl_key_file",
+  "ssl_cert_file",
+  "repo_cache_path",
+  "first_key_path",
+  "skip_first_key_creation",
+  "ui_path",
+  "ui_index_force_no_cache",
+];
+
+/// The older names of variables, still read: `(older, current)`.
+/// With both set, the current one is used and the older one ignored
+/// with a warning (unless the current one is blank).
+pub(super) const ALIASES: [(&str, &str); 4] = [
+  ("CICADA_GITHUB_OAUTH_ID", "CICADA_GITHUB_OAUTH_CLIENT_ID"),
+  (
+    "CICADA_GITHUB_OAUTH_SECRET",
+    "CICADA_GITHUB_OAUTH_CLIENT_SECRET",
+  ),
+  ("CICADA_GOOGLE_OAUTH_ID", "CICADA_GOOGLE_OAUTH_CLIENT_ID"),
+  (
+    "CICADA_GOOGLE_OAUTH_SECRET",
+    "CICADA_GOOGLE_OAUTH_CLIENT_SECRET",
+  ),
+];
+
+/// The config fields the config type also takes under another key
+/// (`#[serde(alias)]`), which a config file may use: `(field, key)`.
+/// The file's value moves to the field's own key before a variable
+/// sets the field, so the field isn't there twice.
+const KEY_ALIASES: [(&str, &str); 6] = [
+  ("oidc.client_id", "id"),
+  ("oidc.client_secret", "secret"),
+  ("github_oauth.client_id", "id"),
+  ("github_oauth.client_secret", "secret"),
+  ("google_oauth.client_id", "id"),
+  ("google_oauth.client_secret", "secret"),
+];
+
+/// Core's environment variables, see the module docs.
+pub(super) fn core_env_source() -> EnvSource {
+  let env = ALIASES.into_iter().fold(
+    EnvSource::new("CICADA_").fields(FIELDS),
+    |env, (older, current)| env.alias(older, current),
+  );
+  KEY_ALIASES
+    .into_iter()
+    .fold(env, |env, (path, key)| env.key_alias(path, key))
+}
+
+#[cfg(test)]
+mod tests {
+  use std::{ffi::OsString, path::PathBuf};
+
+  use cicada_client::entities::{
+    Timelength,
+    config::{
+      core::CoreConfig,
+      logger::{LogLevel, StdioLogMode},
+    },
+  };
+
+  use super::{
+    super::{ConfigSources, load_core_config},
+    ALIASES, core_env_source, loader_env_source,
+  };
+
+  /// A temporary directory, removed on drop.
+  struct TestDir(PathBuf);
+
+  impl TestDir {
+    fn new(name: &str) -> TestDir {
+      let path = std::env::temp_dir().join(format!(
+        "cicada-core-env-test-{}-{name}",
+        std::process::id()
+      ));
+      let _ = std::fs::remove_dir_all(&path);
+      std::fs::create_dir_all(&path).unwrap();
+      TestDir(path)
+    }
+
+    fn write(&self, file: &str, contents: &str) -> String {
+      let path = self.0.join(file);
+      std::fs::write(&path, contents).unwrap();
+      path.display().to_string()
+    }
+
+    fn path(&self) -> String {
+      self.0.display().to_string()
+    }
+  }
+
+  impl Drop for TestDir {
+    fn drop(&mut self) {
+      let _ = std::fs::remove_dir_all(&self.0);
+    }
+  }
+
+  /// Loads the config as Core does, with `vars` as its whole
+  /// environment. Without a CICADA_CONFIG_PATH(S) of its own, no
+  /// config file is read (not the `/config` of the test host).
+  fn load(
+    vars: &[(&str, &str)],
+  ) -> mogh_error::anyhow::Result<CoreConfig> {
+    let mut env = vars
+      .iter()
+      .map(|(name, value)| {
+        (OsString::from(name), OsString::from(value))
+      })
+      .collect::<Vec<_>>();
+    if !vars.iter().any(|(name, _)| {
+      name.to_ascii_uppercase().starts_with("CICADA_CONFIG_PATH")
+    }) {
+      env.push(("CICADA_CONFIG_PATHS".into(), "".into()));
+    }
+    load_core_config(env, ConfigSources::All)
+  }
+
+  /// A variable, a value of it, and whether the config holds it.
+  struct Row {
+    var: &'static str,
+    value: &'static str,
+    check: fn(&CoreConfig) -> bool,
+  }
+
+  macro_rules! rows {
+    ($($var:literal = $value:literal => $check:expr;)*) => {
+      &[$(Row { var: $var, value: $value, check: $check },)*]
+    };
+  }
+
+  /// Every variable Core reads, by the name it had before the
+  /// environment became a mogh_config source (the fields of the
+  /// `Env` and `LogEnv` structs it was read into): each keeps
+  /// working under that name. Each value differs from the default.
+  const ROWS: &[Row] = rows! {
+    "CICADA_TITLE" = "Env Title" => |c| c.title == "Env Title";
+    "CICADA_HOST" = "https://cicada.env.example" => |c| c.host == "https://cicada.env.example";
+    "CICADA_EXTRA_HOSTS" = "http://cicada-core:9220, http://10.0.0.5:9220," => |c| c.extra_hosts == ["http://cicada-core:9220", "http://10.0.0.5:9220"];
+    "CICADA_PORT" = "9999" => |c| c.port == 9999;
+    "CICADA_BIND_IP" = "127.0.0.2" => |c| c.bind_ip == "127.0.0.2";
+    "CICADA_JWT_SECRET" = "env-jwt-secret" => |c| c.jwt_secret == "env-jwt-secret";
+    "CICADA_JWT_TTL" = "3-day" => |c| c.jwt_ttl == Timelength::ThreeDays;
+    "CICADA_DATABASE_URI" = "postgres://env:5432/cicada" => |c| c.database.uri == "postgres://env:5432/cicada";
+    "CICADA_DATABASE_USERNAME" = "env-user" => |c| c.database.username == "env-user";
+    "CICADA_DATABASE_PASSWORD" = "env-password" => |c| c.database.password == "env-password";
+    "CICADA_DATABASE_DB_NAME" = "env_db" => |c| c.database.db_name == "env_db";
+    "CICADA_DATABASE_MAX_CONNECTIONS" = "25" => |c| c.database.max_connections == 25;
+    "CICADA_DATABASE_STATEMENT_TIMEOUT_SECS" = "0" => |c| c.database.statement_timeout_secs == 0;
+    "CICADA_LOCAL_AUTH" = "true" => |c| c.local_auth;
+    "CICADA_INIT_ADMIN_USERNAME" = " env-admin " => |c| c.init_admin_username.as_deref() == Some("env-admin");
+    "CICADA_INIT_ADMIN_PASSWORD" = "env-admin-password" => |c| c.init_admin_password == "env-admin-password";
+    "CICADA_DISABLE_USER_REGISTRATION" = "true" => |c| c.disable_user_registration;
+    "CICADA_ENABLE_NEW_USERS" = "true" => |c| c.enable_new_users;
+    "CICADA_LOCK_LOGIN_CREDENTIALS_FOR" = "demo, admin" => |c| c.lock_login_credentials_for == ["demo", "admin"];
+    "CICADA_OIDC_ENABLED" = "true" => |c| c.oidc.enabled;
+    "CICADA_OIDC_PROVIDER" = "https://oidc.env.example" => |c| c.oidc.provider == "https://oidc.env.example";
+    "CICADA_OIDC_REDIRECT_HOST" = "https://oidc.public.example" => |c| c.oidc.redirect_host == "https://oidc.public.example";
+    "CICADA_OIDC_CLIENT_ID" = "env-oidc-client" => |c| c.oidc.client_id == "env-oidc-client";
+    "CICADA_OIDC_CLIENT_SECRET" = "env-oidc-secret" => |c| c.oidc.client_secret == "env-oidc-secret";
+    "CICADA_OIDC_USE_FULL_EMAIL" = "true" => |c| c.oidc.use_full_email;
+    "CICADA_OIDC_ADDITIONAL_AUDIENCES" = "cli, other" => |c| c.oidc.additional_audiences == ["cli", "other"];
+    "CICADA_OIDC_AUTO_REDIRECT" = "true" => |c| c.oidc.auto_redirect;
+    "CICADA_OIDC_ADDITIONAL_SCOPES" = "groups,roles" => |c| c.oidc.additional_scopes == ["groups", "roles"];
+    "CICADA_OIDC_GROUPS_CLAIM" = "realm_access.roles" => |c| c.oidc.groups_claim == "realm_access.roles";
+    "CICADA_OIDC_ALLOWED_GROUPS" = " users ,ops," => |c| c.oidc.allowed_groups == ["users", "ops"];
+    "CICADA_OIDC_ADMIN_GROUPS" = "admins" => |c| c.oidc.admin_groups == ["admins"];
+    "CICADA_GITHUB_OAUTH_ENABLED" = "true" => |c| c.github_oauth.enabled;
+    "CICADA_GITHUB_OAUTH_CLIENT_ID" = "env-github-id" => |c| c.github_oauth.client_id == "env-github-id";
+    "CICADA_GITHUB_OAUTH_CLIENT_SECRET" = "env-github-secret" => |c| c.github_oauth.client_secret == "env-github-secret";
+    "CICADA_GOOGLE_OAUTH_ENABLED" = "true" => |c| c.google_oauth.enabled;
+    "CICADA_GOOGLE_OAUTH_CLIENT_ID" = "env-google-id" => |c| c.google_oauth.client_id == "env-google-id";
+    "CICADA_GOOGLE_OAUTH_CLIENT_SECRET" = "env-google-secret" => |c| c.google_oauth.client_secret == "env-google-secret";
+    "CICADA_OIDC_TOKEN_EXCHANGE_ENABLED" = "true" => |c| c.oidc_token_exchange.enabled;
+    "CICADA_OIDC_TOKEN_EXCHANGE_AUDIENCES" = "cli" => |c| c.oidc_token_exchange.audiences == ["cli"];
+    "CICADA_OIDC_TOKEN_EXCHANGE_MAX_TOKEN_AGE_SECS" = "300" => |c| c.oidc_token_exchange.max_token_age_secs == 300;
+    "CICADA_GOOGLE_OAUTH_TOKEN_EXCHANGE_ENABLED" = "true" => |c| c.google_oauth_token_exchange.enabled;
+    "CICADA_GOOGLE_OAUTH_TOKEN_EXCHANGE_AUDIENCES" = "a, b" => |c| c.google_oauth_token_exchange.audiences == ["a", "b"];
+    "CICADA_GOOGLE_OAUTH_TOKEN_EXCHANGE_MAX_TOKEN_AGE_SECS" = "120" => |c| c.google_oauth_token_exchange.max_token_age_secs == 120;
+    "CICADA_REAUTHENTICATION_WINDOW_SECONDS" = "60" => |c| c.reauthentication_window_seconds == 60;
+    "CICADA_SIGNED_REQUEST_TIMESTAMP_TOLERANCE_MS" = "5000" => |c| c.signed_request_timestamp_tolerance_ms == 5000;
+    "CICADA_AUTH_RATE_LIMIT_DISABLED" = "true" => |c| c.auth_rate_limit_disabled;
+    "CICADA_AUTH_RATE_LIMIT_MAX_ATTEMPTS" = "9" => |c| c.auth_rate_limit_max_attempts == 9;
+    "CICADA_AUTH_RATE_LIMIT_WINDOW_SECONDS" = "45" => |c| c.auth_rate_limit_window_seconds == 45;
+    "CICADA_TRUSTED_PROXIES" = "10.0.0.1, private" => |c| c.trusted_proxies == ["10.0.0.1", "private"];
+    "CICADA_HEADER_READ_TIMEOUT_SECS" = "620" => |c| c.header_read_timeout_secs == 620;
+    "CICADA_CORS_ALLOWED_ORIGINS" = "https://a.example, https://b.example" => |c| c.cors_allowed_origins == ["https://a.example", "https://b.example"];
+    "CICADA_CORS_ALLOW_CREDENTIALS" = "true" => |c| c.cors_allow_credentials;
+    "CICADA_SESSION_ALLOW_CROSS_SITE" = "true" => |c| c.session_allow_cross_site;
+    "CICADA_DISABLE_IMPLIED_GROUP_ACCESS" = "true" => |c| c.disable_implied_group_access;
+    "CICADA_AUDIT_READ_DEDUPE_DISABLED" = "true" => |c| c.audit_read_dedupe_disabled;
+    "CICADA_AUDIT_LOG_RETENTION_DAYS" = "30" => |c| c.audit_log_retention_days == 30;
+    "CICADA_LOGGING_LEVEL" = "debug" => |c| c.logging.level == LogLevel::Debug;
+    "CICADA_LOGGING_STDIO" = "json" => |c| c.logging.stdio == StdioLogMode::Json;
+    "CICADA_LOGGING_PRETTY" = "true" => |c| c.logging.pretty;
+    "CICADA_LOGGING_LOCATION" = "true" => |c| c.logging.location;
+    "CICADA_LOGGING_ANSI" = "false" => |c| !c.logging.ansi;
+    "CICADA_LOGGING_TIMESTAMPS" = "false" => |c| !c.logging.timestamps;
+    "CICADA_LOGGING_OTLP_ENDPOINT" = "http://otel:4318" => |c| c.logging.otlp_endpoint == "http://otel:4318";
+    "CICADA_LOGGING_OPENTELEMETRY_SERVICE_NAME" = "env-service" => |c| c.logging.opentelemetry_service_name == "env-service";
+    "CICADA_LOGGING_OPENTELEMETRY_SCOPE_NAME" = "env-scope" => |c| c.logging.opentelemetry_scope_name == "env-scope";
+    "CICADA_PRETTY_STARTUP_CONFIG" = "true" => |c| c.pretty_startup_config;
+    "CICADA_UNSAFE_UNSANITIZED_STARTUP_CONFIG" = "true" => |c| c.unsafe_unsanitized_startup_config;
+    "CICADA_SSL_ENABLED" = "true" => |c| c.ssl_enabled;
+    "CICADA_SSL_KEY_FILE" = "/env/ssl/key.pem" => |c| c.ssl_key_file == "/env/ssl/key.pem";
+    "CICADA_SSL_CERT_FILE" = "/env/ssl/cert.pem" => |c| c.ssl_cert_file == "/env/ssl/cert.pem";
+    "CICADA_REPO_CACHE_PATH" = "/env/repo-cache" => |c| c.repo_cache_path == "/env/repo-cache";
+    "CICADA_FIRST_KEY_PATH" = "/env/keys/local.ec" => |c| c.first_key_path == "/env/keys/local.ec";
+    "CICADA_SKIP_FIRST_KEY_CREATION" = "true" => |c| c.skip_first_key_creation;
+    "CICADA_UI_PATH" = "/env/ui" => |c| c.ui_path == "/env/ui";
+    "CICADA_UI_INDEX_FORCE_NO_CACHE" = "true" => |c| c.ui_index_force_no_cache;
+  };
+
+  /// The older names, still read.
+  const OLD_NAME_ROWS: &[Row] = rows! {
+    "CICADA_GITHUB_OAUTH_ID" = "old-github-id" => |c| c.github_oauth.client_id == "old-github-id";
+    "CICADA_GITHUB_OAUTH_SECRET" = "old-github-secret" => |c| c.github_oauth.client_secret == "old-github-secret";
+    "CICADA_GOOGLE_OAUTH_ID" = "old-google-id" => |c| c.google_oauth.client_id == "old-google-id";
+    "CICADA_GOOGLE_OAUTH_SECRET" = "old-google-secret" => |c| c.google_oauth.client_secret == "old-google-secret";
+  };
+
+  fn check_values(rows: &[Row]) {
+    for Row { var, value, check } in rows {
+      let config = load(&[(var, value)])
+        .unwrap_or_else(|e| panic!("{var} | {e:#}"));
+      assert!(check(&config), "{var}={value}");
+      // In any case, as envy read them.
+      let lower = var.to_ascii_lowercase();
+      let config = load(&[(&lower, value)])
+        .unwrap_or_else(|e| panic!("{lower} | {e:#}"));
+      assert!(check(&config), "{lower}={value}");
+    }
+  }
+
+  fn check_files(rows: &[Row], dir: &TestDir) {
+    for (index, Row { var, value, check }) in rows.iter().enumerate()
+    {
+      // Docker secrets end in a newline: the contents are trimmed.
+      let path =
+        dir.write(&format!("{var}.{index}"), &format!("{value}\n"));
+      let file_var = format!("{var}_FILE");
+      let config = load(&[(&file_var, &path)])
+        .unwrap_or_else(|e| panic!("{file_var} | {e:#}"));
+      assert!(check(&config), "{file_var} holding {value}");
+    }
+  }
+
+  #[test]
+  fn every_variable_sets_its_field() {
+    check_values(ROWS);
+  }
+
+  /// Every variable can be given as a file (a docker secret), not
+  /// only the 13 secret-bearing ones which had a `_FILE` before.
+  #[test]
+  fn every_variable_can_be_given_as_a_file() {
+    check_files(ROWS, &TestDir::new("files"));
+  }
+
+  #[test]
+  fn the_old_variable_names_still_set_their_field() {
+    check_values(OLD_NAME_ROWS);
+    check_files(OLD_NAME_ROWS, &TestDir::new("old-names"));
+    // With both names set, the current one wins (the old one is
+    // ignored with a warning), unless it is blank.
+    let config = load(&[
+      ("CICADA_GITHUB_OAUTH_ID", "old-id"),
+      ("CICADA_GITHUB_OAUTH_CLIENT_ID", "new-id"),
+      ("CICADA_GOOGLE_OAUTH_SECRET", "old-secret"),
+      ("cicada_google_oauth_client_secret", "new-secret"),
+      ("CICADA_GITHUB_OAUTH_CLIENT_SECRET", " "),
+      ("CICADA_GITHUB_OAUTH_SECRET", "old-github-secret"),
+    ])
+    .unwrap();
+    assert_eq!(config.github_oauth.client_id, "new-id");
+    assert_eq!(config.google_oauth.client_secret, "new-secret");
+    assert_eq!(
+      config.github_oauth.client_secret,
+      "old-github-secret"
+    );
+  }
+
+  /// A `_FILE` variable wins over the plain one of its name. The
+  /// variable's own name, plain or `_FILE`, wins over its old name in
+  /// either form (the old name is read only while the own one is
+  /// unset), as mogh_config's one alias rule says.
+  #[test]
+  fn a_file_wins_over_the_plain_variable() {
+    let dir = TestDir::new("file-wins");
+    let file = dir.write("secret", "from-the-file\n");
+    let secret = |vars: &[(&str, &str)]| {
+      load(vars).unwrap().github_oauth.client_secret
+    };
+    for (plain, file_var) in [
+      (
+        "CICADA_GITHUB_OAUTH_CLIENT_SECRET",
+        "CICADA_GITHUB_OAUTH_CLIENT_SECRET_FILE",
+      ),
+      (
+        "CICADA_GITHUB_OAUTH_SECRET",
+        "CICADA_GITHUB_OAUTH_SECRET_FILE",
+      ),
+    ] {
+      assert_eq!(
+        secret(&[(plain, "plain-value"), (file_var, &file)]),
+        "from-the-file",
+        "{file_var}"
+      );
+    }
+    assert_eq!(
+      secret(&[
+        ("CICADA_GITHUB_OAUTH_CLIENT_SECRET", "plain-value"),
+        ("CICADA_GITHUB_OAUTH_SECRET_FILE", &file),
+      ]),
+      "plain-value"
+    );
+    assert_eq!(
+      secret(&[
+        ("CICADA_GITHUB_OAUTH_CLIENT_SECRET_FILE", &file),
+        ("CICADA_GITHUB_OAUTH_SECRET", "plain-value"),
+      ]),
+      "from-the-file"
+    );
+    let config = load(&[
+      ("CICADA_JWT_SECRET", "plain-value"),
+      ("CICADA_JWT_SECRET_FILE", &file),
+    ])
+    .unwrap();
+    assert_eq!(config.jwt_secret, "from-the-file");
+  }
+
+  /// Compose files template optional variables as `${X:-}`, which
+  /// sets them blank: a blank variable (or `_FILE`, or a file holding
+  /// nothing) leaves the config file's value, a list of nothing but
+  /// commas too. A blank string used to set "" (a blank init admin
+  /// username named none, ignoring the file's), and a blank number,
+  /// boolean or timelength stopped Core.
+  #[test]
+  fn blank_variables_leave_the_config_file_value() {
+    let dir = TestDir::new("blank");
+    dir.write(
+      "core.config.toml",
+      "title = \"File Title\"\nport = 9221\nlocal_auth = true\n\
+       jwt_ttl = \"2-day\"\njwt_secret = \"file-jwt-secret\"\n\
+       init_admin_username = \"file-admin\"\n\
+       trusted_proxies = [\"10.0.0.1\"]\n\
+       [oidc]\nclient_secret = \"file-secret\"\n\
+       allowed_groups = [\"file-group\"]\n",
+    );
+    let empty = dir.write("empty", "\n");
+    let config = load(&[
+      ("CICADA_CONFIG_PATHS", &dir.path()),
+      ("CICADA_TITLE", ""),
+      ("CICADA_INIT_ADMIN_USERNAME", " "),
+      ("CICADA_OIDC_ALLOWED_GROUPS", " , "),
+      ("CICADA_TRUSTED_PROXIES", ""),
+      ("CICADA_PORT", ""),
+      ("CICADA_LOCAL_AUTH", " "),
+      ("CICADA_JWT_TTL", ""),
+      ("CICADA_JWT_SECRET_FILE", ""),
+      ("CICADA_OIDC_CLIENT_SECRET_FILE", &empty),
+    ])
+    .unwrap();
+    assert_eq!(config.title, "File Title");
+    assert_eq!(
+      config.init_admin_username.as_deref(),
+      Some("file-admin")
+    );
+    assert_eq!(config.oidc.allowed_groups, ["file-group"]);
+    assert_eq!(config.trusted_proxies, ["10.0.0.1"]);
+    assert_eq!(config.port, 9221);
+    assert!(config.local_auth);
+    assert_eq!(config.jwt_ttl, Timelength::TwoDays);
+    assert_eq!(config.jwt_secret, "file-jwt-secret");
+    assert_eq!(config.oidc.client_secret, "file-secret");
+    // A blank `_FILE` leaves the plain variable.
+    let config = load(&[
+      ("CICADA_JWT_SECRET_FILE", " "),
+      ("CICADA_JWT_SECRET", "a-plain-secret"),
+    ])
+    .unwrap();
+    assert_eq!(config.jwt_secret, "a-plain-secret");
+  }
+
+  /// A value the field can't take stops Core with an error naming the
+  /// variable, never the value (which may be a secret: envy's error
+  /// quoted it). Booleans and numbers are read trimmed, booleans in
+  /// any case.
+  #[test]
+  fn errors_name_the_variable_never_the_value() {
+    for (var, value) in [
+      ("CICADA_PORT", "hunter2"),
+      ("CICADA_JWT_TTL", "hunter2"),
+      ("CICADA_LOCAL_AUTH", "hunter2"),
+      ("CICADA_LOGGING_LEVEL", "hunter2"),
+      ("CICADA_DATABASE_MAX_CONNECTIONS", "hunter2"),
+    ] {
+      let e = format!("{:#}", load(&[(var, value)]).unwrap_err());
+      assert!(e.contains(var), "{var} | {e}");
+      assert!(!e.contains("hunter2"), "{var} | {e}");
+    }
+    let dir = TestDir::new("errors");
+    let missing = dir.0.join("missing").display().to_string();
+    let e = format!(
+      "{:#}",
+      load(&[("CICADA_DATABASE_PASSWORD_FILE", &missing)])
+        .unwrap_err()
+    );
+    assert!(e.contains("CICADA_DATABASE_PASSWORD_FILE"), "{e}");
+    assert!(e.contains(&missing), "{e}");
+    let config = load(&[
+      ("CICADA_PORT", " 9221 "),
+      ("CICADA_LOCAL_AUTH", "TRUE"),
+      ("CICADA_SSL_ENABLED", " true\n"),
+    ])
+    .unwrap();
+    assert_eq!(config.port, 9221);
+    assert!(config.local_auth && config.ssl_enabled);
+  }
+
+  /// A variable of a config file section sets that field only: the
+  /// file's other fields of the section stay, also those under a
+  /// field's other key in the file (`id` for `client_id`).
+  #[test]
+  fn variables_set_one_field_of_a_config_file_section() {
+    let dir = TestDir::new("sections");
+    dir.write(
+      "core.config.toml",
+      "[database]\nuri = \"postgres://file:5432/cicada\"\n\
+       max_connections = 4\n\n\
+       [github_oauth]\nenabled = true\nid = \"file-id\"\n\
+       secret = \"file-secret\"\n\n\
+       [logging]\nlevel = \"warn\"\nansi = false\n",
+    );
+    let config = load(&[
+      ("CICADA_CONFIG_PATHS", &dir.path()),
+      ("CICADA_DATABASE_PASSWORD", "env-password"),
+      ("CICADA_GITHUB_OAUTH_CLIENT_SECRET", "env-github-secret"),
+      ("CICADA_LOGGING_PRETTY", "true"),
+    ])
+    .unwrap();
+    assert_eq!(config.database.uri, "postgres://file:5432/cicada");
+    assert_eq!(config.database.max_connections, 4);
+    assert_eq!(config.database.password, "env-password");
+    assert!(config.github_oauth.enabled);
+    assert_eq!(config.github_oauth.client_id, "file-id");
+    assert_eq!(
+      config.github_oauth.client_secret,
+      "env-github-secret"
+    );
+    assert_eq!(config.logging.level, LogLevel::Warn);
+    assert!(!config.logging.ansi && config.logging.pretty);
+    // The variable of a field the file sets under its other key wins.
+    let config = load(&[
+      ("CICADA_CONFIG_PATHS", &dir.path()),
+      ("CICADA_GITHUB_OAUTH_ID", "env-id"),
+    ])
+    .unwrap();
+    assert_eq!(config.github_oauth.client_id, "env-id");
+    assert_eq!(config.github_oauth.client_secret, "file-secret");
+  }
+
+  /// Kept after the load: the init admin's username is trimmed, and
+  /// an empty one (from the file, the variable or its file) names no
+  /// init admin.
+  #[test]
+  fn the_init_admin_username_is_trimmed_and_empty_is_none() {
+    let dir = TestDir::new("init-admin");
+    assert_eq!(load(&[]).unwrap().init_admin_username, None);
+    dir.write("core.config.toml", "init_admin_username = \"  \"\n");
+    let config =
+      load(&[("CICADA_CONFIG_PATHS", &dir.path())]).unwrap();
+    assert_eq!(config.init_admin_username, None);
+    dir.write("core.config.toml", "init_admin_username = \" a \"\n");
+    let config =
+      load(&[("CICADA_CONFIG_PATHS", &dir.path())]).unwrap();
+    assert_eq!(config.init_admin_username.as_deref(), Some("a"));
+    let file = dir.write("username", " file-admin \n");
+    let config = load(&[
+      ("CICADA_INIT_ADMIN_USERNAME", "plain-admin"),
+      ("CICADA_INIT_ADMIN_USERNAME_FILE", &file),
+    ])
+    .unwrap();
+    assert_eq!(
+      config.init_admin_username.as_deref(),
+      Some("file-admin")
+    );
+  }
+
+  /// Kept after the load: the entries of `extra_hosts` are trimmed
+  /// and blank ones dropped, the config file's too (the variable's
+  /// are already: a list variable's entries always are).
+  #[test]
+  fn extra_hosts_entries_are_trimmed() {
+    let dir = TestDir::new("extra-hosts");
+    dir.write(
+      "core.config.toml",
+      "extra_hosts = [\" http://a:9220 \", \"\", \"http://b:9220\"]\n",
+    );
+    let config =
+      load(&[("CICADA_CONFIG_PATHS", &dir.path())]).unwrap();
+    assert_eq!(
+      config.extra_hosts,
+      ["http://a:9220", "http://b:9220"]
+    );
+  }
+
+  /// Without config files (or variables), the config is the defaults.
+  #[test]
+  fn without_config_files_the_config_is_the_default() {
+    assert_eq!(
+      format!("{:?}", load(&[]).unwrap()),
+      format!("{:?}", CoreConfig::default())
+    );
+  }
+
+  /// CICADA_CONFIG_PATH(S) and CICADA_CONFIG_KEYWORD(S) choose the
+  /// files (the current names winning over the old ones), the
+  /// keywords trimmed; blank keywords are the default ones, blank
+  /// paths load no file.
+  #[test]
+  fn the_loader_variables_choose_the_config_files() {
+    let dir = TestDir::new("loader");
+    dir.write("core.config.toml", "title = \"Core\"\n");
+    dir.write("other.toml", "title = \"Other\"\n");
+    let path = dir.path();
+    for (paths, keywords) in [
+      ("CICADA_CONFIG_PATHS", "CICADA_CONFIG_KEYWORDS"),
+      ("CICADA_CONFIG_PATH", "CICADA_CONFIG_KEYWORD"),
+    ] {
+      let title = |keyword: &str| {
+        load(&[(paths, &path), (keywords, keyword)]).unwrap().title
+      };
+      assert_eq!(title("core.*"), "Core");
+      assert_eq!(title(" other.* , none.*,"), "Other");
+      assert_eq!(title(" "), "Core");
+    }
+    let title = |vars: &[(&str, &str)]| load(vars).unwrap().title;
+    assert_eq!(title(&[("CICADA_CONFIG_PATHS", &path)]), "Core");
+    assert_eq!(
+      title(&[
+        ("CICADA_CONFIG_PATHS", &path),
+        ("CICADA_CONFIG_PATH", "/nowhere"),
+        ("CICADA_CONFIG_KEYWORDS", "other.*"),
+        ("CICADA_CONFIG_KEYWORD", "core.*"),
+      ]),
+      "Other"
+    );
+    assert_eq!(title(&[("CICADA_CONFIG_PATHS", " ")]), "Cicada");
+  }
+
+  /// The table is the variables of [ROWS]: each old name kept, and
+  /// each variable tested.
+  #[test]
+  fn the_environment_keeps_its_variable_names() {
+    let mut names = core_env_source().names().unwrap();
+    names.sort();
+    let mut rows = ROWS.iter().map(|row| row.var).collect::<Vec<_>>();
+    rows.sort();
+    assert_eq!(names, rows);
+    let names = loader_env_source().names().unwrap();
+    assert_eq!(
+      names,
+      [
+        "CICADA_CONFIG_PATHS",
+        "CICADA_CONFIG_KEYWORDS",
+        "CICADA_MERGE_NESTED_CONFIG",
+        "CICADA_EXTEND_CONFIG_ARRAYS",
+        "CICADA_CONFIG_DEBUG",
+      ]
+    );
+  }
+
+  /// The words of `text` which are variable names: uppercase letters,
+  /// digits and `_`, starting with `CICADA_` (and not ending with
+  /// `_`, a prefix in prose).
+  fn variables_in(text: &str) -> impl Iterator<Item = &str> {
+    text
+      .split(|c: char| {
+        !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+      })
+      .filter(|word| {
+        word.starts_with("CICADA_") && !word.ends_with('_')
+      })
+  }
+
+  /// Every variable the docs name for Core (the config template's
+  /// `Env:` lines, the compose file, the variable tables of the setup
+  /// docs) is one Core reads: a variable of the table or the
+  /// loader's, an older name, or the `_FILE` of one of them.
+  #[test]
+  fn the_documented_variables_are_read() {
+    let read = |file: &str| {
+      std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+          .join("../..")
+          .join(file),
+      )
+      .unwrap_or_else(|e| panic!("{file}: {e}"))
+    };
+    let template = read("config/core.config.toml");
+    let compose = read("compose/core.compose.yaml");
+    let setup = read("docsite/docs/setup/advanced.mdx");
+    let mut names = core_env_source().names().unwrap();
+    names.extend(loader_env_source().names().unwrap());
+    names.extend(ALIASES.iter().map(|(older, _)| older.to_string()));
+    names.extend(
+      ["CICADA_CONFIG_PATH", "CICADA_CONFIG_KEYWORD"]
+        .map(String::from),
+    );
+    let is_read = |var: &str| {
+      names.iter().any(|name| {
+        name == var
+          || var.strip_suffix("_FILE") == Some(name.as_str())
+      })
+    };
+    let documented = template
+      .lines()
+      .filter(|line| line.contains("Env:"))
+      .flat_map(variables_in)
+      .chain(variables_in(&compose))
+      // The cells naming variables of the tables (`| `title` |
+      // `CICADA_TITLE` | ...`, `| `CICADA_CONFIG_PATHS` | ...`).
+      .chain(
+        setup
+          .lines()
+          .filter(|line| line.starts_with('|'))
+          .flat_map(|line| line.split('|').skip(1).take(2))
+          .filter(|cell| cell.trim().starts_with("`CICADA_"))
+          .flat_map(variables_in),
+      )
+      .collect::<Vec<_>>();
+    assert!(documented.len() > 75, "{documented:?}");
+    for var in documented {
+      assert!(is_read(var), "{var} is documented, but not read");
+    }
+  }
+}

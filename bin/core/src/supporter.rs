@@ -14,7 +14,9 @@
 //! verified.
 
 use mogh_auth_server::DynFuture;
-use mogh_supporter::{SupporterBranding, server::SupporterImpl};
+use mogh_supporter::{
+  SupporterBranding, Zeroizing, server::SupporterImpl,
+};
 
 use crate::{
   auth::CicadaAuthImpl,
@@ -22,7 +24,7 @@ use crate::{
     supporter_branding,
     supporter_key::{self as query, ASSOCIATED_DATA},
   },
-  encryption::{decrypt_string, into_plain, seal_app_secret},
+  encryption::{decrypt_string, seal_app_secret},
 };
 
 /// The root public keys of mogh.tech which sign Cicada's supporter
@@ -62,7 +64,7 @@ impl SupporterImpl for CicadaAuthImpl {
   /// the next start, with a warning: Core does not stop for a badge.
   fn load_stored_supporter_key(
     &self,
-  ) -> DynFuture<mogh_error::Result<Option<String>>> {
+  ) -> DynFuture<mogh_error::Result<Option<Zeroizing<String>>>> {
     Box::pin(async {
       let Some((encryption_key, data)) =
         query::get_supporter_key().await?
@@ -72,7 +74,9 @@ impl SupporterImpl for CicadaAuthImpl {
       match decrypt_string(&encryption_key.0, data, &ASSOCIATED_DATA)
         .await
       {
-        Ok(Some(key)) => Ok(Some(into_plain(key))),
+        // Handed over wrapped: the key is wiped wherever it is
+        // dropped, with no plain copy made here.
+        Ok(Some(key)) => Ok(Some(key)),
         Ok(None) => {
           warn!(
             "Ignoring the stored supporter key: its encryption key \
@@ -96,7 +100,7 @@ impl SupporterImpl for CicadaAuthImpl {
 
   fn store_supporter_key(
     &self,
-    key: Option<String>,
+    key: Option<Zeroizing<String>>,
   ) -> DynFuture<mogh_error::Result<()>> {
     Box::pin(async move {
       let Some(key) = key else {

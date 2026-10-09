@@ -21,7 +21,10 @@ use sha2::Digest as _;
 use uuid::Uuid;
 
 use crate::{
-  auth::middleware::{Client, find_verify_api_key},
+  auth::{
+    api_key::find_verify_api_key,
+    middleware::{Client, authenticated_user, user_not_enabled},
+  },
   db::query,
 };
 
@@ -60,6 +63,9 @@ pub struct MintedToken {
   pub expires: Iso8601Timestamp,
   pub max_expires: Iso8601Timestamp,
   pub user: UserEntity,
+  /// The api key the token was minted from, which a login minting
+  /// it records as its target (the Vault AppRole login).
+  pub api_key: cicada_client::entities::api_key::ApiKeyId,
 }
 
 fn hash_token(token: &str) -> String {
@@ -91,13 +97,10 @@ pub async fn mint_api_token(
 ) -> mogh_error::Result<MintedToken> {
   let key = find_verify_api_key(key, &secret).await?;
   check_cidr_whitelist(ip, &key.cidr_whitelist)?;
-  let user = query::user::get_user_entity(key.user.0.clone()).await?;
+  let user = authenticated_user(&key.user.0).await?;
   check_cidr_whitelist(ip, &user.cidr_whitelist)?;
   if !user.enabled {
-    return Err(
-      anyhow!("Invalid client credentials")
-        .status_code(StatusCode::UNAUTHORIZED),
-    );
+    return Err(user_not_enabled());
   }
   mint_api_token_for_key(key.id, user, name, ttl_seconds).await
 }
@@ -126,7 +129,7 @@ pub async fn mint_api_token_for_key(
   let token = format!("{TOKEN_PREFIX}{}_T", random_string(40));
   query::api_token::create_api_token(
     query::api_token::CreateApiTokenQuery {
-      api_key,
+      api_key: api_key.clone(),
       name,
       token_hash: hash_token(&token),
       expires_at: expires,
@@ -140,6 +143,7 @@ pub async fn mint_api_token_for_key(
     expires,
     max_expires,
     user,
+    api_key,
   })
 }
 
@@ -160,20 +164,24 @@ pub async fn resolve_api_token(
     .await?
     .ok_or_else(invalid)?;
 
-  // Expired at the instant itself, like every credential.
+  // Expired at the instant itself, like every credential. Found by
+  // its hash, the token is authentic (nobody guesses one): its
+  // refusal is no failed guess, and doesn't count against the ip
+  // (a script polling with a token past its time must not lock its
+  // ip out, as an expired session jwt doesn't).
   let now = chrono::Utc::now();
   if auth.expires_at <= now
     || !auth.key_enabled
     || auth.key_expires.is_some_and(|expires| expires <= now)
   {
-    return Err(invalid());
+    return Err(invalid().uncounted());
   }
   check_cidr_whitelist(ip, &auth.key_cidr_whitelist)?;
 
-  let user = query::user::get_user_entity(auth.user.0).await?;
+  let user = authenticated_user(&auth.user.0).await?;
   check_cidr_whitelist(ip, &user.cidr_whitelist)?;
   if require_user_enabled && !user.enabled {
-    return Err(invalid());
+    return Err(user_not_enabled());
   }
 
   Ok((

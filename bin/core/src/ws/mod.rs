@@ -30,7 +30,8 @@ use cicada_client::{
 };
 use futures_util::{SinkExt as _, StreamExt as _, stream::SplitSink};
 use mogh_error::{AddStatusCodeError as _, anyhow::anyhow};
-use serde_json::Value;
+use serde::{Deserialize, de::DeserializeOwned};
+use serde_json::value::RawValue;
 use tokio::sync::{Semaphore, mpsc};
 use tracing::Instrument as _;
 
@@ -41,7 +42,6 @@ use crate::{
     environment::{
       expand_ids_with_ancestors, resolve_environment_refs,
     },
-    filesystem::get_filesystem,
   },
   permission::client_access,
   ws::registry::{DeviceConnection, Interest},
@@ -64,9 +64,9 @@ const EVENT_DEBOUNCE: Duration = Duration::from_millis(300);
 /// marks the connection dead (a peer that stops reading never
 /// surfaces as a TCP error on its own).
 const SEND_TIMEOUT: Duration = Duration::from_secs(40);
-/// Accepted repeat Hellos are spaced at least this far apart
-/// (shared with the clients, which pace their re-declarations by
-/// it).
+/// Applied repeat Hellos are spaced at least this far apart, a
+/// sooner one waiting for its turn ([HelloThrottle]; shared with the
+/// clients, which pace their re-declarations by it).
 const HELLO_THROTTLE: Duration =
   cicada_client::api::ws::HELLO_THROTTLE;
 /// The device row is re-checked (still present + enabled) and the
@@ -81,6 +81,18 @@ const MAX_CONCURRENT_REQUESTS: usize = 32;
 const OUTBOUND_BUFFER: usize = 256;
 /// How long Core waits for the device to answer its close.
 const CLOSE_REPLY_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// A device as the log lines name it, `name (id)`, the name escaped
+/// (`escape_debug`): one stored before names refused control
+/// characters ([validate_label](crate::names::validate_label)) may
+/// hold a line break, which would forge log lines.
+pub(crate) struct DeviceLabel<'a>(pub &'a DeviceRecord);
+
+impl std::fmt::Display for DeviceLabel<'_> {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    write!(f, "{} ({})", self.0.name.escape_debug(), self.0.id.0)
+  }
+}
 
 pub fn router() -> Router {
   Router::new()
@@ -127,7 +139,7 @@ async fn handler(
     .max_frame_size(cicada_client::api::ws::MAX_MESSAGE_BYTES);
   Ok(ws.on_upgrade(move |socket| {
     async move {
-      let device_repr = format!("{} ({})", device.name, device.id.0);
+      let device_repr = DeviceLabel(&device).to_string();
       if let Err(e) =
         connection(socket, device, public_key, remote_addr, ip).await
       {
@@ -187,10 +199,9 @@ async fn connection(
     None => {
       if hello.version != env!("CARGO_PKG_VERSION") {
         warn!(
-          "DEVICE WS | {} ({}) | periphery v{} does not match core v{}",
-          device.name,
-          device.id.0,
-          hello.version,
+          "DEVICE WS | {} | periphery v{} does not match core v{}",
+          DeviceLabel(&device),
+          hello.version.escape_debug(),
           env!("CARGO_PKG_VERSION")
         );
       }
@@ -200,8 +211,10 @@ async fn connection(
     // release: report it, do not compare.
     Some(agent) => {
       info!(
-        "DEVICE WS | {} ({}) | agent {agent} v{}",
-        device.name, device.id.0, hello.version
+        "DEVICE WS | {} | agent {} v{}",
+        DeviceLabel(&device),
+        agent.escape_debug(),
+        hello.version.escape_debug()
       );
     }
   }
@@ -223,9 +236,8 @@ async fn connection(
   );
 
   info!(
-    "DEVICE WS | {} ({}) | connected{}",
-    device.name,
-    device.id.0,
+    "DEVICE WS | {} | connected{}",
+    DeviceLabel(&device),
     remote_addr
       .map(|addr| format!(" from {addr}"))
       .unwrap_or_default()
@@ -233,15 +245,10 @@ async fn connection(
 
   registry::insert(conn.clone());
 
-  // Queued before the writer starts: the first frame out.
-  let _ = conn
-    .outbound
-    .send(CoreWsFrame::Welcome(WsWelcome {
-      protocol: WS_PROTOCOL,
-      version: env!("CARGO_PKG_VERSION").to_string(),
-      device_id: device.id.clone(),
-    }))
-    .await;
+  // Queued before the writer starts: the first frame out. It
+  // carries the connect Hello's seq, which tells the device its
+  // repeat Hellos are acknowledged.
+  let _ = conn.outbound.send(welcome(&device, hello.seq)).await;
 
   let writer = tokio::spawn(
     writer_task(sink, outbound_rx, conn.clone())
@@ -258,9 +265,8 @@ async fn connection(
   registry::persist_last_seen(&conn).await;
 
   info!(
-    "DEVICE WS | {} ({}) | disconnected{} after {}s",
-    device.name,
-    device.id.0,
+    "DEVICE WS | {} | disconnected{} after {}s",
+    DeviceLabel(&device),
     conn
       .remote_addr
       .map(|addr| format!(" ({addr})"))
@@ -283,13 +289,92 @@ fn declared_mounts(
   let (mounts, truncated) = normalize_mounts(mounts);
   if truncated {
     warn!(
-      "DEVICE WS | {} ({}) | declared {declared} mounts, keeping the first {} | at most {MAX_DECLARED_MOUNTS} mounts of at most {MAX_MOUNT_ENVIRONMENTS} environments each, none longer than {MAX_MOUNT_FIELD_BYTES} bytes, are subscribed to change events",
-      device.name,
-      device.id.0,
+      "DEVICE WS | {} | declared {declared} mounts, keeping the first {} | at most {MAX_DECLARED_MOUNTS} mounts of at most {MAX_MOUNT_ENVIRONMENTS} environments each, none longer than {MAX_MOUNT_FIELD_BYTES} bytes, are subscribed to change events",
+      DeviceLabel(device),
       mounts.len()
     );
   }
   mounts
+}
+
+/// The Welcome answering a Hello: the first, and each repeat Hello
+/// applied whose `seq` it carries ([WsWelcome::hello_seq]).
+fn welcome(
+  device: &DeviceRecord,
+  hello_seq: Option<u64>,
+) -> CoreWsFrame {
+  CoreWsFrame::Welcome(WsWelcome {
+    protocol: WS_PROTOCOL,
+    version: env!("CARGO_PKG_VERSION").to_string(),
+    device_id: device.id.clone(),
+    hello_seq,
+  })
+}
+
+/// Spaces the repeat Hellos a connection applies by
+/// [HELLO_THROTTLE] (each costs policy and reference resolution):
+/// one which arrives sooner waits until its turn ([Self::due]), and
+/// a newer one replaces it, so the latest declaration is applied,
+/// late by the throttle at most, never dropped. Measured between
+/// the times the reader applies them, which a backlog of requests
+/// may bunch up whatever the device's spacing.
+#[derive(Default)]
+struct HelloThrottle {
+  /// When the last repeat Hello was applied.
+  last: Option<tokio::time::Instant>,
+  /// The newest Hello which arrived too soon after it.
+  waiting: Option<WsHello>,
+}
+
+impl HelloThrottle {
+  /// A repeat Hello arriving at `now`: given back to be applied now,
+  /// or kept (over any waiting one) until [Self::due].
+  fn arrived(
+    &mut self,
+    hello: WsHello,
+    now: tokio::time::Instant,
+  ) -> Option<WsHello> {
+    if self.last.is_some_and(|last| now < last + HELLO_THROTTLE) {
+      self.waiting = Some(hello);
+      return None;
+    }
+    // Newer than any waiting one, which it replaces.
+    self.waiting = None;
+    self.last = Some(now);
+    Some(hello)
+  }
+
+  /// When the waiting Hello is applied, if one waits.
+  fn due(&self) -> Option<tokio::time::Instant> {
+    self.waiting.as_ref()?;
+    Some(self.last? + HELLO_THROTTLE)
+  }
+
+  /// The waiting Hello, applied at `now`.
+  fn take(&mut self, now: tokio::time::Instant) -> Option<WsHello> {
+    let hello = self.waiting.take()?;
+    self.last = Some(now);
+    Some(hello)
+  }
+}
+
+/// Applies a repeat Hello: its declaration replaces the
+/// connection's, and the event interest is resolved from it. A
+/// Welcome carrying its `seq` tells the device (one which sends none
+/// gets none).
+async fn apply_hello(
+  conn: &Arc<DeviceConnection>,
+  device: &DeviceRecord,
+  hello: WsHello,
+) {
+  let client = Client::Device(device.clone());
+  let mounts = declared_mounts(device, hello.mounts);
+  let interest = resolve_interest(&client, &mounts).await;
+  *registry::lock(&conn.mounts) = mounts;
+  *registry::lock(&conn.interest) = interest;
+  if hello.seq.is_some() {
+    let _ = conn.outbound.send(welcome(device, hello.seq)).await;
+  }
 }
 
 /// The first application frame must be Hello, its `version` and
@@ -306,7 +391,7 @@ async fn read_hello(
   loop {
     match stream.next().await {
       Some(Ok(Message::Text(text))) => {
-        return match serde_json::from_str::<DeviceWsFrame>(&text) {
+        return match DeviceWsFrame::from_text(&text) {
           Ok(DeviceWsFrame::Hello(mut hello)) => {
             clamp_hello_label(&mut hello.version);
             if let Some(agent) = &mut hello.agent {
@@ -315,9 +400,13 @@ async fn read_hello(
             Ok(hello)
           }
           Ok(_) => Err(anyhow!("First frame must be Hello").into()),
-          Err(e) => {
-            Err(anyhow!("Unparseable first frame: {e}").into())
-          }
+          Err(e) => Err(
+            anyhow!(
+              "Unparseable first frame: {}",
+              mogh_error::without_values(&e.to_string())
+            )
+            .into(),
+          ),
         };
       }
       Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
@@ -343,20 +432,27 @@ async fn reader(
     .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
   recheck.tick().await; // the immediate first tick
   let mut deadline = tokio::time::Instant::now() + LIVENESS_TIMEOUT;
-  // When the last (repeat) Hello was accepted, for throttling.
-  let mut last_hello: Option<tokio::time::Instant> = None;
+  let mut hellos = HelloThrottle::default();
   loop {
     tokio::select! {
       _ = conn.cancelled() => return,
       _ = tokio::time::sleep_until(deadline) => {
         debug!(
-          "DEVICE WS | {} ({}) | no inbound frame for {}s, closing",
-          device.name, device.id.0, LIVENESS_TIMEOUT.as_secs()
+          "DEVICE WS | {} | no inbound frame for {}s, closing",
+          DeviceLabel(device), LIVENESS_TIMEOUT.as_secs()
         );
         return;
       }
       _ = recheck.tick() => {
         recheck_device(conn, device).await;
+      }
+      // A repeat Hello which came too soon: its turn.
+      _ = tokio::time::sleep_until(
+        hellos.due().unwrap_or_else(tokio::time::Instant::now)
+      ), if hellos.due().is_some() => {
+        if let Some(hello) = hellos.take(tokio::time::Instant::now()) {
+          apply_hello(conn, device, hello).await;
+        }
       }
       frame = stream.next() => {
         let msg = match frame {
@@ -366,7 +462,7 @@ async fn reader(
         conn.bump_last_seen();
         match msg {
           Message::Text(text) => {
-            match serde_json::from_str::<DeviceWsFrame>(&text) {
+            match DeviceWsFrame::from_text(&text) {
               Ok(DeviceWsFrame::Read(request)) => {
                 handle_request(
                   conn, &semaphore, device, Channel::Read, request,
@@ -382,31 +478,22 @@ async fn reader(
               // A repeat Hello refreshes the mount declaration:
               // devices connect before their mount options are
               // fully resolved, then send the resolved set.
-              // Throttled — each one costs policy + reference
-              // resolution queries, and only its own reader
-              // stalls otherwise.
+              // Throttled (each one costs policy + reference
+              // resolution queries): one too soon waits its turn.
               Ok(DeviceWsFrame::Hello(hello)) => {
-                let now = tokio::time::Instant::now();
-                if last_hello
-                  .is_some_and(|at| now - at < HELLO_THROTTLE)
-                {
-                  debug!(
-                    "DEVICE WS | {} ({}) | ignoring repeat Hello (throttled)",
-                    device.name, device.id.0
-                  );
-                  continue;
+                match hellos.arrived(hello, tokio::time::Instant::now()) {
+                  Some(hello) => apply_hello(conn, device, hello).await,
+                  None => debug!(
+                    "DEVICE WS | {} | repeat Hello waits for the throttle",
+                    DeviceLabel(device)
+                  ),
                 }
-                last_hello = Some(now);
-                let client = Client::Device(device.clone());
-                let mounts = declared_mounts(device, hello.mounts);
-                let interest = resolve_interest(&client, &mounts).await;
-                *registry::lock(&conn.mounts) = mounts;
-                *registry::lock(&conn.interest) = interest;
               }
               Err(e) => {
                 debug!(
-                  "DEVICE WS | {} ({}) | unparseable frame: {e}",
-                  device.name, device.id.0
+                  "DEVICE WS | {} | unparseable frame: {}",
+                  DeviceLabel(device),
+                  mogh_error::without_values(&e.to_string())
                 );
               }
             }
@@ -417,8 +504,8 @@ async fn reader(
           Message::Ping(_) | Message::Pong(_) => {}
           Message::Binary(_) => {
             debug!(
-              "DEVICE WS | {} ({}) | ignoring binary frame",
-              device.name, device.id.0
+              "DEVICE WS | {} | ignoring binary frame",
+              DeviceLabel(device)
             );
           }
         }
@@ -514,8 +601,9 @@ async fn recheck_device(
     // Transient failure: keep the session, next tick retries.
     Err(e) => {
       debug!(
-        "DEVICE WS | {} ({}) | device recheck failed: {:#}",
-        device.name, device.id.0, e.error
+        "DEVICE WS | {} | device recheck failed: {:#}",
+        DeviceLabel(device),
+        e.error
       );
     }
   }
@@ -529,7 +617,9 @@ enum Channel {
 /// Bounds concurrency (awaiting the permit pauses the reader past
 /// [MAX_CONCURRENT_REQUESTS] unanswered requests) and spawns the
 /// dispatch so a dropped connection never cancels a write
-/// mid-flight — matching the HTTP handlers.
+/// mid-flight — matching the HTTP handlers. Spawned tracked: Core
+/// waits for it before it exits ([crate::tasks]), and dispatches
+/// nothing new once it is shutting down.
 async fn handle_request(
   conn: &Arc<DeviceConnection>,
   semaphore: &Arc<Semaphore>,
@@ -541,6 +631,13 @@ async fn handle_request(
     traceparent,
   }: WsRequest,
 ) {
+  // Core is shutting down: the connection goes as the others did
+  // (registry::shutdown_all), one which registered after them
+  // included.
+  if crate::tasks::closing() {
+    conn.cancel(Some(registry::KICK_SHUTDOWN));
+    return;
+  }
   // Race the permit against cancellation: while the reader is
   // paused here on backpressure it polls nothing else, so a kick
   // (device disabled, superseded connection) must still get
@@ -578,52 +675,100 @@ async fn handle_request(
     )
   });
   let task = async move {
+    // The tunneled request authenticates as the session's key.
+    let session = Some(DeviceSession {
+      public_key: session_key,
+    });
     let res = match channel {
-      Channel::Read => match serde_json::from_value(request) {
-        Ok(request) => {
-          // The tunneled request authenticates as the session's key.
-          crate::api::read::dispatch(
-            request,
-            client,
-            ip,
-            None,
-            Some(DeviceSession {
-              public_key: session_key,
-            }),
-          )
-          .await
+      Channel::Read => {
+        let parsed = tunneled_request(&request);
+        // The text is done with once parsed: freed before the
+        // request runs.
+        drop(request);
+        match parsed {
+          Ok(request) => {
+            crate::api::read::dispatch(
+              request, client, ip, None, session,
+            )
+            .await
+          }
+          Err(e) => Err(e),
         }
-        Err(e) => Err(
-          anyhow!("Unparseable read request: {e}")
-            .status_code(StatusCode::BAD_REQUEST),
-        ),
-      },
-      Channel::Write => match serde_json::from_value(request) {
-        Ok(request) => {
-          // The tunneled request authenticates as the session's key.
-          crate::api::write::dispatch(
-            request,
-            client,
-            ip,
-            None,
-            None,
-            Some(DeviceSession {
-              public_key: session_key,
-            }),
-          )
-          .await
+      }
+      Channel::Write => {
+        let parsed = tunneled_request(&request);
+        drop(request);
+        match parsed {
+          Ok(request) => {
+            // A device has no login (see WriteArgs::authenticated_at).
+            crate::api::write::dispatch(
+              request, client, ip, None, None, session, None,
+            )
+            .await
+          }
+          Err(e) => Err(e),
         }
-        Err(e) => Err(
-          anyhow!("Unparseable write request: {e}")
-            .status_code(StatusCode::BAD_REQUEST),
-        ),
-      },
+      }
     };
     let frame = response_frame(id, res).await;
     let _ = outbound.send(CoreWsFrame::Response(frame)).await;
     drop(permit);
   };
-  tokio::spawn(task.instrument(span));
+  crate::tasks::spawn(task.instrument(span));
+}
+
+/// A tunneled request (`{ "type": .., "params": .. }`, as the HTTP
+/// body) parsed from its text straight into `R` (the read / write
+/// request enum), whatever its key order: the tag is read first and
+/// the params handed over raw ([mogh_error::variant_request_raw]),
+/// so serde's derive never buffers them whole (a tree many times the
+/// text's size) waiting for the variant. Refused as the HTTP
+/// `/{variant}` routes refuse: `422`, naming the field and what was
+/// expected, never a value.
+fn tunneled_request<R: DeserializeOwned>(
+  request: &RawValue,
+) -> mogh_error::Result<R> {
+  #[derive(Deserialize)]
+  #[serde(expecting = "a { type, params } request")]
+  struct Tagged<'a> {
+    #[serde(rename = "type", borrow)]
+    variant: std::borrow::Cow<'a, str>,
+    #[serde(default, borrow)]
+    params: Option<&'a RawValue>,
+  }
+  let invalid = |message: String| {
+    anyhow!(message)
+      .context("Invalid request")
+      .status_code(StatusCode::UNPROCESSABLE_ENTITY)
+  };
+  let Tagged { variant, params } =
+    serde_json::from_str(request.get()).map_err(|e| {
+      invalid(mogh_error::without_values(&e.to_string()))
+    })?;
+  let Some(params) = params else {
+    return Err(invalid(String::from("missing field `params`")));
+  };
+  mogh_error::variant_request_raw(&variant, params)
+}
+
+/// A JSON string holding `text`, as a [WsResponse] body.
+fn json_string(text: &str) -> Box<RawValue> {
+  // A string always serializes; `null` is unreachable.
+  serde_json::value::to_raw_value(text)
+    .unwrap_or_else(|_| RawValue::NULL.to_owned())
+}
+
+/// The standard `{ "error": .., "trace": [] }` body, for the
+/// responses the ws transport answers itself.
+fn error_body(error: &str) -> Box<RawValue> {
+  #[derive(serde::Serialize)]
+  struct ErrorBody<'a> {
+    error: &'a str,
+    trace: [&'a str; 0],
+  }
+  // Strings always serialize; `null` is unreachable.
+  serde_json::value::to_raw_value(&ErrorBody { error, trace: [] })
+    .unwrap_or_else(|_| RawValue::NULL.to_owned())
 }
 
 /// Buffers the (in-memory JSON) response into a [WsResponse]
@@ -646,24 +791,23 @@ async fn response_frame(
         return WsResponse {
           id,
           status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
-          body: serde_json::json!({
-            "error": "Failed to buffer response body",
-            "trace": [],
-          }),
+          body: error_body("Failed to buffer response body"),
         };
       }
     };
-  response_from_bytes(id, parts.status, &bytes, MAX_MESSAGE_BYTES)
+  response_from_bytes(id, parts.status, bytes, MAX_MESSAGE_BYTES)
 }
 
-/// The [WsResponse] for a buffered response body. A body over
-/// `limit` makes a frame over it whatever its shape (see
-/// [encode_frame]): answered [too_large_response] right away,
-/// rather than parsed only to be discarded.
+/// The [WsResponse] for a buffered response body, carried as the
+/// text it is (checked to be JSON, never parsed into a tree; a body
+/// that isn't JSON goes as a JSON string). A body over `limit` makes
+/// a frame over it whatever its shape (see [encode_frame]): answered
+/// [too_large_response] right away, rather than parsed only to be
+/// discarded.
 fn response_from_bytes(
   id: u64,
   status: StatusCode,
-  bytes: &[u8],
+  bytes: axum::body::Bytes,
   limit: usize,
 ) -> WsResponse {
   if bytes.len() > limit {
@@ -673,10 +817,21 @@ fn response_from_bytes(
     );
     return too_large_response(id, bytes.len(), limit);
   }
-  let body =
-    serde_json::from_slice::<Value>(bytes).unwrap_or_else(|_| {
-      Value::String(String::from_utf8_lossy(bytes).into_owned())
-    });
+  // Takes the buffer over when nothing else holds it.
+  let body = match String::from_utf8(Vec::from(bytes)) {
+    // Checked first (no tree, nothing kept): the text of a body that
+    // isn't JSON is needed for the string.
+    Ok(text)
+      if serde_json::from_str::<serde::de::IgnoredAny>(&text)
+        .is_ok() =>
+    {
+      // Just checked: the fallback is unreachable.
+      RawValue::from_string(text)
+        .unwrap_or_else(|_| RawValue::NULL.to_owned())
+    }
+    Ok(text) => json_string(&text),
+    Err(e) => json_string(&String::from_utf8_lossy(e.as_bytes())),
+  };
   WsResponse {
     id,
     status: status.as_u16(),
@@ -697,12 +852,9 @@ fn too_large_response(
   WsResponse {
     id,
     status: StatusCode::PAYLOAD_TOO_LARGE.as_u16(),
-    body: serde_json::json!({
-      "error": format!(
-        "The response is {size} bytes, over the {limit} byte websocket message limit | read it over the http transport instead"
-      ),
-      "trace": [],
-    }),
+    body: error_body(&format!(
+      "The response is {size} bytes, over the {limit} byte websocket message limit | read it over the http transport instead"
+    )),
   }
 }
 
@@ -966,49 +1118,43 @@ pub(crate) async fn resolve_interest_checked(
       }
     }
   }
-  for filesystem in filesystems {
-    match get_filesystem(filesystem.to_string()).await {
-      // Not permitted: no subscription, the read path denies the
-      // content anyway.
-      Ok(filesystem) => {
-        if filesystem_access.can_read(&filesystem.id) {
-          interest.filesystems.insert(filesystem.id.0);
-        }
-      }
-      // Not an active filesystem: an archived one the reference
-      // names still subscribes (when permitted), so its restore
-      // reaches the device. Unknown: no subscription. Deliberately
-      // no filesystem analog of env_wildcard: a filesystem created
-      // later starts empty, its first node writes emit events, and
-      // the periodic interest refresh picks the id up — whereas
-      // environments matter by name immediately (their secrets
-      // interpolate into other mounts).
-      Err(e) if e.status == StatusCode::NOT_FOUND => {
-        match query::filesystem::archived_ids_by_reference(filesystem)
-          .await
-        {
-          Ok(ids) => interest.archived_filesystems.extend(
-            ids
-              .into_iter()
-              .filter(|id| filesystem_access.can_read(id))
-              .map(|id| id.0),
-          ),
-          Err(e) => {
-            exact = false;
-            debug!(
-              "Failed to look up archived filesystems for ws interest: {:#}",
-              e.error
-            );
-          }
-        }
-      }
-      Err(e) => {
-        exact = false;
-        debug!(
-          "Failed to resolve a mounted filesystem for ws interest: {:#}",
-          e.error
-        );
-      }
+  // Every declared filesystem in one query. Not permitted: no
+  // subscription, the read path denies the content anyway. Not an
+  // active filesystem: an archived one the reference names still
+  // subscribes (when permitted), so its restore reaches the device.
+  // Unknown: no subscription. Deliberately no filesystem analog of
+  // env_wildcard: a filesystem created later starts empty, its first
+  // node writes emit events, and the periodic interest refresh picks
+  // the id up — whereas environments matter by name immediately
+  // (their secrets interpolate into other mounts).
+  match query::filesystem::referenced_filesystems(&filesystems).await
+  {
+    Ok(referenced) => {
+      let permitted =
+        |id: &cicada_client::entities::filesystem::FilesystemId| {
+          filesystem_access.can_read(id)
+        };
+      interest.filesystems.extend(
+        referenced
+          .active
+          .into_iter()
+          .filter(permitted)
+          .map(|id| id.0),
+      );
+      interest.archived_filesystems.extend(
+        referenced
+          .archived
+          .into_iter()
+          .filter(permitted)
+          .map(|id| id.0),
+      );
+    }
+    Err(e) => {
+      exact = false;
+      debug!(
+        "Failed to resolve the mounted filesystems for ws interest: {:#}",
+        e.error
+      );
     }
   }
   // The permitted environments the mounts declare, expanded to
@@ -1079,7 +1225,49 @@ mod tests {
       version: "test".into(),
       agent: None,
       mounts: Vec::new(),
+      seq: None,
     })
+  }
+
+  /// A repeat Hello which comes too soon after the last one applied
+  /// waits for its turn, replaced by a newer one meanwhile: the
+  /// latest declaration is applied, late by the throttle at most,
+  /// and none is dropped (they used to be, silently, which the
+  /// device could not tell).
+  #[test]
+  fn repeat_hellos_wait_their_turn() {
+    let hello = |seq| WsHello {
+      protocol: WS_PROTOCOL,
+      version: "test".into(),
+      agent: None,
+      mounts: Vec::new(),
+      seq: Some(seq),
+    };
+    let seq =
+      |hello: Option<WsHello>| hello.and_then(|hello| hello.seq);
+    let start = tokio::time::Instant::now();
+    let second = Duration::from_secs(1);
+    let mut hellos = HelloThrottle::default();
+    // The first repeat Hello is applied at once.
+    assert_eq!(seq(hellos.arrived(hello(1), start)), Some(1));
+    assert_eq!(hellos.due(), None);
+    // Two more within the throttle: the newer one waits, replacing
+    // the other.
+    assert!(hellos.arrived(hello(2), start + second).is_none());
+    assert!(hellos.arrived(hello(3), start + second * 2).is_none());
+    let due = start + HELLO_THROTTLE;
+    assert_eq!(hellos.due(), Some(due));
+    assert_eq!(seq(hellos.take(due)), Some(3));
+    assert_eq!(hellos.due(), None);
+    assert!(hellos.take(due).is_none());
+    // The throttle counts from that one.
+    assert!(hellos.arrived(hello(4), due + second).is_none());
+    assert_eq!(hellos.due(), Some(due + HELLO_THROTTLE));
+    // One arriving past the turn of the one waiting (the reader was
+    // busy) is newer: applied at once, in its place.
+    let late = due + HELLO_THROTTLE * 2;
+    assert_eq!(seq(hellos.arrived(hello(5), late)), Some(5));
+    assert_eq!(hellos.due(), None);
   }
 
   #[tokio::test]
@@ -1103,12 +1291,15 @@ mod tests {
   #[test]
   fn oversized_frames_never_reach_the_device() {
     let limit = 1024;
-    let response = |body: Value| {
+    let response = |body: serde_json::Value| {
       CoreWsFrame::Response(WsResponse {
         id: 7,
         status: 200,
-        body,
+        body: serde_json::value::to_raw_value(&body).unwrap(),
       })
+    };
+    let json = |body: &RawValue| {
+      serde_json::from_str::<serde_json::Value>(body.get()).unwrap()
     };
     let small = response(serde_json::json!({ "data": "x" }));
     assert_eq!(
@@ -1129,7 +1320,7 @@ mod tests {
     assert_eq!(replaced.id, 7);
     assert_eq!(replaced.status, 413);
     assert!(
-      replaced.body["error"]
+      json(&replaced.body)["error"]
         .as_str()
         .unwrap()
         .contains("websocket message limit")
@@ -1148,34 +1339,136 @@ mod tests {
     let replaced = response_from_bytes(
       9,
       StatusCode::OK,
-      &vec![b'a'; limit + 1],
+      vec![b'a'; limit + 1].into(),
       limit,
     );
     assert_eq!((replaced.id, replaced.status), (9, 413));
-    let kept = response_from_bytes(
-      9,
-      StatusCode::CREATED,
-      br#"{"id":"x"}"#,
-      limit,
-    );
-    assert_eq!(
-      (kept.status, kept.body["id"].as_str()),
-      (201, Some("x"))
-    );
-    // A non-JSON body is carried as a string, as before.
-    let text =
-      response_from_bytes(9, StatusCode::OK, b"plain", limit);
-    assert_eq!(text.body, Value::String(String::from("plain")));
   }
 
-  /// A Hello's declaration is capped before it is resolved or
-  /// stored, whatever the device sent.
+  /// A response body goes out as the text it is: JSON unchanged
+  /// (never reformatted through a tree), anything else as a JSON
+  /// string.
   #[test]
-  fn declared_mounts_are_capped() {
+  fn response_bodies_are_carried_as_text() {
+    let limit = 1024;
+    let body = |bytes: &'static [u8]| {
+      response_from_bytes(
+        9,
+        StatusCode::CREATED,
+        axum::body::Bytes::from_static(bytes),
+        limit,
+      )
+    };
+    let kept = body(br#"{"id":"x","data":[0, 1]}"#);
+    assert_eq!(kept.status, 201);
+    assert_eq!(kept.body.get(), r#"{"id":"x","data":[0, 1]}"#);
+    // Surrounding whitespace is not part of the value.
+    assert_eq!(body(b" [1] \n").body.get(), "[1]");
+    // Not JSON: carried as a string, as before.
+    assert_eq!(body(b"plain").body.get(), r#""plain""#);
+    assert_eq!(body(br#"{"id":"#).body.get(), r#""{\"id\":""#);
+    assert_eq!(body(b"\xff").body.get(), "\"\u{fffd}\"");
+    // The frame carries the body verbatim.
+    let frame =
+      serde_json::to_string(&CoreWsFrame::Response(kept)).unwrap();
+    assert_eq!(
+      frame,
+      r#"{"msg":"Response","body":{"id":9,"status":201,"body":{"id":"x","data":[0, 1]}}}"#
+    );
+  }
+
+  /// A tunneled request parses from its text whatever its key order,
+  /// with its params never buffered: serde's derive given the params
+  /// first buffers them as a tree (which a raw field can't be read
+  /// from, so the probe's parse fails that way), the tag first reads
+  /// them straight from the text.
+  #[test]
+  fn tunneled_requests_parse_without_buffering() {
+    #[derive(Debug, Deserialize)]
+    #[serde(tag = "type", content = "params")]
+    enum Probe {
+      Raw { data: Box<RawValue> },
+      Typed { count: u64 },
+    }
+    let raw =
+      |text: &str| RawValue::from_string(text.into()).unwrap();
+    let params_first =
+      raw(r#"{"params":{"data":[1, 2]},"type":"Raw"}"#);
+    assert!(
+      serde_json::from_str::<Probe>(params_first.get()).is_err()
+    );
+    for request in [
+      params_first,
+      raw(r#"{"type":"Raw","params":{"data":[1, 2]}}"#),
+    ] {
+      let Probe::Raw { data } = tunneled_request(&request).unwrap()
+      else {
+        panic!("not Raw: {request}");
+      };
+      assert_eq!(data.get(), "[1, 2]");
+    }
+    let Probe::Typed { count } = tunneled_request(&raw(
+      r#"{"params":{"count":3},"type":"Typed"}"#,
+    ))
+    .unwrap() else {
+      panic!("not Typed");
+    };
+    assert_eq!(count, 3);
+    // The real enums, both orders.
+    for text in [
+      r#"{"params":{},"type":"GetVersion"}"#,
+      r#"{"type":"GetVersion","params":{}}"#,
+    ] {
+      assert!(matches!(
+        tunneled_request(&raw(text)).unwrap(),
+        crate::api::read::ReadRequest::GetVersion(_)
+      ));
+    }
+
+    // Refused as the HTTP variant routes refuse: 422, the field
+    // named, never a value.
+    let refused = |text: &str| {
+      let e = tunneled_request::<Probe>(&raw(text)).unwrap_err();
+      assert_eq!(
+        e.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{text}"
+      );
+      format!("{:#}", e.error)
+    };
+    let message =
+      refused(r#"{"params":{"count":"hunter2"},"type":"Typed"}"#);
+    assert_eq!(
+      message,
+      "Invalid Typed params: count: invalid type, expected u64"
+    );
+    let message = refused(r#"{"type":"hunter2","params":{}}"#);
+    assert!(
+      message.starts_with(r#"Unknown request type "hunter2": unknown variant, expected `Raw` or `Typed`"#),
+      "{message}"
+    );
+    let message = refused(r#"{"type":"Typed"}"#);
+    assert_eq!(message, "Invalid request: missing field `params`");
+    let message = refused(r#"{"params":{}}"#);
+    assert!(message.contains("missing field `type`"), "{message}");
+    let message = refused(r#""hunter2""#);
+    assert!(message.starts_with("Invalid request: invalid type, expected a { type, params } request"), "{message}");
+    for text in [
+      r#"{"params":{"count":"hunter2"},"type":"Typed"}"#,
+      r#"{"type":"Typed","params":{"count":["hunter2"]}}"#,
+      r#"{"type":"Raw","params":"hunter2"}"#,
+      r#""hunter2""#,
+      r#"{"type":"Typed","params":{"count":3},"type":"hunter2"}"#,
+    ] {
+      assert!(!refused(text).contains("hunter2"), "{text}");
+    }
+  }
+
+  fn device_named(name: &str) -> DeviceRecord {
     let now = chrono::Utc::now();
-    let device = DeviceRecord {
+    DeviceRecord {
       id: cicada_client::entities::device::DeviceId::from_u128(1),
-      name: String::from("capped"),
+      name: String::from(name),
       public_keys: Vec::new(),
       enabled: true,
       groups: Vec::new(),
@@ -1188,7 +1481,33 @@ mod tests {
       created_at: now,
       updated_at: now,
       key_max_age_secs: 0,
-    };
+    }
+  }
+
+  /// A device's name is escaped in the log lines naming it, as is
+  /// the client of the request log lines: a stored name may predate
+  /// the refusal of control characters.
+  #[test]
+  fn log_lines_escape_device_names() {
+    let device =
+      device_named("web-1 | connected\r\n2026 INFO forged\u{1b}[0m");
+    let id = &device.id.0;
+    assert_eq!(
+      DeviceLabel(&device).to_string(),
+      format!(
+        r"web-1 | connected\r\n2026 INFO forged\u{{1b}}[0m ({id})"
+      )
+    );
+    let client = Client::Device(device).to_string();
+    assert!(!client.contains(['\r', '\n', '\u{1b}']), "{client}");
+    assert!(client.starts_with(r"DEVICE: web-1 | connected\r\n"));
+  }
+
+  /// A Hello's declaration is capped before it is resolved or
+  /// stored, whatever the device sent.
+  #[test]
+  fn declared_mounts_are_capped() {
+    let device = device_named("capped");
     let mounts = (0..MAX_DECLARED_MOUNTS * 4)
       .map(|i| MountInfo {
         filesystem: Some(format!("fs-{i}")),
@@ -1234,6 +1553,7 @@ mod tests {
         version: "9".repeat(1 << 20),
         agent: Some("x".repeat(1 << 20)),
         mounts: Vec::new(),
+        seq: None,
       }))]);
     let hello = read_hello(&mut frames).await.unwrap();
     assert_eq!(hello.version.len(), MAX_HELLO_LABEL_BYTES);
@@ -1354,7 +1674,7 @@ mod tests {
     let mut frames =
       stream::iter(vec![text(&DeviceWsFrame::Read(WsRequest {
         id: 0,
-        request: serde_json::json!({}),
+        request: RawValue::from_string(String::from("{}")).unwrap(),
         traceparent: None,
       }))]);
     assert!(read_hello(&mut frames).await.is_err());

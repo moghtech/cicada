@@ -47,9 +47,13 @@ fn ensure_name_length(
 /// Validates the name of a device, an onboarding key or a policy,
 /// returning it trimmed: not empty, at most [MAX_NAME_BYTES] long.
 /// These names only label the row (lists, audit rows, the client
-/// a request authenticated as), so no character is reserved, but
-/// `web` and `web ` must not be two names, nor `""` one at all.
-/// `kind` names the resource in the error.
+/// a request authenticated as, log lines), so no printable
+/// character is reserved, but `web` and `web ` must not be two
+/// names, nor `""` one at all. A control character (a line break,
+/// a tab, a terminal escape) labels nothing and would forge the
+/// text log lines naming the row: refused (any device or onboarding
+/// key holder names a device). `kind` names the resource in the
+/// error.
 pub(crate) fn validate_label(
   kind: &str,
   name: &str,
@@ -62,7 +66,30 @@ pub(crate) fn validate_label(
         .status_code(StatusCode::BAD_REQUEST),
     );
   }
+  refuse_control_characters(kind, name)?;
   Ok(name.to_string())
+}
+
+/// A 400 for a name holding a control character (a line break, a
+/// tab, a terminal escape): it labels nothing, and the text log
+/// lines naming the row would carry it raw (log forging). The error
+/// does not repeat the name, for the same reason. For the names no
+/// grammar reserves characters in ([validate_label],
+/// [validate_mapping_name], [validate_plain_name]).
+fn refuse_control_characters(
+  kind: &str,
+  name: &str,
+) -> mogh_error::Result<()> {
+  if name.chars().any(char::is_control) {
+    return Err(
+      anyhow!(
+        "Invalid {kind} name: control characters (line breaks, \
+        tabs, escapes) are not allowed."
+      )
+      .status_code(StatusCode::BAD_REQUEST),
+    );
+  }
+  Ok(())
 }
 
 /// The group tags of a user, a device, a policy or an onboarding
@@ -243,7 +270,7 @@ fn refuse_reserved(
 /// splits a reference at its first `:` into the name and the
 /// missing value behaviour (`[[NAME:-default]]`), so such a secret
 /// could never be referenced. That one stays out of
-/// [crate::env_file::representable_name]: an env file serves a
+/// [crate::env_file::representable_env_name]: an env file serves a
 /// `:` name fine, and a secret named before the rule keeps
 /// exporting (renaming it is the way out). At most
 /// [MAX_SECRET_NAME_BYTES] long.
@@ -252,7 +279,7 @@ pub(crate) fn validate_secret_name(
 ) -> mogh_error::Result<String> {
   let name = name.trim();
   ensure_name_length("secret", name, MAX_SECRET_NAME_BYTES)?;
-  if !crate::env_file::representable_name(name) {
+  if !crate::env_file::representable_env_name(name) {
     return Err(
       anyhow!(
         "Invalid secret name: {name:?}. A name must not be empty, \
@@ -280,9 +307,11 @@ pub(crate) fn validate_secret_name(
 /// Validates a secret mapping name, returning it trimmed. The name
 /// is a label: errors and logs name the mapping by it, and the UI
 /// and Terraform tell an environment's mappings apart by it, so it
-/// may hold any character, but an empty one names nothing. At most
-/// [MAX_NAME_BYTES] long, which keeps it inside the btree entry
-/// limit of the `(environment, name)` index.
+/// may hold any printable character, but an empty one names nothing
+/// and a control character is refused
+/// ([refuse_control_characters]). At most [MAX_NAME_BYTES] long,
+/// which keeps it inside the btree entry limit of the
+/// `(environment, name)` index.
 pub(crate) fn validate_mapping_name(
   name: &str,
 ) -> mogh_error::Result<String> {
@@ -294,13 +323,16 @@ pub(crate) fn validate_mapping_name(
         .status_code(StatusCode::BAD_REQUEST),
     );
   }
+  refuse_control_characters("secret mapping", name)?;
   Ok(name.to_string())
 }
 
 /// Validates the name of a resource no grammar addresses by path
 /// (an encryption key, a key / secret / filesystem provider),
-/// returning it trimmed: not empty. Over-long names are refused
-/// centrally (the index entry limit, 400).
+/// returning it trimmed: not empty, and no control character
+/// ([refuse_control_characters]: these names reach the log lines
+/// too). Over-long names are refused centrally (the index entry
+/// limit, 400).
 pub(crate) fn validate_plain_name(
   kind: &str,
   name: &str,
@@ -312,6 +344,7 @@ pub(crate) fn validate_plain_name(
         .status_code(StatusCode::BAD_REQUEST),
     );
   }
+  refuse_control_characters(kind, name)?;
   Ok(name.to_string())
 }
 
@@ -388,6 +421,67 @@ mod tests {
       let err = validate_label("device", name).unwrap_err();
       assert_eq!(err.status, StatusCode::BAD_REQUEST, "{name:?}");
       assert!(format!("{:#}", err.error).contains("device name"));
+    }
+  }
+
+  /// A label with a control character inside is refused, whatever
+  /// the character, and the error doesn't repeat the name (it would
+  /// carry the line break into the log line of the refusal).
+  #[test]
+  fn labels_refuse_control_characters() {
+    for name in [
+      "web-1 (dev_x) | connected\n2026-10-08T12:00:00Z  INFO Core: forged",
+      "a\rb",
+      "a\tb",
+      "a\u{1b}[31mb",
+      "a\u{7f}b",
+      "a\u{85}b",
+      "a\0b",
+    ] {
+      let err = validate_label("device", name).unwrap_err();
+      assert_eq!(err.status, StatusCode::BAD_REQUEST, "{name:?}");
+      let message = format!("{:#}", err.error);
+      assert!(message.contains("control characters"), "{message}");
+      assert!(!message.contains("forged"), "{message}");
+    }
+    // Leading / trailing whitespace is trimmed, not refused; other
+    // characters stay.
+    assert_eq!(validate_label("policy", "\tops\n").unwrap(), "ops");
+    assert_eq!(
+      validate_label("policy", "ops ✓ 1").unwrap(),
+      "ops ✓ 1"
+    );
+  }
+
+  /// Secret mapping names and the plain names (encryption keys,
+  /// providers) refuse a control character inside like the labels,
+  /// without repeating the name; printable characters stay theirs.
+  #[test]
+  fn mapping_and_plain_names_refuse_control_characters() {
+    let validators: [fn(&str) -> mogh_error::Result<String>; 2] =
+      [validate_mapping_name, |name| {
+        validate_plain_name("key provider", name)
+      }];
+    for validate in validators {
+      for name in [
+        "vault (prod)\n2026-10-08T12:00:00Z  INFO Core: forged",
+        "a\rb",
+        "a\tb",
+        "a\u{1b}[31mb",
+        "a\u{7f}b",
+        "a\u{85}b",
+        "a\0b",
+      ] {
+        let err = validate(name).unwrap_err();
+        assert_eq!(err.status, StatusCode::BAD_REQUEST, "{name:?}");
+        let message = format!("{:#}", err.error);
+        assert!(message.contains("control characters"), "{message}");
+        assert!(!message.contains("forged"), "{message}");
+      }
+      assert_eq!(
+        validate("\tvault ✓ eu/1\n").unwrap(),
+        "vault ✓ eu/1"
+      );
     }
   }
 

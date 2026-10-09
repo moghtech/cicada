@@ -36,10 +36,11 @@ fn periphery_config_file_has_no_unknown_keys() {
 }
 
 /// Core's images run Core as a non-root user (65532, distroless's
-/// `nonroot`), which owns the directories Core writes to: its key
-/// pair and the first encryption key go to `/config/keys`, the git
-/// repository caches to `/repo-cache`. The healthcheck still probes
-/// with `ccore --health`.
+/// `nonroot`), which owns the directories Core writes to: the first
+/// encryption key goes to `/config/keys` (Core holds no key pair of
+/// its own: requests are verified with the signers' public keys),
+/// the git repository caches to `/repo-cache`. The healthcheck still
+/// probes with `ccore --health`.
 #[test]
 fn core_images_run_as_non_root() {
   for image in ["aio", "single-arch", "multi-arch"] {
@@ -68,6 +69,32 @@ fn core_images_run_as_non_root() {
       runtime.contains(r#"CMD [ "ccore", "--health" ]"#),
       "{file} lost its healthcheck"
     );
+  }
+}
+
+/// Core's distroless images pin the Debian release of their base
+/// (`cc-debian13`): the untagged image follows distroless's default
+/// release, which may be older than the one the binary was built on
+/// (aio builds on `rust:*-trixie`), and so its glibc.
+#[test]
+fn core_images_pin_their_runtime_debian() {
+  for image in ["aio", "single-arch"] {
+    let file = format!("{image}.Dockerfile");
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(&file);
+    let dockerfile = std::fs::read_to_string(&path)
+      .unwrap_or_else(|e| panic!("{file}: {e}"));
+    let bases = dockerfile
+      .lines()
+      .filter_map(|line| line.trim().strip_prefix("FROM "))
+      .filter(|base| base.starts_with("gcr.io/distroless/"))
+      .collect::<Vec<_>>();
+    assert!(!bases.is_empty(), "{file} has no distroless stage");
+    for base in bases {
+      assert!(
+        base.starts_with("gcr.io/distroless/cc-debian13"),
+        "{file}: {base} is not pinned to the Debian release Core is built on"
+      );
+    }
   }
 }
 

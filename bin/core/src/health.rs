@@ -10,12 +10,12 @@
 
 use std::{net::IpAddr, time::Duration};
 
-use crate::config::core_config;
+use cicada_client::entities::config::core::CoreConfig;
 
-/// Probe the running Core. Prints the reason to stderr on failure so
-/// it shows up in `docker inspect`'s health log.
-pub async fn probe() -> bool {
-  let config = core_config();
+/// Probe the running Core at the address of `config` (see
+/// [crate::config::probe_config]). Prints the reason to stderr on
+/// failure so it shows up in `docker inspect`'s health log.
+pub async fn probe(config: &CoreConfig) -> bool {
   let host =
     match config.bind_ip.trim_matches(['[', ']']).parse::<IpAddr>() {
       // Bound to every interface: loopback reaches it (a `[::]` bind

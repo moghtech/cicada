@@ -17,12 +17,17 @@ mogh_error = { workspace = true, features = ["axum", "utoipa"] }
 mogh_auth_client = { workspace = true, features = ["utoipa"] }
 mogh_auth_server.workspace = true
 mogh_supporter = { workspace = true, features = ["server"] }
-mogh_secret_file.workspace = true
+# `tokio`: the key files are created with `write_new_async`.
+mogh_secret_file = { workspace = true, features = ["write", "tokio"] }
 mogh_encryption.workspace = true
 mogh_rate_limit.workspace = true
 mogh_resolver.workspace = true
-mogh_config.workspace = true
-mogh_logger.workspace = true
+# `cicada`: Core's own config may come from another Cicada
+# (`cicada://` paths), loaded before the runtime starts. Never by
+# the health probe (see config::probe_config).
+mogh_config = { workspace = true, features = ["cicada"] }
+mogh_cache.workspace = true
+mogh_logger = { workspace = true, features = ["init"] }
 mogh_server.workspace = true
 mogh_pki.workspace = true
 # external
@@ -37,26 +42,33 @@ dashmap.workspace = true
 gix.workspace = true
 dotenvy.workspace = true
 tracing.workspace = true
-bcrypt.workspace = true
 rustls.workspace = true
 utoipa.workspace = true
 chrono.workspace = true
 serde.workspace = true
 strum.workspace = true
 tokio.workspace = true
+# The work Core waits for on shutdown (TaskTracker).
+tokio-util.workspace = true
 ulid.workspace = true
 uuid.workspace = true
 sqlx.workspace = true
 ipnet.workspace = true
 regex.workspace = true
 axum.workspace = true
-envy.workspace = true
 rand.workspace = true
 sha2.workspace = true
+# Keyed markers of rendered filesystem sources (HMAC under an
+# HKDF-derived key).
+hkdf.workspace = true
 secrecy.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+# Stored hashes of test fixtures (api keys, recovery codes) and the
+# checks of hashes Core stored; Core hashes through the auth
+# server's `hash_password`.
+bcrypt.workspace = true
 # The signed request suite authenticates with the async client.
 cicada_client = { workspace = true, features = ["async"] }
 # The auth audit suite drives a router directly.

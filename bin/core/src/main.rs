@@ -11,6 +11,8 @@ use tokio::{
 };
 use tracing::Instrument as _;
 
+use cicada_client::entities::config::logger::{LOG_APP, LogApp};
+
 use crate::config::core_config;
 
 mod api;
@@ -28,6 +30,7 @@ mod names;
 mod permission;
 mod secret_providers;
 mod supporter;
+mod tasks;
 mod ws;
 
 /// How long the requests in flight get to finish once Core is told
@@ -44,7 +47,7 @@ async fn app(handle: Handle<SocketAddr>) -> mogh_error::Result<()> {
     // Issuer / login provider urls carrying credentials are refused
     // over the api, and here for the Core config: before the config
     // is logged below, which would print them.
-    crate::auth::trusted_issuer::ensure_static_issuer_urls()?;
+    crate::auth::trusted_issuer::ensure_static_issuers()?;
     crate::auth::login_provider::ensure_static_provider_urls()?;
 
     match (
@@ -63,6 +66,12 @@ async fn app(handle: Handle<SocketAddr>) -> mogh_error::Result<()> {
     // A database pool which can't run a query.
     crate::config::check_database_pool(config)
       .map_err(|e| mogh_error::Error::msg(format!("[FATAL] {e:#}")))?;
+    // A session secret which can be guessed offline from any token.
+    crate::auth::check_session_jwts().map_err(|e| {
+      mogh_error::Error::msg(format!(
+        "[FATAL] Invalid 'jwt_secret' (CICADA_JWT_SECRET) | {e:#}"
+      ))
+    })?;
 
     // The tolerance is also the replay window of a captured signed
     // request: a minute is plenty for any clock NTP keeps.
@@ -96,12 +105,16 @@ async fn app(handle: Handle<SocketAddr>) -> mogh_error::Result<()> {
 
     // The client ip drives the auth rate limiter and the cidr
     // whitelists, so an invalid trusted proxy list is a startup
-    // error rather than a silent fallback.
-    let trusted_proxies = mogh_server::TrustedProxies::from_config(
-      &config.trusted_proxies,
-    )
-    .map_err(|e| e.context("Invalid 'trusted_proxies' config"))?;
-    info!("Trusted Proxies: {trusted_proxies:?}");
+    // error rather than a silent fallback: checked here, before
+    // anything is stored, through the same `ServerConfig` method
+    // `serve_app` takes the list from (which logs it).
+    mogh_server::ServerConfig::trusted_proxies(&config).map_err(
+      |e| {
+        mogh_error::Error::msg(format!(
+          "[FATAL] Invalid 'trusted_proxies' config | {e:#}"
+        ))
+      },
+    )?;
 
     rustls::crypto::aws_lc_rs::default_provider()
       .install_default()
@@ -114,7 +127,7 @@ async fn app(handle: Handle<SocketAddr>) -> mogh_error::Result<()> {
     db::init().await?;
 
     // Core's id (`/id`, `GetCoreInfo`) is derived from the database
-    // it runs on: the instances sharing one share it.
+    // it runs on (one Core per database).
     info!("Core Id: {}", crate::config::init_core_id().await);
 
     // Init supporter key
@@ -232,18 +245,45 @@ async fn app(handle: Handle<SocketAddr>) -> mogh_error::Result<()> {
     .map_err(Into::into)
 }
 
-#[tokio::main]
-async fn main() -> mogh_error::Result<()> {
+/// The config loads before the async runtime starts: a `cicada:`
+/// source of it (mogh_config's `cicada` feature) is fetched with
+/// blocking I/O, which must not run on a runtime thread (debug
+/// builds panic there, release builds block a worker).
+fn main() -> mogh_error::Result<()> {
   dotenvy::dotenv().ok();
 
   // `ccore --health`: the container healthcheck probes the running
-  // Core and exits, without logging or a second server.
+  // Core and exits, without logging or a second server, and without
+  // the config's `cicada:` sources (see [config::probe_config]).
   if std::env::args().skip(1).any(|arg| arg == "--health") {
-    std::process::exit(if health::probe().await { 0 } else { 1 });
+    let healthy = match config::probe_config() {
+      Ok(config) => tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(health::probe(&config)),
+      Err(e) => {
+        eprintln!("Failed to load the config to probe with | {e:#}");
+        false
+      }
+    };
+    std::process::exit(if healthy { 0 } else { 1 });
   }
 
   let config = core_config();
-  mogh_logger::init(&config.logging)?;
+  tokio::runtime::Builder::new_multi_thread()
+    .enable_all()
+    .build()?
+    .block_on(run(config))
+}
+
+/// Core, until it is told to stop (see [shut_down]).
+async fn run(
+  config: &'static cicada_client::entities::config::core::CoreConfig,
+) -> mogh_error::Result<()> {
+  mogh_logger::init(config.logging.with_app(LogApp {
+    version: Some(env!("CARGO_PKG_VERSION")),
+    ..LOG_APP
+  }))?;
 
   let mut signals = ShutdownSignals::listen([
     (SignalKind::terminate(), "SIGTERM"),
@@ -288,12 +328,14 @@ impl ShutdownSignals {
 }
 
 /// Stops Core gracefully once `signal` arrived: the server stops
-/// accepting connections and lets the requests in flight finish
-/// ([drain], [SHUTDOWN_GRACE] at most, a second signal cuts it
-/// short), then the device websockets close with a normal close
-/// ([shutdown_all](crate::ws::registry::shutdown_all)), and Core
-/// exits. A Core still starting up, which serves nothing yet, stops
-/// at once.
+/// accepting connections, the device websockets close with a normal
+/// close ([shutdown_all](crate::ws::registry::shutdown_all)), the
+/// requests in flight get to finish ([drain], [SHUTDOWN_GRACE] at
+/// most, a second signal cuts it short), then the work which
+/// outlives its request ([tasks]: the requests tunneled over the
+/// websockets, the audit records) for [tasks::TASK_GRACE] at most,
+/// and Core exits. A Core still starting up, which serves nothing
+/// yet, stops at once.
 async fn shut_down(
   signal: &str,
   handle: &Handle<SocketAddr>,
@@ -310,11 +352,30 @@ async fn shut_down(
     requests in flight (send it again to stop at once)",
     SHUTDOWN_GRACE.as_secs()
   );
-  let res =
-    drain(handle, server, SHUTDOWN_GRACE, signals.recv()).await;
-  // Tell connected devices Core is going away (they reconnect
-  // with backoff) and flush their liveness before exiting.
+  // The listener closes first. Then the devices are told Core is
+  // going away (they reconnect with backoff), their liveness
+  // flushed: an upgraded connection is no longer one the drain
+  // waits for, and a device would keep tunneling new requests
+  // through it the whole drain. Nothing new is dispatched over a
+  // websocket from here; the requests in flight finish below.
+  handle.graceful_shutdown(Some(SHUTDOWN_GRACE));
+  tasks::close();
   crate::ws::registry::shutdown_all().await;
+  // A second signal stops at once, whichever wait it arrives in.
+  let mut cut_short = false;
+  let res = drain(handle, server, SHUTDOWN_GRACE, async {
+    signals.recv().await;
+    cut_short = true;
+  })
+  .await;
+  if !cut_short {
+    tokio::select! {
+      _ = tasks::wait() => {}
+      _ = signals.recv() => {
+        warn!("Stopping without waiting for the tasks in flight");
+      }
+    }
+  }
   info!("Shut down");
   res
 }

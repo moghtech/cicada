@@ -109,14 +109,77 @@ pub async fn prune_loop(retention_days: u32) {
 }
 
 /// A node referenced indirectly by a read request, carrying the
-/// request's own lookup parameters. Resolved to the node row in
-/// the audit task, so the record targets the individual node
-/// rather than just its filesystem.
+/// request's own lookup parameters. The record targets the
+/// individual node rather than just its filesystem: the node the
+/// read found ([FoundNode]), or, when it found none (a failed read),
+/// the node the audit task looks up by these parameters.
 pub enum NodeLocator {
   /// FindNode: filesystem + inode / parent + name.
   Find(FindNode),
   /// FindNodeWithPath: filesystem + path.
   Path(FindNodeWithPath),
+}
+
+/// The node a read found by its [NodeLocator], handed from the read
+/// resolver to the read's record (`ReadArgs::found_node`), which
+/// targets it as found instead of looking the node up again: its
+/// row holds the file's contents, and a path is one query per
+/// component.
+#[derive(Debug, Clone)]
+pub struct FoundNode {
+  id: Option<Uuid>,
+  name: String,
+  filesystem: Option<Uuid>,
+  folder: bool,
+}
+
+impl FoundNode {
+  pub fn of(node: &crate::db::records::NodeRecord) -> FoundNode {
+    FoundNode {
+      id: node.id.to_u128().ok().map(Uuid::from_u128),
+      name: node.name.clone(),
+      filesystem: node.filesystem.to_u128().ok().map(Uuid::from_u128),
+      folder: node.kind == NodeKind::Folder,
+    }
+  }
+
+  #[cfg(test)]
+  pub(crate) fn new(
+    id: Uuid,
+    name: &str,
+    filesystem: Uuid,
+    folder: bool,
+  ) -> FoundNode {
+    FoundNode {
+      id: Some(id),
+      name: name.to_string(),
+      filesystem: Some(filesystem),
+      folder,
+    }
+  }
+}
+
+/// A read's targets with the node it found ([FoundNode]) in place of
+/// its locator: nothing for the record to look up. `None` (no
+/// record) for a folder: folder reads carry no file contents, and
+/// are not recorded.
+pub fn with_found_node(
+  targets: Vec<AuditTarget>,
+  found: &FoundNode,
+) -> Option<Vec<AuditTarget>> {
+  let mut targets = targets;
+  for target in &mut targets {
+    if target.locator.take().is_none() {
+      continue;
+    }
+    if found.folder {
+      return None;
+    }
+    target.id = found.id;
+    target.name = Some(found.name.clone());
+    target.filesystem = found.filesystem;
+  }
+  Some(targets)
 }
 
 /// A resource a request addresses, extracted from the request
@@ -358,11 +421,9 @@ impl AuditTarget {
 /// (a CopyNode's source), so the record links the created
 /// resource.
 pub fn attach_created_id(targets: &mut [AuditTarget], id: Uuid) {
-  let created = targets.iter_mut().find(|target| {
-    target.id.is_none()
-      && target.locator.is_none()
-      && target.kind.id_prefix().is_some()
-  });
+  let created = targets
+    .iter_mut()
+    .find(|target| target.id.is_none() && target.locator.is_none());
   if let Some(target) = created {
     target.id = Some(id);
   }
@@ -570,7 +631,9 @@ pub fn record_actor(
   let method = method.to_string();
   let error = error.map(|e| error_text(&e.error));
 
-  tokio::spawn(async move {
+  // Tracked: the record of a request answered as Core stops is
+  // still written (crate::tasks).
+  crate::tasks::spawn(async move {
     let actor_name = match actor_name {
       Some(name) => name,
       None => actor_name_of(actor_type, actor_id).await,
@@ -711,10 +774,17 @@ pub(crate) async fn enrich(
         (Some(r.path.display().to_string()), r.filesystem.clone())
       }
     };
+    // Without the contents: a read that found its node hands it
+    // over instead ([with_found_node]), so this lookup only runs
+    // for one that failed (a refused one included, whose node may
+    // well exist), and needs the node's id, name, filesystem and
+    // kind, never its data.
     let found = match locator {
-      NodeLocator::Find(r) => node_query::find_node(r).await,
+      NodeLocator::Find(r) => {
+        node_query::find_node_list_item(r).await
+      }
       NodeLocator::Path(r) => {
-        node_query::find_node_with_path(r).await
+        node_query::find_node_list_item_with_path(r).await
       }
     };
     match found {

@@ -30,11 +30,6 @@ pub(crate) use vault::{vault_auth_suite, vault_kv_suite};
 #[cfg(test)]
 pub(crate) use write::WriteArgs;
 
-#[derive(serde::Deserialize)]
-struct Variant {
-  variant: String,
-}
-
 /// The W3C `traceparent` an HTTP request carries, when the caller
 /// propagates its trace (a device exporting traces sends the span
 /// it issued the request under, see
@@ -89,24 +84,6 @@ pub(crate) async fn buffer_response(
   Ok((parts, bytes))
 }
 
-/// The request a `/read/{Type}` or `/write/{Type}` route names,
-/// built from its bare params. A name no request has, or params of
-/// the wrong shape, are the caller's error: `422`, as the tagged
-/// `/read` and `/write` routes' body extractor answers for the same
-/// input, never a `500`.
-pub(crate) fn request_from_variant<R: serde::de::DeserializeOwned>(
-  variant: &str,
-  params: serde_json::Value,
-) -> mogh_error::Result<R> {
-  use mogh_error::{AddStatusCode as _, anyhow::Context as _};
-  serde_json::from_value(serde_json::json!({
-    "type": variant,
-    "params": params,
-  }))
-  .with_context(|| format!("Failed to deserialize {variant} params"))
-  .status_code(axum::http::StatusCode::UNPROCESSABLE_ENTITY)
-}
-
 pub fn app() -> Router {
   let config = core_config();
   Router::new()
@@ -124,12 +101,6 @@ pub fn app() -> Router {
     // plus server-pushed change events and commands.
     .nest("/ws", crate::ws::router())
     // .nest("/client", ts_client::router())
-    // A signed request's body must arrive within the timestamp
-    // tolerance plus a bounded wait of its timestamp (408 after),
-    // on every api reading one: the replay check relies on it.
-    .layer(axum::middleware::from_fn(
-      crate::auth::replay::body_deadline,
-    ))
     .layer(memory_session_layer(config))
     .fallback_service(serve_static_ui(
       &config.ui_path,
@@ -140,29 +111,50 @@ pub fn app() -> Router {
 
 /// The auth server's api, nested at `/auth`. It records its writes
 /// to the audit trail from its hooks, against the request context
-/// the audit layer provides.
+/// the auth server scopes for each request (see
+/// [crate::auth::audit]).
 pub(crate) fn auth_router() -> Router {
   mogh_auth_server::api::router::<CicadaAuthImpl>()
-    .layer(axum::middleware::from_fn(crate::auth::audit::layer))
-    // What the audit layer and the auth server read of a body:
-    // Core's limit (axum's 2 MiB default, stated).
+    .layer(axum::middleware::from_fn(crate::auth::audit::refinable))
+    // What the auth server reads of a body: Core's limit (axum's
+    // 2 MiB default, stated).
     .layer(axum::extract::DefaultBodyLimit::max(
       cicada_client::MAX_HTTP_BODY_BYTES,
     ))
-    // An expired session is refused before anything reads the body,
-    // and not counted as a failed authentication.
-    .layer(axum::middleware::from_fn(
-      crate::auth::middleware::refuse_expired_sessions::<true>,
-    ))
+    // Outermost, so it covers the layers' errors too.
+    .layer(hide_auth_server_errors())
+}
+
+/// How the auth router answers a server error (5xx): with its
+/// top-level message alone, the chain of causes only in Core's log
+/// (target `mogh_error`). The logins, sign ups and external login
+/// routes answer anyone, and the causes of a database error name
+/// internals, while the top-level message is Core's own (its
+/// queries add one, "Failed to query database for user") or a
+/// reason meant for the user (a 503 "TOTP codes can't be checked
+/// right now: ... log in with a recovery code"), which the status'
+/// reason alone would lose. Two paths keep the whole error: the
+/// management api (`/manage`), whose requests authenticate first,
+/// and the token exchange (`/token`), whose 503 is an OAuth error
+/// body its clients parse.
+fn hide_auth_server_errors() -> mogh_error::HideServerErrorDetailsLayer
+{
+  mogh_error::hide_server_error_details(
+    mogh_error::ServerErrorDetail::Message,
+  )
+  .except(|path| path.starts_with("/manage") || path == "/token")
 }
 
 /// The supporter key api (mogh_supporter), nested at `/supporter`:
 /// the badge's signed key for every user, its management for super
-/// admins. Authenticated like the auth management api.
+/// admins. Authenticated like the auth management api. Its server
+/// errors reach the caller with their top-level message alone (the
+/// causes are in Core's log), as the auth router's logins: the
+/// authentication runs inside it.
 pub(crate) fn supporter_router() -> Router {
   mogh_supporter::server::router::<CicadaAuthImpl>().layer(
-    axum::middleware::from_fn(
-      crate::auth::middleware::refuse_expired_sessions::<false>,
+    mogh_error::hide_server_error_details(
+      mogh_error::ServerErrorDetail::Message,
     ),
   )
 }
@@ -171,8 +163,13 @@ fn user_router() -> Router {
   Router::new()
     .route(
       "/",
+      // The caller as authentication found it, with its external
+      // logins (authentication leaves them out, no check reads them).
       get(|Extension(client): Extension<Client>| async {
-        mogh_error::Ok(Json(client.into_user()?))
+        let user = client.into_user()?;
+        mogh_error::Ok(Json(
+          crate::db::query::user::get_user_entity(user.id.0).await?,
+        ))
       }),
     )
     .layer(axum::middleware::from_fn(
@@ -276,44 +273,104 @@ mod tests {
     assert_eq!(traceparent(&Client::User(user), &headers), None);
   }
 
+  /// The `/read/{Type}` and `/write/{Type}` routes build their
+  /// request with [mogh_error::variant_request]: a name no request
+  /// has, or params of the wrong shape, are the caller's error
+  /// (`422`, as the tagged routes' body extractor answers), never a
+  /// `500`, and the error never repeats a param's value (a secret's
+  /// value is a param of the secret writes).
+  /// The auth router keeps a server error's causes from the routes
+  /// which answer anyone (their top-level message stays, Core's own
+  /// or a reason meant for the user), and leaves the management
+  /// api's and the token exchange's whole.
+  #[tokio::test]
+  async fn auth_server_errors_are_hidden_outside_manage_and_token() {
+    use axum::{body::Body, routing::post};
+    use mogh_error::{
+      AddStatusCode as _,
+      anyhow::{Context as _, anyhow},
+    };
+    use tower::ServiceExt as _;
+    async fn failing() -> mogh_error::Result<()> {
+      Err(anyhow!("db.internal:5432 refused the connection"))
+        .context("Failed to get user")
+        .status_code(axum::http::StatusCode::INTERNAL_SERVER_ERROR)
+    }
+    let app = Router::new()
+      .route("/login/LoginLocalUser", post(failing))
+      .route("/external/oidc/callback", post(failing))
+      .route("/manage/CreateApiKey", post(failing))
+      .route("/token", post(failing))
+      .layer(hide_auth_server_errors());
+    let body_of = async |path: &str| {
+      let response = app
+        .clone()
+        .oneshot(
+          axum::http::Request::post(path)
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+      assert_eq!(response.status(), 500, "{path}");
+      let body = axum::body::to_bytes(response.into_body(), 1 << 16)
+        .await
+        .unwrap();
+      String::from_utf8(body.to_vec()).unwrap()
+    };
+    for hidden in ["/login/LoginLocalUser", "/external/oidc/callback"]
+    {
+      let body = body_of(hidden).await;
+      assert!(body.contains("Failed to get user"), "{body}");
+      assert!(!body.contains("db.internal"), "{hidden}: {body}");
+    }
+    for kept in ["/manage/CreateApiKey", "/token"] {
+      let body = body_of(kept).await;
+      assert!(body.contains("db.internal"), "{kept}: {body}");
+    }
+  }
+
   #[test]
   fn variant_requests_refuse_bad_params_as_client_errors() {
+    use mogh_error::variant_request;
+
     use crate::api::read::ReadRequest;
     use crate::api::write::WriteRequest;
-    let status = |res: mogh_error::Result<ReadRequest>| {
-      res.map(|_| ()).unwrap_err().status
+    let refused = |res: mogh_error::Result<ReadRequest>| {
+      let e = res.map(|_| ()).unwrap_err();
+      (e.status, format!("{:#}", e.error))
     };
     assert!(
-      request_from_variant::<ReadRequest>(
+      variant_request::<ReadRequest>(
         "ListSecrets",
         serde_json::json!({ "terms": ["x"] }),
       )
       .is_ok()
     );
-    // Params of the wrong shape (a string where a list goes).
-    assert_eq!(
-      status(request_from_variant(
-        "ListSecrets",
-        serde_json::json!({ "terms": "x" }),
-      )),
-      axum::http::StatusCode::UNPROCESSABLE_ENTITY
-    );
+    // Params of the wrong shape (a string where a list goes): the
+    // field is named, its value is not.
+    let (status, error) = refused(variant_request(
+      "ListSecrets",
+      serde_json::json!({ "terms": "hunter2" }),
+    ));
+    assert_eq!(status, axum::http::StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(error.contains("terms"), "{error}");
+    assert!(!error.contains("hunter2"), "{error}");
     // A name no request has.
+    let (status, error) = refused(variant_request(
+      "NoSuchRequest",
+      serde_json::json!({}),
+    ));
+    assert_eq!(status, axum::http::StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(error.contains("NoSuchRequest"), "{error}");
+    let e = variant_request::<WriteRequest>(
+      "CreateEnvironment",
+      serde_json::json!({ "name": 5 }),
+    )
+    .map(|_| ())
+    .unwrap_err();
     assert_eq!(
-      status(request_from_variant(
-        "NoSuchRequest",
-        serde_json::json!({})
-      )),
-      axum::http::StatusCode::UNPROCESSABLE_ENTITY
-    );
-    assert_eq!(
-      request_from_variant::<WriteRequest>(
-        "CreateEnvironment",
-        serde_json::json!({ "name": 5 }),
-      )
-      .map(|_| ())
-      .unwrap_err()
-      .status,
+      e.status,
       axum::http::StatusCode::UNPROCESSABLE_ENTITY
     );
   }

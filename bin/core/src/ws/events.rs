@@ -12,7 +12,10 @@
 //! If multi-core ever happens, [publish] is the seam where a
 //! cross-instance channel (eg. Postgres LISTEN/NOTIFY) slots in.
 
-use std::{collections::HashSet, sync::Arc};
+use std::{
+  collections::HashSet,
+  sync::{Arc, LazyLock},
+};
 
 use cicada_client::{
   api::ws::{ChangeEvent, MountInfo},
@@ -52,8 +55,19 @@ pub fn publish_many(events: Vec<ChangeEvent>) {
 }
 
 /// How many connections an access change resolves the interest of
-/// at once.
-const ACCESS_RESOLVE_CONCURRENCY: usize = 8;
+/// at once: a third of the database pool (3 of the default 10), at
+/// least one and at most 8, so the resolutions never hold the pool
+/// the requests need. Each takes a few queries
+/// ([resolve_interest_checked]).
+fn access_resolve_concurrency() -> usize {
+  let pool = crate::db::pool().options().get_max_connections();
+  (pool as usize / 3).clamp(1, 8)
+}
+
+/// The publish passes of the access changes, spawned off the
+/// request of their write ([AccessChange::publish]).
+static PUBLISHING: LazyLock<tokio_util::task::TaskTracker> =
+  LazyLock::new(tokio_util::task::TaskTracker::new);
 
 /// What a write changing access changes for the connected devices:
 /// a policy write, or an environment / filesystem write moving
@@ -216,8 +230,9 @@ impl AccessChange {
   /// their `paths` (environment paths, filesystem names), which it
   /// gave implied access to. Like a device connecting during a
   /// write, each compares its new interest with the one it stores.
-  pub async fn implied_moved(paths: Vec<String>) {
-    AccessChange::nobody().publish_with(paths).await
+  /// Spawned, see [publish](AccessChange::publish).
+  pub fn implied_moved(paths: Vec<String>) {
+    AccessChange::nobody().publish_with(paths)
   }
 
   /// No device affected (yet): see
@@ -257,7 +272,7 @@ impl AccessChange {
         .await;
         (conn, mounts, exact.then_some(interest))
       })
-      .buffer_unordered(ACCESS_RESOLVE_CONCURRENCY)
+      .buffer_unordered(access_resolve_concurrency())
       .collect()
       .await;
     AccessChange { affected, before }
@@ -267,16 +282,24 @@ impl AccessChange {
   /// connections it can affect (those resolved before it, and
   /// those that connected meanwhile), stores it, and queues
   /// [ChangeEvent::AllChanged] for the connections whose mounts are
-  /// served something else now.
-  pub async fn publish(self) {
-    self.publish_with(Vec::new()).await
+  /// served something else now. Spawned: the write answers without
+  /// waiting for every affected device to be resolved again (only
+  /// the resolution [before](AccessChange::before) it must precede
+  /// it), and events are best effort.
+  pub fn publish(self) {
+    self.publish_with(Vec::new())
   }
 
   /// [publish](AccessChange::publish), the devices with a group at
   /// or under one of `paths` affected too: the environment paths /
   /// filesystem names the write moved implied access to, known only
   /// once it ran (ignored when implied access is off).
-  pub async fn publish_with(self, paths: Vec<String>) {
+  pub fn publish_with(self, paths: Vec<String>) {
+    PUBLISHING.spawn(self.refresh(paths));
+  }
+
+  /// The pass [publish_with](AccessChange::publish_with) spawns.
+  async fn refresh(self, paths: Vec<String>) {
     let AccessChange {
       mut affected,
       before,
@@ -312,11 +335,21 @@ impl AccessChange {
       .chain(joined);
     stream::iter(conns)
       .for_each_concurrent(
-        ACCESS_RESOLVE_CONCURRENCY,
+        access_resolve_concurrency(),
         |(conn, before)| refresh_interest(conn, before),
       )
       .await;
   }
+}
+
+/// Waits for the publish passes spawned so far
+/// ([AccessChange::publish]): a test's write has queued its events
+/// once this returns.
+#[cfg(test)]
+pub(crate) async fn published() {
+  PUBLISHING.close();
+  PUBLISHING.wait().await;
+  PUBLISHING.reopen();
 }
 
 /// Whether a write affecting the `affected` devices (`None`: every
@@ -385,8 +418,8 @@ async fn refresh_interest(
   };
   let changed = changed.unwrap_or_else(|| {
     warn!(
-      "DEVICE WS | {} ({}) | could not resolve whether an access change altered what the device's mounts are served, sending it the catch-all event",
-      conn.device.name, conn.device.id.0
+      "DEVICE WS | {} | could not resolve whether an access change altered what the device's mounts are served, sending it the catch-all event",
+      super::DeviceLabel(&conn.device)
     );
     true
   });

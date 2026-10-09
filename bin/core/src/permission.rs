@@ -9,7 +9,6 @@ use cicada_client::entities::{
   policy::PolicyRecord,
   typeid::ResourceId,
 };
-use futures_util::StreamExt as _;
 use mogh_error::AddStatusCodeError as _;
 
 use crate::{
@@ -24,6 +23,14 @@ use crate::{
   },
   encryption::Interpolation,
 };
+
+#[cfg(test)]
+tokio::task_local! {
+  /// Counts the grant resolutions ([grants_of]) of the task it
+  /// scopes (a spawned task does not inherit it), for the suites
+  /// pinning how often a request resolves the client's grants.
+  pub(crate) static GRANT_RESOLUTIONS: std::cell::Cell<usize>;
+}
 
 /// Whether a group reads the environment whose path is its name and
 /// the filesystem of its name without a policy (see
@@ -67,6 +74,27 @@ impl FilesystemAccess {
     for filesystem in filesystems {
       filesystem.write = self.can_write(&filesystem.id);
     }
+  }
+  /// The permission check on this access: FORBIDDEN unless the
+  /// client may read (with `write`, write) the filesystem. See
+  /// [ensure_client_filesystem_permission].
+  pub fn ensure(
+    &self,
+    filesystem: &FilesystemId,
+    write: bool,
+  ) -> mogh_error::Result<()> {
+    let permitted = if write {
+      self.can_write(filesystem)
+    } else {
+      self.can_read(filesystem)
+    };
+    if permitted {
+      return Ok(());
+    }
+    Err(
+      mogh_error::anyhow::anyhow!("Permission denied")
+        .status_code(StatusCode::FORBIDDEN),
+    )
   }
   /// The readable filesystems as ids, for the scoped list surfaces
   /// (see [granted_filesystems]): `None` when unscoped.
@@ -149,8 +177,10 @@ pub async fn client_filesystem_access(
 }
 
 /// Both accesses from one resolution of the client's grants, for
-/// callers needing filesystem and secret scopes at once (eg. ws
-/// interest resolution).
+/// callers needing filesystem and secret scopes at once (ws
+/// interest resolution, the node content reads, Search, GetCounts,
+/// ListArchive): resolving each on its own runs the same policy
+/// query twice.
 pub async fn client_access(
   client: &Client,
 ) -> mogh_error::Result<(FilesystemAccess, SecretAccess)> {
@@ -253,6 +283,9 @@ pub(crate) async fn grants_of(
   groups: &[String],
   implied: bool,
 ) -> mogh_error::Result<Grants> {
+  #[cfg(test)]
+  let _ =
+    GRANT_RESOLUTIONS.try_with(|count| count.set(count.get() + 1));
   let (policies, implied) =
     list_grants_for_groups(groups, implied).await?;
   Ok(Grants { policies, implied })
@@ -337,19 +370,9 @@ pub async fn ensure_client_filesystem_permission(
   filesystem: FilesystemId,
   write_required: bool,
 ) -> mogh_error::Result<()> {
-  let access = client_filesystem_access(client).await?;
-  let permitted = if write_required {
-    access.can_write(&filesystem)
-  } else {
-    access.can_read(&filesystem)
-  };
-  if permitted {
-    return Ok(());
-  }
-  Err(
-    mogh_error::anyhow::anyhow!("Permission denied")
-      .status_code(StatusCode::FORBIDDEN),
-  )
+  client_filesystem_access(client)
+    .await?
+    .ensure(&filesystem, write_required)
 }
 
 /// What a delete by the client may do with what is already archived
@@ -364,43 +387,6 @@ pub fn purge_mode(client: &Client, batch: bool) -> Purge {
   } else {
     Purge::Refused
   }
-}
-
-/// Gates evaluated at once by [filter_permitted]: each does two or
-/// three queries against a ten-connection pool.
-const BATCH_GATE_CONCURRENCY: usize = 4;
-
-/// The non-admin batch filter: runs `gate` over every id
-/// concurrently and keeps what it permits, in request order. Only
-/// FORBIDDEN is swallowed — the batch write APIs filter out the
-/// ids a client lacks permission for rather than refusing the
-/// whole request — while every other failure (unknown id, managed
-/// filesystem, database error) propagates, exactly as the single
-/// id request would fail. Admins are never denied, so for them
-/// the gate is a pure validation pass.
-pub async fn filter_permitted<I, T, Fut>(
-  ids: Vec<I>,
-  gate: impl Fn(I) -> Fut,
-) -> mogh_error::Result<Vec<T>>
-where
-  Fut: Future<Output = mogh_error::Result<T>>,
-{
-  // Bounded: a large batch must not hold every pooled database
-  // connection at once. Ordered, so the result keeps request order.
-  let results: Vec<_> =
-    futures_util::stream::iter(ids.into_iter().map(gate))
-      .buffered(BATCH_GATE_CONCURRENCY)
-      .collect()
-      .await;
-  let mut permitted = Vec::with_capacity(results.len());
-  for result in results {
-    match result {
-      Ok(item) => permitted.push(item),
-      Err(e) if e.status == StatusCode::FORBIDDEN => {}
-      Err(e) => return Err(e),
-    }
-  }
-  Ok(permitted)
 }
 
 /// Resolves the interpolation settings on a request into the
@@ -425,13 +411,41 @@ pub async fn client_interpolation(
   interpolated: bool,
   environments: Vec<String>,
 ) -> mogh_error::Result<Interpolation> {
-  if !interpolated {
-    return Ok(Interpolation::Disabled);
+  if let Some(settled) =
+    settled_interpolation(interpolated, &environments)
+  {
+    return Ok(settled);
   }
-  if environments.is_empty() {
-    return Ok(Interpolation::Enabled {
-      environments: Vec::new(),
-    });
+  let access = client_secret_access(client).await?;
+  client_interpolation_with(&access, interpolated, environments).await
+}
+
+/// The interpolation a request asks for when it takes no lookup:
+/// none, or interpolating with no environments.
+fn settled_interpolation(
+  interpolated: bool,
+  environments: &[String],
+) -> Option<Interpolation> {
+  if !interpolated {
+    return Some(Interpolation::Disabled);
+  }
+  environments.is_empty().then(|| Interpolation::Enabled {
+    environments: Vec::new(),
+  })
+}
+
+/// [client_interpolation] with the client's secret access already
+/// resolved, for a read resolving the client's grants once for its
+/// filesystem and its interpolation (see [client_access]).
+pub async fn client_interpolation_with(
+  access: &SecretAccess,
+  interpolated: bool,
+  environments: Vec<String>,
+) -> mogh_error::Result<Interpolation> {
+  if let Some(settled) =
+    settled_interpolation(interpolated, &environments)
+  {
+    return Ok(settled);
   }
   let resolved =
     crate::db::query::environment::resolve_environment_refs(
@@ -443,14 +457,18 @@ pub async fn client_interpolation(
     .collect::<Vec<_>>();
 
   // Unscoped (admin / `all_environments`) clients skip the check.
-  if let Some(allowed) = client_secret_access(client).await?.read {
+  if let Some(allowed) = &access.read {
+    // Each refused reference named once (the read dispatch bounds
+    // how many a request names, and how long each is).
+    let mut named = HashSet::new();
     let denied = environments
       .iter()
       .zip(&resolved)
       .filter(|(_, id)| {
         !id.as_ref().is_some_and(|id| allowed.contains(&id.0))
       })
-      .map(|(reference, _)| reference.clone())
+      .map(|(reference, _)| reference.as_str())
+      .filter(|reference| named.insert(*reference))
       .collect::<Vec<_>>();
     if !denied.is_empty() {
       return Err(
@@ -662,9 +680,14 @@ pub async fn ensure_client_checkpoint_target_permission(
   target: &CheckpointTarget,
   missing: &str,
 ) -> mogh_error::Result<()> {
+  // The target's row without its contents: the gate needs its
+  // filesystem / environment and archive stamp alone, and a file's
+  // row holds its whole ciphertext.
   match target {
     CheckpointTarget::Node(id) => {
-      let node = crate::db::query::node::get_node(&id.0).await?;
+      let node =
+        crate::db::query::node::get_node_list_item(id.clone())
+          .await?;
       // Don't know filesystem id for perm check until node query.
       ensure_client_filesystem_permission(
         client,
@@ -682,7 +705,7 @@ pub async fn ensure_client_checkpoint_target_permission(
     }
     CheckpointTarget::Secret(id) => {
       let secret =
-        crate::db::query::secret::get_secret(&id.0).await?;
+        crate::db::query::secret::get_secret_list_item(&id.0).await?;
       ensure_client_secret_permission(
         client,
         &secret.environment,
@@ -700,12 +723,15 @@ pub async fn ensure_client_checkpoint_target_permission(
   }
 }
 
-/// Archived rows belong to the archive, which only admins browse
-/// (and restore from): a by-id read of one answers every other
-/// client the 404 of a row that does not exist, `missing` being
-/// the lookup's own not found message. The reads call it after
-/// their permission check, so a client the row is not granted to
-/// still gets the 403 it would for an active row.
+/// Archived rows are served by id to admins only: a by-id read of
+/// one (its contents, its metadata, its checkpoints, over the Vault
+/// api a soft deleted secret's versions and metadata) answers every
+/// other client the 404 of a row that does not exist, `missing`
+/// being the lookup's own not found message. The scoped archive
+/// listings (ListArchive, ListArchived*, devices included) and the
+/// restores stay open to the granted clients. The reads call it
+/// after their permission check, so a client the row is not
+/// granted to still gets the 403 it would for an active row.
 pub fn hide_archived(
   client: &Client,
   archived: bool,

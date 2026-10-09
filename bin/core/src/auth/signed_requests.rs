@@ -17,8 +17,8 @@
 //!   protocols and carries the socket.
 //! - Replays ([replay](super::replay)): a signature is accepted
 //!   once, also when a replay's body is held back until after the
-//!   timestamp tolerance, and a body still arriving at the deadline
-//!   is refused (408) then.
+//!   timestamp tolerance, and a body still arriving at the auth
+//!   server's `signed_request_body_timeout` is refused (408) then.
 
 use std::{
   net::{IpAddr, SocketAddr},
@@ -140,17 +140,27 @@ impl AuthImpl for SigningAuth {
   fn signing_keys_enabled(&self) -> bool {
     true
   }
+
+  /// As Core's: the one deadline of a signed body, counted from its
+  /// headers.
+  fn signed_request_body_timeout(&self) -> std::time::Duration {
+    std::time::Duration::from_millis(BODY_WAIT_MS)
+  }
 }
 
-/// How long after its timestamp a signed request may complete here:
-/// the auth server's default 1 s tolerance plus 1.5 s for the body
-/// (Core: the tolerance plus
+/// How long a signed request's body may take here once its headers
+/// arrived (Core:
 /// [MAX_SIGNED_BODY_WAIT_MS](super::replay::MAX_SIGNED_BODY_WAIT_MS)).
-const WINDOW_MS: i64 = 2_500;
+const BODY_WAIT_MS: u64 = 3_000;
+
+/// How long after its timestamp a signed request may complete here:
+/// the auth server's default 1 s tolerance plus [BODY_WAIT_MS], as
+/// Core's window is.
+const WINDOW_MS: i64 = 1_000 + BODY_WAIT_MS as i64;
 
 /// Core's shape: each api a nested router with the auth middleware
 /// on it, so the handlers see the nested uri and the middleware the
-/// original one, and the signed body deadline around them all.
+/// original one.
 fn app() -> Router {
   let auth = axum::middleware::from_fn(
     authenticate_request::<SigningAuth, true>,
@@ -184,11 +194,7 @@ fn app() -> Router {
       ),
     )
     .layer(auth);
-  Router::new().nest("/read", read).nest("/ws", ws).layer(
-    axum::middleware::from_fn(|req, next| {
-      super::replay::with_body_deadline(req, next, WINDOW_MS)
-    }),
-  )
+  Router::new().nest("/read", read).nest("/ws", ws)
 }
 
 /// The headers of a signed request.
@@ -481,8 +487,8 @@ async fn post_with_delayed_body(
 /// whose body is held back past the tolerance plus a second (when
 /// the cache used to forget the original) is refused all the same.
 /// A fresh request with a slow body still passes within the
-/// window, and one whose body is still arriving at its end is
-/// refused (408) then, not waited for.
+/// window, and one whose body is still arriving at the auth server's
+/// body timeout is refused (408) then, not waited for.
 #[tokio::test(flavor = "multi_thread")]
 async fn replays_with_late_bodies_are_refused() {
   use std::time::{Duration, Instant};
@@ -518,10 +524,10 @@ async fn replays_with_late_bodies_are_refused() {
     // Headers now, within the tolerance; the body 2.1 s after the
     // timestamp, past the tolerance plus a second.
     post(original, 2_100),
-    // Past the 1 s tolerance, within the 2.5 s window.
+    // Past the 1 s tolerance, within the 3 s body wait.
     post(slow, 1_500),
-    // Beyond the window.
-    post(late, 4_000),
+    // Beyond it.
+    post(late, 4_500),
   );
   assert!(replay.0.contains(" 401 "), "{}", replay.0);
   assert!(slow.0.contains(" 200 "), "{}", slow.0);

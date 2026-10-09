@@ -27,12 +27,15 @@ use cicada_client::entities::{
 };
 use mogh_auth_client::config::{TrustedIssuer, TrustedIssuerKeys};
 use mogh_auth_server::provider::workload::{
-  WorkloadAccess, WorkloadIdentity, sync_all_workload_users,
+  LiveIssuer, WorkloadAccess, WorkloadIdentity,
+  sync_all_workload_users, validate_trusted_issuer,
 };
+use mogh_cache::LoadCache;
+use mogh_error::anyhow::Context as _;
 
 use crate::{
   audit::AuditTarget,
-  auth::{audit, load_cache::LoadCache},
+  auth::audit,
   clients::ensure_url_no_userinfo,
   config::core_config,
   db::{
@@ -110,19 +113,34 @@ pub fn ensure_issuer_urls(
   Ok(())
 }
 
-/// Refuses a Core config whose `trusted_issuers` carry credentials
-/// in a url, like [ensure_issuer_urls] refuses a stored one. Run at
-/// startup before the config is logged (the startup log prints the
-/// issuers as they are): the error names the issuer and the field,
-/// never the url.
-pub fn ensure_static_issuer_urls() -> mogh_error::Result<()> {
-  for issuer in &core_config().trusted_issuers {
-    ensure_issuer_urls(issuer).map_err(|e| {
-      e.error.context(format!(
+/// Refuses (Core does not start) a Core config whose
+/// `trusted_issuers` the auth api would refuse: a url carrying
+/// credentials ([ensure_issuer_urls]), and everything the auth
+/// server's [validate_trusted_issuer] checks (no audience, a rule
+/// matching only `iss` / `aud` / times, or every subject, too many
+/// rules ...). The auth server itself skips such a static issuer
+/// (it would accept everybody's tokens): refused here, the operator
+/// learns it from the start failing rather than from a log line,
+/// as Core fails closed on its other config. Run at startup before
+/// the config is logged (the startup log prints the issuers as they
+/// are): the error names the issuer and the field, never the url.
+pub fn ensure_static_issuers() -> mogh_error::Result<()> {
+  validate_static_issuers(&core_config().trusted_issuers)
+}
+
+fn validate_static_issuers(
+  issuers: &[TrustedIssuer],
+) -> mogh_error::Result<()> {
+  for issuer in issuers {
+    let invalid = || {
+      format!(
         "Invalid 'trusted_issuers' config: issuer '{}'",
         issuer.id
-      ))
-    })?;
+      )
+    };
+    ensure_issuer_urls(issuer)
+      .map_err(|e| e.error.context(invalid()))?;
+    validate_trusted_issuer(issuer).context(invalid())?;
   }
   Ok(())
 }
@@ -277,16 +295,19 @@ pub async fn sync_workload_users(
 }
 
 /// Brings the workload users in line with the trusted issuers when
-/// Core starts. The Core config's issuers change only with it: the
-/// users of rules taken out of it are deleted, and the ones of the
-/// rules still there get the rule's groups, admin flag and enabled
-/// state as they are now (disabled while the rule is). With a fixed
+/// Core starts: the auth server's [sync_all_workload_users] (each
+/// issuer under its lock, read again under it, every issuer tried).
+/// The Core config's issuers change only with it: the users of
+/// rules taken out of it are deleted, and the ones of the rules
+/// still there get the rule's groups, admin flag and enabled state
+/// as they are now (disabled while the rule is). With a fixed
 /// `jwt_secret` the tokens issued before the restart are still
 /// valid, and must not keep what the rule no longer grants. Stored
 /// issuers sync with their own writes, and are included to bring
 /// users in line which were written before (by an earlier version).
-/// Last, the users whose issuer or rule exists nowhere anymore are
-/// deleted. Spawned once at Core startup; a failure is logged: the
+/// Last, the auth server hands the issuers and rules in effect to
+/// [remove_workload_users_except], which deletes the users of any
+/// other. Spawned once at Core startup; a failure is logged: the
 /// next exchange of a rule still applies its groups and admin flag,
 /// but its user's enabled state waits for the next start (or, for a
 /// stored issuer, its next save).
@@ -306,31 +327,98 @@ pub async fn sync_workload_users_on_startup() {
         e.error
       );
     }
-    let static_rules = static_issuers()
-      .into_iter()
-      .flat_map(|issuer| {
-        issuer
-          .rules
-          .into_iter()
-          .map(move |rule| (issuer.id.clone(), rule.id))
-      })
-      .collect::<Vec<_>>();
-    match prune_workload_users(&static_rules).await {
-      Ok(pruned) if pruned.is_empty() => {}
-      Ok(pruned) => {
-        info!(
-          "Deleted {} workload user(s) whose rule no longer exists",
-          pruned.len()
-        );
-        audit::record_targets(
-          LogOperation::Delete,
-          user_targets(&pruned),
-        );
-      }
-      Err(e) => {
-        warn!("Failed to prune stale workload users | {:#}", e.error)
-      }
-    }
   })
   .await
+}
+
+/// The auth server's `remove_workload_users_except`, at the end of
+/// its sync of every issuer: deletes the workload users whose rule
+/// is none of `live` (the issuers in effect, the Core config's and
+/// the stored ones, with the rules which can have a user), nor of a
+/// stored issuer saved since the auth server listed them. Such a
+/// user can do nothing (no rule issues it tokens), it is clutter,
+/// and its tokens stop working. Each deletion is a record of the
+/// work it runs in (the startup sync's `System`).
+pub async fn remove_workload_users_except(
+  live: Vec<LiveIssuer>,
+) -> mogh_error::Result<()> {
+  let rules = live
+    .into_iter()
+    .flat_map(|issuer| {
+      issuer
+        .rule_ids
+        .into_iter()
+        .map(move |rule| (issuer.issuer_id.clone(), rule))
+    })
+    .collect::<Vec<_>>();
+  let pruned = prune_workload_users(&rules).await?;
+  if !pruned.is_empty() {
+    info!(
+      "Deleted {} workload user(s) whose rule no longer exists",
+      pruned.len()
+    );
+    audit::record_targets(
+      LogOperation::Delete,
+      user_targets(&pruned),
+    );
+  }
+  Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+  use mogh_auth_client::config::{WorkloadClaim, WorkloadRule};
+
+  use super::*;
+
+  fn issuer(rules: Vec<WorkloadRule>) -> TrustedIssuer {
+    TrustedIssuer {
+      id: String::from("ci"),
+      name: String::from("CI"),
+      enabled: true,
+      issuer: String::from("https://ci.example.com"),
+      keys: TrustedIssuerKeys::Discovery {},
+      audiences: vec![String::from("cicada")],
+      max_token_age_secs: 0,
+      rules,
+    }
+  }
+
+  /// The Core config's issuers are held to what the auth api
+  /// accepts: a rule matching every token of the issuer (only on its
+  /// audience), or a url carrying credentials, stops the start,
+  /// naming the issuer, never the credential.
+  #[test]
+  fn invalid_static_issuers_stop_the_start() {
+    let rule = |claims: Vec<WorkloadClaim>| WorkloadRule {
+      id: String::from("deploy"),
+      name: String::from("Deploy"),
+      enabled: true,
+      claims,
+      ..Default::default()
+    };
+    let subject = WorkloadClaim {
+      claim: String::from("sub"),
+      pattern: String::from("repo:org/app:*"),
+    };
+    validate_static_issuers(&[issuer(vec![rule(vec![subject])])])
+      .unwrap();
+    let audience_only = WorkloadClaim {
+      claim: String::from("aud"),
+      pattern: String::from("cicada"),
+    };
+    let e = validate_static_issuers(&[issuer(vec![rule(vec![
+      audience_only,
+    ])])])
+    .unwrap_err();
+    assert!(format!("{:#}", e.error).contains("issuer 'ci'"));
+    let with_credentials = TrustedIssuer {
+      issuer: String::from("https://ci:hunter2@ci.example.com"),
+      ..issuer(Vec::new())
+    };
+    let e = validate_static_issuers(&[with_credentials]).unwrap_err();
+    let e = format!("{:#}", e.error);
+    assert!(e.contains("issuer 'ci'"), "{e}");
+    assert!(!e.contains("hunter2"), "{e}");
+  }
 }

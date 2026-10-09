@@ -14,10 +14,7 @@ use cicada_client::entities::{
 };
 use mogh_auth_server::{
   AuthImpl as _, RequestAuthentication,
-  middleware::{
-    check_cidr_whitelist, extract_request_jwt, get_jwt_user_id,
-    verify_api_key_secret_async,
-  },
+  middleware::{check_cidr_whitelist, extract_request_jwt},
 };
 use mogh_error::{
   AddStatusCode as _, AddStatusCodeError as _,
@@ -26,8 +23,8 @@ use mogh_error::{
 use mogh_rate_limit::WithFailureRateLimit as _;
 
 use crate::{
-  auth::CicadaAuthImpl,
-  db::query::{self, api_key::find_api_key},
+  auth::{CicadaAuthImpl, api_key::find_verify_api_key},
+  db::query,
 };
 
 /// The api key behind a key-authenticated request, inserted as a
@@ -89,24 +86,27 @@ pub enum Client {
 }
 
 impl Client {
-  pub fn sanitize(&mut self) {
-    match self {
-      // User entity already sanitized
-      Client::User(_) => {}
-      Client::Device(device_record) => device_record.sanitize(),
-      Client::OnboardingKey(onboarding_key_record) => {
-        onboarding_key_record.sanitize()
-      }
-      Client::RecoveryKey(_, device) => device.sanitize(),
-    }
-  }
-
   pub fn is_admin_user(&self) -> bool {
     if let Client::User(user) = self {
       user.admin
     } else {
       false
     }
+  }
+
+  /// Whether the client is a user acting as a super admin: enabled,
+  /// admin and super admin, the same three flags the last super
+  /// admin guard counts. The flag alone is not enough: UpdateUser
+  /// can revoke `admin` and leave `super_admin` set, and such a
+  /// demoted user is no admin at all. The one spelling of the check
+  /// ([Client::super_admin_only] is its gate form); an api key or a
+  /// signing key acts as its user.
+  pub fn is_super_admin_user(&self) -> bool {
+    matches!(
+      self,
+      Client::User(user)
+        if user.enabled && user.admin && user.super_admin
+    )
   }
 
   pub fn not_device(&self) -> mogh_error::Result<()> {
@@ -175,6 +175,27 @@ impl Client {
     }
   }
 
+  /// Refuses (403) the user of a workload identity rule the
+  /// requests which create a credential, for anyone: an onboarding
+  /// key or its public key, a recovery key, a device or its public
+  /// keys, a user with a password. What a workload may do ends with its rule (disabled,
+  /// deleted, its issuer gone), and a credential it minted would
+  /// outlive that: an admin rule's leaked CI token must not leave
+  /// behind an onboarding key, a device or a user which keeps
+  /// reading secrets. The auth server refuses it its whole
+  /// management api for the same reason. Other clients pass.
+  pub fn can_mint_credentials(&self) -> mogh_error::Result<()> {
+    if let Client::User(user) = self
+      && user.workload.is_some()
+    {
+      return Err(
+        anyhow!("Workload users can't create credentials")
+          .status_code(StatusCode::FORBIDDEN),
+      );
+    }
+    Ok(())
+  }
+
   /// When client is user, they must be admin.
   /// Other client types are still allowed.
   pub fn only_admin_users(&self) -> mogh_error::Result<()> {
@@ -214,7 +235,7 @@ impl Client {
   /// is the app key's, see `UpdateEncryptionKey`).
   pub fn super_admin_only(&self) -> mogh_error::Result<()> {
     self.admin_only()?;
-    if self.as_user()?.super_admin {
+    if self.is_super_admin_user() {
       Ok(())
     } else {
       Err(
@@ -227,27 +248,54 @@ impl Client {
   }
 }
 
+/// How the request log lines name the client. The names are escaped
+/// (`escape_debug`): a device or onboarding key name stored before
+/// names refused control characters may hold a line break, which
+/// would forge log lines.
 impl std::fmt::Display for Client {
   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
     match self {
       Client::User(client) => f.write_fmt(format_args!(
         "USER: {} ({})",
-        client.username, client.id.0
+        client.username.escape_debug(),
+        client.id.0
       )),
       Client::Device(client) => f.write_fmt(format_args!(
         "DEVICE: {} ({})",
-        client.name, client.id.0
+        client.name.escape_debug(),
+        client.id.0
       )),
       Client::OnboardingKey(client) => f.write_fmt(format_args!(
         "ONBOARDING KEY: {} ({})",
-        client.name, client.id.0
+        client.name.escape_debug(),
+        client.id.0
       )),
       Client::RecoveryKey(key, device) => f.write_fmt(format_args!(
         "RECOVERY KEY: {} ({})",
-        device.name, key.id.0
+        device.name.escape_debug(),
+        key.id.0
       )),
     }
   }
+}
+
+/// A user whose credential authenticated, refused because the
+/// account is disabled: 403 saying so, and no failed guess at a
+/// credential (uncounted by the auth rate limiter), so a disabled
+/// account's script polling with its api key doesn't lock its whole
+/// ip out, and its log says why.
+pub fn user_not_enabled() -> mogh_error::Error {
+  anyhow!("User is not enabled")
+    .status_code(StatusCode::FORBIDDEN)
+    .uncounted()
+}
+
+/// A credential which authenticated (a key found, a signature which
+/// verified) but is refused: no failed guess, uncounted.
+fn refused_authentic() -> mogh_error::Error {
+  anyhow!("Invalid client credentials")
+    .status_code(StatusCode::UNAUTHORIZED)
+    .uncounted()
 }
 
 /// The [Client] for the request's authentication, plus the
@@ -270,24 +318,24 @@ pub async fn get_client_from_auth(
 ) -> mogh_error::Result<Authenticated> {
   match auth {
     RequestAuthentication::Jwt(jwt) => {
-      let user_id = get_jwt_user_id(&CicadaAuthImpl, &jwt)?;
-      let user = query::user::get_user_entity(user_id)
+      let claims = super::session::claims(&jwt)?;
+      let record = query::user::get_user(&claims.sub)
         .await
         .map_err(deleted_user_unauthorized)?;
+      // A session the user's sessions ended since it was issued.
+      super::session::check(&record, &claims, &jwt)?;
+      let user = query::user::authenticated_user(record);
       check_cidr_whitelist(ip, &user.cidr_whitelist)?;
       if !require_user_enabled || user.enabled {
         Ok(Authenticated::client(Client::User(user)))
       } else {
-        Err(
-          anyhow!("Invalid client credentials")
-            .status_code(StatusCode::UNAUTHORIZED),
-        )
+        Err(user_not_enabled())
       }
     }
     RequestAuthentication::ApiKey { key, secret } => {
       let key = find_verify_api_key(key, &secret).await?;
       check_cidr_whitelist(ip, &key.cidr_whitelist)?;
-      let user = query::user::get_user_entity(key.user.0).await?;
+      let user = authenticated_user(&key.user.0).await?;
       check_cidr_whitelist(ip, &user.cidr_whitelist)?;
       if !require_user_enabled || user.enabled {
         Ok(Authenticated {
@@ -296,10 +344,7 @@ pub async fn get_client_from_auth(
           device_key: None,
         })
       } else {
-        Err(
-          anyhow!("Invalid client credentials")
-            .status_code(StatusCode::UNAUTHORIZED),
-        )
+        Err(user_not_enabled())
       }
     }
     RequestAuthentication::PublicKey(public_key) => {
@@ -333,17 +378,13 @@ pub async fn get_client_from_auth(
             super::signing_key::find_verify_signing_key(&public_key)
               .await?;
           check_cidr_whitelist(ip, &key.cidr_whitelist)?;
-          let user = query::user::get_user_entity(key.user.0)
-            .await
-            .map_err(deleted_user_unauthorized)?;
+          let user = authenticated_user(&key.user.0).await?;
           check_cidr_whitelist(ip, &user.cidr_whitelist)?;
-          if user.workload.is_some()
-            || (require_user_enabled && !user.enabled)
-          {
-            return Err(
-              anyhow!("Invalid client credentials")
-                .status_code(StatusCode::UNAUTHORIZED),
-            );
+          if user.workload.is_some() {
+            return Err(refused_authentic());
+          }
+          if require_user_enabled && !user.enabled {
+            return Err(user_not_enabled());
           }
           Ok(Authenticated {
             client: Client::User(user),
@@ -490,101 +531,33 @@ pub async fn get_client_from_auth(
   }
 }
 
+/// The user a verified credential belongs to, as the request's
+/// [Client::User]: from its row alone
+/// ([authenticated_user](query::user::authenticated_user): no
+/// external logins), a user gone since a 401 ([deleted_user_unauthorized]).
+pub async fn authenticated_user(
+  user_id: &str,
+) -> mogh_error::Result<UserEntity> {
+  query::user::get_user(user_id)
+    .await
+    .map(query::user::authenticated_user)
+    .map_err(deleted_user_unauthorized)
+}
+
 /// A user lookup made on behalf of an already verified credential
 /// (a jwt) finding nothing is an authentication failure, not a
 /// missing resource: the deleted user's session cannot stand, and
 /// 404 would both confuse clients (which retry a login on 401
-/// only) and confirm that the id was once real. Every other
+/// only) and confirm that the id was once real. It is no guess at a
+/// credential though (the jwt verified): uncounted. Every other
 /// failure passes through untouched.
 pub fn deleted_user_unauthorized(
   e: mogh_error::Error,
 ) -> mogh_error::Error {
   if e.status == StatusCode::NOT_FOUND {
-    anyhow!("Invalid client credentials")
-      .status_code(StatusCode::UNAUTHORIZED)
+    refused_authentic()
   } else {
     e
-  }
-}
-
-/// Api key credential verification shared by request
-/// authentication ([get_client_from_auth]) and the Vault
-/// compatible API's AppRole login: key existence, the bcrypt
-/// secret match, enabled and expiry.
-///
-/// The bcrypt compare runs on the auth server's bounded bcrypt
-/// pool, on its own api key budget ([verify_api_key_secret_async]),
-/// so a flood of made up keys queues there instead of stalling the
-/// async runtime or the logins, and runs for an unknown key too
-/// (against no hash), so the timing doesn't tell whether a key
-/// exists. Every refusal is the same `401 Invalid client
-/// credentials`.
-pub async fn find_verify_api_key(
-  key: String,
-  secret: &str,
-) -> mogh_error::Result<cicada_client::entities::api_key::ApiKeyRecord>
-{
-  let key = match find_api_key(key).await {
-    Ok(key) => Some(key),
-    // Not found: still hashed below.
-    Err(e) if e.status == StatusCode::UNAUTHORIZED => None,
-    Err(e) => return Err(e),
-  };
-  verify_api_key_secret_async(
-    &CicadaAuthImpl,
-    secret.to_string(),
-    key.as_ref().and_then(|key| key.secret.clone()),
-  )
-  .await?;
-  let key = key
-    .context("Invalid client credentials")
-    .status_code(StatusCode::UNAUTHORIZED)?;
-  super::api_key::verify_status(&key)?;
-  Ok(key)
-}
-
-/// `401` for a request whose session jwt (the Authorization bearer,
-/// which the auth server takes over any other credential) only
-/// expired ([session_jwt_expired](super::session_jwt_expired)),
-/// answered here rather than by the auth server, which would count
-/// it against the auth rate limiter for the ip. A stale tab keeps
-/// polling with its expired session: as failures, those would lock
-/// the ip out of logging in again. A jwt which doesn't verify
-/// (forged, malformed) is left to the auth server, and counts.
-pub fn refuse_expired_session(
-  headers: &HeaderMap,
-) -> mogh_error::Result<()> {
-  match extract_request_jwt(headers) {
-    Ok(Some(jwt)) if super::session_jwt_expired(&jwt) => Err(
-      anyhow!("The session has expired, log in again")
-        .status_code(StatusCode::UNAUTHORIZED),
-    ),
-    _ => Ok(()),
-  }
-}
-
-/// Whether a request of the `/auth` router, by its path there
-/// (without `/auth`), is one of the auth management api's: the only
-/// requests there which a session jwt authenticates.
-pub fn is_manage_path(path: &str) -> bool {
-  path.trim_start_matches('/').split('/').next() == Some("manage")
-}
-
-/// [refuse_expired_session] for the routers whose requests the auth
-/// server authenticates itself: the `/supporter` router, and the
-/// management requests of the `/auth` router (`MANAGE_ONLY`). The
-/// request apis check in [authenticate_request_with_tokens].
-pub async fn refuse_expired_sessions<const MANAGE_ONLY: bool>(
-  req: axum::extract::Request,
-  next: axum::middleware::Next,
-) -> axum::response::Response {
-  use axum::response::IntoResponse as _;
-  if MANAGE_ONLY && !is_manage_path(req.uri().path()) {
-    return next.run(req).await;
-  }
-  match refuse_expired_session(req.headers()) {
-    Err(e) => e.into_response(),
-    Ok(()) => next.run(req).await,
   }
 }
 
@@ -597,9 +570,11 @@ pub async fn refuse_expired_sessions<const MANAGE_ONLY: bool>(
 /// A token is rate limited like the auth server limits the other
 /// credentials: a client the auth rate limiter locked out for its
 /// ip is refused (429) before the lookup, and a token presented but
-/// not taken (malformed, unknown, expired, refused) counts as a
-/// failure. An expired session jwt does not
-/// ([refuse_expired_session]).
+/// not taken counts as a failure when it could be a guess
+/// (malformed, unknown). One found by its hash is authentic, so its
+/// refusal (expired, its api key disabled or expired) is
+/// `uncounted`, as the auth server leaves an expired session jwt
+/// uncounted.
 pub async fn authenticate_request_with_tokens<
   const REQUIRE_USER_ENABLED: bool,
 >(
@@ -610,7 +585,6 @@ pub async fn authenticate_request_with_tokens<
 ) -> mogh_error::Result<axum::response::Response> {
   let token = match api_token_from_headers(req.headers()) {
     Ok(None) => {
-      refuse_expired_session(req.headers())?;
       return mogh_auth_server::middleware::authenticate_request::<
         crate::auth::CicadaAuthImpl,
         REQUIRE_USER_ENABLED,
@@ -635,6 +609,12 @@ pub async fn authenticate_request_with_tokens<
   .await?;
   req.extensions_mut().insert(client);
   req.extensions_mut().insert(session);
+  // An api token stands for its api key: a credential without a
+  // login (the write api reads it, see WriteArgs::authenticated_at;
+  // the standard path attaches it in the auth server).
+  req
+    .extensions_mut()
+    .insert(mogh_auth_server::middleware::AuthenticatedAt(None));
   Ok(next.run(req).await)
 }
 
@@ -665,8 +645,63 @@ pub fn api_token_from_headers(
 #[cfg(test)]
 mod tests {
   use axum::http::HeaderValue;
+  use cicada_client::entities::{
+    typeid::ResourceId as _, user::UserId,
+  };
 
   use super::*;
+
+  fn user_client(
+    enabled: bool,
+    admin: bool,
+    super_admin: bool,
+  ) -> Client {
+    Client::User(UserEntity {
+      id: UserId::from_u128(1),
+      username: String::from("predicate-user"),
+      avatar: String::new(),
+      enabled,
+      password: false,
+      external_logins: Vec::new(),
+      passkey: false,
+      totp: false,
+      external_skip_2fa: false,
+      groups: Vec::new(),
+      admin,
+      super_admin,
+      cidr_whitelist: Vec::new(),
+      workload: None,
+      created_at: Default::default(),
+      updated_at: Default::default(),
+    })
+  }
+
+  /// A super admin is enabled, admin and super admin at once: the
+  /// flag left on a user whose admin flag was revoked (or a disabled
+  /// one) passes neither the predicate nor its gate form.
+  #[test]
+  fn super_admins_hold_every_flag() {
+    assert!(user_client(true, true, true).is_super_admin_user());
+    assert!(user_client(true, true, true).super_admin_only().is_ok());
+    for (enabled, admin, super_admin) in [
+      // Demoted: UpdateUser revoked `admin`, left the flag.
+      (true, false, true),
+      (false, true, true),
+      (true, true, false),
+      (false, false, false),
+    ] {
+      let client = user_client(enabled, admin, super_admin);
+      assert!(
+        !client.is_super_admin_user(),
+        "{enabled} {admin} {super_admin}"
+      );
+      assert_eq!(
+        client.super_admin_only().unwrap_err().status,
+        StatusCode::FORBIDDEN,
+        "{enabled} {admin} {super_admin}"
+      );
+    }
+  }
 
   /// A `T_..` api token is recognized in X-API-TOKEN, and as the
   /// Authorization bearer with the scheme in any case (as the auth

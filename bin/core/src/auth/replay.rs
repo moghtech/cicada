@@ -15,17 +15,17 @@
 //! before is a replay: 401.
 //!
 //! The auth server checks the timestamp once, when the headers
-//! arrive, and reads the body after (the time a large body takes
-//! doesn't count against the tolerance). So the whole request is
-//! bounded by its own timestamp here, not by when its body
-//! finished: a signed request's body must arrive within the
-//! tolerance plus [MAX_SIGNED_BODY_WAIT_MS] of its timestamp
-//! ([body_deadline] refuses it with 408 once that passes, while
-//! it is read), a signature checked later than that is refused
-//! (401), and a signature is remembered until past it (plus
-//! [EVICTION_SLACK_MS]). A replay whose headers arrive in time but
-//! whose body is held back until the original's entry would have
-//! expired is refused either way.
+//! arrive (within the tolerance of it), and reads the body after
+//! (the time a large body takes doesn't count against the
+//! tolerance), within its `signed_request_body_timeout`, which Core
+//! sets to [MAX_SIGNED_BODY_WAIT_MS] (408 once that passes, while
+//! the body is read). So the whole request is bounded by its own
+//! timestamp: its body is in within the tolerance plus
+//! [MAX_SIGNED_BODY_WAIT_MS] of it, a signature checked later than
+//! that is refused all the same (401), and a signature is
+//! remembered until past it (plus [EVICTION_SLACK_MS]). A replay
+//! whose headers arrive in time but whose body is held back until
+//! the original's entry would have expired is refused either way.
 //!
 //! Only signatures which verified, of signers which authenticated,
 //! are remembered (a forged one can't fill the cache or block a
@@ -46,24 +46,10 @@
 
 use std::{
   collections::HashMap,
-  sync::{
-    Arc, LazyLock, Mutex,
-    atomic::{AtomicBool, Ordering},
-  },
-  time::{Duration, SystemTime, UNIX_EPOCH},
+  sync::{LazyLock, Mutex},
+  time::{SystemTime, UNIX_EPOCH},
 };
 
-use axum::{
-  body::Body,
-  extract::Request,
-  http::{HeaderMap, Method, header::AUTHORIZATION},
-  middleware::Next,
-  response::{IntoResponse as _, Response},
-};
-use futures_util::StreamExt as _;
-use mogh_auth_client::signature::{
-  API_SIGNATURE_HEADER, API_TIMESTAMP_HEADER,
-};
 use mogh_error::{
   AddStatusCodeError as _, StatusCode, anyhow::anyhow,
 };
@@ -78,9 +64,11 @@ use crate::config::core_config;
 pub const MAX_TIMESTAMP_TOLERANCE_MS: u64 = 60_000;
 
 /// How long past the timestamp tolerance a signed request's body
-/// may still be arriving: its whole request must be in within
-/// `signed_request_timestamp_tolerance_ms` + this of its
-/// `X-API-TIMESTAMP` ([body_deadline], [check_fresh]). 30 seconds
+/// may still be arriving: the auth server's
+/// `signed_request_body_timeout` (counted from the headers, which
+/// arrive within the tolerance of `X-API-TIMESTAMP`), so the whole
+/// request is in within `signed_request_timestamp_tolerance_ms` +
+/// this of its timestamp ([check_fresh]). 30 seconds
 /// carries the largest signed body Core reads (2 MiB,
 /// [MAX_HTTP_BODY_BYTES](cicada_client::MAX_HTTP_BODY_BYTES)) over
 /// a link of ~70 KB/s, and keeps the remembered signatures to half
@@ -94,13 +82,6 @@ const EVICTION_SLACK_MS: i64 = 1_000;
 /// Past this many remembered signatures, expired ones are pruned
 /// (at most once a second).
 const PRUNE_ABOVE: usize = 1_024;
-
-/// X-API-TOKEN: Core's short lived api tokens, which take the
-/// request past the signature ([authenticate_request_with_tokens](super::middleware::authenticate_request_with_tokens)).
-const API_TOKEN_HEADER: &str = "x-api-token";
-/// X-API-KEY: an api key, which the auth server takes over a
-/// signature.
-const API_KEY_HEADER: &str = "x-api-key";
 
 struct Seen {
   /// sha256 of the signature → when it may be forgotten (unix ms).
@@ -150,28 +131,6 @@ fn expired(off_ms: i64) -> mogh_error::Error {
     cicada_client::SIGNED_AT_ANOTHER_TIME
   )
   .status_code(StatusCode::UNAUTHORIZED)
-}
-
-/// A request whose timestamp is past its whole window when it
-/// arrives: refused as the auth server refuses one outside its
-/// tolerance, saying it is the time. A client then tells clocks
-/// which differ from a key Core doesn't know.
-fn stale_on_arrival(off_ms: i64) -> mogh_error::Error {
-  anyhow!(
-    "{}: X-API-TIMESTAMP is {off_ms}ms from it",
-    cicada_client::SIGNED_AT_ANOTHER_TIME
-  )
-  .status_code(StatusCode::UNAUTHORIZED)
-}
-
-fn late_body() -> mogh_error::Error {
-  anyhow!(
-    "The signed request's body did not arrive in time: within \
-    signed_request_timestamp_tolerance_ms + {} seconds of its \
-    X-API-TIMESTAMP",
-    MAX_SIGNED_BODY_WAIT_MS / 1_000
-  )
-  .status_code(StatusCode::REQUEST_TIMEOUT)
 }
 
 /// Remembers the verified `signature` (signed at `timestamp`, unix
@@ -226,109 +185,6 @@ fn check_fresh_at(
       Ok(())
     }
   }
-}
-
-fn timestamp_of(headers: &HeaderMap) -> Option<i64> {
-  headers
-    .get(API_TIMESTAMP_HEADER)?
-    .to_str()
-    .ok()?
-    .trim()
-    .parse()
-    .ok()
-}
-
-/// The timestamp of a request whose body the auth server reads to
-/// verify its signature: it carries X-API-SIGNATURE, and no jwt,
-/// api key (the auth server takes those first) or api token (Core
-/// takes it first). Not a CONNECT, whose body is the tunnel.
-fn signed_body_timestamp(req: &Request) -> Option<i64> {
-  let headers = req.headers();
-  if !headers.contains_key(API_SIGNATURE_HEADER)
-    || headers.contains_key(AUTHORIZATION)
-    || headers.contains_key(API_KEY_HEADER)
-    || headers.contains_key(API_TOKEN_HEADER)
-    || req.method() == Method::CONNECT
-  {
-    return None;
-  }
-  timestamp_of(headers)
-}
-
-/// The middleware on Core's app: a signed request's body must have
-/// arrived within the tolerance plus [MAX_SIGNED_BODY_WAIT_MS] of
-/// its timestamp, when [check_fresh] would refuse it anyway, or
-/// the request is refused with 408 (Request Timeout) then, not
-/// whenever the body finishes. Covers every api which reads a
-/// signed body (`/read`, `/write`, `/user`, `/ws`, `/auth`, the
-/// auth api's audit layer included). Other requests pass as they
-/// are.
-pub async fn body_deadline(req: Request, next: Next) -> Response {
-  with_body_deadline(req, next, configured_window_ms()).await
-}
-
-pub(super) async fn with_body_deadline(
-  req: Request,
-  next: Next,
-  window_ms: i64,
-) -> Response {
-  let Some(timestamp) = signed_body_timestamp(&req) else {
-    return next.run(req).await;
-  };
-  let now = now_ms();
-  let remaining =
-    timestamp.saturating_add(window_ms).saturating_sub(now);
-  // Stale on arrival: refused as a request signed at another time
-  // (401), not as a late body (408), whoever would have read the
-  // body first (the audit layer on the /auth roots does).
-  if remaining <= 0 {
-    return stale_on_arrival(now.saturating_sub(timestamp))
-      .into_response();
-  }
-  let deadline = tokio::time::Instant::now()
-    + Duration::from_millis(remaining.unsigned_abs());
-  let expired = Arc::new(AtomicBool::new(false));
-  let req = req
-    .map(|body| deadline_body(body, deadline, Arc::clone(&expired)));
-  let response = next.run(req).await;
-  // Whoever read the body failed on it (the auth server, as a 400):
-  // the deadline is the reason.
-  if expired.load(Ordering::Acquire) {
-    return late_body().into_response();
-  }
-  response
-}
-
-/// `body`, failing (and flagging `expired`) once `deadline` passes
-/// before it has ended.
-fn deadline_body(
-  body: Body,
-  deadline: tokio::time::Instant,
-  expired: Arc<AtomicBool>,
-) -> Body {
-  let stream = futures_util::stream::unfold(
-    Some(body.into_data_stream()),
-    move |stream| {
-      let expired = Arc::clone(&expired);
-      async move {
-        let mut stream = stream?;
-        // The body is polled first: what already arrived passes.
-        match tokio::time::timeout_at(deadline, stream.next()).await {
-          Ok(Some(chunk)) => Some((chunk, Some(stream))),
-          Ok(None) => None,
-          Err(_) => {
-            expired.store(true, Ordering::Release);
-            let error = std::io::Error::new(
-              std::io::ErrorKind::TimedOut,
-              "signed request body deadline passed",
-            );
-            Some((Err(axum::Error::new(error)), None))
-          }
-        }
-      }
-    },
-  );
-  Body::from_stream(stream)
 }
 
 #[cfg(test)]
@@ -429,84 +285,6 @@ mod tests {
     );
   }
 
-  /// A body arriving in time passes through the deadline whole; one
-  /// still arriving at the deadline fails (and flags it), rather
-  /// than being waited for.
-  #[tokio::test]
-  async fn bodies_are_read_until_the_deadline() {
-    let deadline =
-      tokio::time::Instant::now() + Duration::from_secs(5);
-    let expired = Arc::new(AtomicBool::new(false));
-    let body = deadline_body(
-      Body::from("in time"),
-      deadline,
-      Arc::clone(&expired),
-    );
-    let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
-    assert_eq!(&bytes[..], b"in time");
-    assert!(!expired.load(Ordering::Acquire));
-
-    let (tx, rx) = tokio::sync::mpsc::channel::<
-      Result<axum::body::Bytes, std::io::Error>,
-    >(1);
-    tx.send(Ok("the first half".into())).await.unwrap();
-    let body = Body::from_stream(tokio_stream_from(rx));
-    let deadline =
-      tokio::time::Instant::now() + Duration::from_millis(200);
-    let started = std::time::Instant::now();
-    let body = deadline_body(body, deadline, Arc::clone(&expired));
-    // The second half never comes (the sender is kept alive).
-    assert!(axum::body::to_bytes(body, usize::MAX).await.is_err());
-    assert!(expired.load(Ordering::Acquire));
-    assert!(started.elapsed() < Duration::from_secs(5));
-    drop(tx);
-  }
-
-  /// A signed request whose window already passed when it arrived is
-  /// refused (401) before anything reads its body, even where the
-  /// body is read first (the /auth roots' audit layer), not as a late
-  /// body (408). The answer says it is the time, as the auth server
-  /// says of a timestamp outside its tolerance: a client whose clock
-  /// is far behind must not take it for a key Core doesn't know.
-  #[tokio::test]
-  async fn stale_on_arrival_is_expired_not_late() {
-    use axum::{Router, routing::post};
-    use tower::ServiceExt as _;
-    let app = Router::new()
-      .route("/", post(|_body: axum::body::Bytes| async { "read" }))
-      .layer(axum::middleware::from_fn(|req, next| {
-        with_body_deadline(req, next, 1_000)
-      }));
-    let request = |timestamp: i64| {
-      axum::http::Request::post("/")
-        .header(API_SIGNATURE_HEADER, "c2ln")
-        .header(API_TIMESTAMP_HEADER, timestamp.to_string())
-        .body(Body::from("a body"))
-        .unwrap()
-    };
-    let stale = app
-      .clone()
-      .oneshot(request(now_ms() - 5_000))
-      .await
-      .unwrap();
-    assert_eq!(stale.status(), StatusCode::UNAUTHORIZED);
-    let answer =
-      axum::body::to_bytes(stale.into_body(), 4096).await.unwrap();
-    let answer = String::from_utf8_lossy(&answer);
-    assert!(
-      answer.contains(cicada_client::SIGNED_AT_ANOTHER_TIME),
-      "{answer}"
-    );
-    let fresh = app.oneshot(request(now_ms())).await.unwrap();
-    assert_eq!(fresh.status(), StatusCode::OK);
-  }
-
-  fn tokio_stream_from<T: Send + 'static>(
-    mut rx: tokio::sync::mpsc::Receiver<T>,
-  ) -> impl futures_util::Stream<Item = T> + Send + 'static {
-    futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx))
-  }
-
   /// A verified request always carries its signature: the auth
   /// server refuses (401) one whose signature headers can't be read
   /// back, rather than hand the hook nothing to check. The hook
@@ -519,9 +297,10 @@ mod tests {
     };
     let signed =
       RequestAuthentication::PublicKey(String::from("key"));
-    let err = accepted_signature(&signed, &HeaderMap::new())
-      .err()
-      .unwrap();
+    let err =
+      accepted_signature(&signed, &axum::http::HeaderMap::new())
+        .err()
+        .unwrap();
     assert_eq!(err.status, StatusCode::UNAUTHORIZED);
     let accepted = AcceptedSignature {
       public_key: String::from("key"),
@@ -534,15 +313,5 @@ mod tests {
     auth.accept_signed_request(accepted.clone()).await.unwrap();
     let err = auth.accept_signed_request(accepted).await.unwrap_err();
     assert_eq!(err.status, StatusCode::UNAUTHORIZED);
-  }
-
-  #[test]
-  fn headers_carry_the_timestamp() {
-    let mut headers = HeaderMap::new();
-    assert_eq!(timestamp_of(&headers), None);
-    headers.insert(API_TIMESTAMP_HEADER, "abc".parse().unwrap());
-    assert_eq!(timestamp_of(&headers), None);
-    headers.insert(API_TIMESTAMP_HEADER, " 12 ".parse().unwrap());
-    assert_eq!(timestamp_of(&headers), Some(12));
   }
 }
