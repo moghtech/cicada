@@ -103,7 +103,5 @@ ulid = "3.0.0"
 cicada_client = { path = "client/rs" }
 cicada_loader = { path = "lib/loader" }
 
-mogh_config = { path = "../lib/crates/config" }
-
 [profile.release]
 strip = "debuginfo"
