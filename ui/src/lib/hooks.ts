@@ -14,29 +14,21 @@ import {
   type WriteResponses,
 } from "cicada_client";
 import { useEffect, useMemo, useRef, useSyncExternalStore } from "react";
-import { sendableJwt, sendWithJwt, subscribeRefusals } from "@/lib/session";
+import { sendWithJwt, subscribeRefusals } from "@/lib/session";
+import { searchTerms } from "@/lib/search";
 import { useDebouncedValue } from "@mantine/hooks";
 import { notifications } from "@mantine/notifications";
-
-/** The browser's login tokens store. The auth client leaves it
- * unset where `localStorage` is unavailable, which no app code
- * path expects: better one clear error than a bare `undefined`. */
-export function loginTokens() {
-  const tokens = MoghAuth.LOGIN_TOKENS;
-  if (!tokens) {
-    throw new Error(
-      "MoghAuth.LOGIN_TOKENS is unset: localStorage is unavailable.",
-    );
-  }
-  return tokens;
-}
+import {
+  errorNotificationMessage,
+  handleReauthenticationRequired,
+} from "mogh_ui";
 
 /**
  * A client sending `jwt`, by default this tab's current token. Its
  * requests go through this tab's session (see `lib/session.ts`): one
  * with a token Core refused fails unsent.
  */
-export function cicada_client(jwt = loginTokens().jwt()) {
+export function cicada_client(jwt = MoghAuth.LOGIN_TOKENS.jwt()) {
   const client = CicadaClient(CICADA_BASE_URL, {
     type: "jwt",
     params: { jwt },
@@ -72,71 +64,9 @@ export function cicada_client(jwt = loginTokens().jwt()) {
  * Core refuses the token.
  */
 export function useSendableJwt() {
-  return useSyncExternalStore(subscribeSendableJwt, sendableJwtSnapshot);
-}
-
-function subscribeSendableJwt(listener: () => void) {
-  const unsubscribeTokens = loginTokens().subscribe(listener);
-  const unsubscribeRefusals = subscribeRefusals(listener);
-  return () => {
-    unsubscribeTokens();
-    unsubscribeRefusals();
-  };
-}
-
-function sendableJwtSnapshot() {
-  const jwt = loginTokens().jwt();
-  return sendableJwt(jwt) ? jwt : "";
-}
-
-/** The signed in users, this tab's current one first. Re-renders
- * on sign ins / outs, in this tab or in another one. */
-export function useAccounts() {
-  const tokens = loginTokens();
-  // `accounts()` gives a new array per call, which can't be a
-  // `useSyncExternalStore` snapshot: its content can.
-  const snapshot = useSyncExternalStore(tokens.subscribe, () =>
-    JSON.stringify(tokens.accounts()),
-  );
-  return useMemo(
-    () => JSON.parse(snapshot) as MoghAuth.LoginToken[],
-    [snapshot],
-  );
-}
-
-/** The user id of this tab's current token, if signed in. */
-function useCurrentUserId() {
-  const tokens = loginTokens();
-  return useSyncExternalStore(tokens.subscribe, () => {
-    const jwt = tokens.jwt();
-    return jwt
-      ? tokens.accounts().find((account) => account.jwt === jwt)?.user_id
-      : undefined;
-  });
-}
-
-/**
- * Drops the cached queries (and the variables of past writes) when
- * this tab's user changes: signed out, here or in another tab, or
- * another account. They hold the user's data, decrypted secrets
- * included, which must neither outlive the session nor show for
- * the next user until the refetch. Call it once, at the top of the
- * app (inside the query client provider).
- */
-export function useResetOnUserChange() {
-  const qc = useQueryClient();
-  const userId = useCurrentUserId();
-  const previous = useRef(userId);
-  useEffect(() => {
-    if (previous.current === userId) return;
-    const signedIn = previous.current !== undefined;
-    previous.current = userId;
-    // Nothing is cached for a user while signed out.
-    if (!signedIn) return;
-    qc.getMutationCache().clear();
-    // Refetches what is still mounted, with the new token.
-    qc.resetQueries();
-  }, [qc, userId]);
+  // The store's `subscribe` listeners hear its refusals too.
+  const tokens = MoghAuth.LOGIN_TOKENS;
+  return useSyncExternalStore(tokens.subscribe, tokens.sendableJwt);
 }
 
 /**
@@ -174,7 +104,17 @@ export function useEndSessionOnRefusal() {
     () =>
       subscribeRefusals(() => {
         void qc.cancelQueries();
-        void qc.resetQueries({ queryKey: ["GetUser"] });
+        if (MoghAuth.LOGIN_TOKENS.sendableJwt()) {
+          // Another token than this tab's was refused: this tab's
+          // session goes on, its user is only read again.
+          void qc.resetQueries({ queryKey: ["GetUser"] });
+          return;
+        }
+        // This tab's session ended. What it read (decrypted secrets
+        // and file contents among it) and what it wrote must not
+        // outlive it, as on a sign out or a user change.
+        qc.getMutationCache().clear();
+        void qc.resetQueries();
       }),
     [qc],
   );
@@ -188,6 +128,25 @@ export function useUserInvalidate() {
 }
 
 //
+
+/**
+ * The reads answering with decrypted secret material: a secret's
+ * value, an env file, a file's contents (a node, a checkpoint).
+ */
+const DECRYPTING_READS: ReadonlySet<Types.ReadRequest["type"]> = new Set<
+  Types.ReadRequest["type"]
+>([
+  "GetSecret",
+  "GetEnvironmentEnvFile",
+  "FindNode",
+  "GetNode",
+  "GetCheckpoint",
+]);
+
+/** Whether `type` answers with decrypted secret material. */
+export function decryptingRead(type: Types.ReadRequest["type"]): boolean {
+  return DECRYPTING_READS.has(type);
+}
 
 export function useRead<
   T extends Types.ReadRequest["type"],
@@ -204,13 +163,29 @@ export function useRead<
   >,
 >(type: T, params: P, config?: C) {
   const jwt = useSendableJwt();
+  const qc = useQueryClient();
+  const decrypting = decryptingRead(type);
+  const enabled = !!jwt && (config?.enabled ?? true);
+  // A decrypted read is kept only while it is shown: dropped as soon
+  // as no component reads it (rather than after 5 minutes), and
+  // removed once its reader turns it off (a viewer closed, the
+  // session ended) although the component stays.
+  const keyHash = decrypting ? JSON.stringify(params) : "";
+  useEffect(() => {
+    if (decrypting && !enabled) {
+      qc.removeQueries({ queryKey: [type, params], exact: true });
+    }
+    // `params` by value (`keyHash`), as the query key is hashed.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [qc, decrypting, enabled, type, keyHash]);
   return useQuery({
     queryKey: [type, params],
     queryFn: () => cicada_client().read<T, R>(type, params),
+    ...(decrypting ? { gcTime: 0 } : {}),
     ...config,
     // Composed after the spread so a caller's `enabled` cannot
     // clobber the JWT gate.
-    enabled: !!jwt && (config?.enabled ?? true),
+    enabled,
   });
 }
 
@@ -241,17 +216,50 @@ export function useWrite<
     "mutationKey" | "mutationFn"
   >,
 >(type: T, config?: C) {
-  return useMutation({
+  const forget = useRef<Forget>({ inFlight: 0, reset: () => {} });
+  const mutation = useMutation({
     mutationKey: [type],
     mutationFn: (params: P) => cicada_client().write<T, R>(type, params),
     ...config,
+    onMutate: (variables, context) => {
+      forget.current.inFlight++;
+      return config?.onMutate?.(variables, context);
+    },
     // Composed after the spread so a caller's `onError` extends
-    // (not clobbers) the notification.
+    // (not clobbers) the notification. A refusal for an old login is
+    // no failure of the write (see [handleWriteError]).
     onError: (e: RequestError, v, r, c) => {
-      notifyWriteError(type, e);
-      config?.onError && config.onError(e, v, r, c);
+      if (handleWriteError(type, e)) config?.onError?.(e, v, r, c);
+    },
+    onSettled: async (data, error, variables, result, context) => {
+      try {
+        await config?.onSettled?.(data, error, variables, result, context);
+      } finally {
+        forgetSettled(forget.current);
+      }
     },
   });
+  forget.current.reset = mutation.reset;
+  return mutation;
+}
+
+/** A write mutation's writes in flight, and how to reset it. */
+type Forget = { inFlight: number; reset: () => void };
+
+/**
+ * Lets go of a write once it settled and the caller's callbacks ran
+ * (the last one in flight, when several overlap): its params and
+ * response (a credential, a secret's value, a private key shown once,
+ * which the form showing it keeps in its own state) leave the
+ * mutation's observer, and with nothing observing it the mutation
+ * cache drops the mutation at once (`newQueryClient`). Nothing reads
+ * a finished write's `data`, `error` or `variables`; a per call
+ * callback (`mutate(params, { onSuccess })`) would not run either, so
+ * the callbacks go in the hook's options.
+ */
+function forgetSettled(forget: Forget) {
+  forget.inFlight = Math.max(0, forget.inFlight - 1);
+  if (forget.inFlight === 0) forget.reset();
 }
 
 type WriteType = Types.WriteRequest["type"];
@@ -285,16 +293,28 @@ export function useWriteAny<
     "mutationKey" | "mutationFn"
   >,
 >(config?: C) {
+  const forget = useRef<Forget>({ inFlight: 0, reset: () => {} });
   const mutation = useMutation({
     mutationKey: ["WriteAny"],
     mutationFn: ({ type, params }: Types.WriteRequest) =>
       cicada_client().write(type, params),
     ...config,
+    onMutate: (variables, context) => {
+      forget.current.inFlight++;
+      return config?.onMutate?.(variables, context);
+    },
     onError: (e: RequestError, v, r, c) => {
-      notifyWriteError(v.type, e);
-      config?.onError && config.onError(e, v, r, c);
+      if (handleWriteError(v.type, e)) config?.onError?.(e, v, r, c);
+    },
+    onSettled: async (data, error, variables, result, context) => {
+      try {
+        await config?.onSettled?.(data, error, variables, result, context);
+      } finally {
+        forgetSettled(forget.current);
+      }
     },
   });
+  forget.current.reset = mutation.reset;
   const { mutateAsync } = mutation;
   const write = useMemo<WriteAny>(
     () => (type, params) =>
@@ -347,6 +367,22 @@ export function requestErrorBody(e: unknown): {
   };
 }
 
+/**
+ * Whether a read was refused because the encryption key of what it
+ * reads awaits initialization: Core answers a read of a file's
+ * contents (GetNode, FindNode) so, a 409 naming the key and the file
+ * with the cause "Encryption key not initialized", rather than the
+ * file without its data, which a client could take for an empty file.
+ */
+export function awaitsKeyInitialization(e: unknown): boolean {
+  if ((e as RequestError | undefined)?.status !== 409) return false;
+  const { error, trace } = requestErrorBody(e);
+  return (
+    !!error?.includes("awaits initialization") ||
+    trace.includes("Encryption key not initialized")
+  );
+}
+
 /** The message of a request refused as FORBIDDEN (403), for a page
  * to keep showing why; `undefined` for any other failure. */
 export function forbiddenMessage(e: unknown): string | undefined {
@@ -365,16 +401,34 @@ export function errorTrace(error: string, trace?: string[]): string[] {
   return (trace ?? []).filter((entry) => !error.includes(entry));
 }
 
-/** The failure notification of a write request. */
+/**
+ * Handles a write's refusal, returning whether the write failed
+ * (for the caller's `onError` to run). Core gates some writes (those
+ * granting lasting access: an admin user, onboarding / recovery keys,
+ * device keys, enabling or widening a user or key) behind a recent
+ * login for a session: one logged in too long ago is refused (403
+ * "Reauthentication required"). That is no failure of the write:
+ * mogh_ui's prompt takes it, as for the auth api's own requests (the
+ * "Log in again to continue" notification, then the login page and
+ * back), and neither the failure notification nor the caller's
+ * `onError` (a failure's own handling, eg. a page locking on a 403)
+ * runs. `onSettled` and a `mutateAsync` rejection still do. Anything
+ * else is notified ([notifyWriteError]).
+ */
+function handleWriteError(type: WriteType, e: RequestError): boolean {
+  if (handleReauthenticationRequired(e)) return false;
+  notifyWriteError(type, e);
+  return true;
+}
+
+/** The failure notification of a write request: mogh_ui's message
+ * (the error, the causes it doesn't already show, the console
+ * pointer), as the auth api's own requests notify. */
 function notifyWriteError(type: WriteType, e: RequestError) {
   console.log("Write error:", e);
-  const { error = "Unknown error. See console.", trace } = requestErrorBody(e);
-  const message = [error, ...errorTrace(error, trace)]
-    .map((msg) => msg[0].toUpperCase() + msg.slice(1))
-    .join(" | ");
   notifications.show({
     title: `Write request ${type} failed`,
-    message: `${message} | See console for details`,
+    message: errorNotificationMessage(e),
     color: "red",
   });
 }
@@ -403,16 +457,13 @@ const SELECTOR_LIMIT = 10;
 
 /**
  * Server-driven option search for selector dropdowns: the
- * (debounced) search input becomes the request's `terms`, options
- * capped at [SELECTOR_LIMIT]. Spread the result into the List*
- * request params.
+ * (debounced) search input becomes the request's `terms` (within
+ * Core's bounds, `searchTerms`), options capped at [SELECTOR_LIMIT].
+ * Spread the result into the List* request params.
  */
 export function useSelectorSearch(search: string) {
   const [debounced] = useDebouncedValue(search, 200);
-  const terms = useMemo(
-    () => debounced.split(" ").filter(Boolean),
-    [debounced],
-  );
+  const terms = useMemo(() => searchTerms(debounced), [debounced]);
   return { terms, limit: SELECTOR_LIMIT };
 }
 

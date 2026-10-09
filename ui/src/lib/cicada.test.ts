@@ -5,7 +5,6 @@ import {
   cicadaCredentialError,
   cicadaEndpointError,
   httpEndpointWarning,
-  looksLikeSecret,
   MAX_API_KEY_PART_LENGTH,
   onboardingPrivateKeyError,
   onboardingPrivateKeyValue,
@@ -102,31 +101,6 @@ describe("signingKeyError", () => {
     expect(error).toMatch(message);
     expect(error).not.toContain(value.trim());
   });
-});
-
-describe("looksLikeSecret", () => {
-  it.each([
-    ["an api secret", "S_secret_S"],
-    ["a whole api key", "K_abc_K:S_secret_S"],
-    ["a concatenated api key", "K_abc_KS_secret_S"],
-    ["a private key", PRIVATE],
-    ["a private key PEM", pem("PRIVATE KEY", PRIVATE)],
-    ["a one line PEM", pem("PRIVATE KEY", PRIVATE).replace(/\n/g, "")],
-    ["any PEM block", pem("EC PRIVATE KEY", PRIVATE)],
-    // Not a signing key's anymore, but a private key all the same.
-    ["an X25519 private key", X25519],
-  ])("flags %s", (_, value) => expect(looksLikeSecret(value)).toBe(true));
-
-  it.each([
-    ["nothing", ""],
-    ["an api key id", "K_abc_K"],
-    ["a partial api key id", "K_ab"],
-    ["a Vault role id", "4a1c2b3d-5e6f-7a8b-9c0d-1e2f3a4b5c6d"],
-    [
-      "a Barbican application credential id",
-      "a3f5e6c7d8b94c0e8f1a2b3c4d5e6f70",
-    ],
-  ])("passes %s", (_, value) => expect(looksLikeSecret(value)).toBe(false));
 });
 
 describe("cicadaCredentialError", () => {
@@ -260,11 +234,21 @@ describe("planCicadaAuth", () => {
 });
 
 describe("onboardingPrivateKeyError", () => {
+  /** Core's refusal of a chosen onboarding key (INVALID_CHOSEN_KEY in
+   * bin/core/src/api/write/onboarding_key.rs), word for word. */
+  const CORE_REFUSAL =
+    "Invalid onboarding private key: give an Ed25519 private key as PKCS#8 (PEM or base64 DER) or exactly 32 raw bytes, or leave it empty to have one generated";
+
   it.each([
     ["nothing (Core generates the key)", ""],
-    ["a raw key", "O_abcdefghijklmnopqrstuvwxyz12_O"],
-    ["a short raw key", "fleet"],
+    ["only whitespace (Core generates the key)", "  "],
+    ["a raw key of exactly 32 bytes", "O_abcdefghijklmnopqrstuvwxyz12_O"],
+    // 16 characters, 32 bytes: Core counts bytes.
+    ["32 raw bytes in 16 characters", "é".repeat(16)],
+    // One in 64 of the raw keys `openssl rand -base64 24` prints.
+    ["a random raw key starting with /", "/x3Kq9ZmT0pW2rLs8vNcYb4hJd7gFe6A"],
     ["base64 PKCS#8", PRIVATE],
+    ["base64 PKCS#8 with a trailing line break", `${PRIVATE}\n`],
     ["PKCS#8 v2", PRIVATE_V2],
     ["a PEM", pem("PRIVATE KEY", PRIVATE)],
     [
@@ -275,24 +259,47 @@ describe("onboardingPrivateKeyError", () => {
     expect(onboardingPrivateKeyError(value)).toBeNull(),
   );
 
-  it("measures a raw key in bytes, as Core does", () => {
-    // 17 characters, 34 bytes.
-    expect(onboardingPrivateKeyError("é".repeat(17))).not.toBeNull();
-  });
+  it.each([
+    // Zero padded into the seed, a phrase anyone can guess.
+    ["a short raw key", "prod"],
+    ["31 raw bytes", "O_abcdefghijklmnopqrstuvwxyz1_O"],
+    // 17 characters, 34 bytes: no PKCS#8 key either.
+    ["33 bytes or more which are no key", "é".repeat(17)],
+    ["32 raw bytes and a line break", "O_abcdefghijklmnopqrstuvwxyz12_O\n"],
+    ["the all-zero key", "\0".repeat(32)],
+    // Exactly 32 bytes, but the path of a key file (Core reads none).
+    ["an absolute path", "/etc/cicada/keys/onboarding-0001"],
+    ["a path ending like a key file", "/run/secrets/cicada-onboard.priv"],
+    ["a file: path", "file:/etc/cicada/onboarding-0001"],
+    ["a FILE: path", "FILE:/etc/cicada/onboarding-0001"],
+    ["a relative path", "./keys/cicada-onboarding-key-001"],
+    ["a home path", "~/.cicada/keys/onboarding-key-01"],
+    ["a Windows path", "C:\\keys\\cicada\\onboarding-key001"],
+    ["a key file name", "cicada-fleet-onboarding-0001.KEY"],
+    // Base64, but without a digit: a path rather than a random key.
+    ["a / value reading as no random key", "/abcdefghijklmnopqrstuvwxyzABCDE"],
+    // Base64 Core's decoder refuses (the last character's unused
+    // bits are set): a path.
+    ["a / value of loose base64", "/x3Kq9ZmT0pW2rLs8vNcYb4hJd7gFeB="],
+  ])("refuses %s as Core does", (_, value) =>
+    expect(onboardingPrivateKeyError(value)).toBe(CORE_REFUSAL),
+  );
 
   it.each([
     ["a public key", PUBLIC, /public key/],
     ["a PEM public key", pem("PUBLIC KEY", PUBLIC), /public key/],
     ["another PEM", pem("CERTIFICATE", PRIVATE), /-----BEGIN PRIVATE KEY-----/],
     ["an X25519 key", X25519, /X25519/],
-    [
-      "a long value which is no key",
-      "x".repeat(33),
-      /Not an Ed25519 private key/,
-    ],
+    ["a long value which is no key", "x".repeat(33), /^Invalid onboarding/],
   ])("refuses %s", (_, value, error) =>
     expect(onboardingPrivateKeyError(value)).toMatch(error),
   );
+
+  it("never repeats the value it refuses", () => {
+    for (const value of ["prod", "/etc/cicada/keys/onboarding-0001"]) {
+      expect(onboardingPrivateKeyError(value)).not.toContain(value);
+    }
+  });
 
   it("sends a PEM as its body, anything else as typed", () => {
     expect(onboardingPrivateKeyValue(pem("PRIVATE KEY", PRIVATE))).toBe(

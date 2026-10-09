@@ -1,4 +1,4 @@
-import type { MoghAuth } from "cicada_client";
+import { MoghAuth } from "cicada_client";
 
 /*
  * This tab's session, kept from tripping Core's per ip auth rate
@@ -13,7 +13,12 @@ import type { MoghAuth } from "cicada_client";
  * refetches). So:
  *
  * - a token Core refused is never sent again: a request which would
- *   send it fails at once, as Core's 401 would;
+ *   send it fails at once, as Core's 401 would. The refusal is kept
+ *   by the login tokens store (`MoghAuth.LOGIN_TOKENS.refuse`), which
+ *   mogh_ui's queries (the auth api, the supporter) read too: they
+ *   stop with the app's. Only Core's own answer refuses a token
+ *   (`MoghAuth.isTokenRefusal`), never a proxy's or an auth gateway's
+ *   401 / 403;
  * - while no recent answer showed that Core takes the token, one
  *   request goes first and the others wait for its answer. Core
  *   refuses a token before doing any work, so a refusal comes back
@@ -29,33 +34,29 @@ export const TRUSTED_FOR_MS = 5_000;
 /** The longest a request waits for the answer to the first one. */
 export const FIRST_ANSWER_WAIT_MS = 1_000;
 
-/** The token Core refused last. */
-let refused: string | undefined;
 /** The token of Core's last answer, and when (`performance.now()`,
  * which unlike the wall clock never goes back). */
 let taken: { jwt: string; at: number } | undefined;
 /** The request in flight the others wait for. */
 let first: { jwt: string; answered: Promise<void> } | undefined;
-const listeners = new Set<() => void>();
 
 /** Whether there is a token, and Core hasn't refused it. */
 export function sendableJwt(jwt: string): boolean {
-  return !!jwt && jwt !== refused;
+  return !!jwt && !MoghAuth.LOGIN_TOKENS.isRefused(jwt);
 }
 
-/** Calls `listener` whenever Core refuses a token. */
+/** Calls `listener` whenever Core refuses a token, as seen by any
+ * user of the login tokens store. */
 export function subscribeRefusals(listener: () => void): () => void {
-  listeners.add(listener);
-  return () => {
-    listeners.delete(listener);
-  };
+  return MoghAuth.LOGIN_TOKENS.subscribeRefusals(listener);
 }
 
 /**
  * Sends `request`, which is made with `jwt`, unless Core refused the
  * token. When no answer showed recently that Core takes it, the
  * request goes first, or waits for the answer to the one which did.
- * A failure with a status in `refusedOn` marks the token refused.
+ * Core's own failure with a status in `refusedOn` marks the token
+ * refused.
  */
 export async function sendWithJwt<T>(
   jwt: string,
@@ -100,19 +101,14 @@ async function send<T>(
     taken = { jwt, at: performance.now() };
     return result;
   } catch (e) {
-    const status = (e as { status?: unknown } | null | undefined)?.status;
-    if (typeof status === "number" && refusedOn.includes(status)) {
-      refuse(jwt);
-    }
+    if (MoghAuth.isTokenRefusal(e, refusedOn)) refuse(jwt);
     throw e;
   }
 }
 
 function refuse(jwt: string) {
-  if (refused === jwt) return;
-  refused = jwt;
   if (taken?.jwt === jwt) taken = undefined;
-  for (const listener of [...listeners]) listener();
+  MoghAuth.LOGIN_TOKENS.refuse(jwt);
 }
 
 async function answerOrTimeout(answered: Promise<void>) {
@@ -128,7 +124,8 @@ async function answerOrTimeout(answered: Promise<void>) {
 }
 
 /** What a request with a refused token fails with, unsent: the 401
- * Core would answer. */
+ * Core would answer, without the mark of Core's own answer (`server`),
+ * so it refuses nothing again. */
 function refusal(): MoghAuth.RequestError {
   return {
     status: 401,

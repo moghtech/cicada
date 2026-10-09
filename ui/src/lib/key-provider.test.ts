@@ -569,3 +569,37 @@ describe("kmsHttpWarning", () => {
     expect(kmsHttpWarning(undefined)).toBeNull();
   });
 });
+
+describe("planKeyProviderSave Vault settings", () => {
+  const vault = provider({
+    kind: Types.KeyProviderKind.Vault,
+    token_path: undefined,
+    credential_set: true,
+    kv_mount: "teams/a",
+  });
+
+  it("sends them as drafted, an empty one as the api's clear", () => {
+    expect(
+      planKeyProviderSave(vault, {
+        kv_mount: "",
+        approle_mount: "auth/team-approle",
+      }),
+    ).toEqual({
+      reentry: NO_REENTRY,
+      update: {
+        id: "keyprov-1",
+        kv_mount: "",
+        approle_mount: "auth/team-approle",
+      },
+      moveKey: undefined,
+    });
+  });
+
+  it("refuses one Core refuses, sending nothing", () => {
+    const plan = planKeyProviderSave(vault, { approle_mount: "approle" });
+    expect(plan.error).toBe(
+      "Invalid Vault 'approle_mount': an auth method is mounted under 'auth/', eg. 'auth/approle'",
+    );
+    expect(plan.update).toBeUndefined();
+  });
+});

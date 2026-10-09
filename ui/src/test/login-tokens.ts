@@ -14,10 +14,23 @@ export function fakeLoginTokens(jwt = "test-jwt") {
   let current = jwt;
   let user = "test-user";
   const listeners = new Set<() => void>();
+  const refusalListeners = new Set<() => void>();
+  // The tokens Core refused, as the real store keeps them (its
+  // latch): never sendable again, whoever refused them.
+  const refused = new Set<string>();
+  const notify = (listeners: Set<() => void>) => {
+    for (const listener of [...listeners]) listener();
+  };
   const set = (next: string, next_user = "test-user") => {
     current = next;
     user = next_user;
-    for (const listener of [...listeners]) listener();
+    notify(listeners);
+  };
+  const subscribeTo = (set: Set<() => void>) => (listener: () => void) => {
+    set.add(listener);
+    return () => {
+      set.delete(listener);
+    };
   };
   const store: LoginTokensStore = {
     jwt: () => current,
@@ -26,12 +39,16 @@ export function fakeLoginTokens(jwt = "test-jwt") {
     remove: () => set(""),
     remove_all: () => set(""),
     change: () => {},
-    subscribe: (listener) => {
-      listeners.add(listener);
-      return () => {
-        listeners.delete(listener);
-      };
+    subscribe: subscribeTo(listeners),
+    refuse: (jwt) => {
+      if (!jwt || refused.has(jwt)) return;
+      refused.add(jwt);
+      notify(refusalListeners);
+      notify(listeners);
     },
+    isRefused: (jwt) => refused.has(jwt),
+    sendableJwt: () => (current && !refused.has(current) ? current : ""),
+    subscribeRefusals: subscribeTo(refusalListeners),
   };
   return { ...store, set };
 }

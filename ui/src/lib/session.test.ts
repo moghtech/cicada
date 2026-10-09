@@ -1,3 +1,4 @@
+import { MoghAuth } from "cicada_client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   FIRST_ANSWER_WAIT_MS,
@@ -23,6 +24,11 @@ function pending<T = string>() {
     reject = rej;
   });
   return { send: vi.fn(() => promise), resolve, reject };
+}
+
+/** Core's own refusal, as the client rejects with it. */
+function refusal(status: number) {
+  return { status, result: { error: "Invalid", trace: [] }, server: true };
 }
 
 /** Lets the settled requests' continuations run. */
@@ -64,7 +70,7 @@ describe("sendWithJwt", () => {
     const sent = [first, ...others].map((request) =>
       sendWithJwt("refused-b", request.send).catch((e) => e),
     );
-    first.reject({ status: 401, result: { error: "Invalid" } });
+    first.reject(refusal(401));
 
     const results = await Promise.all(sent);
     expect(results.map((e) => e.status)).toEqual([401, 401, 401, 401]);
@@ -145,17 +151,39 @@ describe("sendWithJwt", () => {
 
   it("marks the token refused only on the given statuses", async () => {
     await expect(
-      sendWithJwt("forbidden-g", () => Promise.reject({ status: 403 })),
+      sendWithJwt("forbidden-g", () => Promise.reject(refusal(403))),
     ).rejects.toMatchObject({ status: 403 });
     expect(sendableJwt("forbidden-g")).toBe(true);
     await expect(
       sendWithJwt(
         "forbidden-g",
-        () => Promise.reject({ status: 403 }),
+        () => Promise.reject(refusal(403)),
         [401, 403],
       ),
     ).rejects.toMatchObject({ status: 403 });
     expect(sendableJwt("forbidden-g")).toBe(false);
+  });
+
+  it("marks the token refused on Core's own answer only", async () => {
+    // A proxy's / an auth gateway's 401 in front of Core carries no
+    // `server` mark: it says nothing about the token.
+    await expect(
+      sendWithJwt("gateway-h", () =>
+        Promise.reject({ status: 401, result: { error: "Unauthorized" } }),
+      ),
+    ).rejects.toMatchObject({ status: 401 });
+    expect(sendableJwt("gateway-h")).toBe(true);
+    // The refusal is the login tokens store's: shared with mogh_ui.
+    await expect(
+      sendWithJwt("store-i", () => Promise.reject(refusal(401))),
+    ).rejects.toMatchObject({ status: 401 });
+    expect(MoghAuth.LOGIN_TOKENS.isRefused("store-i")).toBe(true);
+    MoghAuth.LOGIN_TOKENS.refuse("store-j");
+    const request = vi.fn(async () => "never");
+    await expect(sendWithJwt("store-j", request)).rejects.toMatchObject({
+      status: 401,
+    });
+    expect(request).not.toHaveBeenCalled();
   });
 
   it("refuses no token which isn't there", async () => {

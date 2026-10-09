@@ -1,3 +1,9 @@
+import {
+  MAX_NAME_BYTES,
+  nameBytes,
+  validateEnvironmentName,
+} from "@/lib/names";
+
 /**
  * The parts of an environment path (`app/prod`): the ancestor
  * names root first, the leaf name, and the depth (a root's path is
@@ -16,40 +22,6 @@ export function splitPath(path: string): {
 }
 
 /**
- * The characters Core refuses in an environment name: the separators
- * of the grammars listing environments by path (`env=a+b` in mount
- * specs, `CICADA_ENVIRONMENTS`, `cicada://…?env=a+b&…`, spec
- * parameters), none of which has an escape. Core refuses line breaks
- * too (the spec lists' separator), checked on their own.
- */
-export const ENVIRONMENT_NAME_RESERVED = ["+", ",", "&", "|", ";", "?", "="];
-
-/**
- * Core's rule for an environment's leaf name, one path segment:
- * trimmed, not empty, not `.` / `..`, without `/`, NUL or a
- * {@link ENVIRONMENT_NAME_RESERVED} separator. Returns the error
- * message to show, or null when the name is valid.
- */
-export function validateEnvironmentName(name: string): string | null {
-  const trimmed = name.trim();
-  if (!trimmed) return "Name cannot be empty";
-  if (trimmed === "." || trimmed === "..") {
-    return "Name cannot be '.' or '..'";
-  }
-  if (trimmed.includes("/")) return "Name cannot contain '/'";
-  if (trimmed.includes("\0")) return "Name cannot contain NUL characters";
-  if (/[\r\n]/.test(trimmed)) return "Name cannot contain line breaks";
-  const reserved = ENVIRONMENT_NAME_RESERVED.find((c) => trimmed.includes(c));
-  if (reserved) {
-    return `Name cannot contain '${reserved}' (${ENVIRONMENT_NAME_RESERVED.join(" ")} separate environment lists)`;
-  }
-  return null;
-}
-
-/** The longest name Core takes, in utf-8 bytes. */
-export const MAX_NAME_BYTES = 255;
-
-/**
  * Core's rule for a reference to an environment on another Cicada
  * Core (a Cicada secret mapping's path, a Cicada filesystem
  * source's remote environments): an id (`env_…`) or a path
@@ -65,13 +37,14 @@ export function validateRemoteEnvironmentRef(reference: string): string | null {
   }
   for (const segment of trimmed.split("/")) {
     if (!segment.trim()) return "A path segment cannot be empty";
+    // Before the name rule, whose message would repeat it whole.
+    if (nameBytes(segment) > MAX_NAME_BYTES) {
+      return `The segment '${segment.slice(0, 16)}…' is longer than ${MAX_NAME_BYTES} bytes`;
+    }
     const error = validateEnvironmentName(segment);
     if (error) return `'${segment}': ${error}`;
     if (segment.trim() !== segment) {
       return `The segment '${segment}' carries surrounding whitespace`;
-    }
-    if (new TextEncoder().encode(segment).length > MAX_NAME_BYTES) {
-      return `The segment '${segment.slice(0, 16)}…' is longer than ${MAX_NAME_BYTES} bytes`;
     }
   }
   return null;

@@ -13,6 +13,7 @@ import {
   reentryError,
 } from "@/lib/provider-save";
 import type { AuthMode } from "@/lib/kind-modules";
+import { vaultSettingsError } from "@/lib/vault";
 
 /** The warning for an OvhKms / Barbican / Vault key provider over
  * plain http (allowed, for in-cluster setups): what travels
@@ -260,7 +261,8 @@ export function planKeyProviderSave(
     fieldError:
       (auth && endpoint !== undefined && cicadaEndpointError(endpoint)) ||
       endpointUserinfoError(endpoint) ||
-      endpointUserinfoError(rest.auth_endpoint),
+      endpointUserinfoError(rest.auth_endpoint) ||
+      vaultSettingsError(rest),
     auth,
     credential,
   });

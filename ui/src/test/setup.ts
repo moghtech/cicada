@@ -6,5 +6,6 @@ import { afterEach } from "vitest";
 // per-test cleanup.
 afterEach(() => {
   cleanup();
-  localStorage.clear();
+  // Not in the node environment (the vite config's own test).
+  globalThis.localStorage?.clear();
 });

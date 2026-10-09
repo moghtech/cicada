@@ -24,7 +24,9 @@ export function nodeDragSourceProps(nodeId: string) {
 
 /** Props making an element a drop target which moves the dragged node.
  * `targetNodeId` (when the target is itself a node) suppresses drops
- * of a node onto itself. `highlight` toggles the drop indicator. */
+ * of a node onto itself. `highlight` toggles the drop indicator.
+ * `onMoveNode` may reject (a refused move, which the write already
+ * notified): the drop handles it, no unhandled rejection. */
 export function nodeDropTargetProps<T extends HTMLElement>({
   targetNodeId,
   highlight,
@@ -51,7 +53,7 @@ export function nodeDropTargetProps<T extends HTMLElement>({
       highlight(e.currentTarget, false);
       const id = e.dataTransfer.getData(NODE_DRAG_KEY);
       if (!id || id === targetNodeId) return;
-      await onMoveNode(id);
+      await onMoveNode(id).catch(() => {});
     },
   };
 }

@@ -2,11 +2,20 @@ import { Types } from "cicada_client";
 import { describe, expect, it } from "vitest";
 import { CREDENTIAL_ID_REENTRY_ERROR } from "./cicada";
 import { ENDPOINT_REENTRY_ERROR } from "./endpoint-reentry";
+import { kindModule } from "@/kinds/filesystem-provider";
 import {
+  type FilesystemProviderConfig,
   MAX_POLL_INTERVAL_SECS,
-  planFilesystemProviderSave,
+  planFilesystemProviderSave as plan,
   pollIntervalError,
 } from "./filesystem-provider";
+
+/** The plan as the page makes it: with the provider's kind module. */
+const planFilesystemProviderSave = (
+  provider: Types.FilesystemProviderRecord,
+  draft: Partial<FilesystemProviderConfig>,
+  superAdmin: boolean,
+) => plan(provider, draft, superAdmin, kindModule(provider.kind));
 
 describe("pollIntervalError", () => {
   it.each(["", 0, "0", 300, "300", MAX_POLL_INTERVAL_SECS])(

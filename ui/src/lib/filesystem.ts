@@ -55,16 +55,26 @@ export const CONTENT_MODE_DESCRIPTIONS: Record<ContentMode, string> = {
 export const RENDERED_SECRETS_WARNING =
   "Rendered files hold the resolved remote secrets: any secret of the listed environments (their ancestors' and their mappings' values included) can end up in them, and anyone who can read this filesystem can read them.";
 
-/** A draft node permission: three or four octal digits, the `0o`
+/** A draft node permission: at least three octal digits, the `0o`
  * prefix optional. */
-const PERM_REGEX = /^(?:0o)?[0-7]{3,4}$/;
+const PERM_REGEX = /^(?:0o)?[0-7]{3,}$/;
+
+/** The largest node permission Core takes (`MAX_PERM`): a file mode,
+ * the permission bits with setuid, setgid and sticky. */
+export const MAX_PERM = 0o7777;
 
 /** The inline error for an invalid draft permission (see the file /
- * folder Config). Empty (no change) and valid octals pass. */
-export const permError = (perm: string) =>
-  !perm || PERM_REGEX.test(perm)
-    ? undefined
-    : "Enter an octal permission like 0o644.";
+ * folder Config): not an octal, or above a file mode, refused as Core
+ * refuses it (`validate_perm`, the value in octal). Empty (no change)
+ * and valid octals pass. */
+export const permError = (perm: string) => {
+  if (!perm) return undefined;
+  if (!PERM_REGEX.test(perm)) return "Enter an octal permission like 0o644.";
+  const value = parsePerm(perm);
+  return value > MAX_PERM
+    ? `Invalid perm 0o${value.toString(8)}: a file mode is at most 0o${MAX_PERM.toString(8)}`
+    : undefined;
+};
 
 /** The numeric permission the API expects, parsed as octal. */
 export const parsePerm = (perm: string) => parseInt(perm.replace(/^0o/, ""), 8);

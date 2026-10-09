@@ -294,3 +294,26 @@ describe("planSecretProviderSave for Cicada providers", () => {
     expect(plan.error).toBe(ENDPOINT_REENTRY_ERROR);
   });
 });
+
+describe("planSecretProviderSave Vault settings", () => {
+  it("sends them as drafted, an empty one as the api's clear", () => {
+    expect(
+      planSecretProviderSave(provider({ namespace: "admin" }), {
+        namespace: "",
+        kv_mount: "teams/a",
+      }),
+    ).toEqual({
+      reentry: { required: false, satisfied: true },
+      update: { id: "secprov-1", namespace: "", kv_mount: "teams/a" },
+      moveKey: undefined,
+    });
+  });
+
+  it("refuses one Core refuses, sending nothing", () => {
+    const plan = planSecretProviderSave(provider(), { kv_mount: "teams/a/" });
+    expect(plan.error).toBe(
+      "Invalid Vault 'kv_mount': write it without surrounding slashes or whitespace",
+    );
+    expect(plan.update).toBeUndefined();
+  });
+});

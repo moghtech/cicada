@@ -1,5 +1,6 @@
 import { MantineProvider } from "@mantine/core";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { newQueryClient } from "@/lib/query-client";
+import { QueryClientProvider } from "@tanstack/react-query";
 import { act, render } from "@testing-library/react";
 import type { ReactNode } from "react";
 import {
@@ -41,8 +42,8 @@ export function installDomShims() {
 }
 
 /**
- * Renders `ui` as the app does (a fresh query client without
- * retries, Mantine in test mode: no transitions, no portals), at
+ * Renders `ui` as the app does (a fresh query client with the app's
+ * defaults, Mantine in test mode: no transitions, no portals), at
  * `at` on a router where `path` routes to it.
  *
  * The component's reads go through `cicada_client`, which the test
@@ -56,9 +57,7 @@ export function renderApp(
   ui: ReactNode,
   { path = "/", at = "/" }: { path?: string; at?: string } = {},
 ) {
-  const client = new QueryClient({
-    defaultOptions: { queries: { retry: false } },
-  });
+  const client = newQueryClient();
   let navigateTo: NavigateFunction | undefined;
   const CaptureNavigate = () => {
     navigateTo = useNavigate();

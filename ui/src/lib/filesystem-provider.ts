@@ -10,8 +10,7 @@ import {
   planConnection,
   reentryError,
 } from "@/lib/provider-save";
-import type { AuthMode } from "@/lib/kind-modules";
-import { kindModule } from "@/kinds/filesystem-provider";
+import type { AuthMode, KindAuthModes } from "@/lib/kind-modules";
 
 /** The largest filesystem provider poll interval the server takes,
  * in seconds (100 years): larger ones would put the poller's
@@ -64,6 +63,14 @@ export type FilesystemProviderSave = {
   moveKey?: Types.UpdateFilesystemProviderEncryptionKey;
 };
 
+/** What the planner needs of the provider's kind module
+ * (`kinds/filesystem-provider`, which the page hands over): its auth
+ * modes (the Cicada kind), and its endpoint rule. */
+export type FilesystemProviderKindRules = {
+  auth?: KindAuthModes;
+  endpointError: (endpoint: string, superAdmin: boolean) => string | null;
+};
+
 /** Whether the provider stores a credential Core sends to its
  * endpoint: an inline token, or a token file on the Core host. */
 export function filesystemProviderHoldsCredential(
@@ -83,7 +90,8 @@ export function filesystemProviderHoldsCredential(
  * credential in the same request does too, as on the server:
  * nothing stored is left to reach the new endpoint, and the one
  * request applies (or is refused) as a whole. Local path endpoints
- * are a super admin's (`superAdmin`), on git providers only.
+ * are a super admin's (`superAdmin`), on git providers only: the
+ * kind's rules (`kind`) decide.
  *
  * A Cicada provider always holds a credential (no clearing), takes
  * an http(s) endpoint only (never a local path, see
@@ -96,6 +104,7 @@ export function planFilesystemProviderSave(
   provider: Types.FilesystemProviderRecord,
   draft: Partial<FilesystemProviderConfig>,
   superAdmin: boolean,
+  kind: FilesystemProviderKindRules,
 ): FilesystemProviderSave {
   const {
     credential,
@@ -106,7 +115,7 @@ export function planFilesystemProviderSave(
     auth_mode,
     ...rest
   } = draft;
-  const module = kindModule(provider.kind);
+  const module = kind;
   const holdsCredential = filesystemProviderHoldsCredential(provider);
   const { auth, credentialIdChanged, changed, resend } = planConnection({
     rest,

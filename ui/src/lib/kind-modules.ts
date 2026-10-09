@@ -3,6 +3,21 @@
  * key create forms. */
 export type CredentialSource = "Database" | "File";
 
+/** Where a provider's credential lives, as the create forms offer
+ * it: a filesystem provider may also hold none (`None`: a git
+ * host's public repositories). */
+export type AnyCredentialSource = "None" | CredentialSource;
+
+/** The create forms' Credential Storage option labels (File's is the
+ * form's own: one file or several). */
+export const CREDENTIAL_SOURCE_LABELS: Record<
+  Exclude<AnyCredentialSource, "File">,
+  string
+> = {
+  None: "None (Public Repository)",
+  Database: "Encrypted on Database",
+};
+
 /** Create form descriptions of the credential sources, for the
  * providers whose inline credential is encrypted under any
  * encryption key (key providers word their own: they need a local
@@ -93,6 +108,39 @@ export function labelsFor(
 }
 
 type Validator<Values> = (value: string, values: Values) => string | null;
+
+/** The create form values the credential validators read. */
+type CredentialValues = {
+  credential_source: AnyCredentialSource;
+  auth_mode?: AuthMode;
+};
+
+/**
+ * The checks of a single value credential (secret and filesystem
+ * providers, a Cicada key provider): inline (`Database`) it is
+ * required, and for a kind with auth modes (`authOf` the values'
+ * kind) it must have the selected mode's form; from a file
+ * (`File`) the path is required. `None` takes neither.
+ */
+export function credentialValidators<Values extends CredentialValues>(
+  authOf: (values: Values) => KindAuthModes | undefined,
+): Record<"credential" | "token_path", Validator<Values>> {
+  return {
+    credential: (credential, values) =>
+      values.credential_source !== "Database"
+        ? null
+        : !credential
+          ? "Credential is required"
+          : (authOf(values)?.credentialError(
+              credential,
+              values.auth_mode ?? "ApiKey",
+            ) ?? null),
+    token_path: (token_path, values) =>
+      values.credential_source === "File" && !token_path?.trim()
+        ? "Credential file path is required"
+        : null,
+  };
+}
 
 /** Merge per-kind module validators, gated on their kind being
  * selected. A field shared by multiple kinds runs its selected

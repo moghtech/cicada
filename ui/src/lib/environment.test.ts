@@ -4,9 +4,9 @@ import {
   isInSubtree,
   listedAncestors,
   splitPath,
-  validateEnvironmentName,
   validateRemoteEnvironmentRef,
 } from "./environment";
+import { validateEnvironmentName } from "./names";
 
 describe("splitPath", () => {
   it("splits a root path into a leaf without ancestors", () => {

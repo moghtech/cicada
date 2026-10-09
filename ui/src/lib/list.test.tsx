@@ -169,6 +169,36 @@ describe("useListPage", () => {
     });
   });
 
+  it("holds the search to Core's 10 terms of 256 characters", () => {
+    const { result } = renderList();
+    // 12 terms, the first 300 characters long.
+    act(() =>
+      result.current.setSearch(`${"y".repeat(300)} a b c d e f g h i j k`),
+    );
+    // As typed: the input stops where Core would refuse the search.
+    expect(result.current.search).toBe(`${"y".repeat(256)} a b c d e f g h i `);
+    act(() => {
+      vi.advanceTimersByTime(DEBOUNCE_MS);
+    });
+    expect(result.current.params.terms).toEqual([
+      "y".repeat(256),
+      ..."abcdefghi".split(""),
+    ]);
+  });
+
+  it("sends a linked search within the caps too", () => {
+    // A search the page owns (the logs page's url) wasn't typed here:
+    // its request is held to the caps all the same.
+    const words = Array.from({ length: 12 }, (_, i) => `w${i}`);
+    const { result } = renderHook(() =>
+      useListPage({
+        tableKey: "test-table",
+        searchState: [words.join(" "), vi.fn()],
+      }),
+    );
+    expect(result.current.params.terms).toEqual(words.slice(0, 10));
+  });
+
   it("sends no terms with search: false", () => {
     const { result } = renderHook(() =>
       useListPage({ tableKey: "t", sortKeys: SORT_KEYS, search: false }),

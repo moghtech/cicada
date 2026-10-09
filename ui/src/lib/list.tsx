@@ -1,6 +1,7 @@
 import type { DataTableFeatures } from "mogh_ui";
 import { SortableHeader } from "mogh_ui";
 import { useDebouncedValue } from "@mantine/hooks";
+import { cappedSearchInput, searchTerms } from "./search";
 import type {
   ColumnDef,
   RowData,
@@ -99,10 +100,13 @@ export type SearchState = [string, (search: string) => void];
 
 export interface ListPage<S extends string> extends PagedList<S> {
   search: string;
+  /** Sets the search, held to Core's bounds (`cappedSearchInput`):
+   * typing past them stops. */
   setSearch: (search: string) => void;
   /** Spread into the `List*` request: `terms` are the debounced
-   * search split on whitespace (the server matches names
-   * containing every term). */
+   * search split on spaces (the server matches names containing
+   * every term), within Core's bounds (`searchTerms`: at most 10
+   * terms of 256 characters, a 400 past them). */
   params: PagedList<S>["params"] & { terms: string[] };
 }
 
@@ -211,12 +215,15 @@ export function useListPage<S extends string>({
   searchState?: SearchState;
 }): PagedList<S> | ListPage<S> {
   const ownSearch = useState("");
-  const [search, setSearch] = searchState ?? ownSearch;
-  const [debounced] = useDebouncedValue(search, 200);
-  const terms = useMemo(
-    () => debounced.split(" ").filter(Boolean),
-    [debounced],
+  const [search, setSearchValue] = searchState ?? ownSearch;
+  const setSearch = useCallback(
+    (search: string) => setSearchValue(cappedSearchInput(search)),
+    [setSearchValue],
   );
+  const [debounced] = useDebouncedValue(search, 200);
+  // Capped here too: a search the page owns (a linked url) wasn't
+  // typed through `setSearch`.
+  const terms = useMemo(() => searchTerms(debounced), [debounced]);
   const list = usePagedList({
     ...options,
     deps: withSearch ? [debounced, ...deps] : deps,

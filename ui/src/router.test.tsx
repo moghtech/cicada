@@ -20,7 +20,9 @@ const mocks = vi.hoisted(() => ({
   tokens: undefined as ReturnType<typeof fakeLoginTokens> | undefined,
 }));
 
-vi.mock("mogh_auth_client", () => ({
+vi.mock("mogh_auth_client", async (importOriginal) => ({
+  // The real module (isTokenRefusal, ...), with a fake store.
+  ...(await importOriginal<typeof import("mogh_auth_client")>()),
   get LOGIN_TOKENS() {
     return mocks.tokens;
   },
@@ -68,6 +70,9 @@ describe("RequireAuth", () => {
     [1, "Failed to fetch"],
     [429, "Too many attempts | Try again in 15s"],
     [502, "Request failed with status 502"],
+    // An auth gateway in front of Core (no `server` mark): its 401
+    // says nothing of Core's session.
+    [401, "Request failed with status 401"],
   ])(
     "retries rather than signing out while Core answers %i",
     async (status, error) => {
@@ -84,7 +89,12 @@ describe("RequireAuth", () => {
   it.each([401, 403])(
     "signs out when Core refuses the token (%i)",
     async (status) => {
-      mocks.getUser.mockRejectedValue({ status, result: { error: "Invalid" } });
+      // Core's own answer (`server`), as the client rejects with it.
+      mocks.getUser.mockRejectedValue({
+        status,
+        result: { error: "Invalid", trace: [] },
+        server: true,
+      });
       renderApp(`refused-${status}`);
       expect(await screen.findByText("login page")).toBeInTheDocument();
     },

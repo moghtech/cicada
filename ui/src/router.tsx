@@ -11,13 +11,12 @@ import { App } from "@/app";
 import {
   requestErrorMessage,
   useEndSessionOnRefusal,
-  useResetOnUserChange,
   useSendableJwt,
   useUser,
-  type RequestError,
 } from "./lib/hooks";
+import { MoghAuth } from "cicada_client";
 import { Center, Loader, Stack, Text } from "@mantine/core";
-import { useAuthState } from "mogh_ui";
+import { useAuthState, useResetOnUserChange } from "mogh_ui";
 import NotFound from "@/components/not-found";
 
 // Lazy import pages
@@ -188,13 +187,12 @@ export const RequireAuth = () => {
   }
 
   if (!user) {
-    const status = (error as RequestError | null)?.status;
-    // Any other failure (Core unreachable, which the client marks
-    // status 1, a proxy's 502 while Core restarts, the auth rate
-    // limit's 429) says nothing of the session: retried, rather than
-    // sent to the login page. A refusal is a previous token's, the
-    // current one is on its way.
-    if (error && status !== 401 && status !== 403) {
+    // Any failure but Core's own refusal (Core unreachable, which the
+    // client marks status 1, a proxy's 502 while Core restarts, an
+    // auth gateway's 401, the auth rate limit's 429) says nothing of
+    // the session: retried, rather than sent to the login page. A
+    // refusal is a previous token's, the current one is on its way.
+    if (error && !MoghAuth.isTokenRefusal(error, [401, 403])) {
       return (
         <Center mt="30vh">
           <Stack align="center" gap="xs">

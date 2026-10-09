@@ -13,6 +13,7 @@ import {
   reentryError,
 } from "@/lib/provider-save";
 import type { AuthMode } from "@/lib/kind-modules";
+import { vaultSettingsError } from "@/lib/vault";
 
 /** The secret provider page's config draft: the record plus the
  * write-only fields UpdateSecretProvider takes. */
@@ -106,7 +107,8 @@ export function planSecretProviderSave(
       fieldError:
         (auth && endpoint !== undefined && cicadaEndpointError(endpoint)) ||
         endpointUserinfoError(endpoint) ||
-        endpointUserinfoError(rest.auth_endpoint),
+        endpointUserinfoError(rest.auth_endpoint) ||
+        vaultSettingsError(rest),
       auth,
       credential,
     }) || reentryError(reentry);

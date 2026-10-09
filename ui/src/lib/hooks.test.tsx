@@ -9,20 +9,28 @@ import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { fakeLoginTokens } from "@/test/login-tokens";
 import {
+  awaitsKeyInitialization,
   errorTrace,
   forbiddenMessage,
-  loginTokens,
   requestErrorBody,
   requestErrorMessage,
-  useAccounts,
   useEndSessionOnRefusal,
   useNodeAncestors,
   useRead,
-  useResetOnUserChange,
+  useSelectorSearch,
   useSendableJwt,
   useUser,
+  useWrite,
   useWriteAny,
 } from "./hooks";
+import { newQueryClient } from "./query-client";
+// The account hooks are mogh_ui's now: still checked against the
+// app's store here, as the app relies on them.
+import {
+  setOnReauthenticationRequired,
+  useAccounts,
+  useResetOnUserChange,
+} from "mogh_ui";
 import { CICADA_BASE_URL } from "./base-url";
 import { sendableJwt, TRUSTED_FOR_MS } from "./session";
 
@@ -38,7 +46,9 @@ const mocks = vi.hoisted(() => ({
 vi.mock("@mantine/notifications", () => ({
   notifications: { show: vi.fn() },
 }));
-vi.mock("mogh_auth_client", () => ({
+vi.mock("mogh_auth_client", async (importOriginal) => ({
+  // The real module (isTokenRefusal, ...), with a fake store.
+  ...(await importOriginal<typeof import("mogh_auth_client")>()),
   get LOGIN_TOKENS() {
     return mocks.tokens;
   },
@@ -81,20 +91,6 @@ function clientJwt(n: number) {
   return (mocks.CicadaClient.mock.calls[n][1] as { params: { jwt: string } })
     .params.jwt;
 }
-
-describe("loginTokens", () => {
-  it("returns the auth client's tokens store", () => {
-    expect(loginTokens()).toBe(mocks.tokens);
-    expect(loginTokens().jwt()).toBe("test-jwt");
-  });
-
-  it("throws a clear error when the store is unset", () => {
-    mocks.tokens = undefined;
-    expect(() => loginTokens()).toThrow(
-      "MoghAuth.LOGIN_TOKENS is unset: localStorage is unavailable.",
-    );
-  });
-});
 
 describe("errorTrace", () => {
   it("drops the causes a rate limited error already carries", () => {
@@ -213,7 +209,11 @@ describe("useWriteAny", () => {
       params: { jwt: "test-jwt" },
     });
     expect(notifications.show).not.toHaveBeenCalled();
-    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    // Settled, the write is forgotten: its params and response don't
+    // stay in the mutation (C8-2).
+    await waitFor(() => expect(result.current.isIdle).toBe(true));
+    expect(result.current.data).toBeUndefined();
+    expect(result.current.variables).toBeUndefined();
   });
 
   it("keeps the write identity stable across renders", () => {
@@ -266,9 +266,10 @@ describe("useWriteAny", () => {
         result.current.write("DeleteSecret", { id: "s" }),
       ).rejects.toBe(error);
     });
+    // mogh_ui's message (it doubled the console pointer before).
     expect(notifications.show).toHaveBeenCalledWith({
       title: "Write request DeleteSecret failed",
-      message: "Unknown error. See console. | See console for details",
+      message: "Unknown error | See console for details",
       color: "red",
     });
     // Still reaches the caller's own handler.
@@ -285,7 +286,22 @@ describe("useWriteAny", () => {
     });
     expect(notifications.show).toHaveBeenCalledWith({
       title: "Write request DeleteSecret failed",
-      message: "Unknown error. See console. | See console for details",
+      message: "Unknown error | See console for details",
+      color: "red",
+    });
+  });
+
+  it("trims the error and its causes, as mogh_ui's requests notify", async () => {
+    mocks.write.mockRejectedValue({
+      result: { error: " no such key ", trace: ["", " key 'k' missing "] },
+    });
+    const { result } = renderHook(() => useWriteAny(), { wrapper });
+    await act(async () => {
+      await result.current.write("DeleteSecret", { id: "s" }).catch(() => {});
+    });
+    expect(notifications.show).toHaveBeenCalledWith({
+      title: "Write request DeleteSecret failed",
+      message: "No such key | Key 'k' missing | See console for details",
       color: "red",
     });
   });
@@ -322,7 +338,7 @@ describe("useSendableJwt", () => {
 
   it("drops the token once Core refused it, on any request", async () => {
     mocks.tokens = fakeLoginTokens("dropped-jwt");
-    mocks.read.mockRejectedValueOnce({ status: 401, result: {} });
+    mocks.read.mockRejectedValueOnce({ status: 401, result: {}, server: true });
     const { wrapper } = queryWrapper();
     const { result } = renderHook(
       () => ({ jwt: useSendableJwt(), read: useRead("GetCoreInfo", {}) }),
@@ -354,7 +370,8 @@ describe("useUser", () => {
     mocks.tokens = fakeLoginTokens("refused-jwt");
     mocks.getUser.mockRejectedValueOnce({
       status: 401,
-      result: { error: "Invalid client credentials" },
+      result: { error: "Invalid client credentials", trace: [] },
+      server: true,
     });
     const { client, wrapper } = queryWrapper();
     const { result } = renderHook(() => useUser(), { wrapper });
@@ -374,6 +391,39 @@ describe("useUser", () => {
     await waitFor(() => expect(result.current.data).toBeTruthy());
     expect(mocks.getUser).toHaveBeenCalledTimes(2);
     expect(clientJwt(1)).toBe("fresh-jwt");
+  });
+
+  it("refuses the token on Core's 401 only, not a proxy's", async () => {
+    // An auth gateway in front of Core: its 401 says nothing about
+    // the token (no `server` mark, see MoghAuth.isTokenRefusal).
+    mocks.tokens = fakeLoginTokens("gateway-jwt");
+    mocks.getUser.mockRejectedValueOnce({
+      status: 401,
+      result: { error: "Request failed with status 401", trace: [] },
+    });
+    const { wrapper } = queryWrapper();
+    const { result } = renderHook(() => useUser(), { wrapper });
+    await waitFor(() => expect(result.current.error).toBeTruthy());
+    expect(sendableJwt("gateway-jwt")).toBe(true);
+    expect(mocks.tokens.isRefused("gateway-jwt")).toBe(false);
+  });
+
+  it("stops on a refusal another user of the store saw", async () => {
+    // mogh_ui's queries (the auth api, the supporter) latch on the
+    // same store: their refusal stops the app's requests too.
+    mocks.tokens = fakeLoginTokens("shared-jwt");
+    mocks.getUser.mockResolvedValue({ id: "u", enabled: true });
+    const { client, wrapper } = queryWrapper();
+    const { result } = renderHook(
+      () => ({ jwt: useSendableJwt(), user: useUser() }),
+      { wrapper },
+    );
+    await waitFor(() => expect(result.current.user.data).toBeTruthy());
+    act(() => mocks.tokens!.refuse("shared-jwt"));
+    expect(result.current.jwt).toBe("");
+    expect(sendableJwt("shared-jwt")).toBe(false);
+    await act(() => client.invalidateQueries({ queryKey: ["GetUser"] }));
+    expect(mocks.getUser).toHaveBeenCalledTimes(1);
   });
 
   it("sends the token again after a failure which isn't auth", async () => {
@@ -442,7 +492,11 @@ describe("useEndSessionOnRefusal", () => {
     });
 
     // The token expires while the tab is in the background.
-    const refused = { status: 401, result: { error: "Invalid token" } };
+    const refused = {
+      status: 401,
+      result: { error: "Invalid token", trace: [] },
+      server: true,
+    };
     mocks.getUser.mockReset().mockRejectedValue(refused);
     mocks.read.mockReset().mockRejectedValue(refused);
     const now = performance.now();
@@ -466,13 +520,31 @@ describe("useEndSessionOnRefusal", () => {
 
   it("ends the session on a write's refusal too", async () => {
     mocks.tokens = fakeLoginTokens("write-refused-jwt");
-    mocks.write.mockRejectedValueOnce({ status: 401, result: {} });
+    mocks.write.mockRejectedValueOnce({
+      status: 401,
+      result: {},
+      server: true,
+    });
     const { wrapper } = queryWrapper();
     const { result } = renderHook(() => useWriteAny(), { wrapper });
     await act(() =>
       result.current.write("RestoreFilesystem", { id: "fs-1" }).catch(() => {}),
     );
     expect(sendableJwt("write-refused-jwt")).toBe(false);
+  });
+});
+
+describe("useSelectorSearch", () => {
+  it("sends Core's first 10 terms, each cut to 256 characters", () => {
+    const words = Array.from({ length: 11 }, (_, i) => `w${i}`);
+    const { result } = renderHook(() =>
+      useSelectorSearch(["x".repeat(300), ...words].join(" ")),
+    );
+    // The first render's debounced value is the search itself.
+    expect(result.current.terms).toEqual([
+      "x".repeat(256),
+      ...words.slice(0, 9),
+    ]);
   });
 });
 
@@ -541,5 +613,316 @@ describe("useResetOnUserChange", () => {
     renderHook(() => useResetOnUserChange(), { wrapper });
     act(() => mocks.tokens!.set("first-jwt"));
     expect(client.getQueryData(["GetLoginOptions"])).toEqual({ local: true });
+  });
+});
+
+describe("secret material in the query client (C8-2)", () => {
+  /** The app's query client and its provider. */
+  function appWrapper() {
+    const client = newQueryClient();
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    );
+    return { client, wrapper };
+  }
+
+  /** A promise and its resolve, for a write held in flight. */
+  function deferred<T>() {
+    let resolve!: (value: T) => void;
+    const promise = new Promise<T>((r) => (resolve = r));
+    return { promise, resolve };
+  }
+
+  it("lets go of a settled write's params and response", async () => {
+    mocks.write.mockResolvedValue({ id: "s1", data: "hunter2" });
+    const { client, wrapper } = appWrapper();
+    const seen = vi.fn();
+    const { result } = renderHook(
+      () => useWrite("UpdateSecretData", { onSuccess: seen }),
+      { wrapper },
+    );
+    await act(() => result.current.mutateAsync({ id: "s1", data: "hunter2" }));
+    // The caller had the response first.
+    expect(seen).toHaveBeenCalledWith(
+      { id: "s1", data: "hunter2" },
+      { id: "s1", data: "hunter2" },
+      undefined,
+      expect.anything(),
+    );
+    await waitFor(() =>
+      expect(client.getMutationCache().getAll()).toHaveLength(0),
+    );
+    expect(result.current.data).toBeUndefined();
+    expect(result.current.variables).toBeUndefined();
+  });
+
+  it("forgets a failed write too", async () => {
+    mocks.write.mockRejectedValue({ status: 400, result: { error: "no" } });
+    const { client, wrapper } = appWrapper();
+    const { result } = renderHook(() => useWrite("CreateSecret"), {
+      wrapper,
+    });
+    await act(() =>
+      result.current
+        .mutateAsync({ name: "A", environment: "e", data: "hunter2" })
+        .catch(() => {}),
+    );
+    await waitFor(() =>
+      expect(client.getMutationCache().getAll()).toHaveLength(0),
+    );
+    expect(result.current.variables).toBeUndefined();
+  });
+
+  it("keeps overlapping and following writes until they settle", async () => {
+    const first = deferred<unknown>();
+    const second = deferred<unknown>();
+    mocks.write
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(second.promise);
+    const { client, wrapper } = appWrapper();
+    const { result } = renderHook(() => useWriteAny(), { wrapper });
+    const mutations = () => client.getMutationCache().getAll();
+    let a!: Promise<unknown>;
+    let b!: Promise<unknown>;
+    act(() => {
+      a = result.current.write("RestoreFilesystem", { id: "fs-1" });
+      b = result.current.write("RestoreFilesystem", { id: "fs-2" });
+    });
+    await act(async () => {
+      first.resolve({ id: "fs-1", name: "one" });
+      await a;
+    });
+    // The first one is forgotten, the second still in flight and
+    // observed (the page's pending state holds).
+    await waitFor(() => expect(mutations()).toHaveLength(1));
+    expect(mutations()[0].state.status).toBe("pending");
+    await waitFor(() => expect(result.current.isPending).toBe(true));
+    await act(async () => {
+      second.resolve({ id: "fs-2", name: "two" });
+      await b;
+    });
+    await waitFor(() => expect(mutations()).toHaveLength(0));
+    await waitFor(() => expect(result.current.isIdle).toBe(true));
+
+    // One after the other (the archive's batches): the next one is
+    // observed from its start.
+    const fourth = deferred<unknown>();
+    mocks.write
+      .mockResolvedValueOnce({ id: "fs-3", name: "three" })
+      .mockReturnValueOnce(fourth.promise);
+    let d!: Promise<unknown>;
+    await act(async () => {
+      await result.current.write("RestoreFilesystem", { id: "fs-3" });
+      d = result.current.write("RestoreFilesystem", { id: "fs-4" });
+    });
+    await waitFor(() => expect(mutations()).toHaveLength(1));
+    expect(mutations()[0].state.variables).toEqual({
+      type: "RestoreFilesystem",
+      params: { id: "fs-4" },
+    });
+    await waitFor(() => expect(result.current.isPending).toBe(true));
+    await act(async () => {
+      fourth.resolve({ id: "fs-4", name: "four" });
+      await d;
+    });
+    await waitFor(() => expect(mutations()).toHaveLength(0));
+  });
+
+  it("drops a decrypted read once its viewer turns it off or goes", async () => {
+    mocks.read.mockImplementation(async (type) =>
+      type === "GetSecret" ? { id: "s1", data: "hunter2" } : { title: "C" },
+    );
+    const { client, wrapper } = appWrapper();
+    const { result, rerender, unmount } = renderHook(
+      ({ opened }) => ({
+        secret: useRead("GetSecret", { id: "s1" }, { enabled: opened }),
+        info: useRead("GetCoreInfo", {}, { enabled: opened }),
+      }),
+      { wrapper, initialProps: { opened: true } },
+    );
+    await waitFor(() => expect(result.current.secret.data).toBeTruthy());
+    await waitFor(() => expect(result.current.info.data).toBeTruthy());
+
+    rerender({ opened: false });
+    await waitFor(() =>
+      expect(client.getQueryData(["GetSecret", { id: "s1" }])).toBeUndefined(),
+    );
+    await waitFor(() => expect(result.current.secret.data).toBeUndefined());
+    // Not decrypted: kept for the next look.
+    expect(client.getQueryData(["GetCoreInfo", {}])).toEqual({ title: "C" });
+
+    // Shown again, then the viewer unmounts: gone at once.
+    rerender({ opened: true });
+    await waitFor(() => expect(result.current.secret.data).toBeTruthy());
+    unmount();
+    await waitFor(() =>
+      expect(
+        client.getQueryCache().find({ queryKey: ["GetSecret", { id: "s1" }] }),
+      ).toBeUndefined(),
+    );
+  });
+
+  /** A page reading a secret, with the session ending on refusal. */
+  function useSecretPage() {
+    useEndSessionOnRefusal();
+    return useRead("GetSecret", { id: "s1" });
+  }
+
+  it("drops the decrypted reads and writes when this tab's session is refused", async () => {
+    mocks.tokens = fakeLoginTokens("session-jwt");
+    mocks.read.mockResolvedValue({ id: "s1", data: "hunter2" });
+    const { client, wrapper } = appWrapper();
+    const { result } = renderHook(() => useSecretPage(), { wrapper });
+    await waitFor(() => expect(result.current.data).toBeTruthy());
+    // A write in flight holding a secret value.
+    client.getMutationCache().build(client, {}).state.variables = {
+      data: "hunter2",
+    };
+
+    act(() => mocks.tokens!.refuse("session-jwt"));
+    await waitFor(() => expect(result.current.data).toBeUndefined());
+    expect(client.getMutationCache().getAll()).toHaveLength(0);
+  });
+
+  it("keeps them when another token than this tab's is refused", async () => {
+    mocks.tokens = fakeLoginTokens("session-jwt");
+    mocks.read.mockResolvedValue({ id: "s1", data: "hunter2" });
+    const { wrapper } = appWrapper();
+    const { result } = renderHook(() => useSecretPage(), { wrapper });
+    await waitFor(() => expect(result.current.data).toBeTruthy());
+
+    act(() => mocks.tokens!.refuse("another-jwt"));
+    await act(async () => {});
+    expect(result.current.data).toEqual({ id: "s1", data: "hunter2" });
+  });
+});
+
+describe("awaitsKeyInitialization", () => {
+  const refusal = (status: number, error: string, trace: string[] = []) => ({
+    status,
+    result: { error, trace },
+  });
+
+  it("is Core's 409 for contents under a key awaiting initialization", () => {
+    expect(
+      awaitsKeyInitialization(
+        refusal(
+          409,
+          "Encryption key 'k' awaits initialization: the contents of file 'a' cannot be read until it is initialized",
+          ["Encryption key not initialized"],
+        ),
+      ),
+    ).toBe(true);
+    // By its cause alone.
+    expect(
+      awaitsKeyInitialization(
+        refusal(409, "Conflict", ["Encryption key not initialized"]),
+      ),
+    ).toBe(true);
+  });
+
+  it("is no other failure", () => {
+    expect(
+      awaitsKeyInitialization(
+        refusal(409, "The node changed concurrently, retry"),
+      ),
+    ).toBe(false);
+    expect(
+      awaitsKeyInitialization(
+        refusal(503, "Encryption key 'k' awaits initialization"),
+      ),
+    ).toBe(false);
+    expect(awaitsKeyInitialization(undefined)).toBe(false);
+    expect(awaitsKeyInitialization(new Error("network"))).toBe(false);
+  });
+});
+
+describe("write hooks on a refusal for an old login", () => {
+  /** Core's refusal of a write it gates behind a recent login (D16),
+   * from a session logged in too long ago. */
+  const REAUTH = {
+    status: 403,
+    result: {
+      error:
+        "Reauthentication required: log in again to continue, this needs a login within the last 15 minutes",
+      trace: [],
+    },
+  };
+
+  /** What happens once the user was told (by default, to the login
+   * page and back). */
+  const loginAgain = vi.fn();
+  beforeEach(() => setOnReauthenticationRequired(loginAgain));
+
+  it("useWrite takes the user to log in again, as no failure", async () => {
+    mocks.write.mockRejectedValue(REAUTH);
+    const onError = vi.fn();
+    const { wrapper } = queryWrapper();
+    const { result } = renderHook(
+      () => useWrite("CreateOnboardingKey", { onError }),
+      { wrapper },
+    );
+    await act(async () => {
+      await expect(
+        result.current.mutateAsync({ name: "fleet", enabled: true }),
+      ).rejects.toBe(REAUTH);
+    });
+    // mogh_ui's prompt, not "Write request ... failed".
+    expect(notifications.show).toHaveBeenCalledTimes(1);
+    expect(notifications.show).toHaveBeenCalledWith(
+      expect.objectContaining({
+        title: "Log in again to continue",
+        color: "yellow",
+      }),
+    );
+    expect(loginAgain).toHaveBeenCalledTimes(1);
+    // A failure's own handling (eg. a page's 403 lock) does not run.
+    expect(onError).not.toHaveBeenCalled();
+  });
+
+  it("useWriteAny likewise", async () => {
+    mocks.write.mockRejectedValue(REAUTH);
+    const onError = vi.fn();
+    const { wrapper } = queryWrapper();
+    const { result } = renderHook(() => useWriteAny({ onError }), {
+      wrapper,
+    });
+    await act(async () => {
+      await expect(
+        result.current.write("CreateRecoveryKey", { device: "d1" }),
+      ).rejects.toBe(REAUTH);
+    });
+    expect(notifications.show).toHaveBeenCalledTimes(1);
+    expect(notifications.show).toHaveBeenCalledWith(
+      expect.objectContaining({ title: "Log in again to continue" }),
+    );
+    expect(loginAgain).toHaveBeenCalledTimes(1);
+    expect(onError).not.toHaveBeenCalled();
+  });
+
+  it("notifies any other 403 as the write's failure", async () => {
+    const forbidden = {
+      status: 403,
+      result: { error: "Only a super admin can do that", trace: [] },
+    };
+    mocks.write.mockRejectedValue(forbidden);
+    const onError = vi.fn();
+    const { wrapper } = queryWrapper();
+    const { result } = renderHook(
+      () => useWrite("CreateOnboardingKey", { onError }),
+      { wrapper },
+    );
+    await act(async () => {
+      await expect(
+        result.current.mutateAsync({ name: "fleet", enabled: true }),
+      ).rejects.toBe(forbidden);
+    });
+    expect(notifications.show).toHaveBeenCalledWith(
+      expect.objectContaining({
+        title: "Write request CreateOnboardingKey failed",
+      }),
+    );
+    expect(loginAgain).not.toHaveBeenCalled();
+    expect(onError).toHaveBeenCalledTimes(1);
   });
 });

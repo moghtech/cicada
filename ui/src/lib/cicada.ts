@@ -1,8 +1,4 @@
-import {
-  authModeOf,
-  type AuthMode,
-  type KindAuthModes,
-} from "@/lib/kind-modules";
+import { authModeOf, type AuthMode } from "@/lib/kind-modules";
 import { endpointUserinfoError } from "@/lib/endpoint-reentry";
 import { ED25519_SPKI_PREFIX, X25519_SPKI_PREFIX } from "@/lib/signing-key";
 
@@ -163,25 +159,107 @@ export function signingKeyError(value: string): string | null {
   return isPkcs8(body, ED25519_PKCS8_KEY_HEADER) ? null : SIGNING_KEY_FORMAT;
 }
 
+/** Core's refusal of a chosen onboarding private key it does not take
+ * (`INVALID_CHOSEN_KEY`), word for word: the forms it takes, never
+ * the value. */
 const ONBOARDING_KEY_FORMAT =
-  "Not an Ed25519 private key: paste a base64 PKCS#8 or PEM private key (openssl genpkey -algorithm ed25519), or a raw key of 32 characters or fewer";
+  "Invalid onboarding private key: give an Ed25519 private key as PKCS#8 (PEM or base64 DER) or exactly 32 raw bytes, or leave it empty to have one generated";
 
 const ONBOARDING_PUBLIC_KEY =
   "This is a public key: paste the private key devices onboard with";
 
-/** The validation error of a pre-existing onboarding private key,
- * in the forms Core takes: a raw key of 32 characters or fewer
- * (bytes, as typed), used as the key itself like the `O_…_O` keys
- * Core generates, or an Ed25519 private key (base64 PKCS#8 der, or
- * PEM). Empty is fine: Core generates the key. */
+/** What starts like a relative or home path, also with backslashes. */
+const PATH_STARTS = ["./", "../", "~/", ".\\", "..\\", "~\\"];
+
+/** What ends like a key file. */
+const KEY_FILE_ENDINGS = [".key", ".pem", ".der", ".pk8", ".p8", ".priv"];
+
+/** `text` with only its ASCII letters lowercased, as Rust's
+ * `eq_ignore_ascii_case` compares (`toLowerCase` also folds other
+ * letters, such as the Kelvin sign, onto ASCII ones). */
+function asciiLowercase(text: string): string {
+  return text.replace(/[A-Z]/g, (c) => c.toLowerCase());
+}
+
+const BASE64_SYMBOLS =
+  "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/** Whether `text` is base64 as mogh_pki decodes it (data_encoding's
+ * `BASE64`): the standard alphabet, padded to a multiple of 4, no
+ * whitespace, and the unused bits of the last symbol zero (`atob`
+ * lets each of these pass). */
+function isStrictBase64(text: string): boolean {
+  if (
+    text.length % 4 !== 0 ||
+    !/^[A-Za-z0-9+/]*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(text)
+  ) {
+    return false;
+  }
+  const padding = text.endsWith("==") ? 2 : text.endsWith("=") ? 1 : 0;
+  if (!padding) return true;
+  // Before two `=` a symbol holds 4 unused bits, before one `=` 2.
+  const last = BASE64_SYMBOLS.indexOf(text[text.length - padding - 1]);
+  return (last & (padding === 2 ? 0x0f : 0x03)) === 0;
+}
+
+/** Whether a private key given inline reads as the path of a key
+ * file, mogh_pki's `looks_like_a_path`, which Core refuses a chosen
+ * onboarding key for: taken for raw bytes, the path would be the key
+ * itself (Core reads no key file for it). By the text alone:
+ * - the `file:` prefix, in any case;
+ * - what starts like a path: `./`, `../`, `~/` (or with `\`), a
+ *   drive (`C:\`), or `/`, excused where the rest reads as random
+ *   base64 (an uppercase letter, a lowercase letter and a digit in
+ *   it), as one in 64 raw keys `openssl rand -base64 24` prints
+ *   starts;
+ * - what ends like a key file: `.key`, `.pem`, `.der`, `.pk8`, `.p8`,
+ *   `.priv`.
+ *
+ * No PKCS#8 key is any of these. */
+export function looksLikeAPath(privateKey: string): boolean {
+  const spec = privateKey.trim();
+  const lower = asciiLowercase(spec);
+  const drive = /^[A-Za-z]:[\\/]/.test(spec);
+  const ending = KEY_FILE_ENDINGS.some(
+    (end) => lower.length > end.length && lower.endsWith(end),
+  );
+  const random = () =>
+    isStrictBase64(spec) &&
+    /[A-Z]/.test(spec) &&
+    /[a-z]/.test(spec) &&
+    /[0-9]/.test(spec);
+  return (
+    lower.startsWith("file:") ||
+    PATH_STARTS.some((start) => spec.startsWith(start)) ||
+    drive ||
+    ending ||
+    (spec.startsWith("/") && !random())
+  );
+}
+
+/** The validation error of a chosen onboarding private key, refusing
+ * what Core's CreateOnboardingKey refuses (mogh_pki's
+ * `from_inline_key`) with Core's words: an Ed25519 private key as
+ * PKCS#8 (PEM, or base64 DER: surrounding whitespace ignored), or
+ * exactly 32 raw bytes (as typed, measured in bytes), used as the key
+ * itself like the `O_…_O` keys Core generates. A shorter raw value
+ * would be zero padded into the key, so `prod` would be a key anyone
+ * can guess; a value reading as a key file's path ([looksLikeAPath])
+ * is refused whatever its length. Empty is fine: Core generates the
+ * key. */
 export function onboardingPrivateKeyError(value: string): string | null {
   const trimmed = value.trim();
   if (!trimmed) return null;
-  if (
-    !trimmed.startsWith("-----BEGIN") &&
-    new TextEncoder().encode(value).length <= 32
-  ) {
-    return null;
+  // Core's order: a PEM is parsed as one; then a path is refused,
+  // and a raw key is told apart from base64 DER by its length.
+  if (!trimmed.startsWith("-----BEGIN")) {
+    if (looksLikeAPath(value)) return ONBOARDING_KEY_FORMAT;
+    const bytes = new TextEncoder().encode(value);
+    if (bytes.length < 32) return ONBOARDING_KEY_FORMAT;
+    if (bytes.length === 32) {
+      // The all-zero key is everybody's.
+      return bytes.every((byte) => byte === 0) ? ONBOARDING_KEY_FORMAT : null;
+    }
   }
   const parsed = privateKeyBody(trimmed);
   if ("error" in parsed) {
@@ -213,19 +291,6 @@ export function onboardingPrivateKeyValue(value: string): string {
   if (!trimmed.startsWith("-----BEGIN ")) return value;
   const parsed = privateKeyBody(trimmed);
   return "body" in parsed ? parsed.body : value;
-}
-
-/** Whether a `credential_id` input holds what looks like a secret:
- * an api secret (`S_…_S`, or the whole key with it), a PEM block or
- * a signing key's private key (an X25519 one too), pasted into the
- * wrong field. Such a value never reaches a
- * persisted draft, whatever the kind. */
-export function looksLikeSecret(value: string | null | undefined): boolean {
-  const trimmed = value?.trim() ?? "";
-  if (!trimmed) return false;
-  if (/^S_|:S_|_KS_|-----BEGIN /.test(trimmed)) return true;
-  const error = signingKeyError(trimmed);
-  return error === null || error === X25519_KEY;
 }
 
 /** The validation error of an inline Cicada credential in `mode`. */
@@ -297,37 +362,6 @@ export function httpEndpointWarning(
  * mode. */
 export const CREDENTIAL_ID_REENTRY_ERROR =
   "Changing 'credential_id' (the remote api key, or the auth mode) needs the credential again in the same request (the stored one belongs to the old key): send 'credential', or as a super admin the credential file path";
-
-/** The auth modes of both Cicada provider kinds. */
-export const CICADA_AUTH: KindAuthModes = {
-  descriptions: {
-    ApiKey:
-      "Authenticate as the remote user with one of its API keys (its Profile on the remote Core). Core exchanges the key for short-lived API tokens.",
-    SigningKey:
-      "Authenticate as the remote user with one of its signing keys (its Profile on the remote Core): every request is signed, and nothing reusable leaves this Core. The remote Core must be configured with this endpoint's address (its host, or one of its extra_hosts), and both Cores' clocks must agree (run NTP).",
-  },
-  labels: {
-    ApiKey: {
-      credentialId: {
-        label: "API Key",
-        placeholder: "K_…_K",
-        description:
-          "The remote user's API key; its secret is the credential. Only the token exchange ever sees the secret.",
-      },
-      credential: "API Secret",
-      credentialPlaceholder: "S_…_S",
-      tokenPath: "API Secret File Path",
-      tokenPathPlaceholder: "Path to the API secret file on the Core host",
-    },
-    SigningKey: {
-      credential: "Signing Key (Private Key)",
-      credentialPlaceholder: "MC4CAQAw… or -----BEGIN PRIVATE KEY-----",
-      tokenPath: "Signing Key File Path",
-      tokenPathPlaceholder: "/etc/cicada/remote.key",
-    },
-  },
-  credentialError: cicadaCredentialError,
-};
 
 /** What a Cicada provider's config draft does to its auth: the
  * mode it leaves, and the `credential_id` to send. */
