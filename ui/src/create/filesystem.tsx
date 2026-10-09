@@ -25,6 +25,7 @@ import { notifications } from "@mantine/notifications";
 import { Types } from "cicada_client";
 import { Plus } from "lucide-react";
 import { useRef, useState } from "react";
+import { validateFilesystemName } from "@/lib/names";
 
 /** Where the filesystem's files come from: hand-managed through
  * the API, or populated from a filesystem provider (a git
@@ -51,33 +52,6 @@ const EMPTY_DRAFT = {
 };
 
 type FilesystemDraft = typeof EMPTY_DRAFT;
-
-/** The characters Core refuses in a filesystem name: they separate
- * mount specs (`;`), their parameters (`|`), hook selectors and list
- * values (`,`), and start the query of a `cicada://` path (`?`).
- * Core refuses line breaks too, which a text input cannot hold. */
-export const FILESYSTEM_NAME_RESERVED = [",", "|", ";", "?"];
-
-/**
- * Core's filesystem name rule, the mount directory's single path
- * component: trimmed, not empty, not `.` / `..`, without `/`, NUL or
- * a {@link FILESYSTEM_NAME_RESERVED} separator. Returns the error
- * message to show, or null when the name is valid.
- */
-export function validateFilesystemName(name: string): string | null {
-  const trimmed = name.trim();
-  if (!trimmed) return "Name cannot be empty";
-  if (trimmed === "." || trimmed === "..") {
-    return "Name cannot be '.' or '..'";
-  }
-  if (trimmed.includes("/")) return "Name cannot contain '/'";
-  if (trimmed.includes("\0")) return "Name cannot contain NUL characters";
-  const reserved = FILESYSTEM_NAME_RESERVED.find((c) => trimmed.includes(c));
-  if (reserved) {
-    return `Name cannot contain '${reserved}' (${FILESYSTEM_NAME_RESERVED.join(" ")} separate mount specs)`;
-  }
-  return null;
-}
 
 export default function CreateFilesystem() {
   return (

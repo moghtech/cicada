@@ -1,17 +1,9 @@
-import { TablePagination } from "@/components/pagination";
-import { keepPreviousData } from "@tanstack/react-query";
-import BatchDelete from "@/components/batch-delete";
-import {
-  DataTable,
-  EnableSwitch,
-  SearchInput,
-  SortableHeader,
-  Page,
-} from "mogh_ui";
-import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
+import { ListToolbar, useEntityList } from "@/components/entity-list";
+import { DataTable, EnableSwitch, SortableHeader, Page } from "mogh_ui";
+import { useInvalidate, useSetTitle, useWrite } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
-import { timestampColumns, useListPage } from "@/lib/list";
-import { Badge, Group, Text } from "@mantine/core";
+import { timestampColumns } from "@/lib/list";
+import { Badge, Text } from "@mantine/core";
 import { Types } from "cicada_client";
 import { notifications } from "@mantine/notifications";
 import { useMemo } from "react";
@@ -24,33 +16,16 @@ export default function DevicesPage() {
   useSetTitle("Devices");
 
   const inv = useInvalidate();
-  const {
-    search,
-    setSearch,
-    page,
-    setPage,
-    params,
-    tableSortProps,
-    setSelected,
-    selectedIds,
-    selectOptions,
-  } = useListPage({
+  const list = useEntityList({
+    list: "ListDevices",
     tableKey: "devices-table-v2",
     sortKeys: Object.values(Types.DeviceSortBy),
+    batchDelete: "BatchDeleteDevices",
+    noun: { singular: "Device" },
+    archives: false,
+    invalidate: ["ListGroups"],
   });
-  const { data } = useRead("ListDevices", params, {
-    placeholderData: keepPreviousData,
-  });
-  const { mutateAsync: batchDelete } = useWrite("BatchDeleteDevices", {
-    onSuccess: (deleted) => {
-      notifications.show({
-        message: `Deleted ${deleted.length} device${deleted.length === 1 ? "" : "s"}.`,
-        color: "green",
-      });
-      inv(["ListDevices"], ["ListGroups"]);
-      setSelected({});
-    },
-  });
+  const { table } = list;
   const { mutate: updateDevice } = useWrite("UpdateDevice", {
     onSuccess: (device) => {
       notifications.show({
@@ -66,10 +41,7 @@ export default function DevicesPage() {
   const Table = useMemo(
     () => (
       <DataTable
-        tableKey="devices-table-v2"
-        data={data ?? []}
-        {...tableSortProps}
-        selectOptions={selectOptions}
+        {...table}
         columns={[
           {
             header: ({ column }) => (
@@ -163,22 +135,11 @@ export default function DevicesPage() {
         ]}
       />
     ),
-    [data, selectOptions, tableSortProps],
+    [table],
   );
   return (
     <Page title="Devices" icon={ICONS.Device}>
-      <Group>
-        <CreateDevice />
-        <BatchDelete
-          entity="Device"
-          items={data}
-          selectedIds={selectedIds}
-          onDelete={(ids) => batchDelete({ ids })}
-        />
-        <SearchInput value={search} onSearch={setSearch} />
-
-        <TablePagination page={page} setPage={setPage} count={data?.length} />
-      </Group>
+      <ListToolbar list={list} create={<CreateDevice />} />
       {Table}
     </Page>
   );

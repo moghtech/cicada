@@ -3,7 +3,7 @@ import CreateDraftPopover, {
   DraftFormHeader,
 } from "@/components/create-draft-popover";
 import { useInvalidate, useUser, useWrite } from "@/lib/hooks";
-import { endpointWithoutUserinfo } from "@/lib/endpoint-reentry";
+import { providerDraft } from "@/lib/provider-draft";
 import {
   CreateSecretProviderValues,
   CredentialSource,
@@ -26,14 +26,13 @@ import { Plus } from "lucide-react";
 import { useState } from "react";
 import {
   CREDENTIAL_SOURCE_DESCRIPTIONS,
+  credentialValidators,
   labelsFor,
   type AuthMode,
 } from "@/lib/kind-modules";
-import {
-  apiKeyIdError,
-  httpEndpointWarning,
-  looksLikeSecret,
-} from "@/lib/cicada";
+import { httpEndpointWarning } from "@/lib/cicada";
+import { plainNameError } from "@/lib/names";
+import { VAULT_SETTING_FIELDS, vaultSettings } from "@/lib/vault";
 
 const EMPTY_DRAFT: CreateSecretProviderValues = {
   name: "",
@@ -42,12 +41,34 @@ const EMPTY_DRAFT: CreateSecretProviderValues = {
   endpoint: "",
   auth_endpoint: "",
   credential_id: "",
+  namespace: "",
+  kv_mount: "",
+  approle_mount: "",
   auth_mode: "ApiKey",
   credential_source: "Database",
   credential: "",
   encryption_key: "",
   token_path: "",
 };
+
+/** What the draft keeps (see [providerDraft]): never the credential,
+ * nor a credential id but a Cicada api key id. */
+const DRAFT_FIELDS = {
+  keep: [
+    "name",
+    "kind",
+    "cache_ttl_secs",
+    "namespace",
+    "kv_mount",
+    "approle_mount",
+    "auth_mode",
+    "credential_source",
+    "encryption_key",
+    "token_path",
+  ],
+  endpoints: ["endpoint", "auth_endpoint"],
+  cicadaKind: Types.SecretProviderKind.Cicada,
+} as const;
 
 export default function CreateSecretProvider() {
   // The credential itself is never persisted (see the form).
@@ -99,51 +120,28 @@ function CreateSecretProviderForm({
     mode: "uncontrolled",
     initialValues: { ...EMPTY_DRAFT, ...draft },
     validate: {
-      name: (name) => (name.length ? null : "Name cannot be empty"),
+      name: plainNameError,
       kind: (kind: string) =>
         Object.values(Types.SecretProviderKind).includes(
           kind as Types.SecretProviderKind,
         )
           ? null
           : "Invalid secret provider kind",
-      // Required, then (kinds with auth modes) the credential's form
-      // for the selected mode. The kind is read from the values: the
-      // validators are fixed at the first render.
-      credential: (credential, values) =>
-        values.credential_source !== "Database"
-          ? null
-          : !credential
-            ? "Credential is required"
-            : (KIND_MODULES[values.kind]?.auth?.credentialError(
-                credential,
-                values.auth_mode ?? "ApiKey",
-              ) ?? null),
-      token_path: (token_path, values) =>
-        values.credential_source === "File" && !token_path?.trim()
-          ? "Credential file path is required"
-          : null,
+      ...credentialValidators<CreateSecretProviderValues>(
+        (values) => KIND_MODULES[values.kind]?.auth,
+      ),
       ...kindValidators(),
     },
     // Shown as typed: the Cicada endpoint / key / credential checks
-    // otherwise only grey out the submit.
-    validateInputOnChange: ["endpoint", "credential_id", "credential"],
-    // The plaintext credential never reaches localStorage, nor does
-    // a credential pasted into an endpoint url, a secret mis-pasted
-    // as the credential id (whatever the kind), or anything but an
-    // api key id as the Cicada API key.
+    // and the Vault settings otherwise only grey out the submit.
+    validateInputOnChange: [
+      "endpoint",
+      "credential_id",
+      "credential",
+      ...VAULT_SETTING_FIELDS,
+    ],
     onValuesChange: (values) =>
-      setDraft({
-        ...values,
-        endpoint: endpointWithoutUserinfo(values.endpoint),
-        auth_endpoint: endpointWithoutUserinfo(values.auth_endpoint),
-        credential: "",
-        credential_id:
-          looksLikeSecret(values.credential_id) ||
-          (values.kind === Types.SecretProviderKind.Cicada &&
-            apiKeyIdError(values.credential_id))
-            ? ""
-            : values.credential_id,
-      }),
+      setDraft(providerDraft(values, EMPTY_DRAFT, DRAFT_FIELDS)),
   });
   const clear = () => {
     form.setValues(EMPTY_DRAFT);
@@ -189,6 +187,12 @@ function CreateSecretProviderForm({
                 values.auth_mode !== "SigningKey"
                   ? values.credential_id.trim() || undefined
                   : undefined,
+              // Vault only (Core refuses them on any other kind, an
+              // empty one included); empty is unset.
+              ...vaultSettings(
+                values.kind === Types.SecretProviderKind.Vault,
+                values,
+              ),
               credential:
                 values.credential_source === "Database"
                   ? values.credential

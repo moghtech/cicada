@@ -1,8 +1,7 @@
-import RevealOnce from "@/components/reveal-once";
 import CreateDraftPopover, {
   DraftFormHeader,
 } from "@/components/create-draft-popover";
-import { fmtUpperCamelcase } from "mogh_ui";
+import { fmtUpperCamelcase, RevealOnce } from "mogh_ui";
 import { useInvalidate, useRead, useUser, useWrite } from "@/lib/hooks";
 import { DISK_PATH_SUPER_ADMIN } from "@/lib/host-paths";
 import {
@@ -11,14 +10,16 @@ import {
   kindInitialValues,
   kindValidators,
   providerModule,
+  type KeyProviderSettings,
 } from "@/kinds/encryption-key";
 import ResourceSelector from "@/components/resource-selector";
-import { Button, Select, Stack, TextInput } from "@mantine/core";
+import { Button, PasswordInput, Select, Stack, TextInput } from "@mantine/core";
 import { useForm } from "@mantine/form";
 import { notifications } from "@mantine/notifications";
 import { Types } from "cicada_client";
 import { Plus } from "lucide-react";
 import { useState } from "react";
+import { plainNameError } from "@/lib/names";
 
 const EMPTY_DRAFT: CreateEncryptionKeyValues = {
   name: "",
@@ -36,6 +37,8 @@ const EMPTY_DRAFT: CreateEncryptionKeyValues = {
 type ProviderLock = {
   provider: string;
   providerKind: Types.KeyProviderKind;
+  /** The settings its kind's validators read (a Vault KV mount). */
+  settings: KeyProviderSettings;
 };
 
 /** The form values a lock pins. */
@@ -55,6 +58,7 @@ export default function CreateEncryptionKey({
   const lock: ProviderLock | undefined = provider && {
     provider: provider.id,
     providerKind: provider.kind,
+    settings: { kv_mount: provider.kv_mount },
   };
   // A provider page's draft is its own, so it never carries another
   // provider's kind specific fields. v4: the remote kinds collapsed
@@ -119,12 +123,15 @@ function CreateEncryptionKeyForm({
   // before switching to a local kind must not gate the form.
   const moduleKind = external ? providerKind : undefined;
   const KindModule = providerModule(moduleKind);
-  const moduleValidators = kindValidators(moduleKind);
+  const moduleValidators = kindValidators(
+    moduleKind,
+    lock?.settings ?? { kv_mount: providerRead?.kv_mount },
+  );
   const form = useForm<CreateEncryptionKeyValues>({
     mode: "uncontrolled",
     initialValues: { ...EMPTY_DRAFT, ...draft, ...lockedValues(lock) },
     validate: {
-      name: (name) => (name.length ? null : "Name cannot be empty"),
+      name: plainNameError,
       kind: (kind: string) =>
         Object.values(Types.EncryptionKeyKind).includes(
           kind as Types.EncryptionKeyKind,
@@ -184,6 +191,7 @@ function CreateEncryptionKeyForm({
   if (created?.key) {
     return (
       <RevealOnce
+        confirmSaved
         message="Save the encryption key. It cannot be retrieved again later."
         values={[{ label: "Key", value: created.key, monospace: true }]}
         onDone={close}
@@ -299,7 +307,9 @@ function CreateEncryptionKeyForm({
       )}
       {KindModule?.Fields && <KindModule.Fields form={form} />}
       {!KindModule?.hideKeyInput && (
-        <TextInput
+        // Master key material: masked as typed, like the onboarding
+        // key's and InitializeEncryptionKey's.
+        <PasswordInput
           {...form.getInputProps("key")}
           label="Pre-existing Key (Optional)"
           placeholder="Enter encryption key"

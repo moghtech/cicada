@@ -1,4 +1,5 @@
 import { useRead } from "@/lib/hooks";
+import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { installDomShims, renderApp } from "@/test/render";
 import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
@@ -11,7 +12,9 @@ const mocks = vi.hoisted(() => ({
 }));
 
 // mogh_ui's `useManageAuth` posts through the auth client.
-vi.mock("mogh_auth_client", async () => ({
+vi.mock("mogh_auth_client", async (importOriginal) => ({
+  // The real module (isTokenRefusal, ...), with a fake store.
+  ...(await importOriginal<typeof import("mogh_auth_client")>()),
   LOGIN_TOKENS: (await import("@/test/login-tokens")).fakeLoginTokens(),
   MoghAuthClient: () => ({ manage: mocks.manage }),
   isReauthenticationRequired: () => false,
@@ -76,6 +79,39 @@ describe("CreateApiKey", () => {
         mocks.read.mock.calls.filter(([type]) => type === "GetCounts"),
       ).toHaveLength(2),
     );
+  });
+});
+
+describe("CreateApiKey secret", () => {
+  it("is shown from the form's state only: the mutation lets go of it", async () => {
+    mocks.read.mockResolvedValue({ title: "Cicada" });
+    mocks.manage.mockResolvedValue({ key: "K_a_K", secret: "S_b_S" });
+    let client: QueryClient | undefined;
+    function Probe() {
+      client = useQueryClient();
+      return null;
+    }
+    renderApp(
+      <>
+        <Probe />
+        <CreateApiKey />
+      </>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Create Api Key" }));
+    fireEvent.change(await screen.findByLabelText(/^Name/), {
+      target: { value: "ci" },
+    });
+    const submit = screen
+      .getAllByRole("button", { name: "Create Api Key" })
+      .at(-1)!;
+    await waitFor(() => expect(submit).toBeEnabled());
+    fireEvent.click(submit);
+    expect(await screen.findByDisplayValue("S_b_S")).toBeInTheDocument();
+    await waitFor(() =>
+      expect(client!.getMutationCache().getAll()).toHaveLength(0),
+    );
+    // Still shown.
+    expect(screen.getByDisplayValue("S_b_S")).toBeInTheDocument();
   });
 });
 

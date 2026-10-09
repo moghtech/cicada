@@ -2,31 +2,28 @@ import CreateDraftPopover, {
   DraftFormHeader,
 } from "@/components/create-draft-popover";
 import { useInvalidate, useUser, useWrite } from "@/lib/hooks";
-import { endpointWithoutUserinfo } from "@/lib/endpoint-reentry";
-import { hostFileOption, hostPathDescription } from "@/lib/host-paths";
 import {
   MAX_POLL_INTERVAL_SECS,
   pollIntervalError,
 } from "@/lib/filesystem-provider";
-import { labelsFor } from "@/lib/kind-modules";
-import { apiKeyIdError, httpEndpointWarning } from "@/lib/cicada";
+import { credentialValidators, labelsFor } from "@/lib/kind-modules";
+import { httpEndpointWarning } from "@/lib/cicada";
+import { providerDraft } from "@/lib/provider-draft";
 import {
   type CreateFilesystemProviderValues,
-  endpointDescription,
+  EndpointField,
   FS_CREDENTIAL_SOURCE_DESCRIPTIONS,
   type FsCredentialSource,
   KIND_MODULES,
   kindLabel,
+  kindModule,
   kindValidators,
 } from "@/kinds/filesystem-provider";
-import AuthModeSelect from "@/components/auth-mode-select";
 import ResourceSelector from "@/components/resource-selector";
 import {
-  Alert,
   Button,
   NumberInput,
   PasswordInput,
-  Select,
   Stack,
   TextInput,
 } from "@mantine/core";
@@ -35,19 +32,8 @@ import { notifications } from "@mantine/notifications";
 import { Types } from "cicada_client";
 import { Plus } from "lucide-react";
 import { useState } from "react";
-
-const CREDENTIAL_SOURCE_LABELS: Record<FsCredentialSource, string> = {
-  None: "None (Public Repository)",
-  Database: "Encrypted on Database",
-  File: "File on Core Host",
-};
-
-/** The fields whose rules follow the kind. */
-const CHECKED_ON_KIND_CHANGE = [
-  "credential",
-  "credential_id",
-  "endpoint",
-] as const;
+import { ProviderKindInputs } from "./provider-kind-inputs";
+import { plainNameError } from "@/lib/names";
 
 // The draft key stays: a draft from before kinds merges onto these
 // (a git provider).
@@ -63,6 +49,22 @@ const EMPTY_DRAFT: CreateFilesystemProviderValues = {
   encryption_key: "",
   token_path: "",
 };
+
+/** What the draft keeps (see [providerDraft]): never the credential,
+ * nor an api key field holding anything but an api key id. */
+const DRAFT_FIELDS = {
+  keep: [
+    "name",
+    "kind",
+    "auth_mode",
+    "poll_interval_secs",
+    "credential_source",
+    "encryption_key",
+    "token_path",
+  ],
+  endpoints: ["endpoint"],
+  cicadaKind: Types.FilesystemProviderKind.Cicada,
+} as const;
 
 export default function CreateFilesystemProvider() {
   // The credential itself is never persisted (see the form).
@@ -116,40 +118,24 @@ function CreateFilesystemProviderForm({
     mode: "uncontrolled",
     initialValues: { ...EMPTY_DRAFT, ...draft },
     validate: {
-      name: (name) => (name.length ? null : "Name cannot be empty"),
+      name: plainNameError,
       // Dispatched by kind: git takes a super admin's local path,
-      // Cicada an http(s) url only. The kind is read from the values:
-      // the validators are fixed at the first render.
+      // Cicada an http(s) url only.
       endpoint: (endpoint, values) =>
         endpoint.trim().length
-          ? (KIND_MODULES[values.kind] ?? KIND_MODULES.Git).endpointError(
-              endpoint,
-              superAdmin,
-            )
+          ? kindModule(values.kind).endpointError(endpoint, superAdmin)
           : "Endpoint cannot be empty",
       poll_interval_secs: (poll_interval_secs) =>
         pollIntervalError(poll_interval_secs),
       credential_source: (credential_source, values) =>
-        (
-          KIND_MODULES[values.kind] ?? KIND_MODULES.Git
-        ).credentialSources.includes(credential_source as FsCredentialSource)
+        kindModule(values.kind).credentialSources.includes(
+          credential_source as FsCredentialSource,
+        )
           ? null
           : "A Cicada provider always needs a credential",
-      // Required, then (kinds with auth modes) the credential's form
-      // for the selected mode.
-      credential: (credential, values) =>
-        values.credential_source !== "Database"
-          ? null
-          : !credential
-            ? "Credential is required"
-            : (KIND_MODULES[values.kind]?.auth?.credentialError(
-                credential,
-                values.auth_mode ?? "ApiKey",
-              ) ?? null),
-      token_path: (token_path, values) =>
-        values.credential_source === "File" && !token_path?.trim()
-          ? "Credential file path is required"
-          : null,
+      ...credentialValidators<CreateFilesystemProviderValues>(
+        (values) => KIND_MODULES[values.kind]?.auth,
+      ),
       ...kindValidators(),
     },
     // Shown as typed: a local path endpoint (super admin only), an
@@ -161,18 +147,8 @@ function CreateFilesystemProviderForm({
       "credential_id",
       "credential",
     ],
-    // The plaintext credential never reaches localStorage, nor does
-    // a credential pasted into the endpoint url, or a secret
-    // mis-pasted as the Cicada API key.
     onValuesChange: (values) =>
-      setDraft({
-        ...values,
-        endpoint: endpointWithoutUserinfo(values.endpoint),
-        credential: "",
-        credential_id: apiKeyIdError(values.credential_id)
-          ? ""
-          : values.credential_id,
-      }),
+      setDraft(providerDraft(values, EMPTY_DRAFT, DRAFT_FIELDS)),
   });
   const clear = () => {
     form.setValues(EMPTY_DRAFT);
@@ -182,17 +158,13 @@ function CreateFilesystemProviderForm({
     setAuthMode(EMPTY_DRAFT.auth_mode);
     setCredentialSource(EMPTY_DRAFT.credential_source);
   };
-  const KindModule = KIND_MODULES[kind] ?? KIND_MODULES.Git;
+  const KindModule = kindModule(kind);
   const labels = labelsFor(KindModule, authMode);
   // Cicada over plain http: allowed, but what travels unencrypted
   // (per auth mode) is spelled out.
   const httpWarning = KindModule.auth
     ? httpEndpointWarning(form.getValues().endpoint, authMode, "filesystem")
     : null;
-  const setSource = (source: FsCredentialSource) => {
-    form.setFieldValue("credential_source", source);
-    setCredentialSource(source);
-  };
   // A restored draft may still pick the file source: its input
   // stays hidden, and the form cannot be submitted.
   const fileBlocked = credentialSource === "File" && !superAdmin;
@@ -248,109 +220,24 @@ function CreateFilesystemProviderForm({
         placeholder="Enter name"
         key={form.key("name")}
       />
-      <Select
-        {...form.getInputProps("kind")}
-        onChange={(value) => {
-          if (!value) return;
-          const kind = value as Types.FilesystemProviderKind;
-          const values = form.getValues();
-          // Anything but an api key id in the Cicada API key field (a
-          // mis-pasted secret, say) is cleared before it can follow
-          // into another kind's field and its draft.
-          if (
-            values.kind === Types.FilesystemProviderKind.Cicada &&
-            kind !== values.kind &&
-            apiKeyIdError(values.credential_id)
-          ) {
-            form.setFieldValue("credential_id", "");
-          }
-          form.setFieldValue("kind", kind);
-          setKind(kind);
-          // A kind without the selected credential source (Cicada:
-          // no None) moves to the database.
-          if (
-            !KIND_MODULES[kind].credentialSources.includes(credentialSource)
-          ) {
-            setSource("Database");
-          }
-          // The fields' rules follow the kind: a filled one shows its
-          // error under the new rule, an empty one none yet.
-          for (const field of CHECKED_ON_KIND_CHANGE) {
-            if (form.getValues()[field]) form.validateField(field);
-            else form.clearFieldError(field);
-          }
-        }}
-        label="Kind"
-        description={KindModule.description}
-        key={form.key("kind")}
-        data={Object.values(Types.FilesystemProviderKind).map((value) => ({
-          value,
-          label: kindLabel(value),
-        }))}
-        allowDeselect={false}
-        comboboxProps={{ withinPortal: false }}
-      />
-      <TextInput
-        {...form.getInputProps("endpoint")}
-        withAsterisk
-        label={labels.endpoint}
-        description={endpointDescription(kind, superAdmin)}
-        placeholder={labels.endpointPlaceholder}
-        key={form.key("endpoint")}
-      />
-      {KindModule.auth && (
-        <AuthModeSelect
-          auth={KindModule.auth}
-          value={authMode}
-          onChange={(mode) => {
-            form.setFieldValue("auth_mode", mode);
-            setAuthMode(mode);
-            // The credential's form follows the mode.
-            if (form.getValues().credential) form.validateField("credential");
-          }}
-          comboboxProps={{ withinPortal: false }}
-        />
-      )}
-      {KindModule.auth && labels.credentialId && (
-        <TextInput
-          {...form.getInputProps("credential_id")}
-          withAsterisk
-          label={labels.credentialId.label}
-          placeholder={labels.credentialId.placeholder}
-          description={labels.credentialId.description}
-          key={form.key("credential_id")}
-        />
-      )}
-      {httpWarning && (
-        <Alert color="yellow" title="Unencrypted endpoint">
-          {httpWarning}
-        </Alert>
-      )}
-      <NumberInput
-        {...form.getInputProps("poll_interval_secs")}
-        label="Poll Interval (seconds)"
-        description="How often the sourced filesystems sync from their sources. 0 syncs only on manual Refresh. At most 3153600000 (100 years)."
-        min={0}
-        max={MAX_POLL_INTERVAL_SECS}
-        allowDecimal={false}
-        key={form.key("poll_interval_secs")}
-      />
-      <Select
-        {...form.getInputProps("credential_source")}
-        onChange={(value) => value && setSource(value as FsCredentialSource)}
-        label="Credential Storage"
-        description={hostPathDescription(
-          FS_CREDENTIAL_SOURCE_DESCRIPTIONS[credentialSource],
-          superAdmin,
-        )}
-        key={form.key("credential_source")}
-        data={KindModule.credentialSources.map((source) =>
-          source === "File"
-            ? hostFileOption(CREDENTIAL_SOURCE_LABELS.File, superAdmin)
-            : { value: source, label: CREDENTIAL_SOURCE_LABELS[source] },
-        )}
-        allowDeselect={false}
-        comboboxProps={{ withinPortal: false }}
+      <ProviderKindInputs
+        form={form}
+        kinds={Object.values(Types.FilesystemProviderKind)}
+        kindLabel={kindLabel}
+        kindDescription={KindModule.description}
+        cicadaKind={Types.FilesystemProviderKind.Cicada}
+        module={{ auth: KindModule.auth, Fields: EndpointField }}
+        labels={labels}
+        setKind={setKind}
+        authMode={authMode}
+        setAuthMode={setAuthMode}
+        httpWarning={httpWarning}
+        credentialSources={(kind) => kindModule(kind).credentialSources}
+        credentialSource={credentialSource}
+        setCredentialSource={setCredentialSource}
+        sourceDescriptions={FS_CREDENTIAL_SOURCE_DESCRIPTIONS}
+        fileOptionLabel="File on Core Host"
+        superAdmin={superAdmin}
       />
       {credentialSource === "Database" && (
         <>
@@ -380,6 +267,15 @@ function CreateFilesystemProviderForm({
           key={form.key("token_path")}
         />
       )}
+      <NumberInput
+        {...form.getInputProps("poll_interval_secs")}
+        label="Poll Interval (seconds)"
+        description="How often the sourced filesystems sync from their sources. 0 syncs only on manual Refresh. At most 3153600000 (100 years)."
+        min={0}
+        max={MAX_POLL_INTERVAL_SECS}
+        allowDecimal={false}
+        key={form.key("poll_interval_secs")}
+      />
       <Button
         leftSection={<Plus size="1rem" />}
         type="submit"

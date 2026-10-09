@@ -19,7 +19,9 @@ const mocks = vi.hoisted(() => ({
   getUser: vi.fn(),
 }));
 
-vi.mock("mogh_auth_client", async () => ({
+vi.mock("mogh_auth_client", async (importOriginal) => ({
+  // The real module (isTokenRefusal, ...), with a fake store.
+  ...(await importOriginal<typeof import("mogh_auth_client")>()),
   LOGIN_TOKENS: (await import("@/test/login-tokens")).fakeLoginTokens(),
 }));
 vi.mock("@mantine/notifications", () => ({
@@ -165,6 +167,21 @@ describe("FilePage envelope", () => {
     expect(
       screen.queryByRole("button", { name: "Rotate Envelope" }),
     ).not.toBeInTheDocument();
+  });
+});
+
+describe("FilePage permission", () => {
+  it("refuses a mode above 0o7777 as Core does", async () => {
+    serve();
+    renderPage();
+    const input = await screen.findByDisplayValue("0o644");
+    await waitFor(() => expect(input).toBeEnabled());
+    fireEvent.change(input, { target: { value: "17777" } });
+    expect(
+      await screen.findByText(
+        "Invalid perm 0o17777: a file mode is at most 0o7777",
+      ),
+    ).toBeInTheDocument();
   });
 });
 

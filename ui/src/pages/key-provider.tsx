@@ -1,16 +1,12 @@
+import { providerConnectionFields } from "@/components/provider-config";
 import {
-  ProviderAuthRow,
-  providerConnectionFields,
-  runProviderSave,
-} from "@/components/provider-config";
+  credentialFields,
+  ProviderDetails,
+  ProviderPageHeader,
+  useProviderPage,
+} from "@/components/provider-page";
 import { KIND_MODULES, kindDescription, kindLabel } from "@/kinds/key-provider";
-import {
-  useInvalidate,
-  useRead,
-  useSetTitle,
-  useUser,
-  useWrite,
-} from "@/lib/hooks";
+import { useRead, useSetTitle, useWrite } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
 import { hostPathDescription } from "@/lib/host-paths";
 import {
@@ -21,35 +17,27 @@ import {
   planKeyProviderSave,
   type ProviderConfig,
 } from "@/lib/key-provider";
-import { Alert, Button, PasswordInput, Stack, Textarea } from "@mantine/core";
+import { Alert, Button, Textarea } from "@mantine/core";
 import { notifications } from "@mantine/notifications";
 import { Types } from "cicada_client";
 import {
   Config,
   ConfigItem,
   CopyText,
-  EntityHeader,
   EntityPage,
   PageGuard,
   Section,
   InfoRow,
 } from "mogh_ui";
 import { useState } from "react";
-import { useNavigate, useParams } from "react-router-dom";
-import ConfirmDelete from "@/components/confirm-delete";
-import {
-  ArchiveStatusRow,
-  CredentialRow,
-  TimestampRows,
-} from "@/components/record-details";
-import ResourceSelector from "@/components/resource-selector";
+import { useParams } from "react-router-dom";
 import LogsSection from "@/components/logs-table";
-import EndpointReentryNotice from "@/components/endpoint-reentry";
 import { EncryptionKeysTable } from "@/pages/encryption/keys";
 import { forbiddenMessage } from "@/lib/hooks";
 import { authModeOf, labelsFor } from "@/lib/kind-modules";
 import { cicadaCredentialError, httpEndpointWarning } from "@/lib/cicada";
 import { keyedByParam } from "@/lib/keyed-page";
+import { vaultSettingErrors } from "@/lib/vault";
 
 /** Keyed by the provider id ([keyedByParam]): the config draft (a
  * typed credential included), a 403 lock and the keys table's
@@ -61,22 +49,38 @@ function KeyProviderPage() {
     keyProvider: string;
   };
 
-  const user = useUser().data;
-  const isAdmin = user?.admin ?? false;
-  // The credential file paths are paths on the Core host: only a
-  // super admin sets them.
-  const superAdmin = user?.super_admin ?? false;
-
-  const inv = useInvalidate();
-  const nav = useNavigate();
-
   const { data: provider, isPending } = useRead("GetKeyProvider", {
     id: _keyProvider,
   });
 
   useSetTitle(provider ? provider.name + " | Key Providers" : undefined);
 
-  const archived = !!provider?.archived;
+  // Why the connection and credential can't be changed: a 403 the
+  // lists could not foresee, kept until the page reloads.
+  const [forbidden, setForbidden] = useState<string>();
+  const page = useProviderPage({
+    provider,
+    noun: "key provider",
+    writes: {
+      update: "UpdateKeyProvider",
+      moveKey: "UpdateKeyProviderEncryptionKey",
+      restore: "RestoreKeyProvider",
+      delete: "DeleteKeyProvider",
+    },
+    invalidate: ["ListKeyProviders", "GetKeyProvider", "ListEncryptionKeys"],
+    listPath: "/key-providers",
+    plan: planKeyProviderSave,
+    keyNoun: "bootstrap key",
+    /** A 403 on the connection / credential: say why, drop the draft
+     * (it cannot be saved) and lock the config. */
+    onError: (e, dropDraft) => {
+      const message = forbiddenMessage(e);
+      if (!message) return;
+      setForbidden(message);
+      dropDraft();
+    },
+  });
+  const { isAdmin, superAdmin, archived } = page;
 
   // Whether any active key lives on the provider (the delete
   // guard); archived keys still pin it, surfaced by the server.
@@ -85,10 +89,6 @@ function KeyProviderPage() {
     { limit: 1, provider: _keyProvider },
     { enabled: !!provider },
   );
-
-  // Not persisted like the other pages' config drafts: the draft
-  // may hold a credential, which must not land in localStorage.
-  const [update, setUpdate] = useState<Partial<ProviderConfig>>({});
 
   // Only a super admin changes the connection or credential of a
   // provider the app secrets (TOTP, login provider client secrets)
@@ -122,48 +122,9 @@ function KeyProviderPage() {
   );
   const connectionLocked =
     walkChain && !!provider && keysLiveOn(provider, keys, archivedKeys);
-  const [forbidden, setForbidden] = useState<string>();
   const superAdminOnly = guardedBy
     ? `The app key '${guardedBy}' loads through this provider: only a super admin can change its connection or credential, or move its credential to another bootstrap key. Renaming and testing it stay any admin's.`
     : forbidden;
-  /** A 403 on the connection / credential: say why, drop the draft
-   * (it cannot be saved) and lock the config. */
-  const onForbidden = (e: unknown) => {
-    const message = forbiddenMessage(e);
-    if (!message) return;
-    setForbidden(message);
-    setUpdate({});
-  };
-
-  const invalidate = () =>
-    inv(["ListKeyProviders"], ["GetKeyProvider"], ["ListEncryptionKeys"]);
-
-  const { mutateAsync: updateProvider } = useWrite("UpdateKeyProvider", {
-    onError: onForbidden,
-    onSuccess: () => {
-      invalidate();
-      inv(["GetEncryptionKeyUsage"]);
-      notifications.show({
-        message: "Saved changes to key provider.",
-        color: "green",
-      });
-    },
-  });
-
-  const { mutateAsync: updateProviderEncryptionKey } = useWrite(
-    "UpdateKeyProviderEncryptionKey",
-    {
-      onError: onForbidden,
-      onSuccess: () => {
-        invalidate();
-        inv(["GetEncryptionKeyUsage"]);
-        notifications.show({
-          message: "Moved the stored credential to the bootstrap key.",
-          color: "green",
-        });
-      },
-    },
-  );
 
   const { mutate: test, isPending: testPending } = useWrite("TestKeyProvider", {
     onSuccess: () => {
@@ -174,48 +135,6 @@ function KeyProviderPage() {
     },
   });
 
-  const { mutate: restore, isPending: restorePending } = useWrite(
-    "RestoreKeyProvider",
-    {
-      onSuccess: () => {
-        invalidate();
-        inv(["ListArchive"]);
-        notifications.show({
-          message: "Restored key provider.",
-          color: "green",
-        });
-      },
-    },
-  );
-
-  const { mutateAsync: deleteProvider, isPending: deletePending } = useWrite(
-    "DeleteKeyProvider",
-    {
-      onSuccess: () => {
-        invalidate();
-        inv(["ListArchive"]);
-        notifications.show({
-          message: archived
-            ? "Permanently deleted key provider."
-            : "Moved key provider to the Archive.",
-          color: "green",
-        });
-        nav("/key-providers");
-      },
-    },
-  );
-
-  /** See [planKeyProviderSave]. */
-  const save = async () => {
-    if (!provider) return;
-    await runProviderSave(
-      planKeyProviderSave(provider, update),
-      updateProvider,
-      updateProviderEncryptionKey,
-    );
-    setUpdate({});
-  };
-
   return (
     <PageGuard
       isPending={isPending}
@@ -223,86 +142,53 @@ function KeyProviderPage() {
     >
       {provider && (
         <EntityPage title={provider.name} backTo="/key-providers">
-          <EntityHeader
-            name={provider.name}
-            state="Key Provider"
-            status={kindLabel(provider.kind)}
+          <ProviderPageHeader
+            page={page}
+            provider={provider}
+            entityType="Key Provider"
+            kind={kindLabel(provider.kind)}
             icon={ICONS.KeyProvider}
-            intent={archived ? "Critical" : "Good"}
-            onRename={
-              isAdmin && !archived
-                ? async (name) =>
-                    await updateProvider({ id: provider.id, name })
-                : undefined
-            }
-            action={
-              isAdmin && (
-                <ConfirmDelete
-                  entityType="Key Provider"
-                  name={provider.name}
-                  action={archived ? "Permanently Delete" : undefined}
-                  note={
-                    archived
-                      ? undefined
-                      : "The provider moves to the Archive, where it can be restored or permanently deleted."
-                  }
-                  onConfirm={async () => deleteProvider({ id: provider.id })}
-                  loading={deletePending}
-                  disabled={(keys?.length ?? 0) > 0}
-                  iconOnly
-                />
-              )
-            }
+            notes={{}}
+            deleteDisabled={(keys?.length ?? 0) > 0}
           />
 
-          <Section
-            title="Details"
-            icon={<ICONS.Info size="1.3rem" />}
+          <ProviderDetails
+            page={page}
+            provider={provider}
             description={kindDescription(provider.kind)}
-          >
-            <Stack gap="xs">
-              {isAdmin && !archived && superAdminOnly && (
+            alert={
+              isAdmin &&
+              !archived &&
+              superAdminOnly && (
                 <Alert color="yellow" title="Super admin only">
                   {superAdminOnly}
                 </Alert>
-              )}
-              <ArchiveStatusRow
-                archived={archived}
-                isAdmin={isAdmin}
-                onRestore={() => restore({ id: provider.id })}
-                restorePending={restorePending}
-                actions={
-                  <Button
-                    leftSection={<ICONS.Search size="1rem" />}
-                    onClick={() => test({ id: provider.id })}
-                    loading={testPending}
-                    variant="light"
-                  >
-                    Test Provider
-                  </Button>
-                }
-              />
-              {provider.kms_id && (
+              )
+            }
+            actions={
+              <Button
+                leftSection={<ICONS.Search size="1rem" />}
+                onClick={() => test({ id: provider.id })}
+                loading={testPending}
+                variant="light"
+              >
+                Test Provider
+              </Button>
+            }
+            rows={
+              provider.kms_id && (
                 <InfoRow label="KMS ID">
                   <CopyText content={provider.kms_id} />
                 </InfoRow>
-              )}
-              {/* Records are redacted for non-admins: the auth mode
-                  reads as signing key there, so it shows to admins. */}
-              {isAdmin && KIND_MODULES[provider.kind]?.auth && (
-                <ProviderAuthRow credentialId={provider.credential_id} />
-              )}
-              <CredentialRow
-                credentialSet={provider.credential_set}
-                paths={[
-                  provider.token_path,
-                  provider.certificate_path,
-                  provider.certificate_key_path,
-                ]}
-              />
-              <TimestampRows record={provider} />
-            </Stack>
-          </Section>
+              )
+            }
+            auth={!!KIND_MODULES[provider.kind]?.auth}
+            credentialPaths={[
+              provider.token_path,
+              provider.certificate_path,
+              provider.certificate_key_path,
+            ]}
+          />
 
           <Section
             title="Encryption Keys"
@@ -314,13 +200,13 @@ function KeyProviderPage() {
 
           <ProviderConfig
             provider={provider}
-            update={update}
-            setUpdate={setUpdate}
+            update={page.update}
+            setUpdate={page.setUpdate}
             disabled={!isAdmin || archived || !!superAdminOnly}
             locked={connectionLocked ? KEYS_LIVE_ON_SUPER_ADMIN : undefined}
             isAdmin={isAdmin}
             superAdmin={superAdmin}
-            onSave={save}
+            onSave={page.save}
           />
 
           <LogsSection lock={{ target: provider.id }} />
@@ -359,6 +245,7 @@ function ProviderConfig({
   const kind = provider.kind;
   const ovh = kind === Types.KeyProviderKind.OvhKms;
   const barbican = kind === Types.KeyProviderKind.Barbican;
+  const vault = kind === Types.KeyProviderKind.Vault;
   const module = KIND_MODULES[kind];
   const auth = module.auth;
   const storedMode = authModeOf(provider.credential_id);
@@ -369,6 +256,9 @@ function ProviderConfig({
     ...provider,
     auth_endpoint: provider.auth_endpoint ?? "",
     credential_id: provider.credential_id ?? "",
+    namespace: provider.namespace ?? "",
+    kv_mount: provider.kv_mount ?? "",
+    approle_mount: provider.approle_mount ?? "",
     token_path: provider.token_path ?? "",
     certificate_path: provider.certificate_path ?? "",
     certificate_key_path: provider.certificate_key_path ?? "",
@@ -452,6 +342,13 @@ function ProviderConfig({
               auth,
               mode,
               isAdmin,
+              vault: vault
+                ? {
+                    errors: vaultSettingErrors(update),
+                    moves:
+                      "Every key on the provider is read under the new value: their stored paths are not rewritten.",
+                  }
+                : undefined,
               locked,
             }),
           },
@@ -461,84 +358,57 @@ function ProviderConfig({
               ? "The credential is write-only: it is never returned by the API. Store a bearer token and / or an mTLS certificate encrypted on the database, or point the provider at files on the Core host. Setting one side clears the other."
               : "The credential is write-only: it is never returned by the API. Set a new one to store it encrypted on the database, or point the provider at a file on the Core host. Setting one clears the other.",
             fields: {
-              resend_credential_files: (_, set) => (
-                <EndpointReentryNotice
-                  reentry={reentry}
-                  credential={
-                    ovh
-                      ? "bearer token and / or certificate"
-                      : labels.credential
-                  }
-                  storedFiles={
+              ...credentialFields<ProviderConfig>({
+                provider,
+                update,
+                labels,
+                reentry,
+                resend,
+                superAdmin,
+                notice: {
+                  credential: ovh
+                    ? "bearer token and / or certificate"
+                    : labels.credential,
+                  storedFiles:
                     !provider.credential_set &&
                     !!(
                       provider.token_path ||
                       provider.certificate_path ||
                       provider.certificate_key_path
-                    )
-                  }
-                  superAdmin={superAdmin}
-                  resend={resend}
-                  onResend={(resend_credential_files) =>
-                    set({ resend_credential_files })
-                  }
-                  resendDisabled={
+                    ),
+                  resendDisabled:
                     disabled ||
                     inline ||
                     !!(
                       update.token_path ||
                       update.certificate_path ||
                       update.certificate_key_path
-                    )
-                  }
-                  hint={plan.missingPaths ? plan.error : undefined}
-                  note={
+                    ),
+                  hint: plan.missingPaths ? plan.error : undefined,
+                  note:
                     ovh && !resend
                       ? "The new endpoint gets only the parts entered below: a stored token or certificate left empty is dropped, not sent on."
-                      : undefined
-                  }
-                />
-              ),
-              encryption_key: (_, set) =>
-                inline || provider.credential_set ? (
-                  <ConfigItem
-                    label="Encryption Key"
-                    description={
-                      inline
-                        ? "The bootstrap key the new credential is encrypted under, any kind (an External key chains this provider behind its provider; one whose chain leads back here is refused). Empty: the provider's current key."
-                        : "The bootstrap key the stored credential is encrypted under, any kind (an External key chains this provider behind its provider; one whose chain leads back here is refused). Changing it re-encrypts the credential under the new key."
-                    }
-                  >
-                    <ResourceSelector
-                      type="EncryptionKey"
-                      selected={
-                        update.encryption_key ??
-                        provider.encryption_key ??
-                        undefined
-                      }
-                      onSelect={(encryption_key) => set({ encryption_key })}
-                      disabled={disabled || files}
-                      targetProps={{ w: { base: "100%", sm: 400 } }}
-                    />
-                  </ConfigItem>
-                ) : null,
-              credential: (_, set) => (
-                <ConfigItem
-                  label={`New ${labels.credential}`}
-                  description={withLock(
+                      : undefined,
+                },
+                key: {
+                  shown: inline || provider.credential_set,
+                  inline,
+                  disabled: disabled || files,
+                  descriptions: {
+                    new: "The bootstrap key the new credential is encrypted under, any kind (an External key chains this provider behind its provider; one whose chain leads back here is refused). Empty: the provider's current key.",
+                    stored:
+                      "The bootstrap key the stored credential is encrypted under, any kind (an External key chains this provider behind its provider; one whose chain leads back here is refused). Changing it re-encrypts the credential under the new key.",
+                  },
+                },
+                credential: {
+                  description: withLock(
                     "Stored encrypted under the bootstrap key selected above. Leave empty to keep the current credential.",
-                  )}
-                >
-                  <PasswordInput
-                    value={update.credential ?? ""}
-                    onChange={(e) => set({ credential: e.currentTarget.value })}
-                    placeholder={labels.credentialPlaceholder}
-                    disabled={disabled || files || !!locked}
-                    error={credentialError}
-                    w={{ base: "100%", sm: 400 }}
-                  />
-                </ConfigItem>
-              ),
+                  ),
+                  disabled: disabled || files || !!locked,
+                  error: credentialError,
+                },
+                tokenPathDisabled: inline || !superAdmin || resend,
+              }),
               certificate: (_, set) =>
                 ovh
                   ? pem(
@@ -559,16 +429,6 @@ function ProviderConfig({
                       "-----BEGIN PRIVATE KEY-----",
                     )
                   : null,
-              token_path: {
-                label: labels.tokenPath,
-                placeholder: labels.tokenPathPlaceholder,
-                description: hostPathDescription(
-                  "Read the credential from this file on the Core host instead of the database.",
-                  superAdmin,
-                ),
-                type: "string",
-                disabled: inline || !superAdmin || resend,
-              },
               certificate_path: {
                 label: "Certificate File Path",
                 placeholder: "Path to certificate PEM on the Core host",

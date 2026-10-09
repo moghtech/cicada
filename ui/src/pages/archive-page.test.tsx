@@ -8,7 +8,9 @@ const mocks = vi.hoisted(() => ({
   admin: false,
 }));
 
-vi.mock("mogh_auth_client", async () => ({
+vi.mock("mogh_auth_client", async (importOriginal) => ({
+  // The real module (isTokenRefusal, ...), with a fake store.
+  ...(await importOriginal<typeof import("mogh_auth_client")>()),
   LOGIN_TOKENS: (await import("@/test/login-tokens")).fakeLoginTokens(),
 }));
 vi.mock("cicada_client", async (importOriginal) => {
@@ -88,8 +90,9 @@ describe("ArchivePage permanent delete", () => {
     serve();
     renderApp(<ArchivePage />);
     const row = await screen.findByText("OLD_TOKEN");
+    // The batch delete (the rows' icon buttons are named per type).
     expect(
-      await screen.findByRole("button", { name: /^Permanently Delete/ }),
+      await screen.findByRole("button", { name: "Permanently Delete Items" }),
     ).toBeInTheDocument();
     await waitFor(() => expect(trash()).not.toBeNull());
     fireEvent.contextMenu(row);

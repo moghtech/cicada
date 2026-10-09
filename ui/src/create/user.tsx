@@ -71,8 +71,9 @@ function CreateUserForm({ close }: { close: () => void }) {
     validate: {
       username: (username) =>
         username.length ? null : "Username cannot be empty",
-      // No password rule: it is optional (see its description), the
-      // user can set one on their profile later.
+      // No password rule: Core checks a password, and takes a user
+      // without one, who cannot log in at all (see its description:
+      // nobody can set it for them later).
       passwordConfirm: (passwordConfirm, form) =>
         passwordConfirm !== form.password ? "Passwords do not match" : null,
     },
@@ -100,7 +101,7 @@ function CreateUserForm({ close }: { close: () => void }) {
       <PasswordInput
         {...form.getInputProps("password")}
         label="Password"
-        description="Optional: without one the user logs in through an external login provider only."
+        description="Without one the user cannot log in: no request sets another user's password, and an external login (OIDC, GitHub, Google) never adopts an existing user, it signs up a user of its own. People who log in through a provider sign up themselves."
         placeholder="Enter password"
         size="sm"
         key={form.key("password")}
@@ -131,13 +132,8 @@ function CreateUserForm({ close }: { close: () => void }) {
             <EnableSwitch
               {...form.getInputProps("admin", { type: "checkbox" })}
               key={form.key("admin")}
-              onKeyDown={(e) => {
-                e.stopPropagation();
-                if (e.key === "Enter") {
-                  e.preventDefault();
-                  form.setFieldValue("admin", !form.values.admin);
-                }
-              }}
+              aria-label="Admin"
+              toggleOnEnter
             />
           </Group>
           <Group justify="space-between">
@@ -145,13 +141,8 @@ function CreateUserForm({ close }: { close: () => void }) {
             <EnableSwitch
               {...form.getInputProps("super_admin", { type: "checkbox" })}
               key={form.key("super_admin")}
-              onKeyDown={(e) => {
-                e.stopPropagation();
-                if (e.key === "Enter") {
-                  e.preventDefault();
-                  form.setFieldValue("super_admin", !form.values.super_admin);
-                }
-              }}
+              aria-label="Super Admin"
+              toggleOnEnter
             />
           </Group>
         </>

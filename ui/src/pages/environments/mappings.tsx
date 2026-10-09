@@ -1,15 +1,12 @@
-import { TablePagination } from "@/components/pagination";
-import { keepPreviousData } from "@tanstack/react-query";
-import { DataTable, SearchInput, SortableHeader } from "mogh_ui";
+import { ListToolbar, useEntityList } from "@/components/entity-list";
+import { DataTable, SortableHeader } from "mogh_ui";
 import CreateSecretMapping from "@/create/secret-mapping";
-import { useInvalidate, useRead, useUser, useWrite } from "@/lib/hooks";
-import { updatedAtColumn, useListPage } from "@/lib/list";
-import { Group, Text } from "@mantine/core";
+import { useUser } from "@/lib/hooks";
+import { updatedAtColumn } from "@/lib/list";
+import { Text } from "@mantine/core";
 import { Types } from "cicada_client";
 import ResourceLink, { EnvironmentLink } from "@/components/resource-link";
 import { useMemo } from "react";
-import { notifications } from "@mantine/notifications";
-import BatchDelete from "@/components/batch-delete";
 
 /** The mappings of one environment (its fallback chain, on the
  * environment page: creates are locked to it) or of one provider
@@ -26,46 +23,23 @@ const SecretMappingsTable = ({
    * where another create button holds the shortcut. */
   disableCreateShortcut?: boolean;
 }) => {
-  const inv = useInvalidate();
   const isAdmin = useUser().data?.admin ?? false;
 
-  const tableKey = environment
-    ? "environment-mappings-table-v2"
-    : "provider-mappings-table-v1";
-  const {
-    search,
-    setSearch,
-    page,
-    setPage,
-    params,
-    tableSortProps,
-    setSelected,
-    selectedIds,
-    selectOptions,
-  } = useListPage({
-    tableKey,
+  const list = useEntityList({
+    list: "ListSecretMappings",
+    params: { environment, provider },
+    tableKey: environment
+      ? "environment-mappings-table-v2"
+      : "provider-mappings-table-v1",
     sortKeys: Object.values(Types.SecretMappingSortBy),
     // The page reuses this table from one environment (or provider)
     // to the next: the page and selection belong to one listing.
     deps: [environment, provider],
+    batchDelete: "BatchDeleteSecretMappings",
+    noun: { singular: "Secret Mapping" },
+    archives: false,
   });
-  const { data } = useRead(
-    "ListSecretMappings",
-    { ...params, environment, provider },
-    {
-      placeholderData: keepPreviousData,
-    },
-  );
-  const { mutateAsync: batchDelete } = useWrite("BatchDeleteSecretMappings", {
-    onSuccess: (deleted) => {
-      notifications.show({
-        message: `Deleted ${deleted.length} secret mapping${deleted.length === 1 ? "" : "s"}.`,
-        color: "green",
-      });
-      inv(["ListSecretMappings"]);
-      setSelected({});
-    },
-  });
+  const { table } = list;
 
   // Memoized on the (debounced) query result: search keystrokes
   // re-render the page, but the table only re-renders when its
@@ -73,10 +47,7 @@ const SecretMappingsTable = ({
   const Table = useMemo(
     () => (
       <DataTable
-        tableKey={tableKey}
-        data={data ?? []}
-        {...tableSortProps}
-        selectOptions={selectOptions}
+        {...table}
         columns={[
           {
             header: ({ column }) => (
@@ -150,31 +121,24 @@ const SecretMappingsTable = ({
         ]}
       />
     ),
-    [data, environment, selectOptions, tableSortProps],
+    [table, environment],
   );
 
   return (
     <>
-      <Group>
-        {isAdmin && (
-          <CreateSecretMapping
-            environment={environment}
-            disableKeyboardShortcut={disableCreateShortcut}
-          />
-        )}
-        {isAdmin && (
-          <BatchDelete
-            entity="Secret Mapping"
-            items={data}
-            selectedIds={selectedIds}
-            onDelete={(ids) => batchDelete({ ids })}
-            note="The mappings are deleted immediately; their environments fall back to the remaining chain. This cannot be undone."
-          />
-        )}
-        <SearchInput value={search} onSearch={setSearch} />
-
-        <TablePagination page={page} setPage={setPage} count={data?.length} />
-      </Group>
+      <ListToolbar
+        list={list}
+        create={
+          isAdmin && (
+            <CreateSecretMapping
+              environment={environment}
+              disableKeyboardShortcut={disableCreateShortcut}
+            />
+          )
+        }
+        canDelete={isAdmin}
+        deleteNote="The mappings are deleted immediately; their environments fall back to the remaining chain. This cannot be undone."
+      />
       {Table}
     </>
   );

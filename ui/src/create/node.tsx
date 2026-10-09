@@ -6,6 +6,7 @@ import { notifications } from "@mantine/notifications";
 import { Types } from "cicada_client";
 import { FilePlus, FolderPlus } from "lucide-react";
 import { useShiftKeyListener } from "mogh_ui";
+import { pathComponentError } from "@/lib/names";
 
 interface CreateNodeProps {
   filesystem: string;
@@ -80,7 +81,7 @@ function CreateNodeForm({
       name: "",
     },
     validate: {
-      name: (name) => (name.length ? null : "Name cannot be empty"),
+      name: pathComponentError,
     },
   });
   return (

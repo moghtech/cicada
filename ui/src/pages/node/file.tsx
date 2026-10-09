@@ -28,12 +28,14 @@ import {
 } from "@mantine/core";
 import { useNavigate } from "react-router-dom";
 import { History } from "lucide-react";
-import { useLocalStorage } from "@mantine/hooks";
+import { useDraft } from "@/lib/drafts";
+import { pathComponentError } from "@/lib/names";
+import { checkedRename } from "@/lib/rename";
 import ConfirmDelete from "@/components/confirm-delete";
 import SyncFilesystem from "@/components/sync-filesystem";
 import { Types } from "cicada_client";
 import { notifications } from "@mantine/notifications";
-import InitializeEncryptionKey from "@/components/initialize-encryption-key";
+import MissingKeyNotice from "@/components/missing-key-notice";
 import {
   Config,
   ConfigItem,
@@ -97,10 +99,11 @@ export default function FilePage({
   const setEdit = ({ data }: { data: string | undefined }) =>
     node && setDraft({ id: node.id, data });
 
-  const [update, setUpdate] = useLocalStorage<Partial<FileConfig>>({
-    key: `node-${node?.id}-config-v1`,
-    defaultValue: {},
-  });
+  // The user's unsaved edits, kept across reloads (`lib/drafts.ts`).
+  const [update, setUpdate] = useDraft<Partial<FileConfig>>(
+    node && `node-config:${node.id}`,
+    {},
+  );
   const original = useMemo<FileConfig>(
     () => ({
       perm: permString(node?.perm),
@@ -229,8 +232,10 @@ export default function FilePage({
               : "Good"
         }
         onRename={
-          editable
-            ? async (name) => node && (await updateNode({ id: node?.id, name }))
+          editable && node
+            ? checkedRename(pathComponentError, (name) =>
+                updateNode({ id: node.id, name }),
+              )
             : undefined
         }
         action={
@@ -342,20 +347,10 @@ export default function FilePage({
           />
         </Stack>
       ) : node?.data === null ? (
-        <>
-          <Text fz="h2">
-            Failed to read data: missing encryption key{" "}
-            {missingKey && <b>{missingKey.name}</b>}
-          </Text>
-          {missingKey?.kind === Types.EncryptionKeyKind.Memory && (
-            <Group>
-              <InitializeEncryptionKey
-                key_id={missingKey.id}
-                onInit={() => inv(["FindNode"])}
-              />
-            </Group>
-          )}
-        </>
+        <MissingKeyNotice
+          encryptionKey={missingKey}
+          onInit={() => inv(["FindNode"])}
+        />
       ) : (
         node && (
           <>

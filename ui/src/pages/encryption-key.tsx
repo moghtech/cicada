@@ -19,7 +19,7 @@ import { ICONS } from "@/lib/icons";
 import { DISK_PATH_SUPER_ADMIN, hostPathDescription } from "@/lib/host-paths";
 import { PROVIDER_MOVE_SUPER_ADMIN } from "@/lib/key-provider";
 import { Alert, Badge, Button, Group, Stack, Text } from "@mantine/core";
-import { useLocalStorage } from "@mantine/hooks";
+import { useDraft } from "@/lib/drafts";
 import { notifications } from "@mantine/notifications";
 import { Types } from "cicada_client";
 import {
@@ -90,12 +90,10 @@ function EncryptionKeyPage() {
   const providerKind = provider?.kind;
   const external = encryptionKey?.kind === Types.EncryptionKeyKind.External;
 
-  const [update, setUpdate] = useLocalStorage<
-    Partial<Types.EncryptionKeyEntity>
-  >({
-    key: `${encryptionKey?.id}-update-v1`,
-    defaultValue: {},
-  });
+  const [update, setUpdate] = useDraft<Partial<Types.EncryptionKeyEntity>>(
+    encryptionKey && `encryption-key:${encryptionKey.id}`,
+    {},
+  );
 
   useSetTitle(encryptionKey ? encryptionKey.name + " | Encryption" : undefined);
 

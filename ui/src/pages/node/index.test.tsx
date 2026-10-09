@@ -1,13 +1,17 @@
 import { installDomShims, renderApp } from "@/test/render";
-import { screen, waitFor } from "@testing-library/react";
+import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import NodePage from "./index";
 
 const mocks = vi.hoisted(() => ({
   read: vi.fn<(type: string, params: unknown) => Promise<unknown>>(),
+  write: vi.fn<(type: string, params: unknown) => Promise<unknown>>(),
+  admin: { value: false },
 }));
 
-vi.mock("mogh_auth_client", async () => ({
+vi.mock("mogh_auth_client", async (importOriginal) => ({
+  // The real module (isTokenRefusal, ...), with a fake store.
+  ...(await importOriginal<typeof import("mogh_auth_client")>()),
   LOGIN_TOKENS: (await import("@/test/login-tokens")).fakeLoginTokens(),
 }));
 vi.mock("cicada_client", async (importOriginal) => {
@@ -16,13 +20,32 @@ vi.mock("cicada_client", async (importOriginal) => {
     ...actual,
     CicadaClient: () => ({
       read: mocks.read,
-      getUser: async () => ({ id: "user", admin: false }),
+      write: mocks.write,
+      getUser: async () => ({ id: "user", admin: mocks.admin.value }),
     }),
   };
 });
 
+// Monaco needs a real browser: a plain element holding the value.
+vi.mock("mogh_ui", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("mogh_ui")>()),
+  MonacoEditor: ({ value }: { value: string }) => (
+    <pre data-testid="editor">{value}</pre>
+  ),
+}));
+// The file page's sections have their own reads.
+vi.mock("@/components/checkpoint-table", () => ({ default: () => null }));
+vi.mock("@/components/logs-table", () => ({ default: () => null }));
+vi.mock("@/components/node-breadcrumbs", () => ({ default: () => null }));
+vi.mock("@/components/environment-name-multi-selector", () => ({
+  default: () => null,
+}));
+
 beforeAll(installDomShims);
-afterEach(() => vi.clearAllMocks());
+afterEach(() => {
+  vi.clearAllMocks();
+  mocks.admin.value = false;
+});
 
 describe("NodePage", () => {
   it("says not found only once the node's read answered", async () => {
@@ -47,5 +70,133 @@ describe("NodePage", () => {
     expect(screen.queryByText("404: No node found")).not.toBeInTheDocument();
     answer(null);
     expect(await screen.findByText("404: No node found")).toBeInTheDocument();
+  });
+});
+
+describe("NodePage file whose encryption key awaits initialization", () => {
+  /** Core's refusal of the file's contents (D28): a 409 naming the
+   * key and the file, rather than the file without its data. */
+  const AWAITS_KEY = {
+    status: 409,
+    result: {
+      error:
+        "Encryption key 'mem-key' awaits initialization: the contents of file 'app.env' cannot be read until it is initialized",
+      trace: ["Encryption key not initialized"],
+    },
+  };
+
+  /** The file's metadata, which Core still answers (no contents). */
+  const METADATA = {
+    id: "node-app",
+    filesystem: "fs1",
+    inode: 5,
+    parent: 1,
+    name: "app.env",
+    kind: "File",
+    checkpointing: "Inherit",
+    interpolation: "Inherit",
+    encryption_key: "k1",
+    size: 12,
+    created_at: "2026-09-23T10:00:00Z",
+    updated_at: "2026-09-23T10:00:00Z",
+  };
+
+  function serve(findNode: () => Promise<unknown>) {
+    mocks.read.mockImplementation(async (type) => {
+      switch (type) {
+        case "GetCoreInfo":
+          return { title: "Cicada" };
+        case "GetFilesystem":
+          return { id: "fs1", name: "configs", encryption_key: "k1" };
+        case "FindNode":
+          return findNode();
+        case "FindNodeMetadata":
+          return METADATA;
+        case "GetEncryptionKey":
+          return { id: "k1", name: "mem-key", kind: "Memory" };
+        case "ListEncryptionKeys":
+          return [
+            { id: "k1", name: "mem-key", kind: "Memory", initialized: false },
+          ];
+        default:
+          throw new Error(`unexpected read ${type}`);
+      }
+    });
+    renderApp(<NodePage />, {
+      path: "/filesystems/:filesystem/:inode",
+      at: "/filesystems/fs1/5",
+    });
+  }
+
+  it("shows the key's state, as for a file read without its data", async () => {
+    serve(async () => {
+      throw AWAITS_KEY;
+    });
+    const notice = await screen.findByText(
+      /Failed to read data: missing encryption key/,
+    );
+    // Naming the key.
+    await waitFor(() => expect(notice).toHaveTextContent(/key mem-key$/));
+    // A member is told an admin initializes it.
+    expect(
+      await screen.findByText(/an admin has to initialize it again/),
+    ).toBeInTheDocument();
+    // The file's own page: its name, from the metadata read with the
+    // same lookup (which decrypts nothing).
+    expect(screen.getAllByText("app.env").length).toBeGreaterThan(0);
+    expect(mocks.read).toHaveBeenCalledWith("FindNodeMetadata", {
+      filesystem: "fs1",
+      inode: 5,
+    });
+    // Not the refusal as an error.
+    expect(screen.queryByText(/Encryption key not initialized/)).toBeNull();
+  });
+
+  it("reads the file again once an admin initialized the key", async () => {
+    mocks.admin.value = true;
+    let initialized = false;
+    mocks.write.mockImplementation(async (type) => {
+      if (type !== "InitializeEncryptionKey") {
+        throw new Error(`unexpected write ${type}`);
+      }
+      initialized = true;
+      return {};
+    });
+    serve(async () => {
+      if (!initialized) throw AWAITS_KEY;
+      return { ...METADATA, size: undefined, data: "API_KEY=[[api_key]]" };
+    });
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Initialize Encryption Key" }),
+    );
+    fireEvent.change(await screen.findByLabelText(/^Key/), {
+      target: { value: "key-material" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Initialize" }));
+    expect(await screen.findByTestId("editor")).toHaveTextContent(
+      "API_KEY=[[api_key]]",
+    );
+    expect(
+      screen.queryByText(/missing encryption key/),
+    ).not.toBeInTheDocument();
+  });
+
+  it("shows any other refusal as it is", async () => {
+    serve(async () => {
+      throw {
+        status: 503,
+        result: { error: "Failed to reach the KMS", trace: [] },
+      };
+    });
+    expect(
+      await screen.findByText(/Failed to reach the KMS/),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText(/missing encryption key/),
+    ).not.toBeInTheDocument();
+    expect(mocks.read).not.toHaveBeenCalledWith(
+      "FindNodeMetadata",
+      expect.anything(),
+    );
   });
 });

@@ -1,29 +1,10 @@
-import { useSetTitle, useUser } from "@/lib/hooks";
-import {
-  ActionIcon,
-  Center,
-  Group,
-  Loader,
-  PasswordInput,
-  Stack,
-  Text,
-  TextInput,
-} from "@mantine/core";
-import { notifications } from "@mantine/notifications";
-import { Types } from "cicada_client";
-import { Save } from "lucide-react";
-import { useState } from "react";
+import { useSetTitle, useUser, useWrite } from "@/lib/hooks";
+import { purgeDrafts } from "@/lib/drafts";
+import { Center, Group, Loader, Text } from "@mantine/core";
+import { MoghAuth, Types } from "cicada_client";
+import { LogOut } from "lucide-react";
 import { ICONS } from "@/lib/icons";
-import {
-  EnableSwitch,
-  EnrollPasskey,
-  EnrollTotp,
-  LinkedLogins,
-  Page,
-  Section,
-  useLoginOptions,
-  useManageAuth,
-} from "mogh_ui";
+import { AuthProfileSections, ConfirmButton, Page, Section } from "mogh_ui";
 import ApiKeyTable from "@/pages/profile/api-keys";
 import ApiTokenTable from "@/pages/profile/api-tokens";
 import SigningKeyTable from "@/pages/profile/signing-keys";
@@ -46,119 +27,24 @@ export default function ProfilePage() {
 
 function ProfileInner({ user }: { user: Types.UserEntity }) {
   const { refetch: refetchUser } = useUser();
-  const options = useLoginOptions().data;
-  const [username, setUsername] = useState(user.username);
-  const [password, setPassword] = useState("");
-  const { mutate: updateUsername } = useManageAuth("UpdateUsername", {
-    onSuccess: () => {
-      notifications.show({ message: "Username updated.", color: "green" });
-      refetchUser();
-    },
-  });
-  const { mutate: updatePassword } = useManageAuth("UpdatePassword", {
-    onSuccess: () => {
-      notifications.show({ message: "Password updated.", color: "green" });
-      setPassword("");
-      refetchUser();
-    },
-  });
-  const { mutate: updateExternalSkip2fa } = useManageAuth(
-    "UpdateExternalSkip2fa",
-    {
-      onSuccess: () => {
-        notifications.show({
-          message: "External login skip 2fa mode updated.",
-          color: "green",
-        });
-        refetchUser();
-      },
-    },
-  );
 
   return (
     <Page title="Profile" icon={ICONS.User} mb="30vh">
-      <Section
-        title="Login"
-        titleFz="h3"
-        icon={<ICONS.Key size="1.2rem" />}
-        withBorder
-      >
-        <Stack gap="0">
-          <Group>
-            <Text ff="monospace">Username:</Text>
-
-            <TextInput
-              placeholder="Update username"
-              value={username}
-              onChange={(e) => setUsername(e.target.value)}
-              w={250}
-            />
-
-            <ActionIcon
-              onClick={() => updateUsername({ username })}
-              disabled={!username || username === user.username}
-            >
-              <Save size="1rem" />
-            </ActionIcon>
-          </Group>
-
-          {options?.local && (
-            <Group mt="sm">
-              <Text ff="monospace">Password:</Text>
-
-              <PasswordInput
-                placeholder="Update password"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                w={250}
-              />
-
-              <ActionIcon
-                onClick={() => updatePassword({ password })}
-                disabled={!password}
-              >
-                <Save size="1rem" />
-              </ActionIcon>
-            </Group>
-          )}
-        </Stack>
-      </Section>
-
-      <LinkedLogins
+      {/* The username / password, the linked logins and the second
+          factor are mogh_ui's, over the auth api. */}
+      <AuthProfileSections
+        user={{
+          username: user.username,
+          passwordSet: user.password,
+          totpEnrolled: user.totp,
+          passkeyEnrolled: user.passkey,
+          externalSkip2fa: user.external_skip_2fa,
+          // Links are per provider (any number of them), not per kind.
+          linkedLogins: user.external_logins,
+        }}
         refetchUser={refetchUser}
-        passwordSet={user?.password}
-        // Links are per provider (any number of them), not per kind.
-        linkedLogins={user?.external_logins}
+        loginExtra={<EndSessions userId={user.id} />}
       />
-
-      <Section
-        title="2FA"
-        titleFz="h3"
-        icon={<ICONS.Lock size="1.2rem" />}
-        withBorder
-      >
-        <Group>
-          <EnrollPasskey
-            userInvalidate={refetchUser}
-            passkeyEnrolled={user?.passkey}
-            totpEnrolled={user?.totp}
-          />
-          <EnrollTotp
-            userInvalidate={refetchUser}
-            passkeyEnrolled={user?.passkey}
-            totpEnrolled={user?.totp}
-          />
-          {(user.totp || user.passkey) && (
-            <EnableSwitch
-              label="Skip 2FA for external logins"
-              checked={user.external_skip_2fa}
-              onCheckedChange={(external_skip_2fa) =>
-                updateExternalSkip2fa({ external_skip_2fa })
-              }
-            />
-          )}
-        </Group>
-      </Section>
 
       <Section
         title="Signing Keys"
@@ -191,5 +77,36 @@ function ProfileInner({ user }: { user: Types.UserEntity }) {
         <ApiTokenTable noBorder />
       </Section>
     </Page>
+  );
+}
+
+/** Ends every session of the user (`EndUserSessions`), this one
+ * included: the UI, a Vault client's token, a workload's exchanged
+ * token. Api keys, signing keys and api tokens keep working. */
+export function EndSessions({ userId }: { userId: string }) {
+  const { mutate, isPending } = useWrite("EndUserSessions", {
+    onSuccess: () => {
+      // This tab's token has ended with the others: back to the
+      // login page, signed out (the user's drafts go too).
+      MoghAuth.LOGIN_TOKENS.remove(userId);
+      purgeDrafts([userId]);
+      location.reload();
+    },
+  });
+  return (
+    <Group mt="sm">
+      <ConfirmButton
+        icon={<LogOut size="1rem" />}
+        onClick={() => mutate({})}
+        loading={isPending}
+        confirmProps={{ variant: "filled", color: "red" }}
+      >
+        Log Out Everywhere
+      </ConfirmButton>
+      <Text c="dimmed" size="sm">
+        Ends every login session of yours, this one included. Keys and api
+        tokens keep working.
+      </Text>
+    </Group>
   );
 }

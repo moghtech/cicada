@@ -1,53 +1,24 @@
+import { providerConnectionFields } from "@/components/provider-config";
 import {
-  ProviderAuthRow,
-  providerConnectionFields,
-  runProviderSave,
-} from "@/components/provider-config";
-import {
-  useInvalidate,
-  useRead,
-  useSetTitle,
-  useUser,
-  useWrite,
-} from "@/lib/hooks";
+  credentialFields,
+  ProviderDetails,
+  ProviderPageHeader,
+  useProviderPage,
+} from "@/components/provider-page";
+import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
-import {
-  Button,
-  Group,
-  PasswordInput,
-  Popover,
-  Stack,
-  Text,
-  TextInput,
-} from "@mantine/core";
+import { Button, Group, Popover, Stack, Text, TextInput } from "@mantine/core";
 import { notifications } from "@mantine/notifications";
 import { Types } from "cicada_client";
-import {
-  Config,
-  ConfigItem,
-  EntityHeader,
-  EntityPage,
-  PageGuard,
-  Section,
-  InfoRow,
-} from "mogh_ui";
+import { Config, EntityPage, PageGuard, Section, InfoRow } from "mogh_ui";
 import { useState } from "react";
-import { useNavigate, useParams } from "react-router-dom";
-import ConfirmDelete from "@/components/confirm-delete";
-import {
-  ArchiveStatusRow,
-  CredentialRow,
-  TimestampRows,
-} from "@/components/record-details";
-import ResourceSelector from "@/components/resource-selector";
+import { useParams } from "react-router-dom";
 import LogsSection from "@/components/logs-table";
 import { FilesystemsTable } from "@/pages/filesystems/filesystems";
-import { hostPathDescription } from "@/lib/host-paths";
 import {
   planFilesystemProviderSave,
   type FilesystemProviderConfig as ProviderConfig,
 } from "@/lib/filesystem-provider";
-import EndpointReentryNotice from "@/components/endpoint-reentry";
 import {
   endpointDescription,
   kindLabel,
@@ -62,19 +33,21 @@ import { keyedByParam } from "@/lib/keyed-page";
  * and the filesystems table's selection belong to one provider. */
 export default keyedByParam("filesystemProvider", FilesystemProviderPage);
 
+/** What the provider's writes (and a refresh) change: its own reads,
+ * and the filesystems sourced from it with their files. */
+const INVALIDATE = [
+  "ListFilesystemProviders",
+  "GetFilesystemProvider",
+  "ListFilesystems",
+  "GetFilesystem",
+  "ListNodes",
+  "FindNode",
+] as const;
+
 function FilesystemProviderPage() {
   const { filesystemProvider: _filesystemProvider } = useParams() as {
     filesystemProvider: string;
   };
-
-  const user = useUser().data;
-  const isAdmin = user?.admin ?? false;
-  // The token file path and a local path endpoint are locations on
-  // the Core host: only a super admin sets them.
-  const superAdmin = user?.super_admin ?? false;
-
-  const inv = useInvalidate();
-  const nav = useNavigate();
 
   const { data: provider, isPending } = useRead("GetFilesystemProvider", {
     id: _filesystemProvider,
@@ -82,52 +55,34 @@ function FilesystemProviderPage() {
 
   useSetTitle(provider ? provider.name + " | File Providers" : undefined);
 
-  const archived = !!provider?.archived;
-
-  // Not persisted like the other pages' config drafts: the draft
-  // may hold a credential, which must not land in localStorage.
-  const [update, setUpdate] = useState<Partial<ProviderConfig>>({});
-
-  const invalidate = () =>
-    inv(
-      ["ListFilesystemProviders"],
-      ["GetFilesystemProvider"],
-      ["ListFilesystems"],
-      ["GetFilesystem"],
-      ["ListNodes"],
-      ["FindNode"],
-    );
-
-  const { mutateAsync: updateProvider } = useWrite("UpdateFilesystemProvider", {
-    onSuccess: () => {
-      invalidate();
-      inv(["GetEncryptionKeyUsage"]);
-      notifications.show({
-        message: "Saved changes to filesystem provider.",
-        color: "green",
-      });
+  const page = useProviderPage({
+    provider,
+    noun: "filesystem provider",
+    writes: {
+      update: "UpdateFilesystemProvider",
+      moveKey: "UpdateFilesystemProviderEncryptionKey",
+      restore: "RestoreFilesystemProvider",
+      delete: "DeleteFilesystemProvider",
     },
+    invalidate: INVALIDATE,
+    listPath: "/filesystem-providers",
+    // A local path endpoint is a super admin's.
+    plan: (provider, update, superAdmin) =>
+      planFilesystemProviderSave(
+        provider,
+        update,
+        superAdmin,
+        kindModule(provider.kind),
+      ),
   });
-
-  const { mutateAsync: updateProviderEncryptionKey } = useWrite(
-    "UpdateFilesystemProviderEncryptionKey",
-    {
-      onSuccess: () => {
-        invalidate();
-        inv(["GetEncryptionKeyUsage"]);
-        notifications.show({
-          message: "Moved the stored credential to the encryption key.",
-          color: "green",
-        });
-      },
-    },
-  );
+  const { isAdmin, superAdmin, archived } = page;
+  const inv = useInvalidate();
 
   const { mutate: refresh, isPending: refreshPending } = useWrite(
     "RefreshFilesystemProvider",
     {
       onSuccess: () => {
-        invalidate();
+        inv(...INVALIDATE.map((type) => [type] as [typeof type]));
         notifications.show({
           message: "Synced the sourced filesystems from their sources.",
           color: "green",
@@ -136,48 +91,6 @@ function FilesystemProviderPage() {
     },
   );
 
-  const { mutate: restore, isPending: restorePending } = useWrite(
-    "RestoreFilesystemProvider",
-    {
-      onSuccess: () => {
-        invalidate();
-        inv(["ListArchive"]);
-        notifications.show({
-          message: "Restored filesystem provider.",
-          color: "green",
-        });
-      },
-    },
-  );
-
-  const { mutateAsync: deleteProvider, isPending: deletePending } = useWrite(
-    "DeleteFilesystemProvider",
-    {
-      onSuccess: () => {
-        invalidate();
-        inv(["ListArchive"]);
-        notifications.show({
-          message: archived
-            ? "Permanently deleted filesystem provider."
-            : "Moved filesystem provider to the Archive.",
-          color: "green",
-        });
-        nav("/filesystem-providers");
-      },
-    },
-  );
-
-  /** See [planFilesystemProviderSave]. */
-  const save = async () => {
-    if (!provider) return;
-    await runProviderSave(
-      planFilesystemProviderSave(provider, update, superAdmin),
-      updateProvider,
-      updateProviderEncryptionKey,
-    );
-    setUpdate({});
-  };
-
   return (
     <PageGuard
       isPending={isPending}
@@ -185,84 +98,52 @@ function FilesystemProviderPage() {
     >
       {provider && (
         <EntityPage title={provider.name} backTo="/filesystem-providers">
-          <EntityHeader
-            name={provider.name}
-            state="Filesystem Provider"
-            status={kindLabel(provider.kind)}
+          <ProviderPageHeader
+            page={page}
+            provider={provider}
+            entityType="Filesystem Provider"
+            kind={kindLabel(provider.kind)}
             icon={ICONS.FilesystemProvider}
-            intent={archived ? "Critical" : "Good"}
-            onRename={
-              isAdmin && !archived
-                ? async (name) =>
-                    await updateProvider({ id: provider.id, name })
-                : undefined
-            }
-            action={
-              isAdmin && (
-                <ConfirmDelete
-                  entityType="Filesystem Provider"
-                  name={provider.name}
-                  action={archived ? "Permanently Delete" : undefined}
-                  note={
-                    archived
-                      ? "The sourced filesystems are released and become editable through the API again. Their files remain."
-                      : "The provider moves to the Archive, where it can be restored or permanently deleted. Syncing stops, but the sourced filesystems stay locked until the provider is permanently deleted."
-                  }
-                  onConfirm={async () => deleteProvider({ id: provider.id })}
-                  loading={deletePending}
-                  iconOnly
-                />
-              )
-            }
+            notes={{
+              archive:
+                "Syncing stops, but the sourced filesystems stay locked until the provider is permanently deleted.",
+              purge:
+                "The sourced filesystems are released and become editable through the API again. Their files remain.",
+            }}
           />
 
-          <Section
-            title="Details"
-            icon={<ICONS.Info size="1.3rem" />}
+          <ProviderDetails
+            page={page}
+            provider={provider}
             description={kindModule(provider.kind).description}
-          >
-            <Stack gap="xs">
-              <ArchiveStatusRow
-                archived={archived}
-                isAdmin={isAdmin}
-                onRestore={() => restore({ id: provider.id })}
-                restorePending={restorePending}
-                actions={
-                  <>
-                    <TestProvider provider={provider} />
-                    <Button
-                      leftSection={<ICONS.Restore size="1rem" />}
-                      onClick={() => refresh({ id: provider.id })}
-                      loading={refreshPending}
-                      variant="light"
-                    >
-                      Refresh
-                    </Button>
-                  </>
-                }
-              />
-              {/* Records are redacted for non-admins: the auth mode
-                  reads as signing key there, so it shows to admins. */}
-              {isAdmin && kindModule(provider.kind).auth && (
-                <ProviderAuthRow credentialId={provider.credential_id} />
-              )}
-              <CredentialRow
-                credentialSet={provider.credential_set}
-                paths={[provider.token_path]}
-                none={
-                  kindModule(provider.kind).credentialSources.includes("None")
-                    ? "None (public repositories)"
-                    : undefined
-                }
-              />
-              {provider.last_sync && (
+            actions={
+              <>
+                <TestProvider provider={provider} />
+                <Button
+                  leftSection={<ICONS.Restore size="1rem" />}
+                  onClick={() => refresh({ id: provider.id })}
+                  loading={refreshPending}
+                  variant="light"
+                >
+                  Refresh
+                </Button>
+              </>
+            }
+            auth={!!kindModule(provider.kind).auth}
+            credentialPaths={[provider.token_path]}
+            credentialNone={
+              kindModule(provider.kind).credentialSources.includes("None")
+                ? "None (public repositories)"
+                : undefined
+            }
+            moreRows={
+              provider.last_sync && (
                 <InfoRow label="Last Sync">
                   {new Date(provider.last_sync).toLocaleString()}
                 </InfoRow>
-              )}
-              <TimestampRows record={provider} />
-            </Stack>
-          </Section>
+              )
+            }
+          />
 
           <Section
             title="Filesystems"
@@ -274,12 +155,12 @@ function FilesystemProviderPage() {
 
           <ProviderConfig
             provider={provider}
-            update={update}
-            setUpdate={setUpdate}
+            update={page.update}
+            setUpdate={page.setUpdate}
             disabled={!isAdmin || archived}
             isAdmin={isAdmin}
             superAdmin={superAdmin}
-            onSave={save}
+            onSave={page.save}
           />
 
           <LogsSection lock={{ target: provider.id }} />
@@ -332,7 +213,12 @@ function ProviderConfig({
   // An endpoint (or Cicada credential id) change needs the
   // credential again: the notice says so, and resending the stored
   // token path greys out the rest.
-  const { reentry } = planFilesystemProviderSave(provider, update, superAdmin);
+  const { reentry } = planFilesystemProviderSave(
+    provider,
+    update,
+    superAdmin,
+    kindModule(provider.kind),
+  );
   const resend = reentry.required && !!update.resend_credential_files;
   // The credential inputs are exclusive: setting one greys the
   // others out.
@@ -384,83 +270,40 @@ function ProviderConfig({
               ? "The https token is write-only: it is never returned by the API. Set a new one to store it encrypted on the database, point the provider at a token file on the Core host, or clear the credential for public repositories. Setting one clears the others."
               : "The credential is write-only: it is never returned by the API. Set a new one to store it encrypted on the database, or point the provider at a file on the Core host. Setting one clears the other. A remote Core always needs one.",
             fields: {
-              resend_credential_files: (_, set) => (
-                <EndpointReentryNotice
-                  reentry={reentry}
-                  credential={auth ? labels.credential : module.credentialNoun}
-                  storedFiles={
-                    !provider.credential_set && !!provider.token_path
-                  }
-                  superAdmin={superAdmin}
-                  resend={resend}
-                  onResend={(resend_credential_files) =>
-                    set({ resend_credential_files })
-                  }
-                  resendDisabled={
+              ...credentialFields<ProviderConfig>({
+                provider,
+                update,
+                labels,
+                reentry,
+                resend,
+                superAdmin,
+                notice: {
+                  credential: auth ? labels.credential : module.credentialNoun,
+                  storedFiles:
+                    !provider.credential_set && !!provider.token_path,
+                  resendDisabled:
                     disabled ||
                     clearing ||
                     !!update.credential ||
-                    !!update.token_path
-                  }
-                  hint={
-                    clearable
-                      ? "Or clear the credential, if the repositories there are public."
-                      : undefined
-                  }
-                />
-              ),
-              encryption_key: (_, set) => (
-                <ConfigItem
-                  label="Encryption Key"
-                  description={
-                    update.credential
-                      ? "The key the new credential is encrypted under. Empty: the provider's current key, else the instance default."
-                      : "The key the stored credential is encrypted under. Changing it re-encrypts the credential under the new key."
-                  }
-                >
-                  <ResourceSelector
-                    type="EncryptionKey"
-                    selected={
-                      update.encryption_key ??
-                      provider.encryption_key ??
-                      undefined
-                    }
-                    onSelect={(encryption_key) => set({ encryption_key })}
-                    disabled={
-                      disabled || clearing || !!update.token_path || resend
-                    }
-                    targetProps={{ w: { base: "100%", sm: 400 } }}
-                  />
-                </ConfigItem>
-              ),
-              credential: (_, set) => (
-                <ConfigItem
-                  label={`New ${labels.credential}`}
-                  description="Stored encrypted under the encryption key selected above. Leave empty to keep the current credential."
-                >
-                  <PasswordInput
-                    value={update.credential ?? ""}
-                    onChange={(e) => set({ credential: e.currentTarget.value })}
-                    placeholder={labels.credentialPlaceholder}
-                    disabled={
-                      disabled || clearing || !!update.token_path || resend
-                    }
-                    error={credentialError}
-                    w={{ base: "100%", sm: 400 }}
-                  />
-                </ConfigItem>
-              ),
-              token_path: {
-                label: labels.tokenPath,
-                placeholder: labels.tokenPathPlaceholder,
-                description: hostPathDescription(
-                  "Read the credential from this file on the Core host instead of the database.",
-                  superAdmin,
-                ),
-                type: "string",
-                disabled:
+                    !!update.token_path,
+                  hint: clearable
+                    ? "Or clear the credential, if the repositories there are public."
+                    : undefined,
+                },
+                key: {
+                  shown: true,
+                  inline: !!update.credential,
+                  disabled:
+                    disabled || clearing || !!update.token_path || resend,
+                },
+                credential: {
+                  disabled:
+                    disabled || clearing || !!update.token_path || resend,
+                  error: credentialError,
+                },
+                tokenPathDisabled:
                   clearing || !!update.credential || !superAdmin || resend,
-              },
+              }),
               clear_credential: {
                 label: "Clear Credential",
                 description:

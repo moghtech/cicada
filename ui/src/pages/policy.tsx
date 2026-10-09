@@ -10,7 +10,7 @@ import {
   useWrite,
 } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
-import { useLocalStorage } from "@mantine/hooks";
+import { useDraft } from "@/lib/drafts";
 import { notifications } from "@mantine/notifications";
 import { Types } from "cicada_client";
 import {
@@ -29,10 +29,11 @@ export default function PolicyPage() {
 
   const { data: policy, isPending } = useRead("GetPolicy", { id: _policy });
 
-  const [update, setUpdate] = useLocalStorage<Partial<Types.PolicyRecord>>({
-    key: `${policy?.id}-update-v1`,
-    defaultValue: {},
-  });
+  // The user's unsaved edits, kept across reloads (`lib/drafts.ts`).
+  const [update, setUpdate] = useDraft<Partial<Types.PolicyRecord>>(
+    policy && `policy:${policy.id}`,
+    {},
+  );
 
   useSetTitle(policy ? policy.name + " | Policy" : undefined);
   const impliedGroupAccess = useImpliedGroupAccess();

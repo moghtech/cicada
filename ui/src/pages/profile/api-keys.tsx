@@ -26,9 +26,12 @@ export default function ApiKeyTable({ noBorder }: { noBorder?: boolean }) {
     placeholderData: keepPreviousData,
   });
 
+  // The api tokens table beside it shows each token's key by name,
+  // and Core deletes a key's tokens with it (cascade): both writes
+  // refresh it too.
   const { mutateAsync: update } = useWrite("UpdateApiKey", {
     onSuccess: () => {
-      inv(["ListApiKeys"]);
+      inv(["ListApiKeys"], ["ListApiTokens"]);
     },
   });
 
@@ -39,7 +42,7 @@ export default function ApiKeyTable({ noBorder }: { noBorder?: boolean }) {
         color: "green",
       });
       // The dashboard counts api keys too.
-      inv(["ListApiKeys"], ["GetCounts"]);
+      inv(["ListApiKeys"], ["ListApiTokens"], ["GetCounts"]);
       list.setSelected({});
     },
   });

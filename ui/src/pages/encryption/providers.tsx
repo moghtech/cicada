@@ -1,57 +1,29 @@
-import { TablePagination } from "@/components/pagination";
-import { keepPreviousData } from "@tanstack/react-query";
-import { DataTable, SearchInput, SortableHeader, Page } from "mogh_ui";
+import { ListToolbar, useEntityList } from "@/components/entity-list";
+import { DataTable, SortableHeader, Page } from "mogh_ui";
 import CreateKeyProvider from "@/create/key-provider";
-import {
-  useInvalidate,
-  useRead,
-  useSetTitle,
-  useUser,
-  useWrite,
-} from "@/lib/hooks";
+import { useSetTitle, useUser } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
-import { createdAtColumn, useListPage } from "@/lib/list";
+import { createdAtColumn } from "@/lib/list";
 import { Types } from "cicada_client";
-import { Badge, Group, Text } from "@mantine/core";
+import { Badge, Text } from "@mantine/core";
 import ResourceLink from "@/components/resource-link";
 import { useMemo } from "react";
-import { notifications } from "@mantine/notifications";
-import BatchDelete from "@/components/batch-delete";
 import { kindLabel } from "@/kinds/key-provider";
 
 const KeyProvidersPage = () => {
   useSetTitle("Key Providers");
 
-  const inv = useInvalidate();
   const isAdmin = useUser().data?.admin ?? false;
 
-  const {
-    search,
-    setSearch,
-    page,
-    setPage,
-    params,
-    tableSortProps,
-    setSelected,
-    selectedIds,
-    selectOptions,
-  } = useListPage({
+  const list = useEntityList({
+    list: "ListKeyProviders",
     tableKey: "key-providers-table-v2",
     sortKeys: Object.values(Types.KeyProviderSortBy),
+    batchDelete: "BatchDeleteKeyProviders",
+    noun: { singular: "Key Provider" },
+    archives: true,
   });
-  const { data } = useRead("ListKeyProviders", params, {
-    placeholderData: keepPreviousData,
-  });
-  const { mutateAsync: batchDelete } = useWrite("BatchDeleteKeyProviders", {
-    onSuccess: (deleted) => {
-      notifications.show({
-        message: `Deleted ${deleted.length} key provider${deleted.length === 1 ? "" : "s"}.`,
-        color: "green",
-      });
-      inv(["ListKeyProviders"]);
-      setSelected({});
-    },
-  });
+  const { table } = list;
 
   // Memoized on the (debounced) query result: search keystrokes
   // re-render the page, but the table only re-renders when its
@@ -59,10 +31,7 @@ const KeyProvidersPage = () => {
   const Table = useMemo(
     () => (
       <DataTable
-        tableKey="key-providers-table-v2"
-        data={data ?? []}
-        {...tableSortProps}
-        selectOptions={selectOptions}
+        {...table}
         columns={[
           {
             header: ({ column }) => (
@@ -117,26 +86,17 @@ const KeyProvidersPage = () => {
         ]}
       />
     ),
-    [data, selectOptions, tableSortProps],
+    [table],
   );
 
   return (
     <Page title="Key Providers" icon={ICONS.KeyProvider}>
-      <Group>
-        {isAdmin && <CreateKeyProvider />}
-        {isAdmin && (
-          <BatchDelete
-            entity="Key Provider"
-            items={data}
-            selectedIds={selectedIds}
-            onDelete={(ids) => batchDelete({ ids })}
-            note="The providers move to the Archive, where they can be restored or permanently deleted. A provider with encryption keys on it cannot be deleted."
-          />
-        )}
-        <SearchInput value={search} onSearch={setSearch} />
-
-        <TablePagination page={page} setPage={setPage} count={data?.length} />
-      </Group>
+      <ListToolbar
+        list={list}
+        create={isAdmin && <CreateKeyProvider />}
+        canDelete={isAdmin}
+        deleteNote="A provider with encryption keys on it cannot be deleted."
+      />
       {Table}
     </Page>
   );

@@ -1,14 +1,10 @@
-import { TablePagination } from "@/components/pagination";
-import { keepPreviousData } from "@tanstack/react-query";
-import BatchDelete from "@/components/batch-delete";
+import { ListToolbar, useEntityList } from "@/components/entity-list";
 import { DataTable, SortableHeader, Page } from "mogh_ui";
 import CreateOnboardingKey from "@/create/onboarding-key";
-import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
+import { useInvalidate, useSetTitle, useWrite } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
-import { timestampColumns, useListPage } from "@/lib/list";
-import { Group } from "@mantine/core";
+import { timestampColumns } from "@/lib/list";
 import { Types } from "cicada_client";
-import { notifications } from "@mantine/notifications";
 import CidrWhitelistInput from "@/components/cidr-whitelist-input";
 import GroupMultiSelector from "@/components/group-multi-selector";
 import ResourceLink from "@/components/resource-link";
@@ -18,53 +14,24 @@ export default function OnboardingKeysPage() {
   useSetTitle("Onboarding Keys");
 
   const inv = useInvalidate();
-  const {
-    page,
-    setPage,
-    params,
-    tableSortProps,
-    setSelected,
-    selectedIds,
-    selectOptions,
-  } = useListPage({
+  const list = useEntityList({
+    list: "ListOnboardingKeys",
     tableKey: "onboarding-keys-table-v2",
     sortKeys: Object.values(Types.OnboardingKeySortBy),
     search: false,
-  });
-  const { data } = useRead("ListOnboardingKeys", params, {
-    placeholderData: keepPreviousData,
+    batchDelete: "BatchDeleteOnboardingKeys",
+    noun: { singular: "Onboarding Key" },
+    archives: false,
+    invalidate: ["ListGroups"],
   });
   const { mutate: updateOnboardingKey } = useWrite("UpdateOnboardingKey", {
     onSuccess: () => inv(["ListOnboardingKeys"], ["ListGroups"]),
   });
-  const { mutateAsync: batchDelete } = useWrite("BatchDeleteOnboardingKeys", {
-    onSuccess: (deleted) => {
-      notifications.show({
-        message: `Deleted ${deleted.length} onboarding key${deleted.length === 1 ? "" : "s"}.`,
-        color: "green",
-      });
-      inv(["ListOnboardingKeys"], ["ListGroups"]);
-      setSelected({});
-    },
-  });
   return (
     <Page title="Onboarding Keys" icon={ICONS.OnboardingKey}>
-      <Group>
-        <CreateOnboardingKey />
-        <BatchDelete
-          entity="Onboarding Key"
-          items={data}
-          selectedIds={selectedIds}
-          onDelete={(ids) => batchDelete({ ids })}
-        />
-
-        <TablePagination page={page} setPage={setPage} count={data?.length} />
-      </Group>
+      <ListToolbar list={list} create={<CreateOnboardingKey />} />
       <DataTable
-        tableKey="onboarding-keys-table-v2"
-        data={data ?? []}
-        {...tableSortProps}
-        selectOptions={selectOptions}
+        {...list.table}
         columns={[
           {
             header: ({ column }) => (

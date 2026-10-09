@@ -1,7 +1,6 @@
 import {
   CopyButton,
   DataTable,
-  SearchInput,
   SharedTextUpdate,
   SortableHeader,
   useSharedTextUpdateData,
@@ -9,16 +8,14 @@ import {
 import CreateSecret from "@/create/secret";
 import EditSecretModal from "@/components/edit-secret-modal";
 import EnvFileModal from "@/components/env-file-modal";
-import { useInvalidate, useRead, useWrite } from "@/lib/hooks";
-import { timestampColumns, useListPage } from "@/lib/list";
+import { ListToolbar, useEntityList } from "@/components/entity-list";
+import { useInvalidate, useWrite } from "@/lib/hooks";
+import { timestampColumns } from "@/lib/list";
 import { Button, Group, Text } from "@mantine/core";
 import { Types } from "cicada_client";
 import { useMemo } from "react";
-import BatchDelete from "@/components/batch-delete";
 import { notifications } from "@mantine/notifications";
 import ResourceLink from "@/components/resource-link";
-import { TablePagination } from "@/components/pagination";
-import { keepPreviousData } from "@tanstack/react-query";
 
 /** The local secrets table of one environment (the environment
  * page's secrets section): the filter is fixed to the environment,
@@ -36,27 +33,17 @@ export default function SecretsTable({
 }) {
   const inv = useInvalidate();
 
-  const tableKey = "environment-secrets-table-v2";
-  const {
-    search,
-    setSearch,
-    page,
-    setPage,
-    params,
-    tableSortProps,
-    setSelected,
-    selectedIds,
-    selectOptions,
-  } = useListPage({
-    tableKey,
+  const list = useEntityList({
+    list: "ListSecrets",
+    params: { environments: [environment] },
+    tableKey: "environment-secrets-table-v2",
     sortKeys: Object.values(Types.SecretSortBy),
     deps: [environment],
+    batchDelete: "BatchDeleteSecrets",
+    noun: { singular: "Secret" },
+    archives: true,
   });
-  const { data } = useRead(
-    "ListSecrets",
-    { environments: [environment], ...params },
-    { placeholderData: keepPreviousData },
-  );
+  const { table } = list;
   const { mutate: updateSecret } = useWrite("UpdateSecret", {
     onSuccess: (secret) => {
       notifications.show({ message: "Updated secret.", color: "green" });
@@ -68,17 +55,6 @@ export default function SecretsTable({
     },
   });
 
-  const { mutateAsync: batchDelete } = useWrite("BatchDeleteSecrets", {
-    onSuccess: (deleted) => {
-      notifications.show({
-        message: `Deleted ${deleted.length} secret${deleted.length === 1 ? "" : "s"}.`,
-        color: "green",
-      });
-      inv(["ListSecrets"]);
-      setSelected({});
-    },
-  });
-
   const [updateMenuData, setUpdateMenuData] = useSharedTextUpdateData();
 
   // Memoized on the (debounced) query result: search keystrokes
@@ -87,11 +63,9 @@ export default function SecretsTable({
   const Table = useMemo(
     () => (
       <DataTable
-        tableKey={tableKey}
-        data={data ?? []}
-        {...tableSortProps}
+        {...table}
         selectOptions={{
-          ...selectOptions,
+          ...table.selectOptions,
           // Only rows the user can write (delete) are selectable.
           canSelectRow: () => write,
         }}
@@ -191,26 +165,17 @@ export default function SecretsTable({
         ]}
       />
     ),
-    [data, selectOptions, write, tableSortProps],
+    [table, write],
   );
 
   return (
     <>
-      <Group>
-        {write && <CreateSecret environment={environment} />}
-        <BatchDelete
-          entity="Secret"
-          items={data}
-          selectedIds={selectedIds}
-          onDelete={(ids) => batchDelete({ ids })}
-          note="The secrets move to the Archive, where they can be restored or permanently deleted."
-        />
-
+      <ListToolbar
+        list={list}
+        create={write && <CreateSecret environment={environment} />}
+      >
         <EnvFileModal environment={environment} write={write} />
-        <SearchInput value={search} onSearch={setSearch} />
-
-        <TablePagination page={page} setPage={setPage} count={data?.length} />
-      </Group>
+      </ListToolbar>
       {Table}
 
       <SharedTextUpdate data={updateMenuData} setData={setUpdateMenuData} />

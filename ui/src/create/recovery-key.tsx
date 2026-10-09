@@ -1,4 +1,3 @@
-import RevealOnce from "@/components/reveal-once";
 import InlineCode from "@/components/inline-code";
 import { useInvalidate, useWrite } from "@/lib/hooks";
 import { expiresTimestamp, type ExpiresOption } from "@/lib/expires";
@@ -7,6 +6,7 @@ import { useDisclosure } from "@mantine/hooks";
 import { notifications } from "@mantine/notifications";
 import { Types } from "cicada_client";
 import { Plus } from "lucide-react";
+import { HoldOpen, RevealOnce, useHoldOpen } from "mogh_ui";
 
 import { useState } from "react";
 
@@ -18,8 +18,9 @@ export default function CreateRecoveryKey({
   device: Types.DeviceRecord;
 }) {
   const [opened, { open, close }] = useDisclosure(false);
-  // The shown private key must not vanish on a stray click.
-  const [showingKey, setShowingKey] = useState(false);
+  // The shown private key must not vanish on a stray click or Escape:
+  // only its Done closes the modal then.
+  const { held, setHeld } = useHoldOpen();
   return (
     <>
       <Button onClick={open} leftSection={<Plus size="1rem" />}>
@@ -28,8 +29,9 @@ export default function CreateRecoveryKey({
       <Modal
         opened={opened}
         onClose={close}
-        onExitTransitionEnd={() => setShowingKey(false)}
-        closeOnClickOutside={!showingKey}
+        closeOnClickOutside={!held}
+        closeOnEscape={!held}
+        withCloseButton={!held}
         title={
           <Group gap="xs">
             <Text opacity={0.6}>Create Recovery Key:</Text>
@@ -37,11 +39,9 @@ export default function CreateRecoveryKey({
           </Group>
         }
       >
-        <CreateRecoveryKeyForm
-          device={device}
-          close={close}
-          onCreated={() => setShowingKey(true)}
-        />
+        <HoldOpen.Provider value={setHeld}>
+          <CreateRecoveryKeyForm device={device} close={close} />
+        </HoldOpen.Provider>
       </Modal>
     </>
   );
@@ -57,11 +57,9 @@ type ExpiresOptions = (typeof EXPIRES_OPTIONS)[number];
 function CreateRecoveryKeyForm({
   device,
   close,
-  onCreated,
 }: {
   device: Types.DeviceRecord;
   close: () => void;
-  onCreated: () => void;
 }) {
   const inv = useInvalidate();
   const [expires, setExpires] = useState<ExpiresOptions>("24 hours");
@@ -74,13 +72,13 @@ function CreateRecoveryKeyForm({
       });
       inv(["ListRecoveryKeys"]);
       setPrivateKey(private_key);
-      onCreated();
     },
   });
 
   if (privateKey) {
     return (
       <RevealOnce
+        confirmSaved
         message="Save the recovery key. It cannot be retrieved again later."
         values={[{ label: "Private key", value: privateKey, monospace: true }]}
         onDone={close}

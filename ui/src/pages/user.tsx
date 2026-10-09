@@ -13,7 +13,7 @@ import {
 } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
 import { Badge, Group, Text } from "@mantine/core";
-import { useLocalStorage } from "@mantine/hooks";
+import { useDraft } from "@/lib/drafts";
 import { notifications } from "@mantine/notifications";
 import { KeyRound } from "lucide-react";
 import {
@@ -37,10 +37,8 @@ export default function UserPage() {
   const { data: user, isPending } = useRead("GetUser", { id: _user });
   const impliedGroupAccess = useImpliedGroupAccess();
 
-  const [update, setUpdate] = useLocalStorage({
-    key: `${user?.id}-update-v1`,
-    defaultValue: {},
-  });
+  // The user's unsaved edits, kept across reloads (`lib/drafts.ts`).
+  const [update, setUpdate] = useDraft(user && `user:${user.id}`, {});
 
   useSetTitle(user ? user.username + " | User" : undefined);
 

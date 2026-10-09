@@ -1,14 +1,17 @@
 import { installDomShims, renderApp } from "@/test/render";
 import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import CreateSecret, { validateSecretName } from "./secret";
+import { validateSecretName } from "@/lib/names";
+import CreateSecret from "./secret";
 
 const mocks = vi.hoisted(() => ({
   read: vi.fn<(type: string, params: unknown) => Promise<unknown>>(),
   write: vi.fn<(type: string, params: unknown) => Promise<unknown>>(),
 }));
 
-vi.mock("mogh_auth_client", async () => ({
+vi.mock("mogh_auth_client", async (importOriginal) => ({
+  // The real module (isTokenRefusal, ...), with a fake store.
+  ...(await importOriginal<typeof import("mogh_auth_client")>()),
   LOGIN_TOKENS: (await import("@/test/login-tokens")).fakeLoginTokens(),
 }));
 vi.mock("@mantine/notifications", () => ({
@@ -100,6 +103,41 @@ describe("CreateSecret inline environment", () => {
     // one), and no secret goes out for the missing environment.
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(mocks.write).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("CreateSecret data", () => {
+  it("sends a multi-line value with its line breaks", async () => {
+    mocks.write.mockImplementation(async (type) =>
+      type === "CreateEnvironment" ? { id: "e1" } : {},
+    );
+    const environment = await openForm();
+    fireEvent.change(environment, { target: { value: "app" } });
+    const pem =
+      "-----BEGIN PRIVATE KEY-----\nMIIEv\n-----END PRIVATE KEY-----\n";
+    fireEvent.change(screen.getByLabelText("Data"), {
+      target: { value: pem },
+    });
+    await waitFor(() => expect(submit()).toBeEnabled());
+    fireEvent.click(submit());
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith("CreateSecret", {
+        name: "DB_URL",
+        environment: "e1",
+        data: pem,
+      }),
+    );
+  });
+
+  it("hides the value until it is revealed", async () => {
+    await openForm();
+    const data = screen.getByLabelText("Data");
+    expect(data.tagName).toBe("TEXTAREA");
+    expect(data).not.toHaveAttribute("data-revealed");
+    fireEvent.click(screen.getByRole("button", { name: "Show value" }));
+    expect(data).toHaveAttribute("data-revealed");
+    fireEvent.click(screen.getByRole("button", { name: "Hide value" }));
+    expect(data).not.toHaveAttribute("data-revealed");
   });
 });
 

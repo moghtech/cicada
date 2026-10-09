@@ -10,7 +10,7 @@ import { useNavigate, useParams } from "react-router-dom";
 import ConfirmDelete from "@/components/confirm-delete";
 import { Types } from "cicada_client";
 import { notifications } from "@mantine/notifications";
-import InitializeEncryptionKey from "@/components/initialize-encryption-key";
+import MissingKeyNotice from "@/components/missing-key-notice";
 import {
   EntityHeader,
   EntityPage,
@@ -346,37 +346,15 @@ export default function CheckpointPage() {
           </Group>
 
           {missingKey ? (
-            <>
-              <Text fz="h2">
-                Failed to read data: missing encryption key{" "}
-                <b>{missingKey.name}</b>
-              </Text>
-              {isAdmin &&
-                missingKey?.kind === Types.EncryptionKeyKind.Memory && (
-                  <Group>
-                    <InitializeEncryptionKey
-                      key_id={missingKey.id}
-                      onInit={() => inv(["GetCheckpoint", { id: _checkpoint }])}
-                    />
-                  </Group>
-                )}
-            </>
+            <MissingKeyNotice
+              encryptionKey={missingKey}
+              onInit={() => inv(["GetCheckpoint", { id: _checkpoint }])}
+            />
           ) : missingTargetKey ? (
-            <>
-              <Text fz="h2">
-                Failed to read data: missing encryption key{" "}
-                <b>{missingTargetKey.name}</b>
-              </Text>
-              {isAdmin &&
-                missingTargetKey?.kind === Types.EncryptionKeyKind.Memory && (
-                  <Group>
-                    <InitializeEncryptionKey
-                      key_id={missingTargetKey.id}
-                      onInit={() => inv([`Get${checkpoint.target.type}`])}
-                    />
-                  </Group>
-                )}
-            </>
+            <MissingKeyNotice
+              encryptionKey={missingTargetKey}
+              onInit={() => inv([`Get${checkpoint.target.type}`])}
+            />
           ) : compareCheckpoint ? (
             <MonacoDiffEditor
               language={

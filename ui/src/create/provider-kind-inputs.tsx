@@ -2,8 +2,9 @@ import AuthModeSelect from "@/components/auth-mode-select";
 import { apiKeyIdError } from "@/lib/cicada";
 import { hostFileOption, hostPathDescription } from "@/lib/host-paths";
 import {
+  CREDENTIAL_SOURCE_LABELS,
+  type AnyCredentialSource,
   type AuthMode,
-  type CredentialSource,
   type KindAuthModes,
   type ProviderKindLabels,
 } from "@/lib/kind-modules";
@@ -18,7 +19,7 @@ type ProviderFormValues = {
   credential_id: string;
   credential: string;
   auth_mode: AuthMode;
-  credential_source: CredentialSource;
+  credential_source: AnyCredentialSource;
 };
 
 /** The fields whose rules follow the kind. */
@@ -28,22 +29,28 @@ const CHECKED_ON_KIND_CHANGE = [
   "endpoint",
 ] as const;
 
+/** The credential sources of the secret and key providers. */
+const DATABASE_OR_FILE = ["Database", "File"] as const;
+
 /**
- * The inputs the key and secret provider create forms share after
- * the name: the kind (a switch revalidates the fields whose rules
- * follow it, and clears anything but an api key id left in the
- * Cicada api key field), the kind's connection inputs, the auth mode
- * and api key id of a kind with auth modes, the plain http warning
- * and the credential storage. The forms add their credential inputs
+ * The inputs the provider create forms (secret, key and filesystem
+ * providers) share after the name: the kind (a switch revalidates the
+ * fields whose rules follow it, clears anything but an api key id left
+ * in the Cicada api key field, and moves off a credential source the
+ * new kind doesn't offer), the kind's connection inputs, the auth mode
+ * and api key id of a kind with auth modes, the plain http warning and
+ * the credential storage. The forms add their credential inputs
  * below.
  */
 export function ProviderKindInputs<
   V extends ProviderFormValues,
   K extends string,
+  S extends AnyCredentialSource,
 >({
   form,
   kinds,
   kindLabel,
+  kindDescription,
   cicadaKind,
   module,
   labels,
@@ -51,6 +58,7 @@ export function ProviderKindInputs<
   authMode,
   setAuthMode,
   httpWarning,
+  credentialSources = () => [...DATABASE_OR_FILE] as S[],
   credentialSource,
   setCredentialSource,
   sourceDescriptions,
@@ -60,12 +68,18 @@ export function ProviderKindInputs<
   form: UseFormReturnType<V>;
   kinds: K[];
   kindLabel: (kind: K) => string;
+  /** Shown under the Kind select: the selected kind's description. */
+  kindDescription?: string;
   /** The Cicada kind: its api key field takes api key ids only. */
   cicadaKind: K;
-  /** The selected kind's module. */
+  /** The selected kind's module. Its `Fields` are the connection
+   * inputs (the endpoint at least). */
   module: {
     auth?: KindAuthModes;
-    Fields: (props: { form: UseFormReturnType<V> }) => ReactNode;
+    Fields: (props: {
+      form: UseFormReturnType<V>;
+      superAdmin: boolean;
+    }) => ReactNode;
   };
   /** The selected kind's labels for the selected auth mode. */
   labels: ProviderKindLabels;
@@ -73,17 +87,24 @@ export function ProviderKindInputs<
   authMode: AuthMode;
   setAuthMode: (mode: AuthMode) => void;
   httpWarning: string | null;
-  credentialSource: CredentialSource;
-  setCredentialSource: (source: CredentialSource) => void;
-  sourceDescriptions: Record<CredentialSource, string>;
+  /** The credential sources a kind offers. Default: Database and
+   * File, whatever the kind. */
+  credentialSources?: (kind: K) => S[];
+  credentialSource: S;
+  setCredentialSource: (source: S) => void;
+  sourceDescriptions: Record<S, string>;
   /** The file credential source's option label. */
   fileOptionLabel: string;
   /** Credential files on the Core host take a super admin. */
   superAdmin: boolean;
 }) {
-  // The shared fields, through the values both forms hold.
+  // The shared fields, through the values every form holds.
   const values = form as unknown as UseFormReturnType<ProviderFormValues>;
   const Fields = module.Fields;
+  const setSource = (source: S) => {
+    values.setFieldValue("credential_source", source);
+    setCredentialSource(source);
+  };
   return (
     <>
       <Select
@@ -104,6 +125,16 @@ export function ProviderKindInputs<
           }
           values.setFieldValue("kind", next);
           setKind(next);
+          // A kind without the selected credential source (a Cicada
+          // filesystem provider has no None) moves to the database.
+          const offered = credentialSources(next);
+          if (!offered.includes(current.credential_source as S)) {
+            setSource(
+              offered.includes("Database" as S)
+                ? ("Database" as S)
+                : offered[0],
+            );
+          }
           // The fields' rules follow the kind: a filled one shows its
           // error under the new rule, an empty one none yet.
           for (const field of CHECKED_ON_KIND_CHANGE) {
@@ -112,6 +143,7 @@ export function ProviderKindInputs<
           }
         }}
         label="Kind"
+        description={kindDescription}
         placeholder="Choose provider kind"
         key={form.key("kind")}
         data={kinds.map((value) => ({
@@ -121,7 +153,7 @@ export function ProviderKindInputs<
         allowDeselect={false}
         comboboxProps={{ withinPortal: false }}
       />
-      <Fields form={form} />
+      <Fields form={form} superAdmin={superAdmin} />
       {module.auth && (
         <AuthModeSelect
           auth={module.auth}
@@ -154,25 +186,19 @@ export function ProviderKindInputs<
       )}
       <Select
         {...form.getInputProps("credential_source")}
-        onChange={(value) => {
-          if (value) {
-            values.setFieldValue(
-              "credential_source",
-              value as CredentialSource,
-            );
-            setCredentialSource(value as CredentialSource);
-          }
-        }}
+        onChange={(value) => value && setSource(value as S)}
         label="Credential Storage"
         description={hostPathDescription(
           sourceDescriptions[credentialSource],
           superAdmin,
         )}
         key={form.key("credential_source")}
-        data={[
-          { value: "Database", label: "Encrypted on Database" },
-          hostFileOption(fileOptionLabel, superAdmin),
-        ]}
+        data={credentialSources(values.getValues().kind as K).map(
+          (source: AnyCredentialSource) =>
+            source === "File"
+              ? hostFileOption(fileOptionLabel, superAdmin)
+              : { value: source, label: CREDENTIAL_SOURCE_LABELS[source] },
+        )}
         allowDeselect={false}
         comboboxProps={{ withinPortal: false }}
       />

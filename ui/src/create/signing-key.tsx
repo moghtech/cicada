@@ -1,5 +1,5 @@
-import RevealOnce from "@/components/reveal-once";
-import { CopyButton, useManageAuth } from "mogh_ui";
+import { CopyButton, RevealOnce, useManageAuth } from "mogh_ui";
+import { CreatePopover } from "@/components/create-draft-popover";
 import { expiresTimestamp } from "@/lib/expires";
 import InlineCode from "@/components/inline-code";
 import { useInvalidate } from "@/lib/hooks";
@@ -14,14 +14,12 @@ import {
   Button,
   Code,
   Group,
-  Popover,
   SegmentedControl,
   Stack,
   Text,
   Textarea,
 } from "@mantine/core";
 import { useForm } from "@mantine/form";
-import { useDisclosure } from "@mantine/hooks";
 import { notifications } from "@mantine/notifications";
 import { Plus } from "lucide-react";
 import { useState } from "react";
@@ -38,25 +36,15 @@ import {
  * recent login for it (the auth api's reauthentication prompt
  * otherwise). No Shift+N: the api key form next to it has that. */
 export default function CreateSigningKey() {
-  const [opened, { close, toggle }] = useDisclosure(false);
   return (
-    <Popover
-      opened={opened}
-      position="bottom-start"
-      offset={16}
-      width="520"
-      onChange={toggle}
-      trapFocus
+    <CreatePopover
+      label="Create Signing Key"
+      width={520}
+      shortcut={false}
+      scroll={false}
     >
-      <Popover.Target>
-        <Button onClick={toggle} leftSection={<Plus size="1rem" />}>
-          Create Signing Key
-        </Button>
-      </Popover.Target>
-      <Popover.Dropdown p="1rem" mah="calc(100vh - 300px)" mih={0}>
-        <CreateSigningKeyForm close={close} />
-      </Popover.Dropdown>
-    </Popover>
+      {(close) => <CreateSigningKeyForm close={close} />}
+    </CreatePopover>
   );
 }
 
@@ -69,6 +57,9 @@ interface Created {
 function CreateSigningKeyForm({ close }: { close: () => void }) {
   const inv = useInvalidate();
   const [created, setCreated] = useState<Created | null>(null);
+  // A generated private key lives on in `created` for the display
+  // only: useManageAuth forgets a settled request, so the mutation
+  // (and the query client's cache) let go of it at once.
   const { mutate, isPending } = useManageAuth("CreateSigningKey", {
     onSuccess: (response: MoghAuth.Types.CreateSigningKeyResponse) => {
       notifications.show({
@@ -165,6 +156,7 @@ function CreatedSigningKey({
   });
   return (
     <RevealOnce
+      confirmSaved
       message={
         created.private_key
           ? "Save the private key. It cannot be retrieved again later: Core only keeps the public key."

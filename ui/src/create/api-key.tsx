@@ -1,10 +1,9 @@
-import RevealOnce from "@/components/reveal-once";
-import { useManageAuth, useShiftKeyListener } from "mogh_ui";
+import { RevealOnce, useManageAuth } from "mogh_ui";
+import { CreatePopover } from "@/components/create-draft-popover";
 import { expiresTimestamp } from "@/lib/expires";
 import { useInvalidate } from "@/lib/hooks";
-import { Button, Popover, Stack } from "@mantine/core";
+import { Button, Stack } from "@mantine/core";
 import { useForm } from "@mantine/form";
-import { useDisclosure } from "@mantine/hooks";
 import { notifications } from "@mantine/notifications";
 import { Plus } from "lucide-react";
 import { useState } from "react";
@@ -17,26 +16,10 @@ import {
 } from "./credential-fields";
 
 export default function CreateApiKey() {
-  const [opened, { open, close, toggle }] = useDisclosure(false);
-  useShiftKeyListener("N", () => open());
   return (
-    <Popover
-      opened={opened}
-      position="bottom-start"
-      offset={16}
-      width="450"
-      onChange={toggle}
-      trapFocus
-    >
-      <Popover.Target>
-        <Button onClick={toggle} leftSection={<Plus size="1rem" />}>
-          Create Api Key
-        </Button>
-      </Popover.Target>
-      <Popover.Dropdown p="1rem" mah="calc(100vh - 300px)">
-        <CreateApiKeyForm close={close} />
-      </Popover.Dropdown>
-    </Popover>
+    <CreatePopover label="Create Api Key" width={450} scroll={false}>
+      {(close) => <CreateApiKeyForm close={close} />}
+    </CreatePopover>
   );
 }
 
@@ -44,6 +27,9 @@ function CreateApiKeyForm({ close }: { close: () => void }) {
   const inv = useInvalidate();
   const [created, setCreated] =
     useState<MoghAuth.Types.CreateApiKeyResponse | null>(null);
+  // The secret lives on in `created` for the display only:
+  // useManageAuth forgets a settled request, so the mutation (and the
+  // query client's cache) let go of it at once.
   const { mutate, isPending } = useManageAuth("CreateApiKey", {
     onSuccess: (response) => {
       notifications.show({
@@ -64,6 +50,7 @@ function CreateApiKeyForm({ close }: { close: () => void }) {
   if (created) {
     return (
       <RevealOnce
+        confirmSaved
         message="Save the api key and secret. The secret cannot be retrieved again later."
         values={[
           { label: "Key", value: created.key },

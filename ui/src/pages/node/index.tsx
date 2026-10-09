@@ -1,11 +1,54 @@
-import { useRead } from "@/lib/hooks";
+import { awaitsKeyInitialization, useRead } from "@/lib/hooks";
 import { useParams } from "react-router-dom";
 import { lazy, useEffect } from "react";
 import { Center, Loader, Text } from "@mantine/core";
-import { useDisclosure, useLocalStorage } from "@mantine/hooks";
+import { useDisclosure } from "@mantine/hooks";
+import { useDraft } from "@/lib/drafts";
+import { Types } from "cicada_client";
 
 const Folder = lazy(() => import("@/pages/node/folder"));
 const File = lazy(() => import("@/pages/node/file"));
+
+/**
+ * The raw node at `inode` of `filesystem`, its contents included
+ * (FindNode). A file whose encryption key awaits initialization has
+ * none to serve: Core refuses the read (409) rather than answer the
+ * file without its data. Its metadata still reads (FindNodeMetadata,
+ * the same lookup, decrypts nothing), and the node comes back as Core
+ * used to answer it, with `data: null`: the file page shows the key's
+ * state for it (MissingKeyNotice), and its Initialize reads the file
+ * again. Any other failure is the read's error, as it is.
+ */
+function useRawNode(filesystem: string, inode: number) {
+  const read = useRead(
+    "FindNode",
+    { filesystem, inode, interpolated: false },
+    { enabled: inode > 1 },
+  );
+  const awaitsKey = awaitsKeyInitialization(read.error);
+  const metadata = useRead(
+    "FindNodeMetadata",
+    { filesystem, inode },
+    { enabled: inode > 1 && awaitsKey },
+  );
+  if (!awaitsKey) {
+    return { node: read.data, error: read.error, isPending: read.isPending };
+  }
+  if (metadata.data) {
+    const { size: _, ...node } = metadata.data;
+    return {
+      node: { ...node, data: null } as unknown as Types.NodeEntity,
+      error: undefined,
+      isPending: false,
+    };
+  }
+  // Without the metadata, the refusal shows as it is.
+  return {
+    node: undefined,
+    error: metadata.error ? read.error : undefined,
+    isPending: metadata.isPending,
+  };
+}
 
 const NodePage = () => {
   const { filesystem: _filesystem, inode: _inode } = useParams() as {
@@ -22,20 +65,18 @@ const NodePage = () => {
   // are a separate query on the file page, so an interpolation
   // failure (missing secret / environment) doesn't break the page.
   const {
-    data: node,
+    node,
     error: nodeError,
     isPending: nodePending,
-  } = useRead(
-    "FindNode",
-    { filesystem: _filesystem, inode, interpolated: false },
-    { enabled: inode > 1 },
-  );
+  } = useRawNode(_filesystem, inode);
 
   // The secret environments to interpolate, applied in order.
-  const [environments, setEnvironments] = useLocalStorage<string[]>({
-    key: `node-${node?.id}-environments-v1`,
-    defaultValue: [],
-  });
+  // The user's environments to show the file through, kept across
+  // reloads like a draft (`lib/drafts.ts`).
+  const [environments, setEnvironments] = useDraft<string[]>(
+    node && `node-environments:${node.id}`,
+    [],
+  );
 
   const filesystem = useRead(
     "GetFilesystem",

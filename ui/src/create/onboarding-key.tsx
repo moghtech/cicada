@@ -1,20 +1,12 @@
-import RevealOnce from "@/components/reveal-once";
 import CidrWhitelistInput from "@/components/cidr-whitelist-input";
+import { CreatePopover } from "@/components/create-draft-popover";
 import { expiresTimestamp, type ExpiresOption } from "@/lib/expires";
-import { useShiftKeyListener } from "mogh_ui";
 import { useInvalidate, useWrite } from "@/lib/hooks";
-import {
-  Button,
-  PasswordInput,
-  Popover,
-  Select,
-  Stack,
-  TextInput,
-} from "@mantine/core";
+import { Button, PasswordInput, Select, Stack, TextInput } from "@mantine/core";
 import { useForm } from "@mantine/form";
-import { useDisclosure } from "@mantine/hooks";
 import { notifications } from "@mantine/notifications";
 import { Plus } from "lucide-react";
+import { RevealOnce } from "mogh_ui";
 import { useState } from "react";
 import GroupMultiSelector from "@/components/group-multi-selector";
 import { keyMaxAgeOptions } from "@/components/key-max-age-selector";
@@ -22,32 +14,13 @@ import {
   onboardingPrivateKeyError,
   onboardingPrivateKeyValue,
 } from "@/lib/cicada";
+import { labelError } from "@/lib/names";
 
 export default function CreateOnboardingKey() {
-  const [opened, { open, close, toggle }] = useDisclosure(false);
-  useShiftKeyListener("N", () => open());
   return (
-    <Popover
-      opened={opened}
-      position="bottom-start"
-      offset={16}
-      width="500"
-      onChange={toggle}
-      trapFocus
-    >
-      <Popover.Target>
-        <Button onClick={toggle} leftSection={<Plus size="1rem" />}>
-          Create Onboarding Key
-        </Button>
-      </Popover.Target>
-      <Popover.Dropdown
-        p="1rem"
-        mah="calc(100vh - 300px)"
-        style={{ overflowY: "auto" }}
-      >
-        <CreateOnboardingKeyForm close={close} />
-      </Popover.Dropdown>
-    </Popover>
+    <CreatePopover label="Create Onboarding Key">
+      {(close) => <CreateOnboardingKeyForm close={close} />}
+    </CreatePopover>
   );
 }
 
@@ -96,7 +69,7 @@ function CreateOnboardingKeyForm({ close }: { close: () => void }) {
       private_key: "",
     },
     validate: {
-      name: (name) => (name.length ? null : "Name cannot be empty"),
+      name: labelError,
       private_key: onboardingPrivateKeyError,
     },
   });
@@ -104,6 +77,7 @@ function CreateOnboardingKeyForm({ close }: { close: () => void }) {
   if (createdPrivateKey) {
     return (
       <RevealOnce
+        confirmSaved
         message="Save the onboarding key. It cannot be retrieved again later."
         values={[
           { label: "Private key", value: createdPrivateKey, monospace: true },
@@ -170,7 +144,7 @@ function CreateOnboardingKeyForm({ close }: { close: () => void }) {
       <PasswordInput
         {...form.getInputProps("private_key")}
         label="Pre-existing Key (Optional)"
-        description="An Ed25519 private key (base64 PKCS#8 or PEM), or 32 characters or fewer used as the key itself. Empty: Core generates one."
+        description="An Ed25519 private key as PKCS#8 (PEM or base64 DER), or exactly 32 raw bytes used as the key itself (not a key file's path). Empty: Core generates one."
         placeholder="Enter key"
         key={form.key("private_key")}
       />

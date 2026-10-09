@@ -7,15 +7,12 @@ import {
   useWrite,
 } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
-import {
-  environmentHref,
-  isInSubtree,
-  splitPath,
-  validateEnvironmentName,
-} from "@/lib/environment";
+import { environmentHref, isInSubtree, splitPath } from "@/lib/environment";
+import { validateEnvironmentName } from "@/lib/names";
+import { checkedRename } from "@/lib/rename";
 import { Badge, Button, Group, Stack, Text } from "@mantine/core";
 import { notifications } from "@mantine/notifications";
-import { keepPreviousData, useQueryClient } from "@tanstack/react-query";
+import { useQueryClient } from "@tanstack/react-query";
 import { Types } from "cicada_client";
 import {
   DataTable,
@@ -23,12 +20,10 @@ import {
   EntityPage,
   PageBreadcrumbs,
   PageGuard,
-  SearchInput,
   Section,
   InfoRow,
 } from "mogh_ui";
 import { useNavigate, useParams } from "react-router-dom";
-import BatchDelete from "@/components/batch-delete";
 import ConfirmDelete from "@/components/confirm-delete";
 import ResourceSelector from "@/components/resource-selector";
 import ResourceLink, { EnvironmentLink } from "@/components/resource-link";
@@ -36,11 +31,14 @@ import EnvironmentPath from "@/components/environment-path";
 import FullEnvironmentModal from "@/components/full-environment-modal";
 import DescriptionInput from "@/components/description-input";
 import LogsSection from "@/components/logs-table";
-import { TablePagination } from "@/components/pagination";
 import CreateEnvironment from "@/create/environment";
-import { useListPage } from "@/lib/list";
+import { ListToolbar, useEntityList } from "@/components/entity-list";
 import SecretsTable from "@/pages/environments/secrets";
-import { environmentColumns } from "@/pages/environments/environments";
+import {
+  ENVIRONMENT_ARCHIVE_NOTE,
+  ENVIRONMENT_NOUN,
+  environmentColumns,
+} from "@/pages/environments/environments";
 import SecretMappingsTable from "@/pages/environments/mappings";
 import { useEffect, useMemo, useState } from "react";
 
@@ -112,7 +110,11 @@ export default function EnvironmentPage() {
       onSuccess: () => {
         invalidate();
         notifications.show({
-          message: "Environment deleted.",
+          // An active environment moves to the Archive; deleting an
+          // archived one (an admin's, from the Archive) is for good.
+          message: environment?.archived
+            ? "Permanently deleted environment."
+            : "Moved environment to the Archive.",
           color: "green",
         });
         nav("/environments");
@@ -170,20 +172,9 @@ export default function EnvironmentPage() {
             intent={unrotated > 0 ? "Critical" : "Good"}
             onRename={
               isAdmin
-                ? async (name) => {
-                    // Core's name rule, checked before the request
-                    // like the create form does.
-                    const error = validateEnvironmentName(name);
-                    if (error) {
-                      notifications.show({
-                        title: "Invalid name",
-                        message: error,
-                        color: "red",
-                      });
-                      return;
-                    }
-                    await updateEnvironment({ id: environment.id, name });
-                  }
+                ? checkedRename(validateEnvironmentName, (name) =>
+                    updateEnvironment({ id: environment.id, name }),
+                  )
                 : undefined
             }
             action={
@@ -191,7 +182,14 @@ export default function EnvironmentPage() {
                 <ConfirmDelete
                   entityType="Environment"
                   name={pathOf(environment)}
-                  note="The environment moves to the Archive, where it can be restored or permanently deleted. While archived it stops resolving; its secrets stay put. Deleting is refused while the environment has active child environments: archive or move them first."
+                  action={
+                    environment.archived ? "Permanently Delete" : undefined
+                  }
+                  note={
+                    environment.archived
+                      ? "The environment, its secrets and its mappings are deleted for good."
+                      : "The environment moves to the Archive, where it can be restored or permanently deleted. While archived it stops resolving; its secrets stay put. Deleting is refused while the environment has active child environments: archive or move them first."
+                  }
                   onConfirm={async () =>
                     deleteEnvironment({ id: environment.id })
                   }
@@ -259,41 +257,21 @@ function ChildrenSection({
 }: {
   environment: Types.EnvironmentRecord;
 }) {
-  const inv = useInvalidate();
   const isAdmin = useUser().data?.admin ?? false;
   const impliedGroupAccess = useImpliedGroupAccess();
 
-  const tableKey = "environment-children-table-v1";
-  const {
-    search,
-    setSearch,
-    page,
-    setPage,
-    params,
-    tableSortProps,
-    setSelected,
-    selectedIds,
-    selectOptions,
-  } = useListPage({
-    tableKey,
+  const list = useEntityList({
+    list: "ListEnvironments",
+    params: { parent: environment.id },
+    tableKey: "environment-children-table-v1",
     sortKeys: Object.values(Types.EnvironmentSortBy),
     deps: [environment.id],
+    batchDelete: "BatchDeleteEnvironments",
+    noun: ENVIRONMENT_NOUN,
+    archives: true,
+    invalidate: ["ListSecrets"],
   });
-  const { data, isPending } = useRead(
-    "ListEnvironments",
-    { parent: environment.id, ...params },
-    { placeholderData: keepPreviousData },
-  );
-  const { mutateAsync: batchDelete } = useWrite("BatchDeleteEnvironments", {
-    onSuccess: (deleted) => {
-      notifications.show({
-        message: `Deleted ${deleted.length} environment${deleted.length === 1 ? "" : "s"}.`,
-        color: "green",
-      });
-      inv(["ListEnvironments"], ["ListSecrets"]);
-      setSelected({});
-    },
-  });
+  const { table } = list;
 
   // Memoized on the (debounced) query result: search keystrokes
   // re-render the page, but the table only re-renders when its
@@ -301,16 +279,13 @@ function ChildrenSection({
   const Table = useMemo(
     () => (
       <DataTable
-        tableKey={tableKey}
-        data={data ?? []}
-        {...tableSortProps}
-        selectOptions={selectOptions}
+        {...table}
         // All rows are direct children, so the path order the name
         // sorts by is their name order.
         columns={environmentColumns()}
       />
     ),
-    [data, selectOptions, tableSortProps],
+    [table],
   );
 
   return (
@@ -324,27 +299,23 @@ function ChildrenSection({
           : "Policies granting this environment do not reach its children: grant them separately.")
       }
       mt="md"
-      isPending={isPending}
+      isPending={list.isPending}
     >
-      <Group>
-        {isAdmin && (
-          <CreateEnvironment parent={environment.id} disableKeyboardShortcut />
-        )}
-        {isAdmin && (
-          <BatchDelete
-            entity="Environment"
-            items={data}
-            selectedIds={selectedIds}
-            onDelete={(ids) => batchDelete({ ids })}
-            // Leaf names repeat across the tree: list full paths.
-            label={(child) => <EnvironmentPath path={pathOf(child)} />}
-            note="The environments move to the Archive, where they can be restored or permanently deleted. An archived environment stops resolving; its secrets stay put."
-          />
-        )}
-        <SearchInput value={search} onSearch={setSearch} />
-
-        <TablePagination page={page} setPage={setPage} count={data?.length} />
-      </Group>
+      <ListToolbar
+        list={list}
+        create={
+          isAdmin && (
+            <CreateEnvironment
+              parent={environment.id}
+              disableKeyboardShortcut
+            />
+          )
+        }
+        canDelete={isAdmin}
+        // Leaf names repeat across the tree: list full paths.
+        deleteLabel={(child) => <EnvironmentPath path={pathOf(child)} />}
+        deleteNote={ENVIRONMENT_ARCHIVE_NOTE}
+      />
       {Table}
     </Section>
   );

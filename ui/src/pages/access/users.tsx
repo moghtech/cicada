@@ -1,29 +1,18 @@
-import { TablePagination } from "@/components/pagination";
-import { keepPreviousData } from "@tanstack/react-query";
+import { ListToolbar, useEntityList } from "@/components/entity-list";
 import {
   DataTable,
   EnableSwitch,
-  SearchInput,
   SortableHeader,
   useLoginOptions,
   Page,
 } from "mogh_ui";
-import {
-  useInvalidate,
-  useRead,
-  useSetTitle,
-  useUser,
-  useWrite,
-} from "@/lib/hooks";
+import { useInvalidate, useSetTitle, useUser, useWrite } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
-import { timestampColumns, useListPage } from "@/lib/list";
+import { timestampColumns } from "@/lib/list";
 import { Types } from "cicada_client";
 import { useMemo } from "react";
 import CidrWhitelistInput from "@/components/cidr-whitelist-input";
 import GroupMultiSelector from "@/components/group-multi-selector";
-import { Group } from "@mantine/core";
-import BatchDelete from "@/components/batch-delete";
-import { notifications } from "@mantine/notifications";
 import CreateUser from "@/create/user";
 import ResourceLink from "@/components/resource-link";
 
@@ -33,33 +22,16 @@ export default function UsersPage() {
   const client = useUser().data;
   const loginOptions = useLoginOptions().data;
   const inv = useInvalidate();
-  const {
-    search,
-    setSearch,
-    page,
-    setPage,
-    params,
-    tableSortProps,
-    setSelected,
-    selectedIds,
-    selectOptions,
-  } = useListPage({
+  const list = useEntityList({
+    list: "ListUsers",
     tableKey: "users-table-v2",
     sortKeys: Object.values(Types.UserSortBy),
+    batchDelete: "BatchDeleteUsers",
+    noun: { singular: "User" },
+    archives: false,
+    invalidate: ["ListGroups"],
   });
-  const { data } = useRead("ListUsers", params, {
-    placeholderData: keepPreviousData,
-  });
-  const { mutateAsync: batchDelete } = useWrite("BatchDeleteUsers", {
-    onSuccess: (deleted) => {
-      notifications.show({
-        message: `Deleted ${deleted.length} user${deleted.length === 1 ? "" : "s"}.`,
-        color: "green",
-      });
-      inv(["ListUsers"], ["ListGroups"]);
-      setSelected({});
-    },
-  });
+  const { table } = list;
   const { mutate: updateUser } = useWrite("UpdateUser", {
     onSuccess: () => inv(["ListUsers"], ["ListGroups"]),
   });
@@ -77,10 +49,7 @@ export default function UsersPage() {
       user.super_admin && !client?.super_admin && !isSelf(user);
     return (
       <DataTable
-        tableKey="users-table-v2"
-        data={data ?? []}
-        {...tableSortProps}
-        selectOptions={selectOptions}
+        {...table}
         columns={[
           {
             header: ({ column }) => (
@@ -200,24 +169,14 @@ export default function UsersPage() {
         ]}
       />
     );
-  }, [data, selectOptions, client?.id, client?.super_admin, tableSortProps]);
+  }, [table, client?.id, client?.super_admin]);
   return (
     <Page title="Users" icon={ICONS.User}>
-      <Group>
-        {loginOptions?.local && <CreateUser />}
-
-        <BatchDelete
-          entity="User"
-          items={data}
-          selectedIds={selectedIds}
-          label={(user) => user.username}
-          onDelete={(ids) => batchDelete({ ids })}
-        />
-
-        <SearchInput value={search} onSearch={setSearch} />
-
-        <TablePagination page={page} setPage={setPage} count={data?.length} />
-      </Group>
+      <ListToolbar
+        list={list}
+        create={loginOptions?.local && <CreateUser />}
+        deleteLabel={(user) => user.username}
+      />
       {Table}
     </Page>
   );

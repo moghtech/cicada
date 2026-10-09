@@ -1,4 +1,5 @@
 import { installDomShims, renderApp } from "@/test/render";
+import { draftStorageKey } from "@/lib/drafts";
 import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import CreateFilesystemProvider from "./filesystem-provider";
@@ -9,7 +10,9 @@ const mocks = vi.hoisted(() => ({
   superAdmin: { value: false },
 }));
 
-vi.mock("mogh_auth_client", async () => ({
+vi.mock("mogh_auth_client", async (importOriginal) => ({
+  // The real module (isTokenRefusal, ...), with a fake store.
+  ...(await importOriginal<typeof import("mogh_auth_client")>()),
   LOGIN_TOKENS: (await import("@/test/login-tokens")).fakeLoginTokens(),
 }));
 vi.mock("@mantine/notifications", () => ({
@@ -31,8 +34,11 @@ vi.mock("cicada_client", async (importOriginal) => {
   };
 });
 
-/** The persisted create-form draft. */
-const DRAFT_KEY = "create-filesystem-provider-draft-v2";
+/** The persisted create-form draft (the signed in test user's). */
+const DRAFT_KEY = draftStorageKey(
+  "test-user",
+  "create-filesystem-provider-draft-v2",
+);
 
 beforeAll(installDomShims);
 afterEach(() => {

@@ -1,5 +1,11 @@
 import { installDomShims, renderApp } from "@/test/render";
-import { act, fireEvent, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { focusManager } from "@tanstack/react-query";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import CheckpointPage from "./checkpoint";
@@ -14,7 +20,9 @@ const mocks = vi.hoisted(() => ({
   archived: undefined as string | undefined,
 }));
 
-vi.mock("mogh_auth_client", async () => ({
+vi.mock("mogh_auth_client", async (importOriginal) => ({
+  // The real module (isTokenRefusal, ...), with a fake store.
+  ...(await importOriginal<typeof import("mogh_auth_client")>()),
   LOGIN_TOKENS: (await import("@/test/login-tokens")).fakeLoginTokens(),
 }));
 vi.mock("cicada_client", async (importOriginal) => {
@@ -162,7 +170,9 @@ describe("CheckpointPage delete", () => {
     await waitFor(() => expect(button).toBeEnabled());
     fireEvent.click(button);
     expect(
-      await screen.findByRole("button", { name: "Delete Checkpoint" }),
+      within(await screen.findByRole("dialog")).getByRole("button", {
+        name: "Delete Checkpoint",
+      }),
     ).toBeInTheDocument();
   });
 });

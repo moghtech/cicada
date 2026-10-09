@@ -9,7 +9,9 @@ const mocks = vi.hoisted(() => ({
   superAdmin: { value: false },
 }));
 
-vi.mock("mogh_auth_client", async () => ({
+vi.mock("mogh_auth_client", async (importOriginal) => ({
+  // The real module (isTokenRefusal, ...), with a fake store.
+  ...(await importOriginal<typeof import("mogh_auth_client")>()),
   LOGIN_TOKENS: (await import("@/test/login-tokens")).fakeLoginTokens(),
 }));
 vi.mock("@mantine/notifications", () => ({
@@ -61,8 +63,13 @@ const submit = () =>
   screen.getAllByRole("button", { name: "Create User" }).at(-1)!;
 
 describe("CreateUser", () => {
-  it("creates a user without a password (external logins only)", async () => {
+  it("creates a user without a password, who cannot log in", async () => {
     await openForm();
+    // No external login reaches such a user (D20).
+    expect(
+      screen.getByText(/^Without one the user cannot log in:/),
+    ).toBeVisible();
+    expect(screen.queryByText(/external login provider only/)).toBeNull();
     await waitFor(() => expect(submit()).toBeEnabled());
     fireEvent.click(submit());
     await waitFor(() =>
@@ -116,5 +123,51 @@ describe("CreateUser", () => {
     await openForm();
     expect(await screen.findByText("Admin")).toBeInTheDocument();
     expect(screen.getByText("Super Admin")).toBeInTheDocument();
+  });
+});
+
+describe("CreateUser admin switches", () => {
+  it.each(["Admin", "Super Admin"])(
+    "%s: Enter flips it, keeping the focus, not submitting",
+    async (name) => {
+      mocks.superAdmin.value = true;
+      await openForm();
+      const toggle = await screen.findByRole("switch", { name });
+      toggle.focus();
+      // Handled: no implicit submit of the form.
+      expect(fireEvent.keyDown(toggle, { key: "Enter" })).toBe(false);
+      expect(screen.getByRole("switch", { name })).toBeChecked();
+      expect(screen.getByRole("switch", { name })).toHaveFocus();
+      fireEvent.keyDown(document.activeElement!, { key: "Enter" });
+      expect(screen.getByRole("switch", { name })).not.toBeChecked();
+      expect(mocks.write).not.toHaveBeenCalled();
+    },
+  );
+
+  it("sends what Enter set", async () => {
+    mocks.superAdmin.value = true;
+    await openForm();
+    fireEvent.keyDown(await screen.findByRole("switch", { name: "Admin" }), {
+      key: "Enter",
+    });
+    await waitFor(() => expect(submit()).toBeEnabled());
+    fireEvent.click(submit());
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith(
+        "CreateUser",
+        expect.objectContaining({ admin: true, super_admin: false }),
+      ),
+    );
+  });
+
+  it("lets Escape on a switch close the form", async () => {
+    mocks.superAdmin.value = true;
+    await openForm();
+    const toggle = await screen.findByRole("switch", { name: "Admin" });
+    toggle.focus();
+    fireEvent.keyDown(toggle, { key: "Escape" });
+    await waitFor(() =>
+      expect(screen.queryByLabelText("Username")).not.toBeInTheDocument(),
+    );
   });
 });

@@ -1,4 +1,5 @@
 import { installDomShims, renderApp } from "@/test/render";
+import { draftStorageKey } from "@/lib/drafts";
 import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import CreateSecretProvider from "./secret-provider";
@@ -8,7 +9,9 @@ const mocks = vi.hoisted(() => ({
   write: vi.fn<(type: string, params: unknown) => Promise<unknown>>(),
 }));
 
-vi.mock("mogh_auth_client", async () => ({
+vi.mock("mogh_auth_client", async (importOriginal) => ({
+  // The real module (isTokenRefusal, ...), with a fake store.
+  ...(await importOriginal<typeof import("mogh_auth_client")>()),
   LOGIN_TOKENS: (await import("@/test/login-tokens")).fakeLoginTokens(),
 }));
 vi.mock("@mantine/notifications", () => ({
@@ -26,8 +29,11 @@ vi.mock("cicada_client", async (importOriginal) => {
   };
 });
 
-/** The persisted create-form draft. */
-const DRAFT_KEY = "create-secret-provider-draft-v3";
+/** The persisted create-form draft (the signed in test user's). */
+const DRAFT_KEY = draftStorageKey(
+  "test-user",
+  "create-secret-provider-draft-v3",
+);
 
 const SIGNING_KEY =
   "MC4CAQAwBQYDK2VwBCIEINTuctv5E1hK1bbY8fdp+K06/nwoy/HU++CXqI9EdVhC";
@@ -218,7 +224,9 @@ describe("CreateSecretProvider draft", () => {
         // The field the secret was in is cleared by the switch.
         expect(
           screen.getByLabelText(
-            kind === "Barbican" ? /^Application Credential ID/ : /^AppRole/,
+            kind === "Barbican"
+              ? /^Application Credential ID/
+              : /^AppRole Role ID/,
           ),
         ).toHaveValue("");
       } finally {
@@ -227,26 +235,59 @@ describe("CreateSecretProvider draft", () => {
     },
   );
 
-  it("never persists a secret as the credential id, whatever the kind", async () => {
-    await openForm({ kind: "Vault" });
-    const writes = storageWrites();
-    try {
-      const roleId = screen.getByLabelText(/^AppRole/);
-      fireEvent.change(roleId, { target: { value: "S_secret_S" } });
-      fireEvent.change(roleId, { target: { value: SIGNING_KEY } });
-      fireEvent.change(roleId, { target: { value: "role-1234" } });
-      await waitFor(() =>
+  it.each([
+    [
+      "Vault",
+      /^AppRole Role ID/,
+      ["hvs.CAESIJ0vaultTokenAbc", "s.legacyVaultToken1"],
+    ],
+    [
+      "Barbican",
+      /^Application Credential ID/,
+      ["gAAAAABkBarbicanSecret", "a3f5e6c7d8b94c0e8f1a2b3c4d5e6f70"],
+    ],
+  ] as const)(
+    "never persists a %s credential id: a token pasted one field too high stays out",
+    async (kind, label, pasted) => {
+      await openForm({ kind });
+      const writes = storageWrites();
+      try {
+        const id = screen.getByLabelText(label);
+        for (const value of [...pasted, "S_secret_S", SIGNING_KEY]) {
+          fireEvent.change(id, { target: { value } });
+        }
+        fireEvent.change(screen.getByLabelText(/^Name/), {
+          target: { value: "provider-1" },
+        });
+        await waitFor(() =>
+          expect(JSON.parse(window.localStorage.getItem(DRAFT_KEY)!).name).toBe(
+            "provider-1",
+          ),
+        );
         expect(
           JSON.parse(window.localStorage.getItem(DRAFT_KEY)!).credential_id,
-        ).toBe("role-1234"),
-      );
-      for (const value of writes.values()) {
-        expect(value).not.toContain("S_secret_S");
-        expect(value).not.toContain(SIGNING_KEY.slice(0, 16));
+        ).toBe("");
+        for (const value of writes.values()) {
+          for (const secret of [...pasted, "S_secret_S", SIGNING_KEY]) {
+            expect(value).not.toContain(secret.slice(0, 16));
+          }
+        }
+      } finally {
+        writes.restore();
       }
-    } finally {
-      writes.restore();
-    }
+    },
+  );
+
+  it("keeps a Cicada api key id", async () => {
+    await openForm({ kind: "Cicada", auth_mode: "ApiKey" });
+    fireEvent.change(screen.getByLabelText(/^API Key/), {
+      target: { value: "K_remote_K" },
+    });
+    await waitFor(() =>
+      expect(
+        JSON.parse(window.localStorage.getItem(DRAFT_KEY)!).credential_id,
+      ).toBe("K_remote_K"),
+    );
   });
 });
 
@@ -281,11 +322,11 @@ describe("CreateSecretProvider kind switch", () => {
     expect(
       screen.queryByText(/Enter the remote API key/),
     ).not.toBeInTheDocument();
-    expect(screen.getByLabelText(/^AppRole/)).toHaveValue("");
+    expect(screen.getByLabelText(/^AppRole Role ID/)).toHaveValue("");
     await waitFor(() => expect(submit()).toBeEnabled());
 
     // Back to Cicada, a Vault role id shows why Create is disabled.
-    fireEvent.change(screen.getByLabelText(/^AppRole/), {
+    fireEvent.change(screen.getByLabelText(/^AppRole Role ID/), {
       target: { value: "role-id" },
     });
     await pick("Vault / OpenBao", "Cicada");
@@ -316,5 +357,116 @@ describe("CreateSecretProvider kind switch", () => {
       screen.queryByText(/Application credential ID is required/),
     ).not.toBeInTheDocument();
     expect(submit()).toBeDisabled();
+  });
+});
+
+describe("CreateSecretProvider Vault settings", () => {
+  /** Opens a Vault draft with its address and fills the token. */
+  async function openVault(draft: object = {}) {
+    await openForm({ kind: "Vault", endpoint: "https://vault.test", ...draft });
+    fireEvent.change(screen.getByLabelText(/^Token \/ Secret ID/), {
+      target: { value: "hvs.token" },
+    });
+  }
+
+  it("sends the namespace and the mounts", async () => {
+    await openVault();
+    fireEvent.change(screen.getByLabelText(/^Vault Namespace/), {
+      target: { value: "admin/team-a" },
+    });
+    fireEvent.change(screen.getByLabelText(/^KV Mount/), {
+      target: { value: "teams/a" },
+    });
+    fireEvent.change(screen.getByLabelText(/^AppRole Mount/), {
+      target: { value: "auth/team-approle" },
+    });
+    await waitFor(() => expect(submit()).toBeEnabled());
+    fireEvent.click(submit());
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith(
+        "CreateSecretProvider",
+        expect.objectContaining({
+          kind: "Vault",
+          namespace: "admin/team-a",
+          kv_mount: "teams/a",
+          approle_mount: "auth/team-approle",
+        }),
+      ),
+    );
+  });
+
+  it("leaves unset ones out", async () => {
+    await openVault();
+    await waitFor(() => expect(submit()).toBeEnabled());
+    fireEvent.click(submit());
+    await waitFor(() => expect(mocks.write).toHaveBeenCalled());
+    const [, sent] = mocks.write.mock.calls[0] as [string, object];
+    expect(sent).toMatchObject({
+      namespace: undefined,
+      kv_mount: undefined,
+      approle_mount: undefined,
+    });
+  });
+
+  it("refuses what Core refuses, in its words", async () => {
+    await openVault();
+    fireEvent.change(screen.getByLabelText(/^KV Mount/), {
+      target: { value: "/teams/a" },
+    });
+    expect(
+      await screen.findByText(
+        "Invalid Vault 'kv_mount': write it without surrounding slashes or whitespace",
+      ),
+    ).toBeVisible();
+    fireEvent.change(screen.getByLabelText(/^AppRole Mount/), {
+      target: { value: "approle" },
+    });
+    expect(
+      await screen.findByText(
+        "Invalid Vault 'approle_mount': an auth method is mounted under 'auth/', eg. 'auth/approle'",
+      ),
+    ).toBeVisible();
+    expect(submit()).toBeDisabled();
+    fireEvent.submit(submit().closest("form")!);
+    expect(mocks.write).not.toHaveBeenCalled();
+  });
+
+  it("sends none of them for another kind", async () => {
+    // Left in the draft by a Vault one.
+    await openForm({
+      kind: "Barbican",
+      endpoint: "https://keymanager.test",
+      auth_endpoint: "https://keystone.test",
+      credential_id: "app-cred",
+      namespace: "admin",
+      kv_mount: "teams/a",
+      approle_mount: "auth/team-approle",
+    });
+    expect(screen.queryByLabelText(/^Vault Namespace/)).not.toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText(/^Application Credential Secret/), {
+      target: { value: "secret" },
+    });
+    await waitFor(() => expect(submit()).toBeEnabled());
+    fireEvent.click(submit());
+    await waitFor(() => expect(mocks.write).toHaveBeenCalled());
+    const [, sent] = mocks.write.mock.calls[0] as [string, object];
+    expect(sent).toMatchObject({
+      kind: "Barbican",
+      namespace: undefined,
+      kv_mount: undefined,
+      approle_mount: undefined,
+    });
+  });
+
+  it("keeps them in the draft", async () => {
+    await openVault();
+    fireEvent.change(screen.getByLabelText(/^KV Mount/), {
+      target: { value: "teams/a" },
+    });
+    await waitFor(() =>
+      expect(
+        JSON.parse(window.localStorage.getItem(DRAFT_KEY) ?? "{}"),
+      ).toMatchObject({ kv_mount: "teams/a" }),
+    );
   });
 });

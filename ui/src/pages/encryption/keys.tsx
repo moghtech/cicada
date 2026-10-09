@@ -1,29 +1,14 @@
-import { TablePagination } from "@/components/pagination";
-import { keepPreviousData } from "@tanstack/react-query";
-import {
-  DataTable,
-  fmtUpperCamelcase,
-  SearchInput,
-  SortableHeader,
-  Page,
-} from "mogh_ui";
+import { ListToolbar, useEntityList } from "@/components/entity-list";
+import { DataTable, fmtUpperCamelcase, SortableHeader, Page } from "mogh_ui";
 import InitializeEncryptionKey from "@/components/initialize-encryption-key";
 import CreateEncryptionKey from "@/create/encryption-key";
-import {
-  useInvalidate,
-  useRead,
-  useSetTitle,
-  useUser,
-  useWrite,
-} from "@/lib/hooks";
+import { useSetTitle, useUser } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
-import { ListColumn, timestampColumns, useListPage } from "@/lib/list";
+import { ListColumn, timestampColumns } from "@/lib/list";
 import { Types } from "cicada_client";
 import { Badge, Group, Text } from "@mantine/core";
 import ResourceLink from "@/components/resource-link";
 import { useMemo } from "react";
-import { notifications } from "@mantine/notifications";
-import BatchDelete from "@/components/batch-delete";
 
 const EncryptionKeysPage = () => {
   useSetTitle("Encryption Keys");
@@ -43,45 +28,22 @@ export function EncryptionKeysTable({
 }: {
   provider?: Types.KeyProviderRecord;
 }) {
-  const inv = useInvalidate();
   const isAdmin = useUser().data?.admin ?? false;
 
-  const tableKey = provider
-    ? "provider-encryption-keys-table-v2"
-    : "encryption-keys-table-v3";
-  const {
-    search,
-    setSearch,
-    page,
-    setPage,
-    params,
-    tableSortProps,
-    setSelected,
-    selectedIds,
-    selectOptions,
-  } = useListPage({
-    tableKey,
+  const list = useEntityList({
+    list: "ListEncryptionKeys",
+    params: { provider: provider?.id },
+    tableKey: provider
+      ? "provider-encryption-keys-table-v2"
+      : "encryption-keys-table-v3",
     sortKeys: Object.values(Types.EncryptionKeySortBy),
     // The page and selection belong to one provider's listing.
     deps: [provider?.id],
+    batchDelete: "BatchDeleteEncryptionKeys",
+    noun: { singular: "Encryption Key" },
+    archives: true,
   });
-  const { data } = useRead(
-    "ListEncryptionKeys",
-    { ...params, provider: provider?.id },
-    {
-      placeholderData: keepPreviousData,
-    },
-  );
-  const { mutateAsync: batchDelete } = useWrite("BatchDeleteEncryptionKeys", {
-    onSuccess: (deleted) => {
-      notifications.show({
-        message: `Deleted ${deleted.length} encryption key${deleted.length === 1 ? "" : "s"}.`,
-        color: "green",
-      });
-      inv(["ListEncryptionKeys"]);
-      setSelected({});
-    },
-  });
+  const { table } = list;
 
   // Memoized on the (debounced) query result: search keystrokes
   // re-render the page, but the table only re-renders when its
@@ -89,10 +51,7 @@ export function EncryptionKeysTable({
   const Table = useMemo(
     () => (
       <DataTable
-        tableKey={tableKey}
-        data={data ?? []}
-        {...tableSortProps}
-        selectOptions={selectOptions}
+        {...table}
         columns={[
           {
             header: ({ column }) => (
@@ -182,29 +141,20 @@ export function EncryptionKeysTable({
         ]}
       />
     ),
-    [data, isAdmin, provider, selectOptions, tableKey, tableSortProps],
+    [table, isAdmin, provider],
   );
 
   return (
     <>
-      <Group>
-        {/* An archived provider takes no new keys (restore it first). */}
-        {isAdmin && !provider?.archived && (
-          <CreateEncryptionKey provider={provider} />
-        )}
-        {isAdmin && (
-          <BatchDelete
-            entity="Encryption Key"
-            items={data}
-            selectedIds={selectedIds}
-            onDelete={(ids) => batchDelete({ ids })}
-            note="The keys move to the Archive, where they can be restored or permanently deleted."
-          />
-        )}
-        <SearchInput value={search} onSearch={setSearch} />
-
-        <TablePagination page={page} setPage={setPage} count={data?.length} />
-      </Group>
+      <ListToolbar
+        list={list}
+        // An archived provider takes no new keys (restore it first).
+        create={
+          isAdmin &&
+          !provider?.archived && <CreateEncryptionKey provider={provider} />
+        }
+        canDelete={isAdmin}
+      />
       {Table}
     </>
   );

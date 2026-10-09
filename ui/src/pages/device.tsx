@@ -27,7 +27,7 @@ import {
   TextInput,
   Tooltip,
 } from "@mantine/core";
-import { useLocalStorage } from "@mantine/hooks";
+import { useDraft } from "@/lib/drafts";
 import { notifications } from "@mantine/notifications";
 import { RowSelectionState } from "@tanstack/react-table";
 import { Types } from "cicada_client";
@@ -55,10 +55,8 @@ export default function DevicePage() {
   const { data: device, isPending } = useRead("GetDevice", { id: _device });
   const impliedGroupAccess = useImpliedGroupAccess();
 
-  const [update, setUpdate] = useLocalStorage({
-    key: `${device?.id}-update-v1`,
-    defaultValue: {},
-  });
+  // The user's unsaved edits, kept across reloads (`lib/drafts.ts`).
+  const [update, setUpdate] = useDraft(device && `device:${device.id}`, {});
 
   useSetTitle(device ? device.name + " | Device" : undefined);
 
@@ -445,6 +443,7 @@ function PublicKeysInput({
                   onClick={() =>
                     onChange(value.filter((_, index) => index !== i))
                   }
+                  aria-label="Remove this key"
                 >
                   <Trash2 size="1rem" />
                 </ActionIcon>

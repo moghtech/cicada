@@ -197,14 +197,17 @@ function Config({
   // The provider record's kind drives the path / field labels and
   // the modes on offer (Cicada: Map only; a mapping moving onto one
   // must switch).
-  const kind = useRead("GetSecretProvider", { id: provider }).data?.kind;
+  const providerRecord = useRead("GetSecretProvider", { id: provider }).data;
+  const kind = providerRecord?.kind;
+  // A Vault provider's KV mount: the path is the location under it.
+  const kvMount = providerRecord?.kv_mount;
   const modes = allowedModes(kind);
   const modeError =
     !kind || modes.includes(mode)
       ? null
       : `${kindLabel(kind)} providers take ${modes.map(fmtUpperCamelcase).join(" / ")} mode mappings only`;
-  const pathInput = mappingPathInput(kind, mode);
-  const pathError = validateMappingPath(path, kind, mode);
+  const pathInput = mappingPathInput(kind, mode, kvMount);
+  const pathError = validateMappingPath(path, kind, mode, kvMount);
   const showField = mode === Types.SecretMappingMode.Path && takesField(kind);
 
   const dirty = (Object.keys(edit) as (keyof ConfigUpdate)[]).some(

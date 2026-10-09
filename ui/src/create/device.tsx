@@ -9,6 +9,7 @@ import GroupMultiSelector from "@/components/group-multi-selector";
 import CidrWhitelistInput from "@/components/cidr-whitelist-input";
 import { keyMaxAgeOptions } from "@/components/key-max-age-selector";
 import { publicKeyValue, requiredPublicKeyError } from "@/lib/signing-key";
+import { labelError } from "@/lib/names";
 
 export default function CreateDevice() {
   const [opened, { open, close, toggle }] = useDisclosure(false);
@@ -69,7 +70,7 @@ function CreateDeviceForm({ close }: { close: () => void }) {
       key_max_age_secs: "0",
     },
     validate: {
-      name: (name) => (name.length ? null : "Name cannot be empty"),
+      name: labelError,
       public_key: (public_key: string) =>
         requiredPublicKeyError(public_key, "device"),
     },

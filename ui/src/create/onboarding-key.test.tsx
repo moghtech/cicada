@@ -1,5 +1,7 @@
 import { installDomShims, renderApp } from "@/test/render";
 import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { notifications } from "@mantine/notifications";
+import { setOnReauthenticationRequired } from "mogh_ui";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import CreateOnboardingKey from "./onboarding-key";
 
@@ -8,7 +10,9 @@ const mocks = vi.hoisted(() => ({
   write: vi.fn<(type: string, params: unknown) => Promise<unknown>>(),
 }));
 
-vi.mock("mogh_auth_client", async () => ({
+vi.mock("mogh_auth_client", async (importOriginal) => ({
+  // The real module (isTokenRefusal, ...), with a fake store.
+  ...(await importOriginal<typeof import("mogh_auth_client")>()),
   LOGIN_TOKENS: (await import("@/test/login-tokens")).fakeLoginTokens(),
 }));
 vi.mock("@mantine/notifications", () => ({
@@ -73,12 +77,7 @@ describe("CreateOnboardingKey pre-existing key", () => {
       PKCS8,
     ],
     [
-      "a raw key shorter than 32 characters",
-      "fleet-onboarding-key",
-      "fleet-onboarding-key",
-    ],
-    [
-      "a raw key of 32 characters",
+      "a raw key of exactly 32 bytes",
       "O_abcdefghijklmnopqrstuvwxyz12_O",
       "O_abcdefghijklmnopqrstuvwxyz12_O",
     ],
@@ -105,14 +104,97 @@ describe("CreateOnboardingKey pre-existing key", () => {
       "an X25519 key",
       "MC4CAQAwBQYDK2VuBCIEINTuctv5E1hK1bbY8fdp+K06/nwoy/HU++CXqI9EdVhC",
     ],
+    // Zero padded into the seed by Core before, a phrase anyone can
+    // guess: Core takes exactly 32 raw bytes now.
+    ["a raw key shorter than 32 bytes", "fleet-onboarding-key"],
+    // 32 bytes, but the path of a key file, which Core never reads.
+    ["a key file's path", "/run/secrets/cicada-onboard.priv"],
   ])("refuses %s", async (_, key) => {
     await openForm();
     fireEvent.change(privateKeyInput(), { target: { value: key } });
     await waitFor(() => expect(submit()).toBeDisabled());
   });
 
+  it.each([
+    ["a raw key shorter than 32 bytes", "prod"],
+    ["a key file's path", "file:/etc/cicada/onboarding-0001"],
+  ])("refuses %s with Core's words", async (_, key) => {
+    await openForm();
+    fireEvent.change(privateKeyInput(), { target: { value: key } });
+    fireEvent.submit(submit().closest("form")!);
+    expect(
+      await screen.findByText(
+        "Invalid onboarding private key: give an Ed25519 private key as PKCS#8 (PEM or base64 DER) or exactly 32 raw bytes, or leave it empty to have one generated",
+      ),
+    ).toBeVisible();
+    expect(mocks.write).not.toHaveBeenCalled();
+  });
+
+  it("describes the forms Core takes", async () => {
+    await openForm();
+    expect(
+      screen.getByText(/exactly 32 raw bytes used as the key itself/),
+    ).toBeVisible();
+  });
+
   it("hides the typed key", async () => {
     await openForm();
     expect(privateKeyInput()).toHaveAttribute("type", "password");
+  });
+});
+
+describe("CreateOnboardingKey name", () => {
+  it("refuses a name Core would refuse once trimmed", async () => {
+    await openForm();
+    const name = screen.getByLabelText("Name");
+    fireEvent.change(name, { target: { value: "   " } });
+    fireEvent.submit(submit().closest("form")!);
+    expect(await screen.findByText("Name cannot be empty")).toBeVisible();
+
+    fireEvent.change(name, { target: { value: "é".repeat(128) } });
+    fireEvent.submit(submit().closest("form")!);
+    expect(
+      await screen.findByText("Name is 256 bytes long, at most 255 allowed"),
+    ).toBeVisible();
+    expect(mocks.write).not.toHaveBeenCalled();
+
+    fireEvent.change(name, { target: { value: " fleet " } });
+    fireEvent.submit(submit().closest("form")!);
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith(
+        "CreateOnboardingKey",
+        expect.objectContaining({ name: " fleet " }),
+      ),
+    );
+  });
+});
+
+describe("CreateOnboardingKey from a session logged in too long ago", () => {
+  it("takes the user to log in again", async () => {
+    // Core gates a new onboarding key (lasting access) behind a recent
+    // login for a session (D16).
+    const loginAgain = vi.fn();
+    setOnReauthenticationRequired(loginAgain);
+    await openForm();
+    mocks.write.mockRejectedValue({
+      status: 403,
+      result: {
+        error:
+          "Reauthentication required: log in again to continue, this needs a login within the last 15 minutes",
+        trace: [],
+      },
+    });
+    fireEvent.click(submit());
+    await waitFor(() => expect(loginAgain).toHaveBeenCalledTimes(1));
+    expect(notifications.show).toHaveBeenCalledWith(
+      expect.objectContaining({ title: "Log in again to continue" }),
+    );
+    expect(notifications.show).not.toHaveBeenCalledWith(
+      expect.objectContaining({
+        title: "Write request CreateOnboardingKey failed",
+      }),
+    );
+    // Nothing was created: the form stays as it was.
+    expect(screen.getByLabelText("Name")).toHaveValue("fleet");
   });
 });

@@ -10,9 +10,8 @@ import { useNavigate, useParams } from "react-router-dom";
 import { History } from "lucide-react";
 import { useState } from "react";
 import ConfirmDelete from "@/components/confirm-delete";
-import { Types } from "cicada_client";
 import { notifications } from "@mantine/notifications";
-import InitializeEncryptionKey from "@/components/initialize-encryption-key";
+import MissingKeyNotice from "@/components/missing-key-notice";
 import {
   EntityHeader,
   EntityPage,
@@ -27,7 +26,8 @@ import { EnvironmentLink } from "@/components/resource-link";
 import CheckpointTable from "@/components/checkpoint-table";
 import ConfirmCheckpointSave from "@/components/confirm-checkpoint-save";
 import LogsSection from "@/components/logs-table";
-import { validateSecretName } from "@/create/secret";
+import { validateSecretName } from "@/lib/names";
+import { checkedRename } from "@/lib/rename";
 import { keyedByParam } from "@/lib/keyed-page";
 import { RestoreButton } from "@/components/record-details";
 import RotateEnvelopeButton from "@/components/rotate-envelope";
@@ -179,20 +179,9 @@ function SecretPage() {
             intent={missingKey || archived ? "Critical" : "Good"}
             onRename={
               editable
-                ? async (name) => {
-                    // Core's name rule, checked before the request
-                    // like the create form does.
-                    const error = validateSecretName(name);
-                    if (error) {
-                      notifications.show({
-                        title: "Invalid name",
-                        message: error,
-                        color: "red",
-                      });
-                      return;
-                    }
-                    await updateSecret({ id: secret.id, name });
-                  }
+                ? checkedRename(validateSecretName, (name) =>
+                    updateSecret({ id: secret.id, name }),
+                  )
                 : undefined
             }
             action={
@@ -277,20 +266,10 @@ function SecretPage() {
           )}
 
           {missingKey ? (
-            <>
-              <Text fz="h2">
-                Failed to read data: missing encryption key{" "}
-                <b>{missingKey.name}</b>
-              </Text>
-              {missingKey?.kind === Types.EncryptionKeyKind.Memory && (
-                <Group>
-                  <InitializeEncryptionKey
-                    key_id={missingKey.id}
-                    onInit={() => inv(["GetSecret", { id: _secret }])}
-                  />
-                </Group>
-              )}
-            </>
+            <MissingKeyNotice
+              encryptionKey={missingKey}
+              onInit={() => inv(["GetSecret", { id: _secret }])}
+            />
           ) : (
             <>
               <MonacoEditor

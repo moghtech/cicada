@@ -5,7 +5,9 @@ import { Folder } from "lucide-react";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import { Ranking } from "./home";
 
-vi.mock("mogh_auth_client", async () => ({
+vi.mock("mogh_auth_client", async (importOriginal) => ({
+  // The real module (isTokenRefusal, ...), with a fake store.
+  ...(await importOriginal<typeof import("mogh_auth_client")>()),
   LOGIN_TOKENS: (await import("@/test/login-tokens")).fakeLoginTokens(),
 }));
 

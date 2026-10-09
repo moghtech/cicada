@@ -1,64 +1,34 @@
-import { TablePagination } from "@/components/pagination";
-import { keepPreviousData } from "@tanstack/react-query";
-import BatchDelete from "@/components/batch-delete";
+import { ListToolbar, useEntityList } from "@/components/entity-list";
 import ResourceLink from "@/components/resource-link";
-import {
-  DataTable,
-  SearchInput,
-  SortableHeader,
-  StatusBadge,
-  Page,
-} from "mogh_ui";
-import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
+import { DataTable, SortableHeader, StatusBadge, Page } from "mogh_ui";
+import { useSetTitle } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
-import { timestampColumns, useListPage } from "@/lib/list";
+import { timestampColumns } from "@/lib/list";
 import { Group, Pill } from "@mantine/core";
 import { Types } from "cicada_client";
-import { notifications } from "@mantine/notifications";
 import { useMemo } from "react";
 import CreatePolicy from "@/create/policy";
 
 export default function PoliciesPage() {
   useSetTitle("Policies");
 
-  const inv = useInvalidate();
-  const {
-    search,
-    setSearch,
-    page,
-    setPage,
-    params,
-    tableSortProps,
-    setSelected,
-    selectedIds,
-    selectOptions,
-  } = useListPage({
+  const list = useEntityList({
+    list: "ListPolicies",
     tableKey: "policies-table-v2",
     sortKeys: Object.values(Types.PolicySortBy),
+    batchDelete: "BatchDeletePolicies",
+    noun: { singular: "Policy", plural: "Policies" },
+    archives: false,
+    invalidate: ["ListGroups"],
   });
-  const { data } = useRead("ListPolicies", params, {
-    placeholderData: keepPreviousData,
-  });
-  const { mutateAsync: batchDelete } = useWrite("BatchDeletePolicies", {
-    onSuccess: (deleted) => {
-      notifications.show({
-        message: `Deleted ${deleted.length} ${deleted.length === 1 ? "policy" : "policies"}.`,
-        color: "green",
-      });
-      inv(["ListPolicies"], ["ListGroups"]);
-      setSelected({});
-    },
-  });
+  const { table } = list;
   // Memoized on the (debounced) query result: search keystrokes
   // re-render the page, but the table only re-renders when its
   // rows or selection change.
   const Table = useMemo(
     () => (
       <DataTable
-        tableKey="policies-table-v2"
-        data={data ?? []}
-        {...tableSortProps}
-        selectOptions={selectOptions}
+        {...table}
         columns={[
           {
             header: ({ column }) => (
@@ -166,23 +136,15 @@ export default function PoliciesPage() {
         ]}
       />
     ),
-    [data, selectOptions, tableSortProps],
+    [table],
   );
   return (
     <Page title="Policies" icon={ICONS.Policy}>
-      <Group>
-        <CreatePolicy />
-        <BatchDelete
-          entity="Policy"
-          plural="Policies"
-          items={data}
-          selectedIds={selectedIds}
-          onDelete={(ids) => batchDelete({ ids })}
-        />
-        <SearchInput value={search} onSearch={setSearch} />
-
-        <TablePagination page={page} setPage={setPage} count={data?.length} />
-      </Group>
+      <ListToolbar
+        list={list}
+        create={<CreatePolicy />}
+        deleteNote="The groups lose the access the policies granted. This cannot be undone."
+      />
       {Table}
     </Page>
   );

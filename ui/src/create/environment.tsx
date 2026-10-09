@@ -1,6 +1,6 @@
 import InlineCode from "@/components/inline-code";
 import ResourceSelector from "@/components/resource-selector";
-import { validateEnvironmentName } from "@/lib/environment";
+import { validateEnvironmentName } from "@/lib/names";
 import { useInvalidate, useRead, useWrite } from "@/lib/hooks";
 import { Button, Popover, Stack, TextInput } from "@mantine/core";
 import { useForm } from "@mantine/form";

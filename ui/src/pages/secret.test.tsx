@@ -7,9 +7,12 @@ import SecretPage from "./secret";
 const mocks = vi.hoisted(() => ({
   read: vi.fn<(type: string, params: unknown) => Promise<unknown>>(),
   write: vi.fn<(type: string, params: unknown) => Promise<unknown>>(),
+  admin: true,
 }));
 
-vi.mock("mogh_auth_client", async () => ({
+vi.mock("mogh_auth_client", async (importOriginal) => ({
+  // The real module (isTokenRefusal, ...), with a fake store.
+  ...(await importOriginal<typeof import("mogh_auth_client")>()),
   LOGIN_TOKENS: (await import("@/test/login-tokens")).fakeLoginTokens(),
 }));
 vi.mock("@mantine/notifications", () => ({
@@ -22,7 +25,7 @@ vi.mock("cicada_client", async (importOriginal) => {
     CicadaClient: () => ({
       read: mocks.read,
       write: mocks.write,
-      getUser: async () => ({ id: "admin", admin: true }),
+      getUser: async () => ({ id: "admin", admin: mocks.admin }),
     }),
   };
 });
@@ -100,6 +103,7 @@ async function rename(name: string) {
 beforeAll(installDomShims);
 afterEach(() => {
   vi.clearAllMocks();
+  mocks.admin = true;
 });
 
 describe("SecretPage rename", () => {
@@ -201,5 +205,47 @@ describe("SecretPage archived", () => {
         id: "secret-id",
       }),
     );
+  });
+});
+
+const MEMORY_KEY = {
+  id: "k1",
+  name: "key-one",
+  kind: "Memory",
+  initialized: false,
+};
+
+describe("SecretPage missing key", () => {
+  it("tells a member an admin has to initialize the Memory key", async () => {
+    mocks.admin = false;
+    serve({ ...SECRET, data: undefined });
+    mocks.read.mockImplementation(async (type) => {
+      switch (type) {
+        case "GetCoreInfo":
+          return { title: "Cicada" };
+        case "GetSecret":
+          // The key isn't loaded: Core answers without the data.
+          return { ...SECRET, data: undefined };
+        case "GetEnvironment":
+          return { id: "prod-id", name: "prod", path: "app/prod", write: true };
+        case "ListEncryptionKeys":
+          return [MEMORY_KEY];
+        case "GetEncryptionKey":
+          return MEMORY_KEY;
+        default:
+          throw new Error(`unexpected read ${type}`);
+      }
+    });
+    renderApp(<SecretPage />, {
+      path: "/secrets/:secret",
+      at: "/secrets/secret-id",
+    });
+    expect(
+      await screen.findByText(/an admin has to initialize it again/),
+    ).toBeInTheDocument();
+    // Core would refuse the material: nobody else is asked for it.
+    expect(
+      screen.queryByRole("button", { name: "Initialize Encryption Key" }),
+    ).not.toBeInTheDocument();
   });
 });

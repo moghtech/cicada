@@ -44,7 +44,9 @@ import {
   Text,
   TextInput,
 } from "@mantine/core";
-import { useLocalStorage } from "@mantine/hooks";
+import { useDraft } from "@/lib/drafts";
+import { pathComponentError, validateFilesystemName } from "@/lib/names";
+import { checkedRename } from "@/lib/rename";
 import { notifications } from "@mantine/notifications";
 import { Types } from "cicada_client";
 import { useMemo } from "react";
@@ -112,10 +114,11 @@ const FolderPage = ({
     },
   });
 
-  const [update, setUpdate] = useLocalStorage<Partial<Types.FilesystemRecord>>({
-    key: `filesystem-${filesystem?.id}-config-v1`,
-    defaultValue: {},
-  });
+  // The user's unsaved edits, kept across reloads (`lib/drafts.ts`).
+  const [update, setUpdate] = useDraft<Partial<Types.FilesystemRecord>>(
+    filesystem && `filesystem-config:${filesystem.id}`,
+    {},
+  );
 
   const {
     page,
@@ -157,12 +160,10 @@ const FolderPage = ({
   });
 
   // The folder's own config (a folder page, not the root).
-  const [folderUpdate, setFolderUpdate] = useLocalStorage<
-    Partial<FolderConfig>
-  >({
-    key: `node-${node?.id}-config-v1`,
-    defaultValue: {},
-  });
+  const [folderUpdate, setFolderUpdate] = useDraft<Partial<FolderConfig>>(
+    node && `node-config:${node.id}`,
+    {},
+  );
   const folderOriginal = useMemo<FolderConfig>(
     () => ({ perm: permString(node?.perm) }),
     [node],
@@ -262,11 +263,14 @@ const FolderPage = ({
         onRename={
           node
             ? editable
-              ? async (name) => await updateNode({ id: node.id, name })
+              ? checkedRename(pathComponentError, (name) =>
+                  updateNode({ id: node.id, name }),
+                )
               : undefined
             : isAdmin && filesystem
-              ? async (name) =>
-                  await updateFilesystem({ id: filesystem.id, name })
+              ? checkedRename(validateFilesystemName, (name) =>
+                  updateFilesystem({ id: filesystem.id, name }),
+                )
               : undefined
         }
         action={
@@ -362,6 +366,9 @@ const FolderPage = ({
       <DataTable
         tableKey="folder-table-v2"
         data={children}
+        // Keyed by node (the selection keys them too, for writers):
+        // a create, rename or move shifts the rows.
+        getRowId={(node) => node.id}
         {...tableSortProps}
         onRowClick={(node) =>
           nav(`/filesystems/${filesystem?.id}/${node.inode}`)

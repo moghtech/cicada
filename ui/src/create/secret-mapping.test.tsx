@@ -1,4 +1,5 @@
 import { installDomShims, renderApp } from "@/test/render";
+import { draftStorageKey } from "@/lib/drafts";
 import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { Types } from "cicada_client";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
@@ -9,7 +10,9 @@ const mocks = vi.hoisted(() => ({
   write: vi.fn<(type: string, params: unknown) => Promise<unknown>>(),
 }));
 
-vi.mock("mogh_auth_client", async () => ({
+vi.mock("mogh_auth_client", async (importOriginal) => ({
+  // The real module (isTokenRefusal, ...), with a fake store.
+  ...(await importOriginal<typeof import("mogh_auth_client")>()),
   LOGIN_TOKENS: (await import("@/test/login-tokens")).fakeLoginTokens(),
 }));
 vi.mock("@mantine/notifications", () => ({
@@ -49,7 +52,7 @@ afterEach(() => {
 describe("CreateSecretMapping", () => {
   it("sends neither a cleared position nor a field Map mode hides", async () => {
     localStorage.setItem(
-      "create-secret-mapping-draft-v2",
+      draftStorageKey("test-user", "create-secret-mapping-draft-v2"),
       JSON.stringify(DRAFT),
     );
     mocks.read.mockImplementation(async (type) => {
@@ -85,6 +88,53 @@ describe("CreateSecretMapping", () => {
         path: "secret/app",
         field: undefined,
       }),
+    );
+  });
+});
+
+describe("CreateSecretMapping under a KV mount", () => {
+  it("takes a Path mode mapping reading names directly under the mount", async () => {
+    localStorage.setItem(
+      draftStorageKey("test-user", "create-secret-mapping-draft-v2"),
+      JSON.stringify({
+        ...DRAFT,
+        mode: Types.SecretMappingMode.Path,
+        path: "",
+        field: "",
+      }),
+    );
+    mocks.read.mockImplementation(async (type) => {
+      switch (type) {
+        case "GetCoreInfo":
+          return { title: "Cicada" };
+        case "GetSecretProvider":
+          return {
+            id: "sp1",
+            name: "vault",
+            kind: "Vault",
+            kv_mount: "teams/a",
+          };
+        default:
+          throw new Error(`unexpected read ${type}`);
+      }
+    });
+    mocks.write.mockResolvedValue({});
+    renderApp(<CreateSecretMapping />);
+    fireEvent.click(screen.getByRole("button", { name: "Create Mapping" }));
+    expect(
+      await screen.findByText(/under the KV mount teams\/a/),
+    ).toBeVisible();
+    fireEvent.click(
+      screen.getByRole("button", { name: "Create Secret Mapping" }),
+    );
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith(
+        "CreateSecretMapping",
+        expect.objectContaining({
+          mode: Types.SecretMappingMode.Path,
+          path: undefined,
+        }),
+      ),
     );
   });
 });

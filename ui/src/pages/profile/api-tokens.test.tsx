@@ -10,7 +10,9 @@ const mocks = vi.hoisted(() => ({
   write: vi.fn<(type: string, params: unknown) => Promise<unknown>>(),
 }));
 
-vi.mock("mogh_auth_client", async () => ({
+vi.mock("mogh_auth_client", async (importOriginal) => ({
+  // The real module (isTokenRefusal, ...), with a fake store.
+  ...(await importOriginal<typeof import("mogh_auth_client")>()),
   LOGIN_TOKENS: (await import("@/test/login-tokens")).fakeLoginTokens(),
 }));
 vi.mock("@mantine/notifications", () => ({
@@ -83,8 +85,18 @@ function serve() {
       case "RevokeApiToken":
         TOKENS = TOKENS.filter((token) => token.id !== id);
         return {};
-      case "UpdateApiKey":
+      case "UpdateApiKey": {
+        const { name } = params as { name?: string };
+        // Core renames the key under its tokens too.
+        if (name) {
+          TOKENS = TOKENS.map((token) => ({ ...token, api_key_name: name }));
+        }
         return { ...KEY, ...(params as object) };
+      }
+      case "BatchDeleteApiKeys":
+        // Core deletes the key's tokens with it (cascade).
+        TOKENS = [];
+        return [KEY];
       default:
         throw new Error(`unexpected write ${type}`);
     }
@@ -147,6 +159,60 @@ describe("ApiKeyTable", () => {
         id: KEY.id,
         name: "ci deploys",
       }),
+    );
+  });
+});
+
+describe("ApiKeyTable beside ApiTokenTable (the profile page)", () => {
+  it("refreshes the tokens after a key rename", async () => {
+    serve();
+    renderApp(
+      <>
+        <ApiKeyTable />
+        <ApiTokenTable />
+      </>,
+    );
+    await screen.findByText("nightly backup");
+    fireEvent.click(await screen.findByRole("button", { name: "deploys" }));
+    const input = await screen.findByRole("textbox", { name: "Name" });
+    fireEvent.change(input, { target: { value: "ci deploys" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    // Both tokens now name the renamed key.
+    await waitFor(() =>
+      expect(screen.getAllByText("ci deploys").length).toBeGreaterThanOrEqual(
+        2,
+      ),
+    );
+  });
+
+  it("drops the deleted key's tokens", async () => {
+    serve();
+    renderApp(
+      <>
+        <ApiKeyTable />
+        <ApiTokenTable />
+      </>,
+    );
+    await screen.findByText("nightly backup");
+    const keyRow = screen
+      .getByRole("button", { name: "deploys" })
+      .closest("tr")!;
+    fireEvent.click(
+      within(keyRow).getByRole("checkbox", { name: "Select row" }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Delete Api Key" }));
+    fireEvent.click(
+      within(await screen.findByRole("dialog")).getByRole("button", {
+        name: "Delete Api Key",
+      }),
+    );
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith("BatchDeleteApiKeys", {
+        ids: [KEY.id],
+      }),
+    );
+    await waitFor(() =>
+      expect(screen.queryByText("nightly backup")).not.toBeInTheDocument(),
     );
   });
 });

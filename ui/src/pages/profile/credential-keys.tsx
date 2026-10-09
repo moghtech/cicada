@@ -144,9 +144,7 @@ export function CredentialKeyTable<T extends CredentialKey>({
               <CidrWhitelistCell
                 value={row.original.cidr_whitelist ?? []}
                 onSave={(cidr_whitelist) =>
-                  update({ id: row.original.id, cidr_whitelist }).catch(
-                    () => {},
-                  )
+                  update({ id: row.original.id, cidr_whitelist })
                 }
               />
             ),

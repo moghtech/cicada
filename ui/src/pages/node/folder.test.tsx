@@ -6,6 +6,7 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
+import { notifications } from "@mantine/notifications";
 import { Types } from "cicada_client";
 import {
   afterEach,
@@ -29,7 +30,9 @@ const mocks = vi.hoisted(() => ({
   children: [] as unknown[],
 }));
 
-vi.mock("mogh_auth_client", async () => ({
+vi.mock("mogh_auth_client", async (importOriginal) => ({
+  // The real module (isTokenRefusal, ...), with a fake store.
+  ...(await importOriginal<typeof import("mogh_auth_client")>()),
   LOGIN_TOKENS: (await import("@/test/login-tokens")).fakeLoginTokens(),
 }));
 vi.mock("cicada_client", async (importOriginal) => {
@@ -184,6 +187,29 @@ describe("FolderPage folder config", () => {
         perm: 0o700,
       }),
     );
+  });
+
+  it("refuses a mode above 0o7777 as Core does", async () => {
+    const show = vi.spyOn(notifications, "show");
+    renderApp(<FolderPage filesystem={LOCAL} node={FOLDER} />);
+    const input = await screen.findByRole("textbox", { name: "Permission" });
+    fireEvent.change(input, { target: { value: "0o10000" } });
+    expect(
+      await screen.findByText(
+        "Invalid perm 0o10000: a file mode is at most 0o7777",
+      ),
+    ).toBeInTheDocument();
+    fireEvent.click(screen.getAllByRole("button", { name: "Save" })[0]);
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(show).toHaveBeenCalledWith({
+        message: "Fix the folder permission before saving.",
+        color: "red",
+      }),
+    );
+    expect(mocks.write).not.toHaveBeenCalled();
+    show.mockRestore();
   });
 
   it("shows the permission read only on a sourced filesystem", async () => {

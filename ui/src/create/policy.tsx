@@ -9,6 +9,7 @@ import { notifications } from "@mantine/notifications";
 import { Plus } from "lucide-react";
 import GroupMultiSelector from "@/components/group-multi-selector";
 import IdMultiSelector from "@/components/id-multi-selector";
+import { labelError } from "@/lib/names";
 
 const EMPTY_DRAFT = {
   name: "",
@@ -64,7 +65,7 @@ function CreatePolicyForm({
     // empty draft.
     initialValues: { ...EMPTY_DRAFT, ...draft },
     validate: {
-      name: (name) => (name.length ? null : "Name cannot be empty"),
+      name: labelError,
     },
     onValuesChange: setDraft,
   });
@@ -125,31 +126,13 @@ function CreatePolicyForm({
           {...form.getInputProps("all_environments", { type: "checkbox" })}
           label="All environments"
           key={form.key("all_environments")}
-          onKeyDown={(e) => {
-            e.stopPropagation();
-            if (e.key === "Enter") {
-              e.preventDefault();
-              form.setFieldValue(
-                "all_environments",
-                !form.getValues().all_environments,
-              );
-            }
-          }}
+          toggleOnEnter
         />
         <EnableSwitch
           {...form.getInputProps("secret_write", { type: "checkbox" })}
           label="Write access to secrets"
           key={form.key("secret_write")}
-          onKeyDown={(e) => {
-            e.stopPropagation();
-            if (e.key === "Enter") {
-              e.preventDefault();
-              form.setFieldValue(
-                "secret_write",
-                !form.getValues().secret_write,
-              );
-            }
-          }}
+          toggleOnEnter
         />
       </Group>
 
@@ -170,31 +153,13 @@ function CreatePolicyForm({
           {...form.getInputProps("all_filesystems", { type: "checkbox" })}
           label="All filesystems"
           key={form.key("all_filesystems")}
-          onKeyDown={(e) => {
-            e.stopPropagation();
-            if (e.key === "Enter") {
-              e.preventDefault();
-              form.setFieldValue(
-                "all_filesystems",
-                !form.getValues().all_filesystems,
-              );
-            }
-          }}
+          toggleOnEnter
         />
         <EnableSwitch
           {...form.getInputProps("filesystem_write", { type: "checkbox" })}
           label="Write access to filesystems"
           key={form.key("filesystem_write")}
-          onKeyDown={(e) => {
-            e.stopPropagation();
-            if (e.key === "Enter") {
-              e.preventDefault();
-              form.setFieldValue(
-                "filesystem_write",
-                !form.getValues().filesystem_write,
-              );
-            }
-          }}
+          toggleOnEnter
         />
       </Group>
 

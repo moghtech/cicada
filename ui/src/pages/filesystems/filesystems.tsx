@@ -1,20 +1,11 @@
-import { TablePagination } from "@/components/pagination";
-import { keepPreviousData } from "@tanstack/react-query";
-import { DataTable, SearchInput, SortableHeader, Page } from "mogh_ui";
+import { ListToolbar, useEntityList } from "@/components/entity-list";
+import { DataTable, SortableHeader, Page } from "mogh_ui";
 import CreateFilesystem from "@/create/filesystem";
-import {
-  useInvalidate,
-  useRead,
-  useSetTitle,
-  useUser,
-  useWrite,
-} from "@/lib/hooks";
+import { useSetTitle, useUser } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
-import { timestampColumns, useListPage } from "@/lib/list";
+import { timestampColumns } from "@/lib/list";
 import ResourceLink from "@/components/resource-link";
 import { useMemo } from "react";
-import BatchDelete from "@/components/batch-delete";
-import { notifications } from "@mantine/notifications";
 import { Badge, Group, Text, Tooltip } from "@mantine/core";
 import { Types } from "cicada_client";
 import FilesystemSourceSyncStatus from "@/components/filesystem-source-sync-status";
@@ -32,45 +23,22 @@ export default function FilesystemsPage() {
 /** The filesystems list, optionally narrowed to the ones sourced
  * from one provider (the provider page's filesystems section). */
 export function FilesystemsTable({ provider }: { provider?: string }) {
-  const inv = useInvalidate();
   const isAdmin = useUser().data?.admin ?? false;
 
-  const tableKey = provider
-    ? "provider-filesystems-table-v1"
-    : "filesystems-table-v2";
-  const {
-    search,
-    setSearch,
-    page,
-    setPage,
-    params,
-    tableSortProps,
-    setSelected,
-    selectedIds,
-    selectOptions,
-  } = useListPage({
-    tableKey,
+  const list = useEntityList({
+    list: "ListFilesystems",
+    params: { provider },
+    tableKey: provider
+      ? "provider-filesystems-table-v1"
+      : "filesystems-table-v2",
     sortKeys: Object.values(Types.FilesystemSortBy),
     // The page and selection belong to one provider's listing.
     deps: [provider],
+    batchDelete: "BatchDeleteFilesystems",
+    noun: { singular: "Filesystem" },
+    archives: true,
   });
-  const { data } = useRead(
-    "ListFilesystems",
-    { ...params, provider },
-    {
-      placeholderData: keepPreviousData,
-    },
-  );
-  const { mutateAsync: batchDelete } = useWrite("BatchDeleteFilesystems", {
-    onSuccess: (deleted) => {
-      notifications.show({
-        message: `Deleted ${deleted.length} filesystem${deleted.length === 1 ? "" : "s"}.`,
-        color: "green",
-      });
-      inv(["ListFilesystems"]);
-      setSelected({});
-    },
-  });
+  const { table } = list;
 
   // Memoized on the (debounced) query result: search keystrokes
   // re-render the page, but the table only re-renders when its
@@ -78,10 +46,7 @@ export function FilesystemsTable({ provider }: { provider?: string }) {
   const Table = useMemo(
     () => (
       <DataTable
-        tableKey={tableKey}
-        data={data ?? []}
-        {...tableSortProps}
-        selectOptions={selectOptions}
+        {...table}
         columns={[
           {
             header: ({ column }) => (
@@ -136,24 +101,12 @@ export function FilesystemsTable({ provider }: { provider?: string }) {
         ]}
       />
     ),
-    [data, selectOptions, tableKey, tableSortProps],
+    [table],
   );
 
   return (
     <>
-      <Group>
-        {isAdmin && <CreateFilesystem />}
-        <BatchDelete
-          entity="Filesystem"
-          items={data}
-          selectedIds={selectedIds}
-          onDelete={(ids) => batchDelete({ ids })}
-          note="The filesystems move to the Archive, where they can be restored or permanently deleted."
-        />
-        <SearchInput value={search} onSearch={setSearch} />
-
-        <TablePagination page={page} setPage={setPage} count={data?.length} />
-      </Group>
+      <ListToolbar list={list} create={isAdmin && <CreateFilesystem />} />
       {Table}
     </>
   );

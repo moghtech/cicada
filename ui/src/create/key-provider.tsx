@@ -9,7 +9,6 @@ import {
   CredentialSource,
   KIND_MODULES,
   kindLabel,
-  kindSecretFields,
   kindValidators,
 } from "@/kinds/key-provider";
 import ResourceSelector from "@/components/resource-selector";
@@ -20,13 +19,11 @@ import { Types } from "cicada_client";
 import { Plus } from "lucide-react";
 import { useState } from "react";
 import { labelsFor, type AuthMode } from "@/lib/kind-modules";
-import {
-  apiKeyIdError,
-  httpEndpointWarning,
-  looksLikeSecret,
-} from "@/lib/cicada";
+import { httpEndpointWarning } from "@/lib/cicada";
 import { kmsHttpWarning } from "@/lib/key-provider";
-import { endpointWithoutUserinfo } from "@/lib/endpoint-reentry";
+import { providerDraft } from "@/lib/provider-draft";
+import { plainNameError } from "@/lib/names";
+import { VAULT_SETTING_FIELDS, vaultSettings } from "@/lib/vault";
 
 const EMPTY_DRAFT: CreateKeyProviderValues = {
   name: "",
@@ -35,6 +32,9 @@ const EMPTY_DRAFT: CreateKeyProviderValues = {
   auth_endpoint: "",
   kms_id: "",
   credential_id: "",
+  namespace: "",
+  kv_mount: "",
+  approle_mount: "",
   auth_mode: "ApiKey",
   credential_source: "Database",
   credential: "",
@@ -45,6 +45,28 @@ const EMPTY_DRAFT: CreateKeyProviderValues = {
   certificate_path: "",
   certificate_key_path: "",
 };
+
+/** What the draft keeps (see [providerDraft]): never a credential
+ * part (token, certificate, certificate key), nor a credential id but
+ * a Cicada api key id. The credential file paths are kept. */
+const DRAFT_FIELDS = {
+  keep: [
+    "name",
+    "kind",
+    "kms_id",
+    "namespace",
+    "kv_mount",
+    "approle_mount",
+    "auth_mode",
+    "credential_source",
+    "encryption_key",
+    "token_path",
+    "certificate_path",
+    "certificate_key_path",
+  ],
+  endpoints: ["endpoint", "auth_endpoint"],
+  cicadaKind: Types.KeyProviderKind.Cicada,
+} as const;
 
 export default function CreateKeyProvider() {
   // The credential itself is never persisted (see the form).
@@ -96,7 +118,7 @@ function CreateKeyProviderForm({
     mode: "uncontrolled",
     initialValues: { ...EMPTY_DRAFT, ...draft },
     validate: {
-      name: (name) => (name.length ? null : "Name cannot be empty"),
+      name: plainNameError,
       kind: (kind: string) =>
         Object.values(Types.KeyProviderKind).includes(
           kind as Types.KeyProviderKind,
@@ -110,27 +132,15 @@ function CreateKeyProviderForm({
       ...kindValidators(),
     },
     // Shown as typed: the Cicada endpoint / key / credential checks
-    // otherwise only grey out the submit.
-    validateInputOnChange: ["endpoint", "credential_id", "credential"],
-    // The plaintext credential parts never reach localStorage, nor
-    // does a credential pasted into an endpoint url, a secret
-    // mis-pasted as the credential id (whatever the kind), or
-    // anything but an api key id as the Cicada API key.
+    // and the Vault settings otherwise only grey out the submit.
+    validateInputOnChange: [
+      "endpoint",
+      "credential_id",
+      "credential",
+      ...VAULT_SETTING_FIELDS,
+    ],
     onValuesChange: (values) =>
-      setDraft({
-        ...values,
-        endpoint: endpointWithoutUserinfo(values.endpoint),
-        auth_endpoint: endpointWithoutUserinfo(values.auth_endpoint),
-        ...(Object.fromEntries(
-          kindSecretFields().map((field) => [field, ""]),
-        ) as Partial<CreateKeyProviderValues>),
-        credential_id:
-          looksLikeSecret(values.credential_id) ||
-          (values.kind === Types.KeyProviderKind.Cicada &&
-            apiKeyIdError(values.credential_id))
-            ? ""
-            : values.credential_id,
-      }),
+      setDraft(providerDraft(values, EMPTY_DRAFT, DRAFT_FIELDS)),
   });
   const clear = () => {
     form.setValues(EMPTY_DRAFT);
@@ -189,6 +199,12 @@ function CreateKeyProviderForm({
                   values.auth_mode === "SigningKey")
                   ? undefined
                   : or(values.credential_id.trim()),
+              // Vault only (Core refuses them on any other kind, an
+              // empty one included); empty is unset.
+              ...vaultSettings(
+                values.kind === Types.KeyProviderKind.Vault,
+                values,
+              ),
               credential: inline ? or(values.credential) : undefined,
               certificate: inline && ovh ? or(values.certificate) : undefined,
               certificate_key:

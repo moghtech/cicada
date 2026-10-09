@@ -1,47 +1,12 @@
+import { CreatePopover } from "@/components/create-draft-popover";
 import ResourceSelector from "@/components/resource-selector";
-import { validateEnvironmentName } from "@/lib/environment";
+import SecretTextarea from "@/components/secret-textarea";
 import { useInvalidate, useUser, useWrite } from "@/lib/hooks";
-import {
-  Button,
-  PasswordInput,
-  Popover,
-  Stack,
-  Text,
-  TextInput,
-} from "@mantine/core";
+import { Button, Stack, Text, TextInput } from "@mantine/core";
 import { useForm } from "@mantine/form";
-import { useDisclosure } from "@mantine/hooks";
 import { notifications } from "@mantine/notifications";
 import { Plus } from "lucide-react";
-import { useShiftKeyListener } from "mogh_ui";
-
-/**
- * Core's secret name rule: what an env file can carry (trimmed, not
- * empty, no `=` or line breaks, not starting with `#`, `export ` or a
- * byte order mark), and no `:`, which every interpolation mode reads
- * as the start of the missing value behaviour (`[[NAME:-default]]`).
- * Returns the error message to show, or null when the name is valid.
- */
-export function validateSecretName(name: string): string | null {
-  const trimmed = name.trim();
-  if (!trimmed) return "Name cannot be empty";
-  if (trimmed.includes("=")) return "Name cannot contain '='";
-  if (/[\r\n]/.test(trimmed)) return "Name cannot contain line breaks";
-  // Unlike Core's, JS whitespace includes the byte order mark: one
-  // among the leading whitespace is where Core's name would start.
-  const leading = name.slice(0, name.length - name.trimStart().length);
-  if (
-    trimmed.startsWith("#") ||
-    trimmed.startsWith("export ") ||
-    leading.includes("\uFEFF")
-  ) {
-    return "Name cannot start with '#', 'export ' or a byte order mark";
-  }
-  if (trimmed.includes(":")) {
-    return "Name cannot contain ':' (it separates the name from the missing value behaviour in templates)";
-  }
-  return null;
-}
+import { validateEnvironmentName, validateSecretName } from "@/lib/names";
 
 export default function CreateSecret({
   environment,
@@ -50,30 +15,12 @@ export default function CreateSecret({
    * local secrets list): the selector is fixed and disabled. */
   environment?: string;
 }) {
-  const [opened, { open, close, toggle }] = useDisclosure(false);
-  useShiftKeyListener("N", () => open());
   return (
-    <Popover
-      opened={opened}
-      position="bottom-start"
-      offset={16}
-      width="400"
-      onChange={toggle}
-      trapFocus
-    >
-      <Popover.Target>
-        <Button leftSection={<Plus size="1rem" />} onClick={toggle}>
-          Create Secret
-        </Button>
-      </Popover.Target>
-      <Popover.Dropdown
-        p="1rem"
-        mah="calc(100vh - 300px)"
-        style={{ overflowY: "auto" }}
-      >
+    <CreatePopover label="Create Secret" width={400}>
+      {(close) => (
         <CreateSecretForm close={close} lockedEnvironment={environment} />
-      </Popover.Dropdown>
-    </Popover>
+      )}
+    </CreatePopover>
   );
 }
 
@@ -210,11 +157,12 @@ function CreateSecretForm({
           />
         </>
       )}
-      <PasswordInput
+      {/* Multi-line: a PEM or pretty JSON keeps its line breaks, and
+          the value is stored and served byte for byte. */}
+      <SecretTextarea
         {...form.getInputProps("data")}
         label="Data"
         placeholder="Enter data"
-        size="sm"
         key={form.key("data")}
       />
       <Button

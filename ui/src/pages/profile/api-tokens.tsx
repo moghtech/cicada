@@ -50,6 +50,8 @@ export default function ApiTokenTable({ noBorder }: { noBorder?: boolean }) {
         noBorder={noBorder}
         tableKey="api-token-table-v1"
         data={data ?? []}
+        // Keyed by token: a mint or revoke shifts the rows.
+        getRowId={(token) => token.id}
         {...tableSortProps}
         columns={[
           {

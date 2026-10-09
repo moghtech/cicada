@@ -1,4 +1,5 @@
 import { installDomShims, renderApp } from "@/test/render";
+import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { CICADA_BASE_URL } from "@/lib/base-url";
@@ -10,7 +11,9 @@ const mocks = vi.hoisted(() => ({
 }));
 
 // mogh_ui's `useManageAuth` posts through the auth client.
-vi.mock("mogh_auth_client", async () => ({
+vi.mock("mogh_auth_client", async (importOriginal) => ({
+  // The real module (isTokenRefusal, ...), with a fake store.
+  ...(await importOriginal<typeof import("mogh_auth_client")>()),
   LOGIN_TOKENS: (await import("@/test/login-tokens")).fakeLoginTokens(),
   MoghAuthClient: () => ({ manage: mocks.manage }),
   isReauthenticationRequired: () => false,
@@ -140,5 +143,35 @@ describe("CreateSigningKey", () => {
     fireEvent.submit(submit().closest("form")!);
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(mocks.manage).not.toHaveBeenCalled();
+  });
+});
+
+describe("CreateSigningKey private key", () => {
+  it("is shown from the form's state only: the mutation lets go of it", async () => {
+    mocks.read.mockResolvedValue({ title: "Cicada" });
+    mocks.manage.mockResolvedValue({ private_key: PRIVATE });
+    let client: QueryClient | undefined;
+    function Probe() {
+      client = useQueryClient();
+      return null;
+    }
+    renderApp(
+      <>
+        <Probe />
+        <CreateSigningKey />
+      </>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Create Signing Key" }));
+    fireEvent.change(await screen.findByLabelText(/^Name/), {
+      target: { value: "terraform" },
+    });
+    await waitFor(() => expect(submit()).toBeEnabled());
+    fireEvent.click(submit());
+    expect(await screen.findByLabelText("Private key")).toHaveValue(PRIVATE);
+    await waitFor(() =>
+      expect(client!.getMutationCache().getAll()).toHaveLength(0),
+    );
+    // Still shown.
+    expect(screen.getByLabelText("Private key")).toHaveValue(PRIVATE);
   });
 });

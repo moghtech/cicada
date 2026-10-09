@@ -17,6 +17,7 @@ import { notifications } from "@mantine/notifications";
 import { Types } from "cicada_client";
 import { Plus } from "lucide-react";
 import { useEffect, useState } from "react";
+import { labelError } from "@/lib/names";
 
 type CreateSecretMappingValues = {
   name: string;
@@ -95,11 +96,14 @@ function CreateSecretMappingForm({
   // The selected provider record: its kind drives the path / field
   // labels (Vault KV paths vs Barbican secret names vs remote
   // environments) and the modes on offer.
-  const kind = useRead(
+  const providerRecord = useRead(
     "GetSecretProvider",
     { id: provider },
     { enabled: !!provider },
-  ).data?.kind;
+  ).data;
+  const kind = providerRecord?.kind;
+  // A Vault provider's KV mount: the path is the location under it.
+  const kvMount = providerRecord?.kv_mount;
   const form = useForm<CreateSecretMappingValues>({
     mode: "uncontrolled",
     initialValues: {
@@ -109,11 +113,12 @@ function CreateSecretMappingForm({
     },
     validate: {
       // Core trims the name and refuses an empty one.
-      name: (name) => (name.trim() ? null : "Name cannot be empty"),
+      name: labelError,
       environment: (environment) =>
         environment ? null : "Environment is required",
       provider: (provider) => (provider ? null : "Provider is required"),
-      path: (path, values) => validateMappingPath(path, kind, values.mode),
+      path: (path, values) =>
+        validateMappingPath(path, kind, values.mode, kvMount),
     },
     onValuesChange: setDraft,
   });
@@ -136,7 +141,7 @@ function CreateSecretMappingForm({
     // `modes` follows `kind`.
   }, [kind, mode]);
 
-  const pathInput = mappingPathInput(kind, mode);
+  const pathInput = mappingPathInput(kind, mode, kvMount);
   // Field only applies to Vault Path mode. Without a selected
   // provider the kind is unknown, so keep it visible with a note.
   const showField = mode === Types.SecretMappingMode.Path && takesField(kind);

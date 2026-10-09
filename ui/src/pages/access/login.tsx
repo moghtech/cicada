@@ -2,7 +2,7 @@ import { LoginProvidersTable, Page, TrustedIssuersTable } from "mogh_ui";
 import { Types } from "cicada_client";
 import LogsSection from "@/components/logs-table";
 import SuperAdminOnly from "./super-admin-only";
-import { useRead, useSetTitle } from "@/lib/hooks";
+import { useSetTitle } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
 
 /** How users and workloads log in: the external login providers
@@ -23,27 +23,22 @@ export default function LoginPage() {
           link={(id) => `/login-providers/${id}`}
           withBorder
         />
-        <IssuersTable />
+        <TrustedIssuersTable
+          link={(id) => `/trusted-issuers/${id}`}
+          withBorder
+        />
       </SuperAdminOnly>
       {/* The logs are every admin's, like the Logs page. */}
       <LogsSection
         lock={{ operation: Types.LogOperation.Login }}
         title="Logins"
-        description="Who logged in, from which ip, and through which login provider or trusted issuer."
+        // Vault's AppRole login (`VaultAppRoleLogin`) is a login too,
+        // recorded against the api key it used; its token's renew and
+        // revoke are on the Logs page (`VaultRenewApiToken`,
+        // `VaultRevokeApiToken`).
+        description="Who logged in, from which ip, and through which login provider or trusted issuer, or with which api key (Vault AppRole logins)."
         withBorder
       />
     </Page>
-  );
-}
-
-function IssuersTable() {
-  // Admin only, like the page: never requested for anyone else.
-  const { data: groups } = useRead("ListGroups", { limit: 0 });
-  return (
-    <TrustedIssuersTable
-      link={(id) => `/trusted-issuers/${id}`}
-      groupOptions={groups?.map((group) => group.name) ?? []}
-      withBorder
-    />
   );
 }

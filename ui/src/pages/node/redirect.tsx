@@ -4,10 +4,12 @@ import { Navigate, useParams } from "react-router-dom";
 
 /** Resolves a node id to its filesystem location and forwards
  * there. Serves links that only know the node id (audit log
- * targets). */
+ * targets). Reads the node's info only: nothing is decrypted, and
+ * nothing is audited as a content read, for a link that lands on
+ * the node page anyway. */
 const NodeRedirect = () => {
   const { node: id } = useParams() as { node: string };
-  const { data: node, error } = useRead("GetNode", { id });
+  const { data: node, error } = useRead("GetNodeInfo", { id });
 
   if (error) {
     return (

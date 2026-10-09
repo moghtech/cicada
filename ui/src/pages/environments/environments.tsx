@@ -1,64 +1,44 @@
-import { TablePagination } from "@/components/pagination";
-import { keepPreviousData } from "@tanstack/react-query";
-import { DataTable, SearchInput, SortableHeader, Page } from "mogh_ui";
+import { DataTable, SortableHeader, Page } from "mogh_ui";
 import CreateEnvironment from "@/create/environment";
-import {
-  useInvalidate,
-  useRead,
-  useSetTitle,
-  useUser,
-  useWrite,
-} from "@/lib/hooks";
+import { useSetTitle, useUser } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
-import { type ListColumn, updatedAtColumn, useListPage } from "@/lib/list";
+import { type ListColumn, updatedAtColumn } from "@/lib/list";
 import { Badge, Group, Text } from "@mantine/core";
 import { Types } from "cicada_client";
 import ResourceLink, { EnvironmentLink } from "@/components/resource-link";
 import { useMemo } from "react";
-import { notifications } from "@mantine/notifications";
-import BatchDelete from "@/components/batch-delete";
+import { ListToolbar, useEntityList } from "@/components/entity-list";
 import EnvironmentPath from "@/components/environment-path";
 import { listedAncestors } from "@/lib/environment";
+
+/** How the environment lists name their rows. */
+export const ENVIRONMENT_NOUN = { singular: "Environment" };
+
+/** What archiving environments does, beyond the Archive's note. */
+export const ENVIRONMENT_ARCHIVE_NOTE =
+  "An archived environment stops resolving; its secrets stay put.";
 
 const EnvironmentsPage = () => {
   useSetTitle("Environments");
 
-  const inv = useInvalidate();
   const isAdmin = useUser().data?.admin ?? false;
 
-  const {
-    search,
-    setSearch,
-    page,
-    setPage,
-    params,
-    tableSortProps,
-    setSelected,
-    selectedIds,
-    selectOptions,
-  } = useListPage({
+  const list = useEntityList({
+    list: "ListEnvironments",
     tableKey: "environments-table-v2",
     sortKeys: Object.values(Types.EnvironmentSortBy),
+    batchDelete: "BatchDeleteEnvironments",
+    noun: ENVIRONMENT_NOUN,
+    archives: true,
+    invalidate: ["ListSecrets"],
   });
-  const { data } = useRead("ListEnvironments", params, {
-    placeholderData: keepPreviousData,
-  });
-  const { mutateAsync: batchDelete } = useWrite("BatchDeleteEnvironments", {
-    onSuccess: (deleted) => {
-      notifications.show({
-        message: `Deleted ${deleted.length} environment${deleted.length === 1 ? "" : "s"}.`,
-        color: "green",
-      });
-      inv(["ListEnvironments"], ["ListSecrets"]);
-      setSelected({});
-    },
-  });
+  const { data, params, table } = list;
 
   // Path order without a search reads as a tree, each parent right
   // above its children, so the rows indent under their listed
   // ancestors. Any other order, or a search, lists flat full paths.
   const tree =
-    params.terms.length === 0 &&
+    !params.terms?.length &&
     (params.sort_by === undefined ||
       (params.sort_by === Types.EnvironmentSortBy.Name && !params.sort_desc));
 
@@ -72,10 +52,7 @@ const EnvironmentsPage = () => {
     const listed = new Set((data ?? []).map((e) => e.path ?? e.name));
     return (
       <DataTable
-        tableKey="environments-table-v2"
-        data={data ?? []}
-        {...tableSortProps}
-        selectOptions={selectOptions}
+        {...table}
         columns={environmentColumns(
           tree
             ? (environment) =>
@@ -84,29 +61,20 @@ const EnvironmentsPage = () => {
         )}
       />
     );
-  }, [data, selectOptions, tableSortProps, tree]);
+  }, [data, table, tree]);
 
   return (
     <Page title="Environments" icon={ICONS.Environment}>
-      <Group>
-        {isAdmin && <CreateEnvironment />}
-        {isAdmin && (
-          <BatchDelete
-            entity="Environment"
-            items={data}
-            selectedIds={selectedIds}
-            onDelete={(ids) => batchDelete({ ids })}
-            // Leaf names repeat across the tree: list full paths.
-            label={(environment) => (
-              <EnvironmentPath path={environment.path ?? environment.name} />
-            )}
-            note="The environments move to the Archive, where they can be restored or permanently deleted. An archived environment stops resolving; its secrets stay put."
-          />
+      <ListToolbar
+        list={list}
+        create={isAdmin && <CreateEnvironment />}
+        canDelete={isAdmin}
+        // Leaf names repeat across the tree: list full paths.
+        deleteLabel={(environment) => (
+          <EnvironmentPath path={environment.path ?? environment.name} />
         )}
-        <SearchInput value={search} onSearch={setSearch} />
-
-        <TablePagination page={page} setPage={setPage} count={data?.length} />
-      </Group>
+        deleteNote={ENVIRONMENT_ARCHIVE_NOTE}
+      />
       {Table}
     </Page>
   );
