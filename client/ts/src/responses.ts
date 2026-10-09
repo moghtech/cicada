@@ -39,6 +39,7 @@ export type ReadResponses = {
   // ==== NODE ====
   ListNodes: Types.ListNodesResponse;
   GetNode: Types.GetNodeResponse;
+  GetNodeInfo: Types.GetNodeInfoResponse;
   FindNode: Types.FindNodeResponse;
   FindNodeMetadata: Types.FindNodeMetadataResponse;
   FindNodeWithPath: Types.FindNodeWithPathResponse;
@@ -115,6 +116,7 @@ export type WriteResponses = {
   UpdateUser: Types.UpdateUserResponse;
   DeleteUser: Types.DeleteUserResponse;
   BatchDeleteUsers: Types.BatchDeleteUsersResponse;
+  EndUserSessions: Types.EndUserSessionsResponse;
 
   // ==== DEVICE ====
   CreateDevice: Types.CreateDeviceResponse;

@@ -37,11 +37,7 @@ const MOGH_AUTH_TYPES = [
 
 function fix_types() {
   const contents = readFileSync(types_path);
-  const fixed = contents
-    .toString()
-    // Apply fixes
-    .replaceAll("IndexSet", "Array")
-    .replaceAll("IndexMap", "Record");
+  const fixed = contents.toString();
   const aliases = [
     "",
     "// ===== Shared with mogh_auth_client (see generate_types.mjs) =====",

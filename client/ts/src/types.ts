@@ -157,7 +157,11 @@ export type ApiTokenId = string;
 
 export type UserId = string;
 
-/** Call the Cicada API using API keys. */
+/**
+ * Call the Cicada API using API keys. The secret is shown once,
+ * when the key is created; its bcrypt hash never leaves Core, so no
+ * response carries it.
+ */
 export interface ApiKeyRecord {
 	/** The unique api key id */
 	id: ApiKeyId;
@@ -170,8 +174,6 @@ export interface ApiKeyRecord {
 	name: string;
 	/** Unique key associated with secret */
 	key: string;
-	/** Hash of the secret */
-	secret?: string;
 	/**
 	 * Whether api key is enabled.
 	 * Disabled api keys cannot access the api.
@@ -890,6 +892,30 @@ export interface KeyProviderRecord {
 	 */
 	credential_id?: string;
 	/**
+	 * For Vault providers (optional): the Vault namespace the
+	 * provider works in, sent as `X-Vault-Namespace` with every
+	 * request, the AppRole login included: eg. `admin` on HCP Vault
+	 * Dedicated, or a nested one such as `admin/team-a` (Vault
+	 * Enterprise). Null: the root namespace.
+	 */
+	namespace?: string;
+	/**
+	 * For Vault providers (optional): the path the KV v2 secrets
+	 * engine is mounted at, for a mount at a nested path, eg.
+	 * `teams/a`: a Vault key's `path` is then the location under it.
+	 * Null: the first segment of a Vault key's `path` names the mount
+	 * (`secret/app`: the location `app` of the mount `secret`).
+	 */
+	kv_mount?: string;
+	/**
+	 * For Vault providers (optional): the path the AppRole auth
+	 * method is mounted at, `auth/` included, used with
+	 * `credential_id` (AppRole auth): Core logs in at
+	 * `{approle_mount}/login`, eg. `auth/team-approle`. Null:
+	 * `auth/approle`.
+	 */
+	approle_mount?: string;
+	/**
 	 * Whether an inline credential is stored (encrypted) on the
 	 * database. The credential itself is write-only and never
 	 * returned. When false, the credential is read from the files
@@ -1012,7 +1038,11 @@ export interface NodeEntity {
 	synced_oid?: string;
 	/**
 	 * Data associated with the node.
-	 * For files, this contains the file contents.
+	 * For files, this contains the file contents. Null for a folder
+	 * or a file holding no data. A read serving the contents
+	 * ([GetNode](crate::api::read::GetNode), `FindNode`,
+	 * `FindNodeWithPath`) answers 409 for a file whose encryption key
+	 * awaits initialization; a write's answer carries null then.
 	 */
 	data?: string;
 	/**
@@ -1387,6 +1417,30 @@ export interface SecretProviderRecord {
 	 * the remote user, and every request is signed.
 	 */
 	credential_id?: string;
+	/**
+	 * For Vault providers (optional): the Vault namespace the
+	 * provider works in, sent as `X-Vault-Namespace` with every
+	 * request, the AppRole login included: eg. `admin` on HCP Vault
+	 * Dedicated, or a nested one such as `admin/team-a` (Vault
+	 * Enterprise). Null: the root namespace.
+	 */
+	namespace?: string;
+	/**
+	 * For Vault providers (optional): the path the KV v2 secrets
+	 * engine is mounted at, for a mount at a nested path, eg.
+	 * `teams/a`: a mapping's `path` is then the location under it.
+	 * Null: the first segment of a mapping's `path` names the mount
+	 * (`secret/app`: the location `app` of the mount `secret`).
+	 */
+	kv_mount?: string;
+	/**
+	 * For Vault providers (optional): the path the AppRole auth
+	 * method is mounted at, `auth/` included, used with
+	 * `credential_id` (AppRole auth): Core logs in at
+	 * `{approle_mount}/login`, eg. `auth/team-approle`. Null:
+	 * `auth/approle`.
+	 */
+	approle_mount?: string;
 	/**
 	 * Whether an inline credential is stored (encrypted) on the
 	 * database. The credential itself is write-only and never
@@ -1894,6 +1948,13 @@ export type DeleteSecretResponse = SecretEntity;
 /** Response for [DeleteUser]. */
 export type DeleteUserResponse = UserEntity;
 
+/** Represents an empty json object: `{}` */
+export interface NoData {
+}
+
+/** Response for [EndUserSessions]. */
+export type EndUserSessionsResponse = NoData;
+
 export interface NodeListItem {
 	/** The unique node id */
 	id: NodeId;
@@ -2054,6 +2115,9 @@ export type GetFilesystemResponse = FilesystemRecord;
 /** Response for [GetKeyProvider]. */
 export type GetKeyProviderResponse = KeyProviderRecord;
 
+/** Response for [GetNodeInfo]. */
+export type GetNodeInfoResponse = NodeListItem;
+
 /** Response for [GetNode]. */
 export type GetNodeResponse = NodeEntity;
 
@@ -2115,10 +2179,6 @@ export type GetSecretResponse = SecretEntity;
 export type GetUserResponse = UserEntity;
 
 export type I64 = number;
-
-/** Represents an empty json object: `{}` */
-export interface NoData {
-}
 
 /** Response for [InitializeEncryptionKey]. */
 export type InitializeEncryptionKeyResponse = NoData;
@@ -2612,8 +2672,9 @@ export interface LogRecord {
 	/** The resource the request addressed, if it addressed one. */
 	target?: LogTarget;
 	/**
-	 * The error message when the request failed. Null for
-	 * successful requests.
+	 * The error message when the request failed, its first 4 KiB
+	 * when longer (ending `… (cut from N bytes)`: an error can echo
+	 * what the request sent). Null for successful requests.
 	 */
 	error?: string;
 	/**
@@ -3308,9 +3369,12 @@ export interface BatchRestoreSecrets {
  * them, entirely server side, from a snapshot of the source tree
  * (a copy landing inside the tree is not picked up again). File
  * data is decrypted and re-encrypted per copy: envelopes bind to
- * node ids, so ciphertext cannot be shared between nodes. Not
- * transactional: a failure part way leaves the nodes copied so
- * far in place. Response: [CopyNodeResponse].
+ * node ids, so ciphertext cannot be shared between nodes. An
+ * archived source (or one on an archived filesystem) is refused
+ * (400, restore it first), and so is, with 409, a source holding a
+ * file under an encryption key awaiting initialization, before
+ * anything is copied. Not transactional: a failure part way leaves
+ * the nodes copied so far in place. Response: [CopyNodeResponse].
  */
 export interface CopyNode {
 	/** The node id to copy */
@@ -3376,6 +3440,11 @@ export interface CreateApiTokenResponse {
 /**
  * Create a device. Admin users and onboarding keys only.
  * Response: [CreateDeviceResponse].
+ * 
+ * From a session, a login within `reauthentication_window_seconds`
+ * is needed (403 "Reauthentication required" otherwise): the
+ * device's keys outlive the session. An onboarding key, an api key,
+ * its tokens and a signing key pass.
  */
 export interface CreateDevice {
 	/**
@@ -3787,6 +3856,34 @@ export interface CreateKeyProvider {
 	 */
 	credential_id?: string;
 	/**
+	 * Vault kind only (optional; 400 on other kinds): the Vault
+	 * namespace the provider works in, sent as `X-Vault-Namespace`
+	 * with every request, the AppRole login included: eg. `admin`
+	 * on HCP Vault Dedicated, or `admin/team-a`. Absent or empty:
+	 * the root namespace.
+	 * 
+	 * Like `kv_mount` and `approle_mount`: written without
+	 * surrounding slashes or whitespace, each segment plain (no `.`,
+	 * `..` or empty segment, no `%`, `?`, `#`, `\` or control
+	 * characters; the namespace in printable ASCII), else 400.
+	 */
+	namespace?: string;
+	/**
+	 * Vault kind only (optional): the path the KV v2 secrets engine
+	 * is mounted at, for a mount at a nested path, eg. `teams/a`:
+	 * the `path` of each key on the provider is then the location
+	 * under it. Absent or empty: the first segment of a key's `path`
+	 * names the mount (`secret/cicada/key`).
+	 */
+	kv_mount?: string;
+	/**
+	 * Vault kind only (optional): the path the AppRole auth method
+	 * is mounted at, starting with `auth/` (400 otherwise), used with
+	 * `credential_id`: Core logs in at `{approle_mount}/login`, eg.
+	 * `auth/team-approle`. Absent or empty: `auth/approle`.
+	 */
+	approle_mount?: string;
+	/**
 	 * The provider credential, stored on the database encrypted
 	 * under `encryption_key`: for OvhKms, the bearer token; for
 	 * Barbican, the application credential secret; for Vault, the
@@ -3885,7 +3982,8 @@ export interface CreateNode {
 	 */
 	name: string;
 	/**
-	 * The file permission integer.
+	 * The file permission integer, a file mode: at most 0o7777 (the
+	 * permission bits and setuid / setgid / sticky; 400 above).
 	 * Usually represented as octet like 0o644.
 	 * If not provided, tmpfs mounts deliver the node private to
 	 * their owner (FUSE mounts show 0o755 / 0o644, and let in only
@@ -3951,6 +4049,11 @@ export interface CreateNode {
 /**
  * Create an onboarding key. Admin only.
  * Response: [CreateOnboardingKeyResponse].
+ * 
+ * From a session, a login within `reauthentication_window_seconds`
+ * is needed (403 "Reauthentication required" otherwise): the key
+ * outlives the session. An api key, its tokens and a signing key
+ * pass.
  */
 export interface CreateOnboardingKey {
 	/**
@@ -3959,10 +4062,14 @@ export interface CreateOnboardingKey {
 	 */
 	name: string;
 	/**
-	 * Optionally specify an existing private key (an Ed25519 key:
-	 * pkcs8, or 32 characters or fewer used as the key itself),
-	 * otherwise generate fresh key. This key is not stored directly,
-	 * only the public key.
+	 * Optionally specify an existing private key, otherwise Core
+	 * generates a fresh one. Only an Ed25519 private key as PKCS#8
+	 * (PEM or base64 DER) or exactly 32 raw bytes (used as the seed
+	 * itself) is taken: a shorter value (a guessable seed once zero
+	 * padded), a longer one that is no PKCS#8 key, or one that reads
+	 * as a key file's path is refused (400 Bad Request), never
+	 * repeating the value. This key is not stored directly, only
+	 * the public key.
 	 */
 	private_key?: string;
 	/** Whether onboarding key is enabled. Default: true */
@@ -4065,6 +4172,11 @@ export interface CreatePolicy {
  * periphery (`CICADA_RECOVERY_KEY`) when the device's own key no
  * longer authenticates. Admin only. The private key is in the
  * response and nowhere else. Response: [CreateRecoveryKeyResponse].
+ * 
+ * From a session, a login within `reauthentication_window_seconds`
+ * is needed (403 "Reauthentication required" otherwise): the key
+ * outlives the session. An api key, its tokens and a signing key
+ * pass.
  */
 export interface CreateRecoveryKey {
 	/** The device the key recovers. */
@@ -4225,6 +4337,34 @@ export interface CreateSecretProvider {
 	 */
 	credential_id?: string;
 	/**
+	 * Vault kind only (optional; 400 on other kinds): the Vault
+	 * namespace the provider works in, sent as `X-Vault-Namespace`
+	 * with every request, the AppRole login included: eg. `admin`
+	 * on HCP Vault Dedicated, or `admin/team-a`. Absent or empty:
+	 * the root namespace.
+	 * 
+	 * Like `kv_mount` and `approle_mount`: written without
+	 * surrounding slashes or whitespace, each segment plain (no `.`,
+	 * `..` or empty segment, no `%`, `?`, `#`, `\` or control
+	 * characters; the namespace in printable ASCII), else 400.
+	 */
+	namespace?: string;
+	/**
+	 * Vault kind only (optional): the path the KV v2 secrets engine is
+	 * mounted at, for a mount at a nested path, eg. `teams/a`: each
+	 * mapping's `path` is then the location under it. Absent or empty:
+	 * the first segment of each mapping's `path` names the mount
+	 * (`secret/app`).
+	 */
+	kv_mount?: string;
+	/**
+	 * Vault kind only (optional): the path the AppRole auth method
+	 * is mounted at, starting with `auth/` (400 otherwise), used with
+	 * `credential_id`: Core logs in at `{approle_mount}/login`, eg.
+	 * `auth/team-approle`. Absent or empty: `auth/approle`.
+	 */
+	approle_mount?: string;
+	/**
 	 * The provider credential, stored on the database encrypted
 	 * under `encryption_key`: the Vault token (or AppRole secret
 	 * id when `credential_id` is set), the Barbican application
@@ -4263,6 +4403,11 @@ export interface CreateSecretProvider {
 /**
  * Create a local user with username and password. Admin only.
  * Response: [CreateUserResponse].
+ * 
+ * Creating an admin or super admin needs, from a session, a login
+ * within `reauthentication_window_seconds` (403 "Reauthentication
+ * required" otherwise); an api key, its tokens and a signing key
+ * have no login and pass.
  */
 export interface CreateUser {
 	/**
@@ -4271,9 +4416,13 @@ export interface CreateUser {
 	 */
 	username: string;
 	/**
-	 * The password of the user. Without one (absent or empty),
-	 * the user can only log in through an external provider until
-	 * they set a password from their profile.
+	 * The password of the user. Without one (absent or empty), the
+	 * user cannot log in at all: no request sets another user's
+	 * password, and an external login (OIDC, GitHub, Google) only
+	 * reaches a user it is linked to, which only the logged in user
+	 * can link; an SSO login under the same name signs up a user of
+	 * its own (the name suffixed when it is taken). People who log
+	 * in through a provider sign up themselves.
 	 */
 	password?: string;
 	/** An avatar url for user icon. */
@@ -4578,6 +4727,23 @@ export interface EncryptedData {
 }
 
 /**
+ * End a user's login sessions: the session tokens Core issued for
+ * them (the UI's, a Vault client's jwt, a workload's exchanged
+ * token), logging them out everywhere. Ending your own ends the one
+ * making the request too. Api keys, signing keys and api tokens are
+ * separate credentials: they keep working (disable or delete them
+ * to stop them).
+ * 
+ * Any user ends their own sessions. Ending another user's is admin
+ * only, and a super admin's takes a super admin. Response:
+ * [EndUserSessionsResponse].
+ */
+export interface EndUserSessions {
+	/** The user ID. None for the calling user. */
+	id?: UserId;
+}
+
+/**
  * Find a node. Response: [NodeEntity].
  * 
  * Query using either:
@@ -4586,7 +4752,8 @@ export interface EncryptedData {
  * 
  * Any other field given must match as well. A request with
  * neither an inode nor a name is a 400. Only active nodes of an
- * active filesystem are found (404 otherwise).
+ * active filesystem are found (404 otherwise). A file whose
+ * encryption key awaits initialization is a 409, as on [GetNode].
  */
 export interface FindNode {
 	/** Filesystem id */
@@ -4609,6 +4776,7 @@ export interface FindNode {
 	 * once, where it first appears), so a child always wins over
 	 * its ancestors, even one listed after it.
 	 * The client must be granted every environment.
+	 * At most 64, of at most 4096 bytes each: more is a 400.
 	 */
 	environments?: string[];
 }
@@ -4651,6 +4819,7 @@ export interface FindNodeMetadata {
 	 * once, where it first appears), so a child always wins over
 	 * its ancestors, even one listed after it.
 	 * The client must be granted every environment.
+	 * At most 64, of at most 4096 bytes each: more is a 400.
 	 */
 	environments?: string[];
 }
@@ -4659,7 +4828,8 @@ export interface FindNodeMetadata {
  * Find a node using the path. Response: [NodeEntity].
  * 
  * Only active nodes of an active filesystem are found (404
- * otherwise).
+ * otherwise). A file whose encryption key awaits initialization
+ * is a 409, as on [GetNode].
  */
 export interface FindNodeWithPath {
 	/** Filesystem id */
@@ -4675,6 +4845,7 @@ export interface FindNodeWithPath {
 	 * once, where it first appears), so a child always wins over
 	 * its ancestors, even one listed after it.
 	 * The client must be granted every environment.
+	 * At most 64, of at most 4096 bytes each: more is a 400.
 	 */
 	environments?: string[];
 }
@@ -4865,8 +5036,7 @@ export interface GetCoreInfoResponse {
 	/**
 	 * Core's id. It only tells one Core from another (a Core using
 	 * this one as a provider checks it is not itself): derived from
-	 * Core's database, so the instances sharing one share it. No
-	 * client needs it.
+	 * Core's database, so it survives restarts. No client needs it.
 	 */
 	id: string;
 	/**
@@ -5076,6 +5246,7 @@ export interface GetEnvironmentEnvFile {
 	 * first) beneath it, each environment kept once, where it first
 	 * appears: a child always wins over its ancestors, even one
 	 * listed after it. Must not be empty.
+	 * At most 64, of at most 4096 bytes each: more is a 400.
 	 */
 	environments: string[];
 	/**
@@ -5116,6 +5287,7 @@ export interface GetEnvironmentSecrets {
 	 * first) beneath it, each environment kept once, where it first
 	 * appears: a child always wins over its ancestors, even one
 	 * listed after it. Must not be empty.
+	 * At most 64, of at most 4096 bytes each: more is a 400.
 	 */
 	environments: string[];
 	/**
@@ -5146,6 +5318,7 @@ export interface GetEnvironmentsFingerprint {
 	 * The environments, each by id or path (`app/prod`), in the
 	 * order the consumer applies them. Each is expanded to its
 	 * ancestor chain, whose secrets it inherits. May be empty.
+	 * At most 64, of at most 4096 bytes each: more is a 400.
 	 */
 	environments?: string[];
 }
@@ -5233,6 +5406,12 @@ export interface GetKeyProvider {
  * A node of an archived filesystem is a 404, like a missing one.
  * An archived node (on an active filesystem) is served to admins
  * only: to anyone else it is the same 404.
+ * 
+ * A file whose encryption key awaits initialization is a 409
+ * naming the key and the file, never a file without `data`, which
+ * could be taken for an empty one (so are [FindNode] and
+ * [FindNodeWithPath]); [FindNodeMetadata] and [GetNodeInfo] serve
+ * it as usual.
  */
 export interface GetNode {
 	/** The node id */
@@ -5246,8 +5425,25 @@ export interface GetNode {
 	 * once, where it first appears), so a child always wins over
 	 * its ancestors, even one listed after it.
 	 * The client must be granted every environment.
+	 * At most 64, of at most 4096 bytes each: more is a 400.
 	 */
 	environments?: string[];
+}
+
+/**
+ * Get a node's list info (filesystem, inode and parent, name,
+ * kind, stored size, archive stamp) by id, without fetching or
+ * decrypting its contents, for rendering references cheaply (a
+ * link to a file from an audit log record or a notification).
+ * FORBIDDEN unless the client may read the node's filesystem, as
+ * for [FindNodeMetadata]. Reveals no contents, so it is not audited
+ * like the content reads are. As on [GetNode], a node of an
+ * archived filesystem is a 404 like a missing one, and an archived
+ * node is served to admins only. Response: [GetNodeInfoResponse].
+ */
+export interface GetNodeInfo {
+	/** The node id */
+	id: NodeId;
 }
 
 /**
@@ -5403,6 +5599,8 @@ export interface ListApiKeys {
 	/**
 	 * Only list entries whose name contains every term as a
 	 * case insensitive substring. Empty: no name filter.
+	 * At most 10 terms of at most 256 characters each: more is a
+	 * 400.
 	 */
 	terms?: string[];
 	/**
@@ -5460,6 +5658,8 @@ export interface ListApiTokens {
 	/**
 	 * Only list entries whose name contains every term as a
 	 * case insensitive substring. Empty: no name filter.
+	 * At most 10 terms of at most 256 characters each: more is a
+	 * 400.
 	 */
 	terms?: string[];
 	/**
@@ -5506,6 +5706,8 @@ export interface ListArchivedEncryptionKeys {
 	/**
 	 * Only list entries whose name contains every term as a
 	 * case insensitive substring. Empty: no name filter.
+	 * At most 10 terms of at most 256 characters each: more is a
+	 * 400.
 	 */
 	terms?: string[];
 	/**
@@ -5526,6 +5728,8 @@ export interface ListArchivedEnvironments {
 	/**
 	 * Only list entries whose path contains every term as a
 	 * case insensitive substring. Empty: no path filter.
+	 * At most 10 terms of at most 256 characters each: more is a
+	 * 400.
 	 */
 	terms?: string[];
 	/**
@@ -5546,6 +5750,8 @@ export interface ListArchivedFilesystemProviders {
 	/**
 	 * Only list entries whose name contains every term as a
 	 * case insensitive substring. Empty: no name filter.
+	 * At most 10 terms of at most 256 characters each: more is a
+	 * 400.
 	 */
 	terms?: string[];
 	/**
@@ -5565,6 +5771,8 @@ export interface ListArchivedFilesystems {
 	/**
 	 * Only list entries whose name contains every term as a
 	 * case insensitive substring. Empty: no name filter.
+	 * At most 10 terms of at most 256 characters each: more is a
+	 * 400.
 	 */
 	terms?: string[];
 	/**
@@ -5585,6 +5793,8 @@ export interface ListArchivedKeyProviders {
 	/**
 	 * Only list entries whose name contains every term as a
 	 * case insensitive substring. Empty: no name filter.
+	 * At most 10 terms of at most 256 characters each: more is a
+	 * 400.
 	 */
 	terms?: string[];
 	/**
@@ -5610,6 +5820,8 @@ export interface ListArchivedNodes {
 	/**
 	 * Only list entries whose name contains every term as a
 	 * case insensitive substring. Empty: no name filter.
+	 * At most 10 terms of at most 256 characters each: more is a
+	 * 400.
 	 */
 	terms?: string[];
 	/**
@@ -5630,6 +5842,8 @@ export interface ListArchivedSecretProviders {
 	/**
 	 * Only list entries whose name contains every term as a
 	 * case insensitive substring. Empty: no name filter.
+	 * At most 10 terms of at most 256 characters each: more is a
+	 * 400.
 	 */
 	terms?: string[];
 	/**
@@ -5649,6 +5863,8 @@ export interface ListArchivedSecrets {
 	/**
 	 * Only list entries whose name contains every term as a
 	 * case insensitive substring. Empty: no name filter.
+	 * At most 10 terms of at most 256 characters each: more is a
+	 * 400.
 	 */
 	terms?: string[];
 	/**
@@ -5698,6 +5914,8 @@ export interface ListCheckpoints {
 	/**
 	 * Only list entries whose name contains every term as a
 	 * case insensitive substring. Empty: no name filter.
+	 * At most 10 terms of at most 256 characters each: more is a
+	 * 400.
 	 */
 	terms?: string[];
 	/**
@@ -5749,6 +5967,8 @@ export interface ListDevices {
 	/**
 	 * Only list entries whose name contains every term as a
 	 * case insensitive substring. Empty: no name filter.
+	 * At most 10 terms of at most 256 characters each: more is a
+	 * 400.
 	 */
 	terms?: string[];
 	/**
@@ -5794,6 +6014,8 @@ export interface ListEncryptionKeys {
 	/**
 	 * Only list entries whose name contains every term as a
 	 * case insensitive substring. Empty: no name filter.
+	 * At most 10 terms of at most 256 characters each: more is a
+	 * 400.
 	 */
 	terms?: string[];
 	/**
@@ -5850,6 +6072,8 @@ export interface ListEnvironments {
 	/**
 	 * Only list entries whose path contains every term as a
 	 * case insensitive substring. Empty: no path filter.
+	 * At most 10 terms of at most 256 characters each: more is a
+	 * 400.
 	 */
 	terms?: string[];
 	/**
@@ -5902,6 +6126,8 @@ export interface ListFilesystemProviders {
 	/**
 	 * Only list entries whose name contains every term as a
 	 * case insensitive substring. Empty: no name filter.
+	 * At most 10 terms of at most 256 characters each: more is a
+	 * 400.
 	 */
 	terms?: string[];
 	/**
@@ -5947,6 +6173,8 @@ export interface ListFilesystems {
 	/**
 	 * Only list entries whose name contains every term as a
 	 * case insensitive substring. Empty: no name filter.
+	 * At most 10 terms of at most 256 characters each: more is a
+	 * 400.
 	 */
 	terms?: string[];
 	/**
@@ -5982,6 +6210,8 @@ export interface ListGroups {
 	/**
 	 * Only list entries whose name contains every term as a
 	 * case insensitive substring. Empty: no name filter.
+	 * At most 10 terms of at most 256 characters each: more is a
+	 * 400.
 	 */
 	terms?: string[];
 	/**
@@ -6018,6 +6248,8 @@ export interface ListKeyProviders {
 	/**
 	 * Only list entries whose name contains every term as a
 	 * case insensitive substring. Empty: no name filter.
+	 * At most 10 terms of at most 256 characters each: more is a
+	 * 400.
 	 */
 	terms?: string[];
 	/**
@@ -6139,6 +6371,8 @@ export interface ListLogs {
 	 * client ip or error message contains every term as a case
 	 * insensitive substring.
 	 * Empty: no term filter.
+	 * At most 10 terms of at most 256 characters each: more is a
+	 * 400.
 	 */
 	terms?: string[];
 	/**
@@ -6207,6 +6441,8 @@ export interface ListNodes {
 	/**
 	 * Only list entries whose name contains every term as a
 	 * case insensitive substring. Empty: no name filter.
+	 * At most 10 terms of at most 256 characters each: more is a
+	 * 400.
 	 */
 	terms?: string[];
 	/**
@@ -6255,6 +6491,8 @@ export interface ListOnboardingKeys {
 	/**
 	 * Only list entries whose name contains every term as a
 	 * case insensitive substring. Empty: no name filter.
+	 * At most 10 terms of at most 256 characters each: more is a
+	 * 400.
 	 */
 	terms?: string[];
 	/**
@@ -6304,6 +6542,8 @@ export interface ListPolicies {
 	/**
 	 * Only list entries whose name contains every term as a
 	 * case insensitive substring. Empty: no name filter.
+	 * At most 10 terms of at most 256 characters each: more is a
+	 * 400.
 	 */
 	terms?: string[];
 	/**
@@ -6367,6 +6607,8 @@ export interface ListSecretMappings {
 	/**
 	 * Only list entries whose name contains every term as a
 	 * case insensitive substring. Empty: no name filter.
+	 * At most 10 terms of at most 256 characters each: more is a
+	 * 400.
 	 */
 	terms?: string[];
 	/**
@@ -6424,6 +6666,8 @@ export interface ListSecretProviders {
 	/**
 	 * Only list entries whose name contains every term as a
 	 * case insensitive substring. Empty: no name filter.
+	 * At most 10 terms of at most 256 characters each: more is a
+	 * 400.
 	 */
 	terms?: string[];
 	/**
@@ -6477,6 +6721,8 @@ export interface ListSecrets {
 	/**
 	 * Only list entries whose name contains every term as a
 	 * case insensitive substring. Empty: no name filter.
+	 * At most 10 terms of at most 256 characters each: more is a
+	 * 400.
 	 */
 	terms?: string[];
 	/**
@@ -6530,6 +6776,8 @@ export interface ListSigningKeys {
 	/**
 	 * Only list entries whose name contains every term as a
 	 * case insensitive substring. Empty: no name filter.
+	 * At most 10 terms of at most 256 characters each: more is a
+	 * 400.
 	 */
 	terms?: string[];
 	/**
@@ -6594,6 +6842,8 @@ export interface ListUsers {
 	/**
 	 * Only list users whose username contains every term as a
 	 * case insensitive substring. Empty: no username filter.
+	 * At most 10 terms of at most 256 characters each: more is a
+	 * 400.
 	 */
 	terms?: string[];
 	/**
@@ -7090,6 +7340,7 @@ export interface Search {
 	 * separated terms shorter than 3 characters are ignored (no name
 	 * index can serve them), and a keyword without a longer term
 	 * matches nothing: every category comes back empty.
+	 * At most 256 characters: a longer one is a 400.
 	 */
 	keyword: string;
 }
@@ -7226,9 +7477,9 @@ export interface SyncFilesystemFile {
 	data: string;
 	/**
 	 * The file permission integer, usually represented as octal
-	 * like 0o644. Unset means the file default (delivered 0o600 by
-	 * tmpfs mounts): syncing a file without a perm clears an
-	 * explicit one.
+	 * like 0o644, at most 0o7777 (400 above, nothing synced). Unset
+	 * means the file default (delivered 0o600 by tmpfs mounts):
+	 * syncing a file without a perm clears an explicit one.
 	 */
 	perm?: number;
 	/**
@@ -7316,7 +7567,10 @@ export interface SyncFilesystemFilesResponse {
  * endpoint, credentials and repository. Cicada: verifies the
  * endpoint and the credential against the remote Core, and, when
  * `repo` is given, that the remote filesystem is readable
- * (`refs` is then empty). Admin only.
+ * (`refs` is then empty). A failed verification is a 400 (the
+ * remote refused, or could not be reached), a stored credential
+ * under an encryption key awaiting initialization a 409. Admin
+ * only.
  * Response: [TestFilesystemProviderResponse].
  */
 export interface TestFilesystemProvider {
@@ -7347,7 +7601,10 @@ export interface TestFilesystemProviderResponse {
  * (`GetCoreInfo`, refusing this Core's own endpoint), even right
  * after the remote refused the credential; OvhKms unwraps one of
  * the provider's keys (the call key loading makes, needing only
- * `unwrapKey`), so it requires a key on the provider. Admin only.
+ * `unwrapKey`), so it requires a key on the provider. A failed
+ * verification is a 400 (the remote refused, or could not be
+ * reached), a stored credential under an encryption key awaiting
+ * initialization a 409. Admin only.
  * Response: [TestKeyProviderResponse].
  */
 export interface TestKeyProvider {
@@ -7365,7 +7622,10 @@ export interface TestKeyProviderResponse {
 /**
  * Test a secret mapping against its provider's remote store,
  * bypassing the cache. Map mode fetches the map and returns the
- * names it holds; Path mode verifies authentication. Admin only.
+ * names it holds; Path mode verifies authentication. A failed
+ * verification is a 400 (the remote refused, or could not be
+ * reached), a provider credential under an encryption key
+ * awaiting initialization a 409. Admin only.
  * Response: [TestSecretMappingResponse].
  */
 export interface TestSecretMapping {
@@ -7386,7 +7646,9 @@ export interface TestSecretMappingResponse {
  * Test a secret provider against its remote store: verifies the
  * endpoint and credential authenticate. Use
  * [crate::api::write::TestSecretMapping] to test a mapping's
- * remote location. Admin only.
+ * remote location. A failed verification is a 400 (the remote
+ * refused, or could not be reached), a stored credential under an
+ * encryption key awaiting initialization a 409. Admin only.
  * Response: [TestSecretProviderResponse].
  */
 export interface TestSecretProvider {
@@ -7468,6 +7730,12 @@ export interface UnwrapKeyResponse {
  * super admin's key is a super admin's to update (it can manage
  * login providers and trusted issuers): another admin may only
  * disable it (`enabled: false` alone) or delete it, 403 otherwise.
+ * 
+ * Enabling the key again, or letting a network into its whitelist
+ * the stored one does not, needs, from a session, a login within
+ * `reauthentication_window_seconds` (403 "Reauthentication
+ * required" otherwise); an api key, its tokens and a signing key
+ * pass, and narrowing never asks.
  */
 export interface UpdateApiKey {
 	/** The api_key ID */
@@ -7518,6 +7786,11 @@ export interface UpdateCheckpointEncryptionKey {
 /**
  * Update a device. Admin only.
  * Response: [UpdateDeviceResponse].
+ * 
+ * New `public_keys` need, from a session, a login within
+ * `reauthentication_window_seconds` (403 "Reauthentication
+ * required" otherwise); an api key, its tokens and a signing key
+ * pass.
  */
 export interface UpdateDevice {
 	/** The device ID */
@@ -7986,8 +8259,9 @@ export interface UpdateFilesystemProviderEncryptionKey {
  * While any encryption key lives on the provider (archived ones
  * included), changing its connection or credential takes a super
  * admin too (403): `endpoint`, `auth_endpoint`, `credential_id`,
- * the inline `credential` / `certificate` / `certificate_key`
- * (any sent, cleared included) and the credential file paths.
+ * the Vault `namespace`, `kv_mount` and `approle_mount`, the
+ * inline `credential` / `certificate` / `certificate_key` (any
+ * sent, cleared included) and the credential file paths.
  * Every load of those keys goes through its endpoint, which is
  * handed their location on the KMS (a Cicada provider: the
  * wrapped key blob). A rename, and moving the stored credential
@@ -8053,6 +8327,27 @@ export interface UpdateKeyProvider {
 	 * the update is stored.
 	 */
 	credential_id?: string;
+	/**
+	 * Vault kind only: update the namespace (see
+	 * [CreateKeyProvider::namespace]'s rules). An empty string clears
+	 * it (the root namespace); an absent field leaves it unchanged.
+	 * The keys on the provider are read in the new namespace.
+	 */
+	namespace?: string;
+	/**
+	 * Vault kind only: update the KV v2 mount path. An empty string
+	 * clears it (the first segment of a key's `path` names the
+	 * mount); an absent field leaves it unchanged. Every key on the
+	 * provider is read under the new mount: its stored `path` is
+	 * not rewritten.
+	 */
+	kv_mount?: string;
+	/**
+	 * Vault kind only: update the AppRole auth mount path (`auth/`
+	 * included). An empty string clears it (`auth/approle`); an
+	 * absent field leaves it unchanged.
+	 */
+	approle_mount?: string;
 	/**
 	 * Store the KMS credential inline on the database (encrypted
 	 * under `encryption_key` when given, else the provider's
@@ -8171,7 +8466,8 @@ export interface UpdateNode {
 	 */
 	name?: string;
 	/**
-	 * The file permission integer.
+	 * The file permission integer, a file mode: at most 0o7777 (the
+	 * permission bits and setuid / setgid / sticky; 400 above).
 	 * Usually represented as octet like 0o644.
 	 * If not provided, tmpfs mounts deliver the node private to
 	 * their owner (FUSE mounts show 0o755 / 0o644, and let in only
@@ -8270,8 +8566,12 @@ export interface UpdateNodeDataBytes {
 	filesystem: FilesystemId;
 	/** The inode number. */
 	inode: U64;
-	/** The node data bytes */
-	data: number[];
+	/**
+	 * The bytes to write at `offset`, as standard base64 text on the
+	 * wire (padded). A number per byte, which this field was before
+	 * (and older peripheries still send), is read too.
+	 */
+	data: string;
 	/** The update offset */
 	offset: U64;
 	/**
@@ -8301,6 +8601,11 @@ export interface UpdateNodeDataBytes {
 /**
  * Update an onboarding key. Admin only.
  * Response: [UpdateOnboardingKeyResponse].
+ * 
+ * A new `public_key` needs, from a session, a login within
+ * `reauthentication_window_seconds` (403 "Reauthentication
+ * required" otherwise), like the create; an api key, its tokens
+ * and a signing key pass.
  */
 export interface UpdateOnboardingKey {
 	/** The onboarding_key ID */
@@ -8534,6 +8839,26 @@ export interface UpdateSecretProvider {
 	 */
 	credential_id?: string;
 	/**
+	 * Vault kind only: update the namespace (see
+	 * [CreateSecretProvider::namespace]'s rules). An empty string
+	 * clears it (the root namespace); an absent field leaves it
+	 * unchanged.
+	 */
+	namespace?: string;
+	/**
+	 * Vault kind only: update the KV v2 mount path, which each
+	 * mapping's `path` is read under. An empty string clears it (the
+	 * first segment of each mapping's `path` names the mount); an
+	 * absent field leaves it unchanged.
+	 */
+	kv_mount?: string;
+	/**
+	 * Vault kind only: update the AppRole auth mount path (`auth/`
+	 * included). An empty string clears it (`auth/approle`); an
+	 * absent field leaves it unchanged.
+	 */
+	approle_mount?: string;
+	/**
 	 * Store an inline credential on the database (encrypted under
 	 * `encryption_key` when given, else the provider's current
 	 * key, else the instance default key), switching the
@@ -8594,6 +8919,12 @@ export interface UpdateSecretProviderEncryptionKey {
  * (it can manage login providers and trusted issuers): another
  * admin may only disable it (`enabled: false` alone) or delete it,
  * 403 otherwise. The public key can't change: create another key.
+ * 
+ * Enabling the key again, or letting a network into its whitelist
+ * the stored one does not, needs, from a session, a login within
+ * `reauthentication_window_seconds` (403 "Reauthentication
+ * required" otherwise); an api key, its tokens and a signing key
+ * pass, and narrowing never asks.
  */
 export interface UpdateSigningKey {
 	/** The signing key ID */
@@ -8623,6 +8954,13 @@ export interface UpdateSigningKey {
  * own `admin` / `super_admin` flags (those fields are ignored on
  * a self update); changing them on another user requires super
  * admin (403 otherwise).
+ * 
+ * Enabling a user, granting admin or super admin, or letting a
+ * network into the whitelist the stored one does not (the caller's
+ * own included) needs, from a session, a login within
+ * `reauthentication_window_seconds` (403 "Reauthentication
+ * required" otherwise); an api key, its tokens and a signing key
+ * pass, and narrowing never asks.
  */
 export interface UpdateUser {
 	/** The user ID */
@@ -8773,6 +9111,7 @@ export type ReadRequest =
 	| { type: "ListArchivedFilesystems", params: ListArchivedFilesystems }
 	| { type: "ListNodes", params: ListNodes }
 	| { type: "GetNode", params: GetNode }
+	| { type: "GetNodeInfo", params: GetNodeInfo }
 	| { type: "FindNode", params: FindNode }
 	| { type: "FindNodeMetadata", params: FindNodeMetadata }
 	| { type: "FindNodeWithPath", params: FindNodeWithPath }
@@ -8878,6 +9217,7 @@ export type WriteRequest =
 	| { type: "UpdateUser", params: UpdateUser }
 	| { type: "DeleteUser", params: DeleteUser }
 	| { type: "BatchDeleteUsers", params: BatchDeleteUsers }
+	| { type: "EndUserSessions", params: EndUserSessions }
 	| { type: "CreateDevice", params: CreateDevice }
 	| { type: "UpdateDevice", params: UpdateDevice }
 	| { type: "AddDevicePublicKey", params: AddDevicePublicKey }

@@ -1,4 +1,9 @@
-import { MoghAuthClient, type RequestError } from "mogh_auth_client";
+import {
+  MoghAuthClient,
+  credentialHeaders,
+  fetchJson,
+  type RequestError,
+} from "mogh_auth_client";
 import { ReadResponses, WriteResponses } from "./responses.js";
 import {
   CreateApiToken,
@@ -33,159 +38,22 @@ export type ClientState = {
 };
 
 /**
- * A failed request, as the promises of `CicadaClient` reject: the
- * same shape as the auth client's (`MoghAuth.RequestError`).
+ * A failed request, as the promises of `CicadaClient` reject:
+ * `MoghAuth.RequestError`, as the auth client's (`auth`) reject too.
+ * Every request is sent with `MoghAuth.fetchJson`.
  *
  * - `status`: the http status, `1` when Core wasn't reached
- *   (network / CORS failure).
+ *   (network / CORS failure), or answered a request carrying an api
+ *   key or token with a redirect, which isn't followed.
  * - `result`: `{ error, trace }`, `error` always a string and
  *   `trace` only strings. A body of another shape (a proxy's error
  *   page, a gateway's `{ "error": { "code": 403 } }`) is reported
  *   as the status, with the start of the body as the trace.
+ * - `server`: set when `result` is Core's own error body.
  * - A 200 whose body isn't json (eg. an SSO proxy's login page)
  *   rejects too, with `error: "Invalid response body"`.
  */
 export type { RequestError };
-
-type Body =
-  /** Reading the body failed. */
-  | { read: false; error: unknown }
-  | { read: true; text: string; parsed: true; json: unknown }
-  | { read: true; text: string; parsed: false; parseError: unknown };
-
-/** The response body, parsed when it is json. */
-async function readBody(response: Response): Promise<Body> {
-  let text: string;
-  try {
-    text = await response.text();
-  } catch (error) {
-    return { read: false, error };
-  }
-  try {
-    return { read: true, text, parsed: true, json: JSON.parse(text) };
-  } catch (parseError) {
-    return { read: true, text, parsed: false, parseError };
-  }
-}
-
-/**
- * A readable message for a caught error and its causes.
- * `JSON.stringify` gives `{}` for an `Error`.
- */
-function describeError(error: unknown): string[] {
-  const messages: string[] = [];
-  let current = error;
-  for (let depth = 0; depth < 5 && current != null; depth++) {
-    if (current instanceof Error) {
-      messages.push([current.name, current.message].filter(Boolean).join(": "));
-      current = current.cause;
-    } else {
-      messages.push(String(current));
-      break;
-    }
-  }
-  const filtered = messages.filter(Boolean);
-  return filtered.length ? filtered : ["Unknown error"];
-}
-
-/**
- * The parsed error body when it has the shape of Core's errors: an
- * object whose `error` is a string. Other json (the error of a proxy
- * / gateway) is not passed on as is, it would break the declared
- * shape of `RequestError.result`.
- */
-function errorBody(
-  body: Body,
-): (Record<string, unknown> & { error: string }) | undefined {
-  if (!body.read || !body.parsed) return undefined;
-  const { json } = body;
-  if (!json || typeof json !== "object" || Array.isArray(json)) {
-    return undefined;
-  }
-  const { error } = json as { error?: unknown };
-  return typeof error === "string"
-    ? (json as Record<string, unknown> & { error: string })
-    : undefined;
-}
-
-/** The strings of `trace`, when it is a list. */
-function traceList(trace: unknown): string[] {
-  return Array.isArray(trace)
-    ? trace.filter((line): line is string => typeof line === "string")
-    : [];
-}
-
-/** The start of a response body which isn't the expected json. */
-function bodySnippet(text: string): string[] {
-  const snippet = text.replace(/\s+/g, " ").trim();
-  if (!snippet) return [];
-  return [snippet.length > 500 ? snippet.slice(0, 500) + "..." : snippet];
-}
-
-function statusMessage({ status, statusText }: Response) {
-  return `Request failed with status ${status} ${statusText}`.trim();
-}
-
-/**
- * Send a request and read its json response, rejecting with a
- * normalized `RequestError` on any failure.
- */
-async function sendRequest<Res>(
-  input: string,
-  init: RequestInit,
-): Promise<Res> {
-  let response: Response;
-  try {
-    response = await fetch(input, init);
-  } catch (error) {
-    throw {
-      status: 1,
-      result: {
-        error: "Request failed with error",
-        trace: describeError(error),
-      },
-      error,
-    } satisfies RequestError;
-  }
-  const body = await readBody(response);
-  if (!body.read) {
-    throw {
-      status: response.status,
-      result: {
-        error: "Failed to get response body",
-        trace: describeError(body.error),
-      },
-      error: body.error,
-    } satisfies RequestError;
-  }
-  if (response.status === 200) {
-    if (body.parsed) return body.json as Res;
-    throw {
-      status: response.status,
-      result: {
-        error: "Invalid response body",
-        trace: [...describeError(body.parseError), ...bodySnippet(body.text)],
-      },
-      error: body.parseError,
-    } satisfies RequestError;
-  }
-  const error = errorBody(body);
-  if (error) {
-    throw {
-      status: response.status,
-      result: { ...error, trace: traceList(error.trace) },
-    } satisfies RequestError;
-  }
-  // Not an error of Core, eg. a proxy's 502 page,
-  // or its json error of another shape.
-  throw {
-    status: response.status,
-    result: {
-      error: statusMessage(response),
-      trace: bodySnippet(body.text),
-    },
-  } satisfies RequestError;
-}
 
 export function CicadaClient(url: string, options: InitOptions) {
   const state: ClientState = {
@@ -194,7 +62,9 @@ export function CicadaClient(url: string, options: InitOptions) {
     secret: options.type === "api-key" ? options.params.secret : undefined,
   };
 
-  const auth = MoghAuthClient(url + "/auth", state.jwt);
+  // The client's own credential, an api key included: the requests
+  // of `auth.manage` open to api keys work with an api key client.
+  const auth = MoghAuthClient(url + "/auth", state);
 
   const request = <Params, Res>(
     path: "/user" | "/read" | "/write",
@@ -202,20 +72,13 @@ export function CicadaClient(url: string, options: InitOptions) {
     params: Params,
     method = "POST",
   ): Promise<Res> =>
-    sendRequest<Res>(`${url}${path}${type ? "/" + type : ""}`, {
+    // A request carrying an api key doesn't follow redirects (see
+    // `MoghAuth.fetchResponse`).
+    fetchJson<Res>(`${url}${path}${type ? "/" + type : ""}`, {
       method,
       body: JSON.stringify(params),
       headers: {
-        ...(state.jwt
-          ? {
-              authorization: state.jwt,
-            }
-          : state.key && state.secret
-            ? {
-                "x-api-key": state.key,
-                "x-api-secret": state.secret,
-              }
-            : {}),
+        ...credentialHeaders(state),
         "content-type": "application/json",
       },
       credentials: "include",
@@ -258,13 +121,17 @@ export function CicadaClient(url: string, options: InitOptions) {
     token: string,
     body: unknown,
   ): Promise<Res> =>
-    sendRequest<Res>(`${url}${path}`, {
+    fetchJson<Res>(`${url}${path}`, {
       method: "POST",
       body: JSON.stringify(body),
       headers: {
         "x-api-token": token,
         "content-type": "application/json",
       },
+      // Not followed: `fetch` outside a browser sends the token on
+      // to wherever a redirect points (an SSO proxy's login page, a
+      // moved server). `fetchJson` only knows the api key headers.
+      redirect: "error",
     });
 
   /**

@@ -1,10 +1,14 @@
 {
   "name": "cicada_client",
-  "version": "0.22.0",
+  "version": "0.24.0",
   "description": "Cicada client package",
   "homepage": "https://mogh.tech/cicada",
   "main": "dist/lib.js",
   "type": "module",
+  "files": [
+    "dist",
+    "src"
+  ],
   "license": "GPL-3.0",
   "publishConfig": {
     "access": "public"
@@ -14,7 +18,7 @@
     "test": "tsc && node --test \"test/*.test.mjs\""
   },
   "dependencies": {
-    "mogh_auth_client": "^7.0.1"
+    "mogh_auth_client": "^8.0.0"
   },
   "devDependencies": {
     "typescript": "^7.0.2"

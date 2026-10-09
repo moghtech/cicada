@@ -45,19 +45,22 @@ describe("request errors", () => {
     const result = { error: "Invalid client credentials", trace: ["cause"] };
     for (const [name, call] of CALLS) {
       mockFetch(() => Response.json(result, { status: 401 }));
-      assert.deepEqual(await rejection(call()), { status: 401, result }, name);
+      // `server`: Core's own error (its trace a list), which a UI
+      // may take as Core's word on the credentials.
+      assert.deepEqual(
+        await rejection(call()),
+        { status: 401, result, server: true },
+        name,
+      );
     }
   });
 
   it("keeps extra fields and only the string lines of Core's trace", async () => {
-    for (const [trace, expected] of [
-      [undefined, []],
-      ["cause", []],
-      [{ 0: "cause" }, []],
-      [
-        ["a", 1, null, { b: 1 }, "b"],
-        ["a", "b"],
-      ],
+    for (const [trace, expected, server] of [
+      [undefined, [], false],
+      ["cause", [], false],
+      [{ 0: "cause" }, [], false],
+      [["a", 1, null, { b: 1 }, "b"], ["a", "b"], true],
     ]) {
       for (const [name, call] of CALLS) {
         mockFetch(() =>
@@ -71,6 +74,7 @@ describe("request errors", () => {
           {
             status: 403,
             result: { error: "Forbidden", trace: expected, code: 7 },
+            ...(server ? { server: true } : {}),
           },
           `${name} ${JSON.stringify(trace)}`,
         );
@@ -299,6 +303,49 @@ describe("request shape", () => {
         "content-type": "application/json",
       });
       assert.equal(init.credentials, undefined);
+    }
+  });
+
+  it("follows no redirect with an api key or a token", async () => {
+    // Outside a browser, `fetch` sends every header but
+    // `Authorization` on to wherever a redirect points.
+    for (const [call, redirect] of [
+      [() => keyClient.read("GetVersion", {}), "error"],
+      [() => keyClient.write("UpdateSigningKey", { id: "k" }), "error"],
+      [() => jwtClient.tokenInfo("T_token_T"), "error"],
+      [() => jwtClient.renewToken("T_token_T"), "error"],
+      [() => jwtClient.revokeToken("T_token_T"), "error"],
+      // A jwt rides `Authorization`, which isn't sent on.
+      [() => jwtClient.read("GetVersion", {}), undefined],
+    ]) {
+      mockFetch(() => Response.json({}));
+      await call();
+      assert.equal(sent[0].init.redirect, redirect, call.toString());
+    }
+    mockFetch(() => {
+      throw new TypeError("fetch failed", {
+        cause: new Error("unexpected redirect"),
+      });
+    });
+    const e = await rejection(keyClient.read("GetVersion", {}));
+    assert.equal(e.status, 1);
+  });
+
+  it("calls the auth api with the client's credential", async () => {
+    // An api key client too: Core takes it for the manage requests
+    // open to api keys (GetUserId, the provider / issuer requests).
+    for (const [client, headers] of [
+      [keyClient, { "x-api-key": "K-1", "x-api-secret": "S-1" }],
+      [jwtClient, { authorization: "jwt-1" }],
+    ]) {
+      mockFetch(() => Response.json({ user_id: "u" }));
+      await client.auth.manage("GetUserId", {});
+      const [{ url, init }] = sent;
+      assert.equal(url, `${URL}/auth/manage/GetUserId`);
+      assert.deepEqual(init.headers, {
+        ...headers,
+        "content-type": "application/json",
+      });
     }
   });
 
