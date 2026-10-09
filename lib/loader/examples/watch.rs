@@ -26,7 +26,8 @@ use std::{
 
 fn main() -> anyhow::Result<()> {
   mogh_logger::init(
-    &cicada_client::entities::config::logger::LogConfig::default(),
+    cicada_client::entities::config::logger::LogConfig::default()
+      .with_app(cicada_client::entities::config::logger::LOG_APP),
   )?;
 
   let mut paths = Vec::new();

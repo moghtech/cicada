@@ -55,7 +55,13 @@
 //! [run] on your own tokio runtime, or `CICADA_BACKGROUND=true`)
 //! adds what Periphery has: the websocket link to Core with pushed
 //! change notifications, scheduled key rotation and Core's device
-//! commands (rotate key, force sync). With it running and connected,
+//! commands (rotate key, force sync). Without it the key is checked
+//! as the loads come (as often as the background would, see
+//! `CICADA_KEY_ROTATION_INTERVAL`) and rotated when due, so a key
+//! which expires under a max age rotates as long as the application
+//! loads; one that only loads at startup and runs for longer than a
+//! third of the max age needs the background (a warning at the first
+//! load says so). With it running and connected,
 //! loads serve a cache the background keeps current (while the link
 //! is down they fetch directly again), and [on_change] /
 //! [subscribe] tell the application when loaded contents changed,
@@ -95,9 +101,10 @@ use std::{
 
 use anyhow::Context as _;
 use cicada_client::{
-  device::{Device, DeviceConfig, MaxAge},
+  device::{Device, DeviceConfig, MaxAge, rotation::OnDemand},
   sync::CicadaClient,
 };
+use tracing::warn;
 
 mod background;
 mod cache;
@@ -131,6 +138,9 @@ pub(crate) struct Loader {
   /// What the startup rotation check learned, for the rotation
   /// supervisor's schedule.
   startup_max_age: MaxAge,
+  /// The rotation supervisor's checks, made as the loads come while
+  /// the background (which runs the supervisor) does not run.
+  rotation: OnDemand,
   /// The parsed `CICADA_SYNC_INTERVAL`.
   sync_interval: Option<Duration>,
   /// Whether Core subscribes the link to the change events of every
@@ -167,7 +177,9 @@ static STARTED: Mutex<Option<(DeviceConfig, Arc<Device>)>> =
 /// id), the rest is the file's path inside it: `my-app/config.yaml`
 /// and `/my-app/config.yaml` both load `config.yaml` at the root of
 /// filesystem `my-app`. The path `.env` is reserved: it loads the
-/// environments themselves in `.env` syntax, see [load_env].
+/// environments themselves in `.env` syntax, see [load_env]. A path
+/// is taken as written: one holding `..` is refused (Core answers
+/// 400), as is one which is not valid unicode.
 ///
 /// If needed, performs the one time initialization of the loader
 /// from the environment (see [cicada]). Safe to call from any
@@ -181,9 +193,10 @@ static STARTED: Mutex<Option<(DeviceConfig, Arc<Device>)>> =
 /// and added to it. While the link is down (Core unreachable, the
 /// device disabled), loads fetch directly again, so a refused device
 /// is refused here too rather than served stale secrets. An entry
-/// Core refuses on a refresh (its grant revoked, the file or
-/// environment gone) leaves the cache, so loading it again returns
-/// that refusal. Past 256 loaded entries with more filesystems and
+/// Core refuses (its grant revoked, the file or environment gone),
+/// on a refresh or on a load which asked Core, leaves the cache, so
+/// loading it again returns that refusal, also once the link is
+/// back. Past 256 loaded entries with more filesystems and
 /// environments than Core can be told about, or with an environment
 /// stack of more than 64 environments, every load fetches.
 pub fn load(
@@ -223,6 +236,7 @@ pub fn cicada() -> anyhow::Result<Arc<CicadaClient>> {
 /// The loader, initialized on the first call. Blocking.
 pub(crate) fn loader() -> anyhow::Result<&'static Loader> {
   if let Some(loader) = LOADER.get() {
+    loader.check_key();
     return Ok(loader);
   }
   let _initializing = INIT.lock().unwrap_or_else(|e| e.into_inner());
@@ -241,6 +255,7 @@ pub(crate) fn loader() -> anyhow::Result<&'static Loader> {
   device.ensure_access()?;
   *STARTED.lock().unwrap_or_else(|e| e.into_inner()) = None;
   let loader = LOADER.get_or_init(|| Loader {
+    rotation: OnDemand::new(&device, startup_max_age),
     env,
     device,
     cache: Cache::default(),
@@ -251,6 +266,8 @@ pub(crate) fn loader() -> anyhow::Result<&'static Loader> {
   });
   if loader.env.background_enabled() {
     background::auto_start();
+  } else if !background_running() {
+    loader.warn_unsupervised_rotation();
   }
   Ok(loader)
 }
@@ -277,6 +294,32 @@ fn started_device(
 }
 
 impl Loader {
+  /// The key check of a load while the background does not run (it
+  /// checks on its own schedule then): the rotation supervisor's
+  /// check, when one is due by its schedule ([OnDemand]).
+  fn check_key(&self) {
+    if !background_running() {
+      self.rotation.check(&self.device);
+    }
+  }
+
+  /// Warns at the first load, the background off, where nothing is
+  /// sure to rotate the key before it expires: one which can't rotate
+  /// (not a file) expires whatever the loader does, and one which can
+  /// rotates only as the loads come ([Self::check_key]).
+  fn warn_unsupervised_rotation(&self) {
+    if !self.device.keys().rotatable() {
+      self.device.warn_if_unrotatable_key_expires();
+      return;
+    }
+    if let MaxAge::Known(Some(max_age)) = self.startup_max_age {
+      warn!(
+        "This device's keys expire {}s after they are added, and the cicada_loader background is off: the key rotates when a load finds a third of its lifetime left, so an application which stops loading for longer keeps a key which expires (and then needs a recovery key). Set CICADA_BACKGROUND=true, or start the background with cicada_loader::spawn / run, to rotate it on schedule",
+        max_age.as_secs()
+      );
+    }
+  }
+
   /// Whether loads serve the cache: the background keeps it current
   /// only while its link to Core is up, and only for entries whose
   /// change events Core pushes.
@@ -307,6 +350,24 @@ impl Loader {
     self.declare_all();
   }
 
+  /// A load of `key` (its fetch under `ticket`) failed with `e`:
+  /// one Core refused drops the entry from the cache, and from what
+  /// is declared to Core ([Cache::refused_load]).
+  fn refused(
+    &self,
+    key: &Key,
+    ticket: cache::Ticket,
+    e: &anyhow::Error,
+  ) {
+    if self.cache.refused_load(key, ticket, e) {
+      warn!(
+        "Core refused {}, dropped it from the cache | {e:#}",
+        key.loaded()
+      );
+      self.declare_all();
+    }
+  }
+
   fn load_file(&self, key: Key) -> anyhow::Result<String> {
     if self.cache_serves()
       && let Some(contents) = self.cache.cached_file(&key)
@@ -315,8 +376,10 @@ impl Loader {
     }
     let known_id = self.cache.filesystem_id(&key);
     let ticket = self.cache.ticket();
-    let (filesystem_id, contents) =
-      self.device.file(&key, known_id.as_ref())?;
+    let (filesystem_id, contents) = self
+      .device
+      .file(&key, known_id.as_ref())
+      .inspect_err(|e| self.refused(&key, ticket, e))?;
     let result = contents.to_string();
     if self.cache.store_file(
       key.clone(),
@@ -341,7 +404,10 @@ impl Loader {
       return Ok(contents.to_string());
     }
     let ticket = self.cache.ticket();
-    let contents = self.device.env_file(key.environments())?;
+    let contents = self
+      .device
+      .env_file(key.environments())
+      .inspect_err(|e| self.refused(&key, ticket, e))?;
     let result = contents.to_string();
     if self.cache.store_env(
       key.clone(),
@@ -367,7 +433,10 @@ impl Loader {
       return Ok(vars);
     }
     let ticket = self.cache.ticket();
-    let vars = self.device.env_vars(key.environments())?;
+    let vars = self
+      .device
+      .env_vars(key.environments())
+      .inspect_err(|e| self.refused(&key, ticket, e))?;
     if self.cache.store_env(
       key.clone(),
       ticket,
@@ -402,7 +471,9 @@ mod tests {
   fn a_started_device_is_kept_for_the_next_load() {
     let config = |name: &str| DeviceConfig {
       core_address: String::from("http://127.0.0.1:1"),
-      private_key: String::from("a-key-of-the-loader-tests"),
+      // Exactly 32 raw bytes: mogh_pki 4 refuses a shorter inline
+      // key.
+      private_key: String::from("the-32-byte-key-of-loader-tests!"),
       device_name: name.to_string(),
       ..DeviceConfig::default()
     };

@@ -93,7 +93,8 @@ unreachable, the device disabled) loads fetch directly again, so a
 refused device is refused, not served stale secrets. An entry Core
 refuses on a refresh (its grant revoked, the file or environment
 gone) leaves the cache and is reported as changed, so loading it
-again returns the refusal. Callbacks run on a background thread of
+again returns the refusal; one Core refuses on a load which asked
+it leaves the cache too, so it isn't served once the link is back. Callbacks run on a background thread of
 the loader, never the caller's; a subscriber that fell far behind is
 told every loaded entry changed. Everything else loaded stays cached
 for the process lifetime.
@@ -112,7 +113,11 @@ CICADA_CORE_ADDRESS=https://cicada.example.com
 # replaced: one holding no Ed25519 key is an error.
 # Default: file:/config/keys/cicada.key (not Periphery's
 # cperiphery.key: an app sharing a keys volume with a Periphery is a
-# device of its own).
+# device of its own). Upgrading from cicada_loader < 0.23 (whose
+# default was /config/keys/cperiphery.key) on the defaults: for one
+# release, with no key set, cicada.key missing and cperiphery.key
+# there, that one is used (with a warning). Set
+# CICADA_PRIVATE_KEY=file:/config/keys/cperiphery.key to keep it.
 CICADA_PRIVATE_KEY=file:/config/keys/cicada.key
 # The same as CICADA_PRIVATE_KEY=file:<path>, and wins over
 # CICADA_PRIVATE_KEY when both are set, as every `_FILE` variable
@@ -141,10 +146,15 @@ CICADA_ENVIRONMENTS=app/prod
 CICADA_RECOVERY_KEY=R_..._R
 CICADA_RECOVERY_KEY_FILE=/run/secrets/recovery_key
 # Rotate the device key once it is this old (30d, 12h; at least 60s).
-# Empty disables scheduled rotation. The key still rotates on request
-# from the device page and before it expires under a max age, and a
-# rotation interrupted by a crash finishes on the next load.
-# Implies CICADA_BACKGROUND. Default: empty.
+# Empty disables scheduled rotation. The key still rotates before it
+# expires under a max age and on request from the device page (with
+# the background running), and a rotation interrupted by a crash
+# finishes on the next load. The background checks the key on a
+# schedule (hourly, at least six times across a max age); without it
+# a load checks when such a check is due, so the key rotates as long
+# as the app loads. An app which loads at startup only and runs for
+# longer than a third of the max age needs the background (the first
+# load warns). Implies CICADA_BACKGROUND. Default: empty.
 CICADA_KEY_ROTATION_INTERVAL=30d
 # Run the background thread from the first load on (the websocket
 # link with change notifications, scheduled rotation, device commands)
@@ -176,10 +186,19 @@ CICADA_WS_RECONNECT_MAX_BACKOFF_SECS=300
 # Skip TLS certificate validation of Core. Testing only: Core is then
 # not authenticated at all. Default: false
 CICADA_CORE_TLS_INSECURE_SKIP_VERIFY=false
-# Request timeouts, in seconds. Defaults: 5 to connect, 10 per request.
+# Request timeouts, in seconds, at least 1 (0 is refused: it would time
+# out every request at once). Defaults: 5 to connect, 10 per request.
 CICADA_CORE_CONNECT_TIMEOUT_SECS=5
 CICADA_CORE_REQUEST_TIMEOUT_SECS=10
 ```
+
+Loads, and the background's websocket, reach Core through the proxy
+the standard variables name, as most http clients do: `HTTPS_PROXY`
+for an https Core, `HTTP_PROXY` for an http one, `ALL_PROXY` for
+either, unless `NO_PROXY` names Core's host (lowercase names too).
+The websocket takes an `http://` proxy only (a `CONNECT` tunnel):
+behind an `https://` or socks proxy, name Core in `NO_PROXY`, or the
+background's link can't connect (loads still go through the proxy).
 
 ## The client
 
@@ -203,7 +222,9 @@ rest is the file inside it: `my-app/config.yaml` and
 `/my-app/config.yaml` both load `config.yaml` at the root of
 filesystem `my-app`. The path `.env` is reserved: it loads the
 environments themselves in `.env` syntax (a filesystem called `.env`
-stays addressable by its id).
+stays addressable by its id). A path is taken as it is written:
+one holding `..` is refused (Core answers 400), as is one which is
+not valid unicode.
 
 ## Example binary
 

@@ -33,10 +33,13 @@ use crate::{
 /// an entry stale for long, and a disconnection is handled
 /// separately (the reconnect refreshes everything).
 const REFRESH_ERROR_RETRY: Duration = Duration::from_secs(15);
-/// How long after a repeat Hello went out the entries it declared
-/// are refreshed once: Core subscribes the connection to their
-/// change events when it processes the Hello, and a change landing
-/// between the entry's first fetch and that moment was not pushed.
+/// How long after Core applied a repeat Hello the entries it
+/// declared are refreshed once: Core subscribed the connection to
+/// their change events then, and a change landing between the
+/// entry's first fetch and that moment was not pushed. Core
+/// acknowledges the Hello it applied; an older Core which doesn't
+/// is taken to apply it as it goes out, which this leaves a moment
+/// for.
 const DECLARED_SETTLE: Duration = Duration::from_secs(1);
 
 /// The loader's shutdown: the device observes it (rotation stops at
@@ -252,7 +255,9 @@ async fn run_inner(
   loader: &'static Loader,
   shutdown: impl Future<Output = ()> + Send,
 ) -> anyhow::Result<()> {
-  cicada_client::device::install_crypto_provider();
+  // No process-wide rustls provider is installed: the loader runs in
+  // its host's process, which may choose its own (and expect to be
+  // the first), and its transports take theirs per connection.
   let device = loader.device.clone();
   // What was loaded so far goes out in the connect Hello.
   loader.declare_all();
@@ -598,8 +603,9 @@ impl LinkHooks for LoaderHooks {
 
   fn on_hello(&self, _mounts: &[MountInfo]) {
     // The entries this Hello declared were fetched before Core
-    // subscribed the connection to their events: refresh them once
-    // Core had a moment to process it.
+    // subscribed the connection to their events: refresh them now
+    // that it did (a moment later, for a Core which doesn't say
+    // when).
     let declared = REFRESHER.take_declared();
     if declared.is_empty() {
       return;
@@ -620,6 +626,33 @@ mod tests {
 
   use super::*;
   use crate::cache::EnvForm;
+
+  /// The loader runs inside someone else's process: it never
+  /// installs the process-wide rustls provider, which can be set
+  /// once (a host installing its own afterwards, expecting it to
+  /// take as rustls suggests, would panic, depending on which thread
+  /// got there first). Its transports take their provider per
+  /// connection.
+  #[test]
+  fn the_loader_installs_no_process_crypto_provider() {
+    let calls = [
+      concat!("install_", "crypto_provider("),
+      concat!("install_", "default("),
+    ];
+    for (file, source) in [
+      ("lib.rs", include_str!("lib.rs")),
+      ("background.rs", include_str!("background.rs")),
+      ("cache.rs", include_str!("cache.rs")),
+      ("config.rs", include_str!("config.rs")),
+      ("env.rs", include_str!("env.rs")),
+      ("notify.rs", include_str!("notify.rs")),
+      ("path.rs", include_str!("path.rs")),
+    ] {
+      for call in calls {
+        assert!(!source.contains(call), "{file} calls {call}");
+      }
+    }
+  }
 
   /// The one test of the process wide claim: STATE and SHUTDOWN are
   /// globals, so no other test may depend on them.

@@ -41,6 +41,13 @@ impl CicadaPath {
       }
     };
     let rest = components.collect::<PathBuf>();
+    // Core addresses files by text: a path which is not UTF-8 names
+    // none (and would not serialize into the request).
+    if rest.to_str().is_none() {
+      return Err(anyhow!(
+        "Invalid path {path:?}: the path inside the filesystem is not valid unicode"
+      ));
+    }
     if first == ".env" && rest.as_os_str().is_empty() {
       return Ok(CicadaPath::EnvFile);
     }
@@ -93,5 +100,23 @@ mod tests {
     assert!(CicadaPath::parse(Path::new("")).is_err());
     assert!(CicadaPath::parse(Path::new("/")).is_err());
     assert!(CicadaPath::parse(Path::new("../app/x")).is_err());
+  }
+
+  /// A path which is not UTF-8 is an error before anything is
+  /// asked, in the filesystem name or in the path inside it (which
+  /// used to reach the request's serialization, and panic there).
+  #[cfg(unix)]
+  #[test]
+  fn paths_which_are_not_unicode_are_refused() {
+    use std::os::unix::ffi::OsStrExt as _;
+    for path in [&b"app/\xff.yaml"[..], b"app/conf/\xfe/x", b"\xff/x"]
+    {
+      let path = Path::new(std::ffi::OsStr::from_bytes(path));
+      let e = CicadaPath::parse(path).unwrap_err();
+      assert!(
+        format!("{e:#}").contains("not valid unicode"),
+        "{e:#}"
+      );
+    }
   }
 }

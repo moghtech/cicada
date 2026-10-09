@@ -10,14 +10,14 @@
 //! load and a background refresh racing on one entry, the one that
 //! started later wins, whichever lands last.
 //!
-//! An entry Core refuses on refresh (403: the grant revoked or the
-//! device disabled; 404: the file, filesystem or environment gone)
-//! is dropped, so the next load fetches and surfaces the refusal
-//! instead of the cache serving the old secrets. Only a failure to
-//! reach Core (or another error) keeps the last contents. The drop
-//! is remembered with the refresh's ticket, so a load that started
-//! before the refusal (and fetched what Core served then) does not
-//! cache it again.
+//! An entry Core refuses, on a refresh or on a load which fetched it
+//! (403: the grant revoked or the device disabled; 404: the file,
+//! filesystem or environment gone), is dropped, so the next load
+//! fetches and surfaces the refusal instead of the cache serving the
+//! old secrets. Only a failure to reach Core (or another error) keeps
+//! the last contents. The drop is remembered with the refused fetch's
+//! ticket, so a load that started before the refusal (and fetched
+//! what Core served then) does not cache it again.
 
 use std::{
   collections::{HashMap, HashSet},
@@ -681,6 +681,21 @@ impl Cache {
     refreshed
   }
 
+  /// A load which fetched `key` under `ticket` failed with `e`:
+  /// when it is Core refusing the entry ([refused]), the entry is
+  /// dropped as a refresh drops it ([Self::evict]), so the cache
+  /// doesn't serve it once the link is back, before the refresh which
+  /// follows a reconnect gets to it. `true` when it was dropped (the
+  /// declaration to Core shrinks).
+  pub(crate) fn refused_load(
+    &self,
+    key: &Key,
+    ticket: Ticket,
+    e: &anyhow::Error,
+  ) -> bool {
+    refused(e) && self.evict(key, ticket)
+  }
+
   /// Drops an entry Core refused, unless a fetch started after
   /// `ticket` stored it meanwhile (access came back), and remembers
   /// the refusal against loads started before it. `true` when it was
@@ -1193,6 +1208,65 @@ mod tests {
     assert!(refreshed.evicted.is_empty());
     assert_eq!(refreshed.failed.len(), 2);
     assert!(cache.cached_file(&file_key("config.yaml")).is_some());
+  }
+
+  /// A load Core refuses (made while the link is down, or of an
+  /// entry not cached) drops the entry like a refused refresh: the
+  /// cache never serves what Core just refused, once the link is
+  /// back. Not reaching Core, or a key which only needs recovering,
+  /// keeps it; so does a load which started later and stored it.
+  #[test]
+  fn a_refused_load_drops_the_entry() {
+    let cache = Cache::default();
+    let key = file_key("config.yaml");
+    let store = |cache: &Cache| {
+      cache.store_file(
+        key.clone(),
+        cache.ticket(),
+        FilesystemId("fs_app".into()),
+        Zeroizing::new("a: 1".into()),
+      );
+    };
+    store(&cache);
+    let refusal = |status, message: &'static str| {
+      anyhow::anyhow!(message).context(status)
+    };
+    for kept in [
+      anyhow::anyhow!("connection refused"),
+      refusal(StatusCode::UNAUTHORIZED, "Invalid client credentials"),
+      refusal(
+        StatusCode::FORBIDDEN,
+        cicada_client::entities::device::DEVICE_KEY_EXPIRED,
+      ),
+    ] {
+      let ticket = cache.ticket();
+      assert!(!cache.refused_load(&key, ticket, &kept), "{kept:#}");
+      assert!(cache.cached_file(&key).is_some(), "{kept:#}");
+    }
+    // Refused: dropped, and the load which started before it does
+    // not store it again.
+    let before = cache.ticket();
+    let ticket = cache.ticket();
+    let forbidden =
+      refusal(StatusCode::FORBIDDEN, "Device may not read this");
+    assert!(cache.refused_load(&key, ticket, &forbidden));
+    assert!(cache.cached_file(&key).is_none());
+    assert!(cache.mount_infos().is_empty());
+    assert!(!cache.store_file(
+      key.clone(),
+      before,
+      FilesystemId("fs_app".into()),
+      Zeroizing::new("a: 1".into()),
+    ));
+    // A load which started after the refusal stored it again (access
+    // came back): a refusal of an earlier one keeps it.
+    store(&cache);
+    let gone = refusal(StatusCode::NOT_FOUND, "No node at path");
+    assert!(!cache.refused_load(&key, ticket, &gone));
+    assert!(cache.cached_file(&key).is_some());
+    let ticket = cache.ticket();
+    assert!(cache.refused_load(&key, ticket, &gone));
+    assert!(cache.cached_file(&key).is_none());
   }
 
   /// Of a foreground load and a refresh racing on one entry, the
