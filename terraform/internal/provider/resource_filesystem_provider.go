@@ -68,14 +68,26 @@ type filesystemProviderModel struct {
 	CredentialId     types.String `tfsdk:"credential_id"`
 	PollIntervalSecs types.Int64  `tfsdk:"poll_interval_secs"`
 	Credential       types.String `tfsdk:"credential"`
-	EncryptionKey    types.String `tfsdk:"encryption_key"`
-	TokenPath        types.String `tfsdk:"token_path"`
-	CreatedAt        types.String `tfsdk:"created_at"`
-	UpdatedAt        types.String `tfsdk:"updated_at"`
+	// The write-only twin of `credential` (see secretInput).
+	CredentialWo        types.String `tfsdk:"credential_wo"`
+	CredentialWoVersion types.Int64  `tfsdk:"credential_wo_version"`
+	EncryptionKey       types.String `tfsdk:"encryption_key"`
+	TokenPath           types.String `tfsdk:"token_path"`
+	CreatedAt           types.String `tfsdk:"created_at"`
+	UpdatedAt           types.String `tfsdk:"updated_at"`
 }
 
-// fromApi maps the record. `credential` is never returned by the
-// API, so it is kept from config / state.
+// credentialInput is the inline credential, in either form.
+func (m *filesystemProviderModel) credentialInput() secretInput {
+	return secretInput{"credential", m.Credential, m.CredentialWo, m.CredentialWoVersion}
+}
+
+func (m *filesystemProviderModel) writeOnly() map[string]*types.String {
+	return map[string]*types.String{"credential_wo": &m.CredentialWo}
+}
+
+// fromApi maps the record. `credential` (or its twin) is never
+// returned by the API, so it is kept from config / state.
 func (m *filesystemProviderModel) fromApi(p *client.FilesystemProvider) {
 	m.Id = types.StringValue(p.Id)
 	m.Name = types.StringValue(p.Name)
@@ -103,7 +115,8 @@ func (r *filesystemProviderResource) Schema(_ context.Context, _ resource.Schema
 			"node-tree writes on sourced filesystems are rejected while the source holds.\n\n" +
 			"`Git` providers fetch repositories over https from `endpoint` + the filesystem's `repo`. A " +
 			"private repository's token is supplied one of two ways: `credential` stores it on the Cicada " +
-			"database, envelope encrypted under an encryption key; `token_path` reads it from a file on " +
+			"database, envelope encrypted under an encryption key (`credential_wo` does the same as a " +
+			"write-only attribute, keeping it out of the Terraform state too); `token_path` reads it from a file on " +
 			"the Cicada Core host on use, so it can be rotated externally. Omit both for public " +
 			"repositories.\n\n" +
 			"`Cicada` providers mirror filesystems of another Cicada Core (over https, or plain http with " +
@@ -148,9 +161,10 @@ func (r *filesystemProviderResource) Schema(_ context.Context, _ resource.Schema
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"name": schema.StringAttribute{
-				MarkdownDescription: "The name of the filesystem provider. Must be unique.",
-				Required:            true,
-				Validators:          []validator.String{noSurroundingSpace},
+				MarkdownDescription: "The name of the filesystem provider. Must be unique, without control " +
+					"characters (line breaks, tabs, escapes).",
+				Required:   true,
+				Validators: []validator.String{noSurroundingSpace, noControlCharacters{}},
 			},
 			"kind": schema.StringAttribute{
 				MarkdownDescription: "The provider kind: `Git` (a git host) or `Cicada` (another Cicada " +
@@ -201,25 +215,27 @@ func (r *filesystemProviderResource) Schema(_ context.Context, _ resource.Schema
 					"required): the remote api key's secret (`S_..._S`) with `credential_id`, else the " +
 					"private key of a signing key of the remote user (base64 PKCS#8 der as the remote's " +
 					"profile page shows it, or PEM; checked against the mode at plan time, never echoed). " +
-					"Write-only: never read back from the API. At most one of `credential` / `token_path`. " +
-					"Changing the credential source (or the credential) syncs every sourced filesystem again.",
+					"Never read back from the API, but kept in the state (sensitive, in plain text in the " +
+					"state file): `credential_wo` keeps it out. At most one of `credential` / `credential_wo` / " +
+					"`token_path`. Changing the credential source (or the credential) syncs every sourced " +
+					"filesystem again.",
 				Optional:  true,
 				Sensitive: true,
 				Validators: []validator.String{
-					stringvalidator.ConflictsWith(path.MatchRoot("token_path")),
+					stringvalidator.ConflictsWith(path.MatchRoot("credential_wo"), path.MatchRoot("token_path")),
 				},
 			},
+			"credential_wo":         filesystemProviderCredentialWo,
+			"credential_wo_version": filesystemProviderCredentialWoVersion,
 			"encryption_key": schema.StringAttribute{
 				MarkdownDescription: "The encryption key (`enckey_...`) `credential` is encrypted under. " +
 					"Defaults to the key the credential already rests under, else the default encryption key (the " +
-					"one with `default = true`, else the most recently created). Only valid with `credential`; null otherwise. " +
-					"Changing it alone moves the stored credential onto the new key " +
+					"one with `default = true`, else the most recently created). Only valid with `credential` (or " +
+					"`credential_wo`); null otherwise. Changing it alone moves the stored credential onto the new key " +
 					"(`UpdateFilesystemProviderEncryptionKey`) without sending it, so no sourced filesystem syncs.",
-				Optional: true,
-				Computed: true,
-				Validators: []validator.String{
-					stringvalidator.AlsoRequires(path.MatchRoot("credential")),
-				},
+				Optional:      true,
+				Computed:      true,
+				Validators:    []validator.String{requiresOneOf{"credential", "credential_wo"}},
 				PlanModifiers: []planmodifier.String{secretEncryptionKeyModifier{attr: "credential", what: "credential"}},
 			},
 			"token_path": schema.StringAttribute{
@@ -227,7 +243,7 @@ func (r *filesystemProviderResource) Schema(_ context.Context, _ resource.Schema
 					"the https token; `Cicada`: the api secret with `credential_id`, else the signing key's " +
 					"private key, eg. one generated on the Core host with `openssl genpkey -algorithm ed25519` " +
 					"whose public key is registered on the remote user's profile), read on use so it can be " +
-					"rotated externally. At most one of `credential` / `token_path`. Setting or changing it " +
+					"rotated externally. At most one of `credential` / `credential_wo` / `token_path`. Setting or changing it " +
 					"needs a **super-admin** key (Core reads the file and sends it to `endpoint`), and so " +
 					"does changing `endpoint` (or a `Cicada` provider's `credential_id`) while keeping it " +
 					"(the path is sent again as the credential re-entry); removing it does not.",
@@ -240,12 +256,12 @@ func (r *filesystemProviderResource) Schema(_ context.Context, _ resource.Schema
 	}
 }
 
-// validateFilesystemProvider rejects the kind-dependent config
-// combinations the API would refuse, at plan time (ValidateConfig)
-// and again before the create / update request is sent, once every
-// value is known. The kind-independent rules are schema validators.
-// An omitted `kind` is the `Git` default.
-func validateFilesystemProvider(m *filesystemProviderModel, diags *diag.Diagnostics) {
+// validate rejects the kind-dependent config combinations the API
+// would refuse, at plan time (ValidateConfig) and again before the
+// create / update request is sent, once every value is known. The
+// kind-independent rules are schema validators. An omitted `kind` is
+// the `Git` default.
+func (m *filesystemProviderModel) validate(diags *diag.Diagnostics) {
 	if m.Kind.IsUnknown() {
 		return
 	}
@@ -256,13 +272,13 @@ func validateFilesystemProvider(m *filesystemProviderModel, diags *diag.Diagnost
 				"`credential_id` only applies to `Cicada` providers.")
 		}
 	case "Cicada":
-		if m.Credential.IsNull() && m.TokenPath.IsNull() {
+		if !m.credentialInput().set() && m.TokenPath.IsNull() {
 			diags.AddAttributeError(path.Root("kind"), "Missing Cicada credential",
-				"`Cicada` providers require a credential: `credential` (stored encrypted on the Cicada "+
-					"database) or `token_path` (credential file on the Cicada Core host).")
+				"`Cicada` providers require a credential: `credential` / `credential_wo` (stored encrypted on "+
+					"the Cicada database) or `token_path` (credential file on the Cicada Core host).")
 		}
 		validateCicadaEndpoint(m.Endpoint, diags)
-		validateCicadaAuth(m.CredentialId, m.Credential, diags)
+		validateCicadaAuth(m.CredentialId, m.credentialInput(), diags)
 	}
 }
 
@@ -272,7 +288,7 @@ func (r *filesystemProviderResource) ValidateConfig(ctx context.Context, req res
 	if res.Diagnostics.HasError() {
 		return
 	}
-	validateFilesystemProvider(&config, &res.Diagnostics)
+	config.validate(&res.Diagnostics)
 	if config.Kind.ValueString() == "Cicada" {
 		cicadaHttpWarning(config.Endpoint, "filesystem provider",
 			"The remote's file contents (with the secret values of rendered sources)", &res.Diagnostics)
@@ -282,10 +298,11 @@ func (r *filesystemProviderResource) ValidateConfig(ctx context.Context, req res
 func (r *filesystemProviderResource) Create(ctx context.Context, req resource.CreateRequest, res *resource.CreateResponse) {
 	var plan filesystemProviderModel
 	res.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	configuredWriteOnly(ctx, req.Config, plan.writeOnly(), &res.Diagnostics)
 	if res.Diagnostics.HasError() {
 		return
 	}
-	validateFilesystemProvider(&plan, &res.Diagnostics)
+	plan.validate(&res.Diagnostics)
 	if res.Diagnostics.HasError() {
 		return
 	}
@@ -295,10 +312,11 @@ func (r *filesystemProviderResource) Create(ctx context.Context, req resource.Cr
 		"endpoint":           plan.Endpoint.ValueString(),
 		"credential_id":      optString(plan.CredentialId),
 		"poll_interval_secs": optInt64(plan.PollIntervalSecs),
-		"credential":         optString(plan.Credential),
+		"credential":         plan.credentialInput().send(),
 		"encryption_key":     optString(plan.EncryptionKey),
 		"token_path":         optString(plan.TokenPath),
 	}
+	forgetWriteOnly(plan.writeOnly())
 	var provider client.FilesystemProvider
 	if err := r.client.Write(ctx, "CreateFilesystemProvider", body, &provider); err != nil {
 		res.Diagnostics.AddError("Failed to create filesystem provider", err.Error())
@@ -323,44 +341,19 @@ func (r *filesystemProviderResource) Read(ctx context.Context, req resource.Read
 }
 
 func (r *filesystemProviderResource) Update(ctx context.Context, req resource.UpdateRequest, res *resource.UpdateResponse) {
-	var plan, state filesystemProviderModel
-	res.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
-	res.Diagnostics.Append(req.State.Get(ctx, &state)...)
-	if res.Diagnostics.HasError() {
-		return
-	}
-	validateFilesystemProvider(&plan, &res.Diagnostics)
-	if res.Diagnostics.HasError() {
-		return
-	}
-	var provider client.FilesystemProvider
-	requests := providerRequests{
-		what: "filesystem provider", update: "UpdateFilesystemProvider", move: "UpdateFilesystemProviderEncryptionKey",
-		id: state.Id.ValueString(), moveTo: filesystemProviderCredentialMove(&plan, &state),
-		body: filesystemProviderUpdateBody(&plan, &state), noop: filesystemProviderUpdateBody(&state, &state),
-	}
-	if !requests.send(ctx, r.client, &provider, func() {
-		moved := state
-		moved.fromApi(&provider)
-		res.Diagnostics.Append(res.State.Set(ctx, &moved)...)
-	}, &res.Diagnostics) {
-		return
-	}
-	plan.fromApi(&provider)
-	res.Diagnostics.Append(res.State.Set(ctx, &plan)...)
+	updateProvider[filesystemProviderModel, client.FilesystemProvider](ctx, r.client, req, res)
 }
 
-// filesystemProviderCredentialMove is the encryption key an update
-// moves the stored inline credential onto through
-// UpdateFilesystemProviderEncryptionKey, "" when it sends the
-// credential itself or leaves it alone: a new `encryption_key` with
-// the credential, its target and its source unchanged (see
-// movedCredentialKey). Unlike a re-sent credential, the move syncs no
-// sourced filesystem.
-func filesystemProviderCredentialMove(plan, state *filesystemProviderModel) string {
-	unchanged := !plan.Credential.IsNull() && plan.Credential.Equal(state.Credential) && state.TokenPath.IsNull() &&
-		!credentialReentered(plan.target(), state.target()) && plan.CredentialId.Equal(state.CredentialId)
-	return movedCredentialKey(plan.EncryptionKey, state.EncryptionKey, unchanged)
+// requests is what an update of the plan over state sends: a new
+// `encryption_key` alone moves the stored credential
+// (UpdateFilesystemProviderEncryptionKey, see credentialMove), which
+// unlike a re-sent credential syncs no sourced filesystem.
+func (m *filesystemProviderModel) requests(state *filesystemProviderModel) providerRequests {
+	return providerRequests{
+		what: "filesystem provider", update: "UpdateFilesystemProvider", move: "UpdateFilesystemProviderEncryptionKey",
+		id: state.Id.ValueString(), moveTo: credentialMove(m.credential(), state.credential()),
+		body: filesystemProviderUpdateBody(m, state), noop: filesystemProviderUpdateBody(state, state),
+	}
 }
 
 // filesystemProviderUpdateBody is the UpdateFilesystemProvider body
@@ -405,15 +398,12 @@ func filesystemProviderUpdateBody(plan, state *filesystemProviderModel) map[stri
 	// At most one credential source is set (schema validated), and
 	// the API treats each as a switch to that source.
 	switch {
-	case !plan.Credential.IsNull():
-		// A new credential, under the planned key (`encryption_key`
-		// may only accompany `credential`). The credential is never
-		// read back, so after an import state holds none and the
-		// configured one is sent once. A new key alone moves the
-		// stored credential instead (filesystemProviderCredentialMove).
-		if filesystemProviderCredentialMove(plan, state) == "" &&
-			(reentered || !plan.Credential.Equal(state.Credential) || !plan.EncryptionKey.Equal(state.EncryptionKey)) {
-			body["credential"] = plan.Credential.ValueString()
+	case plan.credentialInput().set():
+		// See credentialResent: under the planned key (`encryption_key`
+		// may only accompany `credential`), while a new key alone moves
+		// the stored credential instead.
+		if credentialResent(plan.credential(), state.credential()) {
+			body["credential"] = plan.credentialInput().configuredString()
 			body["encryption_key"] = optString(plan.EncryptionKey)
 		}
 	case !plan.TokenPath.IsNull():
@@ -424,7 +414,7 @@ func filesystemProviderUpdateBody(plan, state *filesystemProviderModel) map[stri
 		// Neither: a public repository. Drop whatever was stored — a
 		// stored inline token shows as its encryption key even when
 		// state never held the token itself (an import).
-		if !state.Credential.IsNull() || !state.TokenPath.IsNull() || !state.EncryptionKey.IsNull() {
+		if state.credentialInput().set() || !state.TokenPath.IsNull() || !state.EncryptionKey.IsNull() {
 			body["clear_credential"] = true
 		}
 	}
@@ -436,6 +426,19 @@ func filesystemProviderUpdateBody(plan, state *filesystemProviderModel) map[stri
 func (m *filesystemProviderModel) target() providerTarget {
 	return providerTarget{m.Kind.ValueString(), m.Endpoint, types.StringNull(), m.CredentialId}
 }
+
+// credential is the provider's inline credential, for the update rules
+// it shares with secret providers (credentialMove, credentialResent).
+func (m *filesystemProviderModel) credential() providerCredential {
+	return providerCredential{m.credentialInput(), m.EncryptionKey, m.TokenPath, m.target()}
+}
+
+// The write-only twin of the provider credential (see writeOnlyTwin).
+var filesystemProviderCredentialWo, filesystemProviderCredentialWoVersion = writeOnlyTwin("credential",
+	"Cicada stores it as it stores `credential`, and an update sends it (syncing every sourced filesystem) when "+
+		"the version changes (or on a switch between `credential` and `credential_wo`), with a new endpoint or "+
+		"`credential_id` (the re-entry Core needs), and never otherwise",
+	stringvalidator.ConflictsWith(path.MatchRoot("token_path")))
 
 func (r *filesystemProviderResource) Delete(ctx context.Context, req resource.DeleteRequest, res *resource.DeleteResponse) {
 	r.deleteByID(ctx, req, "DeleteFilesystemProvider", "filesystem provider", &res.Diagnostics)

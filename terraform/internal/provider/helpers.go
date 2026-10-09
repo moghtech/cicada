@@ -11,7 +11,9 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode"
 
+	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/setvalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/attr"
@@ -110,6 +112,14 @@ func updatedAtAttr() schema.StringAttribute {
 // resource's own attributes decide: one derived from another
 // resource's record (an environment's path, a secret's key) has no
 // plan modifier, so it is unknown in the plan of every update.
+//
+// The deps are Optional + Computed attributes planned from state when
+// the configuration leaves them out (UseStateForUnknown). This modifier
+// cannot see that plan: like every attribute plan modifier, it is
+// handed the plan from before any of them ran, where the framework
+// holds an omitted computed attribute as unknown on any update. So a
+// dependency left out of the configuration counts as unchanged while
+// state holds a value for it to keep.
 type useStateUnlessChanged struct{ deps []string }
 
 func (m useStateUnlessChanged) Description(context.Context) string {
@@ -121,15 +131,23 @@ func (m useStateUnlessChanged) MarkdownDescription(ctx context.Context) string {
 }
 
 // keepState reports whether the state value should be planned.
-func (m useStateUnlessChanged) keepState(ctx context.Context, plan tfsdk.Plan, state tfsdk.State, planValue, stateValue, configValue attr.Value, diags *diag.Diagnostics) bool {
+func (m useStateUnlessChanged) keepState(ctx context.Context, config tfsdk.Config, plan tfsdk.Plan, state tfsdk.State, planValue, stateValue, configValue attr.Value, diags *diag.Diagnostics) bool {
 	if state.Raw.IsNull() || stateValue.IsNull() || !planValue.IsUnknown() || configValue.IsUnknown() {
 		return false
 	}
 	for _, dep := range m.deps {
-		var planned, prior types.String
+		var configured, planned, prior types.String
+		diags.Append(config.GetAttribute(ctx, path.Root(dep), &configured)...)
 		diags.Append(plan.GetAttribute(ctx, path.Root(dep), &planned)...)
 		diags.Append(state.GetAttribute(ctx, path.Root(dep), &prior)...)
-		if diags.HasError() || !planned.Equal(prior) {
+		if diags.HasError() {
+			return false
+		}
+		if configured.IsNull() && !prior.IsNull() {
+			// Planned from state (see the type's comment).
+			continue
+		}
+		if !planned.Equal(prior) {
 			return false
 		}
 	}
@@ -137,18 +155,273 @@ func (m useStateUnlessChanged) keepState(ctx context.Context, plan tfsdk.Plan, s
 }
 
 func (m useStateUnlessChanged) PlanModifyInt64(ctx context.Context, req planmodifier.Int64Request, res *planmodifier.Int64Response) {
-	if m.keepState(ctx, req.Plan, req.State, req.PlanValue, req.StateValue, req.ConfigValue, &res.Diagnostics) {
+	if m.keepState(ctx, req.Config, req.Plan, req.State, req.PlanValue, req.StateValue, req.ConfigValue, &res.Diagnostics) {
 		res.PlanValue = req.StateValue
 	}
 }
 
+// keyRotation is how a resource holding a container-wide encryption
+// key (an environment's secrets, a filesystem's nodes) finishes a key
+// rotation which failed part way. Setting the container's key, even to
+// its current value, makes Core rotate every row still under another
+// key. A rotation failing on a row (eg. its previous key awaiting
+// initialization, or that key's KMS unreachable) has moved the key
+// column already, answers an error, and the record counts the rows it
+// left behind (`count`). The refresh then reads the new key, which
+// matches the configuration: without this, every later plan would be
+// "No changes" and the key would never be sent again.
+//
+// So a nonzero count in state plans an update (planUnfinished), whose
+// apply sends the key again (pending). The count is planned unknown,
+// and so are the `derived` attributes: the framework only plans those
+// unknown when it sees a change itself (it marks an omitted computed
+// attribute unknown before the plan modifiers run), so the update's
+// answer must not contradict their prior values.
+type keyRotation struct {
+	// count is the attribute counting the rows left under another key,
+	// rows names them in diagnostics ("secret(s) in environment"), and
+	// container the resource ("environment").
+	count, rows, container string
+	// derived are the other computed string attributes an update
+	// answers anew (`updated_at`, ...), which TestUnfinishedRotationPlansAnUpdate
+	// keeps in step with what an ordinary update plans unknown.
+	derived []string
+}
+
+// pending reports whether an update sends the planned key again to
+// finish an unfinished rotation: state counts rows left behind, and
+// the planned key (what Core rotates them onto) is known and set.
+func (k keyRotation) pending(unrotated types.Int64, plannedKey types.String) bool {
+	return !unrotated.IsNull() && !unrotated.IsUnknown() && unrotated.ValueInt64() > 0 &&
+		!plannedKey.IsNull() && !plannedKey.IsUnknown()
+}
+
+// planUnfinished plans the update finishing the rotation the prior
+// state left unfinished, with a warning saying why the resource
+// updates. A create has nothing to finish, a destroy nothing to plan.
+func (k keyRotation) planUnfinished(ctx context.Context, req resource.ModifyPlanRequest, res *resource.ModifyPlanResponse) {
+	if req.Plan.Raw.IsNull() || req.State.Raw.IsNull() {
+		return
+	}
+	var unrotated types.Int64
+	var id, key types.String
+	res.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root(k.count), &unrotated)...)
+	res.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root("id"), &id)...)
+	res.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("encryption_key"), &key)...)
+	if res.Diagnostics.HasError() || !k.pending(unrotated, key) {
+		return
+	}
+	res.Diagnostics.Append(res.Plan.SetAttribute(ctx, path.Root(k.count), types.Int64Unknown())...)
+	for _, name := range k.derived {
+		res.Diagnostics.Append(res.Plan.SetAttribute(ctx, path.Root(name), types.StringUnknown())...)
+	}
+	res.Diagnostics.AddAttributeWarning(path.Root(k.count), "Unfinished encryption key rotation",
+		fmt.Sprintf("%d %s %s are still encrypted under a previous key: a rotation onto %s failed part way "+
+			"(eg. a previous key awaiting initialization, or its KMS unreachable). This apply saves the %s's "+
+			"encryption key again, which rotates the remainder; while the cause persists, Cicada refuses it "+
+			"naming what failed.", unrotated.ValueInt64(), k.rows, id.ValueString(), key.ValueString(), k.container))
+}
+
+// partialRotation is part of Cicada Core's error for a container key
+// rotation failing part way (after the key column moved).
+const partialRotation = "; the rest keep their previous key"
+
+// updateError is the detail of a failed update: Core's error, and when
+// the update sent the key (`rotate`) and the rotation failed part way,
+// how the next apply finishes it.
+func (k keyRotation) updateError(err error, rotate bool) string {
+	detail := err.Error()
+	if rotate && strings.Contains(detail, partialRotation) {
+		detail += "\n\nThe " + k.container + "'s new encryption key is saved, and the refresh counts what kept a " +
+			"previous key in `" + k.count + "`: once the cause is fixed, the next apply saves it again (its plan " +
+			"shows the update), rotating the remainder."
+	}
+	return detail
+}
+
+// warnLeftBehind warns when an update which sent the key answered
+// without an error, yet rows remain under a previous key (written
+// during the rotation, under the key their writer read).
+func (k keyRotation) warnLeftBehind(unrotated int64, id string, diags *diag.Diagnostics) {
+	if unrotated > 0 {
+		diags.AddWarning("Partial encryption key rotation",
+			fmt.Sprintf("%d %s %s are still encrypted under a previous key. The next plan saves the %s's "+
+				"encryption key again to rotate the remainder.", unrotated, k.rows, id, k.container))
+	}
+}
+
+// secretInput is a value Core never returns (a provider credential or
+// one of its parts, a login provider's client secret, a user's
+// password) as the provider compares and sends it. It is configured
+// one of two ways. The plain attribute (`name`) is what a Terraform /
+// OpenTofu without write-only attributes can use: state keeps the value
+// last sent (Sensitive only redacts output: it sits in plain text in
+// every state file), and that copy is the change detector. Its
+// write-only twin (`<name>_wo`, Terraform 1.11+) reaches the provider
+// in the configuration only, never in a plan or a state, so the
+// twin's version (`<name>_wo_version`, kept in state) is the change
+// detector in its place: a new value goes out when the version
+// changes, and only then.
+type secretInput struct {
+	// name is the plain attribute's name.
+	name string
+	// value is the plain attribute's value.
+	value types.String
+	// writeOnly is the twin's value: the configuration's, null in a
+	// plan or a state.
+	writeOnly types.String
+	// version is the twin's version.
+	version types.Int64
+}
+
+// set reports whether either form is configured (in a state: was).
+// The version goes with the twin (both or neither), so it tells the
+// twin in a plan or a state, which never hold the twin itself.
+func (s secretInput) set() bool {
+	return !s.value.IsNull() || !s.writeOnly.IsNull() || !s.version.IsNull()
+}
+
+// equal reports whether two inputs denote the same value, as far as
+// the provider can tell: the same plain value, or the same twin
+// version. A switch between the forms is a change.
+func (s secretInput) equal(o secretInput) bool {
+	return s.value.Equal(o.value) && s.version.Equal(o.version)
+}
+
+// configured is the configured value and the attribute holding it: the
+// plain one when it is set, else the twin (null when neither is).
+func (s secretInput) configured() (types.String, string) {
+	if !s.value.IsNull() {
+		return s.value, s.name
+	}
+	return s.writeOnly, s.name + "_wo"
+}
+
+// configuredString is the configured value, "" when neither form is
+// set: for a body which carries the input only when it is set.
+func (s secretInput) configuredString() string {
+	value, _ := s.configured()
+	return value.ValueString()
+}
+
+// send is the configured value for a request body, nil when neither
+// form is set.
+func (s secretInput) send() *string {
+	value, _ := s.configured()
+	return optString(value)
+}
+
+// sendOrClear is send for a body field Core clears on "": "" when
+// neither form is set.
+func (s secretInput) sendOrClear() *string {
+	if !s.set() {
+		empty := ""
+		return &empty
+	}
+	return s.send()
+}
+
+// attributeGetter is what tfsdk.Config, tfsdk.Plan and tfsdk.State
+// share.
+type attributeGetter interface {
+	GetAttribute(ctx context.Context, p path.Path, target interface{}) diag.Diagnostics
+}
+
+// secretInputOf reads the secret input `name` (with its twin and the
+// twin's version) from a configuration, a plan or a state; the latter
+// two never hold the twin's value, the version stands in for it.
+func secretInputOf(ctx context.Context, data attributeGetter, name string, diags *diag.Diagnostics) secretInput {
+	s := secretInput{name: name}
+	diags.Append(data.GetAttribute(ctx, path.Root(name), &s.value)...)
+	diags.Append(data.GetAttribute(ctx, path.Root(name+"_wo"), &s.writeOnly)...)
+	diags.Append(data.GetAttribute(ctx, path.Root(name+"_wo_version"), &s.version)...)
+	return s
+}
+
+// writeOnlyTwin is the schema of the write-only twin of the attribute
+// `name` (see secretInput) and of its version. `sends` says when the
+// value goes out; the validators are the twin's share of the plain
+// attribute's rules (a credential file it conflicts with, ...), while
+// the plain attribute names the twin in its own conflict rule.
+func writeOnlyTwin(name, sends string, validators ...validator.String) (schema.StringAttribute, schema.Int64Attribute) {
+	wo, version := name+"_wo", name+"_wo_version"
+	return schema.StringAttribute{
+		MarkdownDescription: "`" + name + "` as a write-only attribute, for Terraform 1.11 or later: the same value, " +
+			"which Terraform hands to the provider without keeping it in the plan or the state (where `" + name +
+			"` sits in plain text, sensitive or not). Set `" + version + "` with it: " + sends + ". " +
+			"At most one of `" + name + "` / `" + wo + "`.",
+		Optional:   true,
+		Sensitive:  true,
+		WriteOnly:  true,
+		Validators: append([]validator.String{stringvalidator.AlsoRequires(path.MatchRoot(version))}, validators...),
+	}, schema.Int64Attribute{
+		MarkdownDescription: "The version of `" + wo + "`, set with it and kept in the state in its place: the " +
+			"value itself is never compared, so change the version (eg. increment it) to have a new value " +
+			"applied; a new value under the same version is not.",
+		Optional:   true,
+		Validators: []validator.Int64{int64validator.AlsoRequires(path.MatchRoot(wo))},
+	}
+}
+
+// configuredWriteOnly reads the write-only attributes named in fields
+// from the configuration into the model fields they point to: a plan
+// always holds them null, so Create / Update (and a ModifyPlan checking
+// one) take them from the configuration. A null configuration holds
+// none.
+func configuredWriteOnly(ctx context.Context, config tfsdk.Config, fields map[string]*types.String, diags *diag.Diagnostics) {
+	if config.Raw.IsNull() {
+		return
+	}
+	for name, field := range fields {
+		diags.Append(config.GetAttribute(ctx, path.Root(name), field)...)
+	}
+}
+
+// forgetWriteOnly nulls the write-only values a model was given by
+// configuredWriteOnly once they are sent: no state the provider sets
+// holds one (the framework would null them as well).
+func forgetWriteOnly(fields map[string]*types.String) {
+	for _, field := range fields {
+		*field = types.StringNull()
+	}
+}
+
+// requiresOneOf refuses a configured value unless one of the named
+// root string attributes is configured too (an unknown one counts):
+// eg. a credential's `encryption_key`, which goes with `credential`
+// or with its write-only twin. AlsoRequires would want all of them.
+type requiresOneOf []string
+
+func (v requiresOneOf) Description(context.Context) string {
+	return "requires one of `" + strings.Join(v, "` / `") + "` to be set"
+}
+
+func (v requiresOneOf) MarkdownDescription(ctx context.Context) string {
+	return v.Description(ctx)
+}
+
+func (v requiresOneOf) ValidateString(ctx context.Context, req validator.StringRequest, res *validator.StringResponse) {
+	if req.ConfigValue.IsNull() {
+		return
+	}
+	for _, name := range v {
+		var other types.String
+		res.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root(name), &other)...)
+		if res.Diagnostics.HasError() || !other.IsNull() {
+			return
+		}
+	}
+	res.Diagnostics.AddAttributeError(req.Path, "Invalid Attribute Combination",
+		"`"+req.Path.String()+"` "+v.Description(ctx)+".")
+}
+
 // secretEncryptionKeyModifier plans the computed `encryption_key` of
-// a resource holding a write-only secret (`attr`: a provider's
-// `credential`) to match what the API will store: null without the
-// secret (eg. `token_path` mode), the key already in state while the
-// secret stays, and unknown when a secret is first stored without an
-// explicit key (the server picks the default). An explicit config
-// value stands as planned.
+// a resource holding a secret Core never returns (`attr`: a provider's
+// `credential`, in either form, see secretInput) to match what the API
+// will store: null without the secret (eg. `token_path` mode), the key
+// already in state while the secret stays, and unknown when a secret is
+// first stored without an explicit key (the server picks the default).
+// An explicit config value stands as planned.
 type secretEncryptionKeyModifier struct {
 	// attr is the secret's attribute, what names it in descriptions.
 	attr, what string
@@ -166,12 +439,12 @@ func (m secretEncryptionKeyModifier) PlanModifyString(ctx context.Context, req p
 	if !req.ConfigValue.IsNull() {
 		return
 	}
-	var secret types.String
-	res.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root(m.attr), &secret)...)
+	// The plan holds the twin's version, never the twin itself.
+	secret := secretInputOf(ctx, req.Plan, m.attr, &res.Diagnostics)
 	if res.Diagnostics.HasError() {
 		return
 	}
-	if secret.IsNull() {
+	if !secret.set() {
 		res.PlanValue = types.StringNull()
 		return
 	}
@@ -237,10 +510,12 @@ const (
 // its secret (`S_..._S`) as the credential; null, the private key of a
 // signing key of the remote user, which is what the provider's own
 // `signing_key` takes (an Ed25519 key, base64 PKCS#8 or PEM), or PEM
-// whose line breaks were lost. The credential is sensitive, so no error
-// repeats any of it; an unknown value (the mode included) is checked
-// once known, and a `token_path` file only by Core.
-func validateCicadaAuth(credentialId, credential types.String, diags *diag.Diagnostics) {
+// whose line breaks were lost. The credential is checked in the form it
+// is configured in (`credential` or `credential_wo`, whose value the
+// configuration holds), and is sensitive, so no error repeats any of
+// it; an unknown value (the mode included) is checked once known, and
+// a `token_path` file only by Core.
+func validateCicadaAuth(credentialId types.String, input secretInput, diags *diag.Diagnostics) {
 	if credentialId.IsUnknown() {
 		return
 	}
@@ -249,13 +524,14 @@ func validateCicadaAuth(credentialId, credential types.String, diags *diag.Diagn
 		diags.AddAttributeError(path.Root("credential_id"), "Invalid Cicada api key",
 			"`credential_id` must be the remote api key (`K_..._K`), or null to authenticate with a signing key.")
 	}
+	credential, attribute := input.configured()
 	if credential.IsNull() || credential.IsUnknown() {
 		return
 	}
 	// Core trims the credential before parsing it.
 	value := strings.TrimSpace(credential.ValueString())
 	refuse := func(detail string) {
-		diags.AddAttributeError(path.Root("credential"), "Invalid Cicada credential", detail)
+		diags.AddAttributeError(path.Root(attribute), "Invalid Cicada credential", detail)
 	}
 	if apiKey {
 		switch {
@@ -410,6 +686,228 @@ func cicadaHttpWarning(endpoint types.String, what, carries string, diags *diag.
 			"`credential_id`, the api secret and tokens travel in the clear too). Use https.")
 }
 
+// The Vault settings the secret and key providers share (`Vault` kind
+// only): a namespace for Vault Enterprise / HCP Vault, and the paths
+// the KV v2 secrets engine and the AppRole auth method are mounted at,
+// for a Vault laid out otherwise than the defaults.
+const (
+	vaultNamespaceAttr    = "namespace"
+	vaultKvMountAttr      = "kv_mount"
+	vaultApproleMountAttr = "approle_mount"
+)
+
+// vaultSettingRule checks a Vault setting (`attr`: the namespace or a
+// mount path) as Core's validate_vault_setting (provider_rules.rs)
+// does, rule by rule in its order, so a value Core refuses (400) fails
+// the plan instead of the apply:
+//
+//   - written without surrounding slashes or whitespace (`admin/team-a`,
+//     `teams/a`, `auth/approle`): Core refuses rather than trims them,
+//     so a value reads back as configured;
+//   - every `/`-separated segment plain (plainVaultPath): the mounts are
+//     Vault urls (`/v1/{kv_mount}/data/...`, `/v1/{approle_mount}/login`),
+//     where a dot segment or a `?` would aim the provider's token or its
+//     AppRole secret id at another Vault api path, and a namespace is a
+//     path of namespaces;
+//   - the namespace in ASCII (printable, with control characters
+//     refused before): it is sent as a header;
+//   - the AppRole mount under `auth/`, where Vault mounts auth methods
+//     (a bare `approle` is refused).
+//
+// The empty string is the provider's own rule, checked first: Core
+// reads it as no value (unset on a create, a clear on an update, which
+// the provider sends for an attribute removed from the configuration),
+// so a configured "" would plan a value no apply stores. Leaving the
+// attribute out has the default.
+type vaultSettingRule struct {
+	// attr is the attribute, example a value it takes (for the
+	// messages).
+	attr, example string
+}
+
+// vaultSettingRules are the Vault settings' validators, by attribute.
+var vaultSettingRules = map[string]vaultSettingRule{
+	vaultNamespaceAttr:    {vaultNamespaceAttr, "admin/team-a"},
+	vaultKvMountAttr:      {vaultKvMountAttr, "teams/a"},
+	vaultApproleMountAttr: {vaultApproleMountAttr, "auth/team-approle"},
+}
+
+// vaultPathRule is what a Vault setting must not contain
+// (plainVaultPath), as Core's PATH_RULE (clients/vault.rs) words it.
+const vaultPathRule = "empty, `.` or `..` path components, `%`, `?`, `#`, `\\` or control characters"
+
+func (r vaultSettingRule) Description(context.Context) string {
+	description := "must be written without surrounding slashes or whitespace, eg. `" + r.example + "`, and must " +
+		"not be empty or contain " + vaultPathRule
+	switch r.attr {
+	case vaultNamespaceAttr:
+		description += "; printable ASCII only"
+	case vaultApproleMountAttr:
+		description += "; starting with `auth/`"
+	}
+	return description
+}
+
+func (r vaultSettingRule) MarkdownDescription(ctx context.Context) string {
+	return r.Description(ctx)
+}
+
+// problem is why Core refuses value for the setting (the first of its
+// rules value breaks, see vaultSettingRule), or "".
+func (r vaultSettingRule) problem(value string) string {
+	switch {
+	case value == "":
+		return "`" + r.attr + "` must not be empty: leave it out for the default."
+	case strings.TrimSpace(value) != value || strings.HasPrefix(value, "/") || strings.HasSuffix(value, "/"):
+		return "Write `" + r.attr + "` without surrounding slashes or whitespace, eg. `" + r.example + "`: Core " +
+			"refuses them rather than trim them."
+	case !plainVaultPath(value):
+		return "`" + r.attr + "` must not contain " + vaultPathRule + ": it becomes part of the Vault paths " +
+			"Cicada requests."
+	case r.attr == vaultNamespaceAttr && strings.IndexFunc(value, func(c rune) bool { return c > unicode.MaxASCII }) >= 0:
+		return "`namespace` must be printable ASCII: it is sent as a header (`X-Vault-Namespace`)."
+	case r.attr == vaultApproleMountAttr && !strings.HasPrefix(value, "auth/"):
+		return "`approle_mount` must start with `auth/`: an auth method is mounted under `auth/`, eg. " +
+			"`auth/approle`."
+	}
+	return ""
+}
+
+func (r vaultSettingRule) ValidateString(ctx context.Context, req validator.StringRequest, res *validator.StringResponse) {
+	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
+		return
+	}
+	if problem := r.problem(req.ConfigValue.ValueString()); problem != "" {
+		res.Diagnostics.AddAttributeError(req.Path, "Invalid Vault "+r.attr, problem)
+	}
+}
+
+// plainVaultPath is Core's valid_path_mode_name (clients/vault.rs), the
+// rule a secret mapping's path and a Vault setting share: not empty,
+// none of `%`, `?`, `#`, `\` or a control character (Unicode's Cc
+// category, which Go's unicode.IsControl and Rust's char::is_control
+// both test), and every `/`-separated segment neither empty (no `//`)
+// nor `.` / `..`. A url parser resolves dot segments (and reads `\` as
+// `/`, drops a tab or a line break, decodes `%2e`) before the request
+// leaves, and `?` / `#` would end the path.
+func plainVaultPath(value string) bool {
+	if value == "" || strings.ContainsAny(value, `%?#\`) || strings.IndexFunc(value, unicode.IsControl) >= 0 {
+		return false
+	}
+	for _, segment := range strings.Split(value, "/") {
+		if segment == "" || segment == "." || segment == ".." {
+			return false
+		}
+	}
+	return true
+}
+
+// vaultSettingSpelling is how every Vault setting is written (Core's
+// rule, vaultSettingRule), for the attribute descriptions.
+const vaultSettingSpelling = "Written without surrounding slashes or whitespace, every `/`-separated segment plain " +
+	"(not empty, `.` or `..`, and without `%`, `?`, `#`, `\\` or control characters), as Core requires (checked at " +
+	"plan time); never empty: leave it out for the default."
+
+// vaultSettingUse is how a provider resource uses its Vault settings,
+// for their schema attributes (vaultSettingAttributes).
+type vaultSettingUse struct {
+	// located names what is a KV location under the mount (a secret
+	// mapping's `path`, an `External` key's `path`).
+	located string
+	// changed says, by attribute, what changing the setting does to
+	// what lives on the provider: Core rewrites no stored path, so
+	// the same paths are read with the new setting.
+	changed map[string]string
+	// modifiers are the plan modifiers, by attribute.
+	modifiers map[string][]planmodifier.String
+}
+
+// vaultSettingAttributes are the schema attributes of the Vault
+// settings, as the provider resource uses them (see vaultSettingUse).
+func vaultSettingAttributes(use vaultSettingUse) map[string]schema.StringAttribute {
+	described := func(attr, description string) string {
+		if changed := use.changed[attr]; changed != "" {
+			return description + " " + changed
+		}
+		return description
+	}
+	return map[string]schema.StringAttribute{
+		vaultNamespaceAttr: {
+			MarkdownDescription: described(vaultNamespaceAttr, "`Vault` kind only (optional): the Vault namespace "+
+				"the provider works in, sent as `X-Vault-Namespace` with every request, the AppRole login included: "+
+				"eg. `admin` on HCP Vault Dedicated, or a nested one such as `admin/team-a` (Vault Enterprise). "+
+				"Unset, the root namespace. "+vaultSettingSpelling+" Printable ASCII only, since it is a header."),
+			Optional:      true,
+			Validators:    []validator.String{vaultSettingRules[vaultNamespaceAttr]},
+			PlanModifiers: use.modifiers[vaultNamespaceAttr],
+		},
+		vaultKvMountAttr: {
+			MarkdownDescription: described(vaultKvMountAttr, "`Vault` kind only (optional): the path the KV v2 "+
+				"secrets engine is mounted at, for a mount at a nested path, eg. `teams/a`: "+use.located+" is "+
+				"then the location under it. Unset, the first segment of "+use.located+" names the mount "+
+				"(`secret/app`: the location `app` of the mount `secret`). "+vaultSettingSpelling),
+			Optional:      true,
+			Validators:    []validator.String{vaultSettingRules[vaultKvMountAttr]},
+			PlanModifiers: use.modifiers[vaultKvMountAttr],
+		},
+		vaultApproleMountAttr: {
+			MarkdownDescription: described(vaultApproleMountAttr, "`Vault` kind only (optional): the path the "+
+				"AppRole auth method is mounted at, used with `credential_id` (AppRole auth): Cicada logs in at "+
+				"`{approle_mount}/login`, eg. `auth/team-approle`. Unset, `auth/approle`. "+vaultSettingSpelling+
+				" It starts with `auth/`, where Vault mounts auth methods (a bare `approle` is refused)."),
+			Optional:      true,
+			Validators:    []validator.String{vaultSettingRules[vaultApproleMountAttr]},
+			PlanModifiers: use.modifiers[vaultApproleMountAttr],
+		},
+	}
+}
+
+// withVaultSettings adds the Vault settings' attributes to a provider
+// schema's attributes (see vaultSettingAttributes).
+func withVaultSettings(attributes map[string]schema.Attribute, use vaultSettingUse) map[string]schema.Attribute {
+	for name, attribute := range vaultSettingAttributes(use) {
+		attributes[name] = attribute
+	}
+	return attributes
+}
+
+// vaultSettings are a provider's Vault settings.
+type vaultSettings struct{ namespace, kvMount, approleMount types.String }
+
+// vaultSetting is one of them, by attribute name.
+type vaultSetting struct {
+	name  string
+	value types.String
+}
+
+func (v vaultSettings) named() []vaultSetting {
+	return []vaultSetting{{vaultNamespaceAttr, v.namespace}, {vaultKvMountAttr, v.kvMount}, {vaultApproleMountAttr, v.approleMount}}
+}
+
+// validate refuses a Vault setting on a provider of another kind
+// (`what`: "secret providers"), whose requests carry none.
+func (v vaultSettings) validate(kind, what string, diags *diag.Diagnostics) {
+	if kind == "Vault" {
+		return
+	}
+	for _, s := range v.named() {
+		if !s.value.IsNull() {
+			diags.AddAttributeError(path.Root(s.name), "Config is only valid for Vault "+what,
+				"`"+s.name+"` only applies to `Vault` providers.")
+		}
+	}
+}
+
+// putChanged adds the settings that changed from state to an update
+// body: the planned value, or "" for one removed from the
+// configuration (absent, Core keeps the stored one).
+func (v vaultSettings) putChanged(body map[string]any, state vaultSettings) {
+	prior := state.named()
+	for i, s := range v.named() {
+		putChangedPath(body, s.name, s.value, prior[i].value, false)
+	}
+}
+
 // providerTarget is where a provider's stored credential goes: its
 // `endpoint`, a `Barbican` provider's Keystone `auth_endpoint` (null for
 // the kinds without one) and a `Cicada` provider's remote api key,
@@ -456,6 +954,104 @@ func movedCredentialKey(planned, prior types.String, unchanged bool) string {
 		return ""
 	}
 	return planned.ValueString()
+}
+
+// providerCredential is the single inline credential of a secret or
+// filesystem provider as its update rules see it: the credential (in
+// either form, see secretInput) and the encryption key it rests under,
+// the credential file alternative (`token_path`), and where it is
+// sent. Key providers hold up to three parts, and keep their own rules
+// (keyProviderCredentialMove).
+type providerCredential struct {
+	credential               secretInput
+	encryptionKey, tokenPath types.String
+	target                   providerTarget
+}
+
+// credentialMove is the encryption key an update of a secret or
+// filesystem provider moves the stored inline credential onto through
+// its Update*ProviderEncryptionKey, "" when the update sends the
+// credential itself or leaves it alone: a new `encryption_key` with the
+// credential, where it is sent (credentialReentered, and
+// `credential_id` on every kind: a Vault AppRole or Barbican
+// application credential id goes with the credential too) and its
+// source (no credential file in state) all unchanged. See
+// movedCredentialKey.
+func credentialMove(plan, state providerCredential) string {
+	unchanged := plan.credential.set() && plan.credential.equal(state.credential) && state.tokenPath.IsNull() &&
+		!credentialReentered(plan.target, state.target) && plan.target.credentialId.Equal(state.target.credentialId)
+	return movedCredentialKey(plan.encryptionKey, state.encryptionKey, unchanged)
+}
+
+// credentialResent reports whether an update of a secret or filesystem
+// provider sends the configured inline credential (with its planned
+// key, which may only accompany it). Core never returns the credential:
+// state holds the one last sent, or its twin's version (neither after
+// an import, so the configured one is sent once), and one changed
+// outside Terraform is not restored by unrelated updates. So it travels
+// when it (its twin's version), the form it is configured in, or its
+// key changes, on the switch from a credential file, and as the
+// re-entry a new endpoint (or a `Cicada` provider's api key / auth
+// mode) needs (credentialReentered); never when a new key alone moves
+// the stored one instead (credentialMove).
+func credentialResent(plan, state providerCredential) bool {
+	return plan.credential.set() && credentialMove(plan, state) == "" &&
+		(credentialReentered(plan.target, state.target) || !plan.credential.equal(state.credential) ||
+			!plan.encryptionKey.Equal(state.encryptionKey) || !state.tokenPath.IsNull())
+}
+
+// credentialProviderModel is the model of a provider resource holding
+// a credential (the secret, filesystem and key providers), as the
+// Update they share (updateProvider) drives it. M is the model, R the
+// provider's API record.
+type credentialProviderModel[M, R any] interface {
+	*M
+	// fromApi maps the provider's record. The credential Core never
+	// returns stays as the model holds it.
+	fromApi(*R)
+	// writeOnly are the model's write-only twins, by attribute name
+	// (see configuredWriteOnly).
+	writeOnly() map[string]*types.String
+	// validate refuses the kind-dependent combinations the API would
+	// refuse or, the kind specific fields only being sent for their
+	// kind, silently drop (failing the apply as inconsistent): at plan
+	// time, and again before a request is sent, once every value is
+	// known.
+	validate(*diag.Diagnostics)
+	// requests is what an update of the plan over state sends.
+	requests(state *M) providerRequests
+}
+
+// updateProvider is the Update of the secret, filesystem and key
+// provider resources: the write-only twins read from the configuration,
+// the plan validated again, then providerRequests' move of the stored
+// credential and / or update, with state recording the moved provider
+// between the two (an update failing after the move leaves state
+// matching Core), and the updated provider last.
+func updateProvider[M, R any, P credentialProviderModel[M, R]](ctx context.Context, c *client.Client, req resource.UpdateRequest, res *resource.UpdateResponse) {
+	var plan, state M
+	res.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	res.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	configuredWriteOnly(ctx, req.Config, P(&plan).writeOnly(), &res.Diagnostics)
+	if res.Diagnostics.HasError() {
+		return
+	}
+	P(&plan).validate(&res.Diagnostics)
+	if res.Diagnostics.HasError() {
+		return
+	}
+	requests := P(&plan).requests(&state)
+	forgetWriteOnly(P(&plan).writeOnly())
+	var record R
+	if !requests.send(ctx, c, &record, func() {
+		moved := state
+		P(&moved).fromApi(&record)
+		res.Diagnostics.Append(res.State.Set(ctx, &moved)...)
+	}, &res.Diagnostics) {
+		return
+	}
+	P(&plan).fromApi(&record)
+	res.Diagnostics.Append(res.State.Set(ctx, &plan)...)
 }
 
 // providerRequests is what a provider resource's Update sends: `move`
@@ -664,6 +1260,34 @@ func (m maxBytes) ValidateString(ctx context.Context, req validator.StringReques
 	}
 }
 
+// noControlCharacters refuses a name holding a control character (a
+// line break, a tab, a terminal escape: Unicode's Cc category, which
+// Go's unicode.IsControl and Rust's char::is_control both test), as
+// Core does (400) for the names no grammar reserves characters in:
+// secret mappings, encryption keys, the secret / filesystem / key
+// providers, devices, onboarding keys and policies (names.rs
+// refuse_control_characters). Such a character labels nothing, and the
+// log lines naming the record would carry it raw.
+type noControlCharacters struct{}
+
+func (noControlCharacters) Description(context.Context) string {
+	return "must not contain control characters (line breaks, tabs, escapes)"
+}
+
+func (v noControlCharacters) MarkdownDescription(ctx context.Context) string {
+	return v.Description(ctx)
+}
+
+func (v noControlCharacters) ValidateString(ctx context.Context, req validator.StringRequest, res *validator.StringResponse) {
+	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
+		return
+	}
+	if strings.IndexFunc(req.ConfigValue.ValueString(), unicode.IsControl) >= 0 {
+		// Like Core's refusal, without repeating the name.
+		res.Diagnostics.AddAttributeError(req.Path, "Invalid name", "The name "+v.Description(ctx)+".")
+	}
+}
+
 // nameRules checks a name against the rules Core's names.rs applies
 // beyond trimming (noSurroundingSpace) and its length (maxBytes), so a
 // name Core refuses (400) fails the plan instead of the apply.
@@ -820,12 +1444,25 @@ func (v keyMaxAge) ValidateInt64(ctx context.Context, req validator.Int64Request
 	}
 }
 
-// permRegex validates file permissions: 3 or 4 octal digits.
+// maxPerm is the largest permission Core takes for a node (a `perm`, a
+// folder's `permissions` entry): the permission bits with the setuid,
+// setgid and sticky bits. Nothing above is a file mode, so Core
+// refuses it (400).
+const maxPerm = 0o7777
+
+// permRegex validates file permissions: 3 or 4 octal digits, which
+// spell exactly 0 up to maxPerm.
 var permRegex = regexp.MustCompile(`^[0-7]{3,4}$`)
 
+// permValidator checks a permission at plan time (permRegex). "644"
+// and "0644" are the same bits (permSpellingInsensitive).
+var permValidator = stringvalidator.RegexMatches(permRegex,
+	"must be 3 or 4 octal digits, `000` up to `7777` (the permission bits with setuid / setgid / sticky), "+
+		"eg. \"644\" or \"0644\"")
+
 // permToInt parses an octal permission string: nil when the value is
-// null / unknown, an error when it is not octal (permRegex normally
-// rules that out before it gets here).
+// null / unknown, an error when it is not octal or above maxPerm
+// (permValidator normally rules both out before it gets here).
 func permToInt(v types.String) (*int64, error) {
 	if v.IsNull() || v.IsUnknown() {
 		return nil, nil
@@ -833,6 +1470,9 @@ func permToInt(v types.String) (*int64, error) {
 	i, err := strconv.ParseInt(v.ValueString(), 8, 64)
 	if err != nil {
 		return nil, fmt.Errorf("%q is not an octal permission: %w", v.ValueString(), err)
+	}
+	if i < 0 || i > maxPerm {
+		return nil, fmt.Errorf("%q is above 7777, the largest permission (with setuid / setgid / sticky)", v.ValueString())
 	}
 	return &i, nil
 }

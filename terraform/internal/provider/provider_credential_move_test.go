@@ -390,3 +390,94 @@ func filesystemProviderConfig(key *string) map[string]tftypes.Value {
 	}
 	return config
 }
+
+// TestSharedCredentialRules pins the one rule the secret and filesystem
+// providers share for their inline credential (credentialMove,
+// credentialResent): a new `encryption_key` alone moves the stored
+// credential without sending it; the credential travels, under the
+// planned key, when it or its key changes along with anything else
+// about it, after an import (state holds none), on the switch from a
+// credential file, and with a new endpoint or a `Cicada` provider's new
+// `credential_id`; an unrelated update sends nothing. Both resources
+// answer the same for the same credential. The write-only twin follows
+// the same rules with its version in the value's place (D21): a new
+// version, or a switch between the forms, sends it, a new key alone
+// under the same version moves it.
+func TestSharedCredentialRules(t *testing.T) {
+	str := types.StringValue
+	null := types.StringNull()
+	base := providerCredential{
+		credential: secretInput{name: "credential", value: str("token")}, encryptionKey: str("enckey_1"), tokenPath: null,
+		target: providerTarget{"Vault", str("https://vault.example.com"), null, null},
+	}
+	with := func(change func(*providerCredential)) providerCredential {
+		c := base
+		change(&c)
+		return c
+	}
+	newKey := func(c *providerCredential) { c.encryptionKey = str("enckey_2") }
+	// twin is the credential as `credential_wo` under version v: a
+	// state's never holds the value, a plan's does (from the
+	// configuration).
+	twin := func(v int64, value string) func(*providerCredential) {
+		return func(c *providerCredential) {
+			c.credential = secretInput{name: "credential", writeOnly: types.StringValue(value), version: types.Int64Value(v)}
+			if value == "" {
+				c.credential.writeOnly = null
+			}
+		}
+	}
+	for _, c := range []struct {
+		name        string
+		state, plan providerCredential
+		move        string
+		resent      bool
+	}{
+		{"unchanged", base, base, "", false},
+		{"key alone", base, with(newKey), "enckey_2", false},
+		{"planned key not known yet", base, with(func(c *providerCredential) { c.encryptionKey = types.StringUnknown() }), "", true},
+		{"new credential", base, with(func(c *providerCredential) { c.credential.value = str("token-2") }), "", true},
+		{"new credential and key", base, with(func(c *providerCredential) { newKey(c); c.credential.value = str("token-2") }), "", true},
+		{"new endpoint", base, with(func(c *providerCredential) {
+			c.target.endpoint = str("https://vault-2.example.com")
+		}), "", true},
+		{"new key and endpoint", base, with(func(c *providerCredential) {
+			newKey(c)
+			c.target.endpoint = str("https://vault-2.example.com")
+		}), "", true},
+		{"new key and approle", base, with(func(c *providerCredential) { newKey(c); c.target.credentialId = str("role") }), "", true},
+		{"after an import", with(func(c *providerCredential) { c.credential.value = null }), base, "", true},
+		{"from a credential file", with(func(c *providerCredential) { c.credential.value, c.encryptionKey, c.tokenPath = null, null, str("/t") }),
+			base, "", true},
+		{"to a credential file", base, with(func(c *providerCredential) { c.credential.value, c.encryptionKey, c.tokenPath = null, null, str("/t") }),
+			"", false},
+		{"twin, same version", with(twin(1, "")), with(twin(1, "token")), "", false},
+		{"twin, new value under the same version", with(twin(1, "")), with(twin(1, "token-2")), "", false},
+		{"twin, new version", with(twin(1, "")), with(twin(2, "token-2")), "", true},
+		{"twin, key alone", with(twin(1, "")), with(func(c *providerCredential) { twin(1, "token")(c); newKey(c) }), "enckey_2", false},
+		{"plain to twin", base, with(twin(1, "token")), "", true},
+		{"twin to plain", with(twin(1, "")), base, "", true},
+		{"twin after an import", with(func(c *providerCredential) { c.credential.value = null }), with(twin(1, "token")), "", true},
+		{"cicada, new api key", with(func(c *providerCredential) { c.target.kind, c.target.credentialId = "Cicada", str("K_a_K") }),
+			with(func(c *providerCredential) { c.target.kind, c.target.credentialId = "Cicada", str("K_b_K") }), "", true},
+	} {
+		if move := credentialMove(c.plan, c.state); move != c.move {
+			t.Errorf("%s: moves onto %q, want %q", c.name, move, c.move)
+		}
+		if resent := credentialResent(c.plan, c.state); resent != c.resent {
+			t.Errorf("%s: resent = %v, want %v", c.name, resent, c.resent)
+		}
+		// Both resources map their model onto the same credential.
+		kind := c.plan.target.kind
+		input := c.plan.credential
+		secret := secretProviderModel{Kind: str(kind), Endpoint: c.plan.target.endpoint, AuthEndpoint: null,
+			CredentialId: c.plan.target.credentialId, Credential: input.value, CredentialWo: input.writeOnly,
+			CredentialWoVersion: input.version, EncryptionKey: c.plan.encryptionKey, TokenPath: c.plan.tokenPath}
+		filesystem := filesystemProviderModel{Kind: str(kind), Endpoint: c.plan.target.endpoint,
+			CredentialId: c.plan.target.credentialId, Credential: input.value, CredentialWo: input.writeOnly,
+			CredentialWoVersion: input.version, EncryptionKey: c.plan.encryptionKey, TokenPath: c.plan.tokenPath}
+		if secret.credential() != c.plan || filesystem.credential() != c.plan {
+			t.Errorf("%s: models map to %+v / %+v, want %+v", c.name, secret.credential(), filesystem.credential(), c.plan)
+		}
+	}
+}

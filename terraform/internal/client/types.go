@@ -202,6 +202,11 @@ type KeyProvider struct {
 	TokenPath          *string `json:"token_path"`
 	CertificatePath    *string `json:"certificate_path"`
 	CertificateKeyPath *string `json:"certificate_key_path"`
+	// `Vault` kind only: the namespace (X-Vault-Namespace), and the KV
+	// v2 and AppRole mount paths; nil for the defaults.
+	Namespace    *string `json:"namespace"`
+	KvMount      *string `json:"kv_mount"`
+	ApproleMount *string `json:"approle_mount"`
 	// Archive timestamp: non-nil marks a soft-deleted record
 	// (Cicada archives before delete).
 	Archived  *string `json:"archived"`
@@ -222,6 +227,11 @@ type SecretProvider struct {
 	EncryptionKey *string `json:"encryption_key"`
 	TokenPath     *string `json:"token_path"`
 	CacheTtlSecs  int64   `json:"cache_ttl_secs"`
+	// `Vault` kind only: the namespace (X-Vault-Namespace), and the KV
+	// v2 and AppRole mount paths; nil for the defaults.
+	Namespace    *string `json:"namespace"`
+	KvMount      *string `json:"kv_mount"`
+	ApproleMount *string `json:"approle_mount"`
 	// Archive timestamp: non-nil marks a soft-deleted record
 	// (Cicada archives before delete).
 	Archived  *string `json:"archived"`

@@ -136,6 +136,128 @@ func TestMemoryKeyPlan(t *testing.T) {
 	}
 }
 
+// TestEncryptionKeyPathPlan checks the plan refuses a `path` Cicada
+// cannot apply, for a key the plan creates or keeps: a `Disk` key
+// without one (removed from the configuration of an existing key, Core
+// would keep the stored path, contradicting the planned null: the apply
+// would fail with Terraform's "Provider produced inconsistent result"),
+// and one on a kind which has none. A new path for a `Disk` key, an
+// `External` key's location and a path not known yet plan.
+func TestEncryptionKeyPathPlan(t *testing.T) {
+	disk := encryptionKeyValue("Disk")
+	disk.Path = types.StringValue("/keys/main.key")
+	database := encryptionKeyValue("Database")
+	diskConfig := func(set map[string]tftypes.Value) map[string]tftypes.Value {
+		return merge(map[string]tftypes.Value{"name": tfString("main"), "kind": tfString("Disk")}, set)
+	}
+	databaseConfig := map[string]tftypes.Value{"name": tfString("main"), "kind": tfString("Database")}
+	cases := []struct {
+		name    string
+		prior   *encryptionKeyModel
+		set     map[string]tftypes.Value
+		refused string // the refusal's text, "" when the plan is accepted
+	}{
+		{"disk path removed", &disk, diskConfig(nil), "Path is required for Disk encryption keys"},
+		{"disk path kept", &disk, diskConfig(map[string]tftypes.Value{"path": tfString("/keys/main.key")}), ""},
+		{"disk path moved", &disk, diskConfig(map[string]tftypes.Value{"path": tfString("/keys/main-2.key")}), ""},
+		{"disk path not known yet", &disk, diskConfig(map[string]tftypes.Value{"path": tfUnknownString()}), ""},
+		{"create a disk key without path", nil, diskConfig(nil), "Path is required for Disk encryption keys"},
+		{"create a disk key", nil, diskConfig(map[string]tftypes.Value{"path": tfString("/keys/main.key")}), ""},
+		{"path added to a database key", &database, merge(databaseConfig, map[string]tftypes.Value{"path": tfString("/keys/x")}),
+			"Path is only valid for Disk and External encryption keys"},
+		{"create a database key with a path", nil, merge(databaseConfig, map[string]tftypes.Value{"path": tfString("/keys/x")}),
+			"Path is only valid for Disk and External encryption keys"},
+		{"create an external key with a location", nil, map[string]tftypes.Value{
+			"name": tfString("vault"), "key_provider": tfString("keyprov_1"), "path": tfString("secret/cicada/key"),
+		}, ""},
+	}
+	for _, c := range cases {
+		out := planResourceChange(t, "cicada_encryption_key", &encryptionKeyResource{}, c.prior, c.set)
+		if c.refused == "" {
+			if errs := out.errors(); len(errs) > 0 {
+				t.Errorf("%s: errors: %v", c.name, errs)
+			}
+			continue
+		}
+		if !out.refused("path", c.refused) || len(out.errors()) != 1 {
+			t.Errorf("%s: errors %v, want one on path: %q", c.name, out.errors(), c.refused)
+		}
+	}
+}
+
+// TestEncryptionKeyProviderPlan checks the plan refuses a
+// `key_provider` / `key_id` Cicada cannot apply, for a key the plan
+// creates or keeps: an `External` key without a provider (created
+// without one, or dropping it from an existing key: Core never takes an
+// External key off its provider, so the key would read back
+// contradicting the plan), and a provider or a wrapping key id on
+// another kind (a key's kind is fixed). They used to fail the apply
+// (Create / Update refused them before sending anything). Keeping or
+// moving a key's provider, and values not known yet, plan.
+func TestEncryptionKeyProviderPlan(t *testing.T) {
+	external := encryptionKeyValue("External")
+	external.KeyProvider, external.Path = types.StringValue("keyprov_1"), types.StringValue("secret/cicada/key")
+	database := encryptionKeyValue("Database")
+	externalConfig := func(set map[string]tftypes.Value) map[string]tftypes.Value {
+		return merge(map[string]tftypes.Value{"name": tfString("main"), "path": tfString("secret/cicada/key")}, set)
+	}
+	databaseConfig := func(set map[string]tftypes.Value) map[string]tftypes.Value {
+		return merge(map[string]tftypes.Value{"name": tfString("main"), "kind": tfString("Database")}, set)
+	}
+	const required, onlyExternal = "Key provider is required for External encryption keys",
+		"Key provider is only valid for External encryption keys"
+	cases := []struct {
+		name  string
+		prior *encryptionKeyModel
+		set   map[string]tftypes.Value
+		// attribute and refused are the refusal, "" when the plan is
+		// accepted.
+		attribute, refused string
+	}{
+		{"provider kept", &external, externalConfig(map[string]tftypes.Value{"key_provider": tfString("keyprov_1")}), "", ""},
+		{"provider moved", &external, externalConfig(map[string]tftypes.Value{"key_provider": tfString("keyprov_2")}), "", ""},
+		{"provider not known yet", &external, externalConfig(map[string]tftypes.Value{"key_provider": tfUnknownString()}), "", ""},
+		{"provider dropped", &external, externalConfig(nil), "key_provider", required},
+		{"provider dropped, kind set", &external, externalConfig(map[string]tftypes.Value{"kind": tfString("External")}),
+			"key_provider", required},
+		{"create an external key without a provider", nil, externalConfig(map[string]tftypes.Value{"kind": tfString("External")}),
+			"key_provider", required},
+		{"provider added to a database key", &database, databaseConfig(map[string]tftypes.Value{"key_provider": tfString("keyprov_1")}),
+			"key_provider", onlyExternal},
+		{"create a database key on a provider", nil, databaseConfig(map[string]tftypes.Value{"key_provider": tfString("keyprov_1")}),
+			"key_provider", onlyExternal},
+		{"create a database key on a provider not known yet", nil,
+			databaseConfig(map[string]tftypes.Value{"key_provider": tfUnknownString()}), "", ""},
+		{"create a database key with a key id", nil, databaseConfig(map[string]tftypes.Value{"key_id": tfString("wrap")}),
+			"key_id", "Key ID is only valid for External encryption keys"},
+		{"create an external key with a key id", nil, map[string]tftypes.Value{
+			"name": tfString("kms"), "key_provider": tfString("keyprov_1"), "key_id": tfString("wrap"),
+		}, "", ""},
+	}
+	for _, c := range cases {
+		out := planResourceChange(t, "cicada_encryption_key", &encryptionKeyResource{}, c.prior, c.set)
+		if c.refused == "" {
+			if errs := out.errors(); len(errs) > 0 {
+				t.Errorf("%s: errors: %v", c.name, errs)
+			}
+			continue
+		}
+		if !out.refused(c.attribute, c.refused) || len(out.errors()) != 1 {
+			t.Errorf("%s: errors %v, want one on %s: %q", c.name, out.errors(), c.attribute, c.refused)
+		}
+	}
+
+	// Create keeps the rule for a value only known at apply time:
+	// refused before anything is sent (the fake Core answers nothing).
+	_, c := newFakeCore(t, map[string]fakeHandler{})
+	onProvider := encryptionKeyValue("Database")
+	onProvider.KeyProvider = types.StringValue("keyprov_1")
+	if _, stored, diags := runCreate(t, &encryptionKeyResource{baseResource{client: c}}, onProvider); stored ||
+		!errorsContain(diags, onlyExternal) {
+		t.Errorf("create a database key on a provider: stored %v, %v", stored, diags)
+	}
+}
+
 // TestMemoryKeyCreate checks a `Memory` key is created with the
 // configured material, which stays in state (sensitive), and that a
 // create without it (a `kind` unknown at plan time skips the plan

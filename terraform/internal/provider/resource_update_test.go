@@ -1074,9 +1074,10 @@ func encryptionKeyValue(kind string) encryptionKeyModel {
 }
 
 // TestEncryptionKeyUpdateBody checks `path` only goes out for Disk
-// keys and only when it changes, `provider` only for External ones,
-// and `app` / `kms` only when they change (changing any of them needs
-// a super admin).
+// keys and only when it changes (a Disk key's path dropped from the
+// plan is refused before anything is sent: Core would keep the stored
+// one), `provider` only for External ones, and `app` / `kms` only when
+// they change (changing any of them needs a super admin).
 func TestEncryptionKeyUpdateBody(t *testing.T) {
 	fake, c := newFakeCore(t, map[string]fakeHandler{
 		"/write/UpdateEncryptionKey": respond(client.EncryptionKey{Id: "enckey_1", Name: "main", Kind: "Database", Cipher: "XChaCha20Poly1305", CreatedAt: testTime, UpdatedAt: testTime}),
@@ -1087,9 +1088,15 @@ func TestEncryptionKeyUpdateBody(t *testing.T) {
 	disk.Path = types.StringValue("/keys/main.key")
 	diskMoved := disk
 	diskMoved.Path = types.StringValue("/keys/main-2.key")
+	diskPathRemoved := disk
+	diskPathRemoved.Path = types.StringNull()
 	external := encryptionKeyValue("External")
 	external.KeyProvider = types.StringValue("keyprov_1")
 	external.Path = types.StringValue("secret/cicada/key")
+	externalProviderDropped := external
+	externalProviderDropped.KeyProvider = types.StringNull()
+	databaseOnProvider := encryptionKeyValue("Database")
+	databaseOnProvider.KeyProvider = types.StringValue("keyprov_1")
 	appKey := encryptionKeyValue("Database")
 	appKey.App = types.BoolValue(true)
 	renamedAppKey := appKey
@@ -1102,7 +1109,10 @@ func TestEncryptionKeyUpdateBody(t *testing.T) {
 		{"database", encryptionKeyValue("Database"), encryptionKeyValue("Database"), "cipher,default,id,name"},
 		{"disk", disk, disk, "cipher,default,id,name"},
 		{"disk file moved", disk, diskMoved, "cipher,default,id,name,path"},
+		{"disk path removed (refused)", disk, diskPathRemoved, ""},
 		{"external", external, external, "cipher,default,id,name,provider"},
+		{"external provider dropped (refused)", external, externalProviderDropped, ""},
+		{"provider on a database key (refused)", encryptionKeyValue("Database"), databaseOnProvider, ""},
 		{"app key renamed", appKey, renamedAppKey, "cipher,default,id,name"},
 		{"app set", encryptionKeyValue("Database"), appKey, "app,cipher,default,id,name"},
 		{"app unset", appKey, encryptionKeyValue("Database"), "app,cipher,default,id,name"},

@@ -111,16 +111,12 @@ func (r *filesystemFolderResource) Schema(_ context.Context, _ resource.SchemaRe
 				ElementType: types.StringType,
 			},
 			"permissions": schema.MapAttribute{
-				MarkdownDescription: "Unix permission bits per path, in octal notation, eg. " +
-					"`{ \"run.sh\" = \"0755\" }`. Paths must also be in `files`. Files without an " +
+				MarkdownDescription: "Unix permission bits per path, in octal notation (3 or 4 digits, at " +
+					"most `7777`), eg. `{ \"run.sh\" = \"0755\" }`. Paths must also be in `files`. Files without an " +
 					"entry get (and are reset to) no perm, which tmpfs mounts deliver as `0600`.",
 				Optional:    true,
 				ElementType: types.StringType,
-				Validators: []validator.Map{
-					mapvalidator.ValueStringsAre(stringvalidator.RegexMatches(
-						permRegex, "must be 3 or 4 octal digits, eg. \"644\" or \"0644\"",
-					)),
-				},
+				Validators:  []validator.Map{mapvalidator.ValueStringsAre(permValidator)},
 			},
 			"interpolation": schema.MapAttribute{
 				MarkdownDescription: "Secret interpolation mode per path: `Brackets` (`[[SECRET]]`), " +
@@ -245,9 +241,9 @@ func (r *filesystemFolderResource) ValidateConfig(ctx context.Context, req resou
 // out before this runs.
 func permBits(p, value string, diags *diag.Diagnostics) *uint16 {
 	i, err := strconv.ParseInt(value, 8, 64)
-	if err != nil || i < 0 || i > 0o7777 {
+	if err != nil || i < 0 || i > maxPerm {
 		diags.AddAttributeError(path.Root("permissions"), "Invalid permission",
-			fmt.Sprintf("%q (for %q) is not an octal permission.", value, p))
+			fmt.Sprintf("%q (for %q) is not an octal permission of at most 7777.", value, p))
 		return nil
 	}
 	bits := uint16(i)

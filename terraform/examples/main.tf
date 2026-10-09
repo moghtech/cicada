@@ -187,6 +187,16 @@ resource "cicada_environment_env_file" "prod" {
 #   # a super-admin key):
 #   credential = var.vault_token
 #   # token_path = "/var/lib/cicada/vault-token"
+#   # Terraform 1.11+: keep the token out of the state with the
+#   # write-only twin, sent when its version changes:
+#   # credential_wo         = var.vault_token
+#   # credential_wo_version = 1
+#   # A namespaced Vault (HCP Vault Dedicated: "admin"), a KV v2 mount
+#   # at a nested path (mapping paths are then locations under it),
+#   # an AppRole auth method mounted elsewhere (with credential_id):
+#   # namespace     = "admin"
+#   # kv_mount      = "teams/a"
+#   # approle_mount = "auth/team-approle"
 # }
 #
 # resource "cicada_secret_mapping" "vault_prod" {
@@ -244,6 +254,11 @@ resource "cicada_environment_env_file" "prod" {
 #   endpoint       = "http://127.0.0.1:8200"
 #   credential     = var.vault_token
 #   encryption_key = cicada_encryption_key.bootstrap.id
+#   # A KV v2 mount at a nested path: each key's `path` is then the
+#   # location under it. Changing `kv_mount` or `namespace` later
+#   # relocates every key on the provider (stored paths are not
+#   # rewritten, the plan warns): move the secrets in Vault first.
+#   # kv_mount = "teams/a"
 # }
 #
 # resource "cicada_encryption_key" "vault" {

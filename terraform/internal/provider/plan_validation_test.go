@@ -5,16 +5,26 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/providerserver"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 )
 
 // validateConfig runs the framework's config validation of the
-// resource typeName with the configured attributes, returning its
+// resource typeName with the configured attributes, as a Terraform
+// taking write-only attributes (1.11+) asks for it, returning its
 // error diagnostics.
 func validateConfig(t *testing.T, typeName string, r resource.Resource, set map[string]tftypes.Value) []string {
+	t.Helper()
+	return validateConfigFrom(t, typeName, r, set, true)
+}
+
+// validateConfigFrom is validateConfig from a Terraform taking
+// write-only attributes or not (before 1.11).
+func validateConfigFrom(t *testing.T, typeName string, r resource.Resource, set map[string]tftypes.Value, writeOnly bool) []string {
 	t.Helper()
 	ctx := context.Background()
 	typ := resourceSchemaOf(t, r).Type().TerraformType(ctx)
@@ -22,8 +32,10 @@ func validateConfig(t *testing.T, typeName string, r resource.Resource, set map[
 	if err != nil {
 		t.Fatal(err)
 	}
-	res, err := providerserver.NewProtocol6(New("test")())().ValidateResourceConfig(ctx,
-		&tfprotov6.ValidateResourceConfigRequest{TypeName: typeName, Config: &config})
+	res, err := providerserver.NewProtocol6(New("test")())().ValidateResourceConfig(ctx, &tfprotov6.ValidateResourceConfigRequest{
+		TypeName: typeName, Config: &config,
+		ClientCapabilities: &tfprotov6.ValidateResourceConfigClientCapabilities{WriteOnlyAttributesAllowed: writeOnly},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -44,6 +56,12 @@ func TestNamesCoreRefuses(t *testing.T) {
 		"kind": tfString("Vault"), "endpoint": tfString("https://vault.example.com"), "credential": tfString("token"),
 	}
 	keyProvider := merge(vault, map[string]tftypes.Value{"encryption_key": tfString("enckey_1")})
+	// Control characters inside a name (a tab, a CR, an escape, DEL, a
+	// C1 next line), which Core refuses in the names no grammar
+	// reserves characters in (refuse_control_characters).
+	controlled := func(names ...string) []string {
+		return append(names, "a\tb", "a\rb", "a\x1b[31mb", "a\x7fb", "a\u0085b")
+	}
 	cases := []struct {
 		typeName  string
 		r         resource.Resource
@@ -55,7 +73,7 @@ func TestNamesCoreRefuses(t *testing.T) {
 			[]string{"app", "my-app.v2_x@eu", "a b"},
 			[]string{".", "..", "a/b", "a\x00b", "a,b", "a|b", "a;b", "a?b"}, nil},
 		{"cicada_node", &nodeResource{}, "name",
-			[]string{"app.env", ".hidden", "a,b;c?"},
+			[]string{"app.env", ".hidden", "a,b;c?", "a\tb"},
 			[]string{".", "..", "a/b", "a\x00b"}, map[string]tftypes.Value{"filesystem": tfString("fs_1")}},
 		{"cicada_environment", &environmentResource{}, "name",
 			[]string{"prod", "my-app.v2_x@eu"},
@@ -63,16 +81,18 @@ func TestNamesCoreRefuses(t *testing.T) {
 		{"cicada_secret", &secretResource{}, "name",
 			[]string{"DB_PASSWORD", "app/db.password", "a b"},
 			[]string{"A:B", "A=B", "#A", "export A", "\uFEFFA", "a\nb"}, map[string]tftypes.Value{"environment": tfString("env_1")}},
-		{"cicada_device", &deviceResource{}, "name", []string{"web-1"}, []string{"", " web", "web\t"},
+		{"cicada_device", &deviceResource{}, "name", []string{"web-1", "web 1 é"}, controlled("", " web", "web\t"),
 			map[string]tftypes.Value{"public_keys": tfStringSet(testPublicKey)}},
-		{"cicada_onboarding_key", &onboardingKeyResource{}, "name", []string{"app"}, []string{"", "app "}, nil},
-		{"cicada_policy", &policyResource{}, "name", []string{"readers"}, []string{"", " readers"}, nil},
-		{"cicada_encryption_key", &encryptionKeyResource{}, "name", []string{"main"}, []string{"", "main\n"},
+		{"cicada_onboarding_key", &onboardingKeyResource{}, "name", []string{"app", "app key"}, controlled("", "app "), nil},
+		{"cicada_policy", &policyResource{}, "name", []string{"readers", "read ers"}, controlled("", " readers"), nil},
+		{"cicada_secret_mapping", &secretMappingResource{}, "name", []string{"vault", "café / prod"}, controlled("", " vault"),
+			map[string]tftypes.Value{"environment": tfString("env_1"), "secret_provider": tfString("secprov_1")}},
+		{"cicada_encryption_key", &encryptionKeyResource{}, "name", []string{"main", "main key"}, controlled("", "main\n"),
 			map[string]tftypes.Value{"kind": tfString("Database")}},
-		{"cicada_key_provider", &keyProviderResource{}, "name", []string{"kms"}, []string{"", " kms"}, keyProvider},
-		{"cicada_secret_provider", &secretProviderResource{}, "name", []string{"vault"}, []string{"", "vault "}, vault},
-		{"cicada_filesystem_provider", &filesystemProviderResource{}, "name", []string{"github"}, []string{"", " github"},
-			map[string]tftypes.Value{"endpoint": tfString("https://github.com")}},
+		{"cicada_key_provider", &keyProviderResource{}, "name", []string{"kms", "k m s"}, controlled("", " kms"), keyProvider},
+		{"cicada_secret_provider", &secretProviderResource{}, "name", []string{"vault", "va ult"}, controlled("", "vault "), vault},
+		{"cicada_filesystem_provider", &filesystemProviderResource{}, "name", []string{"github", "git hub"},
+			controlled("", " github"), map[string]tftypes.Value{"endpoint": tfString("https://github.com")}},
 		{"cicada_user", &userResource{}, "username",
 			[]string{"alice", "a.b-c_d@example.com", strings.Repeat("a", 100)},
 			[]string{"", " alice", "al ice", "alice!", "\u00e5lice", strings.Repeat("a", 101)}, nil},
@@ -123,7 +143,7 @@ func TestPlanTimeChecks(t *testing.T) {
 		{"policy filesystem by name", "cicada_policy", &policyResource{}, map[string]tftypes.Value{"name": tfString("p"), "filesystems": tfStringSet("app")}, false},
 		{"blank private key", "cicada_onboarding_key", &onboardingKeyResource{}, map[string]tftypes.Value{"name": tfString("k"), "private_key": tfString(" ")}, false},
 		{"empty private key", "cicada_onboarding_key", &onboardingKeyResource{}, map[string]tftypes.Value{"name": tfString("k"), "private_key": tfString("")}, false},
-		{"own private key", "cicada_onboarding_key", &onboardingKeyResource{}, map[string]tftypes.Value{"name": tfString("k"), "private_key": tfString("O_mine_O")}, true},
+		{"own short private key", "cicada_onboarding_key", &onboardingKeyResource{}, map[string]tftypes.Value{"name": tfString("k"), "private_key": tfString("O_mine_O")}, false},
 		{"env file", "cicada_environment_env_file", &environmentEnvFileResource{}, envFile(tfString("A=1\n# described\nB=2\n")), true},
 		{"env file name with a colon", "cicada_environment_env_file", &environmentEnvFileResource{}, envFile(tfString("A:B=1\n")), false},
 		{"env file name too long", "cicada_environment_env_file", &environmentEnvFileResource{}, envFile(tfString(strings.Repeat("A", 1025) + "=1\n")), false},
@@ -150,4 +170,114 @@ func rulesOf(t *testing.T, set map[string]tftypes.Value) tftypes.Value {
 	typ := resourceSchemaOf(t, &trustedIssuerResource{}).Type().TerraformType(context.Background()).(tftypes.Object)
 	list := typ.AttributeTypes["rules"].(tftypes.List)
 	return tftypes.NewValue(list, []tftypes.Value{rawObject(t, list.ElementType, set)})
+}
+
+// TestPermRange checks the permission bits Core takes, 0 up to 0o7777
+// (the mode bits with setuid, setgid and sticky; it refuses anything
+// above with 400), are the ones that plan: a node's `perm` and a
+// folder's `permissions` above `7777` fail at plan time, and so does
+// the request body built from a value that never went through the
+// schema validator.
+func TestPermRange(t *testing.T) {
+	for _, c := range []struct {
+		perm string
+		ok   bool
+	}{
+		{"000", true}, {"644", true}, {"0644", true}, {"4755", true}, {"7777", true},
+		{"10000", false}, {"17777", false}, {"77777", false}, {"0o644", false}, {"888", false}, {"64", false},
+	} {
+		node := map[string]tftypes.Value{"filesystem": tfString("fs_1"), "name": tfString("a"), "perm": tfString(c.perm)}
+		if errs := validateConfig(t, "cicada_node", &nodeResource{}, node); (len(errs) == 0) != c.ok {
+			t.Errorf("cicada_node perm %q: errors %v, want ok = %v", c.perm, errs, c.ok)
+		}
+		folder := map[string]tftypes.Value{
+			"filesystem": tfString("fs_1"), "files": tfStringMap(map[string]string{"run.sh": "x"}),
+			"permissions": tfStringMap(map[string]string{"run.sh": c.perm}),
+		}
+		if errs := validateConfig(t, "cicada_filesystem_folder", &filesystemFolderResource{}, folder); (len(errs) == 0) != c.ok {
+			t.Errorf("cicada_filesystem_folder permissions %q: errors %v, want ok = %v", c.perm, errs, c.ok)
+		}
+	}
+	// The body backstops, for a value the validator never saw.
+	for _, c := range []struct {
+		perm string
+		want int64
+	}{{"7777", 0o7777}, {"0644", 0o644}, {"10000", -1}, {"177777", -1}} {
+		var diags diag.Diagnostics
+		got := permBody(types.StringValue(c.perm), &diags)
+		if c.want < 0 {
+			if got != nil || !diags.HasError() {
+				t.Errorf("node body perm %q: %v, %v; want a refusal", c.perm, got, diags)
+			}
+		} else if got == nil || *got != c.want || diags.HasError() {
+			t.Errorf("node body perm %q: %v, %v; want %o", c.perm, got, diags, c.want)
+		}
+		diags = nil
+		bits := permBits("run.sh", c.perm, &diags)
+		if c.want < 0 {
+			if bits != nil || !diags.HasError() {
+				t.Errorf("folder body perm %q: %v, %v; want a refusal", c.perm, bits, diags)
+			}
+		} else if bits == nil || int64(*bits) != c.want || diags.HasError() {
+			t.Errorf("folder body perm %q: %v, %v; want %o", c.perm, bits, diags, c.want)
+		}
+	}
+}
+
+// TestChosenOnboardingKey checks a chosen onboarding `private_key`
+// plans only in a form Core takes (D2): PKCS#8 of an Ed25519 key (PEM,
+// or base64 DER, surrounding whitespace ignored) or exactly 32 raw
+// bytes used as given, like the `O_..._O` keys Cicada generates. A
+// shorter raw value is zero padded into the seed (a guessable key), a
+// value reading as a key file's path would be taken as the key its text
+// makes, and the rest is no key: each is refused at plan time, as Core
+// refuses it (400), and the refusal never repeats the value.
+func TestChosenOnboardingKey(t *testing.T) {
+	generated := "O_" + strings.Repeat("a1B2", 7) + "_O"
+	for _, c := range []struct {
+		name, key string
+		ok        bool
+	}{
+		{"generated form", generated, true},
+		{"32 raw bytes, not ASCII", strings.Repeat("é", 16), true},
+		{"random base64 starting with a slash", "/9Kq3vXbN2pL8wR4tY6uI0oE5aS7dF1g", true},
+		{"pkcs8 base64 der", testSigningKey, true},
+		{"pkcs8 base64 der read with file()", testSigningKey + "\n", true},
+		{"pkcs8 pem", testSigningKeyPem, true},
+		{"a word", "prod", false},
+		{"short raw key", "O_mine_O", false},
+		{"31 raw bytes", generated[:31], false},
+		{"33 raw bytes", generated + "x", false},
+		{"32 raw bytes read with file()", generated + "\n", false},
+		{"all zero", strings.Repeat("\x00", 32), false},
+		{"absolute path", "/run/secrets/cicada-onboarding-k", false},
+		{"long absolute path", "/run/secrets/cicada/onboarding-key-production", false},
+		{"file prefix", "File:/run/secrets/onboarding", false},
+		{"relative path", "./onboarding-key", false},
+		{"home path", "~/keys/onboarding", false},
+		{"drive path", `C:\keys\onboarding`, false},
+		{"key file name", "onboarding-production-device.key", false},
+		{"public key", testPublicKey, false},
+		{"public key pem", testPublicKeyPem, false},
+		{"x25519 key", testX25519SigningKey, false},
+		{"x25519 key pem", testX25519SigningKeyPem, false},
+		{"truncated pkcs8", testSigningKey[:40], false},
+		{"not a key", "this is a long passphrase which is no key at all", false},
+	} {
+		errs := validateConfig(t, "cicada_onboarding_key", &onboardingKeyResource{},
+			map[string]tftypes.Value{"name": tfString("k"), "private_key": tfString(c.key)})
+		if (len(errs) == 0) != c.ok {
+			t.Errorf("%s: errors %v, want ok = %v", c.name, errs, c.ok)
+		}
+		for _, e := range errs {
+			if trimmed := strings.TrimSpace(c.key); len(trimmed) > 3 && strings.Contains(e, trimmed) {
+				t.Errorf("%s: the refusal repeats the key: %s", c.name, e)
+			}
+		}
+	}
+	// A key only known at apply is checked then.
+	if errs := validateConfig(t, "cicada_onboarding_key", &onboardingKeyResource{},
+		map[string]tftypes.Value{"name": tfString("k"), "private_key": tfUnknownString()}); len(errs) > 0 {
+		t.Errorf("unknown key: %v", errs)
+	}
 }

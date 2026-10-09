@@ -668,6 +668,14 @@ func (d *encryptionKeyDataSource) Read(ctx context.Context, req datasource.ReadR
 // ---------------------------------------------------------------------------
 // cicada_key_provider
 
+// The descriptions of the Vault settings the secret and key provider
+// data sources report (see vaultSettingAttributes).
+const (
+	vaultNamespaceData    = "`Vault` kind only: the Vault namespace (`X-Vault-Namespace`), null for the root namespace."
+	vaultKvMountData      = "`Vault` kind only: the path the KV v2 secrets engine is mounted at, null when the first segment of each KV path names the mount."
+	vaultApproleMountData = "`Vault` kind only: the path the AppRole auth method is mounted at, null for `auth/approle`."
+)
+
 type keyProviderDataSource struct{ baseDataSource }
 
 func newKeyProviderDataSource() datasource.DataSource { return &keyProviderDataSource{} }
@@ -685,6 +693,9 @@ type keyProviderDataSourceModel struct {
 	TokenPath          types.String `tfsdk:"token_path"`
 	CertificatePath    types.String `tfsdk:"certificate_path"`
 	CertificateKeyPath types.String `tfsdk:"certificate_key_path"`
+	Namespace          types.String `tfsdk:"namespace"`
+	KvMount            types.String `tfsdk:"kv_mount"`
+	ApproleMount       types.String `tfsdk:"approle_mount"`
 	CreatedAt          types.String `tfsdk:"created_at"`
 	UpdatedAt          types.String `tfsdk:"updated_at"`
 }
@@ -709,6 +720,9 @@ func (d *keyProviderDataSource) Schema(_ context.Context, _ datasource.SchemaReq
 			"token_path":           computedString("Path to the credential file on the Cicada Core host, when no inline credential is stored."),
 			"certificate_path":     computedString("`OvhKms` kind only: path to the mTLS access certificate PEM file on the Cicada Core host."),
 			"certificate_key_path": computedString("`OvhKms` kind only: path to the mTLS access certificate's private key PEM file on the Cicada Core host."),
+			"namespace":            computedString(vaultNamespaceData),
+			"kv_mount":             computedString(vaultKvMountData),
+			"approle_mount":        computedString(vaultApproleMountData),
 			"created_at":           computedString("Creation time (ISO 8601)."),
 			"updated_at":           computedString("Last update time (ISO 8601)."),
 		},
@@ -743,6 +757,9 @@ func (d *keyProviderDataSource) Read(ctx context.Context, req datasource.ReadReq
 	m.TokenPath = types.StringPointerValue(provider.TokenPath)
 	m.CertificatePath = types.StringPointerValue(provider.CertificatePath)
 	m.CertificateKeyPath = types.StringPointerValue(provider.CertificateKeyPath)
+	m.Namespace = types.StringPointerValue(provider.Namespace)
+	m.KvMount = types.StringPointerValue(provider.KvMount)
+	m.ApproleMount = types.StringPointerValue(provider.ApproleMount)
 	m.CreatedAt = types.StringValue(provider.CreatedAt)
 	m.UpdatedAt = types.StringValue(provider.UpdatedAt)
 	res.Diagnostics.Append(res.State.Set(ctx, &m)...)
@@ -766,6 +783,9 @@ type secretProviderDataSourceModel struct {
 	EncryptionKey types.String `tfsdk:"encryption_key"`
 	TokenPath     types.String `tfsdk:"token_path"`
 	CacheTtlSecs  types.Int64  `tfsdk:"cache_ttl_secs"`
+	Namespace     types.String `tfsdk:"namespace"`
+	KvMount       types.String `tfsdk:"kv_mount"`
+	ApproleMount  types.String `tfsdk:"approle_mount"`
 	CreatedAt     types.String `tfsdk:"created_at"`
 	UpdatedAt     types.String `tfsdk:"updated_at"`
 }
@@ -788,6 +808,9 @@ func (d *secretProviderDataSource) Schema(_ context.Context, _ datasource.Schema
 			"encryption_key": computedString("The encryption key the inline credential is encrypted under, when one is stored."),
 			"token_path":     computedString("Path to the credential file on the Cicada Core host, when no inline credential is stored."),
 			"cache_ttl_secs": computedInt64("How long fetched values are served from the Cicada Core memory cache, in seconds."),
+			"namespace":      computedString(vaultNamespaceData),
+			"kv_mount":       computedString(vaultKvMountData),
+			"approle_mount":  computedString(vaultApproleMountData),
 			"created_at":     computedString("Creation time (ISO 8601)."),
 			"updated_at":     computedString("Last update time (ISO 8601)."),
 		},
@@ -820,6 +843,9 @@ func (d *secretProviderDataSource) Read(ctx context.Context, req datasource.Read
 	m.EncryptionKey = types.StringPointerValue(provider.EncryptionKey)
 	m.TokenPath = types.StringPointerValue(provider.TokenPath)
 	m.CacheTtlSecs = types.Int64Value(provider.CacheTtlSecs)
+	m.Namespace = types.StringPointerValue(provider.Namespace)
+	m.KvMount = types.StringPointerValue(provider.KvMount)
+	m.ApproleMount = types.StringPointerValue(provider.ApproleMount)
 	m.CreatedAt = types.StringValue(provider.CreatedAt)
 	m.UpdatedAt = types.StringValue(provider.UpdatedAt)
 	res.Diagnostics.Append(res.State.Set(ctx, &m)...)

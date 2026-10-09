@@ -7,11 +7,13 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/setdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
@@ -33,20 +35,70 @@ func newUserResource() resource.Resource { return &userResource{} }
 type userResource struct{ baseResource }
 
 type userModel struct {
-	Id            types.String `tfsdk:"id"`
-	Username      types.String `tfsdk:"username"`
-	Password      types.String `tfsdk:"password"`
-	Avatar        types.String `tfsdk:"avatar"`
-	Enabled       types.Bool   `tfsdk:"enabled"`
-	Groups        types.Set    `tfsdk:"groups"`
-	Admin         types.Bool   `tfsdk:"admin"`
-	SuperAdmin    types.Bool   `tfsdk:"super_admin"`
-	CidrWhitelist types.Set    `tfsdk:"cidr_whitelist"`
-	CreatedAt     types.String `tfsdk:"created_at"`
-	UpdatedAt     types.String `tfsdk:"updated_at"`
+	Id       types.String `tfsdk:"id"`
+	Username types.String `tfsdk:"username"`
+	Password types.String `tfsdk:"password"`
+	// The write-only twin of `password` (see secretInput).
+	PasswordWo        types.String `tfsdk:"password_wo"`
+	PasswordWoVersion types.Int64  `tfsdk:"password_wo_version"`
+	Avatar            types.String `tfsdk:"avatar"`
+	Enabled           types.Bool   `tfsdk:"enabled"`
+	Groups            types.Set    `tfsdk:"groups"`
+	Admin             types.Bool   `tfsdk:"admin"`
+	SuperAdmin        types.Bool   `tfsdk:"super_admin"`
+	CidrWhitelist     types.Set    `tfsdk:"cidr_whitelist"`
+	CreatedAt         types.String `tfsdk:"created_at"`
+	UpdatedAt         types.String `tfsdk:"updated_at"`
 }
 
-// fromApi maps the entity. `password` is write only and kept from state.
+// passwordInput is the initial password, in either form.
+func (m *userModel) passwordInput() secretInput {
+	return secretInput{"password", m.Password, m.PasswordWo, m.PasswordWoVersion}
+}
+
+func (m *userModel) writeOnly() map[string]*types.String {
+	return map[string]*types.String{"password_wo": &m.PasswordWo}
+}
+
+// passwordVersionReplaces reports whether a planned `password_wo_version`
+// replaces the user: it moves from one version to another (both set),
+// a deliberate new password, which only a new user can take (no
+// request sets another user's password). Setting one where state holds
+// none (the switch from `password`, an imported user, a user created
+// without a password) or removing it keeps the user: replacing deletes
+// the account with its keys, tokens, 2FA enrollment and external
+// logins, for a value the provider cannot compare.
+func passwordVersionReplaces(prior, planned types.Int64) bool {
+	return !prior.IsNull() && !planned.IsNull() && !planned.Equal(prior)
+}
+
+// The write-only twin of the password (see writeOnlyTwin), whose version
+// replaces the user when it moves from one version to another.
+var userPasswordWo, userPasswordWoVersion = func() (schema.StringAttribute, schema.Int64Attribute) {
+	twin, version := writeOnlyTwin("password", "it is only sent when Cicada creates the user (no request sets "+
+		"another user's password), and checked at plan time like `password` whenever the plan creates the user")
+	version.MarkdownDescription = "The version of `password_wo`, set with it and kept in the state in its place. " +
+		"The password is only set at creation, so changing the version from one value to another replaces the " +
+		"user (a delete: its keys, tokens, 2FA enrollment and external logins go with it) to set the new " +
+		"password, while setting it on an existing user (eg. moving `password` to `password_wo`, or after an " +
+		"import; the plan warns) or removing it keeps the user and its stored password. A new value under the " +
+		"same version is not applied."
+	version.PlanModifiers = []planmodifier.Int64{int64planmodifier.RequiresReplaceIf(
+		func(_ context.Context, req planmodifier.Int64Request, res *int64planmodifier.RequiresReplaceIfFuncResponse) {
+			res.RequiresReplace = passwordVersionReplaces(req.StateValue, req.ConfigValue)
+		},
+		passwordVersionReplacesDescription, passwordVersionReplacesDescription,
+	)}
+	return twin, version
+}()
+
+// passwordVersionReplacesDescription describes the plan modifier of
+// `password_wo_version` (TestUserReplaceAttributes finds it by it).
+const passwordVersionReplacesDescription = "Replaces the user when the configured version moves from one " +
+	"version to another."
+
+// fromApi maps the entity. `password` (or its twin) is never returned:
+// the model keeps the configured value (state's on a refresh).
 func (m *userModel) fromApi(ctx context.Context, u *client.User, diags *diag.Diagnostics) {
 	m.Id = types.StringValue(u.Id)
 	m.Username = types.StringValue(u.Username)
@@ -69,8 +121,10 @@ func (r *userResource) Schema(_ context.Context, _ resource.SchemaRequest, res *
 		MarkdownDescription: "A local Cicada user. Users get access to filesystems and secrets through " +
 			"their groups (the access of the groups' policies, and read access to the environment and the " +
 			"filesystem named like each group), or through `admin`.\n\n" +
-			"The password can only be set at creation: changing it replaces the user. " +
-			"Users change their own password from the profile page.\n\n" +
+			"The password can only be set at creation: a configured different password replaces the " +
+			"user, while removing `password` from the configuration keeps the stored one. `password_wo` " +
+			"keeps the password out of the Terraform state, its version replacing the user when it moves " +
+			"from one version to another. Users change their own password from the profile page.\n\n" +
 			"The user of a workload identity rule (see `cicada_trusted_issuer`) cannot be imported: " +
 			"the rule's first token exchange creates it, removing the rule deletes it, and its groups, " +
 			"admin flag and enabled state follow the rule and its issuer.",
@@ -89,11 +143,22 @@ func (r *userResource) Schema(_ context.Context, _ resource.SchemaRequest, res *
 				MarkdownDescription: "Initial password: 8 characters up to 72 bytes (bcrypt ignores anything " +
 					"past 72 bytes, so Cicada refuses longer passwords; characters outside of ASCII take 2 to 4 " +
 					"bytes each). Checked at plan time whenever the plan creates the user. Without one, the " +
-					"user can only log in through an external provider.",
-				Optional:      true,
-				Sensitive:     true,
-				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
+					"user cannot log in: no request sets another user's password, and a login through an " +
+					"external provider never adopts an existing user (it signs up a user of its own). Only " +
+					"sent at creation: a configured different value replaces the user, while removing it from " +
+					"the configuration keeps the stored password and the user, only dropping it from state. " +
+					"Never read back from the API, but kept in the state (sensitive, in plain text in the state " +
+					"file): `password_wo` keeps it out. At most one of `password` / `password_wo`.",
+				Optional:  true,
+				Sensitive: true,
+				// IfConfigured: a removed password plans null, which
+				// RequiresReplace would take for a change, replacing (so
+				// deleting) the user over a value the API never reads back.
+				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplaceIfConfigured()},
+				Validators:    []validator.String{stringvalidator.ConflictsWith(path.MatchRoot("password_wo"))},
 			},
+			"password_wo":         userPasswordWo,
+			"password_wo_version": userPasswordWoVersion,
 			"avatar": schema.StringAttribute{
 				MarkdownDescription: "Avatar image URL. Cannot be changed after creation: a configured different " +
 					"value replaces the user, while leaving it out keeps the stored one (eg. the avatar an " +
@@ -165,7 +230,8 @@ const (
 )
 
 // passwordProblem is why the API would refuse password, or "". An
-// empty password is no password (the user logs in externally).
+// empty password is no password: Core creates the user without one,
+// and such a user cannot log in (see the `password` description).
 func passwordProblem(password string) string {
 	switch {
 	case password == "":
@@ -187,28 +253,37 @@ func passwordProblem(password string) string {
 
 // userCreatePlanned reports whether applying the plan sends a
 // CreateUser, with the password: a create, or a replacement through
-// the attributes planned with RequiresReplace (`password`, `avatar`;
-// TestUserReplaceAttributes keeps the two lists in step). An unknown
-// value may change, so it counts.
+// the attributes planned with RequiresReplaceIfConfigured (`password`,
+// `avatar`), which replace the user for a configured value differing
+// from state, or through `password_wo_version` moving from one version
+// to another (passwordVersionReplaces; TestUserReplaceAttributes keeps
+// the lists in step). A removed password plans null and keeps the
+// user; an omitted avatar plans the stored one. An unknown value may
+// change, so it counts.
 func userCreatePlanned(plan userModel, state *userModel) bool {
-	return state == nil || !plan.Password.Equal(state.Password) || !plan.Avatar.Equal(state.Avatar)
+	return state == nil || !plan.Password.IsNull() && !plan.Password.Equal(state.Password) ||
+		passwordVersionReplaces(state.PasswordWoVersion, plan.PasswordWoVersion) || !plan.Avatar.Equal(state.Avatar)
 }
 
-// ModifyPlan refuses at plan time a password the API would refuse,
-// whenever the apply would send it: a failed replacement would
-// otherwise delete the user first. A user the plan keeps is left
-// alone whatever its password, so a config holding a password stored
-// before the 72 byte limit (which still logs in) keeps planning. A
-// replacement forced with -replace or a taint is covered too:
-// Terraform plans its create half again with a null prior state,
-// which this sees as a create.
+// ModifyPlan refuses at plan time a password the API would refuse, in
+// either form (`password_wo` read from the configuration), whenever the
+// apply would send it: a failed replacement would otherwise delete the
+// user first. A user the plan keeps is left alone whatever its
+// password, so a config holding a password stored before the 72 byte
+// limit (which still logs in) keeps planning. A replacement forced with
+// -replace or a taint is covered too: Terraform plans its create half
+// again with a null prior state, which this sees as a create. A
+// `password_wo_version` set on a user the plan keeps is not applied
+// (passwordVersionReplaces): the plan warns, rather than let it read as
+// a new password.
 func (r *userResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, res *resource.ModifyPlanResponse) {
 	if req.Plan.Raw.IsNull() {
 		return
 	}
 	var plan userModel
 	res.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
-	if res.Diagnostics.HasError() || plan.Password.IsNull() || plan.Password.IsUnknown() {
+	configuredWriteOnly(ctx, req.Config, plan.writeOnly(), &res.Diagnostics)
+	if res.Diagnostics.HasError() {
 		return
 	}
 	var state *userModel
@@ -219,23 +294,34 @@ func (r *userResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRe
 			return
 		}
 	}
-	if !userCreatePlanned(plan, state) {
+	create := userCreatePlanned(plan, state)
+	if state != nil && !create && state.PasswordWoVersion.IsNull() && !plan.PasswordWoVersion.IsNull() {
+		res.Diagnostics.AddAttributeWarning(path.Root("password_wo"), "The user keeps its password",
+			"`password_wo` is only sent when Cicada creates the user, and no request sets another user's password: "+
+				"user "+state.Username.ValueString()+" keeps the password it has (none, if it was created without "+
+				"one), and the apply records `password_wo_version` only. To give it the configured password, change `password_wo_version` "+
+				"again later, which replaces the user (a delete: its keys, tokens, 2FA enrollment and external logins "+
+				"go with it).")
+	}
+	password, attribute := plan.passwordInput().configured()
+	if !create || password.IsNull() || password.IsUnknown() {
 		return
 	}
-	if problem := passwordProblem(plan.Password.ValueString()); problem != "" {
-		res.Diagnostics.AddAttributeError(path.Root("password"), "Invalid password", problem)
+	if problem := passwordProblem(password.ValueString()); problem != "" {
+		res.Diagnostics.AddAttributeError(path.Root(attribute), "Invalid password", problem)
 	}
 }
 
 func (r *userResource) Create(ctx context.Context, req resource.CreateRequest, res *resource.CreateResponse) {
 	var plan userModel
 	res.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	configuredWriteOnly(ctx, req.Config, plan.writeOnly(), &res.Diagnostics)
 	if res.Diagnostics.HasError() {
 		return
 	}
 	body := map[string]any{
 		"username":       plan.Username.ValueString(),
-		"password":       optString(plan.Password),
+		"password":       plan.passwordInput().send(),
 		"avatar":         optString(plan.Avatar),
 		"enabled":        plan.Enabled.ValueBool(),
 		"groups":         stringSetToSlice(ctx, plan.Groups, &res.Diagnostics),
@@ -243,6 +329,7 @@ func (r *userResource) Create(ctx context.Context, req resource.CreateRequest, r
 		"super_admin":    optBool(plan.SuperAdmin),
 		"cidr_whitelist": stringSetToSlice(ctx, plan.CidrWhitelist, &res.Diagnostics),
 	}
+	forgetWriteOnly(plan.writeOnly())
 	if res.Diagnostics.HasError() {
 		return
 	}
@@ -313,8 +400,13 @@ func (r *userResource) Update(ctx context.Context, req resource.UpdateRequest, r
 				"rest, and %q is the user this provider authenticates as. Change them with another admin's key, or "+
 				"configure the stored value.", strings.Join(dropped, " / "), user.Username))
 	}
+	// An update never sends the password: the plan holds the configured
+	// `password`, the one state already has, or null for a password
+	// removed from the configuration (the stored one stays, only state
+	// drops it), and `password_wo_version` likewise (the plan never
+	// holds `password_wo`). A different configured password, or a new
+	// version, replaced the user instead.
 	plan.fromApi(ctx, &user, &res.Diagnostics)
-	plan.Password = state.Password
 	res.Diagnostics.Append(res.State.Set(ctx, &plan)...)
 }
 

@@ -245,7 +245,10 @@ func fillNullCollections(v reflect.Value) {
 	}
 }
 
-// stateOf / planOf build a resource's state / plan from a model.
+// stateOf / planOf build a resource's state / plan from a model. Like
+// Terraform's, they never hold a write-only attribute's value (see
+// withoutWriteOnly): a model's `<attr>_wo` reaches the provider through
+// configOfModel only.
 func stateOf[M any](t *testing.T, s rschema.Schema, model M) tfsdk.State {
 	t.Helper()
 	model = withNullCollections(model)
@@ -253,27 +256,64 @@ func stateOf[M any](t *testing.T, s rschema.Schema, model M) tfsdk.State {
 	if diags := state.Set(context.Background(), &model); diags.HasError() {
 		t.Fatal(diags)
 	}
+	state.Raw = withoutWriteOnly(t, s, state.Raw)
 	return state
 }
 
 func planOf[M any](t *testing.T, s rschema.Schema, model M) tfsdk.Plan {
+	t.Helper()
+	plan := tfsdk.Plan{Schema: s, Raw: withoutWriteOnly(t, s, configOfModel(t, s, model).Raw)}
+	return plan
+}
+
+// configOfModel is the configuration a planned model stands for, as
+// Create / Update receive it: every value as the model holds it, the
+// write-only attributes' included (Terraform hands those to the
+// provider in the configuration only). The computed values are there
+// too, which Create / Update never read from the configuration.
+func configOfModel[M any](t *testing.T, s rschema.Schema, model M) tfsdk.Config {
 	t.Helper()
 	model = withNullCollections(model)
 	plan := tfsdk.Plan{Schema: s}
 	if diags := plan.Set(context.Background(), &model); diags.HasError() {
 		t.Fatal(diags)
 	}
-	return plan
+	return tfsdk.Config{Schema: s, Raw: plan.Raw}
+}
+
+// withoutWriteOnly is raw with every write-only attribute of s null,
+// as Terraform keeps their values out of plans and states (the
+// framework nulls them in what a provider returns, too).
+func withoutWriteOnly(t *testing.T, s rschema.Schema, raw tftypes.Value) tftypes.Value {
+	t.Helper()
+	out, err := tftypes.Transform(raw, func(p *tftypes.AttributePath, v tftypes.Value) (tftypes.Value, error) {
+		if steps := p.Steps(); len(steps) == 1 {
+			if name, ok := steps[0].(tftypes.AttributeName); ok {
+				if a, ok := s.Attributes[string(name)]; ok && a.IsWriteOnly() {
+					return tftypes.NewValue(v.Type(), nil), nil
+				}
+			}
+		}
+		return v, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
 }
 
 // runUpdate applies r's Update from prior to planned, returning the
-// state it set (when it set one) and its diagnostics.
+// state it set (when it set one) and its diagnostics. The planned
+// model's write-only values travel in the configuration, as they do
+// from Terraform.
 func runUpdate[M any](t *testing.T, r resource.Resource, prior, planned M) (M, diag.Diagnostics) {
 	t.Helper()
 	ctx := context.Background()
 	s := resourceSchemaOf(t, r)
 	res := resource.UpdateResponse{State: tfsdk.State{Schema: s}}
-	r.Update(ctx, resource.UpdateRequest{Plan: planOf(t, s, planned), State: stateOf(t, s, prior)}, &res)
+	r.Update(ctx, resource.UpdateRequest{
+		Config: configOfModel(t, s, planned), Plan: planOf(t, s, planned), State: stateOf(t, s, prior),
+	}, &res)
 	var out M
 	if !res.State.Raw.IsNull() {
 		if diags := res.State.Get(ctx, &out); diags.HasError() {
@@ -284,13 +324,14 @@ func runUpdate[M any](t *testing.T, r resource.Resource, prior, planned M) (M, d
 }
 
 // runCreate applies r's Create for planned, returning the state it set
-// (when it set one) and its diagnostics.
+// (when it set one) and its diagnostics; the write-only values travel
+// in the configuration, as for runUpdate.
 func runCreate[M any](t *testing.T, r resource.Resource, planned M) (M, bool, diag.Diagnostics) {
 	t.Helper()
 	ctx := context.Background()
 	s := resourceSchemaOf(t, r)
 	res := resource.CreateResponse{State: tfsdk.State{Schema: s, Raw: tftypes.NewValue(s.Type().TerraformType(ctx), nil)}}
-	r.Create(ctx, resource.CreateRequest{Plan: planOf(t, s, planned)}, &res)
+	r.Create(ctx, resource.CreateRequest{Config: configOfModel(t, s, planned), Plan: planOf(t, s, planned)}, &res)
 	var out M
 	stored := !res.State.Raw.IsNull()
 	if stored {

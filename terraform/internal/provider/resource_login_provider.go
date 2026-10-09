@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/setvalidator"
@@ -70,11 +71,29 @@ type loginProviderRecordModel struct {
 type loginProviderModel struct {
 	loginProviderRecordModel
 	ClientSecret types.String `tfsdk:"client_secret"`
+	// The write-only twin of `client_secret` (see secretInput).
+	ClientSecretWo        types.String `tfsdk:"client_secret_wo"`
+	ClientSecretWoVersion types.Int64  `tfsdk:"client_secret_wo_version"`
 }
 
+// clientSecretInput is the client secret, in either form.
+func (m *loginProviderModel) clientSecretInput() secretInput {
+	return secretInput{"client_secret", m.ClientSecret, m.ClientSecretWo, m.ClientSecretWoVersion}
+}
+
+func (m *loginProviderModel) writeOnly() map[string]*types.String {
+	return map[string]*types.String{"client_secret_wo": &m.ClientSecretWo}
+}
+
+// The write-only twin of the client secret (see writeOnlyTwin).
+var loginProviderClientSecretWo, loginProviderClientSecretWoVersion = writeOnlyTwin("client_secret",
+	"Cicada stores it as it stores `client_secret`, and an update sends it when the version changes (or on a "+
+		"switch between `client_secret` and `client_secret_wo`) or with a new `provider_url`, and never otherwise; "+
+		"removing it (with its version) clears the stored secret, as removing `client_secret` does")
+
 // fromApi maps Cicada's record of the provider. `enabled` is the
-// configured flag. The resource's `client_secret` is never returned
-// by the API, so it is kept from config / state.
+// configured flag. The resource's `client_secret` (or its twin) is
+// never returned by the API, so it is kept from config / state.
 func (m *loginProviderRecordModel) fromApi(ctx context.Context, p *client.LoginProvider, diags *diag.Diagnostics) {
 	if p.Config == nil {
 		diags.AddError("Login provider configuration withheld",
@@ -123,7 +142,8 @@ func (r *loginProviderResource) Schema(_ context.Context, _ resource.SchemaReque
 			"`slug`, derived from the name unless set; `redirect_uri` is the callback URI to register at " +
 			"the provider. The client secret is stored encrypted under the app key (see " +
 			"`cicada_encryption_key`'s `app`; never a fallback key, so a secret is refused with 409 until " +
-			"an app key is chosen) and never read back. Only `kind` forces a replacement. " +
+			"an app key is chosen) and never read back; `client_secret_wo` keeps it out of the Terraform state " +
+			"too. Only `kind` forces a replacement. " +
 			"Destroying deletes the provider and every user's link to it, so users whose only login it " +
 			"was can no longer log in.",
 		Attributes: map[string]schema.Attribute{
@@ -165,7 +185,7 @@ func (r *loginProviderResource) Schema(_ context.Context, _ resource.SchemaReque
 			},
 			"enabled": schema.BoolAttribute{
 				MarkdownDescription: "Whether users can log in with the provider. Defaults to `true`. " +
-					"`Github` / `Google` providers need a `client_secret` to be enabled.",
+					"`Github` / `Google` providers need a `client_secret` (or `client_secret_wo`) to be enabled.",
 				Optional: true,
 				Computed: true,
 				Default:  booldefault.StaticBool(true),
@@ -184,11 +204,22 @@ func (r *loginProviderResource) Schema(_ context.Context, _ resource.SchemaReque
 			},
 			"client_secret": schema.StringAttribute{
 				MarkdownDescription: "The client secret, stored on the Cicada database encrypted under " +
-					"the app key (`encryption_key`). Write-only: never read back from the API. Optional for " +
-					"`Oidc` providers using PKCE only; removing it from the config clears the stored secret.",
-				Optional:  true,
-				Sensitive: true,
+					"the app key (`encryption_key`). Never read back from the API, but kept in the state " +
+					"(sensitive, in plain text in the state file): `client_secret_wo` keeps it out. At most one of " +
+					"`client_secret` / `client_secret_wo`. Optional for " +
+					"`Oidc` providers using PKCE only. Removing it from the config clears the stored secret, " +
+					"while a secret Terraform never held (an imported provider's, or one entered on the " +
+					"provider's page while the config sets none) is kept. " +
+					"An update sends it only when it changes, or with a new `provider_url` (which needs the " +
+					"secret again), so a secret rotated outside Terraform (on the provider's page) is not " +
+					"reverted by unrelated updates; while Cicada cannot decrypt the stored secret (its " +
+					"encryption key unavailable), it refuses an update keeping it (409).",
+				Optional:   true,
+				Sensitive:  true,
+				Validators: []validator.String{stringvalidator.ConflictsWith(path.MatchRoot("client_secret_wo"))},
 			},
+			"client_secret_wo":         loginProviderClientSecretWo,
+			"client_secret_wo_version": loginProviderClientSecretWoVersion,
 			"provider_url": schema.StringAttribute{
 				MarkdownDescription: "`Oidc` kind (required): the issuer address, as reachable from the " +
 					"Cicada Core server. It must serve `/.well-known/openid-configuration`. A change keeps " +
@@ -310,16 +341,22 @@ func (r *loginProviderResource) Schema(_ context.Context, _ resource.SchemaReque
 }
 
 // clientSecretKeyModifier plans the computed `encryption_key` as null
-// when no client secret is planned (none is stored, or the stored one
-// is cleared). Otherwise the framework's plan stands: the state value
-// while the provider is unchanged, unknown on any update. Every update
-// re-sends the secret, and the server seals a changed one (or one
-// whose stored copy no longer decrypts) under the app key, which may
-// not be the key it rested under.
+// when the apply leaves no client secret stored: none is configured,
+// and either state held one (the config dropped it, so the update
+// clears it: clearClientSecret) or none is stored (a null key in
+// state). Otherwise the framework's plan stands: the state value while
+// the provider is unchanged, unknown on any update. That includes a
+// secret stored without Terraform holding it (an imported provider's,
+// or one entered on the provider's page while the config sets none),
+// which an update keeps: nulling the key for it planned a change on
+// every plan which no apply made. An update sending the secret
+// (clientSecretToSend) has the server seal a changed one under the app
+// key, which may not be the key it rested under, and choosing another
+// app key in the same apply moves the stored secret onto that key.
 type clientSecretKeyModifier struct{}
 
 func (clientSecretKeyModifier) Description(context.Context) string {
-	return "Null without a client secret, else set by the server (the app key)."
+	return "Null when no client secret stays stored, else set by the server (the app key)."
 }
 
 func (m clientSecretKeyModifier) MarkdownDescription(ctx context.Context) string {
@@ -327,9 +364,18 @@ func (m clientSecretKeyModifier) MarkdownDescription(ctx context.Context) string
 }
 
 func (clientSecretKeyModifier) PlanModifyString(ctx context.Context, req planmodifier.StringRequest, res *planmodifier.StringResponse) {
-	var secret types.String
-	res.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("client_secret"), &secret)...)
-	if !res.Diagnostics.HasError() && secret.IsNull() {
+	// Either form, the twin by its version (a plan or a state never
+	// holds the twin); held stays unset at creation, which has no
+	// state.
+	planned := secretInputOf(ctx, req.Plan, "client_secret", &res.Diagnostics)
+	var held secretInput
+	if !req.State.Raw.IsNull() {
+		held = secretInputOf(ctx, req.State, "client_secret", &res.Diagnostics)
+	}
+	if res.Diagnostics.HasError() || planned.set() {
+		return
+	}
+	if clearClientSecret(planned, held) || req.StateValue.IsNull() {
 		res.PlanValue = types.StringNull()
 	}
 }
@@ -361,9 +407,9 @@ func validateLoginProvider(m *loginProviderModel, diags *diag.Diagnostics) {
 		// `enabled` defaults to true, and the raw config ValidateConfig
 		// sees holds an omitted attribute as null, not the default.
 		enabled := m.Enabled.IsNull() || !m.Enabled.IsUnknown() && m.Enabled.ValueBool()
-		if enabled && !m.ClientSecret.IsUnknown() && m.ClientSecret.IsNull() {
+		if enabled && !m.clientSecretInput().set() {
 			diags.AddAttributeError(path.Root("client_secret"), "Missing client secret",
-				"`"+m.Kind.ValueString()+"` providers need a `client_secret` to be enabled.")
+				"`"+m.Kind.ValueString()+"` providers need a `client_secret` (or `client_secret_wo`) to be enabled.")
 		}
 		if m.Kind.ValueString() == "Github" && m.TokenExchangeEnabled.ValueBool() {
 			diags.AddAttributeError(path.Root("token_exchange_enabled"), "Token exchange is not available for Github providers",
@@ -426,11 +472,35 @@ func providerBody(ctx context.Context, m *loginProviderModel, secret string, dia
 	}
 }
 
-// clearClientSecret: a secret in state which the plan no longer has
-// is cleared server side (an empty secret would keep it).
-func clearClientSecret(plan, state types.String) bool {
-	return plan.IsNull() && !state.IsNull()
+// clearClientSecret: a secret in state (in either form) which the plan
+// no longer has is cleared server side (an empty secret would keep
+// it).
+func clearClientSecret(plan, state secretInput) bool {
+	return !plan.set() && state.set()
 }
+
+// clientSecretToSend is the client secret an update sends: the
+// configured one when it differs from state (a new secret, a new twin
+// version, a switch between the forms, or the first update after an
+// import, which state holds none of) or when the OIDC `provider_url`
+// changes, which the auth api accepts only with the secret entered
+// again (so a stored secret never reaches another issuer); otherwise
+// "", which keeps the stored secret. Core never returns the secret, so
+// one rotated outside Terraform (on the provider's page) shows no
+// drift: re-sending the configured one on every update would revert it
+// with any unrelated change.
+func clientSecretToSend(plan, state *loginProviderModel) string {
+	secret := plan.clientSecretInput()
+	if !secret.set() || secret.equal(state.clientSecretInput()) && plan.ProviderUrl.Equal(state.ProviderUrl) {
+		return ""
+	}
+	return secret.configuredString()
+}
+
+// undecryptableClientSecret is part of Cicada Core's refusal (409) to
+// keep a stored client secret it cannot decrypt (its encryption key
+// unavailable) on an update which sends none.
+const undecryptableClientSecret = "cannot be decrypted right now"
 
 // loginProviderIdMatch matches a provider by its auth id or its
 // record id, either of which identifies it.
@@ -449,6 +519,7 @@ func (r *loginProviderResource) settle(ctx context.Context, plan *loginProviderM
 func (r *loginProviderResource) Create(ctx context.Context, req resource.CreateRequest, res *resource.CreateResponse) {
 	var plan loginProviderModel
 	res.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	configuredWriteOnly(ctx, req.Config, plan.writeOnly(), &res.Diagnostics)
 	if res.Diagnostics.HasError() {
 		return
 	}
@@ -456,7 +527,8 @@ func (r *loginProviderResource) Create(ctx context.Context, req resource.CreateR
 	if res.Diagnostics.HasError() {
 		return
 	}
-	body := providerBody(ctx, &plan, plan.ClientSecret.ValueString(), &res.Diagnostics)
+	body := providerBody(ctx, &plan, plan.clientSecretInput().configuredString(), &res.Diagnostics)
+	forgetWriteOnly(plan.writeOnly())
 	if res.Diagnostics.HasError() {
 		return
 	}
@@ -512,6 +584,7 @@ func (r *loginProviderResource) Update(ctx context.Context, req resource.UpdateR
 	var plan, state loginProviderModel
 	res.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
 	res.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	configuredWriteOnly(ctx, req.Config, plan.writeOnly(), &res.Diagnostics)
 	if res.Diagnostics.HasError() {
 		return
 	}
@@ -519,19 +592,27 @@ func (r *loginProviderResource) Update(ctx context.Context, req resource.UpdateR
 	if res.Diagnostics.HasError() {
 		return
 	}
-	// The planned secret is re-sent (the API keeps the stored one
-	// for an empty value), so a changed secret and a changed
-	// provider url (which the API only accepts with the secret
-	// entered again) both apply.
-	body := providerBody(ctx, &plan, plan.ClientSecret.ValueString(), &res.Diagnostics)
+	// The secret travels only when it (or its twin's version) changes,
+	// or with a new provider url (clientSecretToSend); an empty one
+	// keeps the stored secret.
+	secret := clientSecretToSend(&plan, &state)
+	body := providerBody(ctx, &plan, secret, &res.Diagnostics)
 	if res.Diagnostics.HasError() {
 		return
 	}
 	body["id"] = state.Id.ValueString()
-	body["clear_client_secret"] = clearClientSecret(plan.ClientSecret, state.ClientSecret)
+	body["clear_client_secret"] = clearClientSecret(plan.clientSecretInput(), state.clientSecretInput())
+	forgetWriteOnly(plan.writeOnly())
 	var item client.ExternalLoginProviderListItem
 	if err := r.client.Manage(ctx, "UpdateExternalLoginProvider", body, &item); err != nil {
-		res.Diagnostics.AddError("Failed to update login provider", err.Error())
+		detail := err.Error()
+		if secret == "" && strings.Contains(detail, undecryptableClientSecret) {
+			detail += "\n\nThe provider only sends `client_secret` when it changes (or `client_secret_wo_version` does, " +
+				"or with a new `provider_url`), so this update kept the stored secret, which Cicada cannot decrypt: make its " +
+				"encryption key available (eg. initialize a `Memory` key) and apply again, or enter the secret " +
+				"again on the provider's page in the UI."
+		}
+		res.Diagnostics.AddError("Failed to update login provider", detail)
 		return
 	}
 	r.settle(ctx, &plan, item.Provider.Id, &res.Diagnostics)

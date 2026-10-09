@@ -407,7 +407,7 @@ func TestCicadaAuthNeverEchoesTheCredential(t *testing.T) {
 	}
 	for _, c := range cases {
 		var diags diag.Diagnostics
-		validateCicadaAuth(c.credentialId, types.StringValue(c.credential), &diags)
+		validateCicadaAuth(c.credentialId, plainCredential(c.credential), &diags)
 		if !diags.HasError() {
 			t.Errorf("%q (credential_id %v) accepted", c.credential, c.credentialId)
 		}
@@ -421,6 +421,12 @@ func TestCicadaAuthNeverEchoesTheCredential(t *testing.T) {
 	}
 }
 
+// plainCredential is a provider credential configured as the plain
+// `credential` attribute.
+func plainCredential(value string) secretInput {
+	return secretInput{name: "credential", value: types.StringValue(value)}
+}
+
 // TestCicadaAuthSigningKey checks the credential of signing key mode is
 // what the provider's own `signing_key` takes, an Ed25519 private key,
 // and which refusal anything else gets: a key of another algorithm is
@@ -429,7 +435,7 @@ func TestCicadaAuthNeverEchoesTheCredential(t *testing.T) {
 func TestCicadaAuthSigningKey(t *testing.T) {
 	for name, c := range notSigningKeys(t) {
 		var diags diag.Diagnostics
-		validateCicadaAuth(types.StringNull(), types.StringValue(c[0]), &diags)
+		validateCicadaAuth(types.StringNull(), plainCredential(c[0]), &diags)
 		if !errorsContain(diags, c[1]) || diags.ErrorsCount() != 1 {
 			t.Errorf("%s: diagnostics = %v, want one saying %q", name, diags, c[1])
 		}
@@ -438,7 +444,7 @@ func TestCicadaAuthSigningKey(t *testing.T) {
 	oneLine := strings.ReplaceAll(testSigningKeyPem, "\n", "")
 	for _, credential := range []string{testSigningKey, testSigningKeyPem, " " + testSigningKey + "\n", oneLine} {
 		var diags diag.Diagnostics
-		validateCicadaAuth(types.StringNull(), types.StringValue(credential), &diags)
+		validateCicadaAuth(types.StringNull(), plainCredential(credential), &diags)
 		if diags.HasError() {
 			t.Errorf("an Ed25519 signing key refused: %v", diags)
 		}
@@ -450,7 +456,7 @@ func TestCicadaAuthSigningKey(t *testing.T) {
 	for _, space := range []string{"\u00a0", "\u2028", "\u000b", "\u3000"} {
 		var diags diag.Diagnostics
 		credential := testSigningKey[:half] + space + testSigningKey[half:]
-		validateCicadaAuth(types.StringNull(), types.StringValue(credential), &diags)
+		validateCicadaAuth(types.StringNull(), plainCredential(credential), &diags)
 		if !diags.HasError() {
 			t.Errorf("a signing key with %q in it accepted", space)
 		}
@@ -458,7 +464,7 @@ func TestCicadaAuthSigningKey(t *testing.T) {
 	for _, space := range []string{" ", "\t", "\n", "\r\n", "\f"} {
 		var diags diag.Diagnostics
 		credential := testSigningKey[:half] + space + testSigningKey[half:]
-		validateCicadaAuth(types.StringNull(), types.StringValue(credential), &diags)
+		validateCicadaAuth(types.StringNull(), plainCredential(credential), &diags)
 		if diags.HasError() {
 			t.Errorf("a signing key with %q in it refused: %v", space, diags)
 		}
@@ -805,11 +811,19 @@ func TestNormalizedValueValidators(t *testing.T) {
 func TestNormalizedAttributesAreGuarded(t *testing.T) {
 	ctx := context.Background()
 	space, emptyOk, endpoint, envId := noSurroundingSpace, emptyOrNoSurroundingSpace, noSurroundingSpaceOrTrailingSlash, environmentId
+	// Core refuses (rather than trims) a Vault setting's surrounding
+	// slashes or whitespace, as part of its rule (TestVaultSettingRules).
+	namespace, kvMount, approleMount := vaultSettingRules["namespace"], vaultSettingRules["kv_mount"],
+		vaultSettingRules["approle_mount"]
 	guarded := map[resource.Resource]map[string]validator.String{
-		&secretProviderResource{}: {"endpoint": space, "auth_endpoint": space, "credential_id": space, "token_path": space},
+		&secretProviderResource{}: {
+			"endpoint": space, "auth_endpoint": space, "credential_id": space, "token_path": space,
+			"namespace": namespace, "kv_mount": kvMount, "approle_mount": approleMount,
+		},
 		&keyProviderResource{}: {
 			"endpoint": space, "auth_endpoint": space, "kms_id": space, "credential_id": space,
 			"token_path": space, "certificate_path": space, "certificate_key_path": space,
+			"namespace": namespace, "kv_mount": kvMount, "approle_mount": approleMount,
 		},
 		&filesystemProviderResource{}: {"endpoint": endpoint, "credential_id": space, "token_path": space},
 		&encryptionKeyResource{}:      {"path": space, "key_id": space},

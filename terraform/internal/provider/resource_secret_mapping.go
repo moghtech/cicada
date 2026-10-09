@@ -112,9 +112,10 @@ func (r *secretMappingResource) Schema(_ context.Context, _ resource.SchemaReque
 			},
 			"name": schema.StringAttribute{
 				MarkdownDescription: "The name of the secret mapping. Must be unique within its environment, " +
-					"not empty, without leading / trailing whitespace, and at most 255 bytes.",
+					"not empty, without leading / trailing whitespace or control characters (line breaks, " +
+					"tabs, escapes), and at most 255 bytes.",
 				Required:   true,
-				Validators: []validator.String{noSurroundingSpace, maxBytes(maxNameBytes)},
+				Validators: []validator.String{noSurroundingSpace, maxBytes(maxNameBytes), noControlCharacters{}},
 			},
 			"environment": schema.StringAttribute{
 				MarkdownDescription: "The environment id (`env_...`) the mapping serves, typically " +
@@ -157,7 +158,9 @@ func (r *secretMappingResource) Schema(_ context.Context, _ resource.SchemaReque
 			"path": schema.StringAttribute{
 				MarkdownDescription: "`Vault` providers (required): the KV v2 location `mount/sub/path`. In " +
 					"`Map` mode the secret at `sub/path` holds the map (so at least two segments); in `Path` " +
-					"mode each name is read at `sub/path/{name}` (just the mount is allowed). " +
+					"mode each name is read at `sub/path/{name}` (just the mount is allowed). Under a provider " +
+					"`kv_mount` the path is the location under that mount instead: one segment is enough in " +
+					"`Map` mode, and a `Path` mode mapping may leave it empty (names directly under the mount). " +
 					"`Barbican` providers: the name of the secret holding the map (`Map` mode, required), or " +
 					"the prefix prepended to each name (`Path` mode, may be omitted). " +
 					"`Cicada` providers (required): the remote environment, by id (`env_...`, recommended: a " +

@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"net/http"
 	"strings"
 	"testing"
 
@@ -12,6 +13,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 
 	"github.com/moghtech/terraform-provider-cicada/internal/client"
 )
@@ -111,9 +113,13 @@ func TestLoginProviderBody(t *testing.T) {
 		t.Fatal(refused)
 	}
 
-	if !clearClientSecret(types.StringNull(), types.StringValue("old")) ||
-		clearClientSecret(types.StringNull(), types.StringNull()) ||
-		clearClientSecret(types.StringValue("new"), types.StringValue("old")) {
+	plain := func(v types.String) secretInput { return secretInput{name: "client_secret", value: v} }
+	// A twin as a state holds it: its version alone.
+	twin := secretInput{name: "client_secret", version: types.Int64Value(1)}
+	if !clearClientSecret(plain(types.StringNull()), plain(types.StringValue("old"))) ||
+		clearClientSecret(plain(types.StringNull()), plain(types.StringNull())) ||
+		clearClientSecret(plain(types.StringValue("new")), plain(types.StringValue("old"))) ||
+		!clearClientSecret(plain(types.StringNull()), twin) || clearClientSecret(twin, plain(types.StringValue("old"))) {
 		t.Fatal("clear_client_secret is only sent when a stored secret is dropped from the config")
 	}
 }
@@ -182,14 +188,19 @@ func TestLoginProviderSecretKeyFollowsAppKey(t *testing.T) {
 }
 
 // TestLoginProviderSecretKeyPlan checks `encryption_key` plans as null
-// without a client secret (none stored, or the stored one cleared),
-// and is otherwise left to the server.
+// when no client secret is left stored (none is, or the config dropped
+// the one state held, which the update clears), and is otherwise left
+// to the server, a secret Terraform never held (an import's) included.
 func TestLoginProviderSecretKeyPlan(t *testing.T) {
 	ctx := context.Background()
 	s := resourceSchemaOf(t, &loginProviderResource{})
-	prior := loginProviderValue(ctx, t, "Oidc")
-	prior.EncryptionKey = types.StringValue("enckey_app")
-	plan := func(secret types.String) types.String {
+	managed := loginProviderValue(ctx, t, "Oidc")
+	managed.EncryptionKey = types.StringValue("enckey_app")
+	imported := managed
+	imported.ClientSecret = types.StringNull()
+	unset := imported
+	unset.EncryptionKey = types.StringNull()
+	plan := func(prior loginProviderModel, secret types.String) types.String {
 		t.Helper()
 		planned := prior
 		planned.ClientSecret = secret
@@ -204,11 +215,116 @@ func TestLoginProviderSecretKeyPlan(t *testing.T) {
 		}
 		return res.PlanValue
 	}
-	if key := plan(types.StringNull()); !key.IsNull() {
+	if key := plan(managed, types.StringNull()); !key.IsNull() {
 		t.Errorf("secret dropped: planned %v", key)
 	}
-	if key := plan(types.StringValue("rotated")); !key.IsUnknown() {
+	if key := plan(managed, types.StringValue("rotated")); !key.IsUnknown() {
 		t.Errorf("secret changed: planned %v", key)
+	}
+	if key := plan(imported, types.StringNull()); !key.IsUnknown() {
+		t.Errorf("imported secret kept: planned %v", key)
+	}
+	if key := plan(unset, types.StringNull()); !key.IsNull() {
+		t.Errorf("no secret stored: planned %v", key)
+	}
+}
+
+// TestLoginProviderSecretLeftOutOfTheConfig checks what a config
+// without `client_secret` does to a stored secret: it clears it only
+// when state held one (the config dropped it), and keeps one Terraform
+// never held (an imported provider's, or one entered on the provider's
+// page), planning `encryption_key` from state. So an imported provider
+// plans no change (it used to plan `encryption_key` null on every
+// plan, with nothing clearing the secret: every apply failed as an
+// inconsistent result), an update of it keeps the secret and conforms
+// to its plan, and a managed provider dropping its secret plans
+// `encryption_key` null, which the apply's clear makes true.
+func TestLoginProviderSecretLeftOutOfTheConfig(t *testing.T) {
+	record := client.LoginProvider{
+		Id: "loginprov_1", ProviderId: "aaaa", Name: "SSO", Slug: "sso", Kind: "Oidc", Enabled: true,
+		Config: &client.ProviderConfig{Kind: "Oidc", Params: client.ProviderParams{
+			Enabled: true, ClientId: "client", Provider: "https://sso.example.com",
+		}},
+		SecretSet: true, EncryptionKey: ptr("enckey_app"), RedirectUri: "https://cicada/auth/external/sso/callback",
+		CreatedAt: testTime, UpdatedAt: testTime,
+	}
+	fake, c := newFakeCore(t, map[string]fakeHandler{
+		"/auth/manage/UpdateExternalLoginProvider": func(params map[string]any) (int, any) {
+			record.Name, record.UpdatedAt = params["name"].(string), "2026-01-02T00:00:00Z"
+			if params["clear_client_secret"] == true {
+				record.SecretSet, record.EncryptionKey = false, nil
+			}
+			return http.StatusOK, client.ExternalLoginProviderListItem{Provider: client.ExternalLoginProvider{Id: "aaaa", Slug: "sso"}}
+		},
+		"/read/ListLoginProviders": func(map[string]any) (int, any) {
+			return http.StatusOK, []client.LoginProvider{record}
+		},
+	})
+	r := &loginProviderResource{baseResource{client: c}}
+	config := map[string]tftypes.Value{
+		"name": tfString("SSO"), "kind": tfString("Oidc"), "client_id": tfString("client"),
+		"provider_url": tfString("https://sso.example.com"),
+	}
+	renamed := merge(config, map[string]tftypes.Value{"name": tfString("Company SSO")})
+	sentSecret := func() (any, any) {
+		sent := fake.sent("/auth/manage/UpdateExternalLoginProvider")
+		return sent["config"].(map[string]any)["params"].(map[string]any)["client_secret"], sent["clear_client_secret"]
+	}
+
+	// The import: Terraform reads the provider by its id alone.
+	imported, kept, diags := runRead(t, r, withNullCollections(loginProviderModel{
+		loginProviderRecordModel: loginProviderRecordModel{Id: types.StringValue("aaaa")},
+	}))
+	if !kept || diags.HasError() || !imported.ClientSecret.IsNull() || imported.EncryptionKey.ValueString() != "enckey_app" {
+		t.Fatalf("import: kept=%v %v: secret %v, key %v", kept, diags, imported.ClientSecret, imported.EncryptionKey)
+	}
+
+	// The next plan changes nothing: the stored secret is kept.
+	clean := planResourceChange(t, "cicada_login_provider", &loginProviderResource{}, &imported, config)
+	failOn(t, clean.errors())
+	if changed := changedAttributes(imported, clean.model); changed != "" {
+		t.Errorf("plan after the import changes %s", changed)
+	}
+
+	// An unrelated update keeps it too: no secret sent, none cleared.
+	update := planResourceChange(t, "cicada_login_provider", &loginProviderResource{}, &imported, renamed)
+	failOn(t, update.errors())
+	out, diags := runUpdate(t, r, imported, update.model)
+	if diags.HasError() {
+		t.Fatal(diags)
+	}
+	if secret, clear := sentSecret(); secret != "" || clear != false {
+		t.Errorf("update after the import sent client_secret %q, clear_client_secret %v", secret, clear)
+	}
+	conformsToPlan(t, "update after the import", update.model, out)
+	if out.EncryptionKey.ValueString() != "enckey_app" || !out.ClientSecret.IsNull() {
+		t.Errorf("state after the update: secret %v, key %v", out.ClientSecret, out.EncryptionKey)
+	}
+
+	// A provider whose config set the secret, then drops it: the plan
+	// nulls `encryption_key`, the apply clears the secret.
+	managed := out
+	managed.ClientSecret = types.StringValue("secret")
+	dropped := planResourceChange(t, "cicada_login_provider", &loginProviderResource{}, &managed, renamed)
+	failOn(t, dropped.errors())
+	if !dropped.model.EncryptionKey.IsNull() || !dropped.model.UpdatedAt.IsUnknown() {
+		t.Fatalf("secret dropped: planned encryption_key %v, updated_at %v", dropped.model.EncryptionKey, dropped.model.UpdatedAt)
+	}
+	fake.reset()
+	out, diags = runUpdate(t, r, managed, dropped.model)
+	if diags.HasError() {
+		t.Fatal(diags)
+	}
+	if secret, clear := sentSecret(); secret != "" || clear != true {
+		t.Errorf("secret dropped: sent client_secret %q, clear_client_secret %v", secret, clear)
+	}
+	conformsToPlan(t, "secret dropped", dropped.model, out)
+
+	// With no secret stored and none configured, the plan is clean.
+	after := planResourceChange(t, "cicada_login_provider", &loginProviderResource{}, &out, renamed)
+	failOn(t, after.errors())
+	if changed := changedAttributes(out, after.model); changed != "" {
+		t.Errorf("plan after the clear changes %s", changed)
 	}
 }
 
@@ -439,5 +555,90 @@ func TestTrustedIssuerFailedUpdateRecordsStored(t *testing.T) {
 	out, diags = runUpdate(t, r, prior, planned)
 	if !errorsContain(diags, "Failed to update trusted issuer") || !out.Id.IsNull() {
 		t.Fatalf("an unreadable issuer must leave the state alone: %v %v", diags, out.Id)
+	}
+}
+
+// TestLoginProviderSecretSentOnlyWhenChanged checks an update sends
+// the configured `client_secret` only when it differs from state (a
+// new secret, or the first update after an import, which state holds
+// none of) or with a new `provider_url` (which the auth api accepts
+// only with the secret entered again), and otherwise sends "", which
+// keeps the stored secret: one rotated outside Terraform (the
+// provider's page) is not reverted by an unrelated update. A secret
+// dropped from the config is cleared. When Core cannot decrypt the
+// stored secret, it refuses an update keeping it (409), and the error
+// says how to get past that with Terraform.
+func TestLoginProviderSecretSentOnlyWhenChanged(t *testing.T) {
+	ctx := context.Background()
+	item := client.ExternalLoginProviderListItem{Provider: client.ExternalLoginProvider{Id: "aaaa", Slug: "sso"}}
+	record := client.LoginProvider{
+		Id: "loginprov_1", ProviderId: "aaaa", Name: "SSO", Slug: "sso", Enabled: true,
+		Config: &client.ProviderConfig{Kind: "Oidc", Params: client.ProviderParams{
+			Enabled: true, ClientId: "client", Provider: "https://sso.example.com",
+			GroupsClaim: "groups", AllowedGroups: []string{"cicada"},
+		}},
+		TokenExchange: client.TokenExchangeConfig{Enabled: true, Audiences: []string{"cli"}, MaxTokenAgeSecs: 300},
+		SecretSet:     true, EncryptionKey: ptr("enckey_app"), CreatedAt: testTime, UpdatedAt: testTime,
+	}
+	updateStatus, updateBody := http.StatusOK, any(item)
+	fake, c := newFakeCore(t, map[string]fakeHandler{
+		"/auth/manage/UpdateExternalLoginProvider": func(params map[string]any) (int, any) {
+			return updateStatus, updateBody
+		},
+		"/read/ListLoginProviders": func(map[string]any) (int, any) {
+			return http.StatusOK, []client.LoginProvider{record}
+		},
+	})
+	r := &loginProviderResource{baseResource{client: c}}
+
+	prior := loginProviderValue(ctx, t, "Oidc")
+	prior.Id, prior.RecordId, prior.Slug = types.StringValue("aaaa"), types.StringValue("loginprov_1"), types.StringValue("sso")
+	prior.EncryptionKey, prior.RedirectUri = types.StringValue("enckey_app"), types.StringValue("https://cicada/auth/external/sso/callback")
+	prior.CreatedAt, prior.UpdatedAt = types.StringValue(testTime), types.StringValue(testTime)
+	imported := prior
+	imported.ClientSecret = types.StringNull()
+	with := func(m loginProviderModel, change func(*loginProviderModel)) loginProviderModel {
+		change(&m)
+		m.EncryptionKey, m.UpdatedAt = types.StringUnknown(), types.StringUnknown()
+		return m
+	}
+	for _, c := range []struct {
+		name           string
+		prior, planned loginProviderModel
+		secret         string
+		clear          bool
+	}{
+		{"rename", prior, with(prior, func(m *loginProviderModel) { m.Name = types.StringValue("Company SSO") }), "", false},
+		{"admin groups", prior, with(prior, func(m *loginProviderModel) { m.AdminGroups = mustSet(t, "admins") }), "", false},
+		{"new secret", prior, with(prior, func(m *loginProviderModel) { m.ClientSecret = types.StringValue("rotated") }), "rotated", false},
+		{"new provider url", prior, with(prior, func(m *loginProviderModel) {
+			m.ProviderUrl = types.StringValue("https://login.example.com")
+		}), "secret", false},
+		{"first update after an import", imported, with(imported, func(m *loginProviderModel) {
+			m.ClientSecret = types.StringValue("secret")
+		}), "secret", false},
+		{"secret dropped", prior, with(prior, func(m *loginProviderModel) { m.ClientSecret = types.StringNull() }), "", true},
+	} {
+		fake.reset()
+		if _, diags := runUpdate(t, r, c.prior, c.planned); diags.HasError() {
+			t.Errorf("%s: %v", c.name, diags)
+			continue
+		}
+		sent := fake.sent("/auth/manage/UpdateExternalLoginProvider")
+		params := sent["config"].(map[string]any)["params"].(map[string]any)
+		if params["client_secret"] != c.secret || sent["clear_client_secret"] != c.clear {
+			t.Errorf("%s: sent client_secret %q, clear_client_secret %v; want %q, %v", c.name,
+				params["client_secret"], sent["clear_client_secret"], c.secret, c.clear)
+		}
+	}
+
+	// Core refuses to keep a secret it cannot decrypt.
+	updateStatus, updateBody = http.StatusConflict, map[string]any{"error": "The client secret of 'SSO' cannot be " +
+		"decrypted right now (its encryption key is unavailable), so the provider shows as disabled. Enter the " +
+		"client secret again to store it under the app key, or make its encryption key available"}
+	fake.reset()
+	_, diags := runUpdate(t, r, prior, with(prior, func(m *loginProviderModel) { m.Name = types.StringValue("Company SSO") }))
+	if !errorsContain(diags, "cannot be decrypted right now") || !errorsContain(diags, "only sends `client_secret` when it changes") {
+		t.Errorf("undecryptable secret: %v", diags)
 	}
 }

@@ -79,9 +79,10 @@ func (r *policyResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"name": schema.StringAttribute{
-				MarkdownDescription: "The name of the policy. Must be unique. At most 255 bytes.",
-				Required:            true,
-				Validators:          []validator.String{noSurroundingSpace, maxBytes(maxNameBytes)},
+				MarkdownDescription: "The name of the policy. Must be unique. At most 255 bytes, without " +
+					"control characters (line breaks, tabs, escapes).",
+				Required:   true,
+				Validators: []validator.String{noSurroundingSpace, maxBytes(maxNameBytes), noControlCharacters{}},
 			},
 			"enabled": schema.BoolAttribute{
 				MarkdownDescription: "Whether the policy is active. Defaults to `true`.",

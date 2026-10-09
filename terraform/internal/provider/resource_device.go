@@ -70,9 +70,10 @@ func (r *deviceResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"name": schema.StringAttribute{
-				MarkdownDescription: "The name of the device. Must be unique. At most 255 bytes.",
-				Required:            true,
-				Validators:          []validator.String{noSurroundingSpace, maxBytes(maxNameBytes)},
+				MarkdownDescription: "The name of the device. Must be unique. At most 255 bytes, without " +
+					"control characters (line breaks, tabs, escapes).",
+				Required:   true,
+				Validators: []validator.String{noSurroundingSpace, maxBytes(maxNameBytes), noControlCharacters{}},
 			},
 			"public_keys": schema.SetAttribute{
 				MarkdownDescription: "The device's public keys, any of which authenticates its requests; at least " +

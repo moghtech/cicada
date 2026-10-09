@@ -2,7 +2,6 @@ package provider
 
 import (
 	"context"
-	"fmt"
 
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
@@ -19,7 +18,17 @@ var (
 	_ resource.Resource                = &environmentResource{}
 	_ resource.ResourceWithConfigure   = &environmentResource{}
 	_ resource.ResourceWithImportState = &environmentResource{}
+	_ resource.ResourceWithModifyPlan  = &environmentResource{}
 )
+
+// environmentRotation finishes a rotation of the environment's secrets
+// which failed part way (see keyRotation). `path` is unknown in the
+// plan of any update (an ancestor renamed in the same apply changes
+// it), like `updated_at`.
+var environmentRotation = keyRotation{
+	count: "unrotated_secrets", rows: "secret(s) in environment", container: "environment",
+	derived: []string{"path", "updated_at"},
+}
 
 func newEnvironmentResource() resource.Resource { return &environmentResource{} }
 
@@ -137,15 +146,19 @@ func (r *environmentResource) Schema(_ context.Context, _ resource.SchemaRequest
 					"land on whatever key exists at that moment; when keys and environments live in one " +
 					"configuration, reference the key id here (`cicada_encryption_key.<name>.id`) instead of " +
 					"relying on the default. Changing it rotates every secret in the environment onto the " +
-					"new key.",
+					"new key. A rotation failing part way (eg. a previous key awaiting initialization) fails " +
+					"the apply with the new key saved, and `unrotated_secrets` counts the rest: the plan then " +
+					"updates the environment to save the key again, so the next apply after fixing the cause " +
+					"finishes it.",
 				Optional:      true,
 				Computed:      true,
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"unrotated_secrets": schema.Int64Attribute{
 				MarkdownDescription: "The number of secrets (archived included) still encrypted under a key " +
-					"other than `encryption_key`. Nonzero marks an unfinished / failed key rotation, resolved " +
-					"by saving the environment's encryption key again.",
+					"other than `encryption_key`. Nonzero marks an unfinished / failed key rotation: every plan " +
+					"then updates the environment (with a warning), saving its encryption key again, which " +
+					"rotates the remainder, until the count is back to `0`.",
 				Computed:      true,
 				PlanModifiers: []planmodifier.Int64{useStateUnlessChanged{deps: []string{"encryption_key"}}},
 			},
@@ -190,6 +203,12 @@ func (r *environmentResource) Read(ctx context.Context, req resource.ReadRequest
 	res.Diagnostics.Append(res.State.Set(ctx, &state)...)
 }
 
+// ModifyPlan plans the update finishing a key rotation which failed
+// part way (see keyRotation).
+func (r *environmentResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, res *resource.ModifyPlanResponse) {
+	environmentRotation.planUnfinished(ctx, req, res)
+}
+
 func (r *environmentResource) Update(ctx context.Context, req resource.UpdateRequest, res *resource.UpdateResponse) {
 	var plan, state environmentResourceModel
 	res.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
@@ -198,8 +217,7 @@ func (r *environmentResource) Update(ctx context.Context, req resource.UpdateReq
 		return
 	}
 	// Every field on UpdateEnvironment is optional; only send what
-	// changed (an unchanged encryption_key resend would still
-	// re-run the rotation, which is a no-op but not free).
+	// changed.
 	body := map[string]any{"id": state.Id.ValueString()}
 	if !plan.Name.Equal(state.Name) {
 		body["name"] = plan.Name.ValueString()
@@ -213,21 +231,25 @@ func (r *environmentResource) Update(ctx context.Context, req resource.UpdateReq
 	if !plan.Description.Equal(state.Description) {
 		body["description"] = plan.Description.ValueString()
 	}
+	// A new key rotates every secret onto it. Sent again, the key also
+	// finishes a rotation which failed part way (state counts what it
+	// left behind, and ModifyPlan planned this update for it): Core
+	// rotates whatever is still under another key whenever the key is
+	// set. Otherwise it stays out, as an unchanged key re-runs the
+	// rotation (a no-op, but not free).
 	keyChanged := !plan.EncryptionKey.IsUnknown() && !plan.EncryptionKey.IsNull() &&
 		!plan.EncryptionKey.Equal(state.EncryptionKey)
-	if keyChanged {
+	rotate := keyChanged || environmentRotation.pending(state.UnrotatedSecrets, plan.EncryptionKey)
+	if rotate {
 		body["encryption_key"] = plan.EncryptionKey.ValueString()
 	}
 	var environment client.Environment
 	if err := r.client.Write(ctx, "UpdateEnvironment", body, &environment); err != nil {
-		res.Diagnostics.AddError("Failed to update environment", err.Error())
+		res.Diagnostics.AddError("Failed to update environment", environmentRotation.updateError(err, rotate))
 		return
 	}
-	if keyChanged && environment.UnrotatedSecrets > 0 {
-		res.Diagnostics.AddWarning("Partial encryption key rotation",
-			fmt.Sprintf("%d secret(s) in environment %s are still encrypted under a previous key. "+
-				"Fix the cause and save the environment's encryption key again (eg. re-apply) to rotate the remainder.",
-				environment.UnrotatedSecrets, environment.Id))
+	if rotate {
+		environmentRotation.warnLeftBehind(environment.UnrotatedSecrets, environment.Id, &res.Diagnostics)
 	}
 	plan.fromApi(&environment)
 	res.Diagnostics.Append(res.State.Set(ctx, &plan)...)

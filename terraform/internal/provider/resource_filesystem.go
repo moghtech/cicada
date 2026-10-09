@@ -2,7 +2,6 @@ package provider
 
 import (
 	"context"
-	"fmt"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
@@ -25,7 +24,17 @@ var (
 	_ resource.Resource                = &filesystemResource{}
 	_ resource.ResourceWithConfigure   = &filesystemResource{}
 	_ resource.ResourceWithImportState = &filesystemResource{}
+	_ resource.ResourceWithModifyPlan  = &filesystemResource{}
 )
+
+// filesystemRotation finishes a rotation of the filesystem's nodes
+// which failed part way (see keyRotation). `link` is unknown in the
+// plan of any update (the provider's endpoint may change in the same
+// apply), like `updated_at`.
+var filesystemRotation = keyRotation{
+	count: "unrotated_nodes", rows: "node(s) on filesystem", container: "filesystem",
+	derived: []string{"link", "updated_at"},
+}
 
 // maxSourceEnvironments is the longest `source_environments` Core
 // accepts.
@@ -137,15 +146,19 @@ func (r *filesystemResource) Schema(_ context.Context, _ resource.SchemaRequest,
 					"land on whatever key exists at that moment; when keys and filesystems live in one " +
 					"configuration, reference the key id here (`cicada_encryption_key.<name>.id`) instead of " +
 					"relying on the default. Changing it rotates every file (and its checkpoints) on the " +
-					"filesystem onto the new key.",
+					"filesystem onto the new key. A rotation failing part way (eg. a previous key awaiting " +
+					"initialization) fails the apply with the new key saved, and `unrotated_nodes` counts the " +
+					"rest: the plan then updates the filesystem to save the key again, so the next apply after " +
+					"fixing the cause finishes it.",
 				Optional:      true,
 				Computed:      true,
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"unrotated_nodes": schema.Int64Attribute{
 				MarkdownDescription: "The number of nodes (archived included) still encrypted under a key " +
-					"other than `encryption_key`. Nonzero marks an unfinished / failed key rotation, resolved " +
-					"by saving the filesystem's encryption key again.",
+					"other than `encryption_key`. Nonzero marks an unfinished / failed key rotation: every plan " +
+					"then updates the filesystem (with a warning), saving its encryption key again, which " +
+					"rotates the remainder, until the count is back to `0`.",
 				Computed:      true,
 				PlanModifiers: []planmodifier.Int64{useStateUnlessChanged{deps: []string{"encryption_key"}}},
 			},
@@ -282,6 +295,12 @@ func (r *filesystemResource) Read(ctx context.Context, req resource.ReadRequest,
 	res.Diagnostics.Append(res.State.Set(ctx, &state)...)
 }
 
+// ModifyPlan plans the update finishing a key rotation which failed
+// part way (see keyRotation).
+func (r *filesystemResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, res *resource.ModifyPlanResponse) {
+	filesystemRotation.planUnfinished(ctx, req, res)
+}
+
 func (r *filesystemResource) Update(ctx context.Context, req resource.UpdateRequest, res *resource.UpdateResponse) {
 	var plan, state filesystemModel
 	res.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
@@ -296,12 +315,15 @@ func (r *filesystemResource) Update(ctx context.Context, req resource.UpdateRequ
 		"checkpointing": optString(plan.Checkpointing),
 		"interpolation": optString(plan.Interpolation),
 	}
-	// Only send the encryption key when it changed: sending it
-	// (even unchanged) rotates the filesystem's nodes onto it,
-	// which an unrelated update should not trigger.
+	// Only send the encryption key when it changed, or to finish a
+	// rotation which failed part way (state counts what it left
+	// behind, and ModifyPlan planned this update for it): sending it,
+	// even unchanged, rotates every node still under another key onto
+	// it, which an unrelated update should not trigger.
 	keyChanged := !plan.EncryptionKey.IsUnknown() && !plan.EncryptionKey.IsNull() &&
 		!plan.EncryptionKey.Equal(state.EncryptionKey)
-	if keyChanged {
+	rotate := keyChanged || filesystemRotation.pending(state.UnrotatedNodes, plan.EncryptionKey)
+	if rotate {
 		body["encryption_key"] = plan.EncryptionKey.ValueString()
 	}
 	// Only send source fields that changed: the server merges them
@@ -348,14 +370,11 @@ func (r *filesystemResource) Update(ctx context.Context, req resource.UpdateRequ
 	}
 	var fs client.Filesystem
 	if err := r.client.Write(ctx, "UpdateFilesystem", body, &fs); err != nil {
-		res.Diagnostics.AddError("Failed to update filesystem", err.Error())
+		res.Diagnostics.AddError("Failed to update filesystem", filesystemRotation.updateError(err, rotate))
 		return
 	}
-	if keyChanged && fs.UnrotatedNodes > 0 {
-		res.Diagnostics.AddWarning("Partial encryption key rotation",
-			fmt.Sprintf("%d node(s) on filesystem %s are still encrypted under a previous key. "+
-				"Fix the cause and save the filesystem's encryption key again (eg. re-apply) to rotate the remainder.",
-				fs.UnrotatedNodes, fs.Id))
+	if rotate {
+		filesystemRotation.warnLeftBehind(fs.UnrotatedNodes, fs.Id, &res.Diagnostics)
 	}
 	plan.fromApi(ctx, &fs, &res.Diagnostics)
 	res.Diagnostics.Append(res.State.Set(ctx, &plan)...)

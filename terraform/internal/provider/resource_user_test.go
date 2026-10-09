@@ -247,6 +247,8 @@ func TestUserPasswordPlan(t *testing.T) {
 		{"create, unknown password", nullState, planOf(t, s, creating(types.StringUnknown())), true},
 		{"kept user, long password stored before the limit", stateOf(t, s, withPassword(existing, types.StringValue(long))),
 			planOf(t, s, withPassword(existing, types.StringValue(long))), true},
+		{"kept user, long password removed from the config", stateOf(t, s, withPassword(existing, types.StringValue(long))),
+			planOf(t, s, existing), true},
 		{"password replaced by a long one", stateOf(t, s, withPassword(existing, types.StringValue("deployerpass123"))),
 			planOf(t, s, withPassword(existing, types.StringValue(long))), false},
 		{"avatar replaces a user with a long password", stateOf(t, s, withPassword(existing, types.StringValue(long))),
@@ -270,19 +272,24 @@ func TestUserPasswordPlan(t *testing.T) {
 }
 
 // TestUserReplaceAttributes keeps userCreatePlanned in step with the
-// schema: `password` and `avatar` are the attributes whose change
-// replaces the user.
+// schema: `password` and `avatar` are the attributes whose configured
+// change replaces the user, and `password_wo_version` the one whose move
+// from one version to another does (passwordVersionReplaces). None may
+// use RequiresReplace, which also replaces (so deletes) the user when
+// the attribute is removed from the configuration.
 func TestUserReplaceAttributes(t *testing.T) {
 	ctx := context.Background()
-	replaces := map[string]bool{
-		stringplanmodifier.RequiresReplace().Description(ctx):             true,
-		stringplanmodifier.RequiresReplaceIfConfigured().Description(ctx): true,
-	}
+	ifConfigured := stringplanmodifier.RequiresReplaceIfConfigured().Description(ctx)
+	unconditional := stringplanmodifier.RequiresReplace().Description(ctx)
 	var found []string
 	for name, attribute := range userSchema(ctx, t).Attributes {
 		var descriptions []string
 		switch a := attribute.(type) {
 		case schema.StringAttribute:
+			for _, m := range a.PlanModifiers {
+				descriptions = append(descriptions, m.Description(ctx))
+			}
+		case schema.Int64Attribute:
 			for _, m := range a.PlanModifiers {
 				descriptions = append(descriptions, m.Description(ctx))
 			}
@@ -298,13 +305,17 @@ func TestUserReplaceAttributes(t *testing.T) {
 			t.Fatalf("attribute %s: add its type here", name)
 		}
 		for _, d := range descriptions {
-			if replaces[d] {
+			switch d {
+			case ifConfigured, passwordVersionReplacesDescription:
 				found = append(found, name)
+			case unconditional:
+				t.Errorf("attribute %s: RequiresReplace replaces the user when the attribute is removed from the "+
+					"config; use RequiresReplaceIfConfigured", name)
 			}
 		}
 	}
 	sort.Strings(found)
-	if strings.Join(found, ",") != "avatar,password" {
+	if strings.Join(found, ",") != "avatar,password,password_wo_version" {
 		t.Fatalf("attributes replacing a user: %v; update userCreatePlanned", found)
 	}
 }
@@ -507,5 +518,70 @@ func TestUserElevationDefaultsToFalse(t *testing.T) {
 	}
 	if out.model.Admin != types.BoolValue(false) || out.model.SuperAdmin != types.BoolValue(false) {
 		t.Errorf("create: planned admin=%v super_admin=%v, want false / false", out.model.Admin, out.model.SuperAdmin)
+	}
+}
+
+// TestUserPasswordRemovalKeepsTheUser checks dropping `password` from
+// the configuration (eg. once people set their own, or to keep it out
+// of state) never replaces the user: a replacement deletes the account
+// with its api keys, signing keys, tokens, 2FA enrollment and external
+// logins. It plans an in-place update which drops the password from
+// state and sends none (UpdateUser takes no password: the stored one
+// stays), while a configured different password still replaces the
+// user.
+func TestUserPasswordRemovalKeepsTheUser(t *testing.T) {
+	str := types.StringValue
+	prior := withNullCollections(userModel{
+		Id: str("user_1"), Username: str("alice"), Password: str("initial-password"), Avatar: str(""),
+		Enabled: types.BoolValue(true), Groups: mustSet(t), Admin: types.BoolValue(false), SuperAdmin: types.BoolValue(false),
+		CidrWhitelist: mustSet(t), CreatedAt: str(testTime), UpdatedAt: str(testTime),
+	})
+	for _, c := range []struct {
+		name     string
+		set      map[string]tftypes.Value
+		replace  string
+		password types.String
+		changes  bool
+	}{
+		{"password kept", map[string]tftypes.Value{"username": tfString("alice"), "password": tfString("initial-password")},
+			"", str("initial-password"), false},
+		{"password removed", map[string]tftypes.Value{"username": tfString("alice")}, "", types.StringNull(), true},
+		{"password changed", map[string]tftypes.Value{"username": tfString("alice"), "password": tfString("another-password")},
+			"password", str("another-password"), true},
+	} {
+		out := planResourceChange(t, "cicada_user", &userResource{}, &prior, c.set)
+		if errs := out.errors(); len(errs) > 0 {
+			t.Errorf("%s: %v", c.name, errs)
+			continue
+		}
+		if replace := strings.Join(out.replace, ","); replace != c.replace {
+			t.Errorf("%s: replaced for %q, want %q", c.name, replace, c.replace)
+		}
+		if !out.model.Password.Equal(c.password) {
+			t.Errorf("%s: planned password %v, want %v", c.name, out.model.Password, c.password)
+		}
+		if out.model.UpdatedAt.IsUnknown() != c.changes {
+			t.Errorf("%s: planned updated_at %v, want a change = %v", c.name, out.model.UpdatedAt, c.changes)
+		}
+	}
+
+	// Applying the removal: the update sends no password and state no
+	// longer holds it.
+	fake, c := newFakeCore(t, map[string]fakeHandler{
+		"/write/UpdateUser": respond(client.User{
+			Id: "user_1", Username: "alice", Enabled: true, CreatedAt: testTime, UpdatedAt: testTime,
+		}),
+	})
+	planned := prior
+	planned.Password, planned.UpdatedAt = types.StringNull(), types.StringUnknown()
+	out, diags := runUpdate(t, &userResource{baseResource{client: c}}, prior, planned)
+	if diags.HasError() {
+		t.Fatal(diags)
+	}
+	if keys := keysOf(fake.sent("/write/UpdateUser")); keys != "cidr_whitelist,enabled,groups,id,username" {
+		t.Errorf("update body keys %s", keys)
+	}
+	if !out.Password.IsNull() || out.Id.ValueString() != "user_1" {
+		t.Errorf("state after the removal: password=%v id=%v", out.Password, out.Id)
 	}
 }

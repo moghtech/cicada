@@ -2,6 +2,9 @@ package provider
 
 import (
 	"context"
+	"encoding/base64"
+	"errors"
+	"strings"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
@@ -98,16 +101,20 @@ func (r *onboardingKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"name": schema.StringAttribute{
-				MarkdownDescription: "The name of the onboarding key. Must be unique. At most 255 bytes.",
-				Required:            true,
-				Validators:          []validator.String{noSurroundingSpace, maxBytes(maxNameBytes)},
+				MarkdownDescription: "The name of the onboarding key. Must be unique. At most 255 bytes, " +
+					"without control characters (line breaks, tabs, escapes).",
+				Required:   true,
+				Validators: []validator.String{noSurroundingSpace, maxBytes(maxNameBytes), noControlCharacters{}},
 			},
 			"private_key": schema.StringAttribute{
 				MarkdownDescription: "The onboarding private key, an Ed25519 key. If omitted, Cicada generates one " +
 					"and returns it in its raw form: an `O_..._O` string of 32 characters, which is used as the " +
-					"Ed25519 seed itself (it is not PKCS#8, and is passed on as it is). A key of your own is given " +
-					"in that raw form too (up to 32 characters, used as the seed), or as PKCS#8 (PEM or base64 " +
-					"DER) of an Ed25519 key. Cicada stores only the public key.",
+					"Ed25519 seed itself (it is not PKCS#8, and is passed on as it is). A key of your own is " +
+					"PKCS#8 of an Ed25519 key (PEM, or base64 DER: `openssl genpkey -algorithm ed25519`), or " +
+					"exactly 32 raw bytes used as the seed as given, like a generated key. Anything else is " +
+					"refused at plan time, as Cicada refuses it (400): a shorter raw value would be zero padded " +
+					"into the seed (a phrase anyone can guess), and a value reading as a key file's path " +
+					"(`/run/secrets/...`, `file:...`, `*.key`) is no key. Cicada stores only the public key.",
 				Optional:  true,
 				Computed:  true,
 				Sensitive: true,
@@ -117,7 +124,10 @@ func (r *onboardingKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown(), stringplanmodifier.RequiresReplace()},
 				// Core generates a key for a blank one, which the planned
 				// value would then contradict.
-				Validators: []validator.String{notBlank{omit: "leave it out to have Cicada generate the key"}},
+				Validators: []validator.String{
+					notBlank{omit: "leave it out to have Cicada generate the key"},
+					chosenOnboardingKey{},
+				},
 			},
 			"public_key": schema.StringAttribute{
 				MarkdownDescription: "The public key (Ed25519, as the base64 of its SPKI der), which onboarding " +
@@ -258,4 +268,133 @@ func (r *onboardingKeyResource) Update(ctx context.Context, req resource.UpdateR
 
 func (r *onboardingKeyResource) Delete(ctx context.Context, req resource.DeleteRequest, res *resource.DeleteResponse) {
 	r.deleteByID(ctx, req, "DeleteOnboardingKey", "onboarding key", &res.Diagnostics)
+}
+
+// chosenOnboardingKeyForms names the forms Core takes a chosen
+// onboarding private key in, closing every refusal (Core's own refusal
+// says the same).
+const chosenOnboardingKeyForms = "Give an Ed25519 private key as PKCS#8 (PEM or base64 DER) or exactly 32 raw " +
+	"bytes, or leave `private_key` out to have Cicada generate one."
+
+// chosenOnboardingKey checks a chosen onboarding private key the way
+// Core's CreateOnboardingKey does (chosen_public_key), so a key it
+// refuses (400) fails the plan instead: PKCS#8 of an Ed25519 key (PEM,
+// or base64 DER, surrounding whitespace ignored), or exactly 32 raw
+// bytes, the seed itself used as given, like the `O_..._O` keys Cicada
+// generates. mogh_pki zero pads a shorter raw value into the seed, so
+// `prod` would make a key anyone derives from the word; a value reading
+// as a key file's path would be the key its text makes (Core reads no
+// key file for it). A blank value is notBlank's. The key is sensitive:
+// no refusal repeats any of it.
+type chosenOnboardingKey struct{}
+
+func (chosenOnboardingKey) Description(context.Context) string {
+	return "must be an Ed25519 private key as PKCS#8 (PEM or base64 DER) or exactly 32 raw bytes, not a file path"
+}
+
+func (v chosenOnboardingKey) MarkdownDescription(ctx context.Context) string {
+	return v.Description(ctx)
+}
+
+func (v chosenOnboardingKey) ValidateString(ctx context.Context, req validator.StringRequest, res *validator.StringResponse) {
+	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() || strings.TrimSpace(req.ConfigValue.ValueString()) == "" {
+		return
+	}
+	if problem := chosenOnboardingKeyProblem(req.ConfigValue.ValueString()); problem != "" {
+		res.Diagnostics.AddAttributeError(req.Path, "Invalid onboarding private key", problem+" "+chosenOnboardingKeyForms)
+	}
+}
+
+// chosenOnboardingKeyProblem is why Core refuses key as a chosen
+// onboarding private key, "" when it takes it. The order is Core's: a
+// path is refused whatever its length; a PEM (or anything longer than
+// 32 bytes) is PKCS#8 or nothing; the rest is a raw key, by its length
+// in bytes as given.
+func chosenOnboardingKeyProblem(key string) string {
+	trimmed := strings.TrimSpace(key)
+	switch {
+	case looksLikeAPath(key):
+		return "The value reads as the path of a key file, and Cicada reads no key file for it: give the key " +
+			"itself, eg. `trimspace(file(\"onboarding.key\"))`."
+	case strings.HasPrefix(trimmed, "-----BEGIN") || len(key) > 32:
+		switch err := client.CheckSigningKey(trimmed); {
+		case err == nil:
+			return ""
+		case errors.Is(err, client.ErrPublicKey):
+			return "It is a public key: an onboarding key is given by its private key."
+		case errors.Is(err, client.ErrX25519Key):
+			return "It is an X25519 key: an onboarding key is an Ed25519 key (`openssl genpkey -algorithm ed25519`)."
+		default:
+			// The client's errors are fixed texts about the form, never
+			// the value.
+			return "It is not a PKCS#8 Ed25519 private key (" + err.Error() + ")."
+		}
+	case len(key) < 32:
+		return "A raw key must be exactly 32 bytes: a shorter value is zero padded into the key, a phrase " +
+			"anyone can guess."
+	case strings.Count(key, "\x00") == len(key):
+		return "The key is all zero, a publicly known key."
+	}
+	return ""
+}
+
+// looksLikeAPath is mogh_pki's looks_like_a_path, which Core refuses a
+// chosen onboarding key for: whether a private key given inline reads
+// as the path of a key file. The `file:` prefix in any case; what
+// starts like a path (`./`, `../`, `~/`, their backslash forms, a drive
+// as in `C:\`, or `/`, excused where the rest reads as random base64,
+// as one in 64 raw keys printed by `openssl rand -base64 24` starts);
+// and what ends like a key file (`.key`, `.pem`, `.der`, `.pk8`, `.p8`,
+// `.priv`). No PKCS#8 key is any of these.
+func looksLikeAPath(privateKey string) bool {
+	spec := strings.TrimSpace(privateKey)
+	prefix := len(spec) >= 5 && asciiEqualFold(spec[:5], "file:")
+	relative := false
+	for _, start := range []string{"./", "../", "~/", `.\`, `..\`, `~\`} {
+		relative = relative || strings.HasPrefix(spec, start)
+	}
+	drive := len(spec) >= 3 && isASCIILetter(spec[0]) && spec[1] == ':' && (spec[2] == '\\' || spec[2] == '/')
+	ending := false
+	for _, suffix := range []string{".key", ".pem", ".der", ".pk8", ".p8", ".priv"} {
+		ending = ending || len(spec) > len(suffix) && asciiEqualFold(spec[len(spec)-len(suffix):], suffix)
+	}
+	// As random base64 of a raw key's length reads, bar one in
+	// thousands (Go's decoder skips line breaks, mogh's does not).
+	random := func() bool {
+		if len(spec)%4 != 0 || strings.ContainsAny(spec, "\r\n") {
+			return false
+		}
+		if _, err := base64.StdEncoding.Strict().DecodeString(spec); err != nil {
+			return false
+		}
+		return strings.ContainsAny(spec, "ABCDEFGHIJKLMNOPQRSTUVWXYZ") &&
+			strings.ContainsAny(spec, "abcdefghijklmnopqrstuvwxyz") && strings.ContainsAny(spec, "0123456789")
+	}
+	return prefix || relative || drive || ending || strings.HasPrefix(spec, "/") && !random()
+}
+
+// asciiEqualFold compares a and b ignoring ASCII case only, as Rust's
+// eq_ignore_ascii_case does (strings.EqualFold also folds other
+// letters, such as the Kelvin sign, onto ASCII ones).
+func asciiEqualFold(a, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := 0; i < len(a); i++ {
+		if lowerASCII(a[i]) != lowerASCII(b[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func lowerASCII(c byte) byte {
+	if 'A' <= c && c <= 'Z' {
+		return c + 'a' - 'A'
+	}
+	return c
+}
+
+func isASCIILetter(c byte) bool {
+	return 'a' <= lowerASCII(c) && lowerASCII(c) <= 'z'
 }

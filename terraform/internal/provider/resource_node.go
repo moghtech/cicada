@@ -118,7 +118,8 @@ func (r *nodeResource) Schema(_ context.Context, _ resource.SchemaRequest, res *
 			},
 			"perm": schema.StringAttribute{
 				MarkdownDescription: "Unix permission bits in octal notation, eg. `\"0644\"` " +
-					"(HCL numbers have no octal form, so a bare `0644` would be decimal). " +
+					"(HCL numbers have no octal form, so a bare `0644` would be decimal): 3 or 4 digits, " +
+					"at most `7777` (the permission bits with setuid / setgid / sticky; Cicada refuses more). " +
 					"Without one, tmpfs mounts deliver folders `0700` and files `0600`, private to the " +
 					"mount's owner." + keptWhenRemoved,
 				Optional: true,
@@ -127,9 +128,7 @@ func (r *nodeResource) Schema(_ context.Context, _ resource.SchemaRequest, res *
 					stringplanmodifier.UseStateForUnknown(),
 					permSpellingInsensitive{},
 				},
-				Validators: []validator.String{stringvalidator.RegexMatches(
-					permRegex, "must be 3 or 4 octal digits, eg. \"644\" or \"0644\"",
-				)},
+				Validators: []validator.String{permValidator},
 			},
 			"checkpointing": schema.StringAttribute{
 				MarkdownDescription: "Checkpointing mode: `Inherit` (from the filesystem, default), `Enabled` or `Disabled`." +

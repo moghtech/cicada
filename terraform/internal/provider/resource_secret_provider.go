@@ -25,27 +25,65 @@ var (
 	_ resource.ResourceWithValidateConfig = &secretProviderResource{}
 )
 
+// secretProviderVaultUse is how a `Vault` secret provider uses its
+// Vault settings: its mappings' paths are KV locations under them.
+// Core takes a change as a plain update (it moves no credential to
+// another server, so none is asked for again, and the mappings' cached
+// values are dropped as on every update), but rewrites no mapping's
+// `path`: every mapping reads its `path` with the new namespace or
+// mount from then on. Nothing like a key is lost, so no plan warns.
+var secretProviderVaultUse = vaultSettingUse{
+	located: "a secret mapping's `path`",
+	changed: map[string]string{
+		vaultNamespaceAttr: "Changing it is a plain update, but it reinterprets every mapping's `path`: none is " +
+			"rewritten, so each mapping of the provider reads its `path` in the new namespace from then on.",
+		vaultKvMountAttr: "Changing it (setting or removing it too) is a plain update, but it reinterprets every " +
+			"mapping's `path`: none is rewritten, so each mapping of the provider reads its `path` with the new " +
+			"mount from then on.",
+	},
+}
+
 func newSecretProviderResource() resource.Resource { return &secretProviderResource{} }
 
 type secretProviderResource struct{ baseResource }
 
 type secretProviderModel struct {
-	Id            types.String `tfsdk:"id"`
-	Name          types.String `tfsdk:"name"`
-	Kind          types.String `tfsdk:"kind"`
-	Endpoint      types.String `tfsdk:"endpoint"`
-	AuthEndpoint  types.String `tfsdk:"auth_endpoint"`
-	CredentialId  types.String `tfsdk:"credential_id"`
-	Credential    types.String `tfsdk:"credential"`
-	EncryptionKey types.String `tfsdk:"encryption_key"`
-	TokenPath     types.String `tfsdk:"token_path"`
-	CacheTtlSecs  types.Int64  `tfsdk:"cache_ttl_secs"`
-	CreatedAt     types.String `tfsdk:"created_at"`
-	UpdatedAt     types.String `tfsdk:"updated_at"`
+	Id           types.String `tfsdk:"id"`
+	Name         types.String `tfsdk:"name"`
+	Kind         types.String `tfsdk:"kind"`
+	Endpoint     types.String `tfsdk:"endpoint"`
+	AuthEndpoint types.String `tfsdk:"auth_endpoint"`
+	CredentialId types.String `tfsdk:"credential_id"`
+	Credential   types.String `tfsdk:"credential"`
+	// The write-only twin of `credential` (see secretInput).
+	CredentialWo        types.String `tfsdk:"credential_wo"`
+	CredentialWoVersion types.Int64  `tfsdk:"credential_wo_version"`
+	EncryptionKey       types.String `tfsdk:"encryption_key"`
+	TokenPath           types.String `tfsdk:"token_path"`
+	CacheTtlSecs        types.Int64  `tfsdk:"cache_ttl_secs"`
+	Namespace           types.String `tfsdk:"namespace"`
+	KvMount             types.String `tfsdk:"kv_mount"`
+	ApproleMount        types.String `tfsdk:"approle_mount"`
+	CreatedAt           types.String `tfsdk:"created_at"`
+	UpdatedAt           types.String `tfsdk:"updated_at"`
 }
 
-// fromApi maps the record. `credential` is never returned by the API,
-// so it is kept from config / state.
+// vault is the provider's Vault settings.
+func (m *secretProviderModel) vault() vaultSettings {
+	return vaultSettings{m.Namespace, m.KvMount, m.ApproleMount}
+}
+
+// credentialInput is the inline credential, in either form.
+func (m *secretProviderModel) credentialInput() secretInput {
+	return secretInput{"credential", m.Credential, m.CredentialWo, m.CredentialWoVersion}
+}
+
+func (m *secretProviderModel) writeOnly() map[string]*types.String {
+	return map[string]*types.String{"credential_wo": &m.CredentialWo}
+}
+
+// fromApi maps the record. `credential` (or its twin) is never
+// returned by the API, so it is kept from config / state.
 func (m *secretProviderModel) fromApi(p *client.SecretProvider) {
 	m.Id = types.StringValue(p.Id)
 	m.Name = types.StringValue(p.Name)
@@ -56,6 +94,9 @@ func (m *secretProviderModel) fromApi(p *client.SecretProvider) {
 	m.EncryptionKey = types.StringPointerValue(p.EncryptionKey)
 	m.TokenPath = types.StringPointerValue(p.TokenPath)
 	m.CacheTtlSecs = types.Int64Value(p.CacheTtlSecs)
+	m.Namespace = types.StringPointerValue(p.Namespace)
+	m.KvMount = types.StringPointerValue(p.KvMount)
+	m.ApproleMount = types.StringPointerValue(p.ApproleMount)
 	m.CreatedAt = types.StringValue(p.CreatedAt)
 	m.UpdatedAt = types.StringValue(p.UpdatedAt)
 }
@@ -71,7 +112,10 @@ func (r *secretProviderResource) Schema(_ context.Context, _ resource.SchemaRequ
 			"environments is configured per `cicada_secret_mapping`, so one credential serves any number " +
 			"of paths on the same store.\n\n" +
 			"- `Vault` providers read a HashiCorp Vault or OpenBao KV v2 secrets engine, authenticated with " +
-			"a token, or via AppRole login when `credential_id` is set.\n" +
+			"a token, or via AppRole login when `credential_id` is set. `namespace` reaches a namespaced " +
+			"Vault (HCP Vault Dedicated, Vault Enterprise), `kv_mount` a KV mount at a nested path, and " +
+			"`approle_mount` an AppRole auth method mounted elsewhere than `auth/approle`. Changing " +
+			"`namespace` or `kv_mount` reinterprets every mapping's `path` (none is rewritten).\n" +
 			"- `Barbican` providers read secret payloads from an OpenStack Key Manager, authenticated " +
 			"against Keystone with an application credential.\n" +
 			"- `Cicada` providers read environments of another Cicada Core (`Map` mode mappings, one remote " +
@@ -84,7 +128,8 @@ func (r *secretProviderResource) Schema(_ context.Context, _ resource.SchemaRequ
 			"`extra_hosts`). Give it a dedicated non-admin " +
 			"user on the remote, granted read on exactly the sourced environments.\n\n" +
 			"The provider credential is supplied exactly one of two ways: `credential` stores it on the " +
-			"Cicada database, envelope encrypted under an encryption key; `token_path` reads it from a " +
+			"Cicada database, envelope encrypted under an encryption key (`credential_wo` does the same as a " +
+			"write-only attribute, keeping it out of the Terraform state too); `token_path` reads it from a " +
 			"file on the Cicada Core host on use, so it can be rotated externally. Core sends what it reads " +
 			"there to `endpoint`, so setting or changing `token_path` needs a **super-admin** key (403 " +
 			"otherwise); the provider only sends it when it changes, or with a new endpoint (below), so other " +
@@ -108,25 +153,27 @@ func (r *secretProviderResource) Schema(_ context.Context, _ resource.SchemaRequ
 			"Creating the provider verifies the credential against the remote store (a `Cicada` provider " +
 			"also on every update carrying the credential or changing its endpoint or `credential_id`, " +
 			"and never accepts this Core's own address), so the store must be reachable from Cicada " +
-			"Core at apply time. The inline `credential` is write-only, so an update only sends it when " +
-			"it or the endpoint (or a `Cicada` provider's `credential_id`) changes, or on the switch from " +
-			"`token_path`: a credential changed outside Terraform is not restored by unrelated updates. A " +
+			"Core at apply time. Core never returns the inline credential, so an update only sends it when " +
+			"it (or `credential_wo_version`) or the endpoint (or a `Cicada` provider's `credential_id`) " +
+			"changes, or on the switch from `token_path`: a credential changed outside Terraform is not " +
+			"restored by unrelated updates. A " +
 			"new `encryption_key` alone moves the stored credential onto it " +
 			"(`UpdateSecretProviderEncryptionKey`) without sending or verifying it. Only " +
 			"`kind` forces a replacement; everything else updates in place (updates drop cached values). " +
 			"A destroy archives the provider: resolution through its mappings is suspended, but the " +
 			"mappings keep their environment claims until the provider is permanently deleted from the " +
 			"Archive page (which deletes them).",
-		Attributes: map[string]schema.Attribute{
+		Attributes: withVaultSettings(map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				MarkdownDescription: "The secret provider id (`secprov_...`).",
 				Computed:            true,
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"name": schema.StringAttribute{
-				MarkdownDescription: "The name of the secret provider. Must be unique.",
-				Required:            true,
-				Validators:          []validator.String{noSurroundingSpace},
+				MarkdownDescription: "The name of the secret provider. Must be unique, without control " +
+					"characters (line breaks, tabs, escapes).",
+				Required:   true,
+				Validators: []validator.String{noSurroundingSpace, noControlCharacters{}},
 			},
 			"kind": schema.StringAttribute{
 				MarkdownDescription: "`Vault` (also OpenBao), `Barbican` or `Cicada` (another Cicada Core).",
@@ -156,8 +203,9 @@ func (r *secretProviderResource) Schema(_ context.Context, _ resource.SchemaRequ
 			},
 			"credential_id": schema.StringAttribute{
 				MarkdownDescription: "`Vault` kind (optional): the AppRole role id; the provider then logs in " +
-					"through `auth/approle/login` and the credential (`credential` / `token_path`) holds the " +
-					"secret id (without it, the credential is a token). " +
+					"through the AppRole auth method (`auth/approle/login`, or under `approle_mount`) and the " +
+					"credential (`credential` / `token_path`) holds the secret id (without it, the credential " +
+					"is a token). " +
 					"`Barbican` kind (required): the Keystone application credential id (UUID). " +
 					"`Cicada` kind (optional): the remote api key (`K_..._K`), selecting api key auth with the " +
 					"credential holding its secret (`S_..._S`); null selects signing key auth. Changing it on " +
@@ -173,25 +221,26 @@ func (r *secretProviderResource) Schema(_ context.Context, _ resource.SchemaRequ
 					"`Cicada` kind: the remote api key's secret (`S_..._S`) with `credential_id`, else the " +
 					"private key of a signing key of the remote user (base64 PKCS#8 der as the remote's " +
 					"profile page shows it, or PEM; checked against the mode at plan time, never echoed). " +
-					"Write-only: never read back from the API. Exactly one of `credential` / `token_path` " +
-					"must be set.",
+					"Never read back from the API, but kept in the state (sensitive, in plain text in the " +
+					"state file): `credential_wo` keeps it out. Exactly one of `credential` / `credential_wo` / " +
+					"`token_path` must be set.",
 				Optional:  true,
 				Sensitive: true,
 				Validators: []validator.String{
-					stringvalidator.ExactlyOneOf(path.MatchRoot("token_path")),
+					stringvalidator.ExactlyOneOf(path.MatchRoot("credential_wo"), path.MatchRoot("token_path")),
 				},
 			},
+			"credential_wo":         secretProviderCredentialWo,
+			"credential_wo_version": secretProviderCredentialWoVersion,
 			"encryption_key": schema.StringAttribute{
 				MarkdownDescription: "The encryption key (`enckey_...`) `credential` is encrypted under. " +
 					"Defaults to the key the credential already rests under, else the default encryption key (the " +
-					"one with `default = true`, else the most recently created). Only valid with `credential`; null when `token_path` " +
-					"is used. Changing it alone moves the stored credential onto the new key " +
-					"(`UpdateSecretProviderEncryptionKey`) without sending it.",
-				Optional: true,
-				Computed: true,
-				Validators: []validator.String{
-					stringvalidator.AlsoRequires(path.MatchRoot("credential")),
-				},
+					"one with `default = true`, else the most recently created). Only valid with `credential` (or " +
+					"`credential_wo`); null when `token_path` is used. Changing it alone moves the stored credential " +
+					"onto the new key (`UpdateSecretProviderEncryptionKey`) without sending it.",
+				Optional:      true,
+				Computed:      true,
+				Validators:    []validator.String{requiresOneOf{"credential", "credential_wo"}},
 				PlanModifiers: []planmodifier.String{secretEncryptionKeyModifier{attr: "credential", what: "credential"}},
 			},
 			"token_path": schema.StringAttribute{
@@ -202,7 +251,7 @@ func (r *secretProviderResource) Schema(_ context.Context, _ resource.SchemaRequ
 					"signing key's private key (a key generated on the Core host, eg. `openssl genpkey " +
 					"-algorithm ed25519`, with its public key registered on the remote user's profile). " +
 					"The file is read on use, so it can be rotated externally. Exactly one of `credential` " +
-					"/ `token_path` must be set. Setting or changing it needs a **super-admin** key (Core " +
+					"/ `credential_wo` / `token_path` must be set. Setting or changing it needs a **super-admin** key (Core " +
 					"reads the file and sends it to `endpoint`), and so does changing `endpoint` (or a " +
 					"`Barbican` provider's `auth_endpoint`, or a `Cicada` provider's `credential_id`) while " +
 					"keeping it (the path is sent again as the credential re-entry).",
@@ -219,19 +268,20 @@ func (r *secretProviderResource) Schema(_ context.Context, _ resource.SchemaRequ
 			},
 			"created_at": createdAtAttr(),
 			"updated_at": updatedAtAttr(),
-		},
+		}, secretProviderVaultUse),
 	}
 }
 
-// validateSecretProvider rejects the kind-dependent config
-// combinations the API would refuse (or, on update, silently drop),
-// at plan time (ValidateConfig) and again before the create / update
-// request is sent, once every value is known. The kind-independent
-// rules are schema validators.
-func validateSecretProvider(m *secretProviderModel, diags *diag.Diagnostics) {
+// validate rejects the kind-dependent config combinations the API
+// would refuse (or, on update, silently drop), at plan time
+// (ValidateConfig) and again before the create / update request is
+// sent, once every value is known. The kind-independent rules are
+// schema validators.
+func (m *secretProviderModel) validate(diags *diag.Diagnostics) {
 	if m.Kind.IsUnknown() {
 		return
 	}
+	m.vault().validate(m.Kind.ValueString(), "secret providers", diags)
 	switch m.Kind.ValueString() {
 	case "Vault", "Cicada":
 		if !m.AuthEndpoint.IsNull() {
@@ -246,7 +296,7 @@ func validateSecretProvider(m *secretProviderModel, diags *diag.Diagnostics) {
 	}
 	if m.Kind.ValueString() == "Cicada" {
 		validateCicadaEndpoint(m.Endpoint, diags)
-		validateCicadaAuth(m.CredentialId, m.Credential, diags)
+		validateCicadaAuth(m.CredentialId, m.credentialInput(), diags)
 	}
 }
 
@@ -256,7 +306,7 @@ func (r *secretProviderResource) ValidateConfig(ctx context.Context, req resourc
 	if res.Diagnostics.HasError() {
 		return
 	}
-	validateSecretProvider(&config, &res.Diagnostics)
+	config.validate(&res.Diagnostics)
 	if config.Kind.ValueString() == "Cicada" {
 		cicadaHttpWarning(config.Endpoint, "secret provider", "The remote's secret values", &res.Diagnostics)
 	}
@@ -265,10 +315,11 @@ func (r *secretProviderResource) ValidateConfig(ctx context.Context, req resourc
 func (r *secretProviderResource) Create(ctx context.Context, req resource.CreateRequest, res *resource.CreateResponse) {
 	var plan secretProviderModel
 	res.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	configuredWriteOnly(ctx, req.Config, plan.writeOnly(), &res.Diagnostics)
 	if res.Diagnostics.HasError() {
 		return
 	}
-	validateSecretProvider(&plan, &res.Diagnostics)
+	plan.validate(&res.Diagnostics)
 	if res.Diagnostics.HasError() {
 		return
 	}
@@ -278,11 +329,15 @@ func (r *secretProviderResource) Create(ctx context.Context, req resource.Create
 		"endpoint":       plan.Endpoint.ValueString(),
 		"auth_endpoint":  optString(plan.AuthEndpoint),
 		"credential_id":  optString(plan.CredentialId),
-		"credential":     optString(plan.Credential),
+		"credential":     plan.credentialInput().send(),
 		"encryption_key": optString(plan.EncryptionKey),
 		"token_path":     optString(plan.TokenPath),
 		"cache_ttl_secs": optInt64(plan.CacheTtlSecs),
+		"namespace":      optString(plan.Namespace),
+		"kv_mount":       optString(plan.KvMount),
+		"approle_mount":  optString(plan.ApproleMount),
 	}
+	forgetWriteOnly(plan.writeOnly())
 	var provider client.SecretProvider
 	if err := r.client.Write(ctx, "CreateSecretProvider", body, &provider); err != nil {
 		res.Diagnostics.AddError("Failed to create secret provider", err.Error())
@@ -307,46 +362,18 @@ func (r *secretProviderResource) Read(ctx context.Context, req resource.ReadRequ
 }
 
 func (r *secretProviderResource) Update(ctx context.Context, req resource.UpdateRequest, res *resource.UpdateResponse) {
-	var plan, state secretProviderModel
-	res.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
-	res.Diagnostics.Append(req.State.Get(ctx, &state)...)
-	if res.Diagnostics.HasError() {
-		return
-	}
-	// The kind-specific fields below are only sent for their kind, so
-	// an invalid combination would otherwise be dropped silently and
-	// fail the apply as inconsistent.
-	validateSecretProvider(&plan, &res.Diagnostics)
-	if res.Diagnostics.HasError() {
-		return
-	}
-	var provider client.SecretProvider
-	requests := providerRequests{
-		what: "secret provider", update: "UpdateSecretProvider", move: "UpdateSecretProviderEncryptionKey",
-		id: state.Id.ValueString(), moveTo: secretProviderCredentialMove(&plan, &state),
-		body: secretProviderUpdateBody(&plan, &state), noop: secretProviderUpdateBody(&state, &state),
-	}
-	if !requests.send(ctx, r.client, &provider, func() {
-		moved := state
-		moved.fromApi(&provider)
-		res.Diagnostics.Append(res.State.Set(ctx, &moved)...)
-	}, &res.Diagnostics) {
-		return
-	}
-	plan.fromApi(&provider)
-	res.Diagnostics.Append(res.State.Set(ctx, &plan)...)
+	updateProvider[secretProviderModel, client.SecretProvider](ctx, r.client, req, res)
 }
 
-// secretProviderCredentialMove is the encryption key an update moves
-// the stored inline credential onto through
-// UpdateSecretProviderEncryptionKey, "" when it sends the credential
-// itself or leaves it alone: a new `encryption_key` with the
-// credential, its target and its source unchanged (see
-// movedCredentialKey).
-func secretProviderCredentialMove(plan, state *secretProviderModel) string {
-	unchanged := !plan.Credential.IsNull() && plan.Credential.Equal(state.Credential) && state.TokenPath.IsNull() &&
-		!credentialReentered(plan.target(), state.target()) && plan.CredentialId.Equal(state.CredentialId)
-	return movedCredentialKey(plan.EncryptionKey, state.EncryptionKey, unchanged)
+// requests is what an update of the plan over state sends: a new
+// `encryption_key` alone moves the stored credential
+// (UpdateSecretProviderEncryptionKey, see credentialMove).
+func (m *secretProviderModel) requests(state *secretProviderModel) providerRequests {
+	return providerRequests{
+		what: "secret provider", update: "UpdateSecretProvider", move: "UpdateSecretProviderEncryptionKey",
+		id: state.Id.ValueString(), moveTo: credentialMove(m.credential(), state.credential()),
+		body: secretProviderUpdateBody(m, state), noop: secretProviderUpdateBody(state, state),
+	}
 }
 
 // secretProviderUpdateBody is the UpdateSecretProvider body for a plan
@@ -363,17 +390,13 @@ func secretProviderUpdateBody(plan, state *secretProviderModel) map[string]any {
 	// when it changes, and as the re-entry a new endpoint (or Cicada
 	// api key / auth mode) needs (credentialReentered).
 	reentered := credentialReentered(plan.target(), state.target())
-	if !plan.Credential.IsNull() {
-		// The credential is write-only: state holds the one last sent
-		// (none after an import, so the configured one is sent once).
-		// It also travels on the switch from `token_path`. A new key
-		// alone moves the stored credential instead
-		// (secretProviderCredentialMove); with the credential or its
-		// target changing too, the key goes along with it
-		// (`encryption_key` may only accompany `credential`).
-		if secretProviderCredentialMove(plan, state) == "" && (reentered || !plan.Credential.Equal(state.Credential) ||
-			!plan.EncryptionKey.Equal(state.EncryptionKey) || !state.TokenPath.IsNull()) {
-			body["credential"] = plan.Credential.ValueString()
+	if plan.credentialInput().set() {
+		// See credentialResent: with the credential, its key or where
+		// it goes changing, the key goes along with it
+		// (`encryption_key` may only accompany `credential`), while a
+		// new key alone moves the stored credential instead.
+		if credentialResent(plan.credential(), state.credential()) {
+			body["credential"] = plan.credentialInput().configuredString()
 			body["encryption_key"] = optString(plan.EncryptionKey)
 		}
 	} else if reentered || !plan.TokenPath.Equal(state.TokenPath) || !state.EncryptionKey.IsNull() {
@@ -391,6 +414,9 @@ func secretProviderUpdateBody(plan, state *secretProviderModel) map[string]any {
 	if plan.Kind.ValueString() == "Barbican" {
 		body["auth_endpoint"] = optString(plan.AuthEndpoint)
 	}
+	if plan.Kind.ValueString() == "Vault" {
+		plan.vault().putChanged(body, state.vault())
+	}
 	// Only send credential_id when it changed. An absent field
 	// means unchanged; an empty string (a removed credential_id)
 	// clears it server side (Vault, and Cicada, switching to signing
@@ -406,6 +432,18 @@ func secretProviderUpdateBody(plan, state *secretProviderModel) map[string]any {
 func (m *secretProviderModel) target() providerTarget {
 	return providerTarget{m.Kind.ValueString(), m.Endpoint, m.AuthEndpoint, m.CredentialId}
 }
+
+// credential is the provider's inline credential, for the update rules
+// it shares with filesystem providers (credentialMove, credentialResent).
+func (m *secretProviderModel) credential() providerCredential {
+	return providerCredential{m.credentialInput(), m.EncryptionKey, m.TokenPath, m.target()}
+}
+
+// The write-only twin of the provider credential (see writeOnlyTwin).
+var secretProviderCredentialWo, secretProviderCredentialWoVersion = writeOnlyTwin("credential",
+	"Cicada stores it as it stores `credential`, and an update sends it when the version changes (or on a switch "+
+		"between `credential` and `credential_wo`), with a new endpoint or `credential_id` (the re-entry Core needs), "+
+		"and never otherwise")
 
 func (r *secretProviderResource) Delete(ctx context.Context, req resource.DeleteRequest, res *resource.DeleteResponse) {
 	r.deleteByID(ctx, req, "DeleteSecretProvider", "secret provider", &res.Diagnostics)

@@ -29,33 +29,177 @@ var (
 		path.MatchRoot("certificate_path"),
 		path.MatchRoot("certificate_key_path"),
 	}
+
+	// The write-only twins of the inline credential parts (see
+	// writeOnlyTwin): each conflicts with the credential files, as its
+	// plain attribute does, and the certificate key goes with a
+	// certificate in either form.
+	keyProviderCredentialWo, keyProviderCredentialWoVersion = writeOnlyTwin("credential",
+		keyProviderTwinSends, stringvalidator.ConflictsWith(keyProviderFilePaths...))
+	keyProviderCertificateWo, keyProviderCertificateWoVersion = writeOnlyTwin("certificate",
+		keyProviderTwinSends, stringvalidator.ConflictsWith(keyProviderFilePaths...))
+	keyProviderCertificateKeyWo, keyProviderCertificateKeyWoVersion = writeOnlyTwin("certificate_key",
+		keyProviderTwinSends, requiresOneOf{"certificate", "certificate_wo"})
 )
+
+// keyProviderTwinSends is when a key provider's inline credential
+// part goes out, in either form.
+const keyProviderTwinSends = "Cicada stores it as it stores the plain part, and an update sends the inline " +
+	"credential when a part's value or version changes (or a part switches between its plain attribute and its " +
+	"twin), with a new endpoint (or `credential_id`), and never otherwise"
+
+// keyProviderVaultUse is how a `Vault` key provider uses its Vault
+// settings: its `External` keys' paths are KV locations under them.
+// All three are part of the provider's connection, which Core lets
+// only a super admin change while encryption keys live on the provider
+// (ensure_may_reconnect), like the endpoint, without asking for the
+// credential again (it goes to the same server). A new namespace or KV
+// mount also relocates every key: Core rewrites no key's stored
+// `path`, so the keys are read at their paths with the new setting,
+// and the plan warns (keyRelocationWarning).
+var keyProviderVaultUse = vaultSettingUse{
+	located: "an `External` key's `path`",
+	changed: map[string]string{
+		vaultNamespaceAttr: keyRelocation("in the new namespace"),
+		vaultKvMountAttr:   keyRelocation("with the new mount"),
+		vaultApproleMountAttr: "Changing it is a connection change: it needs a **super-admin** key while encryption " +
+			"keys live on the provider (archived ones included), though not the credential again.",
+	},
+	modifiers: map[string][]planmodifier.String{
+		vaultNamespaceAttr: {keyRelocationWarning{vaultNamespaceAttr}},
+		vaultKvMountAttr:   {keyRelocationWarning{vaultKvMountAttr}},
+	},
+}
+
+// keyRelocation describes a change of a key provider's namespace or KV
+// mount, which has every key read at its `path` `where`.
+func keyRelocation(where string) string {
+	return "Changing it relocates every encryption key living on the provider, archived ones included: Core " +
+		"never rewrites a key's stored `path`, so each is read at its `path` " + where + " from then on, and one " +
+		"whose secret is not there fails to load (keys already loaded stay in memory until Core restarts or they " +
+		"are uninitialized). Move the keys' secrets in Vault first. The plan warns about such a change, which " +
+		"needs a **super-admin** key while encryption keys live on the provider."
+}
+
+// keyRelocationWarning warns at plan time about a change of a `Vault`
+// key provider's `namespace` or `kv_mount` (attr), which relocates
+// every encryption key living on the provider (keyRelocation). Core
+// takes the change (from a super admin while keys live on it), and
+// moving a mount whose secrets moved is legitimate, so it is a warning,
+// not an error. A value known only at apply may change, so it warns
+// too. A create has no keys yet, and a replacement (a new `kind`)
+// cannot happen while keys live on the provider (a destroy is refused
+// then), so neither warns. The provider cannot tell whether keys live
+// on it (the record does not say), so the warning says what happens to
+// those that do.
+type keyRelocationWarning struct{ attr string }
+
+func (w keyRelocationWarning) Description(context.Context) string {
+	return "Warns that a change of `" + w.attr + "` relocates every encryption key living on the provider."
+}
+
+func (w keyRelocationWarning) MarkdownDescription(ctx context.Context) string {
+	return w.Description(ctx)
+}
+
+func (w keyRelocationWarning) PlanModifyString(ctx context.Context, req planmodifier.StringRequest, res *planmodifier.StringResponse) {
+	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() || req.PlanValue.Equal(req.StateValue) {
+		return
+	}
+	var kind, priorKind types.String
+	res.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("kind"), &kind)...)
+	res.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root("kind"), &priorKind)...)
+	if res.Diagnostics.HasError() || !kind.Equal(priorKind) {
+		return
+	}
+	change := "`" + w.attr + "` changes from " + relocationValue(w.attr, req.StateValue) + " to " +
+		relocationValue(w.attr, req.PlanValue) + "."
+	if req.PlanValue.IsUnknown() {
+		change = "`" + w.attr + "` is known only at apply, and may differ from " +
+			relocationValue(w.attr, req.StateValue) + "."
+	}
+	res.Diagnostics.AddAttributeWarning(req.Path, "Changing "+w.attr+" relocates the provider's encryption keys",
+		change+" Cicada never rewrites a key's stored `path`: once this applies, every encryption key living on "+
+			"the provider (archived ones included) is read at its `path` with the new `"+w.attr+"`, and a key "+
+			"whose secret is not there fails to load (keys already loaded stay in memory until Core restarts or "+
+			"they are uninitialized). Move the keys' secrets in Vault first, or keep the current value. While keys "+
+			"live on the provider, the change needs a super-admin key (403 otherwise).")
+}
+
+// relocationValue spells a known namespace or KV mount (attr) for
+// keyRelocationWarning, an unset one by its default.
+func relocationValue(attr string, v types.String) string {
+	switch {
+	case !v.IsNull():
+		return "`" + v.ValueString() + "`"
+	case attr == vaultNamespaceAttr:
+		return "unset (the root namespace)"
+	default:
+		return "unset (the first segment of a key's `path` names the mount)"
+	}
+}
 
 func newKeyProviderResource() resource.Resource { return &keyProviderResource{} }
 
 type keyProviderResource struct{ baseResource }
 
 type keyProviderModel struct {
-	Id                 types.String `tfsdk:"id"`
-	Name               types.String `tfsdk:"name"`
-	Kind               types.String `tfsdk:"kind"`
-	Endpoint           types.String `tfsdk:"endpoint"`
-	AuthEndpoint       types.String `tfsdk:"auth_endpoint"`
-	KmsId              types.String `tfsdk:"kms_id"`
-	CredentialId       types.String `tfsdk:"credential_id"`
-	Credential         types.String `tfsdk:"credential"`
-	Certificate        types.String `tfsdk:"certificate"`
-	CertificateKey     types.String `tfsdk:"certificate_key"`
-	EncryptionKey      types.String `tfsdk:"encryption_key"`
-	TokenPath          types.String `tfsdk:"token_path"`
-	CertificatePath    types.String `tfsdk:"certificate_path"`
-	CertificateKeyPath types.String `tfsdk:"certificate_key_path"`
-	CreatedAt          types.String `tfsdk:"created_at"`
-	UpdatedAt          types.String `tfsdk:"updated_at"`
+	Id             types.String `tfsdk:"id"`
+	Name           types.String `tfsdk:"name"`
+	Kind           types.String `tfsdk:"kind"`
+	Endpoint       types.String `tfsdk:"endpoint"`
+	AuthEndpoint   types.String `tfsdk:"auth_endpoint"`
+	KmsId          types.String `tfsdk:"kms_id"`
+	CredentialId   types.String `tfsdk:"credential_id"`
+	Credential     types.String `tfsdk:"credential"`
+	Certificate    types.String `tfsdk:"certificate"`
+	CertificateKey types.String `tfsdk:"certificate_key"`
+	// The write-only twins of the three parts (see secretInput).
+	CredentialWo            types.String `tfsdk:"credential_wo"`
+	CredentialWoVersion     types.Int64  `tfsdk:"credential_wo_version"`
+	CertificateWo           types.String `tfsdk:"certificate_wo"`
+	CertificateWoVersion    types.Int64  `tfsdk:"certificate_wo_version"`
+	CertificateKeyWo        types.String `tfsdk:"certificate_key_wo"`
+	CertificateKeyWoVersion types.Int64  `tfsdk:"certificate_key_wo_version"`
+	EncryptionKey           types.String `tfsdk:"encryption_key"`
+	TokenPath               types.String `tfsdk:"token_path"`
+	CertificatePath         types.String `tfsdk:"certificate_path"`
+	CertificateKeyPath      types.String `tfsdk:"certificate_key_path"`
+	Namespace               types.String `tfsdk:"namespace"`
+	KvMount                 types.String `tfsdk:"kv_mount"`
+	ApproleMount            types.String `tfsdk:"approle_mount"`
+	CreatedAt               types.String `tfsdk:"created_at"`
+	UpdatedAt               types.String `tfsdk:"updated_at"`
 }
 
-// fromApi maps the record. The inline credential parts are never
-// returned by the API, so they are kept from config / state.
+// vault is the provider's Vault settings.
+func (m *keyProviderModel) vault() vaultSettings {
+	return vaultSettings{m.Namespace, m.KvMount, m.ApproleMount}
+}
+
+// credentialInput, certificateInput and certificateKeyInput are the
+// inline credential parts, each in either form.
+func (m *keyProviderModel) credentialInput() secretInput {
+	return secretInput{"credential", m.Credential, m.CredentialWo, m.CredentialWoVersion}
+}
+
+func (m *keyProviderModel) certificateInput() secretInput {
+	return secretInput{"certificate", m.Certificate, m.CertificateWo, m.CertificateWoVersion}
+}
+
+func (m *keyProviderModel) certificateKeyInput() secretInput {
+	return secretInput{"certificate_key", m.CertificateKey, m.CertificateKeyWo, m.CertificateKeyWoVersion}
+}
+
+func (m *keyProviderModel) writeOnly() map[string]*types.String {
+	return map[string]*types.String{
+		"credential_wo": &m.CredentialWo, "certificate_wo": &m.CertificateWo, "certificate_key_wo": &m.CertificateKeyWo,
+	}
+}
+
+// fromApi maps the record. The inline credential parts (and their
+// twins) are never returned by the API, so they are kept from config /
+// state.
 func (m *keyProviderModel) fromApi(p *client.KeyProvider) {
 	m.Id = types.StringValue(p.Id)
 	m.Name = types.StringValue(p.Name)
@@ -68,6 +212,9 @@ func (m *keyProviderModel) fromApi(p *client.KeyProvider) {
 	m.TokenPath = types.StringPointerValue(p.TokenPath)
 	m.CertificatePath = types.StringPointerValue(p.CertificatePath)
 	m.CertificateKeyPath = types.StringPointerValue(p.CertificateKeyPath)
+	m.Namespace = types.StringPointerValue(p.Namespace)
+	m.KvMount = types.StringPointerValue(p.KvMount)
+	m.ApproleMount = types.StringPointerValue(p.ApproleMount)
 	m.CreatedAt = types.StringValue(p.CreatedAt)
 	m.UpdatedAt = types.StringValue(p.UpdatedAt)
 }
@@ -87,7 +234,10 @@ func (r *keyProviderResource) Schema(_ context.Context, _ resource.SchemaRequest
 			"- `Barbican` providers connect to an OpenStack Key Manager, authenticated against Keystone " +
 			"(`auth_endpoint`) with an application credential (`credential_id` + secret).\n" +
 			"- `Vault` providers connect to a HashiCorp Vault or OpenBao, authenticated with a token, or via " +
-			"AppRole login when `credential_id` (the role id) is set.\n" +
+			"AppRole login when `credential_id` (the role id) is set. `namespace` reaches a namespaced Vault " +
+			"(HCP Vault Dedicated, Vault Enterprise), `kv_mount` a KV mount at a nested path, and " +
+			"`approle_mount` an AppRole auth method mounted elsewhere than `auth/approle`. Changing " +
+			"`namespace` or `kv_mount` relocates every key living on the provider (below).\n" +
 			"- `Cicada` providers connect to another Cicada Core acting as the KMS through its WrapKey / " +
 			"UnwrapKey api: `External` keys are wrapped under a remote encryption key (the key's `key_id`) " +
 			"holding the `kms` flag there. They authenticate as a user of the remote, like a `Cicada` " +
@@ -98,7 +248,8 @@ func (r *keyProviderResource) Schema(_ context.Context, _ resource.SchemaRequest
 			"`endpoint`, which the remote has to know itself by (its `host`, or one of its `extra_hosts`). " +
 			"`kms_id`, `auth_endpoint` and the certificate fields never apply.\n\n" +
 			"The credential is supplied exactly one of two ways: `credential` (plus `certificate` / " +
-			"`certificate_key` for `OvhKms` mTLS), stored on the Cicada database envelope encrypted under " +
+			"`certificate_key` for `OvhKms` mTLS; each part has a write-only twin, `credential_wo` and so on, " +
+			"which keeps it out of the Terraform state too), stored on the Cicada database envelope encrypted under " +
 			"an `encryption_key` bootstrap key of any kind (an `External` one chains this provider behind " +
 			"its provider; a chain leading back to this provider is refused); or the `token_path` / `certificate_path` / " +
 			"`certificate_key_path` files on the Cicada Core host, read on use so they can be rotated " +
@@ -122,15 +273,19 @@ func (r *keyProviderResource) Schema(_ context.Context, _ resource.SchemaRequest
 			"setting `credential_id` and the credential to it in one apply, then deleting the old one.\n\n" +
 			"~> Every load of the encryption keys living on a provider goes through its endpoint, which is " +
 			"handed their location on the KMS (or their wrapped material), so while any key lives on it " +
-			"(archived ones included) changing `endpoint`, `auth_endpoint`, `credential_id`, the inline " +
-			"credential parts or the credential file paths needs a **super-admin** key (403 otherwise). A " +
+			"(archived ones included) changing `endpoint`, `auth_endpoint`, `credential_id`, a `Vault` provider's " +
+			"`namespace` / `kv_mount` / `approle_mount`, the inline credential parts or the credential file paths " +
+			"needs a **super-admin** key (403 otherwise). A new `namespace` or `kv_mount` also relocates every key: " +
+			"Core never rewrites a key's stored `path`, so each is read at its `path` with the new setting from " +
+			"then on, and one whose secret is not there fails to load (move the secrets in Vault first; the plan " +
+			"warns about such a change). A " +
 			"new `encryption_key` alone moves the stored credential onto it (`UpdateKeyProviderEncryptionKey`) " +
 			"without sending it, which an admin key may do. A provider the app key (or a key holding a login " +
 			"provider's client secret) loads through, directly or down its chain, decides whether logins " +
 			"with TOTP and stored login providers work, so any update to it except a rename needs one. The " +
-			"provider sends `endpoint`, `auth_endpoint`, `credential_id` and the inline credential only " +
-			"when they change (and the credential with a new endpoint, above), so a rename works with an " +
-			"admin key.\n\n" +
+			"provider sends `endpoint`, `auth_endpoint`, `credential_id`, the Vault settings and the inline " +
+			"credential only when they change (and the credential with a new endpoint, above), so a rename works " +
+			"with an admin key.\n\n" +
 			"Creating a `Vault` / `Barbican` / `Cicada` provider verifies the credential against the KMS, so " +
 			"it must be reachable from Cicada Core at apply time (`OvhKms` is exercised when its first key is " +
 			"created). A `Cicada` provider is verified again on every update carrying the credential or " +
@@ -138,24 +293,25 @@ func (r *keyProviderResource) Schema(_ context.Context, _ resource.SchemaRequest
 			"Only `kind` and `kms_id` force a replacement; everything else " +
 			"updates in place (keys already loaded stay cached until Core restarts or they are " +
 			"uninitialized), and removing a credential part or file path from the config clears it, eg. " +
-			"an `OvhKms` provider dropping `token_path` for mTLS only. The inline credential is write-only, " +
-			"so an update sends it only when a part or the endpoint changes (or the provider switches from " +
-			"credential files), under the planned `encryption_key`: one changed outside Terraform is not " +
+			"an `OvhKms` provider dropping `token_path` for mTLS only. Core never returns the inline credential, " +
+			"so an update sends it only when a part (or a twin's version) or the endpoint changes (or the provider " +
+			"switches from credential files), under the planned `encryption_key`: one changed outside Terraform is not " +
 			"restored by unrelated updates. It then sends the `OvhKms` inline credential as exactly the configured " +
 			"parts, so a stored part the config leaves out is cleared, including one stored before an " +
 			"import. A destroy archives the provider, and " +
 			"is refused while an active encryption key lives on it (destroy the keys first — their archived " +
 			"records keep pinning the provider until both are permanently deleted from the Archive page).",
-		Attributes: map[string]schema.Attribute{
+		Attributes: withVaultSettings(map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				MarkdownDescription: "The key provider id (`keyprov_...`).",
 				Computed:            true,
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"name": schema.StringAttribute{
-				MarkdownDescription: "The name of the key provider. Must be unique.",
-				Required:            true,
-				Validators:          []validator.String{noSurroundingSpace},
+				MarkdownDescription: "The name of the key provider. Must be unique, without control " +
+					"characters (line breaks, tabs, escapes).",
+				Required:   true,
+				Validators: []validator.String{noSurroundingSpace, noControlCharacters{}},
 			},
 			"kind": schema.StringAttribute{
 				MarkdownDescription: "`OvhKms`, `Barbican`, `Vault` (also OpenBao) or `Cicada` (another Cicada Core).",
@@ -196,8 +352,9 @@ func (r *keyProviderResource) Schema(_ context.Context, _ resource.SchemaRequest
 			},
 			"credential_id": schema.StringAttribute{
 				MarkdownDescription: "`Barbican` kind (required): the Keystone application credential id (UUID). " +
-					"`Vault` kind (optional): the AppRole role id; the provider then logs in through " +
-					"`auth/approle/login` and the credential holds the secret id. " +
+					"`Vault` kind (optional): the AppRole role id; the provider then logs in through the " +
+					"AppRole auth method (`auth/approle/login`, or under `approle_mount`) and the credential " +
+					"holds the secret id. " +
 					"`Cicada` kind (optional): the remote api key (`K_..._K`), selecting api key auth with the " +
 					"credential holding its secret (`S_..._S`); null selects signing key auth. Changing it on " +
 					"a `Cicada` provider sends the configured credential along (Core needs it again: the " +
@@ -213,38 +370,50 @@ func (r *keyProviderResource) Schema(_ context.Context, _ resource.SchemaRequest
 					"is set. `Cicada` kind: the remote api key's secret (`S_..._S`) with `credential_id`, else " +
 					"the private key of a signing key of the remote user (base64 PKCS#8 der as the remote's " +
 					"profile page shows it, or PEM; checked against the mode at plan time, never echoed). " +
-					"Write-only: never read back from the API. Cannot be combined with the " +
+					"Never read back from the API, but kept in the state (sensitive, in plain text in the state " +
+					"file): `credential_wo` keeps it out. Cannot be combined with `credential_wo` or the " +
 					"credential file path fields. Changing it needs a **super-admin** key while encryption keys " +
 					"live on the provider.",
-				Optional:   true,
-				Sensitive:  true,
-				Validators: []validator.String{stringvalidator.ConflictsWith(keyProviderFilePaths...)},
+				Optional:  true,
+				Sensitive: true,
+				Validators: []validator.String{stringvalidator.ConflictsWith(
+					append([]path.Expression{path.MatchRoot("credential_wo")}, keyProviderFilePaths...)...)},
 			},
+			"credential_wo":         keyProviderCredentialWo,
+			"credential_wo_version": keyProviderCredentialWoVersion,
 			"certificate": schema.StringAttribute{
 				MarkdownDescription: "`OvhKms` kind only: the mTLS access certificate PEM, stored on the " +
 					"Cicada database encrypted under `encryption_key`. May also hold the private key " +
-					"(combined PEM) when `certificate_key` is not set. Write-only. Cannot be combined " +
-					"with the credential file path fields. Changing it needs a **super-admin** key while " +
+					"(combined PEM) when `certificate_key` is not set. Never read back from the API, but kept in " +
+					"the state: `certificate_wo` keeps it out. Cannot be combined with `certificate_wo` or the " +
+					"credential file path fields. Changing it needs a **super-admin** key while " +
 					"encryption keys live on the provider.",
-				Optional:   true,
-				Sensitive:  true,
-				Validators: []validator.String{stringvalidator.ConflictsWith(keyProviderFilePaths...)},
+				Optional:  true,
+				Sensitive: true,
+				Validators: []validator.String{stringvalidator.ConflictsWith(
+					append([]path.Expression{path.MatchRoot("certificate_wo")}, keyProviderFilePaths...)...)},
 			},
+			"certificate_wo":         keyProviderCertificateWo,
+			"certificate_wo_version": keyProviderCertificateWoVersion,
 			"certificate_key": schema.StringAttribute{
-				MarkdownDescription: "`OvhKms` kind only: the private key PEM for `certificate`, when it is " +
-					"not combined into it. Write-only. Changing it needs a **super-admin** key while encryption " +
-					"keys live on the provider.",
+				MarkdownDescription: "`OvhKms` kind only: the private key PEM for `certificate` (or " +
+					"`certificate_wo`), when it is not combined into it. Never read back from the API, but kept " +
+					"in the state: `certificate_key_wo` keeps it out. Changing it needs a **super-admin** key " +
+					"while encryption keys live on the provider.",
 				Optional:  true,
 				Sensitive: true,
 				Validators: []validator.String{
-					stringvalidator.AlsoRequires(path.MatchRoot("certificate")),
+					requiresOneOf{"certificate", "certificate_wo"},
+					stringvalidator.ConflictsWith(path.MatchRoot("certificate_key_wo")),
 				},
 			},
+			"certificate_key_wo":         keyProviderCertificateKeyWo,
+			"certificate_key_wo_version": keyProviderCertificateKeyWoVersion,
 			"encryption_key": schema.StringAttribute{
 				MarkdownDescription: "The bootstrap key (`enckey_...`, any kind) the inline credential is " +
 					"encrypted under. An `External` key chains this provider behind its own provider; one whose " +
 					"chain leads back to this provider is refused. Required alongside `credential` / " +
-					"`certificate`; null when credential files are used. Changing it alone moves the stored " +
+					"`certificate` (or their twins); null when credential files are used. Changing it alone moves the stored " +
 					"credential onto the new key (`UpdateKeyProviderEncryptionKey`) without sending it, which " +
 					"an admin key may do (a **super-admin** key on a provider the app key, or a key holding a " +
 					"login provider's client secret, loads through); with a changed part or endpoint it goes " +
@@ -291,22 +460,22 @@ func (r *keyProviderResource) Schema(_ context.Context, _ resource.SchemaRequest
 			},
 			"created_at": createdAtAttr(),
 			"updated_at": updatedAtAttr(),
-		},
+		}, keyProviderVaultUse),
 	}
 }
 
-// validateKeyProvider rejects the config combinations the API would
-// refuse (or, on update, silently drop) that the schema validators
-// cannot express: the bootstrap key going with an inline credential,
-// and the kind-dependent fields. Runs at plan time (ValidateConfig)
-// and again before the create / update request is sent, once every
-// value is known.
-func validateKeyProvider(m *keyProviderModel, diags *diag.Diagnostics) {
-	inline := !m.Credential.IsNull() || !m.Certificate.IsNull()
+// validate rejects the config combinations the API would refuse (or,
+// on update, silently drop) that the schema validators cannot express:
+// the bootstrap key going with an inline credential, and the
+// kind-dependent fields. Runs at plan time (ValidateConfig) and again
+// before the create / update request is sent, once every value is
+// known.
+func (m *keyProviderModel) validate(diags *diag.Diagnostics) {
+	inline := m.credentialInput().set() || m.certificateInput().set()
 	files := !m.TokenPath.IsNull() || !m.CertificatePath.IsNull() || !m.CertificateKeyPath.IsNull()
 	if !inline && !files {
 		diags.AddAttributeError(path.Root("credential"), "Missing credential",
-			"Key providers require a credential: `credential` (stored encrypted on the Cicada database under `encryption_key`) or `token_path` / `certificate_path` (files on the Core host).")
+			"Key providers require a credential: `credential` / `credential_wo` (stored encrypted on the Cicada database under `encryption_key`) or `token_path` / `certificate_path` (files on the Core host).")
 	}
 	if inline && m.EncryptionKey.IsNull() {
 		diags.AddAttributeError(path.Root("encryption_key"), "Inline credentials require a bootstrap key",
@@ -314,7 +483,7 @@ func validateKeyProvider(m *keyProviderModel, diags *diag.Diagnostics) {
 	}
 	if !inline && !m.EncryptionKey.IsNull() {
 		diags.AddAttributeError(path.Root("encryption_key"), "Bootstrap key only applies to inline credentials",
-			"`encryption_key` requires `credential` / `certificate`.")
+			"`encryption_key` requires `credential` / `certificate` (or their write-only twins).")
 	}
 	if m.Kind.IsUnknown() {
 		return
@@ -336,18 +505,19 @@ func validateKeyProvider(m *keyProviderModel, diags *diag.Diagnostics) {
 		}
 		fallthrough
 	case "Vault", "Cicada":
-		if !m.KmsId.IsNull() || !m.Certificate.IsNull() || !m.CertificatePath.IsNull() || !m.CertificateKeyPath.IsNull() {
+		if !m.KmsId.IsNull() || m.certificateInput().set() || !m.CertificatePath.IsNull() || !m.CertificateKeyPath.IsNull() {
 			diags.AddAttributeError(path.Root("kind"), "Config is only valid for OvhKms key providers",
-				"`kms_id`, `certificate`, `certificate_path` and `certificate_key_path` only apply to `OvhKms` providers.")
+				"`kms_id`, `certificate` (`certificate_wo`), `certificate_path` and `certificate_key_path` only apply to `OvhKms` providers.")
 		}
 		if m.Kind.ValueString() != "Barbican" && !m.AuthEndpoint.IsNull() {
 			diags.AddAttributeError(path.Root("auth_endpoint"), "Config is only valid for Barbican key providers",
 				"`auth_endpoint` only applies to `Barbican` providers.")
 		}
 	}
+	m.vault().validate(m.Kind.ValueString(), "key providers", diags)
 	if m.Kind.ValueString() == "Cicada" {
 		validateCicadaEndpoint(m.Endpoint, diags)
-		validateCicadaAuth(m.CredentialId, m.Credential, diags)
+		validateCicadaAuth(m.CredentialId, m.credentialInput(), diags)
 	}
 }
 
@@ -357,7 +527,7 @@ func (r *keyProviderResource) ValidateConfig(ctx context.Context, req resource.V
 	if res.Diagnostics.HasError() {
 		return
 	}
-	validateKeyProvider(&config, &res.Diagnostics)
+	config.validate(&res.Diagnostics)
 	if config.Kind.ValueString() == "Cicada" {
 		cicadaHttpWarning(config.Endpoint, "key provider", "Wrapped keys", &res.Diagnostics)
 	}
@@ -366,10 +536,11 @@ func (r *keyProviderResource) ValidateConfig(ctx context.Context, req resource.V
 func (r *keyProviderResource) Create(ctx context.Context, req resource.CreateRequest, res *resource.CreateResponse) {
 	var plan keyProviderModel
 	res.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	configuredWriteOnly(ctx, req.Config, plan.writeOnly(), &res.Diagnostics)
 	if res.Diagnostics.HasError() {
 		return
 	}
-	validateKeyProvider(&plan, &res.Diagnostics)
+	plan.validate(&res.Diagnostics)
 	if res.Diagnostics.HasError() {
 		return
 	}
@@ -380,14 +551,18 @@ func (r *keyProviderResource) Create(ctx context.Context, req resource.CreateReq
 		"auth_endpoint":        optString(plan.AuthEndpoint),
 		"kms_id":               optString(plan.KmsId),
 		"credential_id":        optString(plan.CredentialId),
-		"credential":           optString(plan.Credential),
-		"certificate":          optString(plan.Certificate),
-		"certificate_key":      optString(plan.CertificateKey),
+		"credential":           plan.credentialInput().send(),
+		"certificate":          plan.certificateInput().send(),
+		"certificate_key":      plan.certificateKeyInput().send(),
 		"encryption_key":       optString(plan.EncryptionKey),
 		"token_path":           optString(plan.TokenPath),
 		"certificate_path":     optString(plan.CertificatePath),
 		"certificate_key_path": optString(plan.CertificateKeyPath),
+		"namespace":            optString(plan.Namespace),
+		"kv_mount":             optString(plan.KvMount),
+		"approle_mount":        optString(plan.ApproleMount),
 	}
+	forgetWriteOnly(plan.writeOnly())
 	var provider client.KeyProvider
 	if err := r.client.Write(ctx, "CreateKeyProvider", body, &provider); err != nil {
 		res.Diagnostics.AddError("Failed to create key provider", err.Error())
@@ -412,46 +587,32 @@ func (r *keyProviderResource) Read(ctx context.Context, req resource.ReadRequest
 }
 
 func (r *keyProviderResource) Update(ctx context.Context, req resource.UpdateRequest, res *resource.UpdateResponse) {
-	var plan, state keyProviderModel
-	res.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
-	res.Diagnostics.Append(req.State.Get(ctx, &state)...)
-	if res.Diagnostics.HasError() {
-		return
-	}
-	// The kind-specific fields below are only sent for their kind, so
-	// an invalid combination would otherwise be dropped silently and
-	// fail the apply as inconsistent.
-	validateKeyProvider(&plan, &res.Diagnostics)
-	if res.Diagnostics.HasError() {
-		return
-	}
-	var provider client.KeyProvider
-	requests := providerRequests{
+	updateProvider[keyProviderModel, client.KeyProvider](ctx, r.client, req, res)
+}
+
+// requests is what an update of the plan over state sends: a new
+// bootstrap key alone moves the stored credential
+// (UpdateKeyProviderEncryptionKey, see keyProviderCredentialMove).
+func (m *keyProviderModel) requests(state *keyProviderModel) providerRequests {
+	return providerRequests{
 		what: "key provider", update: "UpdateKeyProvider", move: "UpdateKeyProviderEncryptionKey",
-		id: state.Id.ValueString(), moveTo: keyProviderCredentialMove(&plan, &state),
-		body: keyProviderUpdateBody(&plan, &state), noop: keyProviderUpdateBody(&state, &state),
+		id: state.Id.ValueString(), moveTo: keyProviderCredentialMove(m, state),
+		body: keyProviderUpdateBody(m, state), noop: keyProviderUpdateBody(state, state),
 	}
-	if !requests.send(ctx, r.client, &provider, func() {
-		moved := state
-		moved.fromApi(&provider)
-		res.Diagnostics.Append(res.State.Set(ctx, &moved)...)
-	}, &res.Diagnostics) {
-		return
-	}
-	plan.fromApi(&provider)
-	res.Diagnostics.Append(res.State.Set(ctx, &plan)...)
 }
 
 // keyProviderCredentialMove is the bootstrap key an update moves the
 // stored inline credential onto through UpdateKeyProviderEncryptionKey,
 // "" when it sends the credential itself or leaves it alone: a new
-// `encryption_key` with every part, the target and the source
-// unchanged (see movedCredentialKey).
+// `encryption_key` with every part (in the same form, a twin under the
+// same version), the target and the source unchanged (see
+// movedCredentialKey).
 func keyProviderCredentialMove(plan, state *keyProviderModel) string {
-	inline := !plan.Credential.IsNull() || !plan.Certificate.IsNull()
+	inline := plan.credentialInput().set() || plan.certificateInput().set()
 	unchanged := inline && !credentialReentered(plan.target(), state.target()) &&
-		plan.CredentialId.Equal(state.CredentialId) && plan.Credential.Equal(state.Credential) &&
-		plan.Certificate.Equal(state.Certificate) && plan.CertificateKey.Equal(state.CertificateKey) &&
+		plan.CredentialId.Equal(state.CredentialId) && plan.credentialInput().equal(state.credentialInput()) &&
+		plan.certificateInput().equal(state.certificateInput()) &&
+		plan.certificateKeyInput().equal(state.certificateKeyInput()) &&
 		state.TokenPath.IsNull() && state.CertificatePath.IsNull() && state.CertificateKeyPath.IsNull()
 	return movedCredentialKey(plan.EncryptionKey, state.EncryptionKey, unchanged)
 }
@@ -462,13 +623,14 @@ func keyProviderCredentialMove(plan, state *keyProviderModel) string {
 // (and any such field of a provider the app key, or a key holding a
 // login provider's client secret, loads through, whenever the request
 // carries it), and a file path from one on any provider. So `endpoint`,
-// `auth_endpoint`, `credential_id`, the inline credential and the paths
-// only travel when they change (or go along with a new endpoint — or a
-// `Cicada` provider's new `credential_id` — as the credential re-entry
-// Core requires), and a rename, or any other update leaving them alone,
-// works with an admin key. A new bootstrap key alone sends no
-// credential either: UpdateKeyProviderEncryptionKey moves the stored
-// one (keyProviderCredentialMove).
+// `auth_endpoint`, `credential_id`, the Vault settings, the inline
+// credential and the paths only travel when they change (the credential
+// and the paths also go along with a new endpoint — or a `Cicada`
+// provider's new `credential_id` — as the credential re-entry Core
+// requires; a new Vault setting needs none), and a rename, or any other
+// update leaving them alone, works with an admin key. A new bootstrap
+// key alone sends no credential either: UpdateKeyProviderEncryptionKey
+// moves the stored one (keyProviderCredentialMove).
 func keyProviderUpdateBody(plan, state *keyProviderModel) map[string]any {
 	kind := plan.Kind.ValueString()
 	// A new endpoint (or Cicada credential_id) re-sends the configured
@@ -486,20 +648,23 @@ func keyProviderUpdateBody(plan, state *keyProviderModel) map[string]any {
 	if kind == "Barbican" && !plan.AuthEndpoint.Equal(state.AuthEndpoint) {
 		body["auth_endpoint"] = optString(plan.AuthEndpoint)
 	}
+	if kind == "Vault" {
+		plan.vault().putChanged(body, state.vault())
+	}
 	// The credential source in the plan wins: the API treats each
 	// as a switch to that source, so sending the planned one applies
 	// source / bootstrap key changes. A part or path the config dropped
 	// is sent as "", which clears it: null would keep the stored one
 	// in effect.
-	if !plan.Credential.IsNull() || !plan.Certificate.IsNull() {
-		// The inline parts are write-only: state holds the configured
-		// ones last sent (none after an import). They travel when they
-		// change (with the planned bootstrap key, which may only go
-		// along with a part), on the switch from credential files, and
-		// with a new endpoint (or `Cicada` credential_id); a credential
-		// changed outside Terraform stays until then. A new bootstrap
-		// key alone moves the stored credential instead
-		// (keyProviderCredentialMove).
+	if plan.credentialInput().set() || plan.certificateInput().set() {
+		// Core never returns the inline parts: state holds the plain
+		// ones last sent, or the twins' versions (neither after an
+		// import). They travel when they change (with the planned
+		// bootstrap key, which may only go along with a part), on the
+		// switch from credential files, and with a new endpoint (or
+		// `Cicada` credential_id); a credential changed outside
+		// Terraform stays until then. A new bootstrap key alone moves
+		// the stored credential instead (keyProviderCredentialMove).
 		if keyProviderCredentialMove(plan, state) == "" && (reentered || keyProviderInlineChanged(plan, state)) {
 			if kind == "OvhKms" {
 				// The planned token / certificate are the whole inline
@@ -508,13 +673,13 @@ func keyProviderUpdateBody(plan, state *keyProviderModel) map[string]any {
 				// State cannot tell whether one is stored (these are
 				// never read back, so an imported provider holds
 				// neither).
-				body["credential"] = stringOrClear(plan.Credential)
-				body["certificate"] = stringOrClear(plan.Certificate)
+				body["credential"] = plan.credentialInput().sendOrClear()
+				body["certificate"] = plan.certificateInput().sendOrClear()
 			} else {
-				body["credential"] = optString(plan.Credential)
-				body["certificate"] = optString(plan.Certificate)
+				body["credential"] = plan.credentialInput().send()
+				body["certificate"] = plan.certificateInput().send()
 			}
-			body["certificate_key"] = optString(plan.CertificateKey)
+			body["certificate_key"] = plan.certificateKeyInput().send()
 			body["encryption_key"] = optString(plan.EncryptionKey)
 		}
 	} else {
@@ -545,13 +710,14 @@ func keyProviderUpdateBody(plan, state *keyProviderModel) map[string]any {
 }
 
 // keyProviderInlineChanged reports whether the planned inline
-// credential differs from what state last sent: a part or the bootstrap
-// key changed, or state reads credential files (a switch from them;
-// Core drops the paths when an inline credential is stored).
+// credential differs from what state last sent: a part (its value, its
+// twin's version, or its form) or the bootstrap key changed, or state
+// reads credential files (a switch from them; Core drops the paths when
+// an inline credential is stored).
 func keyProviderInlineChanged(plan, state *keyProviderModel) bool {
-	return !plan.Credential.Equal(state.Credential) ||
-		!plan.Certificate.Equal(state.Certificate) ||
-		!plan.CertificateKey.Equal(state.CertificateKey) ||
+	return !plan.credentialInput().equal(state.credentialInput()) ||
+		!plan.certificateInput().equal(state.certificateInput()) ||
+		!plan.certificateKeyInput().equal(state.certificateKeyInput()) ||
 		!plan.EncryptionKey.Equal(state.EncryptionKey) ||
 		!state.TokenPath.IsNull() || !state.CertificatePath.IsNull() || !state.CertificateKeyPath.IsNull()
 }
@@ -563,8 +729,10 @@ func (m *keyProviderModel) target() providerTarget {
 }
 
 // putChangedPath adds a credential file path to an UpdateKeyProvider
-// body when it changed from state (or `always`), as clearableString
-// has it: "" when the config dropped it, else the planned value.
+// body (or a Vault namespace / mount path to a provider update, see
+// vaultSettings) when it changed from state (or `always`), as
+// clearableString has it: "" when the config dropped it, else the
+// planned value.
 func putChangedPath(body map[string]any, field string, plan, state types.String, always bool) {
 	if always || !plan.Equal(state) {
 		body[field] = clearableString(plan, state)
@@ -576,17 +744,6 @@ func putChangedPath(body map[string]any, field string, plan, state types.String,
 // state holds, else the planned value (null leaves it unchanged).
 func clearableString(plan, state types.String) *string {
 	if plan.IsNull() && !state.IsNull() && !state.IsUnknown() {
-		empty := ""
-		return &empty
-	}
-	return optString(plan)
-}
-
-// stringOrClear is the update value of an attribute UpdateKeyProvider
-// clears on an empty string, when the plan is authoritative: "" for a
-// null value, else the planned value.
-func stringOrClear(plan types.String) *string {
-	if plan.IsNull() {
 		empty := ""
 		return &empty
 	}
