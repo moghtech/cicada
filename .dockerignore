@@ -1,0 +1,15 @@
+# The build context of the images built from the repository root
+# (bin/*.Dockerfile, bin/core, bin/periphery, ui/Dockerfile). Each
+# image installs its own node_modules and builds its own client / ui
+# dist and binaries: local ones would only bloat the context, and
+# copied over a clean install they would change the build (a dev
+# checkout's `ui/.env.development` set the UI's Core host). Local
+# configuration, keys and data never belong in an image layer.
+**/node_modules
+**/dist
+**/target
+target-*
+**/.env*
+.dev
+.cicada
+.claude

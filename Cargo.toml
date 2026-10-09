@@ -14,31 +14,34 @@ repository = "https://github.com/moghtech/cicada"
 homepage = "https://mogh.tech/cicada"
 
 [workspace.dependencies]
-cicada_client = { version = "0.23.0", default-features = false }
+cicada_client = { version = "0.24.0", default-features = false }
 
 # MOGH
-mogh_config = { version = "3.0.4", features = ["cicada"] }
-mogh_server = { version = "2.2.0", features = ["openapi"] }
+mogh_logger = { version = "2.0.0", default-features = false }
+mogh_server = { version = "3.0.0", features = ["openapi"] }
 async_timing_util = "1.1.0"
-mogh_auth_client = "7.0.0"
-mogh_auth_server = "7.0.0"
-mogh_secret_file = "1.3.0"
-mogh_encryption = "2.1.0"
-mogh_rate_limit = "2.2.1"
-mogh_supporter = "1.0.1"
-mogh_resolver = "1.0.1"
-mogh_logger = "1.5.0"
-mogh_error = "1.1.0"
-mogh_pki = "3.0.0"
+mogh_auth_client = "8.0.0"
+mogh_auth_server = "8.0.0"
+mogh_secret_file = "2.0.0"
+mogh_encryption = "3.0.0"
+mogh_rate_limit = "3.0.0"
+mogh_supporter = "2.0.0"
+mogh_resolver = "2.0.0"
+mogh_config = "4.0.0"
+mogh_cache = "2.0.0"
+mogh_error = "2.0.0"
+mogh_pki = "4.0.0"
 
 # ASYNC
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "query", "rustls"] }
 tokio = { version = "1.53.2", features = ["full"] }
+tokio-util = { version = "0.7.20", features = ["rt"] }
 data-encoding = "2.11.1"
 futures-util = "0.3.34"
 
 # SERVER
 tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect", "handshake", "rustls-tls-native-roots"] }
+hyper-util = { version = "0.1.21", default-features = false, features = ["client-proxy"] }
 axum = { version = "0.8.9", features = ["json", "ws"] }
 tower = { version = "0.5.3", features = ["util"] }
 http = "1.5.0"
@@ -49,8 +52,10 @@ utoipa = "6.0.0"
 # SER/DE
 serde = { version = "1.0.229", features = ["derive"] }
 strum = { version = "0.28.0", features = ["derive"] }
-serde_json = "1.0.151"
+serde_json = { version = "1.0.151", features = ["raw_value"] }
 sha2 = "0.11.0"
+# the keyed markers of rendered filesystem sources.
+hkdf = "0.13.0"
 
 # LOGGING
 tracing = "0.1.44"
@@ -61,10 +66,10 @@ envy = "0.4.2"
 
 # CRYPTO / AUTH
 rustls = { version = "0.23.45", features = ["aws-lc-rs"] }
+jsonwebtoken = { version = "11.1.0", features = ["aws_lc_rs"] }
 tokio-rustls = { version = "0.26.6", default-features = false }
 rustls-native-certs = "0.8.4"
 bcrypt = "0.19.3"
-jsonwebtoken = { version = "11.1.0", features = ["aws_lc_rs"] }
 
 # ERROR
 anyhow = "1.0.104"
@@ -78,26 +83,27 @@ chrono = { version = "0.4.45", features = ["serde"] }
 
 # MISC
 uuid = { version = "1.27.0", features = ["v7", "serde"] }
-typeshare = "1.0.5"
-colored = "3.1.1"
-dashmap = "6.2.1"
+secrecy = { version = "0.10.3", features = ["serde"] }
 gix = { version = "0.89.0", features = [
   "blocking-network-client",
   "blocking-http-transport-reqwest-rust-tls",
 ] }
+shell-words = "1.1.1"
+typeshare = "1.0.5"
+colored = "3.1.1"
+dashmap = "6.2.1"
+zeroize = "1.9.1"
 fuser = "0.18.0"
-notify = { version = "8.2.0", default-features = false }
 regex = "1.13.1"
 libc = "0.2.190"
-shell-words = "1.1.1"
 rand = "0.10.3"
-secrecy = { version = "0.10.3", features = ["serde"] }
-zeroize = "1.9.1"
 ulid = "3.0.0"
 
 [patch.crates-io]
 cicada_client = { path = "client/rs" }
 cicada_loader = { path = "lib/loader" }
+
+mogh_config = { path = "../lib/crates/config" }
 
 [profile.release]
 strip = "debuginfo"
