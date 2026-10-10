@@ -35,16 +35,14 @@ RUN mv /app/arch/${TARGETPLATFORM} /usr/local/bin/ccore && rm -r /app/arch
 COPY ./config/core.config.toml /config/.default.config.toml
 COPY --from=ui /ui /app/ui
 
-# The directories Core writes to, owned by the non-root user it runs
-# as: the first encryption key goes to /config/keys, the git
-# repository caches to /repo-cache.
+# The directories Core writes to must be owned by the non-root user.
+# User 65532 is the built-in nonroot user in gcr.io/distroless/cc-debian13.
 RUN install -d -o 65532 -g 65532 -m 0700 /config/keys /repo-cache
 
-# Run as a non-root user (the uid / gid of distroless's nonroot, as
-# the other Core images), the owner of the directories above. A volume
-# or bind mount there must be writable by it: a fresh named volume
-# takes the directory's owner, an existing one may need a
-# `chown -R 65532:65532`.
+# Run as gcr.io/distroless/cc-debian13 nonroot user.
+# A volume or bind mount there must be writable by this user.
+# A fresh named volume takes the directory's owner, an existing
+# one may need a `chown -R 65532:65532`.
 USER 65532:65532
 
 # Hint at the port

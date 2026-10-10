@@ -11,22 +11,22 @@ FROM node:26-alpine AS ui-builder
 WORKDIR /builder
 COPY ./ui ./ui
 COPY ./client/ts ./client/ts
-# Core serves the UI: it calls the Core it was loaded from, whatever a
-# `.env*` file says (Vite takes a VITE_* process variable over them).
+
+# Ensure VITE_CICADA_HOST is empty in the UI build.
+# It points to the page origin otherwise, as designed.
 ENV VITE_CICADA_HOST=""
 RUN cd client/ts && npm ci && npm run build
 RUN cd ui && npm ci && npm run build
 
-# The directories Core writes to, owned by the non-root user it runs
-# as: the first encryption key goes to /config/keys, the git
-# repository caches to /repo-cache.
+# The directories Core writes to must be owned by the non-root user.
+# User 65532 is the built-in nonroot user in gcr.io/distroless/cc-debian13.
 FROM debian:trixie-slim AS dirs
 RUN install -d -o 65532 -g 65532 -m 0700 /dirs/config/keys /dirs/repo-cache
 
-# Pinned to a Debian release (as the dirs stage), never the untagged
-# image, which follows distroless's default release: the runtime's
-# glibc is then never older than the one the binary was linked
-# against, and the base doesn't change Debian release unannounced.
+# Copy binaries to distroless base, pinned to the Debian release the
+# binary is built on (rust:*-trixie, and the dirs stage): the untagged
+# image follows distroless's default release, whose glibc may be older
+# than the one the binary was linked against.
 FROM gcr.io/distroless/cc-debian13
 
 # Copy
@@ -35,9 +35,9 @@ COPY ./config/core.config.toml /config/.default.config.toml
 COPY --from=ui-builder /builder/ui/dist /app/ui
 COPY --from=binaries /ccore /usr/local/bin/ccore
 
-# Run as distroless's non-root user (nonroot), the owner of the
-# directories above. A volume or bind mount there must be writable by
-# it: a fresh named volume takes the directory's owner, an existing
+# Run as gcr.io/distroless/cc-debian13 nonroot user.
+# A volume or bind mount there must be writable by this user.
+# A fresh named volume takes the directory's owner, an existing
 # one may need a `chown -R 65532:65532`.
 USER 65532:65532
 
