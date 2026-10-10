@@ -1,45 +1,60 @@
-import { useShiftKeyListener } from "mogh_ui";
+import CreateDraftPopover, {
+  DraftFormHeader,
+} from "@/components/create-draft-popover";
 import { useInvalidate, useWrite } from "@/lib/hooks";
-import { Button, Popover, Select, Stack, TextInput } from "@mantine/core";
+import { Button, Select, Stack, TextInput } from "@mantine/core";
 import { useForm } from "@mantine/form";
-import { useDisclosure } from "@mantine/hooks";
 import { notifications } from "@mantine/notifications";
 import { Plus } from "lucide-react";
 import GroupMultiSelector from "@/components/group-multi-selector";
 import CidrWhitelistInput from "@/components/cidr-whitelist-input";
-import { keyMaxAgeOptions } from "@/components/key-max-age-selector";
-import { publicKeyValue, requiredPublicKeyError } from "@/lib/signing-key";
+import {
+  keyMaxAgeOption,
+  keyMaxAgeOptions,
+} from "@/components/key-max-age-selector";
+import {
+  draftPublicKey,
+  publicKeyValue,
+  requiredPublicKeyError,
+} from "@/lib/signing-key";
 import { labelError } from "@/lib/names";
 
+const EMPTY_DRAFT = {
+  name: "",
+  enabled: true,
+  groups: [] as string[],
+  cidr_whitelist: [] as string[],
+  public_key: "",
+  /** Seconds, as the select's string value. */
+  key_max_age_secs: "0",
+};
+
+type DeviceDraft = typeof EMPTY_DRAFT;
+
+/** Create a device by hand, with a public key of its own. Core needs
+ * a recent login for it (the reauthentication prompt otherwise: the
+ * login page and back), so the form keeps its draft. */
 export default function CreateDevice() {
-  const [opened, { open, close, toggle }] = useDisclosure(false);
-  useShiftKeyListener("N", () => open());
   return (
-    <Popover
-      opened={opened}
-      position="bottom-start"
-      offset={16}
-      width="500"
-      onChange={toggle}
-      trapFocus
+    <CreateDraftPopover
+      label="Create Device"
+      draftKey="create-device-draft-v1"
+      emptyDraft={EMPTY_DRAFT}
     >
-      <Popover.Target>
-        <Button onClick={toggle} leftSection={<Plus size="1rem" />}>
-          Create Device
-        </Button>
-      </Popover.Target>
-      <Popover.Dropdown
-        p="1rem"
-        mah="calc(100vh - 300px)"
-        style={{ overflowY: "auto" }}
-      >
-        <CreateDeviceForm close={close} />
-      </Popover.Dropdown>
-    </Popover>
+      {(props) => <CreateDeviceForm {...props} />}
+    </CreateDraftPopover>
   );
 }
 
-function CreateDeviceForm({ close }: { close: () => void }) {
+function CreateDeviceForm({
+  close,
+  draft,
+  setDraft,
+}: {
+  close: () => void;
+  draft: DeviceDraft;
+  setDraft: (draft: DeviceDraft) => void;
+}) {
   const inv = useInvalidate();
   const { mutate, isPending } = useWrite("CreateDevice", {
     onSuccess: ({}) => {
@@ -48,33 +63,38 @@ function CreateDeviceForm({ close }: { close: () => void }) {
         color: "green",
       });
       inv(["ListDevices"], ["ListGroups"]);
+      setDraft(EMPTY_DRAFT);
       close();
     },
   });
-  const form = useForm<{
-    name: string;
-    enabled: boolean;
-    groups: string[];
-    cidr_whitelist: string[];
-    public_key: string;
-    /** Seconds, as the select's string value. */
-    key_max_age_secs: string;
-  }>({
+  const form = useForm<DeviceDraft>({
     mode: "uncontrolled",
+    // A draft persisted before a field existed fills it from the
+    // empty draft. The draft keeps the public key once it is one
+    // (`draftPublicKey`): a private key pasted in its place never
+    // reaches localStorage.
     initialValues: {
-      name: "",
-      enabled: true,
-      groups: [],
-      cidr_whitelist: [],
-      public_key: "",
-      key_max_age_secs: "0",
+      ...EMPTY_DRAFT,
+      ...draft,
+      public_key: draftPublicKey(draft.public_key, "device"),
+      key_max_age_secs: keyMaxAgeOption(draft.key_max_age_secs),
     },
     validate: {
       name: labelError,
       public_key: (public_key: string) =>
         requiredPublicKeyError(public_key, "device"),
     },
+    onValuesChange: (values) =>
+      setDraft({
+        ...values,
+        public_key: draftPublicKey(values.public_key, "device"),
+      }),
   });
+  const clear = () => {
+    form.setValues(EMPTY_DRAFT);
+    form.resetDirty(EMPTY_DRAFT);
+    setDraft(EMPTY_DRAFT);
+  };
 
   return (
     <Stack
@@ -93,6 +113,7 @@ function CreateDeviceForm({ close }: { close: () => void }) {
         />
       )}
     >
+      <DraftFormHeader title="New Device" onClear={clear} />
       <TextInput
         {...form.getInputProps("name")}
         autoFocus

@@ -106,6 +106,16 @@ export function publicKeyError(
     : `Not an Ed25519 public key: base64 SPKI starts with ${ED25519_SPKI_PREFIX}, or paste the PEM`;
 }
 
+/** What a form's draft (`lib/drafts.ts`) keeps of a public key
+ * field: the key once it is one (`null` from [publicKeyError]), else
+ * nothing. A private key pasted in its place (which the form
+ * refuses) never reaches localStorage, and a restored key which no
+ * longer passes is typed again rather than silently blocking the
+ * form: a restored value is never validated until it changes. */
+export function draftPublicKey(value: string, of: PublicKeyOf): string {
+  return publicKeyError(value, of) ? "" : value;
+}
+
 /** [publicKeyError] for a field which needs a key. */
 export function requiredPublicKeyError(
   value: string,

@@ -1,6 +1,11 @@
 import InlineCode from "@/components/inline-code";
+import { useDraft } from "@/lib/drafts";
 import { useInvalidate, useWrite } from "@/lib/hooks";
-import { expiresTimestamp, type ExpiresOption } from "@/lib/expires";
+import {
+  expiresOption,
+  expiresTimestamp,
+  type ExpiresOption,
+} from "@/lib/expires";
 import { Button, Group, Modal, Select, Stack, Text } from "@mantine/core";
 import { useDisclosure } from "@mantine/hooks";
 import { notifications } from "@mantine/notifications";
@@ -11,7 +16,9 @@ import { HoldOpen, RevealOnce, useHoldOpen } from "mogh_ui";
 import { useState } from "react";
 
 /** Create a recovery key for a device: the private key is shown
- * once, in the modal, after creation. */
+ * once, in the modal, after creation. Core needs a recent login for
+ * it (the reauthentication prompt otherwise: the login page and
+ * back), so the form keeps its draft. */
 export default function CreateRecoveryKey({
   device,
 }: {
@@ -54,6 +61,9 @@ const EXPIRES_OPTIONS = [
   "Never",
 ] as const satisfies readonly ExpiresOption[];
 type ExpiresOptions = (typeof EXPIRES_OPTIONS)[number];
+
+const EMPTY_DRAFT = { expires: "24 hours" as ExpiresOptions };
+
 function CreateRecoveryKeyForm({
   device,
   close,
@@ -62,7 +72,17 @@ function CreateRecoveryKeyForm({
   close: () => void;
 }) {
   const inv = useInvalidate();
-  const [expires, setExpires] = useState<ExpiresOptions>("24 hours");
+  // The draft is the signed in user's, for every device: the choice
+  // is the key's, not the device's.
+  const [draft, setDraft] = useDraft(
+    "create-recovery-key-draft-v1",
+    EMPTY_DRAFT,
+  );
+  const expires = expiresOption(
+    draft.expires,
+    EXPIRES_OPTIONS,
+    EMPTY_DRAFT.expires,
+  );
   const [privateKey, setPrivateKey] = useState<string | null>(null);
   const { mutate, isPending } = useWrite("CreateRecoveryKey", {
     onSuccess: ({ private_key }) => {
@@ -71,6 +91,7 @@ function CreateRecoveryKeyForm({
         color: "green",
       });
       inv(["ListRecoveryKeys"]);
+      setDraft(EMPTY_DRAFT);
       setPrivateKey(private_key);
     },
   });
@@ -103,7 +124,9 @@ function CreateRecoveryKeyForm({
         description="An unused recovery key stops working after this."
         data={EXPIRES_OPTIONS}
         value={expires}
-        onChange={(value) => value && setExpires(value as ExpiresOptions)}
+        onChange={(value) =>
+          value && setDraft({ expires: value as ExpiresOptions })
+        }
         allowDeselect={false}
       />
       {!device.enabled && (

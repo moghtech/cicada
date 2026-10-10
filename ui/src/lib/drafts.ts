@@ -115,6 +115,9 @@ function readRaw(key: string | undefined): string | null {
 }
 
 function writeRaw(key: string, value: string | null) {
+  // Unchanged (a form stripping a secret typed into it saves the
+  // same draft on each keystroke): nothing to store or notify.
+  if (readRaw(key) === value) return;
   try {
     if (value === null) localStorage.removeItem(key);
     else localStorage.setItem(key, value);

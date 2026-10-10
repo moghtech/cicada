@@ -1,4 +1,5 @@
 import { installDomShims, renderApp } from "@/test/render";
+import { draftStorageKey } from "@/lib/drafts";
 import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
@@ -39,6 +40,9 @@ const PUBLIC = "MCowBQYDK2VwAyEAGb9ECWmEzf6FQbrBZ9w7lshQhqowtrbLDFw4rXAxZuE=";
 // An X25519 public key, which Core refuses.
 const X25519_PUBLIC =
   "MCowBQYDK2VuAyEAwRo9XrP09PWCyhRx4XU6CTS25fUbwYrhYRDHVidVOnw=";
+
+/** The persisted create-form draft (the signed in test user's). */
+const DRAFT_KEY = draftStorageKey("test-user", "create-signing-key-draft-v1");
 
 beforeAll(installDomShims);
 afterEach(() => {
@@ -173,5 +177,61 @@ describe("CreateSigningKey private key", () => {
     );
     // Still shown.
     expect(screen.getByLabelText("Private key")).toHaveValue(PRIVATE);
+  });
+});
+
+describe("CreateSigningKey draft", () => {
+  it("keeps the form across a close, with a public key once it is one, never a private key", async () => {
+    mocks.manage.mockResolvedValue({});
+    await openForm();
+    const spy = vi.spyOn(Storage.prototype, "setItem");
+    try {
+      fireEvent.change(publicKeyInput(), { target: { value: PRIVATE } });
+      await waitFor(() =>
+        expect(JSON.parse(localStorage.getItem(DRAFT_KEY)!)).toEqual({
+          name: "terraform",
+          expires: "90 days",
+          cidr_whitelist: [],
+          public_key: "",
+        }),
+      );
+      for (const [, value] of spy.mock.calls) {
+        expect(String(value)).not.toContain(PRIVATE.slice(0, 16));
+      }
+    } finally {
+      spy.mockRestore();
+    }
+    fireEvent.change(publicKeyInput(), { target: { value: PUBLIC } });
+    await waitFor(() =>
+      expect(JSON.parse(localStorage.getItem(DRAFT_KEY)!).public_key).toBe(
+        PUBLIC,
+      ),
+    );
+
+    // Closed (the dropdown unmounts, as the login prompt's page away
+    // does) and reopened.
+    const open = () =>
+      screen.getAllByRole("button", { name: "Create Signing Key" })[0];
+    fireEvent.click(open());
+    fireEvent.click(open());
+    expect(await screen.findByLabelText(/^Name/)).toHaveValue("terraform");
+    expect(publicKeyInput()).toHaveValue(PUBLIC);
+    expect(screen.getByText("New Signing Key")).toBeInTheDocument();
+
+    await waitFor(() => expect(submit()).toBeEnabled());
+    fireEvent.click(submit());
+    expect(
+      await screen.findByText(/Core stored your public key/),
+    ).toBeVisible();
+    // Created: the draft is done with.
+    expect(localStorage.getItem(DRAFT_KEY)).toBeNull();
+  });
+
+  it("clears the draft on its button", async () => {
+    await openForm();
+    await waitFor(() => expect(localStorage.getItem(DRAFT_KEY)).not.toBeNull());
+    fireEvent.click(screen.getByRole("button", { name: "Clear draft" }));
+    expect(screen.getByLabelText(/^Name/)).toHaveValue("");
+    expect(localStorage.getItem(DRAFT_KEY)).toBeNull();
   });
 });

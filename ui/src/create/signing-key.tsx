@@ -1,9 +1,12 @@
 import { CopyButton, RevealOnce, useManageAuth } from "mogh_ui";
-import { CreatePopover } from "@/components/create-draft-popover";
-import { expiresTimestamp } from "@/lib/expires";
+import CreateDraftPopover, {
+  DraftFormHeader,
+} from "@/components/create-draft-popover";
+import { expiresTimestamp, restoredExpiresDraft } from "@/lib/expires";
 import InlineCode from "@/components/inline-code";
 import { useInvalidate } from "@/lib/hooks";
 import {
+  draftPublicKey,
   publicKeyError,
   publicKeyValue,
   signingKeySnippet,
@@ -26,25 +29,33 @@ import { useState } from "react";
 import { MoghAuth } from "cicada_client";
 import {
   CREDENTIAL_BASICS,
+  CREDENTIAL_EXPIRES_OPTIONS,
   CredentialBasicsFields,
   credentialNameError,
   type CredentialBasics,
 } from "./credential-fields";
 
+type SigningKeyDraft = CredentialBasics & { public_key: string };
+
+const EMPTY_DRAFT: SigningKeyDraft = { ...CREDENTIAL_BASICS, public_key: "" };
+
 /** Create a signing key over the auth api: a key pair whose public
  * key Core keeps, the private key signing each request. Core needs a
  * recent login for it (the auth api's reauthentication prompt
- * otherwise). No Shift+N: the api key form next to it has that. */
+ * otherwise: the login page and back), so the form keeps its draft.
+ * No Shift+N: the api key form next to it has that. */
 export default function CreateSigningKey() {
   return (
-    <CreatePopover
+    <CreateDraftPopover
       label="Create Signing Key"
       width={520}
       shortcut={false}
       scroll={false}
+      draftKey="create-signing-key-draft-v1"
+      emptyDraft={EMPTY_DRAFT}
     >
-      {(close) => <CreateSigningKeyForm close={close} />}
-    </CreatePopover>
+      {(props) => <CreateSigningKeyForm {...props} />}
+    </CreateDraftPopover>
   );
 }
 
@@ -54,7 +65,15 @@ interface Created {
   private_key?: string;
 }
 
-function CreateSigningKeyForm({ close }: { close: () => void }) {
+function CreateSigningKeyForm({
+  close,
+  draft,
+  setDraft,
+}: {
+  close: () => void;
+  draft: SigningKeyDraft;
+  setDraft: (draft: SigningKeyDraft) => void;
+}) {
   const inv = useInvalidate();
   const [created, setCreated] = useState<Created | null>(null);
   // A generated private key lives on in `created` for the display
@@ -67,18 +86,34 @@ function CreateSigningKeyForm({ close }: { close: () => void }) {
         color: "green",
       });
       inv(["ListSigningKeys"], ["GetCounts"]);
+      setDraft(EMPTY_DRAFT);
       setCreated({ private_key: response.private_key || undefined });
     },
   });
-  const form = useForm<CredentialBasics & { public_key: string }>({
+  const form = useForm<SigningKeyDraft>({
     mode: "uncontrolled",
-    initialValues: { ...CREDENTIAL_BASICS, public_key: "" },
+    // The draft keeps the public key once it is one (`draftPublicKey`):
+    // a private key pasted in its place never reaches localStorage.
+    initialValues: {
+      ...restoredExpiresDraft(EMPTY_DRAFT, draft, CREDENTIAL_EXPIRES_OPTIONS),
+      public_key: draftPublicKey(draft.public_key, "signing key"),
+    },
     validateInputOnChange: ["public_key"],
     validate: {
       name: credentialNameError,
       public_key: (public_key: string) => publicKeyError(public_key),
     },
+    onValuesChange: (values) =>
+      setDraft({
+        ...values,
+        public_key: draftPublicKey(values.public_key, "signing key"),
+      }),
   });
+  const clear = () => {
+    form.setValues(EMPTY_DRAFT);
+    form.resetDirty(EMPTY_DRAFT);
+    setDraft(EMPTY_DRAFT);
+  };
 
   if (created) {
     return <CreatedSigningKey created={created} close={close} />;
@@ -103,6 +138,7 @@ function CreateSigningKeyForm({ close }: { close: () => void }) {
         />
       )}
     >
+      <DraftFormHeader title="New Signing Key" onClear={clear} />
       <CredentialBasicsFields
         form={form}
         cidrDescription="CIDR ranges or ips requests signed with the key are accepted from. Empty allows all ips."

@@ -1,3 +1,4 @@
+import { draftStorageKey } from "@/lib/drafts";
 import { useRead } from "@/lib/hooks";
 import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { installDomShims, renderApp } from "@/test/render";
@@ -32,6 +33,9 @@ vi.mock("cicada_client", async (importOriginal) => {
     }),
   };
 });
+
+/** The persisted create-form draft (the signed in test user's). */
+const DRAFT_KEY = draftStorageKey("test-user", "create-api-key-draft-v1");
 
 beforeAll(installDomShims);
 afterEach(() => vi.clearAllMocks());
@@ -126,4 +130,70 @@ describe("credentialNameError", () => {
 
   it("takes a name of 200 characters", () =>
     expect(credentialNameError("x".repeat(200))).toBeNull());
+});
+
+describe("CreateApiKey draft", () => {
+  async function openForm() {
+    mocks.read.mockResolvedValue({ title: "Cicada" });
+    mocks.manage.mockResolvedValue({ key: "K_a_K", secret: "S_b_S" });
+    renderApp(<CreateApiKey />);
+    fireEvent.click(screen.getByRole("button", { name: "Create Api Key" }));
+    return screen.findByLabelText(/^Name/);
+  }
+  /** The popover's button (the first of that name: the form's
+   * submit shares it while open). */
+  const open = () =>
+    screen.getAllByRole("button", { name: "Create Api Key" })[0];
+  const submit = () =>
+    screen.getAllByRole("button", { name: "Create Api Key" }).at(-1)!;
+
+  it("keeps the form across a close (the login prompt's page away), until the key is created", async () => {
+    fireEvent.change(await openForm(), { target: { value: "ci" } });
+    await waitFor(() =>
+      expect(JSON.parse(localStorage.getItem(DRAFT_KEY)!)).toEqual({
+        name: "ci",
+        expires: "90 days",
+        cidr_whitelist: [],
+      }),
+    );
+    // Closed (the dropdown unmounts) and reopened.
+    fireEvent.click(open());
+    fireEvent.click(open());
+    expect(await screen.findByLabelText(/^Name/)).toHaveValue("ci");
+    expect(screen.getByText("New Api Key")).toBeInTheDocument();
+
+    await waitFor(() => expect(submit()).toBeEnabled());
+    fireEvent.click(submit());
+    expect(await screen.findByDisplayValue("S_b_S")).toBeInTheDocument();
+    // Created: the draft is done with.
+    expect(localStorage.getItem(DRAFT_KEY)).toBeNull();
+  });
+
+  it("clears the draft on its button", async () => {
+    fireEvent.change(await openForm(), { target: { value: "ci" } });
+    await waitFor(() => expect(localStorage.getItem(DRAFT_KEY)).not.toBeNull());
+    fireEvent.click(screen.getByRole("button", { name: "Clear draft" }));
+    expect(screen.getByLabelText(/^Name/)).toHaveValue("");
+    expect(localStorage.getItem(DRAFT_KEY)).toBeNull();
+  });
+
+  it("falls back from a restored expiry preset the form no longer offers", async () => {
+    // Taken as it stands, an unknown preset would mean `Never`.
+    localStorage.setItem(
+      DRAFT_KEY,
+      JSON.stringify({ name: "ci", expires: "2 weeks", cidr_whitelist: [] }),
+    );
+    await openForm();
+    expect(screen.getByRole("combobox", { name: "Expires" })).toHaveValue(
+      "90 days",
+    );
+    await waitFor(() => expect(submit()).toBeEnabled());
+    fireEvent.click(submit());
+    await waitFor(() => expect(mocks.manage).toHaveBeenCalled());
+    const [, params] = mocks.manage.mock.calls[0] as [
+      string,
+      { expires: number },
+    ];
+    expect(params.expires).toBeGreaterThan(Date.now() + 89 * 24 * 3600 * 1000);
+  });
 });

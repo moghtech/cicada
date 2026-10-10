@@ -72,6 +72,26 @@ describe("useDraft", () => {
     expect(result.current[0]).toEqual({});
   });
 
+  it("neither stores nor removes a draft set to what it holds", () => {
+    // A form stripping a secret typed into it sets the same draft on
+    // each keystroke: nothing to write, nobody to notify.
+    const { result } = renderHook(() => useDraft("policy:p1", {}));
+    act(() => result.current[1]({ enabled: false }));
+    const setItem = vi.spyOn(Storage.prototype, "setItem");
+    const removeItem = vi.spyOn(Storage.prototype, "removeItem");
+    try {
+      act(() => result.current[1]({ enabled: false }));
+      expect(setItem).not.toHaveBeenCalled();
+      act(() => result.current[1]({}));
+      expect(removeItem).toHaveBeenCalledTimes(1);
+      act(() => result.current[1]({}));
+      expect(removeItem).toHaveBeenCalledTimes(1);
+    } finally {
+      setItem.mockRestore();
+      removeItem.mockRestore();
+    }
+  });
+
   it("stores nothing until the entity is known", () => {
     const { result, rerender } = renderHook(
       ({ name }: { name: string | undefined }) => useDraft(name, {}),

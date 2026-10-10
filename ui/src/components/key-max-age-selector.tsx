@@ -32,6 +32,16 @@ export function keyMaxAgeOptions(...extra: (number | undefined)[]) {
     .map((secs) => ({ value: String(secs), label: fmtKeyMaxAge(secs) }));
 }
 
+/** A key max age select's restored value (a form's draft,
+ * `lib/drafts.ts`): `value` when it is a preset, else `Never`. A
+ * draft may hold an age the form no longer offers, which the select
+ * would show as nothing while still sending it. */
+export function keyMaxAgeOption(value: unknown): string {
+  return keyMaxAgeOptions().some((option) => option.value === value)
+    ? (value as string)
+    : "0";
+}
+
 export interface KeyMaxAgeSelectorProps extends Omit<
   SelectProps,
   "data" | "value" | "defaultValue" | "onChange"

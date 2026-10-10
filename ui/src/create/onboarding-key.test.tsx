@@ -1,4 +1,5 @@
 import { installDomShims, renderApp } from "@/test/render";
+import { draftStorageKey } from "@/lib/drafts";
 import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { notifications } from "@mantine/notifications";
 import { setOnReauthenticationRequired } from "mogh_ui";
@@ -34,6 +35,12 @@ vi.mock("cicada_client", async (importOriginal) => {
 // `openssl genpkey -algorithm ed25519` holds inside its PEM).
 const PKCS8 =
   "MC4CAQAwBQYDK2VwBCIEINTuctv5E1hK1bbY8fdp+K06/nwoy/HU++CXqI9EdVhC";
+
+/** The persisted create-form draft (the signed in test user's). */
+const DRAFT_KEY = draftStorageKey(
+  "test-user",
+  "create-onboarding-key-draft-v1",
+);
 
 beforeAll(installDomShims);
 afterEach(() => vi.clearAllMocks());
@@ -196,5 +203,59 @@ describe("CreateOnboardingKey from a session logged in too long ago", () => {
     );
     // Nothing was created: the form stays as it was.
     expect(screen.getByLabelText("Name")).toHaveValue("fleet");
+  });
+});
+
+describe("CreateOnboardingKey draft", () => {
+  it("keeps the form across a close (the login prompt's page away), never the pre-existing key", async () => {
+    await openForm();
+    const spy = vi.spyOn(Storage.prototype, "setItem");
+    try {
+      fireEvent.change(privateKeyInput(), { target: { value: PKCS8 } });
+      await waitFor(() =>
+        expect(JSON.parse(localStorage.getItem(DRAFT_KEY)!)).toEqual({
+          name: "fleet",
+          expires: "1 day",
+          device_key_max_age_secs: "0",
+          groups: [],
+          cidr_whitelist: [],
+          private_key: "",
+        }),
+      );
+      for (const [, value] of spy.mock.calls) {
+        expect(String(value)).not.toContain(PKCS8.slice(0, 16));
+      }
+    } finally {
+      spy.mockRestore();
+    }
+
+    // Closed (the dropdown unmounts) and reopened: the key is typed
+    // again.
+    const open = () =>
+      screen.getAllByRole("button", { name: "Create Onboarding Key" })[0];
+    fireEvent.click(open());
+    fireEvent.click(open());
+    expect(await screen.findByLabelText("Name")).toHaveValue("fleet");
+    expect(privateKeyInput()).toHaveValue("");
+    expect(screen.getByText("New Onboarding Key")).toBeInTheDocument();
+
+    await waitFor(() => expect(submit()).toBeEnabled());
+    fireEvent.click(submit());
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith(
+        "CreateOnboardingKey",
+        expect.objectContaining({ name: "fleet", private_key: "" }),
+      ),
+    );
+    // Created: the draft is done with.
+    await waitFor(() => expect(localStorage.getItem(DRAFT_KEY)).toBeNull());
+  });
+
+  it("clears the draft on its button", async () => {
+    await openForm();
+    await waitFor(() => expect(localStorage.getItem(DRAFT_KEY)).not.toBeNull());
+    fireEvent.click(screen.getByRole("button", { name: "Clear draft" }));
+    expect(screen.getByLabelText("Name")).toHaveValue("");
+    expect(localStorage.getItem(DRAFT_KEY)).toBeNull();
   });
 });

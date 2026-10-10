@@ -1,50 +1,61 @@
 import CidrWhitelistInput from "@/components/cidr-whitelist-input";
+import CreateDraftPopover, {
+  DraftFormHeader,
+} from "@/components/create-draft-popover";
 import GroupMultiSelector from "@/components/group-multi-selector";
 import { useInvalidate, useUser, useWrite } from "@/lib/hooks";
 import {
   Button,
   Group,
   PasswordInput,
-  Popover,
   Stack,
   Text,
   TextInput,
 } from "@mantine/core";
 import { useForm } from "@mantine/form";
-import { useDisclosure } from "@mantine/hooks";
 import { notifications } from "@mantine/notifications";
 import { Plus } from "lucide-react";
-import { EnableSwitch, useShiftKeyListener } from "mogh_ui";
+import { EnableSwitch } from "mogh_ui";
 
+const EMPTY_DRAFT = {
+  username: "",
+  /** Never persisted: always `""` in the stored draft. */
+  password: "",
+  /** Never persisted: always `""` in the stored draft. */
+  passwordConfirm: "",
+  groups: [] as string[],
+  cidr_whitelist: [] as string[],
+  admin: false,
+  super_admin: false,
+  enabled: true,
+};
+
+type UserDraft = typeof EMPTY_DRAFT;
+
+/** Create a user. Core needs a recent login for an admin (the
+ * reauthentication prompt otherwise: the login page and back), so
+ * the form keeps its draft. */
 export default function CreateUser() {
-  const [opened, { open, close, toggle }] = useDisclosure(false);
-  useShiftKeyListener("N", () => open());
   return (
-    <Popover
-      opened={opened}
-      position="bottom-start"
-      offset={16}
-      width="500"
-      onChange={toggle}
-      trapFocus
+    <CreateDraftPopover
+      label="Create User"
+      draftKey="create-user-draft-v1"
+      emptyDraft={EMPTY_DRAFT}
     >
-      <Popover.Target>
-        <Button onClick={toggle} leftSection={<Plus size="1rem" />}>
-          Create User
-        </Button>
-      </Popover.Target>
-      <Popover.Dropdown
-        p="1rem"
-        mah="calc(100vh - 300px)"
-        style={{ overflowY: "auto" }}
-      >
-        <CreateUserForm close={close} />
-      </Popover.Dropdown>
-    </Popover>
+      {(props) => <CreateUserForm {...props} />}
+    </CreateDraftPopover>
   );
 }
 
-function CreateUserForm({ close }: { close: () => void }) {
+function CreateUserForm({
+  close,
+  draft,
+  setDraft,
+}: {
+  close: () => void;
+  draft: UserDraft;
+  setDraft: (draft: UserDraft) => void;
+}) {
   const inv = useInvalidate();
   // Only a super admin grants the admin flags (403 for anyone else).
   const superAdmin = useUser().data?.super_admin ?? false;
@@ -52,21 +63,20 @@ function CreateUserForm({ close }: { close: () => void }) {
     onSuccess: () => {
       notifications.show({ message: "Created user.", color: "green" });
       inv(["ListUsers"], ["ListGroups"]);
+      setDraft(EMPTY_DRAFT);
       close();
     },
   });
 
-  const form = useForm({
+  const form = useForm<UserDraft>({
     mode: "controlled",
+    // A draft persisted before a field existed fills it from the
+    // empty draft; a draft never fills the password.
     initialValues: {
-      username: "",
+      ...EMPTY_DRAFT,
+      ...draft,
       password: "",
       passwordConfirm: "",
-      groups: [],
-      cidr_whitelist: [],
-      admin: false,
-      super_admin: false,
-      enabled: true,
     },
     validate: {
       username: (username) =>
@@ -77,7 +87,16 @@ function CreateUserForm({ close }: { close: () => void }) {
       passwordConfirm: (passwordConfirm, form) =>
         passwordConfirm !== form.password ? "Passwords do not match" : null,
     },
+    // The password is a credential: it never sits in localStorage, so
+    // it is stripped from the draft (with its confirmation).
+    onValuesChange: (values) =>
+      setDraft({ ...values, password: "", passwordConfirm: "" }),
   });
+  const clear = () => {
+    form.setValues(EMPTY_DRAFT);
+    form.resetDirty(EMPTY_DRAFT);
+    setDraft(EMPTY_DRAFT);
+  };
   return (
     <Stack
       gap="md"
@@ -85,12 +104,22 @@ function CreateUserForm({ close }: { close: () => void }) {
       renderRoot={(props) => (
         <form
           {...props}
-          onSubmit={form.onSubmit(({ password, passwordConfirm: _, ...user }) =>
-            mutate({ ...user, password: password || undefined }),
+          onSubmit={form.onSubmit(
+            ({ password, passwordConfirm: _, admin, super_admin, ...user }) =>
+              mutate({
+                ...user,
+                password: password || undefined,
+                // A draft's flags are sent by a super admin only: for
+                // anyone else the switches are hidden, so a restored
+                // flag could neither be seen nor turned off.
+                admin: superAdmin && admin,
+                super_admin: superAdmin && super_admin,
+              }),
           )}
         />
       )}
     >
+      <DraftFormHeader title="New User" onClear={clear} />
       <TextInput
         {...form.getInputProps("username")}
         autoFocus

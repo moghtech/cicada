@@ -1,0 +1,190 @@
+import { installDomShims, renderApp } from "@/test/render";
+import { draftStorageKey } from "@/lib/drafts";
+import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import CreateDevice from "./device";
+
+const mocks = vi.hoisted(() => ({
+  read: vi.fn<(type: string, params: unknown) => Promise<unknown>>(),
+  write: vi.fn<(type: string, params: unknown) => Promise<unknown>>(),
+}));
+
+vi.mock("mogh_auth_client", async (importOriginal) => ({
+  // The real module (isTokenRefusal, ...), with a fake store: the
+  // form's draft is the signed in user's.
+  ...(await importOriginal<typeof import("mogh_auth_client")>()),
+  LOGIN_TOKENS: (await import("@/test/login-tokens")).fakeLoginTokens(),
+}));
+vi.mock("@mantine/notifications", () => ({
+  notifications: { show: vi.fn() },
+}));
+vi.mock("cicada_client", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("cicada_client")>();
+  return {
+    ...actual,
+    CicadaClient: () => ({
+      read: mocks.read,
+      write: mocks.write,
+      getUser: async () => ({ id: "me", admin: true }),
+    }),
+  };
+});
+
+// A throwaway Ed25519 pair (the example key of RFC 8410).
+const PRIVATE =
+  "MC4CAQAwBQYDK2VwBCIEINTuctv5E1hK1bbY8fdp+K06/nwoy/HU++CXqI9EdVhC";
+const PUBLIC = "MCowBQYDK2VwAyEAGb9ECWmEzf6FQbrBZ9w7lshQhqowtrbLDFw4rXAxZuE=";
+
+/** The persisted create-form draft (the signed in test user's). */
+const DRAFT_KEY = draftStorageKey("test-user", "create-device-draft-v1");
+
+beforeAll(installDomShims);
+afterEach(() => vi.clearAllMocks());
+
+async function openForm() {
+  mocks.read.mockImplementation(async (type) => {
+    switch (type) {
+      case "GetCoreInfo":
+        return { title: "Cicada" };
+      case "ListGroups":
+        return [];
+      default:
+        throw new Error(`unexpected read ${type}`);
+    }
+  });
+  mocks.write.mockResolvedValue({ id: "d1" });
+  renderApp(<CreateDevice />);
+  fireEvent.click(screen.getByRole("button", { name: "Create Device" }));
+  fireEvent.change(await screen.findByLabelText("Name"), {
+    target: { value: "web-1" },
+  });
+}
+
+/** The popover's button (the first of that name: the form's submit
+ * shares it while open). */
+const open = () => screen.getAllByRole("button", { name: "Create Device" })[0];
+/** The form's submit button. */
+const submit = () =>
+  screen.getAllByRole("button", { name: "Create Device" }).at(-1)!;
+
+const publicKeyInput = () => screen.getByLabelText("Public Key");
+
+describe("CreateDevice", () => {
+  it("creates the device with its public key, a PEM reduced to its body", async () => {
+    await openForm();
+    fireEvent.change(publicKeyInput(), {
+      target: {
+        value: `-----BEGIN PUBLIC KEY-----\n${PUBLIC}\n-----END PUBLIC KEY-----`,
+      },
+    });
+    await waitFor(() => expect(submit()).toBeEnabled());
+    fireEvent.click(submit());
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith("CreateDevice", {
+        name: "web-1",
+        enabled: true,
+        groups: [],
+        cidr_whitelist: [],
+        public_keys: [PUBLIC],
+        key_max_age_secs: 0,
+      }),
+    );
+  });
+
+  it("refuses a private key pasted as the public key", async () => {
+    await openForm();
+    fireEvent.change(publicKeyInput(), { target: { value: PRIVATE } });
+    await waitFor(() => expect(submit()).toBeDisabled());
+    fireEvent.submit(submit().closest("form")!);
+    expect(
+      await screen.findByText(
+        /^This is a private key, which never leaves the device/,
+      ),
+    ).toBeVisible();
+    expect(mocks.write).not.toHaveBeenCalled();
+  });
+});
+
+describe("CreateDevice draft", () => {
+  it("keeps the form across a close (the login prompt's page away), with a public key once it is one, never a private key", async () => {
+    await openForm();
+    const spy = vi.spyOn(Storage.prototype, "setItem");
+    try {
+      fireEvent.change(publicKeyInput(), { target: { value: PRIVATE } });
+      await waitFor(() =>
+        expect(JSON.parse(localStorage.getItem(DRAFT_KEY)!)).toEqual({
+          name: "web-1",
+          enabled: true,
+          groups: [],
+          cidr_whitelist: [],
+          public_key: "",
+          key_max_age_secs: "0",
+        }),
+      );
+      for (const [, value] of spy.mock.calls) {
+        expect(String(value)).not.toContain(PRIVATE.slice(0, 16));
+      }
+    } finally {
+      spy.mockRestore();
+    }
+    fireEvent.change(publicKeyInput(), { target: { value: PUBLIC } });
+    await waitFor(() =>
+      expect(JSON.parse(localStorage.getItem(DRAFT_KEY)!).public_key).toBe(
+        PUBLIC,
+      ),
+    );
+
+    // Closed (the dropdown unmounts) and reopened.
+    fireEvent.click(open());
+    fireEvent.click(open());
+    expect(await screen.findByLabelText("Name")).toHaveValue("web-1");
+    expect(publicKeyInput()).toHaveValue(PUBLIC);
+    expect(screen.getByText("New Device")).toBeInTheDocument();
+
+    await waitFor(() => expect(submit()).toBeEnabled());
+    fireEvent.click(submit());
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith(
+        "CreateDevice",
+        expect.objectContaining({ name: "web-1", public_keys: [PUBLIC] }),
+      ),
+    );
+    // Created: the draft is done with.
+    await waitFor(() => expect(localStorage.getItem(DRAFT_KEY)).toBeNull());
+  });
+
+  it("clears the draft on its button", async () => {
+    await openForm();
+    await waitFor(() => expect(localStorage.getItem(DRAFT_KEY)).not.toBeNull());
+    fireEvent.click(screen.getByRole("button", { name: "Clear draft" }));
+    expect(screen.getByLabelText("Name")).toHaveValue("");
+    expect(localStorage.getItem(DRAFT_KEY)).toBeNull();
+  });
+
+  it("restores neither a key which is no public key nor a key max age no longer offered", async () => {
+    // A restored value is never validated until it changes: taken as
+    // it stands, the key would block the form without a word, and
+    // the age would be sent while the select shows nothing.
+    localStorage.setItem(
+      DRAFT_KEY,
+      JSON.stringify({
+        name: "web-1",
+        enabled: true,
+        groups: [],
+        cidr_whitelist: [],
+        public_key: PRIVATE,
+        key_max_age_secs: "12345",
+      }),
+    );
+    mocks.read.mockImplementation(async (type) =>
+      type === "GetCoreInfo" ? { title: "Cicada" } : [],
+    );
+    renderApp(<CreateDevice />);
+    fireEvent.click(screen.getByRole("button", { name: "Create Device" }));
+    expect(await screen.findByLabelText("Name")).toHaveValue("web-1");
+    expect(publicKeyInput()).toHaveValue("");
+    expect(screen.getByRole("combobox", { name: "Key max age" })).toHaveValue(
+      "Never",
+    );
+  });
+});

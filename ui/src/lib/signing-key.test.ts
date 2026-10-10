@@ -1,9 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
+  draftPublicKey,
   isPrivateKey,
   publicKeyError,
-  publicKeyValue,
   publicKeyExcerpt,
+  publicKeyValue,
   requiredPublicKeyError,
   signingKeySnippet,
 } from "./signing-key";
@@ -197,5 +198,30 @@ describe("signingKeySnippet", () => {
     expect(
       signingKeySnippet("Terraform", { address: "https://cicada.test" }),
     ).toContain('signing_key     = file("cicada.key")');
+  });
+});
+
+describe("draftPublicKey", () => {
+  // The example Ed25519 pair of RFC 8410.
+  const PRIVATE =
+    "MC4CAQAwBQYDK2VwBCIEINTuctv5E1hK1bbY8fdp+K06/nwoy/HU++CXqI9EdVhC";
+  const PUBLIC = "MCowBQYDK2VwAyEAGb9ECWmEzf6FQbrBZ9w7lshQhqowtrbLDFw4rXAxZuE=";
+
+  it("keeps a public key, as pasted", () => {
+    expect(draftPublicKey(PUBLIC, "signing key")).toBe(PUBLIC);
+    const pem = `-----BEGIN PUBLIC KEY-----\n${PUBLIC}\n-----END PUBLIC KEY-----`;
+    expect(draftPublicKey(pem, "device")).toBe(pem);
+    expect(draftPublicKey("", "device")).toBe("");
+  });
+
+  it("keeps nothing of a private key, or of what is no key yet", () => {
+    expect(draftPublicKey(PRIVATE, "signing key")).toBe("");
+    expect(
+      draftPublicKey(
+        `-----BEGIN PRIVATE KEY-----\n${PRIVATE}\n-----END PRIVATE KEY-----`,
+        "device",
+      ),
+    ).toBe("");
+    expect(draftPublicKey("MCowBQYDK2Vw", "device")).toBe("");
   });
 });

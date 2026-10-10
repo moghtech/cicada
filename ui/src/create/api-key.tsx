@@ -1,6 +1,8 @@
 import { RevealOnce, useManageAuth } from "mogh_ui";
-import { CreatePopover } from "@/components/create-draft-popover";
-import { expiresTimestamp } from "@/lib/expires";
+import CreateDraftPopover, {
+  DraftFormHeader,
+} from "@/components/create-draft-popover";
+import { expiresTimestamp, restoredExpiresDraft } from "@/lib/expires";
 import { useInvalidate } from "@/lib/hooks";
 import { Button, Stack } from "@mantine/core";
 import { useForm } from "@mantine/form";
@@ -10,20 +12,38 @@ import { useState } from "react";
 import { MoghAuth } from "cicada_client";
 import {
   CREDENTIAL_BASICS,
+  CREDENTIAL_EXPIRES_OPTIONS,
   CredentialBasicsFields,
   credentialNameError,
   type CredentialBasics,
 } from "./credential-fields";
 
+/** Create an api key over the auth api. Core needs a recent login
+ * for it (the auth api's reauthentication prompt otherwise: the
+ * login page and back), so the form keeps its draft. */
 export default function CreateApiKey() {
   return (
-    <CreatePopover label="Create Api Key" width={450} scroll={false}>
-      {(close) => <CreateApiKeyForm close={close} />}
-    </CreatePopover>
+    <CreateDraftPopover
+      label="Create Api Key"
+      width={450}
+      scroll={false}
+      draftKey="create-api-key-draft-v1"
+      emptyDraft={CREDENTIAL_BASICS}
+    >
+      {(props) => <CreateApiKeyForm {...props} />}
+    </CreateDraftPopover>
   );
 }
 
-function CreateApiKeyForm({ close }: { close: () => void }) {
+function CreateApiKeyForm({
+  close,
+  draft,
+  setDraft,
+}: {
+  close: () => void;
+  draft: CredentialBasics;
+  setDraft: (draft: CredentialBasics) => void;
+}) {
   const inv = useInvalidate();
   const [created, setCreated] =
     useState<MoghAuth.Types.CreateApiKeyResponse | null>(null);
@@ -38,14 +58,25 @@ function CreateApiKeyForm({ close }: { close: () => void }) {
       });
       // The dashboard counts api keys too.
       inv(["ListApiKeys"], ["GetCounts"]);
+      setDraft(CREDENTIAL_BASICS);
       setCreated(response);
     },
   });
   const form = useForm<CredentialBasics>({
     mode: "uncontrolled",
-    initialValues: CREDENTIAL_BASICS,
+    initialValues: restoredExpiresDraft(
+      CREDENTIAL_BASICS,
+      draft,
+      CREDENTIAL_EXPIRES_OPTIONS,
+    ),
     validate: { name: credentialNameError },
+    onValuesChange: setDraft,
   });
+  const clear = () => {
+    form.setValues(CREDENTIAL_BASICS);
+    form.resetDirty(CREDENTIAL_BASICS);
+    setDraft(CREDENTIAL_BASICS);
+  };
 
   if (created) {
     return (
@@ -78,6 +109,7 @@ function CreateApiKeyForm({ close }: { close: () => void }) {
         />
       )}
     >
+      <DraftFormHeader title="New Api Key" onClear={clear} />
       <CredentialBasicsFields
         form={form}
         cidrDescription="CIDR ranges or ips the key is accepted from. Empty allows all ips."

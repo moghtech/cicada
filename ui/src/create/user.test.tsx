@@ -1,4 +1,5 @@
 import { installDomShims, renderApp } from "@/test/render";
+import { draftStorageKey } from "@/lib/drafts";
 import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import CreateUser from "./user";
@@ -32,6 +33,9 @@ vi.mock("cicada_client", async (importOriginal) => {
     }),
   };
 });
+
+/** The persisted create-form draft (the signed in test user's). */
+const DRAFT_KEY = draftStorageKey("test-user", "create-user-draft-v1");
 
 beforeAll(installDomShims);
 afterEach(() => {
@@ -168,6 +172,99 @@ describe("CreateUser admin switches", () => {
     fireEvent.keyDown(toggle, { key: "Escape" });
     await waitFor(() =>
       expect(screen.queryByLabelText("Username")).not.toBeInTheDocument(),
+    );
+  });
+});
+
+describe("CreateUser draft", () => {
+  it("keeps the form across a close (the login prompt's page away), never the password", async () => {
+    mocks.superAdmin.value = true;
+    await openForm();
+    fireEvent.change(screen.getByLabelText("Password"), {
+      target: { value: "hunter22" },
+    });
+    fireEvent.change(screen.getByLabelText("Confirm password"), {
+      target: { value: "hunter22" },
+    });
+    fireEvent.keyDown(await screen.findByRole("switch", { name: "Admin" }), {
+      key: "Enter",
+    });
+    await waitFor(() =>
+      expect(JSON.parse(localStorage.getItem(DRAFT_KEY)!)).toEqual({
+        username: "someone",
+        password: "",
+        passwordConfirm: "",
+        groups: [],
+        cidr_whitelist: [],
+        admin: true,
+        super_admin: false,
+        enabled: true,
+      }),
+    );
+    expect(localStorage.getItem(DRAFT_KEY)).not.toContain("hunter22");
+
+    // Closed (the dropdown unmounts) and reopened: the admin flag
+    // held, the password is typed again.
+    const open = () =>
+      screen.getAllByRole("button", { name: "Create User" })[0];
+    fireEvent.click(open());
+    fireEvent.click(open());
+    expect(await screen.findByLabelText("Username")).toHaveValue("someone");
+    expect(await screen.findByRole("switch", { name: "Admin" })).toBeChecked();
+    expect(screen.getByLabelText("Password")).toHaveValue("");
+    expect(screen.getByText("New User")).toBeInTheDocument();
+
+    await waitFor(() => expect(submit()).toBeEnabled());
+    fireEvent.click(submit());
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith(
+        "CreateUser",
+        expect.objectContaining({
+          username: "someone",
+          admin: true,
+          password: undefined,
+        }),
+      ),
+    );
+    // Created: the draft is done with.
+    await waitFor(() => expect(localStorage.getItem(DRAFT_KEY)).toBeNull());
+  });
+
+  it("clears the draft on its button", async () => {
+    await openForm();
+    await waitFor(() => expect(localStorage.getItem(DRAFT_KEY)).not.toBeNull());
+    fireEvent.click(screen.getByRole("button", { name: "Clear draft" }));
+    expect(screen.getByLabelText("Username")).toHaveValue("");
+    expect(localStorage.getItem(DRAFT_KEY)).toBeNull();
+  });
+
+  it("never sends a restored draft's admin flags for a plain admin, who can't see them", async () => {
+    // A super admin's draft, reopened once demoted (or the browser's
+    // account changed hands): the switches are hidden, so a flag
+    // could neither be seen nor turned off.
+    localStorage.setItem(
+      DRAFT_KEY,
+      JSON.stringify({
+        username: "someone",
+        password: "",
+        passwordConfirm: "",
+        groups: [],
+        cidr_whitelist: [],
+        admin: true,
+        super_admin: true,
+        enabled: true,
+      }),
+    );
+    await openForm();
+    await waitFor(() => expect(mocks.read).toHaveBeenCalled());
+    expect(screen.queryByRole("switch", { name: "Admin" })).toBeNull();
+    await waitFor(() => expect(submit()).toBeEnabled());
+    fireEvent.click(submit());
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith(
+        "CreateUser",
+        expect.objectContaining({ admin: false, super_admin: false }),
+      ),
     );
   });
 });

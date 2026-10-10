@@ -1,6 +1,12 @@
 import CidrWhitelistInput from "@/components/cidr-whitelist-input";
-import { CreatePopover } from "@/components/create-draft-popover";
-import { expiresTimestamp, type ExpiresOption } from "@/lib/expires";
+import CreateDraftPopover, {
+  DraftFormHeader,
+} from "@/components/create-draft-popover";
+import {
+  expiresTimestamp,
+  restoredExpiresDraft,
+  type ExpiresOption,
+} from "@/lib/expires";
 import { useInvalidate, useWrite } from "@/lib/hooks";
 import { Button, PasswordInput, Select, Stack, TextInput } from "@mantine/core";
 import { useForm } from "@mantine/form";
@@ -9,20 +15,15 @@ import { Plus } from "lucide-react";
 import { RevealOnce } from "mogh_ui";
 import { useState } from "react";
 import GroupMultiSelector from "@/components/group-multi-selector";
-import { keyMaxAgeOptions } from "@/components/key-max-age-selector";
+import {
+  keyMaxAgeOption,
+  keyMaxAgeOptions,
+} from "@/components/key-max-age-selector";
 import {
   onboardingPrivateKeyError,
   onboardingPrivateKeyValue,
 } from "@/lib/cicada";
 import { labelError } from "@/lib/names";
-
-export default function CreateOnboardingKey() {
-  return (
-    <CreatePopover label="Create Onboarding Key">
-      {(close) => <CreateOnboardingKeyForm close={close} />}
-    </CreatePopover>
-  );
-}
 
 const EXPIRES_OPTIONS = [
   "1 day",
@@ -31,7 +32,44 @@ const EXPIRES_OPTIONS = [
   "Never",
 ] as const satisfies readonly ExpiresOption[];
 type ExpiresOptions = (typeof EXPIRES_OPTIONS)[number];
-function CreateOnboardingKeyForm({ close }: { close: () => void }) {
+
+const EMPTY_DRAFT = {
+  name: "",
+  expires: "1 day" as ExpiresOptions,
+  /** Seconds, as the select's string value. */
+  device_key_max_age_secs: "0",
+  groups: [] as string[],
+  cidr_whitelist: [] as string[],
+  /** Never persisted: always `""` in the stored draft. */
+  private_key: "",
+};
+
+type OnboardingKeyDraft = typeof EMPTY_DRAFT;
+
+/** Create an onboarding key. Core needs a recent login for it (the
+ * reauthentication prompt otherwise: the login page and back), so
+ * the form keeps its draft. */
+export default function CreateOnboardingKey() {
+  return (
+    <CreateDraftPopover
+      label="Create Onboarding Key"
+      draftKey="create-onboarding-key-draft-v1"
+      emptyDraft={EMPTY_DRAFT}
+    >
+      {(props) => <CreateOnboardingKeyForm {...props} />}
+    </CreateDraftPopover>
+  );
+}
+
+function CreateOnboardingKeyForm({
+  close,
+  draft,
+  setDraft,
+}: {
+  close: () => void;
+  draft: OnboardingKeyDraft;
+  setDraft: (draft: OnboardingKeyDraft) => void;
+}) {
   const inv = useInvalidate();
   const [createdPrivateKey, setCreatedPrivateKey] = useState<string | null>(
     null,
@@ -43,6 +81,7 @@ function CreateOnboardingKeyForm({ close }: { close: () => void }) {
         color: "green",
       });
       inv(["ListOnboardingKeys"]);
+      setDraft(EMPTY_DRAFT);
       if (private_key) {
         setCreatedPrivateKey(private_key);
       } else {
@@ -50,29 +89,29 @@ function CreateOnboardingKeyForm({ close }: { close: () => void }) {
       }
     },
   });
-  const form = useForm<{
-    name: string;
-    expires: ExpiresOptions;
-    /** Seconds, as the select's string value. */
-    device_key_max_age_secs: string;
-    groups: string[];
-    cidr_whitelist: string[];
-    private_key: string;
-  }>({
+  const form = useForm<OnboardingKeyDraft>({
     mode: "uncontrolled",
+    // A draft persisted before a field existed fills it from the
+    // empty draft; a draft never fills the key.
     initialValues: {
-      name: "",
-      expires: "1 day",
-      device_key_max_age_secs: "0",
-      groups: [],
-      cidr_whitelist: [],
+      ...restoredExpiresDraft(EMPTY_DRAFT, draft, EXPIRES_OPTIONS),
+      device_key_max_age_secs: keyMaxAgeOption(draft.device_key_max_age_secs),
       private_key: "",
     },
     validate: {
       name: labelError,
       private_key: onboardingPrivateKeyError,
     },
+    // A pre-existing private key is the key devices onboard with:
+    // it never sits in localStorage, so it is stripped from the
+    // draft.
+    onValuesChange: (values) => setDraft({ ...values, private_key: "" }),
   });
+  const clear = () => {
+    form.setValues(EMPTY_DRAFT);
+    form.resetDirty(EMPTY_DRAFT);
+    setDraft(EMPTY_DRAFT);
+  };
 
   if (createdPrivateKey) {
     return (
@@ -106,6 +145,7 @@ function CreateOnboardingKeyForm({ close }: { close: () => void }) {
         />
       )}
     >
+      <DraftFormHeader title="New Onboarding Key" onClear={clear} />
       <TextInput
         {...form.getInputProps("name")}
         autoFocus
