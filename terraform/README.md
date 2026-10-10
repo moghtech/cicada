@@ -6,7 +6,7 @@ A [Terraform](https://www.terraform.io) / [OpenTofu](https://opentofu.org) provi
 [write](https://docs.rs/cicada_client/latest/cicada_client/api/write/index.html) API.
 
 It lets you declare your filesystems, files, secrets, policies, devices, keys, users,
-login providers and trusted issuers alongside the rest of your infrastructure, eg. create a filesystem plus the onboarding key
+login providers, trusted issuers and the supporter badge alongside the rest of your infrastructure, eg. create a filesystem plus the onboarding key
 a Periphery container uses to mount it, in the same apply as the container itself.
 
 ```hcl
@@ -222,6 +222,11 @@ alone; with `jwt` auth they only work within the reauthentication window of a fr
 from a token exchange, such as `POST /auth/token` or the Vault `auth/jwt/login`, the window counts from the
 user's login at the external provider, not from when Cicada issued the token).
 
+`cicada_supporter_key` and `cicada_supporter_branding` need a super-admin key too, and so does the `cicada_supporter_key`
+data source (the branding is readable by every user): they send the supporter api's own requests (`/supporter/write/...`,
+`/supporter/read/GetSupporterKeyInfo`), which take an api key or a signing key like `/auth/manage` does, and refuse a
+workload's credential, admin or not.
+
 ## Resources
 
 | Resource                 | Notes                                                                                                                   |
@@ -243,6 +248,8 @@ user's login at the external provider, not from when Cicada issued the token).
 | `cicada_user`            | Local user. `password` is only set at creation (no request sets or clears another user's password): a configured different one replaces the user, while removing it from the config keeps the stored password and the user (an in-place update which only drops it from state). A user created without one cannot log in: a login through an external provider never adopts an existing user, it signs up a user of its own. `password_wo` keeps the password out of the state (see [Write-only credentials](#write-only-credentials)). It must be 8 characters up to 72 bytes (bcrypt ignores the rest, so Cicada refuses longer ones with 400; characters outside of ASCII take 2 to 4 bytes each) with no control characters (tabs, newlines), checked at plan time whenever the plan creates or replaces the user. A user created with a longer password before that limit keeps it, and keeps planning cleanly, as long as the plan does not replace it. `admin` / `super_admin` need a super-admin key (see [Authentication](#authentication)) and default to `false`: removing either from the config demotes the user, an imported admin included. `cidr_whitelist` restricts the source ips the user's logins and API calls are accepted from (CIDR ranges / bare ips; empty allows all); the provider's own user cannot whitelist itself out (400), nor change its own `enabled` / `admin` / `super_admin` (Cicada drops them from the update and applies the rest; the apply fails saying so). The user of a workload identity rule cannot be imported: the rule creates and deletes it, and its groups, admin flag and enabled state follow the rule and its issuer (Cicada refuses edits of them on the user with 400), so manage it through its `cicada_trusted_issuer` rule. |
 | `cicada_login_provider`  | An external login provider users log in with (`kind` = `Oidc`, `Github` or `Google`; only `kind` forces a replacement), `enabled` by default, with `registration_disabled` to stop sign ups. `client_secret` is never read back (`client_secret_wo` keeps it out of the state too, see [Write-only credentials](#write-only-credentials)), stored encrypted under the app key (reported as the computed `encryption_key`, which follows the app key); dropping it from the config clears the stored secret, while a secret Terraform never held (an imported provider's, or one entered on the provider's page while the config sets none) is kept. An update sends it only when it changes or with a new `provider_url` (which the auth api accepts only with the secret again), so one rotated outside Terraform (on the provider's page) is not reverted by unrelated updates; while Cicada cannot decrypt the stored secret (its encryption key unavailable), it refuses (409) an update keeping it: make the key available, or enter the secret again on the provider's page. `slug` names the provider in its urls: derived from `name` at creation unless set, then kept across renames; `redirect_uri` is the callback to register at the provider. The OIDC attributes (`provider_url`, `groups_claim`, `allowed_groups`, `admin_groups`, ...) only apply to `Oidc`. Changing `provider_url` in place keeps every user's link to the provider (users are matched by their subject at the new issuer), so only repoint it at the same identity provider at a new address; for another identity provider, create a new provider. `token_exchange_*` lets CLIs exchange the provider's tokens. `id` is the auth id, `record_id` the `loginprov_...` id the audit log and the encryption key requests use; import takes either. Needs a **super-admin** key. Destroying deletes the provider and every user's link to it. |
 | `cicada_trusted_issuer`  | A token issuer trusted for [workload identity](https://mogh.tech/cicada/docs/setup/advanced#workload-identity): `issuer_url`, `keys_source` (`Discovery`, `JwksUri` or `Static` with `keys`), `audiences` (1 to 16), `max_token_age_secs` and up to 64 `rules` (name, at least one `claims` pattern, `groups`, `admin`, `token_ttl_secs`, `enabled`). Each rule needs a claim identifying the workload (eg. `sub`, `repository`, `repository_id`): a rule of only the claims every accepted token has (`iss`, `aud`, `exp`, `iat`, `nbf`, `jti`) would accept every token of the issuer, and is refused at plan time (Cicada answers 400), as are patterns of only `*`. Rules keep their identity, and their user, by `name` across updates, so renaming a rule replaces its user. Saving the issuer syncs the users of its rules, reaching the tokens they already hold: removing a rule deletes its user, a rule's `groups` / `admin` apply at once, and disabling a rule (or the issuer) disables its user until it is enabled again, the way to switch a workload off (a workload user's groups, admin flag and enabled state cannot be edited on the user). Narrowing a rule's `claims` only stops new exchanges: tokens already issued to workloads it no longer matches keep acting as its user until they expire, so disable or remove the rule to cut them off. A failed update still records the issuer as it is stored: the auth api stores an update before it syncs the users, so a failed sync fails an update already in effect. `id` is the auth id, `record_id` the `issuer_...` id the audit log uses; import takes either. Needs a **super-admin** key. Destroying deletes the issuer and the users of its rules. |
+| `cicada_supporter_key`   | The [Mogh supporter key](https://mogh.tech/supporter) of the Core, which shows the supporter badge in the UI: one per Core (`id` is always `supporter_key`; import with any id). `key` is never read back (`key_wo` keeps it out of the state too, see [Write-only credentials](#write-only-credentials)) and is stored encrypted under the app key as an [app secret](https://mogh.tech/cicada/docs/encryption#app-secrets); Core refuses with 400, changing nothing, a key which does not parse or verify (another app, a root key it does not trust). What is read back is the supporter the stored key names: `name`, `tier` (`individual`, `organization` or `sponsor`), `since`, `covers`, `key_id` and `root_key_id`, plus `problem` when the key stopped verifying under a later Core release (a refresh warns). A key replaced or removed on the Supporter page in the UI reads as gone, so the next apply sets the configured key again; a changed `key` is set in place. Destroying removes the key while it is still the one set here. Needs a **super-admin** key. |
+| `cicada_supporter_branding` | How the UI shows the badge of an organization's or sponsor's supporter key: `icon` (an `https://` / `http://` image url, a `/path` on the UI, or the image itself as a `data:image/...;base64,` url of at most 256 KiB, eg. `"data:image/png;base64,${filebase64("logo.png")}"`), `icon_width` (8 to 240) and `icon_height` (8 to 56) in pixels, `link` (the web address a click on the badge opens), `replace_home`, `hide_name` (needs an `icon`) and `uppercase_name`. One per Core (`id` is always `supporter_branding`; import with any id), stored unencrypted since every browser reads it. Core takes a branding other than the default only while an organization's or sponsor's key is in use and verifies (400 otherwise): set the key first, and give the branding a `depends_on` on it. What Core would trim or refuse is refused at plan time, so the state matches the configuration. A branding changed on the Supporter page reads as drift and is set again. Destroying clears it (the heart, as a badge). Needs a **super-admin** key. |
 
 Names are checked against Core's rules at plan time: at most 255 bytes for a filesystem, node or environment
 (one path component: not `.` or `..`, no `/`), 1024 for a secret (characters outside ASCII take 2 to 4 bytes
@@ -291,6 +298,7 @@ provider without keeping it in the plan or the state:
 | `credential` on `cicada_secret_provider`, `cicada_filesystem_provider`, `cicada_key_provider` | `credential_wo` + `credential_wo_version` |
 | `certificate` / `certificate_key` on `cicada_key_provider` | `certificate_wo` / `certificate_key_wo` + their `_wo_version` |
 | `client_secret` on `cicada_login_provider` | `client_secret_wo` + `client_secret_wo_version` |
+| `key` on `cicada_supporter_key` | `key_wo` + `key_wo_version` |
 | `password` on `cicada_user` | `password_wo` + `password_wo_version` |
 
 ```hcl
@@ -308,7 +316,8 @@ resource "cicada_secret_provider" "vault" {
   version in the value's place: a provider credential goes out when its version changes, on a switch between the
   plain attribute and the twin, and with a new endpoint (or `credential_id`), while a new `encryption_key` alone still
   moves the stored credential without sending it; a login provider's secret goes out when its version changes or with
-  a new `provider_url`, and removing the twin (with its version) clears the stored secret.
+  a new `provider_url`, and removing the twin (with its version) clears the stored secret; a supporter key goes out
+  when its version changes or on a switch between `key` and `key_wo` (one of the two is required).
 - A twin goes with its version, and never with its plain attribute (both refused at plan time). Otherwise the twin
   counts wherever the plain attribute does: a required credential, the bootstrap key an inline key provider credential
   needs, a `Cicada` credential's format check (on the twin's value), a `password`'s rules.
@@ -331,12 +340,15 @@ environment, inherited secrets are not found), `cicada_secret_provider` (id / na
 application), `cicada_key_provider` (id / name), `cicada_encryption_key` (id / name),
 `cicada_onboarding_key` (id), `cicada_user` (id / username), `cicada_environment` (id / path / name — `name`
 only finds a root environment),
-`cicada_login_provider` (id / slug / name), `cicada_trusted_issuer` (id / name) and `cicada_environments`.
-The login provider and trusted issuer data sources need a super-admin key (the listings carry their configuration).
+`cicada_login_provider` (id / slug / name), `cicada_trusted_issuer` (id / name), `cicada_supporter_key` and
+`cicada_supporter_branding` (no arguments: Cicada holds one of each per Core) and `cicada_environments`.
+The login provider, trusted issuer and supporter key data sources need a super-admin key (the listings carry their
+configuration, and the key's request is a super admin's); the branding is readable by every user.
 Data sources also expose the state the resources leave out: a device's `mounts` (live) and `public_key_details`
 (each key's `created_at` / `expires_at`), a filesystem's sync status (`synced_commit`, `last_sync`, `last_error`), an
 encryption key's `self_loading`, a user's `password_set`, `totp`, `passkey`, `external_skip_2fa`, `external_logins`
-and `workload` (with its `last_subject`), and a trusted issuer's `rules` in full.
+and `workload` (with its `last_subject`), a trusted issuer's `rules` in full, and the supporter key's `source`
+(`Stored`, or `None` without a key).
 A name lookup matching several records (mapping names are unique per environment only, login provider and
 trusted issuer names not at all) is an error naming them, never an arbitrary pick: narrow it (`environment`,
 `slug`) or look the record up by `id`.

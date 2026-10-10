@@ -605,3 +605,61 @@ func (d *Device) PublicKeyStrings() []string {
 	}
 	return keys
 }
+
+// SupporterKeyInfo is what the supporter api (mogh_supporter, served
+// at `/supporter`) says is configured: the answer of
+// GetSupporterKeyInfo, SetSupporterKey and DeleteSupporterKey. Never
+// the key itself, which holds the instance private key.
+type SupporterKeyInfo struct {
+	// Where the key in use comes from: `None` (no key), `Config` (the
+	// app's config, which Cicada has no setting for) or `Stored` (set
+	// over the api: the Supporter page in the UI, or Terraform).
+	Source string `json:"source"`
+	// Whether the app's config sets a key: never on Cicada.
+	ConfigKey bool `json:"config_key"`
+	// The supporter the key in use names, decoded from its payload:
+	// what the badge shows. Nil without a key, or for a payload Core
+	// cannot decode (Problem says so).
+	Supporter *SupporterKeyPayload `json:"supporter"`
+	// Why the key in use does not verify on Core, which then shows no
+	// badge for it. Nil while it verifies, as every key SetSupporterKey
+	// accepted did when it was set.
+	Problem *string `json:"problem"`
+}
+
+// SupporterKeyPayload is the payload of a supporter key, as
+// SupporterKeyInfo shows it.
+type SupporterKeyPayload struct {
+	// The format version.
+	Version int64 `json:"version"`
+	// The id of the Mogh root key which signed the key, lowercase hex.
+	RootKeyId string `json:"root_key_id"`
+	// The id of the key, a lowercase hyphenated UUID.
+	Id string `json:"id"`
+	// The app the key is for: `cicada`.
+	App string `json:"app"`
+	// The name on the badge.
+	Name string `json:"name"`
+	// `individual`, `organization` or `sponsor`.
+	Tier string `json:"tier"`
+	// Supporter since, `YYYY-MM-DD`.
+	Since string `json:"since"`
+	// The last release date the key covers, `YYYY-MM-DD`.
+	Covers string `json:"covers"`
+}
+
+// SupporterBranding is how the UI shows the badge of an organization's
+// or sponsor's supporter key: the answer of GetSupporterBranding and
+// SetSupporterBranding, and the latter's `branding` param. Nothing in
+// it is secret, every user's browser reads it. The zero value is the
+// default (the heart, as a badge), which SetSupporterBranding takes
+// for any key: it clears the branding.
+type SupporterBranding struct {
+	Icon          *string `json:"icon,omitempty"`
+	IconWidth     *int64  `json:"icon_width,omitempty"`
+	IconHeight    *int64  `json:"icon_height,omitempty"`
+	Link          *string `json:"link,omitempty"`
+	ReplaceHome   bool    `json:"replace_home"`
+	HideName      bool    `json:"hide_name"`
+	UppercaseName bool    `json:"uppercase_name"`
+}

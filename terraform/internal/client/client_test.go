@@ -357,3 +357,33 @@ func TestRequestTimeout(t *testing.T) {
 		t.Fatalf("the request ran %v", elapsed)
 	}
 }
+
+// TestSupporterPaths checks the supporter api's reads and writes go to
+// its own routes, with the same credentials as the rest.
+func TestSupporterPaths(t *testing.T) {
+	var gotPaths []string
+	var gotKey string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPaths = append(gotPaths, r.URL.Path)
+		gotKey = r.Header.Get("X-Api-Key")
+		_ = json.NewEncoder(w).Encode(SupporterKeyInfo{Source: "None"})
+	}))
+	defer srv.Close()
+	c, err := New(Config{Address: srv.URL, ApiKey: "key", ApiSecret: "secret"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var info SupporterKeyInfo
+	if err := c.SupporterRead(context.Background(), "GetSupporterKeyInfo", nil, &info); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.SupporterWrite(context.Background(), "DeleteSupporterKey", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(gotPaths) != 2 || gotPaths[0] != "/supporter/read/GetSupporterKeyInfo" || gotPaths[1] != "/supporter/write/DeleteSupporterKey" {
+		t.Errorf("unexpected paths %v", gotPaths)
+	}
+	if gotKey != "key" || info.Source != "None" {
+		t.Errorf("unexpected request key=%q / response %+v", gotKey, info)
+	}
+}

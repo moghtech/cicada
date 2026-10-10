@@ -1,6 +1,6 @@
 # Terraform Provider
 
-The Cicada Terraform/OpenTofu provider manages Cicada resources as code, covering filesystems, files, environments and secrets, env files, secret providers and mappings, policies, devices, encryption keys, key providers, onboarding keys, users, login providers and trusted issuers. It lives in the [`terraform/` directory of the repo](https://github.com/moghtech/cicada/tree/main/terraform).
+The Cicada Terraform/OpenTofu provider manages Cicada resources as code, covering filesystems, files, environments and secrets, env files, secret providers and mappings, policies, devices, encryption keys, key providers, onboarding keys, users, login providers, trusted issuers and the supporter badge. It lives in the [`terraform/` directory of the repo](https://github.com/moghtech/cicada/tree/main/terraform).
 
 ```hcl
 provider "cicada" {
@@ -78,7 +78,9 @@ With that applied, any machine started with the onboarding key comes up in the `
 | `cicada_key_provider` | The KMS connection `External` keys live on | Destroy archives, refused while active keys live on it; path fields, and connection or credential changes while keys live on it, need a super admin key |
 | `cicada_login_provider` | A stored OIDC / GitHub / Google login provider | Super admin key always; destroy deletes it and every user's link to it |
 | `cicada_trusted_issuer` | A workload identity issuer and its rules | Super admin key always; destroy deletes it and its rules' users |
-| Data sources | One per resource except the env file and the folder, plus `cicada_environments` | Login provider and trusted issuer lookups need a super admin key |
+| `cicada_supporter_key` | The Mogh supporter key, which shows the supporter badge in the UI | Super admin key always; one per Core; destroy removes the key |
+| `cicada_supporter_branding` | How the badge of an organization's or sponsor's key is shown | Super admin key always; one per Core; destroy clears it |
+| Data sources | One per resource except the env file and the folder, plus `cicada_environments` | Login provider, trusted issuer and supporter key lookups need a super admin key |
 
 ## Authentication
 
@@ -148,7 +150,7 @@ data "cicada_environment" "prod" {
 - A name lookup that matches several records (secret mapping names are unique per environment only, login provider and trusted issuer names not at all) is an error naming them, never an arbitrary pick: narrow it (the mapping's `environment`, the login provider's `slug`) or look the record up by `id`.
 - The `cicada_secret` data source looks a secret up only in the environment that holds it, never an inherited one.
 - An `interpolated` `cicada_node` read fails with `409`, naming the key, when a secret the file uses has an encryption key awaiting initialization, rather than falling back to an inherited value, a mapping or the `:-` default ([Missing secrets](../templates.md#missing-secrets)).
-- The `cicada_login_provider` and `cicada_trusted_issuer` data sources need a super admin key, since the listings carry the configuration.
+- The `cicada_login_provider` and `cicada_trusted_issuer` data sources need a super admin key, since the listings carry the configuration, and so does `cicada_supporter_key` (the key's own request), while `cicada_supporter_branding` is readable by every user. Those two take no arguments: Cicada holds one key and one branding per Core.
 - Data sources also expose the state the resources leave out, for checks written in Terraform: a device's `mounts` (live) and `public_key_details` (each key's `created_at` / `expires_at`), a filesystem's sync status (`synced_commit`, `last_sync`, `last_error`), an encryption key's `self_loading`, a user's `password_set`, `totp`, `passkey`, `external_skip_2fa`, `external_logins` and `workload` (with its `last_subject`), and a trusted issuer's `rules` in full.
 - Data sources refuse archived records (`not found (archived)`), and a resource archived outside Terraform reads as gone, so the next plan recreates it. To a non-admin key an archived record is a `404` like a missing one, with the same outcome.
 
@@ -531,6 +533,29 @@ resource "cicada_trusted_issuer" "github_actions" {
 
 </details>
 
+### Supporter badge
+
+`cicada_supporter_key` sets the [Mogh supporter key](https://mogh.tech/supporter) of the Core, which shows the supporter badge in the UI, and `cicada_supporter_branding` how the badge of an organization's or sponsor's key looks. Cicada holds one of each per Core, both go over Core's [`/supporter` API](./api.md#supporter), and both always need a super admin key.
+
+```hcl
+resource "cicada_supporter_key" "mogh" {
+  key_wo         = var.supporter_key # as Mogh handed it out
+  key_wo_version = 1
+}
+
+resource "cicada_supporter_branding" "acme" {
+  icon         = "data:image/png;base64,${filebase64("${path.module}/logo.png")}"
+  icon_height  = 32
+  link         = "https://acme.example"
+  replace_home = true
+  depends_on   = [cicada_supporter_key.mogh] # branding needs the key in use
+}
+```
+
+- The key is an [app secret](../encryption.md#app-secrets): stored under the app key and never read back (`key_wo` keeps it out of the state, see [Write-only credentials](#write-only-credentials)). Core refuses with `400`, changing nothing, a key which does not parse or verify (another app, a root key it does not trust). What is read back is the supporter the stored key names (`name`, `tier`, `since`, `covers`, `key_id`, `root_key_id`), and `problem` when the key stopped verifying under a later Core release, which a refresh warns about: ask Mogh for a key signed by a current root key.
+- Core tells the configured key from one set on the Supporter page since by the key's id: such a key, or a removed one, reads as gone, and the next apply sets the configured key again (a destroy leaves it alone: it only removes the key set here). An import (with any id) adopts the stored key, and the first apply sets the configured one.
+- Branding is for the keys of organizations and sponsors: Core takes one other than the default only while such a key is in use and verifies (`400` otherwise), so give the branding a `depends_on` on the key. The default (an empty resource block) is taken for any key and clears the branding, as destroying does. `icon` is an `https://` / `http://` image url, a `/path` on the UI or the image itself as a `data:image/...;base64,` url (png, jpeg, gif, webp or svg, at most 256 KiB), `icon_width` 8 to 240 and `icon_height` 8 to 56 pixels, `link` a web address; `hide_name` needs an `icon`. What Core would trim or refuse fails at plan time, so the state matches the configuration, and a branding changed on the Supporter page reads as drift.
+
 ### Write-only credentials
 
 Core never returns a credential once it is stored, so the provider keeps the value it sent in the state, as its change detector: sensitive values are hidden from the CLI output only, and sit in plain text in every state file and backend snapshot. With Terraform 1.11 or later, each such attribute has a write-only twin, which Terraform hands to the provider without keeping it in the plan or the state, with a version that is kept in its place:
@@ -540,6 +565,7 @@ Core never returns a credential once it is stored, so the provider keeps the val
 | `credential` on the secret, filesystem and key providers | `credential_wo` + `credential_wo_version` |
 | `certificate` / `certificate_key` on `cicada_key_provider` | `certificate_wo` / `certificate_key_wo` + their `_wo_version` |
 | `client_secret` on `cicada_login_provider` | `client_secret_wo` + `client_secret_wo_version` |
+| `key` on `cicada_supporter_key` | `key_wo` + `key_wo_version` |
 | `password` on `cicada_user` | `password_wo` + `password_wo_version` |
 
 ```hcl
@@ -579,6 +605,6 @@ tofu import cicada_encryption_key.local <id>   # the Local first key, from its p
 - `avatar` on users and `expires` on onboarding keys cannot change after creation either, but they are read back: left out of the config they keep the stored value, such as the avatar an external sign up recorded, and only a configured different value replaces the resource.
 - A user's `admin` / `super_admin` default to `false`, so importing an admin user whose config leaves them out plans a demotion (`admin: true → false`): set them in the config to keep the user an admin.
 - Optional attributes whose default Core picks keep their current value when removed from the configuration, and no change is planned: a node's `perm` / `checkpointing` / `interpolation`, a filesystem's `checkpointing` / `interpolation`, an encryption key's `cipher`, a secret provider's `cache_ttl_secs` and a filesystem provider's `poll_interval_secs`. Set the value explicitly to change it back.
-- Login providers and trusted issuers import by their auth `id` or their `record_id`, `cicada_filesystem_folder` by `<filesystem>` or `<filesystem>:<path>`, and `cicada_environment_env_file` by environment id.
+- Login providers and trusted issuers import by their auth `id` or their `record_id`, `cicada_filesystem_folder` by `<filesystem>` or `<filesystem>:<path>`, `cicada_environment_env_file` by environment id, and `cicada_supporter_key` / `cicada_supporter_branding` with any id (Cicada holds one of each per Core).
 
 A worked example covering every resource (the ones verifying a remote store or KMS at creation commented out) and most data sources is in [`terraform/examples/main.tf`](https://github.com/moghtech/cicada/blob/main/terraform/examples/main.tf).

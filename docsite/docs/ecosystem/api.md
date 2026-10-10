@@ -55,7 +55,7 @@ An API key or signing key is refused with `403` on everything that changes how i
 
 ## `/supporter` {#supporter}
 
-The Mogh supporter key, which shows a supporter badge in the UI, has a small API of its own under `/supporter`. It is authenticated like `/auth/manage` (a session, an API key or a signing key of an enabled user), and takes the request type in the body or the URL, as `/read` and `/write` do.
+The Mogh supporter key, which shows a supporter badge in the UI, has a small API of its own under `/supporter`. It is authenticated like `/auth/manage` (a session, an API key or a signing key of an enabled user), and takes the request type in the body or the URL, as `/read` and `/write` do. The Terraform provider's `cicada_supporter_key` and `cicada_supporter_branding` use it (see [Terraform](./terraform.md#supporter-badge)).
 
 | Request | Who | Does |
 |---|---|---|

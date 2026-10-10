@@ -443,6 +443,24 @@ resource "cicada_trusted_issuer" "github_actions" {
   }]
 }
 
+# The Mogh supporter key, which shows the supporter badge in the UI, and
+# how the badge of an organization's or sponsor's key looks. Both need a
+# super-admin key. Left out: setting the key takes one Mogh handed out.
+# resource "cicada_supporter_key" "mogh" {
+#   key_wo         = var.supporter_key
+#   key_wo_version = 1
+# }
+#
+# resource "cicada_supporter_branding" "acme" {
+#   icon         = "data:image/png;base64,${filebase64("${path.module}/logo.png")}"
+#   icon_height  = 32
+#   link         = "https://acme.example"
+#   replace_home = true
+#   # Core takes a branding only while an organization's or sponsor's
+#   # key is in use and verifies.
+#   depends_on = [cicada_supporter_key.mogh]
+# }
+
 data "cicada_filesystem" "by_name" {
   name       = cicada_filesystem.app.name
   depends_on = [cicada_filesystem.app]
@@ -494,6 +512,9 @@ data "cicada_trusted_issuer" "github_actions" {
   depends_on = [cicada_trusted_issuer.github_actions]
 }
 data "cicada_device" "manual" { id = cicada_device.manual.id }
+# One of each per Core: no arguments. The key's needs a super-admin key.
+data "cicada_supporter_key" "current" {}
+data "cicada_supporter_branding" "current" {}
 data "cicada_onboarding_key" "app" { id = cicada_onboarding_key.app.id }
 data "cicada_environments" "all" { depends_on = [cicada_environment.prod] }
 
@@ -511,5 +532,6 @@ output "policy_filesystem_names" { value = data.cicada_policy.by_name.filesystem
 output "user_admin" { value = data.cicada_user.by_name.admin }
 output "enckey_init" { value = data.cicada_encryption_key.by_name.initialized }
 output "device_connected" { value = data.cicada_device.manual.connected }
+output "supporter_key_source" { value = data.cicada_supporter_key.current.source }
 output "device_key_max_age" { value = data.cicada_device.manual.key_max_age_secs }
 output "onboarded_key_max_age" { value = data.cicada_onboarding_key.app.device_key_max_age_secs }
