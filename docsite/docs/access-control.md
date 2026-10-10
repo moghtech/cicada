@@ -1,16 +1,16 @@
 # Access Control
 
-Cicada has a granular access control model to provide clients access only to intended data and capabilities. **Users** and **devices** are assigned **groups**. A group reads the environment and the filesystem named like it ([implied access](#implied-access)), and **policies** grant groups any [environments](./secrets.md) and [filesystems](./filesystems.md), read only or with write.
+Cicada has a granular access control model to provide clients access only to intended data and capabilities. **Users** and **devices** are assigned **groups**. For basic permissioning, group members implicitly can read the environment and filesystem with exactly the same name ([implied access](#implied-access)). **Policies** are used for more complex rules, these can grant groups read / write access on any number of [environments](./secrets.md) and [filesystems](./filesystems.md).
 
 ```mermaid
 flowchart LR
   U[Users] -->|groups| G[Groups]
   D[Devices] -->|groups| G
   G --> P[Policies]
-  P -->|"read, filesystem_write"| F[Filesystems]
-  P -->|"read, secret_write"| E[Environments and secrets]
-  G -.->|"same name, read"| F
-  G -.->|"same name, read"| E
+  P -->|"read / write"| F[Filesystems]
+  P -->|"read / write"| E[Environments / Secrets]
+  G -.->|"same name, read only"| F
+  G -.->|"same name, read only"| E
 ```
 
 ## Users
@@ -21,9 +21,9 @@ User sign-on supports **username/password** and **OAuth (GitHub, Google, and gen
 
 | Flag | Grants | Who sets it | Guard |
 |---|---|---|---|
-| `enabled` | Access at all. A disabled user cannot log in, has no API access, and an open session stops working: the login token (and every API key of the user) is refused with `403` *User is not enabled*, on `/auth/manage` too, without counting against the IP's login attempts, so no password change, key creation or 2FA edit outlives the flag | An admin. New sign-ups start disabled until an admin enables them, unless `enable_new_users` is set | A user cannot disable themself: `enabled` in their own `UpdateUser` is ignored, and the rest applies. The last super admin cannot be disabled (`409`) |
-| `admin` | Full API access. Admins bypass policy checks entirely | A super admin, on another user | Users cannot change their own flags, which their own `UpdateUser` ignores. Revoking it from the last super admin is refused (`409`) |
-| `super_admin` | Grants and revokes *other* users' `admin` and `super_admin` flags, and is the only user who can edit or delete a super admin | A super admin, on another user | The last super admin (enabled, with both flags) can never be demoted, disabled or deleted: `409 Conflict`, and a batch delete containing them is refused whole |
+| `enabled` | Basic access. A disabled user cannot log in, has no API access, and an open session stops working. The login token and every API key is refused with `403` *User is not enabled*. | An admin. New users start disabled until an admin enables them, unless `enable_new_users` is set | A user cannot disable themself: `enabled` in their own `UpdateUser` is ignored, and the rest applies. The last super admin cannot be disabled (`409`) |
+| `admin` | Full access to environments and filesystems. Manage non-admin users, devices, groups, and policies. Admins themselves bypass policy checks entirely. | A super admin (another user) | Users cannot change their own flags, the API ignores these calls. Revoking it from the last super admin is refused (`409`) |
+| `super_admin` | Grants and revokes *other* users' `admin` and `super_admin` flags, and is the only user who can edit or delete a super admin | A super admin (another user) | The last super admin can never be demoted, disabled or deleted. A batch delete containing all super admins is refused |
 
 The last-super-admin guard keeps someone around who can grant the flags. Some writes take a super admin instead of an admin:
 
