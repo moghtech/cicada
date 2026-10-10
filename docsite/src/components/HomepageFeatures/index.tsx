@@ -30,10 +30,9 @@ const FeatureList: FeatureItem[] = [
     to: "/docs/secrets",
     description: (
       <>
-        Store secrets in a tree of environments like app, app/dev, and
-        app/prod, where each child inherits its parents. Rotate a value once to
-        update every device on its next sync. Vault-compatible API for existing
-        integrations.
+        Store secrets in a tree of environments like app, app/dev, and app/prod,
+        where each child inherits its parents. Connect with external secret
+        providers like Vault / OpenBao.
       </>
     ),
   },
@@ -43,9 +42,9 @@ const FeatureList: FeatureItem[] = [
     to: "/docs/filesystems",
     description: (
       <>
-        Define trees of config files once, centrally, and mount them on any
-        number of devices. Easily distribute full configuration files, certificates,
-        ssh keys and other sensitive files required by your applications.
+        Define trees of config files once and mount them on any number of
+        devices. Hold full configuration files, certificates, ssh keys and other
+        sensitive files required by your applications.
       </>
     ),
   },
@@ -56,8 +55,8 @@ const FeatureList: FeatureItem[] = [
     description: (
       <>
         Reference secrets inline from any config file, and layer one or more
-        environments to provide secrets. Templates stay identical across environments
-        and secrets stay out of your files.
+        environments to provide secrets. Templates stay identical across
+        environments, and secrets stay out of your files.
       </>
     ),
   },
@@ -67,21 +66,22 @@ const FeatureList: FeatureItem[] = [
     to: "/docs/mounts",
     description: (
       <>
-        Files and Secrets are delivered to applications directly via API or RAM-backed tmpfs mounts.
-        Secrets never touch disk, and bind mounts carry them straight into containers for
-        broad compatibility with existing applications.
+        Files and Secrets are delivered to applications directly via API or
+        RAM-backed tmpfs mounts. Secrets never touch disk, and bind mounts carry
+        them straight into containers for broad compatibility with existing
+        applications.
       </>
     ),
   },
   {
-    title: "Central Access Control",
+    title: "Granular Access Control",
     icon: Shield,
     to: "/docs/access-control",
     description: (
       <>
-        Groups of users and devices read the filesystem and secret
-        environment of their own name, and policies grant them any others,
-        read-only or read-write. Disable a device to cut its access instantly.
+        Use policies to grant exact access to specific groups. Then apply groups
+        to users and devices to control their access. Disabling users or devices
+        immediately cuts them off.
       </>
     ),
   },
@@ -98,13 +98,13 @@ const FeatureList: FeatureItem[] = [
     ),
   },
   {
-    title: "Checkpoints",
+    title: "Automatic Checkpointing",
     icon: History,
     to: "/docs/checkpoints",
     description: (
       <>
-        Automatic version history on files and secrets, with named checkpoints
-        for known-good states. Deletes archive first instead of destroy.
+        Keeps version history on files and secrets, with named checkpoints for
+        known-good states. Deletes archive first instead of destroy.
       </>
     ),
   },
@@ -114,21 +114,21 @@ const FeatureList: FeatureItem[] = [
     to: "/docs/setup/connect-devices",
     description: (
       <>
-        A small stateless agent mounts your secrets and filesystems on each machine.
-        Onboarding keys let whole fleets self-register and immediately gain
-        intended access with group initialization.
+        A sidecar agent mounts your secrets and filesystems on each machine.
+        Onboarding keys let fleets self-register, and immediately gain access
+        through the configured groups.
       </>
     ),
   },
   {
-    title: "API and Client Libraries",
+    title: "OpenAPI and Terraform",
     icon: Code,
     to: "/docs/ecosystem/api",
     description: (
       <>
-        Full OpenAPI spec, libraries to make your applications act as Cicada Devices,
-        typesafe Rust and TypeScript clients, and a Terraform provider to manage
-        your configuration as code.
+        OpenAPI spec, Vault-compatible API, Rust + TypeScript clients and
+        libraries, and a Terraform provider to manage your configuration as
+        code.
       </>
     ),
   },

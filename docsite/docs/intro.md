@@ -77,7 +77,7 @@ volumes:
   grafana-data:
 ```
 
-Each secret lands in its own tmpfs file holding the value verbatim, the layout docker secrets and Kubernetes secret volumes use. Grafana's entrypoint picks both up through its `__FILE` suffix and neither value touches disk or the compose file. Secret directories suit consumers that take credentials from environment variables or a path, with no config file worth templating. Rotating is one edit in Cicada, applied on the container's next restart.
+Each secret lands in its own tmpfs file holding the value verbatim, the layout docker secrets and Kubernetes secret volumes use. Grafana's entrypoint picks both up through its `__FILE` suffix and neither value touches disk or the compose file. Secret directories suit consumers that take credentials from environment variables or a path, with no config file worth templating. Rotating is one edit in Cicada, synced to the host immediately and applied on the container's next restart.
 
 - `depends_on` with `condition: service_healthy` prevents Grafana from starting until every mount finished its first sync using the Periphery image's built-in healthcheck.
 - Delivered files are owned by the Periphery user and readable only by it by default. `uid=` hands them to the consuming user instead, so nothing else on the host can read them; `mode=0444` opens them to everyone, docker-secrets style, when the consumer's uid is not fixed. See [Secret directory mounts](./mounts.md#secret-directory-mounts).
@@ -104,7 +104,7 @@ Two environments hold what differs between deployments. Not every value has to b
 | `prometheus/dev` | `app.dev.internal:8080` | `dev-scrape-password` |
 | `prometheus/prod` | `app.prod.internal:8080` | `prod-scrape-password` |
 
-Periphery mounts the filesystem, names the environment to interpolate from, and renders the file to tmpfs under `/run/cicada/prometheus`, so the resolved password never touches disk. From there it's a plain directory, so handing it to Prometheus is a bind mount, and a change hook restarts the container whenever the rendered file changes.
+Periphery mounts the filesystem, names the environment to interpolate from, and renders the file to tmpfs under `/run/cicada/prometheus`, so the resolved password never touches disk. From there it's a plain directory, so handing it to Prometheus is a bind mount, and a Periphery [change hook](./mounts.md#change-hooks) (`CICADA_HOOKS`) restarts the container whenever the rendered file changes.
 
 ```yaml
 services:
@@ -151,12 +151,16 @@ The `env=` parameter is the only difference between the deployments. Secret name
 
 - Editing the config or a secret re-renders within a second, and the hook restarts Prometheus automatically.
 - The hook fires only when the bytes on disk actually changed, so a Periphery restart or upgrade leaves Prometheus running. 
-- Prometheus can also reload over API call instead. The hook can use `http=http://prometheus:9090/-/reload` with `--web.enable-lifecycle`, which needs no Docker socket. See [Change hooks](./mounts.md#change-hooks).
+- Prometheus can also reload over API call instead. The hook can use `http=http://prometheus:9090/-/reload` with `--web.enable-lifecycle`, which needs no Docker socket. See [change hooks](./mounts.md#change-hooks) for more hook options.
 - The tmpfs lifecycle is independent of Periphery. Mounts to containers survive agent restarts without breaking, and contents clear on shutdown by default.
 
 ## Short-lived jobs
 
-A job needs credentials for a minute, not for the life of a service. [lego](https://go-acme.github.io/lego/) takes a DNS provider token to answer the ACME challenge, writes out the certificate, and exits.
+A job needs credentials for a minute, not for the life of a service. One example is automatic certificate renewal.
+
+To renew TLS certificates with DNS-01 challenge, you can use the ACME client [lego](https://go-acme.github.io/lego/).
+This example loads a DNS provider token from Cicada to answer the ACME challenge, acquires and writes the certificates back to a Cicada filesystem, and exits.
+Your reverse proxies can then load the certificates from Cicada and restart using hooks, closing the certificate renewal loop.
 
 ```yaml
 services:
