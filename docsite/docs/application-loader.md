@@ -5,7 +5,7 @@ Applications built in Rust can read their configuration out of Cicada **directly
 - **It authenticates as a Cicada device**: an Ed25519 key pair generated on first use signs every request the way Periphery does, and an onboarding key is presented until Core knows the device.
 - **It is a device like any other**: granted access through its [groups](./access-control.md#groups), listed on the device page, cut off by disabling it, recorded in the [audit log](./audit-logs.md), and with the [background](#background) running, [rotating its key](./setup/connect-devices.mdx#key-rotation) and receiving change notifications.
 - **It upgrades independently of Core**, the same way Periphery does (see [Upgrading Core and devices](./setup/connect-devices.mdx#upgrading-core-and-devices)).
-- **`mogh_config` applications get it with no code**: the library carries the loader (re-exported as `mogh_config::cicada`) and loads every `cicada://` path through it.
+- **`mogh_config` applications get it with no code**: the library's `cicada` feature loads every `cicada://` path through the loader.
 
 ## Paths
 
@@ -55,14 +55,20 @@ let contents = cicada_loader::load(
   vec!["app/prod".into()],
 )?;
 
-// An environment stack, deserialized the way `envy` reads the
-// process environment.
+// An environment stack, read into a struct by the env source rules
+// above: names lowercased and nested on dots, values coerced.
+#[derive(serde::Deserialize)]
+struct Database {
+  address: String,
+  port: u16,
+}
 #[derive(serde::Deserialize)]
 struct Secrets {
   db_password: String,
-  port: u16,
   #[serde(default)]
   allowed_hosts: Vec<String>,
+  // DATABASE.ADDRESS and DATABASE.PORT
+  database: Database,
 }
 let secrets: Secrets =
   cicada_loader::load_env_as(vec!["app/prod".into()])?;
@@ -72,11 +78,7 @@ let env_file = cicada_loader::load_env(vec!["app/prod".into()])?;
 let vars = cicada_loader::load_env_vars(vec!["app/prod".into()])?;
 ```
 
-`load_env_as` is plain `envy`, unlike the `cicada://.env` source of `mogh_config` above:
-
-- list entries are not trimmed and empty ones are kept (`a, b` gives `["a", " b"]`),
-- booleans must be lowercase `true` / `false`,
-- names do not nest on dots (`DATABASE.PASSWORD` stays one flat name).
+`load_env_as` follows the `mogh_config` env source rules above, nesting and failures included: both read Core's env file with the [`mogh_env_parser`](https://crates.io/crates/mogh_env_parser) crate, so an environment fills a struct the same way with or without `mogh_config`.
 
 Loads are blocking, process wide, and strict about a refused device:
 

@@ -26,6 +26,8 @@ mogh_resolver.workspace = true
 # (`cicada://` paths), loaded before the runtime starts. Never by
 # the health probe (see config::probe_config).
 mogh_config = { workspace = true, features = ["cicada"] }
+# The env file grammar exports and imports are rendered in.
+mogh_env_parser.workspace = true
 mogh_cache.workspace = true
 mogh_logger = { workspace = true, features = ["init"] }
 mogh_server.workspace = true

@@ -24,10 +24,11 @@ mogh_auth_client = "8.0.0"
 mogh_auth_server = "8.0.0"
 mogh_secret_file = "2.0.0"
 mogh_encryption = "3.0.0"
+mogh_env_parser = "1.0.1"
 mogh_rate_limit = "3.0.0"
 mogh_supporter = "2.0.0"
 mogh_resolver = "2.0.0"
-mogh_config = "4.0.0"
+mogh_config = "4.1.0"
 mogh_cache = "2.0.0"
 mogh_error = "2.0.0"
 mogh_pki = "4.0.0"
@@ -52,7 +53,7 @@ utoipa = "6.0.0"
 # SER/DE
 serde = { version = "1.0.229", features = ["derive"] }
 strum = { version = "0.28.0", features = ["derive"] }
-serde_json = { version = "1.0.151", features = ["raw_value"] }
+serde_json = { version = "1.0.152", features = ["raw_value"] }
 sha2 = "0.11.0"
 # the keyed markers of rendered filesystem sources.
 hkdf = "0.13.0"
@@ -82,7 +83,7 @@ ipnet = "2.12.2"
 chrono = { version = "0.4.45", features = ["serde"] }
 
 # MISC
-uuid = { version = "1.27.0", features = ["v7", "serde"] }
+uuid = { version = "1.28.0", features = ["v7", "serde"] }
 secrecy = { version = "0.10.3", features = ["serde"] }
 gix = { version = "0.89.0", features = [
   "blocking-network-client",
@@ -102,6 +103,11 @@ ulid = "3.0.0"
 [patch.crates-io]
 cicada_client = { path = "client/rs" }
 cicada_loader = { path = "lib/loader" }
+# Unpublished: mogh_env_parser 1.0.0 (the env file grammar split out
+# of mogh_config, shared with cicada_loader) and mogh_config 4.1.0
+# which uses it. Remove once both are on crates.io.
+mogh_env_parser = { path = "../lib/crates/env_parser" }
+mogh_config = { path = "../lib/crates/config" }
 
 [profile.release]
 strip = "debuginfo"

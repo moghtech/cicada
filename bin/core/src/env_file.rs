@@ -1,11 +1,12 @@
 //! Local secrets in `.env` file syntax (GetEnvironmentEnvFile /
-//! UpdateEnvironmentEnvFile), in mogh_config's env file grammar:
-//! the one every app reading an export (`cicada://.env`) parses it
-//! with, so an exported file can be edited and imported back with
-//! only real edits registering as changes. `#` comment lines
-//! directly above a `NAME=value` line are that secret's
-//! description; see [mogh_config::parse_env_file] and
-//! [mogh_config::serialize_env_file] for the rest.
+//! UpdateEnvironmentEnvFile), in `mogh_env_parser`'s grammar: the
+//! one every app reading an export parses it with (`mogh_config`'s
+//! `cicada://.env` source, `cicada_loader::load_env_as`), so an
+//! exported file can be edited and imported back with only real
+//! edits registering as changes. `#` comment lines directly above a
+//! `NAME=value` line are that secret's description; see
+//! [mogh_env_parser::parse_env_file] and
+//! [mogh_env_parser::serialize_env_file] for the rest.
 //!
 //! What is Cicada's here: an import refuses a name no secret may
 //! hold, and the status codes the api answers with.
@@ -14,7 +15,7 @@ use mogh_error::{
   AddStatusCodeError as _, StatusCode, anyhow::anyhow,
 };
 
-pub use mogh_config::{EnvFileEntry, representable_env_name};
+pub use mogh_env_parser::{EnvFileEntry, representable_env_name};
 
 fn bad_request(
   line: usize,
@@ -30,7 +31,7 @@ fn bad_request(
 /// creates secrets straight from these names, so the parse is where
 /// they are validated. Messages never carry a value.
 pub fn parse(content: &str) -> mogh_error::Result<Vec<EnvFileEntry>> {
-  let entries = mogh_config::parse_env_file(content)
+  let entries = mogh_env_parser::parse_env_file(content)
     .map_err(|e| bad_request(e.line, e.message))?;
   // Eg. `export #A=1` or `export export A=1`: the prefix is
   // stripped once, leaving a name the export could not write back.
@@ -57,7 +58,7 @@ pub fn parse(content: &str) -> mogh_error::Result<Vec<EnvFileEntry>> {
 pub fn serialize(
   entries: impl IntoIterator<Item = EnvFileEntry>,
 ) -> mogh_error::Result<String> {
-  mogh_config::serialize_env_file(entries).map_err(|e| {
+  mogh_env_parser::serialize_env_file(entries).map_err(|e| {
     mogh_error::anyhow::Error::from(e)
       .context("The secrets cannot be written as an env file")
       .status_code(StatusCode::CONFLICT)

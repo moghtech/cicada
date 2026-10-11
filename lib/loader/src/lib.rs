@@ -29,9 +29,9 @@
 //!   vec!["app/prod".into()],
 //! )?;
 //!
-//! // The environments themselves, as name / value pairs
-//! // deserialized with `envy`, as if they were the process
-//! // environment (flat: see [load_env_as]).
+//! // The environments themselves, deserialized into a struct the
+//! // way `mogh_config` reads a `cicada://.env` source: names
+//! // lowercased, dots nesting, values coerced (see [load_env_as]).
 //! #[derive(serde::Deserialize)]
 //! struct AppEnv {
 //!   db_password: String,
@@ -105,6 +105,7 @@ use cicada_client::{
   sync::CicadaClient,
 };
 use tracing::warn;
+use zeroize::Zeroizing;
 
 mod background;
 mod cache;
@@ -396,29 +397,38 @@ impl Loader {
     &self,
     environments: Vec<String>,
   ) -> anyhow::Result<String> {
+    Ok(self.env_file(environments)?.to_string())
+  }
+
+  /// The environments in `.env` syntax, in a buffer zeroized when
+  /// dropped: [env::load_env_as] parses it and keeps only the typed
+  /// result.
+  fn env_file(
+    &self,
+    environments: Vec<String>,
+  ) -> anyhow::Result<Zeroizing<String>> {
     no_environments(&environments)?;
     let key = Key::Env { environments };
     if self.cache_serves()
       && let Some(contents) = self.cache.cached_env_file(&key)
     {
-      return Ok(contents.to_string());
+      return Ok(contents);
     }
     let ticket = self.cache.ticket();
     let contents = self
       .device
       .env_file(key.environments())
       .inspect_err(|e| self.refused(&key, ticket, e))?;
-    let result = contents.to_string();
     if self.cache.store_env(
       key.clone(),
       ticket,
       EnvForm::File,
-      Some(contents),
+      Some(contents.clone()),
       None,
     ) {
       self.declare(&key);
     }
-    Ok(result)
+    Ok(contents)
   }
 
   fn load_env_vars(

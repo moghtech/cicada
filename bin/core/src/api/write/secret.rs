@@ -16,7 +16,7 @@ use cicada_client::{
     typeid::ResourceId as _,
   },
 };
-use mogh_config::normalize_env_description;
+use mogh_env_parser::normalize_env_description;
 use mogh_error::{
   AddStatusCode as _, StatusCode, anyhow::Context as _,
 };

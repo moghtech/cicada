@@ -41,11 +41,12 @@ let config = serde_yaml_ng::from_str::<AppConfig>(&contents)?;
 // (the same as passing an empty list).
 let contents = cicada_loader::load_from_env(&env.cicada_path)?;
 
-// The environments themselves, deserialized with `envy` as if they
-// were the process environment (names match fields
-// case-insensitively, values coerce, comma separated lists become
-// `Vec`s). Plain envy: flat (no nesting on dots), list entries not
-// trimmed, booleans exactly `true` / `false`.
+// The environments themselves, deserialized into a struct the way
+// `mogh_config` reads a `cicada://.env` source (both parse Core's
+// env file with `mogh_env_parser`): names lowercased to match
+// fields, dots nesting (`DATABASE.PORT` fills a `database` struct),
+// values coerced (numbers, booleans in any case, comma separated
+// lists trimmed, `Option`, unit enum variants).
 #[derive(serde::Deserialize)]
 struct Secrets {
   db_password: String,
