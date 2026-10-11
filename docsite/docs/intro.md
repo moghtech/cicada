@@ -17,9 +17,9 @@ Cicada is an application for managing encrypted secrets and configuration files,
 
 Cicada is composed of two components, **Core** and **Periphery**.
 
-| Component | Role |
-|---|---|
-| **Core** | Web server hosting the API and browser UI, with Postgres for storage.
+| Component     | Role                                                                                       |
+| ------------- | ------------------------------------------------------------------------------------------ |
+| **Core**      | Web server hosting the API and browser UI, with Postgres for storage.                      |
 | **Periphery** | Stateless agent deployed alongside applications. Syncs secrets and configs to local tmpfs. |
 
 ```mermaid
@@ -36,11 +36,11 @@ Periphery authenticates to Core by signing each request with its own Ed25519 key
 
 ## Deliver secrets
 
-Suppose a `grafana` environment in Cicada holds `ADMIN_PASSWORD` and `SECRET_KEY`. The Cicada periphery service mounts the environment as a directory in tmpfs containing a file for each secret.
+Suppose a `grafana` environment in Cicada holds `ADMIN_PASSWORD` and `SECRET_KEY`. The Cicada periphery service can mount the environment as a directory in tmpfs, with a named file for each secret.
+This directory is mounted into the grafana container and used to source secrets through its environment `__FILE` syntax.
 
 ```yaml
 services:
-
   grafana:
     image: grafana/grafana:13
     restart: unless-stopped
@@ -75,10 +75,10 @@ volumes:
   grafana-data:
 ```
 
-Each secret lands in its own tmpfs file holding the value verbatim, the layout docker secrets and Kubernetes secret volumes use. Grafana's entrypoint picks both up through its `__FILE` suffix and neither value touches disk or the compose file. Secret directories suit consumers that take credentials from environment variables or a path, with no config file worth templating. Rotating is one edit in Cicada, synced to the host immediately and applied on the container's next restart.
+Each secret lands in its own named tmpfs file holding the value. This is the same layout docker secrets and Kubernetes secret volumes use, making loading through the filesystem straightforward for many applications. Grafana's entrypoint picks both up through its `__FILE` suffix. Neither value touches the disk, compose file, or actual container environment. Secret directories suit consumers that take credentials from a path, with no config file worth templating. Rotating is one edit in Cicada, which is synced to the host immediately and applied on the next container restart.
 
 - `depends_on` with `condition: service_healthy` prevents Grafana from starting until every mount finished its first sync using the Periphery image's built-in healthcheck.
-- Delivered files are owned by the Periphery user and readable only by it by default. `uid=` hands them to the consuming user instead, so nothing else on the host can read them; `mode=0444` opens them to everyone, docker-secrets style, when the consumer's uid is not fixed. See [Secret directory mounts](./mounts.md#secret-directory-mounts).
+- Delivered files are owned and readable only by the Periphery user by default. Using `uid=` gives ownership to this user instead, so grafana can read them. See [secret directory mounts](./mounts.md#secret-directory-mounts) for more information on the available options.
 
 ## Deliver config files
 
@@ -95,18 +95,17 @@ scrape_configs:
       - targets: ["[[SCRAPE_TARGET]]"]
 ```
 
-Two environments hold what differs between deployments. Not every value has to be secret, and the target rides the same mechanism as the password.
+Two environments hold what differs between deployments. Not every value need to be secret, it is also a convenient way to handle deployment-specific urls and other flags.
 
-| Environment | `SCRAPE_TARGET` | `SCRAPE_PASSWORD` |
-|---|---|---|
-| `prometheus/dev` | `app.dev.internal:8080` | `dev-scrape-password` |
+| Environment       | `SCRAPE_TARGET`          | `SCRAPE_PASSWORD`      |
+| ----------------- | ------------------------ | ---------------------- |
+| `prometheus/dev`  | `app.dev.internal:8080`  | `dev-scrape-password`  |
 | `prometheus/prod` | `app.prod.internal:8080` | `prod-scrape-password` |
 
-Periphery mounts the filesystem, names the environment to interpolate from, and renders the file to tmpfs under `/run/cicada/prometheus`, so the resolved password never touches disk. From there it's a plain directory, so handing it to Prometheus is a bind mount, and a Periphery [change hook](./mounts.md#change-hooks) (`CICADA_HOOKS`) restarts the container whenever the rendered file changes.
+Periphery then renders the file to tmpfs under `/run/cicada/prometheus`. From there it's a plain directory, so handing it to Prometheus is normal a bind mount, and a Periphery [change hook](./mounts.md#change-hooks) (`CICADA_HOOKS`) restarts the container whenever the rendered file changes.
 
 ```yaml
 services:
-
   prometheus:
     image: prom/prometheus:v3
     # the name the hook below restarts
@@ -148,21 +147,21 @@ volumes:
 The `env=` parameter is the only difference between the deployments. Secret names are only unique **within an environment**, so `SCRAPE_TARGET` and `SCRAPE_PASSWORD` resolve as expected in `dev` and `prod`.
 
 - Editing the config or a secret re-renders within a second, and the hook restarts Prometheus automatically.
-- The hook fires only when the bytes on disk actually changed, so a Periphery restart or upgrade leaves Prometheus running. 
-- Prometheus can also reload over API call instead. The hook can use `http=http://prometheus:9090/-/reload` with `--web.enable-lifecycle`, which needs no Docker socket. See [change hooks](./mounts.md#change-hooks) for more hook options.
+- The hook fires only when the bytes on disk actually changed, so a Periphery restart or upgrade leaves Prometheus running.
+- Prometheus can also reload over API call instead. The hook can use `http=http://prometheus:9090/-/reload` with `--web.enable-lifecycle`, which needs no Docker socket. See [change hooks](./mounts.md#change-hooks) for more information.
 - The tmpfs lifecycle is independent of Periphery. Mounts to containers survive agent restarts without breaking, and contents clear on shutdown by default.
 
 ## Short-lived jobs
 
 A job needs credentials for a minute, not for the life of a service. One example is automatic certificate renewal.
 
-To renew TLS certificates with DNS-01 challenge, you can use the ACME client [lego](https://go-acme.github.io/lego/).
-This example loads a DNS provider token from Cicada to answer the ACME challenge, acquires and writes the certificates back to a Cicada filesystem, and exits.
-Your reverse proxies can then load the certificates from Cicada and restart using hooks, closing the certificate renewal loop.
+The ACME client [lego](https://go-acme.github.io/lego/) is used to renew TLS certificates using a DNS-01 challenge.
+This example loads a DNS provider token from a Cicada environment and writes the certificates back to a Cicada filesystem.
+Your reverse proxies can then load the certificates from Cicada and restart using [change hooks](./mounts.md#change-hooks),
+closing the certificate renewal loop.
 
 ```yaml
 services:
-
   lego:
     image: goacme/lego
     # run only once the token has been synced
@@ -202,21 +201,23 @@ volumes:
   keys:
 ```
 
-The DNS provider token arrives as a file readable by `lego` and never touches the disk. The `certificates` mount is **writable**, so Periphery watches it and pushes what lego writes (the TLS certificate, private key, and the ACME account data) back into Cicada within a second, encrypted at rest. Other devices mount the certificates read-only, so a renewal on one host reaches every reverse proxy serving it. The same shape fits any job holding a credential only while it runs, such as an Ansible playbook handed an SSH key.
+The DNS provider token arrives as a file readable by `lego`. The `certificates` mount is **writable**, so Periphery watches it and pushes everything lego writes back into Cicada in realtime, encrypted at rest. Other devices mount the certificates read-only, so a renewal on one host reaches every reverse proxy serving it.
 
-After the `CICADA_AUTO_SHUTDOWN` interval elapses, all contents are cleared from the local tmpfs, bounding how long any credentials stay available on the host.
+The same shape fits many jobs holding credentials only while they run, such as an Ansible playbook handed an SSH key.
+
+After the `CICADA_AUTO_SHUTDOWN` interval elapses, all contents are cleared from the local tmpfs, bounding how long credentials stay available on specific hosts.
 
 :::info
-Make sure to give `CICADA_AUTO_SHUTDOWN` a duration that outlasts the job, and leave `restart` unset or `on-failure`.
+Make sure to give `CICADA_AUTO_SHUTDOWN` a duration that outlasts the job, and leave `restart` as unset or `on-failure`.
 :::
 
 ## Direct application loading
 
-Cicada delivers plain files, so anything reading a dotenv file, config file, or credential from a path works with the mounts above. Integrated applications can go further and read their config out of Cicada directly, with no agent on the host.
+Cicada Periphery delivers plain files, so anything reading a dotenv file, config file, or credential from a path works with the mounts above. Integrated applications can go further and read their config out of Cicada directly, with no agent on the host.
 
 ### Loading Komodo configuration from Cicada
 
-[Komodo](https://komo.do/) loads its configuration with the `mogh_config` library with the `cicada` feature enabled, so it can load configuration from `cicada://` config paths. Keep Komodo's `core.config.toml` in a Cicada filesystem and load it directly into application memory.
+[Komodo](https://komo.do/) loads its configuration with the `mogh_config` library, so it can load configuration from `cicada://` config paths. Keep Komodo's `core.config.toml` in a Cicada filesystem and load it directly into application memory.
 
 ```toml
 # komodo/core.config.toml in Cicada
@@ -238,7 +239,6 @@ Then tell Komodo how to reach Cicada.
 
 ```yaml
 services:
-
   komodo-core:
     image: ghcr.io/moghtech/komodo-core:2
     restart: unless-stopped
@@ -258,7 +258,7 @@ services:
       - keys:/config/keys
 ```
 
-Komodo Core fetches the file at startup and Cicada resolves the placeholders from the `komodo` environment. The first path component names the filesystem, the rest is the file inside it, and `?env=` picks the environments to interpolate. [Full path spec here.](./application-loader#paths)
+Komodo Core fetches the file at startup and Cicada resolves the placeholders from the `komodo` environment. The path component names the filesystem and file subpath, and `?env=` picks the environments to interpolate. [See the full path spec here.](./application-loader#paths)
 
 Komodo (or whatever application) connects to Cicada as a **device**, just like Periphery.
 
@@ -288,11 +288,11 @@ User sign-on supports **username/password** and **OAuth (GitHub, Google, and OID
 
 Secret and file data is encrypted at rest with named **encryption keys**, and every change is kept.
 
-| Mechanism | What it gives you |
-|---|---|
-| [**Encryption keys**](./encryption.md) | Each data key is wrapped by a master key held in memory (API initialized), on disk, or in an external KMS for no-touch restarts. Assigned per filesystem and per environment; moving to another key re-encrypts at any time. |
-| [**Checkpoints**](./checkpoints.md) | Named versions of any file or secret, so config changes can be reviewed and rolled back. |
-| [**Archive**](./checkpoints.md#archive) | Deleting a resource moves it to the archive rather than destroying it. |
+| Mechanism                               | What it gives you                                                                                                                                                                                                            |
+| --------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [**Encryption keys**](./encryption.md)  | Each data key is wrapped by a master key held in memory (API initialized), on disk, or in an external KMS for no-touch restarts. Assigned per filesystem and per environment; moving to another key re-encrypts at any time. |
+| [**Checkpoints**](./checkpoints.md)     | Named versions of any file or secret, so config changes can be reviewed and rolled back.                                                                                                                                     |
+| [**Archive**](./checkpoints.md#archive) | Deleting a resource moves it to the archive rather than destroying it.                                                                                                                                                       |
 
 ## API
 
