@@ -37,7 +37,12 @@ A spec starts with the filesystem **name or id** (an id wins over a name spellin
 | `transport=` | `websocket` for `ws` | `default_transport` (`ws`) | `ws` or `http`, naming which transport this mount's Core requests ride. See [Device connection](./setup/connect-devices.mdx#device-connection). |
 | `clear=` | | `true` | Clear tmpfs contents (truncate files) on Periphery shutdown. |
 
-With no `mount=`, the filesystem lands at `$default_mount_root/$name`. When a `path=` is given, its last component is appended, so `netbird|path=conf/config.yaml` delivers to `$default_mount_root/netbird/config.yaml`. Periphery refuses a spec rather than mount somewhere unexpected when:
+With no `mount=`, the filesystem lands at `$default_mount_root/$name`. When a `path=` is given, its last component is appended, so `netbird|path=conf/config.yaml` delivers to `$default_mount_root/netbird/config.yaml`. Periphery refuses a spec rather than mount somewhere unexpected.
+
+<details>
+<summary>Which specs are refused, and the healthcheck</summary>
+
+Periphery refuses a spec when:
 
 - `mount=` is empty.
 - The mountpoint *is* `default_mount_root` or an ancestor of it: Periphery owns and clears what it mounts, and the root is shared.
@@ -45,10 +50,8 @@ With no `mount=`, the filesystem lands at `$default_mount_root/$name`. When a `p
 - The mountpoint sits inside another mount's, or equals it. Mounts never nest; the second is refused with an error naming both.
 - The filesystem's name is not a single path component (contains `/`, or is `.` / `..`), since the name becomes a directory under the root. Core [refuses such names](./ecosystem/api.md#name-rules) on write.
 
-<details>
-<summary>Refused mounts and the healthcheck</summary>
+A refused mount is one Periphery has **given up** on. The rest come up and keep syncing, but the [ready marker](./setup/connect-devices.mdx) is withheld, so the healthcheck stays unhealthy and `auto_shutdown` never fires until the spec is fixed: a configured file that will never appear is not a healthy device. The log line says which mount.
 
-- A refused mount is one Periphery has **given up** on. The rest come up and keep syncing, but the [ready marker](./setup/connect-devices.mdx) is withheld, so the healthcheck stays unhealthy and `auto_shutdown` never fires until the spec is fixed: a configured file that will never appear is not a healthy device. The log line says which mount.
 - The common trigger is an [environment file mount](#environment-file-mounts) next to a filesystem mount of the same name: the env file defaults to `$default_mount_root/<names>/.env`, a directory the filesystem mount would occupy. Set `mount=<names>.env` on the env file mount to put the file beside it instead.
 - Environment file mounts of a tree nest by path (`env=app` at `$default_mount_root/app/.env`, `env=app/prod` at `$default_mount_root/app/prod/.env`) and never collide with each other, since each mountpoint is the file itself. A `kind=dir` mount or a filesystem mount named `app` does collide with `env=app/prod` and is refused.
 
@@ -86,9 +89,17 @@ Every sync diffs cheap change metadata (node timestamps, a fingerprint of the in
 - A mountpoint already on a tmpfs is used as-is with no special privileges: the default root `/run/cicada` sits under `/run`, a tmpfs on any systemd distro, so the out-of-the-box setup needs no extra capabilities.
 - Otherwise Periphery mounts a tmpfs at the mountpoint itself, which requires root or `CAP_SYS_ADMIN`. In a container, a tmpfs mounted below a bound in mount root reaches the host (and the applications) only through shared propagation, `:rshared` on the bind or `mountPropagation: Bidirectional` in Kubernetes: without it Periphery refuses the mount and says so. A mount root on a tmpfs the applications share, such as the host's `/run/cicada`, needs neither.
 - Single-file delivery (`path=` naming a file) requires the target to already be under an existing tmpfs.
-- Read-only mounts (`rw=false`) need no root either: their files carry no write bits, so an unprivileged Periphery lifts the owner write bit only while writing and restores it right after, including when a sync fails half way. A sync with nothing to change never touches the tree; root ignores modes entirely.
+- Read-only mounts (`rw=false`) need no root either.
 - Nothing nested deeper than 256 folders is synced, in either direction: Periphery warns and leaves it out.
-- A name longer than the 255 bytes a directory entry holds is skipped with a warning instead of failing the whole sync. Core refuses such names from its API, but a git [filesystem provider](./filesystems.md#filesystem-providers) keeps repository names (a Cicada source skips the names Core would refuse); every name up to that length is written, since Periphery's own staging and sync state files next to it shorten long names to fit.
+- A name longer than the 255 bytes a directory entry holds is skipped with a warning instead of failing the whole sync.
+
+<details>
+<summary>Unprivileged read-only syncs, and where over-long names come from</summary>
+
+- A read-only mount's files carry no write bits, so an unprivileged Periphery lifts the owner write bit only while writing and restores it right after, including when a sync fails half way. A sync with nothing to change never touches the tree; root ignores modes entirely.
+- Core refuses names over 255 bytes from its API, but a git [filesystem provider](./filesystems.md#filesystem-providers) keeps repository names (a Cicada source skips the names Core would refuse); every name up to that length is written, since Periphery's own staging and sync state files next to it shorten long names to fit.
+
+</details>
 
 ### Lifecycle
 
@@ -108,9 +119,7 @@ With `rw=true`, local changes are pushed back to Cicada on each sync, turning a 
 
 - Periphery watches writable mounts with inotify, so an edit triggers a sync immediately and reaches Cicada within a second; the `sync` interval is the safety net if the watch cannot be established (inotify limits, where Periphery warns).
 - If a file changed both locally and in Cicada between syncs, Cicada wins.
-- A file replaced by a folder (or the reverse) is not pushed, nor is anything inside it, nor anything created in a folder Cicada deleted meanwhile: Cicada's version is restored.
 - Writable mounts always operate on raw templates, so `rw=true` cannot be combined with `interpolated=true`: syncing back resolved files would leak secret values into the source.
-- A sync never undoes an edit made while it was running.
 - A file whose contents are not UTF-8 text (a database or compiled file the app writes there) cannot be stored in Cicada: it is skipped with a warning and stays local, and the rest of the mount keeps syncing.
 
 Files larger than a transport can carry are skipped, never fatal:
@@ -122,10 +131,15 @@ Files larger than a transport can carry are skipped, never fatal:
 | `transport=http` fetch | no cap of its own | A mount with `transport=http` fetches the files the websocket cannot carry. |
 | A proxy in front of Core | its own limit (nginx's `client_max_body_size` defaults to 1 MB) | A push it refuses with `413` is skipped the same way. |
 
+<details>
+<summary>Files turned into folders, edits during a sync, and over-sized files on tmpfs and FUSE</summary>
+
+- A file replaced by a folder (or the reverse) is not pushed, nor is anything inside it, nor anything created in a folder Cicada deleted meanwhile: Cicada's version is restored.
+- A sync never undoes an edit made while it was running.
+
 A local file over the push limit of its mount's transport is not even read: Periphery sees its size alone, never pushes it, never removes it (in Cicada or locally), and overwrites it only when Cicada's version of that path changes. A file skipped on fetch keeps whatever the mount holds at its path, and nothing is pushed for it until it can be fetched again, when a local edit made meanwhile is weighed against Cicada's version as usual.
 
-<details>
-<summary>Over-sized files on FUSE mounts</summary>
+**Over-sized files on FUSE mounts**
 
 - Over HTTP, a request carrying the whole file (a truncate that shrinks it, or a rename over another file) fails with `EFBIG`.
 - Over the websocket, reading one fails with `EFBIG` (a read-only open fetches the contents, so it fails there already), as does anything else that needs them: a truncate that shrinks it, or renaming it over another file.
@@ -295,13 +309,13 @@ flowchart LR
 | Environment file, secret directory | A sync changed the file(s). |
 | FUSE (writes nothing) | What the mount serves moved, as Core's change events tell: for a filesystem change (a restore from the archive included), any change for a whole-filesystem mount, and a change of the listing of its `path=` folder (a path, kind, mode, interpolation or update stamp below it) for one serving a folder; for an environment change, a change of its environments' fingerprint on an interpolated mount. A lookup that fails fires it rather than missing a change, and so does Core's catch-all event (below). Never on a reconnect or a **Force sync**. |
 
+On a mount's first sync after Periphery starts, a hook runs only when the target already held different, non-empty contents. With the default `clear=true` option, the shutdown cleared every file, so the refill on the next start is not a change. A Periphery restart or upgrade never restarts the applications.
+
 <details>
-<summary>Details</summary>
+<summary>Restarts with `clear=false`, debounce and retries, Core's catch-all event, and shutdown</summary>
 
 **First sync after startup**
 
-- On a mount's first sync after Periphery starts, a hook runs only when the target already held different, non-empty contents.
-- With the default `clear=true` option, the shutdown cleared every file, so the refill on the next start is not a change. A Periphery restart or upgrade never restarts the applications.
 - With `clear=false` the contents survived, and differing ones mean a change happened while Periphery was down, which the application has not seen, so the hook fires.
 - A sync pass that fails part way keeps what it already changed, so the next successful pass reports it, and a first sync retried after such a failure does not count its own earlier writes as contents the target held.
 
@@ -357,7 +371,7 @@ Two parameters apply to every action:
 | `all=` | `false` | Let a label match stopped containers too, which a restart starts. |
 | `host=` | `docker_host` (`unix:///var/run/docker.sock`) | Where the Docker API is, in `DOCKER_HOST` syntax. The daemon takes no credentials, so any in a `tcp://` or `http(s)://` host are dropped with a warning (a proxy asking for Basic authentication is not supported), and the startup config log hides them. |
 
-A restart request answers once the container is back up, so Periphery waits for it up to that stop timeout plus 30s, or up to 5 minutes without `timeout=`; every other Docker request gets 30s. There are two postures for reaching the API.
+There are two postures for reaching the API.
 
 **The socket itself** is the default (`unix:///var/run/docker.sock`): bind it into the Periphery container. Anything that can talk to the socket can start a privileged container with the host filesystem mounted, so this makes Periphery root on the host. Podman's compatible socket (`/run/podman/podman.sock`) and rootless Docker's (`$XDG_RUNTIME_DIR/docker.sock`) work the same way.
 
@@ -396,10 +410,17 @@ Two things about the container side:
 - Compose's `env_file:` is read when the container is *created*, so a restart never picks up a changed env file. Bind mount the file into the container and have the application read it (a `.env` loader, `*_FILE` variables pointing at a [secret directory](#secret-directory-mounts), or the [loader](./application-loader.md)), and a restart is enough; a container that must be recreated is an `exec=docker compose up -d app` on a host with the CLI.
 - A signal reaches the container's PID 1, and an application running as PID 1 ignores a signal it has no handler for, so `signal=HUP` only helps applications that handle it. With `init: true` the application is not PID 1 and default actions apply: `HUP` then terminates an application without a handler, and the restart policy brings it back. When in doubt, restart.
 
+<details>
+<summary>Docker request timeouts, and which answers are retried</summary>
+
+A restart request answers once the container is back up, so Periphery waits for it up to that stop timeout plus 30s, or up to 5 minutes without `timeout=`; every other Docker request gets 30s.
+
 | Docker answers | Outcome |
 |---|---|
 | `409` (not running), `404` (no such container), `403` (denied by the proxy) | Logged, not retried. |
 | A daemon error, or an unreachable API | Retried, with backoff. |
+
+</details>
 
 ### `http=`: a webhook
 
@@ -418,10 +439,7 @@ Two things about the container side:
 | `unix=` | none | Send over this unix socket instead of TCP (the url's host is then ignored). |
 
 - A `bearer=` or header value of `file:<path>` is read from the file each time the hook fires, so a rotated token (a Kubernetes projected service account token) is always current.
-- Redirects are not followed, so a `303` that would turn the POST into a GET is reported instead.
-- A `2xx` is done; a `408` or `429`, a `5xx`, a connection failure and a timeout are retried; any other status is logged and not retried.
 - The startup config log and every hook log line redact `bearer=` and `header=` values and the url's credentials and query (a docker `host=` and `docker_host` too), while `body=` and the url's path stay visible.
-- Percent-encode `/`, `?`, `#` and `@` in a url password (`%2F`, `%3F`, `%23`, `%40`): unencoded, they end the url's host part early, the url is refused or misread, and the log shows less of it to be safe.
 
 A Kubernetes rollout restart is a webhook too. A Periphery running in the cluster (a sidecar, or a DaemonSet whose mounts the pods read through a hostPath) patches the deployment the way `kubectl rollout restart` does, with a service account allowed to `patch` `deployments.apps`:
 
@@ -433,15 +451,22 @@ hooks = [
 
 TOML's literal strings (`'...'`) keep the JSON body's quotes as they are. A sidecar Periphery is recreated by the rollout it triggered, which does not loop: its fresh mounts hold nothing yet, and the [first-sync rule](#when-hooks-run) keeps it quiet.
 
+<details>
+<summary>Redirects, retried statuses and url passwords</summary>
+
+- Redirects are not followed, so a `303` that would turn the POST into a GET is reported instead.
+- A `2xx` is done; a `408` or `429`, a `5xx`, a connection failure and a timeout are retried; any other status is logged and not retried.
+- Percent-encode `/`, `?`, `#` and `@` in a url password (`%2F`, `%3F`, `%23`, `%40`): unencoded, they end the url's host part early, the url is refused or misread, and the log shows less of it to be safe.
+
+</details>
+
 #### Webhook urls holding a token
 
 A literal url's path is logged verbatim, and exported in the `HookRun` span when tracing is configured. Some webhooks carry their token in the path: Slack's `/services/T…/B…/<token>`, Discord's `/api/webhooks/<id>/<token>`, a Portainer stack webhook's id. Such a url belongs in a file, given as `http=file:<path>`, so the startup config log, every hook log line, error and span show only the file's path.
 
 - The url is read from the file each time the hook fires, so a rotated url is picked up.
-- The file is read at startup too, and a bad url in it (not http or https, or credentials next to `bearer=` or an `Authorization` header) refuses the hook.
 - A file that is missing or empty at startup only warns, since it may be a secret one of Periphery's own mounts writes after the hooks are parsed. The hook's runs then fail (each retried up to `retries=` times, like any failed run) until it holds a url.
 - A url file inside a mount (or the mount root) cannot be combined with `bearer=`, `header=` or `unix=`: the hook is refused at startup. Its url is whatever that filesystem's writers put there, so a local credential would go wherever they point it; `body=` does go there, so keep secrets out of it.
-- Each `file:` value is read only as a small regular file (at most 64 KiB, never a FIFO); a symlink on the operator's path is followed.
 
 Keeping the url in Cicada itself, as a secret of a [secret directory](#secret-directory-mounts) mount:
 
@@ -451,6 +476,14 @@ hooks = [
   'app+prod|http=file:/run/cicada/hooks/SLACK_WEBHOOK_URL|content_type=application/json|body={"text":"{{mounts}} changed"}',
 ]
 ```
+
+<details>
+<summary>Url file checks at startup, and which files are read</summary>
+
+- The file is read at startup too, and a bad url in it (not http or https, or credentials next to `bearer=` or an `Authorization` header) refuses the hook.
+- Each `file:` value is read only as a small regular file (at most 64 KiB, never a FIFO); a symlink on the operator's path is followed.
+
+</details>
 
 ### `exec=`: a command
 
@@ -466,9 +499,16 @@ hooks = [
 
 - Its output is logged, and a non-zero exit is retried.
 - The command line itself and the command's output are logged verbatim, so keep credentials out of them: a token belongs in a file the command reads, not in an argument.
-- The run ends when the command exits: a process it starts in the background (`app &`) is not waited for, nor killed, and what it writes to the inherited output is drained and dropped. Such a process still shares the hook's process group and output pipes, which end with Periphery, so a long-lived one should detach properly (`setsid`, output redirected to a file) or, better, be run by a service manager the hook tells to restart it.
 - The Periphery images carry no docker or kubectl CLI, so `exec=` is for a Periphery on the host or in a custom image.
-- Run a Periphery container with `init: true`, as the compose file does. A process the command leaves behind passes to the container's PID 1 once the command exits, and the init reaps it when it ends, where Periphery as PID 1 would leave it a zombie.
+- Run a Periphery container with `init: true`, as the compose file does.
+
+<details>
+<summary>Background processes, and why `init: true`</summary>
+
+- The run ends when the command exits: a process it starts in the background (`app &`) is not waited for, nor killed, and what it writes to the inherited output is drained and dropped. Such a process still shares the hook's process group and output pipes, which end with Periphery, so a long-lived one should detach properly (`setsid`, output redirected to a file) or, better, be run by a service manager the hook tells to restart it.
+- A process the command leaves behind passes to the container's PID 1 once the command exits, and the init reaps it when it ends, where Periphery as PID 1 would leave it a zombie.
+
+</details>
 
 ### `kill=`: a signal in a shared PID namespace
 

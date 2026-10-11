@@ -145,16 +145,24 @@ Changing the endpoint of a provider holding a credential needs the credential ag
 
 A git provider's endpoint is the host's base URL, and each source names a repository path on it (`org/configs`), appended to form the clone URL.
 
-- The https token is optional, since public repositories need none. A plain `http://` endpoint is refused with `400`, and Core follows no redirect from `https` to plain `http`, so the token never travels unencrypted, and a host redirecting that way fails to sync. The token is only ever sent to the endpoint's own host and port: a redirect to another host that asks for credentials fails the sync instead.
+- The https token is optional, since public repositories need none. A plain `http://` endpoint is refused with `400`.
 - An endpoint that is not an `https://` URL (a local path or a `file://` URL, which git clones straight off the Core host) takes a **super admin**, like `token_path`, since it points Core at its own disk.
 - Core keeps a bare clone of each synced repository under `repo_cache_path`. It is purely a cache, safe to clear at any time and fine on tmpfs, and anything missing is refetched on the next sync.
-- A repository's clone is removed once no filesystem sources it any more: when a source moves to another repository or is cleared, when the last filesystem sourcing it is permanently deleted, when the provider's endpoint changes (clones are kept per clone URL), and by a sweep when Core starts. Archived filesystems keep their clone for a restore. A removal waits for a sync in flight on the provider.
-- Every sync bringing changes adds a pack to the clone. Once it holds more than **50** packs, the next sync re-clones it, fresh and shallow.
-- A fetch receives the ref's whole tree, whatever the subpath and the file size limit below: one receiving more than **2 GiB** is stopped and fails the sync before anything lands in the clone, and the filesystem stays as it is. Size `repo_cache_path` for the largest synced tree plus the packs of later changes (on tmpfs, that is memory).
+- A fetch receives the ref's whole tree, whatever the subpath and the file size limit below. Size `repo_cache_path` for the largest synced tree plus the packs of later changes (on tmpfs, that is memory).
 
 ```toml title="core.config.toml"
 repo_cache_path = "/repo-cache" # CICADA_REPO_CACHE_PATH
 ```
+
+<details>
+<summary>Redirects, when clones are removed or re-cloned, and the 2 GiB fetch limit</summary>
+
+- Core follows no redirect from `https` to plain `http`, so the token never travels unencrypted, and a host redirecting that way fails to sync. The token is only ever sent to the endpoint's own host and port: a redirect to another host that asks for credentials fails the sync instead.
+- A repository's clone is removed once no filesystem sources it any more: when a source moves to another repository or is cleared, when the last filesystem sourcing it is permanently deleted, when the provider's endpoint changes (clones are kept per clone URL), and by a sweep when Core starts. Archived filesystems keep their clone for a restore. A removal waits for a sync in flight on the provider.
+- Every sync bringing changes adds a pack to the clone. Once it holds more than **50** packs, the next sync re-clones it, fresh and shallow.
+- A fetch receiving more than **2 GiB** is stopped and fails the sync before anything lands in the clone, and the filesystem stays as it is.
+
+</details>
 
 #### What a git sync mirrors
 
@@ -169,13 +177,12 @@ A sync fetches each ref shallow (depth 1, history is never read) and materialize
 | An empty folder | Not mirrored: folders come from the files listed under them. |
 | A file deleted or renamed | Archived here, and a renamed one created under its new path. |
 
+<details>
+<summary>Tree size and time limits, repository path rules, and the sync status</summary>
+
 - A tree with more than 100 000 entries, folders nested more than 256 deep, or paths adding up to more than 256 MiB fails the sync, and the filesystem stays as it is.
 - Over https, each request of a sync must finish within 30 seconds, and a whole fetch within 5 minutes, so the first sync of a very large repository can fail on the transfer.
 - A repository path is made of plain components: none empty, `.` or `..` (percent-encoded or not), and no whitespace, `?`, `#` or `\`. Anything else is refused with `400`.
-
-<details>
-<summary>Sync status</summary>
-
 - The sync status (`synced_commit`) is the commit the source last synced. A ref still at that commit skips the source, and a file whose blob is unchanged (`synced_oid`) is not rewritten.
 - While a sync writes, and after one that failed part-way, the status holds the all-zero id instead, so the next sync reconciles the whole tree, wherever the ref points by then.
 - A sync writes its changes in chunks of up to 256 files and folders, each in one transaction, so one that fails part-way keeps the chunks written before it.
@@ -222,9 +229,15 @@ A filesystem's source on a Cicada provider takes these settings. Setting the sou
 | **Subpath** (`subpath`) | A folder of the remote filesystem, or a single file, which becomes the only file at the filesystem root. Empty means the whole filesystem. |
 | **Remote environments** (`source_environments`) | Empty by default (raw contents). Listing remote environments makes the remote render the files, see [Raw or rendered contents](#raw-or-rendered-contents). |
 
+- A filesystem created with a Cicada source and no `interpolation` takes the remote filesystem's mode, once: it stays the filesystem's own to change afterwards.
+
+<details>
+<summary>Settings refused on each kind, and moving a source between kinds</summary>
+
 - A `git_ref` does not apply and is refused with `400`, as `source_environments` is on a git source.
 - An update moving a source between a git and a Cicada provider drops the one of them it would otherwise keep from the old source.
-- A filesystem created with a Cicada source and no `interpolation` takes the remote filesystem's mode, once: it stays the filesystem's own to change afterwards.
+
+</details>
 
 #### What the sync mirrors
 
@@ -278,7 +291,18 @@ Rendered files are never interpolated a second time here, since the remote alrea
 
 :::
 
-Each poll also reads the listed environments' change fingerprint from the remote, which the remote does not record. A rendered file's marker carries a hash of its rendered bytes, so when secrets in those environments change, the poll fetches every file that interpolates again, but writes only those whose rendered bytes changed. Changing the list of environments likewise rewrites only the files whose output changed. The hash is keyed with a secret derived from this filesystem's encryption key: the rendered bytes hold the remote secrets, and the marker is stored unencrypted beside the file, so a plain hash would let anyone holding a database backup test guesses of those secrets. Rotating the filesystem's key therefore refetches every file once, and rewrites each under a new marker.
+Each poll also reads the listed environments' change fingerprint from the remote, which the remote does not record. A rendered file's marker carries a hash of its rendered bytes, so when secrets in those environments change, the poll fetches every file that interpolates again, but writes only those whose rendered bytes changed. Changing the list of environments likewise rewrites only the files whose output changed.
+
+Each rendered read is recorded on the remote with the environments it interpolated. The remote reports the fingerprint volatile when one of its own secret mappings cannot be fingerprinted (see [Credential permissions](./environments.md#credential-permissions)), so give the remote's providers the grants change detection needs, or expect every poll to render every file.
+
+:::warning
+Rendered contents store the remote secrets on this Core, encrypted under the filesystem's key like any file, so **reading the filesystem is reading those secrets**. A user or device granted the filesystem reads them with no environment grant here, even from a mount with no `env=`, and their reads are recorded as file reads, not secret reads. Anything the remote user can read in the listed environments can end up in the files, what they inherit from their ancestors and what their mappings resolve included, and whoever may write the source filesystem on the remote chooses what the templates export. Grant the remote user only the environments the files need, and keep write access to that remote filesystem to people who may read those secrets. Archived files keep the values they held, and clearing the source leaves the rendered files in place, still `Disabled`.
+:::
+
+<details>
+<summary>Why the marker hash is keyed, and what each poll reads and writes</summary>
+
+The hash is keyed with a secret derived from this filesystem's encryption key: the rendered bytes hold the remote secrets, and the marker is stored unencrypted beside the file, so a plain hash would let anyone holding a database backup test guesses of those secrets. Rotating the filesystem's key therefore refetches every file once, and rewrites each under a new marker.
 
 | Situation | Remote reads per poll | Local writes |
 |---|---|---|
@@ -289,11 +313,7 @@ Each poll also reads the listed environments' change fingerprint from the remote
 | This filesystem's encryption key rotated | one `GetNode` per file, once | every file, once (same content, new marker) |
 | Switching between raw and rendered | every file | every file |
 
-Each rendered read is recorded on the remote with the environments it interpolated. The remote reports the fingerprint volatile when one of its own secret mappings cannot be fingerprinted (see [Credential permissions](./environments.md#credential-permissions)), so give the remote's providers the grants change detection needs, or expect every poll to render every file.
-
-:::warning
-Rendered contents store the remote secrets on this Core, encrypted under the filesystem's key like any file, so **reading the filesystem is reading those secrets**. A user or device granted the filesystem reads them with no environment grant here, even from a mount with no `env=`, and their reads are recorded as file reads, not secret reads. Anything the remote user can read in the listed environments can end up in the files, what they inherit from their ancestors and what their mappings resolve included, and whoever may write the source filesystem on the remote chooses what the templates export. Grant the remote user only the environments the files need, and keep write access to that remote filesystem to people who may read those secrets. Archived files keep the values they held, and clearing the source leaves the rendered files in place, still `Disabled`.
-:::
+</details>
 
 ## Deleting is archiving
 

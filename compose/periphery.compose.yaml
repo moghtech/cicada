@@ -3,8 +3,8 @@ services:
   cperiphery:
     image: ghcr.io/moghtech/cicada-periphery:0
     restart: on-failure
-    # Runs an init as PID 1, reaping the processes CICADA_HOOKS
-    # `exec=` actions leave running once they exit.
+    # Reaps the processes that CICADA_HOOKS `exec=` runs.
+    # Without this, they may be left as zombies.
     init: true
     volumes:
       # Store the auto generated key pair
@@ -13,15 +13,15 @@ services:
       - /run/cicada:/run/cicada
       # Optional: Mount an additional root CA to trust
       # - /path/to/root_ca.crt:/usr/local/share/ca-certificates/root_ca.crt
-      # Optional: the Docker API for CICADA_HOOKS `docker=` actions.
-      # Root equivalent on the host; prefer the socket proxy below.
+      # Optional: Use the Docker API for CICADA_HOOKS `docker=` actions.
+      # You can also use the socket proxy below.
       # - /var/run/docker.sock:/var/run/docker.sock:ro
     environment:
       CICADA_CORE_ADDRESS: https://cicada.example.com
-      ## uid=: the user of the app reading the files, which only
-      ## that user (and root) can read.
+      CICADA_ENVIRONMENTS: "my-environment|kind=dir"
       CICADA_FILESYSTEMS: "my-filesystem|env=app/prod|uid=1000"
-      CICADA_ONBOARDING_KEY: my-onboarding-key
+      ## Onboarding
+      CICADA_ONBOARDING_KEY: O_..._O
       CICADA_DEVICE_NAME: my-device-name
       ## Single-use key from the device page, for when the device key
       ## no longer authenticates (expired / lost). Remove after use.
@@ -29,9 +29,9 @@ services:
       ## Shutdown / clear secrets from tmpfs after configured time period
       # CICADA_AUTO_SHUTDOWN: 30s
       ## Restart (or signal) the containers reading the mounts when
-      ## their contents change. Needs the Docker API: bind the socket
-      ## in volumes above (root equivalent), or point at the socket
-      ## proxy below.
+      ## their contents change. Needs access to the Docker API/
+      ## Either bind the socket in volumes above, or point at the socket
+      ## proxy below with CICADA_DOCKER_HOST.
       # CICADA_HOOKS: "my-filesystem|docker=my-app"
       # CICADA_DOCKER_HOST: tcp://docker-socket-proxy:2375
 

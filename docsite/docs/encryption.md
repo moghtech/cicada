@@ -102,9 +102,15 @@ The bootstrap key's kind sets the posture, and the choice is yours.
 | `External` | **Chained.** The provider sits behind another provider, for example a Vault token wrapped by a key in OVH KMS. Chains can be any depth, and each key loads the chain behind it on first use. |
 
 - A chain must end at a non-External key.
+- A bootstrap key counts as in use by the providers it wraps, so it cannot be archived while active ones reference it.
+
+<details>
+<summary>Changes refused as key loops, and the startup load order</summary>
+
 - A change that would make a key load through itself is refused with `400`: moving a key to another provider, moving a provider's credential to another bootstrap key, or bulk moving a bootstrap key's items onto a key that loads through one of the providers it bootstraps.
 - At startup Disk and Database keys load first, then External keys, each resolving its provider's credential (and any chain behind it) as it loads.
-- A bootstrap key counts as in use by the providers it wraps, so it cannot be archived while active ones reference it.
+
+</details>
 
 ### Credential storage
 
@@ -126,10 +132,9 @@ Creating a Vault, Barbican or Cicada provider verifies the credential first, and
 - Moving a key to another provider (`provider` on `UpdateEncryptionKey`) takes a super admin for the same reason.
 - A provider that the app key or another key [guarding the login providers' client secrets](#app-secrets) loads through takes a super admin for every change but a rename.
 - Deleting a provider is refused while any *active* encryption key lives on it, so delete the keys first. Deleting moves it to the [archive](./checkpoints.md#archive), from which it can be restored or permanently deleted.
-- Archived keys keep referencing their provider: they cannot be restored while it is archived, and it cannot be permanently deleted until they are purged.
 
 <details>
-<summary>Updating a key provider</summary>
+<summary>Partial updates, concurrent edits, and archived keys on a provider</summary>
 
 `UpdateKeyProvider` changes only the fields it sends.
 
@@ -140,6 +145,8 @@ Creating a Vault, Barbican or Cicada provider verifies the credential first, and
 - With the endpoint moving, send the credential inline (`credential`, or for OvhKms a complete credential on its own: the token, or a `certificate` with its private key) plus a bootstrap `encryption_key` when the provider was on files; the OvhKms parts sent then replace the stored credential, so a token sent alone drops a stored certificate. Or, as a super admin, send every stored path (`token_path`, `certificate_path`, `certificate_key_path`) again or clear it with an empty string, since one left out would still be read and sent to the new endpoint. Anything else is `400`, not naming a missing path.
 - An OvhKms update that sends the `endpoint` while keeping a stored part is refused with `409` when a concurrent update moved the endpoint after it read the provider, since the kept part would otherwise reach an endpoint it was never entered for. Retry it.
 - A Cicada provider's `credential_id` chooses its auth mode, so any change to it needs the credential again, and every update changing its endpoint, credential or `credential_id` is verified against the remote before it is stored, as for [Cicada secret providers](./environments.md#cicada-secrets). Sending the stored endpoint or `credential_id` back (compared trimmed) is no change.
+
+Archived keys keep referencing their provider: they cannot be restored while it is archived, and it cannot be permanently deleted until they are purged.
 
 </details>
 
@@ -278,14 +285,22 @@ resource "cicada_encryption_key" "vault" {
 
 - Like Disk key files, an existing secret at the location is the source of truth: a secret with a `key` field there is loaded and checked against any supplied key, otherwise the generated or supplied key is written there.
 - **Adopting a location's key takes a super admin** (`403` for an admin, before any key material is returned), since the create answers with the material of a key that already exists, perhaps another key's.
-- Nothing is ever written over. The write is create-only (KV v2 check-and-set), so of two creates racing for one location the second loads the first's key (an adoption, so a super admin's). A secret without a `key` field, or one whose current version is deleted or destroyed, is refused with `409`: pick another `path`.
+- Nothing is ever written over. A secret without a `key` field, or one whose current version is deleted or destroyed, is refused with `409`: pick another `path`.
 - Either way the create response returns the raw key **once**: save it as a disaster-recovery backup for **Initialize** if Vault access is lost. Creating the key reads or stores the secret immediately, proving the config works before anything is encrypted under it.
 - Startup loading, *Uninitialized* handling, Initialize / Uninitialize, archiving and restore all behave exactly as for [OVH KMS keys](#ovh-kms-keys).
-- The namespace and mounts follow the [secret providers'](./environments.md#vault--openbao-secrets) rules (no surrounding slashes or whitespace, `400` otherwise; an empty string clears one on an update). They are part of the provider's connection: while keys live on it, changing one takes a super admin, like the endpoint. A key's stored `path` is not rewritten, so a new namespace or KV Mount reads every key of the provider there: move the secrets in Vault first.
+- The namespace and mounts are part of the provider's connection: while keys live on it, changing one takes a super admin, like the endpoint. A key's stored `path` is not rewritten, so a new namespace or KV Mount reads every key of the provider there: move the secrets in Vault first.
 
 :::warning
 Deleting the KV secret (or the token losing read access to it) makes the key unrecoverable without the backed up create-response key. Archiving or deleting the key in Cicada never touches the Vault secret, so clean it up in Vault when the key is permanently deleted.
 :::
+
+<details>
+<summary>Two creates racing for one location, and namespace / mount syntax</summary>
+
+- The write is create-only (KV v2 check-and-set), so of two creates racing for one location the second loads the first's key (an adoption, so a super admin's).
+- The namespace and mounts follow the [secret providers'](./environments.md#vault--openbao-secrets) rules (no surrounding slashes or whitespace, `400` otherwise; an empty string clears one on an update).
+
+</details>
 
 ## Cicada keys
 
@@ -350,12 +365,18 @@ Prefer `https://`. Over plain `http://` the **key material crosses the network u
 - **A dedicated remote user.** The provider acts on the remote as one of that Core's users, so give it a user with a key per consuming Core and a [source IP whitelist](./access-control.md#source-ip-whitelists), as for any [remote Cicada identity](./access-control.md#remote-cicada-identities). The user needs **no policy grants**: the remote key's `kms` flag is what opens its wrap / unwrap API. The credential is checked against its mode before anything is sent, and signing key mode's host, clock and proxy notes are the [secret provider's](./environments.md#cicada-secrets).
 - **A pre-existing key round-trips exactly**, since the remote wraps whatever this Core sends. Either way the create response returns the raw key **once**: save it as a disaster-recovery backup for **Initialize** if the remote Core (or your access to it) goes away. Creating the key wraps it immediately, proving the config and credentials work before anything is encrypted under it.
 - **The remote sees each load.** Every wrap and unwrap lands in the remote's [audit trail](./audit-logs.md) against its key. Startup loading, *Uninitialized* handling, Initialize / Uninitialize, archiving and restore behave exactly as for [OVH KMS keys](#ovh-kms-keys).
-- **Moving providers.** The blob only unwraps at the remote key that wrapped it, so the key can move to another Cicada provider when that provider reaches the **same remote Core**, say as another user or through another address.
-- **Chains and the 3-hop rule.** Cores can chain, the remote key being External on a third Core in turn. A wrap or unwrap crossing more than 3 Cores is refused like a [secret mapping loop](./environments.md#cicada-secrets), so Cores keying each other in a cycle fail fast instead of recursing.
 
 :::warning
 Deleting the wrapping key on the remote Core, or unsetting its `kms` flag there, makes this key unloadable and, without the backed up create-response key, unrecoverable. Archiving it only pauses wrap and unwrap (`409`) until it is restored, and archiving or deleting the key here never touches the remote one. Treat the remote key's lifecycle as part of your [backup story](./setup/backup.md).
 :::
+
+<details>
+<summary>Moving to another provider, chained Cores and the 3-hop rule</summary>
+
+- **Moving providers.** The blob only unwraps at the remote key that wrapped it, so the key can move to another Cicada provider when that provider reaches the **same remote Core**, say as another user or through another address.
+- **Chains and the 3-hop rule.** Cores can chain, the remote key being External on a third Core in turn. A wrap or unwrap crossing more than 3 Cores is refused like a [secret mapping loop](./environments.md#cicada-secrets), so Cores keying each other in a cycle fail fast instead of recursing.
+
+</details>
 
 ## Serving as a KMS
 
@@ -484,7 +505,7 @@ Loaded master keys, unwrapped data keys, decrypted contents, provider credential
 
 ## Rotation
 
-Rotating a resource to a different key re-encrypts only the wrapped data keys, not the data, so rotation is cheap. Checkpoints rotate with their resource, so history is never stranded on an old key, both keys must be initialized to rotate, and an archived target key is refused (`400`).
+Rotating a resource to a different key re-encrypts only the wrapped data keys, not the data, so rotation is cheap. Checkpoints rotate with their resource, so history is never stranded on an old key, and both keys must be initialized to rotate.
 
 ```bash
 # Move everything encrypted with `from` onto `to`, archived items included.
@@ -500,10 +521,17 @@ curl -X POST https://cicada.example.com/write/RotateEncryptionKey \
 - **Per filesystem.** Changing a filesystem's key rotates every file on it, archived and checkpoints included. A rotation that fails part way leaves the rest on their previous keys and flags the filesystem unhealthy with the unrotated count, and saving the key again rotates the remainder (Terraform does so on the next apply; see [Filesystems](./filesystems.md#encryption-key)).
 - **Bulk move.** A key's page (`GetEncryptionKeyUsage`) shows everything encrypted with it: filesystems using it, files, secrets, checkpoints, secret / filesystem provider credentials, the KMS credentials of key providers it bootstraps, the [app secrets](#app-secrets) it holds (login provider client secrets, users' TOTP secrets, the supporter key), and archived items still holding ciphertext. From there admins move everything between keys in either direction, via `RotateEncryptionKey`.
 - **Flags.** The *Default* flag stays on the source key, while a move off the app key takes the *App Key* flag along and needs a super admin, as does a move carrying a login provider's client secret or off a key the app secrets load through (see [App secrets](#app-secrets)).
+
+In [Terraform](./ecosystem/terraform.md), `lifecycle { create_before_destroy = true }` on every `cicada_encryption_key` makes a replacement (`tofu apply -replace=...`) create the new key, re-point every `encryption_key` reference and delete the old key last.
+
+<details>
+<summary>Refused targets, partial moves and what counts as a change</summary>
+
+- An archived target key is refused (`400`).
 - **Contents stay put.** A rotated file or secret keeps its `updated_at` (a mounted file's mtime): devices don't fetch it again and environment fingerprints hold still. Only the per-item envelope rotations (`RotateNodeEnvelopeKey`, `RotateSecretEnvelopeKey`), which re-encrypt the data, count as a change.
 - **Partial moves.** A move that fails part way leaves the already-moved items on the new key, and re-running it moves the rest. A move whose target loads through one of the key providers the source bootstraps is refused with `400` before anything moves (see [Key providers](#key-providers)).
 
-In [Terraform](./ecosystem/terraform.md), `lifecycle { create_before_destroy = true }` on every `cicada_encryption_key` makes a replacement (`tofu apply -replace=...`) create the new key, re-point every `encryption_key` reference and delete the old key last.
+</details>
 
 ## Deleting is archiving
 
@@ -517,11 +545,12 @@ Deleting a key is blocked while any **active** resource references it, a checkpo
 
 - The record is kept while archived, including any KMS-wrapped blob or remote secret ref, so archiving is a clean way to retire, say, an OVH KMS key without Core contacting the KMS on every boot.
 - Archiving the app key needs a super admin, and so do archiving and purging a key holding the [`kms` flag](#serving-as-a-kms).
-- Restoring initializes the key on the spot, except Memory kinds, which always need their material submitted. A self-loading key whose load fails (an unreachable KMS) still restores: check `initialized` on the response, the key retries on first use or takes the backed up material through Initialize.
+- Restoring initializes the key on the spot, except Memory kinds, which always need their material submitted.
 
 <details>
-<summary>Dependency order for restoring and purging</summary>
+<summary>A failed load on restore, and the dependency order for restoring and purging</summary>
 
+- A self-loading key whose load fails (an unreachable KMS) still restores: check `initialized` on the response, the key retries on first use or takes the backed up material through Initialize.
 - An archived key still pins its provider: the provider can be archived too, but not permanently deleted until the key is purged.
 - The key cannot be restored while its provider is archived: restore the provider first.
 - Restore the key before the resources: restoring a resource whose key is archived answers `409`, including a folder holding a file on the key and a file or secret with a checkpoint on it.

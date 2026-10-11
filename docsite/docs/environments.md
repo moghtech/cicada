@@ -183,7 +183,7 @@ Secrets support [checkpoints](./checkpoints.md) for version history, and deletin
 
 ## Secret Providers
 
-**Secret Providers** allow environments to inherit from external stores like Hashicorp Vault or OpenStack Barbican. They hold the provider endpoint and credential. Once the provider is configured, use **Secret Mappings** to decide which remote locations serve which environments. A mapping is single resolution rule: a remote location (mode + path) serving one environment, at a **position** in that environment's chain.
+**Secret Providers** allow environments to inherit from external stores like Hashicorp Vault or OpenStack Barbican. They hold the provider endpoint and credential. Once the provider is configured, use **Secret Mappings** to decide which remote locations serve which environments. A mapping is a single resolution rule: a remote location (mode + path) serving one environment, at a **position** in that environment's chain.
 
 ```mermaid
 flowchart LR
@@ -250,9 +250,14 @@ Endpoints are plain base URLs. [Filesystem providers](./filesystems.md) and [key
 | `http://openbao.svc:8200`                 | Yes, plain `http://` stays allowed for in-cluster OpenBao and for Cicada Cores, secret and [filesystem](./filesystems.md#cicada-filesystems) providers alike (mind the [warning](#cicada-secrets) for Cicada). A [git filesystem provider](./filesystems.md#git-filesystems) refuses it. |
 | `https://user:password@vault.example.com` | No, `400`: the credential belongs in the credential field, where it is encrypted and kept out of logs.                                                                                                                                                                                   |
 
+Changing a provider's `endpoint`, or a Barbican provider's `auth_endpoint` (the Keystone endpoint its application credential secret is sent to), needs its credential again in the same update, since Core never sends a stored credential to a new endpoint; the rules, including a Cicada provider's `credential_id`, are in [Changing a provider's endpoint](./access-control.md#changing-a-providers-endpoint).
+
+<details>
+<summary>Redirects within an endpoint's origin, and Vault HA standby nodes</summary>
+
 Vault, Barbican (with its Keystone endpoint) and OVH KMS endpoints may redirect within their own origin, the same scheme, host and port: Core follows such a redirect, credential included, for up to 3 hops. A redirect to another origin would carry the credential to wherever it points, so Core never follows one, and the request fails with an error asking for the endpoint's final address. A Vault HA standby node answering `307` with the address of the active node on another host (the default when it does not forward requests) fails the same way, so point the endpoint at the cluster's load balancer or active node. A Cicada provider follows no redirect at all.
 
-Changing a provider's `endpoint`, or a Barbican provider's `auth_endpoint` (the Keystone endpoint its application credential secret is sent to), needs its credential again in the same update, since Core never sends a stored credential to a new endpoint; the rules, including a Cicada provider's `credential_id`, are in [Changing a provider's endpoint](./access-control.md#changing-a-providers-endpoint).
+</details>
 
 ### Caching, archive and testing
 
@@ -260,9 +265,16 @@ Changing a provider's `endpoint`, or a Barbican provider's `auth_endpoint` (the 
 - Updating or deleting a mapping or provider drops the cache immediately.
 - Mappings are plain config, so deleting one takes effect at once and the environment falls back to the rest of the chain.
 - Providers and environments archive-before-delete instead: archiving a provider suspends its mappings while keeping their config, archiving an environment stops it resolving while its secrets wait for restore, and purging either deletes them.
-- Creating a provider verifies the credential against the store, and **Test Provider** re-checks any time. A failed check is a `400` like at creation (the store refused, or could not be reached), and one whose stored credential rests under an encryption key awaiting initialization a `409`.
+- Creating a provider verifies the credential against the store, and **Test Provider** re-checks any time.
 - Creating a mapping (and **Test Mapping**) verifies the location in Map mode by fetching the map and listing its names. Path mode verifies only authentication, so a wrong `path` resolves no names.
+
+<details>
+<summary>Failed checks, and which mapping updates contact the store</summary>
+
+- A failed **Test Provider** check is a `400` like at creation (the store refused, or could not be reached), and one whose stored credential rests under an encryption key awaiting initialization a `409`.
 - Updating a mapping's provider, mode or path verifies the result the same way before anything is stored, and a failure is a `400` that changes nothing, as at creation. A rename, a move to another environment, a new position or a new `field` never contacts the store, and neither does a provider, mode or path sent with its current value.
+
+</details>
 
 ### Credential permissions
 
@@ -315,7 +327,7 @@ path "secret/metadata/app"   { capabilities = ["list"] }
 path "secret/metadata/app/*" { capabilities = ["read", "list"] }
 ```
 
-A Path mode placeholder may name a nested secret (`[[db/password]]` reads `{path}/db/password`), so the mapping's change metadata covers nested secrets too: Core walks the location's folders, breadth first, and a rotated nested secret moves the [fingerprint](#change-detection) like a top-level one. The walk is bounded like a synced tree's: at most 100,000 entries listed, 256 folders deep and 256 MiB of names. Past a bound (or without `list` on the folders) the mapping has no change metadata, the fingerprint is `volatile`, and devices read the environment in full instead of trusting it. Name enumeration (the [env file](#environment-files) export) stays the location's own names.
+A Path mode placeholder may name a nested secret (`[[db/password]]` reads `{path}/db/password`), so the mapping's change metadata covers nested secrets too: Core walks the location's folders, breadth first, and a rotated nested secret moves the [fingerprint](#change-detection) like a top-level one.
 
 A Map mode mapping at `secret/app` needs this instead.
 
@@ -325,6 +337,13 @@ path "secret/metadata/app" { capabilities = ["read"] }
 ```
 
 The connectivity probe (provider create, **Test Provider**) only calls `auth/token/lookup-self`, which every token may do, after the AppRole login when one is configured.
+
+<details>
+<summary>Bounds of the nested secret walk, and what name enumeration lists</summary>
+
+The walk is bounded like a synced tree's: at most 100,000 entries listed, 256 folders deep and 256 MiB of names. Past a bound (or without `list` on the folders) the mapping has no change metadata, the fingerprint is `volatile`, and devices read the environment in full instead of trusting it. Name enumeration (the [env file](#environment-files) export) stays the location's own names.
+
+</details>
 
 ### OpenStack Key Manager (Barbican) secrets
 
@@ -400,10 +419,12 @@ The provider acts on the remote as one of its users, in one of two modes.
 | API key     | the remote user's API key, `K_…_K` | its secret, `S_…_S`                                                                                                  | The secret goes only to the remote's `CreateApiToken`, which returns a one hour [API token](./ecosystem/api.md#short-lived-api-tokens) that every other request carries. Tokens are cached and replaced before they expire. |
 | Signing key | empty                              | the private key of one of the remote user's [signing keys](./ecosystem/api.md#signing-keys), PKCS#8 as base64 or PEM | Nothing reusable. Each request is signed for the host of the remote Core's address, and the private key never leaves this Core.                                                                                             |
 
-The credential is checked against its mode before anything is sent. A combined `K_…:S_…` value, an API key or secret without `credential_id`, a public key, a private key that is not an Ed25519 key, and a raw key of 32 characters or fewer are refused with `400`, and the error never repeats the value. See [Remote Cicada identities](./access-control.md#remote-cicada-identities) for setting up the remote user and its keys.
+The credential is checked against its mode before anything is sent. See [Remote Cicada identities](./access-control.md#remote-cicada-identities) for setting up the remote user and its keys.
 
 <details>
-<summary>Signing key mode: hosts, clocks and proxies</summary>
+<summary>Refused credentials, and signing key mode's hosts, clocks and proxies</summary>
+
+A combined `K_…:S_…` value, an API key or secret without `credential_id`, a public key, a private key that is not an Ed25519 key, and a raw key of 32 characters or fewer are refused with `400`, and the error never repeats the value.
 
 Signing key mode depends on the remote's configured addresses and on clocks. API key mode depends on none of these.
 

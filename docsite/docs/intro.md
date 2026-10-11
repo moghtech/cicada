@@ -13,8 +13,6 @@ Cicada is an application for managing encrypted secrets and configuration files,
 - [**Deliver in memory**](./mounts.md): Files are delivered to applications through RAM-backed tmpfs (or live over FUSE), so raw secrets never touch any disk.
 - [**Manage access centrally**](./access-control.md): Groups of users and devices read the filesystem and secret environment of their own name, and policies grant them any others, read-only or read-write. All sensitive reads and writes are available for audit from the logs.
 
-There is no limit to the number of devices you can connect, and there never will be.
-
 ## Architecture
 
 Cicada is composed of two components, **Core** and **Periphery**.

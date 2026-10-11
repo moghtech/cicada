@@ -14,12 +14,21 @@ Core and Periphery read configuration from environment variables and config file
 | `CICADA_EXTEND_CONFIG_ARRAYS` | How several config files combine: arrays are extended. | `true` |
 | `CICADA_CONFIG_DEBUG` | Core only. Prints which config files and variables (by name, never their values) load, to debug config loading. Periphery prints the same with `CICADA_LOGGING_LEVEL=debug`. | `false` |
 
-- Every variable also has a `_FILE` form, the path of a file holding its value, such as a docker secret (`CICADA_DATABASE_PASSWORD_FILE=/run/secrets/db_password`). The file's contents, trimmed, win over the plain variable. A `_FILE` that can't be read stops the start, naming the variable and the path.
-- A variable set blank (nothing but spaces and commas, as compose's `${VAR:-}` leaves an unset one) counts as unset, whatever the option's type: the config file's value stays. Only Core's `CICADA_CONFIG_PATHS` takes blank as a value: no config file, rather than its default `/config`.
+- Every variable also has a `_FILE` form, the path of a file holding its value, such as a docker secret (`CICADA_DATABASE_PASSWORD_FILE=/run/secrets/db_password`). The file's contents, trimmed, win over the plain variable.
+- A variable set blank (nothing but spaces and commas, as compose's `${VAR:-}` leaves an unset one) counts as unset, whatever the option's type: the config file's value stays.
 - List options take a comma separated variable (`CICADA_OIDC_ALLOWED_GROUPS="admins, developers"`), each entry trimmed and blank ones dropped. Periphery's [mount and hook specs](../mounts.md) are separated by `;` or newlines instead, as the specs hold commas themselves.
-- Numbers and booleans are read trimmed, booleans in any case (`TRUE`), and variable names in any case (`cicada_host`). A value an option can't take stops the start with an error naming the variable and the option, never the value.
-- Some variables also have a second name (`CICADA_CONFIG_PATH` for `CICADA_CONFIG_PATHS`, `CICADA_GITHUB_OAUTH_ID` for `CICADA_GITHUB_OAUTH_CLIENT_ID`). With both set (either one in its `_FILE` form too), the full name is used and the other ignored with a warning at startup naming both, unless the full name is set but blank.
+- Some variables also have a second name (`CICADA_CONFIG_PATH` for `CICADA_CONFIG_PATHS`, `CICADA_GITHUB_OAUTH_ID` for `CICADA_GITHUB_OAUTH_CLIENT_ID`).
 - A `.env` file in the working directory is also loaded.
+
+<details>
+<summary>Parsing rules, startup errors and both names set</summary>
+
+- A `_FILE` that can't be read stops the start, naming the variable and the path.
+- Only Core's `CICADA_CONFIG_PATHS` takes blank as a value: no config file, rather than its default `/config`.
+- Numbers and booleans are read trimmed, booleans in any case (`TRUE`), and variable names in any case (`cicada_host`). A value an option can't take stops the start with an error naming the variable and the option, never the value.
+- With both names of a variable set (either one in its `_FILE` form too), the full name is used and the other ignored with a warning at startup naming both, unless the full name is set but blank.
+
+</details>
 
 ### General options
 
@@ -108,13 +117,20 @@ oidc.admin_groups = ["cicada-admins"] # these are Cicada admins
 | `admin_groups` | Members become admins (and sign up enabled, whatever `enable_new_users` says) and lose the flag once they leave the group. The super admin flag is only managed inside Cicada; a super admin is never demoted by a provider. |
 | `allowed_groups` / `admin_groups` without `groups_claim` | Reads the `groups` claim, which turns group mapping on as well. |
 
-The mapping happens at login time, so a change at the provider reaches Cicada on the user's next OIDC login, and a user who also has a password keeps what the last OIDC login gave them until then. Each login remembers which groups it put on the user, so a group granted inside Cicada is never taken away even when the provider reports and later drops it, and neither is one another of the user's login providers still reports.
-
-Unlinking the login, or deleting a stored provider, takes away what it mapped: the groups it put on the user, and the admin flag if the provider had the user in its admin groups (unless another of the user's logins does too, or the user is a super admin). Deleting a compromised provider therefore revokes what it handed out.
+The mapping happens at login time, so a change at the provider reaches Cicada on the user's next OIDC login, and a user who also has a password keeps what the last OIDC login gave them until then.
 
 :::warning
 The mapping copies every group the provider reports as it is named there, and a group named like an environment's path or a filesystem reads it with no policy ([implied access](../access-control.md#implied-access)). Unless the provider's group names are fully under your control, set [`disable_implied_group_access`](#implied-group-access) to take every grant from policies.
 :::
+
+<details>
+<summary>Groups granted inside Cicada, unlinking and deleting providers</summary>
+
+Each login remembers which groups it put on the user, so a group granted inside Cicada is never taken away even when the provider reports and later drops it, and neither is one another of the user's login providers still reports.
+
+Unlinking the login, or deleting a stored provider, takes away what it mapped: the groups it put on the user, and the admin flag if the provider had the user in its admin groups (unless another of the user's logins does too, or the user is a super admin). Deleting a compromised provider therefore revokes what it handed out.
+
+</details>
 
 ### Stored login providers
 
@@ -282,8 +298,6 @@ groups = ["deployers"]
 token_ttl_secs = 900
 ```
 
-Core holds the issuers of its config to the rules the API holds stored ones to, and refuses to start with one it would refuse: no audience, a rule without a claim besides `iss`, `aud` and the times, a rule whose patterns are all `*`, more than 64 rules, or a URL carrying credentials. The error names the issuer.
-
 The same issuer stored on the database with Terraform (`keys_source` defaults to `Discovery`).
 
 ```hcl title="main.tf"
@@ -335,6 +349,13 @@ jobs:
             -d '{ "type": "GetSecret", "params": { "id": "<secret id>" } }'
       # The Terraform provider reads CICADA_JWT on its own (an admin = true rule).
 ```
+
+<details>
+<summary>Config issuers Core refuses to start with</summary>
+
+Core holds the issuers of its config to the rules the API holds stored ones to, and refuses to start with one it would refuse: no audience, a rule without a claim besides `iss`, `aud` and the times, a rule whose patterns are all `*`, more than 64 rules, or a URL carrying credentials. The error names the issuer.
+
+</details>
 
 #### How a rule matches
 
@@ -401,7 +422,12 @@ Users can additionally enroll **passkeys** and **TOTP** two-factor from their pr
 | Skip 2FA for external logins | On by default. Changing it takes a [recent login](#sessions). While it is off, [token exchange](#token-exchange) at `POST /auth/token` and the [Vault API's JWT login](../ecosystem/vault-api.md#authentication) refuse the user, since neither can ask for the second factor. |
 | Failed codes | Refused TOTP and recovery codes (wrong, already used, or sent from outside the user's [source IP whitelist](../access-control.md#source-ip-whitelists)) are limited per user: after 10 failures within 15 minutes, further codes are refused with `429` until the oldest failure leaves the window, whatever IP they come from and even with the [auth rate limit](#sessions) disabled. |
 
+<details>
+<summary>Who can use up a user's code attempts, and where the count lives</summary>
+
 Only a client that passed the first factor (the password, or the external login) can send codes, so nobody else can use up a user's attempts. Whoever holds the password can, though, keeping the user's second factor locked for as long as they keep failing; changing the password (or unlinking the external login) ends it. The count lives in Core's memory, so each Core instance keeps its own, and a restart starts it over.
+
+</details>
 
 ### Registration
 
@@ -441,11 +467,16 @@ Changes to how a user can log in, and to how anyone can, need a **recent login**
 | How anyone logs in: login providers, trusted issuers | A session with a recent login, or a super admin's API key or signing key (the only one of these changes a key may make). |
 | Writes granting lasting access (the [write api](../ecosystem/api.md#who-may-call-what)): `CreateUser` of an admin or super admin; `UpdateUser` enabling a user, granting admin or super admin, or letting a new network into its whitelist (your own included); `UpdateApiKey` / `UpdateSigningKey` enabling a key again or widening its whitelist; `CreateOnboardingKey`, `UpdateOnboardingKey` with a `public_key`, `CreateRecoveryKey`, `CreateDevice`, `UpdateDevice` with `public_keys` | A session with a recent login, or a credential without a login: an API key, its API tokens, a signing key (the automation's, unaffected). Narrowing (disabling, a stricter whitelist, revoking) and the other writes need no recent login. |
 
+<details>
+<summary>When the login counts from, per credential</summary>
+
 | Credential | When the login counts from |
 |---|---|
 | A provider login in the browser | The provider's callback, or with a second factor from completing it, not from when the page redeemed it. |
 | [Token exchange](#token-exchange) (`POST /auth/token`, `ExchangeExternalForJwt`, the [Vault API's JWT login](../ecosystem/vault-api.md#authentication)) | When the provider authenticated the user (its token's `auth_time`, else its `iat`), not the exchange, so exchanging an old provider token again is no recent login. |
 | API key, signing key | Never: no login. |
+
+</details>
 
 ### Login errors
 
@@ -463,10 +494,18 @@ Login attempts are rate limited per client (`5` failed attempts per `15` seconds
 | Aspect | Rule |
 |---|---|
 | A client | An IPv4 address, or an IPv6 `/64`, the block one host or home is usually given, so moving to another address in it does not start the count over. Everyone sharing one, behind one NAT or in one IPv6 `/64` (devices included), shares its failures. |
-| Attempts in flight | The password, second factor and passkey steps also count the attempts still running. At most the limit of them run at once per client, and more wait for one to finish, so a burst of guesses sent together gets no more tries than the limit. |
 | Long windows | Hours apply in full. |
+
+<details>
+<summary>Attempts in flight, and requests that do not count</summary>
+
+| Aspect | Rule |
+|---|---|
+| Attempts in flight | The password, second factor and passkey steps also count the attempts still running. At most the limit of them run at once per client, and more wait for one to finish, so a burst of guesses sent together gets no more tries than the limit. |
 | A step with nothing to complete | No login pending on the session, or expired: refused without counting. Anyone can make a browser send one (the UI redeems a `?redeem_ready=true` link on page load), so such links cannot use up an IP's attempts. |
 | An expired session | A session token Core issued whose time has run out is refused with `401` without counting, so a tab left open past its session cannot lock its IP out of logging in again. A token that does not verify counts: a forged or malformed one, or one from before a restart without a set `jwt_secret`. |
+
+</details>
 
 ### Login sessions
 
@@ -552,10 +591,16 @@ header_read_timeout_secs = 30   # 0 waits without a limit
 
 Core closes connections that send no request, so clients cannot hold them open by sending nothing, or their headers slowly. `header_read_timeout_secs` (`CICADA_HEADER_READ_TIMEOUT_SECS`, default `30`) sets how long it waits.
 
+- `0` turns the timeout off: Core closes no idle connection, and a client sending nothing, or its headers slowly, holds its connection as long as it likes. Set it only behind a proxy that bounds such clients itself.
+
+<details>
+<summary>The timeout on new, keep-alive and HTTP/2 connections</summary>
+
 - A client has that long from connecting (after the TLS handshake, with `ssl_enabled`) to send its first request's headers.
 - An HTTP/1.1 keep-alive connection is closed once it has sent no new request for that long after the last response.
 - An HTTP/2 connection stays open between requests as long as the client answers Core's pings, sent every 20 seconds. Open websockets are not affected.
-- `0` turns the timeout off: Core closes no idle connection, and a client sending nothing, or its headers slowly, holds its connection as long as it likes. Set it only behind a proxy that bounds such clients itself.
+
+</details>
 
 ### Lining up a reverse proxy
 
@@ -608,10 +653,17 @@ A client signs each request for the host of the Core address it is configured wi
 - Core checks `host` and every entry at startup, and refuses to start with one it can read no host from, such as an entry without a scheme (`cicada-core:9220`) or a wildcard. It logs the hosts it takes signed requests for as `Signed Request Hosts`, and warns while `host` is still the example value.
 - Core goes by the host the client signed (the request's `X-API-HOST` header, which the signature covers), never by where the request arrived (its `Host` header), which whoever passes a request on sets too. A reverse proxy that rewrites `Host` therefore makes no difference: what counts is the address the client is configured with.
 
-A request signed for any other host is refused with `401` (the error above). Core refuses it on its headers alone, so it does not count against the [auth rate limit](../ecosystem/api.md#error-responses). The clients report it in their own words.
+A request signed for any other host is refused with `401` (the error above).
+
+<details>
+<summary>The rate limit, and what devices and providers log for a refused host</summary>
+
+Core refuses such a request on its headers alone, so it does not count against the [auth rate limit](../ecosystem/api.md#error-responses). The clients report it in their own words.
 
 - A device logs `Cicada Core is not configured with the address this device reaches it at (core_address): add the address to Core's extra_hosts (CICADA_EXTRA_HOSTS), or use the address in Core's host`, and neither onboards nor uses a recovery key, since no key would get through. It asks again with a growing backoff.
 - A Core using this one as a provider reports `The remote Cicada Core does not take signed requests for the host of this provider's endpoint: add the endpoint's address to the remote's extra_hosts (or use the address in its host)`.
+
+</details>
 
 ### Signed request timestamps
 
@@ -624,9 +676,17 @@ Every signed request carries the time it was signed, and Core refuses one furthe
 | Case | What happens |
 |---|---|
 | Timestamp outside the tolerance | `401` (the error above, naming the difference). Clients sign the request anew and send it once more, since the first may only have been slow to connect. A device refused again logs that the clocks differ, and neither onboards nor uses a recovery key. |
+| Raising the tolerance | Up to `60000` (a minute) for clients whose clocks drift. Core refuses to start with more. |
+
+<details>
+<summary>Slow request bodies and replayed signatures</summary>
+
+| Case | What happens |
+|---|---|
 | Body still arriving after the tolerance plus 30 seconds of the timestamp | `408`. A signed request must complete within that window. |
 | The exact same signature a second time within that window | Refused, which is how long a captured request stays fresh. Only on the instance that saw it, and until that instance restarts. |
-| Raising the tolerance | Up to `60000` (a minute) for clients whose clocks drift. Core refuses to start with more. |
+
+</details>
 
 ## Core id
 
@@ -683,7 +743,7 @@ database.statement_timeout_secs = 60  # cancel longer statements, 0 for none
 
 Core runs at most `max_connections` queries at once (`CICADA_DATABASE_MAX_CONNECTIONS`, default `10`). Postgres cancels any statement of Core's that runs longer than `statement_timeout_secs` (`CICADA_DATABASE_STATEMENT_TIMEOUT_SECS`, default `60`), so no request holds one of those connections indefinitely; `0` leaves the server's own `statement_timeout`, which is no limit unless the server sets one. The startup migrations run on a connection of their own without any timeout, so a long one on a big table is never cancelled halfway (behind a pooler that drops the option, the role's timeout applies to them too).
 
-**One Core per database.** Run a single Core process against a database, and restart it rather than run replicas behind a load balancer. What keeps Core's work in order is held in its process: provider syncs run one at a time per provider by a lock of the process (with several Cores each would sync every due provider at the same moment, their writes colliding on the same files), and so are the guards holding a key rotation or archive back while a sync is writing, the Vault API's write ordering, the replay memory of signed requests and the provider caches.
+**One Core per database.** Run a single Core process against a database, and restart it rather than run replicas behind a load balancer.
 
 Core needs **PostgreSQL 15 or newer** (the example compose runs 18). If the configured database does not exist, Core creates it on startup (the user needs `CREATEDB`, or create it manually). Migrations are embedded in the binary and run automatically, and they install the `pg_trgm` extension, which backs name search. Core's connections report the `application_name` `cicada-core` (in `pg_stat_activity` and the server log), unless the uri sets one (`?application_name=...`).
 
@@ -712,7 +772,9 @@ CREATE EXTENSION pg_trgm;
 | `database.max_connections` or `database.statement_timeout_secs` is invalid | `max_connections` is `0`, or `statement_timeout_secs` is over `2147483`, the most Postgres takes. | Correct the value. |
 
 <details>
-<summary>Why Core pins READ COMMITTED</summary>
+<summary>Why one Core per database, and why Core pins READ COMMITTED</summary>
+
+What keeps Core's work in order is held in its process: provider syncs run one at a time per provider by a lock of the process (with several Cores each would sync every due provider at the same moment, their writes colliding on the same files), and so are the guards holding a key rotation or archive back while a sync is writing, the Vault API's write ordering, the replay memory of signed requests and the provider caches.
 
 Core runs its transactions at **READ COMMITTED**, the Postgres default. It pins that level as a startup option on its own connections, which outranks a `default_transaction_isolation` set on the database or role. Several of its concurrency guards depend on it, among them the check that keeps an encryption key from loading through itself, and the guard that keeps the last super admin. Under REPEATABLE READ, two crossing encryption key changes can both commit a loop. Running Core at another isolation level is unsupported, so before migrating, Core checks the level its connections actually run at, and refuses to start when it is not READ COMMITTED.
 

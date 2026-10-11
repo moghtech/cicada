@@ -27,7 +27,7 @@ const FeatureList: FeatureItem[] = [
   {
     title: "Scoped Secrets",
     icon: KeyRound,
-    to: "/docs/secrets",
+    to: "/docs/environments",
     description: (
       <>
         Store secrets in a tree of environments like app, app/dev, and app/prod,

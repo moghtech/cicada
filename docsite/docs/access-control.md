@@ -37,8 +37,7 @@ The last-super-admin guard keeps someone around who can grant the flags. Some wr
 ### The first user and `CreateUser`
 
 - The first user to sign up becomes an enabled super admin, or Core creates that user from the config: [`init_admin_username`](./setup/advanced.mdx#registration) names a user Core creates, with the same flags, on a start that finds no user.
-- The bootstrap is serialized in the database, so two sign-ups racing on an empty installation cannot both claim it, and the loser becomes a plain user. The init admin takes the same lock, and is not created at all when a sign-up gets there first.
-- Admins create users directly with `CreateUser` or the Users page, with a password the user then logs in with. A user created without a password cannot log in at all: no request sets another user's password, and an external login reaches only a user it is linked to, which only the logged in user can link. A person signing in through a provider under the same name gets a new user of their own (the name suffixed when it is taken), without the created user's groups or flags. People who log in through a provider sign up themselves (see [Registration](./setup/advanced.mdx#registration)), and an admin grants their access afterwards.
+- Admins create users directly with `CreateUser` or the Users page, with a password the user then logs in with. A user created without a password cannot log in at all. People who log in through a provider sign up themselves (see [Registration](./setup/advanced.mdx#registration)), and an admin grants their access afterwards.
 
 ```hcl
 resource "cicada_user" "deployer" {
@@ -48,6 +47,14 @@ resource "cicada_user" "deployer" {
   # admin / super_admin need a super admin's key
 }
 ```
+
+<details>
+<summary>Racing first sign-ups, and why a user created without a password stays locked out</summary>
+
+- The bootstrap is serialized in the database, so two sign-ups racing on an empty installation cannot both claim it, and the loser becomes a plain user. The init admin takes the same lock, and is not created at all when a sign-up gets there first.
+- No request sets another user's password, and an external login reaches only a user it is linked to, which only the logged in user can link. A person signing in through a provider under the same name gets a new user of their own (the name suffixed when it is taken), without the created user's groups or flags.
+
+</details>
 
 ### Workload users
 
@@ -115,7 +122,12 @@ resource "cicada_secret_provider" "vault" {
 
 The reason is what Core does with the file. Whoever sets both the path and the endpoint can make Core read any file its process can read and send it to a server of their choice. That includes the JWT secret, which is enough to forge a super admin's session, as well as the database password and Disk key files. The rule keeps that power with super admins, who hold every privilege anyway, so the [Terraform provider](./ecosystem/terraform.md) needs a super admin's API key for these fields.
 
+<details>
+<summary>Clearing or re-sending a path, and key providers with keys on them</summary>
+
 Clearing a path needs no super admin, since Core then reads nothing, and neither does sending the stored value back unchanged, which is no change; admins keep every other field of these resources. A key provider an encryption key lives on is the exception: changing its connection or credential, a cleared path included, takes a super admin ([Verifying, updating and deleting a provider](./encryption.md#verifying-updating-and-deleting-a-provider)).
+
+</details>
 
 ### Changing a provider's endpoint
 
@@ -128,13 +140,13 @@ A provider sends its stored credential to its endpoint, so an admin allowed to e
 | **`clear_credential: true`** | Any admin, on a git filesystem provider only | Nothing: the provider moves without a token, as for public repositories, since nothing stored can reach the new endpoint |
 
 - A plain admin changing the endpoint of a provider that reads its credential from a file enters the credential inline, which moves the provider to database storage.
-- An endpoint equal to the stored one once normalized (surrounding whitespace, a filesystem provider's trailing `/`) is no change, so an update may send the stored endpoint back along with other fields and needs nothing more.
 - A provider holding no credential, inline or on files, such as a filesystem provider for public repositories, changes its endpoint freely, and creating a provider is unaffected.
 - The provider pages in the UI ask for the credential when the endpoint changes. The [Terraform provider](./ecosystem/terraform.md) sends the configured one along, or drops the stored one from a filesystem provider configured without a credential.
 
 <details>
-<summary>OVH KMS parts and Cicada credential_id</summary>
+<summary>Normalized endpoints, OVH KMS parts and Cicada credential_id</summary>
 
+- An endpoint equal to the stored one once normalized (surrounding whitespace, a filesystem provider's trailing `/`) is no change, so an update may send the stored endpoint back along with other fields and needs nothing more.
 - On an OVH KMS provider the parts sent replace the stored credential when the endpoint moves, so a token sent alone drops a stored certificate, and the other way round. Without an endpoint change, a partial update keeps the stored part instead.
 - A [Cicada](./environments.md#cicada-secrets) provider, secret, filesystem and [key provider](./encryption.md#cicada-keys) alike, always holds a credential, so its endpoint never moves without the credential sent again, and dropping it is refused.
 - Its `credential_id`, the remote API key that also chooses the auth mode, follows the endpoint's rule. Changing it, to another key or to the other mode (setting it on a signing key provider, clearing it with `""` on an API key provider), is refused with `400` unless the same request supplies the credential again, inline or as a super admin's `token_path`, since the stored credential belongs to the old key or mode. Sending the stored value back is no change.
@@ -342,9 +354,14 @@ resource "cicada_policy" "app_servers" {
 }
 ```
 
-The `all_*` toggles keep the list they bypass, so switching one off restores the previous selection, and `filesystem_write` / `secret_write` apply across an `all_*` grant as they do across a list. Neither grants the permanent delete: a policy writer's second delete of an archived filesystem, file or secret is a `403`, and its batch deletes leave archived ids out.
+The `all_*` toggles keep the list they bypass, so switching one off restores the previous selection, and `filesystem_write` / `secret_write` apply across an `all_*` grant as they do across a list. Neither grants the permanent delete.
 
-Environment and filesystem records tell each client what it holds: an environment's `read` / `write`, and a filesystem's `write`. The UI follows them, so a file, folder or secret page without the write grant is view only.
+<details>
+<summary>A policy writer's delete of something already archived</summary>
+
+A policy writer's second delete of an archived filesystem, file or secret is a `403`, and its batch deletes leave archived ids out.
+
+</details>
 
 ### A read grant is a grant of plaintext values
 

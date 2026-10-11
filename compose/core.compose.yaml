@@ -9,39 +9,27 @@ services:
     ports:
       - 9220:9220
     volumes:
-      ## The first encryption key ("Local", local.ec), generated on
-      ## first start. Back it up with the database: data under the
-      ## Local key is unreadable without local.ec.
-      ## Core runs as uid / gid 65532, which must own what is
-      ## mounted here: a new named volume takes the image folder's
-      ## owner, a host folder needs `chown -R 65532:65532 <folder>`.
+      ## Store local encryption keys here. One is generated on first start by default.
+      ## Core runs as uid / gid 65532. A new named volume will have the correct
+      ## permissions, but a host folder needs `chown -R 65532:65532 <folder>`.
       - keys:/config/keys
-      ## Optional: keep the git filesystem providers' repository
-      ## caches across container recreation, owned by 65532 too.
-      # - repo-cache:/repo-cache
     environment:
+      # Shown as the browser title.
       CICADA_TITLE: Cicada
-      CICADA_HOST: https://cicada.example.com
       ## Devices and other clients signing their requests must reach
-      ## Core at CICADA_HOST. List any other address they use here
-      ## (comma separated), eg. a service name or an internal IP.
+      ## Core at an allowed host. Add additional ones to CICADA_EXTRA_HOSTS.
+      CICADA_HOST: https://cicada.example.com
+      ## List any other address which clients use seperated by commas
       # CICADA_EXTRA_HOSTS: http://cicada-core:9220,http://10.0.0.5:9220
       CICADA_DATABASE_URI: postgres://cicada:cicada-db-password@cicada-database:5432/cicada
+      ## Allow login with username / password
       CICADA_LOCAL_AUTH: true
-      ## Create the first user (an enabled super admin) from the
-      ## config instead of signing up in the UI. Only while no user
-      ## exists; the _FILE variants read docker secrets.
-      # CICADA_INIT_ADMIN_USERNAME: admin
-      # CICADA_INIT_ADMIN_PASSWORD: changeme
-      CICADA_DISABLE_USER_REGISTRATION: false
 
   cicada-database:
-    image: postgres:18
+    image: postgres:18 # Compatible with version 15+
     restart: unless-stopped
     volumes:
       # Store database files.
-      # Note: postgres 18+ images keep data under /var/lib/postgresql
-      # (not /var/lib/postgresql/data like 17 and older).
       - database:/var/lib/postgresql
     environment:
       POSTGRES_USER: cicada
@@ -55,5 +43,4 @@ services:
 
 volumes:
   keys:
-  # repo-cache:
   database:

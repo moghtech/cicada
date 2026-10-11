@@ -2,7 +2,7 @@
 
 A **device** is an application or machine loading configuration from Cicada Core. They authenticate to Core by signing requests with an Ed25519 key pair.
 
-While integrated applications can [load directly from Cicada Core](../application-loader.md), others can use the **Cicada Periphery** agent to deliver configuration to applicaitons.
+While integrated applications can [load directly from Cicada Core](../application-loader.md), others can use the **Cicada Periphery** agent to deliver configuration to applications.
 It does so by mounting the [environments](../environments.md) and [filesystems](../mounts.md) to tmpfs, with applications loading as normal through the filesystem.
 For more information, see [Mounting on Devices](../mounts.md).
 
@@ -146,8 +146,14 @@ auto_shutdown = "30s"  # CICADA_AUTO_SHUTDOWN
 ```
 
 - The shutdown matches SIGTERM, so mounts with `clear=true` (the default) truncate their contents. Leave the container without a `restart` policy, or use `restart: on-failure`, since the auto shutdown exits cleanly.
+
+<details>
+<summary>Mounts that never get ready, and the time budget for pending pushes</summary>
+
 - A mount Periphery [gave up on](../mounts.md#spec-parameters) withholds the marker, so the timer never starts and the container stays visibly unhealthy until the spec is fixed.
 - The shutdown is bounded: pending `rw` pushes get `max(15s, 2 × core_request_timeout_secs)` to reach Core, and are skipped outright when the connection is already down. If the budget runs out, the tmpfs is still cleared on the way out, so an interrupted flush never leaves secrets in a mount.
+
+</details>
 
 ## Run the binary directly
 
@@ -171,9 +177,16 @@ CICADA_CONFIG_PATH=/etc/cicada/periphery.config.toml cperiphery
 ```
 
 - The private key file is generated on first run if missing. `private_key` defaults to `file:/etc/cicada/keys/cperiphery.key`; the Docker images use `file:/config/keys/cperiphery.key`. `CICADA_PRIVATE_KEY_FILE=<path>` is the same as `file:<path>`.
-- An empty key file, or an empty inline key, stops Periphery at startup instead of standing in for the all-zero key, whose public key everyone knows. A device that ran on such a file used that key: delete the file, and give the device a [recovery key](#recovery-keys) to register the new one it generates.
-- An inline `private_key` (no `file:`) is PKCS#8 (PEM or base64 DER, as `openssl genpkey -algorithm ed25519` writes it) or exactly 32 raw bytes. A shorter raw value would be the key itself, one anyone can find from the device's public key, so it stops Periphery at startup, as does a value that reads as a path. Generate a key, or keep it in a key file, and register the new public key with a [recovery key](#recovery-keys).
 - On SIGTERM, Periphery pushes pending `rw` changes, clears tmpfs contents unless `clear=false`, and leaves the mounts in place.
+- An inline `private_key` (no `file:`) is PKCS#8 (PEM or base64 DER, as `openssl genpkey -algorithm ed25519` writes it) or exactly 32 raw bytes.
+
+<details>
+<summary>Short, path-like and empty keys that stop startup</summary>
+
+- A raw value shorter than 32 bytes would be the key itself, one anyone can find from the device's public key, so it stops Periphery at startup, as does a value that reads as a path. Generate a key, or keep it in a key file, and register the new public key with a [recovery key](#recovery-keys).
+- An empty key file, or an empty inline key, stops Periphery at startup instead of standing in for the all-zero key, whose public key everyone knows. A device that ran on such a file used that key: delete the file, and give the device a [recovery key](#recovery-keys) to register the new one it generates.
+
+</details>
 
 ### FUSE mounts
 
@@ -211,7 +224,6 @@ A device is authenticated by its public keys: a request signed with any of them 
 - A key is given as PEM or base64 SPKI, and listed in its base64 SPKI form.
 - The list normally holds one key. It holds two while the device [rotates](#key-rotation) its key pair, or when an admin stages a replacement on the device page before switching the Periphery's key file.
 - A device always keeps at least one key, and an admin removing the key a live connection was signed with closes that connection.
-- A public key already in use is refused with `409`: another device's, an onboarding key's, or a user's [signing key](../ecosystem/api.md#signing-keys). What is no valid Ed25519 public key is refused with `400`.
 
 A device registered by hand in [Terraform](../ecosystem/terraform.md), with a key pair generated on the device itself:
 
@@ -235,6 +247,7 @@ resource "cicada_device" "app_server" {
 
 - A rotation keeps only the Periphery's new key, so a staged replacement on a rotating device lasts until its next rotation.
 - Never register an onboarding key's public key as a device key: every holder of that private key (each onboarding Periphery) would authenticate as the device.
+- A public key already in use is refused with `409`: another device's, an onboarding key's, or a user's [signing key](../ecosystem/api.md#signing-keys). What is no valid Ed25519 public key is refused with `400`.
 - `400` covers a key of another algorithm, a low order point, and a non canonical encoding.
 
 </details>
@@ -263,12 +276,6 @@ sequenceDiagram
 
 Core closes the websocket session the old key opened, and the Periphery reconnects at once under the new key.
 
-| File         | Meaning                                                 | What the next start does with it                                                                            |
-| ------------ | ------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
-| `<key>`      | The live key, which signs every request                 | Loads it, and rotates before connecting when the key is already due                                         |
-| `<key>.next` | A candidate not yet live (steps 1 to 3)                 | Resumes from step 2: registers and verifies it, or drops a candidate Core refuses and keeps the current key |
-| `<key>.old`  | A previous key not yet retired (step 4 done, 5 pending) | Resumes from step 5: retires it on Core, then deletes the file                                              |
-
 | When Periphery checks                                            | What makes it rotate                                                                                                                                                             |
 | ---------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | At every start, before connecting to Core                        | The key reached `key_rotation_interval`, counted from when Core added it to the device, by Core's clock. Restarts, copies of the key file and the host's clock do not affect it. |
@@ -276,10 +283,16 @@ Core closes the websocket session the old key opened, and the Periphery reconnec
 | At least six times across the key max age                        | A third of the key's [lifetime](#key-expiry) is left, with or without an interval                                                                                                |
 | **Rotate key** on the device page, while the device is connected | At once                                                                                                                                                                          |
 
-Shutting down, `auto_shutdown` included, starts no rotation, and one already running stops at its next step for the next start to finish. That way it never closes the connection the final push of a writable mount needs.
-
 <details>
-<summary>Interrupted rotations and single-file mounts</summary>
+<summary>The files beside the key, interrupted rotations and single-file mounts</summary>
+
+| File         | Meaning                                                 | What the next start does with it                                                                            |
+| ------------ | ------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| `<key>`      | The live key, which signs every request                 | Loads it, and rotates before connecting when the key is already due                                         |
+| `<key>.next` | A candidate not yet live (steps 1 to 3)                 | Resumes from step 2: registers and verifies it, or drops a candidate Core refuses and keeps the current key |
+| `<key>.old`  | A previous key not yet retired (step 4 done, 5 pending) | Resumes from step 5: retires it on Core, then deletes the file                                              |
+
+Shutting down, `auto_shutdown` included, starts no rotation, and one already running stops at its next step for the next start to finish. That way it never closes the connection the final push of a writable mount needs.
 
 - The new key is written over the key file itself, which keeps its owner, group and mode, and on Linux its access ACL and SELinux or Smack label.
 - A key file that cannot be replaced, such as a Docker or Kubernetes single-file bind mount, or not without losing those (an owner or label Periphery may not give a new file), is written in place instead, which is not atomic.
@@ -328,14 +341,20 @@ A **recovery key** restores a device whose own key no longer works because it ex
 3. Core refuses the device's key, as unknown (`401`) or expired (`403`), and Periphery generates a new key pair.
 4. Periphery sends `RecoverDevice` signed with the recovery key. In one transaction, Core makes the new public key the device's only key, marks the recovery key consumed, and closes any connection still open on the old keys.
 
-- A disabled device is refused without using up the key: recovery restores the key, not access an admin revoked.
-- A recovery interrupted by a crash resumes on the next start from the new key at `<key>.next`, which Core may already know.
 - Recovery needs a `file:` key, as rotation does.
 - While the device's own key works, Periphery ignores the recovery key and warns that it can be removed, so a used one left in the environment does no harm.
-- A recovery key Core refuses (used, expired, or unknown) is set aside and presented again after five minutes at the earliest, or when Periphery restarts; an unknown device meanwhile onboards if it has an onboarding key.
 - Without a recovery key, a Periphery whose key file was lost cannot onboard again under the same name, since Core reports the name taken. It logs that and retries with backoff until the device gets a recovery key or is deleted.
 
 The device page lists its recovery keys as active, expired or consumed, and they are deleted with the device. Devices that are applications embedding the [loader](../application-loader.md) recover the same way, on their first load.
+
+<details>
+<summary>Disabled devices, interrupted recoveries and refused recovery keys</summary>
+
+- A disabled device is refused without using up the key: recovery restores the key, not access an admin revoked.
+- A recovery interrupted by a crash resumes on the next start from the new key at `<key>.next`, which Core may already know.
+- A recovery key Core refuses (used, expired, or unknown) is set aside and presented again after five minutes at the earliest, or when Periphery restarts; an unknown device meanwhile onboards if it has an onboarding key.
+
+</details>
 
 ## Device connection
 
@@ -346,6 +365,13 @@ Periphery holds one websocket to Core (`/ws`) carrying its API traffic by defaul
 | Connected               | Pushed changes land within a second; a full reconcile runs at least every `default_sync_interval` (`300s` by default, `sync=` per mount) | A connection that stayed up starts the backoff over, so the first attempt after a Core restart comes within about a second            |
 | Down (Core unreachable) | Keep serving their last-synced contents; FUSE reads fail fast instead of hanging                                                         | Exponential backoff up to `ws_reconnect_max_backoff_secs` (`300` by default), and a full sync on every reconnect so nothing is missed |
 | Refused (`401` / `403`) | Keep serving their last-synced contents                                                                                                  | Periphery finds out why, from that answer or by asking over http, and waits at least 15 seconds before trying again                   |
+
+The connection makes devices observable and steerable from Core.
+
+- Each device's page in the UI shows whether it is **connected**, when it was **last seen**, the agent and **version** it runs (Periphery, or `cicada_loader` for an [application loading its configuration directly](../application-loader.md)), and the **mounts** it declared (`Loader` entries for files and environment stacks an application holds in memory).
+- **Force sync** on a connected device's page pushes an immediate full sync of every mount, bypassing the change-detection gates.
+
+See the annotated [periphery.config.toml](https://github.com/moghtech/cicada/blob/main/config/periphery.config.toml) for full details.
 
 <details>
 <summary>Refusals, backoff and the per-IP count</summary>
@@ -358,13 +384,6 @@ Periphery holds one websocket to Core (`/ws`) carrying its API traffic by defaul
 
 </details>
 
-The connection makes devices observable and steerable from Core.
-
-- Each device's page in the UI shows whether it is **connected**, when it was **last seen**, the agent and **version** it runs (Periphery, or `cicada_loader` for an [application loading its configuration directly](../application-loader.md)), and the **mounts** it declared (`Loader` entries for files and environment stacks an application holds in memory).
-- **Force sync** on a connected device's page pushes an immediate full sync of every mount, bypassing the change-detection gates.
-
-See the annotated [periphery.config.toml](https://github.com/moghtech/cicada/blob/main/config/periphery.config.toml) for full details.
-
 ### HTTP transport fallback
 
 Where websockets cannot be carried reliably, set `default_transport = "http"` and mount syncs ride plain signed HTTP requests instead. Individual mounts pick their own with the `transport=ws|http` [spec parameter](../mounts.md#spec-parameters). Onboarding works over HTTP too, and startup does not wait for a websocket.
@@ -376,7 +395,13 @@ default_sync_interval = "60s"  # CICADA_DEFAULT_SYNC_INTERVAL: http mounts poll 
 
 - HTTP mounts poll at their `sync` interval, so consider a shorter `default_sync_interval` (or per-mount `sync=`) than the `300s` default.
 - **Last seen** is tracked either way, so http-only devices still surface liveness without the _connected_ badge.
+
+<details>
+<summary>How HTTP mounts wait out a refused device</summary>
+
 - While Core refuses the device itself (disabled, outside its whitelist, an unknown or expired key), its HTTP mounts hold their requests on that answer for 15 seconds at a time, and one request then asks for all of them: Core counts every refused request against the device's IP, however many mounts sent it. A mount refused for what it asks for (a filesystem the device may not read) holds nothing back.
+
+</details>
 
 ## Upgrading Core and devices
 

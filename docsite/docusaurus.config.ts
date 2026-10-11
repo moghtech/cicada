@@ -116,7 +116,7 @@ const config: Config = {
           items: [
             { label: "Getting Started", to: "/docs/intro" },
             { label: "Setup", to: "/docs/setup" },
-            { label: "Secrets", to: "/docs/secrets" },
+            { label: "Secrets", to: "/docs/environments" },
           ],
         },
         {

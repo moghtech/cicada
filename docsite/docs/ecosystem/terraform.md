@@ -98,7 +98,7 @@ The provider authenticates with one credential: an API key pair, a [signing key]
 Each attribute left unset or empty falls back to its environment variable, but the credential kind set in the provider block wins over the other kinds from the environment, so a `CICADA_JWT` exported for another tool never replaces a configured API key or signing key. Two kinds from the same place, both in the block or both only in the environment, are refused at plan time.
 
 <details>
-<summary>Long requests</summary>
+<summary>Long requests and creates that time out</summary>
 
 Core answers some writes only after long inline work, so raise `request_timeout_secs` for big repositories or many records:
 
@@ -124,10 +124,16 @@ provider "cicada" {
 - `signing_key` is the private key, an Ed25519 key in PKCS#8 as PEM or base64: the one the profile page shows once when Core generates the pair, or your own (`openssl genpkey -algorithm ed25519 -out cicada.key`, then `openssl pkey -in cicada.key -pubout` for the public key to give Core); `signing_key = file("cicada.key")` keeps it on the machine running Terraform.
 - Every request is signed for the host of `address`, which has to be one of Core's [signed request hosts](../setup/advanced.mdx#signed-request-hosts), its `host` or one of its `extra_hosts`; otherwise configuring the provider fails with `401`, and the error names the host the request was signed for.
 - The machine running Terraform, a CI runner included, needs a clock within Core's [tolerance](../setup/advanced.mdx#signed-request-timestamps), a second by default, so keep it on NTP.
+- A signing key has the rights of its user, like an API key, so a super admin's signing key works wherever a super admin key is needed below. There is no `cicada_signing_key` resource, since creating a key takes a login session with a recent login.
+
+<details>
+<summary>Replays, redirects, path prefixes and the body limit</summary>
+
 - Core refuses a signature it has already seen, so the provider signs every request anew right before sending it; redirects are not followed with any credential and are reported as errors, so no credential is ever sent to where a redirect points.
 - The signature covers the request's path relative to `address`: behind a proxy serving Core under a path prefix, which the proxy must strip, set `address` with the prefix.
 - Core reads at most 2 MiB of a signed request's body (`413` otherwise), which only a very large file or secret comes near.
-- A signing key has the rights of its user, like an API key, so a super admin's signing key works wherever a super admin key is needed below. There is no `cicada_signing_key` resource, since creating a key takes a login session with a recent login.
+
+</details>
 
 ## Resources and data sources
 
@@ -147,12 +153,18 @@ data "cicada_environment" "prod" {
 }
 ```
 
-- A name lookup that matches several records (secret mapping names are unique per environment only, login provider and trusted issuer names not at all) is an error naming them, never an arbitrary pick: narrow it (the mapping's `environment`, the login provider's `slug`) or look the record up by `id`.
 - The `cicada_secret` data source looks a secret up only in the environment that holds it, never an inherited one.
-- An `interpolated` `cicada_node` read fails with `409`, naming the key, when a secret the file uses has an encryption key awaiting initialization, rather than falling back to an inherited value, a mapping or the `:-` default ([Missing secrets](../templates.md#missing-secrets)).
 - The `cicada_login_provider` and `cicada_trusted_issuer` data sources need a super admin key, since the listings carry the configuration, and so does `cicada_supporter_key` (the key's own request), while `cicada_supporter_branding` is readable by every user. Those two take no arguments: Cicada holds one key and one branding per Core.
 - Data sources also expose the state the resources leave out, for checks written in Terraform: a device's `mounts` (live) and `public_key_details` (each key's `created_at` / `expires_at`), a filesystem's sync status (`synced_commit`, `last_sync`, `last_error`), an encryption key's `self_loading`, a user's `password_set`, `totp`, `passkey`, `external_skip_2fa`, `external_logins` and `workload` (with its `last_subject`), and a trusted issuer's `rules` in full.
+
+<details>
+<summary>Ambiguous names, keys awaiting initialization and archived records</summary>
+
+- A name lookup that matches several records (secret mapping names are unique per environment only, login provider and trusted issuer names not at all) is an error naming them, never an arbitrary pick: narrow it (the mapping's `environment`, the login provider's `slug`) or look the record up by `id`.
+- An `interpolated` `cicada_node` read fails with `409`, naming the key, when a secret the file uses has an encryption key awaiting initialization, rather than falling back to an inherited value, a mapping or the `:-` default ([Missing secrets](../templates.md#missing-secrets)).
 - Data sources refuse archived records (`not found (archived)`), and a resource archived outside Terraform reads as gone, so the next plan recreates it. To a non-admin key an archived record is a `404` like a missing one, with the same outcome.
+
+</details>
 
 ### Policies
 
@@ -200,7 +212,7 @@ resource "cicada_environment" "prod" {
 - `cicada_environment_env_file` only ever manages the environment's own secrets, never inherited ones.
 
 <details>
-<summary>Stale descendant paths after a rename</summary>
+<summary>Stale descendant paths and values known after apply</summary>
 
 After renaming or reparenting an environment, its descendants' `path` in state is stale until the next refresh, because they are not part of that apply: the next plan reports them changed outside Terraform. Reference child environments by `id` where the value matters within the apply, and record the new paths with `tofu apply -refresh-only` (or the next apply) afterwards.
 
@@ -229,9 +241,15 @@ resource "cicada_environment_env_file" "prod" {
 ```
 
 - Secrets are unique by `name` + `environment`; the computed `environment_name` reports the environment's path.
-- A secret whose environment was archived outside Terraform takes no writes (`400`, restore the environment first), so the plan that recreates the environment cannot move the secret into it: restore the environment, or drop the secret from state.
 - In the env file, `#` comment lines directly above an entry are the secret's description; only secrets whose value or description changed are written, and inherited entries are never part of it (it reads the environment `local_only`).
 - When replacing existing `cicada_secret` resources with an env file, drop them from state (a `removed` block with `destroy = false`) instead of destroying them, or the destroys may land after the file is written and delete the secrets it just wrote. The same goes for `cicada_node` resources replaced by a `cicada_filesystem_folder`.
+
+<details>
+<summary>Secrets in an environment archived outside Terraform</summary>
+
+- A secret whose environment was archived outside Terraform takes no writes (`400`, restore the environment first), so the plan that recreates the environment cannot move the secret into it: restore the environment, or drop the secret from state.
+
+</details>
 
 ### Files and folders
 
@@ -290,16 +308,17 @@ resource "cicada_user" "deployer" {
 - A user created without `password` cannot log in: no request sets another user's password, and a login through an external provider never adopts an existing user, it signs up a user of its own. Users who log in through a provider are created by their first login, not by Terraform.
 - Creating a user with `admin` or `super_admin` set, flipping either flag, and any update or delete of a **super admin** need a super admin key (`403` otherwise). Plain users are fine with an admin key, and the provider sends those flags only when they change, so renaming or regrouping an admin user does not need the elevated key.
 - `admin` and `super_admin` default to `false`: removing either from the configuration demotes the user, so an imported admin needs them set in its config to stay one.
-- The user of a [workload identity](../setup/advanced.mdx#workload-identity) rule cannot be imported: the rule's first exchange creates it, removing the rule deletes it, and its groups, admin flag and enabled state follow the rule and its issuer (Core refuses edits of them on the user with `400`), so manage it through its `cicada_trusted_issuer` rule.
-- `cidr_whitelist` (also on `cicada_device` and `cicada_onboarding_key`) is validated at plan time: each entry is a CIDR range (`10.0.0.0/8`) or a bare ip (`10.0.0.1`), with no surrounding whitespace ([Source IP whitelists](../access-control.md#source-ip-whitelists)). The provider's own user cannot whitelist itself out (`400`), nor change its own `enabled`, `admin` or `super_admin`: Core drops those from the update and applies the rest, and the apply fails saying so.
+- `cidr_whitelist` (also on `cicada_device` and `cicada_onboarding_key`) is validated at plan time: each entry is a CIDR range (`10.0.0.0/8`) or a bare ip (`10.0.0.1`), with no surrounding whitespace ([Source IP whitelists](../access-control.md#source-ip-whitelists)).
 
 <details>
-<summary>Password rules and when they are checked</summary>
+<summary>Password rules, workload users and the provider's own user</summary>
 
 - 8 characters up to 72 bytes: bcrypt ignores the rest, so Core refuses longer ones with `400`, and characters outside ASCII take 2 to 4 bytes each. No control characters (tabs, newlines).
 - Checked at plan time whenever the apply would create the user, so a replacement never deletes the old user and then fails.
 - A user kept by the plan is not checked, so an existing user never fails a plan over its password.
 - A replacement forced with `-replace` or a taint is checked too: Terraform plans the new user of a replacement as a create, with no prior state, which the provider checks like any create.
+- The user of a [workload identity](../setup/advanced.mdx#workload-identity) rule cannot be imported: the rule's first exchange creates it, removing the rule deletes it, and its groups, admin flag and enabled state follow the rule and its issuer (Core refuses edits of them on the user with `400`), so manage it through its `cicada_trusted_issuer` rule.
+- The provider's own user cannot whitelist itself out (`400`), nor change its own `enabled`, `admin` or `super_admin`: Core drops those from the update and applies the rest, and the apply fails saying so.
 
 </details>
 
@@ -333,10 +352,18 @@ resource "cicada_device" "manual" {
 }
 ```
 
-- `public_keys` is the device's full key list (at least one): Ed25519 public keys in base64 SPKI, checked at plan time, from the device's own key pair. A public key another credential holds, such as an onboarding key's (whose private key every onboarding Periphery is handed) or a user's signing key, is refused with `409`.
+- `public_keys` is the device's full key list (at least one): Ed25519 public keys in base64 SPKI, checked at plan time, from the device's own key pair.
 - A Periphery that [rotates its own key](../setup/connect-devices.mdx#key-rotation), on its interval or because of `key_max_age_secs`, changes the list on the server: give such a device `lifecycle { ignore_changes = [public_keys] }`, or leave rotation off for Terraform-keyed devices.
 - `key_max_age_secs` and `device_key_max_age_secs` set [key expiry](../setup/connect-devices.mdx#key-expiry) and are validated at plan time (`0` for never, otherwise 3600 up to 100 years).
-- `private_key` is returned only at creation and kept (sensitive) in state, and `expires` cannot be changed after creation. Leave it out to have Core generate the key; a key of your own is PKCS#8 of an Ed25519 key (PEM or base64 DER, eg. from `openssl genpkey -algorithm ed25519`) or exactly 32 raw bytes, and anything else is refused at plan time, as Core refuses it with `400`: a shorter raw value would be zero padded into the key, a phrase anyone can guess, and a value reading as a key file's path is no key. [Recovery keys](../setup/connect-devices.mdx#recovery-keys) have no resource: they are single-use credentials that would otherwise sit in state, so create them on the device page.
+- `private_key` is returned only at creation and kept (sensitive) in state, and `expires` cannot be changed after creation. Leave it out to have Core generate the key; a key of your own is PKCS#8 of an Ed25519 key (PEM or base64 DER, eg. from `openssl genpkey -algorithm ed25519`) or exactly 32 raw bytes. [Recovery keys](../setup/connect-devices.mdx#recovery-keys) have no resource: they are single-use credentials that would otherwise sit in state, so create them on the device page.
+
+<details>
+<summary>Refused public keys and onboarding key material</summary>
+
+- A public key another credential holds, such as an onboarding key's (whose private key every onboarding Periphery is handed) or a user's signing key, is refused with `409`.
+- An onboarding `private_key` other than PKCS#8 of an Ed25519 key or exactly 32 raw bytes is refused at plan time, as Core refuses it with `400`: a shorter raw value would be zero padded into the key, a phrase anyone can guess, and a value reading as a key file's path is no key.
+
+</details>
 
 ### Encryption keys and rotation
 
@@ -364,16 +391,16 @@ resource "cicada_encryption_key" "main" {
 | `app` | Makes it the [app key](../encryption.md#app-secrets): every app secret (users' TOTP secrets, login provider client secrets) moves onto it; taken off any other holder | Super admin |
 | `kms` | Flags the key for the [WrapKey / UnwrapKey API](../encryption.md#serving-as-a-kms) other Cores' Cicada key providers wrap their keys under; survives archiving | Super admin, to set and to unset (unsetting cuts the wrapped keys off), and to destroy a flagged key |
 
-- Updates in place: `name`, `default`, `app`, `kms`, `cipher` (`XChaCha20Poly1305` or `Aes256Gcm`, see [Ciphers](../encryption.md#ciphers)), a `Disk` key's `path` (with a super admin key, like every file on the Core host) and an `External` key's `key_provider`. `kind`, `key`, `key_id` and an `External` key's `path` force a replacement. Refused at plan time: removing a `Disk` key's `path` (Core keeps the stored one) or an `External` key's `key_provider`, a `path` on a `Memory` or `Database` key, and `key_provider` or `key_id` on a key that is not `External`.
+- Updates in place: `name`, `default`, `app`, `kms`, `cipher` (`XChaCha20Poly1305` or `Aes256Gcm`, see [Ciphers](../encryption.md#ciphers)), a `Disk` key's `path` (with a super admin key, like every file on the Core host) and an `External` key's `key_provider`. `kind`, `key`, `key_id` and an `External` key's `path` force a replacement.
 - A [`Memory` key](../encryption.md#memory-keys) is created with its material as `key`, refused at plan time without it: Core would generate the material and return it only in the create response, which Terraform does not keep, so the next Core restart would lose the data. The material stays in the state (sensitive), and is what Initialize takes after every restart (`tofu output` a sensitive output of `key`). `key` is checked at plan time: 32 bytes, base64url, padded or not.
 - Rotate with `tofu apply -replace=cicada_encryption_key.main` (a `name` change alone only renames): Terraform creates the new key, updates every `encryption_key` reference (Core re-encrypts the data envelopes and checkpoints under it), then deletes the old key last. A `Disk` key also needs a new `path`, since it loads an existing key file, and on a key that sets `key` a new `key` forces the replacement too: rotate a `Memory` key's material with `tofu apply -replace=random_bytes.main`, since the same material under a new key rotates nothing.
-- A filesystem or environment rotation that fails part way (a node or secret whose previous key awaits initialization, or whose KMS is unreachable) fails the apply with the new key saved, and the computed `unrotated_nodes` / `unrotated_secrets` counts what kept a previous key. While the count is nonzero, every plan updates the filesystem or environment, with a warning, to save its key again, so the next apply after fixing the cause finishes the rotation. An app key move is different: a re-apply does not finish it (see below).
 - `app` and `kms` are sent only when they change, so other edits of the key work with an admin key. Set `app` on at most one managed key, since each apply would otherwise take the flag off the other.
 - A new install already has the **Local** [first key](../encryption.md#the-first-key), holding `default` and `app`, outside your state: import it (`tofu import cicada_encryption_key.local <id>`) to manage it, leave it alone, or give it another name in the UI before creating a managed key named `Local`, which is otherwise refused as a duplicate name (`409`). A managed key with `default = true` or `app = true` takes the flag off it. To run an install with only managed keys from the start, set `CICADA_SKIP_FIRST_KEY_CREATION=true` on Core before its first start.
 
 <details>
-<summary>Imported Memory keys and External key backups</summary>
+<summary>Plan-time refusals, imported Memory keys and External key backups</summary>
 
+- Refused at plan time: removing a `Disk` key's `path` (Core keeps the stored one) or an `External` key's `key_provider`, a `path` on a `Memory` or `Database` key, and `key_provider` or `key_id` on a key that is not `External`.
 - A `Memory` key the plan keeps, such as an imported one, plans without `key`. Adding `key` replaces it: with `create_before_destroy` the new key takes over every reference while Core still has the old one loaded, which moves the data off a key whose material nobody holds.
 - Terraform does not keep the generated key an `External` key's create response carries either, the disaster-recovery copy for Initialize. Set `key` on a `Barbican`, `Vault` (used when the KV secret does not exist yet) or `Cicada` provider to hold one; `OvhKms` keys are generated inside the KMS.
 - A `Vault` key whose `path` already holds a key adopts that key, which needs a super admin key (`403` otherwise), since the create returns its material. A new location works with an admin key.
@@ -381,8 +408,9 @@ resource "cicada_encryption_key" "main" {
 </details>
 
 <details>
-<summary>App key moves and destroying keys</summary>
+<summary>Rotations that fail part way, app key moves and destroying keys</summary>
 
+- A filesystem or environment rotation that fails part way (a node or secret whose previous key awaits initialization, or whose KMS is unreachable) fails the apply with the new key saved, and the computed `unrotated_nodes` / `unrotated_secrets` counts what kept a previous key. While the count is nonzero, every plan updates the filesystem or environment, with a warning, to save its key again, so the next apply after fixing the cause finishes the rotation. An app key move is different: a re-apply does not finish it (see below).
 - An app key move that fails part way keeps the flag on the key and leaves the rest of the app secrets on their previous keys: an update reports it as an error, a create as a warning (the key exists either way), and the computed `unrotated_app_secrets` counts what is left. Since the key keeps the flag, the next refresh reads `app = true` back and the plan shows no change, so a re-apply does not finish the move. Once the cause is fixed, finish it on the key's page (*Finish Move*) or with `UpdateEncryptionKey` `{ "id": ..., "app": true }`. A replacement of the app key takes the flag as it is created, and the old key's delete is refused while secrets remain on it.
 - Destroying archives (filesystems, nodes, environments, secrets, providers, keys). Archived records do not keep their encryption key from archiving, so a `tofu destroy` of a whole configuration archives the key too, after everything encrypted under it. They still reference it: restoring one needs the key restored first (`409` otherwise), and the key can only be purged once they are.
 - A key holding [app secrets](../encryption.md#app-secrets) (users' TOTP secrets, login provider client secrets) stays in use whatever the archive holds. Those secrets land on the key with `app = true`, or when none has it, on the default key when it loads by itself at startup, otherwise on the newest key that does, so often on the one Terraform manages. Make another key the app key, which moves them all, or bulk move them onto another key (`RotateEncryptionKey`, or the key's page), or have the users unenroll and delete the providers, then destroy again. Destroying the app key needs a super admin key.
@@ -445,16 +473,15 @@ resource "cicada_encryption_key" "vault" {
 
 - Fields naming a file on the Core host need a super admin key (`403` otherwise), since Core reads the file and sends a credential file's contents to the endpoint: `token_path` on all three, `certificate_path` / `certificate_key_path` on `cicada_key_provider`, a `Git` `cicada_filesystem_provider` `endpoint` that is not an `https://` URL (a local path or `file://`), and a `Disk` key's `path`. They are sent only when they change, so a rename or a new poll interval works with an admin key, and so does removing a path, except from a `cicada_key_provider` encryption keys live on ([Paths on the Core host](../access-control.md#paths-on-the-core-host)).
 - While encryption keys live on a `cicada_key_provider`, archived ones included, any change to its connection (a `Vault` provider's `namespace` / `kv_mount` / `approle_mount` included) or credential needs a super admin key, and a rename does not ([Encryption keys and rotation](#encryption-keys-and-rotation)).
-- A new `encryption_key` alone sends no credential: the provider moves the stored one onto the new key with `UpdateSecretProviderEncryptionKey`, `UpdateFilesystemProviderEncryptionKey` or `UpdateKeyProviderEncryptionKey`. That works with an admin key (a super admin key on a key provider the [app secrets](../encryption.md#app-secrets) load through), never contacts a `Cicada` remote and syncs no sourced filesystem. With the credential, the endpoint or `credential_id` changing too, the key travels with the credential in the one update.
 - Changing `endpoint`, a `Barbican` provider's `auth_endpoint` or a `Cicada` provider's `credential_id` sends the credential from the configuration along in the same update, since Core never sends a stored credential to a new endpoint and refuses the change with `400` otherwise ([Changing a provider's endpoint](../access-control.md#changing-a-providers-endpoint)): the inline `credential` (with `certificate` / `certificate_key` on an `OvhKms` `cicada_key_provider`), or the path attributes, which then need a super admin key even when unchanged.
-- A `Vault` `cicada_secret_provider` or `cicada_key_provider` reaches a namespaced Vault with `namespace`, sent as `X-Vault-Namespace` with every request, the AppRole login included (`admin` on HCP Vault Dedicated, or a Vault Enterprise namespace); a KV v2 engine mounted at a nested path with `kv_mount` (eg. `teams/a`: a mapping's or an `External` key's `path` is then the location under it, while unset the path's first segment names the mount); and an AppRole auth method mounted elsewhere than `auth/approle` with `approle_mount`. Each is optional and refused on the other kinds, and held to Core's rule at plan time: written without surrounding slashes or whitespace, every `/`-separated segment plain (not empty, `.` or `..`, without `%`, `?`, `#`, `\` or control characters), the namespace in printable ASCII, the AppRole mount starting with `auth/` (`auth/team-approle`; a bare `approle` is refused), and never empty (leave it out for the default). Each is sent only when it changes (a removed one clears it).
+- A `Vault` `cicada_secret_provider` or `cicada_key_provider` reaches a namespaced Vault with `namespace`, sent as `X-Vault-Namespace` with every request, the AppRole login included (`admin` on HCP Vault Dedicated, or a Vault Enterprise namespace); a KV v2 engine mounted at a nested path with `kv_mount` (eg. `teams/a`: a mapping's or an `External` key's `path` is then the location under it, while unset the path's first segment names the mount); and an AppRole auth method mounted elsewhere than `auth/approle` with `approle_mount`. Each is optional and refused on the other kinds.
 - Changing `namespace` or `kv_mount` rewrites no stored path. On a `cicada_secret_provider` it is a plain update (no credential re-entry) that reinterprets every mapping's `path`, read in the new namespace or with the new mount from then on. On a `cicada_key_provider` it relocates every key living on the provider, archived ones included: each is read at its `path` with the new setting, so a key whose secret was not moved there in Vault first fails to load (keys already loaded stay in memory until Core restarts or they are uninitialized). The plan warns about such a change on a key provider, and while keys live on it, changing any of the three settings needs a super admin key ([Vault keys](../encryption.md#vault--openbao-keys)).
 - A `cicada_secret_mapping` is verified against its store when it is created and whenever `secret_provider`, `mode` or `path` changes, so the store must be reachable at apply time then, and a failed check (`400`) changes nothing. A rename or a new `environment`, `position` or `field` never contacts the store.
 - `cicada_filesystem_provider.poll_interval_secs` is `0` (manual refresh only) up to `3153600000` (100 years), and Core refuses a larger one with `400`. Changing the provider's endpoint or credential syncs every sourced filesystem during the apply; a rename or a new poll interval does not. Destroying archives it, and the sources keep those filesystems locked until it is permanently deleted from the Archive page.
 - `kind = "Cicada"` on all three names [another Cicada Core](../environments.md#cicada-secrets) as the source, or on a key provider as the KMS ([Cicada keys](../encryption.md#cicada-keys)). The provider authenticates as a [user of that Core](../access-control.md#remote-cicada-identities): `credential_id` set to its API key (`K_..._K`) with the key's secret as `credential`, or `credential_id` unset and a signing key's private key as `credential` (or `token_path`).
 
 <details>
-<summary>Endpoint changes and the Cicada kind in detail</summary>
+<summary>Endpoint changes, bootstrap key moves, Vault mount rules and the Cicada kind</summary>
 
 ```hcl
 resource "cicada_secret_provider" "upstream" {
@@ -475,6 +502,8 @@ resource "cicada_secret_mapping" "upstream_prod" {
 ```
 
 - On an endpoint change every path attribute is sent, a removed one as a clear, since Core wants every stored path covered. A `Git` `cicada_filesystem_provider` configured without a credential (public repositories) sends `clear_credential` whenever state shows a stored one, as on any other update, and Core accepts that together with a new endpoint: the apply moves the provider and drops the stored token rather than failing. Only a token stored outside Terraform that state has not seen yet (`-refresh=false`) still gets the `400`.
+- A new `encryption_key` alone sends no credential: the provider moves the stored one onto the new key with `UpdateSecretProviderEncryptionKey`, `UpdateFilesystemProviderEncryptionKey` or `UpdateKeyProviderEncryptionKey`. That works with an admin key (a super admin key on a key provider the [app secrets](../encryption.md#app-secrets) load through), never contacts a `Cicada` remote and syncs no sourced filesystem. With the credential, the endpoint or `credential_id` changing too, the key travels with the credential in the one update.
+- A `Vault` provider's `namespace`, `kv_mount` and `approle_mount` are held to Core's rule at plan time: written without surrounding slashes or whitespace, every `/`-separated segment plain (not empty, `.` or `..`, without `%`, `?`, `#`, `\` or control characters), the namespace in printable ASCII, the AppRole mount starting with `auth/` (`auth/team-approle`; a bare `approle` is refused), and never empty (leave it out for the default). Each is sent only when it changes (a removed one clears it).
 - A `Cicada` provider's `endpoint` is the remote Core's address, `http://` or `https://` (prefer https, see the [warnings](../environments.md#cicada-secrets); `http://` is accepted with a plan warning). `auth_endpoint`, and on a key provider `kms_id` and the certificate fields, do not apply, and a Cicada filesystem or key provider always needs a credential. Changing `credential_id` sends the credential along, as an endpoint change does, so with `token_path` it needs a super admin key too.
 - A `cicada_secret_mapping` on a Cicada provider takes `Map` mode (the default) and no `field`, with the remote environment's id (preferred) or path as `path`.
 - A `cicada_filesystem` sourced from one names the remote filesystem's id (preferred) or name as `repo`, takes no `git_ref`, and lists remote environments in `source_environments` for [rendered contents](../filesystems.md#raw-or-rendered-contents), which hold the remote secrets, so anyone granted the filesystem reads them.
@@ -517,15 +546,17 @@ resource "cicada_trusted_issuer" "github_actions" {
 }
 ```
 
-- They send the auth API's own management requests (`/auth/manage/CreateExternalLoginProvider` ... `DeleteTrustedIssuer`), which take a super admin's API key or signing key for these alone (see [the API docs](./api.md#other-requests-worth-knowing)). With `jwt` auth they only work within the reauthentication window of a fresh login, which for a token from token exchange (`POST /auth/token`, the Vault API's JWT login) counts from the user's login at the external provider, not from when Core issued the token.
+- They send the auth API's own management requests (`/auth/manage/CreateExternalLoginProvider` ... `DeleteTrustedIssuer`), which take a super admin's API key or signing key for these alone (see [the API docs](./api.md#other-requests-worth-knowing)).
 - `client_secret` is never read back (`client_secret_wo` keeps it out of the state, see [Write-only credentials](#write-only-credentials)) and is stored under the [app key](../encryption.md#app-secrets), never a fallback key: while no key has `app = true`, a provider with a `client_secret` is refused with `409`, so set `app = true` on a `cicada_encryption_key` and give the provider a `depends_on` on that key. The computed `encryption_key` reports the key it rests under and cannot be set; `slug` and `redirect_uri` are what to register at the provider.
-- An update sends `client_secret` only when it (or `client_secret_wo_version`) changes, or with a new `provider_url` (which needs the secret again), so a secret rotated on the provider's page is not reverted by unrelated updates. While Core cannot decrypt the stored secret (its encryption key unavailable, such as a `Memory` key awaiting initialization), it refuses an update keeping it with `409`: make the key available, or enter the secret again on the provider's page. Removing `client_secret` from the configuration clears the stored secret, while a secret Terraform never held is kept: an imported provider's, or one entered on the provider's page while the configuration sets none.
+- An update sends `client_secret` only when it (or `client_secret_wo_version`) changes, or with a new `provider_url` (which needs the secret again), so a secret rotated on the provider's page is not reverted by unrelated updates. Removing `client_secret` from the configuration clears the stored secret, while a secret Terraform never held is kept: an imported provider's, or one entered on the provider's page while the configuration sets none.
 - An issuer's rules keep their identity, and their user, by `name` across updates, so renaming a rule replaces its user. Applying an issuer brings the users of its rules in line, reaching the tokens they already hold: a removed rule's user is deleted, a rule's `groups` and `admin` apply at once, and disabling a rule (or the whole issuer) disables its user until the rule is enabled again, which is how to switch a workload off.
 - Each rule needs a claim identifying the workload (`sub`, `repository_id`): a rule made only of the claims every accepted token carries (`iss`, `aud`, `exp`, `iat`, `nbf`, `jti`) would accept every token of the issuer and is refused at plan time (Core answers `400`), as are blank claim names, empty patterns and patterns of only `*`. A workspace holding such a rule fails every plan until the rule gets such a claim.
 
 <details>
-<summary>Narrowed claims, failed updates and URL rules</summary>
+<summary>JWT auth, undecryptable client secrets, narrowed claims, failed updates and URL rules</summary>
 
+- With `jwt` auth both resources only work within the reauthentication window of a fresh login, which for a token from token exchange (`POST /auth/token`, the Vault API's JWT login) counts from the user's login at the external provider, not from when Core issued the token.
+- While Core cannot decrypt a login provider's stored secret (its encryption key unavailable, such as a `Memory` key awaiting initialization), it refuses an update keeping it with `409`: make the key available, or enter the secret again on the provider's page.
 - Narrowing a rule's `claims` only stops new exchanges: tokens already issued to workloads it no longer matches keep working until they expire; disable or remove the rule to cut them off.
 - A failed update still records the issuer as Core stored it (when it can read it back), since the auth API stores an update before its last step: that keeps the ids of the rules it added, and with them their users, for the next apply.
 - Changing a login provider's `provider_url` keeps every user's link to it (users are matched by their subject at the new address), so only repoint it when the same identity provider moved; for another one, create a new `cicada_login_provider`.
@@ -552,9 +583,16 @@ resource "cicada_supporter_branding" "acme" {
 }
 ```
 
-- The key is an [app secret](../encryption.md#app-secrets): stored under the app key and never read back (`key_wo` keeps it out of the state, see [Write-only credentials](#write-only-credentials)). Core refuses with `400`, changing nothing, a key which does not parse or verify (another app, a root key it does not trust). What is read back is the supporter the stored key names (`name`, `tier`, `since`, `covers`, `key_id`, `root_key_id`), and `problem` when the key stopped verifying under a later Core release, which a refresh warns about: ask Mogh for a key signed by a current root key.
-- Core tells the configured key from one set on the Supporter page since by the key's id: such a key, or a removed one, reads as gone, and the next apply sets the configured key again (a destroy leaves it alone: it only removes the key set here). An import (with any id) adopts the stored key, and the first apply sets the configured one.
+- The key is an [app secret](../encryption.md#app-secrets): stored under the app key and never read back (`key_wo` keeps it out of the state, see [Write-only credentials](#write-only-credentials)). What is read back is the supporter the stored key names (`name`, `tier`, `since`, `covers`, `key_id`, `root_key_id`), and `problem` when the key stopped verifying under a later Core release, which a refresh warns about: ask Mogh for a key signed by a current root key.
 - Branding is for the keys of organizations and sponsors: Core takes one other than the default only while such a key is in use and verifies (`400` otherwise), so give the branding a `depends_on` on the key. The default (an empty resource block) is taken for any key and clears the branding, as destroying does. `icon` is an `https://` / `http://` image url, a `/path` on the UI or the image itself as a `data:image/...;base64,` url (png, jpeg, gif, webp or svg, at most 256 KiB), `icon_width` 8 to 240 and `icon_height` 8 to 56 pixels, `link` a web address; `hide_name` needs an `icon`. What Core would trim or refuse fails at plan time, so the state matches the configuration, and a branding changed on the Supporter page reads as drift.
+
+<details>
+<summary>Refused keys, and keys set outside Terraform</summary>
+
+- Core refuses with `400`, changing nothing, a key which does not parse or verify (another app, a root key it does not trust).
+- Core tells the configured key from one set on the Supporter page since by the key's id: such a key, or a removed one, reads as gone, and the next apply sets the configured key again (a destroy leaves it alone: it only removes the key set here). An import (with any id) adopts the stored key, and the first apply sets the configured one.
+
+</details>
 
 ### Write-only credentials
 
@@ -578,10 +616,17 @@ resource "cicada_secret_provider" "vault" {
 }
 ```
 
-- The value is never compared, its version is: change the version (eg. increment it) whenever the value changes, or the new value is not sent. Otherwise the plain attribute's rules apply, with the version in the value's place: a provider credential goes out when its version changes, on a switch between the two forms and with a new endpoint, a new `encryption_key` alone still moves the stored credential without sending it, and a login provider's secret goes out when its version changes or with a new `provider_url`.
-- A twin goes with its version and never with its plain attribute (refused at plan time), and counts wherever the plain attribute does: a required credential, a key provider's bootstrap key, a `Cicada` credential's format, a password's rules.
+- The value is never compared, its version is: change the version (eg. increment it) whenever the value changes, or the new value is not sent.
 - The plain attributes stay for Terraform before 1.11 and OpenTofu releases without write-only attributes, which refuse the twins at plan time. Moving between the forms is an ordinary update.
 - `key` on `Memory` encryption keys and `private_key` on onboarding keys have no twin: the state is the key's backup, what Initialize takes after a restart, or the onboarding key's output.
+
+<details>
+<summary>When a twin's value is sent, and where a twin counts</summary>
+
+- Beyond the version, the plain attribute's rules apply, with the version in the value's place: a provider credential goes out when its version changes, on a switch between the two forms and with a new endpoint, a new `encryption_key` alone still moves the stored credential without sending it, and a login provider's secret goes out when its version changes or with a new `provider_url`.
+- A twin goes with its version and never with its plain attribute (refused at plan time), and counts wherever the plain attribute does: a required credential, a key provider's bootstrap key, a `Cicada` credential's format, a password's rules.
+
+</details>
 
 ### Import and plan-time checks
 
@@ -602,9 +647,15 @@ tofu import cicada_encryption_key.local <id>   # the Local first key, from its p
 
 - Importing a `cicada_secret` or `cicada_node` never adopts the stored `data` (the provider only tracks a value it wrote), so a config that sets `data` plans one write of that value after the import.
 - Fields the API never returns (and the versions of their write-only twins) show as additions on the first plan after an import: the providers re-send `credential` (and `certificate` / `certificate_key`) in place, while `key` on encryption keys, `password` on users and `private_key` on onboarding keys cannot change after creation, so a config setting them schedules a replacement. Leave them out of an imported resource's config to keep it; `password_wo` with its version does not replace an imported user.
-- `avatar` on users and `expires` on onboarding keys cannot change after creation either, but they are read back: left out of the config they keep the stored value, such as the avatar an external sign up recorded, and only a configured different value replaces the resource.
 - A user's `admin` / `super_admin` default to `false`, so importing an admin user whose config leaves them out plans a demotion (`admin: true → false`): set them in the config to keep the user an admin.
-- Optional attributes whose default Core picks keep their current value when removed from the configuration, and no change is planned: a node's `perm` / `checkpointing` / `interpolation`, a filesystem's `checkpointing` / `interpolation`, an encryption key's `cipher`, a secret provider's `cache_ttl_secs` and a filesystem provider's `poll_interval_secs`. Set the value explicitly to change it back.
 - Login providers and trusted issuers import by their auth `id` or their `record_id`, `cicada_filesystem_folder` by `<filesystem>` or `<filesystem>:<path>`, `cicada_environment_env_file` by environment id, and `cicada_supporter_key` / `cicada_supporter_branding` with any id (Cicada holds one of each per Core).
+
+<details>
+<summary>Read-back creation-only attributes and defaults Core picks</summary>
+
+- `avatar` on users and `expires` on onboarding keys cannot change after creation either, but they are read back: left out of the config they keep the stored value, such as the avatar an external sign up recorded, and only a configured different value replaces the resource.
+- Optional attributes whose default Core picks keep their current value when removed from the configuration, and no change is planned: a node's `perm` / `checkpointing` / `interpolation`, a filesystem's `checkpointing` / `interpolation`, an encryption key's `cipher`, a secret provider's `cache_ttl_secs` and a filesystem provider's `poll_interval_secs`. Set the value explicitly to change it back.
+
+</details>
 
 A worked example covering every resource (the ones verifying a remote store or KMS at creation commented out) and most data sources is in [`terraform/examples/main.tf`](https://github.com/moghtech/cicada/blob/main/terraform/examples/main.tf).

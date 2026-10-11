@@ -4,7 +4,7 @@ Config files and secrets can change over time, and a bad change to either can ta
 
 ## Checkpoints
 
-A **checkpoint** is a stored version of a file's or secret's data, still encrypted at rest like the live copy. With checkpointing **enabled** (the default), every data change records a checkpoint first, so history accumulates without anyone thinking about it. Any checkpoint can be read back and re-applied to roll back a bad change. |
+A **checkpoint** is a stored version of a file's or secret's data, still encrypted at rest like the live copy. With checkpointing **enabled** (the default), every data change records a checkpoint first, so history accumulates without anyone thinking about it. Any checkpoint can be read back and re-applied to roll back a bad change.
 
 The mode is set per [filesystem](./filesystems.md) (`Enabled` (default), or `Disabled`), with a per-file override.
 
@@ -34,7 +34,7 @@ Managing checkpoints is admin-only, and they rotate with their file or secret on
 | `DeleteCheckpoint` / `BatchDeleteCheckpoints` | Deletes permanently: checkpoints are not archived             |
 
 <details>
-<summary>More details</summary>
+<summary>The newest checkpoint, concurrent rotations and destroyed versions</summary>
 
 - A file's or secret's **newest** checkpoint cannot be deleted. It records the current value, and its version number is the current version the [Vault API](./ecosystem/vault-api.md#versions-delete-undelete-destroy) serves, so deleting it would rewind the versions and hand its number to the next write.
 - `DeleteCheckpoint` answers `400` for it, `BatchDeleteCheckpoints` refuses the whole batch when it names one, and the UI disables its Delete button.
@@ -61,10 +61,17 @@ Deleting an **active** resource archives it rather than destroying it, and delet
 
 - Name collisions on restore get a ` (restored)` suffix.
 - An archived filesystem's files stay as they were, but no read serves them (`404`) until the filesystem is restored.
+- An archived file, folder or secret takes no writes but the restore and the permanent delete. Restore it first to edit it.
+
+<details>
+<summary>Archived resources in reads, writes and restores</summary>
+
 - Reading an archived resource by id is for admins, who browse and restore the archive: `GetNode`, `GetSecret`, `GetSecretInfo`, `GetSecretMapping`, the provider and encryption key reads, and the checkpoint reads answer everyone else the `404` of a missing resource. Files on an archived filesystem and the secrets and secret mappings of an archived environment count as archived, and `ListSecretMappings` lists an archived environment's mappings to admins only.
-- An archived file, folder or secret takes no writes but the restore and the permanent delete. Edits, data writes and envelope rotations (`UpdateNode`, `UpdateNodeData`, `RotateNodeEnvelopeKey`, `UpdateSecret`, `UpdateSecretData`, `RotateSecretEnvelopeKey`, a checkpoint rollback) answer `400`, restore it first, and so do the files of an archived filesystem and the secrets of an archived environment.
+- Edits, data writes and envelope rotations of an archived file, folder or secret (`UpdateNode`, `UpdateNodeData`, `RotateNodeEnvelopeKey`, `UpdateSecret`, `UpdateSecretData`, `RotateSecretEnvelopeKey`, a checkpoint rollback) answer `400`, and so do those of the files of an archived filesystem and the secrets of an archived environment.
 - An archived resource keeps referencing its [encryption key](./encryption.md#deleting-is-archiving), which can be archived after it.
 - Restoring the resource then answers `409` until the key is restored first.
+
+</details>
 
 ### The Archive page
 
@@ -84,9 +91,16 @@ curl https://cicada.example.com/read/ListArchive \
 # => [{ "type": "Node", "item": { ... } }, { "type": "Secret", "item": { ... } }, ...]
 ```
 
-The page is backed by the `ListArchive` read, returning the same rows tagged by kind (`Filesystem`, `Node`, `Environment`, `Secret`, `SecretProvider`, `FilesystemProvider`, `KeyProvider`, `EncryptionKey`), most recently archived first. Filesystems, nodes, environments, and secrets are narrowed to what you are [granted](./access-control.md), the provider and encryption key sections are admin-only (omitted for everyone else, not an error), and devices cannot call it. The rows carry what the page shows, since only admins can open an archived resource itself.
+The page is backed by the `ListArchive` read, returning the same rows tagged by kind (`Filesystem`, `Node`, `Environment`, `Secret`, `SecretProvider`, `FilesystemProvider`, `KeyProvider`, `EncryptionKey`), most recently archived first.
+
+<details>
+<summary>Who sees which rows, and the per-kind listings</summary>
+
+Filesystems, nodes, environments, and secrets are narrowed to what you are [granted](./access-control.md), the provider and encryption key sections are admin-only (omitted for everyone else, not an error), and devices cannot call it. The rows carry what the page shows, since only admins can open an archived resource itself.
 
 Per-kind listings with the usual [search and pagination](./ecosystem/api.md#pagination-search-and-sorting) exist too: `ListArchivedFilesystems`, `ListArchivedNodes` (optionally per filesystem), `ListArchivedEnvironments`, `ListArchivedSecrets`, and the admin-only `ListArchivedSecretProviders`, `ListArchivedFilesystemProviders`, `ListArchivedKeyProviders`, `ListArchivedEncryptionKeys`.
+
+</details>
 
 ### Batch restore and delete
 
@@ -97,10 +111,6 @@ Every archivable kind has batch writes taking a list of `ids`.
 | `BatchRestoreFilesystems`, `BatchRestoreNodes`, `BatchRestoreEnvironments`, `BatchRestoreSecrets`, `BatchRestoreSecretProviders`, `BatchRestoreFilesystemProviders`, `BatchRestoreKeyProviders`, `BatchRestoreEncryptionKeys` | **All or nothing, in one transaction.** Ids apply one at a time, in order. Any failure (an unknown id, one that is not archived, a key whose provider is archived, an item whose encryption key is archived) rolls back everything, and the response lists what was restored |
 | `BatchDeleteFilesystems`, `BatchDeleteNodes`, `BatchDeleteEnvironments`, `BatchDeleteSecrets`, `BatchDeleteSecretProviders`, `BatchDeleteFilesystemProviders`, `BatchDeleteKeyProviders`, `BatchDeleteEncryptionKeys`         | **Two-stage, decided per id.** Active ids are archived, already archived ids removed permanently. The Archive page's **Permanently Delete** sends archived ids, so it purges, while the same request from a normal listing archives                                          |
 
-- Every batch write, these and the plain deletes, answers in request order: the records the request names, in the order it names them (an id named twice once, at its first place), then what came along without being named (a folder's or an environment's descendants), in the order they were written. A client can pair the answer with its selection.
-- The single-restore rules apply per id: an encryption key needs its provider active, a name taken in the meantime gets the ` (restored)` suffix, and a restored key initializes on the spot.
-- `BatchRestoreNodes` restores each id with its archived descendants and _skips_ ids that are not archived (where `RestoreNode` would error), so an overlapping selection, such as a file inside a folder listed earlier, is fine.
-
 ```bash
 curl https://cicada.example.com/write/BatchRestoreSecrets \
   --header "Content-Type: application/json" \
@@ -110,6 +120,16 @@ curl https://cicada.example.com/write/BatchRestoreSecrets \
 ```
 
 - Permissions follow the single requests: environments, providers, and encryption keys are admin-only, filesystems and nodes need `filesystem_write`, and secrets need `secret_write` on their environment.
-- Purging takes an admin. A policy writer's single delete of an archived filesystem, file or secret is a `403`, and its batch deletes archive the active ids and leave the archived ones out.
+- Purging takes an admin.
 - The filesystem, node, and secret batches **silently drop** ids a non-admin lacks permission for rather than failing, so check the response for what happened, and the surviving ids may apply in a different order.
+
+<details>
+<summary>Response order, per-id rules and locked trees</summary>
+
+- Every batch write, these and the plain deletes, answers in request order: the records the request names, in the order it names them (an id named twice once, at its first place), then what came along without being named (a folder's or an environment's descendants), in the order they were written. A client can pair the answer with its selection.
+- The single-restore rules apply per id: an encryption key needs its provider active, a name taken in the meantime gets the ` (restored)` suffix, and a restored key initializes on the spot.
+- `BatchRestoreNodes` restores each id with its archived descendants and _skips_ ids that are not archived (where `RestoreNode` would error), so an overlapping selection, such as a file inside a folder listed earlier, is fine.
+- A policy writer's single delete of an archived filesystem, file or secret is a `403`, and its batch deletes archive the active ids and leave the archived ones out.
 - Filesystems sourced from a [filesystem provider](./filesystems.md#filesystem-providers) keep their trees locked, so their nodes can be neither archived nor restored in batch, though already archived ones can still be purged.
+
+</details>

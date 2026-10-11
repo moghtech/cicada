@@ -7,7 +7,7 @@ const quickLinks = [
   { label: "Setup Cicada Core", to: "/docs/setup" },
   { label: "Connect Devices", to: "/docs/setup/connect-devices" },
   { label: "Filesystems", to: "/docs/filesystems" },
-  { label: "Secrets and Environments", to: "/docs/secrets" },
+  { label: "Secrets and Environments", to: "/docs/environments" },
   { label: "Templates", to: "/docs/templates" },
   { label: "Mounting on Devices", to: "/docs/mounts" },
   { label: "Access Control", to: "/docs/access-control" },

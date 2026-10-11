@@ -26,9 +26,6 @@ A cicada path names the filesystem first (name or id), then the file inside it: 
 |---|---|
 | Secret names lowercase to struct fields | `DB_PASSWORD` fills `db_password` |
 | Dots in secret names nest | `DATABASE.ADDRESS`, `DATABASE.USERNAME` and `DATABASE.PASSWORD` fill a `database` struct |
-| A name with an empty segment (or more than 32 segments) cannot nest and is kept whole as one flat, lowercased key | `.dockerconfigjson`, `A..B`, `A.`: reach it with `#[serde(rename = ".dockerconfigjson")]` |
-| A name that is both a value and an object fails the source with an error naming both | `DATABASE` next to `DATABASE.ADDRESS` |
-| Two names equal once lowercased fail the source with an error naming both | `DB` and `db` |
 | Values coerce into the field's type, surrounding whitespace ignored | `PORT=" 8080 "` into a `u16` |
 | Booleans match in any case | `TRUE`, `False` |
 | Comma separated lists become vectors, entries trimmed and empty ones dropped | `HOSTS="a, b,"` gives `["a", "b"]` |
@@ -38,6 +35,17 @@ Every cicada source is taken verbatim: no `${VAR}` or `$(command)` interpolation
 :::
 
 The nesting is the `mogh_config` source's: [`load_env_as`](#in-rust) in Rust stays flat. Secret names may contain dots (Core only refuses what env syntax cannot carry), but tools reading the same environment as a real `.env` file, compose `env_file:` or systemd, do not accept them.
+
+<details>
+<summary>Names that cannot nest, and names that fail the source</summary>
+
+| `mogh_config` env source rule | Example |
+|---|---|
+| A name with an empty segment (or more than 32 segments) cannot nest and is kept whole as one flat, lowercased key | `.dockerconfigjson`, `A..B`, `A.`: reach it with `#[serde(rename = ".dockerconfigjson")]` |
+| A name that is both a value and an object fails the source with an error naming both | `DATABASE` next to `DATABASE.ADDRESS` |
+| Two names equal once lowercased fail the source with an error naming both | `DB` and `db` |
+
+</details>
 
 ## In Rust
 
@@ -75,9 +83,16 @@ let vars = cicada_loader::load_env_vars(vec!["app/prod".into()])?;
 Loads are blocking, process wide, and strict about a refused device:
 
 - Blocking, so under an async runtime they belong in a blocking task; safe to call from several threads, returning `anyhow` errors naming the failing step.
-- The loader brings `cicada_client`'s blocking client (`cicada_client::sync::CicadaClient`, feature `sync`) and not the async one. The client's features are additive, so an application that also calls Cicada through the async `cicada_client::CicadaClient` keeps awaiting it.
 - The first load initializes the loader from the `CICADA_...` environment: key generation, onboarding or recovery, and a key rotation left half done by a previous run.
-- While Core refuses the device itself (disabled, an unknown or expired key), a load fails with what Core answered and Core is asked again 15 seconds later at the earliest, however often the application loads: Core counts every refused request against the device's IP.
+- While Core refuses the device itself (disabled, an unknown or expired key), a load fails with what Core answered.
+
+<details>
+<summary>The bundled blocking client and the 15-second refusal backoff</summary>
+
+- The loader brings `cicada_client`'s blocking client (`cicada_client::sync::CicadaClient`, feature `sync`) and not the async one. The client's features are additive, so an application that also calls Cicada through the async `cicada_client::CicadaClient` keeps awaiting it.
+- While Core refuses the device, Core is asked again 15 seconds later at the earliest, however often the application loads: Core counts every refused request against the device's IP.
+
+</details>
 
 ## Configuration
 
@@ -86,7 +101,7 @@ Everything is configured through environment variables. A variable set but empty
 | Variable | Default | Meaning |
 |---|---|---|
 | `CICADA_CORE_ADDRESS` (alias `CICADA_ADDRESS`) | required | Core's address. Requests are signed for its host, so it has to be Core's `host` or one of its [`extra_hosts`](./setup/advanced.mdx#signed-request-hosts). |
-| `CICADA_PRIVATE_KEY` | `file:/config/keys/cicada.key` | The device's Ed25519 key: a `file:` path (generated when missing, the only kind that can rotate) or an inline key, PKCS#8 (PEM or base64 DER) or exactly 32 raw bytes (a shorter raw value, which anyone could find from the public key, fails the load). The default is not Periphery's `cperiphery.key`, so an application sharing a keys volume with a Periphery is a device of its own. `CICADA_PRIVATE_KEY_FILE=<path>` is the same as `file:<path>`, and wins when both are set, as every `_FILE` variable does. An existing empty key file fails the load rather than standing in for the all-zero key everyone knows. Mount the key directory as a volume so the device persists across restarts. |
+| `CICADA_PRIVATE_KEY` | `file:/config/keys/cicada.key` | The device's Ed25519 key: a `file:` path (generated when missing, the only kind that can rotate) or an inline key, PKCS#8 (PEM or base64 DER) or exactly 32 raw bytes. The default is not Periphery's `cperiphery.key`, so an application sharing a keys volume with a Periphery is a device of its own. `CICADA_PRIVATE_KEY_FILE=<path>` is the same as `file:<path>`, and wins when both are set, as every `_FILE` variable does. Mount the key directory as a volume so the device persists across restarts. |
 | `CICADA_ONBOARDING_KEY` / `_FILE` | none | The [onboarding key](./setup/connect-devices.mdx#create-an-onboarding-key) to register with when Core does not know the device, or a file holding it (the file wins when both are set). |
 | `CICADA_DEVICE_NAME` | none | The device name to onboard as. |
 | `CICADA_DEVICE_CIDR_WHITELIST` | none | Source ip whitelist to onboard with, comma separated; empty inherits the onboarding key's. |
@@ -100,6 +115,14 @@ Everything is configured through environment variables. A variable set but empty
 | `CICADA_WS_SILENCE_TIMEOUT_SECS` / `CICADA_WS_RECONNECT_MAX_BACKOFF_SECS` | `50` / `300` | Websocket liveness and reconnection, as for Periphery. |
 | `CICADA_CORE_TLS_INSECURE_SKIP_VERIFY` | `false` | Skip TLS certificate validation of Core. Testing only: Core is then not authenticated at all. |
 | `CICADA_CORE_CONNECT_TIMEOUT_SECS` / `CICADA_CORE_REQUEST_TIMEOUT_SECS` | `5` / `10` | Request timeouts. |
+
+<details>
+<summary>Private key values that fail the load</summary>
+
+- A raw `CICADA_PRIVATE_KEY` shorter than 32 bytes, which anyone could find from the public key, fails the load.
+- An existing empty key file fails the load rather than standing in for the all-zero key everyone knows.
+
+</details>
 
 ## Background
 

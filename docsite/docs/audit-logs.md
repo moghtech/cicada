@@ -40,13 +40,20 @@ Saving a [trusted issuer](./setup/advanced.mdx#workload-identity) brings the use
 
 ### Logins
 
-Logins are recorded as `Login` operations, one per session or token granted: a password login (`LoginLocalUser`, or the request completing its second factor, `CompleteTotpLogin` / `CompletePasskeyLogin`), a login through a provider (`ExternalLoginCallback`, or the request completing its second factor), the token exchanges of users and workloads (`TokenExchange`, or `VaultJwtLogin` over the Vault API), and the Vault API's AppRole login minting an [API token](./ecosystem/api.md#short-lived-api-tokens) from an API key (`VaultAppRoleLogin`). Its token's `renew-self` and `revoke-self` are recorded like the native `RenewApiToken` and `RevokeApiToken`, as an `Update` and a `Delete` of the token (`VaultRenewApiToken`, `VaultRevokeApiToken`).
+Logins are recorded as `Login` operations, one per session or token granted: a password login (`LoginLocalUser`, or the request completing its second factor, `CompleteTotpLogin` / `CompletePasskeyLogin`), a login through a provider (`ExternalLoginCallback`, or the request completing its second factor), the token exchanges of users and workloads (`TokenExchange`, or `VaultJwtLogin` over the Vault API), and the Vault API's AppRole login minting an [API token](./ecosystem/api.md#short-lived-api-tokens) from an API key (`VaultAppRoleLogin`).
 
 - The user who logged in is the actor, so a user's page lists their logins.
 - The target is the [login provider](./setup/advanced.mdx#stored-login-providers) or [trusted issuer](./setup/advanced.mdx#workload-identity) the login came through, so their pages list the logins through them, and for an AppRole login the API key. A password login has no target.
-- A provider or issuer from the Core config has no id, so its logins are recorded by name, which the `target_names` filter finds.
 - Each login records when the credential it issued expires (`login_expires_at`). The Login page and the provider and issuer page sections show it as an **Expires** column, with past expiries dimmed.
 - Disabling the user (or a workload's rule or issuer) cuts a credential off earlier than its stamp.
+
+<details>
+<summary>Logins through config providers, and Vault token renewals</summary>
+
+- A provider or issuer from the Core config has no id, so its logins are recorded by name, which the `target_names` filter finds.
+- An AppRole token's `renew-self` and `revoke-self` are recorded like the native `RenewApiToken` and `RevokeApiToken`, as an `Update` and a `Delete` of the token (`VaultRenewApiToken`, `VaultRevokeApiToken`).
+
+</details>
 
 ### Record fields
 
@@ -56,16 +63,18 @@ Each record carries the following fields.
 |---|---|
 | **Operation** | `Read`, the kind of write (`Create`, `Update`, `Archive` or `Delete`), or `Login`. The two-stage delete is reflected honestly: a delete that archived an active resource records as `Archive`, only permanent removal as `Delete`. |
 | **Method** | The request, eg. `CreateSecret`, `VaultKvRead` or `CreateApiKey`. |
-| **Actor** | The user, device, onboarding key, or recovery key (named after the device it recovers) that made the request, with its name snapshotted at request time, so records outlive the actor and survive renames. Workload identity users appear by their `workload-…` name. Core's own work outside any request has the actor `Core` (kind `System`), which no client can authenticate as: the startup sync of workload users (`SyncWorkloadUsers`), the creation of a new install's [first encryption key](./encryption.md#the-first-key) (a `Create` targeting the key, `CreateFirstEncryptionKey`) and of its [init admin](./setup/advanced.mdx#registration) from the config (a `Create` targeting the user, `CreateInitAdmin`). |
+| **Actor** | The user, device, onboarding key, or recovery key (named after the device it recovers) that made the request, with its name snapshotted at request time, so records outlive the actor and survive renames. Workload identity users appear by their `workload-…` name. Core's own work outside any request has the actor `Core` (kind `System`), which no client can authenticate as. |
 | **IP** | The client IP the request came from, the same address the [source IP whitelists](./access-control.md#source-ip-whitelists) check. Behind a reverse proxy that is the forwarded client address, provided the proxy is trusted (see [Client IP and trusted proxies](./setup/advanced.mdx#client-ip-and-trusted-proxies)), otherwise every record shows the proxy's address. Requests a device tunnels over its websocket carry the IP the connection was opened from. `Core` records `0.0.0.0`, which the UI shows as `-`. |
 | **Target** | The resource addressed, by id and a name snapshot, taken before a delete removes the row, so a deleted user or provider still reads by name. Requests addressing several resources (batch deletes and restores) produce one record each. |
 | **Environments** | On secret records, the environment the secret belongs to. On interpolated file reads, the environments interpolated into the contents in the order applied (later ones win on collisions), the ancestors they inherit included. Each carries a name snapshot and the id it resolved to. |
 | **Count** | The number of identical requests the record covers, see [Read dedupe](#read-dedupe). Writes and failed requests always count `1`. |
-| **login_expires_at** | On `Login` records, when the credential issued expires: the session JWT's TTL, or a workload exchange's rule TTL capped at it, stamped at grant time. For a login through a login provider it is estimated at the provider's callback: the UI redeems the login for its JWT up to 2 minutes later, which then expires that much later. Null on every other operation. |
+| **login_expires_at** | On `Login` records, when the credential issued expires: the session JWT's TTL, or a workload exchange's rule TTL capped at it, stamped at grant time. Null on every other operation. |
 
 <details>
-<summary>Name snapshots, targets and environments in detail</summary>
+<summary>Name snapshots, targets, environments, Core's own records and login expiry estimates</summary>
 
+- `Core` (kind `System`) is the actor of the startup sync of workload users (`SyncWorkloadUsers`), the creation of a new install's [first encryption key](./encryption.md#the-first-key) (a `Create` targeting the key, `CreateFirstEncryptionKey`) and of its [init admin](./setup/advanced.mdx#registration) from the config (a `Create` targeting the user, `CreateInitAdmin`).
+- For a login through a login provider, `login_expires_at` is estimated at the provider's callback: the UI redeems the login for its JWT up to 2 minutes later, which then expires that much later.
 - A name snapshot is stored whole up to 1024 bytes, which fits every name the API accepts. A longer one, such as a very deep environment path or an over-long name in a failed request, is cut to 1024 bytes: its beginning, then `…` and 16 hex characters of the full name's SHA-256, so two long names that share their beginning stay apart. The exact `target_names` filter and term search see the cut name.
 - File reads and writes always target the individual file, however the request referenced it (id, inode, parent + name, or path), and carry the owning filesystem, so filtering by a filesystem surfaces its files too.
 - The folder pair is the exception: `GetFilesystemFiles`, which returns every file under a folder, is one record targeting the filesystem, and `SyncFilesystemFiles` records an `Update` of the filesystem besides one record for each file it created, changed or deleted.
@@ -94,8 +103,13 @@ Records are kept **90 days** by default, then pruned by a background task. `0` k
 audit_log_retention_days = 90 # CICADA_AUDIT_LOG_RETENTION_DAYS
 ```
 
+<details>
+<summary>Pruning schedule, batch size and deduped records</summary>
+
 - The task runs once at startup and then hourly, deleting in batches of 10,000 rows (oldest first, over the `created_at` index), so a large backlog never holds a long lock on the table every request writes to. Each pass logs its total.
 - Deduped records age out by `created_at`, the first read in their window, like every other row, and a repeat read after that opens a fresh one.
+
+</details>
 
 ## Viewing the trail
 

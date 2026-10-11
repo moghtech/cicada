@@ -149,7 +149,7 @@ The docs build is worth running before touching [docsite/](#docsite-development)
 
 ## Releasing
 
-Core reads its own configuration through [`mogh_config`](https://crates.io/crates/mogh_config) with its `cicada` feature (the `cicada://` config paths), and that feature depends on the **published** `cicada_loader`, which depends on the published `cicada_client`. Periphery's manifest leaves the feature out (its configuration never comes from Cicada), but a workspace build unifies Core's feature into the one `mogh_config` both binaries link, so Periphery refuses a `cicada:` source itself; the release images build each binary on its own, so Periphery's carries no loader. The workspace's `[patch.crates-io]` points both at their local copies (`lib/loader`, `client/rs`), but cargo applies a patch only while the local version still satisfies `mogh_config`'s requirement. A new version of the client and the loader is released in this order:
+Core reads its own configuration through [`mogh_config`](https://crates.io/crates/mogh_config) with its `cicada` feature (the `cicada://` config paths), and that feature depends on the **published** `cicada_loader`, which depends on the published `cicada_client`. The workspace's `[patch.crates-io]` points both at their local copies (`lib/loader`, `client/rs`), but cargo applies a patch only while the local version still satisfies `mogh_config`'s requirement. A new version of the client and the loader is released in this order:
 
 | Step | Release | Because |
 |---|---|---|
@@ -158,10 +158,17 @@ Core reads its own configuration through [`mogh_config`](https://crates.io/crate
 | 3 | `mogh_config`, requiring the new `cicada_loader` | A loader minor (`0.x`) version is a `mogh_config` major release |
 | 4 | The workspace: the `cicada_client` and `mogh_config` requirements in the root `Cargo.toml` | `mogh_config`'s loader is the local one again |
 
-- Until step 4, a workspace whose `client/rs` and `lib/loader` already carry the new version builds `mogh_config` with the previous **published** loader and client, next to the local client: the `cicada://` config source inside Core runs the old client code. The only sign is cargo's warning that the patch "was not used in the crate graph".
 - After step 4, `cargo tree -i cicada_loader` shows the one local copy (`lib/loader`) under `mogh_config`, and `Cargo.lock` lists `cicada_client` and `cicada_loader` once each, with no `source =` line.
 - `client/rs`, `lib/loader` and the TypeScript client (`client/ts`, released to npm) carry one version: `cargo test -p cicada_client --test versions` fails while they differ.
 - The client's features are additive, and each user enables its own: the loader, and with it `mogh_config`'s `cicada` feature, only `device`, which brings the blocking client and not the async one. Before releasing the client, test the feature sets its users build: `cargo test -p cicada_client` (the async client), with `--no-default-features --features sync`, with `--features device`, and with `--all-features`.
+
+<details>
+<summary>The workspace before step 4, and Periphery's unified feature</summary>
+
+- Until step 4, a workspace whose `client/rs` and `lib/loader` already carry the new version builds `mogh_config` with the previous **published** loader and client, next to the local client: the `cicada://` config source inside Core runs the old client code. The only sign is cargo's warning that the patch "was not used in the crate graph".
+- Periphery's manifest leaves the feature out (its configuration never comes from Cicada), but a workspace build unifies Core's feature into the one `mogh_config` both binaries link, so Periphery refuses a `cicada:` source itself; the release images build each binary on its own, so Periphery's carries no loader.
+
+</details>
 
 ### The UI's release date
 
