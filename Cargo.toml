@@ -103,11 +103,6 @@ ulid = "3.0.0"
 [patch.crates-io]
 cicada_client = { path = "client/rs" }
 cicada_loader = { path = "lib/loader" }
-# Unpublished: mogh_env_parser 1.0.0 (the env file grammar split out
-# of mogh_config, shared with cicada_loader) and mogh_config 4.1.0
-# which uses it. Remove once both are on crates.io.
-mogh_env_parser = { path = "../lib/crates/env_parser" }
-mogh_config = { path = "../lib/crates/config" }
 
 [profile.release]
 strip = "debuginfo"
