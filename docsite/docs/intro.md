@@ -6,7 +6,7 @@ slug: /intro
 
 Cicada is an application for managing encrypted secrets and configuration files, and delivering them to your servers, services, and containers.
 
-- [**Secret store and connector**](./secrets.md): Put secrets in environments like `app1/dev` and `app1/prod`. Connect environments with [external stores](./secrets.md#secret-providers) (Vault / OpenBao, OpenStack Barbican, another Cicada Core).
+- [**Secret store and connector**](./environments.md): Put secrets in environments like `app1/dev` and `app1/prod`. Connect environments with [external stores](./environments.md#secret-providers) (Vault / OpenBao, OpenStack Barbican, another Cicada Core).
 - [**Files and Templates**](./filesystems.md): Manage virtual folders and files locally, or [sync](./filesystems.md#filesystem-providers) them from git. Reference secrets inline (`[[SECRET_NAME]]`) and Cicada interpolates them into the delivered files.
 - [**Checkpoint and roll back**](./checkpoints.md): Version history for files and secrets via checkpoints. Deletes archive rather than destroy.
 - [**Encrypt everything at rest**](./encryption.md): Manage encryption keys held in memory, on disk, or anchored to an external KMS (OVHcloud KMS, OpenStack Barbican, Vault / OpenBao, or another Cicada Core).

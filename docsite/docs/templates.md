@@ -1,6 +1,6 @@
 # Templates
 
-Any file in a [filesystem](./filesystems.md) can reference [secrets](./secrets.md) by name. On delivery the references are **interpolated**, resolved by Core from the environments selected on the [mount](./mounts.md) as Periphery fetches the file. The stored file keeps only the reference, and the resolved value exists solely in device memory.
+Any file in a [filesystem](./filesystems.md) can reference [secrets](./environments.md) by name. On delivery the references are **interpolated**, resolved by Core from the environments selected on the [mount](./mounts.md) as Periphery fetches the file. The stored file keeps only the reference, and the resolved value exists solely in device memory.
 
 ```yaml
 database:
@@ -44,7 +44,7 @@ Set `Disabled` when a file should be delivered byte-for-byte as stored. Files [r
 
 ## Which secrets are available
 
-Interpolation resolves against the secret environments selected on the mount with `env=`. Each is first expanded to its ancestors (a child [inherits](./secrets.md#environments) its parents), then they apply in order, the later one winning on name collisions. So `env=app/prod` resolves `app/prod` over `app`, and a child wins over its ancestors even when one is listed after it (see [Layering several environments](./secrets.md#layering-several-environments)).
+Interpolation resolves against the secret environments selected on the mount with `env=`. Each is first expanded to its ancestors (a child [inherits](./environments.md#environments) its parents), then they apply in order, the later one winning on name collisions. So `env=app/prod` resolves `app/prod` over `app`, and a child wins over its ancestors even when one is listed after it (see [Layering several environments](./environments.md#layering-several-environments)).
 
 ```toml
 filesystems = ["app|env=app/prod"]

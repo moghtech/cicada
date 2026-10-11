@@ -1,6 +1,6 @@
 # Access Control
 
-Cicada has a granular access control model to provide clients access only to intended data and capabilities. **Users** and **devices** are assigned **groups**. For basic permissioning, group members implicitly can read the environment and filesystem with exactly the same name ([implied access](#implied-access)). **Policies** are used for more complex rules, these can grant groups read / write access on any number of [environments](./secrets.md) and [filesystems](./filesystems.md).
+Cicada has a granular access control model to provide clients access only to intended data and capabilities. **Users** and **devices** are assigned **groups**. For basic permissioning, group members implicitly can read the environment and filesystem with exactly the same name ([implied access](#implied-access)). **Policies** are used for more complex rules, these can grant groups read / write access on any number of [environments](./environments.md) and [filesystems](./filesystems.md).
 
 ```mermaid
 flowchart LR
@@ -99,7 +99,7 @@ Some fields point Core at its own disk. Setting or changing one takes a **super 
 | Field | On which resource | What Core does with the file |
 |---|---|---|
 | `path` | A Disk [encryption key](./encryption.md#disk-keys) | Reads the key file, and writes it when creating the key finds none there. Since a Disk key requires its path, only a super admin can create one |
-| `token_path` | [Secret providers](./secrets.md#secret-providers), [key providers](./encryption.md#key-providers), [filesystem providers](./filesystems.md#filesystem-providers) | Sends its contents to the provider's endpoint: as the Vault token header, in the Barbican authentication request, as the git password, or, for a [Cicada provider](#remote-cicada-identities) with an API key, as the API secret to the remote Core's `CreateApiToken` |
+| `token_path` | [Secret providers](./environments.md#secret-providers), [key providers](./encryption.md#key-providers), [filesystem providers](./filesystems.md#filesystem-providers) | Sends its contents to the provider's endpoint: as the Vault token header, in the Barbican authentication request, as the git password, or, for a [Cicada provider](#remote-cicada-identities) with an API key, as the API secret to the remote Core's `CreateApiToken` |
 | `token_path` | A Cicada provider with a signing key | Signs with the file's key and never sends it. Core checks the file against the provider's auth mode first (an API secret has to look like `S_…_S`), so it never sends a private key as a secret |
 | `certificate_path` / `certificate_key_path` | An OVH KMS [key provider](./encryption.md#key-providers) | Presents them as the mTLS client certificate and key to the KMS |
 | `endpoint` that is not an `https://` URL (a local path, a `file://` URL) | A git filesystem provider | Git clones straight off the Core host |
@@ -119,7 +119,7 @@ Clearing a path needs no super admin, since Core then reads nothing, and neither
 
 ### Changing a provider's endpoint
 
-A provider sends its stored credential to its endpoint, so an admin allowed to edit a provider could otherwise point it at a server of their own and collect a credential they were never given. Core therefore never sends a stored credential to a new endpoint: an update changing the `endpoint` of a [secret](./secrets.md#secret-providers), [key](./encryption.md#key-providers) or [filesystem](./filesystems.md#filesystem-providers) provider, or a Barbican provider's `auth_endpoint` (secret and key providers alike, since the application credential secret is sent to Keystone there), is refused with `400` unless the same request supplies the credential again, or drops it.
+A provider sends its stored credential to its endpoint, so an admin allowed to edit a provider could otherwise point it at a server of their own and collect a credential they were never given. Core therefore never sends a stored credential to a new endpoint: an update changing the `endpoint` of a [secret](./environments.md#secret-providers), [key](./encryption.md#key-providers) or [filesystem](./filesystems.md#filesystem-providers) provider, or a Barbican provider's `auth_endpoint` (secret and key providers alike, since the application credential secret is sent to Keystone there), is refused with `400` unless the same request supplies the credential again, or drops it.
 
 | Way | Who may use it | What the request carries |
 |---|---|---|
@@ -136,7 +136,7 @@ A provider sends its stored credential to its endpoint, so an admin allowed to e
 <summary>OVH KMS parts and Cicada credential_id</summary>
 
 - On an OVH KMS provider the parts sent replace the stored credential when the endpoint moves, so a token sent alone drops a stored certificate, and the other way round. Without an endpoint change, a partial update keeps the stored part instead.
-- A [Cicada](./secrets.md#cicada-secrets) provider, secret, filesystem and [key provider](./encryption.md#cicada-keys) alike, always holds a credential, so its endpoint never moves without the credential sent again, and dropping it is refused.
+- A [Cicada](./environments.md#cicada-secrets) provider, secret, filesystem and [key provider](./encryption.md#cicada-keys) alike, always holds a credential, so its endpoint never moves without the credential sent again, and dropping it is refused.
 - Its `credential_id`, the remote API key that also chooses the auth mode, follows the endpoint's rule. Changing it, to another key or to the other mode (setting it on a signing key provider, clearing it with `""` on an API key provider), is refused with `400` unless the same request supplies the credential again, inline or as a super admin's `token_path`, since the stored credential belongs to the old key or mode. Sending the stored value back is no change.
 - A Cicada provider whose endpoint, credential or `credential_id` changes is verified against the remote before the update is stored.
 - An update storing a new credential is refused with `409` when another update changed the `credential_id` meanwhile, since the credential was checked against the previous one.
@@ -145,7 +145,7 @@ A provider sends its stored credential to its endpoint, so an admin allowed to e
 
 ### Remote Cicada identities
 
-A [Cicada secret provider](./secrets.md#cicada-secrets), [filesystem provider](./filesystems.md#cicada-filesystems) or [key provider](./encryption.md#cicada-keys) acts on the remote Core as one of that Core's users, with exactly that user's grants there. Give it a user of its own, able to read what this Core sources and nothing else.
+A [Cicada secret provider](./environments.md#cicada-secrets), [filesystem provider](./filesystems.md#cicada-filesystems) or [key provider](./encryption.md#cicada-keys) acts on the remote Core as one of that Core's users, with exactly that user's grants there. Give it a user of its own, able to read what this Core sources and nothing else.
 
 1. **On the remote, create a dedicated user without admin**, in a group of its own, with a policy granting read only (no `secret_write` or `filesystem_write`) on the environments mapped from here (a grant covers what they inherit, so their ancestors' values come along), the filesystems sourced from here, and for a [rendered](./filesystems.md#raw-or-rendered-contents) source the environments it lists. A user needing only one environment, say `app/prod`, can be in the group `app/prod` instead, which reads it with no policy ([implied access](#implied-access)). Admins bypass policies, so a provider acting as one could read everything on the remote, and Core logs a warning when it finds one. A user serving a [key provider](./encryption.md#cicada-keys) needs no policy at all: the remote key's [`kms` flag](./encryption.md#serving-as-a-kms) is itself the grant.
 2. **Pin both to this Core's egress IPs**: set the user's [source IP whitelist](#source-ip-whitelists), and give the key below the same list.
@@ -187,7 +187,7 @@ resource "cicada_secret_provider" "upstream" {
 | Auth | Depends on |
 |---|---|
 | API key | No clocks, but its secret travels to the remote about once an hour to mint a token, and the token with every request |
-| Signing key | Nothing reusable travels, but the remote must be configured with the provider's address (its `host`, or one of its `extra_hosts`), both Cores' clocks must be within the remote's tolerance, and no proxy may rewrite paths or retry requests (see [Cicada secrets](./secrets.md#cicada-secrets)) |
+| Signing key | Nothing reusable travels, but the remote must be configured with the provider's address (its `host`, or one of its `extra_hosts`), both Cores' clocks must be within the remote's tolerance, and no proxy may rewrite paths or retry requests (see [Cicada secrets](./environments.md#cicada-secrets)) |
 
 Keys expire (the profile page offers 90 days by default), so rotate before they do: create the new key, update the provider's `credential_id` and credential in one request, then delete the old key on the remote, which also cuts off the tokens minted from it.
 
@@ -355,7 +355,7 @@ Environment and filesystem records tell each client what it holds: an environmen
 
 ### Grants and the environment tree
 
-Environments form a [tree](./secrets.md#environments), and grants, implied ones included, flow *up* it, never down. `all_environments` covers every environment at any depth.
+Environments form a [tree](./environments.md#environments), and grants, implied ones included, flow *up* it, never down. `all_environments` covers every environment at any depth.
 
 | Grant | Sees |
 |---|---|
@@ -382,7 +382,7 @@ Everything *not* covered by policies is admin-only, meaning users, devices, poli
 | [Checkpoint history](./checkpoints.md#reading-checkpoints) | **Users** granted the file's filesystem or the secret's environment | `ListCheckpoints`, `GetCheckpointInfo` and `GetCheckpoint` on that file or secret. Devices get a `403`, even on a grant |
 | [Archived resources](./checkpoints.md#archive) by id | Admins | Archived files, secrets, providers and encryption keys, the files of an archived filesystem, the secrets and secret mappings of an archived environment, and their checkpoints, as well as a soft-deleted secret's versions and metadata over the [Vault API](./ecosystem/vault-api.md#versions-delete-undelete-destroy). Everyone else gets the `404` of a missing resource, granted or not, while the [Archive page](./checkpoints.md#the-archive-page) still lists what they are granted |
 | Instance metadata (encryption keys, key providers, secret providers, filesystem providers) | Any **user** | Identity and status only, enough to list it and resolve names for a filesystem's key selector or a mapping's provider link. Connection config (endpoints, credential references, key file paths) comes back blank |
-| [Secret mappings](./secrets.md) | Users granted the environment | Mappings follow their environment: a user sees the mappings of the environments they are granted, and those of an archived environment are listed to admins only |
+| [Secret mappings](./environments.md) | Users granted the environment | Mappings follow their environment: a user sees the mappings of the environments they are granted, and those of an archived environment are listed to admins only |
 | Rendered content | Devices (Periphery) | Interpolated files, environment files, change fingerprints. Never provider topology, secret inventories, checkpoint history, usernames or groups, which are user-only; devices and onboarding keys read no instance metadata at all |
 | A *granted* sourced filesystem's record | Anyone granted that filesystem | Its repo link (provider endpoint + repo path, or the remote Cicada filesystem's page): metadata of an entity the client was explicitly granted, never a credential |
 

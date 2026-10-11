@@ -1,16 +1,31 @@
 # Connect Devices
 
-A **device** is any machine running the Cicada **Periphery** agent. It authenticates to Core by signing its requests with an Ed25519 key pair, mounts the [filesystems](../mounts.md) you configure, and keeps them synced.
+A **device** is an application or machine loading configuration from Cicada Core. They authenticate to Core by signing requests with an Ed25519 key pair.
+
+While integrated applications can [load directly from Cicada Core](../application-loader.md), others can use the **Cicada Periphery** agent to deliver configuration to applicaitons.
+It does so by mounting the [environments](../environments.md) and [filesystems](../mounts.md) to tmpfs, with applications loading as normal through the filesystem.
+For more information, see [Mounting on Devices](../mounts.md).
+
+Both kinds of devices can connect to Cicada Core through the onboarding flow, as described below.
 
 ## Create an onboarding key
 
-Rather than registering every device by hand, create an **onboarding key** on the UI's Onboarding Keys page (admin only). Devices presenting it register themselves on first start.
+Create an **onboarding key** on the UI's Onboarding Keys page (admin only), add **groups** to the key for immediate access, and configure the returned onboarding key in the application or cperiphery environment.
+Devices presenting it register themselves on first start.
 
-- The key is shown **once** at creation. Save it then.
-- Devices onboarded with the key take the key's **groups**, which is what ties them to [policies](../access-control.md#policies) and to the environment and filesystem named like each group ([implied access](../access-control.md#implied-access)): set the groups on the key and every device it onboards comes up with the right access.
+```sh
+# These variables are only needed on first start.
+# Once onboarding is complete, they can be removed from the environment.
+CICADA_ONBOARDING_KEY="O_..._O"
+CICADA_DEVICE_NAME="my-device"
+```
+
+### Details
+
+- The key is only shown **once** at creation. Make sure to save it.
+- Devices onboarded with the key inherit the key's **groups**, granting them immediate access through [policies](../access-control.md#policies) and [implied access](../access-control.md#implied-access).
 - Keys take an expiry (1 day, 7 days, 30 days, or never), can be restricted to [source IPs](../access-control.md#source-ip-whitelists), and can be disabled or deleted at any time. They are reusable until then, and can only ever register devices.
-- A key can set a **device key max age**, which every device it onboards gets, so their keys [expire](#key-expiry) unless rotated.
-- Instead of generating one, the dialog takes a **pre-existing key**, such as one already deployed to machines: an Ed25519 private key as PKCS#8 (base64 DER or PEM, as `openssl genpkey -algorithm ed25519` writes it), or exactly 32 raw bytes, like the generated `O_..._O` keys. Raw bytes are the private key itself (the 32 byte seed), without any key derivation, so only a random value is safe: a chosen phrase can be brute forced from the public key. Anything else is refused with `400`, naming the forms Core takes: a shorter value (it would be zero padded into the seed, so `prod` would be a key anyone can guess), a longer one that is no PKCS#8 key, or a value that reads as the path of a key file (`/run/secrets/onboarding`, `file:...`), which Core never reads.
+- A key can set a **device key max age**, which every device it onboards gets, so the onboarded device keys subsequently [expire](#key-expiry) unless rotated.
 
 The same key in [Terraform](../ecosystem/terraform.md):
 
@@ -56,31 +71,32 @@ If Cicada Core is behind a certificate from your own CA, mount the root certific
 
 Set the environment in the compose file. Every variable here is also a field of the [config file](#run-the-binary-directly).
 
-| Variable | Meaning |
-|---|---|
-| `CICADA_CORE_ADDRESS` | Core's address, reachable from the device. `CICADA_ADDRESS` is an accepted alias, matching the clients and the [Terraform provider](../ecosystem/terraform.md); when both are set the canonical one wins and Periphery warns. |
-| `CICADA_ONBOARDING_KEY` | The [onboarding key](#create-an-onboarding-key). To keep it out of the compose file, point `CICADA_ONBOARDING_KEY_FILE` at a path instead, which pairs naturally with docker secrets or a mounted Kubernetes secret. |
-| `CICADA_DEVICE_NAME` | The device's name, unique. |
-| `CICADA_FILESYSTEMS` | The filesystem [mount specs](../mounts.md), separated by `;` or newlines. |
-| `CICADA_ENVIRONMENTS` | [Environment file mounts](../mounts.md#environment-file-mounts), separated the same way. |
-| `CICADA_DEVICE_CIDR_WHITELIST` | Comma separated CIDR ranges / IPs. Registers the device with its own [source IP whitelist](../access-control.md#source-ip-whitelists), inheriting the onboarding key's when empty. |
-| `CICADA_HOOKS`, `CICADA_DOCKER_HOST` | [Change hooks](../mounts.md#change-hooks) for the containers reading the mounts. `docker=` actions need the Docker socket bound into the container, or `CICADA_DOCKER_HOST` pointing at a socket proxy. |
-| `CICADA_RECOVERY_KEY` | A single-use [recovery key](#recovery-keys), with a `_FILE` form too. |
-| `CICADA_PRIVATE_KEY_FILE` | Another path for the device key's file than the images' `/config/keys/cperiphery.key`. The key is generated there on first start and rewritten there by [key rotation](#key-rotation), the same as `CICADA_PRIVATE_KEY=file:<path>`. |
-| `CICADA_AUTO_SHUTDOWN` | Take Periphery down once every mount is ready, see [Auto Shutdown](#auto-shutdown). |
+| Variable                             | Meaning                                                                                                                                                                                                                              |
+| ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `CICADA_CORE_ADDRESS`                | Core's address, reachable from the device. `CICADA_ADDRESS` is an accepted alias, matching the clients and the [Terraform provider](../ecosystem/terraform.md); when both are set the canonical one wins and Periphery warns.        |
+| `CICADA_ONBOARDING_KEY`              | The [onboarding key](#create-an-onboarding-key). To keep it out of the compose file, point `CICADA_ONBOARDING_KEY_FILE` at a path instead, which pairs naturally with docker secrets or a mounted Kubernetes secret.                 |
+| `CICADA_DEVICE_NAME`                 | The device's name, unique.                                                                                                                                                                                                           |
+| `CICADA_FILESYSTEMS`                 | The filesystem [mount specs](../mounts.md), separated by `;` or newlines.                                                                                                                                                            |
+| `CICADA_ENVIRONMENTS`                | [Environment file mounts](../mounts.md#environment-file-mounts), separated the same way.                                                                                                                                             |
+| `CICADA_DEVICE_CIDR_WHITELIST`       | Comma separated CIDR ranges / IPs. Registers the device with its own [source IP whitelist](../access-control.md#source-ip-whitelists), inheriting the onboarding key's when empty.                                                   |
+| `CICADA_HOOKS`, `CICADA_DOCKER_HOST` | [Change hooks](../mounts.md#change-hooks) for the containers reading the mounts. `docker=` actions need the Docker socket bound into the container, or `CICADA_DOCKER_HOST` pointing at a socket proxy.                              |
+| `CICADA_RECOVERY_KEY`                | A single-use [recovery key](#recovery-keys), with a `_FILE` form too.                                                                                                                                                                |
+| `CICADA_PRIVATE_KEY_FILE`            | Another path for the device key's file than the images' `/config/keys/cperiphery.key`. The key is generated there on first start and rewritten there by [key rotation](#key-rotation), the same as `CICADA_PRIVATE_KEY=file:<path>`. |
+| `CICADA_AUTO_SHUTDOWN`               | Take Periphery down once every mount is ready, see [Auto Shutdown](#auto-shutdown).                                                                                                                                                  |
 
 Every variable also has a `_FILE` form, the path of a file holding its value (a docker secret, a mounted Kubernetes secret). When both a variable and its `_FILE` form are set, the `_FILE` form wins: Periphery reads the file, or for the private key uses it as the key file. A variable set blank counts as unset, and the other rules of [configuration sources](./advanced.mdx#configuration-sources) apply.
 
 ### Onboarding first start
 
-On first start, Periphery generates its private key (persisted in the `keys` volume), registers with the onboarding key, and opens its websocket. Once the device exists the onboarding key is no longer needed, and the device authenticates with its own key pair.
+On first start, Periphery generates its private key (persisted in the `keys` volume), registers with the onboarding key, and opens its websocket.
+Once the device exists the onboarding key is no longer needed, and the device authenticates with its own key pair.
+The same flow also applies for any applications using the [direct loader](../application-loader.md).
 
 :::note
 Onboarding needs both a `CICADA_ONBOARDING_KEY` and a `CICADA_DEVICE_NAME` set. Without them, Periphery logs that it cannot authenticate and retries. Neither are required or used again after onboarding.
 :::
 
-
-#### Onboarding sequence diagram
+#### Onboarding flow
 
 ```mermaid
 sequenceDiagram
@@ -91,29 +107,20 @@ sequenceDiagram
     C-->>P: 401, unknown device
     P->>C: CreateDevice, signed with the onboarding key
     C-->>P: device registered with the key's groups
-    P->>C: websocket, signed with the device key
-    C-->>P: full sync, then pushed changes
+    P->>C: connect to websocket, signed with the device key
+    C-->>P: initial full sync, afterwards pushes changes
 ```
 
-### Core's address {#cores-address}
+### Core address and signature auth  {#cores-address}
 
-Periphery signs each request including its Core address (`CICADA_CORE_ADDRESS`), and Core accepts a signed request only for an address it is configured with. Make sure it matches the Core configuration `host` (`CICADA_HOST`) or one of its `extra_hosts` (`CICADA_EXTRA_HOSTS`) in order to authenticate.
-
-:::info
-When devices reach Core at another address than regular users do, such as a docker service name or an internal IP, list that address in Core's `extra_hosts`. See [Signed request hosts](./advanced.mdx#signed-request-hosts).
-:::
-
-Otherwise Core answers `401` naming the reason, and Periphery keeps retrying while it logs:
-
-```text
-Cicada Core is not configured with the address this device reaches it at (core_address): add the address to Core's extra_hosts (CICADA_EXTRA_HOSTS), or use the address in Core's host
-```
-
-No key gets through, so nothing is registered and no recovery key is used up.
+Periphery signs each request specifically for its Core address (`CICADA_CORE_ADDRESS`), and Core accepts a signed request only for valid addresses.
+Make sure the address matches the Core configuration `host` (`CICADA_HOST`), or one of its `extra_hosts` (`CICADA_EXTRA_HOSTS`) in order to authenticate.
+See [signed request hosts](./advanced.mdx#signed-request-hosts) for more information.
 
 ### Healthcheck
 
-The Periphery images ship a built-in healthcheck. The container reports healthy once **every** configured mount (tmpfs and [environment file](../mounts.md#environment-file-mounts)) has completed its first successful sync. Point dependent containers at it so they start only once their config files exist.
+The Periphery images ship a built-in healthcheck. The container reports healthy once **every** configured mount has completed its first successful sync.
+Services should add a `depends_on` so they start only once their config files exist.
 
 ```yaml
 services:
@@ -123,9 +130,12 @@ services:
         condition: service_healthy
 ```
 
-- The check tests a ready marker on a container-local path (`CICADA_READY_MARKER=/run/cperiphery/ready`), not under the shared mount root, so several Periphery containers bound to the same `/run/cicada` each report their own state.
-- With `read_only: true`, give that path a writable tmpfs (`tmpfs: [/run/cperiphery]`).
-- Core connectivity is deliberately not part of it: mounts keep serving their last-synced contents through an outage, and device liveness is visible in the UI.
+- The check tests a ready marker on a container-local path (`CICADA_READY_MARKER=/run/cperiphery/ready`).
+- Core connectivity is not part of the health check. Mounts keep their last-synced contents through temporary connection issues. Device liveness is always visible in the UI.
+
+:::info
+Services with `read_only: true` need to give that path a writable tmpfs for the ready marker (`tmpfs: [/run/cperiphery]`).
+:::
 
 ### Auto Shutdown
 
@@ -184,13 +194,13 @@ Bind mounting a FUSE mount into a container is fragile: a Periphery restart recr
 
 Devices appear on the UI's Devices page. Disabling one instantly cuts off all file access and closes its live connection, and its groups can be edited to change what it is [granted](../access-control.md#groups). A deleted device must re-onboard before connecting again. Keep the device's clock synchronized (NTP), since every signed request carries a timestamp.
 
-| Core's answer | Meaning | Periphery does |
-|---|---|---|
-| `401`, unknown device | Deleted, or never registered | Onboards with its onboarding key |
-| `403`, device disabled | An admin disabled it | Logs the reason and retries with backoff; re-enabling it in the UI brings it back |
-| `403`, key expired | The key passed its [max age](#key-expiry) | Needs a [recovery key](#recovery-keys), or the key max age changed on the device page |
-| `401`, timestamp refused | The device's clock is further than [`signed_request_timestamp_tolerance_ms`](./advanced.mdx#signed-request-timestamps) (a second by default) from Core's | Logs that the clocks differ, retries with backoff, never onboards |
-| `401`, host refused | Core is not configured with the [address](#cores-address) the device uses | Logs it, retries with backoff, never onboards |
+| Core's answer            | Meaning                                                                                                                                                  | Periphery does                                                                        |
+| ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
+| `401`, unknown device    | Deleted, or never registered                                                                                                                             | Onboards with its onboarding key                                                      |
+| `403`, device disabled   | An admin disabled it                                                                                                                                     | Logs the reason and retries with backoff; re-enabling it in the UI brings it back     |
+| `403`, key expired       | The key passed its [max age](#key-expiry)                                                                                                                | Needs a [recovery key](#recovery-keys), or the key max age changed on the device page |
+| `401`, timestamp refused | The device's clock is further than [`signed_request_timestamp_tolerance_ms`](./advanced.mdx#signed-request-timestamps) (a second by default) from Core's | Logs that the clocks differ, retries with backoff, never onboards                     |
+| `401`, host refused      | Core is not configured with the [address](#cores-address) the device uses                                                                                | Logs it, retries with backoff, never onboards                                         |
 
 Core refuses a timestamp or host before it looks at the key, so nothing is registered and no recovery key is used up.
 
@@ -253,18 +263,18 @@ sequenceDiagram
 
 Core closes the websocket session the old key opened, and the Periphery reconnects at once under the new key.
 
-| File | Meaning | What the next start does with it |
-|---|---|---|
-| `<key>` | The live key, which signs every request | Loads it, and rotates before connecting when the key is already due |
-| `<key>.next` | A candidate not yet live (steps 1 to 3) | Resumes from step 2: registers and verifies it, or drops a candidate Core refuses and keeps the current key |
-| `<key>.old` | A previous key not yet retired (step 4 done, 5 pending) | Resumes from step 5: retires it on Core, then deletes the file |
+| File         | Meaning                                                 | What the next start does with it                                                                            |
+| ------------ | ------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| `<key>`      | The live key, which signs every request                 | Loads it, and rotates before connecting when the key is already due                                         |
+| `<key>.next` | A candidate not yet live (steps 1 to 3)                 | Resumes from step 2: registers and verifies it, or drops a candidate Core refuses and keeps the current key |
+| `<key>.old`  | A previous key not yet retired (step 4 done, 5 pending) | Resumes from step 5: retires it on Core, then deletes the file                                              |
 
-| When Periphery checks | What makes it rotate |
-|---|---|
-| At every start, before connecting to Core | The key reached `key_rotation_interval`, counted from when Core added it to the device, by Core's clock. Restarts, copies of the key file and the host's clock do not affect it. |
-| Hourly while running, or on the interval itself if shorter | The same, so a Periphery that only runs briefly (`auto_shutdown`) rotates at the first start after its key comes due |
-| At least six times across the key max age | A third of the key's [lifetime](#key-expiry) is left, with or without an interval |
-| **Rotate key** on the device page, while the device is connected | At once |
+| When Periphery checks                                            | What makes it rotate                                                                                                                                                             |
+| ---------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| At every start, before connecting to Core                        | The key reached `key_rotation_interval`, counted from when Core added it to the device, by Core's clock. Restarts, copies of the key file and the host's clock do not affect it. |
+| Hourly while running, or on the interval itself if shorter       | The same, so a Periphery that only runs briefly (`auto_shutdown`) rotates at the first start after its key comes due                                                             |
+| At least six times across the key max age                        | A third of the key's [lifetime](#key-expiry) is left, with or without an interval                                                                                                |
+| **Rotate key** on the device page, while the device is connected | At once                                                                                                                                                                          |
 
 Shutting down, `auto_shutdown` included, starts no rotation, and one already running stops at its next step for the next start to finish. That way it never closes the connection the final push of a writable mount needs.
 
@@ -295,13 +305,13 @@ Shutting down, `auto_shutdown` included, starts no rotation, and one already run
 
 Set **Key max age** on the device page (`key_max_age_secs`, at least an hour), or on an onboarding key for the devices it registers. Each of the device's keys then stops authenticating that long after Core added it, or after the max age was last changed, whichever is later.
 
-| Setting | Effect |
-|---|---|
-| **Key max age** on the device page (`key_max_age_secs`, at least `3600`) | Every key of the device expires that long after Core added it. The device page shows each key's expiry. |
-| **Device key max age** on an onboarding key (`device_key_max_age_secs`) | Every device the key onboards gets that max age |
-| `0` (the default) | Keys never expire |
-| Changing the value | Restarts the count for the keys already on the device, so a change never expires a key at once. On a device whose key has expired it gives that key a fresh lifetime, an alternative to a recovery key when the Periphery still holds the key. |
-| An expired key | Refused with `403`, and a live connection on it is closed within a minute. The device needs a [recovery key](#recovery-keys), or its key max age changed. |
+| Setting                                                                  | Effect                                                                                                                                                                                                                                         |
+| ------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Key max age** on the device page (`key_max_age_secs`, at least `3600`) | Every key of the device expires that long after Core added it. The device page shows each key's expiry.                                                                                                                                        |
+| **Device key max age** on an onboarding key (`device_key_max_age_secs`)  | Every device the key onboards gets that max age                                                                                                                                                                                                |
+| `0` (the default)                                                        | Keys never expire                                                                                                                                                                                                                              |
+| Changing the value                                                       | Restarts the count for the keys already on the device, so a change never expires a key at once. On a device whose key has expired it gives that key a fresh lifetime, an alternative to a recovery key when the Periphery still holds the key. |
+| An expired key                                                           | Refused with `403`, and a live connection on it is closed within a minute. The device needs a [recovery key](#recovery-keys), or its key max age changed.                                                                                      |
 
 - A Periphery that can [rotate](#key-rotation) does so once a third of the key's lifetime is left, whatever `key_rotation_interval` says.
 - It checks at every start, on every reconnect, and at least six times across the max age while running, so its key only expires if it stays down or cut off from Core through the last third.
@@ -331,11 +341,11 @@ The device page lists its recovery keys as active, expired or consumed, and they
 
 Periphery holds one websocket to Core (`/ws`) carrying its API traffic by default. Changes to anything a device serves are pushed as they happen, and a full reconcile sync runs at least every `default_sync_interval` to bound staleness against anything push cannot detect. See [Mounts](../mounts.md#tmpfs-mounts) for the mount-side behavior.
 
-| State | Mounts | Reconnect |
-|---|---|---|
-| Connected | Pushed changes land within a second; a full reconcile runs at least every `default_sync_interval` (`300s` by default, `sync=` per mount) | A connection that stayed up starts the backoff over, so the first attempt after a Core restart comes within about a second |
-| Down (Core unreachable) | Keep serving their last-synced contents; FUSE reads fail fast instead of hanging | Exponential backoff up to `ws_reconnect_max_backoff_secs` (`300` by default), and a full sync on every reconnect so nothing is missed |
-| Refused (`401` / `403`) | Keep serving their last-synced contents | Periphery finds out why, from that answer or by asking over http, and waits at least 15 seconds before trying again |
+| State                   | Mounts                                                                                                                                   | Reconnect                                                                                                                             |
+| ----------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
+| Connected               | Pushed changes land within a second; a full reconcile runs at least every `default_sync_interval` (`300s` by default, `sync=` per mount) | A connection that stayed up starts the backoff over, so the first attempt after a Core restart comes within about a second            |
+| Down (Core unreachable) | Keep serving their last-synced contents; FUSE reads fail fast instead of hanging                                                         | Exponential backoff up to `ws_reconnect_max_backoff_secs` (`300` by default), and a full sync on every reconnect so nothing is missed |
+| Refused (`401` / `403`) | Keep serving their last-synced contents                                                                                                  | Periphery finds out why, from that answer or by asking over http, and waits at least 15 seconds before trying again                   |
 
 <details>
 <summary>Refusals, backoff and the per-IP count</summary>
@@ -365,7 +375,7 @@ default_sync_interval = "60s"  # CICADA_DEFAULT_SYNC_INTERVAL: http mounts poll 
 ```
 
 - HTTP mounts poll at their `sync` interval, so consider a shorter `default_sync_interval` (or per-mount `sync=`) than the `300s` default.
-- **Last seen** is tracked either way, so http-only devices still surface liveness without the *connected* badge.
+- **Last seen** is tracked either way, so http-only devices still surface liveness without the _connected_ badge.
 - While Core refuses the device itself (disabled, outside its whitelist, an unknown or expired key), its HTTP mounts hold their requests on that answer for 15 seconds at a time, and one request then asks for all of them: Core counts every refused request against the device's IP, however many mounts sent it. A mount refused for what it asks for (a filesystem the device may not read) holds nothing back.
 
 ## Upgrading Core and devices
@@ -375,4 +385,4 @@ Core and its devices upgrade independently. Devices here means Periphery and app
 - **Core**: [back up](./backup.md) the database first. Core migrates the database on start, and migrations only run forward.
 - **While Core restarts**, devices keep serving their last-synced mounts and reconnect with backoff, as whenever the [connection](#device-connection) is down. On reconnect they run a full sync, so nothing changed in between is missed.
 - **Periphery** upgrades by pulling the new image or replacing the binary. Its tmpfs mounts stay in place across the restart (see [Mounts](../mounts.md#tmpfs-mounts)). Applications embedding the loader pick up a new `cicada_loader` (or `mogh_config`) like any other dependency update.
-- **Cores sourcing from each other** through [Cicada secret providers](../secrets.md#cicada-secrets) or [filesystem providers](../filesystems.md#cicada-filesystems) upgrade independently too.
+- **Cores sourcing from each other** through [Cicada secret providers](../environments.md#cicada-secrets) or [filesystem providers](../filesystems.md#cicada-filesystems) upgrade independently too.

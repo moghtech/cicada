@@ -1,6 +1,6 @@
 # Vault Compatible API
 
-Cicada Core speaks the HashiCorp Vault / OpenBao API under **`/vault/v1`**. Your secrets appear as one **KV version 2** engine mounted at `secret`, so existing Vault tooling reads and writes them with nothing but `VAULT_ADDR` pointed at your deployment. That includes the `vault` / `bao` CLIs, the official SDKs, [External Secrets Operator](https://external-secrets.io/), Vault Agent templates, and even another Cicada's [Vault secret provider](../secrets.md#secret-providers), though between two Cicada Cores the native [Cicada secret provider](../secrets.md#cicada-secrets) serves more.
+Cicada Core speaks the HashiCorp Vault / OpenBao API under **`/vault/v1`**. Your secrets appear as one **KV version 2** engine mounted at `secret`, so existing Vault tooling reads and writes them with nothing but `VAULT_ADDR` pointed at your deployment. That includes the `vault` / `bao` CLIs, the official SDKs, [External Secrets Operator](https://external-secrets.io/), Vault Agent templates, and even another Cicada's [Vault secret provider](../environments.md#secret-providers), though between two Cicada Cores the native [Cicada secret provider](../environments.md#cicada-secrets) serves more.
 
 ```bash
 export VAULT_ADDR="https://cicada.example.com/vault"   # clients append /v1 themselves
@@ -13,7 +13,7 @@ bao kv list secret/prod
 
 ## Path mapping
 
-KV paths map onto [environments and secrets](../secrets.md): the longest leading part of the path that is an active environment's **path** is the environment, and the rest is the **secret name**, which may itself contain `/`. With environments `app` and `app/prod`, `secret/data/app/prod/DB_PASSWORD` is `DB_PASSWORD` in `app/prod`, and `secret/data/app/db/password` is `db/password` in `app`.
+KV paths map onto [environments and secrets](../environments.md): the longest leading part of the path that is an active environment's **path** is the environment, and the rest is the **secret name**, which may itself contain `/`. With environments `app` and `app/prod`, `secret/data/app/prod/DB_PASSWORD` is `DB_PASSWORD` in `app/prod`, and `secret/data/app/db/password` is `db/password` in `app`.
 
 | Vault path | Cicada meaning |
 |---|---|
@@ -38,7 +38,7 @@ flowchart LR
 |---|---|
 | Read `secret/data/<env>/<name>` | The environment's **effective** secrets: the nearest environment up the tree storing the name wins |
 | Read `secret/data/<env>` | Every secret stored in Cicada that the environment sees, inherited ones included, as one name → value map; read-only |
-| Secret mappings | Not served: values an environment resolves through [secret mappings](../secrets.md#secret-providers) have no versions or metadata here, so they are not read, listed or included in the map, and they do not shadow stored ones |
+| Secret mappings | Not served: values an environment resolves through [secret mappings](../environments.md#secret-providers) have no versions or metadata here, so they are not read, listed or included in the map, and they do not shadow stored ones |
 | Write, delete, undelete, destroy | Local to the addressed environment: writing an inherited name creates the environment's own override, and deleting a name it only inherits is a `404` (delete it where it lives) |
 | Name vs child collision | A secret named `prod` or `prod/..` in `app` and a child environment `app/prod` cannot coexist, since the path would always resolve to the child: Cicada refuses whichever comes second |
 | Creating environments | Never implicit, since an environment carries its [encryption key](../encryption.md): a path under no environment is refused (`404`, or `403` for a scoped client), so create environments over the [native API](./api.md) or UI first |
@@ -52,7 +52,7 @@ Cicada secrets hold a single value, so writes send `{"data": {"value": ...}}` (o
 :::
 
 :::tip Between Cicada Cores
-The two read shapes match the **Path** and **Map** modes of Cicada's own secret providers, so another Cicada's Vault secret provider reads this API with no further configuration. Prefer the [Cicada secret provider](../secrets.md#cicada-secrets) though, which reads this Core's native API instead: it serves an environment's full resolved view, the values of its secret mappings included, reads an environment without secrets as an empty map where the map view here answers `404`, and follows changes through this Core's own fingerprint, where a Vault provider's Map mode finds no environment level metadata here to detect them with.
+The two read shapes match the **Path** and **Map** modes of Cicada's own secret providers, so another Cicada's Vault secret provider reads this API with no further configuration. Prefer the [Cicada secret provider](../environments.md#cicada-secrets) though, which reads this Core's native API instead: it serves an environment's full resolved view, the values of its secret mappings included, reads an environment without secrets as an empty map where the map view here answers `404`, and follows changes through this Core's own fingerprint, where a Vault provider's Map mode finds no environment level metadata here to detect them with.
 :::
 
 <details>

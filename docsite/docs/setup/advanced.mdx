@@ -588,7 +588,7 @@ Core stops gracefully on `SIGTERM`, which `docker stop` sends, and on `SIGINT` (
 
 ## Signed requests
 
-Devices (Periphery, and applications using the [loader](../application-loader.md)) and the clients of users' [signing keys](../ecosystem/api.md#signing-keys) (the [Terraform provider](../ecosystem/terraform.md), the Rust client, other Cores' [Cicada providers](../secrets.md#cicada-secrets)) authenticate by signing each request with an Ed25519 key. Core verifies a signature with the signer's public key, the only part of the key it stores. Nothing Core holds can sign a request for a client, and a client needs no key of Core's. Two things on Core's side decide whether a signed request is accepted: the address it is signed for, and its timestamp.
+Devices (Periphery, and applications using the [loader](../application-loader.md)) and the clients of users' [signing keys](../ecosystem/api.md#signing-keys) (the [Terraform provider](../ecosystem/terraform.md), the Rust client, other Cores' [Cicada providers](../environments.md#cicada-secrets)) authenticate by signing each request with an Ed25519 key. Core verifies a signature with the signer's public key, the only part of the key it stores. Nothing Core holds can sign a request for a client, and a client needs no key of Core's. Two things on Core's side decide whether a signed request is accepted: the address it is signed for, and its timestamp.
 
 | Error (`401`) | Cause | Fix |
 |---|---|---|
@@ -630,7 +630,7 @@ Every signed request carries the time it was signed, and Core refuses one furthe
 
 ## Core id
 
-Core has an id, which only tells one Core from another: it is served at `GET /id` and in the `GetCoreInfo` read, and its one use is the check that the endpoint of a [Cicada provider](../secrets.md#cicada-secrets) is another Core, not this one. Devices and other clients do not use it. Nothing is configured or stored for it: the id is derived from the database (the Postgres cluster's identifier and the database's oid, hashed), so it survives restarts, and a database restored into another Postgres gets a new one, which is harmless.
+Core has an id, which only tells one Core from another: it is served at `GET /id` and in the `GetCoreInfo` read, and its one use is the check that the endpoint of a [Cicada provider](../environments.md#cicada-secrets) is another Core, not this one. Devices and other clients do not use it. Nothing is configured or stored for it: the id is derived from the database (the Postgres cluster's identifier and the database's oid, hashed), so it survives restarts, and a database restored into another Postgres gets a new one, which is harmless.
 
 - Core logs the id at startup (`Core Id: ...`).
 - Deriving it calls `pg_control_system()`, which every Postgres role may call unless that was revoked. A role that may not leaves Core with a random id until it stops, with a warning at startup: the check still recognizes this Core's own endpoint, but the id changes at every restart. `GRANT EXECUTE ON FUNCTION pg_control_system() TO <user>` brings the stable id back.

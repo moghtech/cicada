@@ -13,8 +13,8 @@ A cicada path names the filesystem first (name or id), then the file inside it: 
 
 | Path | Loads |
 |---|---|
-| `cicada://my-app/config.yaml?env=app/prod` | `config.yaml` at the root of filesystem `my-app`, interpolated with `app/prod`. A child environment [inherits](./secrets.md#environments) its parents, so `app/prod` already covers `app`. |
-| `cicada://my-app/config.yaml?env=app/prod+eu` | The same, with `+` layering several environments: later ones win on secret name collisions, and a child over its ancestors wherever they are listed (see [Layering several environments](./secrets.md#layering-several-environments)). |
+| `cicada://my-app/config.yaml?env=app/prod` | `config.yaml` at the root of filesystem `my-app`, interpolated with `app/prod`. A child environment [inherits](./environments.md#environments) its parents, so `app/prod` already covers `app`. |
+| `cicada://my-app/config.yaml?env=app/prod+eu` | The same, with `+` layering several environments: later ones win on secret name collisions, and a child over its ancestors wherever they are listed (see [Layering several environments](./environments.md#layering-several-environments)). |
 | `cicada://.env?env=app/prod` | The environments themselves, merged in order, in `.env` syntax as Core renders it (the same content as an [environment file mount](./mounts.md#environment-file-mounts)). The path `.env` is reserved for this and needs at least one environment. |
 | `cicada://fs_01K6.../config.yaml` | The same file by filesystem id. A filesystem that happens to be called `.env` stays addressable by its id. |
 

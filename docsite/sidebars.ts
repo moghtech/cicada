@@ -16,7 +16,7 @@ const sidebars: SidebarsConfig = {
         "setup/backup",
       ],
     },
-    "secrets",
+    "environments",
     "filesystems",
     "templates",
     "mounts",

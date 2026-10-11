@@ -1,6 +1,6 @@
 services:
 
-  cicada-periphery:
+  cperiphery:
     image: ghcr.io/moghtech/cicada-periphery:0
     restart: on-failure
     # Runs an init as PID 1, reaping the processes CICADA_HOOKS

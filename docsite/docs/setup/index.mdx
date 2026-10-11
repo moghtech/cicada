@@ -1,6 +1,6 @@
 # Setup Cicada Core
 
-To run Cicada Core, you will need Docker. See [the docker install docs](https://docs.docker.com/engine/install/).
+This guide deploys with Docker Compose, but Cicada Core can also run as a standalone container or on a Kubernetes cluster.
 
 ## Deploy with Docker Compose
 
@@ -65,7 +65,7 @@ environment:
 
 ## Next steps
 
-1. **Create a filesystem and secrets.** Define your [config files](../filesystems.md) and [secrets](../secrets.md) in the UI. Everything stored is [encrypted at rest](../encryption.md) under a named key, the **Local** key Core created on its first start unless you choose another.
+1. **Create a filesystem and secrets.** Define your [config files](../filesystems.md) and [secrets](../environments.md) in the UI. Everything stored is [encrypted at rest](../encryption.md) under a named key, the **Local** key Core created on its first start unless you choose another.
 2. **Connect a device.** Setup the Periphery agent and mount files, as described in [Connect Devices](./connect-devices.mdx).
 3. **Choose where your keys live.** The Local key's file sits on the Core host disk. You can also create a [Memory key](./encryption#memory-keys) (re-entered after every restart), or use an [external KMS](../encryption.md#key-providers). You can always re-encrypt data with different keys using a [bulk move](../encryption.md#rotation).
 

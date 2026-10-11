@@ -28,7 +28,7 @@ filesystems = ["app|env=app/staging"]
 filesystems = ["app|env=app/prod"]
 ```
 
-- [Environments form a tree](./secrets.md#environments), and a child inherits its parents: shared values live once in `app`, `app/staging` and `app/prod` override only what differs, `env=app/prod` resolves against both, and the template file is identical everywhere.
+- [Environments form a tree](./environments.md#environments), and a child inherits its parents: shared values live once in `app`, `app/staging` and `app/prod` override only what differs, `env=app/prod` resolves against both, and the template file is identical everywhere.
 - Several environments can be listed, `,`- or `+`-separated, for values that do not share a parent (`env=app/prod,shared/prod`). They apply in order, and when a name exists in several, **the later one wins**.
 - A mount with no `env=` has no secrets available at all: templates only resolve against environments you select explicitly, and that the device is [granted](./access-control.md). The exception is a filesystem [rendered by another Cicada Core](#raw-or-rendered-contents), whose files arrive with the secrets already in them.
 
@@ -132,7 +132,7 @@ resource "cicada_filesystem" "synced" {
 |---|---|
 | `poll_interval_secs` | Seconds between automatic syncs of every filesystem sourced from the provider. Default `300`. `0` turns polling off, leaving Refresh as the only trigger. At most `3153600000` (100 years); a longer one is refused with `400`. |
 | **Refresh** | Syncs immediately instead of waiting for the next poll: `RefreshFilesystem` for one filesystem, `RefreshFilesystemProvider` for every filesystem sourced from the provider. |
-| `credential` / `token_path` | The credential is stored just like a [secret provider credential](./secrets.md#secret-providers): encrypted on the database under an encryption key, or read from a file on the Core host (`token_path`). Setting or changing that path takes a **super admin** (see [Paths on the Core host](./access-control.md#paths-on-the-core-host)). |
+| `credential` / `token_path` | The credential is stored just like a [secret provider credential](./environments.md#secret-providers): encrypted on the database under an encryption key, or read from a file on the Core host (`token_path`). Setting or changing that path takes a **super admin** (see [Paths on the Core host](./access-control.md#paths-on-the-core-host)). |
 
 - The source is the source of truth, so the file tree is read-only in the UI and API while a source is set, and edits happen at the source (through commits, for git). Filesystem settings stay editable.
 - Clearing the source releases the filesystem back to hand-managed, with its current content.
@@ -184,7 +184,7 @@ A sync fetches each ref shallow (depth 1, history is never read) and materialize
 
 ### Cicada filesystems
 
-A Cicada provider syncs filesystems of another Cicada Core, read through that Core's API as one of its users. Its endpoint is the remote Core's address, `http://` or `https://`, as for a [Cicada secret provider](./secrets.md#cicada-secrets), and never a local path or a `file://` URL, even for a super admin. Core follows no redirect from the remote, and one answering with a redirect fails with an error asking for its final address. A remote Core can also serve as this one's KMS through a Cicada [key provider](./encryption.md#cicada-keys).
+A Cicada provider syncs filesystems of another Cicada Core, read through that Core's API as one of its users. Its endpoint is the remote Core's address, `http://` or `https://`, as for a [Cicada secret provider](./environments.md#cicada-secrets), and never a local path or a `file://` URL, even for a super admin. Core follows no redirect from the remote, and one answering with a redirect fails with an error asking for its final address. A remote Core can also serve as this one's KMS through a Cicada [key provider](./encryption.md#cicada-keys).
 
 :::warning
 Prefer `https://`. Over plain `http://`, the file contents (the remote secrets, for [rendered contents](#raw-or-rendered-contents)) cross the network unencrypted, and anyone on the path can forge the responses. In API key mode the API secret and the tokens travel in the clear as well. A signing key keeps the credential off the wire, but not the contents. Core logs a warning for a provider on `http://`, and the UI shows one.
@@ -208,7 +208,7 @@ resource "cicada_filesystem" "app" {
 ```
 
 - A Cicada provider always holds a credential, so creating one without a credential and `clear_credential` are both refused with `400`.
-- The credential works as for a [Cicada secret provider](./secrets.md#cicada-secrets): an API key (`credential_id` is the key `K_…_K`, the credential its secret `S_…_S`), or, with no `credential_id`, the private key of a signing key of the remote user. The same checks, host, clock and proxy notes and `credential_id` rule apply. See [Remote Cicada identities](./access-control.md#remote-cicada-identities) for setting up the remote user.
+- The credential works as for a [Cicada secret provider](./environments.md#cicada-secrets): an API key (`credential_id` is the key `K_…_K`, the credential its secret `S_…_S`), or, with no `credential_id`, the private key of a signing key of the remote user. The same checks, host, clock and proxy notes and `credential_id` rule apply. See [Remote Cicada identities](./access-control.md#remote-cicada-identities) for setting up the remote user.
 - Creating the provider, and every update changing its endpoint, credential or `credential_id`, verifies the credential against the remote.
 - **Test Connection** re-checks it, and given a remote filesystem, also that the remote user can read it (it lists no branches for a Cicada provider).
 
@@ -264,7 +264,7 @@ A Cicada source syncs its files in one of two ways, chosen per filesystem with `
 | Mode | `source_environments` | What arrives |
 |---|---|---|
 | **Raw** (the default) | empty | The files as stored on the remote, templates included, each keeping the remote file's own interpolation mode. They interpolate here like any local file, against the environments this Core's mounts and requests select. No remote secret is stored on this Core. |
-| **Rendered** | remote environments, by id (`env_…`, preferred, as for [mappings](./secrets.md#cicada-secrets)) or path, at most 32, applied in order with later ones winning | The remote Core interpolates the files against those environments. They arrive with the secrets in them, and every one is stored with interpolation `Disabled`. |
+| **Rendered** | remote environments, by id (`env_…`, preferred, as for [mappings](./environments.md#cicada-secrets)) or path, at most 32, applied in order with later ones winning | The remote Core interpolates the files against those environments. They arrive with the secrets in them, and every one is stored with interpolation `Disabled`. |
 
 Rendering needs the remote user to hold secret read on every listed environment, besides read on the remote filesystem, and setting the list checks it. An empty list switches back to raw.
 
@@ -289,7 +289,7 @@ Each poll also reads the listed environments' change fingerprint from the remote
 | This filesystem's encryption key rotated | one `GetNode` per file, once | every file, once (same content, new marker) |
 | Switching between raw and rendered | every file | every file |
 
-Each rendered read is recorded on the remote with the environments it interpolated. The remote reports the fingerprint volatile when one of its own secret mappings cannot be fingerprinted (see [Credential permissions](./secrets.md#credential-permissions)), so give the remote's providers the grants change detection needs, or expect every poll to render every file.
+Each rendered read is recorded on the remote with the environments it interpolated. The remote reports the fingerprint volatile when one of its own secret mappings cannot be fingerprinted (see [Credential permissions](./environments.md#credential-permissions)), so give the remote's providers the grants change detection needs, or expect every poll to render every file.
 
 :::warning
 Rendered contents store the remote secrets on this Core, encrypted under the filesystem's key like any file, so **reading the filesystem is reading those secrets**. A user or device granted the filesystem reads them with no environment grant here, even from a mount with no `env=`, and their reads are recorded as file reads, not secret reads. Anything the remote user can read in the listed environments can end up in the files, what they inherit from their ancestors and what their mappings resolve included, and whoever may write the source filesystem on the remote chooses what the templates export. Grant the remote user only the environments the files need, and keep write access to that remote filesystem to people who may read those secrets. Archived files keep the values they held, and clearing the source leaves the rendered files in place, still `Disabled`.

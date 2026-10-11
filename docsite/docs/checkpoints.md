@@ -1,57 +1,12 @@
 # Checkpoints and Archive
 
-Config files and secrets change over time, and a bad change to either can take a service down. Cicada keeps history on both.
+Config files and secrets can change over time, and a bad change to either can take a service down. Cicada keeps history on both, enabling straightforward restoration to known-good states.
 
 ## Checkpoints
 
-A **checkpoint** is a stored version of a file's or secret's data, encrypted at rest like the live copy. With checkpointing **enabled** (the default), every data change records a checkpoint first, so history accumulates without anyone thinking about it, and any checkpoint can be read back and re-applied to roll back a bad change.
+A **checkpoint** is a stored version of a file's or secret's data, still encrypted at rest like the live copy. With checkpointing **enabled** (the default), every data change records a checkpoint first, so history accumulates without anyone thinking about it. Any checkpoint can be read back and re-applied to roll back a bad change. |
 
-```mermaid
-flowchart LR
-  A[data change] -->|records| B[checkpoint]
-  B -->|GetCheckpoint| C[data read back]
-  C -->|UpdateNodeData or UpdateSecretData| D[rollback]
-  D -->|is a data change too| B
-```
-
-```bash
-# List a file's checkpoints, newest first. A secret's: { "type": "Secret", "id": "secret_..." }
-curl https://cicada.example.com/read/ListCheckpoints \
-  --header "Content-Type: application/json" \
-  --header "X-Api-Key: your_api_key" \
-  --header "X-Api-Secret: your_api_secret" \
-  --data '{ "target": { "type": "Node", "id": "node_01m0..." } }'
-# => [{ "id": "ckpt_01m2...", "target": { "type": "Node", "id": "node_01m0..." },
-#       "name": "known good before cutover", "description": "", "encryption_key": "...",
-#       "created_at": "...", "updated_at": "..." }, ...]
-
-# Read one back with its data
-curl https://cicada.example.com/read/GetCheckpoint \
-  --header "Content-Type: application/json" \
-  --header "X-Api-Key: your_api_key" \
-  --header "X-Api-Secret: your_api_secret" \
-  --data '{ "id": "ckpt_01m2..." }'
-# => { "id": "ckpt_01m2...", ..., "data": "DB_PASSWORD={{DB_PASSWORD}}\n" }
-
-# Roll back: write that data to the file (UpdateSecretData for a secret).
-# A rollback is a data change, so it records a checkpoint too, and you can roll forward again.
-curl https://cicada.example.com/write/UpdateNodeData \
-  --header "Content-Type: application/json" \
-  --header "X-Api-Key: your_api_key" \
-  --header "X-Api-Secret: your_api_secret" \
-  --data '{ "id": "node_01m0...", "data": "DB_PASSWORD={{DB_PASSWORD}}\n", "checkpoint_name": "rollback to known good" }'
-```
-
-`ListCheckpoints` takes the usual `terms` (name substrings), `limit` (default `30`, `0` for all), `page`, `sort_by` (`CreatedAt`, newest first, the default) and `sort_desc`. Checkpoints can take a **name and description** (`checkpoint_name` / `checkpoint_description` on the write, or `UpdateCheckpoint` later, which admins also reach on the checkpoint's page), and "known good before cutover" beats scanning timestamps during an incident.
-
-| Operation | Checkpoints recorded |
-|---|---|
-| API write (`UpdateNodeData`, `UpdateSecretData`, `CreateNode`, ...) | One per write, as the mode says. Node writes take `checkpoint: true` / `false` to force or skip one regardless |
-| Save through a writable [FUSE mount](./mounts.md#fuse-mounts) | One, of the contents the file is closed with, not one per chunk written |
-| Save by writing a temp file and renaming it over the original (`sed -i`, most editors) | One for the original. The temp file, archived by the rename, keeps the checkpoint its own close recorded until it is purged |
-| Rollback | One, since it is a data change, so you can roll forward again |
-
-The mode is set per [filesystem](./filesystems.md) (`Enabled`, the default, or `Disabled`), with a per-file override (`Inherit`, the default for files, `Enabled` or `Disabled`).
+The mode is set per [filesystem](./filesystems.md) (`Enabled` (default), or `Disabled`), with a per-file override.
 
 :::tip
 For high-churn files where history is noise, set the file's (or filesystem's) checkpointing mode to `Disabled`.
@@ -59,27 +14,27 @@ For high-churn files where history is noise, set the file's (or filesystem's) ch
 
 ### Reading checkpoints
 
-Checkpoint history is for **users** who can read the file or secret: read access to the file's filesystem or the secret's environment, however it is [granted](./access-control.md), grants its checkpoints too. Devices get a `403` on all three reads, even on a grant, since they only ever serve the current contents.
+Checkpoint access is granted for **users** who can read the associated file or secret. **Devices** get a `403` on all checkpoint reads.
 
-| Read | Returns |
-|---|---|
-| `ListCheckpoints` | A file's or secret's checkpoints, without their data |
-| `GetCheckpointInfo` | One checkpoint's name, target and timestamps, without decrypting its data |
-| `GetCheckpoint` | One checkpoint with its data |
+| Read                | Returns                                                      |
+| ------------------- | ------------------------------------------------------------ |
+| `ListCheckpoints`   | A file's or secret's checkpoints, without their data         |
+| `GetCheckpointInfo` | A single checkpoint's name, target, and timestamps. No data. |
+| `GetCheckpoint`     | A single checkpoint along with its decrypted data            |
 
 ### Managing checkpoints
 
 Managing checkpoints is admin-only, and they rotate with their file or secret onto a new [encryption key](./encryption.md).
 
-| Request | Does |
-|---|---|
-| `UpdateCheckpoint` | Renames a checkpoint or changes its description |
-| `UpdateCheckpointEncryptionKey` | Moves a checkpoint onto another encryption key |
-| `RotateCheckpointEnvelopeKey` | Rotates a checkpoint's envelope key under the same master key |
-| `DeleteCheckpoint` / `BatchDeleteCheckpoints` | Deletes permanently: checkpoints are not archived |
+| Request                                       | Does                                                          |
+| --------------------------------------------- | ------------------------------------------------------------- |
+| `UpdateCheckpoint`                            | Renames a checkpoint or changes its description               |
+| `UpdateCheckpointEncryptionKey`               | Moves a checkpoint onto another encryption key                |
+| `RotateCheckpointEnvelopeKey`                 | Rotates a checkpoint's envelope key under the same master key |
+| `DeleteCheckpoint` / `BatchDeleteCheckpoints` | Deletes permanently: checkpoints are not archived             |
 
 <details>
-<summary>The newest checkpoint cannot be deleted, and the Vault version note</summary>
+<summary>More details</summary>
 
 - A file's or secret's **newest** checkpoint cannot be deleted. It records the current value, and its version number is the current version the [Vault API](./ecosystem/vault-api.md#versions-delete-undelete-destroy) serves, so deleting it would rewind the versions and hand its number to the next write.
 - `DeleteCheckpoint` answers `400` for it, `BatchDeleteCheckpoints` refuses the whole batch when it names one, and the UI disables its Delete button.
@@ -92,26 +47,17 @@ Managing checkpoints is admin-only, and they rotate with their file or secret on
 
 ## Archive
 
-Deleting an **active** resource archives it rather than destroying it, and deleting an **archived** resource is permanent, which takes an admin. Archived resources leave normal listings and device mounts, but stay encrypted in the database and can be **restored** at any time, so a fat-fingered delete of a production config file is a restore away from recovery, while purging for good stays possible when you mean it.
+Deleting an **active** resource archives it rather than destroying it, and deleting an **archived** resource is permanent, which takes an admin. Archived resources are not included in normal listings and fail device mounts, but stay encrypted in the database and can be **restored** at any time.
 
-```mermaid
-stateDiagram-v2
-  [*] --> Active
-  Active --> Archived : delete
-  Archived --> Active : restore
-  Archived --> Deleted : delete again (admins), permanent
-  Deleted --> [*]
-```
-
-| Kind | Archives | Carries along |
-|---|---|---|
-| File, folder | Yes | A folder's whole subtree, which restores with it |
-| Secret | Yes | |
-| Filesystem | Yes | Its files |
-| Environment | Yes | Its secrets |
-| Secret provider, filesystem provider, key provider | Yes | |
-| Encryption key | Yes, see [Deleting is archiving](./encryption.md#deleting-is-archiving) | |
-| Everything else (users, devices, policies, onboarding keys, API keys, signing keys, secret mappings, checkpoints) | No: a delete is permanent | |
+| Kind                                                                                                              | Archives                                                                | Carries along                                    |
+| ----------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- | ------------------------------------------------ |
+| File, folder                                                                                                      | Yes                                                                     | A folder's whole subtree, which restores with it |
+| Secret                                                                                                            | Yes                                                                     |                                                  |
+| Filesystem                                                                                                        | Yes                                                                     | Its files                                        |
+| Environment                                                                                                       | Yes                                                                     | Its secrets                                      |
+| Secret provider, filesystem provider, key provider                                                                | Yes                                                                     |                                                  |
+| Encryption key                                                                                                    | Yes, see [Deleting is archiving](./encryption.md#deleting-is-archiving) |                                                  |
+| Everything else (users, devices, policies, onboarding keys, API keys, signing keys, secret mappings, checkpoints) | No: a delete is permanent                                               |                                                  |
 
 - Name collisions on restore get a ` (restored)` suffix.
 - An archived filesystem's files stay as they were, but no read serves them (`404`) until the filesystem is restored.
@@ -146,14 +92,14 @@ Per-kind listings with the usual [search and pagination](./ecosystem/api.md#pagi
 
 Every archivable kind has batch writes taking a list of `ids`.
 
-| Requests | Semantics |
-|---|---|
+| Requests                                                                                                                                                                                                                      | Semantics                                                                                                                                                                                                                                                                    |
+| ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `BatchRestoreFilesystems`, `BatchRestoreNodes`, `BatchRestoreEnvironments`, `BatchRestoreSecrets`, `BatchRestoreSecretProviders`, `BatchRestoreFilesystemProviders`, `BatchRestoreKeyProviders`, `BatchRestoreEncryptionKeys` | **All or nothing, in one transaction.** Ids apply one at a time, in order. Any failure (an unknown id, one that is not archived, a key whose provider is archived, an item whose encryption key is archived) rolls back everything, and the response lists what was restored |
-| `BatchDeleteFilesystems`, `BatchDeleteNodes`, `BatchDeleteEnvironments`, `BatchDeleteSecrets`, `BatchDeleteSecretProviders`, `BatchDeleteFilesystemProviders`, `BatchDeleteKeyProviders`, `BatchDeleteEncryptionKeys` | **Two-stage, decided per id.** Active ids are archived, already archived ids removed permanently. The Archive page's **Permanently Delete** sends archived ids, so it purges, while the same request from a normal listing archives |
+| `BatchDeleteFilesystems`, `BatchDeleteNodes`, `BatchDeleteEnvironments`, `BatchDeleteSecrets`, `BatchDeleteSecretProviders`, `BatchDeleteFilesystemProviders`, `BatchDeleteKeyProviders`, `BatchDeleteEncryptionKeys`         | **Two-stage, decided per id.** Active ids are archived, already archived ids removed permanently. The Archive page's **Permanently Delete** sends archived ids, so it purges, while the same request from a normal listing archives                                          |
 
 - Every batch write, these and the plain deletes, answers in request order: the records the request names, in the order it names them (an id named twice once, at its first place), then what came along without being named (a folder's or an environment's descendants), in the order they were written. A client can pair the answer with its selection.
 - The single-restore rules apply per id: an encryption key needs its provider active, a name taken in the meantime gets the ` (restored)` suffix, and a restored key initializes on the spot.
-- `BatchRestoreNodes` restores each id with its archived descendants and *skips* ids that are not archived (where `RestoreNode` would error), so an overlapping selection, such as a file inside a folder listed earlier, is fine.
+- `BatchRestoreNodes` restores each id with its archived descendants and _skips_ ids that are not archived (where `RestoreNode` would error), so an overlapping selection, such as a file inside a folder listed earlier, is fine.
 
 ```bash
 curl https://cicada.example.com/write/BatchRestoreSecrets \
