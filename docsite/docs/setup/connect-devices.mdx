@@ -26,6 +26,7 @@ CICADA_DEVICE_NAME="my-device"
 - Devices onboarded with the key inherit the key's **groups**, granting them immediate access through [policies](../access-control.md#policies) and [implied access](../access-control.md#implied-access).
 - Keys take an expiry (1 day, 7 days, 30 days, or never), can be restricted to [source IPs](../access-control.md#source-ip-whitelists), and can be disabled or deleted at any time. They are reusable until then, and can only ever register devices.
 - A key can set a **device key max age**, which every device it onboards gets, so the onboarded device keys subsequently [expire](#key-expiry) unless rotated.
+- Onboarding can only create a *new* device. If an existing device's key expires, use a [recovery key](#recovery-keys) to re-authenticate.
 
 The same key in [Terraform](../ecosystem/terraform.md):
 
@@ -35,8 +36,8 @@ resource "cicada_onboarding_key" "app" {
   groups         = ["app-servers"]  # devices it onboards join these groups
   expires        = 1798761600000    # unix ms (2027-01-01 UTC); 0 = never
   cidr_whitelist = ["10.0.0.0/8"]   # source IPs the key is accepted from
-  # Onboarded devices' keys expire after 90 days; their Periphery
-  # rotates once a third of that is left.
+  # Set so onboarded devices' keys expire after 90 days. Periphery
+  # will automatically rotate once a third of that is left.
   device_key_max_age_secs = 90 * 24 * 60 * 60
 }
 
@@ -111,7 +112,7 @@ sequenceDiagram
     C-->>P: initial full sync, afterwards pushes changes
 ```
 
-### Core address and signature auth  {#cores-address}
+### Core address and signature auth {#cores-address}
 
 Periphery signs each request specifically for its Core address (`CICADA_CORE_ADDRESS`), and Core accepts a signed request only for valid addresses.
 Make sure the address matches the Core configuration `host` (`CICADA_HOST`), or one of its `extra_hosts` (`CICADA_EXTRA_HOSTS`) in order to authenticate.
@@ -276,15 +277,8 @@ sequenceDiagram
 
 Core closes the websocket session the old key opened, and the Periphery reconnects at once under the new key.
 
-| When Periphery checks                                            | What makes it rotate                                                                                                                                                             |
-| ---------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| At every start, before connecting to Core                        | The key reached `key_rotation_interval`, counted from when Core added it to the device, by Core's clock. Restarts, copies of the key file and the host's clock do not affect it. |
-| Hourly while running, or on the interval itself if shorter       | The same, so a Periphery that only runs briefly (`auto_shutdown`) rotates at the first start after its key comes due                                                             |
-| At least six times across the key max age                        | A third of the key's [lifetime](#key-expiry) is left, with or without an interval                                                                                                |
-| **Rotate key** on the device page, while the device is connected | At once                                                                                                                                                                          |
-
 <details>
-<summary>The files beside the key, interrupted rotations and single-file mounts</summary>
+<summary>Files, interrupted rotations, and single-file mounts</summary>
 
 | File         | Meaning                                                 | What the next start does with it                                                                            |
 | ------------ | ------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
@@ -292,7 +286,7 @@ Core closes the websocket session the old key opened, and the Periphery reconnec
 | `<key>.next` | A candidate not yet live (steps 1 to 3)                 | Resumes from step 2: registers and verifies it, or drops a candidate Core refuses and keeps the current key |
 | `<key>.old`  | A previous key not yet retired (step 4 done, 5 pending) | Resumes from step 5: retires it on Core, then deletes the file                                              |
 
-Shutting down, `auto_shutdown` included, starts no rotation, and one already running stops at its next step for the next start to finish. That way it never closes the connection the final push of a writable mount needs.
+Shutting down stops rotation at its current step for the next start to finish. That way it never closes the connection during shutdown, allowing for the final push which writable mounts need.
 
 - The new key is written over the key file itself, which keeps its owner, group and mode, and on Linux its access ACL and SELinux or Smack label.
 - A key file that cannot be replaced, such as a Docker or Kubernetes single-file bind mount, or not without losing those (an owner or label Periphery may not give a new file), is written in place instead, which is not atomic.
@@ -304,10 +298,9 @@ Shutting down, `auto_shutdown` included, starts no rotation, and one already run
 </details>
 
 <details>
-<summary>What rotation does and does not protect against</summary>
+<summary>More details</summary>
 
 - Any earlier copy of the key file (a backup, a volume snapshot, a leaked image layer) is useless from the next rotation on. That holds even if someone used such a copy to register a key of their own before then: the final step removes every key but the new one in a single transaction, and the Periphery logs a warning naming any key it did not expect to retire.
-- It does not lock out whoever holds the current key at that moment, who could run the same protocol. A key known to be compromised is still handled by disabling or deleting the device.
 - Rotation needs a `file:` key, like the default `file:/config/keys/cperiphery.key` of the Docker images, or the path given as `CICADA_PRIVATE_KEY_FILE`. It is unavailable when the key is passed inline.
 - A device whose keys are managed by [Terraform](../ecosystem/terraform.md) should either not rotate, or ignore changes to `public_keys` (see the `lifecycle` block above).
 - An application embedding the [loader](../application-loader.md) rotates the same way, with the same key settings.
@@ -341,11 +334,13 @@ A **recovery key** restores a device whose own key no longer works because it ex
 3. Core refuses the device's key, as unknown (`401`) or expired (`403`), and Periphery generates a new key pair.
 4. Periphery sends `RecoverDevice` signed with the recovery key. In one transaction, Core makes the new public key the device's only key, marks the recovery key consumed, and closes any connection still open on the old keys.
 
-- Recovery needs a `file:` key, as rotation does.
-- While the device's own key works, Periphery ignores the recovery key and warns that it can be removed, so a used one left in the environment does no harm.
-- Without a recovery key, a Periphery whose key file was lost cannot onboard again under the same name, since Core reports the name taken. It logs that and retries with backoff until the device gets a recovery key or is deleted.
+#### Additional notes
 
-The device page lists its recovery keys as active, expired or consumed, and they are deleted with the device. Devices that are applications embedding the [loader](../application-loader.md) recover the same way, on their first load.
+- Recovery needs a `file:` key, as rotation does.
+- While the device's own key works, Periphery ignores the recovery key and warns that it can be removed, so a used one left in the environment does nothing.
+- Without a recovery key, a Periphery whose key file was lost cannot onboard again under the same name, since Core reports the name taken. Trying to onboard will log that and retry with backoff until the device is deleted.
+
+The device page lists its recovery keys as active, expired or consumed, and they are deleted with the device. Devices that are applications embedding the [loader](../application-loader.md) recover the same way.
 
 <details>
 <summary>Disabled devices, interrupted recoveries and refused recovery keys</summary>

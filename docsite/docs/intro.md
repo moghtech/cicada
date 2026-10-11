@@ -155,10 +155,10 @@ The `env=` parameter is the only difference between the deployments. Secret name
 
 A job needs credentials for a minute, not for the life of a service. One example is automatic certificate renewal.
 
-The ACME client [lego](https://go-acme.github.io/lego/) is used to renew TLS certificates using a DNS-01 challenge.
+The ACME client [lego](https://go-acme.github.io/lego/) is used here to renew TLS certificates using a DNS-01 challenge.
 This example loads a DNS provider token from a Cicada environment and writes the certificates back to a Cicada filesystem.
-Your reverse proxies can then load the certificates from Cicada and restart using [change hooks](./mounts.md#change-hooks),
-closing the certificate renewal loop.
+Your reverse proxies can then load the certificates using Cicada Periphery on any host,
+and restart automatically using [change hooks](./mounts.md#change-hooks), closing the certificate renewal loop.
 
 ```yaml
 services:

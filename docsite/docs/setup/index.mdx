@@ -4,9 +4,10 @@ This guide deploys with Docker Compose, but Cicada Core can also run as a standa
 
 ## Deploy with Docker Compose
 
-Cicada Core is a single container backed by [Postgres](https://www.postgresql.org/), version 15 or newer. The example compose file runs both. To bring your own database instead, see [Database](./advanced.mdx#database) for the privileges Core needs.
+Cicada Core is a single container backed by [Postgres](https://www.postgresql.org/), version 15 or newer. The example compose file includes the database.
+To bring your own database instead, see [Database](./advanced.mdx#database) for the privileges Core needs.
 
-1. Copy `cicada/core.compose.yaml` to your host.
+1. Copy `cicada/core.compose.yaml` to your host. The file contents are also available below.
 
 ```bash
 wget -P cicada https://raw.githubusercontent.com/moghtech/cicada/main/compose/core.compose.yaml
@@ -63,9 +64,10 @@ environment:
 ```
 
 :::info
-The init admin is only created on a start with no users in the database and are given super admin priviliges.
+The init admin is only created on a start with no users in the database and is given super admin priviliges.
 Once any user exists after this start, the setting does nothing, so you can drop it from your configuration.
-Make sure to change the password after the first login.
+You can also change the password after the first login, it won't be changed back even when the variables
+are still in the environment.
 :::
 
 ## Additional notes
