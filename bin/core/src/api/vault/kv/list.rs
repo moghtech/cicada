@@ -19,18 +19,26 @@ use crate::{
 
 use super::{
   super::{VaultError, VaultQuery, respond},
-  KvQuery, denied, folders_below, granted_paths, is_list,
+  KvQuery, denied,
+  effective::mapping_failure,
+  folders_below, granted_paths, is_list,
 };
 
 /// LIST under an environment: its child environments the client
-/// can read (as folders), plus its own active secret names, folded
-/// at `/` the way Vault lists folders (`app/db` lists as `app/`,
-/// then `db` under `metadata/<environment>/app`). The two never
-/// collide: a child environment and a secret name (or folder) may
-/// not share a name (see
-/// query::secret::ensure_no_child_environment_collision). Inherited
-/// names are not listed: the listing is what the environment
-/// itself holds, like the native secret listings.
+/// can read (as folders), plus its own active secret names and the
+/// names its own secret mappings hold, folded at `/` the way Vault
+/// lists folders (`app/db` lists as `app/`, then `db` under
+/// `metadata/<environment>/app`). A child environment and a stored
+/// name (or folder) never collide, Core refuses whichever comes
+/// second (see query::secret::ensure_no_child_environment_collision);
+/// a mapping's name that collides with a child the client can read
+/// is left out, since its path reads the child. Inherited names
+/// are not listed: the listing is what the environment itself
+/// holds, its mappings included, like the native secret listings.
+/// A mapping that cannot enumerate its names fails the LIST with
+/// the failure's status, like the env file export: a listing
+/// silently short of a mapping's names would read downstream as
+/// deleted secrets.
 ///
 /// An environment the client cannot read still lists the folders
 /// leading down to the environments it is granted beneath it
@@ -52,32 +60,68 @@ pub(super) async fn list_names(
     keys.extend(below.into_iter().map(|name| format!("{name}/")));
     return Ok(respond(json!({ "keys": keys })));
   }
+  let children =
+    query::environment::list_child_environments(&environment.id)
+      .await?;
   if prefix.is_none() {
     keys.extend(
-      query::environment::list_child_environments(&environment.id)
-        .await?
-        .into_iter()
+      children
+        .iter()
         .filter(|(id, name)| {
           access.can_read(id) || below.contains(name)
         })
         .map(|(_, name)| format!("{name}/")),
     );
   }
+  // The children whose paths win over a mapped name of theirs (a
+  // path resolves to the longest environment the client can read,
+  // see [super::resolve_path]). A folder prefix is never one.
+  let shadowing = children
+    .iter()
+    .filter(|(id, _)| prefix.is_none() && access.can_read(id))
+    .map(|(_, name)| name.as_str())
+    .collect::<BTreeSet<_>>();
   let prefix = prefix
     .map(|prefix| format!("{prefix}/"))
     .unwrap_or_default();
+  // The names under the prefix, folded at the next `/`.
+  let fold = |name: String| -> Option<String> {
+    let rest = name.strip_prefix(&prefix)?;
+    Some(match rest.split_once('/') {
+      Some((folder, _)) => format!("{folder}/"),
+      None => rest.to_string(),
+    })
+  };
   keys.extend(
     query::secret::list_secret_names(&environment.id)
       .await?
       .into_iter()
-      .filter_map(|name| {
-        let rest = name.strip_prefix(&prefix)?;
-        Some(match rest.split_once('/') {
-          Some((folder, _)) => format!("{folder}/"),
-          None => rest.to_string(),
-        })
-      }),
+      .filter_map(&fold),
   );
+  // The environment's own mappings' names: the ones the env file
+  // export carries (`representable_env_name`), like its reads.
+  let chains = query::secret_mapping::mappings_for_environments(
+    std::slice::from_ref(&environment.id),
+  )
+  .await?;
+  if let Some(mappings) = chains.get(&environment.id.0) {
+    for (mapping, provider) in mappings {
+      let names =
+        crate::secret_providers::mapping_names(mapping, provider)
+          .await
+          .map_err(|e| mapping_failure(e, mapping, "enumerate"))?;
+      keys.extend(
+        names
+          .into_iter()
+          .filter(|name| {
+            crate::env_file::representable_env_name(name)
+              && !shadowing
+                .contains(name.split('/').next().unwrap_or(name))
+          })
+          .filter_map(&fold),
+      );
+    }
+  }
   if keys.is_empty() {
     return Err(VaultError::not_found());
   }

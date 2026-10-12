@@ -149,6 +149,9 @@ pub fn router() -> Router {
           "/secret/destroy/{*path}",
           axum::routing::any(kv::destroy),
         )
+        // Runs after authentication. Counts Cicada provider hops, just like the
+        // native api reads (see [hops]).
+        .layer(axum::middleware::from_fn(hops))
         .layer(axum::middleware::from_fn(authenticate)),
     )
     .fallback(|| async {
@@ -201,6 +204,24 @@ fn hiding_server_errors(router: Router) -> Router {
       mogh_error::ServerErrorDetail::Message,
     ))
     .layer(axum::middleware::map_response(in_vault_dialect))
+}
+
+/// [crate::clients::cicada::hops_layer] on the token routes, its
+/// refusals (a garbage header, a chain past the limit) in the
+/// Vault dialect. The KV reads resolve the environment's secret
+/// mappings the way the native reads do, so a chain of Cicada
+/// Cores mapping each other's environments through this API (a
+/// Vault provider pointed at another Core) carries its hop count
+/// here too, and a loop fails fast with 508 instead of recursing
+/// until timeouts.
+async fn hops(
+  req: axum::extract::Request,
+  next: axum::middleware::Next,
+) -> Response {
+  match crate::clients::cicada::hops_layer(req, next).await {
+    Ok(res) => res,
+    Err(e) => VaultError::from(e).into_response(),
+  }
 }
 
 /// The most of a hidden server error's body [in_vault_dialect]
@@ -308,8 +329,16 @@ impl VaultError {
 impl From<mogh_error::Error> for VaultError {
   fn from(e: mogh_error::Error) -> VaultError {
     let e = crate::db::sql::conflict_on_unique_violation(e);
+    // A read failing on the Cicada provider hop limit answers 508,
+    // like the native reads: the calling Core then knows the
+    // failure is the chain's, not the remote store's.
+    let status = if crate::clients::cicada::is_hop_limit(&e.error) {
+      StatusCode::LOOP_DETECTED
+    } else {
+      e.status
+    };
     VaultError {
-      status: e.status,
+      status,
       errors: vec![crate::audit::error_text(&e.error)],
       error: Some(Arc::new(e.error)),
     }
@@ -1055,6 +1084,58 @@ async fn lookup_self(
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  /// The hop count layer on the token routes refuses in the Vault
+  /// dialect (a chain past the limit 508, a garbage header 400),
+  /// and a read failing on the limit converts to 508, as the
+  /// native reads answer it.
+  #[tokio::test]
+  async fn hop_limit_refusals_in_vault_dialect() {
+    use axum::{body::Body, routing::get};
+    use tower::ServiceExt as _;
+    let app = Router::new()
+      .route("/secret/data/{*path}", get(|| async { StatusCode::OK }))
+      .layer(axum::middleware::from_fn(hops));
+    let answer = async |hops: &str| {
+      let response = app
+        .clone()
+        .oneshot(
+          axum::http::Request::builder()
+            .uri("/secret/data/app/x")
+            .header(crate::clients::cicada::HOPS_HEADER, hops)
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+      let status = response.status();
+      let body = axum::body::to_bytes(response.into_body(), 1 << 16)
+        .await
+        .unwrap();
+      (
+        status,
+        serde_json::from_slice::<serde_json::Value>(&body).ok(),
+      )
+    };
+    assert_eq!(answer("3").await.0, StatusCode::OK);
+    let (status, body) = answer("4").await;
+    assert_eq!(status, StatusCode::LOOP_DETECTED);
+    let message =
+      body.unwrap()["errors"][0].as_str().unwrap().to_string();
+    assert!(message.contains("exceeds 3 hops"), "{message}");
+    let (status, body) = answer("many").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+      body.unwrap()["errors"],
+      json!(["Invalid 'x-cicada-hops' header"])
+    );
+    let e = VaultError::from(mogh_error::Error::from(
+      mogh_error::anyhow::Error::from(
+        crate::clients::cicada::HopLimit,
+      ),
+    ));
+    assert_eq!(e.status, StatusCode::LOOP_DETECTED);
+  }
 
   /// The routes answering without a token (the logins, sys/*) keep a
   /// server error's causes to Core's log: their Vault dialect body

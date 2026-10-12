@@ -2,13 +2,18 @@
 //! `<environment path>` or `<environment path>/<name>`: the
 //! longest prefix that is an active environment (`app/prod`) is
 //! the environment, the rest the secret name (which may itself
-//! contain `/`). Reads see the environment's effective secrets,
-//! its ancestors' included (the nearest wins); writes, deletes and
+//! contain `/`). Reads see the environment's effective secrets
+//! exactly as its env file export resolves them: its own stored
+//! secrets, then the values of its secret mappings, then its
+//! ancestors' the same way (see [effective]); writes, deletes and
 //! destroys are local to the addressed environment, so an
-//! inherited name is not found by them (a `cas` write compares
-//! against the version the path reads, see [write::write_secret]).
-//! Versions are the secret's checkpoint chain; delete / undelete
-//! / destroy map onto archive / restore / destroying checkpoints
+//! inherited or mapped name is not found by them (a `cas` write
+//! compares against the version the path reads, see
+//! [write::write_secret]). Versions are the secret's checkpoint
+//! chain (a mapped value has one version, derived from its
+//! mapping's remote state, and an environment itself one derived
+//! from its fingerprint, see [effective]); delete / undelete /
+//! destroy map onto archive / restore / destroying checkpoints
 //! (their data cleared, a tombstone kept, see
 //! [query::checkpoint::destroy_versions]).
 //! Content reads and every write are audited like their native
@@ -47,6 +52,7 @@ use crate::{
 use super::{VaultError, VaultPath, VaultQuery};
 
 mod delete;
+mod effective;
 mod list;
 mod read;
 mod write;
@@ -466,8 +472,11 @@ pub async fn metadata(
   visible(&access, &environment)?;
   match method {
     Method::GET => match name {
-      // Folders (the environment level) hold no metadata.
-      None => Err(VaultError::not_found()),
+      // The environment level: the environment's own version
+      // (see [read::read_environment_metadata]).
+      None => {
+        read::read_environment_metadata(&access, &environment).await
+      }
       Some(name) => {
         read::read_metadata(&client, &access, &environment, name)
           .await

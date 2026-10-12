@@ -450,7 +450,7 @@ To rotate without a gap:
 - The remote environment's **full resolved view**: the secrets it inherits from its ancestors, its own, and the values the remote's own secret mappings resolve for it.
 - Local secrets still win. A secret the local environment holds itself outranks the mapping, while the mapping outranks everything the local environment inherits from its own ancestors, so mapping `app/prod` onto a remote environment lets the remote's whole view, what it inherits included, override the local `app`.
 - One read grant on the remote environment, which covers what it inherits, serves values, names and change detection. Mounts follow the remote through its fingerprint (`GetEnvironmentsFingerprint`), which covers what the remote environment inherits, holds and maps, and when that is volatile, because one of the remote's own mappings cannot be fingerprinted, the local one is volatile too (see [Credential permissions](#credential-permissions)).
-- Mappings can chain across Cores, `A` mapping an environment of `B` that maps one of `C`, up to 3 hops. Each request carries its hop count, and the remote refuses one past 3 hops with `508 Loop Detected`, so mappings between Cores that form a loop fail fast instead of recursing. Never map Cores onto each other in a cycle: with warm caches a loop does not fail, each Core serves the other what it cached, and stale values circle between them instead.
+- Mappings can chain across Cores, `A` mapping an environment of `B` that maps one of `C`, up to 3 hops. Each request carries its hop count, and the remote refuses one past 3 hops with `508 Loop Detected`, so mappings between Cores that form a loop fail fast instead of recursing. A Vault provider pointed at another Core's [Vault compatible API](./ecosystem/vault-api.md) counts the same: its requests carry the hop count too, and that API refuses one past the limit the same way. Never map Cores onto each other in a cycle: with warm caches a loop does not fail, each Core serves the other what it cached, and stale values circle between them instead.
 
 <details>
 <summary>Caching, rate limits, errors, and remote audit logs</summary>
@@ -467,5 +467,3 @@ To rotate without a gap:
 :::warning
 Over plain `http://`, the secret values cross the network unencrypted, and anyone on the path can forge the responses. In API key mode the API secret and the tokens travel in the clear as well. A signing key keeps the credential off the wire, but not the values, so use https wherever possible. Core logs a warning for a Cicada provider on `http://`, secret and [filesystem provider](./filesystems.md#cicada-filesystems) alike, and the UI shows one as well.
 :::
-
-Values a Cicada mapping serves are, like every mapping's, not served by this Core's [Vault compatible API](./ecosystem/vault-api.md#path-mapping), which serves stored secrets only.

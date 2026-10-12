@@ -1,6 +1,6 @@
 # Vault Compatible API
 
-Cicada Core speaks the HashiCorp Vault / OpenBao API under **`/vault/v1`**. Your secrets appear as one **KV version 2** engine mounted at `secret`, so existing Vault tooling reads and writes them with nothing but `VAULT_ADDR` pointed at your deployment. That includes the `vault` / `bao` CLIs, the official SDKs, [External Secrets Operator](https://external-secrets.io/), Vault Agent templates, and even another Cicada's [Vault secret provider](../environments.md#secret-providers), though between two Cicada Cores the native [Cicada secret provider](../environments.md#cicada-secrets) serves more.
+Cicada Core speaks the HashiCorp Vault / OpenBao API under **`/vault/v1`**. Your secrets appear as one **KV version 2** engine mounted at `secret`, each environment read as its env file resolves it, [secret mappings](../environments.md#secret-providers) included, so existing Vault tooling reads and writes them with nothing but `VAULT_ADDR` pointed at your deployment. That includes the `vault` / `bao` CLIs, official SDKs, [External Secrets Operator](https://external-secrets.io/), and Vault Agent templates.
 
 ```bash
 export VAULT_ADDR="https://cicada.example.com/vault"   # clients append /v1 themselves
@@ -17,18 +17,19 @@ KV paths map onto [environments and secrets](../environments.md): the longest le
 
 | Vault path | Cicada meaning |
 |---|---|
-| `secret/data/app/prod/DB_PASSWORD` | The secret `DB_PASSWORD` as `app/prod` sees it (its own, or inherited from `app`), returned as `{"value": ...}` |
-| `secret/data/app/prod` | Read-only map of every secret **stored in Cicada** that `app/prod` sees, inherited ones included, as one name → value object |
-| `secret/metadata/app/prod/DB_PASSWORD` | The secret's metadata and version list (read-only) |
+| `secret/data/app/prod/DB_PASSWORD` | The secret `DB_PASSWORD` as `app/prod` sees it (its own, resolved through one of its secret mappings, or inherited from `app`), returned as `{"value": ...}` |
+| `secret/data/app/prod` | Read-only map of every secret `app/prod` sees, exactly as its env file export serves them: its own, its mappings' values and inherited ones, as one name → value object |
+| `secret/metadata/app/prod/DB_PASSWORD` | The secret's metadata and version list (read-only); a mapped value has one version, a number derived from its mapping's remote state |
+| `secret/metadata/app/prod` | The environment's own version (read-only), a number derived from its [fingerprint](../environments.md#change-detection), which moves whenever something it serves changes |
 | `LIST secret/metadata/` | The root environments the client can read, as folders |
-| `LIST secret/metadata/app` | `app`'s child environments the client can read (`prod/`), plus its own secret names folded at `/` like Vault folders |
+| `LIST secret/metadata/app` | `app`'s child environments the client can read (`prod/`), plus its own secret names and the names its mappings hold, folded at `/` like Vault folders |
 
 ```mermaid
 flowchart LR
   P["secret/data/app/prod/DB_PASSWORD"] --> S["split at the longest leading active environment path the client can read"]
   S -->|environment| E["app/prod"]
   S -->|secret name| N["DB_PASSWORD"]
-  E --> R["read: the effective value, nearest environment up the tree wins"]
+  E --> R["read: the effective value, as the env file resolves it: own secret, then own mappings, then the parent's"]
   N --> R
   E --> W["write / delete: the own secret of app/prod only"]
   N --> W
@@ -36,21 +37,21 @@ flowchart LR
 
 | Operation | Scope |
 |---|---|
-| Read `secret/data/<env>/<name>` | The environment's **effective** secrets: the nearest environment up the tree storing the name wins |
-| Read `secret/data/<env>` | Every secret stored in Cicada that the environment sees, inherited ones included, as one name → value map; read-only |
-| Secret mappings | Not served: values an environment resolves through [secret mappings](../environments.md#secret-providers) have no versions or metadata here, so they are not read, listed or included in the map, and they do not shadow stored ones |
-| Write, delete, undelete, destroy | Local to the addressed environment: writing an inherited name creates the environment's own override, and deleting a name it only inherits is a `404` (delete it where it lives) |
+| Read `secret/data/<env>/<name>` | The environment's **effective** value, as its env file resolves the name: its own stored secret, then its secret mappings in position order, then its parent's the same way, up to the root |
+| Read `secret/data/<env>` | Every secret the environment sees, as its env file export serves them: its own, its mappings' values and inherited ones, as one name → value map; read-only |
+| Secret mappings | Served like stored secrets, as the env file export serves them. A value a [secret mapping](../environments.md#secret-providers) resolves has no history: it reads as **one version**, a number derived from the mapping's remote state rather than a counter, so it changes when the remote store's state does and a Vault provider on another Core following it refetches; `?version=` other than `0` or that number is a `404`. Its metadata reports that one version, timed by the mapping's last change, and the LIST of its environment lists the mapping's names beside the environment's own (one that collides with a child environment is left out, since its path reads the child). A mapping that cannot resolve fails the read with its failure, never a `200` short of its values, and a name env file syntax cannot carry is left out, as the export leaves it. A Path mode mapping's nested names (`db/password`) read through their path like an interpolation placeholder does, though the map and the LIST, like the export, carry the location's direct names only |
+| Write, delete, undelete, destroy | Local to the addressed environment: writing an inherited or mapped name creates the environment's own override, which outranks its mappings, and deleting a name it only inherits or maps is a `404` (delete it where it lives, or remove the mapping) |
 | Creating environments | Never implicit, since an environment carries its [encryption key](../encryption.md): a path under no environment is refused (`404`, or `403` for a scoped client), so create environments over the [native API](./api.md) or UI first |
 | Access control | [Identical](../access-control.md) to the native API: policies and [implied access](../access-control.md#implied-access) grant environments, writes require a policy's `secret_write`, and the permanent removals (destroy, the second metadata delete) take an admin |
 
-So if `app/prod` resolves `DB_PASSWORD` through a mapping while `app` stores `DB_PASSWORD`, interpolation and env-file exports serve the mapping's value, but `secret/data/app/prod/DB_PASSWORD` serves `app`'s.
+So if `app/prod` resolves `DB_PASSWORD` through a mapping while `app` stores `DB_PASSWORD`, `secret/data/app/prod/DB_PASSWORD` serves the mapping's value, as interpolation and the env file export do, and `secret/data/app/DB_PASSWORD` serves the stored one. A secret `app/prod` stores itself outranks its mappings.
 
 :::info Single-value writes
 Cicada secrets hold a single value, so writes send `{"data": {"value": ...}}` (or another single-entry map; non-string values are stored as compact JSON). A map of more than one entry is refused with `400` rather than storing one field and dropping the rest, so `vault kv put secret/app/db value=pw username=admin` fails instead of losing `username`. `PATCH` writes like `PUT`, since merging into a single value replaces it.
 :::
 
 :::tip Between Cicada Cores
-The two read shapes match the **Path** and **Map** modes of Cicada's own secret providers, so another Cicada's Vault secret provider reads this API with no further configuration. Prefer the [Cicada secret provider](../environments.md#cicada-secrets) though, which reads this Core's native API instead: it serves an environment's full resolved view, the values of its secret mappings included, reads an environment without secrets as an empty map where the map view here answers `404`, and follows changes through this Core's own fingerprint, where a Vault provider's Map mode finds no environment level metadata here to detect them with.
+The two read shapes match the **Path** and **Map** modes of Cicada's own secret providers, so another Cicada's Vault secret provider reads this API with no further configuration, and gets an environment's full resolved view, the values of its secret mappings included. It follows this Core's changes through the versions here, which an environment derives from its fingerprint and a mapped value from its mapping's remote state. Prefer the [Cicada secret provider](../environments.md#cicada-secrets) though, which reads this Core's native API instead: it reads an environment without secrets as an empty map where the map view here answers `404`, and needs no Vault token. Either way the requests between Cores carry their [hop count](../environments.md#cicada-secrets), so mappings forming a loop through this API fail fast with `508` as well.
 :::
 
 <details>
@@ -67,7 +68,7 @@ The two read shapes match the **Path** and **Map** modes of Cicada's own secret 
 
 ## Versions, delete, undelete, destroy
 
-KV v2 versioning maps onto Cicada's [checkpoints and archive](../checkpoints.md): versions are the secret's checkpoint chain, delete and undelete are archive and restore, and destroy erases a version's checkpoint data while the version stays listed.
+KV v2 versioning maps onto Cicada's [checkpoints and archive](../checkpoints.md): versions are the secret's checkpoint chain, delete and undelete are archive and restore, and destroy erases a version's checkpoint data while the version stays listed. A value a secret mapping resolves has no checkpoints here: it is served as one version, a number derived from the mapping's remote state rather than a counter (`?version=` takes that number, any other is a `404`), its metadata lists that version alone, and there is nothing of it to delete, undelete or destroy; writing the name stores the environment's own secret over it. An environment itself reports one version the same way, in its map read and at `secret/metadata/<environment>`, derived from its [fingerprint](../environments.md#change-detection), so it moves whenever a secret, a mapping or a remote store it serves changes (while the fingerprint is volatile, every minute).
 
 | Vault operation | Cicada effect | Notes |
 |---|---|---|
@@ -83,14 +84,14 @@ Content reads and writes here are recorded in the [audit logs](../audit-logs.md)
 <details>
 <summary>Check-and-set, inheritance, undelete conflicts and audit targets</summary>
 
-- For an environment without an active secret of its own under the name, the current version is the one it sees up the tree: an inherited active one, or else its own soft-deleted one (an ancestor's soft-deleted one does not count). So `cas=0` ("create only") is refused on a path that reads as existing, and a write naming the inherited (or deleted) version creates the environment's own secret, whose versions start again at 1.
+- For an environment without an active secret of its own under the name, the current version is the one the path reads: a mapped value's version, an inherited active secret's, or else its own soft-deleted one's (an ancestor's soft-deleted one does not count). So `cas=0` ("create only") is refused on a path that reads as existing, and a write naming the mapped, inherited (or deleted) version creates the environment's own secret, whose versions start again at 1. Reading a mapped name's version first means consulting its store (cached per mapping), which such a `cas` write does under the name's write lock.
 - Writes are serialized inside Core per secret, so two writers sending `cas=N` at once cannot both win, and the loser gets the `400` to re-read and retry. Plain writes are serialized too, so two first writes of a new name both land, as versions 1 and 2, the way Vault takes both.
 - An update's `cas` is checked again on the secret's locked row as it writes, so it also holds against writers that don't go through this API: a value saved from the UI, the CLI or Terraform (or through another Core instance) in between makes the write fail with the same `400` instead of landing over a version the client never read.
-- **Deleted secrets are not inherited.** Only active secrets are read through a child path. A secret soft deleted in `app` is reachable, its old versions and metadata included, only through `app`'s own paths (`secret/data/app/NAME?version=N`, `secret/metadata/app/NAME`), never through `app/prod`, so a client granted `app/prod` alone cannot read what was deleted above it. `app/prod`'s own soft-deleted secret stays reachable at its own path, unless `app` holds an active secret of the same name, which the path then reads, versions and metadata included. Either way a soft-deleted secret's versions and metadata are served to admins only.
+- **Deleted secrets are not inherited.** Only active secrets are read through a child path. A secret soft deleted in `app` is reachable, its old versions and metadata included, only through `app`'s own paths (`secret/data/app/NAME?version=N`, `secret/metadata/app/NAME`), never through `app/prod`, so a client granted `app/prod` alone cannot read what was deleted above it. `app/prod`'s own soft-deleted secret stays reachable at its own path, unless an active secret up the tree or a mapping serves the name, which the path then reads, versions and metadata included. Either way a soft-deleted secret's versions and metadata are served to admins only.
 - Deleting checkpoints through the native API follows the destroy rule (the newest checkpoint is refused), so version numbers never rewind there either. A version deleted that way drops out of the metadata, where a destroyed one stays listed.
 - While a soft-deleted secret's encryption key is archived, its old versions, its metadata and the undelete answer `409` until the key is restored.
 - If an active secret took the name meanwhile, the undelete's restore adds a ` (restored)` suffix, reported as a Vault warning.
-- A secret read records the secret it served, so it shows on the secret's page and on the page of the environment holding it, which is an ancestor for an inherited read. An environment map read records the environment and the ancestors it inherits from, so it shows on their pages too, and a read that found nothing records the name in the addressed environment.
+- A secret read records the secret it served, so it shows on the secret's page and on the page of the environment holding it, which is an ancestor for an inherited read. An environment map read records the environment and the ancestors it inherits from, so it shows on their pages too, and a read that found nothing, or that a mapping served (no stored secret did), records the name in the addressed environment.
 
 </details>
 
@@ -145,7 +146,7 @@ For the JWT login:
 
 ## Reading Cicada from External Secrets Operator
 
-Anything that can read a Vault KV v2 store can read Cicada. An External Secrets Operator `SecretStore` needs only the address, the mount, and a token.
+Anything that can read a Vault KV v2 store can read Cicada. An External Secrets Operator `SecretStore` needs only the address, the mount, and a token. What it reads is what a Periphery mount or the env file export serves, the values of secret mappings included, so an environment pulling values from another store hands them on through here too.
 
 ```yaml
 apiVersion: external-secrets.io/v1

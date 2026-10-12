@@ -6,8 +6,9 @@ use cicada_client::api::read::{
   GetEnvironmentsFingerprint, GetEnvironmentsFingerprintResponse,
   GetSecret, GetSecretInfo, ListArchivedSecrets, ListSecrets,
 };
-use cicada_client::entities::environment::{
-  EnvironmentId, EnvironmentRecord,
+use cicada_client::entities::{
+  Iso8601Timestamp,
+  environment::{EnvironmentId, EnvironmentRecord},
 };
 use mogh_error::{
   AddStatusCodeError as _, StatusCode, anyhow::anyhow,
@@ -367,6 +368,18 @@ async fn merged_environment_entries(
   }
   let requested =
     resolve_permitted_environments(client, references).await?;
+  resolved_environment_entries(requested, local_only).await
+}
+
+/// [merged_environment_entries] after the permission checks: the
+/// resolution itself, on environments the caller resolved and is
+/// granted, sorted by name. Shared with the Vault compatible API's
+/// environment map read, which serves one environment exactly as
+/// its env file export resolves it.
+pub(crate) async fn resolved_environment_entries(
+  requested: Vec<EnvironmentRecord>,
+  local_only: bool,
+) -> mogh_error::Result<Vec<EnvFileEntry>> {
   let environments = if local_only {
     last_places(requested)
       .into_iter()
@@ -561,6 +574,21 @@ impl Resolve<ReadArgs> for GetEnvironmentsFingerprint {
 pub(crate) async fn environments_fingerprint(
   environments: &[EnvironmentRecord],
 ) -> mogh_error::Result<GetEnvironmentsFingerprintResponse> {
+  Ok(environments_state(environments).await?.0)
+}
+
+/// [environments_fingerprint], with the latest change among the
+/// environments' stored secrets, mappings and providers (None
+/// without any: nothing serves the environments). The Vault
+/// compatible API reports an environment through both, its
+/// version derived from the fingerprint and timed by the change.
+pub(crate) async fn environments_state(
+  environments: &[EnvironmentRecord],
+) -> mogh_error::Result<(
+  GetEnvironmentsFingerprintResponse,
+  Option<Iso8601Timestamp>,
+)> {
+  let mut updated_at: Option<Iso8601Timestamp> = None;
   {
     use std::fmt::Write as _;
     let ids = environments
@@ -583,6 +611,7 @@ pub(crate) async fn environments_fingerprint(
       )
       .await?
       {
+        updated_at = updated_at.max(Some(secret.updated_at));
         writeln!(
           input,
           "secret {} {} {}",
@@ -599,6 +628,9 @@ pub(crate) async fn environments_fingerprint(
         continue;
       };
       for (mapping, provider) in chain {
+        updated_at = updated_at
+          .max(Some(mapping.updated_at))
+          .max(Some(provider.updated_at));
         writeln!(
           input,
           "mapping {} {} {} provider {} {}",
@@ -645,10 +677,13 @@ pub(crate) async fn environments_fingerprint(
       .iter()
       .map(|byte| format!("{byte:02x}"))
       .collect();
-    Ok(GetEnvironmentsFingerprintResponse {
-      fingerprint,
-      volatile,
-    })
+    Ok((
+      GetEnvironmentsFingerprintResponse {
+        fingerprint,
+        volatile,
+      },
+      updated_at,
+    ))
   }
 }
 

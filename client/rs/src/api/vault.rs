@@ -283,7 +283,7 @@ pub fn token_revoke_self() {}
   get,
   path = "/secret/data/{path}",
   tag = TAG,
-  description = "Read a secret. `<environment>` is the environment's path (`app/prod`), and reads see its effective secrets: `<environment>/<name>` returns the value of the secret under the `value` field, its own or inherited from the nearest ancestor holding the name; `<environment>` alone is the read only Map mode view — every secret the environment sees, its ancestors' included (the nearest wins), as one name -> value map. Old versions of archived (soft deleted) secrets stay readable to admins, everyone else gets the 404 of a missing secret. A soft deleted or destroyed version answers 404 with its metadata (`deletion_time` set, or `destroyed: true`) and `data` null, as on Vault.",
+  description = "Read a secret. `<environment>` is the environment's path (`app/prod`), and reads see its effective secrets as its env file resolves them: `<environment>/<name>` returns the value under the `value` field — the environment's own secret, else the value one of its secret mappings resolves (served as one version, a number derived from the mapping's remote state), else the nearest ancestor's the same way; `<environment>` alone is the read only Map mode view — every secret the environment sees, its mappings' values and its ancestors' included, as one name -> value map. Old versions of archived (soft deleted) secrets stay readable to admins, everyone else gets the 404 of a missing secret. A soft deleted or destroyed version answers 404 with its metadata (`deletion_time` set, or `destroyed: true`) and `data` null, as on Vault.",
   params(
     ("path" = String, Path, description = "`<environment>` or `<environment>/<name>`: the longest leading part that is an environment's path (`app/prod`) the client can read is the environment, the rest the name (which may contain `/`)"),
     ("version" = Option<i32>, Query, description = "Read this version of the secret's checkpoint chain instead of the current value"),
@@ -338,7 +338,7 @@ pub fn delete_kv_secret() {}
   get,
   path = "/secret/metadata/{path}",
   tag = TAG,
-  description = "Secret metadata: the full version map of the checkpoint chain, destroyed versions included (`destroyed: true`). `?list=true`, or the LIST method, instead lists what is under the path: the environment's child environments the client can read, as folders, and its own secret names, folded at `/` like Vault folders (inherited names are not listed). An environment the client cannot read lists only the folders leading down to the environments it is granted beneath it.",
+  description = "Secret metadata: the full version map of the checkpoint chain, destroyed versions included (`destroyed: true`); a value a secret mapping resolves reports one version, a number derived from its mapping's remote state, and `<environment>` alone the environment's own, derived from its fingerprint. `?list=true`, or the LIST method, instead lists what is under the path: the environment's child environments the client can read, as folders, and its own secret names and the names its secret mappings hold, folded at `/` like Vault folders (inherited names are not listed). An environment the client cannot read lists only the folders leading down to the environments it is granted beneath it.",
   params(
     ("path" = String, Path, description = "`<environment>/<name>` (or `<environment>` for LIST)"),
     ("list" = Option<bool>, Query, description = "`true` lists child names instead of reading metadata"),

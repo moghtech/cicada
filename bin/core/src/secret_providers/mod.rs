@@ -352,6 +352,30 @@ pub async fn fetch_mapping_entries(
   }
 }
 
+/// Every name the mapping holds, for the Vault surface's LIST:
+/// the keys of the Map mode map (fetched whole into the cache when
+/// it does not hold it, as the export's enumeration does: a Map
+/// mode store has no names without the values), or the Path mode
+/// enumeration (see [fetch_mapping_entries]), TTL cached like
+/// values.
+pub async fn mapping_names(
+  mapping: &SecretMappingRecord,
+  provider: &SecretProviderRecord,
+) -> mogh_error::Result<Vec<String>> {
+  let ttl = Duration::from_secs(provider.cache_ttl_secs);
+  match mapping.mode {
+    SecretMappingMode::Map => Ok(
+      cached_map(mapping, provider, ttl)
+        .await?
+        .into_keys()
+        .collect(),
+    ),
+    SecretMappingMode::Path => {
+      cached_names(mapping, provider, ttl).await
+    }
+  }
+}
+
 /// The mapping's Path mode name enumeration, from cache or listed
 /// fresh.
 async fn cached_names(

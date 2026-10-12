@@ -16,7 +16,7 @@ use futures_util::{StreamExt as _, TryStreamExt as _, stream};
 use crate::clients::{
   CachedToken, FAN_OUT, MAX_WALK_DEPTH, MAX_WALK_NODES,
   MAX_WALK_PATH_BYTES, PAYLOAD_CAP, ProviderCredential,
-  SMALL_ANSWER_CAP, TokenCache, ensure_success, found_json,
+  SMALL_ANSWER_CAP, TokenCache, cicada, ensure_success, found_json,
   http_client, send_json, send_request, url_with_segments,
 };
 
@@ -749,12 +749,22 @@ impl Vault {
   /// Send an authenticated request. A 403 on a reused AppRole
   /// token (revoked, or expired ahead of its lease) drops it from
   /// the shared cache and retries once with a fresh login.
+  ///
+  /// The endpoint may be another Cicada Core's Vault compatible
+  /// API, which resolves the environment's mappings like its
+  /// native reads: the request carries the Cicada provider hop
+  /// count ([cicada::current_hops] + 1), so mappings between Cores
+  /// forming a loop through it fail fast too. Past the limit the
+  /// Core at the other end refuses the request (508, typed by
+  /// [ensure_success]); nothing is refused here, since the endpoint
+  /// may as well be a Vault or OpenBao, which ignores the header.
   async fn send(
     &self,
     method: reqwest::Method,
     url: reqwest::Url,
     body: Option<&serde_json::Value>,
   ) -> mogh_error::anyhow::Result<reqwest::Response> {
+    let hops = cicada::current_hops().saturating_add(1);
     let client = http_client("Vault")?;
     let token = self.token().await?;
     let namespace = self.namespace.as_deref();
@@ -765,6 +775,7 @@ impl Vault {
       body,
       token.expose_secret(),
       namespace,
+      hops,
     )
     .await?;
     if response.status() == reqwest::StatusCode::FORBIDDEN
@@ -781,6 +792,7 @@ impl Vault {
         body,
         token.expose_secret(),
         namespace,
+        hops,
       )
       .await;
     }
@@ -983,10 +995,12 @@ async fn dispatch(
   body: Option<&serde_json::Value>,
   token: &str,
   namespace: Option<&str>,
+  hops: u8,
 ) -> mogh_error::anyhow::Result<reqwest::Response> {
   let mut request = client
     .request(method, url.clone())
-    .header(TOKEN_HEADER, token);
+    .header(TOKEN_HEADER, token)
+    .header(cicada::HOPS_HEADER, hops.to_string());
   if let Some(namespace) = namespace {
     request = request.header(NAMESPACE_HEADER, namespace);
   }
@@ -1254,6 +1268,58 @@ mod tests {
   /// are under the configured mount, and the login goes to the
   /// configured auth mount. A client without settings sends no
   /// namespace and logs in at `auth/approle`.
+  /// A 508 from the endpoint is the Cicada provider chain's hop
+  /// limit somewhere past it (only a Cicada Core answers one):
+  /// typed, so the chain fails the way one through the native api
+  /// does, and the failure is never cached as the remote's.
+  #[tokio::test]
+  async fn remote_hop_limit_is_typed() {
+    use crate::db::tests::cicada_mock::MockCore;
+    let mock = MockCore::start().await;
+    mock.script(
+      "/v1/secret/data/app/X",
+      axum::http::StatusCode::LOOP_DETECTED,
+      r#"{"errors":["Cicada provider chain exceeds 3 hops"]}"#,
+    );
+    let vault = Vault::new(
+      &mock.endpoint(),
+      "secret/app",
+      ProviderCredential::Inline("token".into()),
+      None,
+    )
+    .unwrap();
+    let err =
+      vault.fetch_value("X", DEFAULT_FIELD).await.unwrap_err();
+    assert!(cicada::is_hop_limit(&err), "{err:#}");
+  }
+
+  /// What the client sends as the Cicada provider hop count: the
+  /// request's own plus one, past the limit as well (the Core at
+  /// the other end refuses it, a Vault ignores it).
+  #[tokio::test]
+  async fn hop_count_follows_the_request() {
+    use crate::db::tests::cicada_mock::MockCore;
+    let mock = MockCore::start().await;
+    let vault = Vault::new(
+      &mock.endpoint(),
+      "secret/app",
+      ProviderCredential::Inline("token".into()),
+      None,
+    )
+    .unwrap();
+    for (hops, expected) in [(0, "1"), (2, "3"), (3, "4")] {
+      cicada::with_hops(hops, vault.fetch_value("X", DEFAULT_FIELD))
+        .await
+        .ok();
+      let seen = mock.seen_at("/v1/secret/data/app/X");
+      assert_eq!(
+        seen.last().unwrap().header("x-cicada-hops"),
+        Some(expected),
+        "{hops}"
+      );
+    }
+  }
+
   #[tokio::test]
   async fn namespaced_vaults_with_nested_mounts() {
     use crate::db::tests::cicada_mock::MockCore;
@@ -1304,6 +1370,16 @@ mod tests {
       assert_eq!(
         request.header("x-vault-namespace"),
         Some("admin/team-a"),
+        "{} {}",
+        request.method,
+        request.path
+      );
+      // Every request but the login carries the Cicada provider
+      // hop count: the endpoint may be another Core's Vault
+      // compatible API, which resolves mappings of its own.
+      assert_eq!(
+        request.header("x-cicada-hops"),
+        (!request.path.ends_with("/login")).then_some("1"),
         "{} {}",
         request.method,
         request.path

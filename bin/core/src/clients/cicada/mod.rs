@@ -104,7 +104,13 @@ pub fn current_hops() -> u8 {
 }
 
 /// The hop count an outbound call carries, or [HopLimit] past
-/// [MAX_HOPS] (nothing is sent then).
+/// [MAX_HOPS] (nothing is sent then). The Vault client
+/// ([crate::clients::vault]) sends [current_hops] + 1 as well,
+/// since its endpoint may be another Core's Vault compatible API,
+/// which resolves the environment's mappings like the native reads
+/// do; it does not refuse locally, since a Vault or OpenBao ignores
+/// the header, and a Core past the limit refuses the request itself
+/// ([hops_layer]).
 fn outbound_hops() -> anyhow::Result<u8> {
   let next =
     HOPS.try_with(|hops| *hops).unwrap_or(0).saturating_add(1);
@@ -112,6 +118,16 @@ fn outbound_hops() -> anyhow::Result<u8> {
     return Err(HopLimit.into());
   }
   Ok(next)
+}
+
+/// Runs `fut` as a request `hops` hops in would, for the tests of
+/// what the clients send.
+#[cfg(test)]
+pub(crate) async fn with_hops<T>(
+  hops: u8,
+  fut: impl Future<Output = T>,
+) -> T {
+  HOPS.scope(hops, fut).await
 }
 
 /// The `/read` router layer reading [HOPS_HEADER] (absent = 0):

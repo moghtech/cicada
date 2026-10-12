@@ -1744,9 +1744,470 @@ pub(crate) async fn vault_kv_suite() {
     .await
     .unwrap();
 
+  // Secret mappings. The reads serve what the environment's env
+  // file export resolves: a value one of its mappings resolves
+  // outranks a parent's stored secret of the name and is outranked
+  // by its own, and shows in the map, in the Path mode read (as one
+  // version, derived from the mapping's remote state), in the
+  // metadata and in the LIST. A `cas` write compares against that
+  // version, and the deletes, local to the environment, never find
+  // it. The environment itself reports one version, derived from
+  // its fingerprint, in its map read and at its metadata path.
+  let vault = crate::db::tests::vault_mock::MockVault::start().await;
+  vault.put(
+    "kv/mapped",
+    json!({
+      "MAPPED": "from-vault",
+      "SHARED": "mapped-shared",
+      "DUP": "map-dup",
+      "nested/name": "nested",
+      "bad=name": "unrepresentable",
+    }),
+  );
+  vault.put("kv/path/PATHED", json!({ "value": "pathed" }));
+  vault.put("kv/path/DUP", json!({ "value": "path-dup" }));
+  vault.put("kv/path/nested/deep", json!({ "value": "deep" }));
+  vault.put(
+    "kv/root",
+    json!({
+      "ROOT_MAPPED": "root-mapped",
+      "child": "collides",
+      "child/x": "collides-too",
+    }),
+  );
+  let token = std::env::temp_dir().join(format!(
+    "cicada-test-{}-kv-vault-token",
+    crate::db::sql::new_id()
+  ));
+  std::fs::write(&token, "test-token").unwrap();
+  let provider = async |name: &str, endpoint: String| {
+    query::secret_provider::create_secret_provider(
+      query::secret_provider::CreateSecretProviderQuery {
+        id: crate::db::sql::new_id(),
+        name: String::from(name),
+        kind:
+          cicada_client::entities::secret_provider::SecretProviderKind::Vault,
+        endpoint,
+        auth_endpoint: None,
+        credential_id: None,
+        token_path: Some(token.to_string_lossy().to_string()),
+        encryption_key: None,
+        credential: None,
+        cache_ttl_secs: 60,
+        namespace: None,
+        kv_mount: None,
+        approle_mount: None,
+      },
+    )
+    .await
+    .unwrap()
+  };
+  let vault_provider = provider("kv-vault", vault.endpoint()).await;
+  let map_root =
+    query::environment::create_environment(CreateEnvironment {
+      parent: None,
+      name: String::from("kv-map"),
+      description: String::new(),
+      encryption_key: Some(key.id.clone()),
+    })
+    .await
+    .unwrap();
+  let map_child =
+    query::environment::create_environment(CreateEnvironment {
+      parent: Some(map_root.id.clone()),
+      name: String::from("child"),
+      description: String::new(),
+      encryption_key: Some(key.id.clone()),
+    })
+    .await
+    .unwrap();
+  // Nothing serves the environments yet: no metadata, like no map.
+  assert_eq!(
+    err_status(get_metadata(&admin, "kv-map/child").await),
+    StatusCode::NOT_FOUND
+  );
+  ok(put(&admin, "kv-map/SHARED", write_body("parent")).await);
+  ok(
+    put(&admin, "kv-map/PARENT_ONLY", write_body("parent-only"))
+      .await,
+  );
+  let mapping = async |name: &str,
+                       environment: &EnvironmentId,
+                       provider: &str,
+                       position: i64,
+                       mode,
+                       path: &str| {
+    query::secret_mapping::create_secret_mapping(
+      query::secret_mapping::CreateSecretMappingQuery {
+        id: crate::db::sql::new_id(),
+        name: String::from(name),
+        environment: crate::db::sql::id_uuid(environment).unwrap(),
+        provider: uuid_of(provider),
+        position,
+        mode,
+        path: String::from(path),
+        field: None,
+      },
+    )
+    .await
+    .unwrap()
+  };
+  use cicada_client::entities::secret_mapping::SecretMappingMode;
+  // Created first but second in position: the chain is ordered by
+  // position, not creation.
+  mapping(
+    "kv-path-mapping",
+    &map_child.id,
+    &vault_provider.id.0,
+    1,
+    SecretMappingMode::Path,
+    "kv/path",
+  )
+  .await;
+  let map_mapping = mapping(
+    "kv-mapping",
+    &map_child.id,
+    &vault_provider.id.0,
+    0,
+    SecretMappingMode::Map,
+    "kv/mapped",
+  )
+  .await;
+
+  // The map: the mappings' values over the parent's stored secret
+  // of the same name, beside what the child inherits, the lowest
+  // position winning a name both mappings hold; a name env syntax
+  // cannot carry is left out, as the export leaves it, and so is
+  // a Path mode mapping's nested name, which the enumeration does
+  // not list. The parent's own map stays its stored secrets.
+  let body = body_json(get(&admin, "kv-map/child", None).await).await;
+  assert_eq!(
+    body["data"]["data"],
+    json!({
+      "DUP": "map-dup",
+      "MAPPED": "from-vault",
+      "nested/name": "nested",
+      "PARENT_ONLY": "parent-only",
+      "PATHED": "pathed",
+      "SHARED": "mapped-shared",
+    })
+  );
+  let body = body_json(get(&admin, "kv-map", None).await).await;
+  assert_eq!(
+    body["data"]["data"],
+    json!({ "PARENT_ONLY": "parent-only", "SHARED": "parent" })
+  );
+
+  // Path mode: a mapped value reads as the one version its
+  // metadata reports, derived from the mapping's remote state, and
+  // nothing else; the parent's path reads the parent's own secret.
+  // The name the map leaves out is not served either, while a Path
+  // mode mapping's nested name reads like an interpolation
+  // placeholder does.
+  let body =
+    body_json(get_metadata(&admin, "kv-map/child/MAPPED").await)
+      .await;
+  let mapped_version =
+    body["data"]["current_version"].as_i64().unwrap();
+  assert!(mapped_version > 0);
+  assert_eq!(body["data"]["oldest_version"], mapped_version);
+  assert_eq!(
+    body["data"]["versions"][mapped_version.to_string()]["destroyed"],
+    false
+  );
+  let body =
+    body_json(get(&admin, "kv-map/child/SHARED", None).await).await;
+  assert_eq!(body["data"]["data"]["value"], "mapped-shared");
+  assert_eq!(body["data"]["metadata"]["version"], mapped_version);
+  let body = body_json(
+    get(&admin, "kv-map/child/MAPPED", Some(mapped_version)).await,
+  )
+  .await;
+  assert_eq!(body["data"]["data"]["value"], "from-vault");
+  assert_eq!(
+    err_status(
+      get(&admin, "kv-map/child/MAPPED", Some(mapped_version + 1))
+        .await
+    ),
+    StatusCode::NOT_FOUND
+  );
+  let body =
+    body_json(get(&admin, "kv-map/SHARED", None).await).await;
+  assert_eq!(body["data"]["data"]["value"], "parent");
+  assert_eq!(
+    err_status(get(&admin, "kv-map/child/bad=name", None).await),
+    StatusCode::NOT_FOUND
+  );
+  let body =
+    body_json(get(&admin, "kv-map/child/DUP", None).await).await;
+  assert_eq!(body["data"]["data"]["value"], "map-dup");
+  let body =
+    body_json(get(&admin, "kv-map/child/nested/deep", None).await)
+      .await;
+  assert_eq!(body["data"]["data"]["value"], "deep");
+  // The Path mode mapping's own state versions its values apart
+  // from the Map mode mapping's.
+  let body =
+    body_json(get(&admin, "kv-map/child/PATHED", None).await).await;
+  assert_eq!(body["data"]["data"]["value"], "pathed");
+  let pathed_version = body["data"]["metadata"]["version"].clone();
+  assert_ne!(pathed_version, mapped_version);
+
+  // The environment's own version, derived from its fingerprint:
+  // the map read's metadata and `metadata/<environment>` agree,
+  // and it moves when a stored secret is written and when the
+  // remote store's state moves (here seen once the cached state
+  // expires, forced by an invalidation).
+  let body = body_json(get(&admin, "kv-map/child", None).await).await;
+  let environment_version =
+    body["data"]["metadata"]["version"].clone();
+  let body =
+    body_json(get_metadata(&admin, "kv-map/child").await).await;
+  assert_eq!(body["data"]["current_version"], environment_version);
+  assert_eq!(body["data"]["oldest_version"], environment_version);
+  ok(put(&admin, "kv-map/child/BUMP", write_body("bump")).await);
+  let body =
+    body_json(get_metadata(&admin, "kv-map/child").await).await;
+  assert_ne!(body["data"]["current_version"], environment_version);
+  let environment_version = body["data"]["current_version"].clone();
+  vault.put(
+    "kv/mapped",
+    json!({
+      "MAPPED": "rotated",
+      "SHARED": "mapped-shared",
+      "DUP": "map-dup",
+      "nested/name": "nested",
+    }),
+  );
+  crate::secret_providers::provider_cache()
+    .invalidate(&map_mapping.id.0);
+  let body =
+    body_json(get_metadata(&admin, "kv-map/child").await).await;
+  assert_ne!(body["data"]["current_version"], environment_version);
+  let body =
+    body_json(get(&admin, "kv-map/child/MAPPED", None).await).await;
+  assert_eq!(body["data"]["data"]["value"], "rotated");
+  assert_ne!(body["data"]["metadata"]["version"], mapped_version);
+  let mapped_version =
+    body["data"]["metadata"]["version"].as_i64().unwrap();
+
+  // LIST: the mappings' names beside the environment's own, folded
+  // like them, a Path mode mapping's direct names only; inherited
+  // names stay unlisted.
+  let body = body_json(list(&admin, "kv-map/child").await).await;
+  assert_eq!(
+    body["data"]["keys"],
+    json!(["BUMP", "DUP", "MAPPED", "PATHED", "SHARED", "nested/"])
+  );
+  let body =
+    body_json(list(&admin, "kv-map/child/nested").await).await;
+  assert_eq!(body["data"]["keys"], json!(["name"]));
+
+  // A read a mapping serves is recorded by name in the addressed
+  // environment, like a read that found no secret: there is no
+  // secret to record.
+  let log = wait_reads(vec![uuid_of(&map_child.id.0)], |log| {
+    log
+      .target
+      .as_ref()
+      .and_then(|target| target.name.as_deref())
+      == Some("SHARED")
+      && log.error.is_none()
+  })
+  .await;
+  let target = log.target.unwrap();
+  assert_eq!(target.kind, LogTargetKind::Secret);
+  assert!(target.id.is_none());
+
+  // A `cas` write compares against what the path reads: a mapped
+  // value's one version, so `cas=0` (create only) is refused and
+  // the mapped version creates the environment's own secret, which
+  // outranks the mapping from then on, at a version 1 of its own.
+  assert_eq!(
+    err_status(
+      put(&admin, "kv-map/child/MAPPED", cas_body("own", 0)).await
+    ),
+    StatusCode::BAD_REQUEST
+  );
+  let body = body_json(
+    put(
+      &admin,
+      "kv-map/child/MAPPED",
+      cas_body("own", mapped_version),
+    )
+    .await,
+  )
+  .await;
+  assert_eq!(body["data"]["version"], 1);
+  let body =
+    body_json(get(&admin, "kv-map/child/MAPPED", None).await).await;
+  assert_eq!(body["data"]["data"]["value"], "own");
+  let body = body_json(get(&admin, "kv-map/child", None).await).await;
+  assert_eq!(body["data"]["data"]["MAPPED"], "own");
+
+  // The deletes are local to the environment: a mapped name it
+  // holds no secret of is not found. Deleting the own override
+  // reads the mapping again, at its one version: the archived
+  // secret is not what the path reads.
+  assert_eq!(
+    err_status(delete(&admin, "kv-map/child/SHARED").await),
+    StatusCode::NOT_FOUND
+  );
+  assert_eq!(
+    err_status(delete_metadata(&admin, "kv-map/child/SHARED").await),
+    StatusCode::NOT_FOUND
+  );
+  ok(delete(&admin, "kv-map/child/MAPPED").await);
+  let body =
+    body_json(get(&admin, "kv-map/child/MAPPED", None).await).await;
+  assert_eq!(body["data"]["data"]["value"], "rotated");
+  let body = body_json(
+    get(&admin, "kv-map/child/MAPPED", Some(mapped_version)).await,
+  )
+  .await;
+  assert_eq!(body["data"]["data"]["value"], "rotated");
+  assert_eq!(
+    err_status(get(&admin, "kv-map/child/MAPPED", Some(1)).await),
+    StatusCode::NOT_FOUND
+  );
+
+  // An ancestor's mapping serves through the child like an
+  // inherited secret, unlisted there; the parent lists it beside
+  // its own names, but not a mapped name a child the client reads
+  // shadows (`child`, `child/x`: their paths read the child), which
+  // the map still carries.
+  mapping(
+    "kv-root-mapping",
+    &map_root.id,
+    &vault_provider.id.0,
+    0,
+    SecretMappingMode::Map,
+    "kv/root",
+  )
+  .await;
+  let body =
+    body_json(get(&admin, "kv-map/child/ROOT_MAPPED", None).await)
+      .await;
+  assert_eq!(body["data"]["data"]["value"], "root-mapped");
+  let body = body_json(list(&admin, "kv-map/child").await).await;
+  assert!(
+    !body["data"]["keys"]
+      .as_array()
+      .unwrap()
+      .iter()
+      .any(|key| key == "ROOT_MAPPED")
+  );
+  let body = body_json(list(&admin, "kv-map").await).await;
+  assert_eq!(
+    body["data"]["keys"],
+    json!(["PARENT_ONLY", "ROOT_MAPPED", "SHARED", "child/"])
+  );
+  let body = body_json(get(&admin, "kv-map", None).await).await;
+  assert_eq!(body["data"]["data"]["child"], "collides");
+  assert_eq!(body["data"]["data"]["child/x"], "collides-too");
+  assert_eq!(
+    err_status(get(&admin, "kv-map/child/x", None).await),
+    StatusCode::NOT_FOUND
+  );
+
+  // A failure of the chain's hop limit somewhere past a store (a
+  // Core answering 508) comes back typed, so the read answers 508
+  // as the native reads do.
+  let core = crate::db::tests::cicada_mock::MockCore::start().await;
+  let looping = provider("kv-looping", core.endpoint()).await;
+  let loop_env =
+    query::environment::create_environment(CreateEnvironment {
+      parent: Some(map_root.id.clone()),
+      name: String::from("loop"),
+      description: String::new(),
+      encryption_key: Some(key.id.clone()),
+    })
+    .await
+    .unwrap();
+  mapping(
+    "kv-looping-mapping",
+    &loop_env.id,
+    &looping.id.0,
+    0,
+    SecretMappingMode::Map,
+    "secret/loop",
+  )
+  .await;
+  core.script(
+    "/v1/secret/data/loop",
+    StatusCode::LOOP_DETECTED,
+    r#"{"errors":["Cicada provider chain exceeds 3 hops"]}"#,
+  );
+  assert_eq!(
+    err_status(get(&admin, "kv-map/loop", None).await),
+    StatusCode::LOOP_DETECTED
+  );
+
+  // A mapping that cannot resolve fails the reads that consult it
+  // (never a 200 short of its values), with the failure: here an
+  // unreachable store on the parent. A name a stored secret below
+  // resolves never consults it; the map, the LIST of its
+  // environment, a name nothing stores and a `cas` write of such a
+  // name do, while a plain write of it does not.
+  let broken =
+    provider("kv-broken", String::from("http://127.0.0.1:1")).await;
+  let broken_mapping = mapping(
+    "kv-broken-mapping",
+    &map_root.id,
+    &broken.id.0,
+    1,
+    SecretMappingMode::Map,
+    "kv/mapped",
+  )
+  .await;
+  let body =
+    body_json(get(&admin, "kv-map/child/PARENT_ONLY", None).await)
+      .await;
+  assert_eq!(body["data"]["data"]["value"], "parent-only");
+  for path in ["kv-map/child", "kv-map", "kv-map/child/NOWHERE"] {
+    assert_eq!(
+      err_status(get(&admin, path, None).await),
+      StatusCode::INTERNAL_SERVER_ERROR,
+      "{path}"
+    );
+  }
+  assert_eq!(
+    err_status(list(&admin, "kv-map").await),
+    StatusCode::INTERNAL_SERVER_ERROR
+  );
+  assert_eq!(
+    err_status(
+      put(&admin, "kv-map/child/NOWHERE", cas_body("new", 0)).await
+    ),
+    StatusCode::INTERNAL_SERVER_ERROR
+  );
+  ok(put(&admin, "kv-map/child/NOWHERE", write_body("new")).await);
+  query::secret_mapping::delete_secret_mapping(broken_mapping.id.0)
+    .await
+    .unwrap();
+  let body = body_json(get(&admin, "kv-map/child", None).await).await;
+  assert_eq!(body["data"]["data"]["SHARED"], "mapped-shared");
+  for provider in [vault_provider.id.0, broken.id.0, looping.id.0] {
+    // Archive, then purge (the mappings cascade).
+    query::secret_provider::delete_secret_provider(provider.clone())
+      .await
+      .unwrap();
+    query::secret_provider::delete_secret_provider(provider)
+      .await
+      .unwrap();
+  }
+  std::fs::remove_file(&token).ok();
+
   // Purge the fixtures so nothing leaks out of the suite (children
   // before their parents: a parent with children is not purged).
-  for environment in [leaf.id, child.id, env.id] {
+  for environment in [
+    leaf.id,
+    child.id,
+    env.id,
+    loop_env.id,
+    map_child.id,
+    map_root.id,
+  ] {
     query::environment::delete_environment(environment.clone())
       .await
       .unwrap();

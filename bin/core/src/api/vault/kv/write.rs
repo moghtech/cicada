@@ -29,8 +29,10 @@ use crate::{
 
 use super::{
   super::{VaultError, respond},
-  chain, permit, publish_environment_changed, target, ts,
-  version_metadata, write_args,
+  chain,
+  effective::{Effective, find_effective},
+  permit, publish_environment_changed, target, ts, version_metadata,
+  write_args,
 };
 
 /// The per secret locks serializing the writes, see [write_guard].
@@ -137,8 +139,9 @@ pub(super) async fn write_secret(
   };
 
   // Writes land on the addressed environment itself, never on an
-  // ancestor holding the name: writing an inherited name creates
-  // the child's own override.
+  // ancestor holding the name: writing an inherited or mapped name
+  // creates the environment's own override, which outranks its
+  // mappings.
   permit(access, &environment.id, true).map_err(VaultError::from)?;
 
   // Every write holds the secret's lock from the lookup through
@@ -154,29 +157,42 @@ pub(super) async fn write_secret(
   let mut expected_version = None;
   if let Some(cas) = body.options.and_then(|options| options.cas) {
     // The version the path reads and reports: the environment's
-    // own secret's, else the one it sees up the tree (an inherited
-    // active one, or its own soft deleted one; an ancestor's soft
-    // deleted one is not inherited), 0 only when there is none —
-    // so `cas=0` (create only) is refused on a path that reads as
-    // existing.
+    // own secret's, else what it reads the way its env file
+    // resolves the name (see [find_effective]: a value one of its
+    // mappings or an ancestor's resolves has its one version, an
+    // inherited active secret its own), else its own soft deleted
+    // one (an ancestor's soft deleted one is not inherited), 0 only
+    // when there is none — so `cas=0` (create only) is refused on a
+    // path that reads as existing. Consulting the mappings may call
+    // their stores (cached per mapping), under this name's lock:
+    // only writers of the same name wait, and only a `cas` write of
+    // a name the environment holds no secret of gets there.
     let current_version = match &current {
       Some(secret) => {
         query::checkpoint::current_version(&target(&secret.id))
           .await?
           .0
       }
-      None => match query::secret::find_secret_any_in_chain(
-        &chain(environment).await?,
-        &name,
-      )
-      .await?
-      {
-        Some(secret) => {
+      None => match find_effective(environment, &name).await? {
+        Some(Effective::Stored(secret)) => {
           query::checkpoint::current_version(&target(&secret.id))
             .await?
             .0
         }
-        None => 0,
+        Some(Effective::Mapped(mapped)) => mapped.version,
+        None => match query::secret::find_secret_any_in_chain(
+          &chain(environment).await?,
+          &name,
+        )
+        .await?
+        {
+          Some(secret) => {
+            query::checkpoint::current_version(&target(&secret.id))
+              .await?
+              .0
+          }
+          None => 0,
+        },
       },
     };
     if cas != current_version as i64 {

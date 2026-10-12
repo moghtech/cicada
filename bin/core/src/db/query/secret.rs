@@ -1220,31 +1220,6 @@ pub async fn find_secret_any_in_chain(
   .transpose()
 }
 
-/// The effective active secrets of the last environment in the
-/// ancestor `chain` (root first): per name, the nearest
-/// environment's. With data envelopes, for the Vault Map mode
-/// environment read.
-pub async fn list_effective_secrets(
-  chain: &[EnvironmentId],
-) -> mogh_error::Result<Vec<SecretRecord>> {
-  query_dyn(format!(
-    "SELECT * FROM (
-       SELECT DISTINCT ON (name) {} FROM secrets
-       WHERE environment = ANY($1) AND archived IS NULL
-       ORDER BY name, array_position($1, environment) DESC
-     ) effective
-     ORDER BY LOWER(name), name",
-    record_cols(),
-  ))
-  .bind(ids_uuid(chain)?)
-  .fetch_all(pool())
-  .await
-  .context("Failed to query database for secrets")?
-  .iter()
-  .map(secret_record)
-  .collect()
-}
-
 /// The active secret at (environment, name), if any.
 pub async fn find_active_secret(
   environment: &EnvironmentId,

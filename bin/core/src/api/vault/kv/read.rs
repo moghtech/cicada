@@ -1,5 +1,10 @@
 //! The content reads (`GET data/`, Path and Map mode) and the
-//! secret metadata read (`GET metadata/`).
+//! metadata reads (`GET metadata/`), serving what the
+//! environment's env file export resolves (see
+//! [resolved_environment_entries]): a stored secret with its
+//! checkpoint chain, a value a secret mapping resolves as one
+//! version, an environment versioned by its fingerprint (see
+//! [super::effective]).
 
 use std::net::IpAddr;
 
@@ -8,6 +13,7 @@ use cicada_client::entities::{
   Iso8601Timestamp,
   environment::EnvironmentRecord,
   log::{LogOperation, LogTargetKind},
+  secret::SecretId,
 };
 use mogh_error::{
   AddStatusCode as _, AddStatusCodeError as _,
@@ -16,6 +22,7 @@ use mogh_error::{
 use serde_json::{Value, json};
 
 use crate::{
+  api::read::secret::resolved_environment_entries,
   audit::{self, AuditTarget},
   auth::middleware::Client,
   clients::vault::DEFAULT_FIELD,
@@ -24,14 +31,20 @@ use crate::{
     records::SecretRecord,
   },
   encryption::{
-    decrypt_checkpoint, decrypt_secret, strict_secret_value,
+    decrypt_checkpoint, decrypt_secret, into_plain,
+    strict_secret_value,
   },
   permission::{SecretAccess, hide_archived},
 };
 
 use super::{
   super::{VaultError, kv_err, respond},
-  chain, permit, target, ts, version_metadata,
+  chain,
+  effective::{
+    Effective, EnvironmentState, Mapped, environment_state,
+    find_effective,
+  },
+  permit, target, ts, version_metadata,
 };
 
 /// What a Path mode read serves.
@@ -58,12 +71,15 @@ enum SecretRead {
 
 /// Path mode read: the secret's value under the `value` field (the
 /// default field of cicada's own Vault provider client, so a
-/// cicada -> cicada roundtrip needs no configuration). `?version=N`
-/// reads an old version back, `?version=0` is the current one, like
-/// on Vault. A soft deleted (archived) secret's versions are the
-/// archive's, served to admins only like its checkpoints on the
-/// native api ([hide_archived]): everyone else gets the 404 of a
-/// missing secret.
+/// cicada -> cicada roundtrip needs no configuration), resolved
+/// like the environment's env file export resolves the name (see
+/// [find_effective]). `?version=N` reads an old version back,
+/// `?version=0` is the current one, like on Vault; a value a
+/// mapping resolves has one version, derived from the mapping's
+/// remote state ([Mapped::version]). A soft deleted (archived)
+/// secret's versions are the archive's, served to admins only like
+/// its checkpoints on the native api ([hide_archived]): everyone
+/// else gets the 404 of a missing secret.
 pub(super) async fn read_secret(
   client: Client,
   access: &SecretAccess,
@@ -74,25 +90,7 @@ pub(super) async fn read_secret(
 ) -> Result<Response, VaultError> {
   let version = version.filter(|version| *version != 0);
   let (secret, res) =
-    match find_secret(access, environment, &name, version.is_some())
-      .await
-    {
-      Ok(secret) => {
-        let id = secret.id.clone();
-        let res = match (
-          hide_archived(&client, secret.archived.is_some(), MISSING),
-          version,
-        ) {
-          (Err(e), _) => Err(e),
-          (Ok(()), None) => read_current(secret).await,
-          (Ok(()), Some(version)) => {
-            read_version(secret, version).await
-          }
-        };
-        (Some(id), res)
-      }
-      Err(e) => (None, Err(e)),
-    };
+    resolve_read(&client, access, environment, &name, version).await;
   // A deleted or destroyed version reveals no content: recorded as
   // the failed read it is to the client.
   let deleted = match &res {
@@ -109,8 +107,9 @@ pub(super) async fn read_secret(
   // The resolved secret by id, so the record lands on the
   // secret's trail and, through the secret's own environment, on
   // that environment's (an ancestor's, for an inherited read). A
-  // read failing before it found one has the name in the addressed
-  // environment, like the native FindSecret.
+  // read served by a mapping, or failing before it found a secret,
+  // has the name in the addressed environment, like the native
+  // FindSecret.
   let audit_target = match &secret {
     Some(secret) => AuditTarget::id(LogTargetKind::Secret, secret),
     None => AuditTarget::name(LogTargetKind::Secret, &name)
@@ -175,28 +174,91 @@ fn version_not_found(metadata: Value) -> Response {
 /// Vault's 404 with empty errors, see [kv_err]).
 const MISSING: &str = "Failed to find Secret with given parameters.";
 
-/// The secret a Path mode read serves, after the read permission
-/// check: the effective one, the nearest active one along the
-/// environment's ancestor chain (the grant on the addressed
-/// environment covers what it inherits). A versioned read also
-/// finds the addressed environment's own archived (soft deleted)
-/// one, whose old versions stay readable to admins like on Vault
-/// (see [read_secret]); an ancestor's archived secret is not
-/// inherited (see [query::secret::find_secret_any_in_chain]).
-async fn find_secret(
+fn missing() -> mogh_error::Error {
+  anyhow!(MISSING).status_code(StatusCode::NOT_FOUND)
+}
+
+/// What the read serves, after the read permission check, with
+/// the stored secret it served (by id, for the audit record): what
+/// the path reads ([find_effective]) at the version asked for. A
+/// value a mapping resolves is its one version and nothing else.
+/// With nothing active or mapped, a versioned read still finds the
+/// addressed environment's own archived (soft deleted) secret,
+/// whose old versions stay readable to admins like on Vault (see
+/// [read_secret]); an ancestor's archived secret is not inherited
+/// (see [query::secret::find_secret_any_in_chain]).
+async fn resolve_read(
+  client: &Client,
   access: &SecretAccess,
   environment: &EnvironmentRecord,
   name: &str,
-  versioned: bool,
-) -> mogh_error::Result<SecretRecord> {
-  permit(access, &environment.id, false)?;
-  let chain = chain(environment).await?;
-  let secret = if versioned {
-    query::secret::find_secret_any_in_chain(&chain, name).await?
-  } else {
-    query::secret::find_active_secret_in_chain(&chain, name).await?
+  version: Option<i64>,
+) -> (Option<SecretId>, mogh_error::Result<SecretRead>) {
+  if let Err(e) = permit(access, &environment.id, false) {
+    return (None, Err(e));
+  }
+  let secret = match find_effective(environment, name).await {
+    Err(e) => return (None, Err(e)),
+    Ok(Some(Effective::Mapped(mapped))) => {
+      return (None, read_mapped(mapped, version));
+    }
+    Ok(Some(Effective::Stored(secret))) => *secret,
+    Ok(None) => {
+      let Some(version) = version else {
+        return (None, Err(missing()));
+      };
+      let archived = match chain(environment).await {
+        Ok(chain) => {
+          query::secret::find_secret_any_in_chain(&chain, name).await
+        }
+        Err(e) => Err(e),
+      };
+      return match archived {
+        Err(e) => (None, Err(e)),
+        Ok(None) => (None, Err(missing())),
+        Ok(Some(secret)) => {
+          let id = secret.id.clone();
+          let res = match hide_archived(
+            client,
+            secret.archived.is_some(),
+            MISSING,
+          ) {
+            Err(e) => Err(e),
+            Ok(()) => read_version(secret, version).await,
+          };
+          (Some(id), res)
+        }
+      };
+    }
   };
-  secret.context(MISSING).status_code(StatusCode::NOT_FOUND)
+  let id = secret.id.clone();
+  let res = match version {
+    None => read_current(secret).await,
+    Some(version) => read_version(secret, version).await,
+  };
+  (Some(id), res)
+}
+
+/// A mapped value at the version asked for: the one it has (or the
+/// current one), with the mapping's configuration time as the
+/// version's, since the remote value carries none. Any other
+/// version is Vault's 404.
+fn read_mapped(
+  mapped: Mapped,
+  version: Option<i64>,
+) -> mogh_error::Result<SecretRead> {
+  if version
+    .is_some_and(|version| version != i64::from(mapped.version))
+  {
+    return Err(
+      anyhow!("No such version").status_code(StatusCode::NOT_FOUND),
+    );
+  }
+  Ok(SecretRead::Value {
+    value: into_plain(mapped.value),
+    version: mapped.version,
+    created_time: ts(&mapped.updated_at),
+  })
 }
 
 /// The current value of the active secret.
@@ -271,9 +333,11 @@ async fn read_version(
   })
 }
 
-/// Map mode read: every effective secret of the environment
-/// (its ancestors' included) as one name -> value map, matching
-/// cicada's own Map mode provider expectations. Read only.
+/// Map mode read: every secret the environment sees as one name ->
+/// value map, exactly the entries its env file export serves (its
+/// ancestors' included, the values of its secret mappings too),
+/// matching cicada's own Map mode provider expectations. Read
+/// only.
 pub(super) async fn read_environment(
   client: Client,
   access: &SecretAccess,
@@ -296,64 +360,82 @@ pub(super) async fn read_environment(
       .collect(),
     res.as_ref().err(),
   );
-  let (map, updated_at) = res.map_err(kv_err)?;
+  let (map, state) = res.map_err(kv_err)?;
   Ok(respond(json!({
     "data": map,
     "metadata": version_metadata(
-      1,
-      ts(&updated_at),
+      state.version,
+      ts(&state.updated_at),
       String::new(),
       false,
     ),
   })))
 }
 
+/// The map, and the environment's version and time
+/// ([environment_state]), the same `GET metadata/<environment>`
+/// reports.
 async fn read_environment_map(
   access: &SecretAccess,
   environment: &EnvironmentRecord,
 ) -> mogh_error::Result<(
   serde_json::Map<String, Value>,
-  Iso8601Timestamp,
+  EnvironmentState,
 )> {
   permit(access, &environment.id, false)?;
-  let secrets =
-    query::secret::list_effective_secrets(&chain(environment).await?)
+  // The export's own resolution, strict like it (a stored secret
+  // decrypts or fails the read, a mapping resolves or fails it): a
+  // 200 with a secret silently omitted (an unreachable KMS or
+  // store) or blanked (an uninitialized key) would read downstream
+  // as a delete or an empty value.
+  let entries =
+    resolved_environment_entries(vec![environment.clone()], false)
       .await?;
-  if secrets.is_empty() {
+  if entries.is_empty() {
     return Err(
       anyhow!("No secrets in environment {}", environment.path)
         .status_code(StatusCode::NOT_FOUND),
     );
   }
-  // Decrypt strictly (see strict_secret_value): a 200 with a
-  // secret silently omitted (unreachable KMS) or blanked
-  // (uninitialized key) would read downstream as a delete or an
-  // empty value.
-  let mut updated_at = None;
-  let mut map = serde_json::Map::with_capacity(secrets.len());
-  for secret in secrets {
-    let secret = decrypt_secret(secret).await?;
-    let value = strict_secret_value(
-      secret.data,
-      &secret.name,
-      &secret.environment_name,
-    )?;
-    updated_at = updated_at.max(Some(secret.updated_at));
-    map.insert(secret.name, Value::String(value));
-  }
-  let updated_at = updated_at
-    .context("No secrets in environment")
-    .status_code(StatusCode::NOT_FOUND)?;
-  Ok((map, updated_at))
+  let map = entries
+    .into_iter()
+    .map(|entry| (entry.name, Value::String(entry.value)))
+    .collect();
+  Ok((map, environment_state(environment).await?))
 }
 
-/// The metadata of the effective secret (the nearest active one
-/// along the ancestor chain, like the reads; the addressed
-/// environment's own archived one when none is active, its current
-/// version reported deleted — never an ancestor's archived one).
-/// An archived secret's metadata is the archive's, like its
-/// versions: admins only, everyone else gets the 404 of a missing
-/// secret (see [read_secret]).
+/// The metadata of the environment itself (`GET
+/// metadata/<environment>`): the one version it is served as,
+/// derived from its fingerprint ([environment_state]), so a Vault
+/// provider on another Core reading the environment in Map mode
+/// detects its changes through this metadata the way it does on a
+/// Vault, where the map is one secret. Vault's 404 while nothing
+/// serves the environment, like the map read. Not a content read:
+/// nothing is decrypted or fetched for it, so it is not audited,
+/// like the metadata reads of secrets and the native fingerprint.
+pub(super) async fn read_environment_metadata(
+  access: &SecretAccess,
+  environment: &EnvironmentRecord,
+) -> Result<Response, VaultError> {
+  permit(access, &environment.id, false).map_err(VaultError::from)?;
+  let state = environment_state(environment).await?;
+  if !state.populated {
+    return Err(VaultError::not_found());
+  }
+  Ok(respond(one_version_metadata(
+    state.version,
+    &state.updated_at,
+  )))
+}
+
+/// The metadata of what the path reads (see [find_effective]): a
+/// stored secret's version map, or for a value a mapping resolves
+/// the one version it is served as ([mapped_metadata]). With
+/// nothing active or mapped, the addressed environment's own
+/// archived secret, its current version reported deleted (never an
+/// ancestor's archived one). An archived secret's metadata is the
+/// archive's, like its versions: admins only, everyone else gets
+/// the 404 of a missing secret (see [read_secret]).
 pub(super) async fn read_metadata(
   client: &Client,
   access: &SecretAccess,
@@ -361,12 +443,19 @@ pub(super) async fn read_metadata(
   name: String,
 ) -> Result<Response, VaultError> {
   permit(access, &environment.id, false).map_err(VaultError::from)?;
-  let secret = query::secret::find_secret_any_in_chain(
-    &chain(environment).await?,
-    &name,
-  )
-  .await?
-  .ok_or_else(VaultError::not_found)?;
+  let secret =
+    match find_effective(environment, &name).await.map_err(kv_err)? {
+      Some(Effective::Mapped(mapped)) => {
+        return Ok(respond(mapped_metadata(&mapped)));
+      }
+      Some(Effective::Stored(secret)) => *secret,
+      None => query::secret::find_secret_any_in_chain(
+        &chain(environment).await?,
+        &name,
+      )
+      .await?
+      .ok_or_else(VaultError::not_found)?,
+    };
   hide_archived(client, secret.archived.is_some(), MISSING)
     .map_err(kv_err)?;
   // Destroyed versions stay listed, `destroyed: true`, like on
@@ -407,4 +496,37 @@ pub(super) async fn read_metadata(
     "updated_time": ts(&secret.updated_at),
     "versions": versions,
   })))
+}
+
+/// The metadata of a mapped value: the one version it is served
+/// as, timed by the mapping's configuration, with the fixed
+/// settings every secret reports.
+fn mapped_metadata(mapped: &Mapped) -> Value {
+  one_version_metadata(mapped.version, &mapped.updated_at)
+}
+
+/// The metadata of something served as one version, `version` at
+/// `time`: a mapped value, or an environment.
+fn one_version_metadata(
+  version: i32,
+  time: &Iso8601Timestamp,
+) -> Value {
+  let time = ts(time);
+  json!({
+    "cas_required": false,
+    "created_time": time,
+    "current_version": version,
+    "custom_metadata": null,
+    "delete_version_after": "0s",
+    "max_versions": 0,
+    "oldest_version": version,
+    "updated_time": time,
+    "versions": {
+      version.to_string(): {
+        "created_time": time,
+        "deletion_time": "",
+        "destroyed": false,
+      },
+    },
+  })
 }
