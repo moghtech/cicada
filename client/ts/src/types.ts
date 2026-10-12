@@ -40,6 +40,12 @@ export enum MountKind {
 	 */
 	SecretDir = "SecretDir",
 	/**
+	 * Environments written into a Kubernetes `Secret` object
+	 * (`mountpoint` is its `<namespace>/<name>`), one key per
+	 * secret, through the cluster's API.
+	 */
+	KubernetesSecret = "KubernetesSecret",
+	/**
 	 * Content an application holds in memory through
 	 * `cicada_loader`: an interpolated file (`mountpoint` is its
 	 * cicada path, `filesystem/path`), or a stack of environments
@@ -66,7 +72,10 @@ export interface MountInfo {
 	environments?: string[];
 	/** How the mount serves its content. */
 	kind: MountKind;
-	/** Absolute path of the mountpoint on the device. */
+	/**
+	 * Absolute path of the mountpoint on the device; for a
+	 * Kubernetes Secret, `<namespace>/<name>`.
+	 */
 	mountpoint: string;
 	/** Whether the mount pushes local changes back to Core. */
 	rw: boolean;

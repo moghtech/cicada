@@ -272,6 +272,17 @@ filesystems = []
 ##   newline, descriptions dropped): the layout of docker secrets and
 ##   Kubernetes secret volumes. Secrets whose name is not a plain file
 ##   name (contains `/`, is `.` or `..`) are skipped with a warning.
+##   `kubernetes` writes the secrets into a Kubernetes `Secret` object
+##   through the cluster's API (the `kubernetes_*` fields below), one
+##   key per secret: `secret=` names it (default: the environments,
+##   `app/prod` → `app-prod`), `namespace=` places it (default:
+##   `kubernetes_namespace`, else the pod's own), `secret_type=` sets its
+##   type (default `Opaque`). Such a mount takes no `mount`, `uid`,
+##   `gid`, `mode` or `clear`: the Secret is left in place on shutdown.
+##   A Secret that exists without the label
+##   `app.kubernetes.io/managed-by=cicada-periphery` is never
+##   rewritten, and secrets whose name is not a Secret key
+##   (alphanumerics, `-`, `_` and `.`) are skipped with a warning.
 ## - `mount` (or `local`): the file to write, or with `kind=dir` the
 ##   directory. Relative paths are relative to `$default_mount_root`.
 ##   When omitted, one environment nests by its path:
@@ -371,12 +382,20 @@ environments = []
 ##   `pidfile=` must be a regular file (a symlink at its name is
 ##   refused), and the process it names must run as the pidfile's
 ##   owner or as a `uid=` of the hook's mounts, or it is not signaled.
+## - `rollout=<kind>/<name>` (`deployment`, `statefulset` or `daemonset`;
+##   a bare name is a deployment): restarts the workload through the
+##   Kubernetes API the way `kubectl rollout restart` does, in
+##   `namespace=` (default: `kubernetes_namespace`, else the pod's own),
+##   with `timeout=` for the request (default `10s`). The API is reached
+##   as `kind=kubernetes` environment mounts reach it (the `kubernetes_*`
+##   fields below), with a service account allowed to `patch` the
+##   workload.
 ##
 ## Common parameters: `debounce=` (a duration: `500ms`, `2s`, `1m`; a
 ## bare number is seconds) overrides `hook_debounce_ms` for the hook,
 ## `retries=` how often a failed run is retried (default 3, with
-## backoff). The `timeout=` of `http=` and `exec=` takes the same
-## durations.
+## backoff). The `timeout=` of `http=`, `exec=` and `rollout=` takes
+## the same durations.
 ##
 ## A hook fires when a sync pass wrote different bytes, and for FUSE
 ## mounts (which write nothing) once what the mount serves moved, as
@@ -404,6 +423,7 @@ environments = []
 ##   "app|http=file:/etc/cicada/portainer-webhook.url",  # a webhook whose token is in its path (a Portainer stack redeploy)
 ##   "nginx|exec=systemctl reload nginx",                # on a bare host
 ##   "app|kill=HUP|comm=app",                            # a sidecar sharing the PID namespace
+##   "app/prod|rollout=deployment/app",                  # roll the Deployment reading the Secret or volume
 ## ]
 ## ```
 ## Env: CICADA_HOOKS (specs separated by `;` or newlines)
@@ -423,6 +443,32 @@ hooks = []
 ## Env: CICADA_DOCKER_HOST
 ## Default: "unix:///var/run/docker.sock"
 # docker_host = "unix:///var/run/docker.sock"
+
+## The Kubernetes API server, for `kind=kubernetes` environment mounts
+## and `rollout=` hooks, as a base url (`https://10.96.0.1:443`).
+## Env: CICADA_KUBERNETES_API
+## Default: empty, the cluster the pod runs in (KUBERNETES_SERVICE_HOST
+## and KUBERNETES_SERVICE_PORT)
+# kubernetes_api = ""
+
+## The file holding the bearer token the Kubernetes API is called with,
+## read on every request so a rotated projected service account token
+## is always current.
+## Env: CICADA_KUBERNETES_TOKEN_PATH
+## Default: "/var/run/secrets/kubernetes.io/serviceaccount/token"
+# kubernetes_token_path = "/var/run/secrets/kubernetes.io/serviceaccount/token"
+
+## The CA bundle the Kubernetes API server's certificate is verified
+## with, when the file exists.
+## Env: CICADA_KUBERNETES_CA_PATH
+## Default: "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
+# kubernetes_ca_path = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
+
+## The namespace of the Secrets and workloads named without one.
+## Env: CICADA_KUBERNETES_NAMESPACE
+## Default: empty, the pod's own
+## (/var/run/secrets/kubernetes.io/serviceaccount/namespace)
+# kubernetes_namespace = ""
 
 ## The reconcile interval for tmpfs and environment file mounts
 ## which do not specify their own `sync` parameter: the maximum

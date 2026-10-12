@@ -19,6 +19,7 @@ mod device;
 mod environment;
 mod filesystem;
 mod hooks;
+mod kubernetes;
 mod mount;
 mod options;
 mod ready;

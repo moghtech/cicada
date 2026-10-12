@@ -738,6 +738,7 @@ dependencies = [
  "chrono",
  "cicada_client",
  "colored",
+ "data-encoding",
  "dotenvy",
  "fuser",
  "futures-util",

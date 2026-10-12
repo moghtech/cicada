@@ -148,6 +148,7 @@ const config: Config = {
         "json",
         "nginx",
         "hcl",
+        "ini"
       ],
     },
   } satisfies Preset.ThemeConfig,

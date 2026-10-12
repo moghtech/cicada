@@ -145,7 +145,7 @@ type DeviceMount struct {
 	// The environments (id or path, in application order) the mount
 	// interpolates with, or serves as an env file / secret directory.
 	Environments []string `json:"environments"`
-	// `Tmpfs`, `Fuse`, `EnvFile`, `SecretDir` or `Loader`.
+	// `Tmpfs`, `Fuse`, `EnvFile`, `SecretDir`, `KubernetesSecret` or `Loader`.
 	Kind string `json:"kind"`
 	// The mountpoint on the device (a cicada path, or `.env`, for a
 	// `Loader`).

@@ -104,7 +104,7 @@ pub(super) fn loader_env(
 /// and the path, uppercased (`logging.level` is
 /// `CICADA_LOGGING_LEVEL`). Listed rather than derived from the
 /// config type, which doesn't serialize.
-const FIELDS: [&str; 37] = [
+const FIELDS: [&str; 41] = [
   "core_address",
   "core_tls_insecure_skip_verify",
   "core_connect_timeout_secs",
@@ -131,6 +131,10 @@ const FIELDS: [&str; 37] = [
   "ready_marker",
   "auto_shutdown",
   "docker_host",
+  "kubernetes_api",
+  "kubernetes_token_path",
+  "kubernetes_ca_path",
+  "kubernetes_namespace",
   "logging.level",
   "logging.stdio",
   "logging.pretty",
@@ -274,6 +278,10 @@ mod tests {
     "CICADA_READY_MARKER" = "/env/ready" => |c| c.ready_marker == Path::new("/env/ready");
     "CICADA_AUTO_SHUTDOWN" = "30s" => |c| c.auto_shutdown == "30s";
     "CICADA_DOCKER_HOST" = "tcp://proxy:2375" => |c| c.docker_host == "tcp://proxy:2375";
+    "CICADA_KUBERNETES_API" = "https://10.96.0.1:443" => |c| c.kubernetes_api == "https://10.96.0.1:443";
+    "CICADA_KUBERNETES_TOKEN_PATH" = "/var/run/token" => |c| c.kubernetes_token_path == Path::new("/var/run/token");
+    "CICADA_KUBERNETES_CA_PATH" = "/var/run/ca.crt" => |c| c.kubernetes_ca_path == Path::new("/var/run/ca.crt");
+    "CICADA_KUBERNETES_NAMESPACE" = "apps" => |c| c.kubernetes_namespace == "apps";
     "CICADA_LOGGING_LEVEL" = "debug" => |c| c.logging.level == LogLevel::Debug;
     "CICADA_LOGGING_STDIO" = "json" => |c| c.logging.stdio == StdioLogMode::Json;
     "CICADA_LOGGING_PRETTY" = "true" => |c| c.logging.pretty;

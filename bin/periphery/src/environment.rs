@@ -1,6 +1,7 @@
 //! Environment mounts: the merged secrets of one or more
-//! environments, kept written to the device in one of two layouts
-//! (see the `environments` field of the periphery config):
+//! environments, kept written to the device (or into a cluster) in
+//! one of three layouts (see the `environments` field of the
+//! periphery config):
 //!
 //! - an environment file (`kind=env`, the default): one file in
 //!   `.env` syntax, fetched rendered from Core
@@ -8,7 +9,11 @@
 //! - a secret directory (`kind=dir`): one file per secret, named
 //!   after the secret and holding its value verbatim — the layout
 //!   docker secrets and Kubernetes secret volumes use — fetched as
-//!   structured entries (GetEnvironmentSecrets).
+//!   structured entries (GetEnvironmentSecrets);
+//! - a Kubernetes Secret (`kind=kubernetes`): the same entries
+//!   written as the keys of a `Secret` object through the
+//!   cluster's API (see [crate::kubernetes]), nothing on the
+//!   device.
 //!
 //! Core does the merging either way: the environments apply in
 //! order, later ones winning on secret name collisions, and
@@ -52,6 +57,7 @@ struct SecretFile {
 enum Content {
   EnvFile(Zeroizing<String>),
   Dir(Vec<SecretFile>),
+  Kubernetes(Vec<crate::kubernetes::SecretEntry>),
 }
 
 /// The contents as last fetched, with the fingerprint they were
@@ -91,6 +97,9 @@ pub fn mount(
   ready: &crate::ready::Token,
   pending: &mut SyncChanges,
 ) -> anyhow::Result<()> {
+  if let Some(target) = &options.kubernetes {
+    return mount_kubernetes(options, target, ready, pending);
+  }
   let (uid, gid) = crate::options::owner(options.uid, options.gid);
   let label = options.format.label();
 
@@ -158,6 +167,15 @@ pub fn mount(
 )]
 pub fn clear(options: &EnvironmentMountOptions) {
   let mountpoint = &options.local_mountpoint;
+  if options.kubernetes.is_some() {
+    // Nothing on the device: the Secret stays, the pods reading
+    // it keep their contents.
+    info!(
+      "[ENV] Leaving the Kubernetes Secret {} in place",
+      mountpoint.display()
+    );
+    return;
+  }
   info!("[ENV] Clearing contents of {mountpoint:?}");
   let root = &periphery_config().default_mount_root;
   let result =
@@ -172,6 +190,7 @@ pub fn clear(options: &EnvironmentMountOptions) {
           })?;
           truncate_files(&dir, mountpoint)
         }
+        EnvironmentFormat::Kubernetes => Ok(()),
       },
     );
   if let Err(e) = result {
@@ -229,6 +248,8 @@ fn ensure_target_below(
       }
       (Some(dir), mountpoint.as_path())
     }
+    // Nothing on the device, see [mount_kubernetes].
+    EnvironmentFormat::Kubernetes => return Ok(()),
   };
   match on_tmpfs(dir.as_ref().unwrap_or(&target.parent).as_file()) {
     Ok(true) => {}
@@ -297,30 +318,7 @@ fn sync(
   cache: &mut Cache,
   changes: &mut SyncChanges,
 ) -> anyhow::Result<()> {
-  // Read before any fetch, so a secret changing in between shows
-  // up as a changed fingerprint next sync.
-  let (fingerprint, volatile) = crate::secrets::fingerprint(
-    options.transport,
-    &options.environments,
-  )?;
-  if volatile && !cache.volatile {
-    info!(
-      "[ENV] {} {}: secret material cannot be fingerprinted (a mapping's remote state is unavailable), re-fetching every sync",
-      options.format.title(),
-      options.name
-    );
-  }
-  cache.volatile = volatile;
-
-  if volatile
-    || cache.content.is_none()
-    || cache.fingerprint.as_ref() != Some(&fingerprint)
-  {
-    cache.content = Some(fetch(options)?);
-    cache.fingerprint = (!volatile).then_some(fingerprint);
-  }
-  let content =
-    cache.content.as_ref().context("No contents fetched")?;
+  let content = refresh(options, cache)?;
 
   let mountpoint = &options.local_mountpoint;
   let target = Target::resolve(
@@ -379,8 +377,136 @@ fn sync(
         );
       }
     }
+    Content::Kubernetes(_) => anyhow::bail!(
+      "A Kubernetes Secret mount is synced through the cluster's API, not written to the device"
+    ),
   }
 
+  Ok(())
+}
+
+/// The mount's contents, fetched again only when Core's
+/// environments fingerprint moved (or cannot be relied on, see
+/// [Cache]): the cache serves every pass in between.
+fn refresh<'a>(
+  options: &EnvironmentMountOptions,
+  cache: &'a mut Cache,
+) -> anyhow::Result<&'a Content> {
+  // Read before any fetch, so a secret changing in between shows
+  // up as a changed fingerprint next sync.
+  let (fingerprint, volatile) = crate::secrets::fingerprint(
+    options.transport,
+    &options.environments,
+  )?;
+  if volatile && !cache.volatile {
+    info!(
+      "[ENV] {} {}: secret material cannot be fingerprinted (a mapping's remote state is unavailable), re-fetching every sync",
+      options.format.title(),
+      options.name
+    );
+  }
+  cache.volatile = volatile;
+
+  if volatile
+    || cache.content.is_none()
+    || cache.fingerprint.as_ref() != Some(&fingerprint)
+  {
+    cache.content = Some(fetch(options)?);
+    cache.fingerprint = (!volatile).then_some(fingerprint);
+  }
+  cache.content.as_ref().context("No contents fetched")
+}
+
+/// Keeps the Kubernetes Secret holding the environments' merged
+/// secrets, through the cluster's API (see
+/// [crate::kubernetes::Kubernetes::sync_secret]): the counterpart
+/// of [mount] for [EnvironmentFormat::Kubernetes]. Blocks until
+/// shutdown, re-fetching every `sync_interval`, and leaves the
+/// Secret in place on shutdown. Before the first sync the Secret
+/// is checked to be this Periphery's to write (or absent): a
+/// Secret belonging to something else, like a refused request, is
+/// unrecoverable, and the mount gives up.
+fn mount_kubernetes(
+  options: &EnvironmentMountOptions,
+  target: &crate::kubernetes::SecretTarget,
+  ready: &crate::ready::Token,
+  pending: &mut SyncChanges,
+) -> anyhow::Result<()> {
+  info!(
+    "[ENV] Syncing environments {} to the Kubernetes Secret {}/{} (type {}), sync={}s",
+    options.name,
+    target.namespace,
+    target.name,
+    target.secret_type,
+    options.sync_interval.as_secs(),
+  );
+  // The client is configuration: what cannot be built now never
+  // will be.
+  let kubernetes = crate::kubernetes::client()
+    .context(crate::filesystem::Unrecoverable)?;
+  crate::kubernetes::block_on(kubernetes.check_secret(target))?;
+  crate::mount::target_set_up(&options.local_mountpoint);
+
+  let trigger = crate::ws::register_trigger(None, true);
+  let mut cache = Cache::default();
+  let mount_ref = crate::hooks::MountRef::environment(options);
+  crate::mount::run_sync_loop(
+    crate::mount::SyncLabel {
+      desc: &format!(
+        "[ENV] Kubernetes Secret {}/{}",
+        target.namespace, target.name
+      ),
+      kind: options.format.label(),
+      name: &options.name,
+      mount: &mount_ref,
+    },
+    options.transport,
+    options.sync_interval,
+    &trigger,
+    ready,
+    pending,
+    |changes| {
+      sync_kubernetes(
+        options, target, kubernetes, &mut cache, changes,
+      )
+    },
+    || {},
+  )?;
+
+  info!(
+    "[ENV] Leaving the Kubernetes Secret {}/{} in place",
+    target.namespace, target.name
+  );
+  Ok(())
+}
+
+/// One fetch + write pass of a Kubernetes Secret mount: fetches
+/// only when the fingerprint moved, writes only when the Secret
+/// differs (see [crate::kubernetes::Kubernetes::sync_secret]),
+/// which records what changed for the change hooks.
+fn sync_kubernetes(
+  options: &EnvironmentMountOptions,
+  target: &crate::kubernetes::SecretTarget,
+  kubernetes: &crate::kubernetes::Kubernetes,
+  cache: &mut Cache,
+  changes: &mut SyncChanges,
+) -> anyhow::Result<()> {
+  let Content::Kubernetes(entries) = refresh(options, cache)? else {
+    anyhow::bail!(
+      "A Kubernetes Secret mount fetched its contents in another layout"
+    );
+  };
+  let written = crate::kubernetes::block_on(
+    kubernetes.sync_secret(target, entries, changes),
+  )?;
+  if written {
+    info!(
+      "[ENV] Wrote the Kubernetes Secret {}/{} ({} keys)",
+      target.namespace,
+      target.name,
+      entries.len()
+    );
+  }
   Ok(())
 }
 
@@ -442,6 +568,33 @@ fn fetch(
         }
       }
       Ok(Content::Dir(files))
+    }
+    EnvironmentFormat::Kubernetes => {
+      let entries = api
+        .read(GetEnvironmentSecrets {
+          environments: options.environments.clone(),
+          local_only: false,
+        })
+        .with_context(|| {
+          format!(
+            "Failed to fetch secrets for environments {}",
+            options.name
+          )
+        })?;
+      let mut keys = Vec::with_capacity(entries.len());
+      for entry in entries {
+        let value = Zeroizing::new(entry.value);
+        match crate::kubernetes::secret_key(&entry.name) {
+          Some(key) => {
+            keys.push(crate::kubernetes::SecretEntry { key, value })
+          }
+          None => warn!(
+            "[ENV] Skipping secret {:?} of environments {}: its name is not usable as a Secret key (alphanumerics, '-', '_' and '.')",
+            entry.name, options.name
+          ),
+        }
+      }
+      Ok(Content::Kubernetes(keys))
     }
   }
 }

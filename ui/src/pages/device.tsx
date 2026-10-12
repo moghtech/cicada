@@ -218,9 +218,11 @@ export default function DevicePage() {
                           ? "Env File"
                           : row.original.kind === "SecretDir"
                             ? "Secret Dir"
-                            : row.original.kind === "Loader"
-                              ? "Loader"
-                              : row.original.kind}
+                            : row.original.kind === "KubernetesSecret"
+                              ? "Kubernetes Secret"
+                              : row.original.kind === "Loader"
+                                ? "Loader"
+                                : row.original.kind}
                       </Badge>
                     ),
                   },

@@ -9,9 +9,9 @@
 //! joined with `+`, eg. `app+prod`), absolute mountpoints, paths
 //! relative to `default_mount_root`, or `*` for every mount. Exactly
 //! one action follows: `docker=` ([super::docker]), `http=`
-//! ([super::http]), `exec=` ([super::exec]) or `kill=`
-//! ([super::signal]), each with its own parameters, plus the common
-//! `debounce=` and `retries=`.
+//! ([super::http]), `exec=` ([super::exec]), `kill=`
+//! ([super::signal]) or `rollout=` ([super::rollout]), each with its
+//! own parameters, plus the common `debounce=` and `retries=`.
 
 use std::{
   fmt,
@@ -26,7 +26,7 @@ use cicada_client::entities::config::{
 
 use super::{
   HookChange, MountRef, docker::DockerAction, exec::ExecAction,
-  http::HttpAction, signal::KillAction,
+  http::HttpAction, rollout::RolloutAction, signal::KillAction,
 };
 use crate::options::{
   parse_bool_value, parse_duration, parse_kv_pairs, reads_as_key,
@@ -73,7 +73,11 @@ impl MountSelector {
     match self {
       MountSelector::All => true,
       MountSelector::Named { name, path } => {
-        mount.name == *name || mount.mountpoint == *path
+        mount.name == *name
+          || mount.mountpoint == *path
+          // A Kubernetes Secret mount, named `<namespace>/<name>`
+          // (never a path on the device).
+          || mount.mountpoint == Path::new(name)
       }
       MountSelector::Mountpoint(path) => mount.mountpoint == *path,
     }
@@ -87,6 +91,7 @@ pub enum ActionSpec {
   Http(HttpAction),
   Exec(ExecAction),
   Kill(KillAction),
+  Rollout(RolloutAction),
   #[cfg(test)]
   Test(TestAction),
 }
@@ -101,15 +106,18 @@ pub(super) type TestAction = std::sync::Arc<
     + Sync,
 >;
 
-const ACTION_KEYS: [&str; 4] = ["docker", "http", "exec", "kill"];
+const ACTION_KEYS: [&str; 5] =
+  ["docker", "http", "exec", "kill", "rollout"];
 
 /// Every key a hook spec takes: the actions, their parameters (see
 /// [ActionSpec::params_hint]) and the common ones.
-const SPEC_KEYS: [&str; 22] = [
+const SPEC_KEYS: [&str; 24] = [
   "docker",
   "http",
   "exec",
   "kill",
+  "rollout",
+  "namespace",
   "signal",
   "timeout",
   "t",
@@ -174,6 +182,7 @@ impl ActionSpec {
       ActionSpec::Http(action) => action.run(change).await,
       ActionSpec::Exec(action) => action.run(change).await,
       ActionSpec::Kill(action) => action.run(change).await,
+      ActionSpec::Rollout(action) => action.run(change).await,
       #[cfg(test)]
       ActionSpec::Test(action) => action(change.clone()).await,
     }
@@ -186,6 +195,7 @@ impl ActionSpec {
       ActionSpec::Http(action) => action.describe(),
       ActionSpec::Exec(action) => action.describe(),
       ActionSpec::Kill(action) => action.describe(),
+      ActionSpec::Rollout(action) => action.describe(),
       #[cfg(test)]
       ActionSpec::Test(_) => "test".to_string(),
     }
@@ -204,6 +214,7 @@ impl ActionSpec {
       ActionSpec::Http(action) => Some(action.timeout + slack),
       ActionSpec::Exec(action) => Some(action.timeout + slack),
       ActionSpec::Kill(_) => Some(super::signal::TIMEOUT_BOUND),
+      ActionSpec::Rollout(action) => Some(action.timeout + slack),
       #[cfg(test)]
       ActionSpec::Test(_) => Some(Duration::from_secs(30)),
     }
@@ -223,6 +234,9 @@ impl ActionSpec {
       }
       ActionSpec::Kill(_) => {
         "kill= hooks take pid=, pidfile=, comm=, debounce=, retries="
+      }
+      ActionSpec::Rollout(_) => {
+        "rollout= hooks take namespace=, timeout=, debounce=, retries="
       }
       #[cfg(test)]
       ActionSpec::Test(_) => "",
@@ -377,7 +391,7 @@ impl Hook {
     let key = match actions.as_slice() {
       [] => {
         return Err(anyhow!(
-          "No action in hook spec | one of docker=, http=, exec= or kill= is required"
+          "No action in hook spec | one of docker=, http=, exec=, kill= or rollout= is required"
         ));
       }
       [key] => *key,
@@ -410,6 +424,10 @@ impl Hook {
       "kill" => {
         ActionSpec::Kill(KillAction::parse(target, &mut params)?)
       }
+      "rollout" => ActionSpec::Rollout(RolloutAction::parse(
+        target,
+        &mut params,
+      )?),
       _ => unreachable!("every action key is matched"),
     };
 
@@ -460,6 +478,9 @@ fn target_hint(key: &str) -> &'static str {
       "give it the url to call, or file:<path> of a file holding it"
     }
     "exec" => "give it the command line to run",
+    "rollout" => {
+      "give it the workload to restart, eg. rollout=deployment/app"
+    }
     _ => "give it the signal to send, eg. kill=HUP",
   }
 }
@@ -511,6 +532,61 @@ mod tests {
     },
     *,
   };
+
+  /// `rollout=` names a workload, a deployment unless the kind is
+  /// given, in an optional namespace, both held to the API's name
+  /// rules; its keys carry no credential, so the label keeps them.
+  #[test]
+  fn rollout_specs_name_a_workload() {
+    use crate::kubernetes::WorkloadKind;
+    let parse = |spec: &str| Hook::parse(spec, &ctx());
+    let hook = parse("app/prod|rollout=app").unwrap();
+    let ActionSpec::Rollout(action) = &hook.action else {
+      panic!("{:?}", hook.action)
+    };
+    assert_eq!(action.kind, WorkloadKind::Deployment);
+    assert_eq!(action.name, "app");
+    assert_eq!(action.namespace, None);
+    assert_eq!(action.timeout, crate::kubernetes::DEFAULT_TIMEOUT);
+    assert_eq!(action.describe(), "rollout restart deployment/app");
+    assert_eq!(hook.label, "app/prod|rollout=app");
+
+    let hook = parse(
+      "*|rollout=statefulset/db|namespace=data|timeout=30s|retries=1",
+    )
+    .unwrap();
+    let ActionSpec::Rollout(action) = &hook.action else {
+      panic!("{:?}", hook.action)
+    };
+    assert_eq!(action.kind, WorkloadKind::StatefulSet);
+    assert_eq!(action.name, "db");
+    assert_eq!(action.namespace.as_deref(), Some("data"));
+    assert_eq!(action.timeout, Duration::from_secs(30));
+    assert_eq!(hook.retries, Some(1));
+    assert_eq!(
+      hook.label,
+      "*|rollout=statefulset/db|namespace=data|timeout=30s|retries=1"
+    );
+    assert_eq!(
+      action.describe(),
+      "rollout restart statefulset/db in data"
+    );
+    assert_eq!(
+      hook.action.timeout_bound(),
+      Some(Duration::from_secs(35))
+    );
+
+    for spec in [
+      "app|rollout=pod/x",
+      "app|rollout=Deploy",
+      "app|rollout=deployment/App",
+      "app|rollout=app|namespace=a.b",
+      "app|rollout=app|docker=app",
+      "app|rollout=",
+    ] {
+      assert!(parse(spec).is_err(), "{spec}");
+    }
+  }
 
   fn ctx() -> ParseContext<'static> {
     ParseContext {

@@ -356,7 +356,7 @@ fn default_mountpoint(
   };
   Ok(match format {
     EnvironmentFormat::EnvFile => dir.join(".env"),
-    EnvironmentFormat::Dir => dir,
+    EnvironmentFormat::Dir | EnvironmentFormat::Kubernetes => dir,
   })
 }
 
@@ -715,7 +715,8 @@ pub fn preliminary_mount_infos()
   mounts
 }
 
-/// How an environment mount lays its secrets out on disk.
+/// How an environment mount lays its secrets out: on disk, or in a
+/// cluster.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EnvironmentFormat {
   /// One file in `.env` syntax holding every secret.
@@ -724,6 +725,10 @@ pub enum EnvironmentFormat {
   /// secret and containing its value verbatim: the layout of
   /// docker secrets and Kubernetes secret volumes.
   Dir,
+  /// A Kubernetes `Secret` object holding one key per secret,
+  /// written through the cluster's API (see
+  /// [EnvironmentMountOptions::kubernetes]).
+  Kubernetes,
 }
 
 impl EnvironmentFormat {
@@ -736,6 +741,7 @@ impl EnvironmentFormat {
     match self {
       EnvironmentFormat::EnvFile => "environment file",
       EnvironmentFormat::Dir => "secret directory",
+      EnvironmentFormat::Kubernetes => "kubernetes secret",
     }
   }
 
@@ -744,6 +750,7 @@ impl EnvironmentFormat {
     match self {
       EnvironmentFormat::EnvFile => "Environment file",
       EnvironmentFormat::Dir => "Secret directory",
+      EnvironmentFormat::Kubernetes => "Kubernetes Secret",
     }
   }
 }
@@ -756,6 +763,9 @@ impl From<EnvironmentFormat> for cicada_client::api::ws::MountKind {
       }
       EnvironmentFormat::Dir => {
         cicada_client::api::ws::MountKind::SecretDir
+      }
+      EnvironmentFormat::Kubernetes => {
+        cicada_client::api::ws::MountKind::KubernetesSecret
       }
     }
   }
@@ -771,8 +781,12 @@ impl FromStr for EnvironmentFormat {
       "dir" | "directory" | "files" | "secrets" => {
         Ok(EnvironmentFormat::Dir)
       }
+      "kubernetes" | "k8s" | "kubernetes-secret"
+      | "kubernetes_secret" | "k8s-secret" => {
+        Ok(EnvironmentFormat::Kubernetes)
+      }
       other => Err(anyhow!(
-        "Unexpected environment mount kind: {other} | expected env or dir"
+        "Unexpected environment mount kind: {other} | expected env, dir or kubernetes"
       )),
     }
   }
@@ -833,8 +847,14 @@ pub struct EnvironmentMountOptions {
   pub environments: Vec<String>,
   /// The layout the secrets are written in.
   pub format: EnvironmentFormat,
+  /// The Kubernetes Secret the secrets are written into, for
+  /// [EnvironmentFormat::Kubernetes] (and only then).
+  pub kubernetes: Option<crate::kubernetes::SecretTarget>,
   /// The file the merged env file is written to, or the
-  /// directory the secret files are written into.
+  /// directory the secret files are written into. For a Kubernetes
+  /// Secret, `<namespace>/<name>`: never a path on the device, but
+  /// what names the mount in logs, hook selectors, the declaration
+  /// to Core and the duplicate check.
   pub local_mountpoint: PathBuf,
   pub uid: Option<u32>,
   pub gid: Option<u32>,
@@ -870,6 +890,9 @@ impl EnvironmentMountOptions {
 
     let kv_map = parse_kv_map(rest);
     let format = parse_environment_format(&kv_map)?;
+    if format == EnvironmentFormat::Kubernetes {
+      return Self::parse_kubernetes(environments, &kv_map);
+    }
 
     // Relative mountpoints resolve under the mount root. Without a
     // mountpoint, the file (or directory) is named after the
@@ -888,6 +911,7 @@ impl EnvironmentMountOptions {
       name: environments.join(","),
       environments,
       format,
+      kubernetes: None,
       local_mountpoint,
       uid,
       gid,
@@ -898,11 +922,100 @@ impl EnvironmentMountOptions {
     })
   }
 
+  /// A `kind=kubernetes` spec: the Secret `secret=` (default: a
+  /// name derived from the environments, see
+  /// [crate::kubernetes::default_secret_name]) in `namespace=`
+  /// (default: the pod's own, see
+  /// [crate::kubernetes::default_namespace]), of `secret_type=`
+  /// (default `Opaque`). The names go into API paths, so they are
+  /// held to the API's rules here. Nothing is written to the
+  /// device: `mount=` is refused, and the file parameters (owner,
+  /// mode, the shutdown clear) are ignored with a warning.
+  fn parse_kubernetes(
+    environments: Vec<String>,
+    kv_map: &HashMap<&str, &str>,
+  ) -> anyhow::Result<EnvironmentMountOptions> {
+    if kv_map.contains_key("mount") || kv_map.contains_key("local") {
+      return Err(anyhow!(
+        "Invalid mount= with kind=kubernetes | a Kubernetes Secret is not mounted on the device: name it with secret= (and place it with namespace=)"
+      ));
+    }
+    for key in ["uid", "gid", "mode", "perm", "clear"] {
+      if kv_map.contains_key(key) {
+        warn!(
+          "Ignoring environment spec parameter {key}= | a Kubernetes Secret has no owner, mode or shutdown clear"
+        );
+      }
+    }
+    let name = match kv_map.get("secret").or(kv_map.get("name")) {
+      Some(name) => {
+        let name = name.trim();
+        if !crate::kubernetes::valid_name(name) {
+          return Err(anyhow!(
+            "Invalid secret={name} | a Secret's name is a lowercase DNS subdomain name (alphanumerics, '-' and '.', at most 253 characters)"
+          ));
+        }
+        name.to_string()
+      }
+      None => crate::kubernetes::default_secret_name(&environments)
+        .ok_or_else(|| {
+          anyhow!(
+            "No Secret name for environments {} | the name derived from them is not a valid Secret name, set secret= on this spec",
+            environments.join(",")
+          )
+        })?,
+    };
+    let namespace =
+      match kv_map.get("namespace").or(kv_map.get("ns")) {
+        Some(namespace) => {
+          let namespace = namespace.trim();
+          if !crate::kubernetes::valid_label(namespace) {
+            return Err(anyhow!(
+              "Invalid namespace={namespace} | a namespace is a lowercase DNS label (alphanumerics and '-', at most 63 characters)"
+            ));
+          }
+          namespace.to_string()
+        }
+        None => crate::kubernetes::default_namespace()?.ok_or_else(|| {
+          anyhow!(
+            "No namespace for the Secret {name} | set namespace= on this spec, or kubernetes_namespace (CICADA_KUBERNETES_NAMESPACE); a pod knows its own"
+          )
+        })?,
+      };
+    let secret_type = kv_map
+      .get("secret_type")
+      .map(|secret_type| secret_type.trim())
+      .filter(|secret_type| !secret_type.is_empty())
+      .unwrap_or("Opaque")
+      .to_string();
+    Ok(EnvironmentMountOptions {
+      name: environments.join(","),
+      local_mountpoint: PathBuf::from(format!("{namespace}/{name}")),
+      kubernetes: Some(crate::kubernetes::SecretTarget {
+        environments: environments.join(","),
+        namespace,
+        name,
+        secret_type,
+      }),
+      environments,
+      format: EnvironmentFormat::Kubernetes,
+      uid: None,
+      gid: None,
+      file_mode: EnvironmentFormat::DEFAULT_MODE,
+      sync_interval: parse_sync_interval(kv_map),
+      clear_on_shutdown: false,
+      transport: parse_transport(kv_map),
+    })
+  }
+
   /// Whether this mount sits at the default mountpoint (no
   /// `mount=` of its own). The default of an environment file
   /// moved from `<root>/<names>.env` to `<root>/<names>/.env`, so
   /// a mount refused at the default path can say so.
   pub fn uses_default_mountpoint(&self) -> bool {
+    if self.kubernetes.is_some() {
+      return false;
+    }
     let root = &periphery_config().default_mount_root;
     default_mountpoint(root, &self.environments, self.format)
       .is_ok_and(|default| self.local_mountpoint == default)
@@ -1525,6 +1638,65 @@ mod tests {
     assert!(
       EnvironmentMountOptions::parse("env1|kind=fuse").is_err()
     );
+  }
+
+  /// A `kind=kubernetes` spec names a Secret instead of a path:
+  /// derived from the environments unless `secret=` says
+  /// otherwise, in the given namespace (no pod to take one from
+  /// here), declared to Core as `<namespace>/<name>` of the
+  /// Kubernetes kind; `mount=` is refused, the names are held to
+  /// the API's rules, and the file parameters are ignored.
+  #[test]
+  fn parses_kubernetes_secret_specs() {
+    let options = EnvironmentMountOptions::parse(
+      "app/prod|kind=kubernetes|namespace=apps",
+    )
+    .unwrap();
+    assert_eq!(options.format, EnvironmentFormat::Kubernetes);
+    let target = options.kubernetes.as_ref().unwrap();
+    assert_eq!(target.namespace, "apps");
+    assert_eq!(target.name, "app-prod");
+    assert_eq!(target.secret_type, "Opaque");
+    assert_eq!(target.environments, "app/prod");
+    assert_eq!(
+      options.local_mountpoint,
+      PathBuf::from("apps/app-prod")
+    );
+    assert!(!options.clear_on_shutdown);
+    assert!(!options.uses_default_mountpoint());
+    let info = options.mount_info();
+    assert_eq!(
+      info.kind,
+      cicada_client::api::ws::MountKind::KubernetesSecret
+    );
+    assert_eq!(info.mountpoint, "apps/app-prod");
+    assert_eq!(info.environments, vec!["app/prod".to_string()]);
+
+    let options = EnvironmentMountOptions::parse(
+      "base,prod|kind=k8s|secret=my-app|ns=team-a|secret_type=kubernetes.io/basic-auth|uid=1000|sync=30",
+    )
+    .unwrap();
+    let target = options.kubernetes.as_ref().unwrap();
+    assert_eq!(target.name, "my-app");
+    assert_eq!(target.namespace, "team-a");
+    assert_eq!(target.secret_type, "kubernetes.io/basic-auth");
+    assert_eq!(target.environments, "base,prod");
+    assert_eq!(options.uid, None);
+    assert_eq!(options.sync_interval, Duration::from_secs(30));
+
+    for spec in [
+      "app/prod|kind=kubernetes|namespace=apps|mount=app",
+      "app/prod|kind=kubernetes|namespace=apps|secret=App",
+      "app/prod|kind=kubernetes|namespace=Apps",
+      "app/prod|kind=kubernetes|namespace=a.b",
+      // A name no valid Secret name derives from, and no secret=.
+      "app/|kind=kubernetes|namespace=apps",
+    ] {
+      assert!(
+        EnvironmentMountOptions::parse(spec).is_err(),
+        "{spec}"
+      );
+    }
   }
 
   #[test]

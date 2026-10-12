@@ -321,7 +321,8 @@ pub struct MountInfo {
   pub environments: Vec<String>,
   /// How the mount serves its content.
   pub kind: MountKind,
-  /// Absolute path of the mountpoint on the device.
+  /// Absolute path of the mountpoint on the device; for a
+  /// Kubernetes Secret, `<namespace>/<name>`.
   pub mountpoint: String,
   /// Whether the mount pushes local changes back to Core.
   pub rw: bool,
@@ -343,6 +344,10 @@ pub enum MountKind {
   /// Environments exported as a directory holding one file per
   /// secret.
   SecretDir,
+  /// Environments written into a Kubernetes `Secret` object
+  /// (`mountpoint` is its `<namespace>/<name>`), one key per
+  /// secret, through the cluster's API.
+  KubernetesSecret,
   /// Content an application holds in memory through
   /// `cicada_loader`: an interpolated file (`mountpoint` is its
   /// cicada path, `filesystem/path`), or a stack of environments

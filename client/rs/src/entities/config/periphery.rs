@@ -211,7 +211,19 @@ pub struct PeripheryConfig {
   ///   verbatim (no trailing newline, descriptions dropped): the
   ///   layout of docker secrets and Kubernetes secret volumes.
   ///   Secrets whose name is not a plain file name (contains `/`,
-  ///   is `.` or `..`) are skipped with a warning.
+  ///   is `.` or `..`) are skipped with a warning. `kubernetes`
+  ///   writes the secrets into a Kubernetes `Secret` object through
+  ///   the cluster's API (the `kubernetes_*` fields), one key per
+  ///   secret: `secret=` names it (default: the environments,
+  ///   `app/prod` → `app-prod`), `namespace=` places it (default:
+  ///   `kubernetes_namespace`, else the pod's own), `secret_type=`
+  ///   sets its type (default `Opaque`). Such a mount takes no
+  ///   `mount`, `uid`, `gid`, `mode` or `clear`: the Secret is left
+  ///   in place on shutdown. A Secret that exists without the label
+  ///   `app.kubernetes.io/managed-by=cicada-periphery` is never
+  ///   rewritten, and secrets whose name is not a Secret key
+  ///   (alphanumerics, `-`, `_` and `.`) are skipped with a
+  ///   warning.
   /// - `mount` (or `local`): the file to write, or with `kind=dir`
   ///   the directory. Relative paths are relative to
   ///   `$default_mount_root`. When omitted, one environment nests
@@ -256,6 +268,7 @@ pub struct PeripheryConfig {
   ///   "env2,env3|mount=app2.env", # env2 and env3 merged, env3 overrides env2, to /run/cicada/app2.env
   ///   "env4|uid=1000|sync=30",    # /run/cicada/env4/.env owned by 1000:1000, re-fetched every 30s
   ///   "env5|kind=dir|mount=app5", # one file per secret under /run/cicada/app5/
+  ///   "app/prod|kind=kubernetes|secret=app|namespace=apps", # the Kubernetes Secret apps/app, one key per secret
   /// ]
   /// ```
   #[serde(default, deserialize_with = "spec_list")]
@@ -385,6 +398,14 @@ pub struct PeripheryConfig {
   ///   hold `{{now}}` (RFC 3339, UTC), `{{mounts}}`,
   ///   `{{mountpoints}}`, `{{environments}}` and `{{trigger}}`,
   ///   replaced literally.
+  /// - `rollout=<kind>/<name>` (`deployment`, `statefulset` or
+  ///   `daemonset`; a bare name is a deployment): restarts the
+  ///   workload through the Kubernetes API the way `kubectl rollout
+  ///   restart` does, in `namespace=` (default: `kubernetes_namespace`,
+  ///   else the pod's own), with `timeout=` for the request
+  ///   (default `10s`). The API is reached as `kind=kubernetes`
+  ///   environment mounts reach it (the `kubernetes_*` fields),
+  ///   with a service account allowed to `patch` the workload.
   /// - `exec=<command line>`: a command, split like a shell would
   ///   (quotes honored) but run without one, its process group
   ///   killed when it has not exited after `timeout=` (default
@@ -406,8 +427,8 @@ pub struct PeripheryConfig {
   /// Common parameters: `debounce=` (a duration: `500ms`, `2s`,
   /// `1m`; a bare number is seconds) overrides `hook_debounce_ms`
   /// for the hook, `retries=` how often a failed run is retried
-  /// (default 3, with backoff). The `timeout=` of `http=` and
-  /// `exec=` takes the same durations.
+  /// (default 3, with backoff). The `timeout=` of `http=`, `exec=`
+  /// and `rollout=` takes the same durations.
   ///
   /// A hook fires when a sync pass wrote different bytes, and for
   /// FUSE mounts (which write nothing) once what the mount serves
@@ -437,6 +458,7 @@ pub struct PeripheryConfig {
   ///   "app|http=file:/etc/cicada/portainer-webhook.url",  # a webhook whose token is in its path (a Portainer stack redeploy)
   ///   "nginx|exec=systemctl reload nginx",                # on a bare host
   ///   "app|kill=HUP|comm=app",                            # a sidecar sharing the PID namespace
+  ///   "app/prod|rollout=deployment/app",                  # roll the Deployment reading the Secret or volume
   /// ]
   /// ```
   #[serde(default, deserialize_with = "spec_list")]
@@ -457,6 +479,38 @@ pub struct PeripheryConfig {
   /// Default: `unix:///var/run/docker.sock`
   #[serde(default = "default_docker_host")]
   pub docker_host: String,
+
+  /// The Kubernetes API server, for `kind=kubernetes` environment
+  /// mounts and `rollout=` hooks, as a base url
+  /// (`https://10.96.0.1:443`).
+  ///
+  /// Default: empty, the cluster the pod runs in
+  /// (`KUBERNETES_SERVICE_HOST` / `KUBERNETES_SERVICE_PORT`)
+  #[serde(default)]
+  pub kubernetes_api: String,
+
+  /// The file holding the bearer token the Kubernetes API is
+  /// called with, read on every request so a rotated projected
+  /// service account token is always current.
+  ///
+  /// Default: `/var/run/secrets/kubernetes.io/serviceaccount/token`
+  #[serde(default = "default_kubernetes_token_path")]
+  pub kubernetes_token_path: PathBuf,
+
+  /// The CA bundle the Kubernetes API server's certificate is
+  /// verified with, when the file exists.
+  ///
+  /// Default: `/var/run/secrets/kubernetes.io/serviceaccount/ca.crt`
+  #[serde(default = "default_kubernetes_ca_path")]
+  pub kubernetes_ca_path: PathBuf,
+
+  /// The namespace of the Secrets and workloads named without
+  /// one.
+  ///
+  /// Default: empty, the pod's own
+  /// (`/var/run/secrets/kubernetes.io/serviceaccount/namespace`)
+  #[serde(default)]
+  pub kubernetes_namespace: String,
 
   /// The reconcile interval for tmpfs and environment file mounts
   /// which do not specify their own `sync` parameter: the maximum
@@ -616,6 +670,16 @@ fn default_docker_host() -> String {
   String::from("unix:///var/run/docker.sock")
 }
 
+fn default_kubernetes_token_path() -> PathBuf {
+  PathBuf::from("/var/run/secrets/kubernetes.io/serviceaccount/token")
+}
+
+fn default_kubernetes_ca_path() -> PathBuf {
+  PathBuf::from(
+    "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt",
+  )
+}
+
 fn default_private_key() -> String {
   String::from("file:/etc/cicada/keys/cperiphery.key")
 }
@@ -658,6 +722,10 @@ impl Default for PeripheryConfig {
       environments: Default::default(),
       hooks: Default::default(),
       docker_host: default_docker_host(),
+      kubernetes_api: Default::default(),
+      kubernetes_token_path: default_kubernetes_token_path(),
+      kubernetes_ca_path: default_kubernetes_ca_path(),
+      kubernetes_namespace: Default::default(),
       logging: Default::default(),
       pretty_startup_config: Default::default(),
       unsafe_unsanitized_startup_config: Default::default(),
@@ -706,6 +774,10 @@ impl PeripheryConfig {
         .map(|spec| sanitize_hook_spec(spec))
         .collect(),
       docker_host: redact_url_credentials(&self.docker_host),
+      kubernetes_api: redact_url_credentials(&self.kubernetes_api),
+      kubernetes_token_path: self.kubernetes_token_path.clone(),
+      kubernetes_ca_path: self.kubernetes_ca_path.clone(),
+      kubernetes_namespace: self.kubernetes_namespace.clone(),
       logging: super::logger::sanitized(&self.logging),
       pretty_startup_config: self.pretty_startup_config,
       unsafe_unsanitized_startup_config: self

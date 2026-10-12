@@ -41,12 +41,17 @@ mod change;
 mod docker;
 mod exec;
 mod http;
+mod rollout;
 mod schedule;
 mod served;
 mod signal;
 mod spec;
 
 pub use change::SyncChanges;
+/// The hook tests' HTTP server, for the tests of other modules
+/// calling an API.
+#[cfg(test)]
+pub(crate) use http::testing;
 pub use spec::{Hook, ParseContext, hook_label};
 
 use schedule::{Completion, Launch, Scheduler, SlotConfig};
@@ -108,6 +113,7 @@ impl MountRef {
       MountKind::Fuse => "fuse",
       MountKind::EnvFile => "environment file",
       MountKind::SecretDir => "secret directory",
+      MountKind::KubernetesSecret => "kubernetes secret",
       MountKind::Loader => "loader",
     }
   }

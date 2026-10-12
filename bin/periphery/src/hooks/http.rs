@@ -545,7 +545,7 @@ pub(super) fn excerpt(text: &str) -> String {
 /// A minimal HTTP/1.1 server for the hook tests: one canned
 /// response per accepted connection, every request captured.
 #[cfg(test)]
-pub(super) mod testing {
+pub(crate) mod testing {
   use std::time::Duration;
 
   use tokio::{

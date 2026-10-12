@@ -150,7 +150,7 @@ A local file over the push limit of its mount's transport is not even read: Peri
 
 ## Environment file mounts
 
-Periphery can also keep the secrets of one or more [environments](./environments.md) written to a single `.env` file, for `env_file:` in compose, systemd `EnvironmentFile=`, or anything else reading dotenv. With `kind=dir` it writes a [directory with one file per secret](#secret-directory-mounts) instead. Environment mounts are declared in the `environments` config field (or `CICADA_ENVIRONMENTS`, specs separated by `;` or newlines).
+Periphery can also keep the secrets of one or more [environments](./environments.md) written to a single `.env` file, for `env_file:` in compose, systemd `EnvironmentFile=`, or anything else reading dotenv. With `kind=dir` it writes a [directory with one file per secret](#secret-directory-mounts) instead, and with `kind=kubernetes` it writes them into a [Kubernetes Secret](#kubernetes-secret-mounts) through the cluster's API. Environment mounts are declared in the `environments` config field (or `CICADA_ENVIRONMENTS`, specs separated by `;` or newlines).
 
 ```toml title="periphery.config.toml"
 environments = [
@@ -168,7 +168,7 @@ environments = [
 
 | Parameter | Aliases | Default | Meaning |
 |---|---|---|---|
-| `kind=` | `format=` | `env` | The layout, either `env` for one `.env` file or `dir` for a [secret directory](#secret-directory-mounts). |
+| `kind=` | `format=` | `env` | The layout: `env` for one `.env` file, `dir` for a [secret directory](#secret-directory-mounts), or `kubernetes` for a [Kubernetes Secret](#kubernetes-secret-mounts). |
 | `mount=` | `local=` | `$default_mount_root/<path>/.env` | The file to write (the directory, with `kind=dir`, defaulting to `$default_mount_root/<path>/`). One environment nests by its path (`app/prod` lands at `$default_mount_root/app/prod/.env`); several join their paths with `-`, `/` becoming `-` (`app/prod,app2/prod` → `$default_mount_root/app-prod-app2-prod/.env`), so set `mount=` for those. Relative paths resolve under `$default_mount_root`. |
 | `uid=` / `gid=` | | periphery user / same as `uid` | Owner of the file(s). |
 | `mode=` | `perm=` | `0600` | Octal mode of the file(s), e.g. `0644`. |
@@ -210,6 +210,54 @@ environments = [
 Since the directory is emptied of anything that is not a current secret, an absolute `mount=` outside `default_mount_root` is refused at startup when it already holds subdirectories or symlinks, things this mount never creates, so the path most likely belongs to something else. Point it at an empty directory, or one holding only a previous run's secret files.
 
 :::
+
+### Kubernetes Secret mounts
+
+`kind=kubernetes` writes the same merged secrets into a Kubernetes **`Secret` object**, one key per secret, through the cluster's API, so pods consume them the usual way (`envFrom`, `valueFrom.secretKeyRef`, a volume) with nothing Cicada-specific in them. One Periphery, a Deployment with a service account allowed to manage the Secrets, serves a namespace or a cluster: changes arrive pushed over the websocket and land in the Secret within a second, and a [`rollout=` hook](#rollout-restart-a-kubernetes-workload) rolls the pods reading it.
+
+```toml title="periphery.config.toml"
+environments = [
+  "app/prod|kind=kubernetes",                           # the Secret app-prod in the pod's own namespace
+  "app/prod|kind=kubernetes|secret=app|namespace=apps", # the Secret apps/app
+  "auth|kind=k8s|secret_type=kubernetes.io/basic-auth",  # an environment holding username and password
+]
+hooks = ["app/prod|rollout=deployment/app|namespace=apps"]
+```
+
+| Parameter | Aliases | Default | Meaning |
+|---|---|---|---|
+| `secret=` | `name=` | the environments (`app/prod` → `app-prod`) | The Secret's name, a lowercase DNS subdomain name. |
+| `namespace=` | `ns=` | `kubernetes_namespace`, else the pod's own | Where the Secret lives. It has to exist: the mount creates the Secret, never the namespace. |
+| `secret_type=` | | `Opaque` | The Secret's `type`, which Kubernetes never lets change afterwards. A typed Secret has required keys: `kubernetes.io/basic-auth` needs `username` or `password`, `kubernetes.io/tls` needs `tls.crt` and `tls.key`, `kubernetes.io/dockerconfigjson` needs `.dockerconfigjson`, so name the secrets accordingly, or the API refuses the write, logged and retried every sync. |
+| `sync=`, `transport=` | | as above | As for every environment mount. `mount=` is refused, and `uid=`, `gid=`, `mode=` and `clear=` are ignored: nothing is written to the device. |
+
+- Every sync brings the Secret to hold exactly the current secrets, like a secret directory: a removed secret's key is removed, and the Secret is written only when a key differs, at the version read, so a concurrent change made elsewhere fails the write and the next pass redoes it.
+- The Secret is labeled `app.kubernetes.io/managed-by=cicada-periphery` and annotated with its environments. A Secret that exists without the label belongs to something else and is never rewritten: the mount is refused for good, and so is one of another `secret_type`, so name another Secret or delete that one, then restart Periphery. A request the service account is not allowed (a verb missing from its Role) fails the sync and is retried, so a Role fixed afterwards takes effect without a restart. The Secret is updated with a merge patch, so other labels and annotations, owner references and finalizers on it stay.
+- A secret's name must be a key, made of alphanumerics, `-`, `_` and `.`: one with another name (a `/`) is skipped with a warning, as a secret directory skips it, and descriptions are dropped.
+- On shutdown the Secret is left in place, there being nothing on the device to clear, so the pods keep reading it. It is the cluster's copy of the secrets, in etcd like any Secret.
+- The change hooks' [first-sync rule](#when-hooks-run) sees the Secret as a target with contents: a Periphery coming back to a Secret already holding the current values runs no hook, one finding other values (a change while it was down) does. A hook selects the mount by its environments (`app/prod`, `base+prod`) or by `<namespace>/<name>`.
+
+<details>
+<summary>Reaching the API, and the service account</summary>
+
+Inside a pod nothing needs configuring: the API server comes from `KUBERNETES_SERVICE_HOST` / `KUBERNETES_SERVICE_PORT`, the token and CA from the service account mounted into the pod (`/var/run/secrets/kubernetes.io/serviceaccount/`), the token re-read on every request so a rotated projected token is always current, the CA read once at startup, and the namespace from the same mount. The `kubernetes_api`, `kubernetes_token_path`, `kubernetes_ca_path` and `kubernetes_namespace` config fields (`CICADA_KUBERNETES_*`) override each piece, for a Periphery outside the cluster. The service account needs `get`, `create` and `patch` on `secrets` in the namespaces it writes to (the Secret is read, created when missing and patched when it differs), and `patch` on the workloads its `rollout=` hooks restart:
+
+```yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: cicada-periphery
+  namespace: apps
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get", "create", "patch"]
+  - apiGroups: ["apps"]
+    resources: ["deployments", "statefulsets", "daemonsets"]
+    verbs: ["patch"]
+```
+
+</details>
 
 ## Local file permissions
 
@@ -281,6 +329,7 @@ hooks = [
   "prometheus|http=http://prometheus:9090/-/reload",  # a reload endpoint
   "nginx|exec=systemctl reload nginx",                # on a bare host
   "app|kill=HUP|comm=app",                            # a sidecar sharing the PID namespace
+  "app/prod|rollout=deployment/app",                  # roll the Deployment reading the Secret or volume
 ]
 ```
 
@@ -307,9 +356,10 @@ flowchart LR
 |---|---|
 | Tmpfs | A sync changed its tree: files written, removed or moved. A permission-only change is not a change, nor is a writable mount's own edit. |
 | Environment file, secret directory | A sync changed the file(s). |
+| Kubernetes Secret | A sync wrote the Secret: keys added, changed or removed. A write the API applied but did not answer counts as well, so a hook may run once too often, never too rarely. |
 | FUSE (writes nothing) | What the mount serves moved, as Core's change events tell: for a filesystem change (a restore from the archive included), any change for a whole-filesystem mount, and a change of the listing of its `path=` folder (a path, kind, mode, interpolation or update stamp below it) for one serving a folder; for an environment change, a change of its environments' fingerprint on an interpolated mount. A lookup that fails fires it rather than missing a change, and so does Core's catch-all event (below). Never on a reconnect or a **Force sync**. |
 
-On a mount's first sync after Periphery starts, a hook runs only when the target already held different, non-empty contents. With the default `clear=true` option, the shutdown cleared every file, so the refill on the next start is not a change. A Periphery restart or upgrade never restarts the applications.
+On a mount's first sync after Periphery starts, a hook runs only when the target already held different, non-empty contents. With the default `clear=true` option, the shutdown cleared every file, so the refill on the next start is not a change. A Periphery restart or upgrade never restarts the applications. A Kubernetes Secret is left in place instead, so a restart finds it holding the current values and runs nothing, and finds a change made while Periphery was down as a secret directory would.
 
 <details>
 <summary>Restarts with `clear=false`, debounce and retries, Core's catch-all event, and shutdown</summary>
@@ -422,6 +472,26 @@ A restart request answers once the container is back up, so Periphery waits for 
 
 </details>
 
+### `rollout=`: restart a Kubernetes workload
+
+`rollout=<kind>/<name>` restarts a Deployment, StatefulSet or DaemonSet the way `kubectl rollout restart` does, through the cluster's API: a patch stamping the pod template's `kubectl.kubernetes.io/restartedAt` annotation, on which the workload rolls its pods into the new contents. A bare name is a deployment. The API is reached as [Kubernetes Secret mounts](#kubernetes-secret-mounts) reach it, with the pod's own token, CA and namespace unless the `kubernetes_*` config fields say otherwise, and the service account needs `patch` on the workload.
+
+```toml title="periphery.config.toml"
+hooks = [
+  "app/prod|rollout=deployment/app",                # the Deployment reading the Secret or volume, in the pod's namespace
+  "app/prod|rollout=statefulset/db|namespace=data", # one elsewhere
+]
+```
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `namespace=` | `kubernetes_namespace`, else the pod's own | Where the workload is. |
+| `timeout=` | `10s` | For the patch request, a duration like the `http=` one. |
+
+- A `2xx` is done; a `409`, `408` or `429`, a `5xx`, a connection failure and a timeout are retried; any other refusal (a workload that does not exist, a permission the service account lacks) is logged and not retried.
+- A paused Deployment and a workload with `updateStrategy: OnDelete` take the patch and roll nothing, as `kubectl` warns.
+- A sidecar Periphery is recreated by the rollout it triggered, which does not loop: its fresh mounts hold nothing yet, and the [first-sync rule](#when-hooks-run) keeps it quiet. A Periphery syncing a Secret the workload reads is not part of the workload, and runs on.
+
 ### `http=`: a webhook
 
 `http=<url>` sends a request, `POST` unless `method=` says otherwise: prometheus' and alertmanager's `/-/reload` (with `--web.enable-lifecycle`), any reload endpoint or webhook. `http=file:<path>` reads the url from a file instead (see [below](#webhook-urls-holding-a-token)).
@@ -441,15 +511,7 @@ A restart request answers once the container is back up, so Periphery waits for 
 - A `bearer=` or header value of `file:<path>` is read from the file each time the hook fires, so a rotated token (a Kubernetes projected service account token) is always current.
 - The startup config log and every hook log line redact `bearer=` and `header=` values and the url's credentials and query (a docker `host=` and `docker_host` too), while `body=` and the url's path stay visible.
 
-A Kubernetes rollout restart is a webhook too. A Periphery running in the cluster (a sidecar, or a DaemonSet whose mounts the pods read through a hostPath) patches the deployment the way `kubectl rollout restart` does, with a service account allowed to `patch` `deployments.apps`:
-
-```toml title="periphery.config.toml"
-hooks = [
-  '*|http=https://kubernetes.default.svc/apis/apps/v1/namespaces/<namespace>/deployments/<name>|method=PATCH|content_type=application/strategic-merge-patch+json|body={"spec":{"template":{"metadata":{"annotations":{"kubectl.kubernetes.io/restartedAt":"{{now}}"}}}}}|bearer=file:/var/run/secrets/kubernetes.io/serviceaccount/token|ca=/var/run/secrets/kubernetes.io/serviceaccount/ca.crt',
-]
-```
-
-TOML's literal strings (`'...'`) keep the JSON body's quotes as they are. A sidecar Periphery is recreated by the rollout it triggered, which does not loop: its fresh mounts hold nothing yet, and the [first-sync rule](#when-hooks-run) keeps it quiet.
+A Kubernetes rollout restart has its own action, [`rollout=`](#rollout-restart-a-kubernetes-workload), which sends this patch with the pod's own token and CA.
 
 <details>
 <summary>Redirects, retried statuses and url passwords</summary>
@@ -487,7 +549,7 @@ hooks = [
 
 ### `exec=`: a command
 
-`exec=<command line>` runs the command, split like a shell would (quotes and escapes honored) but without one, so nothing is expanded, and kills its whole process group (a shell's children included) when it has not exited after `timeout=` (default `60s`, a duration like the `http=` one). It covers what the other actions do not: `systemctl reload nginx` on a bare host, `kubectl rollout restart`, `docker compose up -d app` where a container must be recreated.
+`exec=<command line>` runs the command, split like a shell would (quotes and escapes honored) but without one, so nothing is expanded, and kills its whole process group (a shell's children included) when it has not exited after `timeout=` (default `60s`, a duration like the `http=` one). It covers what the other actions do not: `systemctl reload nginx` on a bare host, `docker compose up -d app` where a container must be recreated.
 
 | The command gets | Value |
 |---|---|
