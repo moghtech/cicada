@@ -30,7 +30,8 @@
 //! cached briefly so polling clients do not pay the bcrypt
 //! verification per request. A Cicada session jwt is accepted
 //! too: the one the auth api hands a user, and the one a
-//! workload gets from the JWT auth method (`auth/jwt/login`, see
+//! workload gets from the JWT auth method (`auth/jwt/login`, or
+//! `auth/kubernetes/login` for a pod's service account token, see
 //! [jwt]) or the auth server's token exchange.
 
 use std::{
@@ -106,6 +107,12 @@ pub fn router() -> Router {
     // The JWT auth method: workload identity and provider tokens.
     .route(
       "/auth/jwt/login",
+      axum::routing::post(jwt::login).put(jwt::login),
+    )
+    // Vault's Kubernetes auth method: the same exchange, under the
+    // path its clients post a pod's service account token to.
+    .route(
+      "/auth/kubernetes/login",
       axum::routing::post(jwt::login).put(jwt::login),
     );
   hiding_server_errors(unauthenticated)
@@ -1003,9 +1010,12 @@ async fn revoke_presented_token(
         "static api key credentials have no token to revoke",
       ));
     }
+    // Vault's answer for a batch token, which a session token is
+    // (see [lookup_self]).
     VaultSession::Jwt { .. } => {
       return Err(VaultError::bad_request(
-        "a session token cannot be revoked: it expires with its ttl",
+        "a session token is a batch token: it cannot be revoked, \
+         and expires with its ttl",
       ));
     }
   };
@@ -1016,13 +1026,22 @@ async fn revoke_presented_token(
 /// Token self lookup, used by clients to validate credentials on
 /// startup (including cicada's own Vault secret provider probe).
 /// Short lived tokens and session jwts report their real ttl;
-/// static api key credentials report a non-expiring token.
+/// static api key credentials report a non-expiring token. A
+/// session jwt is a `batch` token in Vault's terms (stateless,
+/// neither renewable nor revocable, gone at its ttl), which the
+/// clients that revoke their token after use, External Secrets
+/// Operator among them, check for and then leave alone; the
+/// others are `service` tokens.
 async fn lookup_self(
   Extension(client): Extension<Client>,
   Extension(session): Extension<VaultSession>,
   headers: HeaderMap,
 ) -> Result<Response, VaultError> {
   let user = client.as_user().map_err(VaultError::from)?;
+  let token_type = match session {
+    VaultSession::Jwt { .. } => "batch",
+    VaultSession::ApiToken(_) | VaultSession::Static => "service",
+  };
   let expire_time = |expires: chrono::DateTime<chrono::Utc>| {
     json!(
       expires.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
@@ -1077,13 +1096,67 @@ async fn lookup_self(
     "policies": ["default"],
     "renewable": renewable,
     "ttl": ttl,
-    "type": "service",
+    "type": token_type,
   })))
 }
 
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  /// `auth/kubernetes/login` is the JWT login under the path Vault's
+  /// Kubernetes auth method uses: both take the same body (here
+  /// refused the same way, before anything is exchanged), as POST
+  /// and as PUT, the Vault CLI's method. Any other auth method
+  /// stays an unsupported path.
+  #[tokio::test]
+  async fn kubernetes_login_is_the_jwt_login() {
+    use axum::{body::Body, extract::ConnectInfo};
+    use tower::ServiceExt as _;
+    let app = router();
+    let answer = async |method: &str, path: &str, body: &str| {
+      let mut request = axum::http::Request::builder()
+        .method(method)
+        .uri(path)
+        .body(Body::from(body.to_string()))
+        .unwrap();
+      // What the request ip extractor falls back to.
+      request.extensions_mut().insert(ConnectInfo(
+        std::net::SocketAddr::from(([127, 0, 0, 1], 4000)),
+      ));
+      let response = app.clone().oneshot(request).await.unwrap();
+      let status = response.status();
+      let body = axum::body::to_bytes(response.into_body(), 1 << 16)
+        .await
+        .unwrap();
+      (
+        status,
+        serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+      )
+    };
+    for method in ["POST", "PUT"] {
+      let jwt =
+        answer(method, "/auth/jwt/login", r#"{"jwt": ""}"#).await;
+      assert_eq!(
+        jwt,
+        (
+          StatusCode::BAD_REQUEST,
+          json!({ "errors": ["missing jwt"] })
+        ),
+        "{method}"
+      );
+      assert_eq!(
+        answer(method, "/auth/kubernetes/login", r#"{"jwt": ""}"#)
+          .await,
+        jwt,
+        "{method}"
+      );
+    }
+    assert_eq!(
+      answer("POST", "/auth/ldap/login", "{}").await.0,
+      StatusCode::NOT_FOUND
+    );
+  }
 
   /// The hop count layer on the token routes refuses in the Vault
   /// dialect (a chain past the limit 508, a garbage header 400),
@@ -1951,6 +2024,9 @@ mod test_suite {
     assert_eq!(body["data"]["renewable"], false);
     assert!(body["data"]["ttl"].as_i64().unwrap() > 0);
     assert_eq!(body["data"]["id"], jwt);
+    // A batch token: what clients that revoke their token after
+    // use (External Secrets Operator) check before asking.
+    assert_eq!(body["data"]["type"], "batch");
     // Neither renewable nor revocable: both refusals recorded, with
     // no token to target.
     let (client, session) =

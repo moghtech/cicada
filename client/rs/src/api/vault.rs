@@ -26,6 +26,7 @@ use utoipa::{OpenApi, ToSchema};
   // AUTH
   approle_login,
   jwt_login,
+  kubernetes_login,
   token_lookup_self,
   token_renew_self,
   token_revoke_self,
@@ -218,7 +219,7 @@ pub fn approle_login() {}
   post,
   path = "/auth/jwt/login",
   tag = TAG,
-  description = "Vault's JWT auth method: exchange the token of a trusted issuer (workload identity: a CI job, a Kubernetes service account) or of a login provider with token exchange for a Cicada session token, returned in `auth.client_token` and presented as `X-Vault-Token`. The RFC 8693 exchange of `POST /auth/token`, in the Vault dialect (PUT is also accepted). The session token is neither renewable nor revocable: it lives for the rule's (or the session's) ttl, reported as `lease_duration`, and a workload exchanges its next platform token when it needs a new one.",
+  description = "Vault's JWT auth method: exchange the token of a trusted issuer (workload identity: a CI job, a Kubernetes service account) or of a login provider with token exchange for a Cicada session token, returned in `auth.client_token` and presented as `X-Vault-Token`. The RFC 8693 exchange of `POST /auth/token`, in the Vault dialect (PUT is also accepted). The session token is neither renewable nor revocable, a batch token (`token_type: batch` here, `type: batch` in `lookup-self`, so clients that revoke their token after use leave it alone): it lives for the rule's (or the session's) ttl, reported as `lease_duration`, and a workload exchanges its next platform token when it needs a new one.",
   request_body(content = JwtLoginBody),
   responses(
     (status = 200, description = "The session token in `auth.client_token`", body = VaultEnvelope),
@@ -230,10 +231,25 @@ pub fn approle_login() {}
 pub fn jwt_login() {}
 
 #[utoipa::path(
+  post,
+  path = "/auth/kubernetes/login",
+  tag = TAG,
+  description = "Vault clients built for Kubernetes (External Secrets Operator's `kubernetes` auth, Vault Agent's and the Vault CSI provider's `kubernetes` auto-auth) post a pod's service account token to this path, Vault's Kubernetes auth method. Cicada answers it with the JWT login (`/auth/jwt/login`): the same `{jwt, role}` body, the same envelope. The token is verified against a trusted issuer built from the cluster's keys, not through the cluster's TokenReview API, so it stays valid until it expires; `role` names the issuer's rule. PUT is also accepted.",
+  request_body(content = JwtLoginBody),
+  responses(
+    (status = 200, description = "The session token in `auth.client_token`", body = VaultEnvelope),
+    (status = 400, description = "Invalid token, or a role the token does not qualify for", body = VaultErrors),
+    (status = 429, description = "Too many failed attempts from this ip", body = VaultErrors),
+    (status = 503, description = "The issuer's keys are unreachable", body = VaultErrors),
+  ),
+)]
+pub fn kubernetes_login() {}
+
+#[utoipa::path(
   get,
   path = "/auth/token/lookup-self",
   tag = TAG,
-  description = "The presented token's properties. Leased tokens and session tokens report their real ttl / expire time; static api key credentials report a non-expiring token. Used by clients to validate credentials on startup.",
+  description = "The presented token's properties. Leased tokens and session tokens report their real ttl / expire time; static api key credentials report a non-expiring token. A session token is a `batch` token (neither renewable nor revocable), the others `service` tokens. Used by clients to validate credentials on startup.",
   params(
     ("X-Vault-Token" = String, Header, description = "An AppRole login token, a Cicada session token (from a JWT login, `POST /auth/token` or the UI), or an api key as `<key>:<secret>`"),
   ),

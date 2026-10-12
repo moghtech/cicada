@@ -103,7 +103,8 @@ Requests authenticate with the standard `X-Vault-Token` header, in three ways, a
 |---|---|---|---|
 | Static [API key](./api.md) | `<key>:<secret>`, or the bare `K_.._KS_.._S` concatenation | No lease | The verified secret is cached for 60 seconds, so polling clients do not pay the bcrypt verification each request; the key's status and both [source IP whitelists](../access-control.md#source-ip-whitelists) are still re-checked every request, so revocation applies immediately |
 | AppRole login | `POST /vault/v1/auth/approle/login` with `role_id` = the API key and `secret_id` = its secret, returning a short-lived `T_.._T` [API token](./api.md#short-lived-api-tokens) in the standard Vault auth envelope | 1 hour, renewable via `POST /vault/v1/auth/token/renew-self` up to its 24 hour hard cap | The lease model AppRole-capable clients (Vault Agent, External Secrets Operator) expect: the durable credential travels only to the login endpoint, everything else presents the expiring token, revocable via `revoke-self` and inspectable via `lookup-self`. Revocation and key or user disabling apply immediately, since tokens are re-checked every request |
-| JWT login | `POST /vault/v1/auth/jwt/login` with `{"jwt": "<token>", "role": "<optional>"}`, returning a Cicada session token as `client_token` | The rule's `token_ttl_secs` (or the session ttl); neither renewable nor revocable | Exchanges a token issued by a [trusted issuer](../setup/advanced.mdx#workload-identity) (a CI job's or Kubernetes service account's platform token) or by a [login provider with token exchange](../setup/advanced.mdx#token-exchange) (a user's ID token), the way Vault's own JWT auth method works: `vault login -method=jwt`, `hashicorp/vault-action` with `method: jwt` and Vault Agent's `jwt` auto-auth work unchanged |
+| JWT login | `POST /vault/v1/auth/jwt/login` with `{"jwt": "<token>", "role": "<optional>"}`, returning a Cicada session token as `client_token` | The rule's `token_ttl_secs` (or the session ttl); neither renewable nor revocable, a **batch** token in Vault's terms, which `lookup-self` reports as `type: batch` so clients that revoke their token after use (External Secrets Operator) leave it alone | Exchanges a token issued by a [trusted issuer](../setup/advanced.mdx#workload-identity) (a CI job's or Kubernetes service account's platform token) or by a [login provider with token exchange](../setup/advanced.mdx#token-exchange) (a user's ID token), the way Vault's own JWT auth method works: `vault login -method=jwt`, `hashicorp/vault-action` with `method: jwt` and Vault Agent's `jwt` auto-auth work unchanged |
+| Kubernetes login | `POST /vault/v1/auth/kubernetes/login` with `{"jwt": "<service account token>", "role": "<rule>"}`: the JWT login under the path Vault's Kubernetes auth method uses | As the JWT login | A pod's projected service account token, verified against a [trusted issuer](../setup/advanced.mdx#workload-identity) built from the cluster's keys rather than through the cluster's TokenReview API, `role` naming the issuer's rule. External Secrets Operator's `kubernetes` auth, Vault Agent's and the Vault CSI provider's `kubernetes` auto-auth work unchanged (see [below](#reading-cicada-from-external-secrets-operator)) |
 | Cicada session token | The token itself, whether from this login, from `POST /auth/token` or from the UI's login | Its ttl, which `lookup-self` reports | Checked like on the request APIs: the user's whitelist and `enabled` |
 
 ```bash
@@ -121,7 +122,7 @@ curl -H "X-Vault-Token: T_..._T" https://cicada.example.com/vault/v1/secret/data
 # JWT: a GitHub Actions job's platform token, exchanged through the issuer's "deploy" rule
 curl -X POST https://cicada.example.com/vault/v1/auth/jwt/login \
   -d "{\"jwt\": \"$ACTIONS_ID_TOKEN\", \"role\": \"deploy\"}"
-# => {"auth": {"client_token": "eyJ...", "lease_duration": 900, "renewable": false,
+# => {"auth": {"client_token": "eyJ...", "lease_duration": 900, "renewable": false, "token_type": "batch",
 #              "metadata": {"role": "deploy", "username": "..."}, "policies": ["default"], ...}}
 ```
 
@@ -137,7 +138,7 @@ A token that fails authentication gets Vault's `403 permission denied`, and a fa
 For the JWT login:
 
 - `role` is optional, since the rules and providers are matched from the token itself. Given, it names the workload rule or the login provider to log in through, by name or id, and that rule alone is evaluated, as Vault evaluates the named role, rather than the first rule of the issuer the token matches. A role nothing accepting the token's issuer has answers Vault's `role "…" could not be found`, before the login has any effect.
-- `lease_duration` reports the token's lifetime and `renewable` is `false`: a workload exchanges its next platform token when it needs a new one.
+- `lease_duration` reports the token's lifetime and `renewable` is `false`: a workload exchanges its next platform token when it needs a new one. The token is a batch token (`token_type` in the envelope, `type` in `lookup-self`), so `revoke-self` refuses it with `400` as Vault refuses a batch token, and clients that check the type first never ask.
 - Disabling the user refuses the token at once, which for a workload means disabling its rule or trusted issuer (one in the Core config takes a restart of Core). Narrowing the rule's claims does not: a token already issued lives out its lifetime (see [Workload identity](../setup/advanced.mdx#workload-identity)).
 - A user logging in through a login provider is refused while they have a second factor enrolled and **Skip 2FA for external logins** turned off (it is on by default, see [Two-factor authentication](../setup/advanced.mdx#two-factor-authentication)), since the login cannot ask for it.
 - Rejections come back as `400 error validating token: …`.
@@ -168,6 +169,60 @@ spec:
             name: cicada-api-key
             key: secret
 ```
+
+### With the pod's service account token
+
+With a [trusted issuer](../setup/advanced.mdx#workload-identity) built from the cluster's keys, the operator logs in with its service account token through Vault's Kubernetes auth method, and no Cicada credential is stored in the cluster. The issuer is the cluster's token issuer, its keys the ones most clusters serve to authenticated callers only, and the rule names the service account.
+
+```toml title="core.config.toml"
+[[trusted_issuers]]
+id = "cluster"
+name = "Kubernetes cluster"
+enabled = true
+issuer = "https://kubernetes.default.svc.cluster.local" # kubectl get --raw /.well-known/openid-configuration | jq -r .issuer
+audiences = ["https://cicada.example.com"]
+keys = { source = "Static", params = '<the output of: kubectl get --raw /openid/v1/jwks>' }
+
+[[trusted_issuers.rules]]
+id = "eso"
+name = "External Secrets"
+enabled = true
+claims = [
+  { claim = "sub", pattern = "system:serviceaccount:external-secrets:external-secrets" },
+]
+groups = ["external-secrets"]
+token_ttl_secs = 900
+```
+
+```yaml
+apiVersion: external-secrets.io/v1
+kind: SecretStore
+metadata:
+  name: cicada
+spec:
+  provider:
+    vault:
+      server: https://cicada.example.com/vault
+      path: secret
+      version: v2
+      auth:
+        kubernetes:
+          mountPath: kubernetes
+          role: eso # the rule, by name or id
+          serviceAccountRef:
+            name: external-secrets
+            audiences: ["https://cicada.example.com"]
+```
+
+<details>
+<summary>Audience, revocation and the cluster's keys</summary>
+
+- The token has to carry one of the issuer's `audiences`: the operator's `serviceAccountRef.audiences`, a projected volume's `audience` for Vault Agent's `token_path`, or the CSI provider's `audience` parameter. The cluster's own default audience can be listed instead, which every workload in the cluster can obtain a token for.
+- The token is verified against the issuer's keys, not through the cluster's TokenReview API, so it stays valid until it expires however its pod fares: keep the projected token's lifetime and the rule's `token_ttl_secs` short.
+- `sub` (`system:serviceaccount:<namespace>:<name>`) pins the namespace and the service account; `kubernetes.io.namespace` and `kubernetes.io.serviceaccount.name` are the same as nested claims.
+- The issuer is stored with the cluster's current signing keys: a cluster that rotates them needs the issuer updated, as any `Static` key set does.
+
+</details>
 
 ## Dialect notes
 

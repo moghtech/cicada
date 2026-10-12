@@ -6,6 +6,17 @@
 //! against Cicada, with the platform token of a CI job or a
 //! Kubernetes service account and no stored credential.
 //!
+//! The same handler serves `auth/kubernetes/login`, Vault's
+//! Kubernetes auth method, which its clients (External Secrets
+//! Operator's `kubernetes` auth, Vault Agent's and the Vault CSI
+//! provider's `kubernetes` auto-auth) post a pod's service account
+//! token to as `{jwt, role}`, the body of the JWT login. The token
+//! is verified against the trusted issuer built from the cluster's
+//! keys, where Vault asks the cluster's TokenReview API: a token
+//! stays valid until it expires, however its pod fares, so the
+//! projected token and the rule's ttl should stay short. `role`
+//! names the issuer's rule, as it names a role on Vault.
+//!
 //! The login is the RFC 8693 exchange of the auth server's
 //! `POST /auth/token` (which verifies the token against the
 //! providers / issuers, and rate limits failures by ip), and the
@@ -14,7 +25,10 @@
 //! `X-Vault-Token` like the api tokens. The token is not renewable
 //! and cannot be revoked: it lives for the rule's (or the app's)
 //! ttl, and a workload exchanges its next platform token when it
-//! needs a new one.
+//! needs a new one. That is a `batch` token in Vault's terms, which
+//! the login's envelope and `lookup-self` report it as, so clients
+//! that revoke their token after use (External Secrets Operator)
+//! leave it alone instead of failing the revocation.
 
 use axum::{http::StatusCode, response::Response};
 use mogh_auth_client::api::token::TokenExchangeRequest;
@@ -113,7 +127,7 @@ pub(super) async fn login(
     "lease_duration": exchanged.response.expires_in,
     "renewable": false,
     "entity_id": user.id.0,
-    "token_type": "service",
+    "token_type": "batch",
     "orphan": true,
     "num_uses": 0,
   })))
@@ -499,6 +513,9 @@ pub(super) mod tests {
       let auth = auth(response).await;
       assert_eq!(auth["policies"], json!(["default"]));
       assert_eq!(auth["renewable"], false);
+      // A batch token: the clients that revoke their token after
+      // use leave it alone.
+      assert_eq!(auth["token_type"], "batch");
       assert_eq!(auth["metadata"]["role"], "Vault Deploy");
       assert_eq!(
         auth["metadata"]["username"],
