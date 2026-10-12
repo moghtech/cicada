@@ -2,16 +2,13 @@
 
 A **device** is an application or machine loading configuration from Cicada Core. They authenticate to Core by signing requests with an Ed25519 key pair.
 
-While integrated applications can [load directly from Cicada Core](../application-loader.md), others can use the **Cicada Periphery** agent to deliver configuration to applications.
-It does so by mounting the [environments](../environments.md) and [filesystems](../mounts.md) to tmpfs, with applications loading as normal through the filesystem.
-For more information, see [Mounting on Devices](../mounts.md).
+While integrated applications can [load directly from Cicada Core](../application-loader.md), others can use the **Cicada Periphery** agent to deliver configuration to applications through the filesystem. It does so by writing the [environments](../environments.md) and [filesystems](../mounts.md) to a local tmpfs, with applications loading as normal through the filesystem. For more information, see [Mounting on Devices](../mounts.md).
 
-Both kinds of devices can connect to Cicada Core through the onboarding flow, as described below.
+Devices are connected with Cicada Core for the first time through the onboarding flow.
 
 ## Create an onboarding key
 
-Create an **onboarding key** on the UI's Onboarding Keys page (admin only), add **groups** to the key for immediate access, and configure the returned onboarding key in the application or cperiphery environment.
-Devices presenting it register themselves on first start.
+Create an **onboarding key** on the UI's Onboarding Keys page (admin only), add [**groups**](../access-control.md#groups) to the key for immediate access, and add it to the application or cperiphery environment. Unregistered devices which include it in their configuration will use it to register themselves on first start.
 
 ```sh
 # These variables are only needed on first start.
@@ -20,13 +17,13 @@ CICADA_ONBOARDING_KEY="O_..._O"
 CICADA_DEVICE_NAME="my-device"
 ```
 
-### Details
+### Additional notes
 
 - The key is only shown **once** at creation. Make sure to save it.
 - Devices onboarded with the key inherit the key's **groups**, granting them immediate access through [policies](../access-control.md#policies) and [implied access](../access-control.md#implied-access).
 - Keys take an expiry (1 day, 7 days, 30 days, or never), can be restricted to [source IPs](../access-control.md#source-ip-whitelists), and can be disabled or deleted at any time. They are reusable until then, and can only ever register devices.
 - A key can set a **device key max age**, which every device it onboards gets, so the onboarded device keys subsequently [expire](#key-expiry) unless rotated.
-- Onboarding can only create a *new* device. If an existing device's key expires, use a [recovery key](#recovery-keys) to re-authenticate.
+- Onboarding can only create a _new_ device. If an existing device's key expires, use a [recovery key](#recovery-keys) to re-authenticate.
 
 The same key in [Terraform](../ecosystem/terraform.md):
 
@@ -49,7 +46,9 @@ output "onboarding_key" {
 
 ## Run Periphery with Docker Compose
 
-The recommended setup uses tmpfs mounts under `/run/cicada`, which needs no special privileges since `/run` is already a RAM-backed tmpfs. The images serve tmpfs and environment mounts; [FUSE mounts](../mounts.md#fuse-mounts) run from the [binary on the host](#fuse-mounts). What a mount delivers is readable by its owner alone, so give each mount the uid of the application reading it with `uid=` (see [Local file permissions](../mounts.md#local-file-permissions)).
+The default setup uses tmpfs mounts under `/run/cicada`, which needs no special privileges since `/run` is usually a RAM-backed tmpfs. The Periphery images only work with `tmpfs` mode, while [FUSE mounts](../mounts.md#fuse-mounts) are supported by running the [binary on the host](#run-the-binary-directly).
+
+If the application runs as a specific user, make sure to make the files readable by setting the `uid=` in the mount spec to match this user. See [Local file permissions](../mounts.md#local-file-permissions) for more information.
 
 ```bash
 wget -P cicada https://raw.githubusercontent.com/moghtech/cicada/main/compose/periphery.compose.yaml
@@ -89,9 +88,7 @@ Every variable also has a `_FILE` form, the path of a file holding its value (a 
 
 ### Onboarding first start
 
-On first start, Periphery generates its private key (persisted in the `keys` volume), registers with the onboarding key, and opens its websocket.
-Once the device exists the onboarding key is no longer needed, and the device authenticates with its own key pair.
-The same flow also applies for any applications using the [direct loader](../application-loader.md).
+On first start, Periphery generates its private key (persisted in the `keys` volume), registers with the onboarding key, and opens its websocket. Once the device is registered, the onboarding key is no longer needed. The same flow also applies for applications using the [direct loader](../application-loader.md).
 
 :::note
 Onboarding needs both a `CICADA_ONBOARDING_KEY` and a `CICADA_DEVICE_NAME` set. Without them, Periphery logs that it cannot authenticate and retries. Neither are required or used again after onboarding.
@@ -114,14 +111,11 @@ sequenceDiagram
 
 ### Core address and signature auth {#cores-address}
 
-Periphery signs each request specifically for its Core address (`CICADA_CORE_ADDRESS`), and Core accepts a signed request only for valid addresses.
-Make sure the address matches the Core configuration `host` (`CICADA_HOST`), or one of its `extra_hosts` (`CICADA_EXTRA_HOSTS`) in order to authenticate.
-See [signed request hosts](./advanced.mdx#signed-request-hosts) for more information.
+Periphery signs each request specifically for the Core address (`CICADA_CORE_ADDRESS`), while Core accepts a request only for valid addresses. Make sure the address matches the Core configuration `host` (`CICADA_HOST`), or one of its `extra_hosts` (`CICADA_EXTRA_HOSTS`) in order to authenticate. See [signed request hosts](./advanced.mdx#signed-request-hosts) for more information.
 
 ### Healthcheck
 
-The Periphery images ship a built-in healthcheck. The container reports healthy once **every** configured mount has completed its first successful sync.
-Services should add a `depends_on` so they start only once their config files exist.
+The Periphery images ship a built-in healthcheck. The container reports healthy once every configured mount has completed its first successful sync. Services should add a `depends_on` so they start only once Periphery has finished writing their config files.
 
 ```yaml
 services:
@@ -135,18 +129,18 @@ services:
 - Core connectivity is not part of the health check. Mounts keep their last-synced contents through temporary connection issues. Device liveness is always visible in the UI.
 
 :::info
-Services with `read_only: true` need to give that path a writable tmpfs for the ready marker (`tmpfs: [/run/cperiphery]`).
+Services / containers with `read_only: true` need to give the ready marker path a writable tmpfs (`tmpfs: [/run/cperiphery]`) for the healthcheck to work.
 :::
 
 ### Auto Shutdown
 
-For apps that read their config once on startup, Periphery can take itself down afterwards so nothing stays on disk. Set `auto_shutdown` to a duration like `30s` or `5m`. The timer starts when every mount is ready, the same point the healthcheck turns healthy.
+For apps that read their config once on startup, Periphery can shut itself down afterwards so nothing stays on disk. Set `auto_shutdown` to a duration like `30s` or `5m`. The timer starts when every mount is ready, the same point the healthcheck turns healthy.
 
 ```toml
 auto_shutdown = "30s"  # CICADA_AUTO_SHUTDOWN
 ```
 
-- The shutdown matches SIGTERM, so mounts with `clear=true` (the default) truncate their contents. Leave the container without a `restart` policy, or use `restart: on-failure`, since the auto shutdown exits cleanly.
+- As usual with graceful periphery exits, mounts with `clear=true` (the default) will truncate all managed file contents, so no secrets are left on the host. Make sure to leave the container *without* a `restart` policy, or use `restart: on-failure`, otherwise it will just loop.
 
 <details>
 <summary>Mounts that never get ready, and the time budget for pending pushes</summary>
