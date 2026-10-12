@@ -377,7 +377,8 @@ fn credentials(
   token: Option<SecretString>,
 ) -> impl FnMut(
   gix::credentials::helper::Action,
-) -> gix::Result<Option<gix::credentials::protocol::Outcome>> {
+)
+  -> gix::Result<Option<gix::credentials::protocol::Outcome>> {
   let endpoint = origin(endpoint.into());
   move |action| match action {
     gix::credentials::helper::Action::Get(context) => {
