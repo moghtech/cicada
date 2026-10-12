@@ -54,7 +54,7 @@ struct CachedFile {
 /// What a file's contents depend on besides the node itself. The
 /// node's `updated_at` covers the node, this covers the rest.
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum Scope {
+pub(crate) enum Scope {
   /// Not interpolated: nothing else.
   Static,
   /// Interpolated: the contents also change when the secrets do,
@@ -148,7 +148,9 @@ impl ContentCache {
 }
 
 /// Reads the interpolation inputs of the mount, metadata only.
-fn scope(options: &FilesystemMountOptions) -> anyhow::Result<Scope> {
+pub(crate) fn scope(
+  options: &FilesystemMountOptions,
+) -> anyhow::Result<Scope> {
   if !options.interpolated {
     return Ok(Scope::Static);
   }
@@ -185,7 +187,7 @@ pub(super) fn node_mode(kind: NodeKind, perm: Option<u16>) -> u32 {
   perm.map_or(default, |perm| u32::from(perm) & 0o7777)
 }
 
-fn has_components(path: &Path) -> bool {
+pub(crate) fn has_components(path: &Path) -> bool {
   path
     .components()
     .any(|component| matches!(component, Component::Normal(_)))
@@ -194,7 +196,7 @@ fn has_components(path: &Path) -> bool {
 /// Locates the node at `path` without reading its contents (every
 /// direct node lookup returns file contents): the parent folder is
 /// looked up, and the node picked out of its listing.
-fn find_item(
+pub(crate) fn find_item(
   options: &FilesystemMountOptions,
   path: &Path,
 ) -> anyhow::Result<NodeListItem> {
@@ -397,7 +399,7 @@ pub(super) fn fetch(
 /// encryption key is not initialized. Treating that as an empty file
 /// would truncate files in the mount, so fail the sync and keep the
 /// last good contents instead.
-fn check_decrypted(
+pub(crate) fn check_decrypted(
   data: &Option<String>,
   encryption_key: &Option<
     cicada_client::entities::encryption_key::EncryptionKeyId,

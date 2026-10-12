@@ -220,9 +220,11 @@ export default function DevicePage() {
                             ? "Secret Dir"
                             : row.original.kind === "KubernetesSecret"
                               ? "Kubernetes Secret"
-                              : row.original.kind === "Loader"
-                                ? "Loader"
-                                : row.original.kind}
+                              : row.original.kind === "KubernetesConfigMap"
+                                ? "Kubernetes ConfigMap"
+                                : row.original.kind === "Loader"
+                                  ? "Loader"
+                                  : row.original.kind}
                       </Badge>
                     ),
                   },

@@ -85,7 +85,7 @@ pub struct MountRef {
 impl MountRef {
   pub fn filesystem(options: &FilesystemMountOptions) -> MountRef {
     MountRef {
-      kind: options.kind.into(),
+      kind: options.ws_kind(),
       name: options.name.clone(),
       mountpoint: options.local_mountpoint.clone(),
       filesystem: Some(options.filesystem.clone()),
@@ -114,6 +114,7 @@ impl MountRef {
       MountKind::EnvFile => "environment file",
       MountKind::SecretDir => "secret directory",
       MountKind::KubernetesSecret => "kubernetes secret",
+      MountKind::KubernetesConfigMap => "kubernetes configmap",
       MountKind::Loader => "loader",
     }
   }
@@ -991,9 +992,11 @@ mod tests {
         match kind {
           crate::options::MountKind::Fuse => "fuse",
           crate::options::MountKind::Tmpfs => "tmpfs",
+          crate::options::MountKind::Kubernetes => "kubernetes",
         }
       )),
       kind,
+      kubernetes: None,
       rw: false,
       interpolated,
       environments: Vec::new(),

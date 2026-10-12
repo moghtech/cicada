@@ -523,7 +523,7 @@ func (d *deviceDataSource) Schema(_ context.Context, _ datasource.SchemaRequest,
 				NestedObject: schema.NestedAttributeObject{Attributes: map[string]schema.Attribute{
 					"filesystem":   computedString("The mounted filesystem (id or name), or null for an environment mount."),
 					"environments": computedStringList("The environments (id or path, in order) the mount interpolates with, or serves as an env file / secret directory."),
-					"kind":         computedString("`Tmpfs`, `Fuse`, `EnvFile`, `SecretDir`, `KubernetesSecret` (a Kubernetes Secret, the mountpoint its `<namespace>/<name>`) or `Loader` (an application holding the content in memory)."),
+					"kind":         computedString("`Tmpfs`, `Fuse`, `EnvFile`, `SecretDir`, `KubernetesSecret` or `KubernetesConfigMap` (a Kubernetes Secret or ConfigMap, the mountpoint its `<namespace>/<name>`) or `Loader` (an application holding the content in memory)."),
 					"mountpoint":   computedString("The mountpoint on the device (for a `Loader`: the cicada path, or `.env`)."),
 					"rw":           computedBool("Whether the mount pushes local changes back to Core."),
 				}},

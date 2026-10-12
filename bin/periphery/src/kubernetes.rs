@@ -1,8 +1,10 @@
 //! The Kubernetes API, for what Periphery does inside a cluster:
 //! keeping an environment's secrets written into a `Secret` object
-//! (`kind=kubernetes` environment mounts, see [crate::environment])
-//! and restarting the workloads reading it (`rollout=` hooks, see
-//! [crate::hooks::rollout]).
+//! (`kind=kubernetes` environment mounts, see [crate::environment]),
+//! a filesystem's files into a `Secret` or a `ConfigMap`
+//! (`kind=kubernetes` filesystem mounts, see
+//! [crate::filesystem::kubernetes]), and restarting the workloads
+//! reading them (`rollout=` hooks, see [crate::hooks::rollout]).
 //!
 //! The API is reached the way a pod reaches its own cluster: the
 //! server from `KUBERNETES_SERVICE_HOST` / `KUBERNETES_SERVICE_PORT`,
@@ -41,14 +43,27 @@ const DEFAULT_CA_PATH: &str =
 const NAMESPACE_PATH: &str =
   "/var/run/secrets/kubernetes.io/serviceaccount/namespace";
 
-/// The label marking a Secret as Periphery's: one it may bring to
-/// hold exactly the mount's secrets. A Secret without it belongs
-/// to something else and is never rewritten.
+/// The label marking a Secret or ConfigMap as Periphery's: one it
+/// may bring to hold exactly the mount's entries. An object without
+/// it belongs to something else and is never rewritten.
 pub const MANAGED_BY_LABEL: &str = "app.kubernetes.io/managed-by";
 pub const MANAGED_BY: &str = "cicada-periphery";
-/// The annotation naming the environments a managed Secret holds.
+/// The annotation naming the environments a managed object holds,
+/// or interpolates its files with.
 pub const ENVIRONMENTS_ANNOTATION: &str =
   "cicada.moghtech.com/environments";
+/// The annotations naming the filesystem (and the path in it) a
+/// managed object holds the files of.
+pub const FILESYSTEM_ANNOTATION: &str =
+  "cicada.moghtech.com/filesystem";
+pub const PATH_ANNOTATION: &str = "cicada.moghtech.com/path";
+/// What every annotation of Periphery's starts with: one an object
+/// carries that its mount no longer sets (a dropped `path=`) is
+/// removed along with a sync.
+const ANNOTATION_PREFIX: &str = "cicada.moghtech.com/";
+/// The most an object's entries may hold: the API's limit on a
+/// Secret or ConfigMap, checked before anything is sent.
+pub const MAX_OBJECT_BYTES: usize = 1 << 20;
 /// The annotation `kubectl rollout restart` sets on a workload's
 /// pod template, which makes the workload roll its pods.
 const RESTARTED_AT_ANNOTATION: &str =
@@ -59,8 +74,9 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// The most of a token file read: far more than a token.
 const TOKEN_FILE_LIMIT: usize = 64 * 1024;
-/// The most of an answer read: a Secret holds at most 1 MiB, which
-/// its JSON carries base64 encoded, plus its metadata.
+/// The most of an answer read: a Secret or ConfigMap holds at most
+/// 1 MiB, which a Secret's JSON carries base64 encoded, plus its
+/// metadata.
 const BODY_READ_LIMIT: usize = 4 << 20;
 /// How much of an error answer a log line carries.
 const EXCERPT_LEN: usize = 512;
@@ -344,22 +360,15 @@ impl Kubernetes {
     Ok((status, body))
   }
 
-  /// The Secret `namespace/name`, None when there is none (404).
-  /// Any other refusal is an error naming it.
-  pub async fn get_secret(
+  /// The object `target` names, None when there is none (404). Any
+  /// other refusal is an error naming it.
+  pub async fn get_object(
     &self,
-    namespace: &str,
-    name: &str,
-  ) -> anyhow::Result<Option<SecretObject>> {
-    let what = format!("read of the Secret {namespace}/{name}");
+    target: &ObjectTarget,
+  ) -> anyhow::Result<Option<ObjectJson>> {
+    let what = format!("read of the {target}");
     let (status, body) = self
-      .send(
-        Method::GET,
-        &secret_path(namespace, name),
-        None,
-        DEFAULT_TIMEOUT,
-        &what,
-      )
+      .send(Method::GET, &target.path(), None, DEFAULT_TIMEOUT, &what)
       .await?;
     match status {
       StatusCode::NOT_FOUND => Ok(None),
@@ -374,97 +383,98 @@ impl Kubernetes {
     }
   }
 
-  /// Checks what a mount needs before its first sync: the Secret
+  /// Checks what a mount needs before its first sync: the object
   /// is readable and, when it exists, Periphery's own to rewrite
-  /// ([MANAGED_BY_LABEL]). A Secret belonging to something else is
+  /// ([MANAGED_BY_LABEL]). An object belonging to something else is
   /// unrecoverable: the mount gives up rather than retry into the
   /// same answer. A refused request (the service account lacking a
   /// verb) is an ordinary failure, retried like an unreachable
   /// server: a Role fixed afterwards takes effect without a
   /// restart.
-  pub async fn check_secret(
+  pub async fn check_object(
     &self,
-    target: &SecretTarget,
+    target: &ObjectTarget,
   ) -> anyhow::Result<()> {
-    let what = format!(
-      "read of the Secret {}/{}",
-      target.namespace, target.name
-    );
+    let what = format!("read of the {target}");
     let (status, body) = self
-      .send(
-        Method::GET,
-        &secret_path(&target.namespace, &target.name),
-        None,
-        DEFAULT_TIMEOUT,
-        &what,
-      )
+      .send(Method::GET, &target.path(), None, DEFAULT_TIMEOUT, &what)
       .await?;
     match status {
       StatusCode::NOT_FOUND => Ok(()),
       status if status.is_success() => {
-        let secret: SecretObject = serde_json::from_str(&body)
+        let object: ObjectJson = serde_json::from_str(&body)
           .with_context(|| {
             format!(
               "{what}: the Kubernetes API answered an unexpected body"
             )
           })?;
-        ensure_managed(&secret, target)
+        ensure_managed(&object, target)
       }
       status => Err(refusal(&what, status, &body)),
     }
   }
 
-  /// Brings the Secret to hold exactly `entries` (one key per
-  /// secret, the value base64 encoded as the API wants it), labeled
-  /// as Periphery's, annotated with the mount's environments:
+  /// Brings the object to hold exactly `entries` (one key per
+  /// entry, a Secret's values base64 encoded as the API wants
+  /// them), labeled as Periphery's and annotated with its source:
   /// created when missing, patched when any key differs (a merge
   /// patch at the version read, setting the keys and the label and
-  /// annotation that are the mount's and removing the keys that
-  /// are not, so whatever else the Secret carries — other labels
+  /// annotations that are the mount's and removing the keys that
+  /// are not, so whatever else the object carries — other labels
   /// and annotations, owner references, finalizers — stays),
   /// untouched otherwise. Records what changes into `changes` key
   /// by key, as a secret directory records its files, so the change
-  /// hooks' first-sync rule applies: a Secret found holding other
+  /// hooks' first-sync rule applies: an object found holding other
   /// values than the mount's means a change happened while
-  /// Periphery was down. Returns whether the Secret was written.
-  pub async fn sync_secret(
+  /// Periphery was down. An object holding the entries but not the
+  /// mount's label and annotations as they are now gets them, a
+  /// write that changes no key. Returns whether the object was
+  /// written.
+  pub async fn sync_object(
     &self,
-    target: &SecretTarget,
-    entries: &[SecretEntry],
+    target: &ObjectTarget,
+    entries: &[ObjectEntry],
     changes: &mut SyncChanges,
   ) -> anyhow::Result<bool> {
-    let what = format!(
-      "sync of the Secret {}/{}",
-      target.namespace, target.name
-    );
-    let current =
-      self.get_secret(&target.namespace, &target.name).await?;
+    let what = format!("sync of the {target}");
     let mut data = Map::with_capacity(entries.len());
+    let mut size = 0;
     for entry in entries {
-      data.insert(
-        entry.key.clone(),
-        Value::String(
-          data_encoding::BASE64.encode(entry.value.as_bytes()),
-        ),
-      );
+      let value = target.kind.encode(&entry.value);
+      size += entry.key.len() + value.len();
+      data.insert(entry.key.clone(), Value::String(value));
     }
+    // Checked before anything is sent: the API refuses an oversize
+    // object (422) on every attempt, each carrying it whole.
+    if size > MAX_OBJECT_BYTES {
+      return Err(anyhow!(
+        "{what}: the entries hold {size} bytes, over the {MAX_OBJECT_BYTES} a Secret or ConfigMap holds | leave some out (a filesystem mount with path=), or split them over several mounts"
+      ));
+    }
+    let current = self.get_object(target).await?;
     let (plan, method, path, content_type, body) = match &current {
-      None => (
-        Plan::create(entries),
-        Method::POST,
-        secrets_path(&target.namespace),
-        "application/json",
-        json!({
+      None => {
+        let mut body = json!({
           "apiVersion": "v1",
-          "kind": "Secret",
-          "metadata": target.metadata(None),
-          "type": target.secret_type,
+          "kind": target.kind.api_kind(),
+          "metadata": target.metadata(None, None),
           "data": data,
-        }),
-      ),
+        });
+        if target.kind == ObjectKind::Secret {
+          body["type"] = Value::String(target.secret_type.clone());
+        }
+        (
+          Plan::create(entries),
+          Method::POST,
+          target.collection_path(),
+          "application/json",
+          body,
+        )
+      }
       Some(current) => {
         ensure_managed(current, target)?;
-        if let Some(secret_type) = &current.secret_type
+        if target.kind == ObjectKind::Secret
+          && let Some(secret_type) = &current.secret_type
           && *secret_type != target.secret_type
         {
           return Err(anyhow!(
@@ -472,37 +482,72 @@ impl Kubernetes {
             target.secret_type
           ).context(Unrecoverable));
         }
-        let plan = Plan::replace(entries, &data, &current.data);
-        if plan.is_empty() {
+        let plan = Plan::replace(
+          entries,
+          &data,
+          &current.data,
+          &current.binary_data,
+        );
+        // Stale metadata alone (the mount's path= or env= changed,
+        // the files did not) is brought current by a write that
+        // runs no hook, nothing in it having changed.
+        if plan.is_empty()
+          && target.metadata_current(&current.metadata)
+        {
           plan.record(changes);
           return Ok(false);
         }
-        // The keys the Secret holds and the mount does not: a
-        // merge patch removes a key by setting it null.
+        // An immutable object's keys never change again: the API
+        // refuses every attempt, so the mount gives up rather than
+        // retry for good. Its metadata still takes a write.
+        if current.immutable && !plan.is_empty() {
+          return Err(anyhow!(
+            "{what}: the {} is immutable and holds other entries than the mount's | delete it and let the mount create it again, or leave it be and drop the mount",
+            target.kind
+          ).context(Unrecoverable));
+        }
+        // The keys the object holds and the mount does not: a
+        // merge patch removes a key by setting it null. A
+        // ConfigMap's `binaryData` holds no key of the mount's (its
+        // files are text), and a key may not be in both maps, so
+        // every binary key goes.
         for key in current.data.keys() {
           if !data.contains_key(key) {
             data.insert(key.clone(), Value::Null);
           }
         }
+        let mut body = json!({
+          "metadata": target.metadata(
+            current.metadata.resource_version.as_deref(),
+            Some(&current.metadata),
+          ),
+          "data": data,
+        });
+        if target.kind == ObjectKind::Secret {
+          body["type"] = Value::String(target.secret_type.clone());
+        }
+        if !current.binary_data.is_empty() {
+          body["binaryData"] = Value::Object(
+            current
+              .binary_data
+              .keys()
+              .map(|key| (key.clone(), Value::Null))
+              .collect(),
+          );
+        }
         (
           plan,
           Method::PATCH,
-          secret_path(&target.namespace, &target.name),
+          target.path(),
           "application/merge-patch+json",
-          json!({
-            "metadata": target.metadata(
-              current.metadata.resource_version.as_deref(),
-            ),
-            "type": target.secret_type,
-            "data": data,
-          }),
+          body,
         )
       }
     };
     // Recorded before the request goes out: an answer lost on the
     // way (a timeout past a write the API applied) would otherwise
     // leave a change the hooks never hear of, since the next pass
-    // finds the Secret already as wanted. A write refused outright
+    // finds the object already as wanted. A write refused outright
     // keeps the record pending for the pass that lands it (see
     // [crate::mount::run_sync_loop]): a hook may then run once too
     // often, never too rarely.
@@ -563,27 +608,105 @@ impl Kubernetes {
   }
 }
 
-/// The Secret a `kind=kubernetes` environment mount writes.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SecretTarget {
-  pub namespace: String,
-  pub name: String,
-  /// The Secret's `type`, `Opaque` unless configured.
-  pub secret_type: String,
-  /// The mount's environments as configured, for the annotation.
-  pub environments: String,
+/// What a mount writes into.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObjectKind {
+  Secret,
+  ConfigMap,
 }
 
-impl SecretTarget {
-  /// The metadata the mount owns: its label and annotation, the
-  /// name and namespace, and for a patch the resource version it
-  /// applies to (the API refuses it with 409 past another write).
-  fn metadata(&self, resource_version: Option<&str>) -> Value {
+impl ObjectKind {
+  /// The resource in the API path.
+  fn plural(self) -> &'static str {
+    match self {
+      ObjectKind::Secret => "secrets",
+      ObjectKind::ConfigMap => "configmaps",
+    }
+  }
+
+  /// The `kind` of the object's JSON.
+  fn api_kind(self) -> &'static str {
+    match self {
+      ObjectKind::Secret => "Secret",
+      ObjectKind::ConfigMap => "ConfigMap",
+    }
+  }
+
+  /// A value as the object's `data` holds it: base64 in a Secret,
+  /// the text itself in a ConfigMap.
+  fn encode(self, value: &str) -> String {
+    match self {
+      ObjectKind::Secret => {
+        data_encoding::BASE64.encode(value.as_bytes())
+      }
+      ObjectKind::ConfigMap => value.to_string(),
+    }
+  }
+}
+
+impl std::fmt::Display for ObjectKind {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.write_str(self.api_kind())
+  }
+}
+
+/// The Secret or ConfigMap a `kind=kubernetes` mount writes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObjectTarget {
+  pub kind: ObjectKind,
+  pub namespace: String,
+  pub name: String,
+  /// A Secret's `type`, `Opaque` unless configured; unused by a
+  /// ConfigMap.
+  pub secret_type: String,
+  /// What the object holds, as the mount is configured
+  /// ([ENVIRONMENTS_ANNOTATION], [FILESYSTEM_ANNOTATION],
+  /// [PATH_ANNOTATION]).
+  pub annotations: Vec<(&'static str, String)>,
+}
+
+impl ObjectTarget {
+  fn collection_path(&self) -> String {
+    format!(
+      "/api/v1/namespaces/{}/{}",
+      self.namespace,
+      self.kind.plural()
+    )
+  }
+
+  fn path(&self) -> String {
+    format!("{}/{}", self.collection_path(), self.name)
+  }
+
+  /// The metadata the mount owns: its label and annotations, the
+  /// name and namespace, and for a patch of `current` the resource
+  /// version it applies to (the API refuses it with 409 past
+  /// another write) and the removal (null, in a merge patch) of the
+  /// annotations of Periphery's the mount no longer sets.
+  fn metadata(
+    &self,
+    resource_version: Option<&str>,
+    current: Option<&ObjectMeta>,
+  ) -> Value {
+    let mut annotations = self
+      .annotations
+      .iter()
+      .map(|(key, value)| {
+        (key.to_string(), Value::String(value.clone()))
+      })
+      .collect::<Map<_, _>>();
+    for key in current
+      .into_iter()
+      .flat_map(|current| current.annotations.keys())
+      .filter(|key| key.starts_with(ANNOTATION_PREFIX))
+    {
+      annotations.entry(key.clone()).or_insert(Value::Null);
+    }
     let mut metadata = json!({
       "name": self.name,
       "namespace": self.namespace,
       "labels": { MANAGED_BY_LABEL: MANAGED_BY },
-      "annotations": { ENVIRONMENTS_ANNOTATION: self.environments },
+      "annotations": annotations,
     });
     if let Some(resource_version) = resource_version {
       metadata["resourceVersion"] =
@@ -591,44 +714,75 @@ impl SecretTarget {
     }
     metadata
   }
+
+  /// Whether `current` carries the mount's annotations as they
+  /// are, and no other of Periphery's (the label was checked by
+  /// [ensure_managed]).
+  fn metadata_current(&self, current: &ObjectMeta) -> bool {
+    let ours = |key: &str| {
+      self.annotations.iter().find(|(ours, _)| *ours == key)
+    };
+    self.annotations.iter().all(|(key, value)| {
+      current.annotations.get(*key).and_then(Value::as_str)
+        == Some(value.as_str())
+    }) && current
+      .annotations
+      .keys()
+      .filter(|key| key.starts_with(ANNOTATION_PREFIX))
+      .all(|key| ours(key).is_some())
+  }
 }
 
-/// One secret of a Secret: its key (the secret's name, already
-/// checked to be a key, see [secret_key]) and its value.
-pub struct SecretEntry {
+impl std::fmt::Display for ObjectTarget {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    write!(f, "{} {}/{}", self.kind, self.namespace, self.name)
+  }
+}
+
+/// One entry of an object: its key (a secret's or file's name,
+/// already checked to be a key, see [secret_key]) and its value.
+pub struct ObjectEntry {
   pub key: String,
   pub value: Zeroizing<String>,
 }
 
-/// A Secret as the API answers it: what the sync compares and
-/// keeps.
+/// A Secret or ConfigMap as the API answers it: what the sync
+/// compares and keeps.
 #[derive(Debug, Deserialize)]
-pub struct SecretObject {
+pub struct ObjectJson {
   #[serde(default)]
   pub metadata: ObjectMeta,
-  /// The keys with their base64 encoded values.
+  /// The keys with their values, base64 encoded in a Secret.
   #[serde(default)]
   pub data: Map<String, Value>,
+  /// A ConfigMap's binary keys, base64 encoded.
+  #[serde(default, rename = "binaryData")]
+  pub binary_data: Map<String, Value>,
   #[serde(default, rename = "type")]
   pub secret_type: Option<String>,
+  /// Set, the keys never change again (the metadata still may).
+  #[serde(default)]
+  pub immutable: bool,
 }
 
 #[derive(Debug, Default, Deserialize)]
 pub struct ObjectMeta {
   #[serde(default)]
   pub labels: Map<String, Value>,
+  #[serde(default)]
+  pub annotations: Map<String, Value>,
   #[serde(default, rename = "resourceVersion")]
   pub resource_version: Option<String>,
 }
 
-/// Refuses a Secret that is not Periphery's (see [MANAGED_BY_LABEL])
-/// for good: emptying a Secret something else fills would be
-/// exactly what a misconfigured name does.
+/// Refuses an object that is not Periphery's (see
+/// [MANAGED_BY_LABEL]) for good: emptying one something else fills
+/// would be exactly what a misconfigured name does.
 fn ensure_managed(
-  secret: &SecretObject,
-  target: &SecretTarget,
+  object: &ObjectJson,
+  target: &ObjectTarget,
 ) -> anyhow::Result<()> {
-  let managed = secret
+  let managed = object
     .metadata
     .labels
     .get(MANAGED_BY_LABEL)
@@ -639,15 +793,13 @@ fn ensure_managed(
   }
   Err(
     anyhow!(
-      "The Secret {}/{} exists without the label {MANAGED_BY_LABEL}={MANAGED_BY}, so it is not this Periphery's to rewrite | refusing to bring it to hold the mount's secrets: name another Secret with secret=, or delete this one and let the mount create it",
-      target.namespace,
-      target.name
+      "The {target} exists without the label {MANAGED_BY_LABEL}={MANAGED_BY}, so it is not this Periphery's to rewrite | refusing to bring it to hold the mount's entries: name another object, or delete this one and let the mount create it"
     )
     .context(Unrecoverable),
   )
 }
 
-/// What a sync writes, judged key by key against the Secret as
+/// What a sync writes, judged key by key against the object as
 /// read.
 struct Plan {
   written: Vec<(String, WriteOutcome, usize)>,
@@ -655,7 +807,7 @@ struct Plan {
 }
 
 impl Plan {
-  fn create(entries: &[SecretEntry]) -> Plan {
+  fn create(entries: &[ObjectEntry]) -> Plan {
     Plan {
       written: entries
         .iter()
@@ -672,11 +824,14 @@ impl Plan {
   }
 
   /// `encoded` is `entries` as the API holds them, `current` what
-  /// the Secret holds.
+  /// the object holds, `binary` what a ConfigMap holds as binary
+  /// keys (none of the mount's: an entry under such a key replaces
+  /// it, any other goes).
   fn replace(
-    entries: &[SecretEntry],
+    entries: &[ObjectEntry],
     encoded: &Map<String, Value>,
     current: &Map<String, Value>,
+    binary: &Map<String, Value>,
   ) -> Plan {
     let written = entries
       .iter()
@@ -684,6 +839,11 @@ impl Plan {
         let wanted = encoded.get(&entry.key).and_then(Value::as_str);
         let outcome =
           match current.get(&entry.key).and_then(Value::as_str) {
+            None if binary.contains_key(&entry.key) => {
+              WriteOutcome::Replaced {
+                previous_empty: false,
+              }
+            }
             None => WriteOutcome::Created,
             Some(held) if Some(held) == wanted => {
               WriteOutcome::Unchanged
@@ -704,6 +864,12 @@ impl Plan {
           value.as_str().is_some_and(|value| !value.is_empty()),
         )
       })
+      .chain(
+        binary
+          .keys()
+          .filter(|key| !encoded.contains_key(key.as_str()))
+          .map(|key| (key.clone(), true)),
+      )
       .collect();
     Plan { written, removed }
   }
@@ -766,14 +932,6 @@ impl std::fmt::Display for WorkloadKind {
       WorkloadKind::DaemonSet => "daemonset",
     })
   }
-}
-
-fn secrets_path(namespace: &str) -> String {
-  format!("/api/v1/namespaces/{namespace}/secrets")
-}
-
-fn secret_path(namespace: &str, name: &str) -> String {
-  format!("/api/v1/namespaces/{namespace}/secrets/{name}")
 }
 
 /// The error of a refused request, with the start of the answer.
@@ -843,7 +1001,7 @@ pub fn valid_label(label: &str) -> bool {
     && label.ends_with(|c: char| c.is_ascii_alphanumeric())
 }
 
-/// The key a secret is written under in a Secret: the secret's
+/// The key a secret (or a file) is written under in an object: its
 /// name, when it is one the API takes (alphanumerics, `-`, `_` and
 /// `.`, at most 253 characters; `.` and `..` cannot be keys). Other
 /// names are skipped by the caller, as a secret directory skips
@@ -860,10 +1018,10 @@ pub fn secret_key(name: &str) -> Option<String> {
   valid.then(|| name.to_string())
 }
 
-/// The default name of the Secret a mount writes, from its
-/// environments: their references joined with `-`, lowercased, `/`
-/// and `_` as `-` (`app/prod` → `app-prod`), when that is a valid
-/// name (see [valid_name]).
+/// The default name of the object a mount writes, from its
+/// environments (or its filesystem's name): the references joined
+/// with `-`, lowercased, `/` and `_` as `-` (`app/prod` →
+/// `app-prod`), when that is a valid name (see [valid_name]).
 pub fn default_secret_name(
   environments: &[String],
 ) -> Option<String> {
@@ -896,19 +1054,36 @@ mod tests {
     path
   }
 
-  fn target() -> SecretTarget {
-    SecretTarget {
+  fn target() -> ObjectTarget {
+    ObjectTarget {
+      kind: ObjectKind::Secret,
       namespace: String::from("apps"),
       name: String::from("app-prod"),
       secret_type: String::from("Opaque"),
-      environments: String::from("app/prod"),
+      annotations: vec![(
+        ENVIRONMENTS_ANNOTATION,
+        String::from("app/prod"),
+      )],
     }
   }
 
-  fn entries(pairs: &[(&str, &str)]) -> Vec<SecretEntry> {
+  fn configmap() -> ObjectTarget {
+    ObjectTarget {
+      kind: ObjectKind::ConfigMap,
+      namespace: String::from("apps"),
+      name: String::from("app-config"),
+      secret_type: String::from("Opaque"),
+      annotations: vec![
+        (FILESYSTEM_ANNOTATION, String::from("app-config")),
+        (PATH_ANNOTATION, String::from("conf")),
+      ],
+    }
+  }
+
+  fn entries(pairs: &[(&str, &str)]) -> Vec<ObjectEntry> {
     pairs
       .iter()
-      .map(|(key, value)| SecretEntry {
+      .map(|(key, value)| ObjectEntry {
         key: key.to_string(),
         value: Zeroizing::new(value.to_string()),
       })
@@ -916,6 +1091,7 @@ mod tests {
   }
 
   /// A Secret the API would answer, of `secret_type`: managed
+  /// (labeled and annotated as the mount of [target] writes it)
   /// unless `managed` is false, the values given plain and encoded
   /// here, carrying metadata of its own.
   fn secret_json(
@@ -947,7 +1123,10 @@ mod tests {
         "namespace": "apps",
         "resourceVersion": "42",
         "labels": labels,
-        "annotations": { "note": "kept" },
+        "annotations": {
+          "note": "kept",
+          ENVIRONMENTS_ANNOTATION: "app/prod",
+        },
         "ownerReferences": [{ "kind": "Deployment", "name": "app" }],
       },
       "type": secret_type,
@@ -981,7 +1160,7 @@ mod tests {
     let kubernetes = client(&api, "create");
     let mut changes = SyncChanges::default();
     let written = kubernetes
-      .sync_secret(
+      .sync_object(
         &target(),
         &entries(&[("DB_PASSWORD", "pw"), ("EMPTY", "")]),
         &mut changes,
@@ -1044,7 +1223,7 @@ mod tests {
 
     let mut changes = SyncChanges::default();
     let written = kubernetes
-      .sync_secret(&target(), &wanted, &mut changes)
+      .sync_object(&target(), &wanted, &mut changes)
       .await
       .unwrap();
     assert!(!written);
@@ -1054,7 +1233,7 @@ mod tests {
 
     let mut changes = SyncChanges::default();
     let written = kubernetes
-      .sync_secret(&target(), &wanted, &mut changes)
+      .sync_object(&target(), &wanted, &mut changes)
       .await
       .unwrap();
     assert!(written);
@@ -1118,7 +1297,7 @@ mod tests {
 
     let mut changes = SyncChanges::default();
     let e = kubernetes
-      .sync_secret(&target(), &wanted, &mut changes)
+      .sync_object(&target(), &wanted, &mut changes)
       .await
       .unwrap_err();
     assert!(e.downcast_ref::<Unrecoverable>().is_none(), "{e:#}");
@@ -1130,7 +1309,7 @@ mod tests {
 
     let mut changes = SyncChanges::default();
     let e = kubernetes
-      .sync_secret(&target(), &wanted, &mut changes)
+      .sync_object(&target(), &wanted, &mut changes)
       .await
       .unwrap_err();
     assert!(e.downcast_ref::<Unrecoverable>().is_some(), "{e:#}");
@@ -1143,7 +1322,7 @@ mod tests {
     );
 
     for code in ["500", "403"] {
-      let e = kubernetes.check_secret(&target()).await.unwrap_err();
+      let e = kubernetes.check_object(&target()).await.unwrap_err();
       assert!(e.downcast_ref::<Unrecoverable>().is_none(), "{e:#}");
       assert!(format!("{e:#}").contains(code), "{e:#}");
     }
@@ -1163,19 +1342,219 @@ mod tests {
     ])
     .await;
     let kubernetes = client(&api, "foreign");
-    let e = kubernetes.check_secret(&target()).await.unwrap_err();
+    let e = kubernetes.check_object(&target()).await.unwrap_err();
     assert!(e.downcast_ref::<Unrecoverable>().is_some(), "{e:#}");
     assert!(format!("{e:#}").contains(MANAGED_BY_LABEL));
     let mut changes = SyncChanges::default();
     let e = kubernetes
-      .sync_secret(&target(), &entries(&[("A", "1")]), &mut changes)
+      .sync_object(&target(), &entries(&[("A", "1")]), &mut changes)
       .await
       .unwrap_err();
     assert!(e.downcast_ref::<Unrecoverable>().is_some(), "{e:#}");
     assert_eq!(changes.changed(), 0);
-    kubernetes.check_secret(&target()).await.unwrap();
-    kubernetes.check_secret(&target()).await.unwrap();
+    kubernetes.check_object(&target()).await.unwrap();
+    kubernetes.check_object(&target()).await.unwrap();
     assert_eq!(seen.recv().await.unwrap().method, "GET");
+  }
+
+  /// A ConfigMap holds its values as text, has no type, and a
+  /// binary key it carries is replaced (when the mount has the
+  /// key) or removed, since a key may not be in both maps.
+  #[tokio::test]
+  async fn configmaps_hold_text() {
+    let current = json!({
+      "apiVersion": "v1",
+      "kind": "ConfigMap",
+      "metadata": {
+        "name": "app-config",
+        "namespace": "apps",
+        "resourceVersion": "7",
+        "labels": { MANAGED_BY_LABEL: MANAGED_BY },
+      },
+      "data": { "config.yaml": "old", "stale.yaml": "x" },
+      "binaryData": { "blob": "AAA=", "config.toml": "AAA=" },
+    })
+    .to_string();
+    let current: &'static str = Box::leak(current.into_boxed_str());
+    let (api, mut seen) = serve(vec![
+      (404, "{}"),
+      (201, "{}"),
+      (200, current),
+      (200, "{}"),
+    ])
+    .await;
+    let kubernetes = client(&api, "configmap");
+    let wanted =
+      entries(&[("config.yaml", "new"), ("config.toml", "k = 1")]);
+
+    let mut changes = SyncChanges::default();
+    assert!(
+      kubernetes
+        .sync_object(&configmap(), &wanted, &mut changes)
+        .await
+        .unwrap()
+    );
+    let get = seen.recv().await.unwrap();
+    assert_eq!(
+      get.path,
+      "/api/v1/namespaces/apps/configmaps/app-config"
+    );
+    let post = seen.recv().await.unwrap();
+    assert_eq!(post.path, "/api/v1/namespaces/apps/configmaps");
+    let body: Value = serde_json::from_str(&post.body).unwrap();
+    assert_eq!(body["kind"], "ConfigMap");
+    assert!(body.get("type").is_none());
+    assert_eq!(
+      body["data"],
+      json!({ "config.yaml": "new", "config.toml": "k = 1" })
+    );
+    assert_eq!(
+      body["metadata"]["annotations"],
+      json!({
+        FILESYSTEM_ANNOTATION: "app-config",
+        PATH_ANNOTATION: "conf",
+      })
+    );
+    assert_eq!(changes.written, 2);
+
+    let mut changes = SyncChanges::default();
+    assert!(
+      kubernetes
+        .sync_object(&configmap(), &wanted, &mut changes)
+        .await
+        .unwrap()
+    );
+    seen.recv().await.unwrap();
+    let patch = seen.recv().await.unwrap();
+    assert_eq!(patch.method, "PATCH");
+    let body: Value = serde_json::from_str(&patch.body).unwrap();
+    assert!(body.get("type").is_none());
+    assert_eq!(
+      body["data"],
+      json!({
+        "config.yaml": "new",
+        "config.toml": "k = 1",
+        "stale.yaml": null,
+      })
+    );
+    assert_eq!(
+      body["binaryData"],
+      json!({ "blob": null, "config.toml": null })
+    );
+    assert_eq!(changes.written, 2);
+    assert_eq!(changes.removed, 2);
+    assert!(changes.held_contents);
+  }
+
+  /// An immutable object holding other entries than the mount's is
+  /// refused for good before anything is sent; one holding the
+  /// entries under stale annotations of Periphery's gets a patch
+  /// of its metadata (the keys untouched, a dropped annotation
+  /// removed, one that is not Periphery's left alone) that runs no
+  /// hook; an oversize set of entries is refused before the read;
+  /// no entries at all make an empty object.
+  #[tokio::test]
+  async fn immutable_objects_and_stale_annotations() {
+    let immutable = json!({
+      "apiVersion": "v1",
+      "kind": "Secret",
+      "metadata": {
+        "name": "app-prod",
+        "namespace": "apps",
+        "resourceVersion": "8",
+        "labels": { MANAGED_BY_LABEL: MANAGED_BY },
+        "annotations": { ENVIRONMENTS_ANNOTATION: "app/prod" },
+      },
+      "type": "Opaque",
+      "immutable": true,
+      "data": { "DB_PASSWORD": "b2xk" },
+    })
+    .to_string();
+    let stale = json!({
+      "apiVersion": "v1",
+      "kind": "Secret",
+      "metadata": {
+        "name": "app-prod",
+        "namespace": "apps",
+        "resourceVersion": "9",
+        "labels": { MANAGED_BY_LABEL: MANAGED_BY },
+        "annotations": {
+          ENVIRONMENTS_ANNOTATION: "app/old",
+          PATH_ANNOTATION: "gone",
+          "note": "kept",
+        },
+      },
+      "type": "Opaque",
+      "data": { "DB_PASSWORD": "cHc=" },
+    })
+    .to_string();
+    let (api, mut seen) = serve(vec![
+      (200, Box::leak(immutable.into_boxed_str())),
+      (200, Box::leak(stale.into_boxed_str())),
+      (200, "{}"),
+      (404, "{}"),
+      (201, "{}"),
+    ])
+    .await;
+    let kubernetes = client(&api, "immutable");
+    let wanted = entries(&[("DB_PASSWORD", "pw")]);
+
+    let mut changes = SyncChanges::default();
+    let e = kubernetes
+      .sync_object(&target(), &wanted, &mut changes)
+      .await
+      .unwrap_err();
+    assert!(e.downcast_ref::<Unrecoverable>().is_some(), "{e:#}");
+    assert!(format!("{e:#}").contains("immutable"), "{e:#}");
+    assert_eq!(changes.changed(), 0);
+    assert_eq!(seen.recv().await.unwrap().method, "GET");
+
+    let mut changes = SyncChanges::default();
+    assert!(
+      kubernetes
+        .sync_object(&target(), &wanted, &mut changes)
+        .await
+        .unwrap()
+    );
+    assert_eq!(changes.changed(), 0);
+    assert!(changes.held_contents);
+    assert!(!changes.fires(true));
+    seen.recv().await.unwrap();
+    let patch = seen.recv().await.unwrap();
+    assert_eq!(patch.method, "PATCH");
+    let body: Value = serde_json::from_str(&patch.body).unwrap();
+    assert_eq!(
+      body["metadata"]["annotations"],
+      json!({ ENVIRONMENTS_ANNOTATION: "app/prod", PATH_ANNOTATION: null })
+    );
+    assert_eq!(body["metadata"]["resourceVersion"], "9");
+    assert_eq!(body["data"], json!({ "DB_PASSWORD": "cHc=" }));
+
+    let big = entries(&[("BIG", &"x".repeat(MAX_OBJECT_BYTES))]);
+    let e = kubernetes
+      .sync_object(&target(), &big, &mut changes)
+      .await
+      .unwrap_err();
+    assert!(e.downcast_ref::<Unrecoverable>().is_none());
+    assert!(format!("{e:#}").contains("over the"), "{e:#}");
+    assert!(
+      seen.try_recv().is_err(),
+      "nothing sent for an oversize object"
+    );
+
+    let mut changes = SyncChanges::default();
+    assert!(
+      kubernetes
+        .sync_object(&target(), &[], &mut changes)
+        .await
+        .unwrap()
+    );
+    seen.recv().await.unwrap();
+    let post = seen.recv().await.unwrap();
+    assert_eq!(post.method, "POST");
+    let body: Value = serde_json::from_str(&post.body).unwrap();
+    assert_eq!(body["data"], json!({}));
+    assert_eq!(changes.changed(), 0);
   }
 
   /// The token is read from its file on every request, so a
@@ -1186,9 +1565,9 @@ mod tests {
     let token = token_file("rotation");
     let kubernetes =
       Kubernetes::new(&api, token.clone(), None, None).unwrap();
-    kubernetes.get_secret("apps", "x").await.unwrap();
+    kubernetes.get_object(&target()).await.unwrap();
     std::fs::write(&token, "rotated\n").unwrap();
-    kubernetes.get_secret("apps", "x").await.unwrap();
+    kubernetes.get_object(&target()).await.unwrap();
     assert_eq!(
       seen.recv().await.unwrap().header("authorization"),
       Some("Bearer sa-token")
@@ -1198,7 +1577,7 @@ mod tests {
       Some("Bearer rotated")
     );
     std::fs::write(&token, "").unwrap();
-    let e = kubernetes.get_secret("apps", "x").await.unwrap_err();
+    let e = kubernetes.get_object(&target()).await.unwrap_err();
     assert!(format!("{e:#}").contains("is empty"), "{e:#}");
   }
 

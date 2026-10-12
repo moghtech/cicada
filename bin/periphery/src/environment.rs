@@ -57,7 +57,7 @@ struct SecretFile {
 enum Content {
   EnvFile(Zeroizing<String>),
   Dir(Vec<SecretFile>),
-  Kubernetes(Vec<crate::kubernetes::SecretEntry>),
+  Kubernetes(Vec<crate::kubernetes::ObjectEntry>),
 }
 
 /// The contents as last fetched, with the fingerprint they were
@@ -419,7 +419,7 @@ fn refresh<'a>(
 
 /// Keeps the Kubernetes Secret holding the environments' merged
 /// secrets, through the cluster's API (see
-/// [crate::kubernetes::Kubernetes::sync_secret]): the counterpart
+/// [crate::kubernetes::Kubernetes::sync_object]): the counterpart
 /// of [mount] for [EnvironmentFormat::Kubernetes]. Blocks until
 /// shutdown, re-fetching every `sync_interval`, and leaves the
 /// Secret in place on shutdown. Before the first sync the Secret
@@ -428,7 +428,7 @@ fn refresh<'a>(
 /// unrecoverable, and the mount gives up.
 fn mount_kubernetes(
   options: &EnvironmentMountOptions,
-  target: &crate::kubernetes::SecretTarget,
+  target: &crate::kubernetes::ObjectTarget,
   ready: &crate::ready::Token,
   pending: &mut SyncChanges,
 ) -> anyhow::Result<()> {
@@ -444,7 +444,7 @@ fn mount_kubernetes(
   // will be.
   let kubernetes = crate::kubernetes::client()
     .context(crate::filesystem::Unrecoverable)?;
-  crate::kubernetes::block_on(kubernetes.check_secret(target))?;
+  crate::kubernetes::block_on(kubernetes.check_object(target))?;
   crate::mount::target_set_up(&options.local_mountpoint);
 
   let trigger = crate::ws::register_trigger(None, true);
@@ -482,11 +482,11 @@ fn mount_kubernetes(
 
 /// One fetch + write pass of a Kubernetes Secret mount: fetches
 /// only when the fingerprint moved, writes only when the Secret
-/// differs (see [crate::kubernetes::Kubernetes::sync_secret]),
+/// differs (see [crate::kubernetes::Kubernetes::sync_object]),
 /// which records what changed for the change hooks.
 fn sync_kubernetes(
   options: &EnvironmentMountOptions,
-  target: &crate::kubernetes::SecretTarget,
+  target: &crate::kubernetes::ObjectTarget,
   kubernetes: &crate::kubernetes::Kubernetes,
   cache: &mut Cache,
   changes: &mut SyncChanges,
@@ -497,7 +497,7 @@ fn sync_kubernetes(
     );
   };
   let written = crate::kubernetes::block_on(
-    kubernetes.sync_secret(target, entries, changes),
+    kubernetes.sync_object(target, entries, changes),
   )?;
   if written {
     info!(
@@ -586,7 +586,7 @@ fn fetch(
         let value = Zeroizing::new(entry.value);
         match crate::kubernetes::secret_key(&entry.name) {
           Some(key) => {
-            keys.push(crate::kubernetes::SecretEntry { key, value })
+            keys.push(crate::kubernetes::ObjectEntry { key, value })
           }
           None => warn!(
             "[ENV] Skipping secret {:?} of environments {}: its name is not usable as a Secret key (alphanumerics, '-', '_' and '.')",

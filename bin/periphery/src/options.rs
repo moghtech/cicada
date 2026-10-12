@@ -17,8 +17,15 @@ pub struct FilesystemMountOptions {
   pub name: String,
   pub filesystem: FilesystemId,
   pub remote_path: Option<PathBuf>,
+  /// The mountpoint on the device; for [MountKind::Kubernetes]
+  /// the object's `<namespace>/<name>`, never a path on the device
+  /// but what names the mount in logs, hook selectors, the
+  /// declaration to Core and the duplicate check.
   pub local_mountpoint: PathBuf,
   pub kind: MountKind,
+  /// The Secret or ConfigMap the files are written into, for
+  /// [MountKind::Kubernetes] (and only then).
+  pub kubernetes: Option<crate::kubernetes::ObjectTarget>,
   pub rw: bool,
   pub interpolated: bool,
   /// The secret environments to interpolate, in order.
@@ -472,10 +479,14 @@ fn parse_environments(kv_map: &HashMap<&str, &str>) -> Vec<String> {
     .unwrap_or_default()
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MountKind {
   Tmpfs,
   Fuse,
+  /// The files directly under the mounted path written into a
+  /// Kubernetes Secret or ConfigMap, see
+  /// [FilesystemMountOptions::kubernetes].
+  Kubernetes,
 }
 
 impl From<MountKind> for cicada_client::api::ws::MountKind {
@@ -483,6 +494,11 @@ impl From<MountKind> for cicada_client::api::ws::MountKind {
     match kind {
       MountKind::Tmpfs => cicada_client::api::ws::MountKind::Tmpfs,
       MountKind::Fuse => cicada_client::api::ws::MountKind::Fuse,
+      // The resolved options tell a ConfigMap from a Secret, see
+      // [FilesystemMountOptions::ws_kind].
+      MountKind::Kubernetes => {
+        cicada_client::api::ws::MountKind::KubernetesSecret
+      }
     }
   }
 }
@@ -495,8 +511,9 @@ impl FromStr for MountKind {
     match s.to_ascii_lowercase().as_str() {
       "tmpfs" => Ok(MountKind::Tmpfs),
       "fuse" => Ok(MountKind::Fuse),
+      "kubernetes" | "k8s" => Ok(MountKind::Kubernetes),
       other => Err(anyhow!(
-        "Unexpected mount kind: {other} | expected tmpfs or fuse"
+        "Unexpected mount kind: {other} | expected tmpfs, fuse or kubernetes"
       )),
     }
   }
@@ -544,6 +561,9 @@ impl FilesystemMountOptions {
         .or(kv_map.get("type"))
         .unwrap_or(&"tmpfs"),
     )?;
+    if kind == MountKind::Kubernetes {
+      return Self::parse_kubernetes(filesystem, path, &kv_map);
+    }
 
     // Relative mountpoints resolve under the filesystem's own
     // directory in the mount root. Without a mountpoint, a remote
@@ -643,6 +663,7 @@ impl FilesystemMountOptions {
       remote_path: path,
       local_mountpoint: mountpoint,
       kind,
+      kubernetes: None,
       interpolated,
       environments,
       rw,
@@ -654,6 +675,162 @@ impl FilesystemMountOptions {
       transport,
     })
   }
+
+  /// A `kind=kubernetes` spec: the files directly under `path=`
+  /// (the whole filesystem's root without it) written into the
+  /// Secret `secret=` or the ConfigMap `configmap=` (default: a
+  /// Secret named after the filesystem, see
+  /// [crate::kubernetes::default_secret_name]) in `namespace=`
+  /// (default: `kubernetes_namespace`, else the pod's own), a
+  /// Secret of `secret_type=` (default `Opaque`), interpolated with
+  /// `env=` unless `interpolated=false`. Nothing is written to the
+  /// device and nothing is written back: `mount=` and `rw=true` are
+  /// refused, and the file parameters (owner, allowed uids, the
+  /// shutdown clear) are ignored with a warning.
+  fn parse_kubernetes(
+    filesystem: &FilesystemRecord,
+    path: Option<PathBuf>,
+    kv_map: &HashMap<&str, &str>,
+  ) -> anyhow::Result<FilesystemMountOptions> {
+    use crate::kubernetes::{
+      ENVIRONMENTS_ANNOTATION, FILESYSTEM_ANNOTATION, ObjectKind,
+      ObjectTarget, PATH_ANNOTATION,
+    };
+    if kv_map.contains_key("mount") || kv_map.contains_key("local") {
+      return Err(anyhow!(
+        "Invalid mount= with kind=kubernetes | the files are not mounted on the device: name the object with secret= or configmap= (and place it with namespace=)"
+      ));
+    }
+    if parse_bool(kv_map, "rw", false) {
+      return Err(anyhow!(
+        "Invalid rw=true with kind=kubernetes | nothing is written back from a Secret or ConfigMap"
+      ));
+    }
+    for key in ["uid", "gid", "allow", "clear"] {
+      if kv_map.contains_key(key) {
+        warn!(
+          "Ignoring filesystem spec parameter {key}= | a Kubernetes Secret or ConfigMap has no owner, allowed uids or shutdown clear"
+        );
+      }
+    }
+    let object_name = |kind: ObjectKind, name: &str| {
+      let name = name.trim();
+      if crate::kubernetes::valid_name(name) {
+        Ok(name.to_string())
+      } else {
+        Err(anyhow!(
+          "Invalid {}={name} | the name is a lowercase DNS subdomain name (alphanumerics, '-' and '.', at most 253 characters)",
+          match kind {
+            ObjectKind::Secret => "secret",
+            ObjectKind::ConfigMap => "configmap",
+          }
+        ))
+      }
+    };
+    let (kind, name) =
+      match (kv_map.get("secret"), kv_map.get("configmap")) {
+        (Some(_), Some(_)) => {
+          return Err(anyhow!(
+            "Both secret= and configmap= in filesystem spec | a mount writes one object: give it one of them"
+          ));
+        }
+        (Some(name), None) => {
+          (ObjectKind::Secret, object_name(ObjectKind::Secret, name)?)
+        }
+        (None, Some(name)) => (
+          ObjectKind::ConfigMap,
+          object_name(ObjectKind::ConfigMap, name)?,
+        ),
+        (None, None) => (
+          ObjectKind::Secret,
+          crate::kubernetes::default_secret_name(std::slice::from_ref(
+            &filesystem.name,
+          ))
+          .ok_or_else(|| {
+            anyhow!(
+              "No object name for filesystem {} | the name derived from the filesystem's is not a valid Secret name, set secret= or configmap= on this spec",
+              filesystem.name
+            )
+          })?,
+        ),
+      };
+    let namespace =
+      match kv_map.get("namespace").or(kv_map.get("ns")) {
+        Some(namespace) => {
+          let namespace = namespace.trim();
+          if !crate::kubernetes::valid_label(namespace) {
+            return Err(anyhow!(
+              "Invalid namespace={namespace} | a namespace is a lowercase DNS label (alphanumerics and '-', at most 63 characters)"
+            ));
+          }
+          namespace.to_string()
+        }
+        None => crate::kubernetes::default_namespace()?.ok_or_else(|| {
+          anyhow!(
+            "No namespace for the {kind} {name} | set namespace= on this spec, or kubernetes_namespace (CICADA_KUBERNETES_NAMESPACE); a pod knows its own"
+          )
+        })?,
+      };
+    let secret_type = match kv_map.get("secret_type") {
+      Some(secret_type) if kind == ObjectKind::ConfigMap => {
+        warn!(
+          "Ignoring filesystem spec parameter secret_type={secret_type} | a ConfigMap has no type"
+        );
+        String::from("Opaque")
+      }
+      Some(secret_type) if !secret_type.trim().is_empty() => {
+        secret_type.trim().to_string()
+      }
+      _ => String::from("Opaque"),
+    };
+    let environments = parse_environments(kv_map);
+    let mut annotations =
+      vec![(FILESYSTEM_ANNOTATION, filesystem.name.clone())];
+    if let Some(path) = &path {
+      annotations.push((PATH_ANNOTATION, path.display().to_string()));
+    }
+    if !environments.is_empty() {
+      annotations
+        .push((ENVIRONMENTS_ANNOTATION, environments.join(",")));
+    }
+    Ok(FilesystemMountOptions {
+      name: filesystem.name.clone(),
+      filesystem: filesystem.id.clone(),
+      remote_path: path,
+      local_mountpoint: PathBuf::from(format!("{namespace}/{name}")),
+      kind: MountKind::Kubernetes,
+      kubernetes: Some(ObjectTarget {
+        kind,
+        namespace,
+        name,
+        secret_type,
+        annotations,
+      }),
+      interpolated: parse_bool(kv_map, "interpolated", true),
+      environments,
+      rw: false,
+      uid: None,
+      gid: None,
+      allow: Vec::new(),
+      sync_interval: parse_sync_interval(kv_map),
+      clear_on_shutdown: false,
+      transport: parse_transport(kv_map),
+    })
+  }
+
+  /// The kind the mount is declared to Core as: a Kubernetes mount
+  /// by the object it writes.
+  pub fn ws_kind(&self) -> cicada_client::api::ws::MountKind {
+    match self.kubernetes.as_ref().map(|target| target.kind) {
+      Some(crate::kubernetes::ObjectKind::ConfigMap) => {
+        cicada_client::api::ws::MountKind::KubernetesConfigMap
+      }
+      Some(crate::kubernetes::ObjectKind::Secret) => {
+        cicada_client::api::ws::MountKind::KubernetesSecret
+      }
+      None => self.kind.into(),
+    }
+  }
 }
 
 impl FilesystemMountOptions {
@@ -663,7 +840,7 @@ impl FilesystemMountOptions {
     cicada_client::api::ws::MountInfo {
       filesystem: Some(self.filesystem.0.clone()),
       environments: self.environments.clone(),
-      kind: self.kind.into(),
+      kind: self.ws_kind(),
       mountpoint: self.local_mountpoint.display().to_string(),
       rw: self.rw,
     }
@@ -698,7 +875,13 @@ pub fn preliminary_mount_infos()
     mounts.push(ws_api::MountInfo {
       filesystem: Some(name_or_id.to_string()),
       environments,
-      kind: kind.into(),
+      kind: if kind == MountKind::Kubernetes
+        && kv_map.contains_key("configmap")
+      {
+        ws_api::MountKind::KubernetesConfigMap
+      } else {
+        kind.into()
+      },
       mountpoint: config
         .default_mount_root
         .join(name_or_id)
@@ -849,7 +1032,7 @@ pub struct EnvironmentMountOptions {
   pub format: EnvironmentFormat,
   /// The Kubernetes Secret the secrets are written into, for
   /// [EnvironmentFormat::Kubernetes] (and only then).
-  pub kubernetes: Option<crate::kubernetes::SecretTarget>,
+  pub kubernetes: Option<crate::kubernetes::ObjectTarget>,
   /// The file the merged env file is written to, or the
   /// directory the secret files are written into. For a Kubernetes
   /// Secret, `<namespace>/<name>`: never a path on the device, but
@@ -991,8 +1174,12 @@ impl EnvironmentMountOptions {
     Ok(EnvironmentMountOptions {
       name: environments.join(","),
       local_mountpoint: PathBuf::from(format!("{namespace}/{name}")),
-      kubernetes: Some(crate::kubernetes::SecretTarget {
-        environments: environments.join(","),
+      kubernetes: Some(crate::kubernetes::ObjectTarget {
+        kind: crate::kubernetes::ObjectKind::Secret,
+        annotations: vec![(
+          crate::kubernetes::ENVIRONMENTS_ANNOTATION,
+          environments.join(","),
+        )],
         namespace,
         name,
         secret_type,
@@ -1640,6 +1827,114 @@ mod tests {
     );
   }
 
+  /// A `kind=kubernetes` filesystem spec names a Secret (by
+  /// default after the filesystem) or a ConfigMap instead of a
+  /// path, interpolated unless said otherwise, declared to Core by
+  /// the object's kind; `mount=` and `rw=true` are refused, the
+  /// names held to the API's rules, the file parameters ignored.
+  #[test]
+  fn parses_kubernetes_filesystem_specs() {
+    use crate::kubernetes::{
+      ENVIRONMENTS_ANNOTATION, FILESYSTEM_ANNOTATION, ObjectKind,
+      PATH_ANNOTATION,
+    };
+    let filesystems = filesystems_named("app-config");
+    let parse =
+      |spec: &str| FilesystemMountOptions::parse(spec, &filesystems);
+    let options =
+      parse("app-config|kind=kubernetes|namespace=apps").unwrap();
+    assert_eq!(options.kind, MountKind::Kubernetes);
+    let target = options.kubernetes.as_ref().unwrap();
+    assert_eq!(target.kind, ObjectKind::Secret);
+    assert_eq!(target.name, "app-config");
+    assert_eq!(target.namespace, "apps");
+    assert_eq!(
+      target.annotations,
+      vec![(FILESYSTEM_ANNOTATION, String::from("app-config"))]
+    );
+    assert!(options.interpolated);
+    assert!(!options.rw);
+    assert_eq!(
+      options.local_mountpoint,
+      PathBuf::from("apps/app-config")
+    );
+    assert_eq!(
+      options.mount_info().kind,
+      cicada_client::api::ws::MountKind::KubernetesSecret
+    );
+
+    let options = parse(
+      "app-config|kind=k8s|configmap=cfg|ns=apps|path=conf/d|env=app/prod|interpolated=false|uid=1000|secret_type=x",
+    )
+    .unwrap();
+    let target = options.kubernetes.as_ref().unwrap();
+    assert_eq!(target.kind, ObjectKind::ConfigMap);
+    assert_eq!(target.name, "cfg");
+    assert_eq!(target.secret_type, "Opaque");
+    assert_eq!(
+      target.annotations,
+      vec![
+        (FILESYSTEM_ANNOTATION, String::from("app-config")),
+        (PATH_ANNOTATION, String::from("conf/d")),
+        (ENVIRONMENTS_ANNOTATION, String::from("app/prod")),
+      ]
+    );
+    assert_eq!(options.remote_path, Some(PathBuf::from("conf/d")));
+    assert!(!options.interpolated);
+    assert_eq!(options.uid, None);
+    assert_eq!(
+      options.mount_info().kind,
+      cicada_client::api::ws::MountKind::KubernetesConfigMap
+    );
+    // The hooks see the object, selectable by the filesystem's name
+    // or by `<namespace>/<name>`.
+    let mount_ref = crate::hooks::MountRef::filesystem(&options);
+    assert_eq!(
+      mount_ref.kind,
+      cicada_client::api::ws::MountKind::KubernetesConfigMap
+    );
+    assert_eq!(mount_ref.name, "app-config");
+    assert_eq!(mount_ref.mountpoint, PathBuf::from("apps/cfg"));
+
+    for spec in [
+      "app-config|kind=kubernetes|namespace=apps|mount=x",
+      "app-config|kind=kubernetes|namespace=apps|rw=true",
+      "app-config|kind=kubernetes|namespace=apps|secret=a|configmap=b",
+      "app-config|kind=kubernetes|namespace=apps|configmap=Cfg",
+      "app-config|kind=kubernetes|namespace=a.b",
+    ] {
+      assert!(parse(spec).is_err(), "{spec}");
+    }
+    // A filesystem name derives the object's (`App_Config` →
+    // `app-config`); one no valid name derives from needs secret=
+    // or configmap=.
+    let odd = filesystems_named("App_Config");
+    let options = FilesystemMountOptions::parse(
+      "App_Config|kind=kubernetes|namespace=apps",
+      &odd,
+    )
+    .unwrap();
+    assert_eq!(
+      options.kubernetes.as_ref().unwrap().name,
+      "app-config"
+    );
+    let dotted = filesystems_named("app.");
+    assert!(
+      FilesystemMountOptions::parse(
+        "app.|kind=kubernetes|namespace=apps",
+        &dotted
+      )
+      .is_err()
+    );
+    assert!(
+      FilesystemMountOptions::parse(
+        "app.|kind=kubernetes|namespace=apps|configmap=app",
+        &dotted
+      )
+      .is_ok()
+    );
+  }
+
   /// A `kind=kubernetes` spec names a Secret instead of a path:
   /// derived from the environments unless `secret=` says
   /// otherwise, in the given namespace (no pod to take one from
@@ -1657,7 +1952,13 @@ mod tests {
     assert_eq!(target.namespace, "apps");
     assert_eq!(target.name, "app-prod");
     assert_eq!(target.secret_type, "Opaque");
-    assert_eq!(target.environments, "app/prod");
+    assert_eq!(
+      target.annotations,
+      vec![(
+        crate::kubernetes::ENVIRONMENTS_ANNOTATION,
+        String::from("app/prod")
+      )]
+    );
     assert_eq!(
       options.local_mountpoint,
       PathBuf::from("apps/app-prod")
@@ -1680,7 +1981,7 @@ mod tests {
     assert_eq!(target.name, "my-app");
     assert_eq!(target.namespace, "team-a");
     assert_eq!(target.secret_type, "kubernetes.io/basic-auth");
-    assert_eq!(target.environments, "base,prod");
+    assert_eq!(target.annotations[0].1, "base,prod");
     assert_eq!(options.uid, None);
     assert_eq!(options.sync_interval, Duration::from_secs(30));
 

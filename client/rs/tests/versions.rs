@@ -1,8 +1,11 @@
-//! The versions released together agree: the Rust client (this
-//! crate), the application loader (`lib/loader`) and the TypeScript
-//! client (`client/ts`, its package and its lock). A test of the
-//! repository, which the published crate leaves out: it reads the
-//! files around the crate.
+//! The released versions agree: the Rust client (this crate) and
+//! the TypeScript client (`client/ts`, its package and its lock)
+//! are generated together and carry one version, and the
+//! application loader (`lib/loader`) is released on the client's
+//! line (`major.minor`), with patch releases of its own when a
+//! loader fix ships without a client release (0.24.1 on a 0.24.0
+//! client). A test of the repository, which the published crate
+//! leaves out: it reads the files around the crate.
 
 // An integration test links every dependency of the crate.
 #![allow(unused_crate_dependencies)]
@@ -33,12 +36,21 @@ fn package_version(manifest: &str) -> Option<String> {
   None
 }
 
+/// The release line of a version: its `major.minor`.
+fn release_line(version: &str) -> String {
+  version.splitn(3, '.').take(2).collect::<Vec<_>>().join(".")
+}
+
 #[test]
 fn released_versions_agree() {
   let client = env!("CARGO_PKG_VERSION");
   let loader = package_version(&read("../../lib/loader/Cargo.toml"))
     .expect("lib/loader/Cargo.toml has no [package] version");
-  assert_eq!(loader, client, "lib/loader and client/rs");
+  assert_eq!(
+    release_line(&loader),
+    release_line(client),
+    "lib/loader ({loader}) is released on the line of client/rs ({client})"
+  );
   let package: serde_json::Value =
     serde_json::from_str(&read("../ts/package.json")).unwrap();
   assert_eq!(
@@ -54,6 +66,14 @@ fn released_versions_agree() {
       "client/ts/package-lock.json and client/rs"
     );
   }
+}
+
+#[test]
+fn release_lines_are_major_minor() {
+  assert_eq!(release_line("0.24.1"), "0.24");
+  assert_eq!(release_line("0.24.0"), "0.24");
+  assert_eq!(release_line("1.2.3-rc.1"), "1.2");
+  assert_ne!(release_line("0.25.0"), release_line("0.24.9"));
 }
 
 #[test]

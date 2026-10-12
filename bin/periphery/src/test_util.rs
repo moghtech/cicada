@@ -36,6 +36,7 @@ pub fn filesystem_options(
     remote_path: None,
     local_mountpoint: mountpoint,
     kind: MountKind::Tmpfs,
+    kubernetes: None,
     rw: true,
     interpolated: false,
     environments: Vec::new(),

@@ -321,6 +321,19 @@ pub struct PeripheryConfig {
   ///   `clear=true` (the default), changes made while periphery is not running are lost.
   ///   `rw=true` cannot be combined with `interpolated=true` (it would write resolved
   ///   secrets back into the source).
+  /// - `kubernetes`: writes the files directly under `path` (the filesystem's
+  ///   root without it, or the one file `path` names) into a Kubernetes Secret
+  ///   (`secret=<name>`, default: one named after the filesystem) or ConfigMap
+  ///   (`configmap=<name>`) through the cluster's API (the `kubernetes_*`
+  ///   fields), one key per file, interpolated with `env` unless
+  ///   `interpolated=false`, in `namespace=` (default: `kubernetes_namespace`,
+  ///   else the pod's own), a Secret of `secret_type` (default `Opaque`). A
+  ///   folder below the path, and a file whose name is not a key
+  ///   (alphanumerics, `-`, `_` and `.`), are skipped with a warning. Takes no
+  ///   `mount` or `rw` (refused), nor `uid`, `gid`, `allow` or `clear`
+  ///   (ignored): nothing is on the device, and the object stays on shutdown.
+  ///   An object that exists without the label
+  ///   `app.kubernetes.io/managed-by=cicada-periphery` is never rewritten.
   /// - `fuse`: serves the filesystem live over FUSE, opening a file hits Cicada Core
   ///   (reads of an open file are served from the contents fetched at open, which
   ///   further opens of the file share for 10 seconds at most, and until a write or a

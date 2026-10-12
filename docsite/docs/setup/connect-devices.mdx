@@ -416,4 +416,3 @@ Core and its devices upgrade independently. Devices here means Periphery and app
 - **Core**: [back up](./backup.md) the database first. Core runs any required migrations to the database during startup, and migrations only run forward.
 - **While Core restarts**: devices keep serving their last-synced mounts and reconnect with backoff, same as when the [connection](#device-connection) is down. On reconnect they run a full sync, so no data which changed in between is missed.
 - **Periphery** upgrades by pulling the new image or replacing the binary. Its tmpfs mounts stay in place across the restart (see [Mounts](../mounts.md#tmpfs-mounts)). Applications embedding the loader pick up a new `cicada_loader` (or `mogh_config`) like any other dependency update.
-- **Cores sourcing from each other** through [Cicada secret providers](../environments.md#cicada-secrets) or [filesystem providers](../filesystems.md#cicada-filesystems) upgrade independently too.

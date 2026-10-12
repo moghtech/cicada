@@ -26,7 +26,7 @@ A spec starts with the filesystem **name or id** (an id wins over a name spellin
 |---|---|---|---|
 | `mount=` | `local=` | see below | Local mountpoint. Absolute, or relative to `$default_mount_root/$name`. |
 | `path=` | `folder=`, `file=`, `remote=` | whole filesystem | Deliver only this sub-path of the filesystem, either a folder or a single file. |
-| `kind=` | `type=` | `tmpfs` | Mount implementation, either `tmpfs` or `fuse`. |
+| `kind=` | `type=` | `tmpfs` | Mount implementation: `tmpfs`, `fuse`, or `kubernetes` for a [Secret or ConfigMap](#kubernetes-mounts) in a cluster. |
 | `env=` | `envs=`, `environments=` | none | Secret environments to interpolate, by id or path, in order with later ones winning; a child inherits its parents, so `env=app/prod` already covers `app`, and wins over them wherever they are listed (see [Layering several environments](./environments.md#layering-several-environments)). Separate with `,` or `+` (handy inside a compose `environment:` string), neither of which Core allows in an environment name. See [Secrets](./environments.md). |
 | `rw=` | | `false` | Writable mount: on tmpfs, local changes sync back to Cicada; on FUSE, the kernel mount is read-write and writes go straight to Core. Cicada stores UTF-8 text only: on tmpfs other files stay local (see [Writable mounts](#writable-mounts)), on FUSE writing them fails (see [FUSE mounts](#fuse-mounts)). |
 | `interpolated=` | | `!rw` | Deliver interpolated contents vs the raw templates. See [Templates](./templates.md). |
@@ -232,7 +232,7 @@ hooks = ["app/prod|rollout=deployment/app|namespace=apps"]
 | `sync=`, `transport=` | | as above | As for every environment mount. `mount=` is refused, and `uid=`, `gid=`, `mode=` and `clear=` are ignored: nothing is written to the device. |
 
 - Every sync brings the Secret to hold exactly the current secrets, like a secret directory: a removed secret's key is removed, and the Secret is written only when a key differs, at the version read, so a concurrent change made elsewhere fails the write and the next pass redoes it.
-- The Secret is labeled `app.kubernetes.io/managed-by=cicada-periphery` and annotated with its environments. A Secret that exists without the label belongs to something else and is never rewritten: the mount is refused for good, and so is one of another `secret_type`, so name another Secret or delete that one, then restart Periphery. A request the service account is not allowed (a verb missing from its Role) fails the sync and is retried, so a Role fixed afterwards takes effect without a restart. The Secret is updated with a merge patch, so other labels and annotations, owner references and finalizers on it stay.
+- The Secret is labeled `app.kubernetes.io/managed-by=cicada-periphery` and annotated with its environments. A Secret that exists without the label belongs to something else and is never rewritten: the mount is refused for good, and so is one of another `secret_type`, so name another Secret or delete that one, then restart Periphery. A request the service account is not allowed (a verb missing from its Role) fails the sync and is retried, so a Role fixed afterwards takes effect without a restart. The Secret is updated with a merge patch, so other labels and annotations, owner references and finalizers on it stay; the mount's own annotation is brought current when the spec's environments change, a write that runs no hook. A Secret made [immutable](https://kubernetes.io/docs/concepts/configuration/secret/#secret-immutable) never takes another key: the mount is refused for good when the secrets differ from what it holds. The secrets together may hold 1 MiB at most, the API's limit, checked before anything is sent.
 - A secret's name must be a key, made of alphanumerics, `-`, `_` and `.`: one with another name (a `/`) is skipped with a warning, as a secret directory skips it, and descriptions are dropped.
 - On shutdown the Secret is left in place, there being nothing on the device to clear, so the pods keep reading it. It is the cluster's copy of the secrets, in etcd like any Secret.
 - The change hooks' [first-sync rule](#when-hooks-run) sees the Secret as a target with contents: a Periphery coming back to a Secret already holding the current values runs no hook, one finding other values (a change while it was down) does. A hook selects the mount by its environments (`app/prod`, `base+prod`) or by `<namespace>/<name>`.
@@ -240,7 +240,7 @@ hooks = ["app/prod|rollout=deployment/app|namespace=apps"]
 <details>
 <summary>Reaching the API, and the service account</summary>
 
-Inside a pod nothing needs configuring: the API server comes from `KUBERNETES_SERVICE_HOST` / `KUBERNETES_SERVICE_PORT`, the token and CA from the service account mounted into the pod (`/var/run/secrets/kubernetes.io/serviceaccount/`), the token re-read on every request so a rotated projected token is always current, the CA read once at startup, and the namespace from the same mount. The `kubernetes_api`, `kubernetes_token_path`, `kubernetes_ca_path` and `kubernetes_namespace` config fields (`CICADA_KUBERNETES_*`) override each piece, for a Periphery outside the cluster. The service account needs `get`, `create` and `patch` on `secrets` in the namespaces it writes to (the Secret is read, created when missing and patched when it differs), and `patch` on the workloads its `rollout=` hooks restart:
+Inside a pod nothing needs configuring: the API server comes from `KUBERNETES_SERVICE_HOST` / `KUBERNETES_SERVICE_PORT`, the token and CA from the service account mounted into the pod (`/var/run/secrets/kubernetes.io/serviceaccount/`), the token re-read on every request so a rotated projected token is always current, the CA read once at startup, and the namespace from the same mount. The `kubernetes_api`, `kubernetes_token_path`, `kubernetes_ca_path` and `kubernetes_namespace` config fields (`CICADA_KUBERNETES_*`) override each piece, for a Periphery outside the cluster. The service account needs `get`, `create` and `patch` on `secrets` (and on `configmaps`, for [filesystem mounts](#kubernetes-mounts) into one) in the namespaces it writes to, each object read, created when missing and patched when it differs, and `patch` on the workloads its `rollout=` hooks restart:
 
 ```yaml
 apiVersion: rbac.authorization.k8s.io/v1
@@ -250,7 +250,7 @@ metadata:
   namespace: apps
 rules:
   - apiGroups: [""]
-    resources: ["secrets"]
+    resources: ["secrets", "configmaps"]
     verbs: ["get", "create", "patch"]
   - apiGroups: ["apps"]
     resources: ["deployments", "statefulsets", "daemonsets"]
@@ -258,6 +258,35 @@ rules:
 ```
 
 </details>
+
+## Kubernetes mounts
+
+`kind=kubernetes` on a filesystem mount writes the files **directly under the mounted path** into a Kubernetes **Secret** or **ConfigMap**, one key per file, interpolated with `env=` like a read-only tmpfs mount delivers them, through the cluster's API. Pods then mount the object as a volume or read its keys, with nothing Cicada-specific in them, and a [`rollout=` hook](#rollout-restart-a-kubernetes-workload) rolls them when the files change. The API is reached the way [Kubernetes Secret mounts](#kubernetes-secret-mounts) of environments reach it, with the same service account.
+
+```toml title="periphery.config.toml"
+filesystems = [
+  "app-config|kind=kubernetes|configmap=app-config|env=app/prod",         # every file at the root of app-config, interpolated, as the ConfigMap app-config
+  "app-config|kind=kubernetes|secret=app-certs|path=certs|namespace=apps", # the files of its certs folder as the Secret apps/app-certs
+  "app-config|kind=kubernetes|path=nginx.conf",                            # one file, as the Secret app-config in the pod's namespace
+]
+hooks = ["app-config|rollout=deployment/app"]
+```
+
+| Parameter | Aliases | Default | Meaning |
+|---|---|---|---|
+| `secret=` / `configmap=` | | a Secret named after the filesystem | The object written, one of the two. A ConfigMap holds the files as plain text in etcd, a Secret base64 encoded under the cluster's Secret handling: pick the Secret for anything interpolated with secrets. The default name is the filesystem's lowercased, with `_` and `/` as `-` (`App_Config` → `app-config`); two mounts of one filesystem (two folders of it, say) need names of their own. |
+| `namespace=` | `ns=` | `kubernetes_namespace`, else the pod's own | Where the object lives. It has to exist. |
+| `path=` | `folder=`, `file=`, `remote=` | the filesystem root | The folder whose direct files are written, or one file. A path that does not exist (or is removed later) fails the sync, which is retried: the object keeps what it holds until the path is back or the spec changes. |
+| `env=` | `envs=`, `environments=` | none | The environments the files are interpolated with, as for any mount. |
+| `interpolated=` | | `true` | `false` writes the raw templates. |
+| `secret_type=` | | `Opaque` | A Secret's `type`, with the [required keys](#kubernetes-secret-mounts) a typed Secret has. |
+| `sync=`, `transport=` | | as above | As for every mount. `mount=` and `rw=` are refused (nothing is on the device, nothing is written back), and `uid=`, `gid=`, `allow=` and `clear=` are ignored. |
+
+- A key is a file name made of alphanumerics, `-`, `_` and `.`: a file with another name is skipped with a warning (when it is the one file `path=` names, the sync fails instead). A folder below the path cannot be carried by a flat object and is skipped with a warning: mount it as an object of its own with `path=`.
+- The object is written exactly like an environment's Secret: brought to hold the current files on every sync, created when missing, patched at the version read when a key differs, labeled `app.kubernetes.io/managed-by=cicada-periphery` and annotated with the filesystem, its path and the environments, never rewritten when it exists without the label, left in place on shutdown. The [first-sync rule](#when-hooks-run) and the retries apply the same. A label or annotation that fell behind the spec (a changed `path=` or `env=` with the same files) is brought current without running the hooks.
+- Contents are re-read only when a file's version or the interpolation inputs changed, as a tmpfs mount re-reads them (see [Tmpfs mounts](#tmpfs-mounts)); a file too large to fetch over the mount's transport fails the sync rather than drop its key.
+- An object holds 1 MiB at most, the API's limit for both kinds: files over it together fail the sync before anything is sent. An object made [immutable](https://kubernetes.io/docs/concepts/configuration/secret/#secret-immutable) never takes another key: the mount is refused for good when the files differ from what it holds, and left to its sync (and its metadata) when they do not.
+- A hook selects the mount by the filesystem's name (`app-config`) or by `<namespace>/<name>` (`apps/app-certs`), as it selects an [environment's Secret](#kubernetes-secret-mounts). `kind=k8s` is an alias of `kind=kubernetes`.
 
 ## Local file permissions
 
@@ -356,7 +385,7 @@ flowchart LR
 |---|---|
 | Tmpfs | A sync changed its tree: files written, removed or moved. A permission-only change is not a change, nor is a writable mount's own edit. |
 | Environment file, secret directory | A sync changed the file(s). |
-| Kubernetes Secret | A sync wrote the Secret: keys added, changed or removed. A write the API applied but did not answer counts as well, so a hook may run once too often, never too rarely. |
+| Kubernetes Secret or ConfigMap | A sync wrote the object: keys added, changed or removed. A write the API applied but did not answer counts as well, so a hook may run once too often, never too rarely. |
 | FUSE (writes nothing) | What the mount serves moved, as Core's change events tell: for a filesystem change (a restore from the archive included), any change for a whole-filesystem mount, and a change of the listing of its `path=` folder (a path, kind, mode, interpolation or update stamp below it) for one serving a folder; for an environment change, a change of its environments' fingerprint on an interpolated mount. A lookup that fails fires it rather than missing a change, and so does Core's catch-all event (below). Never on a reconnect or a **Force sync**. |
 
 On a mount's first sync after Periphery starts, a hook runs only when the target already held different, non-empty contents. With the default `clear=true` option, the shutdown cleared every file, so the refill on the next start is not a change. A Periphery restart or upgrade never restarts the applications. A Kubernetes Secret is left in place instead, so a restart finds it holding the current values and runs nothing, and finds a change made while Periphery was down as a secret directory would.

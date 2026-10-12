@@ -27,7 +27,7 @@ use crate::{
 
 mod apply;
 mod base;
-mod fetch;
+pub(crate) mod fetch;
 mod plan;
 mod push;
 

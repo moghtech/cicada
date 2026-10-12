@@ -55,6 +55,18 @@ impl Mount {
     }
   }
 
+  /// The Kubernetes object the mount writes, for one that does.
+  fn object_kind(&self) -> Option<crate::kubernetes::ObjectKind> {
+    match self {
+      Mount::Filesystem(options) => {
+        options.kubernetes.as_ref().map(|target| target.kind)
+      }
+      Mount::Environment(options) => {
+        options.kubernetes.as_ref().map(|target| target.kind)
+      }
+    }
+  }
+
   /// Clears the mount's contents (see [clear_all]), for a mount
   /// configured to clear on shutdown.
   fn clear(&self) {
@@ -653,6 +665,22 @@ fn nests(mountpoint: &Path, other: &Path) -> bool {
   mountpoint.starts_with(other)
 }
 
+/// Whether `mount` would be refused next to `other`: its target
+/// nests inside (or duplicates) the other's. A Secret and a
+/// ConfigMap of one `<namespace>/<name>` are two objects however
+/// alike the pseudo mountpoints naming them, while two mounts of
+/// one object, or an object and a directory of the same path, do
+/// collide.
+fn collide(mount: &Mount, other: &Mount) -> bool {
+  if let (Some(kind), Some(other_kind)) =
+    (mount.object_kind(), other.object_kind())
+    && kind != other_kind
+  {
+    return false;
+  }
+  nests(mount.mountpoint(), other.mountpoint())
+}
+
 const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(300);
 /// A mount that stays up at least this long is considered healthy,
@@ -710,7 +738,7 @@ pub async fn mounts() -> anyhow::Result<()> {
     if let Some((_, other)) =
       mounts.iter().enumerate().find(|(other_i, other)| {
         *other_i != i
-          && nests(mount.mountpoint(), other.mountpoint())
+          && collide(mount, other)
           && (mount.mountpoint() != other.mountpoint()
             || *other_i < i)
       })
@@ -1285,6 +1313,41 @@ mod tests {
 
     // Component-wise, not a string prefix.
     assert!(!nests(&root.join("app10/.env"), &root.join("app1")));
+  }
+
+  /// Kubernetes mounts name their object as a pseudo mountpoint: a
+  /// Secret and a ConfigMap of one name are two objects, two mounts
+  /// of one Secret (an environment's and a filesystem's) one.
+  #[test]
+  fn objects_of_different_kinds_do_not_collide() {
+    use crate::kubernetes::{ObjectKind, ObjectTarget};
+    let object = |kind: ObjectKind| -> Mount {
+      let mut options = crate::test_util::filesystem_options(
+        PathBuf::from("apps/app"),
+      );
+      options.kind = crate::options::MountKind::Kubernetes;
+      options.kubernetes = Some(ObjectTarget {
+        kind,
+        namespace: "apps".into(),
+        name: "app".into(),
+        secret_type: "Opaque".into(),
+        annotations: Vec::new(),
+      });
+      Mount::Filesystem(Box::leak(Box::new(options)))
+    };
+    let secret = object(ObjectKind::Secret);
+    let configmap = object(ObjectKind::ConfigMap);
+    let tmpfs = Mount::Filesystem(Box::leak(Box::new(
+      crate::test_util::filesystem_options(PathBuf::from("apps/app")),
+    )));
+    assert!(!collide(&secret, &configmap));
+    assert!(!collide(&configmap, &secret));
+    assert!(collide(&secret, &object(ObjectKind::Secret)));
+    assert!(collide(&configmap, &object(ObjectKind::ConfigMap)));
+    // A directory of the same relative path still collides: the
+    // pseudo path is checked like any other.
+    assert!(collide(&secret, &tmpfs));
+    assert!(collide(&tmpfs, &configmap));
   }
 
   #[test]

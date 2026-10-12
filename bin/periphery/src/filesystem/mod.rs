@@ -1,6 +1,7 @@
 use crate::options::{FilesystemMountOptions, MountKind};
 
 pub mod fuse;
+pub mod kubernetes;
 pub mod safe;
 pub mod target;
 pub mod tmpfs;
@@ -59,6 +60,11 @@ pub fn mount(
       fuse::FuseFs::mount(options, ready)
     }
     MountKind::Tmpfs => tmpfs::mount(options, ready, pending),
+    // Reports changes through the object it writes, see
+    // crate::hooks.
+    MountKind::Kubernetes => {
+      kubernetes::mount(options, ready, pending)
+    }
   }
 }
 
@@ -84,7 +90,8 @@ pub fn unmount_all() {
         MountKind::Fuse => {
           fuse::unmount::with_retries(&options.local_mountpoint)
         }
-        MountKind::Tmpfs => {}
+        // Nothing on the device.
+        MountKind::Tmpfs | MountKind::Kubernetes => {}
       });
     }
   });

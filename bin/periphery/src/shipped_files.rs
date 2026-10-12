@@ -7,6 +7,10 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
+/// The image the shipped compose file runs Periphery from (any
+/// tag), which names its service whatever it likes.
+const PERIPHERY_IMAGE: &str = "ghcr.io/moghtech/cicada-periphery";
+
 /// `path` relative to the repository root.
 fn repo(path: &str) -> PathBuf {
   PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -31,14 +35,32 @@ fn load_yaml(path: &Path) -> Value {
 
 /// Periphery is the container's PID 1 otherwise, which reaps none
 /// of the processes an `exec=` hook leaves behind: they stay
-/// zombies once they exit.
+/// zombies once they exit. The service is found by its image, not
+/// by a name: the compose file renames it as it sees fit.
 #[test]
 fn compose_runs_periphery_under_an_init() {
   let compose = load_yaml(&repo("compose/periphery.compose.yaml"));
+  let services = compose["services"]
+    .as_object()
+    .expect("compose/periphery.compose.yaml has no services");
+  let periphery = services
+    .iter()
+    .filter(|(_, service)| {
+      service["image"]
+        .as_str()
+        .is_some_and(|image| image.starts_with(PERIPHERY_IMAGE))
+    })
+    .collect::<Vec<_>>();
+  let [(name, service)] = periphery.as_slice() else {
+    panic!(
+      "compose/periphery.compose.yaml must run one service from the image {PERIPHERY_IMAGE}, found {:?}",
+      periphery.iter().map(|(name, _)| name).collect::<Vec<_>>()
+    );
+  };
   assert_eq!(
-    compose["services"]["cicada-periphery"]["init"],
+    service["init"],
     Value::Bool(true),
-    "compose/periphery.compose.yaml must set `init: true`"
+    "compose/periphery.compose.yaml must set `init: true` on the service {name}"
   );
 }
 
