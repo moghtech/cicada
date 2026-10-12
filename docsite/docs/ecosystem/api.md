@@ -581,7 +581,7 @@ curl https://cicada.example.com/write/UpdateApiKey \
 
 ### Login providers and trusted issuers
 
-The auth API's [login provider](../setup/advanced.mdx#stored-login-providers) and [trusted issuer](../setup/advanced.mdx#workload-identity) management (`/auth/manage/{Create,Update,Delete}ExternalLoginProvider` and `...TrustedIssuer`) takes the **API key or signing key of a super admin** next to a login session: it manages resources, not the caller's account, so it is what the [Terraform provider](./terraform.md) and scripts use.
+The auth API's [login provider](../setup/advanced.mdx#login-providers) and [trusted issuer](../setup/advanced.mdx#workload-identity) management (`/auth/manage/{Create,Update,Delete}ExternalLoginProvider` and `...TrustedIssuer`) takes the **API key or signing key of a super admin** next to a login session: it manages resources, not the caller's account, so it is what the [Terraform provider](./terraform.md) and scripts use.
 
 ```bash
 curl https://cicada.example.com/auth/manage/CreateTrustedIssuer \

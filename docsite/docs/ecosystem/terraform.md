@@ -513,7 +513,7 @@ resource "cicada_secret_mapping" "upstream_prod" {
 
 ### Login providers and trusted issuers
 
-`cicada_login_provider` and `cicada_trusted_issuer` manage the [stored login providers](../setup/advanced.mdx#stored-login-providers) and [trusted issuers](../setup/advanced.mdx#workload-identity). They always need a super admin key, and so do their data sources and refreshes, since the listings carry the configuration.
+`cicada_login_provider` and `cicada_trusted_issuer` manage the [stored login providers](../setup/advanced.mdx#login-providers) and [trusted issuers](../setup/advanced.mdx#workload-identity). They always need a super admin key, and so do their data sources and refreshes, since the listings carry the configuration.
 
 ```hcl
 resource "cicada_login_provider" "sso" {

@@ -30,7 +30,7 @@ The last-super-admin guard keeps someone around who can grant the flags. Some wr
 - the flags above, on `UpdateUser` and on `CreateUser`,
 - the [app key](./encryption.md#app-secrets), and the keys and key providers the login providers' client secrets load through,
 - moving an encryption key to another key provider, and changing the connection or credential of a [key provider](./encryption.md#verifying-updating-and-deleting-a-provider) any key lives on,
-- [login providers and trusted issuers](./setup/advanced.mdx#stored-login-providers),
+- [login providers and trusted issuers](./setup/advanced.mdx#login-providers),
 - a super admin's API keys and signing keys, beyond disabling or deleting one,
 - the fields naming [paths on the Core host](#paths-on-the-core-host).
 
