@@ -40,3 +40,12 @@ cd ./client/ts && npm run build"""
 [build-cicada]
 alias = "bc"
 cmd = "deno run --allow-all action/build.ts"
+
+[e2e]
+description = "runs the whole end to end suite (docker, kubectl and Postgres needed, see e2e/README.md)"
+cmd = "CICADA_E2E=1 cargo test -p cicada_e2e -- --ignored --test-threads=1"
+
+[e2e-kubernetes]
+alias = "e2ek"
+description = "runs the Kubernetes module of the end to end suite against k3s in docker"
+cmd = "CICADA_E2E=1 cargo test -p cicada_e2e --test kubernetes -- --ignored --test-threads=1"

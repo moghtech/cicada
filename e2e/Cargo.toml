@@ -1,0 +1,12 @@
+[package]
+name = "cicada_e2e"
+description = "End to end tests of Cicada against live dependencies: a throwaway Core on a fresh database, Periphery processes, and containers (k3s, OpenBao, OpenTofu). Every test is ignored and gated, never part of `cargo test --workspace`."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+cicada_client = { workspace = true, features = ["sync"] }
+mogh_error.workspace = true
