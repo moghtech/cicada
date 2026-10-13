@@ -15,10 +15,10 @@ wget -P cicada https://raw.githubusercontent.com/moghtech/cicada/main/compose/co
 
 2. Edit the environment.
 
-   - `CICADA_HOST`: The URL your users will reach Cicada on.
+   - `CICADA_HOST`: The URL where users will reach Cicada.
    - `CICADA_DATABASE_URI` and `POSTGRES_PASSWORD`: Set a matching database password for both services.
-   - `CICADA_EXTRA_HOSTS`: Any other address devices and signing clients reach Core at, such as a service name or an internal IP. Signed requests are accepted only for `CICADA_HOST` and the addresses listed here (see [Signed request hosts](./advanced.mdx#signed-request-hosts)).
-   - If you are running **without a reverse proxy**, set `CICADA_TRUSTED_PROXIES: none`. The compose file publishes Core's port itself, and this keeps clients from spoofing their own IP through Docker's proxy (see [Client IP and trusted proxies](./advanced.mdx#client-ip-and-trusted-proxies)).
+   - `CICADA_EXTRA_HOSTS`: Any other address where clients will reach Core, such as a service name or an internal IP. Authenticated requests are accepted only for `CICADA_HOST` and the addresses listed here (see [Signed request hosts](./advanced.mdx#signed-request-hosts)).
+   - If you are running **without a reverse proxy**, set `CICADA_TRUSTED_PROXIES: none`. The compose file publishes Core's port itself, and setting this keeps clients from spoofing their own IP through Docker's proxy (see [Client IP and trusted proxies](./advanced.mdx#client-ip-and-trusted-proxies)).
 
 3. Deploy the stack.
 
@@ -27,14 +27,13 @@ docker compose -p cicada -f cicada/core.compose.yaml up -d
 ```
 
 Core runs database migrations on startup and listens by default on port `9220`.
-On its first start Core also creates the install's first [encryption key](../encryption.md#the-first-key),
-a Disk key named **Local** whose key file lands in the `keys` volume (`/config/keys/local.ec`).
+On its first start Core also creates the install's first [encryption key](../encryption.md#the-first-key) (the **Local** key), and the persisted file lands in the `keys` volume (`/config/keys/local.ec`).
 The volume is part of your [backup](./backup.md) from then on.
 
 The image runs Core as the non-root user `65532:65532`, which must be able to write to the `keys` volume.
-A new named volume, as in the compose file, takes that owner from the image.
+A new named volume, as in the compose file, will inherit that owner from the image.
 A host folder bound there instead needs `chown -R 65532:65532 <folder>` first.
-See [Container user](./advanced.mdx#container-user) for everything Core reads and writes.
+See [Container user](./advanced.mdx#container-user) for details.
 
 For more information on configuring Cicada Core, see [configuration sources](./advanced.mdx#configuration-sources).
 
@@ -50,7 +49,7 @@ import RemoteCodeFile from "@site/src/components/RemoteCodeFile";
 
 ## First login
 
-Access the UI on port 9220 (or through your reverse proxy) and sign up.
+Access the UI through your cicada URL and sign up.
 **The first user to sign up automatically becomes an enabled super admin.**
 Later sign-ups are registered but disabled until an admin enables them, or `CICADA_ENABLE_NEW_USERS=true` is set.
 
@@ -64,20 +63,20 @@ environment:
 ```
 
 :::info
-The init admin user is only created on a start with no users in the database. This user is also given super admin priviliges. Once any user exists after this start, the setting does nothing, so you can drop it from your configuration. You can also change the password after the first login, it won't be changed back even if the variables are left in the environment.
+The init admin user is only created on a startup with no users in the database. This user is created with super admin priviliges. Once any user exists after this startup, the setting does nothing, so you can drop it from your configuration. You can also change the password after the first login, it won't be changed back even if the variables are left in the environment.
 :::
 
 ## Additional notes
 
 - To close registration once you've claimed the first account, set `CICADA_DISABLE_USER_REGISTRATION=true`.
 - The example compose sets `CICADA_LOCAL_AUTH=true` to allow username/password login. The init admin needs this, since it logs in with its password.
-- OAuth (GitHub, Google) and generic OIDC sign-on are configured in [Advanced setup](./advanced.mdx#authentication-providers).
+- OAuth (GitHub, Google) and generic OIDC sign-on can be configured in the UI (only by the super admin), or in the config file. See [Advanced setup](./advanced.mdx#authentication-providers) for details.
 
 ## Next steps
 
-1. **Create a filesystem and secrets.** Define your [config files](../filesystems.md) and [secrets](../environments.md) in the UI. Everything stored is [encrypted at rest](../encryption.md) under a named key. The **Local** key is created on first start.
+1. **Create a filesystem and secrets.** Define your [config files](../filesystems.md) and [secrets](../environments.md) in the UI. Everything stored is [encrypted at rest](../encryption.md) under a named key. The **Local** key is created on first startup.
 2. **Connect a device.** Set up the Periphery agent and mount files, as described in [Connect Devices](./connect-devices.mdx).
-3. **Choose where your keys live.** The Local key sits on the Core host's disk. You can also create a [Memory key](../encryption.md#memory-keys) (re-entered after every restart), or use an [external KMS](../encryption.md#key-providers). You can rotate all data to a new key in one go using a [bulk move](../encryption.md#rotation).
+3. **Choose where your keys live.** The Local key sits on the Core host's disk. You can also create a [Memory key](../encryption.md#memory-keys) (re-entered after every restart), or use an [external KMS](../encryption.md#key-providers). You can rotate all data to a new key using a [bulk move](../encryption.md#rotation).
 
 ```mdx-code-block
 import DocCardList from '@theme/DocCardList';
