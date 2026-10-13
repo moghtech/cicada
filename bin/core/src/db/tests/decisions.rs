@@ -29,6 +29,9 @@ pub(super) async fn chosen_onboarding_key_suite() {
     device_key_max_age_secs: 0,
     groups: None,
     cidr_whitelist: None,
+    device_delete_after_disconnect_secs: 0,
+    issuer_id: None,
+    rule_id: None,
   };
 
   let x25519 = EncodedKeyPair::generate(PkiKind::Mutual).unwrap();
@@ -1285,6 +1288,9 @@ pub(super) async fn recent_login_suite() {
     device_key_max_age_secs: 0,
     groups: None,
     cidr_whitelist: None,
+    device_delete_after_disconnect_secs: 0,
+    issuer_id: None,
+    rule_id: None,
   };
   reauthenticate(
     "CreateOnboardingKey",
@@ -1304,6 +1310,9 @@ pub(super) async fn recent_login_suite() {
       groups: None,
       cidr_whitelist: None,
       device_key_max_age_secs: None,
+      device_delete_after_disconnect_secs: None,
+      issuer_id: None,
+      rule_id: None,
     };
   reauthenticate(
     "UpdateOnboardingKey public key",
@@ -1324,6 +1333,7 @@ pub(super) async fn recent_login_suite() {
     groups: Vec::new(),
     cidr_whitelist: Vec::new(),
     key_max_age_secs: 0,
+    delete_after_disconnect_secs: 0,
   };
   reauthenticate(
     "CreateDevice",
@@ -1344,6 +1354,7 @@ pub(super) async fn recent_login_suite() {
       groups: None,
       cidr_whitelist: None,
       key_max_age_secs: None,
+      delete_after_disconnect_secs: None,
     };
   reauthenticate(
     "UpdateDevice public keys",

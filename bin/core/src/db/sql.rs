@@ -150,6 +150,19 @@ pub fn conflict_on_unique_violation(
             ),
           ))
         }
+        // One onboarding key per trusted issuer rule: the rule is
+        // what is taken, not the name.
+        Some("23505")
+          if db.constraint() == Some("onboarding_keys_issuer_rule_key") =>
+        {
+          Some((
+            StatusCode::CONFLICT,
+            String::from(
+              "Another onboarding key is already bound to this \
+              trusted issuer rule",
+            ),
+          ))
+        }
         Some("23505") => Some((
           StatusCode::CONFLICT,
           format!(

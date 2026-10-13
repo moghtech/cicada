@@ -56,11 +56,47 @@ function serve(keys: Types.OnboardingKeyRecord[]) {
         return keys.find((key) => key.id === (params as { id: string }).id);
       case "ListGroups":
         return [];
+      case "ListTrustedIssuerRules":
+        return [
+          {
+            issuer_id: "k8s",
+            issuer_name: "Kubernetes",
+            issuer_enabled: true,
+            rule_id: "periphery",
+            rule_name: "Periphery pods",
+            rule_enabled: true,
+            onboarding_key_id: "ok3",
+            onboarding_key_name: "pods",
+          },
+          {
+            issuer_id: "k8s",
+            issuer_name: "Kubernetes",
+            issuer_enabled: true,
+            rule_id: "workers",
+            rule_name: "Workers",
+            rule_enabled: false,
+          },
+          {
+            issuer_id: "gh",
+            issuer_name: "GitHub",
+            issuer_enabled: true,
+            rule_id: "deploy",
+            rule_name: "Deploy",
+            rule_enabled: true,
+          },
+        ];
       default:
         throw new Error(`unexpected read ${type}`);
     }
   });
 }
+
+/** A select's visible input by its label (its hidden input shares
+ * the label). */
+const selectInput = (label: string) =>
+  screen
+    .getAllByLabelText(label)
+    .find((input) => input.getAttribute("type") !== "hidden")!;
 
 /** Types a group into the groups input (which takes input only
  * while focused) and adds it. */
@@ -128,5 +164,71 @@ describe("OnboardingKeyPage groups", () => {
         groups: ["cn=ops,ou=groups", "devs"],
       }),
     );
+  });
+});
+
+describe("OnboardingKeyPage bound to a trusted issuer rule", () => {
+  const bound = onboardingKey({
+    id: "ok3",
+    name: "pods",
+    public_key: "",
+    issuer_id: "k8s",
+    rule_id: "periphery",
+    device_delete_after_disconnect_secs: 900,
+  });
+
+  it("edits the issuer and rule instead of a public key", async () => {
+    serve([bound]);
+    mocks.write.mockResolvedValue(bound);
+    renderApp(<OnboardingKeyPage />, {
+      path: "/onboarding-keys/:onboardingKey",
+      at: "/onboarding-keys/ok3",
+    });
+    await screen.findAllByLabelText("Trusted issuer");
+    await waitFor(() =>
+      expect(selectInput("Trusted issuer")).toHaveValue("Kubernetes (k8s)"),
+    );
+    expect(selectInput("Rule")).toHaveValue("Periphery pods (periphery)");
+    expect(screen.queryByText("Public Key:")).not.toBeInTheDocument();
+    const save = screen.getByRole("button", {
+      name: "Save trusted issuer rule",
+    });
+    expect(save).toBeDisabled();
+    // Another issuer: its rule is still to pick.
+    fireEvent.click(selectInput("Trusted issuer"));
+    fireEvent.click(await screen.findByRole("option", { name: "GitHub (gh)" }));
+    expect(save).toBeDisabled();
+    fireEvent.click(selectInput("Rule"));
+    fireEvent.click(
+      await screen.findByRole("option", { name: "Deploy (deploy)" }),
+    );
+    await waitFor(() => expect(save).toBeEnabled());
+    fireEvent.click(save);
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith("UpdateOnboardingKey", {
+        id: "ok3",
+        issuer_id: "gh",
+        rule_id: "deploy",
+      }),
+    );
+  });
+
+  it("marks a disabled rule, and its own binding as free", async () => {
+    serve([bound]);
+    renderApp(<OnboardingKeyPage />, {
+      path: "/onboarding-keys/:onboardingKey",
+      at: "/onboarding-keys/ok3",
+    });
+    await screen.findAllByLabelText("Rule");
+    fireEvent.click(selectInput("Rule"));
+    expect(
+      await screen.findByRole("option", {
+        name: "Workers (workers) · disabled",
+      }),
+    ).toBeInTheDocument();
+    // Bound to this very key: not "taken".
+    expect(
+      screen.getByRole("option", { name: "Periphery pods (periphery)" }),
+    ).not.toHaveAttribute("aria-disabled", "true");
   });
 });

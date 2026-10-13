@@ -37,6 +37,7 @@ pub(super) async fn device_key_expiry_suite() {
     groups: Vec::new(),
     cidr_whitelist: Vec::new(),
     key_max_age_secs: max_age,
+    delete_after_disconnect_secs: 0,
   };
   let update =
     |device: &cicada_client::entities::device::DeviceRecord| {
@@ -48,6 +49,7 @@ pub(super) async fn device_key_expiry_suite() {
         groups: None,
         cidr_whitelist: None,
         key_max_age_secs: None,
+        delete_after_disconnect_secs: None,
       }
     };
 
@@ -230,6 +232,9 @@ pub(super) async fn device_key_expiry_suite() {
     device_key_max_age_secs: max_age,
     groups: None,
     cidr_whitelist: None,
+    device_delete_after_disconnect_secs: 0,
+    issuer_id: None,
+    rule_id: None,
   };
   let err = create_key(59)
     .resolve(&write_args(admin.clone()))
@@ -261,6 +266,9 @@ pub(super) async fn device_key_expiry_suite() {
     groups: None,
     cidr_whitelist: None,
     device_key_max_age_secs: Some(0),
+    device_delete_after_disconnect_secs: None,
+    issuer_id: None,
+    rule_id: None,
   }
   .resolve(&write_args(admin.clone()))
   .await
@@ -330,6 +338,7 @@ pub(super) async fn recovery_keys_suite() {
       groups: Vec::new(),
       cidr_whitelist: Vec::new(),
       key_max_age_secs: 0,
+      delete_after_disconnect_secs: 0,
     })
   };
   let key_list = |device: &DeviceRecord| {
@@ -348,6 +357,7 @@ pub(super) async fn recovery_keys_suite() {
       groups: None,
       cidr_whitelist: None,
       key_max_age_secs: None,
+      delete_after_disconnect_secs: None,
     })
   };
   let mut headers = HeaderMap::new();

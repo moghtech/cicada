@@ -2,7 +2,9 @@ use mogh_auth_client::config::TrustedIssuer;
 use serde::{Deserialize, Serialize};
 use typeshare::typeshare;
 
-use crate::entities::Iso8601Timestamp;
+use crate::entities::{
+  Iso8601Timestamp, onboarding_key::OnboardingKeyId,
+};
 
 /// The id of a token issuer trusted for workload identity, as
 /// stored on the database. The issuers are managed, and listed,
@@ -38,4 +40,34 @@ pub struct TrustedIssuerRecord {
   /// Updated at as ISO8601 timestamp.
   #[cfg_attr(feature = "utoipa", schema(value_type = String))]
   pub updated_at: Iso8601Timestamp,
+}
+
+/// One rule of a trusted issuer, by id and name: what an admin
+/// binding an onboarding key to it needs to know, and nothing else
+/// of the issuer's configuration (which super admins list with
+/// [ListTrustedIssuers](crate::api::read::ListTrustedIssuers)).
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct TrustedIssuerRuleItem {
+  /// The issuer's id on the auth api (the Core config's `id`, or a
+  /// stored issuer's `issuer_id`): what an onboarding key's
+  /// `issuer_id` names.
+  pub issuer_id: String,
+  /// The issuer's display name.
+  pub issuer_name: String,
+  /// Whether the issuer takes tokens.
+  pub issuer_enabled: bool,
+  /// The rule's id: what an onboarding key's `rule_id` names.
+  pub rule_id: String,
+  /// The rule's display name.
+  pub rule_name: String,
+  /// Whether the rule takes tokens.
+  pub rule_enabled: bool,
+  /// The onboarding key bound to the rule, if any (one per rule).
+  #[serde(default)]
+  pub onboarding_key_id: Option<OnboardingKeyId>,
+  /// That key's name.
+  #[serde(default)]
+  pub onboarding_key_name: Option<String>,
 }

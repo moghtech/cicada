@@ -358,6 +358,7 @@ pub(super) async fn signing_keys_suite() {
       groups: Vec::new(),
       cidr_whitelist: Vec::new(),
       key_max_age_secs: 0,
+      delete_after_disconnect_secs: 0,
     },
   )
   .await
@@ -422,12 +423,15 @@ pub(super) async fn signing_keys_suite() {
   let err = query::onboarding_key::create_onboarding_key(
     query::onboarding_key::CreateOnboardingKeyQuery {
       name: String::from("sigkey-onboarding"),
-      public_key: generated_public.clone(),
+      public_key: Some(generated_public.clone()),
       enabled: true,
       groups: None,
       expires_at: None,
       cidr_whitelist: Vec::new(),
       device_key_max_age_secs: 0,
+      device_delete_after_disconnect_secs: 0,
+      issuer_id: None,
+      rule_id: None,
     },
   )
   .await
@@ -1255,6 +1259,7 @@ async fn unusable_public_keys(user: &crate::db::records::UserRecord) {
       groups: Vec::new(),
       cidr_whitelist: Vec::new(),
       key_max_age_secs: 0,
+      delete_after_disconnect_secs: 0,
     },
   )
   .await

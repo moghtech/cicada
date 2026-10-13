@@ -102,6 +102,39 @@ pub const MIN_KEY_MAX_AGE_SECS: u64 = 60 * 60;
 /// arithmetic in range.
 pub const MAX_KEY_MAX_AGE_SECS: u64 = 100 * 365 * 24 * 60 * 60;
 
+/// The shortest nonzero `delete_after_disconnect_secs` (ten
+/// minutes): a healthy device cut off from Core is counted gone
+/// from its last frame, takes up to Core's liveness timeout to
+/// notice itself, then backs off between reconnection attempts up
+/// to `ws_reconnect_max_backoff_secs` (five minutes by default),
+/// and the sweep looks once a minute. Ten minutes covers that with
+/// room; an operator raising the device's backoff raises the window
+/// along.
+pub const MIN_DELETE_AFTER_DISCONNECT_SECS: u64 = 10 * 60;
+
+/// Validates a `delete_after_disconnect_secs` /
+/// `device_delete_after_disconnect_secs`: 0 (the device is kept) or
+/// [MIN_DELETE_AFTER_DISCONNECT_SECS] ..= [MAX_KEY_MAX_AGE_SECS],
+/// 400 otherwise.
+pub fn validate_delete_after_disconnect(
+  secs: u64,
+) -> mogh_error::Result<i64> {
+  if secs != 0
+    && !(MIN_DELETE_AFTER_DISCONNECT_SECS..=MAX_KEY_MAX_AGE_SECS)
+      .contains(&secs)
+  {
+    return Err(
+      anyhow!(
+        "Invalid delete after disconnect {secs}s: 0 (the device is \
+        kept), or {MIN_DELETE_AFTER_DISCONNECT_SECS}s (ten minutes) \
+        up to {MAX_KEY_MAX_AGE_SECS}s (100 years)"
+      )
+      .status_code(StatusCode::BAD_REQUEST),
+    );
+  }
+  Ok(secs as i64)
+}
+
 /// Validates a `key_max_age_secs` / `device_key_max_age_secs`: 0
 /// (never expires) or [MIN_KEY_MAX_AGE_SECS] ..=
 /// [MAX_KEY_MAX_AGE_SECS], 400 otherwise.
@@ -453,6 +486,9 @@ pub async fn create_device(
     groups,
     cidr_whitelist,
     key_max_age_secs => validate_key_max_age(body.key_max_age_secs)?,
+    delete_after_disconnect_secs => validate_delete_after_disconnect(
+      body.delete_after_disconnect_secs,
+    )?,
   });
   let row = insert
     .fetch_created(&mut *tx)
@@ -490,6 +526,10 @@ pub async fn update_device(
     .key_max_age_secs
     .map(validate_key_max_age)
     .transpose()?;
+  let delete_after_disconnect_secs = body
+    .delete_after_disconnect_secs
+    .map(validate_delete_after_disconnect)
+    .transpose()?;
   // The keys' expiry counts from the last max age change (see
   // key_expires_sql), a change of value: the same value sent again
   // (Terraform re-sends every field on an update) must not move it.
@@ -511,6 +551,7 @@ pub async fn update_device(
     groups,
     cidr_whitelist,
     key_max_age_secs => key_max_age_secs,
+    delete_after_disconnect_secs => delete_after_disconnect_secs,
   });
   update
     .fetch_updated(id, &mut *tx)
@@ -699,6 +740,81 @@ pub async fn recover_device(
       .await?
       .context("Failed to read back the recovered device")?,
   )
+}
+
+/// An ephemeral device due for deletion, see
+/// [devices_due_for_deletion].
+pub struct DueDevice {
+  pub id: DeviceId,
+  pub name: String,
+  /// Since when the device has been gone, as counted.
+  pub absent_since: chrono::DateTime<chrono::Utc>,
+}
+
+/// The condition of a device due for deletion, over `$1` = this
+/// Core's start: ephemeral (`delete_after_disconnect_secs` set),
+/// enabled (a disabled device is an admin's hold, kept until the
+/// admin says otherwise), and gone for longer than its window,
+/// counted from the later of its last sign of life (`last_seen_at`,
+/// its creation before any) and Core's start, so the devices
+/// reconnecting after an outage of Core's own get their whole window
+/// again.
+const DUE_SQL: &str = "delete_after_disconnect_secs > 0 AND enabled
+       AND GREATEST(COALESCE(last_seen_at, created_at), $1)
+         + make_interval(secs => delete_after_disconnect_secs::double precision)
+         <= now()";
+
+/// The devices due for deletion as of `started_at` ([DUE_SQL]).
+/// Connected devices are the caller's to leave out (the registry
+/// knows them: their `last_seen_at` is flushed every so often
+/// only), and the delete checks again ([delete_device_if_due]).
+pub async fn devices_due_for_deletion(
+  started_at: chrono::DateTime<chrono::Utc>,
+) -> mogh_error::Result<Vec<DueDevice>> {
+  query_dyn(format!(
+    "SELECT id, name,
+       GREATEST(COALESCE(last_seen_at, created_at), $1) AS absent_since
+     FROM devices
+     WHERE {DUE_SQL}
+     ORDER BY absent_since, id"
+  ))
+  .bind(started_at)
+  .fetch_all(pool())
+  .await
+  .context("Failed to query the devices due for deletion")?
+  .iter()
+  .map(|row| {
+    Ok(DueDevice {
+      id: super::super::row::get_id::<DeviceId>(row, "id")?,
+      name: row.try_get("name")?,
+      absent_since: row.try_get("absent_since")?,
+    })
+  })
+  .collect()
+}
+
+/// Deletes the device if it is still due ([DUE_SQL]) in the same
+/// statement: one which connected since it was listed (its
+/// `last_seen_at` is written at connect) stays, None. The caller
+/// kicks any session it has all the same.
+pub async fn delete_device_if_due(
+  id: &DeviceId,
+  started_at: chrono::DateTime<chrono::Utc>,
+) -> mogh_error::Result<Option<DeviceRecord>> {
+  query_dyn(format!(
+    "WITH d AS (
+       DELETE FROM devices WHERE id = $2 AND {DUE_SQL} RETURNING *
+     )
+     SELECT d.*, {PUBLIC_KEYS_COL} FROM d"
+  ))
+  .bind(started_at)
+  .bind(parse_id::<DeviceId>(&id.0)?)
+  .fetch_optional(pool())
+  .await
+  .context("Failed to delete the device due")?
+  .as_ref()
+  .map(device_record)
+  .transpose()
 }
 
 pub async fn delete_device(

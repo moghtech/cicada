@@ -610,6 +610,7 @@ pub(super) async fn resolver_guards_suite() {
       groups: Vec::new(),
       cidr_whitelist: Vec::new(),
       key_max_age_secs: 0,
+      delete_after_disconnect_secs: 0,
     },
   )
   .await
@@ -646,6 +647,7 @@ pub(super) async fn resolver_guards_suite() {
       groups: None,
       cidr_whitelist: None,
       key_max_age_secs: None,
+      delete_after_disconnect_secs: None,
     }
     .resolve(&wargs(client))
     .await
@@ -968,12 +970,15 @@ pub(super) async fn resolver_guards_suite() {
     query::onboarding_key::create_onboarding_key(
       query::onboarding_key::CreateOnboardingKeyQuery {
         name: String::from("guard-onboarding-key"),
-        public_key: String::from("guard-onboarding-key-pk"),
+        public_key: Some(String::from("guard-onboarding-key-pk")),
         enabled: true,
         expires_at: None,
         groups: Some(vec![String::from("guard-group")]),
         cidr_whitelist: Vec::new(),
         device_key_max_age_secs: 0,
+        device_delete_after_disconnect_secs: 0,
+        issuer_id: None,
+        rule_id: None,
       },
     )
     .await
@@ -1065,6 +1070,7 @@ pub(super) async fn resolver_guards_suite() {
       groups: Vec::new(),
       cidr_whitelist: Vec::new(),
       key_max_age_secs: 0,
+      delete_after_disconnect_secs: 0,
     },
   ))
   .await

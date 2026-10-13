@@ -104,7 +104,7 @@ pub(super) fn loader_env(
 /// and the path, uppercased (`logging.level` is
 /// `CICADA_LOGGING_LEVEL`). Listed rather than derived from the
 /// config type, which doesn't serialize.
-const FIELDS: [&str; 41] = [
+const FIELDS: [&str; 42] = [
   "core_address",
   "core_tls_insecure_skip_verify",
   "core_connect_timeout_secs",
@@ -116,6 +116,7 @@ const FIELDS: [&str; 41] = [
   "hook_debounce_ms",
   "private_key",
   "onboarding_key",
+  "onboarding_token",
   "recovery_key",
   "device_name",
   "device_cidr_whitelist",
@@ -171,8 +172,10 @@ pub(super) fn periphery_env_source() -> EnvSource {
     // `CICADA_PRIVATE_KEY_FILE` names the key file itself, the same
     // as `CICADA_PRIVATE_KEY=file:<path>`: the key is generated there
     // when missing and rewritten there by key rotation, which a key
-    // read in from the file could not be.
-    .file_spec(["CICADA_PRIVATE_KEY"])
+    // read in from the file could not be. `CICADA_ONBOARDING_TOKEN_FILE`
+    // the same: the token is read from the file at every onboarding,
+    // its platform rotating it.
+    .file_spec(["CICADA_PRIVATE_KEY", "CICADA_ONBOARDING_TOKEN"])
 }
 
 #[cfg(test)]
@@ -263,6 +266,7 @@ mod tests {
     "CICADA_HOOK_DEBOUNCE_MS" = "750" => |c| c.hook_debounce_ms == 750;
     "CICADA_PRIVATE_KEY" = "file:/env/keys/device.key" => |c| c.private_key == "file:/env/keys/device.key";
     "CICADA_ONBOARDING_KEY" = "O_env_O" => |c| c.onboarding_key.as_deref() == Some("O_env_O");
+    "CICADA_ONBOARDING_TOKEN" = "eyJ.env.token" => |c| c.onboarding_token.as_deref() == Some("eyJ.env.token");
     "CICADA_RECOVERY_KEY" = "R_env_R" => |c| c.recovery_key.as_deref() == Some("R_env_R");
     "CICADA_DEVICE_NAME" = "env-device" => |c| c.device_name == "env-device";
     "CICADA_DEVICE_CIDR_WHITELIST" = " 192.168.0.1 , ,10.1.0.0/16" => |c| c.device_cidr_whitelist == ["192.168.0.1", "10.1.0.0/16"];
@@ -319,9 +323,11 @@ mod tests {
   fn check_files(rows: &[Row], dir: &TestDir) {
     for (index, Row { var, value, check }) in rows.iter().enumerate()
     {
-      // The key file variable names the key file: see
+      // The key file and token file variables name the file: see
       // the_private_key_file_variable_names_the_key_file.
-      if *var == "CICADA_PRIVATE_KEY" {
+      if *var == "CICADA_PRIVATE_KEY"
+        || *var == "CICADA_ONBOARDING_TOKEN"
+      {
         continue;
       }
       // Docker secrets end in a newline: the contents are trimmed.
@@ -394,6 +400,18 @@ mod tests {
     assert_eq!(
       config.onboarding_key.as_deref(),
       Some("O_from_file_O")
+    );
+    // The onboarding token file is named too, never read in: the
+    // platform rotates the token, and it is read at onboarding.
+    let token = dir.0.join("token").display().to_string();
+    let config = load(&[
+      ("CICADA_ONBOARDING_TOKEN", "inline-token"),
+      ("CICADA_ONBOARDING_TOKEN_FILE", &token),
+    ])
+    .unwrap();
+    assert_eq!(
+      config.onboarding_token.as_deref(),
+      Some(format!("file:{token}").as_str())
     );
     let config = load(&[
       ("CICADA_PRIVATE_KEY", "inline-private-key"),

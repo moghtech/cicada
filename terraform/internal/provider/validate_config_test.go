@@ -107,6 +107,23 @@ func TestTrustedIssuerValidateConfig(t *testing.T) {
 	})
 }
 
+// TestOnboardingKeyValidateConfig checks the binding rules at plan
+// time, before a partial change could plan a replacement: both of
+// `issuer_id` / `rule_id` or neither, and no `private_key` with them.
+func TestOnboardingKeyValidateConfig(t *testing.T) {
+	base := map[string]tftypes.Value{"name": tfString("pods")}
+	runValidateConfig(t, &onboardingKeyResource{}, []validateCase{
+		{"key pair", base, true},
+		{"key pair with a key", merge(base, map[string]tftypes.Value{"private_key": tfString(testSigningKey)}), true},
+		{"bound", merge(base, map[string]tftypes.Value{"issuer_id": tfString("k8s"), "rule_id": tfString("periphery")}), true},
+		{"issuer only", merge(base, map[string]tftypes.Value{"issuer_id": tfString("k8s")}), false},
+		{"rule only", merge(base, map[string]tftypes.Value{"rule_id": tfString("periphery")}), false},
+		{"bound with a key", merge(base, map[string]tftypes.Value{"issuer_id": tfString("k8s"), "rule_id": tfString("periphery"), "private_key": tfString(testSigningKey)}), false},
+		{"bound to an issuer of the same apply", merge(base, map[string]tftypes.Value{"issuer_id": tfUnknownString(), "rule_id": tfUnknownString()}), true},
+		{"unknown issuer without a rule", merge(base, map[string]tftypes.Value{"issuer_id": tfUnknownString()}), false},
+	})
+}
+
 // TestLoginProviderValidateConfig checks the kind-dependent rules at
 // plan time, on configs that omit the defaulted attributes: an
 // omitted `enabled` is the default `true`, so an OAuth provider

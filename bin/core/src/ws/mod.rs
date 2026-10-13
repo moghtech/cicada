@@ -1481,6 +1481,7 @@ mod tests {
       created_at: now,
       updated_at: now,
       key_max_age_secs: 0,
+      delete_after_disconnect_secs: 0,
     }
   }
 
@@ -1601,6 +1602,7 @@ mod tests {
               created_at: now,
               updated_at: now,
               key_max_age_secs: 0,
+              delete_after_disconnect_secs: 0,
             };
             let conn = DeviceConnection::new(
               device,

@@ -255,6 +255,7 @@ pub(crate) enum ReadRequest {
 
   // ==== TRUSTED ISSUER ====
   ListTrustedIssuers(ListTrustedIssuers),
+  ListTrustedIssuerRules(ListTrustedIssuerRules),
 
   // ==== ENCRYPTION KEY ====
   ListEncryptionKeys(ListEncryptionKeys),
@@ -349,6 +350,7 @@ impl ReadRequest {
       | GetKeyProvider(_)
       | ListLoginProviders(_)
       | ListTrustedIssuers(_)
+      | ListTrustedIssuerRules(_)
       | ListEncryptionKeys(_)
       | ListArchivedEncryptionKeys(_)
       | GetEncryptionKey(_)
@@ -510,6 +512,7 @@ impl ReadRequest {
       | GetKeyProvider(_)
       | ListLoginProviders(_)
       | ListTrustedIssuers(_)
+      | ListTrustedIssuerRules(_)
       | GetEncryptionKey(_)
       | GetEncryptionKeyUsage(_)
       | WrapKey(_)

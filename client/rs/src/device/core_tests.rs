@@ -91,6 +91,9 @@ struct State {
   recovery_key: Option<String>,
   /// The public key of an onboarding key.
   onboarding_key: Option<String>,
+  /// The platform token an onboarding key bound to a trusted
+  /// issuer rule accepts, as Core would verify it.
+  onboarding_token: Option<String>,
   /// Core's clock is this far from the device's.
   clock_offset_ms: i64,
   /// The websocket upgrade is refused (401) before it is looked at,
@@ -200,15 +203,29 @@ impl<const N: usize> AuthImpl for Core<N> {
         anyhow!("Invalid client credentials")
           .status_code(StatusCode::UNAUTHORIZED)
       };
-      let RequestAuthentication::PublicKey(signer) = auth else {
-        return Err(invalid());
-      };
       let client_type = req
         .headers()
         .get(API_TYPE_HEADER)
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default()
         .to_string();
+      let signer = match auth {
+        RequestAuthentication::PublicKey(signer) => signer,
+        // A platform token presented for onboarding, as Core takes
+        // one: the onboarding key bound to the rule accepting it.
+        RequestAuthentication::Jwt(token)
+          if client_type == "OnboardingKey" =>
+        {
+          if state::<N>().onboarding_token.as_deref()
+            != Some(token.as_str())
+          {
+            return Err(invalid());
+          }
+          req.extensions_mut().insert(Who::OnboardingKey);
+          return Ok(req);
+        }
+        _ => return Err(invalid()),
+      };
       let who = {
         let state = state::<N>();
         match client_type.as_str() {
@@ -282,6 +299,7 @@ fn device_record(keys: &[String]) -> String {
     cidr_whitelist: Vec::new(),
     created_at: now,
     updated_at: now,
+    delete_after_disconnect_secs: 0,
   })
   .unwrap()
 }
@@ -607,6 +625,29 @@ fn new_device(
   onboarding_key: Option<&str>,
 ) -> (Arc<Device>, std::path::PathBuf) {
   start(temp_key_path(name), address, recovery_key, onboarding_key)
+}
+
+/// A device onboarding with a platform token (`token` as
+/// configured: the token, or `file:<path>`).
+fn device_with_token(
+  name: &str,
+  address: &str,
+  token: &str,
+) -> (Arc<Device>, std::path::PathBuf) {
+  let key = temp_key_path(name);
+  generate().private.write_pem_sync(&key).unwrap();
+  let device = Device::new(
+    DeviceConfig {
+      core_address: address.to_string(),
+      private_key: format!("file:{}", key.display()),
+      onboarding_token: Some(token.to_string()),
+      device_name: "test-device".into(),
+      ..DeviceConfig::default()
+    },
+    Shutdown::new(),
+  )
+  .unwrap();
+  (Arc::new(device), key)
 }
 
 /// A start of the device on the key file at `key`.
@@ -3208,4 +3249,57 @@ fn a_core_which_does_not_acknowledge_is_told_once() {
   );
   assert_eq!(state::<N>().hellos, ["Hello 1 1"]);
   assert_eq!(*hooks.0.lock().unwrap(), [mounts]);
+}
+
+/// A device onboarding with a platform token presents it as a
+/// bearer typed as the onboarding key it stands for, and Core takes
+/// the device as it takes one signed with a key pair. A refused
+/// token stands like a refused key (the attempt is made again after
+/// the backoff), and the token is read from its file at each
+/// attempt: one the platform rotated meanwhile is the one sent,
+/// without a restart.
+#[test]
+fn a_platform_token_onboards_a_device_core_does_not_know() {
+  const N: usize = 63;
+  let address = serve::<N>(None);
+  let token_file = temp_key_path("token-onboarding-token");
+  std::fs::write(&token_file, "stale-token\n").unwrap();
+  state::<N>().onboarding_token = Some("fresh-token".into());
+  let (device, _) = device_with_token(
+    "token-onboarding",
+    &address,
+    &format!("file:{}", token_file.display()),
+  );
+
+  // The stale token is refused as a bad credential...
+  supervise_until::<N>(
+    &device,
+    |requests| {
+      requests
+        .iter()
+        .any(|request| request == "OnboardingKey CreateDevice 401")
+    },
+    Duration::ZERO,
+  );
+  assert!(device.access_refused() && device.refusal_stands());
+  // ...the platform writes the fresh one, which the next attempt
+  // (once the refusal stood its time) reads and Core takes.
+  std::fs::write(&token_file, "fresh-token\n").unwrap();
+  device.forget_standing();
+  supervise_until::<N>(
+    &device,
+    |requests| {
+      requests
+        .iter()
+        .any(|request| request == "Device GET /ws 101")
+    },
+    Duration::ZERO,
+  );
+  let requests = requests::<N>();
+  assert!(
+    requests
+      .contains(&String::from("OnboardingKey CreateDevice 200")),
+    "{requests:?}"
+  );
+  assert!(!device.access_refused() && !device.refusal_stands());
 }

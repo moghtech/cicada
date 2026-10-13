@@ -614,6 +614,13 @@ impl Device {
     self.access.asked.load(Ordering::SeqCst)
   }
 
+  /// As if what Core answered a moment ago had stood its time: the
+  /// next attempt asks again, without the wait.
+  #[cfg(test)]
+  pub(crate) fn forget_standing(&self) {
+    *self.standing_lock() = None;
+  }
+
   /// An attempt to regain access is under way, for as long as the
   /// tests hold on to this.
   #[cfg(test)]

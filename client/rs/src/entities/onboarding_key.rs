@@ -11,9 +11,21 @@ pub struct OnboardingKeyRecord {
   pub id: OnboardingKeyId,
   /// The name of the onboarding key
   pub name: String,
-  /// The onboarding public key.
-  /// This is used to authenticate onboarding requests.
+  /// The onboarding public key, which onboarding requests signed
+  /// with the key pair are verified with. Empty for a key bound to
+  /// a trusted issuer rule (`issuer_id` / `rule_id`), which is
+  /// presented with a platform token instead.
   pub public_key: String,
+  /// For a key bound to a trusted issuer rule: the id of the
+  /// trusted issuer (the Core config's, or a stored issuer's) whose
+  /// rule `rule_id` a platform token has to be verified by and
+  /// match to onboard with this key. Empty for a key pair.
+  #[serde(default)]
+  pub issuer_id: String,
+  /// The id of the rule of `issuer_id`, see there. Empty for a key
+  /// pair.
+  #[serde(default)]
+  pub rule_id: String,
   /// Whether onboarding key is enabled.
   /// Disabled onboarding keys cannot onboard devices.
   pub enabled: bool,
@@ -25,6 +37,11 @@ pub struct OnboardingKeyRecord {
   /// 0: their keys never expire.
   #[serde(default)]
   pub device_key_max_age_secs: U64,
+  /// Devices which onboard using this key get this
+  /// [delete_after_disconnect_secs](crate::entities::device::DeviceRecord::delete_after_disconnect_secs).
+  /// 0: they are kept however long they are gone.
+  #[serde(default)]
+  pub device_delete_after_disconnect_secs: U64,
   /// Expiry timestamp, or null for no expiry.
   #[cfg_attr(feature = "utoipa", schema(value_type = Option<String>))]
   pub expires_at: Option<Iso8601Timestamp>,

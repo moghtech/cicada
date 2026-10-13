@@ -1444,6 +1444,34 @@ func (v keyMaxAge) ValidateInt64(ctx context.Context, req validator.Int64Request
 	}
 }
 
+// The bounds of a `delete_after_disconnect_secs` /
+// `device_delete_after_disconnect_secs`, as Core validates it: 0 (the
+// device is kept) or ten minutes (past a healthy device's longest
+// reconnect gap) up to 100 years.
+const minDeleteAfterDisconnectSecs = 10 * 60
+
+type deleteAfterDisconnect struct{}
+
+func (deleteAfterDisconnect) Description(context.Context) string {
+	return fmt.Sprintf("must be 0 (the device is kept) or between %d (ten minutes) and %d (100 years)",
+		minDeleteAfterDisconnectSecs, maxKeyMaxAgeSecs)
+}
+
+func (v deleteAfterDisconnect) MarkdownDescription(ctx context.Context) string {
+	return v.Description(ctx)
+}
+
+func (v deleteAfterDisconnect) ValidateInt64(ctx context.Context, req validator.Int64Request, res *validator.Int64Response) {
+	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
+		return
+	}
+	secs := req.ConfigValue.ValueInt64()
+	if secs != 0 && (secs < minDeleteAfterDisconnectSecs || secs > maxKeyMaxAgeSecs) {
+		res.Diagnostics.AddAttributeError(req.Path, "Invalid delete after disconnect",
+			fmt.Sprintf("%d: %s.", secs, v.Description(ctx)))
+	}
+}
+
 // maxPerm is the largest permission Core takes for a node (a `perm`, a
 // folder's `permissions` entry): the permission bits with the setuid,
 // setgid and sticky bits. Nothing above is a file mode, so Core

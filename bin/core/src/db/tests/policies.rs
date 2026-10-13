@@ -124,6 +124,7 @@ pub(super) async fn permissions_suite() {
     updated_at: chrono::Utc::now(),
     cidr_whitelist: Vec::new(),
     key_max_age_secs: 0,
+    delete_after_disconnect_secs: 0,
   });
 
   let fs_a = filesystem("perm-fs-a").await;
@@ -1410,6 +1411,7 @@ pub(super) async fn implied_access_suite() {
       updated_at: chrono::Utc::now(),
       cidr_whitelist: Vec::new(),
       key_max_age_secs: 0,
+      delete_after_disconnect_secs: 0,
     })
   };
   let reads_env = async |client: &Client, env: &EnvironmentId| {

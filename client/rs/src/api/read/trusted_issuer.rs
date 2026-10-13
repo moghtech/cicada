@@ -4,7 +4,9 @@ use typeshare::typeshare;
 
 use crate::{
   api::read::CicadaReadRequest,
-  entities::trusted_issuer::TrustedIssuerRecord,
+  entities::trusted_issuer::{
+    TrustedIssuerRecord, TrustedIssuerRuleItem,
+  },
 };
 
 //
@@ -44,3 +46,38 @@ pub struct ListTrustedIssuers {}
 /// Response for [ListTrustedIssuers].
 #[typeshare]
 pub type ListTrustedIssuersResponse = Vec<TrustedIssuerRecord>;
+
+//
+
+#[cfg(feature = "utoipa")]
+#[utoipa::path(
+  post,
+  path = "/read/ListTrustedIssuerRules",
+  description = "List the rules of every trusted issuer by id and name, for binding onboarding keys.",
+  request_body(content = ListTrustedIssuerRules),
+  responses(
+    (status = 200, description = "The rules, issuers in the order the auth api lists them (the Core config's first)", body = [TrustedIssuerRuleItem]),
+    (status = 403, description = "Admin only", body = mogh_error::Serror),
+    (status = 500, description = "Request failed", body = mogh_error::Serror)
+  ),
+)]
+pub fn list_trusted_issuer_rules() {}
+
+/// List the rules of every trusted issuer in force (the Core
+/// config's and the stored ones) by id and name, with the onboarding
+/// key bound to each if any: what an admin binding an onboarding key
+/// to a rule picks from. Admin only (403 otherwise), unlike the
+/// issuers' configuration, which stays super admin only
+/// ([ListTrustedIssuers]): ids, names and status say nothing of
+/// what a rule accepts. Response: [ListTrustedIssuerRulesResponse].
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[empty_traits(CicadaReadRequest)]
+#[response(ListTrustedIssuerRulesResponse)]
+#[error(mogh_error::Error)]
+pub struct ListTrustedIssuerRules {}
+
+/// Response for [ListTrustedIssuerRules].
+#[typeshare]
+pub type ListTrustedIssuerRulesResponse = Vec<TrustedIssuerRuleItem>;

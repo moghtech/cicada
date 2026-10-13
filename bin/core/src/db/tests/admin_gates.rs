@@ -113,6 +113,7 @@ fn gate(method: WriteRequestMethod) -> Gate {
       groups: vec![name("group")],
       cidr_whitelist: Vec::new(),
       key_max_age_secs: 0,
+      delete_after_disconnect_secs: 0,
     })),
     M::UpdateDevice => Admin(R::UpdateDevice(UpdateDevice {
       id: device(),
@@ -122,6 +123,7 @@ fn gate(method: WriteRequestMethod) -> Gate {
       groups: Some(vec![name("group")]),
       cidr_whitelist: None,
       key_max_age_secs: None,
+      delete_after_disconnect_secs: None,
     })),
     M::DeleteDevice => {
       Admin(R::DeleteDevice(DeleteDevice { id: device() }))
@@ -150,6 +152,9 @@ fn gate(method: WriteRequestMethod) -> Gate {
         device_key_max_age_secs: 0,
         groups: Some(vec![name("group")]),
         cidr_whitelist: None,
+        device_delete_after_disconnect_secs: 0,
+        issuer_id: None,
+        rule_id: None,
       }))
     }
     M::UpdateOnboardingKey => {
@@ -161,6 +166,9 @@ fn gate(method: WriteRequestMethod) -> Gate {
         groups: None,
         cidr_whitelist: None,
         device_key_max_age_secs: None,
+        device_delete_after_disconnect_secs: None,
+        issuer_id: None,
+        rule_id: None,
       }))
     }
     M::DeleteOnboardingKey => {
@@ -727,6 +735,7 @@ pub(super) async fn admin_gate_suite() {
       groups: vec![String::from("admin-gate-group")],
       cidr_whitelist: Vec::new(),
       key_max_age_secs: 0,
+      delete_after_disconnect_secs: 0,
     })
     .await
     .unwrap(),

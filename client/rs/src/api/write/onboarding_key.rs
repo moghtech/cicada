@@ -67,6 +67,26 @@ pub struct CreateOnboardingKey {
   /// or at least 3600.
   #[serde(default)]
   pub device_key_max_age_secs: U64,
+  /// Devices which onboard using this key get this
+  /// `delete_after_disconnect_secs`, see
+  /// [DeviceRecord::delete_after_disconnect_secs](crate::entities::device::DeviceRecord::delete_after_disconnect_secs):
+  /// 0 (they are kept, the default) or at least 600.
+  #[serde(default)]
+  pub device_delete_after_disconnect_secs: U64,
+  /// Bind the key to a trusted issuer rule instead of a key pair:
+  /// the id of the trusted issuer (the Core config's, or a stored
+  /// one's) and, in `rule_id`, of the rule of it. Devices then
+  /// onboard by presenting a platform token the rule accepts (a
+  /// Kubernetes service account token, say) as `Authorization:
+  /// Bearer` with `X-API-TYPE: OnboardingKey`, and the response
+  /// carries no private key. Both of `issuer_id` and `rule_id` or
+  /// neither (400), the rule has to exist (400), one key per rule
+  /// (409), and no `private_key` with them (400).
+  #[serde(default)]
+  pub issuer_id: Option<String>,
+  /// The id of the rule of `issuer_id`, see there.
+  #[serde(default)]
+  pub rule_id: Option<String>,
   /// Devices which onboard using this key will automatically
   /// get these groups. Stored trimmed, without empty or repeated
   /// groups.
@@ -83,6 +103,9 @@ crate::redact::debug_redacting!(CreateOnboardingKey {
   enabled,
   expires,
   device_key_max_age_secs,
+  device_delete_after_disconnect_secs,
+  issuer_id,
+  rule_id,
   groups,
   cidr_whitelist,
 });
@@ -167,6 +190,20 @@ pub struct UpdateOnboardingKey {
   /// Devices already onboarded keep theirs.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub device_key_max_age_secs: Option<U64>,
+  /// Devices which onboard using this key from now on get this
+  /// `delete_after_disconnect_secs`: 0 (kept) or at least 600.
+  /// Devices already onboarded keep theirs.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub device_delete_after_disconnect_secs: Option<U64>,
+  /// For a key bound to a trusted issuer rule: bind it to another
+  /// issuer (and / or `rule_id`), which has to exist (400). Refused
+  /// on a key pair (400). Like a new public key, needs a recent
+  /// login from a session.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub issuer_id: Option<String>,
+  /// The rule of `issuer_id` (or of the issuer kept), see there.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub rule_id: Option<String>,
 }
 
 /// Response for [UpdateOnboardingKey].

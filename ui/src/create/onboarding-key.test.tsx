@@ -45,6 +45,28 @@ const DRAFT_KEY = draftStorageKey(
 beforeAll(installDomShims);
 afterEach(() => vi.clearAllMocks());
 
+/** The rules of the issuers in force, as `ListTrustedIssuerRules`
+ * lists them for admins. */
+const RULES = [
+  {
+    issuer_id: "k8s",
+    issuer_name: "Kubernetes",
+    issuer_enabled: true,
+    rule_id: "periphery",
+    rule_name: "Periphery pods",
+    rule_enabled: true,
+  },
+  {
+    issuer_id: "k8s",
+    issuer_name: "Kubernetes",
+    issuer_enabled: true,
+    rule_id: "workers",
+    rule_name: "Workers",
+    rule_enabled: true,
+    onboarding_key_id: "ok9",
+    onboarding_key_name: "worker-pods",
+  },
+];
 async function openForm() {
   mocks.read.mockImplementation(async (type) => {
     switch (type) {
@@ -52,6 +74,8 @@ async function openForm() {
         return { title: "Cicada" };
       case "ListGroups":
         return [];
+      case "ListTrustedIssuerRules":
+        return RULES;
       default:
         throw new Error(`unexpected read ${type}`);
     }
@@ -72,6 +96,13 @@ const submit = () =>
 
 const privateKeyInput = () =>
   screen.getByLabelText(/^Pre-existing Key/) as HTMLInputElement;
+
+/** A select's visible input by its label (its hidden input shares
+ * the label). */
+const selectInput = (label: string) =>
+  screen
+    .getAllByLabelText(label)
+    .find((input) => input.getAttribute("type") !== "hidden")!;
 
 describe("CreateOnboardingKey pre-existing key", () => {
   it.each([
@@ -217,8 +248,12 @@ describe("CreateOnboardingKey draft", () => {
           name: "fleet",
           expires: "1 day",
           device_key_max_age_secs: "0",
+          device_delete_after_disconnect_secs: "0",
           groups: [],
           cidr_whitelist: [],
+          credential: "key",
+          issuer_id: "",
+          rule_id: "",
           private_key: "",
         }),
       );
@@ -257,5 +292,82 @@ describe("CreateOnboardingKey draft", () => {
     fireEvent.click(screen.getByRole("button", { name: "Clear draft" }));
     expect(screen.getByLabelText("Name")).toHaveValue("");
     expect(localStorage.getItem(DRAFT_KEY)).toBeNull();
+  });
+});
+
+describe("CreateOnboardingKey bound to a trusted issuer rule", () => {
+  /** A draft of the bound kind, as the form persists one. */
+  const boundDraft = (over: Record<string, unknown>) =>
+    JSON.stringify({
+      name: "pods",
+      expires: "Never",
+      device_key_max_age_secs: "0",
+      device_delete_after_disconnect_secs: "600",
+      groups: [],
+      cidr_whitelist: [],
+      credential: "issuer",
+      issuer_id: "k8s",
+      rule_id: "periphery",
+      private_key: "",
+      ...over,
+    });
+  afterEach(() => localStorage.removeItem(DRAFT_KEY));
+
+  it("sends the issuer and rule ids, and no key", async () => {
+    localStorage.setItem(DRAFT_KEY, boundDraft({}));
+    await openForm();
+    // The rule selects in place of the key pair's input, showing the
+    // draft's pick by name.
+    await waitFor(() =>
+      expect(selectInput("Trusted issuer")).toHaveValue("Kubernetes (k8s)"),
+    );
+    expect(selectInput("Rule")).toHaveValue("Periphery pods (periphery)");
+    expect(
+      screen.queryByLabelText(/^Pre-existing Key/),
+    ).not.toBeInTheDocument();
+    fireEvent.click(submit());
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith(
+        "CreateOnboardingKey",
+        expect.objectContaining({
+          name: "fleet",
+          issuer_id: "k8s",
+          rule_id: "periphery",
+          device_delete_after_disconnect_secs: 600,
+          enabled: true,
+        }),
+      ),
+    );
+    const [, body] = mocks.write.mock.calls[0] as [
+      string,
+      { private_key?: string },
+    ];
+    expect(body.private_key).toBeUndefined();
+    // No key to reveal: the form just closes.
+    await waitFor(() =>
+      expect(screen.queryByLabelText("Name")).not.toBeInTheDocument(),
+    );
+  });
+
+  it("needs a rule", async () => {
+    localStorage.setItem(DRAFT_KEY, boundDraft({ rule_id: "" }));
+    await openForm();
+    fireEvent.submit(submit().closest("form")!);
+    expect(await screen.findByText("Pick a rule")).toBeVisible();
+    expect(mocks.write).not.toHaveBeenCalled();
+  });
+
+  it("offers no rule another key is bound to", async () => {
+    localStorage.setItem(DRAFT_KEY, boundDraft({ rule_id: "" }));
+    await openForm();
+    await waitFor(() => expect(selectInput("Rule")).toBeEnabled());
+    fireEvent.click(selectInput("Rule"));
+    const taken = await screen.findByRole("option", {
+      name: /Workers \(workers\) · bound to worker-pods/,
+    });
+    expect(taken).toHaveAttribute("aria-disabled", "true");
+    expect(
+      screen.getByRole("option", { name: "Periphery pods (periphery)" }),
+    ).not.toHaveAttribute("aria-disabled", "true");
   });
 });

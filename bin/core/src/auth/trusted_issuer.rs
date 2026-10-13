@@ -31,7 +31,10 @@ use mogh_auth_server::provider::workload::{
   sync_all_workload_users, validate_trusted_issuer,
 };
 use mogh_cache::LoadCache;
-use mogh_error::anyhow::Context as _;
+use mogh_error::{
+  AddStatusCodeError as _, StatusCode,
+  anyhow::{Context as _, anyhow},
+};
 
 use crate::{
   audit::AuditTarget,
@@ -67,6 +70,40 @@ pub async fn list_issuers() -> mogh_error::Result<Vec<TrustedIssuer>>
   CACHE
     .read_or_load(query::list_trusted_issuers, Vec::clone)
     .await
+}
+
+/// Refuses (400, naming what is missing) a trusted issuer rule
+/// which is not among the issuers in force, the Core config's and
+/// the stored ones as the auth server lists them: what an
+/// onboarding key is bound to. A disabled issuer or rule counts: the
+/// binding stands, the rule simply takes no token meanwhile.
+pub async fn ensure_rule(
+  issuer_id: &str,
+  rule_id: &str,
+) -> mogh_error::Result<()> {
+  let issuers =
+    mogh_auth_server::provider::workload::list_trusted_issuers(
+      &super::CicadaAuthImpl,
+    )
+    .await?;
+  let Some(issuer) = issuers
+    .iter()
+    .find(|resolved| resolved.issuer.id == issuer_id)
+  else {
+    return Err(
+      anyhow!("No trusted issuer has the id {issuer_id:?}")
+        .status_code(StatusCode::BAD_REQUEST),
+    );
+  };
+  if !issuer.issuer.rules.iter().any(|rule| rule.id == rule_id) {
+    return Err(
+      anyhow!(
+        "The trusted issuer {issuer_id:?} has no rule with the id {rule_id:?}"
+      )
+      .status_code(StatusCode::BAD_REQUEST),
+    );
+  }
+  Ok(())
 }
 
 /// The audit target of a workload's login through the issuer with

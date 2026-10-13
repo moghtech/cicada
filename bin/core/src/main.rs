@@ -23,6 +23,7 @@ mod config;
 mod db;
 mod encryption;
 mod env_file;
+mod ephemeral_devices;
 mod filesystem_providers;
 mod health;
 mod interpolate;
@@ -221,6 +222,14 @@ async fn app(handle: Handle<SocketAddr>) -> mogh_error::Result<()> {
     tokio::spawn(
       crate::ws::registry::flush_last_seen_loop().instrument(
         info_span!(parent: None, "DeviceLastSeenFlush"),
+      ),
+    );
+
+    // Delete the ephemeral devices gone past their window, every
+    // minute (see ephemeral_devices).
+    tokio::spawn(
+      crate::ephemeral_devices::sweep_loop().instrument(
+        info_span!(parent: None, "EphemeralDeviceSweep"),
       ),
     );
 

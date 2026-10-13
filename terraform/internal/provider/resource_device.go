@@ -36,8 +36,11 @@ type deviceModel struct {
 	Groups        types.Set    `tfsdk:"groups"`
 	CidrWhitelist types.Set    `tfsdk:"cidr_whitelist"`
 	KeyMaxAgeSecs types.Int64  `tfsdk:"key_max_age_secs"`
-	CreatedAt     types.String `tfsdk:"created_at"`
-	UpdatedAt     types.String `tfsdk:"updated_at"`
+	// DeleteAfterDisconnectSecs is how long the device may be gone
+	// before Core deletes it; 0 keeps it.
+	DeleteAfterDisconnectSecs types.Int64  `tfsdk:"delete_after_disconnect_secs"`
+	CreatedAt                 types.String `tfsdk:"created_at"`
+	UpdatedAt                 types.String `tfsdk:"updated_at"`
 }
 
 func (m *deviceModel) fromApi(ctx context.Context, d *client.Device, diags *diag.Diagnostics) {
@@ -48,6 +51,7 @@ func (m *deviceModel) fromApi(ctx context.Context, d *client.Device, diags *diag
 	m.Groups = stringSetValue(ctx, d.Groups, diags)
 	m.CidrWhitelist = stringSetValue(ctx, d.CidrWhitelist, diags)
 	m.KeyMaxAgeSecs = types.Int64Value(d.KeyMaxAgeSecs)
+	m.DeleteAfterDisconnectSecs = types.Int64Value(d.DeleteAfterDisconnectSecs)
 	m.CreatedAt = types.StringValue(d.CreatedAt)
 	m.UpdatedAt = types.StringValue(d.UpdatedAt)
 }
@@ -133,6 +137,17 @@ func (r *deviceResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 				Default:    int64default.StaticInt64(0),
 				Validators: []validator.Int64{keyMaxAge{}},
 			},
+			"delete_after_disconnect_secs": schema.Int64Attribute{
+				MarkdownDescription: "Ephemeral devices: how long the device may be gone (no websocket, no signed request) before Core deletes it, " +
+					"in seconds: `0` (default) keeps it, otherwise 600 (ten minutes, past a healthy device's longest reconnect gap) up to 3153600000 (100 years). " +
+					"Counted from the device's last sign of life or Core's own start, whichever is later; a disabled device is kept whatever its window. " +
+					"The device's keys go with it: one that comes back onboards anew. " +
+					"Meant for the pods of a cluster, each onboarded with a new key; Terraform then sees the deleted device as gone and recreates it on the next apply.",
+				Optional:   true,
+				Computed:   true,
+				Default:    int64default.StaticInt64(0),
+				Validators: []validator.Int64{deleteAfterDisconnect{}},
+			},
 			"created_at": createdAtAttr(),
 			"updated_at": updatedAtAttr(),
 		},
@@ -146,12 +161,13 @@ func (r *deviceResource) Create(ctx context.Context, req resource.CreateRequest,
 		return
 	}
 	body := map[string]any{
-		"name":             plan.Name.ValueString(),
-		"public_keys":      stringSetToSlice(ctx, plan.PublicKeys, &res.Diagnostics),
-		"enabled":          plan.Enabled.ValueBool(),
-		"groups":           stringSetToSlice(ctx, plan.Groups, &res.Diagnostics),
-		"cidr_whitelist":   stringSetToSlice(ctx, plan.CidrWhitelist, &res.Diagnostics),
-		"key_max_age_secs": plan.KeyMaxAgeSecs.ValueInt64(),
+		"name":                         plan.Name.ValueString(),
+		"public_keys":                  stringSetToSlice(ctx, plan.PublicKeys, &res.Diagnostics),
+		"enabled":                      plan.Enabled.ValueBool(),
+		"groups":                       stringSetToSlice(ctx, plan.Groups, &res.Diagnostics),
+		"cidr_whitelist":               stringSetToSlice(ctx, plan.CidrWhitelist, &res.Diagnostics),
+		"key_max_age_secs":             plan.KeyMaxAgeSecs.ValueInt64(),
+		"delete_after_disconnect_secs": plan.DeleteAfterDisconnectSecs.ValueInt64(),
 	}
 	if res.Diagnostics.HasError() {
 		return
@@ -187,12 +203,13 @@ func (r *deviceResource) Update(ctx context.Context, req resource.UpdateRequest,
 		return
 	}
 	body := map[string]any{
-		"id":               state.Id.ValueString(),
-		"name":             plan.Name.ValueString(),
-		"enabled":          plan.Enabled.ValueBool(),
-		"groups":           stringSetToSlice(ctx, plan.Groups, &res.Diagnostics),
-		"cidr_whitelist":   stringSetToSlice(ctx, plan.CidrWhitelist, &res.Diagnostics),
-		"key_max_age_secs": plan.KeyMaxAgeSecs.ValueInt64(),
+		"id":                           state.Id.ValueString(),
+		"name":                         plan.Name.ValueString(),
+		"enabled":                      plan.Enabled.ValueBool(),
+		"groups":                       stringSetToSlice(ctx, plan.Groups, &res.Diagnostics),
+		"cidr_whitelist":               stringSetToSlice(ctx, plan.CidrWhitelist, &res.Diagnostics),
+		"key_max_age_secs":             plan.KeyMaxAgeSecs.ValueInt64(),
+		"delete_after_disconnect_secs": plan.DeleteAfterDisconnectSecs.ValueInt64(),
 	}
 	// UpdateDevice replaces the whole key list, so it is sent only
 	// when the configuration changes it. A Periphery may rotate its

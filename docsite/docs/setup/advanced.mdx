@@ -266,6 +266,7 @@ Whoever holds a valid token of a user can log in as them. Only enable token exch
 Machines should not have to hold long-lived API keys when their platform can vouch for them.
 A CI job (GitHub Actions, GitLab) or a Kubernetes service account gets a signed token from its platform, and exchanges it at the same `POST /auth/token` endpoint for a short-lived Cicada token.
 A **trusted issuer** names the platform and the audience, and its **rules** decide which tokens are accepted and what they may do.
+The same tokens onboard devices: an [onboarding key bound to a rule](./connect-devices.mdx#onboard-with-a-platform-token) lets a pod or a job register its Periphery with the token it already holds.
 
 ```mermaid
 sequenceDiagram

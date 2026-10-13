@@ -910,6 +910,7 @@ pub(super) async fn workload_credentials_suite() {
     groups: Vec::new(),
     cidr_whitelist: Vec::new(),
     key_max_age_secs: 0,
+    delete_after_disconnect_secs: 0,
   })
   .await
   .unwrap();
@@ -930,6 +931,9 @@ pub(super) async fn workload_credentials_suite() {
       device_key_max_age_secs: 0,
       groups: None,
       cidr_whitelist: None,
+      device_delete_after_disconnect_secs: 0,
+      issuer_id: None,
+      rule_id: None,
     }
     .resolve(&workload)
     .await
@@ -954,6 +958,7 @@ pub(super) async fn workload_credentials_suite() {
       groups: Vec::new(),
       cidr_whitelist: Vec::new(),
       key_max_age_secs: 0,
+      delete_after_disconnect_secs: 0,
     }
     .resolve(&workload)
     .await
@@ -968,6 +973,7 @@ pub(super) async fn workload_credentials_suite() {
     groups: None,
     cidr_whitelist: None,
     key_max_age_secs: None,
+    delete_after_disconnect_secs: None,
   };
   forbidden(
     update(Some(vec![test_public_key("wl-cred-own-key")]))

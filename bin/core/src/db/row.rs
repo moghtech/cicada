@@ -383,6 +383,9 @@ pub fn device_record(r: &PgRow) -> mogh_error::Result<DeviceRecord> {
       )?
       .0,
     key_max_age_secs: r.try_get::<i64, _>("key_max_age_secs")? as u64,
+    delete_after_disconnect_secs: r
+      .try_get::<i64, _>("delete_after_disconnect_secs")?
+      as u64,
     enabled: r.try_get("enabled")?,
     groups: r.try_get("groups")?,
     // Live-connection state overlaid by the read api
@@ -404,11 +407,23 @@ pub fn onboarding_key_record(
   Ok(OnboardingKeyRecord {
     id: get_id::<OnboardingKeyId>(r, "id")?,
     name: r.try_get("name")?,
-    public_key: r.try_get("public_key")?,
+    // NULL (a key bound to a trusted issuer rule) reads as empty.
+    public_key: r
+      .try_get::<Option<String>, _>("public_key")?
+      .unwrap_or_default(),
+    issuer_id: r
+      .try_get::<Option<String>, _>("issuer_id")?
+      .unwrap_or_default(),
+    rule_id: r
+      .try_get::<Option<String>, _>("rule_id")?
+      .unwrap_or_default(),
     enabled: r.try_get("enabled")?,
     groups: r.try_get("groups")?,
     device_key_max_age_secs: r
       .try_get::<i64, _>("device_key_max_age_secs")?
+      as u64,
+    device_delete_after_disconnect_secs: r
+      .try_get::<i64, _>("device_delete_after_disconnect_secs")?
       as u64,
     expires_at: get_opt_ts(r, "expires_at")?,
     cidr_whitelist: r.try_get("cidr_whitelist")?,

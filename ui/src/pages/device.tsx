@@ -4,6 +4,7 @@ import ExpiresIn from "@/components/expires-in";
 import { AccessBadge, GroupPoliciesSection } from "@/components/group-policies";
 import CidrWhitelistInput from "@/components/cidr-whitelist-input";
 import GroupMultiSelector from "@/components/group-multi-selector";
+import DeleteAfterDisconnectSelector from "@/components/delete-after-disconnect-selector";
 import KeyMaxAgeSelector from "@/components/key-max-age-selector";
 import ResourceLink, { EnvironmentLink } from "@/components/resource-link";
 import LogsSection from "@/components/logs-table";
@@ -281,6 +282,8 @@ export default function DevicePage() {
               ...device,
               public_keys: device.public_keys.map((key) => key.public_key),
               key_max_age_secs: device.key_max_age_secs ?? 0,
+              delete_after_disconnect_secs:
+                device.delete_after_disconnect_secs ?? 0,
             }}
             update={update}
             setUpdate={setUpdate}
@@ -362,6 +365,30 @@ export default function DevicePage() {
                           saved={device.key_max_age_secs ?? 0}
                           onChange={(key_max_age_secs) =>
                             set({ key_max_age_secs })
+                          }
+                          w={{ base: "100%", sm: "400" }}
+                        />
+                      </ConfigItem>
+                    ),
+                  },
+                },
+                {
+                  label: "Delete after disconnect",
+                  labelHidden: true,
+                  fields: {
+                    delete_after_disconnect_secs: (
+                      delete_after_disconnect_secs,
+                      set,
+                    ) => (
+                      <ConfigItem
+                        label="Delete after disconnect"
+                        description="Ephemeral devices: how long the device may be gone (no websocket, no signed request) before Core deletes it, counted from its last sign of life or Core's own start, whichever is later. Its keys go with it, so one that comes back onboards anew. Never keeps the device."
+                      >
+                        <DeleteAfterDisconnectSelector
+                          value={delete_after_disconnect_secs ?? 0}
+                          saved={device.delete_after_disconnect_secs ?? 0}
+                          onChange={(delete_after_disconnect_secs) =>
+                            set({ delete_after_disconnect_secs })
                           }
                           w={{ base: "100%", sm: "400" }}
                         />

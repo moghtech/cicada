@@ -28,6 +28,7 @@ pub(super) async fn labels_suite() {
     groups: Vec::new(),
     cidr_whitelist: Vec::new(),
     key_max_age_secs: 0,
+    delete_after_disconnect_secs: 0,
   };
   let onboarding_body = |name: &str| CreateOnboardingKey {
     name: String::from(name),
@@ -37,6 +38,9 @@ pub(super) async fn labels_suite() {
     device_key_max_age_secs: 0,
     groups: None,
     cidr_whitelist: None,
+    device_delete_after_disconnect_secs: 0,
+    issuer_id: None,
+    rule_id: None,
   };
   let policy_body = |name: &str| CreatePolicy {
     name: String::from(name),
@@ -91,6 +95,7 @@ pub(super) async fn labels_suite() {
     groups: None,
     cidr_whitelist: None,
     key_max_age_secs: None,
+    delete_after_disconnect_secs: None,
   };
   let rename_onboarding = |name: &str| UpdateOnboardingKey {
     id: onboarding.id.clone(),
@@ -100,6 +105,9 @@ pub(super) async fn labels_suite() {
     groups: None,
     cidr_whitelist: None,
     device_key_max_age_secs: None,
+    device_delete_after_disconnect_secs: None,
+    issuer_id: None,
+    rule_id: None,
   };
   let rename_policy = |name: &str| UpdatePolicy {
     id: policy.id.clone(),
@@ -223,6 +231,7 @@ pub(super) async fn labels_suite() {
     groups: Some(messy()),
     cidr_whitelist: None,
     key_max_age_secs: None,
+    delete_after_disconnect_secs: None,
   }
   .resolve(&admin)
   .await
@@ -269,6 +278,9 @@ pub(super) async fn labels_suite() {
     groups: Some(messy()),
     cidr_whitelist: None,
     device_key_max_age_secs: None,
+    device_delete_after_disconnect_secs: None,
+    issuer_id: None,
+    rule_id: None,
   }
   .resolve(&admin)
   .await

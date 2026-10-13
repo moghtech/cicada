@@ -551,7 +551,8 @@ pub(super) async fn schema_checks_suite() {
       data_key_nonce, data_data, data_data_nonce, created_at, \
       updated_at) \
     SELECT 2, id, 'k', 'n', 'd', 'n', now(), now() \
-    FROM encryption_keys WHERE $1::uuid IS NOT NULL LIMIT 1",
+    FROM encryption_keys WHERE $1::uuid IS NOT NULL \
+      AND archived IS NULL ORDER BY created_at LIMIT 1",
     new_id(),
     "supporter_key_singleton",
   )
@@ -1173,6 +1174,7 @@ async fn credential_registry_checks() {
       groups: Vec::new(),
       cidr_whitelist: Vec::new(),
       key_max_age_secs: 0,
+      delete_after_disconnect_secs: 0,
     },
   )
   .await
@@ -1181,12 +1183,15 @@ async fn credential_registry_checks() {
   let onboarding = query::onboarding_key::create_onboarding_key(
     query::onboarding_key::CreateOnboardingKeyQuery {
       name: String::from("registry-onboarding"),
-      public_key: String::from("registry-onboarding-pk"),
+      public_key: Some(String::from("registry-onboarding-pk")),
       enabled: true,
       expires_at: None,
       groups: None,
       cidr_whitelist: Vec::new(),
       device_key_max_age_secs: 0,
+      device_delete_after_disconnect_secs: 0,
+      issuer_id: None,
+      rule_id: None,
     },
   )
   .await

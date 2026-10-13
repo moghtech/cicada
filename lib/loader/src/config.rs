@@ -97,6 +97,18 @@ pub struct Env {
   /// are set, the file wins.
   #[serde(default, deserialize_with = "empty_is_none")]
   pub cicada_onboarding_key_file: Option<PathBuf>,
+  /// A platform token to onboard with instead of an onboarding key:
+  /// the pod's service account token (Kubernetes), a CI job's,
+  /// accepted by a trusted issuer rule an onboarding key is bound
+  /// to on Core. The token itself, or `file:<path>`, read at every
+  /// onboarding (the platform rotates it). One of the two.
+  #[serde(default, deserialize_with = "empty_is_none")]
+  pub cicada_onboarding_token: Option<String>,
+  /// The file holding the token, read at every onboarding: the same
+  /// as `CICADA_ONBOARDING_TOKEN=file:<path>`, and it wins when both
+  /// are set.
+  #[serde(default, deserialize_with = "empty_is_none")]
+  pub cicada_onboarding_token_file: Option<PathBuf>,
   /// A single-use recovery key an admin created on the device page,
   /// for when Core refuses the device key (expired under a max age,
   /// or replaced): the loader generates a new key and recovers with
@@ -318,6 +330,11 @@ impl Env {
       self.cicada_recovery_key =
         Some(read_file_var("CICADA_RECOVERY_KEY_FILE", path)?);
     }
+    // Named, never read in: the token is read at every onboarding.
+    if let Some(path) = &self.cicada_onboarding_token_file {
+      self.cicada_onboarding_token =
+        Some(format!("file:{}", path.display()));
+    }
     if let Some(path) = &self.cicada_private_key_file {
       self.cicada_private_key = format!("file:{}", path.display());
     }
@@ -415,6 +432,7 @@ impl Env {
         .cicada_core_request_timeout_secs,
       private_key: self.cicada_private_key.clone(),
       onboarding_key: self.cicada_onboarding_key.clone(),
+      onboarding_token: self.cicada_onboarding_token.clone(),
       recovery_key: self.cicada_recovery_key.clone(),
       device_name: self
         .cicada_device_name
@@ -472,6 +490,17 @@ impl std::fmt::Debug for Env {
       .field(
         "cicada_onboarding_key_file",
         &self.cicada_onboarding_key_file,
+      )
+      .field(
+        "cicada_onboarding_token",
+        &self
+          .cicada_onboarding_token
+          .as_deref()
+          .map(redact_unless_file),
+      )
+      .field(
+        "cicada_onboarding_token_file",
+        &self.cicada_onboarding_token_file,
       )
       .field(
         "cicada_recovery_key",

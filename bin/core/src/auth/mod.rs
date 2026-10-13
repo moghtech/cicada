@@ -77,6 +77,7 @@ pub mod audit;
 pub mod init_admin;
 pub mod login_provider;
 pub mod middleware;
+pub mod onboarding_token;
 pub mod replay;
 pub mod session;
 #[cfg(test)]

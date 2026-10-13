@@ -141,6 +141,16 @@ pub struct PeripheryConfig {
   /// creation flow.
   pub onboarding_key: Option<String>,
 
+  /// Onboard with a platform token instead of an onboarding key:
+  /// the token of the pod's service account (Kubernetes) or of the
+  /// job (a CI platform), accepted by a trusted issuer rule an
+  /// onboarding key is bound to on Core. The token itself, or
+  /// `file:<path>` (a projected token's path: read at every
+  /// onboarding, the platform rotating it; `CICADA_ONBOARDING_TOKEN_FILE`
+  /// names the file the same way). One of `onboarding_key` and
+  /// `onboarding_token`, not both.
+  pub onboarding_token: Option<String>,
+
   /// A single-use recovery key an admin created for this device
   /// (device page, Recovery keys), for when the device's own key
   /// no longer authenticates: expired, lost with its volume, or
@@ -720,6 +730,7 @@ impl Default for PeripheryConfig {
       hook_debounce_ms: default_hook_debounce_ms(),
       private_key: default_private_key(),
       onboarding_key: Default::default(),
+      onboarding_token: Default::default(),
       recovery_key: Default::default(),
       device_name: Default::default(),
       device_cidr_whitelist: Default::default(),
@@ -765,6 +776,10 @@ impl PeripheryConfig {
         .onboarding_key
         .as_ref()
         .map(|key| empty_or_redacted(key)),
+      onboarding_token: self
+        .onboarding_token
+        .as_ref()
+        .map(|token| redact_unless_file(token)),
       recovery_key: self
         .recovery_key
         .as_ref()

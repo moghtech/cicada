@@ -1,7 +1,9 @@
 import CidrWhitelistInput from "@/components/cidr-whitelist-input";
 import ConfirmDelete from "@/components/confirm-delete";
 import GroupMultiSelector from "@/components/group-multi-selector";
+import DeleteAfterDisconnectSelector from "@/components/delete-after-disconnect-selector";
 import KeyMaxAgeSelector from "@/components/key-max-age-selector";
+import TrustedIssuerRuleSelector from "@/components/trusted-issuer-rule-selector";
 import LogsSection from "@/components/logs-table";
 import {
   useImpliedGroupAccess,
@@ -96,6 +98,22 @@ function OnboardingKeyPage() {
   const savedKeyMaxAge = onboardingKey?.device_key_max_age_secs ?? 0;
   const [keyMaxAge, setKeyMaxAge] = useState(savedKeyMaxAge);
   useEffect(() => setKeyMaxAge(savedKeyMaxAge), [savedKeyMaxAge]);
+  // And the delete-after-disconnect window it hands them.
+  const savedDeleteAfter =
+    onboardingKey?.device_delete_after_disconnect_secs ?? 0;
+  const [deleteAfter, setDeleteAfter] = useState(savedDeleteAfter);
+  useEffect(() => setDeleteAfter(savedDeleteAfter), [savedDeleteAfter]);
+  // A key bound to a trusted issuer rule holds no key pair: its
+  // issuer and rule are edited instead of a public key.
+  const bound = !!onboardingKey && !onboardingKey.public_key;
+  const savedIssuerId = onboardingKey?.issuer_id ?? "";
+  const savedRuleId = onboardingKey?.rule_id ?? "";
+  const [issuerId, setIssuerId] = useState(savedIssuerId);
+  const [ruleId, setRuleId] = useState(savedRuleId);
+  useEffect(() => setIssuerId(savedIssuerId), [savedIssuerId]);
+  useEffect(() => setRuleId(savedRuleId), [savedRuleId]);
+  const ruleChanged =
+    issuerId.trim() !== savedIssuerId || ruleId.trim() !== savedRuleId;
 
   return (
     <PageGuard
@@ -128,33 +146,65 @@ function OnboardingKeyPage() {
           />
 
           <Group>
-            <Text ff="monospace">Public Key:</Text>
+            {bound ? (
+              <>
+                <Text ff="monospace">Trusted issuer rule:</Text>
 
-            <TextInput
-              w={550}
-              maw="90vw"
-              value={publicKey}
-              error={publicKeyError(publicKey ?? "", "onboarding key")}
-              onChange={(e) => setPublicKey(e.target.value)}
-            />
+                <TrustedIssuerRuleSelector
+                  value={{ issuer_id: issuerId, rule_id: ruleId }}
+                  onChange={({ issuer_id, rule_id }) => {
+                    setIssuerId(issuer_id);
+                    setRuleId(rule_id);
+                  }}
+                  onboardingKeyId={onboardingKey.id}
+                  selectProps={{ w: 550, maw: "90vw" }}
+                />
 
-            <ActionIcon
-              aria-label="Save public key"
-              onClick={() =>
-                publicKey &&
-                updateOnboardingKey({
-                  id: onboardingKey.id,
-                  public_key: publicKeyValue(publicKey),
-                })
-              }
-              disabled={
-                !publicKey?.trim() ||
-                publicKey === onboardingKey.public_key ||
-                publicKeyError(publicKey, "onboarding key") !== null
-              }
-            >
-              <Save size="1rem" />
-            </ActionIcon>
+                <ActionIcon
+                  aria-label="Save trusted issuer rule"
+                  onClick={() =>
+                    updateOnboardingKey({
+                      id: onboardingKey.id,
+                      issuer_id: issuerId.trim(),
+                      rule_id: ruleId.trim(),
+                    })
+                  }
+                  disabled={!ruleChanged || !issuerId.trim() || !ruleId.trim()}
+                >
+                  <Save size="1rem" />
+                </ActionIcon>
+              </>
+            ) : (
+              <>
+                <Text ff="monospace">Public Key:</Text>
+
+                <TextInput
+                  w={550}
+                  maw="90vw"
+                  value={publicKey}
+                  error={publicKeyError(publicKey ?? "", "onboarding key")}
+                  onChange={(e) => setPublicKey(e.target.value)}
+                />
+
+                <ActionIcon
+                  aria-label="Save public key"
+                  onClick={() =>
+                    publicKey &&
+                    updateOnboardingKey({
+                      id: onboardingKey.id,
+                      public_key: publicKeyValue(publicKey),
+                    })
+                  }
+                  disabled={
+                    !publicKey?.trim() ||
+                    publicKey === onboardingKey.public_key ||
+                    publicKeyError(publicKey, "onboarding key") !== null
+                  }
+                >
+                  <Save size="1rem" />
+                </ActionIcon>
+              </>
+            )}
 
             <EnableSwitch
               ml="md"
@@ -219,6 +269,32 @@ function OnboardingKeyPage() {
                 })
               }
               disabled={keyMaxAge === savedKeyMaxAge}
+            >
+              <Save size="1rem" />
+            </ActionIcon>
+          </Group>
+
+          <Group>
+            <Text ff="monospace">Delete devices after disconnect:</Text>
+
+            <DeleteAfterDisconnectSelector
+              w={550}
+              maw="90vw"
+              value={deleteAfter}
+              saved={savedDeleteAfter}
+              onChange={setDeleteAfter}
+              description="Ephemeral devices: Core deletes a device onboarded with this key once it has been gone this long (no websocket, no signed request). Devices onboarded earlier keep theirs."
+            />
+
+            <ActionIcon
+              aria-label="Save delete devices after disconnect"
+              onClick={() =>
+                updateOnboardingKey({
+                  id: onboardingKey.id,
+                  device_delete_after_disconnect_secs: deleteAfter,
+                })
+              }
+              disabled={deleteAfter === savedDeleteAfter}
             >
               <Save size="1rem" />
             </ActionIcon>

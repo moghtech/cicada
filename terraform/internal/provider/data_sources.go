@@ -451,17 +451,18 @@ func newDeviceDataSource() datasource.DataSource { return &deviceDataSource{} }
 // liveness of the device's websocket to Core — live state, exposed
 // on the data source only (it changes outside Terraform's control).
 type deviceDataSourceModel struct {
-	Id               types.String `tfsdk:"id"`
-	Name             types.String `tfsdk:"name"`
-	PublicKeys       types.Set    `tfsdk:"public_keys"`
-	Enabled          types.Bool   `tfsdk:"enabled"`
-	Groups           types.Set    `tfsdk:"groups"`
-	CidrWhitelist    types.Set    `tfsdk:"cidr_whitelist"`
-	KeyMaxAgeSecs    types.Int64  `tfsdk:"key_max_age_secs"`
-	Connected        types.Bool   `tfsdk:"connected"`
-	PeripheryVersion types.String `tfsdk:"periphery_version"`
-	Agent            types.String `tfsdk:"agent"`
-	LastSeenAt       types.String `tfsdk:"last_seen_at"`
+	Id                        types.String `tfsdk:"id"`
+	Name                      types.String `tfsdk:"name"`
+	PublicKeys                types.Set    `tfsdk:"public_keys"`
+	Enabled                   types.Bool   `tfsdk:"enabled"`
+	Groups                    types.Set    `tfsdk:"groups"`
+	CidrWhitelist             types.Set    `tfsdk:"cidr_whitelist"`
+	KeyMaxAgeSecs             types.Int64  `tfsdk:"key_max_age_secs"`
+	DeleteAfterDisconnectSecs types.Int64  `tfsdk:"delete_after_disconnect_secs"`
+	Connected                 types.Bool   `tfsdk:"connected"`
+	PeripheryVersion          types.String `tfsdk:"periphery_version"`
+	Agent                     types.String `tfsdk:"agent"`
+	LastSeenAt                types.String `tfsdk:"last_seen_at"`
 	// The public keys with their lifetimes, and the declared mounts
 	// (live state).
 	PublicKeyDetails []devicePublicKeyModel `tfsdk:"public_key_details"`
@@ -495,17 +496,18 @@ func (d *deviceDataSource) Schema(_ context.Context, _ datasource.SchemaRequest,
 	res.Schema = schema.Schema{
 		MarkdownDescription: "Look up a device by `id`.",
 		Attributes: map[string]schema.Attribute{
-			"id":                schema.StringAttribute{MarkdownDescription: "The device id (`dev_...`).", Required: true},
-			"name":              computedString("The device name."),
-			"public_keys":       computedStringSet("The device public keys, any of which authenticates it."),
-			"enabled":           computedBool("Whether the device has access."),
-			"groups":            computedStringSet("The groups the device belongs to."),
-			"cidr_whitelist":    computedStringSet("Source ip whitelist (CIDR ranges / bare ips) for the device's requests; empty allows all ips."),
-			"key_max_age_secs":  computedInt64("How long each public key authenticates after it was added to the device, in seconds; `0` means the keys never expire."),
-			"connected":         computedBool("Whether the device's websocket is currently connected to Cicada Core. Live state, refreshed on every read."),
-			"periphery_version": computedString("The version the connected device's agent reported (the Periphery version, or the `agent`'s crate version), or null while disconnected."),
-			"agent":             computedString("Which agent holds the device's connection: `cicada_loader` for an application loading its configuration in-process; null for Periphery, and while disconnected (check `connected`)."),
-			"last_seen_at":      computedString("When the device was last seen (ISO 8601): while it holds a websocket, its last inbound frame (flushed periodically, and at connect / disconnect); without one, its latest signed http request (throttled). Null if it was never seen."),
+			"id":                           schema.StringAttribute{MarkdownDescription: "The device id (`dev_...`).", Required: true},
+			"name":                         computedString("The device name."),
+			"public_keys":                  computedStringSet("The device public keys, any of which authenticates it."),
+			"enabled":                      computedBool("Whether the device has access."),
+			"groups":                       computedStringSet("The groups the device belongs to."),
+			"cidr_whitelist":               computedStringSet("Source ip whitelist (CIDR ranges / bare ips) for the device's requests; empty allows all ips."),
+			"key_max_age_secs":             computedInt64("How long each public key authenticates after it was added to the device, in seconds; `0` means the keys never expire."),
+			"delete_after_disconnect_secs": computedInt64("How long the device may be gone before Core deletes it, in seconds; `0` means it is kept."),
+			"connected":                    computedBool("Whether the device's websocket is currently connected to Cicada Core. Live state, refreshed on every read."),
+			"periphery_version":            computedString("The version the connected device's agent reported (the Periphery version, or the `agent`'s crate version), or null while disconnected."),
+			"agent":                        computedString("Which agent holds the device's connection: `cicada_loader` for an application loading its configuration in-process; null for Periphery, and while disconnected (check `connected`)."),
+			"last_seen_at":                 computedString("When the device was last seen (ISO 8601): while it holds a websocket, its last inbound frame (flushed periodically, and at connect / disconnect); without one, its latest signed http request (throttled). Null if it was never seen."),
 			"public_key_details": schema.ListNestedAttribute{
 				MarkdownDescription: "The device public keys with their lifetimes: `public_key`, `created_at` (when it was " +
 					"added) and `expires_at` (when it stops authenticating, null when the device's keys never expire).",
@@ -552,6 +554,7 @@ func (d *deviceDataSource) Read(ctx context.Context, req datasource.ReadRequest,
 	m.Groups = stringSetValue(ctx, device.Groups, &res.Diagnostics)
 	m.CidrWhitelist = stringSetValue(ctx, device.CidrWhitelist, &res.Diagnostics)
 	m.KeyMaxAgeSecs = types.Int64Value(device.KeyMaxAgeSecs)
+	m.DeleteAfterDisconnectSecs = types.Int64Value(device.DeleteAfterDisconnectSecs)
 	m.Connected = types.BoolValue(device.Connected)
 	m.PeripheryVersion = types.StringPointerValue(device.PeripheryVersion)
 	m.Agent = types.StringPointerValue(device.Agent)
@@ -1040,16 +1043,19 @@ type onboardingKeyDataSource struct{ baseDataSource }
 func newOnboardingKeyDataSource() datasource.DataSource { return &onboardingKeyDataSource{} }
 
 type onboardingKeyDataSourceModel struct {
-	Id                  types.String `tfsdk:"id"`
-	Name                types.String `tfsdk:"name"`
-	PublicKey           types.String `tfsdk:"public_key"`
-	Enabled             types.Bool   `tfsdk:"enabled"`
-	ExpiresAt           types.String `tfsdk:"expires_at"`
-	Groups              types.Set    `tfsdk:"groups"`
-	CidrWhitelist       types.Set    `tfsdk:"cidr_whitelist"`
-	DeviceKeyMaxAgeSecs types.Int64  `tfsdk:"device_key_max_age_secs"`
-	CreatedAt           types.String `tfsdk:"created_at"`
-	UpdatedAt           types.String `tfsdk:"updated_at"`
+	Id                              types.String `tfsdk:"id"`
+	Name                            types.String `tfsdk:"name"`
+	PublicKey                       types.String `tfsdk:"public_key"`
+	IssuerId                        types.String `tfsdk:"issuer_id"`
+	RuleId                          types.String `tfsdk:"rule_id"`
+	Enabled                         types.Bool   `tfsdk:"enabled"`
+	ExpiresAt                       types.String `tfsdk:"expires_at"`
+	Groups                          types.Set    `tfsdk:"groups"`
+	CidrWhitelist                   types.Set    `tfsdk:"cidr_whitelist"`
+	DeviceKeyMaxAgeSecs             types.Int64  `tfsdk:"device_key_max_age_secs"`
+	DeviceDeleteAfterDisconnectSecs types.Int64  `tfsdk:"device_delete_after_disconnect_secs"`
+	CreatedAt                       types.String `tfsdk:"created_at"`
+	UpdatedAt                       types.String `tfsdk:"updated_at"`
 }
 
 func (d *onboardingKeyDataSource) Metadata(_ context.Context, req datasource.MetadataRequest, res *datasource.MetadataResponse) {
@@ -1060,16 +1066,19 @@ func (d *onboardingKeyDataSource) Schema(_ context.Context, _ datasource.SchemaR
 	res.Schema = schema.Schema{
 		MarkdownDescription: "Look up an onboarding key by `id`. The private key is never readable.",
 		Attributes: map[string]schema.Attribute{
-			"id":                      schema.StringAttribute{MarkdownDescription: "The onboarding key id (`onbkey_...`).", Required: true},
-			"name":                    computedString("The onboarding key name."),
-			"public_key":              computedString("The public key."),
-			"enabled":                 computedBool("Whether the key can onboard devices."),
-			"expires_at":              computedString("Expiry time (ISO 8601), or null."),
-			"groups":                  computedStringSet("Groups given to onboarded devices."),
-			"cidr_whitelist":          computedStringSet("Source ip whitelist (CIDR ranges / bare ips) for requests presenting the key; empty allows all ips."),
-			"device_key_max_age_secs": computedInt64("The `key_max_age_secs` given to devices onboarded with the key; `0` means their keys never expire."),
-			"created_at":              computedString("Creation time (ISO 8601)."),
-			"updated_at":              computedString("Last update time (ISO 8601)."),
+			"id":                                  schema.StringAttribute{MarkdownDescription: "The onboarding key id (`onbkey_...`).", Required: true},
+			"name":                                computedString("The onboarding key name."),
+			"public_key":                          computedString("The public key; empty for a key bound to a trusted issuer rule."),
+			"issuer_id":                           computedString("The trusted issuer a key bound to a rule is presented through (platform tokens); empty for a key pair."),
+			"rule_id":                             computedString("The rule of `issuer_id` the token has to match; empty for a key pair."),
+			"enabled":                             computedBool("Whether the key can onboard devices."),
+			"expires_at":                          computedString("Expiry time (ISO 8601), or null."),
+			"groups":                              computedStringSet("Groups given to onboarded devices."),
+			"cidr_whitelist":                      computedStringSet("Source ip whitelist (CIDR ranges / bare ips) for requests presenting the key; empty allows all ips."),
+			"device_key_max_age_secs":             computedInt64("The `key_max_age_secs` given to devices onboarded with the key; `0` means their keys never expire."),
+			"device_delete_after_disconnect_secs": computedInt64("The `delete_after_disconnect_secs` given to devices onboarded with the key; `0` means they are kept however long they are gone."),
+			"created_at":                          computedString("Creation time (ISO 8601)."),
+			"updated_at":                          computedString("Last update time (ISO 8601)."),
 		},
 	}
 }
@@ -1088,11 +1097,14 @@ func (d *onboardingKeyDataSource) Read(ctx context.Context, req datasource.ReadR
 	m.Id = types.StringValue(key.Id)
 	m.Name = types.StringValue(key.Name)
 	m.PublicKey = types.StringValue(key.PublicKey)
+	m.IssuerId = types.StringValue(key.IssuerId)
+	m.RuleId = types.StringValue(key.RuleId)
 	m.Enabled = types.BoolValue(key.Enabled)
 	m.ExpiresAt = stringPtrValue(key.ExpiresAt)
 	m.Groups = stringSetValue(ctx, key.Groups, &res.Diagnostics)
 	m.CidrWhitelist = stringSetValue(ctx, key.CidrWhitelist, &res.Diagnostics)
 	m.DeviceKeyMaxAgeSecs = types.Int64Value(key.DeviceKeyMaxAgeSecs)
+	m.DeviceDeleteAfterDisconnectSecs = types.Int64Value(key.DeviceDeleteAfterDisconnectSecs)
 	m.CreatedAt = types.StringValue(key.CreatedAt)
 	m.UpdatedAt = types.StringValue(key.UpdatedAt)
 	res.Diagnostics.Append(res.State.Set(ctx, &m)...)

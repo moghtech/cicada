@@ -635,6 +635,16 @@ CREATE TABLE devices (
   -- expires a key at once (and gives an expired one a fresh
   -- lifetime).
   key_max_age_set_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  -- Ephemeral devices: Core deletes the device once it has not been
+  -- seen for this long (no websocket, no signed request), given in
+  -- seconds, counted from the later of last_seen_at / created at
+  -- and Core's own start. A disabled device is not deleted.
+  -- If '0', will not delete after any amount of time.
+  -- The write layer keeps nonzero values at ten minutes or more,
+  -- past a healthy device's longest reconnect gap.
+  delete_after_disconnect_secs BIGINT NOT NULL DEFAULT 0
+    CONSTRAINT devices_delete_after_disconnect_nonneg
+      CHECK (delete_after_disconnect_secs >= 0),
   created_at  TIMESTAMPTZ NOT NULL,
   updated_at  TIMESTAMPTZ NOT NULL
 );
@@ -664,7 +674,29 @@ CREATE INDEX device_public_keys_device_id
 CREATE TABLE onboarding_keys (
   id          UUID PRIMARY KEY,
   name        TEXT NOT NULL UNIQUE,
-  public_key  TEXT NOT NULL UNIQUE,
+  -- An onboarding key is one of two kinds, see the CHECK below.
+  --
+  -- A key pair: the device signs its onboarding request with the
+  -- private key, and Core finds the key by this public key.
+  public_key  TEXT UNIQUE,
+  -- Or is bound to a trusted issuer rule: the device presents a token
+  -- its platform issued it (eg. a Kubernetes service account
+  -- token) instead of a signature. Core verifies the token through
+  -- the trusted issuer `issuer_id` names (the issuer's id on the
+  -- auth api: `id` for an issuer in the Core config, the
+  -- trusted_issuers row's issuer_id for a one on the database) and matches
+  -- it against the issuer's rule `rule_id`; the key bound to that
+  -- rule is the key the token onboards with. At most one key per
+  -- rule (the UNIQUE below), so a matched rule names exactly one
+  -- key.
+  issuer_id   TEXT,
+  rule_id     TEXT,
+  CONSTRAINT onboarding_keys_credential CHECK (
+    (public_key IS NOT NULL AND issuer_id IS NULL AND rule_id IS NULL)
+    OR (public_key IS NULL AND issuer_id IS NOT NULL
+        AND rule_id IS NOT NULL)
+  ),
+  CONSTRAINT onboarding_keys_issuer_rule_key UNIQUE (issuer_id, rule_id),
   enabled     BOOLEAN NOT NULL DEFAULT TRUE,
   groups      TEXT[] NOT NULL DEFAULT '{}',
   expires_at  TIMESTAMPTZ,
@@ -675,6 +707,10 @@ CREATE TABLE onboarding_keys (
   device_key_max_age_secs BIGINT NOT NULL DEFAULT 0
     CONSTRAINT onboarding_keys_device_key_max_age_nonneg
       CHECK (device_key_max_age_secs >= 0),
+  -- The delete_after_disconnect_secs of the devices it onboards.
+  device_delete_after_disconnect_secs BIGINT NOT NULL DEFAULT 0
+    CONSTRAINT onboarding_keys_device_delete_after_disconnect_nonneg
+      CHECK (device_delete_after_disconnect_secs >= 0),
   created_at  TIMESTAMPTZ NOT NULL,
   updated_at  TIMESTAMPTZ NOT NULL
 );
@@ -723,11 +759,13 @@ CREATE FUNCTION register_credential_public_key() RETURNS trigger
 LANGUAGE plpgsql AS
 $$
 BEGIN
-  IF TG_OP IN ('UPDATE', 'DELETE') THEN
+  -- An onboarding key bound to a trusted issuer rule holds no
+  -- public key (NULL): nothing to register or release.
+  IF TG_OP IN ('UPDATE', 'DELETE') AND OLD.public_key IS NOT NULL THEN
     DELETE FROM credential_public_keys
       WHERE public_key = OLD.public_key AND kind = TG_ARGV[0];
   END IF;
-  IF TG_OP IN ('INSERT', 'UPDATE') THEN
+  IF TG_OP IN ('INSERT', 'UPDATE') AND NEW.public_key IS NOT NULL THEN
     INSERT INTO credential_public_keys (public_key, kind)
       VALUES (NEW.public_key, TG_ARGV[0]);
   END IF;

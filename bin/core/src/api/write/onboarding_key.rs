@@ -5,7 +5,8 @@ use cicada_client::api::write::{
 };
 use mogh_auth_server::rand::random_string;
 use mogh_error::{
-  AddStatusCodeError as _, StatusCode, anyhow::Context as _,
+  AddStatusCodeError as _, StatusCode,
+  anyhow::{Context as _, anyhow},
 };
 use mogh_pki::EncodedKeyPair;
 use mogh_resolver::Resolve;
@@ -25,6 +26,31 @@ use crate::{
 /// never the value. The UI's create dialog and the Terraform
 /// provider's validator refuse the same values with this text.
 pub const INVALID_CHOSEN_KEY: &str = "Invalid onboarding private key: give an Ed25519 private key as PKCS#8 (PEM or base64 DER) or exactly 32 raw bytes, or leave it empty to have one generated";
+
+/// The trusted issuer rule a key is bound to, from a request's
+/// `issuer_id` / `rule_id` (trimmed): both, or neither (400 for one
+/// without the other).
+fn bound_rule(
+  issuer_id: Option<&str>,
+  rule_id: Option<&str>,
+) -> mogh_error::Result<Option<(String, String)>> {
+  let given = |value: Option<&str>| {
+    value
+      .map(str::trim)
+      .filter(|value| !value.is_empty())
+      .map(str::to_string)
+  };
+  match (given(issuer_id), given(rule_id)) {
+    (None, None) => Ok(None),
+    (Some(issuer_id), Some(rule_id)) => Ok(Some((issuer_id, rule_id))),
+    _ => Err(
+      anyhow!(
+        "issuer_id and rule_id go together: the trusted issuer, and the rule of it whose tokens onboard with this key"
+      )
+      .status_code(StatusCode::BAD_REQUEST),
+    ),
+  }
+}
 
 /// The public key of a chosen onboarding private key.
 ///
@@ -67,6 +93,10 @@ impl Resolve<WriteArgs> for CreateOnboardingKey {
       expires = self.expires,
       groups = ?self.groups,
       cidr_whitelist = ?self.cidr_whitelist,
+      issuer_id = self.issuer_id,
+      rule_id = self.rule_id,
+      device_delete_after_disconnect_secs =
+        self.device_delete_after_disconnect_secs,
     )
   )]
   async fn resolve(
@@ -80,26 +110,48 @@ impl Resolve<WriteArgs> for CreateOnboardingKey {
     args.require_recent_login()?;
     let name = validate_label("onboarding key", &self.name)?;
 
-    // A chosen key Core does not take (a short or path-looking
-    // value, the all-zero key, an X25519 key from before requests
-    // were signed with Ed25519) is the caller's to fix: 400.
-    let (private_key, public_key) = if let Some(private_key) =
-      self.private_key
-      && !private_key.trim().is_empty()
-    {
-      let public_key = chosen_public_key(&private_key)?;
-      (private_key, public_key)
-    } else {
-      let private_key = format!("O_{}_O", random_string(28));
-      let public_key = EncodedKeyPair::from_private_key(
-        mogh_pki::PkiKind::Signature,
-        &private_key,
-      )
-      .context("Failed to derive the onboarding public key")?
-      .public
-      .into_inner();
-      (private_key, public_key)
+    // Bound to a trusted issuer rule: no key pair, the rule has to
+    // exist (400 otherwise, naming what is missing).
+    let bound =
+      bound_rule(self.issuer_id.as_deref(), self.rule_id.as_deref())?;
+    let chosen = self
+      .private_key
+      .as_deref()
+      .filter(|private_key| !private_key.trim().is_empty());
+    let (private_key, public_key) = match (&bound, chosen) {
+      (Some(_), Some(_)) => {
+        return Err(
+          anyhow!(
+            "An onboarding key bound to a trusted issuer rule holds no key pair: leave private_key out, or issuer_id and rule_id"
+          )
+          .status_code(StatusCode::BAD_REQUEST),
+        );
+      }
+      (Some((issuer_id, rule_id)), None) => {
+        crate::auth::trusted_issuer::ensure_rule(issuer_id, rule_id)
+          .await?;
+        (String::new(), None)
+      }
+      // A chosen key Core does not take (a short or path-looking
+      // value, the all-zero key, an X25519 key from before requests
+      // were signed with Ed25519) is the caller's to fix: 400.
+      (None, Some(private_key)) => {
+        let public_key = chosen_public_key(private_key)?;
+        (private_key.to_string(), Some(public_key))
+      }
+      (None, None) => {
+        let private_key = format!("O_{}_O", random_string(28));
+        let public_key = EncodedKeyPair::from_private_key(
+          mogh_pki::PkiKind::Signature,
+          &private_key,
+        )
+        .context("Failed to derive the onboarding public key")?
+        .public
+        .into_inner();
+        (private_key, Some(public_key))
+      }
     };
+    let (issuer_id, rule_id) = bound.unzip();
 
     let expires = expires_at_from_millis(self.expires)?;
 
@@ -109,6 +161,8 @@ impl Resolve<WriteArgs> for CreateOnboardingKey {
         enabled: self.enabled,
         groups: self.groups.map(normalize_groups),
         public_key,
+        issuer_id,
+        rule_id,
         expires_at: expires,
         cidr_whitelist: normalize_cidr_whitelist(
           self.cidr_whitelist.unwrap_or_default(),
@@ -116,6 +170,10 @@ impl Resolve<WriteArgs> for CreateOnboardingKey {
         device_key_max_age_secs: query::device::validate_key_max_age(
           self.device_key_max_age_secs,
         )?,
+        device_delete_after_disconnect_secs:
+          query::device::validate_delete_after_disconnect(
+            self.device_delete_after_disconnect_secs,
+          )?,
       },
     )
     .await?;
@@ -148,11 +206,58 @@ impl Resolve<WriteArgs> for UpdateOnboardingKey {
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
     // A new public key makes whoever holds its private key the
-    // onboarding key's holder: a credential, like the create's
-    // (and like it, from a session, a recent login: D16).
-    if self.public_key.is_some() {
+    // onboarding key's holder, and another rule whoever that rule
+    // accepts: a credential, like the create's (and like it, from
+    // a session, a recent login: D16).
+    let rebinding =
+      self.issuer_id.is_some() || self.rule_id.is_some();
+    if self.public_key.is_some() || rebinding {
       client.can_mint_credentials()?;
       args.require_recent_login()?;
+      // A key is what it was created as: a key pair takes a public
+      // key, a key bound to a rule another rule (both parts given,
+      // or the one kept), which has to exist.
+      let current =
+        query::onboarding_key::get_onboarding_key(&self.id.0).await?;
+      let bound = current.public_key.is_empty();
+      if bound && self.public_key.is_some() {
+        return Err(
+          anyhow!(
+            "This onboarding key is bound to a trusted issuer rule and holds no key pair: it takes no public key"
+          )
+          .status_code(StatusCode::BAD_REQUEST),
+        );
+      }
+      if !bound && rebinding {
+        return Err(
+          anyhow!(
+            "This onboarding key is a key pair: issuer_id and rule_id are for a key created bound to a trusted issuer rule"
+          )
+          .status_code(StatusCode::BAD_REQUEST),
+        );
+      }
+      if rebinding {
+        let issuer_id = self
+          .issuer_id
+          .as_deref()
+          .map(str::trim)
+          .filter(|value| !value.is_empty())
+          .unwrap_or(&current.issuer_id)
+          .to_string();
+        let rule_id = self
+          .rule_id
+          .as_deref()
+          .map(str::trim)
+          .filter(|value| !value.is_empty())
+          .unwrap_or(&current.rule_id)
+          .to_string();
+        crate::auth::trusted_issuer::ensure_rule(
+          &issuer_id, &rule_id,
+        )
+        .await?;
+        self.issuer_id = Some(issuer_id);
+        self.rule_id = Some(rule_id);
+      }
     }
     if let Some(name) = self.name.as_deref() {
       self.name = Some(validate_label("onboarding key", name)?);

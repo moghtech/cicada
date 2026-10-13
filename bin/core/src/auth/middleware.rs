@@ -61,7 +61,7 @@ pub struct Authenticated {
 }
 
 impl Authenticated {
-  fn client(client: Client) -> Self {
+  pub(crate) fn client(client: Client) -> Self {
     Self {
       client,
       api_key: None,
@@ -318,6 +318,16 @@ pub async fn get_client_from_auth(
 ) -> mogh_error::Result<Authenticated> {
   match auth {
     RequestAuthentication::Jwt(jwt) => {
+      // A platform token presented for onboarding (`X-API-TYPE:
+      // OnboardingKey` with a bearer token in place of a
+      // signature): never a session, see onboarding_token.
+      // (A header naming no type is ignored on a session's request,
+      // as it always was.)
+      if client_type_header(headers).ok().flatten()
+        == Some(ClientType::OnboardingKey)
+      {
+        return super::onboarding_token::authenticate(&jwt, ip).await;
+      }
       let claims = super::session::claims(&jwt)?;
       let record = query::user::get_user(&claims.sub)
         .await
@@ -354,19 +364,8 @@ pub async fn get_client_from_auth(
       // registry), so a request relabelled as another type finds
       // nothing (401). None is a user: generic mogh clients sign
       // without the header.
-      let client_type = match headers.get("x-api-type") {
-        None => ClientType::User,
-        Some(value) => value
-          .to_str()
-          .ok()
-          .and_then(|value| value.trim().parse::<ClientType>().ok())
-          .filter(|client_type| *client_type != ClientType::System)
-          .context(
-            "X-API-TYPE is invalid: User, Device, OnboardingKey or \
-            RecoveryKey",
-          )
-          .status_code(StatusCode::UNAUTHORIZED)?,
-      };
+      let client_type =
+        client_type_header(headers)?.unwrap_or(ClientType::User);
       match client_type {
         // A user's signing key: checked like an api key (the key's
         // status, its whitelist, the user's whitelist, the user
@@ -407,6 +406,14 @@ pub async fn get_client_from_auth(
           .await?
           .context("Invalid client credentials")
           .status_code(StatusCode::UNAUTHORIZED)?;
+          // Authentic, so alive, whatever it is answered below: a
+          // device refused for its address or an expired key is not
+          // gone (see ephemeral_devices). Devices syncing over plain
+          // http have no websocket feeding last_seen: this records
+          // it (throttled). A disabled device is held, not counted.
+          if device.enabled {
+            crate::ws::registry::note_device_seen(&device);
+          }
           // FORBIDDEN like the disabled case below: the device is
           // known, re-onboarding cannot help. Said in a text of its
           // own, like the other refusals of a device: its client
@@ -439,9 +446,6 @@ pub async fn get_client_from_auth(
             );
           }
           if device.enabled {
-            // Devices syncing over plain http have no websocket
-            // feeding last_seen: record it here (throttled).
-            crate::ws::registry::note_device_seen(&device);
             Ok(Authenticated {
               client: Client::Device(device),
               api_key: None,
@@ -467,24 +471,7 @@ pub async fn get_client_from_auth(
 
           // FORBIDDEN, like a device outside its whitelist.
           check_cidr_whitelist(ip, &onboarding_key.cidr_whitelist)?;
-
-          if !onboarding_key.enabled {
-            return Err(
-              anyhow!("Invalid client credentials")
-                .status_code(StatusCode::UNAUTHORIZED),
-            );
-          }
-
-          // Expired at the instant itself, like every credential.
-          if let Some(expires) = onboarding_key.expires_at
-            && expires <= chrono::Utc::now()
-          {
-            return Err(
-              anyhow!("Invalid client credentials")
-                .status_code(StatusCode::UNAUTHORIZED),
-            );
-          }
-
+          ensure_onboarding_key_usable(&onboarding_key)?;
           Ok(Authenticated::client(Client::OnboardingKey(
             onboarding_key,
           )))
@@ -535,6 +522,48 @@ pub async fn get_client_from_auth(
 /// [Client::User]: from its row alone
 /// ([authenticated_user](query::user::authenticated_user): no
 /// external logins), a user gone since a 401 ([deleted_user_unauthorized]).
+/// The client type a request names in `X-API-TYPE` (`None` without
+/// the header): a routing hint, which table the verified credential
+/// is looked up in, see [get_client_from_auth]. 401 for a value
+/// which is no type, or Core's own audit actor.
+fn client_type_header(
+  headers: &HeaderMap,
+) -> mogh_error::Result<Option<ClientType>> {
+  match headers.get("x-api-type") {
+    None => Ok(None),
+    Some(value) => value
+      .to_str()
+      .ok()
+      .and_then(|value| value.trim().parse::<ClientType>().ok())
+      .filter(|client_type| *client_type != ClientType::System)
+      .map(Some)
+      .context(
+        "X-API-TYPE is invalid: User, Device, OnboardingKey or \
+        RecoveryKey",
+      )
+      .status_code(StatusCode::UNAUTHORIZED),
+  }
+}
+
+/// Refuses (401) an onboarding key which is disabled or expired, as
+/// an unknown one is refused: the state is not disclosed to whoever
+/// presents it. Expired at the instant itself, like every
+/// credential.
+pub fn ensure_onboarding_key_usable(
+  onboarding_key: &OnboardingKeyRecord,
+) -> mogh_error::Result<()> {
+  let expired = onboarding_key
+    .expires_at
+    .is_some_and(|expires| expires <= chrono::Utc::now());
+  if !onboarding_key.enabled || expired {
+    return Err(
+      anyhow!("Invalid client credentials")
+        .status_code(StatusCode::UNAUTHORIZED),
+    );
+  }
+  Ok(())
+}
+
 pub async fn authenticated_user(
   user_id: &str,
 ) -> mogh_error::Result<UserEntity> {

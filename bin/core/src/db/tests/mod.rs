@@ -71,6 +71,7 @@ mod listing;
 mod login_providers;
 mod logs;
 mod nodes;
+mod onboarding_tokens;
 mod policies;
 mod provider_credentials;
 mod read_gates;
@@ -122,6 +123,7 @@ use listing::*;
 use login_providers::*;
 use logs::*;
 use nodes::*;
+use onboarding_tokens::*;
 use policies::*;
 use provider_credentials::*;
 use read_gates::*;
@@ -660,6 +662,11 @@ async fn full_db_suite(pool: PgPool) {
   suite!(suites, end_user_sessions_suite());
   suite!(suites, unlink_guard_suite());
   suite!(suites, workload_credentials_suite());
+  // Both purge their fixtures (devices, keys, the issuer); the
+  // token suite spends the exchange limiter budget of ips of its
+  // own.
+  suite!(suites, ephemeral_devices_suite());
+  suite!(suites, onboarding_tokens_suite());
   suite!(suites, filesystem_update_gate_suite());
   suite!(suites, content_read_guard_suite());
   suite!(suites, archived_read_suite());

@@ -121,6 +121,9 @@ type Device struct {
 	// Seconds each public key authenticates after it was added; 0:
 	// never expires.
 	KeyMaxAgeSecs int64 `json:"key_max_age_secs"`
+	// Seconds the device may be gone before Core deletes it; 0:
+	// kept.
+	DeleteAfterDisconnectSecs int64 `json:"delete_after_disconnect_secs"`
 	// Liveness of the device's websocket to Core. Live state, not
 	// persisted; excluded from the Terraform resource model.
 	Connected        bool    `json:"connected"`
@@ -276,16 +279,24 @@ type FilesystemProvider struct {
 }
 
 type OnboardingKey struct {
-	Id                  string   `json:"id"`
-	Name                string   `json:"name"`
-	PublicKey           string   `json:"public_key"`
+	Id        string `json:"id"`
+	Name      string `json:"name"`
+	PublicKey string `json:"public_key"`
+	// For a key bound to a trusted issuer rule, presented with a
+	// platform token: the issuer's and the rule's ids; empty for a
+	// key pair (which has the public key instead).
+	IssuerId            string   `json:"issuer_id"`
+	RuleId              string   `json:"rule_id"`
 	Enabled             bool     `json:"enabled"`
 	Groups              []string `json:"groups"`
 	DeviceKeyMaxAgeSecs int64    `json:"device_key_max_age_secs"`
-	ExpiresAt           *string  `json:"expires_at"`
-	CidrWhitelist       []string `json:"cidr_whitelist"`
-	CreatedAt           string   `json:"created_at"`
-	UpdatedAt           string   `json:"updated_at"`
+	// The delete_after_disconnect_secs of the devices it onboards;
+	// 0: they are kept.
+	DeviceDeleteAfterDisconnectSecs int64    `json:"device_delete_after_disconnect_secs"`
+	ExpiresAt                       *string  `json:"expires_at"`
+	CidrWhitelist                   []string `json:"cidr_whitelist"`
+	CreatedAt                       string   `json:"created_at"`
+	UpdatedAt                       string   `json:"updated_at"`
 }
 
 type CreateOnboardingKeyResponse struct {

@@ -62,6 +62,9 @@ pub(super) async fn onboarding_key_minting_suite() {
     device_key_max_age_secs: 0,
     groups: Some(vec![String::from("prod")]),
     cidr_whitelist: None,
+    device_delete_after_disconnect_secs: 0,
+    issuer_id: None,
+    rule_id: None,
   }
   .resolve(&admin)
   .await
@@ -75,6 +78,9 @@ pub(super) async fn onboarding_key_minting_suite() {
     groups: None,
     cidr_whitelist: None,
     device_key_max_age_secs: None,
+    device_delete_after_disconnect_secs: None,
+    issuer_id: None,
+    rule_id: None,
   };
   let err = update(Some(test_public_key("obk-mint-own-key")))
     .resolve(&workload)
@@ -320,6 +326,9 @@ pub(super) async fn refused_key_client_audit_suite() {
     device_key_max_age_secs: 0,
     groups: None,
     cidr_whitelist: None,
+    device_delete_after_disconnect_secs: 0,
+    issuer_id: None,
+    rule_id: None,
   }
   .resolve(&admin)
   .await
@@ -342,6 +351,9 @@ pub(super) async fn refused_key_client_audit_suite() {
       device_key_max_age_secs: 0,
       groups: Some(vec![String::from("prod")]),
       cidr_whitelist: None,
+      device_delete_after_disconnect_secs: 0,
+      issuer_id: None,
+      rule_id: None,
     }),
     &client,
   )
@@ -376,6 +388,7 @@ pub(super) async fn refused_key_client_audit_suite() {
     groups: Vec::new(),
     cidr_whitelist: Vec::new(),
     key_max_age_secs: 0,
+    delete_after_disconnect_secs: 0,
   })
   .await
   .unwrap();
@@ -642,6 +655,7 @@ async fn event_listener(
     groups: Vec::new(),
     cidr_whitelist: Vec::new(),
     key_max_age_secs: 0,
+    delete_after_disconnect_secs: 0,
   })
   .await
   .unwrap();
@@ -1966,6 +1980,7 @@ pub(super) async fn batch_answer_order_suite() {
         groups: Vec::new(),
         cidr_whitelist: Vec::new(),
         key_max_age_secs: 0,
+        delete_after_disconnect_secs: 0,
       })
       .await
       .unwrap()
@@ -1994,12 +2009,15 @@ pub(super) async fn batch_answer_order_suite() {
       query::onboarding_key::create_onboarding_key(
         query::onboarding_key::CreateOnboardingKeyQuery {
           name: String::from(name),
-          public_key: format!("{name}-pk"),
+          public_key: Some(format!("{name}-pk")),
           enabled: true,
           expires_at: None,
           groups: None,
           cidr_whitelist: Vec::new(),
           device_key_max_age_secs: 0,
+          device_delete_after_disconnect_secs: 0,
+          issuer_id: None,
+          rule_id: None,
         },
       )
       .await

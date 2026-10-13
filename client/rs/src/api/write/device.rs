@@ -68,6 +68,13 @@ pub struct CreateDevice {
   /// key's `device_key_max_age_secs` instead.
   #[serde(default)]
   pub key_max_age_secs: U64,
+  /// Delete the device once it has been gone this long, in seconds:
+  /// 0 (kept, the default) or at least 600, see
+  /// [DeviceRecord::delete_after_disconnect_secs]. A device
+  /// onboarding with an onboarding key always gets the key's
+  /// `device_delete_after_disconnect_secs` instead.
+  #[serde(default)]
+  pub delete_after_disconnect_secs: U64,
 }
 
 fn default_enabled() -> bool {
@@ -140,6 +147,11 @@ pub struct UpdateDevice {
   /// lifetime. The same value again changes nothing.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub key_max_age_secs: Option<U64>,
+  /// Delete the device once it has been gone this long, in seconds:
+  /// 0 (kept) or at least 600, see
+  /// [DeviceRecord::delete_after_disconnect_secs].
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub delete_after_disconnect_secs: Option<U64>,
 }
 
 /// Response for [UpdateDevice].

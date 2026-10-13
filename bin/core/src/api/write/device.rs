@@ -61,8 +61,11 @@ impl Resolve<WriteArgs> for CreateDevice {
       // ⚠️ otherwise client can set arbitrary groups.
       self.groups = key.groups.clone();
       // ⚠️ Same for the key lifetime: a device must not opt its
-      // ⚠️ own keys out of expiring.
+      // ⚠️ own keys out of expiring, nor out of being deleted once
+      // ⚠️ gone.
       self.key_max_age_secs = key.device_key_max_age_secs;
+      self.delete_after_disconnect_secs =
+        key.device_delete_after_disconnect_secs;
       // If incoming request cidr whitelist is empty,
       // use the onboarding key cidr whitelist.
       if self.cidr_whitelist.is_empty()

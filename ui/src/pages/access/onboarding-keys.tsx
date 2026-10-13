@@ -48,6 +48,15 @@ export default function OnboardingKeysPage() {
             ),
           },
           {
+            header: "Credential",
+            id: "credential",
+            enableSorting: false,
+            cell: ({ row }) =>
+              row.original.public_key
+                ? "Key pair"
+                : `${row.original.issuer_id} / ${row.original.rule_id}`,
+          },
+          {
             header: "Groups",
             accessorKey: "groups",
             cell: ({ row }) => (

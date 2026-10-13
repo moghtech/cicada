@@ -27,6 +27,19 @@ pub struct DeviceRecord {
   /// could not needs a recovery key. 0: keys never expire.
   #[serde(default)]
   pub key_max_age_secs: U64,
+  /// Ephemeral devices: Core deletes the device once it has been
+  /// gone (no websocket, no signed request) for this long, in
+  /// seconds (at least ten minutes: longer than a healthy device's
+  /// longest reconnect gap), counted from its last sign of life
+  /// (see `last_seen_at`, its creation before any) or Core's own
+  /// start, whichever is later. A disabled device is kept whatever
+  /// its window: an admin's hold. For the pods of a cluster,
+  /// onboarded with a new key each: nothing comes back for one. 0:
+  /// kept however long it is gone. A device onboarding with an
+  /// onboarding key gets the key's
+  /// `device_delete_after_disconnect_secs`.
+  #[serde(default)]
+  pub delete_after_disconnect_secs: U64,
   /// Whether device is enabled.
   /// Disabled devices cannot access any files.
   pub enabled: bool,

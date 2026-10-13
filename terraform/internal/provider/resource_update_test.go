@@ -1529,11 +1529,51 @@ func TestOnboardingKeyUpdateKeepsPrivateKey(t *testing.T) {
 		t.Fatal(diags)
 	}
 	body := fake.sent("/write/UpdateOnboardingKey")
-	if keys := keysOf(body); keys != "cidr_whitelist,device_key_max_age_secs,enabled,groups,id,name" {
+	if keys := keysOf(body); keys != "cidr_whitelist,device_delete_after_disconnect_secs,device_key_max_age_secs,enabled,groups,id,name" {
 		t.Errorf("body keys %s", keys)
 	}
 	if out.PrivateKey.ValueString() != "O_secret_O" || out.Name.ValueString() != "renamed" {
 		t.Errorf("state: %+v", out)
+	}
+}
+
+// TestOnboardingKeyUpdateSendsTheRuleWhenItChanges checks a bound key's
+// `issuer_id` / `rule_id` go in an update only when they changed, and
+// never for a key pair (Core refuses them on one).
+func TestOnboardingKeyUpdateSendsTheRuleWhenItChanges(t *testing.T) {
+	bound := func(rule string) onboardingKeyModel {
+		return onboardingKeyModel{
+			Id: types.StringValue("onbkey_2"), Name: types.StringValue("pods"), PrivateKey: types.StringValue(""),
+			PublicKey: types.StringValue(""), Enabled: types.BoolValue(true), Expires: types.Int64Value(0),
+			Groups: mustSet(t), CidrWhitelist: mustSet(t), DeviceKeyMaxAgeSecs: types.Int64Value(0),
+			DeviceDeleteAfterDisconnectSecs: types.Int64Value(900), IssuerId: types.StringValue("k8s"), RuleId: types.StringValue(rule),
+			CreatedAt: types.StringValue(testTime), UpdatedAt: types.StringValue(testTime),
+		}
+	}
+	cases := []struct {
+		name      string
+		prior     onboardingKeyModel
+		planned   onboardingKeyModel
+		ruleKeys  string
+		answerKey client.OnboardingKey
+	}{
+		{"moved", bound("a"), bound("b"), "cidr_whitelist,device_delete_after_disconnect_secs,device_key_max_age_secs,enabled,groups,id,issuer_id,name,rule_id",
+			client.OnboardingKey{Id: "onbkey_2", Name: "pods", IssuerId: "k8s", RuleId: "b", Enabled: true, CreatedAt: testTime, UpdatedAt: testTime}},
+		{"unchanged", bound("a"), bound("a"), "cidr_whitelist,device_delete_after_disconnect_secs,device_key_max_age_secs,enabled,groups,id,name",
+			client.OnboardingKey{Id: "onbkey_2", Name: "pods", IssuerId: "k8s", RuleId: "a", Enabled: true, CreatedAt: testTime, UpdatedAt: testTime}},
+	}
+	for _, c := range cases {
+		fake, cl := newFakeCore(t, map[string]fakeHandler{"/write/UpdateOnboardingKey": respond(c.answerKey)})
+		out, diags := runUpdate(t, &onboardingKeyResource{baseResource{client: cl}}, c.prior, c.planned)
+		if diags.HasError() {
+			t.Fatalf("%s: %v", c.name, diags)
+		}
+		if keys := keysOf(fake.sent("/write/UpdateOnboardingKey")); keys != c.ruleKeys {
+			t.Errorf("%s: body keys %s", c.name, keys)
+		}
+		if out.RuleId.ValueString() != c.answerKey.RuleId || out.PrivateKey.ValueString() != "" {
+			t.Errorf("%s: state %+v", c.name, out)
+		}
 	}
 }
 

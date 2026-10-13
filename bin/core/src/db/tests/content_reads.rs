@@ -176,6 +176,7 @@ pub(super) async fn content_read_guard_suite() {
         groups: vec![String::from("cread-group")],
         cidr_whitelist: Vec::new(),
         key_max_age_secs: 0,
+        delete_after_disconnect_secs: 0,
       },
     )
     .await
@@ -1138,6 +1139,7 @@ pub(super) async fn archived_read_suite() {
         groups: vec![String::from("aread-group")],
         cidr_whitelist: Vec::new(),
         key_max_age_secs: 0,
+        delete_after_disconnect_secs: 0,
       },
     )
     .await

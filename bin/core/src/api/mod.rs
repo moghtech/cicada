@@ -249,6 +249,7 @@ mod tests {
       created_at: now,
       updated_at: now,
       key_max_age_secs: 0,
+      delete_after_disconnect_secs: 0,
     });
     assert_eq!(traceparent(&device, &headers), Some(parent));
     let user: UserEntity =

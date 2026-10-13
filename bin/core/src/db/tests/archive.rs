@@ -102,6 +102,7 @@ pub(super) async fn batch_restore_suite() {
           groups: Vec::new(),
           cidr_whitelist: Vec::new(),
           key_max_age_secs: 0,
+          delete_after_disconnect_secs: 0,
         },
       )
       .await
@@ -1816,6 +1817,7 @@ pub(super) async fn batch_delete_suite() {
         groups: Vec::new(),
         cidr_whitelist: Vec::new(),
         key_max_age_secs: 0,
+        delete_after_disconnect_secs: 0,
       })
       .await
       .unwrap()
@@ -1851,12 +1853,15 @@ pub(super) async fn batch_delete_suite() {
       query::onboarding_key::create_onboarding_key(
         query::onboarding_key::CreateOnboardingKeyQuery {
           name: String::from(name),
-          public_key: format!("{name}-pk"),
+          public_key: Some(format!("{name}-pk")),
           enabled: true,
           expires_at: None,
           groups: None,
           cidr_whitelist: Vec::new(),
           device_key_max_age_secs: 0,
+          device_delete_after_disconnect_secs: 0,
+          issuer_id: None,
+          rule_id: None,
         },
       )
       .await
@@ -3528,6 +3533,7 @@ pub(super) async fn purge_gate_suite() {
       groups: vec![String::from("pgate")],
       cidr_whitelist: Vec::new(),
       key_max_age_secs: 0,
+      delete_after_disconnect_secs: 0,
     })
     .await
     .unwrap(),

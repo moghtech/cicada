@@ -28,6 +28,7 @@ pub(super) async fn devices_suite() {
     groups: Vec::new(),
     cidr_whitelist: Vec::new(),
     key_max_age_secs: 0,
+    delete_after_disconnect_secs: 0,
   })
   .await
   .unwrap();
@@ -70,6 +71,7 @@ pub(super) async fn devices_suite() {
     groups: Vec::new(),
     cidr_whitelist: Vec::new(),
     key_max_age_secs: 0,
+    delete_after_disconnect_secs: 0,
   })
   .await
   .unwrap();
@@ -569,6 +571,7 @@ pub(super) async fn device_keys_suite() {
     groups: Vec::new(),
     cidr_whitelist: Vec::new(),
     key_max_age_secs: 0,
+    delete_after_disconnect_secs: 0,
   };
   let key_list =
     |device: &cicada_client::entities::device::DeviceRecord| {
@@ -957,6 +960,7 @@ pub(super) async fn device_keys_suite() {
     groups: None,
     cidr_whitelist: None,
     key_max_age_secs: None,
+    delete_after_disconnect_secs: None,
   })
   .await
   .unwrap_err();
@@ -972,6 +976,7 @@ pub(super) async fn device_keys_suite() {
       groups: None,
       cidr_whitelist: None,
       key_max_age_secs: None,
+      delete_after_disconnect_secs: None,
     })
     .await
     .unwrap_err();
@@ -990,6 +995,7 @@ pub(super) async fn device_keys_suite() {
     groups: None,
     cidr_whitelist: None,
     key_max_age_secs: None,
+    delete_after_disconnect_secs: None,
   })
   .await
   .unwrap();
@@ -1048,6 +1054,9 @@ pub(super) async fn device_keys_suite() {
     device_key_max_age_secs: 0,
     groups: None,
     cidr_whitelist: None,
+    device_delete_after_disconnect_secs: 0,
+    issuer_id: None,
+    rule_id: None,
   }
   .resolve(&write_args(admin.clone()))
   .await
@@ -1061,6 +1070,9 @@ pub(super) async fn device_keys_suite() {
     groups: None,
     cidr_whitelist: None,
     device_key_max_age_secs: None,
+    device_delete_after_disconnect_secs: None,
+    issuer_id: None,
+    rule_id: None,
   };
   for (key, says) in [
     (

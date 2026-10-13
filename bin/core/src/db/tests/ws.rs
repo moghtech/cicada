@@ -40,6 +40,7 @@ fn ws_session_stands() {
     created_at: now,
     updated_at: now,
     key_max_age_secs: 0,
+    delete_after_disconnect_secs: 0,
   };
   // How a dual-stack socket reports TEST_IP.
   let mapped =
@@ -156,6 +157,7 @@ pub(super) async fn ws_interest_suite() {
     groups: vec![String::from("ws-interest-group")],
     cidr_whitelist: Vec::new(),
     key_max_age_secs: 0,
+    delete_after_disconnect_secs: 0,
   })
   .await
   .unwrap();
@@ -372,12 +374,17 @@ pub(super) async fn ws_interest_suite() {
     query::onboarding_key::create_onboarding_key(
       query::onboarding_key::CreateOnboardingKeyQuery {
         name: String::from("ws-interest-onboarding-key"),
-        public_key: String::from("ws-interest-onboarding-key-pk"),
+        public_key: Some(String::from(
+          "ws-interest-onboarding-key-pk",
+        )),
         enabled: true,
         expires_at: None,
         groups: Some(vec![String::from("ws-interest-group")]),
         cidr_whitelist: Vec::new(),
         device_key_max_age_secs: 0,
+        device_delete_after_disconnect_secs: 0,
+        issuer_id: None,
+        rule_id: None,
       },
     )
     .await
@@ -570,6 +577,7 @@ async fn ws_policy_change_suite() {
       groups: vec![String::from(group)],
       cidr_whitelist: Vec::new(),
       key_max_age_secs: 0,
+      delete_after_disconnect_secs: 0,
     })
   };
   let device_a = device("a", "ws-pc-group-a").await.unwrap();
@@ -979,6 +987,7 @@ async fn ws_implied_access_suite() {
       groups: vec![String::from(group)],
       cidr_whitelist: Vec::new(),
       key_max_age_secs: 0,
+      delete_after_disconnect_secs: 0,
     })
   };
   // The filesystem `ws-imp`, interpolating the environment
@@ -1284,6 +1293,7 @@ pub(super) async fn ws_shutdown_suite() {
       created_at: now,
       updated_at: now,
       key_max_age_secs: 0,
+      delete_after_disconnect_secs: 0,
     };
     let (outbound, outbound_rx) = tokio::sync::mpsc::channel(8);
     let conn = DeviceConnection::new(

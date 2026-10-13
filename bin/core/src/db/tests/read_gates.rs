@@ -274,6 +274,10 @@ fn read_gate(method: ReadRequestMethod) -> ReadGate {
     M::ListTrustedIssuers => {
       SuperAdmin(R::ListTrustedIssuers(ListTrustedIssuers {}))
     }
+    // Ids and names only: an admin's.
+    M::ListTrustedIssuerRules => {
+      Admin(R::ListTrustedIssuerRules(ListTrustedIssuerRules {}))
+    }
     // ==== ENCRYPTION KEY ====
     M::ListEncryptionKeys => {
       Users(R::ListEncryptionKeys(ListEncryptionKeys {
@@ -392,6 +396,7 @@ pub(super) async fn read_gate_suite() {
       groups: vec![String::from("read-gate-group")],
       cidr_whitelist: Vec::new(),
       key_max_age_secs: 0,
+      delete_after_disconnect_secs: 0,
     })
     .await
     .unwrap(),
@@ -450,7 +455,7 @@ pub(super) async fn read_gate_suite() {
   }
   // The walk covered the whole gated surface (update the counts
   // along with [read_gate]).
-  assert_eq!(admin_gated, 17);
+  assert_eq!(admin_gated, 18);
   assert_eq!(super_admin_gated, 2);
   assert_eq!(users_gated, 24);
 

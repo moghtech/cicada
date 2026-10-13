@@ -71,8 +71,8 @@ With that applied, any machine started with the onboarding key comes up in the `
 | `cicada_secret_mapping` | One remote location an environment resolves names from | Destroy deletes permanently |
 | `cicada_filesystem_provider` | A git host, or another Cicada Core, filesystems sync from | Destroy archives; `token_path` and a local `endpoint` need a super admin key |
 | `cicada_policy` | Grants of filesystems and environments to groups | Destroy deletes |
-| `cicada_device` | A device with its own key pair | Destroy deletes |
-| `cicada_onboarding_key` | The credential new Periphery devices start with | Destroy deletes; `private_key` is returned once |
+| `cicada_device` | A device with its own key pair | Destroy deletes; `delete_after_disconnect_secs` has Core delete it once gone that long, after which the next apply recreates it |
+| `cicada_onboarding_key` | The credential new Periphery devices start with | Destroy deletes; `private_key` is returned once; with `issuer_id` / `rule_id` the key is bound to a trusted issuer rule instead (devices present a platform token, no key is returned), and `device_delete_after_disconnect_secs` makes the devices it onboards ephemeral |
 | `cicada_user` | A local user | Destroy deletes; `admin` / `super_admin`, and super admin users, need a super admin key |
 | `cicada_encryption_key` | A `Memory` / `Disk` / `Database` / `External` key | Destroy archives; a `Memory` key needs `key`; a `Disk` `path`, `app`, `kms`, `key_provider` changes and a `Vault` `path` already holding a key need a super admin key, and so does destroying a `kms` key; always `create_before_destroy` |
 | `cicada_key_provider` | The KMS connection `External` keys live on | Destroy archives, refused while active keys live on it; path fields, and connection or credential changes while keys live on it, need a super admin key |
@@ -355,7 +355,9 @@ resource "cicada_device" "manual" {
 - `public_keys` is the device's full key list (at least one): Ed25519 public keys in base64 SPKI, checked at plan time, from the device's own key pair.
 - A Periphery that [rotates its own key](../setup/connect-devices.mdx#key-rotation), on its interval or because of `key_max_age_secs`, changes the list on the server: give such a device `lifecycle { ignore_changes = [public_keys] }`, or leave rotation off for Terraform-keyed devices.
 - `key_max_age_secs` and `device_key_max_age_secs` set [key expiry](../setup/connect-devices.mdx#key-expiry) and are validated at plan time (`0` for never, otherwise 3600 up to 100 years).
-- `private_key` is returned only at creation and kept (sensitive) in state, and `expires` cannot be changed after creation. Leave it out to have Core generate the key; a key of your own is PKCS#8 of an Ed25519 key (PEM or base64 DER, eg. from `openssl genpkey -algorithm ed25519`) or exactly 32 raw bytes. [Recovery keys](../setup/connect-devices.mdx#recovery-keys) have no resource: they are single-use credentials that would otherwise sit in state, so create them on the device page.
+- `delete_after_disconnect_secs` and `device_delete_after_disconnect_secs` make devices [ephemeral](../setup/connect-devices.mdx#ephemeral-devices), validated at plan time too (`0` keeps them, otherwise 600 up to 100 years); a device Core deleted is recreated on the next apply.
+- `issuer_id` and `rule_id` bind an onboarding key to a trusted issuer rule instead of a key pair, so devices [onboard with a platform token](../setup/connect-devices.mdx#onboard-with-a-platform-token): `private_key` and `public_key` stay empty, both ids go together (refused at plan time otherwise, and with a `private_key`), one key per rule, and adding or removing them replaces the key while a bound key moves to another rule in place.
+- `private_key` is returned only at creation (empty for a bound key) and kept (sensitive) in state, and `expires` cannot be changed after creation. Leave it out to have Core generate the key; a key of your own is PKCS#8 of an Ed25519 key (PEM or base64 DER, eg. from `openssl genpkey -algorithm ed25519`) or exactly 32 raw bytes. [Recovery keys](../setup/connect-devices.mdx#recovery-keys) have no resource: they are single-use credentials that would otherwise sit in state, so create them on the device page.
 
 <details>
 <summary>Refused public keys and onboarding key material</summary>

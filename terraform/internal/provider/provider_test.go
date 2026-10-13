@@ -22,6 +22,8 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/provider"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
@@ -147,6 +149,76 @@ func TestKeyMaxAge(t *testing.T) {
 		keyMaxAge{}.ValidateInt64(ctx, validator.Int64Request{Path: path.Root("key_max_age_secs"), ConfigValue: v}, &res)
 		if res.Diagnostics.HasError() {
 			t.Errorf("%v: diagnostics = %v, want none", v, res.Diagnostics)
+		}
+	}
+}
+
+// TestDeleteAfterDisconnect checks the `delete_after_disconnect_secs` /
+// `device_delete_after_disconnect_secs` validator against the range
+// Core accepts: 0 (the device is kept) or ten minutes up to 100 years.
+func TestDeleteAfterDisconnect(t *testing.T) {
+	ctx := context.Background()
+	cases := []struct {
+		secs int64
+		ok   bool
+	}{
+		{0, true},
+		{600, true},
+		{15 * 60, true},
+		{3153600000, true},
+		{1, false},
+		{299, false},
+		{599, false},
+		{3153600001, false},
+		{-1, false},
+	}
+	for _, c := range cases {
+		var res validator.Int64Response
+		req := validator.Int64Request{
+			Path:        path.Root("delete_after_disconnect_secs"),
+			ConfigValue: types.Int64Value(c.secs),
+		}
+		deleteAfterDisconnect{}.ValidateInt64(ctx, req, &res)
+		if res.Diagnostics.HasError() == c.ok {
+			t.Errorf("%d: diagnostics = %v, want ok = %v", c.secs, res.Diagnostics, c.ok)
+		}
+	}
+	for _, v := range []types.Int64{types.Int64Null(), types.Int64Unknown()} {
+		var res validator.Int64Response
+		deleteAfterDisconnect{}.ValidateInt64(ctx, validator.Int64Request{Path: path.Root("delete_after_disconnect_secs"), ConfigValue: v}, &res)
+		if res.Diagnostics.HasError() {
+			t.Errorf("%v: diagnostics = %v, want none", v, res.Diagnostics)
+		}
+	}
+}
+
+// TestCredentialKindChanges checks when an onboarding key's `issuer_id`
+// / `rule_id` plan replaces the key: a key pair becoming bound or a
+// bound key becoming a pair (an id set where none was, or cleared),
+// never a bound key moving to another rule, a new key, or an unknown
+// id (an issuer created in the same apply) on a key already bound.
+func TestCredentialKindChanges(t *testing.T) {
+	ctx := context.Background()
+	cases := []struct {
+		name    string
+		state   types.String
+		plan    types.String
+		config  types.String
+		replace bool
+	}{
+		{"pair bound", types.StringValue(""), types.StringValue("k8s"), types.StringValue("k8s"), true},
+		{"bound cleared", types.StringValue("k8s"), types.StringValue(""), types.StringNull(), true},
+		{"bound moved", types.StringValue("k8s"), types.StringValue("other"), types.StringValue("other"), false},
+		{"pair kept", types.StringValue(""), types.StringValue(""), types.StringNull(), false},
+		{"new key", types.StringNull(), types.StringValue("k8s"), types.StringValue("k8s"), false},
+		{"pair bound to an issuer of the same apply", types.StringValue(""), types.StringUnknown(), types.StringUnknown(), true},
+		{"bound key, issuer of the same apply", types.StringValue("k8s"), types.StringUnknown(), types.StringUnknown(), false},
+	}
+	for _, c := range cases {
+		var res stringplanmodifier.RequiresReplaceIfFuncResponse
+		credentialKindChanges(ctx, planmodifier.StringRequest{Path: path.Root("issuer_id"), StateValue: c.state, PlanValue: c.plan, ConfigValue: c.config}, &res)
+		if res.RequiresReplace != c.replace {
+			t.Errorf("%s: replace = %v, want %v", c.name, res.RequiresReplace, c.replace)
 		}
 	}
 }

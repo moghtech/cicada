@@ -112,6 +112,20 @@ export interface DeviceRecord {
 	 */
 	key_max_age_secs?: U64;
 	/**
+	 * Ephemeral devices: Core deletes the device once it has been
+	 * gone (no websocket, no signed request) for this long, in
+	 * seconds (at least ten minutes: longer than a healthy device's
+	 * longest reconnect gap), counted from its last sign of life
+	 * (see `last_seen_at`, its creation before any) or Core's own
+	 * start, whichever is later. A disabled device is kept whatever
+	 * its window: an admin's hold. For the pods of a cluster,
+	 * onboarded with a new key each: nothing comes back for one. 0:
+	 * kept however long it is gone. A device onboarding with an
+	 * onboarding key gets the key's
+	 * `device_delete_after_disconnect_secs`.
+	 */
+	delete_after_disconnect_secs?: U64;
+	/**
 	 * Whether device is enabled.
 	 * Disabled devices cannot access any files.
 	 */
@@ -1083,10 +1097,24 @@ export interface OnboardingKeyRecord {
 	/** The name of the onboarding key */
 	name: string;
 	/**
-	 * The onboarding public key.
-	 * This is used to authenticate onboarding requests.
+	 * The onboarding public key, which onboarding requests signed
+	 * with the key pair are verified with. Empty for a key bound to
+	 * a trusted issuer rule (`issuer_id` / `rule_id`), which is
+	 * presented with a platform token instead.
 	 */
 	public_key: string;
+	/**
+	 * For a key bound to a trusted issuer rule: the id of the
+	 * trusted issuer (the Core config's, or a stored issuer's) whose
+	 * rule `rule_id` a platform token has to be verified by and
+	 * match to onboard with this key. Empty for a key pair.
+	 */
+	issuer_id?: string;
+	/**
+	 * The id of the rule of `issuer_id`, see there. Empty for a key
+	 * pair.
+	 */
+	rule_id?: string;
 	/**
 	 * Whether onboarding key is enabled.
 	 * Disabled onboarding keys cannot onboard devices.
@@ -1103,6 +1131,12 @@ export interface OnboardingKeyRecord {
 	 * 0: their keys never expire.
 	 */
 	device_key_max_age_secs?: U64;
+	/**
+	 * Devices which onboard using this key get this
+	 * [delete_after_disconnect_secs](crate::entities::device::DeviceRecord::delete_after_disconnect_secs).
+	 * 0: they are kept however long they are gone.
+	 */
+	device_delete_after_disconnect_secs?: U64;
 	/** Expiry timestamp, or null for no expiry. */
 	expires_at?: Iso8601Timestamp;
 	/**
@@ -2744,6 +2778,38 @@ export type ListSecretsResponse = SecretListItem[];
 export type ListSigningKeysResponse = SigningKeyRecord[];
 
 /**
+ * One rule of a trusted issuer, by id and name: what an admin
+ * binding an onboarding key to it needs to know, and nothing else
+ * of the issuer's configuration (which super admins list with
+ * [ListTrustedIssuers](crate::api::read::ListTrustedIssuers)).
+ */
+export interface TrustedIssuerRuleItem {
+	/**
+	 * The issuer's id on the auth api (the Core config's `id`, or a
+	 * stored issuer's `issuer_id`): what an onboarding key's
+	 * `issuer_id` names.
+	 */
+	issuer_id: string;
+	/** The issuer's display name. */
+	issuer_name: string;
+	/** Whether the issuer takes tokens. */
+	issuer_enabled: boolean;
+	/** The rule's id: what an onboarding key's `rule_id` names. */
+	rule_id: string;
+	/** The rule's display name. */
+	rule_name: string;
+	/** Whether the rule takes tokens. */
+	rule_enabled: boolean;
+	/** The onboarding key bound to the rule, if any (one per rule). */
+	onboarding_key_id?: OnboardingKeyId;
+	/** That key's name. */
+	onboarding_key_name?: string;
+}
+
+/** Response for [ListTrustedIssuerRules]. */
+export type ListTrustedIssuerRulesResponse = TrustedIssuerRuleItem[];
+
+/**
  * The id of a token issuer trusted for workload identity, as
  * stored on the database. The issuers are managed, and listed,
  * over the auth api (`/auth/manage/ListTrustedIssuers`, whose
@@ -3494,6 +3560,14 @@ export interface CreateDevice {
 	 * key's `device_key_max_age_secs` instead.
 	 */
 	key_max_age_secs?: U64;
+	/**
+	 * Delete the device once it has been gone this long, in seconds:
+	 * 0 (kept, the default) or at least 600, see
+	 * [DeviceRecord::delete_after_disconnect_secs]. A device
+	 * onboarding with an onboarding key always gets the key's
+	 * `device_delete_after_disconnect_secs` instead.
+	 */
+	delete_after_disconnect_secs?: U64;
 }
 
 /**
@@ -4103,6 +4177,27 @@ export interface CreateOnboardingKey {
 	 * or at least 3600.
 	 */
 	device_key_max_age_secs?: U64;
+	/**
+	 * Devices which onboard using this key get this
+	 * `delete_after_disconnect_secs`, see
+	 * [DeviceRecord::delete_after_disconnect_secs](crate::entities::device::DeviceRecord::delete_after_disconnect_secs):
+	 * 0 (they are kept, the default) or at least 600.
+	 */
+	device_delete_after_disconnect_secs?: U64;
+	/**
+	 * Bind the key to a trusted issuer rule instead of a key pair:
+	 * the id of the trusted issuer (the Core config's, or a stored
+	 * one's) and, in `rule_id`, of the rule of it. Devices then
+	 * onboard by presenting a platform token the rule accepts (a
+	 * Kubernetes service account token, say) as `Authorization:
+	 * Bearer` with `X-API-TYPE: OnboardingKey`, and the response
+	 * carries no private key. Both of `issuer_id` and `rule_id` or
+	 * neither (400), the rule has to exist (400), one key per rule
+	 * (409), and no `private_key` with them (400).
+	 */
+	issuer_id?: string;
+	/** The id of the rule of `issuer_id`, see there. */
+	rule_id?: string;
 	/**
 	 * Devices which onboard using this key will automatically
 	 * get these groups. Stored trimmed, without empty or repeated
@@ -6817,6 +6912,18 @@ export interface ListSigningKeys {
 }
 
 /**
+ * List the rules of every trusted issuer in force (the Core
+ * config's and the stored ones) by id and name, with the onboarding
+ * key bound to each if any: what an admin binding an onboarding key
+ * to a rule picks from. Admin only (403 otherwise), unlike the
+ * issuers' configuration, which stays super admin only
+ * ([ListTrustedIssuers]): ids, names and status say nothing of
+ * what a rule accepts. Response: [ListTrustedIssuerRulesResponse].
+ */
+export interface ListTrustedIssuerRules {
+}
+
+/**
  * List the token issuers trusted for workload identity stored on
  * the database, in creation order: the id the audit log names
  * each by, next to its auth id. Super admin only, like the
@@ -7843,6 +7950,12 @@ export interface UpdateDevice {
 	 * lifetime. The same value again changes nothing.
 	 */
 	key_max_age_secs?: U64;
+	/**
+	 * Delete the device once it has been gone this long, in seconds:
+	 * 0 (kept) or at least 600, see
+	 * [DeviceRecord::delete_after_disconnect_secs].
+	 */
+	delete_after_disconnect_secs?: U64;
 }
 
 /**
@@ -8656,6 +8769,21 @@ export interface UpdateOnboardingKey {
 	 * Devices already onboarded keep theirs.
 	 */
 	device_key_max_age_secs?: U64;
+	/**
+	 * Devices which onboard using this key from now on get this
+	 * `delete_after_disconnect_secs`: 0 (kept) or at least 600.
+	 * Devices already onboarded keep theirs.
+	 */
+	device_delete_after_disconnect_secs?: U64;
+	/**
+	 * For a key bound to a trusted issuer rule: bind it to another
+	 * issuer (and / or `rule_id`), which has to exist (400). Refused
+	 * on a key pair (400). Like a new public key, needs a recent
+	 * login from a session.
+	 */
+	issuer_id?: string;
+	/** The rule of `issuer_id` (or of the issuer kept), see there. */
+	rule_id?: string;
 }
 
 /**
@@ -9160,6 +9288,7 @@ export type ReadRequest =
 	| { type: "GetKeyProvider", params: GetKeyProvider }
 	| { type: "ListLoginProviders", params: ListLoginProviders }
 	| { type: "ListTrustedIssuers", params: ListTrustedIssuers }
+	| { type: "ListTrustedIssuerRules", params: ListTrustedIssuerRules }
 	| { type: "ListEncryptionKeys", params: ListEncryptionKeys }
 	| { type: "ListArchivedEncryptionKeys", params: ListArchivedEncryptionKeys }
 	| { type: "GetEncryptionKey", params: GetEncryptionKey }

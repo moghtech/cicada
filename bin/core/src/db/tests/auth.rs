@@ -172,6 +172,7 @@ pub(super) async fn auth_client_suite() {
     groups: Vec::new(),
     cidr_whitelist: Vec::new(),
     key_max_age_secs: 0,
+    delete_after_disconnect_secs: 0,
   })
   .await
   .unwrap();
@@ -222,12 +223,15 @@ pub(super) async fn auth_client_suite() {
   let live = query::onboarding_key::create_onboarding_key(
     query::onboarding_key::CreateOnboardingKeyQuery {
       name: String::from("auth-suite-live-key"),
-      public_key: String::from("auth-suite-live-key-pk"),
+      public_key: Some(String::from("auth-suite-live-key-pk")),
       enabled: true,
       expires_at: None,
       groups: None,
       cidr_whitelist: Vec::new(),
       device_key_max_age_secs: 0,
+      device_delete_after_disconnect_secs: 0,
+      issuer_id: None,
+      rule_id: None,
     },
   )
   .await
@@ -242,7 +246,7 @@ pub(super) async fn auth_client_suite() {
   query::onboarding_key::create_onboarding_key(
     query::onboarding_key::CreateOnboardingKeyQuery {
       name: String::from("auth-suite-future-key"),
-      public_key: String::from("auth-suite-future-key-pk"),
+      public_key: Some(String::from("auth-suite-future-key-pk")),
       enabled: true,
       expires_at: Some(
         chrono::Utc::now() + chrono::TimeDelta::hours(1),
@@ -250,6 +254,9 @@ pub(super) async fn auth_client_suite() {
       groups: None,
       cidr_whitelist: Vec::new(),
       device_key_max_age_secs: 0,
+      device_delete_after_disconnect_secs: 0,
+      issuer_id: None,
+      rule_id: None,
     },
   )
   .await
@@ -262,7 +269,7 @@ pub(super) async fn auth_client_suite() {
   query::onboarding_key::create_onboarding_key(
     query::onboarding_key::CreateOnboardingKeyQuery {
       name: String::from("auth-suite-expired-key"),
-      public_key: String::from("auth-suite-expired-key-pk"),
+      public_key: Some(String::from("auth-suite-expired-key-pk")),
       enabled: true,
       expires_at: Some(
         chrono::Utc::now() - chrono::TimeDelta::hours(1),
@@ -270,6 +277,9 @@ pub(super) async fn auth_client_suite() {
       groups: None,
       cidr_whitelist: Vec::new(),
       device_key_max_age_secs: 0,
+      device_delete_after_disconnect_secs: 0,
+      issuer_id: None,
+      rule_id: None,
     },
   )
   .await
@@ -287,12 +297,15 @@ pub(super) async fn auth_client_suite() {
   query::onboarding_key::create_onboarding_key(
     query::onboarding_key::CreateOnboardingKeyQuery {
       name: String::from("auth-suite-disabled-key"),
-      public_key: String::from("auth-suite-disabled-key-pk"),
+      public_key: Some(String::from("auth-suite-disabled-key-pk")),
       enabled: false,
       expires_at: None,
       groups: None,
       cidr_whitelist: Vec::new(),
       device_key_max_age_secs: 0,
+      device_delete_after_disconnect_secs: 0,
+      issuer_id: None,
+      rule_id: None,
     },
   )
   .await
@@ -419,6 +432,9 @@ pub(super) async fn auth_client_suite() {
         groups: None,
         cidr_whitelist: None,
         device_key_max_age_secs: None,
+        device_delete_after_disconnect_secs: None,
+        issuer_id: None,
+        rule_id: None,
       }),
       WriteRequest::DeletePolicy(DeletePolicy {
         id: PolicyId::from_u128(1),
@@ -760,6 +776,7 @@ pub(super) async fn metadata_read_suite() {
         groups: vec![String::from("meta-readers")],
         cidr_whitelist: Vec::new(),
         key_max_age_secs: 0,
+        delete_after_disconnect_secs: 0,
       },
     )
     .await
@@ -769,12 +786,15 @@ pub(super) async fn metadata_read_suite() {
     query::onboarding_key::create_onboarding_key(
       query::onboarding_key::CreateOnboardingKeyQuery {
         name: String::from("meta-onboarding-key"),
-        public_key: String::from("meta-onboarding-key-pk"),
+        public_key: Some(String::from("meta-onboarding-key-pk")),
         enabled: true,
         expires_at: None,
         groups: None,
         cidr_whitelist: Vec::new(),
         device_key_max_age_secs: 0,
+        device_delete_after_disconnect_secs: 0,
+        issuer_id: None,
+        rule_id: None,
       },
     )
     .await
@@ -1851,6 +1871,7 @@ pub(super) async fn api_key_auth_suite() {
         groups: Vec::new(),
         cidr_whitelist: Vec::new(),
         key_max_age_secs: 0,
+        delete_after_disconnect_secs: 0,
       },
     )
     .await

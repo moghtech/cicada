@@ -286,6 +286,7 @@ pub(super) async fn cidr_whitelist_suite() {
     groups: Vec::new(),
     cidr_whitelist: vec![String::from("192.168.0.0/16")],
     key_max_age_secs: 0,
+    delete_after_disconnect_secs: 0,
   })
   .await
   .unwrap();
@@ -330,6 +331,7 @@ pub(super) async fn cidr_whitelist_suite() {
     groups: None,
     cidr_whitelist: Some(Vec::new()),
     key_max_age_secs: None,
+    delete_after_disconnect_secs: None,
   })
   .await
   .unwrap();
@@ -340,12 +342,15 @@ pub(super) async fn cidr_whitelist_suite() {
   let onboarding_key = query::onboarding_key::create_onboarding_key(
     query::onboarding_key::CreateOnboardingKeyQuery {
       name: String::from("cidr-onboarding-key"),
-      public_key: String::from("cidr-onboarding-key-pk"),
+      public_key: Some(String::from("cidr-onboarding-key-pk")),
       enabled: true,
       expires_at: None,
       groups: None,
       cidr_whitelist: vec![String::from("192.168.0.0/16")],
       device_key_max_age_secs: 0,
+      device_delete_after_disconnect_secs: 0,
+      issuer_id: None,
+      rule_id: None,
     },
   )
   .await
@@ -395,6 +400,7 @@ pub(super) async fn cidr_whitelist_suite() {
     groups: vec![String::from("not-the-keys-groups")],
     cidr_whitelist: Vec::new(),
     key_max_age_secs: 0,
+    delete_after_disconnect_secs: 0,
   }
   .resolve(&wargs_onboarding)
   .await
@@ -410,6 +416,7 @@ pub(super) async fn cidr_whitelist_suite() {
     groups: Vec::new(),
     cidr_whitelist: vec![String::from(" 192.168.1.0/24 ")],
     key_max_age_secs: 0,
+    delete_after_disconnect_secs: 0,
   }
   .resolve(&wargs_onboarding)
   .await
@@ -425,6 +432,7 @@ pub(super) async fn cidr_whitelist_suite() {
       groups: Vec::new(),
       cidr_whitelist: vec![String::from("nope")],
       key_max_age_secs: 0,
+      delete_after_disconnect_secs: 0,
     }
     .resolve(&wargs_onboarding)
     .await,
@@ -443,6 +451,7 @@ pub(super) async fn cidr_whitelist_suite() {
       groups: Vec::new(),
       cidr_whitelist: vec![String::from("10.0.0.0/8")],
       key_max_age_secs: 0,
+      delete_after_disconnect_secs: 0,
     }
     .resolve(&wargs_onboarding)
     .await,
@@ -464,6 +473,9 @@ pub(super) async fn cidr_whitelist_suite() {
     groups: None,
     cidr_whitelist: Some(Vec::new()),
     device_key_max_age_secs: None,
+    device_delete_after_disconnect_secs: None,
+    issuer_id: None,
+    rule_id: None,
   })
   .await
   .unwrap();
@@ -485,6 +497,7 @@ pub(super) async fn cidr_whitelist_suite() {
       String::from("::ffff:1.2.3.4"),
     ]),
     key_max_age_secs: None,
+    delete_after_disconnect_secs: None,
   }
   .resolve(&wargs)
   .await
@@ -517,6 +530,7 @@ pub(super) async fn cidr_whitelist_suite() {
       String::from("  "),
     ]),
     key_max_age_secs: None,
+    delete_after_disconnect_secs: None,
   }
   .resolve(&wargs)
   .await
@@ -533,6 +547,7 @@ pub(super) async fn cidr_whitelist_suite() {
         groups: None,
         cidr_whitelist: Some(vec![String::from(invalid)]),
         key_max_age_secs: None,
+        delete_after_disconnect_secs: None,
       }
       .resolve(&wargs)
       .await,
@@ -546,6 +561,7 @@ pub(super) async fn cidr_whitelist_suite() {
         groups: Vec::new(),
         cidr_whitelist: vec![String::from(invalid)],
         key_max_age_secs: 0,
+        delete_after_disconnect_secs: 0,
       }
       .resolve(&wargs)
       .await,
@@ -600,6 +616,9 @@ pub(super) async fn cidr_whitelist_suite() {
         groups: None,
         cidr_whitelist: Some(vec![String::from(invalid)]),
         device_key_max_age_secs: None,
+        device_delete_after_disconnect_secs: None,
+        issuer_id: None,
+        rule_id: None,
       }
       .resolve(&wargs)
       .await,
@@ -614,6 +633,9 @@ pub(super) async fn cidr_whitelist_suite() {
         groups: None,
         cidr_whitelist: Some(vec![String::from(invalid)]),
         device_key_max_age_secs: 0,
+        device_delete_after_disconnect_secs: 0,
+        issuer_id: None,
+        rule_id: None,
       }
       .resolve(&wargs)
       .await,
@@ -633,6 +655,9 @@ pub(super) async fn cidr_whitelist_suite() {
       groups: None,
       cidr_whitelist: None,
       device_key_max_age_secs: 0,
+      device_delete_after_disconnect_secs: 0,
+      issuer_id: None,
+      rule_id: None,
     }
     .resolve(&wargs)
     .await,
@@ -647,6 +672,9 @@ pub(super) async fn cidr_whitelist_suite() {
     groups: None,
     cidr_whitelist: Some(vec![String::from(" 172.16.0.0/12 ")]),
     device_key_max_age_secs: 0,
+    device_delete_after_disconnect_secs: 0,
+    issuer_id: None,
+    rule_id: None,
   }
   .resolve(&wargs)
   .await
@@ -687,6 +715,7 @@ pub(super) async fn cidr_whitelist_suite() {
     groups: Vec::new(),
     cidr_whitelist: vec![String::from("192.168.5.0/24")],
     key_max_age_secs: 0,
+    delete_after_disconnect_secs: 0,
   }
   .resolve(&wargs)
   .await

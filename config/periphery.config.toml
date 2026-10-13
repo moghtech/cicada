@@ -143,6 +143,16 @@ private_key = "file:/etc/cicada/keys/cperiphery.key"
 ## Default: none
 # onboarding_key = "O_MYKEY_O"
 
+## Or onboard with a platform token Core trusts, through a trusted
+## issuer rule an onboarding key is bound to: a Kubernetes pod's
+## projected service account token, say. The token itself, or
+## file:<path> to read it at every onboarding (the platform rotates
+## it). One of onboarding_key and onboarding_token.
+## Env: CICADA_ONBOARDING_TOKEN, or CICADA_ONBOARDING_TOKEN_FILE
+## (names the file, the same as file:<path>)
+## Default: none
+# onboarding_token = "file:/var/run/secrets/cicada/token"
+
 ## A single-use recovery key from the device page (Recovery keys),
 ## for when the device's own key no longer authenticates (expired,
 ## lost, or replaced): Periphery then generates a new key pair and

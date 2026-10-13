@@ -23,6 +23,8 @@ CICADA_DEVICE_NAME="my-device"
 - Devices onboarded with the key inherit the key's **groups**, granting them immediate access through [policies](../access-control.md#policies) and [implied access](../access-control.md#implied-access).
 - Keys take an expiry (1 day, 7 days, 30 days, or never), can be restricted to [source IPs](../access-control.md#source-ip-whitelists), and can be disabled or deleted at any time. They are reusable until then, and can only ever register devices.
 - A key can set a **device key max age**, which every device it onboards gets, so the onboarded device keys subsequently [expire](#key-expiry) unless rotated.
+- A key can set **delete devices after disconnect**, which every device it onboards gets: Core deletes the device once it has been gone that long, see [Ephemeral devices](#ephemeral-devices).
+- A key can be bound to a **trusted issuer rule** instead of holding a key pair: devices then onboard with the token their platform gave them, see [Onboard with a platform token](#onboard-with-a-platform-token).
 - Onboarding can only create a _new_ device. If an existing device's key expires, use a [recovery key](#recovery-keys) to re-authenticate.
 
 The same key in [Terraform](../ecosystem/terraform.md):
@@ -43,6 +45,92 @@ output "onboarding_key" {
   sensitive = true
 }
 ```
+
+### Onboard with a platform token
+
+A pod or a CI job already holds a token its platform signed for it. Instead of distributing an onboarding key, bind the key to a rule of a [trusted issuer](./advanced.mdx#workload-identity) and let the device present that token: Core verifies it with the issuer's keys, matches the rule, and the device onboards with the key's groups, source IPs and lifetimes. Nothing secret is handed out, and the device's own key is generated on the device as always.
+
+```mermaid
+sequenceDiagram
+    participant K as Kubernetes
+    participant P as Periphery (pod)
+    participant C as Core
+    K-->>P: projected service account token, audience = Cicada's URL
+    P->>C: CreateDevice, Authorization: Bearer token, X-API-TYPE: OnboardingKey
+    Note over C: issuer keys verify the token, a rule an onboarding key is bound to matches
+    C-->>P: device registered with the key's groups
+    P->>C: connect to websocket, signed with the device key
+```
+
+1. Trust the cluster as an issuer, with a rule matching the service account. Most clusters' keys are not reachable from outside, so give them as a static key set: `kubectl get --raw /openid/v1/jwks`; the issuer is the `issuer` of `kubectl get --raw /.well-known/openid-configuration`.
+
+```toml title="core.config.toml"
+# At the END of the config file: keys after a [[table]] header belong to it.
+[[trusted_issuers]]
+id = "k8s"
+name = "Kubernetes"
+enabled = true
+issuer = "https://kubernetes.default.svc.cluster.local"
+keys = { source = "Static", params = '{"keys":[...]}' }   # kubectl get --raw /openid/v1/jwks
+audiences = ["https://cicada.example.com"]                 # the audience the pods request
+
+[[trusted_issuers.rules]]
+id = "periphery"                                           # what the onboarding key binds to
+name = "Periphery pods"
+enabled = true
+claims = [{ claim = "sub", pattern = "system:serviceaccount:apps:cicada-periphery" }]
+```
+
+2. Create the onboarding key bound to the rule (Onboarding Keys page, credential *Trusted issuer rule*, picking the issuer and rule by name; or Terraform), with the groups the devices get. Pods never come back for a device that is gone, so give it a [delete after disconnect](#ephemeral-devices) window.
+
+```hcl title="main.tf"
+resource "cicada_onboarding_key" "pods" {
+  name      = "periphery-pods"
+  groups    = ["app-servers"]
+  issuer_id = "k8s"         # or cicada_trusted_issuer.k8s.id
+  rule_id   = "periphery"   # or cicada_trusted_issuer.k8s.rules[0].id
+  # Delete the device of a pod that has been gone 15 minutes.
+  device_delete_after_disconnect_secs = 15 * 60
+}
+```
+
+3. Give the pod a projected token for Cicada's audience, and point Periphery at it: `file:` reads it at every onboarding, since the kubelet rotates it. One device per pod: name it after the pod.
+
+```yaml title="periphery.yaml"
+spec:
+  serviceAccountName: cicada-periphery
+  containers:
+    - name: cperiphery
+      image: ghcr.io/moghtech/cicada-periphery:0
+      env:
+        - name: CICADA_CORE_ADDRESS
+          value: https://cicada.example.com
+        - name: CICADA_ONBOARDING_TOKEN
+          value: file:/var/run/secrets/cicada/token
+        - name: CICADA_DEVICE_NAME
+          valueFrom: { fieldRef: { fieldPath: metadata.name } }
+      volumeMounts:
+        - { name: cicada-token, mountPath: /var/run/secrets/cicada, readOnly: true }
+  volumes:
+    - name: cicada-token
+      projected:
+        sources:
+          - serviceAccountToken:
+              path: token
+              audience: https://cicada.example.com
+              expirationSeconds: 600
+```
+
+<details>
+<summary>What Core checks, and what is refused</summary>
+
+- The token is verified as a [token exchange](./advanced.mdx#workload-identity) verifies one (the issuer's keys, audience and age), then matched to the issuer's rules in order, among the rules an enabled onboarding key is bound to only: an earlier rule without a key never shadows one. A token no bound rule accepts is refused with `400`, counting against the exchange rate limit of the ip (with no key bound at all, `401` before any issuer is asked); a key disabled or expired with `401`; a request from outside the key's source IPs with `403`. Periphery retries a refused token with the same backoff as a refused key, reading the file again each time.
+- One onboarding key per rule, and a key is what it was created as: a key pair never becomes a bound key or the other way round, while a bound key can move to another rule (a change which, like a new public key, needs a recent login from a session). A disabled or expired key still claims its rule: tokens matching it are refused (`401`) rather than taken by a later rule another key is bound to.
+- The device is created exactly as with a key pair: the key's groups, source IPs (unless the device declares its own), key max age and delete after disconnect window apply, whatever the request asks. The [audit log](../audit-logs.md) records the `CreateDevice` with the onboarding key as its actor, and Core's log line names the token's subject.
+- The token proves who asks, once. Afterwards the device authenticates with its own key, and the token is read again only when Core does not know the device (a pod recreated without its key volume, a device deleted). Keep the projected token short lived and the rule narrow: `sub` is `system:serviceaccount:<namespace>:<name>`, and the nested claims are addressed with dots (`kubernetes.io.namespace`).
+- Core never asks the cluster: a static key set has to be updated when the cluster rotates its signing keys (discovery works when the cluster's issuer URL is reachable from Core). Any trusted issuer works the same way, a CI platform's tokens included, and applications using the [direct loader](../application-loader.md) onboard with `CICADA_ONBOARDING_TOKEN` too.
+
+</details>
 
 ## Run Periphery with Docker Compose
 
@@ -75,6 +163,7 @@ Set the environment in the compose file. Every variable here is also a field of 
 | ------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `CICADA_CORE_ADDRESS`                                  | Core's address, reachable from the device. `CICADA_ADDRESS` is an accepted alias, matching the clients and the [Terraform provider](../ecosystem/terraform.md); when both are set the canonical one wins and Periphery warns.                                                                                     |
 | `CICADA_ONBOARDING_KEY`                                | The [onboarding key](#create-an-onboarding-key). To keep it out of the compose file, point `CICADA_ONBOARDING_KEY_FILE` at a path instead, which pairs naturally with docker secrets or a mounted Kubernetes secret.                                                                                              |
+| `CICADA_ONBOARDING_TOKEN`                              | A platform token to onboard with instead of an onboarding key, see [Onboard with a platform token](#onboard-with-a-platform-token): the token itself, or `file:<path>` to read it at every onboarding (a projected token the kubelet rotates); `CICADA_ONBOARDING_TOKEN_FILE` names the file the same way. One of the two. |
 | `CICADA_DEVICE_NAME`                                   | The device's name, unique.                                                                                                                                                                                                                                                                                        |
 | `CICADA_FILESYSTEMS`                                   | The filesystem [mount specs](../mounts.md), separated by `;` or newlines.                                                                                                                                                                                                                                         |
 | `CICADA_ENVIRONMENTS`                                  | [Environment file mounts](../mounts.md#environment-file-mounts), separated the same way.                                                                                                                                                                                                                          |
@@ -92,7 +181,7 @@ Every variable also has a `_FILE` form, the path of a file holding its value (a 
 On first start, Periphery generates its private key (persisted in the `keys` volume), registers with the onboarding key, and opens its websocket. Once the device is registered, the onboarding key is no longer needed. The same flow also applies for applications using the [direct loader](../application-loader.md).
 
 :::note
-Onboarding needs both a `CICADA_ONBOARDING_KEY` and a `CICADA_DEVICE_NAME` set. Without them, Periphery logs that it cannot authenticate and retries. Neither are required or used again after onboarding.
+Onboarding needs a `CICADA_DEVICE_NAME` and one of `CICADA_ONBOARDING_KEY` or `CICADA_ONBOARDING_TOKEN` set (both set is a startup error). Without them, Periphery logs that it cannot authenticate and retries. None are required or used again after onboarding.
 :::
 
 #### Onboarding flow
@@ -230,13 +319,22 @@ Devices are managed on the UI's Devices page. Disabling one instantly cuts off a
 
 | Core status code         | Meaning                                                                                                                                                                | Periphery behavior                                                                    |
 | ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
-| `401`, unknown device    | Deleted, or never registered                                                                                                                                           | Onboards with its onboarding key                                                      |
+| `401`, unknown device    | Deleted, or never registered                                                                                                                                           | Onboards with its onboarding key or platform token                                                      |
 | `403`, device disabled   | An admin disabled it                                                                                                                                                   | Logs the reason and retries with backoff, re-enabling it in the UI brings it back     |
 | `403`, key expired       | The key passed its [max age](#key-expiry)                                                                                                                              | Needs a [recovery key](#recovery-keys), or the key max age changed on the device page |
 | `401`, timestamp refused | The device's clock sync is outside of [the request tolerance](./advanced.mdx#signed-request-timestamps) (a second by default) and needs to be synced with Core's clock | Logs that the clocks differ, retries with backoff                                     |
 | `401`, host refused      | Core is not configured with the [address](#cores-address) the device uses                                                                                              | Logs it, retries with backoff, never onboards                                         |
 
 Core refuses a timestamp or host before it looks at the key, so nothing is registered and no recovery key is used up.
+
+### Ephemeral devices
+
+Pods come and go, and each onboards as a new device, so nothing ever comes back for the device of a pod that is gone. A **delete after disconnect** window, set on the onboarding key (every device it onboards gets it) or on the device itself, has Core delete the device, keys included, once it has been gone that long: no websocket and no signed request, counted from its last sign of life or from Core's own start, whichever is later, so an outage of Core never deletes the devices waiting to reconnect. The window is ten minutes at least, longer than a healthy device's longest reconnect gap (Core's liveness timeout, then a reconnect backoff of up to `ws_reconnect_max_backoff_secs`, five minutes by default: raise the window along with that setting); *Never*, the default, keeps the device.
+
+- Core looks every minute. Each deletion is a `Delete` record of the actor `Core` in the [audit log](../audit-logs.md) (`DeleteEphemeralDevice`).
+- A **disabled** device is never deleted, whatever its window: the deletion would let its pod onboard again as a fresh, enabled device. To be rid of an ephemeral workload for good, disable (or delete) its onboarding key, or narrow the trusted issuer rule, and then the device.
+- A device that does come back is unknown to Core and onboards anew, its name free again. One whose pod kept its key volume still onboards as a new device, the deleted one's keys having gone with it.
+- In Terraform: `device_delete_after_disconnect_secs` on `cicada_onboarding_key`, `delete_after_disconnect_secs` on `cicada_device` (a device Terraform created and Core deleted is recreated on the next apply).
 
 ### Device keys
 
