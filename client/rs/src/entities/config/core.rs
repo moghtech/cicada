@@ -300,10 +300,28 @@ pub struct CoreConfig {
   /// environment `app1` and the filesystem `app1`. Turn it off when
   /// group names come from elsewhere, eg. an OIDC provider's
   /// `groups_claim`, and must not reach an environment or
-  /// filesystem by matching its name.
+  /// filesystem by matching its name (for users alone, see
+  /// `disable_user_implied_group_access`).
   /// Default: false
   #[serde(default)]
   pub disable_implied_group_access: bool,
+
+  /// Implied group access for users alone, whatever
+  /// `disable_implied_group_access` says: `true` turns it off for
+  /// users, `false` keeps it on for them. Set it when only the
+  /// users' group names come from elsewhere (an OIDC provider's
+  /// `groups_claim`), so devices, whose groups an onboarding key or
+  /// an admin sets, keep reading by group name.
+  /// Default: unset (follows `disable_implied_group_access`)
+  #[serde(default)]
+  pub disable_user_implied_group_access: Option<bool>,
+
+  /// Implied group access for devices alone, whatever
+  /// `disable_implied_group_access` says: `true` turns it off for
+  /// devices, `false` keeps it on for them.
+  /// Default: unset (follows `disable_implied_group_access`)
+  #[serde(default)]
+  pub disable_device_implied_group_access: Option<bool>,
 
   // =========
   // = Audit =
@@ -517,6 +535,8 @@ impl Default for CoreConfig {
       cors_allow_credentials: Default::default(),
       session_allow_cross_site: Default::default(),
       disable_implied_group_access: Default::default(),
+      disable_user_implied_group_access: Default::default(),
+      disable_device_implied_group_access: Default::default(),
       audit_read_dedupe_disabled: Default::default(),
       audit_log_retention_days: default_audit_log_retention_days(),
       logging: Default::default(),
@@ -588,6 +608,10 @@ impl CoreConfig {
       session_allow_cross_site: config.session_allow_cross_site,
       disable_implied_group_access: config
         .disable_implied_group_access,
+      disable_user_implied_group_access: config
+        .disable_user_implied_group_access,
+      disable_device_implied_group_access: config
+        .disable_device_implied_group_access,
       audit_read_dedupe_disabled: config.audit_read_dedupe_disabled,
       audit_log_retention_days: config.audit_log_retention_days,
       ssl_enabled: config.ssl_enabled,

@@ -424,7 +424,7 @@ Database keys are an **unsafe development convenience, not for production**. The
 
 ## App secrets
 
-**App secrets** are the secrets a login reads, users' TOTP two-factor secrets and the client secrets of [stored login providers](./setup/advanced.mdx#login-providers), and the Mogh supporter key a super admin sets in the UI or with Terraform (served by the [`/supporter` API](./ecosystem/api.md#supporter)). They are envelope encrypted like everything else, each bound to its user, provider or (the supporter key) its own purpose, and every one of them follows the **app key**, the key with the *App Key* flag. It decides whether anyone can log in with TOTP or a stored provider, so only super admins set or clear it: on the key's page, with `app` on `CreateEncryptionKey` / `UpdateEncryptionKey`, or in Terraform. A new install's [first key](#the-first-key) holds the flag from the start, and there is no per-user or per-provider key choice.
+**App secrets** are the secrets a login reads, users' TOTP two-factor secrets and the client secrets of [stored login providers](./setup/authentication.mdx#stored-on-the-database), and the Mogh supporter key a super admin sets in the UI or with Terraform (served by the [`/supporter` API](./ecosystem/api.md#supporter)). They are envelope encrypted like everything else, each bound to its user, provider or (the supporter key) its own purpose, and every one of them follows the **app key**, the key with the *App Key* flag. It decides whether anyone can log in with TOTP or a stored provider, so only super admins set or clear it: on the key's page, with `app` on `CreateEncryptionKey` / `UpdateEncryptionKey`, or in Terraform. A new install's [first key](#the-first-key) holds the flag from the start, and there is no per-user or per-provider key choice.
 
 | Event | Where the secret lands, or what is refused |
 |---|---|
@@ -439,7 +439,7 @@ Database keys are an **unsafe development convenience, not for production**. The
 | A TOTP login while the key holding the secret cannot be loaded | TOTP codes are refused with `503` and the reason. The user stays enrolled, so the second factor is still required, and everything else about the account keeps working, including logging in with a recovery code. |
 | A startup while the key holding the supporter key cannot be loaded | The supporter key is ignored with a warning until the next start, so the badge does not show. Core starts anyway. |
 
-[Trusted issuers](./setup/advanced.mdx#workload-identity) store nothing secret, and the recovery codes shown at TOTP enrollment are stored as bcrypt hashes, not encrypted.
+[Trusted issuers](./setup/authentication.mdx#workload-identity) store nothing secret, and the recovery codes shown at TOTP enrollment are stored as bcrypt hashes, not encrypted.
 
 :::warning
 The app key can be any kind, Memory included, but a **Memory** app key, or an External one whose provider chain ends at a Memory key, is a deliberate trade-off: after every restart, until it is initialized, enrolled users (the admin initializing it included) pass the second factor only with a recovery code, and stored login providers show as disabled, as they do the moment it is uninitialized. Keep a way in that needs no key, such as a password login without TOTP, an admin's API key, or a login provider from the Core config. The key page warns when the app key does not load by itself after a restart, and before a bulk move carries app secrets onto a key that does not (the move is allowed).

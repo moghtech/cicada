@@ -170,7 +170,7 @@ impl AccessChange {
   pub async fn before_environment(
     id: &EnvironmentId,
   ) -> AccessChange {
-    if !implied_group_access() {
+    if !implied_group_access().devices {
       return AccessChange::nobody();
     }
     if registry::is_empty() {
@@ -196,7 +196,7 @@ impl AccessChange {
   /// filesystem rename: the devices with a group of its current
   /// name.
   pub async fn before_filesystem(id: &FilesystemId) -> AccessChange {
-    if !implied_group_access() {
+    if !implied_group_access().devices {
       return AccessChange::nobody();
     }
     if registry::is_empty() {
@@ -305,7 +305,7 @@ impl AccessChange {
       before,
     } = self;
     if let Some(affected) = &mut affected
-      && implied_group_access()
+      && implied_group_access().devices
     {
       affected.paths.extend(paths);
     }

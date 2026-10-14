@@ -3,6 +3,7 @@ use std::collections::HashSet;
 use axum::http::StatusCode;
 use cicada_client::entities::{
   checkpoint::CheckpointTarget,
+  config::core::CoreConfig,
   environment::{EnvironmentId, EnvironmentRecord},
   filesystem::{FilesystemId, FilesystemRecord, FilesystemSortBy},
   filesystem_provider::FilesystemProviderId,
@@ -34,10 +35,48 @@ tokio::task_local! {
 
 /// Whether a group reads the environment whose path is its name and
 /// the filesystem of its name without a policy (see
-/// [ImpliedGrants]): unless the Core config sets
-/// `disable_implied_group_access`.
-pub fn implied_group_access() -> bool {
-  !core_config().disable_implied_group_access
+/// [ImpliedGrants]), by client kind: on unless the Core config sets
+/// `disable_implied_group_access`, which
+/// `disable_user_implied_group_access` /
+/// `disable_device_implied_group_access` override for their kind
+/// (`true` off, `false` on, unset following the first).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImpliedGroupAccess {
+  pub users: bool,
+  pub devices: bool,
+}
+
+impl ImpliedGroupAccess {
+  pub fn of(config: &CoreConfig) -> ImpliedGroupAccess {
+    let off = config.disable_implied_group_access;
+    ImpliedGroupAccess {
+      users: !config.disable_user_implied_group_access.unwrap_or(off),
+      devices: !config
+        .disable_device_implied_group_access
+        .unwrap_or(off),
+    }
+  }
+
+  /// On for users or devices: whether a group's implied targets
+  /// grant anyone anything (the `ListGroups` listing carries them).
+  pub fn any(self) -> bool {
+    self.users || self.devices
+  }
+
+  /// On for the client's kind. Onboarding and recovery key clients
+  /// hold no groups ([client_groups]), so never for them.
+  pub fn for_client(self, client: &Client) -> bool {
+    match client {
+      Client::User(_) => self.users,
+      Client::Device(_) => self.devices,
+      Client::OnboardingKey(_) | Client::RecoveryKey(..) => false,
+    }
+  }
+}
+
+/// The [ImpliedGroupAccess] of the Core config.
+pub fn implied_group_access() -> ImpliedGroupAccess {
+  ImpliedGroupAccess::of(core_config())
 }
 
 /// The filesystems a client can read / write. `None` means every
@@ -270,11 +309,20 @@ fn client_groups(client: &Client) -> mogh_error::Result<&[String]> {
 }
 
 /// The [Grants] of a non admin client, implied access following the
-/// Core config ([implied_group_access]).
+/// Core config for the client's kind ([implied_group_access]).
 async fn client_grants(
   client: &Client,
 ) -> mogh_error::Result<Grants> {
-  grants_of(client_groups(client)?, implied_group_access()).await
+  client_grants_with(client, implied_group_access()).await
+}
+
+/// [client_grants] with the implied access as a parameter, so tests
+/// can switch it per kind.
+pub(crate) async fn client_grants_with(
+  client: &Client,
+  implied: ImpliedGroupAccess,
+) -> mogh_error::Result<Grants> {
+  grants_of(client_groups(client)?, implied.for_client(client)).await
 }
 
 /// The [Grants] of `groups`, the implied half only with `implied`:
@@ -778,4 +826,44 @@ pub async fn hide_archived_node(
   let archived = archived
     || crate::db::query::filesystem::is_archived(filesystem).await?;
   hide_archived(client, archived, missing)
+}
+
+#[cfg(test)]
+mod tests {
+  use cicada_client::entities::config::core::CoreConfig;
+
+  use super::ImpliedGroupAccess;
+
+  /// The per kind settings override `disable_implied_group_access`
+  /// for their kind alone, and follow it when unset.
+  #[test]
+  fn implied_group_access_by_kind() {
+    let of = |all, users, devices| {
+      ImpliedGroupAccess::of(&CoreConfig {
+        disable_implied_group_access: all,
+        disable_user_implied_group_access: users,
+        disable_device_implied_group_access: devices,
+        ..CoreConfig::default()
+      })
+    };
+    let on = |users, devices| ImpliedGroupAccess { users, devices };
+    assert_eq!(of(false, None, None), on(true, true));
+    assert_eq!(of(true, None, None), on(false, false));
+    // Off for one kind alone: an OIDC provider naming the users'
+    // groups, say, while an onboarding key names the devices'.
+    assert_eq!(of(false, Some(true), None), on(false, true));
+    assert_eq!(of(false, None, Some(true)), on(true, false));
+    assert_eq!(of(false, Some(true), Some(true)), on(false, false));
+    // Kept on for one kind while off for everyone else.
+    assert_eq!(of(true, Some(false), None), on(true, false));
+    assert_eq!(of(true, None, Some(false)), on(false, true));
+    assert_eq!(of(true, Some(false), Some(false)), on(true, true));
+    // Explicit settings matching the global one change nothing.
+    assert_eq!(of(true, Some(true), Some(true)), on(false, false));
+    assert_eq!(of(false, Some(false), Some(false)), on(true, true));
+
+    assert!(on(true, false).any());
+    assert!(on(false, true).any());
+    assert!(!on(false, false).any());
+  }
 }

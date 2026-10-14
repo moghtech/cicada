@@ -79,20 +79,33 @@ const GROUPS = [
   group("other", { environment: "env-other", filesystem: "fs-other" }),
 ];
 
-/** Core's reads. With implied group access disabled, Core leaves
- * the groups' implied targets out. */
+/** Core's reads. With implied group access disabled for users and
+ * devices alike, Core leaves the groups' implied targets out; off
+ * for one kind alone, it still lists them. */
 function serve({
   implied = true,
+  users = implied,
+  devices = implied,
   policies = POLICIES,
-}: { implied?: boolean; policies?: Types.PolicyRecord[] } = {}) {
+}: {
+  implied?: boolean;
+  users?: boolean;
+  devices?: boolean;
+  policies?: Types.PolicyRecord[];
+} = {}) {
   mocks.read.mockImplementation(async (type) => {
     switch (type) {
       case "GetCoreInfo":
-        return { title: "Cicada", implied_group_access: implied };
+        return {
+          title: "Cicada",
+          implied_group_access: users || devices,
+          user_implied_group_access: users,
+          device_implied_group_access: devices,
+        };
       case "ListPolicies":
         return policies;
       case "ListGroups":
-        return implied
+        return users || devices
           ? GROUPS
           : GROUPS.map(({ environment, filesystem, ...rest }) => rest);
       default:
@@ -213,6 +226,38 @@ describe("GroupPoliciesSection implied access", () => {
     expect(
       screen.queryByRole("link", { name: "app1" }),
     ).not.toBeInTheDocument();
+  });
+
+  /** Core still lists the groups' implied targets while implied
+   * access is off for one kind alone: the entity's kind decides
+   * whether they make rows. */
+  it("lists no implied access for a device while it is off for devices alone", async () => {
+    serve({ devices: false });
+    await renderSection(["app1", "ops", "logs"], { entity: "device" });
+
+    expect(screen.getByRole("link", { name: "deploy" })).toBeInTheDocument();
+    expect(screen.queryByText("Implied")).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("link", { name: "app1" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "All the policies applied to this device through its groups. Only enabled policies grant access.",
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("lists a user's implied access while it is off for devices alone", async () => {
+    serve({ devices: false });
+    await renderSection(["app1", "ops", "logs"], { entity: "user" });
+
+    expect(screen.getByRole("link", { name: "deploy" })).toBeInTheDocument();
+    const app1 = impliedRow("app1");
+    expect(
+      within(app1)
+        .getAllByRole("link", { name: "app1" })
+        .map((link) => link.getAttribute("href")),
+    ).toEqual(["/filesystems/fs-app1", "/environments/env-app1"]);
   });
 });
 

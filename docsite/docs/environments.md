@@ -456,7 +456,7 @@ To rotate without a gap:
 <summary>Caching, rate limits, errors, and remote audit logs</summary>
 
 - Failures, such as an unreachable remote or a refused credential, are cached like values, for the provider's `cache_ttl_secs` but at most 30 seconds, so device polls do not pile onto a failing remote.
-- After the remote refuses the credential, the provider also waits a minute before trying again (**Test Provider** and **Test Mapping** retry at once), since every refusal counts against the remote's [login rate limit](./setup/advanced.mdx#sessions) for this Core's IP, which all providers reaching that remote share.
+- After the remote refuses the credential, the provider also waits a minute before trying again (**Test Provider** and **Test Mapping** retry at once), since every refusal counts against the remote's [login rate limit](./setup/authentication.mdx#sessions) for this Core's IP, which all providers reaching that remote share.
 - Once the remote answers `429`, what it counts (signed requests and token mints) waits the time the remote names, at most five minutes, for every provider reaching it.
 - On the remote, each fetch of the map is a `GetEnvironmentSecrets` read by the remote user, recorded in its [audit log](./audit-logs.md) against the environment and the ancestors it read through. The fingerprint checks and the connection check are metadata and not recorded.
 - API key mode adds a `CreateApiToken` write about once an hour, and verifying a new or changed configuration one more, revoked (`RevokeApiToken`) right after.

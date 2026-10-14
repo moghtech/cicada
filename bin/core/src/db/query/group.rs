@@ -15,7 +15,8 @@ use cicada_client::entities::typeid::ResourceId as _;
 use uuid::Uuid;
 
 /// `implied` fills each group's implied targets (see
-/// [ImpliedGrants]): off with `disable_implied_group_access`.
+/// [ImpliedGrants]): off when the Core config turns implied group
+/// access off for users and devices alike.
 pub async fn list_groups(
   terms: &[String],
   page: Page,

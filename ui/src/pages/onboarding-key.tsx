@@ -228,7 +228,7 @@ function OnboardingKeyPage() {
               onChange={setGroups}
               description={
                 "Devices onboarded with this key join these groups, and through them the policies granting access." +
-                (impliedGroupAccess
+                (impliedGroupAccess.devices
                   ? " A group also reads the environment and filesystem named like it."
                   : "")
               }

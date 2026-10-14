@@ -10,8 +10,10 @@ use crate::entities::{
 /// secrets of secret environments. A group also reads the
 /// environment whose path is its name and the filesystem of its
 /// name without a policy (implied group access, unless the Core
-/// config sets `disable_implied_group_access`): policies grant
-/// write access, and access to anything named otherwise.
+/// config sets `disable_implied_group_access`, for users or devices
+/// alone `disable_user_implied_group_access` /
+/// `disable_device_implied_group_access`): policies grant write
+/// access, and access to anything named otherwise.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

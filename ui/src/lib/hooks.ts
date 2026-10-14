@@ -444,10 +444,38 @@ export function useSetTitle(more?: string) {
 }
 
 /** Whether a group reads the environment and the filesystem named
- * like it without a policy (implied group access, which Core's
- * config can disable). False until Core's info has loaded. */
-export function useImpliedGroupAccess(): boolean {
-  return useRead("GetCoreInfo", {}).data?.implied_group_access ?? false;
+ * like it without a policy (implied group access), which Core's
+ * config can turn off for everyone, or for users / devices alone. */
+export interface ImpliedGroupAccess {
+  /** For users. */
+  users: boolean;
+  /** For devices. */
+  devices: boolean;
+}
+
+/** Core's implied group access, off for both until its info has
+ * loaded. */
+export function useImpliedGroupAccess(): ImpliedGroupAccess {
+  const info = useRead("GetCoreInfo", {}).data;
+  return {
+    users: info?.user_implied_group_access ?? false,
+    devices: info?.device_implied_group_access ?? false,
+  };
+}
+
+/** Who reads by group name, to start a sentence with ("Users and
+ * devices", "Users" or "Devices"), or null while nobody does. */
+export function impliedGroupAccessSubjects({
+  users,
+  devices,
+}: ImpliedGroupAccess): string | null {
+  return users && devices
+    ? "Users and devices"
+    : users
+      ? "Users"
+      : devices
+        ? "Devices"
+        : null;
 }
 
 // ============== SELECTORS ==============

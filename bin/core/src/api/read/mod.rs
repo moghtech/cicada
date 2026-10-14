@@ -840,10 +840,13 @@ impl Resolve<ReadArgs> for GetCoreInfo {
     _: &ReadArgs,
   ) -> mogh_error::Result<GetCoreInfoResponse> {
     let config = core_config();
+    let implied = crate::permission::implied_group_access();
     let info = GetCoreInfoResponse {
       title: config.title.clone(),
       id: core_id().to_string(),
-      implied_group_access: !config.disable_implied_group_access,
+      implied_group_access: implied.any(),
+      user_implied_group_access: implied.users,
+      device_implied_group_access: implied.devices,
     };
     Ok(info)
   }

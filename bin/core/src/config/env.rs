@@ -94,7 +94,7 @@ pub(super) fn loader_env(
 /// `CICADA_DATABASE_URI`). Listed rather than derived from the
 /// config type, which doesn't serialize. `trusted_issuers` (a list
 /// of tables) is only read from config files.
-const FIELDS: [&str; 75] = [
+const FIELDS: [&str; 77] = [
   "title",
   "host",
   "extra_hosts",
@@ -149,6 +149,8 @@ const FIELDS: [&str; 75] = [
   "cors_allow_credentials",
   "session_allow_cross_site",
   "disable_implied_group_access",
+  "disable_user_implied_group_access",
+  "disable_device_implied_group_access",
   "audit_read_dedupe_disabled",
   "audit_log_retention_days",
   "logging.level",
@@ -352,6 +354,8 @@ mod tests {
     "CICADA_CORS_ALLOW_CREDENTIALS" = "true" => |c| c.cors_allow_credentials;
     "CICADA_SESSION_ALLOW_CROSS_SITE" = "true" => |c| c.session_allow_cross_site;
     "CICADA_DISABLE_IMPLIED_GROUP_ACCESS" = "true" => |c| c.disable_implied_group_access;
+    "CICADA_DISABLE_USER_IMPLIED_GROUP_ACCESS" = "true" => |c| c.disable_user_implied_group_access == Some(true);
+    "CICADA_DISABLE_DEVICE_IMPLIED_GROUP_ACCESS" = "false" => |c| c.disable_device_implied_group_access == Some(false);
     "CICADA_AUDIT_READ_DEDUPE_DISABLED" = "true" => |c| c.audit_read_dedupe_disabled;
     "CICADA_AUDIT_LOG_RETENTION_DAYS" = "30" => |c| c.audit_log_retention_days == 30;
     "CICADA_LOGGING_LEVEL" = "debug" => |c| c.logging.level == LogLevel::Debug;

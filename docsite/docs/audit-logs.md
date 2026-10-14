@@ -25,12 +25,12 @@ Everything under `/auth` that changes how someone can log in or what they may do
 - Sign-ups (the created user is its own actor), password and username changes, 2FA enrollment and removal.
 - A passkey login that changed the stored passkey, as an `Update` of the user (such as when the authenticator advanced its signature counter); otherwise the login records only itself.
 - Linked and unlinked logins (`LinkExternalLogin`, `UnlinkExternalLogin`), and API keys and [signing keys](./ecosystem/api.md#signing-keys) created and deleted (a signing key's records target it as a `SigningKey`).
-- [Login providers](./setup/advanced.mdx#login-providers) and [trusted issuers](./setup/advanced.mdx#workload-identity) created, updated and deleted, and the user a workload identity rule's first exchange creates.
-- The logins and links on which a provider's [group mapping](./setup/advanced.mdx#oidc-group-mapping) changed a user's groups or admin flag.
+- [Login providers](./setup/authentication.mdx#stored-on-the-database) and [trusted issuers](./setup/authentication.mdx#workload-identity) created, updated and deleted, and the user a workload identity rule's first exchange creates.
+- The logins and links on which a provider's [group mapping](./setup/authentication.mdx#oidc-group-mapping) changed a user's groups or admin flag.
 
 ### Workload users
 
-Saving a [trusted issuer](./setup/advanced.mdx#workload-identity) brings the users of its rules in line, and each user it changes gets a record of its own. Each change is recorded once, by the write that made it, so neither the sync that follows a save nor a second Core instance starting at the same time adds a duplicate.
+Saving a [trusted issuer](./setup/authentication.mdx#workload-identity) brings the users of its rules in line, and each user it changes gets a record of its own. Each change is recorded once, by the write that made it, so neither the sync that follows a save nor a second Core instance starting at the same time adds a duplicate.
 
 | Change | Actor | Method | Record |
 |---|---|---|---|
@@ -43,7 +43,7 @@ Saving a [trusted issuer](./setup/advanced.mdx#workload-identity) brings the use
 Logins are recorded as `Login` operations, one per session or token granted: a password login (`LoginLocalUser`, or the request completing its second factor, `CompleteTotpLogin` / `CompletePasskeyLogin`), a login through a provider (`ExternalLoginCallback`, or the request completing its second factor), the token exchanges of users and workloads (`TokenExchange`, or `VaultJwtLogin` over the Vault API), and the Vault API's AppRole login minting an [API token](./ecosystem/api.md#short-lived-api-tokens) from an API key (`VaultAppRoleLogin`).
 
 - The user who logged in is the actor, so a user's page lists their logins.
-- The target is the [login provider](./setup/advanced.mdx#login-providers) or [trusted issuer](./setup/advanced.mdx#workload-identity) the login came through, so their pages list the logins through them, and for an AppRole login the API key. A password login has no target.
+- The target is the [login provider](./setup/authentication.mdx#external-providers) or [trusted issuer](./setup/authentication.mdx#workload-identity) the login came through, so their pages list the logins through them, and for an AppRole login the API key. A password login has no target.
 - Each login records when the credential it issued expires (`login_expires_at`). The Login page and the provider and issuer page sections show it as an **Expires** column, with past expiries dimmed.
 - Disabling the user (or a workload's rule or issuer) cuts a credential off earlier than its stamp.
 
@@ -73,7 +73,7 @@ Each record carries the following fields.
 <details>
 <summary>Name snapshots, targets, environments, Core's own records and login expiry estimates</summary>
 
-- `Core` (kind `System`) is the actor of the startup sync of workload users (`SyncWorkloadUsers`), the creation of a new install's [first encryption key](./encryption.md#the-first-key) (a `Create` targeting the key, `CreateFirstEncryptionKey`), of its [init admin](./setup/advanced.mdx#registration) from the config (a `Create` targeting the user, `CreateInitAdmin`), and the deletion of an [ephemeral device](./setup/connect-devices.mdx#ephemeral-devices) gone past its window (a `Delete` targeting the device, `DeleteEphemeralDevice`).
+- `Core` (kind `System`) is the actor of the startup sync of workload users (`SyncWorkloadUsers`), the creation of a new install's [first encryption key](./encryption.md#the-first-key) (a `Create` targeting the key, `CreateFirstEncryptionKey`), of its [init admin](./setup/authentication.mdx#registration) from the config (a `Create` targeting the user, `CreateInitAdmin`), and the deletion of an [ephemeral device](./setup/connect-devices.mdx#ephemeral-devices) gone past its window (a `Delete` targeting the device, `DeleteEphemeralDevice`).
 - For a login through a login provider, `login_expires_at` is estimated at the provider's callback: the UI redeems the login for its JWT up to 2 minutes later, which then expires that much later.
 - A name snapshot is stored whole up to 1024 bytes, which fits every name the API accepts. A longer one, such as a very deep environment path or an over-long name in a failed request, is cut to 1024 bytes: its beginning, then `…` and 16 hex characters of the full name's SHA-256, so two long names that share their beginning stay apart. The exact `target_names` filter and term search see the cut name.
 - File reads and writes always target the individual file, however the request referenced it (id, inode, parent + name, or path), and carry the owning filesystem, so filtering by a filesystem surfaces its files too.

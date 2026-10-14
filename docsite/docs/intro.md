@@ -37,7 +37,7 @@ flowchart LR
   M2 --> A2["App 2"]
 ```
 
-Periphery authenticates to Core by signing each request with its own Ed25519 key pair. New devices can self-register using an [**onboarding key**](./setup/connect-devices.mdx#create-an-onboarding-key).
+Periphery authenticates to Core by signing each request with its own Ed25519 key pair. New devices can self-register using an [**onboarding key**](./setup/connect-devices.mdx#onboard-with-an-onboarding-key).
 
 ## Example 1: Deliver secrets
 

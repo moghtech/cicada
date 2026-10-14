@@ -66,8 +66,9 @@ func (r *policyResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 		MarkdownDescription: "A Cicada access policy. Policies grant groups (of users and devices) access to " +
 			"filesystems and to secret environments. A group already reads the environment whose `path` is " +
 			"its name and the filesystem of its name without a policy (implied group access, unless the Core " +
-			"config sets `disable_implied_group_access`): a policy grants write access, and access to " +
-			"anything named otherwise.\n\n" +
+			"config sets `disable_implied_group_access`, or `disable_user_implied_group_access` / " +
+			"`disable_device_implied_group_access` for users or devices alone): a policy grants write " +
+			"access, and access to anything named otherwise.\n\n" +
 			"~> An environment grant is a read grant on the secrets' **values**, not only their use in " +
 			"interpolation: the groups can read each secret through the secret reads, env file exports and " +
 			"the Vault compatible API. `secret_write` adds create / update / delete. Implied group access " +

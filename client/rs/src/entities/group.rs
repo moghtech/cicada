@@ -24,12 +24,18 @@ pub struct GroupEntity {
   pub onboarding_keys: Vec<OnboardingKeyId>,
   /// The environment whose path is the group's name, which the
   /// group's users and devices read without a policy (implied
-  /// access, read only). Null when there is none, or when the Core
-  /// config sets `disable_implied_group_access`.
+  /// access, read only), each kind while implied group access is
+  /// on for it (`GetCoreInfo.user_implied_group_access` /
+  /// `device_implied_group_access`). Null when there is none, or
+  /// when the Core config turns implied group access off for users
+  /// and devices alike.
   pub environment: Option<EnvironmentId>,
   /// The filesystem named like the group, which the group's users
   /// and devices read without a policy (implied access, read
-  /// only). Null when there is none, or when the Core config sets
-  /// `disable_implied_group_access`.
+  /// only), each kind while implied group access is on for it
+  /// (`GetCoreInfo.user_implied_group_access` /
+  /// `device_implied_group_access`). Null when there is none, or
+  /// when the Core config turns implied group access off for users
+  /// and devices alike.
   pub filesystem: Option<FilesystemId>,
 }

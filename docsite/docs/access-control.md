@@ -15,7 +15,7 @@ flowchart LR
 
 ## Users
 
-User sign-on supports **username/password** and **OAuth (GitHub, Google, and generic OIDC)**, with optional passkey and TOTP two-factor, all covered in [Advanced Setup](./setup/advanced.mdx). Three flags govern what a user can do.
+User sign-on supports **username/password** and **OAuth (GitHub, Google, and generic OIDC)**, with optional passkey and TOTP two-factor, all covered in [Authentication](./setup/authentication.mdx). Three flags govern what a user can do.
 
 ### User flags
 
@@ -30,14 +30,14 @@ The last-super-admin guard keeps someone around who can grant the flags. Some wr
 - the flags above, on `UpdateUser` and on `CreateUser`,
 - the [app key](./encryption.md#app-secrets), and the keys and key providers the login providers' client secrets load through,
 - moving an encryption key to another key provider, and changing the connection or credential of a [key provider](./encryption.md#verifying-updating-and-deleting-a-provider) any key lives on,
-- [login providers and trusted issuers](./setup/advanced.mdx#login-providers),
+- [login providers and trusted issuers](./setup/authentication.mdx#external-providers),
 - a super admin's API keys and signing keys, beyond disabling or deleting one,
 - the fields naming [paths on the Core host](#paths-on-the-core-host).
 
 ### The first user and `CreateUser`
 
-- The first user to sign up becomes an enabled super admin, or Core creates that user from the config: [`init_admin_username`](./setup/advanced.mdx#registration) names a user Core creates, with the same flags, on a start that finds no user.
-- Admins create users directly with `CreateUser` or the Users page, with a password the user then logs in with. A user created without a password cannot log in at all. People who log in through a provider sign up themselves (see [Registration](./setup/advanced.mdx#registration)), and an admin grants their access afterwards.
+- The first user to sign up becomes an enabled super admin, or Core creates that user from the config: [`init_admin_username`](./setup/authentication.mdx#registration) names a user Core creates, with the same flags, on a start that finds no user.
+- Admins create users directly with `CreateUser` or the Users page, with a password the user then logs in with. A user created without a password cannot log in at all. People who log in through a provider sign up themselves (see [Registration](./setup/authentication.mdx#registration)), and an admin grants their access afterwards.
 
 ```hcl
 resource "cicada_user" "deployer" {
@@ -58,7 +58,7 @@ resource "cicada_user" "deployer" {
 
 ### Workload users
 
-Machines can act as users too, without a stored credential. With [workload identity](./setup/advanced.mdx#workload-identity), a CI job or Kubernetes service account exchanges its platform's token for a short-lived Cicada token and acts as the user of the rule it matched. That user gets its groups, admin flag and enabled state from the rule and its issuer alone, so a workload is stopped by disabling its rule or issuer (with a restart, for an issuer in the Core config), not the user, and `UpdateUser` refuses `enabled`, `groups`, `admin` and `super_admin` on it with `400`. It holds no login of its own, is never a super admin, and does not count as the first user. It creates no credential either, whatever its rule grants: an admin rule's user is refused (`403`) onboarding keys or a new public key of one, recovery keys, devices or new public keys of one, and users with a password, any of which would outlive the rule. A rule can admit **devices** another way: an [onboarding key bound to it](./setup/connect-devices.mdx#onboard-with-a-platform-token) onboards the pods and jobs presenting its tokens, with the key's groups, and the rule's user is not involved. Admins pick that rule from a listing of the issuers' rules by id and name (`ListTrustedIssuerRules`), which says nothing of what a rule accepts; the issuers' configuration stays with super admins.
+Machines can act as users too, without a stored credential. With [workload identity](./setup/authentication.mdx#workload-identity), a CI job or Kubernetes service account exchanges its platform's token for a short-lived Cicada token and acts as the user of the rule it matched. That user gets its groups, admin flag and enabled state from the rule and its issuer alone, so a workload is stopped by disabling its rule or issuer (with a restart, for an issuer in the Core config), not the user, and `UpdateUser` refuses `enabled`, `groups`, `admin` and `super_admin` on it with `400`. It holds no login of its own, is never a super admin, and does not count as the first user. It creates no credential either, whatever its rule grants: an admin rule's user is refused (`403`) onboarding keys or a new public key of one, recovery keys, devices or new public keys of one, and users with a password, any of which would outlive the rule. A rule can admit **devices** another way: an [onboarding key bound to it](./setup/connect-devices.mdx#onboard-with-a-platform-token) onboards the pods and jobs presenting its tokens, with the key's groups, and the rule's user is not involved. Admins pick that rule from a listing of the issuers' rules by id and name (`ListTrustedIssuerRules`), which says nothing of what a rule accepts; the issuers' configuration stays with super admins.
 
 <details>
 <summary>Switching accounts in the UI</summary>
@@ -66,7 +66,7 @@ Machines can act as users too, without a stored credential. With [workload ident
 - The UI keeps the login tokens of every account you sign in to on a browser, so the user menu can **switch accounts** without re-entering credentials, or log any of them out individually.
 - The browser's tabs share these tokens, each tab with its own current account.
 - Logging an account out in one tab logs it out of every tab. A tab showing that account goes to the login page at once, dropping what it had loaded, decrypted secrets included, as switching accounts does.
-- A tab whose token Core refuses (expired, ended, its user deleted, or outside the user's IP whitelist) goes to the login page without sending the token again, since every refused request but an expired or ended session's counts against the [login rate limit](./setup/advanced.mdx#rate-limiting) of its IP.
+- A tab whose token Core refuses (expired, ended, its user deleted, or outside the user's IP whitelist) goes to the login page without sending the token again, since every refused request but an expired or ended session's counts against the [login rate limit](./setup/authentication.mdx#rate-limiting) of its IP.
 - A disabled user's tab instead shows *User Not Enabled*, since Core still lets a user read its own account, and keeps checking until the user is enabled again or logs out. Everything else refuses the token.
 
 </details>
@@ -303,20 +303,21 @@ resource "cicada_onboarding_key" "app1" {
 - **Every client.** Users however they authenticate (sessions, API keys and tokens, the Vault API, workload and OIDC users alike), and devices, with the groups an onboarding key gave them.
 - **Pushed to devices.** An environment or filesystem create, rename, reparent or restore that moves a group's implied access re-resolves what each connected device is served, and sends the catch-all [change event](./mounts.md#when-hooks-run) to the devices it changes, as a policy write does.
 - **Redundant policies.** A policy that only repeats it (group `app1`, environment `app1`, filesystem `app1`, no write flag) adds nothing and can be deleted.
-- **In the API.** `ListGroups` entries carry the group's `environment` / `filesystem` ids, `null` when nothing is named like it, and `GetCoreInfo` returns `implied_group_access`.
+- **In the API.** `ListGroups` entries carry the group's `environment` / `filesystem` ids, `null` when nothing is named like it, and `GetCoreInfo` says who reads them: `user_implied_group_access` and `device_implied_group_access`, with `implied_group_access` true when either is.
 
-Setting `disable_implied_group_access` in the Core config takes every grant from policies instead (see [Advanced Setup](./setup/advanced.mdx#implied-group-access)). `ListGroups` then returns `environment` / `filesystem` as `null`, and `GetCoreInfo` answers `implied_group_access: false`.
+Setting `disable_implied_group_access` in the Core config takes every grant from policies instead, and `disable_user_implied_group_access` / `disable_device_implied_group_access` decide for users or devices alone, overriding it (see [Advanced Setup](./setup/advanced.mdx#implied-group-access)). While it is on for one kind, `ListGroups` keeps listing the targets and the per kind fields of `GetCoreInfo` say whether a user or a device reads them. With it off for both, `ListGroups` returns `environment` / `filesystem` as `null`, and `GetCoreInfo` answers `implied_group_access: false`.
 
 ```toml title="core.config.toml"
-disable_implied_group_access = true   # CICADA_DISABLE_IMPLIED_GROUP_ACCESS, false by default
+disable_implied_group_access = false        # CICADA_DISABLE_IMPLIED_GROUP_ACCESS, false by default
+disable_user_implied_group_access = true    # users: policies only. Devices keep reading by group name
 ```
 
 <details>
 <summary>Group names from an OIDC provider</summary>
 
-- [OIDC group mapping](./setup/advanced.mdx#oidc-group-mapping) copies every group the provider reports onto the user as it is named there, not only the `allowed_groups`, so a provider group named like an environment's path or a filesystem reads it. Whoever creates or names groups at the provider then decides what Cicada grants.
-- Set `disable_implied_group_access` when the provider's group names are not fully under your control.
-- The groups of a [workload identity](./setup/advanced.mdx#workload-identity) rule are set by a super admin or in the Core config, so they reach an environment or filesystem by name only the way any group an admin sets does.
+- [OIDC group mapping](./setup/authentication.mdx#oidc-group-mapping) copies every group the provider reports onto the user as it is named there, not only the `allowed_groups`, so a provider group named like an environment's path or a filesystem reads it. Whoever creates or names groups at the provider then decides what Cicada grants.
+- Set `disable_user_implied_group_access` when the provider's group names are not fully under your control. It reaches users alone: devices get their groups from an onboarding key or an admin, so they keep reading by group name (`disable_implied_group_access` turns it off for both).
+- The groups of a [workload identity](./setup/authentication.mdx#workload-identity) rule are set by a super admin or in the Core config, so they reach an environment or filesystem by name only the way any group an admin sets does.
 
 </details>
 

@@ -493,6 +493,23 @@ session_allow_cross_site = false
 ## Default: false
 disable_implied_group_access = false
 
+## Implied group access for users alone, overriding
+## `disable_implied_group_access` for them: `true` turns it off for
+## users, `false` keeps it on for users. Set it when only the users'
+## group names come from elsewhere (an OIDC provider's
+## 'groups_claim'), so devices, whose groups an onboarding key or an
+## admin sets, keep reading by group name.
+## Env: CICADA_DISABLE_USER_IMPLIED_GROUP_ACCESS
+## Default: unset (follows `disable_implied_group_access`)
+# disable_user_implied_group_access = true
+
+## Implied group access for devices alone, overriding
+## `disable_implied_group_access` for them: `true` turns it off for
+## devices, `false` keeps it on for devices.
+## Env: CICADA_DISABLE_DEVICE_IMPLIED_GROUP_ACCESS
+## Default: unset (follows `disable_implied_group_access`)
+# disable_device_implied_group_access = true
+
 #########
 # Audit #
 #########

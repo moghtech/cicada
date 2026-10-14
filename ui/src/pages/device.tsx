@@ -319,7 +319,7 @@ export default function DevicePage() {
                         label="Groups"
                         description={
                           "Add the device to a group to inherit its filesystem and secret access policies." +
-                          (impliedGroupAccess
+                          (impliedGroupAccess.devices
                             ? " A group also reads the environment and filesystem named like it."
                             : "")
                         }

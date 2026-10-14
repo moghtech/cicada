@@ -3,6 +3,7 @@ import GroupMultiSelector from "@/components/group-multi-selector";
 import IdMultiSelector from "@/components/id-multi-selector";
 import LogsSection from "@/components/logs-table";
 import {
+  impliedGroupAccessSubjects,
   useImpliedGroupAccess,
   useInvalidate,
   useRead,
@@ -36,7 +37,7 @@ export default function PolicyPage() {
   );
 
   useSetTitle(policy ? policy.name + " | Policy" : undefined);
-  const impliedGroupAccess = useImpliedGroupAccess();
+  const impliedSubjects = impliedGroupAccessSubjects(useImpliedGroupAccess());
 
   const { mutateAsync: updatePolicy } = useWrite("UpdatePolicy", {
     onSuccess: () => {
@@ -87,8 +88,8 @@ export default function PolicyPage() {
                 name={policy.name}
                 note={
                   "The groups lose the access this policy granted." +
-                  (impliedGroupAccess
-                    ? " A group still reads the environment and filesystem named like it."
+                  (impliedSubjects
+                    ? ` ${impliedSubjects} in a group still read the environment and filesystem named like it.`
                     : "") +
                   " This cannot be undone."
                 }

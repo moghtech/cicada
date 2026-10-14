@@ -130,9 +130,19 @@ pub struct GetCoreInfoResponse {
   /// Core's database, so it survives restarts. No client needs it.
   pub id: String,
   /// Whether a group reads the environment and the filesystem named
-  /// like it without a policy (implied group access). False when
-  /// the Core config sets `disable_implied_group_access`.
+  /// like it without a policy (implied group access), for users or
+  /// devices: false when the Core config turns it off for both
+  /// (`disable_implied_group_access`, unless a per kind setting
+  /// keeps it on).
   pub implied_group_access: bool,
+  /// Implied group access for users: `disable_implied_group_access`
+  /// turns it off, and `disable_user_implied_group_access`
+  /// overrides that for users (`true` off, `false` on).
+  pub user_implied_group_access: bool,
+  /// Implied group access for devices: `disable_implied_group_access`
+  /// turns it off, and `disable_device_implied_group_access`
+  /// overrides that for devices (`true` off, `false` on).
+  pub device_implied_group_access: bool,
 }
 
 //

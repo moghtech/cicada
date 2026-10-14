@@ -38,9 +38,15 @@ export function GroupPoliciesSection({
   description?: string;
 }) {
   const impliedGroupAccess = useImpliedGroupAccess();
+  // Core's config can turn implied group access off for users or
+  // devices alone: the entity's own kind decides.
+  const implied =
+    entity === "user" ? impliedGroupAccess.users : impliedGroupAccess.devices;
   const { data: policies } = useRead("ListPolicies", { limit: 0 });
   // Core leaves out the groups' implied targets while implied group
-  // access is disabled: no implied rows then.
+  // access is off for users and devices alike, and lists them while
+  // it is on for either, so they only make rows when it is on for
+  // this entity's kind.
   const { data: groupEntities } = useRead("ListGroups", { limit: 0 });
   const rows = useMemo(
     () => [
@@ -49,7 +55,7 @@ export function GroupPoliciesSection({
           policy.groups.some((group) => groups.includes(group)),
         )
         .map((policy): AccessRow => ({ kind: "Policy", policy })),
-      ...(groupEntities ?? [])
+      ...(implied ? (groupEntities ?? []) : [])
         .filter(
           (group) =>
             groups.includes(group.name) &&
@@ -57,7 +63,7 @@ export function GroupPoliciesSection({
         )
         .map((group): AccessRow => ({ kind: "Implied", group })),
     ],
-    [policies, groupEntities, groups],
+    [policies, groupEntities, groups, implied],
   );
   return (
     <Section
@@ -65,7 +71,7 @@ export function GroupPoliciesSection({
       icon={<ICONS.Policy size="1.3rem" />}
       description={
         description ??
-        (impliedGroupAccess
+        (implied
           ? rows.length
             ? `The access this ${entity} gets through its groups: their policies (only enabled ones grant access), and read access to the environment and filesystem named like each group.`
             : `This ${entity} gets no access through its groups. Add it to a group with a policy, or to a group named like an environment or filesystem.`

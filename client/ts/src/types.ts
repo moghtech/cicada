@@ -1161,8 +1161,10 @@ export type PolicyId = string;
  * secrets of secret environments. A group also reads the
  * environment whose path is its name and the filesystem of its
  * name without a policy (implied group access, unless the Core
- * config sets `disable_implied_group_access`): policies grant
- * write access, and access to anything named otherwise.
+ * config sets `disable_implied_group_access`, for users or devices
+ * alone `disable_user_implied_group_access` /
+ * `disable_device_implied_group_access`): policies grant write
+ * access, and access to anything named otherwise.
  */
 export interface PolicyRecord {
 	/** The unique policy id */
@@ -2390,15 +2392,21 @@ export interface GroupEntity {
 	/**
 	 * The environment whose path is the group's name, which the
 	 * group's users and devices read without a policy (implied
-	 * access, read only). Null when there is none, or when the Core
-	 * config sets `disable_implied_group_access`.
+	 * access, read only), each kind while implied group access is
+	 * on for it (`GetCoreInfo.user_implied_group_access` /
+	 * `device_implied_group_access`). Null when there is none, or
+	 * when the Core config turns implied group access off for users
+	 * and devices alike.
 	 */
 	environment?: EnvironmentId;
 	/**
 	 * The filesystem named like the group, which the group's users
 	 * and devices read without a policy (implied access, read
-	 * only). Null when there is none, or when the Core config sets
-	 * `disable_implied_group_access`.
+	 * only), each kind while implied group access is on for it
+	 * (`GetCoreInfo.user_implied_group_access` /
+	 * `device_implied_group_access`). Null when there is none, or
+	 * when the Core config turns implied group access off for users
+	 * and devices alike.
 	 */
 	filesystem?: FilesystemId;
 }
@@ -5152,10 +5160,24 @@ export interface GetCoreInfoResponse {
 	id: string;
 	/**
 	 * Whether a group reads the environment and the filesystem named
-	 * like it without a policy (implied group access). False when
-	 * the Core config sets `disable_implied_group_access`.
+	 * like it without a policy (implied group access), for users or
+	 * devices: false when the Core config turns it off for both
+	 * (`disable_implied_group_access`, unless a per kind setting
+	 * keeps it on).
 	 */
 	implied_group_access: boolean;
+	/**
+	 * Implied group access for users: `disable_implied_group_access`
+	 * turns it off, and `disable_user_implied_group_access`
+	 * overrides that for users (`true` off, `false` on).
+	 */
+	user_implied_group_access: boolean;
+	/**
+	 * Implied group access for devices: `disable_implied_group_access`
+	 * turns it off, and `disable_device_implied_group_access`
+	 * overrides that for devices (`true` off, `false` on).
+	 */
+	device_implied_group_access: boolean;
 }
 
 /**

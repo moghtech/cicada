@@ -62,7 +62,7 @@ Why these values:
 - Periphery signs its requests for its `core_address`, which is Core's `host` here. Any other address it should reach Core at, such as `http://127.0.0.1:9220`, goes in Core's `extra_hosts` (see [Signed request hosts](../setup/advanced.mdx#signed-request-hosts)).
 - A `jwt_secret` under 32 bytes is refused: Core does not start with it.
 - `first_key_path` puts the [first encryption key](../setup/advanced.mdx#first-encryption-key) beside the dev keys. Its default, `/config/keys/local.ec`, is the container's path: outside a container Core usually cannot write there, and starts without an encryption key until you create one.
-- The UI dev server (port `3220`) is another origin than Core, hence the CORS options, but the same site (`localhost`), so the login flows' session cookie reaches Core without `session_allow_cross_site` (see [Login sessions](../setup/advanced.mdx#login-sessions)).
+- The UI dev server (port `3220`) is another origin than Core, hence the CORS options, but the same site (`localhost`), so the login flows' session cookie reaches Core without `session_allow_cross_site` (see [Login sessions](../setup/authentication.mdx#login-sessions)).
 
 Create `ui/.env.development` with the following contents.
 
@@ -109,7 +109,7 @@ cd ui && npm install && npm run dev  # Start the UI in dev (watch) mode
 
 Once both are running, open `http://localhost:3220` and create a user account. The first user becomes a super admin.
 
-Periphery registers itself with an [onboarding key](../setup/connect-devices.mdx#create-an-onboarding-key), and without one it retries authentication forever. Create one on the Onboarding Keys page (it is shown once), set `onboarding_key` to it in `.dev/periphery.config.toml`, then run Periphery in another terminal.
+Periphery registers itself with an [onboarding key](../setup/connect-devices.mdx#onboard-with-an-onboarding-key), and without one it retries authentication forever. Create one on the Onboarding Keys page (it is shown once), set `onboarding_key` to it in `.dev/periphery.config.toml`, then run Periphery in another terminal.
 
 ```sh
 run dev-periphery  # CICADA_CONFIG_PATH=.dev/periphery.config.toml cargo run -p cicada_periphery

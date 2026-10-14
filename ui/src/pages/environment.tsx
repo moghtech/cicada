@@ -1,4 +1,5 @@
 import {
+  impliedGroupAccessSubjects,
   useImpliedGroupAccess,
   useInvalidate,
   useRead,
@@ -258,7 +259,7 @@ function ChildrenSection({
   environment: Types.EnvironmentRecord;
 }) {
   const isAdmin = useUser().data?.admin ?? false;
-  const impliedGroupAccess = useImpliedGroupAccess();
+  const impliedSubjects = impliedGroupAccessSubjects(useImpliedGroupAccess());
 
   const list = useEntityList({
     list: "ListEnvironments",
@@ -294,8 +295,8 @@ function ChildrenSection({
       icon={<ICONS.Environment size="1.3rem" />}
       description={
         `Environments nested under this one, at ${pathOf(environment)}/<name>. A child inherits this environment's secrets and mappings beneath its own. ` +
-        (impliedGroupAccess
-          ? `Policies granting this environment do not reach its children, nor does the group ${pathOf(environment)}: grant them separately. The group named like a child's path reads it without a policy.`
+        (impliedSubjects
+          ? `Policies granting this environment do not reach its children, nor does the group ${pathOf(environment)}: grant them separately. ${impliedSubjects} in the group named like a child's path read it without a policy.`
           : "Policies granting this environment do not reach its children: grant them separately.")
       }
       mt="md"
@@ -339,7 +340,7 @@ function Config({
   }) => Promise<unknown>;
   saving: boolean;
 }) {
-  const impliedGroupAccess = useImpliedGroupAccess();
+  const impliedSubjects = impliedGroupAccessSubjects(useImpliedGroupAccess());
   const [newParent, setNewParent] = useState<string>();
   const [newKey, setNewKey] = useState<string>();
   const unrotated = Number(environment.unrotated_secrets ?? 0);
@@ -365,8 +366,8 @@ function Config({
       icon={<ICONS.Config size="1.3rem" />}
       description={
         "The environment's description, the parent environment this one inherits from (moving it moves its whole subtree, and changes every path in it), and the encryption key every local secret encrypts under (changing it rotates all secrets onto the new key)." +
-        (impliedGroupAccess
-          ? " The group named like an environment's path reads it without a policy, so a rename or move changes which groups read this environment and its descendants."
+        (impliedSubjects
+          ? ` ${impliedSubjects} in the group named like an environment's path read it without a policy, so a rename or move changes which groups read this environment and its descendants.`
           : "")
       }
       mt="md"

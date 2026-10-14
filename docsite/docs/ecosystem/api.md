@@ -56,11 +56,11 @@ Account self-service (password changes, two-factor enrolment, linking OAuth prov
 
 | Surface | Credentials accepted | Used for |
 |---|---|---|
-| `/auth/manage` account requests: passwords, usernames, 2FA, `CreateApiKey`, `CreateSigningKey`, linked logins | A session with a [recent login](../setup/advanced.mdx#sessions) only | Changing how the caller can log in |
+| `/auth/manage` account requests: passwords, usernames, 2FA, `CreateApiKey`, `CreateSigningKey`, linked logins | A session with a [recent login](../setup/authentication.mdx#sessions) only | Changing how the caller can log in |
 | `/auth/manage/{Create,Update,Delete}ExternalLoginProvider` and `...TrustedIssuer` | A session with a recent login, or a **super admin's** API key or signing key | Managing [login providers and trusted issuers](#login-providers-and-trusted-issuers), what the Terraform provider and scripts use |
 | `/auth/manage/GetUserId`, `DeleteApiKey`, `DeleteSigningKey`, and the `ListExternalLoginProviders` / `ListTrustedIssuers` listings (super admin) | A session, an API key or a signing key, with no recent login needed | The caller's id, deleting one of your own keys, reading the stored providers and issuers |
 
-An API key or signing key is refused with `403` on everything that changes how its user can log in, having no login to be recent, whatever `reauthentication_window_seconds` is set to. On the RPC surface, the writes granting lasting access (an admin user, onboarding / recovery / device keys, enabling a user or key again, widening a whitelist, granting admin) ask a session for the same recent login and pass an API key, its tokens or a signing key (see [Recent login](../setup/advanced.mdx#recent-login)). Administrators manage keys through the RPC surface instead: `UpdateApiKey` / `BatchDeleteApiKeys` and `UpdateSigningKey` / `BatchDeleteSigningKeys` (see [API keys and signing keys](#api-keys-and-signing-keys)).
+An API key or signing key is refused with `403` on everything that changes how its user can log in, having no login to be recent, whatever `reauthentication_window_seconds` is set to. On the RPC surface, the writes granting lasting access (an admin user, onboarding / recovery / device keys, enabling a user or key again, widening a whitelist, granting admin) ask a session for the same recent login and pass an API key, its tokens or a signing key (see [Recent login](../setup/authentication.mdx#recent-login)). Administrators manage keys through the RPC surface instead: `UpdateApiKey` / `BatchDeleteApiKeys` and `UpdateSigningKey` / `BatchDeleteSigningKeys` (see [API keys and signing keys](#api-keys-and-signing-keys)).
 
 <details>
 <summary>Device keys, API tokens and disabled users on /auth/manage</summary>
@@ -132,7 +132,7 @@ Both typed clients cover the flow: `create_api_token` / `api_token_info` / `rene
 <summary>The label rule and failed tokens under the rate limit</summary>
 
 - The `name` label follows the API key name rule: at most 200 characters, no control characters.
-- A token that does not authenticate (unknown, expired or revoked) counts against the client's [auth rate limit](../setup/advanced.mdx#rate-limiting) like a wrong API key, and a client over the limit is refused with `429` whatever it presents.
+- A token that does not authenticate (unknown, expired or revoked) counts against the client's [auth rate limit](../setup/authentication.mdx#rate-limiting) like a wrong API key, and a client over the limit is refused with `429` whatever it presents.
 
 </details>
 
@@ -144,14 +144,14 @@ A **signing key** is an Ed25519 key pair a user authenticates requests with, the
 |---|---|---|
 | What travels | The key and its secret, on every request | A signature over the one request. The private key stays on the client |
 | A captured request | Reusable until the key is disabled | Good for nothing but itself: Core refuses a replay, another host and an altered body |
-| Who can create one | Its owner, from a session with a [recent login](../setup/advanced.mdx#sessions) | The same, and never an API key or signing key (`403`) |
+| Who can create one | Its owner, from a session with a [recent login](../setup/authentication.mdx#sessions) | The same, and never an API key or signing key (`403`) |
 | Works on | `/read`, `/write`, `/user`, `/auth/manage` (what a key may do there), and the [Vault API](./vault-api.md) as `key:secret` or an AppRole login | `/read`, `/write`, `/user`, `/auth/manage` (the same requests). Not the Vault API, whose clients send a token |
 | Mints [API tokens](#short-lived-api-tokens) | Yes | No |
 | Clients | `curl`, the TypeScript client (which does not sign requests), the [Terraform provider](./terraform.md) | `curl` + OpenSSL, the Rust client, the Terraform provider, another Core's [Cicada providers](../access-control.md#remote-cicada-identities) |
 
 ### Creating a signing key
 
-Create one on your profile page (**Signing Keys**), or with the auth API's `CreateSigningKey` from a login session with a [recent login](../setup/advanced.mdx#sessions).
+Create one on your profile page (**Signing Keys**), or with the auth API's `CreateSigningKey` from a login session with a [recent login](../setup/authentication.mdx#sessions).
 
 ```bash
 curl https://cicada.example.com/auth/manage/CreateSigningKey \
@@ -176,7 +176,7 @@ The profile page offers both. Once the key is created, it shows a snippet with t
 | `expires` | A unix timestamp in milliseconds. `0`, the default, never expires. The profile page offers 90 days by default, plus 180 days, 1 year, or never |
 | `cidr_whitelist` | The source IPs requests signed with the key are accepted from, on top of your own [whitelist](../access-control.md#source-ip-whitelists) |
 | `public_key` | Optional: your own Ed25519 public key, PEM or base64 SPKI. Omit it to have Core generate the pair |
-| Who | Yourself only, from a session with a recent login. An API key or signing key cannot create one (`403`), so a leaked key cannot mint its replacement. Neither can a [workload identity](../setup/advanced.mdx#workload-identity) user (`403`) |
+| Who | Yourself only, from a session with a recent login. An API key or signing key cannot create one (`403`), so a leaked key cannot mint its replacement. Neither can a [workload identity](../setup/authentication.mdx#workload-identity) user (`403`) |
 
 Creating, updating and deleting a key are recorded in the [audit logs](../audit-logs.md), targeting the key.
 
@@ -389,7 +389,7 @@ Names that end up in a filesystem path or an env file are checked on write, so a
 
 255 bytes is a file name's limit on most filesystems, since each of those names becomes one path component.
 
-- Usernames (`CreateUser` / `UpdateUser`) are not trimmed: 1 to 100 ASCII letters, digits, `.`, `_`, `@` or `-`, the [sign-up rule](../setup/advanced.mdx#authentication-providers), and anything else is a `400`.
+- Usernames (`CreateUser` / `UpdateUser`) are not trimmed: 1 to 100 ASCII letters, digits, `.`, `_`, `@` or `-`, the [sign-up rule](../setup/authentication.mdx#local-login), and anything else is a `400`.
 
 - A filesystem name may hold `=` or a bare `*`, but a [hook](../mounts.md#change-hooks) then selects it by its mountpoint.
 - Git-synced filesystems are unaffected: their files keep the names they have in the repository.
@@ -582,7 +582,7 @@ curl https://cicada.example.com/write/UpdateApiKey \
 
 ### Login providers and trusted issuers
 
-The auth API's [login provider](../setup/advanced.mdx#login-providers) and [trusted issuer](../setup/advanced.mdx#workload-identity) management (`/auth/manage/{Create,Update,Delete}ExternalLoginProvider` and `...TrustedIssuer`) takes the **API key or signing key of a super admin** next to a login session: it manages resources, not the caller's account, so it is what the [Terraform provider](./terraform.md) and scripts use.
+The auth API's [login provider](../setup/authentication.mdx#stored-on-the-database) and [trusted issuer](../setup/authentication.mdx#workload-identity) management (`/auth/manage/{Create,Update,Delete}ExternalLoginProvider` and `...TrustedIssuer`) takes the **API key or signing key of a super admin** next to a login session: it manages resources, not the caller's account, so it is what the [Terraform provider](./terraform.md) and scripts use.
 
 ```bash
 curl https://cicada.example.com/auth/manage/CreateTrustedIssuer \
@@ -611,7 +611,7 @@ curl https://cicada.example.com/auth/manage/CreateTrustedIssuer \
 | Credentials | A super admin's API key or signing key, sent as on `/read` and `/write` (`X-Api-Key` / `X-Api-Secret`, or a [signed request](#signed-requests)), or a session with a recent login. The account requests take a [session only](#auth-and-auth-manage) |
 | URLs with credentials | An issuer or provider whose URLs carry credentials (`https://user:password@host` as the issuer, a `JwksUri`, an OIDC `provider` or `redirect_host`) is refused with `400`, since those endpoints are public and the configuration is stored in plain text |
 | Listing | The super-admin-only `ListLoginProviders` and `ListTrustedIssuers` reads return the stored providers and issuers, configuration included |
-| `UpdateTrustedIssuer` | Also applies the issuer's rules to their users: a removed rule's user is deleted, a disabled rule's user disabled, and with a disabled issuer all of them (see [Workload identity](../setup/advanced.mdx#workload-identity)). An update answered with an error may already be in effect, since the auth server stores the issuer before its last step, so read it back before retrying |
+| `UpdateTrustedIssuer` | Also applies the issuer's rules to their users: a removed rule's user is deleted, a disabled rule's user disabled, and with a disabled issuer all of them (see [Workload identity](../setup/authentication.mdx#workload-identity)). An update answered with an error may already be in effect, since the auth server stores the issuer before its last step, so read it back before retrying |
 | Workload users | A workload user's `groups`, `admin` and `enabled` are its rule's, and `UpdateUser` refuses them (and `super_admin`) with `400` |
 
 ### Groups
@@ -784,7 +784,7 @@ The status codes follow one convention across the whole API.
 - Failures are counted per client IP on logins, API keys, session JWTs (not one that only expired, a `401` which does not count), request signatures (signing keys and devices alike, except what Core refuses on the headers alone, before any work: a timestamp off its clock, a host it is not configured with, a malformed header), and the [Vault compatible API](./vault-api.md)'s static tokens, AppRole logins and JWT logins, which pass the `429` through rather than reporting a bad request.
 - Password logins keep a separate counter with the same limits.
 - An IPv6 client counts per `/64`, and the password, second factor and passkey steps of a login also count the attempts still running, so more than the limit sent at once wait instead of all being tried.
-- A user's TOTP and recovery codes get a `429` of their own, after 10 failures within 15 minutes from any IP (see [Two-factor authentication](../setup/advanced.mdx#two-factor-authentication)).
+- A user's TOTP and recovery codes get a `429` of their own, after 10 failures within 15 minutes from any IP (see [Two-factor authentication](../setup/authentication.mdx#two-factor-authentication)).
 - A session JWT presented to the Vault API as its token is not counted: it is high entropy and costs no bcrypt to check, so a wrong or expired one is simply refused with the Vault API's `403`. Short lived `T_.._T` [API tokens](#short-lived-api-tokens) count on the native API like a wrong API key does.
 
 </details>

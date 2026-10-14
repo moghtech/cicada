@@ -83,7 +83,12 @@ function serve(served: Types.UserEntity, { implied = true } = {}) {
   mocks.read.mockImplementation(async (type) => {
     switch (type) {
       case "GetCoreInfo":
-        return { title: "Cicada", implied_group_access: implied };
+        return {
+          title: "Cicada",
+          implied_group_access: implied,
+          user_implied_group_access: implied,
+          device_implied_group_access: implied,
+        };
       case "GetUser":
         return served;
       default:

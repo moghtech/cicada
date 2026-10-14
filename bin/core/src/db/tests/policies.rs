@@ -1369,7 +1369,8 @@ pub(super) async fn filesystem_write_flag_suite() {
 /// alike. Read only, exact (no descendants, no id or trimmed
 /// spelling), following renames, not covering archived rows, on top
 /// of the policies, and off with `disable_implied_group_access`
-/// (the [crate::permission::grants_of] flag).
+/// (the [crate::permission::grants_of] flag, which
+/// [crate::permission::ImpliedGroupAccess] sets per client kind).
 pub(super) async fn implied_access_suite() {
   use cicada_client::{
     api::{
@@ -1386,8 +1387,8 @@ pub(super) async fn implied_access_suite() {
     db::query::filesystem::SourceChange,
     encryption::Interpolation,
     permission::{
-      client_interpolation, client_secret_access,
-      ensure_client_filesystem_permission,
+      ImpliedGroupAccess, client_grants_with, client_interpolation,
+      client_secret_access, ensure_client_filesystem_permission,
       ensure_client_secret_permission, grants_of,
       list_filesystems_for_client, readable_environment,
     },
@@ -1702,6 +1703,28 @@ pub(super) async fn implied_access_suite() {
   let off = grants_of(&groups, false).await.unwrap();
   assert!(!off.secret_access().can_read(&env));
   assert!(!off.filesystem_access().can_read(&fs.id));
+
+  // `disable_user_implied_group_access` /
+  // `disable_device_implied_group_access`: the client's kind picks
+  // its flag, through the same grants.
+  let users_only = ImpliedGroupAccess {
+    users: true,
+    devices: false,
+  };
+  let devices_only = ImpliedGroupAccess {
+    users: false,
+    devices: true,
+  };
+  for (implied, client, expected) in [
+    (users_only, &user, true),
+    (users_only, &member, false),
+    (devices_only, &user, false),
+    (devices_only, &member, true),
+  ] {
+    let grants = client_grants_with(client, implied).await.unwrap();
+    assert_eq!(grants.secret_access().can_read(&env), expected);
+    assert_eq!(grants.filesystem_access().can_read(&fs.id), expected);
+  }
 
   for id in [&prod, &env, &other_env] {
     purge_env(id).await;
