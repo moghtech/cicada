@@ -1,37 +1,31 @@
 # Authentication
 
-Users log in with a username and password, through an external login provider (OIDC, GitHub or Google), or both, with an optional second factor. Machines without a credential of their own log in through [workload identity](#workload-identity). Every option on this page is Core's and has a `CICADA_*` variable form (see [Configuration sources](./advanced.mdx#configuration-sources)); the full annotated list is [core.config.toml](https://github.com/moghtech/cicada/blob/main/config/core.config.toml).
+Users can log in with a username and password (Local) or with an external login provider (OIDC, GitHub or Google). An optional second factor (TOTP, Passkey) can also be configured. Machines can also log in with [trusted issuer tokens](#workload-identity).
+
+:::tip
+Every configuration option on this page has a `CICADA_*` environment variable form. See [Configuration sources](./advanced.mdx#configuration-sources)
+:::
 
 ## Local login
 
-Local login is off by default and turned on with `local_auth = true`: the example compose sets it, and the [init admin](#registration) needs it, since it logs in with its password.
+Local login is disabled by default and turned on with `local_auth = true`. The example compose enables this, and the [init admin](#registration) needs it to log in.
 
 ```toml title="core.config.toml"
 local_auth = true
 ```
 
 - Passwords are 8 characters up to 72 bytes. A longer one is refused with `400` on sign-up, `CreateUser` and password changes (why below).
-- A valid username is ASCII letters and digits, `.`, `_`, `@` and `-`, at most 100 characters. An admin creating or renaming a user gets a `400` for anything else. A user signing up through a provider gets their name at the provider, made valid where needed ([below](#shared-configurations)).
-- `lock_login_credentials_for = ["username", ...]` keeps the listed users (or `["__ALL__"]`) from changing their username and password.
-
-## Registration
-
-Sign-ups, with a password or through a provider, are controlled by these options. The first user, signed up or created from the config, is an enabled super admin.
-
-| Option                             | Effect                                                                                                                                                                                                                                                   |
-| ---------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `init_admin_username = "admin"`    | On a start that finds no user, Core creates this user as an enabled super admin with `init_admin_password` (default `changeme`, warned about at creation: change it after the first login). Takes `local_auth`. Nothing is created once any user exists. |
-| `enable_new_users = true`          | New sign-ups are enabled immediately. By default they are registered but disabled until an admin enables them.                                                                                                                                           |
-| `disable_user_registration = true` | No sign-ups at all after the first user, with a password or through any provider. A stored provider can refuse sign-ups on its own with `registration_disabled` ([below](#stored-on-the-database)).                                                      |
+- A valid username is ASCII letters and digits, `.`, `_`, `@` and `-`, at most 100 characters.
+- `lock_login_credentials_for = ["username", ...]` keeps the listed users (or `["__ALL__"]`) from changing their username and password. |
 
 ## External providers
 
-OIDC, GitHub and Google providers come from two sources.
+External login providers can be configured in the config file / environment, or setup with the UI or Terraform and stored on the database.
 
-| Source                    | Providers                                                | Managed                                                                                                                                          |
-| ------------------------- | -------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Config file / environment | One of each kind: `oidc`, `github_oauth`, `google_oauth` | In the config. Listed read-only everywhere else                                                                                                  |
-| Database                  | Any number of each kind                                  | By super admins: on the **Login** page, with the [Terraform provider](../ecosystem/terraform.md)'s `cicada_login_provider`, or over the auth API |
+| Source                    | Providers                                                | Managed                                                                                               |
+| ------------------------- | -------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
+| Config file / environment | One of each kind: `oidc`, `github_oauth`, `google_oauth` | In the config. Listed read-only everywhere else                                                       |
+| Database                  | Any number of each kind                                  | Super admins manage on the **Login** page or with the [Terraform provider](../ecosystem/terraform.md) |
 
 ### From the config file
 
@@ -50,12 +44,11 @@ google_oauth.client_id = "..."
 google_oauth.client_secret = "..."
 ```
 
-- Register the redirect URIs ([below](#shared-configurations)) at the providers.
-- For GitHub and Google, `client_id` / `client_secret` can also be written `id` / `secret` (env `CICADA_GITHUB_OAUTH_ID`, `CICADA_GITHUB_OAUTH_SECRET`, and the Google equivalents).
+- Register the redirect URIs ([below](#redirect-uri)) at the providers.
 
 ### Stored on the database
 
-Any number of further OIDC / GitHub / Google providers can be stored on the database, next to the read-only ones from the config. Only **super admins** manage them, on the **Login** page, with the [Terraform provider](../ecosystem/terraform.md)'s `cicada_login_provider` or directly over the auth API, since a login provider can sign users up and, through `admin_groups`, make them admins.
+Any number of OIDC / GitHub / Google providers can be stored on the database. **Super admins** can manage them on the **Login** page or with the [Terraform provider](../ecosystem/terraform.md)'s `cicada_login_provider`.
 
 ```hcl title="main.tf"
 resource "cicada_login_provider" "sso" {
@@ -66,12 +59,12 @@ resource "cicada_login_provider" "sso" {
   client_secret = var.sso_client_secret   # write-only, sealed under the app key
   groups_claim  = "groups"
   admin_groups  = ["cicada-admins"]
-  # A CLI holding a user's token from this provider swaps it
-  # for a Cicada token at POST /auth/token.
+  # Enables A CLI holding a user's token from this provider to swap it
+  # directly for a Cicada token at POST /auth/token.
   token_exchange_enabled   = true
   token_exchange_audiences = ["cicada-cli"]
-  # The client secret rests under the app key (the
-  # cicada_encryption_key with app = true), so create it first.
+  # The client secret rests under the app key,
+  # so make sure it is created first.
   depends_on = [cicada_encryption_key.app]
 }
 
@@ -81,29 +74,22 @@ output "sso_redirect_uri" {
 }
 ```
 
-| Aspect                | Rule                                                                                                                                                                                                                                                                                                                                                                                                                              |
-| --------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Slug and redirect URI | The slug defaults to the name (`Company SSO` → `company-sso`), must be unique among the providers, and can be changed, which changes the redirect URI `{host}/auth/external/{slug}/callback` (the list response spells it out). Users' links carry the provider's id, so a slug change never breaks them. The config providers hold their id (`oidc`, `github`, `google`) as a slug no stored provider can take while they exist. |
-| Who may manage        | Super admins only, by any of the three routes above.                                                                                                                                                                                                                                                                                                                                                                              |
-| Client secret         | [Envelope encrypted](../encryption.md), never returned by the API. It is an [app secret](../encryption.md#app-secrets), sealed under the **app key**                                                                                                                                                                                                                                                                              |
-| App key unavailable   | The provider shows as disabled and drops off the login page while the others keep working, so keep a login method that does not depend on it. It stays manageable: delete it, or enter the client secret again.                                                                                                                                                                                                                   |
-| Repointing `provider` | Users stay linked by the provider's id and their subject at the identity provider, so changing an OIDC provider's `provider` URL keeps every link. Only repoint it when the same identity provider moved to a new address; for another identity provider, create a new login provider.                                                                                                                                            |
-| Deleting              | Deletes every user's link to it. Users whose only login was that provider can then no longer log in.                                                                                                                                                                                                                                                                                                                              |
+#### URL slug
 
-<details>
-<summary>Refusals, key rotation and the way out of a lost key</summary>
+- The slug defaults to the url-formatted name (`Company SSO` → `company-sso`).
+- Every provider has its own unique slug, used in the redirect URI: `{host}/auth/external/{slug}/callback`.
+- The config-based providers use their field name as the slug (`oidc`, `github`, `google`)
+- No database-sourced provider can use the the above slugs while they are taken by config-based providers.
 
-- While no app key is chosen, storing a client secret is refused with `409`: a super admin chooses the app key first.
-- While the app key is unavailable, any edit other than deleting the provider or entering its client secret again is refused with `409`, since saving the disabled view would disable the provider for good.
-- Entering the client secret again seals it under the app key, which is the way out of a lost key. When the lost key is the app key itself, choose another app key first.
-- Pointed at another identity provider, that one's users would log in to the accounts linked with the same subjects.
-- `ListLoginProviders` shows which key each provider's secret rests under, `RotateLoginProviderEnvelopeKey` re-encrypts it with a fresh data key under the same key, and `RotateEncryptionKey` takes it along with everything else under a key.
+#### Client secret encryption
 
-</details>
+- The client secret is stored [envelope encrypted](../encryption.md) and never returned by the API. It is an [app secret](../encryption.md#app-secrets), so it is always sealed under the configured app key.
+- If the app key is unavailable, the provider shows as disabled and drops off the login page.
+- While no app key is set, storing any client secret is refused with `409`. A super admin must set the app key first.
 
-### Shared configurations
+### Redirect URI
 
-Core builds a provider's redirect URI from `host`, so `host` (`CICADA_HOST`) must match the URL your users reach Cicada on. Register the URI at the provider.
+Register the redirect URI when setting up the provider.
 
 | Provider                | Redirect URI to register               |
 | ----------------------- | -------------------------------------- |
@@ -112,68 +98,69 @@ Core builds a provider's redirect URI from `host`, so `host` (`CICADA_HOST`) mus
 | `google_oauth` (config) | `{host}/auth/google/callback`          |
 | A stored provider       | `{host}/auth/external/{slug}/callback` |
 
-- A user signing up through a provider gets the provider's name for them as username. Usernames are made valid where needed (rules below). Users are linked to the provider user id, so usernames can be changed at any time after signup.
-- An OIDC provider's `provider` and `redirect_host` cannot carry credentials (`https://user:password@sso.example.com`): Core refuses to start with one in the config, and refuses a stored one with `400` (why below).
-- [OIDC group mapping](#oidc-group-mapping) and [token exchange](#token-exchange), the next two sections, are per-provider settings of both sources as well.
+:::info
+Core builds a provider's redirect URI from `host` (`CICADA_HOST`), so it must match the URL where your users reach Cicada.
+:::
 
-OIDC providers have a few extra settings, written `oidc.<setting>` in the config, and on a stored provider as the Terraform attribute of the same name or under `config.params`.
+### Usernames
 
-| Setting                      | Effect                                                                                                                                                                                                                                  |
-| ---------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `oidc.redirect_host`         | Browsers reach the provider on a different URL than `provider` (host only, no path).                                                                                                                                                    |
-| `oidc.use_full_email = true` | Keeps the `@domain` in usernames.                                                                                                                                                                                                       |
-| `oidc.additional_audiences`  | For providers stamping audiences beyond the client id (the `Invalid audiences` error).                                                                                                                                                  |
-| `oidc.auto_redirect = true`  | Sends unauthenticated users straight to the provider (one provider at most: the first enabled OIDC provider with it set). The login page stays reachable at `/login?disableAutoLogin`, for a password login while the provider is down. |
+A user signing up through an external provider will get the provider's `preferred_username` as their username. Usernames are made valid where needed: every character which _is not_ ASCII letters and digits, `.`, `_`, and `@` gets turned into `-` (`John Smith` signs up as `John-Smith`). A username which has already been taken gets a random suffix added to maintain uniqueness. Users are linked by the provider user id, so usernames can be changed at any time after signup.
 
-<details>
-<summary>Username derivation and credentials in URLs</summary>
+## OIDC Settings
 
-- A provider sign-up turns every character outside the username rule into `-` (`John Smith` signs up as `John-Smith`), and a name that still does not fit is replaced by the provider's slug and random characters. A name already taken gets a random suffix.
-- The provider's discovery document and keys are public, so there is nothing to authenticate with a credential in `provider` or `redirect_host`. It would show in plain text in Core's logs and, through `redirect_host`, in every browser's login redirect. A stored provider's URLs are stored and listed in plain text as well: only its client secret is encrypted.
+In addition to the standard `enabled`, `client_id`, and `client_secret` fields, OIDC providers have additional settings:
 
-</details>
+| Setting                     | Effect                                                                                                                                                                         |
+| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `oidc.provider`             | Required. URL of the OIDC provider, as it is reached directly by Cicada Core.                                                                                                  |
+| `oidc.redirect_host`        | Optional. Use when users reach the login provider on a different URL than `provider`.                                                                                          |
+| `oidc.additional_audiences` | Optional. For providers stamping audiences beyond the client id. Fixes the `Invalid audiences` error.                                                                          |
+| `oidc.use_full_email`       | Optional. Default false. Setting to true keeps the `@domain` in usernames.                                                                                                     |
+| `oidc.auto_redirect`        | Optional. Default false. Setting to true sends unauthenticated users straight to the provider for external login. The login page stays reachable at `/login?disableAutoLogin`. |
+
+:::note
+An OIDC provider's `provider` and `redirect_host` may not carry credentials. A URL like `https://user:password@sso.example.com` is rejected.
+:::
 
 ### OIDC group mapping
 
-An OIDC provider can hand Cicada the user's groups, which map onto the user's [groups](../access-control.md) and admin flag on every OIDC login. A stored OIDC provider takes the same four settings, as in the Terraform example above.
+A user's [groups](../access-control.md) and admin flag in Cicada can follow the groups the OIDC provider reports. The groups coming from the provider can additionally restrict who may log into Cicada.
+
+| Setting                  | Effect                                                                                                                                                                                                                                         |
+| ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `oidc.groups_claim`      | The groups the provider reports are added to the user. Groups an earlier login added which the provider no longer reports are removed.                                                                                                         |
+| `oidc.allowed_groups`    | Restricts who can log in. Only users in one of these groups, or in `admin_groups`, may log in, sign up or link the provider. Everyone else is refused, including users the provider reports no groups for.                                     |
+| `oidc.admin_groups`      | Users with one of these groups become Cicada admins. The flag is granted on login and taken away once the provider stops reporting the group. The super admin flag is only managed inside Cicada, and can never be demoted by provider groups. |
+| `oidc.additional_scopes` | Scopes the claim needs beyond `openid`, `profile` and `email`, such as `roles`. The `groups` scope is requested by itself when the claim is `groups` and the provider advertises the scope.                                                    |
 
 ```toml title="core.config.toml"
-oidc.groups_claim = "groups"          # dotted path for nested claims, eg. "realm_access.roles"
-oidc.additional_scopes = []           # extra scopes the claim needs, eg. ["roles"]
-oidc.allowed_groups = ["cicada"]      # only these (and admin_groups) may log in, sign up or link
-oidc.admin_groups = ["cicada-admins"] # these are Cicada admins
+oidc.groups_claim = "groups"
+oidc.allowed_groups = ["cicada"]
+oidc.admin_groups = ["cicada-admins"]
+oidc.additional_scopes = []
 ```
 
-| Setting                  | Effect on login                                                                                                                                                                                                              |
-| ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `oidc.groups_claim`      | The groups the provider reports are added to the user. Groups an earlier login added which the provider no longer reports are removed. No group information at all leaves the user as they are.                              |
-| `oidc.allowed_groups`    | Reads the `groups` claim, which turns group mapping on as well.                                                                                                                                                              |
-| `oidc.additional_scopes` | Scopes the claim needs beyond `openid`, `profile` and `email`. The `groups` scope is requested automatically when the provider advertises it.                                                                                |
-| `oidc.allowed_groups`    | Everyone outside the listed groups (or `admin_groups`) is rejected, including users the provider sends no groups for.                                                                                                        |
-| `oidc.admin_groups`      | Members become admins (and sign up enabled, whatever `enable_new_users` says) and lose the flag once they leave the group. The super admin flag is only managed inside Cicada; a super admin is never demoted by a provider. |
-
-The mapping happens at login time, so a change at the provider reaches Cicada on the user's next OIDC login.
+- `allowed_groups` and `admin_groups` need the provider's groups, so with `groups_claim` left empty they read the claim named `groups`, as if `groups_claim = "groups"` were set. That turns the full mapping on as well: every reported group lands on the user, not only the listed ones. Name the claim when the provider calls it something else.
+- A stored OIDC provider takes the same four settings, without the `oidc.` prefix (the Terraform example above).
 
 :::warning
-A user who also has a password keeps what the last OIDC login gave them until then.
+The mapping happens at login time, so a change at the provider reaches Cicada on the user's next OIDC login. A user who also has a password keeps what the last OIDC login gave them until then.
 :::
 
 :::warning
-The group mapping copies every group the provider reports as it is named there, and a group with a name matching an environment or filesystem reads it with no policy ([implied access](../access-control.md#implied-access)). Unless the provider's group names are fully under your control, set [`disable_user_implied_group_access`](./advanced.mdx#implied-group-access) to take every user grant from policies. Devices keep reading by group name, since their groups come from an onboarding key or an admin, never from a provider.
+The group mapping copies every group the provider reports exactly as it comes in, and a group matching an environment or filesystem name may read it with no additional policy ([implied access](../access-control.md#implied-access)). If the provider's group names are not fully under your control, set [`disable_user_implied_group_access`](./advanced.mdx#implied-group-access) to limit every user grant strictly to policies.
 :::
 
 <details>
 <summary>Groups granted inside Cicada, unlinking and deleting providers</summary>
 
-Each login remembers which groups it put on the user, so a group granted inside Cicada is never taken away even when the provider reports and later drops it, and neither is one another of the user's login providers still reports.
-
-Unlinking the login, or deleting a stored provider, takes away what it mapped: the groups it put on the user, and the admin flag if the provider had the user in its admin groups (unless another of the user's logins does too, or the user is a super admin). Deleting a compromised provider therefore revokes what it handed out.
+External logins store which groups were assigned to which users, and which provider granted that group to the user. This means that groups' "provider sources" (which provider granted which group) can be differentiated from each other and from locally granted groups (ie. through the Cicada UI, API, Terraform). A locally granted group is never removed even when an OIDC provider later drops it, and neither is a group which a different login provider granted to the user. Similarly, unlinking a login or deleting a stored provider takes away all groups and admin privileges that provider had previously applied.
 
 </details>
 
 ### Token exchange
 
-A login provider can let the tokens it issues be exchanged for a Cicada token without a browser, which is what a CLI or script acting for a user needs. The client gets an ID token from the provider (device flow, its own client id) and posts it to `POST /auth/token` as an [RFC 8693](https://www.rfc-editor.org/rfc/rfc8693) token exchange, or to the auth API's `ExchangeExternalForJwt`. In the config it is `oidc_token_exchange` (and `google_oauth_token_exchange`, GitHub issuing no signed tokens), on a stored provider `token_exchange`.
+With token exchange enabled (`oidc_token_exchange.enabled = true`), an external provider's token can be exchanged directly for a Cicada token. This can be used with CLIs or scripts to complete third party login without requiring any redirects or browser interaction. The client gets an ID token from the provider (device flow, its own client id) and posts it to `POST /auth/token` as an [RFC 8693](https://www.rfc-editor.org/rfc/rfc8693) token exchange.
 
 ```mermaid
 sequenceDiagram
@@ -209,6 +196,16 @@ curl -X POST https://cicada.example.com/auth/token \
 :::warning
 Whoever holds a valid token of a user can log in as them. Only enable token exchange where it is needed, and keep the audiences narrow.
 :::
+
+## Registration
+
+Registrations are controlled by these options. The first user created on a Cicada instance always becomes an enabled super admin.
+
+| Option                             | Effect                                                                                                                                                                                                                                                   |
+| ---------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `init_admin_username = "admin"`    | On a start that finds no user, Core creates this user as an enabled super admin with `init_admin_password` (default `changeme`, warned about at creation: change it after the first login). Takes `local_auth`. Nothing is created once any user exists. |
+| `enable_new_users = true`          | New sign-ups are enabled immediately. By default they are registered but disabled until an admin enables them.                                                                                                                                           |
+| `disable_user_registration = true` | No sign-ups at all after the first user, with a password or through any provider. A stored provider can refuse sign-ups on its own with `registration_disabled` ([below](#stored-on-the-database)).                                                      |
 
 ## Workload identity
 
