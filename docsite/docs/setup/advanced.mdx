@@ -2,63 +2,11 @@
 
 The full annotated config files live in the repo at [core.config.toml](https://github.com/moghtech/cicada/blob/main/config/core.config.toml) and [periphery.config.toml](https://github.com/moghtech/cicada/blob/main/config/periphery.config.toml).
 
-## Configuration sources
-
-Core and Periphery read configuration from environment variables and config files, with environment variables taking priority.
-Every file option has a `CICADA_*` equivalent (`host` becomes `CICADA_HOST`, `database.uri` becomes `CICADA_DATABASE_URI`).
-
-| Variable                      | Meaning                                                                                                                                                                            | Default          |
-| ----------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------- |
-| `CICADA_CONFIG_PATHS`         | The files or folders to load config from. TOML, JSON, and YAML are all supported. Core also supports `cicada://` paths to load [from another Cicada](../application-loader.md)     | `/config` (Core) |
-| `CICADA_CONFIG_KEYWORDS`      | Inside folder paths: only files matching these wildcard patterns load.                                                                                                             | `*config.*`      |
-| `CICADA_MERGE_NESTED_CONFIG`  | How several config files combine: nested tables are merged.                                                                                                                        | `true`           |
-| `CICADA_EXTEND_CONFIG_ARRAYS` | How several config files combine: arrays are extended.                                                                                                                             | `true`           |
-| `CICADA_CONFIG_DEBUG`         | Core only. Prints which config files and variables load, to debug config loading. Does not print values for security. Periphery prints the same with `CICADA_LOGGING_LEVEL=debug`. | `false`          |
-
-- Every environment variable also has a `_FILE` form. You can set it to the path of a file holding its value: `CICADA_DATABASE_PASSWORD_FILE=/run/secrets/db_password`.
-- An empty environment variable ("") counts as unset, whatever the option's type. A config file's value will load underneath.
-- List options take a comma separated variable (`CICADA_OIDC_ALLOWED_GROUPS="admins, developers"`), with each entry trimmed and blank ones dropped. The one exception is Periphery's [mount and hook specs](../mounts.md), which are separated by `;` instead, as the specs themselves may contain commas.
-- Some variables also have a second name (`CICADA_CONFIG_PATH` for `CICADA_CONFIG_PATHS`, `CICADA_GITHUB_OAUTH_ID` for `CICADA_GITHUB_OAUTH_CLIENT_ID`).
-- A `.env` file in the working directory is also loaded.
-
-<details>
-<summary>Parsing rules, startup errors, and name collisions</summary>
-
-- A `_FILE` that can't be read stops the start, naming the variable and the path.
-- Only Core's `CICADA_CONFIG_PATHS` takes blank as a value: no config file, rather than its default `/config`.
-- Numbers and booleans are read trimmed, booleans in any case (`TRUE`), and variable names in any case (`cicada_host`). A value an option can't take stops the start with an error naming the variable and the option, never the value.
-- With both names of a variable set (either one in its `_FILE` form too), the full name is used and the other ignored with a warning at startup naming both, unless the full name is set but blank.
-
-</details>
-
-### General options
-
-Core listens on every interface at port `9220`, and names itself after the `title` in the UI's browser tab.
-
-```toml title="core.config.toml"
-title = "Cicada"
-port = 9220
-bind_ip = "[::]"
-```
-
-| Option    | Variable         | Default  | Meaning                                                                                                                                                                                                                                                                                                 |
-| --------- | ---------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `title`   | `CICADA_TITLE`   | `Cicada` | The deployment's name: the UI's browser page title, also returned by `GetCoreInfo`                                                                                                                                                                                                                      |
-| `port`    | `CICADA_PORT`    | `9220`   | The port Core serves on, plain HTTP or [HTTPS](#https). The image's health check (`ccore --health`) probes the configured port, read from the environment and the local config files only: when only a `cicada://` config path sets `port`, `bind_ip` or `ssl_enabled`, set them in the environment too |
-| `bind_ip` | `CICADA_BIND_IP` | `[::]`   | The address Core binds to. The default takes IPv4 and IPv6 connections on every interface; a host with IPv6 disabled needs `0.0.0.0`, and `127.0.0.1` keeps Core reachable only from its own host, such as a reverse proxy beside it                                                                    |
-
 ## Client IP and trusted proxies
 
-The client IP drives the rate limiter and the [source IP whitelists](../access-control.md#source-ip-whitelists), and is recorded on every [audit log](../audit-logs.md). Behind a reverse proxy it is taken from `X-Forwarded-For` / `X-Real-IP`, but only when the socket peer is a trusted proxy, since otherwise anyone could spoof the headers.
+The client IP is used with the rate limiter and the [source IP whitelists](../access-control.md#source-ip-whitelists), and is recorded on every [audit log](../audit-logs.md). Behind a reverse proxy it is taken from `X-Forwarded-For` / `X-Real-IP`, but only when the socket peer is a trusted proxy, since otherwise anyone could spoof the headers.
 
-```mermaid
-flowchart LR
-  C["client 203.0.113.7"] --> P1["proxy 10.0.5.2, trusted"]
-  P1 -->|"X-Forwarded-For: 203.0.113.7"| P2["proxy 10.0.5.3, trusted"]
-  P2 -->|"X-Forwarded-For: 203.0.113.7, 10.0.5.2"| Core["Core reads from the right, skips 10.0.5.2, client = 203.0.113.7"]
-```
-
-`X-Forwarded-For` is read from the right, where the nearest proxy appended its entry, skipping the hops of trusted proxies, and the first untrusted address is the client. Entries further left were written by untrusted parties and are ignored. `X-Real-IP` is only read when there is no `X-Forwarded-For`, and walked the same way.
+`X-Forwarded-For` is read from the right (where the nearest proxy appended its entry) and skips the hops of additional trusted proxies. The first untrusted address is the client. `X-Real-IP` is only read when there is no `X-Forwarded-For`, and walked the same way.
 
 ```toml title="core.config.toml"
 # CIDR ranges / IPs of the proxies in front of Core, or a keyword.
@@ -68,7 +16,7 @@ flowchart LR
 trusted_proxies = ["10.0.5.0/24"]
 ```
 
-Every trusted proxy must append to (or overwrite) `X-Forwarded-For`, not only set `X-Real-IP`. A proxy passes the headers it does not set through from the client, and `X-Forwarded-For` takes precedence, so behind a proxy setting only `X-Real-IP` a client picks its own IP. For nginx, set both.
+Every trusted proxy must append to (or overwrite) `X-Forwarded-For`, and optionally set `X-Real-IP`. For nginx, set both.
 
 ```nginx
 proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -77,15 +25,15 @@ proxy_set_header X-Real-IP $remote_addr;
 
 Caddy and Traefik set `X-Forwarded-For` by default.
 
-| Deployment                                                                                                                                                                                                      | `trusted_proxies` to set                                                                                                                 |
-| --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
-| Core reached directly, as with the [example compose file](./index.mdx), which publishes port `9220` itself                                                                                                      | `["none"]` (`CICADA_TRUSTED_PROXIES=none`)                                                                                               |
-| A proxy on the same host or container network, with no other private peers                                                                                                                                      | The default, `private`                                                                                                                   |
-| A proxy container                                                                                                                                                                                               | Its exact address (`["172.18.0.5"]`, with the proxy container given a static IP), since the whole container network includes the gateway |
-| Docker Desktop, rootless Docker or Podman port forwarding, a Kubernetes Service with `externalTrafficPolicy: Cluster`, Docker's userland proxy (the IPv6 clients of a port published from an IPv4-only network) | `["none"]`: these hand Core their clients as coming from the bridge gateway (`172.17.0.1`)                                               |
-| No proxy at all                                                                                                                                                                                                 | Never `"all"`                                                                                                                            |
+| Setup                                          | `trusted_proxies`                          |
+| ---------------------------------------------- | ------------------------------------------ |
+| Core is reached directly at the port, no proxy | `["none"]` (`CICADA_TRUSTED_PROXIES=none`) |
+| A proxy within the same private network        | `["private"]`, the default when unset      |
+| A proxy on another netwowrk                    | Its exact address (`["12.34.56.78"]`)      |
 
-The default trusts every private peer, proxy or not: the gateway cases above, and other hosts on the private network or VPN that can reach Core directly. Wherever public clients reach Core from a private address, they choose their own IP, passing the whitelists and dodging the rate limit.
+:::warning
+The default trusts every private peer, whether it is a proxy or not. Any client which can bypass the proxy can spoof their IP and bypass IP based rate limiting. Ideally, only the reverse proxy should be able to reach the Core API directly when trusting `private` proxies, otherwise an exact proxy address inside the private network should be configured instead of `private`.
+:::
 
 ## HTTPS
 
@@ -103,47 +51,19 @@ ssl_cert_file = "/config/ssl/cert.pem"
 header_read_timeout_secs = 30   # 0 waits without a limit
 ```
 
-Core closes connections that send no request, so clients cannot hold them open by sending nothing, or their headers slowly. `header_read_timeout_secs` (`CICADA_HEADER_READ_TIMEOUT_SECS`, default `30`) sets how long it waits.
+Core will immediately close connections that send no request, so clients cannot hold them open by sending headers slowly. `header_read_timeout_secs` (`CICADA_HEADER_READ_TIMEOUT_SECS`, default `30`) sets how long it waits.
 
-- `0` turns the timeout off: Core closes no idle connection, and a client sending nothing, or its headers slowly, holds its connection as long as it likes. Set it only behind a proxy that bounds such clients itself.
+- `0` turns the timeout off. In this case, Core will not close idle connections, and a client sending headers slowly can hold its connection as long as it likes. Set this only behind a proxy that adds it own connection timeouts.
 
-<details>
-<summary>The timeout on new, keep-alive and HTTP/2 connections</summary>
+### With a reverse proxy
 
-- A client has that long from connecting (after the TLS handshake, with `ssl_enabled`) to send its first request's headers.
-- An HTTP/1.1 keep-alive connection is closed once it has sent no new request for that long after the last response.
-- An HTTP/2 connection stays open between requests as long as the client answers Core's pings, sent every 20 seconds. Open websockets are not affected.
+A reverse proxy or load balancer that keeps idle connections should be configured to drop them before Core does. While not critical, it can sometimes cause a race condition causing requests to occasionally fail with a `502`. Either lower the proxy's upstream idle timeout below `header_read_timeout_secs`, or raise `header_read_timeout_secs` above the proxy's keep-alive.
 
-</details>
-
-### Lining up a reverse proxy
-
-A reverse proxy or load balancer that keeps idle connections to Core for reuse has to drop them before Core does. A request it sends on one just as Core closes it can fail with a `502`, which proxies usually do not retry, since most of the API's requests are `POST`s. Either lower the proxy's upstream idle timeout below `header_read_timeout_secs`, or raise `header_read_timeout_secs` above the proxy's keep-alive where that cannot be lowered, or is better left long.
-
-| Proxy                                           | Setting                                                                                                          |
-| ----------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
-| nginx                                           | `keepalive_timeout 20s;` in the `upstream` block with `keepalive` (default 60 seconds)                           |
-| Caddy                                           | `keepalive 20s` in the `reverse_proxy`'s `transport http` block (default 2 minutes)                              |
-| Traefik                                         | `forwardingTimeouts.idleConnTimeout: 20s` on a `serversTransport` (default 90 seconds)                           |
-| Google Cloud external Application Load Balancer | Keeps idle connections to its backends for 10 minutes, which cannot be changed: `header_read_timeout_secs = 620` |
-| AWS Application Load Balancer                   | Keeps them for its idle timeout (60 seconds by default): a few seconds more, `65`                                |
-
-- A longer timeout also gives slow clients longer, which matters little where only the proxy can reach Core, since a proxy reads each request's headers before it forwards them.
-- Periphery, applications embedding the [loader](../application-loader.md) and the [Terraform provider](../ecosystem/terraform.md) drop their idle connections to Core after 20 seconds on their own, so a `header_read_timeout_secs` above 20 (or `0`) keeps them clear of the race too.
-- On the Periphery side, keep `core_request_timeout_secs` (default `10`) low: it bounds each request over the device websocket, and a long timeout hangs filesystem operations that long against a slow Core. An _unreachable_ Core fails fast on its own, erroring immediately while the websocket is down, and Periphery reconnects with backoff (`ws_silence_timeout_secs`, `ws_reconnect_max_backoff_secs`).
-- For mounts on the [http transport](./connect-devices.mdx#http-transport-fallback) there is no connection to observe, so keep `core_connect_timeout_secs` low too.
-
-## Stopping Core
-
-Core stops gracefully on `SIGTERM`, which `docker stop` sends, and on `SIGINT` (Ctrl+C).
-
-1. It accepts no new connections, and closes the device websockets with a normal close, telling each device it is going away. Devices reconnect with backoff.
-2. It lets the requests in flight finish, for up to 30 seconds.
-3. It lets the work which outlives its request finish, for up to 10 more seconds: the requests devices tunneled over their websockets, a write whose client went away, and the audit records of the requests answered.
-4. It exits.
-
-- A second signal stops it at once, dropping the requests still in flight.
-- Docker kills a container 10 seconds after `docker stop` by default. Give the Core service `stop_grace_period: 45s` to allow the full 40 seconds.
+| Proxy   | Setting                                                                                |
+| ------- | -------------------------------------------------------------------------------------- |
+| nginx   | `keepalive_timeout 20s;` in the `upstream` block with `keepalive` (default 60 seconds) |
+| Caddy   | `keepalive 20s` in the `reverse_proxy`'s `transport http` block (default 2 minutes)    |
+| Traefik | `forwardingTimeouts.idleConnTimeout: 20s` on a `serversTransport` (default 90 seconds) |
 
 ## Signed requests
 
@@ -340,11 +260,11 @@ disable_implied_group_access = false          # CICADA_DISABLE_IMPLIED_GROUP_ACC
 # disable_device_implied_group_access = true  # CICADA_DISABLE_DEVICE_IMPLIED_GROUP_ACCESS
 ```
 
-| Option                                | Effect                                                                                                                                            |
-| ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `disable_implied_group_access`        | `true` takes every grant from policies, for users and devices alike.                                                                              |
-| `disable_user_implied_group_access`   | Decides for users alone, overriding the above: `true` turns it off for users, `false` keeps it on for them. Unset follows the above.              |
-| `disable_device_implied_group_access` | The same for devices.                                                                                                                             |
+| Option                                | Effect                                                                                                                               |
+| ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| `disable_implied_group_access`        | `true` takes every grant from policies, for users and devices alike.                                                                 |
+| `disable_user_implied_group_access`   | Decides for users alone, overriding the above: `true` turns it off for users, `false` keeps it on for them. Unset follows the above. |
+| `disable_device_implied_group_access` | The same for devices.                                                                                                                |
 
 The usual reason to turn it off is group names from an OIDC provider's [`groups_claim`](./authentication.mdx#oidc-group-mapping), which copies them as the provider names them. Those only reach users, so `disable_user_implied_group_access = true` closes that door while devices, whose groups an [onboarding key](./connect-devices.mdx#onboard-with-an-onboarding-key) or an admin sets, keep reading by group name. The groups of [workload identity](./authentication.mdx#trusted-issuers) rules need no such care: super admins or this config set them, like any group an admin sets. `GetCoreInfo` reports `user_implied_group_access` and `device_implied_group_access`, and `implied_group_access` when either is on; `ListGroups` lists the groups' implied targets while either is on, so those fields say who reads them.
 
