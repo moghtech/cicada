@@ -274,7 +274,7 @@ jobs:
 
           echo "::add-mask::$CICADA_TOKEN"
           echo "CICADA_JWT=$CICADA_TOKEN" >> "$GITHUB_ENV"
-          
+
       - name: Read a secret
         run: |
 
@@ -452,42 +452,16 @@ Each rule acts as **its own user**, `workload-<rule name>`, created on the rule'
 
 ### Changing rules
 
-Changes to a rule apply immediately to the tokens its user already holds.
+Changes to an issuer rule apply immediately to already issued workload tokens.
 
-- **Disabling a rule or its issuer** will disable the rule's user. The rule no longer matches for new exchanges and tokens it already issued will be refused. Enabling the rule (and issuer) again gives the same user its access back. This is one way to stop a compromised workload.
-- **Removing a rule or an issuer** deletes any users associated with the rules.
-- **Dropping a group or the admin flag** will remove the flag from the rule's user.
+- **Editing groups or the admin flag** will apply to the rule's user, immediately affecting any associated workload's access grants.
+- **Disabling a rule or its issuer** will disable the rule's user, cutting off workload access. The rule no longer matches for new exchanges and tokens it already issued will be refused. Enabling the rule (and issuer) again gives the same user its access back. This is one way to stop a compromised workload.
+- **Removing a rule or an issuer** deletes any users associated with the rules. Immediately cuts off access, as above.
 - **Narrowing a rule's `claims`** only narrows the token exchanges going forward. A workload which was already issued a token but no longer matches the rule may still keep acting as its user until the token expires. Disable or remove the rule to cut them off immediately.
-
-Issuers are managed by super admins on the sidebar's **Login** page (each issuer has its own page, where its rules are edited and the [logins](../audit-logs.md) of its workloads are listed), with `cicada_trusted_issuer`, or over the auth API (`/auth/manage/CreateTrustedIssuer`, `Update...`, `Delete...`, `ListTrustedIssuers`), which takes a super admin's API key or [signing key](../ecosystem/api.md#signing-keys) for these requests. Listing the issuers takes a super admin as well, there and with the `ListTrustedIssuers` read, since the records carry the issuers' configuration.
-
-<details>
-<summary>Startup sync and the rate limit</summary>
-
-- Core applies the rules of every issuer to their users when it starts, recording each user it changes with Core as the actor. If that fails, Core logs it, and the users' enabled state waits for the next start or the issuer's next save.
-- Starting also enables the user of every enabled rule again, including one disabled on the user itself, so disable its rule instead.
-- Failed exchanges count against the [auth rate limit](#sessions) by client IP. Hosted CI runners share IPs between customers, so keep the limit generous if workloads come from them.
-
-</details>
 
 ## Two-factor authentication
 
-Users can additionally enroll **passkeys** and **TOTP** two-factor from their profile once signed in. The second factor applies to external logins too: after an OIDC, GitHub or Google login, a user who enrolled one completes it like after a password, unless **Skip 2FA for external logins** is on in their profile, which leaves the second factor to the provider.
-
-| Setting                      | Behavior                                                                                                                                                                                                                                                                                                                                                                                |
-| ---------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| TOTP secret                  | An [app secret](../encryption.md#app-secrets), stored encrypted under the app key, or, when none is chosen, a key that loads by itself at startup (not a Memory key). TOTP enrollment needs one of those.                                                                                                                                                                               |
-| Recovery                     | Enrolling shows ten single-use recovery codes, which log in when the authenticator, or the key holding the secret, is unavailable.                                                                                                                                                                                                                                                      |
-| Unreadable passkey           | A stored passkey Core can't read (a row edited by hand, say) still counts as enrolled: the logins it guards are refused with `503` and the reason, rather than completed with the password or provider login alone. The user can still unenroll it from a [recent](#sessions) session; otherwise clear the user's `passkey` column in the database.                                     |
-| Skip 2FA for external logins | On by default. Changing it takes a [recent login](#sessions). While it is off, [token exchange](#oidc-token-exchange) at `POST /auth/token` and the [Vault API's JWT login](../ecosystem/vault-api.md#authentication) refuse the user, since neither can ask for the second factor.                                                                                                     |
-| Failed codes                 | Refused TOTP and recovery codes (wrong, already used, or sent from outside the user's [source IP whitelist](../access-control.md#source-ip-whitelists)) are limited per user: after 10 failures within 15 minutes, further codes are refused with `429` until the oldest failure leaves the window, whatever IP they come from and even with the [auth rate limit](#sessions) disabled. |
-
-<details>
-<summary>Who can use up a user's code attempts, and where the count lives</summary>
-
-Only a client that passed the first factor (the password, or the external login) can send codes, so nobody else can use up a user's attempts. Whoever holds the password can, though, keeping the user's second factor locked for as long as they keep failing; changing the password (or unlinking the external login) ends it. The count lives in Core's memory, so each Core instance keeps its own, and a restart starts it over.
-
-</details>
+Users can setup **passkey** and **TOTP** two-factor authentication from the profile page once signed in. The second factor can optionally apply to external logins too. This can be changed by setting **Skip 2FA for external logins**, also on the profile page.
 
 ## Sessions
 
@@ -496,80 +470,28 @@ jwt_secret = "..."   # at least 32 random bytes, empty means a random secret gen
 jwt_ttl = "1-day"
 ```
 
-The `jwt_secret` signs every session token: whoever knows it can issue a token for any user, and a short one can be guessed offline from any token. Use at least 32 random bytes (`openssl rand -base64 48`), the same on every Core instance: Core refuses to start with a shorter one. With an empty `jwt_secret`, Core generates a random secret on each start, so all sessions are invalidated whenever Core restarts. Set a fixed secret to keep users logged in across restarts.
+The `jwt_secret` signs every session token, and whoever knows it can issue a token for any user. Use _at least_ 32 random bytes (recommended: `openssl rand -base64 48`). Core refuses to start with a shorter one. With an empty `jwt_secret`, Core generates a random secret on each start, so all existing sessions are invalidated whenever Core restarts. Set a fixed secret to keep users logged in across restarts.
 
 ### Recent login
 
-Changes to how a user can log in, and to how anyone can, need a **recent login**: a session older than `reauthentication_window_seconds` (default `900`, `0` disables the check) gets `403` _Reauthentication required_ and has to log in again, second factor included. A leaked session token is then not enough to take an account over for good, nor to mint an admin, an onboarding key or a device key that outlives it.
-
-| Change                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       | Who may make it                                                                                                                                                                                                                            |
-| -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| The user's own logins: password, username, 2FA, linked logins, new API keys                                                                                                                                                                                                                                                                                                                                                                                                                  | A session with a recent login. An API key or [signing key](../ecosystem/api.md#signing-keys) has no login to be recent and is refused (`403`) whatever the window, creating keys included.                                                 |
-| How anyone logs in: login providers, trusted issuers                                                                                                                                                                                                                                                                                                                                                                                                                                         | A session with a recent login, or a super admin's API key or signing key (the only one of these changes a key may make).                                                                                                                   |
-| Writes granting lasting access (the [write api](../ecosystem/api.md#who-may-call-what)): `CreateUser` of an admin or super admin; `UpdateUser` enabling a user, granting admin or super admin, or letting a new network into its whitelist (your own included); `UpdateApiKey` / `UpdateSigningKey` enabling a key again or widening its whitelist; `CreateOnboardingKey`, `UpdateOnboardingKey` with a `public_key`, `CreateRecoveryKey`, `CreateDevice`, `UpdateDevice` with `public_keys` | A session with a recent login, or a credential without a login: an API key, its API tokens, a signing key (the automation's, unaffected). Narrowing (disabling, a stricter whitelist, revoking) and the other writes need no recent login. |
-
-<details>
-<summary>When the login counts from, per credential</summary>
-
-| Credential                                                                                                                                                   | When the login counts from                                                                                                                                          |
-| ------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| A provider login in the browser                                                                                                                              | The provider's callback, or with a second factor from completing it, not from when the page redeemed it.                                                            |
-| [Token exchange](#oidc-token-exchange) (`POST /auth/token`, `ExchangeExternalForJwt`, the [Vault API's JWT login](../ecosystem/vault-api.md#authentication)) | When the provider authenticated the user (its token's `auth_time`, else its `iat`), not the exchange, so exchanging an old provider token again is no recent login. |
-| API key, signing key                                                                                                                                         | Never: no login.                                                                                                                                                    |
-
-</details>
+Changes to login credentials (such updating password or adding a signing key) require a **recent login**. A session older than `reauthentication_window_seconds` (default `900`, `0` disables the check) gets `403` _Reauthentication required_ and has to log in again, second factor included. A leaked session token is then not enough to take an account over for good, nor to mint an admin, an onboarding key, or a device key.
 
 ### Login errors
 
-A failed external login sends the browser back to the login page with the reason, instead of leaving the user on a page of JSON.
-
-- Registration disabled, not in an allowed group, or denied at the provider: the login page shows the reason, and does not send the browser straight back to an `auto_redirect` provider.
-- The reason shows only when the login was started from that browser tab, so a link carrying a `login_error` of someone else's making shows a generic message instead.
-- A failure on Core's side, such as an unreachable provider, reads _Login failed, see the server logs for details_, with the details in Core's log.
-- A failed link of a login provider from the profile page comes back to the profile page the same way.
+- A failed external login sends the browser back to the login page with the reason. Possibilites are that registration could be disabled, the user could not be in an allowed group, or they could be denied at the provider.
+- A failure on Core's side, such as an unreachable provider, sends _Login failed, see the server logs for details_, with the details in Core's log.
+- The browser does not get sent straight back to an `auto_redirect` provider.
 
 ### Rate limiting
 
-Login attempts are rate limited per client (`5` failed attempts per `15` seconds by default), tuned with `auth_rate_limit_max_attempts` / `auth_rate_limit_window_seconds` (both at least `1`, or Core refuses to start), or disabled with `auth_rate_limit_disabled = true` behind your own protection. On top of that, a user's [second factor codes](#two-factor-authentication) are limited per user.
-
-| Aspect       | Rule                                                                                                                                                                                                                                                 |
-| ------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| A client     | An IPv4 address, or an IPv6 `/64`, the block one host or home is usually given, so moving to another address in it does not start the count over. Everyone sharing one, behind one NAT or in one IPv6 `/64` (devices included), shares its failures. |
-| Long windows | Hours apply in full.                                                                                                                                                                                                                                 |
-
-<details>
-<summary>Attempts in flight, and requests that do not count</summary>
-
-| Aspect                          | Rule                                                                                                                                                                                                                                                                                                |
-| ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Attempts in flight              | The password, second factor and passkey steps also count the attempts still running. At most the limit of them run at once per client, and more wait for one to finish, so a burst of guesses sent together gets no more tries than the limit.                                                      |
-| A step with nothing to complete | No login pending on the session, or expired: refused without counting. Anyone can make a browser send one (the UI redeems a `?redeem_ready=true` link on page load), so such links cannot use up an IP's attempts.                                                                                  |
-| An expired session              | A session token Core issued whose time has run out is refused with `401` without counting, so a tab left open past its session cannot lock its IP out of logging in again. A token that does not verify counts: a forged or malformed one, or one from before a restart without a set `jwt_secret`. |
-
-</details>
-
-### Login sessions
-
-The login flows keep their state between requests in a short session, behind a cookie: the round trip of an external login through the provider, the second factor after a password, and `ExchangeExternalForJwt`. A late attempt is refused with _Login has expired_, and the login page starts over at the first step.
-
-| Limit                     | Value                                                                                                                                                                                                                          |
-| ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Idle                      | The session expires after 3 minutes without a request. A login step in progress keeps it longer: the round trip of an external login through the provider and a second factor get 10 minutes, however long the provider takes. |
-| Second factor             | Within 10 minutes of the password or external login it follows, however long the session is kept alive.                                                                                                                        |
-| Redeem                    | An external login that needs no second factor is redeemed within 2 minutes of the provider's callback.                                                                                                                         |
-| Sessions held             | At most 10,000, in Core's memory, so a restart ends the logins in progress. When full, Core drops the ones closest to expiry, whose logins start over, so a flood of attempts cannot grow its memory without bound.            |
-| Cookie on an `https` host | `__Host-id`, marked `Secure`: browsers accept it only over HTTPS from that exact host.                                                                                                                                         |
-| Cookie on an `http` host  | `id`.                                                                                                                                                                                                                          |
-| Cookie scope              | Host-only: sent back only to the host in `host`, never to its subdomains.                                                                                                                                                      |
-
-So `host` has to be the address the browser reaches Core on, which the external login callbacks need anyway.
+Login attempts are rate limited per client (`5` failed attempts per `15` seconds by default), tuned with `auth_rate_limit_max_attempts` / `auth_rate_limit_window_seconds`. It can be disabled with `auth_rate_limit_disabled = true`. Second factor checks are additionally rate limited, but by the user instead of the IP.
 
 ### Cross-site UI
+
+When the UI is hosted on a different URL than Core, set all three: `session_allow_cross_site` switches the cookie to `SameSite=None` so the login flows work cross-site. Browsers take a `SameSite=None` cookie only when it is `Secure`, so this needs an `https` `host` (or `localhost`), and Core warns at startup otherwise. Another origin of the same site (`ui.example.com` next to `cicada.example.com`, or another port of `localhost`) needs only the CORS options, since the default `SameSite=Lax` cookie goes along with its requests already.
 
 ```toml title="core.config.toml"
 cors_allowed_origins = ["https://ui.example.org"]   # the UI's origin
 cors_allow_credentials = true
 session_allow_cross_site = true                     # SameSite=None: needs an https host (or localhost)
 ```
-
-When the UI is hosted on a different site than Core, set all three: `session_allow_cross_site` switches the cookie to `SameSite=None` so the login flows work cross-site. Browsers take a `SameSite=None` cookie only when it is `Secure`, so this needs an `https` `host` (or `localhost`), and Core warns at startup otherwise. Another origin of the same site (`ui.example.com` next to `cicada.example.com`, or another port of `localhost`) needs only the CORS options, since the default `SameSite=Lax` cookie goes along with its requests already.

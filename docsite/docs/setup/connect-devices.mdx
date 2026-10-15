@@ -233,8 +233,7 @@ spec:
               expirationSeconds: 600
 ```
 
-<details>
-<summary>More details</summary>
+### Additional notes
 
 - The token is validated against the issuer and matched to a rule via claims, just like [workload token exchange](./authentication.mdx#rule-matching). It will only match to rules which are bound to an enabled onboarding key.
   - A token which does not match to a rule is refused with `400`, counting against the exchange rate limit of the ip
@@ -243,10 +242,9 @@ spec:
   - Periphery retries a refused token with the same backoff as a refused key, reading the key file again each time in case it is rotated.
 - Only one onboarding key is allowed per rule. A disabled or expired key still claims the rule and trying to create another onboarding key with the same rule will be refused.
 - The device is created exactly as when using a regular onboarding key. The key's groups, source IPs, key max age, and delete after disconnect window apply. The [audit log](../audit-logs.md) records `CreateDevice` with the onboarding key as its actor.
-- Afterward onboarding, the device authenticates with its own key. The token is tried again only when Core does not recognize the device anymore (a pod recreated without its key volume, a device deleted), and this is to complete another onboarding registration. Keep the projected token short lived and the rule narrow: `sub` is `system:serviceaccount:<namespace>:<name>`, and the nested claims are addressed with dots (`kubernetes.io.namespace`).
-- Core never asks the cluster: a static key set has to be updated when the cluster rotates its signing keys (discovery works when the cluster's issuer URL is reachable from Core). Any trusted issuer works the same way, a CI platform's tokens included, and applications using the [direct loader](../application-loader.md) onboard with `CICADA_ONBOARDING_TOKEN` too.
-
-</details>
+- After onboarding, the device authenticates with its own key. The token is presented again only for re-onboarding when Core no longer recognizes the device (a pod recreated without its key volume, a device deleted). Since the token is all it takes to register a device with the key's groups, keep it short lived (the projected volume's `expirationSeconds`) and make the rule match only the service account meant to onboard: `sub` should be `system:serviceaccount:<namespace>:<name>`. The namespace and the account name can be used to further narrow the claims, which are available as `kubernetes.io.namespace` and `kubernetes.io.serviceaccount.name` (see [rule matching](./authentication.mdx#rule-matching)).
+- A static key set has to be updated when the cluster rotates its signing keys. Discovery only works when the cluster's issuer URL is reachable from Core.
+- Applications using the [direct loader](../application-loader.md) can also leverage platform onboarding with `CICADA_ONBOARDING_TOKEN`.
 
 ## Run the binary directly
 
