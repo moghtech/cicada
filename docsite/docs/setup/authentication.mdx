@@ -150,9 +150,6 @@ oidc_admin_groups = ["cicada-admins"]
 oidc_additional_scopes = []
 ```
 
-- `allowed_groups` and `admin_groups` need the provider's groups, so with `groups_claim` left empty they read the claim named `groups`, as if `groups_claim = "groups"` were set. That turns the full mapping on as well: every reported group lands on the user, not only the listed ones. Name the claim when the provider calls it something else.
-- A stored OIDC provider takes the same four settings, without the `oidc_` prefix (the Terraform example above).
-
 :::warning
 The mapping happens at login time, so a change at the provider reaches Cicada on the user's next OIDC login. A user who also has a password keeps what the last OIDC login gave them until then.
 :::
@@ -162,15 +159,15 @@ The group mapping copies every group the provider reports exactly as it comes in
 :::
 
 <details>
-<summary>Groups granted inside Cicada, unlinking and deleting providers</summary>
+<summary>Groups granted locally, unlinking and deleting providers</summary>
 
-External logins store which groups were assigned to which users, and which provider granted that group to the user. This means that groups' "provider sources" (which provider granted which group) can be differentiated from each other and from locally granted groups (ie. through the Cicada UI, API, Terraform). A locally granted group is never removed even when an OIDC provider later drops it, and neither is a group which a different login provider granted to the user. Similarly, unlinking a login or deleting a stored provider takes away all groups and admin privileges that provider had previously applied.
+A group that was granted to a user manually (inside Cicada) is never removed even when an OIDC provider later drops it, and neither is a group which a different login provider granted to the user. Similarly, unlinking a login or deleting a stored provider takes away all groups and admin privileges that provider had previously applied.
 
 </details>
 
 ### OIDC token exchange
 
-With token exchange enabled for the OIDC provider (`oidc_token_exchange_enabled = true`), an external provider's token can be exchanged directly for a Cicada token. This can be used with CLIs or scripts to complete third party login without requiring any redirects or browser interaction. The client gets an ID token from the provider (device flow, its own client id) and posts it to `POST /auth/token` as an [RFC 8693](https://www.rfc-editor.org/rfc/rfc8693) token exchange.
+With token exchange enabled for the OIDC provider (`oidc_token_exchange_enabled = true`), an external provider's token can be exchanged directly for a Cicada token. This can be used with CLIs or scripts to complete third party login without requiring any redirects or browser interaction. The client gets an ID token from the provider (device flow, its own client id) and posts it to `POST /auth/token` ([RFC 8693 token exchange](https://www.rfc-editor.org/rfc/rfc8693)).
 
 ```mermaid
 sequenceDiagram
@@ -298,7 +295,23 @@ jobs:
             -d '{ "type": "GetSecret", "params": { "id": "<secret id>" } }'
 ```
 
-### How a rule matches
+### Issuer keys
+
+An issuer can be configured to use signing keys from OpenID discovery (the default), a `JwksUri`, or a `Static` key set for issuers Core cannot reach. like most Kubernetes clusters (`kubectl get --raw /openid/v1/jwks`); keys served only with authentication go in as a `Static` set too. In the config file `keys = { source = "JwksUri", params = "https://…" }`, in Terraform `keys_source` with the url or key set in `keys`.
+
+| Option                    | Description                            |
+| ------------------------- | -------------------------------------- |
+| `Discovery` (the default) | Use signing keys from OpenID discovery |
+| `JwksUri` | Use |
+
+### Rule matching
+
+- Incoming tokens are checked against enabled rule claim requirements and matched with the first set of claims for which they fulfill all requirements.
+- `*` in claims will match any run of characters (wildcard).
+- Nested claims use a dotted path (`kubernetes.io.namespace`).
+- At least value of a list claim has to match.
+- Prefer claims that cannot be renamed or reused (`repository_id` over `repository`), and keep wildcards as narrow as possible.
+- Use an `audience` specific to a single Cicada installation, such as its URL. A platform's default audience is shared with everything else trusting the platform.
 
 | Aspect              | Rule                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | ------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
