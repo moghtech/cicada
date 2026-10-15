@@ -164,10 +164,15 @@ jwt_ttl = "1-day"
 # OIDC Auth #
 #############
 
+## The login provider settings below are flat keys (`oidc_enabled`),
+## each the field of a table: a config file may also write the
+## table itself (`[oidc]` with `enabled = true`, or `oidc.enabled`),
+## which loads the same. The variables are the same either way.
+
 ## Enable logins with configured OIDC provider.
 ## Env: CICADA_OIDC_ENABLED
 ## Default: false
-oidc.enabled = false
+oidc_enabled = false
 
 ## Give the provider address.
 ##
@@ -178,7 +183,7 @@ oidc.enabled = false
 ##
 ## Env: CICADA_OIDC_PROVIDER
 ## Optional, no default.
-oidc.provider = "https://oidc.provider.internal/application/o/cicada"
+oidc_provider = "https://oidc.provider.internal/application/o/cicada"
 
 ## Configure OIDC user redirect host.
 ##
@@ -191,17 +196,17 @@ oidc.provider = "https://oidc.provider.internal/application/o/cicada"
 ##
 ## Env: CICADA_OIDC_REDIRECT_HOST
 ## Optional, no default.
-oidc.redirect_host = ""
+oidc_redirect_host = ""
 
 ## Set the OIDC Client ID.
 ## Env: CICADA_OIDC_CLIENT_ID or CICADA_OIDC_CLIENT_ID_FILE
-oidc.client_id = ""
+oidc_client_id = ""
 
 ## Set the OIDC Client Secret.
 ## If the OIDC provider supports PKCE-only flow,
 ## the client secret is not necessary and can be ommitted or left empty.
 ## Env: CICADA_OIDC_CLIENT_SECRET or CICADA_OIDC_CLIENT_SECRET_FILE
-oidc.client_secret = ""
+oidc_client_secret = ""
 
 ## If true, use the full email for usernames.
 ## Otherwise, the @address will be stripped,
@@ -209,20 +214,20 @@ oidc.client_secret = ""
 ## Note. This does not work for all OIDC providers.
 ## Env: CICADA_OIDC_USE_FULL_EMAIL
 ## Default: false.
-oidc.use_full_email = false
+oidc_use_full_email = false
 
 ## Some providers attach other audiences in addition to the client_id.
 ## If you have this issue, `Invalid audiences: `...` is not a trusted audience"`,
 ## you can add the audience `...` to the list here (assuming it should be trusted).
 ## Env: CICADA_OIDC_ADDITIONAL_AUDIENCES or CICADA_OIDC_ADDITIONAL_AUDIENCES_FILE
 ## Default: empty
-oidc.additional_audiences = []
+oidc_additional_audiences = []
 
 ## Automatically redirect unauthenticated users to the OIDC provider
 ## instead of showing the login page.
 ## Env: CICADA_OIDC_AUTO_REDIRECT
 ## Default: false
-oidc.auto_redirect = false
+oidc_auto_redirect = false
 
 ## Additional scopes to request from the provider,
 ## on top of `openid`, `profile` and `email`.
@@ -231,7 +236,7 @@ oidc.auto_redirect = false
 ## claim needs, eg. `roles`, must be added here.
 ## Env: CICADA_OIDC_ADDITIONAL_SCOPES
 ## Default: empty
-oidc.additional_scopes = []
+oidc_additional_scopes = []
 
 ## The claim holding the groups the user belongs to, eg. `groups`.
 ## Nested claims are reached with a dotted path, eg. `realm_access.roles`.
@@ -246,14 +251,14 @@ oidc.additional_scopes = []
 ## `admin_groups` are set, in which case the claim defaults to `groups`.
 ## Env: CICADA_OIDC_GROUPS_CLAIM
 ## Default: empty
-oidc.groups_claim = ""
+oidc_groups_claim = ""
 
 ## Only allow OIDC login, signup and linking for users in at least
 ## one of these groups (or in `admin_groups`). Users the provider
 ## sends no group information for are rejected.
 ## Env: CICADA_OIDC_ALLOWED_GROUPS
 ## Default: empty (all users allowed)
-oidc.allowed_groups = []
+oidc_allowed_groups = []
 
 ## Users in at least one of these groups are Cicada admins: the admin
 ## flag is granted on OIDC login / signup (new admins are created
@@ -262,7 +267,7 @@ oidc.allowed_groups = []
 ## touched, and a super admin is never demoted by the provider.
 ## Env: CICADA_OIDC_ADMIN_GROUPS
 ## Default: empty (the admin flag is only managed inside Cicada)
-oidc.admin_groups = []
+oidc_admin_groups = []
 
 ## Let tokens issued by the OIDC provider be exchanged for a Cicada
 ## token at `POST /auth/token` (RFC 8693 Token Exchange), without
@@ -275,21 +280,21 @@ oidc.admin_groups = []
 ##
 ## Env: CICADA_OIDC_TOKEN_EXCHANGE_ENABLED
 ## Default: false
-oidc_token_exchange.enabled = false
+oidc_token_exchange_enabled = false
 
 ## Audiences (`aud`) accepted on exchanged tokens in addition to
-## `oidc.client_id`: the client ids of the other apps (eg. the CLI)
+## `oidc_client_id`: the client ids of the other apps (eg. the CLI)
 ## registered at the provider. Tokens the provider issues to every
 ## app listed here can log in to Cicada.
 ## Env: CICADA_OIDC_TOKEN_EXCHANGE_AUDIENCES
 ## Default: empty
-oidc_token_exchange.audiences = []
+oidc_token_exchange_audiences = []
 
 ## Only accept tokens issued at most this many seconds ago.
 ## 0 accepts tokens until they expire, which can be hours.
 ## Env: CICADA_OIDC_TOKEN_EXCHANGE_MAX_TOKEN_AGE_SECS
 ## Default: 0
-oidc_token_exchange.max_token_age_secs = 0
+oidc_token_exchange_max_token_age_secs = 0
 
 #########
 # OAUTH #
@@ -299,35 +304,35 @@ oidc_token_exchange.max_token_age_secs = 0
 
 ## Env: CICADA_GOOGLE_OAUTH_ENABLED
 ## Default: false
-google_oauth.enabled = false
+google_oauth_enabled = false
 
 ## Env: CICADA_GOOGLE_OAUTH_ID or CICADA_GOOGLE_OAUTH_ID_FILE
 ## Required if google_oauth is enabled.
-google_oauth.id = ""
+google_oauth_id = ""
 
 ## Env: CICADA_GOOGLE_OAUTH_SECRET or CICADA_GOOGLE_OAUTH_SECRET_FILE
 ## Required if google_oauth is enabled.
-google_oauth.secret = ""
+google_oauth_secret = ""
 
 ## Token exchange for Google tokens, see `oidc_token_exchange`.
 ## (Github issues no signed tokens to exchange.)
 ## Env: CICADA_GOOGLE_OAUTH_TOKEN_EXCHANGE_ENABLED, _AUDIENCES, _MAX_TOKEN_AGE_SECS
 ## Default: disabled
-google_oauth_token_exchange.enabled = false
+google_oauth_token_exchange_enabled = false
 
 ## Github
 
 ## Env: CICADA_GITHUB_OAUTH_ENABLED
 ## Default: false
-github_oauth.enabled = false
+github_oauth_enabled = false
 
 ## Env: CICADA_GITHUB_OAUTH_ID or CICADA_GITHUB_OAUTH_ID_FILE
 ## Required if github_oauth is enabled.
-github_oauth.id = ""
+github_oauth_id = ""
 
 ## Env: CICADA_GITHUB_OAUTH_SECRET or CICADA_GITHUB_OAUTH_SECRET_FILE
 ## Required if github_oauth is enabled.
-github_oauth.secret = ""
+github_oauth_secret = ""
 
 #####################
 # WORKLOAD IDENTITY #

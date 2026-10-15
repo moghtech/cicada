@@ -30,21 +30,22 @@ External login providers can be configured in the config file / environment, or 
 ### From the config file
 
 ```toml title="core.config.toml"
-oidc.enabled = true
-oidc.provider = "https://your-provider.internal/application/o/cicada"
-oidc.client_id = "cicada"
-oidc.client_secret = "..."   # optional with PKCE-only providers
+oidc_enabled = true
+oidc_provider = "https://your-provider.internal/application/o/cicada"
+oidc_client_id = "cicada"
+oidc_client_secret = "..."   # optional with PKCE-only providers
 
-github_oauth.enabled = true
-github_oauth.client_id = "..."
-github_oauth.client_secret = "..."
+github_oauth_enabled = true
+github_oauth_client_id = "..."
+github_oauth_client_secret = "..."
 
-google_oauth.enabled = true
-google_oauth.client_id = "..."
-google_oauth.client_secret = "..."
+google_oauth_enabled = true
+google_oauth_client_id = "..."
+google_oauth_client_secret = "..."
 ```
 
 - Register the redirect URIs ([below](#redirect-uri)) at the providers.
+- Each provider's settings are flat keys with its prefix (`oidc_enabled`, `github_oauth_enabled`). The table spelling (`[oidc]` with `enabled = true`, or `oidc.enabled`) loads the same.
 
 ### Stored on the database
 
@@ -112,11 +113,11 @@ In addition to the standard `enabled`, `client_id`, and `client_secret` fields, 
 
 | Setting                     | Effect                                                                                                                                                                         |
 | --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `oidc.provider`             | Required. URL of the OIDC provider, as it is reached directly by Cicada Core.                                                                                                  |
-| `oidc.redirect_host`        | Optional. Use when users reach the login provider on a different URL than `provider`.                                                                                          |
-| `oidc.additional_audiences` | Optional. For providers stamping audiences beyond the client id. Fixes the `Invalid audiences` error.                                                                          |
-| `oidc.use_full_email`       | Optional. Default false. Setting to true keeps the `@domain` in usernames.                                                                                                     |
-| `oidc.auto_redirect`        | Optional. Default false. Setting to true sends unauthenticated users straight to the provider for external login. The login page stays reachable at `/login?disableAutoLogin`. |
+| `oidc_provider`             | Required. URL of the OIDC provider, as it is reached directly by Cicada Core.                                                                                                  |
+| `oidc_redirect_host`        | Optional. Use when users reach the login provider on a different URL than `provider`.                                                                                          |
+| `oidc_additional_audiences` | Optional. For providers stamping audiences beyond the client id. Fixes the `Invalid audiences` error.                                                                          |
+| `oidc_use_full_email`       | Optional. Default false. Setting to true keeps the `@domain` in usernames.                                                                                                     |
+| `oidc_auto_redirect`        | Optional. Default false. Setting to true sends unauthenticated users straight to the provider for external login. The login page stays reachable at `/login?disableAutoLogin`. |
 
 :::note
 An OIDC provider's `provider` and `redirect_host` may not carry credentials. A URL like `https://user:password@sso.example.com` is rejected.
@@ -128,20 +129,20 @@ A user's [groups](../access-control.md) and admin flag in Cicada can follow the 
 
 | Setting                  | Effect                                                                                                                                                                                                                                         |
 | ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `oidc.groups_claim`      | The groups the provider reports are added to the user. Groups an earlier login added which the provider no longer reports are removed.                                                                                                         |
-| `oidc.allowed_groups`    | Restricts who can log in. Only users in one of these groups, or in `admin_groups`, may log in, sign up or link the provider. Everyone else is refused, including users the provider reports no groups for.                                     |
-| `oidc.admin_groups`      | Users with one of these groups become Cicada admins. The flag is granted on login and taken away once the provider stops reporting the group. The super admin flag is only managed inside Cicada, and can never be demoted by provider groups. |
-| `oidc.additional_scopes` | Scopes the claim needs beyond `openid`, `profile` and `email`, such as `roles`. The `groups` scope is requested by itself when the claim is `groups` and the provider advertises the scope.                                                    |
+| `oidc_groups_claim`      | The groups the provider reports are added to the user. Groups an earlier login added which the provider no longer reports are removed.                                                                                                         |
+| `oidc_allowed_groups`    | Restricts who can log in. Only users in one of these groups, or in `admin_groups`, may log in, sign up or link the provider. Everyone else is refused, including users the provider reports no groups for.                                     |
+| `oidc_admin_groups`      | Users with one of these groups become Cicada admins. The flag is granted on login and taken away once the provider stops reporting the group. The super admin flag is only managed inside Cicada, and can never be demoted by provider groups. |
+| `oidc_additional_scopes` | Scopes the claim needs beyond `openid`, `profile` and `email`, such as `roles`. The `groups` scope is requested by itself when the claim is `groups` and the provider advertises the scope.                                                    |
 
 ```toml title="core.config.toml"
-oidc.groups_claim = "groups"
-oidc.allowed_groups = ["cicada"]
-oidc.admin_groups = ["cicada-admins"]
-oidc.additional_scopes = []
+oidc_groups_claim = "groups"
+oidc_allowed_groups = ["cicada"]
+oidc_admin_groups = ["cicada-admins"]
+oidc_additional_scopes = []
 ```
 
 - `allowed_groups` and `admin_groups` need the provider's groups, so with `groups_claim` left empty they read the claim named `groups`, as if `groups_claim = "groups"` were set. That turns the full mapping on as well: every reported group lands on the user, not only the listed ones. Name the claim when the provider calls it something else.
-- A stored OIDC provider takes the same four settings, without the `oidc.` prefix (the Terraform example above).
+- A stored OIDC provider takes the same four settings, without the `oidc_` prefix (the Terraform example above).
 
 :::warning
 The mapping happens at login time, so a change at the provider reaches Cicada on the user's next OIDC login. A user who also has a password keeps what the last OIDC login gave them until then.
@@ -160,7 +161,7 @@ External logins store which groups were assigned to which users, and which provi
 
 ### Token exchange
 
-With token exchange enabled (`oidc_token_exchange.enabled = true`), an external provider's token can be exchanged directly for a Cicada token. This can be used with CLIs or scripts to complete third party login without requiring any redirects or browser interaction. The client gets an ID token from the provider (device flow, its own client id) and posts it to `POST /auth/token` as an [RFC 8693](https://www.rfc-editor.org/rfc/rfc8693) token exchange.
+With token exchange enabled (`oidc_token_exchange_enabled = true`), an external provider's token can be exchanged directly for a Cicada token. This can be used with CLIs or scripts to complete third party login without requiring any redirects or browser interaction. The client gets an ID token from the provider (device flow, its own client id) and posts it to `POST /auth/token` as an [RFC 8693](https://www.rfc-editor.org/rfc/rfc8693) token exchange.
 
 ```mermaid
 sequenceDiagram
@@ -176,9 +177,9 @@ sequenceDiagram
 ```
 
 ```toml title="core.config.toml"
-oidc_token_exchange.enabled = true
-oidc_token_exchange.audiences = ["cicada-cli"]   # other client ids at the provider whose tokens are accepted
-oidc_token_exchange.max_token_age_secs = 300     # 0 accepts tokens until they expire
+oidc_token_exchange_enabled = true
+oidc_token_exchange_audiences = ["cicada-cli"]   # other client ids at the provider whose tokens are accepted
+oidc_token_exchange_max_token_age_secs = 300     # 0 accepts tokens until they expire
 ```
 
 The request is form encoded, unlike the rest of the API.

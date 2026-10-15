@@ -203,15 +203,31 @@ const KEY_ALIASES: [(&str, &str); 6] = [
   ("google_oauth.client_secret", "secret"),
 ];
 
+/// The login provider tables a config file may also spell flat, as
+/// top-level keys with a prefix (`oidc_enabled` for `oidc.enabled`):
+/// `(table, prefix)`. The spelling of the config template and the
+/// docs; the table spelling loads too, and the variables are the
+/// same either way (`CICADA_OIDC_ENABLED`).
+const FLAT_PREFIXES: [(&str, &str); 5] = [
+  ("oidc", "oidc_"),
+  ("oidc_token_exchange", "oidc_token_exchange_"),
+  ("github_oauth", "github_oauth_"),
+  ("google_oauth", "google_oauth_"),
+  ("google_oauth_token_exchange", "google_oauth_token_exchange_"),
+];
+
 /// Core's environment variables, see the module docs.
 pub(super) fn core_env_source() -> EnvSource {
   let env = ALIASES.into_iter().fold(
     EnvSource::new("CICADA_").fields(FIELDS),
     |env, (older, current)| env.alias(older, current),
   );
-  KEY_ALIASES
+  let env = KEY_ALIASES
     .into_iter()
-    .fold(env, |env, (path, key)| env.key_alias(path, key))
+    .fold(env, |env, (path, key)| env.key_alias(path, key));
+  FLAT_PREFIXES
+    .into_iter()
+    .fold(env, |env, (path, prefix)| env.flat_prefix(path, prefix))
 }
 
 #[cfg(test)]
@@ -626,6 +642,64 @@ mod tests {
     .unwrap();
     assert_eq!(config.github_oauth.client_id, "env-id");
     assert_eq!(config.github_oauth.client_secret, "file-secret");
+  }
+
+  /// The login provider tables spelled flat, as the config template
+  /// does (`oidc_enabled`), or as tables (`[google_oauth]`): both
+  /// load, the longest prefix tells `oidc_token_exchange_enabled`
+  /// from the `oidc` fields, `github_oauth_id` reaches `client_id`
+  /// through its key alias, and the variables override either
+  /// spelling.
+  #[test]
+  fn the_login_provider_tables_load_flat_or_as_tables() {
+    let dir = TestDir::new("flat-providers");
+    dir.write(
+      "core.config.toml",
+      "oidc_enabled = true\n\
+       oidc_provider = \"https://oidc.file.example\"\n\
+       oidc_client_id = \"file-client\"\n\
+       oidc_allowed_groups = [\"a\", \"b\"]\n\
+       oidc_token_exchange_enabled = true\n\
+       oidc_token_exchange_audiences = [\"cli\"]\n\
+       github_oauth_enabled = true\n\
+       github_oauth_id = \"file-github\"\n\
+       google_oauth_token_exchange_max_token_age_secs = 300\n\n\
+       [google_oauth]\nenabled = true\nclient_id = \"file-google\"\n",
+    );
+    let config = load(&[
+      ("CICADA_CONFIG_PATHS", &dir.path()),
+      ("CICADA_OIDC_CLIENT_SECRET", "env-secret"),
+      ("CICADA_OIDC_TOKEN_EXCHANGE_ENABLED", "false"),
+    ])
+    .unwrap();
+    assert!(config.oidc.enabled);
+    assert_eq!(config.oidc.provider, "https://oidc.file.example");
+    assert_eq!(config.oidc.client_id, "file-client");
+    assert_eq!(config.oidc.client_secret, "env-secret");
+    assert_eq!(config.oidc.allowed_groups, ["a", "b"]);
+    assert!(!config.oidc_token_exchange.enabled);
+    assert_eq!(config.oidc_token_exchange.audiences, ["cli"]);
+    assert!(config.github_oauth.enabled);
+    assert_eq!(config.github_oauth.client_id, "file-github");
+    assert!(config.google_oauth.enabled);
+    assert_eq!(config.google_oauth.client_id, "file-google");
+    assert_eq!(
+      config.google_oauth_token_exchange.max_token_age_secs,
+      300
+    );
+    // A field spelled both ways in one file is an error naming
+    // both spellings.
+    dir.write(
+      "core.config.toml",
+      "oidc_enabled = true\n[oidc]\nenabled = true\n",
+    );
+    let error =
+      load(&[("CICADA_CONFIG_PATHS", &dir.path())]).unwrap_err();
+    let message = format!("{error:#}");
+    assert!(
+      message.contains("oidc_enabled and oidc.enabled"),
+      "{message}"
+    );
   }
 
   /// Kept after the load: the init admin's username is trimmed, and

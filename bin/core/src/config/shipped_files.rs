@@ -27,12 +27,20 @@ use serde_json::Value;
 
 #[test]
 fn core_config_file_has_no_unknown_keys() {
-  check::<CoreConfig>("core.config.toml", ".ccoreinclude");
+  check::<CoreConfig>(
+    "core.config.toml",
+    ".ccoreinclude",
+    Some(super::env::core_env_source),
+  );
 }
 
 #[test]
 fn periphery_config_file_has_no_unknown_keys() {
-  check::<PeripheryConfig>("periphery.config.toml", ".cicadainclude");
+  check::<PeripheryConfig>(
+    "periphery.config.toml",
+    ".cicadainclude",
+    None,
+  );
 }
 
 /// Core's images run Core as a non-root user (65532, distroless's
@@ -98,9 +106,14 @@ fn core_images_pin_their_runtime_debian() {
   }
 }
 
+/// `env` is the binary's environment source, whose rules let the
+/// file spell the login provider tables flat (`oidc_enabled`):
+/// the file loads with it, over no variables, and its keys are
+/// folded as the loader folds them before they are checked.
 fn check<T: DeserializeOwned>(
   file: &str,
   include_file_name: &'static str,
+  env: Option<fn() -> mogh_config::EnvSource>,
 ) {
   let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
     .join("../../config")
@@ -115,13 +128,25 @@ fn check<T: DeserializeOwned>(
     extend_array: true,
     debug_print: false,
   };
+  let no_vars =
+    || env.map(|env| env().with_vars(Vec::<(String, String)>::new()));
   // Every value has to fit its field.
-  if let Err(e) = load().load::<T>() {
+  let loaded = match no_vars() {
+    Some(env) => load().load_with_env::<T>(&env),
+    None => load().load::<T>(),
+  };
+  if let Err(e) = loaded {
     panic!("{file} doesn't load: {e}");
   }
-  let source = load()
+  let mut source = load()
     .load::<Value>()
     .unwrap_or_else(|e| panic!("{file} doesn't load: {e}"));
+  if let (Some(env), Some(object)) = (no_vars(), source.as_object_mut())
+  {
+    env
+      .fold_flat_keys(&path, object)
+      .unwrap_or_else(|e| panic!("{file}: {e}"));
+  }
   // The loader only warns about a file it can't parse, and goes on
   // without it.
   assert!(
