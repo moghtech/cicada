@@ -316,9 +316,21 @@ google_oauth_secret = ""
 
 ## Token exchange for Google tokens, see `oidc_token_exchange`.
 ## (Github issues no signed tokens to exchange.)
-## Env: CICADA_GOOGLE_OAUTH_TOKEN_EXCHANGE_ENABLED, _AUDIENCES, _MAX_TOKEN_AGE_SECS
-## Default: disabled
+## Env: CICADA_GOOGLE_OAUTH_TOKEN_EXCHANGE_ENABLED
+## Default: false
 google_oauth_token_exchange_enabled = false
+
+## Audiences (`aud`) accepted on exchanged Google tokens in addition
+## to `google_oauth_client_id`, see `oidc_token_exchange_audiences`.
+## Env: CICADA_GOOGLE_OAUTH_TOKEN_EXCHANGE_AUDIENCES
+## Default: empty
+google_oauth_token_exchange_audiences = []
+
+## Only accept tokens issued at most this many seconds ago, see
+## `oidc_token_exchange_max_token_age_secs`.
+## Env: CICADA_GOOGLE_OAUTH_TOKEN_EXCHANGE_MAX_TOKEN_AGE_SECS
+## Default: 0
+google_oauth_token_exchange_max_token_age_secs = 0
 
 ## Github
 

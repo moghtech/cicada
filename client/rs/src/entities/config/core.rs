@@ -4,7 +4,7 @@ use mogh_auth_client::config::{
   NamedOauthConfig, OidcConfig, TokenExchangeConfig,
   empty_or_redacted,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::entities::{
   Timelength,
@@ -30,7 +30,13 @@ use crate::entities::{
 /// or simply override whichever fields you need using the environment.
 ///
 /// Refer to the [example file](https://github.com/moghtech/cicada/blob/main/config/core.config.toml) for a full example.
-#[derive(Debug, Clone, Deserialize)]
+///
+/// ⚠️ `Serialize` is for Core's environment table alone, derived
+/// from `CoreConfig::default()` (mogh_config's `fields_of`). Never
+/// serialize a loaded config: it holds secrets (the jwt secret,
+/// passwords, client secrets). Log the [sanitized](Self::sanitized)
+/// copy through `Debug` instead.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CoreConfig {
   // ===========
   // = General =
@@ -120,7 +126,7 @@ pub struct CoreConfig {
   /// APIs are disabled. Used by demo to lock the 'demo' : 'demo' login.
   ///
   /// To lock the api for all users, use `lock_login_credentials_for = ["__ALL__"]`
-  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  #[serde(default)]
   pub lock_login_credentials_for: Vec<String>,
 
   /// Optionally provide a specific jwt secret, which signs and
@@ -613,7 +619,7 @@ impl CoreConfig {
 /// for persistance. If the configured database does not exist yet,
 /// Cicada creates it on startup (the configured user needs the
 /// CREATEDB privilege, or create the database manually).
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DatabaseConfig {
   /// Postgres connection string, eg.
   /// `postgres://username:password@localhost:5432/cicada`. The
@@ -622,18 +628,15 @@ pub struct DatabaseConfig {
   ///
   /// The username / password can also be given
   /// using the dedicated fields.
-  #[serde(
-    default = "default_database_uri",
-    skip_serializing_if = "String::is_empty"
-  )]
+  #[serde(default = "default_database_uri")]
   pub uri: String,
   /// Database user username.
   /// Overrides any username given in the uri.
-  #[serde(default, skip_serializing_if = "String::is_empty")]
+  #[serde(default)]
   pub username: String,
   /// Database user password.
   /// Overrides any password given in the uri.
-  #[serde(default, skip_serializing_if = "String::is_empty")]
+  #[serde(default)]
   pub password: String,
   /// Database name. Which database to create the tables in.
   /// Only used when the uri does not already specify a database.

@@ -10,6 +10,7 @@
 
 use std::{ffi::OsString, path::PathBuf};
 
+use cicada_client::entities::config::core::CoreConfig;
 use mogh_config::{ConfigLoader, EnvSource};
 use serde::Deserialize;
 
@@ -89,89 +90,6 @@ pub(super) fn loader_env(
   .load_with_env(&loader_env_source().with_vars(vars.to_vec()))
 }
 
-/// The config fields with a variable named after them: `CICADA_`
-/// and the path, uppercased (`database.uri` is
-/// `CICADA_DATABASE_URI`). Listed rather than derived from the
-/// config type, which doesn't serialize.
-const FIELDS: [&str; 77] = [
-  "title",
-  "host",
-  "extra_hosts",
-  "port",
-  "bind_ip",
-  "jwt_secret",
-  "jwt_ttl",
-  "database.uri",
-  "database.username",
-  "database.password",
-  "database.db_name",
-  "database.max_connections",
-  "database.statement_timeout_secs",
-  "local_auth",
-  "init_admin_username",
-  "init_admin_password",
-  "disable_user_registration",
-  "enable_new_users",
-  "lock_login_credentials_for",
-  "oidc.enabled",
-  "oidc.provider",
-  "oidc.redirect_host",
-  "oidc.client_id",
-  "oidc.client_secret",
-  "oidc.use_full_email",
-  "oidc.additional_audiences",
-  "oidc.auto_redirect",
-  "oidc.additional_scopes",
-  "oidc.groups_claim",
-  "oidc.allowed_groups",
-  "oidc.admin_groups",
-  "github_oauth.enabled",
-  "github_oauth.client_id",
-  "github_oauth.client_secret",
-  "google_oauth.enabled",
-  "google_oauth.client_id",
-  "google_oauth.client_secret",
-  "oidc_token_exchange.enabled",
-  "oidc_token_exchange.audiences",
-  "oidc_token_exchange.max_token_age_secs",
-  "google_oauth_token_exchange.enabled",
-  "google_oauth_token_exchange.audiences",
-  "google_oauth_token_exchange.max_token_age_secs",
-  "reauthentication_window_seconds",
-  "signed_request_timestamp_tolerance_ms",
-  "auth_rate_limit_disabled",
-  "auth_rate_limit_max_attempts",
-  "auth_rate_limit_window_seconds",
-  "trusted_proxies",
-  "header_read_timeout_secs",
-  "cors_allowed_origins",
-  "cors_allow_credentials",
-  "session_allow_cross_site",
-  "disable_implied_group_access",
-  "disable_user_implied_group_access",
-  "disable_device_implied_group_access",
-  "audit_read_dedupe_disabled",
-  "audit_log_retention_days",
-  "logging.level",
-  "logging.stdio",
-  "logging.pretty",
-  "logging.location",
-  "logging.ansi",
-  "logging.timestamps",
-  "logging.otlp_endpoint",
-  "logging.opentelemetry_service_name",
-  "logging.opentelemetry_scope_name",
-  "pretty_startup_config",
-  "unsafe_unsanitized_startup_config",
-  "ssl_enabled",
-  "ssl_key_file",
-  "ssl_cert_file",
-  "repo_cache_path",
-  "first_key_path",
-  "skip_first_key_creation",
-  "ui_path",
-  "ui_index_force_no_cache",
-];
 
 /// The older names of variables, still read: `(older, current)`.
 /// With both set, the current one is used and the older one ignored
@@ -215,10 +133,15 @@ const FLAT_PREFIXES: [(&str, &str); 5] = [
   ("google_oauth_token_exchange", "google_oauth_token_exchange_"),
 ];
 
-/// Core's environment variables, see the module docs.
+/// Core's environment variables, see the module docs. The table is
+/// derived from the config type: every leaf of `CoreConfig::default()`
+/// (as it serializes, so a field added to the config gets its
+/// variable with it), named `CICADA_` and its path uppercased. The
+/// older names, the keys a field is also read under and the tables
+/// spelled flat are listed here, as the type doesn't carry them.
 pub(super) fn core_env_source() -> EnvSource {
   let env = ALIASES.into_iter().fold(
-    EnvSource::new("CICADA_").fields(FIELDS),
+    EnvSource::new("CICADA_").fields_of(&CoreConfig::default()),
     |env, (older, current)| env.alias(older, current),
   );
   let env = KEY_ALIASES
@@ -872,8 +795,27 @@ mod tests {
       )
       .collect::<Vec<_>>();
     assert!(documented.len() > 75, "{documented:?}");
-    for var in documented {
+    for var in &documented {
       assert!(is_read(var), "{var} is documented, but not read");
     }
+    // And the other way round: the table is derived from the config
+    // type, so a field added to it gets a variable, which has to be
+    // documented (an `Env:` line in the config template), under its
+    // own name or an older one.
+    let undocumented = core_env_source()
+      .names()
+      .unwrap()
+      .into_iter()
+      .filter(|name| {
+        !documented.contains(&name.as_str())
+          && !ALIASES.iter().any(|(older, current)| {
+            current == name && documented.contains(older)
+          })
+      })
+      .collect::<Vec<_>>();
+    assert!(
+      undocumented.is_empty(),
+      "read, but not documented in config/core.config.toml: {undocumented:?}"
+    );
   }
 }

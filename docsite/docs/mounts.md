@@ -18,6 +18,10 @@ When passing specs as one string, through the `CICADA_FILESYSTEMS` env var (or i
 CICADA_FILESYSTEMS="app1|env=app/prod; app2|mount=/custom/app2"
 ```
 
+:::tip
+If the application reading the files runs as a non-root user, make sure to set a matching `uid=` in the mount specs. Otherwise this user won't have permission to read the files. See [Local file permissions](#local-file-permissions) for more information.
+:::
+
 ## Spec parameters
 
 A spec starts with the filesystem **name or id** (an id wins over a name spelling it), followed by `|`-separated `key=value` parameters in any order. Parameters with fixed choices (eg. `kind=tmpfs`, `transport=HTTP`) match case-insensitively.

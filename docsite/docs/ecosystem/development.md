@@ -62,7 +62,7 @@ Why these values:
 - Periphery signs its requests for its `core_address`, which is Core's `host` here. Any other address it should reach Core at, such as `http://127.0.0.1:9220`, goes in Core's `extra_hosts` (see [Signed request hosts](../setup/advanced.mdx#signed-request-hosts)).
 - A `jwt_secret` under 32 bytes is refused: Core does not start with it.
 - `first_key_path` puts the [first encryption key](../setup/advanced.mdx#first-encryption-key) beside the dev keys. Its default, `/config/keys/local.ec`, is the container's path: outside a container Core usually cannot write there, and starts without an encryption key until you create one.
-- The UI dev server (port `3220`) is another origin than Core, hence the CORS options, but the same site (`localhost`), so the login flows' session cookie reaches Core without `session_allow_cross_site` (see [Login sessions](../setup/authentication.mdx#login-sessions)).
+- The UI dev server (port `3220`) is another origin than Core, hence the CORS options, but the same site (`localhost`), so the login flows' session cookie reaches Core without `session_allow_cross_site` (see [Cross-site UI](../setup/authentication.mdx#cross-site-ui)).
 
 Create `ui/.env.development` with the following contents.
 
