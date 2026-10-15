@@ -25,12 +25,12 @@ Everything under `/auth` that changes how someone can log in or what they may do
 - Sign-ups (the created user is its own actor), password and username changes, 2FA enrollment and removal.
 - A passkey login that changed the stored passkey, as an `Update` of the user (such as when the authenticator advanced its signature counter); otherwise the login records only itself.
 - Linked and unlinked logins (`LinkExternalLogin`, `UnlinkExternalLogin`), and API keys and [signing keys](./ecosystem/api.md#signing-keys) created and deleted (a signing key's records target it as a `SigningKey`).
-- [Login providers](./setup/authentication.mdx#stored-on-the-database) and [trusted issuers](./setup/authentication.mdx#workload-identity) created, updated and deleted, and the user a workload identity rule's first exchange creates.
+- [Login providers](./setup/authentication.mdx#stored-on-the-database) and [trusted issuers](./setup/authentication.mdx#trusted-issuers) created, updated and deleted, and the user a workload identity rule's first exchange creates.
 - The logins and links on which a provider's [group mapping](./setup/authentication.mdx#oidc-group-mapping) changed a user's groups or admin flag.
 
 ### Workload users
 
-Saving a [trusted issuer](./setup/authentication.mdx#workload-identity) brings the users of its rules in line, and each user it changes gets a record of its own. Each change is recorded once, by the write that made it, so neither the sync that follows a save nor a second Core instance starting at the same time adds a duplicate.
+Saving a [trusted issuer](./setup/authentication.mdx#trusted-issuers) brings the users of its rules in line, and each user it changes gets a record of its own. Each change is recorded once, by the write that made it, so neither the sync that follows a save nor a second Core instance starting at the same time adds a duplicate.
 
 | Change | Actor | Method | Record |
 |---|---|---|---|
@@ -43,7 +43,7 @@ Saving a [trusted issuer](./setup/authentication.mdx#workload-identity) brings t
 Logins are recorded as `Login` operations, one per session or token granted: a password login (`LoginLocalUser`, or the request completing its second factor, `CompleteTotpLogin` / `CompletePasskeyLogin`), a login through a provider (`ExternalLoginCallback`, or the request completing its second factor), the token exchanges of users and workloads (`TokenExchange`, or `VaultJwtLogin` over the Vault API), and the Vault API's AppRole login minting an [API token](./ecosystem/api.md#short-lived-api-tokens) from an API key (`VaultAppRoleLogin`).
 
 - The user who logged in is the actor, so a user's page lists their logins.
-- The target is the [login provider](./setup/authentication.mdx#external-providers) or [trusted issuer](./setup/authentication.mdx#workload-identity) the login came through, so their pages list the logins through them, and for an AppRole login the API key. A password login has no target.
+- The target is the [login provider](./setup/authentication.mdx#external-login) or [trusted issuer](./setup/authentication.mdx#trusted-issuers) the login came through, so their pages list the logins through them, and for an AppRole login the API key. A password login has no target.
 - Each login records when the credential it issued expires (`login_expires_at`). The Login page and the provider and issuer page sections show it as an **Expires** column, with past expiries dimmed.
 - Disabling the user (or a workload's rule or issuer) cuts a credential off earlier than its stamp.
 

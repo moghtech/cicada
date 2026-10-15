@@ -30,7 +30,7 @@ The last-super-admin guard keeps someone around who can grant the flags. Some wr
 - the flags above, on `UpdateUser` and on `CreateUser`,
 - the [app key](./encryption.md#app-secrets), and the keys and key providers the login providers' client secrets load through,
 - moving an encryption key to another key provider, and changing the connection or credential of a [key provider](./encryption.md#verifying-updating-and-deleting-a-provider) any key lives on,
-- [login providers and trusted issuers](./setup/authentication.mdx#external-providers),
+- [login providers and trusted issuers](./setup/authentication.mdx#external-login),
 - a super admin's API keys and signing keys, beyond disabling or deleting one,
 - the fields naming [paths on the Core host](#paths-on-the-core-host).
 
@@ -58,7 +58,7 @@ resource "cicada_user" "deployer" {
 
 ### Workload users
 
-Machines can act as users too, without a stored credential. With [workload identity](./setup/authentication.mdx#workload-identity), a CI job or Kubernetes service account exchanges its platform's token for a short-lived Cicada token and acts as the user of the rule it matched. That user gets its groups, admin flag and enabled state from the rule and its issuer alone, so a workload is stopped by disabling its rule or issuer (with a restart, for an issuer in the Core config), not the user, and `UpdateUser` refuses `enabled`, `groups`, `admin` and `super_admin` on it with `400`. It holds no login of its own, is never a super admin, and does not count as the first user. It creates no credential either, whatever its rule grants: an admin rule's user is refused (`403`) onboarding keys or a new public key of one, recovery keys, devices or new public keys of one, and users with a password, any of which would outlive the rule. A rule can admit **devices** another way: an [onboarding key bound to it](./setup/connect-devices.mdx#onboard-with-a-platform-token) onboards the pods and jobs presenting its tokens, with the key's groups, and the rule's user is not involved. Admins pick that rule from a listing of the issuers' rules by id and name (`ListTrustedIssuerRules`), which says nothing of what a rule accepts; the issuers' configuration stays with super admins.
+Machines can act as users too, without a stored credential. With [workload identity](./setup/authentication.mdx#trusted-issuers), a CI job or Kubernetes service account exchanges its platform's token for a short-lived Cicada token and acts as the user of the rule it matched. That user gets its groups, admin flag and enabled state from the rule and its issuer alone, so a workload is stopped by disabling its rule or issuer (with a restart, for an issuer in the Core config), not the user, and `UpdateUser` refuses `enabled`, `groups`, `admin` and `super_admin` on it with `400`. It holds no login of its own, is never a super admin, and does not count as the first user. It creates no credential either, whatever its rule grants: an admin rule's user is refused (`403`) onboarding keys or a new public key of one, recovery keys, devices or new public keys of one, and users with a password, any of which would outlive the rule. A rule can admit **devices** another way: an [onboarding key bound to it](./setup/connect-devices.mdx#onboard-with-a-platform-token) onboards the pods and jobs presenting its tokens, with the key's groups, and the rule's user is not involved. Admins pick that rule from a listing of the issuers' rules by id and name (`ListTrustedIssuerRules`), which says nothing of what a rule accepts; the issuers' configuration stays with super admins.
 
 <details>
 <summary>Switching accounts in the UI</summary>
@@ -317,7 +317,7 @@ disable_user_implied_group_access = true    # users: policies only. Devices keep
 
 - [OIDC group mapping](./setup/authentication.mdx#oidc-group-mapping) copies every group the provider reports onto the user as it is named there, not only the `allowed_groups`, so a provider group named like an environment's path or a filesystem reads it. Whoever creates or names groups at the provider then decides what Cicada grants.
 - Set `disable_user_implied_group_access` when the provider's group names are not fully under your control. It reaches users alone: devices get their groups from an onboarding key or an admin, so they keep reading by group name (`disable_implied_group_access` turns it off for both).
-- The groups of a [workload identity](./setup/authentication.mdx#workload-identity) rule are set by a super admin or in the Core config, so they reach an environment or filesystem by name only the way any group an admin sets does.
+- The groups of a [workload identity](./setup/authentication.mdx#trusted-issuers) rule are set by a super admin or in the Core config, so they reach an environment or filesystem by name only the way any group an admin sets does.
 
 </details>
 

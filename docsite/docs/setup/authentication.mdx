@@ -1,10 +1,19 @@
 # Authentication
 
-Users can log in with a username and password (Local) or with an external login provider (OIDC, GitHub or Google). An optional second factor (TOTP, Passkey) can also be configured. Machines can also log in with [trusted issuer tokens](#workload-identity).
+Users can log in with a username and password (Local) or with an external login provider (OIDC, GitHub or Google). An optional second factor (TOTP, Passkey) can also be configured. Machines can also log in with [trusted issuer tokens](#trusted-issuers).
 
 :::tip
-Every configuration option on this page has a `CICADA_*` environment variable form. See [Configuration sources](./advanced.mdx#configuration-sources)
+Every configuration option on this page has a `CICADA_*` environment variable form. See [Configuration sources](./advanced.mdx#configuration-sources).
 :::
+
+## Registration
+
+New user registrations are controlled by these options. The first user created on a Cicada instance always becomes an enabled super admin.
+
+| Option                             | Effect                                                                                                                                                            |
+| ---------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `enable_new_users = true`          | New sign-ups are enabled immediately. By default they are registered but disabled until an admin enables them.                                                    |
+| `disable_user_registration = true` | No sign-ups at all after the first user, with a password or through any provider. Stored providers can refuse sign-ups individually with `registration_disabled`. |
 
 ## Local login
 
@@ -18,7 +27,7 @@ local_auth = true
 - A valid username is ASCII letters and digits, `.`, `_`, `@` and `-`, at most 100 characters.
 - `lock_login_credentials_for = ["username", ...]` keeps the listed users (or `["__ALL__"]`) from changing their username and password. |
 
-## External providers
+## External login
 
 External login providers can be configured in the config file / environment, or setup with the UI or Terraform and stored on the database.
 
@@ -159,9 +168,9 @@ External logins store which groups were assigned to which users, and which provi
 
 </details>
 
-### Token exchange
+### OIDC token exchange
 
-With token exchange enabled (`oidc_token_exchange_enabled = true`), an external provider's token can be exchanged directly for a Cicada token. This can be used with CLIs or scripts to complete third party login without requiring any redirects or browser interaction. The client gets an ID token from the provider (device flow, its own client id) and posts it to `POST /auth/token` as an [RFC 8693](https://www.rfc-editor.org/rfc/rfc8693) token exchange.
+With token exchange enabled for the OIDC provider (`oidc_token_exchange_enabled = true`), an external provider's token can be exchanged directly for a Cicada token. This can be used with CLIs or scripts to complete third party login without requiring any redirects or browser interaction. The client gets an ID token from the provider (device flow, its own client id) and posts it to `POST /auth/token` as an [RFC 8693](https://www.rfc-editor.org/rfc/rfc8693) token exchange.
 
 ```mermaid
 sequenceDiagram
@@ -182,7 +191,7 @@ oidc_token_exchange_audiences = ["cicada-cli"]   # other client ids at the provi
 oidc_token_exchange_max_token_age_secs = 300     # 0 accepts tokens until they expire
 ```
 
-The request is form encoded, unlike the rest of the API.
+The exchange request is form encoded, unlike the rest of the API.
 
 ```bash
 curl -X POST https://cicada.example.com/auth/token \
@@ -190,7 +199,7 @@ curl -X POST https://cicada.example.com/auth/token \
   --data-urlencode "subject_token=$ID_TOKEN" \
   --data-urlencode "subject_token_type=urn:ietf:params:oauth:token-type:id_token"
 # (or subject_token_type=urn:ietf:params:oauth:token-type:jwt)
-# => { "access_token": "<cicada token>", "token_type": "Bearer", "expires_in": 86400,
+# returns => { "access_token": "<cicada token>", "token_type": "Bearer", "expires_in": 86400,
 #      "issued_token_type": "urn:ietf:params:oauth:token-type:access_token" }
 ```
 
@@ -198,21 +207,11 @@ curl -X POST https://cicada.example.com/auth/token \
 Whoever holds a valid token of a user can log in as them. Only enable token exchange where it is needed, and keep the audiences narrow.
 :::
 
-## Registration
+## Trusted issuers
 
-Registrations are controlled by these options. The first user created on a Cicada instance always becomes an enabled super admin.
-
-| Option                             | Effect                                                                                                                                                                                                                                                   |
-| ---------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `init_admin_username = "admin"`    | On a start that finds no user, Core creates this user as an enabled super admin with `init_admin_password` (default `changeme`, warned about at creation: change it after the first login). Takes `local_auth`. Nothing is created once any user exists. |
-| `enable_new_users = true`          | New sign-ups are enabled immediately. By default they are registered but disabled until an admin enables them.                                                                                                                                           |
-| `disable_user_registration = true` | No sign-ups at all after the first user, with a password or through any provider. A stored provider can refuse sign-ups on its own with `registration_disabled` ([below](#stored-on-the-database)).                                                      |
-
-## Workload identity
-
-Machines should not have to hold long-lived API keys when their platform can vouch for them.
-A CI job (GitHub Actions, GitLab) or a Kubernetes service account gets a signed token from its platform, and exchanges it at the same `POST /auth/token` endpoint for a short-lived Cicada token.
-A **trusted issuer** names the platform and the audience, and its **rules** decide which tokens are accepted and what they may do.
+A **trusted issuer** is a platform whose signed tokens Cicada accepts in place of a credential: a CI job or a Kubernetes service account presents the short-lived token its platform issued it at the same `POST /auth/token` endpoint, and gets a short-lived Cicada token back.
+The issuer names the platform and the audience, and its **rules** decide which of the platform's tokens are accepted and what they may do.
+Super admins manage trusted issuers on the **Login** page, with the [Terraform provider](../ecosystem/terraform.md)'s `cicada_trusted_issuer`, or in the config file.
 The same tokens onboard devices: an [onboarding key bound to a rule](./connect-devices.mdx#onboard-with-a-platform-token) lets a pod or a job register its Periphery with the token it already holds.
 
 ```mermaid
@@ -364,7 +363,7 @@ Users can additionally enroll **passkeys** and **TOTP** two-factor from their pr
 | TOTP secret                  | An [app secret](../encryption.md#app-secrets), stored encrypted under the app key, or, when none is chosen, a key that loads by itself at startup (not a Memory key). TOTP enrollment needs one of those.                                                                                                                                                                               |
 | Recovery                     | Enrolling shows ten single-use recovery codes, which log in when the authenticator, or the key holding the secret, is unavailable.                                                                                                                                                                                                                                                      |
 | Unreadable passkey           | A stored passkey Core can't read (a row edited by hand, say) still counts as enrolled: the logins it guards are refused with `503` and the reason, rather than completed with the password or provider login alone. The user can still unenroll it from a [recent](#sessions) session; otherwise clear the user's `passkey` column in the database.                                     |
-| Skip 2FA for external logins | On by default. Changing it takes a [recent login](#sessions). While it is off, [token exchange](#token-exchange) at `POST /auth/token` and the [Vault API's JWT login](../ecosystem/vault-api.md#authentication) refuse the user, since neither can ask for the second factor.                                                                                                          |
+| Skip 2FA for external logins | On by default. Changing it takes a [recent login](#sessions). While it is off, [token exchange](#oidc-token-exchange) at `POST /auth/token` and the [Vault API's JWT login](../ecosystem/vault-api.md#authentication) refuse the user, since neither can ask for the second factor.                                                                                                     |
 | Failed codes                 | Refused TOTP and recovery codes (wrong, already used, or sent from outside the user's [source IP whitelist](../access-control.md#source-ip-whitelists)) are limited per user: after 10 failures within 15 minutes, further codes are refused with `429` until the oldest failure leaves the window, whatever IP they come from and even with the [auth rate limit](#sessions) disabled. |
 
 <details>
@@ -396,11 +395,11 @@ Changes to how a user can log in, and to how anyone can, need a **recent login**
 <details>
 <summary>When the login counts from, per credential</summary>
 
-| Credential                                                                                                                                              | When the login counts from                                                                                                                                          |
-| ------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| A provider login in the browser                                                                                                                         | The provider's callback, or with a second factor from completing it, not from when the page redeemed it.                                                            |
-| [Token exchange](#token-exchange) (`POST /auth/token`, `ExchangeExternalForJwt`, the [Vault API's JWT login](../ecosystem/vault-api.md#authentication)) | When the provider authenticated the user (its token's `auth_time`, else its `iat`), not the exchange, so exchanging an old provider token again is no recent login. |
-| API key, signing key                                                                                                                                    | Never: no login.                                                                                                                                                    |
+| Credential                                                                                                                                                   | When the login counts from                                                                                                                                          |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| A provider login in the browser                                                                                                                              | The provider's callback, or with a second factor from completing it, not from when the page redeemed it.                                                            |
+| [Token exchange](#oidc-token-exchange) (`POST /auth/token`, `ExchangeExternalForJwt`, the [Vault API's JWT login](../ecosystem/vault-api.md#authentication)) | When the provider authenticated the user (its token's `auth_time`, else its `iat`), not the exchange, so exchanging an old provider token again is no recent login. |
+| API key, signing key                                                                                                                                         | Never: no login.                                                                                                                                                    |
 
 </details>
 

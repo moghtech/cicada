@@ -317,7 +317,7 @@ resource "cicada_user" "deployer" {
 - Checked at plan time whenever the apply would create the user, so a replacement never deletes the old user and then fails.
 - A user kept by the plan is not checked, so an existing user never fails a plan over its password.
 - A replacement forced with `-replace` or a taint is checked too: Terraform plans the new user of a replacement as a create, with no prior state, which the provider checks like any create.
-- The user of a [workload identity](../setup/authentication.mdx#workload-identity) rule cannot be imported: the rule's first exchange creates it, removing the rule deletes it, and its groups, admin flag and enabled state follow the rule and its issuer (Core refuses edits of them on the user with `400`), so manage it through its `cicada_trusted_issuer` rule.
+- The user of a [workload identity](../setup/authentication.mdx#trusted-issuers) rule cannot be imported: the rule's first exchange creates it, removing the rule deletes it, and its groups, admin flag and enabled state follow the rule and its issuer (Core refuses edits of them on the user with `400`), so manage it through its `cicada_trusted_issuer` rule.
 - The provider's own user cannot whitelist itself out (`400`), nor change its own `enabled`, `admin` or `super_admin`: Core drops those from the update and applies the rest, and the apply fails saying so.
 
 </details>
@@ -515,7 +515,7 @@ resource "cicada_secret_mapping" "upstream_prod" {
 
 ### Login providers and trusted issuers
 
-`cicada_login_provider` and `cicada_trusted_issuer` manage the [stored login providers](../setup/authentication.mdx#stored-on-the-database) and [trusted issuers](../setup/authentication.mdx#workload-identity). They always need a super admin key, and so do their data sources and refreshes, since the listings carry the configuration.
+`cicada_login_provider` and `cicada_trusted_issuer` manage the [stored login providers](../setup/authentication.mdx#stored-on-the-database) and [trusted issuers](../setup/authentication.mdx#trusted-issuers). They always need a super admin key, and so do their data sources and refreshes, since the listings carry the configuration.
 
 ```hcl
 resource "cicada_login_provider" "sso" {

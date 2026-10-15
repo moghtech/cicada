@@ -158,7 +158,7 @@ auto_shutdown = "30s"  # CICADA_AUTO_SHUTDOWN
 
 ## Onboard with a platform token
 
-A pod or a CI job may already hold a token signed by its platform. So instead of distributing a Cicada onboarding key directly, you can bind the key to a rule of a [trusted issuer](./authentication.mdx#workload-identity) and let the device present that token instead. Core verifies it with the issuer's keys, matches the rule, and the device onboards with the key's groups, source IPs, and key lifetime rules. This pairs well with the **delete devices after disconnect** option, which allows additional / replacement pods to onboard as new devices without causing a buildup of old ones.
+A pod or a CI job may already hold a token signed by its platform. So instead of distributing a Cicada onboarding key directly, you can bind the key to a rule of a [trusted issuer](./authentication.mdx#trusted-issuers) and let the device present that token instead. Core verifies it with the issuer's keys, matches the rule, and the device onboards with the key's groups, source IPs, and key lifetime rules. This pairs well with the **delete devices after disconnect** option, which allows additional / replacement pods to onboard as new devices without causing a buildup of old ones.
 
 ```mermaid
 sequenceDiagram
@@ -240,7 +240,7 @@ spec:
 <details>
 <summary>More details</summary>
 
-- The token is verified the same as a workload [token exchange](./authentication.mdx#workload-identity), which checks the issuer's keys, audience, and age. Then it is matched to the issuer's rules in order, only among the rules an enabled onboarding key is bound to.
+- The token is verified the same as a workload [token exchange](./authentication.mdx#trusted-issuers), which checks the issuer's keys, audience, and age. Then it is matched to the issuer's rules in order, only among the rules an enabled onboarding key is bound to.
   - A token no bound rule accepts is refused with `400`, counting against the exchange rate limit of the ip
   - With no key bound at all, `401` before any issuer is asked
   - A key disabled or expired with `401`

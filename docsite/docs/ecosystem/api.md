@@ -176,7 +176,7 @@ The profile page offers both. Once the key is created, it shows a snippet with t
 | `expires` | A unix timestamp in milliseconds. `0`, the default, never expires. The profile page offers 90 days by default, plus 180 days, 1 year, or never |
 | `cidr_whitelist` | The source IPs requests signed with the key are accepted from, on top of your own [whitelist](../access-control.md#source-ip-whitelists) |
 | `public_key` | Optional: your own Ed25519 public key, PEM or base64 SPKI. Omit it to have Core generate the pair |
-| Who | Yourself only, from a session with a recent login. An API key or signing key cannot create one (`403`), so a leaked key cannot mint its replacement. Neither can a [workload identity](../setup/authentication.mdx#workload-identity) user (`403`) |
+| Who | Yourself only, from a session with a recent login. An API key or signing key cannot create one (`403`), so a leaked key cannot mint its replacement. Neither can a [workload identity](../setup/authentication.mdx#trusted-issuers) user (`403`) |
 
 Creating, updating and deleting a key are recorded in the [audit logs](../audit-logs.md), targeting the key.
 
@@ -582,7 +582,7 @@ curl https://cicada.example.com/write/UpdateApiKey \
 
 ### Login providers and trusted issuers
 
-The auth API's [login provider](../setup/authentication.mdx#stored-on-the-database) and [trusted issuer](../setup/authentication.mdx#workload-identity) management (`/auth/manage/{Create,Update,Delete}ExternalLoginProvider` and `...TrustedIssuer`) takes the **API key or signing key of a super admin** next to a login session: it manages resources, not the caller's account, so it is what the [Terraform provider](./terraform.md) and scripts use.
+The auth API's [login provider](../setup/authentication.mdx#stored-on-the-database) and [trusted issuer](../setup/authentication.mdx#trusted-issuers) management (`/auth/manage/{Create,Update,Delete}ExternalLoginProvider` and `...TrustedIssuer`) takes the **API key or signing key of a super admin** next to a login session: it manages resources, not the caller's account, so it is what the [Terraform provider](./terraform.md) and scripts use.
 
 ```bash
 curl https://cicada.example.com/auth/manage/CreateTrustedIssuer \
@@ -611,7 +611,7 @@ curl https://cicada.example.com/auth/manage/CreateTrustedIssuer \
 | Credentials | A super admin's API key or signing key, sent as on `/read` and `/write` (`X-Api-Key` / `X-Api-Secret`, or a [signed request](#signed-requests)), or a session with a recent login. The account requests take a [session only](#auth-and-auth-manage) |
 | URLs with credentials | An issuer or provider whose URLs carry credentials (`https://user:password@host` as the issuer, a `JwksUri`, an OIDC `provider` or `redirect_host`) is refused with `400`, since those endpoints are public and the configuration is stored in plain text |
 | Listing | The super-admin-only `ListLoginProviders` and `ListTrustedIssuers` reads return the stored providers and issuers, configuration included |
-| `UpdateTrustedIssuer` | Also applies the issuer's rules to their users: a removed rule's user is deleted, a disabled rule's user disabled, and with a disabled issuer all of them (see [Workload identity](../setup/authentication.mdx#workload-identity)). An update answered with an error may already be in effect, since the auth server stores the issuer before its last step, so read it back before retrying |
+| `UpdateTrustedIssuer` | Also applies the issuer's rules to their users: a removed rule's user is deleted, a disabled rule's user disabled, and with a disabled issuer all of them (see [Workload identity](../setup/authentication.mdx#trusted-issuers)). An update answered with an error may already be in effect, since the auth server stores the issuer before its last step, so read it back before retrying |
 | Workload users | A workload user's `groups`, `admin` and `enabled` are its rule's, and `UpdateUser` refuses them (and `super_admin`) with `400` |
 
 ### Groups
