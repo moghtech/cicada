@@ -206,7 +206,7 @@ Whoever holds a valid token of a user can log in as them. Only enable token exch
 
 ## Trusted issuers
 
-A **trusted issuer** is a platform whose signed tokens Cicada trusts for authentication. CI jobs or Kubernetes service accounts are issued short-lived tokens through their respective platforms, which are then exchanged using the `POST /auth/token` endpoint to get a short-lived Cicada token back. The trusted issuer **rules** decide which of the platform's tokens are accepted and what capabilities are granted. Trusted issuer tokens can also be used to [onboard devices](./connect-devices.mdx#onboard-with-a-platform-token). Super admins manage trusted issuers and their rules on the **Login** page, with the [Terraform provider](../ecosystem/terraform.md), or in the config file directly.
+A **trusted issuer** is a platform whose signed tokens Cicada trusts for authentication. CI jobs or Kubernetes service accounts are issued short-lived tokens through their respective platforms, which are then exchanged using the `POST /auth/token` endpoint to get a short-lived Cicada token back. The trusted issuer **rules** decide which of the platform's tokens are accepted and what capabilities are granted. Trusted issuer tokens can also be used to [onboard devices](./connect-devices.mdx#onboard-with-a-platform-token). Super admins manage trusted issuers and their rules on the **Login** page or with the [Terraform provider](../ecosystem/terraform.md).
 
 ```mermaid
 sequenceDiagram
@@ -222,35 +222,13 @@ sequenceDiagram
   Job->>Core: API requests as the rule's user
 ```
 
-```toml title="core.config.toml"
-# At the END of the config file: keys after a [[table]] header belong to it.
-[[trusted_issuers]]
-id = "github"
-name = "Github Actions"
-enabled = true
-issuer = "https://token.actions.githubusercontent.com"
-audiences = ["https://cicada.example.com"]   # specific to this Cicada, not the platform default
-max_token_age_secs = 300
-
-[[trusted_issuers.rules]]
-id = "deploy"                                 # identifies the rule's user, keep it stable
-name = "Deploy"
-enabled = true
-claims = [
-  { claim = "repository_id", pattern = "123456789" },
-  { claim = "ref", pattern = "refs/heads/main" },
-]
-groups = ["deployers"]
-token_ttl_secs = 900
-```
-
-The same issuer stored on the database with Terraform.
+#### Terraform example
 
 ```hcl title="main.tf"
 resource "cicada_trusted_issuer" "github_actions" {
   name               = "GitHub Actions"
   issuer_url         = "https://token.actions.githubusercontent.com"
-  audiences          = ["https://cicada.example.com"]
+  audiences          = ["https://cicada.example.com"]   # specific to this Cicada, not the platform default
   max_token_age_secs = 300
   rules = [{
     name = "deploy"
@@ -264,10 +242,12 @@ resource "cicada_trusted_issuer" "github_actions" {
 }
 ```
 
-- `audiences` should name this Cicada alone, such as its URL, which the workload requests its token for. A platform's default audience is shared with every other service trusting the platform, and any of them could replay the tokens it receives.
-- `max_token_age_secs` bounds how long after its issue (`iat`) a platform token is still exchanged. `0` accepts it until it expires.
+- `audiences` should uniquely identify the Cicada instance. Usually the instance URL is the best choice.
+- `max_token_age_secs` adds an additional bound for how long after its issue time (`iat`) a platform token can still be exchanged for a Cicada token. Setting `0` (the default) adds no Cicada-side expiry. The platform-side token expiry (`exp`) is always enforced.
 
 Example: A CI job requests its token for Cicada's audience, exchanges it for a Cicada token, and uses the Cicada token to read a secret.
+
+#### CI Example
 
 ```yaml title=".github/workflows/deploy.yml"
 permissions:
@@ -280,18 +260,25 @@ jobs:
     steps:
       - name: Log in to Cicada
         run: |
-          # The platform token, issued for Cicada's audience.
+
+          # Get a platform token issued for Cicada's audience.
           PLATFORM_TOKEN=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
             "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=https://cicada.example.com" | jq -r .value)
-          # Exchanged for a short-lived Cicada token.
+
+          # Exchange the platform token for a short-lived Cicada token.
           CICADA_TOKEN=$(curl -sS -X POST https://cicada.example.com/auth/token \
             --data-urlencode "grant_type=urn:ietf:params:oauth:grant-type:token-exchange" \
             --data-urlencode "subject_token=$PLATFORM_TOKEN" \
-            --data-urlencode "subject_token_type=urn:ietf:params:oauth:token-type:jwt" | jq -r .access_token)
+            --data-urlencode "subject_token_type=urn:ietf:params:oauth:token-type:jwt" \
+            | jq -r .access_token)
+
           echo "::add-mask::$CICADA_TOKEN"
           echo "CICADA_JWT=$CICADA_TOKEN" >> "$GITHUB_ENV"
+          
       - name: Read a secret
         run: |
+
+          ## Use the Cicada token to read a secret
           curl -sS -X POST https://cicada.example.com/read \
             -H "Authorization: Bearer $CICADA_JWT" \
             -H "Content-Type: application/json" \
@@ -300,65 +287,13 @@ jobs:
 
 ### Issuer keys
 
-Core validates platform tokens against the trusted issuer's keys, which can be configured in a few different ways. This is done by setting the `keys` field:
-
-```toml title="core.config.toml"
-# Discovery: Core fetches the key set the issuer's discovery
-# document names (`{issuer}/.well-known/openid-configuration`). Use with
-# GitHub Actions, GitLab, and clusters exposing their discovery publicly. `keys`
-# is left out.
-[[trusted_issuers]]
-id = "github"
-name = "GitHub Actions"
-issuer = "https://token.actions.githubusercontent.com"
-audiences = ["https://cicada.example.com"]
-[[trusted_issuers.rules]]
-id = "deploy"
-name = "Deploy"
-claims = [{ claim = "repository_id", pattern = "123456789" }]
-groups = ["deployers"]
-
-# JwksUri: Core fetches the key set (JWKS) from this URL, for an issuer
-# whose discovery document it cannot reach but whose keys it can.
-[[trusted_issuers]]
-id = "gitlab"
-name = "GitLab"
-issuer = "https://gitlab.example.com"
-audiences = ["https://cicada.example.com"]
-keys.source = "JwksUri"
-keys.params = "https://gitlab.example.com/oauth/discovery/keys"
-[[trusted_issuers.rules]]
-id = "deploy"
-name = "Deploy"
-claims = [{ claim = "project_path", pattern = "platform/app" }]
-groups = ["deployers"]
-
-# Static: the key set (JWKS json) is stored with the issuer, for issuers
-# Core cannot reach or which serve their keys only with authentication,
-# like most Kubernetes clusters: `kubectl get --raw /openid/v1/jwks`.
-# Update it when the cluster rotates its keys.
-[[trusted_issuers]]
-id = "cluster"
-name = "Production cluster"
-issuer = "https://kubernetes.default.svc.cluster.local"
-audiences = ["https://cicada.example.com"]
-keys.source = "Static"
-keys.params = '''
-{ "keys": [ { "kty": "RSA", "kid": "…", "use": "sig", "alg": "RS256", "n": "…", "e": "AQAB" } ] }
-'''
-[[trusted_issuers.rules]]
-id = "deployer"
-name = "Deployer"
-claims = [{ claim = "sub", pattern = "system:serviceaccount:prod:deployer" }]
-groups = ["deployers"]
-```
-
-- The `issuer` and a `JwksUri` cannot carry credentials (`https://user:password@host/jwks`): the API refuses such an issuer with `400`, and Core refuses to start with one in its config. Discovery documents and key sets are public, and nothing about an issuer is encrypted, so if this was done the credential would be stored (and potentially logged) in plain text.
-
-The same three in Terraform, where `keys_source` names the source and `keys` holds the URL or the key set:
+Core validates platform tokens against the trusted issuer's keys, which can be configured in a few different ways. This is done with `keys_source`, with the URL or the key set in `keys`:
 
 ```hcl title="main.tf"
-# Discovery, the default: `keys_source` is left out.
+# Discovery: Core fetches the key set the issuer's discovery
+# document names (`{issuer}/.well-known/openid-configuration`). Use with
+# GitHub Actions, GitLab, and clusters exposing their discovery publicly.
+# `keys_source` is left out, Discovery being the default.
 resource "cicada_trusted_issuer" "github_actions" {
   name       = "GitHub Actions"
   issuer_url = "https://token.actions.githubusercontent.com"
@@ -370,7 +305,8 @@ resource "cicada_trusted_issuer" "github_actions" {
   }]
 }
 
-# JwksUri: the key set's URL goes in `keys`.
+# JwksUri: Core fetches the key set (JWKS) from this URL, for an issuer
+# whose discovery document it cannot reach but whose keys it can.
 resource "cicada_trusted_issuer" "gitlab" {
   name        = "GitLab"
   issuer_url  = "https://gitlab.example.com"
@@ -384,14 +320,16 @@ resource "cicada_trusted_issuer" "gitlab" {
   }]
 }
 
-# Static: the key set itself goes in `keys`, here from a file written
-# with `kubectl get --raw /openid/v1/jwks > cluster-jwks.json`.
+# Static: the key set (JWKS json) is stored with the issuer, for issuers
+# Core cannot reach or which serve their keys only with authentication,
+# like most Kubernetes clusters: `kubectl get --raw /openid/v1/jwks`.
+# Update it when the cluster rotates its keys.
 resource "cicada_trusted_issuer" "cluster" {
   name        = "Production cluster"
   issuer_url  = "https://kubernetes.default.svc.cluster.local"
   audiences   = ["https://cicada.example.com"]
   keys_source = "Static"
-  keys        = file("${path.module}/cluster-jwks.json")
+  keys        = file("${path.module}/cluster-jwks.json") # kubectl get --raw /openid/v1/jwks > cluster-jwks.json
   rules = [{
     name   = "deployer"
     claims = [{ claim = "sub", pattern = "system:serviceaccount:prod:deployer" }]
@@ -400,143 +338,106 @@ resource "cicada_trusted_issuer" "cluster" {
 }
 ```
 
+- The `issuer` and a `JwksUri` cannot carry credentials (`https://user:password@host/jwks`): the API refuses such an issuer with `400`. Discovery documents and key sets are public, and nothing about an issuer is encrypted, so if this was done the credential would be stored (and potentially logged) in plain text.
+
 ### Rule matching
 
 A token is checked against the issuer's enabled rules in their defined order, and matches the first time it fulfills all of a rule's claim requirements. A token matching no rule is refused. Here are some examples:
 
-```toml title="core.config.toml"
-# First the trusted issuer is defined
-[[trusted_issuers]]
-id = "github"
-name = "GitHub Actions"
-issuer = "https://token.actions.githubusercontent.com"
-audiences = ["https://cicada.example.com"]
-
-# The first rule for the above issuer.
-# Rules are checked in the order they are defined.
-# Pushes to `main` of the app's repository will deploy production: the CI job
-# is assigned the group `app1/prod`, so it can read the environment `app1/prod`
-# to use during the build.
-[[trusted_issuers.rules]]
-id = "app1-deploy"
-name = "app1 deploy"
-claims = [
-  # A condition names a claim and a pattern its value has to match.
-  # Prefer claims which cannot be renamed or reused:
-  # the repository's id survives a rename, its name does not.
-  { claim = "repository_id", pattern = "123456789" },
-  { claim = "ref", pattern = "refs/heads/main" },
-]
-groups = ["app1/prod"]
-
-# The second rule for the above issuer.
-# Pull requests trigger builds of the same repository
-# but instead are granted the `app1/dev` environment
-# to use during the build.
-[[trusted_issuers.rules]]
-id = "app1-pull-requests"
-name = "app1 pull requests"
-claims = [
-  { claim = "repository_id", pattern = "123456789" },
-  # `*` matches any run of characters (wildcard): every pull request.
-  # Make sure to keep these as narrow as possible.
-  { claim = "ref", pattern = "refs/pull/*/merge" },
-]
-groups = ["app1/dev"]
-
-# The third rule for the above issuer.
-# The infrastructure repository applies Terraform, which
-# needs the admin API.
-[[trusted_issuers.rules]]
-id = "infra"
-name = "Infrastructure"
-claims = [
-  { claim = "repository_id", pattern = "987654321" },
-  { claim = "ref", pattern = "refs/heads/main" },
-]
-admin = true
-token_ttl_secs = 1800
-
-# Define a second trusted issuer, a Kubernetes cluster, which issues signed
-# tokens to its service accounts.
-[[trusted_issuers]]
-id = "cluster"
-name = "Production cluster"
-issuer = "https://kubernetes.default.svc.cluster.local"
-audiences = ["https://cicada.example.com"]
-
-# External Secrets Operator logs in with its service account token
-# through the Vault API's Kubernetes auth method and syncs the production
-# environments of the apps it serves into the cluster.
-[[trusted_issuers.rules]]
-id = "external-secrets"
-name = "External Secrets Operator"
-claims = [
-  # A nested claim is reached with a dotted path, the longest claim name
-  # first: `namespace` and `serviceaccount.name` inside the `kubernetes.io`
-  # claim of a projected service account token.
-  { claim = "kubernetes.io.namespace", pattern = "external-secrets" },
-  { claim = "kubernetes.io.serviceaccount.name", pattern = "external-secrets" },
-  # A claim holding a list, like `aud`, matches when one of its values
-  # does. A condition on a claim Core verifies anyway may narrow a rule
-  # down next to an identifying claim, but is never enough on its own.
-  { claim = "aud", pattern = "https://cicada.example.com" },
-]
-groups = ["app1/prod", "app2/prod"]
-
-# Periphery pods register themselves as devices with the same tokens:
-# an onboarding key bound to this rule onboards the pods of the service
-# account, with the key's groups. The rule's own groups and user are not
-# involved, so the rule needs none.
-[[trusted_issuers.rules]]
-id = "app1-pods"
-name = "app1 pods"
-claims = [
-  { claim = "kubernetes.io.namespace", pattern = "prod" },
-  { claim = "kubernetes.io.serviceaccount.name", pattern = "app1" },
-]
-```
-
-Terraform example:
-
 ```hcl title="main.tf"
+# First the trusted issuer is defined
 resource "cicada_trusted_issuer" "github_actions" {
   name       = "GitHub Actions"
   issuer_url = "https://token.actions.githubusercontent.com"
   audiences  = ["https://cicada.example.com"]
-  # Tried in this order: the first rule whose conditions all match decides.
-  # A rule without a claim identifying the workload fails at plan time.
+  # Rules are checked in the order they are defined. A rule without a
+  # claim identifying the workload fails at plan time.
   rules = [
+    # The first rule for the above issuer.
+    # Pushes to `main` of the app's repository will deploy production: the CI job
+    # is assigned the group `app1/prod`, so it can read the environment `app1/prod`
+    # to use during the build.
     {
       name = "app1 deploy"
       claims = [
-        { claim = "repository_id", pattern = "123456789" }, # the id survives a rename
+        # A condition names a claim and a pattern its value has to match.
+        # Prefer claims which cannot be renamed or reused:
+        # the repository's id survives a rename, its name does not.
+        { claim = "repository_id", pattern = "123456789" },
         { claim = "ref", pattern = "refs/heads/main" },
       ]
-      groups = ["app1/prod"] # reads the environment app1/prod and the filesystem app1
+      groups = ["app1/prod"]
     },
+    # The second rule for the above issuer.
+    # Pull requests trigger builds of the same repository
+    # but instead are granted the `app1/dev` environment
+    # to use during the build.
     {
       name = "app1 pull requests"
       claims = [
         { claim = "repository_id", pattern = "123456789" },
-        { claim = "ref", pattern = "refs/pull/*/merge" }, # `*`: any run of characters
+        # `*` matches any run of characters (wildcard): every pull request.
+        # Make sure to keep these as narrow as possible.
+        { claim = "ref", pattern = "refs/pull/*/merge" },
       ]
       groups = ["app1/dev"]
     },
+    # The third rule for the above issuer.
+    # The infrastructure repository applies Terraform, which
+    # needs the admin API.
     {
       name = "Infrastructure"
       claims = [
         { claim = "repository_id", pattern = "987654321" },
         { claim = "ref", pattern = "refs/heads/main" },
       ]
-      admin          = true # the admin API, for the Terraform provider
+      admin          = true
       token_ttl_secs = 1800
+    },
+  ]
+}
+
+# Define a second trusted issuer, a Kubernetes cluster, which issues signed
+# tokens to its service accounts.
+resource "cicada_trusted_issuer" "cluster" {
+  name       = "Production cluster"
+  issuer_url = "https://kubernetes.default.svc.cluster.local"
+  audiences  = ["https://cicada.example.com"]
+  rules = [
+    # External Secrets Operator logs in with its service account token
+    # through the Vault API's Kubernetes auth method and syncs the production
+    # environments of the apps it serves into the cluster.
+    {
+      name = "External Secrets Operator"
+      claims = [
+        # A nested claim is reached with a dotted path, the longest claim name
+        # first: `namespace` and `serviceaccount.name` inside the `kubernetes.io`
+        # claim of a projected service account token.
+        { claim = "kubernetes.io.namespace", pattern = "external-secrets" },
+        { claim = "kubernetes.io.serviceaccount.name", pattern = "external-secrets" },
+        # A claim holding a list, like `aud`, matches when one of its values
+        # does. A condition on a claim Core verifies anyway may narrow a rule
+        # down next to an identifying claim, but is never enough on its own.
+        { claim = "aud", pattern = "https://cicada.example.com" },
+      ]
+      groups = ["app1/prod", "app2/prod"]
+    },
+    # Periphery pods register themselves as devices with the same tokens:
+    # an onboarding key bound to this rule onboards the pods of the service
+    # account, with the key's groups. The rule's own groups and user are not
+    # involved, so the rule needs none.
+    {
+      name = "app1 pods"
+      claims = [
+        { claim = "kubernetes.io.namespace", pattern = "prod" },
+        { claim = "kubernetes.io.serviceaccount.name", pattern = "app1" },
+      ]
     },
   ]
 }
 ```
 
-A stored issuer refuses a rule without claims, with a pattern of only `*`, or otherwise made only of unrestrictive claims. The config file is not checked, so hold its rules to the same standard.
+Cicada refuses a rule without claims, with a pattern of only `*`, or otherwise made only of unrestrictive claims, with `400` naming the rule; Terraform refuses it at plan time.
 
 ### Workload users
 
@@ -546,7 +447,7 @@ Each rule acts as **its own user**, `workload-<rule name>`, created on the rule'
 - **The username and the source IP whitelist** are editable by an admin.
 - **Cannot have credentials of their own**: no password, 2FA, API keys, signing keys, or linked logins. They can never be given super admin, and do not count as the first user of a fresh instance.
 - **`admin = true`** gives the rule's user the admin API, which is required to run the [Terraform provider](../ecosystem/terraform.md) from CI. It cannot grant admin flags or manage login providers and trusted issuers, which take a super admin. An admin can create users with passwords, so an admin rule can mint credentials that outlive the issued tokens themselves. Grant it only where the workload needs the admin API anyway.
-- **The rule's `id`** in the config file (letters, digits, `-` and `_`) identifies the associated user, so keep it stable and unique within its issuer. Issuers created using the API or Terraform have their rule ids generated automatically.
+- **A rule's `id`**, generated when the issuer is saved, identifies the associated user. Terraform keeps a rule's identity by `name` across updates, so renaming a rule there replaces its user.
 - **The [Vault API](../ecosystem/vault-api.md#authentication)** can log in workload users through a similar exchange: `POST /vault/v1/auth/jwt/login` to retrieve a short-lived Cicada token, and `POST /vault/v1/auth/kubernetes/login` for Vault's Kubernetes auth method (using a pod's service account token). The exchanged token is accepted as `X-Vault-Token`.
 
 ### Changing rules
@@ -557,16 +458,14 @@ Changes to a rule apply immediately to the tokens its user already holds.
 - **Removing a rule or an issuer** deletes any users associated with the rules.
 - **Dropping a group or the admin flag** will remove the flag from the rule's user.
 - **Narrowing a rule's `claims`** only narrows the token exchanges going forward. A workload which was already issued a token but no longer matches the rule may still keep acting as its user until the token expires. Disable or remove the rule to cut them off immediately.
-- **Editing an issuer in the config file** takes a **restart** of Core.
 
-More issuers can be stored on the database by super admins, on the sidebar's **Login** page (each issuer has its own page, where its rules are edited and the [logins](../audit-logs.md) of its workloads are listed), with `cicada_trusted_issuer`, or over the auth API (`/auth/manage/CreateTrustedIssuer`, `Update...`, `Delete...`, `ListTrustedIssuers`), which takes a super admin's API key or [signing key](../ecosystem/api.md#signing-keys) for these requests. Listing the issuers takes a super admin as well, there and with the `ListTrustedIssuers` read, since the records carry the issuers' configuration.
+Issuers are managed by super admins on the sidebar's **Login** page (each issuer has its own page, where its rules are edited and the [logins](../audit-logs.md) of its workloads are listed), with `cicada_trusted_issuer`, or over the auth API (`/auth/manage/CreateTrustedIssuer`, `Update...`, `Delete...`, `ListTrustedIssuers`), which takes a super admin's API key or [signing key](../ecosystem/api.md#signing-keys) for these requests. Listing the issuers takes a super admin as well, there and with the `ListTrustedIssuers` read, since the records carry the issuers' configuration.
 
 <details>
-<summary>Restart sync, shared rule ids and the rate limit</summary>
+<summary>Startup sync and the rate limit</summary>
 
-- Core applies the rules of every issuer to their users when it starts, recording each user it changes with Core as the actor. If that fails, Core logs it, and the users' enabled state waits for the next start.
+- Core applies the rules of every issuer to their users when it starts, recording each user it changes with Core as the actor. If that fails, Core logs it, and the users' enabled state waits for the next start or the issuer's next save.
 - Starting also enables the user of every enabled rule again, including one disabled on the user itself, so disable its rule instead.
-- An exchange matching a rule with an invalid id, or with an id another rule shares, is refused, and the next start of Core disables the user of a shared id.
 - Failed exchanges count against the [auth rate limit](#sessions) by client IP. Hosted CI runners share IPs between customers, so keep the limit generous if workloads come from them.
 
 </details>

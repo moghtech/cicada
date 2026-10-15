@@ -18,9 +18,8 @@ impl Resolve<ReadArgs> for ListTrustedIssuers {
   }
 }
 
-/// Admin only: ids, names and status of the issuers in force (the
-/// Core config's and the stored ones, as the auth server lists
-/// them, skipping the invalid) and their rules, with the onboarding
+/// Admin only: ids, names and status of the issuers in force (as
+/// the auth server lists them, skipping the invalid) and their rules, with the onboarding
 /// key bound to each rule. Nothing of what a rule accepts, which
 /// stays with [ListTrustedIssuers] (super admins): what an admin
 /// binding an onboarding key picks from.

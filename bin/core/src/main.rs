@@ -45,10 +45,9 @@ async fn app(handle: Handle<SocketAddr>) -> mogh_error::Result<()> {
   async {
     info!("Cicada Core version: v{}", env!("CARGO_PKG_VERSION"));
 
-    // Issuer / login provider urls carrying credentials are refused
-    // over the api, and here for the Core config: before the config
-    // is logged below, which would print them.
-    crate::auth::trusted_issuer::ensure_static_issuers()?;
+    // Login provider urls carrying credentials are refused over the
+    // api, and here for the Core config: before the config is logged
+    // below, which would print them.
     crate::auth::login_provider::ensure_static_provider_urls()?;
 
     match (

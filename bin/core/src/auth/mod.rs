@@ -1357,11 +1357,6 @@ impl AuthImpl for CicadaAuthImpl {
   // = WORKLOAD IDENTITY =
   // =====================
 
-  /// The `trusted_issuers` of the Core config.
-  fn static_trusted_issuers(&self) -> Vec<TrustedIssuer> {
-    trusted_issuer::static_issuers()
-  }
-
   fn list_trusted_issuers(
     &self,
   ) -> mogh_auth_server::DynFuture<

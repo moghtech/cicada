@@ -92,8 +92,7 @@ pub(super) fn loader_env(
 /// The config fields with a variable named after them: `CICADA_`
 /// and the path, uppercased (`database.uri` is
 /// `CICADA_DATABASE_URI`). Listed rather than derived from the
-/// config type, which doesn't serialize. `trusted_issuers` (a list
-/// of tables) is only read from config files.
+/// config type, which doesn't serialize.
 const FIELDS: [&str; 77] = [
   "title",
   "host",

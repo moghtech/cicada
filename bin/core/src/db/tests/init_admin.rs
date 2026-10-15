@@ -115,19 +115,15 @@ pub(super) async fn init_admin_suite() {
     .execute(crate::db::pool())
     .await
     .unwrap();
-  let (workload, created) = query::user::get_or_create_workload_user(
-    query::user::WorkloadUser {
-      issuer_id: String::from("init-admin-ci"),
-      rule_id: String::from("deploy"),
-      rule_name: String::from("Init Admin Deploy"),
-      groups: Vec::new(),
-      admin: true,
-      subject: String::from("repo:org/repo:ref:refs/heads/main"),
-      stored_issuer: false,
-    },
+  let (workload, created) = crate::db::tests::orphan_workload_user(
+    "initAdminCi00001",
+    "deploy",
+    "Init Admin Deploy",
+    &[],
+    true,
+    "repo:org/repo:ref:refs/heads/main",
   )
-  .await
-  .unwrap();
+  .await;
   assert!(created);
   assert!(!workload.super_admin);
   assert!(query::user::no_users_exist().await.unwrap());

@@ -174,22 +174,19 @@ sequenceDiagram
 
 1. Trust the cluster as an issuer, with a rule matching the service account. Most clusters' keys are not reachable from outside, so give them as a static key set. This can be retrieved using `kubectl get --raw /openid/v1/jwks`. The issuer is the `issuer` of `kubectl get --raw /.well-known/openid-configuration`.
 
-```toml title="core.config.toml"
-# Note. Trusted issuers / rules can also be created
-# by a super admin in the UI (Login page) or with Terraform.
-[[trusted_issuers]]
-id = "k8s"
-name = "Kubernetes"
-enabled = true
-issuer = "https://kubernetes.default.svc.cluster.local"
-keys = { source = "Static", params = '{"keys":[...]}' }   # kubectl get --raw /openid/v1/jwks
-audiences = ["https://cicada.example.com"]                 # the audience the pods request
-
-[[trusted_issuers.rules]]
-id = "periphery"                                           # what the onboarding key binds to
-name = "Periphery pods"
-enabled = true
-claims = [{ claim = "sub", pattern = "system:serviceaccount:apps:cicada-periphery" }]
+```hcl title="main.tf"
+# Super admins can also manage on the Login page.
+resource "cicada_trusted_issuer" "cluster" {
+  name        = "Kubernetes"
+  issuer_url  = "https://kubernetes.default.svc.cluster.local"
+  audiences   = ["https://cicada.example.com"]           # the audience the pods request
+  keys_source = "Static"
+  keys        = file("${path.module}/cluster-jwks.json") # kubectl get --raw /openid/v1/jwks > cluster-jwks.json
+  rules = [{
+    name   = "Periphery pods"                            # what the onboarding key binds to
+    claims = [{ claim = "sub", pattern = "system:serviceaccount:apps:cicada-periphery" }]
+  }]
+}
 ```
 
 2. Create the onboarding key bound to the rule. Choose credential _Trusted issuer rule_, picking the issuer and rule by name. Set the groups the devices get, and set **delete devices after disconnect** since new pods will continuously onboard as new devices.
@@ -198,8 +195,8 @@ claims = [{ claim = "sub", pattern = "system:serviceaccount:apps:cicada-peripher
 resource "cicada_onboarding_key" "pods" {
   name      = "periphery-pods"
   groups    = ["app-servers"]
-  issuer_id = "k8s"         # or cicada_trusted_issuer.k8s.id
-  rule_id   = "periphery"   # or cicada_trusted_issuer.k8s.rules[0].id
+  issuer_id = cicada_trusted_issuer.cluster.id
+  rule_id   = cicada_trusted_issuer.cluster.rules[0].id
   # Delete the device of a pod that has been gone 15 minutes.
   device_delete_after_disconnect_secs = 15 * 60
 }

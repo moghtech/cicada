@@ -1982,19 +1982,15 @@ mod test_suite {
     // A workload user's exchanged token is a session jwt, which is
     // how workloads reach the Vault api at all (they hold no api
     // key). It says so in the token lookup.
-    let (workload, _) = query::user::get_or_create_workload_user(
-      query::user::WorkloadUser {
-        issuer_id: String::from("vault-suite-ci"),
-        rule_id: String::from("reader"),
-        rule_name: String::from("Vault Reader"),
-        groups: vec![String::from("readers")],
-        admin: false,
-        subject: String::from("repo:org/app"),
-        stored_issuer: false,
-      },
+    let (workload, _) = crate::db::tests::orphan_workload_user(
+      "vaultSuiteCi0001",
+      "reader",
+      "Vault Reader",
+      &["readers"],
+      false,
+      "repo:org/app",
     )
-    .await
-    .unwrap();
+    .await;
     let jwt = crate::auth::CicadaAuthImpl
       .jwt_provider()
       .encode_sub(&workload.id.0)

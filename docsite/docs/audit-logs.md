@@ -35,7 +35,7 @@ Saving a [trusted issuer](./setup/authentication.mdx#trusted-issuers) brings the
 | Change | Actor | Method | Record |
 |---|---|---|---|
 | A saved issuer disables, enables again or deletes a rule's user | the super admin who saved it | `UpdateTrustedIssuer`, or `DeleteTrustedIssuer`, which deletes the users of every rule | an `Update` or `Delete` targeting the user by its `workload-…` name |
-| Core starts and applies every issuer's rules to their users (the issuers in the Core config included), deleting the users whose rule exists nowhere anymore | `Core` (kind `System`) | `SyncWorkloadUsers` | the same, one per user |
+| Core starts and applies every issuer's rules to their users, deleting the users whose rule exists nowhere anymore | `Core` (kind `System`) | `SyncWorkloadUsers` | the same, one per user |
 | A change of a user's groups or admin flag alone | | | not recorded |
 
 ### Logins
@@ -50,7 +50,7 @@ Logins are recorded as `Login` operations, one per session or token granted: a p
 <details>
 <summary>Logins through config providers, and Vault token renewals</summary>
 
-- A provider or issuer from the Core config has no id, so its logins are recorded by name, which the `target_names` filter finds.
+- A login provider from the Core config has no id, so its logins are recorded by name, which the `target_names` filter finds.
 - An AppRole token's `renew-self` and `revoke-self` are recorded like the native `RenewApiToken` and `RevokeApiToken`, as an `Update` and a `Delete` of the token (`VaultRenewApiToken`, `VaultRevokeApiToken`).
 
 </details>
@@ -122,7 +122,7 @@ The logs are **admin-only**, on the UI's **Logs** page or over the `ListLogs` AP
 | `targets` | resource ids. A filesystem matches its files, an environment its secrets, the reads interpolated with it and its descendants' reads inheriting from it. |
 | `involving` | a resource as actor or as target: how a device page lists the device's own requests next to the ones that changed it |
 | `target_kinds` | target kinds (`Node`, `Secret`, `LoginProvider`, ...) |
-| `target_names` | target names, exactly, for the providers and issuers from the Core config, which have no id. Combine with `target_kinds`, since names are only unique within a kind. |
+| `target_names` | target names, exactly, for the login providers from the Core config, which have no id. Combine with `target_kinds`, since names are only unique within a kind. |
 | `ips` | CIDR ranges and bare IPs: `["10.0.0.0/8", "2001:db8::/32"]` lists the requests from either range. IPv4-mapped entries (`::ffff:10.0.0.0/104`) match as their IPv4 form, like the recorded IPs. An invalid entry is a `400`. |
 | `methods` | methods, exactly (`GetNode`, `CreateSecret`): what the dashboard's method ranking links with |
 | `failed` | `true` lists the failed requests alone, the ones the dashboard counts as errors; `false` the successful ones; unset both |

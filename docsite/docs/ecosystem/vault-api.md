@@ -139,7 +139,7 @@ For the JWT login:
 
 - `role` is optional, since the rules and providers are matched from the token itself. Given, it names the workload rule or the login provider to log in through, by name or id, and that rule alone is evaluated, as Vault evaluates the named role, rather than the first rule of the issuer the token matches. A role nothing accepting the token's issuer has answers Vault's `role "…" could not be found`, before the login has any effect.
 - `lease_duration` reports the token's lifetime and `renewable` is `false`: a workload exchanges its next platform token when it needs a new one. The token is a batch token (`token_type` in the envelope, `type` in `lookup-self`), so `revoke-self` refuses it with `400` as Vault refuses a batch token, and clients that check the type first never ask.
-- Disabling the user refuses the token at once, which for a workload means disabling its rule or trusted issuer (one in the Core config takes a restart of Core). Narrowing the rule's claims does not: a token already issued lives out its lifetime (see [Workload identity](../setup/authentication.mdx#trusted-issuers)).
+- Disabling the user refuses the token at once, which for a workload means disabling its rule or trusted issuer. Narrowing the rule's claims does not: a token already issued lives out its lifetime (see [Workload identity](../setup/authentication.mdx#trusted-issuers)).
 - A user logging in through a login provider is refused while they have a second factor enrolled and **Skip 2FA for external logins** turned off (it is on by default, see [Two-factor authentication](../setup/authentication.mdx#two-factor-authentication)), since the login cannot ask for it.
 - Rejections come back as `400 error validating token: …`.
 
@@ -174,24 +174,20 @@ spec:
 
 With a [trusted issuer](../setup/authentication.mdx#trusted-issuers) built from the cluster's keys, the operator logs in with its service account token through Vault's Kubernetes auth method, and no Cicada credential is stored in the cluster. The issuer is the cluster's token issuer, its keys the ones most clusters serve to authenticated callers only, and the rule names the service account.
 
-```toml title="core.config.toml"
-[[trusted_issuers]]
-id = "cluster"
-name = "Kubernetes cluster"
-enabled = true
-issuer = "https://kubernetes.default.svc.cluster.local" # kubectl get --raw /.well-known/openid-configuration | jq -r .issuer
-audiences = ["https://cicada.example.com"]
-keys = { source = "Static", params = '<the output of: kubectl get --raw /openid/v1/jwks>' }
-
-[[trusted_issuers.rules]]
-id = "eso"
-name = "External Secrets"
-enabled = true
-claims = [
-  { claim = "sub", pattern = "system:serviceaccount:external-secrets:external-secrets" },
-]
-groups = ["external-secrets"]
-token_ttl_secs = 900
+```hcl title="main.tf"
+resource "cicada_trusted_issuer" "cluster" {
+  name        = "Kubernetes cluster"
+  issuer_url  = "https://kubernetes.default.svc.cluster.local" # kubectl get --raw /.well-known/openid-configuration | jq -r .issuer
+  audiences   = ["https://cicada.example.com"]
+  keys_source = "Static"
+  keys        = file("${path.module}/cluster-jwks.json")       # kubectl get --raw /openid/v1/jwks > cluster-jwks.json
+  rules = [{
+    name           = "External Secrets"
+    claims         = [{ claim = "sub", pattern = "system:serviceaccount:external-secrets:external-secrets" }]
+    groups         = ["external-secrets"]
+    token_ttl_secs = 900
+  }]
+}
 ```
 
 ```yaml

@@ -65,12 +65,7 @@ pub(super) async fn workload_identity_suite() {
       issuer_id: String::from(issuer_id),
       rule_id: rule.id.clone(),
       rule_name: rule.name.clone(),
-      groups: rule.groups.clone(),
-      admin: rule.admin,
       subject: String::from(subject),
-      // As the Core config's issuers are: the lock and re-check of
-      // a stored issuer's rule has its own section below.
-      stored_issuer: false,
     }
   }
 
@@ -280,9 +275,15 @@ pub(super) async fn workload_identity_suite() {
   );
   query::user::update_user(disable(true)).await.unwrap();
 
-  // The rule is the full definition: a changed rule (and whatever
-  // happened to the row in between) is applied on the next
-  // exchange.
+  // The rule is the full definition: a changed rule, as saved on
+  // its issuer (and whatever happened to the row in between), is
+  // applied on the next exchange.
+  ti::update_issuer(issuer(
+    "wlIssuerGithub01",
+    vec![promoted.clone(), plan.clone()],
+  ))
+  .await
+  .unwrap();
   sqlx::query("UPDATE users SET groups = '{sneaky}' WHERE id = $1")
     .bind(crate::db::sql::id_uuid(&user.id).unwrap())
     .execute(crate::db::pool())
@@ -376,11 +377,16 @@ pub(super) async fn workload_identity_suite() {
   // Names are made to fit the username rules.
   let odd =
     rule("wl_odd_rule", &"Ünïcode / Spaces! ".repeat(12), &[]);
-  let odd_user =
-    get_or_create_workload_user(workload("static-ci", &odd, ""))
-      .await
-      .map(|(user, _)| user)
-      .unwrap();
+  let odd_user = crate::db::tests::orphan_workload_user(
+    "wlStaticCi000001",
+    &odd.id,
+    &odd.name,
+    &[],
+    false,
+    "",
+  )
+  .await
+  .0;
   assert!(
     odd_user.username.starts_with("workload--n-code---spaces-")
   );
@@ -559,9 +565,9 @@ pub(super) async fn workload_identity_suite() {
       .is_some()
   );
 
-  // The startup prune only takes users whose rule exists nowhere:
-  // not on a stored issuer, not in the Core config.
-  let static_rule = (String::from("static-ci"), odd.id.clone());
+  // The startup prune only takes users whose rule is on no issuer
+  // in effect: listed as live, the orphan's rule keeps its user.
+  let static_rule = (String::from("wlStaticCi000001"), odd.id.clone());
   assert!(
     prune_workload_users(std::slice::from_ref(&static_rule))
       .await
@@ -570,7 +576,7 @@ pub(super) async fn workload_identity_suite() {
   );
   assert_eq!(prune_workload_users(&[]).await.unwrap().len(), 1);
   assert!(
-    find_workload_user("static-ci", &odd.id)
+    find_workload_user("wlStaticCi000001", &odd.id)
       .await
       .unwrap()
       .is_none()
@@ -649,10 +655,7 @@ pub(super) async fn workload_sync_audit_suite() {
       issuer_id: String::from("wlIssuerSyncAud1"),
       rule_id: rule.id.clone(),
       rule_name: rule.name.clone(),
-      groups: rule.groups.clone(),
-      admin: false,
       subject: String::from("repo:sync-audit"),
-      stored_issuer: true,
     })
   };
   let (deploy_user, _) =
@@ -847,20 +850,16 @@ pub(super) async fn workload_sync_audit_suite() {
 
   // The startup prune: a user whose rule exists nowhere, deleted
   // and recorded as `System`.
-  let (stray, _) =
-    query::user::get_or_create_workload_user(WorkloadUser {
-      issuer_id: String::from("wlIssuerSyncGone"),
-      rule_id: String::from("wlRuleSyncGone01"),
-      rule_name: String::from("Gone"),
-      groups: Vec::new(),
-      admin: false,
-      subject: String::from("repo:gone"),
-      stored_issuer: false,
-    })
-    .await
-    .unwrap();
-  // The auth server's hook, at the end of its sync of every issuer
-  // (no issuer of the Core config in the tests).
+  let (stray, _) = crate::db::tests::orphan_workload_user(
+    "wlIssuerSyncGone",
+    "wlRuleSyncGone01",
+    "Gone",
+    &[],
+    false,
+    "repo:gone",
+  )
+  .await;
+  // The auth server's hook, at the end of its sync of every issuer.
   audit::system_scoped(
     "SyncWorkloadUsers",
     CicadaAuthImpl.remove_workload_users_except(Vec::new()),
@@ -885,19 +884,15 @@ pub(super) async fn workload_credentials_suite() {
   use mogh_error::StatusCode;
   use mogh_resolver::Resolve as _;
 
-  let (workload, _) = query::user::get_or_create_workload_user(
-    query::user::WorkloadUser {
-      issuer_id: String::from("wlCredIssuer0001"),
-      rule_id: String::from("wlCredAdminRule1"),
-      rule_name: String::from("Credential Admin"),
-      groups: Vec::new(),
-      admin: true,
-      subject: String::from("repo:org/app"),
-      stored_issuer: false,
-    },
+  let (workload, _) = crate::db::tests::orphan_workload_user(
+    "wlCredIssuer0001",
+    "wlCredAdminRule1",
+    "Credential Admin",
+    &[],
+    true,
+    "repo:org/app",
   )
-  .await
-  .unwrap();
+  .await;
   let workload = write_args(crate::auth::middleware::Client::User(
     query::user::get_user_entity(workload.id.0.clone())
       .await

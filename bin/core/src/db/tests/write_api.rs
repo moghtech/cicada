@@ -14,19 +14,15 @@ use crate::auth::middleware::Client;
 /// A workload user of an admin rule (its issuer stored nowhere: the
 /// caller deletes it, or a later suite's prune takes it).
 async fn workload_admin(issuer: &str, rule: &str) -> Client {
-  let (workload, _) = query::user::get_or_create_workload_user(
-    query::user::WorkloadUser {
-      issuer_id: String::from(issuer),
-      rule_id: String::from(rule),
-      rule_name: format!("{rule} rule"),
-      groups: Vec::new(),
-      admin: true,
-      subject: String::from("repo:org/app"),
-      stored_issuer: false,
-    },
+  let (workload, _) = crate::db::tests::orphan_workload_user(
+    issuer,
+    rule,
+    &format!("{rule} rule"),
+    &[],
+    true,
+    "repo:org/app",
   )
-  .await
-  .unwrap();
+  .await;
   Client::User(
     query::user::get_user_entity(workload.id.0.clone())
       .await

@@ -161,7 +161,7 @@ fn check<T: DeserializeOwned>(
   );
 }
 
-/// The paths (`oidc.client_id`, `trusted_issuers[0].name`) of the
+/// The paths (`oidc.client_id`, `logging.level`) of the
 /// keys in `value` which deserializing a `T` skips.
 fn unknown_keys<T: DeserializeOwned>(value: &Value) -> Vec<String> {
   let unknown = RefCell::new(Vec::new());

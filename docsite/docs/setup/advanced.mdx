@@ -5,8 +5,7 @@ The full annotated config files live in the repo at [core.config.toml](https://g
 ## Configuration sources
 
 Core and Periphery read configuration from environment variables and config files, with environment variables taking priority.
-Every file option has a `CICADA_*` equivalent (`host` becomes `CICADA_HOST`, `database.uri` becomes `CICADA_DATABASE_URI`),
-except Core's `trusted_issuers`, which only a config file can set.
+Every file option has a `CICADA_*` equivalent (`host` becomes `CICADA_HOST`, `database.uri` becomes `CICADA_DATABASE_URI`).
 
 | Variable                      | Meaning                                                                                                                                                                            | Default          |
 | ----------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------- |

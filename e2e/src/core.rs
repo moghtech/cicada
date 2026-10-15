@@ -8,8 +8,7 @@
 //! shipped `config/core.config.toml` with `host`, `port`, `local_auth`,
 //! `init_admin_username` / `init_admin_password`, `database.uri`,
 //! `first_key_path`, `repo_cache_path` and `ui_path` set, plus whatever
-//! the module appends (a `[[trusted_issuers]]` block goes at the END
-//! of the file). Core has no `/health` route: readiness is the login
+//! the module appends. Core has no `/health` route: readiness is the login
 //! answering. Pods inside a cluster reach the host Core at the docker
 //! bridge address, which `extra_hosts` has to carry for signed
 //! requests.

@@ -23,23 +23,16 @@ use crate::db::{
 /// exchange defines it.
 pub struct WorkloadUser {
   /// The auth ids of the trusted issuer and its matched rule,
-  /// which identify the user.
+  /// which identify the user. What the user can do (its groups and
+  /// admin flag) is the rule's as stored, read under the issuer's
+  /// lock (see [get_or_create_workload_user]), not as the auth
+  /// server matched it a moment ago.
   pub issuer_id: String,
   pub rule_id: String,
   /// The name of the rule, to name a new user after.
   pub rule_name: String,
-  /// The full definition of what the user can do.
-  pub groups: Vec<String>,
-  pub admin: bool,
   /// The subject of the exchanged token.
   pub subject: String,
-  /// Whether the issuer is a stored one (a `trusted_issuers` row)
-  /// rather than one of the Core config's. A stored issuer can be
-  /// updated or deleted while the exchange is in flight, so its row
-  /// is locked and the rule read again (see
-  /// [get_or_create_workload_user]); the config's only change with
-  /// a restart.
-  pub stored_issuer: bool,
 }
 
 /// Subjects are as long as the issuer likes.
@@ -107,31 +100,27 @@ pub async fn get_or_create_workload_user(
     .await
     .context("Failed to begin database transaction")?;
 
-  // A stored issuer's row is locked FOR SHARE until the user is
-  // written, and the rule applied as the locked row has it, not as
-  // the auth server matched it a moment ago. An issuer update or
-  // delete (which rewrites or deletes the row, applying the change
-  // to the rule's users in the same transaction) either commits
-  // first, and is seen here, or waits for this write and then
-  // applies to the user it made. Without the lock an exchange in
-  // flight wrote the old rule's groups and admin flag back over the
-  // update, or re-created a deleted rule's user.
-  let (groups, admin) = if workload.stored_issuer {
-    let grant = crate::db::query::trusted_issuer::lock_rule_grant(
-      &mut tx,
-      &workload.issuer_id,
-      &workload.rule_id,
-    )
-    .await?
-    .context(
-      "The trusted issuer or its rule was removed or disabled during \
-      the token exchange",
-    )
-    .status_code(StatusCode::UNAUTHORIZED)?;
-    (dedupe(grant.groups), grant.admin)
-  } else {
-    (dedupe(workload.groups), workload.admin)
-  };
+  // The issuer's row is locked FOR SHARE until the user is written,
+  // and the rule applied as the locked row has it, not as the auth
+  // server matched it a moment ago. An issuer update or delete
+  // (which rewrites or deletes the row, applying the change to the
+  // rule's users in the same transaction) either commits first, and
+  // is seen here, or waits for this write and then applies to the
+  // user it made. Without the lock an exchange in flight wrote the
+  // old rule's groups and admin flag back over the update, or
+  // re-created a deleted rule's user.
+  let grant = crate::db::query::trusted_issuer::lock_rule_grant(
+    &mut tx,
+    &workload.issuer_id,
+    &workload.rule_id,
+  )
+  .await?
+  .context(
+    "The trusted issuer or its rule was removed or disabled during \
+    the token exchange",
+  )
+  .status_code(StatusCode::UNAUTHORIZED)?;
+  let (groups, admin) = (dedupe(grant.groups), grant.admin);
 
   if let Some(user) = fetch_workload_user(
     &mut *tx,

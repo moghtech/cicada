@@ -142,9 +142,8 @@ pub struct UserEntity {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct UserWorkload {
-  /// The auth id of the trusted issuer the rule belongs to: a
-  /// stored one's (see the auth api's `ListTrustedIssuers`), or the
-  /// `id` of one from the Core config (`trusted_issuers`).
+  /// The auth id of the trusted issuer the rule belongs to (see the
+  /// auth api's `ListTrustedIssuers`).
   pub issuer_id: String,
   /// The id of the rule within the issuer.
   pub rule_id: String,

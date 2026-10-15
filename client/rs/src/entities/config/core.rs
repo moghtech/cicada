@@ -1,7 +1,7 @@
 use std::sync::OnceLock;
 
 use mogh_auth_client::config::{
-  NamedOauthConfig, OidcConfig, TokenExchangeConfig, TrustedIssuer,
+  NamedOauthConfig, OidcConfig, TokenExchangeConfig,
   empty_or_redacted,
 };
 use serde::Deserialize;
@@ -20,9 +20,8 @@ use crate::entities::{
 /// `database.uri` is `CICADA_DATABASE_URI`), and every variable can
 /// be given as a file instead (`CICADA_DATABASE_URI_FILE`, eg. a
 /// docker secret). A variable set blank counts as unset, a list
-/// variable is comma separated. `trusted_issuers` has none: config
-/// file only. Core's `config::env` module lists the variables
-/// (mogh_config's `EnvSource`).
+/// variable is comma separated. Core's `config::env` module lists the
+/// variables (mogh_config's `EnvSource`).
 ///
 /// *Note.* The Cicada Core docker image includes the default core configuration found at
 /// [https://github.com/moghtech/cicada/blob/main/config/core.config.toml](https://github.com/moghtech/cicada/blob/main/config/core.config.toml).
@@ -165,22 +164,6 @@ pub struct CoreConfig {
   /// Default: disabled.
   #[serde(default)]
   pub google_oauth_token_exchange: TokenExchangeConfig,
-
-  /// Token issuers trusted for workload identity: machines (CI
-  /// jobs, Kubernetes service accounts, ...) exchange the token
-  /// their platform issues them for a short lived Cicada token at
-  /// `POST /auth/token`, instead of holding an api key. Each rule
-  /// of an issuer acts as its own user, with the rule's groups.
-  ///
-  /// Config file only. Every rule needs an `id` unique within its
-  /// issuer (`a-z A-Z 0-9 - _`): rules sharing one are refused, and
-  /// their user disabled. Changes reach the users of the rules at
-  /// the next start (a rule disabled there disables its user). More
-  /// issuers can be stored on the database over the auth api by
-  /// super admins.
-  /// Default: none.
-  #[serde(default, skip_serializing_if = "Vec::is_empty")]
-  pub trusted_issuers: Vec<TrustedIssuer>,
 
   /// Requests of the auth management api which change how a user
   /// (or, for the login provider / trusted issuer requests, anyone)
@@ -519,7 +502,6 @@ impl Default for CoreConfig {
       google_oauth: Default::default(),
       oidc_token_exchange: Default::default(),
       google_oauth_token_exchange: Default::default(),
-      trusted_issuers: Default::default(),
       reauthentication_window_seconds:
         default_reauthentication_window_seconds(),
       signed_request_timestamp_tolerance_ms:
@@ -587,7 +569,6 @@ impl CoreConfig {
       oidc_token_exchange: config.oidc_token_exchange,
       google_oauth_token_exchange: config.google_oauth_token_exchange,
       // Public by nature: issuer urls, claim patterns, key sets.
-      trusted_issuers: config.trusted_issuers,
       reauthentication_window_seconds: config
         .reauthentication_window_seconds,
       signed_request_timestamp_tolerance_ms: config

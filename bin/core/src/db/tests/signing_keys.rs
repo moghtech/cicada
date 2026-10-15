@@ -1159,19 +1159,15 @@ pub(super) async fn signing_keys_suite() {
 
   // A workload user holds no credentials: the hook refuses it even
   // past the auth server.
-  let (workload, _) = query::user::get_or_create_workload_user(
-    query::user::WorkloadUser {
-      issuer_id: String::from("sigkeyIssuer0001"),
-      rule_id: String::from("sigkeyRule000001"),
-      rule_name: String::from("Sigkey"),
-      groups: Vec::new(),
-      admin: false,
-      subject: String::from("repo:sigkey"),
-      stored_issuer: false,
-    },
+  let (workload, _) = crate::db::tests::orphan_workload_user(
+    "sigkeyIssuer0001",
+    "sigkeyRule000001",
+    "Sigkey",
+    &[],
+    false,
+    "repo:sigkey",
   )
-  .await
-  .unwrap();
+  .await;
   {
     use mogh_auth_server::AuthImpl as _;
     let err = CicadaAuthImpl

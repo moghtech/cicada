@@ -683,8 +683,7 @@ CREATE TABLE onboarding_keys (
   -- its platform issued it (eg. a Kubernetes service account
   -- token) instead of a signature. Core verifies the token through
   -- the trusted issuer `issuer_id` names (the issuer's id on the
-  -- auth api: `id` for an issuer in the Core config, the
-  -- trusted_issuers row's issuer_id for a one on the database) and matches
+  -- auth api, the trusted_issuers row's issuer_id) and matches
   -- it against the issuer's rule `rule_id`; the key bound to that
   -- rule is the key the token onboards with. At most one key per
   -- rule (the UNIQUE below), so a matched rule names exactly one

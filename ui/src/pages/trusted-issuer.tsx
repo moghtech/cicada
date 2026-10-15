@@ -42,7 +42,7 @@ function IssuerPage({ id }: { id: string }) {
     issuers?.find((item) => item.issuer.id === id)?.issuer.name;
   useSetTitle(name ? `${name} | Trusted Issuer` : "Trusted Issuer");
   // Until the records are in, a stored issuer would pass for one
-  // from the config (and lock its logs by name).
+  // without a record (and lock its logs by name).
   if (!records) return null;
   if (id.startsWith("issuer_") && !record) return <NotFound />;
   return (

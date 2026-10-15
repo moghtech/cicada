@@ -317,7 +317,7 @@ disable_user_implied_group_access = true    # users: policies only. Devices keep
 
 - [OIDC group mapping](./setup/authentication.mdx#oidc-group-mapping) copies every group the provider reports onto the user as it is named there, not only the `allowed_groups`, so a provider group named like an environment's path or a filesystem reads it. Whoever creates or names groups at the provider then decides what Cicada grants.
 - Set `disable_user_implied_group_access` when the provider's group names are not fully under your control. It reaches users alone: devices get their groups from an onboarding key or an admin, so they keep reading by group name (`disable_implied_group_access` turns it off for both).
-- The groups of a [workload identity](./setup/authentication.mdx#trusted-issuers) rule are set by a super admin or in the Core config, so they reach an environment or filesystem by name only the way any group an admin sets does.
+- The groups of a [workload identity](./setup/authentication.mdx#trusted-issuers) rule are set by a super admin, so they reach an environment or filesystem by name only the way any group an admin sets does.
 
 </details>
 

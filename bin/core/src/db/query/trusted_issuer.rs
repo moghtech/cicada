@@ -204,40 +204,34 @@ async fn sync_rule_users(
 /// The auth server's `sync_workload_users` for the issuer with the
 /// auth id, in one transaction. Returns what changed.
 ///
-/// - `static_grants`: the issuer is one of the Core config's, whose
-///   rules only change with a restart: applied as given.
-/// - None: a stored issuer. Its row is locked `FOR UPDATE` and its
-///   rules applied as stored, not as the caller saw them: the
-///   caller's may be stale by now (another Core instance saved the
-///   issuer since), and applying them would revert that save's
-///   users. Exchanges ([lock_rule_grant]) and updates
-///   ([update_trusted_issuer]) wait meanwhile. A stored issuer's
-///   own writes already sync in their transaction, so after an
-///   update this is an idempotent re-apply which writes nothing.
-///   An issuer gone meanwhile takes its users along.
+/// The issuer's row is locked `FOR UPDATE` and its rules applied as
+/// stored, not as the caller saw them: the caller's may be stale by
+/// now (another Core instance saved the issuer since), and applying
+/// them would revert that save's users. Exchanges
+/// ([lock_rule_grant]) and updates ([update_trusted_issuer]) wait
+/// meanwhile. The issuer's own writes already sync in their
+/// transaction, so after an update this is an idempotent re-apply
+/// which writes nothing. An issuer gone meanwhile takes its users
+/// along.
 pub async fn sync_workload_users(
   issuer_id: &str,
-  static_grants: Option<Vec<WorkloadRuleGrant>>,
 ) -> mogh_error::Result<WorkloadSync> {
   let mut tx = pool()
     .begin()
     .await
     .context("Failed to start transaction")?;
-  let grants = match static_grants {
-    Some(grants) => grants,
-    None => sqlx::query(
-      "SELECT * FROM trusted_issuers WHERE issuer_id = $1 FOR UPDATE",
-    )
-    .bind(issuer_id)
-    .fetch_optional(&mut *tx)
-    .await
-    .context("Failed to lock trusted issuer")?
-    .map(|row| trusted_issuer(&row))
-    .transpose()?
-    .as_ref()
-    .map(rule_grants)
-    .unwrap_or_default(),
-  };
+  let grants = sqlx::query(
+    "SELECT * FROM trusted_issuers WHERE issuer_id = $1 FOR UPDATE",
+  )
+  .bind(issuer_id)
+  .fetch_optional(&mut *tx)
+  .await
+  .context("Failed to lock trusted issuer")?
+  .map(|row| trusted_issuer(&row))
+  .transpose()?
+  .as_ref()
+  .map(rule_grants)
+  .unwrap_or_default();
   let synced = sync_rule_users(&mut tx, issuer_id, &grants).await?;
   tx.commit()
     .await

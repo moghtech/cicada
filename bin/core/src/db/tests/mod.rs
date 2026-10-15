@@ -767,6 +767,65 @@ async fn user_client(
   )
 }
 
+/// A workload user whose issuer is stored nowhere, as a rule's user
+/// is once its issuer's row went behind the api's back (an earlier
+/// version's row, a delete which skipped the api): created through a
+/// stored issuer holding the rule, whose row is dropped again. The
+/// user stays for the caller to delete, or for a later suite's
+/// startup prune to take. Issuer ids must be unique across suites.
+pub(crate) async fn orphan_workload_user(
+  issuer_id: &str,
+  rule_id: &str,
+  rule_name: &str,
+  groups: &[&str],
+  admin: bool,
+  subject: &str,
+) -> (crate::db::records::UserRecord, bool) {
+  use mogh_auth_client::config::{
+    TrustedIssuer, TrustedIssuerKeys, WorkloadClaim, WorkloadRule,
+  };
+  crate::auth::trusted_issuer::create_issuer(TrustedIssuer {
+    id: String::from(issuer_id),
+    name: format!("{issuer_id} issuer"),
+    enabled: true,
+    issuer: format!("https://{issuer_id}.invalid"),
+    keys: TrustedIssuerKeys::Discovery {},
+    audiences: vec![String::from("https://cicada.invalid")],
+    max_token_age_secs: 0,
+    rules: vec![WorkloadRule {
+      id: String::from(rule_id),
+      name: String::from(rule_name),
+      enabled: true,
+      claims: vec![WorkloadClaim {
+        claim: String::from("sub"),
+        pattern: String::from("orphan"),
+      }],
+      groups: groups.iter().map(|group| group.to_string()).collect(),
+      admin,
+      token_ttl_secs: 900,
+    }],
+  })
+  .await
+  .unwrap();
+  let user = query::user::get_or_create_workload_user(
+    query::user::WorkloadUser {
+      issuer_id: String::from(issuer_id),
+      rule_id: String::from(rule_id),
+      rule_name: String::from(rule_name),
+      subject: String::from(subject),
+    },
+  )
+  .await
+  .unwrap();
+  sqlx::query("DELETE FROM trusted_issuers WHERE issuer_id = $1")
+    .bind(issuer_id)
+    .execute(crate::db::pool())
+    .await
+    .unwrap();
+  crate::auth::trusted_issuer::invalidate_cache();
+  user
+}
+
 /// A super admin client (usernames must be unique across suites).
 /// Stays a super admin: the last one can't be stood down.
 async fn super_admin_client(

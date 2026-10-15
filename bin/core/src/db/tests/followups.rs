@@ -1256,16 +1256,13 @@ pub(super) async fn lock_races_suite() {
       max_token_age_secs: 300,
       rules,
     };
-    // The exchange as the auth server matched it, against the rule
-    // as it was when the token was verified.
-    let exchange = |groups: &[&str]| WorkloadUser {
+    // The exchange as the auth server matched it: the rule's groups
+    // are applied as stored, whatever the match saw.
+    let exchange = || WorkloadUser {
       issuer_id: String::from("fuRaceIssuer0001"),
       rule_id: String::from("fuRaceRule000001"),
       rule_name: String::from("Fu Race Deploy"),
-      groups: groups.iter().map(|group| group.to_string()).collect(),
-      admin: false,
       subject: String::from("repo:fu/race"),
-      stored_issuer: true,
     };
     ti::create_issuer(issuer(vec![rule(&["fu-old"])]))
       .await
@@ -1277,7 +1274,7 @@ pub(super) async fn lock_races_suite() {
       .await
       .unwrap();
     let (user, created) =
-      get_or_create_workload_user(exchange(&["fu-old"]))
+      get_or_create_workload_user(exchange())
         .await
         .unwrap();
     assert!(created);
@@ -1298,9 +1295,7 @@ pub(super) async fn lock_races_suite() {
     .await
     .unwrap();
     let pending =
-      tokio::spawn(get_or_create_workload_user(exchange(&[
-        "fu-new",
-      ])));
+      tokio::spawn(get_or_create_workload_user(exchange()));
     assert_blocked(&pending, "the token exchange").await;
     update.commit().await.unwrap();
     let (user, _) = pending.await.unwrap().unwrap();
@@ -1320,9 +1315,7 @@ pub(super) async fn lock_races_suite() {
       .await
       .unwrap();
     let pending =
-      tokio::spawn(get_or_create_workload_user(exchange(&[
-        "fu-newer",
-      ])));
+      tokio::spawn(get_or_create_workload_user(exchange()));
     assert_blocked(&pending, "the token exchange").await;
     delete.commit().await.unwrap();
     let err = pending.await.unwrap().unwrap_err();
@@ -1344,7 +1337,7 @@ pub(super) async fn lock_races_suite() {
     let mut disabled = rule(&["fu-new"]);
     disabled.enabled = false;
     ti::create_issuer(issuer(vec![disabled])).await.unwrap();
-    let err = get_or_create_workload_user(exchange(&["fu-new"]))
+    let err = get_or_create_workload_user(exchange())
       .await
       .unwrap_err();
     assert_eq!(err.status, StatusCode::UNAUTHORIZED);
