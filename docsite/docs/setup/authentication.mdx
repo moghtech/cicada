@@ -412,10 +412,14 @@ name = "GitHub Actions"
 issuer = "https://token.actions.githubusercontent.com"
 audiences = ["https://cicada.example.com"]
 
-# Then the rules for the above issuer
+# The first rule for the above issuer.
+# Rules are checked in the order they are defined.
+# Pushes to `main` of the app's repository will deploy production: the CI job
+# is assigned the group `app1/prod`, so it can read the environment `app1/prod`
+# to use during the build.
 [[trusted_issuers.rules]]
-id = "deploy-prod"
-name = "Deploy to production"
+id = "app1-deploy"
+name = "app1 deploy"
 claims = [
   # A condition names a claim and a pattern its value has to match.
   # Prefer claims which cannot be renamed or reused:
@@ -423,44 +427,77 @@ claims = [
   { claim = "repository_id", pattern = "123456789" },
   { claim = "ref", pattern = "refs/heads/main" },
 ]
-groups = ["prod-deployers"]
+groups = ["app1/prod"]
 
+# The second rule for the above issuer.
+# Pull requests trigger builds of the same repository
+# but instead are granted the `app1/dev` environment
+# to use during the build.
 [[trusted_issuers.rules]]
-id = "release"
-name = "Release tags"
+id = "app1-pull-requests"
+name = "app1 pull requests"
 claims = [
   { claim = "repository_id", pattern = "123456789" },
-  # `*` matches any run of characters (wildcard)
+  # `*` matches any run of characters (wildcard): every pull request.
   # Make sure to keep these as narrow as possible.
-  { claim = "ref", pattern = "refs/tags/v*" },
+  { claim = "ref", pattern = "refs/pull/*/merge" },
 ]
-groups = ["releasers"]
+groups = ["app1/dev"]
 
-# Define a Kubernetes cluster as a trusted issuer
+# The third rule for the above issuer.
+# The infrastructure repository applies Terraform, which
+# needs the admin API.
+[[trusted_issuers.rules]]
+id = "infra"
+name = "Infrastructure"
+claims = [
+  { claim = "repository_id", pattern = "987654321" },
+  { claim = "ref", pattern = "refs/heads/main" },
+]
+admin = true
+token_ttl_secs = 1800
+
+# Define a second trusted issuer, a Kubernetes cluster, which issues signed
+# tokens to its service accounts.
 [[trusted_issuers]]
 id = "cluster"
 name = "Production cluster"
 issuer = "https://kubernetes.default.svc.cluster.local"
 audiences = ["https://cicada.example.com"]
 
+# External Secrets Operator logs in with its service account token
+# through the Vault API's Kubernetes auth method and syncs the production
+# environments of the apps it serves into the cluster.
 [[trusted_issuers.rules]]
-id = "deployer"
-name = "Deployer"
+id = "external-secrets"
+name = "External Secrets Operator"
 claims = [
   # A nested claim is reached with a dotted path, the longest claim name
   # first: `namespace` and `serviceaccount.name` inside the `kubernetes.io`
   # claim of a projected service account token.
-  { claim = "kubernetes.io.namespace", pattern = "prod" },
-  { claim = "kubernetes.io.serviceaccount.name", pattern = "deployer" },
+  { claim = "kubernetes.io.namespace", pattern = "external-secrets" },
+  { claim = "kubernetes.io.serviceaccount.name", pattern = "external-secrets" },
   # A claim holding a list, like `aud`, matches when one of its values
   # does. A condition on a claim Core verifies anyway may narrow a rule
   # down next to an identifying claim, but is never enough on its own.
   { claim = "aud", pattern = "https://cicada.example.com" },
 ]
-groups = ["prod-deployers"]
+groups = ["app1/prod", "app2/prod"]
+
+# Periphery pods register themselves as devices with the same tokens:
+# an onboarding key bound to this rule onboards the pods of the service
+# account, with the key's groups. The rule's own groups and user are not
+# involved, so the rule needs none.
+[[trusted_issuers.rules]]
+id = "app1-pods"
+name = "app1 pods"
+claims = [
+  { claim = "kubernetes.io.namespace", pattern = "prod" },
+  { claim = "kubernetes.io.serviceaccount.name", pattern = "app1" },
+]
 ```
 
-The same rules in Terraform, as the `rules` list of `cicada_trusted_issuer`:
+Terraform example:
 
 ```hcl title="main.tf"
 resource "cicada_trusted_issuer" "github_actions" {
@@ -471,52 +508,56 @@ resource "cicada_trusted_issuer" "github_actions" {
   # A rule without a claim identifying the workload fails at plan time.
   rules = [
     {
-      name = "deploy-prod"
+      name = "app1 deploy"
       claims = [
         { claim = "repository_id", pattern = "123456789" }, # the id survives a rename
         { claim = "ref", pattern = "refs/heads/main" },
       ]
-      groups = ["prod-deployers"]
+      groups = ["app1/prod"] # reads the environment app1/prod and the filesystem app1
     },
     {
-      name = "release"
+      name = "app1 pull requests"
       claims = [
         { claim = "repository_id", pattern = "123456789" },
-        { claim = "ref", pattern = "refs/tags/v*" }, # `*`: any run of characters
+        { claim = "ref", pattern = "refs/pull/*/merge" }, # `*`: any run of characters
       ]
-      groups = ["releasers"]
+      groups = ["app1/dev"]
+    },
+    {
+      name = "Infrastructure"
+      claims = [
+        { claim = "repository_id", pattern = "987654321" },
+        { claim = "ref", pattern = "refs/heads/main" },
+      ]
+      admin          = true # the admin API, for the Terraform provider
+      token_ttl_secs = 1800
     },
   ]
 }
 ```
 
-A stored issuer refuses a rule without claims, with a pattern of only `*`, or made only of the claims Core verifies on every token, with `400` naming the rule. The config file is not checked, so hold its rules to the same standard.
+A stored issuer refuses a rule without claims, with a pattern of only `*`, or otherwise made only of unrestrictive claims. The config file is not checked, so hold its rules to the same standard.
 
-### The rule's user
+### Workload users
 
 Each rule acts as **its own user**, `workload-<rule name>`, created on the rule's first use. Its groups grant a workload access like anyone else's, through [policies](../access-control.md#policies) and [implied access](../access-control.md#implied-access), and the audit log names it.
 
-| Aspect                                                | Behavior                                                                                                                                                                                                                                                                                                                                                                           |
-| ----------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Groups, admin flag, enabled                           | The rule's (enabled also its issuer's), applied again on every exchange. None can be edited on the user: `UpdateUser` refuses them with `400`, and the UI shows them read-only.                                                                                                                                                                                                    |
-| Name and source IP whitelist                          | Stay an admin's to edit. The whitelist restricts where the rule's workloads may come from.                                                                                                                                                                                                                                                                                         |
-| Credentials                                           | None of its own: no password, 2FA, API keys, signing keys or linked logins (the auth management API refuses them). Never a super admin, and does not count as the first user of a fresh instance.                                                                                                                                                                                  |
-| `admin = true`                                        | Gets the admin API, which running the [Terraform provider](../ecosystem/terraform.md) from CI needs. It still cannot grant admin flags or manage login providers and trusted issuers, which take a super admin. An admin can create users with passwords, so an admin rule can mint credentials that outlive it: grant it only where the workload would need the admin API anyway. |
-| Rule `id` (config)                                    | Letters, digits, `-` and `_`. It identifies the user, so keep it stable and unique within its issuer. Stored issuers get their rule ids generated.                                                                                                                                                                                                                                 |
-| [Vault API](../ecosystem/vault-api.md#authentication) | `POST /vault/v1/auth/jwt/login` is Vault's JWT auth method over the same exchange, `POST /vault/v1/auth/kubernetes/login` Vault's Kubernetes auth method over it (a pod's service account token), and the exchanged token is accepted as `X-Vault-Token`.                                                                                                                          |
+- **Groups, admin flag and enabled state** are managed strictly on the rule and are re-applied on every token exchange. None of them can be edited on the user: `UpdateUser` refuses them with `400`, and the UI shows them read-only.
+- **The username and the source IP whitelist** are editable by an admin.
+- **Cannot have credentials of their own**: no password, 2FA, API keys, signing keys, or linked logins. They can never be given super admin, and do not count as the first user of a fresh instance.
+- **`admin = true`** gives the rule's user the admin API, which is required to run the [Terraform provider](../ecosystem/terraform.md) from CI. It cannot grant admin flags or manage login providers and trusted issuers, which take a super admin. An admin can create users with passwords, so an admin rule can mint credentials that outlive the issued tokens themselves. Grant it only where the workload needs the admin API anyway.
+- **The rule's `id`** in the config file (letters, digits, `-` and `_`) identifies the associated user, so keep it stable and unique within its issuer. Issuers created using the API or Terraform have their rule ids generated automatically.
+- **The [Vault API](../ecosystem/vault-api.md#authentication)** can log in workload users through a similar exchange: `POST /vault/v1/auth/jwt/login` to retrieve a short-lived Cicada token, and `POST /vault/v1/auth/kubernetes/login` for Vault's Kubernetes auth method (using a pod's service account token). The exchanged token is accepted as `X-Vault-Token`.
 
-### Disabling, removing and restarts
+### Changing rules
 
-Changes to a rule reach the tokens its user already holds, not just the next exchange.
+Changes to a rule apply immediately to the tokens its user already holds.
 
-| Change                           | Effect                                                                                                                                                                                                                                                                                                      |
-| -------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Disable a rule or its issuer** | Disables the rule's user: the tokens it was issued are refused from their next request, the rule no longer matches for new exchanges, and the user keeps no groups or admin flag. Enabling the rule (and issuer) again gives the same user its access back. This is the way to stop a compromised workload. |
-| Remove a rule or an issuer       | Deletes the users of its rules.                                                                                                                                                                                                                                                                             |
-| Drop a group or the admin flag   | Taken from the rule's user.                                                                                                                                                                                                                                                                                 |
-| Narrow a rule's `claims`         | Only stops new exchanges. Cicada's tokens carry no claims, so a workload the rule no longer matches keeps acting as its user with the tokens it holds until they expire (the rule's `token_ttl_secs`, or `jwt_ttl`). Disable or remove the rule to cut them off.                                            |
-| Save a stored issuer             | Applies all of this to its users at once. Each user the save disables, enables again or deletes is an [audit log](../audit-logs.md#what-is-recorded) record of its own.                                                                                                                                     |
-| Edit an issuer in the config     | Changes only with the config: any change, disabling a rule or the issuer included, takes a **restart** of Core.                                                                                                                                                                                             |
+- **Disabling a rule or its issuer** will disable the rule's user. The rule no longer matches for new exchanges and tokens it already issued will be refused. Enabling the rule (and issuer) again gives the same user its access back. This is one way to stop a compromised workload.
+- **Removing a rule or an issuer** deletes any users associated with the rules.
+- **Dropping a group or the admin flag** will remove the flag from the rule's user.
+- **Narrowing a rule's `claims`** only narrows the token exchanges going forward. A workload which was already issued a token but no longer matches the rule may still keep acting as its user until the token expires. Disable or remove the rule to cut them off immediately.
+- **Editing an issuer in the config file** takes a **restart** of Core.
 
 More issuers can be stored on the database by super admins, on the sidebar's **Login** page (each issuer has its own page, where its rules are edited and the [logins](../audit-logs.md) of its workloads are listed), with `cicada_trusted_issuer`, or over the auth API (`/auth/manage/CreateTrustedIssuer`, `Update...`, `Delete...`, `ListTrustedIssuers`), which takes a super admin's API key or [signing key](../ecosystem/api.md#signing-keys) for these requests. Listing the issuers takes a super admin as well, there and with the `ListTrustedIssuers` read, since the records carry the issuers' configuration.
 
