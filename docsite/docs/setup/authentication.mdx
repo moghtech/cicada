@@ -209,10 +209,7 @@ Whoever holds a valid token of a user can log in as them. Only enable token exch
 
 ## Trusted issuers
 
-A **trusted issuer** is a platform whose signed tokens Cicada accepts in place of a credential: a CI job or a Kubernetes service account presents the short-lived token its platform issued it at the same `POST /auth/token` endpoint, and gets a short-lived Cicada token back.
-The issuer names the platform and the audience, and its **rules** decide which of the platform's tokens are accepted and what they may do.
-Super admins manage trusted issuers on the **Login** page, with the [Terraform provider](../ecosystem/terraform.md)'s `cicada_trusted_issuer`, or in the config file.
-The same tokens onboard devices: an [onboarding key bound to a rule](./connect-devices.mdx#onboard-with-a-platform-token) lets a pod or a job register its Periphery with the token it already holds.
+A **trusted issuer** is a platform whose signed tokens Cicada trusts for authentication. CI jobs or Kubernetes service accounts are issued short-lived tokens through their respective platforms, which are then exchanged using the `POST /auth/token` endpoint to get a short-lived Cicada token back. The trusted issuer **rules** decide which of the platform's tokens are accepted and what capabilities are granted. Trusted issuer tokens can also be used to [onboard devices](./connect-devices.mdx#onboard-with-a-platform-token). Super admins manage trusted issuers and their rules on the **Login** page, with the [Terraform provider](../ecosystem/terraform.md), or in the config file directly.
 
 ```mermaid
 sequenceDiagram
@@ -250,7 +247,7 @@ groups = ["deployers"]
 token_ttl_secs = 900
 ```
 
-The same issuer stored on the database with Terraform (`keys_source` defaults to `Discovery`).
+The same issuer stored on the database with Terraform.
 
 ```hcl title="main.tf"
 resource "cicada_trusted_issuer" "github_actions" {
@@ -270,7 +267,7 @@ resource "cicada_trusted_issuer" "github_actions" {
 }
 ```
 
-The job requests its token for Cicada's audience, exchanges it, and uses the Cicada token.
+Example: A CI job requests its token for Cicada's audience, exchanges it for a Cicada token, and uses the Cicada token to read a secret.
 
 ```yaml title=".github/workflows/deploy.yml"
 permissions:
@@ -303,14 +300,14 @@ jobs:
 
 ### How a rule matches
 
-| Aspect              | Rule                                                                                                                                                                                                                                                                                                                                               |
-| ------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Matching            | The first enabled rule whose claims **all** match decides.                                                                                                                                                                                                                                                                                         |
-| Patterns            | `*` matches any run of characters. Nested claims use a dotted path (`kubernetes.io.namespace`). One value of a list claim has to match.                                                                                                                                                                                                            |
-| Choosing claims     | Prefer claims that cannot be renamed or reused (`repository_id` over `repository`), and keep wildcards narrow.                                                                                                                                                                                                                                     |
-| `audiences`         | Use one specific to this Cicada, such as its URL. A platform's default audience is shared with everything else trusting the platform.                                                                                                                                                                                                              |
-| `keys`              | OpenID discovery at the issuer (the default), a `JwksUri`, or a `Static` key set for issuers Core cannot reach, like most Kubernetes clusters (`kubectl get --raw /openid/v1/jwks`). Keys served only with authentication go in as a `Static` set.                                                                                                 |
-| Credentials in URLs | The `issuer` and a `JwksUri` cannot carry credentials (`https://user:password@host/jwks`). The API refuses such an issuer with `400`, and Core refuses to start with one in its config: discovery documents and key sets are public, and nothing about an issuer is encrypted, so the credential would be stored, listed and logged in plain text. |
+| Aspect              | Rule                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| ------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Matching            | The first enabled rule whose claims **all** match decides.                                                                                                                                                                                                                                                                                                                                                                                |
+| Patterns            | `*` matches any run of characters. Nested claims use a dotted path (`kubernetes.io.namespace`). One value of a list claim has to match.                                                                                                                                                                                                                                                                                                   |
+| Choosing claims     | Prefer claims that cannot be renamed or reused (`repository_id` over `repository`), and keep wildcards narrow.                                                                                                                                                                                                                                                                                                                            |
+| `audiences`         | Use one specific to this Cicada, such as its URL. A platform's default audience is shared with everything else trusting the platform.                                                                                                                                                                                                                                                                                                     |
+| `keys`              | Where the issuer's signing keys come from: OpenID discovery at the issuer (the default), a `JwksUri`, or a `Static` key set for issuers Core cannot reach, like most Kubernetes clusters (`kubectl get --raw /openid/v1/jwks`); keys served only with authentication go in as a `Static` set too. In the config file `keys = { source = "JwksUri", params = "https://…" }`, in Terraform `keys_source` with the url or key set in `keys`. |
+| Credentials in URLs | The `issuer` and a `JwksUri` cannot carry credentials (`https://user:password@host/jwks`). The API refuses such an issuer with `400`, and Core refuses to start with one in its config: discovery documents and key sets are public, and nothing about an issuer is encrypted, so the credential would be stored, listed and logged in plain text.                                                                                        |
 
 :::warning
 A rule has to identify the workload. A pattern of only `*` matches any value, and the claims verification already fixes for every token it accepts (`iss`, `aud`, `exp`, `iat`, `nbf`, `jti`) do not tell workloads apart: on a public platform like GitHub Actions anyone can get a token for any audience. So a stored issuer's rule without claims, with a claim matching anything, or made only of those claims, is refused with `400`. Add a claim like `sub` or `repository_id`. The issuers in the config are not checked this way, so hold their rules to the same standard (one without claims never matches).
