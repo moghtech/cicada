@@ -67,37 +67,57 @@ pub async fn list_issuers() -> mogh_error::Result<Vec<TrustedIssuer>>
     .await
 }
 
-/// Refuses (400, naming what is missing) a trusted issuer rule
-/// which is not among the issuers in force, as the auth server
-/// lists them: what an onboarding key is bound to. A disabled issuer or rule counts: the
+/// The trusted issuer rule an onboarding key is bound to, among the
+/// issuers in force (as the auth server lists them): the issuer's
+/// id, as given or taken from the rule. Refuses (400, naming what
+/// is missing) a rule the given issuer does not have, a rule no
+/// issuer has, and, with no issuer given, a rule id several issuers
+/// have (the generated ids never collide; it names them, so the
+/// caller gives `issuer_id`). A disabled issuer or rule counts: the
 /// binding stands, the rule simply takes no token meanwhile.
-pub async fn ensure_rule(
-  issuer_id: &str,
+pub async fn resolve_rule(
+  issuer_id: Option<&str>,
   rule_id: &str,
-) -> mogh_error::Result<()> {
+) -> mogh_error::Result<String> {
   let issuers =
     mogh_auth_server::provider::workload::list_trusted_issuers(
       &super::CicadaAuthImpl,
     )
     .await?;
-  let Some(issuer) = issuers
-    .iter()
-    .find(|resolved| resolved.issuer.id == issuer_id)
-  else {
-    return Err(
-      anyhow!("No trusted issuer has the id {issuer_id:?}")
-        .status_code(StatusCode::BAD_REQUEST),
-    );
+  let bad_request = |message: String| {
+    anyhow!(message).status_code(StatusCode::BAD_REQUEST)
   };
-  if !issuer.issuer.rules.iter().any(|rule| rule.id == rule_id) {
-    return Err(
-      anyhow!(
+  if let Some(issuer_id) = issuer_id {
+    let issuer = issuers
+      .iter()
+      .find(|resolved| resolved.issuer.id == issuer_id)
+      .ok_or_else(|| {
+        bad_request(format!("No trusted issuer has the id {issuer_id:?}"))
+      })?;
+    if !issuer.issuer.rules.iter().any(|rule| rule.id == rule_id) {
+      return Err(bad_request(format!(
         "The trusted issuer {issuer_id:?} has no rule with the id {rule_id:?}"
-      )
-      .status_code(StatusCode::BAD_REQUEST),
-    );
+      )));
+    }
+    return Ok(issuer_id.to_string());
   }
-  Ok(())
+  let having = issuers
+    .iter()
+    .filter(|resolved| {
+      resolved.issuer.rules.iter().any(|rule| rule.id == rule_id)
+    })
+    .map(|resolved| resolved.issuer.id.as_str())
+    .collect::<Vec<_>>();
+  match having.as_slice() {
+    [] => Err(bad_request(format!(
+      "No trusted issuer has a rule with the id {rule_id:?}"
+    ))),
+    [issuer_id] => Ok(issuer_id.to_string()),
+    several => Err(bad_request(format!(
+      "The rule id {rule_id:?} is on several trusted issuers ({}): give issuer_id",
+      several.join(", ")
+    ))),
+  }
 }
 
 /// The audit target of a workload's login through the issuer with

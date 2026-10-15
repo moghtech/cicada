@@ -303,7 +303,7 @@ pub(super) async fn onboarding_tokens_suite() {
   };
   refused(
     create("onbtok-half", Some("onbtok-cluster"), None),
-    "go together",
+    "issuer_id without rule_id",
   )
   .await;
   refused(
@@ -329,6 +329,53 @@ pub(super) async fn onboarding_tokens_suite() {
     "has no rule with the id",
   )
   .await;
+
+  // The issuer may be left out: the rule names it.
+  let inferred = create("onbtok-inferred", None, Some("onbtok-apps"))
+    .resolve(&write_args(admin.clone()))
+    .await
+    .unwrap();
+  assert_eq!(inferred.created.issuer_id, "onbtok-cluster");
+  assert_eq!(inferred.created.rule_id, "onbtok-apps");
+  refused(
+    create("onbtok-no-issuer", None, Some("onbtok-nope")),
+    "No trusted issuer has a rule with the id",
+  )
+  .await;
+  // A rule id on several issuers (the api generates them, this
+  // suite writes the table): named, and takes an issuer_id.
+  ti::create_issuer(TrustedIssuer {
+    id: String::from("onbtok-twin"),
+    name: String::from("Onboarding token twin"),
+    enabled: true,
+    issuer: String::from("https://onbtok-twin.invalid"),
+    keys: TrustedIssuerKeys::Discovery {},
+    audiences: vec![String::from(AUDIENCE)],
+    max_token_age_secs: 0,
+    rules: vec![rule("onbtok-apps", "system:serviceaccount:twin:*")],
+  })
+  .await
+  .unwrap();
+  refused(
+    create("onbtok-twins", None, Some("onbtok-apps")),
+    "several trusted issuers",
+  )
+  .await;
+  let twin = create(
+    "onbtok-twin-key",
+    Some("onbtok-twin"),
+    Some("onbtok-apps"),
+  )
+  .resolve(&write_args(admin.clone()))
+  .await
+  .unwrap();
+  assert_eq!(twin.created.issuer_id, "onbtok-twin");
+  ti::delete_issuer(String::from("onbtok-twin")).await.unwrap();
+  for key in [&inferred.created.id, &twin.created.id] {
+    query::onboarding_key::delete_onboarding_key(key.0.clone())
+      .await
+      .unwrap();
+  }
   refused(
     create(
       "onbtok-no-issuer",

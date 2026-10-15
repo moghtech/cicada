@@ -28,12 +28,15 @@ use crate::{
 pub const INVALID_CHOSEN_KEY: &str = "Invalid onboarding private key: give an Ed25519 private key as PKCS#8 (PEM or base64 DER) or exactly 32 raw bytes, or leave it empty to have one generated";
 
 /// The trusted issuer rule a key is bound to, from a request's
-/// `issuer_id` / `rule_id` (trimmed): both, or neither (400 for one
-/// without the other).
+/// `rule_id` and `issuer_id` (trimmed): the rule, with the issuer
+/// when given (else it is taken from the rule, see
+/// [resolve_rule](crate::auth::trusted_issuer::resolve_rule)). An
+/// `issuer_id` without a `rule_id` is a 400: the rule names the
+/// binding.
 fn bound_rule(
   issuer_id: Option<&str>,
   rule_id: Option<&str>,
-) -> mogh_error::Result<Option<(String, String)>> {
+) -> mogh_error::Result<Option<(Option<String>, String)>> {
   let given = |value: Option<&str>| {
     value
       .map(str::trim)
@@ -42,10 +45,10 @@ fn bound_rule(
   };
   match (given(issuer_id), given(rule_id)) {
     (None, None) => Ok(None),
-    (Some(issuer_id), Some(rule_id)) => Ok(Some((issuer_id, rule_id))),
-    _ => Err(
+    (issuer_id, Some(rule_id)) => Ok(Some((issuer_id, rule_id))),
+    (Some(_), None) => Err(
       anyhow!(
-        "issuer_id and rule_id go together: the trusted issuer, and the rule of it whose tokens onboard with this key"
+        "issuer_id without rule_id: a key is bound to a rule, give rule_id (the rule's issuer is taken from it, issuer_id is optional)"
       )
       .status_code(StatusCode::BAD_REQUEST),
     ),
@@ -111,33 +114,37 @@ impl Resolve<WriteArgs> for CreateOnboardingKey {
     let name = validate_label("onboarding key", &self.name)?;
 
     // Bound to a trusted issuer rule: no key pair, the rule has to
-    // exist (400 otherwise, naming what is missing).
+    // exist (400 otherwise, naming what is missing), and names its
+    // issuer unless one is given.
     let bound =
       bound_rule(self.issuer_id.as_deref(), self.rule_id.as_deref())?;
     let chosen = self
       .private_key
       .as_deref()
       .filter(|private_key| !private_key.trim().is_empty());
-    let (private_key, public_key) = match (&bound, chosen) {
+    let (private_key, public_key, bound) = match (bound, chosen) {
       (Some(_), Some(_)) => {
         return Err(
           anyhow!(
-            "An onboarding key bound to a trusted issuer rule holds no key pair: leave private_key out, or issuer_id and rule_id"
+            "An onboarding key bound to a trusted issuer rule holds no key pair: leave private_key out, or rule_id"
           )
           .status_code(StatusCode::BAD_REQUEST),
         );
       }
       (Some((issuer_id, rule_id)), None) => {
-        crate::auth::trusted_issuer::ensure_rule(issuer_id, rule_id)
-          .await?;
-        (String::new(), None)
+        let issuer_id = crate::auth::trusted_issuer::resolve_rule(
+          issuer_id.as_deref(),
+          &rule_id,
+        )
+        .await?;
+        (String::new(), None, Some((issuer_id, rule_id)))
       }
       // A chosen key Core does not take (a short or path-looking
       // value, the all-zero key, an X25519 key from before requests
       // were signed with Ed25519) is the caller's to fix: 400.
       (None, Some(private_key)) => {
         let public_key = chosen_public_key(private_key)?;
-        (private_key.to_string(), Some(public_key))
+        (private_key.to_string(), Some(public_key), None)
       }
       (None, None) => {
         let private_key = format!("O_{}_O", random_string(28));
@@ -148,7 +155,7 @@ impl Resolve<WriteArgs> for CreateOnboardingKey {
         .context("Failed to derive the onboarding public key")?
         .public
         .into_inner();
-        (private_key, Some(public_key))
+        (private_key, Some(public_key), None)
       }
     };
     let (issuer_id, rule_id) = bound.unzip();
@@ -215,8 +222,9 @@ impl Resolve<WriteArgs> for UpdateOnboardingKey {
       client.can_mint_credentials()?;
       args.require_recent_login()?;
       // A key is what it was created as: a key pair takes a public
-      // key, a key bound to a rule another rule (both parts given,
-      // or the one kept), which has to exist.
+      // key, a key bound to a rule another rule, which has to
+      // exist: the rule given (its issuer given too, or taken from
+      // it), or the rule kept and another issuer given.
       let current =
         query::onboarding_key::get_onboarding_key(&self.id.0).await?;
       let bound = current.public_key.is_empty();
@@ -231,28 +239,33 @@ impl Resolve<WriteArgs> for UpdateOnboardingKey {
       if !bound && rebinding {
         return Err(
           anyhow!(
-            "This onboarding key is a key pair: issuer_id and rule_id are for a key created bound to a trusted issuer rule"
+            "This onboarding key is a key pair: rule_id (and issuer_id) are for a key created bound to a trusted issuer rule"
           )
           .status_code(StatusCode::BAD_REQUEST),
         );
       }
       if rebinding {
-        let issuer_id = self
-          .issuer_id
-          .as_deref()
-          .map(str::trim)
-          .filter(|value| !value.is_empty())
-          .unwrap_or(&current.issuer_id)
-          .to_string();
-        let rule_id = self
-          .rule_id
-          .as_deref()
-          .map(str::trim)
-          .filter(|value| !value.is_empty())
-          .unwrap_or(&current.rule_id)
-          .to_string();
-        crate::auth::trusted_issuer::ensure_rule(
-          &issuer_id, &rule_id,
+        let given = |value: &Option<String>| {
+          value
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+        };
+        let rule_given = given(&self.rule_id);
+        let rule_id = rule_given
+          .clone()
+          .unwrap_or_else(|| current.rule_id.clone());
+        // With a rule given and no issuer, the rule's issuer: the
+        // key may move to a rule of another issuer.
+        let issuer_id = match (given(&self.issuer_id), rule_given) {
+          (Some(issuer_id), _) => Some(issuer_id),
+          (None, None) => Some(current.issuer_id.clone()),
+          (None, Some(_)) => None,
+        };
+        let issuer_id = crate::auth::trusted_issuer::resolve_rule(
+          issuer_id.as_deref(),
+          &rule_id,
         )
         .await?;
         self.issuer_id = Some(issuer_id);

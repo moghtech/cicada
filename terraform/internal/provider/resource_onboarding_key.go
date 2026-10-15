@@ -5,6 +5,8 @@ import (
 	"encoding/base64"
 	"errors"
 	"strings"
+
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
@@ -214,20 +216,20 @@ func (r *onboardingKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 				Validators: []validator.Int64{deleteAfterDisconnect{}},
 			},
 			"issuer_id": schema.StringAttribute{
-				MarkdownDescription: "Bind the key to a trusted issuer rule instead of a key pair: the id of the trusted issuer " +
-					"(`cicada_trusted_issuer.<name>.id`, or the `id` of one in the Core config), with `rule_id`. Devices then onboard by presenting " +
-					"a platform token the rule accepts, a Kubernetes service account token say (`CICADA_ONBOARDING_TOKEN=file:<projected token>`), " +
-					"and `private_key` and `public_key` stay empty. One key per rule (`409`). Both of `issuer_id` and `rule_id` or neither; " +
-					"a key is a key pair or bound to a rule for good, so adding or removing them replaces the key.",
+				MarkdownDescription: "With `rule_id`: the id of the trusted issuer the rule belongs to (`cicada_trusted_issuer.<name>.id`). " +
+					"Optional: left out, Core takes it from the rule (rule ids are generated, so one is on a single issuer) and it is " +
+					"read back. An `issuer_id` without a `rule_id` is refused at plan time. Empty for a key pair.",
 				Optional:      true,
 				Computed:      true,
-				Default:       stringdefault.StaticString(""),
 				Validators:    []validator.String{noSurroundingSpace},
-				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplaceIf(credentialKindChanges, "the key's kind changes", "the key's kind changes")},
+				PlanModifiers: []planmodifier.String{inferredIssuer{}},
 			},
 			"rule_id": schema.StringAttribute{
-				MarkdownDescription: "The id of the rule of `issuer_id` the token has to match (`cicada_trusted_issuer.<name>.rules[i].id`, " +
-					"or a Core config rule's `id`), see there.",
+				MarkdownDescription: "Bind the key to a trusted issuer rule instead of a key pair: the id of the rule " +
+					"(`cicada_trusted_issuer.<name>.rules[i].id`). Devices then onboard by presenting a platform token the rule accepts, " +
+					"a Kubernetes service account token say (`CICADA_ONBOARDING_TOKEN=file:<projected token>`), and `private_key` and " +
+					"`public_key` stay empty. One key per rule (`409`). A key is a key pair or bound to a rule for good, so adding or " +
+					"removing the rule replaces the key; a bound key moves to another rule in place.",
 				Optional:      true,
 				Computed:      true,
 				Default:       stringdefault.StaticString(""),
@@ -241,9 +243,9 @@ func (r *onboardingKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 }
 
 // credentialKindChanges is when a key pair would become a key bound to
-// a trusted issuer rule or the other way round (an `issuer_id` /
-// `rule_id` set where none was, or cleared), which Core refuses on an
-// update: the key is replaced instead.
+// a trusted issuer rule or the other way round (a `rule_id` set where
+// none was, or cleared), which Core refuses on an update: the key is
+// replaced instead.
 func credentialKindChanges(_ context.Context, req planmodifier.StringRequest, res *stringplanmodifier.RequiresReplaceIfFuncResponse) {
 	if req.StateValue.IsNull() {
 		return
@@ -257,28 +259,68 @@ func credentialKindChanges(_ context.Context, req planmodifier.StringRequest, re
 	res.RequiresReplace = (req.StateValue.ValueString() != "") != planned
 }
 
+// inferredIssuer plans `issuer_id` when it is not configured: empty for
+// a key pair (no `rule_id`), and for a bound key the rule's issuer as
+// Core answers it, kept from the state while the rule stays the same.
+type inferredIssuer struct{}
+
+func (inferredIssuer) Description(context.Context) string {
+	return "The rule's issuer, taken from the rule when not configured."
+}
+
+func (m inferredIssuer) MarkdownDescription(ctx context.Context) string {
+	return m.Description(ctx)
+}
+
+func (inferredIssuer) PlanModifyString(ctx context.Context, req planmodifier.StringRequest, res *planmodifier.StringResponse) {
+	if !req.ConfigValue.IsNull() {
+		return
+	}
+	var planRule, stateRule types.String
+	res.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("rule_id"), &planRule)...)
+	if !req.StateValue.IsNull() {
+		res.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root("rule_id"), &stateRule)...)
+	}
+	if res.Diagnostics.HasError() {
+		return
+	}
+	if !planRule.IsUnknown() && planRule.ValueString() == "" {
+		res.PlanValue = types.StringValue("")
+		return
+	}
+	// The same rule as the state's: the same issuer.
+	if !req.StateValue.IsNull() && req.StateValue.ValueString() != "" &&
+		!planRule.IsUnknown() && planRule.ValueString() == stateRule.ValueString() {
+		res.PlanValue = req.StateValue
+		return
+	}
+	res.PlanValue = types.StringUnknown()
+}
+
 // boundRule is the trusted issuer rule a plan (or config) binds the key
-// to, or nothing for a key pair: both of `issuer_id` and `rule_id` or
-// neither, and no `private_key` with them. Values are sent as given
-// (surrounding space is refused at plan time, as for `name`), so the
-// state Core answers with is the plan's.
+// to, or nothing for a key pair: `rule_id`, with `issuer_id` when given
+// (else empty, and Core takes the rule's issuer), and no `private_key`
+// with them. Values are sent as given (surrounding space is refused at
+// plan time, as for `name`), so the state Core answers with is the
+// plan's.
 func boundRule(issuerId, ruleId, privateKey types.String, diags *diag.Diagnostics) (string, string, bool) {
 	issuer, rule := issuerId.ValueString(), ruleId.ValueString()
-	// Unknown (an issuer created in the same apply) counts as set.
+	// Unknown (an issuer or rule created in the same apply, an issuer
+	// Core infers) counts as set.
 	issuerSet, ruleSet := issuerId.IsUnknown() || issuer != "", ruleId.IsUnknown() || rule != ""
-	if issuerSet != ruleSet {
-		diags.AddError("Invalid onboarding key", "`issuer_id` and `rule_id` go together: the trusted issuer, and the rule of it whose tokens onboard with this key.")
+	if issuerSet && !ruleSet {
+		diags.AddError("Invalid onboarding key", "`issuer_id` without `rule_id`: a key is bound to a rule, give `rule_id` (its issuer is taken from it, `issuer_id` is optional).")
 		return "", "", false
 	}
 	// A plan's `private_key` is unknown when it is computed (left out,
 	// Core would generate it), no key given; an unknown configured one
 	// is refused by Core at apply time instead.
 	privateKeyGiven := !privateKey.IsNull() && !privateKey.IsUnknown() && strings.TrimSpace(privateKey.ValueString()) != ""
-	if issuerSet && privateKeyGiven {
-		diags.AddError("Invalid onboarding key", "A key bound to a trusted issuer rule holds no key pair: leave `private_key` out, or `issuer_id` and `rule_id`.")
+	if ruleSet && privateKeyGiven {
+		diags.AddError("Invalid onboarding key", "A key bound to a trusted issuer rule holds no key pair: leave `private_key` out, or `rule_id`.")
 		return "", "", false
 	}
-	return issuer, rule, issuerSet
+	return issuer, rule, ruleSet
 }
 
 // ValidateConfig refuses a half bound key, or one with a key pair and a
@@ -310,8 +352,11 @@ func (r *onboardingKeyResource) Create(ctx context.Context, req resource.CreateR
 		"device_delete_after_disconnect_secs": plan.DeviceDeleteAfterDisconnectSecs.ValueInt64(),
 	}
 	if issuerId, ruleId, bound := boundRule(plan.IssuerId, plan.RuleId, plan.PrivateKey, &res.Diagnostics); bound {
-		body["issuer_id"] = issuerId
 		body["rule_id"] = ruleId
+		// Left out, Core takes the rule's issuer.
+		if issuerId != "" {
+			body["issuer_id"] = issuerId
+		}
 		delete(body, "private_key")
 	}
 	if res.Diagnostics.HasError() {
@@ -357,13 +402,15 @@ func (r *onboardingKeyResource) Update(ctx context.Context, req resource.UpdateR
 		"device_key_max_age_secs":             plan.DeviceKeyMaxAgeSecs.ValueInt64(),
 		"device_delete_after_disconnect_secs": plan.DeviceDeleteAfterDisconnectSecs.ValueInt64(),
 	}
-	// A bound key moved to another rule: sent only when it changed
-	// (Core refuses them on a key pair, and a kind change replaces
-	// the key, see credentialKindChanges).
+	// A bound key moved to another rule (or issuer): sent only when it
+	// changed (Core refuses them on a key pair, and a kind change
+	// replaces the key, see credentialKindChanges).
 	if issuerId, ruleId, bound := boundRule(plan.IssuerId, plan.RuleId, plan.PrivateKey, &res.Diagnostics); bound &&
-		(issuerId != state.IssuerId.ValueString() || ruleId != state.RuleId.ValueString()) {
-		body["issuer_id"] = issuerId
+		(ruleId != state.RuleId.ValueString() || (issuerId != "" && issuerId != state.IssuerId.ValueString())) {
 		body["rule_id"] = ruleId
+		if issuerId != "" {
+			body["issuer_id"] = issuerId
+		}
 	}
 	if res.Diagnostics.HasError() {
 		return

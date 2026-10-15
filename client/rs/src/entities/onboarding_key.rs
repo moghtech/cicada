@@ -17,9 +17,9 @@ pub struct OnboardingKeyRecord {
   /// presented with a platform token instead.
   pub public_key: String,
   /// For a key bound to a trusted issuer rule: the id of the
-  /// trusted issuer (the Core config's, or a stored issuer's) whose
-  /// rule `rule_id` a platform token has to be verified by and
-  /// match to onboard with this key. Empty for a key pair.
+  /// trusted issuer whose rule `rule_id` a platform token has to be
+  /// verified by and match to onboard with this key. Empty for a
+  /// key pair.
   #[serde(default)]
   pub issuer_id: String,
   /// The id of the rule of `issuer_id`, see there. Empty for a key

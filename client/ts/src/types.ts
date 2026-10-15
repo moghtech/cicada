@@ -1105,9 +1105,9 @@ export interface OnboardingKeyRecord {
 	public_key: string;
 	/**
 	 * For a key bound to a trusted issuer rule: the id of the
-	 * trusted issuer (the Core config's, or a stored issuer's) whose
-	 * rule `rule_id` a platform token has to be verified by and
-	 * match to onboard with this key. Empty for a key pair.
+	 * trusted issuer whose rule `rule_id` a platform token has to be
+	 * verified by and match to onboard with this key. Empty for a
+	 * key pair.
 	 */
 	issuer_id?: string;
 	/**
@@ -1717,9 +1717,8 @@ export interface ExternalLoginRecord {
  */
 export interface UserWorkload {
 	/**
-	 * The auth id of the trusted issuer the rule belongs to: a
-	 * stored one's (see the auth api's `ListTrustedIssuers`), or the
-	 * `id` of one from the Core config (`trusted_issuers`).
+	 * The auth id of the trusted issuer the rule belongs to (see the
+	 * auth api's `ListTrustedIssuers`).
 	 */
 	issuer_id: string;
 	/** The id of the rule within the issuer. */
@@ -4193,18 +4192,21 @@ export interface CreateOnboardingKey {
 	 */
 	device_delete_after_disconnect_secs?: U64;
 	/**
+	 * With `rule_id`: the id of the trusted issuer the rule belongs
+	 * to. Optional: left out, it is taken from the rule (rule ids are
+	 * generated, so one is on a single issuer; the response carries
+	 * it). An `issuer_id` without a `rule_id` is a 400.
+	 */
+	issuer_id?: string;
+	/**
 	 * Bind the key to a trusted issuer rule instead of a key pair:
-	 * the id of the trusted issuer (the Core config's, or a stored
-	 * one's) and, in `rule_id`, of the rule of it. Devices then
+	 * the id of the rule (`issuer_id` optional). Devices then
 	 * onboard by presenting a platform token the rule accepts (a
 	 * Kubernetes service account token, say) as `Authorization:
 	 * Bearer` with `X-API-TYPE: OnboardingKey`, and the response
-	 * carries no private key. Both of `issuer_id` and `rule_id` or
-	 * neither (400), the rule has to exist (400), one key per rule
-	 * (409), and no `private_key` with them (400).
+	 * carries no private key. The rule has to exist (400), one key
+	 * per rule (409), and no `private_key` with it (400).
 	 */
-	issuer_id?: string;
-	/** The id of the rule of `issuer_id`, see there. */
 	rule_id?: string;
 	/**
 	 * Devices which onboard using this key will automatically
@@ -8798,13 +8800,18 @@ export interface UpdateOnboardingKey {
 	 */
 	device_delete_after_disconnect_secs?: U64;
 	/**
-	 * For a key bound to a trusted issuer rule: bind it to another
-	 * issuer (and / or `rule_id`), which has to exist (400). Refused
-	 * on a key pair (400). Like a new public key, needs a recent
-	 * login from a session.
+	 * For a key bound to a trusted issuer rule: the issuer of the
+	 * rule it moves to (optional with `rule_id`, which names its
+	 * issuer), or another issuer holding the rule kept. Has to exist
+	 * (400). Refused on a key pair (400). Like a new public key,
+	 * needs a recent login from a session.
 	 */
 	issuer_id?: string;
-	/** The rule of `issuer_id` (or of the issuer kept), see there. */
+	/**
+	 * For a key bound to a trusted issuer rule: the rule it moves
+	 * to, which has to exist (400); its issuer is taken from it
+	 * unless `issuer_id` is given. Refused on a key pair (400).
+	 */
 	rule_id?: string;
 }
 

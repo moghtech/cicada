@@ -78,7 +78,7 @@ Set the environment in the compose file. Every variable here is also a field of 
 | Variable                                               | Meaning                                                                                                                                                                                                                                                                                                                    |
 | ------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `CICADA_CORE_ADDRESS`                                  | Core's address, reachable from the device. `CICADA_ADDRESS` is an accepted alias, matching the clients and the [Terraform provider](../ecosystem/terraform.md); when both are set the canonical one wins and Periphery warns.                                                                                              |
-| `CICADA_ONBOARDING_KEY`                                | The [onboarding key](#onboard-with-an-onboarding-key). To keep it out of the compose file, point `CICADA_ONBOARDING_KEY_FILE` at a path instead, which pairs naturally with docker secrets or a mounted Kubernetes secret.                                                                                                       |
+| `CICADA_ONBOARDING_KEY`                                | The [onboarding key](#onboard-with-an-onboarding-key). To keep it out of the compose file, point `CICADA_ONBOARDING_KEY_FILE` at a path instead, which pairs naturally with docker secrets or a mounted Kubernetes secret.                                                                                                 |
 | `CICADA_ONBOARDING_TOKEN`                              | A platform token to onboard with instead of an onboarding key, see [Onboard with a platform token](#onboard-with-a-platform-token): the token itself, or `file:<path>` to read it at every onboarding (a projected token the kubelet rotates); `CICADA_ONBOARDING_TOKEN_FILE` names the file the same way. One of the two. |
 | `CICADA_DEVICE_NAME`                                   | The device's name, unique.                                                                                                                                                                                                                                                                                                 |
 | `CICADA_FILESYSTEMS`                                   | The filesystem [mount specs](../mounts.md), separated by `;` or newlines.                                                                                                                                                                                                                                                  |
@@ -115,7 +115,7 @@ sequenceDiagram
     C-->>P: initial full sync, afterwards pushes changes
 ```
 
-### Core address and signature auth {#cores-address}
+### Core address and signature auth {#core-address}
 
 Periphery signs each request specifically for the Core address (`CICADA_CORE_ADDRESS`), while Core accepts a request only for valid addresses. Make sure the address matches the Core configuration `host` (`CICADA_HOST`), or one of its `extra_hosts` (`CICADA_EXTRA_HOSTS`) in order to authenticate. See [signed request hosts](./advanced.mdx#signed-request-hosts) for more information.
 
@@ -189,20 +189,19 @@ resource "cicada_trusted_issuer" "cluster" {
 }
 ```
 
-2. Create the onboarding key bound to the rule. Choose credential _Trusted issuer rule_, picking the issuer and rule by name. Set the groups the devices get, and set **delete devices after disconnect** since new pods will continuously onboard as new devices.
+2. Create the onboarding key bound to the rule. Choose credential _Trusted issuer rule_, selecting the rule which was created in step 1. Add groups to the key for device access, and set **delete devices after disconnect** since new pods will continuously onboard as new devices.
 
 ```hcl title="main.tf"
 resource "cicada_onboarding_key" "pods" {
   name      = "periphery-pods"
   groups    = ["app-servers"]
-  issuer_id = cicada_trusted_issuer.cluster.id
-  rule_id   = cicada_trusted_issuer.cluster.rules[0].id
+  rule_id = cicada_trusted_issuer.cluster.rules[0].id
   # Delete the device of a pod that has been gone 15 minutes.
   device_delete_after_disconnect_secs = 15 * 60
 }
 ```
 
-3. Give the pod a projected token for Cicada's audience, and point Periphery at it: `file:` reads it at every onboarding, since the kubelet rotates it. One device per pod – this names the device after the pod.
+3. Give the pod a projected token for Cicada's audience, and point Periphery at it: `file:` reads it at every onboarding, since the kubelet rotates it. The device will be named after the pod.
 
 ```yaml title="periphery.yaml"
 spec:
@@ -237,15 +236,14 @@ spec:
 <details>
 <summary>More details</summary>
 
-- The token is verified the same as a workload [token exchange](./authentication.mdx#trusted-issuers), which checks the issuer's keys, audience, and age. Then it is matched to the issuer's rules in order, only among the rules an enabled onboarding key is bound to.
-  - A token no bound rule accepts is refused with `400`, counting against the exchange rate limit of the ip
-  - With no key bound at all, `401` before any issuer is asked
-  - A key disabled or expired with `401`
-  - A request from outside the key's source IPs with `403`
+- The token is validated against the issuer and matched to a rule via claims, just like [workload token exchange](./authentication.mdx#rule-matching). It will only match to rules which are bound to an enabled onboarding key.
+  - A token which does not match to a rule is refused with `400`, counting against the exchange rate limit of the ip
+  - A disabled or expired issuer, rule, or onboarding key is refused with `401`
+  - A request from outside the key's source IP ranges is refused with `403`
   - Periphery retries a refused token with the same backoff as a refused key, reading the key file again each time in case it is rotated.
-- One onboarding key per rule, and a key is what it was created as: a key pair never becomes a bound key or the other way round, while a bound key can move to another rule (a change which, like a new public key, needs a recent login from a session). A disabled or expired key still claims its rule: tokens matching it are refused (`401`) rather than taken by a later rule another key is bound to.
-- The device is created exactly as a regular onboarding key: the key's groups, source IPs (unless the device declares its own), key max age and delete after disconnect window apply, whatever the request asks. The [audit log](../audit-logs.md) records the `CreateDevice` with the onboarding key as its actor, and Core's log line names the token's subject.
-- The token proves who is making the request, but only once. Afterwards the device authenticates with its own key, and the token is read again only when Core does not know the device (a pod recreated without its key volume, a device deleted). Keep the projected token short lived and the rule narrow: `sub` is `system:serviceaccount:<namespace>:<name>`, and the nested claims are addressed with dots (`kubernetes.io.namespace`).
+- Only one onboarding key is allowed per rule. A disabled or expired key still claims the rule and trying to create another onboarding key with the same rule will be refused.
+- The device is created exactly as when using a regular onboarding key. The key's groups, source IPs, key max age, and delete after disconnect window apply. The [audit log](../audit-logs.md) records `CreateDevice` with the onboarding key as its actor.
+- Afterward onboarding, the device authenticates with its own key. The token is tried again only when Core does not recognize the device anymore (a pod recreated without its key volume, a device deleted), and this is to complete another onboarding registration. Keep the projected token short lived and the rule narrow: `sub` is `system:serviceaccount:<namespace>:<name>`, and the nested claims are addressed with dots (`kubernetes.io.namespace`).
 - Core never asks the cluster: a static key set has to be updated when the cluster rotates its signing keys (discovery works when the cluster's issuer URL is reachable from Core). Any trusted issuer works the same way, a CI platform's tokens included, and applications using the [direct loader](../application-loader.md) onboard with `CICADA_ONBOARDING_TOKEN` too.
 
 </details>
@@ -333,7 +331,7 @@ Devices are managed on the UI's Devices page. Disabling one instantly cuts off a
 | `403`, device disabled   | An admin disabled it                                                                                                                                                   | Logs the reason and retries with backoff, re-enabling it in the UI brings it back     |
 | `403`, key expired       | The key passed its [max age](#key-expiry)                                                                                                                              | Needs a [recovery key](#recovery-keys), or the key max age changed on the device page |
 | `401`, timestamp refused | The device's clock sync is outside of [the request tolerance](./advanced.mdx#signed-request-timestamps) (a second by default) and needs to be synced with Core's clock | Logs that the clocks differ, retries with backoff                                     |
-| `401`, host refused      | Core is not configured with the [address](#cores-address) the device uses                                                                                              | Logs it, retries with backoff, never onboards                                         |
+| `401`, host refused      | Core is not configured with the [address](#core-address) the device uses                                                                                               | Logs it, retries with backoff, never onboards                                         |
 
 Core refuses a timestamp or host before it looks at the key, so nothing is registered and no recovery key is used up.
 
