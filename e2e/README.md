@@ -4,24 +4,27 @@ Cicada against live dependencies: a throwaway Core on a fresh database, Peripher
 
 | Module | Covers | Needs |
 |---|---|---|
-| `kubernetes` (`native`, `vault`) | Secret and ConfigMap mounts, rollout hooks, token onboarding, ephemeral devices, Periphery as a pod; External Secrets Operator and the CSI driver against the Vault API | docker, kubectl, internet for the images and charts |
-| `vault_api` | The Vault API dialect with the OpenBao CLI | docker |
-| `terraform` | The provider through OpenTofu in docker | docker, go |
-| `periphery` | Mounts, hooks, rotation and the loader on a plain host | nothing beyond Postgres |
+| `kubernetes` (`native`) | Kubernetes Secret and ConfigMap mounts with `rollout=` hooks from a Periphery on the host; onboarding with a service account token and ephemeral devices; Periphery as a pod from a locally built image | docker, kubectl, internet for the k3s and base images |
+| `kubernetes` (`vault`) | External Secrets Operator and the Secrets Store CSI driver reading the Vault API with the Kubernetes auth login | docker, kubectl, helm, internet for the charts and their images |
+| `vault_api` | The Vault API dialect with OpenBao as a mapping's upstream and the `bao` CLI as a client: mappings, derived versions, `cas`, LIST, the hop guard | docker |
+| `terraform` | The provider built from the tree, through OpenTofu in docker: apply, clean re-plan, drift, a configuration change, destroy | docker, go |
+| `periphery` | Env file, secret directory and tmpfs mounts, `exec=` and `http=` hooks, key rotation, the clearing shutdown, on a plain host | nothing beyond Postgres |
 
-Every test is `#[ignore]` and returns unless `CICADA_E2E` is set, so `cargo test --workspace` never touches a container or a database. Postgres is the one the database tests use (`DATABASE_URL`); each module creates and drops a database of its own.
+Every test is `#[ignore]` and returns unless `CICADA_E2E` is set, so `cargo test --workspace` never touches a container or a database. Postgres is the one the database tests use (`DATABASE_URL`, the dev compose's by default); each module creates and drops a database of its own. The binaries under test are built by the suite (`cargo build -p cicada_core -p cicada_periphery`, and `go build` of the provider).
 
 ```sh
-# one module, or one test of it
+# everything, one module, or one test of it
+CICADA_E2E=1 cargo test -p cicada_e2e -- --ignored --test-threads=1
 CICADA_E2E=1 cargo test -p cicada_e2e --test kubernetes -- --ignored --test-threads=1
-CICADA_E2E=1 cargo test -p cicada_e2e --test kubernetes -- --ignored --test-threads=1 native::token
+CICADA_E2E=1 cargo test -p cicada_e2e --test kubernetes -- --ignored --test-threads=1 --nocapture native::token
 ```
 
 Conventions:
 
-- A module brings its dependencies up and tears them down whatever the test did (the harness types do it on drop); scratch files stay under `target/e2e/<module>` for a look afterwards.
-- Checks are reported as they are made (`PASS` / `FAIL` lines) and failed together at the end, so one failed check never hides the rest.
+- A module brings its dependencies up and tears them down whatever the test did (the harness types do it on drop); scratch files stay under `target/e2e/<module>` for a look afterwards (`core.log`, each Periphery's `periphery.log`, the kubeconfig), and are cleared when the module's next run starts.
+- Checks are reported as they are made (`PASS` / `FAIL` lines, with `--nocapture`) and failed together at the end, so one failed check never hides the rest.
 - A long wait, like the ten minute window of an ephemeral device, starts its clock at the beginning of the module and is asserted at the end: a module's wall time is its longest wait, not the sum.
-- Names (databases, containers, devices, ports) carry the module's name, so a module's leftovers never collide with another's.
-
-Status: the harness and the modules are stubs (`todo!`) with the checks they will make in their doc comments, ported from the scratchpad recipes the memory notes describe.
+- Names (databases, containers, devices, ports) carry the module's name, so a module's leftovers never collide with another's. Each Kubernetes test brings up its own k3s, so the images its consumers need are pulled again per test.
+- A Core that containers must reach (pods, the OpenBao container running the CLI) binds every interface and takes the docker bridge gateway as an extra host; the others bind the loopback.
+- The k3s API is published on a port docker picks, and its root mount is made shared so CSI drivers can run in it. The Periphery pod image is `debian:trixie-slim` with the host-built debug binary copied in, so a host whose glibc is newer than trixie's needs the binary built against an older glibc (or a musl target) for the in-cluster test.
+- A harness killed outright (not a panic, which tears down) still takes its Core and Periphery processes with it: they get SIGTERM when the test's thread is gone.

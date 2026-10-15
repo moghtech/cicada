@@ -2,27 +2,32 @@
 //! on a config the module writes, its key and mounts under the
 //! module's scratch directory, its log captured, stopped with
 //! SIGTERM when dropped (a clean stop: the mounts' shutdown path).
-//!
-//! TODO(e2e): port from the scratchpad recipes: `core_address`,
-//! `device_name`, `private_key = "file:..."`, one of `onboarding_key`
-//! (from `CreateOnboardingKey`'s answer, `CICADA_ONBOARDING_KEY_FILE`
-//! works too) or `onboarding_token = "file:..."` (a cluster-minted
-//! service account token), `default_mount_root`, `ready_marker`,
-//! `environments` / `filesystems` / `hooks` specs, the `kubernetes_*`
-//! settings for a cluster, `logging.ansi = false`. Readiness is the
-//! ready marker; the log is grepped for the lines the docs promise.
 
-use std::path::PathBuf;
+use std::{
+  path::PathBuf,
+  process::{Child, Command, Stdio},
+  time::Duration,
+};
 
-use mogh_error::anyhow;
+use mogh_error::anyhow::{self, Context as _};
+
+use crate::process;
 
 /// How a module wants its Periphery.
 pub struct PeripheryOptions {
-  /// Names the device, its scratch subdirectory and its log.
+  /// Names the device by default, and its scratch subdirectory.
   pub name: String,
-  /// The config file's contents, as written (the harness adds the
-  /// paths it owns: key, mount root, ready marker, logging).
+  /// The module's scratch directory, see [crate::scratch].
+  pub scratch: PathBuf,
+  /// Core's address, as this Periphery reaches it.
+  pub core_address: String,
+  /// The onboarding credential's config lines (`onboarding_key =
+  /// ...` or `onboarding_token = "file:..."`), and the mounts and
+  /// hooks: appended to the config the harness writes (the key file,
+  /// mount root, ready marker and logging are the harness's).
   pub config: String,
+  /// Extra environment variables (`CICADA_ONBOARDING_KEY_FILE`, say).
+  pub env: Vec<(String, String)>,
 }
 
 /// A running Periphery, stopped when dropped.
@@ -30,18 +35,76 @@ pub struct Periphery {
   pub name: String,
   /// Where the config, key, mounts, ready marker and log are.
   pub scratch: PathBuf,
+  child: Child,
 }
 
 impl Periphery {
+  /// Starts the process. The device key file is kept across starts
+  /// of the same `name` in one run (a pod coming back with its
+  /// volume); the ready marker is removed first, so readiness is
+  /// this start's.
   pub fn start(
-    _options: PeripheryOptions,
+    options: PeripheryOptions,
   ) -> anyhow::Result<Periphery> {
-    todo!("start cperiphery on the config: see the module docs")
+    let scratch = options.scratch.join(&options.name);
+    for dir in ["keys", "root"] {
+      std::fs::create_dir_all(scratch.join(dir))?;
+    }
+    let ready = scratch.join("ready");
+    let _ = std::fs::remove_file(&ready);
+    let config = format!(
+      "core_address = {:?}\ndevice_name = {:?}\nprivate_key = {:?}\ndefault_mount_root = {:?}\nready_marker = {:?}\nlogging.ansi = false\n{}",
+      options.core_address,
+      options.name,
+      format!(
+        "file:{}",
+        scratch.join("keys/cperiphery.key").display()
+      ),
+      scratch.join("root").display().to_string(),
+      ready.display().to_string(),
+      options.config,
+    );
+    let config_path = scratch.join("periphery.config.toml");
+    std::fs::write(&config_path, config)?;
+    let log = std::fs::OpenOptions::new()
+      .create(true)
+      .append(true)
+      .open(scratch.join("periphery.log"))?;
+    let mut command = Command::new(crate::binary("cperiphery"));
+    // Nothing of this shell's Cicada configuration reaches it.
+    command.env_clear();
+    command.envs(
+      std::env::vars().filter(|(k, _)| !k.starts_with("CICADA_")),
+    );
+    command
+      .env("CICADA_CONFIG_PATH", &config_path)
+      .env("CICADA_LOGGING_ANSI", "false")
+      .envs(options.env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+      .stdout(Stdio::from(log.try_clone()?))
+      .stderr(Stdio::from(log))
+      .stdin(Stdio::null());
+    process::die_with_parent(&mut command);
+    let child = command.spawn().with_context(|| {
+      format!("Failed to start cperiphery {}", options.name)
+    })?;
+    Ok(Periphery {
+      name: options.name,
+      scratch,
+      child,
+    })
   }
 
   /// Whether every mount completed its first sync.
   pub fn ready(&self) -> bool {
     self.scratch.join("ready").exists()
+  }
+
+  /// Waits for the ready marker, for `timeout` at most.
+  pub fn wait_ready(&self, timeout: Duration) -> bool {
+    crate::wait::until(timeout, Duration::from_millis(200), || {
+      self.ready().then_some(())
+    })
+    .is_some()
   }
 
   /// The log so far.
@@ -50,9 +113,55 @@ impl Periphery {
       .unwrap_or_default()
   }
 
-  /// Stops the process (SIGTERM) and waits for it: what drop does,
-  /// for a module which stops a Periphery mid-way (a pod going away).
-  pub fn stop(self) {
-    drop(self);
+  /// The log lines at ERROR level, but those matching `except`.
+  pub fn error_lines(&self, except: &[&str]) -> Vec<String> {
+    self
+      .log()
+      .lines()
+      .filter(|line| line.contains(" ERROR "))
+      .filter(|line| !except.iter().any(|text| line.contains(text)))
+      .map(String::from)
+      .collect()
+  }
+
+  /// The files under the mount root, relative to it.
+  pub fn mounted_files(&self) -> Vec<String> {
+    fn walk(
+      dir: &std::path::Path,
+      root: &std::path::Path,
+      out: &mut Vec<String>,
+    ) {
+      let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+      };
+      for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+          walk(&path, root, out);
+        } else if let Ok(rel) = path.strip_prefix(root) {
+          out.push(rel.display().to_string());
+        }
+      }
+    }
+    let root = self.scratch.join("root");
+    let mut files = Vec::new();
+    walk(&root, &root, &mut files);
+    files.sort();
+    files
+  }
+
+  /// Stops the process (SIGTERM, then a kill after 30 s) and waits
+  /// for it: what drop does, for a module which stops a Periphery
+  /// mid-way (a pod going away).
+  pub fn stop(mut self) {
+    process::stop(&mut self.child, Duration::from_secs(30));
+  }
+}
+
+impl Drop for Periphery {
+  fn drop(&mut self) {
+    if self.child.try_wait().ok().flatten().is_none() {
+      process::stop(&mut self.child, Duration::from_secs(30));
+    }
   }
 }

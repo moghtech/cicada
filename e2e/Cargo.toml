@@ -9,4 +9,10 @@ publish = false
 
 [dependencies]
 cicada_client = { workspace = true, features = ["sync"] }
+libc.workspace = true
 mogh_error.workspace = true
+mogh_resolver.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+tokio.workspace = true

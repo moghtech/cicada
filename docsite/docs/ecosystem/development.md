@@ -139,6 +139,7 @@ There is a suite per part of the project.
 | Application loader: unit tests and doctests | `cargo test -p cicada_loader --all-targets && cargo test -p cicada_loader --doc` | Nothing |
 | Web UI: types, formatting, and the vitest suite | `cd ui && npm run typecheck && npm run format:check && npx vitest --run` | `npm install` in `ui/` |
 | Terraform provider | `cd terraform && go vet ./... && go test ./...` | Go |
+| End to end: Core, Periphery, the Vault API, the Terraform provider and the Kubernetes integrations against live dependencies | `CICADA_E2E=1 cargo test -p cicada_e2e -- --ignored --test-threads=1` (`run e2e`; one module with `--test kubernetes`, see `e2e/README.md`) | A live Postgres, docker; kubectl and helm for the Kubernetes module, Go for the Terraform module; internet for the images and charts |
 
 Core's database tests are one big `#[sqlx::test]` called `full_db_suite`, running its ~115 suites in sequence against a scratch database, so **suite order is a contract**: new coverage appends to the end of the suite it belongs to rather than slotting into the middle. Never run **two `full_db_suite`s at once** against the same Postgres, since they compete for the connection pool and flake with `PoolTimedOut`.
 

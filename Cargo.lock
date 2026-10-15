@@ -720,7 +720,13 @@ name = "cicada_e2e"
 version = "0.0.0"
 dependencies = [
  "cicada_client",
+ "libc",
  "mogh_error",
+ "mogh_resolver",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tokio",
 ]
 
 [[package]]

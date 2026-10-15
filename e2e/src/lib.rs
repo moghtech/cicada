@@ -16,6 +16,8 @@
 //! its clock at the beginning of the module and is asserted at the
 //! end, so a module's wall time is its longest wait, not the sum.
 
+use std::sync::OnceLock;
+
 pub mod core;
 pub mod docker;
 pub mod gate;
@@ -39,4 +41,32 @@ pub fn scratch(module: &str) -> std::path::PathBuf {
   let dir = repo_root().join("target").join("e2e").join(module);
   std::fs::create_dir_all(&dir).expect("the scratch directory");
   dir
+}
+
+/// A freshly built debug binary of the workspace (`ccore`,
+/// `cperiphery`), see [ensure_built].
+pub fn binary(name: &str) -> std::path::PathBuf {
+  let target = std::env::var_os("CARGO_TARGET_DIR")
+    .map(std::path::PathBuf::from)
+    .unwrap_or_else(|| repo_root().join("target"));
+  target.join("debug").join(name)
+}
+
+/// Builds Core and Periphery once per process, so the suite always
+/// runs the tree as it is.
+pub fn ensure_built() {
+  static BUILT: OnceLock<()> = OnceLock::new();
+  BUILT.get_or_init(|| {
+    eprintln!("building ccore and cperiphery...");
+    let output = std::process::Command::new("cargo")
+      .args(["build", "-p", "cicada_core", "-p", "cicada_periphery"])
+      .current_dir(repo_root())
+      .output()
+      .expect("cargo build");
+    assert!(
+      output.status.success(),
+      "cargo build failed:\n{}",
+      String::from_utf8_lossy(&output.stderr)
+    );
+  });
 }

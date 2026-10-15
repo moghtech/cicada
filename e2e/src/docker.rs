@@ -1,15 +1,11 @@
-//! Containers the modules bring up: removed on drop, whatever the
-//! test did (see [Container]).
-//!
-//! TODO(e2e): port from the scratchpad recipes: k3s (`rancher/k3s`
-//! with traefik, servicelb and metrics-server disabled, `--tls-san
-//! 127.0.0.1`, the API on 127.0.0.1:6443, kubeconfig copied out,
-//! ready when `/openid/v1/jwks` answers), OpenBao (`openbao/openbao`
-//! dev server for the Vault API dialect checks), OpenTofu (`tofu` in
-//! docker with `dev_overrides` on the provider binary). Images are
-//! pulled once and cached by docker.
+//! Containers the modules bring up, removed when dropped whatever the
+//! test did.
+
+use std::path::Path;
 
 use mogh_error::anyhow;
+
+use crate::process;
 
 /// A running container, removed when dropped.
 pub struct Container {
@@ -17,34 +13,89 @@ pub struct Container {
 }
 
 impl Container {
-  /// `docker run -d --name {name} {args..}`: an existing container of
-  /// the name is removed first (a previous run which never got to
-  /// tear down).
+  /// `docker run -d --name {name} {docker_args..} {image} {args..}`:
+  /// a container of the name left by a previous run is removed
+  /// first.
   pub fn run(
     name: &str,
-    _args: &[&str],
+    image: &str,
+    docker_args: &[&str],
+    args: &[&str],
   ) -> anyhow::Result<Container> {
-    todo!("docker run {name}: see the module docs")
+    let _ = process::run("docker", &["rm", "-f", name]);
+    let mut command = vec!["run", "-d", "--name", name];
+    command.extend_from_slice(docker_args);
+    command.push(image);
+    command.extend_from_slice(args);
+    process::run("docker", &command)?;
+    Ok(Container {
+      name: name.to_string(),
+    })
   }
 
   /// `docker exec` in the container, stdout as text.
-  pub fn exec(&self, _args: &[&str]) -> anyhow::Result<String> {
-    todo!("docker exec")
+  pub fn exec(&self, args: &[&str]) -> anyhow::Result<String> {
+    let mut command = vec!["exec", self.name.as_str()];
+    command.extend_from_slice(args);
+    process::run_text("docker", &command)
+  }
+
+  /// `docker exec -i` in the container, with `stdin` fed to it.
+  pub fn exec_with_stdin(
+    &self,
+    args: &[&str],
+    stdin: &[u8],
+  ) -> anyhow::Result<String> {
+    let mut command = vec!["exec", "-i", self.name.as_str()];
+    command.extend_from_slice(args);
+    let output =
+      process::run_with("docker", &command, &[], Some(stdin))?;
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
   }
 
   /// `docker cp` a file out of the container.
   pub fn copy_out(
     &self,
-    _from: &str,
-    _to: &std::path::Path,
+    from: &str,
+    to: &Path,
   ) -> anyhow::Result<()> {
-    todo!("docker cp")
+    process::run(
+      "docker",
+      &[
+        "cp",
+        &format!("{}:{from}", self.name),
+        &to.display().to_string(),
+      ],
+    )
+    .map(|_| ())
+  }
+
+  /// The address of the host as the container (and what runs inside
+  /// it) sees it: the gateway of its network.
+  pub fn host_address(&self) -> anyhow::Result<String> {
+    process::run_text(
+      "docker",
+      &["inspect", "-f", "{{.NetworkSettings.Gateway}}", &self.name],
+    )
+  }
+
+  /// The container's logs so far.
+  pub fn logs(&self) -> String {
+    process::run("docker", &["logs", &self.name])
+      .map(|output| {
+        format!(
+          "{}{}",
+          String::from_utf8_lossy(&output.stdout),
+          String::from_utf8_lossy(&output.stderr)
+        )
+      })
+      .unwrap_or_default()
   }
 }
 
 impl Drop for Container {
   fn drop(&mut self) {
     // Best effort: the run is over either way.
-    let _ = crate::process::run("docker", &["rm", "-f", &self.name]);
+    let _ = process::run("docker", &["rm", "-f", &self.name]);
   }
 }
