@@ -2,6 +2,17 @@
 
 The full annotated config files live in the repo at [core.config.toml](https://github.com/moghtech/cicada/blob/main/config/core.config.toml) and [periphery.config.toml](https://github.com/moghtech/cicada/blob/main/config/periphery.config.toml).
 
+## First encryption key
+
+A new install gets its first [encryption key](../encryption.md#the-first-key) when Core first starts: a Disk key named **Local**, holding the _Default_ and _App Key_ flags, with its key file generated at `first_key_path`. This file is the only copy of the key's material, so the `keys` volume is part of your [backup](./backup.md).
+
+```toml title="core.config.toml"
+first_key_path = "/config/keys/local.ec"   # CICADA_FIRST_KEY_PATH
+skip_first_key_creation = false            # CICADA_SKIP_FIRST_KEY_CREATION
+```
+
+Set `skip_first_key_creation = true` to start without one and create the keys yourself, for example when every key is to live on a KMS from the start.
+
 ## Client IP and trusted proxies
 
 The client IP is used with the rate limiter and the [source IP whitelists](../access-control.md#source-ip-whitelists), and is recorded on every [audit log](../audit-logs.md). Behind a reverse proxy it is taken from `X-Forwarded-For` / `X-Real-IP`, but only when the socket peer is a trusted proxy, since otherwise anyone could spoof the headers.
@@ -67,7 +78,7 @@ A reverse proxy or load balancer that keeps idle connections should be configure
 
 ## Signed requests
 
-Devices (Periphery, and applications using the [loader](../application-loader.md)) and the clients of users' [signing keys](../ecosystem/api.md#signing-keys) (the [Terraform provider](../ecosystem/terraform.md), the Rust client, other Cores' [Cicada providers](../environments.md#cicada-secrets)) authenticate by signing each request with an Ed25519 key. Core verifies a signature with the signer's public key, the only part of the key it stores. Nothing Core holds can sign a request for a client, and a client needs no key of Core's. Two things on Core's side decide whether a signed request is accepted: the address it is signed for, and its timestamp.
+Devices and [signing keys](../ecosystem/api.md#signing-keys) authenticate by signing each request with an Ed25519 private key. Core stores the associated public key, which is matched against request signatures to identify the client. Two things on Core's side influence whether a signed request is accepted:
 
 | Error (`401`)                                                                   | Cause                                                                                               | Fix                                                                                                        |
 | ------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
@@ -76,95 +87,43 @@ Devices (Periphery, and applications using the [loader](../application-loader.md
 
 ### Signed request hosts
 
+Clients sign each request specifically for the Cicada address they are trying to reach, so a request which is accepted by one Core could be refused at another, even if both accept that client's signing keys. Core will accept a signed request only when it is signed for the address matching its `host` (`CICADA_HOST`) or of one of its `extra_hosts` (`CICADA_EXTRA_HOSTS`, comma separated). The usual case for `extra_hosts` is devices reaching Core inside a docker network or over an internal IP, while `host` is the public URL. See [trusted proxies](#client-ip-and-trusted-proxies) to prevent IP spoofing behind the reverse proxy.
+
 ```toml title="core.config.toml"
 host = "https://cicada.example.com"
 extra_hosts = ["http://cicada-core:9220", "http://10.0.0.5:9220"]
 ```
 
-A client signs each request for the host of the Core address it is configured with, so a request captured at one Core is refused at another, even one that knows the same key. Core accepts a signed request only when it is signed for the host of its `host` (`CICADA_HOST`) or of one of its `extra_hosts` (`CICADA_EXTRA_HOSTS`, comma separated, empty by default). Every address that a device (`core_address`), a signing key client, the Terraform provider (`address`) or another Core's Cicada provider (`endpoint`) is configured with therefore has to be one of those. The usual case for `extra_hosts` is devices reaching Core inside a docker network or over an internal IP, while `host` is the public URL.
-
-- Entries take the form of `host`, an http(s) address with its scheme. What counts of each is its `host[:port]`, in lowercase and without the port when it is the scheme's default: `https://Cicada.Example.com/` stands for `cicada.example.com`, and `http://10.0.0.5:9220` for `10.0.0.5:9220`.
-- Core checks `host` and every entry at startup, and refuses to start with one it can read no host from, such as an entry without a scheme (`cicada-core:9220`) or a wildcard. It logs the hosts it takes signed requests for as `Signed Request Hosts`, and warns while `host` is still the example value.
-- Core goes by the host the client signed (the request's `X-API-HOST` header, which the signature covers), never by where the request arrived (its `Host` header), which whoever passes a request on sets too. A reverse proxy that rewrites `Host` therefore makes no difference: what counts is the address the client is configured with.
-
-A request signed for any other host is refused with `401` (the error above).
-
-<details>
-<summary>The rate limit, and what devices and providers log for a refused host</summary>
-
-Core refuses such a request on its headers alone, so it does not count against the [auth rate limit](../ecosystem/api.md#error-responses). The clients report it in their own words.
-
-- A device logs `Cicada Core is not configured with the address this device reaches it at (core_address): add the address to Core's extra_hosts (CICADA_EXTRA_HOSTS), or use the address in Core's host`, and neither onboards nor uses a recovery key, since no key would get through. It asks again with a growing backoff.
-- A Core using this one as a provider reports `The remote Cicada Core does not take signed requests for the host of this provider's endpoint: add the endpoint's address to the remote's extra_hosts (or use the address in its host)`.
-
-</details>
+- Entries take the form of `host`, an http(s) address with its scheme.
+- Core checks `host` and every entry at startup, and refuses to start if any are invalid. It logs the hosts it takes signed requests for as `Signed Request Hosts`, and warns while `host` is still the example value.
+- Requests refused because of invalid host do not count towards the [auth rate limit](../ecosystem/api.md#error-responses).
 
 ### Signed request timestamps
+
+Every signed request carries the time it was signed, and Core refuses one further than `signed_request_timestamp_tolerance_ms` (default `1000`) from its own clock. The tolerance covers the clock difference, plus the time the request headers take to arrive, so keep the clocks of devices synchronized with NTP.
 
 ```toml title="core.config.toml"
 signed_request_timestamp_tolerance_ms = 1000
 ```
 
-Every signed request carries the time it was signed, and Core refuses one further than `signed_request_timestamp_tolerance_ms` (`CICADA_SIGNED_REQUEST_TIMESTAMP_TOLERANCE_MS`, default `1000`) from its own clock with `401`, devices and signing keys alike. The tolerance covers the clock difference, plus the time the request headers take to arrive, so keep the clocks of devices and of the machines using signing keys (CI runners running Terraform) synchronized with NTP.
-
-| Case                            | What happens                                                                                                                                                                                                                                               |
-| ------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Timestamp outside the tolerance | `401` (the error above, naming the difference). Clients sign the request anew and send it once more, since the first may only have been slow to connect. A device refused again logs that the clocks differ, and neither onboards nor uses a recovery key. |
-| Raising the tolerance           | Up to `60000` (a minute) for clients whose clocks drift. Core refuses to start with more.                                                                                                                                                                  |
-
-<details>
-<summary>Slow request bodies and replayed signatures</summary>
-
-| Case                                                                     | What happens                                                                                                                   |
-| ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------ |
-| Body still arriving after the tolerance plus 30 seconds of the timestamp | `408`. A signed request must complete within that window.                                                                      |
-| The exact same signature a second time within that window                | Refused, which is how long a captured request stays fresh. Only on the instance that saw it, and until that instance restarts. |
-
-</details>
-
-## Core id
-
-Core has an id, which only tells one Core from another: it is served at `GET /id` and in the `GetCoreInfo` read, and its one use is the check that the endpoint of a [Cicada provider](../environments.md#cicada-secrets) is another Core, not this one. Devices and other clients do not use it. Nothing is configured or stored for it: the id is derived from the database (the Postgres cluster's identifier and the database's oid, hashed), so it survives restarts, and a database restored into another Postgres gets a new one, which is harmless.
-
-- Core logs the id at startup (`Core Id: ...`).
-- Deriving it calls `pg_control_system()`, which every Postgres role may call unless that was revoked. A role that may not leaves Core with a random id until it stops, with a warning at startup: the check still recognizes this Core's own endpoint, but the id changes at every restart. `GRANT EXECUTE ON FUNCTION pg_control_system() TO <user>` brings the stable id back.
-
-## First encryption key
-
-A new install gets its first [encryption key](../encryption.md#the-first-key) when Core starts with no key at all: a Disk key named **Local**, holding the _Default_ and _App Key_ flags, with its key file generated at `first_key_path`. That file matters: it is the only copy of the key's material, so the `keys` volume is part of your [backup](./backup.md).
-
-```toml title="core.config.toml"
-first_key_path = "/config/keys/local.ec"   # CICADA_FIRST_KEY_PATH
-skip_first_key_creation = false            # CICADA_SKIP_FIRST_KEY_CREATION
-```
-
-Set `skip_first_key_creation = true` to start without one and create the keys yourself, for example when every key is to live on a KMS from the start.
-
 ## Container user
 
-The Core images run Core as the non-root user `65532:65532` (distroless's `nonroot`). It owns the two folders Core writes to in the image, and everything Core reads has to be readable by it.
+The Core images run Core as the non-root user `65532:65532` (distroless's `nonroot`). The following paths require permissions:
 
-| Path                                                                                                                                    | What Core does there                                                                                    | What it needs                                                                                                                               |
-| --------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
-| `/config/keys`, the `keys` volume                                                                                                       | Writes the [first encryption key](#first-encryption-key)'s file on first start, reads it on every start | Owned by `65532`. A new named volume takes that owner from the image; a host folder bound there needs `chown -R 65532:65532 <folder>` first |
-| `repo_cache_path`, `/repo-cache` by default                                                                                             | Keeps the repository caches of git [filesystem providers](../filesystems.md#filesystem-providers)       | Owned by `65532`, as in the image. A volume mounted there keeps the caches across container recreation                                      |
-| The `path` of another [Disk key](../encryption.md#disk-keys)                                                                            | Writes the key file when the key is created, reads it on every start                                    | A folder `65532` can write to                                                                                                               |
-| Config files, the [HTTPS](#https) key and certificate, the [credential files](../access-control.md#paths-on-the-core-host) of providers | Reads                                                                                                   | Readable by `65532`                                                                                                                         |
-
-<details>
-<summary>A volume owned by another user</summary>
-
-- Core starts, but logs the key file it cannot write or read, ending in `Permission denied (os error 13)`: `Failed to create the first encryption key` on a new install, `Failed to initialize encryption key 'Local' (kind: Disk)` on a later start, and nothing encrypted under the key can be read until the file can. Give the volume to Core's user, for example after restoring it from a backup as root:
-
-```bash
-docker run --rm -v cicada_keys:/keys alpine chown -R 65532:65532 /keys
-```
-
-- To run Core as another user (compose `user:`), give that user the same paths.
-
-</details>
+| Path                                                                                                                                    | Description                                                                                             |
+| --------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
+| The `keys` volume or mount, `/config/keys`                                                                                              | Writes the [first encryption key](#first-encryption-key)'s file on first start, reads it on every start |
+| The `path` of another [Disk key](../encryption.md#disk-keys)                                                                            | Writes the key file when the key is created, reads it on every start                                    |
+| `repo_cache_path`, `/repo-cache` by default                                                                                             | Caches the repository contents of [git filesystem providers](../filesystems.md#filesystem-providers)    |
+| Config files, the [HTTPS](#https) key and certificate, the [credential files](../access-control.md#paths-on-the-core-host) of providers | Only requires read access                                                                               |
 
 ## Database
+
+- Core runs at most `max_connections` queries at once (default `10`).
+- Postgres will cancel any statement of Core's that runs longer than `statement_timeout_secs` (default `60`). Setting `0` disables cancellation.
+- Migrations are embedded in the binary and run automatically on startup. They use a connection of their own without any timeout, so migrations are never cancelled partway.
+- Cicada requires **PostgreSQL 15 or newer**. The example compose runs 18. If the configured database does not exist (default `cicada`), Core creates it on startup, so the user needs `CREATEDB` or it must be created manually
+- Core's connections report the `application_name` as `cicada-core` in `pg_stat_activity` and the server log, unless the uri sets a different one (`?application_name=...`).
 
 ```toml title="core.config.toml"
 database.uri = "postgres://cicada-database:5432/cicada"
@@ -175,11 +134,7 @@ database.max_connections = 10    # connections Core keeps open, at least 1
 database.statement_timeout_secs = 60  # cancel longer statements, 0 for none
 ```
 
-Core runs at most `max_connections` queries at once (`CICADA_DATABASE_MAX_CONNECTIONS`, default `10`). Postgres cancels any statement of Core's that runs longer than `statement_timeout_secs` (`CICADA_DATABASE_STATEMENT_TIMEOUT_SECS`, default `60`), so no request holds one of those connections indefinitely; `0` leaves the server's own `statement_timeout`, which is no limit unless the server sets one. The startup migrations run on a connection of their own without any timeout, so a long one on a big table is never cancelled halfway (behind a pooler that drops the option, the role's timeout applies to them too).
-
-**One Core per database.** Run a single Core process against a database, and restart it rather than run replicas behind a load balancer.
-
-Core needs **PostgreSQL 15 or newer** (the example compose runs 18). If the configured database does not exist, Core creates it on startup (the user needs `CREATEDB`, or create it manually). Migrations are embedded in the binary and run automatically, and they install the `pg_trgm` extension, which backs name search. Core's connections report the `application_name` `cicada-core` (in `pg_stat_activity` and the server log), unless the uri sets one (`?application_name=...`).
+#### Create the cicada database manually
 
 ```sql
 -- Simplest: make Core's user the owner of its database. The owner holds
@@ -196,34 +151,17 @@ GRANT CREATE ON DATABASE cicada TO cicada;
 CREATE EXTENSION pg_trgm;
 ```
 
-| Startup error                                                                                                                       | Cause                                                                                                                             | Fix                                                                                                                                                                                                                                                           |
-| ----------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| An error naming the server version it found                                                                                         | PostgreSQL older than 15. Core checks the version before migrating.                                                               | Upgrade to 15 or newer.                                                                                                                                                                                                                                       |
-| `permission denied to create extension "pg_trgm"`                                                                                   | Core's user lacks `CREATE` on the **database**, not only on a schema. A database Core created is owned by its user, which has it. | Make Core's user the owner, grant `CREATE` on the database, or install the extension beforehand. Managed services may need it allow-listed first: on Azure Database for PostgreSQL flexible server, add `pg_trgm` to the `azure.extensions` server parameter. |
-| The isolation level is not READ COMMITTED                                                                                           | The pin did not reach Postgres, for example because a pooler dropped it, and the database or role default is another level.       | Keep the database and role default at READ COMMITTED, the Postgres default.                                                                                                                                                                                   |
-| `unsupported startup parameter: extra_float_digits`, then `unsupported startup parameter in options: default_transaction_isolation` | A stock PgBouncer refuses Core's connection.                                                                                      | List both in `ignore_startup_parameters` (below).                                                                                                                                                                                                             |
-| The statement timeout is not the configured one                                                                                     | `statement_timeout_secs` is above `0` (the default is `60`), but a pooler dropped the option Core sets it with.                   | Set the timeout on Core's role instead (`ALTER ROLE cicada SET statement_timeout = '60s'`), and `statement_timeout_secs` to `0`.                                                                                                                              |
-| `database.max_connections` or `database.statement_timeout_secs` is invalid                                                          | `max_connections` is `0`, or `statement_timeout_secs` is over `2147483`, the most Postgres takes.                                 | Correct the value.                                                                                                                                                                                                                                            |
-
 <details>
-<summary>Why one Core per database, and why Core pins READ COMMITTED</summary>
+<summary>Troubleshooting</summary>
 
-What keeps Core's work in order is held in its process: provider syncs run one at a time per provider by a lock of the process (with several Cores each would sync every due provider at the same moment, their writes colliding on the same files), and so are the guards holding a key rotation or archive back while a sync is writing, the Vault API's write ordering, the replay memory of signed requests and the provider caches.
-
-Core runs its transactions at **READ COMMITTED**, the Postgres default. It pins that level as a startup option on its own connections, which outranks a `default_transaction_isolation` set on the database or role. Several of its concurrency guards depend on it, among them the check that keeps an encryption key from loading through itself, and the guard that keeps the last super admin. Under REPEATABLE READ, two crossing encryption key changes can both commit a loop. Running Core at another isolation level is unsupported, so before migrating, Core checks the level its connections actually run at, and refuses to start when it is not READ COMMITTED.
-
-</details>
-
-<details>
-<summary>Behind PgBouncer</summary>
-
-The pin never reaches Postgres through PgBouncer, in session and transaction pooling alike. A stock PgBouncer refuses Core's connection outright, first over the `extra_float_digits` parameter Core's driver sends, and once that one is ignored, over the pin. To let Core connect, list both in PgBouncer's `ignore_startup_parameters`.
-
-```ini
-ignore_startup_parameters = extra_float_digits,options
-```
-
-PgBouncer then drops the option, so keep the database and role default at READ COMMITTED, the Postgres default, which Core's startup check confirms. It drops the `statement_timeout` Core sets for `statement_timeout_secs` too: set `statement_timeout_secs` to `0` and the timeout on Core's role instead. `track_extra_parameters` does not help either: PgBouncer accepts the option there but never applies it, since it re-applies only parameters that Postgres reports back to clients, and `default_transaction_isolation` is not one of them.
+| Startup error                                                                                                                       | Cause                                                                                                                                                 | Fix                                                                                                                                                                                                                                                                    |
+| ----------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| An error naming the server version it found                                                                                         | PostgreSQL older than 15. Core checks the version before migrating.                                                                                   | Upgrade to 15 or newer.                                                                                                                                                                                                                                                |
+| `permission denied to create extension "pg_trgm"`                                                                                   | Core's user lacks `CREATE` on the **database**, not only on a schema. A database Core created is owned by its user, which always has this permission. | Make Core's user the owner, grant `CREATE` on the database, or install the extension manually beforehand. Managed services may need it allow-listed first: on Azure Database for PostgreSQL flexible server, add `pg_trgm` to the `azure.extensions` server parameter. |
+| The isolation level is not READ COMMITTED                                                                                           | The pin did not reach Postgres, for example because a pooler dropped it, and the database or role default is another level.                           | Keep the database and role default at READ COMMITTED, the Postgres default.                                                                                                                                                                                            |
+| `unsupported startup parameter: extra_float_digits`, then `unsupported startup parameter in options: default_transaction_isolation` | A stock PgBouncer refuses Core's connection.                                                                                                          | List both in `ignore_startup_parameters` (below).                                                                                                                                                                                                                      |
+| The statement timeout is not the configured one                                                                                     | `statement_timeout_secs` is above `0` (the default is `60`), but a pooler dropped the option Core sets it with.                                       | Set the timeout on Core's role instead (`ALTER ROLE cicada SET statement_timeout = '60s'`), and `statement_timeout_secs` to `0`.                                                                                                                                       |
+| `database.max_connections` or `database.statement_timeout_secs` is invalid                                                          | `max_connections` is `0`, or `statement_timeout_secs` is over `2147483`, the most Postgres takes.                                                     | Correct the value.                                                                                                                                                                                                                                                     |
 
 </details>
 
@@ -231,10 +169,10 @@ PgBouncer then drops the option, so keep the database and role default at READ C
 
 ```toml title="core.config.toml"
 logging.level = "info"        # error / warn / info / debug / trace
-logging.stdio = "standard"    # standard / json / none (none silences stdout)
+logging.stdio = "standard"    # standard / json / none
 logging.pretty = false        # multi-line, more readable records
 logging.location = false      # name the code each record comes from
-logging.ansi = true           # colors
+logging.ansi = true           # use ansi colors in logs
 logging.timestamps = true
 logging.otlp_endpoint = ""    # export traces via OpenTelemetry OTLP
 logging.opentelemetry_service_name = "Cicada"  # the service name traces carry
@@ -244,15 +182,15 @@ pretty_startup_config = true  # multi-line startup config log
 
 Both Core and Periphery log their sanitized resolved config on startup, useful for verifying what actually loaded: secrets are redacted, and so are credentials in an address (`https://user:token@otel.example.com`, the OTLP endpoint included). `unsafe_unsanitized_startup_config = true` logs it unredacted, and should never be left on.
 
-- `logging.otlp_endpoint` takes a collector's OTLP/HTTP traces URL. One without a path (`http://otel-collector:4318`) gets the standard `/v1/traces` appended, one with a path is used as given, and port `4317`, the OTLP gRPC port, gets a warning at startup, since the export speaks HTTP only (usually on port `4318`). Core and Periphery send the spans still queued when they shut down.
-- Set on both Core and Periphery, their traces join up: Periphery spans each sync pass and connection attempt, sends that span's W3C `traceparent` with the Core requests it makes, and Core parents its own spans under it, so one trace shows a mount syncing end to end. The context also propagates over the [http transport](./connect-devices.mdx#http-transport-fallback) via the standard header.
-- Core takes a `traceparent` from devices only, so user sessions and API key callers cannot choose which trace its spans join. Core's write API spans carry the operator and addressed resource, never secret material.
+- `logging.otlp_endpoint` takes a collector's OTLP/HTTP traces URL. One without a path (`http://otel-collector:4318`) gets the standard `/v1/traces` appended, one with a path is used as given, and port `4317`, the OTLP gRPC port, gets a warning at startup, since the export supports HTTP only (usually on port `4318`). Core and Periphery will export any pending spans before they shut down.
+- When OTLP exporting is enabled on both Core and Periphery, their traces will correlate. Periphery spans each sync pass and connection attempt, sends that span's W3C `traceparent` with the Core requests it makes, and Core then parents its own spans under it as well. One trace then shows a mount syncing end to end.
+- Core takes a `traceparent` from devices only, so user sessions and API key callers cannot choose which trace its spans join. Core's write API spans carry the operator and addressed resource, and never export any secret material.
 - The tracing backend lists the spans under `logging.opentelemetry_service_name`, so give each deployment its own name to tell them apart.
 - Each option has its variable: `CICADA_LOGGING_` and the option's name in capitals (`CICADA_LOGGING_PRETTY`, `CICADA_LOGGING_OPENTELEMETRY_SERVICE_NAME`).
 
 ## Implied group access
 
-A group reads the environment whose path is its name and the filesystem of its name with no policy ([implied access](../access-control.md#implied-access)): users and devices in the group `app1` read the environment `app1` and the filesystem `app1`. It is on by default.
+Group members are able to read the environment and filesystem of the same name with no additional policy ([implied access](../access-control.md#implied-access)). Implied access is on by default, but can be disabled for either users, devices, or both.
 
 ```toml title="core.config.toml"
 disable_implied_group_access = false          # CICADA_DISABLE_IMPLIED_GROUP_ACCESS
@@ -260,19 +198,21 @@ disable_implied_group_access = false          # CICADA_DISABLE_IMPLIED_GROUP_ACC
 # disable_device_implied_group_access = true  # CICADA_DISABLE_DEVICE_IMPLIED_GROUP_ACCESS
 ```
 
-| Option                                | Effect                                                                                                                               |
-| ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
-| `disable_implied_group_access`        | `true` takes every grant from policies, for users and devices alike.                                                                 |
-| `disable_user_implied_group_access`   | Decides for users alone, overriding the above: `true` turns it off for users, `false` keeps it on for them. Unset follows the above. |
-| `disable_device_implied_group_access` | The same for devices.                                                                                                                |
-
-The usual reason to turn it off is group names from an OIDC provider's [`groups_claim`](./authentication.mdx#oidc-group-mapping), which copies them as the provider names them. Those only reach users, so `disable_user_implied_group_access = true` closes that door while devices, whose groups an [onboarding key](./connect-devices.mdx#onboard-with-an-onboarding-key) or an admin sets, keep reading by group name. The groups of [workload identity](./authentication.mdx#trusted-issuers) rules need no such care: super admins or this config set them, like any group an admin sets. `GetCoreInfo` reports `user_implied_group_access` and `device_implied_group_access`, and `implied_group_access` when either is on; `ListGroups` lists the groups' implied targets while either is on, so those fields say who reads them.
+| Option                                | Effect                                                                       |
+| ------------------------------------- | ---------------------------------------------------------------------------- |
+| `disable_implied_group_access`        | `true` takes every grant from policies, appliess to users and devices alike. |
+| `disable_user_implied_group_access`   | Decides for users alone, overriding the above                                |
+| `disable_device_implied_group_access` | The same for devices.                                                        |
 
 ## Audit logs
 
-```toml title="core.config.toml"
-audit_log_retention_days = 90        # 0 keeps records forever
-audit_read_dedupe_disabled = false   # true records every content read as its own row
-```
+Cicada's [audit trail](../audit-logs.md) has two configurable options:
 
-The [audit trail](../audit-logs.md) works out of the box: a background task prunes records older than `audit_log_retention_days` in hourly batches, and repeated content reads within a one hour window collapse into one counted record unless dedupe is disabled.
+```toml title="core.config.toml"
+# Automatically prune the logs when they reach this age.
+# 90 is default. 0 keeps records forever
+audit_log_retention_days = 90        
+# Setting true records every sensitive read as its own row.
+# Otherwise repeated reads increment the row counter.
+audit_read_dedupe_disabled = false  
+```

@@ -25,16 +25,12 @@ wget -P cicada https://raw.githubusercontent.com/moghtech/cicada/main/compose/co
 docker compose -p cicada -f cicada/core.compose.yaml up -d
 ```
 
-Core runs database migrations on startup and listens by default on port `9220`.
-On its first start Core also creates the install's first [encryption key](../encryption.md#the-first-key) (the **Local** key), and the persisted file lands in the `keys` volume (`/config/keys/local.ec`).
-The volume is part of your [backup](./backup.md) from then on.
+Core runs database migrations on startup and listens by default on port `9220`. On its first start Core also creates the install's first [encryption key](../encryption.md#the-first-key) (the **Local** key), and the persisted file lands in the `keys` volume (`/config/keys/local.ec`). The volume is part of your [backup](./backup.md) from then on.
 
 The image runs Core as the non-root user `65532:65532`, which must be able to write to the `keys` volume.
 A new named volume, as in the compose file, will inherit that owner from the image.
 A host folder bound there instead needs `chown -R 65532:65532 <folder>` first.
 See [Container user](./advanced.mdx#container-user) for details.
-
-For more information on configuring Cicada Core, see [configuration sources](./index.mdx#configuration).
 
 ```mdx-code-block
 import RemoteCodeFile from "@site/src/components/RemoteCodeFile";
