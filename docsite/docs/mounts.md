@@ -1,21 +1,24 @@
 # Mounting on Devices
 
-The Periphery agent delivers [filesystems](./filesystems.md) to a device by mounting them locally. Mounts are declared in the Periphery config (or the `CICADA_FILESYSTEMS` env var) using a compact spec syntax.
+The Periphery agent delivers [environments](./environments.md) and [filesystems](./filesystems.md) to a device as **mounts**. An [environment mount](#environment-mounts) writes the secrets of one or more environments to either a `.env` file, a directory of secret files, or as a Kubernetes Secret. A [filesystem mount](#filesystem-mounts) delivers a filesystem's files to either a tmpfs, a FUSE mount, or a Kubernetes Secret / ConfigMap. Mounts are declared in the Periphery config or environment through [mount specs](#spec-parameters).
 
 ```toml title="periphery.config.toml"
 default_mount_root = "/run/cicada"
+environments = [
+  "app/prod",                                # app/prod's secrets (app's included) as the file /run/cicada/app/prod/.env
+  "grafana|kind=dir|uid=472",                # one file per secret under /run/cicada/grafana/, owned by the grafana user
+]
 filesystems = [
-  "app1",                                      # tmpfs mount at /run/cicada/app1
-  "app2|mount=/custom/app2|uid=1000|rw=true",  # custom mountpoint, owned by uid 1000, writable
-  "app4|env=app/prod",                         # interpolate secrets from 'app/prod' (and 'app', which it inherits)
-  "netbird|path=conf/config.yaml",             # deliver a single file from the filesystem
+  "app1|env=app/prod",                       # the filesystem app1 on a tmpfs at /run/cicada/app1, interpolated with app/prod's secrets
+  "netbird|path=conf/config.yaml|uid=1000",  # a single file of netbird at /run/cicada/netbird/config.yaml, owned by uid 1000
 ]
 ```
 
-When passing specs as one string, through the `CICADA_FILESYSTEMS` env var (or its `_FILE`, or an env file config source), separate them with `;` or newlines (a `,` separates list values *inside* a spec). `CICADA_ENVIRONMENTS` and `CICADA_HOOKS` take theirs the same way.
+When passing specs through the environment, separate them with `;` or newlines.
 
 ```bash
-CICADA_FILESYSTEMS="app1|env=app/prod; app2|mount=/custom/app2"
+CICADA_ENVIRONMENTS="app/prod; grafana|kind=dir|uid=472"
+CICADA_FILESYSTEMS="app1|env=app/prod; netbird|path=conf/config.yaml|uid=1000"
 ```
 
 :::tip
@@ -24,137 +27,90 @@ If the application reading the files runs as a non-root user, make sure to set a
 
 ## Spec parameters
 
-A spec starts with the filesystem **name or id** (an id wins over a name spelling it), followed by `|`-separated `key=value` parameters in any order. Parameters with fixed choices (eg. `kind=tmpfs`, `transport=HTTP`) match case-insensitively.
+A spec starts with **the source to mount**. For filesystems, this is just the filesystem name. For environments, multiple can also be [combined](./environments.md#combining-environments) with `+` (eg. `shared+app/prod`). The source is then followed by `|`-separated `key=value` parameters in any order. Parameters with fixed choices (eg. `kind=tmpfs`, `transport=HTTP`) match case-insensitively.
 
-| Parameter | Aliases | Default | Meaning |
-|---|---|---|---|
-| `mount=` | `local=` | see below | Local mountpoint. Absolute, or relative to `$default_mount_root/$name`. |
-| `path=` | `folder=`, `file=`, `remote=` | whole filesystem | Deliver only this sub-path of the filesystem, either a folder or a single file. |
-| `kind=` | `type=` | `tmpfs` | Mount implementation: `tmpfs`, `fuse`, or `kubernetes` for a [Secret or ConfigMap](#kubernetes-mounts) in a cluster. |
-| `env=` | `envs=`, `environments=` | none | Secret environments to interpolate, by id or path, in order with later ones winning; a child inherits its parents, so `env=app/prod` already covers `app`, and wins over them wherever they are listed (see [Layering several environments](./environments.md#combining-environments)). Separate with `,` or `+` (handy inside a compose `environment:` string), neither of which Core allows in an environment name. See [Secrets](./environments.md). |
-| `rw=` | | `false` | Writable mount: on tmpfs, local changes sync back to Cicada; on FUSE, the kernel mount is read-write and writes go straight to Core. Cicada stores UTF-8 text only: on tmpfs other files stay local (see [Writable mounts](#writable-mounts)), on FUSE writing them fails (see [FUSE mounts](#fuse-mounts)). |
-| `interpolated=` | | `!rw` | Deliver interpolated contents vs the raw templates. See [Templates](./templates.md). |
-| `uid=` | | periphery user | Owner uid for delivered files, on tmpfs the only user besides root that can read them (see [Local file permissions](#local-file-permissions)). |
-| `gid=` | | same as `uid` | Owner gid for delivered files. |
-| `allow=` | | none | Extra uids granted access (FUSE only), separated with `,` or `+`. Read-only unless suffixed `:rw`, e.g. `allow=1001:rw,1002`. |
-| `sync=` | `interval=` | `default_sync_interval` (`300s`) | Tmpfs reconcile interval, the maximum staleness bound, since changes normally arrive pushed over the Core websocket. Accepts `90` (seconds), `30s`, `5m`, `2h`, `1d`. |
-| `transport=` | `websocket` for `ws` | `default_transport` (`ws`) | `ws` or `http`, naming which transport this mount's Core requests ride. See [Device connection](./setup/connect-devices.mdx#device-connection). |
-| `clear=` | | `true` | Clear tmpfs contents (truncate files) on Periphery shutdown. |
+### Common parameters
 
-With no `mount=`, the filesystem lands at `$default_mount_root/$name`. When a `path=` is given, its last component is appended, so `netbird|path=conf/config.yaml` delivers to `$default_mount_root/netbird/config.yaml`. Periphery refuses a spec rather than mount somewhere unexpected.
+These mean the same on an environment and a filesystem mount.
 
-<details>
-<summary>Which specs are refused, and the healthcheck</summary>
+| Parameter    | Aliases     | Default                          | Meaning                                                                                                                                                                   |
+| ------------ | ----------- | -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `uid=`       |             | periphery user                   | Owner uid of the delivered files. By default no user besides the owner (and root) can read them (see [Local file permissions](#local-file-permissions)).                  |
+| `gid=`       |             | same as `uid`                    | Owner gid of the delivered files.                                                                                                                                         |
+| `sync=`      | `interval=` | `default_sync_interval` (`300s`) | Configures the backup reconcile interval. Changes normally arrive in realtime, pushed over the websocket, so this is a maximum staleness bound (see [Syncing](#syncing)). |
+| `transport=` |             | `default_transport` (`ws`)       | `ws` or `http`. See [Device connection](./setup/connect-devices.mdx#device-connection).                                                                                   |
+| `clear=`     |             | `true`                           | Clear the delivered file contents on Periphery shutdown. The contents are cleared by truncation. `clear=false` keeps the contents available across restarts.              |
 
-Periphery refuses a spec when:
+### Environment mount parameters
 
-- `mount=` is empty.
-- The mountpoint *is* `default_mount_root` or an ancestor of it: Periphery owns and clears what it mounts, and the root is shared.
-- An absolute `mount=` contains `..`: the checks compare paths component by component, and `/run/cicada/..` is `/run`.
-- The mountpoint sits inside another mount's, or equals it. Mounts never nest; the second is refused with an error naming both.
-- The filesystem's name is not a single path component (contains `/`, or is `.` / `..`), since the name becomes a directory under the root. Core [refuses such names](./ecosystem/api.md#name-rules) on write.
+These parameters are specific to environment file mounts.
 
-A refused mount is one Periphery has **given up** on. The rest come up and keep syncing, but the [ready marker](./setup/connect-devices.mdx) is withheld, so the healthcheck stays unhealthy and `auto_shutdown` never fires until the spec is fixed: a configured file that will never appear is not a healthy device. The log line says which mount.
+| Parameter | Aliases   | Default  | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| --------- | --------- | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `kind=`   | `format=` | `env`    | The delivered layout. `env` for a single `.env` file, `dir` for a [secret directory](#secret-directory-mounts), or `kubernetes` for a [Kubernetes Secret](#kubernetes-secret-mounts).                                                                                                                                                                                                                                                                      |
+| `mount=`  | `local=`  | per kind | `env`: the `.env` file to write, by default `$default_mount_root/<path>/.env`.<br />`dir`: the directory to fill, by default `$default_mount_root/<path>/`.<br />`kubernetes`: refused.<br />Given as absolute path, or relative to `$default_mount_root`. When several environments are combined, the default mount is their paths joined by `-` (`shared+app2/prod` → `shared-app2-prod`), so its better to specify something simpler like `mount=app2`. |
+| `mode=`   | `perm=`   | `0600`   | Octal mode of the file(s), e.g. `0644`.                                                                                                                                                                                                                                                                                                                                                                                                                    |
 
-- The common trigger is an [environment file mount](#environment-file-mounts) next to a filesystem mount of the same name: the env file defaults to `$default_mount_root/<names>/.env`, a directory the filesystem mount would occupy. Set `mount=<names>.env` on the env file mount to put the file beside it instead.
-- Environment file mounts of a tree nest by path (`env=app` at `$default_mount_root/app/.env`, `env=app/prod` at `$default_mount_root/app/prod/.env`) and never collide with each other, since each mountpoint is the file itself. A `kind=dir` mount or a filesystem mount named `app` does collide with `env=app/prod` and is refused.
+### Filesystem mount parameters
 
-</details>
+| Parameter       | Aliases                       | Default                     | Meaning                                                                                                                                                                                                                                                                                  |
+| --------------- | ----------------------------- | --------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `kind=`         | `type=`                       | `tmpfs`                     | How the files are delivered. `tmpfs`, `fuse`, or `kubernetes` for a [Kubernetes Secret or ConfigMap](#kubernetes-mounts).                                                                                                                                                                |
+| `mount=`        | `local=`                      | `$default_mount_root/$name` | The local mountpoint. Given as absolute path, or relative to `$default_mount_root/$name`. When a `path=` is given, its last component is appended by default, so `netbird\|path=conf/config.yaml` delivers to `$default_mount_root/netbird/config.yaml`. Refused with `kind=kubernetes`. |
+| `path=`         | `folder=`, `file=`, `remote=` | the filesystem root folder  | Deliver only this sub-path of the filesystem. Can specify a folder or a single file.                                                                                                                                                                                                     |
+| `env=`          | `envs=`, `environments=`      | none                        | Secret environments to interpolate in order, with later ones winning. Separate multiple with `,` or `+`. See [Combining environments](./environments.md#combining-environments)                                                                                                          |
+| `rw=`           |                               | `false`                     | Make the mount writable. With `kind=tmpfs`, Periphery watches for local changes and syncs them back to Cicada in realtime. With `kind=fuse`, the kernel mount is read-write and writes go straight to the Core API. Only accepts UTF-8 text                                              |
+| `interpolated=` |                               | `!rw`                       | Deliver interpolated contents or raw templates                                                                                                                                                                                                                                           |
+| `allow=`        |                               | none                        | `kind=fuse` only. Extra uids granted access, separated with `,` or `+`, and read-only unless suffixed `:rw` (e.g. `allow=1001:rw,1002`).                                                                                                                                                 |
 
-<details>
-<summary>How a mountpoint is reached</summary>
+:::warning
+When running Periphery inside a container (the most common setup), mounts can only reach the host (and other containers) if they are inside a bind-mounted directory (default: `/run/cicada:/run/cicada`). Take care that a custom `default_mount_root` and any absolute paths used in per-spec `mount=` parameters still end up inside a bind mounted directory, or they won't make it to the host or be usable by other containers.
+:::
 
-- Below `default_mount_root`, Periphery reaches every mountpoint from the root one directory at a time and never follows a symlink: a symlink (or a file) left where a mountpoint belongs is removed, and missing directories are created.
-- A directory on the way owned by anyone but root or the Periphery user, such as a leftover of another setup, makes that mount refuse to start, with an error naming it: remove it, or `chown` it to the Periphery user. Periphery instances sharing a root therefore run as the same user (or as root) when their mountpoints share directories.
-- An absolute `mount=` outside the root is the operator's own path, resolved normally, its last component following a symlink. Put it in a directory that only root or the Periphery user can change, never one an application's user can write to (`/home/app/...`).
+## Syncing
 
-</details>
-
-## Tmpfs mounts
-
-The default kind syncs the filesystem into a **RAM-backed tmpfs**, so secrets and config exist only in memory. Periphery holds a realtime websocket to Core, so a sync runs the moment something the mount serves changes and edits land within a second. The `sync` interval is a reconcile safety net on top, running a full sync at least that often to cover what push cannot detect, such as an unfingerprintable external provider or a dropped notification.
+Periphery holds a realtime websocket to Core, so a sync runs the moment something changes. Changes generally land on any consumers within a second. The `sync` interval is a reconcile safety net on top, running a full sync _at least_ that often to cover anything missed by pushes. A [FUSE mount](#fuse-mounts) is the exception: it reads from Cicada live over the API and so never has to sync.
 
 ```mermaid
 sequenceDiagram
     participant Core
     participant Periphery
-    participant Tmpfs as tmpfs mount
-    participant App as container
+    participant Mount as mount
+    participant App as application
     Core->>Periphery: change notification (websocket push)
     Periphery->>Core: fetch node metadata, environment fingerprint
     Core-->>Periphery: only the contents that changed
-    Periphery->>Tmpfs: write changed files
-    App->>Tmpfs: read via bind mount
+    Periphery->>Mount: write changed files
+    App->>Mount: read
     Note over Core,Periphery: reconcile sync runs every sync interval (default 300s)
 ```
 
-Every sync diffs cheap change metadata (node timestamps, a fingerprint of the interpolation environments) and re-reads only contents that changed, so syncs don't flood the [audit log](./audit-logs.md). While the Core connection is down, mounts keep serving their last-synced contents, and Periphery reconnects with backoff (a full sync runs on every reconnect). See [Device connection](./setup/connect-devices.mdx#device-connection) for the connection model and other configuration options.
+Every sync diffs cheap change metadata (node timestamps, a fingerprint of the environments' secret material) and re-reads only contents that changed, so syncs don't flood the [audit log](./audit-logs.md). While the Core connection is down, mounts keep serving their last-synced contents, and Periphery reconnects with backoff (a full sync runs on every reconnect). See [Device connection](./setup/connect-devices.mdx#device-connection) for the connection model and other configuration options.
 
-- A mountpoint already on a tmpfs is used as-is with no special privileges: the default root `/run/cicada` sits under `/run`, a tmpfs on any systemd distro, so the out-of-the-box setup needs no extra capabilities.
-- Otherwise Periphery mounts a tmpfs at the mountpoint itself, which requires root or `CAP_SYS_ADMIN`. In a container, a tmpfs mounted below a bound in mount root reaches the host (and the applications) only through shared propagation, `:rshared` on the bind or `mountPropagation: Bidirectional` in Kubernetes: without it Periphery refuses the mount and says so. A mount root on a tmpfs the applications share, such as the host's `/run/cicada`, needs neither.
-- Single-file delivery (`path=` naming a file) requires the target to already be under an existing tmpfs.
-- Read-only mounts (`rw=false`) need no root either.
-- Nothing nested deeper than 256 folders is synced, in either direction: Periphery warns and leaves it out.
-- A name longer than the 255 bytes a directory entry holds is skipped with a warning instead of failing the whole sync.
+## Environment mounts
 
-<details>
-<summary>Unprivileged read-only syncs, and where over-long names come from</summary>
+An environment mount keeps the secrets of one or more [environments](./environments.md) written out for the applications on the device: as a single [`.env` file](#environment-file-mounts) by default, as a [directory with one file per secret](#secret-directory-mounts) with `kind=dir`, or into a [Kubernetes Secret](#kubernetes-secret-mounts) through the cluster's API with `kind=kubernetes`. They are declared in the `environments` config field, or `CICADA_ENVIRONMENTS`.
 
-- A read-only mount's files carry no write bits, so an unprivileged Periphery lifts the owner write bit only while writing and restores it right after, including when a sync fails half way. A sync with nothing to change never touches the tree; root ignores modes entirely.
-- Core refuses names over 255 bytes from its API, but a git [filesystem provider](./filesystems.md#filesystem-providers) keeps repository names (a Cicada source skips the names Core would refuse); every name up to that length is written, since Periphery's own staging and sync state files next to it shorten long names to fit.
+```toml title="periphery.config.toml"
+environments = [
+  "app/prod",                 # app/prod's secrets (app's included) as the file /run/cicada/app/prod/.env
+  "env2,env3|mount=app2.env", # env2 and env3 merged, env3 winning collisions, at /run/cicada/app2.env
+  "db|kind=dir|uid=999",      # one file per secret under /run/cicada/db/, owned by uid 999
+  "api|kind=kubernetes",      # the Kubernetes Secret 'api' in the pod's own namespace
+]
+```
 
-</details>
+- A spec starts with one or more environments (id or path, `,`- or `+`-separated), each first expanded to the ancestors it inherits, then merged in order with later ones winning on collisions. An environment already in the list keeps its first place, so a child wins over its ancestors wherever they are listed (see [Layering several environments](./environments.md#combining-environments)).
+- Entries resolved through [secret mappings](./environments.md#external-secret-providers) are included, local secrets taking priority.
+- The device must be [granted](./access-control.md) every listed environment. An application that can load in-process gets the same content without a file through the [loader](./application-loader.md).
+- Changes arrive pushed over the websocket, and the secrets are re-fetched only when the environments' secret material changed.
+- Keep the target under a tmpfs: Periphery warns when it isn't, since the secrets would land on persistent storage.
 
-### Lifecycle
+Its own parameters are listed under [Environment mount parameters](#environment-mount-parameters).
 
-The tmpfs lifecycle is deliberately **independent of Periphery**. An existing tmpfs is reused on start, and on shutdown the contents are cleared while the mount itself stays in place, so bind mounts into running containers survive Periphery restarts and upgrades and the files reappear as soon as the agent is back.
+### Environment file mounts
 
-| | `clear=true` (default) | `clear=false` |
-|---|---|---|
-| On shutdown | Files truncated in place; the mount stays. | Contents kept, for services that must survive an agent outage. Sync state is kept alongside in a `.cicada-base` file. |
-| On restart | The tmpfs is reused and refilled by the first sync. | The tmpfs is reused with its contents already there. |
-| `rw=true` edits made while Periphery was down | Lost. | Pushed on the next start. |
-
-Periphery never removes anything under `default_mount_root` it is not currently configured to mount, since the root may be shared with other Periphery instances or other software. A filesystem removed from the config, or moved to a custom `mount=`, leaves its old entry behind (emptied by the last graceful shutdown when `clear=true`): remove it by hand, and lazily unmount a FUSE mount left from an unclean exit first (`fusermount -uz <path>`).
-
-### Writable mounts
-
-With `rw=true`, local changes are pushed back to Cicada on each sync, turning a mount into an editing surface. Contents are rewritten only when Cicada's version differs from the one the device last synced, nothing is removed that the sync did not plan to remove, and if anything changed locally meanwhile the mount syncs again straight away.
-
-- Periphery watches writable mounts with inotify, so an edit triggers a sync immediately and reaches Cicada within a second; the `sync` interval is the safety net if the watch cannot be established (inotify limits, where Periphery warns).
-- If a file changed both locally and in Cicada between syncs, Cicada wins.
-- Writable mounts always operate on raw templates, so `rw=true` cannot be combined with `interpolated=true`: syncing back resolved files would leak secret values into the source.
-- A file whose contents are not UTF-8 text (a database or compiled file the app writes there) cannot be stored in Cicada: it is skipped with a warning and stays local, and the rest of the mount keeps syncing.
-
-Files larger than a transport can carry are skipped, never fatal:
-
-| Path | Cap | A file over it |
-|---|---|---|
-| [Device websocket](./setup/connect-devices.mdx#device-connection), both directions | **64 MiB** per message | Push: skipped with a warning, stays local, the rest of the mount keeps syncing. Fetch (any tmpfs mount): Core answers `413`, the file is skipped with one warning per version of it. |
-| `transport=http` push | **2 MiB** of request body, read before Core verifies the device's signature | Core refuses it with `413`; a local file whose push would exceed that once JSON encoded is skipped with a warning and stays local. |
-| `transport=http` fetch | no cap of its own | A mount with `transport=http` fetches the files the websocket cannot carry. |
-| A proxy in front of Core | its own limit (nginx's `client_max_body_size` defaults to 1 MB) | A push it refuses with `413` is skipped the same way. |
-
-<details>
-<summary>Files turned into folders, edits during a sync, and over-sized files on tmpfs and FUSE</summary>
-
-- A file replaced by a folder (or the reverse) is not pushed, nor is anything inside it, nor anything created in a folder Cicada deleted meanwhile: Cicada's version is restored.
-- A sync never undoes an edit made while it was running.
-
-A local file over the push limit of its mount's transport is not even read: Periphery sees its size alone, never pushes it, never removes it (in Cicada or locally), and overwrites it only when Cicada's version of that path changes. A file skipped on fetch keeps whatever the mount holds at its path, and nothing is pushed for it until it can be fetched again, when a local edit made meanwhile is weighed against Cicada's version as usual.
-
-**Over-sized files on FUSE mounts**
-
-- Over HTTP, a request carrying the whole file (a truncate that shrinks it, or a rename over another file) fails with `EFBIG`.
-- Over the websocket, reading one fails with `EFBIG` (a read-only open fetches the contents, so it fails there already), as does anything else that needs them: a truncate that shrinks it, or renaming it over another file.
-- Writing to it, `chmod`, renaming it to a free name and deleting it go through: Core answers those with the whole file as well, but the mount has no use for the answer and takes Core's `413` in its place as done.
-- Files that big belong outside a config filesystem anyway.
-
-</details>
-
-## Environment file mounts
-
-Periphery can also keep the secrets of one or more [environments](./environments.md) written to a single `.env` file, for `env_file:` in compose, systemd `EnvironmentFile=`, or anything else reading dotenv. With `kind=dir` it writes a [directory with one file per secret](#secret-directory-mounts) instead, and with `kind=kubernetes` it writes them into a [Kubernetes Secret](#kubernetes-secret-mounts) through the cluster's API. Environment mounts are declared in the `environments` config field (or `CICADA_ENVIRONMENTS`, specs separated by `;` or newlines).
+The default `kind=env` writes one **`.env` file**, for `env_file:` in compose, systemd `EnvironmentFile=`, or anything else reading dotenv.
 
 ```toml title="periphery.config.toml"
 environments = [
@@ -165,24 +121,9 @@ environments = [
 ]
 ```
 
-- A spec starts with one or more environments (id or path, `,`- or `+`-separated), each first expanded to the ancestors it inherits, then merged in order with later ones winning on collisions. An environment already in the list keeps its first place, so a child wins over its ancestors wherever they are listed (see [Layering several environments](./environments.md#combining-environments)).
-- Entries resolved through [secret mappings](./environments.md#external-secret-providers) are included, local secrets taking priority, and secret descriptions become `#` comments above their entries.
+- Secret descriptions become `#` comments above their entries.
 - A value containing `$` is written single quoted (`DB_PASSWORD='pa$$word'`). Compose's `env_file:`, systemd and dotenv libraries read a single quoted value literally, where compose and the dotenv libraries that expand variables would substitute `$word` in an unquoted or double quoted one.
-- The device must be [granted](./access-control.md) every listed environment. An application that can load in-process gets the same content without a file through the [loader](./application-loader.md).
-
-| Parameter | Aliases | Default | Meaning |
-|---|---|---|---|
-| `kind=` | `format=` | `env` | The layout: `env` for one `.env` file, `dir` for a [secret directory](#secret-directory-mounts), or `kubernetes` for a [Kubernetes Secret](#kubernetes-secret-mounts). |
-| `mount=` | `local=` | `$default_mount_root/<path>/.env` | The file to write (the directory, with `kind=dir`, defaulting to `$default_mount_root/<path>/`). One environment nests by its path (`app/prod` lands at `$default_mount_root/app/prod/.env`); several join their paths with `-`, `/` becoming `-` (`app/prod,app2/prod` → `$default_mount_root/app-prod-app2-prod/.env`), so set `mount=` for those. Relative paths resolve under `$default_mount_root`. |
-| `uid=` / `gid=` | | periphery user / same as `uid` | Owner of the file(s). |
-| `mode=` | `perm=` | `0600` | Octal mode of the file(s), e.g. `0644`. |
-| `sync=` | `interval=` | `default_sync_interval` (`300s`) | Reconcile interval, same syntax and semantics as filesystem `sync=` (changes normally arrive pushed). |
-| `transport=` | | `default_transport` (`ws`) | `ws` or `http`, like the filesystem `transport=` parameter. |
-| `clear=` | | `true` | Truncate the file(s) on Periphery shutdown. `clear=false` keeps the secrets available across restarts. |
-
 - The file is written atomically (temp file + rename) and updated in place, so bind mounts of it stay valid.
-- Keep the target under a tmpfs: Periphery warns when it isn't, since the secrets would land on persistent storage.
-- Changes arrive pushed over the websocket, and the file is re-fetched only when the environments' secret material changed.
 
 <details>
 <summary>Values containing both `$` and a `'` or a line break</summary>
@@ -228,12 +169,12 @@ environments = [
 hooks = ["app/prod|rollout=deployment/app|namespace=apps"]
 ```
 
-| Parameter | Aliases | Default | Meaning |
-|---|---|---|---|
-| `secret=` | `name=` | the environments (`app/prod` → `app-prod`) | The Secret's name, a lowercase DNS subdomain name. |
-| `namespace=` | `ns=` | `kubernetes_namespace`, else the pod's own | Where the Secret lives. It has to exist: the mount creates the Secret, never the namespace. |
-| `secret_type=` | | `Opaque` | The Secret's `type`, which Kubernetes never lets change afterwards. A typed Secret has required keys: `kubernetes.io/basic-auth` needs `username` or `password`, `kubernetes.io/tls` needs `tls.crt` and `tls.key`, `kubernetes.io/dockerconfigjson` needs `.dockerconfigjson`, so name the secrets accordingly, or the API refuses the write, logged and retried every sync. |
-| `sync=`, `transport=` | | as above | As for every environment mount. `mount=` is refused, and `uid=`, `gid=`, `mode=` and `clear=` are ignored: nothing is written to the device. |
+| Parameter             | Aliases | Default                                    | Meaning                                                                                                                                                                                                                                                                                                                                                                       |
+| --------------------- | ------- | ------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `secret=`             | `name=` | the environments (`app/prod` → `app-prod`) | The Secret's name, a lowercase DNS subdomain name.                                                                                                                                                                                                                                                                                                                            |
+| `namespace=`          | `ns=`   | `kubernetes_namespace`, else the pod's own | Where the Secret lives. It has to exist: the mount creates the Secret, never the namespace.                                                                                                                                                                                                                                                                                   |
+| `secret_type=`        |         | `Opaque`                                   | The Secret's `type`, which Kubernetes never lets change afterwards. A typed Secret has required keys: `kubernetes.io/basic-auth` needs `username` or `password`, `kubernetes.io/tls` needs `tls.crt` and `tls.key`, `kubernetes.io/dockerconfigjson` needs `.dockerconfigjson`, so name the secrets accordingly, or the API refuses the write, logged and retried every sync. |
+| `sync=`, `transport=` |         | as above                                   | As for every environment mount. `mount=` is refused, and `uid=`, `gid=`, `mode=` and `clear=` are ignored: nothing is written to the device.                                                                                                                                                                                                                                  |
 
 - Every sync brings the Secret to hold exactly the current secrets, like a secret directory: a removed secret's key is removed, and the Secret is written only when a key differs, at the version read, so a concurrent change made elsewhere fails the write and the next pass redoes it.
 - The Secret is labeled `app.kubernetes.io/managed-by=cicada-periphery` and annotated with its environments. A Secret that exists without the label belongs to something else and is never rewritten: the mount is refused for good, and so is one of another `secret_type`, so name another Secret or delete that one, then restart Periphery. A request the service account is not allowed (a verb missing from its Role) fails the sync and is retried, so a Role fixed afterwards takes effect without a restart. The Secret is updated with a merge patch, so other labels and annotations, owner references and finalizers on it stay; the mount's own annotation is brought current when the spec's environments change, a write that runs no hook. A Secret made [immutable](https://kubernetes.io/docs/concepts/configuration/secret/#secret-immutable) never takes another key: the mount is refused for good when the secrets differ from what it holds. The secrets together may hold 1 MiB at most, the API's limit, checked before anything is sent.
@@ -263,7 +204,89 @@ rules:
 
 </details>
 
-## Kubernetes mounts
+## Filesystem mounts
+
+A filesystem mount delivers a [filesystem](./filesystems.md), or one folder or file of it with `path=`, with its templates interpolated from the environments `env=` names (see [Templates](./templates.md)): into a RAM-backed [tmpfs](#tmpfs-mounts) by default, into a [Kubernetes Secret or ConfigMap](#kubernetes-mounts) with `kind=kubernetes`, or served live over [FUSE](#fuse-mounts) with `kind=fuse`. They are declared in the `filesystems` config field, or `CICADA_FILESYSTEMS`.
+
+```toml title="periphery.config.toml"
+filesystems = [
+  "app1",                                      # tmpfs mount at /run/cicada/app1
+  "app2|mount=/custom/app2|uid=1000|rw=true",  # custom mountpoint, owned by uid 1000, writable
+  "app4|env=app/prod",                         # interpolate secrets from 'app/prod' (and 'app', which it inherits)
+  "netbird|path=conf/config.yaml",             # deliver a single file from the filesystem
+  "app-config|kind=kubernetes|env=app/prod",   # the files at the root of app-config as the Secret app-config in the pod's namespace
+]
+```
+
+Its own parameters are listed under [Filesystem mount parameters](#filesystem-mount-parameters).
+
+### Tmpfs mounts
+
+The default kind syncs the filesystem into a **RAM-backed tmpfs**, so secrets and config exist only in memory, and a bind mount of the directory carries them into a container (see [Delivering to containers](#delivering-to-containers)).
+
+- A mountpoint already on a tmpfs is used as-is with no special privileges: the default root `/run/cicada` sits under `/run`, a tmpfs on any systemd distro, so the out-of-the-box setup needs no extra capabilities.
+- Otherwise Periphery mounts a tmpfs at the mountpoint itself, which requires root or `CAP_SYS_ADMIN`. In a container, a tmpfs mounted below a bound in mount root reaches the host (and the applications) only through shared propagation, `:rshared` on the bind or `mountPropagation: Bidirectional` in Kubernetes: without it Periphery refuses the mount and says so. A mount root on a tmpfs the applications share, such as the host's `/run/cicada`, needs neither.
+- Single-file delivery (`path=` naming a file) requires the target to already be under an existing tmpfs.
+- Read-only mounts (`rw=false`) need no root either.
+- Nothing nested deeper than 256 folders is synced, in either direction: Periphery warns and leaves it out.
+- A name longer than the 255 bytes a directory entry holds is skipped with a warning instead of failing the whole sync.
+
+<details>
+<summary>Unprivileged read-only syncs, and where over-long names come from</summary>
+
+- A read-only mount's files carry no write bits, so an unprivileged Periphery lifts the owner write bit only while writing and restores it right after, including when a sync fails half way. A sync with nothing to change never touches the tree; root ignores modes entirely.
+- Core refuses names over 255 bytes from its API, but a git [filesystem provider](./filesystems.md#filesystem-providers) keeps repository names (a Cicada source skips the names Core would refuse); every name up to that length is written, since Periphery's own staging and sync state files next to it shorten long names to fit.
+
+</details>
+
+#### Lifecycle
+
+The tmpfs lifecycle is deliberately **independent of Periphery**. An existing tmpfs is reused on start, and on shutdown the contents are cleared while the mount itself stays in place, so bind mounts into running containers survive Periphery restarts and upgrades and the files reappear as soon as the agent is back.
+
+|                                               | `clear=true` (default)                              | `clear=false`                                                                                                         |
+| --------------------------------------------- | --------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| On shutdown                                   | Files truncated in place; the mount stays.          | Contents kept, for services that must survive an agent outage. Sync state is kept alongside in a `.cicada-base` file. |
+| On restart                                    | The tmpfs is reused and refilled by the first sync. | The tmpfs is reused with its contents already there.                                                                  |
+| `rw=true` edits made while Periphery was down | Lost.                                               | Pushed on the next start.                                                                                             |
+
+Periphery never removes anything under `default_mount_root` it is not currently configured to mount, since the root may be shared with other Periphery instances or other software. A filesystem removed from the config, or moved to a custom `mount=`, leaves its old entry behind (emptied by the last graceful shutdown when `clear=true`): remove it by hand, and lazily unmount a FUSE mount left from an unclean exit first (`fusermount -uz <path>`).
+
+### Writable mounts
+
+With `rw=true`, local changes on a tmpfs mount are pushed back to Cicada on each sync, turning the mount into an editing surface (a FUSE mount [writes straight to Core](#writing-through-a-fuse-mount) instead). Contents are rewritten only when Cicada's version differs from the one the device last synced, nothing is removed that the sync did not plan to remove, and if anything changed locally meanwhile the mount syncs again straight away.
+
+- Periphery watches writable mounts with inotify, so an edit triggers a sync immediately and reaches Cicada within a second; the `sync` interval is the safety net if the watch cannot be established (inotify limits, where Periphery warns).
+- If a file changed both locally and in Cicada between syncs, Cicada wins.
+- Writable mounts always operate on raw templates, so `rw=true` cannot be combined with `interpolated=true`: syncing back resolved files would leak secret values into the source.
+- A file whose contents are not UTF-8 text (a database or compiled file the app writes there) cannot be stored in Cicada: it is skipped with a warning and stays local, and the rest of the mount keeps syncing.
+
+Files larger than a transport can carry are skipped, never fatal:
+
+| Path                                                                               | Cap                                                                         | A file over it                                                                                                                                                                       |
+| ---------------------------------------------------------------------------------- | --------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| [Device websocket](./setup/connect-devices.mdx#device-connection), both directions | **64 MiB** per message                                                      | Push: skipped with a warning, stays local, the rest of the mount keeps syncing. Fetch (any tmpfs mount): Core answers `413`, the file is skipped with one warning per version of it. |
+| `transport=http` push                                                              | **2 MiB** of request body, read before Core verifies the device's signature | Core refuses it with `413`; a local file whose push would exceed that once JSON encoded is skipped with a warning and stays local.                                                   |
+| `transport=http` fetch                                                             | no cap of its own                                                           | A mount with `transport=http` fetches the files the websocket cannot carry.                                                                                                          |
+| A proxy in front of Core                                                           | its own limit (nginx's `client_max_body_size` defaults to 1 MB)             | A push it refuses with `413` is skipped the same way.                                                                                                                                |
+
+<details>
+<summary>Files turned into folders, edits during a sync, and over-sized files on tmpfs and FUSE</summary>
+
+- A file replaced by a folder (or the reverse) is not pushed, nor is anything inside it, nor anything created in a folder Cicada deleted meanwhile: Cicada's version is restored.
+- A sync never undoes an edit made while it was running.
+
+A local file over the push limit of its mount's transport is not even read: Periphery sees its size alone, never pushes it, never removes it (in Cicada or locally), and overwrites it only when Cicada's version of that path changes. A file skipped on fetch keeps whatever the mount holds at its path, and nothing is pushed for it until it can be fetched again, when a local edit made meanwhile is weighed against Cicada's version as usual.
+
+**Over-sized files on FUSE mounts**
+
+- Over HTTP, a request carrying the whole file (a truncate that shrinks it, or a rename over another file) fails with `EFBIG`.
+- Over the websocket, reading one fails with `EFBIG` (a read-only open fetches the contents, so it fails there already), as does anything else that needs them: a truncate that shrinks it, or renaming it over another file.
+- Writing to it, `chmod`, renaming it to a free name and deleting it go through: Core answers those with the whole file as well, but the mount has no use for the answer and takes Core's `413` in its place as done.
+- Files that big belong outside a config filesystem anyway.
+
+</details>
+
+### Kubernetes mounts
 
 `kind=kubernetes` on a filesystem mount writes the files **directly under the mounted path** into a Kubernetes **Secret** or **ConfigMap**, one key per file, interpolated with `env=` like a read-only tmpfs mount delivers them, through the cluster's API. Pods then mount the object as a volume or read its keys, with nothing Cicada-specific in them, and a [`rollout=` hook](#rollout-restart-a-kubernetes-workload) rolls them when the files change. The API is reached the way [Kubernetes Secret mounts](#kubernetes-secret-mounts) of environments reach it, with the same service account.
 
@@ -276,15 +299,15 @@ filesystems = [
 hooks = ["app-config|rollout=deployment/app"]
 ```
 
-| Parameter | Aliases | Default | Meaning |
-|---|---|---|---|
-| `secret=` / `configmap=` | | a Secret named after the filesystem | The object written, one of the two. A ConfigMap holds the files as plain text in etcd, a Secret base64 encoded under the cluster's Secret handling: pick the Secret for anything interpolated with secrets. The default name is the filesystem's lowercased, with `_` and `/` as `-` (`App_Config` → `app-config`); two mounts of one filesystem (two folders of it, say) need names of their own. |
-| `namespace=` | `ns=` | `kubernetes_namespace`, else the pod's own | Where the object lives. It has to exist. |
-| `path=` | `folder=`, `file=`, `remote=` | the filesystem root | The folder whose direct files are written, or one file. A path that does not exist (or is removed later) fails the sync, which is retried: the object keeps what it holds until the path is back or the spec changes. |
-| `env=` | `envs=`, `environments=` | none | The environments the files are interpolated with, as for any mount. |
-| `interpolated=` | | `true` | `false` writes the raw templates. |
-| `secret_type=` | | `Opaque` | A Secret's `type`, with the [required keys](#kubernetes-secret-mounts) a typed Secret has. |
-| `sync=`, `transport=` | | as above | As for every mount. `mount=` and `rw=` are refused (nothing is on the device, nothing is written back), and `uid=`, `gid=`, `allow=` and `clear=` are ignored. |
+| Parameter                | Aliases                       | Default                                    | Meaning                                                                                                                                                                                                                                                                                                                                                                                            |
+| ------------------------ | ----------------------------- | ------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `secret=` / `configmap=` |                               | a Secret named after the filesystem        | The object written, one of the two. A ConfigMap holds the files as plain text in etcd, a Secret base64 encoded under the cluster's Secret handling: pick the Secret for anything interpolated with secrets. The default name is the filesystem's lowercased, with `_` and `/` as `-` (`App_Config` → `app-config`); two mounts of one filesystem (two folders of it, say) need names of their own. |
+| `namespace=`             | `ns=`                         | `kubernetes_namespace`, else the pod's own | Where the object lives. It has to exist.                                                                                                                                                                                                                                                                                                                                                           |
+| `path=`                  | `folder=`, `file=`, `remote=` | the filesystem root                        | The folder whose direct files are written, or one file. A path that does not exist (or is removed later) fails the sync, which is retried: the object keeps what it holds until the path is back or the spec changes.                                                                                                                                                                              |
+| `env=`                   | `envs=`, `environments=`      | none                                       | The environments the files are interpolated with, as for any mount.                                                                                                                                                                                                                                                                                                                                |
+| `interpolated=`          |                               | `true`                                     | `false` writes the raw templates.                                                                                                                                                                                                                                                                                                                                                                  |
+| `secret_type=`           |                               | `Opaque`                                   | A Secret's `type`, with the [required keys](#kubernetes-secret-mounts) a typed Secret has.                                                                                                                                                                                                                                                                                                         |
+| `sync=`, `transport=`    |                               | as above                                   | As for every mount. `mount=` and `rw=` are refused (nothing is on the device, nothing is written back), and `uid=`, `gid=`, `allow=` and `clear=` are ignored.                                                                                                                                                                                                                                     |
 
 - A key is a file name made of alphanumerics, `-`, `_` and `.`: a file with another name is skipped with a warning (when it is the one file `path=` names, the sync fails instead). A folder below the path cannot be carried by a flat object and is skipped with a warning: mount it as an object of its own with `path=`.
 - The object is written exactly like an environment's Secret: brought to hold the current files on every sync, created when missing, patched at the version read when a key differs, labeled `app.kubernetes.io/managed-by=cicada-periphery` and annotated with the filesystem, its path and the environments, never rewritten when it exists without the label, left in place on shutdown. The [first-sync rule](#when-hooks-run) and the retries apply the same. A label or annotation that fell behind the spec (a changed `path=` or `env=` with the same files) is brought current without running the hooks.
@@ -292,9 +315,56 @@ hooks = ["app-config|rollout=deployment/app"]
 - An object holds 1 MiB at most, the API's limit for both kinds: files over it together fail the sync before anything is sent. An object made [immutable](https://kubernetes.io/docs/concepts/configuration/secret/#secret-immutable) never takes another key: the mount is refused for good when the files differ from what it holds, and left to its sync (and its metadata) when they do not.
 - A hook selects the mount by the filesystem's name (`app-config`) or by `<namespace>/<name>` (`apps/app-certs`), as it selects an [environment's Secret](#kubernetes-secret-mounts). `kind=k8s` is an alias of `kind=kubernetes`.
 
+### FUSE mounts
+
+`kind=fuse` serves the filesystem live, so **opening a file hits Cicada Core** and devices see current contents without a sync interval. Two short caches sit in front, and the trade-off is a hard runtime dependency on Core. Every node is presented as owned by the mounting user. FUSE mounts are served by Periphery running as a [binary on the host](./setup/connect-devices.mdx#fuse-mounts), not from the container images.
+
+:::note
+FUSE mode is not recommended to use with container mounts due to node stability. For example, Periphery restarts recreate the FUSE filesystem, breaking any active container mounts. The application inside then fails to read anything over the mount paths until the container is also recreated.
+:::
+
+| Operation                                      | Behavior                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| ---------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Open a file                                    | Contents are fetched once on open and served from that snapshot until close. An open of a file that is already open shares its snapshot instead, one Core read and one decrypted copy for all of them, for 10 seconds at most and until a write through the mount or a change Core pushes for the filesystem; descriptors already open keep reading theirs. Once the last one closes, the next open fetches afresh. Only opening a file reads its contents. |
+| `ls -l`, `stat`, directory listing             | The kernel caches directory entries and attributes for 10 seconds, so they can trail a change by that long.                                                                                                                                                                                                                                                                                                                                                 |
+| Attribute read (`stat`)                        | Fetches metadata only: Core reports the file size (measured after interpolation on an interpolated mount) without shipping contents. Cheap, and leaves no [audit](./audit-logs.md) record.                                                                                                                                                                                                                                                                  |
+| `access(X_OK)` (`test -x`, `cd` into a folder) | Follows the owner's execute bit of the node's mode.                                                                                                                                                                                                                                                                                                                                                                                                         |
+| Core connection down                           | Reads fail immediately with `ENOTCONN` rather than hanging. Snapshots are not shared meanwhile, since no change could reach the mount.                                                                                                                                                                                                                                                                                                                      |
+| Core slow                                      | Reads block up to `core_request_timeout_secs` (default `10`), so keep that low.                                                                                                                                                                                                                                                                                                                                                                             |
+| `transport=http`, Core unreachable             | There is no connection to observe, so each read costs up to `core_connect_timeout_secs` (default `5`) instead.                                                                                                                                                                                                                                                                                                                                              |
+
+#### Writing through a FUSE mount
+
+With `rw=true`, writes also go straight to Core, one request per chunk the kernel hands over. File contents must stay valid UTF-8 text: a write of binary data fails with `EIO`.
+
+- A save (open, write, close) records a single [checkpoint](./checkpoints.md), of the contents the file is closed with: the chunks, a truncate on open (`O_TRUNC`) and an `ftruncate` in between record none of their own. A `truncate` by path is a change of its own and checkpoints as usual.
+- Growing a file by truncating it is capped at 8 MiB (`EFBIG`), since the zeros filled in have to come back over the websocket. So is a write starting past the end of the file, whose gap is zero filled the same way.
+- A uid granted read-only access by `allow=` fails `access(W_OK)` (`test -w`) as it fails a write.
+
+<details>
+<summary>Rename, replace and rmdir semantics</summary>
+
+- Renaming over an existing name replaces it, as POSIX says, which is how `sed -i` and most editors save (write a temp file, rename it over the original). The replaced file keeps its identity in Cicada, meaning its checkpoint history and per-file modes, and takes the new contents and mode as one change. The renamed temp file is archived like any deleted file, with the checkpoint its own close recorded, so each such save also leaves a copy of the contents in the archive until it is purged.
+- A folder replaces only an empty folder (`ENOTEMPTY` otherwise), `mv -n` (`RENAME_NOREPLACE`) never replaces, and exchanging two names is not supported (`EINVAL`).
+- For up to the 10 second cache, the kernel may still resolve the replaced name to the temp file, which is gone. It gets `ESTALE` for that and looks the name up again, so path based access keeps working. A descriptor still open on the temp file cannot write through it after the rename (`ESTALE` too), which the usual write, close, rename sequence never does.
+- `rmdir` removes an empty folder only (`ENOTEMPTY` otherwise), rather than archiving the folder with everything below it. The emptiness check and the delete are two requests, so a file created in the folder in between is archived with it.
+
+</details>
+
+<details>
+<summary>UTF-8 and chunked writes</summary>
+
+- The kernel does not know about UTF-8: it hands a large write over in chunks wherever the byte count falls, and buffered writers (C stdio, Python) cut their own flushes the same way, so a chunk can end inside a multi-byte character.
+- Periphery holds such an incomplete character back, at most 3 bytes, and sends it with the write that continues it. Meanwhile the file's size and reads through the mount include it.
+- Anything else sends it first, as it is: a write elsewhere in the file or a truncate (unless it cuts the bytes off), which fails with `EIO` if Core refuses the bytes as an incomplete character.
+- Closing a descriptor sends it too, and `close` fails with `EIO` on a refusal, but the character stays held: the descriptor closed need not be the one writing (a duplicate, or a child process's inherited copy), and the next write through the open file still continues it. Only the last close of the file sends it for good, logging a refusal.
+- A write starting in the middle of an existing character, with no held beginning to join, fails with `EIO` too.
+
+</details>
+
 ## Local file permissions
 
-A tmpfs mount is readable by its owner alone, and root. The mount directory and every folder without a `perm` in Cicada are `0700`, files without one `0600`, with the write bits off on a read-only mount. The owner is the Periphery user, or `uid=` / `gid=` when set (`gid` falls back to `uid`), so `uid=` is how a mount is handed to the application reading it.
+A tmpfs mount is readable by its owner alone, and root. The mount directory and every folder without a `perm` in Cicada are `0700`, files without one `0600`, with the write bits off on a read-only mount; an environment mount writes its file(s) `0600` unless `mode=` says otherwise. The owner is the Periphery user, or `uid=` / `gid=` when set (`gid` falls back to `uid`), so `uid=` is how a mount is handed to the application reading it.
 
 ```toml title="periphery.config.toml"
 filesystems = [
@@ -302,12 +372,12 @@ filesystems = [
 ]
 ```
 
-| You want | You need |
-|---|---|
-| An application to read a tmpfs mount | `uid=` its user: the files and folders are then its own, and no other user's. |
+| You want                                                                                            | You need                                                                                                                                                                                             |
+| --------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| An application to read a mount                                                                      | `uid=` its user: the files and folders are then its own, and no other user's.                                                                                                                        |
 | Files owned by another uid (`uid=` other than Periphery's own user, or `gid=` a group it is not in) | Root or `CAP_CHOWN`, which the Periphery images have. Without them the sync fails with `Failed to set owner <uid>:<gid>` and retries with backoff rather than silently delivering as the wrong user. |
-| Several users to read the same files | One mount per user, each at its own `mount=` with its own `uid=`, or a FUSE mount with `allow=`. Tmpfs mounts ignore `allow=`, with a warning. |
-| Extra uids on a FUSE mount | `allow=`, read-only unless marked `:rw` (`allow=1001:rw,1002`). |
+| Several users to read the same files                                                                | One mount per user, each at its own `mount=` with its own `uid=`, or a FUSE mount with `allow=`. Tmpfs mounts ignore `allow=`, with a warning.                                                       |
+| Extra uids on a FUSE mount                                                                          | `allow=`, read-only unless marked `:rw` (`allow=1001:rw,1002`).                                                                                                                                      |
 
 <details>
 <summary>Modes set in Cicada</summary>
@@ -325,7 +395,7 @@ filesystems = [
 - An existing root keeps any execute bits it already has for group and others, since another Periphery sharing it may have opened traversal for its own consumers; only read and write are stripped.
 - When the root is owned by another user, the default is left as is, provided it stays writable.
 - `default_mount_root_perm`, `default_mount_root_user` and `default_mount_root_group` override owner and permissions. An explicit setting is always applied, failing startup when it cannot be.
-- Sharing one root between Periphery instances running as *different* users is not supported, since the second cannot create entries in a `0700` / `0711` root.
+- Sharing one root between Periphery instances running as _different_ users is not supported, since the second cannot create entries in a `0700` / `0711` root.
 
 </details>
 
@@ -345,10 +415,10 @@ The container reads the file as its own user, so give the mount that uid with `u
 
 Periphery itself runs fine as a container for everything but FUSE; see [Connect Devices](./setup/connect-devices.mdx) for the compose file.
 
-| Mount kind | Periphery runs as |
-|---|---|
+| Mount kind                                | Periphery runs as                                                                                                                                           |
+| ----------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Tmpfs, environment file, secret directory | A container with the host's mount root bound in (`/run/cicada:/run/cicada`), with no privileges since `/run` is already a tmpfs. Or the binary on the host. |
-| FUSE | The [binary on the host](./setup/connect-devices.mdx#fuse-mounts) only. |
+| FUSE                                      | The [binary on the host](./setup/connect-devices.mdx#fuse-mounts) only.                                                                                     |
 
 ## Change hooks
 
@@ -385,12 +455,12 @@ flowchart LR
     E -->|newer change| B
 ```
 
-| Mount kind | Runs when |
-|---|---|
-| Tmpfs | A sync changed its tree: files written, removed or moved. A permission-only change is not a change, nor is a writable mount's own edit. |
-| Environment file, secret directory | A sync changed the file(s). |
-| Kubernetes Secret or ConfigMap | A sync wrote the object: keys added, changed or removed. A write the API applied but did not answer counts as well, so a hook may run once too often, never too rarely. |
-| FUSE (writes nothing) | What the mount serves moved, as Core's change events tell: for a filesystem change (a restore from the archive included), any change for a whole-filesystem mount, and a change of the listing of its `path=` folder (a path, kind, mode, interpolation or update stamp below it) for one serving a folder; for an environment change, a change of its environments' fingerprint on an interpolated mount. A lookup that fails fires it rather than missing a change, and so does Core's catch-all event (below). Never on a reconnect or a **Force sync**. |
+| Mount kind                         | Runs when                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| ---------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Tmpfs                              | A sync changed its tree: files written, removed or moved. A permission-only change is not a change, nor is a writable mount's own edit.                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| Environment file, secret directory | A sync changed the file(s).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| Kubernetes Secret or ConfigMap     | A sync wrote the object: keys added, changed or removed. A write the API applied but did not answer counts as well, so a hook may run once too often, never too rarely.                                                                                                                                                                                                                                                                                                                                                                                     |
+| FUSE (writes nothing)              | What the mount serves moved, as Core's change events tell: for a filesystem change (a restore from the archive included), any change for a whole-filesystem mount, and a change of the listing of its `path=` folder (a path, kind, mode, interpolation or update stamp below it) for one serving a folder; for an environment change, a change of its environments' fingerprint on an interpolated mount. A lookup that fails fires it rather than missing a change, and so does Core's catch-all event (below). Never on a reconnect or a **Force sync**. |
 
 On a mount's first sync after Periphery starts, a hook runs only when the target already held different, non-empty contents. With the default `clear=true` option, the shutdown cleared every file, so the refill on the next start is not a change. A Periphery restart or upgrade never restarts the applications. A Kubernetes Secret is left in place instead, so a restart finds it holding the current values and runs nothing, and finds a change made while Periphery was down as a secret directory would.
 
@@ -422,37 +492,36 @@ On a mount's first sync after Periphery starts, a hook runs only when the target
 
 </details>
 
-
 ### Hook spec syntax
 
 A spec starts with the **mounts** it applies to, `,`-separated, then `|`-separated `key=value` parameters, exactly one of which names the action. Values may not contain `|`, and through `CICADA_HOOKS` not `;` either, so a header holding one goes in the config file. Periphery reports a hook whose mounts match none of the configured ones at startup, and it never runs.
 
-| Selector | Matches |
-|---|---|
-| `app1` | The filesystem mount named `app1`. |
-| `app+prod` | The environment mount merging `app` and `prod`, its environments joined with `+`. A single environment is just its path, `app/prod`. |
-| `/custom/app2` | The mount at that absolute mountpoint. |
-| `netbird/config.yaml` | A path relative to `default_mount_root`, including single files. |
-| `*` | Every mount. |
+| Selector              | Matches                                                                                                                              |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| `app1`                | The filesystem mount named `app1`.                                                                                                   |
+| `app+prod`            | The environment mount merging `app` and `prod`, its environments joined with `+`. A single environment is just its path, `app/prod`. |
+| `/custom/app2`        | The mount at that absolute mountpoint.                                                                                               |
+| `netbird/config.yaml` | A path relative to `default_mount_root`, including single files.                                                                     |
+| `*`                   | Every mount.                                                                                                                         |
 
 Two parameters apply to every action:
 
-| Parameter | Default | Meaning |
-|---|---|---|
+| Parameter   | Default                        | Meaning                                                                                                                                                                                                                                                                                                                                 |
+| ----------- | ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `debounce=` | `hook_debounce_ms` (`1000` ms) | How long after a change the hook waits for further changes before running, so an application with several mounts restarts once per change wave. Capped at five times this value under constant churn. A duration: `500ms`, `2s`, `1m`; a bare number is seconds (`debounce=2` is two seconds, unlike `hook_debounce_ms`). At most `1h`. |
-| `retries=` | `3` | How often a failed run is retried, with backoff (1s, 2s, 4s, ...). A newer change cancels the retries and runs afresh. |
+| `retries=`  | `3`                            | How often a failed run is retried, with backoff (1s, 2s, 4s, ...). A newer change cancels the retries and runs afresh.                                                                                                                                                                                                                  |
 
 ### `docker=`: restart or signal a container
 
 `docker=<name>` restarts the container through the Docker Engine API, and `docker=label:<key>=<value>` every running container carrying that label, one after another (a rolling restart). The API is reached at `docker_host` (`CICADA_DOCKER_HOST`, in `DOCKER_HOST` syntax), or the spec's own `host=`.
 
-| Parameter | Default | Meaning |
-|---|---|---|
-| `label:<key>=<value>` (as the target) | | Every running container carrying that label; `label:<key>` matches any value. |
-| `signal=` | none (restart) | Send this signal instead of restarting (`docker kill -s`), for applications that reload on one: `signal=HUP`. |
-| `timeout=` / `t=` | the container's own stop timeout (compose's `stop_grace_period`, 10s when unset) | How long a restart waits for the container to stop before killing it. Whole seconds: `45`, `45s`, `2m`. |
-| `all=` | `false` | Let a label match stopped containers too, which a restart starts. |
-| `host=` | `docker_host` (`unix:///var/run/docker.sock`) | Where the Docker API is, in `DOCKER_HOST` syntax. The daemon takes no credentials, so any in a `tcp://` or `http(s)://` host are dropped with a warning (a proxy asking for Basic authentication is not supported), and the startup config log hides them. |
+| Parameter                             | Default                                                                          | Meaning                                                                                                                                                                                                                                                    |
+| ------------------------------------- | -------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `label:<key>=<value>` (as the target) |                                                                                  | Every running container carrying that label; `label:<key>` matches any value.                                                                                                                                                                              |
+| `signal=`                             | none (restart)                                                                   | Send this signal instead of restarting (`docker kill -s`), for applications that reload on one: `signal=HUP`.                                                                                                                                              |
+| `timeout=` / `t=`                     | the container's own stop timeout (compose's `stop_grace_period`, 10s when unset) | How long a restart waits for the container to stop before killing it. Whole seconds: `45`, `45s`, `2m`.                                                                                                                                                    |
+| `all=`                                | `false`                                                                          | Let a label match stopped containers too, which a restart starts.                                                                                                                                                                                          |
+| `host=`                               | `docker_host` (`unix:///var/run/docker.sock`)                                    | Where the Docker API is, in `DOCKER_HOST` syntax. The daemon takes no credentials, so any in a `tcp://` or `http(s)://` host are dropped with a warning (a proxy asking for Basic authentication is not supported), and the startup config log hides them. |
 
 There are two postures for reaching the API.
 
@@ -490,7 +559,7 @@ services:
 
 Two things about the container side:
 
-- Compose's `env_file:` is read when the container is *created*, so a restart never picks up a changed env file. Bind mount the file into the container and have the application read it (a `.env` loader, `*_FILE` variables pointing at a [secret directory](#secret-directory-mounts), or the [loader](./application-loader.md)), and a restart is enough; a container that must be recreated is an `exec=docker compose up -d app` on a host with the CLI.
+- Compose's `env_file:` is read when the container is _created_, so a restart never picks up a changed env file. Bind mount the file into the container and have the application read it (a `.env` loader, `*_FILE` variables pointing at a [secret directory](#secret-directory-mounts), or the [loader](./application-loader.md)), and a restart is enough; a container that must be recreated is an `exec=docker compose up -d app` on a host with the CLI.
 - A signal reaches the container's PID 1, and an application running as PID 1 ignores a signal it has no handler for, so `signal=HUP` only helps applications that handle it. With `init: true` the application is not PID 1 and default actions apply: `HUP` then terminates an application without a handler, and the restart policy brings it back. When in doubt, restart.
 
 <details>
@@ -498,10 +567,10 @@ Two things about the container side:
 
 A restart request answers once the container is back up, so Periphery waits for it up to that stop timeout plus 30s, or up to 5 minutes without `timeout=`; every other Docker request gets 30s.
 
-| Docker answers | Outcome |
-|---|---|
-| `409` (not running), `404` (no such container), `403` (denied by the proxy) | Logged, not retried. |
-| A daemon error, or an unreachable API | Retried, with backoff. |
+| Docker answers                                                              | Outcome                |
+| --------------------------------------------------------------------------- | ---------------------- |
+| `409` (not running), `404` (no such container), `403` (denied by the proxy) | Logged, not retried.   |
+| A daemon error, or an unreachable API                                       | Retried, with backoff. |
 
 </details>
 
@@ -516,10 +585,10 @@ hooks = [
 ]
 ```
 
-| Parameter | Default | Meaning |
-|---|---|---|
-| `namespace=` | `kubernetes_namespace`, else the pod's own | Where the workload is. |
-| `timeout=` | `10s` | For the patch request, a duration like the `http=` one. |
+| Parameter    | Default                                    | Meaning                                                 |
+| ------------ | ------------------------------------------ | ------------------------------------------------------- |
+| `namespace=` | `kubernetes_namespace`, else the pod's own | Where the workload is.                                  |
+| `timeout=`   | `10s`                                      | For the patch request, a duration like the `http=` one. |
 
 - A `2xx` is done; a `409`, `408` or `429`, a `5xx`, a connection failure and a timeout are retried; any other refusal (a workload that does not exist, a permission the service account lacks) is logged and not retried.
 - A paused Deployment and a workload with `updateStrategy: OnDelete` take the patch and roll nothing, as `kubectl` warns.
@@ -529,17 +598,17 @@ hooks = [
 
 `http=<url>` sends a request, `POST` unless `method=` says otherwise: prometheus' and alertmanager's `/-/reload` (with `--web.enable-lifecycle`), any reload endpoint or webhook. `http=file:<path>` reads the url from a file instead (see [below](#webhook-urls-holding-a-token)).
 
-| Parameter | Default | Meaning |
-|---|---|---|
-| `method=` | `POST` | The request method. |
-| `header=` | none | `header=Name: value`, repeatable. |
-| `bearer=` | none | An `Authorization: Bearer` header. |
-| `body=` | none | The request body. `{{now}}` (RFC 3339, UTC), `{{mounts}}`, `{{mountpoints}}`, `{{environments}}` and `{{trigger}}` are replaced, literally (nothing is escaped). |
-| `content_type=` | none | The `Content-Type` header. |
-| `timeout=` | `10s` | For the whole request. A duration: `500ms`, `10s`, `1m`; a bare number is seconds. |
-| `insecure=` | `false` | Skip TLS verification. |
-| `ca=` | none | A PEM bundle of extra root certificates to trust. |
-| `unix=` | none | Send over this unix socket instead of TCP (the url's host is then ignored). |
+| Parameter       | Default | Meaning                                                                                                                                                          |
+| --------------- | ------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `method=`       | `POST`  | The request method.                                                                                                                                              |
+| `header=`       | none    | `header=Name: value`, repeatable.                                                                                                                                |
+| `bearer=`       | none    | An `Authorization: Bearer` header.                                                                                                                               |
+| `body=`         | none    | The request body. `{{now}}` (RFC 3339, UTC), `{{mounts}}`, `{{mountpoints}}`, `{{environments}}` and `{{trigger}}` are replaced, literally (nothing is escaped). |
+| `content_type=` | none    | The `Content-Type` header.                                                                                                                                       |
+| `timeout=`      | `10s`   | For the whole request. A duration: `500ms`, `10s`, `1m`; a bare number is seconds.                                                                               |
+| `insecure=`     | `false` | Skip TLS verification.                                                                                                                                           |
+| `ca=`           | none    | A PEM bundle of extra root certificates to trust.                                                                                                                |
+| `unix=`         | none    | Send over this unix socket instead of TCP (the url's host is then ignored).                                                                                      |
 
 - A `bearer=` or header value of `file:<path>` is read from the file each time the hook fires, so a rotated token (a Kubernetes projected service account token) is always current.
 - The startup config log and every hook log line redact `bearer=` and `header=` values and the url's credentials and query (a docker `host=` and `docker_host` too), while `body=` and the url's path stay visible.
@@ -584,13 +653,13 @@ hooks = [
 
 `exec=<command line>` runs the command, split like a shell would (quotes and escapes honored) but without one, so nothing is expanded, and kills its whole process group (a shell's children included) when it has not exited after `timeout=` (default `60s`, a duration like the `http=` one). It covers what the other actions do not: `systemctl reload nginx` on a bare host, `docker compose up -d app` where a container must be recreated.
 
-| The command gets | Value |
-|---|---|
-| `CICADA_HOOK_MOUNTS` | The changed mounts' names, comma separated. |
-| `CICADA_HOOK_MOUNTPOINTS` | Their mountpoints. |
-| `CICADA_HOOK_ENVIRONMENTS` | Every environment they use. |
-| `CICADA_HOOK_TRIGGER` | `sync`, or `event` for a FUSE mount. |
-| Everything else | Periphery's environment minus every `CICADA_*` variable (Periphery's own can hold its keys). |
+| The command gets           | Value                                                                                        |
+| -------------------------- | -------------------------------------------------------------------------------------------- |
+| `CICADA_HOOK_MOUNTS`       | The changed mounts' names, comma separated.                                                  |
+| `CICADA_HOOK_MOUNTPOINTS`  | Their mountpoints.                                                                           |
+| `CICADA_HOOK_ENVIRONMENTS` | Every environment they use.                                                                  |
+| `CICADA_HOOK_TRIGGER`      | `sync`, or `event` for a FUSE mount.                                                         |
+| Everything else            | Periphery's environment minus every `CICADA_*` variable (Periphery's own can hold its keys). |
 
 - Its output is logged, and a non-zero exit is retried.
 - The command line itself and the command's output are logged verbatim, so keep credentials out of them: a token belongs in a file the command reads, not in an argument.
@@ -609,59 +678,12 @@ hooks = [
 
 `kill=<signal>` (`HUP`, `USR1`, `TERM`, or a number) signals a process Periphery shares a PID namespace with: a Kubernetes pod with `shareProcessNamespace: true` (where the pause container is PID 1, so the application is not), or a compose service with `pid: "service:app"`. The process is named by exactly one of `pid=`, `pidfile=` or `comm=`.
 
-| Parameter | How the target is found |
-|---|---|
-| `pid=` | That pid, signaled as given. |
+| Parameter  | How the target is found                                                                                                                                                                                                                                                                                                                                                                   |
+| ---------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `pid=`     | That pid, signaled as given.                                                                                                                                                                                                                                                                                                                                                              |
 | `pidfile=` | The file is read when the hook fires and its pid signaled as given; an unreadable file means the application is not running, and nothing is done. It must be a regular file (a symlink at its name is refused), and the process must run as the pidfile's owner or as a `uid=` of the hook's mounts, or it is not signaled: whoever can write the file can only name their own processes. |
-| `comm=` | Every process with that command name whose parent is not named the same, so `comm=nginx` signals the master and not each worker. Signals go through a pidfd with a start-time check, so a pid recycled between the scan and the send is never hit. |
+| `comm=`    | Every process with that command name whose parent is not named the same, so `comm=nginx` signals the master and not each worker. Signals go through a pidfd with a start-time check, so a pid recycled between the scan and the send is never hit.                                                                                                                                        |
 
 - Periphery and its own children are never targets, and neither is PID 1: `pid=1` is refused, and a pidfile holding 1 (or Periphery's pid) is skipped with a warning.
 - Periphery needs the same uid as the process, or `CAP_KILL`.
 - A signal sent from inside the namespace to its PID 1 is ignored unless the process handles it (that even holds for `KILL`), so target something other than PID 1, or give the container `init: true`.
-
-## FUSE mounts
-
-`kind=fuse` serves the filesystem live, so **opening a file hits Cicada Core** and devices see current contents without a sync interval. Two short caches sit in front, and the trade-off is a hard runtime dependency on Core. Every node is presented as owned by the mounting user. FUSE mounts are served by Periphery running as a [binary on the host](./setup/connect-devices.mdx#fuse-mounts), not from the container images.
-
-:::note
-FUSE mode is not recommended to use with container mounts due to node stability. For example, Periphery restarts recreate the FUSE filesystem, breaking any active container mounts. The application inside then fails to read anything over the mount paths until the container is also recreated.
-:::
-
-| Operation | Behavior |
-|---|---|
-| Open a file | Contents are fetched once on open and served from that snapshot until close. An open of a file that is already open shares its snapshot instead, one Core read and one decrypted copy for all of them, for 10 seconds at most and until a write through the mount or a change Core pushes for the filesystem; descriptors already open keep reading theirs. Once the last one closes, the next open fetches afresh. Only opening a file reads its contents. |
-| `ls -l`, `stat`, directory listing | The kernel caches directory entries and attributes for 10 seconds, so they can trail a change by that long. |
-| Attribute read (`stat`) | Fetches metadata only: Core reports the file size (measured after interpolation on an interpolated mount) without shipping contents. Cheap, and leaves no [audit](./audit-logs.md) record. |
-| `access(X_OK)` (`test -x`, `cd` into a folder) | Follows the owner's execute bit of the node's mode. |
-| Core connection down | Reads fail immediately with `ENOTCONN` rather than hanging. Snapshots are not shared meanwhile, since no change could reach the mount. |
-| Core slow | Reads block up to `core_request_timeout_secs` (default `10`), so keep that low. |
-| `transport=http`, Core unreachable | There is no connection to observe, so each read costs up to `core_connect_timeout_secs` (default `5`) instead. |
-
-### Writing through a FUSE mount
-
-With `rw=true`, writes also go straight to Core, one request per chunk the kernel hands over. File contents must stay valid UTF-8 text: a write of binary data fails with `EIO`.
-
-- A save (open, write, close) records a single [checkpoint](./checkpoints.md), of the contents the file is closed with: the chunks, a truncate on open (`O_TRUNC`) and an `ftruncate` in between record none of their own. A `truncate` by path is a change of its own and checkpoints as usual.
-- Growing a file by truncating it is capped at 8 MiB (`EFBIG`), since the zeros filled in have to come back over the websocket. So is a write starting past the end of the file, whose gap is zero filled the same way.
-- A uid granted read-only access by `allow=` fails `access(W_OK)` (`test -w`) as it fails a write.
-
-<details>
-<summary>Rename, replace and rmdir semantics</summary>
-
-- Renaming over an existing name replaces it, as POSIX says, which is how `sed -i` and most editors save (write a temp file, rename it over the original). The replaced file keeps its identity in Cicada, meaning its checkpoint history and per-file modes, and takes the new contents and mode as one change. The renamed temp file is archived like any deleted file, with the checkpoint its own close recorded, so each such save also leaves a copy of the contents in the archive until it is purged.
-- A folder replaces only an empty folder (`ENOTEMPTY` otherwise), `mv -n` (`RENAME_NOREPLACE`) never replaces, and exchanging two names is not supported (`EINVAL`).
-- For up to the 10 second cache, the kernel may still resolve the replaced name to the temp file, which is gone. It gets `ESTALE` for that and looks the name up again, so path based access keeps working. A descriptor still open on the temp file cannot write through it after the rename (`ESTALE` too), which the usual write, close, rename sequence never does.
-- `rmdir` removes an empty folder only (`ENOTEMPTY` otherwise), rather than archiving the folder with everything below it. The emptiness check and the delete are two requests, so a file created in the folder in between is archived with it.
-
-</details>
-
-<details>
-<summary>UTF-8 and chunked writes</summary>
-
-- The kernel does not know about UTF-8: it hands a large write over in chunks wherever the byte count falls, and buffered writers (C stdio, Python) cut their own flushes the same way, so a chunk can end inside a multi-byte character.
-- Periphery holds such an incomplete character back, at most 3 bytes, and sends it with the write that continues it. Meanwhile the file's size and reads through the mount include it.
-- Anything else sends it first, as it is: a write elsewhere in the file or a truncate (unless it cuts the bytes off), which fails with `EIO` if Core refuses the bytes as an incomplete character.
-- Closing a descriptor sends it too, and `close` fails with `EIO` on a refusal, but the character stays held: the descriptor closed need not be the one writing (a duplicate, or a child process's inherited copy), and the next write through the open file still continues it. Only the last close of the file sends it for good, logging a refusal.
-- A write starting in the middle of an existing character, with no held beginning to join, fails with `EIO` too.
-
-</details>
