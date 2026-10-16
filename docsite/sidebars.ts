@@ -22,6 +22,7 @@ const sidebars: SidebarsConfig = {
     "templates",
     "mounts",
     "application-loader",
+    "kubernetes",
     "encryption",
     "checkpoints",
     "access-control",
