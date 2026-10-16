@@ -353,20 +353,7 @@ resource "cicada_secret_mapping" "barbican_prod_each" {
 
 ### Cicada secrets
 
-Reads the secrets from an environment on another Cicada Core, so Cores can be effectively chained. A mapping serves the remote environment's **full resolved view**, the same as an env file export. A remote Core can also act as a KMS, wrapping the master keys of its External [encryption keys](./encryption.md#cicada-keys), through a Cicada **key provider** with the same address and auth modes.
-
-```mermaid
-sequenceDiagram
-  participant P as Periphery mount
-  participant L as This Core
-  participant R as Remote Core
-  P->>L: sync, fingerprint first
-  L->>L: own secrets, then the mapping chain
-  L->>R: GetEnvironmentSecrets as the remote user
-  R-->>L: the remote environment's full resolved view
-  L->>L: cache per mapping for cache_ttl_secs
-  L-->>P: interpolated file or env file
-```
+Reads the secrets from an environment on another Cicada Core, so Cores can be effectively chained. A mapping serves the remote environment's **full resolved view**, the same as an env file export. A remote Core can also act as a [filesystem provider](./filesystems.md#cicada-filesystems) or an [encryption key provider](./encryption.md#cicada-keys) (KMS).
 
 #### Settings
 
@@ -400,6 +387,10 @@ resource "cicada_secret_mapping" "upstream_prod" {
 }
 ```
 
+:::warning
+Over plain `http://`, the secret values cross the network unencrypted, and anyone on the network path can forge responses. In API key mode, the API secret and the tokens travel in cleartext as well. A signing key keeps the credential off the wire, but not the values. **In any case, use https wherever possible**. Core logs a warning for any Cicada provider on `http://`, and the UI shows an alert indicator as well.
+:::
+
 #### Auth modes
 
 The provider acts on the remote Cicada as a user, using either a signing key or an api key to authenticate.
@@ -421,13 +412,6 @@ To rotate credentials without a gap:
 2. Send the new `credential_id` and credential in one update.
 3. Delete the old key on the remote (cuts off any active tokens).
 
-#### What a mapping serves
+#### Chaining Cicadas
 
-- The remote environment's **full resolved view**: the secrets it inherits from its ancestors, its own, and the values the remote's own secret mappings resolve for it.
-- Local secrets still win. A secret the local environment holds itself outranks the mapping, while the mapping outranks everything the local environment inherits from its own ancestors, so mapping `app/prod` onto a remote environment lets the remote's whole view, what it inherits included, override the local `app`.
-- One read grant on the remote environment, which covers what it inherits, serves values, names and change detection. Mounts follow the remote through its fingerprint (`GetEnvironmentsFingerprint`), which covers what the remote environment inherits, holds and maps, and when that is volatile, because one of the remote's own mappings cannot be fingerprinted, the local one is volatile too (see [Credential permissions](#credential-permissions)).
-- Mappings can chain across Cores, `A` mapping an environment of `B` that maps one of `C`. Each request carries the ids of the Cores it passed through, and a Core finding its own id among them refuses the request with `508 Loop Detected`. A hop count travels with the ids as the bound for chains the ids cannot tell apart, with requests past 8 Cores refused the same way. A Vault provider pointed at another Core's [Vault compatible API](./ecosystem/vault-api.md) also carries the id and hop count to perform the same checks.
-
-:::warning
-Over plain `http://`, the secret values cross the network unencrypted, and anyone on the network path can forge responses. In API key mode, the API secret and the tokens travel in cleartext as well. A signing key keeps the credential off the wire, but not the values. **In any case, use https wherever possible**. Core logs a warning for any Cicada provider on `http://`, and the UI shows an alert indicator as well.
-:::
+Mappings can chain across Cores, `A` mapping an environment of `B` that maps one of `C`. Each request carries the ids of the Cores it passed through, and a Core finding its own id among them refuses the request with `508 Loop Detected`. Requests past **8 Core hops** are refused the same way. A Vault provider pointed at another Core's [Vault compatible API](./ecosystem/vault-api.md) also carries the id and hop count to perform the same checks.

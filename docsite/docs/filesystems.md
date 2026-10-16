@@ -184,6 +184,16 @@ Changing the endpoint of a provider holding a credential needs the credential ag
 
 A git provider's endpoint is the host's base URL, and each attached filesystem names the repository path (`org/configs`). These are appended to form the clone URL.
 
+| Setting                                       | On         | Meaning                                                                                                                                                                                                                                                                                 |
+| --------------------------------------------- | ---------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Endpoint** (`endpoint`)                     | provider   | The host's base URL, eg. `https://gitlab.example.com`, without a trailing slash. Plain `http://` is refused with `400`. An endpoint that is not an `https://` URL (eg. a local path or a `file://` URL of a directory of repositories on the Core host) takes a **super admin** to set. |
+| **Https Token** (`credential` / `token_path`) | provider   | Optional, a public repository needs none. Supplied inline (encrypted under an encryption key) or as a file path on the **Core host**.                                                                                                                                                   |
+| **Repository** (`repo`)                       | filesystem | The repository path on the host, eg. `org/configs`, appended to the endpoint to form the clone URL, `https://gitlab.example.com/org/configs`.                                                                                                                                           |
+| **Ref** (`git_ref`)                           | filesystem | Optional. The branch or tag synced from. Omitted, the remote HEAD.                                                                                                                                                                                                                      |
+| **Subpath** (`subpath`)                       | filesystem | Optional. A folder of the repository, or a single file, which becomes the only file at the filesystem root. Empty means the repository root.                                                                                                                                            |
+
+#### Terraform example
+
 ```hcl
 # A self-hosted host with its token in a file on the Core host, polled
 # every minute. A public repository needs no credential at all.
@@ -204,32 +214,25 @@ resource "cicada_filesystem" "web" {
 }
 ```
 
-- A plain `http://` endpoint is refused with `400`.
-- An endpoint that is not an `https://` URL (eg. a local path or a `file://` URL) requires a **super admin** to configure.
+- **Test Repository** lists the remote's refs for a repository on the provider, verifying the endpoint, credential and repository.
 - Core keeps a bare clone of each synced repository under `repo_cache_path`. It is purely a cache, safe to clear at any time and fine on tmpfs, and anything missing is refetched on the next sync.
 - A fetch receives the ref's whole tree, whatever the subpath. There is a 2 GiB fetch limit.
-- The token is optional for public repositories.
 
 ### Cicada filesystems
 
-A Cicada provider can sync the filesystems of another Cicada Core, read through that Core's API as one of its users, just like a [Cicada secret provider](./environments.md#cicada-secrets). A remote Cicada can also serve as this one's KMS through a Cicada [key provider](./encryption.md#cicada-keys).
-
-- The credential works as for a [Cicada secret provider](./environments.md#cicada-secrets): an API key (`credential_id` is the key `K_…_K`, the credential its secret `S_…_S`), or, with no `credential_id`, the private key of a signing key of the remote user. The same checks, host, clock and proxy notes and `credential_id` rule apply. See [Remote Cicada identities](./access-control.md#remote-cicada-identities) for setting up the remote user.
-- Creating the provider, and every update changing its endpoint, credential or `credential_id`, verifies the credential against the remote.
-- **Test Connection** re-checks it, and given a remote filesystem, also that the remote user can read it (it lists no branches for a Cicada provider).
+A Cicada provider can sync the filesystems of another Cicada Core, read through that Core's API as one of its users. A remote Core can also act as a [secret provider](./environments.md#cicada-secrets) or an [encryption key provider](./encryption.md#cicada-keys) (KMS).
 
 #### Settings
 
-A filesystem's source on a Cicada provider takes these settings. Setting the source verifies it against the remote.
-
-| Setting                                         | Meaning                                                                                                                                                    |
-| ----------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Remote filesystem** (`repo`)                  | By id (`fs_…`) or name. Prefer the id, which survives renames.                                                                                             |
-| **Subpath** (`subpath`)                         | A folder of the remote filesystem, or a single file, which becomes the only file at the filesystem root. Empty means the whole filesystem.                 |
-| **Remote environments** (`source_environments`) | Empty by default (raw contents). Listing remote environments makes the remote render the files, see [Raw or rendered contents](#raw-or-rendered-contents). |
-
-
-- A filesystem created with a Cicada source and no `interpolation` takes the remote filesystem's mode, once: it stays the filesystem's own to change afterwards.
+| Setting                                                         | On         | Meaning                                                                                                                                                                                                                                                                |
+| --------------------------------------------------------------- | ---------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Cicada Core Address** (`endpoint`)                            | provider   | The remote Core's base URL, `http://` or `https://` (prefer https, see the warning below), eg. `https://cicada.example.com`, without a query or fragment, and never a local path. It must be another Core: an address reaching this Core itself is refused with `400`. |
+| **Auth** (`credential_id`)                                      | provider   | Chooses how the provider authenticates, in the same two modes as a Cicada secret provider (see [Auth modes](./environments.md#auth-modes)). **API Key** mode sets the remote **API Key** (`K_…_K`), **Signing Key** mode leaves it empty.                              |
+| **API Secret** or **Signing Key** (`credential` / `token_path`) | provider   | The API key's secret (`S_…_S`), or the signing key's private key, supplied inline (encrypted under an encryption key) or as a file path on the **Core host**. A Cicada provider always needs one.                                                                      |
+| **Remote Filesystem** (`repo`)                                  | filesystem | One filesystem on the remote, by id (`fs_…`) or name. Prefer the id, which survives renames.                                                                                                                                                                           |
+| **Remote Path** (`subpath`)                                     | filesystem | A folder of the remote filesystem, or a single file, which becomes the only file at the filesystem root. Empty means the whole filesystem.                                                                                                                             |
+| **Remote Environments** (`source_environments`)                 | filesystem | Empty by default (raw contents). Listing remote environments makes the remote render the files, see [Raw or rendered contents](#raw-or-rendered-contents).                                                                                                             |
+| `git_ref`                                                       | filesystem | Does not apply, a Cicada source has no ref: setting it is refused with `400`.                                                                                                                                                                                          |
 
 #### Terraform example
 
@@ -250,86 +253,46 @@ resource "cicada_filesystem" "app" {
 }
 ```
 
-#### What the sync mirrors
+:::warning
+Over plain `http://`, the file contents cross the network unencrypted, and anyone on the network path can forge responses. In API key mode, the API secret and the tokens travel in cleartext as well. A signing key keeps the credential off the wire, but not the values. **In any case, use https wherever possible**. Core logs a warning for any Cicada provider on `http://`, and the UI shows an alert indicator as well.
+:::
+
+#### Auth modes
+
+The provider acts on the remote Cicada as a user, using either a signing key or an api key to authenticate.
+
+| Mode        | `credential_id`      | Credential                                                                                  | Exposure                                                                                                                                                                         |
+| ----------- | -------------------- | ------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Signing key | _empty_              | the private key of one of the remote user's [signing keys](./ecosystem/api.md#signing-keys) | Each request is signed for the host of the remote Core's address, and the private key never leaves the local Core.                                                               |
+| API key     | The API key, `K_…_K` | The API secret, `S_…_S`                                                                     | The secret is sent only to the remote's `CreateApiToken` endpoint, which returns a one hour [API token](./ecosystem/api.md#short-lived-api-tokens) used for subsequent requests. |
+
+See [Remote Cicada identities](./access-control.md#remote-cicada-identities) for setting up the remote user and its keys.
+
+#### Changing or rotating the credential
+
+Changing `credential_id` to another API key or mode also needs the `credential` again in the same update. The reasoning is the same as for an [endpoint change](./access-control.md#changing-a-providers-endpoint), since the stored credential belongs to the old key or mode. Creating or updating a provider will test the credentials, and a failure to authenticate refuses the request. A remote user with admin rights is logged as a warning, since the provider only needs read grants.
+
+To rotate credentials without a gap:
+
+1. Create a new credential for the remote user.
+2. Send the new `credential_id` and credential in one update.
+3. Delete the old key on the remote (cuts off any active tokens).
+
+#### What is synced
 
 - **Files**, with their contents and permissions, masked to `0777` so setuid, setgid and sticky bits never reach devices.
-- **Interpolation modes** of the files, see [Raw or rendered contents](#raw-or-rendered-contents). The remote sets them, so changing a file's interpolation mode on a filesystem sourced from another Cicada Core is refused with `400`. Moving the source to a git provider resets them to `Inherit`.
-- **Folders**, derived from the files as with git, so an empty remote folder is not mirrored. A remote name that is not a valid node name here is skipped with a warning.
-
-#### Remote changes
-
-Remote changes land as they do from git.
-
-| Remote event                                                                                                                                 | Local effect                                                                                                                                                                                                      |
-| -------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| A file is edited                                                                                                                             | The file is fetched again and rewritten.                                                                                                                                                                          |
-| A file is archived or deleted                                                                                                                | The file is archived here. The removal is confirmed by listing the remote again before anything is archived, so a remote edit during a sync does not churn the local tree.                                        |
-| A file is renamed                                                                                                                            | The old file is archived and the new one created.                                                                                                                                                                 |
-| A file is over **64 MiB** (its size on the remote)                                                                                           | Skipped. It keeps its previous content and interpolation mode, even across a switch between raw and rendered contents.                                                                                            |
-| A file fails to fetch                                                                                                                        | It keeps its previous content while the rest apply. The source's last error names it, so the next sync retries.                                                                                                   |
-| The remote filesystem is archived, the subpath is gone, or the remote answers `403` or `404` (not found, or not granted to the remote user)  | The sync fails with that error and the local tree stays as it is.                                                                                                                                                 |
-| The source names its remote filesystem and the name now resolves to another one (the old filesystem renamed, another created under its name) | A source stays pinned to the filesystem it synced from, so the sync fails with "The remote filesystem '…' now resolves to another filesystem (fs\_…): point the source at that id to confirm" and keeps the tree. |
-
-<details>
-<summary>What a poll costs and records</summary>
-
-- A poll walks the remote tree with listings the remote does not record: one `GetFilesystem` and a `ListNodes` per folder.
-- It fetches only new or changed files, each with a `GetNode` the remote records in its [audit log](./audit-logs.md) as a file read by the remote user. An unchanged tree costs no content reads and no local writes.
-- Rotating the remote filesystem's encryption key rewrites every file there, so the next poll fetches them all again (except the files the remote itself syncs from a source, whose markers do not change).
-- The sync status (`synced_commit`) is an opaque stamp holding a digest of the remote tree, the remote filesystem's id and, for rendered contents, the remote environments' fingerprint. The UI shows its first 8 characters.
-- Each file's marker (`synced_oid`) names the remote version of its content.
-
-</details>
+- **Folders**, derived from the files as with git, so an empty remote folder is not mirrored.
+- **Interpolation modes** of the files. See [Raw or rendered contents](#raw-or-rendered-contents). Changing a file's interpolation mode on an external Cicada sourced filesystem is refused with `400`.
 
 #### Raw or rendered contents
 
 A Cicada source syncs its files in one of two ways, chosen per filesystem with `source_environments`.
 
-| Mode                  | `source_environments`                                                                                                                                              | What arrives                                                                                                                                                                                                                                                       |
-| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| **Raw** (the default) | empty                                                                                                                                                              | The files as stored on the remote, templates included, each keeping the remote file's own interpolation mode. They interpolate here like any local file, against the environments this Core's mounts and requests select. No remote secret is stored on this Core. |
-| **Rendered**          | remote environments, by id (`env_…`, preferred, as for [mappings](./environments.md#cicada-secrets)) or path, at most 32, applied in order with later ones winning | The remote Core interpolates the files against those environments. They arrive with the secrets in them, and every one is stored with interpolation `Disabled`.                                                                                                    |
+| Mode                  | `source_environments`                                                        | What arrives                                                                                                                                                                |
+| --------------------- | ---------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Raw** (the default) | empty                                                                        | The files pre-interpolation as stored on the remote. They interpolate against the environments from the local Cicada.                                                       |
+| **Rendered**          | remote environments, by id or path, applied in order with later ones winning | The remote Core interpolates the files against those environments before delivery. They arrive with the secrets inline. Every file is stored with interpolation `Disabled`. |
 
-Rendering needs the remote user to hold secret read on every listed environment, besides read on the remote filesystem, and setting the list checks it. An empty list switches back to raw.
-
-:::info
-Rendered files are never interpolated a second time here, since the remote already consumed the template syntax. A TOML template writing an array of tables escapes it as `[[[servers]]]`, which renders to the literal `[[servers]]`, and a second pass would take that for a reference to a secret named `servers`. A secret value that happens to contain `[[…]]` or `${…}` would be resolved again too.
-
-```toml
-# the template on the remote      # what arrives here, stored Disabled
-[[[servers]]]                     # [[servers]]
-```
-
+:::note
+Interpolation requires the remote user to be granted read on every listed environment (plus read on the remote filesystem).
 :::
-
-Each poll also reads the listed environments' change fingerprint from the remote, which the remote does not record. A rendered file's marker carries a hash of its rendered bytes, so when secrets in those environments change, the poll fetches every file that interpolates again, but writes only those whose rendered bytes changed. Changing the list of environments likewise rewrites only the files whose output changed.
-
-Each rendered read is recorded on the remote with the environments it interpolated. The remote reports the fingerprint volatile when one of its own secret mappings cannot be fingerprinted (see [Credential permissions](./environments.md#credential-permissions)), so give the remote's providers the grants change detection needs, or expect every poll to render every file.
-
-:::warning
-Rendered contents store the remote secrets on this Core, encrypted under the filesystem's key like any file, so **reading the filesystem is reading those secrets**. A user or device granted the filesystem reads them with no environment grant here, even from a mount with no `env=`, and their reads are recorded as file reads, not secret reads. Anything the remote user can read in the listed environments can end up in the files, what they inherit from their ancestors and what their mappings resolve included, and whoever may write the source filesystem on the remote chooses what the templates export. Grant the remote user only the environments the files need, and keep write access to that remote filesystem to people who may read those secrets. Archived files keep the values they held, and clearing the source leaves the rendered files in place, still `Disabled`.
-:::
-
-:::warning
-Over plain `http://`, the file contents cross the network unencrypted, and anyone on the network path can forge responses. In API key mode, the API secret and the tokens travel in cleartext as well. A signing key keeps the credential off the wire, but not the values. **In any case, use https wherever possible**. Core logs a warning for any Cicada provider on `http://`, and the UI shows an alert indicator as well.
-:::
-
-<details>
-<summary>Why the marker hash is keyed, and what each poll reads and writes</summary>
-
-The hash is keyed with a secret derived from this filesystem's encryption key: the rendered bytes hold the remote secrets, and the marker is stored unencrypted beside the file, so a plain hash would let anyone holding a database backup test guesses of those secrets. Rotating the filesystem's key therefore refetches every file once, and rewrites each under a new marker.
-
-| Situation                                                                                            | Remote reads per poll                                                  | Local writes                                |
-| ---------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------- | ------------------------------------------- |
-| Nothing changed                                                                                      | the listings and the fingerprint (not recorded)                        | none                                        |
-| A remote file edited                                                                                 | plus one `GetNode` for it                                              | that file                                   |
-| A secret changed in the listed environments, in what they inherit, or in what their mappings resolve | plus one `GetNode` per file whose mode is not `Disabled` on the remote | the files whose rendered bytes changed      |
-| The fingerprint is volatile                                                                          | the row above, on every poll                                           | the files whose rendered bytes changed      |
-| This filesystem's encryption key rotated                                                             | one `GetNode` per file, once                                           | every file, once (same content, new marker) |
-| Switching between raw and rendered                                                                   | every file                                                             | every file                                  |
-
-</details>
-
-## Delivery
-
-Ideally the service loads files directly over the Cicada API, but that needs support in the application. Otherwise the Periphery agent delivers them, mounting them into RAM-backed tmpfs directories or serving them live over FUSE, with secrets interpolated by Core on the way. See [Mounting on Devices](./mounts.md).
