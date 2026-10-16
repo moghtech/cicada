@@ -216,12 +216,12 @@ External keys on a Barbican provider store the master key as a secret in an [Ope
 
 ```hcl
 resource "cicada_key_provider" "barbican" {
-  name          = "openstack-kms"
-  kind          = "Barbican"
-  endpoint      = "https://keymanager.example.com:9311"  # Key Manager
-  auth_endpoint = "https://keystone.example.com:5000"    # Keystone
-  credential_id = "3a2b1c0d-9e8f-4765-b4a3-c2d1e0f9a8b7" # application credential id
-  credential    = var.openstack_app_credential_secret    # or token_path = "/run/secrets/..." (super admin)
+  name           = "openstack-kms"
+  kind           = "Barbican"
+  endpoint       = "https://keymanager.example.com:9311"  # Key Manager
+  auth_endpoint  = "https://keystone.example.com:5000"    # Keystone
+  credential_id  = "3a2b1c0d-9e8f-4765-b4a3-c2d1e0f9a8b7" # application credential id
+  credential     = var.openstack_app_credential_secret    # or token_path = "/run/secrets/..." (super admin)
   encryption_key = cicada_encryption_key.bootstrap.id
 }
 
@@ -371,10 +371,10 @@ Deleting the wrapping key on the remote Core, or unsetting its `kms` flag there,
 :::
 
 <details>
-<summary>Moving to another provider, chained Cores and the 3-hop rule</summary>
+<summary>Moving to another provider, chained Cores and loops</summary>
 
 - **Moving providers.** The blob only unwraps at the remote key that wrapped it, so the key can move to another Cicada provider when that provider reaches the **same remote Core**, say as another user or through another address.
-- **Chains and the 3-hop rule.** Cores can chain, the remote key being External on a third Core in turn. A wrap or unwrap crossing more than 3 Cores is refused like a [secret mapping loop](./environments.md#cicada-secrets), so Cores keying each other in a cycle fail fast instead of recursing.
+- **Chains and loops.** Cores can chain, the remote key being External on a third Core in turn. A wrap or unwrap that comes back to a Core it passed through, or crosses more than 8 Cores, is refused like a [secret mapping loop](./environments.md#cicada-secrets), so Cores keying each other in a cycle fail fast instead of recursing.
 
 </details>
 

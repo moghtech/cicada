@@ -483,9 +483,62 @@ resource "cicada_encryption_key" "vault" {
 - `kind = "Cicada"` on all three names [another Cicada Core](../environments.md#cicada-secrets) as the source, or on a key provider as the KMS ([Cicada keys](../encryption.md#cicada-keys)). The provider authenticates as a [user of that Core](../access-control.md#remote-cicada-identities): `credential_id` set to its API key (`K_..._K`) with the key's secret as `credential`, or `credential_id` unset and a signing key's private key as `credential` (or `token_path`).
 
 <details>
-<summary>Endpoint changes, bootstrap key moves, Vault mount rules and the Cicada kind</summary>
+<summary>Examples of every kind: Barbican secrets, OVH KMS and Barbican keys, and Cicada secrets, filesystems and keys</summary>
 
 ```hcl
+# Barbican: a Keystone application credential; the mapping reads one secret's payload
+resource "cicada_secret_provider" "barbican" {
+  name          = "openstack"
+  kind          = "Barbican"
+  endpoint      = "https://keymanager.example.com:9311" # Key Manager
+  auth_endpoint = "https://keystone.example.com:5000"   # Keystone
+  credential_id = var.openstack_app_credential_id       # application credential id
+  credential    = var.openstack_app_credential_secret   # or token_path (a file on the Core host)
+}
+
+resource "cicada_secret_mapping" "barbican_prod" {
+  name            = "barbican-prod"
+  environment     = cicada_environment.prod.id
+  secret_provider = cicada_secret_provider.barbican.id
+  mode            = "Map"          # the payload of the secret `path` names holds every name
+  path            = "app-prod-env" # in Path mode a name prefix instead ("app/prod/"), each name its own secret
+}
+
+# OVH KMS: the master key is generated inside the KMS and stored wrapped by a service key
+resource "cicada_key_provider" "ovh" {
+  name           = "ovh-kms"
+  kind           = "OvhKms"
+  endpoint       = "https://eu-west-rbx.okms.ovh.net" # regional KMS REST endpoint
+  kms_id         = var.okms_domain_id                 # okms domain id; fixed at creation
+  credential     = var.okms_token                     # a bearer token, or certificate + certificate_key (mTLS, PEM)
+  encryption_key = cicada_encryption_key.main.id
+}
+
+resource "cicada_encryption_key" "ovh" {
+  name         = "ovh-key"
+  key_provider = cicada_key_provider.ovh.id
+  key_id       = var.okms_service_key_id # the service key wrapping the master key; no `path`, and no `key`
+  lifecycle { create_before_destroy = true }
+}
+
+# Barbican as the KMS: the master key is stored as a Key Manager secret under the key's name
+resource "cicada_key_provider" "barbican" {
+  name           = "openstack-kms"
+  kind           = "Barbican"
+  endpoint       = "https://keymanager.example.com:9311"
+  auth_endpoint  = "https://keystone.example.com:5000"
+  credential_id  = var.openstack_app_credential_id
+  credential     = var.openstack_app_credential_secret
+  encryption_key = cicada_encryption_key.main.id
+}
+
+resource "cicada_encryption_key" "barbican" {
+  name         = "barbican-key"
+  key_provider = cicada_key_provider.barbican.id # nothing to name: no `path` or `key_id`; `key` is optional
+  lifecycle { create_before_destroy = true }
+}
+
+# Cicada: another Core as the source of secrets or filesystems, or as the KMS, reached as one of its users
 resource "cicada_secret_provider" "upstream" {
   name          = "upstream"
   kind          = "Cicada"
@@ -501,7 +554,43 @@ resource "cicada_secret_mapping" "upstream_prod" {
   mode            = "Map"      # the only mode for Cicada
   path            = "app/prod" # the remote environment, by id (preferred) or path
 }
+
+resource "cicada_filesystem_provider" "upstream" {
+  name       = "upstream"
+  kind       = "Cicada"
+  endpoint   = "https://cicada.upstream.example.com"
+  credential = var.upstream_signing_key # a signing key's private key; or credential_id = the api key + its secret
+}
+
+resource "cicada_filesystem" "mirror" {
+  name                = "mirror"
+  filesystem_provider = cicada_filesystem_provider.upstream.id
+  repo                = "fs_01m0..." # the remote filesystem, by id (preferred) or name; no git_ref
+  subpath             = "web"        # optional, defaults to the remote root
+  # source_environments = ["env_01m0..."] # rendered contents: the remote fills the secrets in
+}
+
+resource "cicada_key_provider" "upstream" {
+  name           = "upstream-kms"
+  kind           = "Cicada"
+  endpoint       = "https://cicada.upstream.example.com"
+  credential_id  = var.upstream_api_key
+  credential     = var.upstream_api_secret
+  encryption_key = cicada_encryption_key.main.id
+}
+
+resource "cicada_encryption_key" "wrapped" {
+  name         = "wrapped-key"
+  key_provider = cicada_key_provider.upstream.id
+  key_id       = "enckey_01m0..." # the remote key holding the kms flag, by id (preferred) or name; no `path`
+  lifecycle { create_before_destroy = true }
+}
 ```
+
+</details>
+
+<details>
+<summary>Endpoint changes, bootstrap key moves, Vault mount rules and the Cicada kind</summary>
 
 - On an endpoint change every path attribute is sent, a removed one as a clear, since Core wants every stored path covered. A `Git` `cicada_filesystem_provider` configured without a credential (public repositories) sends `clear_credential` whenever state shows a stored one, as on any other update, and Core accepts that together with a new endpoint: the apply moves the provider and drops the stored token rather than failing. Only a token stored outside Terraform that state has not seen yet (`-refresh=false`) still gets the `400`.
 - A new `encryption_key` alone sends no credential: the provider moves the stored one onto the new key with `UpdateSecretProviderEncryptionKey`, `UpdateFilesystemProviderEncryptionKey` or `UpdateKeyProviderEncryptionKey`. That works with an admin key (a super admin key on a key provider the [app secrets](../encryption.md#app-secrets) load through), never contacts a `Cicada` remote and syncs no sourced filesystem. With the credential, the endpoint or `credential_id` changing too, the key travels with the credential in the one update.

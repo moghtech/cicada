@@ -233,13 +233,40 @@ Reads a **KV version 2** secrets engine in [HashiCorp Vault](https://www.vaultpr
 | **KV Path** (`path`)                                                    | mapping  | The KV v2 location, `mount/sub/path`, or with a **KV Mount** the location under it, `sub/path`. In Map mode the KV secret there holds the name → value map. In Path mode each name is read at `path/{name}`, and `sub/path` may be omitted to read names directly under the mount (under a KV Mount, the whole `path`). It stays under its mount like a Vault key's location: empty, `.` or `..` components and `%`, `?`, `#`, `\` or control characters are refused (`400`). |
 | **Field** (`field`)                                                     | mapping  | Path mode only. The key within each fetched KV secret holding the value. Default `value`.                                                                                                                                                                                                                                                                                                                                                                                     |
 
+#### Terraform example
+
+```hcl
+# AppRole login on a namespaced Vault, its KV v2 engine mounted at a nested path.
+resource "cicada_secret_provider" "vault_approle" {
+  name          = "vault-approle"
+  kind          = "Vault" # or OpenBao, identical API
+  endpoint      = "https://vault.example.com:8200"
+  namespace     = "admin"             # optional: HCP Vault Dedicated, or a Vault Enterprise namespace
+  kv_mount      = "teams/a"           # optional: mapping paths are then locations under this mount
+  credential_id = var.vault_role_id   # optional: the AppRole role id, the credential is then its secret id
+  credential    = var.vault_secret_id # or token_path = "/var/lib/cicada/vault-secret-id" (super admin)
+  # approle_mount = "auth/team-approle" # optional: where AppRole is mounted, default auth/approle
+}
+
+# Path mode: each name is its own KV secret under teams/a/app/prod, so
+# [[DB_PASSWORD]] reads teams/a/app/prod/DB_PASSWORD, its `password` field.
+resource "cicada_secret_mapping" "vault_prod_path" {
+  name            = "vault-prod-path"
+  environment     = cicada_environment.prod.id
+  secret_provider = cicada_secret_provider.vault_approle.id
+  mode            = "Path"
+  path            = "app/prod" # under the KV Mount; without one, mount/sub/path
+  field           = "password" # optional, default "value"
+}
+```
+
 :::info
 In Path mode, the secret name inside a `[[placeholder]]` becomes part of the Vault request path: `[[db/password]]` reads `{path}/db/password`. Every `/`-separated component must be non-empty, and not `.` or `..`, and the name must not contain `%`, `?`, `#`, `\` or control characters (tabs, line breaks). An invalid name never reaches the provider so always resolves to nothing.
 :::
 
 #### Vault token policy
 
-The vault token's policy needs the capabilities its mappings actually use (per mapping, with `path` = `mount/sub/path`, or `{kv_mount}/{path}` under a KV Mount). In a namespace the policy lives in that namespace, and its paths are relative to it.
+The vault token's policy needs the following capabilities on all paths used in mappings.
 
 | Purpose                       | Capability                                                                                                                                |
 | ----------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
@@ -257,7 +284,7 @@ path "secret/metadata/app"   { capabilities = ["list"] }
 path "secret/metadata/app/*" { capabilities = ["read", "list"] }
 ```
 
-A Path mode placeholder may name a nested secret (`[[db/password]]` reads `{path}/db/password`), so the mapping's change metadata covers nested secrets too: Core walks the location's folders, breadth first, and a rotated nested secret moves the [fingerprint](#change-detection) like a top-level one.
+Note that a Path mode placeholder may name a nested secret (`[[db/password]]` reads `{path}/db/password`), so the mapping's change metadata should cover nested secrets too.
 
 A Map mode mapping at `secret/app` needs this instead.
 
@@ -265,15 +292,6 @@ A Map mode mapping at `secret/app` needs this instead.
 path "secret/data/app"     { capabilities = ["read"] }
 path "secret/metadata/app" { capabilities = ["read"] }
 ```
-
-The connectivity probe (provider create, **Test Provider**) only calls `auth/token/lookup-self`, which every token may do, after the AppRole login when one is configured.
-
-<details>
-<summary>Bounds of the nested secret walk, and what name enumeration lists</summary>
-
-The walk is bounded like a synced tree's: at most 100,000 entries listed, 256 folders deep and 256 MiB of names. Past a bound (or without `list` on the folders) the mapping has no change metadata, the fingerprint is `volatile`, and devices read the environment in full instead of trusting it. Name enumeration (the [env file](#environment-files) export) stays the location's own names.
-
-</details>
 
 ### OpenStack Key Manager (Barbican) secrets
 
@@ -288,14 +306,51 @@ Reads secret payloads by name from an [OpenStack Key Manager (Barbican)](https:/
 | **Map Secret Name** (`path`, Map mode)                          | mapping  | The exact name of the secret whose payload holds the name → value map, as a JSON object or `KEY=VALUE` lines (`#` comments and blank lines skipped).               |
 | **Name Prefix** (`path`, Path mode)                             | mapping  | Optional, prepended to each name, so each is read from the payload of the secret named `{prefix}{name}`, eg. `cicada/DB_PASSWORD`. Empty reads the name itself.    |
 
-- Barbican secrets hold a single payload, so there is no `field` to pick. Where several secrets share a name (every stored version is its own secret), the newest is served.
-- Names travel as a query parameter and are exact-matched client-side, needing no path checking.
-- The application credential needs only the standard read access: listing secrets (`GET /v1/secrets`, which also backs the by-name lookup) and reading payloads (`GET /v1/secrets/{id}/payload`). Name enumeration and change metadata reuse the listing, so Barbican needs nothing extra.
-- The connectivity probe is a Keystone login plus a one-item listing, exercising that same access.
+#### Terraform example
+
+```hcl
+resource "cicada_secret_provider" "barbican" {
+  name          = "openstack"
+  kind          = "Barbican"
+  endpoint      = "https://keymanager.example.com:9311"  # Key Manager
+  auth_endpoint = "https://keystone.example.com:5000"    # Keystone, where the credential is sent to authenticate
+  credential_id = "3a2b1c0d-9e8f-4765-b4a3-c2d1e0f9a8b7" # application credential id
+  credential    = var.openstack_app_credential_secret    # or token_path = "/run/secrets/..." (super admin)
+}
+
+# Map mode: the payload of the secret named app-prod-env holds every name,
+# as a JSON object or KEY=VALUE lines.
+resource "cicada_secret_mapping" "barbican_prod" {
+  name            = "barbican-prod"
+  environment     = cicada_environment.prod.id
+  secret_provider = cicada_secret_provider.barbican.id
+  mode            = "Map"
+  path            = "app-prod-env" # the exact secret name
+}
+
+# Path mode: one secret per name under a prefix, so [[DB_PASSWORD]] reads
+# the payload of the secret named app/prod/DB_PASSWORD. Tried after the
+# Map mode mapping (position 1).
+resource "cicada_secret_mapping" "barbican_prod_each" {
+  name            = "barbican-prod-each"
+  environment     = cicada_environment.prod.id
+  secret_provider = cicada_secret_provider.barbican.id
+  position        = 1
+  mode            = "Path"
+  path            = "app/prod/" # the name prefix; empty reads each name itself
+}
+```
+
+- Barbican secrets hold a single payload, so there is no `field` to pick.
+- If several secrets share a name, the newest is served.
+- The application credential needs only the standard read access
+  - Listing secrets (`GET /v1/secrets`)
+  - Reading payloads (`GET /v1/secrets/{id}/payload`).
+  - Since Barbican secrets are static, fingerprinting uses the secret `href` and needs no extra permissions.
 
 ### Cicada secrets
 
-Reads the secrets of an environment on another Cicada Core, through that Core's own API, so Cores can be layered, one holding what several others share. A mapping serves the remote environment's **full resolved view**, what an env file export of it holds. A remote Core can also act as a KMS, wrapping the master keys of its External [encryption keys](./encryption.md#cicada-keys), through a Cicada **key provider** with the same address and auth modes.
+Reads the secrets from an environment on another Cicada Core, so Cores can be effectively chained. A mapping serves the remote environment's **full resolved view**, the same as an env file export. A remote Core can also act as a KMS, wrapping the master keys of its External [encryption keys](./encryption.md#cicada-keys), through a Cicada **key provider** with the same address and auth modes.
 
 ```mermaid
 sequenceDiagram
@@ -309,6 +364,18 @@ sequenceDiagram
   L->>L: cache per mapping for cache_ttl_secs
   L-->>P: interpolated file or env file
 ```
+
+#### Settings
+
+| Setting                                                         | On       | Meaning                                                                                                                                                                                                                                                          |
+| --------------------------------------------------------------- | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Cicada Core Address** (`endpoint`)                            | provider | The remote Core's base URL, `http://` or `https://` (prefer https, see the warning below), eg. `https://cicada.example.com`, without a query or fragment. It must be another Core: an address reaching this Core itself is refused with `400`.                   |
+| **Auth** (`credential_id`)                                      | provider | Chooses how the provider authenticates. **API Key** mode sets the remote **API Key** (`K_…_K`), **Signing Key** mode leaves it empty. `auth_endpoint` does not apply.                                                                                            |
+| **API Secret** or **Signing Key** (`credential` / `token_path`) | provider | The API key's secret, or the signing key's private key, supplied inline (encrypted under an encryption key) or as a file path on the **Core host**.                                                                                                              |
+| **Remote Environment** (`path`)                                 | mapping  | One environment on the remote, by id (`env_…`) or path (`app/prod`), trimmed of surrounding whitespace and `/`. Prefer the id: a path follows the remote's renames, so once that environment moves and another takes its path, the mapping serves the other one. |
+| **Mode**                                                        | mapping  | Only **Map** mode applies, with the remote environment as the map. Path mode and `field` are refused with `400`.                                                                                                                                                 |
+
+#### Terraform example
 
 ```hcl
 # The provider authenticates as a dedicated non-admin user of the remote,
@@ -330,70 +397,34 @@ resource "cicada_secret_mapping" "upstream_prod" {
 }
 ```
 
-#### Settings
-
-| Setting                                                         | On       | Meaning                                                                                                                                                                                                                                                          |
-| --------------------------------------------------------------- | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Cicada Core Address** (`endpoint`)                            | provider | The remote Core's base URL, `http://` or `https://` (prefer https, see the warning below), eg. `https://cicada.example.com`, without a query or fragment. It must be another Core: an address reaching this Core itself is refused with `400`.                   |
-| **Auth** (`credential_id`)                                      | provider | Chooses how the provider authenticates. **API Key** mode sets the remote **API Key** (`K_…_K`), **Signing Key** mode leaves it empty. `auth_endpoint` does not apply.                                                                                            |
-| **API Secret** or **Signing Key** (`credential` / `token_path`) | provider | The API key's secret, or the signing key's private key, supplied inline (encrypted under an encryption key) or as a file path on the **Core host**.                                                                                                              |
-| **Remote Environment** (`path`)                                 | mapping  | One environment on the remote, by id (`env_…`) or path (`app/prod`), trimmed of surrounding whitespace and `/`. Prefer the id: a path follows the remote's renames, so once that environment moves and another takes its path, the mapping serves the other one. |
-| **Mode**                                                        | mapping  | Only **Map** mode applies, with the remote environment as the map. Path mode and `field` are refused with `400`.                                                                                                                                                 |
-
 #### Auth modes
 
-The provider acts on the remote as one of its users, in one of two modes.
+The provider acts on the remote Cicada as a user, using either a signing key or an api key to authenticate.
 
-| Mode        | `credential_id`                    | Credential                                                                                                           | On the wire                                                                                                                                                                                                                 |
-| ----------- | ---------------------------------- | -------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| API key     | the remote user's API key, `K_…_K` | its secret, `S_…_S`                                                                                                  | The secret goes only to the remote's `CreateApiToken`, which returns a one hour [API token](./ecosystem/api.md#short-lived-api-tokens) that every other request carries. Tokens are cached and replaced before they expire. |
-| Signing key | empty                              | the private key of one of the remote user's [signing keys](./ecosystem/api.md#signing-keys), PKCS#8 as base64 or PEM | Nothing reusable. Each request is signed for the host of the remote Core's address, and the private key never leaves this Core.                                                                                             |
+| Mode        | `credential_id`      | Credential                                                                                  | Exposure                                                                                                                                                                         |
+| ----------- | -------------------- | ------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Signing key | _empty_              | the private key of one of the remote user's [signing keys](./ecosystem/api.md#signing-keys) | Each request is signed for the host of the remote Core's address, and the private key never leaves the local Core.                                                               |
+| API key     | The API key, `K_…_K` | The API secret, `S_…_S`                                                                     | The secret is sent only to the remote's `CreateApiToken` endpoint, which returns a one hour [API token](./ecosystem/api.md#short-lived-api-tokens) used for subsequent requests. |
 
-The credential is checked against its mode before anything is sent. See [Remote Cicada identities](./access-control.md#remote-cicada-identities) for setting up the remote user and its keys.
-
-<details>
-<summary>Refused credentials, and signing key mode's hosts, clocks and proxies</summary>
-
-A combined `K_…:S_…` value, an API key or secret without `credential_id`, a public key, a private key that is not an Ed25519 key, and a raw key of 32 characters or fewer are refused with `400`, and the error never repeats the value.
-
-Signing key mode depends on the remote's configured addresses and on clocks. API key mode depends on none of these.
-
-- Each request is signed for the host of the provider's address, which the remote accepts only as its `host` or one of its [`extra_hosts`](./setup/advanced.mdx#signed-request-hosts). When it is neither, the remote refuses every request, and the provider's error reads `The remote Cicada Core does not take signed requests for the host of this provider's endpoint: add the endpoint's address to the remote's extra_hosts (or use the address in its host)`.
-- The remote refuses a signature further than its [`signed_request_timestamp_tolerance_ms`](./setup/advanced.mdx#signed-request-timestamps) from its own clock (a second by default, which also has to cover the time the request takes to arrive), so keep both Cores on NTP, or raise the remote's tolerance across slow links.
-- Requests are signed on their path relative to the address, so a reverse proxy serving the remote under a path prefix must strip it.
-- No proxy may retry a request, since the remote refuses a signature it has already seen.
-
-</details>
+See [Remote Cicada identities](./access-control.md#remote-cicada-identities) for setting up the remote user and its keys.
 
 #### Changing or rotating the credential
 
-Changing `credential_id` to another API key or mode also needs the `credential` again in the same update. The reasoning is the same as for an [endpoint change](./access-control.md#changing-a-providers-endpoint), since the stored credential belongs to the old key or mode. Creating the provider, **Test Provider**, and every update that changes its address, credential or `credential_id` check with the remote that the credential successfully authenticates before storing it. A remote user with admin rights on the remote Cicada is logged as a warning here, since the provider only needs read grants.
+Changing `credential_id` to another API key or mode also needs the `credential` again in the same update. The reasoning is the same as for an [endpoint change](./access-control.md#changing-a-providers-endpoint), since the stored credential belongs to the old key or mode. Creating or updating a provider will test the credentials, and a failure to authenticate refuses the request. A remote user with admin rights is logged as a warning, since the provider only needs read grants.
 
-To rotate without a gap:
+To rotate credentials without a gap:
 
-1. Create a new key for the remote user.
+1. Create a new credential for the remote user.
 2. Send the new `credential_id` and credential in one update.
-3. Delete the old key on the remote, which also cuts off the tokens minted from it.
+3. Delete the old key on the remote (cuts off any active tokens).
 
 #### What a mapping serves
 
 - The remote environment's **full resolved view**: the secrets it inherits from its ancestors, its own, and the values the remote's own secret mappings resolve for it.
 - Local secrets still win. A secret the local environment holds itself outranks the mapping, while the mapping outranks everything the local environment inherits from its own ancestors, so mapping `app/prod` onto a remote environment lets the remote's whole view, what it inherits included, override the local `app`.
 - One read grant on the remote environment, which covers what it inherits, serves values, names and change detection. Mounts follow the remote through its fingerprint (`GetEnvironmentsFingerprint`), which covers what the remote environment inherits, holds and maps, and when that is volatile, because one of the remote's own mappings cannot be fingerprinted, the local one is volatile too (see [Credential permissions](#credential-permissions)).
-- Mappings can chain across Cores, `A` mapping an environment of `B` that maps one of `C`, up to 3 hops. Each request carries its hop count, and the remote refuses one past 3 hops with `508 Loop Detected`, so mappings between Cores that form a loop fail fast instead of recursing. A Vault provider pointed at another Core's [Vault compatible API](./ecosystem/vault-api.md) counts the same: its requests carry the hop count too, and that API refuses one past the limit the same way. Never map Cores onto each other in a cycle: with warm caches a loop does not fail, each Core serves the other what it cached, and stale values circle between them instead.
-
-<details>
-<summary>Caching, rate limits, errors, and remote audit logs</summary>
-
-- Failures, such as an unreachable remote or a refused credential, are cached like values, for the provider's `cache_ttl_secs` but at most 30 seconds, so device polls do not pile onto a failing remote.
-- After the remote refuses the credential, the provider also waits a minute before trying again (**Test Provider** and **Test Mapping** retry at once), since every refusal counts against the remote's [login rate limit](./setup/authentication.mdx#sessions) for this Core's IP, which all providers reaching that remote share.
-- Once the remote answers `429`, what it counts (signed requests and token mints) waits the time the remote names, at most five minutes, for every provider reaching it.
-- On the remote, each fetch of the map is a `GetEnvironmentSecrets` read by the remote user, recorded in its [audit log](./audit-logs.md) against the environment and the ancestors it read through. The fingerprint checks and the connection check are metadata and not recorded.
-- API key mode adds a `CreateApiToken` write about once an hour, and verifying a new or changed configuration one more, revoked (`RevokeApiToken`) right after.
-- A `403` from the remote means the environment does not exist or is not granted to the remote user (the remote does not say which), or that the request came from outside the user's or key's source IP whitelist. Errors carry the remote's own message, never the credential.
-
-</details>
+- Mappings can chain across Cores, `A` mapping an environment of `B` that maps one of `C`. Each request carries the ids of the Cores it passed through, and a Core finding its own id among them refuses the request with `508 Loop Detected`. A hop count travels with the ids as the bound for chains the ids cannot tell apart, with requests past 8 Cores refused the same way. A Vault provider pointed at another Core's [Vault compatible API](./ecosystem/vault-api.md) also carries the id and hop count to perform the same checks.
 
 :::warning
-Over plain `http://`, the secret values cross the network unencrypted, and anyone on the path can forge the responses. In API key mode the API secret and the tokens travel in the clear as well. A signing key keeps the credential off the wire, but not the values, so use https wherever possible. Core logs a warning for a Cicada provider on `http://`, secret and [filesystem provider](./filesystems.md#cicada-filesystems) alike, and the UI shows one as well.
+Over plain `http://`, the secret values cross the network unencrypted, and anyone on the network path can forge responses. In API key mode, the API secret and the tokens travel in cleartext as well. A signing key keeps the credential off the wire, but not the values. **In any case, use https wherever possible**. Core logs a warning for any Cicada provider on `http://`, and the UI shows an alert indicator as well.
 :::

@@ -207,6 +207,33 @@ resource "cicada_environment_env_file" "prod" {
 #   path        = "secret/cicada"
 # }
 
+# OpenStack Key Manager (Barbican) serves secrets too: a Keystone
+# application credential authenticates at `auth_endpoint`, and a
+# mapping reads one secret's payload as the map (a JSON object or
+# KEY=VALUE lines), or in Path mode one secret per name under a name
+# prefix. Commented out because creating either verifies against the
+# Key Manager, which must be reachable from Cicada Core.
+# resource "cicada_secret_provider" "barbican" {
+#   name          = "tf-openstack"
+#   kind          = "Barbican"
+#   endpoint      = "https://keymanager.example.com:9311" # Key Manager
+#   auth_endpoint = "https://keystone.example.com:5000"   # Keystone
+#   credential_id = var.openstack_app_credential_id       # application credential id (UUID)
+#   credential    = var.openstack_app_credential_secret   # or token_path (super-admin key)
+# }
+#
+# resource "cicada_secret_mapping" "barbican_prod" {
+#   name            = "tf-barbican-prod"
+#   environment     = cicada_environment.prod.id
+#   secret_provider = cicada_secret_provider.barbican.id
+#   mode            = "Map" # the payload of the secret named `path` holds every name
+#   path            = "app-prod-env"
+#   # Path mode instead: `path` is an optional name prefix, and
+#   # [[DB_PASSWORD]] reads the secret named "app/prod/DB_PASSWORD".
+#   # mode = "Path"
+#   # path = "app/prod/"
+# }
+
 # Another Cicada Core serves secrets too: a Cicada mapping serves one
 # remote environment, with everything the remote resolves for it
 # (inherited, own and mapped secrets). The provider authenticates as a
@@ -269,6 +296,54 @@ resource "cicada_environment_env_file" "prod" {
 #   # `key` field already exists there, written otherwise. Fixed at
 #   # creation and never read back; changing `path` replaces the key.
 #   path = "secret/cicada/master-key"
+#   lifecycle { create_before_destroy = true }
+# }
+
+# OVH KMS: the master key is generated inside the KMS and returned
+# wrapped by a service key (`key_id`), so only the wrapped blob is
+# stored here. The credential is a bearer token, or an mTLS access
+# certificate with its private key. Commented out for the same reason.
+# resource "cicada_key_provider" "ovh" {
+#   name     = "tf-ovh-kms"
+#   kind     = "OvhKms"
+#   endpoint = "https://eu-west-rbx.okms.ovh.net" # regional KMS REST endpoint
+#   kms_id   = var.okms_domain_id                 # okms domain id (UUID), fixed at creation
+#   # Either a bearer token ...
+#   credential = var.okms_token
+#   # ... or the access certificate and its private key (PEM):
+#   # certificate     = file("${path.module}/kms-access.crt")
+#   # certificate_key = file("${path.module}/kms-access.key")
+#   # As files on the Core host (super-admin key): token_path, or
+#   # certificate_path with certificate_key_path.
+#   encryption_key = cicada_encryption_key.bootstrap.id
+# }
+#
+# resource "cicada_encryption_key" "ovh" {
+#   name         = "tf-ovh-key"
+#   key_provider = cicada_key_provider.ovh.id
+#   # The service key (UUID) wrapping the master key: symmetric, with
+#   # wrapKey / unwrapKey enabled. No `path`, and no `key`: the key is
+#   # born inside the KMS (move existing data with rotation instead).
+#   key_id = var.okms_service_key_id
+#   lifecycle { create_before_destroy = true }
+# }
+
+# OpenStack Key Manager (Barbican): the master key is stored as a
+# secret under the key's name, and only its ref is kept here.
+# resource "cicada_key_provider" "barbican" {
+#   name           = "tf-openstack-kms"
+#   kind           = "Barbican"
+#   endpoint       = "https://keymanager.example.com:9311" # Key Manager
+#   auth_endpoint  = "https://keystone.example.com:5000"   # Keystone
+#   credential_id  = var.openstack_app_credential_id       # application credential id (UUID)
+#   credential     = var.openstack_app_credential_secret   # or token_path (super-admin key)
+#   encryption_key = cicada_encryption_key.bootstrap.id
+# }
+#
+# resource "cicada_encryption_key" "barbican" {
+#   name         = "tf-barbican-key"
+#   key_provider = cicada_key_provider.barbican.id # nothing to name: no `path` / `key_id`
+#   # key = ... # optional: a pre-existing key is stored as is
 #   lifecycle { create_before_destroy = true }
 # }
 

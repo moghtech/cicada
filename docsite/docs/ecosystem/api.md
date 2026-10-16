@@ -741,7 +741,7 @@ The status codes follow one convention across the whole API.
 | `422` | The body does not fit the request: a request type that does not exist, a field of the wrong type, or a required field missing. A body that is not JSON at all is a `400`. |
 | `429` | Too many failed authentication attempts from the client IP: `auth_rate_limit_max_attempts` within `auth_rate_limit_window_seconds`. |
 | `503` | An encryption key the write needs fails to load: its KMS or key provider cannot be reached (or refuses), or its key file is missing. The error says why; retry once it is back. |
-| `508` | A read that arrives after more than 3 hops between Cores along [Cicada providers](../environments.md#cicada-secrets) (counted in its `x-cicada-hops` header), refused so that secret mappings, rendered sources or [wrapped keys](../encryption.md#cicada-keys) between Cores that form a loop fail fast. A malformed `x-cicada-hops` header is a `400`. |
+| `508` | A read along [Cicada providers](../environments.md#cicada-secrets) that comes back to a Core it passed through (its id is in the request's `x-cicada-via` header, the ids of the Cores so far) or that arrives after more than 8 hops (its `x-cicada-hops` header), refused so that secret mappings, rendered sources or [wrapped keys](../encryption.md#cicada-keys) between Cores that form a loop fail fast. A malformed header of either is a `400`. |
 
 <details>
 <summary>The detailed cases behind each status</summary>

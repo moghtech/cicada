@@ -145,6 +145,26 @@ Changing the endpoint of a provider holding a credential needs the credential ag
 
 A git provider's endpoint is the host's base URL, and each source names a repository path on it (`org/configs`), appended to form the clone URL.
 
+```hcl
+# A self-hosted host with its token in a file on the Core host, polled
+# every minute. A public repository needs no credential at all.
+resource "cicada_filesystem_provider" "gitlab" {
+  name               = "gitlab"
+  kind               = "Git" # the default
+  endpoint           = "https://gitlab.example.com"
+  token_path         = "/run/secrets/gitlab-token" # super admin; or credential = var.gitlab_token
+  poll_interval_secs = 60                          # default 300; 0 leaves Refresh as the only trigger
+}
+
+resource "cicada_filesystem" "web" {
+  name                = "web"
+  filesystem_provider = cicada_filesystem_provider.gitlab.id
+  repo                = "platform/configs" # clones https://gitlab.example.com/platform/configs
+  git_ref             = "v2.3.0"           # a branch or tag; omitted, the remote HEAD
+  subpath             = "web"              # a folder, or a single file, which becomes the only file at the root
+}
+```
+
 - The https token is optional, since public repositories need none. A plain `http://` endpoint is refused with `400`.
 - An endpoint that is not an `https://` URL (a local path or a `file://` URL, which git clones straight off the Core host) takes a **super admin**, like `token_path`, since it points Core at its own disk.
 - Core keeps a bare clone of each synced repository under `repo_cache_path`. It is purely a cache, safe to clear at any time and fine on tmpfs, and anything missing is refetched on the next sync.
