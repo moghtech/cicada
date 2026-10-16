@@ -1000,7 +1000,8 @@ async fn dispatch(
   let mut request = client
     .request(method, url.clone())
     .header(TOKEN_HEADER, token)
-    .header(cicada::HOPS_HEADER, hops.to_string());
+    .header(cicada::HOPS_HEADER, hops.to_string())
+    .header(cicada::VIA_HEADER, cicada::outbound_via());
   if let Some(namespace) = namespace {
     request = request.header(NAMESPACE_HEADER, namespace);
   }
@@ -1307,14 +1308,21 @@ mod tests {
       None,
     )
     .unwrap();
-    for (hops, expected) in [(0, "1"), (2, "3"), (3, "4")] {
-      cicada::with_hops(hops, vault.fetch_value("X", DEFAULT_FIELD))
-        .await
-        .ok();
+    for (hops, expected) in [(0, "1"), (2, "3"), (8, "9")] {
+      cicada::with_chain(
+        hops,
+        vec![String::from("coreA")],
+        vault.fetch_value("X", DEFAULT_FIELD),
+      )
+      .await
+      .ok();
       let seen = mock.seen_at("/v1/secret/data/app/X");
+      let last = seen.last().unwrap();
+      assert_eq!(last.header("x-cicada-hops"), Some(expected), "{hops}");
+      // And the chain of Core ids, this Core appended.
       assert_eq!(
-        seen.last().unwrap().header("x-cicada-hops"),
-        Some(expected),
+        last.header("x-cicada-via"),
+        Some(format!("coreA,{}", crate::config::core_id()).as_str()),
         "{hops}"
       );
     }

@@ -563,6 +563,27 @@ pub(super) async fn cicada_remote_suite() {
   // the cases below are about what follows: the credential, then
   // what the remote says of itself to who authenticated.
   let remote_id = crate::config::random_core_id();
+  // And on the chain of Cores a request carries (the loop guard's
+  // `x-cicada-via`), this Core's own id is the other Core's: as
+  // sent, the requests would have this Core refuse itself.
+  let via_as_other = {
+    let remote_id = remote_id.clone();
+    move |mut req: axum::extract::Request| {
+      let remote_id = remote_id.clone();
+      async move {
+        use crate::clients::cicada::VIA_HEADER;
+        let via = req
+          .headers()
+          .get(VIA_HEADER)
+          .and_then(|via| via.to_str().ok())
+          .map(|via| via.replace(crate::config::core_id(), &remote_id));
+        if let Some(via) = via {
+          req.headers_mut().insert(VIA_HEADER, via.parse().unwrap());
+        }
+        req
+      }
+    }
+  };
   let remote = axum::Router::new()
     .route(
       "/id",
@@ -571,7 +592,8 @@ pub(super) async fn cicada_remote_suite() {
         async move { id }
       }),
     )
-    .fallback_service(crate::api::app());
+    .fallback_service(crate::api::app())
+    .layer(axum::middleware::map_request(via_as_other));
   let server = tokio::spawn(async move {
     axum::serve(
       listener,
@@ -1378,8 +1400,10 @@ async fn remote_secrets(
   );
 
   // A loop: an environment mapping itself through the remote (this
-  // same Core). Every Core on the way adds a hop, the fourth is
-  // refused: the read fails fast, and the fingerprint is volatile.
+  // same Core, which the server above hides from the chain of ids,
+  // so the hop count has to catch it). Every Core on the way adds
+  // a hop, the one past the limit is refused: the read fails fast,
+  // and the fingerprint is volatile.
   let looped = keyed_environment("crs-loop", None, key).await;
   grants.environment(&looped).await;
   mapping_row("crs-map-loop", &looped, &api.id, "crs-loop").await;
@@ -1388,7 +1412,13 @@ async fn remote_secrets(
     .await
     .expect_err("a mapping loop");
   let message = format!("{:#}", error.error);
-  assert!(message.contains("exceeds 3 hops"), "{message}");
+  assert!(
+    message.contains(&format!(
+      "exceeds {} hops",
+      crate::clients::cicada::MAX_HOPS
+    )),
+    "{message}"
+  );
   assert!(fingerprint(admin_client, "crs-loop").await.volatile);
   assert!(
     started.elapsed() < Duration::from_secs(30),

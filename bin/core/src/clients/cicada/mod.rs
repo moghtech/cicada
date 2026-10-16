@@ -56,37 +56,68 @@ pub use credential::{
 //  LOOP GUARD
 // ================
 
-/// How many Cores a request has passed through: a local read that
-/// resolves a Cicada mapping sends hops + 1, and a Core answering a
-/// request over [MAX_HOPS] refuses it (508). Secret mappings (or
-/// rendered filesystem sources) between Cores forming a loop then
-/// fail fast instead of recursing until timeouts. Unsigned: a best
-/// effort loop guard, not a security control.
+/// The ids of the Cores a request has passed through, oldest first
+/// and comma separated: a local read that resolves a Cicada mapping
+/// (a rendered source, a wrapped key) appends this Core's id, and a
+/// Core finding its own id among them refuses the request (508 Loop
+/// Detected). Secret mappings or sources between Cores forming a
+/// cycle then fail fast instead of recursing until timeouts,
+/// whatever the cycle's length. Unsigned: a best effort loop guard,
+/// not a security control.
+pub const VIA_HEADER: &str = "x-cicada-via";
+
+/// How many Cores a request has passed through: sent as hops + 1,
+/// refused past [MAX_HOPS] (508) by the Core answering. The bound
+/// under [VIA_HEADER]: a chain stays finite even where the ids
+/// don't tell the Cores apart (a Core whose id is random after a
+/// database it can't identify, say).
 pub const HOPS_HEADER: &str = "x-cicada-hops";
 
-/// The longest Cicada provider chain a request may travel.
-pub const MAX_HOPS: u8 = 3;
+/// The longest Cicada provider chain a request may travel, loop or
+/// not: far beyond any deployment chains Cores, and short enough
+/// that a chain the ids don't catch still fails within seconds.
+pub const MAX_HOPS: u8 = 8;
 
 tokio::task_local! {
   /// The hop count of the request being served. Read dispatch
   /// never spawns, so every provider resolution a read triggers
   /// runs inside the scope [hops_layer] sets.
   static HOPS: u8;
+  /// The ids of the Cores the request being served passed through
+  /// ([VIA_HEADER]), oldest first.
+  static VIA: Arc<Vec<String>>;
 }
 
-/// The error of an outbound call refused past [MAX_HOPS]. Typed,
-/// so callers can tell it apart: it depends on the request's hop
-/// count, not on the remote, so it is never negative cached.
-#[derive(Debug)]
-pub struct HopLimit;
+/// The error of a call refused by the loop guard. Typed, so callers
+/// can tell it apart: it depends on the request's chain, not on
+/// the remote, so it is never negative cached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HopLimit {
+  /// The request came back to a Core it passed through.
+  Loop,
+  /// The chain is longer than [MAX_HOPS].
+  Exceeded,
+  /// A Core further along refused the chain (its 508).
+  Remote,
+}
 
 impl std::fmt::Display for HopLimit {
   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    write!(
-      f,
-      "Cicada provider chain exceeds {MAX_HOPS} hops (do secret \
-      mappings or sources between Cores form a loop?)"
-    )
+    match self {
+      HopLimit::Loop => write!(
+        f,
+        "Cicada provider chain loops back to this Core (secret \
+        mappings or sources between Cores form a cycle)"
+      ),
+      HopLimit::Exceeded => {
+        write!(f, "Cicada provider chain exceeds {MAX_HOPS} hops")
+      }
+      HopLimit::Remote => write!(
+        f,
+        "A Core along the Cicada provider chain refused the request \
+        as a loop, or past its hop limit"
+      ),
+    }
   }
 }
 
@@ -103,8 +134,14 @@ pub fn current_hops() -> u8 {
   HOPS.try_with(|hops| *hops).unwrap_or(0)
 }
 
-/// The hop count an outbound call carries, or [HopLimit] past
-/// [MAX_HOPS] (nothing is sent then). The Vault client
+/// The ids of the Cores the request being served passed through
+/// (none outside one).
+pub fn current_via() -> Arc<Vec<String>> {
+  VIA.try_with(Arc::clone).unwrap_or_default()
+}
+
+/// The hop count an outbound call carries, or [HopLimit::Exceeded]
+/// past [MAX_HOPS] (nothing is sent then). The Vault client
 /// ([crate::clients::vault]) sends [current_hops] + 1 as well,
 /// since its endpoint may be another Core's Vault compatible API,
 /// which resolves the environment's mappings like the native reads
@@ -115,24 +152,39 @@ fn outbound_hops() -> anyhow::Result<u8> {
   let next =
     HOPS.try_with(|hops| *hops).unwrap_or(0).saturating_add(1);
   if next > MAX_HOPS {
-    return Err(HopLimit.into());
+    return Err(HopLimit::Exceeded.into());
   }
   Ok(next)
 }
 
-/// Runs `fut` as a request `hops` hops in would, for the tests of
-/// what the clients send.
-#[cfg(test)]
-pub(crate) async fn with_hops<T>(
-  hops: u8,
-  fut: impl Future<Output = T>,
-) -> T {
-  HOPS.scope(hops, fut).await
+/// The [VIA_HEADER] an outbound call carries: the request's chain
+/// with this Core appended. Sent with every hop count (the Vault
+/// client's too): the Core at the other end tells a loop by it.
+pub fn outbound_via() -> String {
+  current_via()
+    .iter()
+    .map(String::as_str)
+    .chain([own_id()])
+    .collect::<Vec<_>>()
+    .join(",")
 }
 
-/// The `/read` router layer reading [HOPS_HEADER] (absent = 0):
-/// 400 on garbage, 508 over [MAX_HOPS], else the request runs with
-/// its hop count in scope for outbound Cicada calls.
+/// Runs `fut` as a request `hops` hops in, through the Cores
+/// `via`, would: for the tests of what the clients send.
+#[cfg(test)]
+pub(crate) async fn with_chain<T>(
+  hops: u8,
+  via: Vec<String>,
+  fut: impl Future<Output = T>,
+) -> T {
+  HOPS.scope(hops, VIA.scope(Arc::new(via), fut)).await
+}
+
+/// The `/read` router layer reading [HOPS_HEADER] (absent = 0) and
+/// [VIA_HEADER] (absent = none): 400 on garbage, 508 with this
+/// Core's own id among the ids (a loop) or over [MAX_HOPS], else
+/// the request runs with its chain in scope for outbound Cicada
+/// calls.
 pub async fn hops_layer(
   req: axum::extract::Request,
   next: axum::middleware::Next,
@@ -148,13 +200,47 @@ pub async fn hops_layer(
           .status_code(StatusCode::BAD_REQUEST)
       })?,
   };
-  if hops > MAX_HOPS {
+  let via = match req.headers().get(VIA_HEADER) {
+    None => Vec::new(),
+    Some(value) => value
+      .to_str()
+      .ok()
+      .map(|value| {
+        value
+          .split(',')
+          .map(str::trim)
+          .filter(|id| !id.is_empty())
+          .map(String::from)
+          .collect::<Vec<_>>()
+      })
+      // Ids of the id charset, no more of them than hops a chain
+      // may have: anything else is garbage, not a chain.
+      .filter(|ids| {
+        ids.len() <= usize::from(MAX_HOPS)
+          && ids.iter().all(|id| valid_remote_id(id))
+      })
+      .ok_or_else(|| {
+        anyhow!("Invalid '{VIA_HEADER}' header")
+          .status_code(StatusCode::BAD_REQUEST)
+      })?,
+  };
+  if via.iter().any(|id| id == own_id()) {
     return Err(
-      anyhow::Error::from(HopLimit)
+      anyhow::Error::from(HopLimit::Loop)
         .status_code(StatusCode::LOOP_DETECTED),
     );
   }
-  Ok(HOPS.scope(hops, next.run(req)).await)
+  if hops > MAX_HOPS {
+    return Err(
+      anyhow::Error::from(HopLimit::Exceeded)
+        .status_code(StatusCode::LOOP_DETECTED),
+    );
+  }
+  Ok(
+    HOPS
+      .scope(hops, VIA.scope(Arc::new(via), next.run(req)))
+      .await,
+  )
 }
 
 // ================
@@ -696,7 +782,7 @@ impl RemoteCicada {
       // The chain's hop limit, somewhere past the remote: typed, so
       // it is never cached as the remote's failure.
       StatusCode::LOOP_DETECTED => Err(
-        anyhow::Error::from(HopLimit)
+        anyhow::Error::from(HopLimit::Remote)
           .context(format!("{what} | {status} | {message}")),
       ),
       _ if message.contains("unknown variant") => Err(anyhow!(
@@ -720,6 +806,7 @@ impl RemoteCicada {
     let mut request = http_client()?
       .request(method.clone(), format!("{}{path}", self.endpoint))
       .header(HOPS_HEADER, hops.to_string())
+      .header(VIA_HEADER, outbound_via())
       .timeout(timeout);
     match auth {
       Auth::Token(token) => {
@@ -858,6 +945,7 @@ impl RemoteCicada {
     let response = http_client()?
       .post(format!("{}/write/CreateApiToken", self.endpoint))
       .header(HOPS_HEADER, hops.to_string())
+      .header(VIA_HEADER, outbound_via())
       .header("x-api-key", sensitive(api_key)?)
       .header("x-api-secret", sensitive(secret.expose_secret())?)
       .header(reqwest::header::CONTENT_TYPE, "application/json")

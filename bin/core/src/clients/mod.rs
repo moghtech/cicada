@@ -608,13 +608,13 @@ pub(crate) async fn ensure_success(
   if !status.is_success() {
     let body = error_body(response).await;
     // Only a Cicada Core answers 508: the Cicada provider chain's
-    // hop limit, somewhere past the remote (see
+    // loop guard, somewhere past the remote (see
     // [cicada::hops_layer]). Typed, so a chain through a Core's
     // Vault compatible API fails the way one through its native
     // api does, and is never cached as the remote's failure.
     if status == reqwest::StatusCode::LOOP_DETECTED {
       return Err(
-        mogh_error::anyhow::Error::from(cicada::HopLimit)
+        mogh_error::anyhow::Error::from(cicada::HopLimit::Remote)
           .context(format!("{what} | {status} | {body}")),
       );
     }

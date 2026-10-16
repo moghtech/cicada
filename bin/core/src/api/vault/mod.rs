@@ -1199,12 +1199,16 @@ mod tests {
         serde_json::from_slice::<serde_json::Value>(&body).ok(),
       )
     };
-    assert_eq!(answer("3").await.0, StatusCode::OK);
-    let (status, body) = answer("4").await;
+    use crate::clients::cicada::MAX_HOPS;
+    assert_eq!(answer(&MAX_HOPS.to_string()).await.0, StatusCode::OK);
+    let (status, body) = answer(&(MAX_HOPS + 1).to_string()).await;
     assert_eq!(status, StatusCode::LOOP_DETECTED);
     let message =
       body.unwrap()["errors"][0].as_str().unwrap().to_string();
-    assert!(message.contains("exceeds 3 hops"), "{message}");
+    assert!(
+      message.contains(&format!("exceeds {MAX_HOPS} hops")),
+      "{message}"
+    );
     let (status, body) = answer("many").await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(
@@ -1213,7 +1217,7 @@ mod tests {
     );
     let e = VaultError::from(mogh_error::Error::from(
       mogh_error::anyhow::Error::from(
-        crate::clients::cicada::HopLimit,
+        crate::clients::cicada::HopLimit::Loop,
       ),
     ));
     assert_eq!(e.status, StatusCode::LOOP_DETECTED);

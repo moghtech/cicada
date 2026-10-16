@@ -796,53 +796,82 @@ async fn redirects_are_refused_and_never_followed() {
   assert!(target.seen().is_empty(), "{:#?}", target.seen());
 }
 
-/// Outbound calls carry the hop count + 1, and past MAX_HOPS
-/// nothing is sent at all (not even a mint).
+/// Outbound calls carry the hop count + 1 and the chain of Core
+/// ids with this Core appended, and past MAX_HOPS nothing is sent
+/// at all (not even a mint).
 #[tokio::test]
 async fn outbound_hops_are_counted_and_bounded() {
   let mock = MockCore::start().await;
   let remote = api_key_remote("sp_unit_hops", &mock);
-  let error = HOPS
-    .scope(MAX_HOPS, remote.environment_secrets("app"))
-    .await
-    .unwrap_err();
+  let error = with_chain(
+    MAX_HOPS,
+    Vec::new(),
+    remote.environment_secrets("app"),
+  )
+  .await
+  .unwrap_err();
   assert!(is_hop_limit(&error), "{error:#}");
   assert!(
-    format!("{error:#}").contains("exceeds 3 hops"),
+    format!("{error:#}").contains(&format!("exceeds {MAX_HOPS} hops")),
     "{error:#}"
   );
   assert!(mock.seen().is_empty());
 
-  HOPS
-    .scope(MAX_HOPS - 1, remote.environment_secrets("app"))
-    .await
-    .unwrap();
+  with_chain(
+    MAX_HOPS - 1,
+    vec![String::from("coreA"), String::from("coreB")],
+    remote.environment_secrets("app"),
+  )
+  .await
+  .unwrap();
   remote.environment_secrets("app").await.unwrap();
-  let hops = mock
+  let chain = mock
     .seen()
     .iter()
-    .map(|seen| seen.header(HOPS_HEADER).unwrap().to_string())
+    .map(|seen| {
+      (
+        seen.header(HOPS_HEADER).unwrap().to_string(),
+        seen.header(VIA_HEADER).unwrap().to_string(),
+      )
+    })
     .collect::<Vec<_>>();
   // The mint and the read in scope, then the read out of it.
-  assert_eq!(hops, ["3", "3", "1"]);
+  let own = own_id();
+  assert_eq!(
+    chain,
+    [
+      (MAX_HOPS.to_string(), format!("coreA,coreB,{own}")),
+      (MAX_HOPS.to_string(), format!("coreA,coreB,{own}")),
+      (String::from("1"), own.to_string()),
+    ]
+  );
 }
 
-/// The inbound layer: the request's hop count (absent = 0) is in
-/// scope for the handler; garbage is a 400, past MAX_HOPS a 508.
+/// The inbound layer: the request's hop count (absent = 0) and
+/// chain of Core ids are in scope for the handler; garbage is a
+/// 400, this Core's own id on the chain (a loop) or a count past
+/// MAX_HOPS a 508.
 #[tokio::test]
 async fn the_hops_layer_scopes_inbound_counts() {
   let app = Router::new()
     .route(
       "/",
       post(|| async {
-        HOPS.try_with(|hops| hops.to_string()).unwrap_or_default()
+        format!(
+          "{} via {}",
+          current_hops(),
+          current_via().join(",")
+        )
       }),
     )
     .layer(axum::middleware::from_fn(hops_layer));
-  let send = |hops: Option<&str>| {
+  let send = |hops: Option<&str>, via: Option<&str>| {
     let mut request = Request::builder().method("POST").uri("/");
     if let Some(hops) = hops {
       request = request.header(HOPS_HEADER, hops);
+    }
+    if let Some(via) = via {
+      request = request.header(VIA_HEADER, via);
     }
     let request = request.body(Body::empty()).unwrap();
     let app = app.clone();
@@ -856,15 +885,35 @@ async fn the_hops_layer_scopes_inbound_counts() {
       (status, String::from_utf8_lossy(&body).to_string())
     }
   };
-  assert_eq!(send(None).await, (StatusCode::OK, String::from("0")));
   assert_eq!(
-    send(Some("2")).await,
-    (StatusCode::OK, String::from("2"))
+    send(None, None).await,
+    (StatusCode::OK, String::from("0 via "))
   );
-  assert_eq!(send(Some(" 3 ")).await.1, "3");
-  let (status, body) = send(Some("4")).await;
+  assert_eq!(
+    send(Some("2"), Some("coreA, coreB")).await,
+    (StatusCode::OK, String::from("2 via coreA,coreB"))
+  );
+  assert_eq!(send(Some(" 3 "), None).await.1, "3 via ");
+  // A loop: this Core is on the chain already, whatever the count.
+  let (status, body) =
+    send(Some("1"), Some(&format!("coreA,{}", own_id()))).await;
   assert_eq!(status, StatusCode::LOOP_DETECTED);
-  assert!(body.contains("exceeds 3 hops"), "{body}");
+  assert!(body.contains("loops back to this Core"), "{body}");
+  let (status, body) =
+    send(Some(&(MAX_HOPS + 1).to_string()), None).await;
+  assert_eq!(status, StatusCode::LOOP_DETECTED);
+  assert!(
+    body.contains(&format!("exceeds {MAX_HOPS} hops")),
+    "{body}"
+  );
+  for garbage in ["core A", "a,b!", &"x,".repeat(20)] {
+    assert_eq!(
+      send(Some("1"), Some(garbage)).await.0,
+      StatusCode::BAD_REQUEST,
+      "{garbage:?}"
+    );
+  }
+  let send = |hops: Option<&str>| send(hops, None);
   for garbage in ["abc", "-1", "256", ""] {
     assert_eq!(
       send(Some(garbage)).await.0,
