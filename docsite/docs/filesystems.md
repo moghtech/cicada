@@ -26,7 +26,7 @@ Renaming a filesystem changes its mount on every device, as well as the group wh
 
 ## Interpolation and Environment Layering
 
-Files can interpolate `[[PLACEHOLDERS]]` against secret environments, governed by the file's interpolation mode. The environments are chosen per [device mount](./mounts.md), with the `env=` parameter.
+Files can interpolate `[[PLACEHOLDERS]]` with secret environments, governed by the file's interpolation mode. The environments are chosen per [device mount](./mounts.md), with the `env=` parameter.
 
 #### Periphery example
 
@@ -46,7 +46,7 @@ CICADA_ADDRESS="https://cicada.example.com"
 ```
 
 - Several environments can be listed, `+`- or `,`-separated, for values that do not share a parent (`env=app/prod+shared/prod`). They apply in order: when the same name exists in several environments, **the one later in the list wins**.
-- A mount with no `env=` has no secrets available at all: templates only resolve against environments you select explicitly, and that the device is [granted](./access-control.md). The exception is a filesystem [rendered by another Cicada Core](#raw-or-rendered-contents), whose files arrive with the secrets already in them.
+- A mount with no `env=` has no secrets available at all: templates only resolve with environments you select explicitly, and that the device is [granted](./access-control.md). The exception is a filesystem [rendered by another Cicada Core](#raw-or-rendered-contents), whose files arrive with the secrets already in them.
 
 ## History and deletion
 
@@ -288,10 +288,10 @@ To rotate credentials without a gap:
 
 A Cicada source syncs its files in one of two ways, chosen per filesystem with `source_environments`.
 
-| Mode                  | `source_environments`                                                        | What arrives                                                                                                                                                                |
-| --------------------- | ---------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Raw** (the default) | empty                                                                        | The files pre-interpolation as stored on the remote. They interpolate against the environments from the local Cicada.                                                       |
-| **Rendered**          | remote environments, by id or path, applied in order with later ones winning | The remote Core interpolates the files against those environments before delivery. They arrive with the secrets inline. Every file is stored with interpolation `Disabled`. |
+| Mode                  | `source_environments`                                                        | What arrives                                                                                                                                                             |
+| --------------------- | ---------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| **Raw** (the default) | empty                                                                        | The files pre-interpolation as stored on the remote. They interpolate with the environments from the local Cicada.                                                       |
+| **Rendered**          | remote environments, by id or path, applied in order with later ones winning | The remote Core interpolates the files with those environments before delivery. They arrive with the secrets inline. Every file is stored with interpolation `Disabled`. |
 
 :::note
 Interpolation requires the remote user to be granted read on every listed environment (plus read on the remote filesystem).
