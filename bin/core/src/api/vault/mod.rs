@@ -784,8 +784,7 @@ async fn approle_login(
     }
   })?;
   record_approle_login(ip, &minted);
-  let lease =
-    (minted.expires - chrono::Utc::now()).num_seconds().max(0);
+  let lease = lease_seconds(minted.expires);
   Ok(respond_auth(json!({
     "client_token": minted.token,
     "accessor": "",
@@ -810,6 +809,16 @@ async fn approle_login(
 /// write dispatch), so the moment and ip a key minted a credential
 /// reach the trail either way. Refused logins are not recorded
 /// (Core's logs and rate limiting cover them), like the others.
+/// The lease a login or renewal hands out: the seconds until the
+/// token expires, rounded up, so a token minted for an hour reports
+/// `3600` as Vault does, not the `3599` the milliseconds since the
+/// mint would truncate it to.
+fn lease_seconds(expires: chrono::DateTime<chrono::Utc>) -> i64 {
+  let remaining =
+    (expires - chrono::Utc::now()).num_milliseconds().max(0);
+  (remaining + 999) / 1000
+}
+
 fn record_approle_login(ip: IpAddr, minted: &MintedToken) {
   let Ok(id) = minted.user.id.to_u128() else {
     // An authenticated user always carries a well formed id.
@@ -961,7 +970,7 @@ async fn renew_presented_token(
   let expires =
     renew_api_token(&session, increment_seconds(body.increment))
       .await?;
-  let lease = (expires - chrono::Utc::now()).num_seconds().max(0);
+  let lease = lease_seconds(expires);
   Ok(respond_auth(json!({
     "client_token": presented_token(headers),
     "accessor": "",

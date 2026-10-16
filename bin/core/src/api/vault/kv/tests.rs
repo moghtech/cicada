@@ -1205,15 +1205,23 @@ pub(crate) async fn vault_kv_suite() {
   // DELETE data/ archives, restorable via undelete.
   let res = ok(delete(&admin, "kv-env/app/db").await);
   assert_eq!(res.status(), StatusCode::NO_CONTENT);
-  assert_eq!(
-    err_status(get(&admin, "kv-env/app/db", None).await),
-    StatusCode::NOT_FOUND,
-  );
-  // `?version=0` is the current version: gone with it.
-  assert_eq!(
-    err_status(get(&admin, "kv-env/app/db", Some(0)).await),
-    StatusCode::NOT_FOUND,
-  );
+  // The plain read, and `?version=0` (the current version), answer
+  // the soft deleted version: a 404 carrying its metadata and no
+  // data, as Vault answers a deleted secret.
+  for version in [None, Some(0)] {
+    let res = ok(get(&admin, "kv-env/app/db", version).await);
+    assert_eq!(res.status(), StatusCode::NOT_FOUND, "{version:?}");
+    let body = response_json(res).await;
+    assert_eq!(body["data"]["data"], Value::Null, "{version:?}");
+    assert_eq!(body["data"]["metadata"]["version"], 3, "{version:?}");
+    assert!(
+      !body["data"]["metadata"]["deletion_time"]
+        .as_str()
+        .unwrap_or_default()
+        .is_empty(),
+      "{body}"
+    );
+  }
   // Old versions of the archived secret stay readable, like on
   // Vault...
   let body =
@@ -1406,10 +1414,14 @@ pub(crate) async fn vault_kv_suite() {
     .await,
   );
   assert_eq!(res.status(), StatusCode::NO_CONTENT);
-  assert_eq!(
-    err_status(get(&admin, "kv-env/app/token", None).await),
-    StatusCode::NOT_FOUND,
-  );
+  // Soft deleted: the plain read answers the deleted current
+  // version's metadata-carrying 404.
+  let res = ok(get(&admin, "kv-env/app/token", None).await);
+  assert_eq!(res.status(), StatusCode::NOT_FOUND);
+  let body = response_json(res).await;
+  assert_eq!(body["data"]["data"], Value::Null);
+  assert_eq!(body["data"]["metadata"]["version"], 3);
+  assert_ne!(body["data"]["metadata"]["deletion_time"], "");
   assert!(
     query::secret::find_secret_any(&env.id, "app/token")
       .await

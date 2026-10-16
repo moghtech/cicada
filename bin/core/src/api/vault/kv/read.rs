@@ -204,9 +204,12 @@ async fn resolve_read(
     }
     Ok(Some(Effective::Stored(secret))) => *secret,
     Ok(None) => {
-      let Some(version) = version else {
-        return (None, Err(missing()));
-      };
+      // Nothing active or mapped serves the name: the addressed
+      // environment's own archived (soft deleted) secret, if any.
+      // To admins its current version reads as deleted, a 404
+      // carrying its metadata whether or not the read names the
+      // version, as Vault answers a deleted secret, and its old
+      // versions stay readable.
       let archived = match chain(environment).await {
         Ok(chain) => {
           query::secret::find_secret_any_in_chain(&chain, name).await
@@ -224,7 +227,10 @@ async fn resolve_read(
             MISSING,
           ) {
             Err(e) => Err(e),
-            Ok(()) => read_version(secret, version).await,
+            Ok(()) => match version {
+              Some(version) => read_version(secret, version).await,
+              None => read_deleted_current(secret).await,
+            },
           };
           (Some(id), res)
         }
@@ -278,6 +284,16 @@ async fn read_current(
     version,
     created_time: ts(&created_at.unwrap_or(secret.updated_at)),
   })
+}
+
+/// A plain read of an archived secret: its current version, the
+/// soft deleted one, so its metadata only (see [read_version]).
+async fn read_deleted_current(
+  secret: SecretRecord,
+) -> mogh_error::Result<SecretRead> {
+  let (current, _) =
+    query::checkpoint::current_version(&target(&secret.id)).await?;
+  read_version(secret, i64::from(current)).await
 }
 
 /// The value at `version` of the secret, from its checkpoint
