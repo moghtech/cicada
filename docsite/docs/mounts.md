@@ -31,7 +31,7 @@ A spec starts with the filesystem **name or id** (an id wins over a name spellin
 | `mount=` | `local=` | see below | Local mountpoint. Absolute, or relative to `$default_mount_root/$name`. |
 | `path=` | `folder=`, `file=`, `remote=` | whole filesystem | Deliver only this sub-path of the filesystem, either a folder or a single file. |
 | `kind=` | `type=` | `tmpfs` | Mount implementation: `tmpfs`, `fuse`, or `kubernetes` for a [Secret or ConfigMap](#kubernetes-mounts) in a cluster. |
-| `env=` | `envs=`, `environments=` | none | Secret environments to interpolate, by id or path, in order with later ones winning; a child inherits its parents, so `env=app/prod` already covers `app`, and wins over them wherever they are listed (see [Layering several environments](./environments.md#layering-several-environments)). Separate with `,` or `+` (handy inside a compose `environment:` string), neither of which Core allows in an environment name. See [Secrets](./environments.md). |
+| `env=` | `envs=`, `environments=` | none | Secret environments to interpolate, by id or path, in order with later ones winning; a child inherits its parents, so `env=app/prod` already covers `app`, and wins over them wherever they are listed (see [Layering several environments](./environments.md#combining-environments)). Separate with `,` or `+` (handy inside a compose `environment:` string), neither of which Core allows in an environment name. See [Secrets](./environments.md). |
 | `rw=` | | `false` | Writable mount: on tmpfs, local changes sync back to Cicada; on FUSE, the kernel mount is read-write and writes go straight to Core. Cicada stores UTF-8 text only: on tmpfs other files stay local (see [Writable mounts](#writable-mounts)), on FUSE writing them fails (see [FUSE mounts](#fuse-mounts)). |
 | `interpolated=` | | `!rw` | Deliver interpolated contents vs the raw templates. See [Templates](./templates.md). |
 | `uid=` | | periphery user | Owner uid for delivered files, on tmpfs the only user besides root that can read them (see [Local file permissions](#local-file-permissions)). |
@@ -165,8 +165,8 @@ environments = [
 ]
 ```
 
-- A spec starts with one or more environments (id or path, `,`- or `+`-separated), each first expanded to the ancestors it inherits, then merged in order with later ones winning on collisions. An environment already in the list keeps its first place, so a child wins over its ancestors wherever they are listed (see [Layering several environments](./environments.md#layering-several-environments)).
-- Entries resolved through [secret mappings](./environments.md#secret-providers) are included, local secrets taking priority, and secret descriptions become `#` comments above their entries.
+- A spec starts with one or more environments (id or path, `,`- or `+`-separated), each first expanded to the ancestors it inherits, then merged in order with later ones winning on collisions. An environment already in the list keeps its first place, so a child wins over its ancestors wherever they are listed (see [Layering several environments](./environments.md#combining-environments)).
+- Entries resolved through [secret mappings](./environments.md#external-secret-providers) are included, local secrets taking priority, and secret descriptions become `#` comments above their entries.
 - A value containing `$` is written single quoted (`DB_PASSWORD='pa$$word'`). Compose's `env_file:`, systemd and dotenv libraries read a single quoted value literally, where compose and the dotenv libraries that expand variables would substitute `$word` in an unquoted or double quoted one.
 - The device must be [granted](./access-control.md) every listed environment. An application that can load in-process gets the same content without a file through the [loader](./application-loader.md).
 

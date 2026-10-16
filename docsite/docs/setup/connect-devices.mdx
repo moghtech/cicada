@@ -509,7 +509,7 @@ default_sync_interval = "60s"  # CICADA_DEFAULT_SYNC_INTERVAL: http mounts poll 
 ```
 
 - HTTP mounts poll at their `sync` interval, so consider a shorter `default_sync_interval` (or per-mount `sync=`) than the `300s` default.
-- **Last seen** is tracked either way, so http-only devices still surface liveness without the _connected_ badge.
+- **Last seen** is tracked either way, so http-only devices still surface liveness where the websocket cannot connect, without the _connected_ badge then. The websocket is still tried in the background, and carries push wakes and the badge when it does connect.
 
 ## Upgrading Core and devices
 

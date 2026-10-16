@@ -114,7 +114,7 @@ The bootstrap key's kind sets the posture, and the choice is yours.
 
 ### Credential storage
 
-A key provider holds its kind's connection settings and one credential, supplied one of two ways. Endpoints are plain base URLs: one carrying credentials (`https://user:password@kms.example.com`) is refused with `400`, since credentials belong in the credential field, where they are encrypted and kept out of logs, as for [secret and filesystem providers](./environments.md#secret-providers). Plain `http://` is accepted for in-cluster setups, with a warning in Core's log and the UI for every kind: the KMS credential and the key material (for Vault, the master key itself on every load) then cross the network unencrypted, and responses can be forged.
+A key provider holds its kind's connection settings and one credential, supplied one of two ways. Endpoints are plain base URLs: one carrying credentials (`https://user:password@kms.example.com`) is refused with `400`, since credentials belong in the credential field, where they are encrypted and kept out of logs, as for [secret and filesystem providers](./environments.md#external-secret-providers). Plain `http://` is accepted for in-cluster setups, with a warning in Core's log and the UI for every kind: the KMS credential and the key material (for Vault, the master key itself on every load) then cross the network unencrypted, and responses can be forged.
 
 | Storage | Fields | Who sets it | A host-only breach yields |
 |---|---|---|---|

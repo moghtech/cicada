@@ -132,7 +132,7 @@ resource "cicada_filesystem" "synced" {
 |---|---|
 | `poll_interval_secs` | Seconds between automatic syncs of every filesystem sourced from the provider. Default `300`. `0` turns polling off, leaving Refresh as the only trigger. At most `3153600000` (100 years); a longer one is refused with `400`. |
 | **Refresh** | Syncs immediately instead of waiting for the next poll: `RefreshFilesystem` for one filesystem, `RefreshFilesystemProvider` for every filesystem sourced from the provider. |
-| `credential` / `token_path` | The credential is stored just like a [secret provider credential](./environments.md#secret-providers): encrypted on the database under an encryption key, or read from a file on the Core host (`token_path`). Setting or changing that path takes a **super admin** (see [Paths on the Core host](./access-control.md#paths-on-the-core-host)). |
+| `credential` / `token_path` | The credential is stored just like a [secret provider credential](./environments.md#external-secret-providers): encrypted on the database under an encryption key, or read from a file on the Core host (`token_path`). Setting or changing that path takes a **super admin** (see [Paths on the Core host](./access-control.md#paths-on-the-core-host)). |
 
 - The source is the source of truth, so the file tree is read-only in the UI and API while a source is set, and edits happen at the source (through commits, for git). Filesystem settings stay editable.
 - Clearing the source releases the filesystem back to hand-managed, with its current content.

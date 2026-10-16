@@ -20,7 +20,7 @@ docker compose -p cicada -f cicada/core.compose.yaml exec -T cicada-database \
 
 Without `pipefail`, the exit status is gzip's, which hides a failed dump.
 
-Restore into a fresh database **before starting Core**. Core migrates an empty database on startup, and the dump's tables would then collide with the ones it created. Start only the database service and load the dump, then start Core as the [recovery order](#recovery-in-order) describes.
+Restore into a fresh database **before starting Core**. Core migrates an empty database on startup, and the dump's tables would then collide with the ones it created. Start only the database service and load the dump, then start Core as the [recovery order](#restoring-a-backup) describes.
 
 ```bash
 docker compose -p cicada -f cicada/core.compose.yaml up -d --wait cicada-database

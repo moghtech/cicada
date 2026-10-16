@@ -106,7 +106,7 @@ Some fields point Core at its own disk. Setting or changing one takes a **super 
 | Field | On which resource | What Core does with the file |
 |---|---|---|
 | `path` | A Disk [encryption key](./encryption.md#disk-keys) | Reads the key file, and writes it when creating the key finds none there. Since a Disk key requires its path, only a super admin can create one |
-| `token_path` | [Secret providers](./environments.md#secret-providers), [key providers](./encryption.md#key-providers), [filesystem providers](./filesystems.md#filesystem-providers) | Sends its contents to the provider's endpoint: as the Vault token header, in the Barbican authentication request, as the git password, or, for a [Cicada provider](#remote-cicada-identities) with an API key, as the API secret to the remote Core's `CreateApiToken` |
+| `token_path` | [Secret providers](./environments.md#external-secret-providers), [key providers](./encryption.md#key-providers), [filesystem providers](./filesystems.md#filesystem-providers) | Sends its contents to the provider's endpoint: as the Vault token header, in the Barbican authentication request, as the git password, or, for a [Cicada provider](#remote-cicada-identities) with an API key, as the API secret to the remote Core's `CreateApiToken` |
 | `token_path` | A Cicada provider with a signing key | Signs with the file's key and never sends it. Core checks the file against the provider's auth mode first (an API secret has to look like `S_…_S`), so it never sends a private key as a secret |
 | `certificate_path` / `certificate_key_path` | An OVH KMS [key provider](./encryption.md#key-providers) | Presents them as the mTLS client certificate and key to the KMS |
 | `endpoint` that is not an `https://` URL (a local path, a `file://` URL) | A git filesystem provider | Git clones straight off the Core host |
@@ -131,7 +131,7 @@ Clearing a path needs no super admin, since Core then reads nothing, and neither
 
 ### Changing a provider's endpoint
 
-A provider sends its stored credential to its endpoint, so an admin allowed to edit a provider could otherwise point it at a server of their own and collect a credential they were never given. Core therefore never sends a stored credential to a new endpoint: an update changing the `endpoint` of a [secret](./environments.md#secret-providers), [key](./encryption.md#key-providers) or [filesystem](./filesystems.md#filesystem-providers) provider, or a Barbican provider's `auth_endpoint` (secret and key providers alike, since the application credential secret is sent to Keystone there), is refused with `400` unless the same request supplies the credential again, or drops it.
+A provider sends its stored credential to its endpoint, so an admin allowed to edit a provider could otherwise point it at a server of their own and collect a credential they were never given. Core therefore never sends a stored credential to a new endpoint: an update changing the `endpoint` of a [secret](./environments.md#external-secret-providers), [key](./encryption.md#key-providers) or [filesystem](./filesystems.md#filesystem-providers) provider, or a Barbican provider's `auth_endpoint` (secret and key providers alike, since the application credential secret is sent to Keystone there), is refused with `400` unless the same request supplies the credential again, or drops it.
 
 | Way | Who may use it | What the request carries |
 |---|---|---|

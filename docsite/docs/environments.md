@@ -1,10 +1,10 @@
 # Environments and Secrets
 
-A **Secret** is a named value stored encrypted in Cicada Core, such as a database password, API token, or private key. [Template files](./templates.md) reference secrets by name and Cicada resolves them at delivery time, so values never live in your config files, images, or repos.
+A **Secret** is a named value stored encrypted, such as a database password, API token, or private key.
 
 ## Environments
 
-Every secret belongs to an **environment**, a named container like `app` or `app/prod`. It carries the [encryption key](./encryption.md) protecting every secret it holds, and the [secret mappings](#secret-providers) unresolved names fall back to. Environments form a **tree**, and a child reads its ancestors' secrets beneath its own.
+Every secret belongs to an **environment** like `app` or `app/prod`. Secrets can be stored locally, encrypted, or sourced externally through [secret mappings](#external-secret-providers) on the environment. Environments can be stacked (represented by `/`), with children environments inheriting their parents' secrets.
 
 ```mermaid
 flowchart TB
@@ -13,14 +13,14 @@ flowchart TB
   prod -.->|"apply versioned overrides"| prodv1["app/prod/v1"]
 ```
 
-Secrets resolve first (highest priority) from the terminating child environment, followed by each parent all the way up the tree. In practice, everything shared goes in `app`, and what differs by environment in `app/dev` and `app/prod`.
+Secrets resolve with highest priority from the terminating child environment, followed by each parent all the way up the tree. In practice, shared variables go in `app`, while ones that differ by environment go into `app/dev` and `app/prod`.
 
-| Environment   | `DATABASE_URI`                                          | `STRIPE_KEY` | `SENTRY_DSN`                      |
-| ------------- | ------------------------------------------------------- | ------------ | --------------------------------- |
-| `app`         |                                                         |              | `https://..@sentry.example.com/1` |
-| `app/dev`     | `postgres://dev:dev@postgres:5432`                      | `sk_test_..` | _inherited_                       |
-| `app/prod`    | `postgres://2faa63b1af89:7e328c2e2ecc@pg.production.io` | _unset_      | _inherited_                       |
-| `app/prod/v1` | _inherited_                                             | `sk_live_..` | _inherited_                       |
+| Environment   | `DATABASE_URI`                           | `STRIPE_KEY` | `SENTRY_DSN`                      |
+| ------------- | ---------------------------------------- | ------------ | --------------------------------- |
+| `app`         | _unset_                                  | _unset_      | `https://..@sentry.example.com/1` |
+| `app/dev`     | `postgres://dev:dev@postgres:5432`       | `sk_test_..` | _inherited_                       |
+| `app/prod`    | `postgres://prod:fa3..@pg.production.io` | _unset_      | _inherited_                       |
+| `app/prod/v1` | _inherited_                              | `sk_live_..` | _inherited_                       |
 
 ```hcl
 # prod lives at app/prod and inherits app's secrets beneath its own
@@ -49,9 +49,9 @@ resource "cicada_secret" "database_uri" {
 }
 ```
 
-### Layering several environments
+### Combining environments
 
-A read can name several environments, as `env=app/prod+shared` on a mount or a list in the API. Each is first expanded to its ancestors, root first, skipping any environment already in the list, so every environment appears once (where it appears first). The resulting environment list applies in order, and on a secret name collision between environments, the environment showing up later in the list takes precedence.
+Environments can be combined at read time, even across environment stacks (`env=shared+app/prod`). Each environment is first expanded with all its ancestors, skipping any environment already seen in prior expansions. The resulting flat environment list applies in order. On a secret name collision between environments, the environment showing up later in the list takes precedence.
 
 | Requested         | Applied in order, the last winning                           |
 | ----------------- | ------------------------------------------------------------ |
@@ -59,9 +59,6 @@ A read can name several environments, as `env=app/prod+shared` on a mount or a l
 | `app/prod+shared` | `app`, `app/prod`, `shared`                                  |
 | `shared+app/prod` | `shared`, `app`, `app/prod`                                  |
 | `app/prod+app`    | `app`, `app/prod`, the trailing `app` being already in place |
-
-- A child always wins over its ancestors, wherever they are listed.
-- Among unrelated environments the one listed later wins, together with the ancestors it brings: in `shared+app/prod`, `app` wins over `shared`.
 
 ### Environment name rules
 
@@ -75,23 +72,9 @@ An environment's `name` is one path segment, and its **path** is the ancestor na
 
 **Secret names** are unique _within_ an environment, so the same name can exist in different environments. A secret name can be up to 1024 bytes long, and may use `/` for Vault style paths. See [name rules](./ecosystem/api.md#name-rules) for more details.
 
-### Access control
-
-Environments are the unit of access control: a [policy](./access-control.md#policies) grants groups the right to read an environment's secrets, **values included** (secret reads, env file exports, the Vault API and interpolation alike), and optionally to manage them (`secret_write`). A group named like an environment's path also reads it with no policy ([implied access](./access-control.md#implied-access)). Grants flow _up_ the tree, never down, and creating and configuring environments is admin-only, since an environment carries its encryption key.
-
-| Group                                   | Reads `app`'s secrets                                                                                                                              | Reads `app/prod`'s secrets |
-| --------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------- |
-| Granted `app/prod`, or named `app/prod` | What `app/prod` inherits, through the exports, the Vault API and interpolation (the secret reads by id or name stay with `app/prod`'s own secrets) | Yes                        |
-| Granted `app`, or named `app`           | Yes                                                                                                                                                | No                         |
-
-### Renaming, moving and archiving
-
-- Mounts, interpolation requests and the [Vault compatible API](./ecosystem/vault-api.md) address environments by path, so renaming or moving one (changing its parent) changes those paths for its whole subtree, and with them which groups read those environments through [implied access](./access-control.md#implied-access).
-- An environment with active children is not archived until they are (or in the same batch), and a child is restored only under an active parent, which a batch restore brings back first whatever order it lists them in.
-
 ## Environment files
 
-Environments can be read and written as one `.env` file. It is the quickest way to see what an environment holds, to import and edit secrets in bulk, and to manage them as code. Suppose `app/prod` holds three secrets and inherits a fourth from `app`, and one of its own (`SESSION_SECRET`) is served by an [external secret mapping](#secret-providers) rather than stored in Cicada: `GetEnvironmentEnvFile` renders them ordered by name, with each secret's description as `#` comments above its entry.
+Environments can be read and written as one `.env` file. It is the quickest way to see what an environment holds, to import and edit secrets in bulk, and to manage them as code. Suppose `app/prod` holds three secrets locally, inherits a fourth from `app`, and one (`SESSION_SECRET`) is served by an [external secret mapping](#external-secret-providers). `GetEnvironmentEnvFile` renders them ordered by name, with each secret's description as `#` comments above its entry.
 
 ```bash title="app.env"
 # Primary Postgres, read-write user
@@ -106,18 +89,7 @@ SESSION_SECRET=8f1d4c02a9
 STRIPE_KEY=sk_live_..
 ```
 
-| Line                                  | Meaning                                                                                                                                                                                                   |
-| ------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `DATABASE_URI=postgres://…`           | One secret per `NAME=value` line. Values needing it are double quoted, with `\n` style escapes.                                                                                                           |
-| `DB_PASSWORD='pa$$word'`              | A value containing `$` is single quoted, so it is read literally instead of substituted, unless it also holds a `'` or a line break (see [Environment file mounts](./mounts.md#environment-file-mounts)). |
-| `# Primary Postgres, read-write user` | `#` comment lines directly above an entry are its description, one comment line per description line, reset by a blank line.                                                                              |
-| `export STRIPE_KEY=sk_live_..`        | Accepted on import: the `export ` prefix is dropped.                                                                                                                                                      |
-| A leading byte order mark             | Accepted on import, as editors on Windows save it.                                                                                                                                                        |
-| `export #A=1`                         | Names `#A`, which no secret may hold ([name rules](./ecosystem/api.md#name-rules)): refused with `400` and its line number before anything is written.                                                    |
-| `# via secret mapping 'vault-prod'`   | The value is resolved by that mapping and does not live in Cicada.                                                                                                                                        |
-| `# via environment 'app'`             | The entry is inherited from that ancestor, annotated above the entry's own description.                                                                                                                   |
-
-Exports **include externally resolved and inherited secrets by default**, so it is clear which values don't live in the environment itself. Ask for several environments and they merge last-wins, like file interpolation. Flows that import the result back, like the UI editor and terraform, pass `local_only`, which leaves mapping and inherited entries out, so a round trip can't copy a remote or a parent's value into the environment.
+Exports **include inherited and externally resolved secrets by default**, each under a comment naming where it comes from (`# via environment 'app'`, `# via secret mapping 'vault-prod'`), so it is clear where values come from. When asked for several environments, they merge last-wins, just like file interpolation.
 
 ### Writing secrets from a file
 
@@ -144,32 +116,17 @@ resource "cicada_environment_env_file" "prod" {
 }
 ```
 
-- Only secrets whose value or description actually changed are written and [audited](./audit-logs.md), so re-applying an unchanged file is a no-op.
-- Secrets missing from the file are left alone unless `delete_unlisted` is set (archive-before-delete). Leave it off when other secrets in the environment are managed elsewhere, by `cicada_secret` resources or by hand.
-- The API response lists what the edit touched (`created`, `updated`, `deleted`, `unchanged`), and a `local_only` export round-trips through the import unchanged.
-- Values end up in terraform state like any secret-holding resource, so protect the state accordingly, and don't manage one name with both this resource and a `cicada_secret`.
+- Only secrets whose value or description actually changed are written, so re-applying an unchanged file is a no-op.
+- Secrets missing from the file are left alone unless `delete_unlisted` is set. Note that this will archive the secrets, requiring a later purge to delete fully. Leave it off when some secrets in the environment are managed by hand.
+- Values end up in terraform state like any secret-holding resource, so [protect the state accordingly](https://developer.hashicorp.com/terraform/language/manage-sensitive-data).
 
 ### Change detection
 
-Devices consume the same file through [environment file mounts](./mounts.md#environment-file-mounts), and Periphery only re-fetches it when something changed. `GetEnvironmentsFingerprint` returns a cheap opaque hash over an environment set's secret material, plus a `volatile` flag when a mapping's store could not be fingerprinted. Mounts compare that instead of re-reading values every sync, and the same detection drives pushed notifications, which is why unfingerprintable stores only update at the reconcile interval (see [Credential permissions](#credential-permissions) for what this asks of an external credential).
+Devices consume environments directly using [environment file mounts](./mounts.md#environment-file-mounts) and need to know when any values are updated. To this end, they use `GetEnvironmentsFingerprint` for a cheap opaque hash over an environment set's secret material. Mounts compare that instead of the values themselves to drive change detection. When a change is detected, it arrives on the downstream tmpfs in realtime, and triggers any configured [change hooks](./mounts.md#change-hooks).
 
-```bash
-curl https://cicada.example.com/read \
-  --header "Content-Type: application/json" \
-  --header "X-Api-Key: your_api_key" \
-  --header "X-Api-Secret: your_api_secret" \
-  --data '{ "type": "GetEnvironmentsFingerprint", "params": { "environments": ["app/prod"] } }'
-# => { "fingerprint": "...", "volatile": false }
-```
-
-## Rotation
-
-Since values resolve at delivery time to any number of devices, rotating a secret everywhere is a single update in Cicada.
-
-| Mount                             | The new value lands                       |
-| --------------------------------- | ----------------------------------------- |
-| Tmpfs and environment file mounts | Within a second over the device websocket |
-| FUSE mounts                       | On the next read                          |
+:::info
+Some external mappings cannot provide a fingerprint, so those secrets only update at the reconcile interval rather than realtime. This can be because the external credential is missing the required permissions, see [Credential permissions](#credential-permissions).
+:::
 
 ## History and deletion
 
@@ -181,9 +138,13 @@ Secrets support [checkpoints](./checkpoints.md) for version history, and deletin
 | Undo a delete    | Deleting archives the secret, restore it from the [archive](./checkpoints.md#archive) |
 | Destroy for good | Purge the archive entry                                                               |
 
-## Secret Providers
+## Access control
 
-**Secret Providers** allow environments to inherit from external stores like Hashicorp Vault or OpenStack Barbican. They hold the provider endpoint and credential. Once the provider is configured, use **Secret Mappings** to decide which remote locations serve which environments. A mapping is a single resolution rule: a remote location (mode + path) serving one environment, at a **position** in that environment's chain.
+[Policies](./access-control.md#policies) grant groups the right to read an environment's secrets, **values included**, and optionally includes the write grant (`secret_write`). Additionally, a group with a name exactly matching an environment's path can read the environment with no policy ([implied access](./access-control.md#implied-access)). Grants flow _up_ the environment stack, from child to parent, but never down. This means an `app/prod` grant also includes an `app` environment grant, but not the other way around. Creating and configuring environments is admin-only.
+
+## External Secret Providers
+
+**Secret Providers** allow environments to inherit from external stores like Hashicorp Vault or OpenStack Barbican. Once the provider is set up, configure **Secret Mappings** to connect specific secret paths on the provider with Cicada environments. An environment holds any number of mappings, with their priority determined by their ordering in the mapping list (lowest first).
 
 ```mermaid
 flowchart LR
@@ -195,8 +156,6 @@ flowchart LR
   m1 -->|"hit"| value
   m0 -.-|"cached per mapping for cache_ttl_secs"| cache["Core memory cache"]
 ```
-
-Each selected environment resolves this way, ancestors first with the child's result on top, so local secrets double as an override for external providers. An environment holds any number of mappings, ordered by **position** (creation order breaks ties). Access control follows naturally: a grant of an environment also grants its external mapping-backed values.
 
 ```hcl
 resource "cicada_secret_provider" "vault" {
@@ -224,21 +183,19 @@ resource "cicada_secret_mapping" "vault_prod" {
 
 Mappings resolve names in one of two **modes**. What `path` and `field` mean depends on the provider's kind, listed under each kind below.
 
-| Mode            | `path`                                                        | `field`                                                                           | Fetches                                     |
-| --------------- | ------------------------------------------------------------- | --------------------------------------------------------------------------------- | ------------------------------------------- |
-| `Map` (default) | The one remote secret holding every name as a key → value map | Not used                                                                          | One fetch per TTL serves all names          |
-| `Path`          | The location each name has its own remote secret under        | Vault only: the key within each fetched secret holding the value, default `value` | One fetch per name per TTL, misses included |
+| Mode            | `path`                                                        | `field`                                                                            | Fetches                                          |
+| --------------- | ------------------------------------------------------------- | ---------------------------------------------------------------------------------- | ------------------------------------------------ |
+| `Map` (default) | The one remote secret holding every name as a key → value map | Not used                                                                           | One fetch per TTL serves all names               |
+| `Path`          | The location each name has its own remote secret under        | Vault only. The key within each fetched secret holding the value. Default: `value` | One fetch per name per TTL, including any misses |
 
 ### Credentials
 
-A provider holds its kind's connection settings plus a credential, supplied one of two ways.
+A provider holds its kind's connection settings plus a credential, which can be supplied two ways.
 
 | Credential storage                                        | How it is kept and used                                                                                                                                                                                                                                                                                                      |
 | --------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **Encrypted on the database** (`credential`), the default | Envelope encrypted under one of your encryption keys like any secret, managed through the API / UI, and write-only, so reads never return it.                                                                                                                                                                                |
 | **A file on the Core host** (`token_path`)                | Read on use, so it can be rotated externally by a Vault agent sidecar or a mounted Kubernetes secret without touching the API. Setting or changing the path takes a super admin, since Core sends the file's contents to the provider's endpoint (see [Paths on the Core host](./access-control.md#paths-on-the-core-host)). |
-
-Vault and Barbican also back [encryption key providers](./encryption.md#key-providers) (which add OVH KMS). Their credentials are encrypted under a bootstrap key of your choice, or kept on the Core host.
 
 ### Endpoints
 
@@ -248,43 +205,18 @@ Endpoints are plain base URLs. [Filesystem providers](./filesystems.md) and [key
 | ----------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `https://vault.example.com:8200`          | Yes                                                                                                                                                                                                                                                                                      |
 | `http://openbao.svc:8200`                 | Yes, plain `http://` stays allowed for in-cluster OpenBao and for Cicada Cores, secret and [filesystem](./filesystems.md#cicada-filesystems) providers alike (mind the [warning](#cicada-secrets) for Cicada). A [git filesystem provider](./filesystems.md#git-filesystems) refuses it. |
-| `https://user:password@vault.example.com` | No, `400`: the credential belongs in the credential field, where it is encrypted and kept out of logs.                                                                                                                                                                                   |
+| `https://user:password@vault.example.com` | No, the credential belongs in the credential field, where it is encrypted and kept out of logs.                                                                                                                                                                                          |
 
-Changing a provider's `endpoint`, or a Barbican provider's `auth_endpoint` (the Keystone endpoint its application credential secret is sent to), needs its credential again in the same update, since Core never sends a stored credential to a new endpoint; the rules, including a Cicada provider's `credential_id`, are in [Changing a provider's endpoint](./access-control.md#changing-a-providers-endpoint).
-
-<details>
-<summary>Redirects within an endpoint's origin, and Vault HA standby nodes</summary>
-
-Vault, Barbican (with its Keystone endpoint) and OVH KMS endpoints may redirect within their own origin, the same scheme, host and port: Core follows such a redirect, credential included, for up to 3 hops. A redirect to another origin would carry the credential to wherever it points, so Core never follows one, and the request fails with an error asking for the endpoint's final address. A Vault HA standby node answering `307` with the address of the active node on another host (the default when it does not forward requests) fails the same way, so point the endpoint at the cluster's load balancer or active node. A Cicada provider follows no redirect at all.
-
-</details>
-
-### Caching, archive and testing
-
-- Fetched values are cached in Core memory per mapping for the provider's `cache_ttl_secs` (default 120 seconds, and like `position` at most 2^63 - 1), Path mode misses included, so template reads don't hammer the store.
-- Updating or deleting a mapping or provider drops the cache immediately.
-- Mappings are plain config, so deleting one takes effect at once and the environment falls back to the rest of the chain.
-- Providers and environments archive-before-delete instead: archiving a provider suspends its mappings while keeping their config, archiving an environment stops it resolving while its secrets wait for restore, and purging either deletes them.
-- Creating a provider verifies the credential against the store, and **Test Provider** re-checks any time.
-- Creating a mapping (and **Test Mapping**) verifies the location in Map mode by fetching the map and listing its names. Path mode verifies only authentication, so a wrong `path` resolves no names.
-
-<details>
-<summary>Failed checks, and which mapping updates contact the store</summary>
-
-- A failed **Test Provider** check is a `400` like at creation (the store refused, or could not be reached), and one whose stored credential rests under an encryption key awaiting initialization a `409`.
-- Updating a mapping's provider, mode or path verifies the result the same way before anything is stored, and a failure is a `400` that changes nothing, as at creation. A rename, a move to another environment, a new position or a new `field` never contacts the store, and neither does a provider, mode or path sent with its current value.
-
-</details>
+Changing a provider's `endpoint`, or a Barbican provider's `auth_endpoint`, needs its credential provided again in the same update. See [Changing a provider's endpoint](./access-control.md#changing-a-providers-endpoint).
 
 ### Credential permissions
 
-What the credential needs depends on how its mappings are used. Reading values is the baseline, and two things ask for more: **enumerating names**, since env file exports and mounts include mapping entries by default, so Path mode mappings must be listable, and **reading change metadata**, the fingerprint that lets mounts skip unchanged contents. Neither returns secret values. Exact grants are listed under each kind below.
+External provider credential require a few capabilities to work correctly. Reading values is the baseline. In addition:
 
-| Missing capability                       | Effect                                                                                                                                                                                                                                     |
-| ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| None (values only)                       | Interpolation and Map mode value reads work with the value capabilities alone.                                                                                                                                                             |
-| Name enumeration, on a Path mode mapping | Env file exports and environment mounts on its environment fail, with an error naming the mapping.                                                                                                                                         |
-| Change metadata                          | Mounts still work, but the fingerprint is reported volatile, so Periphery re-reads contents every reconcile sync (each audited as a content read) instead of only on change. Consider a shorter per-mount `sync=` than the `300s` default. |
+- `Path` mode will **enumerate names** during env file exports, so the credential needs list capabilities.
+- Change detection will **read change metadata** for the fingerprint, so the credential needs metadata capabilities.
+
+The exact grants are listed under each provider kind below.
 
 ### Vault / OpenBao secrets
 
@@ -293,7 +225,7 @@ Reads a **KV version 2** secrets engine in [HashiCorp Vault](https://www.vaultpr
 | Setting                                                                 | On       | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | ----------------------------------------------------------------------- | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **Vault Address** (`endpoint`)                                          | provider | The server address, eg. `https://vault.example.com:8200`.                                                                                                                                                                                                                                                                                                                                                                                                                     |
-| **Namespace** (`namespace`)                                             | provider | Optional. The [namespace](https://developer.hashicorp.com/vault/docs/enterprise/namespaces) the provider works in, sent as `X-Vault-Namespace` with every request, the AppRole login included: `admin` on HCP Vault Dedicated, or a nested one such as `admin/team-a` on Vault Enterprise. Unset, the root namespace.                                                                                                                                                         |
+| **Namespace** (`namespace`)                                             | provider | Optional. The [namespace](https://developer.hashicorp.com/vault/docs/enterprise/namespaces) the provider works in, sent as `X-Vault-Namespace` with every request, the AppRole login included. Use `admin` on HCP Vault Dedicated, or a nested one such as `admin/team-a` on Vault Enterprise. If unset, will use the `root` namespace.                                                                                                                                       |
 | **KV Mount** (`kv_mount`)                                               | provider | Optional. The path the KV v2 secrets engine is mounted at, for a mount at a nested path such as `teams/a`: each mapping's `path` is then the location under it. Unset, the first segment of a mapping's `path` names the mount.                                                                                                                                                                                                                                               |
 | **AppRole Role ID** (`credential_id`)                                   | provider | Optional. Set it to authenticate via [AppRole](https://developer.hashicorp.com/vault/docs/auth/approle) instead of a static token, in which case the credential holds the **secret id**.                                                                                                                                                                                                                                                                                      |
 | **AppRole Mount** (`approle_mount`)                                     | provider | Optional. The path the AppRole auth method is mounted at, `auth/` included: Core logs in at `{approle_mount}/login`. Unset, `auth/approle`.                                                                                                                                                                                                                                                                                                                                   |
@@ -301,15 +233,13 @@ Reads a **KV version 2** secrets engine in [HashiCorp Vault](https://www.vaultpr
 | **KV Path** (`path`)                                                    | mapping  | The KV v2 location, `mount/sub/path`, or with a **KV Mount** the location under it, `sub/path`. In Map mode the KV secret there holds the name → value map. In Path mode each name is read at `path/{name}`, and `sub/path` may be omitted to read names directly under the mount (under a KV Mount, the whole `path`). It stays under its mount like a Vault key's location: empty, `.` or `..` components and `%`, `?`, `#`, `\` or control characters are refused (`400`). |
 | **Field** (`field`)                                                     | mapping  | Path mode only. The key within each fetched KV secret holding the value. Default `value`.                                                                                                                                                                                                                                                                                                                                                                                     |
 
-The namespace and the two mounts are written without surrounding slashes or whitespace, under the same component rule as `path` (the namespace in ASCII, the AppRole mount under `auth/`); anything else is refused with `400`, as are any of the three on another kind of provider. On an update an absent field stays, and an empty string clears it. Changing one is a plain update: they move nothing to another server, so the credential is not asked for again (unlike `endpoint`), but they change what every mapping of the provider reads.
-
 :::info
-A Path mode lookup builds a request path from the placeholder name, so the name is checked first. Every `/`-separated component must be non-empty and not `.` or `..`, and the name must not contain `%`, `?`, `#`, `\` or control characters (tabs, line breaks). A failing name never reaches the provider and resolves to nothing, with one warning per interpolation, so `${../other-team/password}` cannot read outside the mapping's location.
+In Path mode, the secret name inside a `[[placeholder]]` becomes part of the Vault request path: `[[db/password]]` reads `{path}/db/password`. Every `/`-separated component must be non-empty, and not `.` or `..`, and the name must not contain `%`, `?`, `#`, `\` or control characters (tabs, line breaks). An invalid name never reaches the provider so always resolves to nothing.
 :::
 
-#### Token policy
+#### Vault token policy
 
-The token's policy needs the capabilities its mappings actually use (per mapping, with `path` = `mount/sub/path`, or `{kv_mount}/{path}` under a KV Mount). In a namespace the policy lives in that namespace, and its paths are relative to it.
+The vault token's policy needs the capabilities its mappings actually use (per mapping, with `path` = `mount/sub/path`, or `{kv_mount}/{path}` under a KV Mount). In a namespace the policy lives in that namespace, and its paths are relative to it.
 
 | Purpose                       | Capability                                                                                                                                |
 | ----------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |

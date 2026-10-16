@@ -6,14 +6,14 @@ slug: /intro
 
 Cicada is an application for managing encrypted secrets and configuration files, and delivering them to your servers, services, and containers.
 
-- [**Secret store and connector**](./environments.md): Store secrets seperated into environments like `app1/dev` and `app1/prod`. Connect environments with [external stores](./environments.md#secret-providers) (like Vault / OpenBao) to inherit their secrets.
+- [**Secret store and connector**](./environments.md): Store secrets seperated into environments like `app1/dev` and `app1/prod`. Connect environments with [external stores](./environments.md#external-secret-providers) (like Vault / OpenBao) to inherit their secrets.
 - [**Files and Templates**](./filesystems.md): Manage virtual folders and files locally, or [sync](./filesystems.md#filesystem-providers) them from git. Reference secrets inline (`[[SECRET_NAME]]`) and Cicada interpolates them into the delivered files.
 - [**Checkpoint and roll back**](./checkpoints.md): Version history for files and secrets via checkpoints. Deletes archive rather than destroy.
 - [**Encrypt everything at rest**](./encryption.md): Manage encryption keys held in memory, on disk, or anchored to an [external KMS](./encryption.md#key-providers) (OVHcloud KMS, OpenStack Barbican, Vault / OpenBao, or another Cicada Core).
 - [**Deliver in memory**](./mounts.md): Files are delivered to applications through RAM-backed tmpfs (or live over FUSE), so raw secrets are never written to any disk.
 - [**Manage access centrally**](./access-control.md): Users and devices are assigned groups. Group members implicitly can read the environment and filesystem with exactly the same name, and policies can grant groups more complex rules. All sensitive reads and writes are [recorded for auditing](./audit-logs.md).
 
-While it works well alongside [Komodo](https://komo.do) for container orchestration, it is compatible with any orchestration system.
+While it works well alongside [Komodo](https://komo.do) for container management, it is compatible with any orchestration system, including Kubernetes.
 
 ## Architecture
 

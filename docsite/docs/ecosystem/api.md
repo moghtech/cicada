@@ -648,7 +648,7 @@ Core answers two unauthenticated `GET`s. There is no dedicated health route, sin
 | Route | Returns | As a read |
 |---|---|---|
 | `GET /version` | The Core version string | `GetVersion` |
-| `GET /id` | Core's id, which only tells one Core from another (see [Core id](../setup/advanced.mdx#core-id)): derived from its database, so it survives restarts | `GetCoreInfo`, which also returns the deployment `title` |
+| `GET /id` | Core's id, which only tells one Core from another: derived from its database, so it survives restarts | `GetCoreInfo`, which also returns the deployment `title` |
 
 ## OpenAPI docs
 
@@ -776,7 +776,7 @@ The status codes follow one convention across the whole API.
 - A write that would leave the installation without a super admin.
 - An encryption key a write is about to use that is archived (restore it first) or awaits initialization (initialize it): an environment's or filesystem's key being set, the key a new secret or file encrypts under, or a rotation's keys. The same key failing to load otherwise is a `503`.
 - A read serving a file whose own encryption key awaits initialization (`GetNode`, `FindNode`, `FindNodeWithPath`, `GetFilesystemFiles`), naming the key and the file: never the file without its contents, which could be taken for an empty one. `FindNodeMetadata`, `GetNodeInfo` and the listings serve it as usual.
-- A read serving a secret whose encryption key awaits initialization: the env file and secrets exports, the [Vault compatible API](./vault-api.md), and an interpolated file read that would use it (see [Missing secrets](../templates.md#missing-secrets)), which names the key. The same goes for a [secret mapping](../environments.md#secret-providers) whose provider's credential rests under such a key, on the exports and the interpolated reads through it (the error names the mapping and the key).
+- A read serving a secret whose encryption key awaits initialization: the env file and secrets exports, the [Vault compatible API](./vault-api.md), and an interpolated file read that would use it (see [Missing secrets](../templates.md#missing-secrets)), which names the key. The same goes for a [secret mapping](../environments.md#external-secret-providers) whose provider's credential rests under such a key, on the exports and the interpolated reads through it (the error names the mapping and the key).
 - A write that lost a race with a concurrent change to the same resources: its transaction rolled back, so it can be retried. Setting a key's *Default* or *App Key* flag while another request archives the key is one such race.
 
 **`429`**
