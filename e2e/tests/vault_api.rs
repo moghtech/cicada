@@ -50,7 +50,7 @@ impl Answer {
   }
 }
 
-/// The KV engine under `/vault/v1/secret/`, with a token.
+/// The Vault API under `/vault/v1`, with a token (none when empty).
 struct Kv {
   http: Client,
   base: String,
@@ -58,7 +58,8 @@ struct Kv {
 }
 
 impl Kv {
-  fn call(
+  /// A request under `/vault/v1`.
+  fn api(
     &self,
     method: &str,
     path: &str,
@@ -70,10 +71,12 @@ impl Kv {
       .http
       .request(
         Method::from_bytes(method.as_bytes()).unwrap(),
-        format!("{}/secret/{path}", self.base),
+        format!("{}/{path}", self.base),
       )
-      .header("X-Vault-Token", &self.token)
       .query(query);
+    if !self.token.is_empty() {
+      request = request.header("X-Vault-Token", &self.token);
+    }
     if let Some(body) = body {
       request = request.json(&body);
     }
@@ -87,6 +90,17 @@ impl Kv {
       body,
       took: started.elapsed(),
     }
+  }
+
+  /// A request on the KV engine (`secret/`).
+  fn call(
+    &self,
+    method: &str,
+    path: &str,
+    query: &[(&str, String)],
+    body: Option<Value>,
+  ) -> Answer {
+    self.api(method, &format!("secret/{path}"), query, body)
   }
 
   fn get(&self, path: &str) -> Answer {
@@ -103,6 +117,10 @@ impl Kv {
 
   fn put(&self, path: &str, body: Value) -> Answer {
     self.call("PUT", path, &[], Some(body))
+  }
+
+  fn post(&self, path: &str, body: Value) -> Answer {
+    self.call("POST", path, &[], Some(body))
   }
 
   fn delete(&self, path: &str) -> Answer {
@@ -529,6 +547,577 @@ fn kv_dialect_with_mappings_and_the_cli() {
     "the deleted version reads as deleted",
     r.status == 404,
     || r.short(),
+  );
+
+  drop(bao);
+  drop(core);
+  checks.finish();
+}
+
+/// A time-free boolean: whether a metadata field is set and not
+/// empty.
+fn set(value: &Value) -> bool {
+  value.as_str().is_some_and(|text| !text.is_empty())
+}
+
+/// What the docs table under Versions, delete, undelete, destroy
+/// promises: versions as the checkpoint chain, `?version=` reading
+/// one back, `cas` against the current version, DELETE as a soft
+/// delete (404 with the deletion time, undelete bringing it back),
+/// destroy erasing an old version's data but never the current one,
+/// DELETE metadata as the two-stage delete, and a write to a deleted
+/// path starting a new secret at version 1.
+#[test]
+#[ignore]
+fn versions_delete_undelete_and_destroy() {
+  skip_unless_enabled!();
+  let mut checks = Checks::default();
+  let core =
+    Core::start(CoreOptions::new("vault_versions", 9332)).unwrap();
+  let http = Client::builder()
+    .timeout(Duration::from_secs(30))
+    .build()
+    .unwrap();
+  let app = core
+    .write_raw(
+      "CreateEnvironment",
+      json!({ "name": "app", "encryption_key": null }),
+    )
+    .unwrap();
+  core
+    .write_raw(
+      "CreateEnvironment",
+      json!({ "name": "prod", "parent": app["id"], "encryption_key": null }),
+    )
+    .unwrap();
+  let kv = Kv {
+    http,
+    base: format!("{}/vault/v1", core.address),
+    token: core.jwt.clone(),
+  };
+
+  // ==== versions ====
+  let written = ["v1", "v2", "v3"]
+    .iter()
+    .map(|value| {
+      kv.put("data/app/prod/X", json!({ "data": { "value": value } }))
+    })
+    .collect::<Vec<_>>();
+  checks.check(
+    "writes count versions 1, 2, 3",
+    written.iter().enumerate().all(|(i, r)| {
+      r.ok() && r.body["data"]["version"] == (i as u64 + 1)
+    }),
+    || {
+      written
+        .iter()
+        .map(Answer::short)
+        .collect::<Vec<_>>()
+        .join(" / ")
+    },
+  );
+  let r = kv.get("data/app/prod/X");
+  checks.check(
+    "the current read is version 3",
+    r.ok() && value(&r) == Some("v3") && version(&r) == 3,
+    || r.short(),
+  );
+  let r = kv.get_version("data/app/prod/X", 1);
+  checks.check(
+    "?version=1 reads the first checkpoint back",
+    r.ok() && value(&r) == Some("v1") && version(&r) == 1,
+    || r.short(),
+  );
+  let r = kv.get("metadata/app/prod/X");
+  let versions = r.body["data"]["versions"]
+    .as_object()
+    .cloned()
+    .unwrap_or_default();
+  checks.check(
+    "the metadata lists the three versions with their times",
+    r.ok()
+      && r.body["data"]["current_version"] == 3
+      && versions.keys().map(String::as_str).collect::<Vec<_>>()
+        == ["1", "2", "3"]
+      && versions.values().all(|v| set(&v["created_time"])),
+    || r.short(),
+  );
+  let r = kv.put(
+    "data/app/prod/X",
+    json!({ "data": { "value": "v4" }, "options": { "cas": 1 } }),
+  );
+  checks.check(
+    "cas naming an old version is refused with Vault's text",
+    r.status == 400
+      && r.body.to_string().contains(
+        "check-and-set parameter did not match the current version",
+      ),
+    || r.short(),
+  );
+
+  // ==== soft delete and undelete ====
+  let r = kv.delete("data/app/prod/X");
+  checks.check(
+    "DELETE soft deletes (archives) the secret",
+    r.status == 204,
+    || r.short(),
+  );
+  let r = kv.get("data/app/prod/X");
+  checks.check(
+    "the deleted secret reads 404 with its deletion time and no data",
+    r.status == 404
+      && set(&r.body["data"]["metadata"]["deletion_time"])
+      && r.body["data"]["data"].is_null(),
+    || r.short(),
+  );
+  let r = kv.get_version("data/app/prod/X", 3);
+  checks.check(
+    "naming the deleted version reads the same",
+    r.status == 404 && set(&r.body["data"]["metadata"]["deletion_time"]),
+    || r.short(),
+  );
+  let r = kv.get_version("data/app/prod/X", 2);
+  checks.check(
+    "an older version of it stays readable (to an admin)",
+    r.ok() && value(&r) == Some("v2") && version(&r) == 2,
+    || r.short(),
+  );
+  let r = kv.post("undelete/app/prod/X", json!({ "versions": [3] }));
+  checks.check("undelete restores it", r.status == 204, || r.short());
+  let r = kv.get("data/app/prod/X");
+  checks.check(
+    "and it reads again as version 3, no deletion time",
+    r.ok()
+      && value(&r) == Some("v3")
+      && version(&r) == 3
+      && !set(&r.body["data"]["metadata"]["deletion_time"]),
+    || r.short(),
+  );
+
+  // ==== destroy ====
+  let r = kv.post("destroy/app/prod/X", json!({ "versions": [1] }));
+  checks.check(
+    "destroy erases an old version's data",
+    r.status == 204,
+    || r.short(),
+  );
+  let r = kv.get_version("data/app/prod/X", 1);
+  checks.check(
+    "the destroyed version reads 404, marked destroyed, no data",
+    r.status == 404
+      && r.body["data"]["metadata"]["destroyed"] == true
+      && r.body["data"]["data"].is_null(),
+    || r.short(),
+  );
+  let r = kv.get("metadata/app/prod/X");
+  checks.check(
+    "the metadata keeps the destroyed version listed, and the others intact",
+    r.ok() && r.body["data"]["versions"]["1"]["destroyed"] == true && r.body["data"]["versions"]["3"]["destroyed"] == false,
+    || r.short(),
+  );
+  let r = kv.post("destroy/app/prod/X", json!({ "versions": [3] }));
+  checks.check(
+    "destroying the current version is refused",
+    !r.ok() && r.status != 204,
+    || r.short(),
+  );
+  checks.note(format!(
+    "destroying the current version answered {}",
+    r.status
+  ));
+  let r = kv.get("data/app/prod/X");
+  checks.check(
+    "the current version is still there",
+    r.ok() && value(&r) == Some("v3"),
+    || r.short(),
+  );
+
+  // ==== the two-stage delete through metadata ====
+  let r = kv.delete("metadata/app/prod/X");
+  checks.check(
+    "DELETE metadata archives the active secret",
+    r.status == 204,
+    || r.short(),
+  );
+  let r = kv.get("data/app/prod/X");
+  checks.check(
+    "which then reads as deleted",
+    r.status == 404
+      && set(&r.body["data"]["metadata"]["deletion_time"]),
+    || r.short(),
+  );
+  let r = kv.delete("metadata/app/prod/X");
+  checks.check(
+    "a second DELETE metadata removes it for good (admin)",
+    r.status == 204,
+    || r.short(),
+  );
+  let r = kv.get("metadata/app/prod/X");
+  checks.check(
+    "its metadata is gone",
+    r.status == 404
+      && !set(&r.body["data"]["metadata"]["deletion_time"]),
+    || r.short(),
+  );
+  let r = kv.list("metadata/app/prod");
+  checks.check(
+    "and the LIST no longer names it",
+    r.status == 404
+      || r.body["data"]["keys"]
+        .as_array()
+        .is_some_and(|keys| !keys.contains(&json!("X"))),
+    || r.short(),
+  );
+
+  // ==== a write to a deleted path starts a new secret ====
+  let r =
+    kv.put("data/app/prod/Y", json!({ "data": { "value": "y1" } }));
+  checks.check(
+    "Y starts at version 1",
+    r.ok() && r.body["data"]["version"] == 1,
+    || r.short(),
+  );
+  kv.delete("data/app/prod/Y");
+  let r = kv
+    .put("data/app/prod/Y", json!({ "data": { "value": "y-new" } }));
+  checks.check(
+    "a write to a deleted path starts a new secret at version 1",
+    r.ok() && r.body["data"]["version"] == 1,
+    || r.short(),
+  );
+  let r = kv.get("data/app/prod/Y");
+  checks.check(
+    "which reads the new value",
+    r.ok() && value(&r) == Some("y-new"),
+    || r.short(),
+  );
+
+  drop(core);
+  checks.finish();
+}
+
+/// The Authentication table: AppRole login with an api key handing
+/// out a renewable, revocable token, lookup-self, the static key
+/// forms, a session token, Vault's texts on failure, and the
+/// per-client-ip failure rate limit answering 429 once tripped.
+#[test]
+#[ignore]
+fn logins_tokens_and_rate_limit() {
+  skip_unless_enabled!();
+  let mut checks = Checks::default();
+  let mut options = CoreOptions::new("vault_logins", 9333);
+  options.config_tail = String::from(
+    "auth_rate_limit_max_attempts = 3\nauth_rate_limit_window_seconds = 120\n",
+  );
+  let core = Core::start(options).unwrap();
+  let http = Client::builder()
+    .timeout(Duration::from_secs(30))
+    .build()
+    .unwrap();
+  let app = core
+    .write_raw(
+      "CreateEnvironment",
+      json!({ "name": "app", "encryption_key": null }),
+    )
+    .unwrap();
+  core
+    .write_raw("CreateSecret", json!({ "name": "OWN", "environment": app["id"], "data": "own" }))
+    .unwrap();
+  let key = core
+    .manage_raw(
+      "CreateApiKey",
+      json!({ "name": "vault", "expires": 0, "cidr_whitelist": [] }),
+    )
+    .unwrap();
+  let (key_id, secret) = (
+    key["key"].as_str().unwrap().to_string(),
+    key["secret"].as_str().unwrap().to_string(),
+  );
+  let base = format!("{}/vault/v1", core.address);
+  let with = |token: String| Kv {
+    http: http.clone(),
+    base: base.clone(),
+    token,
+  };
+  let anon = with(String::new());
+  let login = |secret_id: &str| {
+    anon.api(
+      "POST",
+      "auth/approle/login",
+      &[],
+      Some(json!({ "role_id": key_id, "secret_id": secret_id })),
+    )
+  };
+
+  // ==== AppRole ====
+  let r = login(&secret);
+  let token = r.body["auth"]["client_token"]
+    .as_str()
+    .unwrap_or_default()
+    .to_string();
+  checks.check(
+    "AppRole login with the api key returns a short lived, renewable token",
+    r.ok()
+      && token.starts_with("T_")
+      && r.body["auth"]["lease_duration"] == 3600
+      && r.body["auth"]["renewable"] == true
+      && r.body["auth"]["metadata"]["username"] == "admin",
+    || r.short(),
+  );
+  let minted = with(token);
+  let r = minted.get("data/app/OWN");
+  checks.check(
+    "the token reads",
+    r.ok() && value(&r) == Some("own"),
+    || r.short(),
+  );
+  let r = minted.api("GET", "auth/token/lookup-self", &[], None);
+  checks.check(
+    "lookup-self reports the token with its ttl",
+    r.ok()
+      && r.body["data"]["ttl"]
+        .as_u64()
+        .is_some_and(|ttl| ttl > 0 && ttl <= 3600),
+    || r.short(),
+  );
+  let r = minted.api("POST", "auth/token/renew-self", &[], None);
+  checks.check(
+    "renew-self renews it",
+    r.ok()
+      && r.body["auth"]["lease_duration"]
+        .as_u64()
+        .is_some_and(|d| d > 0),
+    || r.short(),
+  );
+  let r = minted.api("POST", "auth/token/revoke-self", &[], None);
+  checks
+    .check("revoke-self revokes it", r.status == 204, || r.short());
+  let r = minted.get("data/app/OWN");
+  checks.check(
+    "the revoked token is refused with 403",
+    r.status == 403,
+    || r.short(),
+  );
+
+  // ==== the static key forms, and a session token ====
+  let r = with(format!("{key_id}:{secret}")).get("data/app/OWN");
+  checks.check(
+    "the api key as key:secret reads",
+    r.ok() && value(&r) == Some("own"),
+    || r.short(),
+  );
+  let r = with(format!("{key_id}{secret}")).get("data/app/OWN");
+  checks.check(
+    "and as the bare concatenation",
+    r.ok() && value(&r) == Some("own"),
+    || r.short(),
+  );
+  let r = with(core.jwt.clone()).api(
+    "GET",
+    "auth/token/lookup-self",
+    &[],
+    None,
+  );
+  checks.check(
+    "a session token is accepted, lookup-self reports its ttl",
+    r.ok() && r.body["data"]["ttl"].as_u64().is_some(),
+    || r.short(),
+  );
+  let r = with(String::from("T_not_a_token_T")).get("data/app/OWN");
+  checks.check(
+    "a token nobody minted is refused with 403",
+    r.status == 403,
+    || r.short(),
+  );
+
+  // ==== failures, and the rate limit ====
+  let r = login("S_wrong_S");
+  checks.check(
+    "a wrong secret answers 400 invalid role or secret ID",
+    r.status == 400
+      && r.body.to_string().contains("invalid role or secret ID"),
+    || r.short(),
+  );
+  let mut statuses = vec![r.status];
+  for _ in 0..4 {
+    statuses.push(login("S_wrong_S").status);
+  }
+  checks.check(
+    "after the configured attempts the answer is 429",
+    statuses.last() == Some(&429),
+    || format!("{statuses:?}"),
+  );
+  checks.note(format!(
+    "five wrong logins with max_attempts 3 answered {statuses:?}"
+  ));
+  let r = login(&secret);
+  checks.check(
+    "a correct login is 429 too while the limit stands",
+    r.status == 429,
+    || r.short(),
+  );
+  let r = with(format!("{key_id}:{secret}")).get("data/app/OWN");
+  checks.note(format!(
+    "a static key read while the limit stands answered {}",
+    r.status
+  ));
+
+  drop(core);
+  checks.finish();
+}
+
+/// A Vault key provider on OpenBao: an External encryption key whose
+/// material is a KV v2 secret there, secrets encrypted under it, a
+/// second key adopting the location (super admin), a location
+/// without a key field refused, and the environment moved to another
+/// key.
+#[test]
+#[ignore]
+fn vault_key_provider() {
+  skip_unless_enabled!();
+  let mut checks = Checks::default();
+  let core =
+    Core::start(CoreOptions::new("vault_kms", 9334)).unwrap();
+  let http = Client::builder()
+    .timeout(Duration::from_secs(30))
+    .build()
+    .unwrap();
+  let bao = Container::run(
+    "cicada-e2e-bao-kms",
+    "ghcr.io/openbao/openbao:2",
+    &[
+      "-p",
+      "127.0.0.1:18202:8200",
+      "-e",
+      "BAO_DEV_ROOT_TOKEN_ID=root",
+      "-e",
+      "BAO_DEV_LISTEN_ADDRESS=0.0.0.0:8200",
+    ],
+    &[],
+  )
+  .unwrap();
+  let bao_address = "http://127.0.0.1:18202";
+  wait::until(60 * SECS, SECS, || {
+    http
+      .get(format!("{bao_address}/v1/sys/health"))
+      .send()
+      .ok()
+      .filter(|response| response.status().is_success())
+      .map(drop)
+  })
+  .expect("OpenBao did not come up");
+  let bao_get = |path: &str| -> Value {
+    http
+      .get(format!("{bao_address}/v1/secret/data/{path}"))
+      .header("X-Vault-Token", BAO_TOKEN)
+      .send()
+      .unwrap()
+      .json()
+      .unwrap_or(Value::Null)
+  };
+
+  // The provider's credential rests under a bootstrap key of this
+  // Core (never under a key the provider itself holds): the Local
+  // key every new install gets.
+  let keys = core
+    .read_raw("ListEncryptionKeys", json!({}))
+    .unwrap_or_default();
+  let local = keys
+    .as_array()
+    .and_then(|keys| keys.iter().find(|k| k["default"] == true))
+    .map(|k| k["id"].clone())
+    .unwrap_or_default();
+  let provider = core.write_raw(
+    "CreateKeyProvider",
+    json!({
+      "name": "bao", "kind": "Vault", "endpoint": bao_address, "auth_endpoint": null, "kms_id": null,
+      "credential_id": null, "namespace": null, "kv_mount": null, "approle_mount": null, "credential": BAO_TOKEN,
+      "certificate": null, "certificate_key": null, "encryption_key": local, "token_path": null,
+      "certificate_path": null, "certificate_key_path": null,
+    }),
+  );
+  checks.check(
+    "a Vault key provider is created against OpenBao",
+    provider.as_ref().is_ok_and(|p| p["id"].as_str().is_some()),
+    || format!("{provider:?}"),
+  );
+  let provider = provider.unwrap_or_default();
+  let external = |name: &str, path: &str| {
+    core.write_raw(
+      "CreateEncryptionKey",
+      json!({ "name": name, "kind": "External", "key": null, "path": path, "provider": provider["id"],
+              "key_id": null, "kms": false, "default": false, "app": false }),
+    )
+  };
+  let key = external("ext", "secret/cicada/ext");
+  checks.check(
+    "an External key is created on it",
+    key.as_ref().is_ok_and(|k| {
+      k["id"].as_str().is_some() && k["kind"] == "External"
+    }),
+    || format!("{key:?}"),
+  );
+  let key = key.unwrap_or_default();
+  let stored = bao_get("cicada/ext");
+  checks.check(
+    "the key material lives in OpenBao at the location",
+    set(&stored["data"]["data"]["key"]),
+    || stored.to_string(),
+  );
+  let environment = core
+    .write_raw(
+      "CreateEnvironment",
+      json!({ "name": "kms", "encryption_key": key["id"] }),
+    )
+    .unwrap();
+  core
+    .write_raw(
+      "CreateSecret",
+      json!({ "name": "S", "environment": environment["id"], "data": "under-the-external-key" }),
+    )
+    .unwrap();
+  let kv = Kv {
+    http: http.clone(),
+    base: format!("{}/vault/v1", core.address),
+    token: core.jwt.clone(),
+  };
+  let r = kv.get("data/kms/S");
+  checks.check(
+    "a secret under the external key reads back",
+    r.ok() && value(&r) == Some("under-the-external-key"),
+    || r.short(),
+  );
+  let twin = external("ext-twin", "secret/cicada/ext");
+  checks.check(
+    "a key at a location already holding one adopts it (super admin)",
+    twin.is_ok(),
+    || format!("{twin:?}"),
+  );
+  http
+    .post(format!("{bao_address}/v1/secret/data/cicada/other"))
+    .header("X-Vault-Token", BAO_TOKEN)
+    .json(&json!({ "data": { "not_key": "x" } }))
+    .send()
+    .unwrap()
+    .error_for_status()
+    .unwrap();
+  let bad = external("ext-bad", "secret/cicada/other");
+  checks.check(
+    "a location holding a secret without a key field is refused with 409",
+    bad.as_ref().err().and_then(refused_status) == Some(409),
+    || format!("{bad:?}"),
+  );
+  let moved = core.write_raw(
+    "UpdateEnvironment",
+    json!({ "id": environment["id"], "encryption_key": local }),
+  );
+  let r = kv.get("data/kms/S");
+  checks.check(
+    "the environment moved to the default key still reads its secret",
+    moved.is_ok()
+      && r.ok()
+      && value(&r) == Some("under-the-external-key"),
+    || format!("{moved:?} {}", r.short()),
   );
 
   drop(bao);

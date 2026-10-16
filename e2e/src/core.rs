@@ -10,7 +10,7 @@
 //! requests when [CoreOptions::reachable_from_containers] is set.
 
 use std::{
-  path::PathBuf,
+  path::{Path, PathBuf},
   process::{Child, Command, Stdio},
   time::Duration,
 };
@@ -157,20 +157,7 @@ impl Core {
     let config_path = scratch.join("core.config.toml");
     std::fs::write(&config_path, config)?;
     let log = std::fs::File::create(scratch.join("core.log"))?;
-    let mut command = Command::new(crate::binary("ccore"));
-    command.env_clear();
-    command.envs(
-      std::env::vars().filter(|(k, _)| !k.starts_with("CICADA_")),
-    );
-    command
-      .env("CICADA_CONFIG_PATH", &config_path)
-      .env("CICADA_LOGGING_ANSI", "false")
-      .current_dir(crate::repo_root())
-      .stdout(Stdio::from(log.try_clone()?))
-      .stderr(Stdio::from(log))
-      .stdin(Stdio::null());
-    process::die_with_parent(&mut command);
-    let child = command.spawn().context("Failed to start ccore")?;
+    let child = spawn(&config_path, log)?;
     let http =
       Client::builder().timeout(Duration::from_secs(30)).build()?;
     let mut core = Core {
@@ -201,6 +188,37 @@ impl Core {
     })?;
     core.jwt = jwt;
     Ok(core)
+  }
+
+  /// Stops Core and starts it again on the same config and
+  /// database, as an upgrade or a restart does to the devices, and
+  /// logs in again.
+  pub fn restart(&mut self) -> anyhow::Result<()> {
+    process::stop(&mut self.child, Duration::from_secs(30));
+    let log = std::fs::OpenOptions::new()
+      .append(true)
+      .create(true)
+      .open(self.scratch.join("core.log"))?;
+    self.child = spawn(&self.scratch.join("core.config.toml"), log)?;
+    let jwt = crate::wait::until(
+      Duration::from_secs(60),
+      Duration::from_millis(250),
+      || self.login().ok(),
+    )
+    .with_context(|| {
+      format!(
+        "Core did not come back: {}",
+        self
+          .log()
+          .lines()
+          .rev()
+          .take(20)
+          .collect::<Vec<_>>()
+          .join("\n")
+      )
+    })?;
+    self.jwt = jwt;
+    Ok(())
   }
 
   /// A fresh session of the admin (a recent login, for the requests
@@ -343,6 +361,27 @@ impl Drop for Core {
       eprintln!("leaving the database {}: {e:#}", self.database);
     }
   }
+}
+
+/// Spawns `ccore` on the config, its output to `log`.
+fn spawn(
+  config_path: &Path,
+  log: std::fs::File,
+) -> anyhow::Result<Child> {
+  let mut command = Command::new(crate::binary("ccore"));
+  command.env_clear();
+  command.envs(
+    std::env::vars().filter(|(k, _)| !k.starts_with("CICADA_")),
+  );
+  command
+    .env("CICADA_CONFIG_PATH", config_path)
+    .env("CICADA_LOGGING_ANSI", "false")
+    .current_dir(crate::repo_root())
+    .stdout(Stdio::from(log.try_clone()?))
+    .stderr(Stdio::from(log))
+    .stdin(Stdio::null());
+  process::die_with_parent(&mut command);
+  command.spawn().context("Failed to start ccore")
 }
 
 /// `DATABASE_URL` with the database name swapped, whatever else the

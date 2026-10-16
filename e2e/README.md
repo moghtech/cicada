@@ -6,9 +6,10 @@ Cicada against live dependencies: a throwaway Core on a fresh database, Peripher
 |---|---|---|
 | `kubernetes` (`native`) | Kubernetes Secret and ConfigMap mounts with `rollout=` hooks from a Periphery on the host; onboarding with a service account token and ephemeral devices; Periphery as a pod from a locally built image | docker, kubectl, internet for the k3s and base images |
 | `kubernetes` (`vault`) | External Secrets Operator and the Secrets Store CSI driver reading the Vault API with the Kubernetes auth login | docker, kubectl, helm, internet for the charts and their images |
-| `vault_api` | The Vault API dialect with OpenBao as a mapping's upstream and the `bao` CLI as a client: mappings, derived versions, `cas`, LIST, the hop guard | docker |
-| `terraform` | The provider built from the tree, through OpenTofu in docker: apply, clean re-plan, drift, a configuration change, destroy | docker, go |
-| `periphery` | Env file, secret directory and tmpfs mounts, `exec=` and `http=` hooks, key rotation, the clearing shutdown, on a plain host | nothing beyond Postgres |
+| `vault_api` | The Vault API dialect with OpenBao as a mapping's upstream and the `bao` CLI as a client: mappings, derived versions, `cas`, LIST, the hop guard; versions, soft delete, undelete and destroy; AppRole logins, tokens and the failure rate limit; a Vault key provider holding an External key | docker |
+| `terraform` | The provider built from the tree, through OpenTofu in docker: apply, clean re-plan, drift, a configuration change, destroy; signing key authentication | docker, go |
+| `periphery` | Env file, secret directory and tmpfs mounts, `exec=` and `http=` hooks, key rotation, the clearing shutdown, on a plain host; a Core restart, a disabled device, a revoked grant, an upstream change caught by the reconcile interval, the http transport, auto shutdown | docker (OpenBao) for the resilience test |
+| `loader` | The application loader through its `watch` example: loading a file and an environment stack, change notifications, exit on change | nothing beyond Postgres |
 
 Every test is `#[ignore]` and returns unless `CICADA_E2E` is set, so `cargo test --workspace` never touches a container or a database. Postgres is the one the database tests use (`DATABASE_URL`, the dev compose's by default); each module creates and drops a database of its own. The binaries under test are built by the suite (`cargo build -p cicada_core -p cicada_periphery`, and `go build` of the provider).
 

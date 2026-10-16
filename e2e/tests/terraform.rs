@@ -124,6 +124,46 @@ output "interpolated_env" {
 }
 "##;
 
+/// Builds the provider from the tree into the module's scratch: the
+/// directory `dev_overrides` points at.
+fn build_provider(core: &Core) -> PathBuf {
+  let providers = core.scratch.join("providers");
+  std::fs::create_dir_all(&providers).unwrap();
+  let built = Command::new("go")
+    .args([
+      "build",
+      "-o",
+      &providers
+        .join("terraform-provider-cicada")
+        .display()
+        .to_string(),
+      ".",
+    ])
+    .env("CGO_ENABLED", "0")
+    .current_dir(repo_root().join("terraform"))
+    .output()
+    .expect("go runs");
+  assert!(
+    built.status.success(),
+    "go build: {}",
+    String::from_utf8_lossy(&built.stderr)
+  );
+  providers
+}
+
+/// A workspace holding `.tofurc` (the override) and `main.tf`.
+fn workspace(core: &Core, main_tf: &str) -> PathBuf {
+  let workspace = core.scratch.join("workspace");
+  std::fs::create_dir_all(&workspace).unwrap();
+  std::fs::write(
+    workspace.join(".tofurc"),
+    "provider_installation {\n  dev_overrides {\n    \"moghtech/cicada\" = \"/providers\"\n  }\n  direct {}\n}\n",
+  )
+  .unwrap();
+  std::fs::write(workspace.join("main.tf"), main_tf).unwrap();
+  workspace
+}
+
 /// What a `tofu` run answered.
 struct Outcome {
   code: i32,
@@ -221,28 +261,7 @@ fn apply_plan_drift_and_destroy() {
   let core =
     Core::start(CoreOptions::new("terraform", 9351)).unwrap();
 
-  // ==== the provider, built from the tree ====
-  let providers = core.scratch.join("providers");
-  std::fs::create_dir_all(&providers).unwrap();
-  let built = Command::new("go")
-    .args([
-      "build",
-      "-o",
-      &providers
-        .join("terraform-provider-cicada")
-        .display()
-        .to_string(),
-      ".",
-    ])
-    .env("CGO_ENABLED", "0")
-    .current_dir(repo_root().join("terraform"))
-    .output()
-    .expect("go runs");
-  assert!(
-    built.status.success(),
-    "go build: {}",
-    String::from_utf8_lossy(&built.stderr)
-  );
+  let providers = build_provider(&core);
 
   // ==== the workspace, and an api key of the admin ====
   let key = core
@@ -452,6 +471,152 @@ fn apply_plan_drift_and_destroy() {
         .collect::<Vec<_>>()
         .join(" ")
     },
+  );
+
+  drop(core);
+  checks.finish();
+}
+
+/// The provider with a signing key instead of an api key: every
+/// request signed for Core's host, the key created through the
+/// auth api with its private key handed out once, a disabled key
+/// refused.
+#[test]
+#[ignore]
+fn signing_key_auth() {
+  skip_unless_enabled!();
+  let mut checks = Checks::default();
+  let core =
+    Core::start(CoreOptions::new("terraform_signing", 9352)).unwrap();
+  let providers = build_provider(&core);
+  let created = core.manage_raw(
+    "CreateSigningKey",
+    json!({ "name": "tofu", "expires": 0, "cidr_whitelist": [], "public_key": "" }),
+  );
+  let private_key = created
+    .as_ref()
+    .ok()
+    .and_then(|key| key["private_key"].as_str())
+    .unwrap_or_default()
+    .to_string();
+  checks.check(
+    "a signing key is created, its private key handed out once",
+    !private_key.is_empty(),
+    || format!("{created:?}"),
+  );
+  let tofu = Tofu {
+    workspace: workspace(
+      &core,
+      r#"
+terraform {
+  required_providers {
+    cicada = { source = "moghtech/cicada" }
+  }
+}
+
+provider "cicada" {}
+
+resource "cicada_environment" "signed" {
+  name = "tf-signed"
+}
+
+resource "cicada_secret" "token" {
+  name        = "TOKEN"
+  environment = cicada_environment.signed.id
+  data        = "signed-value"
+}
+
+data "cicada_environment" "signed" {
+  path       = "tf-signed"
+  depends_on = [cicada_environment.signed]
+}
+
+output "signed_id" { value = data.cicada_environment.signed.id }
+"#,
+    ),
+    providers,
+    env: vec![
+      (String::from("CICADA_ADDRESS"), core.address.clone()),
+      (String::from("CICADA_SIGNING_KEY"), private_key),
+    ],
+  };
+  let applied = tofu.apply();
+  checks.check(
+    "tofu apply with a signing key creates the resources",
+    applied.code == 0,
+    || applied.text(),
+  );
+  let environments = core
+    .read_raw("ListEnvironments", json!({}))
+    .unwrap_or_default();
+  let signed = environments
+    .as_array()
+    .and_then(|list| list.iter().find(|e| e["path"] == "tf-signed"))
+    .cloned();
+  checks.check("the environment exists", signed.is_some(), || {
+    environments.to_string()
+  });
+  checks.check(
+    "the data source read back through signed requests",
+    signed
+      .as_ref()
+      .is_some_and(|e| e["id"] == tofu.output("signed_id")),
+    || tofu.output("signed_id"),
+  );
+  let plan = tofu.plan();
+  checks.check("a re-plan has nothing to do", plan.code == 0, || {
+    plan.text()
+  });
+  let logs = core.logs_targeting("tf-signed").unwrap_or_default();
+  let create =
+    logs.iter().find(|log| log["method"] == "CreateEnvironment");
+  checks.check(
+    "the audit log records the create",
+    create.is_some(),
+    || format!("{logs:?}"),
+  );
+  checks.note(format!(
+    "the audit actor of the signed create: {}",
+    create
+      .map(|log| log["actor"].to_string())
+      .unwrap_or_default()
+  ));
+  let destroyed = tofu.run(&[
+    "destroy",
+    "-auto-approve",
+    "-no-color",
+    "-input=false",
+  ]);
+  checks.check(
+    "tofu destroy with the signing key",
+    destroyed.code == 0,
+    || destroyed.text(),
+  );
+
+  // ==== the key disabled: refused ====
+  let keys = core
+    .read_raw("ListSigningKeys", json!({}))
+    .unwrap_or_default();
+  let key_id = keys
+    .as_array()
+    .and_then(|keys| keys.iter().find(|k| k["name"] == "tofu"))
+    .map(|k| k["id"].clone())
+    .unwrap_or_default();
+  let disabled = core.write_raw(
+    "UpdateSigningKey",
+    json!({ "id": key_id, "enabled": false }),
+  );
+  checks.check("the key can be disabled", disabled.is_ok(), || {
+    format!("{disabled:?}")
+  });
+  let plan = tofu.plan();
+  checks.check(
+    "a disabled signing key is refused",
+    plan.code != 0
+      && (plan.stderr.contains("401")
+        || plan.stderr.contains("403")
+        || plan.stderr.to_lowercase().contains("disabled")),
+    || plan.text(),
   );
 
   drop(core);

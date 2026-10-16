@@ -70,3 +70,22 @@ pub fn ensure_built() {
     );
   });
 }
+
+/// Builds the loader's `watch` example once per process (see
+/// `lib/loader/examples/watch.rs`), at `target/debug/examples/watch`.
+pub fn ensure_loader_example_built() {
+  static BUILT: OnceLock<()> = OnceLock::new();
+  BUILT.get_or_init(|| {
+    eprintln!("building the loader's watch example...");
+    let output = std::process::Command::new("cargo")
+      .args(["build", "-p", "cicada_loader", "--example", "watch"])
+      .current_dir(repo_root())
+      .output()
+      .expect("cargo build");
+    assert!(
+      output.status.success(),
+      "cargo build failed:\n{}",
+      String::from_utf8_lossy(&output.stderr)
+    );
+  });
+}

@@ -19,11 +19,13 @@ use std::{
   os::unix::fs::PermissionsExt,
   path::{Path, PathBuf},
   sync::{Arc, Mutex},
-  time::Duration,
+  time::{Duration, Instant},
 };
 
+use cicada_client::reqwest::blocking::Client;
 use cicada_e2e::{
   core::{Core, CoreOptions},
+  docker::Container,
   periphery::{Periphery, PeripheryOptions},
   report::Checks,
   skip_unless_enabled, wait,
@@ -129,12 +131,16 @@ fn lines(path: &Path) -> Vec<String> {
 }
 
 fn device(core: &Core) -> Option<Value> {
+  device_named(core, DEVICE)
+}
+
+fn device_named(core: &Core, name: &str) -> Option<Value> {
   core
     .read_raw("ListDevices", json!({}))
     .ok()?
     .as_array()?
     .iter()
-    .find(|device| device["name"] == DEVICE)
+    .find(|device| device["name"] == name)
     .cloned()
 }
 
@@ -519,6 +525,427 @@ fn mounts_hooks_and_rotation() {
   periphery.stop();
   remove_shm();
 
+  drop(core);
+  checks.finish();
+}
+
+/// What a running Periphery goes through, as the docs describe it
+/// under Device connection: Core restarting (a reconnect within
+/// seconds and a full sync picking up what happened meanwhile),
+/// being disabled (refused, waiting, the file kept) and enabled
+/// again, losing and regaining its grant, a mapping's upstream
+/// changing with no push to carry it (the reconcile interval), the
+/// http transport polling, and auto shutdown. Plus the env file
+/// details: the description as a comment, a `$` value single quoted,
+/// a mapped entry, and implied group access.
+#[test]
+#[ignore]
+fn resilience_and_transports() {
+  skip_unless_enabled!();
+  let mut checks = Checks::default();
+  let mut core =
+    Core::start(CoreOptions::new("periphery_resilience", 9342))
+      .unwrap();
+  let http = Client::builder()
+    .timeout(Duration::from_secs(30))
+    .build()
+    .unwrap();
+
+  // ==== OpenBao: a mapping's upstream, which pushes nothing ====
+  let bao = Container::run(
+    "cicada-e2e-bao-periphery",
+    "ghcr.io/openbao/openbao:2",
+    &[
+      "-p",
+      "127.0.0.1:18201:8200",
+      "-e",
+      "BAO_DEV_ROOT_TOKEN_ID=root",
+      "-e",
+      "BAO_DEV_LISTEN_ADDRESS=0.0.0.0:8200",
+    ],
+    &[],
+  )
+  .unwrap();
+  let bao_address = "http://127.0.0.1:18201";
+  wait::until(60 * SECS, SECS, || {
+    http
+      .get(format!("{bao_address}/v1/sys/health"))
+      .send()
+      .ok()
+      .filter(|response| response.status().is_success())
+      .map(drop)
+  })
+  .expect("OpenBao did not come up");
+  let seed = |api_key: &str| {
+    http
+      .post(format!("{bao_address}/v1/secret/data/app/prod"))
+      .header("X-Vault-Token", "root")
+      .json(&json!({ "data": { "API_KEY": api_key } }))
+      .send()
+      .unwrap()
+      .error_for_status()
+      .unwrap();
+  };
+  seed("bao-key");
+
+  // ==== the environments, the grant, the mapping and the key ====
+  let app = core
+    .write_raw(
+      "CreateEnvironment",
+      json!({ "name": "app", "encryption_key": null }),
+    )
+    .unwrap();
+  let prod = core
+    .write_raw(
+      "CreateEnvironment",
+      json!({ "name": "prod", "parent": app["id"], "encryption_key": null }),
+    )
+    .unwrap();
+  let implied = core
+    .write_raw(
+      "CreateEnvironment",
+      json!({ "name": "implied", "encryption_key": null }),
+    )
+    .unwrap();
+  let secret = |name: &str,
+                environment: &Value,
+                data: &str,
+                description: &str|
+   -> String {
+    core
+      .write_raw(
+        "CreateSecret",
+        json!({ "name": name, "environment": environment, "data": data, "description": description }),
+      )
+      .unwrap()["id"]
+      .as_str()
+      .unwrap()
+      .to_string()
+  };
+  secret("SHARED", &app["id"], "parent", "");
+  let db_password =
+    secret("DB_PASSWORD", &prod["id"], "pa$$word", "the db password");
+  secret("IMPLIED", &implied["id"], "yes", "");
+  let policy = core
+    .write_raw(
+      "CreatePolicy",
+      json!({ "name": "host", "enabled": true, "groups": ["host"], "filesystems": [], "all_filesystems": false,
+              "environments": [prod["id"]], "all_environments": false, "filesystem_write": false, "secret_write": false }),
+    )
+    .unwrap();
+  let provider = core
+    .write_raw(
+      "CreateSecretProvider",
+      json!({
+        "name": "bao", "kind": "Vault", "endpoint": bao_address, "auth_endpoint": null, "credential_id": null,
+        "namespace": null, "kv_mount": null, "approle_mount": null, "credential": "root", "encryption_key": null,
+        "token_path": null, "cache_ttl_secs": 5,
+      }),
+    )
+    .unwrap();
+  core
+    .write_raw(
+      "CreateSecretMapping",
+      json!({ "name": "bao-map", "environment": prod["id"], "provider": provider["id"],
+              "mode": "Map", "path": "secret/app/prod", "field": null }),
+    )
+    .unwrap();
+  let onboarding_key = core
+    .write_raw(
+      "CreateOnboardingKey",
+      json!({ "name": "host", "private_key": null, "enabled": true, "expires": 0, "device_key_max_age_secs": 0,
+              "groups": ["host", "implied"], "cidr_whitelist": null }),
+    )
+    .unwrap()["private_key"]
+    .as_str()
+    .unwrap()
+    .to_string();
+  let (scratch, address) =
+    (core.scratch.clone(), core.address.clone());
+  let start = |name: &str, extra: &str| {
+    Periphery::start(PeripheryOptions {
+      name: name.to_string(),
+      scratch: scratch.clone(),
+      core_address: address.clone(),
+      config: format!("onboarding_key = {onboarding_key:?}\nhook_debounce_ms = 500\n{extra}"),
+      env: Vec::new(),
+    })
+    .unwrap()
+  };
+
+  // ==== the env file, as the docs describe it ====
+  let periphery = start(
+    "resilient",
+    "default_sync_interval = \"15s\"\nenvironments = [\"app/prod\", \"implied\"]\n",
+  );
+  let dotenv = periphery.scratch.join("root/app/prod/.env");
+  let implied_env = periphery.scratch.join("root/implied/.env");
+  checks.check(
+    "periphery reports ready",
+    periphery.wait_ready(60 * SECS),
+    || tail(periphery.log()),
+  );
+  let text = read(&dotenv);
+  checks.check(
+    "the env file holds the stored, inherited and mapped entries",
+    env_file(&dotenv)
+      == BTreeMap::from([
+        (String::from("DB_PASSWORD"), String::from("pa$$word")),
+        (String::from("SHARED"), String::from("parent")),
+        (String::from("API_KEY"), String::from("bao-key")),
+      ]),
+    || text.clone(),
+  );
+  checks.check(
+    "a value holding $ is single quoted",
+    text.contains("DB_PASSWORD='pa$$word'"),
+    || text.clone(),
+  );
+  checks.check(
+    "the secret's description is the comment above its entry",
+    text.lines().zip(text.lines().skip(1)).any(|(above, line)| {
+      above.trim() == "# the db password"
+        && line.starts_with("DB_PASSWORD=")
+    }),
+    || text.clone(),
+  );
+  checks.check(
+    "implied group access: the group's environment reads without a policy",
+    env_file(&implied_env).get("IMPLIED").map(String::as_str) == Some("yes"),
+    || read(&implied_env),
+  );
+  let d = device_named(&core, "resilient");
+  checks.check(
+    "the device is connected",
+    d.as_ref().is_some_and(|d| d["connected"] == true),
+    || format!("{d:?}"),
+  );
+  let device_id = d.map(|d| d["id"].clone()).unwrap_or_default();
+
+  // ==== Core restarts: a reconnect within seconds, then a full sync ====
+  core.restart().unwrap();
+  let reconnected = wait::until(60 * SECS, SECS / 2, || {
+    (periphery
+      .log()
+      .matches("Connected to Core websocket as device")
+      .count()
+      >= 2)
+      .then_some(())
+  });
+  let log = periphery.log();
+  checks.check(
+    "periphery noticed the loss and reconnected after the Core restart",
+    reconnected.is_some()
+      && (log.contains("Lost Core websocket connection") || log.contains("Core is closing the connection")),
+    || tail(log.clone()),
+  );
+  let back = wait::until(30 * SECS, SECS / 2, || {
+    device_named(&core, "resilient")
+      .filter(|d| d["connected"] == true)
+  });
+  checks.check(
+    "Core shows it connected again",
+    back.is_some(),
+    String::new,
+  );
+  update_secret(&core, &db_password, "pw2");
+  let landed = wait::until(30 * SECS, SECS / 4, || {
+    (env_file(&dotenv).get("DB_PASSWORD")? == "pw2").then_some(())
+  });
+  checks.check(
+    "a change after the restart lands",
+    landed.is_some(),
+    || read(&dotenv),
+  );
+
+  // ==== disabled: refused and waiting, the file kept; enabled: back ====
+  core
+    .write_raw(
+      "UpdateDevice",
+      json!({ "id": device_id, "enabled": false }),
+    )
+    .unwrap();
+  let refused = wait::until(60 * SECS, SECS / 2, || {
+    device_named(&core, "resilient")
+      .filter(|d| d["connected"] == false)
+  });
+  checks.check(
+    "a disabled device is disconnected",
+    refused.is_some(),
+    || format!("{:?}", device_named(&core, "resilient")),
+  );
+  update_secret(&core, &db_password, "pw3");
+  std::thread::sleep(8 * SECS);
+  checks.check(
+    "the env file keeps its last synced contents while refused",
+    env_file(&dotenv).get("DB_PASSWORD").map(String::as_str)
+      == Some("pw2"),
+    || read(&dotenv),
+  );
+  checks.check(
+    "periphery logged the refusal and waits",
+    periphery.log().contains("waiting to retry"),
+    || tail(periphery.log()),
+  );
+  core
+    .write_raw(
+      "UpdateDevice",
+      json!({ "id": device_id, "enabled": true }),
+    )
+    .unwrap();
+  let started = Instant::now();
+  let landed = wait::until(120 * SECS, SECS, || {
+    (env_file(&dotenv).get("DB_PASSWORD")? == "pw3").then_some(())
+  });
+  checks.check(
+    "enabled again, the device reconnects and the change lands",
+    landed.is_some(),
+    || tail(periphery.log()),
+  );
+  checks.note(format!(
+    "back {:.0?} after being enabled again",
+    started.elapsed()
+  ));
+
+  // ==== the grant goes, and comes back ====
+  core
+    .write_raw(
+      "UpdatePolicy",
+      json!({ "id": policy["id"], "environments": [] }),
+    )
+    .unwrap();
+  std::thread::sleep(3 * SECS);
+  update_secret(&core, &db_password, "pw4");
+  std::thread::sleep(8 * SECS);
+  let held = env_file(&dotenv)
+    .get("DB_PASSWORD")
+    .cloned()
+    .unwrap_or_default();
+  checks.check(
+    "a revoked grant stops changes from reaching the device",
+    held != "pw4",
+    || read(&dotenv),
+  );
+  checks.note(format!("with the grant revoked the env file holds {held:?} (last synced pw3)"));
+  checks.check(
+    "the device stays connected without the grant",
+    device_named(&core, "resilient")
+      .is_some_and(|d| d["connected"] == true),
+    String::new,
+  );
+  core
+    .write_raw(
+      "UpdatePolicy",
+      json!({ "id": policy["id"], "environments": [prod["id"]] }),
+    )
+    .unwrap();
+  let landed = wait::until(60 * SECS, SECS, || {
+    (env_file(&dotenv).get("DB_PASSWORD")? == "pw4").then_some(())
+  });
+  checks.check(
+    "the grant restored, the mount catches up",
+    landed.is_some(),
+    || tail(periphery.log()),
+  );
+
+  // ==== an upstream change no push carries: the reconcile interval ====
+  seed("bao-key-2");
+  let started = Instant::now();
+  let followed = wait::until(60 * SECS, SECS, || {
+    (env_file(&dotenv).get("API_KEY")? == "bao-key-2").then_some(())
+  });
+  checks.check(
+    "a mapped value rotated upstream reaches the file on the reconcile interval",
+    followed.is_some(),
+    || read(&dotenv),
+  );
+  checks.note(format!("the upstream rotation landed after {:.0?} (cache ttl 5 s, sync 15 s)", started.elapsed()));
+
+  // ==== http transport: polling at the sync interval, liveness without a connection ====
+  let poller = start(
+    "poller",
+    "default_transport = \"http\"\ndefault_sync_interval = \"5s\"\nenvironments = [\"app/prod\"]\n",
+  );
+  let poller_env = poller.scratch.join("root/app/prod/.env");
+  checks.check(
+    "an http transport device gets ready",
+    poller.wait_ready(60 * SECS),
+    || tail(poller.log()),
+  );
+  checks.check(
+    "and holds the same contents",
+    env_file(&poller_env).get("DB_PASSWORD").map(String::as_str)
+      == Some("pw4"),
+    || read(&poller_env),
+  );
+  let p = device_named(&core, "poller");
+  checks.check(
+    "it is listed with a last seen time",
+    p.as_ref().is_some_and(|p| p["last_seen_at"].as_str().is_some_and(|t| !t.is_empty())),
+    || format!("{p:?}"),
+  );
+  checks.note(format!(
+    "the http transport device shows connected={} (the websocket is still tried for liveness and push wakes)",
+    p.as_ref().map(|p| p["connected"].to_string()).unwrap_or_default()
+  ));
+  update_secret(&core, &db_password, "pw5");
+  let polled = wait::until(30 * SECS, SECS / 2, || {
+    (env_file(&poller_env).get("DB_PASSWORD")? == "pw5").then_some(())
+  });
+  checks.check(
+    "a change reaches it on the next poll",
+    polled.is_some(),
+    || read(&poller_env),
+  );
+  let pushed = wait::until(15 * SECS, SECS / 4, || {
+    (env_file(&dotenv).get("DB_PASSWORD")? == "pw5").then_some(())
+  });
+  checks.check(
+    "and the websocket device at once",
+    pushed.is_some(),
+    || read(&dotenv),
+  );
+  poller.stop();
+
+  // ==== auto shutdown: exits once ready, clearing on the way out ====
+  let mut oneshot = start(
+    "oneshot",
+    "auto_shutdown = \"3s\"\nenvironments = [\"app/prod\"]\n",
+  );
+  let oneshot_env = oneshot.scratch.join("root/app/prod/.env");
+  checks.check(
+    "an auto shutdown device gets ready",
+    oneshot.wait_ready(60 * SECS),
+    || tail(oneshot.log()),
+  );
+  let status = oneshot.wait_exit(60 * SECS);
+  checks.check(
+    "and exits by itself after the delay",
+    status.is_some_and(|status| status.success()),
+    || format!("{status:?}\n{}", tail(oneshot.log())),
+  );
+  checks.check(
+    "its env file was cleared on the way out",
+    read(&oneshot_env).is_empty(),
+    || read(&oneshot_env),
+  );
+  let gone = wait::until(30 * SECS, SECS, || {
+    device_named(&core, "oneshot").filter(|d| d["connected"] == false)
+  });
+  checks.check(
+    "Core shows it disconnected",
+    gone.is_some(),
+    String::new,
+  );
+
+  let errors = periphery.error_lines(&[]);
+  checks.note(format!(
+    "{} error lines in the resilient device's log over the refusals: {}",
+    errors.len(),
+    errors.iter().take(3).cloned().collect::<Vec<_>>().join(" | ")
+  ));
+  periphery.stop();
+  drop(bao);
   drop(core);
   checks.finish();
 }

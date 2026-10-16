@@ -107,6 +107,24 @@ impl Periphery {
     .is_some()
   }
 
+  /// Waits for the process to exit by itself (an auto shutdown),
+  /// for `timeout` at most: its status, or None while it runs.
+  pub fn wait_exit(
+    &mut self,
+    timeout: Duration,
+  ) -> Option<std::process::ExitStatus> {
+    let started = std::time::Instant::now();
+    loop {
+      if let Ok(Some(status)) = self.child.try_wait() {
+        return Some(status);
+      }
+      if started.elapsed() > timeout {
+        return None;
+      }
+      std::thread::sleep(Duration::from_millis(200));
+    }
+  }
+
   /// The log so far.
   pub fn log(&self) -> String {
     std::fs::read_to_string(self.scratch.join("periphery.log"))
