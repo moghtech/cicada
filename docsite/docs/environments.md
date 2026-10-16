@@ -95,6 +95,10 @@ Exports **include inherited and externally resolved secrets by default**, each u
 
 Writing goes the other way through the same file, via the UI editor, `UpdateEnvironmentEnvFile`, or the **terraform `cicada_environment_env_file` resource**. Keep the file next to your terraform config (gitignored) and hand it over with `file()`.
 
+:::warning
+Secret values end up in terraform state, so [protect it accordingly](https://developer.hashicorp.com/terraform/language/manage-sensitive-data).
+:::
+
 ```hcl
 # Set secrets using .env files and terraform
 
@@ -118,7 +122,6 @@ resource "cicada_environment_env_file" "prod" {
 
 - Only secrets whose value or description actually changed are written, so re-applying an unchanged file is a no-op.
 - Secrets missing from the file are left alone unless `delete_unlisted` is set. Note that this will archive the secrets, requiring a later purge to delete fully. Leave it off when some secrets in the environment are managed by hand.
-- Values end up in terraform state like any secret-holding resource, so [protect the state accordingly](https://developer.hashicorp.com/terraform/language/manage-sensitive-data).
 
 ### Change detection
 
