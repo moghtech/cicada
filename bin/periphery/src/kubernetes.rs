@@ -1004,8 +1004,7 @@ pub fn valid_label(label: &str) -> bool {
 /// The key a secret (or a file) is written under in an object: its
 /// name, when it is one the API takes (alphanumerics, `-`, `_` and
 /// `.`, at most 253 characters; `.` and `..` cannot be keys). Other
-/// names are skipped by the caller, as a secret directory skips
-/// names that are no file name.
+/// names are skipped by the caller.
 pub fn secret_key(name: &str) -> Option<String> {
   let valid = !name.is_empty()
     && name.len() <= 253

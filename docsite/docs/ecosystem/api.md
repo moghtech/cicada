@@ -394,7 +394,7 @@ Names that end up in a filesystem path or an env file are checked on write, so a
 - A filesystem name may hold `=` or a bare `*`, but a [hook](../mounts.md#change-hooks) then selects it by its mountpoint.
 - Git-synced filesystems are unaffected: their files keep the names they have in the repository.
 - Environment names are unique among siblings, not globally.
-- `/` stays legal in secret names, for Vault-style folded names, though [secret directory mounts](../mounts.md#secret-directory-mounts) skip those with a warning.
+- `/` stays legal in secret names, for Vault-style folded names; a [secret directory mount](../mounts.md#secret-directory-mounts) writes those with the `/` as `_`.
 
 <details>
 <summary>Error texts, synced and remote names, id lookups and Vault path collisions</summary>

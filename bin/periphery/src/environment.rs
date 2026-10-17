@@ -7,9 +7,10 @@
 //!   `.env` syntax, fetched rendered from Core
 //!   (GetEnvironmentEnvFile);
 //! - a secret directory (`kind=dir`): one file per secret, named
-//!   after the secret and holding its value verbatim — the layout
-//!   docker secrets and Kubernetes secret volumes use — fetched as
-//!   structured entries (GetEnvironmentSecrets);
+//!   after the secret (a `/` in the name written `_`, see
+//!   [secret_file_name]) and holding its value verbatim — the
+//!   layout docker secrets and Kubernetes secret volumes use —
+//!   fetched as structured entries (GetEnvironmentSecrets);
 //! - a Kubernetes Secret (`kind=kubernetes`): the same entries
 //!   written as the keys of a `Secret` object through the
 //!   cluster's API (see [crate::kubernetes]), nothing on the
@@ -22,14 +23,15 @@
 //! file; the directory layout has nowhere for them and drops them.
 
 use std::{
-  collections::HashSet,
+  collections::{HashMap, HashSet},
   ffi::{OsStr, OsString},
   path::Path,
 };
 
 use anyhow::Context as _;
 use cicada_client::api::read::{
-  GetEnvironmentEnvFile, GetEnvironmentSecrets,
+  EnvironmentSecretEntry, GetEnvironmentEnvFile,
+  GetEnvironmentSecrets,
 };
 use zeroize::Zeroizing;
 
@@ -46,8 +48,8 @@ use crate::{
   options::{EnvironmentFormat, EnvironmentMountOptions},
 };
 
-/// One secret of a directory mount: the file name (the secret
-/// name, already checked to be a plain file name) and its value.
+/// One secret of a directory mount: the file name it is written
+/// under (see [secret_file_name]) and its value.
 struct SecretFile {
   name: OsString,
   value: Zeroizing<String>,
@@ -554,20 +556,7 @@ fn fetch(
             options.name
           )
         })?;
-      let mut files = Vec::with_capacity(entries.len());
-      for entry in entries {
-        // The value is moved, not copied, so no plain copy is left
-        // behind once the Zeroizing wrapper drops it.
-        let value = Zeroizing::new(entry.value);
-        match secret_file_name(&entry.name) {
-          Some(name) => files.push(SecretFile { name, value }),
-          None => warn!(
-            "[ENV] Skipping secret {:?} of environments {}: its name is not usable as a file name",
-            entry.name, options.name
-          ),
-        }
-      }
-      Ok(Content::Dir(files))
+      Ok(Content::Dir(dir_files(entries, &options.name)))
     }
     EnvironmentFormat::Kubernetes => {
       let entries = api
@@ -599,19 +588,124 @@ fn fetch(
   }
 }
 
+/// The file name [secret_file_name] gives a secret, and whether it
+/// had to differ from the secret's name.
+struct SecretFileName {
+  name: OsString,
+  substituted: bool,
+}
+
 /// The file name a secret is written under in a directory mount:
-/// the secret name itself, when it is a single plain path
-/// component of at most NAME_MAX bytes (see
-/// [crate::filesystem::is_plain_file_name]). Names with a `/` or
-/// NUL, `.`, `..`, the empty name, longer ones and the names
-/// periphery reserves for its own staging files cannot be, and are
-/// skipped by the caller.
-fn secret_file_name(name: &str) -> Option<OsString> {
-  if !crate::filesystem::is_plain_file_name(name) || is_reserved(name)
+/// the secret name itself when it is a single plain path component
+/// (see [crate::filesystem::is_plain_file_name]), otherwise the
+/// name with every `/` and NUL byte, the two a file name cannot
+/// hold, replaced by `_`, and the reserved names `.` and `..`
+/// written `_` and `__`. A Vault-style folded name `app/db` so
+/// lands at `app_db`. Such a substituted name may be another
+/// secret's, which [dir_files] sorts out. None for a name no file
+/// can carry even then, which the caller skips: longer than
+/// NAME_MAX bytes (Core allows a secret name up to 1024), or one of
+/// the names periphery reserves for its own staging files.
+fn secret_file_name(name: &str) -> Option<SecretFileName> {
+  let file_name = match name {
+    "." => "_".to_string(),
+    ".." => "__".to_string(),
+    _ => name.replace(['/', '\0'], "_"),
+  };
+  if !crate::filesystem::is_plain_file_name(&file_name)
+    || is_reserved(&file_name)
   {
     return None;
   }
-  Some(OsString::from(name))
+  Some(SecretFileName {
+    substituted: file_name != name,
+    name: OsString::from(file_name),
+  })
+}
+
+/// The files of a directory mount for the merged `entries` of its
+/// `environments` (the mount's name, for the log): one per secret,
+/// under the name [secret_file_name] gives it. Core sends one entry
+/// per secret name, so two secrets share a file name only through
+/// a substitution, and a substituted name that collides with
+/// another secret's file name is skipped with a warning: a secret
+/// named as its file is written as is, never clobbered by a folded
+/// one, and two names folding to the same file never take turns.
+/// A name no file can carry at all is skipped with a warning too.
+fn dir_files(
+  entries: Vec<EnvironmentSecretEntry>,
+  environments: &str,
+) -> Vec<SecretFile> {
+  struct Candidate {
+    secret: String,
+    file: SecretFileName,
+    value: Zeroizing<String>,
+  }
+  let mut candidates = Vec::with_capacity(entries.len());
+  for entry in entries {
+    // The value is moved, not copied, so no plain copy is left
+    // behind once the Zeroizing wrapper drops it.
+    let value = Zeroizing::new(entry.value);
+    match secret_file_name(&entry.name) {
+      Some(file) => candidates.push(Candidate {
+        secret: entry.name,
+        file,
+        value,
+      }),
+      None => warn!(
+        "[ENV] Skipping secret {:?} of environments {environments}: its name is longer than a file name holds, or one periphery reserves",
+        entry.name
+      ),
+    }
+  }
+
+  // Which secrets share a file name.
+  let mut by_file: HashMap<&OsStr, Vec<usize>> = HashMap::new();
+  for (index, candidate) in candidates.iter().enumerate() {
+    by_file
+      .entry(candidate.file.name.as_os_str())
+      .or_default()
+      .push(index);
+  }
+  let mut skipped = HashSet::new();
+  for (file, indexes) in by_file {
+    if indexes.len() < 2 {
+      continue;
+    }
+    for &index in &indexes {
+      if !candidates[index].file.substituted {
+        continue;
+      }
+      let others = indexes
+        .iter()
+        .filter(|&&other| other != index)
+        .map(|&other| candidates[other].secret.as_str())
+        .collect::<Vec<_>>();
+      warn!(
+        "[ENV] Skipping secret {:?} of environments {environments}: its file name {file:?} ('/' and NUL written '_') is also the file name of {others:?}",
+        candidates[index].secret
+      );
+      skipped.insert(index);
+    }
+  }
+
+  candidates
+    .into_iter()
+    .enumerate()
+    .filter(|(index, _)| !skipped.contains(index))
+    .map(|(_, candidate)| {
+      if candidate.file.substituted {
+        debug!(
+          "[ENV] Secret {:?} of environments {environments} is written as {:?}",
+          candidate.secret, candidate.file.name
+        );
+      }
+      SecretFile {
+        name: candidate.file.name,
+        value: candidate.value,
+      }
+    })
+    .collect()
 }
 
 /// Names the sync layer creates for itself inside the directory:
@@ -759,18 +853,91 @@ mod tests {
   }
 
   #[test]
-  fn secret_file_names_are_plain_components() {
-    assert!(secret_file_name("DB_PASSWORD").is_some());
-    assert!(secret_file_name("db.password").is_some());
-    assert!(secret_file_name(".hidden").is_some());
+  fn secret_file_names_fold_what_no_file_name_holds() {
+    let exact = |name: &str| {
+      let file = secret_file_name(name).unwrap();
+      assert!(!file.substituted, "{name:?}");
+      file.name
+    };
+    let folded = |name: &str| {
+      let file = secret_file_name(name).unwrap();
+      assert!(file.substituted, "{name:?}");
+      file.name
+    };
+    assert_eq!(exact("DB_PASSWORD"), "DB_PASSWORD");
+    assert_eq!(exact("db.password"), "db.password");
+    assert_eq!(exact(".hidden"), ".hidden");
+    assert_eq!(exact("with space"), "with space");
+    assert_eq!(folded("app/db"), "app_db");
+    assert_eq!(folded("a/b/c"), "a_b_c");
+    assert_eq!(folded("/"), "_");
+    assert_eq!(folded("a\0b"), "a_b");
+    assert_eq!(folded("."), "_");
+    assert_eq!(folded(".."), "__");
+    // Core refuses an empty name; nothing folds into one.
     assert!(secret_file_name("").is_none());
-    assert!(secret_file_name(".").is_none());
-    assert!(secret_file_name("..").is_none());
-    assert!(secret_file_name("a/b").is_none());
-    assert!(secret_file_name("a\0b").is_none());
+    // Periphery's own staging names, as given or folded into.
     assert!(secret_file_name(".x.cicada-sync").is_none());
+    assert!(secret_file_name("./x.cicada-sync").is_none());
+    // Folding never shortens a name, so the length limit stays.
     assert!(secret_file_name(&"a".repeat(255)).is_some());
     assert!(secret_file_name(&"a".repeat(256)).is_none());
+    assert!(secret_file_name(&"a/".repeat(128)).is_none());
+  }
+
+  #[test]
+  fn dir_files_fold_names_and_skip_collisions() {
+    let entries = |names: &[&str]| {
+      names
+        .iter()
+        .map(|name| EnvironmentSecretEntry {
+          name: name.to_string(),
+          value: format!("v:{name}"),
+          description: String::new(),
+        })
+        .collect::<Vec<_>>()
+    };
+    // One entry per name, ordered by name, as Core sends them.
+    let files = dir_files(
+      entries(&[
+        "a/b",
+        "a_b",
+        "c\0d",
+        "c/d",
+        "e/f",
+        &"k".repeat(256),
+        "x",
+      ]),
+      "env",
+    );
+    let written = files
+      .iter()
+      .map(|file| (file.name.to_str().unwrap(), file.value.as_str()))
+      .collect::<Vec<_>>();
+    // `a/b` folds onto the secret named `a_b`, which keeps its file;
+    // `c\0d` and `c/d` fold onto each other and neither is written;
+    // the over-long name is skipped; `e/f` folds freely.
+    assert_eq!(
+      written,
+      [("a_b", "v:a_b"), ("e_f", "v:e/f"), ("x", "v:x")]
+    );
+
+    // A folded name is written and kept like any other.
+    let root = temp_root("dir-files-fold");
+    let mount = root.join("secrets");
+    std::fs::create_dir(&mount).unwrap();
+    let uid = unsafe { libc::getuid() };
+    let gid = unsafe { libc::getgid() };
+    let changes = write_dir(&mount, &files, uid, gid, 0o600).unwrap();
+    assert_eq!(changes.written, 3);
+    assert_eq!(
+      std::fs::read_to_string(mount.join("e_f")).unwrap(),
+      "v:e/f"
+    );
+    let changes = write_dir(&mount, &files, uid, gid, 0o600).unwrap();
+    assert_eq!(changes.changed(), 0);
+    assert_eq!(std::fs::read_dir(&mount).unwrap().count(), 3);
+    std::fs::remove_dir_all(&root).unwrap();
   }
 
   #[test]
