@@ -76,7 +76,7 @@ Set the environment in the compose file. Every variable here is also a field of 
 | Variable                                               | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | ------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `CICADA_CORE_ADDRESS`, `CICADA_ADDRESS`                | The address of Cicada Core. Must be reachable from the device. `CICADA_ADDRESS` is an accepted alias, matching the [Terraform provider](../ecosystem/terraform.md). When both are set, the long form wins.                                                                                                                                                                                                                   |
-| `CICADA_ENVIRONMENTS`                                  | Optional. [Environment mounts](../mounts.md#environment-mounts), separated by `;` or newlines.                                                                                                                                                                                                                                                                                                                     |
+| `CICADA_ENVIRONMENTS`                                  | Optional. [Environment mounts](../mounts.md#environment-mounts), separated by `;` or newlines.                                                                                                                                                                                                                                                                                                                               |
 | `CICADA_FILESYSTEMS`                                   | Optional. [Filesystem mounts](../mounts.md), separated by `;` or newlines.                                                                                                                                                                                                                                                                                                                                                   |
 | `CICADA_HOOKS`, `CICADA_DOCKER_HOST`                   | Optional. Set [change hooks](../mounts.md#change-hooks) for the containers reading the above mounts. `docker=` actions need the Docker socket bound into the container, or `CICADA_DOCKER_HOST` pointing at a socket proxy.                                                                                                                                                                                                  |
 | `CICADA_KUBERNETES_API`, `CICADA_KUBERNETES_NAMESPACE` | Optional. The cluster API that [Kubernetes Secret mounts](../mounts.md#kubernetes-secret-mounts) and `rollout=` hooks connects to, and the default namespace of the Secrets, ConfigMaps and workloads they name without a `namespace=` of their own. Inside a pod, both default to the pod's own cluster and namespace, with the token and CA mounted into it (`CICADA_KUBERNETES_TOKEN_PATH`, `CICADA_KUBERNETES_CA_PATH`). |
@@ -145,14 +145,6 @@ auto_shutdown = "30s"  # CICADA_AUTO_SHUTDOWN
 ```
 
 - As usual with graceful periphery exits, mounts with `clear=true` (the default) will truncate all managed file contents, so no secrets are left on the host. Make sure to leave the container _without_ a `restart` policy, or use `restart: on-failure`, otherwise it will just loop.
-
-<details>
-<summary>Mounts that never get ready, and the time budget for pending pushes</summary>
-
-- A mount Periphery [gave up on](../mounts.md#spec-parameters) withholds the marker, so the timer never starts and the container stays visibly unhealthy until the spec is fixed.
-- The shutdown is bounded: pending `rw` pushes get `max(15s, 2 × core_request_timeout_secs)` to reach Core, and are skipped outright when the connection is already down. If the budget runs out, the tmpfs is still cleared on the way out, so an interrupted flush never leaves secrets in a mount.
-
-</details>
 
 ## Onboard with a platform token
 
@@ -501,7 +493,7 @@ See the annotated [periphery.config.toml](https://github.com/moghtech/cicada/blo
 
 ### HTTP transport fallback
 
-If websockets cannot be carried reliably, set `default_transport = "http"` and mount syncs ride plain signed HTTP requests instead. Individual mounts can also pick their own with the `transport=ws|http` [spec parameter](../mounts.md#spec-parameters). Onboarding / recovery work the same either way.
+If websockets cannot be carried reliably, set `default_transport = "http"` and mount syncs ride plain signed HTTP requests instead. Individual mounts can also pick their own with the `transport=ws|http` [spec parameter](../mounts.md#common-spec-parameters). Onboarding / recovery work the same either way.
 
 ```toml
 default_transport = "http"     # CICADA_DEFAULT_TRANSPORT, default "ws"
