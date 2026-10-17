@@ -257,43 +257,15 @@ On top of the [filesystem spec parameters](#filesystem-spec-parameters), filesys
 
 ### FUSE mounts
 
-`kind=fuse` routes filesystem operations directly to the Cicada API over [FUSE](https://www.kernel.org/doc/html/next/filesystems/fuse.html). Apart from a short caching period, every read of a file becomes an API request to Cicada Core through the Periphery FUSE driver. The trade-off is a hard runtime dependency on Core. FUSE mounts are served by Periphery running as a [binary on the host](./setup/connect-devices.mdx#fuse-mounts), not from the container images.
+`kind=fuse` routes filesystem operations directly to the Cicada API over [FUSE](https://www.kernel.org/doc/html/next/filesystems/fuse.html). Apart from a short caching period, every read of a file becomes an API request to Cicada Core through the Periphery FUSE driver. With `rw=true`, writes also go straight to Core, with one request per chunk as the kernel hands it to the FUSE driver. FUSE mounts are served by Periphery running as a [binary on the host](./setup/connect-devices.mdx#fuse-mounts), not from the container images.
 
 :::note
 FUSE mode is not recommended to use with any container mounts due to node stability. For example, Periphery restarts recreate the FUSE filesystem, breaking any active container mounts. The application inside then fails to read anything over the mount paths until its container is also recreated.
 :::
 
-#### Writing through a FUSE mount
-
-With `rw=true`, writes also go straight to Core, with one request per chunk as the kernel hands it to the FUSE driver. File contents must be valid UTF-8 text.
-
-- Growing a file by truncating it is capped at 8 MiB (`EFBIG`), since the zeros filled in have to come back over the websocket. So is a write starting past the end of the file, whose gap is zero filled the same way.
-- A uid granted read-only access by `allow=` fails `access(W_OK)` (`test -w`) as it fails a write.
-
-<details>
-<summary>Rename, replace and rmdir semantics</summary>
-
-- Renaming over an existing name replaces it, as POSIX says, which is how `sed -i` and most editors save (write a temp file, rename it over the original). The replaced file keeps its identity in Cicada, meaning its checkpoint history and per-file modes, and takes the new contents and mode as one change. The renamed temp file is archived like any deleted file, with the checkpoint its own close recorded, so each such save also leaves a copy of the contents in the archive until it is purged.
-- A folder replaces only an empty folder (`ENOTEMPTY` otherwise), `mv -n` (`RENAME_NOREPLACE`) never replaces, and exchanging two names is not supported (`EINVAL`).
-- For up to the 10 second cache, the kernel may still resolve the replaced name to the temp file, which is gone. It gets `ESTALE` for that and looks the name up again, so path based access keeps working. A descriptor still open on the temp file cannot write through it after the rename (`ESTALE` too), which the usual write, close, rename sequence never does.
-- `rmdir` removes an empty folder only (`ENOTEMPTY` otherwise), rather than archiving the folder with everything below it. The emptiness check and the delete are two requests, so a file created in the folder in between is archived with it.
-
-</details>
-
-<details>
-<summary>UTF-8 and chunked writes</summary>
-
-- The kernel does not know about UTF-8: it hands a large write over in chunks wherever the byte count falls, and buffered writers (C stdio, Python) cut their own flushes the same way, so a chunk can end inside a multi-byte character.
-- Periphery holds such an incomplete character back, at most 3 bytes, and sends it with the write that continues it. Meanwhile the file's size and reads through the mount include it.
-- Anything else sends it first, as it is: a write elsewhere in the file or a truncate (unless it cuts the bytes off), which fails with `EIO` if Core refuses the bytes as an incomplete character.
-- Closing a descriptor sends it too, and `close` fails with `EIO` on a refusal, but the character stays held: the descriptor closed need not be the one writing (a duplicate, or a child process's inherited copy), and the next write through the open file still continues it. Only the last close of the file sends it for good, logging a refusal.
-- A write starting in the middle of an existing character, with no held beginning to join, fails with `EIO` too.
-
-</details>
-
 ## Local file permissions
 
-A tmpfs mount is readable by its owner alone, and root. The mount directory and every folder without a `perm` in Cicada are `0700`, files without one `0600`, with the write bits off on a read-only mount; an environment mount writes its file(s) `0600` unless `mode=` says otherwise. The owner is the Periphery user, or `uid=` / `gid=` when set (`gid` falls back to `uid`), so `uid=` is how a mount is handed to the application reading it.
+By default, a tmpfs mount is readable only by its owner and root. The mount directory and every folder default get `0700`, while files get `0600`, with the write bits off on a read-only mount; an environment mount writes its file(s) `0600` unless `mode=` says otherwise. The owner is the Periphery user, or `uid=` / `gid=` when set on a mount. If a consuming application runs as a specific user, it's usually best to make that user the owner.
 
 ```toml title="periphery.config.toml"
 filesystems = [
