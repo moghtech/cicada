@@ -40,7 +40,7 @@ use crate::{
   config::periphery_config,
   filesystem::{
     safe::{
-      Dir, Kind, set_owner_perm, truncate_file,
+      Dir, Kind, WriteHold, set_owner_perm, truncate_file,
       write_preserving_inode,
     },
     target::{Target, on_tmpfs, truncate_files},
@@ -762,11 +762,14 @@ fn is_reserved(name: &str) -> bool {
   name.starts_with('.') && name.ends_with(".cicada-sync")
 }
 
-/// The directory mode for secret files of `file_mode`: owner
-/// access always, plus traversal and listing for the group and
-/// others exactly when they may read the files.
+/// The directory mode for secret files of `file_mode`: the owner
+/// reads and enters it but never writes to it, as with the folders
+/// of a read-only tmpfs mount (periphery lifts its own write bit
+/// while it adds or removes a file, see [write_dir_into]), plus
+/// traversal and listing for the group and others exactly when they
+/// may read the files.
 fn dir_mode(file_mode: u32) -> u32 {
-  let mut mode = 0o700;
+  let mut mode = 0o500;
   if file_mode & 0o040 != 0 {
     mode |= 0o050;
   }
@@ -785,8 +788,12 @@ fn dir_mode(file_mode: u32) -> u32 {
 /// their mtime, and existing ones rewritten through their inode so
 /// bind mounts of individual files into containers stay valid.
 /// The directory itself is owned by `uid:gid` with the mode derived
-/// from `file_mode` (see [dir_mode]). Records what was written and
-/// removed into `changes` as it happens (see [SyncChanges]).
+/// from `file_mode` (see [dir_mode]), which has no write bit: an
+/// unprivileged periphery lifts its own for the duration of the
+/// pass from the first entry it removes or creates, and only then,
+/// since an in-sync pass must not touch anything (see [WriteHold]).
+/// Records what was written and removed into `changes` as it
+/// happens (see [SyncChanges]).
 fn write_dir_into(
   dir: &Dir,
   mountpoint: &Path,
@@ -801,10 +808,29 @@ fn write_dir_into(
       format!("Failed to set owner / mode of {mountpoint:?}")
     })?;
 
+  // Owner write access on the directory, taken before the first
+  // entry is removed or created and put back at the end.
+  fn ensure_writable(
+    hold: &mut Option<WriteHold>,
+    dir: &Dir,
+    mountpoint: &Path,
+  ) -> anyhow::Result<()> {
+    if hold.is_none() {
+      *hold = Some(dir.hold_writable().with_context(|| {
+        format!("Failed to make {mountpoint:?} writable")
+      })?);
+    }
+    Ok(())
+  }
+  let mut hold = None;
+
   let wanted = files
     .iter()
     .map(|file| file.name.as_os_str())
     .collect::<HashSet<&OsStr>>();
+  // The wanted files already there, rewritten through their inode
+  // without touching the directory.
+  let mut present = HashSet::new();
 
   // Prune before writing: a stale directory (or symlink) under a
   // secret's name would otherwise fail its write.
@@ -825,8 +851,10 @@ fn write_dir_into(
     };
     if keep {
       changes.seen(Path::new(&name), u64::from(held));
+      present.insert(name);
       continue;
     }
+    ensure_writable(&mut hold, dir, mountpoint)?;
     match dir.remove_all(&name) {
       Ok(()) => {
         debug!("[ENV] Removed {:?} from {mountpoint:?}", name);
@@ -842,6 +870,9 @@ fn write_dir_into(
   }
 
   for file in files {
+    if !present.contains(&file.name) {
+      ensure_writable(&mut hold, dir, mountpoint)?;
+    }
     let outcome = write_preserving_inode(
       dir,
       &file.name,
@@ -852,6 +883,11 @@ fn write_dir_into(
     )
     .with_context(|| format!("Failed to write {:?}", file.name))?;
     changes.record(Path::new(&file.name), outcome, file.value.len());
+  }
+  if let Some(hold) = hold {
+    hold.release().with_context(|| {
+      format!("Failed to restore the mode of {mountpoint:?}")
+    })?;
   }
   Ok(())
 }
@@ -984,7 +1020,7 @@ mod tests {
     let changes = write_dir(&mount, &files, uid, gid, 0o600).unwrap();
     assert_eq!(changes.changed(), 0);
     assert_eq!(std::fs::read_dir(&mount).unwrap().count(), 3);
-    std::fs::remove_dir_all(&root).unwrap();
+    crate::test_util::remove_tree(&root).unwrap();
   }
 
   #[test]
@@ -1072,16 +1108,97 @@ mod tests {
       .unwrap();
     assert!(refuse().is_err());
 
-    std::fs::remove_dir_all(&root).unwrap();
+    crate::test_util::remove_tree(&root).unwrap();
   }
 
   #[test]
   fn dir_mode_follows_file_mode() {
-    assert_eq!(dir_mode(0o600), 0o700);
-    assert_eq!(dir_mode(0o640), 0o750);
-    assert_eq!(dir_mode(0o644), 0o755);
-    assert_eq!(dir_mode(0o444), 0o755);
-    assert_eq!(dir_mode(0o604), 0o705);
+    assert_eq!(dir_mode(0o400), 0o500);
+    // The owner never writes to the directory, whatever the files.
+    assert_eq!(dir_mode(0o600), 0o500);
+    assert_eq!(dir_mode(0o640), 0o550);
+    assert_eq!(dir_mode(0o644), 0o555);
+    assert_eq!(dir_mode(0o444), 0o555);
+    assert_eq!(dir_mode(0o604), 0o505);
+  }
+
+  #[test]
+  fn write_dir_keeps_the_directory_and_files_read_only() {
+    let root = temp_root("write-dir-read-only");
+    let mount = root.join("secrets");
+    std::fs::create_dir(&mount).unwrap();
+    let uid = unsafe { libc::getuid() };
+    let gid = unsafe { libc::getgid() };
+    let mode =
+      |path: &Path| std::fs::metadata(path).unwrap().mode() & 0o777;
+    let default = EnvironmentFormat::DEFAULT_MODE;
+
+    let changes = write_dir(
+      &mount,
+      &files(&[("A", "1"), ("B", "2")]),
+      uid,
+      gid,
+      default,
+    )
+    .unwrap();
+    assert_eq!(changes.written, 2);
+    assert_eq!(mode(&mount.join("A")), 0o400);
+    assert_eq!(mode(&mount), 0o500);
+
+    // An in-sync pass takes no write hold: the directory is not
+    // even chmodded, so its ctime stands.
+    let ctime = std::fs::metadata(&mount).unwrap().ctime_nsec();
+    let changes = write_dir(
+      &mount,
+      &files(&[("A", "1"), ("B", "2")]),
+      uid,
+      gid,
+      default,
+    )
+    .unwrap();
+    assert_eq!(changes.changed(), 0);
+    assert_eq!(
+      std::fs::metadata(&mount).unwrap().ctime_nsec(),
+      ctime
+    );
+
+    // Removing one file and adding another needs the write bit,
+    // lifted for the pass and put back.
+    let changes = write_dir(
+      &mount,
+      &files(&[("A", "1"), ("C", "3")]),
+      uid,
+      gid,
+      default,
+    )
+    .unwrap();
+    assert_eq!((changes.written, changes.removed), (1, 1));
+    assert!(!mount.join("B").exists());
+    assert_eq!(
+      std::fs::read_to_string(mount.join("C")).unwrap(),
+      "3"
+    );
+    assert_eq!(mode(&mount.join("C")), 0o400);
+    assert_eq!(mode(&mount), 0o500);
+
+    // A changed value is rewritten through the read-only file's
+    // inode, again without touching the directory.
+    let changes = write_dir(
+      &mount,
+      &files(&[("A", "11"), ("C", "3")]),
+      uid,
+      gid,
+      default,
+    )
+    .unwrap();
+    assert_eq!(changes.written, 1);
+    assert_eq!(
+      std::fs::read_to_string(mount.join("A")).unwrap(),
+      "11"
+    );
+    assert_eq!(mode(&mount.join("A")), 0o400);
+
+    crate::test_util::remove_tree(&root).unwrap();
   }
 
   #[test]
@@ -1137,7 +1254,7 @@ mod tests {
     );
     assert_eq!(
       std::fs::metadata(&mount).unwrap().mode() & 0o777,
-      0o750
+      0o550
     );
 
     // In sync: nothing written, nothing removed, inode kept.
@@ -1197,7 +1314,7 @@ mod tests {
       "hunter3"
     );
 
-    std::fs::remove_dir_all(&root).unwrap();
+    crate::test_util::remove_tree(&root).unwrap();
   }
 
   #[test]
@@ -1234,7 +1351,7 @@ mod tests {
     assert!(!changes.fires(true));
     assert!(std::fs::read_dir(&mount).unwrap().next().is_none());
 
-    std::fs::remove_dir_all(&root).unwrap();
+    crate::test_util::remove_tree(&root).unwrap();
   }
 
   #[test]
@@ -1267,7 +1384,7 @@ mod tests {
     );
     assert_eq!(std::fs::read_dir(&mount).unwrap().count(), 2);
 
-    std::fs::remove_dir_all(&root).unwrap();
+    crate::test_util::remove_tree(&root).unwrap();
   }
 
   /// The scenario C6-14 guards, one step removed: below the mount
@@ -1339,7 +1456,7 @@ mod tests {
     untouched();
 
     // At the target: <root>/app/prod links out of the root.
-    std::fs::remove_dir_all(root.join("app/prod")).unwrap();
+    crate::test_util::remove_tree(&root.join("app/prod")).unwrap();
     std::os::unix::fs::symlink(&outside, root.join("app/prod"))
       .unwrap();
     ensure_target_below(&dir_mount, &root).unwrap();
@@ -1373,7 +1490,7 @@ mod tests {
     );
     untouched();
 
-    std::fs::remove_dir_all(&base).unwrap();
+    crate::test_util::remove_tree(&base).unwrap();
   }
 
   /// A secret file the mount user grew huge (sparse, 1 TiB, free to
@@ -1402,6 +1519,6 @@ mod tests {
       std::fs::read_to_string(mount.join("DB_PASSWORD")).unwrap(),
       "hunter2"
     );
-    std::fs::remove_dir_all(&root).unwrap();
+    crate::test_util::remove_tree(&root).unwrap();
   }
 }

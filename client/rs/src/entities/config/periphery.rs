@@ -253,8 +253,9 @@ pub struct PeripheryConfig {
   /// - `uid` / `gid`: owner of the file(s). Defaults to the
   ///   periphery user, `gid` inherits `uid`.
   /// - `mode` (or `perm`): octal mode of the file(s), default
-  ///   `0600`. With `kind=dir` the directory gets `0700`, opened
-  ///   to `0750` / `0755` when the mode lets the group / others
+  ///   `0400`, read only for the owner as on a read-only filesystem
+  ///   mount. With `kind=dir` the directory gets `0500`, opened
+  ///   to `0550` / `0555` when the mode lets the group / others
   ///   read the files (eg. `mode=0444` for docker-secrets-like
   ///   files).
   /// - `sync` (or `interval`): how often the secrets are
@@ -315,7 +316,7 @@ pub struct PeripheryConfig {
   ///   directory, eg. `netbird|path=config.yaml` syncs to `/run/cicada/netbird/config.yaml`.
   ///   This requires the target to be under an existing tmpfs.
   ///   What it delivers is its owner's alone (and root's): the mount directory and
-  ///   folders without a perm in Cicada are 0700, files 0600 (write bits off unless
+  ///   folders without a perm in Cicada are 0500, files 0400 (0700 and 0600 with
   ///   `rw=true`), owned by `uid` (default: the periphery user) and `gid` (default:
   ///   `uid`). Set `uid` to the user of the app reading the files.
   ///   The tmpfs lifecycle is independent of periphery (so it can be mounted into

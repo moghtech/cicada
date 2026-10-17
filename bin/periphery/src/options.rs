@@ -915,9 +915,14 @@ pub enum EnvironmentFormat {
 }
 
 impl EnvironmentFormat {
-  /// The default file mode: `0600` for the env file (one file
-  /// carrying every secret), the same for each secret file.
-  pub const DEFAULT_MODE: u32 = 0o600;
+  /// The default file mode, `0400`, for the env file (one file
+  /// carrying every secret) and for each secret file alike: read
+  /// only for the owner, as a read-only tmpfs mount delivers its
+  /// files (see `mask_rw` in [crate::filesystem::tmpfs]). An
+  /// environment mount never syncs an edit back, so a write by the
+  /// application would only be clobbered by the next sync; without
+  /// the write bit it fails at once instead. `mode=` widens it.
+  pub const DEFAULT_MODE: u32 = 0o400;
 
   /// Lowercase label for logs, eg. `environment file`.
   pub fn label(self) -> &'static str {
@@ -988,9 +993,9 @@ fn parse_environment_format(
 }
 
 /// The `mode=` (or `perm=`) parameter: the octal mode of the
-/// written file(s), eg. `0644` or `0o444`. Falls back to `0600`
-/// with a warning on a value that does not parse; set-id and
-/// sticky bits are rejected the same way.
+/// written file(s), eg. `0644` or `0o444`. Falls back to
+/// [EnvironmentFormat::DEFAULT_MODE] with a warning on a value that
+/// does not parse; set-id and sticky bits are rejected the same way.
 fn parse_file_mode(kv_map: &HashMap<&str, &str>) -> u32 {
   let Some(mode) = kv_map.get("mode").or(kv_map.get("perm")) else {
     return EnvironmentFormat::DEFAULT_MODE;
@@ -1780,7 +1785,7 @@ mod tests {
 
     let options = EnvironmentMountOptions::parse("env1").unwrap();
     assert_eq!(options.format, EnvironmentFormat::EnvFile);
-    assert_eq!(options.file_mode, 0o600);
+    assert_eq!(options.file_mode, 0o400);
     assert_eq!(
       options.mount_info().kind,
       cicada_client::api::ws::MountKind::EnvFile
@@ -1791,7 +1796,7 @@ mod tests {
       EnvironmentMountOptions::parse("base,prod|kind=dir").unwrap();
     assert_eq!(options.format, EnvironmentFormat::Dir);
     assert_eq!(options.local_mountpoint, root.join("base-prod"));
-    assert_eq!(options.file_mode, 0o600);
+    assert_eq!(options.file_mode, 0o400);
     assert_eq!(
       options.mount_info().kind,
       cicada_client::api::ws::MountKind::SecretDir
@@ -1816,11 +1821,11 @@ mod tests {
     let options =
       EnvironmentMountOptions::parse("env1|kind=dir|mode=rwx")
         .unwrap();
-    assert_eq!(options.file_mode, 0o600);
+    assert_eq!(options.file_mode, 0o400);
     let options =
       EnvironmentMountOptions::parse("env1|kind=dir|mode=4755")
         .unwrap();
-    assert_eq!(options.file_mode, 0o600);
+    assert_eq!(options.file_mode, 0o400);
 
     assert!(
       EnvironmentMountOptions::parse("env1|kind=fuse").is_err()
