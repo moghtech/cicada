@@ -242,6 +242,15 @@ spec:
           emptyDir: {}
 ```
 
+<details>
+<summary>Reaching the API from inside and outside the cluster, and what the Role allows</summary>
+
+Inside a pod nothing needs configuring: the API server comes from `KUBERNETES_SERVICE_HOST` / `KUBERNETES_SERVICE_PORT`, the token and CA from the service account mounted into the pod (`/var/run/secrets/kubernetes.io/serviceaccount/`), the token re-read on every request so a rotated projected token is always current, the CA read once at startup, and the namespace from the same mount. The `kubernetes_api`, `kubernetes_token_path`, `kubernetes_ca_path` and `kubernetes_namespace` config fields (`CICADA_KUBERNETES_*`) override each piece, for a Periphery outside the cluster. `kubernetes_namespace` is also the default namespace of every mount and hook that names none with `namespace=`.
+
+The Role of [step 1](#1-the-service-account-and-its-role) is the least Periphery needs: `get`, `create` and `patch` on `secrets` (and on `configmaps`, for [filesystem mounts](./mounts.md#kubernetes-mounts) into one) in the namespaces it writes to, each object read, created when missing and patched when it differs, and `patch` on the workloads its `rollout=` hooks restart.
+
+</details>
+
 ### 4. The application
 
 The application reads the Secret and the ConfigMap like any other, and the hook rolls it when they change.

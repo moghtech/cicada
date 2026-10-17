@@ -12,9 +12,10 @@
 //!   layout docker secrets and Kubernetes secret volumes use —
 //!   fetched as structured entries (GetEnvironmentSecrets);
 //! - a Kubernetes Secret (`kind=kubernetes`): the same entries
-//!   written as the keys of a `Secret` object through the
-//!   cluster's API (see [crate::kubernetes]), nothing on the
-//!   device.
+//!   written as the keys of a `Secret` object (a name the API
+//!   takes no key for folded the same way, see [secret_key_name])
+//!   through the cluster's API (see [crate::kubernetes]), nothing
+//!   on the device.
 //!
 //! Core does the merging either way: the environments apply in
 //! order, later ones winning on secret name collisions, and
@@ -570,28 +571,18 @@ fn fetch(
             options.name
           )
         })?;
-      let mut keys = Vec::with_capacity(entries.len());
-      for entry in entries {
-        let value = Zeroizing::new(entry.value);
-        match crate::kubernetes::secret_key(&entry.name) {
-          Some(key) => {
-            keys.push(crate::kubernetes::ObjectEntry { key, value })
-          }
-          None => warn!(
-            "[ENV] Skipping secret {:?} of environments {}: its name is not usable as a Secret key (alphanumerics, '-', '_' and '.')",
-            entry.name, options.name
-          ),
-        }
-      }
-      Ok(Content::Kubernetes(keys))
+      Ok(Content::Kubernetes(kubernetes_entries(
+        entries,
+        &options.name,
+      )))
     }
   }
 }
 
-/// The file name [secret_file_name] gives a secret, and whether it
-/// had to differ from the secret's name.
-struct SecretFileName {
-  name: OsString,
+/// A secret's name as a layout can write it, a file name or a
+/// Secret key, and whether it had to differ from the secret's name.
+struct Folded {
+  name: String,
   substituted: bool,
 }
 
@@ -602,11 +593,11 @@ struct SecretFileName {
 /// hold, replaced by `_`, and the reserved names `.` and `..`
 /// written `_` and `__`. A Vault-style folded name `app/db` so
 /// lands at `app_db`. Such a substituted name may be another
-/// secret's, which [dir_files] sorts out. None for a name no file
-/// can carry even then, which the caller skips: longer than
+/// secret's, which [fold_entries] sorts out. None for a name no
+/// file can carry even then, which the caller skips: longer than
 /// NAME_MAX bytes (Core allows a secret name up to 1024), or one of
 /// the names periphery reserves for its own staging files.
-fn secret_file_name(name: &str) -> Option<SecretFileName> {
+fn secret_file_name(name: &str) -> Option<Folded> {
   let file_name = match name {
     "." => "_".to_string(),
     ".." => "__".to_string(),
@@ -617,28 +608,60 @@ fn secret_file_name(name: &str) -> Option<SecretFileName> {
   {
     return None;
   }
-  Some(SecretFileName {
+  Some(Folded {
     substituted: file_name != name,
-    name: OsString::from(file_name),
+    name: file_name,
   })
 }
 
-/// The files of a directory mount for the merged `entries` of its
-/// `environments` (the mount's name, for the log): one per secret,
-/// under the name [secret_file_name] gives it. Core sends one entry
-/// per secret name, so two secrets share a file name only through
-/// a substitution, and a substituted name that collides with
-/// another secret's file name is skipped with a warning: a secret
-/// named as its file is written as is, never clobbered by a folded
-/// one, and two names folding to the same file never take turns.
-/// A name no file can carry at all is skipped with a warning too.
-fn dir_files(
+/// The key a secret is written under in a Kubernetes Secret: the
+/// secret name itself when the API takes it as a key (alphanumerics,
+/// `-`, `_` and `.`, see [crate::kubernetes::secret_key]), otherwise
+/// the name with every other character replaced by `_`, and `.` and
+/// `..` written `_` and `__`, so `app/db` lands at `app_db` as it
+/// does in a secret directory. None for a name too long for a key
+/// even then, which the caller skips.
+fn secret_key_name(name: &str) -> Option<Folded> {
+  let key = match name {
+    "." => "_".to_string(),
+    ".." => "__".to_string(),
+    _ => name
+      .chars()
+      .map(|c| {
+        if crate::kubernetes::is_key_char(c) {
+          c
+        } else {
+          '_'
+        }
+      })
+      .collect(),
+  };
+  crate::kubernetes::secret_key(&key).map(|key| Folded {
+    substituted: key != name,
+    name: key,
+  })
+}
+
+/// The merged `entries` of a mount's `environments` (its name, for
+/// the log) under the names `fold` gives them for a layout, `what`
+/// naming that kind of name in the log (`file name`, `key`). Core
+/// sends one entry per secret name, so two secrets share a name only
+/// through a substitution, and a substituted name that collides with
+/// another secret's is skipped with a warning: a secret whose name
+/// needs no substitution is written as is, never clobbered by a
+/// folded one, and two names folding to the same never take turns.
+/// A name `fold` cannot place at all is skipped with a warning too.
+/// Values are moved, never copied, so a skipped one is zeroized with
+/// its entry.
+fn fold_entries(
   entries: Vec<EnvironmentSecretEntry>,
   environments: &str,
-) -> Vec<SecretFile> {
+  what: &str,
+  fold: impl Fn(&str) -> Option<Folded>,
+) -> Vec<(String, Zeroizing<String>)> {
   struct Candidate {
     secret: String,
-    file: SecretFileName,
+    folded: Folded,
     value: Zeroizing<String>,
   }
   let mut candidates = Vec::with_capacity(entries.len());
@@ -646,34 +669,34 @@ fn dir_files(
     // The value is moved, not copied, so no plain copy is left
     // behind once the Zeroizing wrapper drops it.
     let value = Zeroizing::new(entry.value);
-    match secret_file_name(&entry.name) {
-      Some(file) => candidates.push(Candidate {
+    match fold(&entry.name) {
+      Some(folded) => candidates.push(Candidate {
         secret: entry.name,
-        file,
+        folded,
         value,
       }),
       None => warn!(
-        "[ENV] Skipping secret {:?} of environments {environments}: its name is longer than a file name holds, or one periphery reserves",
+        "[ENV] Skipping secret {:?} of environments {environments}: too long for a {what}, or a name periphery reserves",
         entry.name
       ),
     }
   }
 
-  // Which secrets share a file name.
-  let mut by_file: HashMap<&OsStr, Vec<usize>> = HashMap::new();
+  // Which secrets share a name.
+  let mut by_name: HashMap<&str, Vec<usize>> = HashMap::new();
   for (index, candidate) in candidates.iter().enumerate() {
-    by_file
-      .entry(candidate.file.name.as_os_str())
+    by_name
+      .entry(candidate.folded.name.as_str())
       .or_default()
       .push(index);
   }
   let mut skipped = HashSet::new();
-  for (file, indexes) in by_file {
+  for (name, indexes) in by_name {
     if indexes.len() < 2 {
       continue;
     }
     for &index in &indexes {
-      if !candidates[index].file.substituted {
+      if !candidates[index].folded.substituted {
         continue;
       }
       let others = indexes
@@ -682,7 +705,7 @@ fn dir_files(
         .map(|&other| candidates[other].secret.as_str())
         .collect::<Vec<_>>();
       warn!(
-        "[ENV] Skipping secret {:?} of environments {environments}: its file name {file:?} ('/' and NUL written '_') is also the file name of {others:?}",
+        "[ENV] Skipping secret {:?} of environments {environments}: written as the {what} {name:?}, it would collide with {others:?}",
         candidates[index].secret
       );
       skipped.insert(index);
@@ -694,17 +717,41 @@ fn dir_files(
     .enumerate()
     .filter(|(index, _)| !skipped.contains(index))
     .map(|(_, candidate)| {
-      if candidate.file.substituted {
+      if candidate.folded.substituted {
         debug!(
-          "[ENV] Secret {:?} of environments {environments} is written as {:?}",
-          candidate.secret, candidate.file.name
+          "[ENV] Secret {:?} of environments {environments} is written as the {what} {:?}",
+          candidate.secret, candidate.folded.name
         );
       }
-      SecretFile {
-        name: candidate.file.name,
-        value: candidate.value,
-      }
+      (candidate.folded.name, candidate.value)
     })
+    .collect()
+}
+
+/// The files of a directory mount: its secrets under the file names
+/// [secret_file_name] gives them, see [fold_entries].
+fn dir_files(
+  entries: Vec<EnvironmentSecretEntry>,
+  environments: &str,
+) -> Vec<SecretFile> {
+  fold_entries(entries, environments, "file name", secret_file_name)
+    .into_iter()
+    .map(|(name, value)| SecretFile {
+      name: OsString::from(name),
+      value,
+    })
+    .collect()
+}
+
+/// The entries of a Kubernetes Secret mount: its secrets under the
+/// keys [secret_key_name] gives them, see [fold_entries].
+fn kubernetes_entries(
+  entries: Vec<EnvironmentSecretEntry>,
+  environments: &str,
+) -> Vec<crate::kubernetes::ObjectEntry> {
+  fold_entries(entries, environments, "key", secret_key_name)
+    .into_iter()
+    .map(|(key, value)| crate::kubernetes::ObjectEntry { key, value })
     .collect()
 }
 
@@ -938,6 +985,63 @@ mod tests {
     assert_eq!(changes.changed(), 0);
     assert_eq!(std::fs::read_dir(&mount).unwrap().count(), 3);
     std::fs::remove_dir_all(&root).unwrap();
+  }
+
+  #[test]
+  fn secret_key_names_fold_what_no_key_holds() {
+    let exact = |name: &str| {
+      let key = secret_key_name(name).unwrap();
+      assert!(!key.substituted, "{name:?}");
+      key.name
+    };
+    let folded = |name: &str| {
+      let key = secret_key_name(name).unwrap();
+      assert!(key.substituted, "{name:?}");
+      key.name
+    };
+    assert_eq!(exact("DB_PASSWORD"), "DB_PASSWORD");
+    assert_eq!(exact("db.password"), "db.password");
+    assert_eq!(exact("a-b_c.d"), "a-b_c.d");
+    assert_eq!(folded("app/db"), "app_db");
+    assert_eq!(folded("a/b/c"), "a_b_c");
+    assert_eq!(folded("a b"), "a_b");
+    assert_eq!(folded("a\0b"), "a_b");
+    // One `_` per character, not per byte.
+    assert_eq!(folded("\u{fc}ber"), "_ber");
+    assert_eq!(folded("."), "_");
+    assert_eq!(folded(".."), "__");
+    assert!(secret_key_name("").is_none());
+    assert!(secret_key_name(&"k".repeat(253)).is_some());
+    assert!(secret_key_name(&"k".repeat(254)).is_none());
+    assert!(secret_key_name(&"a/".repeat(127)).is_none());
+  }
+
+  #[test]
+  fn kubernetes_entries_fold_names_and_skip_collisions() {
+    let entries =
+      ["a/b", "a_b", "e/f", &"k".repeat(254), "ok", "x y", "x\0y"]
+        .iter()
+        .map(|name| EnvironmentSecretEntry {
+          name: name.to_string(),
+          value: format!("v:{name}"),
+          description: String::new(),
+        })
+        .collect::<Vec<_>>();
+    let written = kubernetes_entries(entries, "env")
+      .into_iter()
+      .map(|entry| (entry.key, entry.value.as_str().to_string()))
+      .collect::<Vec<_>>();
+    // `a/b` folds onto the secret named `a_b`, which keeps its key;
+    // `x y` and `x\0y` fold onto each other and neither is written;
+    // the over-long name is skipped; `e/f` folds freely.
+    assert_eq!(
+      written,
+      [
+        ("a_b".to_string(), "v:a_b".to_string()),
+        ("e_f".to_string(), "v:e/f".to_string()),
+        ("ok".to_string(), "v:ok".to_string()),
+      ]
+    );
   }
 
   #[test]

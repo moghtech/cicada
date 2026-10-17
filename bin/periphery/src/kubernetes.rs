@@ -739,8 +739,9 @@ impl std::fmt::Display for ObjectTarget {
   }
 }
 
-/// One entry of an object: its key (a secret's or file's name,
-/// already checked to be a key, see [secret_key]) and its value.
+/// One entry of an object: its key (a file's name checked to be a
+/// key, see [secret_key], or a secret's name folded into one) and
+/// its value.
 pub struct ObjectEntry {
   pub key: String,
   pub value: Zeroizing<String>,
@@ -1001,19 +1002,23 @@ pub fn valid_label(label: &str) -> bool {
     && label.ends_with(|c: char| c.is_ascii_alphanumeric())
 }
 
-/// The key a secret (or a file) is written under in an object: its
-/// name, when it is one the API takes (alphanumerics, `-`, `_` and
-/// `.`, at most 253 characters; `.` and `..` cannot be keys). Other
-/// names are skipped by the caller.
+/// Whether `c` may appear in an object key: alphanumerics, `-`,
+/// `_` and `.`.
+pub(crate) fn is_key_char(c: char) -> bool {
+  c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')
+}
+
+/// The key a file (or a secret) is written under in an object: its
+/// name, when it is one the API takes (made of [is_key_char]s, at
+/// most 253 characters; `.` and `..` cannot be keys). A file with
+/// another name is skipped by the caller; a secret's name is folded
+/// into a key instead (`secret_key_name` in `environment`).
 pub fn secret_key(name: &str) -> Option<String> {
   let valid = !name.is_empty()
     && name.len() <= 253
     && name != "."
     && name != ".."
-    && name.bytes().all(|byte| {
-      byte.is_ascii_alphanumeric()
-        || matches!(byte, b'-' | b'_' | b'.')
-    });
+    && name.chars().all(is_key_char);
   valid.then(|| name.to_string())
 }
 
