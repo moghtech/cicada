@@ -72,7 +72,7 @@ On top of the [common parameters](#common-spec-parameters), environment mounts t
 | --------- | --------- | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `kind=`   | `format=` | `env`    | The delivered layout. `env` for a single `.env` file, `dir` for a [secret directory](#secret-directory-mounts), or `kubernetes` / `k8s` for a [Kubernetes Secret](#kubernetes-secret-mounts).                                                                                                                                                                                                                                                              |
 | `mount=`  | `local=`  | per kind | `env`: the `.env` file to write, by default `$default_mount_root/<path>/.env`.<br />`dir`: the directory to fill, by default `$default_mount_root/<path>/`.<br />`kubernetes`: refused.<br />Given as absolute path, or relative to `$default_mount_root`. When several environments are combined, the default mount is their paths joined by `-` (`shared+app2/prod` → `shared-app2-prod`), so its better to specify something simpler like `mount=app2`. |
-| `mode=`   | `perm=`   | `0600`   | Octal mode of the file(s), e.g. `0644`.                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| `mode=`   | `perm=`   | `0400`   | Octal mode of the file(s), e.g. `0444` for docker-secrets style files. The default lets only the owner read, since an environment mount never syncs an edit back (see [Local file permissions](#local-file-permissions)).                                                                                                                                                                                                                                  |
 
 #### Additional notes
 
@@ -116,7 +116,7 @@ environments = [
 - A rotation touching several secrets is not atomic across files, so a reader can briefly see one updated and another not.
 - Secret names are written with any path characters (`/`, `.`, `..`) replaced by `_`, so a Vault-style name `app/db` lands at `app_db`. If this new name collides with another secret, it is skipped with a warning.
 - Any secret name longer than 255 bytes is skipped, as this is the maximum length of file names.
-- The directory is created `0700`, and automatically opened to `0750` / `0755` when `mode=` (which applies to the files) lets the group / other users read.
+- The directory is `0500`, opened to `0550` / `0555` when `mode=` (which applies to the files) lets the group / other users read. Periphery lifts its own write bit on it only while it adds or removes a file.
 - On shutdown the files are truncated in place with `clear=true` (the default).
 
 :::info
@@ -265,7 +265,7 @@ FUSE mode is not recommended to use with any container mounts due to node stabil
 
 ## Local file permissions
 
-By default, a tmpfs mount is readable only by its owner and root. The mount directory and every folder default get `0700`, while files get `0600`, with the write bits off on a read-only mount; an environment mount writes its file(s) `0600` unless `mode=` says otherwise. The owner is the Periphery user, or `uid=` / `gid=` when set on a mount. If a consuming application runs as a specific user, it's usually best to make that user the owner.
+By default, a mount is readable only by its owner and root, and carries no write bits unless it is writable. On a read-only tmpfs mount (the default), the mount directory and every folder without a `perm` set will get `0500` and files `0400`, while with `rw=true` they get `0700` and `0600`. The owner is the Periphery user, or `uid=` / `gid=` when set on a mount. If a consuming application runs as a specific user, it should usually be set as the `uid`.
 
 ```toml title="periphery.config.toml"
 filesystems = [
@@ -273,36 +273,9 @@ filesystems = [
 ]
 ```
 
-| You want                                                                                            | You need                                                                                                                                                                                             |
-| --------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| An application to read a mount                                                                      | `uid=` its user: the files and folders are then its own, and no other user's.                                                                                                                        |
-| Files owned by another uid (`uid=` other than Periphery's own user, or `gid=` a group it is not in) | Root or `CAP_CHOWN`, which the Periphery images have. Without them the sync fails with `Failed to set owner <uid>:<gid>` and retries with backoff rather than silently delivering as the wrong user. |
-| Several users to read the same files                                                                | One mount per user, each at its own `mount=` with its own `uid=`, or a FUSE mount with `allow=`. Tmpfs mounts ignore `allow=`, with a warning.                                                       |
-| Extra uids on a FUSE mount                                                                          | `allow=`, read-only unless marked `:rw` (`allow=1001:rw,1002`).                                                                                                                                      |
-
-<details>
-<summary>Modes set in Cicada</summary>
-
-- A `perm` set on a file or folder in Cicada applies to it as set, write bits off on a read-only mount. Inside a directory mount its group and other bits reach no other local user, since the mount directory lets in its owner alone.
-- A single-file mount (`path=` naming a file), and a file or folder bind mounted into a container on its own, are reached without passing the mount directory, so their own mode decides: `0600` (`0700` for a folder) without a `perm`, or the `perm` as set.
-- FUSE mounts show nodes with their `perm`, or `0755` / `0644` without one, but let in only the mount's `uid=` and `allow=` uids, whatever the mode (see [FUSE mounts](#fuse-mounts)).
-
-</details>
-
-<details>
-<summary>Mount root permissions</summary>
-
-- Periphery ensures `0700` on `default_mount_root` at startup, relaxing to `0711` (traversable but not listable) only when a mount grants access to another uid (`uid=`, or `allow=` of a FUSE mount).
-- An existing root keeps any execute bits it already has for group and others, since another Periphery sharing it may have opened traversal for its own consumers; only read and write are stripped.
-- When the root is owned by another user, the default is left as is, provided it stays writable.
-- `default_mount_root_perm`, `default_mount_root_user` and `default_mount_root_group` override owner and permissions. An explicit setting is always applied, failing startup when it cannot be.
-- Sharing one root between Periphery instances running as _different_ users is not supported, since the second cannot create entries in a `0700` / `0711` root.
-
-</details>
-
 ## Delivering to containers
 
-Since a tmpfs mount is just a directory, delivering secrets to a container is a plain bind mount.
+Since a tmpfs mount is just a directory, it can be delivered to a container through a bind mount.
 
 ```yaml title="compose.yaml"
 services:
@@ -312,14 +285,8 @@ services:
       - /run/cicada/app1/config.yaml:/etc/app/config.yaml:ro
 ```
 
-The container reads the file as its own user, so give the mount that uid with `uid=` unless the application runs as root (see [Local file permissions](#local-file-permissions)). Because the tmpfs survives Periphery restarts, the container's view of the file stays stable. The Periphery images ship a healthcheck that reports healthy once **every** configured mount has completed its first successful sync, so dependent containers gate startup with `depends_on: condition: service_healthy`. Outside a container, wait for the ready marker itself, `$default_mount_root/.cicada-ready` by default or the path set with `ready_marker`.
-
-Periphery itself runs fine as a container for everything but FUSE; see [Connect Devices](./setup/connect-devices.mdx) for the compose file.
-
-| Mount kind                                | Periphery runs as                                                                                                                                           |
-| ----------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Tmpfs, environment file, secret directory | A container with the host's mount root bound in (`/run/cicada:/run/cicada`), with no privileges since `/run` is already a tmpfs. Or the binary on the host. |
-| FUSE                                      | The [binary on the host](./setup/connect-devices.mdx#fuse-mounts) only.                                                                                     |
+- Because the tmpfs survives Periphery restarts, the container's view of the file stays stable.
+- The Periphery images ship a healthcheck that reports healthy once **every** configured mount has completed its first successful sync, so dependent containers gate startup with `depends_on: condition: service_healthy`.
 
 ## Syncing
 
@@ -339,11 +306,11 @@ sequenceDiagram
     Note over Core,Periphery: reconcile sync runs every sync interval (default 300s)
 ```
 
-Every sync diffs cheap change metadata (node timestamps, a fingerprint of the environments' secret material) and re-reads only contents that changed, so syncs don't flood the [audit log](./audit-logs.md). While the Core connection is down, mounts keep serving their last-synced contents, and Periphery reconnects with backoff (a full sync runs on every reconnect). See [Device connection](./setup/connect-devices.mdx#device-connection) for the connection model and other configuration options.
+While the Core connection is down, mounts keep serving their last-synced contents, and Periphery reconnects with backoff. When it reconnects, it immediately runs a full reconciliatory sync.
 
 ## Change hooks
 
-A mount keeps a file current, but the application reading it usually reads it once, at startup. Applications embedding the [loader](./application-loader.md) learn of changes themselves (`on_change`, `CICADA_EXIT_ON_CHANGE`). For everything else, Periphery runs a **change hook**: an action taken once the bytes of a mount actually changed on disk, so the application reloads or restarts into the new configuration. Hooks are declared like mounts, in `hooks` or the `CICADA_HOOKS` env var, one spec per hook.
+A mount keeps a file current, but the application reading it often needs a restart to pick up the new configuration. Applications embedding the [loader](./application-loader.md) are able to restart themselves using `CICADA_EXIT_ON_CHANGE`. For everything else, Periphery provides **change hooks**. These specify additional actions taken after Periphery finishes syncing changes, for example one to reload or restart the application. Hooks are declared similarly to mounts, in `hooks` or the `CICADA_HOOKS` env var.
 
 ```toml title="periphery.config.toml"
 hooks = [
