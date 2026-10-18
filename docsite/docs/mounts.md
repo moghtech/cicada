@@ -311,7 +311,7 @@ sequenceDiagram
 
 ## Change hooks
 
-A mount keeps a file current, but the application reading it often needs a restart to pick up the new configuration. Applications embedding the [loader](./application-loader.md) are able to restart themselves using `CICADA_EXIT_ON_CHANGE`. For everything else, Periphery provides **change hooks**. These specify additional actions taken after Periphery finishes syncing changes, for example to reload or restart the application. Hooks are declared similarly to mounts, in `hooks` or the `CICADA_HOOKS` env var.
+A mount keeps a file current, but the application reading it often needs some additional action taken in order for it to pick up the new configuration. Periphery provides **change hooks**. These specify additional actions taken after Periphery [finishes syncing changes](#when-hooks-run), for example to reload or restart the application. Hooks are declared similarly to mounts, in `hooks` or the `CICADA_HOOKS` env var.
 
 ```toml title="periphery.config.toml"
 hooks = [
@@ -326,7 +326,7 @@ hooks = [
   # Execute command on a bare host
   "nginx|exec=systemctl reload nginx",
   # A Periphery sidecar sharing the application PID namespace
-  "app|kill=HUP|comm=app",
+  "app|process=app|signal=HUP",
   # Roll a Kubernetes Deployment reading the Secret or volume
   "app/prod|rollout=deployment/app",
 ]
@@ -336,6 +336,10 @@ hooks = [
 # In environment variable, separate multiple hooks with ';'
 CICADA_HOOKS="app+prod|container=app; prometheus|http=http://prometheus:9090/-/reload"
 ```
+
+:::info
+Applications embedding the [loader](./application-loader.md) (like [Komodo](https://komo.do)) are able to handle this using `CICADA_EXIT_ON_CHANGE: true` paired with `restart: always`.
+:::
 
 ### Selecting the mounts
 
@@ -356,13 +360,13 @@ The mounts are then followed by `|`-separated `key=value` parameters in any orde
 
 #### Action parameters
 
-| Parameter                                               | Meaning                                                                                                                                                       |
-| ------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [`http=`](#http-send-an-http-request)                   | Send a request to a url, such as a reload endpoint or webhook.                                                                                                |
-| [`container=`](#container-restart-or-signal-containers) | Restart container(s) named or matched by label through the Docker API, or signal them with `signal=`.                                                         |
-| [`rollout=`](#rollout-restart-a-kubernetes-workload)    | Roll a Kubernetes Deployment, StatefulSet or DaemonSet, akin to `kubectl rollout restart`.                                                                    |
-| [`kill=`](#kill-a-signal-in-a-shared-pid-namespace)     | Signal a process in a PID namespace Periphery shares, named by `pid=`, `pidfile=` or `comm=`.                                                                 |
-| [`exec=`](#exec-run-a-command)                          | Execute a shell command. Only for Periphery installs that [run on the directly host](./setup/connect-devices.mdx#run-the-binary-directly), with no container. |
+| Parameter                                                         | Meaning                                                                                                                                                       |
+| ----------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [`http=`](#http-send-an-http-request)                             | Send a request to a url, such as a reload endpoint or webhook.                                                                                                |
+| [`container=`](#container-restart-or-signal-containers)           | Restart container(s) named or matched by label through the Docker API, or signal them with `signal=`.                                                         |
+| [`rollout=`](#rollout-restart-a-kubernetes-workload)              | Roll a Kubernetes Deployment, StatefulSet or DaemonSet, akin to `kubectl rollout restart`.                                                                    |
+| [`process=`](#process-signal-a-process-in-a-shared-pid-namespace) | Signal a process in a PID namespace Periphery shares, by command name, pid or pidfile.                                                                        |
+| [`exec=`](#exec-run-a-command)                                    | Execute a shell command. Only for Periphery installs that [run on the directly host](./setup/connect-devices.mdx#run-the-binary-directly), with no container. |
 
 #### Common parameters
 
@@ -519,7 +523,7 @@ services:
 
 ### `rollout=`: Restart a Kubernetes workload
 
-`rollout=<kind>/<name>` restarts a kubernetes workload (Deployment, StatefulSet or DaemonSet) the same way `kubectl rollout restart` does, directly through the cluster's API. The API is reached with the Periphery pod's own token, CA, and namespace unless the `kubernetes_*` config fields say otherwise. The associated periphery service account needs `patch` on the workload.
+`rollout=<kind>/<name>` restarts a kubernetes workload (Deployment, StatefulSet or DaemonSet) the same way `kubectl rollout restart` does, directly through the cluster's API. The API is reached with the Periphery pod's own token, CA, and namespace unless the `kubernetes_*` config fields say otherwise. The associated periphery service account needs `patch` on the workload. See [Kubernetes](./kubernetes.md) for a complete example.
 
 ```toml title="periphery.config.toml"
 hooks = [
@@ -533,19 +537,19 @@ hooks = [
 | `namespace=` | [`kubernetes_namespace`](./kubernetes.md#3-the-periphery-deployment), else the pod's own namespace | The namespace containing the workload.                  |
 | `timeout=`   | `10s`                                                                                              | For the patch request, a duration like the `http=` one. |
 
-### `kill=`: a signal in a shared PID namespace
+### `process=`: Signal a process in a shared PID namespace
 
-`kill=<signal>` (`HUP`, `USR1`, `TERM`, or a number) signals a process Periphery shares a PID namespace with: a Kubernetes pod with `shareProcessNamespace: true`, or a host install. Compose setups generally don't work with this method. The process is named by exactly one of `pid=`, `pidfile=` or `comm=`.
+`process=<target>|signal=<signal>` sends a signal (`HUP`, `USR1`, `TERM`, or a number) to a process Periphery shares a PID namespace with. This is possible for Periphery setups using a Kubernetes pod with `shareProcessNamespace: true`, or with a [containerless install](./setup/connect-devices.mdx#run-the-binary-directly). Compose setups generally don't work with this method. The target is named one of three ways:
 
-| Parameter  | How the target is found                                                                                                                                                                                                                                                                                                                                                                   |
-| ---------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `pid=`     | That pid, signaled as given.                                                                                                                                                                                                                                                                                                                                                              |
-| `pidfile=` | The file is read when the hook fires and its pid signaled as given; an unreadable file means the application is not running, and nothing is done. It must be a regular file (a symlink at its name is refused), and the process must run as the pidfile's owner or as a `uid=` of the hook's mounts, or it is not signaled: whoever can write the file can only name their own processes. |
-| `comm=`    | Every process with that command name whose parent is not named the same, so `comm=nginx` signals the master and not each worker. Signals go through a pidfd with a start-time check, so a pid recycled between the scan and the send is never hit.                                                                                                                                        |
+| Target           | Description                                                                                                                                                                                                                                         |
+| ---------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `nginx`          | Signals every process with this name, except those whose parent has the same name. So `process=nginx` signals the nginx master, but not its workers.                                                                                                |
+| `pid:1234`       | Signal a process with this PID.                                                                                                                                                                                                                     |
+| `pidfile:<path>` | Signal the process identified by a pid file. An unreadable file means the application is not running, and nothing is done. The signalled process must run as the pidfile's owner or as a `uid=` of the hook's mounts, otherwise it is not signaled. |
 
-- Periphery and its own children are never targets, and neither is PID 1: `pid=1` is refused, and a pidfile holding 1 (or Periphery's pid) is skipped with a warning.
-- Periphery needs the same uid as the process, or `CAP_KILL`.
-- A signal sent from inside the namespace to its PID 1 is ignored unless the process handles it (that even holds for `KILL`), so target something other than PID 1, or give the container `init: true`.
+- Both `pid:1` and Periphery's own PID are refused. A pidfile holding either is skipped with a warning.
+- Periphery needs the same uid as the process, or with `CAP_KILL`.
+- A command name may match PID 1. If this is the case, the application receiving the signal must explicitly handle it in order to have any effect. You can give containers `init: true` so the application is not PID 1.
 
 ### `exec=`: Run a command
 
@@ -574,11 +578,11 @@ The command is passed environment variables specific to the sync or event that t
 
 ### When hooks run
 
-A hook runs when a sync pass wrote different bytes to one of its mounts, or, for a FUSE mount, once what the mount serves moved, as the change events Core pushes tell. Changes are coalesced per hook, so an application with several mounts restarts once per change wave, and a failed run is retried unless a newer change arrived in the meantime.
+A hook runs when a there are changes to the data served through the mount. For **environment mounts**, this includes changes to any secret in the environment chain, including secrets which come from parent environments and external mappings. For **filesystem mounts**, both changes to the filesystem contents inline as well as rotations of any referenced secrets trigger a hook run. Any detected changes are coalesced per hook run with a debounce interval, so many changes made closely together won't trigger rapid fire hook runs. Failed hook runs are retried with backoff.
 
 ```mermaid
 flowchart LR
-    A["bytes changed on a mount"] --> B["debounce (1s default)"]
+    A["mount contents changed"] --> B["debounce (1s default)"]
     B -->|debounce loop, 5x max| B
     B --> C["run once"]
     C -->|ok| D["done"]
@@ -587,39 +591,6 @@ flowchart LR
     E -->|newer change| B
 ```
 
-| Mount kind                         | Runs when                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
-| ---------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Tmpfs                              | A sync changed its tree: files written, removed or moved. A permission-only change is not a change, nor is a writable mount's own edit.                                                                                                                                                                                                                                                                                                                                                                                                                     |
-| Environment file, secret directory | A sync changed the file(s).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
-| Kubernetes Secret or ConfigMap     | A sync wrote the object: keys added, changed or removed. A write the API applied but did not answer counts as well, so a hook may run once too often, never too rarely.                                                                                                                                                                                                                                                                                                                                                                                     |
-| FUSE (writes nothing)              | What the mount serves moved, as Core's change events tell: for a filesystem change (a restore from the archive included), any change for a whole-filesystem mount, and a change of the listing of its `path=` folder (a path, kind, mode, interpolation or update stamp below it) for one serving a folder; for an environment change, a change of its environments' fingerprint on an interpolated mount. A lookup that fails fires it rather than missing a change, and so does Core's catch-all event (below). Never on a reconnect or a **Force sync**. |
-
-On a mount's first sync after Periphery starts, a hook runs only when the target already held different, non-empty contents. With the default `clear=true` option, the shutdown cleared every file, so the refill on the next start is not a change. A Periphery restart or upgrade never restarts the applications. A Kubernetes Secret is left in place instead, so a restart finds it holding the current values and runs nothing, and finds a change made while Periphery was down as a secret directory would.
-
-<details>
-<summary>Restarts with `clear=false`, debounce and retries, Core's catch-all event, and shutdown</summary>
-
-**First sync after startup**
-
-- With `clear=false` the contents survived, and differing ones mean a change happened while Periphery was down, which the application has not seen, so the hook fires.
-- A sync pass that fails part way keeps what it already changed, so the next successful pass reports it, and a first sync retried after such a failure does not count its own earlier writes as contents the target held.
-
-**On changes**
-
-- After the first change, the hook waits `hook_debounce_ms` (`CICADA_HOOK_DEBOUNCE_MS`, default `1000`) for the other mounts it selects to catch up, restarting the wait with every further change and giving up waiting after five times that, then runs once.
-- A hook never runs concurrently with itself. A change arriving during a hook run waits for that run to finish, then triggers the hook again.
-- A failed run is retried with backoff unless a newer change arrived in the meantime.
-- A run is cut off at a bound above its own timeout, and a `container=` run at the bound of each of its requests (one restart per container a label matches).
-
-**Core's catch-all event type**
-
-- These events reach a device only when a write grants or revokes one of the filesystems or environments its mounts declare: a policy write, or an environment or filesystem create, rename, reparent or restore that moves a group's [implied access](./access-control.md#implied-access). A write that leaves what the device's mounts are served unchanged does not trigger it.
-- When a database error keeps Core from telling what a write changed, Core logs a warning and sends the catch-all anyway, to the device in question for a policy write and to every device for a node write, so every FUSE hook fires.
-- Core does not exclude the originating device from its events, so a hook on a writable FUSE mount fires on the application's own writes, and Periphery warns about that at startup.
-
-**Shutdown and logging**
-
-- On shutdown, Periphery drops every wave still waiting and every retry still scheduled: the mounts are clearing their contents, and restarting an application into cleared secrets would help no one. A run already in flight gets five seconds to finish, then is abandoned with a warning.
-- Every run is logged as `[HOOK]`, and traced as a `HookRun` span when tracing is configured.
-
-</details>
+- On a mount's first sync after Periphery starts, a hook runs only when the target already held different, non-empty contents.
+- With the default `clear=true` option, the shutdown cleared every file. The refill on the next start is not considered a change and no hook runs.
+- A Kubernetes Secret is left in place instead, so a restart finds it holding the current values and no hook runs.
