@@ -4,8 +4,7 @@ This guide deploys with Docker Compose, but Cicada Core can also run as a standa
 
 ## Deploy with Docker Compose
 
-Cicada Core is a single container backed by [Postgres](https://www.postgresql.org/). The example compose file includes the database.
-To use your own database instead, see [Database](./advanced.mdx#database).
+Cicada Core is a single container backed by [Postgres](https://www.postgresql.org/). The example compose file includes the database. To use your own database instead, see [Database](./advanced.mdx#database).
 
 1. Copy `cicada/core.compose.yaml` to your host. The file contents are also available below.
 
@@ -42,10 +41,81 @@ import RemoteCodeFile from "@site/src/components/RemoteCodeFile";
 />
 ```
 
+## Deploy on a Kubernetes cluster
+
+This example runs Cicada Core as a Deployment with one replica alongside a Service and an Ingress. Cicada Core does not support any high availability configurations at this time, hence the single replica. The container runs as the non-root user `65532`, which needs to own the keys volume.
+
+:::note
+This example does not cover deploying the Postgres instance, which can be provided by a managed service or operator. Its URI goes in the `cicada-database` cluster Secret.
+:::
+
+```yaml title="core.yaml"
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cicada-core
+  namespace: cicada
+spec:
+  replicas: 1
+  strategy: { type: Recreate }
+  selector:
+    matchLabels: { app: cicada-core }
+  template:
+    metadata:
+      labels: { app: cicada-core }
+    spec:
+      securityContext: { fsGroup: 65532 }
+      containers:
+        - name: ccore
+          image: ghcr.io/moghtech/cicada-core:0
+          ports: [{ containerPort: 9220 }]
+          env:
+            - { name: CICADA_HOST, value: https://cicada.example.com }
+            # In-cluster clients signing their requests reach Core at the Service too.
+            - {
+                name: CICADA_EXTRA_HOSTS,
+                value: http://cicada-core.cicada.svc:9220,
+              }
+            - name: CICADA_DATABASE_URI
+              valueFrom: { secretKeyRef: { name: cicada-database, key: uri } }
+            - { name: CICADA_LOCAL_AUTH, value: "true" }
+          livenessProbe:
+            exec: { command: ["ccore", "--health"] }
+            periodSeconds: 10
+          volumeMounts:
+            - { name: keys, mountPath: /config/keys }
+      volumes:
+        - name: keys
+          persistentVolumeClaim: { claimName: cicada-keys }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: cicada-core
+  namespace: cicada
+spec:
+  selector: { app: cicada-core }
+  ports: [{ port: 9220, targetPort: 9220 }]
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: cicada-keys
+  namespace: cicada
+spec:
+  accessModes: [ReadWriteOnce]
+  resources: { requests: { storage: 1Gi } }
+```
+
+#### Additional notes
+
+- An Ingress terminates TLS for `CICADA_HOST`. The ingress controller's pods are on the cluster's private ranges, so are [trusted by default](./setup/advanced.mdx#client-ip-and-trusted-proxies).
+- Pods inside the cluster can use the Service address as their `CICADA_CORE_ADDRESS`, [since it is in `CICADA_EXTRA_HOSTS`](./advanced.mdx#client-ip-and-trusted-proxies).
+- All configuration options take `CICADA_*` variables, including `*_FILE` forms for values mounted from Secrets.
+
 ## Configuration
 
-Core and Periphery read configuration from environment variables and config files, with environment variables taking priority.
-Every file option has a `CICADA_*` equivalent (`host` becomes `CICADA_HOST`, `database.uri` becomes `CICADA_DATABASE_URI`).
+Core and Periphery read configuration from environment variables and config files, with environment variables taking priority. Every config file option has a `CICADA_*` equivalent (`host` becomes `CICADA_HOST`, `database.uri` becomes `CICADA_DATABASE_URI`). Additionally, every environment variable also has a `_FILE` form, which take paths: `CICADA_DATABASE_PASSWORD_FILE=/run/secrets/db_password`.
 
 | Variable                      | Meaning                                                                                                                                                                            | Default          |
 | ----------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------- |
@@ -55,21 +125,10 @@ Every file option has a `CICADA_*` equivalent (`host` becomes `CICADA_HOST`, `da
 | `CICADA_EXTEND_CONFIG_ARRAYS` | How several config files combine: arrays are extended.                                                                                                                             | `true`           |
 | `CICADA_CONFIG_DEBUG`         | Core only. Prints which config files and variables load, to debug config loading. Does not print values for security. Periphery prints the same with `CICADA_LOGGING_LEVEL=debug`. | `false`          |
 
-- Every environment variable also has a `_FILE` form. You can set it to the path of a file holding its value: `CICADA_DATABASE_PASSWORD_FILE=/run/secrets/db_password`.
-- An empty environment variable ("") counts as unset, whatever the option's type. A config file's value will load underneath.
+- An empty environment variable ("") counts as unset. A config file's value will load underneath.
 - List options take a comma separated variable (`CICADA_OIDC_ALLOWED_GROUPS="admins, developers"`), with each entry trimmed and blank ones dropped. The one exception is Periphery's [mount and hook specs](../mounts.md), which are separated by `;` instead, as the specs themselves may contain commas.
 - Some variables also have a second name (`CICADA_CONFIG_PATH` for `CICADA_CONFIG_PATHS`, `CICADA_GITHUB_OAUTH_ID` for `CICADA_GITHUB_OAUTH_CLIENT_ID`).
 - A `.env` file in the working directory is also loaded.
-
-<details>
-<summary>Parsing rules, startup errors, and name collisions</summary>
-
-- A `_FILE` that can't be read stops the start, naming the variable and the path.
-- Only Core's `CICADA_CONFIG_PATHS` takes blank as a value: no config file, rather than its default `/config`.
-- Numbers and booleans are read trimmed, booleans in any case (`TRUE`), and variable names in any case (`cicada_host`). A value an option can't take stops the start with an error naming the variable and the option, never the value.
-- With both names of a variable set (either one in its `_FILE` form too), the full name is used and the other ignored with a warning at startup naming both, unless the full name is set but blank.
-
-</details>
 
 ### General options
 
@@ -84,7 +143,7 @@ bind_ip = "[::]"
 | Option    | Variable         | Default  | Meaning                                                                                                                                                                                           |
 | --------- | ---------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `title`   | `CICADA_TITLE`   | `Cicada` | The deployment's name: the UI's browser page title, also returned by `GetCoreInfo`                                                                                                                |
-| `port`    | `CICADA_PORT`    | `9220`   | The port Core serves on, plain HTTP or [HTTPS](./advanced.mdx#https). The image's health check (`ccore --health`) probes the configured port, read from the environment.                                        |
+| `port`    | `CICADA_PORT`    | `9220`   | The port Core serves on, plain HTTP or [HTTPS](./advanced.mdx#https). The image's health check (`ccore --health`) probes the configured port, read from the environment.                          |
 | `bind_ip` | `CICADA_BIND_IP` | `[::]`   | The address Core binds to. The default takes IPv4 and IPv6 connections on every interface. A host with IPv6 disabled needs `0.0.0.0`, and `127.0.0.1` keeps Core reachable only from its own host |
 
 For more configuration options, see [Authentication](./authentication.mdx) and [Advanced Setup](./advanced.mdx).
@@ -116,7 +175,7 @@ The init admin user is only created on a startup with no users in the database. 
 
 ## Next steps
 
-1. **Create a filesystem and secrets.** Define your [config files](../filesystems.md) and [secrets](../environments.md) in the UI. Everything stored is [encrypted at rest](../encryption.md) under a named key. The **Local** key is created on first startup.
+1. **Create a filesystem and secrets.** Define your [config files](../filesystems.md) and [secrets](../environments.md) in the UI. Everything stored is [encrypted at rest](../encryption.md) under a named key. The **Local** key is [created on first startup](../encryption.md#the-first-key).
 2. **Connect a device.** Set up the Periphery agent and mount files, as described in [Connect Devices](./connect-devices.mdx).
 3. **Choose where your keys live.** The Local key sits on the Core host's disk. You can also create a [Memory key](../encryption.md#memory-keys) (re-entered after every restart), or use an [external KMS](../encryption.md#key-providers). You can rotate all data to a new key using a [bulk move](../encryption.md#rotation).
 
