@@ -9,7 +9,7 @@
 //! joined with `+`, eg. `app+prod`), absolute mountpoints, paths
 //! relative to `default_mount_root`, or `*` for every mount. Exactly
 //! one action follows: `container=` ([super::docker]), `http=`
-//! ([super::http]), `exec=` ([super::exec]), `kill=`
+//! ([super::http]), `exec=` ([super::exec]), `process=`
 //! ([super::signal]) or `rollout=` ([super::rollout]), each with its
 //! own parameters, plus the common `debounce=` and `retries=`.
 
@@ -107,15 +107,15 @@ pub(super) type TestAction = std::sync::Arc<
 >;
 
 const ACTION_KEYS: [&str; 5] =
-  ["container", "http", "exec", "kill", "rollout"];
+  ["container", "http", "exec", "process", "rollout"];
 
 /// Every key a hook spec takes: the actions, their parameters (see
 /// [ActionSpec::params_hint]) and the common ones.
-const SPEC_KEYS: [&str; 24] = [
+const SPEC_KEYS: [&str; 21] = [
   "container",
   "http",
   "exec",
-  "kill",
+  "process",
   "rollout",
   "namespace",
   "signal",
@@ -131,9 +131,6 @@ const SPEC_KEYS: [&str; 24] = [
   "insecure",
   "ca",
   "unix",
-  "pid",
-  "pidfile",
-  "comm",
   "debounce",
   "retries",
 ];
@@ -233,7 +230,7 @@ impl ActionSpec {
         "exec= hooks take timeout=, debounce=, retries="
       }
       ActionSpec::Kill(_) => {
-        "kill= hooks take pid=, pidfile=, comm=, debounce=, retries="
+        "process= hooks take signal=, debounce=, retries="
       }
       ActionSpec::Rollout(_) => {
         "rollout= hooks take namespace=, timeout=, debounce=, retries="
@@ -391,7 +388,7 @@ impl Hook {
     let key = match actions.as_slice() {
       [] => {
         return Err(anyhow!(
-          "No action in hook spec | one of container=, http=, exec=, kill= or rollout= is required"
+          "No action in hook spec | one of container=, http=, exec=, process= or rollout= is required"
         ));
       }
       [key] => *key,
@@ -421,7 +418,7 @@ impl Hook {
       "exec" => {
         ActionSpec::Exec(ExecAction::parse(target, &mut params)?)
       }
-      "kill" => {
+      "process" => {
         ActionSpec::Kill(KillAction::parse(target, &mut params)?)
       }
       "rollout" => ActionSpec::Rollout(RolloutAction::parse(
@@ -481,7 +478,9 @@ fn target_hint(key: &str) -> &'static str {
     "rollout" => {
       "give it the workload to restart, eg. rollout=deployment/app"
     }
-    _ => "give it the signal to send, eg. kill=HUP",
+    _ => {
+      "give it a command name, pid:<pid> or pidfile:<path>, eg. process=nginx"
+    }
   }
 }
 
@@ -679,7 +678,7 @@ mod tests {
     );
     assert!(err("app|container=").contains("Empty container="));
     assert!(err(" , |exec=true").contains("No mounts"));
-    assert!(err("app|kill=HUP").contains("target"));
+    assert!(err("app|process=nginx").contains("signal"));
     assert!(err("app|exec=sh -c 'unterminated").contains("exec="));
     assert!(err("app|exec=''").contains("exec="));
     assert!(parse("app|http=https://u:p@x/|bearer=t").is_err());
@@ -824,7 +823,7 @@ mod tests {
       action.argv
     );
 
-    let kill = parse("app|kill=usr1|comm=nginx").unwrap();
+    let kill = parse("app|process=nginx|signal=usr1").unwrap();
     let ActionSpec::Kill(action) = &kill.action else {
       panic!("{:?}", kill.action);
     };
@@ -833,7 +832,9 @@ mod tests {
     assert_eq!(action.target, KillTarget::Comm("nginx".into()));
     assert_eq!(kill.action.describe(), "kill -SIGUSR1 comm nginx");
     let ActionSpec::Kill(action) =
-      parse("app|kill=15|pidfile=/run/app.pid").unwrap().action
+      parse("app|process=pidfile:/run/app.pid|signal=15")
+        .unwrap()
+        .action
     else {
       unreachable!();
     };
@@ -843,22 +844,30 @@ mod tests {
       KillTarget::PidFile(PathBuf::from("/run/app.pid"))
     );
     let ActionSpec::Kill(action) =
-      parse("app|kill=SIGTERM|pid=4242").unwrap().action
+      parse("app|process=pid:4242|signal=SIGTERM").unwrap().action
     else {
       unreachable!();
     };
     assert_eq!(action.target, KillTarget::Pid(4242));
-    assert!(parse("app|kill=HUP|pid=1|comm=x").is_err());
-    assert!(parse("app|kill=HUP|pid=0").is_err());
-    // The namespace's init: never stopped by a config change.
-    assert!(parse("app|kill=HUP|pid=1").is_err());
-    assert!(parse("app|kill=HUP|pid=abc").is_err());
+    // The signal is required: nothing to fall back on.
     assert!(
-      parse(&format!("app|kill=HUP|pid={}", std::process::id()))
-        .is_err()
+      format!("{:#}", parse("app|process=nginx").unwrap_err())
+        .contains("signal=")
     );
-    assert!(parse("app|kill=99|pid=4242").is_err());
-    assert!(parse("app|kill=HUP|comm=").is_err());
+    assert!(parse("app|process=pid:0|signal=HUP").is_err());
+    // The namespace's init: never stopped by a config change.
+    assert!(parse("app|process=pid:1|signal=HUP").is_err());
+    assert!(parse("app|process=pid:abc|signal=HUP").is_err());
+    assert!(
+      parse(&format!(
+        "app|process=pid:{}|signal=HUP",
+        std::process::id()
+      ))
+      .is_err()
+    );
+    assert!(parse("app|process=pid:4242|signal=99").is_err());
+    assert!(parse("app|process=pidfile:|signal=HUP").is_err());
+    assert!(parse("app|process=|signal=HUP").is_err());
 
     // Unknown and invalid common params warn but parse.
     let lenient =
@@ -1003,8 +1012,10 @@ mod tests {
     }
     // Known parameters are shown as before.
     assert_eq!(
-      hook_label("app|kill=HUP|pidfile=/run/app.pid|retries=2"),
-      "app|kill=HUP|pidfile=/run/app.pid|retries=2"
+      hook_label(
+        "app|process=pidfile:/run/app.pid|signal=HUP|retries=2"
+      ),
+      "app|process=pidfile:/run/app.pid|signal=HUP|retries=2"
     );
   }
 

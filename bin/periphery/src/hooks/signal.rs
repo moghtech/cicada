@@ -1,7 +1,7 @@
-//! The `kill=` action: a signal to a process periphery shares a PID
-//! namespace with (a Kubernetes pod with `shareProcessNamespace`, a
-//! compose service with `pid: "service:app"`), found by pid, pid
-//! file, or command name. Also the signal names the docker action
+//! The `process=` action: a signal (`signal=`) to a process
+//! periphery shares a PID namespace with (a Kubernetes pod with
+//! `shareProcessNamespace`, or the host), found by command name,
+//! pid (`pid:`) or pid file (`pidfile:`). Also the signal names the docker action
 //! accepts.
 //!
 //! Signals go through a pidfd (`pidfd_open` + `pidfd_send_signal`),
@@ -120,67 +120,66 @@ impl fmt::Display for KillTarget {
 }
 
 impl KillAction {
+  /// `process=<target>|signal=<signal>`: the target a command name
+  /// (`nginx`), `pid:<pid>` or `pidfile:<path>`, the signal
+  /// required, there being no restart to fall back on.
   pub(super) fn parse(
     target: &str,
     params: &mut HookParams<'_>,
   ) -> anyhow::Result<KillAction> {
-    let signal = parse_signal(target)?;
-    let pid = params.one("pid");
-    let pidfile = params.one("pidfile");
-    let comm = params.one("comm");
-    let target = match (pid, pidfile, comm) {
-      (Some(pid), None, None) => {
-        let pid = pid
-          .trim()
-          .parse::<i32>()
-          .map_err(|e| anyhow!("Invalid pid={pid} | {e}"))?;
-        if pid <= 1 {
-          return Err(anyhow!(
-            "Invalid pid={pid} | expected a pid above 1, PID 1 being the namespace's init"
-          ));
-        }
-        if pid == std::process::id() as i32 {
-          return Err(anyhow!(
-            "Invalid pid={pid} | that is periphery itself"
-          ));
-        }
-        KillTarget::Pid(pid)
-      }
-      (None, Some(path), None) => {
-        KillTarget::PidFile(PathBuf::from(path.trim()))
-      }
-      (None, None, Some(comm)) => {
-        let comm = comm.trim();
-        if comm.is_empty() {
-          return Err(anyhow!(
-            "Empty comm= | give it the command name, eg. comm=nginx"
-          ));
-        }
-        let comm = if comm.len() > COMM_LEN {
-          let mut end = COMM_LEN;
-          while !comm.is_char_boundary(end) {
-            end -= 1;
-          }
-          warn!(
-            "Hook spec parameter comm={comm} is longer than the {COMM_LEN} bytes the kernel keeps | matching {:?}",
-            &comm[..end]
-          );
-          &comm[..end]
-        } else {
-          comm
-        };
-        KillTarget::Comm(comm.to_string())
-      }
-      (None, None, None) => {
+    let signal = match params.one("signal") {
+      Some(signal) => parse_signal(signal.trim())?,
+      None => {
         return Err(anyhow!(
-          "No target for kill= | one of pid=, pidfile= or comm= is required"
+          "No signal for process= | add signal=, eg. signal=HUP"
         ));
       }
-      _ => {
+    };
+    let target = target.trim();
+    let target = if let Some(pid) = target.strip_prefix("pid:") {
+      let pid = pid.trim();
+      let pid = pid
+        .parse::<i32>()
+        .map_err(|e| anyhow!("Invalid process=pid:{pid} | {e}"))?;
+      if pid <= 1 {
         return Err(anyhow!(
-          "More than one target for kill= | use one of pid=, pidfile= or comm="
+          "Invalid process=pid:{pid} | expected a pid above 1, PID 1 being the namespace's init"
         ));
       }
+      if pid == std::process::id() as i32 {
+        return Err(anyhow!(
+          "Invalid process=pid:{pid} | that is periphery itself"
+        ));
+      }
+      KillTarget::Pid(pid)
+    } else if let Some(path) = target.strip_prefix("pidfile:") {
+      let path = path.trim();
+      if path.is_empty() {
+        return Err(anyhow!(
+          "Empty process=pidfile: | give it the path of the pid file"
+        ));
+      }
+      KillTarget::PidFile(PathBuf::from(path))
+    } else {
+      if target.is_empty() {
+        return Err(anyhow!(
+          "Empty process= | give it a command name, pid:<pid> or pidfile:<path>"
+        ));
+      }
+      let comm = if target.len() > COMM_LEN {
+        let mut end = COMM_LEN;
+        while !target.is_char_boundary(end) {
+          end -= 1;
+        }
+        warn!(
+          "Hook spec target process={target} is longer than the {COMM_LEN} bytes the kernel keeps | matching {:?}",
+          &target[..end]
+        );
+        &target[..end]
+      } else {
+        target
+      };
+      KillTarget::Comm(comm.to_string())
     };
     Ok(KillAction { signal, target })
   }
@@ -352,9 +351,9 @@ pub(super) fn select_outermost(
 
 /// What [send] checks of the process it pinned before signaling it.
 enum Check {
-  /// Nothing: a `pid=` the operator configured.
+  /// Nothing: a `pid:` the operator configured.
   None,
-  /// It is still the process a scan found (a `comm=` match): same
+  /// It is still the process a scan found (a command-name match): same
   /// command name and start time.
   Same(Proc),
   /// It runs as one of these users (see [may_signal]): a pidfile

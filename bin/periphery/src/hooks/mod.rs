@@ -77,7 +77,7 @@ pub struct MountRef {
   pub environments: Vec<String>,
   pub rw: bool,
   /// The user the mount is configured for (`uid=`), if any: the
-  /// application reading it runs as that user, so a `kill=` hook
+  /// application reading it runs as that user, so a `process=` hook
   /// may signal its processes (see [signal]).
   pub uid: Option<u32>,
 }

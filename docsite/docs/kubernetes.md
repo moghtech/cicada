@@ -441,12 +441,12 @@ spec:
 
 ## Periphery as a sidecar, and the loader
 
-An application that reads files rather than Secrets can get them from a Periphery sidecar writing to a tmpfs the two share: an `emptyDir` in memory, so the secrets touch no disk. The sidecar runs as a native init container with `restartPolicy: Always`, so the application starts only once every mount has completed its first sync, and a `kill=` hook signals it on changes.
+An application that reads files rather than Secrets can get them from a Periphery sidecar writing to a tmpfs the two share: an `emptyDir` in memory, so the secrets touch no disk. The sidecar runs as a native init container with `restartPolicy: Always`, so the application starts only once every mount has completed its first sync, and a `process=` hook signals it on changes.
 
 ```yaml title="app-with-sidecar.yaml"
 spec:
   serviceAccountName: cicada-periphery
-  shareProcessNamespace: true # lets the kill= hook reach the app's process
+  shareProcessNamespace: true # lets the process= hook reach the app's process
   initContainers:
     - name: cperiphery
       image: ghcr.io/moghtech/cicada-periphery:0
@@ -463,7 +463,7 @@ spec:
         - name: CICADA_FILESYSTEMS
           value: "app-config|env=app/prod|uid=1000" # /run/cicada/app-config/config.yaml
         - name: CICADA_HOOKS
-          value: "*|kill=HUP|comm=app"
+          value: "*|process=app|signal=HUP"
       startupProbe:
         exec: { command: ["test", "-f", "/run/cperiphery/ready"] }
         periodSeconds: 1
@@ -496,7 +496,7 @@ spec:
 ```
 
 - An `emptyDir` with `medium: Memory` is a tmpfs, which Periphery uses as it is, without privileges. `uid=` gives the files to the application's user, see [Local file permissions](./mounts.md#local-file-permissions).
-- The hooks are the usual ones: `kill=` in the shared PID namespace, `http=` against a reload endpoint of the app, or none when the app re-reads its files. A rollout of the Deployment recreates the sidecar with it, which does not loop (see [`rollout=`](./mounts.md#rollout-restart-a-kubernetes-workload)).
+- The hooks are the usual ones: `process=` in the shared PID namespace, `http=` against a reload endpoint of the app, or none when the app re-reads its files. A rollout of the Deployment recreates the sidecar with it, which does not loop (see [`rollout=`](./mounts.md#rollout-restart-a-kubernetes-workload)).
 - Each pod is a device of its own, deleted after its window like a Periphery Deployment's.
 
 An application that embeds the [loader](./application-loader.md) needs neither: it onboards with the same projected token, loads files and environments straight into memory, and either reloads through its change callbacks or exits on a change and lets the kubelet restart it.

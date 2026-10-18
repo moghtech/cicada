@@ -438,15 +438,16 @@ pub struct PeripheryConfig {
   ///   environment minus every `CICADA_*` variable, plus
   ///   `CICADA_HOOK_MOUNTS`, `CICADA_HOOK_MOUNTPOINTS`,
   ///   `CICADA_HOOK_ENVIRONMENTS` and `CICADA_HOOK_TRIGGER`.
-  /// - `kill=<signal>`: a signal (`HUP`, `USR1`, `TERM`, or a
-  ///   number) to a process periphery shares a PID namespace with,
-  ///   named by one of `pid=`, `pidfile=` (read when the hook
-  ///   fires) or `comm=` (every process with that command name
-  ///   whose parent is not named the same, so a master and not its
-  ///   workers). PID 1 is never a target. A `pidfile=` must be a
-  ///   regular file (a symlink at its name is refused), and the
-  ///   process it names must run as the pidfile's owner or as a
-  ///   `uid=` of the hook's mounts, or it is not signaled.
+  /// - `process=<target>` with `signal=` (`HUP`, `USR1`, `TERM`, or
+  ///   a number): a signal to a process periphery shares a PID
+  ///   namespace with, the target a command name (every process
+  ///   with that name whose parent is not named the same, so a
+  ///   master and not its workers), `pid:<pid>` or `pidfile:<path>`
+  ///   (read when the hook fires). PID 1 is never a target. A pid
+  ///   file must be a regular file (a symlink at its name is
+  ///   refused), and the process it names must run as the file's
+  ///   owner or as a `uid=` of the hook's mounts, or it is not
+  ///   signaled.
   ///
   /// Common parameters: `debounce=` (a duration: `500ms`, `2s`,
   /// `1m`; a bare number is seconds) overrides `hook_debounce_ms`
@@ -481,7 +482,7 @@ pub struct PeripheryConfig {
   ///   "prometheus|http=http://prometheus:9090/-/reload",  # a reload endpoint
   ///   "app|http=file:/etc/cicada/portainer-webhook.url",  # a webhook whose token is in its path (a Portainer stack redeploy)
   ///   "nginx|exec=systemctl reload nginx",                # on a bare host
-  ///   "app|kill=HUP|comm=app",                            # a sidecar sharing the PID namespace
+  ///   "app|process=app|signal=HUP",                       # a sidecar sharing the PID namespace
   ///   "app/prod|rollout=deployment/app",                  # roll the Deployment reading the Secret or volume
   /// ]
   /// ```
@@ -983,12 +984,12 @@ mod tests {
       sanitize_hook_spec("app|http= file:/run/secrets/webhook.url "),
       "app|http=file:/run/secrets/webhook.url"
     );
-    // Nothing else is touched: the body, docker, exec and kill
+    // Nothing else is touched: the body, container, exec and process
     // specs, parameters without a value, a spec without an action.
     for spec in [
       "app|container=app|signal=HUP|timeout=5",
       "*|exec=systemctl reload nginx",
-      "app|kill=HUP|comm=nginx|bogus",
+      "app|process=nginx|signal=HUP|bogus",
       "app|http=http://host/path|body={\"a\":\"{{now}}\"}|method=PATCH",
       "app",
       "http://host/x",
