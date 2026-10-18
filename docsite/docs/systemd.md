@@ -10,22 +10,24 @@ flowchart LR
   F --> S
 ```
 
+## Systemd service examples
+
 Each example below pairs a Terraform snippet for the Cicada side, plus the Periphery config and the unit file for the application. They all share one some common pieces:
 
-| Piece             | What it does                                                                                                                                                                                  |
-| ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Environment       | Holds the secrets, with a parent for anything shared across hosts and a child per host or site.                                                                                               |
-| Filesystem        | Holds the configuration files as [templates](./templates.md), referencing the secrets by name.                                                                                                |
-| Groups            | The onboarding key's groups name the filesystem and the device's environment. This gives devices read grants to these resources through [implied access](./access-control.md#implied-access). |
-| Mount             | Delivers the files to the configured path, owned by its user through `uid=`. [Environment mounts](./mounts.md#environment-file-mounts) can be consumed using `EnvironmentFile=`.              |
-| Hook              | Reloads or restarts the unit through [`exec=`](./mounts.md#exec-run-a-command), or signals the process with [`process=`](./mounts.md#process-signal-a-process-in-a-shared-pid-namespace).     |
-| `[Unit]` ordering | `Wants=cperiphery.service` and `After=cperiphery.service`, so the application starts after Periphery reports its first sync complete.                                                         |
+| Piece                            | What it does                                                                                                                                                                                  |
+| -------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [Environment](./environments.md) | Holds the secrets, with a parent for anything shared across hosts and a child per host or site.                                                                                               |
+| [Filesystem](./filesystems.md)   | Holds the configuration files as [templates](./templates.md), referencing the secrets by name.                                                                                                |
+| [Groups](./access-control.md)    | The onboarding key's groups name the filesystem and the device's environment. This gives devices read grants to these resources through [implied access](./access-control.md#implied-access). |
+| [Mount](./mounts.md)             | Delivers the files to the configured path, owned by its user through `uid=`. [Environment mounts](./mounts.md#environment-file-mounts) can be consumed using `EnvironmentFile=`.              |
+| [Hook](./mounts.md#change-hooks) | Reloads or restarts the unit through [`exec=`](./mounts.md#exec-run-a-command), or signals the process with [`process=`](./mounts.md#process-signal-a-process-in-a-shared-pid-namespace).     |
+| `[Unit]` ordering                | Adds `Wants=cperiphery.service` and `After=cperiphery.service` to service files, so the application waits for Periphery to complete its first sync.                                           |
 
 :::info
-The Periphery unit itself, including ready marker configuration and the `ExecStartPost=` healthcheck, is available on under [Connect devices](./setup/connect-devices.mdx#systemd-service). Everything here assumes it is already set up and that `default_mount_root` is left at `/run/cicada`.
+The Periphery systemd unit itself, including ready marker configuration and the `ExecStartPost=` healthcheck, is available on under [Connect devices](./setup/connect-devices.mdx#systemd-service). Everything here assumes it is already installed.
 :::
 
-## WireGuard
+### WireGuard
 
 A WireGuard configuration configuration includes the interface's private key and the peers' preshared keys in `wg0.conf`. The example keeps the preshared keys in a parent environment so they end up on all hosts, plus per-gateway child environments containing the private keys.
 
@@ -123,7 +125,7 @@ wg show wg0          # Show the interface up with the peers from Cicada
 - `wg syncconf` only applies changes to the `[Interface]` key, the listen port, and the peers. Auto applying changed `Address`, `MTU`, `DNS`, or `PostUp` requires a full restart hook: `exec=systemctl restart wg-quick@wg0`.
 - The `[Peer]` sections can also vary per gateway, either by moving `wg0.conf` into folders on the filesystem (mounted with `path=gw1`), or by [templating](./templates.md) the peers section and adding more secrets in the child environment.
 
-## Vector
+### Vector
 
 Many log aggregators like [Vector](https://vector.dev) work by tailing `journald` and `/var/log` on the host, and are thus often deployed outside of a container using systemd.
 
@@ -224,12 +226,14 @@ systemctl enable --now cperiphery vector
 journalctl -u vector -f    # See "Reloaded config" after each change in Cicada
 ```
 
-- A broken configuration is refused by Vector on reload, and the previous one stays active. Vector logs the error, and the next change in Cicada triggers another attempt.
-- Several hosts share the one filesystem and environment here. A host-specific label or sink belongs in a child environment per host, mounted with `env=logging/log-host-1` and read through a group of the same name on that host's onboarding key.
+#### Additional notes
 
-## Nomad and Consul
+- A broken configuration is refused by Vector on reload, opting to keep the previous one active instead. Vector logs the error, and the next change in Cicada (to fix the files) will trigger another attempt.
+- Several hosts share the one filesystem and environment in this setup. A host-specific label or sink belongs in a child environment per host, mounted with `env=logging/log-host-1`. Make sure the device also gets a group to access to this environment.
 
-Nomad clients run on the host to drive tasks, often with Consul agents running alongside them. Their configuration carries a gossip encryption key, agent tokens, and TLS material.
+### Nomad and Consul
+
+Nomad clients run directly on the host to drive tasks, often with Consul agents running alongside them. Their configuration carries a gossip encryption key, agent tokens, and TLS material.
 
 One filesystem can hold both Nomad and Consul configuration in their own folders, with each mounted over their canonical host directories (`/etc/nomad.d`, `/etc/consul.d`) with `remote=` and `local=`. An [exec change hook](./mounts.md#exec-run-a-command) per mountpoint runs the corresponding reload command for each.
 
@@ -313,7 +317,7 @@ resource "cicada_onboarding_key" "nomad_clients" {
 }
 ```
 
-The HCL files use `"..."` and `{ }` but never `[[...]]`, so the default `[[Brackets]]` [interpolation mode](./templates.md#interpolation-modes) is safe. Consul runs as the `consul` user and needs a restart for a new gossip key or agent token. Nomad runs as root, and a restart of the client leaves its tasks running. They are reattached when the agent is back.
+The HCL files use `"..."` and `{ }` but never `[[...]]`, so the default `[[Brackets]]` [interpolation mode](./templates.md#interpolation-modes) is safe. Consul runs as the `consul` user and needs a restart for a new gossip key or agent token. Nomad runs as root, and a restart of the client leaves its tasks running (they are reattached when the agent comes back online).
 
 ```toml title="/etc/cicada/periphery.config.toml"
 core_address = "https://cicada.example.com"
@@ -332,7 +336,7 @@ hooks = [
 ]
 ```
 
-Both packaged units get the same drop-in, and Nomad additionally waits for Consul.
+Both service's systemd units get the cperiphery service dependency. Nomad additionally waits for Consul.
 
 ```ini title="/etc/systemd/system/consul.service.d/cicada.conf"
 [Unit]
@@ -346,15 +350,19 @@ Wants=cperiphery.service consul.service
 After=cperiphery.service consul.service
 ```
 
+Then reload and enable the services.
+
 ```bash
 systemctl daemon-reload
 systemctl enable --now cperiphery consul nomad
-consul members              # the agent joined with the key from Cicada
-nomad node status -self     # the client is ready
+consul members              # Show the agent joined with the key from Cicada
+nomad node status -self     # Show the client is ready
 ```
 
-- A rotated `NOMAD_CONSUL_TOKEN` changes only `/etc/nomad.d/nomad.hcl`, so only the Nomad hook runs. A rotated `CONSUL_GOSSIP_KEY` restarts Consul, and the tasks on the node keep running since Nomad is not restarted.
-- Consul's `data_dir` and Nomad's `data_dir` are outside the mounts, so a Periphery restart (which clears the tmpfs and refills it) never touches the agents' state. Both agents keep running on their in-memory configuration until the files are back.
-- Server nodes get an onboarding key of their own. They hold the same gossip key, with a management token in place of the client tokens in a sibling environment such as `hashistack/dc1-servers`, and a separate filesystem folder with `server { enabled = true }`.
+#### Additional notes
 
-See [Filesystem mounts](./mounts.md#filesystem-mounts), [Change hooks](./mounts.md#change-hooks), and [Templates](./templates.md) for more information.
+- A rotated `NOMAD_CONSUL_TOKEN` changes only `/etc/nomad.d/nomad.hcl`, so only the Nomad hook runs. Likewise, a rotated `CONSUL_GOSSIP_KEY` only restarts Consul.
+- Consul's `data_dir` and Nomad's `data_dir` are outside the mounts. Cicada is only used to provide the configuration files.
+- Server nodes hold the same gossip key, but need another child environment `hashistack/dc1-servers` holding a management token in place of the client tokens. They also need a separate filesystem folder with `server { enabled = true }`.
+
+See [Filesystem mounts](./mounts.md#filesystem-mounts), [Templates](./templates.md), and [Change hooks](./mounts.md#change-hooks) for more information.
