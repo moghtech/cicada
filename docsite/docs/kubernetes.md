@@ -41,6 +41,10 @@ kubectl get --raw /openid/v1/jwks > cluster-jwks.json                 # Get the 
 
 #### Terraform example
 
+:::warning
+Secret values end up in Terraform state, so [protect it accordingly](https://developer.hashicorp.com/terraform/language/manage-sensitive-data).
+:::
+
 ```hcl title="main.tf"
 # Trusts tokens issued by the cluster.
 # The tokens are validated using the cluster jkws.
