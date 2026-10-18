@@ -1073,10 +1073,11 @@ mod tests {
   /// The url of `http=file:` is read from the file each run: inside
   /// a mount, it is a Cicada filesystem's content, which its
   /// writers (or, rw, the mount's local user) set. Local
-  /// credentials (bearer=, header=) or a local API (unix=) must not
-  /// go wherever they point: refused at parse.
+  /// credentials (bearer=, header=) or a local API (unix=) then go
+  /// wherever they point, which the operator chose by sourcing the
+  /// url there: parsed, with a startup warning, not refused.
   #[test]
-  fn url_files_in_mounts_take_no_local_credentials() {
+  fn url_files_in_mounts_take_local_credentials() {
     let mountpoints = [PathBuf::from("/srv/ops")];
     let ctx = ParseContext {
       mountpoints: &mountpoints,
@@ -1092,12 +1093,10 @@ mod tests {
         "unix=/var/run/docker.sock",
       ] {
         let spec = format!("app|http=file:{url_file}|{local}");
-        let err = format!("{:#}", parse(&spec).unwrap_err());
-        assert!(err.contains("inside"), "{spec}: {err}");
-        assert!(!err.contains("secret-key"), "{err}");
+        assert!(parse(&spec).is_ok(), "{spec}");
       }
       // The url alone (a Slack or Portainer webhook managed in
-      // Cicada) is fine, with a body too.
+      // Cicada) is the common case, with a body too.
       assert!(
         parse(&format!(
           "app|http=file:{url_file}|body={{{{mounts}}}}"

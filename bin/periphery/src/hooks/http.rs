@@ -51,7 +51,8 @@ pub struct HttpAction {
   pub timeout: Duration,
   /// `insecure=true`: no TLS verification.
   pub insecure: bool,
-  /// `unix=`: send over this unix socket instead of TCP.
+  /// `unix=`: send over this unix socket instead of TCP, `http=`
+  /// then being the request path (see [check_target]).
   pub unix: Option<PathBuf>,
   client: Client,
 }
@@ -173,8 +174,9 @@ fn in_a_mount(path: &Path, ctx: &ParseContext<'_>) -> bool {
   inside(path) || resolved.is_some_and(|path| inside(&path))
 }
 
-/// The `http=` target: the url itself, or `file:<path>`, a file
-/// holding it that is read each time the hook fires. A webhook
+/// The `http=` target: the url itself (over `unix=`, the request
+/// path), or `file:<path>`, a file holding it that is read each
+/// time the hook fires. A webhook
 /// whose token is part of its path (Slack, Discord, a Portainer
 /// stack webhook) belongs in a file: logs, errors and the
 /// `HookRun` span then show the file's path, never the url, while
@@ -192,15 +194,38 @@ impl UrlSource {
   async fn resolve(
     &self,
     authorization: bool,
+    unix: bool,
   ) -> anyhow::Result<Url> {
     match self {
       UrlSource::Literal(url) => Ok(url.clone()),
       UrlSource::File(path) => {
         let contents = read_trimmed(path).await?;
-        check_file_url(path, &contents, authorization)
+        check_file_url(path, &contents, authorization, unix)
       }
     }
   }
+}
+
+/// The host a `unix=` hook's url is given: the client ignores it,
+/// the socket being the destination, and [HttpAction::describe]
+/// leaves it out again.
+const UNIX_HOST: &str = "unix";
+
+/// [check_url], or, over a unix socket (`unix`), the request path
+/// alone: a target holding no scheme (`/-/reload`, the leading `/`
+/// optional) is put on [UNIX_HOST]. A full url still passes, its
+/// host ignored.
+fn check_target(
+  target: &str,
+  authorization: bool,
+  unix: bool,
+) -> anyhow::Result<Url> {
+  if unix && !target.contains("://") {
+    let path = target.strip_prefix('/').unwrap_or(target);
+    return Url::parse(&format!("http://{UNIX_HOST}/{path}"))
+      .map_err(|e| anyhow!("{e}"));
+  }
+  check_url(target, authorization)
 }
 
 /// A url, checked: it parses, its scheme is http or https, and it
@@ -231,6 +256,7 @@ fn check_file_url(
   path: &Path,
   contents: &str,
   authorization: bool,
+  unix: bool,
 ) -> anyhow::Result<Url> {
   if contents.is_empty() {
     return Err(anyhow!(
@@ -238,18 +264,20 @@ fn check_file_url(
       path.display()
     ));
   }
-  check_url(contents, authorization).map_err(|e| {
+  check_target(contents, authorization, unix).map_err(|e| {
     anyhow!("Invalid url in http=file:{} | {e}", path.display())
   })
 }
 
 impl HttpAction {
   /// Parses an `http=` action. A url file inside a mount (see
-  /// [in_a_mount]) takes no `bearer=`, `header=` or `unix=`: its
-  /// url is Cicada content, so whoever may write it would choose
-  /// where the device's local credentials go (a pod's service
-  /// account token, say), or which local API path a unix socket
-  /// hook calls.
+  /// [in_a_mount]) holds Cicada content, so whoever may write it
+  /// chooses the url the hook calls: next to `bearer=`, `header=`
+  /// or `unix=`, where the device's local credentials go (a pod's
+  /// service account token, say), or which local API path a unix
+  /// socket hook calls. The operator chose to source the url
+  /// there, as from any file others may write, so that only warns
+  /// at startup.
   pub(super) fn parse(
     target: &str,
     params: &mut HookParams<'_>,
@@ -303,34 +331,37 @@ impl HttpAction {
       ));
     }
     let authorization = bearer.is_some() || has_authorization;
+    let unix =
+      params.one("unix").map(|unix| PathBuf::from(unix.trim()));
     if let Some(path) = &url_file {
       let local = [
         ("bearer=", bearer.is_some()),
         ("header=", !headers.is_empty()),
-        ("unix=", params.has("unix")),
+        ("unix=", unix.is_some()),
       ]
       .into_iter()
       .filter_map(|(key, set)| set.then_some(key))
       .collect::<Vec<_>>();
       if !local.is_empty() && in_a_mount(path, ctx) {
-        return Err(anyhow!(
-          "http=file:{} is inside a mount, so its url is a Cicada filesystem's content: refusing to send {} along to it | keep the url file outside the mounts and the mount root, or drop {}",
+        warn!(
+          "[HOOK] The url file http=file:{} is inside a mount, so whoever may write that Cicada filesystem chooses the url the hook calls with {} | fine when they are trusted with it, as with a bearer= file in the same mount",
           path.display(),
-          local.join(" / "),
-          local.join(" and ")
-        ));
+          local.join(" / ")
+        );
       }
     }
     let url = match url_file {
       // Errors carry the url with its credentials and query
       // redacted: the refusal is logged.
       None => UrlSource::Literal(
-        check_url(target, authorization).map_err(|e| {
-          anyhow!(
-            "Invalid http= url {:?} | {e}",
-            redact_url_credentials(target)
-          )
-        })?,
+        check_target(target, authorization, unix.is_some()).map_err(
+          |e| {
+            anyhow!(
+              "Invalid http= url {:?} | {e}",
+              redact_url_credentials(target)
+            )
+          },
+        )?,
       ),
       Some(path) => {
         // Read now too, so a bad url fails at startup. A file not
@@ -340,7 +371,12 @@ impl HttpAction {
         // the file holds a url.
         match read_value_file(&path) {
           Ok(contents) if !contents.trim().is_empty() => {
-            check_file_url(&path, contents.trim(), authorization)?;
+            check_file_url(
+              &path,
+              contents.trim(),
+              authorization,
+              unix.is_some(),
+            )?;
           }
           Ok(_) => warn!(
             "[HOOK] The url file http=file:{} is empty | the hook fails until it holds a url",
@@ -373,9 +409,6 @@ impl HttpAction {
     let timeout = params.duration("timeout", DEFAULT_TIMEOUT);
     let insecure = params.bool("insecure", false);
     let ca = params.one("ca").map(|ca| PathBuf::from(ca.trim()));
-    let unix =
-      params.one("unix").map(|unix| PathBuf::from(unix.trim()));
-
     let mut builder = Client::builder()
       .timeout(timeout)
       .connect_timeout(timeout.min(CONNECT_TIMEOUT))
@@ -422,7 +455,17 @@ impl HttpAction {
     let url = match &self.url {
       // The same redaction as the hook's label (a serialized url
       // percent-encodes its credentials' delimiters).
-      UrlSource::Literal(url) => redact_url_credentials(url.as_str()),
+      UrlSource::Literal(url) => {
+        let url = redact_url_credentials(url.as_str());
+        // A unix socket hook's path, as the spec gave it.
+        match self.unix.is_some() {
+          true => url
+            .strip_prefix(&format!("http://{UNIX_HOST}"))
+            .map(str::to_string)
+            .unwrap_or(url),
+          false => url,
+        }
+      }
       UrlSource::File(path) => format!("file:{}", path.display()),
     };
     let mut description = format!("{} {url}", self.method);
@@ -438,7 +481,8 @@ impl HttpAction {
   pub async fn run(&self, change: &HookChange) -> anyhow::Result<()> {
     let authorization = self.bearer.is_some()
       || self.headers.iter().any(|(name, _)| *name == AUTHORIZATION);
-    let url = self.url.resolve(authorization).await?;
+    let url =
+      self.url.resolve(authorization, self.unix.is_some()).await?;
     let mut request = self.client.request(self.method.clone(), url);
     for (name, source) in &self.headers {
       request = request.header(name.clone(), source.resolve().await?);
@@ -939,16 +983,33 @@ mod tests {
   async fn over_a_unix_socket() {
     let dir = crate::test_util::temp_root("hook-unix");
     let socket = dir.join("hook.sock");
-    let mut requests = serve_unix(&socket, vec![(200, "")]).await;
-    let hook = action(
-      "http://app/-/reload",
-      &format!("unix={}", socket.display()),
-    );
+    let unix = format!("unix={}", socket.display());
+    let mut requests =
+      serve_unix(&socket, vec![(200, ""), (200, ""), (200, "")])
+        .await;
+    // The target is the request path, with or without its `/`.
+    let hook = action("/-/reload", &unix);
     assert_eq!(
       hook.describe(),
-      format!("POST http://app/-/reload via {}", socket.display())
+      format!("POST /-/reload via {}", socket.display())
     );
     hook.run(&change()).await.unwrap();
+    assert_eq!(requests.recv().await.unwrap().path, "/-/reload");
+    action("-/reload?from=cicada", &unix)
+      .run(&change())
+      .await
+      .unwrap();
+    assert_eq!(
+      requests.recv().await.unwrap().path,
+      "/-/reload?from=cicada"
+    );
+    // A url file holds the path too.
+    let file = dir.join("hook.path");
+    std::fs::write(&file, "/-/reload\n").unwrap();
+    action(&format!("file:{}", file.display()), &unix)
+      .run(&change())
+      .await
+      .unwrap();
     assert_eq!(requests.recv().await.unwrap().path, "/-/reload");
     std::fs::remove_dir_all(&dir).unwrap();
   }
