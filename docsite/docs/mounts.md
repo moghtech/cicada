@@ -27,7 +27,7 @@ If the application reading the files runs as a non-root user, make sure to set a
 
 ## Common spec parameters
 
-A spec starts with **the source to mount**. For filesystems, this is just the filesystem name. For environments, multiple can also be [combined](./environments.md#combining-environments) with `+` (eg. `shared+app/prod`). The source is then followed by `|`-separated `key=value` parameters in any order. Parameters with fixed choices (eg. `kind=tmpfs`, `transport=HTTP`) match case-insensitively.
+A mount spec begins with **the source to mount**. For filesystems, this is just the filesystem name. For environments, multiple can also be [combined](./environments.md#combining-environments) with `+` (eg. `shared+app/prod`). The source is then followed by `|`-separated `key=value` parameters in any order. Parameters with fixed choices (eg. `kind=tmpfs`, `transport=HTTP`) match case-insensitively.
 
 The following parameters are the same on an environment and a filesystem mount. Each variant also has addition parameters, listed under [Environment mounts](#environment-mounts) and [Filesystem mounts](#filesystem-mounts).
 
@@ -275,7 +275,7 @@ filesystems = [
 
 ## Delivering to containers
 
-Since a tmpfs mount is just a directory, it can be delivered to a container through a bind mount.
+Mounts on `tmpfs` are just files in a directory, and can be delivered to containers through bind mounts.
 
 ```yaml title="compose.yaml"
 services:
@@ -290,7 +290,7 @@ services:
 
 ## Syncing
 
-Periphery holds a realtime websocket to Core, so a sync runs the moment something changes. Changes generally land on any consumers within a second. The `sync` interval is a reconcile safety net on top, running a full sync _at least_ that often to cover anything missed by pushes. A [FUSE mount](#fuse-mounts) is the exception: it reads from Cicada live over the API and so never has to sync.
+Periphery holds a realtime websocket to Core to trigger a sync the moment something changes. Changes generally land on any consumers within a second. The `sync` interval is a reconcile safety net on top, running a full sync _at least_ that often to cover anything missed by pushes. A [FUSE mount](#fuse-mounts) is the exception: it reads from Cicada live over the API and so never has to sync.
 
 ```mermaid
 sequenceDiagram
@@ -306,27 +306,277 @@ sequenceDiagram
     Note over Core,Periphery: reconcile sync runs every sync interval (default 300s)
 ```
 
-While the Core connection is down, mounts keep serving their last-synced contents, and Periphery reconnects with backoff. When it reconnects, it immediately runs a full reconciliatory sync.
+- While the Core connection is down, mounts keep serving their last-synced contents, and Periphery reconnects with backoff.
+- On connection, Periphery always runs a full reconciliatory sync.
 
 ## Change hooks
 
-A mount keeps a file current, but the application reading it often needs a restart to pick up the new configuration. Applications embedding the [loader](./application-loader.md) are able to restart themselves using `CICADA_EXIT_ON_CHANGE`. For everything else, Periphery provides **change hooks**. These specify additional actions taken after Periphery finishes syncing changes, for example one to reload or restart the application. Hooks are declared similarly to mounts, in `hooks` or the `CICADA_HOOKS` env var.
+A mount keeps a file current, but the application reading it often needs a restart to pick up the new configuration. Applications embedding the [loader](./application-loader.md) are able to restart themselves using `CICADA_EXIT_ON_CHANGE`. For everything else, Periphery provides **change hooks**. These specify additional actions taken after Periphery finishes syncing changes, for example to reload or restart the application. Hooks are declared similarly to mounts, in `hooks` or the `CICADA_HOOKS` env var.
 
 ```toml title="periphery.config.toml"
 hooks = [
-  "app+prod|docker=app",                              # restart the container 'app' when the app+prod env file changes
-  "app+prod,app-config|docker=app|signal=HUP",        # send it SIGHUP instead, once per change wave over both mounts
-  "*|docker=label:cicada.reload=true|signal=HUP",     # every container carrying that label, on any change
-  "prometheus|http=http://prometheus:9090/-/reload",  # a reload endpoint
-  "nginx|exec=systemctl reload nginx",                # on a bare host
-  "app|kill=HUP|comm=app",                            # a sidecar sharing the PID namespace
-  "app/prod|rollout=deployment/app",                  # roll the Deployment reading the Secret or volume
+  # Restart the container 'app' when the app+prod env file changes
+  "app+prod|docker=app",
+  # Send SIGHUP instead, once per change wave over both mounts
+  "app+prod,app-config|docker=app|signal=HUP",
+  # Target every container carrying that label
+  "*|docker=label:cicada.reload=true|signal=HUP",
+  # Call an http reload endpoint
+  "prometheus|http=http://prometheus:9090/-/reload",
+  # Execute command on a bare host
+  "nginx|exec=systemctl reload nginx",
+  # A Periphery sidecar sharing the application PID namespace
+  "app|kill=HUP|comm=app",
+  # Roll a Kubernetes Deployment reading the Secret or volume
+  "app/prod|rollout=deployment/app",
 ]
 ```
 
 ```bash
+# In environment variable, separate multiple hooks with ';'
 CICADA_HOOKS="app+prod|docker=app; prometheus|http=http://prometheus:9090/-/reload"
 ```
+
+### Selecting the mounts
+
+A hook spec begins by selecting the **mounts** it applies to, using `,` to select multiple.
+
+| Selector                       | Matches                                                                                                                              |
+| ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------ |
+| `app1`                         | The filesystem mount named `app1`.                                                                                                   |
+| `app+prod`                     | The environment mount merging `app` and `prod`, its environments joined with `+`. A single environment is just its path, `app/prod`. |
+| `/custom/app2`                 | The mount at that absolute mountpoint.                                                                                               |
+| `netbird/config.yaml`          | A path relative to `default_mount_root`, including single files.                                                                     |
+| `*`                            | Every mount.                                                                                                                         |
+| `app1, app+prod, /custom/app2` | Any of the three. The kinds mix freely and spaces around entries are ignored.                                                        |
+
+### Hook spec parameters
+
+The mounts are then followed by `|`-separated `key=value` parameters in any order. Exactly one of them is the **action** to run on change, and each action's section below lists the parameters specific to it.
+
+#### Action parameters
+
+| Parameter                                            | Meaning                                                                                               |
+| ---------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
+| [`docker=`](#docker-restart-or-signal-containers)    | Restart container(s) named or matched by label through the Docker API, or signal them with `signal=`. |
+| [`http=`](#http-send-an-http-request)                | Send a request to a url, such as a reload endpoint or webhook.                                        |
+| [`exec=`](#exec-a-command)                           | Run a command line, for what the other actions do not cover.                                          |
+| [`kill=`](#kill-a-signal-in-a-shared-pid-namespace)  | Signal a process in a PID namespace Periphery shares, named by `pid=`, `pidfile=` or `comm=`.         |
+| [`rollout=`](#rollout-restart-a-kubernetes-workload) | Roll a Kubernetes Deployment, StatefulSet or DaemonSet with `kubectl rollout restart`                 |
+
+#### Common parameters
+
+| Parameter   | Default                        | Meaning                                                                                                                                                                                                                                                                                                                                 |
+| ----------- | ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `debounce=` | `hook_debounce_ms` (`1000` ms) | How long after a change the hook waits for further changes before running, so an application with several mounts restarts once per change wave. Capped at five times this value under constant churn. A duration: `500ms`, `2s`, `1m`; a bare number is seconds (`debounce=2` is two seconds, unlike `hook_debounce_ms`). At most `1h`. |
+| `retries=`  | `3`                            | How often a failed run is retried, with backoff (1s, 2s, 4s, ...). A newer change cancels the retries and runs afresh.                                                                                                                                                                                                                  |
+
+### `docker=`: Restart or signal container(s)
+
+`docker=` restarts the container(s) through the Docker Engine API. You can specify a container by name with `docker=<container-name>`, or match by container label: `docker=label:<key>=<value>`. The API is reached at `docker_host` (`CICADA_DOCKER_HOST`, same syntax as `DOCKER_HOST`), or the spec's own `host=`.
+
+```toml title="periphery.config.toml"
+hooks = [
+  # Restart the container 'app' when the app+prod env file changes
+  "app+prod|docker=app",
+  # Send SIGHUP instead, once per change wave over both mounts
+  "app+prod,app-config|docker=app|signal=HUP",
+  # Target every container carrying that label
+  "*|docker=label:cicada.reload=true|signal=HUP",
+]
+```
+
+#### Additional parameters
+
+| Parameter         | Default                                                                          | Meaning                                                                                                                                                                                                                                                    |
+| ----------------- | -------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `signal=`         | none (restart)                                                                   | Send this signal instead of restarting (`docker kill -s`), for applications that can reload through signals: `signal=HUP`.                                                                                                                                 |
+| `timeout=` / `t=` | the container's own stop timeout (compose's `stop_grace_period`, 10s when unset) | How long a restart waits for the container to stop before killing it. Whole seconds: `45`, `45s`, `2m`.                                                                                                                                                    |
+| `all=`            | `false`                                                                          | Let a label match stopped containers too, which a restart starts.                                                                                                                                                                                          |
+| `host=`           | `docker_host` (`unix:///var/run/docker.sock`)                                    | Where the Docker API is, in `DOCKER_HOST` syntax. The daemon takes no credentials, so any in a `tcp://` or `http(s)://` host are dropped with a warning (a proxy asking for Basic authentication is not supported), and the startup config log hides them. |
+
+#### Reach the Docker API
+
+By default, Periphery reaches the Docker API over the socket and needs a bind mount: `/var/run/docker.sock:/var/run/docker.sock`.
+
+```yaml title="compose.yaml"
+services:
+  cicada-periphery:
+    image: ghcr.io/moghtech/cicada-periphery:0
+    init: true
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    environment:
+      CICADA_HOOKS: "app+prod|docker=app"
+```
+
+Alternatively, you can use a socket proxy like [tecnativa/docker-socket-proxy](https://github.com/Tecnativa/docker-socket-proxy):
+
+```yaml title="compose.yaml"
+services:
+  docker-socket-proxy:
+    image: tecnativa/docker-socket-proxy
+    environment:
+      POST: 1
+      ALLOW_RESTARTS: 1
+      CONTAINERS: 1 # Only required when using `label:` container selector
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+  cicada-periphery:
+    image: ghcr.io/moghtech/cicada-periphery:0
+    init: true
+    environment:
+      CICADA_DOCKER_HOST: tcp://docker-socket-proxy:2375
+      CICADA_HOOKS: "app+prod|docker=app"
+```
+
+#### Additional notes
+
+- Compose's `env_file:` is only read when the container is _created_. A container restart never picks up a changed env file. Instead, bind mount files into the container and have the application read them directly (a `.env` loader, `*_FILE` variables with a [secret directory](#secret-directory-mounts)).
+- A signal reaches the container's PID 1. Applications running as PID 1 must intentionally listen for and and handle the signal, which most application frameworks do not intrinsically handle. With `init: true` on the container, [`tini`](https://github.com/krallin/tini) is given PID 1 instead of the application, which handles the signals using default signal handling behavior. `HUP` then terminates an application without a handler, and the restart policy on the container brings it back.
+
+### `http=`: Send an http request
+
+`http=<url>` sends an http request whenever mounted contents change. For example, it can be used with prometheus' and alertmanager's `/-/reload` API to load the new configuration without restarting the process. Pass `http=file:<path>` to [load the url from a file](#webhook-urls-holding-a-token).
+
+```toml title="periphery.config.toml"
+hooks = [
+  # Call an http reload endpoint
+  "prometheus|http=http://prometheus:9090/-/reload",
+]
+```
+
+| Parameter       | Default | Meaning                                                                                                                                       |
+| --------------- | ------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| `method=`       | `POST`  | The request method.                                                                                                                           |
+| `header=`       | none    | `header=Name: value`. Can specify multiple times. Accepts `file:<path>` for `value`.                                                          |
+| `bearer=`       | none    | An `Authorization: Bearer` header. Accepts `file:<path>`.                                                                                     |
+| `body=`         | none    | The request body, with placeholders for what changed. See [The request body](#the-request-body).                                              |
+| `content_type=` | none    | The `Content-Type` header.                                                                                                                    |
+| `timeout=`      | `10s`   | A timeout for the request. Accepts a duration: `500ms`, `10s`, `1m`.                                                                          |
+| `insecure=`     | `false` | Skip TLS verification.                                                                                                                        |
+| `ca=`           | none    | A PEM bundle of extra root certificates to trust.                                                                                             |
+| `unix=`         | none    | Send over this unix socket instead of TCP. The `http=` parameter becomes just the request path. See [Call a unix socket](#call-a-unix-socket) |
+
+#### The request body
+
+`body=` is sent with these placeholder variables replaced with references to what changed to trigger the sync. The request receiver, such as a notification webhook, can use these values to know what change lead to the hook being triggered. `exec=` commands also get the same placeholder variables through environment variables (`CICADA_HOOK_*`).
+
+| Placeholder        | Value                                                                                                                                                                                              | Example                                     |
+| ------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------- |
+| `{{mounts}}`       | The changed mounts' names, comma separated, with the earliest changed mount listed first. A filesystem mount is named by its filesystem, an environment mount by its environments joined with `+`. | `app+prod,fs1`                              |
+| `{{mountpoints}}`  | Their mountpoints, given in the same order as above.                                                                                                                                               | `/run/cicada/app-prod/.env,/run/cicada/fs1` |
+| `{{environments}}` | Every environment the mounts use, deduped, in order.                                                                                                                                               | `app,prod`                                  |
+| `{{trigger}}`      | `sync` after a sync pass wrote different bytes, `event` for a FUSE mount.                                                                                                                          | `sync`                                      |
+| `{{now}}`          | When the request is sent, RFC 3339 in UTC up to seconds.                                                                                                                                           | `2026-10-17T12:34:56Z`                      |
+
+#### Example request body
+
+```toml title="periphery.config.toml"
+hooks = [
+  'app+prod,fs1|http=https://hooks.example.com/reload|content_type=application/json|body={"mounts":"{{mounts}}","mountpoints":"{{mountpoints}}","environments":"{{environments}}","trigger":"{{trigger}}","at":"{{now}}"}',
+]
+```
+
+```json title="Example request body"
+{
+  "mounts": "app+prod,fs1",
+  "mountpoints": "/run/cicada/app-prod/.env,/run/cicada/fs1",
+  "environments": "app,prod",
+  "trigger": "sync",
+  "at": "2026-10-17T12:34:56Z"
+}
+```
+
+#### Call a unix socket
+
+`unix=<path>` sends the request over a unix socket instead of TCP. The `http=` parameter is then the request path alone.
+
+Most admin APIs are reached over TCP with a plain `http=` url. `unix=` is for the ones that only listen over sockets, or for an API kept off TCP on purpose, where the socket's permissions do the authentication. The socket has to be available in Periphery's filesystem when running as a container, make sure to mount it.
+
+#### Webhook urls holding a token
+
+A url or other credential passed inline within a hook spec is logged verbatim. Such a url belongs in a file, given as `file:<path>`. The parameters `header=`, `bearer=`, and `http=` itself all support `file:<path>` syntax.
+
+You can keep the url or other value in a Cicada environment and mount it as a [secret directory](#secret-directory-mounts):
+
+```toml title="periphery.config.toml"
+environments = ["hooks|kind=dir"] # Provides /run/cicada/hooks/SLACK_WEBHOOK_URL
+hooks = [
+  'app+prod|http=file:/run/cicada/hooks/SLACK_WEBHOOK_URL|content_type=application/json|body={"text":"{{mounts}} changed"}',
+]
+```
+
+- The value is read from the file each time the hook fires, so any rotations are picked up.
+- A file that is missing or empty at startup only warns, since it may be a secret one of Periphery's own mounts.
+
+:::warning
+Whoever can write the url file chooses where the request goes. Keep in mind that a url sourced through Cicada is controlled by that environment's writers.
+
+- When combined with `bearer=` or `header=`, the url also receives those credentials. Anyone who controls the url file can exfiltrate them.
+- With `unix=`, the file writers control the API path called on the socket. Depending on the socket, this can give significant capabilities.
+
+For these reasons, Periphery logs a warning at startup when a url file inside a mount is combined with any of `bearer=`, `header=`, or `unix=`.
+:::
+
+### `exec=`: a command
+
+`exec=<command line>` runs the command, split like a shell would (quotes and escapes honored) but without one, so nothing is expanded, and kills its whole process group (a shell's children included) when it has not exited after `timeout=` (default `60s`, a duration like the `http=` one). It covers what the other actions do not: `systemctl reload nginx` on a bare host, `docker compose up -d app` where a container must be recreated.
+
+| The command gets           | Value                                                                                        |
+| -------------------------- | -------------------------------------------------------------------------------------------- |
+| `CICADA_HOOK_MOUNTS`       | The changed mounts' names, comma separated.                                                  |
+| `CICADA_HOOK_MOUNTPOINTS`  | Their mountpoints.                                                                           |
+| `CICADA_HOOK_ENVIRONMENTS` | Every environment they use.                                                                  |
+| `CICADA_HOOK_TRIGGER`      | `sync`, or `event` for a FUSE mount.                                                         |
+| Everything else            | Periphery's environment minus every `CICADA_*` variable (Periphery's own can hold its keys). |
+
+- Its output is logged, and a non-zero exit is retried.
+- The command line itself and the command's output are logged verbatim, so keep credentials out of them: a token belongs in a file the command reads, not in an argument.
+- The Periphery images carry no docker or kubectl CLI, so `exec=` is for a Periphery on the host or in a custom image.
+- Run a Periphery container with `init: true`, as the compose file does.
+
+<details>
+<summary>Background processes, and why `init: true`</summary>
+
+- The run ends when the command exits: a process it starts in the background (`app &`) is not waited for, nor killed, and what it writes to the inherited output is drained and dropped. Such a process still shares the hook's process group and output pipes, which end with Periphery, so a long-lived one should detach properly (`setsid`, output redirected to a file) or, better, be run by a service manager the hook tells to restart it.
+- A process the command leaves behind passes to the container's PID 1 once the command exits, and the init reaps it when it ends, where Periphery as PID 1 would leave it a zombie.
+
+</details>
+
+### `kill=`: a signal in a shared PID namespace
+
+`kill=<signal>` (`HUP`, `USR1`, `TERM`, or a number) signals a process Periphery shares a PID namespace with: a Kubernetes pod with `shareProcessNamespace: true` (where the pause container is PID 1, so the application is not), or a compose service with `pid: "service:app"`. The process is named by exactly one of `pid=`, `pidfile=` or `comm=`.
+
+| Parameter  | How the target is found                                                                                                                                                                                                                                                                                                                                                                   |
+| ---------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `pid=`     | That pid, signaled as given.                                                                                                                                                                                                                                                                                                                                                              |
+| `pidfile=` | The file is read when the hook fires and its pid signaled as given; an unreadable file means the application is not running, and nothing is done. It must be a regular file (a symlink at its name is refused), and the process must run as the pidfile's owner or as a `uid=` of the hook's mounts, or it is not signaled: whoever can write the file can only name their own processes. |
+| `comm=`    | Every process with that command name whose parent is not named the same, so `comm=nginx` signals the master and not each worker. Signals go through a pidfd with a start-time check, so a pid recycled between the scan and the send is never hit.                                                                                                                                        |
+
+- Periphery and its own children are never targets, and neither is PID 1: `pid=1` is refused, and a pidfile holding 1 (or Periphery's pid) is skipped with a warning.
+- Periphery needs the same uid as the process, or `CAP_KILL`.
+- A signal sent from inside the namespace to its PID 1 is ignored unless the process handles it (that even holds for `KILL`), so target something other than PID 1, or give the container `init: true`.
+
+### `rollout=`: Restart a Kubernetes workload
+
+`rollout=<kind>/<name>` restarts a Deployment, StatefulSet or DaemonSet the way `kubectl rollout restart` does, through the cluster's API: a patch stamping the pod template's `kubectl.kubernetes.io/restartedAt` annotation, on which the workload rolls its pods into the new contents. A bare name is a deployment. The API is reached as the Kubernetes mounts reach it (see the [Periphery Deployment](./kubernetes.md#3-the-periphery-deployment)), with the pod's own token, CA and namespace unless the `kubernetes_*` config fields say otherwise, and the service account needs `patch` on the workload.
+
+```toml title="periphery.config.toml"
+hooks = [
+  "app/prod|rollout=deployment/app",                # the Deployment reading the Secret or volume, in the pod's namespace
+  "app/prod|rollout=statefulset/db|namespace=data", # one elsewhere
+]
+```
+
+| Parameter    | Default                                                                                  | Meaning                                                 |
+| ------------ | ---------------------------------------------------------------------------------------- | ------------------------------------------------------- |
+| `namespace=` | [`kubernetes_namespace`](./kubernetes.md#3-the-periphery-deployment), else the pod's own | Where the workload is.                                  |
+| `timeout=`   | `10s`                                                                                    | For the patch request, a duration like the `http=` one. |
+
+- A `2xx` is done; a `409`, `408` or `429`, a `5xx`, a connection failure and a timeout are retried; any other refusal (a workload that does not exist, a permission the service account lacks) is logged and not retried.
+- A paused Deployment and a workload with `updateStrategy: OnDelete` take the patch and roll nothing, as `kubectl` warns.
+- A sidecar Periphery is recreated by the rollout it triggered, which does not loop: its fresh mounts hold nothing yet, and the [first-sync rule](#when-hooks-run) keeps it quiet. A Periphery syncing a Secret the workload reads is not part of the workload, and runs on.
 
 ### When hooks run
 
@@ -379,199 +629,3 @@ On a mount's first sync after Periphery starts, a hook runs only when the target
 - Every run is logged as `[HOOK]`, and traced as a `HookRun` span when tracing is configured.
 
 </details>
-
-### Hook spec syntax
-
-A spec starts with the **mounts** it applies to, `,`-separated, then `|`-separated `key=value` parameters, exactly one of which names the action. Values may not contain `|`, and through `CICADA_HOOKS` not `;` either, so a header holding one goes in the config file. Periphery reports a hook whose mounts match none of the configured ones at startup, and it never runs.
-
-| Selector              | Matches                                                                                                                              |
-| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
-| `app1`                | The filesystem mount named `app1`.                                                                                                   |
-| `app+prod`            | The environment mount merging `app` and `prod`, its environments joined with `+`. A single environment is just its path, `app/prod`. |
-| `/custom/app2`        | The mount at that absolute mountpoint.                                                                                               |
-| `netbird/config.yaml` | A path relative to `default_mount_root`, including single files.                                                                     |
-| `*`                   | Every mount.                                                                                                                         |
-
-Two parameters apply to every action:
-
-| Parameter   | Default                        | Meaning                                                                                                                                                                                                                                                                                                                                 |
-| ----------- | ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `debounce=` | `hook_debounce_ms` (`1000` ms) | How long after a change the hook waits for further changes before running, so an application with several mounts restarts once per change wave. Capped at five times this value under constant churn. A duration: `500ms`, `2s`, `1m`; a bare number is seconds (`debounce=2` is two seconds, unlike `hook_debounce_ms`). At most `1h`. |
-| `retries=`  | `3`                            | How often a failed run is retried, with backoff (1s, 2s, 4s, ...). A newer change cancels the retries and runs afresh.                                                                                                                                                                                                                  |
-
-### `docker=`: restart or signal a container
-
-`docker=<name>` restarts the container through the Docker Engine API, and `docker=label:<key>=<value>` every running container carrying that label, one after another (a rolling restart). The API is reached at `docker_host` (`CICADA_DOCKER_HOST`, in `DOCKER_HOST` syntax), or the spec's own `host=`.
-
-| Parameter                             | Default                                                                          | Meaning                                                                                                                                                                                                                                                    |
-| ------------------------------------- | -------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `label:<key>=<value>` (as the target) |                                                                                  | Every running container carrying that label; `label:<key>` matches any value.                                                                                                                                                                              |
-| `signal=`                             | none (restart)                                                                   | Send this signal instead of restarting (`docker kill -s`), for applications that reload on one: `signal=HUP`.                                                                                                                                              |
-| `timeout=` / `t=`                     | the container's own stop timeout (compose's `stop_grace_period`, 10s when unset) | How long a restart waits for the container to stop before killing it. Whole seconds: `45`, `45s`, `2m`.                                                                                                                                                    |
-| `all=`                                | `false`                                                                          | Let a label match stopped containers too, which a restart starts.                                                                                                                                                                                          |
-| `host=`                               | `docker_host` (`unix:///var/run/docker.sock`)                                    | Where the Docker API is, in `DOCKER_HOST` syntax. The daemon takes no credentials, so any in a `tcp://` or `http(s)://` host are dropped with a warning (a proxy asking for Basic authentication is not supported), and the startup config log hides them. |
-
-There are two postures for reaching the API.
-
-**The socket itself** is the default (`unix:///var/run/docker.sock`): bind it into the Periphery container. Anything that can talk to the socket can start a privileged container with the host filesystem mounted, so this makes Periphery root on the host. Podman's compatible socket (`/run/podman/podman.sock`) and rootless Docker's (`$XDG_RUNTIME_DIR/docker.sock`) work the same way.
-
-```yaml title="compose.yaml"
-services:
-  cicada-periphery:
-    image: ghcr.io/moghtech/cicada-periphery:0
-    init: true
-    volumes:
-      - /var/run/docker.sock:/var/run/docker.sock:ro
-    environment:
-      CICADA_HOOKS: "app+prod|docker=app"
-```
-
-**A socket proxy** narrows that. With [tecnativa/docker-socket-proxy](https://github.com/Tecnativa/docker-socket-proxy), `POST=1` and `ALLOW_RESTARTS=1` permit exactly stop, restart and kill of a container by name, and nothing else. `label:` targeting additionally needs `CONTAINERS=1`, which opens the container list but also inspect (every container's environment variables), create and exec, a real step up from name targeting. Periphery logs a `403` from the proxy with the variable it needs.
-
-```yaml title="compose.yaml"
-services:
-  docker-socket-proxy:
-    image: tecnativa/docker-socket-proxy
-    environment:
-      POST: 1
-      ALLOW_RESTARTS: 1
-    volumes:
-      - /var/run/docker.sock:/var/run/docker.sock:ro
-  cicada-periphery:
-    image: ghcr.io/moghtech/cicada-periphery:0
-    init: true
-    environment:
-      CICADA_DOCKER_HOST: tcp://docker-socket-proxy:2375
-      CICADA_HOOKS: "app+prod|docker=app"
-```
-
-Two things about the container side:
-
-- Compose's `env_file:` is read when the container is _created_, so a restart never picks up a changed env file. Bind mount the file into the container and have the application read it (a `.env` loader, `*_FILE` variables pointing at a [secret directory](#secret-directory-mounts), or the [loader](./application-loader.md)), and a restart is enough; a container that must be recreated is an `exec=docker compose up -d app` on a host with the CLI.
-- A signal reaches the container's PID 1, and an application running as PID 1 ignores a signal it has no handler for, so `signal=HUP` only helps applications that handle it. With `init: true` the application is not PID 1 and default actions apply: `HUP` then terminates an application without a handler, and the restart policy brings it back. When in doubt, restart.
-
-<details>
-<summary>Docker request timeouts, and which answers are retried</summary>
-
-A restart request answers once the container is back up, so Periphery waits for it up to that stop timeout plus 30s, or up to 5 minutes without `timeout=`; every other Docker request gets 30s.
-
-| Docker answers                                                              | Outcome                |
-| --------------------------------------------------------------------------- | ---------------------- |
-| `409` (not running), `404` (no such container), `403` (denied by the proxy) | Logged, not retried.   |
-| A daemon error, or an unreachable API                                       | Retried, with backoff. |
-
-</details>
-
-### `rollout=`: restart a Kubernetes workload
-
-`rollout=<kind>/<name>` restarts a Deployment, StatefulSet or DaemonSet the way `kubectl rollout restart` does, through the cluster's API: a patch stamping the pod template's `kubectl.kubernetes.io/restartedAt` annotation, on which the workload rolls its pods into the new contents. A bare name is a deployment. The API is reached as the Kubernetes mounts reach it (see the [Periphery Deployment](./kubernetes.md#3-the-periphery-deployment)), with the pod's own token, CA and namespace unless the `kubernetes_*` config fields say otherwise, and the service account needs `patch` on the workload.
-
-```toml title="periphery.config.toml"
-hooks = [
-  "app/prod|rollout=deployment/app",                # the Deployment reading the Secret or volume, in the pod's namespace
-  "app/prod|rollout=statefulset/db|namespace=data", # one elsewhere
-]
-```
-
-| Parameter    | Default                                                                                  | Meaning                                                 |
-| ------------ | ---------------------------------------------------------------------------------------- | ------------------------------------------------------- |
-| `namespace=` | [`kubernetes_namespace`](./kubernetes.md#3-the-periphery-deployment), else the pod's own | Where the workload is.                                  |
-| `timeout=`   | `10s`                                                                                    | For the patch request, a duration like the `http=` one. |
-
-- A `2xx` is done; a `409`, `408` or `429`, a `5xx`, a connection failure and a timeout are retried; any other refusal (a workload that does not exist, a permission the service account lacks) is logged and not retried.
-- A paused Deployment and a workload with `updateStrategy: OnDelete` take the patch and roll nothing, as `kubectl` warns.
-- A sidecar Periphery is recreated by the rollout it triggered, which does not loop: its fresh mounts hold nothing yet, and the [first-sync rule](#when-hooks-run) keeps it quiet. A Periphery syncing a Secret the workload reads is not part of the workload, and runs on.
-
-### `http=`: a webhook
-
-`http=<url>` sends a request, `POST` unless `method=` says otherwise: prometheus' and alertmanager's `/-/reload` (with `--web.enable-lifecycle`), any reload endpoint or webhook. `http=file:<path>` reads the url from a file instead (see [below](#webhook-urls-holding-a-token)).
-
-| Parameter       | Default | Meaning                                                                                                                                                          |
-| --------------- | ------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `method=`       | `POST`  | The request method.                                                                                                                                              |
-| `header=`       | none    | `header=Name: value`, repeatable.                                                                                                                                |
-| `bearer=`       | none    | An `Authorization: Bearer` header.                                                                                                                               |
-| `body=`         | none    | The request body. `{{now}}` (RFC 3339, UTC), `{{mounts}}`, `{{mountpoints}}`, `{{environments}}` and `{{trigger}}` are replaced, literally (nothing is escaped). |
-| `content_type=` | none    | The `Content-Type` header.                                                                                                                                       |
-| `timeout=`      | `10s`   | For the whole request. A duration: `500ms`, `10s`, `1m`; a bare number is seconds.                                                                               |
-| `insecure=`     | `false` | Skip TLS verification.                                                                                                                                           |
-| `ca=`           | none    | A PEM bundle of extra root certificates to trust.                                                                                                                |
-| `unix=`         | none    | Send over this unix socket instead of TCP (the url's host is then ignored).                                                                                      |
-
-- A `bearer=` or header value of `file:<path>` is read from the file each time the hook fires, so a rotated token (a Kubernetes projected service account token) is always current.
-- The startup config log and every hook log line redact `bearer=` and `header=` values and the url's credentials and query (a docker `host=` and `docker_host` too), while `body=` and the url's path stay visible.
-
-A Kubernetes rollout restart has its own action, [`rollout=`](#rollout-restart-a-kubernetes-workload), which sends this patch with the pod's own token and CA.
-
-<details>
-<summary>Redirects, retried statuses and url passwords</summary>
-
-- Redirects are not followed, so a `303` that would turn the POST into a GET is reported instead.
-- A `2xx` is done; a `408` or `429`, a `5xx`, a connection failure and a timeout are retried; any other status is logged and not retried.
-- Percent-encode `/`, `?`, `#` and `@` in a url password (`%2F`, `%3F`, `%23`, `%40`): unencoded, they end the url's host part early, the url is refused or misread, and the log shows less of it to be safe.
-
-</details>
-
-#### Webhook urls holding a token
-
-A literal url's path is logged verbatim, and exported in the `HookRun` span when tracing is configured. Some webhooks carry their token in the path: Slack's `/services/T…/B…/<token>`, Discord's `/api/webhooks/<id>/<token>`, a Portainer stack webhook's id. Such a url belongs in a file, given as `http=file:<path>`, so the startup config log, every hook log line, error and span show only the file's path.
-
-- The url is read from the file each time the hook fires, so a rotated url is picked up.
-- A file that is missing or empty at startup only warns, since it may be a secret one of Periphery's own mounts writes after the hooks are parsed. The hook's runs then fail (each retried up to `retries=` times, like any failed run) until it holds a url.
-- A url file inside a mount (or the mount root) cannot be combined with `bearer=`, `header=` or `unix=`: the hook is refused at startup. Its url is whatever that filesystem's writers put there, so a local credential would go wherever they point it; `body=` does go there, so keep secrets out of it.
-
-Keeping the url in Cicada itself, as a secret of a [secret directory](#secret-directory-mounts) mount:
-
-```toml title="periphery.config.toml"
-environments = ["hooks|kind=dir"] # /run/cicada/hooks/SLACK_WEBHOOK_URL
-hooks = [
-  'app+prod|http=file:/run/cicada/hooks/SLACK_WEBHOOK_URL|content_type=application/json|body={"text":"{{mounts}} changed"}',
-]
-```
-
-<details>
-<summary>Url file checks at startup, and which files are read</summary>
-
-- The file is read at startup too, and a bad url in it (not http or https, or credentials next to `bearer=` or an `Authorization` header) refuses the hook.
-- Each `file:` value is read only as a small regular file (at most 64 KiB, never a FIFO); a symlink on the operator's path is followed.
-
-</details>
-
-### `exec=`: a command
-
-`exec=<command line>` runs the command, split like a shell would (quotes and escapes honored) but without one, so nothing is expanded, and kills its whole process group (a shell's children included) when it has not exited after `timeout=` (default `60s`, a duration like the `http=` one). It covers what the other actions do not: `systemctl reload nginx` on a bare host, `docker compose up -d app` where a container must be recreated.
-
-| The command gets           | Value                                                                                        |
-| -------------------------- | -------------------------------------------------------------------------------------------- |
-| `CICADA_HOOK_MOUNTS`       | The changed mounts' names, comma separated.                                                  |
-| `CICADA_HOOK_MOUNTPOINTS`  | Their mountpoints.                                                                           |
-| `CICADA_HOOK_ENVIRONMENTS` | Every environment they use.                                                                  |
-| `CICADA_HOOK_TRIGGER`      | `sync`, or `event` for a FUSE mount.                                                         |
-| Everything else            | Periphery's environment minus every `CICADA_*` variable (Periphery's own can hold its keys). |
-
-- Its output is logged, and a non-zero exit is retried.
-- The command line itself and the command's output are logged verbatim, so keep credentials out of them: a token belongs in a file the command reads, not in an argument.
-- The Periphery images carry no docker or kubectl CLI, so `exec=` is for a Periphery on the host or in a custom image.
-- Run a Periphery container with `init: true`, as the compose file does.
-
-<details>
-<summary>Background processes, and why `init: true`</summary>
-
-- The run ends when the command exits: a process it starts in the background (`app &`) is not waited for, nor killed, and what it writes to the inherited output is drained and dropped. Such a process still shares the hook's process group and output pipes, which end with Periphery, so a long-lived one should detach properly (`setsid`, output redirected to a file) or, better, be run by a service manager the hook tells to restart it.
-- A process the command leaves behind passes to the container's PID 1 once the command exits, and the init reaps it when it ends, where Periphery as PID 1 would leave it a zombie.
-
-</details>
-
-### `kill=`: a signal in a shared PID namespace
-
-`kill=<signal>` (`HUP`, `USR1`, `TERM`, or a number) signals a process Periphery shares a PID namespace with: a Kubernetes pod with `shareProcessNamespace: true` (where the pause container is PID 1, so the application is not), or a compose service with `pid: "service:app"`. The process is named by exactly one of `pid=`, `pidfile=` or `comm=`.
-
-| Parameter  | How the target is found                                                                                                                                                                                                                                                                                                                                                                   |
-| ---------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `pid=`     | That pid, signaled as given.                                                                                                                                                                                                                                                                                                                                                              |
-| `pidfile=` | The file is read when the hook fires and its pid signaled as given; an unreadable file means the application is not running, and nothing is done. It must be a regular file (a symlink at its name is refused), and the process must run as the pidfile's owner or as a `uid=` of the hook's mounts, or it is not signaled: whoever can write the file can only name their own processes. |
-| `comm=`    | Every process with that command name whose parent is not named the same, so `comm=nginx` signals the master and not each worker. Signals go through a pidfd with a start-time check, so a pid recycled between the scan and the send is never hit.                                                                                                                                        |
-
-- Periphery and its own children are never targets, and neither is PID 1: `pid=1` is refused, and a pidfile holding 1 (or Periphery's pid) is skipped with a warning.
-- Periphery needs the same uid as the process, or `CAP_KILL`.
-- A signal sent from inside the namespace to its PID 1 is ignored unless the process handles it (that even holds for `KILL`), so target something other than PID 1, or give the container `init: true`.
