@@ -487,7 +487,6 @@ By default, Periphery reaches the Docker API over the socket and needs a bind mo
 services:
   cicada-periphery:
     image: ghcr.io/moghtech/cicada-periphery:0
-    init: true
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
     environment:
@@ -508,7 +507,6 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock:ro
   cicada-periphery:
     image: ghcr.io/moghtech/cicada-periphery:0
-    init: true
     environment:
       CICADA_DOCKER_HOST: tcp://docker-socket-proxy:2375
       CICADA_HOOKS: "app+prod|container=app"
@@ -552,14 +550,14 @@ hooks = [
 ### `exec=`: Run a command
 
 :::info
-`exec=` is only for Periphery installs that [run on the directly host](./setup/connect-devices.mdx#run-the-binary-directly), with no container. Container installs should use the other hook types instead.
+`exec=` is only for Periphery installs that [run directly on the host](./setup/connect-devices.mdx#run-the-binary-directly), with no container. Container installs should use the other hook types instead. The exception is a custom image carrying the tools a command needs, which also requires `init: true` on the container.
 :::
 
 `exec=<command line>` runs a command of your choosing, such as `systemctl reload nginx` or `nginx -s reload`. The command line is split like a shell would (quotes and escapes honored), but no shell runs it, so variables are not expanded. When it has not exited after `timeout=` (default `60s`), its whole process group is killed, a shell's children included.
 
 | Parameter  | Default | Meaning                                                                |
 | ---------- | ------- | ---------------------------------------------------------------------- |
-| `timeout=` | `10s`   | A timeout for the execution. Accepts a duration: `500ms`, `10s`, `1m`. |
+| `timeout=` | `60s`   | A timeout for the execution. Accepts a duration: `500ms`, `10s`, `1m`. |
 
 :::warning
 The command and its output are logged. Any credentials belong in files the command reads rather than placed inline.

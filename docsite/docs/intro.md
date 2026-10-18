@@ -65,7 +65,6 @@ services:
   cperiphery:
     image: ghcr.io/moghtech/cicada-periphery:0
     restart: unless-stopped
-    init: true
     volumes:
       # Authenticate using private key file
       - keys:/config/keys
@@ -133,7 +132,6 @@ services:
   cperiphery:
     image: ghcr.io/moghtech/cicada-periphery:0
     restart: unless-stopped
-    init: true
     volumes:
       # Authenticate using private key file
       - keys:/config/keys
@@ -192,7 +190,6 @@ services:
 
   cperiphery:
     image: ghcr.io/moghtech/cicada-periphery:0
-    init: true
     volumes:
       # Authenticate using private key file
       - keys:/config/keys

@@ -3,9 +3,6 @@ services:
   cperiphery:
     image: ghcr.io/moghtech/cicada-periphery:0
     restart: on-failure
-    # Reaps the processes that CICADA_HOOKS `exec=` runs.
-    # Without this, they may be left as zombies.
-    init: true
     volumes:
       # Store the auto generated key pair
       - keys:/config/keys
