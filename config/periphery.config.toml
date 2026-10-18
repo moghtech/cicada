@@ -362,7 +362,7 @@ environments = []
 ## its mounts changed.
 ##
 ## Exactly one action, with its own parameters:
-## - `docker=<container name>` or `docker=label:<key>=<value>` (every
+## - `container=<container name>` or `container=label:<key>=<value>` (every
 ##   container carrying the label; `label:<key>` for any value):
 ##   restarts the container(s) through the Docker API at `docker_host`,
 ##   or sends them a signal with `signal=HUP`. `timeout=` (whole
@@ -440,9 +440,9 @@ environments = []
 ##
 ## ```
 ## hooks = [
-##   "app+prod|docker=app",                              # restart the container 'app' when the app+prod env file changes
-##   "app+prod,app-config|docker=app|signal=HUP",        # send it SIGHUP instead, once per wave over both mounts
-##   "*|docker=label:cicada.reload=true|signal=HUP",     # every container with that label, on any change
+##   "app+prod|container=app",                              # restart the container 'app' when the app+prod env file changes
+##   "app+prod,app-config|container=app|signal=HUP",        # send it SIGHUP instead, once per wave over both mounts
+##   "*|container=label:cicada.reload=true|signal=HUP",     # every container with that label, on any change
 ##   "prometheus|http=http://prometheus:9090/-/reload",  # a reload endpoint
 ##   "app|http=file:/etc/cicada/portainer-webhook.url",  # a webhook whose token is in its path (a Portainer stack redeploy)
 ##   "nginx|exec=systemctl reload nginx",                # on a bare host
@@ -454,7 +454,7 @@ environments = []
 ## Default: []
 hooks = []
 
-## Where the Docker API is for `docker=` hooks, in DOCKER_HOST syntax:
+## Where the Docker API is for `container=` hooks, in DOCKER_HOST syntax:
 ## `unix:///var/run/docker.sock` (bind the socket into the periphery
 ## container; anything that can talk to it can start a privileged
 ## container, so this is root equivalent), `tcp://host:2375` or

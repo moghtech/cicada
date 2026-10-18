@@ -316,11 +316,11 @@ A mount keeps a file current, but the application reading it often needs a resta
 ```toml title="periphery.config.toml"
 hooks = [
   # Restart the container 'app' when the app+prod env file changes
-  "app+prod|docker=app",
+  "app+prod|container=app",
   # Send SIGHUP instead, once per change wave over both mounts
-  "app+prod,app-config|docker=app|signal=HUP",
+  "app+prod,app-config|container=app|signal=HUP",
   # Target every container carrying that label
-  "*|docker=label:cicada.reload=true|signal=HUP",
+  "*|container=label:cicada.reload=true|signal=HUP",
   # Call an http reload endpoint
   "prometheus|http=http://prometheus:9090/-/reload",
   # Execute command on a bare host
@@ -334,7 +334,7 @@ hooks = [
 
 ```bash
 # In environment variable, separate multiple hooks with ';'
-CICADA_HOOKS="app+prod|docker=app; prometheus|http=http://prometheus:9090/-/reload"
+CICADA_HOOKS="app+prod|container=app; prometheus|http=http://prometheus:9090/-/reload"
 ```
 
 ### Selecting the mounts
@@ -356,13 +356,13 @@ The mounts are then followed by `|`-separated `key=value` parameters in any orde
 
 #### Action parameters
 
-| Parameter                                            | Meaning                                                                                                                                                       |
-| ---------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [`http=`](#http-send-an-http-request)                | Send a request to a url, such as a reload endpoint or webhook.                                                                                                |
-| [`docker=`](#docker-restart-or-signal-containers)    | Restart container(s) named or matched by label through the Docker API, or signal them with `signal=`.                                                         |
-| [`rollout=`](#rollout-restart-a-kubernetes-workload) | Roll a Kubernetes Deployment, StatefulSet or DaemonSet, akin to `kubectl rollout restart`.                                                                    |
-| [`kill=`](#kill-a-signal-in-a-shared-pid-namespace)  | Signal a process in a PID namespace Periphery shares, named by `pid=`, `pidfile=` or `comm=`.                                                                 |
-| [`exec=`](#exec-run-a-command)                       | Execute a shell command. Only for Periphery installs that [run on the directly host](./setup/connect-devices.mdx#run-the-binary-directly), with no container. |
+| Parameter                                               | Meaning                                                                                                                                                       |
+| ------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [`http=`](#http-send-an-http-request)                   | Send a request to a url, such as a reload endpoint or webhook.                                                                                                |
+| [`container=`](#container-restart-or-signal-containers) | Restart container(s) named or matched by label through the Docker API, or signal them with `signal=`.                                                         |
+| [`rollout=`](#rollout-restart-a-kubernetes-workload)    | Roll a Kubernetes Deployment, StatefulSet or DaemonSet, akin to `kubectl rollout restart`.                                                                    |
+| [`kill=`](#kill-a-signal-in-a-shared-pid-namespace)     | Signal a process in a PID namespace Periphery shares, named by `pid=`, `pidfile=` or `comm=`.                                                                 |
+| [`exec=`](#exec-run-a-command)                          | Execute a shell command. Only for Periphery installs that [run on the directly host](./setup/connect-devices.mdx#run-the-binary-directly), with no container. |
 
 #### Common parameters
 
@@ -455,18 +455,18 @@ Whoever can write the url file chooses where the request goes. Keep in mind that
 For these reasons, Periphery logs a warning at startup when a url file inside a mount is combined with any of `bearer=`, `header=`, or `unix=`.
 :::
 
-### `docker=`: Restart or signal container(s)
+### `container=`: Restart or signal container(s)
 
-`docker=` restarts the container(s) through the Docker Engine API. You can specify a container by name with `docker=<container-name>`, or match by container label: `docker=label:<key>=<value>`. The API is reached at `docker_host` (`CICADA_DOCKER_HOST`, same syntax as `DOCKER_HOST`), or the spec's own `host=`.
+`container=` restarts the container(s) through the Docker Engine API. You can specify a container by name with `container=<container-name>`, or match by container label: `container=label:<key>=<value>`. The API is reached at `docker_host` (`CICADA_DOCKER_HOST`, same syntax as `DOCKER_HOST`), or the spec's own `host=`.
 
 ```toml title="periphery.config.toml"
 hooks = [
   # Restart the container 'app' when the app+prod env file changes
-  "app+prod|docker=app",
+  "app+prod|container=app",
   # Send SIGHUP instead, once per change wave over both mounts
-  "app+prod,app-config|docker=app|signal=HUP",
+  "app+prod,app-config|container=app|signal=HUP",
   # Target every container carrying that label
-  "*|docker=label:cicada.reload=true|signal=HUP",
+  "*|container=label:cicada.reload=true|signal=HUP",
 ]
 ```
 
@@ -491,7 +491,7 @@ services:
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
     environment:
-      CICADA_HOOKS: "app+prod|docker=app"
+      CICADA_HOOKS: "app+prod|container=app"
 ```
 
 Alternatively, you can use a socket proxy like [tecnativa/docker-socket-proxy](https://github.com/Tecnativa/docker-socket-proxy):
@@ -511,7 +511,7 @@ services:
     init: true
     environment:
       CICADA_DOCKER_HOST: tcp://docker-socket-proxy:2375
-      CICADA_HOOKS: "app+prod|docker=app"
+      CICADA_HOOKS: "app+prod|container=app"
 ```
 
 #### Additional notes
@@ -537,7 +537,7 @@ hooks = [
 
 ### `kill=`: a signal in a shared PID namespace
 
-`kill=<signal>` (`HUP`, `USR1`, `TERM`, or a number) signals a process Periphery shares a PID namespace with, such as a compose service with `pid: "service:app"`, or a Kubernetes pod with `shareProcessNamespace: true`. The process is named by exactly one of `pid=`, `pidfile=` or `comm=`.
+`kill=<signal>` (`HUP`, `USR1`, `TERM`, or a number) signals a process Periphery shares a PID namespace with: a Kubernetes pod with `shareProcessNamespace: true`, or a host install. Compose setups generally don't work with this method. The process is named by exactly one of `pid=`, `pidfile=` or `comm=`.
 
 | Parameter  | How the target is found                                                                                                                                                                                                                                                                                                                                                                   |
 | ---------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -611,7 +611,7 @@ On a mount's first sync after Periphery starts, a hook runs only when the target
 - After the first change, the hook waits `hook_debounce_ms` (`CICADA_HOOK_DEBOUNCE_MS`, default `1000`) for the other mounts it selects to catch up, restarting the wait with every further change and giving up waiting after five times that, then runs once.
 - A hook never runs concurrently with itself. A change arriving during a hook run waits for that run to finish, then triggers the hook again.
 - A failed run is retried with backoff unless a newer change arrived in the meantime.
-- A run is cut off at a bound above its own timeout, and a `docker=` run at the bound of each of its requests (one restart per container a label matches).
+- A run is cut off at a bound above its own timeout, and a `container=` run at the bound of each of its requests (one restart per container a label matches).
 
 **Core's catch-all event type**
 

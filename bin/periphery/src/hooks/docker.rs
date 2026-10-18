@@ -1,4 +1,4 @@
-//! The `docker=` action: restart a container, or send it a signal,
+//! The `container=` action: restart a container, or send it a signal,
 //! through the Docker Engine API. Built on the same http client as
 //! [super::http]: a kill is `POST /containers/{id}/kill?signal=`, a
 //! restart `POST /containers/{id}/restart`.
@@ -226,7 +226,7 @@ impl DockerAction {
         };
         if key.is_empty() {
           return Err(anyhow!(
-            "Invalid docker=label:{label} | expected label:<key>=<value> or label:<key>"
+            "Invalid container=label:{label} | expected label:<key>=<value> or label:<key>"
           ));
         }
         DockerTarget::Label {
@@ -237,7 +237,7 @@ impl DockerAction {
       None => {
         if !valid_container_name(target) {
           return Err(anyhow!(
-            "Invalid docker={target} | a container name is letters, digits, '_', '.' and '-', or use label:<key>=<value>"
+            "Invalid container={target} | a container name is letters, digits, '_', '.' and '-', or use label:<key>=<value>"
           ));
         }
         DockerTarget::Name(target.to_string())

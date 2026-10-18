@@ -8,7 +8,7 @@
 //! filesystem names, environment mount names (the environments
 //! joined with `+`, eg. `app+prod`), absolute mountpoints, paths
 //! relative to `default_mount_root`, or `*` for every mount. Exactly
-//! one action follows: `docker=` ([super::docker]), `http=`
+//! one action follows: `container=` ([super::docker]), `http=`
 //! ([super::http]), `exec=` ([super::exec]), `kill=`
 //! ([super::signal]) or `rollout=` ([super::rollout]), each with its
 //! own parameters, plus the common `debounce=` and `retries=`.
@@ -107,12 +107,12 @@ pub(super) type TestAction = std::sync::Arc<
 >;
 
 const ACTION_KEYS: [&str; 5] =
-  ["docker", "http", "exec", "kill", "rollout"];
+  ["container", "http", "exec", "kill", "rollout"];
 
 /// Every key a hook spec takes: the actions, their parameters (see
 /// [ActionSpec::params_hint]) and the common ones.
 const SPEC_KEYS: [&str; 24] = [
-  "docker",
+  "container",
   "http",
   "exec",
   "kill",
@@ -224,7 +224,7 @@ impl ActionSpec {
   fn params_hint(&self) -> &'static str {
     match self {
       ActionSpec::Docker(_) => {
-        "docker= hooks take signal=, timeout= (or t=), host=, all=, debounce=, retries="
+        "container= hooks take signal=, timeout= (or t=), host=, all=, debounce=, retries="
       }
       ActionSpec::Http(_) => {
         "http= hooks take method=, header=, bearer=, body=, content_type=, timeout=, insecure=, ca=, unix=, debounce=, retries="
@@ -370,7 +370,7 @@ impl Hook {
     let spec = spec.trim();
     let Some((selectors, rest)) = spec.split_once('|') else {
       return Err(anyhow!(
-        "No action in hook spec | expected <mounts>|<action>=<target>|param=value, eg. app|docker=app"
+        "No action in hook spec | expected <mounts>|<action>=<target>|param=value, eg. app|container=app"
       ));
     };
     let selectors = selectors.trim();
@@ -391,7 +391,7 @@ impl Hook {
     let key = match actions.as_slice() {
       [] => {
         return Err(anyhow!(
-          "No action in hook spec | one of docker=, http=, exec=, kill= or rollout= is required"
+          "No action in hook spec | one of container=, http=, exec=, kill= or rollout= is required"
         ));
       }
       [key] => *key,
@@ -410,7 +410,7 @@ impl Hook {
       ));
     }
     let action = match key {
-      "docker" => ActionSpec::Docker(DockerAction::parse(
+      "container" => ActionSpec::Docker(DockerAction::parse(
         target,
         &mut params,
         ctx,
@@ -473,7 +473,7 @@ impl Hook {
 
 fn target_hint(key: &str) -> &'static str {
   match key {
-    "docker" => "give it a container name, or label:<key>=<value>",
+    "container" => "give it a container name, or label:<key>=<value>",
     "http" => {
       "give it the url to call, or file:<path> of a file holding it"
     }
@@ -581,7 +581,7 @@ mod tests {
       "app|rollout=Deploy",
       "app|rollout=deployment/App",
       "app|rollout=app|namespace=a.b",
-      "app|rollout=app|docker=app",
+      "app|rollout=app|container=app",
       "app|rollout=",
     ] {
       assert!(parse(spec).is_err(), "{spec}");
@@ -669,15 +669,15 @@ mod tests {
     let err = |spec: &str| parse(spec).unwrap_err().to_string();
     assert!(err("app").contains("No action"));
     assert!(
-      err("docker=app|signal=HUP")
+      err("container=app|signal=HUP")
         .contains("starts with a parameter")
     );
     assert!(err("app|signal=HUP").contains("No action"));
     assert!(
-      err("app|docker=app|http=http://x")
+      err("app|container=app|http=http://x")
         .contains("More than one action")
     );
-    assert!(err("app|docker=").contains("Empty docker="));
+    assert!(err("app|container=").contains("Empty container="));
     assert!(err(" , |exec=true").contains("No mounts"));
     assert!(err("app|kill=HUP").contains("target"));
     assert!(err("app|exec=sh -c 'unterminated").contains("exec="));
@@ -693,7 +693,7 @@ mod tests {
 
   #[test]
   fn parses_every_action_and_the_common_params() {
-    let docker = parse("app|docker=my-app|signal=hup|timeout=20|all=true|debounce=2s|retries=1").unwrap();
+    let docker = parse("app|container=my-app|signal=hup|timeout=20|all=true|debounce=2s|retries=1").unwrap();
     assert_eq!(docker.debounce, Some(Duration::from_secs(2)));
     assert_eq!(docker.retries, Some(1));
     let ActionSpec::Docker(action) = &docker.action else {
@@ -708,7 +708,7 @@ mod tests {
       "docker kill -s SIGHUP my-app"
     );
 
-    let label = parse("*|docker=label:cicada.reload=app").unwrap();
+    let label = parse("*|container=label:cicada.reload=app").unwrap();
     let ActionSpec::Docker(action) = &label.action else {
       panic!("{:?}", label.action);
     };
@@ -726,7 +726,7 @@ mod tests {
       "docker restart label:cicada.reload=app"
     );
     let ActionSpec::Docker(action) =
-      parse("*|docker=label:cicada.reload").unwrap().action
+      parse("*|container=label:cicada.reload").unwrap().action
     else {
       unreachable!();
     };
@@ -737,10 +737,10 @@ mod tests {
         value: None
       }
     );
-    assert!(parse("*|docker=bad name").is_err());
-    assert!(parse("*|docker=-bad").is_err());
-    assert!(parse("*|docker=label:=x").is_err());
-    assert!(parse("*|docker=app|signal=WHATEVER").is_err());
+    assert!(parse("*|container=bad name").is_err());
+    assert!(parse("*|container=-bad").is_err());
+    assert!(parse("*|container=label:=x").is_err());
+    assert!(parse("*|container=app|signal=WHATEVER").is_err());
 
     let http = parse("app|http=https://prom:9090/-/reload|method=post|header=X-One: 1|header=X-Two: file:/etc/two|bearer=file:/run/token|body={\"at\":\"{{now}}\"}|content_type=application/json|timeout=3s|insecure=true").unwrap();
     let ActionSpec::Http(action) = &http.action else {
@@ -941,10 +941,10 @@ mod tests {
     // So are the docker host='s: every credential-bearing key the
     // parser accepts (bearer, header, http, host) is covered.
     let docker =
-      parse("app|docker=app|host=tcp://u:p@proxy:2375").unwrap();
+      parse("app|container=app|host=tcp://u:p@proxy:2375").unwrap();
     assert_eq!(
       docker.label,
-      format!("app|docker=app|host=tcp://{marker}@proxy:2375")
+      format!("app|container=app|host=tcp://{marker}@proxy:2375")
     );
     // And a password the url parser cannot find.
     let odd = parse("app|http=https://a:b/c@x/hook").unwrap_err();

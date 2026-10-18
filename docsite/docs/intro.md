@@ -148,7 +148,7 @@ services:
       # The prod host is identical, with 'dev' replaced by 'prod'.
       CICADA_FILESYSTEMS: "prometheus|env=prometheus/dev|uid=65534"
       # Restarts the 'prometheus' container once the rendered file changed
-      CICADA_HOOKS: "prometheus|docker=prometheus"
+      CICADA_HOOKS: "prometheus|container=prometheus"
 
 volumes:
   keys:

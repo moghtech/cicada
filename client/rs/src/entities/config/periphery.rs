@@ -392,7 +392,7 @@ pub struct PeripheryConfig {
   /// once per change wave, however many of its mounts changed.
   ///
   /// Exactly one action, with its own parameters:
-  /// - `docker=<container name>` or `docker=label:<key>=<value>`
+  /// - `container=<container name>` or `container=label:<key>=<value>`
   ///   (every container carrying the label; `label:<key>` for any
   ///   value): restarts the container(s) through the Docker API at
   ///   `docker_host`, or sends them a signal with `signal=HUP`.
@@ -475,9 +475,9 @@ pub struct PeripheryConfig {
   ///
   /// ```toml
   /// hooks = [
-  ///   "app+prod|docker=app",                              # restart the container 'app' when the app+prod env file changes
-  ///   "app+prod,app-config|docker=app|signal=HUP",        # send it SIGHUP instead, once per wave over both mounts
-  ///   "*|docker=label:cicada.reload=true|signal=HUP",     # every container with that label, on any change
+  ///   "app+prod|container=app",                              # restart the container 'app' when the app+prod env file changes
+  ///   "app+prod,app-config|container=app|signal=HUP",        # send it SIGHUP instead, once per wave over both mounts
+  ///   "*|container=label:cicada.reload=true|signal=HUP",     # every container with that label, on any change
   ///   "prometheus|http=http://prometheus:9090/-/reload",  # a reload endpoint
   ///   "app|http=file:/etc/cicada/portainer-webhook.url",  # a webhook whose token is in its path (a Portainer stack redeploy)
   ///   "nginx|exec=systemctl reload nginx",                # on a bare host
@@ -488,7 +488,7 @@ pub struct PeripheryConfig {
   #[serde(default, deserialize_with = "spec_list")]
   pub hooks: Vec<String>,
 
-  /// Where the Docker API is for `docker=` hooks, in `DOCKER_HOST`
+  /// Where the Docker API is for `container=` hooks, in `DOCKER_HOST`
   /// syntax: `unix:///var/run/docker.sock` (bind the socket into
   /// the periphery container; anything that can talk to it can
   /// start a privileged container, so this is root equivalent),
@@ -930,7 +930,7 @@ mod tests {
         "filesystems":
           "app1|env=base,prod;app2|allow=1001:rw,1002\n\n app3 ;",
         "environments": ["prod|mount=app.env", "base,dev|uid=1000;x"],
-        "hooks": "app+prod|docker=app|signal=HUP",
+        "hooks": "app+prod|container=app|signal=HUP",
       }))
       .unwrap();
     assert_eq!(
@@ -941,7 +941,7 @@ mod tests {
       config.environments,
       ["prod|mount=app.env", "base,dev|uid=1000;x"]
     );
-    assert_eq!(config.hooks, ["app+prod|docker=app|signal=HUP"]);
+    assert_eq!(config.hooks, ["app+prod|container=app|signal=HUP"]);
     // Missing: none.
     let config: super::PeripheryConfig =
       serde_json::from_value(serde_json::json!({})).unwrap();
@@ -986,7 +986,7 @@ mod tests {
     // Nothing else is touched: the body, docker, exec and kill
     // specs, parameters without a value, a spec without an action.
     for spec in [
-      "app|docker=app|signal=HUP|timeout=5",
+      "app|container=app|signal=HUP|timeout=5",
       "*|exec=systemctl reload nginx",
       "app|kill=HUP|comm=nginx|bogus",
       "app|http=http://host/path|body={\"a\":\"{{now}}\"}|method=PATCH",
@@ -1011,19 +1011,21 @@ mod tests {
     );
     // The docker host= hides its credentials and query too.
     assert_eq!(
-      sanitize_hook_spec("app|docker=app|host=https://u:p@h:2376"),
-      format!("app|docker=app|host=https://{redacted}@h:2376/")
+      sanitize_hook_spec("app|container=app|host=https://u:p@h:2376"),
+      format!("app|container=app|host=https://{redacted}@h:2376/")
     );
     assert_eq!(
-      sanitize_hook_spec("app|docker=app|host=tcp://u:p@proxy?x=1"),
+      sanitize_hook_spec(
+        "app|container=app|host=tcp://u:p@proxy?x=1"
+      ),
       format!(
-        "app|docker=app|host=tcp://{redacted}@proxy?{redacted}"
+        "app|container=app|host=tcp://{redacted}@proxy?{redacted}"
       )
     );
     for spec in [
-      "app|docker=app|host=unix:///var/run/docker.sock",
-      "app|docker=app|host=/run/podman/podman.sock",
-      "app|docker=app|host=tcp://proxy:2375",
+      "app|container=app|host=unix:///var/run/docker.sock",
+      "app|container=app|host=/run/podman/podman.sock",
+      "app|container=app|host=tcp://proxy:2375",
     ] {
       assert_eq!(sanitize_hook_spec(spec), spec);
     }
@@ -1066,7 +1068,7 @@ mod tests {
     let config = super::PeripheryConfig {
       hooks: vec![
         "app|http=http://host/hook?t=1|bearer=secret".to_string(),
-        "app|docker=app".to_string(),
+        "app|container=app".to_string(),
       ],
       ..Default::default()
     };
@@ -1077,7 +1079,7 @@ mod tests {
         format!(
           "app|http=http://host/hook?{redacted}|bearer={redacted}"
         ),
-        "app|docker=app".to_string()
+        "app|container=app".to_string()
       ]
     );
     assert_eq!(config.hook_debounce_ms, 1000);

@@ -273,7 +273,7 @@ mod tests {
     "CICADA_KEY_ROTATION_INTERVAL" = "30d" => |c| c.key_rotation_interval == "30d";
     "CICADA_FILESYSTEMS" = "app1|env=base,prod; app2|allow=1001:rw,1002\napp3;" => |c| c.filesystems == ["app1|env=base,prod", "app2|allow=1001:rw,1002", "app3"];
     "CICADA_ENVIRONMENTS" = "prod|mount=app.env; base,dev|mount=dev.env|uid=1000" => |c| c.environments == ["prod|mount=app.env", "base,dev|mount=dev.env|uid=1000"];
-    "CICADA_HOOKS" = "app+prod|docker=app|signal=HUP; prometheus|http=http://prometheus:9090/-/reload\n*|exec=true" => |c| c.hooks == ["app+prod|docker=app|signal=HUP", "prometheus|http=http://prometheus:9090/-/reload", "*|exec=true"];
+    "CICADA_HOOKS" = "app+prod|container=app|signal=HUP; prometheus|http=http://prometheus:9090/-/reload\n*|exec=true" => |c| c.hooks == ["app+prod|container=app|signal=HUP", "prometheus|http=http://prometheus:9090/-/reload", "*|exec=true"];
     "CICADA_DEFAULT_SYNC_INTERVAL" = "60s" => |c| c.default_sync_interval == "60s";
     "CICADA_DEFAULT_MOUNT_ROOT" = "/env/mounts" => |c| c.default_mount_root == Path::new("/env/mounts");
     "CICADA_DEFAULT_MOUNT_ROOT_PERM" = "0711" => |c| c.default_mount_root_perm == "0711";
@@ -304,7 +304,7 @@ mod tests {
     "CICADA_ADDRESS" = "https://alias.example.com " => |c| c.core_address == "https://alias.example.com";
     "CICADA_FILESYSTEM" = "app1|env=base,prod;app2" => |c| c.filesystems == ["app1|env=base,prod", "app2"];
     "CICADA_ENVIRONMENT" = "base,dev|mount=dev.env" => |c| c.environments == ["base,dev|mount=dev.env"];
-    "CICADA_HOOK" = "app|docker=app" => |c| c.hooks == ["app|docker=app"];
+    "CICADA_HOOK" = "app|container=app" => |c| c.hooks == ["app|container=app"];
   };
 
   fn check_values(rows: &[Row]) {
@@ -360,13 +360,13 @@ mod tests {
     // ignored with a warning naming both, never the addresses),
     // unless it is blank (a compose `VAR: ${VAR:-}` left unset).
     let config = load(&[
-      ("CICADA_HOOK", "old|docker=old"),
-      ("CICADA_HOOKS", "new|docker=new"),
+      ("CICADA_HOOK", "old|container=old"),
+      ("CICADA_HOOKS", "new|container=new"),
       ("CICADA_ADDRESS", "https://alias.example.com"),
       ("CICADA_CORE_ADDRESS", "https://core.example.com"),
     ])
     .unwrap();
-    assert_eq!(config.hooks, ["new|docker=new"]);
+    assert_eq!(config.hooks, ["new|container=new"]);
     assert_eq!(config.core_address, "https://core.example.com");
     for blank in ["", "  "] {
       let config = load(&[
@@ -437,7 +437,7 @@ mod tests {
     dir.write(
       "periphery.config.env",
       "FILESYSTEMS=\"app1|env=base,prod; app2|allow=1001:rw,1002\"\n\
-       HOOKS=app|docker=app\n",
+       HOOKS=app|container=app\n",
     );
     let config = load(&[
       ("CICADA_CONFIG_PATHS", &dir.path()),
@@ -448,7 +448,7 @@ mod tests {
       config.filesystems,
       ["app1|env=base,prod", "app2|allow=1001:rw,1002"]
     );
-    assert_eq!(config.hooks, ["app|docker=app"]);
+    assert_eq!(config.hooks, ["app|container=app"]);
     toml.write(
       "periphery.config.toml",
       "filesystems = [\"app1|env=base,prod;x\", \" app2 \"]\n\
@@ -483,7 +483,7 @@ mod tests {
        device_cidr_whitelist = [\"10.0.0.0/8\"]\n\
        filesystems = [\"app\"]\n\
        environments = [\"app/prod\"]\n\
-       hooks = [\"app|docker=app\"]\n",
+       hooks = [\"app|container=app\"]\n",
     );
     let empty = dir.write("empty", "\n");
     let config = load(&[
@@ -506,7 +506,7 @@ mod tests {
     assert_eq!(config.device_cidr_whitelist, ["10.0.0.0/8"]);
     assert_eq!(config.filesystems, ["app"]);
     assert_eq!(config.environments, ["app/prod"]);
-    assert_eq!(config.hooks, ["app|docker=app"]);
+    assert_eq!(config.hooks, ["app|container=app"]);
     assert_eq!(config.core_connect_timeout_secs, 3);
     assert!(config.core_tls_insecure_skip_verify);
     // Separators alone are no blank value but a list of no spec: the

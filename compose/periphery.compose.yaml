@@ -13,7 +13,7 @@ services:
       - /run/cicada:/run/cicada
       # Optional: Mount an additional root CA to trust
       # - /path/to/root_ca.crt:/usr/local/share/ca-certificates/root_ca.crt
-      # Optional: Use the Docker API for CICADA_HOOKS `docker=` actions.
+      # Optional: Use the Docker API for CICADA_HOOKS `container=` actions.
       # You can also use the socket proxy below.
       # - /var/run/docker.sock:/var/run/docker.sock:ro
     environment:
@@ -32,7 +32,7 @@ services:
       ## their contents change. Needs access to the Docker API/
       ## Either bind the socket in volumes above, or point at the socket
       ## proxy below with CICADA_DOCKER_HOST.
-      # CICADA_HOOKS: "my-filesystem|docker=my-app"
+      # CICADA_HOOKS: "my-filesystem|container=my-app"
       # CICADA_DOCKER_HOST: tcp://docker-socket-proxy:2375
 
   ## Optional: a proxy exposing only what the hooks need (stop, restart
