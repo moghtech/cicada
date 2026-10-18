@@ -1,8 +1,9 @@
 # Kubernetes
 
+Cicada supports multiple ways to distribute configuration and secrets to 
 There are a number of ways applications running in Kubernetes can load configuration from Cicada. Cicada Core can run anywhere the cluster can reach, and nothing Cicada-specific has to run in the pods.
 
-- [A Periphery Deployment](<(#periphery-writing-secrets-and-configmaps)>) can keep Kubernetes **Secrets and ConfigMaps** in sync with Cicada, and rollout the workloads when there are changes.
+- [A Periphery Deployment](#periphery-writing-secrets-and-configmaps) can keep Kubernetes **Secrets and ConfigMaps** in sync with Cicada, and rollout the workloads when there are changes.
 - [Periphery can run as a sidecar](#periphery-as-a-sidecar) and deliver files through tmpfs, and rollout or signal the workloads when there are changes.
 - [Applications can embed the loader](#the-application-loader) to load directly from the Cicada API.
 - Existing cluster tooling such as the [**Secrets Store CSI driver**](#secrets-store-csi-driver) and [**External Secrets Operator**](#external-secrets-operator) read Cicada through its [Vault Compatible API](./ecosystem/vault-api.md).

@@ -109,7 +109,7 @@ spec:
 
 #### Additional notes
 
-- An Ingress terminates TLS for `CICADA_HOST`. The ingress controller's pods are on the cluster's private ranges, so are [trusted by default](./setup/advanced.mdx#client-ip-and-trusted-proxies).
+- An Ingress terminates TLS for `CICADA_HOST`. The ingress controller's pods are on the cluster's private ranges, so are [trusted by default](./advanced.mdx#client-ip-and-trusted-proxies).
 - Pods inside the cluster can use the Service address as their `CICADA_CORE_ADDRESS`, [since it is in `CICADA_EXTRA_HOSTS`](./advanced.mdx#client-ip-and-trusted-proxies).
 - All configuration options take `CICADA_*` variables, including `*_FILE` forms for values mounted from Secrets.
 

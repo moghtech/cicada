@@ -129,8 +129,8 @@ Since the directory is emptied of anything that is not a current secret, an abso
 
 A single Periphery Deployment can serve the entire cluster. Example manifests are available on the [Kubernetes page](./kubernetes.md#periphery-writing-secrets-and-configmaps).
 
-1. [**Create a service account**](./kubernetes.md#1-the-service-account-and-its-role) for Periphery, with a Role allowing it to manage the Secrets of one namespace, or a ClusterRole for every namespace.
-2. [**Create an onboarding key**](./kubernetes.md#2-the-onboarding-key-and-the-grant) bound to the cluster's [trusted issuer](./setup/authentication.mdx#trusted-issuers). This allows the pod to onboard with its service account token. Periphery must have a read grant on all the mounted environments, so make sure to add the necessary groups to the onboarding key.
+1. [**Create a service account**](./kubernetes.md#1-create-the-service-account-and-role) for Periphery, with a Role allowing it to manage the Secrets of one namespace, or a ClusterRole for every namespace.
+2. [**Create an onboarding key**](./kubernetes.md#2-create-the-onboarding-key-and-grants) bound to the cluster's [trusted issuer](./setup/authentication.mdx#trusted-issuers). This allows the pod to onboard with its service account token. Periphery must have a read grant on all the mounted environments, so make sure to add the necessary groups to the onboarding key.
 3. [**Create the Periphery Deployment**](./kubernetes.md#3-the-periphery-deployment), with mount specs naming the environments to write, and [`rollout=` hooks](#rollout-restart-a-kubernetes-workload) naming which workload(s) to restart for each mount.
 
 From then on, changes arrive over the websocket and land in the Secret within a second, and the hook restarts the relevant pods.
