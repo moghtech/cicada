@@ -13,7 +13,7 @@ Cicada is an application for managing encrypted secrets and configuration files,
 - [**Deliver in memory**](./mounts.md): Files are delivered to applications through RAM-backed tmpfs (or live over FUSE), so raw secrets are never written to any disk.
 - [**Manage access centrally**](./access-control.md): Users and devices are assigned groups. Group members implicitly can read the environment and filesystem with exactly the same name, and policies can grant groups more complex rules. All sensitive reads and writes are [recorded for auditing](./audit-logs.md).
 
-While it works well alongside [Komodo](https://komo.do) for container management, it also has first-class support for [systemd services](./systemd.md) and [Kubernetes](./kubernetes.md).
+It works well alongside [Komodo](https://komo.do) for container management, but can be used with a wide range of tooling, including first-class support for [systemd services](./systemd.md) and [Kubernetes](./kubernetes.md).
 
 ## Architecture
 
