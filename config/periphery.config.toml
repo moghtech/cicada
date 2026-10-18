@@ -178,16 +178,18 @@ private_key = "file:/etc/cicada/keys/cperiphery.key"
 ## Default: [] (the onboarding key's whitelist)
 # device_cidr_whitelist = ["10.0.0.0/8"]
 
-## Specify the filesystems to mount using `filesystem_name|kind=tmpfs|mount=/path/to/mount|uid=$UID|gid=$GID|rw=true` syntax.
+## Specify the filesystems to mount using `filesystem_name|kind=tmpfs|local=/path/to/mount|uid=$UID|gid=$GID|rw=true` syntax.
 ## Parameters taking a list (`env=`, `allow=`) use `,` or `+` as separator.
 ##
 ## After the `filesystem_name`, the order of the parameters does not matter.
 ##
-## For the `mount` parameter, relative paths are relative to `$default_mount_root/$name`.
-## If omitted, mounts to `$default_mount_root/$name`, or when a remote `path` is given,
-## to `$default_mount_root/$name/<last component of path>`.
+## The `local` (or `mount`) parameter is the mountpoint on the device, and `remote`
+## (or `path`, `folder`, `file`) a folder or file inside the Cicada filesystem to
+## deliver instead of its root. A relative `local` is relative to
+## `$default_mount_root/$name`. If omitted, mounts to `$default_mount_root/$name`, or
+## when a `remote` is given, to `$default_mount_root/$name/<last component of remote>`.
 ## The mountpoint may not be `$default_mount_root` itself or one of its parents,
-## and an absolute `mount` may not contain `..`.
+## and an absolute `local` may not contain `..`.
 ##
 ## The `kind` (or `type`) parameter selects the mount implementation:
 ## - `tmpfs` (default): Uses a RAM backed tmpfs and keeps the source filesystem
@@ -201,8 +203,8 @@ private_key = "file:/etc/cicada/keys/cperiphery.key"
 ##   Bidirectional`): without it the mount is refused, since the applications would
 ##   never see it. A mount root on a tmpfs the applications share (the host's
 ##   `/run/cicada`) needs neither.
-##   When `path` names a single file, the mount target is that file rather than a
-##   directory, eg. `netbird|path=config.yaml` syncs to `/run/cicada/netbird/config.yaml`.
+##   When `remote` names a single file, the mount target is that file rather than a
+##   directory, eg. `netbird|remote=config.yaml` syncs to `/run/cicada/netbird/config.yaml`.
 ##   This requires the target to be under an existing tmpfs.
 ##   What it delivers is its owner's alone (and root's): the mount directory and
 ##   folders without a perm in Cicada are 0700, files 0600 (write bits off unless
@@ -221,8 +223,8 @@ private_key = "file:/etc/cicada/keys/cperiphery.key"
 ##   `clear=true` (the default), changes made while periphery is not running are lost.
 ##   `rw=true` cannot be combined with `interpolated=true` (it would write resolved
 ##   secrets back into the source).
-## - `kubernetes`: writes the files directly under `path` (the filesystem's
-##   root without it, or the one file `path` names) into a Kubernetes Secret
+## - `kubernetes`: writes the files directly under `remote` (the filesystem's
+##   root without it, or the one file `remote` names) into a Kubernetes Secret
 ##   (`secret=<name>`, default: one named after the filesystem) or ConfigMap
 ##   (`configmap=<name>`) through the cluster's API (the `kubernetes_*`
 ##   fields), one key per file, interpolated with `env` unless
@@ -230,7 +232,7 @@ private_key = "file:/etc/cicada/keys/cperiphery.key"
 ##   else the pod's own), a Secret of `secret_type` (default `Opaque`). A
 ##   folder below the path, and a file whose name is not a key
 ##   (alphanumerics, `-`, `_` and `.`), are skipped with a warning. Takes no
-##   `mount` or `rw` (refused), nor `uid`, `gid`, `allow` or `clear`
+##   `local` or `rw` (refused), nor `uid`, `gid`, `allow` or `clear`
 ##   (ignored): nothing is on the device, and the object stays on shutdown.
 ##   An object that exists without the label
 ##   `app.kubernetes.io/managed-by=cicada-periphery` is never rewritten.
@@ -258,11 +260,11 @@ private_key = "file:/etc/cicada/keys/cperiphery.key"
 ## ```
 ## filesystems = [
 ##   "app1",                                      # mounts app1 to /run/cicada/app1
-##   "app2|mount=relative/path",                  # mounts app2 to /run/cicada/app2/relative/path
-##   "app3|mount=/custom/app3",                   # mounts app3 to /custom/app3
-##   "app4|mount=/custom/app4|uid=1000|rw=true",  # mounts app4 to /custom/app4 with files owned by UID 1000 and GID 1000 with rw
+##   "app2|local=relative/path",                  # mounts app2 to /run/cicada/app2/relative/path
+##   "app3|local=/custom/app3",                   # mounts app3 to /custom/app3
+##   "app4|local=/custom/app4|uid=1000|rw=true",  # mounts app4 to /custom/app4 with files owned by UID 1000 and GID 1000 with rw
 ##   # serves app5 over FUSE at /custom/app5, owned by UID 1000 and GID 999, with 1001 allowed write access, 1002 read only
-##   "app5|kind=fuse|mount=/custom/app5|uid=1000|gid=999|allow=1001:rw,1002",
+##   "app5|kind=fuse|local=/custom/app5|uid=1000|gid=999|allow=1001:rw,1002",
 ##   "app9|env=app/prod",                         # tmpfs at /run/cicada/app9 with secrets from 'app/prod' (and 'app', which it inherits)
 ##   "app6|kind=fuse",                            # serves app6 over FUSE at /run/cicada/app6
 ##   "app7|kind=tmpfs|sync=30s",                  # tmpfs at /run/cicada/app7, resynced every 30s
@@ -278,7 +280,7 @@ filesystems = []
 ## Specify environment mounts: the secrets of one or more
 ## environments written to a file in `.env` syntax, or to a directory
 ## holding one file per secret, using
-## `environment_names|mount=/path/to/file|uid=$UID|sync=60` syntax.
+## `environment_names|local=/path/to/file|uid=$UID|sync=60` syntax.
 ##
 ## Before the first `|`, one or more environments (by id or path, eg.
 ## `app/prod`) separated by `,`. They are merged by Core in order, so
@@ -301,13 +303,13 @@ filesystems = []
 ##   key per secret: `secret=` names it (default: the environments,
 ##   `app/prod` → `app-prod`), `namespace=` places it (default:
 ##   `kubernetes_namespace`, else the pod's own), `secret_type=` sets its
-##   type (default `Opaque`). Such a mount takes no `mount`, `uid`,
+##   type (default `Opaque`). Such a mount takes no `local`, `uid`,
 ##   `gid`, `mode` or `clear`: the Secret is left in place on shutdown.
 ##   A Secret that exists without the label
 ##   `app.kubernetes.io/managed-by=cicada-periphery` is never
 ##   rewritten, and secrets whose name is not a Secret key
 ##   (alphanumerics, `-`, `_` and `.`) are skipped with a warning.
-## - `mount` (or `local`): the file to write, or with `kind=dir` the
+## - `local` (or `mount`): the file to write, or with `kind=dir` the
 ##   directory. Relative paths are relative to `$default_mount_root`.
 ##   When omitted, one environment nests by its path:
 ##   `$default_mount_root/app/prod/.env`, or the directory
@@ -315,7 +317,7 @@ filesystems = []
 ##   in its own directory so it can be bind mounted without exposing
 ##   the mount root). Several join their paths with `-`, each `/`
 ##   becoming `-` (`app/prod,app2/prod` ->
-##   `$default_mount_root/app-prod-app2-prod/.env`), so set `mount` for
+##   `$default_mount_root/app-prod-app2-prod/.env`), so set `local` for
 ##   those. When the target is not RAM backed (tmpfs), a warning is
 ##   logged, as the secrets are then written to persistent storage.
 ## - `uid` / `gid`: owner of the file(s). Defaults to the periphery
@@ -338,10 +340,10 @@ filesystems = []
 ## ```
 ## environments = [
 ##   "app/prod",                 # app/prod's secrets (app's included) to /run/cicada/app/prod/.env
-##   "env1|mount=app1.env",      # writes env1 secrets to /run/cicada/app1.env
-##   "env2,env3|mount=app2.env", # env2 and env3 merged, env3 overrides env2, to /run/cicada/app2.env
+##   "env1|local=app1.env",      # writes env1 secrets to /run/cicada/app1.env
+##   "env2,env3|local=app2.env", # env2 and env3 merged, env3 overrides env2, to /run/cicada/app2.env
 ##   "env4|uid=1000|sync=30",    # /run/cicada/env4/.env owned by 1000:1000, re-fetched every 30s
-##   "env5|kind=dir|mount=app5", # one file per secret under /run/cicada/app5/
+##   "env5|kind=dir|local=app5", # one file per secret under /run/cicada/app5/
 ## ]
 ## ```
 ## Env: CICADA_ENVIRONMENTS (specs separated by `;` or newlines, since `,`
@@ -425,7 +427,7 @@ environments = []
 ## A hook fires when a sync pass wrote different bytes, and for FUSE
 ## mounts (which write nothing) once what the mount serves moved, as
 ## the change events Core pushes tell: its environments' fingerprint
-## for an environments change, the listing of its `path=` folder for a
+## for an environments change, the listing of its `remote=` folder for a
 ## filesystem change, any change for a whole filesystem mount. On a
 ## mount's first sync after a start it fires only when the target
 ## already held different, non-empty contents: with the default
@@ -512,7 +514,7 @@ default_sync_interval = "300s"
 ## Specify the default filesystem mount root when
 ## mount points are ommitted or relative.
 ## Entries under it which are no longer configured (removed, or
-## moved to a custom `mount`) are left in place, never removed:
+## moved to a custom `local`) are left in place, never removed:
 ## the root may be shared with other periphery instances or other
 ## software. Clean them up by hand.
 ## Below the root, each target is reached from the root one directory
@@ -521,7 +523,7 @@ default_sync_interval = "300s"
 ## anyone but root or the periphery user (a leftover of another setup)
 ## makes that mount refuse to start, naming it: remove it or chown it.
 ## So peripheries sharing a root run as the same user (or root) when
-## their targets share directories. An absolute `mount=` elsewhere is
+## their targets share directories. An absolute `local=` elsewhere is
 ## the operator's path, resolved normally (its last component
 ## following a symlink): it must sit in a directory only root or the
 ## periphery user can change.

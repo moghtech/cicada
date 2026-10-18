@@ -1101,7 +1101,7 @@ impl Filesystem for FuseFs {
       reply.error(Errno::EINVAL);
       return;
     }
-    // Both parents: on a `path=` mount, a move into the mount root
+    // Both parents: on a `remote=` mount, a move into the mount root
     // targets the path's folder, not the filesystem root.
     let parent = self.resolve_ino(parent);
     let newparent = self.resolve_ino(newparent);
@@ -1268,7 +1268,7 @@ impl FuseFs {
 
   /// The mode of the node the kernel means by `ino`, a metadata
   /// read (see [super::OpenFile]) except for the root without
-  /// `path=`, which is no node.
+  /// `remote=`, which is no node.
   fn perm(&self, ino: u64) -> Result<u16, Errno> {
     let ino = self.resolve_ino(ino);
     if ino == 1 {

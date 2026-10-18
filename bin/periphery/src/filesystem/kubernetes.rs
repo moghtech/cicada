@@ -1,11 +1,11 @@
 //! Filesystem mounts into a Kubernetes Secret or ConfigMap
 //! (`kind=kubernetes`, see [crate::kubernetes]): the files directly
-//! under the mounted path (or the one file `path=` names), their
+//! under the mounted path (or the one file `remote=` names), their
 //! contents interpolated as a read-only tmpfs mount delivers them,
 //! kept as the keys of one object through the cluster's API. The
 //! object is a flat map, so a folder below the path cannot be
 //! carried and is skipped, with a warning: mount it as an object of
-//! its own with `path=`.
+//! its own with `remote=`.
 //!
 //! The listing (metadata) runs every sync; a file's contents are
 //! read only when its `updated_at` moved or the interpolation
@@ -193,7 +193,7 @@ fn fetch(
         // pass fails, rather than empty the object of its keys.
         let Some(key) = kubernetes::secret_key(&item.name) else {
           anyhow::bail!(
-            "{:?} is not usable as a key (alphanumerics, '-', '_' and '.') | rename the file, or mount its folder with path=",
+            "{:?} is not usable as a key (alphanumerics, '-', '_' and '.') | rename the file, or mount its folder with remote=",
             item.name
           );
         };
@@ -225,7 +225,7 @@ fn fetch(
       NodeKind::Folder => {
         if !cache.warned(format!("folder {}", item.name)) {
           warn!(
-            "[K8S] Filesystem {}: skipping folder {:?}, which a Secret or ConfigMap cannot hold | mount it as an object of its own with path=",
+            "[K8S] Filesystem {}: skipping folder {:?}, which a Secret or ConfigMap cannot hold | mount it as an object of its own with remote=",
             options.name, item.name
           );
         }
@@ -283,7 +283,7 @@ fn fetch_file(
     .map_err(|e| {
       if crate::api::too_large(&e) {
         e.context(format!(
-          "{:?} is too large to fetch over this transport, and a Secret or ConfigMap holds 1 MiB at most | use transport=http for this mount, or leave the file out with path=",
+          "{:?} is too large to fetch over this transport, and a Secret or ConfigMap holds 1 MiB at most | use transport=http for this mount, or leave the file out with remote=",
           item.name
         ))
       } else {

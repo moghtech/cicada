@@ -217,7 +217,7 @@ pub struct EventMount {
   mount: MountRef,
   filesystem: FilesystemId,
   interpolated: bool,
-  /// The folder it serves (`path=`), when not the whole filesystem.
+  /// The folder it serves (`remote=`), when not the whole filesystem.
   path: Option<PathBuf>,
   transport: crate::options::Transport,
   /// What it served when last looked at, per [Probe] (see
@@ -458,7 +458,7 @@ impl Dispatcher {
   }
 
   /// See [filesystem_changed]. A mount of the whole filesystem
-  /// serves every change of it; one of a folder (`path=`) only the
+  /// serves every change of it; one of a folder (`remote=`) only the
   /// changes below it, which its listing tells ([Probe::Listing]).
   fn filesystem_changed(self: &Arc<Self>, id: &FilesystemId) {
     for (index, event_mount) in self.event_mounts.iter().enumerate() {
@@ -1012,7 +1012,7 @@ mod tests {
   /// Core's change events reach the FUSE mounts only (a tmpfs
   /// mount reports through its sync pass): a filesystem's event
   /// its own mounts, an everything event all of them. (An
-  /// environments event, and a filesystem event for a `path=`
+  /// environments event, and a filesystem event for a `remote=`
   /// mount, first look at what the mount serves: see
   /// fuse_hooks_fire_when_what_the_mount_serves_moved.)
   #[tokio::test(start_paused = true)]
@@ -1133,7 +1133,7 @@ mod tests {
   /// event alone (C6-12): an environments event comes for any
   /// environment a mount of the device names, and fires an
   /// interpolated mount only once the fingerprint of its own
-  /// environments moved; a filesystem event fires a `path=` mount
+  /// environments moved; a filesystem event fires a `remote=` mount
   /// only once the listing below its folder did. When that cannot
   /// be told (no look yet, a volatile fingerprint, a failing look),
   /// it fires, as before.
@@ -1177,7 +1177,7 @@ mod tests {
     answer(&answers, "app", Probe::Secrets, Ok(Some(b"fp2")));
     assert!(!dispatcher.moved(app, Probe::Secrets));
 
-    // A path= mount, by its listing.
+    // A remote= mount, by its listing.
     answer(&answers, "conf", Probe::Listing, Ok(Some(b"l1")));
     assert!(dispatcher.moved(conf, Probe::Listing));
     assert!(!dispatcher.moved(conf, Probe::Listing));

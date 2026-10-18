@@ -540,7 +540,7 @@ impl FuseFs {
 
   /// The Cicada inode the kernel means by `ino`. The kernel always
   /// addresses the mount root as inode 1, which is the Cicada
-  /// filesystem root only without `path=`: with one, the root is
+  /// filesystem root only without `remote=`: with one, the root is
   /// that folder's inode. Every inode (or parent inode) the kernel
   /// hands over goes through here.
   fn resolve_ino(&self, ino: u64) -> u64 {

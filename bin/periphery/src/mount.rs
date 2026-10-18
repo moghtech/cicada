@@ -760,7 +760,7 @@ pub async fn mounts() -> anyhow::Result<()> {
         && let Some(legacy) = options.legacy_default_mountpoint()
       {
         error!(
-          "The default path of {} is {:?}; it used to be {:?} | set an explicit mount= on this spec to place it elsewhere",
+          "The default path of {} is {:?}; it used to be {:?} | set an explicit local= on this spec to place it elsewhere",
           mount.label(),
           mount.mountpoint(),
           legacy,
@@ -915,7 +915,7 @@ pub fn target_set_up(mountpoint: &Path) {
 /// Only the mounts that run and set up their target are cleared
 /// (see [target_set_up]): one refused at startup never owned what
 /// is at its mountpoint, which is exactly what its refusal
-/// protected (a `kind=dir|mount=/etc/nginx` would otherwise be
+/// protected (a `kind=dir|local=/etc/nginx` would otherwise be
 /// emptied here after all).
 #[instrument("ClearAllMounts")]
 pub fn clear_all() {
@@ -1370,7 +1370,7 @@ mod tests {
   /// The shutdown-budget fallback used to clear every configured
   /// mount, the ones refused at startup included: a secret
   /// directory refused for holding foreign entries (a misconfigured
-  /// `mount=/etc/nginx`) was emptied after all. Only the mounts
+  /// `local=/etc/nginx`) was emptied after all. Only the mounts
   /// that set up their target are cleared now.
   #[test]
   fn the_fallback_clear_leaves_refused_mounts_alone() {

@@ -58,7 +58,7 @@ pub const FILESYSTEM_ANNOTATION: &str =
   "cicada.moghtech.com/filesystem";
 pub const PATH_ANNOTATION: &str = "cicada.moghtech.com/path";
 /// What every annotation of Periphery's starts with: one an object
-/// carries that its mount no longer sets (a dropped `path=`) is
+/// carries that its mount no longer sets (a dropped `remote=`) is
 /// removed along with a sync.
 const ANNOTATION_PREFIX: &str = "cicada.moghtech.com/";
 /// The most an object's entries may hold: the API's limit on a
@@ -448,7 +448,7 @@ impl Kubernetes {
     // object (422) on every attempt, each carrying it whole.
     if size > MAX_OBJECT_BYTES {
       return Err(anyhow!(
-        "{what}: the entries hold {size} bytes, over the {MAX_OBJECT_BYTES} a Secret or ConfigMap holds | leave some out (a filesystem mount with path=), or split them over several mounts"
+        "{what}: the entries hold {size} bytes, over the {MAX_OBJECT_BYTES} a Secret or ConfigMap holds | leave some out (a filesystem mount with remote=), or split them over several mounts"
       ));
     }
     let current = self.get_object(target).await?;
@@ -488,7 +488,7 @@ impl Kubernetes {
           &current.data,
           &current.binary_data,
         );
-        // Stale metadata alone (the mount's path= or env= changed,
+        // Stale metadata alone (the mount's remote= or env= changed,
         // the files did not) is brought current by a write that
         // runs no hook, nothing in it having changed.
         if plan.is_empty()

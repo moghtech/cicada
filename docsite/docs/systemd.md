@@ -93,7 +93,7 @@ onboarding_key = "O_XXXXXXXXXXXXXXXXXXXXXXXXXXXX_O"
 device_name = "$(hostname)" # works because Periphery is systemd service
 
 filesystems = [
-  "wireguard|mount=/etc/wireguard|env=wireguard/gw1",
+  "wireguard|local=/etc/wireguard|env=wireguard/gw1",
 ]
 hooks = [
   # Apply the new keys and peers without taking the interface down
@@ -201,7 +201,7 @@ device_name = "$(hostname)" # works because Periphery is systemd service
 
 filesystems = [
   # uid of the vector user, see `id -u vector`
-  "vector|mount=/etc/vector|uid=997",
+  "vector|local=/etc/vector|uid=997",
 ]
 hooks = [
   "vector|process=vector|signal=HUP",
@@ -231,7 +231,7 @@ journalctl -u vector -f    # See "Reloaded config" after each change in Cicada
 
 Nomad clients run on the host to drive tasks, often with Consul agents running alongside them. Their configuration carries a gossip encryption key, agent tokens, and TLS material.
 
-One filesystem can hold both Nomad and Consul configuration in their own folders, with each mounted over their canonical host directories (`/etc/nomad.d`, `/etc/consul.d`) with `path=` and `mount=`. An [exec change hook](./mounts.md#exec-run-a-command) per mountpoint runs the corresponding reload command for each.
+One filesystem can hold both Nomad and Consul configuration in their own folders, with each mounted over their canonical host directories (`/etc/nomad.d`, `/etc/consul.d`) with `remote=` and `local=`. An [exec change hook](./mounts.md#exec-run-a-command) per mountpoint runs the corresponding reload command for each.
 
 ```hcl title="main.tf"
 resource "cicada_environment" "hashistack" {
@@ -322,8 +322,8 @@ device_name = "nomad-client-1"
 
 filesystems = [
   # uid of the consul user, see `id -u consul`
-  "hashistack|path=consul|mount=/etc/consul.d|env=hashistack/dc1|uid=998",
-  "hashistack|path=nomad|mount=/etc/nomad.d|env=hashistack/dc1",
+  "hashistack|remote=consul|local=/etc/consul.d|env=hashistack/dc1|uid=998",
+  "hashistack|remote=nomad|local=/etc/nomad.d|env=hashistack/dc1",
 ]
 hooks = [
   # Two mounts of the same filesystem, so select them by mountpoint

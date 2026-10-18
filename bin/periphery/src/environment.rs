@@ -270,7 +270,7 @@ fn ensure_target_below(
 /// every sync, so a target outside the mount root that already
 /// holds entries this mount never creates — subdirectories,
 /// symlinks, special files — is almost certainly a misconfigured
-/// `mount=` (a directory belonging to something else): refused for
+/// `local=` (a directory belonging to something else): refused for
 /// good, rather than emptied. Regular files are left to the sync
 /// (an earlier run's secrets kept with `clear=false`, or stale
 /// ones to prune). Inside the mount root, everything is

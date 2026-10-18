@@ -245,7 +245,19 @@ pub(crate) fn parse_bool_value(
   }
 }
 
-/// The `mount=` (or `local=`) parameter. An absolute value is taken
+/// The first of `keys` present in a spec, with the key as the spec
+/// spelled it, so a refusal can name the parameter that was used.
+/// The primary spelling comes first and wins when a spec gives both.
+fn spec_param<'a>(
+  kv_map: &HashMap<&'a str, &'a str>,
+  keys: &[&'static str],
+) -> Option<(&'static str, &'a str)> {
+  keys
+    .iter()
+    .find_map(|key| kv_map.get(*key).map(|value| (*key, *value)))
+}
+
+/// The `local=` (or `mount=`) parameter. An absolute value is taken
 /// as is, without `..`: every check on a mountpoint (never the
 /// mount root or one of its parents, never inside another mount, a
 /// secret directory's foreign entries) compares paths component by
@@ -256,17 +268,20 @@ pub(crate) fn parse_bool_value(
 /// per-filesystem layout. Only plain name components are accepted
 /// below the root. An empty value is refused rather than silently
 /// meaning "the directory it would have resolved under".
-fn validate_relative_mount(mount: &str) -> anyhow::Result<&Path> {
+fn validate_relative_mount<'a>(
+  key: &str,
+  mount: &'a str,
+) -> anyhow::Result<&'a Path> {
   if mount.is_empty() {
     return Err(anyhow!(
-      "Invalid empty mount= | remove the parameter to use the default mountpoint, or give it a path"
+      "Invalid empty {key}= | remove the parameter to use the default mountpoint, or give it a path"
     ));
   }
   let path = Path::new(mount);
   if path.is_absolute() {
     if has_parent_dir(path) {
       return Err(anyhow!(
-        "Invalid mount={mount} | an absolute mountpoint may not contain '..', which the checks on mountpoints cannot see through | give the path without it"
+        "Invalid {key}={mount} | an absolute mountpoint may not contain '..', which the checks on mountpoints cannot see through | give the path without it"
       ));
     }
     return Ok(path);
@@ -275,7 +290,7 @@ fn validate_relative_mount(mount: &str) -> anyhow::Result<&Path> {
     !matches!(component, Component::Normal(_) | Component::CurDir)
   }) {
     return Err(anyhow!(
-      "Invalid mount={mount} | a relative mountpoint resolves under the mount root and may not contain '..' | use an absolute path to mount elsewhere"
+      "Invalid {key}={mount} | a relative mountpoint resolves under the mount root and may not contain '..' | use an absolute path to mount elsewhere"
     ));
   }
   Ok(path)
@@ -291,7 +306,7 @@ fn validate_relative_mount(mount: &str) -> anyhow::Result<&Path> {
 /// any entry a mount writes ([is_plain_file_name]), the length
 /// included: Core does not limit it, but a longer entry cannot be
 /// created. Only checked where the name places the mount: an
-/// absolute `mount=` does not use it.
+/// absolute `local=` does not use it.
 ///
 /// [is_plain_file_name]: crate::filesystem::is_plain_file_name
 fn validate_filesystem_name(name: &str) -> anyhow::Result<&Path> {
@@ -332,7 +347,7 @@ fn environment_path(item: &str) -> anyhow::Result<PathBuf> {
   Ok(path)
 }
 
-/// The default mountpoint of an environment mount (no `mount=`).
+/// The default mountpoint of an environment mount (no `local=`).
 /// One environment nests its path as directories: `app/prod` is
 /// written to `<root>/app/prod/.env` (or the directory
 /// `<root>/app/prod` for `kind=dir`), so a child's file sits in a
@@ -341,7 +356,7 @@ fn environment_path(item: &str) -> anyhow::Result<PathBuf> {
 /// the `-` joined name of old (`base,prod` → `<root>/base-prod/.env`),
 /// each item's `/` replaced by `-` so the file stays one level
 /// below the root; such mounts are better placed by an explicit
-/// `mount=`. Every item is validated by [environment_path] first.
+/// `local=`. Every item is validated by [environment_path] first.
 fn default_mountpoint(
   root: &Path,
   environments: &[String],
@@ -548,12 +563,9 @@ impl FilesystemMountOptions {
 
     let kv_map = parse_kv_map(rest);
 
-    let path = kv_map
-      .get("path")
-      .or(kv_map.get("folder"))
-      .or(kv_map.get("file"))
-      .or(kv_map.get("remote"))
-      .map(PathBuf::from);
+    let path =
+      spec_param(&kv_map, &["remote", "path", "folder", "file"])
+        .map(|(_, path)| PathBuf::from(path));
 
     let kind = MountKind::from_str(
       kv_map
@@ -574,12 +586,13 @@ impl FilesystemMountOptions {
     let base = || -> anyhow::Result<PathBuf> {
       Ok(root.join(validate_filesystem_name(&filesystem.name)?))
     };
-    let mountpoint = match kv_map.get("mount").or(kv_map.get("local"))
-    {
-      Some(mount) => match validate_relative_mount(mount)? {
-        mount if mount.is_absolute() => mount.to_path_buf(),
-        mount => base()?.join(mount),
-      },
+    let mountpoint = match spec_param(&kv_map, &["local", "mount"]) {
+      Some((key, mount)) => {
+        match validate_relative_mount(key, mount)? {
+          mount if mount.is_absolute() => mount.to_path_buf(),
+          mount => base()?.join(mount),
+        }
+      }
       None => match path.as_ref().and_then(|path| path.file_name()) {
         Some(name) => base()?.join(name),
         None => base()?,
@@ -676,7 +689,7 @@ impl FilesystemMountOptions {
     })
   }
 
-  /// A `kind=kubernetes` spec: the files directly under `path=`
+  /// A `kind=kubernetes` spec: the files directly under `remote=`
   /// (the whole filesystem's root without it) written into the
   /// Secret `secret=` or the ConfigMap `configmap=` (default: a
   /// Secret named after the filesystem, see
@@ -684,7 +697,7 @@ impl FilesystemMountOptions {
   /// (default: `kubernetes_namespace`, else the pod's own), a
   /// Secret of `secret_type=` (default `Opaque`), interpolated with
   /// `env=` unless `interpolated=false`. Nothing is written to the
-  /// device and nothing is written back: `mount=` and `rw=true` are
+  /// device and nothing is written back: `local=` and `rw=true` are
   /// refused, and the file parameters (owner, allowed uids, the
   /// shutdown clear) are ignored with a warning.
   fn parse_kubernetes(
@@ -696,9 +709,9 @@ impl FilesystemMountOptions {
       ENVIRONMENTS_ANNOTATION, FILESYSTEM_ANNOTATION, ObjectKind,
       ObjectTarget, PATH_ANNOTATION,
     };
-    if kv_map.contains_key("mount") || kv_map.contains_key("local") {
+    if let Some((key, _)) = spec_param(kv_map, &["local", "mount"]) {
       return Err(anyhow!(
-        "Invalid mount= with kind=kubernetes | the files are not mounted on the device: name the object with secret= or configmap= (and place it with namespace=)"
+        "Invalid {key}= with kind=kubernetes | the files are not mounted on the device: name the object with secret= or configmap= (and place it with namespace=)"
       ));
     }
     if parse_bool(kv_map, "rw", false) {
@@ -1027,11 +1040,11 @@ pub struct EnvironmentMountOptions {
   /// environments win on secret name collisions, and a child over
   /// its ancestors wherever they are listed.
   ///
-  /// Without `mount=`, one environment is written under its path
+  /// Without `local=`, one environment is written under its path
   /// (`<root>/app/prod/.env`); several keep the `-` joined name
   /// with `/` replaced (`app/prod,app2/prod` →
   /// `<root>/app-prod-app2-prod/.env`), so a multi-environment
-  /// mount of paths should set `mount=` explicitly.
+  /// mount of paths should set `local=` explicitly.
   pub environments: Vec<String>,
   /// The layout the secrets are written in.
   pub format: EnvironmentFormat,
@@ -1087,8 +1100,10 @@ impl EnvironmentMountOptions {
     // environments.
     let root = &periphery_config().default_mount_root;
     let local_mountpoint =
-      match kv_map.get("mount").or(kv_map.get("local")) {
-        Some(mount) => root.join(validate_relative_mount(mount)?),
+      match spec_param(&kv_map, &["local", "mount"]) {
+        Some((key, mount)) => {
+          root.join(validate_relative_mount(key, mount)?)
+        }
         None => default_mountpoint(root, &environments, format)?,
       };
     validate_mountpoint(&local_mountpoint, root)?;
@@ -1117,15 +1132,15 @@ impl EnvironmentMountOptions {
   /// [crate::kubernetes::default_namespace]), of `secret_type=`
   /// (default `Opaque`). The names go into API paths, so they are
   /// held to the API's rules here. Nothing is written to the
-  /// device: `mount=` is refused, and the file parameters (owner,
+  /// device: `local=` is refused, and the file parameters (owner,
   /// mode, the shutdown clear) are ignored with a warning.
   fn parse_kubernetes(
     environments: Vec<String>,
     kv_map: &HashMap<&str, &str>,
   ) -> anyhow::Result<EnvironmentMountOptions> {
-    if kv_map.contains_key("mount") || kv_map.contains_key("local") {
+    if let Some((key, _)) = spec_param(kv_map, &["local", "mount"]) {
       return Err(anyhow!(
-        "Invalid mount= with kind=kubernetes | a Kubernetes Secret is not mounted on the device: name it with secret= (and place it with namespace=)"
+        "Invalid {key}= with kind=kubernetes | a Kubernetes Secret is not mounted on the device: name it with secret= (and place it with namespace=)"
       ));
     }
     for key in ["uid", "gid", "mode", "perm", "clear"] {
@@ -1201,7 +1216,7 @@ impl EnvironmentMountOptions {
   }
 
   /// Whether this mount sits at the default mountpoint (no
-  /// `mount=` of its own). The default of an environment file
+  /// `local=` of its own). The default of an environment file
   /// moved from `<root>/<names>.env` to `<root>/<names>/.env`, so
   /// a mount refused at the default path can say so.
   pub fn uses_default_mountpoint(&self) -> bool {
@@ -1326,6 +1341,15 @@ mod tests {
       mountpoint("app|path=conf/config.yaml|mount=netbird.yaml"),
       root.join("app/netbird.yaml")
     );
+    // The primary spellings place the mount the same as the aliases
+    assert_eq!(
+      mountpoint("app|remote=conf/config.yaml|local=netbird.yaml"),
+      root.join("app/netbird.yaml")
+    );
+    assert_eq!(
+      mountpoint("app|local=/custom/app"),
+      PathBuf::from("/custom/app")
+    );
   }
 
   #[test]
@@ -1335,15 +1359,21 @@ mod tests {
     // in the mount root: `..` would escape it, putting the mount
     // (and with rw=true, write-back) somewhere nothing else on this
     // device expects, so it is refused at parse time.
-    for spec in [
-      "app|mount=../x",
-      "app|mount=sub/../../x",
-      "app|mount=..",
-      "app|local=../x",
+    for (spec, param) in [
+      ("app|mount=../x", "mount=../x"),
+      ("app|mount=sub/../../x", "mount=sub/../../x"),
+      ("app|mount=..", "mount=.."),
+      ("app|local=../x", "local=../x"),
     ] {
       let err = FilesystemMountOptions::parse(spec, &filesystems)
-        .unwrap_err();
-      assert!(err.to_string().contains(".."), "spec {spec:?}: {err}");
+        .unwrap_err()
+        .to_string();
+      assert!(err.contains(".."), "spec {spec:?}: {err}");
+      // The refusal names the parameter as the spec spelled it
+      assert!(
+        err.contains(&format!("Invalid {param}")),
+        "spec {spec:?}: {err}"
+      );
     }
     for spec in ["env1|mount=../x.env", "env1|mount=a/../b.env"] {
       let err = EnvironmentMountOptions::parse(spec).unwrap_err();
@@ -1463,13 +1493,16 @@ mod tests {
         "spec {spec:?}: {err}"
       );
     }
-    // An empty mount= is a typo, never "the directory it would
-    // resolve under".
-    for spec in ["app|mount=", "app|local="] {
+    // An empty local= is a typo, never "the directory it would
+    // resolve under". The refusal names the parameter as spelled.
+    for (spec, param) in [
+      ("app|mount=", "empty mount="),
+      ("app|local=", "empty local="),
+    ] {
       let err = FilesystemMountOptions::parse(spec, &filesystems)
         .unwrap_err();
       assert!(
-        err.to_string().contains("empty mount="),
+        err.to_string().contains(param),
         "spec {spec:?}: {err}"
       );
     }
@@ -1745,7 +1778,7 @@ mod tests {
   /// An environment item decides the default mountpoint under the
   /// mount root, so a segment that would leave its directory (or
   /// name nothing) is refused at parse time. With an explicit
-  /// `mount=` the item only reaches Core, which refuses it there.
+  /// `local=` the item only reaches Core, which refuses it there.
   #[test]
   fn rejects_environment_items_that_escape_the_root() {
     let long =
@@ -1835,7 +1868,7 @@ mod tests {
   /// A `kind=kubernetes` filesystem spec names a Secret (by
   /// default after the filesystem) or a ConfigMap instead of a
   /// path, interpolated unless said otherwise, declared to Core by
-  /// the object's kind; `mount=` and `rw=true` are refused, the
+  /// the object's kind; `local=` and `rw=true` are refused, the
   /// names held to the API's rules, the file parameters ignored.
   #[test]
   fn parses_kubernetes_filesystem_specs() {
@@ -1944,7 +1977,7 @@ mod tests {
   /// derived from the environments unless `secret=` says
   /// otherwise, in the given namespace (no pod to take one from
   /// here), declared to Core as `<namespace>/<name>` of the
-  /// Kubernetes kind; `mount=` is refused, the names are held to
+  /// Kubernetes kind; `local=` is refused, the names are held to
   /// the API's rules, and the file parameters are ignored.
   #[test]
   fn parses_kubernetes_secret_specs() {

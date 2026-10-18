@@ -6,13 +6,13 @@
 //! [super::environments_changed]), which are coarser than what one
 //! mount serves: an environments event comes for any environment a
 //! mount of the device names, a filesystem event for any change in
-//! the filesystem, outside a `path=` mount's folder too. Firing on
+//! the filesystem, outside a `remote=` mount's folder too. Firing on
 //! the event alone restarted applications for changes they never
 //! see. So the part an event concerns is looked at again ([probe])
 //! and compared with the last look before the hooks fire: the
 //! mount's environments' fingerprint (Core's hash of their secret
 //! material, which the environment mounts compare too, see
-//! [crate::secrets]), or the listing below the folder a `path=`
+//! [crate::secrets]), or the listing below the folder a `remote=`
 //! mount serves.
 
 use std::{os::unix::ffi::OsStrExt as _, path::PathBuf};
@@ -33,7 +33,7 @@ pub enum Probe {
   /// The secret material of its environments (interpolated
   /// mounts).
   Secrets,
-  /// The nodes below the folder it serves (`path=` mounts).
+  /// The nodes below the folder it serves (`remote=` mounts).
   Listing,
 }
 
@@ -57,7 +57,7 @@ pub fn probe(
   }
 }
 
-/// A digest of everything below the folder a `path=` mount serves,
+/// A digest of everything below the folder a `remote=` mount serves,
 /// metadata only (no content read, nothing Core audits): every
 /// node's path below it, kind, mode, interpolation mode and
 /// `updated_at` (which Core bumps on any change of the node), the
