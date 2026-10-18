@@ -31,24 +31,17 @@ The kind determines the source of the encryption key:
 
 ## The first key
 
-By default, Core creates a [disk key](#disk-keys) named **Local** on its first start against an empty database. This key is given both the _Default_ and the _App Key_ flags, with its key file generated at `first_key_path`. The first key creation can be skipped with `skip_first_key_creation = true`.
+By default, Core creates a [disk key](#disk-keys) named **Local** on its first start against an empty database. This key is given both the _Default_ and the _App Key_ flags, with its key file generated at `first_key_path`. An existing file at the path is used in place, as for any Disk key. The default path is `/config/keys/local.ec`, so it is stored under the `/config/keys` mount. The first key creation can be skipped with `skip_first_key_creation = true`.
 
 ```toml title="core.config.toml"
-## Where the first key's file is generated: on the `keys` volume.
-## Running Core outside Docker, point it at a directory Core can
-## write (created if missing).
+## The path to the first key's file.
+## Must be persisted through a volume or bind mount.
 first_key_path = "/config/keys/local.ec" # CICADA_FIRST_KEY_PATH
 
 ## Start without a first key. The install then has no encryption
-## key until an admin creates one.
+## key until an admin creates one. For use with Terraform.
 skip_first_key_creation = false # CICADA_SKIP_FIRST_KEY_CREATION
 ```
-
-- **An existing file at the path is adopted**, as for any Disk key, so a database restored or wiped while the `keys` volume survived gets the Local key back with the same material.
-- **Back the `keys` volume up with the database** (see [Backup](./setup/backup.md)): like every Disk key file, `local.ec` is the only copy of the material.
-- **Only while the install has no key at all**, archived ones included. An install that has or had keys never gets a second one, and purging every key brings it back on the next start.
-
-It is a regular key afterwards: rename it, move the flags to another key, [bulk move](#rotation) everything off it onto a Memory or KMS key when the material should never sit on the Core host, archive it. With `skip_first_key_creation`, nothing can be stored until an admin creates a key (see [App secrets](#app-secrets) for what a missing app key refuses). A first key Core cannot create, for example at an unwritable path, is a warning in the startup log, never a failed start: the install is simply in that same state.
 
 ## Memory keys
 
