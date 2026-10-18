@@ -1,11 +1,10 @@
 # Kubernetes
 
-Cicada supports multiple ways to distribute configuration and secrets to 
-There are a number of ways applications running in Kubernetes can load configuration from Cicada. Cicada Core can run anywhere the cluster can reach, and nothing Cicada-specific has to run in the pods.
+Cicada supports multiple ways to distribute configuration and secrets to Kubernetes pods. Cicada Core can be run [inside](./setup/index.mdx#deploy-on-a-kubernetes-cluster) or outside the cluster, and nothing Cicada-specific has to run in the pods.
 
 - [A Periphery Deployment](#periphery-writing-secrets-and-configmaps) can keep Kubernetes **Secrets and ConfigMaps** in sync with Cicada, and rollout the workloads when there are changes.
 - [Periphery can run as a sidecar](#periphery-as-a-sidecar) and deliver files through tmpfs, and rollout or signal the workloads when there are changes.
-- [Applications can embed the loader](#the-application-loader) to load directly from the Cicada API.
+- [Applications can embed the loader](#application-loader) to load directly from the Cicada API.
 - Existing cluster tooling such as the [**Secrets Store CSI driver**](#secrets-store-csi-driver) and [**External Secrets Operator**](#external-secrets-operator) read Cicada through its [Vault Compatible API](./ecosystem/vault-api.md).
 
 Every flow authenticates to Cicada with its own **service account token**. No long-lived Cicada credentials are required.
@@ -196,7 +195,7 @@ resource "cicada_policy" "apps" {
 }
 ```
 
-### 3. The Periphery Deployment
+### 3. Create the Periphery Deployment
 
 The Periphery pod gets a projected token for Cicada's audience, which Periphery uses [to onboard](./setup/connect-devices.mdx#onboard-with-a-platform-token) as a device. The mounts name the Secret and the ConfigMap to write, and the hook the Deployment to roll. When running Periphery inside a pod, the cluster's API, the namespace, and the service account's token require no additonal configuration.
 
@@ -255,9 +254,9 @@ spec:
           emptyDir: {}
 ```
 
-### 4. The application
+### 4. Deploy the application
 
-The application reads the Secret and the ConfigMap like any other, and the hook rolls it when they change.
+The application reads the Secret and the ConfigMap like any other. The Periphery [change hook](./mounts.md#rollout-restart-a-kubernetes-workload) rolls it when these are changed.
 
 ```yaml title="app.yaml"
 apiVersion: apps/v1
@@ -300,7 +299,7 @@ See [Kubernetes Secret mounts](./mounts.md#kubernetes-secret-mounts), [Kubernete
 
 ## Periphery as a sidecar
 
-An application that reads files can get them from a Periphery sidecar writing to a tmpfs the two share (an `emptyDir` in memory). The sidecar runs as a native init container with `restartPolicy: Always`, so the application starts only once every mount has completed its first sync, and a [`process=` hook](./mounts.md#process-signal-a-process-in-a-shared-pid-namespace) signals it on changes.
+Any application that reads files for configuration can get them from a Periphery sidecar via a shared tmpfs (an `emptyDir` in memory). The sidecar runs as a native init container with `restartPolicy: Always`, so the application starts only once every mount has completed its first sync, and a [`process=` hook](./mounts.md#process-signal-a-process-in-a-shared-pid-namespace) signals it to restart on changes.
 
 ```yaml title="app-with-sidecar.yaml"
 spec:
@@ -358,18 +357,29 @@ spec:
       emptyDir: {}
 ```
 
-## The application loader
+## Application loader
 
-An application that embeds the [loader](./application-loader.md) needs nothing else in the pod: it onboards with the same projected token, loads files and environments straight into memory, and either reloads through its change callbacks or exits on a change and lets the kubelet restart it.
+An application that reads its configuration through the [loader](./application-loader.md) needs nothing else in the pod. It onboards with the same projected token and loads its configuration straight from Cicada into memory. Applications built on `mogh_config` do this with no code by taking `cicada://` paths wherever they accept configuration files, so the pod below runs [Komodo](https://komo.do/) from the same `core.config.toml` as the [Komodo example](./intro.md#loading-komodo-configuration-from-cicada). It will exit on a change for the kubelet to restart with the new configuration.
 
-```yaml title="app-with-loader.yaml"
+```yaml title="komodo.yaml"
 spec:
-  serviceAccountName: app
+  serviceAccountName: komodo
   containers:
-    - name: app
-      image: ghcr.io/example/app # built with cicada_loader
+    - name: komodo-core
+      image: ghcr.io/moghtech/komodo-core:2
       env:
+        - {
+            # Komodo's config file, kept in Cicada filesystem `komodo` and
+            # interpolated with environment `komodo`
+            name: KOMODO_CONFIG_PATHS,
+            value: cicada://komodo/core.config.toml?env=komodo,
+          }
         - { name: CICADA_CORE_ADDRESS, value: https://cicada.example.com }
+        - {
+            # Exit with code 75 on a change. The container restarts with the new configuration.
+            name: CICADA_EXIT_ON_CHANGE,
+            value: "true",
+          }
         - {
             name: CICADA_ONBOARDING_TOKEN,
             value: file:/var/run/secrets/cicada/token,
@@ -378,11 +388,10 @@ spec:
             name: CICADA_DEVICE_NAME,
             valueFrom: { fieldRef: { fieldPath: metadata.name } },
           }
-        - { name: CICADA_ENVIRONMENTS, value: app/prod }
-        - { name: CICADA_EXIT_ON_CHANGE, value: "true" } # exit 75 on a change: the container restarts into the new configuration
       volumeMounts:
         - {
             name: cicada-token,
+            # The service account token is mounted here and used to onboard
             mountPath: /var/run/secrets/cicada,
             readOnly: true,
           }
@@ -399,8 +408,11 @@ spec:
               expirationSeconds: 600
 ```
 
-- The loader onboards through the same rule and onboarding key as a Periphery pod, and its device shows the loaded paths as mounts on the device page. With the key on an `emptyDir`, the restarts stay one device; without it each restart onboards a new one.
-- A container restarted by its exit code is subject to the kubelet's restart backoff, so the exit is for configuration that changes rarely; frequent changes are better reloaded through `on_change`.
+#### Additional notes
+
+- The loader onboards with the same flow and environment variables as a Periphery pod, and its device shows the loaded file and environments as mounts on the device page.
+- Applications can also take `cicada://.env?env=app/prod` in the `CONFIG_PATHS` list to load environments directly as [env file sources](./application-loader.md#environments-as-a-configuration-source).
+- With the device key stored in the `keys` volume, the exit-and-restarts keep the same key and the app runs as the same device. If the pod is replaced, it still onboards again as a new device, so keep a **delete after disconnect** window on the onboarding key.
 
 ## Secrets Store CSI driver
 
@@ -462,7 +474,7 @@ spec:
 
 ## External Secrets Operator
 
-An [External Secrets Operator](https://external-secrets.io/) `SecretStore` logs in with the operator's service account token through the Cicada vault apis's Kubernetes auth path, naming the [trusted issuer rule](#trust-the-cluster) as its role. Each `ExternalSecret` reads secrets by their environment path into a Kubernetes Secret it keeps refreshed. The trusted issuer rule must be given [groups](./access-control.md) to read the required environments.
+An [External Secrets Operator](https://external-secrets.io/) `SecretStore` logs in with the operator's service account token through the Cicada vault apis's Kubernetes auth path, naming the [trusted issuer rule](#trust-the-cluster) as its role. Each `ExternalSecret` reads secrets by their environment path into a Kubernetes Secret that the operator refreshes every `refreshInterval`. The trusted issuer rule must be given [groups](./access-control.md) to read the required environments.
 
 ```hcl title="main.tf"
 resource "cicada_policy" "external_secrets" {
