@@ -1,15 +1,15 @@
 # Application Loader
 
-Applications built in Rust can read their configuration out of Cicada **directly**, with no Periphery agent or mount on the host. The [`cicada_loader`](https://crates.io/crates/cicada_loader) crate loads files with their secrets interpolated, as well as whole secret environments, over the Cicada API. Applications built on the [`mogh_config`](https://crates.io/crates/mogh_config) configuration library (such as [Komodo](https://komo.do/)) get the same with no code. They list `cicada://` paths wherever they accept configuration files. See the [Komodo example](./intro.md#loading-komodo-configuration-from-cicada).
+Applications built in Rust can read their configuration out of Cicada **directly**, with no Periphery agent or mount on the host. The [`cicada_loader`](https://crates.io/crates/cicada_loader) crate loads `cicada://` paths over the Cicada API: files with their secrets interpolated, and whole secret environments. Applications built on the [`mogh_config`](https://crates.io/crates/mogh_config) configuration library (such as [Komodo](https://komo.do/)) get the same with no code. They list `cicada://` paths wherever they accept configuration files, and the library hands each one to the loader. See the [Komodo example](./intro.md#loading-komodo-configuration-from-cicada).
 
 - **The application authenticates as a Cicada device.** An Ed25519 key pair generated on first use signs every request the way Periphery does. An onboarding key is presented until Core knows the device.
 - **It is a device like any other.** It is granted access through its [groups](./access-control.md#groups), listed on the device page, cut off by disabling it, and recorded in the [audit log](./audit-logs.md). With the [background](#background) running, it also [rotates its key](./setup/connect-devices.mdx#key-rotation) and receives change notifications.
 - **It upgrades independently of Core**, the same way Periphery does. See [Upgrading Core and devices](./setup/connect-devices.mdx#upgrading-core-and-devices).
-- **`mogh_config` applications get it with no code.** The library's `cicada` feature loads every `cicada://` path through the loader.
+- **`mogh_config` applications get it with no code.** The library's `cicada` feature hands every `cicada://` path to the loader as written.
 
 ## Paths
 
-A cicada path names the filesystem first (name or id), then the file inside it, like `my-app/config.yaml`. In a `mogh_config` path list it carries the `cicada://` scheme. The `?env=` query picks the environments to interpolate with, by id or path.
+A `cicada://` path names the filesystem first (name or id), then the file inside it, like `cicada://my-app/config.yaml`. The `?env=` query picks the environments to interpolate with, by id or path. The syntax is the loader's. `cicada_loader::load_path` takes such a path in Rust, and a `mogh_config` path list takes it as is.
 
 | Path                                          | Loads                                                                                                                                                                                                                |
 | --------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -17,6 +17,16 @@ A cicada path names the filesystem first (name or id), then the file inside it, 
 | `cicada://my-app/config.yaml?env=app/prod+eu` | The same, with `+` layering several environments. Environments later in the list win on secret name collisions. See [Combining environments](./environments.md#combining-environments).                              |
 | `cicada://.env?env=app/prod`                  | The environments in `.env` syntax as Core renders it, the same content as an [environment file mount](./mounts.md#environment-file-mounts). The path `.env` is reserved for this and needs at least one environment. |
 | `cicada://fs_01K6.../config.yaml`             | The same file by filesystem id.                                                                                                                                                                                      |
+
+<details>
+<summary>Spellings, the query, and what is refused</summary>
+
+- `cicada://my-app/config.yaml`, `cicada:/my-app/config.yaml` and `cicada:my-app/config.yaml` are one path. The scheme is `cicada:` followed by any number of slashes.
+- `env` is the one query parameter. `envs`, `environment` and `environments` spell it too, and a repeated `env=` layers like `+` does. Any other parameter fails the load.
+- A path with nothing after the scheme, or holding `..`, fails the load before Core is asked. Core refuses `?`, `+`, `&` and `=` in environment names and `?` in filesystem names, so nothing needs escaping.
+- Without a query, the environments come from `CICADA_ENVIRONMENTS`. The `.env` path needs at least one from either.
+
+</details>
 
 ### Environments as a configuration source
 
@@ -48,11 +58,21 @@ Every `cicada://` source is taken verbatim. No `${VAR}` or `$(command)` interpol
 ## In Rust
 
 ```rust
-// A file, interpolated with the given environments (an empty list
-// means those in CICADA_ENVIRONMENTS).
-let contents = cicada_loader::load(
-  std::path::Path::new("my-app/config.yaml"),
-  vec!["app/prod".into()],
+// A cicada:// path, as a mogh_config path list spells it: the
+// contents of the file, interpolated.
+let contents = cicada_loader::load_path(
+  "cicada://my-app/config.yaml?env=app/prod",
+)?;
+
+// The same read into a struct by the file's format (toml, yaml,
+// json or an env file), with the coercions mogh_config applies.
+#[derive(serde::Deserialize)]
+struct AppConfig {
+  port: u16,
+  db_password: String,
+}
+let config: AppConfig = cicada_loader::load_path_as(
+  "cicada://my-app/config.yaml?env=app/prod",
 )?;
 
 // An environment stack, read into a struct by the env source rules
@@ -71,14 +91,22 @@ struct Secrets {
   database: Database,
 }
 let secrets: Secrets =
-  cicada_loader::load_env_as(vec!["app/prod".into()])?;
+  cicada_loader::load_path_as("cicada://.env?env=app/prod")?;
 
-// Or in `.env` syntax / as name-value pairs.
+// The path inside Cicada and the environments apart (an empty list
+// means those in CICADA_ENVIRONMENTS): a file, or the environments
+// as a struct, in `.env` syntax, or as name-value pairs.
+let contents = cicada_loader::load(
+  std::path::Path::new("my-app/config.yaml"),
+  vec!["app/prod".into()],
+)?;
+let secrets: Secrets =
+  cicada_loader::load_env_as(vec!["app/prod".into()])?;
 let env_file = cicada_loader::load_env(vec!["app/prod".into()])?;
 let vars = cicada_loader::load_env_vars(vec!["app/prod".into()])?;
 ```
 
-`load_env_as` follows the `mogh_config` env source rules above, nesting and failures included. Both read Core's env file with the [`mogh_env_parser`](https://crates.io/crates/mogh_env_parser) crate, so an environment fills a struct the same way with or without `mogh_config`.
+`load_path_as` reads a file by its name inside Cicada, the way `mogh_config` reads the same source, so a struct fills the same whether the path is listed with `mogh_config` or loaded here. A `.env` path and `load_env_as` follow the env source rules above, nesting and failures included. Both read Core's env file with the [`mogh_env_parser`](https://crates.io/crates/mogh_env_parser) crate, so an environment fills a struct the same way with or without `mogh_config`. `cicada_loader::CicadaPath::parse` holds a parsed path, for an application that wants to look at its filesystem or environments, or load it again.
 
 Loads are blocking, process wide, and strict about a refused device.
 
@@ -218,5 +246,5 @@ Applications that cannot reload at runtime exit instead, and let their restart p
 ## On the device page
 
 - A connected application shows like a Periphery: connected, last seen, `cicada_loader` and its version.
-- Under **mounts**, every file it loaded shows with kind `Loader`, the cicada path as mountpoint, and the filesystem and environments it uses. Every environment stack shows with kind `Loader`, `.env`, and its environments.
+- Under **mounts**, every file it loaded shows with kind `Loader`, the path inside Cicada as mountpoint (`my-app/config.yaml`, without the scheme or the query), and the filesystem and environments it uses. Every environment stack shows with kind `Loader`, `.env`, and its environments.
 - **Rotate key** and **Force sync** work on it. Disabling the device closes its connection and refuses its loads.

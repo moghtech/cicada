@@ -16,37 +16,61 @@
 //!
 //! ## Loading
 //!
+//! A `cicada://` path names what to load and the environments to
+//! load it with, in one string (the syntax is this crate's, see
+//! [CicadaPath]; a `mogh_config` path list takes the same): the
+//! filesystem (name or id) first, then the file inside it, then the
+//! secret environments to interpolate with under `?env=`, each by id
+//! or path. Environments form a tree and a child inherits its
+//! parents, so `app/prod` alone covers `app` too; `+` layers several
+//! in order, later wins (a child always over its ancestors). The
+//! reserved path `.env` is the environments themselves, rendered as
+//! an env file.
+//!
 //! ```no_run
 //! # fn main() -> anyhow::Result<()> {
-//! // A file: filesystem name or id first, then the path inside it;
-//! // interpolated with the given secret environments, each by id
-//! // or path (an empty list means those in `CICADA_ENVIRONMENTS`).
-//! // Environments form a tree and a child inherits its parents, so
-//! // one path like `app/prod` covers `app` too; several paths layer
-//! // in order, later wins (a child always over its ancestors).
-//! let contents = cicada_loader::load(
-//!   std::path::Path::new("my-app/config.yaml"),
-//!   vec!["app/prod".into()],
+//! // The contents of a file, interpolated.
+//! let contents = cicada_loader::load_path(
+//!   "cicada://my-app/config.yaml?env=app/prod",
 //! )?;
 //!
-//! // The environments themselves, deserialized into a struct the
-//! // way `mogh_config` reads a `cicada://.env` source: names
-//! // lowercased, dots nesting, values coerced (see [load_env_as]).
+//! // The same read into a struct by the file's format (toml, yaml,
+//! // json or an env file), with the coercions `mogh_config` applies
+//! // to every source, see [load_as].
+//! #[derive(serde::Deserialize)]
+//! struct AppConfig {
+//!   port: u16,
+//! }
+//! let config: AppConfig = cicada_loader::load_path_as(
+//!   "cicada://my-app/config.yaml?env=app/prod",
+//! )?;
+//!
+//! // The environments themselves, read into a struct the way
+//! // `mogh_config` reads a `cicada://.env` source: names lowercased,
+//! // dots nesting, values coerced (see [load_env_as]).
 //! #[derive(serde::Deserialize)]
 //! struct AppEnv {
 //!   db_password: String,
 //!   port: u16,
 //! }
 //! let env: AppEnv =
+//!   cicada_loader::load_path_as("cicada://.env?env=app/prod")?;
+//!
+//! // Or with the path inside Cicada and the environments apart (an
+//! // empty list means those in `CICADA_ENVIRONMENTS`).
+//! let contents = cicada_loader::load(
+//!   std::path::Path::new("my-app/config.yaml"),
+//!   vec!["app/prod".into()],
+//! )?;
+//! let env: AppEnv =
 //!   cicada_loader::load_env_as(vec!["app/prod".into()])?;
-//! # let _ = (contents, env.db_password, env.port);
+//! # let _ = (contents, config.port, env.db_password, env.port);
 //! # Ok(()) }
 //! ```
 //!
-//! The reserved path `.env` loads the environments themselves in
-//! `.env` syntax (`cicada://.env?env=app/prod` in a `mogh_config`
-//! path list; `+` layers several, `env=app/prod+app2/prod`), see
-//! [load_env].
+//! [CicadaPath::parse] holds a parsed path for an application which
+//! wants to look at it (its filesystem, its environments) or load it
+//! more than once; [is_cicada_path] tells one from a local path.
 //!
 //! ## Background
 //!
@@ -104,6 +128,7 @@ use cicada_client::{
   device::{Device, DeviceConfig, MaxAge, rotation::OnDemand},
   sync::CicadaClient,
 };
+use serde::de::DeserializeOwned;
 use tracing::warn;
 use zeroize::Zeroizing;
 
@@ -113,6 +138,7 @@ pub mod config;
 mod env;
 mod notify;
 mod path;
+mod typed;
 
 // Used by the `watch` example only; the lint runs per target.
 #[cfg(test)]
@@ -124,11 +150,12 @@ pub use env::{EnvVar, load_env, load_env_as, load_env_vars};
 pub use notify::{
   Change, Changes, Loaded, Trigger, on_change, subscribe,
 };
+pub use path::{CicadaPath, SCHEME, is_cicada_path};
 
 use crate::{
   cache::{Cache, EnvForm, Fetch as _, Key},
   config::Env,
-  path::CicadaPath,
+  path::Target,
 };
 
 /// The process wide loader.
@@ -168,19 +195,68 @@ static INIT: Mutex<()> = Mutex::new(());
 static STARTED: Mutex<Option<(DeviceConfig, Arc<Device>)>> =
   Mutex::new(None);
 
+/// Loads a `cicada://` path: the file it names, interpolated with
+/// the environments of its `?env=` query (those of
+/// `CICADA_ENVIRONMENTS` without one), or for `cicada://.env` the
+/// environments themselves in `.env` syntax. The syntax is
+/// [CicadaPath]'s, the one a `mogh_config` path list takes; a path
+/// which does not parse is an error before anything is asked of
+/// Core. The rest is [load]'s: the initialization, the blocking,
+/// the cache.
+///
+/// ```no_run
+/// # fn main() -> anyhow::Result<()> {
+/// let yaml = cicada_loader::load_path(
+///   "cicada://my-app/config.yaml?env=app/prod+eu",
+/// )?;
+/// let env_file = cicada_loader::load_path("cicada://.env?env=app/prod")?;
+/// # let _ = (yaml, env_file);
+/// # Ok(()) }
+/// ```
+pub fn load_path(path: &str) -> anyhow::Result<String> {
+  CicadaPath::parse(path)?.load()
+}
+
+/// [load_path] read into `T` by the file's format, see [load_as]:
+/// `cicada://my-app/config.toml?env=app/prod` parses as toml,
+/// `cicada://.env?env=app/prod` as an env file the way [load_env_as]
+/// reads it.
+///
+/// ```no_run
+/// # fn main() -> anyhow::Result<()> {
+/// #[derive(serde::Deserialize)]
+/// struct AppConfig {
+///   port: u16,
+///   db_password: String,
+/// }
+/// let config: AppConfig = cicada_loader::load_path_as(
+///   "cicada://my-app/config.toml?env=app/prod",
+/// )?;
+/// let secrets: AppConfig =
+///   cicada_loader::load_path_as("cicada://.env?env=app/prod")?;
+/// # let _ = (config.port, secrets.db_password);
+/// # Ok(()) }
+/// ```
+pub fn load_path_as<T: DeserializeOwned>(
+  path: &str,
+) -> anyhow::Result<T> {
+  CicadaPath::parse(path)?.load_as()
+}
+
 /// Loads the file at `path` from Cicada, interpolated with the
 /// given secret environments (in order, later ones winning on
 /// secret name collisions). An empty list means the environments
 /// configured in `CICADA_ENVIRONMENTS` (none by default), see
-/// [load_from_env].
+/// [load_from_env]. [load_path] takes both in one `cicada://`
+/// string.
 ///
 /// The first component of `path` names the filesystem (name or
 /// id), the rest is the file's path inside it: `my-app/config.yaml`
 /// and `/my-app/config.yaml` both load `config.yaml` at the root of
 /// filesystem `my-app`. The path `.env` is reserved: it loads the
 /// environments themselves in `.env` syntax, see [load_env]. A path
-/// is taken as written: one holding `..` is refused (Core answers
-/// 400), as is one which is not valid unicode.
+/// is taken as written: one holding `..` is refused, as is one which
+/// is not valid unicode, before anything is asked of Core.
 ///
 /// If needed, performs the one time initialization of the loader
 /// from the environment (see [cicada]). Safe to call from any
@@ -204,23 +280,88 @@ pub fn load(
   path: &Path,
   environments: Vec<String>,
 ) -> anyhow::Result<String> {
+  let target = Target::parse(path)
+    .with_context(|| format!("Invalid path {path:?}"))?;
+  load_target(&target, environments)
+}
+
+/// [load] read into `T` by the file's format, the way `mogh_config`
+/// reads the same source, so a struct fills the same whether the
+/// application lists `cicada://` paths with `mogh_config` or loads
+/// them here. The file's name picks the format: toml, yaml / yml or
+/// json by extension, or an env file (`.env`, `*.env`, and the
+/// reserved `.env` path) by [mogh_env_parser]'s rules, as
+/// [load_env_as] reads one (names lowercased and nested on dots).
+/// The document is read into a json value and then into `T` with
+/// string values coerced into the fields' types
+/// ([mogh_env_parser::Lenient]: numbers and booleans trimmed, a
+/// boolean in any case, comma separated lists, `Option`, unit enum
+/// variants), so a `port: "8080"` fills a `u16`. A document holding
+/// nothing (blank, comments only, a yaml or json `null`) is an empty
+/// object, so `#[serde(default)]` fields take their defaults; a
+/// file of another type is an error, and [load] gives its contents.
+///
+/// Errors name the path, the location and what was expected, never
+/// a value: the contents hold the secrets Core interpolated into
+/// them, and an error tends to end up in a log.
+pub fn load_as<T: DeserializeOwned>(
+  path: &Path,
+  environments: Vec<String>,
+) -> anyhow::Result<T> {
+  let target = Target::parse(path)
+    .with_context(|| format!("Invalid path {path:?}"))?;
+  load_target_as(&target, environments)
+}
+
+/// [load] with the environments configured in `CICADA_ENVIRONMENTS`.
+pub fn load_from_env(path: &Path) -> anyhow::Result<String> {
+  load(path, Vec::new())
+}
+
+/// [load] of a parsed path, see there.
+pub(crate) fn load_target(
+  target: &Target,
+  environments: Vec<String>,
+) -> anyhow::Result<String> {
   let loader = loader()?;
   let environments = loader.env.default_environments(environments);
-  match CicadaPath::parse(path)? {
-    CicadaPath::EnvFile => loader.load_env_file(environments),
-    CicadaPath::File { filesystem, path } => {
+  match target {
+    Target::EnvFile => loader.load_env_file(environments),
+    Target::File { filesystem, path } => {
       loader.load_file(Key::File {
-        filesystem,
-        path,
+        filesystem: filesystem.clone(),
+        path: path.clone(),
         environments,
       })
     }
   }
 }
 
-/// [load] with the environments configured in `CICADA_ENVIRONMENTS`.
-pub fn load_from_env(path: &Path) -> anyhow::Result<String> {
-  load(path, Vec::new())
+/// [load_as] of a parsed path, see there. The environments go
+/// through [env::deserialize_env] from a zeroized buffer, as
+/// [load_env_as] reads them; a file through [typed::parse_as] by
+/// its name, from a buffer zeroized when dropped too (only the typed
+/// result outlives the call).
+pub(crate) fn load_target_as<T: DeserializeOwned>(
+  target: &Target,
+  environments: Vec<String>,
+) -> anyhow::Result<T> {
+  let loader = loader()?;
+  let environments = loader.env.default_environments(environments);
+  match target {
+    Target::EnvFile => {
+      let file = loader.env_file(environments.clone())?;
+      env::deserialize_env(&environments, &file)
+    }
+    Target::File { filesystem, path } => {
+      let contents = Zeroizing::new(loader.load_file(Key::File {
+        filesystem: filesystem.clone(),
+        path: path.clone(),
+        environments,
+      })?);
+      typed::parse_as(&target.path(), &contents)
+    }
+  }
 }
 
 /// The process wide Cicada client, initialized on the first call

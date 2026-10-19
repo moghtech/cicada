@@ -41,7 +41,7 @@ filesystems = ["app|env=shared+app/prod"]
 #### Komodo example (see [Application loader](./application-loader.md))
 
 ```bash
-KOMODO_CONFIG_PATHS="cicada://komodo?env=shared+komodo/prod"
+KOMODO_CONFIG_PATHS="cicada://komodo/core.config.toml?env=shared+komodo/prod"
 CICADA_ADDRESS="https://cicada.example.com"
 ```
 

@@ -272,7 +272,7 @@ Komodo (or whatever application) connects to Cicada as a **device**, just like P
 - Rotates its key on the interval or from the device page, and recovers with a [recovery key](./setup/connect-devices.mdx#recovery-keys).
 - With the background thread enabled (by using `CICADA_EXIT_ON_CHANGE`), Komodo gets notified when the configuration changes.
 
-Anything built on the same `mogh_config` library integrates the same way, taking a `cicada://` path wherever it accepts config file paths. Rust applications can also use the [loader crate](./application-loader.md) directly, loading files or whole secret environments.
+Anything built on the same `mogh_config` library integrates the same way, taking a `cicada://` path wherever it accepts config file paths. Rust applications can also use the [loader crate](./application-loader.md) directly.
 
 See [Application Loader](./application-loader.md) for the full reference.
 

@@ -29,7 +29,7 @@ mogh_env_parser = "1.0.1"
 mogh_rate_limit = "3.0.0"
 mogh_supporter = "2.0.0"
 mogh_resolver = "2.0.0"
-mogh_config = "4.2.0"
+mogh_config = "4.3.0"
 mogh_cache = "2.0.0"
 mogh_error = "2.0.0"
 mogh_pki = "4.0.0"
@@ -55,6 +55,10 @@ utoipa = "6.0.0"
 serde = { version = "1.0.229", features = ["derive"] }
 strum = { version = "0.28.0", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["raw_value"] }
+# The config formats the loader's typed loads read (mogh_config's
+# versions, so the tree holds one copy of each).
+serde_yaml_ng = "0.10.0"
+toml = "1.1.8"
 sha2 = "0.11.1"
 # the keyed markers of rendered filesystem sources.
 hkdf = "0.13.0"
@@ -67,7 +71,7 @@ dotenvy = "0.15.7"
 envy = "0.4.2"
 
 # CRYPTO / AUTH
-rustls = { version = "0.23.45", features = ["aws-lc-rs"] }
+rustls = { version = "0.23.46", features = ["aws-lc-rs"] }
 jsonwebtoken = { version = "11.1.0", features = ["aws_lc_rs"] }
 tokio-rustls = { version = "0.26.6", default-features = false }
 rustls-native-certs = "0.8.5"
@@ -97,13 +101,16 @@ dashmap = "6.2.1"
 zeroize = "1.9.1"
 fuser = "0.18.0"
 regex = "1.13.1"
-libc = "0.2.190"
+libc = "0.2.191"
 rand = "0.10.3"
 ulid = "3.0.0"
 
 [patch.crates-io]
 cicada_client = { path = "client/rs" }
 cicada_loader = { path = "lib/loader" }
+# Until mogh_config 4.3.0 (the `cicada://` syntax moved into
+# cicada_loader 0.25.1) is published.
+mogh_config = { path = "../lib/crates/config" }
 
 [profile.release]
 strip = "debuginfo"

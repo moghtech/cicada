@@ -10,9 +10,11 @@
 //! ```
 //!
 //! Every path (a file, or the reserved `.env` for the environments)
-//! is loaded and its size and hash printed, then the background
-//! starts (unless `CICADA_BACKGROUND` did) and each change is
-//! printed as it arrives, with the reloaded hashes.
+//! is loaded with the `--env` environments and its size and hash
+//! printed; a `cicada://` path (`cicada://app/config.yaml?env=app/prod`)
+//! carries its own environments and is loaded as such. Then the
+//! background starts (unless `CICADA_BACKGROUND` did) and each
+//! change is printed as it arrives, with the reloaded hashes.
 
 // An example links every dependency of the crate; the lint is per
 // target.
@@ -49,7 +51,7 @@ fn main() -> anyhow::Result<()> {
   }
   if paths.is_empty() {
     anyhow::bail!(
-      "usage: watch <cicada path>... [--env app/prod+app2/prod]  (eg. app/config.yaml .env --env app/prod)"
+      "usage: watch <path>... [--env app/prod+app2/prod]  (eg. app/config.yaml .env --env app/prod, or cicada://app/config.yaml?env=app/prod)"
     );
   }
 
@@ -68,27 +70,38 @@ fn main() -> anyhow::Result<()> {
   loop {
     if let Some(change) = changes.wait(Duration::from_secs(3600)) {
       println!("[change] {change}");
+      // Each entry is reloaded with the environments it was loaded
+      // with (a `cicada://` argument's own, not the `--env` ones).
       for loaded in &change.loaded {
-        let path = match loaded {
+        let (path, environments) = match loaded {
           cicada_loader::Loaded::File {
-            filesystem, path, ..
-          } => format!("{filesystem}/{}", path.display()),
-          cicada_loader::Loaded::Environments { .. } => {
-            String::from(".env")
+            filesystem,
+            path,
+            environments,
+          } => {
+            (format!("{filesystem}/{}", path.display()), environments)
+          }
+          cicada_loader::Loaded::Environments { environments } => {
+            (String::from(".env"), environments)
           }
           _ => continue,
         };
-        report(&path, &environments)?;
+        report(&path, environments)?;
       }
     }
   }
 }
 
 /// Loads one path and prints its size and hash (never the
-/// contents: they hold secrets).
+/// contents: they hold secrets). A `cicada://` path names its own
+/// environments; any other is a path inside Cicada, loaded with the
+/// `--env` ones.
 fn report(path: &str, environments: &[String]) -> anyhow::Result<()> {
-  let contents =
-    cicada_loader::load(Path::new(path), environments.to_vec())?;
+  let contents = if cicada_loader::is_cicada_path(path) {
+    cicada_loader::load_path(path)?
+  } else {
+    cicada_loader::load(Path::new(path), environments.to_vec())?
+  };
   let mut hasher = std::hash::DefaultHasher::new();
   contents.hash(&mut hasher);
   println!(

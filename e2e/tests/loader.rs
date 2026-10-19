@@ -1,9 +1,9 @@
 //! The application loader (`cicada_loader`) through its `watch`
 //! example (`lib/loader/examples/watch.rs`): onboarding as a device
 //! with the key the application holds, loading a file and an
-//! environment stack, the device page's view of it (agent, mounts),
-//! change notifications when a secret or a file changes, and
-//! `CICADA_EXIT_ON_CHANGE`.
+//! environment stack (split, and as one `cicada://` path), the
+//! device page's view of it (agent, mounts), change notifications
+//! when a secret or a file changes, and `CICADA_EXIT_ON_CHANGE`.
 
 // An integration test links every dependency of the crate.
 #![allow(unused_crate_dependencies)]
@@ -24,6 +24,10 @@ use cicada_e2e::{
 use serde_json::{Value, json};
 
 const SECS: Duration = Duration::from_secs(1);
+
+/// The file as one `cicada://` path, the form a `mogh_config` path
+/// list takes: the same file and environment as the split arguments.
+const CICADA_PATH: &str = "cicada://app/config.yaml?env=app/prod";
 
 /// A run of the `watch` example, its output captured.
 struct Watch {
@@ -58,7 +62,13 @@ impl Watch {
       .env("CICADA_ONBOARDING_KEY", onboarding_key)
       .env("CICADA_DEVICE_NAME", name)
       .env("CICADA_LOGGING_ANSI", "false")
-      .args(["app/config.yaml", ".env", "--env", "app/prod"])
+      .args([
+        "app/config.yaml",
+        ".env",
+        CICADA_PATH,
+        "--env",
+        "app/prod",
+      ])
       .stdout(Stdio::from(file.try_clone().unwrap()))
       .stderr(Stdio::from(file))
       .stdin(Stdio::null());
@@ -202,6 +212,7 @@ fn loads_and_follows_changes() {
     let hashes = watch.hashes();
     (hashes.contains_key("app/config.yaml")
       && hashes.contains_key(".env")
+      && hashes.contains_key(CICADA_PATH)
       && watch.log().contains("watching for changes"))
     .then_some(hashes)
   });
@@ -211,6 +222,13 @@ fn loads_and_follows_changes() {
     || tail(watch.log()),
   );
   let first = loaded.unwrap_or_default();
+  checks.check(
+    "a cicada:// path loads the same file as the split path and environments",
+    first.get(CICADA_PATH).and_then(|h| h.first()).is_some()
+      && first.get(CICADA_PATH).and_then(|h| h.first())
+        == first.get("app/config.yaml").and_then(|h| h.first()),
+    || format!("{first:?}"),
+  );
   let d = device("loader-e2e");
   checks.check(
     "the device page shows it connected as a loader with its mounts",

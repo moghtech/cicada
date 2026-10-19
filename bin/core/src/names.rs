@@ -146,7 +146,7 @@ pub(crate) fn validate_name(
 /// [validate_name]'s: the separators of the grammars that address
 /// environments by path. `+` and `,` split environment lists
 /// (Periphery's `env=` and environment mount specs, the loader's
-/// `CICADA_ENVIRONMENTS`, mogh_config's `cicada://…?env=`, hook
+/// `CICADA_ENVIRONMENTS` and `cicada://…?env=` paths, hook
 /// selectors joining an environment mount's environments with
 /// `+`), `&`, `=` and `?` structure the `cicada://` query, `|`
 /// separates spec parameters, and `;` or a line break the specs of

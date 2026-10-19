@@ -8,38 +8,41 @@ device like any other: granted access through its groups, listed on
 the device page, rotating its key, recovering with a recovery key,
 notified of changes.
 
-Through `mogh_config` (feature `cicada`), `cicada://` paths do the
-same with no code: `cicada://my-app/config.yaml?env=app/prod` loads a
-file, `cicada://.env?env=app/prod` the environments as an env file.
-Environments are addressed by id or path (`app/prod`): they form a
-tree and a child inherits its parents, so `app/prod` alone covers
-`app`. `+` layers several (`env=app/prod+app2/prod`), later wins on
-collisions, and a child always wins over its ancestors.
+What to load is a `cicada://` path, this crate's syntax:
+`cicada://my-app/config.yaml?env=app/prod` is a file (the filesystem
+first, by name or id, then the file inside it) interpolated with the
+environment `app/prod`, and `cicada://.env?env=app/prod` the
+environment itself as an env file. Environments are addressed by id
+or path (`app/prod`): they form a tree and a child inherits its
+parents, so `app/prod` alone covers `app`. `+` layers several
+(`env=app/prod+app2/prod`), later wins on collisions, and a child
+always wins over its ancestors. See [Paths](#paths).
+
+Through `mogh_config` (feature `cicada`), the same paths do the same
+with no code: listed wherever the application takes config files,
+each is handed to this crate as written.
 
 ## Example
 
 ```rust
 #[derive(serde::Deserialize)]
 struct Env {
-  /// Filesystem name or id, then the path inside it,
-  /// eg. `my-app/config.yaml`.
-  cicada_path: std::path::PathBuf,
+  /// A `cicada://` path, eg. `cicada://my-app/config.yaml?env=app/prod`.
+  cicada_path: String,
 }
 let env = envy::from_env::<Env>()?;
 
-// Load a file from cicada, interpolated with the given secret
-// environments, each by id or path (in order, later wins on
-// collisions). Parses the `CICADA_...` env vars for config on the
-// first call, onboarding the device when Core does not know it yet.
-let contents = cicada_loader::load(
-  &env.cicada_path,
-  vec!["app/prod".into()],
-)?;
-let config = serde_yaml_ng::from_str::<AppConfig>(&contents)?;
+// The contents of the file, interpolated with the environments of
+// its `?env=` query. Parses the `CICADA_...` env vars for config on
+// the first call, onboarding the device when Core does not know it
+// yet.
+let contents = cicada_loader::load_path(&env.cicada_path)?;
 
-// Or with the environments in `CICADA_ENVIRONMENTS`
-// (the same as passing an empty list).
-let contents = cicada_loader::load_from_env(&env.cicada_path)?;
+// Or read into a struct by the file's format (toml, yaml, json or
+// an env file), with the coercions `mogh_config` applies to every
+// source (a `port = "8080"` fills a `u16`), so the struct fills the
+// same whether the path is listed with `mogh_config` or loaded here.
+let config: AppConfig = cicada_loader::load_path_as(&env.cicada_path)?;
 
 // The environments themselves, deserialized into a struct the way
 // `mogh_config` reads a `cicada://.env` source (both parse Core's
@@ -53,10 +56,24 @@ struct Secrets {
   port: u16,
 }
 let secrets: Secrets =
-  cicada_loader::load_env_as(vec!["app/prod".into()])?;
+  cicada_loader::load_path_as("cicada://.env?env=app/prod")?;
 
-// The same in `.env` syntax, or as name / value pairs.
+// A parsed path, to look at or load more than once.
+let path = cicada_loader::CicadaPath::parse(&env.cicada_path)?;
+println!("loading {} from {:?}", path.path().display(), path.environments());
+let contents = path.load()?;
+
+// The path inside Cicada and the environments apart: a file (an
+// empty list means the environments in `CICADA_ENVIRONMENTS`), the
+// environments in `.env` syntax, as a struct, or as name / value
+// pairs.
+let contents = cicada_loader::load(
+  std::path::Path::new("my-app/config.yaml"),
+  vec!["app/prod".into()],
+)?;
+let contents = cicada_loader::load_from_env(std::path::Path::new("my-app/config.yaml"))?;
 let env_file = cicada_loader::load_env(vec!["app/prod".into()])?;
+let secrets: Secrets = cicada_loader::load_env_as(vec!["app/prod".into()])?;
 let vars = cicada_loader::load_env_vars(vec!["app/prod".into()])?;
 
 // Optional: the background thread. It holds the websocket to Core
@@ -218,18 +235,44 @@ blocking one: under an async runtime, use it inside
 
 ## Paths
 
-The first component of a path names the filesystem (name or id), the
-rest is the file inside it: `my-app/config.yaml` and
-`/my-app/config.yaml` both load `config.yaml` at the root of
-filesystem `my-app`. The path `.env` is reserved: it loads the
-environments themselves in `.env` syntax (a filesystem called `.env`
-stays addressable by its id). A path is taken as it is written:
-one holding `..` is refused (Core answers 400), as is one which is
-not valid unicode.
+A `cicada://` path is one string naming what to load and the
+environments to load it with, the form `load_path` / `load_path_as`
+take and a `mogh_config` path list spells (`cicada_loader::CicadaPath`
+parses it, `cicada_loader::is_cicada_path` tells one by its scheme):
+
+```text
+cicada://my-app/config.yaml?env=app/prod+eu
+cicada://.env?env=app/prod
+cicada://fs_01K6.../config.yaml
+```
+
+- The scheme is `cicada:` followed by any number of `/`:
+  `cicada://my-app/config.yaml`, `cicada:/my-app/config.yaml` and
+  `cicada:my-app/config.yaml` are one path.
+- The first component names the filesystem (name or id), the rest is
+  the file inside it: `my-app/config.yaml` and `/my-app/config.yaml`
+  both load `config.yaml` at the root of filesystem `my-app`. The
+  path `.env` is reserved: it loads the environments themselves in
+  `.env` syntax (a filesystem called `.env` stays addressable by its
+  id). A path is taken as it is written: one holding `..` is refused,
+  as is one which is not valid unicode.
+- The query holds the environments under `env` (`envs`,
+  `environment` and `environments` are accepted too), each by id or
+  path, `+` layering several in order (a second `env=` layers too):
+  later wins on collisions. No environment means those in
+  `CICADA_ENVIRONMENTS`. Any other parameter is an error, as is a
+  path which doesn't hold up, before anything is asked of Core.
+- Surrounding whitespace is ignored. Core refuses `?`, `+`, `&` and
+  `=` in environment names and `?` in filesystem names (the path is
+  cut at the first `?` only), so nothing needs escaping.
+
+`load` and the `load_env*` functions take the path inside Cicada and
+the environments apart.
 
 ## Example binary
 
 `cargo run -p cicada_loader --example watch -- app/config.yaml .env --env app/prod`
-loads the given paths, starts the background and prints every change
-with the reloaded hashes; the `CICADA_...` variables come from the
-environment.
+loads the given paths (a `cicada://app/config.yaml?env=app/prod`
+argument carries its own environments), starts the background and
+prints every change with the reloaded hashes; the `CICADA_...`
+variables come from the environment.

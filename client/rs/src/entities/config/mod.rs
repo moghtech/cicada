@@ -64,9 +64,11 @@ impl std::fmt::Display for CicadaConfigSource {
   }
 }
 
-/// Whether a config path is a `cicada:` source, as mogh_config
-/// tells one (`cicada://...`, `cicada:/...`, `cicada:...`), leading
-/// whitespace aside.
+/// Whether a config path is a `cicada:` source, as the loader
+/// (`cicada_loader::is_cicada_path`, the owner of the syntax) and
+/// mogh_config tell one (`cicada://...`, `cicada:/...`,
+/// `cicada:...`), leading whitespace aside. A mirror, not a call:
+/// the loader depends on this crate.
 pub fn is_cicada_config_source(path: &Path) -> bool {
   path.to_string_lossy().trim_start().starts_with("cicada:")
 }

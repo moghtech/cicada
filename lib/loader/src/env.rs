@@ -110,7 +110,7 @@ pub fn load_env_as<T: DeserializeOwned>(
 /// Core's rendering of `environments` read into `T`, see
 /// [load_env_as]. The error names the environments and the field,
 /// never a value.
-fn deserialize_env<T: DeserializeOwned>(
+pub(crate) fn deserialize_env<T: DeserializeOwned>(
   environments: &[String],
   file: &str,
 ) -> anyhow::Result<T> {
