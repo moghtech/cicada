@@ -108,9 +108,6 @@ ulid = "3.0.0"
 [patch.crates-io]
 cicada_client = { path = "client/rs" }
 cicada_loader = { path = "lib/loader" }
-# Until mogh_config 4.3.0 (the `cicada://` syntax moved into
-# cicada_loader 0.25.1) is published.
-mogh_config = { path = "../lib/crates/config" }
 
 [profile.release]
 strip = "debuginfo"
