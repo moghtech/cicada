@@ -390,7 +390,7 @@ A Periphery can rotate its own key pair when its `private_key` is a file (`file:
 
 ```bash
 # Add to cperiphery environment
-CICADA_KEY_ROTATION_INTERVAL="30d"  # key_rotation_interval, at least 60s. "" disables rotation.
+CICADA_KEY_ROTATION_INTERVAL="3d"  # key_rotation_interval, at least 60s. "" disables rotation.
 ```
 
 ```mermaid
@@ -460,15 +460,6 @@ A **recovery key** restores a device whose own key no longer works because it ex
 - The device page lists its recovery keys as active, expired or consumed, and they are deleted with the device.
 - Devices that are standalone applications (embedding the [loader](../application-loader.md)) can recover the same way.
 
-<details>
-<summary>Disabled devices, interrupted recoveries and refused recovery keys</summary>
-
-- A disabled device is refused without using up the key: recovery restores the key, not access an admin revoked.
-- A recovery interrupted by a crash resumes on the next start from the new key at `<key>.next`, which Core may already know.
-- A recovery key Core refuses (used, expired, or unknown) is set aside and presented again after five minutes at the earliest, or when Periphery restarts; an unknown device meanwhile onboards if it has an onboarding key.
-
-</details>
-
 ## Device connection
 
 Devices like Periphery hold one websocket to Core (`/ws`) which carries its API traffic by default. Core tracks what environments and filesystems they consume, and any changes to these tracked data sources are immediately pushed to the relevant connected devices. A full reconcile sync runs at least every `default_sync_interval` to bound staleness against anything that push cannot detect. See [Syncing](../mounts.md#syncing) for the mount-side behavior.
@@ -483,17 +474,6 @@ Devices like Periphery hold one websocket to Core (`/ws`) which carries its API 
 - **Force sync** on a connected device's page pushes an immediate full sync of every mount, bypassing the change-detection gates.
 
 See the annotated [periphery.config.toml](https://github.com/moghtech/cicada/blob/main/config/periphery.config.toml) for full details.
-
-<details>
-<summary>Refusals, backoff, and the per-IP count</summary>
-
-- A key Core does not know leads to recovery or onboarding and an immediate retry, and so does an expired key with a recovery key.
-- Anything else is logged and waited out: a disabled device, an address Core is not configured with (see [Signed request hosts](./advanced.mdx#signed-request-hosts)), clocks that differ, or onboarding and recovery keys Core does not take.
-- The wait is at least 15 seconds (also where `ws_reconnect_max_backoff_secs` is lower) and grows after each further refusal, up to a quarter over `ws_reconnect_max_backoff_secs`.
-- Core counts refused credentials against the device's IP, so a device that cannot regain access keeps its attempts apart, and asks nothing twice: what Core answered one request stands for the next.
-- A device on its first start, whose key Core cannot know yet, onboards without asking first, so any number of new devices behind one address can start together, before or after Core is up.
-
-</details>
 
 ### HTTP transport fallback
 

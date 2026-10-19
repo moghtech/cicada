@@ -1,15 +1,13 @@
 # Application Loader
 
-Applications built in Rust can read their configuration out of Cicada **directly**, with no Periphery agent or mount on the host. The [`cicada_loader`](https://crates.io/crates/cicada_loader) crate loads `cicada://` paths over the Cicada API: files with their secrets interpolated, and whole secret environments. Applications built on the [`mogh_config`](https://crates.io/crates/mogh_config) configuration library (such as [Komodo](https://komo.do/)) get the same with no code. They list `cicada://` paths wherever they accept configuration files, and the library hands each one to the loader. See the [Komodo example](./intro.md#loading-komodo-configuration-from-cicada).
+Applications using the [`mogh_config`](https://crates.io/crates/mogh_config) library (such as [Komodo](https://komo.do/)) can read their configuration out of Cicada **directly**, acting as a [Cicada Device](./setup/connect-devices.mdx#managing-devices). See the [Komodo example](./intro.md#loading-komodo-configuration-from-cicada).
 
-- **The application authenticates as a Cicada device.** An Ed25519 key pair generated on first use signs every request the way Periphery does. An onboarding key is presented until Core knows the device.
-- **It is a device like any other.** It is granted access through its [groups](./access-control.md#groups), listed on the device page, cut off by disabling it, and recorded in the [audit log](./audit-logs.md). With the [background](#background) running, it also [rotates its key](./setup/connect-devices.mdx#key-rotation) and receives change notifications.
-- **It upgrades independently of Core**, the same way Periphery does. See [Upgrading Core and devices](./setup/connect-devices.mdx#upgrading-core-and-devices).
-- **`mogh_config` applications get it with no code.** The library's `cicada` feature hands every `cicada://` path to the loader as written.
+- **Authenticates as a device:** An Ed25519 key pair generated on the disk [signs every request](./setup/advanced.mdx#signed-requests). Both libraries support the [onboarding](./setup/connect-devices.mdx#onboard-with-an-onboarding-key) and [recovery](./setup/connect-devices.mdx#recovery-keys) flows, as well as [automatic rotations](./setup/connect-devices.mdx#key-rotation) of the key pair.
+- **Managed as a device:** The device is given a name, granted access through its [groups](./access-control.md#groups), listed on the device page, and all of its reads are available in the [audit log](./audit-logs.md). With the [background task](#background-task) running, it also [rotates its key](./setup/connect-devices.mdx#key-rotation) and receives change notifications.
 
 ## Paths
 
-A `cicada://` path names the filesystem first (name or id), then the file inside it, like `cicada://my-app/config.yaml`. The `?env=` query picks the environments to interpolate with, by id or path. The syntax is the loader's. `cicada_loader::load_path` takes such a path in Rust, and a `mogh_config` path list takes it as is.
+A `cicada://` path can specify either an [interpolated file](./templates.md) or a [combination of environments](./environments.md#combining-environments).
 
 | Path                                          | Loads                                                                                                                                                                                                                |
 | --------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -17,16 +15,6 @@ A `cicada://` path names the filesystem first (name or id), then the file inside
 | `cicada://my-app/config.yaml?env=app/prod+eu` | The same, with `+` layering several environments. Environments later in the list win on secret name collisions. See [Combining environments](./environments.md#combining-environments).                              |
 | `cicada://.env?env=app/prod`                  | The environments in `.env` syntax as Core renders it, the same content as an [environment file mount](./mounts.md#environment-file-mounts). The path `.env` is reserved for this and needs at least one environment. |
 | `cicada://fs_01K6.../config.yaml`             | The same file by filesystem id.                                                                                                                                                                                      |
-
-<details>
-<summary>Spellings, the query, and what is refused</summary>
-
-- `cicada://my-app/config.yaml`, `cicada:/my-app/config.yaml` and `cicada:my-app/config.yaml` are one path. The scheme is `cicada:` followed by any number of slashes.
-- `env` is the one query parameter. `envs`, `environment` and `environments` spell it too, and a repeated `env=` layers like `+` does. Any other parameter fails the load.
-- A path with nothing after the scheme, or holding `..`, fails the load before Core is asked. Core refuses `?`, `+`, `&` and `=` in environment names and `?` in filesystem names, so nothing needs escaping.
-- Without a query, the environments come from `CICADA_ENVIRONMENTS`. The `.env` path needs at least one from either.
-
-</details>
 
 ### Environments as a configuration source
 
@@ -155,9 +143,9 @@ The switches `CICADA_BACKGROUND` and `CICADA_CORE_TLS_INSECURE_SKIP_VERIFY` take
 
 </details>
 
-## Background
+## Background task
 
-Loads alone need no background. Each one is a signed request to Core, and the key rotates at startup when it is due. The optional **background** adds what Periphery has:
+Load on startup alone need no background task. Each one is a signed request to Core, and the key rotates at startup when it is due. The optional **background** adds what Periphery has:
 
 - One websocket to Core, carrying pushed change notifications and the device commands from the device page (**Rotate key**, **Force sync**).
 - Scheduled [key rotation](./setup/connect-devices.mdx#key-rotation) on `CICADA_KEY_ROTATION_INTERVAL`, and before a [key max age](./setup/connect-devices.mdx#key-expiry) expires the key.
