@@ -21,9 +21,8 @@ use tracing::warn;
 /// [crate::cicada]. A variable set but empty (or blank) counts as
 /// unset, whatever its type: a compose `VAR: ${VAR}` with the host
 /// variable unset never fails the parse or overrides a default.
-/// The switches (`CICADA_BACKGROUND`,
-/// `CICADA_CORE_TLS_INSECURE_SKIP_VERIFY`) take `true` / `false`,
-/// `1` / `0`, `yes` / `no` or `on` / `off`, in any case.
+/// The switch `CICADA_CORE_TLS_INSECURE_SKIP_VERIFY` takes `true` /
+/// `false`, `1` / `0`, `yes` / `no` or `on` / `off`, in any case.
 /// `CICADA_EXIT_ON_CHANGE` takes `true` / `false` (or `yes` / `no`,
 /// `on` / `off`) or an exit code, so `0` and `1` there are exit
 /// codes, not off and on.
@@ -138,7 +137,7 @@ pub struct Env {
   /// background checks the key on a schedule (hourly, at least six
   /// times across a max age); without it a load checks when such a
   /// check is due, so the key rotates as long as the application
-  /// loads. Implies `CICADA_BACKGROUND`.
+  /// loads. Starts the background thread (see [crate::spawn]).
   #[serde(default)]
   pub cicada_key_rotation_interval: String,
   /// Treat the websocket as dead after this long without any
@@ -151,27 +150,38 @@ pub struct Env {
   /// Default: `300`.
   #[serde(default = "default_ws_reconnect_max_backoff_secs")]
   pub cicada_ws_reconnect_max_backoff_secs: u64,
-  /// Run the loader's background thread (the websocket link with
-  /// change notifications, scheduled key rotation, Core's device
-  /// commands) from the first load on, without the application
-  /// calling [crate::spawn]. `true` starts it, `false` never does,
-  /// unset starts it when `CICADA_EXIT_ON_CHANGE` or
-  /// `CICADA_KEY_ROTATION_INTERVAL` needs it.
-  #[serde(default, deserialize_with = "deserialize_optional_flag")]
-  pub cicada_background: Option<bool>,
-  /// Exit the process when loaded configuration changes on Core,
-  /// so a restart-managed container comes back with the new
-  /// configuration: `true` exits with code 75 (`EX_TEMPFAIL`,
-  /// non-zero so `restart: on-failure` restarts too), a number
-  /// exits with that code (`0` too: not a switch), `false`
-  /// (default) never exits. Implies `CICADA_BACKGROUND`. The exit
-  /// is immediate (`std::process::exit`, after the `on_change`
-  /// callbacks): nothing else is flushed, so an app exporting
-  /// traces (eg. `mogh_logger`, whose `shutdown` flushes them) loses
-  /// the spans still queued, unless it flushes from an `on_change`
-  /// callback.
+  /// What to do when loaded configuration changes on Core, so a
+  /// restart-managed container comes back with the new
+  /// configuration. `true`: a graceful shutdown, `SIGTERM` (or
+  /// `SIGINT`) sent to this process when the application handles
+  /// it, so its own shutdown runs and the exit code is its own; an
+  /// exit with code 75 (`EX_TEMPFAIL`, non-zero so `restart:
+  /// on-failure` restarts too) at once when it handles neither, or
+  /// after [Self::cicada_exit_grace_secs] should it still run. A
+  /// number: the same with that code (`0` too: not a switch). A
+  /// signal name (`SIGHUP`, `SIGUSR1`, `SIGUSR2`, or `SIGTERM`,
+  /// `SIGINT`, `SIGQUIT`, with or without `SIG`): that signal when
+  /// the application handles it, else the exit with 75; a reload
+  /// signal has no backstop exit, the application carries on.
+  /// `false` (default): nothing. Starts the background thread. The
+  /// `on_change` callbacks run first, whatever follows. An exit
+  /// flushes nothing: an app exporting traces loses the spans still
+  /// queued unless its shutdown (or an `on_change` callback)
+  /// flushes them.
   #[serde(default, deserialize_with = "deserialize_exit_on_change")]
   pub cicada_exit_on_change: ExitOnChange,
+  /// `CICADA_SIGNAL_ON_CHANGE`: the other name of
+  /// [Self::cicada_exit_on_change], the natural one when the value
+  /// is a signal. Folded into it once parsed: when both are set
+  /// and differ, `CICADA_EXIT_ON_CHANGE` wins and the other is
+  /// reported.
+  #[serde(default, deserialize_with = "deserialize_exit_on_change")]
+  pub cicada_signal_on_change: ExitOnChange,
+  /// How long a graceful shutdown (`CICADA_EXIT_ON_CHANGE`) may take
+  /// before the loader exits the process with the code itself. `0`
+  /// skips the signal and exits at once. Default: `30`.
+  #[serde(default = "default_exit_grace_secs")]
+  pub cicada_exit_grace_secs: u64,
   /// Whether `CICADA_PRIVATE_KEY` or `CICADA_PRIVATE_KEY_FILE` was
   /// set: without either, the default key file applies (see
   /// [Self::cicada_private_key] for its fallback).
@@ -191,13 +201,22 @@ pub struct Env {
   pub cicada_sync_interval: String,
 }
 
-/// What [crate::load] does when loaded configuration changes on
-/// Core: nothing, or exit the process with a code.
+/// What the loader does when loaded configuration changes on Core
+/// (`CICADA_EXIT_ON_CHANGE`): nothing, a shutdown ending in an exit
+/// with a code, or a signal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ExitOnChange {
   #[default]
   Off,
+  /// Shut down and exit with the code: `SIGTERM` (or `SIGINT`) when
+  /// the application handles it, so its own shutdown runs, with an
+  /// exit after the grace as the backstop; an exit at once when it
+  /// handles neither.
   Code(i32),
+  /// Send the signal when the application handles it, and exit with
+  /// [Self::DEFAULT_CODE] at once when it does not. A shutdown
+  /// signal keeps the backstop exit, a reload signal does not.
+  Signal(Signal),
 }
 
 impl ExitOnChange {
@@ -206,7 +225,86 @@ impl ExitOnChange {
   pub const DEFAULT_CODE: i32 = 75;
 
   pub fn is_on(self) -> bool {
-    matches!(self, ExitOnChange::Code(_))
+    !matches!(self, ExitOnChange::Off)
+  }
+}
+
+/// A signal `CICADA_EXIT_ON_CHANGE` can name: the shutdown signals,
+/// and the ones applications conventionally reload on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Signal {
+  Hup,
+  Int,
+  Quit,
+  Term,
+  Usr1,
+  Usr2,
+}
+
+impl Signal {
+  /// The names accepted, as [Self::name] spells them.
+  pub const NAMES: [&'static str; 6] = [
+    "SIGTERM", "SIGINT", "SIGQUIT", "SIGHUP", "SIGUSR1", "SIGUSR2",
+  ];
+
+  /// By name, with or without the `SIG` prefix, in any case.
+  pub fn parse(name: &str) -> Option<Signal> {
+    let lower = name.trim().to_ascii_lowercase();
+    Some(match lower.strip_prefix("sig").unwrap_or(&lower) {
+      "hup" => Signal::Hup,
+      "int" => Signal::Int,
+      "quit" => Signal::Quit,
+      "term" => Signal::Term,
+      "usr1" => Signal::Usr1,
+      "usr2" => Signal::Usr2,
+      _ => return None,
+    })
+  }
+
+  pub fn name(self) -> &'static str {
+    match self {
+      Signal::Hup => "SIGHUP",
+      Signal::Int => "SIGINT",
+      Signal::Quit => "SIGQUIT",
+      Signal::Term => "SIGTERM",
+      Signal::Usr1 => "SIGUSR1",
+      Signal::Usr2 => "SIGUSR2",
+    }
+  }
+
+  /// Whether the signal asks the application to shut down, so the
+  /// backstop exit applies. The others ask for a reload.
+  pub fn shuts_down(self) -> bool {
+    matches!(self, Signal::Term | Signal::Int | Signal::Quit)
+  }
+
+  #[cfg(unix)]
+  pub(crate) fn number(self) -> libc::c_int {
+    match self {
+      Signal::Hup => libc::SIGHUP,
+      Signal::Int => libc::SIGINT,
+      Signal::Quit => libc::SIGQUIT,
+      Signal::Term => libc::SIGTERM,
+      Signal::Usr1 => libc::SIGUSR1,
+      Signal::Usr2 => libc::SIGUSR2,
+    }
+  }
+}
+
+impl std::fmt::Display for Signal {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.write_str(self.name())
+  }
+}
+
+/// As the variable spells it: `false`, the code, or the signal.
+impl std::fmt::Display for ExitOnChange {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    match self {
+      ExitOnChange::Off => f.write_str("false"),
+      ExitOnChange::Code(code) => write!(f, "{code}"),
+      ExitOnChange::Signal(signal) => write!(f, "{signal}"),
+    }
   }
 }
 
@@ -226,11 +324,17 @@ fn parse_exit_on_change(raw: &str) -> Result<ExitOnChange, String> {
     "true" | "on" | "yes" => {
       Ok(ExitOnChange::Code(ExitOnChange::DEFAULT_CODE))
     }
-    code => code.parse::<i32>().map(ExitOnChange::Code).map_err(|_| {
-      format!(
-        "expected true, false or an exit code for CICADA_EXIT_ON_CHANGE, found {raw:?}"
-      )
-    }),
+    value => {
+      if let Some(signal) = Signal::parse(value) {
+        return Ok(ExitOnChange::Signal(signal));
+      }
+      value.parse::<i32>().map(ExitOnChange::Code).map_err(|_| {
+        format!(
+          "expected true, false, an exit code or a signal name ({}) for CICADA_EXIT_ON_CHANGE (or CICADA_SIGNAL_ON_CHANGE), found {raw:?}",
+          Signal::NAMES.join(", ")
+        )
+      })
+    }
   }
 }
 
@@ -305,7 +409,25 @@ impl Env {
     let mut env: Env = envy::from_iter(cicada)
       .context("Failed to parse the CICADA_... environment")?;
     env.private_key_set = private_key_set;
+    env.fold_signal_on_change();
     Ok(env)
+  }
+
+  /// Folds `CICADA_SIGNAL_ON_CHANGE` into `CICADA_EXIT_ON_CHANGE`,
+  /// the one the loader reads. When both are set and differ, the
+  /// canonical one wins and the other is reported, rather than
+  /// failing the load over a duplicate (as for `CICADA_ADDRESS`).
+  fn fold_signal_on_change(&mut self) {
+    match (self.cicada_exit_on_change, self.cicada_signal_on_change) {
+      (_, ExitOnChange::Off) => {}
+      (ExitOnChange::Off, alias) => {
+        self.cicada_exit_on_change = alias
+      }
+      (canonical, alias) if canonical == alias => {}
+      (canonical, alias) => warn!(
+        "Both CICADA_EXIT_ON_CHANGE ({canonical}) and CICADA_SIGNAL_ON_CHANGE ({alias}) are set | using CICADA_EXIT_ON_CHANGE, ignoring the other"
+      ),
+    }
   }
 
   /// Applies the `_FILE` variables, each winning over its plain
@@ -355,22 +477,13 @@ impl Env {
     }
   }
 
-  /// Whether the background thread starts on the first load, see
-  /// `CICADA_BACKGROUND`.
-  pub fn background_enabled(&self) -> bool {
-    let implied = self.cicada_exit_on_change.is_on()
-      || !self.cicada_key_rotation_interval.trim().is_empty();
-    match self.cicada_background {
-      Some(enabled) => {
-        if !enabled && implied {
-          warn!(
-            "CICADA_BACKGROUND=false: CICADA_EXIT_ON_CHANGE has no effect and the device key rotates only when a load finds it due"
-          );
-        }
-        enabled
-      }
-      None => implied,
-    }
+  /// Whether the environment needs the background thread from the
+  /// first load: an exit or signal on change, or a rotation
+  /// interval. (A key max age and a change hook start it too, see
+  /// [crate::spawn].)
+  pub fn background_implied(&self) -> bool {
+    self.cicada_exit_on_change.is_on()
+      || !self.cicada_key_rotation_interval.trim().is_empty()
   }
 
   /// The parsed `CICADA_SYNC_INTERVAL`, `None` when empty, at least
@@ -503,8 +616,9 @@ impl std::fmt::Debug for Env {
         "cicada_ws_reconnect_max_backoff_secs",
         &self.cicada_ws_reconnect_max_backoff_secs,
       )
-      .field("cicada_background", &self.cicada_background)
       .field("cicada_exit_on_change", &self.cicada_exit_on_change)
+      .field("cicada_signal_on_change", &self.cicada_signal_on_change)
+      .field("cicada_exit_grace_secs", &self.cicada_exit_grace_secs)
       .field("cicada_sync_debounce_ms", &self.cicada_sync_debounce_ms)
       .field("cicada_sync_interval", &self.cicada_sync_interval)
       .finish()
@@ -556,20 +670,6 @@ where
   parse_flag(&raw).map_err(serde::de::Error::custom)
 }
 
-/// [deserialize_flag], empty meaning unset.
-fn deserialize_optional_flag<'de, D>(
-  deserializer: D,
-) -> Result<Option<bool>, D::Error>
-where
-  D: Deserializer<'de>,
-{
-  let raw = String::deserialize(deserializer)?;
-  if raw.trim().is_empty() {
-    return Ok(None);
-  }
-  parse_flag(&raw).map(Some).map_err(serde::de::Error::custom)
-}
-
 /// Where the device key is by default ([default_private_key]).
 const DEFAULT_KEY_FILE: &str = "/config/keys/cicada.key";
 
@@ -602,7 +702,11 @@ fn default_sync_debounce_ms() -> u64 {
   500
 }
 
-/// An optional variable: set but empty (`CICADA_BACKGROUND=`, as a
+fn default_exit_grace_secs() -> u64 {
+  30
+}
+
+/// An optional variable: set but empty (`CICADA_DEVICE_NAME=`, as a
 /// compose `VAR=${VAR}` with the host variable unset produces) is
 /// unset, not a value that fails to parse.
 fn empty_is_none<'de, D, T>(
@@ -734,8 +838,8 @@ mod tests {
     assert_eq!(env.cicada_ws_reconnect_max_backoff_secs, 300);
     assert_eq!(env.cicada_sync_debounce_ms, 500);
     assert_eq!(env.cicada_exit_on_change, ExitOnChange::Off);
-    assert_eq!(env.cicada_background, None);
-    assert!(!env.background_enabled());
+    assert_eq!(env.cicada_exit_grace_secs, 30);
+    assert!(!env.background_implied());
     assert_eq!(env.sync_interval().unwrap(), None);
     let config = env.device_config().unwrap();
     assert_eq!(config.agent.as_deref(), Some("cicada_loader"));
@@ -761,43 +865,81 @@ mod tests {
       parse_exit_on_change("0").unwrap(),
       ExitOnChange::Code(0)
     );
+    // A signal by name, with or without the prefix, in any case.
+    for (name, signal) in [
+      ("SIGHUP", Signal::Hup),
+      ("hup", Signal::Hup),
+      (" SigTerm ", Signal::Term),
+      ("INT", Signal::Int),
+      ("quit", Signal::Quit),
+      ("USR1", Signal::Usr1),
+      ("sigusr2", Signal::Usr2),
+    ] {
+      assert_eq!(
+        parse_exit_on_change(name).unwrap(),
+        ExitOnChange::Signal(signal),
+        "{name}"
+      );
+    }
+    assert!(Signal::Term.shuts_down());
+    assert!(Signal::Int.shuts_down());
+    assert!(Signal::Quit.shuts_down());
+    assert!(!Signal::Hup.shuts_down());
+    assert!(!Signal::Usr1.shuts_down());
+    let err = parse_exit_on_change("SIGKILL").unwrap_err();
+    assert!(
+      err.contains("SIGHUP") && err.contains("SIGKILL"),
+      "{err}"
+    );
     assert!(parse_exit_on_change("soon").is_err());
-    let env = env(&[
-      ("CICADA_CORE_ADDRESS", "https://cicada.example.com"),
-      ("CICADA_EXIT_ON_CHANGE", "true"),
+    assert_eq!(
+      ExitOnChange::Signal(Signal::Hup).to_string(),
+      "SIGHUP"
+    );
+    assert_eq!(ExitOnChange::Code(3).to_string(), "3");
+    assert_eq!(ExitOnChange::Off.to_string(), "false");
+
+    let core = ("CICADA_CORE_ADDRESS", "https://cicada.example.com");
+    let on = env(&[core, ("CICADA_EXIT_ON_CHANGE", "true")]);
+    assert_eq!(on.cicada_exit_on_change, ExitOnChange::Code(75));
+    assert!(on.background_implied());
+    // The other name of the variable, folded into the one read.
+    let aliased = env(&[core, ("CICADA_SIGNAL_ON_CHANGE", "SIGHUP")]);
+    assert_eq!(
+      aliased.cicada_exit_on_change,
+      ExitOnChange::Signal(Signal::Hup)
+    );
+    assert!(aliased.background_implied());
+    // Both set: the canonical one wins.
+    let both = env(&[
+      core,
+      ("CICADA_EXIT_ON_CHANGE", "3"),
+      ("CICADA_SIGNAL_ON_CHANGE", "SIGHUP"),
     ]);
-    assert_eq!(env.cicada_exit_on_change, ExitOnChange::Code(75));
+    assert_eq!(both.cicada_exit_on_change, ExitOnChange::Code(3));
+    let no_grace = env(&[core, ("CICADA_EXIT_GRACE_SECS", "0")]);
+    assert_eq!(no_grace.cicada_exit_grace_secs, 0);
   }
 
   #[test]
-  fn background_is_explicit_or_implied() {
+  fn background_is_implied_by_what_needs_it() {
     let core = ("CICADA_CORE_ADDRESS", "https://cicada.example.com");
-    // Explicit wins both ways.
-    assert!(
-      env(&[core, ("CICADA_BACKGROUND", "true")])
-        .background_enabled()
-    );
-    assert!(
-      !env(&[
-        core,
-        ("CICADA_BACKGROUND", "false"),
-        ("CICADA_EXIT_ON_CHANGE", "true"),
-      ])
-      .background_enabled()
-    );
-    // Implied by what needs it.
     assert!(
       env(&[core, ("CICADA_EXIT_ON_CHANGE", "true")])
-        .background_enabled()
+        .background_implied()
+    );
+    assert!(
+      env(&[core, ("CICADA_SIGNAL_ON_CHANGE", "SIGHUP")])
+        .background_implied()
     );
     assert!(
       env(&[core, ("CICADA_KEY_ROTATION_INTERVAL", "30d")])
-        .background_enabled()
+        .background_implied()
     );
     // A recovery key alone is a one-shot repair: nothing to run.
     assert!(
       !env(&[core, ("CICADA_RECOVERY_KEY", "R_x_R")])
-        .background_enabled()
+        .background_implied()
     );
   }
 
@@ -806,20 +948,22 @@ mod tests {
     let core = ("CICADA_CORE_ADDRESS", "https://cicada.example.com");
     let parsed = env(&[
       core,
-      ("CICADA_BACKGROUND", ""),
       ("CICADA_PRIVATE_KEY_FILE", ""),
       ("CICADA_ONBOARDING_KEY", " "),
       ("CICADA_RECOVERY_KEY_FILE", ""),
       ("CICADA_DEVICE_NAME", ""),
     ]);
-    assert_eq!(parsed.cicada_background, None);
     assert_eq!(parsed.cicada_private_key_file, None);
     assert_eq!(parsed.cicada_onboarding_key, None);
     assert_eq!(parsed.cicada_recovery_key_file, None);
     assert_eq!(parsed.cicada_device_name, None);
-    let parsed = env(&[core, ("CICADA_BACKGROUND", "false")]);
-    assert_eq!(parsed.cicada_background, Some(false));
-    assert!(parse(&[core, ("CICADA_BACKGROUND", "maybe")]).is_err());
+    assert!(
+      parse(&[
+        core,
+        ("CICADA_CORE_TLS_INSECURE_SKIP_VERIFY", "maybe")
+      ])
+      .is_err()
+    );
   }
 
   /// Set but empty is unset for every variable, numbers and
@@ -872,12 +1016,8 @@ mod tests {
       ("no", false),
       ("off", false),
     ] {
-      let parsed = env(&[
-        core,
-        ("CICADA_BACKGROUND", raw),
-        ("CICADA_CORE_TLS_INSECURE_SKIP_VERIFY", raw),
-      ]);
-      assert_eq!(parsed.cicada_background, Some(expected), "{raw}");
+      let parsed =
+        env(&[core, ("CICADA_CORE_TLS_INSECURE_SKIP_VERIFY", raw)]);
       assert_eq!(
         parsed.cicada_core_tls_insecure_skip_verify, expected,
         "{raw}"

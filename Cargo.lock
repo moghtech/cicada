@@ -736,6 +736,7 @@ dependencies = [
  "anyhow",
  "cicada_client",
  "envy",
+ "libc",
  "mogh_env_parser",
  "mogh_logger",
  "serde",

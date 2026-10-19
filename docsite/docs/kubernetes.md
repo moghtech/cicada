@@ -376,7 +376,7 @@ spec:
           }
         - { name: CICADA_CORE_ADDRESS, value: https://cicada.example.com }
         - {
-            # Exit with code 75 on a change. The container restarts with the new configuration.
+            # Shut down on a change (Komodo handles SIGTERM) so the container restarts with the new configuration.
             name: CICADA_EXIT_ON_CHANGE,
             value: "true",
           }

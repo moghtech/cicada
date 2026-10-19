@@ -13,8 +13,14 @@
 //! is loaded with the `--env` environments and its size and hash
 //! printed; a `cicada://` path (`cicada://app/config.yaml?env=app/prod`)
 //! carries its own environments and is loaded as such. Then the
-//! background starts (unless `CICADA_BACKGROUND` did) and each
-//! change is printed as it arrives, with the reloaded hashes.
+//! change hooks start the background and each change is printed as
+//! it arrives, with the reloaded hashes.
+//!
+//! The handlers an embedding application has, to see what
+//! `CICADA_EXIT_ON_CHANGE` does with them: with
+//! `WATCH_TERM_EXIT_CODE=<code>` the example handles `SIGTERM` and
+//! exits with that code, with `WATCH_RELOAD_ON_HUP=true` it handles
+//! `SIGHUP` by loading every path again (printed as `reload:<path>`).
 
 // An example links every dependency of the crate; the lint is per
 // target.
@@ -23,8 +29,23 @@
 use std::{
   hash::{Hash as _, Hasher as _},
   path::Path,
+  sync::atomic::{AtomicBool, Ordering},
   time::Duration,
 };
+
+/// Set by the signal handlers, polled by the loop.
+static TERM: AtomicBool = AtomicBool::new(false);
+static HUP: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" fn on_term(_: libc::c_int) {
+  TERM.store(true, Ordering::SeqCst);
+}
+
+#[cfg(unix)]
+extern "C" fn on_hup(_: libc::c_int) {
+  HUP.store(true, Ordering::SeqCst);
+}
 
 fn main() -> anyhow::Result<()> {
   mogh_logger::init(
@@ -54,21 +75,55 @@ fn main() -> anyhow::Result<()> {
       "usage: watch <path>... [--env app/prod+app2/prod]  (eg. app/config.yaml .env --env app/prod, or cicada://app/config.yaml?env=app/prod)"
     );
   }
+  let term_exit_code = std::env::var("WATCH_TERM_EXIT_CODE")
+    .ok()
+    .map(|code| code.parse::<i32>())
+    .transpose()?;
+  let reload_on_hup =
+    std::env::var("WATCH_RELOAD_ON_HUP").is_ok_and(|v| v == "true");
+  #[cfg(unix)]
+  {
+    // SAFETY: handlers that only set a flag.
+    if term_exit_code.is_some() {
+      unsafe {
+        libc::signal(
+          libc::SIGTERM,
+          on_term as extern "C" fn(libc::c_int) as libc::sighandler_t,
+        );
+      }
+    }
+    if reload_on_hup {
+      unsafe {
+        libc::signal(
+          libc::SIGHUP,
+          on_hup as extern "C" fn(libc::c_int) as libc::sighandler_t,
+        );
+      }
+    }
+  }
 
   for path in &paths {
-    report(path, &environments)?;
+    report(path, &environments, "")?;
   }
 
   cicada_loader::on_change(|change| {
     println!("[callback] {change}");
   });
   let mut changes = cicada_loader::subscribe();
-  if !cicada_loader::background_running() {
-    cicada_loader::spawn()?;
-  }
   println!("watching for changes...");
   loop {
-    if let Some(change) = changes.wait(Duration::from_secs(3600)) {
+    if TERM.swap(false, Ordering::SeqCst) {
+      let code = term_exit_code.unwrap_or(0);
+      println!("[signal] SIGTERM, exiting with code {code}");
+      std::process::exit(code);
+    }
+    if HUP.swap(false, Ordering::SeqCst) {
+      println!("[signal] SIGHUP, loading every path again");
+      for path in &paths {
+        report(path, &environments, "reload:")?;
+      }
+    }
+    if let Some(change) = changes.wait(Duration::from_millis(250)) {
       println!("[change] {change}");
       // Each entry is reloaded with the environments it was loaded
       // with (a `cicada://` argument's own, not the `--env` ones).
@@ -86,17 +141,21 @@ fn main() -> anyhow::Result<()> {
           }
           _ => continue,
         };
-        report(&path, environments)?;
+        report(&path, environments, "")?;
       }
     }
   }
 }
 
 /// Loads one path and prints its size and hash (never the
-/// contents: they hold secrets). A `cicada://` path names its own
-/// environments; any other is a path inside Cicada, loaded with the
-/// `--env` ones.
-fn report(path: &str, environments: &[String]) -> anyhow::Result<()> {
+/// contents: they hold secrets), the line starting with `label`. A
+/// `cicada://` path names its own environments; any other is a path
+/// inside Cicada, loaded with the `--env` ones.
+fn report(
+  path: &str,
+  environments: &[String],
+  label: &str,
+) -> anyhow::Result<()> {
   let contents = if cicada_loader::is_cicada_path(path) {
     cicada_loader::load_path(path)?
   } else {
@@ -105,7 +164,7 @@ fn report(path: &str, environments: &[String]) -> anyhow::Result<()> {
   let mut hasher = std::hash::DefaultHasher::new();
   contents.hash(&mut hasher);
   println!(
-    "{path}: {} bytes, hash {:016x}",
+    "{label}{path}: {} bytes, hash {:016x}",
     contents.len(),
     hasher.finish()
   );

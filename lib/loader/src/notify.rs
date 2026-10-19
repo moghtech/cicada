@@ -137,25 +137,30 @@ static HUB: LazyLock<Hub> = LazyLock::new(|| Hub {
 /// may call [crate::load] (a changed entry comes from the cache) and
 /// [on_change]. A callback that panics is contained and logged; the
 /// rest still run. Keep them quick: a slow callback delays the next
-/// refresh.
+/// refresh. Registering one starts the background if nothing has,
+/// since only it delivers changes (see the crate docs).
 pub fn on_change(callback: impl Fn(&Change) + Send + Sync + 'static) {
   HUB
     .callbacks
     .write()
     .unwrap_or_else(|e| e.into_inner())
     .push(Arc::new(callback));
+  crate::background::wanted();
 }
 
 /// A subscription to [Change]s from now on. Each subscriber sees
 /// every change once: changes published while it was busy are
 /// coalesced into the next one it takes (a subscriber that fell far
-/// behind is told every loaded entry changed).
+/// behind is told every loaded entry changed). Subscribing starts
+/// the background if nothing has, since only it delivers changes
+/// (see the crate docs).
 pub fn subscribe() -> Changes {
   let generation = HUB
     .state
     .lock()
     .unwrap_or_else(|e| e.into_inner())
     .generation;
+  crate::background::wanted();
   Changes {
     seen: generation,
     watch: HUB.watch.subscribe(),

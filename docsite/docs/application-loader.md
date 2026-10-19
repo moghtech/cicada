@@ -25,7 +25,7 @@ A `cicada://` path can specify either a [combination of environments](./environm
 | Comma separated values can parse as lists / vectors                  | `HOSTS="a, b,"` gives `["a", "b"]`                                                       |
 | Dots in secret names represent nested structures                     | `DATABASE.ADDRESS`, `DATABASE.USERNAME` and `DATABASE.PASSWORD` fill a `database` struct |
 
-## In Rust
+## Rust example
 
 Enable the `cicada` feature of `mogh_config` and list `cicada://` paths next to local files. The `ConfigLoader` is be initialized from the environment variable `CONFIG_PATHS`, with each app deployment deciding what configuration to load through this variable.
 
@@ -41,8 +41,6 @@ CONFIG_PATHS=./local-defaults.toml,cicada://.env?env=app/dev
 ```
 
 ```rust
-use std::path::PathBuf;
-
 #[derive(serde::Deserialize)]
 struct Database {
   address: String,
@@ -60,7 +58,7 @@ struct AppConfig {
 let config: AppConfig = mogh_config::ConfigLoader::from_env()?.load()?;
 ```
 
-`mogh_config` loads `cicada://` paths using the [`cicada_loader`](https://crates.io/crates/cicada_loader) crate. The loader connects to Core as the device and fetches the file, and `mogh_config` then parses the contents into a generic form. It selects the parsing method by the file's name, so `config.yaml` is read as yaml and `.env` as an env file. From there the source merge together, with entries appearing later in the list overriding previous ones. The final merged object is then parsed into the requested type (`AppConfig`).
+`mogh_config` loads `cicada://` paths using the [`cicada_loader`](https://crates.io/crates/cicada_loader) crate. The loader connects to Core as the device and fetches the file, and `mogh_config` then parses the contents into a generic form. It selects the parsing method by the file's name, so `config.yaml` is read as yaml and `.env` as an env file. From there the sources are merged together, with entries appearing later in the list overriding previous ones. The final merged object is then parsed into the requested type (`AppConfig`).
 
 #### Additional notes
 
@@ -68,54 +66,28 @@ let config: AppConfig = mogh_config::ConfigLoader::from_env()?.load()?;
 - The first load initializes the loader from the `CICADA_*` environment. This covers key generation, onboarding, or recovery.
 - While Cicada Core is unreachable or refuses the connection (device disabled, or an unknown / expired key), the load fails with the reason logged.
 
-<details>
-<summary>Using cicada_loader directly</summary>
-
-An application can also depend on `cicada_loader` directly. It is able to load a Cicada path without a `ConfigLoader`, run the [background task](#background-task), and react to [changes](#change-notifications) with the `on_change` / `subscribe` hooks.
-
-```rust
-// A cicada:// path: the contents of the file, interpolated.
-let contents = cicada_loader::load_path(
-  "cicada://my-app/config.yaml?env=app/prod",
-)?;
-
-// The same read into a struct by the file's format, with the
-// coercions mogh_config applies.
-let config: AppConfig = cicada_loader::load_path_as(
-  "cicada://my-app/config.yaml?env=app/prod",
-)?;
-
-// An environment stack as a struct, in `.env` syntax, or as
-// name-value pairs.
-let config: AppConfig =
-  cicada_loader::load_env_as(vec!["app/prod".into()])?;
-let env_file = cicada_loader::load_env(vec!["app/prod".into()])?;
-let vars = cicada_loader::load_env_vars(vec!["app/prod".into()])?;
-```
-
-</details>
-
 ## Configuration
 
 All configuration is set through environment variables. A variable set but empty (`""`) counts as unset and falls back to the default value where one is defined.
 
-| Variable                                                                  | Default                        | Meaning                                                                                                                                                                                                                                             |
-| ------------------------------------------------------------------------- | ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `CICADA_CORE_ADDRESS` (alias `CICADA_ADDRESS`)                            | required                       | Core's address. Requests are signed for its host, so it has to be Core's `host` or one of its [`extra_hosts`](./setup/advanced.mdx#signed-request-hosts).                                                                                           |
-| `CICADA_PRIVATE_KEY`                                                      | `file:/config/keys/cicada.key` | The device's Ed25519 key. Either a `file:` path, or inline as PKCS#8 or exactly 32 raw bytes. Mount the key directory as a volume.                                                                                                                  |
-| `CICADA_ONBOARDING_KEY` / `_FILE`                                         | none                           | The [onboarding key](./setup/connect-devices.mdx#onboard-with-an-onboarding-key) to register with when Core does not know the device, or a file holding it.                                                                                         |
-| `CICADA_ONBOARDING_TOKEN` / `_FILE`                                       | none                           | A platform token to onboard with instead of an onboarding key, such as the pod's service account token or a CI job's token. Requires a trusted issuer rule [bound to an onboarding key](./setup/connect-devices.mdx#onboard-with-a-platform-token). |
-| `CICADA_DEVICE_NAME`                                                      | none                           | The device name. Only used during onboarding.                                                                                                                                                                                                       |
-| `CICADA_DEVICE_CIDR_WHITELIST`                                            | none                           | Source IP whitelist to onboard with, comma separated. Empty inherits the onboarding key's. Only used during onboarding.                                                                                                                             |
-| `CICADA_RECOVERY_KEY` / `_FILE`                                           | none                           | A single-use [recovery key](./setup/connect-devices.mdx#recovery-keys), used on the first load when Core refuses the device key. Requires a `file:` key.                                                                                            |
-| `CICADA_KEY_ROTATION_INTERVAL`                                            | off                            | Rotate the device key once it is this old (`30d`, at least `60s`). Requires a `file:` key. Enables `CICADA_BACKGROUND` if it is not already.                                                                                                        |
-| `CICADA_EXIT_ON_CHANGE`                                                   | `false`                        | `true` exits the process with code `75` when loaded configuration changes. A number exits with that code instead (`0` included). Enables `CICADA_BACKGROUND` if it is not already. See [Change notifications](#change-notifications).               |
-| `CICADA_BACKGROUND`                                                       | unset                          | `true` runs the [background task](#background-task). Required to use the change hooks. It is enabled by default when either `CICADA_EXIT_ON_CHANGE` or `CICADA_KEY_ROTATION_INTERVAL` are enabled.                                                  |
-| `CICADA_SYNC_DEBOUNCE_MS`                                                 | `500`                          | How long a burst of change notifications settles before re-fetching.                                                                                                                                                                                |
-| `CICADA_SYNC_INTERVAL`                                                    | off                            | Re-check every loaded entry on this interval (`5m`) as a backstop. A pass reads contents only for entries whose metadata or fingerprint moved. At least `1s`. A shorter value (`0`) is raised to it, so leave it empty to turn it off.              |
-| `CICADA_WS_SILENCE_TIMEOUT_SECS` / `CICADA_WS_RECONNECT_MAX_BACKOFF_SECS` | `50` / `300`                   | Websocket liveness and reconnection, as for Periphery.                                                                                                                                                                                              |
-| `CICADA_CORE_TLS_INSECURE_SKIP_VERIFY`                                    | `false`                        | Skip TLS certificate validation of Core. Testing only, since Core is then not authenticated at all.                                                                                                                                                 |
-| `CICADA_CORE_CONNECT_TIMEOUT_SECS` / `CICADA_CORE_REQUEST_TIMEOUT_SECS`   | `5` / `10`                     | Request timeouts.                                                                                                                                                                                                                                   |
+| Variable                                                                  | Default                        | Meaning                                                                                                                                                                                                                                                                                                             |
+| ------------------------------------------------------------------------- | ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `CICADA_CORE_ADDRESS` (alias `CICADA_ADDRESS`)                            | required                       | Core's address. Requests are signed for its host, so it has to be Core's `host` or one of its [`extra_hosts`](./setup/advanced.mdx#signed-request-hosts).                                                                                                                                                           |
+| `CICADA_PRIVATE_KEY`                                                      | `file:/config/keys/cicada.key` | The device's Ed25519 key. Either a `file:` path, or inline as PKCS#8 or exactly 32 raw bytes. Mount the key directory as a volume.                                                                                                                                                                                  |
+| `CICADA_ONBOARDING_KEY` / `_FILE`                                         | none                           | The [onboarding key](./setup/connect-devices.mdx#onboard-with-an-onboarding-key) to register with when Core does not know the device, or a file holding it.                                                                                                                                                         |
+| `CICADA_ONBOARDING_TOKEN` / `_FILE`                                       | none                           | A platform token to onboard with instead of an onboarding key, such as the pod's service account token or a CI job's token. Requires a trusted issuer rule [bound to an onboarding key](./setup/connect-devices.mdx#onboard-with-a-platform-token).                                                                 |
+| `CICADA_DEVICE_NAME`                                                      | none                           | The device name. Only used during onboarding.                                                                                                                                                                                                                                                                       |
+| `CICADA_DEVICE_CIDR_WHITELIST`                                            | none                           | Source IP whitelist to onboard with, comma separated. Empty inherits the onboarding key's. Only used during onboarding.                                                                                                                                                                                             |
+| `CICADA_RECOVERY_KEY` / `_FILE`                                           | none                           | A single-use [recovery key](./setup/connect-devices.mdx#recovery-keys), used on the first load when Core refuses the device key. Requires a `file:` key.                                                                                                                                                            |
+| `CICADA_KEY_ROTATION_INTERVAL`                                            | off                            | Rotate the device key once it is this old (`30d`, at least `60s`). Requires a `file:` key. Starts the [background task](#background-task).                                                                                                                                                                          |
+| `CICADA_EXIT_ON_CHANGE`                                                   | `false`                        | `true` shuts the process down when loaded configuration changes: `SIGTERM` when the application handles it, else an exit with code `75`. A number exits with that code instead. A signal name sends that signal. Starts the [background task](#background-task). See [Change notifications](#change-notifications). |
+| `CICADA_SIGNAL_ON_CHANGE`                                                 | none                           | The same setting under the name that reads naturally for other signals such as `SIGHUP`. Set one of the two.                                                                                                                                                                                                        |
+| `CICADA_EXIT_GRACE_SECS`                                                  | `30`                           | How long a graceful shutdown may take before the loader exits the process with the code itself. `0` skips the signal and exits at once.                                                                                                                                                                             |
+| `CICADA_SYNC_DEBOUNCE_MS`                                                 | `500`                          | How long a burst of change notifications settles before re-fetching.                                                                                                                                                                                                                                                |
+| `CICADA_SYNC_INTERVAL`                                                    | off                            | Re-check every loaded entry on this interval (`5m`) as a backstop. A pass reads contents only for entries whose metadata or fingerprint moved. At least `1s`. A shorter value (`0`) is raised to it, so leave it empty to turn it off.                                                                              |
+| `CICADA_WS_SILENCE_TIMEOUT_SECS` / `CICADA_WS_RECONNECT_MAX_BACKOFF_SECS` | `50` / `300`                   | Websocket liveness and reconnection, as for Periphery.                                                                                                                                                                                                                                                              |
+| `CICADA_CORE_TLS_INSECURE_SKIP_VERIFY`                                    | `false`                        | Skip TLS certificate validation of Core. Testing only, since Core is then not authenticated at all.                                                                                                                                                                                                                 |
+| `CICADA_CORE_CONNECT_TIMEOUT_SECS` / `CICADA_CORE_REQUEST_TIMEOUT_SECS`   | `5` / `10`                     | Request timeouts.                                                                                                                                                                                                                                                                                                   |
 
 ## Background task
 
@@ -123,6 +95,8 @@ Just loading configuration on application startup doesn't require the background
 
 - Holds a websocket to Core carrying [change notifications](#change-notifications), shows up as `Connected` on the device page.
 - Scheduled [key rotation](./setup/connect-devices.mdx#key-rotation) on `CICADA_KEY_ROTATION_INTERVAL` (and before a [key max age](./setup/connect-devices.mdx#key-expiry) expires the key).
+
+The background task starts on its own the first time something needs it. That is a change hook, `CICADA_EXIT_ON_CHANGE`, `CICADA_KEY_ROTATION_INTERVAL`, or a device key that expires under a max age. An application that wants it for its own sake calls `mogh_config::cicada_loader::spawn()`.
 
 ```mermaid
 flowchart LR
@@ -143,58 +117,69 @@ flowchart LR
 
 ## Change notifications
 
-With the background task running, the a `mogh_config` application hears of changes from Core over the websocket.
+With the background task running, a `mogh_config` application hears of changes from Core over the websocket.
 
-The simplest way to handle changes is for the application to gracefully shutdown, allowing the runtime restart policy to bring it back up. `mogh_config` applications support `CICADA_EXIT_ON_CHANGE` without any additional code changes or setup:
+The simplest way to handle changes is for the application to shut down gracefully, allowing the runtime restart policy to bring it back up. `mogh_config` applications support `CICADA_EXIT_ON_CHANGE` without any additional code changes or setup:
 
-| `CICADA_EXIT_ON_CHANGE` | Behavior                                                                                                                                                              |
-| ----------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `true`                  | The loader logs the change and exits the process with code `75` (`EX_TEMPFAIL`). The code is non-zero, so `restart: on-failure` and `unless-stopped` both restart it. |
-| a number                | Exits with that code instead (`0` included).                                                                                                                          |
-| `false` (default)       | Never exits. The application reloads on its own.                                                                                                                      |
+| `CICADA_EXIT_ON_CHANGE` | Behavior                                                                                                                                                                                                                                                                                            |
+| ----------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `true`                  | Changes trigger a graceful shutdown. The loader sends the process `SIGTERM` or `SIGINT`, so its regular shutdown process runs. An application that handles neither signal will exit immediately with code `75`. A process still running after `CICADA_EXIT_GRACE_SECS` is exited with `75` as well. |
+| a signal name           | The loader sends the signal on changes. `SIGHUP`, `SIGUSR1` or `SIGUSR2` suit an application that reloads on a signal. `SIGTERM`, `SIGINT` or `SIGQUIT` trigger a shutdown as above.                                                                                                                |
+| `false` (default)       | Changes do not trigger any signals or process exits. The application can still [handle changes without restarting](#handle-changes-without-restarting), or be restarted manually.                                                                                                                   |
 
-- The exit is immediate and flushes nothing else. Spans the application's tracing exporter still has queued are lost.
-- An application that reloads on its own, on a signal say, calls `ConfigLoader::load` again. With `CICADA_BACKGROUND=true` the loader already holds the new contents, so the reload costs no round trips.
-- Applications that cannot embed the loader at all are reloaded or restarted from the outside. Periphery's [change hooks](./mounts.md#change-hooks) restart a container, call a reload endpoint, run a command or send a signal once a mount's contents changed.
+- The exit code decides whether the restart policy brings the application back. After a graceful shutdown, the code comes from the application and is often `0`. Docker's `restart: on-failure` does not restart on `0`, so use `unless-stopped` or `always`. Kubernetes restarts a Deployment's container whatever the code. systemd needs `Restart=always`.
+- An application that reloads on a signal will call `ConfigLoader::load` again from its handler. With the background task running the loader already holds the new contents in its cache, so the reload costs no round trips.
 
-<details>
-<summary>Reacting to changes with cicada_loader</summary>
+### Handle changes without restarting
 
-An application that depends on `cicada_loader` itself learns of each change as it happens, with the changed entries and what triggered the refresh.
+An application learns of each change by adding change hooks or subscribing to the change stream, which starts the background task. Applications can then handle changes with their own custom behaviors.
+
+A change notification only names what changed, but does not carry the updated contents inline. The application gets them by invoking the `ConfigLoader` again, with the loader providing the updated contents from its cache.
 
 ```rust
-// A callback: run on a background thread of the loader (never the
-// caller's) with the changed entries and what triggered the refresh.
+use mogh_config::{ConfigLoader, cicada_loader};
+
+// The loader keeps every loaded entry current, so loading again
+// after a change costs no round trips.
+fn reload() -> Result<AppConfig, mogh_config::Error> {
+  ConfigLoader::from_env()?.load()
+}
+
+// Add a callback, run on a background thread of the loader with the
+// changed entries. A callback that panics is contained and logged,
+// while the rest still run.
 cicada_loader::on_change(|change| {
   println!("configuration changed: {change}");
   // => configuration changed: Event: my-app/config.yaml?env=app/prod
+  match reload() {
+    // The application's own: swap it into a shared value, or send
+    // it over a channel.
+    Ok(config) => apply(config),
+    Err(e) => eprintln!("the new configuration does not load: {e}"),
+  }
 });
 
-// A subscription: blocking `wait(timeout)` (`None` on timeout), or
-// async `changed().await`; changes missed while busy coalesce.
+// Handle the change stream in sync contexts with .wait(timeout)
 let mut changes = cicada_loader::subscribe();
 std::thread::spawn(move || loop {
   if let Some(change) = changes.wait(std::time::Duration::from_secs(60)) {
     println!("changed: {change}");
+    if let Ok(config) = reload() {
+      apply(config);
+    }
   }
 });
 
+// Handle the change stream in async contexts with .changed(). A load
+// blocks, so it runs off the runtime thread.
 let mut changes = cicada_loader::subscribe();
 tokio::spawn(async move {
   loop {
     let change = changes.changed().await;
     println!("changed ({:?}): {change}", change.trigger);
+    if let Ok(Ok(config)) = tokio::task::spawn_blocking(reload).await {
+      apply(config);
+    }
   }
 });
 ```
-
-- Callbacks run one after the other, before subscribers are notified and before an exit on change. A callback that panics is contained and logged, and the rest still run. Keep them quick, since a slow callback delays the next refresh.
-- A callback runs before the exit, so it can flush what the exit would lose (with `mogh_logger`, `mogh_logger::shutdown()`).
-
-</details>
-
-## On the device page
-
-- A connected application shows like a Periphery: connected, last seen, `cicada_loader` and its version.
-- Under **mounts**, every file it loaded shows with kind `Loader`, the path inside Cicada as mountpoint (`my-app/config.yaml`, without the scheme or the query), and the filesystem and environments it uses. Every environment stack shows with kind `Loader`, `.env`, and its environments.
-- **Rotate key** and **Force sync** work on it. Disabling the device closes its connection and refuses its loads.

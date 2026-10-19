@@ -75,11 +75,10 @@ let env_file = cicada_loader::load_env(vec!["app/prod".into()])?;
 let secrets: Secrets = cicada_loader::load_env_as(vec!["app/prod".into()])?;
 let vars = cicada_loader::load_env_vars(vec!["app/prod".into()])?;
 
-// Optional: the background thread. It holds the websocket to Core
-// (change notifications, device commands) and rotates the key on
-// schedule. `CICADA_BACKGROUND=true` starts it on the first load
-// without this call, and `spawn` then hands back that one.
-let _background = cicada_loader::spawn()?;
+// Change hooks. Registering one starts the background thread, which
+// holds the websocket to Core (change notifications, device
+// commands) and rotates the key on schedule; `spawn` hands back a
+// handle to it, to stop or join.
 cicada_loader::on_change(|change| {
   println!("configuration changed: {change}");
 });
@@ -92,13 +91,14 @@ if let Some(change) = changes.wait(std::time::Duration::from_secs(60)) {
 
 Loads return `anyhow::Result`s and are blocking: under an async
 runtime they belong in a blocking task. They are safe to call from
-several threads at once. Applications owning a tokio runtime can run
-the background on it with `cicada_loader::run(shutdown).await`
-instead of `spawn`; `run` errors when the environment started the
-background already, so check `cicada_loader::background_running()`
-first. Should a task of the background end on its own, the
-background stops (logged, and `run` / `Handle::join` return the
-error) and loads fetch from Core again.
+several threads at once. The background starts on its own, once per
+process, the first time something needs it: a change hook,
+`CICADA_EXIT_ON_CHANGE` / `CICADA_SIGNAL_ON_CHANGE`,
+`CICADA_KEY_ROTATION_INTERVAL`, or a device key which expires under a
+max age; `cicada_loader::spawn()` starts it for anything else and
+hands back the running one. Should a task of the background end on
+its own, the background stops (logged, and `Handle::join` returns
+the error) and loads fetch from Core again.
 
 Without the background, every load is a request to Core. With it
 running and connected, a path loaded before is served from a cache
@@ -165,25 +165,31 @@ CICADA_RECOVERY_KEY_FILE=/run/secrets/recovery_key
 # finishes on the next load. The background checks the key on a
 # schedule (hourly, at least six times across a max age); without it
 # a load checks when such a check is due, so the key rotates as long
-# as the app loads. An app which loads at startup only and runs for
-# longer than a third of the max age needs the background (the first
-# load warns). Implies CICADA_BACKGROUND. Default: empty.
+# as the app loads; a key which expires under a max age starts the
+# background on its own, so it rotates in time. Starts the background
+# thread. Default: empty.
 CICADA_KEY_ROTATION_INTERVAL=30d
-# Run the background thread from the first load on (the websocket
-# link with change notifications, scheduled rotation, device commands)
-# without the app calling `spawn`. Unset: only when CICADA_EXIT_ON_CHANGE
-# or CICADA_KEY_ROTATION_INTERVAL needs it. `false` never. The
-# switches (this one, CICADA_CORE_TLS_INSECURE_SKIP_VERIFY) also take
-# 1 / 0, yes / no and on / off. Set but empty counts as unset, for
-# every variable here. Default: unset
-CICADA_BACKGROUND=true
-# Exit the process when loaded configuration changes on Core, so a
+# What to do when loaded configuration changes on Core, so a
 # restart-managed container comes back with the new configuration.
-# `true` exits with 75 (EX_TEMPFAIL, non-zero so `restart: on-failure`
-# restarts too), a number exits with that code: not a switch, so 0
-# and 1 are exit codes here (yes / no, on / off still work). Implies
-# CICADA_BACKGROUND. Default: false
+# `true`: a graceful shutdown, SIGTERM (or SIGINT) sent to the process
+# when the app handles it, so its own shutdown runs and the exit code
+# is its own; an exit with 75 (EX_TEMPFAIL, non-zero so `restart:
+# on-failure` restarts too) at once when it handles neither, or after
+# CICADA_EXIT_GRACE_SECS should it still run. A number: the same with
+# that code (not a switch, so 0 and 1 are exit codes here; yes / no,
+# on / off still work). A signal name (SIGHUP, SIGUSR1, SIGUSR2, or
+# SIGTERM, SIGINT, SIGQUIT, with or without SIG): that signal when the
+# app handles it, else the exit with 75; a reload signal has no
+# backstop exit, the app carries on. Starts the background thread.
+# Default: false
 CICADA_EXIT_ON_CHANGE=true
+# The same setting under the name that reads naturally for a signal.
+# Set one of the two.
+CICADA_SIGNAL_ON_CHANGE=SIGHUP
+# How long a graceful shutdown may take before the loader exits the
+# process with the code itself. 0 skips the signal and exits at once.
+# Default: 30
+CICADA_EXIT_GRACE_SECS=30
 # How long a burst of change notifications settles before the loaded
 # entries are re-fetched, in milliseconds. Default: 500
 CICADA_SYNC_DEBOUNCE_MS=500
@@ -197,7 +203,9 @@ CICADA_SYNC_INTERVAL=
 CICADA_WS_SILENCE_TIMEOUT_SECS=50
 CICADA_WS_RECONNECT_MAX_BACKOFF_SECS=300
 # Skip TLS certificate validation of Core. Testing only: Core is then
-# not authenticated at all. Default: false
+# not authenticated at all. The switch also takes 1 / 0, yes / no and
+# on / off. Set but empty counts as unset, for every variable here.
+# Default: false
 CICADA_CORE_TLS_INSECURE_SKIP_VERIFY=false
 # Request timeouts, in seconds, at least 1 (0 is refused: it would time
 # out every request at once). Defaults: 5 to connect, 10 per request.

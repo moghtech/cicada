@@ -74,34 +74,32 @@
 //! ## Background
 //!
 //! Loads alone need no background: each one is a signed http
-//! request to Core. The optional background thread ([spawn], or
-//! [run] on your own tokio runtime, or `CICADA_BACKGROUND=true`)
-//! adds what Periphery has: the websocket link to Core with pushed
-//! change notifications, scheduled key rotation and Core's device
-//! commands (rotate key, force sync). Without it the key is checked
-//! as the loads come (as often as the background would, see
-//! `CICADA_KEY_ROTATION_INTERVAL`) and rotated when due, so a key
-//! which expires under a max age rotates as long as the application
-//! loads; one that only loads at startup and runs for longer than a
-//! third of the max age needs the background (a warning at the first
-//! load says so). With it running and connected,
-//! loads serve a cache the background keeps current (while the link
-//! is down they fetch directly again), and [on_change] /
-//! [subscribe] tell the application when loaded contents changed,
-//! which only a real content change does (or Core refusing an
-//! entry it served before). `CICADA_EXIT_ON_CHANGE` exits the
-//! process instead, for restart-managed containers. Everything
-//! loaded stays cached for the process lifetime, so the background
-//! can compare and declare it, unless Core refuses it on a refresh
-//! (see [load]).
-//!
-//! When the environment starts the background on the first load
-//! (`CICADA_BACKGROUND`, or what implies it), [spawn] hands back
-//! that one; [run] errors then, see [background_running].
+//! request to Core. The background thread adds what Periphery has:
+//! the websocket link to Core with pushed change notifications,
+//! scheduled key rotation and Core's device commands (rotate key,
+//! force sync). It starts on its own, once per process, the first
+//! time something needs it: a change hook ([on_change],
+//! [subscribe]), `CICADA_EXIT_ON_CHANGE` / `CICADA_SIGNAL_ON_CHANGE`,
+//! `CICADA_KEY_ROTATION_INTERVAL`, or a device key which expires
+//! under a max age (only the background is sure to rotate it in
+//! time). [spawn] starts it for anything else, and hands back the
+//! running one either way, with [Handle::shutdown] and
+//! [Handle::join]; [background_running] tells whether it runs.
+//! Without it the key is checked as the loads come (as often as the
+//! background would, see `CICADA_KEY_ROTATION_INTERVAL`) and rotated
+//! when due. With it running and connected, loads serve a cache the
+//! background keeps current (while the link is down they fetch
+//! directly again), and [on_change] / [subscribe] tell the
+//! application when loaded contents changed, which only a real
+//! content change does (or Core refusing an entry it served
+//! before). `CICADA_EXIT_ON_CHANGE` shuts the process down instead,
+//! for restart-managed containers. Everything loaded stays cached
+//! for the process lifetime, so the background can compare and
+//! declare it, unless Core refuses it on a refresh (see [load]).
 //!
 //! ```no_run
 //! # fn main() -> anyhow::Result<()> {
-//! let _background = cicada_loader::spawn()?;
+//! // Registering a hook starts the background.
 //! cicada_loader::on_change(|change| {
 //!   println!("configuration changed: {change}");
 //! });
@@ -135,6 +133,7 @@ mod background;
 mod cache;
 pub mod config;
 mod env;
+mod exit;
 mod notify;
 mod path;
 mod typed;
@@ -143,8 +142,8 @@ mod typed;
 #[cfg(test)]
 use mogh_logger as _;
 
-pub use background::{Handle, background_running, run, spawn};
-pub use config::ExitOnChange;
+pub use background::{Handle, background_running, spawn};
+pub use config::{ExitOnChange, Signal};
 pub use env::{EnvVar, load_env, load_env_as, load_env_vars};
 pub use notify::{
   Change, Changes, Loaded, Trigger, on_change, subscribe,
@@ -397,12 +396,20 @@ pub(crate) fn loader() -> anyhow::Result<&'static Loader> {
     events_complete: AtomicBool::new(true),
     declaring: Mutex::new(()),
   });
-  if loader.env.background_enabled() {
-    background::auto_start();
-  } else if !background_running() {
-    loader.warn_unsupervised_rotation();
+  // After the loader is set: a hook registered meanwhile sees it
+  // initialized and starts the background, or this does (fences,
+  // see [background::wanted]).
+  std::sync::atomic::fence(Ordering::SeqCst);
+  match loader.background_needed() {
+    Some(reason) => background::auto_start(reason),
+    None => loader.warn_unrotatable_key(),
   }
   Ok(loader)
+}
+
+/// Whether the loader is initialized (a load or [spawn] did).
+pub(crate) fn initialized() -> bool {
+  LOADER.get().is_some()
 }
 
 /// The device of `config`: the one an earlier initialization made
@@ -436,20 +443,35 @@ impl Loader {
     }
   }
 
-  /// Warns at the first load, the background off, where nothing is
-  /// sure to rotate the key before it expires: one which can't rotate
-  /// (not a file) expires whatever the loader does, and one which can
-  /// rotates only as the loads come ([Self::check_key]).
-  fn warn_unsupervised_rotation(&self) {
+  /// What needs the background at the first load, if anything: the
+  /// environment ([Env::background_implied]), a key which expires
+  /// under a max age (the background rotates it in time, a load only
+  /// when one comes, see [Self::check_key]), or a change hook
+  /// registered before the load ([background::is_wanted]).
+  fn background_needed(&self) -> Option<&'static str> {
+    if self.env.cicada_exit_on_change.is_on() {
+      return Some("CICADA_EXIT_ON_CHANGE");
+    }
+    if self.env.background_implied() {
+      return Some("CICADA_KEY_ROTATION_INTERVAL");
+    }
+    if self.device.keys().rotatable()
+      && matches!(self.startup_max_age, MaxAge::Known(Some(_)))
+    {
+      return Some("the device key expires under a max age");
+    }
+    if background::is_wanted() {
+      return Some("change hooks registered");
+    }
+    None
+  }
+
+  /// Warns at the first load about a key nothing can rotate before
+  /// it expires: one which is not a file expires whatever the loader
+  /// does.
+  fn warn_unrotatable_key(&self) {
     if !self.device.keys().rotatable() {
       self.device.warn_if_unrotatable_key_expires();
-      return;
-    }
-    if let MaxAge::Known(Some(max_age)) = self.startup_max_age {
-      warn!(
-        "This device's keys expire {}s after they are added, and the cicada_loader background is off: the key rotates when a load finds a third of its lifetime left, so an application which stops loading for longer keeps a key which expires (and then needs a recovery key). Set CICADA_BACKGROUND=true, or start the background with cicada_loader::spawn / run, to rotate it on schedule",
-        max_age.as_secs()
-      );
     }
   }
 

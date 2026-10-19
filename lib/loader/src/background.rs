@@ -1,13 +1,17 @@
 //! The loader's background work: the websocket link to Core (pushed
 //! change events, device commands), scheduled key rotation, and the
 //! refresh that turns events into [Change] notifications. Runs on a
-//! tokio runtime, either the application's ([run]) or a dedicated
-//! thread's ([spawn]), once per process.
+//! dedicated thread with its own tokio runtime ([spawn]), once per
+//! process, started by the first thing that needs it
+//! ([auto_start]).
 
 use std::{
   future::Future,
   pin::Pin,
-  sync::{Arc, LazyLock, Mutex},
+  sync::{
+    Arc, LazyLock, Mutex,
+    atomic::{AtomicBool, Ordering},
+  },
   task::Poll,
   time::{Duration, Instant},
 };
@@ -24,7 +28,6 @@ use tracing::{debug, error, info, warn};
 use crate::{
   Loader, Trigger,
   cache::{Affected, Cache, Key},
-  config::ExitOnChange,
   notify::{Change, publish},
 };
 
@@ -65,9 +68,7 @@ fn state() -> std::sync::MutexGuard<'static, State> {
 
 /// Whether the background is running: then loads serve the cache
 /// the background keeps current instead of fetching (while the link
-/// is connected, see [crate::load]). An application that starts the
-/// background with [run] checks this first: `CICADA_BACKGROUND` (or
-/// what implies it) starts one on the first load.
+/// is connected, see [crate::load]).
 pub fn background_running() -> bool {
   *state() == State::Running
 }
@@ -76,8 +77,7 @@ pub fn background_running() -> bool {
 /// releases the claim: to `Idle` when nothing ran (a failed
 /// initialization, a runtime that could not be built), so a later
 /// start may, and to `Stopped` once the background ran, triggering
-/// the shutdown so a future dropped mid-run (an aborted task, a
-/// runtime shut down) takes its tasks with it.
+/// the shutdown so its tasks end with it.
 struct Claim {
   ran: bool,
 }
@@ -126,7 +126,8 @@ impl Handle {
     SHUTDOWN.trigger();
   }
 
-  /// Waits for the thread to end, returning how [run] ended.
+  /// Waits for the thread to end, returning how the background
+  /// ended.
   pub fn join(mut self) -> anyhow::Result<()> {
     match self.thread.take() {
       Some(thread) => thread.join().map_err(|_| {
@@ -143,8 +144,8 @@ impl Handle {
   }
 }
 
-/// The background the environment started on the first load
-/// ([auto_start]), until [spawn] hands it over.
+/// The background started on its own ([auto_start]), until [spawn]
+/// hands it over.
 static AUTO: Mutex<Option<Handle>> = Mutex::new(None);
 
 fn auto() -> std::sync::MutexGuard<'static, Option<Handle>> {
@@ -160,11 +161,11 @@ fn auto() -> std::sync::MutexGuard<'static, Option<Handle>> {
 /// logged, comes back from [Handle::join], and every load reports it
 /// too; the background may then be started again.
 ///
-/// When `CICADA_BACKGROUND` (or what implies it) started the
-/// background on the first load, the first call returns the handle
-/// to that one, so the same code works with and without it.
-/// Otherwise errors when the background is running already (a
-/// previous call, [run]) or was stopped: it runs once per process.
+/// When the background started on its own (something needed it,
+/// see the crate docs), the first call returns the handle to that
+/// one, so the same code works either way. Otherwise errors when the
+/// background is running already (a previous call) or was stopped:
+/// it runs once per process.
 pub fn spawn() -> anyhow::Result<Handle> {
   let claim = match claim() {
     Ok(claim) => claim,
@@ -191,9 +192,7 @@ fn spawn_claimed(claim: Claim) -> anyhow::Result<Handle> {
         .enable_all()
         .build()
         .context("Failed to build the cicada_loader runtime")
-        .and_then(|runtime| {
-          runtime.block_on(run_claimed(claim, std::future::pending()))
-        });
+        .and_then(|runtime| runtime.block_on(run_claimed(claim)));
       if let Err(e) = &result {
         error!(
           "The cicada_loader background ended with an error | {e:#}"
@@ -207,36 +206,7 @@ fn spawn_claimed(claim: Claim) -> anyhow::Result<Handle> {
   })
 }
 
-/// Runs the background on the current tokio runtime until
-/// `shutdown` resolves (or [Handle::shutdown] is called from
-/// elsewhere), for applications that own a runtime and want the
-/// loader's tasks on it. Initializes the loader if the first load
-/// has not. Errors when the background runs already (including one
-/// `CICADA_BACKGROUND` started on the first load, see
-/// [background_running]) or was stopped. Dropping the future (an
-/// aborted task) stops the background too. Should one of its tasks
-/// end on its own (a bug), the background stops and this returns
-/// the error: loads go back to fetching from Core.
-///
-/// ```no_run
-/// # async fn app() -> anyhow::Result<()> {
-/// tokio::spawn(cicada_loader::run(async {
-///   let _ = tokio::signal::ctrl_c().await;
-/// }));
-/// # Ok(()) }
-/// ```
-pub async fn run(
-  shutdown: impl Future<Output = ()> + Send,
-) -> anyhow::Result<()> {
-  let claim = claim()?;
-  auto().take();
-  run_claimed(claim, shutdown).await
-}
-
-async fn run_claimed(
-  mut claim: Claim,
-  shutdown: impl Future<Output = ()> + Send,
-) -> anyhow::Result<()> {
+async fn run_claimed(mut claim: Claim) -> anyhow::Result<()> {
   // Initialization talks to Core over the blocking client.
   let loader = tokio::task::spawn_blocking(crate::loader)
     .await
@@ -248,13 +218,10 @@ async fn run_claimed(
     ));
   }
   claim.ran = true;
-  run_inner(loader, shutdown).await
+  run_inner(loader).await
 }
 
-async fn run_inner(
-  loader: &'static Loader,
-  shutdown: impl Future<Output = ()> + Send,
-) -> anyhow::Result<()> {
+async fn run_inner(loader: &'static Loader) -> anyhow::Result<()> {
   // No process-wide rustls provider is installed: the loader runs in
   // its host's process, which may choose its own (and expect to be
   // the first), and its transports take theirs per connection.
@@ -283,13 +250,8 @@ async fn run_inner(
   ];
   info!("cicada_loader background started");
 
-  let (ended, running) = watch_tasks(tasks, async {
-    tokio::select! {
-      _ = shutdown => {}
-      _ = SHUTDOWN.triggered() => {}
-    }
-  })
-  .await;
+  let (ended, running) =
+    watch_tasks(tasks, SHUTDOWN.triggered()).await;
   SHUTDOWN.trigger();
   device.link().close();
   for (name, task) in running {
@@ -352,27 +314,53 @@ async fn watch_tasks(
   (Some(name), tasks)
 }
 
-/// Starts the background from the first load when the environment
-/// asks for it (`CICADA_BACKGROUND`). The handle is kept for [spawn]
-/// to hand over; otherwise the thread is never joined and lives for
-/// the process.
-pub(crate) fn auto_start() {
+/// Starts the background from whatever needs it first, `reason`
+/// (logged): the first load with something needing it (an exit or
+/// signal on change, a rotation interval, a key which expires under
+/// a max age, see [crate::loader]), or a change hook registered
+/// ([wanted]). The handle is kept for [spawn] to hand over;
+/// otherwise the thread is never joined and lives for the process.
+/// Nothing when the background runs already, or ran.
+pub(crate) fn auto_start(reason: &str) {
   // Held across the start: a concurrent spawn waits for the handle
   // instead of finding the background running without one.
   let mut auto = auto();
   let started = claim().and_then(spawn_claimed);
   match started {
     Ok(handle) => {
-      info!(
-        "Started the cicada_loader background (CICADA_BACKGROUND)"
-      );
+      info!("Started the cicada_loader background ({reason})");
       *auto = Some(handle);
     }
-    // Already running (the application called spawn / run first).
+    // Already running (the application called spawn, or an earlier
+    // reason started it).
     Err(e) => {
-      debug!("Not auto-starting the cicada_loader background | {e:#}")
+      debug!(
+        "Not starting the cicada_loader background ({reason}) | {e:#}"
+      )
     }
   }
+}
+
+/// Set by [crate::on_change] / [crate::subscribe]: the application
+/// wants change notifications, which only the background delivers.
+static WANTED: AtomicBool = AtomicBool::new(false);
+
+/// A change hook was registered: starts the background, now when
+/// the loader is initialized, else from the first load
+/// ([is_wanted]). The fences order this against the loader's
+/// initialization, so one side or the other starts it.
+pub(crate) fn wanted() {
+  WANTED.store(true, Ordering::SeqCst);
+  std::sync::atomic::fence(Ordering::SeqCst);
+  if crate::initialized() {
+    auto_start("change hooks registered");
+  }
+}
+
+/// Whether a change hook was registered, see [wanted].
+pub(crate) fn is_wanted() -> bool {
+  std::sync::atomic::fence(Ordering::SeqCst);
+  WANTED.load(Ordering::SeqCst)
 }
 
 /// Tells the refresher a new entry was declared to Core, to refresh
@@ -548,17 +536,14 @@ impl Refresher {
       };
       let all = loader.cache.loaded();
       let exit = loader.env.cicada_exit_on_change;
+      let grace =
+        Duration::from_secs(loader.env.cicada_exit_grace_secs);
       // Callbacks may block (a load of a new key, a channel send):
       // never on a runtime thread.
       let delivered = tokio::task::spawn_blocking(move || {
         let summary = change.to_string();
         publish(change, all);
-        if let ExitOnChange::Code(code) = exit {
-          warn!(
-            "Loaded Cicada configuration changed ({summary}) | exiting with code {code} for a restart (CICADA_EXIT_ON_CHANGE)"
-          );
-          std::process::exit(code);
-        }
+        crate::exit::on_change(exit, grace, &summary);
       })
       .await;
       if let Err(e) = delivered {

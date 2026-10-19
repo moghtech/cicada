@@ -29,6 +29,17 @@ const SECS: Duration = Duration::from_secs(1);
 /// list takes: the same file and environment as the split arguments.
 const CICADA_PATH: &str = "cicada://app/config.yaml?env=app/prod";
 
+/// How a run is configured, beyond the shared environment.
+#[derive(Default, Clone, Copy)]
+struct WatchOptions {
+  /// `CICADA_EXIT_ON_CHANGE`.
+  exit_on_change: Option<&'static str>,
+  /// The example handles `SIGTERM`, exiting with this code.
+  term_exit_code: Option<i32>,
+  /// The example handles `SIGHUP` by loading every path again.
+  reload_on_hup: bool,
+}
+
 /// A run of the `watch` example, its output captured.
 struct Watch {
   child: Child,
@@ -40,7 +51,7 @@ impl Watch {
     core: &Core,
     name: &str,
     onboarding_key: &str,
-    exit_on_change: bool,
+    options: WatchOptions,
   ) -> Watch {
     let log = core.scratch.join(format!("{name}.log"));
     let file = std::fs::File::create(&log).unwrap();
@@ -72,8 +83,14 @@ impl Watch {
       .stdout(Stdio::from(file.try_clone().unwrap()))
       .stderr(Stdio::from(file))
       .stdin(Stdio::null());
-    if exit_on_change {
-      command.env("CICADA_EXIT_ON_CHANGE", "true");
+    if let Some(value) = options.exit_on_change {
+      command.env("CICADA_EXIT_ON_CHANGE", value);
+    }
+    if let Some(code) = options.term_exit_code {
+      command.env("WATCH_TERM_EXIT_CODE", code.to_string());
+    }
+    if options.reload_on_hup {
+      command.env("WATCH_RELOAD_ON_HUP", "true");
     }
     process::die_with_parent(&mut command);
     Watch {
@@ -104,6 +121,10 @@ impl Watch {
 
   fn changes(&self) -> usize {
     self.log().matches("[change]").count()
+  }
+
+  fn running(&mut self) -> bool {
+    matches!(self.child.try_wait(), Ok(None))
   }
 
   fn wait_exit(&mut self, timeout: Duration) -> Option<i32> {
@@ -206,8 +227,12 @@ fn loads_and_follows_changes() {
   };
 
   // ==== the first load ====
-  let watch =
-    Watch::start(&core, "loader-e2e", &onboarding_key, false);
+  let watch = Watch::start(
+    &core,
+    "loader-e2e",
+    &onboarding_key,
+    WatchOptions::default(),
+  );
   let loaded = wait::until(90 * SECS, SECS / 2, || {
     let hashes = watch.hashes();
     (hashes.contains_key("app/config.yaml")
@@ -300,9 +325,16 @@ fn loads_and_follows_changes() {
   );
   drop(watch);
 
-  // ==== exit on change ====
-  let mut exiting =
-    Watch::start(&core, "loader-exit", &onboarding_key, true);
+  // ==== exit on change: no signal handler, so an exit at once ====
+  let mut exiting = Watch::start(
+    &core,
+    "loader-exit",
+    &onboarding_key,
+    WatchOptions {
+      exit_on_change: Some("true"),
+      ..Default::default()
+    },
+  );
   let loaded = wait::until(90 * SECS, SECS / 2, || {
     exiting.log().contains("watching for changes").then_some(())
   });
@@ -319,11 +351,95 @@ fn loads_and_follows_changes() {
     .unwrap();
   let code = exiting.wait_exit(60 * SECS);
   checks.check(
-    "CICADA_EXIT_ON_CHANGE exits the process with 75 on the change",
-    code == Some(75),
+    "CICADA_EXIT_ON_CHANGE exits an application that handles no signal with 75 at once",
+    code == Some(75) && exiting.log().contains("handles no signal"),
     || format!("{code:?}\n{}", tail(exiting.log())),
   );
   drop(exiting);
+
+  // ==== exit on change, gracefully: the app handles SIGTERM ====
+  let mut graceful = Watch::start(
+    &core,
+    "loader-graceful",
+    &onboarding_key,
+    WatchOptions {
+      exit_on_change: Some("true"),
+      term_exit_code: Some(3),
+      ..Default::default()
+    },
+  );
+  let loaded = wait::until(90 * SECS, SECS / 2, || {
+    graceful
+      .log()
+      .contains("watching for changes")
+      .then_some(())
+  });
+  checks.check(
+    "the graceful run loads and watches",
+    loaded.is_some(),
+    || tail(graceful.log()),
+  );
+  core
+    .write_raw(
+      "UpdateSecretData",
+      json!({ "id": db_password, "data": "pw4", "checkpoint_name": null, "checkpoint_description": null }),
+    )
+    .unwrap();
+  let code = graceful.wait_exit(60 * SECS);
+  let log = graceful.log();
+  checks.check(
+    "CICADA_EXIT_ON_CHANGE=true sends SIGTERM to an application that handles it, which exits on its own terms",
+    code == Some(3)
+      && log.contains("[signal] SIGTERM")
+      && log.contains("sent SIGTERM for a graceful shutdown"),
+    || format!("{code:?}\n{}", tail(log.clone())),
+  );
+  drop(graceful);
+
+  // ==== a reload signal: the app reloads in place and keeps running ====
+  let mut reloading = Watch::start(
+    &core,
+    "loader-reload",
+    &onboarding_key,
+    WatchOptions {
+      exit_on_change: Some("SIGHUP"),
+      reload_on_hup: true,
+      ..Default::default()
+    },
+  );
+  let loaded = wait::until(90 * SECS, SECS / 2, || {
+    reloading
+      .log()
+      .contains("watching for changes")
+      .then_some(())
+  });
+  checks.check(
+    "the reload run loads and watches",
+    loaded.is_some(),
+    || tail(reloading.log()),
+  );
+  core
+    .write_raw(
+      "UpdateSecretData",
+      json!({ "id": db_password, "data": "pw5", "checkpoint_name": null, "checkpoint_description": null }),
+    )
+    .unwrap();
+  let reloaded = wait::until(60 * SECS, SECS / 2, || {
+    let hashes = reloading.hashes();
+    (reloading.log().contains("[signal] SIGHUP")
+      && hashes.contains_key("reload:.env"))
+    .then_some(hashes)
+  });
+  checks.check(
+    "CICADA_EXIT_ON_CHANGE=SIGHUP sends SIGHUP to an application that handles it, which loads again from the cache and keeps running",
+    reloaded.as_ref().is_some_and(|hashes| {
+      hashes["reload:.env"].last() == hashes[".env"].last()
+        && hashes[".env"].last() != first[".env"].last()
+    }) && reloading.running()
+      && reloading.log().contains("sent SIGHUP"),
+    || tail(reloading.log()),
+  );
+  drop(reloading);
 
   drop(core);
   checks.finish();
