@@ -124,62 +124,69 @@ The simplest way to handle changes is for the application to shut down gracefull
 | `CICADA_EXIT_ON_CHANGE` | Behavior                                                                                                                                                                                                                                                                                            |
 | ----------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `true`                  | Changes trigger a graceful shutdown. The loader sends the process `SIGTERM` or `SIGINT`, so its regular shutdown process runs. An application that handles neither signal will exit immediately with code `75`. A process still running after `CICADA_EXIT_GRACE_SECS` is exited with `75` as well. |
-| a signal name           | The loader sends the signal on changes. `SIGHUP`, `SIGUSR1` or `SIGUSR2` suit an application that reloads on a signal. `SIGTERM`, `SIGINT` or `SIGQUIT` trigger a shutdown as above.                                                                                                                |
+| A signal name           | The loader sends the process this signal on changes. `SIGHUP`, `SIGUSR1` or `SIGUSR2` suit an application that reloads on a signal. `SIGTERM`, `SIGINT` or `SIGQUIT` trigger a shutdown as above.                                                                                                                |
 | `false` (default)       | Changes do not trigger any signals or process exits. The application can still [handle changes without restarting](#handle-changes-without-restarting), or be restarted manually.                                                                                                                   |
 
 - The exit code decides whether the restart policy brings the application back. After a graceful shutdown, the code comes from the application and is often `0`. Docker's `restart: on-failure` does not restart on `0`, so use `unless-stopped` or `always`. Kubernetes restarts a Deployment's container whatever the code. systemd needs `Restart=always`.
 - An application that reloads on a signal will call `ConfigLoader::load` again from its handler. With the background task running the loader already holds the new contents in its cache, so the reload costs no round trips.
 
-### Handle changes without restarting
+### Custom change handlers
 
-An application learns of each change by adding change hooks or subscribing to the change stream, which starts the background task. Applications can then handle changes with their own custom behaviors.
+An application learns of each change by adding change hooks or subscribing to the change stream, both of which enable the background task. Applications can use these to handle changes as required, such as by applying the new configuration.
 
-A change notification only names what changed, but does not carry the updated contents inline. The application gets them by invoking the `ConfigLoader` again, with the loader providing the updated contents from its cache.
+A change notification only names what changed, but does not carry the updated contents inline. The application gets them by invoking the `ConfigLoader` again, which merges the configuration again with the updated contents already contained within its cache.
 
 ```rust
-use mogh_config::{ConfigLoader, cicada_loader};
-
-// The loader keeps every loaded entry current, so loading again
-// after a change costs no round trips.
-fn reload() -> Result<AppConfig, mogh_config::Error> {
-  ConfigLoader::from_env()?.load()
-}
-
 // Add a callback, run on a background thread of the loader with the
 // changed entries. A callback that panics is contained and logged,
 // while the rest still run.
-cicada_loader::on_change(|change| {
+mogh_config::cicada_loader::on_change(|change| {
   println!("configuration changed: {change}");
-  // => configuration changed: Event: my-app/config.yaml?env=app/prod
   match reload() {
-    // The application's own: swap it into a shared value, or send
-    // it over a channel.
-    Ok(config) => apply(config),
-    Err(e) => eprintln!("the new configuration does not load: {e}"),
+    Ok(()) => println!("loaded and applied new configuration"),
+    Err(e) => eprintln!("failed to load new configuration: {e}"),
   }
 });
 
 // Handle the change stream in sync contexts with .wait(timeout)
-let mut changes = cicada_loader::subscribe();
+let mut changes = mogh_config::cicada_loader::subscribe();
 std::thread::spawn(move || loop {
   if let Some(change) = changes.wait(std::time::Duration::from_secs(60)) {
     println!("changed: {change}");
-    if let Ok(config) = reload() {
-      apply(config);
+    match reload() {
+      Ok(()) => println!("loaded and applied new configuration"),
+      Err(e) => eprintln!("failed to load new configuration: {e}"),
     }
   }
 });
 
 // Handle the change stream in async contexts with .changed(). A load
-// blocks, so it runs off the runtime thread.
-let mut changes = cicada_loader::subscribe();
+// blocks, so give it a blocking task.
+let mut changes = mogh_config::cicada_loader::subscribe();
 tokio::spawn(async move {
   loop {
     let change = changes.changed().await;
     println!("changed ({:?}): {change}", change.trigger);
-    if let Ok(Ok(config)) = tokio::task::spawn_blocking(reload).await {
-      apply(config);
+    match tokio::task::spawn_blocking(reload).await {
+      Ok(Ok(())) => println!("loaded and applied new configuration"),
+      Ok(Err(e)) => eprintln!("failed to load new configuration: {e}"),
+      // Should handle other cases but its not important
+      // for this example
+      _ => {}
     }
   }
 });
+
+/// Loads and applies the new configuration 
+fn reload() -> Result<(), mogh_config::Error> {
+  // The loader keeps every loaded entry current in its cache,
+  // so calling the loader again after a change doesn't 
+  // make any additional reads to Cicada.
+  let config: AppConfig = mogh_config::ConfigLoader::from_env()?.load()?;
+
+  // Apply the new configuration here. Swap it into a shared value (eg ArcSwap),
+  // or send it over a channel.
+
+  Ok(())
+}
 ```
