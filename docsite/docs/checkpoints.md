@@ -4,12 +4,12 @@ Config files and secrets change over time, and a bad change to either can take a
 
 ## Checkpoints
 
-A **checkpoint** is a stored version of a file's or secret's data, encrypted at rest like the live copy. With checkpointing **enabled** (the default), every data change records a checkpoint first. History accumulates without anyone thinking about it. Any checkpoint can be read back and re-applied to roll back a bad change.
+A **checkpoint** is a stored version of a file's or secret's data, encrypted at rest like the live copy. With checkpointing **enabled** (the default), every data change records a checkpoint. History accumulates without anyone thinking about it. Any checkpoint can be read back and re-applied to undo a bad change.
 
 The mode is set per [filesystem](./filesystems.md) as `Enabled` (default) or `Disabled`, with a per-file override.
 
 :::tip
-For high-churn files where history is noise, set the file's (or filesystem's) checkpointing mode to `Disabled`.
+For high-churn files where history is not needed, set the file's checkpointing mode to `Disabled`. It can also be set at the filesystem level, which all its files inherit by default.
 :::
 
 ### Reading checkpoints
