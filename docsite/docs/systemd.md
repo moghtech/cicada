@@ -1,6 +1,6 @@
 # Systemd services
 
-Some software is deliberately kept out of containers. It drives a kernel interface, owns the host's network, or has to be up before any container runtime. These services live under systemd, read their configuration from `/etc`, and are reloaded with a signal or a `systemctl` call. With Periphery [running on the host](./setup/connect-devices.mdx#run-the-binary-directly) as its own unit, Cicada delivers their secret-bearing files through tmpfs or FUSE and reloads them when the files change.
+Systemd services are best served through a Periphery install [running on the host](./setup/connect-devices.mdx#run-the-binary-directly) as a systemd service. Periphery then delivers other systemd service's secret-bearing files through tmpfs or FUSE, and reloads them when the files change.
 
 ```mermaid
 flowchart LR
@@ -12,16 +12,7 @@ flowchart LR
 
 ## Systemd service examples
 
-Each example below pairs a Terraform snippet for the Cicada side, plus the Periphery config and the unit file for the application. They all share one some common pieces:
-
-| Piece                            | What it does                                                                                                                                                                                  |
-| -------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [Environment](./environments.md) | Holds the secrets, with a parent for anything shared across hosts and a child per host or site.                                                                                               |
-| [Filesystem](./filesystems.md)   | Holds the configuration files as [templates](./templates.md), referencing the secrets by name.                                                                                                |
-| [Groups](./access-control.md)    | The onboarding key's groups name the filesystem and the device's environment. This gives devices read grants to these resources through [implied access](./access-control.md#implied-access). |
-| [Mount](./mounts.md)             | Delivers the files to the configured path, owned by its user through `uid=`. [Environment mounts](./mounts.md#environment-file-mounts) can be consumed using `EnvironmentFile=`.              |
-| [Hook](./mounts.md#change-hooks) | Reloads or restarts the unit through [`exec=`](./mounts.md#exec-run-a-command), or signals the process with [`process=`](./mounts.md#process-signal-a-process-in-a-shared-pid-namespace).     |
-| `[Unit]` ordering                | Adds `Wants=cperiphery.service` and `After=cperiphery.service` to service files, so the application waits for Periphery to complete its first sync.                                           |
+Each example below pairs a Terraform snippet for the Cicada side, plus the Periphery config and the unit file for the application.
 
 :::info
 The Periphery systemd unit itself, including ready marker configuration and the `ExecStartPost=` healthcheck, is available on under [Connect devices](./setup/connect-devices.mdx#systemd-service). Everything here assumes it is already installed.
