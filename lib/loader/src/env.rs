@@ -38,14 +38,13 @@ impl std::fmt::Debug for EnvVar {
 /// lines, descriptions as `#` comments above them, values containing
 /// `$` single quoted (literal) when they hold no `'` or line break,
 /// other values double quoted with escapes where needed. The same as
-/// [crate::load] of the reserved path `.env`. An empty list means
-/// the environments in `CICADA_ENVIRONMENTS`.
+/// [crate::load] of the reserved path `.env`. At least one
+/// environment is needed.
 ///
 /// An audited content read of every listed environment; the device
 /// must be granted them.
 pub fn load_env(environments: Vec<String>) -> anyhow::Result<String> {
   let loader = loader()?;
-  let environments = loader.env.default_environments(environments);
   loader.load_env_file(environments)
 }
 
@@ -55,7 +54,6 @@ pub fn load_env_vars(
   environments: Vec<String>,
 ) -> anyhow::Result<Vec<EnvVar>> {
   let loader = loader()?;
-  let environments = loader.env.default_environments(environments);
   loader.load_env_vars(environments)
 }
 
@@ -102,7 +100,6 @@ pub fn load_env_as<T: DeserializeOwned>(
   environments: Vec<String>,
 ) -> anyhow::Result<T> {
   let loader = loader()?;
-  let environments = loader.env.default_environments(environments);
   let file = loader.env_file(environments.clone())?;
   deserialize_env(&environments, &file)
 }

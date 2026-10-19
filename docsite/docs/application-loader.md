@@ -86,7 +86,7 @@ let config: AppConfig = cicada_loader::load_path_as(
 )?;
 
 // An environment stack as a struct, in `.env` syntax, or as
-// name-value pairs. An empty list means CICADA_ENVIRONMENTS.
+// name-value pairs.
 let config: AppConfig =
   cicada_loader::load_env_as(vec!["app/prod".into()])?;
 let env_file = cicada_loader::load_env(vec!["app/prod".into()])?;
@@ -107,7 +107,6 @@ All configuration is set through environment variables. A variable set but empty
 | `CICADA_ONBOARDING_TOKEN` / `_FILE`                                       | none                           | A platform token to onboard with instead of an onboarding key, such as the pod's service account token or a CI job's token. Requires a trusted issuer rule [bound to an onboarding key](./setup/connect-devices.mdx#onboard-with-a-platform-token).                                |
 | `CICADA_DEVICE_NAME`                                                      | none                           | The device name. Only used during onboarding.                                                                                                                                                                                                                                      |
 | `CICADA_DEVICE_CIDR_WHITELIST`                                            | none                           | Source IP whitelist to onboard with, comma separated. Empty inherits the onboarding key's. Only used during onboarding.                                                                                                                                                            |
-| `CICADA_ENVIRONMENTS`                                                     | none                           | The environments used when a load is given none, separated with `,` or `+` as in Periphery's `env=`. Periphery reads the same variable as env file _mount_ specs, so a container running both needs separate environments.                                         |
 | `CICADA_RECOVERY_KEY` / `_FILE`                                           | none                           | A single-use [recovery key](./setup/connect-devices.mdx#recovery-keys), used on the first load when Core refuses the device key, or a file holding it. Needs a `file:` key. Remove it once used.                                                                                   |
 | `CICADA_KEY_ROTATION_INTERVAL`                                            | off                            | Rotate the device key once it is this old (`30d`, at least `60s`). Implies `CICADA_BACKGROUND`.                                                                                                                                                                                    |
 | `CICADA_BACKGROUND`                                                       | unset                          | `true` runs the [background](#background-task) from the first load, and `false` never does. Unset runs it when `CICADA_EXIT_ON_CHANGE` or `CICADA_KEY_ROTATION_INTERVAL` needs it.                                                                                                 |

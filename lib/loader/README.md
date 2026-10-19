@@ -64,14 +64,13 @@ println!("loading {} from {:?}", path.path().display(), path.environments());
 let contents = path.load()?;
 
 // The path inside Cicada and the environments apart: a file (an
-// empty list means the environments in `CICADA_ENVIRONMENTS`), the
+// empty list loads it as written, with no environment), the
 // environments in `.env` syntax, as a struct, or as name / value
 // pairs.
 let contents = cicada_loader::load(
   std::path::Path::new("my-app/config.yaml"),
   vec!["app/prod".into()],
 )?;
-let contents = cicada_loader::load_from_env(std::path::Path::new("my-app/config.yaml"))?;
 let env_file = cicada_loader::load_env(vec!["app/prod".into()])?;
 let secrets: Secrets = cicada_loader::load_env_as(vec!["app/prod".into()])?;
 let vars = cicada_loader::load_env_vars(vec!["app/prod".into()])?;
@@ -150,13 +149,6 @@ CICADA_DEVICE_NAME=My-App
 # The source ip whitelist to onboard with (CIDR ranges / bare ips,
 # comma separated). Empty inherits the onboarding key's. Default: none.
 CICADA_DEVICE_CIDR_WHITELIST=
-# Secret environments to use when `load` / `load_env*` are given none,
-# each by id or path, in order (later wins on collisions), `,` or `+`
-# separated. A child inherits its parents, so `app/prod` alone
-# covers `app`. Default: none.
-# The device must be granted these environments.
-# (Periphery reads the same variable name as env file *mount* specs.)
-CICADA_ENVIRONMENTS=app/prod
 # A single-use recovery key from the device page, for when Core
 # refuses the device key (expired, or replaced). Used on the first
 # load; remove it once used. Either the key, or a file holding it
@@ -259,8 +251,8 @@ cicada://fs_01K6.../config.yaml
 - The query holds the environments under `env` (`envs`,
   `environment` and `environments` are accepted too), each by id or
   path, `+` layering several in order (a second `env=` layers too):
-  later wins on collisions. No environment means those in
-  `CICADA_ENVIRONMENTS`. Any other parameter is an error, as is a
+  later wins on collisions. A file without one loads as written, and
+  `.env` needs at least one. Any other parameter is an error, as is a
   path which doesn't hold up, before anything is asked of Core.
 - Surrounding whitespace is ignored. Core refuses `?`, `+`, `&` and
   `=` in environment names and `?` in filesystem names (the path is

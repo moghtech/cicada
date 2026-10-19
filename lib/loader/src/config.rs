@@ -130,18 +130,6 @@ pub struct Env {
   /// onboarding; empty inherits the onboarding key's whitelist.
   #[serde(default, deserialize_with = "deserialize_list")]
   pub cicada_device_cidr_whitelist: Vec<String>,
-  /// The secret environments [crate::load] and the `load_env`
-  /// functions use when given none, in order (later environments
-  /// win on secret name collisions), separated with `,` or `+`
-  /// like Periphery's `env=` (Core refuses both in environment
-  /// names). The device must be granted them. Default:
-  /// none.
-  ///
-  /// Periphery reads a variable of the same name as environment
-  /// *mount* specs: a container running both needs separate
-  /// environments.
-  #[serde(default, deserialize_with = "deserialize_environments")]
-  pub cicada_environments: Vec<String>,
   /// Rotate the device key once it is this old (`30d`, `12h`; at
   /// least `60s`). Empty disables scheduled rotation; the key still
   /// rotates before it expires under a max age, on Core's request
@@ -384,19 +372,6 @@ impl Env {
     }
   }
 
-  /// The environments a load uses: the given ones, or
-  /// `CICADA_ENVIRONMENTS` when given none.
-  pub fn default_environments(
-    &self,
-    environments: Vec<String>,
-  ) -> Vec<String> {
-    if environments.is_empty() {
-      self.cicada_environments.clone()
-    } else {
-      environments
-    }
-  }
-
   /// The parsed `CICADA_SYNC_INTERVAL`, `None` when empty, at least
   /// [MIN_SYNC_INTERVAL].
   pub(crate) fn sync_interval(
@@ -515,7 +490,6 @@ impl std::fmt::Debug for Env {
         "cicada_device_cidr_whitelist",
         &self.cicada_device_cidr_whitelist,
       )
-      .field("cicada_environments", &self.cicada_environments)
       .field(
         "cicada_key_rotation_interval",
         &self.cicada_key_rotation_interval,
@@ -658,19 +632,6 @@ where
   Ok(split_list(&raw, &[',']))
 }
 
-/// An environment list, separated with `,` or `+` (Periphery's
-/// `env=` grammar, so `CICADA_ENVIRONMENTS=app/prod+app2/prod`
-/// means the same everywhere), entries trimmed and empties dropped.
-fn deserialize_environments<'de, D>(
-  deserializer: D,
-) -> Result<Vec<String>, D::Error>
-where
-  D: Deserializer<'de>,
-{
-  let raw = String::deserialize(deserializer)?;
-  Ok(split_list(&raw, &[',', '+']))
-}
-
 /// `raw` split on any of `separators`, entries trimmed and empties
 /// dropped.
 fn split_list(raw: &str, separators: &[char]) -> Vec<String> {
@@ -712,21 +673,7 @@ mod tests {
   }
 
   #[test]
-  fn environments_split_on_comma_and_plus() {
-    let environments = |raw: &str| {
-      env(&[("CICADA_ENVIRONMENTS", raw)]).cicada_environments
-    };
-    // `+` separates like `,`, as in Periphery's `env=`.
-    assert_eq!(
-      environments("app/prod+app2/prod"),
-      ["app/prod", "app2/prod"]
-    );
-    assert_eq!(
-      environments("base, app/prod + x,"),
-      ["base", "app/prod", "x"]
-    );
-    assert!(environments(" + , ").is_empty());
-    // Other lists stay comma separated.
+  fn cidr_whitelist_splits_on_comma() {
     assert_eq!(
       env(&[("CICADA_DEVICE_CIDR_WHITELIST", "10.0.0.0/8, ::1")])
         .cicada_device_cidr_whitelist,
@@ -774,7 +721,6 @@ mod tests {
   fn env_defaults_apply() {
     let env =
       env(&[("CICADA_CORE_ADDRESS", "https://cicada.example.com")]);
-    assert!(env.cicada_environments.is_empty());
     assert_eq!(env.cicada_core_connect_timeout_secs, 5);
     assert_eq!(env.cicada_core_request_timeout_secs, 10);
     // Its own file, not Periphery's `cperiphery.key`: an app and a
@@ -793,23 +739,6 @@ mod tests {
     let config = env.device_config().unwrap();
     assert_eq!(config.agent.as_deref(), Some("cicada_loader"));
     assert_eq!(config.version, env!("CARGO_PKG_VERSION"));
-  }
-
-  #[test]
-  fn environments_parse_and_default() {
-    let env = env(&[
-      ("CICADA_CORE_ADDRESS", "https://cicada.example.com"),
-      ("CICADA_ENVIRONMENTS", "base, prod"),
-    ]);
-    assert_eq!(env.cicada_environments, ["base", "prod"]);
-    assert_eq!(
-      env.default_environments(Vec::new()),
-      vec!["base".to_string(), "prod".to_string()]
-    );
-    assert_eq!(
-      env.default_environments(vec!["dev".into()]),
-      vec!["dev".to_string()]
-    );
   }
 
   #[test]

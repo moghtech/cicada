@@ -56,8 +56,7 @@
 //! let env: AppEnv =
 //!   cicada_loader::load_path_as("cicada://.env?env=app/prod")?;
 //!
-//! // Or with the path inside Cicada and the environments apart (an
-//! // empty list means those in `CICADA_ENVIRONMENTS`).
+//! // Or with the path inside Cicada and the environments apart.
 //! let contents = cicada_loader::load(
 //!   std::path::Path::new("my-app/config.yaml"),
 //!   vec!["app/prod".into()],
@@ -196,9 +195,9 @@ static STARTED: Mutex<Option<(DeviceConfig, Arc<Device>)>> =
   Mutex::new(None);
 
 /// Loads a `cicada://` path: the file it names, interpolated with
-/// the environments of its `?env=` query (those of
-/// `CICADA_ENVIRONMENTS` without one), or for `cicada://.env` the
-/// environments themselves in `.env` syntax. The syntax is
+/// the environments of its `?env=` query (read as written without
+/// one), or for `cicada://.env` the environments themselves in
+/// `.env` syntax. The syntax is
 /// [CicadaPath]'s, the one a `mogh_config` path list takes; a path
 /// which does not parse is an error before anything is asked of
 /// Core. The rest is [load]'s: the initialization, the blocking,
@@ -245,10 +244,9 @@ pub fn load_path_as<T: DeserializeOwned>(
 
 /// Loads the file at `path` from Cicada, interpolated with the
 /// given secret environments (in order, later ones winning on
-/// secret name collisions). An empty list means the environments
-/// configured in `CICADA_ENVIRONMENTS` (none by default), see
-/// [load_from_env]. [load_path] takes both in one `cicada://`
-/// string.
+/// secret name collisions). An empty list interpolates with no
+/// environment: a file without placeholders loads as written.
+/// [load_path] takes both in one `cicada://` string.
 ///
 /// The first component of `path` names the filesystem (name or
 /// id), the rest is the file's path inside it: `my-app/config.yaml`
@@ -313,18 +311,12 @@ pub fn load_as<T: DeserializeOwned>(
   load_target_as(&target, environments)
 }
 
-/// [load] with the environments configured in `CICADA_ENVIRONMENTS`.
-pub fn load_from_env(path: &Path) -> anyhow::Result<String> {
-  load(path, Vec::new())
-}
-
 /// [load] of a parsed path, see there.
 pub(crate) fn load_target(
   target: &Target,
   environments: Vec<String>,
 ) -> anyhow::Result<String> {
   let loader = loader()?;
-  let environments = loader.env.default_environments(environments);
   match target {
     Target::EnvFile => loader.load_env_file(environments),
     Target::File { filesystem, path } => {
@@ -347,7 +339,6 @@ pub(crate) fn load_target_as<T: DeserializeOwned>(
   environments: Vec<String>,
 ) -> anyhow::Result<T> {
   let loader = loader()?;
-  let environments = loader.env.default_environments(environments);
   match target {
     Target::EnvFile => {
       let file = loader.env_file(environments.clone())?;
@@ -605,7 +596,7 @@ impl Loader {
 fn no_environments(environments: &[String]) -> anyhow::Result<()> {
   if environments.is_empty() {
     anyhow::bail!(
-      "No environments given, and CICADA_ENVIRONMENTS is empty"
+      "No environments given: name at least one, as in `cicada://.env?env=app/prod`"
     );
   }
   Ok(())

@@ -47,8 +47,9 @@ pub fn is_cicada_path(path: &str) -> bool {
 ///   `.env`: to render), each by id or path, under `env` (`envs`,
 ///   `environment` and `environments` are accepted too): `+` layers
 ///   several, later ones winning on secret name collisions, and so
-///   does a second `env=`. No environment means those of
-///   `CICADA_ENVIRONMENTS`. Any other parameter is an error.
+///   does a second `env=`. A file without one loads as written,
+///   and `.env` needs at least one. Any other parameter is an
+///   error.
 /// - Surrounding whitespace is ignored.
 ///
 /// Environments form a tree and a child inherits its parents, so
@@ -115,6 +116,11 @@ impl CicadaPath {
           .map(String::from),
       );
     }
+    if target == Target::EnvFile && environments.is_empty() {
+      bail!(
+        "Invalid cicada path {trimmed:?}: `.env` needs at least one environment (`cicada://.env?env=app/prod`)"
+      );
+    }
     Ok(CicadaPath {
       path: target.path(),
       target,
@@ -144,8 +150,8 @@ impl CicadaPath {
     self.target == Target::EnvFile
   }
 
-  /// The environments of the query, in order. Empty means those of
-  /// `CICADA_ENVIRONMENTS` at load time.
+  /// The environments of the query, in order. Empty for a file
+  /// means no interpolation.
   pub fn environments(&self) -> &[String] {
     &self.environments
   }
@@ -368,7 +374,7 @@ mod tests {
     .unwrap();
     assert_eq!(path.path(), Path::new("fs/config.yaml"));
     assert_eq!(path.environments(), ["a", "b", "c", "d", "e"]);
-    // No query: the environments of `CICADA_ENVIRONMENTS`.
+    // No query: the file as written, with no environment.
     for path in
       ["cicada://fs/config.yaml", "cicada://fs/config.yaml?"]
     {
@@ -411,7 +417,7 @@ mod tests {
 
   /// What is refused, with a message naming the path as written:
   /// no scheme, nothing after it, `..`, an unknown parameter, a
-  /// parameter without `=`.
+  /// parameter without `=`, `.env` without an environment.
   #[test]
   fn refuses_what_is_not_a_cicada_path() {
     for (path, expected) in [
@@ -423,6 +429,8 @@ mod tests {
       ("cicada://app/../x?env=prod", "holds `..`"),
       ("cicada://app/x?enb=prod", "unknown query parameter \"enb\""),
       ("cicada://app/x?prod", "has no `=`"),
+      ("cicada://.env", "needs at least one environment"),
+      ("cicada://.env?env=+", "needs at least one environment"),
     ] {
       let e = CicadaPath::parse(path).unwrap_err();
       let message = format!("{e:#}");
