@@ -181,11 +181,12 @@ pub struct Env {
   /// loaded entries are re-fetched. Default: `500`.
   #[serde(default = "default_sync_debounce_ms")]
   pub cicada_sync_debounce_ms: u64,
-  /// Re-fetch every loaded entry on this interval (`5m`, `1h`) as a
-  /// backstop against a missed notification. Each pass is an
-  /// audited content read per entry, so it is off by default
+  /// Re-check every loaded entry on this interval (`5m`, `1h`) as a
+  /// backstop against a missed notification. A pass reads contents
+  /// (an audited read) only for entries whose metadata or
+  /// fingerprint moved, as Periphery's mounts do. Off by default
   /// (empty). At least `1s`: a shorter one (`0`) is raised to it,
-  /// as Periphery does, so it never re-fetches in a loop.
+  /// as Periphery does, so it never re-checks in a loop.
   #[serde(default)]
   pub cicada_sync_interval: String,
 }

@@ -103,9 +103,12 @@ error) and loads fetch from Core again.
 Without the background, every load is a request to Core. With it
 running and connected, a path loaded before is served from a cache
 the background keeps current: changes on Core arrive over the
-websocket and the loaded entries are re-fetched and compared, so
+websocket, the entries they concern are refreshed and compared, so
 `on_change` / `subscribe` fire only when contents really changed
-(typically within a second). While the link is down (Core
+(typically within a second). A refresh reads contents (an audited
+read) only when what they depend on moved, as Periphery's mounts
+do: a file's node, the filesystem's interpolation mode and the
+environments' fingerprint, or an environment stack's fingerprint. While the link is down (Core
 unreachable, the device disabled) loads fetch directly again, so a
 refused device is refused, not served stale secrets. An entry Core
 refuses on a refresh (its grant revoked, the file or environment
@@ -184,10 +187,10 @@ CICADA_EXIT_ON_CHANGE=true
 # How long a burst of change notifications settles before the loaded
 # entries are re-fetched, in milliseconds. Default: 500
 CICADA_SYNC_DEBOUNCE_MS=500
-# Re-fetch every loaded entry on this interval (5m, 1h) as a backstop
-# against a missed notification. Each pass re-reads every file (an
-# audited content read each); environment stacks are only re-read when
-# their fingerprint moved. At least 1s: a shorter one (0) is raised to
+# Re-check every loaded entry on this interval (5m, 1h) as a backstop
+# against a missed notification. A pass reads contents (an audited
+# read) only for entries whose metadata or fingerprint moved, as
+# Periphery's mounts do. At least 1s: a shorter one (0) is raised to
 # it, so leave it empty to turn it off. Default: empty (off)
 CICADA_SYNC_INTERVAL=
 # Websocket liveness and reconnection, in seconds. Defaults: 50, 300

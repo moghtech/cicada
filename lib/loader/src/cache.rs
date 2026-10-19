@@ -21,7 +21,8 @@
 
 use std::{
   collections::{HashMap, HashSet},
-  path::PathBuf,
+  ffi::OsStr,
+  path::{Component, PathBuf},
   sync::{
     Mutex,
     atomic::{AtomicU64, Ordering},
@@ -32,13 +33,17 @@ use anyhow::Context as _;
 use cicada_client::{
   api::{
     read::{
-      FindNodeWithPath, GetEnvironmentEnvFile, GetEnvironmentSecrets,
-      GetEnvironmentsFingerprint, GetFilesystem,
+      FindNodeMetadata, FindNodeWithPath, GetEnvironmentEnvFile,
+      GetEnvironmentSecrets, GetEnvironmentsFingerprint,
+      GetFilesystem,
     },
     ws::{ChangeEvent, MountInfo, MountKind},
   },
   device::Device,
-  entities::{device::DEVICE_KEY_EXPIRED, filesystem::FilesystemId},
+  entities::{
+    InterpolationMode, Iso8601Timestamp, device::DEVICE_KEY_EXPIRED,
+    filesystem::FilesystemId,
+  },
   reqwest::StatusCode,
   sync::CicadaClient,
 };
@@ -125,14 +130,43 @@ impl Key {
 )]
 pub(crate) struct Ticket(u64);
 
+/// A file's metadata, read without an audited content read: the
+/// filesystem resolved by its reference and its interpolation mode
+/// (which nodes on `Inherit` take), and the node at the path with
+/// its update stamp, which Core bumps on any change to the node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FileMetadata {
+  pub filesystem_id: FilesystemId,
+  pub mode: InterpolationMode,
+  pub node_id: String,
+  pub updated_at: Iso8601Timestamp,
+}
+
+/// What a file's contents depend on, as of right before they were
+/// read: its metadata, and the fingerprint of the environments they
+/// are interpolated with (`None` with no environment). A refresh
+/// reads the contents again only when one of these moved, the gate
+/// periphery's filesystem mounts use (see [Cache::refresh]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileInputs {
+  metadata: FileMetadata,
+  fingerprint: Option<String>,
+}
+
 /// The cached contents of a [Key].
 enum Entry {
   File {
-    /// Resolved once, so a refresh skips GetFilesystem.
+    /// Resolved by the fetch that stored `contents`.
     filesystem_id: FilesystemId,
     contents: Zeroizing<String>,
     /// The fetch that stored `contents`.
     ticket: Ticket,
+    /// What `contents` were read under, so a refresh reads them
+    /// again only when one of the inputs moved. `None` when unknown
+    /// (a load outside the refresh) or volatile (the environments'
+    /// secret material cannot be fingerprinted), so the next
+    /// refresh reads.
+    inputs: Option<FileInputs>,
   },
   Env {
     /// The environments' fingerprint as of the last fetch, `None`
@@ -244,6 +278,11 @@ pub(crate) trait Fetch {
     key: &Key,
     known_id: Option<&FilesystemId>,
   ) -> anyhow::Result<(FilesystemId, Zeroizing<String>)>;
+  /// The file's metadata, see [FileMetadata]: the filesystem by its
+  /// reference, then the node by its path (its folder, then the
+  /// node by name under it), reading no contents. None of it is
+  /// audited.
+  fn file_metadata(&self, key: &Key) -> anyhow::Result<FileMetadata>;
   fn env_file(
     &self,
     environments: &[String],
@@ -270,6 +309,10 @@ impl Fetch for Device {
     known_id: Option<&FilesystemId>,
   ) -> anyhow::Result<(FilesystemId, Zeroizing<String>)> {
     self.request(|client| client.file(key, known_id))
+  }
+
+  fn file_metadata(&self, key: &Key) -> anyhow::Result<FileMetadata> {
+    self.request(|client| client.file_metadata(key))
   }
 
   fn env_file(
@@ -349,6 +392,60 @@ impl Fetch for CicadaClient {
       .context("Failed to get filesystem")?;
     let contents = find(&record.id)?;
     Ok((record.id, contents))
+  }
+
+  fn file_metadata(&self, key: &Key) -> anyhow::Result<FileMetadata> {
+    let Key::File {
+      filesystem, path, ..
+    } = key
+    else {
+      anyhow::bail!("Not a file");
+    };
+    let record = self
+      .read(GetFilesystem {
+        id: filesystem.clone(),
+      })
+      .context("Failed to get filesystem")?;
+    let name = path
+      .file_name()
+      .and_then(OsStr::to_str)
+      .with_context(|| format!("Invalid path {path:?}"))?;
+    // The folder's lookup returns no contents (a folder has none)
+    // and the node's metadata lookup reads none: neither is audited.
+    let parent = match path.parent() {
+      Some(parent)
+        if parent.components().any(|component| {
+          matches!(component, Component::Normal(_))
+        }) =>
+      {
+        self
+          .read(FindNodeWithPath {
+            filesystem: record.id.clone(),
+            path: parent.to_path_buf(),
+            interpolated: false,
+            environments: Vec::new(),
+          })
+          .context("Failed to find the file's folder")?
+          .inode
+      }
+      _ => 1,
+    };
+    let item = self
+      .read(FindNodeMetadata {
+        filesystem: record.id.clone(),
+        inode: None,
+        parent: Some(parent),
+        name: Some(name.to_string()),
+        interpolated: false,
+        environments: Vec::new(),
+      })
+      .context("Failed to find file")?;
+    Ok(FileMetadata {
+      filesystem_id: record.id,
+      mode: record.interpolation,
+      node_id: item.id.0,
+      updated_at: item.updated_at,
+    })
   }
 
   fn env_file(
@@ -497,11 +594,15 @@ impl Cache {
         filesystem_id: cached_id,
         contents: cached,
         ticket: cached_ticket,
+        inputs,
       }) => {
         if *cached_ticket <= ticket {
           *cached_id = filesystem_id;
           *cached = contents;
           *cached_ticket = ticket;
+          // A load outside the refresh: what the inputs covered may
+          // have moved, let the next refresh read.
+          *inputs = None;
         } else {
           debug!("Not caching a load a later fetch already replaced");
         }
@@ -517,6 +618,7 @@ impl Cache {
             filesystem_id,
             contents,
             ticket,
+            inputs: None,
           },
         );
         true
@@ -629,12 +731,16 @@ impl Cache {
       .collect()
   }
 
-  /// Re-fetches `keys` and replaces what differs, reporting the
+  /// Refreshes `keys` and replaces what differs, reporting the
   /// entries that changed, the ones that could not be fetched, and
   /// the ones Core refused (dropped, see the module docs).
-  /// Environment stacks ask for the fingerprint first (not an
-  /// audited content read) and only fetch when it moved, the gate
-  /// periphery's env file mounts use.
+  /// Contents (an audited read) are fetched only when what they
+  /// depend on moved, the gate periphery's mounts use: a file's
+  /// metadata ([FileMetadata]) and the fingerprint of its
+  /// environments, an environment stack's fingerprint. None of
+  /// those checks is audited. An entry loaded outside the refresh
+  /// is read once, and one whose fingerprint is volatile on every
+  /// pass.
   pub(crate) fn refresh(
     &self,
     fetch: &impl Fetch,
@@ -732,18 +838,44 @@ impl Cache {
       return Ok(false);
     }
     match key {
-      Key::File { .. } => {
-        let known_id = self.filesystem_id(key);
+      Key::File { environments, .. } => {
+        // The inputs before the contents, so a change in between
+        // shows as moved inputs on the next pass (as periphery
+        // reads its scope before any contents).
+        let metadata = fetch.file_metadata(key)?;
+        let (fingerprint, volatile) = if environments.is_empty() {
+          (None, false)
+        } else {
+          let (fingerprint, volatile) =
+            fetch.fingerprint(environments)?;
+          (Some(fingerprint), volatile)
+        };
+        let inputs = FileInputs {
+          metadata,
+          fingerprint,
+        };
+        match self.lock().get(key) {
+          Some(Entry::File {
+            inputs: Some(cached),
+            ..
+          }) if !volatile && *cached == inputs => {
+            debug!("{} unchanged (metadata)", key.loaded());
+            return Ok(false);
+          }
+          Some(Entry::File { .. }) => {}
+          // Dropped meanwhile: the next load fetches it.
+          _ => return Ok(false),
+        }
         let (filesystem_id, contents) =
-          fetch.file(key, known_id.as_ref())?;
+          fetch.file(key, Some(&inputs.metadata.filesystem_id))?;
         let mut entries = self.lock();
         let Some(Entry::File {
           filesystem_id: cached_id,
           contents: cached,
           ticket: cached_ticket,
+          inputs: cached_inputs,
         }) = entries.get_mut(key)
         else {
-          // Dropped meanwhile: the next load fetches it.
           return Ok(false);
         };
         if *cached_ticket > ticket {
@@ -753,6 +885,8 @@ impl Cache {
         let changed = *cached != contents;
         *cached_id = filesystem_id;
         *cached_ticket = ticket;
+        // Volatile: read again next pass, whatever the inputs say.
+        *cached_inputs = (!volatile).then_some(inputs);
         if changed {
           *cached = contents;
         }
@@ -838,14 +972,21 @@ mod tests {
 
   use super::*;
 
-  /// A fake Core: contents by key, counting fetches.
+  /// A fake Core: contents by key, counting content reads.
   #[derive(Default)]
   struct Fake {
-    files: RefCell<BTreeMap<String, String>>,
+    /// Contents and update stamp by path: a write moves the stamp,
+    /// as Core bumps `updated_at`.
+    files: RefCell<BTreeMap<String, (String, u32)>>,
+    /// The filesystem's interpolation mode.
+    mode: RefCell<InterpolationMode>,
     env_file: RefCell<String>,
     vars: RefCell<Vec<(String, String)>>,
     fingerprint: RefCell<(String, bool)>,
+    /// Content reads, what Core audits.
     fetches: RefCell<usize>,
+    /// Fingerprint requests.
+    fingerprints: RefCell<usize>,
     fail: RefCell<bool>,
     /// Core answers every request with this status and message.
     refuse: RefCell<Option<(StatusCode, &'static str)>>,
@@ -862,6 +1003,27 @@ mod tests {
         }
         None => Ok(()),
       }
+    }
+
+    /// Writes a file: its stamp moves with its contents.
+    fn write(&self, path: &str, contents: &str) {
+      let mut files = self.files.borrow_mut();
+      let stamp = files.get(path).map_or(1, |(_, stamp)| stamp + 1);
+      files.insert(path.into(), (contents.into(), stamp));
+    }
+
+    /// Changes a file without touching its contents (a perm): its
+    /// stamp moves.
+    fn touch(&self, path: &str) {
+      let mut files = self.files.borrow_mut();
+      let (_, stamp) = files.get_mut(path).expect("no such file");
+      *stamp += 1;
+    }
+
+    fn stamp(stamp: u32) -> Iso8601Timestamp {
+      format!("2026-01-01T00:{:02}:{:02}Z", stamp / 60, stamp % 60)
+        .parse()
+        .unwrap()
     }
   }
 
@@ -886,9 +1048,34 @@ mod tests {
         .files
         .borrow()
         .get(&path.display().to_string())
-        .cloned()
+        .map(|(contents, _)| contents.clone())
         .context("no such file")?;
       Ok((FilesystemId("fs_app".into()), Zeroizing::new(contents)))
+    }
+
+    fn file_metadata(
+      &self,
+      key: &Key,
+    ) -> anyhow::Result<FileMetadata> {
+      if *self.fail.borrow() {
+        anyhow::bail!("Core exploded");
+      }
+      self.refusal()?;
+      let Key::File { path, .. } = key else {
+        unreachable!()
+      };
+      let stamp = self
+        .files
+        .borrow()
+        .get(&path.display().to_string())
+        .map(|(_, stamp)| *stamp)
+        .context("no such file")?;
+      Ok(FileMetadata {
+        filesystem_id: FilesystemId("fs_app".into()),
+        mode: *self.mode.borrow(),
+        node_id: format!("node_{}", path.display()),
+        updated_at: Fake::stamp(stamp),
+      })
     }
 
     fn env_file(
@@ -920,6 +1107,7 @@ mod tests {
       &self,
       _: &[String],
     ) -> anyhow::Result<(String, bool)> {
+      *self.fingerprints.borrow_mut() += 1;
       self.refusal()?;
       Ok(self.fingerprint.borrow().clone())
     }
@@ -1022,14 +1210,15 @@ mod tests {
     assert_eq!(cache.affected(&affected).len(), 3);
   }
 
+  /// A refresh reads an entry's contents (what Core audits) only
+  /// when what they depend on moved: a file's node, the
+  /// filesystem's interpolation mode and its environments'
+  /// fingerprint, an environment stack's fingerprint. Notified only
+  /// when the contents really changed.
   #[test]
-  fn refresh_notifies_only_on_real_change_and_gates_env_by_fingerprint()
-   {
+  fn refresh_reads_contents_only_when_the_inputs_moved() {
     let fake = Fake::default();
-    fake
-      .files
-      .borrow_mut()
-      .insert("config.yaml".into(), "a: 1".into());
+    fake.write("config.yaml", "a: 1");
     *fake.env_file.borrow_mut() = "A=1\n".into();
     *fake.fingerprint.borrow_mut() = ("fp1".into(), false);
 
@@ -1049,23 +1238,20 @@ mod tests {
     );
     let keys = vec![file_key("config.yaml"), env_key()];
 
-    // Nothing changed: no notification. The env stack was fetched
-    // once (its fingerprint was unknown), the file re-read.
+    // Nothing changed: no notification. Both were loaded outside
+    // the refresh (their inputs unknown), so each is read once.
     let refreshed = cache.refresh(&fake, &keys);
     assert!(refreshed.changed.is_empty());
     assert!(refreshed.failed.is_empty());
     assert_eq!(*fake.fetches.borrow(), 2);
 
-    // Same fingerprint: the env stack is not fetched at all.
+    // Nothing moved: neither is read at all.
     let refreshed = cache.refresh(&fake, &keys);
     assert!(refreshed.changed.is_empty());
-    assert_eq!(*fake.fetches.borrow(), 3);
+    assert_eq!(*fake.fetches.borrow(), 2);
 
-    // The file changed.
-    fake
-      .files
-      .borrow_mut()
-      .insert("config.yaml".into(), "a: 2".into());
+    // The file changed, its stamp with it: read and notified.
+    fake.write("config.yaml", "a: 2");
     let refreshed = cache.refresh(&fake, &keys);
     assert_eq!(
       refreshed.changed,
@@ -1078,14 +1264,30 @@ mod tests {
         .as_str(),
       "a: 2"
     );
+    assert_eq!(*fake.fetches.borrow(), 3);
 
-    // The fingerprint moved but the rendering is the same (a
-    // description edit): fetched, not notified.
+    // The node moved without its contents (a perm change): read,
+    // not notified.
+    fake.touch("config.yaml");
+    let refreshed = cache.refresh(&fake, &keys);
+    assert!(refreshed.changed.is_empty());
+    assert_eq!(*fake.fetches.borrow(), 4);
+
+    // The filesystem's interpolation mode changed, which nodes on
+    // `Inherit` take: read, not notified here.
+    *fake.mode.borrow_mut() = InterpolationMode::CurlyBrackets;
+    let refreshed = cache.refresh(&fake, &keys);
+    assert!(refreshed.changed.is_empty());
+    assert_eq!(*fake.fetches.borrow(), 5);
+
+    // The fingerprint moved but both renderings are the same (a
+    // description edit): both read, neither notified.
     *fake.fingerprint.borrow_mut() = ("fp2".into(), false);
     let refreshed = cache.refresh(&fake, &keys);
     assert!(refreshed.changed.is_empty());
+    assert_eq!(*fake.fetches.borrow(), 7);
 
-    // The fingerprint moved with the contents: notified.
+    // The fingerprint moved with the env file's contents: notified.
     *fake.fingerprint.borrow_mut() = ("fp3".into(), false);
     *fake.env_file.borrow_mut() = "A=2\n".into();
     let refreshed = cache.refresh(&fake, &keys);
@@ -1094,13 +1296,52 @@ mod tests {
       cache.cached_env_file(&env_key()).unwrap().as_str(),
       "A=2\n"
     );
+    assert_eq!(*fake.fetches.borrow(), 9);
 
-    // Volatile: fetched every time, still gated by contents.
+    // Volatile: both read every pass, still gated by contents.
     *fake.fingerprint.borrow_mut() = ("fp3".into(), true);
-    let before = *fake.fetches.borrow();
-    let refreshed = cache.refresh(&fake, &keys);
-    assert!(refreshed.changed.is_empty());
-    assert!(*fake.fetches.borrow() > before);
+    for pass in 1..=2 {
+      let refreshed = cache.refresh(&fake, &keys);
+      assert!(refreshed.changed.is_empty());
+      assert_eq!(*fake.fetches.borrow(), 9 + 2 * pass);
+    }
+    // Fingerprinted again: read once more, then gated again.
+    *fake.fingerprint.borrow_mut() = ("fp3".into(), false);
+    cache.refresh(&fake, &keys);
+    assert_eq!(*fake.fetches.borrow(), 15);
+    cache.refresh(&fake, &keys);
+    assert_eq!(*fake.fetches.borrow(), 15);
+
+    // A load outside the refresh: read once on the next pass.
+    cache.store_file(
+      file_key("config.yaml"),
+      cache.ticket(),
+      FilesystemId("fs_app".into()),
+      Zeroizing::new("a: 2".into()),
+    );
+    cache.refresh(&fake, &keys);
+    assert_eq!(*fake.fetches.borrow(), 16);
+    cache.refresh(&fake, &keys);
+    assert_eq!(*fake.fetches.borrow(), 16);
+
+    // A file read with no environment asks for no fingerprint.
+    let plain = Key::File {
+      filesystem: "app".into(),
+      path: PathBuf::from("plain.toml"),
+      environments: Vec::new(),
+    };
+    fake.write("plain.toml", "x = 1");
+    cache.store_file(
+      plain.clone(),
+      cache.ticket(),
+      FilesystemId("fs_app".into()),
+      Zeroizing::new("x = 1".into()),
+    );
+    let fingerprints = *fake.fingerprints.borrow();
+    cache.refresh(&fake, std::slice::from_ref(&plain));
+    cache.refresh(&fake, std::slice::from_ref(&plain));
+    assert_eq!(*fake.fetches.borrow(), 17);
+    assert_eq!(*fake.fingerprints.borrow(), fingerprints);
 
     // A failed fetch keeps the last contents and reports the key.
     *fake.fail.borrow_mut() = true;
@@ -1122,10 +1363,7 @@ mod tests {
   #[test]
   fn refused_entries_are_dropped() {
     let fake = Fake::default();
-    fake
-      .files
-      .borrow_mut()
-      .insert("config.yaml".into(), "a: 1".into());
+    fake.write("config.yaml", "a: 1");
     *fake.fingerprint.borrow_mut() = ("fp1".into(), false);
     let cache = Cache::default();
     let store = |cache: &Cache| {
@@ -1286,10 +1524,7 @@ mod tests {
     // A slow load started before a refresh lands after it: the
     // refresh's newer contents stay.
     let slow_load = cache.ticket();
-    fake
-      .files
-      .borrow_mut()
-      .insert("config.yaml".into(), "v2".into());
+    fake.write("config.yaml", "v2");
     let refreshed = cache.refresh(&fake, std::slice::from_ref(&key));
     assert_eq!(refreshed.changed, vec![key.loaded()]);
     assert!(!cache.store_file(
@@ -1302,10 +1537,7 @@ mod tests {
 
     // A load started during a refresh stores first: the refresh's
     // older contents do not replace it, and nothing is notified.
-    fake
-      .files
-      .borrow_mut()
-      .insert("config.yaml".into(), "v3".into());
+    fake.write("config.yaml", "v3");
     let loading = cache.clone();
     let loaded = key.clone();
     *fake.during_fetch.borrow_mut() = Some(Box::new(move || {

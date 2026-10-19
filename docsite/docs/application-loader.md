@@ -99,41 +99,46 @@ let vars = cicada_loader::load_env_vars(vec!["app/prod".into()])?;
 
 All configuration is set through environment variables. A variable set but empty (`""`) counts as unset and falls back to the default value where one is defined.
 
-| Variable                                                                  | Default                        | Meaning                                                                                                                                                                                                                                                                            |
-| ------------------------------------------------------------------------- | ------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `CICADA_CORE_ADDRESS` (alias `CICADA_ADDRESS`)                            | required                       | Core's address. Requests are signed for its host, so it has to be Core's `host` or one of its [`extra_hosts`](./setup/advanced.mdx#signed-request-hosts).                                                                                                                          |
-| `CICADA_PRIVATE_KEY`                                                      | `file:/config/keys/cicada.key` | The device's Ed25519 key. Either a `file:` path, or inline as PKCS#8 or exactly 32 raw bytes. Mount the key directory as a volume.                                                                                                                                                 |
-| `CICADA_ONBOARDING_KEY` / `_FILE`                                         | none                           | The [onboarding key](./setup/connect-devices.mdx#onboard-with-an-onboarding-key) to register with when Core does not know the device, or a file holding it.                                                                                                                        |
-| `CICADA_ONBOARDING_TOKEN` / `_FILE`                                       | none                           | A platform token to onboard with instead of an onboarding key, such as the pod's service account token or a CI job's token. Requires a trusted issuer rule [bound to an onboarding key](./setup/connect-devices.mdx#onboard-with-a-platform-token).                                |
-| `CICADA_DEVICE_NAME`                                                      | none                           | The device name. Only used during onboarding.                                                                                                                                                                                                                                      |
-| `CICADA_DEVICE_CIDR_WHITELIST`                                            | none                           | Source IP whitelist to onboard with, comma separated. Empty inherits the onboarding key's. Only used during onboarding.                                                                                                                                                            |
-| `CICADA_RECOVERY_KEY` / `_FILE`                                           | none                           | A single-use [recovery key](./setup/connect-devices.mdx#recovery-keys), used on the first load when Core refuses the device key, or a file holding it. Needs a `file:` key. Remove it once used.                                                                                   |
-| `CICADA_KEY_ROTATION_INTERVAL`                                            | off                            | Rotate the device key once it is this old (`30d`, at least `60s`). Implies `CICADA_BACKGROUND`.                                                                                                                                                                                    |
-| `CICADA_BACKGROUND`                                                       | unset                          | `true` runs the [background](#background-task) from the first load, and `false` never does. Unset runs it when `CICADA_EXIT_ON_CHANGE` or `CICADA_KEY_ROTATION_INTERVAL` needs it.                                                                                                 |
-| `CICADA_EXIT_ON_CHANGE`                                                   | `false`                        | `true` exits the process with code `75` when loaded configuration changes. A number exits with that code instead (`0` included). Implies `CICADA_BACKGROUND`. See [Change notifications](#change-notifications).                                                                   |
-| `CICADA_SYNC_DEBOUNCE_MS`                                                 | `500`                          | How long a burst of change notifications settles before re-fetching.                                                                                                                                                                                                               |
-| `CICADA_SYNC_INTERVAL`                                                    | off                            | Re-fetch every loaded entry on this interval (`5m`) as a backstop. Each pass re-reads every file (an audited content read each), and environment stacks only when their fingerprint moved. At least `1s`. A shorter value (`0`) is raised to it, so leave it empty to turn it off. |
-| `CICADA_WS_SILENCE_TIMEOUT_SECS` / `CICADA_WS_RECONNECT_MAX_BACKOFF_SECS` | `50` / `300`                   | Websocket liveness and reconnection, as for Periphery.                                                                                                                                                                                                                             |
-| `CICADA_CORE_TLS_INSECURE_SKIP_VERIFY`                                    | `false`                        | Skip TLS certificate validation of Core. Testing only, since Core is then not authenticated at all.                                                                                                                                                                                |
-| `CICADA_CORE_CONNECT_TIMEOUT_SECS` / `CICADA_CORE_REQUEST_TIMEOUT_SECS`   | `5` / `10`                     | Request timeouts.                                                                                                                                                                                                                                                                  |
+| Variable                                                                  | Default                        | Meaning                                                                                                                                                                                                                                                                         |
+| ------------------------------------------------------------------------- | ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `CICADA_CORE_ADDRESS` (alias `CICADA_ADDRESS`)                            | required                       | Core's address. Requests are signed for its host, so it has to be Core's `host` or one of its [`extra_hosts`](./setup/advanced.mdx#signed-request-hosts).                                                                                                                       |
+| `CICADA_PRIVATE_KEY`                                                      | `file:/config/keys/cicada.key` | The device's Ed25519 key. Either a `file:` path, or inline as PKCS#8 or exactly 32 raw bytes. Mount the key directory as a volume.                                                                                                                                              |
+| `CICADA_ONBOARDING_KEY` / `_FILE`                                         | none                           | The [onboarding key](./setup/connect-devices.mdx#onboard-with-an-onboarding-key) to register with when Core does not know the device, or a file holding it.                                                                                                                     |
+| `CICADA_ONBOARDING_TOKEN` / `_FILE`                                       | none                           | A platform token to onboard with instead of an onboarding key, such as the pod's service account token or a CI job's token. Requires a trusted issuer rule [bound to an onboarding key](./setup/connect-devices.mdx#onboard-with-a-platform-token).                             |
+| `CICADA_DEVICE_NAME`                                                      | none                           | The device name. Only used during onboarding.                                                                                                                                                                                                                                   |
+| `CICADA_DEVICE_CIDR_WHITELIST`                                            | none                           | Source IP whitelist to onboard with, comma separated. Empty inherits the onboarding key's. Only used during onboarding.                                                                                                                                                         |
+| `CICADA_RECOVERY_KEY` / `_FILE`                                           | none                           | A single-use [recovery key](./setup/connect-devices.mdx#recovery-keys), used on the first load when Core refuses the device key. Requires a `file:` key.                                                                                                                        |
+| `CICADA_KEY_ROTATION_INTERVAL`                                            | off                            | Rotate the device key once it is this old (`30d`, at least `60s`). Requires a `file:` key. Enables `CICADA_BACKGROUND` if it is not already.                                                                                                                                    |
+| `CICADA_EXIT_ON_CHANGE`                                                   | `false`                        | `true` exits the process with code `75` when loaded configuration changes. A number exits with that code instead (`0` included). Enables `CICADA_BACKGROUND` if it is not already. See [Change notifications](#change-notifications).                                           |
+| `CICADA_BACKGROUND`                                                       | unset                          | `true` runs the [background task](#background-task). Required to use the change hooks. It is enabled by default when either `CICADA_EXIT_ON_CHANGE` or `CICADA_KEY_ROTATION_INTERVAL` are enabled.                                                                              |
+| `CICADA_SYNC_DEBOUNCE_MS`                                                 | `500`                          | How long a burst of change notifications settles before re-fetching.                                                                                                                                                                                                            |
+| `CICADA_SYNC_INTERVAL`                                                    | off                            | Re-check every loaded entry on this interval (`5m`) as a backstop. A pass reads contents only for entries whose metadata or fingerprint moved, see [Cache semantics](#cache-semantics). At least `1s`. A shorter value (`0`) is raised to it, so leave it empty to turn it off. |
+| `CICADA_WS_SILENCE_TIMEOUT_SECS` / `CICADA_WS_RECONNECT_MAX_BACKOFF_SECS` | `50` / `300`                   | Websocket liveness and reconnection, as for Periphery.                                                                                                                                                                                                                          |
+| `CICADA_CORE_TLS_INSECURE_SKIP_VERIFY`                                    | `false`                        | Skip TLS certificate validation of Core. Testing only, since Core is then not authenticated at all.                                                                                                                                                                             |
+| `CICADA_CORE_CONNECT_TIMEOUT_SECS` / `CICADA_CORE_REQUEST_TIMEOUT_SECS`   | `5` / `10`                     | Request timeouts.                                                                                                                                                                                                                                                               |
 
 ## Background task
 
-Load on startup alone need no background task. Each one is a signed request to Core, and the key rotates at startup when it is due. The optional **background** adds what Periphery has:
+Just loading configuration on application startup doesn't require the background task, only a few signed requests to Core to pull the configuration. The optional **background task** adds additional features:
 
-- One websocket to Core, carrying pushed change notifications and the device commands from the device page (**Rotate key**, **Force sync**).
-- Scheduled [key rotation](./setup/connect-devices.mdx#key-rotation) on `CICADA_KEY_ROTATION_INTERVAL`, and before a [key max age](./setup/connect-devices.mdx#key-expiry) expires the key.
-- A cache of everything loaded.
+- Holds a websocket to Core carrying [change notifications](#change-notifications), shows up as `Connected` on the device page.
+- Scheduled [key rotation](./setup/connect-devices.mdx#key-rotation) on `CICADA_KEY_ROTATION_INTERVAL` (and before a [key max age](./setup/connect-devices.mdx#key-expiry) expires the key).
 
 ```mermaid
 flowchart LR
-  Load["load()"] -->|cache hit, or fetch| Cache
-  BG["Background"] -->|refresh| Cache
-  Events["Websocket change events"] --> BG
-  Commands["Device commands: Rotate key, Force sync"] --> BG
-  Rotation["Scheduled key rotation"] --> BG
-  Interval["CICADA_SYNC_INTERVAL"] --> BG
-  BG <-->|websocket| Core
+  Startup["Configuration at startup"]
+  Events["Websocket change events"]
+  Rotation["Scheduled key rotation"]
+  subgraph App
+    Config["App Config"]
+    Keys["Device Keys"]
+    Load["load()"] -->|one time| Config
+    BG["Background task"] -->|restart / change hooks| Config
+    BG -->|rotate keys| Keys
+  end
+  Startup --> Load
+  Events --> BG
+  Rotation --> BG
 ```
 
 ### How to start it
@@ -145,23 +150,6 @@ flowchart LR
 | `CICADA_BACKGROUND=true`             | From the first load, with no code                                           | `mogh_config` applications                                           |
 
 The background runs once per process. Once the environment started it, `spawn()` hands back that one, and `run` errors. Check `cicada_loader::background_running()` first. `spawn()` returns a `Handle` with `shutdown()`, `join()` and `stop()`. Dropping the handle detaches the thread, which then lives for the process.
-
-### Cache semantics
-
-- With the background running and connected, a path loaded before is served from the cache. A change event from Core (or a reconnect, or **Force sync**) re-fetches the entries it concerns and replaces what differs, typically within a second.
-- Environment stacks are first checked against their fingerprint, so an unrelated change to a shared environment costs no content read.
-- While the connection is down (Core unreachable, the device disabled), loads fetch directly again, as without the background. A refused device is refused rather than served stale secrets. The reconnect refreshes everything.
-- An entry Core refuses on a refresh (its grant revoked, the file or environment deleted) leaves the cache, so loading it again returns the refusal.
-
-<details>
-<summary>The 256-entry declaration limit and failure modes</summary>
-
-- Core subscribes the connection to the change events of what the loader declares: every loaded file and environment stack (what the device page shows under **mounts**). A declaration holds at most 256 entries. Past that it is truncated, keeping one entry per filesystem and environment first. An entry keeps at most 64 environments of its stack. An entry naming a path, filesystem or environment longer than 4096 bytes is left out.
-- A process that loads more than 256 entries spread over more filesystems and environments than fit, or a stack of more than 64 environments, cannot get change events for all of them. Every load then fetches from Core.
-- Should one of the background's tasks end on its own, the background stops with an error in the log, and loads fetch from Core again.
-- An initialization error ends the `spawn()` thread. It is logged, comes back from `Handle::join()`, and every load reports it too. The background may then be started again.
-
-</details>
 
 ## Change notifications
 
