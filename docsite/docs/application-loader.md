@@ -1,147 +1,122 @@
 # Application Loader
 
-Applications using the [`mogh_config`](https://crates.io/crates/mogh_config) library (such as [Komodo](https://komo.do/)) can read their configuration out of Cicada **directly**, acting as a [Cicada Device](./setup/connect-devices.mdx#managing-devices). See the [Komodo example](./intro.md#loading-komodo-configuration-from-cicada).
-
-- **Authenticates as a device:** An Ed25519 key pair generated on the disk [signs every request](./setup/advanced.mdx#signed-requests). Both libraries support the [onboarding](./setup/connect-devices.mdx#onboard-with-an-onboarding-key) and [recovery](./setup/connect-devices.mdx#recovery-keys) flows, as well as [automatic rotations](./setup/connect-devices.mdx#key-rotation) of the key pair.
-- **Managed as a device:** The device is given a name, granted access through its [groups](./access-control.md#groups), listed on the device page, and all of its reads are available in the [audit log](./audit-logs.md). With the [background task](#background-task) running, it also [rotates its key](./setup/connect-devices.mdx#key-rotation) and receives change notifications.
+Applications using the [`mogh_config`](https://crates.io/crates/mogh_config) library (such as [Komodo](https://komo.do/)) can read their configuration out of Cicada **directly**, acting as [Cicada Devices](./setup/connect-devices.mdx#managing-devices). They onboard with an [onboarding key or token](./setup/connect-devices.mdx#onboard-with-an-onboarding-key) and authenticate afterwards using their locally generated Ed25519 key pair. They support [key rotations](./setup/connect-devices.mdx#key-rotation), [device recovery](./setup/connect-devices.mdx#recovery-keys), and [change notifications](#change-notifications). Like all devices, they are given a name during onboarding, listed with status on the device page, and granted access via [groups](./access-control.md#groups). All of their reads are available in the [audit log](./audit-logs.md). See the [Komodo example](./intro.md#loading-komodo-configuration-from-cicada).
 
 ## Paths
 
-A `cicada://` path can specify either an [interpolated file](./templates.md) or a [combination of environments](./environments.md#combining-environments).
+A `cicada://` path can specify either a [combination of environments](./environments.md#combining-environments) or an [interpolated file](./templates.md).
 
-| Path                                          | Loads                                                                                                                                                                                                                |
-| --------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `cicada://my-app/config.yaml?env=app/prod`    | `config.yaml` at the root of filesystem `my-app`, interpolated with `app/prod`. A child environment [inherits](./environments.md#environments) its parents, so `app/prod` already covers `app`.                      |
-| `cicada://my-app/config.yaml?env=app/prod+eu` | The same, with `+` layering several environments. Environments later in the list win on secret name collisions. See [Combining environments](./environments.md#combining-environments).                              |
-| `cicada://.env?env=app/prod`                  | The environments in `.env` syntax as Core renders it, the same content as an [environment file mount](./mounts.md#environment-file-mounts). The path `.env` is reserved for this and needs at least one environment. |
-| `cicada://fs_01K6.../config.yaml`             | The same file by filesystem id.                                                                                                                                                                                      |
+| Path                                           | Description                                                                                                                                                      |
+| ---------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `cicada://.env?env=app/prod`                   | Loads the `app/prod` environment in `.env` syntax.                                                                                                               |
+| `cicada://my-app/config.yaml?env=app/prod`     | Loads `config.yaml` at the root of filesystem `my-app`, interpolated with secrets from the `app/prod` environment.                                               |
+| `cicada://fs_01K6.../config.yaml?env=app/prod` | The same as above, by filesystem id.                                                                                                                             |
+| `cicada://my-app/config.yaml?env=app/prod+eu`  | Use `+` to layer several environments. Environments later in the list win on collisions. See [Combining environments](./environments.md#combining-environments). |
 
 ### Environments as a configuration source
 
-`cicada://.env?env=app/prod` in a path list loads the environment from Cicada in env file syntax. `mogh_config` then reads the env file next to json / yaml / toml. Beyond basic types, it also parses environment variables into lists and nested structures.
+`cicada://.env?env=app/prod` in a path list loads the environment from Cicada in env file syntax. `mogh_config` then parses the env file into a typed structure representing the app configuration. Beyond support for parsing basic types, it also supports parsing lists and nested structures from the environment variables.
 
-| `mogh_config` env source rule                                        | Example                                                                                  |
+| Env parsing rule                                                     | Example                                                                                  |
 | -------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
-| Secret names lowercase to struct fields                              | `DB_PASSWORD` fills `db_password`                                                        |
-| Values coerce into the field's type, ignoring surrounding whitespace | `PORT=" 8080 "` into a `u16`                                                             |
+| Variable names are lowercased to fill struct fields                  | `DB_PASSWORD` fills `db_password`                                                        |
+| Values coerce into the field's type, ignoring surrounding whitespace | `PORT=" 8080 "` parses into the number `8080`                                            |
 | Booleans match no matter the capitalization                          | `TRUE`, `False`                                                                          |
-| Comma separated lists become lists / vectors                         | `HOSTS="a, b,"` gives `["a", "b"]`                                                       |
+| Comma separated values can parse as lists / vectors                  | `HOSTS="a, b,"` gives `["a", "b"]`                                                       |
 | Dots in secret names represent nested structures                     | `DATABASE.ADDRESS`, `DATABASE.USERNAME` and `DATABASE.PASSWORD` fill a `database` struct |
-
-:::info
-Every `cicada://` source is taken verbatim. No `${VAR}` or `$(command)` interpolation runs over content that Core already interpolated, so a secret value can never run a command in the application.
-:::
-
-<details>
-<summary>Names that cannot nest or cause loading to fail</summary>
-
-| `mogh_config` env source rule                                                                                    | Example                                                                                   |
-| ---------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
-| A name with an empty segment, or more than 32 segments, cannot nest. It is kept whole as one flat lowercased key | `.dockerconfigjson`, `A..B`, `A.`. Reach it with `#[serde(rename = ".dockerconfigjson")]` |
-| A name that is both a value and an object fails the source with an error naming both                             | `DATABASE` next to `DATABASE.ADDRESS`                                                     |
-| Two names equal once lowercased fail the source with an error naming both                                        | `DB` and `db`                                                                             |
-
-</details>
 
 ## In Rust
 
+Enable the `cicada` feature of `mogh_config` and list `cicada://` paths next to local files. The `ConfigLoader` is be initialized from the environment variable `CONFIG_PATHS`, with each app deployment deciding what configuration to load through this variable.
+
+```toml
+# Cargo.toml
+mogh_config = { version = "4", features = ["cicada"] }
+```
+
+```sh
+# Local defaults, then the dev environment from cicada.
+# Later paths override earlier ones.
+CONFIG_PATHS=./local-defaults.toml,cicada://.env?env=app/dev
+```
+
 ```rust
-// A cicada:// path, as a mogh_config path list spells it: the
-// contents of the file, interpolated.
+use std::path::PathBuf;
+
+#[derive(serde::Deserialize)]
+struct Database {
+  address: String,
+  password: String,
+}
+
+#[derive(serde::Deserialize)]
+struct AppConfig {
+  port: u16,
+  // Filled by `database.address` in config.yaml and by
+  // DATABASE.PASSWORD in the environment.
+  database: Database,
+}
+
+let config: AppConfig = mogh_config::ConfigLoader::from_env()?.load()?;
+```
+
+`mogh_config` loads `cicada://` paths using the [`cicada_loader`](https://crates.io/crates/cicada_loader) crate. The loader connects to Core as the device and fetches the file, and `mogh_config` then parses the contents into a generic form. It selects the parsing method by the file's name, so `config.yaml` is read as yaml and `.env` as an env file. From there the source merge together, with entries appearing later in the list overriding previous ones. The final merged object is then parsed into the requested type (`AppConfig`).
+
+#### Additional notes
+
+- The load blocks, so call `load` before the async runtime starts, or inside a blocking task. On a runtime thread it panics in debug builds and blocks the worker in release builds.
+- The first load initializes the loader from the `CICADA_*` environment. This covers key generation, onboarding, or recovery.
+- While Cicada Core is unreachable or refuses the connection (device disabled, or an unknown / expired key), the load fails with the reason logged.
+
+<details>
+<summary>Using cicada_loader directly</summary>
+
+An application can also depend on `cicada_loader` directly. It is able to load a Cicada path without a `ConfigLoader`, run the [background task](#background-task), and react to [changes](#change-notifications) with the `on_change` / `subscribe` hooks.
+
+```rust
+// A cicada:// path: the contents of the file, interpolated.
 let contents = cicada_loader::load_path(
   "cicada://my-app/config.yaml?env=app/prod",
 )?;
 
-// The same read into a struct by the file's format (toml, yaml,
-// json or an env file), with the coercions mogh_config applies.
-#[derive(serde::Deserialize)]
-struct AppConfig {
-  port: u16,
-  db_password: String,
-}
+// The same read into a struct by the file's format, with the
+// coercions mogh_config applies.
 let config: AppConfig = cicada_loader::load_path_as(
   "cicada://my-app/config.yaml?env=app/prod",
 )?;
 
-// An environment stack, read into a struct by the env source rules
-// above: names lowercased and nested on dots, values coerced.
-#[derive(serde::Deserialize)]
-struct Database {
-  address: String,
-  port: u16,
-}
-#[derive(serde::Deserialize)]
-struct Secrets {
-  db_password: String,
-  #[serde(default)]
-  allowed_hosts: Vec<String>,
-  // DATABASE.ADDRESS and DATABASE.PORT
-  database: Database,
-}
-let secrets: Secrets =
-  cicada_loader::load_path_as("cicada://.env?env=app/prod")?;
-
-// The path inside Cicada and the environments apart (an empty list
-// means those in CICADA_ENVIRONMENTS): a file, or the environments
-// as a struct, in `.env` syntax, or as name-value pairs.
-let contents = cicada_loader::load(
-  std::path::Path::new("my-app/config.yaml"),
-  vec!["app/prod".into()],
-)?;
-let secrets: Secrets =
+// An environment stack as a struct, in `.env` syntax, or as
+// name-value pairs. An empty list means CICADA_ENVIRONMENTS.
+let config: AppConfig =
   cicada_loader::load_env_as(vec!["app/prod".into()])?;
 let env_file = cicada_loader::load_env(vec!["app/prod".into()])?;
 let vars = cicada_loader::load_env_vars(vec!["app/prod".into()])?;
 ```
 
-`load_path_as` reads a file by its name inside Cicada, the way `mogh_config` reads the same source, so a struct fills the same whether the path is listed with `mogh_config` or loaded here. A `.env` path and `load_env_as` follow the env source rules above, nesting and failures included. Both read Core's env file with the [`mogh_env_parser`](https://crates.io/crates/mogh_env_parser) crate, so an environment fills a struct the same way with or without `mogh_config`. `cicada_loader::CicadaPath::parse` holds a parsed path, for an application that wants to look at its filesystem or environments, or load it again.
-
-Loads are blocking, process wide, and strict about a refused device.
-
-- Loads block, so under an async runtime they belong in a blocking task. They are safe to call from several threads, and return `anyhow` errors naming the failing step.
-- The first load initializes the loader from the `CICADA_*` environment. This covers key generation, onboarding or recovery, and any key rotation left half done by a previous run.
-- While Core refuses the device itself (disabled, or an unknown or expired key), a load fails with what Core answered.
-
-<details>
-<summary>The bundled blocking client and the 15-second refusal backoff</summary>
-
-- The loader brings `cicada_client`'s blocking client (`cicada_client::sync::CicadaClient`, feature `sync`) and not the async one. The client's features are additive, so an application that also calls Cicada through the async `cicada_client::CicadaClient` keeps awaiting it.
-- While Core refuses the device, Core is asked again 15 seconds later at the earliest, however often the application loads. Core counts every refused request against the device's IP.
-
 </details>
 
 ## Configuration
 
-Everything is configured through environment variables. A variable set but empty counts as unset, whatever its type. A compose `VAR: ${VAR}` with the host variable unset therefore keeps the default.
+All configuration is set through environment variables. A variable set but empty (`""`) counts as unset and falls back to the default value where one is defined.
 
-The switches `CICADA_BACKGROUND` and `CICADA_CORE_TLS_INSECURE_SKIP_VERIFY` take `true` / `false`, `1` / `0`, `yes` / `no` or `on` / `off`. `CICADA_EXIT_ON_CHANGE` takes `true` / `false` (or `yes` / `no`, `on` / `off`) or an exit code, so `0` and `1` there are exit codes rather than off and on.
-
-| Variable                                                                  | Default                        | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
-| ------------------------------------------------------------------------- | ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `CICADA_CORE_ADDRESS` (alias `CICADA_ADDRESS`)                            | required                       | Core's address. Requests are signed for its host, so it has to be Core's `host` or one of its [`extra_hosts`](./setup/advanced.mdx#signed-request-hosts).                                                                                                                                                                                                                                                                                                                                   |
-| `CICADA_PRIVATE_KEY`                                                      | `file:/config/keys/cicada.key` | The device's Ed25519 key. Either a `file:` path (generated when missing, and the only kind that can rotate) or an inline key as PKCS#8 (PEM or base64 DER) or exactly 32 raw bytes. The default is not Periphery's `cperiphery.key`, so an application sharing a keys volume with a Periphery is a device of its own. `CICADA_PRIVATE_KEY_FILE=<path>` is the same as `file:<path>` and wins when both are set. Mount the key directory as a volume so the device persists across restarts. |
-| `CICADA_ONBOARDING_KEY` / `_FILE`                                         | none                           | The [onboarding key](./setup/connect-devices.mdx#onboard-with-an-onboarding-key) to register with when Core does not know the device, or a file holding it. The file wins when both are set.                                                                                                                                                                                                                                                                                                |
-| `CICADA_ONBOARDING_TOKEN` / `_FILE`                                       | none                           | A platform token to onboard with instead of an onboarding key, such as the pod's service account token or a CI job's token. A trusted issuer rule with an onboarding key [bound to it](./setup/connect-devices.mdx#onboard-with-a-platform-token) must accept it. Give the token itself, or `file:<path>` to read it at every onboarding. The `_FILE` form names the file the same way. Set one of the two onboarding variables, not both.                                                  |
-| `CICADA_DEVICE_NAME`                                                      | none                           | The device name to onboard as.                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
-| `CICADA_DEVICE_CIDR_WHITELIST`                                            | none                           | Source IP whitelist to onboard with, comma separated. Empty inherits the onboarding key's.                                                                                                                                                                                                                                                                                                                                                                                                  |
-| `CICADA_ENVIRONMENTS`                                                     | none                           | The environments (by id or path) used when a load is given none, separated with `,` or `+` as in Periphery's `env=`. Periphery reads the same variable as env file _mount_ specs, so a container running both needs separate environments.                                                                                                                                                                                                                                                  |
-| `CICADA_RECOVERY_KEY` / `_FILE`                                           | none                           | A single-use [recovery key](./setup/connect-devices.mdx#recovery-keys), used on the first load when Core refuses the device key, or a file holding it. The file wins when both are set. Needs a `file:` key. Remove it once used.                                                                                                                                                                                                                                                           |
-| `CICADA_KEY_ROTATION_INTERVAL`                                            | off                            | Rotate the device key once it is this old (`30d`, at least `60s`). Implies `CICADA_BACKGROUND`.                                                                                                                                                                                                                                                                                                                                                                                             |
-| `CICADA_BACKGROUND`                                                       | unset                          | `true` runs the [background](#background) from the first load, and `false` never does. Unset runs it when `CICADA_EXIT_ON_CHANGE` or `CICADA_KEY_ROTATION_INTERVAL` needs it.                                                                                                                                                                                                                                                                                                               |
-| `CICADA_EXIT_ON_CHANGE`                                                   | `false`                        | `true` exits the process with code `75` when loaded configuration changes. A number exits with that code instead (`0` included). Implies `CICADA_BACKGROUND`. See [Change notifications](#change-notifications).                                                                                                                                                                                                                                                                            |
-| `CICADA_SYNC_DEBOUNCE_MS`                                                 | `500`                          | How long a burst of change notifications settles before re-fetching.                                                                                                                                                                                                                                                                                                                                                                                                                        |
-| `CICADA_SYNC_INTERVAL`                                                    | off                            | Re-fetch every loaded entry on this interval (`5m`) as a backstop. Each pass re-reads every file (an audited content read each), and environment stacks only when their fingerprint moved. At least `1s`. A shorter value (`0`) is raised to it, so leave it empty to turn it off.                                                                                                                                                                                                          |
-| `CICADA_WS_SILENCE_TIMEOUT_SECS` / `CICADA_WS_RECONNECT_MAX_BACKOFF_SECS` | `50` / `300`                   | Websocket liveness and reconnection, as for Periphery.                                                                                                                                                                                                                                                                                                                                                                                                                                      |
-| `CICADA_CORE_TLS_INSECURE_SKIP_VERIFY`                                    | `false`                        | Skip TLS certificate validation of Core. Testing only, since Core is then not authenticated at all.                                                                                                                                                                                                                                                                                                                                                                                         |
-| `CICADA_CORE_CONNECT_TIMEOUT_SECS` / `CICADA_CORE_REQUEST_TIMEOUT_SECS`   | `5` / `10`                     | Request timeouts.                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
-
-<details>
-<summary>Private key values that fail the load</summary>
-
-- A raw `CICADA_PRIVATE_KEY` shorter than 32 bytes fails the load, since anyone could find it from the public key.
-- An existing empty key file fails the load rather than standing in for the all-zero key everyone knows.
-
-</details>
+| Variable                                                                  | Default                        | Meaning                                                                                                                                                                                                                                                                            |
+| ------------------------------------------------------------------------- | ------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `CICADA_CORE_ADDRESS` (alias `CICADA_ADDRESS`)                            | required                       | Core's address. Requests are signed for its host, so it has to be Core's `host` or one of its [`extra_hosts`](./setup/advanced.mdx#signed-request-hosts).                                                                                                                          |
+| `CICADA_PRIVATE_KEY`                                                      | `file:/config/keys/cicada.key` | The device's Ed25519 key. Either a `file:` path, or inline as PKCS#8 or exactly 32 raw bytes. Mount the key directory as a volume.                                                                                                                                                 |
+| `CICADA_ONBOARDING_KEY` / `_FILE`                                         | none                           | The [onboarding key](./setup/connect-devices.mdx#onboard-with-an-onboarding-key) to register with when Core does not know the device, or a file holding it.                                                                                                                        |
+| `CICADA_ONBOARDING_TOKEN` / `_FILE`                                       | none                           | A platform token to onboard with instead of an onboarding key, such as the pod's service account token or a CI job's token. Requires a trusted issuer rule [bound to an onboarding key](./setup/connect-devices.mdx#onboard-with-a-platform-token).                                |
+| `CICADA_DEVICE_NAME`                                                      | none                           | The device name. Only used during onboarding.                                                                                                                                                                                                                                      |
+| `CICADA_DEVICE_CIDR_WHITELIST`                                            | none                           | Source IP whitelist to onboard with, comma separated. Empty inherits the onboarding key's. Only used during onboarding.                                                                                                                                                            |
+| `CICADA_ENVIRONMENTS`                                                     | none                           | The environments used when a load is given none, separated with `,` or `+` as in Periphery's `env=`. Periphery reads the same variable as env file _mount_ specs, so a container running both needs separate environments.                                         |
+| `CICADA_RECOVERY_KEY` / `_FILE`                                           | none                           | A single-use [recovery key](./setup/connect-devices.mdx#recovery-keys), used on the first load when Core refuses the device key, or a file holding it. Needs a `file:` key. Remove it once used.                                                                                   |
+| `CICADA_KEY_ROTATION_INTERVAL`                                            | off                            | Rotate the device key once it is this old (`30d`, at least `60s`). Implies `CICADA_BACKGROUND`.                                                                                                                                                                                    |
+| `CICADA_BACKGROUND`                                                       | unset                          | `true` runs the [background](#background-task) from the first load, and `false` never does. Unset runs it when `CICADA_EXIT_ON_CHANGE` or `CICADA_KEY_ROTATION_INTERVAL` needs it.                                                                                                 |
+| `CICADA_EXIT_ON_CHANGE`                                                   | `false`                        | `true` exits the process with code `75` when loaded configuration changes. A number exits with that code instead (`0` included). Implies `CICADA_BACKGROUND`. See [Change notifications](#change-notifications).                                                                   |
+| `CICADA_SYNC_DEBOUNCE_MS`                                                 | `500`                          | How long a burst of change notifications settles before re-fetching.                                                                                                                                                                                                               |
+| `CICADA_SYNC_INTERVAL`                                                    | off                            | Re-fetch every loaded entry on this interval (`5m`) as a backstop. Each pass re-reads every file (an audited content read each), and environment stacks only when their fingerprint moved. At least `1s`. A shorter value (`0`) is raised to it, so leave it empty to turn it off. |
+| `CICADA_WS_SILENCE_TIMEOUT_SECS` / `CICADA_WS_RECONNECT_MAX_BACKOFF_SECS` | `50` / `300`                   | Websocket liveness and reconnection, as for Periphery.                                                                                                                                                                                                                             |
+| `CICADA_CORE_TLS_INSECURE_SKIP_VERIFY`                                    | `false`                        | Skip TLS certificate validation of Core. Testing only, since Core is then not authenticated at all.                                                                                                                                                                                |
+| `CICADA_CORE_CONNECT_TIMEOUT_SECS` / `CICADA_CORE_REQUEST_TIMEOUT_SECS`   | `5` / `10`                     | Request timeouts.                                                                                                                                                                                                                                                                  |
 
 ## Background task
 
