@@ -271,7 +271,8 @@ pub(crate) fn trimmed(field: Option<String>) -> Option<String> {
 
 /// Paths on the Core host are a super admin's to set: the fields
 /// naming a file Core reads (a provider's `token_path`,
-/// `certificate_path` / `certificate_key_path`, a Disk key's `path`)
+/// `certificate_path` / `certificate_key_path`, a Disk key's
+/// absolute `path`: a relative one stays inside the key directory)
 /// or a local repository it clones (a filesystem provider endpoint
 /// that is not an https url). Core sends a credential file's
 /// contents to the provider's endpoint (a Vault token header, a

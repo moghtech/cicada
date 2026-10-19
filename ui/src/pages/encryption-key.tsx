@@ -58,8 +58,8 @@ function EncryptionKeyPage() {
   const user = useUser().data;
   const isAdmin = user?.admin ?? false;
   // Only super admins choose or move the app key (the secrets
-  // under it decide who can log in), and set a Disk key's file (a
-  // path on the Core host).
+  // under it decide who can log in), and name an absolute path on
+  // the Core host for a Disk key's file.
   const superAdmin = user?.super_admin ?? false;
 
   const inv = useInvalidate();
@@ -400,8 +400,8 @@ function EncryptionKeyConfig({
     React.SetStateAction<Partial<Types.EncryptionKeyEntity>>
   >;
   disabled: boolean;
-  /** Only a super admin changes the app flag or a Disk key's file
-   * path. */
+  /** Only a super admin changes the app flag or sets an absolute
+   * key file path. */
   superAdmin: boolean;
   onSave: () => Promise<unknown>;
 }) {
@@ -475,15 +475,14 @@ function EncryptionKeyConfig({
             fields: {
               path: {
                 label: "Key File",
-                placeholder: "/path/to/key",
+                placeholder: "<name>.ec",
                 description: hostPathDescription(
-                  "Path to the key file on the Core host's local disk. It must already hold this key.",
+                  "The key file, relative to Core's key directory or an absolute path on the Core host. It must already hold this key.",
                   superAdmin,
                   DISK_PATH_SUPER_ADMIN,
                 ),
                 type: "string",
                 hidden: !disk,
-                disabled: !superAdmin,
               },
             },
           },

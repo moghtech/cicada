@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   DISK_PATH_SUPER_ADMIN,
   HOST_PATH_SUPER_ADMIN,
+  diskPathError,
   hostFileOption,
   hostPathDescription,
   isLocalEndpoint,
@@ -40,6 +41,24 @@ describe("localEndpointError", () => {
 
   it("lets anyone use an https endpoint", () => {
     expect(localEndpointError("https://github.com", false)).toBeNull();
+  });
+});
+
+describe("diskPathError", () => {
+  it("refuses an absolute path from a plain admin", () => {
+    expect(diskPathError("/var/lib/cicada/disk.key", false)).toMatch(
+      /super admin/,
+    );
+  });
+
+  it("lets a plain admin name a file in the key directory, or none", () => {
+    expect(diskPathError("prod.ec", false)).toBeNull();
+    expect(diskPathError("team/prod.ec", false)).toBeNull();
+    expect(diskPathError("", false)).toBeNull();
+  });
+
+  it("lets a super admin use an absolute path", () => {
+    expect(diskPathError("/var/lib/cicada/disk.key", true)).toBeNull();
   });
 });
 

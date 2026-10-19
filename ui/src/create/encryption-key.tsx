@@ -3,7 +3,7 @@ import CreateDraftPopover, {
 } from "@/components/create-draft-popover";
 import { fmtUpperCamelcase, RevealOnce } from "mogh_ui";
 import { useInvalidate, useRead, useUser, useWrite } from "@/lib/hooks";
-import { DISK_PATH_SUPER_ADMIN } from "@/lib/host-paths";
+import { DISK_PATH_DESCRIPTION, diskPathError } from "@/lib/host-paths";
 import {
   CIPHER_OPTIONS,
   CreateEncryptionKeyValues,
@@ -97,8 +97,8 @@ function CreateEncryptionKeyForm({
     ...lockedValues(lock),
   };
   const inv = useInvalidate();
-  // A Disk key's file is a path on the Core host: only a super admin
-  // creates one.
+  // A Disk key's file lives in Core's key directory, unless a super
+  // admin names an absolute path on the Core host.
   const superAdmin = useUser().data?.super_admin ?? false;
   const [created, setCreated] = useState<Types.EncryptionKeyRecord | null>(
     null,
@@ -106,9 +106,6 @@ function CreateEncryptionKeyForm({
   const [kind, setKind] = useState(lock ? empty.kind : draft.kind);
   const [provider, setProvider] = useState(lock?.provider ?? draft.provider);
   const external = kind === Types.EncryptionKeyKind.External;
-  // A restored draft may still pick Disk: its path input stays
-  // hidden, and the form cannot be submitted.
-  const diskBlocked = kind === Types.EncryptionKeyKind.Disk && !superAdmin;
   // The selected provider's kind picks the module (fields,
   // validators, what is sent). The selector issues the same read
   // for its label, so this is served from the query cache; a lock
@@ -143,8 +140,8 @@ function CreateEncryptionKeyForm({
       // provider modules (Vault's KV location), so the checks are
       // combined by hand rather than through the spread.
       path: (path, values) =>
-        values.kind === Types.EncryptionKeyKind.Disk && !path.trim()
-          ? "Path is required for Disk keys"
+        values.kind === Types.EncryptionKeyKind.Disk
+          ? diskPathError(path, superAdmin)
           : (moduleValidators.path?.(path, values) ?? null),
       // Until the provider's kind is loaded the module fields are
       // unknown, so the key cannot be submitted yet either.
@@ -253,20 +250,12 @@ function CreateEncryptionKeyForm({
             }
           }}
           label="Kind"
-          description={superAdmin ? undefined : DISK_PATH_SUPER_ADMIN}
           placeholder="Choose key kind"
           key={form.key("kind")}
-          data={Object.values(Types.EncryptionKeyKind).map((value) => {
-            const disk = value === Types.EncryptionKeyKind.Disk;
-            return {
-              value,
-              label:
-                disk && !superAdmin
-                  ? `${fmtUpperCamelcase(value)} (super admin only)`
-                  : fmtUpperCamelcase(value),
-              disabled: disk && !superAdmin,
-            };
-          })}
+          data={Object.values(Types.EncryptionKeyKind).map((value) => ({
+            value,
+            label: fmtUpperCamelcase(value),
+          }))}
           allowDeselect={false}
           comboboxProps={{ withinPortal: false }}
         />
@@ -280,12 +269,12 @@ function CreateEncryptionKeyForm({
         allowDeselect={false}
         comboboxProps={{ withinPortal: false }}
       />
-      {kind === Types.EncryptionKeyKind.Disk && !diskBlocked && (
+      {kind === Types.EncryptionKeyKind.Disk && (
         <TextInput
           {...form.getInputProps("path")}
-          withAsterisk
           label="Key File Path"
-          placeholder="Path to key file on the Core host"
+          description={DISK_PATH_DESCRIPTION}
+          placeholder="<name>.ec in the key directory"
           key={form.key("path")}
         />
       )}
@@ -320,7 +309,7 @@ function CreateEncryptionKeyForm({
         leftSection={<Plus size="1rem" />}
         type="submit"
         loading={isPending}
-        disabled={!form.isValid() || diskBlocked}
+        disabled={!form.isValid()}
       >
         Create Encryption Key
       </Button>

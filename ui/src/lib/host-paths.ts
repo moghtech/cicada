@@ -1,6 +1,6 @@
 /** The fields naming a location on the Core host (provider
- * credential files, a Disk key's file, a filesystem provider
- * endpoint that is a local path) are super admin only: the server
+ * credential files, a Disk key's absolute file path, a filesystem
+ * provider endpoint that is a local path) are super admin only: the server
  * refuses them from any other admin (403). Core reads the file and
  * sends it on to the endpoint the provider names, so a plain admin
  * could otherwise pass on any file Core can read (its JWT secret,
@@ -11,10 +11,26 @@
 export const HOST_PATH_SUPER_ADMIN =
   "Only a super admin can set a path on the Core host: Core reads the file and sends it on, so the path could name any file Core can read.";
 
-/** Why a Disk key's file path is disabled, for anyone but a super
- * admin. */
+/** Why an absolute Disk key file path is refused, for anyone but a
+ * super admin. A relative path names a file inside Core's key
+ * directory, which any admin may set. */
 export const DISK_PATH_SUPER_ADMIN =
-  "Only a super admin can set a Disk key's file: Core reads (or writes) the file at the path, so it could name any file on the Core host.";
+  "Only a super admin can set an absolute path for a Disk key's file: Core reads (or writes) the file at the path, so it could name any file on the Core host. A relative path stays inside Core's key directory.";
+
+/** What a Disk key's file path takes, on the create form. */
+export const DISK_PATH_DESCRIPTION =
+  "Optional. Left empty, the file is named after the key (<name>.ec) in Core's key directory. A relative path names a file inside the key directory. An absolute path names any file on the Core host, which takes a super admin.";
+
+/** The validation error of a Disk key file path the viewer may not
+ * set: an absolute one, for anyone but a super admin. */
+export function diskPathError(
+  path: string,
+  superAdmin: boolean,
+): string | null {
+  return !superAdmin && path.trim().startsWith("/")
+    ? DISK_PATH_SUPER_ADMIN
+    : null;
+}
 
 /** A host path input's description: `description`, plus why the
  * input is disabled (`note`) when the viewer is not a super admin. */

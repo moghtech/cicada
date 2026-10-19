@@ -26,21 +26,21 @@ A Cicada instance holds only a single key with each of these flags at any given 
 
 The kind determines the source of the encryption key.
 
-| Kind                                                | Stored                                                                     | On Cicada Core restart                                                                                                                                              |
-| --------------------------------------------------- | -------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [`Memory`](#memory-keys)                            | Core's process memory only. The key material is returned once at creation. | Data is not readable until an admin initializes the key (`InitializeEncryptionKey`).                                                                                |
-| [`Disk`](#disk-keys)                                | A file on the Core host, usually inside the `/config/keys` mount.          | The key loads from the local disk and data is readable immediately.                                                                                                 |
-| [`Database`](#database-keys) (**development only**) | The key's own database row                                                 | The key loads from the database and data is readable immediately                                                                                                    |
-| [`External`](#key-providers)                        | An external KMS or secret store                                            | Depends on the key provider configuration. Most setups initialize automatically. The exception is a key provider whose credentials are encrypted with a memory key. |
+| Kind                                                | Stored                                                                                              | On Cicada Core restart                                                                                                                                              |
+| --------------------------------------------------- | --------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [`Memory`](#memory-keys)                            | Core's process memory only. The key material is returned once at creation.                          | Data is not readable until an admin initializes the key (`InitializeEncryptionKey`).                                                                                |
+| [`Disk`](#disk-keys)                                | A file in Core's key directory, `/config/keys` by default, or at an absolute path on the Core host. | The key loads from the local disk and data is readable immediately.                                                                                                 |
+| [`Database`](#database-keys) (**development only**) | The key's own database row                                                                          | The key loads from the database and data is readable immediately                                                                                                    |
+| [`External`](#key-providers)                        | An external KMS or secret store                                                                     | Depends on the key provider configuration. Most setups initialize automatically. The exception is a key provider whose credentials are encrypted with a memory key. |
 
 ## The first key
 
-By default, Core creates a [disk key](#disk-keys) named **Local** on its first start against an empty database. This key is given both the _Default_ and the _App Key_ [flags](#key-flags), with its key file generated at `first_key_path`. An existing file at the path is used in place, as it is for any Disk key. The default path is `/config/keys/local.ec`, so it is stored under the `/config/keys` mount. The first key creation can be skipped with `skip_first_key_creation = true`.
+By default, Core creates a [disk key](#disk-keys) named **Local** on its first start against an empty database. This key is given both the _Default_ and the _App Key_ [flags](#key-flags), with its key file `Local.ec` generated in the key directory. An existing file there is used in place, as it is for any Disk key. The default key directory is `/config/keys`, the `keys` mount. The first key creation can be skipped with `skip_first_key_creation = true`.
 
 ```toml title="core.config.toml"
-## The path to the first key's file.
+## The directory holding Disk key files.
 ## Must be persisted through a volume or bind mount.
-first_key_path = "/config/keys/local.ec" # CICADA_FIRST_KEY_PATH
+key_directory = "/config/keys" # CICADA_KEY_DIRECTORY
 
 ## Start without a first key. The install then has no encryption
 ## key until an admin creates one. For use with Terraform.
@@ -55,17 +55,15 @@ Cicada either generates the 32-byte key material or accepts existing material yo
 - The key material submitted during initialization is verified against an encrypted blob stored during key creation. Invalid key material will fail to initialize.
 - An admin can also **uninitialize** a key (`UninitializeEncryptionKey`), which drops it from Core's memory without a restart. Data encrypted with the key is no longer readable, just as after a restart.
 
-
-
 ## Disk keys
 
-Disk keys point at a base64url-encoded key file on the **Core host's local disk**. An existing file is used as is. Otherwise Cicada generates a key (or takes one you supply) and writes it there, readable only by the Core process user.
+Disk keys load from a base64url-encoded key file. The file lives in Core's **key directory** unless a super admin names an absolute path on the Core host. An existing file is used as is. Otherwise Cicada generates a key (or takes one you supply) and writes it there, readable only by the Core process user.
 
 ```hcl
 resource "cicada_encryption_key" "bootstrap" {
   name = "bootstrap"
   kind = "Disk"
-  path = "/config/keys/cicada/bootstrap.key" # a file on the Core host: super admin
+  # No path: the key file is /config/keys/bootstrap.ec
   # Required for rotation: the replacement is created and every
   # reference re-pointed before the old key is deleted.
   lifecycle { create_before_destroy = true }
@@ -73,8 +71,17 @@ resource "cicada_encryption_key" "bootstrap" {
 ```
 
 - **Loads by itself**, with no initialization step. The key material is checked against the verification blob each time, so a swapped or corrupted file is rejected.
-- **With the disk key and the database on different systems**, a compromised database host alone is not enough to decrypt the data.
-- **Creating a Disk key or changing its `path` takes a super admin.** The path names a file on the Core host, see [Paths on the Core host](./access-control.md#paths-on-the-core-host). An admin gets `403`. A new path must already hold this key's material, verified like a pre-existing file at creation. Otherwise the change is refused with `400`.
+- **The `path` is optional.** Left out, the file is named after the key, `<name>.ec` in the key directory. The name must then be a single path component. A relative path names a file inside the key directory, in a subdirectory if you like. An absolute path names any file on the Core host, see [Paths on the Core host](./access-control.md#paths-on-the-core-host).
+- **Any admin creates a Disk key in the key directory.** Setting an absolute path takes a super admin, and an admin gets `403`. Adopting an existing key file takes a super admin too, since the create answers with the file's key. An admin gets `409`.
+- **No two keys share a key file**, archived keys included. A key created with the name of an archived key is refused with `409`. Restore the archived key instead, or pass another `path`.
+- **With the key directory and the database on different systems**, a compromised database host alone is not enough to decrypt the data.
+- **Changing the `path` points the key at another file.** The file must already hold this key's material, verified like a pre-existing file at creation. Otherwise the change is refused with `400`. Renaming a key does not move its file.
+
+```toml title="core.config.toml"
+## The directory holding Disk key files.
+## Must be persisted through a volume or bind mount.
+key_directory = "/config/keys" # CICADA_KEY_DIRECTORY
+```
 
 ## Key providers
 
@@ -327,8 +334,7 @@ sequenceDiagram
 resource "cicada_encryption_key" "kek" {
   name = "kek"
   kind = "Disk"
-  path = "/var/lib/cicada/kek.key" # super admin
-  kms  = true                      # super admin to change; any enabled remote user may call the api naming it
+  kms  = true # super admin to change; any enabled remote user may call the api naming it
   lifecycle { create_before_destroy = true }
 }
 

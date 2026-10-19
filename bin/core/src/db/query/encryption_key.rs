@@ -379,6 +379,19 @@ pub async fn self_loading_encryption_keys(
   Ok(ids.into_iter().collect())
 }
 
+/// Every Disk key, archived ones included, for their key file
+/// paths: no two keys share a key file.
+pub async fn list_disk_encryption_keys()
+-> mogh_error::Result<Vec<EncryptionKeyRecord>> {
+  sqlx::query("SELECT * FROM encryption_keys WHERE kind = 'Disk'")
+    .fetch_all(pool())
+    .await
+    .context("Failed to query for Disk EncryptionKeys")?
+    .iter()
+    .map(encryption_key_record)
+    .collect()
+}
+
 /// Whether any encryption key exists at all, archived ones
 /// included: a new install has none, which is when Core creates
 /// the first key

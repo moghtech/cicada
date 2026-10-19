@@ -563,20 +563,20 @@ describe("EncryptionKeyPage Disk key file", () => {
     path: "/var/lib/cicada/disk.key",
   };
 
-  it("leaves the key file path to super admins", async () => {
+  it("lets an admin move the key file within the key directory", async () => {
     serve(DISK_KEY, emptyUsage());
     renderKey();
     // The delete button shows once the (admin) user is in.
     await deleteButton();
     expect(
       await screen.findByDisplayValue("/var/lib/cicada/disk.key"),
-    ).toBeDisabled();
+    ).toBeEnabled();
     expect(
-      screen.getByText(/Only a super admin can set a Disk key's file/),
+      screen.getByText(/Only a super admin can set an absolute path/),
     ).toBeInTheDocument();
   });
 
-  it("lets a super admin move the key file", async () => {
+  it("lets a super admin move the key file anywhere", async () => {
     mocks.superAdmin.value = true;
     serve(DISK_KEY, emptyUsage());
     renderKey();
@@ -584,7 +584,7 @@ describe("EncryptionKeyPage Disk key file", () => {
     const path = await screen.findByDisplayValue("/var/lib/cicada/disk.key");
     await waitFor(() => expect(path).toBeEnabled());
     expect(
-      screen.queryByText(/Only a super admin can set a Disk key's file/),
+      screen.queryByText(/Only a super admin can set an absolute path/),
     ).not.toBeInTheDocument();
   });
 });

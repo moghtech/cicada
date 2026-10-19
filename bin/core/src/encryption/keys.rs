@@ -2,6 +2,7 @@
 //! it, and the process-wide map of loaded keys.
 
 use std::{
+  path::{Path, PathBuf},
   sync::{Arc, OnceLock},
   time::{Duration, Instant},
 };
@@ -183,6 +184,19 @@ pub fn load_error_status(e: &mogh_error::Error) -> StatusCode {
 /// cost one round trip per row).
 const FAILURE_TTL: Duration = Duration::from_secs(5);
 
+/// Where a Disk key's stored `path` points: an absolute path as it
+/// is, a relative one inside the config's `key_directory`. The
+/// stored path stays as given, so the keys of relative paths move
+/// with the directory.
+pub fn resolve_key_path(path: &str) -> PathBuf {
+  let path = Path::new(path);
+  if path.is_absolute() {
+    path.to_path_buf()
+  } else {
+    Path::new(&crate::config::core_config().key_directory).join(path)
+  }
+}
+
 /// Reads the key in a Disk key file, off the async runtime:
 /// [Key::read_file], which reads into a buffer wiped on drop and
 /// decodes it as [Key::decode] does (base64url or base64, padded or
@@ -190,9 +204,9 @@ const FAILURE_TTL: Duration = Duration::from_secs(5);
 /// the contents, and keep the [std::io::Error] of a failed read
 /// ([key_file_unreadable]).
 pub async fn read_key_file(
-  path: &str,
+  path: impl AsRef<Path>,
 ) -> mogh_error::anyhow::Result<Key> {
-  let path = path.to_string();
+  let path = path.as_ref().to_path_buf();
   tokio::task::spawn_blocking(move || Key::read_file(&path))
     .await
     .context("Failed to read key file")?
@@ -477,7 +491,7 @@ async fn load_material(
         .path
         .as_deref()
         .context("Disk encryption key missing key file path")?;
-      read_key_file(path)
+      read_key_file(resolve_key_path(path))
         .await
         .context("Failed to load the Disk encryption key")?
     }
@@ -725,12 +739,45 @@ pub struct KeyFile {
 /// for one path (two Cores starting on a shared volume) both end
 /// up with the one key: the create that finds the file published
 /// in between adopts it.
+///
+/// Adopting takes `adopt`: the first key, and a super admin (the
+/// create answers with the adopted key's material, so an admin
+/// naming a key after a file in the key directory would be handed
+/// that file's key). Without it an existing file is a 409, found
+/// up front or published in between.
 pub async fn read_or_create_key_file(
-  path: &str,
+  path: &Path,
   key: Key,
   provided: bool,
+  adopt: bool,
 ) -> mogh_error::Result<KeyFile> {
-  let adopt = |existing: Key| {
+  let exists = || {
+    Err(
+      anyhow!(
+        "A key file already exists at {}: adopting an existing key \
+        file takes a super admin. Pick another name or 'path'",
+        path.display()
+      )
+      .status_code(StatusCode::CONFLICT),
+    )
+  };
+  if !adopt {
+    match tokio::fs::symlink_metadata(path).await {
+      Ok(_) => return exists(),
+      Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+      Err(e) => {
+        return Err(
+          mogh_error::anyhow::Error::from(e)
+            .context("Failed to check for a key file at path")
+            .into(),
+        );
+      }
+    }
+  }
+  let adopt_existing = |existing: Key| {
+    if !adopt {
+      return exists();
+    }
     adopt_key(
       "The key file at path",
       existing,
@@ -743,7 +790,7 @@ pub async fn read_or_create_key_file(
     })
   };
   match read_key_file(path).await {
-    Ok(existing) => adopt(existing),
+    Ok(existing) => adopt_existing(existing),
     Err(e)
       if e.downcast_ref::<std::io::Error>().is_some_and(|e| {
         e.kind() == std::io::ErrorKind::NotFound
@@ -766,7 +813,12 @@ pub async fn read_or_create_key_file(
           created: true,
         }),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-          adopt(read_key_file(path).await.map_err(key_file_error)?)
+          if !adopt {
+            return exists();
+          }
+          adopt_existing(
+            read_key_file(path).await.map_err(key_file_error)?,
+          )
         }
         // Rarely after the file is in place (its directory failed
         // to sync): a retry then adopts it, which the error says.
@@ -962,16 +1014,16 @@ mod tests {
       uuid::Uuid::new_v4().simple()
     ));
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("local.ec");
-    let path = path.to_str().unwrap();
+    let path = &dir.join("Local.ec");
 
     // Key is not Clone (it zeroizes): the test keeps the encoding
     // and decodes it where it needs the key again.
     let first = Key::generate();
     let first_encoded = first.to_base64url();
     let first = || Key::decode(&first_encoded).unwrap();
-    let created =
-      read_or_create_key_file(path, first(), false).await.unwrap();
+    let created = read_or_create_key_file(path, first(), false, true)
+      .await
+      .unwrap();
     assert!(created.created);
     assert_eq!(created.key, first());
     assert_eq!(
@@ -991,13 +1043,14 @@ mod tests {
       .unwrap()
       .map(|entry| entry.unwrap().file_name())
       .collect();
-    assert_eq!(entries, vec![std::ffi::OsString::from("local.ec")]);
+    assert_eq!(entries, vec![std::ffi::OsString::from("Local.ec")]);
 
     // A second creator (another Core on the volume) adopts the
     // file's key and keeps the file as it is.
     let second = Key::generate();
-    let adopted =
-      read_or_create_key_file(path, second, false).await.unwrap();
+    let adopted = read_or_create_key_file(path, second, false, true)
+      .await
+      .unwrap();
     assert!(!adopted.created);
     assert_eq!(adopted.key, first());
     assert_eq!(adopted.encoded, created.encoded);
@@ -1016,31 +1069,55 @@ mod tests {
     );
 
     // A provided key must be the file's key.
-    let err = read_or_create_key_file(path, Key::generate(), true)
-      .await
-      .err()
-      .expect("a differing provided key is refused");
+    let err =
+      read_or_create_key_file(path, Key::generate(), true, true)
+        .await
+        .err()
+        .expect("a differing provided key is refused");
     assert_eq!(err.status, StatusCode::BAD_REQUEST);
     assert!(
       format!("{:#}", err.error).contains("does not match"),
       "{:#}",
       err.error
     );
-    let same =
-      read_or_create_key_file(path, first(), true).await.unwrap();
+    let same = read_or_create_key_file(path, first(), true, true)
+      .await
+      .unwrap();
     assert!(!same.created);
     assert_eq!(same.key, first());
 
-    // A path whose directories are not there yet (the first key's
-    // file outside the `keys` volume): they are created with it.
+    // Without `adopt` (an admin's create) an existing file is a
+    // 409, left as it is, while a new file is still created.
+    let err =
+      read_or_create_key_file(path, Key::generate(), false, false)
+        .await
+        .err()
+        .expect("an existing file is refused without adopt");
+    assert_eq!(err.status, StatusCode::CONFLICT);
+    assert!(
+      format!("{:#}", err.error).contains("already exists"),
+      "{:#}",
+      err.error
+    );
+    assert_eq!(
+      std::fs::read_to_string(path).unwrap(),
+      created.encoded.as_str()
+    );
+    let fresh = dir.join("fresh.ec");
+    let fresh_file =
+      read_or_create_key_file(&fresh, Key::generate(), false, false)
+        .await
+        .unwrap();
+    assert!(fresh_file.created);
+    std::fs::remove_file(&fresh).unwrap();
+
+    // A path whose directories are not there yet (a relative path
+    // with directories of its own): they are created with it.
     let nested = dir.join("nested").join("deeper").join("first.ec");
-    let nested_file = read_or_create_key_file(
-      nested.to_str().unwrap(),
-      Key::generate(),
-      false,
-    )
-    .await
-    .unwrap();
+    let nested_file =
+      read_or_create_key_file(&nested, Key::generate(), false, true)
+        .await
+        .unwrap();
     assert!(nested_file.created);
     assert_eq!(
       std::fs::read_to_string(&nested).unwrap(),
@@ -1049,10 +1126,11 @@ mod tests {
 
     // A file holding no key is refused as such.
     std::fs::write(path, "not a key").unwrap();
-    let err = read_or_create_key_file(path, Key::generate(), false)
-      .await
-      .err()
-      .expect("a file holding no key is refused");
+    let err =
+      read_or_create_key_file(path, Key::generate(), false, true)
+        .await
+        .err()
+        .expect("a file holding no key is refused");
     assert_eq!(err.status, StatusCode::BAD_REQUEST);
     assert!(
       format!("{:#}", err.error).contains("does not hold"),

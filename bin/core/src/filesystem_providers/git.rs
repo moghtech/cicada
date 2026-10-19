@@ -57,7 +57,7 @@ impl From<GitFile> for SyncFile {
 }
 
 /// The directory holding the repository caches: the configured
-/// `repo_cache_path`. The tests run without a config (the default
+/// `repo_cache_directory`. The tests run without a config (the default
 /// `/repo-cache` is outside their reach): a directory of their own
 /// under the system temp dir.
 pub(crate) fn cache_root() -> std::path::PathBuf {
@@ -66,7 +66,7 @@ pub(crate) fn cache_root() -> std::path::PathBuf {
     .join(format!("cicada-repo-cache-{}", std::process::id()));
   #[cfg(not(test))]
   std::path::PathBuf::from(
-    &crate::config::core_config().repo_cache_path,
+    &crate::config::core_config().repo_cache_directory,
   )
 }
 

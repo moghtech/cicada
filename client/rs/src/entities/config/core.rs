@@ -378,25 +378,30 @@ pub struct CoreConfig {
   /// synced ref are too large to sync): size it for the largest
   /// synced tree plus the packs of later changes.
   /// Default: `/repo-cache`.
-  #[serde(default = "default_repo_cache_path")]
-  pub repo_cache_path: String,
+  #[serde(default = "default_repo_cache_directory")]
+  pub repo_cache_directory: String,
 
-  // =============
-  // = FIRST KEY =
-  // =============
+  // ========
+  // = KEYS =
+  // ========
+  /// The directory holding Disk encryption key files. A Disk key
+  /// created without a `path` gets the file `<name>.ec` here, and
+  /// a relative `path` is resolved here, so the directory holds
+  /// every key file but those given an absolute path. Persist it
+  /// through a volume or bind mount, and back it up with the
+  /// database: a Disk key's file is the only copy of its material,
+  /// and without it the data under the key is unreadable.
+  /// Default: `/config/keys`
+  #[serde(default = "default_key_directory")]
+  pub key_directory: String,
+
   /// A new install (no encryption key yet, archived ones included)
   /// gets its first encryption key when Core starts: a Disk key
   /// named `Local`, holding the *Default* and *App Key* flags, with
-  /// its key file generated at this path (an existing file there
-  /// is adopted). It is a regular key afterwards. Back the file up
-  /// with the database, like any Disk key file: without it the
-  /// data under the key is unreadable.
-  /// Default: `/config/keys/local.ec`
-  #[serde(default = "default_first_key_path")]
-  pub first_key_path: String,
-
-  /// Skip creating the first encryption key. The install then has
-  /// no encryption key until an admin creates one.
+  /// its key file `Local.ec` generated in the key directory (an
+  /// existing file there is adopted). It is a regular key
+  /// afterwards. This skips it: the install then has no encryption
+  /// key until an admin creates one.
   /// Default: false
   #[serde(default)]
   pub skip_first_key_creation: bool,
@@ -404,9 +409,9 @@ pub struct CoreConfig {
   // =======
   // = DEV =
   // =======
-  /// The path to the built ui static folder.
-  #[serde(default = "default_ui_path")]
-  pub ui_path: String,
+  /// The directory holding the built ui static files.
+  #[serde(default = "default_ui_directory")]
+  pub ui_directory: String,
 
   /// The `index.html` is always served with `Cache-Control:
   /// no-cache` and a content hash ETag (revalidated on every load).
@@ -419,8 +424,8 @@ fn default_title() -> String {
   String::from("Cicada")
 }
 
-fn default_first_key_path() -> String {
-  String::from("/config/keys/local.ec")
+fn default_key_directory() -> String {
+  String::from("/config/keys")
 }
 
 /// The password of the init admin when the config sets none.
@@ -430,7 +435,7 @@ fn default_init_admin_password() -> String {
   String::from(DEFAULT_INIT_ADMIN_PASSWORD)
 }
 
-fn default_repo_cache_path() -> String {
+fn default_repo_cache_directory() -> String {
   String::from("/repo-cache")
 }
 
@@ -482,7 +487,7 @@ fn default_ssl_cert_file() -> String {
   "/config/ssl/cert.pem".to_string()
 }
 
-fn default_ui_path() -> String {
+fn default_ui_directory() -> String {
   "/app/ui".to_string()
 }
 
@@ -533,10 +538,10 @@ impl Default for CoreConfig {
       ssl_enabled: Default::default(),
       ssl_key_file: default_ssl_key_file(),
       ssl_cert_file: default_ssl_cert_file(),
-      repo_cache_path: default_repo_cache_path(),
-      first_key_path: default_first_key_path(),
+      repo_cache_directory: default_repo_cache_directory(),
+      key_directory: default_key_directory(),
       skip_first_key_creation: Default::default(),
-      ui_path: default_ui_path(),
+      ui_directory: default_ui_directory(),
       ui_index_force_no_cache: Default::default(),
     }
   }
@@ -604,10 +609,10 @@ impl CoreConfig {
       ssl_enabled: config.ssl_enabled,
       ssl_key_file: config.ssl_key_file,
       ssl_cert_file: config.ssl_cert_file,
-      repo_cache_path: config.repo_cache_path,
-      first_key_path: config.first_key_path,
+      repo_cache_directory: config.repo_cache_directory,
+      key_directory: config.key_directory,
       skip_first_key_creation: config.skip_first_key_creation,
-      ui_path: config.ui_path,
+      ui_directory: config.ui_directory,
       ui_index_force_no_cache: config.ui_index_force_no_cache,
     }
   }

@@ -4,14 +4,14 @@ The full annotated config files live in the repo at [core.config.toml](https://g
 
 ## First encryption key
 
-A new install gets its first [encryption key](../encryption.md#the-first-key) when Core first starts: a Disk key named **Local**, holding the _Default_ and _App Key_ flags, with its key file generated at `first_key_path`. This file is the only copy of the key's material, so the `keys` volume is part of your [backup](./backup.md).
+A new install gets its first [encryption key](../encryption.md#the-first-key) when Core first starts: a Disk key named **Local**, holding the _Default_ and _App Key_ flags, with its key file `Local.ec` generated in the key directory. This file is the only copy of the key's material, so the `keys` volume is part of your [backup](./backup.md).
 
 ```toml title="core.config.toml"
-first_key_path = "/config/keys/local.ec"   # CICADA_FIRST_KEY_PATH
-skip_first_key_creation = false            # CICADA_SKIP_FIRST_KEY_CREATION
+key_directory = "/config/keys"    # CICADA_KEY_DIRECTORY
+skip_first_key_creation = false   # CICADA_SKIP_FIRST_KEY_CREATION
 ```
 
-Set `skip_first_key_creation = true` to start without one and create the keys yourself, for example when every key is to live on a KMS from the start.
+Set `skip_first_key_creation = true` to skip this step and create all keys yourself.
 
 ## Client IP and trusted proxies
 
@@ -110,12 +110,11 @@ signed_request_timestamp_tolerance_ms = 1000
 
 The Core images run Core as the non-root user `65532:65532` (distroless's `nonroot`). The following paths require permissions:
 
-| Path                                                                                                                                    | Description                                                                                             |
-| --------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
-| The `keys` volume or mount, `/config/keys`                                                                                              | Writes the [first encryption key](#first-encryption-key)'s file on first start, reads it on every start |
-| The `path` of another [Disk key](../encryption.md#disk-keys)                                                                            | Writes the key file when the key is created, reads it on every start                                    |
-| `repo_cache_path`, `/repo-cache` by default                                                                                             | Caches the repository contents of [git filesystem providers](../filesystems.md#filesystem-providers)    |
-| Config files, the [HTTPS](#https) key and certificate, the [credential files](../access-control.md#paths-on-the-core-host) of providers | Only requires read access                                                                               |
+| Path                                                                                                                                    | Description                                                                                                                            |
+| --------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| The `keys` volume or mount, `/config/keys`                                                                                              | Contains the [first encryption key](#first-encryption-key) and every [Disk key](../encryption.md#disk-keys), reads them on every start |
+| `repo_cache_directory`, `/repo-cache` by default                                                                                        | Caches the repository contents of [git filesystem providers](../filesystems.md#filesystem-providers)                                   |
+| Config files, the [HTTPS](#https) key and certificate, the [credential files](../access-control.md#paths-on-the-core-host) of providers | Only requires read access                                                                                                              |
 
 ## Database
 
@@ -211,8 +210,8 @@ Cicada's [audit trail](../audit-logs.md) has two configurable options:
 ```toml title="core.config.toml"
 # Automatically prune the logs when they reach this age.
 # 90 is default. 0 keeps records forever
-audit_log_retention_days = 90        
+audit_log_retention_days = 90
 # Setting true records every sensitive read as its own row.
 # Otherwise repeated reads increment the row counter.
-audit_read_dedupe_disabled = false  
+audit_read_dedupe_disabled = false
 ```

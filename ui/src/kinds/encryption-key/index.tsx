@@ -105,7 +105,7 @@ const BUILT_IN_DESCRIPTIONS: Record<Types.EncryptionKeyKind, string> = {
   [Types.EncryptionKeyKind.Memory]:
     "Held only in Core's memory: the key material must be submitted again after every Core restart.",
   [Types.EncryptionKeyKind.Disk]:
-    "Loaded automatically from a key file on the Core host's local disk.",
+    "Loaded automatically from a key file on the local disk.",
   [Types.EncryptionKeyKind.Database]:
     "Stored on the database row itself. Unsafe development option, not for production.",
   // Refined by the provider module once the key's provider is

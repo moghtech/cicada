@@ -215,7 +215,7 @@ resource "cicada_filesystem" "web" {
 ```
 
 - **Test Repository** lists the remote's refs for a repository on the provider, verifying the endpoint, credential and repository.
-- Core keeps a bare clone of each synced repository under `repo_cache_path`. It is purely a cache, safe to clear at any time and fine on tmpfs, and anything missing is refetched on the next sync.
+- Core keeps a bare clone of each synced repository under `repo_cache_directory`. It is purely a cache, safe to clear at any time and fine on tmpfs, and anything missing is refetched on the next sync.
 - A fetch receives the ref's whole tree, whatever the subpath. There is a 2 GiB fetch limit.
 
 ### Cicada filesystems

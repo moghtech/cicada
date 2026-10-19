@@ -136,13 +136,12 @@ func TestMemoryKeyPlan(t *testing.T) {
 	}
 }
 
-// TestEncryptionKeyPathPlan checks the plan refuses a `path` Cicada
-// cannot apply, for a key the plan creates or keeps: a `Disk` key
-// without one (removed from the configuration of an existing key, Core
-// would keep the stored path, contradicting the planned null: the apply
-// would fail with Terraform's "Provider produced inconsistent result"),
-// and one on a kind which has none. A new path for a `Disk` key, an
-// `External` key's location and a path not known yet plan.
+// TestEncryptionKeyPathPlan checks the plan refuses a `path` on a kind
+// which has none, and plans the rest: a `Disk` key without one (Core
+// names the file after the key: unknown on a create, the stored path
+// when removed from the configuration of an existing key, which Core
+// keeps), a new path for a `Disk` key, an `External` key's location and
+// a path not known yet.
 func TestEncryptionKeyPathPlan(t *testing.T) {
 	disk := encryptionKeyValue("Disk")
 	disk.Path = types.StringValue("/keys/main.key")
@@ -157,11 +156,11 @@ func TestEncryptionKeyPathPlan(t *testing.T) {
 		set     map[string]tftypes.Value
 		refused string // the refusal's text, "" when the plan is accepted
 	}{
-		{"disk path removed", &disk, diskConfig(nil), "Path is required for Disk encryption keys"},
+		{"disk path removed", &disk, diskConfig(nil), ""},
 		{"disk path kept", &disk, diskConfig(map[string]tftypes.Value{"path": tfString("/keys/main.key")}), ""},
 		{"disk path moved", &disk, diskConfig(map[string]tftypes.Value{"path": tfString("/keys/main-2.key")}), ""},
 		{"disk path not known yet", &disk, diskConfig(map[string]tftypes.Value{"path": tfUnknownString()}), ""},
-		{"create a disk key without path", nil, diskConfig(nil), "Path is required for Disk encryption keys"},
+		{"create a disk key without path", nil, diskConfig(nil), ""},
 		{"create a disk key", nil, diskConfig(map[string]tftypes.Value{"path": tfString("/keys/main.key")}), ""},
 		{"path added to a database key", &database, merge(databaseConfig, map[string]tftypes.Value{"path": tfString("/keys/x")}),
 			"Path is only valid for Disk and External encryption keys"},
@@ -182,6 +181,27 @@ func TestEncryptionKeyPathPlan(t *testing.T) {
 		if !out.refused("path", c.refused) || len(out.errors()) != 1 {
 			t.Errorf("%s: errors %v, want one on path: %q", c.name, out.errors(), c.refused)
 		}
+	}
+	// The path Core computes: unknown on a create without one, the
+	// stored path on an existing key without one, and null on a key
+	// of a kind without one.
+	created := planResourceChange[encryptionKeyModel](t, "cicada_encryption_key", &encryptionKeyResource{}, nil, diskConfig(nil))
+	if !created.model.Path.IsUnknown() {
+		t.Errorf("create a disk key without path: planned path %v, want unknown", created.model.Path)
+	}
+	kept := planResourceChange(t, "cicada_encryption_key", &encryptionKeyResource{}, &disk, diskConfig(nil))
+	if kept.model.Path.ValueString() != "/keys/main.key" {
+		t.Errorf("disk path removed: planned path %v, want the stored one", kept.model.Path)
+	}
+	databaseCreated := planResourceChange[encryptionKeyModel](t, "cicada_encryption_key", &encryptionKeyResource{}, nil, databaseConfig)
+	if !databaseCreated.model.Path.IsNull() {
+		t.Errorf("create a database key: planned path %v, want null", databaseCreated.model.Path)
+	}
+	externalCreated := planResourceChange[encryptionKeyModel](t, "cicada_encryption_key", &encryptionKeyResource{}, nil, map[string]tftypes.Value{
+		"name": tfString("okms"), "key_provider": tfString("keyprov_1"), "key_id": tfString("service-key"),
+	})
+	if !externalCreated.model.Path.IsNull() {
+		t.Errorf("create an external key without a location: planned path %v, want null", externalCreated.model.Path)
 	}
 }
 

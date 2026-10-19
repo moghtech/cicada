@@ -1,3 +1,5 @@
+use std::path::{Component, Path};
+
 use axum::http::StatusCode;
 use cicada_client::{
   api::write::*,
@@ -29,7 +31,8 @@ use crate::{
       ensure_bootstrap_key, resolve_provider_credential,
     },
     new_verification, read_key_file, read_or_create_key_file,
-    rotate_app_secrets_onto_key, usable_encryption_key,
+    resolve_key_path, rotate_app_secrets_onto_key,
+    usable_encryption_key,
   },
   names::validate_plain_name,
 };
@@ -448,16 +451,13 @@ impl Resolve<WriteArgs> for CreateEncryptionKey {
     let mut encoded_key = key.to_base64url();
 
     let mut path = trimmed(self.path.take());
-    // A Disk key's path is a file on the Core host, read (and its
-    // key adopted, returned below) or created: a super admin's. A
-    // Vault key's path is a KV location, not a host path.
+    // A Disk key's path is its key file, read (and its key adopted,
+    // returned below) or created: in the key directory for any
+    // admin, anywhere on the Core host for a super admin, see
+    // [disk_key_path]. A Vault key's path is a KV location, not a
+    // host path.
     if matches!(self.kind, EncryptionKeyKind::Disk) {
-      ensure_host_path_allowed(
-        client,
-        "path",
-        path.as_deref(),
-        None,
-      )?;
+      path = Some(disk_key_path(client, &self.name, path, None)?);
     }
     let key_id = trimmed(self.key_id.take());
     let provider =
@@ -526,14 +526,17 @@ impl Resolve<WriteArgs> for CreateEncryptionKey {
       }
 
       EncryptionKeyKind::Disk => {
-        let path = path
-          .as_deref()
-          .context("Disk kind requires 'path' to a key file on the Core host")
-          .status_code(StatusCode::BAD_REQUEST)?;
-        // An existing key file is the source of truth.
-        let key_file =
-          read_or_create_key_file(path, key, provided_key.is_some())
-            .await?;
+        let path = path.as_deref().context("unreachable")?;
+        ensure_key_file_unused(path, None).await?;
+        // An existing key file is the source of truth, adopted by a
+        // super admin only: this response returns its key.
+        let key_file = read_or_create_key_file(
+          &resolve_key_path(path),
+          key,
+          provided_key.is_some(),
+          client.is_super_admin_user(),
+        )
+        .await?;
         (key, encoded_key) = (key_file.key, key_file.encoded);
       }
     }
@@ -594,12 +597,114 @@ impl Resolve<WriteArgs> for CreateEncryptionKey {
   }
 }
 
+/// A Disk key's `path` as stored, from the request. An absolute
+/// path names any file on the Core host: a super admin's
+/// ([ensure_host_path_allowed]; `current` is the stored path on an
+/// update, which anyone may send again). A relative path names a
+/// file inside the config's `key_directory`, where it stays
+/// ([ensure_relative_key_path]), so any admin may set one. None
+/// names the file after the key ([disk_key_path_for]).
+fn disk_key_path(
+  client: &crate::auth::middleware::Client,
+  name: &str,
+  path: Option<String>,
+  current: Option<&str>,
+) -> mogh_error::Result<String> {
+  let Some(path) = path else {
+    return disk_key_path_for(name);
+  };
+  if Path::new(&path).is_absolute() {
+    ensure_host_path_allowed(client, "path", Some(&path), current)?;
+  } else {
+    ensure_relative_key_path(&path)?;
+  }
+  Ok(path)
+}
+
+/// The key file of a Disk key created without a `path`: `<name>.ec`
+/// in the key directory, which takes a name that is a single path
+/// component (400 otherwise: pass a `path`).
+fn disk_key_path_for(name: &str) -> mogh_error::Result<String> {
+  if name == "." || name == ".." || name.contains(['/', '\0']) {
+    return Err(
+      anyhow!(
+        "A Disk key without 'path' names its key file after the key, \
+        '<name>.ec' in the key directory, so the name must be a \
+        single path component: not '.' or '..', and without '/' or \
+        NUL characters. Pass a 'path' for a key named {name:?}"
+      )
+      .status_code(StatusCode::BAD_REQUEST),
+    );
+  }
+  Ok(format!("{name}.ec"))
+}
+
+/// A relative `path` stays inside the key directory: no `..`
+/// component, and no NUL (400).
+fn ensure_relative_key_path(path: &str) -> mogh_error::Result<()> {
+  if path.contains('\0')
+    || Path::new(path)
+      .components()
+      .any(|component| matches!(component, Component::ParentDir))
+  {
+    return Err(
+      anyhow!(
+        "A relative 'path' names a key file inside the key directory, \
+        so it cannot hold '..' or NUL: {path:?}. An absolute path \
+        names any file on the Core host, which takes a super admin"
+      )
+      .status_code(StatusCode::BAD_REQUEST),
+    );
+  }
+  Ok(())
+}
+
+/// No two Disk keys share a key file, archived ones included: a key
+/// named after an archived one would otherwise adopt its file, and
+/// be that key under a new name. 409 naming the key whose stored
+/// path points at the same file as `path`, `except` the key being
+/// updated, which may send its own path again, however spelled.
+async fn ensure_key_file_unused(
+  path: &str,
+  except: Option<&EncryptionKeyId>,
+) -> mogh_error::Result<()> {
+  let file = resolve_key_path(path);
+  for key in
+    query::encryption_key::list_disk_encryption_keys().await?
+  {
+    if except.is_some_and(|id| id.0 == key.id.0) {
+      continue;
+    }
+    let Some(stored) = key.path.as_deref() else {
+      continue;
+    };
+    if resolve_key_path(stored) == file {
+      let archived = if key.archived.is_some() {
+        ", archived"
+      } else {
+        ""
+      };
+      return Err(
+        anyhow!(
+          "The key file {} belongs to the encryption key \
+          '{}'{archived}: no two keys share a key file. Restore that \
+          key instead, or pass another 'path'",
+          file.display(),
+          key.name
+        )
+        .status_code(StatusCode::CONFLICT),
+      );
+    }
+  }
+  Ok(())
+}
+
 /// Whether the Disk key file at `path` holds the key's material.
 /// It must parse, and the record's verification blob must decrypt
 /// with it. The check [CreateEncryptionKey] runs against an
 /// existing key file, reused when a key is pointed at another one.
 async fn verify_key_file(
-  path: &str,
+  path: &Path,
   encryption_key: &EncryptionKeyRecord,
 ) -> mogh_error::Result<()> {
   let key = read_key_file(path)
@@ -695,26 +800,31 @@ impl Resolve<WriteArgs> for UpdateEncryptionKey {
       );
     }
     self.path = trimmed(self.path);
-    if let Some(path) = self.path.as_deref() {
+    if let Some(path) = self.path.take() {
       if !matches!(encryption_key.kind, EncryptionKeyKind::Disk) {
         return Err(
           anyhow!("'path' can only be updated on 'Disk' kind keys")
             .status_code(StatusCode::BAD_REQUEST),
         );
       }
-      // Before the file is read (see CreateEncryptionKey).
-      ensure_host_path_allowed(
+      // Before the file is read (see CreateEncryptionKey): a new
+      // absolute path is a super admin's, a relative one stays in
+      // the key directory.
+      let path = disk_key_path(
         client,
-        "path",
+        &encryption_key.name,
         Some(path),
         encryption_key.path.as_deref(),
       )?;
+      ensure_key_file_unused(&path, Some(&encryption_key.id)).await?;
       // The loaded key keeps serving from memory, so a typo here
       // would only surface at the next restart (or
       // UninitializeEncryptionKey), as a key that no longer
       // loads and data that reads as uninitialized. Verify the
       // new file the way create verifies an existing one.
-      verify_key_file(path, &encryption_key).await?;
+      verify_key_file(&resolve_key_path(&path), &encryption_key)
+        .await?;
+      self.path = Some(path);
     }
     if let Some(target) = &self.provider {
       let current = encryption_key
@@ -1282,5 +1392,43 @@ impl Resolve<WriteArgs> for BatchRestoreEncryptionKeys {
     let mut restored = encryption_key_entities(restored).await?;
     in_request_order(&mut restored, &self.ids, |key| &key.id);
     Ok(restored)
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  /// A Disk key without a path is named after the key, which then
+  /// has to be a single path component.
+  #[test]
+  fn key_file_named_after_the_key() {
+    assert_eq!(disk_key_path_for("prod").unwrap(), "prod.ec");
+    assert_eq!(
+      disk_key_path_for("Staging DB").unwrap(),
+      "Staging DB.ec"
+    );
+    for name in [".", "..", "a/b", "/abs", "nul\0"] {
+      let err = disk_key_path_for(name).unwrap_err();
+      assert_eq!(err.status, StatusCode::BAD_REQUEST, "{name:?}");
+      assert!(
+        format!("{:#}", err.error).contains("Pass a 'path'"),
+        "{:#}",
+        err.error
+      );
+    }
+  }
+
+  /// A relative path stays inside the key directory.
+  #[test]
+  fn relative_key_file_paths_stay_in_the_directory() {
+    for path in ["prod.ec", "team/prod.ec", "./prod.ec", "a/./b.ec"] {
+      ensure_relative_key_path(path).unwrap();
+    }
+    for path in ["../prod.ec", "team/../../x.ec", "a/..", "nul\0.ec"]
+    {
+      let err = ensure_relative_key_path(path).unwrap_err();
+      assert_eq!(err.status, StatusCode::BAD_REQUEST, "{path:?}");
+    }
   }
 }

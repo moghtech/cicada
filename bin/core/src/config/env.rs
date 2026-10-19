@@ -310,10 +310,10 @@ mod tests {
     "CICADA_SSL_ENABLED" = "true" => |c| c.ssl_enabled;
     "CICADA_SSL_KEY_FILE" = "/env/ssl/key.pem" => |c| c.ssl_key_file == "/env/ssl/key.pem";
     "CICADA_SSL_CERT_FILE" = "/env/ssl/cert.pem" => |c| c.ssl_cert_file == "/env/ssl/cert.pem";
-    "CICADA_REPO_CACHE_PATH" = "/env/repo-cache" => |c| c.repo_cache_path == "/env/repo-cache";
-    "CICADA_FIRST_KEY_PATH" = "/env/keys/local.ec" => |c| c.first_key_path == "/env/keys/local.ec";
+    "CICADA_REPO_CACHE_DIRECTORY" = "/env/repo-cache" => |c| c.repo_cache_directory == "/env/repo-cache";
+    "CICADA_KEY_DIRECTORY" = "/env/keys" => |c| c.key_directory == "/env/keys";
     "CICADA_SKIP_FIRST_KEY_CREATION" = "true" => |c| c.skip_first_key_creation;
-    "CICADA_UI_PATH" = "/env/ui" => |c| c.ui_path == "/env/ui";
+    "CICADA_UI_DIRECTORY" = "/env/ui" => |c| c.ui_directory == "/env/ui";
     "CICADA_UI_INDEX_FORCE_NO_CACHE" = "true" => |c| c.ui_index_force_no_cache;
   };
 

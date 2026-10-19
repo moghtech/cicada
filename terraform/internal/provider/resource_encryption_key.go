@@ -250,12 +250,16 @@ func (r *encryptionKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 				Validators:    []validator.String{masterKey{}},
 			},
 			"path": schema.StringAttribute{
-				MarkdownDescription: "`Disk` kind (required): path to the base64 encoded key file " +
-					"on the Cicada Core host's local disk. If the file exists the key is loaded from it, " +
-					"otherwise the key is written to it. Setting or changing it needs a **super-admin** key " +
-					"(Core reads the file); the provider only sends it when it changes, so other updates " +
-					"of the key work with an admin key. It cannot be removed from an existing key (refused " +
-					"at plan time: Cicada keeps the stored path). Refused at plan time on `Memory` and " +
+				MarkdownDescription: "`Disk` kind: the base64 encoded key file. Omitted, Core names it after " +
+					"the key, `<name>.ec` in its key directory (`key_directory`, `/config/keys` by default), " +
+					"and the provider reads the stored path back. A relative path names a file inside the key " +
+					"directory, which any admin key may set. An absolute path names any file on the Cicada Core " +
+					"host, which needs a **super-admin** key to set or change (Core reads the file). If the file " +
+					"exists the key is loaded from it, which needs a super-admin key too (the create returns " +
+					"that key's material), otherwise the key is written to it. No two keys share a file, " +
+					"archived keys included (409). The provider only sends it when it changes, so other updates " +
+					"of the key work with an admin key, and removed from the configuration the stored path is " +
+					"kept. Refused at plan time on `Memory` and " +
 					"`Database` keys. `External` kind: the key's location in the " +
 					"`key_provider`'s KMS, required on a `Vault` provider and refused on " +
 					"`OvhKms` / `Barbican` / `Cicada` (which have no location to name). `Vault` provider: the KV v2 location " +
@@ -268,8 +272,12 @@ func (r *encryptionKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 					"of an `External` key is fixed at creation and never read back from the API: changing " +
 					"it replaces the key.",
 				Optional:   true,
+				Computed:   true,
 				Validators: []validator.String{noSurroundingSpace},
 				PlanModifiers: []planmodifier.String{
+					// The computed path first: RequiresReplaceIf compares
+					// the planned value against state.
+					diskKeyPath{},
 					stringplanmodifier.RequiresReplaceIf(
 						func(ctx context.Context, req planmodifier.StringRequest, res *stringplanmodifier.RequiresReplaceIfFuncResponse) {
 							var kind types.String
@@ -443,25 +451,55 @@ func memoryKeyWithoutMaterial(kind, key types.String) bool {
 	return kind.ValueString() == "Memory" && !key.IsUnknown() && strings.TrimSpace(key.ValueString()) == ""
 }
 
+// diskKeyPath plans `path` where the configuration leaves it out.
+// Only a `Disk` key has a computed path: created without one, Core
+// names the file `<name>.ec` in its key directory, read back after the
+// create (unknown in the plan). An existing key of any kind keeps its
+// stored path (the state value, as UseStateForUnknown would: Core keeps
+// it when a request leaves it out). A `Memory`, `Database` or `External`
+// key created without a path plans null, never "known after apply":
+// Core returns none for the first two, and an `External` key's location
+// is never read back. The kind is read from the configuration, since
+// the inferred `kind` of an `External` key may not be planned yet; an
+// unknown kind leaves the path unknown.
+type diskKeyPath struct{}
+
+func (diskKeyPath) Description(context.Context) string {
+	return "Names a Disk key's file after the key when path is omitted, and keeps the stored path otherwise."
+}
+
+func (diskKeyPath) MarkdownDescription(context.Context) string {
+	return "Names a `Disk` key's file after the key (`<name>.ec` in Core's key directory) when `path` is omitted, and keeps the stored path otherwise."
+}
+
+func (diskKeyPath) PlanModifyString(ctx context.Context, req planmodifier.StringRequest, res *planmodifier.StringResponse) {
+	if !req.ConfigValue.IsNull() {
+		return
+	}
+	if !req.State.Raw.IsNull() {
+		res.PlanValue = req.StateValue
+		return
+	}
+	var kind types.String
+	res.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("kind"), &kind)...)
+	if res.Diagnostics.HasError() || kind.IsUnknown() {
+		return
+	}
+	if kind.ValueString() != "Disk" {
+		res.PlanValue = types.StringNull()
+	}
+}
+
 // keyPathProblem is why Cicada cannot apply the planned `path` of a key
-// of kind (a summary and a detail), or "": a `Disk` key loads its key
-// file from it, and only `Disk` and `External` keys have one. Core
-// keeps the stored path of a request leaving it out, so a `Disk` key's
-// path removed from the configuration cannot apply either: the key
-// would read back with the stored path, contradicting the planned null
-// ("Provider produced inconsistent result after apply"). An unknown
-// kind or path is checked once known.
+// of kind (a summary and a detail), or "": only `Disk` (the key file)
+// and `External` (the location on the provider's KMS) keys have one. A
+// `Disk` key needs none (Core names the file after the key, see
+// diskKeyPath). An unknown kind or path is checked once known.
 func keyPathProblem(kind, keyPath types.String) (string, string) {
 	if kind.IsUnknown() || keyPath.IsUnknown() {
 		return "", ""
 	}
-	switch k := kind.ValueString(); {
-	case k == "Disk" && keyPath.IsNull():
-		return "Path is required for Disk encryption keys",
-			"`Disk` keys load their key from a file on the Cicada Core host at `path`. Cicada keeps the stored " +
-				"path when a request leaves it out, so it cannot be removed from an existing key either: set " +
-				"`path` to the key file."
-	case k != "Disk" && !isExternalKeyKind(k) && !keyPath.IsNull():
+	if k := kind.ValueString(); k != "Disk" && !isExternalKeyKind(k) && !keyPath.IsNull() {
 		return "Path is only valid for Disk and External encryption keys",
 			"Only `Disk` (key file) and `External` (location in the key provider's KMS) keys use `path`."
 	}
@@ -677,18 +715,16 @@ func (r *encryptionKeyResource) Update(ctx context.Context, req resource.UpdateR
 	}
 	kind := plan.Kind.ValueString()
 	// `path` can only be sent for Disk kind keys, and only goes out
-	// when it changes: setting or changing a key file path takes a
-	// super admin (Core reads the file), which an unrelated update
-	// should not, and Core verifies the file again whenever it is
-	// sent. Absent (or null), Core keeps it, so a Disk key's path
-	// cannot be removed: ModifyPlan refuses that plan (at apply too,
-	// once a path unknown at plan time is known), and this refuses it
-	// again before anything is sent.
+	// when it changes: setting or changing an absolute key file path
+	// takes a super admin (Core reads the file), which an unrelated
+	// update should not, and Core verifies the file again whenever it
+	// is sent. Absent (or null), Core keeps it, as the plan does
+	// (diskKeyPath), so nothing is sent then either.
 	if summary, detail := keyPathProblem(plan.Kind, plan.Path); summary != "" {
 		res.Diagnostics.AddAttributeError(path.Root("path"), summary, detail)
 		return
 	}
-	if kind == "Disk" && !plan.Path.Equal(state.Path) {
+	if kind == "Disk" && !plan.Path.IsNull() && !plan.Path.Equal(state.Path) {
 		body["path"] = optString(plan.Path)
 	}
 	// `provider` can only be sent for External kind keys (and only

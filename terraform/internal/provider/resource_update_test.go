@@ -1075,9 +1075,9 @@ func encryptionKeyValue(kind string) encryptionKeyModel {
 
 // TestEncryptionKeyUpdateBody checks `path` only goes out for Disk
 // keys and only when it changes (a Disk key's path dropped from the
-// plan is refused before anything is sent: Core would keep the stored
-// one), `provider` only for External ones, and `app` / `kms` only when
-// they change (changing any of them needs a super admin).
+// plan is not sent: Core keeps the stored one, as the plan does),
+// `provider` only for External ones, and `app` / `kms` only when they
+// change (changing any of them needs a super admin).
 func TestEncryptionKeyUpdateBody(t *testing.T) {
 	fake, c := newFakeCore(t, map[string]fakeHandler{
 		"/write/UpdateEncryptionKey": respond(client.EncryptionKey{Id: "enckey_1", Name: "main", Kind: "Database", Cipher: "XChaCha20Poly1305", CreatedAt: testTime, UpdatedAt: testTime}),
@@ -1109,7 +1109,7 @@ func TestEncryptionKeyUpdateBody(t *testing.T) {
 		{"database", encryptionKeyValue("Database"), encryptionKeyValue("Database"), "cipher,default,id,name"},
 		{"disk", disk, disk, "cipher,default,id,name"},
 		{"disk file moved", disk, diskMoved, "cipher,default,id,name,path"},
-		{"disk path removed (refused)", disk, diskPathRemoved, ""},
+		{"disk path removed (kept)", disk, diskPathRemoved, "cipher,default,id,name"},
 		{"external", external, external, "cipher,default,id,name,provider"},
 		{"external provider dropped (refused)", external, externalProviderDropped, ""},
 		{"provider on a database key (refused)", encryptionKeyValue("Database"), databaseOnProvider, ""},

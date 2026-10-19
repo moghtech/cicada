@@ -145,10 +145,10 @@ impl Core {
         ("127.0.0.1", None, Vec::new())
       };
     let config = format!(
-      "host = {address:?}\nextra_hosts = {extra_hosts:?}\nbind_ip = {bind_ip:?}\nport = {}\nlocal_auth = true\ninit_admin_username = {ADMIN_USERNAME:?}\ninit_admin_password = {ADMIN_PASSWORD:?}\ndatabase.uri = {:?}\nfirst_key_path = {:?}\nrepo_cache_path = {:?}\nui_path = {:?}\nlogging.ansi = false\n{}",
+      "host = {address:?}\nextra_hosts = {extra_hosts:?}\nbind_ip = {bind_ip:?}\nport = {}\nlocal_auth = true\ninit_admin_username = {ADMIN_USERNAME:?}\ninit_admin_password = {ADMIN_PASSWORD:?}\ndatabase.uri = {:?}\nkey_directory = {:?}\nrepo_cache_directory = {:?}\nui_directory = {:?}\nlogging.ansi = false\n{}",
       options.port,
       database_url_for(&database)?,
-      scratch.join("keys/local.ec").display().to_string(),
+      scratch.join("keys").display().to_string(),
       scratch.join("repo-cache").display().to_string(),
       scratch.join("ui").display().to_string(),
       options.config_tail,

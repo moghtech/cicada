@@ -39,8 +39,8 @@ pub use keys::{
   LoadedKey, adopt_existing_key, convert_encryption_key,
   encryption_key_entities, encryption_key_entity, encryption_keys,
   initialize_encryption_keys, is_not_initialized, new_verification,
-  read_key_file, read_or_create_key_file, set_self_loading,
-  usable_encryption_key, verify_master_key,
+  read_key_file, read_or_create_key_file, resolve_key_path,
+  set_self_loading, usable_encryption_key, verify_master_key,
 };
 pub(crate) use rotation::move_provider_credential;
 #[cfg(test)]

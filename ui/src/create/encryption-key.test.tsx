@@ -145,17 +145,39 @@ describe("CreateEncryptionKey pre-existing key", () => {
 });
 
 describe("CreateEncryptionKey Disk keys", () => {
-  it("keeps a restored Disk key draft from a plain admin", async () => {
+  it("keeps absolute paths to super admins, and takes the rest", async () => {
+    mocks.write.mockResolvedValue({ id: "k1", name: "disk-key", key: "m" });
     restoreDiskDraft();
     await openForm();
-    expect(
-      await screen.findByText(/^Only a super admin can set a Disk key's file/),
-    ).toBeInTheDocument();
-    expect(screen.queryByLabelText(/Key File Path/)).not.toBeInTheDocument();
+    // The restored draft names an absolute path on the Core host.
+    const path = await screen.findByLabelText(/Key File Path/);
+    expect(path).toBeEnabled();
     expect(submit()).toBeDisabled();
+    fireEvent.submit(submit().closest("form")!);
+    expect(
+      await screen.findByText(/^Only a super admin can set an absolute path/),
+    ).toBeVisible();
+    expect(mocks.write).not.toHaveBeenCalled();
+    // A file in the key directory is any admin's.
+    fireEvent.change(path, { target: { value: "team/disk.ec" } });
+    await waitFor(() => expect(submit()).toBeEnabled());
+    // And so is none: Core names the file after the key.
+    fireEvent.change(path, { target: { value: "" } });
+    await waitFor(() => expect(submit()).toBeEnabled());
+    fireEvent.click(submit());
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith(
+        "CreateEncryptionKey",
+        expect.objectContaining({
+          name: "disk-key",
+          kind: Types.EncryptionKeyKind.Disk,
+        }),
+      ),
+    );
+    expect(mocks.write.mock.calls[0][1]).not.toHaveProperty("path");
   });
 
-  it("lets a super admin create a Disk key", async () => {
+  it("lets a super admin name an absolute path", async () => {
     mocks.superAdmin.value = true;
     restoreDiskDraft();
     await openForm();
@@ -163,7 +185,7 @@ describe("CreateEncryptionKey Disk keys", () => {
       expect(screen.getByLabelText(/Key File Path/)).toBeEnabled(),
     );
     expect(
-      screen.queryByText(/^Only a super admin can set a Disk key's file/),
+      screen.queryByText(/^Only a super admin can set an absolute path/),
     ).not.toBeInTheDocument();
     expect(submit()).toBeEnabled();
   });

@@ -26,23 +26,23 @@ pub(super) async fn first_key_suite() {
     "cicada-test-first-key-{}",
     crate::db::sql::new_id()
   ));
-  // The key file's directory is created on the way (a configured
-  // path outside the keys volume).
-  let path = dir.join("keys").join("local.ec");
-  let path = path.to_string_lossy().to_string();
+  // The key directory is created on the way.
+  let key_directory = dir.join("keys");
+  let path = key_directory.join("Local.ec");
 
-  // An empty install: the key is created, Disk at the path, with
-  // both flags, loaded, and its file holds its material.
+  // An empty install: the key is created, Disk at `Local.ec` in
+  // the key directory (stored relative to it), with both flags,
+  // loaded, and its file holds its material.
   assert!(
     !query::encryption_key::any_encryption_key().await.unwrap()
   );
-  let created = create_first_key(&path)
+  let created = create_first_key(&key_directory)
     .await
     .unwrap()
     .expect("a new install gets its first key");
   assert_eq!(created.name, FIRST_KEY_NAME);
   assert_eq!(created.kind, EncryptionKeyKind::Disk);
-  assert_eq!(created.path.as_deref(), Some(path.as_str()));
+  assert_eq!(created.path.as_deref(), Some("Local.ec"));
   assert!(created.default, "holds the default flag");
   assert!(created.app, "holds the app flag");
   assert!(!created.kms);
@@ -115,7 +115,7 @@ pub(super) async fn first_key_suite() {
   // With a key in place (this one, or any other, archived
   // included), nothing is created again.
   assert!(
-    create_first_key(&path).await.unwrap().is_none(),
+    create_first_key(&key_directory).await.unwrap().is_none(),
     "an install with a key gets no second first key"
   );
   query::encryption_key::delete_encryption_key(created.id.0.clone())
@@ -125,7 +125,7 @@ pub(super) async fn first_key_suite() {
     query::encryption_key::any_encryption_key().await.unwrap(),
     "an archived key counts"
   );
-  assert!(create_first_key(&path).await.unwrap().is_none());
+  assert!(create_first_key(&key_directory).await.unwrap().is_none());
 
   // The key gone for good (a wiped database) with its file left on
   // the volume: the file is the source of truth, and the new key
@@ -137,7 +137,7 @@ pub(super) async fn first_key_suite() {
   assert!(
     !query::encryption_key::any_encryption_key().await.unwrap()
   );
-  let adopted = create_first_key(&path)
+  let adopted = create_first_key(&key_directory)
     .await
     .unwrap()
     .expect("created again from the file");
@@ -168,19 +168,17 @@ pub(super) async fn first_key_suite() {
   }
   encryption_keys().remove(&adopted.id.0);
   std::fs::write(&path, "not a key").unwrap();
-  let err = create_first_key(&path).await.unwrap_err();
+  let err = create_first_key(&key_directory).await.unwrap_err();
   assert_eq!(err.status, StatusCode::BAD_REQUEST, "{:#}", err.error);
   assert!(
     !query::encryption_key::any_encryption_key().await.unwrap(),
     "a refused create leaves no key behind"
   );
-  // An unwritable path is an error too, with no key behind it.
+  // An unwritable key directory (a file) is an error too, with no
+  // key behind it.
   std::fs::remove_file(&path).unwrap();
   std::fs::write(dir.join("file"), "").unwrap();
-  let under_a_file = dir.join("file").join("local.ec");
-  let err = create_first_key(&under_a_file.to_string_lossy())
-    .await
-    .unwrap_err();
+  let err = create_first_key(&dir.join("file")).await.unwrap_err();
   assert_ne!(err.status, StatusCode::BAD_REQUEST, "{:#}", err.error);
   assert!(
     !query::encryption_key::any_encryption_key().await.unwrap()

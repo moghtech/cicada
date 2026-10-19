@@ -3,12 +3,12 @@
 //! enrolled and no login provider's client secret kept (which
 //! further takes a chosen app key). So Core creates one at startup
 //! when the install has none (archived ones included): a Disk key
-//! named `Local`, its file at the config's `first_key_path`
-//! (`/config/keys/local.ec` by default, on the `keys` volume, which
-//! backups must keep: the file is the key's only copy), holding the
-//! default and app flags. It is a regular key afterwards: rename
-//! it, move the flags, rotate off it, archive it.
-//! `skip_first_key_creation` opts out.
+//! named `Local`, its file `Local.ec` in the config's
+//! `key_directory` (`/config/keys` by default, the `keys` volume,
+//! which backups must keep: the file is the key's only copy),
+//! holding the default and app flags. It is a regular key
+//! afterwards: rename it, move the flags, rotate off it, archive
+//! it. `skip_first_key_creation` opts out.
 //!
 //! The key file is the source of truth, as for every Disk key: a
 //! database wiped while the volume survived gets the key back with
@@ -18,6 +18,8 @@
 //! Nothing here fails the startup: an install Core could not give
 //! a key is in the state every install was in before, with the
 //! reason in the log.
+
+use std::path::Path;
 
 use cicada_client::entities::{
   encryption_key::{
@@ -46,6 +48,13 @@ use super::keys::{
 /// The name of the key Core creates for a new install.
 pub const FIRST_KEY_NAME: &str = "Local";
 
+/// The first key's file name, `Local.ec`: its stored path, relative
+/// to the key directory like that of any Disk key created without
+/// a path.
+pub fn first_key_file() -> String {
+  format!("{FIRST_KEY_NAME}.ec")
+}
+
 /// The audit method the creation is recorded under, by the
 /// `System` actor.
 const METHOD: &str = "CreateFirstEncryptionKey";
@@ -58,17 +67,19 @@ pub async fn create_first_key_on_startup() {
   if config.skip_first_key_creation {
     return;
   }
-  match create_first_key(&config.first_key_path).await {
+  let key_directory = Path::new(&config.key_directory);
+  match create_first_key(key_directory).await {
     Ok(Some(key)) => info!(
       "Created the first encryption key '{}' (Disk, default + app) \
       with its key file at {}",
-      key.name, config.first_key_path
+      key.name,
+      key_directory.join(first_key_file()).display()
     ),
     Ok(None) => {}
     Err(e) => warn!(
       "Failed to create the first encryption key: this install has \
       no encryption key until an admin creates one. Point \
-      'first_key_path' (CICADA_FIRST_KEY_PATH) at a writable path, \
+      'key_directory' (CICADA_KEY_DIRECTORY) at a writable directory, \
       or set 'skip_first_key_creation' (CICADA_SKIP_FIRST_KEY_CREATION) \
       to turn this off | {:#}",
       e.error
@@ -77,8 +88,9 @@ pub async fn create_first_key_on_startup() {
 }
 
 /// Creates the first encryption key (a Disk key named
-/// [FIRST_KEY_NAME] with its file at `path`, default + app) when
-/// no encryption key exists at all, archived ones included. `None`
+/// [FIRST_KEY_NAME] with its file [first_key_file] in
+/// `key_directory`, default + app) when no encryption key exists at
+/// all, archived ones included. `None`
 /// when one does, or when another Core created one in between.
 /// The created key is loaded, and its creation recorded against
 /// the `System` actor.
@@ -88,19 +100,21 @@ pub async fn create_first_key_on_startup() {
 /// front only spares the key file work when keys exist, the usual
 /// start.
 pub async fn create_first_key(
-  path: &str,
+  key_directory: &Path,
 ) -> mogh_error::Result<Option<EncryptionKeyRecord>> {
   if query::encryption_key::any_encryption_key().await? {
     return Ok(None);
   }
-  // The key file's directory, when it is not there yet (a path
-  // outside the `keys` volume), is created (and synced) with the
-  // file.
+  let file = first_key_file();
+  let path = key_directory.join(&file);
+  // The key directory, when it is not there yet, is created (and
+  // synced) with the file.
   let KeyFile {
     key,
     encoded: _,
     created: file_created,
-  } = read_or_create_key_file(path, Key::generate(), false).await?;
+  } = read_or_create_key_file(&path, Key::generate(), false, true)
+    .await?;
   let cipher = EncryptionKeyCipher::default();
   let (
     verification,
@@ -116,7 +130,7 @@ pub async fn create_first_key(
         kind: EncryptionKeyKind::Disk,
         cipher,
         key: None,
-        path: Some(String::from(path)),
+        path: Some(file),
         provider: None,
         key_id: None,
         verification,
@@ -137,8 +151,9 @@ pub async fn create_first_key(
     let not_first = |why: &dyn std::fmt::Display| {
       let orphan = if file_created {
         format!(
-          ": the key file written at {path} is in use only if \
-          the other Core adopted it from a shared volume"
+          ": the key file written at {} is in use only if \
+          the other Core adopted it from a shared volume",
+          path.display()
         )
       } else {
         String::new()
