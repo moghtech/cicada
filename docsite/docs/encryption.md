@@ -1,6 +1,6 @@
 # Encryption Keys
 
-All secret values and file contents are stored in the database **encrypted at rest**, using envelope encryption with XChaCha20-Poly1305 or AES-256-GCM. Every secret, file and checkpoint gets its own data key, wrapped by a named **encryption key**. Admins manage keys in the UI or over the API. You can run everything under one key, or point different filesystems and environments at different keys. For example, a separate key for `prod` that only production operators initialize.
+All secret values and file contents are stored in the database **encrypted at rest**, using envelope encryption with **XChaCha20-Poly1305** or **AES-256-GCM**. Every secret, file and checkpoint gets its own data key, wrapped by a named **encryption key**. Admins manage keys in the UI, over the API, or with Terraform. You can encrypt everything under one key, or point different filesystems and environments at different keys. For example, a separate key for `prod` that only production operators initialize.
 
 ```mermaid
 flowchart LR
@@ -10,6 +10,10 @@ flowchart LR
   MK["Encryption key"] -->|wraps| DK["Data key"]
   DK -->|encrypts| Items["Secrets / files / checkpoints"]
 ```
+
+:::info
+The ciphertext in the database and the encryption key material are only useful together. Database contents cannot be read without the key. The key reveals nothing without the database contents. Any attacker needs both in order to gain access to the encrypted contents. Storing the two seperately (different hosts, providers, access rules) should be preferred, so a single breach only compromises one of the two and does not reveal the encrypted contents.
+:::
 
 ## Key flags
 
@@ -31,7 +35,7 @@ The kind determines the source of the encryption key.
 
 ## The first key
 
-By default, Core creates a [disk key](#disk-keys) named **Local** on its first start against an empty database. This key is given both the _Default_ and the _App Key_ flags, with its key file generated at `first_key_path`. An existing file at the path is used in place, as for any Disk key. The default path is `/config/keys/local.ec`, so it is stored under the `/config/keys` mount. The first key creation can be skipped with `skip_first_key_creation = true`.
+By default, Core creates a [disk key](#disk-keys) named **Local** on its first start against an empty database. This key is given both the _Default_ and the _App Key_ [flags](#key-flags), with its key file generated at `first_key_path`. An existing file at the path is used in place, as it is for any Disk key. The default path is `/config/keys/local.ec`, so it is stored under the `/config/keys` mount. The first key creation can be skipped with `skip_first_key_creation = true`.
 
 ```toml title="core.config.toml"
 ## The path to the first key's file.
@@ -45,25 +49,23 @@ skip_first_key_creation = false # CICADA_SKIP_FIRST_KEY_CREATION
 
 ## Memory keys
 
-Cicada either generates the 32-byte key material or accepts an existing one you supply. Core keeps it in memory only, and returns it **once** in the creation response. Store it in a password manager, a KMS, or a hardware token, since **it cannot be retrieved again**. After every Cicada restart, an admin has to **initialize the key** by providing the key material through the UI or an API call.
+Cicada either generates the 32-byte key material or accepts existing material you supply. Core returns the material **once** in the creation response and stores it in its process memory only. Make sure to store it yourself in a password manager, KMS, or hardware token, since **it cannot be retrieved again**. After every Cicada restart, an admin has to **initialize the key** by providing the key material through the UI or an API call.
 
-- **Before it is initialized**, data bound to it cannot be read or written. Devices mounting affected filesystems cannot receive contents.
-- The key material submitted during initialization is verified against an encrypted blob stored during key creation.
-- An admin can also **uninitialize** a key (`UninitializeEncryptionKey`), which drops it from Core's memory without a restart.
+- **Before it is initialized**, data bound to it cannot be read or written. Devices reading affected environments or filesystems fail to receive contents.
+- The key material submitted during initialization is verified against an encrypted blob stored during key creation. Invalid key material will fail to initialize.
+- An admin can also **uninitialize** a key (`UninitializeEncryptionKey`), which drops it from Core's memory without a restart. Data encrypted with the key is no longer readable, just as after a restart.
 
-:::warning
-Anyone with database access sees only ciphertext, and a stolen database backup is useless without the Memory key material. The flip side is that **if you lose the key material itself, the data it protects is gone.** Treat the create-response key like the root secret it is, and factor it into your [backup story](./setup/backup.md).
-:::
+
 
 ## Disk keys
 
-Disk keys point at a base64url-encoded key file (padding optional) on the **Core host's local disk**, at a path you choose. An existing file is used as is. Otherwise Cicada generates a key (or takes one you supply) and writes it there, readable only by the Core process user.
+Disk keys point at a base64url-encoded key file on the **Core host's local disk**. An existing file is used as is. Otherwise Cicada generates a key (or takes one you supply) and writes it there, readable only by the Core process user.
 
 ```hcl
 resource "cicada_encryption_key" "bootstrap" {
   name = "bootstrap"
   kind = "Disk"
-  path = "/var/lib/cicada/bootstrap.key" # a file on the Core host: super admin
+  path = "/config/keys/cicada/bootstrap.key" # a file on the Core host: super admin
   # Required for rotation: the replacement is created and every
   # reference re-pointed before the old key is deleted.
   lifecycle { create_before_destroy = true }
