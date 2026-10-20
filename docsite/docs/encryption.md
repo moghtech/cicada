@@ -97,7 +97,7 @@ resource "cicada_encryption_key" "bootstrap" {
   # Path is optional, it is inferred from the name: '<name>.ec'.
   # It is relative to the configured key_directory (/config/keys).
   # This key is stored at /config/keys/bootstrap.ec.
-  path = "bootstrap.ec"
+  path = "bootstrap.ec" # Defaults to '<name>.ec'
 
   # Required for rotation: the replacement is created and every
   # reference re-pointed before the old key is deleted.
@@ -124,6 +124,13 @@ Database keys are an **unsafe development convenience, not for production**. The
 **External** keys are loaded from **outside Cicada**. Each one lives on a [provider](./providers.md), the connection to an external KMS or secret store, configured once with its endpoint and credential. The key's `provider` names it, and a provider whose kind serves no encryption keys is refused with `400`. One provider may serve any number of encryption keys, next to the secrets and filesystems its kind serves.
 
 The provider's credential is stored encrypted under a **bootstrap key**, read from a file on the Core host, or replaced by a workload identity. The bootstrap key is the default key unless `encryption_key` names another, and its kind sets the posture of every key on the provider. A `Memory` bootstrap key keeps them unloadable after a restart until it is initialized, a `Disk` one loads them automatically, and an `External` one chains providers. See [Credentials](./providers.md#credentials) and [Bootstrap keys and chains](./providers.md#bootstrap-keys-and-chains).
+
+### For all keys
+
+- **Save the key creation response as a backup.** The response of `CreateEncryptionKey` carries the raw 32-byte master key, base64url encoded, in its `key` field. This is the only time Cicada hands it out. It is your disaster-recovery backup for the day the provider, or your access to it, goes away. Terraform keeps it in the state as the sensitive `generated_key` when the `cicada_encryption_key` sets `keep_generated_key = true`.
+- **One provider round trip per key**. Keys are loaded into memory at startup. A key that fails to load shows _Uninitialized_ and retries on first use.
+- **Initialize** takes the backed up key when the provider is unreachable or gone. Core verifies it against the verification blob first.
+- **Uninitialize** drops the cached key, forcing a fresh load and permission check through the provider on the next use. Revoking the credential's access prevents loading after the next restart or uninitialize. A running Core keeps its cached copy until then.
 
 ### Cicada keys
 
@@ -176,9 +183,8 @@ resource "cicada_encryption_key" "wrapped" {
 #### Additional notes
 
 - The provider acts on the remote as one of that Core's users, see [Remote Cicada identities](./access-control.md#remote-cicada-identities). That user needs a grant to use the remote key with the KMS API through [implied access](./access-control.md#implied-access) or a [policy](./access-control.md#policies).
-- The create response returns the raw key **once**. Save it as a disaster-recovery backup for **Initialize**, following the steps under [OVH KMS keys](#ovh-kms-keys), in case the remote Cicada is not accessible.
+- The create response returns the raw key **once**. Save it as a disaster-recovery backup for **Initialize**, following the steps under [For all keys](#for-all-keys), in case the remote Cicada is not accessible.
 - Every wrap and unwrap lands in the remote's [audit trail](./audit-logs.md) and names the key.
-- Startup loading, _Uninitialized_ handling, Initialize / Uninitialize, archiving and restore behave exactly as for [OVH KMS keys](#ovh-kms-keys).
 
 :::warning
 Deleting the wrapping key on the remote Core, or unsetting its `kms` flag there, makes this key unloadable. Without the backed up create-response key, the data may not be recoverable. Archiving the remote key only pauses wrap and unwrap until it is restored. Archiving or deleting the key here never touches the remote one. Treat the remote key's lifecycle as part of your [backup plan](./setup/backup.md).
@@ -214,8 +220,6 @@ resource "cicada_encryption_key" "vault" {
 
 - Unlike on the other provider kinds, an valid secret which already exists at the specified path will be accepted, similar to [Disk keys](#disk-keys). Otherwise a new secret is created holding the key.
 - Nothing is ever written over. An existing secret without a `key` field, or one whose current version is deleted or destroyed, is refused on creation. Pick another `path`.
-- The create response returns the raw key **once**. Save it as a disaster-recovery backup for **Initialize**, following the steps under [OVH KMS keys](#ovh-kms-keys), in case Vault access is lost.
-- Startup loading, _Uninitialized_ handling, Initialize / Uninitialize, archiving and restore all behave exactly as for [OVH KMS keys](#ovh-kms-keys).
 
 :::warning
 Deleting the KV secret (or the token losing read access to it) makes the key unrecoverable without the backed up create-response key. Archiving or deleting the key in Cicada does not touch the Vault secret, so clean it up in Vault when the key is permanently deleted.
@@ -241,8 +245,6 @@ resource "cicada_encryption_key" "barbican" {
 
 - A Barbican external key needs no configuration beyond the provider. The secret is created in the Key Manager under the key's name, and only its ref is stored.
 - Unlike on OVH KMS, you may supply a pre-existing `key` at creation.
-- The create response returns the raw key **once**. Save it as a disaster-recovery backup for **Initialize**, following the steps under [OVH KMS keys](#ovh-kms-keys), in case Key Manager access is lost.
-- Startup loading, _Uninitialized_ handling, Initialize / Uninitialize, archiving and restore all behave exactly as for [OVH KMS keys](#ovh-kms-keys).
 
 :::warning
 Deleting the secret in the Key Manager (or losing the OpenStack project holding it) makes the key unrecoverable without the backed up create-response key. Archiving or deleting the key in Cicada never touches the Barbican secret, so clean it up in OpenStack when the key is permanently deleted.
@@ -277,12 +279,6 @@ resource "cicada_encryption_key" "ovh" {
 `keep_generated_key` puts the master key in the Terraform state, so [protect it accordingly](https://developer.hashicorp.com/terraform/language/manage-sensitive-data). Without it, a key Terraform creates has no backup.
 :::
 
-#### Additional notes
-
-- **Save the key creation response as a backup.** The response of `CreateEncryptionKey` carries the raw 32-byte master key, base64url encoded, in its `key` field. This is the only time Cicada hands it out. It is your disaster-recovery backup for the day the KMS, or your access to it, goes away. Terraform keeps it in the state as the sensitive `generated_key` when the `cicada_encryption_key` sets `keep_generated_key = true`.
-- **One KMS round trip per key**. Keys are loaded into memory at startup. A key that fails to load shows _Uninitialized_ and retries on first use.
-- **Uninitialize** drops the cached key, forcing a fresh remote KMS unwrap and permission check on the next use. Revoking the credential or service key prevents loading on the next restart or uninitialize. A running Core keeps its cached copy until then.
-
 :::warning
 Deleting or deactivating the service key in the OVHcloud KMS makes the wrapped master key permanently unrecoverable. Every Cicada key wrapped by it dies with it, once the cached copy drops. Treat the KMS service key's lifecycle as part of your [backup plan](./setup/backup.md).
 :::
@@ -291,16 +287,27 @@ Deleting or deactivating the service key in the OVHcloud KMS makes the wrapped m
 
 This is the other side of a [Cicada key](#cicada-keys). Any Cicada instance serves as a KMS for encryption keys holding the **`kms` flag**. Any number of keys can hold the flag.
 
+```hcl
+resource "cicada_encryption_key" "kek" {
+  name = "kek"
+  kind = "Disk"
+  kms  = true  # Must be set to enable the KMS API
+  lifecycle { create_before_destroy = true }
+}
+```
+
+### Curl example
+
 ```bash
-# WrapKey: plaintext is standard base64 decoding to 1 to 512 bytes (key
-# material, not bulk data); context is optional, at most 256 bytes.
+# WrapKey: plaintext is standard base64 decoding to at most 512 bytes.
+# For key material, not bulk data. `context` is optional, at most 256 bytes.
 curl -X POST https://cicada.example.com/read/WrapKey \
   -H "X-Api-Key: $CICADA_API_KEY" -H "X-Api-Secret: $CICADA_API_SECRET" \
   -H "Content-Type: application/json" \
   -d '{ "key": "kek", "plaintext": "<base64 key material>", "context": "core-b/prod" }'
 # => { "blob": "ck1:..." }   an opaque string of at most 8 KiB; the caller keeps it
 
-# UnwrapKey: the same key and the same context, byte for byte.
+# UnwrapKey: The same key and context, byte for byte.
 curl -X POST https://cicada.example.com/read/UnwrapKey \
   -H "X-Api-Key: $CICADA_API_KEY" -H "X-Api-Secret: $CICADA_API_SECRET" \
   -H "Content-Type: application/json" \
@@ -308,7 +315,13 @@ curl -X POST https://cicada.example.com/read/UnwrapKey \
 # => { "plaintext": "<base64 key material>" }
 ```
 
-**The flag opens the key, a grant names who may use it.** A super admin sets the flag on the key. The users who may call the two [read requests](./ecosystem/api.md#other-requests-worth-knowing) against it are the admins, the groups a [policy](./access-control.md#policies) grants the key (`encryption_keys`, or every flagged key with `all_encryption_keys`), and the group named exactly like the key ([implied access](./access-control.md#implied-access)). Everyone else gets a `403`, the same answer as for a key that does not exist. `key` takes the id or the name. Every call is recorded in the [audit trail](./audit-logs.md) against the key, refused ones included, by id or by name exactly as the request referenced it. The plaintext is never stored here. The blob is the caller's to keep, and only the same context unwraps it.
+:::info
+The `plaintext` is never stored by Cicada, nor revealed in any logs.
+:::
+
+### Access control
+
+In addition to being limited to keys with `kms = true`, KMS API access is additionally restricted to users in [groups](./access-control.md) with access to the key, either through a [policy](./access-control.md#policies) or [implied access](./access-control.md#implied-access). Everyone else gets a `403`, the same answer as for a key that does not exist. Every KMS API request (including refusals) is recorded in the [audit trail](./audit-logs.md), naming the user and key. The plaintext is never stored in the database, logs, or otherwise.
 
 ```hcl
 # The remote user of a consuming Core uses the key through its group ...
@@ -326,67 +339,42 @@ resource "cicada_policy" "core_b_kms" {
 ```
 
 :::tip
-Dedicate a key to the purpose. Serving other Cores from the [app key](#app-secrets) or a key your own data rests under ties their fate together. A dedicated key can be archived, rotated or retired on its own terms. As with the other Cicada provider kinds, give each consuming Core a [remote user of its own](./access-control.md#remote-cicada-identities) with an API key or signing key, a [source IP whitelist](./access-control.md#source-ip-whitelists), and a grant on the key alone. One Core can then be rotated or cut off without touching another, and the audit trail says which Core wrapped what.
+Dedicate specific keys to use with the KMS API. Serving other Cicadas from a key which encrypts its own data will couple the key management and operations, while a dedicated key can be archived, rotated, or retired independently.
 :::
 
 ## App secrets
 
-**App secrets** are the secrets a login reads. They are users' TOTP two-factor secrets, the client secrets of [stored login providers](./setup/authentication.mdx#stored-on-the-database), and the Mogh supporter key a super admin sets in the UI or with Terraform (served by the [`/supporter` API](./ecosystem/api.md#supporter)). They are envelope encrypted like everything else, each bound to its user or provider, or in the supporter key's case to its own purpose. Every one of them follows the **app key**, the key with the _App Key_ flag. The app key decides whether anyone can log in with TOTP or a stored provider, so only super admins set or clear it. This is done on the key's page, with `app` on `CreateEncryptionKey` / `UpdateEncryptionKey`, or in Terraform. A new install's [first key](#the-first-key) holds the flag from the start. There is no per-user or per-provider key choice.
+**App secrets** are the client secrets of [stored login providers](./setup/authentication.mdx#stored-on-the-database), users' TOTP two-factor secrets, and the Mogh supporter key. They are stored on the database with envelope encryption, just like files and secrets. Rather than manage each of these resources encryption key individually, they all use the encryption key with the [_App Key_ flag](#key-flags).
 
-| Event                                                                    | Where the secret lands, or what is refused                                                                                                                                                                                                                                                                                                              |
-| ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| A key is chosen as app key (`app: true`)                                 | Every app secret under another key moves onto it, re-encrypting only the wrapped data keys. The key must be loaded, so the move answers `409` while it awaits initialization. Turning the flag off moves nothing.                                                                                                                                       |
-| New TOTP enrollment, client secret or supporter key, app key chosen      | Sealed under the app key.                                                                                                                                                                                                                                                                                                                               |
-| New client secret, no app key                                            | Refused with `409`, so choose an app key first. The fallback below is whatever key an admin marks _Default_ or creates last, and where client secrets rest is a super admin's call.                                                                                                                                                                     |
-| New TOTP secret or supporter key, no app key                             | Falls back to a key that loads by itself at startup (`self_loading` on the key, in `GetEncryptionKey` and `ListEncryptionKeys`). That is the default key if it does, otherwise the most recently created active key that does. Memory keys are skipped. So are External keys whose provider chain ends at a Memory key or runs through an archived one. |
-| No app key and no such fallback (a Memory-only instance)                 | Refused with `400`.                                                                                                                                                                                                                                                                                                                                     |
-| The picked key awaits initialization                                     | Refused with `409`. A new secret never lands on another key than the one picked.                                                                                                                                                                                                                                                                        |
-| The picked key cannot be loaded (a missing key file, an unreachable KMS) | Refused with `503`.                                                                                                                                                                                                                                                                                                                                     |
-| A provider saved with its client secret unchanged                        | The secret stays where it is.                                                                                                                                                                                                                                                                                                                           |
-| A TOTP login while the key holding the secret cannot be loaded           | TOTP codes are refused with `503` and the reason. The user stays enrolled, so the second factor is still required. Everything else about the account keeps working, including logging in with a recovery code.                                                                                                                                          |
-| A startup while the key holding the supporter key cannot be loaded       | The supporter key is ignored with a warning until the next start, so the badge does not show. Core starts anyway.                                                                                                                                                                                                                                       |
+```hcl
+resource "cicada_encryption_key" "app" {
+  name = "app"
+  kind = "Disk"
+  app  = true # Set as the app key
+  lifecycle { create_before_destroy = true }
+}
+```
 
-[Trusted issuers](./setup/authentication.mdx#trusted-issuers) store nothing secret. The recovery codes shown at TOTP enrollment are stored as bcrypt hashes, not encrypted.
-
-:::warning
-The app key can be any kind, Memory included. A **Memory** app key, or an External one whose provider chain ends at a Memory key, is a deliberate trade-off. After every restart, until it is initialized, enrolled users (the admin initializing it included) pass the second factor only with a recovery code, and stored login providers show as disabled. The same happens the moment it is uninitialized. Keep a way in that needs no key, such as a password login without TOTP, an admin's API key, or a login provider from the Core config. The key page warns when the app key does not load by itself after a restart. It also warns before a bulk move carries app secrets onto a key that does not, though the move is allowed.
+:::info
+A new install's [first key](#the-first-key) holds the _App Key_ flag.
 :::
 
-<details>
-<summary>Partial moves and unrotated_app_secrets</summary>
+:::warning
+When using a **Memory** app key, or an External key whose provider chain ends at a Memory key:
 
-- A move that fails part way, for example on a secret whose current key cannot load, leaves the rest on their previous keys. The key keeps the flag.
-- `UpdateEncryptionKey` then returns the error, saying how many moved of how many.
-- `CreateEncryptionKey` still succeeds and only logs a warning, since its response carries the only copy of a new Memory key's material. The record it returns has no count, so read the key back with `GetEncryptionKey`.
-- How many are left shows as `unrotated_app_secrets` on `GetEncryptionKey` and on the app key's page. A nonzero count marks the app key unhealthy.
-- Setting the flag again once the cause is fixed moves the remainder. Use the page's _Finish Move_ button, or `UpdateEncryptionKey` with the key's `id` and `app: true`.
-- [Terraform](./ecosystem/terraform.md) sends `app` only when it changes, so re-applying does not finish a move.
-
-</details>
-
-<details>
-<summary>Guarding keys and who may change them</summary>
-
-- A key's page lists the users and login providers whose secrets it holds (`GetEncryptionKeyUsage`). The key counts as in use while it does. A [bulk move](#rotation) carries them along, onto a key of any kind.
-- A bulk move off the app key takes the _App Key_ flag to the target as well, before any secret moves. App secrets written during the move therefore land on the target.
-- Bulk moving off the app key or off a key holding a login provider's client secret, archiving the app key and uninitializing it are super admin only.
-- A key _guards_ the login providers' client secrets when it is the app key, when a client secret still rests under it (left behind by an app flag change or a move that did not finish), or when either of those loads through it. In the last case it bootstraps the credential of a provider on their load chain.
-- Uninitializing a guarding key and bulk moving off it take a super admin, as moving any key to another provider does. So do changes to a provider a guarding key loads through, except a rename. This covers its connection and credential fields, `UpdateProviderEncryptionKey` and `RotateProviderEnvelopeKey`. A plain admin gets `403`.
-- A bulk move checks again as it writes. A plain admin's move never carries a client secret, nor a TOTP secret off a key that became the app key after the move was checked. Those stay on the source key, everything else moves, and the move answers `403`.
-- Uninitializing the app key disables TOTP (recovery codes still work) and every stored login provider for everyone until the key loads again. A Memory key only does so once initialized.
-
-</details>
+If the key is not initialized (such as after a restart), TOTP codes cannot be checked and stored login providers show as disabled. Make sure there is a way for an admin user to initialize the key, such as a password login with a passkey, an API or signing key, or a login provider in the Core config file instead of the database.
+:::
 
 ## Ciphers
 
-Every key encrypts with one of two AEAD ciphers, chosen per key as `cipher`. It is set at creation, or changed later with `UpdateEncryptionKey`, the key page, or Terraform. Both use the same 32-byte master key, so switching cipher never touches the key material.
+Keys can be configured to encrypt with one of two AEAD ciphers. The cipher for new writes can be changed at any time with `UpdateEncryptionKey`, on the key page, or with [Terraform](./ecosystem/terraform.md#encryption-keys-and-rotation). Both use the same 32-byte master key, so switching cipher never touches the key material.
 
 | `cipher`                      | Notes                                                                                                                                                                                                                                                                                                                  |
 | ----------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `XChaCha20Poly1305` (default) | 192-bit random nonces, fast in software on every CPU.                                                                                                                                                                                                                                                                  |
 | `Aes256Gcm`                   | AES-256-GCM, hardware accelerated where AES-NI is available. Its 96-bit random nonces bound one key to roughly 2^32 encryptions. Every file, secret and checkpoint is one wrap of the master key, so rotate the master key (`RotateEncryptionKey` onto a fresh key) before a single key approaches billions of writes. |
 
-Every ciphertext carries a **format marker** naming the cipher it was produced with (`$aes256gcm$…` before the base64 payload). Decryption follows the marker, not the key's current setting. Changing a key's cipher therefore applies to new writes only, and existing data keeps decrypting as is. The per-item envelope rotations (`RotateNodeEnvelopeKey`, `RotateSecretEnvelopeKey`, `RotateCheckpointEnvelopeKey`) re-encrypt an item's data under the new cipher. Run them for the items whose switch should be complete. The file and secret pages offer the first two as **Rotate Envelope**. The filesystem / environment wide rotations and `RotateEncryptionKey` only rewrap the data keys, under the target key's cipher. The data keeps the cipher it was written with.
+Every ciphertext (encryption file, secret, or credential) carries a **format marker** naming the cipher it was produced with. Decryption follows the marker, not the key's current setting. Changing a key's cipher therefore applies to new writes only, and existing data keeps decrypting as is. The per-item envelope rotations (`RotateNodeEnvelopeKey`, `RotateSecretEnvelopeKey`, `RotateCheckpointEnvelopeKey`) re-encrypt an item's data under the new cipher. Run them for the items whose switch should be complete. The file and secret pages offer the first two as **Rotate Envelope**. The filesystem / environment wide rotations and `RotateEncryptionKey` only rewrap the data keys, under the target key's cipher. The data keeps the cipher it was written with.
 
 ## Bound ciphertexts
 
