@@ -33,19 +33,18 @@ const CHECKED_ON_KIND_CHANGE = [
   "endpoint",
 ] as const;
 
-/** The credential sources of the secret and key providers. */
+/** The credential sources every kind offers. */
 const DATABASE_OR_FILE = ["Database", "File"] as const;
 
 /**
- * The inputs the provider create forms (secret, key and filesystem
- * providers) share after the name: the kind (a switch revalidates the
- * fields whose rules follow it, clears anything but an api key id left
- * in the Cicada api key field, and moves off a credential source the
- * new kind doesn't offer), the kind's connection inputs, the auth mode
- * and api key id of a kind with auth modes (neither with a workload
- * identity, which takes no credential), the plain http warning and
- * the credential storage. The forms add their credential inputs
- * below.
+ * The inputs of the provider create form after the name: the kind (a
+ * switch revalidates the fields whose rules follow it, clears anything
+ * but an api key id left in the Cicada api key field, and moves off a
+ * credential source the new kind doesn't offer), the kind's connection
+ * inputs, the auth mode and api key id of a kind with auth modes
+ * (neither with a workload identity, which takes no credential), the
+ * plain http warning and the credential storage. The form adds the
+ * kind's credential inputs below.
  */
 export function ProviderKindInputs<
   V extends ProviderFormValues,
@@ -135,8 +134,8 @@ export function ProviderKindInputs<
           }
           values.setFieldValue("kind", next);
           setKind(next);
-          // A kind without the selected credential source (a Cicada
-          // filesystem provider has no None) moves to the database.
+          // A kind without the selected credential source (only a git
+          // host takes None) moves to the database.
           const offered = credentialSources(next);
           if (!offered.includes(current.credential_source as S)) {
             setSource(

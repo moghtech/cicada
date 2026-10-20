@@ -20,7 +20,7 @@ import {
   syncFailing,
   validateRemoteEnvironments,
 } from "@/lib/filesystem";
-import { kindModule } from "@/kinds/filesystem-provider";
+import { sourceLabels } from "@/kinds/provider";
 import RemoteEnvironmentsInput from "@/components/remote-environments-input";
 import {
   impliedGroupAccessSubjects,
@@ -207,8 +207,8 @@ const FolderPage = ({
   // Without write access to the filesystem (its `write`, from the
   // client's grants), the page is view only.
   const write = filesystem?.write ?? false;
-  // A filesystem sourced from a filesystem provider changes at the
-  // source: the node write controls are disabled.
+  // A filesystem sourced from a provider changes at the source: the
+  // node write controls are disabled.
   const managed = !!filesystem?.provider;
   // The node tree takes writes: create, rename, move (drag and drop
   // included), copy, delete, permissions.
@@ -232,12 +232,12 @@ const FolderPage = ({
     ? (update.provider ?? filesystem?.provider)
     : undefined;
   const kind = useRead(
-    "GetFilesystemProvider",
+    "GetProvider",
     { id: draftProvider ?? "" },
     { enabled: !!draftProvider },
   ).data?.kind;
-  const source = kindModule(kind).source;
-  const cicada = kind === Types.FilesystemProviderKind.Cicada;
+  const source = sourceLabels(kind);
+  const cicada = kind === Types.ProviderKind.Cicada;
   const environments =
     update.source_environments ?? filesystem?.source_environments ?? [];
   const environmentsError = cicada
@@ -524,11 +524,11 @@ const FolderPage = ({
                   ["source" as any]: () => (
                     <ConfigItem
                       label="Source"
-                      description="Files can be stored locally, or sourced from a filesystem provider: a git repository, or a filesystem on another Cicada Core."
+                      description="Files can be stored locally, or sourced from a provider: a git repository, or a filesystem on another Cicada Core."
                     >
                       <Select
-                        value={showSource ? "Filesystem Provider" : "Local"}
-                        data={["Local", "Filesystem Provider"]}
+                        value={showSource ? "Provider" : "Local"}
+                        data={["Local", "Provider"]}
                         disabled={!isAdmin}
                         onChange={(mode) =>
                           setUpdate({
@@ -548,10 +548,11 @@ const FolderPage = ({
                     ((provider, set) => (
                       <ConfigItem
                         label="Provider"
-                        description="The filesystem provider the files are sourced from."
+                        description="The provider the files are sourced from: a git host, or another Cicada Core."
                       >
                         <ResourceSelector
-                          type="FilesystemProvider"
+                          type="Provider"
+                          serves={Types.ProviderResource.Filesystems}
                           selected={provider}
                           onSelect={(provider) => set({ provider })}
                           disabled={!isAdmin}
@@ -662,7 +663,7 @@ const FolderPage = ({
                     ? () => (
                         <ConfigItem
                           label="Checkpointing"
-                          description="Files sourced from a filesystem provider are not checkpointed: the source is the history. The default checkpointing mode applies again if the filesystem returns to Local."
+                          description="Files sourced from a provider are not checkpointed: the source is the history. The default checkpointing mode applies again if the filesystem returns to Local."
                         >
                           <Text c="dimmed">Disabled while sourced</Text>
                         </ConfigItem>

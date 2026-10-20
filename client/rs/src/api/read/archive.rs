@@ -8,9 +8,8 @@ use crate::{
     encryption_key::EncryptionKeyEntity,
     environment::ArchivedEnvironmentListItem,
     filesystem::ArchivedFilesystemListItem,
-    filesystem_provider::FilesystemProviderRecord,
-    key_provider::KeyProviderRecord, node::ArchivedNodeListItem,
-    secret::SecretListItem, secret_provider::SecretProviderRecord,
+    node::ArchivedNodeListItem, provider::ProviderRecord,
+    secret::SecretListItem,
   },
 };
 
@@ -58,9 +57,7 @@ pub enum ArchiveItem {
   Node(ArchivedNodeListItem),
   Environment(ArchivedEnvironmentListItem),
   Secret(SecretListItem),
-  SecretProvider(SecretProviderRecord),
-  FilesystemProvider(FilesystemProviderRecord),
-  KeyProvider(KeyProviderRecord),
+  Provider(ProviderRecord),
   EncryptionKey(EncryptionKeyEntity),
 }
 

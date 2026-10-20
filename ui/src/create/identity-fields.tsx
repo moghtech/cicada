@@ -4,9 +4,8 @@ import { TextInput } from "@mantine/core";
 import { type UseFormReturnType } from "@mantine/form";
 
 /** The create form values a workload identity fills: the token file
- * path, and whichever companions the kind has (a form without a
- * kind taking them, the filesystem providers', holds only the
- * path: the companions are read through the identity's fields). */
+ * path, and whichever companions the kind has (the companions are
+ * read through the identity's fields). */
 type IdentityValues = { jwt_path: string } & Record<string, unknown>;
 
 /**

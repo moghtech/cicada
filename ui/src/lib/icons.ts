@@ -26,12 +26,9 @@ import {
   FileLock,
   Info,
   Settings,
-  Vault,
   ScrollText,
-  FolderGit2,
   Waypoints,
   SquareMenu,
-  ShieldCheck,
   LayoutDashboard,
   Activity,
   HeartPulse,
@@ -43,6 +40,7 @@ import {
   Cpu,
   Heart,
   Bell,
+  Plug,
 } from "lucide-react";
 
 export const ICONS = {
@@ -69,14 +67,14 @@ export const ICONS = {
   File,
   Checkpoint: History,
   EncryptionKey: KeySquare,
-  KeyProvider: ShieldCheck,
+  /** The connections to external systems: the KMS, secret stores
+   * and git hosts the keys, mappings and filesystems reach. */
+  Provider: Plug,
   LoginProvider: LogIn,
   TrustedIssuer: Fingerprint,
   Environment: SquareMenu,
   Secret: SquareAsterisk,
-  SecretProvider: Vault,
   SecretMapping: Waypoints,
-  FilesystemProvider: FolderGit2,
   Log: ScrollText,
   Notifications: Bell,
   Interpolation: SquareAsterisk,

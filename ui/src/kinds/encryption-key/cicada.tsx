@@ -4,10 +4,10 @@ import type { EncryptionKeyKindModule } from ".";
 
 /** Everything Cicada (another Cicada Core as the KMS) specific
  * about an External key in the frontend: the remote encryption key
- * wrapping it. The connection lives on the key provider. */
+ * wrapping it. The connection lives on the provider. */
 export const Cicada: EncryptionKeyKindModule = {
   description:
-    "Wrapped under an encryption key of another Cicada Core (through the key provider's WrapKey / UnwrapKey api), unwrapped through the key provider automatically on startup.",
+    "Wrapped under an encryption key of another Cicada Core (through the provider's WrapKey / UnwrapKey api), unwrapped through the provider automatically on startup.",
   initialValues: {
     key_id: "",
   },

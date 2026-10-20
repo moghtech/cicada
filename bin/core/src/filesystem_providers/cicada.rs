@@ -39,7 +39,7 @@ use std::time::Duration;
 
 use axum::http::StatusCode;
 use cicada_client::entities::{
-  InterpolationMode, filesystem_provider::FilesystemProviderRecord,
+  InterpolationMode, provider::ProviderRecord,
 };
 use futures_util::{StreamExt as _, stream};
 use hkdf::{
@@ -182,7 +182,7 @@ pub(crate) fn link(endpoint: &str, repo: &str) -> Option<String> {
 /// its credential (the decrypted inline value or the token file's
 /// contents).
 fn remote_for(
-  provider: &FilesystemProviderRecord,
+  provider: &ProviderRecord,
   credential: ProviderCredential,
 ) -> anyhow::Result<RemoteCicada> {
   RemoteCicada::for_provider(
@@ -194,33 +194,18 @@ fn remote_for(
 }
 
 async fn stored_remote(
-  provider: &FilesystemProviderRecord,
+  provider: &ProviderRecord,
 ) -> mogh_error::Result<RemoteCicada> {
   let credential = super::resolve_credential(provider)
     .await?
-    .context("Cicada filesystem providers require a credential")?;
+    .context("Cicada providers require a credential")?;
   Ok(remote_for(provider, credential)?)
 }
 
-/// Verify a Cicada provider's candidate config (create, and updates
-/// moving the endpoint / credential): the endpoint is another
-/// Cicada Core, and the credential authenticates there. Nothing
-/// is cached for the candidate.
-pub async fn probe_candidate(
-  endpoint: &str,
-  credential_id: Option<&str>,
-  credential: ProviderCredential,
-) -> mogh_error::Result<()> {
-  RemoteCicada::candidate(endpoint, credential_id, credential)?
-    .probe()
-    .await?;
-  Ok(())
-}
-
-/// TestFilesystemProvider: the connection and credential, and when
+/// TestRepository: the connection and credential, and when
 /// `repo` is given, that the remote filesystem is readable.
 pub async fn test_provider(
-  provider: &FilesystemProviderRecord,
+  provider: &ProviderRecord,
   repo: &str,
 ) -> mogh_error::Result<()> {
   crate::clients::cicada::clear_backoff(&provider.id.0);
@@ -239,7 +224,7 @@ pub async fn test_provider(
 /// Returns the remote filesystem's interpolation mode (the default
 /// of a filesystem created with the source).
 pub async fn verify_source(
-  provider: &FilesystemProviderRecord,
+  provider: &ProviderRecord,
   repo: &str,
   subpath: &str,
   environments: &[String],
@@ -299,13 +284,13 @@ async fn remote_filesystem(
 /// filesystems resolve and sync one after another (a remote Core's
 /// database pool is small).
 pub(super) async fn sync_sources(
-  provider: &FilesystemProviderRecord,
+  provider: &ProviderRecord,
   credential: Option<ProviderCredential>,
   sources: &[Source],
 ) -> mogh_error::Result<Vec<String>> {
   let mut failures = Vec::new();
   let remote = credential
-    .context("Cicada filesystem providers require a credential")
+    .context("Cicada providers require a credential")
     .and_then(|credential| remote_for(provider, credential));
   let remote = match remote {
     Ok(remote) => remote,

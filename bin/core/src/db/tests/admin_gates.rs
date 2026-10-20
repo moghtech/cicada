@@ -6,16 +6,12 @@ use cicada_client::{
     device::DeviceId,
     encryption_key::{EncryptionKeyId, EncryptionKeyKind},
     filesystem::FilesystemId,
-    filesystem_provider::{
-      FilesystemProviderId, FilesystemProviderKind,
-    },
-    key_provider::{KeyProviderId, KeyProviderKind},
     login_provider::LoginProviderId,
     onboarding_key::OnboardingKeyId,
     policy::PolicyId,
+    provider::{ProviderId, ProviderKind},
     recovery_key::RecoveryKeyId,
     secret_mapping::{SecretMappingId, SecretMappingMode},
-    secret_provider::{SecretProviderId, SecretProviderKind},
   },
 };
 use mogh_error::StatusCode;
@@ -63,14 +59,13 @@ fn gate(method: WriteRequestMethod) -> Gate {
   let key = || EncryptionKeyId::from_u128(1);
   let environment = || EnvironmentId::from_u128(1);
   let filesystem = || FilesystemId::from_u128(1);
-  let fs_provider = || FilesystemProviderId::from_u128(1);
-  let key_provider = || KeyProviderId::from_u128(1);
+  let fs_provider = || ProviderId::from_u128(1);
   let login_provider = || LoginProviderId::from_u128(1);
   let onboarding_key = || OnboardingKeyId::from_u128(1);
   let policy = || PolicyId::from_u128(1);
   let recovery_key = || RecoveryKeyId::from_u128(1);
   let mapping = || SecretMappingId::from_u128(1);
-  let secret_provider = || SecretProviderId::from_u128(1);
+  let secret_provider = || ProviderId::from_u128(1);
   let user = || UserId::from_u128(1);
   let name = |name: &str| format!("gatecheck-{name}");
 
@@ -316,81 +311,93 @@ fn gate(method: WriteRequestMethod) -> Gate {
     | M::RestoreSecret
     | M::BatchRestoreSecrets => Other,
 
-    // ==== FILESYSTEM PROVIDER ====
-    M::CreateFilesystemProvider => {
-      Admin(R::CreateFilesystemProvider(CreateFilesystemProvider {
-        credential_id: None,
-        name: name("fp"),
-        kind: Some(FilesystemProviderKind::Git),
-        endpoint: String::from("https://git.gatecheck.invalid"),
-        poll_interval_secs: None,
-        credential: None,
-        encryption_key: None,
-        token_path: None,
-        jwt_path: None,
-      }))
-    }
-    M::UpdateFilesystemProvider => {
-      Admin(R::UpdateFilesystemProvider(UpdateFilesystemProvider {
-        credential_id: None,
+    // ==== PROVIDER ====
+    M::CreateProvider => Admin(R::CreateProvider(CreateProvider {
+      kms_id: None,
+      auth_endpoint: None,
+      namespace: None,
+      kv_mount: None,
+      auth_mount: None,
+      role: None,
+      certificate: None,
+      certificate_key: None,
+      certificate_path: None,
+      certificate_key_path: None,
+      federation_idp: None,
+      federation_protocol: None,
+      project_id: None,
+      cache_ttl_secs: None,
+      credential_id: None,
+      name: name("fp"),
+      kind: ProviderKind::Git,
+      endpoint: String::from("https://git.gatecheck.invalid"),
+      poll_interval_secs: None,
+      credential: None,
+      encryption_key: None,
+      token_path: None,
+      jwt_path: None,
+    })),
+    M::UpdateProvider => Admin(R::UpdateProvider(UpdateProvider {
+      auth_endpoint: None,
+      namespace: None,
+      kv_mount: None,
+      auth_mount: None,
+      role: None,
+      certificate: None,
+      certificate_key: None,
+      certificate_path: None,
+      certificate_key_path: None,
+      federation_idp: None,
+      federation_protocol: None,
+      project_id: None,
+      cache_ttl_secs: None,
+      credential_id: None,
+      id: fs_provider(),
+      name: Some(name("renamed-fp")),
+      endpoint: None,
+      poll_interval_secs: None,
+      credential: None,
+      encryption_key: None,
+      token_path: None,
+      clear_credential: None,
+      jwt_path: None,
+    })),
+    M::UpdateProviderEncryptionKey => Admin(
+      R::UpdateProviderEncryptionKey(UpdateProviderEncryptionKey {
         id: fs_provider(),
-        name: Some(name("renamed-fp")),
-        endpoint: None,
-        poll_interval_secs: None,
-        credential: None,
-        encryption_key: None,
-        token_path: None,
-        clear_credential: None,
-        jwt_path: None,
-      }))
-    }
-    M::UpdateFilesystemProviderEncryptionKey => {
-      Admin(R::UpdateFilesystemProviderEncryptionKey(
-        UpdateFilesystemProviderEncryptionKey {
-          id: fs_provider(),
-          encryption_key: key(),
-        },
-      ))
-    }
-    M::RotateFilesystemProviderEnvelopeKey => {
-      Admin(R::RotateFilesystemProviderEnvelopeKey(
-        RotateFilesystemProviderEnvelopeKey { id: fs_provider() },
-      ))
-    }
-    M::RefreshFilesystemProvider => {
-      Admin(R::RefreshFilesystemProvider(RefreshFilesystemProvider {
-        id: fs_provider(),
-      }))
-    }
-    M::TestFilesystemProvider => {
-      Admin(R::TestFilesystemProvider(TestFilesystemProvider {
-        id: fs_provider(),
-        repo: String::from("org/repo"),
-      }))
-    }
-    M::DeleteFilesystemProvider => {
-      Admin(R::DeleteFilesystemProvider(DeleteFilesystemProvider {
-        id: fs_provider(),
-      }))
-    }
-    M::BatchDeleteFilesystemProviders => {
-      Admin(R::BatchDeleteFilesystemProviders(
-        BatchDeleteFilesystemProviders {
-          ids: vec![fs_provider()],
-        },
-      ))
-    }
-    M::RestoreFilesystemProvider => {
-      Admin(R::RestoreFilesystemProvider(RestoreFilesystemProvider {
+        encryption_key: key(),
+      }),
+    ),
+    M::RotateProviderEnvelopeKey => {
+      Admin(R::RotateProviderEnvelopeKey(RotateProviderEnvelopeKey {
         id: fs_provider(),
       }))
     }
-    M::BatchRestoreFilesystemProviders => {
-      Admin(R::BatchRestoreFilesystemProviders(
-        BatchRestoreFilesystemProviders {
-          ids: vec![fs_provider()],
-        },
-      ))
+    M::RefreshProvider => {
+      Admin(R::RefreshProvider(RefreshProvider { id: fs_provider() }))
+    }
+    M::TestRepository => Admin(R::TestRepository(TestRepository {
+      provider: fs_provider(),
+      repo: String::from("org/repo"),
+    })),
+    M::TestProvider => {
+      Admin(R::TestProvider(TestProvider { id: fs_provider() }))
+    }
+    M::DeleteProvider => {
+      Admin(R::DeleteProvider(DeleteProvider { id: fs_provider() }))
+    }
+    M::BatchDeleteProviders => {
+      Admin(R::BatchDeleteProviders(BatchDeleteProviders {
+        ids: vec![fs_provider()],
+      }))
+    }
+    M::RestoreProvider => {
+      Admin(R::RestoreProvider(RestoreProvider { id: fs_provider() }))
+    }
+    M::BatchRestoreProviders => {
+      Admin(R::BatchRestoreProviders(BatchRestoreProviders {
+        ids: vec![fs_provider()],
+      }))
     }
 
     // ==== SECRET MAPPING ====
@@ -428,179 +435,6 @@ fn gate(method: WriteRequestMethod) -> Gate {
     M::BatchDeleteSecretMappings => {
       Admin(R::BatchDeleteSecretMappings(BatchDeleteSecretMappings {
         ids: vec![mapping()],
-      }))
-    }
-
-    // ==== SECRET PROVIDER ====
-    M::CreateSecretProvider => {
-      Admin(R::CreateSecretProvider(CreateSecretProvider {
-        name: name("sp"),
-        kind: SecretProviderKind::Vault,
-        endpoint: String::from("https://vault.gatecheck.invalid"),
-        auth_endpoint: None,
-        credential_id: None,
-        credential: None,
-        encryption_key: None,
-        token_path: Some(String::from("/run/secrets/gatecheck")),
-        cache_ttl_secs: None,
-        namespace: None,
-        kv_mount: None,
-        auth_mount: None,
-        role: None,
-        federation_idp: None,
-        federation_protocol: None,
-        project_id: None,
-        jwt_path: None,
-      }))
-    }
-    M::UpdateSecretProvider => {
-      Admin(R::UpdateSecretProvider(UpdateSecretProvider {
-        id: secret_provider(),
-        name: Some(name("renamed-sp")),
-        endpoint: None,
-        auth_endpoint: None,
-        credential_id: None,
-        credential: None,
-        encryption_key: None,
-        token_path: None,
-        cache_ttl_secs: None,
-        namespace: None,
-        kv_mount: None,
-        auth_mount: None,
-        role: None,
-        federation_idp: None,
-        federation_protocol: None,
-        project_id: None,
-        jwt_path: None,
-      }))
-    }
-    M::UpdateSecretProviderEncryptionKey => {
-      Admin(R::UpdateSecretProviderEncryptionKey(
-        UpdateSecretProviderEncryptionKey {
-          id: secret_provider(),
-          encryption_key: key(),
-        },
-      ))
-    }
-    M::RotateSecretProviderEnvelopeKey => {
-      Admin(R::RotateSecretProviderEnvelopeKey(
-        RotateSecretProviderEnvelopeKey {
-          id: secret_provider(),
-        },
-      ))
-    }
-    M::TestSecretProvider => {
-      Admin(R::TestSecretProvider(TestSecretProvider {
-        id: secret_provider(),
-      }))
-    }
-    M::DeleteSecretProvider => {
-      Admin(R::DeleteSecretProvider(DeleteSecretProvider {
-        id: secret_provider(),
-      }))
-    }
-    M::BatchDeleteSecretProviders => Admin(
-      R::BatchDeleteSecretProviders(BatchDeleteSecretProviders {
-        ids: vec![secret_provider()],
-      }),
-    ),
-    M::RestoreSecretProvider => {
-      Admin(R::RestoreSecretProvider(RestoreSecretProvider {
-        id: secret_provider(),
-      }))
-    }
-    M::BatchRestoreSecretProviders => Admin(
-      R::BatchRestoreSecretProviders(BatchRestoreSecretProviders {
-        ids: vec![secret_provider()],
-      }),
-    ),
-
-    // ==== KEY PROVIDER ====
-    M::CreateKeyProvider => {
-      Admin(R::CreateKeyProvider(CreateKeyProvider {
-        name: name("kp"),
-        kind: KeyProviderKind::Vault,
-        endpoint: String::from("https://vault.gatecheck.invalid"),
-        auth_endpoint: None,
-        kms_id: None,
-        credential_id: None,
-        credential: None,
-        certificate: None,
-        certificate_key: None,
-        encryption_key: None,
-        token_path: Some(String::from("/run/secrets/gatecheck")),
-        certificate_path: None,
-        certificate_key_path: None,
-        namespace: None,
-        kv_mount: None,
-        auth_mount: None,
-        role: None,
-        federation_idp: None,
-        federation_protocol: None,
-        project_id: None,
-        jwt_path: None,
-      }))
-    }
-    M::UpdateKeyProvider => {
-      Admin(R::UpdateKeyProvider(UpdateKeyProvider {
-        id: key_provider(),
-        name: Some(name("renamed-kp")),
-        endpoint: None,
-        auth_endpoint: None,
-        credential_id: None,
-        credential: None,
-        certificate: None,
-        certificate_key: None,
-        encryption_key: None,
-        token_path: None,
-        certificate_path: None,
-        certificate_key_path: None,
-        namespace: None,
-        kv_mount: None,
-        auth_mount: None,
-        role: None,
-        federation_idp: None,
-        federation_protocol: None,
-        project_id: None,
-        jwt_path: None,
-      }))
-    }
-    M::UpdateKeyProviderEncryptionKey => {
-      Admin(R::UpdateKeyProviderEncryptionKey(
-        UpdateKeyProviderEncryptionKey {
-          id: key_provider(),
-          encryption_key: key(),
-        },
-      ))
-    }
-    M::RotateKeyProviderEnvelopeKey => {
-      Admin(R::RotateKeyProviderEnvelopeKey(
-        RotateKeyProviderEnvelopeKey { id: key_provider() },
-      ))
-    }
-    M::TestKeyProvider => {
-      Admin(R::TestKeyProvider(TestKeyProvider {
-        id: key_provider(),
-      }))
-    }
-    M::DeleteKeyProvider => {
-      Admin(R::DeleteKeyProvider(DeleteKeyProvider {
-        id: key_provider(),
-      }))
-    }
-    M::BatchDeleteKeyProviders => {
-      Admin(R::BatchDeleteKeyProviders(BatchDeleteKeyProviders {
-        ids: vec![key_provider()],
-      }))
-    }
-    M::RestoreKeyProvider => {
-      Admin(R::RestoreKeyProvider(RestoreKeyProvider {
-        id: key_provider(),
-      }))
-    }
-    M::BatchRestoreKeyProviders => {
-      Admin(R::BatchRestoreKeyProviders(BatchRestoreKeyProviders {
-        ids: vec![key_provider()],
       }))
     }
 
@@ -804,7 +638,7 @@ pub(super) async fn admin_gate_suite() {
   }
   // The walk covered the whole admin surface (update the counts
   // along with [gate]).
-  assert_eq!(admin_gated, 75);
+  assert_eq!(admin_gated, 58);
   assert_eq!(super_admin_gated, 1);
 
   // Nothing any create body names came into being.
@@ -823,9 +657,7 @@ pub(super) async fn admin_gate_suite() {
   assert!(found.environments.is_empty());
   assert!(found.policies.is_empty());
   assert!(found.encryption_keys.is_empty());
-  assert!(found.secret_providers.is_empty());
-  assert!(found.key_providers.is_empty());
-  assert!(found.filesystem_providers.is_empty());
+  assert!(found.providers.is_empty());
   assert!(found.secret_mappings.is_empty());
 
   query::policy::delete_policy(policy.id).await.unwrap();
@@ -1405,7 +1237,7 @@ pub(super) async fn filesystem_update_gate_suite() {
   // But a key change, and every source field (each on its own),
   // take an admin: FORBIDDEN, before any lookup (neither the
   // provider nor the key needs to exist).
-  let provider = || Some(FilesystemProviderId::from_u128(1));
+  let provider = || Some(ProviderId::from_u128(1));
   for (label, request) in [
     (
       "encryption_key",
@@ -1577,8 +1409,7 @@ pub(super) async fn login_secret_gate_suite() {
   use cicada_client::{
     api::write::UninitializeEncryptionKey,
     entities::{
-      encryption_key::EncryptionKeyRecord,
-      key_provider::KeyProviderRecord,
+      encryption_key::EncryptionKeyRecord, provider::ProviderRecord,
     },
   };
   use mogh_auth_server::AuthImpl as _;
@@ -1586,7 +1417,7 @@ pub(super) async fn login_secret_gate_suite() {
   use crate::{
     auth::{CicadaAuthImpl, login_provider as lp},
     db::{
-      query::{encryption_key as ek, key_provider as kp},
+      query::{encryption_key as ek, provider as kp},
       sql::{id_uuid, new_id},
     },
     encryption::encryption_keys,
@@ -1603,11 +1434,13 @@ pub(super) async fn login_secret_gate_suite() {
   async fn provider(
     name: &str,
     bootstrap: &EncryptionKeyRecord,
-  ) -> KeyProviderRecord {
-    kp::create_key_provider(kp::CreateKeyProviderQuery {
+  ) -> ProviderRecord {
+    kp::create_provider(kp::CreateProviderQuery {
+      cache_ttl_secs: 120,
+      poll_interval_secs: 300,
       id: new_id(),
       name: String::from(name),
-      kind: KeyProviderKind::Vault,
+      kind: ProviderKind::Vault,
       endpoint: String::from("http://127.0.0.1:8200"),
       auth_endpoint: None,
       kms_id: None,
@@ -1629,7 +1462,10 @@ pub(super) async fn login_secret_gate_suite() {
     .await
     .unwrap()
   }
-  let update_provider = |id: &KeyProviderId| UpdateKeyProvider {
+  let update_provider = |id: &ProviderId| UpdateProvider {
+    clear_credential: None,
+    cache_ttl_secs: None,
+    poll_interval_secs: None,
     id: id.clone(),
     name: None,
     endpoint: None,
@@ -1651,8 +1487,8 @@ pub(super) async fn login_secret_gate_suite() {
     project_id: None,
     jwt_path: None,
   };
-  let endpoint_of = |id: KeyProviderId| async move {
-    kp::get_key_provider(&id.0).await.unwrap().endpoint
+  let endpoint_of = |id: ProviderId| async move {
+    kp::get_provider(&id.0).await.unwrap().endpoint
   };
   let github = |id: &str, secret: &str| {
     mogh_auth_client::config::ExternalLoginProvider {
@@ -1771,7 +1607,7 @@ pub(super) async fn login_secret_gate_suite() {
     "RotateEncryptionKey off the app key's bootstrap key",
   );
   assert_eq!(
-    kp::get_key_provider(&chain.id.0)
+    kp::get_provider(&chain.id.0)
       .await
       .unwrap()
       .encryption_key
@@ -1798,7 +1634,7 @@ pub(super) async fn login_secret_gate_suite() {
   .unwrap();
   // The provider it loads through.
   forbidden(
-    UpdateKeyProvider {
+    UpdateProvider {
       endpoint: Some(String::from("http://attacker.example.com")),
       // Re-entered, so the endpoint rule passes: G5 refuses.
       credential: Some(String::from("lsg-attacker-token")),
@@ -1806,40 +1642,40 @@ pub(super) async fn login_secret_gate_suite() {
     }
     .resolve(&write_args(admin.clone()))
     .await,
-    "UpdateKeyProvider endpoint on the app key's chain",
+    "UpdateProvider endpoint on the app key's chain",
   );
   assert_eq!(
     endpoint_of(chain.id.clone()).await,
     "http://127.0.0.1:8200"
   );
   forbidden(
-    UpdateKeyProvider {
+    UpdateProvider {
       credential_id: Some(String::from("role")),
       ..update_provider(&chain.id)
     }
     .resolve(&write_args(admin.clone()))
     .await,
-    "UpdateKeyProvider credential id on the app key's chain",
+    "UpdateProvider credential id on the app key's chain",
   );
   forbidden(
-    UpdateKeyProviderEncryptionKey {
+    UpdateProviderEncryptionKey {
       id: chain.id.clone(),
       encryption_key: other.id.clone(),
     }
     .resolve(&write_args(admin.clone()))
     .await,
-    "UpdateKeyProviderEncryptionKey on the app key's chain",
+    "UpdateProviderEncryptionKey on the app key's chain",
   );
   forbidden(
-    RotateKeyProviderEnvelopeKey {
+    RotateProviderEnvelopeKey {
       id: chain.id.clone(),
     }
     .resolve(&write_args(admin.clone()))
     .await,
-    "RotateKeyProviderEnvelopeKey on the app key's chain",
+    "RotateProviderEnvelopeKey on the app key's chain",
   );
   assert_eq!(
-    kp::get_key_provider_credential(&chain.id)
+    kp::get_provider_credential(&chain.id)
       .await
       .unwrap()
       .map(|credential| credential.key),
@@ -1847,7 +1683,7 @@ pub(super) async fn login_secret_gate_suite() {
   );
   // A rename stays any admin's, and so does a provider off the
   // chains; a super admin passes.
-  let renamed = UpdateKeyProvider {
+  let renamed = UpdateProvider {
     name: Some(String::from("lsg-chain-renamed")),
     ..update_provider(&chain.id)
   }
@@ -1858,7 +1694,7 @@ pub(super) async fn login_secret_gate_suite() {
   // Only a change counts: re-sending the stored connection (as
   // Terraform sends `endpoint` on every update), normalized, or
   // clearing what is not stored, is still a rename.
-  let renamed = UpdateKeyProvider {
+  let renamed = UpdateProvider {
     name: Some(String::from("lsg-chain-renamed-2")),
     endpoint: Some(String::from(" http://127.0.0.1:8200 ")),
     credential_id: Some(String::new()),
@@ -1877,17 +1713,15 @@ pub(super) async fn login_secret_gate_suite() {
   {
     let chain_uuid = id_uuid(&chain.id).unwrap();
     let mut holder = crate::db::pool().begin().await.unwrap();
-    sqlx::query(
-      "UPDATE key_providers SET endpoint = $2 WHERE id = $1",
-    )
-    .bind(chain_uuid)
-    .bind("http://127.0.0.9:8200")
-    .execute(&mut *holder)
-    .await
-    .unwrap();
+    sqlx::query("UPDATE providers SET endpoint = $2 WHERE id = $1")
+      .bind(chain_uuid)
+      .bind("http://127.0.0.9:8200")
+      .execute(&mut *holder)
+      .await
+      .unwrap();
     let task = {
       let args = write_args(admin.clone());
-      let update = UpdateKeyProvider {
+      let update = UpdateProvider {
         name: Some(String::from("lsg-chain-renamed-3")),
         endpoint: Some(String::from("http://127.0.0.1:8200")),
         ..update_provider(&chain.id)
@@ -1898,19 +1732,17 @@ pub(super) async fn login_secret_gate_suite() {
     holder.commit().await.unwrap();
     let err = task.await.unwrap().unwrap_err();
     assert_eq!(err.status, StatusCode::CONFLICT, "{:#}", err.error);
-    let stored = kp::get_key_provider(&chain.id.0).await.unwrap();
+    let stored = kp::get_provider(&chain.id.0).await.unwrap();
     assert_eq!(stored.endpoint, "http://127.0.0.9:8200");
     assert_eq!(stored.name, "lsg-chain-renamed-2");
-    sqlx::query(
-      "UPDATE key_providers SET endpoint = $2 WHERE id = $1",
-    )
-    .bind(chain_uuid)
-    .bind("http://127.0.0.1:8200")
-    .execute(crate::db::pool())
-    .await
-    .unwrap();
+    sqlx::query("UPDATE providers SET endpoint = $2 WHERE id = $1")
+      .bind(chain_uuid)
+      .bind("http://127.0.0.1:8200")
+      .execute(crate::db::pool())
+      .await
+      .unwrap();
   }
-  UpdateKeyProvider {
+  UpdateProvider {
     endpoint: Some(String::from("http://127.0.0.2:8200")),
     // The endpoint re-entry rule: the credential comes along.
     credential: Some(String::from("lsg-spare-token")),
@@ -1919,7 +1751,7 @@ pub(super) async fn login_secret_gate_suite() {
   .resolve(&write_args(admin.clone()))
   .await
   .unwrap();
-  UpdateKeyProvider {
+  UpdateProvider {
     endpoint: Some(String::from("http://127.0.0.3:8200")),
     // The endpoint re-entry rule: the credential comes along.
     credential: Some(String::from("lsg-chain-token")),
@@ -1980,7 +1812,7 @@ pub(super) async fn login_secret_gate_suite() {
     "RotateEncryptionKey off a key holding a client secret",
   );
   forbidden(
-    UpdateKeyProvider {
+    UpdateProvider {
       endpoint: Some(String::from("http://attacker.example.com")),
       // Re-entered, so the endpoint rule passes: G5 refuses.
       credential: Some(String::from("lsg-attacker-token")),
@@ -1988,7 +1820,7 @@ pub(super) async fn login_secret_gate_suite() {
     }
     .resolve(&write_args(admin.clone()))
     .await,
-    "UpdateKeyProvider endpoint on a holder's chain",
+    "UpdateProvider endpoint on a holder's chain",
   );
   // No app key chosen: a changed client secret is refused (409)
   // rather than sealed under the fallback, and the old one stays.
@@ -2200,12 +2032,8 @@ pub(super) async fn login_secret_gate_suite() {
     .unwrap();
   purge_key(&app.id).await;
   for provider in [&chain, &spare] {
-    kp::delete_key_provider(provider.id.0.clone())
-      .await
-      .unwrap();
-    kp::delete_key_provider(provider.id.0.clone())
-      .await
-      .unwrap();
+    kp::delete_provider(provider.id.0.clone()).await.unwrap();
+    kp::delete_provider(provider.id.0.clone()).await.unwrap();
   }
   for key in [&root, &other, &to] {
     purge_key(&key.id).await;
@@ -2231,12 +2059,11 @@ pub(super) async fn login_secret_gate_suite() {
 /// shown with a deterministic interleaving.
 pub(super) async fn key_provider_gate_suite() {
   use cicada_client::entities::{
-    encryption_key::EncryptionKeyRecord,
-    key_provider::KeyProviderRecord,
+    encryption_key::EncryptionKeyRecord, provider::ProviderRecord,
   };
 
   use crate::db::{
-    query::{encryption_key as ek, key_provider as kp},
+    query::{encryption_key as ek, provider as kp},
     sql::{id_uuid, new_id},
   };
 
@@ -2266,14 +2093,16 @@ pub(super) async fn key_provider_gate_suite() {
       let credential = crate::encryption::encrypt_data(
         &root.0,
         br#"{"token":"kpg-token"}"#,
-        &KeyProviderId::from_u128(id.as_u128()).0,
+        &ProviderId::from_u128(id.as_u128()).0,
       )
       .await
       .unwrap();
-      kp::create_key_provider(kp::CreateKeyProviderQuery {
+      kp::create_provider(kp::CreateProviderQuery {
+        cache_ttl_secs: 120,
+        poll_interval_secs: 300,
         id,
         name: String::from(name),
-        kind: KeyProviderKind::Vault,
+        kind: ProviderKind::Vault,
         endpoint: String::from("http://127.0.0.1:8200"),
         auth_endpoint: None,
         kms_id: None,
@@ -2298,7 +2127,7 @@ pub(super) async fn key_provider_gate_suite() {
   };
   async fn external_key(
     name: &str,
-    provider: &KeyProviderRecord,
+    provider: &ProviderRecord,
   ) -> EncryptionKeyRecord {
     ek::create_encryption_key(ek::CreateEncryptionKeyQuery {
       kind: EncryptionKeyKind::External,
@@ -2310,7 +2139,10 @@ pub(super) async fn key_provider_gate_suite() {
     .await
     .unwrap()
   }
-  let update_provider = |id: &KeyProviderId| UpdateKeyProvider {
+  let update_provider = |id: &ProviderId| UpdateProvider {
+    clear_credential: None,
+    cache_ttl_secs: None,
+    poll_interval_secs: None,
     id: id.clone(),
     name: None,
     endpoint: None,
@@ -2332,15 +2164,15 @@ pub(super) async fn key_provider_gate_suite() {
     project_id: None,
     jwt_path: None,
   };
-  let move_key = |id: &EncryptionKeyId, provider: &KeyProviderId| {
+  let move_key = |id: &EncryptionKeyId, provider: &ProviderId| {
     UpdateEncryptionKey {
       provider: Some(provider.clone()),
       default: None,
       ..set_default_key(id, false)
     }
   };
-  let endpoint_of = |id: KeyProviderId| async move {
-    kp::get_key_provider(&id.0).await.unwrap().endpoint
+  let endpoint_of = |id: ProviderId| async move {
+    kp::get_provider(&id.0).await.unwrap().endpoint
   };
   let provider_of = |id: EncryptionKeyId| async move {
     ek::get_encryption_key(&id.0)
@@ -2421,8 +2253,8 @@ pub(super) async fn key_provider_gate_suite() {
 
   // ==== the connection of a provider keys live on ====
 
-  let credential_of = |id: KeyProviderId| async move {
-    kp::get_key_provider_credential(&id)
+  let credential_of = |id: ProviderId| async move {
+    kp::get_provider_credential(&id)
       .await
       .unwrap()
       .map(|credential| credential.key)
@@ -2435,7 +2267,7 @@ pub(super) async fn key_provider_gate_suite() {
     assert!(credential.is_some());
     for (update, field) in [
       (
-        UpdateKeyProvider {
+        UpdateProvider {
           endpoint: Some(String::from("http://attacker.example.com")),
           // Re-entered, so the endpoint rule passes.
           credential: Some(String::from("kpg-attacker-token")),
@@ -2444,21 +2276,21 @@ pub(super) async fn key_provider_gate_suite() {
         "endpoint",
       ),
       (
-        UpdateKeyProvider {
+        UpdateProvider {
           credential_id: Some(String::from("kpg-role")),
           ..update_provider(&provider.id)
         },
         "credential_id",
       ),
       (
-        UpdateKeyProvider {
+        UpdateProvider {
           credential: Some(String::from("kpg-attacker-token")),
           ..update_provider(&provider.id)
         },
         "credential",
       ),
       (
-        UpdateKeyProvider {
+        UpdateProvider {
           credential: Some(String::new()),
           ..update_provider(&provider.id)
         },
@@ -2468,11 +2300,11 @@ pub(super) async fn key_provider_gate_suite() {
       forbidden(
         update.resolve(&write_args(admin.clone())).await,
         &format!(
-          "UpdateKeyProvider {field} of a provider holding {what}"
+          "UpdateProvider {field} of a provider holding {what}"
         ),
       );
     }
-    let stored = kp::get_key_provider(&provider.id.0).await.unwrap();
+    let stored = kp::get_provider(&provider.id.0).await.unwrap();
     assert_eq!(stored.endpoint, "http://127.0.0.1:8200", "{what}");
     assert_eq!(stored.credential_id, None, "{what}");
     assert_eq!(
@@ -2483,7 +2315,7 @@ pub(super) async fn key_provider_gate_suite() {
   }
   // A rename stays any admin's, re-sending the stored connection
   // (as Terraform sends `endpoint` on every update) included.
-  let renamed = UpdateKeyProvider {
+  let renamed = UpdateProvider {
     name: Some(String::from("kpg-used-renamed")),
     endpoint: Some(String::from(" http://127.0.0.1:8200 ")),
     credential_id: Some(String::new()),
@@ -2495,7 +2327,7 @@ pub(super) async fn key_provider_gate_suite() {
   assert_eq!(renamed.name, "kpg-used-renamed");
   assert_eq!(renamed.endpoint, "http://127.0.0.1:8200");
   // So does moving its stored credential to another bootstrap key.
-  let moved = UpdateKeyProviderEncryptionKey {
+  let moved = UpdateProviderEncryptionKey {
     id: used.id.clone(),
     encryption_key: root_2.id.clone(),
   }
@@ -2507,7 +2339,7 @@ pub(super) async fn key_provider_gate_suite() {
     Some(root_2.id.0.clone())
   );
   // A provider nothing lives on stays any admin's to repoint.
-  UpdateKeyProvider {
+  UpdateProvider {
     endpoint: Some(String::from("http://127.0.0.2:8200")),
     credential: Some(String::from("kpg-spare-token")),
     ..update_provider(&spare.id)
@@ -2520,7 +2352,7 @@ pub(super) async fn key_provider_gate_suite() {
     "http://127.0.0.2:8200"
   );
   // A super admin repoints a provider keys live on.
-  UpdateKeyProvider {
+  UpdateProvider {
     endpoint: Some(String::from("http://127.0.0.3:8200")),
     credential: Some(String::from("kpg-used-token")),
     ..update_provider(&used.id)
@@ -2548,7 +2380,7 @@ pub(super) async fn key_provider_gate_suite() {
     .unwrap();
     let task = {
       let args = write_args(admin.clone());
-      let update = UpdateKeyProvider {
+      let update = UpdateProvider {
         endpoint: Some(String::from("http://attacker.example.com")),
         credential: Some(String::from("kpg-attacker-token")),
         ..update_provider(&unused.id)
@@ -2560,7 +2392,7 @@ pub(super) async fn key_provider_gate_suite() {
     holder.commit().await.unwrap();
     forbidden(
       task.await.unwrap(),
-      "UpdateKeyProvider endpoint on the locked row",
+      "UpdateProvider endpoint on the locked row",
     );
     assert_eq!(
       endpoint_of(unused.id.clone()).await,
@@ -2575,12 +2407,8 @@ pub(super) async fn key_provider_gate_suite() {
     .await
     .unwrap();
   for provider in [&used, &archived_only, &spare, &unused] {
-    kp::delete_key_provider(provider.id.0.clone())
-      .await
-      .unwrap();
-    kp::delete_key_provider(provider.id.0.clone())
-      .await
-      .unwrap();
+    kp::delete_provider(provider.id.0.clone()).await.unwrap();
+    kp::delete_provider(provider.id.0.clone()).await.unwrap();
   }
   for key in [&root, &root_2] {
     purge_key(&key.id).await;

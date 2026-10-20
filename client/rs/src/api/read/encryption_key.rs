@@ -11,12 +11,10 @@ use crate::{
     },
     environment::EnvironmentRecord,
     filesystem::FilesystemRecord,
-    filesystem_provider::FilesystemProviderRecord,
-    key_provider::{KeyProviderId, KeyProviderRecord},
     login_provider::LoginProviderRecord,
     node::NodeListItem,
+    provider::{ProviderId, ProviderRecord},
     secret::SecretListItem,
-    secret_provider::SecretProviderRecord,
     user::UserListItem,
   },
 };
@@ -52,10 +50,10 @@ pub struct ListEncryptionKeys {
   /// 400.
   #[serde(default)]
   pub terms: Vec<String>,
-  /// Only list remote keys on this key provider.
+  /// Only list remote keys on this provider.
   /// Default: no provider filter.
   #[serde(default)]
-  pub provider: Option<KeyProviderId>,
+  pub provider: Option<ProviderId>,
   /// Paginate, with `limit` items per page. Default: `30`.
   /// An explicit `0` disables pagination, returning all items.
   pub limit: Option<u32>,
@@ -201,15 +199,9 @@ pub struct GetEncryptionKeyUsageResponse {
   pub secrets: Vec<SecretListItem>,
   /// Checkpoints whose data is encrypted with this key.
   pub checkpoints: Vec<CheckpointListItem>,
-  /// Secret providers whose inline credential is encrypted with
-  /// this key.
-  pub secret_providers: Vec<SecretProviderRecord>,
-  /// Filesystem providers whose inline credential is encrypted
-  /// with this key.
-  pub filesystem_providers: Vec<FilesystemProviderRecord>,
-  /// Key providers whose inline KMS credential is encrypted with
-  /// this key (as their bootstrap key).
-  pub key_providers: Vec<KeyProviderRecord>,
+  /// Providers whose inline credential is encrypted with this
+  /// key (as their bootstrap key).
+  pub providers: Vec<ProviderRecord>,
   /// Login providers whose client secret is encrypted with this
   /// key.
   pub login_providers: Vec<LoginProviderRecord>,
@@ -242,7 +234,7 @@ pub fn wrap_key() {}
 
 /// Wrap key material under an encryption key holding the `kms`
 /// flag: this Core acting as another Cicada Core's KMS (its Cicada
-/// key providers wrap their External keys' master keys here; only
+/// Cicada providers wrap their External keys' master keys here; only
 /// their wrapped blobs rest on the caller). The plaintext never
 /// rests on this Core, and the blob is only usable through
 /// [UnwrapKey] with the same key.

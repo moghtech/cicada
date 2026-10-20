@@ -1,5 +1,5 @@
 //! Client for another Cicada Core: the remote side of the `Cicada`
-//! secret provider and filesystem provider kinds.
+//! provider kind (secrets, filesystems and the KMS api).
 //!
 //! An async reqwest client of its own rather than `cicada_client`'s,
 //! for the auth modes and the hardening below: requests are the

@@ -7,10 +7,10 @@ use crate::{
   entities::{
     U64,
     environment::EnvironmentId,
+    provider::ProviderId,
     secret_mapping::{
       SecretMappingId, SecretMappingMode, SecretMappingRecord,
     },
-    secret_provider::SecretProviderId,
   },
 };
 
@@ -48,8 +48,8 @@ pub struct CreateSecretMapping {
   pub name: String,
   /// The environment this mapping serves.
   pub environment: EnvironmentId,
-  /// The secret provider the mapping resolves through.
-  pub provider: SecretProviderId,
+  /// The provider the mapping resolves through, one serving secrets.
+  pub provider: ProviderId,
   /// The mapping's place in the environment's fallback chain:
   /// local secrets first, then mappings by ascending position
   /// (creation order breaks ties), first match wins. Default: `0`.
@@ -116,9 +116,9 @@ pub struct UpdateSecretMapping {
   /// (`app/prod`). The mapping stores its id.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub environment: Option<EnvironmentId>,
-  /// Move the mapping onto another secret provider.
+  /// Move the mapping onto another provider serving secrets.
   #[serde(skip_serializing_if = "Option::is_none")]
-  pub provider: Option<SecretProviderId>,
+  pub provider: Option<ProviderId>,
   /// Update the mapping's place in the environment's fallback
   /// chain. At most `9223372036854775807` (the largest signed 64
   /// bit integer), else 400.

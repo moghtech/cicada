@@ -22,7 +22,7 @@ use crate::{
     (status = 200, description = "The created environment", body = CreateEnvironmentResponse),
     (status = 403, description = "Admin only", body = mogh_error::Serror),
     (status = 409, description = "The encryption key is archived or awaits initialization", body = mogh_error::Serror),
-    (status = 503, description = "The encryption key fails to load (its KMS / key provider cannot be reached)", body = mogh_error::Serror),
+    (status = 503, description = "The encryption key fails to load (its KMS / provider cannot be reached)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -57,7 +57,7 @@ pub struct CreateEnvironment {
   /// Default: the current global default key, resolved and stored
   /// at creation. It must be usable, else nothing is created: 409
   /// for an archived key or one awaiting initialization, 503 for
-  /// one failing to load (its KMS / key provider cannot be reached,
+  /// one failing to load (its KMS / provider cannot be reached,
   /// a Disk key file is missing), the reason in the message; 400
   /// for a key that does not exist.
   pub encryption_key: Option<EncryptionKeyId>,
@@ -79,7 +79,7 @@ pub type CreateEnvironmentResponse = EnvironmentRecord;
     (status = 200, description = "The updated environment", body = UpdateEnvironmentResponse),
     (status = 403, description = "Admin only", body = mogh_error::Serror),
     (status = 409, description = "The encryption key is archived or awaits initialization", body = mogh_error::Serror),
-    (status = 503, description = "The encryption key fails to load (its KMS / key provider cannot be reached)", body = mogh_error::Serror),
+    (status = 503, description = "The encryption key fails to load (its KMS / provider cannot be reached)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]

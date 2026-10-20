@@ -66,24 +66,14 @@ export type ReadResponses = {
   GetEnvironmentsFingerprint: Types.GetEnvironmentsFingerprintResponse;
   ListArchivedSecrets: Types.ListArchivedSecretsResponse;
 
-  // ==== SECRET PROVIDER ====
-  ListSecretProviders: Types.ListSecretProvidersResponse;
-  ListArchivedSecretProviders: Types.ListArchivedSecretProvidersResponse;
-  GetSecretProvider: Types.GetSecretProviderResponse;
+  // ==== PROVIDER ====
+  ListProviders: Types.ListProvidersResponse;
+  ListArchivedProviders: Types.ListArchivedProvidersResponse;
+  GetProvider: Types.GetProviderResponse;
 
   // ==== SECRET MAPPING ====
   ListSecretMappings: Types.ListSecretMappingsResponse;
   GetSecretMapping: Types.GetSecretMappingResponse;
-
-  // ==== FILESYSTEM PROVIDER ====
-  ListFilesystemProviders: Types.ListFilesystemProvidersResponse;
-  ListArchivedFilesystemProviders: Types.ListArchivedFilesystemProvidersResponse;
-  GetFilesystemProvider: Types.GetFilesystemProviderResponse;
-
-  // ==== KEY PROVIDER ====
-  ListKeyProviders: Types.ListKeyProvidersResponse;
-  ListArchivedKeyProviders: Types.ListArchivedKeyProvidersResponse;
-  GetKeyProvider: Types.GetKeyProviderResponse;
 
   // ==== LOGIN PROVIDER ====
   ListLoginProviders: Types.ListLoginProvidersResponse;
@@ -195,39 +185,18 @@ export type WriteResponses = {
   DeleteSecretMapping: Types.DeleteSecretMappingResponse;
   BatchDeleteSecretMappings: Types.BatchDeleteSecretMappingsResponse;
 
-  // ==== SECRET PROVIDER ====
-  CreateSecretProvider: Types.CreateSecretProviderResponse;
-  UpdateSecretProvider: Types.UpdateSecretProviderResponse;
-  UpdateSecretProviderEncryptionKey: Types.UpdateSecretProviderEncryptionKeyResponse;
-  RotateSecretProviderEnvelopeKey: Types.RotateSecretProviderEnvelopeKeyResponse;
-  TestSecretProvider: Types.TestSecretProviderResponse;
-  DeleteSecretProvider: Types.DeleteSecretProviderResponse;
-  BatchDeleteSecretProviders: Types.BatchDeleteSecretProvidersResponse;
-  RestoreSecretProvider: Types.RestoreSecretProviderResponse;
-  BatchRestoreSecretProviders: Types.BatchRestoreSecretProvidersResponse;
-
-  // ==== FILESYSTEM PROVIDER ====
-  CreateFilesystemProvider: Types.CreateFilesystemProviderResponse;
-  UpdateFilesystemProvider: Types.UpdateFilesystemProviderResponse;
-  UpdateFilesystemProviderEncryptionKey: Types.UpdateFilesystemProviderEncryptionKeyResponse;
-  RotateFilesystemProviderEnvelopeKey: Types.RotateFilesystemProviderEnvelopeKeyResponse;
-  RefreshFilesystemProvider: Types.RefreshFilesystemProviderResponse;
-  TestFilesystemProvider: Types.TestFilesystemProviderResponse;
-  DeleteFilesystemProvider: Types.DeleteFilesystemProviderResponse;
-  BatchDeleteFilesystemProviders: Types.BatchDeleteFilesystemProvidersResponse;
-  RestoreFilesystemProvider: Types.RestoreFilesystemProviderResponse;
-  BatchRestoreFilesystemProviders: Types.BatchRestoreFilesystemProvidersResponse;
-
-  // ==== KEY PROVIDER ====
-  CreateKeyProvider: Types.CreateKeyProviderResponse;
-  UpdateKeyProvider: Types.UpdateKeyProviderResponse;
-  UpdateKeyProviderEncryptionKey: Types.UpdateKeyProviderEncryptionKeyResponse;
-  RotateKeyProviderEnvelopeKey: Types.RotateKeyProviderEnvelopeKeyResponse;
-  TestKeyProvider: Types.TestKeyProviderResponse;
-  DeleteKeyProvider: Types.DeleteKeyProviderResponse;
-  BatchDeleteKeyProviders: Types.BatchDeleteKeyProvidersResponse;
-  RestoreKeyProvider: Types.RestoreKeyProviderResponse;
-  BatchRestoreKeyProviders: Types.BatchRestoreKeyProvidersResponse;
+  // ==== PROVIDER ====
+  CreateProvider: Types.CreateProviderResponse;
+  UpdateProvider: Types.UpdateProviderResponse;
+  UpdateProviderEncryptionKey: Types.UpdateProviderEncryptionKeyResponse;
+  RotateProviderEnvelopeKey: Types.RotateProviderEnvelopeKeyResponse;
+  TestProvider: Types.TestProviderResponse;
+  TestRepository: Types.TestRepositoryResponse;
+  RefreshProvider: Types.RefreshProviderResponse;
+  DeleteProvider: Types.DeleteProviderResponse;
+  BatchDeleteProviders: Types.BatchDeleteProvidersResponse;
+  RestoreProvider: Types.RestoreProviderResponse;
+  BatchRestoreProviders: Types.BatchRestoreProvidersResponse;
 
   // ==== LOGIN PROVIDER ====
   RotateLoginProviderEnvelopeKey: Types.RotateLoginProviderEnvelopeKeyResponse;

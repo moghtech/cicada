@@ -3,16 +3,15 @@ use typeshare::typeshare;
 
 use crate::entities::{
   CheckpointingMode, InterpolationMode, Iso8601Timestamp, U64,
-  encryption_key::EncryptionKeyId,
-  filesystem_provider::FilesystemProviderId,
+  encryption_key::EncryptionKeyId, provider::ProviderId,
 };
 
 /// A filesystem, optionally populated from an external source:
 /// `provider` + `repo` (with optional `git_ref` / `subpath` /
 /// `source_environments`) point at a git repository or a remote
-/// Cicada filesystem on a filesystem provider, materialized by sync
+/// Cicada filesystem on a provider, materialized by sync
 /// (see
-/// [crate::entities::filesystem_provider::FilesystemProviderRecord]).
+/// [crate::entities::provider::ProviderRecord]).
 ///
 /// While `provider` is set, the source is the source of truth:
 /// node-tree writes are rejected (filesystem-level settings stay
@@ -54,11 +53,11 @@ pub struct FilesystemRecord {
   /// read-only.
   #[serde(default)]
   pub write: bool,
-  /// The filesystem provider this filesystem sources its content
+  /// The provider this filesystem sources its content
   /// from — the provider carries the endpoint and credential.
   /// Null = a hand-managed (local) filesystem; set together with
   /// `repo`.
-  pub provider: Option<FilesystemProviderId>,
+  pub provider: Option<ProviderId>,
   /// The source on the provider. Git: the repository path,
   /// appended to the provider's endpoint to form the clone URL,
   /// eg. `org/configs` on `https://github.com`. Cicada: the remote

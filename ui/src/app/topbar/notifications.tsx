@@ -47,13 +47,11 @@ const TARGET_KINDS = [
   Types.LogTargetKind.Environment,
   Types.LogTargetKind.Secret,
   Types.LogTargetKind.SecretMapping,
-  Types.LogTargetKind.SecretProvider,
   Types.LogTargetKind.Filesystem,
   Types.LogTargetKind.Node,
   Types.LogTargetKind.Checkpoint,
-  Types.LogTargetKind.FilesystemProvider,
   Types.LogTargetKind.EncryptionKey,
-  Types.LogTargetKind.KeyProvider,
+  Types.LogTargetKind.Provider,
 ];
 
 /** How many of the latest writes the dropdown lists. */

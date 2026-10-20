@@ -51,16 +51,12 @@ pub struct GetCountsResponse {
   pub environments: u32,
   /// Active secrets.
   pub secrets: u32,
-  /// Active secret providers.
-  pub secret_providers: u32,
   /// The number of secret mappings
   pub secret_mappings: u32,
-  /// Active filesystem providers.
-  pub filesystem_providers: u32,
+  /// Active providers.
+  pub providers: u32,
   /// Active encryption keys.
   pub encryption_keys: u32,
-  /// Active key providers.
-  pub key_providers: u32,
   /// The access control counts. Admin only: null for other clients.
   pub access: Option<AccessCounts>,
 }

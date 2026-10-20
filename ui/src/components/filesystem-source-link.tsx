@@ -4,8 +4,8 @@ import { Group, Text } from "@mantine/core";
 import { Types } from "cicada_client";
 import { Link } from "react-router-dom";
 
-/** "Local" for a hand-managed filesystem, or the filesystem
- * provider followed by a link to the source (the record's
+/** "Local" for a hand-managed filesystem, or the provider followed
+ * by a link to the source (the record's
  * server-derived `link`): the git repository root, or the remote
  * Cicada filesystem's page. file:// (and other non-https) endpoints
  * aren't browsable, so they render as plain text. */
@@ -17,7 +17,7 @@ export default function FilesystemSourceLink({
   // The provider's kind (the provider link reads the same record):
   // a remote Cicada filesystem's page keeps a name ending in ".git".
   const kind = useRead(
-    "GetFilesystemProvider",
+    "GetProvider",
     { id: filesystem?.provider ?? "" },
     { enabled: !!filesystem?.provider },
   ).data?.kind;
@@ -32,12 +32,12 @@ export default function FilesystemSourceLink({
   const https = /^https:\/\//i.test(filesystem.link ?? "");
   const link = !https
     ? undefined
-    : kind === Types.FilesystemProviderKind.Cicada
+    : kind === Types.ProviderKind.Cicada
       ? filesystem.link!
       : filesystem.link!.replace(/\.git$/, "");
   return (
     <Group gap="sm" wrap="nowrap">
-      <ResourceLink type="FilesystemProvider" id={filesystem.provider} />
+      <ResourceLink type="Provider" id={filesystem.provider} />
       {link ? (
         <Text
           component={Link}

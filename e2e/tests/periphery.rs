@@ -633,13 +633,14 @@ fn resilience_and_transports() {
               "environments": [prod["id"]], "all_environments": false, "filesystem_write": false, "secret_write": false }),
     )
     .unwrap();
+  // The provider's inline credential rests under the default key
+  // (the Local key every new install gets).
   let provider = core
     .write_raw(
-      "CreateSecretProvider",
+      "CreateProvider",
       json!({
-        "name": "bao", "kind": "Vault", "endpoint": bao_address, "auth_endpoint": null, "credential_id": null,
-        "namespace": null, "kv_mount": null, "auth_mount": null, "credential": "root", "encryption_key": null,
-        "token_path": null, "cache_ttl_secs": 5,
+        "name": "bao", "kind": "Vault", "endpoint": bao_address, "credential": "root",
+        "cache_ttl_secs": 5,
       }),
     )
     .unwrap();

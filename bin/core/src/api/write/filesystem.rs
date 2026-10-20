@@ -8,10 +8,7 @@ use cicada_client::{
   entities::{
     CheckpointingMode, InterpolationMode,
     filesystem::{FilesystemId, FilesystemRecord},
-    filesystem_provider::{
-      FilesystemProviderId, FilesystemProviderKind,
-      FilesystemProviderRecord,
-    },
+    provider::{ProviderId, ProviderKind, ProviderRecord},
     typeid::ResourceId as _,
   },
 };
@@ -45,8 +42,8 @@ use crate::{
 /// The source's provider, which must be active to source from (see
 /// [provider_rules::active_provider]).
 async fn active_provider(
-  provider: &FilesystemProviderId,
-) -> mogh_error::Result<FilesystemProviderRecord> {
+  provider: &ProviderId,
+) -> mogh_error::Result<ProviderRecord> {
   provider_rules::active_provider(
     &provider.0,
     "sourcing filesystems from it",
@@ -59,14 +56,22 @@ async fn active_provider(
 /// sent them (an inherited value of the other kind is dropped, an
 /// explicit one is a 400).
 fn normalize_source(
-  kind: FilesystemProviderKind,
+  kind: ProviderKind,
   source: &mut Source,
   explicit_git_ref: bool,
   explicit_environments: bool,
 ) -> mogh_error::Result<()> {
   source.subpath = validate_subpath(&source.subpath)?;
   match kind {
-    FilesystemProviderKind::Git => {
+    ProviderKind::OvhKms
+    | ProviderKind::Barbican
+    | ProviderKind::Vault => {
+      return Err(
+        anyhow!("{kind} providers serve no filesystems")
+          .status_code(StatusCode::BAD_REQUEST),
+      );
+    }
+    ProviderKind::Git => {
       source.repo = git::validate_repo(&source.repo)?;
       if !source.environments.is_empty() {
         if explicit_environments {
@@ -82,13 +87,13 @@ fn normalize_source(
         source.environments.clear();
       }
     }
-    FilesystemProviderKind::Cicada => {
+    ProviderKind::Cicada => {
       source.repo = cicada::validate_remote_filesystem(&source.repo)?;
       if source.git_ref.is_some() {
         if explicit_git_ref {
           return Err(
             anyhow!(
-              "'git_ref' only applies to git filesystem providers"
+              "'git_ref' only applies to filesystems sourced from a Git provider"
             )
             .status_code(StatusCode::BAD_REQUEST),
           );
@@ -109,11 +114,21 @@ fn normalize_source(
 /// environments are readable by the remote user. Returns the remote
 /// filesystem's interpolation mode (Cicada).
 async fn verify_source(
-  provider: &FilesystemProviderRecord,
+  provider: &ProviderRecord,
   source: &Source,
 ) -> mogh_error::Result<Option<InterpolationMode>> {
   match provider.kind {
-    FilesystemProviderKind::Git => {
+    ProviderKind::OvhKms
+    | ProviderKind::Barbican
+    | ProviderKind::Vault => Err(
+      anyhow!(
+        "Provider '{}' is a {} provider: it serves no filesystems",
+        provider.name,
+        provider.kind
+      )
+      .status_code(StatusCode::BAD_REQUEST),
+    ),
+    ProviderKind::Git => {
       git::verify_source(
         provider,
         &source.repo,
@@ -122,7 +137,7 @@ async fn verify_source(
       .await?;
       Ok(None)
     }
-    FilesystemProviderKind::Cicada => cicada::verify_source(
+    ProviderKind::Cicada => cicada::verify_source(
       provider,
       &source.repo,
       &source.subpath,
@@ -490,18 +505,15 @@ impl Resolve<WriteArgs> for UpdateFilesystem {
         // per-node modes alone) resets them.
         let from_cicada = match &current {
           Some(current) if current.provider != merged.provider => {
-            query::filesystem_provider::get_filesystem_provider(
-              &current.provider.0,
-            )
-            .await
-            .is_ok_and(|previous| {
-              previous.kind == FilesystemProviderKind::Cicada
-            })
+            query::provider::get_provider(&current.provider.0)
+              .await
+              .is_ok_and(|previous| {
+                previous.kind == ProviderKind::Cicada
+              })
           }
           _ => false,
         };
-        if from_cicada && provider.kind == FilesystemProviderKind::Git
-        {
+        if from_cicada && provider.kind == ProviderKind::Git {
           SourceChange::SetResetModes(merged)
         } else {
           SourceChange::Set(merged)

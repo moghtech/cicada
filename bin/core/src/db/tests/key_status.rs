@@ -13,7 +13,7 @@ use cicada_client::{
   entities::{
     checkpoint::CheckpointTarget,
     encryption_key::{EncryptionKeyId, EncryptionKeyKind},
-    key_provider::KeyProviderKind,
+    provider::ProviderKind,
   },
 };
 use mogh_resolver::Resolve as _;
@@ -44,11 +44,13 @@ pub(super) async fn key_status_suite() {
     crate::db::sql::new_id()
   ));
   std::fs::write(&token, "test-token").unwrap();
-  let provider = query::key_provider::create_key_provider(
-    query::key_provider::CreateKeyProviderQuery {
+  let provider = query::provider::create_provider(
+    query::provider::CreateProviderQuery {
+      cache_ttl_secs: 120,
+      poll_interval_secs: 300,
       id: crate::db::sql::new_id(),
       name: String::from("ks-unreachable"),
-      kind: KeyProviderKind::Vault,
+      kind: ProviderKind::Vault,
       endpoint: format!("http://127.0.0.1:{closed}"),
       auth_endpoint: None,
       kms_id: None,
@@ -224,10 +226,10 @@ pub(super) async fn key_status_suite() {
   for key in [&usable.id, &cold.id, &unreachable.id] {
     purge_key(key).await;
   }
-  query::key_provider::delete_key_provider(provider.id.0.clone())
+  query::provider::delete_provider(provider.id.0.clone())
     .await
     .unwrap();
-  query::key_provider::delete_key_provider(provider.id.0.clone())
+  query::provider::delete_provider(provider.id.0.clone())
     .await
     .unwrap();
   let _ = std::fs::remove_file(&token);

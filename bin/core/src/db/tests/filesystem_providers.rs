@@ -1,4 +1,5 @@
 use super::*;
+use cicada_client::entities::provider::ProviderResource;
 
 /// Filesystem providers at the query layer: claims hydrate onto
 /// records, exclusivity is a database constraint with friendly
@@ -11,23 +12,21 @@ pub(super) async fn filesystem_providers_suite() {
     api::write::UpdateFilesystem,
     entities::{
       filesystem::FilesystemId,
-      filesystem_provider::{
-        FilesystemProviderId, FilesystemProviderKind,
-      },
       node::NodeKind,
+      provider::{ProviderId, ProviderKind},
     },
   };
 
   use crate::db::query::filesystem::SourceChange;
-  use crate::db::query::filesystem_provider as fp;
   use crate::db::query::filesystem_source as fs_source;
+  use crate::db::query::provider as fp;
   use crate::db::sql::new_id;
 
   let fs_a = filesystem("fp-a").await;
   let fs_b = filesystem("fp-b").await;
 
   let source = |filesystem: &FilesystemId,
-                provider: &FilesystemProviderId,
+                provider: &ProviderId,
                 repo: &str,
                 subpath: &str,
                 git_ref: Option<&str>| {
@@ -63,23 +62,47 @@ pub(super) async fn filesystem_providers_suite() {
   };
 
   // The provider is just the host: endpoint + credential.
-  let provider = fp::create_filesystem_provider(
-    fp::CreateFilesystemProviderQuery {
-      credential_id: None,
-      id: new_id(),
-      name: String::from("host"),
-      kind: FilesystemProviderKind::Git,
-      endpoint: String::from("https://example.com"),
-      poll_interval_secs: 300,
-      token_path: None,
-      encryption_key: None,
-      credential: None,
-      jwt_path: None,
-    },
-  )
+  let provider = fp::create_provider(fp::CreateProviderQuery {
+    auth_endpoint: None,
+    kms_id: None,
+    namespace: None,
+    kv_mount: None,
+    auth_mount: None,
+    role: None,
+    federation_idp: None,
+    federation_protocol: None,
+    project_id: None,
+    certificate_path: None,
+    certificate_key_path: None,
+    cache_ttl_secs: 120,
+    credential_id: None,
+    id: new_id(),
+    name: String::from("host"),
+    kind: ProviderKind::Git,
+    endpoint: String::from("https://example.com"),
+    poll_interval_secs: 300,
+    token_path: None,
+    encryption_key: None,
+    credential: None,
+    jwt_path: None,
+  })
   .await
   .unwrap();
-  assert_eq!(fp::count_filesystem_providers().await.unwrap(), 1);
+  assert!(
+    fp::list_all_providers(
+      &[],
+      Page::ALL,
+      Default::default(),
+      fp::ProviderFilter {
+        serves: Some(ProviderResource::Filesystems),
+        ..Default::default()
+      },
+    )
+    .await
+    .unwrap()
+    .iter()
+    .any(|p| p.id == provider.id)
+  );
 
   // Filesystems name their repository themselves: two sources on
   // the same provider, different repos.
@@ -171,7 +194,7 @@ pub(super) async fn filesystem_providers_suite() {
   .await
   .unwrap();
   assert!(
-    fp::get_filesystem_provider(&provider.id.0)
+    fp::get_provider(&provider.id.0)
       .await
       .unwrap()
       .last_sync
@@ -215,20 +238,30 @@ pub(super) async fn filesystem_providers_suite() {
 
   // Moving a source onto another provider resets its status too,
   // and the old provider no longer lists it.
-  let provider2 = fp::create_filesystem_provider(
-    fp::CreateFilesystemProviderQuery {
-      credential_id: None,
-      id: new_id(),
-      name: String::from("host2"),
-      kind: FilesystemProviderKind::Git,
-      endpoint: String::from("https://example.org"),
-      poll_interval_secs: 300,
-      token_path: None,
-      encryption_key: None,
-      credential: None,
-      jwt_path: None,
-    },
-  )
+  let provider2 = fp::create_provider(fp::CreateProviderQuery {
+    auth_endpoint: None,
+    kms_id: None,
+    namespace: None,
+    kv_mount: None,
+    auth_mount: None,
+    role: None,
+    federation_idp: None,
+    federation_protocol: None,
+    project_id: None,
+    certificate_path: None,
+    certificate_key_path: None,
+    cache_ttl_secs: 120,
+    credential_id: None,
+    id: new_id(),
+    name: String::from("host2"),
+    kind: ProviderKind::Git,
+    endpoint: String::from("https://example.org"),
+    poll_interval_secs: 300,
+    token_path: None,
+    encryption_key: None,
+    credential: None,
+    jwt_path: None,
+  })
   .await
   .unwrap();
   fs_source::update_source_status(
@@ -270,18 +303,29 @@ pub(super) async fn filesystem_providers_suite() {
   ))
   .await
   .unwrap();
-  fp::delete_filesystem_provider(provider2.id.0.clone())
-    .await
-    .unwrap();
-  fp::delete_filesystem_provider(provider2.id.0.clone())
-    .await
-    .unwrap();
+  fp::delete_provider(provider2.id.0.clone()).await.unwrap();
+  fp::delete_provider(provider2.id.0.clone()).await.unwrap();
 
   // Poll query: interval 0 is never due; 300 with a stale sync
   // is. (provider2 is gone; only `provider` can be due.)
-  fp::update_filesystem_provider(
-    fp::UpdateFilesystemProviderQuery {
-      clear_credential_id: false,
+  fp::update_provider(
+    UpdateProvider {
+      auth_endpoint: None,
+      namespace: None,
+      kv_mount: None,
+      auth_mount: None,
+      role: None,
+      credential: None,
+      certificate: None,
+      certificate_key: None,
+      encryption_key: None,
+      certificate_path: None,
+      certificate_key_path: None,
+      federation_idp: None,
+      federation_protocol: None,
+      project_id: None,
+      clear_credential: None,
+      cache_ttl_secs: None,
       credential_id: None,
       id: provider.id.clone(),
       name: None,
@@ -289,22 +333,42 @@ pub(super) async fn filesystem_providers_suite() {
       poll_interval_secs: Some(0),
       token_path: None,
       jwt_path: None,
-      clear_jwt_path: false,
     },
     fp::UpdateCredential::Keep,
+    fp::ClearFields {
+      credential_id: false,
+      jwt_path: false,
+      ..Default::default()
+    },
+    |_, _| Ok(()),
     |_| Ok(()),
   )
   .await
   .unwrap();
+  let due = fp::list_providers_to_sync().await.unwrap();
   assert!(
-    fp::list_filesystem_providers_to_sync()
-      .await
-      .unwrap()
-      .is_empty()
+    due.is_empty(),
+    "{:?}",
+    due.iter().map(|p| p.name.as_str()).collect::<Vec<_>>()
   );
-  fp::update_filesystem_provider(
-    fp::UpdateFilesystemProviderQuery {
-      clear_credential_id: false,
+  fp::update_provider(
+    UpdateProvider {
+      auth_endpoint: None,
+      namespace: None,
+      kv_mount: None,
+      auth_mount: None,
+      role: None,
+      credential: None,
+      certificate: None,
+      certificate_key: None,
+      encryption_key: None,
+      certificate_path: None,
+      certificate_key_path: None,
+      federation_idp: None,
+      federation_protocol: None,
+      project_id: None,
+      clear_credential: None,
+      cache_ttl_secs: None,
       credential_id: None,
       id: provider.id.clone(),
       name: None,
@@ -312,31 +376,34 @@ pub(super) async fn filesystem_providers_suite() {
       poll_interval_secs: Some(300),
       token_path: None,
       jwt_path: None,
-      clear_jwt_path: false,
     },
     fp::UpdateCredential::Keep,
+    fp::ClearFields {
+      credential_id: false,
+      jwt_path: false,
+      ..Default::default()
+    },
+    |_, _| Ok(()),
     |_| Ok(()),
   )
   .await
   .unwrap();
   // last_sync was just now: not due yet.
-  assert!(
-    fp::list_filesystem_providers_to_sync()
-      .await
-      .unwrap()
-      .is_empty()
-  );
+  assert!(fp::list_providers_to_sync().await.unwrap().is_empty());
   sqlx::query(
-    "UPDATE filesystem_providers \
+    "UPDATE providers \
     SET last_sync = now() - interval '1 hour' WHERE id = $1",
   )
   .bind(crate::db::sql::id_uuid(&provider.id).unwrap())
   .execute(crate::db::pool())
   .await
   .unwrap();
-  assert_eq!(
-    fp::list_filesystem_providers_to_sync().await.unwrap().len(),
-    1
+  assert!(
+    fp::list_providers_to_sync()
+      .await
+      .unwrap()
+      .iter()
+      .any(|p| p.id == provider.id)
   );
 
   // Inline credential storage, sharing the secret provider shape.
@@ -363,9 +430,24 @@ pub(super) async fn filesystem_providers_suite() {
     .unwrap();
     key.id
   };
-  fp::update_filesystem_provider(
-    fp::UpdateFilesystemProviderQuery {
-      clear_credential_id: false,
+  fp::update_provider(
+    UpdateProvider {
+      auth_endpoint: None,
+      namespace: None,
+      kv_mount: None,
+      auth_mount: None,
+      role: None,
+      credential: None,
+      certificate: None,
+      certificate_key: None,
+      encryption_key: None,
+      certificate_path: None,
+      certificate_key_path: None,
+      federation_idp: None,
+      federation_protocol: None,
+      project_id: None,
+      clear_credential: None,
+      cache_ttl_secs: None,
       credential_id: None,
       id: provider.id.clone(),
       name: None,
@@ -373,17 +455,23 @@ pub(super) async fn filesystem_providers_suite() {
       poll_interval_secs: None,
       token_path: None,
       jwt_path: None,
-      clear_jwt_path: false,
     },
     fp::UpdateCredential::Inline(
       key_id.clone(),
       encrypted_data("fp"),
+      None,
     ),
+    fp::ClearFields {
+      credential_id: false,
+      jwt_path: false,
+      ..Default::default()
+    },
+    |_, _| Ok(()),
     |_| Ok(()),
   )
   .await
   .unwrap();
-  let stored = fp::get_filesystem_provider_credential(&provider.id)
+  let stored = fp::get_provider_credential(&provider.id)
     .await
     .unwrap()
     .unwrap();
@@ -397,9 +485,24 @@ pub(super) async fn filesystem_providers_suite() {
     .unwrap()
   );
   // Clear drops the credential (public repositories).
-  fp::update_filesystem_provider(
-    fp::UpdateFilesystemProviderQuery {
-      clear_credential_id: false,
+  fp::update_provider(
+    UpdateProvider {
+      auth_endpoint: None,
+      namespace: None,
+      kv_mount: None,
+      auth_mount: None,
+      role: None,
+      credential: None,
+      certificate: None,
+      certificate_key: None,
+      encryption_key: None,
+      certificate_path: None,
+      certificate_key_path: None,
+      federation_idp: None,
+      federation_protocol: None,
+      project_id: None,
+      clear_credential: None,
+      cache_ttl_secs: None,
       credential_id: None,
       id: provider.id.clone(),
       name: None,
@@ -407,15 +510,20 @@ pub(super) async fn filesystem_providers_suite() {
       poll_interval_secs: None,
       token_path: None,
       jwt_path: None,
-      clear_jwt_path: false,
     },
     fp::UpdateCredential::Clear,
+    fp::ClearFields {
+      credential_id: false,
+      jwt_path: false,
+      ..Default::default()
+    },
+    |_, _| Ok(()),
     |_| Ok(()),
   )
   .await
   .unwrap();
   assert!(
-    fp::get_filesystem_provider_credential(&provider.id)
+    fp::get_provider_credential(&provider.id)
       .await
       .unwrap()
       .is_none()
@@ -524,9 +632,7 @@ pub(super) async fn filesystem_providers_suite() {
   // Archiving the provider keeps the sources (the guard still
   // names the archived holder).
   let archived =
-    fp::delete_filesystem_provider(provider.id.0.clone())
-      .await
-      .unwrap();
+    fp::delete_provider(provider.id.0.clone()).await.unwrap();
   assert!(archived.archived.is_some());
   let (_, _, holder_archived) =
     fs_source::source_provider(&fs_a.id).await.unwrap().unwrap();
@@ -539,7 +645,7 @@ pub(super) async fn filesystem_providers_suite() {
     2
   );
   assert_eq!(
-    fp::list_archived_filesystem_providers(&[], Page::ALL)
+    fp::list_archived_providers(&[], Page::ALL)
       .await
       .unwrap()
       .len(),
@@ -547,9 +653,8 @@ pub(super) async fn filesystem_providers_suite() {
   );
 
   // Restore resumes with the sources intact.
-  let restored = fp::restore_filesystem_provider(provider.id.clone())
-    .await
-    .unwrap();
+  let restored =
+    fp::restore_provider(provider.id.clone()).await.unwrap();
   assert!(restored.archived.is_none());
   assert_eq!(
     fs_source::list_provider_sources(&provider.id)
@@ -560,12 +665,8 @@ pub(super) async fn filesystem_providers_suite() {
   );
 
   // Purge releases the sources and clears the synced markers.
-  fp::delete_filesystem_provider(provider.id.0.clone())
-    .await
-    .unwrap();
-  fp::delete_filesystem_provider(provider.id.0.clone())
-    .await
-    .unwrap();
+  fp::delete_provider(provider.id.0.clone()).await.unwrap();
+  fp::delete_provider(provider.id.0.clone()).await.unwrap();
   assert!(
     fs_source::source_provider(&fs_a.id)
       .await
@@ -591,33 +692,41 @@ pub(super) async fn filesystem_providers_suite() {
   );
 
   // A credential move is compare-and-swap on the envelope it read
-  // (like every other envelope move): an UpdateFilesystemProvider
+  // (like every other envelope move): an UpdateProvider
   // that stored a fresh token in between is never silently
   // reverted to the old one.
-  let cas = fp::create_filesystem_provider(
-    fp::CreateFilesystemProviderQuery {
-      credential_id: None,
-      id: new_id(),
-      name: String::from("host-cas"),
-      kind: FilesystemProviderKind::Git,
-      endpoint: String::from("https://example.com"),
-      poll_interval_secs: 300,
-      token_path: None,
-      encryption_key: Some(crate::db::sql::id_uuid(&key_id).unwrap()),
-      credential: Some(encrypted_data("fp-cas")),
-      jwt_path: None,
-    },
-  )
+  let cas = fp::create_provider(fp::CreateProviderQuery {
+    auth_endpoint: None,
+    kms_id: None,
+    namespace: None,
+    kv_mount: None,
+    auth_mount: None,
+    role: None,
+    federation_idp: None,
+    federation_protocol: None,
+    project_id: None,
+    certificate_path: None,
+    certificate_key_path: None,
+    cache_ttl_secs: 120,
+    credential_id: None,
+    id: new_id(),
+    name: String::from("host-cas"),
+    kind: ProviderKind::Git,
+    endpoint: String::from("https://example.com"),
+    poll_interval_secs: 300,
+    token_path: None,
+    encryption_key: Some(crate::db::sql::id_uuid(&key_id).unwrap()),
+    credential: Some(encrypted_data("fp-cas")),
+    jwt_path: None,
+  })
   .await
   .unwrap();
-  let read = fp::get_filesystem_provider_credential(&cas.id)
-    .await
-    .unwrap()
-    .unwrap();
+  let read =
+    fp::get_provider_credential(&cas.id).await.unwrap().unwrap();
   // The concurrent credential update lands after the move read
   // the envelope it means to rewrap.
   assert!(
-    fp::update_filesystem_provider_credential_if(
+    fp::update_provider_credential_if(
       &cas.id,
       &key_id,
       encrypted_data("fp-cas-new"),
@@ -635,10 +744,8 @@ pub(super) async fn filesystem_providers_suite() {
   .await
   .expect_err("a move from a stale read must not land");
   assert_eq!(refused.status, axum::http::StatusCode::CONFLICT);
-  let current = fp::get_filesystem_provider_credential(&cas.id)
-    .await
-    .unwrap()
-    .unwrap();
+  let current =
+    fp::get_provider_credential(&cas.id).await.unwrap().unwrap();
   assert_eq!(
     current.data, "fp-cas-new-data",
     "the concurrent credential survives the refused move"
@@ -653,7 +760,7 @@ pub(super) async fn filesystem_providers_suite() {
   .await
   .unwrap();
   assert_eq!(
-    fp::get_filesystem_provider_credential(&cas.id)
+    fp::get_provider_credential(&cas.id)
       .await
       .unwrap()
       .unwrap()
@@ -665,16 +772,28 @@ pub(super) async fn filesystem_providers_suite() {
   // `https://<token>@github.com` shortcut would publish the token
   // as the filesystem's `link` (and in connection errors). 400 at
   // create and at update, alongside the cleartext-http refusal.
-  use cicada_client::api::write::{
-    CreateFilesystemProvider, UpdateFilesystemProvider,
-  };
+  use cicada_client::api::write::{CreateProvider, UpdateProvider};
   use mogh_resolver::Resolve as _;
   let args =
     write_args(super_admin_client("fp-endpoint-admin").await);
-  let refused = CreateFilesystemProvider {
+  let refused = CreateProvider {
+    kms_id: None,
+    auth_endpoint: None,
+    namespace: None,
+    kv_mount: None,
+    auth_mount: None,
+    role: None,
+    certificate: None,
+    certificate_key: None,
+    certificate_path: None,
+    certificate_key_path: None,
+    federation_idp: None,
+    federation_protocol: None,
+    project_id: None,
+    cache_ttl_secs: None,
     credential_id: None,
     name: String::from("host-userinfo"),
-    kind: Some(FilesystemProviderKind::Git),
+    kind: ProviderKind::Git,
     endpoint: String::from("https://ghp_token@github.com"),
     poll_interval_secs: None,
     credential: None,
@@ -692,7 +811,20 @@ pub(super) async fn filesystem_providers_suite() {
     "{:#}",
     refused.error
   );
-  let refused = UpdateFilesystemProvider {
+  let refused = UpdateProvider {
+    auth_endpoint: None,
+    namespace: None,
+    kv_mount: None,
+    auth_mount: None,
+    role: None,
+    certificate: None,
+    certificate_key: None,
+    certificate_path: None,
+    certificate_key_path: None,
+    federation_idp: None,
+    federation_protocol: None,
+    project_id: None,
+    cache_ttl_secs: None,
     credential_id: None,
     id: cas.id.clone(),
     name: None,
@@ -709,23 +841,32 @@ pub(super) async fn filesystem_providers_suite() {
   .expect_err("userinfo endpoints are refused");
   assert_eq!(refused.status, axum::http::StatusCode::BAD_REQUEST);
   assert_eq!(
-    fp::get_filesystem_provider(&cas.id.0)
-      .await
-      .unwrap()
-      .endpoint,
+    fp::get_provider(&cas.id.0).await.unwrap().endpoint,
     "https://example.com",
     "the refused update leaves the endpoint alone"
   );
-  fp::delete_filesystem_provider(cas.id.0.clone())
-    .await
-    .unwrap();
+  fp::delete_provider(cas.id.0.clone()).await.unwrap();
 
   // A credential is trimmed like every other provider kind's: a
   // whitespace-only one is no credential at all, never stored.
-  let blank = CreateFilesystemProvider {
+  let blank = CreateProvider {
+    kms_id: None,
+    auth_endpoint: None,
+    namespace: None,
+    kv_mount: None,
+    auth_mount: None,
+    role: None,
+    certificate: None,
+    certificate_key: None,
+    certificate_path: None,
+    certificate_key_path: None,
+    federation_idp: None,
+    federation_protocol: None,
+    project_id: None,
+    cache_ttl_secs: None,
     credential_id: None,
     name: String::from("host-blank-credential"),
-    kind: Some(FilesystemProviderKind::Git),
+    kind: ProviderKind::Git,
     endpoint: String::from("https://example.com"),
     poll_interval_secs: None,
     credential: Some(String::from("  \n")),
@@ -738,9 +879,7 @@ pub(super) async fn filesystem_providers_suite() {
   .unwrap();
   assert!(!blank.credential_set);
   for _ in 0..2 {
-    fp::delete_filesystem_provider(blank.id.0.clone())
-      .await
-      .unwrap();
+    fp::delete_provider(blank.id.0.clone()).await.unwrap();
   }
 
   // Cicada providers (another Cicada Core) are reached over
@@ -752,25 +891,36 @@ pub(super) async fn filesystem_providers_suite() {
   let signing =
     mogh_pki::EncodedKeyPair::generate(mogh_pki::PkiKind::Signature)
       .unwrap();
-  let cicada = |endpoint: &str| CreateFilesystemProvider {
+  let cicada = |endpoint: &str| CreateProvider {
+    kms_id: None,
+    auth_endpoint: None,
+    namespace: None,
+    kv_mount: None,
+    auth_mount: None,
+    role: None,
+    certificate: None,
+    certificate_key: None,
+    certificate_path: None,
+    certificate_key_path: None,
+    federation_idp: None,
+    federation_protocol: None,
+    project_id: None,
+    cache_ttl_secs: None,
     credential_id: None,
     name: String::from("fp-cicada-refused"),
-    kind: Some(FilesystemProviderKind::Cicada),
+    kind: ProviderKind::Cicada,
     endpoint: String::from(endpoint),
     poll_interval_secs: None,
     credential: Some(signing.private.as_str().to_string()),
-    encryption_key: None,
+    encryption_key: Some(key_id.clone()),
     token_path: None,
     jwt_path: None,
   };
-  let providers = fp::count_filesystem_providers().await.unwrap();
+  let providers = fp::count_providers().await.unwrap();
   for (request, expected) in [
     // http passes the rules (like for Cicada secret providers):
     // the verification then fails at the connection.
-    (
-      cicada("http://127.0.0.1:1"),
-      "Filesystem provider verification failed",
-    ),
+    (cicada("http://127.0.0.1:1"), "Provider verification failed"),
     (cicada("file:///srv/cicada"), "never a local path"),
     (cicada("/srv/cicada"), "must be the remote Core's address"),
     (
@@ -782,28 +932,29 @@ pub(super) async fn filesystem_providers_suite() {
       "must not carry a query or a fragment",
     ),
     (
-      CreateFilesystemProvider {
+      CreateProvider {
         credential: None,
+        encryption_key: None,
         ..cicada("https://cicada.example.com")
       },
       "require a credential",
     ),
     (
-      CreateFilesystemProvider {
+      CreateProvider {
         credential_id: Some(String::from("role-id")),
         ..cicada("https://cicada.example.com")
       },
       "must be the remote api key (K_…_K)",
     ),
     (
-      CreateFilesystemProvider {
+      CreateProvider {
         credential: Some(String::from("S_fp_cicada_secret_S")),
         ..cicada("https://cicada.example.com")
       },
       "looks like an api key",
     ),
     (
-      CreateFilesystemProvider {
+      CreateProvider {
         credential_id: Some(String::from("K_fp_cicada_K")),
         credential: Some(String::from("K_fp_cicada_K:S_fp_cicada_S")),
         ..cicada("https://cicada.example.com")
@@ -811,13 +962,13 @@ pub(super) async fn filesystem_providers_suite() {
       "goes in 'credential_id'",
     ),
     (
-      CreateFilesystemProvider {
-        kind: Some(FilesystemProviderKind::Git),
+      CreateProvider {
+        kind: ProviderKind::Git,
         credential_id: Some(String::from("K_fp_git_K")),
         credential: None,
         ..cicada("https://git.example.com")
       },
-      "'credential_id' only applies to Cicada providers",
+      "'credential_id' does not apply to Git providers",
     ),
   ] {
     let credential = request.credential.clone();
@@ -839,20 +990,31 @@ pub(super) async fn filesystem_providers_suite() {
       );
     }
   }
-  assert_eq!(
-    fp::count_filesystem_providers().await.unwrap(),
-    providers
-  );
+  assert_eq!(fp::count_providers().await.unwrap(), providers);
 
   // An update syncs the sourced filesystems inline only when it
   // changes how the repositories are reached (compared against the
   // stored record), not on a rename or on the current values sent
   // again. A provider without sources still stamps `last_sync`
   // when it syncs, which is what this watches.
-  let resync = CreateFilesystemProvider {
+  let resync = CreateProvider {
+    kms_id: None,
+    auth_endpoint: None,
+    namespace: None,
+    kv_mount: None,
+    auth_mount: None,
+    role: None,
+    certificate: None,
+    certificate_key: None,
+    certificate_path: None,
+    certificate_key_path: None,
+    federation_idp: None,
+    federation_protocol: None,
+    project_id: None,
+    cache_ttl_secs: None,
     credential_id: None,
     name: String::from("fp-resync"),
-    kind: Some(FilesystemProviderKind::Git),
+    kind: ProviderKind::Git,
     endpoint: String::from("https://resync.example.com"),
     poll_interval_secs: None,
     credential: None,
@@ -868,7 +1030,20 @@ pub(super) async fn filesystem_providers_suite() {
                 endpoint: Option<&str>,
                 token_path: Option<&str>,
                 clear_credential: Option<bool>| {
-    UpdateFilesystemProvider {
+    UpdateProvider {
+      auth_endpoint: None,
+      namespace: None,
+      kv_mount: None,
+      auth_mount: None,
+      role: None,
+      certificate: None,
+      certificate_key: None,
+      certificate_path: None,
+      certificate_key_path: None,
+      federation_idp: None,
+      federation_protocol: None,
+      project_id: None,
+      cache_ttl_secs: None,
       credential_id: None,
       id: resync.id.clone(),
       name: name.map(String::from),
@@ -881,12 +1056,8 @@ pub(super) async fn filesystem_providers_suite() {
       jwt_path: None,
     }
   };
-  let last_sync = async || {
-    fp::get_filesystem_provider(&resync.id.0)
-      .await
-      .unwrap()
-      .last_sync
-  };
+  let last_sync =
+    async || fp::get_provider(&resync.id.0).await.unwrap().last_sync;
   // A rename resending the current endpoint (normalized the same
   // way, trailing `/` and all) and token file syncs nothing.
   let renamed = update(
@@ -939,15 +1110,9 @@ pub(super) async fn filesystem_providers_suite() {
     .await
     .unwrap();
   assert_eq!(last_sync().await, after_clear);
-  fp::delete_filesystem_provider(resync.id.0.clone())
-    .await
-    .unwrap();
-  fp::delete_filesystem_provider(resync.id.0.clone())
-    .await
-    .unwrap();
-  fp::delete_filesystem_provider(cas.id.0.clone())
-    .await
-    .unwrap();
+  fp::delete_provider(resync.id.0.clone()).await.unwrap();
+  fp::delete_provider(resync.id.0.clone()).await.unwrap();
+  fp::delete_provider(cas.id.0.clone()).await.unwrap();
 
   // Cleanup: the filesystems go first (their nodes pin the key).
   for fs in [fs_a.id, fs_b.id] {
@@ -980,8 +1145,8 @@ pub(super) async fn managed_archive_purge_suite() {
   use mogh_resolver::Resolve as _;
 
   use crate::db::query::filesystem::SourceChange;
-  use crate::db::query::filesystem_provider as fp;
   use crate::db::query::filesystem_source as fs_source;
+  use crate::db::query::provider as fp;
   use crate::db::sql::new_id;
 
   let args = write_args(
@@ -1035,20 +1200,30 @@ pub(super) async fn managed_archive_purge_suite() {
   .unwrap();
 
   // Convert to a provider source: the filesystem is now managed.
-  let provider = fp::create_filesystem_provider(
-    fp::CreateFilesystemProviderQuery {
-      credential_id: None,
-      id: new_id(),
-      name: String::from("managed-archive-host"),
-      kind: cicada_client::entities::filesystem_provider::FilesystemProviderKind::Git,
-      endpoint: String::from("https://example.com"),
-      poll_interval_secs: 300,
-      token_path: None,
-      encryption_key: None,
-      credential: None,
-      jwt_path: None,
-    },
-  )
+  let provider = fp::create_provider(fp::CreateProviderQuery {
+    auth_endpoint: None,
+    kms_id: None,
+    namespace: None,
+    kv_mount: None,
+    auth_mount: None,
+    role: None,
+    federation_idp: None,
+    federation_protocol: None,
+    project_id: None,
+    certificate_path: None,
+    certificate_key_path: None,
+    cache_ttl_secs: 120,
+    credential_id: None,
+    id: new_id(),
+    name: String::from("managed-archive-host"),
+    kind: cicada_client::entities::provider::ProviderKind::Git,
+    endpoint: String::from("https://example.com"),
+    poll_interval_secs: 300,
+    token_path: None,
+    encryption_key: None,
+    credential: None,
+    jwt_path: None,
+  })
   .await
   .unwrap();
   query::filesystem::update_filesystem(
@@ -1098,7 +1273,7 @@ pub(super) async fn managed_archive_purge_suite() {
   .await
   .unwrap_err();
   assert!(
-    format!("{err:?}").contains("sourced from filesystem provider"),
+    format!("{err:?}").contains("sourced from provider"),
     "{err:?}"
   );
 
@@ -1113,7 +1288,7 @@ pub(super) async fn managed_archive_purge_suite() {
   .await
   .unwrap_err();
   assert!(
-    format!("{err:?}").contains("sourced from filesystem provider"),
+    format!("{err:?}").contains("sourced from provider"),
     "{err:?}"
   );
   let err = cicada_client::api::write::BatchRestoreNodes {
@@ -1125,7 +1300,7 @@ pub(super) async fn managed_archive_purge_suite() {
   .await
   .unwrap_err();
   assert!(
-    format!("{err:?}").contains("sourced from filesystem provider"),
+    format!("{err:?}").contains("sourced from provider"),
     "{err:?}"
   );
 
@@ -1175,7 +1350,7 @@ pub(super) async fn managed_archive_purge_suite() {
   .await
   .unwrap_err();
   assert!(
-    format!("{err:?}").contains("sourced from filesystem provider"),
+    format!("{err:?}").contains("sourced from provider"),
     "{err:?}"
   );
   let err = BatchDeleteNodes {
@@ -1187,18 +1362,14 @@ pub(super) async fn managed_archive_purge_suite() {
   .await
   .unwrap_err();
   assert!(
-    format!("{err:?}").contains("sourced from filesystem provider"),
+    format!("{err:?}").contains("sourced from provider"),
     "{err:?}"
   );
 
   // Cleanup: purge the provider (releases the source), then the
   // filesystem.
-  fp::delete_filesystem_provider(provider.id.0.clone())
-    .await
-    .unwrap();
-  fp::delete_filesystem_provider(provider.id.0.clone())
-    .await
-    .unwrap();
+  fp::delete_provider(provider.id.0.clone()).await.unwrap();
+  fp::delete_provider(provider.id.0.clone()).await.unwrap();
   query::filesystem::delete_filesystem(fs.id.clone())
     .await
     .unwrap();
@@ -1213,8 +1384,8 @@ pub(super) async fn managed_archive_purge_suite() {
 pub(super) async fn git_partial_sync_suite() {
   use crate::clients::git::{Git, GitRef};
   use crate::db::query::filesystem::SourceChange;
-  use crate::db::query::filesystem_provider as fp;
   use crate::db::query::filesystem_source as fs_source;
+  use crate::db::query::provider as fp;
   use crate::db::sql::new_id;
   use crate::filesystem_providers::{
     Contents, apply_tree, git::GitContents, prepare,
@@ -1266,20 +1437,30 @@ pub(super) async fn git_partial_sync_suite() {
   // A filesystem sourced from the repository.
   let key = seeded_memory_key("partial-sync-key", 121).await;
   let fs = keyed_filesystem("partial-sync-fs", &key.id).await;
-  let provider = fp::create_filesystem_provider(
-    fp::CreateFilesystemProviderQuery {
-      credential_id: None,
-      id: new_id(),
-      name: String::from("partial-sync-host"),
-      kind: cicada_client::entities::filesystem_provider::FilesystemProviderKind::Git,
-      endpoint: base.to_str().unwrap().to_string(),
-      poll_interval_secs: 300,
-      token_path: None,
-      encryption_key: None,
-      credential: None,
-      jwt_path: None,
-    },
-  )
+  let provider = fp::create_provider(fp::CreateProviderQuery {
+    auth_endpoint: None,
+    kms_id: None,
+    namespace: None,
+    kv_mount: None,
+    auth_mount: None,
+    role: None,
+    federation_idp: None,
+    federation_protocol: None,
+    project_id: None,
+    certificate_path: None,
+    certificate_key_path: None,
+    cache_ttl_secs: 120,
+    credential_id: None,
+    id: new_id(),
+    name: String::from("partial-sync-host"),
+    kind: cicada_client::entities::provider::ProviderKind::Git,
+    endpoint: base.to_str().unwrap().to_string(),
+    poll_interval_secs: 300,
+    token_path: None,
+    encryption_key: None,
+    credential: None,
+    jwt_path: None,
+  })
   .await
   .unwrap();
   query::filesystem::update_filesystem(
@@ -1422,79 +1603,85 @@ pub(super) async fn filesystem_provider_delete_races_suite() {
 
   use cicada_client::{
     api::write::{
-      BatchDeleteFilesystemProviders, DeleteFilesystemProvider,
-      UpdateFilesystem,
+      BatchDeleteProviders, DeleteProvider, UpdateFilesystem,
     },
     entities::{
       filesystem::FilesystemId,
-      filesystem_provider::{
-        FilesystemProviderId, FilesystemProviderKind,
-      },
+      provider::{ProviderId, ProviderKind},
     },
   };
   use mogh_error::StatusCode;
   use mogh_resolver::Resolve as _;
 
   use crate::db::query::filesystem::SourceChange;
-  use crate::db::query::filesystem_provider as fp;
   use crate::db::query::filesystem_source as fs_source;
+  use crate::db::query::provider as fp;
 
   let args =
     write_args(user_client("fpdr-admin", true, Vec::new()).await);
   let provider = |name: &str| {
-    fp::create_filesystem_provider(
-      fp::CreateFilesystemProviderQuery {
-        credential_id: None,
-        id: crate::db::sql::new_id(),
-        name: String::from(name),
-        kind: FilesystemProviderKind::Git,
-        endpoint: String::from("https://example.com"),
-        poll_interval_secs: 300,
-        token_path: None,
-        encryption_key: None,
-        credential: None,
-        jwt_path: None,
-      },
-    )
+    fp::create_provider(fp::CreateProviderQuery {
+      auth_endpoint: None,
+      kms_id: None,
+      namespace: None,
+      kv_mount: None,
+      auth_mount: None,
+      role: None,
+      federation_idp: None,
+      federation_protocol: None,
+      project_id: None,
+      certificate_path: None,
+      certificate_key_path: None,
+      cache_ttl_secs: 120,
+      credential_id: None,
+      id: crate::db::sql::new_id(),
+      name: String::from(name),
+      kind: ProviderKind::Git,
+      endpoint: String::from("https://example.com"),
+      poll_interval_secs: 300,
+      token_path: None,
+      encryption_key: None,
+      credential: None,
+      jwt_path: None,
+    })
   };
-  let set_source =
-    async |filesystem: &FilesystemId,
-           provider: &FilesystemProviderId| {
-      query::filesystem::update_filesystem(
-        &UpdateFilesystem {
-          source_environments: None,
-          id: filesystem.clone(),
-          name: None,
-          checkpointing: None,
-          interpolation: None,
-          encryption_key: None,
-          provider: None,
-          repo: None,
-          git_ref: None,
-          subpath: None,
-          clear_source: None,
-        },
-        SourceChange::Set(fs_source::Source {
-          environments: Vec::new(),
-          filesystem: filesystem.clone(),
-          provider: provider.clone(),
-          repo: String::from("org/races"),
-          git_ref: None,
-          subpath: String::new(),
-          synced_commit: None,
-        }),
-      )
-      .await
-      .unwrap();
-    };
+  let set_source = async |filesystem: &FilesystemId,
+                          provider: &ProviderId| {
+    query::filesystem::update_filesystem(
+      &UpdateFilesystem {
+        source_environments: None,
+        id: filesystem.clone(),
+        name: None,
+        checkpointing: None,
+        interpolation: None,
+        encryption_key: None,
+        provider: None,
+        repo: None,
+        git_ref: None,
+        subpath: None,
+        clear_source: None,
+      },
+      SourceChange::Set(fs_source::Source {
+        environments: Vec::new(),
+        filesystem: filesystem.clone(),
+        provider: provider.clone(),
+        repo: String::from("org/races"),
+        git_ref: None,
+        subpath: String::new(),
+        synced_commit: None,
+      }),
+    )
+    .await
+    .unwrap();
+  };
   let source_of = async |filesystem: &FilesystemId| {
     fs_source::source_provider(filesystem)
       .await
       .unwrap()
       .map(|(provider, _, _)| provider.0)
   };
-  let gone = async |provider: &FilesystemProviderId| {
-    fp::get_filesystem_provider(&provider.0)
+  let gone = async |provider: &ProviderId| {
+    fp::get_provider(&provider.0)
       .await
       .is_err_and(|e| e.status == StatusCode::NOT_FOUND)
   };
@@ -1511,7 +1698,7 @@ pub(super) async fn filesystem_provider_delete_races_suite() {
     .lock_owned()
     .await;
   let delete = || {
-    let request = DeleteFilesystemProvider {
+    let request = DeleteProvider {
       id: raced.id.clone(),
     };
     let args = write_args(args.client.clone());
@@ -1520,7 +1707,7 @@ pub(super) async fn filesystem_provider_delete_races_suite() {
   let (first, second) = (delete(), delete());
   tokio::time::sleep(Duration::from_millis(300)).await;
   assert!(
-    fp::get_filesystem_provider(&raced.id.0)
+    fp::get_provider(&raced.id.0)
       .await
       .is_ok_and(|provider| provider.archived.is_none()),
     "a delete acted beside a sync"
@@ -1538,12 +1725,10 @@ pub(super) async fn filesystem_provider_delete_races_suite() {
 
   // ==== a batch naming a provider twice ====
   let twice = provider("fpdr-twice").await.unwrap();
-  fp::delete_filesystem_provider(twice.id.0.clone())
-    .await
-    .unwrap();
+  fp::delete_provider(twice.id.0.clone()).await.unwrap();
   tokio::time::timeout(
     within,
-    BatchDeleteFilesystemProviders {
+    BatchDeleteProviders {
       ids: vec![twice.id.clone(), twice.id.clone()],
     }
     .resolve(&args),
@@ -1557,13 +1742,9 @@ pub(super) async fn filesystem_provider_delete_races_suite() {
   let p1 = provider("fpdr-p1").await.unwrap();
   let p2 = provider("fpdr-p2").await.unwrap();
   for p in [&p1, &p2] {
-    fp::delete_filesystem_provider(p.id.0.clone())
-      .await
-      .unwrap();
+    fp::delete_provider(p.id.0.clone()).await.unwrap();
   }
-  let batch = |ids: Vec<FilesystemProviderId>| {
-    BatchDeleteFilesystemProviders { ids }
-  };
+  let batch = |ids: Vec<ProviderId>| BatchDeleteProviders { ids };
   let (one, other) = tokio::time::timeout(within, async {
     tokio::join!(
       batch(vec![p1.id.clone(), p2.id.clone()]).resolve(&args),
@@ -1582,16 +1763,13 @@ pub(super) async fn filesystem_provider_delete_races_suite() {
   // with its sources kept, never releasing them first.
   let restored = provider("fpdr-restored").await.unwrap();
   set_source(&fs.id, &restored.id).await;
-  fp::delete_filesystem_provider(restored.id.0.clone())
-    .await
-    .unwrap();
+  fp::delete_provider(restored.id.0.clone()).await.unwrap();
   let mut tx = crate::db::pool().begin().await.unwrap();
-  fp::restore_filesystem_provider_on(&mut tx, restored.id.clone())
+  fp::restore_provider_on(&mut tx, restored.id.clone())
     .await
     .unwrap();
-  let purge = tokio::spawn(fp::delete_filesystem_provider(
-    restored.id.0.clone(),
-  ));
+  let purge =
+    tokio::spawn(fp::delete_provider(restored.id.0.clone()));
   // Until the purge waits on the restore's row lock.
   let waiting = async {
     loop {
@@ -1623,9 +1801,7 @@ pub(super) async fn filesystem_provider_delete_races_suite() {
 
   // Cleanup: purge the provider (releasing the source), then the
   // filesystem.
-  fp::delete_filesystem_provider(restored.id.0.clone())
-    .await
-    .unwrap();
+  fp::delete_provider(restored.id.0.clone()).await.unwrap();
   query::filesystem::delete_filesystem(fs.id.clone())
     .await
     .unwrap();
@@ -1645,8 +1821,8 @@ pub(super) async fn sync_key_rotation_suite() {
 
   use crate::clients::git::{Git, GitRef};
   use crate::db::query::filesystem::SourceChange;
-  use crate::db::query::filesystem_provider as fp;
   use crate::db::query::filesystem_source as fs_source;
+  use crate::db::query::provider as fp;
   use crate::db::sql::new_id;
   use crate::filesystem_providers::{
     Contents, apply_tree, git::GitContents, prepare,
@@ -1700,20 +1876,30 @@ pub(super) async fn sync_key_rotation_suite() {
   let old_key = seeded_memory_key("sync-rotation-old", 131).await;
   let new_key = seeded_memory_key("sync-rotation-new", 132).await;
   let fs = keyed_filesystem("sync-rotation-fs", &old_key.id).await;
-  let provider = fp::create_filesystem_provider(
-    fp::CreateFilesystemProviderQuery {
-      credential_id: None,
-      id: new_id(),
-      name: String::from("sync-rotation-host"),
-      kind: cicada_client::entities::filesystem_provider::FilesystemProviderKind::Git,
-      endpoint: base.to_str().unwrap().to_string(),
-      poll_interval_secs: 300,
-      token_path: None,
-      encryption_key: None,
-      credential: None,
-      jwt_path: None,
-    },
-  )
+  let provider = fp::create_provider(fp::CreateProviderQuery {
+    auth_endpoint: None,
+    kms_id: None,
+    namespace: None,
+    kv_mount: None,
+    auth_mount: None,
+    role: None,
+    federation_idp: None,
+    federation_protocol: None,
+    project_id: None,
+    certificate_path: None,
+    certificate_key_path: None,
+    cache_ttl_secs: 120,
+    credential_id: None,
+    id: new_id(),
+    name: String::from("sync-rotation-host"),
+    kind: cicada_client::entities::provider::ProviderKind::Git,
+    endpoint: base.to_str().unwrap().to_string(),
+    poll_interval_secs: 300,
+    token_path: None,
+    encryption_key: None,
+    credential: None,
+    jwt_path: None,
+  })
   .await
   .unwrap();
   let update = |encryption_key| UpdateFilesystem {
@@ -1824,21 +2010,17 @@ pub(super) async fn repo_cache_gc_suite() {
 
   use cicada_client::{
     api::write::{
-      BatchDeleteFilesystems, CreateFilesystemProvider,
-      DeleteFilesystem, DeleteFilesystemProvider, UpdateFilesystem,
-      UpdateFilesystemProvider,
+      BatchDeleteFilesystems, CreateProvider, DeleteFilesystem,
+      DeleteProvider, UpdateFilesystem, UpdateProvider,
     },
     entities::{
       filesystem::FilesystemId,
-      filesystem_provider::{
-        FilesystemProviderId, FilesystemProviderKind,
-        FilesystemProviderRecord,
-      },
+      provider::{ProviderId, ProviderKind, ProviderRecord},
     },
   };
   use mogh_resolver::Resolve as _;
 
-  use crate::db::query::filesystem_provider as fp;
+  use crate::db::query::provider as fp;
   use crate::filesystem_providers::{git, sync_lock};
 
   let run_git = |dir: &Path, args: &[&str]| {
@@ -1871,10 +2053,24 @@ pub(super) async fn repo_cache_gc_suite() {
   // A super admin: the endpoint is a local path.
   let args = write_args(super_admin_client("cache-gc-admin").await);
   let key = seeded_memory_key("cache-gc-key", 141).await;
-  let provider = CreateFilesystemProvider {
+  let provider = CreateProvider {
+    kms_id: None,
+    auth_endpoint: None,
+    namespace: None,
+    kv_mount: None,
+    auth_mount: None,
+    role: None,
+    certificate: None,
+    certificate_key: None,
+    certificate_path: None,
+    certificate_key_path: None,
+    federation_idp: None,
+    federation_protocol: None,
+    project_id: None,
+    cache_ttl_secs: None,
     credential_id: None,
     name: String::from("cache-gc-host"),
-    kind: Some(FilesystemProviderKind::Git),
+    kind: ProviderKind::Git,
     endpoint: repos.to_str().unwrap().to_string(),
     poll_interval_secs: None,
     credential: None,
@@ -1885,8 +2081,8 @@ pub(super) async fn repo_cache_gc_suite() {
   .resolve(&args)
   .await
   .unwrap();
-  let current = async || -> FilesystemProviderRecord {
-    fp::get_filesystem_provider(&provider.id.0).await.unwrap()
+  let current = async || -> ProviderRecord {
+    fp::get_provider(&provider.id.0).await.unwrap()
   };
   let cache = async |repo: &str| -> PathBuf {
     git::repo_cache_dir(&current().await, repo)
@@ -1987,7 +2183,20 @@ pub(super) async fn repo_cache_gc_suite() {
       .unwrap()
       .success()
   );
-  UpdateFilesystemProvider {
+  UpdateProvider {
+    auth_endpoint: None,
+    namespace: None,
+    kv_mount: None,
+    auth_mount: None,
+    role: None,
+    certificate: None,
+    certificate_key: None,
+    certificate_path: None,
+    certificate_key_path: None,
+    federation_idp: None,
+    federation_protocol: None,
+    project_id: None,
+    cache_ttl_secs: None,
     credential_id: None,
     id: provider.id.clone(),
     name: None,
@@ -2018,10 +2227,7 @@ pub(super) async fn repo_cache_gc_suite() {
   // A purged provider's directory, a cache no source references,
   // and entries not named like caches.
   let purged = root.join(
-    FilesystemProviderId::from_u128(
-      crate::db::sql::new_id().as_u128(),
-    )
-    .0,
+    ProviderId::from_u128(crate::db::sql::new_id().as_u128()).0,
   );
   let purged_cache = purged.join(
     git::repo_cache_dir(&current().await, "purged")
@@ -2053,7 +2259,7 @@ pub(super) async fn repo_cache_gc_suite() {
       .unwrap();
   }
   for _ in 0..2 {
-    DeleteFilesystemProvider {
+    DeleteProvider {
       id: provider.id.clone(),
     }
     .resolve(&args)
@@ -2139,8 +2345,7 @@ pub(super) async fn batched_sync_writes_suite() {
   use cicada_client::{
     api::read::GetFilesystemFiles,
     entities::{
-      InterpolationMode, filesystem_provider::FilesystemProviderKind,
-      node::NodeKind,
+      InterpolationMode, node::NodeKind, provider::ProviderKind,
     },
   };
   use mogh_error::StatusCode;
@@ -2148,9 +2353,9 @@ pub(super) async fn batched_sync_writes_suite() {
 
   use crate::clients::git::{Git, GitRef};
   use crate::db::query::filesystem::SourceChange;
-  use crate::db::query::filesystem_provider as fp;
   use crate::db::query::filesystem_source as fs_source;
   use crate::db::query::node::{NewNode, NewNodeParent};
+  use crate::db::query::provider as fp;
   use crate::db::sql::new_id;
   use crate::filesystem_providers::{
     Contents, SYNC_CHUNK_NODES, apply_tree, git::GitContents,
@@ -2222,20 +2427,30 @@ pub(super) async fn batched_sync_writes_suite() {
 
   let key = seeded_memory_key("batched-sync-key", 151).await;
   let fs = keyed_filesystem("batched-sync-fs", &key.id).await;
-  let provider = fp::create_filesystem_provider(
-    fp::CreateFilesystemProviderQuery {
-      credential_id: None,
-      id: new_id(),
-      name: String::from("batched-sync-host"),
-      kind: FilesystemProviderKind::Git,
-      endpoint: base.to_str().unwrap().to_string(),
-      poll_interval_secs: 300,
-      token_path: None,
-      encryption_key: None,
-      credential: None,
-      jwt_path: None,
-    },
-  )
+  let provider = fp::create_provider(fp::CreateProviderQuery {
+    auth_endpoint: None,
+    kms_id: None,
+    namespace: None,
+    kv_mount: None,
+    auth_mount: None,
+    role: None,
+    federation_idp: None,
+    federation_protocol: None,
+    project_id: None,
+    certificate_path: None,
+    certificate_key_path: None,
+    cache_ttl_secs: 120,
+    credential_id: None,
+    id: new_id(),
+    name: String::from("batched-sync-host"),
+    kind: ProviderKind::Git,
+    endpoint: base.to_str().unwrap().to_string(),
+    poll_interval_secs: 300,
+    token_path: None,
+    encryption_key: None,
+    credential: None,
+    jwt_path: None,
+  })
   .await
   .unwrap();
   query::filesystem::update_filesystem(
@@ -2439,9 +2654,7 @@ pub(super) async fn batched_sync_writes_suite() {
   // key.
   purge_fs(&fs.id).await;
   for _ in 0..2 {
-    fp::delete_filesystem_provider(provider.id.0.clone())
-      .await
-      .unwrap();
+    fp::delete_provider(provider.id.0.clone()).await.unwrap();
   }
   purge_key(&key.id).await;
   let _ = std::fs::remove_dir_all(&base);

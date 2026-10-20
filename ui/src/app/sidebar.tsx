@@ -13,7 +13,8 @@ interface SidebarPage {
   children?: string[];
 }
 
-/** One link per page, in groups split by dividers. */
+/** One link per page, in groups split by dividers: the content
+ * (environments, filesystems, keys), then the providers backing it. */
 const PAGES: SidebarPage[][] = [
   [{ label: "Dashboard", to: "/", icon: ICONS.Dashboard }],
   [
@@ -23,28 +24,14 @@ const PAGES: SidebarPage[][] = [
       icon: ICONS.Environment,
       children: ["/secrets", "/secret-mappings"],
     },
-    {
-      label: "Secret Providers",
-      to: "/secret-providers",
-      icon: ICONS.SecretProvider,
-    },
-  ],
-  [
     { label: "Filesystems", to: "/filesystems", icon: ICONS.Filesystem },
-    {
-      label: "File Providers",
-      to: "/filesystem-providers",
-      icon: ICONS.FilesystemProvider,
-    },
-  ],
-  [
     {
       label: "Encryption Keys",
       to: "/encryption-keys",
       icon: ICONS.EncryptionKey,
     },
-    { label: "Key Providers", to: "/key-providers", icon: ICONS.KeyProvider },
   ],
+  [{ label: "Providers", to: "/providers", icon: ICONS.Provider }],
 ];
 
 /** The access pages list admin-only resources (the router 404s

@@ -124,9 +124,7 @@ impl Resolve<ReadArgs> for GetEncryptionKeyUsage {
       nodes,
       secrets,
       checkpoints,
-      secret_providers,
-      filesystem_providers,
-      key_providers,
+      providers,
       login_providers,
       users,
       supporter_key,
@@ -143,15 +141,7 @@ impl Resolve<ReadArgs> for GetEncryptionKeyUsage {
       query::encryption_key::list_checkpoints_by_encryption_key(
         &self.id
       ),
-      query::encryption_key::list_secret_providers_by_encryption_key(
-        &self.id
-      ),
-      query::filesystem_provider::list_filesystem_providers_by_encryption_key(
-        &self.id
-      ),
-      query::key_provider::list_key_providers_by_encryption_key(
-        &self.id
-      ),
+      query::provider::list_providers_by_encryption_key(&self.id),
       query::login_provider::list_login_providers_by_encryption_key(
         &self.id
       ),
@@ -196,9 +186,7 @@ impl Resolve<ReadArgs> for GetEncryptionKeyUsage {
       nodes,
       secrets,
       checkpoints,
-      secret_providers,
-      filesystem_providers,
-      key_providers,
+      providers,
       login_providers,
       users,
       supporter_key: supporter_key.is_some(),

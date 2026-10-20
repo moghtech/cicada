@@ -18,13 +18,13 @@ import {
 } from "@/lib/kind-modules";
 
 /*
- * What the key, secret and filesystem provider save planners share:
- * the connection a provider sends its credential over, the rules
- * (mirrored from the server) for when that credential has to be
- * entered again (see [endpointReentry]), and the workload identity
- * a provider may authenticate with instead of a credential (see
- * [planIdentity]). Each planner keeps its kind's own parts: the
- * credential parts and file paths, the update it assembles.
+ * What the provider save plan (`planProviderSave` in `lib/provider.ts`)
+ * builds on: the connection a provider sends its credential over, the
+ * rules (mirrored from the server) for when that credential has to be
+ * entered again (see [endpointReentry]), and the workload identity a
+ * provider may authenticate with instead of a credential (see
+ * [planIdentity]). The plan keeps the kinds' own parts: the credential
+ * parts and file paths, the update it assembles.
  */
 
 /** Why a save setting a workload identity next to a credential is
@@ -185,8 +185,8 @@ export function planConnection({
   authMode: AuthMode | undefined;
   /** A change of the auth endpoint counts (Barbican). */
   authEndpoint?: boolean;
-  /** Endpoints compare without trailing slashes (filesystem
-   * providers), as the server stores them. */
+  /** Endpoints compare without trailing slashes, as the server
+   * stores them. */
   trailingSlash?: boolean;
   holdsCredential: boolean;
   resendFiles: boolean | undefined;

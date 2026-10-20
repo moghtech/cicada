@@ -16,10 +16,10 @@ type Filesystem struct {
 	// Whether the caller can write to the filesystem (its grants, or
 	// admin). Derived per caller: exposed on the data source only.
 	Write bool `json:"write"`
-	// The source: `Provider` + `Repo` are set together; nil
-	// `Provider` means a local (hand-managed) filesystem. Repo is
-	// the git repository path, or the remote filesystem (id or name)
-	// of a Cicada provider.
+	// The source: `Provider` (a `Git` or `Cicada` kind provider) +
+	// `Repo` are set together; nil `Provider` means a local
+	// (hand-managed) filesystem. Repo is the git repository path, or
+	// the remote filesystem (id or name) of a Cicada provider.
 	Provider *string `json:"provider"`
 	Repo     *string `json:"repo"`
 	// The provider endpoint joined with Repo (git), or the remote
@@ -56,7 +56,7 @@ type Node struct {
 	EncryptionKey *string `json:"encryption_key"`
 	Data          *string `json:"data"`
 	// The git blob the node's data was synced from, when the
-	// filesystem is populated by a filesystem provider.
+	// filesystem is sourced from a provider.
 	SyncedOid *string `json:"synced_oid"`
 	// Archive timestamp: non-nil marks a soft-deleted record
 	// (Cicada archives before delete).
@@ -171,7 +171,7 @@ type EncryptionKey struct {
 	// response carries it, once; reads never return it.
 	Key  *string `json:"key"`
 	Path *string `json:"path"`
-	// External kind: the key provider holding the KMS connection.
+	// External kind: the provider holding the KMS connection.
 	Provider    *string `json:"provider"`
 	KeyId       *string `json:"key_id"`
 	Initialized *bool   `json:"initialized"`
@@ -198,21 +198,36 @@ type EncryptionKey struct {
 	UpdatedAt string  `json:"updated_at"`
 }
 
-type KeyProvider struct {
-	Id       string `json:"id"`
-	Name     string `json:"name"`
-	Kind     string `json:"kind"`
-	Endpoint string `json:"endpoint"`
+// Provider is the connection to an external system (another Cicada
+// Core, a Vault / OpenBao, an OpenStack Key Manager, an OVHcloud KMS
+// domain or a git host): the endpoint and one credential. Its kind
+// decides what it serves (Serves): the resource types that may be
+// linked to it (External encryption keys, secret mappings,
+// filesystems).
+type Provider struct {
+	Id   string `json:"id"`
+	Name string `json:"name"`
+	// `OvhKms`, `Barbican`, `Vault`, `Cicada` or `Git`.
+	Kind string `json:"kind"`
+	// The resource types the kind serves: `EncryptionKeys`, `Secrets`
+	// and / or `Filesystems`. Derived, never written.
+	Serves   []string `json:"serves"`
+	Endpoint string   `json:"endpoint"`
 	// `Barbican` kind: the Keystone identity endpoint. `OvhKms` kind:
 	// the OAuth2 token endpoint of a service account login, nil for
 	// the default.
 	AuthEndpoint *string `json:"auth_endpoint"`
-	KmsId        *string `json:"kms_id"`
+	// `OvhKms` kind: the KMS domain id.
+	KmsId *string `json:"kms_id"`
+	// `Barbican` kind: the application credential id. `Vault` kind:
+	// the AppRole role id. `OvhKms` kind: a service account's client
+	// id. `Cicada` kind: the remote api key (api key auth), nil for
+	// signing key auth or a workload identity. Always nil for `Git`.
 	CredentialId *string `json:"credential_id"`
 	// The inline credential is write-only: the API only reports
 	// whether one is stored, and the bootstrap key wrapping it. Both
-	// are false / nil on a provider reading credential files, or on
-	// a workload identity (`jwt_path`).
+	// are false / nil on a provider reading credential files, on a
+	// workload identity (`jwt_path`), or on a git host holding none.
 	CredentialSet      bool    `json:"credential_set"`
 	EncryptionKey      *string `json:"encryption_key"`
 	TokenPath          *string `json:"token_path"`
@@ -235,45 +250,16 @@ type KeyProvider struct {
 	// The workload identity token file on the Core host, nil when the
 	// provider holds a credential instead.
 	JwtPath *string `json:"jwt_path"`
-	// Archive timestamp: non-nil marks a soft-deleted record
-	// (Cicada archives before delete).
-	Archived  *string `json:"archived"`
-	CreatedAt string  `json:"created_at"`
-	UpdatedAt string  `json:"updated_at"`
-}
-
-type SecretProvider struct {
-	Id           string  `json:"id"`
-	Name         string  `json:"name"`
-	Kind         string  `json:"kind"`
-	Endpoint     string  `json:"endpoint"`
-	AuthEndpoint *string `json:"auth_endpoint"`
-	CredentialId *string `json:"credential_id"`
-	// The inline credential is write-only: the API only reports
-	// whether one is stored, and the key it is encrypted under. Both
-	// are false / nil on a provider reading a credential file, or on
-	// a workload identity (`jwt_path`).
-	CredentialSet bool    `json:"credential_set"`
-	EncryptionKey *string `json:"encryption_key"`
-	TokenPath     *string `json:"token_path"`
-	CacheTtlSecs  int64   `json:"cache_ttl_secs"`
-	// `Vault` kind only: the namespace (X-Vault-Namespace), and the KV
-	// v2 and auth method (AppRole or JWT login) mount paths; nil for
-	// the defaults.
-	Namespace *string `json:"namespace"`
-	KvMount   *string `json:"kv_mount"`
-	AuthMount *string `json:"auth_mount"`
-	// `Vault` kind, with `jwt_path`: the role of the JWT login.
-	Role *string `json:"role"`
-	// `Barbican` kind, with `jwt_path`: Keystone's federated login (the
-	// identity provider, the protocol, nil for `openid`, and the project
-	// the token is scoped to).
-	FederationIdp      *string `json:"federation_idp"`
-	FederationProtocol *string `json:"federation_protocol"`
-	ProjectId          *string `json:"project_id"`
-	// The workload identity token file on the Core host, nil when the
-	// provider holds a credential instead.
-	JwtPath *string `json:"jwt_path"`
+	// Secrets served through the provider: how long fetched values are
+	// cached, in seconds. Unused by kinds serving no secrets.
+	CacheTtlSecs int64 `json:"cache_ttl_secs"`
+	// Filesystems synced from the provider: seconds between automatic
+	// syncs, 0 for manual refreshes only. Unused by kinds serving no
+	// filesystems.
+	PollIntervalSecs int64 `json:"poll_interval_secs"`
+	// When the provider's sourced filesystems last synced. Live
+	// state, excluded from the Terraform resource model.
+	LastSync *string `json:"last_sync"`
 	// Archive timestamp: non-nil marks a soft-deleted record
 	// (Cicada archives before delete).
 	Archived  *string `json:"archived"`
@@ -293,31 +279,6 @@ type SecretMapping struct {
 	Field           *string `json:"field"`
 	CreatedAt       string  `json:"created_at"`
 	UpdatedAt       string  `json:"updated_at"`
-}
-
-type FilesystemProvider struct {
-	Id       string `json:"id"`
-	Name     string `json:"name"`
-	Kind     string `json:"kind"`
-	Endpoint string `json:"endpoint"`
-	// Cicada kind: the remote api key (api key auth), nil for signing
-	// key auth or a workload identity; always nil for Git.
-	CredentialId     *string `json:"credential_id"`
-	PollIntervalSecs int64   `json:"poll_interval_secs"`
-	// The inline credential is write-only: the API only reports
-	// whether one is stored, and the key it is encrypted under.
-	CredentialSet bool    `json:"credential_set"`
-	EncryptionKey *string `json:"encryption_key"`
-	TokenPath     *string `json:"token_path"`
-	// Cicada kind: the workload identity token file on the Core host,
-	// nil when the provider holds a credential instead.
-	JwtPath  *string `json:"jwt_path"`
-	LastSync *string `json:"last_sync"`
-	// Archive timestamp: non-nil marks a soft-deleted record
-	// (Cicada archives before delete).
-	Archived  *string `json:"archived"`
-	CreatedAt string  `json:"created_at"`
-	UpdatedAt string  `json:"updated_at"`
 }
 
 type OnboardingKey struct {
@@ -627,27 +588,21 @@ type SyncFilesystemFilesChanges struct {
 // IsArchived reports whether the record is soft-deleted (archived
 // before delete). Every archivable entity implements it so the
 // provider's Read helper treats archived records as gone.
-func (e Filesystem) IsArchived() bool         { return e.Archived != nil }
-func (e Node) IsArchived() bool               { return e.Archived != nil }
-func (e Secret) IsArchived() bool             { return e.Archived != nil }
-func (e EncryptionKey) IsArchived() bool      { return e.Archived != nil }
-func (e KeyProvider) IsArchived() bool        { return e.Archived != nil }
-func (e SecretProvider) IsArchived() bool     { return e.Archived != nil }
-func (e FilesystemProvider) IsArchived() bool { return e.Archived != nil }
-func (e Environment) IsArchived() bool        { return e.Archived != nil }
+func (e Filesystem) IsArchived() bool    { return e.Archived != nil }
+func (e Node) IsArchived() bool          { return e.Archived != nil }
+func (e Secret) IsArchived() bool        { return e.Archived != nil }
+func (e EncryptionKey) IsArchived() bool { return e.Archived != nil }
+func (e Provider) IsArchived() bool      { return e.Archived != nil }
+func (e Environment) IsArchived() bool   { return e.Archived != nil }
 
 // GetId / GetName expose the id and name of the entities the data
 // sources look up by name, so one lookup serves them all.
-func (e EncryptionKey) GetId() string        { return e.Id }
-func (e EncryptionKey) GetName() string      { return e.Name }
-func (e KeyProvider) GetId() string          { return e.Id }
-func (e KeyProvider) GetName() string        { return e.Name }
-func (e SecretProvider) GetId() string       { return e.Id }
-func (e SecretProvider) GetName() string     { return e.Name }
-func (e SecretMapping) GetId() string        { return e.Id }
-func (e SecretMapping) GetName() string      { return e.Name }
-func (e FilesystemProvider) GetId() string   { return e.Id }
-func (e FilesystemProvider) GetName() string { return e.Name }
+func (e EncryptionKey) GetId() string   { return e.Id }
+func (e EncryptionKey) GetName() string { return e.Name }
+func (e Provider) GetId() string        { return e.Id }
+func (e Provider) GetName() string      { return e.Name }
+func (e SecretMapping) GetId() string   { return e.Id }
+func (e SecretMapping) GetName() string { return e.Name }
 
 // PublicKeyStrings returns the device's public keys as plain strings,
 // for the Terraform set attribute.

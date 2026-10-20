@@ -8,7 +8,7 @@ use crate::{
     CheckpointingMode, InterpolationMode,
     encryption_key::EncryptionKeyId,
     filesystem::{FilesystemId, FilesystemRecord},
-    filesystem_provider::FilesystemProviderId,
+    provider::ProviderId,
   },
 };
 
@@ -24,7 +24,7 @@ use crate::{
     (status = 200, description = "The created filesystem", body = CreateFilesystemResponse),
     (status = 403, description = "Admin only", body = mogh_error::Serror),
     (status = 409, description = "The encryption key is archived or awaits initialization", body = mogh_error::Serror),
-    (status = 503, description = "The encryption key fails to load (its KMS / key provider cannot be reached)", body = mogh_error::Serror),
+    (status = 503, description = "The encryption key fails to load (its KMS / provider cannot be reached)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -68,15 +68,15 @@ pub struct CreateFilesystem {
   /// [CreateEnvironment](crate::api::write::CreateEnvironment),
   /// else nothing is created: 409 for an archived key or one
   /// awaiting initialization, 503 for one failing to load (its KMS
-  /// / key provider cannot be reached), the reason in the message.
+  /// / provider cannot be reached), the reason in the message.
   pub encryption_key: Option<EncryptionKeyId>,
-  /// Populate the filesystem from a source on this filesystem
-  /// provider (requires `repo` too): a git repository, or a
+  /// Populate the filesystem from a source on this provider
+  /// (requires `repo` too): a git repository, or a
   /// filesystem on a remote Cicada Core. The source is verified
   /// against the remote, and the filesystem syncs immediately after
   /// the create. While sourced, node-tree writes are rejected — the
   /// source is the source of truth.
-  pub provider: Option<FilesystemProviderId>,
+  pub provider: Option<ProviderId>,
   /// The source on the provider. Required with `provider`.
   /// Git: the repository path, eg. `org/configs`. Cicada: the
   /// remote filesystem, by id (`fs_…`, recommended) or name.
@@ -116,7 +116,7 @@ pub type CreateFilesystemResponse = FilesystemRecord;
     (status = 200, description = "The updated filesystem", body = UpdateFilesystemResponse),
     (status = 403, description = "Filesystem write not granted, or an admin-only field", body = mogh_error::Serror),
     (status = 409, description = "The encryption key is archived or awaits initialization", body = mogh_error::Serror),
-    (status = 503, description = "The encryption key fails to load (its KMS / key provider cannot be reached)", body = mogh_error::Serror),
+    (status = 503, description = "The encryption key fails to load (its KMS / provider cannot be reached)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -175,7 +175,7 @@ pub struct UpdateFilesystem {
   /// It must be usable first, as at [CreateFilesystem] (409 / 503).
   #[serde(skip_serializing_if = "Option::is_none")]
   pub encryption_key: Option<EncryptionKeyId>,
-  /// Move the source onto this filesystem provider (or, together
+  /// Move the source onto this provider (or, together
   /// with `repo`, set a source on a local filesystem). Source
   /// fields left null keep their current values; the merged
   /// source is verified against the remote and the filesystem
@@ -184,7 +184,7 @@ pub struct UpdateFilesystem {
   /// unchanged provider / repo / ref / subpath keeps its sync
   /// status. Requires admin.
   #[serde(skip_serializing_if = "Option::is_none")]
-  pub provider: Option<FilesystemProviderId>,
+  pub provider: Option<ProviderId>,
   /// Update the source on the provider (Git: the repository path;
   /// Cicada: the remote filesystem id or name). Requires admin.
   #[serde(skip_serializing_if = "Option::is_none")]

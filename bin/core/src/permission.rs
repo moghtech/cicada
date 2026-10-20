@@ -7,8 +7,8 @@ use cicada_client::entities::{
   encryption_key::{EncryptionKeyId, EncryptionKeyRecord},
   environment::{EnvironmentId, EnvironmentRecord},
   filesystem::{FilesystemId, FilesystemRecord, FilesystemSortBy},
-  filesystem_provider::FilesystemProviderId,
   policy::PolicyRecord,
+  provider::ProviderId,
   typeid::ResourceId,
 };
 use mogh_error::AddStatusCodeError as _;
@@ -485,7 +485,7 @@ pub async fn list_filesystems_for_client(
   terms: &[String],
   page: Page,
   sort: Sort<FilesystemSortBy>,
-  provider: Option<&FilesystemProviderId>,
+  provider: Option<&ProviderId>,
 ) -> mogh_error::Result<Vec<FilesystemRecord>> {
   let access = client_filesystem_access(client).await?;
   let mut filesystems = match access.granted() {

@@ -33,9 +33,7 @@ func TestEnumsMatchTheApiTypes(t *testing.T) {
 		enum   string
 		except func([]string) []string
 	}{
-		{"secretProviderKinds", secretProviderKinds, "SecretProviderKind", nil},
-		{"filesystemProviderKinds", filesystemProviderKinds, "FilesystemProviderKind", nil},
-		{"keyProviderKinds", keyProviderKinds, "KeyProviderKind", nil},
+		{"providerKinds", providerKinds, "ProviderKind", nil},
 		{"encryptionKeyKinds", encryptionKeyKinds, "EncryptionKeyKind", nil},
 		{"encryptionKeyCiphers", encryptionKeyCiphers, "EncryptionKeyCipher", nil},
 		{"nodeKinds", nodeKinds, "NodeKind", nil},

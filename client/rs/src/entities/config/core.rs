@@ -370,7 +370,7 @@ pub struct CoreConfig {
   pub ssl_cert_file: String,
 
   /// Directory holding the bare repository caches of Git kind
-  /// filesystem providers. Purely a cache — safe to clear, and a
+  /// Git providers. Purely a cache — safe to clear, and a
   /// tmpfs mount works — refetched on the next sync. A repository's
   /// cache is removed once no filesystem sources it any more
   /// (source changes, filesystem purges, endpoint changes, and a

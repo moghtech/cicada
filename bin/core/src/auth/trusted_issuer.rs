@@ -29,7 +29,9 @@ use mogh_auth_server::provider::workload::{
   sync_all_workload_users,
 };
 use mogh_cache::LoadCache;
-use mogh_error::{AddStatusCodeError as _, StatusCode, anyhow::anyhow};
+use mogh_error::{
+  AddStatusCodeError as _, StatusCode, anyhow::anyhow,
+};
 
 use crate::{
   audit::AuditTarget,
@@ -92,7 +94,9 @@ pub async fn resolve_rule(
       .iter()
       .find(|resolved| resolved.issuer.id == issuer_id)
       .ok_or_else(|| {
-        bad_request(format!("No trusted issuer has the id {issuer_id:?}"))
+        bad_request(format!(
+          "No trusted issuer has the id {issuer_id:?}"
+        ))
       })?;
     if !issuer.issuer.rules.iter().any(|rule| rule.id == rule_id) {
       return Err(bad_request(format!(

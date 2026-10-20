@@ -460,7 +460,7 @@ mod tests {
   fn mapping_and_plain_names_refuse_control_characters() {
     let validators: [fn(&str) -> mogh_error::Result<String>; 2] =
       [validate_mapping_name, |name| {
-        validate_plain_name("key provider", name)
+        validate_plain_name("provider", name)
       }];
     for validate in validators {
       for name in [
@@ -583,12 +583,12 @@ mod tests {
     );
     // No path rule: these names address nothing by path.
     assert_eq!(
-      validate_plain_name("key provider", "eu/vault.v2").unwrap(),
+      validate_plain_name("provider", "eu/vault.v2").unwrap(),
       "eu/vault.v2"
     );
     for name in ["", "  ", "\n\t"] {
       assert_eq!(
-        validate_plain_name("key provider", name)
+        validate_plain_name("provider", name)
           .unwrap_err()
           .status,
         StatusCode::BAD_REQUEST

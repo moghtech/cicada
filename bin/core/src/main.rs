@@ -29,6 +29,7 @@ mod health;
 mod interpolate;
 mod names;
 mod permission;
+mod providers;
 mod secret_providers;
 mod supporter;
 mod tasks;
@@ -209,10 +210,10 @@ async fn app(handle: Handle<SocketAddr>) -> mogh_error::Result<()> {
     // every child of it has — as children they would keep
     // CoreStartup open, and unexported, forever.
 
-    // Sync filesystem providers whose poll interval elapses.
+    // Sync the providers whose poll interval elapses.
     tokio::spawn(
       crate::filesystem_providers::poll_loop().instrument(
-        info_span!(parent: None, "FilesystemProviderSync"),
+        info_span!(parent: None, "ProviderSync"),
       ),
     );
 

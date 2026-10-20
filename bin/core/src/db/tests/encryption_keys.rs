@@ -3,16 +3,18 @@ use super::*;
 pub(super) async fn encryption_keys_suite()
 -> cicada_client::entities::encryption_key::EncryptionKeyRecord {
   use cicada_client::entities::{
-    encryption_key::EncryptionKeyKind, key_provider::KeyProviderKind,
+    encryption_key::EncryptionKeyKind, provider::ProviderKind,
   };
-  use query::{encryption_key as ek, key_provider as kp};
+  use query::{encryption_key as ek, provider as kp};
 
   fn provider_query(
     name: &str,
-    kind: KeyProviderKind,
+    kind: ProviderKind,
     endpoint: &str,
-  ) -> kp::CreateKeyProviderQuery {
-    kp::CreateKeyProviderQuery {
+  ) -> kp::CreateProviderQuery {
+    kp::CreateProviderQuery {
+      cache_ttl_secs: 120,
+      poll_interval_secs: 300,
       id: crate::db::sql::new_id(),
       name: String::from(name),
       kind,
@@ -39,9 +41,7 @@ pub(super) async fn encryption_keys_suite()
     name: &str,
     kind: EncryptionKeyKind,
     key: Option<&str>,
-    provider: Option<
-      &cicada_client::entities::key_provider::KeyProviderId,
-    >,
+    provider: Option<&cicada_client::entities::provider::ProviderId>,
   ) -> ek::CreateEncryptionKeyQuery {
     ek::CreateEncryptionKeyQuery {
       kms: false,
@@ -65,12 +65,12 @@ pub(super) async fn encryption_keys_suite()
   // on the provider.
   let mut okms = provider_query(
     "okms",
-    KeyProviderKind::OvhKms,
+    ProviderKind::OvhKms,
     "https://eu-west-rbx.okms.ovh.net",
   );
   okms.kms_id = Some(String::from("kms-uuid"));
-  let okms = kp::create_key_provider(okms).await.unwrap();
-  let okms = kp::get_key_provider(&okms.id.0).await.unwrap();
+  let okms = kp::create_provider(okms).await.unwrap();
+  let okms = kp::get_provider(&okms.id.0).await.unwrap();
   assert_eq!(okms.endpoint, "https://eu-west-rbx.okms.ovh.net");
   assert_eq!(okms.kms_id.as_deref(), Some("kms-uuid"));
   assert_eq!(
@@ -94,9 +94,9 @@ pub(super) async fn encryption_keys_suite()
   assert_eq!(kms.key_id.as_deref(), Some("service-key-uuid"));
 
   // Vault keys store the KV location, on a Vault provider.
-  let vault_provider = kp::create_key_provider(provider_query(
-    "vault",
-    KeyProviderKind::Vault,
+  let vault_provider = kp::create_provider(provider_query(
+    "ek-vault",
+    ProviderKind::Vault,
     "http://127.0.0.1:8200",
   ))
   .await
@@ -145,7 +145,7 @@ pub(super) async fn encryption_keys_suite()
   assert_eq!(on_vault.len(), 1);
   assert_eq!(on_vault[0].id.0, vault.id.0);
   assert!(
-    kp::key_provider_in_use(&vault_provider.id, false)
+    kp::provider_in_use(&vault_provider.id, false)
       .await
       .unwrap()
   );
@@ -417,18 +417,19 @@ pub(super) async fn default_encryption_key_suite(
   // key, default or newest. An External key on a provider with a
   // credential file loads by itself, and is picked.
   {
-    use crate::db::{query::key_provider as kp, sql::new_id};
+    use crate::db::{query::provider as kp, sql::new_id};
     use cicada_client::entities::{
-      encryption_key::EncryptionKeyKind,
-      key_provider::KeyProviderKind,
+      encryption_key::EncryptionKeyKind, provider::ProviderKind,
     };
     let provider_query = |name: &str,
                           bootstrap: Option<uuid::Uuid>|
-     -> kp::CreateKeyProviderQuery {
-      kp::CreateKeyProviderQuery {
+     -> kp::CreateProviderQuery {
+      kp::CreateProviderQuery {
+        cache_ttl_secs: 120,
+        poll_interval_secs: 300,
         id: new_id(),
         name: name.to_string(),
-        kind: KeyProviderKind::Vault,
+        kind: ProviderKind::Vault,
         endpoint: String::from("http://127.0.0.1:8200"),
         auth_endpoint: None,
         kms_id: None,
@@ -452,7 +453,7 @@ pub(super) async fn default_encryption_key_suite(
     };
     let external_query =
       |name: &str,
-       provider: &cicada_client::entities::key_provider::KeyProviderRecord|
+       provider: &cicada_client::entities::provider::ProviderRecord|
        -> ek::CreateEncryptionKeyQuery {
         ek::CreateEncryptionKeyQuery {
           kind: EncryptionKeyKind::External,
@@ -475,7 +476,7 @@ pub(super) async fn default_encryption_key_suite(
       .await
       .unwrap();
     assert_eq!(app_pick().await, c.id.0);
-    let chained = kp::create_key_provider(provider_query(
+    let chained = kp::create_provider(provider_query(
       "default-app-chained",
       Some(crate::db::sql::id_uuid(&memory.id).unwrap()),
     ))
@@ -496,7 +497,7 @@ pub(super) async fn default_encryption_key_suite(
     assert_eq!(app_pick().await, c.id.0);
     // The chain, not the kind, decides: on a provider holding its
     // credential in a file the External key loads by itself.
-    let standalone = kp::create_key_provider(provider_query(
+    let standalone = kp::create_provider(provider_query(
       "default-app-standalone",
       None,
     ))
@@ -519,10 +520,8 @@ pub(super) async fn default_encryption_key_suite(
       purge_key(&key.id).await;
     }
     for provider in [standalone, chained] {
-      kp::delete_key_provider(provider.id.0.clone())
-        .await
-        .unwrap();
-      kp::delete_key_provider(provider.id.0).await.unwrap();
+      kp::delete_provider(provider.id.0.clone()).await.unwrap();
+      kp::delete_provider(provider.id.0).await.unwrap();
     }
     purge_key(&memory.id).await;
     assert_eq!(app_pick().await, c.id.0);
@@ -866,12 +865,12 @@ pub(super) async fn filesystem_key_rotation_suite(
       },
       entities::{
         encryption_key::{EncryptionKeyId, EncryptionKeyKind},
-        key_provider::KeyProviderKind,
         node::NodeKind,
+        provider::ProviderKind,
       },
     };
     use mogh_resolver::Resolve as _;
-    use query::key_provider as kp;
+    use query::provider as kp;
 
     let admin = write_args(
       user_client("fs-create-key-admin", true, Vec::new()).await,
@@ -905,10 +904,12 @@ pub(super) async fn filesystem_key_rotation_suite(
     ));
     std::fs::write(&token, "test-token").unwrap();
     let unreachable_provider =
-      kp::create_key_provider(kp::CreateKeyProviderQuery {
+      kp::create_provider(kp::CreateProviderQuery {
+        cache_ttl_secs: 120,
+        poll_interval_secs: 300,
         id: crate::db::sql::new_id(),
         name: String::from("fs-create-unreachable"),
-        kind: KeyProviderKind::Vault,
+        kind: ProviderKind::Vault,
         endpoint: format!("http://127.0.0.1:{closed}"),
         auth_endpoint: None,
         kms_id: None,
@@ -1167,7 +1168,7 @@ pub(super) async fn filesystem_key_rotation_suite(
       purge_key(key).await;
     }
     for _ in 0..2 {
-      kp::delete_key_provider(unreachable_provider.id.0.clone())
+      kp::delete_provider(unreachable_provider.id.0.clone())
         .await
         .unwrap();
     }
@@ -1625,17 +1626,13 @@ async fn archived_references(admin: &crate::api::write::WriteArgs) {
         RestoreEncryptionKey, RestoreNode,
       },
     },
-    entities::{
-      filesystem_provider::FilesystemProviderKind,
-      key_provider::KeyProviderKind,
-      secret_provider::SecretProviderKind,
-    },
+    entities::provider::ProviderKind,
   };
   use mogh_resolver::Resolve as _;
 
   use crate::db::query::{
-    encryption_key as ek, filesystem_provider as fp,
-    key_provider as kp, secret_provider as sp,
+    encryption_key as ek, provider as fp, provider as kp,
+    provider as sp,
   };
   use crate::db::sql::{id_uuid, new_id};
 
@@ -1721,10 +1718,14 @@ async fn archived_references(admin: &crate::api::write::WriteArgs) {
   .await
   .unwrap();
   let secret_provider =
-    sp::create_secret_provider(sp::CreateSecretProviderQuery {
+    sp::create_provider(sp::CreateProviderQuery {
+      kms_id: None,
+      certificate_path: None,
+      certificate_key_path: None,
+      poll_interval_secs: 300,
       id: new_id(),
       name: String::from("ar-sp"),
-      kind: SecretProviderKind::Vault,
+      kind: ProviderKind::Vault,
       endpoint: String::from("https://vault.example.com:8200"),
       auth_endpoint: None,
       credential_id: None,
@@ -1743,36 +1744,10 @@ async fn archived_references(admin: &crate::api::write::WriteArgs) {
     })
     .await
     .unwrap();
-  let filesystem_provider = fp::create_filesystem_provider(
-    fp::CreateFilesystemProviderQuery {
-      credential_id: None,
-      id: new_id(),
-      name: String::from("ar-fp"),
-      kind: FilesystemProviderKind::Git,
-      endpoint: String::from("https://git.example.com"),
-      poll_interval_secs: 60,
-      token_path: None,
-      encryption_key: key_uuid,
-      credential: Some(encrypted_data("ar-fp")),
-      jwt_path: None,
-    },
-  )
-  .await
-  .unwrap();
-  let key_provider =
-    kp::create_key_provider(kp::CreateKeyProviderQuery {
-      id: new_id(),
-      name: String::from("ar-kp"),
-      kind: KeyProviderKind::Vault,
-      endpoint: String::from("https://vault.example.com:8200"),
+  let filesystem_provider =
+    fp::create_provider(fp::CreateProviderQuery {
       auth_endpoint: None,
       kms_id: None,
-      credential_id: None,
-      token_path: None,
-      certificate_path: None,
-      certificate_key_path: None,
-      encryption_key: key_uuid,
-      credential: Some(encrypted_data("ar-kp")),
       namespace: None,
       kv_mount: None,
       auth_mount: None,
@@ -1780,10 +1755,48 @@ async fn archived_references(admin: &crate::api::write::WriteArgs) {
       federation_idp: None,
       federation_protocol: None,
       project_id: None,
+      certificate_path: None,
+      certificate_key_path: None,
+      cache_ttl_secs: 120,
+      credential_id: None,
+      id: new_id(),
+      name: String::from("ar-fp"),
+      kind: ProviderKind::Git,
+      endpoint: String::from("https://git.example.com"),
+      poll_interval_secs: 60,
+      token_path: None,
+      encryption_key: key_uuid,
+      credential: Some(encrypted_data("ar-fp")),
       jwt_path: None,
     })
     .await
     .unwrap();
+  let key_provider = kp::create_provider(kp::CreateProviderQuery {
+    cache_ttl_secs: 120,
+    poll_interval_secs: 300,
+    id: new_id(),
+    name: String::from("ar-kp"),
+    kind: ProviderKind::Vault,
+    endpoint: String::from("https://vault.example.com:8200"),
+    auth_endpoint: None,
+    kms_id: None,
+    credential_id: None,
+    token_path: None,
+    certificate_path: None,
+    certificate_key_path: None,
+    encryption_key: key_uuid,
+    credential: Some(encrypted_data("ar-kp")),
+    namespace: None,
+    kv_mount: None,
+    auth_mount: None,
+    role: None,
+    federation_idp: None,
+    federation_protocol: None,
+    project_id: None,
+    jwt_path: None,
+  })
+  .await
+  .unwrap();
 
   let delete_key = async || {
     DeleteEncryptionKey { id: key.id.clone() }
@@ -1816,13 +1829,13 @@ async fn archived_references(admin: &crate::api::write::WriteArgs) {
   query::environment::delete_environment(env.id.clone())
     .await
     .unwrap();
-  sp::delete_secret_provider(secret_provider.id.0.clone())
+  sp::delete_provider(secret_provider.id.0.clone())
     .await
     .unwrap();
-  fp::delete_filesystem_provider(filesystem_provider.id.0.clone())
+  fp::delete_provider(filesystem_provider.id.0.clone())
     .await
     .unwrap();
-  kp::delete_key_provider(key_provider.id.0.clone())
+  kp::delete_provider(key_provider.id.0.clone())
     .await
     .unwrap();
   assert!(
@@ -1910,19 +1923,19 @@ async fn archived_references(admin: &crate::api::write::WriteArgs) {
     "secret",
   );
   refused(
-    sp::restore_secret_provider(secret_provider.id.clone())
+    sp::restore_provider(secret_provider.id.clone())
       .await
       .unwrap_err(),
     "secret provider",
   );
   refused(
-    fp::restore_filesystem_provider(filesystem_provider.id.clone())
+    fp::restore_provider(filesystem_provider.id.clone())
       .await
       .unwrap_err(),
     "filesystem provider",
   );
   refused(
-    kp::restore_key_provider(key_provider.id.clone())
+    kp::restore_provider(key_provider.id.clone())
       .await
       .unwrap_err(),
     "key provider",
@@ -2010,25 +2023,23 @@ async fn archived_references(admin: &crate::api::write::WriteArgs) {
   .resolve(admin)
   .await
   .unwrap();
-  sp::restore_secret_provider(secret_provider.id.clone())
+  sp::restore_provider(secret_provider.id.clone())
     .await
     .unwrap();
-  fp::restore_filesystem_provider(filesystem_provider.id.clone())
+  fp::restore_provider(filesystem_provider.id.clone())
     .await
     .unwrap();
-  kp::restore_key_provider(key_provider.id.clone())
-    .await
-    .unwrap();
+  kp::restore_provider(key_provider.id.clone()).await.unwrap();
 
   // Cleanup: everything purged, then the keys.
   for _ in 0..2 {
-    sp::delete_secret_provider(secret_provider.id.0.clone())
+    sp::delete_provider(secret_provider.id.0.clone())
       .await
       .unwrap();
-    fp::delete_filesystem_provider(filesystem_provider.id.0.clone())
+    fp::delete_provider(filesystem_provider.id.0.clone())
       .await
       .unwrap();
-    kp::delete_key_provider(key_provider.id.0.clone())
+    kp::delete_provider(key_provider.id.0.clone())
       .await
       .unwrap();
     query::secret::delete_secret(free.id.0.clone())
@@ -2053,13 +2064,12 @@ pub(super) async fn vault_key_create_suite() {
   use cicada_client::{
     api::write::CreateEncryptionKey,
     entities::{
-      encryption_key::EncryptionKeyKind,
-      key_provider::KeyProviderKind,
+      encryption_key::EncryptionKeyKind, provider::ProviderKind,
     },
   };
   use mogh_error::StatusCode;
   use mogh_resolver::Resolve as _;
-  use query::{encryption_key as ek, key_provider as kp};
+  use query::{encryption_key as ek, provider as kp};
   use serde_json::json;
 
   let vault = super::vault_mock::MockVault::start().await;
@@ -2068,31 +2078,32 @@ pub(super) async fn vault_key_create_suite() {
     crate::db::sql::new_id()
   ));
   std::fs::write(&token, "test-token").unwrap();
-  let provider =
-    kp::create_key_provider(kp::CreateKeyProviderQuery {
-      id: crate::db::sql::new_id(),
-      name: String::from("vkc-vault"),
-      kind: KeyProviderKind::Vault,
-      endpoint: vault.endpoint(),
-      auth_endpoint: None,
-      kms_id: None,
-      credential_id: None,
-      token_path: Some(token.to_string_lossy().to_string()),
-      certificate_path: None,
-      certificate_key_path: None,
-      encryption_key: None,
-      credential: None,
-      namespace: None,
-      kv_mount: None,
-      auth_mount: None,
-      role: None,
-      federation_idp: None,
-      federation_protocol: None,
-      project_id: None,
-      jwt_path: None,
-    })
-    .await
-    .unwrap();
+  let provider = kp::create_provider(kp::CreateProviderQuery {
+    cache_ttl_secs: 120,
+    poll_interval_secs: 300,
+    id: crate::db::sql::new_id(),
+    name: String::from("vkc-vault"),
+    kind: ProviderKind::Vault,
+    endpoint: vault.endpoint(),
+    auth_endpoint: None,
+    kms_id: None,
+    credential_id: None,
+    token_path: Some(token.to_string_lossy().to_string()),
+    certificate_path: None,
+    certificate_key_path: None,
+    encryption_key: None,
+    credential: None,
+    namespace: None,
+    kv_mount: None,
+    auth_mount: None,
+    role: None,
+    federation_idp: None,
+    federation_protocol: None,
+    project_id: None,
+    jwt_path: None,
+  })
+  .await
+  .unwrap();
   let admin =
     write_args(user_client("vkc-admin", true, Vec::new()).await);
   // Adopting a location's key returns its material: a super admin's.
@@ -2277,9 +2288,7 @@ pub(super) async fn vault_key_create_suite() {
     purge_key(&key.id).await;
   }
   for _ in 0..2 {
-    kp::delete_key_provider(provider.id.0.clone())
-      .await
-      .unwrap();
+    kp::delete_provider(provider.id.0.clone()).await.unwrap();
   }
   std::fs::remove_file(token).unwrap();
 }
@@ -2290,14 +2299,10 @@ pub(super) async fn vault_key_create_suite() {
 pub(super) async fn plain_names_suite() {
   use cicada_client::{
     api::write::{
-      CreateEncryptionKey, CreateFilesystemProvider,
-      CreateKeyProvider, CreateSecretProvider, UpdateEncryptionKey,
+      CreateEncryptionKey, CreateProvider, UpdateEncryptionKey,
     },
     entities::{
-      encryption_key::EncryptionKeyKind,
-      filesystem_provider::FilesystemProviderKind,
-      key_provider::KeyProviderKind,
-      secret_provider::SecretProviderKind,
+      encryption_key::EncryptionKeyKind, provider::ProviderKind,
     },
   };
   use mogh_error::StatusCode;
@@ -2337,9 +2342,11 @@ pub(super) async fn plain_names_suite() {
     "a blank key rename",
   );
   bad_request(
-    CreateKeyProvider {
+    CreateProvider {
+      cache_ttl_secs: None,
+      poll_interval_secs: None,
       name: String::from(""),
-      kind: KeyProviderKind::Vault,
+      kind: ProviderKind::Vault,
       endpoint: String::from("https://pn.invalid"),
       auth_endpoint: None,
       kms_id: None,
@@ -2365,9 +2372,15 @@ pub(super) async fn plain_names_suite() {
     "a blank key provider name",
   );
   bad_request(
-    CreateSecretProvider {
+    CreateProvider {
+      kms_id: None,
+      certificate: None,
+      certificate_key: None,
+      certificate_path: None,
+      certificate_key_path: None,
+      poll_interval_secs: None,
       name: String::from("  "),
-      kind: SecretProviderKind::Vault,
+      kind: ProviderKind::Vault,
       endpoint: String::from("https://pn.invalid"),
       auth_endpoint: None,
       credential_id: None,
@@ -2389,10 +2402,24 @@ pub(super) async fn plain_names_suite() {
     "a blank secret provider name",
   );
   bad_request(
-    CreateFilesystemProvider {
+    CreateProvider {
+      kms_id: None,
+      auth_endpoint: None,
+      namespace: None,
+      kv_mount: None,
+      auth_mount: None,
+      role: None,
+      certificate: None,
+      certificate_key: None,
+      certificate_path: None,
+      certificate_key_path: None,
+      federation_idp: None,
+      federation_protocol: None,
+      project_id: None,
+      cache_ttl_secs: None,
       credential_id: None,
       name: String::from("\n"),
-      kind: Some(FilesystemProviderKind::Git),
+      kind: ProviderKind::Git,
       endpoint: String::from("https://pn.invalid"),
       poll_interval_secs: None,
       credential: None,

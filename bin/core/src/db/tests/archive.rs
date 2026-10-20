@@ -1001,25 +1001,20 @@ pub(super) async fn batch_restore_families_suite() {
   use axum::http::StatusCode;
   use cicada_client::{
     api::write::{
-      BatchRestoreEncryptionKeys, BatchRestoreFilesystemProviders,
-      BatchRestoreKeyProviders, BatchRestoreSecretProviders,
+      BatchRestoreEncryptionKeys, BatchRestoreProviders,
       BatchRestoreSecrets,
     },
     entities::{
-      encryption_key::EncryptionKeyKind,
-      filesystem_provider::FilesystemProviderKind,
-      key_provider::KeyProviderKind, secret::SecretId,
-      secret_mapping::SecretMappingMode,
-      secret_provider::SecretProviderKind,
+      encryption_key::EncryptionKeyKind, provider::ProviderKind,
+      secret::SecretId, secret_mapping::SecretMappingMode,
     },
   };
   use mogh_resolver::Resolve as _;
 
   use crate::db::{
     query::{
-      encryption_key as ek, filesystem_provider as fp,
-      key_provider as kp, secret_mapping as sm,
-      secret_provider as sp,
+      encryption_key as ek, provider as fp, provider as kp,
+      provider as sp, secret_mapping as sm,
     },
     sql::{id_uuid, new_id},
   };
@@ -1227,29 +1222,32 @@ pub(super) async fn batch_restore_families_suite() {
 
   // ==== SECRET PROVIDERS ====
   let sp_id = new_id();
-  let provider =
-    sp::create_secret_provider(sp::CreateSecretProviderQuery {
-      id: sp_id,
-      name: String::from("brf-sp"),
-      kind: SecretProviderKind::Vault,
-      endpoint: String::from("https://vault.example.com:8200"),
-      auth_endpoint: None,
-      credential_id: None,
-      token_path: Some(String::from("/run/secrets/vault-token")),
-      encryption_key: None,
-      credential: None,
-      cache_ttl_secs: 120,
-      namespace: None,
-      kv_mount: None,
-      auth_mount: None,
-      role: None,
-      federation_idp: None,
-      federation_protocol: None,
-      project_id: None,
-      jwt_path: None,
-    })
-    .await
-    .unwrap();
+  let provider = sp::create_provider(sp::CreateProviderQuery {
+    kms_id: None,
+    certificate_path: None,
+    certificate_key_path: None,
+    poll_interval_secs: 300,
+    id: sp_id,
+    name: String::from("brf-sp"),
+    kind: ProviderKind::Vault,
+    endpoint: String::from("https://vault.example.com:8200"),
+    auth_endpoint: None,
+    credential_id: None,
+    token_path: Some(String::from("/run/secrets/vault-token")),
+    encryption_key: None,
+    credential: None,
+    cache_ttl_secs: 120,
+    namespace: None,
+    kv_mount: None,
+    auth_mount: None,
+    role: None,
+    federation_idp: None,
+    federation_protocol: None,
+    project_id: None,
+    jwt_path: None,
+  })
+  .await
+  .unwrap();
   sm::create_secret_mapping(sm::CreateSecretMappingQuery {
     id: new_id(),
     name: String::from("brf-mapping"),
@@ -1272,11 +1270,9 @@ pub(super) async fn batch_restore_families_suite() {
   };
   assert_eq!(chain_len().await, 1);
   // Archived: the mapping chain no longer resolves through it.
-  sp::delete_secret_provider(provider.id.0.clone())
-    .await
-    .unwrap();
+  sp::delete_provider(provider.id.0.clone()).await.unwrap();
   assert_eq!(chain_len().await, 0);
-  let err = BatchRestoreSecretProviders {
+  let err = BatchRestoreProviders {
     ids: vec![provider.id.clone()],
   }
   .resolve(&writer)
@@ -1284,13 +1280,13 @@ pub(super) async fn batch_restore_families_suite() {
   .unwrap_err();
   assert_eq!(err.status, StatusCode::FORBIDDEN);
   assert!(
-    sp::get_secret_provider(&provider.id.0)
+    sp::get_provider(&provider.id.0)
       .await
       .unwrap()
       .archived
       .is_some()
   );
-  let restored = BatchRestoreSecretProviders {
+  let restored = BatchRestoreProviders {
     ids: vec![provider.id.clone()],
   }
   .resolve(&admin)
@@ -1302,26 +1298,34 @@ pub(super) async fn batch_restore_families_suite() {
   assert_eq!(chain_len().await, 1);
 
   // ==== FILESYSTEM PROVIDERS ====
-  let fs_provider = fp::create_filesystem_provider(
-    fp::CreateFilesystemProviderQuery {
-      credential_id: None,
-      id: new_id(),
-      name: String::from("brf-fp"),
-      kind: FilesystemProviderKind::Git,
-      endpoint: String::from("https://git.example.com"),
-      poll_interval_secs: 60,
-      token_path: Some(String::from("/run/secrets/git-token")),
-      encryption_key: None,
-      credential: None,
-      jwt_path: None,
-    },
-  )
+  let fs_provider = fp::create_provider(fp::CreateProviderQuery {
+    auth_endpoint: None,
+    kms_id: None,
+    namespace: None,
+    kv_mount: None,
+    auth_mount: None,
+    role: None,
+    federation_idp: None,
+    federation_protocol: None,
+    project_id: None,
+    certificate_path: None,
+    certificate_key_path: None,
+    cache_ttl_secs: 120,
+    credential_id: None,
+    id: new_id(),
+    name: String::from("brf-fp"),
+    kind: ProviderKind::Git,
+    endpoint: String::from("https://git.example.com"),
+    poll_interval_secs: 60,
+    token_path: Some(String::from("/run/secrets/git-token")),
+    encryption_key: None,
+    credential: None,
+    jwt_path: None,
+  })
   .await
   .unwrap();
-  fp::delete_filesystem_provider(fs_provider.id.0.clone())
-    .await
-    .unwrap();
-  let err = BatchRestoreFilesystemProviders {
+  fp::delete_provider(fs_provider.id.0.clone()).await.unwrap();
+  let err = BatchRestoreProviders {
     ids: vec![fs_provider.id.clone()],
   }
   .resolve(&writer)
@@ -1329,13 +1333,13 @@ pub(super) async fn batch_restore_families_suite() {
   .unwrap_err();
   assert_eq!(err.status, StatusCode::FORBIDDEN);
   assert!(
-    fp::get_filesystem_provider(&fs_provider.id.0)
+    fp::get_provider(&fs_provider.id.0)
       .await
       .unwrap()
       .archived
       .is_some()
   );
-  let restored = BatchRestoreFilesystemProviders {
+  let restored = BatchRestoreProviders {
     ids: vec![fs_provider.id.clone()],
   }
   .resolve(&admin)
@@ -1346,31 +1350,32 @@ pub(super) async fn batch_restore_families_suite() {
   assert!(restored[0].archived.is_none());
 
   // ==== KEY PROVIDERS + ENCRYPTION KEYS ====
-  let key_provider =
-    kp::create_key_provider(kp::CreateKeyProviderQuery {
-      id: new_id(),
-      name: String::from("brf-kp"),
-      kind: KeyProviderKind::Vault,
-      endpoint: String::from("http://127.0.0.1:8200"),
-      auth_endpoint: None,
-      kms_id: None,
-      credential_id: None,
-      token_path: Some(String::from("/var/lib/cicada/vault-token")),
-      certificate_path: None,
-      certificate_key_path: None,
-      encryption_key: None,
-      credential: None,
-      namespace: None,
-      kv_mount: None,
-      auth_mount: None,
-      role: None,
-      federation_idp: None,
-      federation_protocol: None,
-      project_id: None,
-      jwt_path: None,
-    })
-    .await
-    .unwrap();
+  let key_provider = kp::create_provider(kp::CreateProviderQuery {
+    cache_ttl_secs: 120,
+    poll_interval_secs: 300,
+    id: new_id(),
+    name: String::from("brf-kp"),
+    kind: ProviderKind::Vault,
+    endpoint: String::from("http://127.0.0.1:8200"),
+    auth_endpoint: None,
+    kms_id: None,
+    credential_id: None,
+    token_path: Some(String::from("/var/lib/cicada/vault-token")),
+    certificate_path: None,
+    certificate_key_path: None,
+    encryption_key: None,
+    credential: None,
+    namespace: None,
+    kv_mount: None,
+    auth_mount: None,
+    role: None,
+    federation_idp: None,
+    federation_protocol: None,
+    project_id: None,
+    jwt_path: None,
+  })
+  .await
+  .unwrap();
   let mut remote_query = disk_key_query("brf-remote");
   remote_query.kind = EncryptionKeyKind::External;
   remote_query.path = None;
@@ -1381,7 +1386,7 @@ pub(super) async fn batch_restore_families_suite() {
   for key in [&remote, &local] {
     ek::delete_encryption_key(key.id.0.clone()).await.unwrap();
   }
-  kp::delete_key_provider(key_provider.id.0.clone())
+  kp::delete_provider(key_provider.id.0.clone())
     .await
     .unwrap();
   let key_archived = |id: &str| {
@@ -1396,7 +1401,7 @@ pub(super) async fn batch_restore_families_suite() {
   };
 
   for err in [
-    BatchRestoreKeyProviders {
+    BatchRestoreProviders {
       ids: vec![key_provider.id.clone()],
     }
     .resolve(&writer)
@@ -1413,7 +1418,7 @@ pub(super) async fn batch_restore_families_suite() {
   }
   assert!(key_archived(&local.id.0).await);
   assert!(
-    kp::get_key_provider(&key_provider.id.0)
+    kp::get_provider(&key_provider.id.0)
       .await
       .unwrap()
       .archived
@@ -1438,7 +1443,7 @@ pub(super) async fn batch_restore_families_suite() {
   assert!(key_archived(&local.id.0).await);
   assert!(key_archived(&remote.id.0).await);
   // Provider back first, then both keys in one batch.
-  let restored = BatchRestoreKeyProviders {
+  let restored = BatchRestoreProviders {
     ids: vec![key_provider.id.clone()],
   }
   .resolve(&admin)
@@ -1476,15 +1481,11 @@ pub(super) async fn batch_restore_families_suite() {
   purge_key(&remote.id).await;
   purge_key(&local.id).await;
   for _ in 0..2 {
-    kp::delete_key_provider(key_provider.id.0.clone())
+    kp::delete_provider(key_provider.id.0.clone())
       .await
       .unwrap();
-    sp::delete_secret_provider(provider.id.0.clone())
-      .await
-      .unwrap();
-    fp::delete_filesystem_provider(fs_provider.id.0.clone())
-      .await
-      .unwrap();
+    sp::delete_provider(provider.id.0.clone()).await.unwrap();
+    fp::delete_provider(fs_provider.id.0.clone()).await.unwrap();
   }
   purge_env(&env.id).await;
   purge_key(&key.id).await;
@@ -1741,7 +1742,7 @@ pub(super) async fn batch_permission_filter_suite() {
 /// a happy path each, and the two stage archive / purge for the
 /// archivable families (an in-use encryption key refuses the
 /// archive, an admin never deletes itself). Key providers through
-/// DeleteKeyProvider as well: an active key on the provider
+/// DeleteProvider as well: an active key on the provider
 /// refuses the archive, an archived one the purge.
 pub(super) async fn batch_delete_suite() {
   use axum::http::StatusCode;
@@ -1749,25 +1750,21 @@ pub(super) async fn batch_delete_suite() {
     api::write::{
       BatchDeleteCheckpoints, BatchDeleteDevices,
       BatchDeleteEncryptionKeys, BatchDeleteEnvironments,
-      BatchDeleteFilesystemProviders, BatchDeleteKeyProviders,
       BatchDeleteOnboardingKeys, BatchDeletePolicies,
-      BatchDeleteSecretProviders, BatchDeleteUsers, CreateDevice,
-      DeleteKeyProvider,
+      BatchDeleteProviders, BatchDeleteUsers, CreateDevice,
+      DeleteProvider,
     },
     entities::{
-      encryption_key::EncryptionKeyKind,
-      filesystem_provider::FilesystemProviderKind,
-      key_provider::{KeyProviderId, KeyProviderKind},
-      secret_provider::SecretProviderKind,
+      encryption_key::EncryptionKeyKind, provider::ProviderId,
+      provider::ProviderKind,
     },
   };
   use mogh_resolver::Resolve as _;
 
   use crate::db::{
     query::{
-      checkpoint as cp, encryption_key as ek,
-      filesystem_provider as fp, key_provider as kp,
-      secret_provider as sp,
+      checkpoint as cp, encryption_key as ek, provider as fp,
+      provider as kp, provider as sp,
     },
     sql::{id_uuid, new_id},
   };
@@ -2051,10 +2048,14 @@ pub(super) async fn batch_delete_suite() {
   let mut providers = Vec::new();
   for name in ["bd-sp1", "bd-sp2"] {
     providers.push(
-      sp::create_secret_provider(sp::CreateSecretProviderQuery {
+      sp::create_provider(sp::CreateProviderQuery {
+        kms_id: None,
+        certificate_path: None,
+        certificate_key_path: None,
+        poll_interval_secs: 300,
         id: new_id(),
         name: String::from(name),
-        kind: SecretProviderKind::Vault,
+        kind: ProviderKind::Vault,
         endpoint: String::from("https://vault.example.com:8200"),
         auth_endpoint: None,
         credential_id: None,
@@ -2076,14 +2077,14 @@ pub(super) async fn batch_delete_suite() {
       .id,
     );
   }
-  let err = BatchDeleteSecretProviders {
+  let err = BatchDeleteProviders {
     ids: providers.clone(),
   }
   .resolve(&user)
   .await
   .unwrap_err();
   assert_eq!(err.status, StatusCode::FORBIDDEN);
-  let archived = BatchDeleteSecretProviders {
+  let archived = BatchDeleteProviders {
     ids: providers.clone(),
   }
   .resolve(&admin)
@@ -2091,7 +2092,7 @@ pub(super) async fn batch_delete_suite() {
   .unwrap();
   assert_eq!(archived.len(), 2);
   assert!(archived.iter().all(|p| p.archived.is_some()));
-  let purged = BatchDeleteSecretProviders {
+  let purged = BatchDeleteProviders {
     ids: providers.clone(),
   }
   .resolve(&admin)
@@ -2099,10 +2100,7 @@ pub(super) async fn batch_delete_suite() {
   .unwrap();
   assert_eq!(purged.len(), 2);
   assert_eq!(
-    sp::get_secret_provider(&providers[0].0)
-      .await
-      .unwrap_err()
-      .status,
+    sp::get_provider(&providers[0].0).await.unwrap_err().status,
     StatusCode::NOT_FOUND
   );
 
@@ -2110,33 +2108,43 @@ pub(super) async fn batch_delete_suite() {
   let mut fs_providers = Vec::new();
   for name in ["bd-fp1", "bd-fp2"] {
     fs_providers.push(
-      fp::create_filesystem_provider(
-        fp::CreateFilesystemProviderQuery {
-          credential_id: None,
-          id: new_id(),
-          name: String::from(name),
-          kind: FilesystemProviderKind::Git,
-          endpoint: String::from("https://git.example.com"),
-          poll_interval_secs: 60,
-          token_path: Some(String::from("/run/secrets/git-token")),
-          encryption_key: None,
-          credential: None,
-          jwt_path: None,
-        },
-      )
+      fp::create_provider(fp::CreateProviderQuery {
+        auth_endpoint: None,
+        kms_id: None,
+        namespace: None,
+        kv_mount: None,
+        auth_mount: None,
+        role: None,
+        federation_idp: None,
+        federation_protocol: None,
+        project_id: None,
+        certificate_path: None,
+        certificate_key_path: None,
+        cache_ttl_secs: 120,
+        credential_id: None,
+        id: new_id(),
+        name: String::from(name),
+        kind: ProviderKind::Git,
+        endpoint: String::from("https://git.example.com"),
+        poll_interval_secs: 60,
+        token_path: Some(String::from("/run/secrets/git-token")),
+        encryption_key: None,
+        credential: None,
+        jwt_path: None,
+      })
       .await
       .unwrap()
       .id,
     );
   }
-  let err = BatchDeleteFilesystemProviders {
+  let err = BatchDeleteProviders {
     ids: fs_providers.clone(),
   }
   .resolve(&user)
   .await
   .unwrap_err();
   assert_eq!(err.status, StatusCode::FORBIDDEN);
-  let archived = BatchDeleteFilesystemProviders {
+  let archived = BatchDeleteProviders {
     ids: fs_providers.clone(),
   }
   .resolve(&admin)
@@ -2144,7 +2152,7 @@ pub(super) async fn batch_delete_suite() {
   .unwrap();
   assert_eq!(archived.len(), 2);
   assert!(archived.iter().all(|p| p.archived.is_some()));
-  let purged = BatchDeleteFilesystemProviders {
+  let purged = BatchDeleteProviders {
     ids: fs_providers.clone(),
   }
   .resolve(&admin)
@@ -2152,7 +2160,7 @@ pub(super) async fn batch_delete_suite() {
   .unwrap();
   assert_eq!(purged.len(), 2);
   assert_eq!(
-    fp::get_filesystem_provider(&fs_providers[0].0)
+    fp::get_provider(&fs_providers[0].0)
       .await
       .unwrap_err()
       .status,
@@ -2161,10 +2169,12 @@ pub(super) async fn batch_delete_suite() {
 
   // ==== KEY PROVIDERS ==== (two stage; keys on them refuse)
   let key_provider = async |name: &str| {
-    kp::create_key_provider(kp::CreateKeyProviderQuery {
+    kp::create_provider(kp::CreateProviderQuery {
+      cache_ttl_secs: 120,
+      poll_interval_secs: 300,
       id: new_id(),
       name: String::from(name),
-      kind: KeyProviderKind::Vault,
+      kind: ProviderKind::Vault,
       endpoint: String::from("https://vault.example.com:8200"),
       auth_endpoint: None,
       kms_id: None,
@@ -2189,7 +2199,7 @@ pub(super) async fn batch_delete_suite() {
   };
   // An External key on the provider (the KMS is not contacted at
   // the query layer).
-  let remote_key = async |name: &str, provider: &KeyProviderId| {
+  let remote_key = async |name: &str, provider: &ProviderId| {
     let mut query = disk_key_query(name);
     query.kind = EncryptionKeyKind::External;
     query.path = None;
@@ -2197,18 +2207,14 @@ pub(super) async fn batch_delete_suite() {
     query.provider = Some(id_uuid(provider).unwrap());
     ek::create_encryption_key(query).await.unwrap().id
   };
-  let provider_archived = async |id: &KeyProviderId| {
-    kp::get_key_provider(&id.0)
-      .await
-      .unwrap()
-      .archived
-      .is_some()
+  let provider_archived = async |id: &ProviderId| {
+    kp::get_provider(&id.0).await.unwrap().archived.is_some()
   };
-  let delete_provider = async |id: &KeyProviderId, args| {
-    DeleteKeyProvider { id: id.clone() }.resolve(args).await
+  let delete_provider = async |id: &ProviderId, args| {
+    DeleteProvider { id: id.clone() }.resolve(args).await
   };
 
-  // DeleteKeyProvider: an active key refuses the archive...
+  // DeleteProvider: an active key refuses the archive...
   let pinned = key_provider("bd-kp-pinned").await;
   let pinned_key = remote_key("bd-kp-pinned-key", &pinned).await;
   let err = delete_provider(&pinned, &user).await.unwrap_err();
@@ -2233,16 +2239,16 @@ pub(super) async fn batch_delete_suite() {
     .unwrap();
   delete_provider(&pinned, &admin).await.unwrap();
   assert_eq!(
-    kp::get_key_provider(&pinned.0).await.unwrap_err().status,
+    kp::get_provider(&pinned.0).await.unwrap_err().status,
     StatusCode::NOT_FOUND
   );
 
-  // BatchDeleteKeyProviders: admin only, two stage.
+  // BatchDeleteProviders: admin only, two stage.
   let mut key_providers = Vec::new();
   for name in ["bd-kp1", "bd-kp2"] {
     key_providers.push(key_provider(name).await);
   }
-  let err = BatchDeleteKeyProviders {
+  let err = BatchDeleteProviders {
     ids: key_providers.clone(),
   }
   .resolve(&user)
@@ -2253,7 +2259,7 @@ pub(super) async fn batch_delete_suite() {
   // batch, checked over every id before anything is deleted.
   let busy = key_provider("bd-kp-busy").await;
   let busy_key = remote_key("bd-kp-busy-key", &busy).await;
-  let err = BatchDeleteKeyProviders {
+  let err = BatchDeleteProviders {
     ids: vec![key_providers[0].clone(), busy.clone()],
   }
   .resolve(&admin)
@@ -2262,7 +2268,7 @@ pub(super) async fn batch_delete_suite() {
   assert_eq!(err.status, StatusCode::BAD_REQUEST);
   assert!(!provider_archived(&key_providers[0]).await);
   assert!(!provider_archived(&busy).await);
-  let archived = BatchDeleteKeyProviders {
+  let archived = BatchDeleteProviders {
     ids: key_providers.clone(),
   }
   .resolve(&admin)
@@ -2270,7 +2276,7 @@ pub(super) async fn batch_delete_suite() {
   .unwrap();
   assert_eq!(archived.len(), 2);
   assert!(archived.iter().all(|p| p.archived.is_some()));
-  let purged = BatchDeleteKeyProviders {
+  let purged = BatchDeleteProviders {
     ids: key_providers.clone(),
   }
   .resolve(&admin)
@@ -2278,7 +2284,7 @@ pub(super) async fn batch_delete_suite() {
   .unwrap();
   assert_eq!(purged.len(), 2);
   assert_eq!(
-    kp::get_key_provider(&key_providers[0].0)
+    kp::get_provider(&key_providers[0].0)
       .await
       .unwrap_err()
       .status,
@@ -2288,7 +2294,7 @@ pub(super) async fn batch_delete_suite() {
   ek::delete_encryption_key(busy_key.0.clone()).await.unwrap();
   ek::delete_encryption_key(busy_key.0.clone()).await.unwrap();
   for _ in 0..2 {
-    BatchDeleteKeyProviders {
+    BatchDeleteProviders {
       ids: vec![busy.clone()],
     }
     .resolve(&admin)
@@ -2371,23 +2377,15 @@ pub(super) async fn archive_visibility_suite() {
       ArchiveItem, FindNode, FindNodeMetadata, FindNodeWithPath,
       GetFilesystemFiles, GetNode, ListArchive,
       ListArchivedEnvironments, ListArchivedFilesystems,
-      ListArchivedNodes, ListArchivedSecretProviders,
-      ListArchivedSecrets, ListNodes,
+      ListArchivedNodes, ListArchivedProviders, ListArchivedSecrets,
+      ListNodes,
     },
-    entities::{
-      filesystem::FilesystemId,
-      filesystem_provider::FilesystemProviderKind,
-      key_provider::KeyProviderKind,
-      secret_provider::SecretProviderKind,
-    },
+    entities::{filesystem::FilesystemId, provider::ProviderKind},
   };
   use mogh_resolver::Resolve as _;
 
   use crate::db::{
-    query::{
-      filesystem_provider as fp, key_provider as kp,
-      secret_provider as sp,
-    },
+    query::{provider as fp, provider as kp, provider as sp},
     records::NodeRecord,
     sql::new_id,
   };
@@ -2479,10 +2477,14 @@ pub(super) async fn archive_visibility_suite() {
   .await
   .unwrap();
   let secret_provider =
-    sp::create_secret_provider(sp::CreateSecretProviderQuery {
+    sp::create_provider(sp::CreateProviderQuery {
+      kms_id: None,
+      certificate_path: None,
+      certificate_key_path: None,
+      poll_interval_secs: 300,
       id: new_id(),
       name: String::from("av-sp"),
-      kind: SecretProviderKind::Vault,
+      kind: ProviderKind::Vault,
       endpoint: String::from("https://vault.example.com:8200"),
       auth_endpoint: None,
       credential_id: None,
@@ -2501,47 +2503,58 @@ pub(super) async fn archive_visibility_suite() {
     })
     .await
     .unwrap();
-  let fs_provider = fp::create_filesystem_provider(
-    fp::CreateFilesystemProviderQuery {
-      credential_id: None,
-      id: new_id(),
-      name: String::from("av-fp"),
-      kind: FilesystemProviderKind::Git,
-      endpoint: String::from("https://git.example.com"),
-      poll_interval_secs: 60,
-      token_path: Some(String::from("/run/secrets/git-token")),
-      encryption_key: None,
-      credential: None,
-      jwt_path: None,
-    },
-  )
+  let fs_provider = fp::create_provider(fp::CreateProviderQuery {
+    auth_endpoint: None,
+    kms_id: None,
+    namespace: None,
+    kv_mount: None,
+    auth_mount: None,
+    role: None,
+    federation_idp: None,
+    federation_protocol: None,
+    project_id: None,
+    certificate_path: None,
+    certificate_key_path: None,
+    cache_ttl_secs: 120,
+    credential_id: None,
+    id: new_id(),
+    name: String::from("av-fp"),
+    kind: ProviderKind::Git,
+    endpoint: String::from("https://git.example.com"),
+    poll_interval_secs: 60,
+    token_path: Some(String::from("/run/secrets/git-token")),
+    encryption_key: None,
+    credential: None,
+    jwt_path: None,
+  })
   .await
   .unwrap();
-  let key_provider =
-    kp::create_key_provider(kp::CreateKeyProviderQuery {
-      id: new_id(),
-      name: String::from("av-kp"),
-      kind: KeyProviderKind::Vault,
-      endpoint: String::from("http://127.0.0.1:8200"),
-      auth_endpoint: None,
-      kms_id: None,
-      credential_id: None,
-      token_path: Some(String::from("/var/lib/cicada/vault-token")),
-      certificate_path: None,
-      certificate_key_path: None,
-      encryption_key: None,
-      credential: None,
-      namespace: None,
-      kv_mount: None,
-      auth_mount: None,
-      role: None,
-      federation_idp: None,
-      federation_protocol: None,
-      project_id: None,
-      jwt_path: None,
-    })
-    .await
-    .unwrap();
+  let key_provider = kp::create_provider(kp::CreateProviderQuery {
+    cache_ttl_secs: 120,
+    poll_interval_secs: 300,
+    id: new_id(),
+    name: String::from("av-kp"),
+    kind: ProviderKind::Vault,
+    endpoint: String::from("http://127.0.0.1:8200"),
+    auth_endpoint: None,
+    kms_id: None,
+    credential_id: None,
+    token_path: Some(String::from("/var/lib/cicada/vault-token")),
+    certificate_path: None,
+    certificate_key_path: None,
+    encryption_key: None,
+    credential: None,
+    namespace: None,
+    kv_mount: None,
+    auth_mount: None,
+    role: None,
+    federation_idp: None,
+    federation_protocol: None,
+    project_id: None,
+    jwt_path: None,
+  })
+  .await
+  .unwrap();
   let key = disk_key("av-key").await;
 
   // Archive everything (first stage deletes).
@@ -2561,13 +2574,11 @@ pub(super) async fn archive_visibility_suite() {
   query::environment::delete_environment(env_x.clone())
     .await
     .unwrap();
-  sp::delete_secret_provider(secret_provider.id.0.clone())
+  sp::delete_provider(secret_provider.id.0.clone())
     .await
     .unwrap();
-  fp::delete_filesystem_provider(fs_provider.id.0.clone())
-    .await
-    .unwrap();
-  kp::delete_key_provider(key_provider.id.0.clone())
+  fp::delete_provider(fs_provider.id.0.clone()).await.unwrap();
+  kp::delete_provider(key_provider.id.0.clone())
     .await
     .unwrap();
   query::encryption_key::delete_encryption_key(key.id.0.clone())
@@ -2583,9 +2594,7 @@ pub(super) async fn archive_visibility_suite() {
         ("env", i.environment.id.0.clone())
       }
       ArchiveItem::Secret(i) => ("secret", i.id.0.clone()),
-      ArchiveItem::SecretProvider(i) => ("sp", i.id.0.clone()),
-      ArchiveItem::FilesystemProvider(i) => ("fp", i.id.0.clone()),
-      ArchiveItem::KeyProvider(i) => ("kp", i.id.0.clone()),
+      ArchiveItem::Provider(i) => ("provider", i.id.0.clone()),
       ArchiveItem::EncryptionKey(i) => ("key", i.id.0.clone()),
     }
   }
@@ -2613,9 +2622,9 @@ pub(super) async fn archive_visibility_suite() {
     ("env", &env_x.0),
     ("secret", &secrets[0].0),
     ("secret", &secrets[1].0),
-    ("sp", &secret_provider.id.0),
-    ("fp", &fs_provider.id.0),
-    ("kp", &key_provider.id.0),
+    ("provider", &secret_provider.id.0),
+    ("provider", &fs_provider.id.0),
+    ("provider", &key_provider.id.0),
     ("key", &key.id.0),
   ] {
     assert!(has(&items, kind, id), "admin misses {kind} {id}");
@@ -2625,7 +2634,7 @@ pub(super) async fn archive_visibility_suite() {
   let items = list(outsider.client.clone()).await;
   assert!(
     !items.iter().any(|(kind, id)| {
-      matches!(*kind, "sp" | "fp" | "kp" | "key")
+      matches!(*kind, "provider" | "key")
         || [
           &fs_xg.id.0,
           &fs_xd.id.0,
@@ -2652,7 +2661,7 @@ pub(super) async fn archive_visibility_suite() {
   assert!(
     !items
       .iter()
-      .any(|(kind, _)| matches!(*kind, "sp" | "fp" | "kp" | "key"))
+      .any(|(kind, _)| matches!(*kind, "provider" | "key"))
   );
 
   // The per-kind resolvers narrow the same way.
@@ -2722,7 +2731,7 @@ pub(super) async fn archive_visibility_suite() {
     listed.iter().map(|s| s.id.0.as_str()).collect::<Vec<_>>(),
     [secrets[0].0.as_str()]
   );
-  let err = ListArchivedSecretProviders {
+  let err = ListArchivedProviders {
     terms: Vec::new(),
     limit: Some(0),
     page: None,
@@ -2750,7 +2759,7 @@ pub(super) async fn archive_visibility_suite() {
   assert!(
     !items
       .iter()
-      .any(|(kind, _)| matches!(*kind, "sp" | "fp" | "kp" | "key"))
+      .any(|(kind, _)| matches!(*kind, "provider" | "key"))
   );
   // The per-kind resolvers go unscoped the same way (the terms
   // and page still apply), including the explicit filesystem the
@@ -2796,7 +2805,7 @@ pub(super) async fn archive_visibility_suite() {
   .await
   .unwrap();
   assert_eq!(listed.len(), 2);
-  let err = ListArchivedSecretProviders {
+  let err = ListArchivedProviders {
     terms: Vec::new(),
     limit: Some(0),
     page: None,
@@ -2954,13 +2963,11 @@ pub(super) async fn archive_visibility_suite() {
   query::environment::delete_environment(env_x).await.unwrap();
   purge_env(&env_g).await;
   purge_env(&env_d).await;
-  sp::delete_secret_provider(secret_provider.id.0.clone())
+  sp::delete_provider(secret_provider.id.0.clone())
     .await
     .unwrap();
-  fp::delete_filesystem_provider(fs_provider.id.0.clone())
-    .await
-    .unwrap();
-  kp::delete_key_provider(key_provider.id.0.clone())
+  fp::delete_provider(fs_provider.id.0.clone()).await.unwrap();
+  kp::delete_provider(key_provider.id.0.clone())
     .await
     .unwrap();
   query::encryption_key::delete_encryption_key(key.id.0.clone())

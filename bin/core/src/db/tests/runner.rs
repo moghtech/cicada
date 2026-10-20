@@ -5,9 +5,47 @@
 //!
 //! [SELECTION_VAR] runs some of them only, for local iteration.
 
-use std::{any::Any, panic::AssertUnwindSafe, time::Instant};
+use std::{
+  any::Any,
+  panic::AssertUnwindSafe,
+  sync::{Mutex, Once},
+  time::Instant,
+};
 
 use futures_util::FutureExt as _;
+
+/// Where the last panic was raised (`file:line`), recorded by the
+/// hook [record_panic_locations] installs: the suites' failure
+/// report names it, since the panic message alone rarely says which
+/// of a suite's assertions tripped. Process-wide and best effort: a
+/// panic on another thread in between names the wrong place.
+static LAST_PANIC_LOCATION: Mutex<Option<String>> = Mutex::new(None);
+
+/// Installs the panic hook recording [LAST_PANIC_LOCATION], once
+/// per process, in front of the hook in place (which keeps
+/// printing the panic).
+fn record_panic_locations() {
+  static INSTALL: Once = Once::new();
+  INSTALL.call_once(|| {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+      if let Some(location) = info.location() {
+        *LAST_PANIC_LOCATION
+          .lock()
+          .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+          Some(format!("{}:{}", location.file(), location.line()));
+      }
+      previous(info);
+    }));
+  });
+}
+
+fn take_panic_location() -> Option<String> {
+  LAST_PANIC_LOCATION
+    .lock()
+    .unwrap_or_else(|poisoned| poisoned.into_inner())
+    .take()
+}
 
 /// The suites to run, by function name, comma separated:
 /// `CICADA_DB_SUITE=logs_suite cargo test -p cicada_core
@@ -39,6 +77,9 @@ pub(super) struct Suites {
   due: usize,
   /// The suites that failed, or could not run, with why.
   failed: Vec<(&'static str, String)>,
+  /// Whether a failure names where it panicked (the full run; the
+  /// runner's own tests compare the plain messages).
+  locations: bool,
 }
 
 impl Suites {
@@ -54,7 +95,11 @@ impl Suites {
           .collect::<Vec<_>>()
       })
       .filter(|names| !names.is_empty());
-    Suites::new(selection)
+    record_panic_locations();
+    Suites {
+      locations: true,
+      ..Suites::new(selection)
+    }
   }
 
   fn new(selection: Option<Vec<String>>) -> Suites {
@@ -63,6 +108,7 @@ impl Suites {
       seen: Vec::new(),
       due: 0,
       failed: Vec::new(),
+      locations: false,
     }
   }
 
@@ -121,6 +167,7 @@ impl Suites {
     future: impl Future<Output = T>,
   ) -> Option<T> {
     let start = Instant::now();
+    take_panic_location();
     let result =
       AssertUnwindSafe(Box::pin(future)).catch_unwind().await;
     let elapsed = start.elapsed();
@@ -131,7 +178,12 @@ impl Suites {
         Some(value)
       }
       Err(panic) => {
-        let message = panic_message(&*panic);
+        let mut message = panic_message(&*panic);
+        if self.locations
+          && let Some(location) = take_panic_location()
+        {
+          message = format!("{message}\n(at {location})");
+        }
         println!("db suite {suite}: FAILED ({elapsed:.1?})");
         self.failed.push((suite, message));
         None

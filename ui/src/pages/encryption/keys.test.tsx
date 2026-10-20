@@ -103,12 +103,12 @@ describe("EncryptionKeysTable", () => {
   });
 });
 
-describe("EncryptionKeysTable on a key provider", () => {
+describe("EncryptionKeysTable on a provider", () => {
   const PROVIDER = {
     id: "kp1",
     name: "vault",
-    kind: Types.KeyProviderKind.Vault,
-  } as Types.KeyProviderRecord;
+    kind: Types.ProviderKind.Vault,
+  } as Types.ProviderRecord;
 
   it("takes no new keys on an archived provider", async () => {
     mocks.admin = true;

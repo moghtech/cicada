@@ -119,8 +119,7 @@ describe("cicadaEndpointError", () => {
     "https://cicada.example.com:8443",
     // Behind a proxy stripping a path prefix.
     "https://example.com/cicada",
-    // Plain http, for secret and filesystem providers alike (warned
-    // of, see httpEndpointWarning).
+    // Plain http (warned of, see httpEndpointWarning).
     "http://cicada.internal",
     " HTTP://cicada.internal:8120/cicada",
   ])("accepts %j", (endpoint) => {
@@ -143,46 +142,22 @@ describe("cicadaEndpointError", () => {
 
 describe("httpEndpointWarning", () => {
   it("warns of plain http, per auth mode", () => {
-    expect(
-      httpEndpointWarning("https://c.test", "ApiKey", "secret"),
-    ).toBeNull();
-    expect(httpEndpointWarning("http://c.test", "ApiKey", "secret")).toMatch(
-      /API secret, the API tokens and the secret values/,
+    expect(httpEndpointWarning("https://c.test", "ApiKey")).toBeNull();
+    expect(httpEndpointWarning("http://c.test", "ApiKey")).toMatch(
+      /API secret, the API tokens and the key material, secret values and file contents/,
     );
-    const signing = httpEndpointWarning(
-      " HTTP://c.test",
-      "SigningKey",
-      "secret",
+    const signing = httpEndpointWarning(" HTTP://c.test", "SigningKey");
+    expect(signing).toMatch(
+      /the key material, secret values and file contents/,
     );
-    expect(signing).toMatch(/secret values/);
-    expect(signing).not.toMatch(/API secret/);
-  });
-
-  it("names the file contents for filesystem providers", () => {
-    expect(
-      httpEndpointWarning("https://c.test", "SigningKey", "filesystem"),
-    ).toBeNull();
-    const apiKey = httpEndpointWarning("http://c.test", "ApiKey", "filesystem");
-    expect(apiKey).toMatch(/API secret, the API tokens and the file contents/);
-    expect(apiKey).not.toMatch(/secret values/);
-    const signing = httpEndpointWarning(
-      "http://c.test",
-      "SigningKey",
-      "filesystem",
-    );
-    expect(signing).toMatch(/the file contents travel unencrypted/);
     expect(signing).not.toMatch(/API secret/);
   });
 
   it("names the workload identity token with a workload identity", () => {
-    expect(
-      httpEndpointWarning("http://cicada.test", "Identity", "secret"),
-    ).toBe(
-      "Plain http: the workload identity token, the API tokens and the secret values travel unencrypted, and responses can be forged. Use https.",
+    expect(httpEndpointWarning("http://cicada.test", "Identity")).toBe(
+      "Plain http: the workload identity token, the API tokens and the key material, secret values and file contents travel unencrypted, and responses can be forged. Use https.",
     );
-    expect(
-      httpEndpointWarning("https://cicada.test", "Identity", "filesystem"),
-    ).toBeNull();
+    expect(httpEndpointWarning("https://cicada.test", "Identity")).toBeNull();
   });
 });
 

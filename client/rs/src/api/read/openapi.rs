@@ -25,10 +25,6 @@ use crate::api::read;
     read::list_filesystems,
     read::get_filesystem,
     read::list_archived_filesystems,
-    // FILESYSTEM PROVIDER
-    read::list_filesystem_providers,
-    read::list_archived_filesystem_providers,
-    read::get_filesystem_provider,
     // NODE
     read::list_nodes,
     read::get_node,
@@ -58,14 +54,10 @@ use crate::api::read;
     // SECRET MAPPING
     read::list_secret_mappings,
     read::get_secret_mapping,
-    // SECRET PROVIDER
-    read::list_secret_providers,
-    read::list_archived_secret_providers,
-    read::get_secret_provider,
-    // KEY PROVIDER
-    read::list_key_providers,
-    read::list_archived_key_providers,
-    read::get_key_provider,
+    // PROVIDER
+    read::list_providers,
+    read::list_archived_providers,
+    read::get_provider,
     // LOGIN PROVIDER
     read::list_login_providers,
     read::list_trusted_issuers,

@@ -10,8 +10,8 @@ use crate::db::{
   row::{
     NODE_LIST_COLS, SECRET_LIST_COLS, device_record,
     encryption_key_record, environment_record, filesystem_record,
-    key_provider_record, node_list_item, onboarding_key_record,
-    secret_list_item, secret_provider_record, user_list_item,
+    node_list_item, onboarding_key_record, provider_record,
+    secret_list_item, user_list_item,
   },
   sql::{ids_uuid, like_pattern, query_dyn},
 };
@@ -69,11 +69,9 @@ pub async fn search(
   let Some(keyword) = searchable_keyword(&keyword) else {
     return Ok(SearchResponse {
       encryption_keys: Vec::new(),
-      key_providers: Vec::new(),
+      providers: Vec::new(),
       environments: Vec::new(),
       secrets: Vec::new(),
-      secret_providers: Vec::new(),
-      filesystem_providers: Vec::new(),
       secret_mappings: Vec::new(),
       filesystems: Vec::new(),
       nodes: Vec::new(),
@@ -92,13 +90,7 @@ pub async fn search(
   // Batches of at most five: one search must not hold every pool
   // connection at once (the pool is small) while requests behind
   // it queue for one.
-  let (
-    encryption_keys,
-    key_providers,
-    environments,
-    secret_providers,
-    filesystem_providers,
-  ) = tokio::try_join!(
+  let (encryption_keys, providers, environments) = tokio::try_join!(
     query_dyn(format!(
       "SELECT * FROM encryption_keys
          WHERE archived IS NULL
@@ -109,7 +101,7 @@ pub async fn search(
     .bind(keyword.clone())
     .fetch_all(pool()),
     query_dyn(format!(
-      "SELECT * FROM key_providers
+      "SELECT * FROM providers
          WHERE archived IS NULL
            AND (name ILIKE $1 OR name % $2)
          {RANKING}"
@@ -128,24 +120,6 @@ pub async fn search(
     .bind(pattern.clone())
     .bind(keyword.clone())
     .bind(environment_ids.clone())
-    .fetch_all(pool()),
-    query_dyn(format!(
-      "SELECT * FROM secret_providers
-         WHERE archived IS NULL
-           AND (name ILIKE $1 OR name % $2)
-         {RANKING}"
-    ))
-    .bind(pattern.clone())
-    .bind(keyword.clone())
-    .fetch_all(pool()),
-    query_dyn(format!(
-      "SELECT * FROM filesystem_providers
-         WHERE archived IS NULL
-           AND (name ILIKE $1 OR name % $2)
-         {RANKING}"
-    ))
-    .bind(pattern.clone())
-    .bind(keyword.clone())
     .fetch_all(pool()),
   )
   .context("Failed to query database for search")?;
@@ -266,9 +240,9 @@ pub async fn search(
         .collect::<mogh_error::Result<Vec<_>>>()?,
     )
     .await?,
-    key_providers: key_providers
+    providers: providers
       .iter()
-      .map(key_provider_record)
+      .map(provider_record)
       .collect::<mogh_error::Result<Vec<_>>>()?,
     environments: environments
       .iter()
@@ -278,17 +252,9 @@ pub async fn search(
       .iter()
       .map(secret_list_item)
       .collect::<mogh_error::Result<Vec<_>>>()?,
-    filesystem_providers: filesystem_providers
-      .iter()
-      .map(crate::db::row::filesystem_provider_record)
-      .collect::<mogh_error::Result<Vec<_>>>()?,
     secret_mappings: secret_mappings
       .iter()
       .map(crate::db::row::secret_mapping_record)
-      .collect::<mogh_error::Result<Vec<_>>>()?,
-    secret_providers: secret_providers
-      .iter()
-      .map(secret_provider_record)
       .collect::<mogh_error::Result<Vec<_>>>()?,
     filesystems: filesystem_rows
       .iter()

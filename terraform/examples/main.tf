@@ -172,31 +172,54 @@ resource "cicada_environment_env_file" "prod" {
   delete_unlisted = false
 }
 
-# Resolve names from an external secret manager during interpolation.
-# The provider is the connection (endpoint + credential); each
-# cicada_secret_mapping picks a remote location (mode + path) and the
-# environment it serves. Commented out because creating either
-# verifies against the remote store, which must be reachable from
-# Cicada Core.
-# resource "cicada_secret_provider" "vault" {
-#   name     = "tf-vault"
-#   kind     = "Vault" # or OpenBao, identical API
-#   endpoint = "http://127.0.0.1:8200"
-#   # Exactly one of `credential` (stored encrypted on the Cicada
-#   # database) / `token_path` (file on the Cicada Core host, needs
-#   # a super-admin key):
-#   credential = var.vault_token
-#   # token_path = "/var/lib/cicada/vault-token"
-#   # Terraform 1.11+: keep the token out of the state with the
+# Providers are the connections to external systems: the endpoint and
+# one credential, whose kind decides what they serve. External
+# encryption keys live in a provider's KMS (`provider_id` on the key),
+# secret mappings resolve names through one (`provider_id` on the
+# mapping) and filesystems sync their content from one (`provider_id` +
+# `repo` on the filesystem): OvhKms serves encryption keys, Barbican and
+# Vault encryption keys and secrets, Cicada (another Core) all three,
+# Git filesystems. An inline credential is stored encrypted under a
+# bootstrap key of any kind: `encryption_key`, or the default key when it
+# is left out, as for environments and filesystems (an External one
+# chains the provider behind that key's own provider, and a chain leading
+# back to this provider is refused). Commented out because
+# creating a Vault / Barbican / Cicada provider verifies the credential
+# against the remote, which must be reachable from Cicada Core, and the
+# linked resources verify their location on it.
+# resource "cicada_encryption_key" "bootstrap" {
+#   name = "tf-bootstrap"
+#   kind = "Disk"
+#   path = "/var/lib/cicada/bootstrap.key" # needs a super-admin key
+#   lifecycle { create_before_destroy = true }
+# }
+
+# Vault (or OpenBao, identical API), logging in through AppRole:
+# `credential_id` is the role id, the credential the secret id. It
+# serves encryption keys (KV v2 secrets) and secrets (a KV v2 engine).
+# resource "cicada_provider" "vault" {
+#   name           = "tf-vault"
+#   kind           = "Vault"
+#   endpoint       = "http://127.0.0.1:8200"
+#   credential_id  = var.vault_role_id
+#   credential     = var.vault_secret_id
+#   encryption_key = cicada_encryption_key.bootstrap.id
+#   # A token instead: omit credential_id, credential = var.vault_token.
+#   # As a file on the Core host (needs a super-admin key):
+#   # token_path = "/var/lib/cicada/vault-secret-id"
+#   # Terraform 1.11+: keep the secret out of the state with the
 #   # write-only twin, sent when its version changes:
-#   # credential_wo         = var.vault_token
+#   # credential_wo         = var.vault_secret_id
 #   # credential_wo_version = 1
 #   # A namespaced Vault (HCP Vault Dedicated: "admin"), a KV v2 mount
-#   # at a nested path (mapping paths are then locations under it),
-#   # an AppRole auth method mounted elsewhere (with credential_id):
+#   # at a nested path (key and mapping paths are then locations under
+#   # it; changing it later relocates every key on the provider, the
+#   # plan warns), an AppRole auth method mounted elsewhere:
 #   # namespace  = "admin"
 #   # kv_mount   = "teams/a"
 #   # auth_mount = "auth/team-approle"
+#   # How long fetched secret values are cached, in seconds:
+#   # cache_ttl_secs = 60
 # }
 #
 # A Core running on Kubernetes can log in with its workload identity
@@ -204,9 +227,10 @@ resource "cicada_environment_env_file" "prod" {
 # account token the platform issues and rotates, and the provider logs
 # in with it through Vault's JWT / Kubernetes auth method as `role`
 # (`auth_mount` picks the method's mount, `auth/kubernetes` by default).
-# No credential, no `credential_id`; setting `jwt_path` needs a
-# super-admin key, like every attribute naming a file on the Core host.
-# resource "cicada_secret_provider" "vault_workload" {
+# No credential, no bootstrap key, no `credential_id`; setting `jwt_path`
+# needs a super-admin key, like every attribute naming a file on the
+# Core host.
+# resource "cicada_provider" "vault_workload" {
 #   name       = "tf-vault-workload"
 #   kind       = "Vault"
 #   endpoint   = "http://vault.vault.svc:8200"
@@ -215,155 +239,93 @@ resource "cicada_environment_env_file" "prod" {
 #   auth_mount = "auth/kubernetes"
 # }
 #
+# An External key held in Vault: the KV v2 location holding the key,
+# loaded when a secret with a `key` field already exists there, written
+# otherwise. Fixed at creation and never read back; changing `path`
+# replaces the key. `provider_id` implies kind = "External".
+# resource "cicada_encryption_key" "vault" {
+#   name        = "tf-vault-key"
+#   provider_id = cicada_provider.vault.id
+#   path        = "secret/cicada/master-key"
+#   lifecycle { create_before_destroy = true }
+# }
+#
+# A secret mapping: the KV secret at `path` holds every name.
 # resource "cicada_secret_mapping" "vault_prod" {
 #   name        = "tf-vault-prod"
 #   environment = cicada_environment.prod.id
-#   secret_provider = cicada_secret_provider.vault.id
-#   mode        = "Map" # the KV secret at `path` holds every name
+#   provider_id = cicada_provider.vault.id
+#   mode        = "Map"
 #   path        = "secret/cicada"
 # }
 
-# OpenStack Key Manager (Barbican) serves secrets too: a Keystone
-# application credential authenticates at `auth_endpoint`, and a
-# mapping reads one secret's payload as the map (a JSON object or
-# KEY=VALUE lines), or in Path mode one secret per name under a name
-# prefix. Commented out because creating either verifies against the
-# Key Manager, which must be reachable from Cicada Core.
-# resource "cicada_secret_provider" "barbican" {
-#   name          = "tf-openstack"
-#   kind          = "Barbican"
-#   endpoint      = "https://keymanager.example.com:9311" # Key Manager
-#   auth_endpoint = "https://keystone.example.com:5000"   # Keystone
-#   credential_id = var.openstack_app_credential_id       # application credential id (UUID)
-#   credential    = var.openstack_app_credential_secret   # or token_path (super-admin key)
+# OpenStack Key Manager (Barbican): a Keystone application credential
+# authenticates at `auth_endpoint`. It serves encryption keys (stored as
+# secrets, only their ref kept here) and secrets (one secret's payload
+# as the map, a JSON object or KEY=VALUE lines, or in Path mode one
+# secret per name under a name prefix).
+# resource "cicada_provider" "barbican" {
+#   name           = "tf-openstack"
+#   kind           = "Barbican"
+#   endpoint       = "https://keymanager.example.com:9311" # Key Manager
+#   auth_endpoint  = "https://keystone.example.com:5000"   # Keystone
+#   credential_id  = var.openstack_app_credential_id       # application credential id (UUID)
+#   credential     = var.openstack_app_credential_secret   # or token_path (super-admin key)
+#   encryption_key = cicada_encryption_key.bootstrap.id
 #   # Or Keystone's federated login with a workload identity, in place
-#   # of the application credential (no credential_id):
+#   # of the application credential (no credential_id, no bootstrap key):
 #   # jwt_path       = "/var/run/secrets/kubernetes.io/serviceaccount/token"
 #   # federation_idp = "kubernetes"                  # the identity provider registered in Keystone
 #   # project_id     = var.openstack_project_id      # the project the token is scoped to
 #   # federation_protocol = "openid"                 # the default
 # }
 #
+# resource "cicada_encryption_key" "barbican" {
+#   name        = "tf-barbican-key"
+#   provider_id = cicada_provider.barbican.id # nothing to name: no `path` / `key_id`
+#   # key = ... # optional: a pre-existing key is stored as is
+#   lifecycle { create_before_destroy = true }
+# }
+#
 # resource "cicada_secret_mapping" "barbican_prod" {
-#   name            = "tf-barbican-prod"
-#   environment     = cicada_environment.prod.id
-#   secret_provider = cicada_secret_provider.barbican.id
-#   mode            = "Map" # the payload of the secret named `path` holds every name
-#   path            = "app-prod-env"
+#   name        = "tf-barbican-prod"
+#   environment = cicada_environment.prod.id
+#   provider_id = cicada_provider.barbican.id
+#   mode        = "Map" # the payload of the secret named `path` holds every name
+#   path        = "app-prod-env"
 #   # Path mode instead: `path` is an optional name prefix, and
 #   # [[DB_PASSWORD]] reads the secret named "app/prod/DB_PASSWORD".
 #   # mode = "Path"
 #   # path = "app/prod/"
 # }
 
-# Another Cicada Core serves secrets too: a Cicada mapping serves one
-# remote environment, with everything the remote resolves for it
-# (inherited, own and mapped secrets). The provider authenticates as a
-# dedicated non-admin user of the remote, granted read on exactly the
-# sourced environments: with an api key of that user (`credential_id`
-# = the key, the credential = its secret), or, without
-# `credential_id`, with the private key of one of its signing keys.
-# Both are created on the user's profile page on the remote. Commented
-# out because creating either verifies against the remote Core.
-# resource "cicada_secret_provider" "upstream" {
-#   name          = "tf-upstream"
-#   kind          = "Cicada"
-#   endpoint      = "https://cicada.upstream.example.com"
-#   credential_id = var.upstream_api_key    # K_..._K
-#   credential    = var.upstream_api_secret # S_..._S
-# }
-#
-# Or with a workload identity: the remote exchanges the platform's
-# token (a projected Kubernetes service account token) at its
-# `/auth/token`, where a trusted issuer rule (cicada_trusted_issuer on
-# the remote) names the workload user. No credential, no
-# `credential_id`; setting `jwt_path` needs a super-admin key.
-# resource "cicada_secret_provider" "upstream_workload" {
-#   name     = "tf-upstream-workload"
-#   kind     = "Cicada"
-#   endpoint = "https://cicada.upstream.example.com"
-#   jwt_path = "/var/run/secrets/kubernetes.io/serviceaccount/token"
-# }
-#
-# resource "cicada_secret_mapping" "upstream_prod" {
-#   name            = "tf-upstream-prod"
-#   environment     = cicada_environment.prod.id
-#   secret_provider = cicada_secret_provider.upstream.id
-#   mode            = "Map"      # the only mode for Cicada
-#   path            = "app/prod" # the remote environment, by id (env_...) or path
-# }
-
-# Keep the master key outside Cicada, in an external KMS. An
-# `External` key lives in the KMS of its `key_provider`, whose kind
-# (OvhKms / Barbican / Vault / Cicada) decides the store and what
-# `path` / `key_id` mean. The key provider is the connection; its credential is
-# encrypted under a bootstrap key of any kind (an External one
-# chains the provider behind that key's own provider; a chain
-# leading back to this provider is refused). Commented out because
-# creating the provider verifies the credential against the KMS,
-# which must be reachable from Cicada Core.
-# resource "cicada_encryption_key" "bootstrap" {
-#   name = "tf-bootstrap"
-#   kind = "Disk"
-#   path = "/var/lib/cicada/bootstrap.key" # needs a super-admin key
-#   lifecycle { create_before_destroy = true }
-# }
-#
-# resource "cicada_key_provider" "vault" {
-#   name           = "tf-vault-kms"
-#   kind           = "Vault" # or OpenBao, identical API
-#   endpoint       = "http://127.0.0.1:8200"
-#   credential     = var.vault_token
+# OVHcloud KMS: serves encryption keys, generated inside the KMS and
+# returned wrapped by a service key (`key_id`), so only the wrapped blob
+# is stored here. Here a service account: `credential_id` is its OAuth2
+# client id and `credential` its client secret, which Core exchanges for
+# hourly access tokens at the region's token endpoint (`auth_endpoint`,
+# https://www.ovh.com/auth/oauth2/token unless set; no certificate
+# alongside).
+# resource "cicada_provider" "ovh" {
+#   name           = "tf-ovh-kms"
+#   kind           = "OvhKms"
+#   endpoint       = "https://eu-west-rbx.okms.ovh.net" # regional KMS REST endpoint
+#   kms_id         = var.okms_domain_id                 # okms domain id (UUID), fixed at creation
+#   credential_id  = var.okms_client_id
+#   credential     = var.okms_client_secret
+#   auth_endpoint  = "https://ca.ovh.com/auth/oauth2/token"
 #   encryption_key = cicada_encryption_key.bootstrap.id
-#   # A KV v2 mount at a nested path: each key's `path` is then the
-#   # location under it. Changing `kv_mount` or `namespace` later
-#   # relocates every key on the provider (stored paths are not
-#   # rewritten, the plan warns): move the secrets in Vault first.
-#   # kv_mount = "teams/a"
-# }
-#
-# resource "cicada_encryption_key" "vault" {
-#   name = "tf-vault-key"
-#   # `key_provider` implies kind = "External" (fine to set explicitly).
-#   key_provider = cicada_key_provider.vault.id # a Vault provider
-#   # The KV v2 location holding the key: loaded when a secret with a
-#   # `key` field already exists there, written otherwise. Fixed at
-#   # creation and never read back; changing `path` replaces the key.
-#   path = "secret/cicada/master-key"
-#   lifecycle { create_before_destroy = true }
-# }
-
-# OVH KMS: the master key is generated inside the KMS and returned
-# wrapped by a service key (`key_id`), so only the wrapped blob is
-# stored here. The credential is a bearer token, an mTLS access
-# certificate with its private key, or a service account's client
-# secret. Commented out for the same reason.
-# resource "cicada_key_provider" "ovh" {
-#   name     = "tf-ovh-kms"
-#   kind     = "OvhKms"
-#   endpoint = "https://eu-west-rbx.okms.ovh.net" # regional KMS REST endpoint
-#   kms_id   = var.okms_domain_id                 # okms domain id (UUID), fixed at creation
-#   # Either a bearer token ...
-#   credential = var.okms_token
-#   # ... or the access certificate and its private key (PEM):
+#   # Or a bearer token: credential = var.okms_token, no credential_id.
+#   # Or the access certificate and its private key (PEM):
 #   # certificate     = file("${path.module}/kms-access.crt")
 #   # certificate_key = file("${path.module}/kms-access.key")
-#   # ... or a service account: `credential_id` is its OAuth2 client
-#   # id and `credential` its client secret, which Core exchanges for
-#   # hourly access tokens at the region's token endpoint
-#   # (`auth_endpoint`, https://www.ovh.com/auth/oauth2/token unless
-#   # set; no certificate alongside):
-#   # credential_id = var.okms_client_id
-#   # credential    = var.okms_client_secret
-#   # auth_endpoint = "https://ca.ovh.com/auth/oauth2/token"
 #   # As files on the Core host (super-admin key): token_path, or
 #   # certificate_path with certificate_key_path.
-#   encryption_key = cicada_encryption_key.bootstrap.id
 # }
 #
 # resource "cicada_encryption_key" "ovh" {
-#   name         = "tf-ovh-key"
-#   key_provider = cicada_key_provider.ovh.id
+#   name        = "tf-ovh-key"
+#   provider_id = cicada_provider.ovh.id
 #   # The service key (UUID) wrapping the master key: symmetric, with
 #   # wrapKey / unwrapKey enabled. No `path`, and no `key`: the key is
 #   # born inside the KMS (move existing data with rotation instead).
@@ -371,30 +333,43 @@ resource "cicada_environment_env_file" "prod" {
 #   lifecycle { create_before_destroy = true }
 # }
 
-# OpenStack Key Manager (Barbican): the master key is stored as a
-# secret under the key's name, and only its ref is kept here.
-# resource "cicada_key_provider" "barbican" {
-#   name           = "tf-openstack-kms"
-#   kind           = "Barbican"
-#   endpoint       = "https://keymanager.example.com:9311" # Key Manager
-#   auth_endpoint  = "https://keystone.example.com:5000"   # Keystone
-#   credential_id  = var.openstack_app_credential_id       # application credential id (UUID)
-#   credential     = var.openstack_app_credential_secret   # or token_path (super-admin key)
+# Another Cicada Core serves all three: encryption keys wrapped under a
+# remote key flagged `kms = true` there, secrets (a mapping serves one
+# remote environment, with everything the remote resolves for it) and
+# filesystems (a remote filesystem, mirrored). The provider
+# authenticates as a dedicated non-admin user of the remote, granted
+# exactly what it serves: with an api key of that user (`credential_id`
+# = the key, the credential = its secret), or, without `credential_id`,
+# with the private key of one of its signing keys (an Ed25519 key:
+# requests are signed for the host of `endpoint`, which the remote has
+# to have as its `host` or in its `extra_hosts`), or a workload identity
+# (`jwt_path`, exchanged at the remote's `/auth/token`, where a trusted
+# issuer rule names the workload user). Api keys and signing keys are
+# created on the user's profile page on the remote. https recommended:
+# `http://` is accepted with a plan warning (the secret values, file
+# contents and wrapped keys then travel unencrypted).
+# resource "cicada_provider" "upstream" {
+#   name           = "tf-upstream"
+#   kind           = "Cicada"
+#   endpoint       = "https://cicada.upstream.example.com"
+#   credential_id  = var.upstream_api_key    # K_..._K; omit for signing key auth
+#   credential     = var.upstream_api_secret # S_..._S, or the signing key's private key
 #   encryption_key = cicada_encryption_key.bootstrap.id
+#   # A signing key generated on the Core host, so the private key never
+#   # leaves it (super-admin key; no credential_id, no bootstrap key):
+#   #   openssl genpkey -algorithm ed25519 -out /etc/cicada/upstream.key
+#   #   openssl pkey -in /etc/cicada/upstream.key -pubout
+#   # token_path = "/etc/cicada/upstream.key"
+#   # Or the workload identity (super-admin key):
+#   # jwt_path = "/var/run/secrets/kubernetes.io/serviceaccount/token"
+#   # cache_ttl_secs     = 60  # the mapped secret values
+#   # poll_interval_secs = 120 # the mirrored filesystems
 # }
 #
-# resource "cicada_encryption_key" "barbican" {
-#   name         = "tf-barbican-key"
-#   key_provider = cicada_key_provider.barbican.id # nothing to name: no `path` / `key_id`
-#   # key = ... # optional: a pre-existing key is stored as is
-#   lifecycle { create_before_destroy = true }
-# }
-
-# Or let another Cicada Core act as the KMS. On the REMOTE Core,
-# flag a key for the WrapKey / UnwrapKey api with `kms = true`
-# (super-admin key to change; any number of keys can hold it, and it
-# survives the archive — any enabled remote user may call the api
-# naming it, so flag a dedicated key):
+# On the REMOTE Core, a key flagged for the WrapKey / UnwrapKey api
+# (super-admin key to change; any number of keys may hold it, and it
+# survives the archive; the users a policy grants it, or a group of its
+# name, may call the api naming it, so flag a dedicated key):
 # resource "cicada_encryption_key" "kek" {
 #   name = "tf-kek"
 #   kind = "Database"
@@ -402,46 +377,52 @@ resource "cicada_environment_env_file" "prod" {
 #   lifecycle { create_before_destroy = true }
 # }
 #
-# Then on THIS Core, a `Cicada` key provider connects to the remote
-# as one of its users (api key + secret, or a signing key's private
-# key without `credential_id`, like a `Cicada` secret provider), and
-# `External` keys are wrapped under the remote key named by `key_id`:
-# resource "cicada_key_provider" "upstream" {
-#   name           = "tf-upstream-kms"
-#   kind           = "Cicada"
-#   endpoint       = "https://cicada-upstream.example.com"
-#   credential_id  = var.upstream_api_key    # K_..._K; omit for signing key auth
-#   credential     = var.upstream_api_secret # S_..._S, or the signing key's private key
-#   encryption_key = cicada_encryption_key.bootstrap.id
-#   # Or a workload identity in place of the credential and the
-#   # bootstrap key (super-admin key; a trusted issuer rule on the
-#   # remote names the workload user), as for a Cicada secret provider:
-#   # jwt_path = "/var/run/secrets/kubernetes.io/serviceaccount/token"
-# }
-#
+# Then on THIS Core, an External key wrapped under the remote key named
+# by `key_id` (id or name; only the wrapped blob is stored, no `path`):
 # resource "cicada_encryption_key" "wrapped" {
-#   name         = "tf-wrapped-key"
-#   kind         = "External"
-#   key_provider = cicada_key_provider.upstream.id
-#   # The remote encryption key (id or name) holding `kms = true`
-#   # there; only the wrapped blob is stored on this Core (no `path`).
-#   key_id = "tf-kek"
+#   name        = "tf-wrapped-key"
+#   kind        = "External"
+#   provider_id = cicada_provider.upstream.id
+#   key_id      = "tf-kek"
 #   lifecycle { create_before_destroy = true }
 # }
+#
+# resource "cicada_secret_mapping" "upstream_prod" {
+#   name        = "tf-upstream-prod"
+#   environment = cicada_environment.prod.id
+#   provider_id = cicada_provider.upstream.id
+#   mode        = "Map"      # the only mode for Cicada
+#   path        = "app/prod" # the remote environment, by id (env_...) or path
+# }
+#
+# resource "cicada_filesystem" "mirror" {
+#   name        = "tf-mirror"
+#   provider_id = cicada_provider.upstream.id
+#   repo        = "fs_..." # the remote filesystem, by id (recommended) or name
+#   subpath     = "web"    # optional, defaults to the remote root
+#   # Optional: the remote renders the files against these of its
+#   # environments (in order, later wins). The rendered files hold the
+#   # resolved secrets, readable by anyone who can read this
+#   # filesystem. Omitted, the raw templates sync and interpolate here.
+#   # source_environments = ["app/prod"]
+# }
 
-# Sync filesystems from git. The provider is the git host (base
-# URL + credential); each filesystem names its repository with
-# `filesystem_provider` + `repo`. Commented out because setting a
-# source verifies the repository is reachable from Cicada Core,
-# then runs the first sync.
-# resource "cicada_filesystem_provider" "github" {
+# A git host serves filesystems: each filesystem names its repository
+# with `provider_id` + `repo`, and materializes one subfolder (or file)
+# of it. Commented out because setting a source verifies the repository
+# is reachable from Cicada Core, then runs the first sync.
+# resource "cicada_provider" "github" {
 #   name     = "tf-github"
+#   kind     = "Git"
 #   endpoint = "https://github.com"
-#   # At most one of `credential` (stored encrypted on the Cicada
-#   # database) / `token_path` (file on the Cicada Core host, needs
+#   # The https token of a private repository, stored encrypted under
+#   # the default encryption key (name one with encryption_key, as the
+#   # providers above do); or token_path (a file on the Core host, needs
 #   # a super-admin key); omit both for public repositories:
 #   credential = var.github_token
 #   # token_path = "/var/lib/cicada/github-token"
+#   # Seconds between automatic syncs (0 = manual Refresh only):
+#   # poll_interval_secs = 60
 # }
 #
 # resource "cicada_filesystem" "synced" {
@@ -449,44 +430,17 @@ resource "cicada_environment_env_file" "prod" {
 #   # Materializes one repo subfolder into the filesystem. While
 #   # sourced, the filesystem's files change through commits, not
 #   # the API.
-#   filesystem_provider = cicada_filesystem_provider.github.id
-#   repo            = "org/configs"
-#   git_ref         = "main"     # optional, defaults to the remote HEAD
-#   subpath         = "apps/web" # optional, defaults to the repo root
-# }
-
-# Mirror a filesystem of another Cicada Core (https recommended:
-# `http://` is accepted with a plan warning, the file contents and, in
-# api key mode, the api secret then travel unencrypted). This
-# provider signs its requests with a signing key generated on the Core
-# host, so the private key never leaves it:
-#   openssl genpkey -algorithm ed25519 -out /etc/cicada/upstream.key
-#   openssl pkey -in /etc/cicada/upstream.key -pubout
-# registering the public key on the remote user's profile (Signing
-# Keys). The requests are signed for the host of `endpoint`, which the
-# remote has to have as its `host` or in its `extra_hosts`. An api key
-# works too: `credential_id` = the key, the credential = its secret.
-# resource "cicada_filesystem_provider" "upstream" {
-#   name       = "tf-upstream"
-#   kind       = "Cicada"
-#   endpoint   = "https://cicada.upstream.example.com"
-#   token_path = "/etc/cicada/upstream.key" # needs a super-admin key
-#   # Or a workload identity in place of the credential: the remote
-#   # exchanges the platform's token at its `/auth/token`, where a
-#   # trusted issuer rule names the workload user (super-admin key too):
-#   # jwt_path = "/var/run/secrets/kubernetes.io/serviceaccount/token"
+#   provider_id = cicada_provider.github.id
+#   repo        = "org/configs"
+#   git_ref     = "main"     # optional, defaults to the remote HEAD
+#   subpath     = "apps/web" # optional, defaults to the repo root
 # }
 #
-# resource "cicada_filesystem" "mirror" {
-#   name                = "tf-mirror"
-#   filesystem_provider = cicada_filesystem_provider.upstream.id
-#   repo                = "fs_..." # the remote filesystem, by id (recommended) or name
-#   subpath             = "web"    # optional, defaults to the remote root
-#   # Optional: the remote renders the files against these of its
-#   # environments (in order, later wins). The rendered files hold the
-#   # resolved secrets, readable by anyone who can read this
-#   # filesystem. Omitted, the raw templates sync and interpolate here.
-#   # source_environments = ["app/prod"]
+# Look a provider up by id or name: `serves` lists what its kind
+# serves, `credential_set` whether an inline credential is stored.
+# data "cicada_provider" "vault" {
+#   name       = cicada_provider.vault.name
+#   depends_on = [cicada_provider.vault]
 # }
 
 # The environment grant lets app-servers read the secrets' values

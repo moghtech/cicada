@@ -1,5 +1,5 @@
 //! The inline credentials of the provider rows (secret, key and
-//! filesystem providers): one decrypt for all of them.
+//! login providers): one decrypt for all of them.
 
 use cicada_client::entities::typeid::ResourceId;
 use mogh_encryption::Zeroizing;

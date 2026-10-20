@@ -113,7 +113,7 @@ The Core images run Core as the non-root user `65532:65532` (distroless's `nonro
 | Path                                                                                                                                    | Description                                                                                                                            |
 | --------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
 | The `keys` volume or mount, `/config/keys`                                                                                              | Contains the [first encryption key](#first-encryption-key) and every [Disk key](../encryption.md#disk-keys), reads them on every start |
-| `repo_cache_directory`, `/repo-cache` by default                                                                                        | Caches the repository contents of [git filesystem providers](../filesystems.md#filesystem-providers)                                   |
+| `repo_cache_directory`, `/repo-cache` by default                                                                                        | Caches the repository contents of [git providers](../providers.md#git)                                                                 |
 | Config files, the [HTTPS](#https) key and certificate, the [credential files](../access-control.md#paths-on-the-core-host) of providers | Only requires read access                                                                                                              |
 
 ## Database

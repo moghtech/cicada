@@ -10,7 +10,9 @@ use axum::http::StatusCode;
 use cicada_client::{
   api::ws::ChangeEvent,
   entities::{
-    environment::EnvironmentId, filesystem::FilesystemId,
+    environment::EnvironmentId,
+    filesystem::FilesystemId,
+    provider::{ProviderId, ProviderResource},
     typeid::ResourceId as _,
   },
 };
@@ -33,17 +35,20 @@ impl WriteRequest {
   /// Deliberately without events:
   /// - Envelope / encryption key rotations and re-wraps: the served
   ///   plaintext is unchanged.
-  /// - Filesystem provider writes: the provider sync
-  ///   (`crate::filesystem_providers`) publishes per-filesystem
-  ///   events for the changes it actually reconciles.
+  /// - Writes of a provider serving no secrets (a git host, an OVH
+  ///   KMS): the provider sync (`crate::filesystem_providers`)
+  ///   publishes per-filesystem events for the changes it actually
+  ///   reconciles, and a key reload serves the same plaintext. A
+  ///   provider serving secrets gets the coarse event below, since
+  ///   its connection decides what every mapping on it resolves.
   /// - Device writes: the resolvers kick the device's connection
   ///   instead — the reconnect runs a full sync anyway.
   /// - Checkpoint writes: historical versions, current content
   ///   unchanged.
   /// - Test* requests, users, api keys / tokens, onboarding keys.
-  /// - Encryption key / key provider lifecycle (initialize,
-  ///   uninitialize, delete, restore): served plaintext is either
-  ///   unchanged or unavailable; a mount whose sync fails on an
+  /// - Encryption key lifecycle (initialize, uninitialize, delete,
+  ///   restore) and a provider's bootstrap key moves: served
+  ///   plaintext is either unchanged or unavailable; a mount whose sync fails on an
   ///   unusable key retries on its error backoff, which also picks
   ///   an initialization up without an event.
   /// - CreateFilesystem: a new filesystem is empty, and devices
@@ -188,16 +193,23 @@ impl WriteRequest {
       // ==== SECRET MAPPING / PROVIDER ====
       // Mappings and provider connection / credential changes can
       // alter served values across environments that are expensive
-      // to enumerate: coarse event.
+      // to enumerate: coarse event. A provider serving no secrets
+      // announces nothing (see the doc comment).
       CreateSecretMapping(_)
       | UpdateSecretMapping(_)
       | DeleteSecretMapping(_)
-      | BatchDeleteSecretMappings(_)
-      | UpdateSecretProvider(_)
-      | DeleteSecretProvider(_)
-      | BatchDeleteSecretProviders(_)
-      | BatchRestoreSecretProviders(_)
-      | RestoreSecretProvider(_) => coarse_environments(),
+      | BatchDeleteSecretMappings(_) => coarse_environments(),
+      UpdateProvider(r) => {
+        provider_events(std::slice::from_ref(&r.id)).await
+      }
+      DeleteProvider(r) => {
+        provider_events(std::slice::from_ref(&r.id)).await
+      }
+      RestoreProvider(r) => {
+        provider_events(std::slice::from_ref(&r.id)).await
+      }
+      BatchDeleteProviders(r) => provider_events(&r.ids).await,
+      BatchRestoreProviders(r) => provider_events(&r.ids).await,
 
       // Explicitly no event — see the doc comment for why each
       // class is skipped.
@@ -233,30 +245,13 @@ impl WriteRequest {
       | DeleteCheckpoint(_)
       | BatchDeleteCheckpoints(_)
       | RotateSecretEnvelopeKey(_)
-      | CreateFilesystemProvider(_)
-      | UpdateFilesystemProvider(_)
-      | UpdateFilesystemProviderEncryptionKey(_)
-      | RotateFilesystemProviderEnvelopeKey(_)
-      | RefreshFilesystemProvider(_)
-      | TestFilesystemProvider(_)
-      | DeleteFilesystemProvider(_)
-      | BatchDeleteFilesystemProviders(_)
-      | RestoreFilesystemProvider(_)
-      | BatchRestoreFilesystemProviders(_)
+      | CreateProvider(_)
+      | UpdateProviderEncryptionKey(_)
+      | RotateProviderEnvelopeKey(_)
+      | RefreshProvider(_)
+      | TestRepository(_)
       | TestSecretMapping(_)
-      | CreateSecretProvider(_)
-      | UpdateSecretProviderEncryptionKey(_)
-      | RotateSecretProviderEnvelopeKey(_)
-      | TestSecretProvider(_)
-      | CreateKeyProvider(_)
-      | UpdateKeyProvider(_)
-      | UpdateKeyProviderEncryptionKey(_)
-      | RotateKeyProviderEnvelopeKey(_)
-      | TestKeyProvider(_)
-      | DeleteKeyProvider(_)
-      | BatchDeleteKeyProviders(_)
-      | RestoreKeyProvider(_)
-      | BatchRestoreKeyProviders(_)
+      | TestProvider(_)
       | RotateLoginProviderEnvelopeKey(_)
       | CreateEncryptionKey(_)
       | UpdateEncryptionKey(_)
@@ -448,6 +443,26 @@ async fn node_events(
       vec![ChangeEvent::AllChanged]
     }
   }
+}
+
+/// The event of a provider write: the coarse one when any of the
+/// providers serves secrets (its connection or credential decides
+/// what every mapping on it resolves, across environments that are
+/// expensive to enumerate), none when they serve only encryption
+/// keys or filesystems (a key reload serves the same plaintext, and
+/// the sync publishes per-filesystem events). A lookup that fails
+/// (an unknown id) falls back to the coarse event.
+async fn provider_events(ids: &[ProviderId]) -> Vec<ChangeEvent> {
+  for id in ids {
+    match query::provider::get_provider(&id.0).await {
+      Ok(provider)
+        if !provider
+          .kind
+          .serves_resource(ProviderResource::Secrets) => {}
+      _ => return coarse_environments(),
+    }
+  }
+  Vec::new()
 }
 
 /// The distinct environments owning the secrets: coarse on a

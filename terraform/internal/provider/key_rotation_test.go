@@ -132,7 +132,7 @@ func TestUnfinishedRotationPlansAnUpdate(t *testing.T) {
 	}
 	environmentConfig := map[string]tftypes.Value{"name": tfString("prod")}
 	filesystemConfig := map[string]tftypes.Value{
-		"name": tfString("app"), "filesystem_provider": tfString("fsprov_1"), "repo": tfString("org/configs"),
+		"name": tfString("app"), "provider_id": tfString("prov_1"), "repo": tfString("org/configs"),
 		"checkpointing": tfString("Enabled"), "interpolation": tfString("Brackets"),
 	}
 	withKey := func(config map[string]tftypes.Value) map[string]tftypes.Value {
@@ -242,7 +242,7 @@ func TestUnrotatedCountPlannedFromStateUnlessTheKeyChanges(t *testing.T) {
 				return out.model.UnrotatedSecrets
 			}},
 		{"cicada_filesystem", map[string]tftypes.Value{
-			"name": tfString("app"), "filesystem_provider": tfString("fsprov_1"), "repo": tfString("org/configs"),
+			"name": tfString("app"), "provider_id": tfString("prov_1"), "repo": tfString("org/configs"),
 			"checkpointing": tfString("Disabled"), "interpolation": tfString("Brackets"),
 		}, func(set map[string]tftypes.Value) types.Int64 {
 			out := planResourceChange(t, "cicada_filesystem", &filesystemResource{}, &filesystem, set)
@@ -368,7 +368,7 @@ func TestUnfinishedRotationFinishedByTheNextApply(t *testing.T) {
 		"/write/UpdateFilesystem": func(map[string]any) (int, any) {
 			return http.StatusOK, client.Filesystem{
 				Id: "fs_1", Name: "app", Checkpointing: "Enabled", Interpolation: "Brackets", EncryptionKey: ptr("enckey_2"),
-				UnrotatedNodes: unrotated, Provider: ptr("fsprov_1"), Repo: ptr("org/configs"),
+				UnrotatedNodes: unrotated, Provider: ptr("prov_1"), Repo: ptr("org/configs"),
 				Link: ptr("https://github.com/org/configs"), SourceEnvironments: []string{},
 				CreatedAt: testTime, UpdatedAt: "2026-01-02T00:00:00Z",
 			}
@@ -379,7 +379,7 @@ func TestUnfinishedRotationFinishedByTheNextApply(t *testing.T) {
 	fs = withNullCollections(fs)
 	fs.SourceEnvironments = mustList(t)
 	fsPlan := planResourceChange(t, "cicada_filesystem", &filesystemResource{}, &fs, map[string]tftypes.Value{
-		"name": tfString("app"), "filesystem_provider": tfString("fsprov_1"), "repo": tfString("org/configs"),
+		"name": tfString("app"), "provider_id": tfString("prov_1"), "repo": tfString("org/configs"),
 		"checkpointing": tfString("Enabled"), "interpolation": tfString("Brackets"),
 	})
 	failOn(t, fsPlan.errors())

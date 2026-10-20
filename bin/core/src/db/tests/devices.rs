@@ -424,10 +424,10 @@ pub(super) async fn devices_suite() {
   );
   assert_eq!(
     WriteRequest::change_events(
-      &WriteRequest::BatchRestoreSecretProviders(
-        cicada_client::api::write::BatchRestoreSecretProviders {
+      &WriteRequest::BatchRestoreProviders(
+        cicada_client::api::write::BatchRestoreProviders {
           ids: vec![
-            cicada_client::entities::secret_provider::SecretProviderId::from_u128(
+            cicada_client::entities::provider::ProviderId::from_u128(
               crate::db::sql::new_id().as_u128()
             )
           ],
@@ -437,21 +437,58 @@ pub(super) async fn devices_suite() {
     .await,
     vec![ChangeEvent::EnvironmentsChanged { ids: Vec::new() }],
   );
+  // A provider's events follow what it serves: one serving secrets
+  // can alter what every mapping on it resolves (coarse), a git
+  // host announces nothing (its sync publishes per-filesystem
+  // events, and nothing it serves is interpolated).
+  let git = query::provider::create_provider(provider_row_query(
+    "devices-git",
+    cicada_client::entities::provider::ProviderKind::Git,
+    "https://git.devices.invalid",
+  ))
+  .await
+  .unwrap();
+  let vault = query::provider::create_provider(provider_row_query(
+    "devices-vault",
+    cicada_client::entities::provider::ProviderKind::Vault,
+    "https://vault.devices.invalid",
+  ))
+  .await
+  .unwrap();
   assert!(
-    WriteRequest::change_events(
-      &WriteRequest::BatchRestoreKeyProviders(
-        cicada_client::api::write::BatchRestoreKeyProviders {
-          ids: vec![
-            cicada_client::entities::key_provider::KeyProviderId::from_u128(
-              crate::db::sql::new_id().as_u128()
-            )
-          ],
-        }
-      )
-    )
+    WriteRequest::change_events(&WriteRequest::RestoreProvider(
+      cicada_client::api::write::RestoreProvider {
+        id: git.id.clone()
+      }
+    ))
     .await
     .is_empty()
   );
+  assert_eq!(
+    WriteRequest::change_events(&WriteRequest::DeleteProvider(
+      cicada_client::api::write::DeleteProvider {
+        id: vault.id.clone()
+      }
+    ))
+    .await,
+    vec![ChangeEvent::EnvironmentsChanged { ids: Vec::new() }],
+  );
+  assert_eq!(
+    WriteRequest::change_events(&WriteRequest::BatchDeleteProviders(
+      cicada_client::api::write::BatchDeleteProviders {
+        ids: vec![git.id.clone(), vault.id.clone()],
+      }
+    ))
+    .await,
+    vec![ChangeEvent::EnvironmentsChanged { ids: Vec::new() }],
+  );
+  for id in [git.id, vault.id] {
+    for _ in 0..2 {
+      query::provider::delete_provider(id.0.clone())
+        .await
+        .unwrap();
+    }
+  }
   // Only an archived filesystem restores, so an active one's
   // restore announces nothing (the archived case is in
   // ws_policy_change_suite).

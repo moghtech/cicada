@@ -43,15 +43,11 @@ const Checkpoint = lazy(() => import("@/pages/checkpoint"));
 const Environments = lazy(() => import("@/pages/environments/environments"));
 const Environment = lazy(() => import("@/pages/environment"));
 const Secret = lazy(() => import("@/pages/secret"));
-const SecretProviders = lazy(() => import("@/pages/environments/providers"));
-const SecretProvider = lazy(() => import("@/pages/secret-provider"));
 const SecretMapping = lazy(() => import("@/pages/secret-mapping"));
-const FilesystemProviders = lazy(() => import("@/pages/filesystems/providers"));
-const FilesystemProvider = lazy(() => import("@/pages/filesystem-provider"));
 const EncryptionKeys = lazy(() => import("@/pages/encryption/keys"));
 const EncryptionKey = lazy(() => import("@/pages/encryption-key"));
-const KeyProviders = lazy(() => import("@/pages/encryption/providers"));
-const KeyProvider = lazy(() => import("@/pages/key-provider"));
+const Providers = lazy(() => import("@/pages/providers"));
+const Provider = lazy(() => import("@/pages/provider"));
 const UserDisabled = lazy(() => import("@/pages/user-disabled"));
 const Archive = lazy(() => import("@/pages/archive"));
 
@@ -87,22 +83,9 @@ export const Router = () => {
             <Route path="filesystems/:filesystem" element={<Node />} />
             <Route path="filesystems/:filesystem/:inode" element={<Node />} />
             <Route path="nodes/:node" element={<NodeRedirect />} />
-            <Route
-              path="filesystem-providers"
-              element={<FilesystemProviders />}
-            />
-            <Route
-              path="filesystem-providers/:filesystemProvider"
-              element={<FilesystemProvider />}
-            />
             <Route path="environments" element={<Environments />} />
             <Route path="environments/:environment" element={<Environment />} />
             <Route path="secrets/:secret" element={<Secret />} />
-            <Route path="secret-providers" element={<SecretProviders />} />
-            <Route
-              path="secret-providers/:secretProvider"
-              element={<SecretProvider />}
-            />
             <Route
               path="secret-mappings/:secretMapping"
               element={<SecretMapping />}
@@ -138,11 +121,8 @@ export const Router = () => {
               path="encryption-keys/:encryptionKey"
               element={<EncryptionKey />}
             />
-            <Route path="key-providers" element={<KeyProviders />} />
-            <Route
-              path="key-providers/:keyProvider"
-              element={<KeyProvider />}
-            />
+            <Route path="providers" element={<Providers />} />
+            <Route path="providers/:provider" element={<Provider />} />
             <Route path="archive" element={<Archive />} />
             <Route path="*" element={<NotFound />} />
           </Route>

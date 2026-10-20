@@ -163,7 +163,7 @@ func (r *nodeResource) Schema(_ context.Context, _ resource.SchemaRequest, res *
 			},
 			"synced_oid": schema.StringAttribute{
 				MarkdownDescription: "The git blob this node's data was synced from, when the filesystem " +
-					"is populated by a filesystem provider. Null on hand-managed nodes.",
+					"is sourced from a `Git` provider. Null on hand-managed nodes.",
 				Computed:      true,
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},

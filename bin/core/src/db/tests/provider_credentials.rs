@@ -4,11 +4,7 @@
 use axum::http::StatusCode;
 use cicada_client::entities::{
   encryption_key::EncryptionKeyRecord,
-  filesystem_provider::{
-    FilesystemProviderId, FilesystemProviderKind,
-  },
-  key_provider::{KeyProviderId, KeyProviderKind},
-  secret_provider::{SecretProviderId, SecretProviderKind},
+  provider::{ProviderId, ProviderKind},
 };
 use secrecy::ExposeSecret as _;
 
@@ -36,19 +32,23 @@ pub(super) async fn provider_credentials_suite() {
   let secret_provider =
     async |name: &str, key: &EncryptionKeyRecord| {
       let id = crate::db::sql::new_id();
-      let typed = SecretProviderId::from_u128(id.as_u128());
+      let typed = ProviderId::from_u128(id.as_u128());
       let credential = crate::encryption::encrypt_data(
         &key.id.0,
-        format!("{name}-token").as_bytes(),
+        &inline_token(&format!("{name}-token")),
         &typed.0,
       )
       .await
       .unwrap();
-      query::secret_provider::create_secret_provider(
-        query::secret_provider::CreateSecretProviderQuery {
+      query::provider::create_provider(
+        query::provider::CreateProviderQuery {
+          kms_id: None,
+          certificate_path: None,
+          certificate_key_path: None,
+          poll_interval_secs: 300,
           id,
           name: String::from(name),
-          kind: SecretProviderKind::Vault,
+          kind: ProviderKind::Vault,
           endpoint: vault.endpoint(),
           auth_endpoint: None,
           credential_id: None,
@@ -74,15 +74,13 @@ pub(super) async fn provider_credentials_suite() {
   // Read before its credential moves onto k2.
   let stale = moved.clone();
   crate::encryption::move_provider_credential(
-    query::secret_provider::get_secret_provider(&moved.id.0)
-      .await
-      .unwrap(),
+    query::provider::get_provider(&moved.id.0).await.unwrap(),
     Some(&k2.id),
   )
   .await
   .unwrap();
   vault.script(probe_path, StatusCode::OK, r#"{"data": {}}"#);
-  crate::secret_providers::probe_provider(&stale, None)
+  crate::providers::probe_provider(&stale, None)
     .await
     .unwrap();
   assert_eq!(
@@ -99,19 +97,31 @@ pub(super) async fn provider_credentials_suite() {
   let filesystem_provider =
     async |name: &str, key: &EncryptionKeyRecord| {
       let id = crate::db::sql::new_id();
-      let typed = FilesystemProviderId::from_u128(id.as_u128());
+      let typed = ProviderId::from_u128(id.as_u128());
       let credential = crate::encryption::encrypt_data(
         &key.id.0,
-        format!("{name}-token").as_bytes(),
+        &inline_token(&format!("{name}-token")),
         &typed.0,
       )
       .await
       .unwrap();
-      query::filesystem_provider::create_filesystem_provider(
-        query::filesystem_provider::CreateFilesystemProviderQuery {
+      query::provider::create_provider(
+        query::provider::CreateProviderQuery {
+          auth_endpoint: None,
+          kms_id: None,
+          namespace: None,
+          kv_mount: None,
+          auth_mount: None,
+          role: None,
+          federation_idp: None,
+          federation_protocol: None,
+          project_id: None,
+          certificate_path: None,
+          certificate_key_path: None,
+          cache_ttl_secs: 120,
           id,
           name: String::from(name),
-          kind: FilesystemProviderKind::Git,
+          kind: ProviderKind::Git,
           endpoint: format!("https://{name}.pc.invalid"),
           credential_id: None,
           poll_interval_secs: 300,
@@ -128,18 +138,14 @@ pub(super) async fn provider_credentials_suite() {
   let filesystem_provider_id = moved.id.0.clone();
   let stale = moved.clone();
   crate::encryption::move_provider_credential(
-    query::filesystem_provider::get_filesystem_provider(&moved.id.0)
-      .await
-      .unwrap(),
+    query::provider::get_provider(&moved.id.0).await.unwrap(),
     Some(&k2.id),
   )
   .await
   .unwrap();
   let token = crate::filesystem_providers::git_token(
     &stale,
-    crate::filesystem_providers::resolve_credential(&stale)
-      .await
-      .unwrap(),
+    crate::providers::resolve_credential(&stale).await.unwrap(),
   )
   .await
   .unwrap()
@@ -151,7 +157,7 @@ pub(super) async fn provider_credentials_suite() {
   // ==== a key provider (already read its key with the envelope) ====
   let key_provider = async |name: &str, key: &EncryptionKeyRecord| {
     let id = crate::db::sql::new_id();
-    let typed = KeyProviderId::from_u128(id.as_u128());
+    let typed = ProviderId::from_u128(id.as_u128());
     let credential = crate::encryption::encrypt_data(
       &key.id.0,
       format!(r#"{{"token": "{name}-token"}}"#).as_bytes(),
@@ -159,11 +165,13 @@ pub(super) async fn provider_credentials_suite() {
     )
     .await
     .unwrap();
-    query::key_provider::create_key_provider(
-      query::key_provider::CreateKeyProviderQuery {
+    query::provider::create_provider(
+      query::provider::CreateProviderQuery {
+        cache_ttl_secs: 120,
+        poll_interval_secs: 300,
         id,
         name: String::from(name),
-        kind: KeyProviderKind::Vault,
+        kind: ProviderKind::Vault,
         endpoint: format!("https://{name}.pc.invalid"),
         auth_endpoint: None,
         kms_id: None,
@@ -190,17 +198,12 @@ pub(super) async fn provider_credentials_suite() {
   let key_provider_id = moved.id.0.clone();
   let stale = moved.clone();
   crate::encryption::move_provider_credential(
-    query::key_provider::get_key_provider(&moved.id.0)
-      .await
-      .unwrap(),
+    query::provider::get_provider(&moved.id.0).await.unwrap(),
     Some(&k2.id),
   )
   .await
   .unwrap();
-  let credential =
-    crate::encryption::key_provider::resolve_provider_credential(
-      &stale,
-    )
+  let credential = crate::providers::resolve_key_credential(&stale)
     .await
     .unwrap()
     .unwrap();
@@ -229,21 +232,19 @@ pub(super) async fn provider_credentials_suite() {
     );
   };
   awaits(
-    crate::secret_providers::probe_provider(&cold_secret, None).await,
+    crate::providers::probe_provider(&cold_secret, None).await,
     "the secret provider's credential",
   );
   awaits(
-    crate::filesystem_providers::resolve_credential(&cold_filesystem)
+    crate::providers::resolve_credential(&cold_filesystem)
       .await
       .map(|_| ()),
     "the filesystem provider's credential",
   );
   awaits(
-    crate::encryption::key_provider::resolve_provider_credential(
-      &cold_key,
-    )
-    .await
-    .map(|_| ()),
+    crate::providers::resolve_key_credential(&cold_key)
+      .await
+      .map(|_| ()),
     "the key provider's credential",
   );
   // An interpolation through a mapping on that secret provider:
@@ -336,25 +337,17 @@ pub(super) async fn provider_credentials_suite() {
   // Purged again: the providers, then their keys.
   for id in [&cold_secret.id.0, &secret_provider_id] {
     for _ in 0..2 {
-      query::secret_provider::delete_secret_provider(id.clone())
-        .await
-        .unwrap();
+      query::provider::delete_provider(id.clone()).await.unwrap();
     }
   }
   for id in [&cold_filesystem.id.0, &filesystem_provider_id] {
     for _ in 0..2 {
-      query::filesystem_provider::delete_filesystem_provider(
-        id.clone(),
-      )
-      .await
-      .unwrap();
+      query::provider::delete_provider(id.clone()).await.unwrap();
     }
   }
   for id in [&cold_key.id.0, &key_provider_id] {
     for _ in 0..2 {
-      query::key_provider::delete_key_provider(id.clone())
-        .await
-        .unwrap();
+      query::provider::delete_provider(id.clone()).await.unwrap();
     }
   }
   for key in [&k1.id, &k2.id, &cold.id] {

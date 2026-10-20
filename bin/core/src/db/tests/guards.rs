@@ -23,9 +23,7 @@ pub(super) async fn resolver_guards_suite() {
       },
       ws::CoreWsFrame,
     },
-    entities::{
-      CheckpointingMode, filesystem_provider::FilesystemProviderKind,
-    },
+    entities::{CheckpointingMode, provider::ProviderKind},
   };
   use mogh_resolver::Resolve as _;
 
@@ -34,8 +32,8 @@ pub(super) async fn resolver_guards_suite() {
     auth::middleware::Client,
     db::{
       query::{
-        filesystem::SourceChange, filesystem_provider as fp,
-        filesystem_source as fs_source,
+        filesystem::SourceChange, filesystem_source as fs_source,
+        provider as fp,
       },
       sql::{conflict_on_unique_violation, new_id},
     },
@@ -805,20 +803,30 @@ pub(super) async fn resolver_guards_suite() {
   // A provider-sourced filesystem: renames and reparenting
   // conflict with the synced tree (BAD_REQUEST, even for admins),
   // while the per-node modes stay editable.
-  let provider = fp::create_filesystem_provider(
-    fp::CreateFilesystemProviderQuery {
-      credential_id: None,
-      id: new_id(),
-      name: String::from("guard-fp"),
-      kind: FilesystemProviderKind::Git,
-      endpoint: String::from("https://example.com"),
-      poll_interval_secs: 300,
-      token_path: None,
-      encryption_key: None,
-      credential: None,
-      jwt_path: None,
-    },
-  )
+  let provider = fp::create_provider(fp::CreateProviderQuery {
+    auth_endpoint: None,
+    kms_id: None,
+    namespace: None,
+    kv_mount: None,
+    auth_mount: None,
+    role: None,
+    federation_idp: None,
+    federation_protocol: None,
+    project_id: None,
+    certificate_path: None,
+    certificate_key_path: None,
+    cache_ttl_secs: 120,
+    credential_id: None,
+    id: new_id(),
+    name: String::from("guard-fp"),
+    kind: ProviderKind::Git,
+    endpoint: String::from("https://example.com"),
+    poll_interval_secs: 300,
+    token_path: None,
+    encryption_key: None,
+    credential: None,
+    jwt_path: None,
+  })
   .await
   .unwrap();
   query::filesystem::update_filesystem(
@@ -1308,10 +1316,8 @@ pub(super) async fn resolver_guards_suite() {
     .unwrap();
   query::secret::delete_secret(s_other.id.0).await.unwrap();
   purge_fs(&fs.id).await;
-  fp::delete_filesystem_provider(provider.id.0.clone())
-    .await
-    .unwrap();
-  fp::delete_filesystem_provider(provider.id.0).await.unwrap();
+  fp::delete_provider(provider.id.0.clone()).await.unwrap();
+  fp::delete_provider(provider.id.0).await.unwrap();
   purge_env(&env_granted).await;
   purge_env(&env_other).await;
   purge_key(&key.id).await;

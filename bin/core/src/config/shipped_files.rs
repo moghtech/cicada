@@ -141,7 +141,8 @@ fn check<T: DeserializeOwned>(
   let mut source = load()
     .load::<Value>()
     .unwrap_or_else(|e| panic!("{file} doesn't load: {e}"));
-  if let (Some(env), Some(object)) = (no_vars(), source.as_object_mut())
+  if let (Some(env), Some(object)) =
+    (no_vars(), source.as_object_mut())
   {
     env
       .fold_flat_keys(&path, object)

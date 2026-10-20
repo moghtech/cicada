@@ -1795,12 +1795,15 @@ pub(crate) async fn vault_kv_suite() {
   ));
   std::fs::write(&token, "test-token").unwrap();
   let provider = async |name: &str, endpoint: String| {
-    query::secret_provider::create_secret_provider(
-      query::secret_provider::CreateSecretProviderQuery {
+    query::provider::create_provider(
+      query::provider::CreateProviderQuery {
+        kms_id: None,
+        certificate_path: None,
+        certificate_key_path: None,
+        poll_interval_secs: 300,
         id: crate::db::sql::new_id(),
         name: String::from(name),
-        kind:
-          cicada_client::entities::secret_provider::SecretProviderKind::Vault,
+        kind: cicada_client::entities::provider::ProviderKind::Vault,
         endpoint,
         auth_endpoint: None,
         credential_id: None,
@@ -2208,12 +2211,10 @@ pub(crate) async fn vault_kv_suite() {
   assert_eq!(body["data"]["data"]["SHARED"], "mapped-shared");
   for provider in [vault_provider.id.0, broken.id.0, looping.id.0] {
     // Archive, then purge (the mappings cascade).
-    query::secret_provider::delete_secret_provider(provider.clone())
+    query::provider::delete_provider(provider.clone())
       .await
       .unwrap();
-    query::secret_provider::delete_secret_provider(provider)
-      .await
-      .unwrap();
+    query::provider::delete_provider(provider).await.unwrap();
   }
   std::fs::remove_file(&token).ok();
 

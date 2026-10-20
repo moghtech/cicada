@@ -8,8 +8,8 @@ type ProviderDraftValues = {
 };
 
 /**
- * What a provider create form (secret, key or filesystem provider)
- * keeps of its values in its draft, which persists in localStorage:
+ * What the provider create form keeps of its values in its draft,
+ * which persists in localStorage:
  * `empty`, with the fields `keep` lists taken from `values` and
  * nothing else. A field the form gains later (another credential
  * part, say) stays out of the draft until it is listed on purpose,

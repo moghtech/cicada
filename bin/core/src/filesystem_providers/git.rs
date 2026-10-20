@@ -13,10 +13,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use axum::http::StatusCode;
 use cicada_client::entities::{
-  filesystem_provider::{
-    FilesystemProviderId, FilesystemProviderKind,
-    FilesystemProviderRecord,
-  },
+  provider::{ProviderId, ProviderKind, ProviderRecord},
   typeid::ResourceId as _,
 };
 use mogh_encryption::Zeroizing;
@@ -111,7 +108,7 @@ pub async fn collect_caches_locked(provider_id: &str) {
     Ok(referenced) => referenced,
     Err(e) => {
       warn!(
-        "Failed to read the sources of filesystem provider \
+        "Failed to read the sources of provider \
         {provider_id}, keeping its repository caches | {:#}",
         e.error
       );
@@ -174,18 +171,14 @@ async fn referenced_caches(
   provider_id: &str,
 ) -> mogh_error::Result<HashSet<String>> {
   let provider =
-    match query::filesystem_provider::get_filesystem_provider(
-      provider_id,
-    )
-    .await
-    {
+    match query::provider::get_provider(provider_id).await {
       Ok(provider) => provider,
       Err(e) if e.status == StatusCode::NOT_FOUND => {
         return Ok(HashSet::new());
       }
       Err(e) => return Err(e),
     };
-  if provider.kind != FilesystemProviderKind::Git {
+  if provider.kind != ProviderKind::Git {
     return Ok(HashSet::new());
   }
   Ok(
@@ -218,7 +211,7 @@ pub async fn sweep_caches() {
   let mut providers = Vec::new();
   while let Ok(Some(entry)) = entries.next_entry().await {
     if let Some(name) = entry.file_name().to_str()
-      && FilesystemProviderId(name.to_string()).to_u128().is_ok()
+      && ProviderId(name.to_string()).to_u128().is_ok()
       && entry.file_type().await.is_ok_and(|kind| kind.is_dir())
     {
       providers.push(name.to_string());
@@ -333,7 +326,7 @@ pub fn validate_repo(repo: &str) -> mogh_error::Result<String> {
 /// One repo's bare cache directory under the provider's cache
 /// directory.
 pub(crate) fn repo_cache_dir(
-  provider: &FilesystemProviderRecord,
+  provider: &ProviderRecord,
   repo: &str,
 ) -> std::path::PathBuf {
   cache_dir(&provider.id.0).join(cache_slug(&provider.endpoint, repo))
@@ -342,7 +335,7 @@ pub(crate) fn repo_cache_dir(
 /// A git client for one repo on the provider, with its bare cache
 /// under the provider's cache directory.
 fn git_client(
-  provider: &FilesystemProviderRecord,
+  provider: &ProviderRecord,
   repo: &str,
   token: Option<SecretString>,
 ) -> Git {
@@ -354,13 +347,13 @@ fn git_client(
 }
 
 /// List a repo's remote refs to verify the endpoint, credential
-/// and repository (source verification, TestFilesystemProvider).
+/// and repository (source verification, TestRepository).
 /// The probe initializes the repo's bare cache as a side effect;
 /// when the repo had no cache yet, it is removed again — probed
 /// repos that never sync (typos, one-off tests) must not
 /// accumulate cache directories.
 pub async fn probe_repo(
-  provider: &FilesystemProviderRecord,
+  provider: &ProviderRecord,
   repo: &str,
 ) -> mogh_error::Result<Vec<(String, String)>> {
   let token =
@@ -387,7 +380,7 @@ pub async fn probe_repo(
 /// exists on the repository, which also verifies the endpoint and
 /// credential reach it. 400 otherwise.
 pub async fn verify_source(
-  provider: &FilesystemProviderRecord,
+  provider: &ProviderRecord,
   repo: &str,
   git_ref: Option<&str>,
 ) -> mogh_error::Result<()> {
@@ -423,7 +416,7 @@ pub async fn verify_source(
 /// bare cache), so one slow remote does not delay the provider's
 /// other repos; sources within a repo reconcile sequentially.
 pub(super) async fn sync_sources(
-  provider: &FilesystemProviderRecord,
+  provider: &ProviderRecord,
   token: Option<SecretString>,
   sources: &[Source],
 ) -> mogh_error::Result<Vec<String>> {
@@ -449,7 +442,7 @@ pub(super) async fn sync_sources(
 /// (an unreachable repo fails each of its sources); errors only
 /// on database failures.
 async fn sync_repo_group(
-  provider: &FilesystemProviderRecord,
+  provider: &ProviderRecord,
   repo: &str,
   token: Option<SecretString>,
   group: Vec<&Source>,

@@ -2,8 +2,6 @@ import { installDomShims, renderApp } from "@/test/render";
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { Types } from "cicada_client";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { ICONS } from "@/lib/icons";
-import { planSecretProviderSave } from "@/lib/secret-provider";
 import { ProviderPageHeader, useProviderPage } from "./provider-page";
 
 const mocks = vi.hoisted(() => ({
@@ -35,37 +33,29 @@ beforeAll(installDomShims);
 afterEach(() => vi.clearAllMocks());
 
 const PROVIDER = {
-  id: "sp1",
+  id: "prov1",
   name: "vault",
-  kind: Types.SecretProviderKind.Vault,
+  kind: Types.ProviderKind.Vault,
+  serves: [
+    Types.ProviderResource.EncryptionKeys,
+    Types.ProviderResource.Secrets,
+  ],
   endpoint: "https://vault.test",
   credential_set: true,
   created_at: "2026-10-01T10:00:00Z",
   updated_at: "2026-10-01T10:00:00Z",
-} as unknown as Types.SecretProviderRecord;
+} as unknown as Types.ProviderRecord;
 
-/** A provider page's header over the shared writes. */
-function Header({ provider }: { provider: Types.SecretProviderRecord }) {
+/** The provider page's header over the shared writes. */
+function Header({ provider }: { provider: Types.ProviderRecord }) {
   const page = useProviderPage({
     provider,
-    noun: "secret provider",
-    writes: {
-      update: "UpdateSecretProvider",
-      moveKey: "UpdateSecretProviderEncryptionKey",
-      restore: "RestoreSecretProvider",
-      delete: "DeleteSecretProvider",
-    },
-    invalidate: ["ListSecretProviders"],
-    listPath: "/secret-providers",
-    plan: planSecretProviderSave,
+    invalidate: ["ListProviders"],
   });
   return (
     <ProviderPageHeader
       page={page}
       provider={provider}
-      entityType="Secret Provider"
-      kind="Vault"
-      icon={ICONS.SecretProvider}
       notes={{ archive: "Its mappings stop resolving.", purge: "Gone." }}
     />
   );
@@ -80,22 +70,27 @@ async function confirmDelete(action: string, note: RegExp) {
 }
 
 describe("ProviderPageHeader", () => {
+  it("names the kind", async () => {
+    renderApp(<Header provider={PROVIDER} />);
+    expect(await screen.findByText("Vault / OpenBao")).toBeInTheDocument();
+  });
+
   it("archives an active provider, saying so", async () => {
     mocks.write.mockResolvedValue(PROVIDER);
     renderApp(<Header provider={PROVIDER} />);
     await confirmDelete(
-      "Delete Secret Provider",
+      "Delete Provider",
       /^The provider moves to the Archive.*Its mappings stop resolving\.$/,
     );
     await waitFor(() =>
       expect(mocks.show).toHaveBeenCalledWith(
         expect.objectContaining({
-          message: "Moved secret provider to the Archive.",
+          message: "Moved provider to the Archive.",
         }),
       ),
     );
-    expect(mocks.write).toHaveBeenCalledWith("DeleteSecretProvider", {
-      id: "sp1",
+    expect(mocks.write).toHaveBeenCalledWith("DeleteProvider", {
+      id: "prov1",
     });
   });
 
@@ -104,11 +99,11 @@ describe("ProviderPageHeader", () => {
     renderApp(
       <Header provider={{ ...PROVIDER, archived: "2026-10-07T10:00:00Z" }} />,
     );
-    await confirmDelete("Permanently Delete Secret Provider", /^Gone\.$/);
+    await confirmDelete("Permanently Delete Provider", /^Gone\.$/);
     await waitFor(() =>
       expect(mocks.show).toHaveBeenCalledWith(
         expect.objectContaining({
-          message: "Permanently deleted secret provider.",
+          message: "Permanently deleted provider.",
         }),
       ),
     );

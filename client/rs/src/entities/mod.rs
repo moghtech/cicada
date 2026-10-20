@@ -24,14 +24,8 @@ pub mod environment;
 pub mod external_login;
 /// Represents virtual filesystems which can be mounted to clients.
 pub mod filesystem;
-/// The sources filesystems sync from (endpoint + credential): Git
-/// hosts, or another Cicada Core.
-pub mod filesystem_provider;
 /// Assign groups to users and devices for access
 pub mod group;
-/// External KMS connections (OVH KMS, Barbican, Vault / OpenBao,
-/// another Cicada Core) remote encryption keys live in.
-pub mod key_provider;
 /// The audit trail of read / write api requests.
 pub mod log;
 /// External login providers (OIDC / Github / Google) stored on
@@ -44,12 +38,15 @@ pub mod node;
 pub mod onboarding_key;
 /// Give users and devices access to files
 pub mod policy;
+/// Providers: the connections to external systems (KMS, secret
+/// managers, git hosts, other Cicada Cores) that encryption keys,
+/// secret mappings and filesystems are served through.
+pub mod provider;
 pub mod recovery_key;
 /// Store encrypted secret information
 /// which can be interpolated into files.
 pub mod secret;
 pub mod secret_mapping;
-pub mod secret_provider;
 /// Key pairs users sign requests with.
 pub mod signing_key;
 /// Token issuers trusted for workload identity (audit log ids only).

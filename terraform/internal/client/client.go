@@ -65,7 +65,7 @@ type Config struct {
 // DefaultTimeout is how long a request may take unless configured.
 // Core answers some writes only after long inline work: a sourced
 // filesystem's create or source change (a clone and a full sync), a
-// filesystem provider update resyncing every filesystem it sources,
+// provider update resyncing every filesystem it sources,
 // and a filesystem's or environment's key change rotating every file
 // or secret under it.
 const DefaultTimeout = 60 * time.Second

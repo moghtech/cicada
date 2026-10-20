@@ -1,5 +1,6 @@
-//! The connection and credential rules the secret, filesystem and
-//! key provider writes share: endpoint / credential id re-entry,
+//! The connection and credential rules the provider writes share
+//! (and the login provider writes, where noted): endpoint /
+//! credential id re-entry,
 //! the Cicada identity race checks on the locked row, the Cicada and
 //! Barbican connection rules, sealing an inline credential, the
 //! active provider a resource may point at, and the credential
@@ -7,10 +8,7 @@
 
 use cicada_client::entities::{
   encryption_key::EncryptionKeyId,
-  filesystem_provider::FilesystemProviderRecord,
-  key_provider::KeyProviderRecord,
-  login_provider::LoginProviderRecord,
-  secret_provider::SecretProviderRecord,
+  login_provider::LoginProviderRecord, provider::ProviderRecord,
 };
 use mogh_error::anyhow::Context as _;
 use mogh_error::{
@@ -129,10 +127,10 @@ pub(super) fn endpoint_moved(
   new.is_some_and(|new| Some(new) != stored)
 }
 
-/// The endpoint re-entry rule of the secret, key and filesystem
-/// providers: Core sends a provider's credential (the inline one or
-/// the credential files' contents) to the endpoints it names, so an
-/// update moving one of them (`endpoint`, a Barbican provider's
+/// The endpoint re-entry rule of the providers: Core sends a
+/// provider's credential (the inline one or the credential files'
+/// contents) to the endpoints it names, so an update moving one of
+/// them (`endpoint`, a Barbican or OvhKms provider's
 /// `auth_endpoint`) on a provider holding a credential is refused
 /// (400) unless the same request enters the credential again
 /// (`reentered`): an inline credential, or, from a super admin
@@ -270,8 +268,8 @@ struct CicadaIdentityUpdate<'a> {
   pub endpoint: Option<&'a str>,
 }
 
-/// The Cicada credential id rules of the secret / filesystem / key
-/// provider updates, again on the locked row (`stored_*`): a changed
+/// The Cicada credential id rules of a provider update, again on
+/// the locked row (`stored_*`): a changed
 /// id still needs the credential in this request, the id the
 /// credential was parsed (and probed) under must still be the
 /// merged result, and the endpoint the probe verified must still be
@@ -304,17 +302,15 @@ fn ensure_cicada_identity_unchanged(
   )
 }
 
-/// The Cicada credential rules of a secret, filesystem or key
-/// provider update, as one sequence: the merged `credential_id`, the
+/// The Cicada credential rules of a Cicada provider update, as one
+/// sequence: the merged `credential_id`, the
 /// re-entry rule for a changed one, the canonical parse of an entered
 /// credential against it, whether the update is probed against the
 /// remote (and where), and the race checks of all of it on the row
 /// the update locks. Planned on the handler's early read
 /// ([CicadaCredentialPlan::new]), checked again on the locked row
 /// ([CicadaCredentialPlan::ensure_unchanged]); for the other kinds
-/// every step is a no-op, the credential kept as given. The three
-/// handlers share it, so the race checks can't drift apart between
-/// the provider kinds.
+/// every step is a no-op, the credential kept as given.
 pub(super) struct CicadaCredentialPlan {
   /// The provider is of the Cicada kind.
   cicada: bool,
@@ -461,8 +457,8 @@ pub(super) fn ensure_host_paths_allowed(
   Ok(())
 }
 
-/// The connection rules of the Cicada provider kinds (secret,
-/// filesystem, key): the endpoint is another Core's http(s) url
+/// The connection rules of a Cicada provider: the endpoint is
+/// another Core's http(s) url
 /// (http allowed, with a warning), and a `credential_id` is a remote
 /// api key id (none: signing key auth).
 pub(super) fn ensure_cicada_connection(
@@ -679,88 +675,13 @@ pub(super) fn canonical_cicada_credential(
   .status_code(StatusCode::BAD_REQUEST)
 }
 
-/// Seals a secret / filesystem provider's inline credential under
-/// the requested key (checked to exist and be active), the
-/// provider's current one, or the default key
-/// ([credential_encryption_key]), with the provider id as
-/// associated data.
-pub(super) async fn seal_provider_credential(
-  requested: Option<
-    cicada_client::entities::encryption_key::EncryptionKeyId,
-  >,
-  current: Option<
-    cicada_client::entities::encryption_key::EncryptionKeyId,
-  >,
-  credential: &str,
-  provider_id: &str,
-) -> mogh_error::Result<(
-  cicada_client::entities::encryption_key::EncryptionKeyId,
-  cicada_client::entities::EncryptedData,
-)> {
-  let encryption_key =
-    credential_encryption_key(requested, current).await?;
-  let encrypted = crate::encryption::encrypt_data(
-    &encryption_key.0,
-    credential.as_bytes(),
-    &provider_id,
-  )
-  .await?;
-  Ok((encryption_key, encrypted))
-}
-
-/// The encryption key for a secret / filesystem provider's inline
-/// credential: the requested key (checked to exist and be active),
-/// the provider's current key, or the instance default key. Key
-/// providers bootstrap differently (see [super::key_provider]), and
-/// login providers' client secrets are app secrets, always sealed
-/// under the app key ([crate::encryption::seal_app_secret]).
-pub(super) async fn credential_encryption_key(
-  requested: Option<
-    cicada_client::entities::encryption_key::EncryptionKeyId,
-  >,
-  current: Option<
-    cicada_client::entities::encryption_key::EncryptionKeyId,
-  >,
-) -> mogh_error::Result<
-  cicada_client::entities::encryption_key::EncryptionKeyId,
-> {
-  use mogh_error::{
-    AddStatusCodeError as _, StatusCode, anyhow::anyhow,
-  };
-  if let Some(id) = requested {
-    let key =
-      crate::db::query::encryption_key::get_encryption_key(&id.0)
-        .await?;
-    if key.archived.is_some() {
-      return Err(
-        anyhow!(
-          "Encryption key '{}' is archived. Restore it before use.",
-          key.name
-        )
-        .status_code(StatusCode::BAD_REQUEST),
-      );
-    }
-    return Ok(key.id);
-  }
-  if let Some(id) = current {
-    return Ok(id);
-  }
-  Ok(
-    crate::db::query::encryption_key::default_encryption_key()
-      .await?
-      .id,
-  )
-}
-
 /// A provider whose stored inline credential the write handlers
-/// rewrap: the secret, filesystem, key and login providers.
+/// rewrap: the providers and the login providers.
 pub(super) trait CredentialProvider: Sized + Send {
   /// The provider by id (404 when there is none).
   fn get(
     id: &str,
   ) -> impl Future<Output = mogh_error::Result<Self>> + Send;
-  /// Whether an inline credential is stored.
-  fn credential_set(&self) -> bool;
   /// Rewraps the stored credential's data key: under `to`, or a
   /// fresh one under the same key (`None`), compare-and-swap on the
   /// envelope read (see [crate::encryption::move_provider_credential]).
@@ -771,9 +692,9 @@ pub(super) trait CredentialProvider: Sized + Send {
   ) -> impl Future<Output = mogh_error::Result<()>> + Send;
 }
 
-/// A provider kind another resource references by id: a
-/// filesystem's source (filesystem provider), a secret mapping's
-/// provider, an External encryption key's key provider.
+/// A provider another resource references by id: a filesystem's
+/// source, a secret mapping's provider, an External encryption
+/// key's provider.
 pub(super) trait ReferencedProvider:
   CredentialProvider
 {
@@ -787,8 +708,7 @@ pub(super) trait ReferencedProvider:
 /// exist and be active (an archived one resolves nothing, so what
 /// points at it could neither be verified nor served). Both
 /// refusals are a 400, whatever the kind: the reference is the
-/// request's to fix (an unknown key provider answered 404 where the
-/// other kinds answered 400). `purpose` ends the archived refusal:
+/// request's to fix. `purpose` ends the archived refusal:
 /// "Restore it before {purpose}".
 pub(super) async fn active_provider<P: ReferencedProvider>(
   id: &str,
@@ -816,8 +736,8 @@ pub(super) async fn active_provider<P: ReferencedProvider>(
   Ok(provider)
 }
 
-/// The answer of a Test action (TestSecretProvider,
-/// TestSecretMapping, TestKeyProvider, TestFilesystemProvider) whose
+/// The answer of a Test action (TestProvider,
+/// TestSecretMapping, TestProvider, TestRepository) whose
 /// verification of a stored provider failed, `context` naming what
 /// was tested. A failure without a status of its own (the remote
 /// refused, answered nonsense or can't be reached) is a 400, as the
@@ -841,28 +761,7 @@ pub(super) fn test_failed(
   e.error.context(context).status_code(status)
 }
 
-/// UpdateSecretProviderEncryptionKey /
-/// UpdateFilesystemProviderEncryptionKey: the provider's stored
-/// inline credential moves under `to`, read from the database like
-/// at create (the process key map may still serve a key archived
-/// since it loaded: 400, see [credential_encryption_key]); only its
-/// wrapped data key is re-encrypted. A provider storing none
-/// (credential files) is answered as it is. The key providers keep
-/// their own: their bootstrap keys follow other rules.
-pub(super) async fn move_credential_to<P: CredentialProvider>(
-  id: &str,
-  to: EncryptionKeyId,
-) -> mogh_error::Result<P> {
-  let provider = P::get(id).await?;
-  if !provider.credential_set() {
-    return Ok(provider);
-  }
-  let to = credential_encryption_key(Some(to), None).await?;
-  provider.move_credential(Some(&to)).await?;
-  P::get(id).await
-}
-
-/// The Rotate*EnvelopeKey of the secret, filesystem, key and login
+/// The Rotate*EnvelopeKey of the providers and the login
 /// providers: a fresh data key for the stored credential, under the
 /// same key (nothing stored: a no-op). The caller gates.
 pub(super) async fn rotate_credential_envelope<
@@ -877,15 +776,12 @@ pub(super) async fn rotate_credential_envelope<
 
 /// One [CredentialProvider] impl per provider table.
 macro_rules! credential_provider {
-  ($record:ty, $get:path, $credential_set:ident) => {
+  ($record:ty, $get:path) => {
     impl CredentialProvider for $record {
       fn get(
         id: &str,
       ) -> impl Future<Output = mogh_error::Result<Self>> + Send {
         $get(id)
-      }
-      fn credential_set(&self) -> bool {
-        self.$credential_set
       }
       fn move_credential(
         self,
@@ -898,24 +794,12 @@ macro_rules! credential_provider {
 }
 
 credential_provider!(
-  SecretProviderRecord,
-  crate::db::query::secret_provider::get_secret_provider,
-  credential_set
-);
-credential_provider!(
-  FilesystemProviderRecord,
-  crate::db::query::filesystem_provider::get_filesystem_provider,
-  credential_set
-);
-credential_provider!(
-  KeyProviderRecord,
-  crate::db::query::key_provider::get_key_provider,
-  credential_set
+  ProviderRecord,
+  crate::db::query::provider::get_provider
 );
 credential_provider!(
   LoginProviderRecord,
-  crate::db::query::login_provider::get_login_provider,
-  secret_set
+  crate::db::query::login_provider::get_login_provider
 );
 
 /// One [ReferencedProvider] impl per referenced provider table.
@@ -933,9 +817,7 @@ macro_rules! referenced_provider {
   };
 }
 
-referenced_provider!(SecretProviderRecord, "Secret provider");
-referenced_provider!(FilesystemProviderRecord, "Filesystem provider");
-referenced_provider!(KeyProviderRecord, "Key provider");
+referenced_provider!(ProviderRecord, "Provider");
 
 #[cfg(test)]
 mod tests {

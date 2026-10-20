@@ -5,7 +5,7 @@ use cicada_client::{
       ArchivedFilesystemListItem, FilesystemId, FilesystemRecord,
       FilesystemSortBy,
     },
-    filesystem_provider::FilesystemProviderId,
+    provider::ProviderId,
   },
 };
 use mogh_error::{
@@ -39,7 +39,7 @@ use crate::db::{
 /// clauses too.
 fn provider_endpoint_col(table: &str) -> String {
   format!(
-    "(SELECT endpoint FROM filesystem_providers p \
+    "(SELECT endpoint FROM providers p \
     WHERE p.id = {table}.provider) AS provider_endpoint"
   )
 }
@@ -49,7 +49,7 @@ fn provider_endpoint_col(table: &str) -> String {
 /// provider, and the remote filesystem's page for a Cicada one.
 fn provider_kind_col(table: &str) -> String {
   format!(
-    "(SELECT kind FROM filesystem_providers p \
+    "(SELECT kind FROM providers p \
     WHERE p.id = {table}.provider) AS provider_kind"
   )
 }
@@ -101,7 +101,7 @@ pub async fn list_all_filesystems(
   terms: &[String],
   page: Page,
   sort: Sort<FilesystemSortBy>,
-  provider: Option<&FilesystemProviderId>,
+  provider: Option<&ProviderId>,
 ) -> mogh_error::Result<Vec<FilesystemRecord>> {
   let (limit, offset) = page.binds();
   let terms_sql = terms_clause("name", 4, terms);
@@ -135,7 +135,7 @@ pub async fn list_filesystems_by_ids(
   terms: &[String],
   page: Page,
   sort: Sort<FilesystemSortBy>,
-  provider: Option<&FilesystemProviderId>,
+  provider: Option<&ProviderId>,
 ) -> mogh_error::Result<Vec<FilesystemRecord>> {
   let (limit, offset) = page.binds();
   let terms_sql = terms_clause("name", 5, terms);

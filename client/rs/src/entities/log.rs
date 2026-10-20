@@ -87,7 +87,6 @@ pub struct LogRecord {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct LogId(pub String);
-
 crate::resource_id!(LogId, "log");
 
 /// The audited operation classes.
@@ -229,10 +228,8 @@ pub enum LogTargetKind {
   Node,
   Secret,
   Environment,
-  SecretProvider,
+  Provider,
   SecretMapping,
-  FilesystemProvider,
-  KeyProvider,
   LoginProvider,
   TrustedIssuer,
   EncryptionKey,
@@ -254,13 +251,11 @@ impl LogTargetKind {
       api_key::ApiKeyId, api_token::ApiTokenId,
       checkpoint::CheckpointId, device::DeviceId,
       encryption_key::EncryptionKeyId, environment::EnvironmentId,
-      filesystem::FilesystemId,
-      filesystem_provider::FilesystemProviderId,
-      key_provider::KeyProviderId, login_provider::LoginProviderId,
+      filesystem::FilesystemId, login_provider::LoginProviderId,
       node::NodeId, onboarding_key::OnboardingKeyId,
-      policy::PolicyId, recovery_key::RecoveryKeyId,
-      secret::SecretId, secret_mapping::SecretMappingId,
-      secret_provider::SecretProviderId, signing_key::SigningKeyId,
+      policy::PolicyId, provider::ProviderId,
+      recovery_key::RecoveryKeyId, secret::SecretId,
+      secret_mapping::SecretMappingId, signing_key::SigningKeyId,
       trusted_issuer::TrustedIssuerId, user::UserId,
     };
     match self {
@@ -268,12 +263,8 @@ impl LogTargetKind {
       LogTargetKind::Node => NodeId::PREFIX,
       LogTargetKind::Secret => SecretId::PREFIX,
       LogTargetKind::Environment => EnvironmentId::PREFIX,
-      LogTargetKind::SecretProvider => SecretProviderId::PREFIX,
+      LogTargetKind::Provider => ProviderId::PREFIX,
       LogTargetKind::SecretMapping => SecretMappingId::PREFIX,
-      LogTargetKind::FilesystemProvider => {
-        FilesystemProviderId::PREFIX
-      }
-      LogTargetKind::KeyProvider => KeyProviderId::PREFIX,
       LogTargetKind::LoginProvider => LoginProviderId::PREFIX,
       LogTargetKind::TrustedIssuer => TrustedIssuerId::PREFIX,
       LogTargetKind::EncryptionKey => EncryptionKeyId::PREFIX,

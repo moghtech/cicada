@@ -1094,22 +1094,20 @@ pub(super) async fn read_audit_suite() {
 pub(super) async fn archived_read_suite() {
   use cicada_client::{
     api::read::{
-      GetCounts, GetEncryptionKey, GetFilesystemProvider,
-      GetKeyProvider, GetSecretMapping, GetSecretProvider,
+      GetCounts, GetEncryptionKey, GetProvider, GetSecretMapping,
       ListSecretMappings, Search,
     },
     entities::{
-      filesystem_provider::FilesystemProviderKind,
-      key_provider::KeyProviderKind,
+      provider::ProviderId,
+      provider::ProviderKind,
       secret_mapping::{SecretMappingId, SecretMappingMode},
-      secret_provider::{SecretProviderId, SecretProviderKind},
     },
   };
 
   use crate::db::{
     query::{
-      filesystem_provider as fp, key_provider as kp,
-      secret_mapping as sm, secret_provider as sp,
+      provider as fp, provider as kp, provider as sp,
+      secret_mapping as sm,
     },
     sql::new_id,
   };
@@ -1166,10 +1164,14 @@ pub(super) async fn archived_read_suite() {
     fixtures.file(&fs_x, "aread-carried.txt", "carried").await;
 
   let secret_provider = async |name: &str| {
-    sp::create_secret_provider(sp::CreateSecretProviderQuery {
+    sp::create_provider(sp::CreateProviderQuery {
+      kms_id: None,
+      certificate_path: None,
+      certificate_key_path: None,
+      poll_interval_secs: 300,
       id: new_id(),
       name: String::from(name),
-      kind: SecretProviderKind::Vault,
+      kind: ProviderKind::Vault,
       endpoint: String::from("https://vault.example.com:8200"),
       auth_endpoint: None,
       credential_id: None,
@@ -1193,7 +1195,7 @@ pub(super) async fn archived_read_suite() {
   let sp_x = secret_provider("aread-sp-archived").await;
   let mapping = async |name: &str,
                        environment: &EnvironmentId,
-                       provider: &SecretProviderId| {
+                       provider: &ProviderId| {
     sm::create_secret_mapping(sm::CreateSecretMappingQuery {
       id: new_id(),
       name: String::from(name),
@@ -1214,47 +1216,58 @@ pub(super) async fn archived_read_suite() {
     mapping("aread-m-live", &env, &sp_x.id).await;
   let m_carried: SecretMappingId =
     mapping("aread-m-carried", &env_x, &sp_live.id).await;
-  let fs_provider = fp::create_filesystem_provider(
-    fp::CreateFilesystemProviderQuery {
-      credential_id: None,
-      id: new_id(),
-      name: String::from("aread-fp"),
-      kind: FilesystemProviderKind::Git,
-      endpoint: String::from("https://git.example.com"),
-      poll_interval_secs: 60,
-      token_path: Some(String::from("/run/secrets/git-token")),
-      encryption_key: None,
-      credential: None,
-      jwt_path: None,
-    },
-  )
+  let fs_provider = fp::create_provider(fp::CreateProviderQuery {
+    auth_endpoint: None,
+    kms_id: None,
+    namespace: None,
+    kv_mount: None,
+    auth_mount: None,
+    role: None,
+    federation_idp: None,
+    federation_protocol: None,
+    project_id: None,
+    certificate_path: None,
+    certificate_key_path: None,
+    cache_ttl_secs: 120,
+    credential_id: None,
+    id: new_id(),
+    name: String::from("aread-fp"),
+    kind: ProviderKind::Git,
+    endpoint: String::from("https://git.example.com"),
+    poll_interval_secs: 60,
+    token_path: Some(String::from("/run/secrets/git-token")),
+    encryption_key: None,
+    credential: None,
+    jwt_path: None,
+  })
   .await
   .unwrap();
-  let key_provider =
-    kp::create_key_provider(kp::CreateKeyProviderQuery {
-      id: new_id(),
-      name: String::from("aread-kp"),
-      kind: KeyProviderKind::Vault,
-      endpoint: String::from("http://127.0.0.1:8200"),
-      auth_endpoint: None,
-      kms_id: None,
-      credential_id: None,
-      token_path: Some(String::from("/var/lib/cicada/vault-token")),
-      certificate_path: None,
-      certificate_key_path: None,
-      encryption_key: None,
-      credential: None,
-      namespace: None,
-      kv_mount: None,
-      auth_mount: None,
-      role: None,
-      federation_idp: None,
-      federation_protocol: None,
-      project_id: None,
-      jwt_path: None,
-    })
-    .await
-    .unwrap();
+  let key_provider = kp::create_provider(kp::CreateProviderQuery {
+    cache_ttl_secs: 120,
+    poll_interval_secs: 300,
+    id: new_id(),
+    name: String::from("aread-kp"),
+    kind: ProviderKind::Vault,
+    endpoint: String::from("http://127.0.0.1:8200"),
+    auth_endpoint: None,
+    kms_id: None,
+    credential_id: None,
+    token_path: Some(String::from("/var/lib/cicada/vault-token")),
+    certificate_path: None,
+    certificate_key_path: None,
+    encryption_key: None,
+    credential: None,
+    namespace: None,
+    kv_mount: None,
+    auth_mount: None,
+    role: None,
+    federation_idp: None,
+    federation_protocol: None,
+    project_id: None,
+    jwt_path: None,
+  })
+  .await
+  .unwrap();
   let key_x = disk_key("aread-key-archived").await;
 
   let policies = [
@@ -1303,11 +1316,9 @@ pub(super) async fn archived_read_suite() {
   query::filesystem::delete_filesystem(fs_x.id.clone())
     .await
     .unwrap();
-  sp::delete_secret_provider(sp_x.id.0.clone()).await.unwrap();
-  fp::delete_filesystem_provider(fs_provider.id.0.clone())
-    .await
-    .unwrap();
-  kp::delete_key_provider(key_provider.id.0.clone())
+  sp::delete_provider(sp_x.id.0.clone()).await.unwrap();
+  fp::delete_provider(fs_provider.id.0.clone()).await.unwrap();
+  kp::delete_provider(key_provider.id.0.clone())
     .await
     .unwrap();
   query::encryption_key::delete_encryption_key(key_x.id.0.clone())
@@ -1353,13 +1364,13 @@ pub(super) async fn archived_read_suite() {
     ReadRequest::GetSecretMapping(GetSecretMapping {
       id: m_carried.clone(),
     }),
-    ReadRequest::GetSecretProvider(GetSecretProvider {
+    ReadRequest::GetProvider(GetProvider {
       id: sp_x.id.clone(),
     }),
-    ReadRequest::GetFilesystemProvider(GetFilesystemProvider {
+    ReadRequest::GetProvider(GetProvider {
       id: fs_provider.id.clone(),
     }),
-    ReadRequest::GetKeyProvider(GetKeyProvider {
+    ReadRequest::GetProvider(GetProvider {
       id: key_provider.id.clone(),
     }),
     ReadRequest::GetEncryptionKey(GetEncryptionKey {
@@ -1386,7 +1397,7 @@ pub(super) async fn archived_read_suite() {
     ReadRequest::GetSecretMapping(GetSecretMapping {
       id: m_live.clone(),
     }),
-    ReadRequest::GetSecretProvider(GetSecretProvider {
+    ReadRequest::GetProvider(GetProvider {
       id: sp_live.id.clone(),
     }),
     get_node(&f_live.id),
@@ -1547,16 +1558,12 @@ pub(super) async fn archived_read_suite() {
   purge_fs(&fs.id).await;
   query::filesystem::delete_filesystem(fs_x.id).await.unwrap();
   // The active provider archives first.
-  sp::delete_secret_provider(sp_live.id.0.clone())
-    .await
-    .unwrap();
+  sp::delete_provider(sp_live.id.0.clone()).await.unwrap();
   for provider in [sp_live.id, sp_x.id] {
-    sp::delete_secret_provider(provider.0).await.unwrap();
+    sp::delete_provider(provider.0).await.unwrap();
   }
-  fp::delete_filesystem_provider(fs_provider.id.0)
-    .await
-    .unwrap();
-  kp::delete_key_provider(key_provider.id.0).await.unwrap();
+  fp::delete_provider(fs_provider.id.0).await.unwrap();
+  kp::delete_provider(key_provider.id.0).await.unwrap();
   query::encryption_key::delete_encryption_key(key_x.id.0)
     .await
     .unwrap();

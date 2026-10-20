@@ -34,7 +34,7 @@ const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
 
 /**
  * The name of what no grammar addresses by path, an encryption key or
- * a key / secret / filesystem provider (`validate_plain_name`): not
+ * a provider (`validate_plain_name`): not
  * empty, and no control character (the name reaches log lines).
  */
 export function plainNameError(name: string): string | null {

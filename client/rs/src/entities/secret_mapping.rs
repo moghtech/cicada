@@ -4,10 +4,10 @@ use typeshare::typeshare;
 
 use crate::entities::{
   Iso8601Timestamp, U64, environment::EnvironmentId,
-  secret_provider::SecretProviderId,
+  provider::ProviderId,
 };
 
-/// One resolution rule on a secret provider: which remote
+/// One resolution rule on a provider serving secrets: which remote
 /// location (mode + path) serves an environment.
 ///
 /// The provider carries the connection (endpoint + credential);
@@ -38,9 +38,9 @@ pub struct SecretMappingRecord {
   /// empty string.
   #[serde(default)]
   pub environment_name: String,
-  /// The secret provider the mapping resolves through — it
+  /// The provider the mapping resolves through — it
   /// carries the store endpoint and credential.
-  pub provider: SecretProviderId,
+  pub provider: ProviderId,
   /// The mapping's place in the environment's fallback chain:
   /// local secrets first, then mappings by ascending position
   /// (creation order breaks ties), first match wins. At most

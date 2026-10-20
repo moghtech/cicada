@@ -6,7 +6,7 @@
 
 use cicada_client::entities::{
   encryption_key::EncryptionKeyId, filesystem::FilesystemId,
-  filesystem_provider::FilesystemProviderId, typeid::ResourceId as _,
+  provider::ProviderId, typeid::ResourceId as _,
 };
 use mogh_error::anyhow::Context as _;
 use sqlx::{PgTransaction, Row as _, postgres::PgRow};
@@ -22,7 +22,7 @@ use crate::db::{
 /// (sync change detection); [set_source] ignores it.
 pub struct Source {
   pub filesystem: FilesystemId,
-  pub provider: FilesystemProviderId,
+  pub provider: ProviderId,
   pub repo: String,
   pub git_ref: Option<String>,
   pub subpath: String,
@@ -48,7 +48,7 @@ impl Source {
 fn source_row(r: &PgRow) -> mogh_error::Result<Source> {
   Ok(Source {
     filesystem: get_id::<FilesystemId>(r, "id")?,
-    provider: get_id::<FilesystemProviderId>(r, "provider")?,
+    provider: get_id::<ProviderId>(r, "provider")?,
     repo: r.try_get("repo")?,
     git_ref: r.try_get("git_ref")?,
     subpath: r.try_get("subpath")?,
@@ -180,7 +180,7 @@ pub async fn get_source(
 /// (it resumes on restore) but are skipped: syncing them would only
 /// fail on every poll.
 pub async fn list_provider_sources(
-  provider: &FilesystemProviderId,
+  provider: &ProviderId,
 ) -> mogh_error::Result<Vec<Source>> {
   query_dyn(format!(
     "SELECT {SOURCE_COLS} FROM filesystems \
@@ -200,7 +200,7 @@ pub async fn list_provider_sources(
 /// filesystems included (their source resumes on restore): the
 /// repository caches still in use (`git::collect_caches`).
 pub async fn list_provider_repos(
-  provider: &FilesystemProviderId,
+  provider: &ProviderId,
 ) -> mogh_error::Result<Vec<String>> {
   sqlx::query_scalar(
     "SELECT DISTINCT repo FROM filesystems \
@@ -218,12 +218,11 @@ pub async fn list_provider_repos(
 /// managed-filesystem errors.
 pub async fn source_provider(
   filesystem: &FilesystemId,
-) -> mogh_error::Result<Option<(FilesystemProviderId, String, bool)>>
-{
+) -> mogh_error::Result<Option<(ProviderId, String, bool)>> {
   sqlx::query(
     "SELECT p.id, p.name, p.archived IS NOT NULL AS is_archived \
     FROM filesystems f \
-    JOIN filesystem_providers p ON p.id = f.provider \
+    JOIN providers p ON p.id = f.provider \
     WHERE f.id = $1",
   )
   .bind(id_uuid(filesystem)?)
@@ -232,7 +231,7 @@ pub async fn source_provider(
   .context("Failed to query the filesystem's source provider")?
   .map(|row| -> mogh_error::Result<_> {
     Ok((
-      get_id::<FilesystemProviderId>(&row, "id")?,
+      get_id::<ProviderId>(&row, "id")?,
       row.try_get("name")?,
       row.try_get("is_archived")?,
     ))
@@ -318,7 +317,7 @@ pub async fn release_provider_sources(
     "UPDATE filesystems f SET provider = NULL, repo = NULL, \
     git_ref = NULL, subpath = '', source_environments = '{}', \
     synced_commit = NULL, last_sync = NULL, last_error = NULL \
-    FROM filesystem_providers p \
+    FROM providers p \
     WHERE p.id = f.provider AND f.provider = ANY($1) \
       AND p.archived IS NOT NULL \
     RETURNING f.id",
@@ -351,7 +350,7 @@ pub async fn release_provider_sources(
 /// `nodes_fs_key`.
 pub async fn source_providers_of_keys(
   keys: &[EncryptionKeyId],
-) -> mogh_error::Result<Vec<FilesystemProviderId>> {
+) -> mogh_error::Result<Vec<ProviderId>> {
   let providers: Vec<uuid::Uuid> = sqlx::query_scalar(
     "SELECT DISTINCT f.provider FROM filesystems f \
     WHERE f.provider IS NOT NULL \
@@ -369,7 +368,7 @@ pub async fn source_providers_of_keys(
   Ok(
     providers
       .into_iter()
-      .map(|id| FilesystemProviderId::from_u128(id.as_u128()))
+      .map(|id| ProviderId::from_u128(id.as_u128()))
       .collect(),
   )
 }

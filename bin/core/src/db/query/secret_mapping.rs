@@ -10,11 +10,11 @@ use cicada_client::{
   api::write::UpdateSecretMapping,
   entities::{
     environment::EnvironmentId,
+    provider::{ProviderId, ProviderRecord},
     secret_mapping::{
       SecretMappingId, SecretMappingMode, SecretMappingRecord,
       SecretMappingSortBy,
     },
-    secret_provider::{SecretProviderId, SecretProviderRecord},
     typeid::ResourceId as _,
   },
 };
@@ -23,7 +23,7 @@ use uuid::Uuid;
 
 use crate::db::{
   pool,
-  row::{secret_mapping_record, secret_provider_record},
+  row::{provider_record, secret_mapping_record},
   sql::{
     InsertBuilder, Page, Sort, SortKeys, SortWhitelist,
     UpdateBuilder, bind_terms, i64_field, id_uuid, ids_uuid,
@@ -92,7 +92,7 @@ pub async fn list_all_secret_mappings(
   terms: &[String],
   page: Page,
   sort: Sort<SecretMappingSortBy>,
-  provider: Option<&SecretProviderId>,
+  provider: Option<&ProviderId>,
   environment: Option<&EnvironmentId>,
   granted: Option<Vec<Uuid>>,
   hide_archived_environments: bool,
@@ -179,14 +179,14 @@ pub async fn get_secret_mapping(
 pub async fn mappings_for_environments(
   environments: &[EnvironmentId],
 ) -> mogh_error::Result<
-  HashMap<String, Vec<(SecretMappingRecord, SecretProviderRecord)>>,
+  HashMap<String, Vec<(SecretMappingRecord, ProviderRecord)>>,
 > {
   if environments.is_empty() {
     return Ok(HashMap::new());
   }
   let mappings = query_dyn(format!(
     "SELECT m.*, {} FROM secret_mappings m \
-     JOIN secret_providers p ON p.id = m.provider_id \
+     JOIN providers p ON p.id = m.provider_id \
      WHERE m.environment_id = ANY($1) AND p.archived IS NULL \
      ORDER BY m.environment_id, m.position ASC, m.created_at ASC",
     environment_name_col("m"),
@@ -204,21 +204,21 @@ pub async fn mappings_for_environments(
     .iter()
     .map(|mapping| id_uuid(&mapping.provider))
     .collect::<mogh_error::Result<Vec<_>>>()?;
-  let providers: HashMap<String, SecretProviderRecord> =
-    sqlx::query("SELECT * FROM secret_providers WHERE id = ANY($1)")
+  let providers: HashMap<String, ProviderRecord> =
+    sqlx::query("SELECT * FROM providers WHERE id = ANY($1)")
       .bind(&provider_ids)
       .fetch_all(pool())
       .await
       .context("Failed to query secret mapping providers")?
       .iter()
       .map(|row| {
-        let provider = secret_provider_record(row)?;
+        let provider = provider_record(row)?;
         Ok((provider.id.0.clone(), provider))
       })
       .collect::<mogh_error::Result<_>>()?;
   let mut chains: HashMap<
     String,
-    Vec<(SecretMappingRecord, SecretProviderRecord)>,
+    Vec<(SecretMappingRecord, ProviderRecord)>,
   > = HashMap::new();
   for mapping in mappings {
     let provider = providers
@@ -236,7 +236,7 @@ pub async fn mappings_for_environments(
 /// The mapping ids on the provider, for cache invalidation on
 /// provider-level writes.
 pub async fn mapping_ids_for_provider(
-  provider: &SecretProviderId,
+  provider: &ProviderId,
 ) -> mogh_error::Result<Vec<SecretMappingId>> {
   Ok(
     sqlx::query_scalar::<_, Uuid>(

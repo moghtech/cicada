@@ -8,15 +8,15 @@ use super::*;
 /// purging a referenced provider or bootstrap key.
 pub(super) async fn key_providers_suite() {
   use cicada_client::{
-    api::write::UpdateKeyProvider,
+    api::write::UpdateProvider,
     entities::{
       EncryptedData,
       encryption_key::EncryptionKeyKind,
-      key_provider::{KeyProviderId, KeyProviderKind},
+      provider::{ProviderId, ProviderKind},
     },
   };
 
-  use crate::db::query::{encryption_key as ek, key_provider as kp};
+  use crate::db::query::{encryption_key as ek, provider as kp};
   use crate::db::sql::{id_uuid, new_id};
 
   /// The database's refusal behind an error: SQLSTATE and
@@ -38,11 +38,13 @@ pub(super) async fn key_providers_suite() {
     name: &str,
     encryption_key: Option<uuid::Uuid>,
     credential: Option<EncryptedData>,
-  ) -> kp::CreateKeyProviderQuery {
-    kp::CreateKeyProviderQuery {
+  ) -> kp::CreateProviderQuery {
+    kp::CreateProviderQuery {
+      cache_ttl_secs: 120,
+      poll_interval_secs: 300,
       id: new_id(),
       name: name.to_string(),
-      kind: KeyProviderKind::Vault,
+      kind: ProviderKind::Vault,
       endpoint: String::from("http://127.0.0.1:8200"),
       auth_endpoint: None,
       kms_id: None,
@@ -66,10 +68,13 @@ pub(super) async fn key_providers_suite() {
   }
 
   fn update_body(
-    id: &KeyProviderId,
+    id: &ProviderId,
     token_path: Option<String>,
-  ) -> UpdateKeyProvider {
-    UpdateKeyProvider {
+  ) -> UpdateProvider {
+    UpdateProvider {
+      clear_credential: None,
+      cache_ttl_secs: None,
+      poll_interval_secs: None,
       id: id.clone(),
       name: None,
       endpoint: None,
@@ -102,7 +107,7 @@ pub(super) async fn key_providers_suite() {
       .unwrap();
 
   // A provider created with an inline credential.
-  let provider = kp::create_key_provider(provider_query(
+  let provider = kp::create_provider(provider_query(
     "vault-prov",
     Some(id_uuid(&bootstrap.id).unwrap()),
     Some(encrypted_data("kms")),
@@ -115,7 +120,7 @@ pub(super) async fn key_providers_suite() {
     bootstrap.id.0
   );
   assert!(provider.token_path.is_none());
-  let stored = kp::get_key_provider_credential(&provider.id)
+  let stored = kp::get_provider_credential(&provider.id)
     .await
     .unwrap()
     .unwrap();
@@ -129,7 +134,7 @@ pub(super) async fn key_providers_suite() {
       .unwrap()
   );
   assert_eq!(
-    kp::list_key_providers_by_encryption_key(&bootstrap.id)
+    kp::list_providers_by_encryption_key(&bootstrap.id)
       .await
       .unwrap()
       .len(),
@@ -140,7 +145,7 @@ pub(super) async fn key_providers_suite() {
   // the old one. Guarded on the envelope it replaces, like every
   // credential move.
   assert!(
-    kp::update_key_provider_credential_if(
+    kp::update_provider_credential_if(
       &provider.id,
       &bootstrap2.id,
       encrypted_data("moved"),
@@ -159,14 +164,14 @@ pub(super) async fn key_providers_suite() {
       .await
       .unwrap()
   );
-  let stored = kp::get_key_provider_credential(&provider.id)
+  let stored = kp::get_provider_credential(&provider.id)
     .await
     .unwrap()
     .unwrap();
   assert_eq!(stored.data, "moved-data");
 
   // Switching back to a credential file clears the envelope...
-  let cleared = kp::update_key_provider(
+  let cleared = kp::update_provider(
     update_body(
       &provider.id,
       Some(String::from("/var/lib/cicada/vault-token")),
@@ -185,7 +190,7 @@ pub(super) async fn key_providers_suite() {
     Some("/var/lib/cicada/vault-token")
   );
   assert!(
-    kp::get_key_provider_credential(&provider.id)
+    kp::get_provider_credential(&provider.id)
       .await
       .unwrap()
       .is_none()
@@ -197,7 +202,7 @@ pub(super) async fn key_providers_suite() {
   );
 
   // ...and switching back to inline clears the file path.
-  let inlined = kp::update_key_provider(
+  let inlined = kp::update_provider(
     update_body(&provider.id, None),
     kp::UpdateCredential::Inline(
       bootstrap.id.clone(),
@@ -222,7 +227,7 @@ pub(super) async fn key_providers_suite() {
   // update) is a 409, rolling back the whole update.
   let mut renamed = update_body(&provider.id, None);
   renamed.name = Some(String::from("vault-prov-merged"));
-  let err = kp::update_key_provider(
+  let err = kp::update_provider(
     renamed.clone(),
     kp::UpdateCredential::Inline(
       bootstrap.id.clone(),
@@ -236,17 +241,17 @@ pub(super) async fn key_providers_suite() {
   .await
   .expect_err("a stale envelope");
   assert_eq!(err.status, axum::http::StatusCode::CONFLICT);
-  let unchanged = kp::get_key_provider(&provider.id.0).await.unwrap();
+  let unchanged = kp::get_provider(&provider.id.0).await.unwrap();
   assert_eq!(unchanged.name, "vault-prov");
   assert_eq!(
-    kp::get_key_provider_credential(&provider.id)
+    kp::get_provider_credential(&provider.id)
       .await
       .unwrap()
       .unwrap()
       .data,
     "switched-data"
   );
-  let merged = kp::update_key_provider(
+  let merged = kp::update_provider(
     renamed,
     kp::UpdateCredential::Inline(
       bootstrap.id.clone(),
@@ -261,7 +266,7 @@ pub(super) async fn key_providers_suite() {
   .unwrap();
   assert_eq!(merged.name, "vault-prov-merged");
   assert_eq!(
-    kp::get_key_provider_credential(&provider.id)
+    kp::get_provider_credential(&provider.id)
       .await
       .unwrap()
       .unwrap()
@@ -273,9 +278,7 @@ pub(super) async fn key_providers_suite() {
   // archive, an archived one only the purge (both checked in the
   // delete's transaction, under the provider's lock), and the
   // database FK backs the purge refusal.
-  assert!(
-    !kp::key_provider_in_use(&provider.id, true).await.unwrap()
-  );
+  assert!(!kp::provider_in_use(&provider.id, true).await.unwrap());
   let mut remote_query = disk_key_query("remote-vault");
   remote_query.kind = EncryptionKeyKind::External;
   remote_query.path = None;
@@ -283,10 +286,8 @@ pub(super) async fn key_providers_suite() {
   remote_query.provider = Some(id_uuid(&provider.id).unwrap());
   let remote = ek::create_encryption_key(remote_query).await.unwrap();
   assert_eq!(remote.provider.as_ref().unwrap().0, provider.id.0);
-  assert!(
-    kp::key_provider_in_use(&provider.id, false).await.unwrap()
-  );
-  let err = kp::delete_key_provider(provider.id.0.clone())
+  assert!(kp::provider_in_use(&provider.id, false).await.unwrap());
+  let err = kp::delete_provider(provider.id.0.clone())
     .await
     .expect_err("archive blocked while an active key lives on it");
   assert_eq!(err.status, axum::http::StatusCode::BAD_REQUEST);
@@ -296,7 +297,7 @@ pub(super) async fn key_providers_suite() {
     err.error
   );
   assert!(
-    kp::get_key_provider(&provider.id.0)
+    kp::get_provider(&provider.id.0)
       .await
       .unwrap()
       .archived
@@ -305,21 +306,19 @@ pub(super) async fn key_providers_suite() {
   // Archived under the key anyway (a raw write, nothing the api
   // does), the purge is refused by the same check, naming the key
   // as archived or not.
-  sqlx::query(
-    "UPDATE key_providers SET archived = now() WHERE id = $1",
-  )
-  .bind(id_uuid(&provider.id).unwrap())
-  .execute(crate::db::pool())
-  .await
-  .unwrap();
-  let err = kp::delete_key_provider(provider.id.0.clone())
+  sqlx::query("UPDATE providers SET archived = now() WHERE id = $1")
+    .bind(id_uuid(&provider.id).unwrap())
+    .execute(crate::db::pool())
+    .await
+    .unwrap();
+  let err = kp::delete_provider(provider.id.0.clone())
     .await
     .expect_err("purge blocked while a key references the provider");
   assert_eq!(err.status, axum::http::StatusCode::BAD_REQUEST);
   // And past every check, the key's ON DELETE RESTRICT reference
   // refuses it (23001), which maps to the same 400 centrally.
   let err: mogh_error::Error = mogh_error::anyhow::Error::from(
-    sqlx::query("DELETE FROM key_providers WHERE id = $1")
+    sqlx::query("DELETE FROM providers WHERE id = $1")
       .bind(id_uuid(&provider.id).unwrap())
       .execute(crate::db::pool())
       .await
@@ -338,7 +337,7 @@ pub(super) async fn key_providers_suite() {
     axum::http::StatusCode::BAD_REQUEST
   );
   assert!(
-    kp::get_key_provider(&provider.id.0)
+    kp::get_provider(&provider.id.0)
       .await
       .unwrap()
       .archived
@@ -346,33 +345,26 @@ pub(super) async fn key_providers_suite() {
     "the blocked purge leaves the provider archived"
   );
   let restored =
-    kp::restore_key_provider(provider.id.clone()).await.unwrap();
+    kp::restore_provider(provider.id.clone()).await.unwrap();
   assert!(restored.archived.is_none());
   ek::delete_encryption_key(remote.id.0.clone())
     .await
     .unwrap();
-  assert!(
-    !kp::key_provider_in_use(&provider.id, false).await.unwrap()
-  );
-  assert!(kp::key_provider_in_use(&provider.id, true).await.unwrap());
+  assert!(!kp::provider_in_use(&provider.id, false).await.unwrap());
+  assert!(kp::provider_in_use(&provider.id, true).await.unwrap());
   ek::delete_encryption_key(remote.id.0.clone())
     .await
     .unwrap();
-  assert!(
-    !kp::key_provider_in_use(&provider.id, true).await.unwrap()
-  );
+  assert!(!kp::provider_in_use(&provider.id, true).await.unwrap());
 
   // A key moves between providers of its kind (the KMS location
   // stays); the listing filter follows it.
-  let before = kp::count_key_providers().await.unwrap();
-  let provider2 = kp::create_key_provider(provider_query(
-    "vault-prov-2",
-    None,
-    None,
-  ))
-  .await
-  .unwrap();
-  assert_eq!(kp::count_key_providers().await.unwrap(), before + 1);
+  let before = kp::count_providers().await.unwrap();
+  let provider2 =
+    kp::create_provider(provider_query("vault-prov-2", None, None))
+      .await
+      .unwrap();
+  assert_eq!(kp::count_providers().await.unwrap(), before + 1);
   let mut remote_query = disk_key_query("remote-vault-2");
   remote_query.kind = EncryptionKeyKind::External;
   remote_query.path = None;
@@ -418,12 +410,8 @@ pub(super) async fn key_providers_suite() {
     .len(),
     1
   );
-  assert!(
-    !kp::key_provider_in_use(&provider.id, true).await.unwrap()
-  );
-  assert!(
-    kp::key_provider_in_use(&provider2.id, true).await.unwrap()
-  );
+  assert!(!kp::provider_in_use(&provider.id, true).await.unwrap());
+  assert!(kp::provider_in_use(&provider2.id, true).await.unwrap());
 
   // Providers turn up in search by name; archived ones do not.
   let found = query::search::search(
@@ -434,7 +422,7 @@ pub(super) async fn key_providers_suite() {
   )
   .await
   .unwrap()
-  .key_providers;
+  .providers;
   assert!(found.iter().any(|p| p.id.0 == provider.id.0));
   assert!(found.iter().any(|p| p.id.0 == provider2.id.0));
 
@@ -446,10 +434,10 @@ pub(super) async fn key_providers_suite() {
     .await
     .unwrap();
   let archived =
-    kp::batch_delete_key_providers(vec![provider2.id.clone()])
+    kp::batch_delete_providers(vec![provider2.id.clone()])
       .await
       .unwrap();
-  assert!(archived[0].archived.is_some());
+  assert!(archived.deleted[0].archived.is_some());
   assert!(
     !query::search::search(
       String::from("vault-prov-2"),
@@ -459,25 +447,25 @@ pub(super) async fn key_providers_suite() {
     )
     .await
     .unwrap()
-    .key_providers
+    .providers
     .iter()
     .any(|p| p.id.0 == provider2.id.0)
   );
   assert_eq!(
-    kp::list_archived_key_providers(&[], Page::ALL)
+    kp::list_archived_providers(&[], Page::ALL)
       .await
       .unwrap()
       .len(),
     1
   );
-  kp::batch_delete_key_providers(vec![provider2.id.clone()])
+  kp::batch_delete_providers(vec![provider2.id.clone()])
     .await
     .unwrap();
-  let err = kp::get_key_provider(&provider2.id.0)
+  let err = kp::get_provider(&provider2.id.0)
     .await
     .expect_err("purged key provider should be gone");
   assert_eq!(err.status, axum::http::StatusCode::NOT_FOUND);
-  assert_eq!(kp::count_key_providers().await.unwrap(), before);
+  assert_eq!(kp::count_providers().await.unwrap(), before);
 
   // Purging a bootstrap key is database-restricted (FK) while a
   // provider's credential still references it.
@@ -512,24 +500,22 @@ pub(super) async fn key_providers_suite() {
     .unwrap();
 
   // A credential move is compare-and-swap on the envelope it read
-  // (like every other envelope move): an UpdateKeyProvider that
+  // (like every other envelope move): an UpdateProvider that
   // stored a fresh credential in between is never silently
   // reverted to the old one.
-  let cas = kp::create_key_provider(provider_query(
+  let cas = kp::create_provider(provider_query(
     "vault-cas",
     Some(id_uuid(&bootstrap.id).unwrap()),
     Some(encrypted_data("kms-cas")),
   ))
   .await
   .unwrap();
-  let read = kp::get_key_provider_credential(&cas.id)
-    .await
-    .unwrap()
-    .unwrap();
+  let read =
+    kp::get_provider_credential(&cas.id).await.unwrap().unwrap();
   // The concurrent credential update lands after the move read
   // the envelope it means to rewrap.
   assert!(
-    kp::update_key_provider_credential_if(
+    kp::update_provider_credential_if(
       &cas.id,
       &bootstrap.id,
       encrypted_data("kms-cas-new"),
@@ -547,16 +533,14 @@ pub(super) async fn key_providers_suite() {
   .await
   .expect_err("a move from a stale read must not land");
   assert_eq!(refused.status, axum::http::StatusCode::CONFLICT);
-  let current = kp::get_key_provider_credential(&cas.id)
-    .await
-    .unwrap()
-    .unwrap();
+  let current =
+    kp::get_provider_credential(&cas.id).await.unwrap().unwrap();
   assert_eq!(
     current.data, "kms-cas-new-data",
     "the concurrent credential survives the refused move"
   );
   assert_eq!(
-    kp::get_key_provider(&cas.id.0)
+    kp::get_provider(&cas.id.0)
       .await
       .unwrap()
       .encryption_key
@@ -573,31 +557,33 @@ pub(super) async fn key_providers_suite() {
   )
   .await
   .unwrap();
-  let moved = kp::get_key_provider(&cas.id.0).await.unwrap();
+  let moved = kp::get_provider(&cas.id.0).await.unwrap();
   assert_eq!(moved.encryption_key.unwrap().0, bootstrap2.id.0);
   assert_eq!(
-    kp::get_key_provider_credential(&cas.id)
+    kp::get_provider_credential(&cas.id)
       .await
       .unwrap()
       .unwrap()
       .data,
     "kms-cas-moved-data"
   );
-  kp::delete_key_provider(cas.id.0.clone()).await.unwrap();
-  kp::delete_key_provider(cas.id.0).await.unwrap();
+  kp::delete_provider(cas.id.0.clone()).await.unwrap();
+  kp::delete_provider(cas.id.0).await.unwrap();
 
   // Endpoints never carry URL userinfo: a token pasted in as
   // `https://<token>@host` would ride along everywhere the
   // endpoint shows up (error messages, derived links), where a
   // credential never goes. 400 at create and at update, before
   // any connection is attempted.
-  use cicada_client::api::write::CreateKeyProvider;
+  use cicada_client::api::write::CreateProvider;
   use mogh_resolver::Resolve as _;
   let args =
     write_args(super_admin_client("kp-endpoint-admin").await);
-  let create_with_userinfo = |endpoint: &str| CreateKeyProvider {
+  let create_with_userinfo = |endpoint: &str| CreateProvider {
+    cache_ttl_secs: None,
+    poll_interval_secs: None,
     name: String::from("vault-userinfo"),
-    kind: KeyProviderKind::Vault,
+    kind: ProviderKind::Vault,
     endpoint: String::from(endpoint),
     auth_endpoint: None,
     kms_id: None,
@@ -639,17 +625,15 @@ pub(super) async fn key_providers_suite() {
     .expect_err("userinfo endpoints are refused");
   assert_eq!(refused.status, axum::http::StatusCode::BAD_REQUEST);
   assert_eq!(
-    kp::get_key_provider(&provider.id.0).await.unwrap().endpoint,
+    kp::get_provider(&provider.id.0).await.unwrap().endpoint,
     "http://127.0.0.1:8200",
     "the refused update leaves the endpoint alone"
   );
 
   // Cleanup: the provider goes first (a bootstrap key purge is
   // blocked by the database while referenced).
-  kp::delete_key_provider(provider.id.0.clone())
-    .await
-    .unwrap();
-  kp::delete_key_provider(provider.id.0).await.unwrap();
+  kp::delete_provider(provider.id.0.clone()).await.unwrap();
+  kp::delete_provider(provider.id.0).await.unwrap();
   for key in [bootstrap.id, bootstrap2.id] {
     ek::delete_encryption_key(key.0.clone()).await.unwrap();
     ek::delete_encryption_key(key.0).await.unwrap();
@@ -658,7 +642,7 @@ pub(super) async fn key_providers_suite() {
   key_provider_clears_suite(&args).await;
 }
 
-/// UpdateKeyProvider clears: an empty string clears a credential
+/// UpdateProvider clears: an empty string clears a credential
 /// file path or an inline credential part (an absent field leaves
 /// it unchanged), so one can be dropped without replacing the
 /// whole credential. The merged result must still hold a usable
@@ -668,19 +652,20 @@ async fn key_provider_clears_suite(
   args: &crate::api::write::WriteArgs,
 ) {
   use cicada_client::{
-    api::write::{CreateKeyProvider, UpdateKeyProvider},
-    entities::key_provider::{
-      KeyProviderId, KeyProviderKind, KeyProviderRecord,
-    },
+    api::write::{CreateProvider, UpdateProvider},
+    entities::provider::{ProviderId, ProviderKind, ProviderRecord},
   };
   use mogh_resolver::Resolve as _;
   use secrecy::ExposeSecret as _;
 
-  use crate::db::query::key_provider as kp;
+  use crate::db::query::provider as kp;
   use crate::db::sql::new_id;
 
-  fn update(id: &KeyProviderId) -> UpdateKeyProvider {
-    UpdateKeyProvider {
+  fn update(id: &ProviderId) -> UpdateProvider {
+    UpdateProvider {
+      clear_credential: None,
+      cache_ttl_secs: None,
+      poll_interval_secs: None,
       id: id.clone(),
       name: None,
       endpoint: None,
@@ -708,10 +693,12 @@ async fn key_provider_clears_suite(
     Some(String::from(value))
   }
 
-  fn ovh_create(name: &str) -> CreateKeyProvider {
-    CreateKeyProvider {
+  fn ovh_create(name: &str) -> CreateProvider {
+    CreateProvider {
+      cache_ttl_secs: None,
+      poll_interval_secs: None,
       name: String::from(name),
-      kind: KeyProviderKind::OvhKms,
+      kind: ProviderKind::OvhKms,
       endpoint: String::from("https://eu-west-rbx.okms.ovh.net"),
       auth_endpoint: None,
       kms_id: some("0b0e0f00-0000-4000-8000-000000000000"),
@@ -735,7 +722,7 @@ async fn key_provider_clears_suite(
   }
 
   fn paths(
-    provider: &KeyProviderRecord,
+    provider: &ProviderRecord,
   ) -> (Option<&str>, Option<&str>, Option<&str>) {
     (
       provider.token_path.as_deref(),
@@ -746,16 +733,14 @@ async fn key_provider_clears_suite(
 
   /// The decrypted inline credential parts: (token, certificate).
   async fn stored(
-    id: &KeyProviderId,
+    id: &ProviderId,
   ) -> (Option<String>, Option<String>) {
-    let provider = kp::get_key_provider(&id.0).await.unwrap();
+    let provider = kp::get_provider(&id.0).await.unwrap();
     let credential =
-      crate::encryption::key_provider::resolve_provider_credential(
-        &provider,
-      )
-      .await
-      .unwrap()
-      .expect("inline credential stored");
+      crate::providers::resolve_key_credential(&provider)
+        .await
+        .unwrap()
+        .expect("inline credential stored");
     (
       credential.token.map(|t| t.expose_secret().to_string()),
       credential
@@ -765,7 +750,7 @@ async fn key_provider_clears_suite(
   }
 
   async fn refused(
-    update: UpdateKeyProvider,
+    update: UpdateProvider,
     args: &crate::api::write::WriteArgs,
     message: &str,
   ) {
@@ -825,7 +810,7 @@ async fn key_provider_clears_suite(
   refused(body, args, "a key path without its certificate path")
     .await;
   assert_eq!(
-    paths(&kp::get_key_provider(&files.id.0).await.unwrap()),
+    paths(&kp::get_provider(&files.id.0).await.unwrap()),
     (Some(TOKEN), Some(CERT), Some(KEY)),
     "the refused updates leave the paths alone"
   );
@@ -845,13 +830,13 @@ async fn key_provider_clears_suite(
   body.certificate_path = some(CERT);
   body.resolve(args).await.unwrap();
   sqlx::query(
-    "UPDATE key_providers SET certificate_path = NULL WHERE id = $1",
+    "UPDATE providers SET certificate_path = NULL WHERE id = $1",
   )
   .bind(crate::db::sql::id_uuid(&files.id).unwrap())
   .execute(crate::db::pool())
   .await
   .unwrap();
-  let err = kp::update_key_provider(
+  let err = kp::update_provider(
     update(&files.id),
     kp::UpdateCredential::Keep,
     kp::ClearFields {
@@ -859,43 +844,49 @@ async fn key_provider_clears_suite(
       ..Default::default()
     },
     |_, _| Ok(()),
-    crate::api::write::key_provider::validate_updated_provider,
+    crate::api::write::provider::validate_updated_provider,
   )
   .await
   .expect_err("the merged update leaves no credential");
-  assert_eq!(err.status, axum::http::StatusCode::BAD_REQUEST);
+  // The table's CHECK (providers_credential_required) refuses it
+  // first, which the dispatcher maps to the same 400.
   assert_eq!(
-    paths(&kp::get_key_provider(&files.id.0).await.unwrap()),
+    crate::db::sql::conflict_on_unique_violation(err).status,
+    axum::http::StatusCode::BAD_REQUEST
+  );
+  assert_eq!(
+    paths(&kp::get_provider(&files.id.0).await.unwrap()),
     (Some(TOKEN), None, None),
     "the refused update rolls back"
   );
 
   // Vault / Barbican need their token file.
-  let vault_files =
-    kp::create_key_provider(kp::CreateKeyProviderQuery {
-      id: new_id(),
-      name: String::from("vault-clear-files"),
-      kind: KeyProviderKind::Vault,
-      endpoint: String::from("http://127.0.0.1:8200"),
-      auth_endpoint: None,
-      kms_id: None,
-      credential_id: None,
-      token_path: some("/var/lib/cicada/vault-token"),
-      certificate_path: None,
-      certificate_key_path: None,
-      encryption_key: None,
-      credential: None,
-      namespace: None,
-      kv_mount: None,
-      auth_mount: None,
-      role: None,
-      federation_idp: None,
-      federation_protocol: None,
-      project_id: None,
-      jwt_path: None,
-    })
-    .await
-    .unwrap();
+  let vault_files = kp::create_provider(kp::CreateProviderQuery {
+    cache_ttl_secs: 120,
+    poll_interval_secs: 300,
+    id: new_id(),
+    name: String::from("vault-clear-files"),
+    kind: ProviderKind::Vault,
+    endpoint: String::from("http://127.0.0.1:8200"),
+    auth_endpoint: None,
+    kms_id: None,
+    credential_id: None,
+    token_path: some("/var/lib/cicada/vault-token"),
+    certificate_path: None,
+    certificate_key_path: None,
+    encryption_key: None,
+    credential: None,
+    namespace: None,
+    kv_mount: None,
+    auth_mount: None,
+    role: None,
+    federation_idp: None,
+    federation_protocol: None,
+    project_id: None,
+    jwt_path: None,
+  })
+  .await
+  .unwrap();
   let mut body = update(&vault_files.id);
   body.token_path = some("");
   refused(body, args, "a Vault provider without its token file")
@@ -963,38 +954,39 @@ async fn key_provider_clears_suite(
 
   // A Vault token is the whole inline credential: clearing it
   // (without switching to a file) is refused before any decrypt.
-  let vault_inline =
-    kp::create_key_provider(kp::CreateKeyProviderQuery {
-      id: new_id(),
-      name: String::from("vault-clear-inline"),
-      kind: KeyProviderKind::Vault,
-      endpoint: String::from("http://127.0.0.1:8200"),
-      auth_endpoint: None,
-      kms_id: None,
-      credential_id: None,
-      token_path: None,
-      certificate_path: None,
-      certificate_key_path: None,
-      encryption_key: Some(
-        crate::db::sql::id_uuid(&bootstrap.id).unwrap(),
-      ),
-      credential: Some(encrypted_data("vault-clear")),
-      namespace: None,
-      kv_mount: None,
-      auth_mount: None,
-      role: None,
-      federation_idp: None,
-      federation_protocol: None,
-      project_id: None,
-      jwt_path: None,
-    })
-    .await
-    .unwrap();
+  let vault_inline = kp::create_provider(kp::CreateProviderQuery {
+    cache_ttl_secs: 120,
+    poll_interval_secs: 300,
+    id: new_id(),
+    name: String::from("vault-clear-inline"),
+    kind: ProviderKind::Vault,
+    endpoint: String::from("http://127.0.0.1:8200"),
+    auth_endpoint: None,
+    kms_id: None,
+    credential_id: None,
+    token_path: None,
+    certificate_path: None,
+    certificate_key_path: None,
+    encryption_key: Some(
+      crate::db::sql::id_uuid(&bootstrap.id).unwrap(),
+    ),
+    credential: Some(encrypted_data("vault-clear")),
+    namespace: None,
+    kv_mount: None,
+    auth_mount: None,
+    role: None,
+    federation_idp: None,
+    federation_protocol: None,
+    project_id: None,
+    jwt_path: None,
+  })
+  .await
+  .unwrap();
   let mut body = update(&vault_inline.id);
   body.credential = some("");
   refused(body, args, "a Vault provider without its token").await;
   assert!(
-    kp::get_key_provider(&vault_inline.id.0)
+    kp::get_provider(&vault_inline.id.0)
       .await
       .unwrap()
       .credential_set
@@ -1003,8 +995,8 @@ async fn key_provider_clears_suite(
   for provider in
     [files.id, vault_files.id, inline.id, vault_inline.id]
   {
-    kp::delete_key_provider(provider.0.clone()).await.unwrap();
-    kp::delete_key_provider(provider.0).await.unwrap();
+    kp::delete_provider(provider.0.clone()).await.unwrap();
+    kp::delete_provider(provider.0).await.unwrap();
   }
   purge_key(&bootstrap.id).await;
 }
@@ -1020,17 +1012,17 @@ async fn key_provider_clears_suite(
 pub(super) async fn key_chain_suite() {
   use cicada_client::{
     api::write::{
-      CreateKeyProvider, RotateEncryptionKey, UpdateEncryptionKey,
-      UpdateKeyProviderEncryptionKey,
+      CreateProvider, RotateEncryptionKey, UpdateEncryptionKey,
+      UpdateProviderEncryptionKey,
     },
     entities::{
       encryption_key::{EncryptionKeyKind, EncryptionKeyRecord},
-      key_provider::{KeyProviderKind, KeyProviderRecord},
+      provider::{ProviderKind, ProviderRecord},
     },
   };
   use mogh_resolver::Resolve as _;
 
-  use crate::db::query::{encryption_key as ek, key_provider as kp};
+  use crate::db::query::{encryption_key as ek, provider as kp};
   use crate::db::sql::{
     conflict_on_unique_violation, id_uuid, new_id,
   };
@@ -1039,11 +1031,13 @@ pub(super) async fn key_chain_suite() {
   async fn provider(
     name: &str,
     bootstrap: &EncryptionKeyRecord,
-  ) -> KeyProviderRecord {
-    kp::create_key_provider(kp::CreateKeyProviderQuery {
+  ) -> ProviderRecord {
+    kp::create_provider(kp::CreateProviderQuery {
+      cache_ttl_secs: 120,
+      poll_interval_secs: 300,
       id: new_id(),
       name: String::from(name),
-      kind: KeyProviderKind::Vault,
+      kind: ProviderKind::Vault,
       endpoint: String::from("http://127.0.0.1:8200"),
       auth_endpoint: None,
       kms_id: None,
@@ -1070,7 +1064,7 @@ pub(super) async fn key_chain_suite() {
   /// loaded from the KMS.
   async fn external_key(
     name: &str,
-    provider: &KeyProviderRecord,
+    provider: &ProviderRecord,
     byte: u8,
   ) -> EncryptionKeyRecord {
     let key =
@@ -1161,7 +1155,7 @@ pub(super) async fn key_chain_suite() {
 
   // The trigger, at the query layer (no handler pre-check): P1
   // under K1, which lives on P1 ...
-  let err = kp::update_key_provider_credential_if(
+  let err = kp::update_provider_credential_if(
     &p1.id,
     &k1.id,
     encrypted_data("chain-p1-self"),
@@ -1171,7 +1165,7 @@ pub(super) async fn key_chain_suite() {
   .expect_err("a key bootstrapping its own provider");
   loop_refused(err, "chain-k1");
   // ... P1 under K2, whose chain runs through P1 ...
-  let err = kp::update_key_provider_credential_if(
+  let err = kp::update_provider_credential_if(
     &p1.id,
     &k2.id,
     encrypted_data("chain-p1-loop"),
@@ -1190,7 +1184,7 @@ pub(super) async fn key_chain_suite() {
   loop_refused(err, "chain-k1");
   // Nothing landed.
   assert_eq!(
-    kp::get_key_provider(&p1.id.0)
+    kp::get_provider(&p1.id.0)
       .await
       .unwrap()
       .encryption_key
@@ -1210,7 +1204,7 @@ pub(super) async fn key_chain_suite() {
   // A change that keeps the chain open lands: P2 onto the root and
   // back behind K1.
   assert!(
-    kp::update_key_provider_credential_if(
+    kp::update_provider_credential_if(
       &p2.id,
       &root.id,
       encrypted_data("chain-p2-root"),
@@ -1220,7 +1214,7 @@ pub(super) async fn key_chain_suite() {
     .unwrap()
   );
   assert!(
-    kp::update_key_provider_credential_if(
+    kp::update_provider_credential_if(
       &p2.id,
       &k1.id,
       encrypted_data("chain-p2-back"),
@@ -1234,7 +1228,7 @@ pub(super) async fn key_chain_suite() {
   let args = write_args(
     user_client("key-chain-admin", true, Vec::new()).await,
   );
-  let err = UpdateKeyProviderEncryptionKey {
+  let err = UpdateProviderEncryptionKey {
     id: p1.id.clone(),
     encryption_key: k2.id.clone(),
   }
@@ -1244,7 +1238,7 @@ pub(super) async fn key_chain_suite() {
   assert_eq!(err.status, axum::http::StatusCode::BAD_REQUEST);
   assert!(
     format!("{:#}", err.error)
-      .contains("loads through key provider 'chain-p1'"),
+      .contains("loads through provider 'chain-p1'"),
     "{:#}",
     err.error
   );
@@ -1261,14 +1255,12 @@ pub(super) async fn key_chain_suite() {
   assert_eq!(err.status, axum::http::StatusCode::BAD_REQUEST);
   assert!(
     format!("{:#}", err.error)
-      .contains("loads through key provider 'chain-p1'"),
+      .contains("loads through provider 'chain-p1'"),
     "{:#}",
     err.error
   );
-  let untouched = kp::get_key_provider_credential(&p1.id)
-    .await
-    .unwrap()
-    .unwrap();
+  let untouched =
+    kp::get_provider_credential(&p1.id).await.unwrap().unwrap();
   assert_eq!(untouched.data, "chain-p1-data");
 
   // Any kind bootstraps through the handlers: a Database key on
@@ -1288,9 +1280,11 @@ pub(super) async fn key_chain_suite() {
     mogh_encryption::Key::from_bytes(&mut [94; 32]),
     Default::default(),
   );
-  let okms = CreateKeyProvider {
+  let okms = CreateProvider {
+    cache_ttl_secs: None,
+    poll_interval_secs: None,
     name: String::from("chain-okms"),
-    kind: KeyProviderKind::OvhKms,
+    kind: ProviderKind::OvhKms,
     endpoint: String::from("https://eu-west-rbx.okms.ovh.net"),
     auth_endpoint: None,
     kms_id: Some(String::from(
@@ -1317,7 +1311,7 @@ pub(super) async fn key_chain_suite() {
   .await
   .unwrap();
   assert_eq!(okms.encryption_key.as_ref().unwrap().0, database.id.0);
-  let okms = UpdateKeyProviderEncryptionKey {
+  let okms = UpdateProviderEncryptionKey {
     id: okms.id.clone(),
     encryption_key: k2.id.clone(),
   }
@@ -1325,10 +1319,7 @@ pub(super) async fn key_chain_suite() {
   .await
   .unwrap();
   assert_eq!(okms.encryption_key.as_ref().unwrap().0, k2.id.0);
-  let credential =
-    crate::encryption::key_provider::resolve_provider_credential(
-      &okms,
-    )
+  let credential = crate::providers::resolve_key_credential(&okms)
     .await
     .unwrap()
     .unwrap();
@@ -1342,15 +1333,15 @@ pub(super) async fn key_chain_suite() {
 
   // Cleanup, front of the chain first (the RESTRICT references
   // hold each purge until what points at it is gone).
-  kp::delete_key_provider(okms.id.0.clone()).await.unwrap();
-  kp::delete_key_provider(okms.id.0).await.unwrap();
+  kp::delete_provider(okms.id.0.clone()).await.unwrap();
+  kp::delete_provider(okms.id.0).await.unwrap();
   purge_key(&database.id).await;
   purge_key(&k2.id).await;
-  kp::delete_key_provider(p2.id.0.clone()).await.unwrap();
-  kp::delete_key_provider(p2.id.0).await.unwrap();
+  kp::delete_provider(p2.id.0.clone()).await.unwrap();
+  kp::delete_provider(p2.id.0).await.unwrap();
   purge_key(&k1.id).await;
-  kp::delete_key_provider(p1.id.0.clone()).await.unwrap();
-  kp::delete_key_provider(p1.id.0).await.unwrap();
+  kp::delete_provider(p1.id.0.clone()).await.unwrap();
+  kp::delete_provider(p1.id.0).await.unwrap();
   purge_key(&root.id).await;
   for key in [&database, &k2, &k1, &root] {
     encryption_keys().remove(&key.id.0);
@@ -1378,12 +1369,12 @@ pub(super) async fn self_loading_suite() {
       encryption_key::{
         EncryptionKeyEntity, EncryptionKeyKind, EncryptionKeyRecord,
       },
-      key_provider::{KeyProviderKind, KeyProviderRecord},
+      provider::{ProviderKind, ProviderRecord},
     },
   };
   use mogh_resolver::Resolve as _;
 
-  use crate::db::query::{encryption_key as ek, key_provider as kp};
+  use crate::db::query::{encryption_key as ek, provider as kp};
   use crate::db::sql::{id_uuid, new_id};
 
   /// A Vault provider: its credential under `bootstrap`, or read
@@ -1391,11 +1382,13 @@ pub(super) async fn self_loading_suite() {
   async fn provider(
     name: &str,
     bootstrap: Option<&EncryptionKeyRecord>,
-  ) -> KeyProviderRecord {
-    kp::create_key_provider(kp::CreateKeyProviderQuery {
+  ) -> ProviderRecord {
+    kp::create_provider(kp::CreateProviderQuery {
+      cache_ttl_secs: 120,
+      poll_interval_secs: 300,
       id: new_id(),
       name: String::from(name),
-      kind: KeyProviderKind::Vault,
+      kind: ProviderKind::Vault,
       endpoint: String::from("http://127.0.0.1:8200"),
       auth_endpoint: None,
       kms_id: None,
@@ -1422,7 +1415,7 @@ pub(super) async fn self_loading_suite() {
 
   async fn external_key(
     name: &str,
-    provider: &KeyProviderRecord,
+    provider: &ProviderRecord,
   ) -> EncryptionKeyRecord {
     ek::create_encryption_key(ek::CreateEncryptionKeyQuery {
       kind: EncryptionKeyKind::External,
@@ -1586,48 +1579,41 @@ pub(super) async fn self_loading_suite() {
   assert!(restored.self_loading);
 
   purge_key(&on_disk.id).await;
-  kp::delete_key_provider(on_disk_provider.id.0.clone())
+  kp::delete_provider(on_disk_provider.id.0.clone())
     .await
     .unwrap();
-  kp::delete_key_provider(on_disk_provider.id.0)
-    .await
-    .unwrap();
+  kp::delete_provider(on_disk_provider.id.0).await.unwrap();
   purge_key(&chained.id).await;
-  kp::delete_key_provider(chained_provider.id.0.clone())
+  kp::delete_provider(chained_provider.id.0.clone())
     .await
     .unwrap();
-  kp::delete_key_provider(chained_provider.id.0)
-    .await
-    .unwrap();
+  kp::delete_provider(chained_provider.id.0).await.unwrap();
   purge_key(&on_memory.id).await;
-  kp::delete_key_provider(on_memory_provider.id.0.clone())
+  kp::delete_provider(on_memory_provider.id.0.clone())
     .await
     .unwrap();
-  kp::delete_key_provider(on_memory_provider.id.0)
-    .await
-    .unwrap();
+  kp::delete_provider(on_memory_provider.id.0).await.unwrap();
   purge_key(&on_files.id).await;
-  kp::delete_key_provider(files.id.0.clone()).await.unwrap();
-  kp::delete_key_provider(files.id.0).await.unwrap();
+  kp::delete_provider(files.id.0.clone()).await.unwrap();
+  kp::delete_provider(files.id.0).await.unwrap();
   purge_key(&memory.id).await;
   purge_key(&database.id).await;
   purge_key(&disk.id).await;
 }
 
-/// TestKeyProvider reaches a remote Cicada Core even right after
+/// TestProvider reaches a remote Cicada Core even right after
 /// the remote refused the provider's credential, like every other
 /// Cicada Test action: the remote side may have been fixed since,
 /// and the backoff would otherwise fail the Test locally.
 pub(super) async fn key_provider_test_backoff_suite() {
   use cicada_client::{
-    api::write::TestKeyProvider,
-    entities::key_provider::KeyProviderKind,
+    api::write::TestProvider, entities::provider::ProviderKind,
   };
   use mogh_error::StatusCode;
   use mogh_resolver::Resolve as _;
 
   use super::cicada_mock::{MOCK_API_KEY, MOCK_API_SECRET, MockCore};
-  use crate::db::query::key_provider as kp;
+  use crate::db::query::provider as kp;
 
   let admin =
     write_args(user_client("kptb-admin", true, Vec::new()).await);
@@ -1637,32 +1623,33 @@ pub(super) async fn key_provider_test_backoff_suite() {
     crate::db::sql::new_id()
   ));
   std::fs::write(&token, MOCK_API_SECRET).unwrap();
-  let provider =
-    kp::create_key_provider(kp::CreateKeyProviderQuery {
-      id: crate::db::sql::new_id(),
-      name: String::from("kptb-cicada"),
-      kind: KeyProviderKind::Cicada,
-      endpoint: mock.endpoint(),
-      auth_endpoint: None,
-      kms_id: None,
-      credential_id: Some(String::from(MOCK_API_KEY)),
-      token_path: Some(token.to_string_lossy().to_string()),
-      certificate_path: None,
-      certificate_key_path: None,
-      encryption_key: None,
-      credential: None,
-      namespace: None,
-      kv_mount: None,
-      auth_mount: None,
-      role: None,
-      federation_idp: None,
-      federation_protocol: None,
-      project_id: None,
-      jwt_path: None,
-    })
-    .await
-    .unwrap();
-  let test = || TestKeyProvider {
+  let provider = kp::create_provider(kp::CreateProviderQuery {
+    cache_ttl_secs: 120,
+    poll_interval_secs: 300,
+    id: crate::db::sql::new_id(),
+    name: String::from("kptb-cicada"),
+    kind: ProviderKind::Cicada,
+    endpoint: mock.endpoint(),
+    auth_endpoint: None,
+    kms_id: None,
+    credential_id: Some(String::from(MOCK_API_KEY)),
+    token_path: Some(token.to_string_lossy().to_string()),
+    certificate_path: None,
+    certificate_key_path: None,
+    encryption_key: None,
+    credential: None,
+    namespace: None,
+    kv_mount: None,
+    auth_mount: None,
+    role: None,
+    federation_idp: None,
+    federation_protocol: None,
+    project_id: None,
+    jwt_path: None,
+  })
+  .await
+  .unwrap();
+  let test = || TestProvider {
     id: provider.id.clone(),
   };
 
@@ -1680,9 +1667,7 @@ pub(super) async fn key_provider_test_backoff_suite() {
   assert_eq!(mock.seen_at("/write/CreateApiToken").len(), 2);
 
   for _ in 0..2 {
-    kp::delete_key_provider(provider.id.0.clone())
-      .await
-      .unwrap();
+    kp::delete_provider(provider.id.0.clone()).await.unwrap();
   }
   std::fs::remove_file(token).unwrap();
 }

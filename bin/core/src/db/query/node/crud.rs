@@ -647,7 +647,7 @@ pub async fn update_node(
   {
     let cicada_sourced: Option<bool> = sqlx::query_scalar(
       "SELECT p.kind = 'Cicada' FROM filesystems f \
-      JOIN filesystem_providers p ON p.id = f.provider \
+      JOIN providers p ON p.id = f.provider \
       WHERE f.id = $1 FOR SHARE OF f",
     )
     .bind(filesystem)

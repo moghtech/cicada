@@ -23,9 +23,9 @@ var (
 )
 
 // TestInferExternalKind checks the plan modifier defaulting `kind` to
-// `External` when `key_provider` is set: only at creation, an unknown
+// `External` when `provider_id` is set: only at creation, an unknown
 // provider (a reference to one not created yet) counting as set, and
-// `key_provider` appearing on an existing non-External key refused at
+// `provider_id` appearing on an existing non-External key refused at
 // plan time.
 func TestInferExternalKind(t *testing.T) {
 	s := resourceSchemaOf(t, &encryptionKeyResource{})
@@ -39,10 +39,10 @@ func TestInferExternalKind(t *testing.T) {
 		plan  types.String // expected planned kind; null = error expected
 	}{
 		{"create with a provider", types.StringNull(),
-			map[string]tftypes.Value{"key_provider": tfString("keyprov_1")},
+			map[string]tftypes.Value{"provider_id": tfString("prov_1")},
 			types.StringNull(), types.StringValue("External")},
 		{"create with an unknown provider", types.StringNull(),
-			map[string]tftypes.Value{"key_provider": tfUnknownString()},
+			map[string]tftypes.Value{"provider_id": tfUnknownString()},
 			types.StringNull(), types.StringValue("External")},
 		{"create without a provider", types.StringNull(),
 			nil,
@@ -51,16 +51,16 @@ func TestInferExternalKind(t *testing.T) {
 			map[string]tftypes.Value{"kind": tfString("Memory")},
 			types.StringNull(), types.StringValue("Memory")},
 		{"explicit External replacing a Memory key", types.StringValue("External"),
-			map[string]tftypes.Value{"kind": tfString("External"), "key_provider": tfString("keyprov_1")},
+			map[string]tftypes.Value{"kind": tfString("External"), "provider_id": tfString("prov_1")},
 			types.StringValue("Memory"), types.StringValue("External")},
 		{"update keeps the state kind", types.StringNull(),
-			map[string]tftypes.Value{"key_provider": tfString("keyprov_1")},
+			map[string]tftypes.Value{"provider_id": tfString("prov_1")},
 			types.StringValue("External"), types.StringValue("External")},
 		{"update without a provider keeps the state kind", types.StringNull(),
 			nil,
 			types.StringValue("Memory"), types.StringValue("Memory")},
 		{"provider added to an existing Memory key", types.StringNull(),
-			map[string]tftypes.Value{"key_provider": tfString("keyprov_1")},
+			map[string]tftypes.Value{"provider_id": tfString("prov_1")},
 			types.StringValue("Memory"), types.StringNull()},
 	}
 	for _, c := range cases {
@@ -100,11 +100,13 @@ func TestInferExternalKind(t *testing.T) {
 
 // TestMemoryKeyPlan checks a `Memory` key is never created without its
 // material: Core would generate it and return it only in the create
-// response, which Terraform does not keep, so the next Core restart
-// would lose every record under the key. The plan refuses it whenever
-// it creates the key (a create, or the create half of a replacement,
-// which Terraform plans with a null prior state), while a `Memory` key
-// the plan keeps (eg. an imported one) plans without `key`.
+// response, which Terraform keeps only with `keep_generated_key`, so
+// the next Core restart would otherwise lose every record under the
+// key. The plan refuses it whenever it creates the key (a create, or
+// the create half of a replacement, which Terraform plans with a null
+// prior state) with neither `key` nor `keep_generated_key`, while a
+// `Memory` key the plan keeps (eg. an imported one) plans without
+// `key`.
 func TestMemoryKeyPlan(t *testing.T) {
 	memory := func(set map[string]tftypes.Value) map[string]tftypes.Value {
 		return merge(map[string]tftypes.Value{"name": tfString("memory"), "kind": tfString("Memory")}, set)
@@ -121,6 +123,9 @@ func TestMemoryKeyPlan(t *testing.T) {
 		{"create with a blank key", nil, memory(map[string]tftypes.Value{"key": tfString(" \n")}), true},
 		{"create with a key", nil, memory(map[string]tftypes.Value{"key": tfString(testMasterKey)}), false},
 		{"create with a key not known yet", nil, memory(map[string]tftypes.Value{"key": tfUnknownString()}), false},
+		{"create keeping the generated key", nil, memory(map[string]tftypes.Value{"keep_generated_key": tfBool(true)}), false},
+		{"create keeping it, not known yet", nil, memory(map[string]tftypes.Value{"keep_generated_key": tftypes.NewValue(tftypes.Bool, tftypes.UnknownValue)}), false},
+		{"create declining the generated key", nil, memory(map[string]tftypes.Value{"keep_generated_key": tfBool(false)}), true},
 		{"create a Database key without key", nil, map[string]tftypes.Value{"name": tfString("db"), "kind": tfString("Database")}, false},
 		{"keep an existing key without key", &existing, memory(nil), false},
 		{"rename an existing key without key", &existing, memory(map[string]tftypes.Value{"name": tfString("renamed")}), false},
@@ -167,7 +172,7 @@ func TestEncryptionKeyPathPlan(t *testing.T) {
 		{"create a database key with a path", nil, merge(databaseConfig, map[string]tftypes.Value{"path": tfString("/keys/x")}),
 			"Path is only valid for Disk and External encryption keys"},
 		{"create an external key with a location", nil, map[string]tftypes.Value{
-			"name": tfString("vault"), "key_provider": tfString("keyprov_1"), "path": tfString("secret/cicada/key"),
+			"name": tfString("vault"), "provider_id": tfString("prov_1"), "path": tfString("secret/cicada/key"),
 		}, ""},
 	}
 	for _, c := range cases {
@@ -198,7 +203,7 @@ func TestEncryptionKeyPathPlan(t *testing.T) {
 		t.Errorf("create a database key: planned path %v, want null", databaseCreated.model.Path)
 	}
 	externalCreated := planResourceChange[encryptionKeyModel](t, "cicada_encryption_key", &encryptionKeyResource{}, nil, map[string]tftypes.Value{
-		"name": tfString("okms"), "key_provider": tfString("keyprov_1"), "key_id": tfString("service-key"),
+		"name": tfString("okms"), "provider_id": tfString("prov_1"), "key_id": tfString("service-key"),
 	})
 	if !externalCreated.model.Path.IsNull() {
 		t.Errorf("create an external key without a location: planned path %v, want null", externalCreated.model.Path)
@@ -206,7 +211,7 @@ func TestEncryptionKeyPathPlan(t *testing.T) {
 }
 
 // TestEncryptionKeyProviderPlan checks the plan refuses a
-// `key_provider` / `key_id` Cicada cannot apply, for a key the plan
+// `provider_id` / `key_id` Cicada cannot apply, for a key the plan
 // creates or keeps: an `External` key without a provider (created
 // without one, or dropping it from an existing key: Core never takes an
 // External key off its provider, so the key would read back
@@ -216,7 +221,7 @@ func TestEncryptionKeyPathPlan(t *testing.T) {
 // moving a key's provider, and values not known yet, plan.
 func TestEncryptionKeyProviderPlan(t *testing.T) {
 	external := encryptionKeyValue("External")
-	external.KeyProvider, external.Path = types.StringValue("keyprov_1"), types.StringValue("secret/cicada/key")
+	external.ProviderId, external.Path = types.StringValue("prov_1"), types.StringValue("secret/cicada/key")
 	database := encryptionKeyValue("Database")
 	externalConfig := func(set map[string]tftypes.Value) map[string]tftypes.Value {
 		return merge(map[string]tftypes.Value{"name": tfString("main"), "path": tfString("secret/cicada/key")}, set)
@@ -224,8 +229,8 @@ func TestEncryptionKeyProviderPlan(t *testing.T) {
 	databaseConfig := func(set map[string]tftypes.Value) map[string]tftypes.Value {
 		return merge(map[string]tftypes.Value{"name": tfString("main"), "kind": tfString("Database")}, set)
 	}
-	const required, onlyExternal = "Key provider is required for External encryption keys",
-		"Key provider is only valid for External encryption keys"
+	const required, onlyExternal = "Provider is required for External encryption keys",
+		"Provider is only valid for External encryption keys"
 	cases := []struct {
 		name  string
 		prior *encryptionKeyModel
@@ -234,24 +239,24 @@ func TestEncryptionKeyProviderPlan(t *testing.T) {
 		// accepted.
 		attribute, refused string
 	}{
-		{"provider kept", &external, externalConfig(map[string]tftypes.Value{"key_provider": tfString("keyprov_1")}), "", ""},
-		{"provider moved", &external, externalConfig(map[string]tftypes.Value{"key_provider": tfString("keyprov_2")}), "", ""},
-		{"provider not known yet", &external, externalConfig(map[string]tftypes.Value{"key_provider": tfUnknownString()}), "", ""},
-		{"provider dropped", &external, externalConfig(nil), "key_provider", required},
+		{"provider kept", &external, externalConfig(map[string]tftypes.Value{"provider_id": tfString("prov_1")}), "", ""},
+		{"provider moved", &external, externalConfig(map[string]tftypes.Value{"provider_id": tfString("prov_2")}), "", ""},
+		{"provider not known yet", &external, externalConfig(map[string]tftypes.Value{"provider_id": tfUnknownString()}), "", ""},
+		{"provider dropped", &external, externalConfig(nil), "provider_id", required},
 		{"provider dropped, kind set", &external, externalConfig(map[string]tftypes.Value{"kind": tfString("External")}),
-			"key_provider", required},
+			"provider_id", required},
 		{"create an external key without a provider", nil, externalConfig(map[string]tftypes.Value{"kind": tfString("External")}),
-			"key_provider", required},
-		{"provider added to a database key", &database, databaseConfig(map[string]tftypes.Value{"key_provider": tfString("keyprov_1")}),
-			"key_provider", onlyExternal},
-		{"create a database key on a provider", nil, databaseConfig(map[string]tftypes.Value{"key_provider": tfString("keyprov_1")}),
-			"key_provider", onlyExternal},
+			"provider_id", required},
+		{"provider added to a database key", &database, databaseConfig(map[string]tftypes.Value{"provider_id": tfString("prov_1")}),
+			"provider_id", onlyExternal},
+		{"create a database key on a provider", nil, databaseConfig(map[string]tftypes.Value{"provider_id": tfString("prov_1")}),
+			"provider_id", onlyExternal},
 		{"create a database key on a provider not known yet", nil,
-			databaseConfig(map[string]tftypes.Value{"key_provider": tfUnknownString()}), "", ""},
+			databaseConfig(map[string]tftypes.Value{"provider_id": tfUnknownString()}), "", ""},
 		{"create a database key with a key id", nil, databaseConfig(map[string]tftypes.Value{"key_id": tfString("wrap")}),
 			"key_id", "Key ID is only valid for External encryption keys"},
 		{"create an external key with a key id", nil, map[string]tftypes.Value{
-			"name": tfString("kms"), "key_provider": tfString("keyprov_1"), "key_id": tfString("wrap"),
+			"name": tfString("kms"), "provider_id": tfString("prov_1"), "key_id": tfString("wrap"),
 		}, "", ""},
 	}
 	for _, c := range cases {
@@ -271,7 +276,7 @@ func TestEncryptionKeyProviderPlan(t *testing.T) {
 	// refused before anything is sent (the fake Core answers nothing).
 	_, c := newFakeCore(t, map[string]fakeHandler{})
 	onProvider := encryptionKeyValue("Database")
-	onProvider.KeyProvider = types.StringValue("keyprov_1")
+	onProvider.ProviderId = types.StringValue("prov_1")
 	if _, stored, diags := runCreate(t, &encryptionKeyResource{baseResource{client: c}}, onProvider); stored ||
 		!errorsContain(diags, onlyExternal) {
 		t.Errorf("create a database key on a provider: stored %v, %v", stored, diags)
@@ -310,11 +315,26 @@ func TestMemoryKeyCreate(t *testing.T) {
 	fake.reset()
 	planned.Key = types.StringNull()
 	_, stored, diags = runCreate(t, r, planned)
-	if !errorsContain(diags, "Key is required for Memory") || stored {
+	if !errorsContain(diags, "Key or keep_generated_key is required for Memory") || stored {
 		t.Errorf("without key: stored=%v diags=%v", stored, diags)
 	}
 	if paths := fake.paths(); len(paths) != 0 {
 		t.Errorf("without key: sent %v", paths)
+	}
+
+	// Without `key` but keeping the generated material: created, the
+	// material Core returned once kept as `generated_key`.
+	fake.reset()
+	planned.KeepGeneratedKey = types.BoolValue(true)
+	out, stored, diags = runCreate(t, r, planned)
+	if diags.HasError() || !stored {
+		t.Fatalf("kept: stored=%v diags=%v", stored, diags)
+	}
+	if sent := fake.sent("/write/CreateEncryptionKey"); sent["kind"] != "Memory" || sent["key"] != nil {
+		t.Errorf("kept: create body %v", sent)
+	}
+	if !out.Key.IsNull() || out.GeneratedKey.ValueString() != testMasterKey {
+		t.Errorf("kept: key=%v generated_key kept=%v", out.Key, out.GeneratedKey.ValueString() == testMasterKey)
 	}
 }
 
@@ -374,15 +394,15 @@ func TestMasterKeyValidator(t *testing.T) {
 }
 
 // TestInferredKindKeptOnUpdate checks an `External` key configured
-// without `kind` (inferred from `key_provider`) keeps its kind through
+// without `kind` (inferred from `provider_id`) keeps its kind through
 // an update: the framework marks the omitted computed `kind` unknown
 // on any change, and the kind must be planned from state, never as a
 // change replacing the key.
 func TestInferredKindKeptOnUpdate(t *testing.T) {
 	prior := encryptionKeyValue("External")
-	prior.KeyProvider, prior.Initialized = types.StringValue("keyprov_1"), types.BoolValue(true)
+	prior.ProviderId, prior.Initialized = types.StringValue("prov_1"), types.BoolValue(true)
 	out := planResourceChange(t, "cicada_encryption_key", &encryptionKeyResource{}, &prior, map[string]tftypes.Value{
-		"name": tfString("renamed"), "key_provider": tfString("keyprov_1"),
+		"name": tfString("renamed"), "provider_id": tfString("prov_1"),
 	})
 	if errs := out.errors(); len(errs) > 0 {
 		t.Fatal(errs)
@@ -437,22 +457,37 @@ func TestGeneratedKeyKept(t *testing.T) {
 // on a create that asks for the copy of a key Core generates, null on
 // every other create, and kept as the state has it (null included) on
 // an update: Core never returns the key again, so an update must not
-// plan it as known after apply.
+// plan it as known after apply. A `Memory` key without `key` plans
+// only with `keep_generated_key`, which keeps its material.
 func TestGeneratedKeyPlan(t *testing.T) {
 	r := &encryptionKeyResource{}
 	database := func(set map[string]tftypes.Value) map[string]tftypes.Value {
 		return merge(map[string]tftypes.Value{"name": tfString("main"), "kind": tfString("Database")}, set)
 	}
+	memory := func(set map[string]tftypes.Value) map[string]tftypes.Value {
+		return merge(map[string]tftypes.Value{"name": tfString("main"), "kind": tfString("Memory")}, set)
+	}
 	for name, c := range map[string]struct {
 		set     map[string]tftypes.Value
 		unknown bool
+		refused bool
 	}{
-		"kept":       {database(map[string]tftypes.Value{"keep_generated_key": tfBool(true)}), true},
-		"not asked":  {database(nil), false},
-		"declined":   {database(map[string]tftypes.Value{"keep_generated_key": tfBool(false)}), false},
-		"configured": {database(map[string]tftypes.Value{"keep_generated_key": tfBool(true), "key": tfString(testMasterKey)}), false},
+		"kept":            {database(map[string]tftypes.Value{"keep_generated_key": tfBool(true)}), true, false},
+		"not asked":       {database(nil), false, false},
+		"declined":        {database(map[string]tftypes.Value{"keep_generated_key": tfBool(false)}), false, false},
+		"configured":      {database(map[string]tftypes.Value{"keep_generated_key": tfBool(true), "key": tfString(testMasterKey)}), false, false},
+		"memory kept":     {memory(map[string]tftypes.Value{"keep_generated_key": tfBool(true)}), true, false},
+		"memory with key": {memory(map[string]tftypes.Value{"key": tfString(testMasterKey)}), false, false},
+		"memory bare":     {memory(nil), false, true},
+		"memory declined": {memory(map[string]tftypes.Value{"keep_generated_key": tfBool(false)}), false, true},
 	} {
 		out := planResourceChange[encryptionKeyModel](t, "cicada_encryption_key", r, nil, c.set)
+		if c.refused {
+			if errs := out.errors(); len(errs) != 1 || !strings.Contains(errs[0], "Key or keep_generated_key is required for Memory") {
+				t.Errorf("create %s: errors %v, want the Memory key refusal", name, errs)
+			}
+			continue
+		}
 		if errs := out.errors(); len(errs) != 0 {
 			t.Fatalf("create %s: %v", name, errs)
 		}

@@ -11,9 +11,7 @@ const ALL_TYPES: Record<ArchivedType, true> = {
   File: true,
   Environment: true,
   Secret: true,
-  "Secret Provider": true,
-  "Filesystem Provider": true,
-  "Key Provider": true,
+  Provider: true,
   "Encryption Key": true,
 };
 const ALL = Object.keys(ALL_TYPES) as ArchivedType[];
@@ -27,9 +25,7 @@ const ROWS_OF_ENTRY: Record<Types.ArchiveItem["type"], ArchivedType[]> = {
   Node: Object.values(Types.NodeKind),
   Environment: ["Environment"],
   Secret: ["Secret"],
-  SecretProvider: ["Secret Provider"],
-  FilesystemProvider: ["Filesystem Provider"],
-  KeyProvider: ["Key Provider"],
+  Provider: ["Provider"],
   EncryptionKey: ["Encryption Key"],
 };
 
@@ -81,10 +77,10 @@ describe("ARCHIVE_KINDS", () => {
 });
 
 /** One selected row of every archived type, plus an External key
- * (living on a key provider) next to the plain key. */
+ * (living on a provider) next to the plain key. */
 const ROWS = [
   ...ALL.map((type) => ({ type, id: `${type} id` })),
-  { type: "Encryption Key" as const, id: "external key id", keyProvider: "kp" },
+  { type: "Encryption Key" as const, id: "external key id", provider: "p" },
 ];
 
 /** The steps of the batch requests for `action` over ROWS, the
@@ -128,17 +124,15 @@ describe("batchRequests", () => {
 
   it("restores what an item references before it", () => {
     const before = order("batchRestore");
-    // A provider's credential needs its key active.
-    before("Key", "Key Provider");
-    before("Key", "Secret Provider");
-    before("Key", "Filesystem Provider");
-    before("External Key", "Secret Provider");
-    before("External Key", "Filesystem Provider");
-    // An External key needs its key provider active.
-    before("Key Provider", "External Key");
-    before("Filesystem Provider", "Filesystem");
-    before("Secret Provider", "Environment");
-    before("Secret Provider", "Secret");
+    // A provider's credential needs its bootstrap key active.
+    before("Key", "Provider");
+    // An External key needs its provider active, and so do the
+    // filesystems sourced from it and the environments and secrets
+    // its mappings serve.
+    before("Provider", "External Key");
+    before("Provider", "Filesystem");
+    before("Provider", "Environment");
+    before("Provider", "Secret");
     for (const key of ["Key", "External Key"] as const) {
       before(key, "Filesystem");
       before(key, "Environment");
@@ -161,16 +155,14 @@ describe("batchRequests", () => {
       before("Folder", key);
       before("Environment", key);
       before("Filesystem", key);
-      before("Secret Provider", key);
-      before("Filesystem Provider", key);
     }
-    // A key provider refuses to go while keys live on it, and holds
-    // its bootstrap key.
-    before("External Key", "Key Provider");
-    before("Key Provider", "Key");
+    // A provider refuses to go while keys live on it, and holds its
+    // bootstrap key.
+    before("External Key", "Provider");
+    before("Provider", "Key");
     // A filesystem holds its provider; nodes and secrets go with
     // their filesystem / environment.
-    before("Filesystem", "Filesystem Provider");
+    before("Filesystem", "Provider");
     before("File", "Folder");
     before("Folder", "Filesystem");
     before("Secret", "Environment");

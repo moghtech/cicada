@@ -72,8 +72,8 @@ describe("CreateEncryptionKey on a Cicada provider", () => {
   const provider = {
     id: "kp1",
     name: "b-kms",
-    kind: Types.KeyProviderKind.Cicada,
-  } as unknown as Types.KeyProviderRecord;
+    kind: Types.ProviderKind.Cicada,
+  } as unknown as Types.ProviderRecord;
 
   async function openLockedForm() {
     mocks.read.mockRejectedValue(new Error("unexpected read"));
@@ -196,11 +196,11 @@ describe("CreateEncryptionKey on a Vault provider", () => {
     ({
       id: "kp1",
       name: "vault-keys",
-      kind: Types.KeyProviderKind.Vault,
+      kind: Types.ProviderKind.Vault,
       kv_mount,
-    }) as unknown as Types.KeyProviderRecord;
+    }) as unknown as Types.ProviderRecord;
 
-  async function openLockedForm(record: Types.KeyProviderRecord) {
+  async function openLockedForm(record: Types.ProviderRecord) {
     mocks.read.mockRejectedValue(new Error("unexpected read"));
     mocks.write.mockResolvedValue({ id: "k1", name: "k1" });
     renderApp(<CreateEncryptionKey provider={record} />);

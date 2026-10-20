@@ -66,7 +66,7 @@ type filesystemModel struct {
 	// The source mapping only: the sync status (synced commit /
 	// time / error) changes outside Terraform's control, so it is
 	// not part of the model.
-	FilesystemProvider types.String `tfsdk:"filesystem_provider"`
+	ProviderId         types.String `tfsdk:"provider_id"`
 	Repo               types.String `tfsdk:"repo"`
 	Link               types.String `tfsdk:"link"`
 	GitRef             types.String `tfsdk:"git_ref"`
@@ -83,7 +83,7 @@ func (m *filesystemModel) fromApi(ctx context.Context, fs *client.Filesystem, di
 	m.Interpolation = types.StringValue(fs.Interpolation)
 	m.EncryptionKey = stringPtrValue(fs.EncryptionKey)
 	m.UnrotatedNodes = types.Int64Value(fs.UnrotatedNodes)
-	m.FilesystemProvider = stringPtrValue(fs.Provider)
+	m.ProviderId = stringPtrValue(fs.Provider)
 	m.Repo = stringPtrValue(fs.Repo)
 	m.Link = stringPtrValue(fs.Link)
 	m.GitRef = stringPtrValue(fs.GitRef)
@@ -101,7 +101,7 @@ func (r *filesystemResource) Schema(_ context.Context, _ resource.SchemaRequest,
 	res.Schema = schema.Schema{
 		MarkdownDescription: "A Cicada filesystem. Files and folders (`cicada_node`) live inside a filesystem, " +
 			"and policies grant groups access to it (the group named like the filesystem reads it without a " +
-			"policy). Set `filesystem_provider` + `repo` to populate the filesystem " +
+			"policy). Set `provider_id` + `repo` to populate the filesystem " +
 			"from a git repository, or from a filesystem on another Cicada Core, instead of managing nodes " +
 			"by hand.\n\n~> Destroying a filesystem archives it " +
 			"(restorable in the Cicada UI); purging it from the Archive page (or deleting it again through " +
@@ -162,9 +162,10 @@ func (r *filesystemResource) Schema(_ context.Context, _ resource.SchemaRequest,
 				Computed:      true,
 				PlanModifiers: []planmodifier.Int64{useStateUnlessChanged{deps: []string{"encryption_key"}}},
 			},
-			"filesystem_provider": schema.StringAttribute{
-				MarkdownDescription: "The filesystem provider (a git host, or another Cicada Core) this " +
-					"filesystem sources its content from; requires `repo`. While set, the source is the " +
+			"provider_id": schema.StringAttribute{
+				MarkdownDescription: "The `cicada_provider` (`prov_...`) this filesystem sources its content " +
+					"from: one serving filesystems, a `Git` host or another Cicada Core (`Cicada` kind); " +
+					"requires `repo`. While set, the source is the " +
 					"source of truth: the files change through commits (or on the remote Core), not the " +
 					"API, and node-tree writes are rejected (filesystem-level settings stay editable; on a " +
 					"`Cicada` source the remote also sets the files' interpolation modes). Setting or " +
@@ -179,12 +180,12 @@ func (r *filesystemResource) Schema(_ context.Context, _ resource.SchemaRequest,
 					"providers: the repository path, appended to the endpoint to form the clone URL, eg. " +
 					"`org/configs` on `https://github.com`. `Cicada` providers: the remote filesystem, by " +
 					"id (`fs_...`, recommended: a name can be taken over after a rename) or name. Requires " +
-					"`filesystem_provider`.",
+					"`provider_id`.",
 				Optional: true,
 				Validators: []validator.String{
 					stringvalidator.LengthAtLeast(1),
 					noSurroundingSlashOrSpace,
-					stringvalidator.AlsoRequires(path.MatchRoot("filesystem_provider")),
+					stringvalidator.AlsoRequires(path.MatchRoot("provider_id")),
 				},
 			},
 			"link": schema.StringAttribute{
@@ -201,7 +202,7 @@ func (r *filesystemResource) Schema(_ context.Context, _ resource.SchemaRequest,
 				Optional: true,
 				Validators: []validator.String{
 					noSurroundingSpace,
-					stringvalidator.AlsoRequires(path.MatchRoot("filesystem_provider")),
+					stringvalidator.AlsoRequires(path.MatchRoot("provider_id")),
 				},
 			},
 			"subpath": schema.StringAttribute{
@@ -213,7 +214,7 @@ func (r *filesystemResource) Schema(_ context.Context, _ resource.SchemaRequest,
 				Default:  stringdefault.StaticString(""),
 				Validators: []validator.String{
 					noSurroundingSlashOrSpace,
-					stringvalidator.AlsoRequires(path.MatchRoot("filesystem_provider")),
+					stringvalidator.AlsoRequires(path.MatchRoot("provider_id")),
 				},
 			},
 			"source_environments": schema.ListAttribute{
@@ -235,7 +236,7 @@ func (r *filesystemResource) Schema(_ context.Context, _ resource.SchemaRequest,
 					listvalidator.UniqueValues(),
 					listvalidator.ValueStringsAre(stringvalidator.LengthAtLeast(1), noSurroundingSlashOrSpace),
 					// An empty list is the raw default, not a source field.
-					nonEmptyList{listvalidator.AlsoRequires(path.MatchRoot("filesystem_provider"))},
+					nonEmptyList{listvalidator.AlsoRequires(path.MatchRoot("provider_id"))},
 					nonEmptyList{listvalidator.ConflictsWith(path.MatchRoot("git_ref"))},
 				},
 			},
@@ -258,8 +259,8 @@ func (r *filesystemResource) Create(ctx context.Context, req resource.CreateRequ
 		"interpolation":  optString(plan.Interpolation),
 		"encryption_key": optString(plan.EncryptionKey),
 	}
-	if !plan.FilesystemProvider.IsNull() {
-		body["provider"] = plan.FilesystemProvider.ValueString()
+	if !plan.ProviderId.IsNull() {
+		body["provider"] = plan.ProviderId.ValueString()
 		body["repo"] = plan.Repo.ValueString()
 		body["git_ref"] = optString(plan.GitRef)
 		body["subpath"] = plan.Subpath.ValueString()
@@ -330,18 +331,18 @@ func (r *filesystemResource) Update(ctx context.Context, req resource.UpdateRequ
 	// onto the current source, and (re)setting one verifies the
 	// repository against the remote and requires admin, which an
 	// unrelated update should not.
-	if plan.FilesystemProvider.IsNull() && !state.FilesystemProvider.IsNull() {
+	if plan.ProviderId.IsNull() && !state.ProviderId.IsNull() {
 		body["clear_source"] = true
-	} else if !plan.FilesystemProvider.IsNull() {
+	} else if !plan.ProviderId.IsNull() {
 		// A new provider also carries a configured git_ref /
 		// source_environments along: Core silently drops a kept one
 		// the new provider's kind does not take (a git_ref moving to a
 		// Cicada provider, environments moving to a git one), which
 		// would fail the apply as inconsistent, while a sent one is
 		// refused with the reason.
-		moved := !plan.FilesystemProvider.Equal(state.FilesystemProvider)
+		moved := !plan.ProviderId.Equal(state.ProviderId)
 		if moved {
-			body["provider"] = plan.FilesystemProvider.ValueString()
+			body["provider"] = plan.ProviderId.ValueString()
 		}
 		if !plan.Repo.Equal(state.Repo) {
 			body["repo"] = plan.Repo.ValueString()

@@ -8,13 +8,7 @@
 
 use cicada_client::{
   api::write::*,
-  entities::{
-    filesystem_provider::{
-      FilesystemProviderId, FilesystemProviderKind,
-    },
-    key_provider::{KeyProviderId, KeyProviderKind},
-    secret_provider::{SecretProviderId, SecretProviderKind},
-  },
+  entities::provider::{ProviderId, ProviderKind},
 };
 use mogh_error::StatusCode;
 use mogh_resolver::Resolve as _;
@@ -24,8 +18,7 @@ use super::{
   *,
 };
 use crate::db::query::{
-  filesystem_provider as fp, key_provider as kp,
-  secret_provider as sp,
+  provider as fp, provider as kp, provider as sp,
 };
 
 fn s(value: &str) -> Option<String> {
@@ -62,10 +55,16 @@ fn refused<T>(
   }
 }
 
-fn create_sp(name: &str, endpoint: &str) -> CreateSecretProvider {
-  CreateSecretProvider {
+fn create_sp(name: &str, endpoint: &str) -> CreateProvider {
+  CreateProvider {
+    kms_id: None,
+    certificate: None,
+    certificate_key: None,
+    certificate_path: None,
+    certificate_key_path: None,
+    poll_interval_secs: None,
     name: String::from(name),
-    kind: SecretProviderKind::Vault,
+    kind: ProviderKind::Vault,
     endpoint: String::from(endpoint),
     auth_endpoint: None,
     credential_id: None,
@@ -84,8 +83,14 @@ fn create_sp(name: &str, endpoint: &str) -> CreateSecretProvider {
   }
 }
 
-fn update_sp(id: &SecretProviderId) -> UpdateSecretProvider {
-  UpdateSecretProvider {
+fn update_sp(id: &ProviderId) -> UpdateProvider {
+  UpdateProvider {
+    certificate: None,
+    certificate_key: None,
+    certificate_path: None,
+    certificate_key_path: None,
+    clear_credential: None,
+    poll_interval_secs: None,
     id: id.clone(),
     name: None,
     endpoint: None,
@@ -106,10 +111,12 @@ fn update_sp(id: &SecretProviderId) -> UpdateSecretProvider {
   }
 }
 
-fn create_kp(name: &str, endpoint: &str) -> CreateKeyProvider {
-  CreateKeyProvider {
+fn create_kp(name: &str, endpoint: &str) -> CreateProvider {
+  CreateProvider {
+    cache_ttl_secs: None,
+    poll_interval_secs: None,
     name: String::from(name),
-    kind: KeyProviderKind::Vault,
+    kind: ProviderKind::Vault,
     endpoint: String::from(endpoint),
     auth_endpoint: None,
     kms_id: None,
@@ -132,8 +139,11 @@ fn create_kp(name: &str, endpoint: &str) -> CreateKeyProvider {
   }
 }
 
-fn update_kp(id: &KeyProviderId) -> UpdateKeyProvider {
-  UpdateKeyProvider {
+fn update_kp(id: &ProviderId) -> UpdateProvider {
+  UpdateProvider {
+    clear_credential: None,
+    cache_ttl_secs: None,
+    poll_interval_secs: None,
     id: id.clone(),
     name: None,
     endpoint: None,
@@ -157,10 +167,24 @@ fn update_kp(id: &KeyProviderId) -> UpdateKeyProvider {
   }
 }
 
-fn create_fp(name: &str, endpoint: &str) -> CreateFilesystemProvider {
-  CreateFilesystemProvider {
+fn create_fp(name: &str, endpoint: &str) -> CreateProvider {
+  CreateProvider {
+    kms_id: None,
+    auth_endpoint: None,
+    namespace: None,
+    kv_mount: None,
+    auth_mount: None,
+    role: None,
+    certificate: None,
+    certificate_key: None,
+    certificate_path: None,
+    certificate_key_path: None,
+    federation_idp: None,
+    federation_protocol: None,
+    project_id: None,
+    cache_ttl_secs: None,
     name: String::from(name),
-    kind: Some(FilesystemProviderKind::Cicada),
+    kind: ProviderKind::Cicada,
     endpoint: String::from(endpoint),
     credential_id: None,
     poll_interval_secs: None,
@@ -171,8 +195,21 @@ fn create_fp(name: &str, endpoint: &str) -> CreateFilesystemProvider {
   }
 }
 
-fn update_fp(id: &FilesystemProviderId) -> UpdateFilesystemProvider {
-  UpdateFilesystemProvider {
+fn update_fp(id: &ProviderId) -> UpdateProvider {
+  UpdateProvider {
+    auth_endpoint: None,
+    namespace: None,
+    kv_mount: None,
+    auth_mount: None,
+    role: None,
+    certificate: None,
+    certificate_key: None,
+    certificate_path: None,
+    certificate_key_path: None,
+    federation_idp: None,
+    federation_protocol: None,
+    project_id: None,
+    cache_ttl_secs: None,
     id: id.clone(),
     name: None,
     endpoint: None,
@@ -211,7 +248,7 @@ pub(super) async fn provider_identity_suite() {
   // The token file is a host path: a plain admin is refused before
   // anything reaches the Vault.
   refused(
-    CreateSecretProvider {
+    CreateProvider {
       jwt_path: s(&jwt_file),
       role: s("cicada"),
       ..create_sp("pi-sp", &mock.endpoint())
@@ -226,7 +263,7 @@ pub(super) async fn provider_identity_suite() {
   // The identity rules, before any request.
   for (request, contains, what) in [
     (
-      CreateSecretProvider {
+      CreateProvider {
         jwt_path: s(&jwt_file),
         ..create_sp("pi-sp", &mock.endpoint())
       },
@@ -234,7 +271,7 @@ pub(super) async fn provider_identity_suite() {
       "a Vault identity without a role",
     ),
     (
-      CreateSecretProvider {
+      CreateProvider {
         jwt_path: s(&jwt_file),
         role: s("cicada"),
         credential: s("hvs.token"),
@@ -244,7 +281,7 @@ pub(super) async fn provider_identity_suite() {
       "an identity with a credential",
     ),
     (
-      CreateSecretProvider {
+      CreateProvider {
         jwt_path: s(&jwt_file),
         role: s("cicada"),
         token_path: s(&vault_token_file),
@@ -254,7 +291,7 @@ pub(super) async fn provider_identity_suite() {
       "an identity with a token file",
     ),
     (
-      CreateSecretProvider {
+      CreateProvider {
         jwt_path: s(&jwt_file),
         role: s("cicada"),
         credential_id: s("role-id"),
@@ -264,7 +301,7 @@ pub(super) async fn provider_identity_suite() {
       "an identity with an AppRole role id",
     ),
     (
-      CreateSecretProvider {
+      CreateProvider {
         role: s("cicada"),
         credential: s("hvs.token"),
         ..create_sp("pi-sp", &mock.endpoint())
@@ -273,7 +310,7 @@ pub(super) async fn provider_identity_suite() {
       "a role without an identity",
     ),
     (
-      CreateSecretProvider {
+      CreateProvider {
         jwt_path: s(&jwt_file),
         role: s("cicada"),
         federation_idp: s("k8s"),
@@ -295,7 +332,7 @@ pub(super) async fn provider_identity_suite() {
   // Created by a super admin: the probe logs in with the token
   // file, and the provider holds no credential.
   vault_login();
-  let vault = CreateSecretProvider {
+  let vault = CreateProvider {
     jwt_path: s(&jwt_file),
     role: s("cicada"),
     ..create_sp("pi-sp", &mock.endpoint())
@@ -315,12 +352,11 @@ pub(super) async fn provider_identity_suite() {
       .unwrap(),
     serde_json::json!({ "role": "cicada", "jwt": "eyJ.pi.token" })
   );
-  let stored =
-    async || sp::get_secret_provider(&vault.id.0).await.unwrap();
+  let stored = async || sp::get_provider(&vault.id.0).await.unwrap();
 
   // A plain admin re-sends the stored path with a rename, nothing
   // else: another path is a host path change.
-  UpdateSecretProvider {
+  UpdateProvider {
     name: s("pi-sp-renamed"),
     jwt_path: s(&jwt_file),
     ..update_sp(&vault.id)
@@ -329,7 +365,7 @@ pub(super) async fn provider_identity_suite() {
   .await
   .unwrap();
   refused(
-    UpdateSecretProvider {
+    UpdateProvider {
       jwt_path: s(&other_jwt_file),
       ..update_sp(&vault.id)
     }
@@ -342,7 +378,7 @@ pub(super) async fn provider_identity_suite() {
   // A role cleared under the identity, or the identity cleared
   // alone, leaves the provider unusable: refused.
   refused(
-    UpdateSecretProvider {
+    UpdateProvider {
       role: s(""),
       ..update_sp(&vault.id)
     }
@@ -353,20 +389,20 @@ pub(super) async fn provider_identity_suite() {
     "clearing the role",
   );
   refused(
-    UpdateSecretProvider {
+    UpdateProvider {
       jwt_path: s(""),
       ..update_sp(&vault.id)
     }
     .resolve(&super_admin)
     .await,
     StatusCode::BAD_REQUEST,
-    "leaves the secret provider without a credential",
+    "leaves the provider without a credential",
     "clearing the identity alone",
   );
   // An endpoint move needs the identity sent again, as it would a
   // credential.
   refused(
-    UpdateSecretProvider {
+    UpdateProvider {
       endpoint: s("https://vault.pi.invalid"),
       ..update_sp(&vault.id)
     }
@@ -376,7 +412,7 @@ pub(super) async fn provider_identity_suite() {
     "needs the credential again",
     "an endpoint move without the identity",
   );
-  UpdateSecretProvider {
+  UpdateProvider {
     endpoint: s("https://vault.pi.invalid"),
     jwt_path: s(&jwt_file),
     ..update_sp(&vault.id)
@@ -389,7 +425,7 @@ pub(super) async fn provider_identity_suite() {
   // Switching sources, each way one update: to a token file (the
   // role goes with the identity), back to the identity, to an
   // inline credential, and back again.
-  UpdateSecretProvider {
+  UpdateProvider {
     token_path: s(&vault_token_file),
     ..update_sp(&vault.id)
   }
@@ -403,7 +439,7 @@ pub(super) async fn provider_identity_suite() {
   );
   assert!(on_file.jwt_path.is_none(), "{on_file:?}");
   assert!(on_file.role.is_none(), "the companion left with it");
-  UpdateSecretProvider {
+  UpdateProvider {
     jwt_path: s(&jwt_file),
     role: s("cicada"),
     ..update_sp(&vault.id)
@@ -419,7 +455,7 @@ pub(super) async fn provider_identity_suite() {
   );
   // An AppRole credential (the role id with its secret id), left
   // behind whole when the identity returns.
-  UpdateSecretProvider {
+  UpdateProvider {
     credential: s("secret-id"),
     credential_id: s("role-id"),
     encryption_key: Some(key.clone()),
@@ -437,7 +473,7 @@ pub(super) async fn provider_identity_suite() {
   );
   assert!(inline.jwt_path.is_none(), "{inline:?}");
   assert!(inline.role.is_none(), "{inline:?}");
-  UpdateSecretProvider {
+  UpdateProvider {
     jwt_path: s(&jwt_file),
     role: s("cicada"),
     ..update_sp(&vault.id)
@@ -452,7 +488,7 @@ pub(super) async fn provider_identity_suite() {
   assert_eq!(back.jwt_path.as_deref(), Some(jwt_file.as_str()));
   // The identity and a credential never travel together.
   refused(
-    UpdateSecretProvider {
+    UpdateProvider {
       jwt_path: s(&jwt_file),
       credential: s("hvs.inline"),
       ..update_sp(&vault.id)
@@ -467,7 +503,7 @@ pub(super) async fn provider_identity_suite() {
   // ==== KEY PROVIDERS ====
 
   refused(
-    CreateKeyProvider {
+    CreateProvider {
       jwt_path: s(&jwt_file),
       role: s("cicada"),
       ..create_kp("pi-kp", &mock.endpoint())
@@ -479,7 +515,7 @@ pub(super) async fn provider_identity_suite() {
     "a plain admin's key provider jwt_path",
   );
   refused(
-    CreateKeyProvider {
+    CreateProvider {
       jwt_path: s(&jwt_file),
       role: s("cicada"),
       encryption_key: Some(key.clone()),
@@ -492,7 +528,7 @@ pub(super) async fn provider_identity_suite() {
     "a bootstrap key with the identity",
   );
   vault_login();
-  let kp = CreateKeyProvider {
+  let kp = CreateProvider {
     jwt_path: s(&jwt_file),
     role: s("cicada"),
     ..create_kp("pi-kp", &mock.endpoint())
@@ -504,11 +540,10 @@ pub(super) async fn provider_identity_suite() {
   assert!(kp.encryption_key.is_none());
   assert_eq!(kp.jwt_path.as_deref(), Some(jwt_file.as_str()));
   assert_eq!(mock.seen_at("/v1/auth/kubernetes/login").len(), 2);
-  let stored_kp =
-    async || kp::get_key_provider(&kp.id.0).await.unwrap();
+  let stored_kp = async || kp::get_provider(&kp.id.0).await.unwrap();
   // To a token file and back, to an inline credential under a
   // bootstrap key and back.
-  UpdateKeyProvider {
+  UpdateProvider {
     token_path: s(&vault_token_file),
     ..update_kp(&kp.id)
   }
@@ -521,7 +556,7 @@ pub(super) async fn provider_identity_suite() {
     Some(vault_token_file.as_str())
   );
   assert!(on_file.jwt_path.is_none() && on_file.role.is_none());
-  UpdateKeyProvider {
+  UpdateProvider {
     jwt_path: s(&jwt_file),
     role: s("cicada"),
     ..update_kp(&kp.id)
@@ -535,7 +570,7 @@ pub(super) async fn provider_identity_suite() {
     on_identity.jwt_path.as_deref(),
     Some(jwt_file.as_str())
   );
-  UpdateKeyProvider {
+  UpdateProvider {
     credential: s("hvs.inline"),
     encryption_key: Some(key.clone()),
     ..update_kp(&kp.id)
@@ -549,7 +584,7 @@ pub(super) async fn provider_identity_suite() {
     inline.encryption_key.as_ref().map(|k| k.0.as_str()),
     Some(key.0.as_str())
   );
-  UpdateKeyProvider {
+  UpdateProvider {
     jwt_path: s(&jwt_file),
     role: s("cicada"),
     ..update_kp(&kp.id)
@@ -561,14 +596,14 @@ pub(super) async fn provider_identity_suite() {
   assert!(!back.credential_set && back.encryption_key.is_none());
   assert_eq!(back.jwt_path.as_deref(), Some(jwt_file.as_str()));
   refused(
-    UpdateKeyProvider {
+    UpdateProvider {
       jwt_path: s(""),
       ..update_kp(&kp.id)
     }
     .resolve(&super_admin)
     .await,
     StatusCode::BAD_REQUEST,
-    "leaves the key provider without a credential",
+    "leaves the provider without a credential",
     "clearing the key provider's identity alone",
   );
 
@@ -578,8 +613,8 @@ pub(super) async fn provider_identity_suite() {
   // issuer rule matching it, on the mock).
   mock.add_workload_token("eyJ.pi.token");
   refused(
-    CreateFilesystemProvider {
-      kind: Some(FilesystemProviderKind::Git),
+    CreateProvider {
+      kind: ProviderKind::Git,
       endpoint: String::from("https://github.com"),
       jwt_path: s(&jwt_file),
       ..create_fp("pi-fp", &mock.endpoint())
@@ -591,7 +626,7 @@ pub(super) async fn provider_identity_suite() {
     "a git provider with an identity",
   );
   refused(
-    CreateFilesystemProvider {
+    CreateProvider {
       jwt_path: s(&jwt_file),
       ..create_fp("pi-fp", &mock.endpoint())
     }
@@ -602,7 +637,7 @@ pub(super) async fn provider_identity_suite() {
     "a plain admin's filesystem provider jwt_path",
   );
   refused(
-    CreateFilesystemProvider {
+    CreateProvider {
       jwt_path: s(&jwt_file),
       credential_id: s(MOCK_API_KEY),
       ..create_fp("pi-fp", &mock.endpoint())
@@ -613,7 +648,7 @@ pub(super) async fn provider_identity_suite() {
     "does not apply with 'jwt_path'",
     "an identity with an api key",
   );
-  let fs = CreateFilesystemProvider {
+  let fs = CreateProvider {
     jwt_path: s(&jwt_file),
     ..create_fp("pi-fp", &mock.endpoint())
   }
@@ -628,11 +663,10 @@ pub(super) async fn provider_identity_suite() {
     1,
     "the create probed"
   );
-  let stored_fp =
-    async || fp::get_filesystem_provider(&fs.id.0).await.unwrap();
+  let stored_fp = async || fp::get_provider(&fs.id.0).await.unwrap();
   // To api key auth (verified at the remote), and back to the
   // identity, the api key cleared along.
-  UpdateFilesystemProvider {
+  UpdateProvider {
     credential_id: s(MOCK_API_KEY),
     credential: s(MOCK_API_SECRET),
     encryption_key: Some(key.clone()),
@@ -645,7 +679,7 @@ pub(super) async fn provider_identity_suite() {
   assert!(on_key.credential_set, "{on_key:?}");
   assert!(on_key.jwt_path.is_none(), "{on_key:?}");
   assert_eq!(on_key.credential_id.as_deref(), Some(MOCK_API_KEY));
-  UpdateFilesystemProvider {
+  UpdateProvider {
     jwt_path: s(&jwt_file),
     ..update_fp(&fs.id)
   }
@@ -662,14 +696,14 @@ pub(super) async fn provider_identity_suite() {
     "the switch probed"
   );
   refused(
-    UpdateFilesystemProvider {
+    UpdateProvider {
       jwt_path: s(""),
       ..update_fp(&fs.id)
     }
     .resolve(&super_admin)
     .await,
     StatusCode::BAD_REQUEST,
-    "leaves the Cicada filesystem provider without a credential",
+    "leaves the provider without a credential",
     "clearing the filesystem provider's identity alone",
   );
 }

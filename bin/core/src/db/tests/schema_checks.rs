@@ -6,15 +6,12 @@
 
 use cicada_client::{
   api::write::{
-    CreateFilesystemProvider, CreateKeyProvider, CreateSecretMapping,
-    CreateSecretProvider, UpdateFilesystemProvider,
-    UpdateSecretMapping, UpdateSecretProvider,
+    CreateProvider, CreateSecretMapping, UpdateProvider,
+    UpdateSecretMapping,
   },
   entities::{
-    encryption_key::EncryptionKeyId,
-    filesystem_provider::FilesystemProviderKind,
-    key_provider::KeyProviderKind, secret_mapping::SecretMappingMode,
-    secret_provider::SecretProviderKind,
+    encryption_key::EncryptionKeyId, provider::ProviderKind,
+    secret_mapping::SecretMappingMode,
   },
 };
 use mogh_error::StatusCode;
@@ -23,8 +20,8 @@ use mogh_resolver::Resolve as _;
 use super::*;
 use crate::db::{
   query::{
-    encryption_key as ek, filesystem_provider as fp,
-    key_provider as kp, secret_mapping as sm, secret_provider as sp,
+    encryption_key as ek, provider as fp, provider as kp,
+    provider as sp, secret_mapping as sm,
   },
   sql::{conflict_on_unique_violation, id_uuid, new_id, query_dyn},
 };
@@ -62,10 +59,24 @@ pub(super) async fn schema_checks_suite() {
 
   // 1.1: filesystem provider poll intervals stay within 100 years,
   // so the poller's interval arithmetic stays in range.
-  let refused = CreateFilesystemProvider {
+  let refused = CreateProvider {
+    kms_id: None,
+    auth_endpoint: None,
+    namespace: None,
+    kv_mount: None,
+    auth_mount: None,
+    role: None,
+    certificate: None,
+    certificate_key: None,
+    certificate_path: None,
+    certificate_key_path: None,
+    federation_idp: None,
+    federation_protocol: None,
+    project_id: None,
+    cache_ttl_secs: None,
     credential_id: None,
     name: String::from("sc-fp-poll"),
-    kind: Some(FilesystemProviderKind::Git),
+    kind: ProviderKind::Git,
     endpoint: String::from("https://sc-fp.example.com"),
     poll_interval_secs: Some(fp::MAX_POLL_INTERVAL_SECS + 1),
     credential: None,
@@ -82,10 +93,24 @@ pub(super) async fn schema_checks_suite() {
     "{:#}",
     refused.error
   );
-  let refused = CreateFilesystemProvider {
+  let refused = CreateProvider {
+    kms_id: None,
+    auth_endpoint: None,
+    namespace: None,
+    kv_mount: None,
+    auth_mount: None,
+    role: None,
+    certificate: None,
+    certificate_key: None,
+    certificate_path: None,
+    certificate_key_path: None,
+    federation_idp: None,
+    federation_protocol: None,
+    project_id: None,
+    cache_ttl_secs: None,
     credential_id: None,
     name: String::from("sc-fp-poll"),
-    kind: Some(FilesystemProviderKind::Git),
+    kind: ProviderKind::Git,
     endpoint: String::from("https://sc-fp.example.com"),
     // Would wrap negative through an `as i64` cast.
     poll_interval_secs: Some(u64::MAX),
@@ -98,10 +123,24 @@ pub(super) async fn schema_checks_suite() {
   .await
   .expect_err("u64::MAX is refused");
   assert_eq!(refused.status, StatusCode::BAD_REQUEST);
-  let provider = CreateFilesystemProvider {
+  let provider = CreateProvider {
+    kms_id: None,
+    auth_endpoint: None,
+    namespace: None,
+    kv_mount: None,
+    auth_mount: None,
+    role: None,
+    certificate: None,
+    certificate_key: None,
+    certificate_path: None,
+    certificate_key_path: None,
+    federation_idp: None,
+    federation_protocol: None,
+    project_id: None,
+    cache_ttl_secs: None,
     credential_id: None,
     name: String::from("sc-fp-poll"),
-    kind: Some(FilesystemProviderKind::Git),
+    kind: ProviderKind::Git,
     endpoint: String::from("https://sc-fp.example.com"),
     poll_interval_secs: Some(fp::MAX_POLL_INTERVAL_SECS),
     credential: None,
@@ -113,7 +152,20 @@ pub(super) async fn schema_checks_suite() {
   .await
   .unwrap();
   assert_eq!(provider.poll_interval_secs, fp::MAX_POLL_INTERVAL_SECS);
-  let refused = UpdateFilesystemProvider {
+  let refused = UpdateProvider {
+    auth_endpoint: None,
+    namespace: None,
+    kv_mount: None,
+    auth_mount: None,
+    role: None,
+    certificate: None,
+    certificate_key: None,
+    certificate_path: None,
+    certificate_key_path: None,
+    federation_idp: None,
+    federation_protocol: None,
+    project_id: None,
+    cache_ttl_secs: None,
     credential_id: None,
     id: provider.id.clone(),
     name: None,
@@ -131,27 +183,25 @@ pub(super) async fn schema_checks_suite() {
   assert_eq!(refused.status, StatusCode::BAD_REQUEST);
   // The longest interval keeps the poll query in range, with a
   // sync stamp to subtract from.
-  sqlx::query(
-    "UPDATE filesystem_providers SET last_sync = now() WHERE id = $1",
-  )
-  .bind(id_uuid(&provider.id).unwrap())
-  .execute(crate::db::pool())
-  .await
-  .unwrap();
-  let due = fp::list_filesystem_providers_to_sync().await.unwrap();
+  sqlx::query("UPDATE providers SET last_sync = now() WHERE id = $1")
+    .bind(id_uuid(&provider.id).unwrap())
+    .execute(crate::db::pool())
+    .await
+    .unwrap();
+  let due = fp::list_providers_to_sync().await.unwrap();
   assert!(!due.iter().any(|p| p.id == provider.id));
   refused_check(
-    "UPDATE filesystem_providers SET poll_interval_secs = -1 \
+    "UPDATE providers SET poll_interval_secs = -1 \
     WHERE id = $1",
     id_uuid(&provider.id).unwrap(),
-    "filesystem_providers_poll_interval_range",
+    "providers_poll_interval_range",
   )
   .await;
   refused_check(
-    "UPDATE filesystem_providers \
+    "UPDATE providers \
     SET poll_interval_secs = 3153600001 WHERE id = $1",
     id_uuid(&provider.id).unwrap(),
-    "filesystem_providers_poll_interval_range",
+    "providers_poll_interval_range",
   )
   .await;
 
@@ -166,12 +216,11 @@ pub(super) async fn schema_checks_suite() {
   )
   .await
   .unwrap();
-  let e =
-    sqlx::query("DELETE FROM filesystem_providers WHERE id = $1")
-      .bind(id_uuid(&provider.id).unwrap())
-      .execute(crate::db::pool())
-      .await
-      .expect_err("the sourced filesystem pins its provider");
+  let e = sqlx::query("DELETE FROM providers WHERE id = $1")
+    .bind(id_uuid(&provider.id).unwrap())
+    .execute(crate::db::pool())
+    .await
+    .expect_err("the sourced filesystem pins its provider");
   assert_eq!(
     e.as_database_error().unwrap().code().as_deref(),
     Some("23001")
@@ -180,19 +229,21 @@ pub(super) async fn schema_checks_suite() {
   assert_eq!(status, StatusCode::BAD_REQUEST);
   assert!(message.contains("still referenced"), "{message}");
   purge_fs(&sourced.id).await;
-  fp::delete_filesystem_provider(provider.id.0.clone())
-    .await
-    .unwrap();
-  fp::delete_filesystem_provider(provider.id.0.clone())
-    .await
-    .unwrap();
+  fp::delete_provider(provider.id.0.clone()).await.unwrap();
+  fp::delete_provider(provider.id.0.clone()).await.unwrap();
 
   // 1.2: secret provider cache ttls and mapping positions must fit
   // the BIGINT columns (an `as i64` cast wrapped them negative, and
   // a wrapped position resolved first).
-  let refused = CreateSecretProvider {
+  let refused = CreateProvider {
+    kms_id: None,
+    certificate: None,
+    certificate_key: None,
+    certificate_path: None,
+    certificate_key_path: None,
+    poll_interval_secs: None,
     name: String::from("sc-sp-ttl"),
-    kind: SecretProviderKind::Vault,
+    kind: ProviderKind::Vault,
     endpoint: String::from("https://sc-sp.invalid"),
     auth_endpoint: None,
     credential_id: None,
@@ -219,10 +270,14 @@ pub(super) async fn schema_checks_suite() {
     refused.error
   );
   let secret_provider =
-    sp::create_secret_provider(sp::CreateSecretProviderQuery {
+    sp::create_provider(sp::CreateProviderQuery {
+      kms_id: None,
+      certificate_path: None,
+      certificate_key_path: None,
+      poll_interval_secs: 300,
       id: new_id(),
       name: String::from("sc-sp"),
-      kind: SecretProviderKind::Vault,
+      kind: ProviderKind::Vault,
       endpoint: String::from("https://sc-sp.invalid"),
       auth_endpoint: None,
       credential_id: None,
@@ -241,7 +296,13 @@ pub(super) async fn schema_checks_suite() {
     })
     .await
     .unwrap();
-  let refused = UpdateSecretProvider {
+  let refused = UpdateProvider {
+    certificate: None,
+    certificate_key: None,
+    certificate_path: None,
+    certificate_key_path: None,
+    clear_credential: None,
+    poll_interval_secs: None,
     id: secret_provider.id.clone(),
     name: None,
     endpoint: None,
@@ -265,16 +326,16 @@ pub(super) async fn schema_checks_suite() {
   .expect_err("the update validates too");
   assert_eq!(refused.status, StatusCode::BAD_REQUEST);
   assert_eq!(
-    sp::get_secret_provider(&secret_provider.id.0)
+    sp::get_provider(&secret_provider.id.0)
       .await
       .unwrap()
       .cache_ttl_secs,
     60
   );
   refused_check(
-    "UPDATE secret_providers SET cache_ttl_secs = -1 WHERE id = $1",
+    "UPDATE providers SET cache_ttl_secs = -1 WHERE id = $1",
     id_uuid(&secret_provider.id).unwrap(),
-    "secret_providers_cache_ttl_nonneg",
+    "providers_cache_ttl_nonneg",
   )
   .await;
 
@@ -349,10 +410,14 @@ pub(super) async fn schema_checks_suite() {
   // credential envelope under it.
   let key = disk_key("sc-key").await;
   let key_uuid = id_uuid(&key.id).unwrap();
-  let e = sp::create_secret_provider(sp::CreateSecretProviderQuery {
+  let e = sp::create_provider(sp::CreateProviderQuery {
+    kms_id: None,
+    certificate_path: None,
+    certificate_key_path: None,
+    poll_interval_secs: 300,
     id: new_id(),
     name: String::from("sc-sp-stray-key"),
-    kind: SecretProviderKind::Vault,
+    kind: ProviderKind::Vault,
     endpoint: String::from("https://sc-sp.invalid"),
     auth_endpoint: None,
     credential_id: None,
@@ -375,38 +440,50 @@ pub(super) async fn schema_checks_suite() {
   assert_eq!(e.status, StatusCode::BAD_REQUEST);
   assert!(
     format!("{:#}", e.error)
-      .contains("secret_providers_credential_envelope"),
+      .contains("providers_credential_envelope"),
     "{:#}",
     e.error
   );
-  let e = fp::create_filesystem_provider(
-    fp::CreateFilesystemProviderQuery {
-      credential_id: None,
-      id: new_id(),
-      name: String::from("sc-fp-stray-key"),
-      kind: FilesystemProviderKind::Git,
-      endpoint: String::from("https://sc-fp.example.com"),
-      poll_interval_secs: 0,
-      token_path: None,
-      encryption_key: Some(key_uuid),
-      credential: None,
-      jwt_path: None,
-    },
-  )
+  let e = fp::create_provider(fp::CreateProviderQuery {
+    auth_endpoint: None,
+    kms_id: None,
+    namespace: None,
+    kv_mount: None,
+    auth_mount: None,
+    role: None,
+    federation_idp: None,
+    federation_protocol: None,
+    project_id: None,
+    certificate_path: None,
+    certificate_key_path: None,
+    cache_ttl_secs: 120,
+    credential_id: None,
+    id: new_id(),
+    name: String::from("sc-fp-stray-key"),
+    kind: ProviderKind::Git,
+    endpoint: String::from("https://sc-fp.example.com"),
+    poll_interval_secs: 0,
+    token_path: None,
+    encryption_key: Some(key_uuid),
+    credential: None,
+    jwt_path: None,
+  })
   .await
   .expect_err("a key without a credential envelope is refused");
   let e = conflict_on_unique_violation(e);
   assert_eq!(e.status, StatusCode::BAD_REQUEST);
   assert!(
     format!("{:#}", e.error)
-      .contains("filesystem_providers_credential_envelope"),
+      .contains("providers_credential_envelope"),
     "{:#}",
     e.error
   );
-  let e = kp::create_key_provider(kp::CreateKeyProviderQuery {
+  let e = kp::create_provider(kp::CreateProviderQuery {
+    cache_ttl_secs: 120,
+    poll_interval_secs: 300,
     id: new_id(),
     name: String::from("sc-kp-stray-key"),
-    kind: KeyProviderKind::Vault,
+    kind: ProviderKind::Vault,
     endpoint: String::from("https://sc-kp.invalid"),
     auth_endpoint: None,
     kms_id: None,
@@ -431,14 +508,14 @@ pub(super) async fn schema_checks_suite() {
   assert_eq!(e.status, StatusCode::BAD_REQUEST);
   assert!(
     format!("{:#}", e.error)
-      .contains("key_providers_credential_envelope"),
+      .contains("providers_credential_envelope"),
     "{:#}",
     e.error
   );
-  sp::delete_secret_provider(secret_provider.id.0.clone())
+  sp::delete_provider(secret_provider.id.0.clone())
     .await
     .unwrap();
-  sp::delete_secret_provider(secret_provider.id.0.clone())
+  sp::delete_provider(secret_provider.id.0.clone())
     .await
     .unwrap();
 
@@ -901,21 +978,19 @@ async fn log_target_kinds_and_node_perms() {
   // Exhaustive: a new variant fails to compile here until it is
   // listed (in the array too, and in the CHECK).
   let listed = |kind: LogTargetKind| match kind {
-    Filesystem | Node | Secret | Environment | SecretProvider
-    | SecretMapping | FilesystemProvider | KeyProvider
-    | LoginProvider | TrustedIssuer | EncryptionKey | Checkpoint
-    | Policy | User | Device | OnboardingKey | RecoveryKey
-    | ApiKey | ApiToken | SigningKey => kind,
+    Filesystem | Node | Secret | Environment | Provider
+    | SecretMapping | LoginProvider | TrustedIssuer
+    | EncryptionKey | Checkpoint | Policy | User | Device
+    | OnboardingKey | RecoveryKey | ApiKey | ApiToken
+    | SigningKey => kind,
   };
   let kinds = [
     Filesystem,
     Node,
     Secret,
     Environment,
-    SecretProvider,
+    Provider,
     SecretMapping,
-    FilesystemProvider,
-    KeyProvider,
     LoginProvider,
     TrustedIssuer,
     EncryptionKey,
@@ -1029,7 +1104,7 @@ async fn archived_key_guard_coverage() {
   .fetch_all(crate::db::pool())
   .await
   .unwrap();
-  assert_eq!(references.len(), 11, "{references:?}");
+  assert_eq!(references.len(), 9, "{references:?}");
   let guarded: Vec<(String, String)> = sqlx::query_as(
     "SELECT t.tgrelid::regclass::text, a.attname::text
      FROM pg_trigger t
@@ -1307,10 +1382,14 @@ async fn cicada_checks() {
   use crate::db::query::filesystem::SourceChange;
 
   let secret_provider =
-    sp::create_secret_provider(sp::CreateSecretProviderQuery {
+    sp::create_provider(sp::CreateProviderQuery {
+      kms_id: None,
+      certificate_path: None,
+      certificate_key_path: None,
+      poll_interval_secs: 300,
       id: new_id(),
       name: String::from("sc-sp-cicada"),
-      kind: SecretProviderKind::Cicada,
+      kind: ProviderKind::Cicada,
       endpoint: String::from("https://sc-cicada.example.com"),
       auth_endpoint: None,
       credential_id: Some(String::from("K_sc_cicada_K")),
@@ -1329,17 +1408,29 @@ async fn cicada_checks() {
     })
     .await
     .unwrap();
-  assert_eq!(secret_provider.kind, SecretProviderKind::Cicada);
+  assert_eq!(secret_provider.kind, ProviderKind::Cicada);
   refused_check(
-    "UPDATE secret_providers SET auth_endpoint = \
+    "UPDATE providers SET auth_endpoint = \
     'https://keystone.example.com' WHERE id = $1",
     id_uuid(&secret_provider.id).unwrap(),
-    "secret_providers_cicada_no_auth_endpoint",
+    "providers_kind_extras",
   )
   .await;
 
-  let fp_query = |name: &str, kind: FilesystemProviderKind| {
-    fp::CreateFilesystemProviderQuery {
+  let fp_query =
+    |name: &str, kind: ProviderKind| fp::CreateProviderQuery {
+      auth_endpoint: None,
+      kms_id: None,
+      namespace: None,
+      kv_mount: None,
+      auth_mount: None,
+      role: None,
+      federation_idp: None,
+      federation_protocol: None,
+      project_id: None,
+      certificate_path: None,
+      certificate_key_path: None,
+      cache_ttl_secs: 120,
       credential_id: None,
       id: new_id(),
       name: String::from(name),
@@ -1350,36 +1441,33 @@ async fn cicada_checks() {
       encryption_key: None,
       credential: None,
       jwt_path: None,
-    }
-  };
-  let cicada = fp::create_filesystem_provider(
-    fp::CreateFilesystemProviderQuery {
-      credential_id: Some(String::from("K_sc_cicada_K")),
-      token_path: Some(String::from("/run/secrets/sc-cicada-fp")),
-      ..fp_query("sc-fp-cicada", FilesystemProviderKind::Cicada)
-    },
-  )
+    };
+  let cicada = fp::create_provider(fp::CreateProviderQuery {
+    credential_id: Some(String::from("K_sc_cicada_K")),
+    token_path: Some(String::from("/run/secrets/sc-cicada-fp")),
+    ..fp_query("sc-fp-cicada", ProviderKind::Cicada)
+  })
   .await
   .unwrap();
-  assert_eq!(cicada.kind, FilesystemProviderKind::Cicada);
+  assert_eq!(cicada.kind, ProviderKind::Cicada);
   assert_eq!(cicada.credential_id.as_deref(), Some("K_sc_cicada_K"));
   let cicada_uuid = id_uuid(&cicada.id).unwrap();
   refused_check(
-    "UPDATE filesystem_providers SET token_path = NULL WHERE id = $1",
+    "UPDATE providers SET token_path = NULL WHERE id = $1",
     cicada_uuid,
-    "filesystem_providers_cicada_credential",
+    "providers_credential_required",
   )
   .await;
   // Nor does one become a git provider keeping its credential id.
   refused_check(
-    "UPDATE filesystem_providers SET kind = 'Git' WHERE id = $1",
+    "UPDATE providers SET kind = 'Git' WHERE id = $1",
     cicada_uuid,
-    "filesystem_providers_credential_id_kind",
+    "providers_kind_extras",
   )
   .await;
-  let e = fp::create_filesystem_provider(fp_query(
+  let e = fp::create_provider(fp_query(
     "sc-fp-cicada-bare",
-    FilesystemProviderKind::Cicada,
+    ProviderKind::Cicada,
   ))
   .await
   .expect_err("a Cicada provider holds a credential");
@@ -1387,21 +1475,19 @@ async fn cicada_checks() {
   assert_eq!(e.status, StatusCode::BAD_REQUEST);
   assert!(
     format!("{:#}", e.error)
-      .contains("filesystem_providers_cicada_credential"),
+      .contains("providers_credential_required"),
     "{:#}",
     e.error
   );
-  let git = fp::create_filesystem_provider(fp_query(
-    "sc-fp-git-id",
-    FilesystemProviderKind::Git,
-  ))
-  .await
-  .unwrap();
+  let git =
+    fp::create_provider(fp_query("sc-fp-git-id", ProviderKind::Git))
+      .await
+      .unwrap();
   refused_check(
-    "UPDATE filesystem_providers SET credential_id = 'K_sc_K' \
+    "UPDATE providers SET credential_id = 'K_sc_K' \
     WHERE id = $1",
     id_uuid(&git.id).unwrap(),
-    "filesystem_providers_credential_id_kind",
+    "providers_kind_extras",
   )
   .await;
 
@@ -1418,7 +1504,7 @@ async fn cicada_checks() {
   .await;
   refused_check(
     "UPDATE filesystems SET provider = (SELECT id FROM \
-    filesystem_providers WHERE name = 'sc-fp-cicada'), \
+    providers WHERE name = 'sc-fp-cicada'), \
     repo = 'sc-remote', git_ref = 'main', \
     source_environments = '{app/prod}' WHERE id = $1",
     fs_uuid,
@@ -1474,11 +1560,11 @@ async fn cicada_checks() {
   .await
   .unwrap();
   for _ in 0..2 {
-    sp::delete_secret_provider(secret_provider.id.0.clone())
+    sp::delete_provider(secret_provider.id.0.clone())
       .await
       .unwrap();
     for id in [&cicada.id, &git.id] {
-      fp::delete_filesystem_provider(id.0.clone()).await.unwrap();
+      fp::delete_provider(id.0.clone()).await.unwrap();
     }
   }
   let released = query::filesystem::get_filesystem(fs.id.0.clone())
@@ -1491,7 +1577,9 @@ async fn cicada_checks() {
   // Fields a key provider kind does not use are refused at create,
   // never silently dropped (matching the secret provider api).
   let admin = write_args(super_admin_client("sc-kp-strict").await);
-  let kp_query = |kind: KeyProviderKind| CreateKeyProvider {
+  let kp_query = |kind: ProviderKind| CreateProvider {
+    cache_ttl_secs: None,
+    poll_interval_secs: None,
     name: String::from("sc-kp-strict"),
     kind,
     endpoint: String::from("https://sc-kms.example.com"),
@@ -1516,52 +1604,52 @@ async fn cicada_checks() {
   };
   for (request, field) in [
     (
-      CreateKeyProvider {
+      CreateProvider {
         auth_endpoint: Some(String::from(
           "https://keystone.example.com",
         )),
-        ..kp_query(KeyProviderKind::Vault)
+        ..kp_query(ProviderKind::Vault)
       },
       "auth_endpoint",
     ),
     (
-      CreateKeyProvider {
+      CreateProvider {
         kms_id: Some(String::from("sc-domain")),
-        ..kp_query(KeyProviderKind::Cicada)
+        ..kp_query(ProviderKind::Cicada)
       },
       "kms_id",
     ),
     // An OvhKms client id (a service account login) takes the client
     // secret as the credential: no certificate alongside.
     (
-      CreateKeyProvider {
+      CreateProvider {
         credential_id: Some(String::from("sc-client-id")),
         kms_id: Some(String::from("sc-domain")),
         certificate_path: Some(String::from("/run/secrets/sc-cert")),
-        ..kp_query(KeyProviderKind::OvhKms)
+        ..kp_query(ProviderKind::OvhKms)
       },
       "credential_id",
     ),
     (
-      CreateKeyProvider {
+      CreateProvider {
         jwt_path: Some(String::from("/run/secrets/sc-jwt")),
         token_path: None,
         kms_id: Some(String::from("sc-domain")),
-        ..kp_query(KeyProviderKind::OvhKms)
+        ..kp_query(ProviderKind::OvhKms)
       },
       "jwt_path",
     ),
     (
-      CreateKeyProvider {
+      CreateProvider {
         role: Some(String::from("sc-role")),
-        ..kp_query(KeyProviderKind::Vault)
+        ..kp_query(ProviderKind::Vault)
       },
       "role",
     ),
     (
-      CreateKeyProvider {
+      CreateProvider {
         federation_idp: Some(String::from("sc-idp")),
-        ..kp_query(KeyProviderKind::Vault)
+        ..kp_query(ProviderKind::Vault)
       },
       "federation_idp",
     ),
@@ -1576,12 +1664,12 @@ async fn cicada_checks() {
   }
   // And the matching CHECK keeps hand writes honest.
   refused_check(
-    "INSERT INTO key_providers (id, name, kind, endpoint, kms_id, \
+    "INSERT INTO providers (id, name, kind, endpoint, kms_id, \
     token_path, created_at, updated_at) VALUES ($1, \
     'sc-kp-cicada-extras', 'Cicada', 'https://sc.example.com', \
     'junk', '/run/secrets/sc-kp', now(), now())",
     new_id(),
-    "key_providers_cicada_extras",
+    "providers_kind_extras",
   )
   .await;
 
@@ -1651,7 +1739,7 @@ async fn cicada_checks() {
   .unwrap();
   let provider = new_id();
   sqlx::query(
-    "INSERT INTO key_providers (id, name, kind, endpoint, \
+    "INSERT INTO providers (id, name, kind, endpoint, \
     token_path, created_at, updated_at) VALUES ($1, \
     'sc-cic-chain-prov', 'Cicada', 'https://sc.example.com', \
     '/run/secrets/sc-chain', now(), now())",
@@ -1673,7 +1761,7 @@ async fn cicada_checks() {
   .await
   .unwrap();
   let e = sqlx::query(
-    "UPDATE key_providers SET encryption_key = $2, \
+    "UPDATE providers SET encryption_key = $2, \
     credential_key = 'k', credential_key_nonce = 'n', \
     credential_data = 'd', credential_data_nonce = 'dn', \
     token_path = NULL WHERE id = $1",
@@ -1694,7 +1782,7 @@ async fn cicada_checks() {
     .execute(crate::db::pool())
     .await
     .unwrap();
-  sqlx::query("DELETE FROM key_providers WHERE id = $1")
+  sqlx::query("DELETE FROM providers WHERE id = $1")
     .bind(provider)
     .execute(crate::db::pool())
     .await

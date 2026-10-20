@@ -9,7 +9,7 @@ import {
   modeDescription,
   takesField,
   validateMappingPath,
-} from "@/kinds/secret-provider";
+} from "@/kinds/provider";
 import ResourceSelector from "@/components/resource-selector";
 import { Button, NumberInput, Select, Stack, TextInput } from "@mantine/core";
 import { useForm } from "@mantine/form";
@@ -97,7 +97,7 @@ function CreateSecretMappingForm({
   // labels (Vault KV paths vs Barbican secret names vs remote
   // environments) and the modes on offer.
   const providerRecord = useRead(
-    "GetSecretProvider",
+    "GetProvider",
     { id: provider },
     { enabled: !!provider },
   ).data;
@@ -209,8 +209,10 @@ function CreateSecretMappingForm({
         key={form.key("position")}
       />
       <ResourceSelector
-        type="SecretProvider"
+        type="Provider"
+        serves={Types.ProviderResource.Secrets}
         label="Provider"
+        description="A provider serving secrets: the mapping resolves through it."
         selected={provider || undefined}
         onSelect={(id) => {
           form.setFieldValue("provider", id);

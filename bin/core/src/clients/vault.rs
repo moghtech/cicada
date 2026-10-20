@@ -1,10 +1,7 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use cicada_client::entities::{
-  key_provider::KeyProviderRecord,
-  secret_provider::SecretProviderRecord,
-};
+use cicada_client::entities::provider::ProviderRecord;
 use mogh_encryption::Zeroizing;
 use mogh_error::anyhow::{Context as _, anyhow};
 use secrecy::{ExposeSecret as _, SecretString};
@@ -89,19 +86,8 @@ pub struct VaultSettings<'a> {
 }
 
 impl<'a> VaultSettings<'a> {
-  pub fn of_secret_provider(
-    record: &'a SecretProviderRecord,
-  ) -> VaultSettings<'a> {
-    VaultSettings {
-      namespace: record.namespace.as_deref(),
-      kv_mount: record.kv_mount.as_deref(),
-      auth_mount: record.auth_mount.as_deref(),
-      role: record.role.as_deref(),
-    }
-  }
-
-  pub fn of_key_provider(
-    record: &'a KeyProviderRecord,
+  pub fn of_provider(
+    record: &'a ProviderRecord,
   ) -> VaultSettings<'a> {
     VaultSettings {
       namespace: record.namespace.as_deref(),
@@ -115,7 +101,7 @@ impl<'a> VaultSettings<'a> {
 /// The remote named in transport errors (see [send_request]).
 const VAULT: &str = "Vault endpoint";
 
-/// Where a cached login token was minted: the secret provider id,
+/// Where a cached login token was minted: the provider id,
 /// the (normalized) endpoint it logged in at, the namespace and
 /// auth mount of the login, and the login (the AppRole role id, or
 /// `jwt:` and the JWT login's role). A token is only ever reused by
@@ -137,12 +123,12 @@ struct TokenKey {
 }
 
 /// Login tokens (AppRole, JWT), reused across clients of the same
-/// secret provider, endpoint and login ([TokenKey]) until 90% of
+/// provider, endpoint and login ([TokenKey]) until 90% of
 /// their lease (see [Vault::token]); one without a lease until
 /// Vault rejects it, or [forget_token].
 static LOGIN_TOKENS: TokenCache<TokenKey> = TokenCache::new();
 
-/// Drop every cached login token of the secret provider (any
+/// Drop every cached login token of the provider (any
 /// endpoint / login), so the next call logs in afresh. Call on
 /// provider-level writes (the endpoint / credential may have
 /// changed) and delete.
@@ -151,7 +137,7 @@ pub fn forget_token(provider_id: &str) {
 }
 
 /// Client for the HashiCorp Vault / OpenBao KV version 2 REST
-/// API, used to resolve secret provider values during
+/// API, used to resolve secret mapping values during
 /// interpolation and to store / fetch the master key of Vault
 /// kind encryption keys. Authenticates with a token (from a file
 /// on the Core host, or a stored inline credential), via AppRole
@@ -193,7 +179,7 @@ pub struct Vault {
   /// [Vault::token_cache_key]): acquired once per client.
   token: tokio::sync::OnceCell<SecretString>,
   /// The [LOGIN_TOKENS] slot this client's logins are
-  /// shared through (the secret provider id). None for clients
+  /// shared through (the provider id). None for clients
   /// whose credential may not be the provider's stored one.
   token_cache_key: Option<String>,
 }
@@ -207,7 +193,7 @@ impl Vault {
   /// credential, or the client must be made
   /// [Vault::without_token_reuse].
   pub fn from_provider(
-    record: &SecretProviderRecord,
+    record: &ProviderRecord,
     path: &str,
     credential: ProviderCredential,
   ) -> mogh_error::anyhow::Result<Vault> {
@@ -216,7 +202,7 @@ impl Vault {
       path,
       credential,
       record.credential_id.clone(),
-      VaultSettings::of_secret_provider(record),
+      VaultSettings::of_provider(record),
     )?;
     vault.token_cache_key = Some(record.id.0.clone());
     Ok(vault)
@@ -230,29 +216,9 @@ impl Vault {
     self
   }
 
-  /// For Vault kind key providers: `kv_location` is the key
-  /// secret's location (stored in the encryption key's `key`
-  /// column; empty for pure auth probes), and the AppRole role id
-  /// (if any) is the provider's `credential_id`. The token comes
-  /// from the decrypted inline credential (wrapped by a local
-  /// bootstrap key), or the provider's `token_path` file.
-  pub fn from_key_provider(
-    provider: &KeyProviderRecord,
-    kv_location: &str,
-    credential: Option<crate::clients::KeyCredential>,
-  ) -> mogh_error::anyhow::Result<Vault> {
-    Vault::with_settings(
-      &provider.endpoint,
-      kv_location,
-      crate::clients::key_provider_token(provider, credential)?,
-      provider.credential_id.clone(),
-      VaultSettings::of_key_provider(provider),
-    )
-  }
-
   /// A client with the default [VaultSettings] (the tests'; the
   /// providers' clients take their record's, see
-  /// [Vault::from_provider] / [Vault::from_key_provider]).
+  /// [Vault::from_provider]).
   #[cfg(test)]
   pub fn new(
     endpoint: &str,
@@ -852,7 +818,7 @@ impl Vault {
     self.role_id.clone()
   }
 
-  /// The call token. AppRole clients of a secret provider share
+  /// The call token. AppRole clients of a provider share
   /// one login (cached under the provider id, endpoint and role id
   /// until 90% of its lease has passed); other clients acquire
   /// theirs once.

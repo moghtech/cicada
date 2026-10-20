@@ -52,734 +52,13 @@ type updateCase[M any] struct {
 }
 
 // ---------------------------------------------------------------------------
-// cicada_filesystem_provider
-
-func filesystemProviderValue(credential, key, tokenPath *string) filesystemProviderModel {
-	return filesystemProviderModel{
-		Id:               types.StringValue("fsprov_1"),
-		Name:             types.StringValue("github"),
-		Kind:             types.StringValue("Git"),
-		Endpoint:         types.StringValue("https://github.com"),
-		PollIntervalSecs: types.Int64Value(300),
-		Credential:       types.StringPointerValue(credential),
-		EncryptionKey:    types.StringPointerValue(key),
-		TokenPath:        types.StringPointerValue(tokenPath),
-		CreatedAt:        types.StringValue(testTime),
-		UpdatedAt:        types.StringValue(testTime),
-	}
-}
-
-// cicadaFilesystemProviderValue is a `Cicada` provider: api key auth
-// with credentialId, signing key auth without; the credential inline
-// (under enckey_1) or in tokenPath.
-func cicadaFilesystemProviderValue(credentialId, credential, tokenPath *string) filesystemProviderModel {
-	m := filesystemProviderValue(credential, nil, tokenPath)
-	m.Name = types.StringValue("remote")
-	m.Kind = types.StringValue("Cicada")
-	m.Endpoint = types.StringValue("https://cicada.example.com")
-	m.CredentialId = types.StringPointerValue(credentialId)
-	if credential != nil {
-		m.EncryptionKey = types.StringValue("enckey_1")
-	}
-	return m
-}
-
-// TestFilesystemProviderUpdateBody checks the update sends `endpoint`
-// and the credential fields only when they change: Core syncs every
-// sourced filesystem inline whenever one is sent, so a rename or a new
-// poll interval must not carry them. A new endpoint (or a `Cicada`
-// provider's new `credential_id`) carries the configured credential
-// along (Core refuses it otherwise while one is stored), and nothing
-// extra for a public repository.
-func TestFilesystemProviderUpdateBody(t *testing.T) {
-	token, key := ptr("ghp_1"), ptr("enckey_1")
-	renamed := filesystemProviderValue(token, key, nil)
-	renamed.Name = types.StringValue("github-org")
-	polled := filesystemProviderValue(token, key, nil)
-	polled.PollIntervalSecs = types.Int64Value(60)
-	moved := filesystemProviderValue(token, key, nil)
-	moved.Endpoint = types.StringValue("https://git.example.com")
-	imported := filesystemProviderValue(nil, key, nil)
-	// moveTo is v on the other endpoint.
-	moveTo := func(v filesystemProviderModel) filesystemProviderModel {
-		v.Endpoint = moved.Endpoint
-		return v
-	}
-	cases := []updateCase[filesystemProviderModel]{
-		{"rename", filesystemProviderValue(token, key, nil), renamed, "id,name,poll_interval_secs"},
-		{"poll interval", filesystemProviderValue(token, key, nil), polled, "id,name,poll_interval_secs"},
-		{"endpoint", filesystemProviderValue(token, key, nil), moved, "credential,encryption_key,endpoint,id,name,poll_interval_secs"},
-		{"endpoint and new token", filesystemProviderValue(token, key, nil), moveTo(filesystemProviderValue(ptr("ghp_2"), key, nil)), "credential,encryption_key,endpoint,id,name,poll_interval_secs"},
-		{"endpoint after an import", imported, moved, "credential,encryption_key,endpoint,id,name,poll_interval_secs"},
-		{"endpoint, same file", filesystemProviderValue(nil, nil, ptr("/etc/token")), moveTo(filesystemProviderValue(nil, nil, ptr("/etc/token"))), "endpoint,id,name,poll_interval_secs,token_path"},
-		{"endpoint, token to file", filesystemProviderValue(token, key, nil), moveTo(filesystemProviderValue(nil, nil, ptr("/etc/token"))), "endpoint,id,name,poll_interval_secs,token_path"},
-		{"endpoint, file to token", filesystemProviderValue(nil, nil, ptr("/etc/token")), moved, "credential,encryption_key,endpoint,id,name,poll_interval_secs"},
-		{"endpoint, stays public", filesystemProviderValue(nil, nil, nil), moveTo(filesystemProviderValue(nil, nil, nil)), "endpoint,id,name,poll_interval_secs"},
-		{"endpoint, token dropped", filesystemProviderValue(token, key, nil), moveTo(filesystemProviderValue(nil, nil, nil)), "clear_credential,endpoint,id,name,poll_interval_secs"},
-		{"new token", filesystemProviderValue(token, key, nil), filesystemProviderValue(ptr("ghp_2"), key, nil), "credential,encryption_key,id,name,poll_interval_secs"},
-		// A new key alone leaves the credential out: the stored one
-		// moves (TestProviderCredentialKeyMoves), syncing nothing.
-		{"token to another key", filesystemProviderValue(token, key, nil), filesystemProviderValue(token, ptr("enckey_2"), nil), "id,name,poll_interval_secs"},
-		{"new token under another key", filesystemProviderValue(token, key, nil), filesystemProviderValue(ptr("ghp_2"), ptr("enckey_2"), nil), "credential,encryption_key,id,name,poll_interval_secs"},
-		{"token after an import", imported, filesystemProviderValue(token, key, nil), "credential,encryption_key,id,name,poll_interval_secs"},
-		{"token to file", filesystemProviderValue(token, key, nil), filesystemProviderValue(nil, nil, ptr("/etc/token")), "id,name,poll_interval_secs,token_path"},
-		{"same file", filesystemProviderValue(nil, nil, ptr("/etc/token")), filesystemProviderValue(nil, nil, ptr("/etc/token")), "id,name,poll_interval_secs"},
-		{"other file", filesystemProviderValue(nil, nil, ptr("/etc/token")), filesystemProviderValue(nil, nil, ptr("/etc/token2")), "id,name,poll_interval_secs,token_path"},
-		{"token dropped (public)", filesystemProviderValue(token, key, nil), filesystemProviderValue(nil, nil, nil), "clear_credential,id,name,poll_interval_secs"},
-		{"file dropped (public)", filesystemProviderValue(nil, nil, ptr("/etc/token")), filesystemProviderValue(nil, nil, nil), "clear_credential,id,name,poll_interval_secs"},
-		{"imported token dropped", imported, filesystemProviderValue(nil, nil, nil), "clear_credential,id,name,poll_interval_secs"},
-		{"stays public", filesystemProviderValue(nil, nil, nil), filesystemProviderValue(nil, nil, nil), "id,name,poll_interval_secs"},
-	}
-	// Cicada: a new credential_id (another remote api key, or the
-	// auth mode) carries the configured credential along, like a new
-	// endpoint; the credential is never cleared.
-	keyA, keyB, secretA, secretB := ptr("K_a_K"), ptr("K_b_K"), ptr("S_a_S"), ptr("S_b_S")
-	file := ptr("/etc/cicada/remote")
-	cicadaRenamed := cicadaFilesystemProviderValue(keyA, secretA, nil)
-	cicadaRenamed.Name = types.StringValue("remote-2")
-	cicadaMoved := cicadaFilesystemProviderValue(keyA, nil, file)
-	cicadaMoved.Endpoint = types.StringValue("https://cicada-2.example.com")
-	// identity is a `Cicada` provider on a workload identity: no
-	// credential, the token file at jwtPath.
-	identity := func(jwtPath string) filesystemProviderModel {
-		m := cicadaFilesystemProviderValue(nil, nil, nil)
-		m.JwtPath = types.StringValue(jwtPath)
-		return m
-	}
-	jwt := "/var/run/secrets/kubernetes.io/serviceaccount/token"
-	identityRenamed := identity(jwt)
-	identityRenamed.Name = types.StringValue("remote-2")
-	identityMoved := identity(jwt)
-	identityMoved.Endpoint = cicadaMoved.Endpoint
-	cases = append(cases, []updateCase[filesystemProviderModel]{
-		{"cicada rename", cicadaFilesystemProviderValue(keyA, secretA, nil), cicadaRenamed, "id,name,poll_interval_secs"},
-		{"cicada same file", cicadaFilesystemProviderValue(keyA, nil, file), cicadaFilesystemProviderValue(keyA, nil, file), "id,name,poll_interval_secs"},
-		{"cicada key rotated", cicadaFilesystemProviderValue(keyA, secretA, nil), cicadaFilesystemProviderValue(keyB, secretB, nil), "credential,credential_id,encryption_key,id,name,poll_interval_secs"},
-		{"cicada key id changed, same secret", cicadaFilesystemProviderValue(keyA, secretA, nil), cicadaFilesystemProviderValue(keyB, secretA, nil), "credential,credential_id,encryption_key,id,name,poll_interval_secs"},
-		{"cicada key id changed, same file", cicadaFilesystemProviderValue(keyA, nil, file), cicadaFilesystemProviderValue(keyB, nil, file), "credential_id,id,name,poll_interval_secs,token_path"},
-		{"cicada to signing key, same file", cicadaFilesystemProviderValue(keyA, nil, file), cicadaFilesystemProviderValue(nil, nil, file), "credential_id,id,name,poll_interval_secs,token_path"},
-		{"cicada to api key, same file", cicadaFilesystemProviderValue(nil, nil, file), cicadaFilesystemProviderValue(keyA, nil, file), "credential_id,id,name,poll_interval_secs,token_path"},
-		{"cicada to signing key, inline", cicadaFilesystemProviderValue(keyA, secretA, nil), cicadaFilesystemProviderValue(nil, ptr(testSigningKey), nil), "credential,credential_id,encryption_key,id,name,poll_interval_secs"},
-		{"cicada endpoint, same file", cicadaFilesystemProviderValue(keyA, nil, file), cicadaMoved, "endpoint,id,name,poll_interval_secs,token_path"},
-		{"cicada without a credential", cicadaFilesystemProviderValue(keyA, secretA, nil), cicadaFilesystemProviderValue(keyA, nil, nil), "id,name,poll_interval_secs"},
-		{"cicada file without a credential", cicadaFilesystemProviderValue(keyA, nil, file), cicadaFilesystemProviderValue(keyA, nil, nil), "id,name,poll_interval_secs"},
-		// A workload identity travels like a credential file: when it
-		// changes (its switch off a stored credential or file), with a
-		// new endpoint, and as "" when dropped for a credential (which
-		// travels along).
-		{"cicada identity renamed", identity(jwt), identityRenamed, "id,name,poll_interval_secs"},
-		{"cicada identity, endpoint moved", identity(jwt), identityMoved, "endpoint,id,jwt_path,name,poll_interval_secs"},
-		{"cicada identity, other token file", identity(jwt), identity("/run/spiffe/jwt"), "id,jwt_path,name,poll_interval_secs"},
-		{"cicada api key to identity", cicadaFilesystemProviderValue(keyA, secretA, nil), identity(jwt), "credential_id,id,jwt_path,name,poll_interval_secs"},
-		{"cicada signing key file to identity", cicadaFilesystemProviderValue(nil, nil, file), identity(jwt), "id,jwt_path,name,poll_interval_secs"},
-		{"cicada identity to signing key file", identity(jwt), cicadaFilesystemProviderValue(nil, nil, file), "id,jwt_path,name,poll_interval_secs,token_path"},
-		{"cicada identity to api key, inline", identity(jwt), cicadaFilesystemProviderValue(keyA, secretA, nil), "credential,credential_id,encryption_key,id,jwt_path,name,poll_interval_secs"},
-	}...)
-	for _, c := range cases {
-		body := filesystemProviderUpdateBody(&c.planned, &c.prior)
-		if keys := keysOf(body); keys != c.keys {
-			t.Errorf("%s: body keys %s, want %s (%v)", c.name, keys, c.keys, body)
-		}
-		// A dropped jwt_path goes as "" (Core clears it).
-		if v, sent := body["jwt_path"]; sent && v != c.planned.JwtPath.ValueString() {
-			t.Errorf("%s: jwt_path %v, want the planned one", c.name, v)
-		}
-		// A removed credential_id goes as "" (signing key auth).
-		if v, sent := body["credential_id"]; sent && v != c.planned.CredentialId.ValueString() {
-			t.Errorf("%s: credential_id %v, want the planned one", c.name, v)
-		}
-		// What travels is the configured credential, as planned.
-		if v, sent := body["credential"]; sent && v != c.planned.Credential.ValueString() {
-			t.Errorf("%s: credential %v, want the configured one", c.name, v)
-		}
-		if v, sent := body["encryption_key"]; sent {
-			if got := v.(*string); got == nil || *got != c.planned.EncryptionKey.ValueString() {
-				t.Errorf("%s: encryption_key %v, want the planned one", c.name, got)
-			}
-		}
-		if v, sent := body["token_path"]; sent && v != c.planned.TokenPath.ValueString() {
-			t.Errorf("%s: token_path %v, want the configured one", c.name, v)
-		}
-	}
-
-	// And through Update: the body reaches Core as built.
-	fake, c := newFakeCore(t, map[string]fakeHandler{
-		"/write/UpdateFilesystemProvider": respond(client.FilesystemProvider{
-			Id: "fsprov_1", Name: "github-org", Kind: "Git", Endpoint: "https://github.com",
-			PollIntervalSecs: 300, CredentialSet: true, EncryptionKey: key, CreatedAt: testTime, UpdatedAt: testTime,
-		}),
-	})
-	out, diags := runUpdate(t, &filesystemProviderResource{baseResource{client: c}}, filesystemProviderValue(token, key, nil), renamed)
-	if diags.HasError() {
-		t.Fatal(diags)
-	}
-	if keys := keysOf(fake.sent("/write/UpdateFilesystemProvider")); keys != "id,name,poll_interval_secs" {
-		t.Errorf("rename sent %s", keys)
-	}
-	if out.Name.ValueString() != "github-org" || out.Credential.ValueString() != "ghp_1" {
-		t.Errorf("state: %+v", out)
-	}
-
-	// A Cicada config Core would refuse fails before any request.
-	fake.reset()
-	_, diags = runUpdate(t, &filesystemProviderResource{baseResource{client: c}},
-		cicadaFilesystemProviderValue(keyA, secretA, nil), cicadaFilesystemProviderValue(keyA, nil, nil))
-	if !errorsContain(diags, "Missing Cicada credential") || len(fake.paths()) != 0 {
-		t.Errorf("cicada without a credential: %v, sent %v", diags, fake.paths())
-	}
-}
-
-// ---------------------------------------------------------------------------
-// cicada_secret_provider
-
-func secretProviderValue(kind string, credentialId *string) secretProviderModel {
-	m := secretProviderModel{
-		Id:            types.StringValue("secprov_1"),
-		Name:          types.StringValue("vault"),
-		Kind:          types.StringValue(kind),
-		Endpoint:      types.StringValue("https://vault.example.com"),
-		CredentialId:  types.StringPointerValue(credentialId),
-		Credential:    types.StringValue("token"),
-		EncryptionKey: types.StringValue("enckey_1"),
-		CacheTtlSecs:  types.Int64Value(120),
-		CreatedAt:     types.StringValue(testTime),
-		UpdatedAt:     types.StringValue(testTime),
-	}
-	if kind == "Barbican" {
-		m.AuthEndpoint = types.StringValue("https://keystone.example.com")
-	}
-	return m
-}
-
-// secretProviderFileValue is secretProviderValue on a token file.
-func secretProviderFileValue(tokenPath string) secretProviderModel {
-	m := secretProviderValue("Vault", nil)
-	m.Credential, m.EncryptionKey = types.StringNull(), types.StringNull()
-	m.TokenPath = types.StringValue(tokenPath)
-	return m
-}
-
-// cicadaSecretProviderValue is a `Cicada` provider with an inline
-// credential: api key auth with credentialId, signing key auth
-// without.
-func cicadaSecretProviderValue(credentialId *string, credential string) secretProviderModel {
-	m := secretProviderValue("Cicada", credentialId)
-	m.Name = types.StringValue("remote")
-	m.Endpoint = types.StringValue("https://cicada.example.com")
-	m.Credential = types.StringValue(credential)
-	return m
-}
-
-// cicadaSecretProviderFileValue is a `Cicada` provider reading its
-// credential from a file.
-// withCredential / withEncryptionKey / renamedSecretProvider change
-// one attribute of a secret provider value ("" credential: none in
-// state, as after an import).
-func withCredential(m secretProviderModel, credential string) secretProviderModel {
-	m.Credential = types.StringValue(credential)
-	if credential == "" {
-		m.Credential = types.StringNull()
-	}
-	return m
-}
-
-func withEncryptionKey(m secretProviderModel, key string) secretProviderModel {
-	m.EncryptionKey = types.StringValue(key)
-	return m
-}
-
-func renamedSecretProvider(m secretProviderModel) secretProviderModel {
-	m.Name = types.StringValue(m.Name.ValueString() + "-2")
-	return m
-}
-
-func cicadaSecretProviderFileValue(credentialId *string) secretProviderModel {
-	m := cicadaSecretProviderValue(credentialId, "")
-	m.Credential, m.EncryptionKey = types.StringNull(), types.StringNull()
-	m.TokenPath = types.StringValue("/etc/cicada/remote")
-	return m
-}
-
-// withIdentity puts m on a workload identity: no credential (nor
-// `credential_id`), the token file at jwtPath, with the companions the
-// kind's login takes.
-func withIdentity(m secretProviderModel, jwtPath string) secretProviderModel {
-	m.Credential, m.EncryptionKey, m.TokenPath, m.CredentialId =
-		types.StringNull(), types.StringNull(), types.StringNull(), types.StringNull()
-	m.JwtPath = types.StringValue(jwtPath)
-	switch m.Kind.ValueString() {
-	case "Vault":
-		m.Role = types.StringValue("cicada")
-	case "Barbican":
-		m.FederationIdp, m.ProjectId = types.StringValue("keycloak"), types.StringValue("0b5e7f2e-0000-0000-0000-000000000001")
-	}
-	return m
-}
-
-// TestSecretProviderUpdateBody checks `credential_id` only travels when
-// it changes ("" clears it), `auth_endpoint` only for Barbican, and the
-// credential source — the inline `credential` (with its
-// `encryption_key`), `token_path` or the workload identity `jwt_path`
-// (with its companions) — only when it changes, switches
-// the source (setting or changing a file path takes a super admin), or
-// goes along with a new `endpoint` / Barbican `auth_endpoint` / Cicada
-// `credential_id` as the credential re-entry Core requires for it; a
-// dropped `jwt_path` goes as "" (Core clears it) with the credential
-// the config has instead. An unrelated update (a rename) never re-sends
-// the inline credential, which a `Cicada` provider verifies against the
-// remote.
-func TestSecretProviderUpdateBody(t *testing.T) {
-	fake, c := newFakeCore(t, map[string]fakeHandler{
-		"/write/UpdateSecretProvider": respond(client.SecretProvider{
-			Id: "secprov_1", Name: "vault", Kind: "Vault", Endpoint: "https://vault.example.com",
-			EncryptionKey: ptr("enckey_1"), CacheTtlSecs: 120, CreatedAt: testTime, UpdatedAt: testTime,
-		}),
-		"/write/UpdateSecretProviderEncryptionKey": respond(client.SecretProvider{
-			Id: "secprov_1", Name: "vault", Kind: "Vault", Endpoint: "https://vault.example.com",
-			CredentialSet: true, EncryptionKey: ptr("enckey_2"), CacheTtlSecs: 120, CreatedAt: testTime, UpdatedAt: testTime,
-		}),
-	})
-	r := &secretProviderResource{baseResource{client: c}}
-	moved := func(v secretProviderModel) secretProviderModel {
-		v.Endpoint = types.StringValue("https://vault-2.example.com")
-		return v
-	}
-	barbicanFile := secretProviderValue("Barbican", ptr("app"))
-	barbicanFile.Credential, barbicanFile.EncryptionKey = types.StringNull(), types.StringNull()
-	barbicanFile.TokenPath = types.StringValue("/etc/app-secret")
-	barbicanFileReauth := barbicanFile
-	barbicanFileReauth.AuthEndpoint = types.StringValue("https://keystone-2.example.com")
-	jwt := "/var/run/secrets/kubernetes.io/serviceaccount/token"
-	vaultIdentity := withIdentity(secretProviderValue("Vault", nil), jwt)
-	vaultIdentityRole := vaultIdentity
-	vaultIdentityRole.Role = types.StringValue("cicada-2")
-	barbicanIdentity := withIdentity(secretProviderValue("Barbican", ptr("app")), jwt)
-	barbicanIdentityReauth := barbicanIdentity
-	barbicanIdentityReauth.AuthEndpoint = barbicanFileReauth.AuthEndpoint
-	barbicanIdentityProject := barbicanIdentity
-	barbicanIdentityProject.ProjectId = types.StringValue("0b5e7f2e-0000-0000-0000-000000000002")
-	cicadaIdentity := withIdentity(cicadaSecretProviderValue(nil, ""), jwt)
-	cases := []updateCase[secretProviderModel]{
-		{"endpoint moved, token file", secretProviderFileValue("/etc/vault-token"), moved(secretProviderFileValue("/etc/vault-token")), "cache_ttl_secs,endpoint,id,name,token_path"},
-		{"endpoint moved, inline", secretProviderValue("Vault", nil), moved(secretProviderValue("Vault", nil)), "cache_ttl_secs,credential,encryption_key,endpoint,id,name"},
-		{"endpoint moved, file to inline", secretProviderFileValue("/etc/vault-token"), moved(secretProviderValue("Vault", nil)), "cache_ttl_secs,credential,encryption_key,endpoint,id,name"},
-		{"barbican file", barbicanFile, barbicanFile, "auth_endpoint,cache_ttl_secs,endpoint,id,name"},
-		{"barbican file, endpoint moved", barbicanFile, moved(barbicanFile), "auth_endpoint,cache_ttl_secs,endpoint,id,name,token_path"},
-		{"barbican file, auth endpoint moved", barbicanFile, barbicanFileReauth, "auth_endpoint,cache_ttl_secs,endpoint,id,name,token_path"},
-		{"unchanged approle", secretProviderValue("Vault", ptr("role")), secretProviderValue("Vault", ptr("role")), "cache_ttl_secs,endpoint,id,name"},
-		{"approle dropped", secretProviderValue("Vault", ptr("role")), secretProviderValue("Vault", nil), "cache_ttl_secs,credential_id,endpoint,id,name"},
-		{"barbican", secretProviderValue("Barbican", ptr("app")), secretProviderValue("Barbican", ptr("app")), "auth_endpoint,cache_ttl_secs,endpoint,id,name"},
-		{"new credential", secretProviderValue("Vault", nil), withCredential(secretProviderValue("Vault", nil), "token-2"), "cache_ttl_secs,credential,encryption_key,endpoint,id,name"},
-		// A new key alone sends no UpdateSecretProvider: the stored
-		// credential moves (TestProviderCredentialKeyMoves).
-		{"credential to another key", secretProviderValue("Vault", nil), withEncryptionKey(secretProviderValue("Vault", nil), "enckey_2"), ""},
-		{"new credential under another key", secretProviderValue("Vault", nil), withEncryptionKey(withCredential(secretProviderValue("Vault", nil), "token-2"), "enckey_2"), "cache_ttl_secs,credential,encryption_key,endpoint,id,name"},
-		{"imported (credential never read back)", withCredential(secretProviderValue("Vault", nil), ""), secretProviderValue("Vault", nil), "cache_ttl_secs,credential,encryption_key,endpoint,id,name"},
-		{"cicada renamed, inline", cicadaSecretProviderValue(ptr("K_a_K"), "S_a_S"), renamedSecretProvider(cicadaSecretProviderValue(ptr("K_a_K"), "S_a_S")), "cache_ttl_secs,endpoint,id,name"},
-		{"same token file", secretProviderFileValue("/etc/vault-token"), secretProviderFileValue("/etc/vault-token"), "cache_ttl_secs,endpoint,id,name"},
-		{"other token file", secretProviderFileValue("/etc/vault-token"), secretProviderFileValue("/etc/vault-token2"), "cache_ttl_secs,endpoint,id,name,token_path"},
-		{"inline to file", secretProviderValue("Vault", nil), secretProviderFileValue("/etc/vault-token"), "cache_ttl_secs,endpoint,id,name,token_path"},
-		{"file to inline", secretProviderFileValue("/etc/vault-token"), secretProviderValue("Vault", nil), "cache_ttl_secs,credential,encryption_key,endpoint,id,name"},
-		// Cicada: a new credential_id (another remote api key, or the
-		// auth mode) carries the configured credential along, like a
-		// new endpoint.
-		{"cicada same file", cicadaSecretProviderFileValue(ptr("K_a_K")), cicadaSecretProviderFileValue(ptr("K_a_K")), "cache_ttl_secs,endpoint,id,name"},
-		{"cicada key id changed, same file", cicadaSecretProviderFileValue(ptr("K_a_K")), cicadaSecretProviderFileValue(ptr("K_b_K")), "cache_ttl_secs,credential_id,endpoint,id,name,token_path"},
-		{"cicada to signing key, same file", cicadaSecretProviderFileValue(ptr("K_a_K")), cicadaSecretProviderFileValue(nil), "cache_ttl_secs,credential_id,endpoint,id,name,token_path"},
-		{"cicada to api key, same file", cicadaSecretProviderFileValue(nil), cicadaSecretProviderFileValue(ptr("K_a_K")), "cache_ttl_secs,credential_id,endpoint,id,name,token_path"},
-		{"cicada key rotated, inline", cicadaSecretProviderValue(ptr("K_a_K"), "S_a_S"), cicadaSecretProviderValue(ptr("K_b_K"), "S_b_S"), "cache_ttl_secs,credential,credential_id,encryption_key,endpoint,id,name"},
-		{"cicada to signing key, inline", cicadaSecretProviderValue(ptr("K_a_K"), "S_a_S"), cicadaSecretProviderValue(nil, testSigningKey), "cache_ttl_secs,credential,credential_id,encryption_key,endpoint,id,name"},
-		// A workload identity: `jwt_path` travels like `token_path`
-		// (when it changes, with a new endpoint), its companions when
-		// they change, and the switch off it sends "" with the
-		// credential.
-		{"identity renamed", vaultIdentity, renamedSecretProvider(vaultIdentity), "cache_ttl_secs,endpoint,id,name"},
-		{"identity, endpoint moved", vaultIdentity, moved(vaultIdentity), "cache_ttl_secs,endpoint,id,jwt_path,name"},
-		{"identity, other token file", vaultIdentity, withIdentity(vaultIdentity, "/run/spiffe/jwt"), "cache_ttl_secs,endpoint,id,jwt_path,name"},
-		{"identity, role changed", vaultIdentity, vaultIdentityRole, "cache_ttl_secs,endpoint,id,name,role"},
-		{"inline to identity", secretProviderValue("Vault", nil), vaultIdentity, "cache_ttl_secs,endpoint,id,jwt_path,name,role"},
-		{"approle to identity", secretProviderValue("Vault", ptr("role")), vaultIdentity, "cache_ttl_secs,credential_id,endpoint,id,jwt_path,name,role"},
-		{"file to identity", secretProviderFileValue("/etc/vault-token"), vaultIdentity, "cache_ttl_secs,endpoint,id,jwt_path,name,role"},
-		{"identity to inline", vaultIdentity, secretProviderValue("Vault", nil), "cache_ttl_secs,credential,encryption_key,endpoint,id,jwt_path,name,role"},
-		{"identity to file", vaultIdentity, secretProviderFileValue("/etc/vault-token"), "cache_ttl_secs,endpoint,id,jwt_path,name,role,token_path"},
-		{"barbican identity", barbicanIdentity, barbicanIdentity, "auth_endpoint,cache_ttl_secs,endpoint,id,name"},
-		{"barbican identity, auth endpoint moved", barbicanIdentity, barbicanIdentityReauth, "auth_endpoint,cache_ttl_secs,endpoint,id,jwt_path,name"},
-		{"barbican identity, project changed", barbicanIdentity, barbicanIdentityProject, "auth_endpoint,cache_ttl_secs,endpoint,id,name,project_id"},
-		{"barbican file to identity", barbicanFile, barbicanIdentity, "auth_endpoint,cache_ttl_secs,credential_id,endpoint,federation_idp,id,jwt_path,name,project_id"},
-		{"barbican identity to file", barbicanIdentity, barbicanFile, "auth_endpoint,cache_ttl_secs,credential_id,endpoint,federation_idp,id,jwt_path,name,project_id,token_path"},
-		{"cicada identity renamed", cicadaIdentity, renamedSecretProvider(cicadaIdentity), "cache_ttl_secs,endpoint,id,name"},
-		{"cicada api key to identity", cicadaSecretProviderValue(ptr("K_a_K"), "S_a_S"), cicadaIdentity, "cache_ttl_secs,credential_id,endpoint,id,jwt_path,name"},
-		{"cicada identity to signing key, inline", cicadaIdentity, cicadaSecretProviderValue(nil, testSigningKey), "cache_ttl_secs,credential,encryption_key,endpoint,id,jwt_path,name"},
-		{"cicada identity to api key, file", cicadaIdentity, cicadaSecretProviderFileValue(ptr("K_a_K")), "cache_ttl_secs,credential_id,endpoint,id,jwt_path,name,token_path"},
-	}
-	for _, uc := range cases {
-		fake.reset()
-		_, _ = runUpdate(t, r, uc.prior, uc.planned)
-		body := fake.sent("/write/UpdateSecretProvider")
-		if keys := keysOf(body); keys != uc.keys {
-			t.Errorf("%s: body keys %s, want %s", uc.name, keys, uc.keys)
-		}
-		// A dropped credential_id, jwt_path or companion goes as "".
-		for field, planned := range map[string]types.String{
-			"credential_id": uc.planned.CredentialId, "jwt_path": uc.planned.JwtPath, "role": uc.planned.Role,
-			"federation_idp": uc.planned.FederationIdp, "project_id": uc.planned.ProjectId,
-		} {
-			if v, sent := body[field]; sent && v != planned.ValueString() {
-				t.Errorf("%s: %s %v, want the planned one", uc.name, field, v)
-			}
-		}
-		if uc.name == "approle dropped" && body["credential_id"] != "" {
-			t.Errorf("a dropped credential_id must be sent as \"\": %v", body)
-		}
-		// What travels is the configured credential, as planned.
-		if v, sent := body["credential"]; sent && v != uc.planned.Credential.ValueString() {
-			t.Errorf("%s: credential %v, want the configured one", uc.name, v)
-		}
-		if v, sent := body["token_path"]; sent && v != uc.planned.TokenPath.ValueString() {
-			t.Errorf("%s: token_path %v, want the configured one", uc.name, v)
-		}
-	}
-}
-
-// ---------------------------------------------------------------------------
-// cicada_key_provider
-
-// TestKeyProviderUpdateBody checks the credential source switch: an
-// inline credential sends its parts and the bootstrap key when they
-// change, files send the paths that change (the OvhKms certificate paths
-// only for OvhKms; setting or changing a path takes a super admin, so
-// unchanged ones stay out), a workload identity sends `jwt_path` when
-// it changes (and "" when dropped, with the credential taking its
-// place) and its companions when they change, and all three go along
-// with a new `endpoint` / Barbican or OvhKms `auth_endpoint` / Cicada
-// `credential_id` (the credential re-entry Core requires for those).
-// `endpoint`, `auth_endpoint` and `credential_id` only travel when they
-// change: Core takes any of them on a provider the app key loads
-// through only from a super admin.
-func TestKeyProviderUpdateBody(t *testing.T) {
-	fake, c := newFakeCore(t, map[string]fakeHandler{
-		"/write/UpdateKeyProvider": respond(client.KeyProvider{
-			Id: "keyprov_1", Name: "kms", Kind: "Vault", Endpoint: "https://vault.example.com",
-			CreatedAt: testTime, UpdatedAt: testTime,
-		}),
-		"/write/UpdateKeyProviderEncryptionKey": respond(client.KeyProvider{
-			Id: "keyprov_1", Name: "kms", Kind: "Vault", Endpoint: "https://vault.example.com",
-			CredentialSet: true, EncryptionKey: ptr("enckey_2"), CreatedAt: testTime, UpdatedAt: testTime,
-		}),
-	})
-	r := &keyProviderResource{baseResource{client: c}}
-	inline := keyProviderModel{
-		Id: types.StringValue("keyprov_1"), Name: types.StringValue("kms"), Kind: types.StringValue("Vault"),
-		Endpoint: types.StringValue("https://vault.example.com"), Credential: types.StringValue("token"),
-		EncryptionKey: types.StringValue("enckey_1"), CreatedAt: types.StringValue(testTime), UpdatedAt: types.StringValue(testTime),
-	}
-	renamed := func(v keyProviderModel) keyProviderModel {
-		v.Name = types.StringValue("kms-2")
-		return v
-	}
-	inlineNewToken := inline
-	inlineNewToken.Credential = types.StringValue("token-2")
-	inlineNewKey := inline
-	inlineNewKey.EncryptionKey = types.StringValue("enckey_2")
-	inlineNewTokenNewKey := inlineNewToken
-	inlineNewTokenNewKey.EncryptionKey = inlineNewKey.EncryptionKey
-	// State holds no write-only part after an import.
-	imported := inline
-	imported.Credential = types.StringNull()
-	files := inline
-	files.Credential, files.EncryptionKey = types.StringNull(), types.StringNull()
-	files.TokenPath = types.StringValue("/etc/vault-token")
-	ovh := files
-	ovh.Kind, ovh.KmsId, ovh.CertificatePath = types.StringValue("OvhKms"), types.StringValue("kms"), types.StringValue("/etc/cert.pem")
-	ovh.TokenPath = types.StringNull()
-	ovhInline := inline
-	ovhInline.Kind, ovhInline.KmsId, ovhInline.Certificate = types.StringValue("OvhKms"), types.StringValue("kms"), types.StringValue("-----BEGIN CERTIFICATE-----")
-	ovhNewCertificate := ovhInline
-	ovhNewCertificate.Certificate = types.StringValue("-----BEGIN CERTIFICATE----- 2")
-	approle := inline
-	approle.CredentialId = types.StringValue("role")
-	ovhMoved := ovh
-	ovhMoved.CertificatePath = types.StringValue("/etc/cert-2.pem")
-	// repointed is v on another endpoint.
-	repointed := func(v keyProviderModel) keyProviderModel {
-		v.Endpoint = types.StringValue("https://kms-2.example.com")
-		return v
-	}
-	barbican := files
-	barbican.Kind, barbican.CredentialId = types.StringValue("Barbican"), types.StringValue("app")
-	barbican.AuthEndpoint = types.StringValue("https://keystone.example.com")
-	barbicanReauth := barbican
-	barbicanReauth.AuthEndpoint = types.StringValue("https://keystone-2.example.com")
-	barbicanInline := inline
-	barbicanInline.Kind, barbicanInline.CredentialId = types.StringValue("Barbican"), types.StringValue("app")
-	barbicanInline.AuthEndpoint = barbican.AuthEndpoint
-	barbicanInlineReauth := barbicanInline
-	barbicanInlineReauth.AuthEndpoint = barbicanReauth.AuthEndpoint
-	// A Cicada provider in api key mode, the credential inline or in
-	// a token file; rekeyed / resigned change the remote api key and
-	// the auth mode, which carry the credential along like a new
-	// endpoint.
-	cicadaInline := inline
-	cicadaInline.Kind, cicadaInline.Endpoint = types.StringValue("Cicada"), types.StringValue("https://cicada.example.com")
-	cicadaInline.CredentialId, cicadaInline.Credential = types.StringValue("K_a_K"), types.StringValue("S_a_S")
-	cicadaFiles := cicadaInline
-	cicadaFiles.Credential, cicadaFiles.EncryptionKey = types.StringNull(), types.StringNull()
-	cicadaFiles.TokenPath = types.StringValue("/etc/cicada/remote-secret")
-	rekeyed := func(v keyProviderModel) keyProviderModel {
-		v.CredentialId = types.StringValue("K_b_K")
-		return v
-	}
-	resigned := func(v keyProviderModel) keyProviderModel {
-		v.CredentialId = types.StringNull()
-		return v
-	}
-	// Each kind on a workload identity: no credential (nor
-	// `credential_id`), the token file, and the companions its login
-	// takes.
-	jwt := "/var/run/secrets/kubernetes.io/serviceaccount/token"
-	identity := func(v keyProviderModel) keyProviderModel {
-		v.Credential, v.Certificate, v.EncryptionKey, v.TokenPath, v.CertificatePath, v.CredentialId =
-			types.StringNull(), types.StringNull(), types.StringNull(), types.StringNull(), types.StringNull(), types.StringNull()
-		v.JwtPath = types.StringValue(jwt)
-		switch v.Kind.ValueString() {
-		case "Vault":
-			v.Role = types.StringValue("cicada")
-		case "Barbican":
-			v.FederationIdp, v.ProjectId = types.StringValue("keycloak"), types.StringValue("0b5e7f2e-0000-0000-0000-000000000001")
-		}
-		return v
-	}
-	vaultIdentity, barbicanIdentity, cicadaIdentity := identity(inline), identity(barbican), identity(cicadaFiles)
-	vaultIdentityMoved := vaultIdentity
-	vaultIdentityMoved.JwtPath = types.StringValue("/run/spiffe/jwt")
-	vaultIdentityRole := vaultIdentity
-	vaultIdentityRole.Role = types.StringValue("cicada-2")
-	vaultIdentityMount := vaultIdentity
-	vaultIdentityMount.AuthMount = types.StringValue("auth/jwt")
-	barbicanIdentityReauth := barbicanIdentity
-	barbicanIdentityReauth.AuthEndpoint = barbicanReauth.AuthEndpoint
-	barbicanIdentityProtocol := barbicanIdentity
-	barbicanIdentityProtocol.FederationProtocol = types.StringValue("oidc")
-	// An OvhKms service account: `credential_id` is the client id, the
-	// inline token its secret; `auth_endpoint` its token endpoint.
-	ovhToken := inline
-	ovhToken.Kind, ovhToken.KmsId = types.StringValue("OvhKms"), types.StringValue("kms")
-	ovhAccount := ovhToken
-	ovhAccount.CredentialId = types.StringValue("client-id")
-	ovhAccountCa := ovhAccount
-	ovhAccountCa.AuthEndpoint = types.StringValue("https://ca.ovh.com/auth/oauth2/token")
-	inlineParts := "certificate,certificate_key,credential,encryption_key"
-	cases := []updateCase[keyProviderModel]{
-		// Nothing but the name changes: nothing else travels.
-		{"inline", inline, inline, "id,name"},
-		{"inline renamed", inline, renamed(inline), "id,name"},
-		{"files renamed", files, renamed(files), "id,name"},
-		{"ovh files", ovh, ovh, "id,name"},
-		{"ovh inline renamed", ovhInline, renamed(ovhInline), "id,name"},
-		{"approle renamed", approle, renamed(approle), "id,name"},
-		{"barbican files", barbican, barbican, "id,name"},
-		{"barbican inline renamed", barbicanInline, renamed(barbicanInline), "id,name"},
-		// The inline credential travels whole when it changes.
-		{"inline, new token", inline, inlineNewToken, inlineParts + ",id,name"},
-		// A new bootstrap key alone sends no UpdateKeyProvider: the
-		// stored credential moves (TestProviderCredentialKeyMoves).
-		{"inline, other bootstrap key", inline, inlineNewKey, ""},
-		{"inline, new token under another bootstrap key", inline, inlineNewTokenNewKey, inlineParts + ",id,name"},
-		{"inline after an import", imported, inline, inlineParts + ",id,name"},
-		{"ovh inline, new certificate", ovhInline, ovhNewCertificate, inlineParts + ",id,name"},
-		{"inline to files", inline, files, "id,name,token_path"},
-		{"files to inline", files, inline, inlineParts + ",id,name"},
-		{"ovh certificate moved", ovh, ovhMoved, "certificate_path,id,name"},
-		{"approle added", inline, approle, "credential_id,id,name"},
-		// A new endpoint carries the configured credential along, the
-		// unchanged paths included (Core refuses it otherwise).
-		{"inline, endpoint moved", inline, repointed(inline), inlineParts + ",endpoint,id,name"},
-		{"files, endpoint moved", files, repointed(files), "endpoint,id,name,token_path"},
-		{"files, endpoint moved and renamed", files, repointed(renamed(files)), "endpoint,id,name,token_path"},
-		{"ovh files, endpoint moved", ovh, repointed(ovh), "certificate_key_path,certificate_path,endpoint,id,name,token_path"},
-		{"barbican files, endpoint moved", barbican, repointed(barbican), "endpoint,id,name,token_path"},
-		{"barbican files, auth endpoint moved", barbican, barbicanReauth, "auth_endpoint,id,name,token_path"},
-		{"barbican inline, auth endpoint moved", barbicanInline, barbicanInlineReauth, "auth_endpoint," + inlineParts + ",id,name"},
-		// Cicada: nothing but the name changes, nothing else travels;
-		// a new `credential_id` (another remote api key, or the auth
-		// mode) carries the configured credential along, like a new
-		// endpoint.
-		{"cicada inline renamed", cicadaInline, renamed(cicadaInline), "id,name"},
-		{"cicada files renamed", cicadaFiles, renamed(cicadaFiles), "id,name"},
-		{"cicada inline, endpoint moved", cicadaInline, repointed(cicadaInline), inlineParts + ",endpoint,id,name"},
-		{"cicada files, endpoint moved", cicadaFiles, repointed(cicadaFiles), "endpoint,id,name,token_path"},
-		{"cicada key rotated, inline", cicadaInline, rekeyed(cicadaInline), "certificate,certificate_key,credential,credential_id,encryption_key,id,name"},
-		{"cicada key rotated, files", cicadaFiles, rekeyed(cicadaFiles), "credential_id,id,name,token_path"},
-		{"cicada to signing key, files", cicadaFiles, resigned(cicadaFiles), "credential_id,id,name,token_path"},
-		{"cicada to api key, files", resigned(cicadaFiles), cicadaFiles, "credential_id,id,name,token_path"},
-		// A workload identity: nothing but the name changes, nothing
-		// else travels; `jwt_path` goes with a new endpoint (the
-		// re-entry), when it changes, and as "" when dropped, with the
-		// credential taking its place; the companions when they change.
-		{"vault identity renamed", vaultIdentity, renamed(vaultIdentity), "id,name"},
-		{"vault identity, endpoint moved", vaultIdentity, repointed(vaultIdentity), "endpoint,id,jwt_path,name"},
-		{"vault identity, other token file", vaultIdentity, vaultIdentityMoved, "id,jwt_path,name"},
-		{"vault identity, role changed", vaultIdentity, vaultIdentityRole, "id,name,role"},
-		{"vault identity, auth mount set", vaultIdentity, vaultIdentityMount, "auth_mount,id,name"},
-		{"inline to vault identity", inline, vaultIdentity, "id,jwt_path,name,role"},
-		{"approle to vault identity", approle, vaultIdentity, "credential_id,id,jwt_path,name,role"},
-		{"files to vault identity", files, vaultIdentity, "id,jwt_path,name,role"},
-		{"vault identity to inline", vaultIdentity, inline, inlineParts + ",id,jwt_path,name,role"},
-		{"vault identity to files", vaultIdentity, files, "id,jwt_path,name,role,token_path"},
-		{"barbican identity renamed", barbicanIdentity, renamed(barbicanIdentity), "id,name"},
-		{"barbican identity, auth endpoint moved", barbicanIdentity, barbicanIdentityReauth, "auth_endpoint,id,jwt_path,name"},
-		{"barbican identity, protocol set", barbicanIdentity, barbicanIdentityProtocol, "federation_protocol,id,name"},
-		{"barbican files to identity", barbican, barbicanIdentity, "credential_id,federation_idp,id,jwt_path,name,project_id"},
-		{"barbican identity to files", barbicanIdentity, barbican, "credential_id,federation_idp,id,jwt_path,name,project_id,token_path"},
-		{"cicada identity renamed", cicadaIdentity, renamed(cicadaIdentity), "id,name"},
-		{"cicada identity, endpoint moved", cicadaIdentity, repointed(cicadaIdentity), "endpoint,id,jwt_path,name"},
-		{"cicada api key files to identity", cicadaFiles, cicadaIdentity, "credential_id,id,jwt_path,name"},
-		{"cicada identity to api key, inline", cicadaIdentity, cicadaInline, "certificate,certificate_key,credential,credential_id,encryption_key,id,jwt_path,name"},
-		// An OvhKms service account: the client id travels when it
-		// changes (no re-entry), the token endpoint too, and a new one
-		// moves where the client secret goes, so the credential goes
-		// along; a dropped token endpoint goes as "".
-		{"ovh service account renamed", ovhAccount, renamed(ovhAccount), "id,name"},
-		{"ovh token to service account", ovhToken, ovhAccount, "credential_id,id,name"},
-		{"ovh service account to token", ovhAccount, ovhToken, "credential_id,id,name"},
-		{"ovh service account, token endpoint set", ovhAccount, ovhAccountCa, "auth_endpoint," + inlineParts + ",id,name"},
-		{"ovh service account, token endpoint dropped", ovhAccountCa, ovhAccount, "auth_endpoint," + inlineParts + ",id,name"},
-		{"ovh service account, endpoint moved", ovhAccountCa, repointed(ovhAccountCa), inlineParts + ",endpoint,id,name"},
-	}
-	for _, uc := range cases {
-		fake.reset()
-		_, _ = runUpdate(t, r, uc.prior, uc.planned)
-		body := fake.sent("/write/UpdateKeyProvider")
-		if keys := keysOf(body); keys != uc.keys {
-			t.Errorf("%s: body keys %s, want %s", uc.name, keys, uc.keys)
-		}
-		// What travels is the planned value ("" for a dropped one).
-		for field, planned := range map[string]types.String{
-			"endpoint": uc.planned.Endpoint, "auth_endpoint": uc.planned.AuthEndpoint, "encryption_key": uc.planned.EncryptionKey,
-			"credential_id": uc.planned.CredentialId, "jwt_path": uc.planned.JwtPath, "role": uc.planned.Role,
-			"federation_idp": uc.planned.FederationIdp, "federation_protocol": uc.planned.FederationProtocol,
-			"project_id": uc.planned.ProjectId,
-		} {
-			if v, sent := body[field]; sent && v != planned.ValueString() {
-				t.Errorf("%s: %s %v, want the planned one", uc.name, field, v)
-			}
-		}
-		if v, sent := body["credential"]; sent && v != uc.planned.Credential.ValueString() {
-			t.Errorf("%s: credential %v, want the configured one", uc.name, v)
-		}
-	}
-}
-
-// TestKeyProviderRenameNeedsNoSuperAdmin runs updates against a Core
-// that refuses (403) any connection or credential field on the
-// provider, as it does for a plain admin on one encryption keys live
-// on (the field changing; any sent inline part counts) or one the app
-// key loads through (the field sent at all): a rename of every kind
-// and credential source goes through, and so does a new bootstrap key
-// for an inline credential (moved by UpdateKeyProviderEncryptionKey,
-// which any admin may send on a provider keys live on), while a new
-// endpoint is refused.
-func TestKeyProviderRenameNeedsNoSuperAdmin(t *testing.T) {
-	guarded := []string{
-		"endpoint", "auth_endpoint", "credential_id", "credential", "certificate", "certificate_key",
-		"encryption_key", "token_path", "certificate_path", "certificate_key_path",
-		"jwt_path", "role", "federation_idp", "federation_protocol", "project_id",
-	}
-	_, c := newFakeCore(t, map[string]fakeHandler{
-		"/write/UpdateKeyProvider": func(params map[string]any) (int, any) {
-			for _, field := range guarded {
-				// Null deserializes as absent.
-				if v, sent := params[field]; sent && v != nil {
-					return http.StatusForbidden, map[string]any{"error": "Only a super admin can change the endpoint, credential or credential files of key provider 'okms': encryption keys live on it"}
-				}
-			}
-			return http.StatusOK, client.KeyProvider{
-				Id: "keyprov_1", Name: params["name"].(string), Kind: "Vault", Endpoint: "https://vault.example.com",
-				CreatedAt: testTime, UpdatedAt: testTime,
-			}
-		},
-		"/write/UpdateKeyProviderEncryptionKey": func(params map[string]any) (int, any) {
-			key := params["encryption_key"].(string)
-			return http.StatusOK, client.KeyProvider{
-				Id: "keyprov_1", Name: "renamed", Kind: "Vault", Endpoint: "https://vault.example.com",
-				CredentialSet: true, EncryptionKey: &key, CreatedAt: testTime, UpdatedAt: testTime,
-			}
-		},
-	})
-	r := &keyProviderResource{baseResource{client: c}}
-	token, cert := ptr("token"), ptr("-----BEGIN CERTIFICATE-----")
-	barbican := keyProviderModel{
-		Id: types.StringValue("keyprov_1"), Name: types.StringValue("okms"), Kind: types.StringValue("Barbican"),
-		Endpoint: types.StringValue("https://keymanager.example.com"), AuthEndpoint: types.StringValue("https://keystone.example.com"),
-		CredentialId: types.StringValue("app"), Credential: types.StringValue("secret"), EncryptionKey: types.StringValue("enckey_1"),
-		CreatedAt: types.StringValue(testTime), UpdatedAt: types.StringValue(testTime),
-	}
-	barbicanFiles := barbican
-	barbicanFiles.Credential, barbicanFiles.EncryptionKey = types.StringNull(), types.StringNull()
-	barbicanFiles.TokenPath = types.StringValue("/etc/app-secret")
-	cicada := keyProviderModel{
-		Id: types.StringValue("keyprov_1"), Name: types.StringValue("remote"), Kind: types.StringValue("Cicada"),
-		Endpoint: types.StringValue("https://cicada.example.com"), CredentialId: types.StringValue("K_a_K"),
-		Credential: types.StringValue("S_a_S"), EncryptionKey: types.StringValue("enckey_1"),
-		CreatedAt: types.StringValue(testTime), UpdatedAt: types.StringValue(testTime),
-	}
-	cicadaFiles := cicada
-	cicadaFiles.Credential, cicadaFiles.EncryptionKey = types.StringNull(), types.StringNull()
-	cicadaFiles.TokenPath = types.StringValue("/etc/cicada/remote-secret")
-	jwt := types.StringValue("/var/run/secrets/kubernetes.io/serviceaccount/token")
-	vaultIdentity := keyProviderModel{
-		Id: types.StringValue("keyprov_1"), Name: types.StringValue("kms"), Kind: types.StringValue("Vault"),
-		Endpoint: types.StringValue("https://vault.example.com"), JwtPath: jwt, Role: types.StringValue("cicada"),
-		CreatedAt: types.StringValue(testTime), UpdatedAt: types.StringValue(testTime),
-	}
-	barbicanIdentity := barbicanFiles
-	barbicanIdentity.TokenPath, barbicanIdentity.CredentialId, barbicanIdentity.JwtPath = types.StringNull(), types.StringNull(), jwt
-	barbicanIdentity.FederationIdp, barbicanIdentity.ProjectId = types.StringValue("keycloak"), types.StringValue("proj")
-	cicadaIdentity := cicadaFiles
-	cicadaIdentity.TokenPath, cicadaIdentity.CredentialId, cicadaIdentity.JwtPath = types.StringNull(), types.StringNull(), jwt
-	ovhAccount := keyProviderValue(token, nil, nil, nil, nil)
-	ovhAccount.CredentialId = types.StringValue("client-id")
-	for name, prior := range map[string]keyProviderModel{
-		"ovh inline token":          keyProviderValue(token, nil, nil, nil, nil),
-		"ovh inline token and cert": keyProviderValue(token, cert, nil, nil, nil),
-		"ovh files":                 keyProviderValue(nil, nil, ptr("/run/okms-token"), ptr("/run/okms.pem"), ptr("/run/okms.key")),
-		"ovh service account":       ovhAccount,
-		"barbican inline":           barbican,
-		"barbican files":            barbicanFiles,
-		"barbican identity":         barbicanIdentity,
-		"cicada inline":             cicada,
-		"cicada files":              cicadaFiles,
-		"cicada identity":           cicadaIdentity,
-		"vault identity":            vaultIdentity,
-	} {
-		planned := prior
-		planned.Name = types.StringValue("renamed")
-		if _, diags := runUpdate(t, r, prior, planned); diags.HasError() {
-			t.Errorf("%s: rename refused: %v", name, diags)
-		}
-		if !prior.EncryptionKey.IsNull() {
-			rekeyed := prior
-			rekeyed.EncryptionKey = types.StringValue("enckey_2")
-			if out, diags := runUpdate(t, r, prior, rekeyed); diags.HasError() || out.EncryptionKey != rekeyed.EncryptionKey {
-				t.Errorf("%s: a new bootstrap key refused: %v (state %v)", name, diags, out.EncryptionKey)
-			}
-		}
-		moved := planned
-		moved.Endpoint = types.StringValue("https://kms-2.example.com")
-		if _, diags := runUpdate(t, r, prior, moved); !diags.HasError() {
-			t.Errorf("%s: a new endpoint went through the guard", name)
-		}
-	}
-}
-
-// ---------------------------------------------------------------------------
 // cicada_secret_mapping
 
 func secretMappingValue() secretMappingModel {
 	return secretMappingModel{
 		Id: types.StringValue("secmap_1"), Name: types.StringValue("vault"),
 		Environment: types.StringValue("env_1"), EnvironmentName: types.StringValue("app"),
-		SecretProvider: types.StringValue("secprov_1"), Position: types.Int64Value(0),
+		ProviderId: types.StringValue("prov_1"), Position: types.Int64Value(0),
 		Mode: types.StringValue("Path"), Path: types.StringValue("secret/app"), Field: types.StringValue("password"),
 		CreatedAt: types.StringValue(testTime), UpdatedAt: types.StringValue(testTime),
 	}
@@ -792,7 +71,7 @@ func TestSecretMappingUpdateSendsOnlyChanges(t *testing.T) {
 	fake, c := newFakeCore(t, map[string]fakeHandler{
 		"/write/UpdateSecretMapping": respond(client.SecretMapping{
 			Id: "secmap_1", Name: "vault", Environment: "env_2", EnvironmentName: "app/prod",
-			Provider: "secprov_1", Mode: "Path", Path: "secret/app", CreatedAt: testTime, UpdatedAt: testTime,
+			Provider: "prov_1", Mode: "Path", Path: "secret/app", CreatedAt: testTime, UpdatedAt: testTime,
 		}),
 	})
 	r := &secretMappingResource{baseResource{client: c}}
@@ -823,7 +102,7 @@ func cicadaMappingValue(path string) secretMappingModel {
 func storedMapping(path string) client.SecretMapping {
 	return client.SecretMapping{
 		Id: "secmap_1", Name: "vault", Environment: "env_1", EnvironmentName: "app",
-		Provider: "secprov_1", Mode: "Map", Path: path, CreatedAt: testTime, UpdatedAt: testTime,
+		Provider: "prov_1", Mode: "Map", Path: path, CreatedAt: testTime, UpdatedAt: testTime,
 	}
 }
 
@@ -931,7 +210,7 @@ func TestSecretMappingMoveResendsSlashedPath(t *testing.T) {
 		{"/app/prod", "id,path,provider"},
 	} {
 		prior, moved := cicadaMappingValue(tc.path), cicadaMappingValue(tc.path)
-		moved.SecretProvider = types.StringValue("secprov_2")
+		moved.ProviderId = types.StringValue("prov_2")
 		if _, diags := runUpdate(t, r, prior, moved); diags.HasError() {
 			t.Fatal(diags)
 		}
@@ -950,7 +229,7 @@ func filesystemValue() filesystemModel {
 		Id: types.StringValue("fs_1"), Name: types.StringValue("app"),
 		Checkpointing: types.StringValue("Enabled"), Interpolation: types.StringValue("Brackets"),
 		EncryptionKey: types.StringValue("enckey_1"), UnrotatedNodes: types.Int64Value(0),
-		FilesystemProvider: types.StringValue("fsprov_1"), Repo: types.StringValue("org/configs"),
+		ProviderId: types.StringValue("prov_1"), Repo: types.StringValue("org/configs"),
 		Link: types.StringValue("https://github.com/org/configs"), Subpath: types.StringValue(""),
 		CreatedAt: types.StringValue(testTime), UpdatedAt: types.StringValue(testTime),
 	}
@@ -974,7 +253,7 @@ func TestFilesystemUpdateBody(t *testing.T) {
 	branch := filesystemValue()
 	branch.GitRef = types.StringValue("main")
 	released := filesystemValue()
-	released.FilesystemProvider, released.Repo = types.StringNull(), types.StringNull()
+	released.ProviderId, released.Repo = types.StringNull(), types.StringNull()
 	raw := filesystemValue()
 	raw.SourceEnvironments = mustList(t)
 	rendered := filesystemValue()
@@ -983,7 +262,7 @@ func TestFilesystemUpdateBody(t *testing.T) {
 	reordered.SourceEnvironments = mustList(t, "app/prod", "env_1")
 	// moved is m on another provider, the other fields kept.
 	moved := func(m filesystemModel) filesystemModel {
-		m.FilesystemProvider = types.StringValue("fsprov_2")
+		m.ProviderId = types.StringValue("prov_2")
 		return m
 	}
 	cases := []updateCase[filesystemModel]{
@@ -1031,7 +310,7 @@ func TestFilesystemUpdateBody(t *testing.T) {
 func TestFilesystemCreateSourceEnvironments(t *testing.T) {
 	stored := client.Filesystem{
 		Id: "fs_1", Name: "app", Checkpointing: "Enabled", Interpolation: "Brackets",
-		EncryptionKey: ptr("enckey_1"), Provider: ptr("fsprov_1"), Repo: ptr("fs_remote"),
+		EncryptionKey: ptr("enckey_1"), Provider: ptr("prov_1"), Repo: ptr("fs_remote"),
 		CreatedAt: testTime, UpdatedAt: testTime,
 	}
 	fake, c := newFakeCore(t, map[string]fakeHandler{
@@ -1264,12 +543,12 @@ func TestEncryptionKeyUpdateBody(t *testing.T) {
 	diskPathRemoved := disk
 	diskPathRemoved.Path = types.StringNull()
 	external := encryptionKeyValue("External")
-	external.KeyProvider = types.StringValue("keyprov_1")
+	external.ProviderId = types.StringValue("prov_1")
 	external.Path = types.StringValue("secret/cicada/key")
 	externalProviderDropped := external
-	externalProviderDropped.KeyProvider = types.StringNull()
+	externalProviderDropped.ProviderId = types.StringNull()
 	databaseOnProvider := encryptionKeyValue("Database")
-	databaseOnProvider.KeyProvider = types.StringValue("keyprov_1")
+	databaseOnProvider.ProviderId = types.StringValue("prov_1")
 	appKey := encryptionKeyValue("Database")
 	appKey.App = types.BoolValue(true)
 	renamedAppKey := appKey

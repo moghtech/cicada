@@ -9,7 +9,7 @@
 //!   reverted to the re-wrapped old contents;
 //! - a restore whose archived descendant is purged in between is a
 //!   409 (retry), not a 500;
-//! - UpdateKeyProvider switching to credential files clears the
+//! - UpdateProvider switching to credential files clears the
 //!   inline credential on the locked row, also one stored after its
 //!   early read.
 
@@ -17,8 +17,8 @@ use cicada_client::{
   api::write::*,
   entities::{
     EncryptedData, checkpoint::CheckpointTarget,
-    encryption_key::EncryptionKeyId, key_provider::KeyProviderKind,
-    node::NodeKind,
+    encryption_key::EncryptionKeyId, node::NodeKind,
+    provider::ProviderKind,
   },
 };
 use mogh_error::StatusCode;
@@ -28,7 +28,7 @@ use super::*;
 use crate::{
   db::{
     pool,
-    query::key_provider as kp,
+    query::provider as kp,
     sql::{encrypted_data_update, id_uuid, new_id},
   },
   encryption::{encrypt_data, rotate_encryption_key},
@@ -307,33 +307,34 @@ pub(super) async fn rewrap_races_suite() {
       .unwrap();
   assert_eq!(restored.len(), 1);
 
-  // ==== UpdateKeyProvider: the file switch clears on the lock ====
+  // ==== UpdateProvider: the file switch clears on the lock ====
 
-  let provider =
-    kp::create_key_provider(kp::CreateKeyProviderQuery {
-      id: new_id(),
-      name: String::from("rr-kp"),
-      kind: KeyProviderKind::Vault,
-      endpoint: String::from("https://rr-kp-1.invalid"),
-      auth_endpoint: None,
-      kms_id: None,
-      credential_id: None,
-      token_path: Some(String::from("/run/secrets/rr-kp-1")),
-      certificate_path: None,
-      certificate_key_path: None,
-      encryption_key: None,
-      credential: None,
-      namespace: None,
-      kv_mount: None,
-      auth_mount: None,
-      role: None,
-      federation_idp: None,
-      federation_protocol: None,
-      project_id: None,
-      jwt_path: None,
-    })
-    .await
-    .unwrap();
+  let provider = kp::create_provider(kp::CreateProviderQuery {
+    cache_ttl_secs: 120,
+    poll_interval_secs: 300,
+    id: new_id(),
+    name: String::from("rr-kp"),
+    kind: ProviderKind::Vault,
+    endpoint: String::from("https://rr-kp-1.invalid"),
+    auth_endpoint: None,
+    kms_id: None,
+    credential_id: None,
+    token_path: Some(String::from("/run/secrets/rr-kp-1")),
+    certificate_path: None,
+    certificate_key_path: None,
+    encryption_key: None,
+    credential: None,
+    namespace: None,
+    kv_mount: None,
+    auth_mount: None,
+    role: None,
+    federation_idp: None,
+    federation_protocol: None,
+    project_id: None,
+    jwt_path: None,
+  })
+  .await
+  .unwrap();
   let provider_uuid = id_uuid(&provider.id).unwrap();
   // A plain admin's inline credential (entered for the endpoint it
   // saw) commits while a super admin's move onto new files waits:
@@ -341,7 +342,7 @@ pub(super) async fn rewrap_races_suite() {
   let mut holder = pool().begin().await.unwrap();
   let inline = encrypted_data("rr-kp-inline");
   sqlx::query(
-    "UPDATE key_providers SET token_path = NULL, encryption_key = $2, \
+    "UPDATE providers SET token_path = NULL, encryption_key = $2, \
     credential_key = $3, credential_key_nonce = $4, \
     credential_data = $5, credential_data_nonce = $6 WHERE id = $1",
   )
@@ -356,7 +357,10 @@ pub(super) async fn rewrap_races_suite() {
   .unwrap();
   let task = {
     let args = write_args(super_admin.clone());
-    let update = UpdateKeyProvider {
+    let update = UpdateProvider {
+      clear_credential: None,
+      cache_ttl_secs: None,
+      poll_interval_secs: None,
       id: provider.id.clone(),
       name: None,
       endpoint: Some(String::from("https://rr-kp-2.invalid")),
@@ -392,7 +396,7 @@ pub(super) async fn rewrap_races_suite() {
   // never reaches the new one, and the files decide.
   assert!(!updated.credential_set);
   assert!(
-    kp::get_key_provider_credential(&provider.id)
+    kp::get_provider_credential(&provider.id)
       .await
       .unwrap()
       .is_none()
@@ -403,9 +407,7 @@ pub(super) async fn rewrap_races_suite() {
 
   // ==== CLEANUP ====
   for _ in 0..2 {
-    kp::delete_key_provider(provider.id.0.clone())
-      .await
-      .unwrap();
+    kp::delete_provider(provider.id.0.clone()).await.unwrap();
   }
   purge_fs(&fs.id).await;
   purge_fs(&tree.id).await;
@@ -427,49 +429,52 @@ async fn provider_credential_moves(
   other: &EncryptionKeyId,
 ) {
   use cicada_client::entities::{
-    secret_provider::{SecretProviderId, SecretProviderKind},
+    provider::{ProviderId, ProviderKind},
     typeid::ResourceId as _,
   };
 
-  use crate::db::query::{
-    filesystem_provider as fp, secret_provider as sp,
-  };
+  use crate::db::query::{provider as fp, provider as sp};
 
   let admin = write_args(admin_client.clone());
   let third = seeded_memory_key("rr-third", 173).await;
   let provider_uuid = new_id();
-  let provider_id =
-    SecretProviderId::from_u128(provider_uuid.as_u128());
-  let credential =
-    encrypt_data(&key.0, b"rr-credential", &provider_id.0)
-      .await
-      .unwrap();
-  let provider =
-    sp::create_secret_provider(sp::CreateSecretProviderQuery {
-      id: provider_uuid,
-      name: String::from("rr-sp"),
-      kind: SecretProviderKind::Vault,
-      endpoint: String::from("https://rr-sp.invalid"),
-      auth_endpoint: None,
-      credential_id: None,
-      token_path: None,
-      encryption_key: Some(id_uuid(key).unwrap()),
-      credential: Some(credential),
-      cache_ttl_secs: 60,
-      namespace: None,
-      kv_mount: None,
-      auth_mount: None,
-      role: None,
-      federation_idp: None,
-      federation_protocol: None,
-      project_id: None,
-      jwt_path: None,
-    })
-    .await
-    .unwrap();
+  let provider_id = ProviderId::from_u128(provider_uuid.as_u128());
+  let credential = encrypt_data(
+    &key.0,
+    &inline_token("rr-credential"),
+    &provider_id.0,
+  )
+  .await
+  .unwrap();
+  let provider = sp::create_provider(sp::CreateProviderQuery {
+    kms_id: None,
+    certificate_path: None,
+    certificate_key_path: None,
+    poll_interval_secs: 300,
+    id: provider_uuid,
+    name: String::from("rr-sp"),
+    kind: ProviderKind::Vault,
+    endpoint: String::from("https://rr-sp.invalid"),
+    auth_endpoint: None,
+    credential_id: None,
+    token_path: None,
+    encryption_key: Some(id_uuid(key).unwrap()),
+    credential: Some(credential),
+    cache_ttl_secs: 60,
+    namespace: None,
+    kv_mount: None,
+    auth_mount: None,
+    role: None,
+    federation_idp: None,
+    federation_protocol: None,
+    project_id: None,
+    jwt_path: None,
+  })
+  .await
+  .unwrap();
   let plaintext = async || {
     let (stored_key, data) =
-      sp::get_secret_provider_credential_with_key(&provider.id)
+      sp::get_provider_credential_with_key(&provider.id)
         .await
         .unwrap();
     let stored_key = stored_key.unwrap();
@@ -486,8 +491,8 @@ async fn provider_credential_moves(
 
   // Read under `key`, then moved onto `other` by someone else: the
   // move from the stale record still lands, from `other`.
-  let stale = sp::get_secret_provider(&provider.id.0).await.unwrap();
-  UpdateSecretProviderEncryptionKey {
+  let stale = sp::get_provider(&provider.id.0).await.unwrap();
+  UpdateProviderEncryptionKey {
     id: provider.id.clone(),
     encryption_key: other.clone(),
   }
@@ -499,15 +504,17 @@ async fn provider_credential_moves(
     .unwrap();
   assert_eq!(
     plaintext().await,
-    (third.id.0.clone(), String::from("rr-credential"))
+    (
+      third.id.0.clone(),
+      String::from(r#"{"token":"rr-credential"}"#)
+    )
   );
 
   // A move waiting on a concurrent one's row lock: 409, the other
   // one kept.
-  let (_, data) =
-    sp::get_secret_provider_credential_with_key(&provider.id)
-      .await
-      .unwrap();
+  let (_, data) = sp::get_provider_credential_with_key(&provider.id)
+    .await
+    .unwrap();
   let data = data.unwrap();
   let read_key = data.key.clone();
   let moved =
@@ -516,7 +523,7 @@ async fn provider_credential_moves(
       .unwrap();
   let mut holder = pool().begin().await.unwrap();
   sqlx::query(
-    "UPDATE secret_providers SET encryption_key = $2, \
+    "UPDATE providers SET encryption_key = $2, \
     credential_key = $3, credential_key_nonce = $4, \
     credential_data = $5, credential_data_nonce = $6 \
     WHERE id = $1 AND credential_key = $7",
@@ -533,7 +540,7 @@ async fn provider_credential_moves(
   .unwrap();
   let task = {
     let args = write_args(admin_client.clone());
-    let request = UpdateSecretProviderEncryptionKey {
+    let request = UpdateProviderEncryptionKey {
       id: provider.id.clone(),
       encryption_key: other.clone(),
     };
@@ -556,7 +563,7 @@ async fn provider_credential_moves(
     mogh_encryption::Key::from_bytes(&mut [174; 32]),
     Default::default(),
   );
-  let refused = UpdateSecretProviderEncryptionKey {
+  let refused = UpdateProviderEncryptionKey {
     id: provider.id.clone(),
     encryption_key: archived.id.clone(),
   }
@@ -568,30 +575,41 @@ async fn provider_credential_moves(
   let fs_uuid = new_id();
   let fs_credential = encrypt_data(
     &key.0,
-    b"rr-token",
-    &cicada_client::entities::filesystem_provider::FilesystemProviderId::from_u128(
+    &inline_token("rr-token"),
+    &cicada_client::entities::provider::ProviderId::from_u128(
       fs_uuid.as_u128(),
     )
     .0,
   )
   .await
   .unwrap();
-  let fs_provider =
-    fp::create_filesystem_provider(fp::CreateFilesystemProviderQuery {
-      credential_id: None,
-      id: fs_uuid,
-      name: String::from("rr-fp"),
-      kind: cicada_client::entities::filesystem_provider::FilesystemProviderKind::Git,
-      endpoint: String::from("https://rr-fp.invalid"),
-      poll_interval_secs: 0,
-      token_path: None,
-      encryption_key: Some(id_uuid(key).unwrap()),
-      credential: Some(fs_credential),
-      jwt_path: None,
-    })
-    .await
-    .unwrap();
-  let refused = UpdateFilesystemProviderEncryptionKey {
+  let fs_provider = fp::create_provider(fp::CreateProviderQuery {
+    auth_endpoint: None,
+    kms_id: None,
+    namespace: None,
+    kv_mount: None,
+    auth_mount: None,
+    role: None,
+    federation_idp: None,
+    federation_protocol: None,
+    project_id: None,
+    certificate_path: None,
+    certificate_key_path: None,
+    cache_ttl_secs: 120,
+    credential_id: None,
+    id: fs_uuid,
+    name: String::from("rr-fp"),
+    kind: cicada_client::entities::provider::ProviderKind::Git,
+    endpoint: String::from("https://rr-fp.invalid"),
+    poll_interval_secs: 0,
+    token_path: None,
+    encryption_key: Some(id_uuid(key).unwrap()),
+    credential: Some(fs_credential),
+    jwt_path: None,
+  })
+  .await
+  .unwrap();
+  let refused = UpdateProviderEncryptionKey {
     id: fs_provider.id.clone(),
     encryption_key: archived.id.clone(),
   }
@@ -605,7 +623,7 @@ async fn provider_credential_moves(
   // under now.
   let kp_uuid = new_id();
   let kp_id =
-    cicada_client::entities::key_provider::KeyProviderId::from_u128(
+    cicada_client::entities::provider::ProviderId::from_u128(
       kp_uuid.as_u128(),
     );
   let kms_credential = encrypt_data(
@@ -619,10 +637,12 @@ async fn provider_credential_moves(
   )
   .await
   .unwrap();
-  let kms = kp::create_key_provider(kp::CreateKeyProviderQuery {
+  let kms = kp::create_provider(kp::CreateProviderQuery {
+    cache_ttl_secs: 120,
+    poll_interval_secs: 300,
     id: kp_uuid,
     name: String::from("rr-kms"),
-    kind: KeyProviderKind::Vault,
+    kind: ProviderKind::Vault,
     endpoint: String::from("https://rr-kms.invalid"),
     auth_endpoint: None,
     kms_id: None,
@@ -649,10 +669,7 @@ async fn provider_credential_moves(
   )
   .await
   .unwrap();
-  let loaded =
-    crate::encryption::key_provider::resolve_provider_credential(
-      &kms,
-    )
+  let loaded = crate::providers::resolve_key_credential(&kms)
     .await
     .unwrap()
     .unwrap();
@@ -662,13 +679,9 @@ async fn provider_credential_moves(
   );
 
   for _ in 0..2 {
-    sp::delete_secret_provider(provider.id.0.clone())
-      .await
-      .unwrap();
-    fp::delete_filesystem_provider(fs_provider.id.0.clone())
-      .await
-      .unwrap();
-    kp::delete_key_provider(kms.id.0.clone()).await.unwrap();
+    sp::delete_provider(provider.id.0.clone()).await.unwrap();
+    fp::delete_provider(fs_provider.id.0.clone()).await.unwrap();
+    kp::delete_provider(kms.id.0.clone()).await.unwrap();
   }
   purge_key(&third.id).await;
   crate::db::query::encryption_key::delete_encryption_key(

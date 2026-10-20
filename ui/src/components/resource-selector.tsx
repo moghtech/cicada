@@ -12,6 +12,8 @@ import {
 import { Types } from "cicada_client";
 import { ReactNode, useEffect, useId } from "react";
 import { ICONS } from "@/lib/icons";
+import { providerServes } from "@/lib/provider";
+import ServesBadges from "@/components/provider-serves";
 import {
   ColorIntention,
   hexColorByIntention,
@@ -21,21 +23,14 @@ import {
 } from "mogh_ui";
 
 export type ResourceSelectorType =
-  | "Checkpoint"
-  | "EncryptionKey"
-  | "Environment"
-  | "FilesystemProvider"
-  | "KeyProvider"
-  | "SecretProvider";
+  "Checkpoint" | "EncryptionKey" | "Environment" | "Provider";
 
 /** The list item shape the selector renders as an option. */
 export type ResourceSelectorItem =
   | Types.CheckpointListItem
   | Types.EncryptionKeyEntity
   | Types.EnvironmentRecord
-  | Types.FilesystemProviderRecord
-  | Types.KeyProviderRecord
-  | Types.SecretProviderRecord;
+  | Types.ProviderRecord;
 type Item = ResourceSelectorItem;
 
 interface Resource {
@@ -97,24 +92,18 @@ const RESOURCES: Record<ResourceSelectorType, Resource> = {
     placeholder: "Select environment",
     label: (item) => (item as Types.EnvironmentRecord).path ?? item.name,
   },
-  FilesystemProvider: {
-    list: "ListFilesystemProviders",
-    get: "GetFilesystemProvider",
-    getParams: (id) => ({ id }),
-    placeholder: "Select provider",
-  },
-  KeyProvider: {
-    list: "ListKeyProviders",
-    get: "GetKeyProvider",
+  Provider: {
+    list: "ListProviders",
+    get: "GetProvider",
     getParams: (id) => ({ id }),
     all: true,
     placeholder: "Select provider",
-  },
-  SecretProvider: {
-    list: "ListSecretProviders",
-    get: "GetSecretProvider",
-    getParams: (id) => ({ id }),
-    placeholder: "Select provider",
+    badge: (item) => (
+      <ServesBadges
+        serves={providerServes(item as Types.ProviderRecord)}
+        size="xs"
+      />
+    ),
   },
 };
 
@@ -156,13 +145,18 @@ type TypeProps =
       kinds?: Types.EncryptionKeyKind[];
     }
   | {
-      type: "KeyProvider";
+      type: "Provider";
       /** Restrict the options to this provider kind (the kind of
        * the provider an External encryption key already lives
        * on, which it can only move within). */
-      kind?: Types.KeyProviderKind;
+      kind?: Types.ProviderKind;
+      /** Restrict the options to the providers serving this
+       * resource type (the ones an encryption key, a secret mapping
+       * or a filesystem may be linked to): the server's `serves`
+       * filter. */
+      serves?: Types.ProviderResource;
     }
-  | { type: "Environment" | "FilesystemProvider" | "SecretProvider" };
+  | { type: "Environment" };
 
 export type ResourceSelectorProps = BaseProps & TypeProps;
 
@@ -171,7 +165,8 @@ type AllProps = BaseProps & {
   type: ResourceSelectorType;
   target?: Types.CheckpointTarget;
   kinds?: Types.EncryptionKeyKind[];
-  kind?: Types.KeyProviderKind;
+  kind?: Types.ProviderKind;
+  serves?: Types.ProviderResource;
 };
 
 /**
@@ -186,6 +181,7 @@ export default function ResourceSelector(props: ResourceSelectorProps) {
     target,
     kinds,
     kind,
+    serves,
     label,
     description,
     selected,
@@ -212,6 +208,7 @@ export default function ResourceSelector(props: ResourceSelectorProps) {
     ...searchParams,
     ...(resource.all ? { limit: 0 } : {}),
     ...(target ? { target } : {}),
+    ...(serves ? { serves } : {}),
   };
   // The request types are only known at runtime (the config
   // table), so these reads are untyped and narrowed to Item.
@@ -229,7 +226,11 @@ export default function ResourceSelector(props: ResourceSelectorProps) {
     (item) =>
       item.id !== excludeId &&
       (!kinds || kinds.includes((item as Types.EncryptionKeyEntity).kind)) &&
-      (!kind || (item as Types.KeyProviderRecord).kind === kind) &&
+      (!kind || (item as Types.ProviderRecord).kind === kind) &&
+      // The server filters by `serves` too: a stale page is still
+      // narrowed to what the link may name.
+      (!serves ||
+        providerServes(item as Types.ProviderRecord).includes(serves)) &&
       (!filter || filter(item)),
   );
   const filtered = resource.all

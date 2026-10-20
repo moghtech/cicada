@@ -10,7 +10,7 @@ import {
   kindInitialValues,
   kindValidators,
   providerModule,
-  type KeyProviderSettings,
+  type ProviderSettings,
 } from "@/kinds/encryption-key";
 import ResourceSelector from "@/components/resource-selector";
 import { Button, PasswordInput, Select, Stack, TextInput } from "@mantine/core";
@@ -31,14 +31,14 @@ const EMPTY_DRAFT: CreateEncryptionKeyValues = {
   ...kindInitialValues(),
 };
 
-/** The provider a key is locked to when created from a key
- * provider's page: always an External key on that provider. Its
- * kind is known up front, so it never has to be read. */
+/** The provider a key is locked to when created from a provider's
+ * page: always an External key on that provider. Its kind is known
+ * up front, so it never has to be read. */
 type ProviderLock = {
   provider: string;
-  providerKind: Types.KeyProviderKind;
+  providerKind: Types.ProviderKind;
   /** The settings its kind's validators read (a Vault KV mount). */
-  settings: KeyProviderSettings;
+  settings: ProviderSettings;
 };
 
 /** The form values a lock pins. */
@@ -53,7 +53,7 @@ export default function CreateEncryptionKey({
 }: {
   /** Lock the key to this provider (the provider page's keys
    * list): the kind is External, and neither input is shown. */
-  provider?: Types.KeyProviderRecord;
+  provider?: Types.ProviderRecord;
 }) {
   const lock: ProviderLock | undefined = provider && {
     provider: provider.id,
@@ -111,7 +111,7 @@ function CreateEncryptionKeyForm({
   // for its label, so this is served from the query cache; a lock
   // knows the kind up front.
   const providerRead = useRead(
-    "GetKeyProvider",
+    "GetProvider",
     { id: provider },
     { enabled: !lock && !!provider },
   ).data;
@@ -148,7 +148,7 @@ function CreateEncryptionKeyForm({
       provider: (provider, values) =>
         values.kind === Types.EncryptionKeyKind.External &&
         (!provider || !KindModule)
-          ? "External keys need a key provider"
+          ? "External keys need a provider serving encryption keys"
           : null,
     },
     // Pre-existing `key` is master key material: it may never sit
@@ -280,17 +280,18 @@ function CreateEncryptionKeyForm({
       )}
       {external && !lock && (
         <ResourceSelector
-          type="KeyProvider"
-          label="Key Provider"
-          description="The provider's kind decides which KMS holds the key."
+          type="Provider"
+          serves={Types.ProviderResource.EncryptionKeys}
+          label="Provider"
+          description="A provider serving encryption keys: its kind decides which KMS holds the key."
           selected={provider || undefined}
           onSelect={(id) => {
             setProvider(id);
             form.setFieldValue("provider", id);
           }}
           autoSelect="first"
-          placeholder="Select key provider"
-          emptyText="No key providers."
+          placeholder="Select provider"
+          emptyText="No providers serving encryption keys."
           withinPortal={false}
         />
       )}

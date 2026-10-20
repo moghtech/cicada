@@ -2,8 +2,8 @@ use std::collections::HashMap;
 
 use cicada_client::entities::{
   InterpolationMode, encryption_key::EncryptionKeyId,
-  environment::EnvironmentId, secret_mapping::SecretMappingRecord,
-  secret_provider::SecretProviderRecord,
+  environment::EnvironmentId, provider::ProviderRecord,
+  secret_mapping::SecretMappingRecord,
 };
 use futures_util::{TryStreamExt, stream::FuturesUnordered};
 use mogh_encryption::Zeroizing;
@@ -87,7 +87,7 @@ pub struct UninitializedSecret {
 /// environment id, each in resolution order (see
 /// [mappings_for_environments]).
 type MappingChains =
-  HashMap<String, Vec<(SecretMappingRecord, SecretProviderRecord)>>;
+  HashMap<String, Vec<(SecretMappingRecord, ProviderRecord)>>;
 
 /// Flattens decrypted secrets into a (name, environment id) ->
 /// value map for per-environment resolution. Secrets in
@@ -377,7 +377,7 @@ pub async fn interpolate_secrets(
   };
   let mut mappings: HashMap<
     &str,
-    (&SecretMappingRecord, &SecretProviderRecord),
+    (&SecretMappingRecord, &ProviderRecord),
   > = HashMap::new();
   for (mapping, provider) in chains.values().flatten() {
     mappings.insert(&mapping.id.0, (mapping, provider));
@@ -514,8 +514,8 @@ pub async fn interpolate_secrets(
 #[cfg(test)]
 mod tests {
   use cicada_client::entities::{
+    provider::{ProviderId, ProviderKind},
     secret_mapping::{SecretMappingId, SecretMappingMode},
-    secret_provider::{SecretProviderId, SecretProviderKind},
   };
 
   use super::*;
@@ -548,14 +548,14 @@ mod tests {
     id: &str,
     environment: &str,
     position: u64,
-  ) -> (SecretMappingRecord, SecretProviderRecord) {
+  ) -> (SecretMappingRecord, ProviderRecord) {
     (
       SecretMappingRecord {
         id: SecretMappingId(id.into()),
         name: id.into(),
         environment: EnvironmentId(environment.into()),
         environment_name: environment.into(),
-        provider: SecretProviderId(format!("{id}-provider")),
+        provider: ProviderId(format!("{id}-provider")),
         position,
         mode: SecretMappingMode::Map,
         path: String::new(),
@@ -563,10 +563,16 @@ mod tests {
         created_at: Default::default(),
         updated_at: Default::default(),
       },
-      SecretProviderRecord {
-        id: SecretProviderId(format!("{id}-provider")),
+      ProviderRecord {
+        serves: ProviderKind::Vault.serves().to_vec(),
+        kms_id: None,
+        certificate_path: None,
+        certificate_key_path: None,
+        poll_interval_secs: 300,
+        last_sync: None,
+        id: ProviderId(format!("{id}-provider")),
         name: format!("{id}-provider"),
-        kind: SecretProviderKind::Vault,
+        kind: ProviderKind::Vault,
         endpoint: String::new(),
         auth_endpoint: None,
         credential_id: None,

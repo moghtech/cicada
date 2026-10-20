@@ -29,9 +29,7 @@ var writeOnlyTwins = []struct {
 	r        func() resource.Resource
 	plain    []string
 }{
-	{"cicada_secret_provider", newSecretProviderResource, []string{"credential"}},
-	{"cicada_filesystem_provider", newFilesystemProviderResource, []string{"credential"}},
-	{"cicada_key_provider", newKeyProviderResource, []string{"credential", "certificate", "certificate_key"}},
+	{"cicada_provider", newProviderResource, []string{"credential", "certificate", "certificate_key"}},
 	{"cicada_login_provider", newLoginProviderResource, []string{"client_secret"}},
 	{"cicada_user", newUserResource, []string{"password"}},
 }
@@ -115,7 +113,8 @@ func TestWriteOnlyTwinsValidateConfig(t *testing.T) {
 		"name": tfString("okms"), "kind": tfString("OvhKms"), "endpoint": tfString("https://eu-west-rbx.okms.ovh.net"),
 		"kms_id": tfString("kms"), "encryption_key": tfString("enckey_1"),
 	}
-	github := map[string]tftypes.Value{"name": tfString("GitHub"), "kind": tfString("Github"), "client_id": tfString("client")}
+	github := map[string]tftypes.Value{"name": tfString("github"), "kind": tfString("Git"), "endpoint": tfString("https://github.com")}
+	githubLogin := map[string]tftypes.Value{"name": tfString("GitHub"), "kind": tfString("Github"), "client_id": tfString("client")}
 	user := map[string]tftypes.Value{"username": tfString("alice")}
 	for _, c := range []struct {
 		name, typeName string
@@ -124,70 +123,59 @@ func TestWriteOnlyTwinsValidateConfig(t *testing.T) {
 		// refused is the attribute an error is on ("" accepted, "*" any).
 		refused string
 	}{
-		{"secret provider, twin", "cicada_secret_provider", &secretProviderResource{}, merge(vault, twin), ""},
-		{"secret provider, twin under a key", "cicada_secret_provider", &secretProviderResource{}, merge(merge(vault, twin), keyed), ""},
-		{"secret provider, plain and twin", "cicada_secret_provider", &secretProviderResource{},
-			merge(merge(vault, twin), map[string]tftypes.Value{"credential": tfString("token")}), "*"},
-		{"secret provider, twin without version", "cicada_secret_provider", &secretProviderResource{},
-			merge(vault, map[string]tftypes.Value{"credential_wo": tfString("token")}), "credential_wo"},
-		{"secret provider, version without twin", "cicada_secret_provider", &secretProviderResource{},
-			merge(vault, map[string]tftypes.Value{"credential": tfString("token"), "credential_wo_version": tfInt(1)}), "credential_wo_version"},
-		{"secret provider, twin and token file", "cicada_secret_provider", &secretProviderResource{},
-			merge(merge(vault, twin), map[string]tftypes.Value{"token_path": tfString("/t")}), "*"},
-		{"secret provider, no credential", "cicada_secret_provider", &secretProviderResource{}, vault, "*"},
-		{"secret provider, twin and workload identity", "cicada_secret_provider", &secretProviderResource{},
-			merge(merge(vault, twin), map[string]tftypes.Value{"jwt_path": tfString("/j"), "role": tfString("cicada")}), "jwt_path"},
-		{"secret provider, workload identity alone", "cicada_secret_provider", &secretProviderResource{},
-			merge(vault, map[string]tftypes.Value{"jwt_path": tfString("/j"), "role": tfString("cicada")}), ""},
-		{"secret provider, key without credential", "cicada_secret_provider", &secretProviderResource{},
-			merge(merge(vault, keyed), map[string]tftypes.Value{"token_path": tfString("/t")}), "encryption_key"},
-		{"cicada secret provider, public key as the twin", "cicada_secret_provider", &secretProviderResource{},
-			merge(signing, map[string]tftypes.Value{"credential_wo": tfString(testPublicKey)}), "credential_wo"},
-		{"cicada secret provider, signing key as the twin", "cicada_secret_provider", &secretProviderResource{},
-			merge(signing, map[string]tftypes.Value{"credential_wo": tfString(testSigningKey)}), ""},
-		{"cicada filesystem provider, twin", "cicada_filesystem_provider", &filesystemProviderResource{},
-			merge(signing, map[string]tftypes.Value{"credential_wo": tfString(testSigningKey)}), ""},
-		{"cicada filesystem provider, no credential", "cicada_filesystem_provider", &filesystemProviderResource{},
-			merge(signing, map[string]tftypes.Value{"credential_wo_version": omit}), "kind"},
-		{"cicada filesystem provider, twin and workload identity", "cicada_filesystem_provider", &filesystemProviderResource{},
-			merge(signing, map[string]tftypes.Value{"credential_wo": tfString(testSigningKey), "jwt_path": tfString("/j")}), "jwt_path"},
-		{"cicada filesystem provider, workload identity alone", "cicada_filesystem_provider", &filesystemProviderResource{},
-			merge(signing, map[string]tftypes.Value{"credential_wo_version": omit, "jwt_path": tfString("/j")}), ""},
-		{"git filesystem provider, twin and token file", "cicada_filesystem_provider", &filesystemProviderResource{},
-			merge(map[string]tftypes.Value{"name": tfString("github"), "endpoint": tfString("https://github.com"), "token_path": tfString("/t")}, twin), "*"},
-		{"git filesystem provider, twin under a key", "cicada_filesystem_provider", &filesystemProviderResource{},
-			merge(merge(map[string]tftypes.Value{"name": tfString("github"), "endpoint": tfString("https://github.com")}, twin), keyed), ""},
-		{"key provider, twin", "cicada_key_provider", &keyProviderResource{}, merge(merge(vault, twin), keyed), ""},
-		{"key provider, twin without a bootstrap key", "cicada_key_provider", &keyProviderResource{}, merge(vault, twin), "encryption_key"},
-		{"key provider, plain and twin", "cicada_key_provider", &keyProviderResource{},
+		{"twin under a key", "cicada_provider", &providerResource{}, merge(merge(vault, twin), keyed), ""},
+		{"twin under the default key", "cicada_provider", &providerResource{}, merge(vault, twin), ""},
+		{"plain and twin", "cicada_provider", &providerResource{},
 			merge(merge(merge(vault, twin), keyed), map[string]tftypes.Value{"credential": tfString("token")}), "*"},
-		{"key provider, twin and token file", "cicada_key_provider", &keyProviderResource{},
-			merge(merge(vault, twin), map[string]tftypes.Value{"token_path": tfString("/t")}), "*"},
-		{"key provider, twin and workload identity", "cicada_key_provider", &keyProviderResource{},
+		{"twin without version", "cicada_provider", &providerResource{},
+			merge(merge(vault, keyed), map[string]tftypes.Value{"credential_wo": tfString("token")}), "credential_wo"},
+		{"version without twin", "cicada_provider", &providerResource{},
+			merge(merge(vault, keyed), map[string]tftypes.Value{"credential": tfString("token"), "credential_wo_version": tfInt(1)}), "credential_wo_version"},
+		{"twin and token file", "cicada_provider", &providerResource{},
+			merge(merge(merge(vault, twin), keyed), map[string]tftypes.Value{"token_path": tfString("/t")}), "*"},
+		{"no credential", "cicada_provider", &providerResource{}, vault, "credential"},
+		{"twin and workload identity", "cicada_provider", &providerResource{},
 			merge(merge(merge(vault, twin), keyed), map[string]tftypes.Value{"jwt_path": tfString("/j"), "role": tfString("cicada")}), "jwt_path"},
-		{"key provider, workload identity alone", "cicada_key_provider", &keyProviderResource{},
+		{"workload identity alone", "cicada_provider", &providerResource{},
 			merge(vault, map[string]tftypes.Value{"jwt_path": tfString("/j"), "role": tfString("cicada")}), ""},
-		{"ovh key provider, certificate twin and a service account", "cicada_key_provider", &keyProviderResource{}, merge(ovh, map[string]tftypes.Value{
+		{"key without credential", "cicada_provider", &providerResource{},
+			merge(merge(vault, keyed), map[string]tftypes.Value{"token_path": tfString("/t")}), "encryption_key"},
+		{"cicada, public key as the twin", "cicada_provider", &providerResource{},
+			merge(merge(signing, keyed), map[string]tftypes.Value{"credential_wo": tfString(testPublicKey)}), "credential_wo"},
+		{"cicada, signing key as the twin", "cicada_provider", &providerResource{},
+			merge(merge(signing, keyed), map[string]tftypes.Value{"credential_wo": tfString(testSigningKey)}), ""},
+		{"cicada, no credential", "cicada_provider", &providerResource{},
+			merge(signing, map[string]tftypes.Value{"credential_wo_version": omit}), "credential"},
+		{"cicada, twin and workload identity", "cicada_provider", &providerResource{},
+			merge(merge(signing, keyed), map[string]tftypes.Value{"credential_wo": tfString(testSigningKey), "jwt_path": tfString("/j")}), "jwt_path"},
+		{"cicada, workload identity alone", "cicada_provider", &providerResource{},
+			merge(signing, map[string]tftypes.Value{"credential_wo_version": omit, "jwt_path": tfString("/j")}), ""},
+		{"git, twin and token file", "cicada_provider", &providerResource{},
+			merge(merge(merge(github, map[string]tftypes.Value{"token_path": tfString("/t")}), twin), keyed), "*"},
+		{"git, twin under a key", "cicada_provider", &providerResource{}, merge(merge(github, twin), keyed), ""},
+		{"git, twin under the default key", "cicada_provider", &providerResource{}, merge(github, twin), ""},
+		{"git, no credential", "cicada_provider", &providerResource{}, github, ""},
+		{"ovh, certificate twin and a service account", "cicada_provider", &providerResource{}, merge(ovh, map[string]tftypes.Value{
 			"credential_id": tfString("client-id"), "credential": tfString("client-secret"),
 			"certificate_wo": tfString("cert"), "certificate_wo_version": tfInt(1),
 		}), "credential_id"},
-		{"ovh key provider, certificate twins", "cicada_key_provider", &keyProviderResource{}, merge(ovh, map[string]tftypes.Value{
+		{"ovh, certificate twins", "cicada_provider", &providerResource{}, merge(ovh, map[string]tftypes.Value{
 			"certificate_wo": tfString("cert"), "certificate_wo_version": tfInt(1),
 			"certificate_key_wo": tfString("key"), "certificate_key_wo_version": tfInt(1),
 		}), ""},
-		{"ovh key provider, certificate key twin with a plain certificate", "cicada_key_provider", &keyProviderResource{},
+		{"ovh, certificate key twin with a plain certificate", "cicada_provider", &providerResource{},
 			merge(ovh, map[string]tftypes.Value{
 				"certificate": tfString("cert"), "certificate_key_wo": tfString("key"), "certificate_key_wo_version": tfInt(1),
 			}), ""},
-		{"ovh key provider, certificate key twin alone", "cicada_key_provider", &keyProviderResource{}, merge(ovh, map[string]tftypes.Value{
+		{"ovh, certificate key twin alone", "cicada_provider", &providerResource{}, merge(ovh, map[string]tftypes.Value{
 			"credential": tfString("token"), "certificate_key_wo": tfString("key"), "certificate_key_wo_version": tfInt(1),
 		}), "certificate_key_wo"},
-		{"vault key provider, certificate twin", "cicada_key_provider", &keyProviderResource{},
-			merge(merge(merge(vault, twin), keyed), map[string]tftypes.Value{"certificate_wo": tfString("cert"), "certificate_wo_version": tfInt(1)}), "kind"},
+		{"vault, certificate twin", "cicada_provider", &providerResource{},
+			merge(merge(merge(vault, twin), keyed), map[string]tftypes.Value{"certificate_wo": tfString("cert"), "certificate_wo_version": tfInt(1)}), "certificate_wo"},
 		{"github login provider, twin", "cicada_login_provider", &loginProviderResource{},
-			merge(github, map[string]tftypes.Value{"client_secret_wo": tfString("secret"), "client_secret_wo_version": tfInt(1)}), ""},
-		{"github login provider, no secret", "cicada_login_provider", &loginProviderResource{}, github, "client_secret"},
-		{"github login provider, plain and twin", "cicada_login_provider", &loginProviderResource{}, merge(github, map[string]tftypes.Value{
+			merge(githubLogin, map[string]tftypes.Value{"client_secret_wo": tfString("secret"), "client_secret_wo_version": tfInt(1)}), ""},
+		{"github login provider, no secret", "cicada_login_provider", &loginProviderResource{}, githubLogin, "client_secret"},
+		{"github login provider, plain and twin", "cicada_login_provider", &loginProviderResource{}, merge(githubLogin, map[string]tftypes.Value{
 			"client_secret": tfString("secret"), "client_secret_wo": tfString("secret"), "client_secret_wo_version": tfInt(1),
 		}), "*"},
 		{"user, twin", "cicada_user", &userResource{},
@@ -217,14 +205,14 @@ func TestWriteOnlyTwinsValidateConfig(t *testing.T) {
 	// Terraform before 1.11 cannot send a write-only value: the twin is
 	// refused (by the framework), the plain attribute still works.
 	refused := false
-	for _, d := range validateDiags(t, "cicada_secret_provider", &secretProviderResource{}, merge(vault, twin), false) {
+	for _, d := range validateDiags(t, "cicada_provider", &providerResource{}, merge(merge(vault, twin), keyed), false) {
 		refused = refused || d.Severity == tfprotov6.DiagnosticSeverityError && strings.Contains(d.Summary, "WriteOnly")
 	}
 	if !refused {
 		t.Error("a twin from a Terraform without write-only attributes: not refused")
 	}
-	for _, d := range validateDiags(t, "cicada_secret_provider", &secretProviderResource{},
-		merge(vault, map[string]tftypes.Value{"credential": tfString("token")}), false) {
+	for _, d := range validateDiags(t, "cicada_provider", &providerResource{},
+		merge(merge(vault, keyed), map[string]tftypes.Value{"credential": tfString("token")}), false) {
 		if d.Severity == tfprotov6.DiagnosticSeverityError {
 			t.Errorf("the plain credential from a Terraform without write-only attributes: %s: %s", d.Summary, d.Detail)
 		}
@@ -244,12 +232,9 @@ func TestWriteOnlyTwinsPlan(t *testing.T) {
 	str := types.StringValue
 	version := types.Int64Value
 
-	// cicada_secret_provider
-	secret := secretProviderModel{
-		Id: str("secprov_1"), Name: str("vault"), Kind: str("Vault"), Endpoint: str("https://vault.example.com"),
-		CredentialWoVersion: version(1), EncryptionKey: str("enckey_1"), CacheTtlSecs: types.Int64Value(120),
-		CreatedAt: str(testTime), UpdatedAt: str(testTime),
-	}
+	// cicada_provider
+	secret := vaultProviderValue(nil)
+	secret.Credential, secret.CredentialWoVersion = types.StringNull(), version(1)
 	config := func(value string, v int64) map[string]tftypes.Value {
 		return map[string]tftypes.Value{
 			"name": tfString("vault"), "kind": tfString("Vault"), "endpoint": tfString("https://vault.example.com"),
@@ -265,27 +250,27 @@ func TestWriteOnlyTwinsPlan(t *testing.T) {
 		{"new value, same version", config("token-2", 1), ""},
 		{"new version", config("token-2", 2), "credential_wo_version,updated_at"},
 	} {
-		out := planResourceChange(t, "cicada_secret_provider", &secretProviderResource{}, &secret, c.set)
+		out := planResourceChange(t, "cicada_provider", &providerResource{}, &secret, c.set)
 		failOn(t, out.errors())
 		if changed := changedAttributes(secret, out.model); changed != c.changes {
-			t.Errorf("secret provider, %s: changes %q, want %q", c.name, changed, c.changes)
+			t.Errorf("provider, %s: changes %q, want %q", c.name, changed, c.changes)
 		}
 		if !out.model.CredentialWo.IsNull() || out.model.EncryptionKey != str("enckey_1") {
-			t.Errorf("secret provider, %s: planned credential_wo %v, encryption_key %v", c.name, out.model.CredentialWo, out.model.EncryptionKey)
+			t.Errorf("provider, %s: planned credential_wo %v, encryption_key %v", c.name, out.model.CredentialWo, out.model.EncryptionKey)
 		}
 	}
 	plain := secret
 	plain.Credential, plain.CredentialWoVersion = str("token"), types.Int64Null()
-	out := planResourceChange(t, "cicada_secret_provider", &secretProviderResource{}, &plain, config("token", 1))
+	out := planResourceChange(t, "cicada_provider", &providerResource{}, &plain, config("token", 1))
 	failOn(t, out.errors())
 	if !out.model.Credential.IsNull() || out.model.CredentialWoVersion != version(1) || out.model.EncryptionKey != str("enckey_1") {
-		t.Errorf("secret provider, plain to twin: planned %+v", out.model)
+		t.Errorf("provider, plain to twin: planned %+v", out.model)
 	}
-	created := planResourceChange[secretProviderModel](t, "cicada_secret_provider", &secretProviderResource{}, nil, config("token", 1))
+	created := planResourceChange[providerResourceModel](t, "cicada_provider", &providerResource{}, nil, config("token", 1))
 	failOn(t, created.errors())
-	if !created.model.CredentialWo.IsNull() || !created.model.EncryptionKey.IsUnknown() {
-		t.Errorf("secret provider create: planned credential_wo %v, encryption_key %v (want the server's pick)",
-			created.model.CredentialWo, created.model.EncryptionKey)
+	if !created.model.CredentialWo.IsNull() || !created.model.EncryptionKey.IsUnknown() || !created.model.CacheTtlSecs.IsUnknown() {
+		t.Errorf("provider create: planned credential_wo %v, encryption_key %v (want the server's pick), cache_ttl_secs %v",
+			created.model.CredentialWo, created.model.EncryptionKey, created.model.CacheTtlSecs)
 	}
 
 	// cicada_login_provider
@@ -380,36 +365,32 @@ func TestWriteOnlyTwinsApply(t *testing.T) {
 	str := types.StringValue
 	version := types.Int64Value
 
-	// cicada_secret_provider
-	record := client.SecretProvider{
-		Id: "secprov_1", Name: "vault", Kind: "Vault", Endpoint: "https://vault.example.com", CredentialSet: true,
-		EncryptionKey: ptr("enckey_1"), CacheTtlSecs: 120, CreatedAt: testTime, UpdatedAt: testTime,
-	}
+	// cicada_provider: a Vault token.
+	record := providerRecord("Vault", "vault", "https://vault.example.com")
+	record.CredentialSet, record.EncryptionKey = true, ptr("enckey_1")
 	moved := record
 	moved.EncryptionKey = ptr("enckey_2")
 	fake, c := newFakeCore(t, map[string]fakeHandler{
-		"/write/CreateSecretProvider":              respond(record),
-		"/write/UpdateSecretProvider":              respond(record),
-		"/write/UpdateSecretProviderEncryptionKey": respond(moved),
+		"/write/CreateProvider":              respond(record),
+		"/write/UpdateProvider":              respond(record),
+		"/write/UpdateProviderEncryptionKey": respond(moved),
 	})
-	secrets := &secretProviderResource{baseResource{client: c}}
-	twin := secretProviderModel{
-		Id: str("secprov_1"), Name: str("vault"), Kind: str("Vault"), Endpoint: str("https://vault.example.com"),
-		CredentialWo: str("token"), CredentialWoVersion: version(1), EncryptionKey: str("enckey_1"),
-		CacheTtlSecs: types.Int64Value(120), CreatedAt: str(testTime), UpdatedAt: str(testTime),
-	}
+	providers := &providerResource{baseResource{client: c}}
+	twin := vaultProviderValue(nil)
+	twin.Credential, twin.CredentialWo, twin.CredentialWoVersion = types.StringNull(), str("token"), version(1)
 	planned := twin
-	planned.Id, planned.EncryptionKey, planned.CreatedAt, planned.UpdatedAt =
-		types.StringUnknown(), types.StringUnknown(), types.StringUnknown(), types.StringUnknown()
-	out, _, diags := runCreate(t, secrets, planned)
+	planned.Id, planned.Serves, planned.CreatedAt, planned.UpdatedAt =
+		types.StringUnknown(), types.ListUnknown(types.StringType), types.StringUnknown(), types.StringUnknown()
+	planned.CacheTtlSecs, planned.PollIntervalSecs = types.Int64Unknown(), types.Int64Unknown()
+	out, _, diags := runCreate(t, providers, planned)
 	if diags.HasError() {
 		t.Fatal(diags)
 	}
-	if body := fake.sent("/write/CreateSecretProvider"); body["credential"] != "token" {
-		t.Errorf("secret provider create: credential %v, want the twin's value", body["credential"])
+	if body := fake.sent("/write/CreateProvider"); body["credential"] != "token" {
+		t.Errorf("provider create: credential %v, want the twin's value", body["credential"])
 	}
 	if !out.CredentialWo.IsNull() || !out.Credential.IsNull() || out.CredentialWoVersion != version(1) {
-		t.Errorf("secret provider create: state credential %v, credential_wo %v, version %v", out.Credential, out.CredentialWo, out.CredentialWoVersion)
+		t.Errorf("provider create: state credential %v, credential_wo %v, version %v", out.Credential, out.CredentialWo, out.CredentialWoVersion)
 	}
 	// State never holds the twin's value: as Terraform hands it back.
 	prior := twin
@@ -424,81 +405,74 @@ func TestWriteOnlyTwinsApply(t *testing.T) {
 	rekeyed.EncryptionKey = str("enckey_2")
 	for _, uc := range []struct {
 		name           string
-		prior, planned secretProviderModel
+		prior, planned providerResourceModel
 		// credential is what the update sends ("" none), requests the
 		// paths it sends.
 		credential, requests string
 	}{
-		{"same version", prior, twin, "", "/write/UpdateSecretProvider"},
-		{"new version", prior, bumped, "token-2", "/write/UpdateSecretProvider"},
-		{"plain to twin", plainPrior, twin, "token", "/write/UpdateSecretProvider"},
-		{"twin to plain", prior, toPlain, "token", "/write/UpdateSecretProvider"},
-		{"new key alone", prior, rekeyed, "", "/write/UpdateSecretProviderEncryptionKey"},
+		{"same version", prior, twin, "", "/write/UpdateProvider"},
+		{"new version", prior, bumped, "token-2", "/write/UpdateProvider"},
+		{"plain to twin", plainPrior, twin, "token", "/write/UpdateProvider"},
+		{"twin to plain", prior, toPlain, "token", "/write/UpdateProvider"},
+		{"new key alone", prior, rekeyed, "", "/write/UpdateProviderEncryptionKey"},
 	} {
 		fake.reset()
-		out, diags := runUpdate(t, secrets, uc.prior, uc.planned)
+		out, diags := runUpdate(t, providers, uc.prior, uc.planned)
 		if diags.HasError() {
-			t.Fatalf("secret provider, %s: %v", uc.name, diags)
+			t.Fatalf("provider, %s: %v", uc.name, diags)
 		}
 		if paths := strings.Join(fake.paths(), ","); paths != uc.requests {
-			t.Errorf("secret provider, %s: requests %s, want %s", uc.name, paths, uc.requests)
+			t.Errorf("provider, %s: requests %s, want %s", uc.name, paths, uc.requests)
 		}
-		sent, ok := fake.sent("/write/UpdateSecretProvider")["credential"]
+		sent, ok := fake.sent("/write/UpdateProvider")["credential"]
 		if uc.credential == "" && ok || uc.credential != "" && sent != uc.credential {
-			t.Errorf("secret provider, %s: credential sent %v (%v), want %q", uc.name, sent, ok, uc.credential)
+			t.Errorf("provider, %s: credential sent %v (%v), want %q", uc.name, sent, ok, uc.credential)
 		}
 		if !out.CredentialWo.IsNull() {
-			t.Errorf("secret provider, %s: state holds the twin's value", uc.name)
+			t.Errorf("provider, %s: state holds the twin's value", uc.name)
 		}
 	}
 
-	// cicada_filesystem_provider: the Git twin dropped clears the stored token.
-	fsRecord := client.FilesystemProvider{
-		Id: "fsprov_1", Name: "github", Kind: "Git", Endpoint: "https://github.com", PollIntervalSecs: 300,
-		EncryptionKey: ptr("enckey_1"), CreatedAt: testTime, UpdatedAt: testTime,
-	}
+	// cicada_provider: the Git twin dropped clears the stored token.
+	gitRecord := providerRecord("Git", "github", "https://github.com")
+	gitRecord.CredentialSet, gitRecord.EncryptionKey = true, ptr("enckey_1")
 	fake, c = newFakeCore(t, map[string]fakeHandler{
-		"/write/CreateFilesystemProvider": respond(fsRecord),
-		"/write/UpdateFilesystemProvider": respond(fsRecord),
+		"/write/CreateProvider": respond(gitRecord),
+		"/write/UpdateProvider": respond(gitRecord),
 	})
-	git := filesystemProviderModel{
-		Id: str("fsprov_1"), Name: str("github"), Kind: str("Git"), Endpoint: str("https://github.com"),
-		PollIntervalSecs: types.Int64Value(300), CredentialWo: str("ghp_x"), CredentialWoVersion: version(1),
-		EncryptionKey: str("enckey_1"), CreatedAt: str(testTime), UpdatedAt: str(testTime),
-	}
-	fsPlanned := git
-	fsPlanned.Id, fsPlanned.CreatedAt, fsPlanned.UpdatedAt = types.StringUnknown(), types.StringUnknown(), types.StringUnknown()
-	if _, _, diags := runCreate(t, &filesystemProviderResource{baseResource{client: c}}, fsPlanned); diags.HasError() {
+	git := gitProviderValue(nil, ptr("enckey_1"), nil)
+	git.CredentialWo, git.CredentialWoVersion = str("ghp_x"), version(1)
+	gitPlanned := git
+	gitPlanned.Id, gitPlanned.Serves, gitPlanned.CreatedAt, gitPlanned.UpdatedAt =
+		types.StringUnknown(), types.ListUnknown(types.StringType), types.StringUnknown(), types.StringUnknown()
+	gitPlanned.CacheTtlSecs, gitPlanned.PollIntervalSecs = types.Int64Unknown(), types.Int64Unknown()
+	if _, _, diags := runCreate(t, &providerResource{baseResource{client: c}}, gitPlanned); diags.HasError() {
 		t.Fatal(diags)
 	}
-	if body := fake.sent("/write/CreateFilesystemProvider"); body["credential"] != "ghp_x" {
-		t.Errorf("filesystem provider create: credential %v", body["credential"])
+	if body := fake.sent("/write/CreateProvider"); body["credential"] != "ghp_x" {
+		t.Errorf("git provider create: credential %v", body["credential"])
 	}
-	fsPrior := git
-	fsPrior.CredentialWo = types.StringNull()
-	public := fsPrior
+	gitPrior := git
+	gitPrior.CredentialWo = types.StringNull()
+	public := gitPrior
 	public.CredentialWoVersion, public.EncryptionKey = types.Int64Null(), types.StringNull()
 	fake.reset()
-	if _, diags := runUpdate(t, &filesystemProviderResource{baseResource{client: c}}, fsPrior, public); diags.HasError() {
+	if _, diags := runUpdate(t, &providerResource{baseResource{client: c}}, gitPrior, public); diags.HasError() {
 		t.Fatal(diags)
 	}
-	if body := fake.sent("/write/UpdateFilesystemProvider"); body["clear_credential"] != true {
-		t.Errorf("filesystem provider, twin dropped: body %v, want clear_credential", body)
+	if body := fake.sent("/write/UpdateProvider"); body["clear_credential"] != true {
+		t.Errorf("git provider, twin dropped: body %v, want clear_credential", body)
 	}
 
-	// cicada_key_provider: an OvhKms inline credential travels whole.
-	fake, c = newFakeCore(t, map[string]fakeHandler{
-		"/write/UpdateKeyProvider": respond(client.KeyProvider{
-			Id: "keyprov_1", Name: "okms", Kind: "OvhKms", Endpoint: "https://eu-west-rbx.okms.ovh.net", KmsId: ptr("kms"),
-			CredentialSet: true, EncryptionKey: ptr("enckey_1"), CreatedAt: testTime, UpdatedAt: testTime,
-		}),
-	})
-	keys := &keyProviderResource{baseResource{client: c}}
-	okms := keyProviderModel{
-		Id: str("keyprov_1"), Name: str("okms"), Kind: str("OvhKms"), Endpoint: str("https://eu-west-rbx.okms.ovh.net"),
-		KmsId: str("kms"), CredentialWo: str("token"), CredentialWoVersion: version(1), CertificateWo: str("cert"),
-		CertificateWoVersion: version(1), EncryptionKey: str("enckey_1"), CreatedAt: str(testTime), UpdatedAt: str(testTime),
-	}
+	// cicada_provider: an OvhKms inline credential travels whole.
+	ovhRecord := providerRecord("OvhKms", "okms", "https://eu-west-rbx.okms.ovh.net")
+	ovhRecord.KmsId, ovhRecord.CredentialSet, ovhRecord.EncryptionKey = ptr("kms"), true, ptr("enckey_1")
+	fake, c = newFakeCore(t, map[string]fakeHandler{"/write/UpdateProvider": respond(ovhRecord)})
+	keys := &providerResource{baseResource{client: c}}
+	okms := ovhProviderValue(nil, nil, nil, nil, nil)
+	okms.CredentialWo, okms.CredentialWoVersion, okms.CertificateWo, okms.CertificateWoVersion =
+		str("token"), version(1), str("cert"), version(1)
+	okms.EncryptionKey = str("enckey_1")
 	okmsPrior := okms
 	okmsPrior.CredentialWo, okmsPrior.CertificateWo = types.StringNull(), types.StringNull()
 	newCertificate := okms
@@ -507,7 +481,7 @@ func TestWriteOnlyTwinsApply(t *testing.T) {
 	noCertificate.CertificateWo, noCertificate.CertificateWoVersion = types.StringNull(), types.Int64Null()
 	for _, kc := range []struct {
 		name                string
-		planned             keyProviderModel
+		planned             providerResourceModel
 		credential, cert    any
 		sendsTheCredentials bool
 	}{
@@ -518,15 +492,15 @@ func TestWriteOnlyTwinsApply(t *testing.T) {
 		fake.reset()
 		out, diags := runUpdate(t, keys, okmsPrior, kc.planned)
 		if diags.HasError() {
-			t.Fatalf("key provider, %s: %v", kc.name, diags)
+			t.Fatalf("ovh provider, %s: %v", kc.name, diags)
 		}
-		body := fake.sent("/write/UpdateKeyProvider")
+		body := fake.sent("/write/UpdateProvider")
 		_, sent := body["credential"]
 		if sent != kc.sendsTheCredentials || sent && (body["credential"] != kc.credential || body["certificate"] != kc.cert) {
-			t.Errorf("key provider, %s: credential %v, certificate %v (sent %v)", kc.name, body["credential"], body["certificate"], sent)
+			t.Errorf("ovh provider, %s: credential %v, certificate %v (sent %v)", kc.name, body["credential"], body["certificate"], sent)
 		}
 		if !out.CredentialWo.IsNull() || !out.CertificateWo.IsNull() {
-			t.Errorf("key provider, %s: state holds a twin's value", kc.name)
+			t.Errorf("ovh provider, %s: state holds a twin's value", kc.name)
 		}
 	}
 

@@ -13,20 +13,31 @@ import (
 
 // moveCase is one provider Update: the prior state, the plan, and the
 // requests Core must receive, in order, each as "<path> <body keys>".
-type moveCase[M any] struct {
+type moveCase struct {
 	name           string
-	prior, planned M
+	prior, planned providerResourceModel
 	requests       []string
 }
 
-// providerCore is a fake Core for one provider resource: the move and
-// update requests apply the name, endpoint, credential id and key they
-// carry to the stored record, and answer it (refuse lists the paths
-// answering 403 instead).
+// providerCore is a fake Core for the provider resource: the move and
+// update requests apply the name, endpoint, credential id, key and
+// settings they carry to the stored record, and answer it (refuse lists
+// the paths answering 403 instead).
 type providerCore struct {
-	name, endpoint, key, tokenPath, jwtPath string
-	credentialId                            *string
-	refuse                                  map[string]bool
+	kind, name, endpoint, key, tokenPath, jwtPath string
+	credentialId, role                            *string
+	cacheTtlSecs, pollIntervalSecs                int64
+	refuse                                        map[string]bool
+}
+
+// storedProvider is a providerCore holding prior's record.
+func storedProvider(prior providerResourceModel) *providerCore {
+	return &providerCore{
+		kind: prior.Kind.ValueString(), name: prior.Name.ValueString(), endpoint: prior.Endpoint.ValueString(),
+		key: prior.EncryptionKey.ValueString(), tokenPath: prior.TokenPath.ValueString(), jwtPath: prior.JwtPath.ValueString(),
+		credentialId: prior.CredentialId.ValueStringPointer(), role: prior.Role.ValueStringPointer(),
+		cacheTtlSecs: prior.CacheTtlSecs.ValueInt64(), pollIntervalSecs: prior.PollIntervalSecs.ValueInt64(),
+	}
 }
 
 // handle applies a request carrying params to the stored record,
@@ -58,23 +69,40 @@ func (p *providerCore) handle(path string, params map[string]any) bool {
 			p.credentialId = nil
 		}
 	}
+	if v, ok := params["role"].(string); ok {
+		p.role = &v
+	}
+	if v, ok := params["cache_ttl_secs"].(float64); ok {
+		p.cacheTtlSecs = int64(v)
+	}
+	if v, ok := params["poll_interval_secs"].(float64); ok {
+		p.pollIntervalSecs = int64(v)
+	}
 	return true
 }
 
-// handlers serves the update and move paths with the record record
-// builds from the stored values.
-func (p *providerCore) handlers(update, move string, record func() any) map[string]fakeHandler {
+// record is the stored provider as Core answers it.
+func (p *providerCore) record() client.Provider {
+	r := providerRecord(p.kind, p.name, p.endpoint)
+	r.CredentialId, r.CredentialSet, r.EncryptionKey = p.credentialId, p.key != "", nonEmpty(p.key)
+	r.TokenPath, r.JwtPath, r.Role = nonEmpty(p.tokenPath), nonEmpty(p.jwtPath), p.role
+	r.CacheTtlSecs, r.PollIntervalSecs = p.cacheTtlSecs, p.pollIntervalSecs
+	return r
+}
+
+// handlers serves the update and move paths with the stored record.
+func (p *providerCore) handlers() map[string]fakeHandler {
 	handler := func(path string) fakeHandler {
 		return func(params map[string]any) (int, any) {
 			if !p.handle(path, params) {
 				return http.StatusForbidden, map[string]any{"error": "refused"}
 			}
-			return http.StatusOK, record()
+			return http.StatusOK, p.record()
 		}
 	}
 	return map[string]fakeHandler{
-		"/write/" + update: handler("/write/" + update),
-		"/write/" + move:   handler("/write/" + move),
+		"/write/UpdateProvider":              handler("/write/UpdateProvider"),
+		"/write/UpdateProviderEncryptionKey": handler("/write/UpdateProviderEncryptionKey"),
 	}
 }
 
@@ -107,182 +135,73 @@ func requestsOf(t *testing.T, name string, fake *fakeCore) []string {
 	return out
 }
 
-// TestProviderCredentialKeyMoves checks the secret, filesystem and key
-// provider resources move a stored inline credential onto a new
-// `encryption_key` with their Update*ProviderEncryptionKey whenever the
-// key is the only credential change: the credential is not sent (Core
-// counts a re-sent one as a credential change, a super admin's on a key
-// provider encryption keys live on, verifies it against a `Cicada`
-// remote again and resyncs a filesystem provider's filesystems), the
-// update follows only for the other changes the plan makes, and a new
-// credential, endpoint or `credential_id` keeps the one update carrying
-// the credential under the new key.
+// TestProviderCredentialKeyMoves checks the provider resource moves a
+// stored inline credential onto a new `encryption_key` with
+// UpdateProviderEncryptionKey whenever the key is the only credential
+// change, on every kind: the credential is not sent (Core counts a
+// re-sent one as a credential change, a super admin's on a provider
+// encryption keys live on, verifies it against a `Cicada` remote again
+// and resyncs the sourced filesystems), the update follows only for the
+// other changes the plan makes, and a new credential, endpoint or
+// `credential_id` keeps the one update carrying the credential under
+// the new key.
 func TestProviderCredentialKeyMoves(t *testing.T) {
 	str := types.StringValue
 	const (
-		kpMove   = "/write/UpdateKeyProviderEncryptionKey encryption_key,id"
-		kpUpdate = "/write/UpdateKeyProvider "
-		spMove   = "/write/UpdateSecretProviderEncryptionKey encryption_key,id"
-		spUpdate = "/write/UpdateSecretProvider "
-		fpMove   = "/write/UpdateFilesystemProviderEncryptionKey encryption_key,id"
-		fpUpdate = "/write/UpdateFilesystemProvider "
+		move   = "/write/UpdateProviderEncryptionKey encryption_key,id"
+		update = "/write/UpdateProvider "
 	)
-
-	// cicada_key_provider
-	kp := keyProviderModel{
-		Id: str("keyprov_1"), Name: str("kms"), Kind: str("Vault"), Endpoint: str("https://vault.example.com"),
-		Credential: str("token"), EncryptionKey: str("enckey_1"), CreatedAt: str(testTime), UpdatedAt: str(testTime),
-	}
-	kpWith := func(change func(*keyProviderModel)) keyProviderModel {
-		v := kp
+	vault := vaultProviderValue(nil)
+	with := func(v providerResourceModel, change func(*providerResourceModel)) providerResourceModel {
 		v.EncryptionKey = str("enckey_2")
 		change(&v)
 		return v
 	}
-	ovh := keyProviderValue(ptr("token"), ptr("-----BEGIN CERTIFICATE-----"), nil, nil, nil)
-	ovhMoved := ovh
-	ovhMoved.EncryptionKey = str("enckey_2")
-	inlineParts := "certificate,certificate_key,credential,encryption_key"
-	keyCases := []moveCase[keyProviderModel]{
-		{"key alone", kp, kpWith(func(*keyProviderModel) {}), []string{kpMove}},
-		{"key and name", kp, kpWith(func(v *keyProviderModel) { v.Name = str("kms-2") }), []string{kpMove, kpUpdate + "id,name"}},
-		{"ovh token and certificate, key alone", ovh, ovhMoved, []string{kpMove}},
-		{"key and token", kp, kpWith(func(v *keyProviderModel) { v.Credential = str("token-2") }),
-			[]string{kpUpdate + inlineParts + ",id,name"}},
-		{"key and endpoint", kp, kpWith(func(v *keyProviderModel) { v.Endpoint = str("https://vault-2.example.com") }),
-			[]string{kpUpdate + inlineParts + ",endpoint,id,name"}},
-		{"key and approle", kp, kpWith(func(v *keyProviderModel) { v.CredentialId = str("role") }),
-			[]string{kpUpdate + "certificate,certificate_key,credential,credential_id,encryption_key,id,name"}},
-		{"key and files", kp, func() keyProviderModel {
-			v := kp
-			v.Credential, v.EncryptionKey, v.TokenPath = types.StringNull(), types.StringNull(), str("/etc/vault-token")
-			return v
-		}(), []string{kpUpdate + "id,name,token_path"}},
+	ovh := ovhProviderValue(ptr("token"), ptr("-----BEGIN CERTIFICATE-----"), nil, nil, nil)
+	cicada := cicadaProviderValue(ptr("K_a_K"), "S_a_S")
+	git := gitProviderValue(ptr("ghp_1"), ptr("enckey_1"), nil)
+	cases := []moveCase{
+		{"key alone", vault, with(vault, func(*providerResourceModel) {}), []string{move}},
+		{"key and name", vault, with(vault, func(v *providerResourceModel) { v.Name = str("vault-2") }), []string{move, update + "id,name"}},
+		{"key and cache ttl", vault, with(vault, func(v *providerResourceModel) { v.CacheTtlSecs = types.Int64Value(60) }),
+			[]string{move, update + "cache_ttl_secs,id,name"}},
+		{"ovh token and certificate, key alone", ovh, with(ovh, func(*providerResourceModel) {}), []string{move}},
+		{"key and token", vault, with(vault, func(v *providerResourceModel) { v.Credential = str("token-2") }),
+			[]string{update + "credential,encryption_key,id,name"}},
+		{"key and endpoint", vault, with(vault, func(v *providerResourceModel) { v.Endpoint = str("https://vault-2.example.com") }),
+			[]string{update + "credential,encryption_key,endpoint,id,name"}},
+		{"key and approle", vault, with(vault, func(v *providerResourceModel) { v.CredentialId = str("role") }),
+			[]string{update + "credential,credential_id,encryption_key,id,name"}},
+		{"key and files", vault, vaultFileValue("/etc/vault-token"), []string{update + "id,name,token_path"}},
 		// A workload identity holds no credential: nothing moves, the
 		// switch is an update (its stored credential is cleared).
-		{"identity", kp, func() keyProviderModel {
-			v := kp
-			v.Credential, v.EncryptionKey = types.StringNull(), types.StringNull()
-			v.JwtPath, v.Role = str("/var/run/secrets/token"), str("cicada")
-			return v
-		}(), []string{kpUpdate + "id,jwt_path,name,role"}},
+		{"identity", vault, withIdentity(vault, "/var/run/secrets/token"), []string{update + "id,jwt_path,name,role"}},
+		{"cicada key alone (never verified)", cicada, with(cicada, func(*providerResourceModel) {}), []string{move}},
+		{"cicada key and remote api key", cicada, with(cicada, func(v *providerResourceModel) { v.CredentialId = str("K_b_K") }),
+			[]string{update + "credential,credential_id,encryption_key,id,name"}},
+		{"git key alone (no resync)", git, with(git, func(*providerResourceModel) {}), []string{move}},
+		{"git key and poll interval", git, with(git, func(v *providerResourceModel) { v.PollIntervalSecs = types.Int64Value(60) }),
+			[]string{move, update + "id,name,poll_interval_secs"}},
+		{"git key and token", git, with(git, func(v *providerResourceModel) { v.Credential = str("ghp_2") }),
+			[]string{update + "credential,encryption_key,id,name"}},
+		{"git key and endpoint", git, with(git, func(v *providerResourceModel) { v.Endpoint = str("https://git.example.com") }),
+			[]string{update + "credential,encryption_key,endpoint,id,name"}},
 	}
-	for _, c := range keyCases {
-		stored := &providerCore{name: c.prior.Name.ValueString(), endpoint: c.prior.Endpoint.ValueString(), key: c.prior.EncryptionKey.ValueString()}
-		fake, cl := newFakeCore(t, stored.handlers("UpdateKeyProvider", "UpdateKeyProviderEncryptionKey", func() any {
-			return client.KeyProvider{
-				Id: "keyprov_1", Name: stored.name, Kind: c.prior.Kind.ValueString(), Endpoint: stored.endpoint,
-				KmsId: c.prior.KmsId.ValueStringPointer(), CredentialId: stored.credentialId, CredentialSet: stored.key != "",
-				EncryptionKey: nonEmpty(stored.key), TokenPath: nonEmpty(stored.tokenPath), JwtPath: nonEmpty(stored.jwtPath),
-				Role: c.planned.Role.ValueStringPointer(), CreatedAt: testTime, UpdatedAt: testTime,
-			}
-		}))
-		out, diags := runUpdate(t, &keyProviderResource{baseResource{client: cl}}, c.prior, c.planned)
+	for _, c := range cases {
+		stored := storedProvider(c.prior)
+		fake, cl := newFakeCore(t, stored.handlers())
+		out, diags := runUpdate(t, &providerResource{baseResource{client: cl}}, c.prior, c.planned)
 		if diags.HasError() {
-			t.Errorf("key provider %s: %v", c.name, diags)
+			t.Errorf("%s: %v", c.name, diags)
 			continue
 		}
 		if got := requestsOf(t, c.name, fake); strings.Join(got, " | ") != strings.Join(c.requests, " | ") {
-			t.Errorf("key provider %s: requests %v, want %v", c.name, got, c.requests)
+			t.Errorf("%s: requests %v, want %v", c.name, got, c.requests)
 		}
-		if out.Name != c.planned.Name || out.EncryptionKey != c.planned.EncryptionKey || out.Credential != c.planned.Credential {
-			t.Errorf("key provider %s: state %+v", c.name, out)
-		}
-	}
-
-	// cicada_secret_provider
-	sp := secretProviderValue("Vault", nil)
-	spWith := func(v secretProviderModel, change func(*secretProviderModel)) secretProviderModel {
-		v.EncryptionKey = str("enckey_2")
-		change(&v)
-		return v
-	}
-	cicada := cicadaSecretProviderValue(ptr("K_a_K"), "S_a_S")
-	secretCases := []moveCase[secretProviderModel]{
-		{"key alone", sp, spWith(sp, func(*secretProviderModel) {}), []string{spMove}},
-		{"key and cache ttl", sp, spWith(sp, func(v *secretProviderModel) { v.CacheTtlSecs = types.Int64Value(60) }),
-			[]string{spMove, spUpdate + "cache_ttl_secs,endpoint,id,name"}},
-		{"cicada key alone (never verified)", cicada, spWith(cicada, func(*secretProviderModel) {}), []string{spMove}},
-		{"key and credential", sp, spWith(sp, func(v *secretProviderModel) { v.Credential = str("token-2") }),
-			[]string{spUpdate + "cache_ttl_secs,credential,encryption_key,endpoint,id,name"}},
-		{"key and endpoint", sp, spWith(sp, func(v *secretProviderModel) { v.Endpoint = str("https://vault-2.example.com") }),
-			[]string{spUpdate + "cache_ttl_secs,credential,encryption_key,endpoint,id,name"}},
-		{"cicada key and remote api key", cicada, spWith(cicada, func(v *secretProviderModel) { v.CredentialId = str("K_b_K") }),
-			[]string{spUpdate + "cache_ttl_secs,credential,credential_id,encryption_key,endpoint,id,name"}},
-		{"identity", sp, func() secretProviderModel {
-			v := sp
-			v.Credential, v.EncryptionKey = types.StringNull(), types.StringNull()
-			v.JwtPath, v.Role = str("/var/run/secrets/token"), str("cicada")
-			return v
-		}(), []string{spUpdate + "cache_ttl_secs,endpoint,id,jwt_path,name,role"}},
-	}
-	for _, c := range secretCases {
-		stored := &providerCore{name: c.prior.Name.ValueString(), endpoint: c.prior.Endpoint.ValueString(),
-			key: c.prior.EncryptionKey.ValueString(), credentialId: c.prior.CredentialId.ValueStringPointer()}
-		ttl := c.planned.CacheTtlSecs.ValueInt64()
-		fake, cl := newFakeCore(t, stored.handlers("UpdateSecretProvider", "UpdateSecretProviderEncryptionKey", func() any {
-			return client.SecretProvider{
-				Id: "secprov_1", Name: stored.name, Kind: c.prior.Kind.ValueString(), Endpoint: stored.endpoint,
-				CredentialId: stored.credentialId, CredentialSet: stored.key != "", EncryptionKey: nonEmpty(stored.key),
-				JwtPath: nonEmpty(stored.jwtPath), Role: c.planned.Role.ValueStringPointer(),
-				CacheTtlSecs: ttl, CreatedAt: testTime, UpdatedAt: testTime,
-			}
-		}))
-		out, diags := runUpdate(t, &secretProviderResource{baseResource{client: cl}}, c.prior, c.planned)
-		if diags.HasError() {
-			t.Errorf("secret provider %s: %v", c.name, diags)
-			continue
-		}
-		if got := requestsOf(t, c.name, fake); strings.Join(got, " | ") != strings.Join(c.requests, " | ") {
-			t.Errorf("secret provider %s: requests %v, want %v", c.name, got, c.requests)
-		}
-		if out.EncryptionKey != c.planned.EncryptionKey || out.Credential != c.planned.Credential ||
-			out.CredentialId != c.planned.CredentialId {
-			t.Errorf("secret provider %s: state %+v", c.name, out)
-		}
-	}
-
-	// cicada_filesystem_provider
-	fp := filesystemProviderValue(ptr("ghp_1"), ptr("enckey_1"), nil)
-	fpWith := func(v filesystemProviderModel, change func(*filesystemProviderModel)) filesystemProviderModel {
-		v.EncryptionKey = str("enckey_2")
-		change(&v)
-		return v
-	}
-	remote := cicadaFilesystemProviderValue(ptr("K_a_K"), ptr("S_a_S"), nil)
-	filesystemCases := []moveCase[filesystemProviderModel]{
-		{"key alone (no resync)", fp, fpWith(fp, func(*filesystemProviderModel) {}), []string{fpMove}},
-		{"key and poll interval", fp, fpWith(fp, func(v *filesystemProviderModel) { v.PollIntervalSecs = types.Int64Value(60) }),
-			[]string{fpMove, fpUpdate + "id,name,poll_interval_secs"}},
-		{"key and token", fp, fpWith(fp, func(v *filesystemProviderModel) { v.Credential = str("ghp_2") }),
-			[]string{fpUpdate + "credential,encryption_key,id,name,poll_interval_secs"}},
-		{"key and endpoint", fp, fpWith(fp, func(v *filesystemProviderModel) { v.Endpoint = str("https://git.example.com") }),
-			[]string{fpUpdate + "credential,encryption_key,endpoint,id,name,poll_interval_secs"}},
-		{"cicada key alone", remote, fpWith(remote, func(*filesystemProviderModel) {}), []string{fpMove}},
-		{"cicada key and remote api key", remote, fpWith(remote, func(v *filesystemProviderModel) { v.CredentialId = str("K_b_K") }),
-			[]string{fpUpdate + "credential,credential_id,encryption_key,id,name,poll_interval_secs"}},
-	}
-	for _, c := range filesystemCases {
-		stored := &providerCore{name: c.prior.Name.ValueString(), endpoint: c.prior.Endpoint.ValueString(),
-			key: c.prior.EncryptionKey.ValueString(), credentialId: c.prior.CredentialId.ValueStringPointer()}
-		interval := c.planned.PollIntervalSecs.ValueInt64()
-		fake, cl := newFakeCore(t, stored.handlers("UpdateFilesystemProvider", "UpdateFilesystemProviderEncryptionKey", func() any {
-			return client.FilesystemProvider{
-				Id: "fsprov_1", Name: stored.name, Kind: c.prior.Kind.ValueString(), Endpoint: stored.endpoint,
-				CredentialId: stored.credentialId, PollIntervalSecs: interval, CredentialSet: true,
-				EncryptionKey: ptr(stored.key), CreatedAt: testTime, UpdatedAt: testTime,
-			}
-		}))
-		out, diags := runUpdate(t, &filesystemProviderResource{baseResource{client: cl}}, c.prior, c.planned)
-		if diags.HasError() {
-			t.Errorf("filesystem provider %s: %v", c.name, diags)
-			continue
-		}
-		if got := requestsOf(t, c.name, fake); strings.Join(got, " | ") != strings.Join(c.requests, " | ") {
-			t.Errorf("filesystem provider %s: requests %v, want %v", c.name, got, c.requests)
-		}
-		if out.EncryptionKey != c.planned.EncryptionKey || out.Credential != c.planned.Credential {
-			t.Errorf("filesystem provider %s: state %+v", c.name, out)
+		if out.Name != c.planned.Name || out.EncryptionKey != c.planned.EncryptionKey || out.Credential != c.planned.Credential ||
+			out.CredentialId != c.planned.CredentialId || out.CacheTtlSecs != c.planned.CacheTtlSecs ||
+			out.PollIntervalSecs != c.planned.PollIntervalSecs {
+			t.Errorf("%s: state %+v", c.name, out)
 		}
 	}
 }
@@ -293,12 +212,9 @@ func TestProviderCredentialKeyMoves(t *testing.T) {
 // move, so the next plan only retries the rest.
 func TestProviderCredentialKeyMoveFailures(t *testing.T) {
 	str := types.StringValue
-	prior := keyProviderModel{
-		Id: str("keyprov_1"), Name: str("kms"), Kind: str("Vault"), Endpoint: str("https://vault.example.com"),
-		Credential: str("token"), EncryptionKey: str("enckey_1"), CreatedAt: str(testTime), UpdatedAt: str(testTime),
-	}
+	prior := vaultProviderValue(nil)
 	planned := prior
-	planned.Name, planned.EncryptionKey = str("kms-2"), str("enckey_2")
+	planned.Name, planned.EncryptionKey = str("vault-2"), str("enckey_2")
 	for _, c := range []struct {
 		name     string
 		refuse   string
@@ -306,20 +222,16 @@ func TestProviderCredentialKeyMoveFailures(t *testing.T) {
 		says     string
 		key      string // the key state records, "" for no state set
 	}{
-		{"move refused", "/write/UpdateKeyProviderEncryptionKey",
-			[]string{"/write/UpdateKeyProviderEncryptionKey encryption_key,id"}, "Failed to move the key provider's credential", ""},
-		{"update refused after the move", "/write/UpdateKeyProvider",
-			[]string{"/write/UpdateKeyProviderEncryptionKey encryption_key,id", "/write/UpdateKeyProvider id,name"},
-			"Failed to update key provider", "enckey_2"},
+		{"move refused", "/write/UpdateProviderEncryptionKey",
+			[]string{"/write/UpdateProviderEncryptionKey encryption_key,id"}, "Failed to move the provider's credential", ""},
+		{"update refused after the move", "/write/UpdateProvider",
+			[]string{"/write/UpdateProviderEncryptionKey encryption_key,id", "/write/UpdateProvider id,name"},
+			"Failed to update provider", "enckey_2"},
 	} {
-		stored := &providerCore{name: "kms", endpoint: "https://vault.example.com", key: "enckey_1", refuse: map[string]bool{c.refuse: true}}
-		fake, cl := newFakeCore(t, stored.handlers("UpdateKeyProvider", "UpdateKeyProviderEncryptionKey", func() any {
-			return client.KeyProvider{
-				Id: "keyprov_1", Name: stored.name, Kind: "Vault", Endpoint: stored.endpoint, CredentialSet: true,
-				EncryptionKey: ptr(stored.key), CreatedAt: testTime, UpdatedAt: testTime,
-			}
-		}))
-		out, diags := runUpdate(t, &keyProviderResource{baseResource{client: cl}}, prior, planned)
+		stored := storedProvider(prior)
+		stored.refuse = map[string]bool{c.refuse: true}
+		fake, cl := newFakeCore(t, stored.handlers())
+		out, diags := runUpdate(t, &providerResource{baseResource{client: cl}}, prior, planned)
 		if !errorsContain(diags, c.says) {
 			t.Errorf("%s: diagnostics %v", c.name, diags)
 		}
@@ -330,43 +242,26 @@ func TestProviderCredentialKeyMoveFailures(t *testing.T) {
 			t.Errorf("%s: state records key %v, want %q", c.name, out.EncryptionKey, c.key)
 		}
 		// The state recorded after the move is Core's: the old name.
-		if c.key != "" && (out.Name.ValueString() != "kms" || out.Credential.ValueString() != "token") {
+		if c.key != "" && (out.Name.ValueString() != "vault" || out.Credential.ValueString() != "token") {
 			t.Errorf("%s: state %+v", c.name, out)
 		}
 	}
 }
 
 // TestProviderCredentialKeyMovePlan checks a new `encryption_key` plans
-// an in-place update of each provider, while leaving `encryption_key`
-// out of a secret / filesystem provider's configuration keeps the key
-// the credential rests under (no move).
+// an in-place update of a provider of any kind, while leaving it out of
+// a configuration holding an inline credential keeps the key the
+// credential rests under (no move).
 func TestProviderCredentialKeyMovePlan(t *testing.T) {
-	sp := secretProviderValue("Vault", nil)
-	fp := filesystemProviderValue(ptr("ghp_1"), ptr("enckey_1"), nil)
-	kp := keyProviderModel{
-		Id: types.StringValue("keyprov_1"), Name: types.StringValue("kms"), Kind: types.StringValue("Vault"),
-		Endpoint: types.StringValue("https://vault.example.com"), Credential: types.StringValue("token"),
-		EncryptionKey: types.StringValue("enckey_1"), CreatedAt: types.StringValue(testTime), UpdatedAt: types.StringValue(testTime),
-	}
+	vault, git := vaultProviderValue(nil), gitProviderValue(ptr("ghp_1"), ptr("enckey_1"), nil)
 	// planned is a plan's key, the attributes it replaces the provider
 	// for, and its errors.
 	type planned struct {
 		key           string
 		replace, errs []string
 	}
-	secret := func(key *string) planned {
-		out := planResourceChange(t, "cicada_secret_provider", &secretProviderResource{}, &sp, secretProviderConfig(key))
-		return planned{out.model.EncryptionKey.ValueString(), out.replace, out.errors()}
-	}
-	filesystem := func(key *string) planned {
-		out := planResourceChange(t, "cicada_filesystem_provider", &filesystemProviderResource{}, &fp, filesystemProviderConfig(key))
-		return planned{out.model.EncryptionKey.ValueString(), out.replace, out.errors()}
-	}
-	keyProvider := func(key string) planned {
-		out := planResourceChange(t, "cicada_key_provider", &keyProviderResource{}, &kp, map[string]tftypes.Value{
-			"name": tfString("kms"), "kind": tfString("Vault"), "endpoint": tfString("https://vault.example.com"),
-			"credential": tfString("token"), "encryption_key": tfString(key),
-		})
+	plan := func(prior *providerResourceModel, config map[string]tftypes.Value) planned {
+		out := planResourceChange(t, "cicada_provider", &providerResource{}, prior, config)
 		return planned{out.model.EncryptionKey.ValueString(), out.replace, out.errors()}
 	}
 	for _, c := range []struct {
@@ -374,11 +269,10 @@ func TestProviderCredentialKeyMovePlan(t *testing.T) {
 		got  planned
 		want string
 	}{
-		{"secret provider, new key", secret(ptr("enckey_2")), "enckey_2"},
-		{"secret provider, key left out", secret(nil), "enckey_1"},
-		{"filesystem provider, new key", filesystem(ptr("enckey_2")), "enckey_2"},
-		{"filesystem provider, key left out", filesystem(nil), "enckey_1"},
-		{"key provider, new key", keyProvider("enckey_2"), "enckey_2"},
+		{"vault, new key", plan(&vault, vaultProviderConfig(ptr("enckey_2"))), "enckey_2"},
+		{"vault, key left out", plan(&vault, vaultProviderConfig(nil)), "enckey_1"},
+		{"git, new key", plan(&git, gitProviderConfig(ptr("enckey_2"))), "enckey_2"},
+		{"git, key left out", plan(&git, gitProviderConfig(nil)), "enckey_1"},
 	} {
 		if len(c.got.errs) > 0 || len(c.got.replace) > 0 || c.got.key != c.want {
 			t.Errorf("%s: planned key %q (want %q), replaced for %v, errors %v", c.name, c.got.key, c.want, c.got.replace, c.got.errs)
@@ -386,10 +280,10 @@ func TestProviderCredentialKeyMovePlan(t *testing.T) {
 	}
 }
 
-// secretProviderConfig / filesystemProviderConfig configure the
-// secretProviderValue / filesystemProviderValue providers, with
+// vaultProviderConfig / gitProviderConfig configure the
+// vaultProviderValue / gitProviderValue providers, with
 // `encryption_key` when key is set.
-func secretProviderConfig(key *string) map[string]tftypes.Value {
+func vaultProviderConfig(key *string) map[string]tftypes.Value {
 	config := map[string]tftypes.Value{
 		"name": tfString("vault"), "kind": tfString("Vault"), "endpoint": tfString("https://vault.example.com"),
 		"credential": tfString("token"), "cache_ttl_secs": tftypes.NewValue(tftypes.Number, 120),
@@ -400,7 +294,7 @@ func secretProviderConfig(key *string) map[string]tftypes.Value {
 	return config
 }
 
-func filesystemProviderConfig(key *string) map[string]tftypes.Value {
+func gitProviderConfig(key *string) map[string]tftypes.Value {
 	config := map[string]tftypes.Value{
 		"name": tfString("github"), "kind": tfString("Git"), "endpoint": tfString("https://github.com"),
 		"credential": tfString("ghp_1"), "poll_interval_secs": tftypes.NewValue(tftypes.Number, 300),
@@ -411,100 +305,88 @@ func filesystemProviderConfig(key *string) map[string]tftypes.Value {
 	return config
 }
 
-// TestSharedCredentialRules pins the one rule the secret and filesystem
-// providers share for their inline credential (credentialMove,
-// credentialResent): a new `encryption_key` alone moves the stored
-// credential without sending it; the credential travels, under the
-// planned key, when it or its key changes along with anything else
-// about it, after an import (state holds none), on the switch from a
-// credential file or a workload identity (neither stores a credential),
-// and with a new endpoint or a `Cicada` provider's new
-// `credential_id`; an unrelated update sends nothing. Both resources
-// answer the same for the same credential. The write-only twin follows
-// the same rules with its version in the value's place (D21): a new
-// version, or a switch between the forms, sends it, a new key alone
-// under the same version moves it.
-func TestSharedCredentialRules(t *testing.T) {
+// TestProviderCredentialRules pins the rules of the inline credential
+// (providerCredentialMove, and whether the update body carries the
+// credential): a new `encryption_key` alone moves the stored credential
+// without sending it; the credential travels, under the planned key,
+// when it or its key changes along with anything else about it, after
+// an import (state holds none), on the switch from a credential file or
+// a workload identity (neither stores a credential), and with a new
+// endpoint or a `Cicada` provider's new `credential_id`; an unrelated
+// update sends nothing. The write-only twin follows the same rules with
+// its version in the value's place (D21): a new version, or a switch
+// between the forms, sends it, a new key alone under the same version
+// moves it.
+func TestProviderCredentialRules(t *testing.T) {
 	str := types.StringValue
 	null := types.StringNull()
-	base := providerCredential{
-		credential: secretInput{name: "credential", value: str("token")}, encryptionKey: str("enckey_1"), tokenPath: null,
-		jwtPath: null, target: providerTarget{"Vault", str("https://vault.example.com"), null, null},
-	}
-	with := func(change func(*providerCredential)) providerCredential {
+	base := vaultProviderValue(nil)
+	with := func(change func(*providerResourceModel)) providerResourceModel {
 		c := base
 		change(&c)
 		return c
 	}
-	newKey := func(c *providerCredential) { c.encryptionKey = str("enckey_2") }
+	newKey := func(c *providerResourceModel) { c.EncryptionKey = str("enckey_2") }
 	// twin is the credential as `credential_wo` under version v: a
 	// state's never holds the value, a plan's does (from the
 	// configuration).
-	twin := func(v int64, value string) func(*providerCredential) {
-		return func(c *providerCredential) {
-			c.credential = secretInput{name: "credential", writeOnly: types.StringValue(value), version: types.Int64Value(v)}
+	twin := func(v int64, value string) func(*providerResourceModel) {
+		return func(c *providerResourceModel) {
+			c.Credential, c.CredentialWoVersion = null, types.Int64Value(v)
+			c.CredentialWo = types.StringValue(value)
 			if value == "" {
-				c.credential.writeOnly = null
+				c.CredentialWo = null
 			}
+		}
+	}
+	toFile := func(c *providerResourceModel) { c.Credential, c.EncryptionKey, c.TokenPath = null, null, str("/t") }
+	toIdentity := func(c *providerResourceModel) {
+		c.Credential, c.EncryptionKey, c.JwtPath, c.Role = null, null, str("/j"), str("cicada")
+	}
+	cicada := func(credentialId string) func(*providerResourceModel) {
+		return func(c *providerResourceModel) {
+			c.Kind, c.Endpoint, c.CredentialId = str("Cicada"), str("https://cicada.example.com"), str(credentialId)
+			c.Credential = str("S_a_S")
 		}
 	}
 	for _, c := range []struct {
 		name        string
-		state, plan providerCredential
+		state, plan providerResourceModel
 		move        string
 		resent      bool
 	}{
 		{"unchanged", base, base, "", false},
 		{"key alone", base, with(newKey), "enckey_2", false},
-		{"planned key not known yet", base, with(func(c *providerCredential) { c.encryptionKey = types.StringUnknown() }), "", true},
-		{"new credential", base, with(func(c *providerCredential) { c.credential.value = str("token-2") }), "", true},
-		{"new credential and key", base, with(func(c *providerCredential) { newKey(c); c.credential.value = str("token-2") }), "", true},
-		{"new endpoint", base, with(func(c *providerCredential) {
-			c.target.endpoint = str("https://vault-2.example.com")
-		}), "", true},
-		{"new key and endpoint", base, with(func(c *providerCredential) {
+		{"planned key not known yet", base, with(func(c *providerResourceModel) { c.EncryptionKey = types.StringUnknown() }), "", true},
+		{"new credential", base, with(func(c *providerResourceModel) { c.Credential = str("token-2") }), "", true},
+		{"new credential and key", base, with(func(c *providerResourceModel) { newKey(c); c.Credential = str("token-2") }), "", true},
+		{"new endpoint", base, with(func(c *providerResourceModel) { c.Endpoint = str("https://vault-2.example.com") }), "", true},
+		{"new key and endpoint", base, with(func(c *providerResourceModel) {
 			newKey(c)
-			c.target.endpoint = str("https://vault-2.example.com")
+			c.Endpoint = str("https://vault-2.example.com")
 		}), "", true},
-		{"new key and approle", base, with(func(c *providerCredential) { newKey(c); c.target.credentialId = str("role") }), "", true},
-		{"after an import", with(func(c *providerCredential) { c.credential.value = null }), base, "", true},
-		{"from a credential file", with(func(c *providerCredential) { c.credential.value, c.encryptionKey, c.tokenPath = null, null, str("/t") }),
-			base, "", true},
-		{"to a credential file", base, with(func(c *providerCredential) { c.credential.value, c.encryptionKey, c.tokenPath = null, null, str("/t") }),
-			"", false},
-		{"from a workload identity", with(func(c *providerCredential) { c.credential.value, c.encryptionKey, c.jwtPath = null, null, str("/j") }),
-			base, "", true},
-		{"to a workload identity", base, with(func(c *providerCredential) { c.credential.value, c.encryptionKey, c.jwtPath = null, null, str("/j") }),
-			"", false},
+		{"new key and approle", base, with(func(c *providerResourceModel) { newKey(c); c.CredentialId = str("role") }), "", true},
+		{"after an import", with(func(c *providerResourceModel) { c.Credential = null }), base, "", true},
+		{"from a credential file", with(toFile), base, "", true},
+		{"to a credential file", base, with(toFile), "", false},
+		{"from a workload identity", with(toIdentity), base, "", true},
+		{"to a workload identity", base, with(toIdentity), "", false},
 		{"twin, same version", with(twin(1, "")), with(twin(1, "token")), "", false},
 		{"twin, new value under the same version", with(twin(1, "")), with(twin(1, "token-2")), "", false},
 		{"twin, new version", with(twin(1, "")), with(twin(2, "token-2")), "", true},
-		{"twin, key alone", with(twin(1, "")), with(func(c *providerCredential) { twin(1, "token")(c); newKey(c) }), "enckey_2", false},
+		{"twin, key alone", with(twin(1, "")), with(func(c *providerResourceModel) { twin(1, "token")(c); newKey(c) }), "enckey_2", false},
 		{"plain to twin", base, with(twin(1, "token")), "", true},
 		{"twin to plain", with(twin(1, "")), base, "", true},
-		{"twin after an import", with(func(c *providerCredential) { c.credential.value = null }), with(twin(1, "token")), "", true},
-		{"cicada, new api key", with(func(c *providerCredential) { c.target.kind, c.target.credentialId = "Cicada", str("K_a_K") }),
-			with(func(c *providerCredential) { c.target.kind, c.target.credentialId = "Cicada", str("K_b_K") }), "", true},
+		{"twin after an import", with(func(c *providerResourceModel) { c.Credential = null }), with(twin(1, "token")), "", true},
+		{"cicada, new api key", with(cicada("K_a_K")), with(cicada("K_b_K")), "", true},
+		{"cicada, key alone", with(cicada("K_a_K")), with(func(c *providerResourceModel) { cicada("K_a_K")(c); newKey(c) }), "enckey_2", false},
 	} {
-		if move := credentialMove(c.plan, c.state); move != c.move {
+		plan, state := c.plan, c.state
+		if move := providerCredentialMove(&plan, &state); move != c.move {
 			t.Errorf("%s: moves onto %q, want %q", c.name, move, c.move)
 		}
-		if resent := credentialResent(c.plan, c.state); resent != c.resent {
+		if _, resent := providerUpdateBody(&plan, &state)["credential"]; resent != c.resent {
 			t.Errorf("%s: resent = %v, want %v", c.name, resent, c.resent)
-		}
-		// Both resources map their model onto the same credential.
-		kind := c.plan.target.kind
-		input := c.plan.credential
-		secret := secretProviderModel{Kind: str(kind), Endpoint: c.plan.target.endpoint, AuthEndpoint: null,
-			CredentialId: c.plan.target.credentialId, Credential: input.value, CredentialWo: input.writeOnly,
-			CredentialWoVersion: input.version, EncryptionKey: c.plan.encryptionKey, TokenPath: c.plan.tokenPath,
-			JwtPath: c.plan.jwtPath}
-		filesystem := filesystemProviderModel{Kind: str(kind), Endpoint: c.plan.target.endpoint,
-			CredentialId: c.plan.target.credentialId, Credential: input.value, CredentialWo: input.writeOnly,
-			CredentialWoVersion: input.version, EncryptionKey: c.plan.encryptionKey, TokenPath: c.plan.tokenPath,
-			JwtPath: c.plan.jwtPath}
-		if secret.credential() != c.plan || filesystem.credential() != c.plan {
-			t.Errorf("%s: models map to %+v / %+v, want %+v", c.name, secret.credential(), filesystem.credential(), c.plan)
 		}
 	}
 }

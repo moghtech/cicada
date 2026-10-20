@@ -16,12 +16,11 @@ import { type ConfigGroupArgs, InfoRow } from "mogh_ui";
 import { type ReactNode } from "react";
 
 /**
- * What the key, secret and filesystem provider pages share: the
- * Connection group of their config, the Auth details row and the
- * save plan runner.
+ * The Connection group of the provider page's config, the Auth
+ * details row and the save plan runner.
  */
 
-/** The Connection group's fields of a provider page's config: the
+/** The Connection group's fields of the provider page's config: the
  * endpoint (and a warning for a plain http one), the auth endpoint
  * of a kind authenticating at a separate one (`authEndpoint`: the
  * input, `false` for a hidden one on a page whose kinds may take
@@ -172,7 +171,7 @@ export function ProviderAuthRow({
   );
 }
 
-/** Runs a provider page's save plan: a plan error is shown and
+/** Runs the provider page's save plan: a plan error is shown and
  * thrown (the config keeps its draft), else the update goes first,
  * then the move of the stored credential to another key. */
 export async function runProviderSave<U, M>(

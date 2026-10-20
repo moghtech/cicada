@@ -33,19 +33,17 @@ pub mod device;
 pub mod encryption_key;
 pub mod environment;
 pub mod filesystem;
-pub mod filesystem_provider;
 pub mod group;
-pub mod key_provider;
 pub mod log;
 pub mod login_provider;
 pub mod node;
 pub mod onboarding_key;
 pub mod policy;
+pub mod provider;
 pub mod recovery_key;
 pub mod search;
 pub mod secret;
 pub mod secret_mapping;
-pub mod secret_provider;
 pub mod signing_key;
 pub mod trusted_issuer;
 pub mod user;
@@ -99,9 +97,7 @@ macro_rules! admin_config {
 }
 
 admin_config!(
-  cicada_client::entities::secret_provider::SecretProviderRecord,
-  cicada_client::entities::filesystem_provider::FilesystemProviderRecord,
-  cicada_client::entities::key_provider::KeyProviderRecord,
+  cicada_client::entities::provider::ProviderRecord,
   cicada_client::entities::encryption_key::EncryptionKeyEntity,
 );
 
@@ -235,20 +231,10 @@ pub(crate) enum ReadRequest {
   ListSecretMappings(ListSecretMappings),
   GetSecretMapping(GetSecretMapping),
 
-  // ==== SECRET PROVIDER ====
-  ListSecretProviders(ListSecretProviders),
-  ListArchivedSecretProviders(ListArchivedSecretProviders),
-  GetSecretProvider(GetSecretProvider),
-
-  // ==== FILESYSTEM PROVIDER ====
-  ListFilesystemProviders(ListFilesystemProviders),
-  ListArchivedFilesystemProviders(ListArchivedFilesystemProviders),
-  GetFilesystemProvider(GetFilesystemProvider),
-
-  // ==== KEY PROVIDER ====
-  ListKeyProviders(ListKeyProviders),
-  ListArchivedKeyProviders(ListArchivedKeyProviders),
-  GetKeyProvider(GetKeyProvider),
+  // ==== PROVIDER ====
+  ListProviders(ListProviders),
+  ListArchivedProviders(ListArchivedProviders),
+  GetProvider(GetProvider),
 
   // ==== LOGIN PROVIDER ====
   ListLoginProviders(ListLoginProviders),
@@ -339,15 +325,9 @@ impl ReadRequest {
       | ListArchivedSecrets(_)
       | ListSecretMappings(_)
       | GetSecretMapping(_)
-      | ListSecretProviders(_)
-      | ListArchivedSecretProviders(_)
-      | GetSecretProvider(_)
-      | ListFilesystemProviders(_)
-      | ListArchivedFilesystemProviders(_)
-      | GetFilesystemProvider(_)
-      | ListKeyProviders(_)
-      | ListArchivedKeyProviders(_)
-      | GetKeyProvider(_)
+      | ListProviders(_)
+      | ListArchivedProviders(_)
+      | GetProvider(_)
       | ListLoginProviders(_)
       | ListTrustedIssuers(_)
       | ListTrustedIssuerRules(_)
@@ -471,14 +451,8 @@ impl ReadRequest {
       ListSecrets(r) => check_search_terms(&r.terms),
       ListArchivedSecrets(r) => check_search_terms(&r.terms),
       ListSecretMappings(r) => check_search_terms(&r.terms),
-      ListSecretProviders(r) => check_search_terms(&r.terms),
-      ListArchivedSecretProviders(r) => check_search_terms(&r.terms),
-      ListFilesystemProviders(r) => check_search_terms(&r.terms),
-      ListArchivedFilesystemProviders(r) => {
-        check_search_terms(&r.terms)
-      }
-      ListKeyProviders(r) => check_search_terms(&r.terms),
-      ListArchivedKeyProviders(r) => check_search_terms(&r.terms),
+      ListProviders(r) => check_search_terms(&r.terms),
+      ListArchivedProviders(r) => check_search_terms(&r.terms),
       ListEncryptionKeys(r) => check_search_terms(&r.terms),
       ListArchivedEncryptionKeys(r) => check_search_terms(&r.terms),
       ListApiKeys(r) => check_search_terms(&r.terms),
@@ -508,9 +482,7 @@ impl ReadRequest {
       | GetSecretInfo(_)
       | FindSecret(_)
       | GetSecretMapping(_)
-      | GetSecretProvider(_)
-      | GetFilesystemProvider(_)
-      | GetKeyProvider(_)
+      | GetProvider(_)
       | ListLoginProviders(_)
       | ListTrustedIssuers(_)
       | ListTrustedIssuerRules(_)

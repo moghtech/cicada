@@ -9,10 +9,9 @@ use cicada_client::{
       EncryptionKeyRecord, EncryptionKeySortBy,
     },
     filesystem::FilesystemRecord,
-    key_provider::KeyProviderId,
     node::NodeListItem,
+    provider::ProviderId,
     secret::SecretListItem,
-    secret_provider::SecretProviderRecord,
   },
 };
 use mogh_error::{
@@ -30,7 +29,7 @@ use crate::db::{
   row::{
     CHECKPOINT_LIST_COLS, NODE_LIST_COLS, SECRET_LIST_COLS,
     checkpoint_list_item, encryption_key_record, filesystem_record,
-    node_list_item, secret_list_item, secret_provider_record,
+    node_list_item, secret_list_item,
   },
   sql::{
     InsertBuilder, Page, Sort, SortKeys, SortWhitelist,
@@ -72,7 +71,7 @@ pub async fn list_all_encryption_keys(
   terms: &[String],
   page: Page,
   sort: Sort<EncryptionKeySortBy>,
-  provider: Option<&KeyProviderId>,
+  provider: Option<&ProviderId>,
 ) -> mogh_error::Result<Vec<EncryptionKeyRecord>> {
   let (limit, offset) = page.binds();
   let order = sort.order();
@@ -139,7 +138,7 @@ pub async fn count_encryption_keys() -> mogh_error::Result<i64> {
 /// items referencing it, one clause per table. Filesystems /
 /// environments using it as their default key, nodes / secrets
 /// holding data under it, checkpoints of an active node or secret
-/// encrypted with it, and secret / filesystem / key / login
+/// encrypted with it, and provider / login
 /// providers holding an inline credential encrypted with it (key
 /// providers: as their bootstrap key; login providers, which are
 /// never archived: their client secret), and users whose TOTP
@@ -167,11 +166,7 @@ const ENCRYPTION_KEY_IN_USE: &str = "SELECT
              WHERE n.id = c.node_id AND n.archived IS NULL)
         OR EXISTS(SELECT 1 FROM secrets s
              WHERE s.id = c.secret_id AND s.archived IS NULL)))
-  OR EXISTS(SELECT 1 FROM secret_providers
-    WHERE encryption_key = $1 AND archived IS NULL)
-  OR EXISTS(SELECT 1 FROM filesystem_providers
-    WHERE encryption_key = $1 AND archived IS NULL)
-  OR EXISTS(SELECT 1 FROM key_providers
+  OR EXISTS(SELECT 1 FROM providers
     WHERE encryption_key = $1 AND archived IS NULL)
   OR EXISTS(SELECT 1 FROM login_providers
     WHERE encryption_key = $1)
@@ -457,7 +452,7 @@ pub enum LoginSecretGuard {
   /// not finish).
   HoldsSecrets,
   /// It is on the load chain of the (named) app key or key holding
-  /// a client secret: that key loads through a key provider whose
+  /// a client secret: that key loads through a provider whose
   /// credential this key bootstraps, directly or further down.
   LoadChain(String),
 }
@@ -509,11 +504,11 @@ pub async fn login_secret_guard(
 }
 
 /// The name of the app key, or of a key holding a login provider's
-/// client secret, that loads through the key provider (it is on
+/// client secret, that loads through the provider (it is on
 /// that key's load chain); None when no such key does. Same
 /// posture as [login_secret_guard].
-pub async fn key_provider_login_secret_guard(
-  provider: &KeyProviderId,
+pub async fn provider_login_secret_guard(
+  provider: &ProviderId,
 ) -> mogh_error::Result<Option<String>> {
   let Ok(id) = id_uuid(provider) else {
     return Ok(None);
@@ -529,7 +524,7 @@ pub async fn key_provider_login_secret_guard(
   .fetch_optional(pool())
   .await
   .context(
-    "Failed to query whether the key provider guards login providers' client secrets",
+    "Failed to query whether the provider guards login providers' client secrets",
   )
   .map_err(Into::into)
 }
@@ -647,7 +642,7 @@ pub struct CreateEncryptionKeyQuery {
   pub cipher: EncryptionKeyCipher,
   pub key: Option<String>,
   pub path: Option<String>,
-  /// External kind: the key provider (database CHECK: exactly the
+  /// External kind: the provider (database CHECK: exactly the
   /// External kind carries one).
   pub provider: Option<uuid::Uuid>,
   pub key_id: Option<String>,
@@ -723,8 +718,7 @@ pub async fn create_encryption_key(
   // An External key's provider stays active until the key commits
   // (a concurrent archive of it waits, then sees the key).
   if let Some(provider) = provider {
-    super::key_provider::lock_active_key_provider(&mut tx, provider)
-      .await?;
+    super::provider::lock_active_provider(&mut tx, provider).await?;
   }
   // Only one key can hold each flag (partial unique indexes), so
   // creating the new holder takes the flag off the current one.
@@ -792,7 +786,7 @@ pub async fn update_encryption_key(
 }
 
 /// Apply an update in one transaction. `may_move` decides a move
-/// onto another key provider, on the key row locked (`FOR UPDATE`)
+/// onto another provider, on the key row locked (`FOR UPDATE`)
 /// for the update: the handler's super-admin gate, again on what
 /// the row holds now rather than on its earlier read. An error
 /// rolls the update back.
@@ -821,16 +815,14 @@ pub async fn update_encryption_key_guarded(
         .bind(id)
         .fetch_optional(&mut *tx)
         .await
-        .context("Failed to query encryption key provider")?
+        .context("Failed to query the encryption key's provider")?
         .flatten();
         if current == Some(target) {
           None
         } else {
           may_move()?;
-          super::key_provider::lock_active_key_provider(
-            &mut tx, target,
-          )
-          .await?;
+          super::provider::lock_active_provider(&mut tx, target)
+            .await?;
           Some(target)
         }
       }
@@ -949,7 +941,7 @@ pub async fn restore_encryption_key(
 
 /// [restore_encryption_key] on a caller-owned transaction: the
 /// row is locked (`FOR UPDATE`), checked to be archived and its
-/// key provider (if any) to be active, renamed
+/// provider (if any) to be active, renamed
 /// if an active row took its name, and un-archived — nothing
 /// commits here. The batch restore runs every id on one
 /// transaction so a failure rolls back the whole batch.
@@ -983,11 +975,8 @@ pub async fn restore_encryption_key_on(
   // race-free check, the provider locked until the restore commits
   // (see create_encryption_key).
   if let Some(provider) = &encryption_key.provider {
-    super::key_provider::lock_active_key_provider(
-      tx,
-      id_uuid(provider)?,
-    )
-    .await?;
+    super::provider::lock_active_provider(tx, id_uuid(provider)?)
+      .await?;
   }
 
   let name = free_restored_name(
@@ -1065,24 +1054,6 @@ pub async fn list_secrets_by_encryption_key(
   .context("Failed to query secrets by encryption key")?
   .iter()
   .map(secret_list_item)
-  .collect()
-}
-
-/// Secret providers whose inline credential is encrypted with
-/// the key.
-pub async fn list_secret_providers_by_encryption_key(
-  id: &EncryptionKeyId,
-) -> mogh_error::Result<Vec<SecretProviderRecord>> {
-  sqlx::query(
-    "SELECT * FROM secret_providers \
-    WHERE encryption_key = $1 ORDER BY name ASC",
-  )
-  .bind(id_uuid(id)?)
-  .fetch_all(pool())
-  .await
-  .context("Failed to query secret providers by encryption key")?
-  .iter()
-  .map(secret_provider_record)
   .collect()
 }
 

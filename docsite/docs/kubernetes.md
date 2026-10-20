@@ -78,11 +78,11 @@ resource "cicada_trusted_issuer" "cluster" {
 
 # Link an onboarding key with the issuer rule
 resource "cicada_onboarding_key" "periphery" {
-  name    = "periphery-pods"
+  name = "periphery-pods"
   # Choose the 'Periphery' rule from above
   rule_id = cicada_trusted_issuer.cluster.rules[2].id
   # Onboarded devices get these groups
-  groups  = ["apps"]
+  groups = ["apps"]
 
   # A pod's device is deleted 15 minutes after the pod is gone
   device_delete_after_disconnect_secs = 15 * 60
@@ -95,7 +95,7 @@ resource "cicada_onboarding_key" "periphery" {
 
 ## Core with a workload identity
 
-Core itself can log in to a provider with the pod's service account instead of holding a static credential. A projected token volume gives the pod a file containing the token, which the provider `jwt_path` points at. Vault accepts the token through its Kubernetes or JWT auth method, another Cicada Core through a [trusted issuer](./setup/authentication.mdx#trusted-issuers), and Keystone through its federated login. See [Credential storage](./encryption.md#credential-storage).
+Core itself can log in to a provider with the pod's service account instead of holding a static credential. A projected token volume gives the pod a file containing the token, which the provider `jwt_path` points at. Vault accepts the token through its Kubernetes or JWT auth method, another Cicada Core through a [trusted issuer](./setup/authentication.mdx#trusted-issuers), and Keystone through its federated login. See [Credentials](./providers.md#credentials).
 
 ```yaml title="Core deployment, excerpt"
 spec:
@@ -117,14 +117,14 @@ spec:
 ```
 
 ```hcl title="main.tf"
-resource "cicada_secret_provider" "vault" {
+resource "cicada_provider" "vault" {
   name     = "vault"
   kind     = "Vault"
   endpoint = "https://vault.example.com"
   # path to  the projected token
   jwt_path = "/var/run/secrets/tokens/vault"
   # the Vault role the login uses
-  role     = "cicada"
+  role = "cicada"
 
   # auth/kubernetes is default, can also use auth/jwt
   # auth_mount = "auth/kubernetes"

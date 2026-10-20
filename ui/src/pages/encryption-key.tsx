@@ -5,7 +5,7 @@ import {
   kindDescription,
   kindInitializable,
 } from "@/kinds/encryption-key";
-import { kindLabel } from "@/kinds/key-provider";
+import { kindLabel } from "@/kinds/provider";
 import ResourceSelector from "@/components/resource-selector";
 import ResourceLink from "@/components/resource-link";
 import {
@@ -17,7 +17,7 @@ import {
 } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
 import { DISK_PATH_SUPER_ADMIN, hostPathDescription } from "@/lib/host-paths";
-import { PROVIDER_MOVE_SUPER_ADMIN } from "@/lib/key-provider";
+import { PROVIDER_MOVE_SUPER_ADMIN } from "@/lib/provider";
 import { Alert, Badge, Button, Group, Stack, Text } from "@mantine/core";
 import { useDraft } from "@/lib/drafts";
 import { notifications } from "@mantine/notifications";
@@ -83,7 +83,7 @@ function EncryptionKeyPage() {
   // key lives in, and so the description, the kind specific
   // details and which providers it can move to.
   const { data: provider } = useRead(
-    "GetKeyProvider",
+    "GetProvider",
     { id: encryptionKey?.provider ?? "" },
     { enabled: !!encryptionKey?.provider },
   );
@@ -316,11 +316,8 @@ function EncryptionKeyPage() {
                 providerKind={providerKind}
               />
               {encryptionKey.provider && (
-                <InfoRow label="Key Provider">
-                  <ResourceLink
-                    type="KeyProvider"
-                    id={encryptionKey.provider}
-                  />
+                <InfoRow label="Provider">
+                  <ResourceLink type="Provider" id={encryptionKey.provider} />
                 </InfoRow>
               )}
               {external && !archived && !loadsByItself(encryptionKey) && (
@@ -391,7 +388,7 @@ function EncryptionKeyConfig({
   encryptionKey: Types.EncryptionKeyEntity;
   /** The current provider's kind (External keys), once loaded:
    * the server only moves a key between providers of one kind. */
-  providerKind: Types.KeyProviderKind | undefined;
+  providerKind: Types.ProviderKind | undefined;
   /** Only a super admin moves an External key onto another
    * provider. */
   providerLocked: boolean;
@@ -494,7 +491,7 @@ function EncryptionKeyConfig({
               provider: (_, set) =>
                 external ? (
                   <ConfigItem
-                    label="Key Provider"
+                    label="Provider"
                     description={`${
                       providerLabel
                         ? `Move key initialization to another ${providerLabel} provider's credentials.`
@@ -502,8 +499,9 @@ function EncryptionKeyConfig({
                     }${providerLocked ? ` ${PROVIDER_MOVE_SUPER_ADMIN}` : ""}`}
                   >
                     <ResourceSelector
-                      type="KeyProvider"
+                      type="Provider"
                       kind={providerKind}
+                      serves={Types.ProviderResource.EncryptionKeys}
                       selected={update.provider ?? encryptionKey.provider}
                       onSelect={(provider) => set({ provider })}
                       emptyText={`No ${providerLabel} providers.`}
@@ -553,9 +551,7 @@ function usageTotal(usage: Types.GetEncryptionKeyUsageResponse) {
     usage.nodes.length +
     usage.secrets.length +
     usage.checkpoints.length +
-    usage.secret_providers.length +
-    usage.filesystem_providers.length +
-    usage.key_providers.length +
+    usage.providers.length +
     usage.login_providers.length +
     usage.users.length +
     (usage.supporter_key ? 1 : 0)
@@ -636,7 +632,7 @@ function EncryptionKeyUsage({
       description={
         total === 0
           ? "Nothing uses this key yet. Assign it to a filesystem, file, or secret, or bulk move another key's items onto it."
-          : "Everything holding ciphertext under this key, including archived items, plus filesystems and environments using it as their entity-wide key, and key providers bootstrapped by it."
+          : "Everything holding ciphertext under this key, including archived items, plus filesystems and environments using it as their entity-wide key, and providers bootstrapped by it."
       }
       mt="md"
     >
@@ -666,34 +662,12 @@ function EncryptionKeyUsage({
       />
 
       <UsageTable
-        title="Key Provider Credentials (bootstrapped)"
-        tableKey="enckey-usage-key-providers-v1"
-        data={usage.key_providers}
+        title="Provider Credentials (bootstrapped)"
+        tableKey="enckey-usage-providers-v1"
+        data={usage.providers}
         link={(provider) => ({
-          to: `/key-providers/${provider.id}`,
-          icon: <ICONS.KeyProvider size="1rem" />,
-        })}
-        extra={[{ header: "Kind", accessorKey: "kind" }]}
-      />
-
-      <UsageTable
-        title="Secret Provider Credentials"
-        tableKey="enckey-usage-secret-providers-v1"
-        data={usage.secret_providers}
-        link={(provider) => ({
-          to: `/secret-providers/${provider.id}`,
-          icon: <ICONS.SecretProvider size="1rem" />,
-        })}
-        extra={[{ header: "Kind", accessorKey: "kind" }]}
-      />
-
-      <UsageTable
-        title="Filesystem Provider Credentials"
-        tableKey="enckey-usage-filesystem-providers-v1"
-        data={usage.filesystem_providers}
-        link={(provider) => ({
-          to: `/filesystem-providers/${provider.id}`,
-          icon: <ICONS.FilesystemProvider size="1rem" />,
+          to: `/providers/${provider.id}`,
+          icon: <ICONS.Provider size="1rem" />,
         })}
         extra={[{ header: "Kind", accessorKey: "kind" }]}
       />
@@ -956,8 +930,7 @@ function BulkMove({
         message:
           `Moved ${moved.filesystems} filesystems, ${moved.environments} environments, ${moved.nodes} files, ` +
           `${moved.secrets} secrets, ${moved.checkpoints} checkpoints, ` +
-          `${moved.secret_providers + moved.filesystem_providers} provider credentials, ` +
-          `${moved.key_providers} key provider credentials, ${moved.login_providers} login provider client secrets ` +
+          `${moved.providers} provider credentials, ${moved.login_providers} login provider client secrets ` +
           `and ${moved.users} user TOTP secrets.` +
           (moved.supporter_key ? " The supporter key moved too." : ""),
         color: "green",
@@ -970,10 +943,8 @@ function BulkMove({
         ["ListEnvironments"],
         ["GetEnvironment"],
         ["ListCheckpoints"],
-        ["ListSecretProviders"],
-        ["ListFilesystemProviders"],
-        ["ListKeyProviders"],
-        ["GetKeyProvider"],
+        ["ListProviders"],
+        ["GetProvider"],
         ["ListLoginProviders"],
         ["ListEncryptionKeys"],
         ["GetEncryptionKey"],

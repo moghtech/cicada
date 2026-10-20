@@ -7,11 +7,10 @@ use crate::{
   entities::{
     device::DeviceRecord, encryption_key::EncryptionKeyEntity,
     environment::EnvironmentRecord, filesystem::FilesystemRecord,
-    filesystem_provider::FilesystemProviderRecord,
-    key_provider::KeyProviderRecord, node::NodeListItem,
-    onboarding_key::OnboardingKeyRecord, policy::PolicyRecord,
+    node::NodeListItem, onboarding_key::OnboardingKeyRecord,
+    policy::PolicyRecord, provider::ProviderRecord,
     secret::SecretListItem, secret_mapping::SecretMappingRecord,
-    secret_provider::SecretProviderRecord, user::UserListItem,
+    user::UserListItem,
   },
 };
 
@@ -56,9 +55,9 @@ pub struct SearchResponse {
   /// Encryption keys whose name matches. Connection config is
   /// redacted for non-admin users.
   pub encryption_keys: Vec<EncryptionKeyEntity>,
-  /// Key providers whose name matches. Connection config is
-  /// redacted for non-admin users.
-  pub key_providers: Vec<KeyProviderRecord>,
+  /// Providers whose name matches. Connection config is redacted
+  /// for non-admin users.
+  pub providers: Vec<ProviderRecord>,
   /// Secret environments whose path matches, narrowed to granted
   /// environments. The read / write access flags are stamped per
   /// client, as in ListEnvironments.
@@ -66,13 +65,6 @@ pub struct SearchResponse {
   /// Secrets whose name matches, narrowed to granted environments
   /// (secrets of archived environments excluded).
   pub secrets: Vec<SecretListItem>,
-  /// Secret providers whose name matches. Connection config is
-  /// redacted for non-admin users.
-  pub secret_providers: Vec<SecretProviderRecord>,
-  /// Filesystem providers whose name matches. Claims are not
-  /// hydrated in search results, and connection config is redacted
-  /// for non-admin users.
-  pub filesystem_providers: Vec<FilesystemProviderRecord>,
   /// Secret mappings whose name matches, narrowed to granted
   /// environments (mappings of archived environments excluded).
   pub secret_mappings: Vec<SecretMappingRecord>,

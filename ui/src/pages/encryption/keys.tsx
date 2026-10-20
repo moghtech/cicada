@@ -22,11 +22,11 @@ const EncryptionKeysPage = () => {
 export default EncryptionKeysPage;
 
 /** The encryption keys list, optionally narrowed to the ones on
- * one key provider (the provider page's keys section). */
+ * one provider (the provider page's keys section). */
 export function EncryptionKeysTable({
   provider,
 }: {
-  provider?: Types.KeyProviderRecord;
+  provider?: Types.ProviderRecord;
 }) {
   const isAdmin = useUser().data?.admin ?? false;
 
@@ -77,9 +77,9 @@ export function EncryptionKeysTable({
               </Group>
             ),
           },
-          // Where the key lives: the key provider of an External
-          // key, else the local kind. Says nothing on a provider's
-          // own page, where every key is External on that provider.
+          // Where the key lives: the provider of an External key,
+          // else the local kind. Says nothing on a provider's own
+          // page, where every key is External on that provider.
           ...(provider
             ? []
             : [
@@ -92,7 +92,7 @@ export function EncryptionKeysTable({
                   cell: ({ row }) =>
                     row.original.provider ? (
                       <ResourceLink
-                        type="KeyProvider"
+                        type="Provider"
                         id={row.original.provider}
                       />
                     ) : (

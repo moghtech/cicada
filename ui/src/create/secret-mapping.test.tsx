@@ -59,7 +59,7 @@ describe("CreateSecretMapping", () => {
       switch (type) {
         case "GetCoreInfo":
           return { title: "Cicada" };
-        case "GetSecretProvider":
+        case "GetProvider":
           return { id: "sp1", name: "vault", kind: "Vault" };
         default:
           throw new Error(`unexpected read ${type}`);
@@ -72,10 +72,7 @@ describe("CreateSecretMapping", () => {
       name: "Create Secret Mapping",
     });
     await waitFor(() =>
-      expect(mocks.read).toHaveBeenCalledWith(
-        "GetSecretProvider",
-        expect.anything(),
-      ),
+      expect(mocks.read).toHaveBeenCalledWith("GetProvider", expect.anything()),
     );
     fireEvent.click(submit);
     await waitFor(() =>
@@ -107,7 +104,7 @@ describe("CreateSecretMapping under a KV mount", () => {
       switch (type) {
         case "GetCoreInfo":
           return { title: "Cicada" };
-        case "GetSecretProvider":
+        case "GetProvider":
           return {
             id: "sp1",
             name: "vault",

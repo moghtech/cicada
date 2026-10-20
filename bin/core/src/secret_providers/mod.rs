@@ -10,61 +10,21 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use cicada_client::entities::{
+  provider::{ProviderKind, ProviderRecord},
   secret_mapping::{SecretMappingMode, SecretMappingRecord},
-  secret_provider::{SecretProviderKind, SecretProviderRecord},
 };
 use dashmap::DashMap;
 use mogh_encryption::Zeroizing;
-use mogh_error::{
-  AddStatusCodeError as _,
-  anyhow::{Context as _, anyhow},
-};
-use secrecy::SecretString;
+use mogh_error::anyhow::{Context as _, anyhow};
 
 use crate::clients::{
   ProviderCredential, barbican::Barbican, cicada, vault,
 };
-use crate::db::query::credential::ProviderTable;
-use crate::encryption::provider_credential;
-
-/// Resolve the provider's credential source: the stored inline
-/// credential, decrypted under the key it rests under now
-/// ([provider_credential]: 409 while that key awaits
-/// initialization), the workload identity token file (`jwt_path`),
-/// or the `token_path` file.
-async fn resolve_credential(
-  provider: &SecretProviderRecord,
-) -> mogh_error::Result<ProviderCredential> {
-  if provider.credential_set {
-    let value =
-      provider_credential(ProviderTable::Secret, &provider.id)
-        .await
-        .map_err(|e| {
-          e.error
-            .context(
-              "Failed to read the secret provider's credential",
-            )
-            .status_code(e.status)
-        })?
-        .context(
-          "Secret provider inline credential missing from database",
-        )?;
-    Ok(ProviderCredential::Inline(SecretString::from(
-      value.to_string(),
-    )))
-  } else if let Some(jwt_path) = &provider.jwt_path {
-    Ok(ProviderCredential::Jwt(jwt_path.clone()))
-  } else {
-    let token_path = provider.token_path.clone().context(
-      "Secret provider has no credential (neither an inline credential nor 'token_path' nor 'jwt_path' is set)",
-    )?;
-    Ok(ProviderCredential::File(token_path))
-  }
-}
+use crate::providers::require_credential;
 
 /// The client of a Cicada provider (the remote Core).
 fn remote_cicada(
-  provider: &SecretProviderRecord,
+  provider: &ProviderRecord,
   credential: ProviderCredential,
 ) -> mogh_error::anyhow::Result<cicada::RemoteCicada> {
   cicada::RemoteCicada::for_provider(
@@ -79,6 +39,17 @@ fn remote_cicada(
 /// refuses Path mode on them).
 fn cicada_map_mode_only() -> mogh_error::Error {
   anyhow!("Cicada secret mappings support Map mode only").into()
+}
+
+/// A mapping on a provider whose kind serves no secrets (the write
+/// api refuses linking one).
+fn serves_no_secrets(provider: &ProviderRecord) -> mogh_error::Error {
+  anyhow!(
+    "Provider '{}' is a {} provider: it serves no secrets",
+    provider.name,
+    provider.kind
+  )
+  .into()
 }
 
 /// How long a Cicada mapping's failure (unreachable remote, a
@@ -239,7 +210,7 @@ pub fn provider_cache() -> &'static ProviderCache {
 /// its reused AppRole / Cicada api tokens (provider-level config /
 /// credential changes, archive, purge).
 pub async fn invalidate_provider_mappings(
-  provider: &cicada_client::entities::secret_provider::SecretProviderId,
+  provider: &cicada_client::entities::provider::ProviderId,
 ) {
   vault::forget_token(&provider.0);
   cicada::forget_tokens(&provider.0);
@@ -266,7 +237,7 @@ pub async fn invalidate_provider_mappings(
 /// transport / auth failure is an error.
 pub async fn resolve_mapping_names(
   mapping: &SecretMappingRecord,
-  provider: &SecretProviderRecord,
+  provider: &ProviderRecord,
   names: &[String],
 ) -> mogh_error::Result<HashMap<String, SecretValue>> {
   let ttl = Duration::from_secs(provider.cache_ttl_secs);
@@ -308,7 +279,7 @@ pub async fn resolve_mapping_names(
           values.retain(|_, (_, fetched)| fetched.fresh());
         }
         let generation = cache.generation(&mapping.id.0);
-        let credential = resolve_credential(provider).await?;
+        let credential = require_credential(provider).await?;
         let values =
           fetch_values(mapping, provider, &missing, credential)
             .await?;
@@ -341,7 +312,7 @@ pub async fn resolve_mapping_names(
 /// resolves them. Enumeration is TTL cached like values.
 pub async fn fetch_mapping_entries(
   mapping: &SecretMappingRecord,
-  provider: &SecretProviderRecord,
+  provider: &ProviderRecord,
 ) -> mogh_error::Result<HashMap<String, SecretValue>> {
   let ttl = Duration::from_secs(provider.cache_ttl_secs);
   match mapping.mode {
@@ -363,7 +334,7 @@ pub async fn fetch_mapping_entries(
 /// values.
 pub async fn mapping_names(
   mapping: &SecretMappingRecord,
-  provider: &SecretProviderRecord,
+  provider: &ProviderRecord,
 ) -> mogh_error::Result<Vec<String>> {
   let ttl = Duration::from_secs(provider.cache_ttl_secs);
   match mapping.mode {
@@ -383,7 +354,7 @@ pub async fn mapping_names(
 /// fresh.
 async fn cached_names(
   mapping: &SecretMappingRecord,
-  provider: &SecretProviderRecord,
+  provider: &ProviderRecord,
   ttl: Duration,
 ) -> mogh_error::Result<Vec<String>> {
   let cache = provider_cache();
@@ -393,9 +364,9 @@ async fn cached_names(
     return Ok(entry.value().0.clone());
   }
   let generation = cache.generation(&mapping.id.0);
-  let credential = resolve_credential(provider).await?;
+  let credential = require_credential(provider).await?;
   let names = match provider.kind {
-    SecretProviderKind::Vault => {
+    ProviderKind::Vault => {
       vault::Vault::from_provider(
         provider,
         &mapping.path,
@@ -404,14 +375,17 @@ async fn cached_names(
       .path_mode_names(&mapping.name)
       .await?
     }
-    SecretProviderKind::Barbican => {
+    ProviderKind::Barbican => {
       Barbican::from_provider(provider, credential)?
         .session()
         .await?
         .list_secret_names(&mapping.path)
         .await?
     }
-    SecretProviderKind::Cicada => return Err(cicada_map_mode_only()),
+    ProviderKind::Cicada => return Err(cicada_map_mode_only()),
+    ProviderKind::OvhKms | ProviderKind::Git => {
+      return Err(serves_no_secrets(provider));
+    }
   };
   // A concurrent invalidate means this listing ran under the old
   // config: serve the names but do not cache them.
@@ -432,7 +406,7 @@ async fn cached_names(
 /// the store does — the freshness served reads have anyway.
 pub async fn mapping_remote_state(
   mapping: &SecretMappingRecord,
-  provider: &SecretProviderRecord,
+  provider: &ProviderRecord,
 ) -> mogh_error::Result<Vec<(String, String)>> {
   let ttl = Duration::from_secs(provider.cache_ttl_secs);
   let cache = provider_cache();
@@ -441,14 +415,14 @@ pub async fn mapping_remote_state(
   {
     return Ok(entry.value().0.clone());
   }
-  if provider.kind == SecretProviderKind::Cicada
+  if provider.kind == ProviderKind::Cicada
     && let Some(failure) = cache.failure(&mapping.id.0, "state")
   {
     return Err(failure);
   }
   let generation = cache.generation(&mapping.id.0);
   let state = remote_state(mapping, provider).await;
-  if provider.kind == SecretProviderKind::Cicada
+  if provider.kind == ProviderKind::Cicada
     && let Err(e) = &state
   {
     cache.remember_failure(
@@ -491,11 +465,14 @@ pub async fn mapping_remote_state(
 /// [mapping_remote_state] fetched from the remote store.
 async fn remote_state(
   mapping: &SecretMappingRecord,
-  provider: &SecretProviderRecord,
+  provider: &ProviderRecord,
 ) -> mogh_error::Result<Vec<(String, String)>> {
-  let credential = resolve_credential(provider).await?;
+  let credential = require_credential(provider).await?;
   let state = match provider.kind {
-    SecretProviderKind::Vault => {
+    ProviderKind::OvhKms | ProviderKind::Git => {
+      return Err(serves_no_secrets(provider));
+    }
+    ProviderKind::Vault => {
       let vault = vault::Vault::from_provider(
         provider,
         &mapping.path,
@@ -512,7 +489,7 @@ async fn remote_state(
         }
       }
     }
-    SecretProviderKind::Barbican => {
+    ProviderKind::Barbican => {
       let session = Barbican::from_provider(provider, credential)?
         .session()
         .await?;
@@ -534,7 +511,7 @@ async fn remote_state(
     // own secrets, and its mappings' remote states): metadata only,
     // unaudited on the remote. A volatile one cannot vouch for the
     // values, so it makes the local fingerprint volatile too.
-    SecretProviderKind::Cicada => {
+    ProviderKind::Cicada => {
       let fingerprint = remote_cicada(provider, credential)?
         .environments_fingerprint(std::slice::from_ref(&mapping.path))
         .await?;
@@ -557,7 +534,7 @@ async fn remote_state(
 /// The mapping's Map mode map, from cache or fetched fresh.
 async fn cached_map(
   mapping: &SecretMappingRecord,
-  provider: &SecretProviderRecord,
+  provider: &ProviderRecord,
   ttl: Duration,
 ) -> mogh_error::Result<HashMap<String, SecretValue>> {
   let cache = provider_cache();
@@ -566,17 +543,17 @@ async fn cached_map(
   {
     return Ok(entry.value().0.clone());
   }
-  if provider.kind == SecretProviderKind::Cicada
+  if provider.kind == ProviderKind::Cicada
     && let Some(failure) = cache.failure(&mapping.id.0, "map")
   {
     return Err(failure);
   }
   let generation = cache.generation(&mapping.id.0);
-  let map = match resolve_credential(provider).await {
+  let map = match require_credential(provider).await {
     Ok(credential) => fetch_map(mapping, provider, credential).await,
     Err(e) => Err(e),
   };
-  if provider.kind == SecretProviderKind::Cicada
+  if provider.kind == ProviderKind::Cicada
     && let Err(e) = &map
   {
     cache.remember_failure(&mapping.id.0, "map", generation, ttl, e);
@@ -596,11 +573,14 @@ async fn cached_map(
 /// cache.
 pub async fn fetch_map(
   mapping: &SecretMappingRecord,
-  provider: &SecretProviderRecord,
+  provider: &ProviderRecord,
   credential: ProviderCredential,
 ) -> mogh_error::Result<HashMap<String, SecretValue>> {
   match provider.kind {
-    SecretProviderKind::Vault => Ok(
+    ProviderKind::OvhKms | ProviderKind::Git => {
+      Err(serves_no_secrets(provider))
+    }
+    ProviderKind::Vault => Ok(
       vault::Vault::from_provider(
         provider,
         &mapping.path,
@@ -609,7 +589,7 @@ pub async fn fetch_map(
       .fetch_map()
       .await?,
     ),
-    SecretProviderKind::Barbican => {
+    ProviderKind::Barbican => {
       let barbican = Barbican::from_provider(provider, credential)?;
       let session = barbican.session().await?;
       let payload = session
@@ -622,7 +602,7 @@ pub async fn fetch_map(
     }
     // The remote environment's full resolved view: ancestors, own
     // secrets and its mappings' values. Empty is an empty map.
-    SecretProviderKind::Cicada => Ok(
+    ProviderKind::Cicada => Ok(
       remote_cicada(provider, credential)?
         .environment_secrets(&mapping.path)
         .await?,
@@ -635,12 +615,15 @@ pub async fn fetch_map(
 /// ([crate::clients::FAN_OUT]). Missing names come back as None.
 async fn fetch_values(
   mapping: &SecretMappingRecord,
-  provider: &SecretProviderRecord,
+  provider: &ProviderRecord,
   names: &[String],
   credential: ProviderCredential,
 ) -> mogh_error::Result<Vec<(String, Option<SecretValue>)>> {
   match provider.kind {
-    SecretProviderKind::Vault => Ok(
+    ProviderKind::OvhKms | ProviderKind::Git => {
+      Err(serves_no_secrets(provider))
+    }
+    ProviderKind::Vault => Ok(
       vault::Vault::from_provider(
         provider,
         &mapping.path,
@@ -649,63 +632,15 @@ async fn fetch_values(
       .path_values(names, mapping.field.as_deref(), &mapping.name)
       .await?,
     ),
-    SecretProviderKind::Barbican => Ok(
+    ProviderKind::Barbican => Ok(
       Barbican::from_provider(provider, credential)?
         .session()
         .await?
         .path_values(&mapping.path, names)
         .await?,
     ),
-    SecretProviderKind::Cicada => Err(cicada_map_mode_only()),
+    ProviderKind::Cicada => Err(cicada_map_mode_only()),
   }
-}
-
-/// Verify the provider's connection: the endpoint and credential
-/// authenticate against the remote store (no secret is read).
-/// Used at provider create and by TestSecretProvider.
-/// `credential_override` carries the plaintext credential of a
-/// candidate provider not yet stored; None resolves the
-/// provider's stored credential source.
-pub async fn probe_provider(
-  provider: &SecretProviderRecord,
-  credential_override: Option<SecretString>,
-) -> mogh_error::Result<()> {
-  let overridden = credential_override.is_some();
-  let credential = match credential_override {
-    Some(value) => ProviderCredential::Inline(value),
-    None => resolve_credential(provider).await?,
-  };
-  match provider.kind {
-    SecretProviderKind::Vault => {
-      let mut vault =
-        vault::Vault::from_provider(provider, "", credential)?;
-      if overridden {
-        // The candidate credential must not be served from (nor
-        // cached as) the stored one's AppRole token.
-        vault = vault.without_token_reuse();
-      }
-      vault.probe().await?
-    }
-    SecretProviderKind::Barbican => {
-      Barbican::from_provider(provider, credential)?
-        .session()
-        .await?
-        .probe()
-        .await?
-    }
-    SecretProviderKind::Cicada => {
-      cicada::RemoteCicada::for_probe(
-        &provider.id.0,
-        &provider.endpoint,
-        provider.credential_id.as_deref(),
-        credential,
-        overridden,
-      )?
-      .probe()
-      .await?
-    }
-  }
-  Ok(())
 }
 
 /// Verify the mapping against its provider's remote store,
@@ -714,11 +649,11 @@ pub async fn probe_provider(
 /// create and by TestSecretMapping.
 pub async fn test_mapping(
   mapping: &SecretMappingRecord,
-  provider: &SecretProviderRecord,
+  provider: &ProviderRecord,
 ) -> mogh_error::Result<Vec<String>> {
   match mapping.mode {
     SecretMappingMode::Map => {
-      let credential = resolve_credential(provider).await?;
+      let credential = require_credential(provider).await?;
       let mut names = fetch_map(mapping, provider, credential)
         .await?
         .into_keys()
@@ -727,7 +662,7 @@ pub async fn test_mapping(
       Ok(names)
     }
     SecretMappingMode::Path => {
-      probe_provider(provider, None).await?;
+      crate::providers::probe_provider(provider, None).await?;
       Ok(Vec::new())
     }
   }

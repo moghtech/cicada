@@ -466,12 +466,10 @@ pub(super) async fn uninitialized_key_node_read_suite() {
 /// super admin's, like the endpoint.
 pub(super) async fn vault_settings_suite() {
   use cicada_client::{
-    api::read::{GetKeyProvider, GetSecretProvider},
+    api::read::GetProvider,
     entities::{
-      encryption_key::EncryptionKeyKind,
-      key_provider::KeyProviderKind,
+      encryption_key::EncryptionKeyKind, provider::ProviderKind,
       secret_mapping::SecretMappingMode,
-      secret_provider::SecretProviderKind,
     },
   };
   use serde_json::json;
@@ -494,13 +492,19 @@ pub(super) async fn vault_settings_suite() {
   let secret_provider =
     |name: &str, kind, settings: [Option<&str>; 3]| {
       let [namespace, kv_mount, auth_mount] = settings;
-      CreateSecretProvider {
+      CreateProvider {
+        kms_id: None,
+        certificate: None,
+        certificate_key: None,
+        certificate_path: None,
+        certificate_key_path: None,
+        poll_interval_secs: None,
         name: String::from(name),
         kind,
         endpoint: vault.endpoint(),
-        auth_endpoint: (kind == SecretProviderKind::Barbican)
+        auth_endpoint: (kind == ProviderKind::Barbican)
           .then(|| String::from("https://keystone.vs.invalid:5000")),
-        credential_id: (kind == SecretProviderKind::Barbican)
+        credential_id: (kind == ProviderKind::Barbican)
           .then(|| String::from("vs-app-cred")),
         namespace: namespace.map(String::from),
         kv_mount: kv_mount.map(String::from),
@@ -518,7 +522,7 @@ pub(super) async fn vault_settings_suite() {
     };
   let bad_request = |case: &str, result: mogh_error::Result<_>| {
     let err = result
-      .map(|_: cicada_client::entities::secret_provider::SecretProviderRecord| ())
+      .map(|_: cicada_client::entities::provider::ProviderRecord| ())
       .expect_err(case);
     assert_eq!(
       err.status,
@@ -534,7 +538,7 @@ pub(super) async fn vault_settings_suite() {
     "a Barbican namespace",
     secret_provider(
       "vs-barbican",
-      SecretProviderKind::Barbican,
+      ProviderKind::Barbican,
       [Some("admin"), None, None],
     )
     .resolve(&super_admin)
@@ -562,19 +566,15 @@ pub(super) async fn vault_settings_suite() {
     settings[field] = Some(value);
     bad_request(
       &format!("{field} {value:?}"),
-      secret_provider(
-        "vs-malformed",
-        SecretProviderKind::Vault,
-        settings,
-      )
-      .resolve(&super_admin)
-      .await,
+      secret_provider("vs-malformed", ProviderKind::Vault, settings)
+        .resolve(&super_admin)
+        .await,
     );
   }
   // Without the namespace, the probe is refused by the Vault.
   let message = bad_request(
     "no namespace",
-    secret_provider("vs-root", SecretProviderKind::Vault, [None; 3])
+    secret_provider("vs-root", ProviderKind::Vault, [None; 3])
       .resolve(&super_admin)
       .await,
   );
@@ -582,7 +582,7 @@ pub(super) async fn vault_settings_suite() {
 
   let provider = secret_provider(
     "vs-secret",
-    SecretProviderKind::Vault,
+    ProviderKind::Vault,
     [
       Some("admin/team-a"),
       Some("teams/a"),
@@ -626,7 +626,7 @@ pub(super) async fn vault_settings_suite() {
   .unwrap();
   assert_eq!(entries.keys().collect::<Vec<_>>(), ["A"]);
   // Non-admins read the connection config redacted.
-  let read = GetSecretProvider {
+  let read = GetProvider {
     id: provider.id.clone(),
   }
   .resolve(&reader)
@@ -641,7 +641,13 @@ pub(super) async fn vault_settings_suite() {
   let update =
     |namespace: Option<&str>,
      kv_mount: Option<&str>,
-     auth_mount: Option<&str>| UpdateSecretProvider {
+     auth_mount: Option<&str>| UpdateProvider {
+      certificate: None,
+      certificate_key: None,
+      certificate_path: None,
+      certificate_key_path: None,
+      clear_credential: None,
+      poll_interval_secs: None,
       id: provider.id.clone(),
       name: None,
       endpoint: None,
@@ -660,7 +666,7 @@ pub(super) async fn vault_settings_suite() {
       project_id: None,
       jwt_path: None,
     };
-  let updated = UpdateSecretProvider {
+  let updated = UpdateProvider {
     name: Some(String::from("vs-secret-renamed")),
     ..update(None, None, None)
   }
@@ -692,9 +698,11 @@ pub(super) async fn vault_settings_suite() {
 
   // A key provider: an External key lives under the nested mount,
   // its stored location the path under it, and loads from there.
-  let key_provider = CreateKeyProvider {
+  let key_provider = CreateProvider {
+    cache_ttl_secs: None,
+    poll_interval_secs: None,
     name: String::from("vs-keys"),
-    kind: KeyProviderKind::Vault,
+    kind: ProviderKind::Vault,
     endpoint: vault.endpoint(),
     auth_endpoint: None,
     kms_id: None,
@@ -747,7 +755,7 @@ pub(super) async fn vault_settings_suite() {
   crate::encryption::usable_encryption_key(&key.id.0)
     .await
     .unwrap();
-  let read = GetKeyProvider {
+  let read = GetProvider {
     id: key_provider.id.clone(),
   }
   .resolve(&reader)
@@ -756,7 +764,10 @@ pub(super) async fn vault_settings_suite() {
   assert_eq!(read.kv_mount, None);
   // A key lives on it: the mounts and namespace are a super
   // admin's, like the endpoint (they relocate every key).
-  let move_mount = |kv_mount: &str| UpdateKeyProvider {
+  let move_mount = |kv_mount: &str| UpdateProvider {
+    clear_credential: None,
+    cache_ttl_secs: None,
+    poll_interval_secs: None,
     id: key_provider.id.clone(),
     name: None,
     endpoint: None,
@@ -793,19 +804,15 @@ pub(super) async fn vault_settings_suite() {
     .await
     .unwrap();
   for _ in 0..2 {
-    query::secret_provider::delete_secret_provider(
-      provider.id.0.clone(),
-    )
-    .await
-    .unwrap();
+    query::provider::delete_provider(provider.id.0.clone())
+      .await
+      .unwrap();
   }
   purge_key(&key.id).await;
   for _ in 0..2 {
-    query::key_provider::delete_key_provider(
-      key_provider.id.0.clone(),
-    )
-    .await
-    .unwrap();
+    query::provider::delete_provider(key_provider.id.0.clone())
+      .await
+      .unwrap();
   }
   purge_env(&environment).await;
 }
@@ -818,8 +825,7 @@ pub(super) async fn vault_settings_suite() {
 /// stayed old until something else changed.
 pub(super) async fn nested_path_state_suite() {
   use cicada_client::entities::{
-    secret_mapping::SecretMappingMode,
-    secret_provider::SecretProviderKind,
+    provider::ProviderKind, secret_mapping::SecretMappingMode,
   };
   use serde_json::json;
 
@@ -831,11 +837,15 @@ pub(super) async fn nested_path_state_suite() {
     crate::db::sql::new_id()
   ));
   std::fs::write(&token, "test-token").unwrap();
-  let provider = query::secret_provider::create_secret_provider(
-    query::secret_provider::CreateSecretProviderQuery {
+  let provider = query::provider::create_provider(
+    query::provider::CreateProviderQuery {
+      kms_id: None,
+      certificate_path: None,
+      certificate_key_path: None,
+      poll_interval_secs: 300,
       id: crate::db::sql::new_id(),
       name: String::from("nps-vault"),
-      kind: SecretProviderKind::Vault,
+      kind: ProviderKind::Vault,
       endpoint: vault.endpoint(),
       auth_endpoint: None,
       credential_id: None,
@@ -899,11 +909,9 @@ pub(super) async fn nested_path_state_suite() {
   assert_ne!(deeper.fingerprint, rotated.fingerprint);
 
   for _ in 0..2 {
-    query::secret_provider::delete_secret_provider(
-      provider.id.0.clone(),
-    )
-    .await
-    .unwrap();
+    query::provider::delete_provider(provider.id.0.clone())
+      .await
+      .unwrap();
   }
   purge_env(&env).await;
 }

@@ -10,7 +10,7 @@ use crate::{
       EncryptionKeyCipher, EncryptionKeyEntity, EncryptionKeyId,
       EncryptionKeyKind, EncryptionKeyRecord,
     },
-    key_provider::KeyProviderId,
+    provider::ProviderId,
   },
 };
 
@@ -88,11 +88,11 @@ pub struct CreateEncryptionKey {
   /// before any key material is returned), since the response
   /// carries the material of a key that already exists.
   pub path: Option<String>,
-  /// External kind (required): the key provider holding the KMS
+  /// External kind (required): the provider holding the KMS
   /// connection and credential the key is reached through. Its
   /// kind (OvhKms / Barbican / Vault / Cicada) decides where the
   /// key lives.
-  pub provider: Option<KeyProviderId>,
+  pub provider: Option<ProviderId>,
   /// External keys on an OvhKms or Cicada provider only
   /// (required).
   /// OvhKms: the remote service key id (UUID) used to wrap the
@@ -193,7 +193,7 @@ pub struct UpdateEncryptionKey {
   /// names a file on the Core host.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub path: Option<String>,
-  /// External kind only. Move the key onto another key provider
+  /// External kind only. Move the key onto another provider
   /// of the same kind as its current one (eg. the same Vault
   /// reached through a different connection / credential). The
   /// key's location on the KMS (`key`, `key_id`)
@@ -210,7 +210,7 @@ pub struct UpdateEncryptionKey {
   /// blob). Re-sending the current provider is no move, open to
   /// any admin.
   #[serde(skip_serializing_if = "Option::is_none")]
-  pub provider: Option<KeyProviderId>,
+  pub provider: Option<ProviderId>,
   /// `true` makes this key the explicit default for newly
   /// encrypted data when no key is picked, taking the flag off any
   /// key currently holding it. `false` unsets it, going back to
@@ -340,7 +340,7 @@ pub fn uninitialize_encryption_key() {}
 /// takes every app secret with it (TOTP logins, stored login
 /// providers) until it is initialized again. So does a key a login
 /// provider's client secret still rests under, and any key on the
-/// load chain of either (a bootstrap key of a key provider they
+/// load chain of either (a bootstrap key of a provider they
 /// load through): their providers show as disabled until it loads
 /// again. So does a key holding the `kms` flag: the Cores wrapped
 /// under it cannot load their keys until it loads again.
@@ -381,15 +381,14 @@ pub struct UninitializeEncryptionKeyResponse {
     (status = 200, description = "Counts of moved items", body = RotateEncryptionKeyResponse),
     (status = 403, description = "Admin only (moving app secrets takes a super admin)", body = mogh_error::Serror),
     (status = 409, description = "The encryption key is archived or awaits initialization", body = mogh_error::Serror),
-    (status = 503, description = "The encryption key fails to load (its KMS / key provider cannot be reached)", body = mogh_error::Serror),
+    (status = 503, description = "The encryption key fails to load (its KMS / provider cannot be reached)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn rotate_encryption_key() {}
 
 /// Move everything encrypted with the `from` key onto the `to` key:
-/// nodes, secrets, checkpoints, secret / filesystem provider
-/// credentials, the KMS credentials of key providers bootstrapped
+/// nodes, secrets, checkpoints, the credentials of providers bootstrapped
 /// by `from`, login provider client secrets, users' TOTP secrets
 /// and the supporter key have their envelope keys re-encrypted
 /// under the new master (the data itself is not re-encrypted, so
@@ -398,10 +397,10 @@ pub fn rotate_encryption_key() {}
 /// filesystems and environments pointing at `from` as their default
 /// key are re-pointed. Both keys must be usable (409 for one
 /// awaiting initialization or an archived `from`, 503 for one
-/// failing to load: its KMS / key provider cannot be reached), and
+/// failing to load: its KMS / provider cannot be reached), and
 /// `to` active: an archived `to` is refused (400; 409 when it is
 /// archived while the rotation runs, before the re-point).
-/// Moving key provider credentials requires `to` not to load
+/// Moving provider credentials requires `to` not to load
 /// through any of those providers (an External `to` on one of
 /// them, or on a provider chained behind one, would load through
 /// itself), otherwise the rotation is refused (400) before
@@ -410,7 +409,7 @@ pub fn rotate_encryption_key() {}
 /// flag moves to `to` with the app secrets (every app secret
 /// follows the app key). Super admin only when `from` is the app
 /// key, holds any login provider's client secret, or is on the
-/// load chain of either (it bootstraps a key provider they load
+/// load chain of either (it bootstraps a provider they load
 /// through). Checked again at the write: a plain admin's rotation
 /// never moves a client secret, nor a TOTP secret off what became
 /// the app key meanwhile; those stay under `from` and the rotation
@@ -444,14 +443,9 @@ pub struct RotateEncryptionKeyResponse {
   pub secrets: u32,
   /// Number of checkpoints moved to the target key.
   pub checkpoints: u32,
-  /// Number of secret provider credentials moved to the target key.
-  pub secret_providers: u32,
-  /// Number of filesystem provider credentials moved to the
-  /// target key.
-  pub filesystem_providers: u32,
-  /// Number of key provider inline credentials moved to the
-  /// target key.
-  pub key_providers: u32,
+  /// Number of provider inline credentials moved to the target
+  /// key.
+  pub providers: u32,
   /// Number of login provider client secrets moved to the target
   /// key.
   pub login_providers: u32,

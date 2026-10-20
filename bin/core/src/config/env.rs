@@ -90,7 +90,6 @@ pub(super) fn loader_env(
   .load_with_env(&loader_env_source().with_vars(vars.to_vec()))
 }
 
-
 /// The older names of variables, still read: `(older, current)`.
 /// With both set, the current one is used and the older one ignored
 /// with a warning (unless the current one is blank).
@@ -130,7 +129,10 @@ const FLAT_PREFIXES: [(&str, &str); 5] = [
   ("oidc_token_exchange", "oidc_token_exchange_"),
   ("github_oauth", "github_oauth_"),
   ("google_oauth", "google_oauth_"),
-  ("google_oauth_token_exchange", "google_oauth_token_exchange_"),
+  (
+    "google_oauth_token_exchange",
+    "google_oauth_token_exchange_",
+  ),
 ];
 
 /// Core's environment variables, see the module docs. The table is

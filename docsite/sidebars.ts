@@ -25,6 +25,7 @@ const sidebars: SidebarsConfig = {
     "kubernetes",
     "application-loader",
     "encryption",
+    "providers",
     "checkpoints",
     "access-control",
     "audit-logs",

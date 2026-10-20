@@ -12,24 +12,24 @@ export type CreateEncryptionKeyValues = Record<string, string> & {
   kind: Types.EncryptionKeyKind;
 };
 
-/** What a module's validators know of the selected key provider
- * beyond its kind: a Vault provider's KV mount, under which the key's
- * `path` is the location. */
-export type KeyProviderSettings = Pick<Types.KeyProviderRecord, "kv_mount">;
+/** What a module's validators know of the selected provider beyond
+ * its kind: a Vault provider's KV mount, under which the key's `path`
+ * is the location. */
+export type ProviderSettings = Pick<Types.ProviderRecord, "kv_mount">;
 
 /** A provider kind specific field's validator. */
 type KindValidator = (
   value: string,
   values: CreateEncryptionKeyValues,
-  provider?: KeyProviderSettings,
+  provider?: ProviderSettings,
 ) => string | null;
 
 /** Everything the frontend needs to support External keys on one
- * key provider kind beyond the shared name / kind / key / provider
- * fields. The KMS connection and credential live on the key
- * provider; the module covers the key's own location on it. New
- * provider kinds implement this in their own file and register in
- * [PROVIDER_MODULES]. */
+ * provider kind beyond the shared name / kind / key / provider
+ * fields. The KMS connection and credential live on the provider;
+ * the module covers the key's own location on it. New provider kinds
+ * serving encryption keys implement this in their own file and
+ * register in [PROVIDER_MODULES]. */
 export interface EncryptionKeyKindModule {
   /** One line explanation of keys on the provider kind, shown on
    * the key's page. */
@@ -56,24 +56,39 @@ export interface EncryptionKeyKindModule {
   Info?: (props: { encryptionKey: Types.EncryptionKeyEntity }) => ReactNode;
 }
 
-/** The External key module of every key provider kind. */
+/** The provider kinds serving encryption keys (every kind but Git,
+ * a git host). */
+export type KmsProviderKind = Exclude<
+  Types.ProviderKind,
+  Types.ProviderKind.Git
+>;
+
+/** The External key module of every provider kind serving encryption
+ * keys. */
 export const PROVIDER_MODULES: Record<
-  Types.KeyProviderKind,
+  KmsProviderKind,
   EncryptionKeyKindModule
 > = {
-  [Types.KeyProviderKind.OvhKms]: OvhKms,
-  [Types.KeyProviderKind.Barbican]: Barbican,
-  [Types.KeyProviderKind.Vault]: Vault,
-  [Types.KeyProviderKind.Cicada]: Cicada,
+  [Types.ProviderKind.OvhKms]: OvhKms,
+  [Types.ProviderKind.Barbican]: Barbican,
+  [Types.ProviderKind.Vault]: Vault,
+  [Types.ProviderKind.Cicada]: Cicada,
 };
 
-/** The module of the key provider kind an External key lives on;
- * undefined while the provider kind is unknown (not yet loaded,
- * or no provider selected). */
+/** The module of the provider kind an External key lives on;
+ * undefined while the provider kind is unknown (not yet loaded, or
+ * no provider selected), or for a kind serving no encryption keys
+ * (Git). */
 export function providerModule(
-  providerKind: Types.KeyProviderKind | undefined,
+  providerKind: Types.ProviderKind | undefined,
 ): EncryptionKeyKindModule | undefined {
-  return providerKind ? PROVIDER_MODULES[providerKind] : undefined;
+  return providerKind
+    ? (
+        PROVIDER_MODULES as Partial<
+          Record<Types.ProviderKind, EncryptionKeyKindModule>
+        >
+      )[providerKind]
+    : undefined;
 }
 
 /** The cipher choices, with display labels. */
@@ -95,7 +110,7 @@ export function EncryptionKeyKindInfo({
   providerKind,
 }: {
   encryptionKey: Types.EncryptionKeyEntity;
-  providerKind: Types.KeyProviderKind | undefined;
+  providerKind: Types.ProviderKind | undefined;
 }) {
   const Info = providerModule(providerKind)?.Info;
   return Info ? <Info encryptionKey={encryptionKey} /> : null;
@@ -111,7 +126,7 @@ const BUILT_IN_DESCRIPTIONS: Record<Types.EncryptionKeyKind, string> = {
   // Refined by the provider module once the key's provider is
   // known.
   [Types.EncryptionKeyKind.External]:
-    "Held in an external KMS, reached through a key provider.",
+    "Held in an external KMS, reached through a provider.",
 };
 
 /** Whether the kind supports Initialize / Uninitialize: Memory
@@ -129,7 +144,7 @@ export function kindInitializable(kind: Types.EncryptionKeyKind): boolean {
  * known (only External keys have a provider). */
 export function kindDescription(
   kind: Types.EncryptionKeyKind,
-  providerKind?: Types.KeyProviderKind,
+  providerKind?: Types.ProviderKind,
 ): string {
   return (
     providerModule(providerKind)?.description ?? BUILT_IN_DESCRIPTIONS[kind]
@@ -149,8 +164,8 @@ export function kindInitialValues(): Record<string, string> {
  * selected `provider`'s settings; none while no External key on a
  * known provider kind is being created. */
 export function kindValidators(
-  providerKind: Types.KeyProviderKind | undefined,
-  provider?: KeyProviderSettings,
+  providerKind: Types.ProviderKind | undefined,
+  provider?: ProviderSettings,
 ): Record<
   string,
   (value: string, values: CreateEncryptionKeyValues) => string | null

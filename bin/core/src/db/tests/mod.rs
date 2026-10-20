@@ -64,6 +64,7 @@ mod guards;
 mod init_admin;
 mod key_archive_races;
 mod key_providers;
+mod provider_kinds;
 mod key_rotation;
 mod key_status;
 mod labels;
@@ -117,6 +118,7 @@ use guards::*;
 use init_admin::*;
 use key_archive_races::*;
 use key_providers::*;
+use provider_kinds::*;
 use key_rotation::*;
 use key_status::*;
 use labels::*;
@@ -142,6 +144,17 @@ use users::*;
 use workload_identity::*;
 use write_api::*;
 use ws::*;
+
+/// A provider's inline credential as the write api seals it: the
+/// credential parts as JSON, here a token alone (what every kind
+/// but OvhKms stores).
+fn inline_token(token: &str) -> Vec<u8> {
+  serde_json::to_vec(&crate::clients::KeyCredential {
+    token: Some(secrecy::SecretString::from(token)),
+    certificate: None,
+  })
+  .unwrap()
+}
 
 fn encrypted_data(tag: &str) -> EncryptedData {
   EncryptedData {
@@ -233,7 +246,7 @@ async fn environment(name: &str) -> EnvironmentId {
 /// Helper: the raw uuid of a typed provider id (mapping create
 /// queries take uuids).
 fn id_uuid_of(
-  id: &cicada_client::entities::secret_provider::SecretProviderId,
+  id: &cicada_client::entities::provider::ProviderId,
 ) -> uuid::Uuid {
   crate::db::sql::id_uuid(id).unwrap()
 }
@@ -591,6 +604,7 @@ async fn full_db_suite(pool: PgPool) {
   suite!(suites, secret_providers_suite());
   suite!(suites, key_providers_suite());
   suite!(suites, key_chain_suite());
+  suite!(suites, provider_kinds_suite());
   suite!(suites, self_loading_suite());
   suite!(suites, filesystem_providers_suite());
   suite!(suites, managed_archive_purge_suite());

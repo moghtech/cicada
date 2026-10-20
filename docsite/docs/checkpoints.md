@@ -55,7 +55,7 @@ Deleting an **active** resource archives it rather than destroying it. Deleting 
 | Secret                                                                                                            | Yes                                                                     |                                                  |
 | Filesystem                                                                                                        | Yes                                                                     | Its files                                        |
 | Environment                                                                                                       | Yes                                                                     | Its secrets                                      |
-| Secret provider, filesystem provider, key provider                                                                | Yes                                                                     |                                                  |
+| Provider                                                                                                          | Yes                                                                     |                                                  |
 | Encryption key                                                                                                    | Yes, see [Deleting is archiving](./encryption.md#deleting-is-archiving) |                                                  |
 | Everything else (users, devices, policies, onboarding keys, API keys, signing keys, secret mappings, checkpoints) | No. A delete is permanent                                               |                                                  |
 
@@ -91,14 +91,14 @@ curl https://cicada.example.com/read/ListArchive \
 # => [{ "type": "Node", "item": { ... } }, { "type": "Secret", "item": { ... } }, ...]
 ```
 
-The page is backed by the `ListArchive` read. It returns the same rows tagged by kind (`Filesystem`, `Node`, `Environment`, `Secret`, `SecretProvider`, `FilesystemProvider`, `KeyProvider`, `EncryptionKey`), most recently archived first.
+The page is backed by the `ListArchive` read. It returns the same rows tagged by kind (`Filesystem`, `Node`, `Environment`, `Secret`, `Provider`, `EncryptionKey`), most recently archived first.
 
 <details>
 <summary>Who sees which rows, and the per-kind listings</summary>
 
 Filesystems, nodes, environments, and secrets are narrowed to what you are [granted](./access-control.md). The provider and encryption key sections are admin-only, and are omitted for everyone else rather than being an error. Devices cannot call it. The rows carry what the page shows, since only admins can open an archived resource itself.
 
-Per-kind listings with the usual [search and pagination](./ecosystem/api.md#pagination-search-and-sorting) exist too: `ListArchivedFilesystems`, `ListArchivedNodes` (optionally per filesystem), `ListArchivedEnvironments`, `ListArchivedSecrets`, and the admin-only `ListArchivedSecretProviders`, `ListArchivedFilesystemProviders`, `ListArchivedKeyProviders`, `ListArchivedEncryptionKeys`.
+Per-kind listings with the usual [search and pagination](./ecosystem/api.md#pagination-search-and-sorting) exist too: `ListArchivedFilesystems`, `ListArchivedNodes` (optionally per filesystem), `ListArchivedEnvironments`, `ListArchivedSecrets`, and the admin-only `ListArchivedProviders`, `ListArchivedEncryptionKeys`.
 
 </details>
 
@@ -106,10 +106,10 @@ Per-kind listings with the usual [search and pagination](./ecosystem/api.md#pagi
 
 Every archivable kind has batch writes taking a list of `ids`.
 
-| Requests                                                                                                                                                                                                                      | Semantics                                                                                                                                                                                                                                                                          |
-| ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `BatchRestoreFilesystems`, `BatchRestoreNodes`, `BatchRestoreEnvironments`, `BatchRestoreSecrets`, `BatchRestoreSecretProviders`, `BatchRestoreFilesystemProviders`, `BatchRestoreKeyProviders`, `BatchRestoreEncryptionKeys` | **All or nothing, in one transaction.** Ids apply one at a time, in order. Any failure rolls back everything, such as an unknown id, one that is not archived, a key whose provider is archived, or an item whose encryption key is archived. The response lists what was restored |
-| `BatchDeleteFilesystems`, `BatchDeleteNodes`, `BatchDeleteEnvironments`, `BatchDeleteSecrets`, `BatchDeleteSecretProviders`, `BatchDeleteFilesystemProviders`, `BatchDeleteKeyProviders`, `BatchDeleteEncryptionKeys`         | **Two-stage, decided per id.** Active ids are archived, and already archived ids are removed permanently. The Archive page's **Permanently Delete** sends archived ids, so it purges. The same request from a normal listing archives                                              |
+| Requests                                                                                                                                                 | Semantics                                                                                                                                                                                                                                                                          |
+| -------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `BatchRestoreFilesystems`, `BatchRestoreNodes`, `BatchRestoreEnvironments`, `BatchRestoreSecrets`, `BatchRestoreProviders`, `BatchRestoreEncryptionKeys` | **All or nothing, in one transaction.** Ids apply one at a time, in order. Any failure rolls back everything, such as an unknown id, one that is not archived, a key whose provider is archived, or an item whose encryption key is archived. The response lists what was restored |
+| `BatchDeleteFilesystems`, `BatchDeleteNodes`, `BatchDeleteEnvironments`, `BatchDeleteSecrets`, `BatchDeleteProviders`, `BatchDeleteEncryptionKeys`       | **Two-stage, decided per id.** Active ids are archived, and already archived ids are removed permanently. The Archive page's **Permanently Delete** sends archived ids, so it purges. The same request from a normal listing archives                                              |
 
 ```bash
 curl https://cicada.example.com/write/BatchRestoreSecrets \
@@ -130,6 +130,6 @@ curl https://cicada.example.com/write/BatchRestoreSecrets \
 - The single-restore rules apply per id. An encryption key needs its provider active, a name taken in the meantime gets the ` (restored)` suffix, and a restored key initializes on the spot.
 - `BatchRestoreNodes` restores each id with its archived descendants, and _skips_ ids that are not archived, where `RestoreNode` would error. An overlapping selection, such as a file inside a folder listed earlier, is fine.
 - A policy writer's single delete of an archived filesystem, file or secret is a `403`. Its batch deletes archive the active ids and leave the archived ones out.
-- Filesystems sourced from a [filesystem provider](./filesystems.md#filesystem-providers) keep their trees locked. Their nodes can be neither archived nor restored in batch, though already archived ones can still be purged.
+- Filesystems [sourced from a provider](./filesystems.md#filesystem-providers) keep their trees locked. Their nodes can be neither archived nor restored in batch, though already archived ones can still be purged.
 
 </details>

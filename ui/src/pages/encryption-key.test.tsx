@@ -73,13 +73,13 @@ const OTHER_KEY: Types.EncryptionKeyEntity = {
   name: "key-two",
 };
 
-/** The key provider of the External keys. */
+/** The provider of the External keys. */
 const PROVIDER = {
   id: "kp1",
   name: "provider-one",
-  kind: Types.KeyProviderKind.Vault,
+  kind: Types.ProviderKind.Vault,
   endpoint: "https://vault.test",
-} as Types.KeyProviderRecord;
+} as Types.ProviderRecord;
 
 /** An External key whose provider's credentials rest under a
  * Memory key: it waits for that key after a restart. */
@@ -133,9 +133,7 @@ const archivedUsage = (in_use: boolean) =>
         updated_at: "2026-09-23T10:00:00Z",
       },
     ],
-    secret_providers: [],
-    filesystem_providers: [],
-    key_providers: [],
+    providers: [],
     login_providers: [],
     users: [],
     in_use,
@@ -164,11 +162,11 @@ function serve(
       }
       case "GetEncryptionKeyUsage":
         return usage;
-      case "GetKeyProvider":
+      case "GetProvider":
         return PROVIDER;
       case "ListEncryptionKeys":
         return [key, other];
-      case "ListKeyProviders":
+      case "ListProviders":
         return [PROVIDER];
       default:
         throw new Error(`unexpected read ${type}`);
@@ -700,9 +698,7 @@ describe("EncryptionKeyPage supporter key", () => {
       nodes: 0,
       secrets: 0,
       checkpoints: 0,
-      secret_providers: 0,
-      filesystem_providers: 0,
-      key_providers: 0,
+      providers: 0,
       login_providers: 0,
       users: 0,
       supporter_key: 1,

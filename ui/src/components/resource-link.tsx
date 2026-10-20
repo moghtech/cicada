@@ -11,11 +11,9 @@ import { environmentHref } from "@/lib/environment";
 
 export type ResourceType =
   | "EncryptionKey"
-  | "KeyProvider"
+  | "Provider"
   | "Secret"
-  | "SecretProvider"
   | "SecretMapping"
-  | "FilesystemProvider"
   | "Filesystem"
   | "User"
   | "Device"
@@ -25,11 +23,9 @@ export type ResourceType =
 /** The list item / record shape ResourceLink renders. */
 type Resource =
   | Types.EncryptionKeyEntity
-  | Types.KeyProviderRecord
+  | Types.ProviderRecord
   | Types.SecretListItem
-  | Types.SecretProviderRecord
   | Types.SecretMappingRecord
-  | Types.FilesystemProviderRecord
   | Types.FilesystemRecord
   | Types.UserListItem
   | Types.UserEntity
@@ -56,11 +52,9 @@ export interface ResourceLinkProps {
  */
 const GET = {
   EncryptionKey: "GetEncryptionKey",
-  KeyProvider: "GetKeyProvider",
+  Provider: "GetProvider",
   Secret: "GetSecretInfo",
-  SecretProvider: "GetSecretProvider",
   SecretMapping: "GetSecretMapping",
-  FilesystemProvider: "GetFilesystemProvider",
   Filesystem: "GetFilesystem",
   User: "GetUser",
   Device: "GetDevice",

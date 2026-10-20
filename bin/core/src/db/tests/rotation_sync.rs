@@ -10,8 +10,8 @@ use mogh_resolver::Resolve as _;
 use super::*;
 use crate::clients::git::{Git, GitRef};
 use crate::db::query::filesystem::SourceChange;
-use crate::db::query::filesystem_provider as fp;
 use crate::db::query::filesystem_source as fs_source;
+use crate::db::query::provider as fp;
 use crate::db::sql::new_id;
 use crate::filesystem_providers::{
   Contents, apply_tree, git::GitContents, prepare,
@@ -74,20 +74,30 @@ pub(super) async fn key_rotation_sync_suite() {
   let old_key = seeded_memory_key("krs-old", 171).await;
   let new_key = seeded_memory_key("krs-new", 172).await;
   let fs = keyed_filesystem("krs-fs", &old_key.id).await;
-  let provider = fp::create_filesystem_provider(
-    fp::CreateFilesystemProviderQuery {
-      credential_id: None,
-      id: new_id(),
-      name: String::from("krs-host"),
-      kind: cicada_client::entities::filesystem_provider::FilesystemProviderKind::Git,
-      endpoint: base.to_str().unwrap().to_string(),
-      poll_interval_secs: 300,
-      token_path: None,
-      encryption_key: None,
-      credential: None,
-      jwt_path: None,
-    },
-  )
+  let provider = fp::create_provider(fp::CreateProviderQuery {
+    auth_endpoint: None,
+    kms_id: None,
+    namespace: None,
+    kv_mount: None,
+    auth_mount: None,
+    role: None,
+    federation_idp: None,
+    federation_protocol: None,
+    project_id: None,
+    certificate_path: None,
+    certificate_key_path: None,
+    cache_ttl_secs: 120,
+    credential_id: None,
+    id: new_id(),
+    name: String::from("krs-host"),
+    kind: cicada_client::entities::provider::ProviderKind::Git,
+    endpoint: base.to_str().unwrap().to_string(),
+    poll_interval_secs: 300,
+    token_path: None,
+    encryption_key: None,
+    credential: None,
+    jwt_path: None,
+  })
   .await
   .unwrap();
   query::filesystem::update_filesystem(
@@ -208,20 +218,30 @@ pub(super) async fn key_archive_sync_suite() {
   use cicada_client::entities::encryption_key::EncryptionKeyId;
 
   let admin = super_admin_client("kas-admin").await;
-  let provider = fp::create_filesystem_provider(
-    fp::CreateFilesystemProviderQuery {
-      credential_id: None,
-      id: new_id(),
-      name: String::from("kas-host"),
-      kind: cicada_client::entities::filesystem_provider::FilesystemProviderKind::Git,
-      endpoint: String::from("https://git.example.com"),
-      poll_interval_secs: 300,
-      token_path: None,
-      encryption_key: None,
-      credential: None,
-      jwt_path: None,
-    },
-  )
+  let provider = fp::create_provider(fp::CreateProviderQuery {
+    auth_endpoint: None,
+    kms_id: None,
+    namespace: None,
+    kv_mount: None,
+    auth_mount: None,
+    role: None,
+    federation_idp: None,
+    federation_protocol: None,
+    project_id: None,
+    certificate_path: None,
+    certificate_key_path: None,
+    cache_ttl_secs: 120,
+    credential_id: None,
+    id: new_id(),
+    name: String::from("kas-host"),
+    kind: cicada_client::entities::provider::ProviderKind::Git,
+    endpoint: String::from("https://git.example.com"),
+    poll_interval_secs: 300,
+    token_path: None,
+    encryption_key: None,
+    credential: None,
+    jwt_path: None,
+  })
   .await
   .unwrap();
   // An archived filesystem on the key, sourced by the provider.
@@ -312,9 +332,7 @@ pub(super) async fn key_archive_sync_suite() {
       .unwrap();
   }
   for _ in 0..2 {
-    fp::delete_filesystem_provider(provider.id.0.clone())
-      .await
-      .unwrap();
+    fp::delete_provider(provider.id.0.clone()).await.unwrap();
   }
   // Archived above: one more delete purges each.
   for key in keys {

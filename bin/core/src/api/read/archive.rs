@@ -1,7 +1,6 @@
 use cicada_client::api::read::{
   ArchiveItem, ListArchive, ListArchivedEncryptionKeys,
-  ListArchivedFilesystemProviders, ListArchivedKeyProviders,
-  ListArchivedSecretProviders,
+  ListArchivedProviders,
 };
 use cicada_client::entities::Iso8601Timestamp;
 use mogh_resolver::Resolve;
@@ -77,25 +76,8 @@ impl Resolve<ReadArgs> for ListArchive {
     // omitted for everyone else, not an error.
     if client.is_admin_user() {
       let all = Some(0);
-      let (
-        secret_providers,
-        filesystem_providers,
-        key_providers,
-        encryption_keys,
-      ) = tokio::try_join!(
-        ListArchivedSecretProviders {
-          terms: Vec::new(),
-          limit: all,
-          page: None,
-        }
-        .resolve(args),
-        ListArchivedFilesystemProviders {
-          terms: Vec::new(),
-          limit: all,
-          page: None,
-        }
-        .resolve(args),
-        ListArchivedKeyProviders {
+      let (providers, encryption_keys) = tokio::try_join!(
+        ListArchivedProviders {
           terms: Vec::new(),
           limit: all,
           page: None,
@@ -108,19 +90,7 @@ impl Resolve<ReadArgs> for ListArchive {
         }
         .resolve(args),
       )?;
-      items.extend(
-        secret_providers
-          .into_iter()
-          .map(ArchiveItem::SecretProvider),
-      );
-      items.extend(
-        filesystem_providers
-          .into_iter()
-          .map(ArchiveItem::FilesystemProvider),
-      );
-      items.extend(
-        key_providers.into_iter().map(ArchiveItem::KeyProvider),
-      );
+      items.extend(providers.into_iter().map(ArchiveItem::Provider));
       items.extend(
         encryption_keys.into_iter().map(ArchiveItem::EncryptionKey),
       );
@@ -139,9 +109,7 @@ pub(crate) fn archived(
     ArchiveItem::Node(i) => i.node.archived,
     ArchiveItem::Environment(i) => i.environment.archived,
     ArchiveItem::Secret(i) => i.archived,
-    ArchiveItem::SecretProvider(i) => i.archived,
-    ArchiveItem::FilesystemProvider(i) => i.archived,
-    ArchiveItem::KeyProvider(i) => i.archived,
+    ArchiveItem::Provider(i) => i.archived,
     ArchiveItem::EncryptionKey(i) => i.archived,
   }
 }

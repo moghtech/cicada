@@ -1,9 +1,6 @@
 use std::collections::HashSet;
 
-use cicada_client::entities::{
-  key_provider::KeyProviderRecord,
-  secret_provider::SecretProviderRecord,
-};
+use cicada_client::entities::provider::ProviderRecord;
 use mogh_encryption::Zeroizing;
 use mogh_error::anyhow::{Context as _, anyhow};
 use secrecy::{ExposeSecret as _, SecretString};
@@ -70,37 +67,8 @@ enum KeystoneAuth {
 pub const DEFAULT_FEDERATION_PROTOCOL: &str = "openid";
 
 impl Barbican {
-  /// For Barbican kind key providers, the application credential
-  /// secret comes from the decrypted inline credential (wrapped
-  /// by a bootstrap key), or the provider's `token_path` file, or
-  /// the provider logs in federated with its workload identity
-  /// token (`jwt_path`).
-  pub fn from_key_provider(
-    provider: &KeyProviderRecord,
-    credential: Option<crate::clients::KeyCredential>,
-  ) -> mogh_error::anyhow::Result<Barbican> {
-    let credential =
-      crate::clients::key_provider_token(provider, credential)?;
-    if credential.is_jwt() {
-      return Barbican::with_federation(
-        Some(provider.endpoint.clone()),
-        provider.auth_endpoint.clone(),
-        provider.federation_idp.clone(),
-        provider.federation_protocol.clone(),
-        provider.project_id.clone(),
-        credential,
-      );
-    }
-    Barbican::with_credential(
-      Some(provider.endpoint.clone()),
-      provider.auth_endpoint.clone(),
-      provider.credential_id.clone(),
-      credential,
-    )
-  }
-
   pub fn from_provider(
-    record: &SecretProviderRecord,
+    record: &ProviderRecord,
     credential: ProviderCredential,
   ) -> mogh_error::anyhow::Result<Barbican> {
     if credential.is_jwt() {

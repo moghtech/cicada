@@ -2,8 +2,8 @@ use axum::http::StatusCode;
 use cicada_client::{
   api::write::*,
   entities::{
+    provider::{ProviderKind, ProviderRecord},
     secret_mapping::{SecretMappingMode, SecretMappingRecord},
-    secret_provider::{SecretProviderKind, SecretProviderRecord},
     typeid::ResourceId as _,
   },
 };
@@ -32,14 +32,23 @@ use crate::{
 /// mapping may leave empty (its names directly under the mount);
 /// without one, the path's first segment names the mount.
 fn validate_mapping_config(
-  kind: SecretProviderKind,
+  kind: ProviderKind,
   kv_mount: bool,
   mode: SecretMappingMode,
   path: &str,
   field: Option<&str>,
 ) -> mogh_error::Result<String> {
   match kind {
-    SecretProviderKind::Vault => {
+    ProviderKind::OvhKms | ProviderKind::Git => {
+      return Err(
+        anyhow!(
+          "{kind} providers serve no secrets: a mapping needs a Vault, \
+          Barbican or Cicada provider"
+        )
+        .status_code(StatusCode::BAD_REQUEST),
+      );
+    }
+    ProviderKind::Vault => {
       let location = path.trim_matches('/');
       if location.is_empty() {
         if kv_mount && matches!(mode, SecretMappingMode::Path) {
@@ -68,7 +77,7 @@ fn validate_mapping_config(
         );
       }
     }
-    SecretProviderKind::Barbican => {
+    ProviderKind::Barbican => {
       if field.is_some() {
         return Err(
           anyhow!(
@@ -88,7 +97,7 @@ fn validate_mapping_config(
     }
     // The mapping serves a whole remote environment: its full
     // resolved view (ancestors, own secrets, its mappings' values).
-    SecretProviderKind::Cicada => {
+    ProviderKind::Cicada => {
       if matches!(mode, SecretMappingMode::Path) {
         return Err(
           anyhow!(
@@ -119,8 +128,8 @@ fn validate_mapping_config(
 /// at one could not be verified), see
 /// [provider_rules::active_provider].
 async fn active_provider(
-  id: &cicada_client::entities::secret_provider::SecretProviderId,
-) -> mogh_error::Result<SecretProviderRecord> {
+  id: &cicada_client::entities::provider::ProviderId,
+) -> mogh_error::Result<ProviderRecord> {
   provider_rules::active_provider(&id.0, "pointing mappings at it")
     .await
 }
@@ -130,7 +139,7 @@ async fn active_provider(
 /// changes what the remote serves: any failure is a 400.
 async fn verify_mapping(
   mapping: &SecretMappingRecord,
-  provider: &SecretProviderRecord,
+  provider: &ProviderRecord,
 ) -> mogh_error::Result<()> {
   test_mapping(mapping, provider)
     .await
@@ -331,10 +340,8 @@ impl Resolve<WriteArgs> for TestSecretMapping {
     client.admin_only()?;
     let mapping =
       query::secret_mapping::get_secret_mapping(&self.id.0).await?;
-    let provider = query::secret_provider::get_secret_provider(
-      &mapping.provider.0,
-    )
-    .await?;
+    let provider =
+      query::provider::get_provider(&mapping.provider.0).await?;
     // A Test reaches the remote even right after a refusal: the
     // remote side may have been fixed since.
     crate::clients::cicada::clear_backoff(&provider.id.0);
@@ -416,7 +423,7 @@ mod tests {
   fn vault_mapping_paths_stay_under_their_mount() {
     let validate = |path: &str| {
       validate_mapping_config(
-        SecretProviderKind::Vault,
+        ProviderKind::Vault,
         false,
         SecretMappingMode::Map,
         path,
@@ -455,7 +462,7 @@ mod tests {
   fn vault_mapping_paths_under_a_configured_mount() {
     let validate = |kv_mount: bool, mode, path: &str| {
       validate_mapping_config(
-        SecretProviderKind::Vault,
+        ProviderKind::Vault,
         kv_mount,
         mode,
         path,

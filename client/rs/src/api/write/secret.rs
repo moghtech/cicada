@@ -21,7 +21,7 @@ use crate::{
   responses(
     (status = 200, description = "The created secret", body = CreateSecretResponse),
     (status = 409, description = "The encryption key is archived or awaits initialization", body = mogh_error::Serror),
-    (status = 503, description = "The encryption key fails to load (its KMS / key provider cannot be reached)", body = mogh_error::Serror),
+    (status = 503, description = "The encryption key fails to load (its KMS / provider cannot be reached)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -30,7 +30,7 @@ pub fn create_secret() {}
 /// Create secret. Its value encrypts under the environment's key,
 /// which must be usable first, so no secret is left without data:
 /// 409 for an archived key or one awaiting initialization, 503 for
-/// one failing to load (its KMS / key provider cannot be reached),
+/// one failing to load (its KMS / provider cannot be reached),
 /// the reason in the message. Response: [CreateSecretResponse].
 #[typeshare]
 #[derive(Clone, Serialize, Deserialize, Resolve)]

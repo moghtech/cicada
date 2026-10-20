@@ -5,7 +5,7 @@ import {
   modeDescription,
   takesField,
   validateMappingPath,
-} from "@/kinds/secret-provider";
+} from "@/kinds/provider";
 import ResourceSelector from "@/components/resource-selector";
 import {
   useInvalidate,
@@ -197,7 +197,7 @@ function Config({
   // The provider record's kind drives the path / field labels and
   // the modes on offer (Cicada: Map only; a mapping moving onto one
   // must switch).
-  const providerRecord = useRead("GetSecretProvider", { id: provider }).data;
+  const providerRecord = useRead("GetProvider", { id: provider }).data;
   const kind = providerRecord?.kind;
   // A Vault provider's KV mount: the path is the location under it.
   const kvMount = providerRecord?.kv_mount;
@@ -289,7 +289,8 @@ function Config({
               }
             />
             <ResourceSelector
-              type="SecretProvider"
+              type="Provider"
+              serves={Types.ProviderResource.Secrets}
               label="Provider"
               selected={provider}
               onSelect={(provider) => setEdit({ ...edit, provider })}
@@ -344,7 +345,7 @@ function Config({
             </InfoRow>
             <InfoRow label="Position">{String(mapping.position)}</InfoRow>
             <InfoRow label="Provider">
-              <ResourceLink type="SecretProvider" id={mapping.provider} />
+              <ResourceLink type="Provider" id={mapping.provider} />
             </InfoRow>
             <InfoRow label="Mode">
               <Group gap="md" wrap="nowrap" align="baseline">
@@ -355,7 +356,7 @@ function Config({
               </Group>
             </InfoRow>
             <InfoRow label={pathInput.label}>{mapping.path}</InfoRow>
-            {kind === Types.SecretProviderKind.Vault &&
+            {kind === Types.ProviderKind.Vault &&
               mapping.mode === Types.SecretMappingMode.Path && (
                 <InfoRow label="Field">{mapping.field || "value"}</InfoRow>
               )}
@@ -364,7 +365,7 @@ function Config({
         <Stack gap="xs">
           {editable && (
             <InfoRow label="Provider Page">
-              <ResourceLink type="SecretProvider" id={mapping.provider} />
+              <ResourceLink type="Provider" id={mapping.provider} />
             </InfoRow>
           )}
           <TimestampRows record={mapping} />

@@ -2,6 +2,7 @@ import { TextInput } from "@mantine/core";
 import { type UseFormReturnType } from "@mantine/form";
 import { cicadaCredentialError } from "@/lib/cicada";
 import { endpointUserinfoError } from "@/lib/endpoint-reentry";
+import { BARBICAN_AUTH_ENDPOINT_REQUIRED } from "@/lib/provider";
 import {
   VAULT_PATH_RULE,
   VAULT_SETTING_FIELDS,
@@ -18,14 +19,14 @@ import {
 import { type ReactNode } from "react";
 
 /**
- * The connections secret providers and key providers share: the
- * same Vault / OpenBao, Barbican or Cicada Core is reached the same
- * way whichever of the two uses it. Each kind module adds what is
- * its own (the description, the key provider's credential inputs,
- * the secret provider's mapping modes).
+ * The connections of the provider kinds reaching a Vault / OpenBao, a
+ * Barbican or another Cicada Core: their labels, inputs, settings and
+ * workload identities, which the kind modules (`kinds/provider`) build
+ * on. The endpoint rule of every kind is `endpointError` in
+ * `lib/provider.ts`, shared with the provider page's save plan.
  */
 
-/** The create form values a connection fills, in both forms. */
+/** The create form values a connection fills. */
 type ConnectionValues = {
   endpoint: string;
   auth_endpoint: string;
@@ -40,8 +41,8 @@ type ConnectionFields = <V extends ConnectionValues>(props: {
   credentialSource?: AnyCredentialSource;
 }) => ReactNode;
 
-/** The create form values a Vault connection fills, in both forms:
- * the connection and the provider's Vault settings. */
+/** The create form values a Vault connection fills: the connection
+ * and the provider's Vault settings. */
 type VaultConnectionValues = ConnectionValues &
   Record<VaultSettingField, string>;
 
@@ -63,7 +64,7 @@ export const VAULT_LABELS: ProviderKindLabels = {
 };
 
 /** The inputs of a Vault provider's settings (decision D18), the
- * create forms' and the provider pages' alike: what each is, and
+ * create form's and the provider page's alike: what each is, and
  * that empty leaves it to Vault's default. */
 export const VAULT_SETTING_INPUTS: Record<
   VaultSettingField,
@@ -89,11 +90,9 @@ export const VAULT_SETTING_INPUTS: Record<
   },
 };
 
+/** The checks of a Vault provider's settings (the endpoint's is
+ * `endpointError` in `lib/provider.ts`). */
 export const VAULT_CONNECTION_VALIDATORS = {
-  endpoint: (endpoint: string) =>
-    endpoint?.trim()
-      ? endpointUserinfoError(endpoint)
-      : "Vault address is required for Vault providers",
   namespace: (value: string) => vaultSettingError("namespace", value ?? ""),
   kv_mount: (value: string) => vaultSettingError("kv_mount", value ?? ""),
   auth_mount: (value: string) => vaultSettingError("auth_mount", value ?? ""),
@@ -191,15 +190,14 @@ export const BARBICAN_LABELS: ProviderKindLabels = {
     "Path to application credential secret file on the Core host",
 };
 
+/** The checks of a Barbican connection's Keystone endpoint and
+ * application credential id (the endpoint's is `endpointError` in
+ * `lib/provider.ts`). */
 export const BARBICAN_CONNECTION_VALIDATORS = {
-  endpoint: (endpoint: string) =>
-    endpoint?.trim()
-      ? endpointUserinfoError(endpoint)
-      : "Endpoint is required for Barbican providers",
   auth_endpoint: (auth_endpoint: string) =>
     auth_endpoint?.trim()
       ? endpointUserinfoError(auth_endpoint)
-      : "Keystone auth endpoint is required for Barbican providers",
+      : BARBICAN_AUTH_ENDPOINT_REQUIRED,
   // A workload identity takes no application credential.
   credential_id: (
     credential_id: string,
@@ -244,7 +242,7 @@ export const BARBICAN_IDENTITY: KindIdentity = {
 };
 
 /** The auth endpoint input of a kind authenticating at a separate
- * endpoint, on the provider pages: a Barbican provider's Keystone
+ * endpoint, on the provider page: a Barbican provider's Keystone
  * endpoint, an OvhKms provider's OAuth2 token endpoint (with a
  * service account client id). */
 export interface AuthEndpointInput {
@@ -305,9 +303,8 @@ export const CicadaAddressField: ConnectionFields = ({ form }) => (
   />
 );
 
-/** The auth modes of the Cicada kind of every provider type (secret,
- * key and filesystem providers): what the credential inputs are in
- * each, and the credential's check ([cicadaCredentialError]). */
+/** The auth modes of the Cicada kind: what the credential inputs are
+ * in each, and the credential's check ([cicadaCredentialError]). */
 export const CICADA_AUTH: KindAuthModes = {
   descriptions: {
     ApiKey:
@@ -344,9 +341,9 @@ export const CICADA_AUTH: KindAuthModes = {
   credentialError: cicadaCredentialError,
 };
 
-/** The workload identity of the Cicada kind of every provider type:
- * the token is exchanged at the remote Core, which names the
- * workload user. Nothing else to configure here. */
+/** The workload identity of the Cicada kind: the token is exchanged
+ * at the remote Core, which names the workload user. Nothing else to
+ * configure here. */
 export const CICADA_IDENTITY: KindIdentity = {
   description:
     "Core exchanges the token at the remote Core's /auth/token for short-lived API tokens: a trusted issuer rule there names the workload user the provider acts as.",

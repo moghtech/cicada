@@ -415,45 +415,31 @@ func (v requiresOneOf) ValidateString(ctx context.Context, req validator.StringR
 		"`"+req.Path.String()+"` "+v.Description(ctx)+".")
 }
 
-// secretEncryptionKeyModifier plans the computed `encryption_key` of
-// a resource holding a secret Core never returns (`attr`: a provider's
-// `credential`, in either form, see secretInput) to match what the API
-// will store: null without the secret (eg. `token_path` mode), the key
-// already in state while the secret stays, and unknown when a secret is
-// first stored without an explicit key (the server picks the default).
-// An explicit config value stands as planned.
-type secretEncryptionKeyModifier struct {
-	// attr is the secret's attribute, what names it in descriptions.
-	attr, what string
-}
-
-func (m secretEncryptionKeyModifier) Description(context.Context) string {
-	return "Tracks the " + m.what + "'s encryption key across " + m.what + " changes."
-}
-
-func (m secretEncryptionKeyModifier) MarkdownDescription(ctx context.Context) string {
-	return m.Description(ctx)
-}
-
-func (m secretEncryptionKeyModifier) PlanModifyString(ctx context.Context, req planmodifier.StringRequest, res *planmodifier.StringResponse) {
-	if !req.ConfigValue.IsNull() {
-		return
-	}
-	// The plan holds the twin's version, never the twin itself.
-	secret := secretInputOf(ctx, req.Plan, m.attr, &res.Diagnostics)
-	if res.Diagnostics.HasError() {
-		return
-	}
-	if !secret.set() {
-		res.PlanValue = types.StringNull()
-		return
-	}
-	if !req.StateValue.IsNull() {
-		res.PlanValue = req.StateValue
-	} else {
-		res.PlanValue = types.StringUnknown()
-	}
-}
+// The API trims these; a value it would normalize must be rejected up
+// front, or the applied state would differ from the plan
+// ("inconsistent result after apply").
+var (
+	noSurroundingSpace = stringvalidator.RegexMatches(
+		regexp.MustCompile(`^\S(.*\S)?$`),
+		"must not be empty or have leading / trailing whitespace",
+	)
+	noSurroundingSlashOrSpace = stringvalidator.RegexMatches(
+		regexp.MustCompile(`^$|^[^/\s]$|^[^/\s].*[^/\s]$`),
+		"must not have leading / trailing slashes or whitespace",
+	)
+	// noSurroundingSpace for an attribute whose empty default is
+	// legitimate (the API stores "" as is).
+	emptyOrNoSurroundingSpace = stringvalidator.RegexMatches(
+		regexp.MustCompile(`^$|^\S(.*\S)?$`),
+		"must not have leading / trailing whitespace",
+	)
+	// A provider endpoint: the API also strips trailing slashes, so
+	// `https://github.com/` would read back as `https://github.com`.
+	noSurroundingSpaceOrTrailingSlash = stringvalidator.RegexMatches(
+		regexp.MustCompile(`^[^/\s]$|^\S.*[^/\s]$`),
+		"must not be empty, have leading / trailing whitespace, or end with `/`",
+	)
+)
 
 // environmentId checks an attribute taking an environment id. The
 // API resolves a path (`app/prod`) there too, but reports the id
@@ -470,13 +456,11 @@ var environmentId = stringvalidator.RegexMatches(
 // TestEnumsMatchTheApiTypes checks it against that enum's typeshare
 // export in client/ts/src/types.ts.
 var (
-	secretProviderKinds     = []string{"Vault", "Barbican", "Cicada"}            // SecretProviderKind
-	filesystemProviderKinds = []string{"Git", "Cicada"}                          // FilesystemProviderKind
-	keyProviderKinds        = []string{"OvhKms", "Barbican", "Vault", "Cicada"}  // KeyProviderKind
-	encryptionKeyKinds      = []string{"Memory", "Disk", "Database", "External"} // EncryptionKeyKind
-	encryptionKeyCiphers    = []string{"XChaCha20Poly1305", "Aes256Gcm"}         // EncryptionKeyCipher
-	nodeKinds               = []string{"File", "Folder"}                         // NodeKind
-	secretMappingModes      = []string{"Map", "Path"}                            // SecretMappingMode
+	providerKinds        = []string{"OvhKms", "Barbican", "Vault", "Cicada", "Git"} // ProviderKind
+	encryptionKeyKinds   = []string{"Memory", "Disk", "Database", "External"}       // EncryptionKeyKind
+	encryptionKeyCiphers = []string{"XChaCha20Poly1305", "Aes256Gcm"}               // EncryptionKeyCipher
+	nodeKinds            = []string{"File", "Folder"}                               // NodeKind
+	secretMappingModes   = []string{"Map", "Path"}                                  // SecretMappingMode
 
 	// CheckpointingMode and InterpolationMode.
 	checkpointingModes = []string{"Inherit", "Enabled", "Disabled"}
@@ -648,7 +632,7 @@ func (v devicePublicKey) ValidateString(ctx context.Context, req validator.Strin
 }
 
 // validateCicadaEndpoint checks a known `Cicada` provider endpoint (a
-// secret or a filesystem provider) the way Core does: an absolute
+// provider of the `Cicada` kind) the way Core does: an absolute
 // `https://` or `http://` url naming a host, without userinfo, a query
 // or a fragment, and never a local path. Plain http is only warned
 // about, by each resource's ValidateConfig (cicadaHttpWarning).
@@ -690,8 +674,8 @@ func cicadaHttpWarning(endpoint types.String, what, carries string, diags *diag.
 			"`credential_id`, the api secret and tokens travel in the clear too). Use https.")
 }
 
-// The Vault settings the secret and key providers share (`Vault` kind
-// only): a namespace for Vault Enterprise / HCP Vault, and the paths
+// The Vault settings of a `Vault` kind provider: a namespace for
+// Vault Enterprise / HCP Vault, and the paths
 // the KV v2 secrets engine and the auth method (the AppRole login with
 // `credential_id`, or the JWT login with `jwt_path`) are mounted at,
 // for a Vault laid out otherwise than the defaults.
@@ -813,7 +797,7 @@ const vaultSettingSpelling = "Written without surrounding slashes or whitespace,
 	"(not empty, `.` or `..`, and without `%`, `?`, `#`, `\\` or control characters), as Core requires (checked at " +
 	"plan time); never empty: leave it out for the default."
 
-// vaultSettingUse is how a provider resource uses its Vault settings,
+// vaultSettingUse is how the provider resource uses its Vault settings,
 // for their schema attributes (vaultSettingAttributes).
 type vaultSettingUse struct {
 	// located names what is a KV location under the mount (a secret
@@ -828,7 +812,7 @@ type vaultSettingUse struct {
 }
 
 // vaultSettingAttributes are the schema attributes of the Vault
-// settings, as the provider resource uses them (see vaultSettingUse).
+// settings (see vaultSettingUse).
 func vaultSettingAttributes(use vaultSettingUse) map[string]schema.StringAttribute {
 	described := func(attr, description string) string {
 		if changed := use.changed[attr]; changed != "" {
@@ -877,9 +861,8 @@ func withVaultSettings(attributes map[string]schema.Attribute, use vaultSettingU
 	return attributes
 }
 
-// The workload identity the secret and key providers share: `jwt_path`,
-// the token file on the Core host, and the companions the kind's login
-// takes.
+// The workload identity of a provider: `jwt_path`, the token file on
+// the Core host, and the companions the kind's login takes.
 const (
 	jwtPathAttr            = "jwt_path"
 	roleAttr               = "role"
@@ -932,6 +915,7 @@ func (w workloadIdentity) companions() []identityCompanion {
 // companions the login needs with `jwt_path`: `Vault`'s `role`,
 // `Barbican`'s `federation_idp` and `project_id`. The schema refuses a
 // credential, a bootstrap key and `credential_id` alongside `jwt_path`.
+// `kind` is a known kind.
 func (w workloadIdentity) validate(kind string, diags *diag.Diagnostics) {
 	for _, c := range w.companions() {
 		if !c.value.IsNull() && kind != c.kind {
@@ -979,8 +963,8 @@ func (w workloadIdentity) put(body map[string]any) {
 // own rules send); the companions of the kind's login when they change,
 // "" for one removed (Core clears it; a companion `jwt_path` needs is
 // held to it at plan time). Setting or changing any of them takes a
-// super admin on a key provider encryption keys live on, so an
-// unchanged one stays out.
+// super admin on a provider encryption keys live on, so an unchanged
+// one stays out.
 func (w workloadIdentity) putChanged(body map[string]any, state workloadIdentity, kind string, reentered bool) {
 	putChangedPath(body, jwtPathAttr, w.jwtPath, state.jwtPath, reentered && w.set())
 	prior := state.companions()
@@ -991,15 +975,14 @@ func (w workloadIdentity) putChanged(body map[string]any, state workloadIdentity
 	}
 }
 
-// workloadIdentityAttributes are the schema attributes of a secret or
-// key provider's workload identity (workloadIdentity): `jwt_path`,
-// which conflicts with the provider's credential attributes
-// (`conflicts`: the inline credential and its twins, the credential
-// file paths, the bootstrap key, `credential_id`), and its companions,
-// each requiring `jwt_path`. `credentials` names the credential
-// attributes in `jwt_path`'s description, `elevated` closes every
-// description (the key provider's super-admin rule while keys live on
-// it, "" for the secret provider).
+// workloadIdentityAttributes are the schema attributes of a provider's
+// workload identity (workloadIdentity): `jwt_path`, which conflicts
+// with the provider's credential attributes (`conflicts`: the inline
+// credential and its twins, the credential file paths, the bootstrap
+// key, `credential_id`), and its companions, each requiring `jwt_path`.
+// `credentials` names the credential attributes in `jwt_path`'s
+// description, `elevated` closes every description (the super-admin
+// rule while keys live on the provider).
 func workloadIdentityAttributes(conflicts []path.Expression, credentials, elevated string) map[string]schema.Attribute {
 	companion := func(description string) schema.StringAttribute {
 		return schema.StringAttribute{
@@ -1018,7 +1001,7 @@ func workloadIdentityAttributes(conflicts []path.Expression, credentials, elevat
 				"(`auth/kubernetes` when unset) as `role` (required). `Cicada` kind: the token is exchanged at the " +
 				"remote Core's `/auth/token`, where a trusted issuer rule names the workload user (no `credential_id`). " +
 				"`Barbican` kind: the token is presented to Keystone's federated login (`federation_idp` and " +
-				"`project_id` required, no `credential_id`). Refused for `OvhKms`. The provider then holds no " +
+				"`project_id` required, no `credential_id`). Refused for `OvhKms` and `Git`. The provider then holds no " +
 				"credential: cannot be combined with " + credentials + " or `credential_id`. Setting or changing it " +
 				"needs a **super-admin** key (Core reads the file and sends the token to `endpoint`), like `token_path`, " +
 				"and so does changing `endpoint` (or `auth_endpoint`) while keeping it (the path is sent again as the " +
@@ -1062,7 +1045,7 @@ func (v vaultSettings) named() []vaultSetting {
 }
 
 // validate refuses a Vault setting on a provider of another kind
-// (`what`: "secret providers"), whose requests carry none.
+// (`what`: "providers"), whose requests carry none.
 func (v vaultSettings) validate(kind, what string, diags *diag.Diagnostics) {
 	if kind == "Vault" {
 		return
@@ -1087,19 +1070,19 @@ func (v vaultSettings) putChanged(body map[string]any, state vaultSettings) {
 
 // providerTarget is where a provider's stored credential goes: its
 // `endpoint`, a `Barbican` provider's Keystone `auth_endpoint` or an
-// `OvhKms` key provider's token endpoint (null for the kinds without
-// one) and a `Cicada` provider's remote api key, `credential_id`
-// (null: signing key auth, or a workload identity).
+// `OvhKms` provider's token endpoint (null for the kinds without one)
+// and a `Cicada` provider's remote api key, `credential_id` (null:
+// signing key auth, or a workload identity).
 type providerTarget struct {
 	kind                                 string
 	endpoint, authEndpoint, credentialId types.String
 }
 
-// credentialReentered is the credential re-entry rule the secret, key
-// and filesystem providers share. An update moving where the stored
-// credential goes — a new `endpoint`, a `Barbican` provider's new
-// `auth_endpoint` (an `OvhKms` key provider's too: the service account's
-// client secret is sent to its token endpoint), or a `Cicada` provider's
+// credentialReentered is the credential re-entry rule of a provider
+// update. An update moving where the stored credential goes — a new
+// `endpoint`, a `Barbican` provider's new `auth_endpoint` (an `OvhKms`
+// provider's too: the service account's client secret is sent to its
+// token endpoint), or a `Cicada` provider's
 // new `credential_id` (another remote api key, or the auth mode, which
 // the stored credential does not belong to) — carries the configured
 // credential again: Core refuses the change otherwise (400), so the
@@ -1122,14 +1105,13 @@ func credentialReentered(plan, state providerTarget) bool {
 // from the one the credential rests under (both known), and `unchanged`
 // — the credential, its parts, where it is sent (credentialReentered
 // and `credential_id`) and its source (no credential file in state) all
-// stay as they are. Such a move goes through the provider's own
-// Update*ProviderEncryptionKey (providerRequests), which re-encrypts
-// the stored credential under the new key without it being sent: any
-// admin may do that (but on a key provider the app secrets load
-// through), while Core counts a re-sent credential as a credential
-// change (on a key provider encryption keys live on, a super admin's),
-// verifies it again against a `Cicada` remote, and resyncs a filesystem
-// provider's sourced filesystems.
+// stay as they are. Such a move goes through UpdateProviderEncryptionKey
+// (providerRequests), which re-encrypts the stored credential under
+// the new key without it being sent: any admin may do that (but on a
+// provider the app secrets load through), while Core counts a re-sent
+// credential as a credential change (on a provider encryption keys
+// live on, a super admin's), verifies it again against a `Cicada`
+// remote, and resyncs the provider's sourced filesystems.
 func movedCredentialKey(planned, prior types.String, unchanged bool) string {
 	if !unchanged || planned.IsNull() || planned.IsUnknown() || prior.IsNull() || prior.IsUnknown() ||
 		planned.Equal(prior) {
@@ -1138,57 +1120,9 @@ func movedCredentialKey(planned, prior types.String, unchanged bool) string {
 	return planned.ValueString()
 }
 
-// providerCredential is the single inline credential of a secret or
-// filesystem provider as its update rules see it: the credential (in
-// either form, see secretInput) and the encryption key it rests under,
-// the alternatives to it (the credential file `token_path`, the
-// workload identity `jwt_path`: a provider on either holds no stored
-// credential), and where it is sent. Key providers hold up to three
-// parts, and keep their own rules (keyProviderCredentialMove).
-type providerCredential struct {
-	credential                        secretInput
-	encryptionKey, tokenPath, jwtPath types.String
-	target                            providerTarget
-}
-
-// credentialMove is the encryption key an update of a secret or
-// filesystem provider moves the stored inline credential onto through
-// its Update*ProviderEncryptionKey, "" when the update sends the
-// credential itself or leaves it alone: a new `encryption_key` with the
-// credential, where it is sent (credentialReentered, and
-// `credential_id` on every kind: a Vault AppRole or Barbican
-// application credential id goes with the credential too) and its
-// source (no credential file nor workload identity in state: neither
-// stores a credential to move) all unchanged. See movedCredentialKey.
-func credentialMove(plan, state providerCredential) string {
-	unchanged := plan.credential.set() && plan.credential.equal(state.credential) && state.tokenPath.IsNull() &&
-		state.jwtPath.IsNull() && !credentialReentered(plan.target, state.target) &&
-		plan.target.credentialId.Equal(state.target.credentialId)
-	return movedCredentialKey(plan.encryptionKey, state.encryptionKey, unchanged)
-}
-
-// credentialResent reports whether an update of a secret or filesystem
-// provider sends the configured inline credential (with its planned
-// key, which may only accompany it). Core never returns the credential:
-// state holds the one last sent, or its twin's version (neither after
-// an import, so the configured one is sent once), and one changed
-// outside Terraform is not restored by unrelated updates. So it travels
-// when it (its twin's version), the form it is configured in, or its
-// key changes, on the switch from a credential file or a workload
-// identity (Core requires a credential in the request clearing
-// `jwt_path`), and as the re-entry a new endpoint (or a `Cicada`
-// provider's api key / auth mode) needs (credentialReentered); never
-// when a new key alone moves the stored one instead (credentialMove).
-func credentialResent(plan, state providerCredential) bool {
-	return plan.credential.set() && credentialMove(plan, state) == "" &&
-		(credentialReentered(plan.target, state.target) || !plan.credential.equal(state.credential) ||
-			!plan.encryptionKey.Equal(state.encryptionKey) || !state.tokenPath.IsNull() || !state.jwtPath.IsNull())
-}
-
-// credentialProviderModel is the model of a provider resource holding
-// a credential (the secret, filesystem and key providers), as the
-// Update they share (updateProvider) drives it. M is the model, R the
-// provider's API record.
+// credentialProviderModel is the model of a resource holding a
+// credential Core never returns (the provider), as updateProvider
+// drives it. M is the model, R the API record.
 type credentialProviderModel[M, R any] interface {
 	*M
 	// fromApi maps the provider's record. The credential Core never
@@ -1197,18 +1131,19 @@ type credentialProviderModel[M, R any] interface {
 	// writeOnly are the model's write-only twins, by attribute name
 	// (see configuredWriteOnly).
 	writeOnly() map[string]*types.String
-	// validate refuses the kind-dependent combinations the API would
-	// refuse or, the kind specific fields only being sent for their
-	// kind, silently drop (failing the apply as inconsistent): at plan
-	// time, and again before a request is sent, once every value is
-	// known.
-	validate(*diag.Diagnostics)
+	// validatePlan refuses the kind-dependent combinations the API
+	// would refuse or, the kind specific fields only being sent for
+	// their kind, silently drop (failing the apply as inconsistent):
+	// at plan time, and again before a request is sent, once every
+	// value is known. The prior state (nil on a create) tells a
+	// computed default from a configured value.
+	validatePlan(*M, *diag.Diagnostics)
 	// requests is what an update of the plan over state sends.
 	requests(state *M) providerRequests
 }
 
-// updateProvider is the Update of the secret, filesystem and key
-// provider resources: the write-only twins read from the configuration,
+// updateProvider is the Update of the provider resource: the
+// write-only twins read from the configuration,
 // the plan validated again, then providerRequests' move of the stored
 // credential and / or update, with state recording the moved provider
 // between the two (an update failing after the move leaves state
@@ -1221,7 +1156,7 @@ func updateProvider[M, R any, P credentialProviderModel[M, R]](ctx context.Conte
 	if res.Diagnostics.HasError() {
 		return
 	}
-	P(&plan).validate(&res.Diagnostics)
+	P(&plan).validatePlan(&state, &res.Diagnostics)
 	if res.Diagnostics.HasError() {
 		return
 	}
@@ -1239,8 +1174,8 @@ func updateProvider[M, R any, P credentialProviderModel[M, R]](ctx context.Conte
 	res.Diagnostics.Append(res.State.Set(ctx, &plan)...)
 }
 
-// providerRequests is what a provider resource's Update sends: `move`
-// (its Update*ProviderEncryptionKey) moving the stored inline
+// providerRequests is what the provider resource's Update sends: `move`
+// (UpdateProviderEncryptionKey) moving the stored inline
 // credential onto `moveTo` when set (see movedCredentialKey), then
 // `update` with `body`, unless the move is all the plan changes (`body`
 // is `noop`, what an unchanged plan sends).
@@ -1449,8 +1384,8 @@ func (m maxBytes) ValidateString(ctx context.Context, req validator.StringReques
 // line break, a tab, a terminal escape: Unicode's Cc category, which
 // Go's unicode.IsControl and Rust's char::is_control both test), as
 // Core does (400) for the names no grammar reserves characters in:
-// secret mappings, encryption keys, the secret / filesystem / key
-// providers, devices, onboarding keys and policies (names.rs
+// secret mappings, encryption keys, providers, devices, onboarding
+// keys and policies (names.rs
 // refuse_control_characters). Such a character labels nothing, and the
 // log lines naming the record would carry it raw.
 type noControlCharacters struct{}

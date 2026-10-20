@@ -6,8 +6,8 @@ import {
 import { endpointUserinfoError } from "@/lib/endpoint-reentry";
 import { ED25519_SPKI_PREFIX, X25519_SPKI_PREFIX } from "@/lib/signing-key";
 
-/** Cicada providers (another Cicada Core as a secret provider or a
- * filesystem provider) authenticate as a user of the remote Core,
+/** Cicada providers (another Cicada Core as a KMS, a secret store or
+ * a source of filesystems) authenticate as a user of the remote Core,
  * in one of two auth modes chosen by the provider's
  * `credential_id` (see [AuthMode]), or with a workload identity
  * (`jwt_path`: a token file the platform issues, exchanged at the
@@ -308,8 +308,8 @@ export function cicadaCredentialError(
   return mode === "ApiKey" ? apiSecretError(value) : signingKeyError(value);
 }
 
-/** The validation error of a Cicada provider endpoint (secret and
- * filesystem providers alike), the remote Core's address: an
+/** The validation error of a Cicada provider endpoint, the remote
+ * Core's address: an
  * `https://` or `http://` url (http is allowed, like for Vault, and
  * warned of: see [httpEndpointWarning]) with a host, and no
  * userinfo, query or fragment. A path prefix is fine; a local path
@@ -337,36 +337,29 @@ export function cicadaEndpointError(
   return null;
 }
 
-/** What a Cicada provider of each type moves to or from the remote
- * Core, as its http warning names it. */
-const FETCHED = {
-  secret: "the secret values",
-  filesystem: "the file contents",
-  key: "the key material (every wrap and unwrap)",
-} as const;
+/** What a Cicada provider moves to or from the remote Core, as its
+ * http warning names it: the key material of the keys wrapped there
+ * (every wrap and unwrap), the secret values its mappings resolve
+ * and the file contents its filesystems sync. */
+const FETCHED = "the key material, secret values and file contents";
 
-/** The type of a Cicada provider: a secret, filesystem or key
- * provider. */
-export type CicadaProviderType = keyof typeof FETCHED;
-
-/** The warning for a Cicada provider (`type`) over plain http
- * (allowed, like for Vault): what travels unencrypted with `auth`
- * (an api key's secret and the api tokens, a workload identity's
- * token and the api tokens, nothing reusable with a signing key).
- * `null` for any other endpoint. */
+/** The warning for a Cicada provider over plain http (allowed, like
+ * for Vault): what travels unencrypted with `auth` (an api key's
+ * secret and the api tokens, a workload identity's token and the api
+ * tokens, nothing reusable with a signing key). `null` for any other
+ * endpoint. */
 export function httpEndpointWarning(
   endpoint: string | null | undefined,
   auth: ProviderAuth,
-  type: CicadaProviderType,
 ): string | null {
   if (!endpoint?.trim().toLowerCase().startsWith("http://")) return null;
   switch (auth) {
     case "ApiKey":
-      return `Plain http: the API secret, the API tokens and ${FETCHED[type]} travel unencrypted, and responses can be forged. Use https, or at least Signing Key auth.`;
+      return `Plain http: the API secret, the API tokens and ${FETCHED} travel unencrypted, and responses can be forged. Use https, or at least Signing Key auth.`;
     case "Identity":
-      return `Plain http: the workload identity token, the API tokens and ${FETCHED[type]} travel unencrypted, and responses can be forged. Use https.`;
+      return `Plain http: the workload identity token, the API tokens and ${FETCHED} travel unencrypted, and responses can be forged. Use https.`;
     case "SigningKey":
-      return `Plain http: ${FETCHED[type]} travel unencrypted, and responses can be forged. Use https.`;
+      return `Plain http: ${FETCHED} travel unencrypted, and responses can be forged. Use https.`;
   }
 }
 

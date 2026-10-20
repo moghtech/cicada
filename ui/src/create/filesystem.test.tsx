@@ -39,7 +39,7 @@ vi.mock("@/components/resource-selector", async () => {
       type: string;
       onSelect: (id: string) => void;
     }) =>
-      type === "FilesystemProvider"
+      type === "Provider"
         ? createElement(
             Fragment,
             null,
@@ -95,7 +95,7 @@ describe("CreateFilesystem sources", () => {
   /** Opens the form and picks a provider of `kind` as the source. */
   async function openSourced(provider: "fp-git" | "fp-cicada") {
     mocks.read.mockImplementation(async (type, params) => {
-      if (type === "GetFilesystemProvider") {
+      if (type === "GetProvider") {
         const { id } = params as { id: string };
         return { id, kind: id === "fp-git" ? "Git" : "Cicada" };
       }
@@ -111,9 +111,7 @@ describe("CreateFilesystem sources", () => {
       .getAllByDisplayValue("Local")
       .find((input) => input.getAttribute("type") !== "hidden")!;
     fireEvent.click(source);
-    fireEvent.click(
-      await screen.findByRole("option", { name: "Filesystem Provider" }),
-    );
+    fireEvent.click(await screen.findByRole("option", { name: "Provider" }));
     fireEvent.click(await screen.findByRole("button", { name: provider }));
   }
 

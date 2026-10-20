@@ -1,4 +1,4 @@
-use cicada_client::entities::key_provider::KeyProviderRecord;
+use cicada_client::entities::provider::ProviderRecord;
 use data_encoding::BASE64;
 use mogh_encryption::Zeroizing;
 use mogh_error::anyhow::{Context as _, anyhow};
@@ -134,7 +134,7 @@ impl Okms {
   /// the decrypted inline credential (wrapped by a local
   /// bootstrap key), or the provider's credential files.
   pub fn from_provider(
-    provider: &KeyProviderRecord,
+    provider: &ProviderRecord,
     key_id: Option<String>,
     credential: Option<KeyCredential>,
   ) -> mogh_error::anyhow::Result<Okms> {
@@ -155,7 +155,7 @@ impl Okms {
     };
     if token.is_none() && certificate.is_none() {
       return Err(anyhow!(
-        "OvhKms key provider '{}' requires a bearer token or an mTLS access certificate",
+        "OvhKms provider '{}' requires a bearer token or an mTLS access certificate",
         provider.name
       ));
     }
@@ -163,7 +163,7 @@ impl Okms {
       Some(client_id) => {
         if token.is_none() {
           return Err(anyhow!(
-            "OvhKms key provider '{}' names a service account \
+            "OvhKms provider '{}' names a service account \
             ('credential_id'), so its credential must be the client \
             secret",
             provider.name
@@ -188,7 +188,7 @@ impl Okms {
       kms_id: provider
         .kms_id
         .clone()
-        .context("OvhKms key provider missing 'kms_id'")?,
+        .context("OvhKms provider missing 'kms_id'")?,
       key_id,
       token,
       certificate,
@@ -688,8 +688,8 @@ mod tests {
   async fn service_account_login_mints_the_bearer() {
     use crate::db::tests::cicada_mock::MockCore;
     use axum::http::StatusCode;
-    use cicada_client::entities::key_provider::{
-      KeyProviderId, KeyProviderKind,
+    use cicada_client::entities::provider::{
+      ProviderId, ProviderKind,
     };
     let mock = MockCore::start().await;
     let decrypt = "/api/kms/v1/servicekey/key/datakey/decrypt";
@@ -701,10 +701,14 @@ mod tests {
       r#"{"access_token": "sa-token", "expires_in": 3599, "token_type": "Bearer"}"#,
     );
     mock.script(decrypt, StatusCode::OK, &plaintext);
-    let provider = KeyProviderRecord {
-      id: KeyProviderId(String::new()),
+    let provider = ProviderRecord {
+      serves: ProviderKind::OvhKms.serves().to_vec(),
+      cache_ttl_secs: 120,
+      poll_interval_secs: 300,
+      last_sync: None,
+      id: ProviderId(String::new()),
       name: String::from("sa"),
-      kind: KeyProviderKind::OvhKms,
+      kind: ProviderKind::OvhKms,
       endpoint: mock.endpoint(),
       auth_endpoint: Some(format!(
         "{}/auth/oauth2/token",

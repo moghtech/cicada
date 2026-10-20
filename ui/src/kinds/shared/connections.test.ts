@@ -1,75 +1,45 @@
 import { Types } from "cicada_client";
 import { describe, expect, it } from "vitest";
-import { KIND_MODULES as KEY_PROVIDER_KINDS } from "@/kinds/key-provider";
-import { KIND_MODULES as SECRET_PROVIDER_KINDS } from "@/kinds/secret-provider";
+import { KIND_MODULES } from "@/kinds/provider";
+import { endpointError } from "@/lib/provider";
 import {
   BARBICAN_CONNECTION_VALIDATORS,
+  BARBICAN_IDENTITY,
+  BarbicanConnectionFields,
+  CICADA_IDENTITY,
   VAULT_CONNECTION_VALIDATORS,
+  VAULT_IDENTITY,
+  VaultConnectionFields,
 } from "./connections";
 
-/** The kinds both provider types connect to. */
-const SHARED = ["Vault", "Barbican", "Cicada"] as const;
+const { OvhKms, Barbican, Cicada, Vault, Git } = Types.ProviderKind;
 
 describe("provider connection endpoints", () => {
   const USERINFO = "https://user:secret@host.example.com";
 
-  it("refuses a credential in a Vault or Barbican url", () => {
-    expect(VAULT_CONNECTION_VALIDATORS.endpoint(USERINFO)).toMatch(
-      /user or password/,
-    );
-    expect(BARBICAN_CONNECTION_VALIDATORS.endpoint(USERINFO)).toMatch(
-      /user or password/,
-    );
-    expect(BARBICAN_CONNECTION_VALIDATORS.auth_endpoint(USERINFO)).toMatch(
-      /user or password/,
-    );
-    expect(
-      VAULT_CONNECTION_VALIDATORS.endpoint("https://host.example.com"),
-    ).toBeNull();
-  });
-
-  it("refuses a credential in an OVH KMS url", () => {
-    const validate = KEY_PROVIDER_KINDS[Types.KeyProviderKind.OvhKms].validate;
-    expect(validate.endpoint?.(USERINFO, {} as never)).toMatch(
-      /user or password/,
-    );
-  });
-});
-
-describe("provider connections", () => {
-  it.each(SHARED)("connects a %s secret provider as a key provider", (kind) => {
-    const secrets = SECRET_PROVIDER_KINDS[Types.SecretProviderKind[kind]];
-    const keys = KEY_PROVIDER_KINDS[Types.KeyProviderKind[kind]];
-    // One create form input set for both.
-    expect(secrets.Fields).toBe(keys.Fields);
-  });
-
-  it.each(["Vault", "Barbican"] as const)(
-    "labels and validates a %s connection once",
+  it.each(Object.values(Types.ProviderKind))(
+    "refuses a credential in a %s url",
     (kind) => {
-      const secrets = SECRET_PROVIDER_KINDS[Types.SecretProviderKind[kind]];
-      const keys = KEY_PROVIDER_KINDS[Types.KeyProviderKind[kind]];
-      expect(secrets.labels).toBe(keys.labels);
-      const connection =
-        kind === "Vault"
-          ? VAULT_CONNECTION_VALIDATORS
-          : BARBICAN_CONNECTION_VALIDATORS;
-      for (const [field, validator] of Object.entries(connection)) {
-        expect(secrets.validate[field]).toBe(validator);
-        expect(keys.validate[field]).toBe(validator);
-      }
+      expect(endpointError(kind, USERINFO, true)).toMatch(/user or password/);
     },
   );
 
+  it("refuses a credential in a Barbican Keystone url", () => {
+    expect(BARBICAN_CONNECTION_VALIDATORS.auth_endpoint(USERINFO)).toMatch(
+      /user or password/,
+    );
+    expect(endpointError(Vault, "https://host.example.com", false)).toBeNull();
+  });
+
   it("requires the Barbican connection's three parts", () => {
-    expect(BARBICAN_CONNECTION_VALIDATORS.endpoint(" ")).toMatch(/required/);
+    expect(endpointError(Barbican, " ", false)).toMatch(/required/);
     expect(BARBICAN_CONNECTION_VALIDATORS.auth_endpoint("")).toMatch(
       /Keystone auth endpoint is required/,
     );
     expect(BARBICAN_CONNECTION_VALIDATORS.credential_id("")).toMatch(
       /Application credential ID is required/,
     );
-    expect(VAULT_CONNECTION_VALIDATORS.endpoint("https://vault")).toBeNull();
+    expect(endpointError(Vault, "https://vault", false)).toBeNull();
   });
 
   it("asks no application credential of a Barbican workload identity", () => {
@@ -84,22 +54,37 @@ describe("provider connections", () => {
       }),
     ).toMatch(/required/);
   });
+});
 
-  it.each(SHARED)(
-    "offers a %s workload identity to both provider types",
-    (kind) => {
-      const secrets = SECRET_PROVIDER_KINDS[Types.SecretProviderKind[kind]];
-      const keys = KEY_PROVIDER_KINDS[Types.KeyProviderKind[kind]];
-      expect(secrets.identity).toBeDefined();
-      expect(secrets.identity).toBe(keys.identity);
-      expect(secrets.validate.jwt_path).toBeDefined();
-      expect(keys.validate.jwt_path).toBeDefined();
-    },
-  );
+describe("provider connections", () => {
+  it("connects Vault and Barbican through the shared inputs and checks", () => {
+    expect(KIND_MODULES[Vault].Fields).toBe(VaultConnectionFields);
+    expect(KIND_MODULES[Barbican].Fields).toBe(BarbicanConnectionFields);
+    for (const [field, validator] of Object.entries(
+      VAULT_CONNECTION_VALIDATORS,
+    )) {
+      expect(KIND_MODULES[Vault].validate[field]).toBe(validator);
+    }
+    for (const [field, validator] of Object.entries(
+      BARBICAN_CONNECTION_VALIDATORS,
+    )) {
+      expect(KIND_MODULES[Barbican].validate[field]).toBe(validator);
+    }
+  });
 
-  it("offers none on OVH KMS", () => {
-    expect(
-      KEY_PROVIDER_KINDS[Types.KeyProviderKind.OvhKms].identity,
-    ).toBeUndefined();
+  it("offers a workload identity on Vault, Barbican and Cicada", () => {
+    expect(KIND_MODULES[Vault].identity).toBe(VAULT_IDENTITY);
+    expect(KIND_MODULES[Barbican].identity).toBe(BARBICAN_IDENTITY);
+    expect(KIND_MODULES[Cicada].identity).toBe(CICADA_IDENTITY);
+    for (const kind of [Vault, Barbican, Cicada]) {
+      expect(KIND_MODULES[kind].validate.jwt_path).toBeDefined();
+    }
+  });
+
+  it("offers none on OVH KMS and Git", () => {
+    expect(KIND_MODULES[OvhKms].identity).toBeUndefined();
+    expect(KIND_MODULES[Git].identity).toBeUndefined();
+    expect(KIND_MODULES[OvhKms].validate.jwt_path).toBeUndefined();
+    expect(KIND_MODULES[Git].validate.jwt_path).toBeUndefined();
   });
 });

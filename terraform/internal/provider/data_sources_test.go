@@ -21,9 +21,9 @@ import (
 // as a search term (a substring match: `vault-2` must not match).
 func TestSecretMappingDataSourceNameLookup(t *testing.T) {
 	mappings := []client.SecretMapping{
-		{Id: "secmap_1", Name: "vault", Environment: "env_app", EnvironmentName: "app", Provider: "secprov_1", Mode: "Map", Path: "secret/app", CreatedAt: testTime, UpdatedAt: testTime},
-		{Id: "secmap_2", Name: "vault", Environment: "env_prod", EnvironmentName: "app/prod", Provider: "secprov_1", Mode: "Map", Path: "secret/prod", CreatedAt: testTime, UpdatedAt: testTime},
-		{Id: "secmap_3", Name: "vault-2", Environment: "env_prod", EnvironmentName: "app/prod", Provider: "secprov_1", Mode: "Map", Path: "secret/other", CreatedAt: testTime, UpdatedAt: testTime},
+		{Id: "secmap_1", Name: "vault", Environment: "env_app", EnvironmentName: "app", Provider: "prov_1", Mode: "Map", Path: "secret/app", CreatedAt: testTime, UpdatedAt: testTime},
+		{Id: "secmap_2", Name: "vault", Environment: "env_prod", EnvironmentName: "app/prod", Provider: "prov_1", Mode: "Map", Path: "secret/prod", CreatedAt: testTime, UpdatedAt: testTime},
+		{Id: "secmap_3", Name: "vault-2", Environment: "env_prod", EnvironmentName: "app/prod", Provider: "prov_1", Mode: "Map", Path: "secret/other", CreatedAt: testTime, UpdatedAt: testTime},
 	}
 	environments := []client.Environment{
 		{Id: "env_app", Name: "app", Path: "app", CreatedAt: testTime, UpdatedAt: testTime},

@@ -41,7 +41,7 @@ type encryptionKeyModel struct {
 	Path                types.String `tfsdk:"path"`
 	KeepGeneratedKey    types.Bool   `tfsdk:"keep_generated_key"`
 	GeneratedKey        types.String `tfsdk:"generated_key"`
-	KeyProvider         types.String `tfsdk:"key_provider"`
+	ProviderId          types.String `tfsdk:"provider_id"`
 	KeyId               types.String `tfsdk:"key_id"`
 	Default             types.Bool   `tfsdk:"default"`
 	App                 types.Bool   `tfsdk:"app"`
@@ -65,7 +65,7 @@ func (m *encryptionKeyModel) fromApi(k *client.EncryptionKey) {
 	if !isExternalKeyKind(k.Kind) {
 		m.Path = types.StringPointerValue(k.Path)
 	}
-	m.KeyProvider = types.StringPointerValue(k.Provider)
+	m.ProviderId = types.StringPointerValue(k.Provider)
 	m.KeyId = types.StringPointerValue(k.KeyId)
 	m.Default = types.BoolValue(k.Default)
 	m.App = types.BoolValue(k.App)
@@ -87,30 +87,30 @@ func initializedValue(k *client.EncryptionKey) types.Bool {
 }
 
 // isExternalKeyKind reports a key living in the KMS of a
-// `cicada_key_provider`, whose kind (only known to the server) decides
+// `cicada_provider`, whose kind (only known to the server) decides
 // the per-KMS rules for `path` / `key_id` / `key` (see the attribute
 // descriptions).
 func isExternalKeyKind(kind string) bool {
 	return kind == "External"
 }
 
-// inferExternalKind lets `kind` be omitted when `key_provider` is
+// inferExternalKind lets `kind` be omitted when `provider_id` is
 // set: a key on a provider can only be `External`. It only infers at
 // creation; an existing key keeps the kind in state, its kind being
 // fixed (planned here: on any change the framework plans the omitted
 // computed `kind` as unknown, which RequiresReplace would take for a
-// new kind), so `key_provider` appearing on a non-External key is
+// new kind), so `provider_id` appearing on a non-External key is
 // refused here at plan time — without the explicit `kind = "External"`
 // (a replacement) the update could not apply it. A `Default` cannot
 // do this: it does not see the rest of the config.
 type inferExternalKind struct{}
 
 func (inferExternalKind) Description(context.Context) string {
-	return "Defaults kind to External when key_provider is set."
+	return "Defaults kind to External when provider_id is set."
 }
 
 func (inferExternalKind) MarkdownDescription(context.Context) string {
-	return "Defaults `kind` to `External` when `key_provider` is set."
+	return "Defaults `kind` to `External` when `provider_id` is set."
 }
 
 func (inferExternalKind) PlanModifyString(ctx context.Context, req planmodifier.StringRequest, res *planmodifier.StringResponse) {
@@ -119,18 +119,18 @@ func (inferExternalKind) PlanModifyString(ctx context.Context, req planmodifier.
 		// infer.
 		return
 	}
-	var keyProvider types.String
-	res.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("key_provider"), &keyProvider)...)
+	var providerId types.String
+	res.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("provider_id"), &providerId)...)
 	if res.Diagnostics.HasError() {
 		return
 	}
-	// Unknown counts as set: `key_provider` is usually a reference to
-	// a `cicada_key_provider` not created yet, and the inferred kind
+	// Unknown counts as set: `provider_id` is usually a reference to
+	// a `cicada_provider` not created yet, and the inferred kind
 	// only depends on its presence.
-	keyProviderSet := !keyProvider.IsNull()
+	providerIdSet := !providerId.IsNull()
 	if !req.StateValue.IsNull() {
-		if keyProviderSet && !isExternalKeyKind(req.StateValue.ValueString()) {
-			res.Diagnostics.AddAttributeError(path.Root("key_provider"), "Key provider is only valid for External encryption keys",
+		if providerIdSet && !isExternalKeyKind(req.StateValue.ValueString()) {
+			res.Diagnostics.AddAttributeError(path.Root("provider_id"), "Provider is only valid for External encryption keys",
 				fmt.Sprintf("The key is a `%s` key, and a key's kind is fixed: set `kind = \"External\"` explicitly to replace it with an `External` key on this provider.",
 					req.StateValue.ValueString()))
 			return
@@ -138,9 +138,9 @@ func (inferExternalKind) PlanModifyString(ctx context.Context, req planmodifier.
 		res.PlanValue = req.StateValue
 		return
 	}
-	if !keyProviderSet {
-		res.Diagnostics.AddAttributeError(path.Root("kind"), "Kind is required without a key provider",
-			"`kind` can only be omitted when `key_provider` is set, making the key `External`.")
+	if !providerIdSet {
+		res.Diagnostics.AddAttributeError(path.Root("kind"), "Kind is required without a provider",
+			"`kind` can only be omitted when `provider_id` is set, making the key `External`.")
 		return
 	}
 	res.PlanValue = types.StringValue("External")
@@ -161,10 +161,11 @@ func (r *encryptionKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 			"changing a `Disk` key's `path` needs a **super-admin** key (403 otherwise), so creating a " +
 			"`Disk` key does too: Core reads and writes the file it names.\n" +
 			"- `Database` keys are stored in the database row itself. This is an **unsafe development option**.\n" +
-			"- `External` keys live in the KMS of a `cicada_key_provider` (`key_provider`, required; setting " +
+			"- `External` keys live in the KMS of a `cicada_provider` (`provider_id`, required; setting " +
 			"it is what makes a key `External`, so `kind` may be omitted), which " +
 			"holds the KMS connection and credential. The provider's kind (`OvhKms` / `Barbican` / `Vault` " +
-			"/ `Cicada`) decides the store and what the key's fields mean:\n" +
+			"/ `Cicada`: one serving encryption keys, never a `Git` host) decides the store and what the " +
+			"key's fields mean:\n" +
 			"  - `OvhKms`: the key is generated inside the OVHcloud KMS and wrapped with the service key " +
 			"`key_id` (needing the `wrapKey` / `unwrapKey` operations), and unwrapped through it on first " +
 			"use after each Cicada Core startup (no initialization step, and database access alone cannot " +
@@ -178,7 +179,7 @@ func (r *encryptionKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 			"keeping only the wrapped blob on the database row, and unwrapped through UnwrapKey on first " +
 			"use after each Cicada Core startup (no initialization step, and database access alone cannot " +
 			"decrypt). A pre-existing `key` is allowed (it is wrapped as is).\n\n" +
-			"Only `name`, `path` (on `Disk` keys), `key_provider` (to a provider of the same kind), `cipher`, " +
+			"Only `name`, `path` (on `Disk` keys), `provider_id` (to a provider of the same kind), `cipher`, " +
 			"`default`, `app` and `kms` can be changed in place; changing `kind`, `key` or `key_id` (or `path` on an " +
 			"`External` key, whose remote location is fixed at creation) replaces the key.\n\n" +
 			"~> Always set `lifecycle { create_before_destroy = true }` on this resource. Cicada refuses to " +
@@ -211,7 +212,7 @@ func (r *encryptionKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 			},
 			"kind": schema.StringAttribute{
 				MarkdownDescription: "`Memory`, `Disk`, `Database` or `External` (a key living in the KMS of a " +
-					"`cicada_key_provider`). May be omitted when `key_provider` is set, which makes the key " +
+					"`cicada_provider`). May be omitted when `provider_id` is set, which makes the key " +
 					"`External`; required for the other kinds, which nothing else tells apart.",
 				Optional: true,
 				Computed: true,
@@ -234,11 +235,13 @@ func (r *encryptionKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 			},
 			"key": schema.StringAttribute{
 				MarkdownDescription: "The 32 byte master key, base64url encoded (padded or unpadded; checked at plan time). " +
-					"**Required to create a `Memory` key**, whose material lives only in Core's memory: it is " +
-					"what initializes the key after every Core restart, so keep it where you can reach it then " +
-					"(it is also kept, sensitive, in the state). Generate it with a `random_bytes` resource of " +
-					"`length = 32`, converted to the base64url alphabet: " +
-					"`replace(replace(random_bytes.<name>.base64, \"+\", \"-\"), \"/\", \"_\")`. " +
+					"**Required to create a `Memory` key unless `keep_generated_key` is set**: its material " +
+					"lives only in Core's memory and is what initializes the key after every Core restart, " +
+					"so keep it where you can reach it then (it is also kept, sensitive, in the state). " +
+					"Generate it with a `random_bytes` resource of `length = 32`, converted to the base64url " +
+					"alphabet: `replace(replace(random_bytes.<name>.base64, \"+\", \"-\"), \"/\", \"_\")`, " +
+					"or leave it out with `keep_generated_key = true` to keep the material Core generates " +
+					"in the state as `generated_key`. " +
 					"If omitted on the other kinds, one is generated. For `Disk` keys, and `External` keys on a `Vault` " +
 					"provider, it is only used when the key file / KV secret does not exist yet; on a " +
 					"`Barbican` or `Cicada` provider it is stored / wrapped as is. " +
@@ -254,7 +257,8 @@ func (r *encryptionKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 			"keep_generated_key": schema.BoolAttribute{
 				MarkdownDescription: "Keep the master key Core generates at creation in the state, as `generated_key` " +
 					"(sensitive). It is the disaster-recovery copy of an `External` key, which Core returns once and " +
-					"never again, to submit through Initialize should the KMS go away. Off by default, so key " +
+					"never again, to submit through Initialize should the KMS go away, and a `Memory` key's " +
+					"material when `key` is left out, which Initialize takes after every Core restart. Off by default, so key " +
 					"material only reaches the state when asked; protect the state when you turn it on. Read at " +
 					"creation only (setting it on an existing key keeps nothing: Core never returns the key " +
 					"again), and nothing is generated when `key` is configured.",
@@ -278,8 +282,8 @@ func (r *encryptionKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 					"archived keys included (409). The provider only sends it when it changes, so other updates " +
 					"of the key work with an admin key, and removed from the configuration the stored path is " +
 					"kept. Refused at plan time on `Memory` and " +
-					"`Database` keys. `External` kind: the key's location in the " +
-					"`key_provider`'s KMS, required on a `Vault` provider and refused on " +
+					"`Database` keys. `External` kind: the key's location in the KMS of " +
+					"its `provider_id`, required on a `Vault` provider and refused on " +
 					"`OvhKms` / `Barbican` / `Cicada` (which have no location to name). `Vault` provider: the KV v2 location " +
 					"(`mount/sub/path`, or the location under the provider's `kv_mount` when it has one) to hold the key. " +
 					"If a secret with a `key` field already exists " +
@@ -307,9 +311,10 @@ func (r *encryptionKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 					),
 				},
 			},
-			"key_provider": schema.StringAttribute{
-				MarkdownDescription: "`External` kind (required): the `cicada_key_provider` (`keyprov_...`) holding " +
-					"the KMS connection and credential; its kind (`OvhKms`, `Barbican`, `Vault` or `Cicada`) " +
+			"provider_id": schema.StringAttribute{
+				MarkdownDescription: "`External` kind (required): the `cicada_provider` (`prov_...`) holding " +
+					"the KMS connection and credential; its kind (`OvhKms`, `Barbican`, `Vault` or `Cicada`: one " +
+					"serving encryption keys, never a `Git` host) " +
 					"decides where the key lives. Setting it is what makes a key `External`, so `kind` may be " +
 					"omitted. Can be changed in place to another provider of the same kind " +
 					"(eg. the same Vault reached through a different credential; a `Cicada` key's wrapped blob " +
@@ -372,7 +377,7 @@ func (r *encryptionKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 			},
 			"kms": schema.BoolAttribute{
 				MarkdownDescription: "Make this key serve the WrapKey / UnwrapKey api: other Cicada Cores " +
-					"(their `Cicada` kind `cicada_key_provider`s) wrap their `External` keys under it, this " +
+					"(their `Cicada` kind `cicada_provider`s) wrap their `External` keys under it, this " +
 					"Core acting as their KMS. The users a `cicada_policy` grants the key (`encryption_keys` " +
 					"/ `all_encryption_keys`), or a group of the key's name, may call the api naming it " +
 					"(admins always; each call is audited), so flag dedicated keys, not the ones this Core's " +
@@ -454,20 +459,28 @@ func validMasterKey(key string) bool {
 }
 
 // memoryKeyMaterial is why a `Memory` key is created with its
-// material, and how to supply it.
+// material or with `keep_generated_key`, and how to supply it.
 const memoryKeyMaterial = "A `Memory` key's material lives only in Cicada Core's memory: after every Core restart the " +
 	"key, and every record encrypted under it, stays unreadable until the material is submitted again (Initialize " +
 	"on the key's page, or InitializeEncryptionKey). Without `key`, Core generates the material and returns it " +
-	"only in the create response, which Terraform does not keep, so the next restart would lose it and the data " +
-	"with it. Set `key` to a 32 byte key, base64url encoded, eg. from a `random_bytes` resource of `length = 32`: " +
-	"`key = replace(replace(random_bytes.<name>.base64, \"+\", \"-\"), \"/\", \"_\")`. It stays in the " +
-	"state (sensitive): keep a copy you can reach when Core restarts."
+	"only in the create response, which Terraform keeps only when asked, so the next restart would lose it and " +
+	"the data with it. Either set `key` to a 32 byte key, base64url encoded, eg. from a `random_bytes` resource " +
+	"of `length = 32`: `key = replace(replace(random_bytes.<name>.base64, \"+\", \"-\"), \"/\", \"_\")`, or set " +
+	"`keep_generated_key = true` to keep the material Core generates in the state as `generated_key`. Either way " +
+	"it stays in the state (sensitive): keep a copy you can reach when Core restarts."
+
+// memoryKeyMaterialSummary heads the refusal of a `Memory` key planned
+// without its material.
+const memoryKeyMaterialSummary = "Key or keep_generated_key is required for Memory encryption keys"
 
 // memoryKeyWithoutMaterial reports a `Memory` key planned without its
-// material: `key` null or blank (Core generates one for a blank key).
-// An unknown `kind` or `key` is checked once known (by Create).
-func memoryKeyWithoutMaterial(kind, key types.String) bool {
-	return kind.ValueString() == "Memory" && !key.IsUnknown() && strings.TrimSpace(key.ValueString()) == ""
+// material: `key` null or blank (Core generates one for a blank key)
+// and `keep_generated_key` not set, so the generated material would
+// be lost. An unknown `kind`, `key` or `keep_generated_key` is checked
+// once known (by Create).
+func memoryKeyWithoutMaterial(kind, key types.String, keep types.Bool) bool {
+	return kind.ValueString() == "Memory" && !key.IsUnknown() && strings.TrimSpace(key.ValueString()) == "" &&
+		!keep.IsUnknown() && !keep.ValueBool()
 }
 
 // diskKeyPath plans `path` where the configuration leaves it out.
@@ -555,14 +568,14 @@ func keyPathProblem(kind, keyPath types.String) (string, string) {
 	}
 	if k := kind.ValueString(); k != "Disk" && !isExternalKeyKind(k) && !keyPath.IsNull() {
 		return "Path is only valid for Disk and External encryption keys",
-			"Only `Disk` (key file) and `External` (location in the key provider's KMS) keys use `path`."
+			"Only `Disk` (key file) and `External` (location in the provider's KMS) keys use `path`."
 	}
 	return "", ""
 }
 
-// keyProviderProblem is why Cicada cannot apply the planned
-// `key_provider` / `key_id` of a key of kind (the attribute at fault, a
-// summary and a detail), or "": an `External` key lives on a key
+// providerIdProblem is why Cicada cannot apply the planned
+// `provider_id` / `key_id` of a key of kind (the attribute at fault, a
+// summary and a detail), or "": an `External` key lives on a
 // provider, and only `External` keys take a provider or a wrapping key
 // id (whether an `External` key needs `key_id` depends on its
 // provider's kind, which only the server knows). A key's kind is fixed,
@@ -573,21 +586,21 @@ func keyPathProblem(kind, keyPath types.String) (string, string) {
 // kind or value is checked once known. With `kind` left out,
 // inferExternalKind refuses a provider on an existing key of another
 // kind first.
-func keyProviderProblem(kind, keyProvider, keyId types.String) (string, string, string) {
+func providerIdProblem(kind, providerId, keyId types.String) (string, string, string) {
 	if kind.IsUnknown() {
 		return "", "", ""
 	}
 	if isExternalKeyKind(kind.ValueString()) {
-		if keyProvider.IsNull() {
-			return "key_provider", "Key provider is required for External encryption keys",
-				"An `External` key lives in the KMS of a `cicada_key_provider`: it is created on one, and an existing " +
+		if providerId.IsNull() {
+			return "provider_id", "Provider is required for External encryption keys",
+				"An `External` key lives in the KMS of a `cicada_provider`: it is created on one, and an existing " +
 					"key can move to another provider of the same kind, never off its provider."
 		}
 		return "", "", ""
 	}
-	if !keyProvider.IsNull() && !keyProvider.IsUnknown() {
-		return "key_provider", "Key provider is only valid for External encryption keys",
-			"Only `External` keys live on a key provider, and a key's kind is fixed: set `kind = \"External\"` for a " +
+	if !providerId.IsNull() && !providerId.IsUnknown() {
+		return "provider_id", "Provider is only valid for External encryption keys",
+			"Only `External` keys live on a provider, and a key's kind is fixed: set `kind = \"External\"` for a " +
 				"key on this provider (which replaces an existing key of another kind)."
 	}
 	if !keyId.IsNull() && !keyId.IsUnknown() {
@@ -598,23 +611,25 @@ func keyProviderProblem(kind, keyProvider, keyId types.String) (string, string, 
 }
 
 // ModifyPlan refuses at plan time what Cicada cannot apply. A `path`
-// the key's kind cannot take (keyPathProblem), and a `key_provider` /
-// `key_id` it cannot take or a dropped provider (keyProviderProblem),
+// the key's kind cannot take (keyPathProblem), and a `provider_id` /
+// `key_id` it cannot take or a dropped provider (providerIdProblem),
 // are refused for any key the plan creates or keeps. A `Memory` key
-// without `key` (see memoryKeyMaterial) is refused only when the plan
-// creates the key: a create, or the create half of a replacement, which
-// Terraform plans with a null prior state. A key the plan keeps is left
-// alone there, so an existing (eg. imported) `Memory` key without `key`
-// keeps planning.
+// without `key` or `keep_generated_key` (see memoryKeyMaterial) is
+// refused only when the plan creates the key: a create, or the create
+// half of a replacement, which Terraform plans with a null prior state.
+// A key the plan keeps is left alone there, so an existing (eg.
+// imported) `Memory` key without `key` keeps planning.
 func (r *encryptionKeyResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, res *resource.ModifyPlanResponse) {
 	if req.Plan.Raw.IsNull() {
 		return
 	}
-	var kind, key, keyPath, keyProvider, keyId types.String
+	var kind, key, keyPath, providerId, keyId types.String
+	var keep types.Bool
 	res.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("kind"), &kind)...)
 	res.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("key"), &key)...)
+	res.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("keep_generated_key"), &keep)...)
 	res.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("path"), &keyPath)...)
-	res.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("key_provider"), &keyProvider)...)
+	res.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("provider_id"), &providerId)...)
 	res.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("key_id"), &keyId)...)
 	if res.Diagnostics.HasError() {
 		return
@@ -622,11 +637,11 @@ func (r *encryptionKeyResource) ModifyPlan(ctx context.Context, req resource.Mod
 	if summary, detail := keyPathProblem(kind, keyPath); summary != "" {
 		res.Diagnostics.AddAttributeError(path.Root("path"), summary, detail)
 	}
-	if attribute, summary, detail := keyProviderProblem(kind, keyProvider, keyId); summary != "" {
+	if attribute, summary, detail := providerIdProblem(kind, providerId, keyId); summary != "" {
 		res.Diagnostics.AddAttributeError(path.Root(attribute), summary, detail)
 	}
-	if req.State.Raw.IsNull() && memoryKeyWithoutMaterial(kind, key) {
-		res.Diagnostics.AddAttributeError(path.Root("key"), "Key is required for Memory encryption keys", memoryKeyMaterial)
+	if req.State.Raw.IsNull() && memoryKeyWithoutMaterial(kind, key, keep) {
+		res.Diagnostics.AddAttributeError(path.Root("key"), memoryKeyMaterialSummary, memoryKeyMaterial)
 	}
 }
 
@@ -637,13 +652,14 @@ func (r *encryptionKeyResource) Create(ctx context.Context, req resource.CreateR
 		return
 	}
 	kind := plan.Kind.ValueString()
-	// ModifyPlan's check, for a `kind` unknown at plan time.
-	if memoryKeyWithoutMaterial(plan.Kind, plan.Key) {
-		res.Diagnostics.AddAttributeError(path.Root("key"), "Key is required for Memory encryption keys", memoryKeyMaterial)
+	// ModifyPlan's check, for a `kind` or `keep_generated_key` unknown
+	// at plan time.
+	if memoryKeyWithoutMaterial(plan.Kind, plan.Key, plan.KeepGeneratedKey) {
+		res.Diagnostics.AddAttributeError(path.Root("key"), memoryKeyMaterialSummary, memoryKeyMaterial)
 		return
 	}
 	// `path` is the key file of a `Disk` key or the remote location of
-	// an `External` key, and `key_provider` / `key_id` only go with an
+	// an `External` key, and `provider_id` / `key_id` only go with an
 	// `External` key (ModifyPlan's checks, for a value unknown at plan
 	// time). Whether an External key needs a path (Vault providers) or
 	// refuses it (OvhKms / Barbican / Cicada) depends on the provider's
@@ -654,7 +670,7 @@ func (r *encryptionKeyResource) Create(ctx context.Context, req resource.CreateR
 		res.Diagnostics.AddAttributeError(path.Root("path"), summary, detail)
 		return
 	}
-	if attribute, summary, detail := keyProviderProblem(plan.Kind, plan.KeyProvider, plan.KeyId); summary != "" {
+	if attribute, summary, detail := providerIdProblem(plan.Kind, plan.ProviderId, plan.KeyId); summary != "" {
 		res.Diagnostics.AddAttributeError(path.Root(attribute), summary, detail)
 		return
 	}
@@ -664,7 +680,7 @@ func (r *encryptionKeyResource) Create(ctx context.Context, req resource.CreateR
 		"cipher":   optString(plan.Cipher),
 		"key":      optString(plan.Key),
 		"path":     optString(plan.Path),
-		"provider": optString(plan.KeyProvider),
+		"provider": optString(plan.ProviderId),
 		"key_id":   optString(plan.KeyId),
 		"default":  plan.Default.ValueBool(),
 		"app":      plan.App.ValueBool(),
@@ -672,8 +688,8 @@ func (r *encryptionKeyResource) Create(ctx context.Context, req resource.CreateR
 	}
 	// CreateEncryptionKey returns the full record, which includes the
 	// key material of every kind (the only copy of a generated one,
-	// which is why a `Memory` key is created with its `key`); only the
-	// entity fields are kept. A key created as the app key moves every
+	// which is why a `Memory` key is created with its `key` or keeps
+	// the generated one); only the entity fields are kept. A key created as the app key moves every
 	// app secret onto itself; a move failing part way does not fail
 	// the create: the key holds the flag either way, and the entity
 	// read below counts what is left.
@@ -790,15 +806,15 @@ func (r *encryptionKeyResource) Update(ctx context.Context, req resource.UpdateR
 	// `provider` can only be sent for External kind keys (and only
 	// moves the key to a provider of the same kind: server enforced).
 	// Dropping it from an External key, or setting it on another kind,
-	// is no change the server can apply (keyProviderProblem): ModifyPlan
+	// is no change the server can apply (providerIdProblem): ModifyPlan
 	// refuses that plan, and this refuses it again before anything is
 	// sent, once a value unknown at plan time is known.
-	if attribute, summary, detail := keyProviderProblem(plan.Kind, plan.KeyProvider, plan.KeyId); summary != "" {
+	if attribute, summary, detail := providerIdProblem(plan.Kind, plan.ProviderId, plan.KeyId); summary != "" {
 		res.Diagnostics.AddAttributeError(path.Root(attribute), summary, detail)
 		return
 	}
 	if isExternalKeyKind(kind) {
-		body["provider"] = optString(plan.KeyProvider)
+		body["provider"] = optString(plan.ProviderId)
 	}
 	setsApp := appChanged && plan.App.ValueBool()
 	var key client.EncryptionKey

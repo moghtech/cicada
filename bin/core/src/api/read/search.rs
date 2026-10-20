@@ -51,9 +51,7 @@ impl Resolve<ReadArgs> for Search {
     // families with connection config redacted. Search results
     // must never serve more than the list endpoints do.
     redact_for_client(client, &mut response.encryption_keys);
-    redact_for_client(client, &mut response.key_providers);
-    redact_for_client(client, &mut response.secret_providers);
-    redact_for_client(client, &mut response.filesystem_providers);
+    redact_for_client(client, &mut response.providers);
     Ok(response)
   }
 }

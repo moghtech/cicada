@@ -12,7 +12,7 @@ use cicada_client::entities::{
     EncryptionKeyCipher, EncryptionKeyEntity, EncryptionKeyKind,
     EncryptionKeyRecord,
   },
-  key_provider::KeyProviderKind,
+  provider::ProviderKind,
 };
 use dashmap::DashMap;
 use mogh_encryption::{BASE64URL, Cipher, Key, Zeroizing, aead};
@@ -24,9 +24,7 @@ use tokio::sync::Mutex;
 
 use crate::db::{query, sql::Page};
 
-use super::key_provider::{
-  key_provider_for, resolve_provider_credential,
-};
+use crate::providers::{provider_for_key, resolve_key_credential};
 
 /// Convert an [EncryptionKeyRecord] to the non-sensitive
 /// [EncryptionKeyEntity], with `initialized` status from the
@@ -162,7 +160,7 @@ pub async fn usable_encryption_key(
 ///   initialization (a Memory key, or an External key whose
 ///   provider chain ends at one: initialize it), or another load of
 ///   it is in flight on a forwarded request (retry);
-/// - 503 when it fails to load otherwise: its KMS / key provider
+/// - 503 when it fails to load otherwise: its KMS / provider
 ///   cannot be reached (or refuses), a Disk key file is missing, the
 ///   material fails verification;
 /// - 400 for a key that does not exist (a reference naming no
@@ -503,10 +501,21 @@ async fn load_material(
       Key::decode(key)?
     }
     EncryptionKeyKind::External => {
-      let provider = key_provider_for(encryption_key).await?;
-      let credential = resolve_provider_credential(&provider).await?;
+      let provider = provider_for_key(encryption_key).await?;
+      let credential = resolve_key_credential(&provider).await?;
       match provider.kind {
-        KeyProviderKind::OvhKms => {
+        ProviderKind::Git => {
+          return Err(
+            anyhow!(
+              "Git provider '{}' serves no encryption keys: key '{}' \
+              cannot load through it",
+              provider.name,
+              encryption_key.name
+            )
+            .into(),
+          );
+        }
+        ProviderKind::OvhKms => {
           let okms = crate::clients::okms::Okms::from_provider(
             &provider,
             encryption_key.key_id.clone(),
@@ -523,10 +532,11 @@ async fn load_material(
           Key::from_slice(&raw)
             .context("OVH KMS returned invalid master key length")?
         }
-        KeyProviderKind::Barbican => {
+        ProviderKind::Barbican => {
           let barbican =
-            crate::clients::barbican::Barbican::from_key_provider(
-              &provider, credential,
+            crate::clients::barbican::Barbican::from_provider(
+              &provider,
+              crate::clients::provider_token(&provider, credential)?,
             )?;
           let secret_ref = encryption_key.key.as_deref().context(
             "Barbican encryption key missing stored secret ref",
@@ -538,7 +548,7 @@ async fn load_material(
           Key::decode(&contents)
             .context("The Barbican secret does not hold a key")?
         }
-        KeyProviderKind::Cicada => {
+        ProviderKind::Cicada => {
           let blob = encryption_key.key.as_deref().context(
             "Cicada encryption key missing the stored wrapped blob",
           )?;
@@ -551,9 +561,7 @@ async fn load_material(
               &provider.id.0,
               &provider.endpoint,
               provider.credential_id.as_deref(),
-              crate::clients::key_provider_token(
-                &provider, credential,
-              )?,
+              crate::clients::provider_token(&provider, credential)?,
             )?;
           let contents = remote
             .unwrap_key(kek, blob)
@@ -566,14 +574,15 @@ async fn load_material(
             .and_then(|text| Key::decode(text).ok())
             .context("The Cicada blob does not hold a key")?
         }
-        KeyProviderKind::Vault => {
+        ProviderKind::Vault => {
           let location = encryption_key.key.as_deref().context(
             "Vault encryption key missing stored KV location",
           )?;
-          let vault =
-            crate::clients::vault::Vault::from_key_provider(
-              &provider, location, credential,
-            )?;
+          let vault = crate::clients::vault::Vault::from_provider(
+            &provider,
+            location,
+            crate::clients::provider_token(&provider, credential)?,
+          )?;
           let contents = vault
             .fetch_key()
             .await
@@ -637,7 +646,7 @@ pub async fn initialize_encryption_keys() {
     }
   };
   // Local kinds load first: External keys reach their KMS through
-  // a key provider whose inline credential decrypts under a
+  // a provider whose inline credential decrypts under a
   // bootstrap key. An External bootstrap key (a chain of
   // providers) loads lazily inside the load of the key it
   // bootstraps, deduped by the per-key load lock. An External key

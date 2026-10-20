@@ -48,7 +48,7 @@ pub struct NodeListItem {
   /// [crate::entities::filesystem::FilesystemRecord::unrotated_nodes]).
   pub encryption_key: Option<EncryptionKeyId>,
   /// The source version marker of this node's data, when the
-  /// filesystem is populated by a filesystem provider (the git blob
+  /// filesystem is populated by a provider (the git blob
   /// id, or a remote Cicada node version). Equal markers mean
   /// equal content. Null on hand-managed nodes.
   pub synced_oid: Option<String>,
@@ -110,7 +110,7 @@ pub struct NodeEntity {
   /// partial filesystem key rotations.
   pub encryption_key: Option<EncryptionKeyId>,
   /// The source version marker of this node's data, when the
-  /// filesystem is populated by a filesystem provider (the git blob
+  /// filesystem is populated by a provider (the git blob
   /// id, or a remote Cicada node version). Equal markers mean
   /// equal content. Null on hand-managed nodes.
   pub synced_oid: Option<String>,

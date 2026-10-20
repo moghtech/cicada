@@ -56,7 +56,7 @@ CREATE TABLE encryption_keys (
   -- Disk kind: path to the base64 encoded key file on the Core host.
   path                    TEXT,
   -- External kind: the key provider holding the connection and
-  -- credential (FK added below key_providers, which references
+  -- credential (FK added below providers, which references
   -- this table for its bootstrap key). Exactly the External kind
   -- carries one.
   provider                UUID,
@@ -119,29 +119,41 @@ CREATE INDEX encryption_keys_provider
 CREATE INDEX encryption_keys_name_trgm
   ON encryption_keys USING GIN (name gin_trgm_ops);
 
--- Key providers: the connection to an external KMS / secret
--- manager remote encryption keys live in — the endpoint and one
--- credential, shared by every key on the provider (so a rotation
--- that creates a new key against the same KMS, or a credential
--- rotation, touches one row).
+-- Providers: the connections to external systems — the endpoint
+-- and one credential — that encryption keys, secret mappings and
+-- filesystems are served through. The kind decides the system and
+-- what it serves: OvhKms (encryption keys), Barbican and Vault
+-- (encryption keys, secrets), Cicada (encryption keys, secrets,
+-- filesystems: another Cicada Core), Git (filesystems). One
+-- credential serves any number of keys, mappings and filesystems
+-- on the provider (so a rotation that creates a new key against
+-- the same KMS, or a credential rotation, touches one row); the
+-- write api refuses linking a resource the kind does not serve.
 --
--- The credential is stored one of two ways: as files on the Core
--- host referenced by path (token_path / certificate_path), or
--- inline in the credential envelope, encrypted under a bootstrap
--- key of any kind. With a local (Memory / Disk) bootstrap key a
--- host disk breach yields no KMS credential and no master key
--- material; a Database one leaves a database breach enough. An
--- External bootstrap key chains this provider behind another
--- (key -> provider -> bootstrap key -> ...), loaded lazily; the
--- chain must end at a non-External key, so a loop is refused
+-- The credential is stored one of three ways: as files on the Core
+-- host referenced by path (token_path / certificate_path), inline
+-- in the credential envelope, encrypted under a bootstrap key of
+-- any kind, or not at all when the provider logs in with a
+-- workload identity (jwt_path). With a local (Memory / Disk)
+-- bootstrap key a host disk breach yields no credential and no
+-- master key material; a Database one leaves a database breach
+-- enough. An External bootstrap key chains this provider behind
+-- another (key -> provider -> bootstrap key -> ...), loaded lazily;
+-- the chain must end at a non-External key, so a loop is refused
 -- (ensure_acyclic_key_chain below).
-CREATE TABLE key_providers (
+CREATE TABLE providers (
   id              UUID PRIMARY KEY,
   name            TEXT NOT NULL,
-  -- Cicada: another Cicada Core acting as the KMS through its
-  -- WrapKey / UnwrapKey api (see encryption_keys.is_kms).
+  -- OvhKms: an OVHcloud KMS domain. Barbican: an OpenStack Key
+  -- Manager. Vault: a Vault / OpenBao. Cicada: another Cicada Core
+  -- (as a KMS through its WrapKey / UnwrapKey api, see
+  -- encryption_keys.is_kms; as a secret source; as a filesystem
+  -- source). Git: a git host.
   kind            TEXT NOT NULL CHECK (kind IN
-    ('OvhKms', 'Barbican', 'Vault', 'Cicada')),
+    ('OvhKms', 'Barbican', 'Vault', 'Cicada', 'Git')),
+  -- Git: the base https URL repositories are appended to (or a
+  -- local path prefix, for tests). Cicada: the remote Core's base
+  -- URL. The others: the service's REST endpoint.
   endpoint        TEXT NOT NULL,
   -- Barbican: the Keystone identity endpoint.
   -- OvhKms: the OAuth2 token endpoint a service account logs in at
@@ -160,20 +172,22 @@ CREATE TABLE key_providers (
   -- its secret S_.._S). NULL = the credential is the private key of
   -- a signing key of the remote user, or (jwt_path) a workload
   -- identity token exchanged at the remote.
+  -- Always NULL for Git.
   credential_id   TEXT,
   -- Vault: the namespace (sent as X-Vault-Namespace with every
   -- request, the login included), the path the KV v2 engine is
-  -- mounted at (NULL: the first segment of a key's path names the
-  -- mount) and the auth method's mount, auth/ included, of the
-  -- AppRole login (credential_id; NULL: auth/approle) or the JWT
-  -- login (jwt_path; NULL: auth/kubernetes). Written without
-  -- surrounding slashes or whitespace, as the write api takes them.
+  -- mounted at (NULL: the first segment of a key's or mapping's
+  -- path names the mount) and the auth method's mount, auth/
+  -- included, of the AppRole login (credential_id; NULL:
+  -- auth/approle) or the JWT login (jwt_path; NULL:
+  -- auth/kubernetes). Written without surrounding slashes or
+  -- whitespace, as the write api takes them.
   namespace       TEXT,
   kv_mount        TEXT,
   auth_mount      TEXT,
   -- Vault: the role of the JWT login (with jwt_path).
   role            TEXT,
-  CONSTRAINT key_providers_vault_settings CHECK (
+  CONSTRAINT providers_vault_settings CHECK (
     (kind = 'Vault' OR (
       namespace IS NULL AND kv_mount IS NULL AND auth_mount IS NULL
       AND role IS NULL
@@ -188,7 +202,7 @@ CREATE TABLE key_providers (
   federation_idp       TEXT,
   federation_protocol  TEXT,
   project_id           TEXT,
-  CONSTRAINT key_providers_barbican_federation CHECK (
+  CONSTRAINT providers_barbican_federation CHECK (
     kind = 'Barbican' OR (
       federation_idp IS NULL AND federation_protocol IS NULL
       AND project_id IS NULL
@@ -202,26 +216,25 @@ CREATE TABLE key_providers (
   -- federated login. Nothing is stored and no credential file is
   -- read: exclusive with the credential (below).
   jwt_path             TEXT,
-  CONSTRAINT key_providers_jwt_kind CHECK (
+  CONSTRAINT providers_jwt_kind CHECK (
     jwt_path IS NULL OR kind IN ('Vault', 'Cicada', 'Barbican')
   ),
   -- Credential files on the Core host: the bearer token / AppRole
   -- secret id / application credential secret / Cicada api secret
-  -- or signing key, and for OvhKms the mTLS access certificate PEM
-  -- (with its private key appended, or in its own file).
+  -- or signing key / git https token, and for OvhKms the mTLS
+  -- access certificate PEM (with its private key appended, or in
+  -- its own file).
   token_path            TEXT,
   certificate_path      TEXT,
   certificate_key_path  TEXT,
-  -- A remote Core uses none of the other kinds' connection extras
-  -- (the write api refuses them; this keeps hand writes honest,
-  -- like the sibling secret / filesystem provider checks).
-  CONSTRAINT key_providers_cicada_extras CHECK (
-    kind <> 'Cicada' OR (
-      auth_endpoint IS NULL
-      AND kms_id IS NULL
-      AND certificate_path IS NULL
-      AND certificate_key_path IS NULL
-    )
+  -- The connection extras only some kinds take (the write api
+  -- refuses them elsewhere; this keeps hand writes honest).
+  CONSTRAINT providers_kind_extras CHECK (
+    (kms_id IS NULL OR kind = 'OvhKms')
+    AND ((certificate_path IS NULL AND certificate_key_path IS NULL)
+      OR kind = 'OvhKms')
+    AND (auth_endpoint IS NULL OR kind IN ('Barbican', 'OvhKms'))
+    AND (credential_id IS NULL OR kind <> 'Git')
   ),
   -- The bootstrap key the inline credential is encrypted under,
   -- plus the credential envelope. The plaintext is a JSON
@@ -234,7 +247,7 @@ CREATE TABLE key_providers (
   credential_key_nonce   TEXT,
   credential_data        TEXT,
   credential_data_nonce  TEXT,
-  CONSTRAINT key_providers_credential_envelope CHECK (
+  CONSTRAINT providers_credential_envelope CHECK (
     (
       encryption_key IS NULL
       AND credential_key IS NULL
@@ -251,33 +264,60 @@ CREATE TABLE key_providers (
   ),
   -- A workload identity holds no credential: one source or the
   -- other (enforced by the write api, kept honest here).
-  CONSTRAINT key_providers_jwt_exclusive CHECK (
+  CONSTRAINT providers_jwt_exclusive CHECK (
     jwt_path IS NULL OR (
       credential_data IS NULL AND token_path IS NULL
       AND certificate_path IS NULL AND certificate_key_path IS NULL
     )
   ),
+  -- Every kind but a git host (public repositories need none)
+  -- holds a credential or a workload identity.
+  CONSTRAINT providers_credential_required CHECK (
+    kind = 'Git'
+    OR credential_data IS NOT NULL
+    OR token_path IS NOT NULL
+    OR certificate_path IS NOT NULL
+    OR jwt_path IS NOT NULL
+  ),
+  -- Secrets served through the provider: how long fetched values
+  -- are served from the Core memory cache before being fetched
+  -- again, in seconds.
+  cache_ttl_secs  BIGINT NOT NULL DEFAULT 120
+    CONSTRAINT providers_cache_ttl_nonneg
+    CHECK (cache_ttl_secs >= 0),
+  -- Filesystems synced from the provider: seconds between
+  -- automatic syncs (0 = manual Refresh only; at most 100 years,
+  -- keeping the poller's interval arithmetic in range), and when
+  -- the automatic sync last ran (schedules the next one; per-repo
+  -- outcomes land on the filesystems).
+  poll_interval_secs  BIGINT NOT NULL DEFAULT 300
+    CONSTRAINT providers_poll_interval_range
+    CHECK (poll_interval_secs BETWEEN 0 AND 3153600000),
+  last_sync       TIMESTAMPTZ,
   -- Archive-before-delete. A provider can only be archived while
   -- no active encryption key lives on it (an archived provider
   -- would leave them unloadable); archived keys keep referencing
   -- it (FK RESTRICT on the purge) and cannot be restored until
-  -- the provider is.
+  -- the provider is. Archiving suspends the mappings' resolution
+  -- but keeps their claims, and stops syncing but KEEPS the
+  -- filesystems' source config; the purge cascades the mappings
+  -- away and releases the sources.
   archived        TIMESTAMPTZ,
   created_at      TIMESTAMPTZ NOT NULL,
   updated_at      TIMESTAMPTZ NOT NULL
 );
 
-CREATE UNIQUE INDEX key_providers_name_active
-  ON key_providers (name) WHERE archived IS NULL;
-CREATE INDEX key_providers_name_trgm
-  ON key_providers USING GIN (name gin_trgm_ops);
-CREATE INDEX key_providers_encryption_key
-  ON key_providers(encryption_key)
+CREATE UNIQUE INDEX providers_name_active
+  ON providers (name) WHERE archived IS NULL;
+CREATE INDEX providers_name_trgm
+  ON providers USING GIN (name gin_trgm_ops);
+CREATE INDEX providers_encryption_key
+  ON providers(encryption_key)
   WHERE encryption_key IS NOT NULL;
 
 ALTER TABLE encryption_keys
   ADD CONSTRAINT encryption_keys_provider_fkey
-  FOREIGN KEY (provider) REFERENCES key_providers(id)
+  FOREIGN KEY (provider) REFERENCES providers(id)
   ON DELETE RESTRICT;
 
 -- The load chain from a key, any state: the key and its provider,
@@ -294,7 +334,7 @@ LANGUAGE sql STABLE AS $$
     WHERE k.id = start_key
     UNION ALL
     SELECT k.id, k.provider FROM chain c
-    JOIN key_providers p ON p.id = c.provider
+    JOIN providers p ON p.id = c.provider
     JOIN encryption_keys k ON k.id = p.encryption_key
   ) CYCLE id SET is_cycle USING visited
   SELECT c.id, c.provider, c.is_cycle FROM chain c
@@ -363,8 +403,8 @@ CREATE TRIGGER encryption_keys_acyclic_chain
   AFTER UPDATE OF provider ON encryption_keys
   FOR EACH ROW WHEN (NEW.provider IS DISTINCT FROM OLD.provider)
   EXECUTE FUNCTION ensure_acyclic_key_chain();
-CREATE TRIGGER key_providers_acyclic_chain
-  AFTER UPDATE OF encryption_key ON key_providers
+CREATE TRIGGER providers_acyclic_chain
+  AFTER UPDATE OF encryption_key ON providers
   FOR EACH ROW WHEN (
     NEW.encryption_key IS NOT NULL
     AND NEW.encryption_key IS DISTINCT FROM OLD.encryption_key
@@ -829,98 +869,17 @@ CREATE TRIGGER signing_keys_registry
   FOR EACH ROW
   EXECUTE FUNCTION register_credential_public_key('SigningKey');
 
--- Filesystem providers: git hosts (base endpoint + credential)
--- that populate filesystems by materialized sync. Each sourced
--- filesystem names its own repository (plus ref / subfolder) in
--- its source columns, so one token serves any number of
--- repositories on the host. Core reconciles the git tree into
+-- Filesystems sourced from a provider (a git host, or another
+-- Cicada Core) are populated by materialized sync. Each sourced
+-- filesystem names its own repository (plus ref / subfolder) or
+-- remote filesystem in its source columns, so one credential
+-- serves any number of them. Core reconciles the source tree into
 -- ordinary node rows — encrypted at rest, interpolation-eligible
--- — so devices and every existing subsystem see plain nodes. Git
--- is the source of truth: node-tree writes on sourced filesystems
--- are rejected, deletions in git archive nodes, and no
--- checkpoints are written (git already is the history).
-CREATE TABLE filesystem_providers (
-  id                  UUID PRIMARY KEY,
-  name                TEXT NOT NULL,
-  -- Git: a git host. Cicada: another Cicada Core.
-  kind                TEXT NOT NULL CHECK (kind IN ('Git', 'Cicada')),
-  -- Git: the base https URL repositories are appended to (or a
-  -- local path prefix, for tests). Cicada: the remote Core's
-  -- https base URL.
-  endpoint            TEXT NOT NULL,
-  -- Cicada: the remote api key (K_.._K), and the credential is its
-  -- secret (S_.._S). NULL on a Cicada provider = the credential is
-  -- the private key of a signing key of the remote user. Always
-  -- NULL for Git.
-  credential_id       TEXT,
-  CONSTRAINT filesystem_providers_credential_id_kind
-    CHECK (credential_id IS NULL OR kind = 'Cicada'),
-  -- Cicada: the workload identity token file, exchanged at the
-  -- remote Core's /auth/token (see key_providers.jwt_path).
-  jwt_path            TEXT,
-  CONSTRAINT filesystem_providers_jwt_kind
-    CHECK (jwt_path IS NULL OR kind = 'Cicada'),
-  -- Seconds between automatic syncs. 0 = manual Refresh only. At
-  -- most 100 years, keeping the poller's interval arithmetic in range.
-  poll_interval_secs  BIGINT NOT NULL DEFAULT 300
-    CONSTRAINT filesystem_providers_poll_interval_range
-    CHECK (poll_interval_secs BETWEEN 0 AND 3153600000),
-  -- The credential (Git: an https token, optional — public
-  -- repositories need none; Cicada: required, see credential_id)
-  -- is stored one of two ways, see secret_providers: a file on the
-  -- Core host (token_path), or inline, envelope encrypted under an
-  -- encryption key.
-  token_path          TEXT,
-  encryption_key      UUID
-    REFERENCES encryption_keys(id) ON DELETE RESTRICT,
-  credential_key         TEXT,
-  credential_key_nonce   TEXT,
-  credential_data        TEXT,
-  credential_data_nonce  TEXT,
-  CONSTRAINT filesystem_providers_credential_envelope CHECK (
-    (
-      encryption_key IS NULL
-      AND credential_key IS NULL
-      AND credential_key_nonce IS NULL
-      AND credential_data IS NULL
-      AND credential_data_nonce IS NULL
-    ) OR (
-      credential_key IS NOT NULL
-      AND credential_key_nonce IS NOT NULL
-      AND credential_data IS NOT NULL
-      AND credential_data_nonce IS NOT NULL
-      AND encryption_key IS NOT NULL
-    )
-  ),
-  -- Unlike a git host (public repositories), a remote Core always
-  -- needs a credential.
-  CONSTRAINT filesystem_providers_cicada_credential CHECK (
-    kind <> 'Cicada'
-    OR credential_data IS NOT NULL
-    OR token_path IS NOT NULL
-    OR jwt_path IS NOT NULL
-  ),
-  CONSTRAINT filesystem_providers_jwt_exclusive CHECK (
-    jwt_path IS NULL OR (credential_data IS NULL AND token_path IS NULL)
-  ),
-  -- When the provider's automatic sync last ran (schedules the
-  -- next one). Per-repo outcomes land on the filesystems.
-  last_sync           TIMESTAMPTZ,
-  -- Archive-before-delete. Archiving stops syncing but KEEPS the
-  -- filesystems' source config.
-  archived            TIMESTAMPTZ,
-  created_at          TIMESTAMPTZ NOT NULL,
-  updated_at          TIMESTAMPTZ NOT NULL
-);
-
-CREATE UNIQUE INDEX filesystem_providers_name_active
-  ON filesystem_providers(name) WHERE archived IS NULL;
-CREATE INDEX filesystem_providers_name_trgm
-  ON filesystem_providers USING GIN (name gin_trgm_ops);
-CREATE INDEX filesystem_providers_encryption_key
-  ON filesystem_providers(encryption_key)
-  WHERE encryption_key IS NOT NULL;
-
+-- — so devices and every existing subsystem see plain nodes. The
+-- source is the source of truth: node-tree writes on sourced
+-- filesystems are rejected, deletions at the source archive nodes,
+-- and no checkpoints are written (the source already is the
+-- history).
 CREATE TABLE filesystems (
   id              UUID PRIMARY KEY,
   name            TEXT NOT NULL,
@@ -940,7 +899,7 @@ CREATE TABLE filesystems (
   -- provider: `provider IS NOT NULL` means sourced; provider and
   -- repo are set together (checked below); the sync status
   -- columns are read-only through the API.
-  provider        UUID REFERENCES filesystem_providers(id) ON DELETE RESTRICT,
+  provider        UUID REFERENCES providers(id) ON DELETE RESTRICT,
   -- Git: the repository path on the provider, appended to its
   -- endpoint to form the clone URL. Eg. 'org/configs' on
   -- 'https://github.com'. Cicada: the remote filesystem, by id
@@ -957,7 +916,7 @@ CREATE TABLE filesystems (
   -- order, later wins) the remote Core renders the files with. Empty
   -- = raw: files sync as stored templates and interpolate locally.
   -- Only Cicada sources may set it; the provider kind lives on
-  -- filesystem_providers (a CHECK cannot read it), so the write api
+  -- providers (a CHECK cannot read it), so the write api
   -- enforces that. This CHECK keeps it off local filesystems and
   -- ref-pinned sources, and makes every source-clearing statement
   -- reset it.
@@ -1450,120 +1409,6 @@ CREATE TABLE policy_encryption_keys (
 CREATE INDEX policy_encryption_keys_encryption_key
   ON policy_encryption_keys (encryption_key_id);
 
--- Secret providers: external secret managers (Vault / OpenBao,
--- OpenStack Barbican) resolved during file interpolation. A
--- provider is the connection — store endpoint + one credential —
--- shared by any number of secret mappings (below); each mapping
--- names the remote location and the environment it serves. A
--- captured variable resolves per requested environment in the
--- usual order (later environments win); within an environment,
--- local secrets resolve first, then its mappings in position
--- order (first match wins).
-CREATE TABLE secret_providers (
-  id              UUID PRIMARY KEY,
-  name            TEXT NOT NULL,
-  kind            TEXT NOT NULL CHECK (kind IN
-    ('Vault', 'Barbican', 'Cicada')),
-  -- Cicada: the remote Core's base URL (another Cicada Core).
-  endpoint        TEXT NOT NULL,
-  -- Barbican: the Keystone identity endpoint.
-  auth_endpoint   TEXT,
-  CONSTRAINT secret_providers_cicada_no_auth_endpoint
-    CHECK (kind <> 'Cicada' OR auth_endpoint IS NULL),
-  -- Barbican: the Keystone application credential id (UUID).
-  -- Vault: the AppRole role id (optional; the credential then
-  -- holds the secret id, else it is a token).
-  -- Cicada: the remote api key (K_.._K; the credential then holds
-  -- its secret S_.._S). NULL = the credential is the private key of
-  -- a signing key of the remote user, or (jwt_path) a workload
-  -- identity token exchanged at the remote.
-  credential_id   TEXT,
-  -- Vault: the namespace (sent as X-Vault-Namespace with every
-  -- request, the login included), the path the KV v2 engine is
-  -- mounted at (NULL: the first segment of a mapping's path names
-  -- the mount) and the auth method's mount, auth/ included, of the
-  -- AppRole login (credential_id; NULL: auth/approle) or the JWT
-  -- login (jwt_path; NULL: auth/kubernetes). Written without
-  -- surrounding slashes or whitespace, as the write api takes them.
-  namespace       TEXT,
-  kv_mount        TEXT,
-  auth_mount      TEXT,
-  -- Vault: the role of the JWT login (with jwt_path).
-  role            TEXT,
-  CONSTRAINT secret_providers_vault_settings CHECK (
-    (kind = 'Vault' OR (
-      namespace IS NULL AND kv_mount IS NULL AND auth_mount IS NULL
-      AND role IS NULL
-    ))
-    AND namespace ~ '^[^/[:space:]](.*[^/[:space:]])?$'
-    AND kv_mount ~ '^[^/[:space:]](.*[^/[:space:]])?$'
-    AND auth_mount ~ '^auth/[^/[:space:]](.*[^/[:space:]])?$'
-  ),
-  -- Barbican: Keystone's federated login (with jwt_path), see
-  -- key_providers.
-  federation_idp       TEXT,
-  federation_protocol  TEXT,
-  project_id           TEXT,
-  CONSTRAINT secret_providers_barbican_federation CHECK (
-    kind = 'Barbican' OR (
-      federation_idp IS NULL AND federation_protocol IS NULL
-      AND project_id IS NULL
-    )
-  ),
-  -- The workload identity token file, see key_providers: every
-  -- kind takes one.
-  jwt_path             TEXT,
-  -- The credential (Vault token / AppRole secret id, Barbican
-  -- application credential secret, Cicada api secret / signing
-  -- key) is stored one of two ways:
-  -- as a file on the Core host (token_path), or inline, envelope
-  -- encrypted under an encryption key. Exactly one of the two
-  -- sources is set per provider (enforced by the write api).
-  token_path      TEXT,
-  encryption_key  UUID
-    REFERENCES encryption_keys(id) ON DELETE RESTRICT,
-  credential_key         TEXT,
-  credential_key_nonce   TEXT,
-  credential_data        TEXT,
-  credential_data_nonce  TEXT,
-  CONSTRAINT secret_providers_credential_envelope CHECK (
-    (
-      encryption_key IS NULL
-      AND credential_key IS NULL
-      AND credential_key_nonce IS NULL
-      AND credential_data IS NULL
-      AND credential_data_nonce IS NULL
-    ) OR (
-      credential_key IS NOT NULL
-      AND credential_key_nonce IS NOT NULL
-      AND credential_data IS NOT NULL
-      AND credential_data_nonce IS NOT NULL
-      AND encryption_key IS NOT NULL
-    )
-  ),
-  CONSTRAINT secret_providers_jwt_exclusive CHECK (
-    jwt_path IS NULL OR (credential_data IS NULL AND token_path IS NULL)
-  ),
-  -- How long fetched values are served from the Core memory cache
-  -- before being fetched again, in seconds.
-  cache_ttl_secs  BIGINT NOT NULL DEFAULT 120
-    CONSTRAINT secret_providers_cache_ttl_nonneg
-    CHECK (cache_ttl_secs >= 0),
-  -- Archive-before-delete, see filesystems.archived. Archiving
-  -- suspends the mappings' resolution but keeps their claims.
-  archived        TIMESTAMPTZ,
-  created_at      TIMESTAMPTZ NOT NULL,
-  updated_at      TIMESTAMPTZ NOT NULL
-);
-
-CREATE UNIQUE INDEX secret_providers_name_active
-  ON secret_providers(name) WHERE archived IS NULL;
-CREATE INDEX secret_providers_name_trgm
-  ON secret_providers USING GIN (name gin_trgm_ops);
-CREATE INDEX secret_providers_encryption_key
-  ON secret_providers(encryption_key)
-  WHERE encryption_key IS NOT NULL;
-
 -- Secret mappings: the resolution config on top of a provider
 -- (the remote config, mode + path + field) serving one
 -- environment. An environment can hold several mappings. Names a
@@ -1578,7 +1423,7 @@ CREATE TABLE secret_mappings (
   environment_id  UUID NOT NULL
     REFERENCES environments(id) ON DELETE CASCADE,
   provider_id     UUID NOT NULL
-    REFERENCES secret_providers(id) ON DELETE CASCADE,
+    REFERENCES providers(id) ON DELETE CASCADE,
   -- The mapping's place in the environment's fallback chain:
   -- local secrets first, then mappings by ascending position
   -- (created_at breaks ties), first match wins.
@@ -1687,11 +1532,10 @@ CREATE TABLE logs (
   -- migration mapping the old rows with it, or the logs listing
   -- would fail on them.
   target_type  TEXT CHECK (target_type IN ('Filesystem', 'Node',
-    'Secret', 'Environment', 'SecretProvider', 'SecretMapping',
-    'FilesystemProvider', 'KeyProvider', 'LoginProvider',
-    'TrustedIssuer', 'EncryptionKey', 'Checkpoint', 'Policy', 'User',
-    'Device', 'OnboardingKey', 'RecoveryKey', 'ApiKey', 'ApiToken',
-    'SigningKey')),
+    'Secret', 'Environment', 'Provider', 'SecretMapping',
+    'LoginProvider', 'TrustedIssuer', 'EncryptionKey', 'Checkpoint',
+    'Policy', 'User', 'Device', 'OnboardingKey', 'RecoveryKey',
+    'ApiKey', 'ApiToken', 'SigningKey')),
   target_id    UUID,
   target_name  TEXT,
   -- Node targeted rows carry their owning filesystem, so the
@@ -1920,9 +1764,6 @@ $$;
 CREATE TRIGGER encryption_keys_updated_at
   BEFORE UPDATE ON encryption_keys
   FOR EACH ROW EXECUTE FUNCTION bump_updated_at();
-CREATE TRIGGER key_providers_updated_at
-  BEFORE UPDATE ON key_providers
-  FOR EACH ROW EXECUTE FUNCTION credential_bump_updated_at();
 -- users.workload_subject is telemetry (which workload used the
 -- user last, rewritten by every token exchange of a rule matched
 -- by many repositories / refs), not a change of the user: like
@@ -1993,7 +1834,7 @@ CREATE TRIGGER recovery_keys_updated_at
   BEFORE UPDATE ON recovery_keys
   FOR EACH ROW EXECUTE FUNCTION bump_updated_at();
 -- Sync status stamps (filesystems.synced_commit / last_sync /
--- last_error, filesystem_providers.last_sync) are telemetry, not
+-- last_error, providers.last_sync) are telemetry, not
 -- config. The provider poll writes them every cycle, and an
 -- unconditional bump would make "last modified" lie for sourced
 -- filesystems and their providers (cf. devices.last_seen_at).
@@ -2001,9 +1842,9 @@ CREATE TRIGGER recovery_keys_updated_at
 -- Like the devices trigger, these compare the row MINUS the
 -- status columns, so a future config column bumps updated_at by
 -- default and only new status columns need adding to the
--- exclusion. A filesystem provider's credential rewrap is no
--- change either (see credential_bump_updated_at).
-CREATE FUNCTION filesystem_providers_bump_updated_at()
+-- exclusion. A provider's credential rewrap is no change either
+-- (see credential_bump_updated_at).
+CREATE FUNCTION providers_bump_updated_at()
 RETURNS trigger
 LANGUAGE plpgsql AS
 $$
@@ -2025,9 +1866,9 @@ BEGIN
 END
 $$;
 
-CREATE TRIGGER filesystem_providers_updated_at
-  BEFORE UPDATE ON filesystem_providers
-  FOR EACH ROW EXECUTE FUNCTION filesystem_providers_bump_updated_at();
+CREATE TRIGGER providers_updated_at
+  BEFORE UPDATE ON providers
+  FOR EACH ROW EXECUTE FUNCTION providers_bump_updated_at();
 
 CREATE FUNCTION filesystems_bump_updated_at() RETURNS trigger
 LANGUAGE plpgsql AS
@@ -2136,9 +1977,6 @@ CREATE TRIGGER checkpoints_updated_at
 CREATE TRIGGER policies_updated_at
   BEFORE UPDATE ON policies
   FOR EACH ROW EXECUTE FUNCTION bump_updated_at();
-CREATE TRIGGER secret_providers_updated_at
-  BEFORE UPDATE ON secret_providers
-  FOR EACH ROW EXECUTE FUNCTION credential_bump_updated_at();
 CREATE TRIGGER secret_mappings_updated_at
   BEFORE UPDATE ON secret_mappings
   FOR EACH ROW EXECUTE FUNCTION bump_updated_at();
@@ -2214,8 +2052,8 @@ BEGIN
   RETURN NEW;
 END $$;
 
-CREATE TRIGGER key_providers_active_encryption_key
-  BEFORE INSERT OR UPDATE OF encryption_key ON key_providers
+CREATE TRIGGER providers_active_encryption_key
+  BEFORE INSERT OR UPDATE OF encryption_key ON providers
   FOR EACH ROW WHEN (NEW.encryption_key IS NOT NULL)
   EXECUTE FUNCTION refuse_archived_encryption_key();
 CREATE TRIGGER users_active_encryption_key
@@ -2224,10 +2062,6 @@ CREATE TRIGGER users_active_encryption_key
   EXECUTE FUNCTION refuse_archived_encryption_key();
 CREATE TRIGGER login_providers_active_encryption_key
   BEFORE INSERT OR UPDATE OF encryption_key ON login_providers
-  FOR EACH ROW WHEN (NEW.encryption_key IS NOT NULL)
-  EXECUTE FUNCTION refuse_archived_encryption_key();
-CREATE TRIGGER filesystem_providers_active_encryption_key
-  BEFORE INSERT OR UPDATE OF encryption_key ON filesystem_providers
   FOR EACH ROW WHEN (NEW.encryption_key IS NOT NULL)
   EXECUTE FUNCTION refuse_archived_encryption_key();
 CREATE TRIGGER filesystems_active_encryption_key
@@ -2248,10 +2082,6 @@ CREATE TRIGGER secrets_active_encryption_key
   EXECUTE FUNCTION refuse_archived_encryption_key();
 CREATE TRIGGER checkpoints_active_encryption_key
   BEFORE INSERT OR UPDATE OF encryption_key ON checkpoints
-  FOR EACH ROW WHEN (NEW.encryption_key IS NOT NULL)
-  EXECUTE FUNCTION refuse_archived_encryption_key();
-CREATE TRIGGER secret_providers_active_encryption_key
-  BEFORE INSERT OR UPDATE OF encryption_key ON secret_providers
   FOR EACH ROW WHEN (NEW.encryption_key IS NOT NULL)
   EXECUTE FUNCTION refuse_archived_encryption_key();
 CREATE TRIGGER supporter_key_active_encryption_key

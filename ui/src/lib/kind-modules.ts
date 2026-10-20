@@ -1,13 +1,12 @@
 /** Where a provider's credential lives: encrypted on the database,
  * files on the Core host, or none at all with a workload identity
  * (`Identity`: a token file the platform issues and rotates on the
- * Core host, exchanged on use; nothing is stored). Shared by the
- * secret provider and encryption key create forms. */
+ * Core host, exchanged on use; nothing is stored). */
 export type CredentialSource = "Database" | "File" | "Identity";
 
-/** Where a provider's credential lives, as the create forms offer
- * it: a filesystem provider may also hold none (`None`: a git
- * host's public repositories). */
+/** Where a provider's credential lives, as the create form offers
+ * it: a Git provider may also hold none (`None`: a git host's public
+ * repositories). */
 export type AnyCredentialSource = "None" | CredentialSource;
 
 /** The credential sources naming a file on the Core host (credential
@@ -28,8 +27,8 @@ export function blockedHostSource(
   return !superAdmin && HOST_SOURCES.includes(source);
 }
 
-/** The create forms' Credential Storage option labels (File's is the
- * form's own: one file or several). */
+/** The create form's Credential Storage option labels (File's is the
+ * kind's own: one file or several). */
 export const CREDENTIAL_SOURCE_LABELS: Record<
   Exclude<AnyCredentialSource, "File">,
   string
@@ -39,21 +38,19 @@ export const CREDENTIAL_SOURCE_LABELS: Record<
   Identity: "Workload Identity",
 };
 
-/** Create form descriptions of the credential sources, for the
- * providers whose inline credential is encrypted under any
- * encryption key (key providers word their own: they need a local
- * bootstrap key). */
+/** Create form descriptions of the credential sources: the inline
+ * credential is encrypted under a bootstrap key of any kind. */
 export const CREDENTIAL_SOURCE_DESCRIPTIONS: Record<CredentialSource, string> =
   {
     Database:
-      "The credential is stored on the database, encrypted under an encryption key.",
+      "The credential is stored on the database, encrypted under a bootstrap key: the default key, or any other picked below. A Database key leaves a database breach enough to read it; an External key chains this provider behind another.",
     File: "The credential is read from a file on the Core host.",
     Identity:
       "The provider authenticates with a workload identity: a token file the platform issues and rotates on the Core host (a projected Kubernetes service account token), read on use. Nothing is stored.",
   };
 
-/** The workload identity token file path input, the create forms'
- * and the provider pages' alike. */
+/** The workload identity token file path input, the create form's
+ * and the provider page's alike. */
 export const IDENTITY_PATH_INPUT = {
   label: "Workload Identity Token File Path",
   placeholder: "/var/run/secrets/tokens/cicada",
@@ -205,15 +202,20 @@ export function labelsFor(
   };
 }
 
-/** The credential sources a secret or key provider kind offers: the
- * database and files on the Core host, and a workload identity for a
- * kind taking one (`identity`). */
+/** The credential sources a provider kind offers: none at all for a
+ * kind taking none (`anonymous`: a git host's public repositories),
+ * the database and files on the Core host, and a workload identity
+ * for a kind taking one (`identity`). */
 export function credentialSourcesOf(module: {
   identity?: KindIdentity;
-}): CredentialSource[] {
-  return module.identity
-    ? ["Database", "File", "Identity"]
-    : ["Database", "File"];
+  anonymous?: boolean;
+}): AnyCredentialSource[] {
+  return [
+    ...(module.anonymous ? (["None"] as const) : []),
+    "Database",
+    "File",
+    ...(module.identity ? (["Identity"] as const) : []),
+  ];
 }
 
 type Validator<Values> = (value: string, values: Values) => string | null;
@@ -225,12 +227,12 @@ type CredentialValues = {
 };
 
 /**
- * The checks of a single value credential (secret and filesystem
- * providers, a Cicada key provider): inline (`Database`) it is
- * required, and for a kind with auth modes (`authOf` the values'
- * kind) it must have the selected mode's form; from a file
- * (`File`) the path is required. `None` and `Identity` take neither
- * (the identity's own checks are [identityValidators]).
+ * The checks of a single value credential (every kind but OVH KMS,
+ * whose credential has parts): inline (`Database`) it is required,
+ * and for a kind with auth modes (`authOf` the values' kind) it must
+ * have the selected mode's form; from a file (`File`) the path is
+ * required. `None` and `Identity` take neither (the identity's own
+ * checks are [identityValidators]).
  */
 export function credentialValidators<Values extends CredentialValues>(
   authOf: (values: Values) => KindAuthModes | undefined,

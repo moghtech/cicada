@@ -46,30 +46,21 @@ impl Resolve<ReadArgs> for GetCounts {
     // Two batches of five, like Search. The dashboard polls this
     // next to GetActivity, and one page load must not hold every
     // pool connection while periphery requests wait.
-    let (filesystems, files, environments, secrets, secret_providers) =
-      tokio::try_join!(
-        query::filesystem::count_filesystems(filesystems.clone()),
-        query::dashboard::count_files(filesystems),
-        query::environment::count_environments(
-          granted_environments.clone()
-        ),
-        query::secret::count_secrets(granted_environments.clone()),
-        query::secret_provider::count_secret_providers(),
-      )?;
-    let (
-      filesystem_providers,
-      secret_mappings,
-      encryption_keys,
-      key_providers,
-      access,
-    ) = tokio::try_join!(
-      query::filesystem_provider::count_filesystem_providers(),
+    let (filesystems, files, environments, secrets, providers) = tokio::try_join!(
+      query::filesystem::count_filesystems(filesystems.clone()),
+      query::dashboard::count_files(filesystems),
+      query::environment::count_environments(
+        granted_environments.clone()
+      ),
+      query::secret::count_secrets(granted_environments.clone()),
+      query::provider::count_providers(),
+    )?;
+    let (secret_mappings, encryption_keys, access) = tokio::try_join!(
       query::secret_mapping::count_secret_mappings(
         granted_environments,
         !client.is_admin_user(),
       ),
       query::encryption_key::count_encryption_keys(),
-      query::key_provider::count_key_providers(),
       access,
     )?;
     Ok(GetCountsResponse {
@@ -77,11 +68,9 @@ impl Resolve<ReadArgs> for GetCounts {
       files: files as u32,
       environments: environments as u32,
       secrets: secrets as u32,
-      secret_providers: secret_providers as u32,
-      filesystem_providers: filesystem_providers as u32,
+      providers: providers as u32,
       secret_mappings: secret_mappings as u32,
       encryption_keys: encryption_keys as u32,
-      key_providers: key_providers as u32,
       access,
     })
   }

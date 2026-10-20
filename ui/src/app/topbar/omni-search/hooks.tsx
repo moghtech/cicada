@@ -1,6 +1,7 @@
 import { useRead, useUser } from "@/lib/hooks";
 import { capSearchChars } from "@/lib/search";
 import { ICONS } from "@/lib/icons";
+import { kindLabel } from "@/kinds/provider";
 import {
   spotlight,
   SpotlightActionData,
@@ -111,22 +112,10 @@ export function useOmniSearch(): {
             onClick: () => nav("/environments"),
           },
           {
-            id: "Secret Providers",
-            label: "Secret Providers",
-            leftSection: <ICONS.SecretProvider size="1.3rem" />,
-            onClick: () => nav("/secret-providers"),
-          },
-          {
             id: "Filesystems",
             label: "Filesystems",
             leftSection: <ICONS.Filesystem size="1.3rem" />,
             onClick: () => nav("/filesystems"),
-          },
-          {
-            id: "File Providers",
-            label: "File Providers",
-            leftSection: <ICONS.FilesystemProvider size="1.3rem" />,
-            onClick: () => nav("/filesystem-providers"),
           },
           {
             id: "Encryption",
@@ -135,10 +124,10 @@ export function useOmniSearch(): {
             onClick: () => nav("/encryption-keys"),
           },
           {
-            id: "Key Providers",
-            label: "Key Providers",
-            leftSection: <ICONS.KeyProvider size="1.3rem" />,
-            onClick: () => nav("/key-providers"),
+            id: "Providers",
+            label: "Providers",
+            leftSection: <ICONS.Provider size="1.3rem" />,
+            onClick: () => nav("/providers"),
           },
           isAdmin && {
             id: "Login",
@@ -260,17 +249,6 @@ export function useOmniSearch(): {
       },
 
       {
-        group: "Providers",
-        actions:
-          data?.secret_providers?.map((provider) => ({
-            id: provider.id,
-            label: provider.name,
-            onClick: () => nav(`/secret-providers/${provider.id}`),
-            leftSection: <ICONS.SecretProvider size="1.3rem" />,
-          })) ?? [],
-      },
-
-      {
         group: "Mappings",
         actions:
           data?.secret_mappings?.map((mapping) => ({
@@ -281,17 +259,6 @@ export function useOmniSearch(): {
               : undefined,
             onClick: () => nav(`/secret-mappings/${mapping.id}`),
             leftSection: <ICONS.SecretMapping size="1.3rem" />,
-          })) ?? [],
-      },
-
-      {
-        group: "File Providers",
-        actions:
-          data?.filesystem_providers?.map((provider) => ({
-            id: provider.id,
-            label: provider.name,
-            onClick: () => nav(`/filesystem-providers/${provider.id}`),
-            leftSection: <ICONS.FilesystemProvider size="1.3rem" />,
           })) ?? [],
       },
 
@@ -307,13 +274,14 @@ export function useOmniSearch(): {
       },
 
       {
-        group: "Key Providers",
+        group: "Providers",
         actions:
-          data?.key_providers?.map((provider) => ({
+          data?.providers?.map((provider) => ({
             id: provider.id,
             label: provider.name,
-            onClick: () => nav(`/key-providers/${provider.id}`),
-            leftSection: <ICONS.KeyProvider size="1.3rem" />,
+            description: kindLabel(provider.kind),
+            onClick: () => nav(`/providers/${provider.id}`),
+            leftSection: <ICONS.Provider size="1.3rem" />,
           })) ?? [],
       },
 

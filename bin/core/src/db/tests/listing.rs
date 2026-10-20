@@ -652,13 +652,7 @@ pub(super) async fn sorting_suite() {
   use std::{future::Future, pin::Pin};
 
   use cicada_client::{
-    api::{
-      read::{
-        ListFilesystemProviders, ListKeyProviders,
-        ListSecretProviders,
-      },
-      write::CreateDevice,
-    },
+    api::{read::ListProviders, write::CreateDevice},
     entities::{
       api_key::ApiKeySortBy,
       checkpoint::CheckpointSortBy,
@@ -666,17 +660,13 @@ pub(super) async fn sorting_suite() {
       encryption_key::EncryptionKeySortBy,
       environment::EnvironmentSortBy,
       filesystem::FilesystemSortBy,
-      filesystem_provider::{
-        FilesystemProviderKind, FilesystemProviderSortBy,
-      },
-      key_provider::{KeyProviderKind, KeyProviderSortBy},
       log::LogSortBy,
       node::NodeSortBy,
       onboarding_key::OnboardingKeySortBy,
       policy::PolicySortBy,
+      provider::{ProviderKind, ProviderSortBy},
       secret::SecretSortBy,
       secret_mapping::{SecretMappingMode, SecretMappingSortBy},
-      secret_provider::{SecretProviderKind, SecretProviderSortBy},
       user::UserSortBy,
     },
   };
@@ -684,9 +674,8 @@ pub(super) async fn sorting_suite() {
 
   use crate::db::{
     query::{
-      checkpoint as cp, filesystem_provider as fp,
-      key_provider as kp, log::LogFilters, secret_mapping as sm,
-      secret_provider as sp,
+      checkpoint as cp, log::LogFilters, provider as fp,
+      provider as kp, provider as sp, secret_mapping as sm,
     },
     sql::{SortWhitelist, id_uuid, new_id},
   };
@@ -909,10 +898,14 @@ pub(super) async fn sorting_suite() {
   for (name, endpoint) in endpoints {
     let id = new_id();
     provider_ids.push(id);
-    sp::create_secret_provider(sp::CreateSecretProviderQuery {
+    sp::create_provider(sp::CreateProviderQuery {
+      kms_id: None,
+      certificate_path: None,
+      certificate_key_path: None,
+      poll_interval_secs: 300,
       id,
       name: String::from(name),
-      kind: SecretProviderKind::Vault,
+      kind: ProviderKind::Vault,
       endpoint: String::from(endpoint),
       auth_endpoint: None,
       credential_id: None,
@@ -934,10 +927,12 @@ pub(super) async fn sorting_suite() {
   }
   for (name, endpoint) in endpoints {
     let name = name.replace("sp", "kp");
-    kp::create_key_provider(kp::CreateKeyProviderQuery {
+    kp::create_provider(kp::CreateProviderQuery {
+      cache_ttl_secs: 120,
+      poll_interval_secs: 300,
       id: new_id(),
       name,
-      kind: KeyProviderKind::Vault,
+      kind: ProviderKind::Vault,
       endpoint: String::from(endpoint),
       auth_endpoint: None,
       kms_id: None,
@@ -964,24 +959,34 @@ pub(super) async fn sorting_suite() {
   for (name, endpoint) in endpoints {
     let name = name.replace("sp", "fp");
     let kind = if name == "sort-fp-b" {
-      FilesystemProviderKind::Cicada
+      ProviderKind::Cicada
     } else {
-      FilesystemProviderKind::Git
+      ProviderKind::Git
     };
-    fp::create_filesystem_provider(
-      fp::CreateFilesystemProviderQuery {
-        credential_id: None,
-        id: new_id(),
-        name,
-        kind,
-        endpoint: String::from(endpoint),
-        poll_interval_secs: 60,
-        token_path: Some(String::from("/run/secrets/git-token")),
-        encryption_key: None,
-        credential: None,
-        jwt_path: None,
-      },
-    )
+    fp::create_provider(fp::CreateProviderQuery {
+      auth_endpoint: None,
+      kms_id: None,
+      namespace: None,
+      kv_mount: None,
+      auth_mount: None,
+      role: None,
+      federation_idp: None,
+      federation_protocol: None,
+      project_id: None,
+      certificate_path: None,
+      certificate_key_path: None,
+      cache_ttl_secs: 120,
+      credential_id: None,
+      id: new_id(),
+      name,
+      kind,
+      endpoint: String::from(endpoint),
+      poll_interval_secs: 60,
+      token_path: Some(String::from("/run/secrets/git-token")),
+      encryption_key: None,
+      credential: None,
+      jwt_path: None,
+    })
     .await
     .unwrap();
   }
@@ -1315,62 +1320,18 @@ pub(super) async fn sorting_suite() {
   )
   .await;
   check(
-    "secret providers",
+    "providers",
     &[
-      SecretProviderSortBy::CreatedAt,
-      SecretProviderSortBy::Name,
-      SecretProviderSortBy::Kind,
-      SecretProviderSortBy::Endpoint,
-      SecretProviderSortBy::UpdatedAt,
+      ProviderSortBy::CreatedAt,
+      ProviderSortBy::Name,
+      ProviderSortBy::Kind,
+      ProviderSortBy::Endpoint,
+      ProviderSortBy::UpdatedAt,
     ],
     true,
     |sort, page| {
       Box::pin(async move {
-        sp::list_all_secret_providers(&[], page, sort)
-          .await
-          .unwrap()
-          .into_iter()
-          .map(|r| r.id.0)
-          .collect()
-      })
-    },
-  )
-  .await;
-  check(
-    "key providers",
-    &[
-      KeyProviderSortBy::CreatedAt,
-      KeyProviderSortBy::Name,
-      KeyProviderSortBy::Kind,
-      KeyProviderSortBy::Endpoint,
-      KeyProviderSortBy::UpdatedAt,
-    ],
-    true,
-    |sort, page| {
-      Box::pin(async move {
-        kp::list_all_key_providers(&[], page, sort)
-          .await
-          .unwrap()
-          .into_iter()
-          .map(|r| r.id.0)
-          .collect()
-      })
-    },
-  )
-  .await;
-  check(
-    "filesystem providers",
-    &[
-      FilesystemProviderSortBy::CreatedAt,
-      FilesystemProviderSortBy::Name,
-      FilesystemProviderSortBy::Kind,
-      FilesystemProviderSortBy::Endpoint,
-      FilesystemProviderSortBy::UpdatedAt,
-    ],
-    true,
-    |sort, page| {
-      Box::pin(async move {
-        fp::list_all_filesystem_providers(&[], page, sort)
+        sp::list_all_providers(&[], page, sort, Default::default())
           .await
           .unwrap()
           .into_iter()
@@ -1451,18 +1412,20 @@ pub(super) async fn sorting_suite() {
   let by_endpoint_admin = ["sort-sp-c", "sort-sp-b", "sort-sp-a"];
   let by_name = ["sort-sp-a", "sort-sp-b", "sort-sp-c"];
   let listed = |client: crate::auth::middleware::Client| async move {
-    ListSecretProviders {
+    ListProviders {
+      kind: None,
+      serves: None,
       terms: vec![String::from("sort-sp")],
       limit: None,
       page: None,
-      sort_by: SecretProviderSortBy::Endpoint,
+      sort_by: ProviderSortBy::Endpoint,
       sort_desc: None,
     }
     .resolve(&read_args(client))
     .await
   };
   let names = |providers: Vec<
-    cicada_client::entities::secret_provider::SecretProviderRecord,
+    cicada_client::entities::provider::ProviderRecord,
   >| {
     providers.into_iter().map(|p| p.name).collect::<Vec<_>>()
   };
@@ -1475,18 +1438,20 @@ pub(super) async fn sorting_suite() {
     by_name
   );
   let listed = |client: crate::auth::middleware::Client| async move {
-    ListKeyProviders {
+    ListProviders {
+      kind: None,
+      serves: None,
       terms: vec![String::from("sort-kp")],
       limit: None,
       page: None,
-      sort_by: KeyProviderSortBy::Endpoint,
+      sort_by: ProviderSortBy::Endpoint,
       sort_desc: None,
     }
     .resolve(&read_args(client))
     .await
   };
   let kp_names = |providers: Vec<
-    cicada_client::entities::key_provider::KeyProviderRecord,
+    cicada_client::entities::provider::ProviderRecord,
   >| {
     providers.into_iter().map(|p| p.name).collect::<Vec<_>>()
   };
@@ -1499,18 +1464,20 @@ pub(super) async fn sorting_suite() {
     ["sort-kp-a", "sort-kp-b", "sort-kp-c"]
   );
   let listed = |client: crate::auth::middleware::Client| async move {
-    ListFilesystemProviders {
+    ListProviders {
+      kind: None,
+      serves: None,
       terms: vec![String::from("sort-fp")],
       limit: None,
       page: None,
-      sort_by: FilesystemProviderSortBy::Endpoint,
+      sort_by: ProviderSortBy::Endpoint,
       sort_desc: None,
     }
     .resolve(&read_args(client))
     .await
   };
   let fp_names = |providers: Vec<
-    cicada_client::entities::filesystem_provider::FilesystemProviderRecord,
+    cicada_client::entities::provider::ProviderRecord,
   >| {
     providers.into_iter().map(|p| p.name).collect::<Vec<_>>()
   };
@@ -1527,11 +1494,13 @@ pub(super) async fn sorting_suite() {
     (None, ["sort-fp-b", "sort-fp-a", "sort-fp-c"]),
     (Some(true), ["sort-fp-a", "sort-fp-c", "sort-fp-b"]),
   ] {
-    let providers = ListFilesystemProviders {
+    let providers = ListProviders {
+      kind: None,
+      serves: None,
       terms: vec![String::from("sort-fp")],
       limit: None,
       page: None,
-      sort_by: FilesystemProviderSortBy::Kind,
+      sort_by: ProviderSortBy::Kind,
       sort_desc,
     }
     .resolve(&read_args(admin.client.clone()))
@@ -1556,10 +1525,11 @@ pub(super) async fn sorting_suite() {
       .map(|(_, id)| id)
       .collect::<Vec<_>>()
   };
-  let providers = sp::list_all_secret_providers(
+  let providers = sp::list_all_providers(
     &[String::from("sort-sp")],
     Page::ALL,
     Default::default(),
+    Default::default(),
   )
   .await
   .unwrap();
@@ -1567,24 +1537,12 @@ pub(super) async fn sorting_suite() {
     providers.iter().map(|p| p.name.clone()).collect(),
     providers.iter().map(|p| p.id.0.clone()).collect(),
   ) {
-    sp::delete_secret_provider(id).await.unwrap();
+    sp::delete_provider(id).await.unwrap();
   }
-  let providers = kp::list_all_key_providers(
+  let providers = kp::list_all_providers(
     &[String::from("sort-kp")],
     Page::ALL,
     Default::default(),
-  )
-  .await
-  .unwrap();
-  for id in sort_ids(
-    providers.iter().map(|p| p.name.clone()).collect(),
-    providers.iter().map(|p| p.id.0.clone()).collect(),
-  ) {
-    kp::delete_key_provider(id).await.unwrap();
-  }
-  let providers = fp::list_all_filesystem_providers(
-    &[String::from("sort-fp")],
-    Page::ALL,
     Default::default(),
   )
   .await
@@ -1593,7 +1551,21 @@ pub(super) async fn sorting_suite() {
     providers.iter().map(|p| p.name.clone()).collect(),
     providers.iter().map(|p| p.id.0.clone()).collect(),
   ) {
-    fp::delete_filesystem_provider(id).await.unwrap();
+    kp::delete_provider(id).await.unwrap();
+  }
+  let providers = fp::list_all_providers(
+    &[String::from("sort-fp")],
+    Page::ALL,
+    Default::default(),
+    Default::default(),
+  )
+  .await
+  .unwrap();
+  for id in sort_ids(
+    providers.iter().map(|p| p.name.clone()).collect(),
+    providers.iter().map(|p| p.id.0.clone()).collect(),
+  ) {
+    fp::delete_provider(id).await.unwrap();
   }
   let keys = query::encryption_key::list_all_encryption_keys(
     &[String::from("sort-key")],
@@ -1651,7 +1623,7 @@ pub(super) async fn sorting_suite() {
     "secret providers",
     "sort-sp",
     async |terms, limit, page| {
-      cicada_client::api::read::ListArchivedSecretProviders {
+      cicada_client::api::read::ListArchivedProviders {
         terms,
         limit,
         page,
@@ -1669,7 +1641,7 @@ pub(super) async fn sorting_suite() {
     "key providers",
     "sort-kp",
     async |terms, limit, page| {
-      cicada_client::api::read::ListArchivedKeyProviders {
+      cicada_client::api::read::ListArchivedProviders {
         terms,
         limit,
         page,
@@ -1687,7 +1659,7 @@ pub(super) async fn sorting_suite() {
     "filesystem providers",
     "sort-fp",
     async |terms, limit, page| {
-      cicada_client::api::read::ListArchivedFilesystemProviders {
+      cicada_client::api::read::ListArchivedProviders {
         terms,
         limit,
         page,

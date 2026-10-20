@@ -43,7 +43,7 @@ func TestDerivedAttributesUnknownOnChange(t *testing.T) {
 	}
 	mapping := secretMappingModel{
 		Id: str("secmap_1"), Name: str("vault"), Environment: str("env_prod"), EnvironmentName: str("app/prod"),
-		SecretProvider: str("secprov_1"), Position: types.Int64Value(0), Mode: str("Map"), Path: str("secret/app"),
+		ProviderId: str("prov_1"), Position: types.Int64Value(0), Mode: str("Map"), Path: str("secret/app"),
 		Field: types.StringNull(), CreatedAt: str(testTime), UpdatedAt: str(testTime),
 	}
 	node := nodeModel{
@@ -54,7 +54,7 @@ func TestDerivedAttributesUnknownOnChange(t *testing.T) {
 	}
 	filesystem := withNullCollections(filesystemModel{
 		Id: str("fs_1"), Name: str("mirror"), Checkpointing: str("Enabled"), Interpolation: str("Disabled"),
-		EncryptionKey: str("enckey_1"), UnrotatedNodes: types.Int64Value(0), FilesystemProvider: str("fsprov_1"),
+		EncryptionKey: str("enckey_1"), UnrotatedNodes: types.Int64Value(0), ProviderId: str("prov_1"),
 		Repo: str("org/configs"), Link: str("https://github.com/org/configs"), Subpath: str(""),
 		CreatedAt: str(testTime), UpdatedAt: str(testTime),
 	})
@@ -90,9 +90,9 @@ func TestDerivedAttributesUnknownOnChange(t *testing.T) {
 				return map[string]attr.Value{"environment_name": out.model.EnvironmentName}
 			},
 			same: map[string]tftypes.Value{"name": tfString("vault"), "environment": tfString("env_prod"),
-				"secret_provider": tfString("secprov_1"), "path": tfString("secret/app")},
+				"provider_id": tfString("prov_1"), "path": tfString("secret/app")},
 			changed: map[string]tftypes.Value{"name": tfString("vault"), "environment": tfString("env_prod"),
-				"secret_provider": tfString("secprov_1"), "path": tfString("secret/app"), "position": tftypes.NewValue(tftypes.Number, 1)},
+				"provider_id": tfString("prov_1"), "path": tfString("secret/app"), "position": tftypes.NewValue(tftypes.Number, 1)},
 			state: map[string]string{"environment_name": "app/prod"},
 		},
 		{
@@ -115,9 +115,9 @@ func TestDerivedAttributesUnknownOnChange(t *testing.T) {
 				failOn(t, out.errors())
 				return map[string]attr.Value{"link": out.model.Link}
 			},
-			same: map[string]tftypes.Value{"name": tfString("mirror"), "filesystem_provider": tfString("fsprov_1"),
+			same: map[string]tftypes.Value{"name": tfString("mirror"), "provider_id": tfString("prov_1"),
 				"repo": tfString("org/configs"), "checkpointing": tfString("Enabled"), "interpolation": tfString("Disabled")},
-			changed: map[string]tftypes.Value{"name": tfString("mirror"), "filesystem_provider": tfString("fsprov_1"),
+			changed: map[string]tftypes.Value{"name": tfString("mirror"), "provider_id": tfString("prov_1"),
 				"repo": tfString("org/configs"), "checkpointing": tfString("Disabled"), "interpolation": tfString("Disabled")},
 			state: map[string]string{"link": "https://github.com/org/configs"},
 		},
@@ -157,8 +157,10 @@ func failOn(t *testing.T, errors []string) {
 // TestRemovedAttributesKeepTheirValue pins the documented behaviour of
 // the optional attributes whose default Core picks: removed from the
 // configuration, they keep the current value and plan no change (a
-// node keeps its mode). A user's `admin` / `super_admin` are not among
-// them: they default to false (TestUserElevationDefaultsToFalse).
+// node keeps its mode, a provider's inline credential the bootstrap key
+// it rests under and the provider its settings). A user's `admin` /
+// `super_admin` are not among them: they default to false
+// (TestUserElevationDefaultsToFalse).
 func TestRemovedAttributesKeepTheirValue(t *testing.T) {
 	str := types.StringValue
 	node := nodeModel{
@@ -173,5 +175,15 @@ func TestRemovedAttributesKeepTheirValue(t *testing.T) {
 	failOn(t, out.errors())
 	if out.model != node {
 		t.Errorf("modes removed: planned %+v, want no change", out.model)
+	}
+	provider := vaultProviderValue(nil)
+	provider.CacheTtlSecs = types.Int64Value(60)
+	kept := planResourceChange(t, "cicada_provider", &providerResource{}, &provider, map[string]tftypes.Value{
+		"name": tfString("vault"), "kind": tfString("Vault"), "endpoint": tfString("https://vault.example.com"),
+		"credential": tfString("token"),
+	})
+	failOn(t, kept.errors())
+	if changed := changedAttributes(provider, kept.model); changed != "" {
+		t.Errorf("bootstrap key and cache ttl removed: planned changes to %s, want none", changed)
 	}
 }

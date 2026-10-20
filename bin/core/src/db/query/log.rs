@@ -598,12 +598,8 @@ pub async fn target_name(
     LogTargetKind::Node => ("nodes", "name"),
     LogTargetKind::Secret => ("secrets", "name"),
     LogTargetKind::Environment => ("environments", "path"),
-    LogTargetKind::SecretProvider => ("secret_providers", "name"),
+    LogTargetKind::Provider => ("providers", "name"),
     LogTargetKind::SecretMapping => ("secret_mappings", "name"),
-    LogTargetKind::FilesystemProvider => {
-      ("filesystem_providers", "name")
-    }
-    LogTargetKind::KeyProvider => ("key_providers", "name"),
     LogTargetKind::LoginProvider => ("login_providers", "name"),
     LogTargetKind::TrustedIssuer => {
       ("trusted_issuers", "config->>'name'")
@@ -650,9 +646,7 @@ pub async fn target_archived(
     LogTargetKind::Node => "nodes",
     LogTargetKind::Environment => "environments",
     LogTargetKind::Secret => "secrets",
-    LogTargetKind::FilesystemProvider => "filesystem_providers",
-    LogTargetKind::SecretProvider => "secret_providers",
-    LogTargetKind::KeyProvider => "key_providers",
+    LogTargetKind::Provider => "providers",
     LogTargetKind::EncryptionKey => "encryption_keys",
     _ => return Ok(false),
   };

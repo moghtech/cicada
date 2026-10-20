@@ -23,7 +23,7 @@ use crate::{
     (status = 200, description = "The created node", body = CreateNodeResponse),
     (status = 400, description = "An invalid name, a perm above 0o7777, or a parent that is no active folder", body = mogh_error::Serror),
     (status = 409, description = "The encryption key is archived or awaits initialization", body = mogh_error::Serror),
-    (status = 503, description = "The encryption key fails to load (its KMS / key provider cannot be reached)", body = mogh_error::Serror),
+    (status = 503, description = "The encryption key fails to load (its KMS / provider cannot be reached)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -931,7 +931,7 @@ crate::redact::debug_redacting!(SyncFilesystemFile {
 /// alone unless `delete_unlisted` is set, which deletes them with
 /// the usual archive-before-delete semantics.
 ///
-/// Filesystems populated by a filesystem provider refuse the sync
+/// Filesystems populated by a provider refuse the sync
 /// (400): their files change through the source. Creates encrypt
 /// under the filesystem's key, which must be usable before any
 /// write (409 / 503, as at [CreateNode]).

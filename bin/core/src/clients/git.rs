@@ -95,7 +95,7 @@ const MAX_BLOB_BYTES: u64 = 256 * 1024 * 1024;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Ceiling on `ls_remote`, which backs the interactive source
-/// verification and TestFilesystemProvider. Over https the 30s
+/// verification and TestRepository. Over https the 30s
 /// transport limit above applies first.
 const LS_REMOTE_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -163,7 +163,7 @@ impl Git {
 
   /// The remote's refs (full names) with their target commits,
   /// without fetching objects. Used to verify config /
-  /// credentials at create and by TestFilesystemProvider.
+  /// credentials at create and by TestRepository.
   pub async fn ls_remote(
     &self,
   ) -> mogh_error::anyhow::Result<Vec<(String, String)>> {

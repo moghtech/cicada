@@ -107,7 +107,7 @@ pub type ListNodesResponse = Vec<NodeListItem>;
     (status = 403, description = "The filesystem (or an interpolated environment) is not granted", body = mogh_error::Serror),
     (status = 404, description = "Failed to find node with given id (or it is archived, to a non admin)", body = mogh_error::Serror),
     (status = 409, description = "The file's encryption key awaits initialization (or is archived): its contents cannot be read until it is initialized", body = mogh_error::Serror),
-    (status = 503, description = "The file's encryption key fails to load (its KMS / key provider cannot be reached)", body = mogh_error::Serror),
+    (status = 503, description = "The file's encryption key fails to load (its KMS / provider cannot be reached)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror),
   ),
 )]
@@ -205,7 +205,7 @@ pub type GetNodeInfoResponse = NodeListItem;
     (status = 400, description = "Neither an inode nor a name given", body = mogh_error::Serror),
     (status = 404, description = "Failed to find node with given parameters", body = mogh_error::Serror),
     (status = 409, description = "The file's encryption key awaits initialization (or is archived): its contents cannot be read until it is initialized", body = mogh_error::Serror),
-    (status = 503, description = "The file's encryption key fails to load (its KMS / key provider cannot be reached)", body = mogh_error::Serror),
+    (status = 503, description = "The file's encryption key fails to load (its KMS / provider cannot be reached)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror),
   ),
 )]
@@ -433,7 +433,7 @@ pub type FindNodeMetadataResponse = NodeListItem;
     (status = 200, description = "The filesystem node", body = FindNodeWithPathResponse),
     (status = 404, description = "Failed to find a node at the given path", body = mogh_error::Serror),
     (status = 409, description = "The file's encryption key awaits initialization (or is archived): its contents cannot be read until it is initialized", body = mogh_error::Serror),
-    (status = 503, description = "The file's encryption key fails to load (its KMS / key provider cannot be reached)", body = mogh_error::Serror),
+    (status = 503, description = "The file's encryption key fails to load (its KMS / provider cannot be reached)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror),
   ),
 )]

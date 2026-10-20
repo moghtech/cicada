@@ -84,9 +84,7 @@ pub(super) async fn permissions_suite() {
     api::write::UpdateFilesystem,
     entities::{
       device::DeviceRecord,
-      filesystem_provider::{
-        FilesystemProviderId, FilesystemProviderKind,
-      },
+      provider::{ProviderId, ProviderKind},
     },
   };
   use mogh_error::StatusCode;
@@ -94,8 +92,8 @@ pub(super) async fn permissions_suite() {
   use crate::{
     auth::middleware::Client,
     db::query::{
-      filesystem::SourceChange, filesystem_provider as fp,
-      filesystem_source as fs_source,
+      filesystem::SourceChange, filesystem_source as fs_source,
+      provider as fp,
     },
     encryption::Interpolation,
     permission::{
@@ -1095,20 +1093,30 @@ pub(super) async fn permissions_suite() {
   .unwrap();
   assert_eq!(ids(listed), [fs_b.id.0.as_str(), fs_a.id.0.as_str()]);
   // Source fs_b from a provider, so the provider filter has a hit.
-  let provider = fp::create_filesystem_provider(
-    fp::CreateFilesystemProviderQuery {
-      credential_id: None,
-      id: crate::db::sql::new_id(),
-      name: String::from("perm-fp"),
-      kind: FilesystemProviderKind::Git,
-      endpoint: String::from("https://example.com"),
-      poll_interval_secs: 300,
-      token_path: None,
-      encryption_key: None,
-      credential: None,
-      jwt_path: None,
-    },
-  )
+  let provider = fp::create_provider(fp::CreateProviderQuery {
+    auth_endpoint: None,
+    kms_id: None,
+    namespace: None,
+    kv_mount: None,
+    auth_mount: None,
+    role: None,
+    federation_idp: None,
+    federation_protocol: None,
+    project_id: None,
+    certificate_path: None,
+    certificate_key_path: None,
+    cache_ttl_secs: 120,
+    credential_id: None,
+    id: crate::db::sql::new_id(),
+    name: String::from("perm-fp"),
+    kind: ProviderKind::Git,
+    endpoint: String::from("https://example.com"),
+    poll_interval_secs: 300,
+    token_path: None,
+    encryption_key: None,
+    credential: None,
+    jwt_path: None,
+  })
   .await
   .unwrap();
   query::filesystem::update_filesystem(
@@ -1147,9 +1155,8 @@ pub(super) async fn permissions_suite() {
   .await
   .unwrap();
   assert_eq!(ids(listed), [fs_b.id.0.as_str()]);
-  let other_provider = FilesystemProviderId::from_u128(
-    crate::db::sql::new_id().as_u128(),
-  );
+  let other_provider =
+    ProviderId::from_u128(crate::db::sql::new_id().as_u128());
   let listed = list_filesystems_for_client(
     &user,
     &[],
@@ -1171,10 +1178,8 @@ pub(super) async fn permissions_suite() {
       .unwrap();
     query::filesystem::delete_filesystem(fs).await.unwrap();
   }
-  fp::delete_filesystem_provider(provider.id.0.clone())
-    .await
-    .unwrap();
-  fp::delete_filesystem_provider(provider.id.0).await.unwrap();
+  fp::delete_provider(provider.id.0.clone()).await.unwrap();
+  fp::delete_provider(provider.id.0).await.unwrap();
   for env in [env_a, env_b] {
     query::environment::delete_environment(env.clone())
       .await

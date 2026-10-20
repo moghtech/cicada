@@ -1,7 +1,7 @@
 /** The fields naming a location on the Core host (provider
  * credential files and workload identity token files, a Disk key's
- * absolute file path, a filesystem provider endpoint that is a local
- * path) are super admin only: the server
+ * absolute file path, a Git provider endpoint that is a local path)
+ * are super admin only: the server
  * refuses them from any other admin (403). Core reads the file and
  * sends it on to the endpoint the provider names, so a plain admin
  * could otherwise pass on any file Core can read (its JWT secret,
@@ -43,8 +43,8 @@ export function hostPathDescription(
   return superAdmin ? description : `${description} ${note}`;
 }
 
-/** Whether a git filesystem provider endpoint names a location on
- * the Core host (a local path or `file://` url, which git clones
+/** Whether a Git provider endpoint names a location on the Core
+ * host (a local path or `file://` url, which git clones
  * straight off the host) rather than a remote git host. Cleartext
  * `http://` is refused by the server regardless, so only an https
  * url counts as remote. (A Cicada provider never takes a local
@@ -58,8 +58,8 @@ export function isLocalEndpoint(endpoint: string): boolean {
   );
 }
 
-/** The validation error of a filesystem provider endpoint the
- * viewer may not set: a local one, for anyone but a super admin. */
+/** The validation error of a Git provider endpoint the viewer may
+ * not set: a local one, for anyone but a super admin. */
 export function localEndpointError(
   endpoint: string,
   superAdmin: boolean,

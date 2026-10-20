@@ -24,11 +24,8 @@ use axum::http::StatusCode;
 use cicada_client::entities::{
   encryption_key::EncryptionKeyId,
   filesystem::{FilesystemId, FilesystemRecord},
-  filesystem_provider::{
-    FilesystemProviderId, FilesystemProviderKind,
-    FilesystemProviderRecord,
-  },
   node::{NodeId, NodeKind, NodeListItem},
+  provider::{ProviderId, ProviderKind, ProviderRecord},
   typeid::ResourceId as _,
 };
 use dashmap::DashMap;
@@ -37,20 +34,18 @@ use mogh_error::AddStatusCodeError;
 use mogh_error::anyhow::{Context as _, anyhow};
 use secrecy::SecretString;
 
+use crate::providers::resolve_credential;
 use crate::{
   clients::ProviderCredential,
   db::{
     query::{
       self,
-      credential::ProviderTable,
       filesystem_source::Source,
       node::{CreateNodeData, NewNode, NewNodeParent, SyncDataWrite},
     },
     sql::new_id,
   },
-  encryption::{
-    encrypt_data, provider_credential, usable_encryption_key,
-  },
+  encryption::{encrypt_data, usable_encryption_key},
 };
 
 pub mod cicada;
@@ -74,7 +69,7 @@ pub async fn ensure_filesystem_not_managed(
   {
     return Err(
       anyhow!(
-        "Filesystem is sourced from filesystem provider '{name}'. \
+        "Filesystem is sourced from provider '{name}'. \
         Its files change through the source, not the API."
       )
       .status_code(StatusCode::BAD_REQUEST),
@@ -152,48 +147,12 @@ pub async fn key_sync_guard(
   }
 }
 
-/// The provider's credential source (git: the https token, or a
-/// GitHub App's private key; Cicada: the api secret or signing key,
-/// or the workload identity token): the inline credential,
-/// decrypted under the key it rests under now
-/// ([provider_credential]: 409 while that key awaits
-/// initialization), the token file, the workload identity token
-/// file, or None (anonymous git).
-pub async fn resolve_credential(
-  provider: &FilesystemProviderRecord,
-) -> mogh_error::Result<Option<ProviderCredential>> {
-  if provider.credential_set {
-    let token = provider_credential(
-      ProviderTable::Filesystem,
-      &provider.id,
-    )
-    .await
-    .map_err(|e| {
-      e.error
-        .context(
-          "Failed to read the filesystem provider's credential",
-        )
-        .status_code(e.status)
-    })?
-    .context(
-      "Filesystem provider inline credential missing from database",
-    )?;
-    return Ok(Some(ProviderCredential::Inline(SecretString::from(
-      token.trim().to_string(),
-    ))));
-  }
-  if let Some(jwt_path) = &provider.jwt_path {
-    return Ok(Some(ProviderCredential::Jwt(jwt_path.clone())));
-  }
-  Ok(provider.token_path.clone().map(ProviderCredential::File))
-}
-
 /// What git authenticates with at the provider's endpoint: the
 /// credential's value, sent as the basic-auth password. A workload
 /// identity token is no git credential (only a Cicada provider logs
 /// in with one, and the write api refuses it on git providers).
 pub async fn git_token(
-  provider: &FilesystemProviderRecord,
+  provider: &ProviderRecord,
   credential: Option<ProviderCredential>,
 ) -> mogh_error::Result<Option<SecretString>> {
   let Some(credential) = credential else {
@@ -202,7 +161,7 @@ pub async fn git_token(
   if credential.is_jwt() {
     return Err(
       anyhow!(
-        "Filesystem provider '{}' holds a workload identity token, \
+        "Provider '{}' holds a workload identity token, \
         which only a Cicada provider logs in with",
         provider.name
       )
@@ -269,7 +228,7 @@ pub fn validate_subpath(subpath: &str) -> mogh_error::Result<String> {
 /// see the new state, never a stale snapshot. A provider that was
 /// purged or archived while waiting is a no-op.
 pub async fn sync_provider(
-  provider_id: &FilesystemProviderId,
+  provider_id: &ProviderId,
 ) -> mogh_error::Result<()> {
   let guard = sync_lock(&provider_id.0).lock_owned().await;
   sync_provider_locked(provider_id, guard).await
@@ -279,15 +238,11 @@ pub async fn sync_provider(
 /// poll loop takes it with `try_lock` so a provider still syncing
 /// is skipped rather than queued.
 async fn sync_provider_locked(
-  provider_id: &FilesystemProviderId,
+  provider_id: &ProviderId,
   _guard: tokio::sync::OwnedMutexGuard<()>,
 ) -> mogh_error::Result<()> {
   let provider =
-    match query::filesystem_provider::get_filesystem_provider(
-      &provider_id.0,
-    )
-    .await
-    {
+    match query::provider::get_provider(&provider_id.0).await {
       Ok(provider) => provider,
       // Purged while waiting for the lock. Only NOT_FOUND means
       // that: a transient database error must surface, not report
@@ -303,12 +258,9 @@ async fn sync_provider_locked(
       .await?;
 
   let outcome = fetch_and_sync(&provider, &sources).await;
-  query::filesystem_provider::mark_synced(&provider.id).await?;
+  query::provider::mark_synced(&provider.id).await?;
   if let Err(e) = &outcome {
-    warn!(
-      "Filesystem provider '{}' sync failed | {:#}",
-      provider.name, e.error
-    );
+    warn!("Provider '{}' sync failed | {:#}", provider.name, e.error);
   }
   outcome
 }
@@ -338,14 +290,11 @@ pub async fn sync_filesystem(
       continue;
     }
     let provider =
-      query::filesystem_provider::get_filesystem_provider(
-        &current.provider.0,
-      )
-      .await?;
+      query::provider::get_provider(&current.provider.0).await?;
     if provider.archived.is_some() {
       return Err(
         anyhow!(
-          "Filesystem provider '{}' is archived. \
+          "Provider '{}' is archived. \
           Restore it to resume syncing.",
           provider.name
         )
@@ -370,7 +319,7 @@ pub async fn sync_filesystem(
 /// its sources); the returned error carries the single failure's
 /// message, or a summary when several failed.
 async fn fetch_and_sync(
-  provider: &FilesystemProviderRecord,
+  provider: &ProviderRecord,
   sources: &[Source],
 ) -> mogh_error::Result<()> {
   if sources.is_empty() {
@@ -391,14 +340,27 @@ async fn fetch_and_sync(
   };
 
   let failures = match provider.kind {
-    FilesystemProviderKind::Git => {
+    ProviderKind::OvhKms
+    | ProviderKind::Barbican
+    | ProviderKind::Vault => {
+      return fail_all(
+        anyhow!(
+          "Provider '{}' is a {} provider: it serves no filesystems",
+          provider.name,
+          provider.kind
+        )
+        .into(),
+      )
+      .await;
+    }
+    ProviderKind::Git => {
       let token = match git_token(provider, credential).await {
         Ok(token) => token,
         Err(e) => return fail_all(e).await,
       };
       git::sync_sources(provider, token, sources).await?
     }
-    FilesystemProviderKind::Cicada => {
+    ProviderKind::Cicada => {
       cicada::sync_sources(provider, credential, sources).await?
     }
   };
@@ -436,13 +398,13 @@ fn source_error(message: &str) -> String {
 /// Record (and log) one source's sync failure, capped
 /// ([source_error]).
 async fn fail_source(
-  provider: &FilesystemProviderRecord,
+  provider: &ProviderRecord,
   source: &Source,
   message: &str,
 ) -> mogh_error::Result<()> {
   let message = source_error(message);
   warn!(
-    "Filesystem provider '{}' failed to sync filesystem '{}' \
+    "Provider '{}' failed to sync filesystem '{}' \
     | {message}",
     provider.name, source.filesystem.0
   );
@@ -916,19 +878,13 @@ pub async fn poll_loop() {
   loop {
     tokio::time::sleep(POLL_TICK).await;
     crate::secret_providers::provider_cache().evict_expired();
-    let due =
-      match query::filesystem_provider::list_filesystem_providers_to_sync()
-        .await
-      {
-        Ok(due) => due,
-        Err(e) => {
-          warn!(
-            "Failed to list filesystem providers to sync | {:#}",
-            e.error
-          );
-          continue;
-        }
-      };
+    let due = match query::provider::list_providers_to_sync().await {
+      Ok(due) => due,
+      Err(e) => {
+        warn!("Failed to list providers to sync | {:#}", e.error);
+        continue;
+      }
+    };
     // Each due provider syncs on its own task, so one slow remote
     // never delays the others (or the next tick). A provider whose
     // sync lock is held — a manual refresh, or its previous poll
@@ -938,7 +894,7 @@ pub async fn poll_loop() {
       let Ok(guard) = sync_lock(&provider.id.0).try_lock_owned()
       else {
         debug!(
-          "Filesystem provider '{}' sync already in flight, skipping",
+          "Provider '{}' sync already in flight, skipping",
           provider.name
         );
         continue;

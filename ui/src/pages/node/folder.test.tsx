@@ -85,7 +85,7 @@ beforeEach(() => {
     switch (type) {
       case "GetCoreInfo":
         return { title: "Cicada" };
-      case "GetFilesystemProvider":
+      case "GetProvider":
         return { id: "fp1", name: "github", kind: "Git" };
       case "GetFilesystem":
         return mocks.filesystem;
@@ -118,9 +118,7 @@ describe("FolderPage filesystem config", () => {
     expect(
       await screen.findByRole("button", { name: "EncryptionKey" }),
     ).toBeDisabled();
-    expect(
-      screen.getByRole("button", { name: "FilesystemProvider" }),
-    ).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Provider" })).toBeDisabled();
     expect(screen.getByDisplayValue("acme/configs")).toBeDisabled();
     expect(screen.queryByRole("button", { name: "Sync" })).toBeNull();
     // Devices mount the filesystem by name: no rename.

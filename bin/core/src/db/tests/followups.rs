@@ -12,9 +12,7 @@ use cicada_client::{
   entities::{
     CheckpointingMode, InterpolationMode,
     encryption_key::EncryptionKeyKind, filesystem::FilesystemId,
-    filesystem_provider::FilesystemProviderKind,
-    key_provider::KeyProviderKind,
-    secret_provider::SecretProviderKind,
+    provider::ProviderKind,
   },
 };
 use mogh_error::StatusCode;
@@ -94,8 +92,7 @@ fn forbidden(err: mogh_error::Error, field: &str) {
 /// `encryption_key_delete_suite`.)
 pub(super) async fn host_path_gate_suite() {
   use crate::db::query::{
-    filesystem_provider as fp, key_provider as kp,
-    secret_provider as sp,
+    provider as fp, provider as kp, provider as sp,
   };
 
   let admin =
@@ -104,9 +101,15 @@ pub(super) async fn host_path_gate_suite() {
     write_args(super_admin_client("fu-path-super").await);
 
   // ==== SECRET PROVIDERS ====
-  let create_sp = |token_path: &str| CreateSecretProvider {
+  let create_sp = |token_path: &str| CreateProvider {
+    kms_id: None,
+    certificate: None,
+    certificate_key: None,
+    certificate_path: None,
+    certificate_key_path: None,
+    poll_interval_secs: None,
     name: String::from("fu-sp-created"),
-    kind: SecretProviderKind::Vault,
+    kind: ProviderKind::Vault,
     endpoint: String::from("https://vault.fu.invalid"),
     auth_endpoint: None,
     credential_id: None,
@@ -139,10 +142,14 @@ pub(super) async fn host_path_gate_suite() {
   assert_eq!(err.status, StatusCode::BAD_REQUEST, "{:#}", err.error);
 
   let secret_provider =
-    sp::create_secret_provider(sp::CreateSecretProviderQuery {
+    sp::create_provider(sp::CreateProviderQuery {
+      kms_id: None,
+      certificate_path: None,
+      certificate_key_path: None,
+      poll_interval_secs: 300,
       id: new_id(),
       name: String::from("fu-sp"),
-      kind: SecretProviderKind::Vault,
+      kind: ProviderKind::Vault,
       endpoint: String::from("https://vault.fu.invalid"),
       auth_endpoint: None,
       credential_id: None,
@@ -161,7 +168,13 @@ pub(super) async fn host_path_gate_suite() {
     })
     .await
     .unwrap();
-  let update_sp = |token_path: Option<&str>| UpdateSecretProvider {
+  let update_sp = |token_path: Option<&str>| UpdateProvider {
+    certificate: None,
+    certificate_key: None,
+    certificate_path: None,
+    certificate_key_path: None,
+    clear_credential: None,
+    poll_interval_secs: None,
     id: secret_provider.id.clone(),
     name: None,
     endpoint: None,
@@ -187,11 +200,15 @@ pub(super) async fn host_path_gate_suite() {
       .unwrap_err(),
     "token_path",
   );
-  // Re-sent unchanged (surrounding whitespace trimmed), blank, or
-  // left out: open to an admin.
-  for token_path in [Some(" /run/secrets/fu-sp "), Some(""), None] {
+  // Re-sent unchanged (surrounding whitespace trimmed) or left
+  // out: open to an admin.
+  for token_path in [Some(" /run/secrets/fu-sp "), None] {
     update_sp(token_path).resolve(&admin).await.unwrap();
   }
+  // An empty string clears the path, which would leave the provider
+  // without a credential: refused past the gate (400, not 403).
+  let err = update_sp(Some("")).resolve(&admin).await.unwrap_err();
+  assert_eq!(err.status, StatusCode::BAD_REQUEST, "{:#}", err.error);
   let updated = update_sp(Some("/run/secrets/fu-sp-2"))
     .resolve(&super_admin)
     .await
@@ -202,8 +219,10 @@ pub(super) async fn host_path_gate_suite() {
   );
 
   // ==== KEY PROVIDERS ====
-  let create_kp = |kind, token: Option<&str>, cert: Option<&str>| {
-    CreateKeyProvider {
+  let create_kp =
+    |kind, token: Option<&str>, cert: Option<&str>| CreateProvider {
+      cache_ttl_secs: None,
+      poll_interval_secs: None,
       name: String::from("fu-kp-created"),
       kind,
       endpoint: String::from("https://kms.fu.invalid"),
@@ -225,55 +244,58 @@ pub(super) async fn host_path_gate_suite() {
       federation_protocol: None,
       project_id: None,
       jwt_path: None,
-    }
-  };
+    };
   forbidden(
-    create_kp(KeyProviderKind::Vault, Some("/etc/passwd"), None)
+    create_kp(ProviderKind::Vault, Some("/etc/passwd"), None)
       .resolve(&admin)
       .await
       .unwrap_err(),
     "token_path",
   );
   forbidden(
-    create_kp(KeyProviderKind::OvhKms, None, Some("/etc/fu.pem"))
+    create_kp(ProviderKind::OvhKms, None, Some("/etc/fu.pem"))
       .resolve(&admin)
       .await
       .unwrap_err(),
     "certificate_path",
   );
   let err =
-    create_kp(KeyProviderKind::Vault, Some("/run/fu-missing"), None)
+    create_kp(ProviderKind::Vault, Some("/run/fu-missing"), None)
       .resolve(&super_admin)
       .await
       .unwrap_err();
   assert_ne!(err.status, StatusCode::FORBIDDEN, "{:#}", err.error);
 
-  let key_provider =
-    kp::create_key_provider(kp::CreateKeyProviderQuery {
-      id: new_id(),
-      name: String::from("fu-kp"),
-      kind: KeyProviderKind::Vault,
-      endpoint: String::from("https://vault.fu.invalid"),
-      auth_endpoint: None,
-      kms_id: None,
-      credential_id: None,
-      token_path: Some(String::from("/run/secrets/fu-kp")),
-      certificate_path: None,
-      certificate_key_path: None,
-      encryption_key: None,
-      credential: None,
-      namespace: None,
-      kv_mount: None,
-      auth_mount: None,
-      role: None,
-      federation_idp: None,
-      federation_protocol: None,
-      project_id: None,
-      jwt_path: None,
-    })
-    .await
-    .unwrap();
-  let update_kp = |token_path: Option<&str>| UpdateKeyProvider {
+  let key_provider = kp::create_provider(kp::CreateProviderQuery {
+    cache_ttl_secs: 120,
+    poll_interval_secs: 300,
+    id: new_id(),
+    name: String::from("fu-kp"),
+    kind: ProviderKind::Vault,
+    endpoint: String::from("https://vault.fu.invalid"),
+    auth_endpoint: None,
+    kms_id: None,
+    credential_id: None,
+    token_path: Some(String::from("/run/secrets/fu-kp")),
+    certificate_path: None,
+    certificate_key_path: None,
+    encryption_key: None,
+    credential: None,
+    namespace: None,
+    kv_mount: None,
+    auth_mount: None,
+    role: None,
+    federation_idp: None,
+    federation_protocol: None,
+    project_id: None,
+    jwt_path: None,
+  })
+  .await
+  .unwrap();
+  let update_kp = |token_path: Option<&str>| UpdateProvider {
+    clear_credential: None,
+    cache_ttl_secs: None,
+    poll_interval_secs: None,
     id: key_provider.id.clone(),
     name: None,
     endpoint: None,
@@ -319,10 +341,24 @@ pub(super) async fn host_path_gate_suite() {
   // ==== FILESYSTEM PROVIDERS ====
   let create_fp =
     |name: &str, endpoint: &str, token: Option<&str>| {
-      CreateFilesystemProvider {
+      CreateProvider {
+        kms_id: None,
+        auth_endpoint: None,
+        namespace: None,
+        kv_mount: None,
+        auth_mount: None,
+        role: None,
+        certificate: None,
+        certificate_key: None,
+        certificate_path: None,
+        certificate_key_path: None,
+        federation_idp: None,
+        federation_protocol: None,
+        project_id: None,
+        cache_ttl_secs: None,
         credential_id: None,
         name: String::from(name),
-        kind: Some(FilesystemProviderKind::Git),
+        kind: ProviderKind::Git,
         endpoint: String::from(endpoint),
         poll_interval_secs: None,
         credential: None,
@@ -372,20 +408,34 @@ pub(super) async fn host_path_gate_suite() {
     .resolve(&super_admin)
     .await
     .unwrap();
-  let update_fp = |id: &cicada_client::entities::filesystem_provider::FilesystemProviderId,
-                   endpoint: Option<&str>,
-                   token: Option<&str>| UpdateFilesystemProvider {
-    credential_id: None,
-    id: id.clone(),
-    name: None,
-    endpoint: endpoint.map(String::from),
-    poll_interval_secs: None,
-    credential: None,
-    encryption_key: None,
-    token_path: token.map(String::from),
-    clear_credential: None,
-    jwt_path: None,
-  };
+  let update_fp =
+    |id: &cicada_client::entities::provider::ProviderId,
+     endpoint: Option<&str>,
+     token: Option<&str>| UpdateProvider {
+      auth_endpoint: None,
+      namespace: None,
+      kv_mount: None,
+      auth_mount: None,
+      role: None,
+      certificate: None,
+      certificate_key: None,
+      certificate_path: None,
+      certificate_key_path: None,
+      federation_idp: None,
+      federation_protocol: None,
+      project_id: None,
+      cache_ttl_secs: None,
+      credential_id: None,
+      id: id.clone(),
+      name: None,
+      endpoint: endpoint.map(String::from),
+      poll_interval_secs: None,
+      credential: None,
+      encryption_key: None,
+      token_path: token.map(String::from),
+      clear_credential: None,
+      jwt_path: None,
+    };
   // The local endpoint re-sent unchanged (trailing slash trimmed
   // like the create's), and a move to https: an admin's.
   update_fp(&local.id, Some("file:///srv/fu-repos/"), None)
@@ -428,7 +478,7 @@ pub(super) async fn host_path_gate_suite() {
     .await
     .unwrap();
   // Dropping the file is an admin's.
-  let cleared = UpdateFilesystemProvider {
+  let cleared = UpdateProvider {
     clear_credential: Some(true),
     ..update_fp(&remote.id, None, None)
   }
@@ -439,33 +489,26 @@ pub(super) async fn host_path_gate_suite() {
 
   // Nothing a refused request named was stored.
   assert!(
-    fp::get_filesystem_provider(&local.id.0)
+    fp::get_provider(&local.id.0)
       .await
       .unwrap()
       .token_path
       .is_none()
   );
   assert_eq!(
-    fp::get_filesystem_provider(&local.id.0)
-      .await
-      .unwrap()
-      .endpoint,
+    fp::get_provider(&local.id.0).await.unwrap().endpoint,
     "https://git2.fu.invalid"
   );
 
   for _ in 0..2 {
-    sp::delete_secret_provider(secret_provider.id.0.clone())
+    sp::delete_provider(secret_provider.id.0.clone())
       .await
       .unwrap();
-    kp::delete_key_provider(key_provider.id.0.clone())
+    kp::delete_provider(key_provider.id.0.clone())
       .await
       .unwrap();
-    fp::delete_filesystem_provider(remote.id.0.clone())
-      .await
-      .unwrap();
-    fp::delete_filesystem_provider(local.id.0.clone())
-      .await
-      .unwrap();
+    fp::delete_provider(remote.id.0.clone()).await.unwrap();
+    fp::delete_provider(local.id.0.clone()).await.unwrap();
   }
 }
 
@@ -1025,38 +1068,39 @@ pub(super) async fn lock_races_suite() {
   use cicada_client::entities::external_login::ExternalLoginKind;
 
   use crate::db::query::{
-    encryption_key as ek, key_provider as kp,
+    encryption_key as ek, provider as kp,
     user::{ExternalLoginLink, ExternalUserReport},
   };
 
   node_archive_races().await;
 
   // ==== 6.6: key provider archive vs key create / move / restore ====
-  let provider =
-    kp::create_key_provider(kp::CreateKeyProviderQuery {
-      id: new_id(),
-      name: String::from("fu-race-kp"),
-      kind: KeyProviderKind::Vault,
-      endpoint: String::from("https://vault.fu.invalid"),
-      auth_endpoint: None,
-      kms_id: None,
-      credential_id: None,
-      token_path: Some(String::from("/run/secrets/fu-race-kp")),
-      certificate_path: None,
-      certificate_key_path: None,
-      encryption_key: None,
-      credential: None,
-      namespace: None,
-      kv_mount: None,
-      auth_mount: None,
-      role: None,
-      federation_idp: None,
-      federation_protocol: None,
-      project_id: None,
-      jwt_path: None,
-    })
-    .await
-    .unwrap();
+  let provider = kp::create_provider(kp::CreateProviderQuery {
+    cache_ttl_secs: 120,
+    poll_interval_secs: 300,
+    id: new_id(),
+    name: String::from("fu-race-kp"),
+    kind: ProviderKind::Vault,
+    endpoint: String::from("https://vault.fu.invalid"),
+    auth_endpoint: None,
+    kms_id: None,
+    credential_id: None,
+    token_path: Some(String::from("/run/secrets/fu-race-kp")),
+    certificate_path: None,
+    certificate_key_path: None,
+    encryption_key: None,
+    credential: None,
+    namespace: None,
+    kv_mount: None,
+    auth_mount: None,
+    role: None,
+    federation_idp: None,
+    federation_protocol: None,
+    project_id: None,
+    jwt_path: None,
+  })
+  .await
+  .unwrap();
   let provider_uuid = id_uuid(&provider.id).unwrap();
   let remote_query = |name: &str| {
     let mut query = disk_key_query(name);
@@ -1069,7 +1113,7 @@ pub(super) async fn lock_races_suite() {
   // A key create mid-flight holds the provider (FOR SHARE) and has
   // inserted the key: the archive waits, then sees the key.
   let mut create = pool().begin().await.unwrap();
-  kp::lock_active_key_provider(&mut create, provider_uuid)
+  kp::lock_active_provider(&mut create, provider_uuid)
     .await
     .unwrap();
   let mut insert = InsertBuilder::new("encryption_keys");
@@ -1091,13 +1135,13 @@ pub(super) async fn lock_races_suite() {
   let key_id: uuid::Uuid =
     sqlx::Row::try_get(&key_row, "id").unwrap();
   let archive =
-    tokio::spawn(kp::delete_key_provider(provider.id.0.clone()));
+    tokio::spawn(kp::delete_provider(provider.id.0.clone()));
   assert_blocked(&archive, "the provider archive").await;
   create.commit().await.unwrap();
   let err = archive.await.unwrap().unwrap_err();
   assert_eq!(err.status, StatusCode::BAD_REQUEST, "{:#}", err.error);
   assert!(
-    kp::get_key_provider(&provider.id.0)
+    kp::get_provider(&provider.id.0)
       .await
       .unwrap()
       .archived
@@ -1118,10 +1162,12 @@ pub(super) async fn lock_races_suite() {
     ek::create_encryption_key(remote_query("fu-race-moving"))
       .await
       .unwrap();
-  let other = kp::create_key_provider(kp::CreateKeyProviderQuery {
+  let other = kp::create_provider(kp::CreateProviderQuery {
+    cache_ttl_secs: 120,
+    poll_interval_secs: 300,
     id: new_id(),
     name: String::from("fu-race-kp-2"),
-    kind: KeyProviderKind::Vault,
+    kind: ProviderKind::Vault,
     endpoint: String::from("https://vault2.fu.invalid"),
     auth_endpoint: None,
     kms_id: None,
@@ -1164,18 +1210,16 @@ pub(super) async fn lock_races_suite() {
     .unwrap();
 
   let mut archive = pool().begin().await.unwrap();
-  sqlx::query("SELECT 1 FROM key_providers WHERE id = $1 FOR UPDATE")
+  sqlx::query("SELECT 1 FROM providers WHERE id = $1 FOR UPDATE")
     .bind(provider_uuid)
     .execute(&mut *archive)
     .await
     .unwrap();
-  sqlx::query(
-    "UPDATE key_providers SET archived = now() WHERE id = $1",
-  )
-  .bind(provider_uuid)
-  .execute(&mut *archive)
-  .await
-  .unwrap();
+  sqlx::query("UPDATE providers SET archived = now() WHERE id = $1")
+    .bind(provider_uuid)
+    .execute(&mut *archive)
+    .await
+    .unwrap();
   let create = tokio::spawn(ek::create_encryption_key(remote_query(
     "fu-race-late-key",
   )));
@@ -1260,7 +1304,7 @@ pub(super) async fn lock_races_suite() {
       .unwrap();
   }
   for id in [&provider.id, &other.id] {
-    sqlx::query("DELETE FROM key_providers WHERE id = $1")
+    sqlx::query("DELETE FROM providers WHERE id = $1")
       .bind(id_uuid(id).unwrap())
       .execute(pool())
       .await

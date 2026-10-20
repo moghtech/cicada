@@ -23,7 +23,7 @@ use uuid::Uuid;
 ///   writes set one on different keys at once.
 /// - a restrict violation (SQLSTATE 23001) to 400 BAD REQUEST: a
 ///   purge of a row an ON DELETE RESTRICT reference still pins (an
-///   encryption key still in use, a key provider a key uses, an
+///   encryption key still in use, a provider a key uses, an
 ///   environment with children). The handlers check first; this is
 ///   the purge that lost a race with a concurrent write adding the
 ///   reference.
@@ -34,7 +34,7 @@ use uuid::Uuid;
 /// - the key chain check (SQLSTATE 23514 on
 ///   `encryption_key_chain_acyclic`, raised by the
 ///   `ensure_acyclic_key_chain` trigger) to 400 BAD REQUEST: a
-///   key provider move or bootstrap key change that would make an
+///   provider move or bootstrap key change that would make an
 ///   External key load through itself. The handlers doing work
 ///   before the write check first; this is the one guard every
 ///   writer passes, race free.
@@ -362,7 +362,7 @@ impl UpdateBuilder {
 
   /// The `RETURNING` column list (default `*`), for tables whose
   /// row mapper needs derived columns alongside `*` (see the
-  /// `record_cols` helpers of the secret / filesystem /
+  /// `record_cols` helpers of the
   /// environment query modules).
   pub fn returning(&mut self, cols: String) -> &mut Self {
     self.returning = cols;
@@ -454,7 +454,7 @@ impl UpdateBuilder {
     // setting it here just guarantees valid SQL when no other field
     // was set (the trigger overwrites the value — except on the
     // tables with telemetry columns: users (workload_subject),
-    // devices, filesystems and filesystem providers, whose triggers
+    // devices, filesystems and providers, whose triggers
     // only bump for config-column changes so liveness / sync-stamp
     // writes stay invisible; this explicit now() keeps their
     // Update* apis bumping updated_at like every other update. The
@@ -703,7 +703,7 @@ pub async fn archive_or_purge<T>(
 }
 
 /// Bind an inline credential envelope's four `credential_*`
-/// columns on an insert (secret providers / encryption keys).
+/// columns on an insert (providers / encryption keys).
 pub fn set_credential_envelope(
   insert: &mut InsertBuilder,
   credential: EncryptedData,

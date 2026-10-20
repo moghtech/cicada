@@ -22,34 +22,26 @@ use cicada_client::{
   api::{
     read::{
       GetEnvironmentEnvFile, GetEnvironmentSecrets,
-      GetEnvironmentsFingerprint, GetFilesystemProvider, GetNode,
-      UnwrapKey, WrapKey,
+      GetEnvironmentsFingerprint, GetNode, GetProvider, UnwrapKey,
+      WrapKey,
     },
     write::{
       CreateEncryptionKey, CreateFilesystem, CreateNode,
       CreateSecretMapping, DeleteEncryptionKey, DeleteNode,
-      RefreshFilesystem, RestoreEncryptionKey, TestKeyProvider,
-      TestSecretMapping, TestSecretProvider,
-      UpdateEnvironmentEnvFile, UpdateFilesystem, UpdateNode,
-      UpdateNodeData,
+      RefreshFilesystem, RestoreEncryptionKey, TestProvider,
+      TestSecretMapping, UpdateEnvironmentEnvFile, UpdateFilesystem,
+      UpdateNode, UpdateNodeData,
     },
   },
   entities::{
     InterpolationMode,
     encryption_key::{EncryptionKeyId, EncryptionKeyKind},
     filesystem::{FilesystemId, FilesystemRecord},
-    filesystem_provider::{
-      FilesystemProviderId, FilesystemProviderKind,
-      FilesystemProviderRecord,
-    },
-    key_provider::{KeyProviderId, KeyProviderKind},
     log::LogTargetKind,
     node::{NodeEntity, NodeListItem},
     policy::PolicyId,
+    provider::{ProviderId, ProviderKind, ProviderRecord},
     secret_mapping::SecretMappingMode,
-    secret_provider::{
-      SecretProviderId, SecretProviderKind, SecretProviderRecord,
-    },
   },
 };
 use mogh_error::StatusCode;
@@ -62,9 +54,9 @@ use crate::{
   clients::{KeyCredential, ProviderCredential},
   db::{
     query::{
-      filesystem::SourceChange, filesystem_provider as fp,
-      filesystem_source as fs_source, key_provider as kprov,
-      secret_mapping as sm, secret_provider as sp,
+      filesystem::SourceChange, filesystem_source as fs_source,
+      provider as fp, provider as kprov, provider as sp,
+      secret_mapping as sm,
     },
     sql::{id_uuid, new_id},
   },
@@ -171,7 +163,7 @@ async fn secret_provider(
   credential_id: Option<&str>,
   credential: Credential<'_>,
   key: &EncryptionKeyId,
-) -> SecretProviderRecord {
+) -> ProviderRecord {
   cached_secret_provider(
     name,
     endpoint,
@@ -191,7 +183,7 @@ async fn cached_secret_provider(
   credential: Credential<'_>,
   key: &EncryptionKeyId,
   cache_ttl_secs: i64,
-) -> SecretProviderRecord {
+) -> ProviderRecord {
   let id = new_id();
   let (token_path, encryption_key, credential) = match credential {
     Credential::Inline(credential) => (
@@ -200,8 +192,8 @@ async fn cached_secret_provider(
       Some(
         crate::encryption::encrypt_data(
           &key.0,
-          credential.as_bytes(),
-          &SecretProviderId::from_u128(id.as_u128()).0,
+          &inline_token(credential),
+          &ProviderId::from_u128(id.as_u128()).0,
         )
         .await
         .unwrap(),
@@ -209,10 +201,14 @@ async fn cached_secret_provider(
     ),
     Credential::File(path) => (Some(String::from(path)), None, None),
   };
-  sp::create_secret_provider(sp::CreateSecretProviderQuery {
+  sp::create_provider(sp::CreateProviderQuery {
+    kms_id: None,
+    certificate_path: None,
+    certificate_key_path: None,
+    poll_interval_secs: 300,
     id,
     name: String::from(name),
-    kind: SecretProviderKind::Cicada,
+    kind: ProviderKind::Cicada,
     endpoint: String::from(endpoint),
     auth_endpoint: None,
     credential_id: credential_id.map(String::from),
@@ -242,7 +238,7 @@ async fn filesystem_provider(
   credential_id: Option<&str>,
   credential: Credential<'_>,
   key: &EncryptionKeyId,
-) -> FilesystemProviderRecord {
+) -> ProviderRecord {
   let id = new_id();
   let (token_path, encryption_key, credential) = match credential {
     Credential::Inline(credential) => (
@@ -251,8 +247,8 @@ async fn filesystem_provider(
       Some(
         crate::encryption::encrypt_data(
           &key.0,
-          credential.as_bytes(),
-          &FilesystemProviderId::from_u128(id.as_u128()).0,
+          &inline_token(credential),
+          &ProviderId::from_u128(id.as_u128()).0,
         )
         .await
         .unwrap(),
@@ -260,11 +256,23 @@ async fn filesystem_provider(
     ),
     Credential::File(path) => (Some(String::from(path)), None, None),
   };
-  fp::create_filesystem_provider(fp::CreateFilesystemProviderQuery {
+  fp::create_provider(fp::CreateProviderQuery {
+    auth_endpoint: None,
+    kms_id: None,
+    namespace: None,
+    kv_mount: None,
+    auth_mount: None,
+    role: None,
+    federation_idp: None,
+    federation_protocol: None,
+    project_id: None,
+    certificate_path: None,
+    certificate_key_path: None,
+    cache_ttl_secs: 120,
     credential_id: credential_id.map(String::from),
     id,
     name: String::from(name),
-    kind: FilesystemProviderKind::Cicada,
+    kind: ProviderKind::Cicada,
     endpoint: String::from(endpoint),
     poll_interval_secs: 0,
     token_path,
@@ -281,7 +289,7 @@ async fn filesystem_provider(
 async fn mapping_row(
   name: &str,
   environment: &EnvironmentId,
-  provider: &SecretProviderId,
+  provider: &ProviderId,
   path: &str,
 ) {
   sm::create_secret_mapping(sm::CreateSecretMappingQuery {
@@ -535,7 +543,7 @@ fn update_fs(id: &FilesystemId) -> UpdateFilesystem {
 
 fn sourced(
   name: &str,
-  provider: &FilesystemProviderId,
+  provider: &ProviderId,
   repo: &str,
   key: &EncryptionKeyId,
 ) -> CreateFilesystem {
@@ -786,7 +794,7 @@ pub(super) async fn cicada_remote_suite() {
   })
   .await
   .unwrap();
-  let error = TestSecretProvider {
+  let error = TestProvider {
     id: fixtures.api.clone(),
   }
   .resolve(&admin)
@@ -1049,7 +1057,7 @@ async fn remote_kms(
 
   // ==== a Cicada key provider, api key mode ====
   let kp_id = new_id();
-  let kp_ref = KeyProviderId::from_u128(kp_id.as_u128());
+  let kp_ref = ProviderId::from_u128(kp_id.as_u128());
   let credential = crate::encryption::encrypt_data(
     &bootstrap.0,
     &serde_json::to_vec(&KeyCredential {
@@ -1061,10 +1069,12 @@ async fn remote_kms(
   )
   .await
   .unwrap();
-  kprov::create_key_provider(kprov::CreateKeyProviderQuery {
+  kprov::create_provider(kprov::CreateProviderQuery {
+    cache_ttl_secs: 120,
+    poll_interval_secs: 300,
     id: kp_id,
     name: String::from("crs-kms-provider"),
-    kind: KeyProviderKind::Cicada,
+    kind: ProviderKind::Cicada,
     endpoint: String::from(endpoint),
     auth_endpoint: None,
     kms_id: None,
@@ -1087,7 +1097,7 @@ async fn remote_kms(
   .unwrap();
   // The probe refuses this Core's own endpoint (which is also why
   // the row went through the query layer).
-  let refused = TestKeyProvider { id: kp_ref.clone() }
+  let refused = TestProvider { id: kp_ref.clone() }
     .resolve(admin)
     .await
     .expect_err("the endpoint is this Core");
@@ -1203,7 +1213,7 @@ async fn remote_kms(
 /// What the later cases reuse of [remote_secrets]: the api key
 /// mode provider, and the remote environment it maps.
 struct RemoteSecrets {
-  api: SecretProviderId,
+  api: ProviderId,
   remote_prod: EnvironmentId,
 }
 
@@ -1648,13 +1658,13 @@ async fn remote_filesystems(
   // The remote api key is provider config: redacted for non-admins,
   // like the endpoint.
   let member = user_client("crs-member", false, Vec::new()).await;
-  let redacted = GetFilesystemProvider { id: api.id.clone() }
+  let redacted = GetProvider { id: api.id.clone() }
     .resolve(&read_args(member))
     .await
     .unwrap();
   assert!(redacted.credential_id.is_none());
   assert!(redacted.endpoint.is_empty());
-  let full = GetFilesystemProvider { id: api.id.clone() }
+  let full = GetProvider { id: api.id.clone() }
     .resolve(&read_args(admin_client.clone()))
     .await
     .unwrap();
@@ -1780,7 +1790,7 @@ async fn remote_filesystems(
     }
     .resolve(admin)
     .await,
-    "sourced from filesystem provider",
+    "sourced from provider",
   );
   bad_request(
     UpdateNodeData {
@@ -1794,7 +1804,7 @@ async fn remote_filesystems(
     }
     .resolve(admin)
     .await,
-    "sourced from filesystem provider",
+    "sourced from provider",
   );
   bad_request(
     UpdateNode {
@@ -2069,22 +2079,32 @@ async fn remote_filesystems(
       admin,
     )
     .await,
-    "'git_ref' only applies to git filesystem providers",
+    "'git_ref' only applies to filesystems sourced from a Git provider",
   );
-  let git = fp::create_filesystem_provider(
-    fp::CreateFilesystemProviderQuery {
-      credential_id: None,
-      id: new_id(),
-      name: String::from("crs-fp-git"),
-      kind: FilesystemProviderKind::Git,
-      endpoint: String::from("https://git.crs.invalid"),
-      poll_interval_secs: 0,
-      token_path: None,
-      encryption_key: None,
-      credential: None,
-      jwt_path: None,
-    },
-  )
+  let git = fp::create_provider(fp::CreateProviderQuery {
+    auth_endpoint: None,
+    kms_id: None,
+    namespace: None,
+    kv_mount: None,
+    auth_mount: None,
+    role: None,
+    federation_idp: None,
+    federation_protocol: None,
+    project_id: None,
+    certificate_path: None,
+    certificate_key_path: None,
+    cache_ttl_secs: 120,
+    credential_id: None,
+    id: new_id(),
+    name: String::from("crs-fp-git"),
+    kind: ProviderKind::Git,
+    endpoint: String::from("https://git.crs.invalid"),
+    poll_interval_secs: 0,
+    token_path: None,
+    encryption_key: None,
+    credential: None,
+    jwt_path: None,
+  })
   .await
   .unwrap();
   bad_request(

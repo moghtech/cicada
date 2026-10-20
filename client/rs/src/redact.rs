@@ -198,37 +198,20 @@ mod tests {
       "UnwrapKeyResponse",
       json!({ "plaintext": SECRET }),
     );
-    for (name, kind) in [
-      ("CreateSecretProvider", "Vault"),
-      ("CreateKeyProvider", "Vault"),
-      ("CreateFilesystemProvider", "Git"),
-    ] {
-      let json = json!({
-        "name": "n", "kind": kind, "endpoint": "https://e",
-        "credential": SECRET,
-      });
-      match name {
-        "CreateSecretProvider" => {
-          assert_redacted::<CreateSecretProvider>(name, json)
-        }
-        "CreateKeyProvider" => {
-          assert_redacted::<CreateKeyProvider>(name, json)
-        }
-        _ => assert_redacted::<CreateFilesystemProvider>(name, json),
-      }
-    }
-    let update = json!({ "id": "p", "credential": SECRET });
-    assert_redacted::<UpdateSecretProvider>(
-      "UpdateSecretProvider",
-      update.clone(),
+    assert_redacted::<CreateProvider>(
+      "CreateProvider",
+      json!({
+        "name": "n", "kind": "OvhKms", "endpoint": "https://e",
+        "credential": SECRET, "certificate": SECRET,
+        "certificate_key": SECRET,
+      }),
     );
-    assert_redacted::<UpdateKeyProvider>(
-      "UpdateKeyProvider",
-      update.clone(),
-    );
-    assert_redacted::<UpdateFilesystemProvider>(
-      "UpdateFilesystemProvider",
-      update,
+    assert_redacted::<UpdateProvider>(
+      "UpdateProvider",
+      json!({
+        "id": "p", "credential": SECRET, "certificate": SECRET,
+        "certificate_key": SECRET,
+      }),
     );
     assert_redacted::<CreateSecret>(
       "CreateSecret",

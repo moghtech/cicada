@@ -7,9 +7,7 @@ use cicada_client::{
     encryption_key::{
       EncryptionKeyId, EncryptionKeyKind, EncryptionKeyRecord,
     },
-    key_provider::{
-      KeyProviderId, KeyProviderKind, KeyProviderRecord,
-    },
+    provider::{ProviderId, ProviderKind, ProviderRecord},
   },
 };
 use mogh_encryption::{Key, Zeroizing};
@@ -26,15 +24,12 @@ use crate::{
   encryption::{
     adopt_existing_key, convert_encryption_key,
     encryption_key_entities, encryption_key_entity, encryption_keys,
-    into_plain, is_not_initialized,
-    key_provider::{
-      ensure_bootstrap_key, resolve_provider_credential,
-    },
-    new_verification, read_key_file, read_or_create_key_file,
-    resolve_key_path, rotate_app_secrets_onto_key,
-    usable_encryption_key,
+    into_plain, is_not_initialized, new_verification, read_key_file,
+    read_or_create_key_file, resolve_key_path,
+    rotate_app_secrets_onto_key, usable_encryption_key,
   },
   names::validate_plain_name,
+  providers::{ensure_bootstrap_key, resolve_key_credential},
 };
 
 /// The app key guards the app secrets (users' TOTP secrets, login
@@ -89,7 +84,7 @@ pub(super) fn super_admin_for_kms(
 }
 
 /// A super admin's (403 for any other admin): moving an External
-/// key onto another key provider. Every load of the key goes
+/// key onto another provider. Every load of the key goes
 /// through its provider, which is handed the key's location on the
 /// KMS (a Cicada provider: the wrapped key blob), so a plain admin
 /// moving it onto a provider they point at their own server could
@@ -164,13 +159,13 @@ async fn move_app_secrets_onto(
   Ok(())
 }
 
-/// The active key provider an External key is created on: exactly
+/// The active provider an External key is created on: exactly
 /// External keys carry one (400 otherwise), and it must exist and
 /// be active. Its kind decides which KMS the key lives in.
 async fn external_key_provider(
   kind: EncryptionKeyKind,
-  provider: Option<KeyProviderId>,
-) -> mogh_error::Result<Option<KeyProviderRecord>> {
+  provider: Option<ProviderId>,
+) -> mogh_error::Result<Option<ProviderRecord>> {
   if !kind.is_external() {
     if provider.is_some() {
       return Err(
@@ -182,7 +177,7 @@ async fn external_key_provider(
   }
   let id = provider
     .context(
-      "External kind requires 'provider': the key provider holding the KMS connection and credential the key lives on",
+      "External kind requires 'provider': the provider holding the KMS connection and credential the key lives on",
     )
     .status_code(StatusCode::BAD_REQUEST)?;
   provider_rules::active_provider(&id.0, "creating keys on it")
@@ -232,7 +227,7 @@ const NO_PROVIDED_KEY_OKMS: &str = "OvhKms keys are generated inside the KMS and
 /// encoding, and the location kept in the row's `key` column.
 #[allow(clippy::too_many_arguments)]
 async fn create_external_key(
-  provider: &KeyProviderRecord,
+  provider: &ProviderRecord,
   name: &str,
   path: Option<String>,
   key_id: Option<&str>,
@@ -241,10 +236,16 @@ async fn create_external_key(
   encoded_key: Zeroizing<String>,
   super_admin: bool,
 ) -> mogh_error::Result<(Key, Zeroizing<String>, String)> {
-  use KeyProviderKind::*;
+  use ProviderKind::*;
   // The request is vetted before the provider's credential (and
   // the bootstrap key wrapping it) is touched.
   let location = match provider.kind {
+    Git => {
+      return Err(
+        anyhow!("Git providers serve no encryption keys")
+          .status_code(StatusCode::BAD_REQUEST),
+      );
+    }
     OvhKms => {
       if provided {
         return Err(
@@ -283,11 +284,17 @@ async fn create_external_key(
       .status_code(StatusCode::BAD_REQUEST),
     );
   }
-  let credential = resolve_provider_credential(provider).await?;
+  let credential = resolve_key_credential(provider).await?;
   let adopt = |what: &str, existing: &str, key: &Key| {
     adopt_existing_key(what, existing, provided.then_some(key))
   };
   Ok(match provider.kind {
+    Git => {
+      return Err(
+        anyhow!("Git providers serve no encryption keys")
+          .status_code(StatusCode::BAD_REQUEST),
+      );
+    }
     OvhKms => {
       let okms = crate::clients::okms::Okms::from_provider(
         provider,
@@ -307,8 +314,9 @@ async fn create_external_key(
     }
     Barbican => {
       let barbican =
-        crate::clients::barbican::Barbican::from_key_provider(
-          provider, credential,
+        crate::clients::barbican::Barbican::from_provider(
+          provider,
+          crate::clients::provider_token(provider, credential)?,
         )
         .status_code(StatusCode::BAD_REQUEST)?;
       let secret_ref = barbican
@@ -324,7 +332,7 @@ async fn create_external_key(
           &provider.id.0,
           &provider.endpoint,
           provider.credential_id.as_deref(),
-          crate::clients::key_provider_token(provider, credential)?,
+          crate::clients::provider_token(provider, credential)?,
         )
         .status_code(StatusCode::BAD_REQUEST)?;
       // What is wrapped is the base64url-encoded key text, so a
@@ -339,8 +347,10 @@ async fn create_external_key(
     Vault => {
       use crate::clients::vault::KeyLocation;
       let location = location.context("unreachable")?;
-      let vault = crate::clients::vault::Vault::from_key_provider(
-        provider, &location, credential,
+      let vault = crate::clients::vault::Vault::from_provider(
+        provider,
+        &location,
+        crate::clients::provider_token(provider, credential)?,
       )
       .status_code(StatusCode::BAD_REQUEST)?;
       let kv_location = vault.kv_location();
@@ -466,12 +476,12 @@ impl Resolve<WriteArgs> for CreateEncryptionKey {
     if key_id.is_some()
       && !matches!(
         provider.as_ref().map(|provider| provider.kind),
-        Some(KeyProviderKind::OvhKms | KeyProviderKind::Cicada)
+        Some(ProviderKind::OvhKms | ProviderKind::Cicada)
       )
     {
       return Err(
         anyhow!(
-          "'key_id' only applies to External keys on an 'OvhKms' or 'Cicada' kind key provider"
+          "'key_id' only applies to External keys on an 'OvhKms' or 'Cicada' kind provider"
         )
         .status_code(StatusCode::BAD_REQUEST),
       );
@@ -486,7 +496,7 @@ impl Resolve<WriteArgs> for CreateEncryptionKey {
       EncryptionKeyKind::Disk => true,
       EncryptionKeyKind::External => matches!(
         provider.as_ref().map(|provider| provider.kind),
-        Some(KeyProviderKind::Vault)
+        Some(ProviderKind::Vault)
       ),
       EncryptionKeyKind::Memory | EncryptionKeyKind::Database => {
         false
@@ -850,8 +860,8 @@ impl Resolve<WriteArgs> for UpdateEncryptionKey {
         // super admin's, checked again on the locked row below.
         super_admin_for_provider_move(client)?;
         tokio::try_join!(
-          query::key_provider::get_key_provider(&current.0),
-          provider_rules::active_provider::<KeyProviderRecord>(
+          query::provider::get_provider(&current.0),
+          provider_rules::active_provider::<ProviderRecord>(
             &target.0,
             "moving keys onto it",
           )
@@ -863,7 +873,7 @@ impl Resolve<WriteArgs> for UpdateEncryptionKey {
       {
         return Err(
           anyhow!(
-            "Key provider '{}' has kind '{}'; the key lives on the '{}' kind provider '{}' and can only move to another '{}' provider",
+            "Provider '{}' has kind '{}'; the key lives on the '{}' kind provider '{}' and can only move to another '{}' provider",
             target.name,
             target.kind,
             current.kind,
@@ -1072,7 +1082,7 @@ impl Resolve<WriteArgs> for RotateEncryptionKey {
       );
     }
     // Moving the app key (and so the app flag), a login provider's
-    // client secret, or the credential of a key provider the app
+    // client secret, or the credential of a provider the app
     // secrets load through is a super admin's: a fast 403 before
     // anything moves. Read outside any lock, so the rotation checks
     // again at the write: a plain admin's never moves a client
@@ -1102,30 +1112,30 @@ impl Resolve<WriteArgs> for RotateEncryptionKey {
     usable_encryption_key(&self.from.0).await?;
     usable_encryption_key(&self.to.0).await?;
 
-    // Inline credentials of key providers bootstrapped by `from`
+    // Inline credentials of providers bootstrapped by `from`
     // move onto `to`, which must not load through any of them (the
     // move would close a loop); check before any rows move, since
     // the rotation continues past a refused row.
     let dependent_providers =
-      query::key_provider::list_key_providers_by_encryption_key(
-        &self.from,
-      )
-      .await?;
+      query::provider::list_providers_by_encryption_key(&self.from)
+        .await?;
     if !dependent_providers.is_empty() {
       let provider_ids = dependent_providers
         .iter()
         .map(|provider| provider.id.clone())
         .collect::<Vec<_>>();
       // Keeping the status: the refusal is a 400.
-      ensure_bootstrap_key(&to_key, &provider_ids).await.map_err(|e| {
-        e.error
-          .context(format!(
-            "Key '{}' bootstraps the credentials of {} key provider(s)",
-            self.from.0,
-            dependent_providers.len()
-          ))
-          .status_code(e.status)
-      })?;
+      ensure_bootstrap_key(&to_key, &provider_ids).await.map_err(
+        |e| {
+          e.error
+            .context(format!(
+              "Key '{}' bootstraps the credentials of {} provider(s)",
+              self.from.0,
+              dependent_providers.len()
+            ))
+            .status_code(e.status)
+        },
+      )?;
     }
 
     // Every app secret follows the app key: rotating off it moves
@@ -1186,9 +1196,7 @@ impl Resolve<WriteArgs> for RotateEncryptionKey {
       nodes: moved.nodes,
       secrets: moved.secrets,
       checkpoints: moved.checkpoints,
-      secret_providers: moved.secret_providers,
-      filesystem_providers: moved.filesystem_providers,
-      key_providers: moved.key_providers,
+      providers: moved.providers,
       // Never re-pointed: a login provider only references a key
       // while its client secret rests under it, a user while its
       // TOTP secret does (both app secrets, moved with the app
@@ -1325,12 +1333,11 @@ async fn ensure_key_provider_active(
 ) -> mogh_error::Result<()> {
   let key = query::encryption_key::get_encryption_key(&id.0).await?;
   if let Some(provider) = &key.provider {
-    let provider =
-      query::key_provider::get_key_provider(&provider.0).await?;
+    let provider = query::provider::get_provider(&provider.0).await?;
     if provider.archived.is_some() {
       return Err(
         anyhow!(
-          "Key provider '{}' is archived. Restore it before restoring the key.",
+          "Provider '{}' is archived. Restore it before restoring the key.",
           provider.name
         )
         .status_code(StatusCode::BAD_REQUEST),

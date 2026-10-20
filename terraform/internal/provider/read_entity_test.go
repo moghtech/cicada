@@ -20,9 +20,7 @@ var (
 	_ archivable = (*client.Node)(nil)
 	_ archivable = (*client.Secret)(nil)
 	_ archivable = (*client.EncryptionKey)(nil)
-	_ archivable = (*client.KeyProvider)(nil)
-	_ archivable = (*client.SecretProvider)(nil)
-	_ archivable = (*client.FilesystemProvider)(nil)
+	_ archivable = (*client.Provider)(nil)
 	_ archivable = (*client.Environment)(nil)
 )
 
@@ -75,9 +73,7 @@ func TestReadEntityArchived(t *testing.T) {
 	checkReadEntity[client.Node](t)
 	checkReadEntity[client.Secret](t)
 	checkReadEntity[client.EncryptionKey](t)
-	checkReadEntity[client.KeyProvider](t)
-	checkReadEntity[client.SecretProvider](t)
-	checkReadEntity[client.FilesystemProvider](t)
+	checkReadEntity[client.Provider](t)
 	checkReadEntity[client.Environment](t)
 }
 

@@ -96,7 +96,6 @@ function ResourceTiles({
         <>
           <Detail value={counts?.secrets} label="secrets" />
           <Detail value={counts?.secret_mappings} label="mappings" />
-          <Detail value={counts?.secret_providers} label="secret providers" />
         </>
       ),
     },
@@ -105,22 +104,21 @@ function ResourceTiles({
       icon: ICONS.Filesystem,
       path: "/filesystems",
       value: counts?.filesystems,
-      details: (
-        <>
-          <Detail value={counts?.files} label="files" />
-          <Detail
-            value={counts?.filesystem_providers}
-            label="filesystem providers"
-          />
-        </>
-      ),
+      details: <Detail value={counts?.files} label="files" />,
     },
     {
       title: "Encryption keys",
       icon: ICONS.EncryptionKey,
       path: "/encryption-keys",
       value: counts?.encryption_keys,
-      details: <Detail value={counts?.key_providers} label="key providers" />,
+      details: null,
+    },
+    {
+      title: "Providers",
+      icon: ICONS.Provider,
+      path: "/providers",
+      value: counts?.providers,
+      details: null,
     },
     isAdmin && {
       title: "Users",

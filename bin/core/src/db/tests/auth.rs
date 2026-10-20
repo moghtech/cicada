@@ -394,21 +394,15 @@ pub(super) async fn auth_client_suite() {
   {
     use cicada_client::{
       api::write::{
-        DeletePolicy, RefreshFilesystem, RefreshFilesystemProvider,
-        RotateEncryptionKey, RotateFilesystemProviderEnvelopeKey,
-        RotateKeyProviderEnvelopeKey,
-        RotateSecretProviderEnvelopeKey, TestFilesystemProvider,
-        TestKeyProvider, TestSecretMapping, TestSecretProvider,
-        UpdateFilesystemProviderEncryptionKey,
-        UpdateKeyProviderEncryptionKey, UpdateOnboardingKey,
-        UpdateSecretProviderEncryptionKey,
+        DeletePolicy, RefreshFilesystem, RefreshProvider,
+        RotateEncryptionKey, RotateProviderEnvelopeKey, TestProvider,
+        TestRepository, TestSecretMapping, UpdateOnboardingKey,
+        UpdateProviderEncryptionKey,
       },
       entities::{
         encryption_key::EncryptionKeyId, filesystem::FilesystemId,
-        filesystem_provider::FilesystemProviderId,
-        key_provider::KeyProviderId, onboarding_key::OnboardingKeyId,
-        policy::PolicyId, secret_mapping::SecretMappingId,
-        secret_provider::SecretProviderId,
+        onboarding_key::OnboardingKeyId, policy::PolicyId,
+        provider::ProviderId, secret_mapping::SecretMappingId,
       },
     };
     use mogh_resolver::Resolve as _;
@@ -441,52 +435,50 @@ pub(super) async fn auth_client_suite() {
         from: key(),
         to: EncryptionKeyId::from_u128(2),
       }),
-      WriteRequest::UpdateSecretProviderEncryptionKey(
-        UpdateSecretProviderEncryptionKey {
-          id: SecretProviderId::from_u128(1),
+      WriteRequest::UpdateProviderEncryptionKey(
+        UpdateProviderEncryptionKey {
+          id: ProviderId::from_u128(1),
           encryption_key: key(),
         },
       ),
-      WriteRequest::RotateSecretProviderEnvelopeKey(
-        RotateSecretProviderEnvelopeKey {
-          id: SecretProviderId::from_u128(1),
+      WriteRequest::RotateProviderEnvelopeKey(
+        RotateProviderEnvelopeKey {
+          id: ProviderId::from_u128(1),
         },
       ),
-      WriteRequest::TestSecretProvider(TestSecretProvider {
-        id: SecretProviderId::from_u128(1),
+      WriteRequest::TestProvider(TestProvider {
+        id: ProviderId::from_u128(1),
       }),
-      WriteRequest::UpdateKeyProviderEncryptionKey(
-        UpdateKeyProviderEncryptionKey {
-          id: KeyProviderId::from_u128(1),
+      WriteRequest::UpdateProviderEncryptionKey(
+        UpdateProviderEncryptionKey {
+          id: ProviderId::from_u128(1),
           encryption_key: key(),
         },
       ),
-      WriteRequest::RotateKeyProviderEnvelopeKey(
-        RotateKeyProviderEnvelopeKey {
-          id: KeyProviderId::from_u128(1),
+      WriteRequest::RotateProviderEnvelopeKey(
+        RotateProviderEnvelopeKey {
+          id: ProviderId::from_u128(1),
         },
       ),
-      WriteRequest::TestKeyProvider(TestKeyProvider {
-        id: KeyProviderId::from_u128(1),
+      WriteRequest::TestProvider(TestProvider {
+        id: ProviderId::from_u128(1),
       }),
-      WriteRequest::UpdateFilesystemProviderEncryptionKey(
-        UpdateFilesystemProviderEncryptionKey {
-          id: FilesystemProviderId::from_u128(1),
+      WriteRequest::UpdateProviderEncryptionKey(
+        UpdateProviderEncryptionKey {
+          id: ProviderId::from_u128(1),
           encryption_key: key(),
         },
       ),
-      WriteRequest::RotateFilesystemProviderEnvelopeKey(
-        RotateFilesystemProviderEnvelopeKey {
-          id: FilesystemProviderId::from_u128(1),
+      WriteRequest::RotateProviderEnvelopeKey(
+        RotateProviderEnvelopeKey {
+          id: ProviderId::from_u128(1),
         },
       ),
-      WriteRequest::RefreshFilesystemProvider(
-        RefreshFilesystemProvider {
-          id: FilesystemProviderId::from_u128(1),
-        },
-      ),
-      WriteRequest::TestFilesystemProvider(TestFilesystemProvider {
-        id: FilesystemProviderId::from_u128(1),
+      WriteRequest::RefreshProvider(RefreshProvider {
+        id: ProviderId::from_u128(1),
+      }),
+      WriteRequest::TestRepository(TestRepository {
+        provider: ProviderId::from_u128(1),
         repo: String::from("org/repo"),
       }),
       WriteRequest::RefreshFilesystem(RefreshFilesystem {
@@ -739,18 +731,14 @@ pub(super) async fn auth_client_suite() {
 pub(super) async fn metadata_read_suite() {
   use cicada_client::{
     api::read::{
-      GetEncryptionKey, GetEnvironment, GetFilesystemProvider,
-      GetKeyProvider, GetSecretInfo, GetSecretMapping,
-      GetSecretProvider, GetUsername, ListEncryptionKeys,
-      ListEnvironments, ListFilesystemProviders, ListGroups,
-      ListKeyProviders, ListSecretMappings, ListSecretProviders,
-      ListSecrets,
+      GetEncryptionKey, GetEnvironment, GetProvider, GetSecretInfo,
+      GetSecretMapping, GetUsername, ListEncryptionKeys,
+      ListEnvironments, ListGroups, ListProviders,
+      ListSecretMappings, ListSecrets,
     },
     entities::{
-      encryption_key::EncryptionKeyKind,
-      key_provider::KeyProviderKind,
+      encryption_key::EncryptionKeyKind, provider::ProviderKind,
       secret_mapping::SecretMappingMode,
-      secret_provider::SecretProviderKind,
     },
   };
   use mogh_error::StatusCode;
@@ -802,17 +790,21 @@ pub(super) async fn metadata_read_suite() {
 
   // ==== fixtures ====
 
-  let sp = query::secret_provider::create_secret_provider(
-    query::secret_provider::CreateSecretProviderQuery {
+  let sp = query::provider::create_provider(
+    query::provider::CreateProviderQuery {
+      kms_id: None,
+      certificate_path: None,
+      certificate_key_path: None,
+      poll_interval_secs: 300,
       id: crate::db::sql::new_id(),
       name: String::from("meta-sp"),
-      kind: SecretProviderKind::Vault,
-      endpoint: String::from("https://vault.example.com:8200"),
+      kind: ProviderKind::Barbican,
+      endpoint: String::from("https://keymanager.example.com:9311"),
       auth_endpoint: Some(String::from(
         "https://keystone.example.com:5000",
       )),
-      credential_id: Some(String::from("meta-approle-role")),
-      token_path: Some(String::from("/run/secrets/vault-token")),
+      credential_id: Some(String::from("meta-app-cred-id")),
+      token_path: Some(String::from("/run/secrets/keystone")),
       encryption_key: None,
       credential: None,
       cache_ttl_secs: 120,
@@ -829,10 +821,12 @@ pub(super) async fn metadata_read_suite() {
   .await
   .unwrap();
 
-  let mut kp_query = query::key_provider::CreateKeyProviderQuery {
+  let mut kp_query = query::provider::CreateProviderQuery {
+    cache_ttl_secs: 120,
+    poll_interval_secs: 300,
     id: crate::db::sql::new_id(),
     name: String::from("meta-kp"),
-    kind: KeyProviderKind::OvhKms,
+    kind: ProviderKind::OvhKms,
     endpoint: String::from("https://eu-west-rbx.okms.ovh.net"),
     auth_endpoint: Some(String::from(
       "https://auth.example.com:5000",
@@ -854,9 +848,7 @@ pub(super) async fn metadata_read_suite() {
     jwt_path: None,
   };
   kp_query.kms_id = Some(String::from("meta-kms-uuid"));
-  let kp = query::key_provider::create_key_provider(kp_query)
-    .await
-    .unwrap();
+  let kp = query::provider::create_provider(kp_query).await.unwrap();
 
   let key = query::encryption_key::create_encryption_key(
     query::encryption_key::CreateEncryptionKeyQuery {
@@ -878,13 +870,24 @@ pub(super) async fn metadata_read_suite() {
   .await
   .unwrap();
 
-  let fp = query::filesystem_provider::create_filesystem_provider(
-    query::filesystem_provider::CreateFilesystemProviderQuery {
+  let fp = query::provider::create_provider(
+    query::provider::CreateProviderQuery {
+      auth_endpoint: None,
+      kms_id: None,
+      namespace: None,
+      kv_mount: None,
+      auth_mount: None,
+      role: None,
+      federation_idp: None,
+      federation_protocol: None,
+      project_id: None,
+      certificate_path: None,
+      certificate_key_path: None,
+      cache_ttl_secs: 120,
       credential_id: None,
       id: crate::db::sql::new_id(),
       name: String::from("meta-fp"),
-      kind:
-        cicada_client::entities::filesystem_provider::FilesystemProviderKind::Git,
+      kind: cicada_client::entities::provider::ProviderKind::Git,
       endpoint: String::from("https://github.com"),
       poll_interval_secs: 300,
       token_path: Some(String::from("/run/secrets/git-token")),
@@ -952,7 +955,9 @@ pub(super) async fn metadata_read_suite() {
     let err = list_keys().resolve(&args(client)).await.err().unwrap();
     assert_eq!(err.status, StatusCode::FORBIDDEN);
   }
-  let err = ListSecretProviders {
+  let err = ListProviders {
+    kind: None,
+    serves: None,
     terms: Vec::new(),
     limit: None,
     page: None,
@@ -964,7 +969,9 @@ pub(super) async fn metadata_read_suite() {
   .err()
   .unwrap();
   assert_eq!(err.status, StatusCode::FORBIDDEN);
-  let err = ListKeyProviders {
+  let err = ListProviders {
+    kind: None,
+    serves: None,
     terms: Vec::new(),
     limit: None,
     page: None,
@@ -990,7 +997,9 @@ pub(super) async fn metadata_read_suite() {
   .err()
   .unwrap();
   assert_eq!(err.status, StatusCode::FORBIDDEN);
-  let err = ListFilesystemProviders {
+  let err = ListProviders {
+    kind: None,
+    serves: None,
     terms: Vec::new(),
     limit: None,
     page: None,
@@ -1002,13 +1011,13 @@ pub(super) async fn metadata_read_suite() {
   .err()
   .unwrap();
   assert_eq!(err.status, StatusCode::FORBIDDEN);
-  let err = GetSecretProvider { id: sp.id.clone() }
+  let err = GetProvider { id: sp.id.clone() }
     .resolve(&args(&device))
     .await
     .err()
     .unwrap();
   assert_eq!(err.status, StatusCode::FORBIDDEN);
-  let err = GetKeyProvider { id: kp.id.clone() }
+  let err = GetProvider { id: kp.id.clone() }
     .resolve(&args(&device))
     .await
     .err()
@@ -1046,18 +1055,18 @@ pub(super) async fn metadata_read_suite() {
 
   // ==== non-admin users: identity kept, config redacted ====
 
-  let fetched = GetSecretProvider { id: sp.id.clone() }
+  let fetched = GetProvider { id: sp.id.clone() }
     .resolve(&args(&user))
     .await
     .unwrap();
   assert_eq!(fetched.name, "meta-sp");
-  assert_eq!(fetched.kind, SecretProviderKind::Vault);
+  assert_eq!(fetched.kind, ProviderKind::Barbican);
   assert!(fetched.endpoint.is_empty());
   assert_eq!(fetched.auth_endpoint, None);
   assert_eq!(fetched.credential_id, None);
   assert_eq!(fetched.token_path, None);
 
-  let fetched = GetKeyProvider { id: kp.id.clone() }
+  let fetched = GetProvider { id: kp.id.clone() }
     .resolve(&args(&user))
     .await
     .unwrap();
@@ -1078,7 +1087,7 @@ pub(super) async fn metadata_read_suite() {
   assert_eq!(fetched.path, None);
   assert_eq!(fetched.key_id, None);
 
-  let fetched = GetFilesystemProvider { id: fp.id.clone() }
+  let fetched = GetProvider { id: fp.id.clone() }
     .resolve(&args(&user))
     .await
     .unwrap();
@@ -1087,7 +1096,9 @@ pub(super) async fn metadata_read_suite() {
   assert_eq!(fetched.token_path, None);
 
   // List rows carry the same redaction as the gets.
-  let providers = ListSecretProviders {
+  let providers = ListProviders {
+    kind: None,
+    serves: None,
     terms: Vec::new(),
     limit: Some(0),
     page: None,
@@ -1103,7 +1114,9 @@ pub(super) async fn metadata_read_suite() {
     .expect("non-admin provider list must include every provider");
   assert!(row.endpoint.is_empty());
   assert_eq!(row.token_path, None);
-  let providers = ListKeyProviders {
+  let providers = ListProviders {
+    kind: None,
+    serves: None,
     terms: Vec::new(),
     limit: Some(0),
     page: None,
@@ -1116,7 +1129,9 @@ pub(super) async fn metadata_read_suite() {
   let row = providers.iter().find(|p| p.name == "meta-kp").unwrap();
   assert!(row.endpoint.is_empty());
   assert_eq!(row.certificate_path, None);
-  let providers = ListFilesystemProviders {
+  let providers = ListProviders {
+    kind: None,
+    serves: None,
     terms: Vec::new(),
     limit: Some(0),
     page: None,
@@ -1202,14 +1217,14 @@ pub(super) async fn metadata_read_suite() {
   .await
   .unwrap();
   let row = results
-    .secret_providers
+    .providers
     .iter()
     .find(|p| p.name == "meta-sp")
     .expect("search must surface the provider for non-admins");
   assert!(row.endpoint.is_empty());
   assert_eq!(row.token_path, None);
   let row = results
-    .key_providers
+    .providers
     .iter()
     .find(|p| p.name == "meta-kp")
     .expect("search must surface the key provider for non-admins");
@@ -1221,7 +1236,7 @@ pub(super) async fn metadata_read_suite() {
     .expect("search must surface the encryption key for non-admins");
   assert_eq!(row.path, None);
   let row = results
-    .filesystem_providers
+    .providers
     .iter()
     .find(|p| p.name == "meta-fp")
     .expect("search must surface the fs provider for non-admins");
@@ -1487,14 +1502,14 @@ pub(super) async fn metadata_read_suite() {
 
   // ==== admins: everything, unredacted ====
 
-  let fetched = GetSecretProvider { id: sp.id.clone() }
+  let fetched = GetProvider { id: sp.id.clone() }
     .resolve(&args(&admin))
     .await
     .unwrap();
-  assert_eq!(fetched.endpoint, "https://vault.example.com:8200");
+  assert_eq!(fetched.endpoint, "https://keymanager.example.com:9311");
   assert_eq!(
     fetched.token_path.as_deref(),
-    Some("/run/secrets/vault-token")
+    Some("/run/secrets/keystone")
   );
   let fetched = GetEncryptionKey { id: key.id.clone() }
     .resolve(&args(&admin))

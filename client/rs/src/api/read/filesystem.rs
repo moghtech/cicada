@@ -8,7 +8,7 @@ use crate::{
     filesystem::{
       ArchivedFilesystemListItem, FilesystemRecord, FilesystemSortBy,
     },
-    filesystem_provider::FilesystemProviderId,
+    provider::ProviderId,
   },
 };
 
@@ -54,10 +54,10 @@ pub struct ListFilesystems {
   /// Default: the sort column's natural direction
   /// (see [FilesystemSortBy]).
   pub sort_desc: Option<bool>,
-  /// Only list filesystems sourced from this filesystem
-  /// provider. Default: no source filter.
+  /// Only list filesystems sourced from this provider.
+  /// Default: no source filter.
   #[serde(skip_serializing_if = "Option::is_none")]
-  pub provider: Option<FilesystemProviderId>,
+  pub provider: Option<ProviderId>,
 }
 
 impl ListFilesystems {

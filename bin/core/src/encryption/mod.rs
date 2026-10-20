@@ -13,7 +13,6 @@ mod credential;
 mod entities;
 mod envelope;
 mod first_key;
-pub mod key_provider;
 mod keys;
 mod rotation;
 

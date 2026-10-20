@@ -33,7 +33,7 @@ type secretMappingModel struct {
 	Name            types.String `tfsdk:"name"`
 	Environment     types.String `tfsdk:"environment"`
 	EnvironmentName types.String `tfsdk:"environment_name"`
-	SecretProvider  types.String `tfsdk:"secret_provider"`
+	ProviderId      types.String `tfsdk:"provider_id"`
 	Position        types.Int64  `tfsdk:"position"`
 	Mode            types.String `tfsdk:"mode"`
 	Path            types.String `tfsdk:"path"`
@@ -47,7 +47,7 @@ func (m *secretMappingModel) fromApi(sm *client.SecretMapping) {
 	m.Name = types.StringValue(sm.Name)
 	m.Environment = types.StringValue(sm.Environment)
 	m.EnvironmentName = types.StringValue(sm.EnvironmentName)
-	m.SecretProvider = types.StringValue(sm.Provider)
+	m.ProviderId = types.StringValue(sm.Provider)
 	m.Position = types.Int64Value(sm.Position)
 	m.Mode = types.StringValue(sm.Mode)
 	// m is the plan (Create / Update) or the prior state (Read) here,
@@ -93,13 +93,14 @@ func (r *secretMappingResource) Metadata(_ context.Context, req resource.Metadat
 
 func (r *secretMappingResource) Schema(_ context.Context, _ resource.SchemaRequest, res *resource.SchemaResponse) {
 	res.Schema = schema.Schema{
-		MarkdownDescription: "A Cicada secret mapping: one resolution rule on a secret provider — which " +
-			"remote location (`mode` + `path`) serves the `environment`. The provider carries " +
+		MarkdownDescription: "A Cicada secret mapping: one resolution rule on a provider serving secrets " +
+			"(`Vault`, `Barbican` or `Cicada` kind) — which remote location (`mode` + `path`) serves the " +
+			"`environment`. The provider carries " +
 			"the connection (endpoint + credential); mappings carry the instance-level config, so one " +
 			"credential serves any number of paths on the same store.\n\n" +
 			"A name interpolated with the environment resolves through its mapping chain in ascending " +
 			"`position` order whenever no local secret in the environment matches first.\n\n" +
-			"Creating the mapping, and changing its `secret_provider`, `mode` or `path`, verifies it against " +
+			"Creating the mapping, and changing its `provider_id`, `mode` or `path`, verifies it against " +
 			"the remote store (a failure changes nothing), so the store must be reachable from Cicada Core " +
 			"at apply time then; a rename or a new `environment`, `position` or `field` never contacts it. " +
 			"Everything updates in place. A destroy deletes the mapping " +
@@ -139,10 +140,11 @@ func (r *secretMappingResource) Schema(_ context.Context, _ resource.SchemaReque
 				Default:    int64default.StaticInt64(0),
 				Validators: []validator.Int64{int64validator.AtLeast(0)},
 			},
-			"secret_provider": schema.StringAttribute{
-				MarkdownDescription: "The secret provider (`secprov_...`) the mapping resolves through — " +
-					"it carries the store endpoint and credential. Changing it moves the mapping onto " +
-					"another provider in place.",
+			"provider_id": schema.StringAttribute{
+				MarkdownDescription: "The `cicada_provider` (`prov_...`) the mapping resolves through — " +
+					"it carries the store endpoint and credential, and must be of a kind serving secrets " +
+					"(`Vault`, `Barbican` or `Cicada`). Changing it moves the mapping onto another provider " +
+					"in place.",
 				Required: true,
 			},
 			"mode": schema.StringAttribute{
@@ -195,7 +197,7 @@ func (r *secretMappingResource) Create(ctx context.Context, req resource.CreateR
 	body := map[string]any{
 		"name":        plan.Name.ValueString(),
 		"environment": plan.Environment.ValueString(),
-		"provider":    plan.SecretProvider.ValueString(),
+		"provider":    plan.ProviderId.ValueString(),
 		"position":    plan.Position.ValueInt64(),
 		"mode":        optString(plan.Mode),
 		"path":        optString(plan.Path),
@@ -240,8 +242,8 @@ func (r *secretMappingResource) Update(ctx context.Context, req resource.UpdateR
 	if !plan.Environment.Equal(state.Environment) {
 		body["environment"] = plan.Environment.ValueString()
 	}
-	if !plan.SecretProvider.Equal(state.SecretProvider) {
-		body["provider"] = plan.SecretProvider.ValueString()
+	if !plan.ProviderId.Equal(state.ProviderId) {
+		body["provider"] = plan.ProviderId.ValueString()
 	}
 	if !plan.Position.Equal(state.Position) {
 		body["position"] = plan.Position.ValueInt64()
@@ -251,7 +253,7 @@ func (r *secretMappingResource) Update(ctx context.Context, req resource.UpdateR
 	}
 	if !plan.Path.Equal(state.Path) {
 		body["path"] = plan.Path.ValueString()
-	} else if !plan.SecretProvider.Equal(state.SecretProvider) && hasSurroundingSlash(plan.Path) {
+	} else if !plan.ProviderId.Equal(state.ProviderId) && hasSurroundingSlash(plan.Path) {
 		// State may hold a spelling a Cicada provider stored trimmed
 		// (see mappingPath): resend it on a move, so the new provider
 		// gets the configured path rather than the trimmed one.

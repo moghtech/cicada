@@ -3,7 +3,7 @@ import CreateDraftPopover, {
 } from "@/components/create-draft-popover";
 import ResourceSelector from "@/components/resource-selector";
 import RemoteEnvironmentsInput from "@/components/remote-environments-input";
-import { kindModule } from "@/kinds/filesystem-provider";
+import { sourceLabels } from "@/kinds/provider";
 import {
   CONTENT_MODE_DESCRIPTIONS,
   type ContentMode,
@@ -28,15 +28,15 @@ import { useRef, useState } from "react";
 import { validateFilesystemName } from "@/lib/names";
 
 /** Where the filesystem's files come from: hand-managed through
- * the API, or populated from a filesystem provider (a git
- * repository, or a filesystem on another Cicada Core), which
- * becomes the source of truth. */
+ * the API, or populated from a provider serving filesystems (a git
+ * repository, or a filesystem on another Cicada Core), which becomes
+ * the source of truth. */
 type SourceMode = "None" | "Provider";
 
 const SOURCE_MODE_DESCRIPTIONS: Record<SourceMode, string> = {
   None: "Files are created and edited through the UI / API.",
   Provider:
-    "Files sync from a filesystem provider: a git repository, or a filesystem on another Cicada Core. The tree is read-only here: it changes at the source.",
+    "Files sync from a provider: a git repository, or a filesystem on another Cicada Core. The tree is read-only here: it changes at the source.",
 };
 
 const EMPTY_DRAFT = {
@@ -111,15 +111,15 @@ function CreateFilesystemForm({
   // ref, or a Cicada source's contents. The validators (fixed at
   // the first render) read it through the ref.
   const kind = useRead(
-    "GetFilesystemProvider",
+    "GetProvider",
     { id: provider },
     { enabled: sourceMode === "Provider" && !!provider },
   ).data?.kind;
   const kindRef = useRef(kind);
   kindRef.current = kind;
-  const cicada = kind === Types.FilesystemProviderKind.Cicada;
+  const cicada = kind === Types.ProviderKind.Cicada;
   const rendered = cicada && contentMode === "Rendered";
-  const source = kindModule(kind).source;
+  const source = sourceLabels(kind);
   const form = useForm<FilesystemDraft>({
     mode: "uncontrolled",
     initialValues: { ...EMPTY_DRAFT, ...draft },
@@ -127,11 +127,11 @@ function CreateFilesystemForm({
       name: validateFilesystemName,
       provider: (provider, values) =>
         values.source_mode === "Provider" && !provider
-          ? "Filesystem provider is required"
+          ? "Provider is required"
           : null,
       repo: (repo, values) => {
         if (values.source_mode !== "Provider") return null;
-        const cicada = kindRef.current === Types.FilesystemProviderKind.Cicada;
+        const cicada = kindRef.current === Types.ProviderKind.Cicada;
         if (!repo.trim()) {
           return cicada
             ? "Remote filesystem is required"
@@ -143,7 +143,7 @@ function CreateFilesystemForm({
       source_environments: (environments, values) => {
         if (
           values.source_mode !== "Provider" ||
-          kindRef.current !== Types.FilesystemProviderKind.Cicada ||
+          kindRef.current !== Types.ProviderKind.Cicada ||
           values.content_mode !== "Rendered"
         ) {
           return null;
@@ -229,7 +229,7 @@ function CreateFilesystemForm({
         key={form.key("source_mode")}
         data={[
           { value: "None", label: "Local" },
-          { value: "Provider", label: "Filesystem Provider" },
+          { value: "Provider", label: "Provider" },
         ]}
         allowDeselect={false}
         comboboxProps={{ withinPortal: false }}
@@ -237,8 +237,10 @@ function CreateFilesystemForm({
       {sourceMode === "Provider" && (
         <>
           <ResourceSelector
-            type="FilesystemProvider"
-            label="Filesystem Provider"
+            type="Provider"
+            serves={Types.ProviderResource.Filesystems}
+            label="Provider"
+            description="A provider serving filesystems: a git host, or another Cicada Core."
             selected={provider || undefined}
             onSelect={(id) => {
               form.setFieldValue("provider", id);

@@ -54,8 +54,8 @@ func validateConfigFrom(t *testing.T, typeName string, r resource.Resource, set 
 func TestNamesCoreRefuses(t *testing.T) {
 	vault := map[string]tftypes.Value{
 		"kind": tfString("Vault"), "endpoint": tfString("https://vault.example.com"), "credential": tfString("token"),
+		"encryption_key": tfString("enckey_1"),
 	}
-	keyProvider := merge(vault, map[string]tftypes.Value{"encryption_key": tfString("enckey_1")})
 	// Control characters inside a name (a tab, a CR, an escape, DEL, a
 	// C1 next line), which Core refuses in the names no grammar
 	// reserves characters in (refuse_control_characters).
@@ -86,13 +86,10 @@ func TestNamesCoreRefuses(t *testing.T) {
 		{"cicada_onboarding_key", &onboardingKeyResource{}, "name", []string{"app", "app key"}, controlled("", "app "), nil},
 		{"cicada_policy", &policyResource{}, "name", []string{"readers", "read ers"}, controlled("", " readers"), nil},
 		{"cicada_secret_mapping", &secretMappingResource{}, "name", []string{"vault", "café / prod"}, controlled("", " vault"),
-			map[string]tftypes.Value{"environment": tfString("env_1"), "secret_provider": tfString("secprov_1")}},
+			map[string]tftypes.Value{"environment": tfString("env_1"), "provider_id": tfString("prov_1")}},
 		{"cicada_encryption_key", &encryptionKeyResource{}, "name", []string{"main", "main key"}, controlled("", "main\n"),
 			map[string]tftypes.Value{"kind": tfString("Database")}},
-		{"cicada_key_provider", &keyProviderResource{}, "name", []string{"kms", "k m s"}, controlled("", " kms"), keyProvider},
-		{"cicada_secret_provider", &secretProviderResource{}, "name", []string{"vault", "va ult"}, controlled("", "vault "), vault},
-		{"cicada_filesystem_provider", &filesystemProviderResource{}, "name", []string{"github", "git hub"},
-			controlled("", " github"), map[string]tftypes.Value{"endpoint": tfString("https://github.com")}},
+		{"cicada_provider", &providerResource{}, "name", []string{"vault", "va ult"}, controlled("", "vault "), vault},
 		{"cicada_user", &userResource{}, "username",
 			[]string{"alice", "a.b-c_d@example.com", strings.Repeat("a", 100)},
 			[]string{"", " alice", "al ice", "alice!", "\u00e5lice", strings.Repeat("a", 101)}, nil},

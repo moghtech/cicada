@@ -4,10 +4,10 @@ import type { EncryptionKeyKindModule } from ".";
 
 /** Everything OVHcloud KMS specific about an External key in
  * the frontend: the service key wrapping it. The KMS connection
- * lives on the key provider. */
+ * lives on the provider. */
 export const OvhKms: EncryptionKeyKindModule = {
   description:
-    "Generated and wrapped by an OVHcloud KMS service key, unwrapped through the key provider automatically on startup.",
+    "Generated and wrapped by an OVHcloud KMS service key, unwrapped through the provider automatically on startup.",
   initialValues: {
     key_id: "",
   },

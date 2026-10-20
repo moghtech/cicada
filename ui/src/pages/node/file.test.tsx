@@ -104,7 +104,7 @@ function serve() {
         return { title: "Cicada" };
       case "ListEncryptionKeys":
         return [{ id: "k1", name: "key-one", initialized: true }];
-      case "GetFilesystemProvider":
+      case "GetProvider":
         return { id: "fp1", name: "github", kind: "Git" };
       default:
         throw new Error(`unexpected read ${type}`);

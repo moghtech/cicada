@@ -220,14 +220,15 @@ fn kv_dialect_with_mappings_and_the_cli() {
       )
       .unwrap();
   }
+  // The providers' inline credentials rest under the default key
+  // (the Local key every new install gets).
   let provider = |name: &str, endpoint: &str, credential: &str| {
     core
       .write_raw(
-        "CreateSecretProvider",
+        "CreateProvider",
         json!({
-          "name": name, "kind": "Vault", "endpoint": endpoint, "auth_endpoint": null,
-          "credential_id": null, "namespace": null, "kv_mount": null, "auth_mount": null,
-          "credential": credential, "encryption_key": null, "token_path": null, "cache_ttl_secs": 5,
+          "name": name, "kind": "Vault", "endpoint": endpoint, "credential": credential,
+          "cache_ttl_secs": 5,
         }),
       )
       .unwrap()
@@ -967,7 +968,7 @@ fn logins_tokens_and_rate_limit() {
   checks.finish();
 }
 
-/// A Vault key provider on OpenBao: an External encryption key whose
+/// A Vault provider on OpenBao as the KMS: an External encryption key whose
 /// material is a KV v2 secret there, secrets encrypted under it, a
 /// second key adopting the location (super admin), a location
 /// without a key field refused, and the environment moved to another
@@ -1029,16 +1030,14 @@ fn vault_key_provider() {
     .map(|k| k["id"].clone())
     .unwrap_or_default();
   let provider = core.write_raw(
-    "CreateKeyProvider",
+    "CreateProvider",
     json!({
-      "name": "bao", "kind": "Vault", "endpoint": bao_address, "auth_endpoint": null, "kms_id": null,
-      "credential_id": null, "namespace": null, "kv_mount": null, "auth_mount": null, "credential": BAO_TOKEN,
-      "certificate": null, "certificate_key": null, "encryption_key": local, "token_path": null,
-      "certificate_path": null, "certificate_key_path": null,
+      "name": "bao", "kind": "Vault", "endpoint": bao_address, "credential": BAO_TOKEN,
+      "encryption_key": local,
     }),
   );
   checks.check(
-    "a Vault key provider is created against OpenBao",
+    "a Vault provider is created against OpenBao",
     provider.as_ref().is_ok_and(|p| p["id"].as_str().is_some()),
     || format!("{provider:?}"),
   );

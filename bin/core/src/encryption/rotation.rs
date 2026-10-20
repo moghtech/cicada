@@ -21,11 +21,8 @@ use std::marker::PhantomData;
 use cicada_client::entities::{
   EncryptedData, checkpoint::CheckpointTarget,
   encryption_key::EncryptionKeyId, environment::EnvironmentId,
-  filesystem::FilesystemId,
-  filesystem_provider::FilesystemProviderRecord,
-  key_provider::KeyProviderRecord,
-  login_provider::LoginProviderRecord,
-  secret_provider::SecretProviderRecord,
+  filesystem::FilesystemId, login_provider::LoginProviderRecord,
+  provider::ProviderRecord,
 };
 use mogh_error::{
   AddStatusCodeError as _, StatusCode,
@@ -49,7 +46,7 @@ use super::{
 
 /// A row holding an envelope under a master key, as the rotations
 /// see it: implemented by the node / secret / checkpoint records
-/// (their data envelope), the four provider records (their
+/// (their data envelope), the provider records (their
 /// inline credential; login providers: their client secret) and
 /// the user records (their TOTP secret).
 pub(crate) trait RotationRow {
@@ -266,8 +263,8 @@ impl<'a, K: EnvelopeKind> Pages<'a, K> {
   }
 }
 
-impl RotationRow for SecretProviderRecord {
-  const NOUN: &'static str = "secret provider credential";
+impl RotationRow for ProviderRecord {
+  const NOUN: &'static str = "provider credential";
   fn name(&self) -> &str {
     &self.name
   }
@@ -281,10 +278,8 @@ impl RotationRow for SecretProviderRecord {
     &mut self,
   ) -> mogh_error::Result<Option<EncryptedData>> {
     let (key, data) =
-      query::secret_provider::get_secret_provider_credential_with_key(
-        &self.id,
-      )
-      .await?;
+      query::provider::get_provider_credential_with_key(&self.id)
+        .await?;
     self.encryption_key = key;
     Ok(data)
   }
@@ -294,82 +289,7 @@ impl RotationRow for SecretProviderRecord {
     data: EncryptedData,
     expected_key: &str,
   ) -> mogh_error::Result<bool> {
-    query::secret_provider::update_secret_provider_credential_if(
-      &self.id,
-      key,
-      data,
-      expected_key,
-    )
-    .await
-  }
-}
-
-impl RotationRow for KeyProviderRecord {
-  const NOUN: &'static str = "key provider credential";
-  fn name(&self) -> &str {
-    &self.name
-  }
-  fn associated_data(&self) -> &String {
-    &self.id.0
-  }
-  fn encryption_key(&self) -> Option<&EncryptionKeyId> {
-    self.encryption_key.as_ref()
-  }
-  async fn take_envelope(
-    &mut self,
-  ) -> mogh_error::Result<Option<EncryptedData>> {
-    let (key, data) =
-      query::key_provider::get_key_provider_credential_with_key(
-        &self.id,
-      )
-      .await?;
-    self.encryption_key = key;
-    Ok(data)
-  }
-  async fn write_if(
-    &self,
-    key: &EncryptionKeyId,
-    data: EncryptedData,
-    expected_key: &str,
-  ) -> mogh_error::Result<bool> {
-    query::key_provider::update_key_provider_credential_if(
-      &self.id,
-      key,
-      data,
-      expected_key,
-    )
-    .await
-  }
-}
-
-impl RotationRow for FilesystemProviderRecord {
-  const NOUN: &'static str = "filesystem provider credential";
-  fn name(&self) -> &str {
-    &self.name
-  }
-  fn associated_data(&self) -> &String {
-    &self.id.0
-  }
-  fn encryption_key(&self) -> Option<&EncryptionKeyId> {
-    self.encryption_key.as_ref()
-  }
-  async fn take_envelope(
-    &mut self,
-  ) -> mogh_error::Result<Option<EncryptedData>> {
-    let (key, data) = query::filesystem_provider::get_filesystem_provider_credential_with_key(
-      &self.id,
-    )
-    .await?;
-    self.encryption_key = key;
-    Ok(data)
-  }
-  async fn write_if(
-    &self,
-    key: &EncryptionKeyId,
-    data: EncryptedData,
-    expected_key: &str,
-  ) -> mogh_error::Result<bool> {
-    query::filesystem_provider::update_filesystem_provider_credential_if(
+    query::provider::update_provider_credential_if(
       &self.id,
       key,
       data,
@@ -910,9 +830,7 @@ pub struct KeyContentsMoved {
   pub nodes: u32,
   pub secrets: u32,
   pub checkpoints: u32,
-  pub secret_providers: u32,
-  pub key_providers: u32,
-  pub filesystem_providers: u32,
+  pub providers: u32,
   pub login_providers: u32,
   pub users: u32,
   /// The supporter key: 0 or 1.
@@ -1035,12 +953,12 @@ impl RotationTally {
 }
 
 /// Move every row holding data under `from` onto `to`: nodes,
-/// secrets, checkpoints, the four provider credential kinds, the
-/// users' TOTP secrets and the supporter key (the app secrets move along: when `from`
-/// is the app key, the resolver has moved the flag onto `to`
-/// first). `dependent_key_providers` is the
-/// (already validated) list of key providers bootstrapped by
-/// `from`. Both keys must already be loaded and usable. See
+/// secrets, checkpoints, the provider and login provider
+/// credentials, the users' TOTP secrets and the supporter key (the
+/// app secrets move along: when `from` is the app key, the
+/// resolver has moved the flag onto `to` first).
+/// `dependent_providers` is the (already validated) list of
+/// providers bootstrapped by `from`. Both keys must already be loaded and usable. See
 /// [RotationTally] for the failure posture.
 ///
 /// The resolver's super admin check reads before anything moves,
@@ -1062,7 +980,7 @@ impl RotationTally {
 pub async fn rotate_key_contents(
   from: &EncryptionKeyId,
   to: &EncryptionKeyId,
-  dependent_key_providers: Vec<KeyProviderRecord>,
+  dependent_providers: Vec<ProviderRecord>,
   super_admin: bool,
 ) -> mogh_error::Result<KeyContentsMoved> {
   let mut moved = KeyContentsMoved::default();
@@ -1093,33 +1011,11 @@ pub async fn rotate_key_contents(
   )
   .await?;
   rotate_set(
-    query::encryption_key::list_secret_providers_by_encryption_key(
-      from,
-    )
-    .await?,
+    dependent_providers,
     from,
     to,
     &mut tally,
-    &mut moved.secret_providers,
-  )
-  .await;
-  rotate_set(
-    dependent_key_providers,
-    from,
-    to,
-    &mut tally,
-    &mut moved.key_providers,
-  )
-  .await;
-  rotate_set(
-    query::filesystem_provider::list_filesystem_providers_by_encryption_key(
-      from,
-    )
-    .await?,
-    from,
-    to,
-    &mut tally,
-    &mut moved.filesystem_providers,
+    &mut moved.providers,
   )
   .await;
   let login_providers =

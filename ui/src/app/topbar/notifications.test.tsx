@@ -38,13 +38,11 @@ const CONTENT_KINDS = [
   "Environment",
   "Secret",
   "SecretMapping",
-  "SecretProvider",
   "Filesystem",
   "Node",
   "Checkpoint",
-  "FilesystemProvider",
   "EncryptionKey",
-  "KeyProvider",
+  "Provider",
 ];
 
 const ME = { kind: Types.ClientType.User, id: "user_me", name: "me" };

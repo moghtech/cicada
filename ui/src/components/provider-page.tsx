@@ -7,6 +7,7 @@ import {
   TimestampRows,
 } from "@/components/record-details";
 import ResourceSelector from "@/components/resource-selector";
+import { kindLabel } from "@/kinds/provider";
 import { type EndpointReentry } from "@/lib/endpoint-reentry";
 import { useInvalidate, useUser, useWrite } from "@/lib/hooks";
 import { hostPathDescription } from "@/lib/host-paths";
@@ -17,6 +18,7 @@ import {
   type ProviderKindLabels,
 } from "@/lib/kind-modules";
 import { plainNameError } from "@/lib/names";
+import { planProviderSave, type ProviderConfig } from "@/lib/provider";
 import { checkedRename } from "@/lib/rename";
 import { PasswordInput, Stack } from "@mantine/core";
 import { notifications } from "@mantine/notifications";
@@ -32,83 +34,39 @@ import { useState, type ReactNode } from "react";
 import { useNavigate } from "react-router-dom";
 
 /*
- * The scaffold the secret, filesystem and key provider pages share:
- * their writes and draft (`useProviderPage`), the archive-aware header
- * (`ProviderPageHeader`), the Details section (`ProviderDetails`) and
- * the Credential group of their Config (`credentialFields`). Each page
- * keeps its kind specific sections (mappings, filesystems, keys) and
- * fields (OVH KMS certificates, a git provider's clearing).
+ * The scaffold of the provider page: its writes and draft
+ * (`useProviderPage`), the archive-aware header (`ProviderPageHeader`),
+ * the Details section (`ProviderDetails`) and the Credential group of
+ * its Config (`credentialFields`, `identityFields`). The page keeps
+ * the kind specific parts (OVH KMS certificates, a git provider's
+ * clearing) and the sections of what the provider serves.
  */
 
 type ReadType = Types.ReadRequest["type"];
-type WriteType = Types.WriteRequest["type"];
-
-/** What every provider record holds that the scaffold reads. */
-export interface ProviderRecordBase {
-  id: string;
-  name: string;
-  archived?: string;
-  credential_set: boolean;
-  encryption_key?: string;
-  credential_id?: string;
-  created_at: string;
-  updated_at: string;
-}
-
-/** A provider page's save plan (`plan*ProviderSave`). */
-interface ProviderSavePlan<U, M> {
-  error?: string;
-  reentry: EndpointReentry;
-  update?: U;
-  moveKey?: M;
-}
 
 /**
- * A provider page's writes and config draft:
+ * The provider page's writes and config draft:
  * - the draft (`update`), in component state only: it may hold a
  *   credential, which never reaches localStorage (unlike the other
  *   pages' drafts);
- * - `save`, which runs the page's plan (`plan*ProviderSave`): the
- *   update, then the move of the stored credential to another key;
+ * - `save`, which runs the save plan ([planProviderSave]) for the
+ *   viewer: the update, then the move of the stored credential to
+ *   another bootstrap key;
  * - the rename, the restore and the delete (an archived provider's is
  *   permanent), each refreshing `invalidate` (the provider's own reads
- *   and what uses it) and saying what happened.
- * `onError` runs on a refused update or move (the key provider's 403
- * lock), able to drop the draft.
+ *   and what is served through it) and saying what happened.
+ * `onError` runs on a refused update or move (the 403 lock), able to
+ * drop the draft.
  */
-export function useProviderPage<P extends ProviderRecordBase, C, U, M>({
+export function useProviderPage({
   provider,
-  noun,
-  writes,
   invalidate: reads,
-  listPath,
-  plan,
-  keyNoun = "encryption key",
   onError,
 }: {
-  provider: P | undefined;
-  /** Lower case, eg. "secret provider". */
-  noun: string;
-  writes: {
-    update: WriteType;
-    moveKey: WriteType;
-    restore: WriteType;
-    delete: WriteType;
-  };
+  provider: Types.ProviderRecord | undefined;
   /** The reads the provider's writes change (its list and get, and
    * what is served through it). */
   invalidate: readonly ReadType[];
-  /** The list page a delete goes back to. */
-  listPath: string;
-  /** The save plan of the draft, for the viewer (`superAdmin`: a
-   * super admin, who sets paths on the Core host). */
-  plan: (
-    provider: P,
-    update: Partial<C>,
-    superAdmin: boolean,
-  ) => ProviderSavePlan<U, M>;
-  /** What the stored credential moves to. */
-  keyNoun?: string;
   /** A refused update or move (after its notification): `dropDraft`
    * empties the draft, eg. when it can't be saved at all. */
   onError?: (e: unknown, dropDraft: () => void) => void;
@@ -122,54 +80,51 @@ export function useProviderPage<P extends ProviderRecordBase, C, U, M>({
   const nav = useNavigate();
   const archived = !!provider?.archived;
 
-  const [update, setUpdate] = useState<Partial<C>>({});
+  const [update, setUpdate] = useState<Partial<ProviderConfig>>({});
   const refused = (e: unknown) => onError?.(e, () => setUpdate({}));
 
   const invalidate = () => inv(...reads.map((type) => [type] as [ReadType]));
   const done = (message: string) =>
     notifications.show({ message, color: "green" });
 
-  // The write types vary per page: their params are the page's own
-  // (typed at the call sites), which `useWrite` can't relate to a
-  // type parameter here.
-  const { mutateAsync: updateProvider } = useWrite(writes.update, {
+  const { mutateAsync: updateProvider } = useWrite("UpdateProvider", {
     onError: refused,
     onSuccess: () => {
       invalidate();
       inv(["GetEncryptionKeyUsage"]);
-      done(`Saved changes to ${noun}.`);
+      done("Saved changes to provider.");
     },
   });
-  const { mutateAsync: moveKey } = useWrite(writes.moveKey, {
+  const { mutateAsync: moveKey } = useWrite("UpdateProviderEncryptionKey", {
     onError: refused,
     onSuccess: () => {
       invalidate();
       inv(["GetEncryptionKeyUsage"]);
-      done(`Moved the stored credential to the ${keyNoun}.`);
+      done("Moved the stored credential to the bootstrap key.");
     },
   });
   const { mutate: restore, isPending: restorePending } = useWrite(
-    writes.restore,
+    "RestoreProvider",
     {
       onSuccess: () => {
         invalidate();
         inv(["ListArchive"]);
-        done(`Restored ${noun}.`);
+        done("Restored provider.");
       },
     },
   );
   const { mutateAsync: remove, isPending: deletePending } = useWrite(
-    writes.delete,
+    "DeleteProvider",
     {
       onSuccess: () => {
         invalidate();
         inv(["ListArchive"]);
         done(
           archived
-            ? `Permanently deleted ${noun}.`
-            : `Moved ${noun} to the Archive.`,
+            ? "Permanently deleted provider."
+            : "Moved provider to the Archive.",
         );
-        nav(listPath);
+        nav("/providers");
       },
     },
   );
@@ -177,9 +132,9 @@ export function useProviderPage<P extends ProviderRecordBase, C, U, M>({
   const save = async () => {
     if (!provider) return;
     await runProviderSave(
-      plan(provider, update, superAdmin),
-      (request: U) => updateProvider(request as never),
-      (request: M) => moveKey(request as never),
+      planProviderSave(provider, update, superAdmin),
+      updateProvider,
+      moveKey,
     );
     setUpdate({});
   };
@@ -192,39 +147,31 @@ export function useProviderPage<P extends ProviderRecordBase, C, U, M>({
     setUpdate,
     save,
     rename: (name: string) =>
-      updateProvider({ id: provider?.id, name } as never),
-    restore: () => provider && restore({ id: provider.id } as never),
+      provider ? updateProvider({ id: provider.id, name }) : Promise.resolve(),
+    restore: () => provider && restore({ id: provider.id }),
     restorePending,
-    remove: () => remove({ id: provider?.id } as never),
+    remove: () => (provider ? remove({ id: provider.id }) : Promise.resolve()),
     deletePending,
   };
 }
 
-/** What [useProviderPage] gives a page. */
+/** What [useProviderPage] gives the page. */
 export type ProviderPage = ReturnType<typeof useProviderPage>;
 
 /**
- * A provider page's header: the name (renamed by admins while active,
- * checked against Core's rule first), the kind, and the delete, which
- * archives an active provider and permanently deletes an archived one
- * (`notes` say what each does).
+ * The provider page's header: the name (renamed by admins while
+ * active, checked against Core's rule first), the kind, and the
+ * delete, which archives an active provider and permanently deletes
+ * an archived one (`notes` say what each does).
  */
 export function ProviderPageHeader({
   page,
   provider,
-  entityType,
-  kind,
-  icon,
   notes,
   deleteDisabled,
 }: {
   page: ProviderPage;
-  provider: ProviderRecordBase;
-  /** Title case, eg. "Secret Provider". */
-  entityType: string;
-  /** The kind's label. */
-  kind: string;
-  icon: typeof ICONS.SecretProvider;
+  provider: Types.ProviderRecord;
   notes: {
     /** What archiving it does, after the Archive sentence. */
     archive?: string;
@@ -237,9 +184,9 @@ export function ProviderPageHeader({
   return (
     <EntityHeader
       name={provider.name}
-      state={entityType}
-      status={kind}
-      icon={icon}
+      state="Provider"
+      status={kindLabel(provider.kind)}
+      icon={ICONS.Provider}
       intent={archived ? "Critical" : "Good"}
       onRename={
         isAdmin && !archived
@@ -249,7 +196,7 @@ export function ProviderPageHeader({
       action={
         isAdmin && (
           <ConfirmDelete
-            entityType={entityType}
+            entityType="Provider"
             name={provider.name}
             action={archived ? "Permanently Delete" : undefined}
             note={
@@ -270,12 +217,12 @@ export function ProviderPageHeader({
 }
 
 /**
- * A provider page's Details section: the archive state (with the
+ * The provider page's Details section: the archive state (with the
  * restore and the page's `actions`, eg. Test), the page's `rows`, the
- * auth of a kind with auth modes (`auth`: admins only, the record
- * is redacted for anyone else), the stored credential (or the
- * workload identity, `identity`: its token file path), the page's
- * `moreRows` and the timestamps. `alert` goes first.
+ * auth of a kind with auth modes (`auth`: admins only, the record is
+ * redacted for anyone else), the stored credential (or the workload
+ * identity, `identity`: its token file path), the page's `moreRows`
+ * and the timestamps. `alert` goes first.
  */
 export function ProviderDetails({
   page,
@@ -291,7 +238,7 @@ export function ProviderDetails({
   moreRows,
 }: {
   page: ProviderPage;
-  provider: ProviderRecordBase;
+  provider: Types.ProviderRecord;
   description: ReactNode;
   actions: ReactNode;
   alert?: ReactNode;
@@ -341,13 +288,23 @@ export function ProviderDetails({
   );
 }
 
-/** The encryption key selector's descriptions, for a new credential
- * and the stored one (a key provider words its bootstrap key). */
-const KEY_DESCRIPTIONS = {
-  new: "The key the new credential is encrypted under. Empty: the provider's current key, else the instance default.",
-  stored:
-    "The key the stored credential is encrypted under. Changing it re-encrypts the credential under the new key.",
-};
+/** What any bootstrap key may be. */
+const ANY_KEY =
+  "any kind (an External key chains this provider behind its provider; one whose chain leads back here is refused)";
+
+/** The bootstrap key selector's description: for the stored
+ * credential (`stored`, none being entered), a new credential
+ * replacing it (`inline`), or a new credential on a provider storing
+ * none, which the server seals under the default key unless one is
+ * picked. */
+function keyDescription(stored: boolean, inline: boolean): string {
+  if (!stored) {
+    return `The bootstrap key a new credential is encrypted under, ${ANY_KEY}. Empty: the default key.`;
+  }
+  return inline
+    ? `The bootstrap key the new credential is encrypted under, ${ANY_KEY}. Empty: the provider's current key.`
+    : `The bootstrap key the stored credential is encrypted under, ${ANY_KEY}. Changing it re-encrypts the credential under the new key.`;
+}
 
 /** The draft fields the shared credential inputs set. */
 type CredentialDraft = {
@@ -358,9 +315,9 @@ type CredentialDraft = {
 };
 
 /**
- * The Credential group fields every provider page's Config shares:
- * the endpoint re-entry notice (with the resend of the stored file
- * paths), the encryption key of the inline credential, a new inline
+ * The Credential group fields of the provider page's Config: the
+ * endpoint re-entry notice (with the resend of the stored file
+ * paths), the bootstrap key of the inline credential, a new inline
  * credential and the credential file path. The inputs are exclusive
  * (setting one greys the others out), which the page decides through
  * the `*Disabled` flags. A kind with a workload identity adds its
@@ -378,7 +335,7 @@ export function credentialFields<T extends CredentialDraft>({
   credential,
   tokenPathDisabled,
 }: {
-  provider: ProviderRecordBase;
+  provider: Types.ProviderRecord;
   update: Partial<T>;
   /** The kind's labels for the draft auth mode. */
   labels: ProviderKindLabels;
@@ -403,21 +360,19 @@ export function credentialFields<T extends CredentialDraft>({
     /** Shown (a credential is stored or being set). */
     shown: boolean;
     disabled: boolean;
-    /** For a new credential, and for the stored one. Default: an
-     * encryption key's. */
-    descriptions?: { new: string; stored: string };
     /** A new credential is being set (picks the description). */
     inline: boolean;
+    /** Why the selector is disabled, if so, after its description. */
+    note?: string;
   };
   credential: {
-    /** Default: stored under the encryption key above. */
+    /** Default: stored under the bootstrap key above. */
     description?: string;
     disabled: boolean;
     error: string | null;
   };
   tokenPathDisabled: boolean;
 }): ConfigGroupArgs<T>["fields"] {
-  const keyDescriptions = key.descriptions ?? KEY_DESCRIPTIONS;
   const fields = {
     resend_credential_files: (
       _: unknown,
@@ -442,10 +397,8 @@ export function credentialFields<T extends CredentialDraft>({
     ) =>
       key.shown ? (
         <ConfigItem
-          label="Encryption Key"
-          description={
-            key.inline ? keyDescriptions.new : keyDescriptions.stored
-          }
+          label="Bootstrap Key"
+          description={`${keyDescription(provider.credential_set, key.inline)}${key.note ? ` ${key.note}` : ""}`}
         >
           <ResourceSelector
             type="EncryptionKey"
@@ -466,7 +419,7 @@ export function credentialFields<T extends CredentialDraft>({
         label={`New ${labels.credential}`}
         description={
           credential.description ??
-          "Stored encrypted under the encryption key selected above. Leave empty to keep the current credential."
+          "Stored encrypted under the bootstrap key selected above (the provider's current key, else the default key, when none is picked). Leave empty to keep the current credential."
         }
       >
         <PasswordInput
@@ -494,12 +447,12 @@ export function credentialFields<T extends CredentialDraft>({
 }
 
 /**
- * The workload identity fields of a provider page's Credential group,
- * after [credentialFields] on a kind taking one: the token file path
- * (set or changed by a super admin, like a credential file path;
- * cleared by any admin, so the input stays open to them while a path
- * is stored) and the kind's companion inputs, shown while the draft
- * leaves the provider on the identity (`on`). Setting the path
+ * The workload identity fields of the provider page's Credential
+ * group, after [credentialFields] on a kind taking one: the token
+ * file path (set or changed by a super admin, like a credential file
+ * path; cleared by any admin, so the input stays open to them while a
+ * path is stored) and the kind's companion inputs, shown while the
+ * draft leaves the provider on the identity (`on`). Setting the path
  * switches the provider off its credential, and a credential entered
  * switches it off the identity: the page greys out the other side
  * (`disabled`).
@@ -522,7 +475,8 @@ export function identityFields<T>({
   /** The inputs are off limits: a credential or credential file path
    * is being entered, or the page is read only. */
   disabled: boolean;
-  /** Why the viewer may not change them, if so (key providers). */
+  /** Why the viewer may not change them, if so (keys live on the
+   * provider). */
   locked?: string;
   /** Why the draft's identity cannot be saved, at the path input. */
   error?: string | null;

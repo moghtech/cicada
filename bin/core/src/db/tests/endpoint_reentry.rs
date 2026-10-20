@@ -9,13 +9,7 @@
 
 use cicada_client::{
   api::write::*,
-  entities::{
-    filesystem_provider::{
-      FilesystemProviderId, FilesystemProviderKind,
-    },
-    key_provider::{KeyProviderId, KeyProviderKind},
-    secret_provider::{SecretProviderId, SecretProviderKind},
-  },
+  entities::provider::{ProviderId, ProviderKind},
 };
 use mogh_error::StatusCode;
 use mogh_resolver::Resolve as _;
@@ -24,10 +18,7 @@ use secrecy::ExposeSecret as _;
 use super::*;
 use crate::db::{
   pool,
-  query::{
-    filesystem_provider as fp, key_provider as kp,
-    secret_provider as sp,
-  },
+  query::{provider as fp, provider as kp, provider as sp},
   sql::{id_uuid, new_id},
 };
 
@@ -100,8 +91,14 @@ fn failed_past_the_rules<T>(
   }
 }
 
-fn update_sp(id: &SecretProviderId) -> UpdateSecretProvider {
-  UpdateSecretProvider {
+fn update_sp(id: &ProviderId) -> UpdateProvider {
+  UpdateProvider {
+    certificate: None,
+    certificate_key: None,
+    certificate_path: None,
+    certificate_key_path: None,
+    clear_credential: None,
+    poll_interval_secs: None,
     id: id.clone(),
     name: None,
     endpoint: None,
@@ -122,8 +119,11 @@ fn update_sp(id: &SecretProviderId) -> UpdateSecretProvider {
   }
 }
 
-fn update_kp(id: &KeyProviderId) -> UpdateKeyProvider {
-  UpdateKeyProvider {
+fn update_kp(id: &ProviderId) -> UpdateProvider {
+  UpdateProvider {
+    clear_credential: None,
+    cache_ttl_secs: None,
+    poll_interval_secs: None,
     id: id.clone(),
     name: None,
     endpoint: None,
@@ -147,8 +147,21 @@ fn update_kp(id: &KeyProviderId) -> UpdateKeyProvider {
   }
 }
 
-fn update_fp(id: &FilesystemProviderId) -> UpdateFilesystemProvider {
-  UpdateFilesystemProvider {
+fn update_fp(id: &ProviderId) -> UpdateProvider {
+  UpdateProvider {
+    auth_endpoint: None,
+    namespace: None,
+    kv_mount: None,
+    auth_mount: None,
+    role: None,
+    certificate: None,
+    certificate_key: None,
+    certificate_path: None,
+    certificate_key_path: None,
+    federation_idp: None,
+    federation_protocol: None,
+    project_id: None,
+    cache_ttl_secs: None,
     credential_id: None,
     id: id.clone(),
     name: None,
@@ -170,10 +183,12 @@ fn s(value: &str) -> Option<String> {
 /// probe (a Vault provider when `kind` needs nothing else).
 fn kp_query(
   name: &str,
-  kind: KeyProviderKind,
+  kind: ProviderKind,
   endpoint: &str,
-) -> kp::CreateKeyProviderQuery {
-  kp::CreateKeyProviderQuery {
+) -> kp::CreateProviderQuery {
+  kp::CreateProviderQuery {
+    cache_ttl_secs: 120,
+    poll_interval_secs: 300,
     id: new_id(),
     name: String::from(name),
     kind,
@@ -199,16 +214,14 @@ fn kp_query(
 
 /// The inline credential a key provider stores, decrypted.
 async fn stored_parts(
-  id: &KeyProviderId,
+  id: &ProviderId,
 ) -> (Option<String>, Option<String>) {
-  let provider = kp::get_key_provider(&id.0).await.unwrap();
+  let provider = kp::get_provider(&id.0).await.unwrap();
   let credential =
-    crate::encryption::key_provider::resolve_provider_credential(
-      &provider,
-    )
-    .await
-    .unwrap()
-    .expect("an inline credential");
+    crate::providers::resolve_key_credential(&provider)
+      .await
+      .unwrap()
+      .expect("an inline credential");
   (
     credential.token.map(|t| t.expose_secret().to_string()),
     credential
@@ -225,31 +238,34 @@ pub(super) async fn endpoint_reentry_suite() {
   let key = seeded_memory_key("er-key", 141).await;
 
   // ==== SECRET PROVIDERS ====
-  let vault =
-    sp::create_secret_provider(sp::CreateSecretProviderQuery {
-      id: new_id(),
-      name: String::from("er-sp-vault"),
-      kind: SecretProviderKind::Vault,
-      endpoint: String::from("https://vault.er.invalid"),
-      auth_endpoint: None,
-      credential_id: None,
-      token_path: s("/run/secrets/er-sp"),
-      encryption_key: None,
-      credential: None,
-      cache_ttl_secs: 60,
-      namespace: None,
-      kv_mount: None,
-      auth_mount: None,
-      role: None,
-      federation_idp: None,
-      federation_protocol: None,
-      project_id: None,
-      jwt_path: None,
-    })
-    .await
-    .unwrap();
+  let vault = sp::create_provider(sp::CreateProviderQuery {
+    kms_id: None,
+    certificate_path: None,
+    certificate_key_path: None,
+    poll_interval_secs: 300,
+    id: new_id(),
+    name: String::from("er-sp-vault"),
+    kind: ProviderKind::Vault,
+    endpoint: String::from("https://vault.er.invalid"),
+    auth_endpoint: None,
+    credential_id: None,
+    token_path: s("/run/secrets/er-sp"),
+    encryption_key: None,
+    credential: None,
+    cache_ttl_secs: 60,
+    namespace: None,
+    kv_mount: None,
+    auth_mount: None,
+    role: None,
+    federation_idp: None,
+    federation_protocol: None,
+    project_id: None,
+    jwt_path: None,
+  })
+  .await
+  .unwrap();
   // The same endpoint (normalized: whitespace) needs nothing.
-  UpdateSecretProvider {
+  UpdateProvider {
     endpoint: s(" https://vault.er.invalid "),
     name: s("er-sp-vault-renamed"),
     ..update_sp(&vault.id)
@@ -262,14 +278,14 @@ pub(super) async fn endpoint_reentry_suite() {
   for (update, what) in [
     (update_sp(&vault.id), "nothing"),
     (
-      UpdateSecretProvider {
+      UpdateProvider {
         credential: s(""),
         ..update_sp(&vault.id)
       },
       "a blank credential",
     ),
     (
-      UpdateSecretProvider {
+      UpdateProvider {
         token_path: s("/run/secrets/er-sp"),
         ..update_sp(&vault.id)
       },
@@ -277,7 +293,7 @@ pub(super) async fn endpoint_reentry_suite() {
     ),
   ] {
     refused(
-      UpdateSecretProvider {
+      UpdateProvider {
         endpoint: s("https://attacker.er.invalid"),
         ..update
       }
@@ -288,7 +304,7 @@ pub(super) async fn endpoint_reentry_suite() {
   }
   // A super admin sending nothing is refused too.
   refused(
-    UpdateSecretProvider {
+    UpdateProvider {
       endpoint: s("https://attacker.er.invalid"),
       ..update_sp(&vault.id)
     }
@@ -297,11 +313,11 @@ pub(super) async fn endpoint_reentry_suite() {
     "secret provider endpoint, super admin with nothing",
   );
   assert_eq!(
-    sp::get_secret_provider(&vault.id.0).await.unwrap().endpoint,
+    sp::get_provider(&vault.id.0).await.unwrap().endpoint,
     "https://vault.er.invalid"
   );
   // A super admin re-sending the token file.
-  let moved = UpdateSecretProvider {
+  let moved = UpdateProvider {
     endpoint: s("https://vault-2.er.invalid"),
     token_path: s("/run/secrets/er-sp"),
     ..update_sp(&vault.id)
@@ -312,7 +328,7 @@ pub(super) async fn endpoint_reentry_suite() {
   assert_eq!(moved.endpoint, "https://vault-2.er.invalid");
   assert_eq!(moved.token_path.as_deref(), Some("/run/secrets/er-sp"));
   // A plain admin entering the credential inline.
-  let inline = UpdateSecretProvider {
+  let inline = UpdateProvider {
     endpoint: s("https://vault-3.er.invalid"),
     credential: s("er-sp-token"),
     encryption_key: Some(key.id.clone()),
@@ -326,7 +342,7 @@ pub(super) async fn endpoint_reentry_suite() {
   assert!(inline.token_path.is_none());
   // Holding the inline credential now.
   refused(
-    UpdateSecretProvider {
+    UpdateProvider {
       endpoint: s("https://vault-4.er.invalid"),
       ..update_sp(&vault.id)
     }
@@ -336,36 +352,39 @@ pub(super) async fn endpoint_reentry_suite() {
   );
 
   // Barbican: the Keystone auth endpoint counts like the endpoint.
-  let barbican =
-    sp::create_secret_provider(sp::CreateSecretProviderQuery {
-      id: new_id(),
-      name: String::from("er-sp-barbican"),
-      kind: SecretProviderKind::Barbican,
-      endpoint: String::from("https://barbican.er.invalid"),
-      auth_endpoint: s("https://keystone.er.invalid"),
-      credential_id: s("er-app-credential"),
-      token_path: s("/run/secrets/er-barbican"),
-      encryption_key: None,
-      credential: None,
-      cache_ttl_secs: 60,
-      namespace: None,
-      kv_mount: None,
-      auth_mount: None,
-      role: None,
-      federation_idp: None,
-      federation_protocol: None,
-      project_id: None,
-      jwt_path: None,
-    })
-    .await
-    .unwrap();
+  let barbican = sp::create_provider(sp::CreateProviderQuery {
+    kms_id: None,
+    certificate_path: None,
+    certificate_key_path: None,
+    poll_interval_secs: 300,
+    id: new_id(),
+    name: String::from("er-sp-barbican"),
+    kind: ProviderKind::Barbican,
+    endpoint: String::from("https://barbican.er.invalid"),
+    auth_endpoint: s("https://keystone.er.invalid"),
+    credential_id: s("er-app-credential"),
+    token_path: s("/run/secrets/er-barbican"),
+    encryption_key: None,
+    credential: None,
+    cache_ttl_secs: 60,
+    namespace: None,
+    kv_mount: None,
+    auth_mount: None,
+    role: None,
+    federation_idp: None,
+    federation_protocol: None,
+    project_id: None,
+    jwt_path: None,
+  })
+  .await
+  .unwrap();
   for (endpoint, auth_endpoint) in [
     (s("https://barbican-attacker.er.invalid"), None),
     (None, s("https://keystone-attacker.er.invalid")),
   ] {
     for args in [&admin, &super_admin] {
       refused(
-        UpdateSecretProvider {
+        UpdateProvider {
           endpoint: endpoint.clone(),
           auth_endpoint: auth_endpoint.clone(),
           ..update_sp(&barbican.id)
@@ -376,14 +395,14 @@ pub(super) async fn endpoint_reentry_suite() {
       );
     }
   }
-  UpdateSecretProvider {
+  UpdateProvider {
     auth_endpoint: s("https://keystone.er.invalid "),
     ..update_sp(&barbican.id)
   }
   .resolve(&admin)
   .await
   .unwrap();
-  UpdateSecretProvider {
+  UpdateProvider {
     auth_endpoint: s("https://keystone-2.er.invalid"),
     token_path: s("/run/secrets/er-barbican"),
     ..update_sp(&barbican.id)
@@ -391,7 +410,7 @@ pub(super) async fn endpoint_reentry_suite() {
   .resolve(&super_admin)
   .await
   .unwrap();
-  let barbican_inline = UpdateSecretProvider {
+  let barbican_inline = UpdateProvider {
     auth_endpoint: s("https://keystone-3.er.invalid"),
     credential: s("er-app-credential-secret"),
     encryption_key: Some(key.id.clone()),
@@ -406,18 +425,17 @@ pub(super) async fn endpoint_reentry_suite() {
   );
 
   // ==== KEY PROVIDERS ====
-  let vault_kp =
-    kp::create_key_provider(kp::CreateKeyProviderQuery {
-      token_path: s("/run/secrets/er-kp"),
-      ..kp_query(
-        "er-kp-vault",
-        KeyProviderKind::Vault,
-        "https://kms.er.invalid",
-      )
-    })
-    .await
-    .unwrap();
-  UpdateKeyProvider {
+  let vault_kp = kp::create_provider(kp::CreateProviderQuery {
+    token_path: s("/run/secrets/er-kp"),
+    ..kp_query(
+      "er-kp-vault",
+      ProviderKind::Vault,
+      "https://kms.er.invalid",
+    )
+  })
+  .await
+  .unwrap();
+  UpdateProvider {
     endpoint: s("https://kms.er.invalid\n"),
     ..update_kp(&vault_kp.id)
   }
@@ -426,13 +444,13 @@ pub(super) async fn endpoint_reentry_suite() {
   .unwrap();
   for update in [
     update_kp(&vault_kp.id),
-    UpdateKeyProvider {
+    UpdateProvider {
       token_path: s("/run/secrets/er-kp"),
       ..update_kp(&vault_kp.id)
     },
   ] {
     refused(
-      UpdateKeyProvider {
+      UpdateProvider {
         endpoint: s("https://kms-attacker.er.invalid"),
         ..update
       }
@@ -441,7 +459,7 @@ pub(super) async fn endpoint_reentry_suite() {
       "key provider endpoint, plain admin",
     );
   }
-  UpdateKeyProvider {
+  UpdateProvider {
     endpoint: s("https://kms-2.er.invalid"),
     token_path: s("/run/secrets/er-kp"),
     ..update_kp(&vault_kp.id)
@@ -449,7 +467,7 @@ pub(super) async fn endpoint_reentry_suite() {
   .resolve(&super_admin)
   .await
   .unwrap();
-  let inline = UpdateKeyProvider {
+  let inline = UpdateProvider {
     endpoint: s("https://kms-3.er.invalid"),
     credential: s("er-kp-token"),
     encryption_key: Some(key.id.clone()),
@@ -466,22 +484,21 @@ pub(super) async fn endpoint_reentry_suite() {
   );
 
   // Barbican: the auth endpoint too.
-  let barbican_kp =
-    kp::create_key_provider(kp::CreateKeyProviderQuery {
-      auth_endpoint: s("https://keystone-kms.er.invalid"),
-      credential_id: s("er-kms-app-credential"),
-      token_path: s("/run/secrets/er-kms-barbican"),
-      ..kp_query(
-        "er-kp-barbican",
-        KeyProviderKind::Barbican,
-        "https://barbican-kms.er.invalid",
-      )
-    })
-    .await
-    .unwrap();
+  let barbican_kp = kp::create_provider(kp::CreateProviderQuery {
+    auth_endpoint: s("https://keystone-kms.er.invalid"),
+    credential_id: s("er-kms-app-credential"),
+    token_path: s("/run/secrets/er-kms-barbican"),
+    ..kp_query(
+      "er-kp-barbican",
+      ProviderKind::Barbican,
+      "https://barbican-kms.er.invalid",
+    )
+  })
+  .await
+  .unwrap();
   for args in [&admin, &super_admin] {
     refused(
-      UpdateKeyProvider {
+      UpdateProvider {
         auth_endpoint: s("https://keystone-attacker.er.invalid"),
         ..update_kp(&barbican_kp.id)
       }
@@ -491,7 +508,7 @@ pub(super) async fn endpoint_reentry_suite() {
     );
   }
   refused(
-    UpdateKeyProvider {
+    UpdateProvider {
       auth_endpoint: s("https://keystone-attacker.er.invalid"),
       token_path: s("/run/secrets/er-kms-barbican"),
       ..update_kp(&barbican_kp.id)
@@ -500,14 +517,14 @@ pub(super) async fn endpoint_reentry_suite() {
     .await,
     "barbican key provider auth endpoint, unchanged file",
   );
-  UpdateKeyProvider {
+  UpdateProvider {
     auth_endpoint: s(" https://keystone-kms.er.invalid"),
     ..update_kp(&barbican_kp.id)
   }
   .resolve(&admin)
   .await
   .unwrap();
-  UpdateKeyProvider {
+  UpdateProvider {
     auth_endpoint: s("https://keystone-kms-2.er.invalid"),
     token_path: s("/run/secrets/er-kms-barbican"),
     ..update_kp(&barbican_kp.id)
@@ -515,7 +532,7 @@ pub(super) async fn endpoint_reentry_suite() {
   .resolve(&super_admin)
   .await
   .unwrap();
-  let barbican_kp_inline = UpdateKeyProvider {
+  let barbican_kp_inline = UpdateProvider {
     auth_endpoint: s("https://keystone-kms-3.er.invalid"),
     credential: s("er-kms-app-credential-secret"),
     encryption_key: Some(key.id.clone()),
@@ -531,21 +548,20 @@ pub(super) async fn endpoint_reentry_suite() {
 
   // OvhKms on credential files: a super admin re-enters with every
   // stored path, each re-sent or cleared.
-  let ovh_files =
-    kp::create_key_provider(kp::CreateKeyProviderQuery {
-      kms_id: s("er-kms"),
-      token_path: s("/run/secrets/er-ovh-token"),
-      certificate_path: s("/run/secrets/er-ovh.pem"),
-      certificate_key_path: s("/run/secrets/er-ovh.key"),
-      ..kp_query(
-        "er-kp-ovh-files",
-        KeyProviderKind::OvhKms,
-        "https://ovh.er.invalid",
-      )
-    })
-    .await
-    .unwrap();
-  let all_paths = UpdateKeyProvider {
+  let ovh_files = kp::create_provider(kp::CreateProviderQuery {
+    kms_id: s("er-kms"),
+    token_path: s("/run/secrets/er-ovh-token"),
+    certificate_path: s("/run/secrets/er-ovh.pem"),
+    certificate_key_path: s("/run/secrets/er-ovh.key"),
+    ..kp_query(
+      "er-kp-ovh-files",
+      ProviderKind::OvhKms,
+      "https://ovh.er.invalid",
+    )
+  })
+  .await
+  .unwrap();
+  let all_paths = UpdateProvider {
     token_path: s("/run/secrets/er-ovh-token"),
     certificate_path: s("/run/secrets/er-ovh.pem"),
     certificate_key_path: s("/run/secrets/er-ovh.key"),
@@ -553,14 +569,14 @@ pub(super) async fn endpoint_reentry_suite() {
   };
   for (update, what) in [
     (
-      UpdateKeyProvider {
+      UpdateProvider {
         token_path: s("/run/secrets/er-ovh-token"),
         ..update_kp(&ovh_files.id)
       },
       "the token file alone (the certificate files would go along)",
     ),
     (
-      UpdateKeyProvider {
+      UpdateProvider {
         certificate_key_path: None,
         ..all_paths.clone()
       },
@@ -568,7 +584,7 @@ pub(super) async fn endpoint_reentry_suite() {
     ),
   ] {
     refused(
-      UpdateKeyProvider {
+      UpdateProvider {
         endpoint: s("https://ovh-2.er.invalid"),
         ..update
       }
@@ -578,7 +594,7 @@ pub(super) async fn endpoint_reentry_suite() {
     );
   }
   refused(
-    UpdateKeyProvider {
+    UpdateProvider {
       endpoint: s("https://ovh-2.er.invalid"),
       ..all_paths.clone()
     }
@@ -586,7 +602,7 @@ pub(super) async fn endpoint_reentry_suite() {
     .await,
     "OvhKms endpoint, plain admin with every unchanged file",
   );
-  UpdateKeyProvider {
+  UpdateProvider {
     endpoint: s("https://ovh-2.er.invalid"),
     ..all_paths.clone()
   }
@@ -594,7 +610,7 @@ pub(super) async fn endpoint_reentry_suite() {
   .await
   .unwrap();
   // Cleared paths count as covered: nothing of them is left.
-  let token_only = UpdateKeyProvider {
+  let token_only = UpdateProvider {
     endpoint: s("https://ovh-3.er.invalid"),
     token_path: s("/run/secrets/er-ovh-token"),
     certificate_path: s(""),
@@ -608,12 +624,12 @@ pub(super) async fn endpoint_reentry_suite() {
   assert!(token_only.certificate_key_path.is_none());
 
   // OvhKms inline: partial parts.
-  let ovh = kp::create_key_provider(kp::CreateKeyProviderQuery {
+  let ovh = kp::create_provider(kp::CreateProviderQuery {
     kms_id: s("er-kms-2"),
     token_path: s("/run/secrets/er-ovh-2"),
     ..kp_query(
       "er-kp-ovh",
-      KeyProviderKind::OvhKms,
+      ProviderKind::OvhKms,
       "https://ovh-inline.er.invalid",
     )
   })
@@ -624,7 +640,7 @@ pub(super) async fn endpoint_reentry_suite() {
   let private_key =
     "-----BEGIN PRIVATE KEY-----\ner\n-----END PRIVATE KEY-----";
   let both = format!("{certificate}\n{private_key}");
-  UpdateKeyProvider {
+  UpdateProvider {
     credential: s("er-ovh-token"),
     certificate: s(certificate),
     certificate_key: s(private_key),
@@ -636,7 +652,7 @@ pub(super) async fn endpoint_reentry_suite() {
   .unwrap();
   // No endpoint move: a token alone merges with the stored
   // certificate.
-  UpdateKeyProvider {
+  UpdateProvider {
     credential: s("er-ovh-token-2"),
     ..update_kp(&ovh.id)
   }
@@ -650,7 +666,7 @@ pub(super) async fn endpoint_reentry_suite() {
   // An endpoint move without an inline part: clearing the token
   // leaves only the stored certificate, which must not go along.
   refused(
-    UpdateKeyProvider {
+    UpdateProvider {
       endpoint: s("https://ovh-inline-attacker.er.invalid"),
       credential: s(""),
       ..update_kp(&ovh.id)
@@ -662,7 +678,7 @@ pub(super) async fn endpoint_reentry_suite() {
   // A token alone with the endpoint move: complete on its own, and
   // the stored certificate is not merged in (it would reach the
   // new endpoint).
-  let moved = UpdateKeyProvider {
+  let moved = UpdateProvider {
     endpoint: s("https://ovh-inline-2.er.invalid"),
     credential: s("er-ovh-token-3"),
     ..update_kp(&ovh.id)
@@ -677,7 +693,7 @@ pub(super) async fn endpoint_reentry_suite() {
   );
   // The certificate alone: the stored token is not merged in
   // either.
-  UpdateKeyProvider {
+  UpdateProvider {
     endpoint: s("https://ovh-inline-3.er.invalid"),
     certificate: s(&both),
     ..update_kp(&ovh.id)
@@ -688,7 +704,7 @@ pub(super) async fn endpoint_reentry_suite() {
   assert_eq!(stored_parts(&ovh.id).await, (None, Some(both.clone())));
   // The shape Terraform sends: exactly the configured parts, `""`
   // for the one the config lacks.
-  UpdateKeyProvider {
+  UpdateProvider {
     endpoint: s("https://ovh-inline-4.er.invalid"),
     credential: s("er-ovh-token-4"),
     certificate: s(""),
@@ -704,11 +720,23 @@ pub(super) async fn endpoint_reentry_suite() {
 
   // ==== FILESYSTEM PROVIDERS ====
   let fp_query =
-    |name: &str, endpoint: &str| fp::CreateFilesystemProviderQuery {
+    |name: &str, endpoint: &str| fp::CreateProviderQuery {
+      auth_endpoint: None,
+      kms_id: None,
+      namespace: None,
+      kv_mount: None,
+      auth_mount: None,
+      role: None,
+      federation_idp: None,
+      federation_protocol: None,
+      project_id: None,
+      certificate_path: None,
+      certificate_key_path: None,
+      cache_ttl_secs: 120,
       credential_id: None,
       id: new_id(),
       name: String::from(name),
-      kind: FilesystemProviderKind::Git,
+      kind: ProviderKind::Git,
       endpoint: String::from(endpoint),
       poll_interval_secs: 0,
       token_path: None,
@@ -717,13 +745,13 @@ pub(super) async fn endpoint_reentry_suite() {
       jwt_path: None,
     };
   // Public repositories: no credential, the endpoint moves freely.
-  let public = fp::create_filesystem_provider(fp_query(
+  let public = fp::create_provider(fp_query(
     "er-fp-public",
     "https://git-public.er.invalid",
   ))
   .await
   .unwrap();
-  let moved = UpdateFilesystemProvider {
+  let moved = UpdateProvider {
     endpoint: s("https://git-public-2.er.invalid"),
     ..update_fp(&public.id)
   }
@@ -732,16 +760,14 @@ pub(super) async fn endpoint_reentry_suite() {
   .unwrap();
   assert_eq!(moved.endpoint, "https://git-public-2.er.invalid");
 
-  let git = fp::create_filesystem_provider(
-    fp::CreateFilesystemProviderQuery {
-      token_path: s("/run/secrets/er-git"),
-      ..fp_query("er-fp-git", "https://git.er.invalid")
-    },
-  )
+  let git = fp::create_provider(fp::CreateProviderQuery {
+    token_path: s("/run/secrets/er-git"),
+    ..fp_query("er-fp-git", "https://git.er.invalid")
+  })
   .await
   .unwrap();
   // The same endpoint (normalized: whitespace, trailing slash).
-  UpdateFilesystemProvider {
+  UpdateProvider {
     endpoint: s(" https://git.er.invalid/ "),
     ..update_fp(&git.id)
   }
@@ -750,13 +776,13 @@ pub(super) async fn endpoint_reentry_suite() {
   .unwrap();
   for update in [
     update_fp(&git.id),
-    UpdateFilesystemProvider {
+    UpdateProvider {
       token_path: s("/run/secrets/er-git"),
       ..update_fp(&git.id)
     },
   ] {
     refused(
-      UpdateFilesystemProvider {
+      UpdateProvider {
         endpoint: s("https://git-attacker.er.invalid"),
         ..update
       }
@@ -766,7 +792,7 @@ pub(super) async fn endpoint_reentry_suite() {
     );
   }
   refused(
-    UpdateFilesystemProvider {
+    UpdateProvider {
       endpoint: s("https://git-attacker.er.invalid"),
       ..update_fp(&git.id)
     }
@@ -774,7 +800,7 @@ pub(super) async fn endpoint_reentry_suite() {
     .await,
     "filesystem provider endpoint, super admin with nothing",
   );
-  UpdateFilesystemProvider {
+  UpdateProvider {
     endpoint: s("https://git-2.er.invalid"),
     token_path: s("/run/secrets/er-git"),
     ..update_fp(&git.id)
@@ -782,7 +808,7 @@ pub(super) async fn endpoint_reentry_suite() {
   .resolve(&super_admin)
   .await
   .unwrap();
-  let inline = UpdateFilesystemProvider {
+  let inline = UpdateProvider {
     endpoint: s("https://git-3.er.invalid"),
     credential: s("er-git-token"),
     encryption_key: Some(key.id.clone()),
@@ -794,7 +820,7 @@ pub(super) async fn endpoint_reentry_suite() {
   assert!(inline.credential_set);
   assert!(inline.token_path.is_none());
   refused(
-    UpdateFilesystemProvider {
+    UpdateProvider {
       endpoint: s("https://git-4.er.invalid"),
       ..update_fp(&git.id)
     }
@@ -804,7 +830,7 @@ pub(super) async fn endpoint_reentry_suite() {
   );
   // Dropping the credential with the move: nothing stored reaches
   // the new endpoint.
-  let public_again = UpdateFilesystemProvider {
+  let public_again = UpdateProvider {
     endpoint: s("https://git-4.er.invalid"),
     clear_credential: Some(true),
     ..update_fp(&git.id)
@@ -820,7 +846,7 @@ pub(super) async fn endpoint_reentry_suite() {
   // A credential stored while the move waits for the row: the
   // early read saw none, the locked row has one (400, nothing
   // moved).
-  let racing = fp::create_filesystem_provider(fp_query(
+  let racing = fp::create_provider(fp_query(
     "er-fp-race",
     "https://git-race.er.invalid",
   ))
@@ -828,24 +854,20 @@ pub(super) async fn endpoint_reentry_suite() {
   .unwrap();
   let racing_uuid = id_uuid(&racing.id).unwrap();
   let mut holder = pool().begin().await.unwrap();
-  sqlx::query(
-    "SELECT id FROM filesystem_providers WHERE id = $1 FOR UPDATE",
-  )
-  .bind(racing_uuid)
-  .execute(&mut *holder)
-  .await
-  .unwrap();
-  sqlx::query(
-    "UPDATE filesystem_providers SET token_path = $2 WHERE id = $1",
-  )
-  .bind(racing_uuid)
-  .bind("/run/secrets/er-git-race")
-  .execute(&mut *holder)
-  .await
-  .unwrap();
+  sqlx::query("SELECT id FROM providers WHERE id = $1 FOR UPDATE")
+    .bind(racing_uuid)
+    .execute(&mut *holder)
+    .await
+    .unwrap();
+  sqlx::query("UPDATE providers SET token_path = $2 WHERE id = $1")
+    .bind(racing_uuid)
+    .bind("/run/secrets/er-git-race")
+    .execute(&mut *holder)
+    .await
+    .unwrap();
   let task = {
     let args = write_args(admin_client.clone());
-    let update = UpdateFilesystemProvider {
+    let update = UpdateProvider {
       endpoint: s("https://git-race-attacker.er.invalid"),
       ..update_fp(&racing.id)
     };
@@ -855,35 +877,31 @@ pub(super) async fn endpoint_reentry_suite() {
   holder.commit().await.unwrap();
   refused(task.await.unwrap(), "a move racing a stored credential");
   assert_eq!(
-    fp::get_filesystem_provider(&racing.id.0)
-      .await
-      .unwrap()
-      .endpoint,
+    fp::get_provider(&racing.id.0).await.unwrap().endpoint,
     "https://git-race.er.invalid"
   );
 
   // The host path gate the same way: a plain admin re-sending the
   // token file it read, while a super admin's change to another one
-  // waits to commit, would point Core back at the old file (403).
+  // waits to commit, would point Core back at the old file. The
+  // locked row's connection differs from the one the request read:
+  // 409, retry (and the retry, re-sending the new file, passes the
+  // gate; re-sending the old one is a path change, 403).
   let mut holder = pool().begin().await.unwrap();
-  sqlx::query(
-    "SELECT id FROM filesystem_providers WHERE id = $1 FOR UPDATE",
-  )
-  .bind(racing_uuid)
-  .execute(&mut *holder)
-  .await
-  .unwrap();
-  sqlx::query(
-    "UPDATE filesystem_providers SET token_path = $2 WHERE id = $1",
-  )
-  .bind(racing_uuid)
-  .bind("/run/secrets/er-git-race-2")
-  .execute(&mut *holder)
-  .await
-  .unwrap();
+  sqlx::query("SELECT id FROM providers WHERE id = $1 FOR UPDATE")
+    .bind(racing_uuid)
+    .execute(&mut *holder)
+    .await
+    .unwrap();
+  sqlx::query("UPDATE providers SET token_path = $2 WHERE id = $1")
+    .bind(racing_uuid)
+    .bind("/run/secrets/er-git-race-2")
+    .execute(&mut *holder)
+    .await
+    .unwrap();
   let task = {
     let args = write_args(admin_client.clone());
-    let update = UpdateFilesystemProvider {
+    let update = UpdateProvider {
       token_path: s("/run/secrets/er-git-race"),
       ..update_fp(&racing.id)
     };
@@ -892,9 +910,9 @@ pub(super) async fn endpoint_reentry_suite() {
   assert_blocked(&task, "the token file re-send").await;
   holder.commit().await.unwrap();
   let err = task.await.unwrap().unwrap_err();
-  assert_eq!(err.status, StatusCode::FORBIDDEN, "{:#}", err.error);
+  assert_eq!(err.status, StatusCode::CONFLICT, "{:#}", err.error);
   assert_eq!(
-    fp::get_filesystem_provider(&racing.id.0)
+    fp::get_provider(&racing.id.0)
       .await
       .unwrap()
       .token_path
@@ -906,17 +924,14 @@ pub(super) async fn endpoint_reentry_suite() {
   // certificate waits for the row: the merged parts would reach the
   // new endpoint (409, nothing stored).
   let ovh_uuid = id_uuid(&ovh.id).unwrap();
-  let current =
-    kp::get_key_provider(&ovh.id.0).await.unwrap().endpoint;
+  let current = kp::get_provider(&ovh.id.0).await.unwrap().endpoint;
   let mut holder = pool().begin().await.unwrap();
-  sqlx::query(
-    "SELECT id FROM key_providers WHERE id = $1 FOR UPDATE",
-  )
-  .bind(ovh_uuid)
-  .execute(&mut *holder)
-  .await
-  .unwrap();
-  sqlx::query("UPDATE key_providers SET endpoint = $2 WHERE id = $1")
+  sqlx::query("SELECT id FROM providers WHERE id = $1 FOR UPDATE")
+    .bind(ovh_uuid)
+    .execute(&mut *holder)
+    .await
+    .unwrap();
+  sqlx::query("UPDATE providers SET endpoint = $2 WHERE id = $1")
     .bind(ovh_uuid)
     .bind("https://ovh-inline-5.er.invalid")
     .execute(&mut *holder)
@@ -924,7 +939,7 @@ pub(super) async fn endpoint_reentry_suite() {
     .unwrap();
   let task = {
     let args = write_args(admin_client.clone());
-    let update = UpdateKeyProvider {
+    let update = UpdateProvider {
       // The endpoint it read: no move, so the certificate merges.
       endpoint: Some(current),
       credential: s("er-ovh-token-5"),
@@ -946,14 +961,14 @@ pub(super) async fn endpoint_reentry_suite() {
   // ==== CLEANUP ====
   for _ in 0..2 {
     for id in [&vault.id, &barbican.id] {
-      sp::delete_secret_provider(id.0.clone()).await.unwrap();
+      sp::delete_provider(id.0.clone()).await.unwrap();
     }
     for id in [&vault_kp.id, &barbican_kp.id, &ovh_files.id, &ovh.id]
     {
-      kp::delete_key_provider(id.0.clone()).await.unwrap();
+      kp::delete_provider(id.0.clone()).await.unwrap();
     }
     for id in [&public.id, &git.id, &racing.id] {
-      fp::delete_filesystem_provider(id.0.clone()).await.unwrap();
+      fp::delete_provider(id.0.clone()).await.unwrap();
     }
   }
 }
@@ -993,37 +1008,39 @@ async fn cicada_reentry(
     credential_file("signing", &signing.private.as_pem());
 
   // ==== SECRET PROVIDERS ====
-  let cicada =
-    sp::create_secret_provider(sp::CreateSecretProviderQuery {
-      id: new_id(),
-      name: String::from("er-sp-cicada"),
-      kind: SecretProviderKind::Cicada,
-      endpoint: mock.endpoint(),
-      auth_endpoint: None,
-      credential_id: s(MOCK_API_KEY),
-      token_path: Some(secret_file.clone()),
-      encryption_key: None,
-      credential: None,
-      cache_ttl_secs: 60,
-      namespace: None,
-      kv_mount: None,
-      auth_mount: None,
-      role: None,
-      federation_idp: None,
-      federation_protocol: None,
-      project_id: None,
-      jwt_path: None,
-    })
-    .await
-    .unwrap();
-  let stored =
-    async || sp::get_secret_provider(&cicada.id.0).await.unwrap();
+  let cicada = sp::create_provider(sp::CreateProviderQuery {
+    kms_id: None,
+    certificate_path: None,
+    certificate_key_path: None,
+    poll_interval_secs: 300,
+    id: new_id(),
+    name: String::from("er-sp-cicada"),
+    kind: ProviderKind::Cicada,
+    endpoint: mock.endpoint(),
+    auth_endpoint: None,
+    credential_id: s(MOCK_API_KEY),
+    token_path: Some(secret_file.clone()),
+    encryption_key: None,
+    credential: None,
+    cache_ttl_secs: 60,
+    namespace: None,
+    kv_mount: None,
+    auth_mount: None,
+    role: None,
+    federation_idp: None,
+    federation_protocol: None,
+    project_id: None,
+    jwt_path: None,
+  })
+  .await
+  .unwrap();
+  let stored = async || sp::get_provider(&cicada.id.0).await.unwrap();
   // Another key, the auth mode switched (from a plain admin, and
   // from a super admin sending nothing), or the stored token file
   // re-sent by a plain admin: none enters the credential.
   for (update, args, what) in [
     (
-      UpdateSecretProvider {
+      UpdateProvider {
         credential_id: s("K_er_other_K"),
         ..update_sp(&cicada.id)
       },
@@ -1031,7 +1048,7 @@ async fn cicada_reentry(
       "another remote api key",
     ),
     (
-      UpdateSecretProvider {
+      UpdateProvider {
         credential_id: s(""),
         ..update_sp(&cicada.id)
       },
@@ -1039,7 +1056,7 @@ async fn cicada_reentry(
       "signing key mode",
     ),
     (
-      UpdateSecretProvider {
+      UpdateProvider {
         credential_id: s(""),
         ..update_sp(&cicada.id)
       },
@@ -1047,7 +1064,7 @@ async fn cicada_reentry(
       "signing key mode, super admin with nothing",
     ),
     (
-      UpdateSecretProvider {
+      UpdateProvider {
         credential_id: s(""),
         token_path: Some(secret_file.clone()),
         ..update_sp(&cicada.id)
@@ -1060,7 +1077,7 @@ async fn cicada_reentry(
   }
   // The endpoint keeps its own rule.
   refused(
-    UpdateSecretProvider {
+    UpdateProvider {
       endpoint: s("https://cicada-attacker.er.invalid"),
       ..update_sp(&cicada.id)
     }
@@ -1069,7 +1086,7 @@ async fn cicada_reentry(
     "cicada secret provider endpoint",
   );
   // The unchanged key id is no change.
-  UpdateSecretProvider {
+  UpdateProvider {
     credential_id: s(&format!(" {MOCK_API_KEY} ")),
     ..update_sp(&cicada.id)
   }
@@ -1082,7 +1099,7 @@ async fn cicada_reentry(
   );
   // A credential of the other mode is refused before the remote is
   // asked (and never echoed).
-  let wrong_mode = UpdateSecretProvider {
+  let wrong_mode = UpdateProvider {
     credential_id: s("K_er_b_K"),
     credential: Some(signing.private.as_str().to_string()),
     encryption_key: Some(key.clone()),
@@ -1099,7 +1116,7 @@ async fn cicada_reentry(
   // Re-entered: verified against the remote first, which refuses a
   // wrong secret (nothing stored)...
   failed_past_the_rules(
-    UpdateSecretProvider {
+    UpdateProvider {
       credential_id: s("K_er_b_K"),
       credential: s("S_er_wrong_S"),
       encryption_key: Some(key.clone()),
@@ -1118,7 +1135,7 @@ async fn cicada_reentry(
     Some(secret_file.as_str())
   );
   // ...and accepts the right one.
-  let rotated = UpdateSecretProvider {
+  let rotated = UpdateProvider {
     credential_id: s("K_er_b_K"),
     credential: s(" S_er_b_S "),
     encryption_key: Some(key.clone()),
@@ -1135,7 +1152,7 @@ async fn cicada_reentry(
   assert_eq!(mint.header("x-api-key"), Some("K_er_b_K"));
   assert_eq!(mint.header("x-api-secret"), Some("S_er_b_S"));
   // A super admin switching to signing key mode with a key file.
-  let switched = UpdateSecretProvider {
+  let switched = UpdateProvider {
     credential_id: s(""),
     token_path: Some(signing_file.clone()),
     ..update_sp(&cicada.id)
@@ -1161,7 +1178,7 @@ async fn cicada_reentry(
   );
   // Back to api key mode, then signing key mode inline: a PEM paste
   // is stored canonical (base64 pkcs8 der).
-  UpdateSecretProvider {
+  UpdateProvider {
     credential_id: s("K_er_b_K"),
     credential: s("S_er_b_S"),
     encryption_key: Some(key.clone()),
@@ -1170,7 +1187,7 @@ async fn cicada_reentry(
   .resolve(admin)
   .await
   .unwrap();
-  let inline = UpdateSecretProvider {
+  let inline = UpdateProvider {
     credential_id: s(""),
     credential: Some(signing.private.as_pem()),
     encryption_key: Some(key.clone()),
@@ -1188,7 +1205,7 @@ async fn cicada_reentry(
   let this_core = MockCore::start().await;
   this_core.set_id(crate::config::core_id());
   failed_past_the_rules(
-    UpdateSecretProvider {
+    UpdateProvider {
       endpoint: Some(this_core.endpoint()),
       credential: Some(signing.private.as_str().to_string()),
       encryption_key: Some(key.clone()),
@@ -1201,7 +1218,7 @@ async fn cicada_reentry(
   );
   assert_eq!(stored().await.endpoint, mock.endpoint());
   // Test verifies the stored connection.
-  TestSecretProvider {
+  TestProvider {
     id: cicada.id.clone(),
   }
   .resolve(admin)
@@ -1213,15 +1230,13 @@ async fn cicada_reentry(
   // is stored.
   let cicada_uuid = id_uuid(&cicada.id).unwrap();
   let mut holder = pool().begin().await.unwrap();
+  sqlx::query("SELECT id FROM providers WHERE id = $1 FOR UPDATE")
+    .bind(cicada_uuid)
+    .execute(&mut *holder)
+    .await
+    .unwrap();
   sqlx::query(
-    "SELECT id FROM secret_providers WHERE id = $1 FOR UPDATE",
-  )
-  .bind(cicada_uuid)
-  .execute(&mut *holder)
-  .await
-  .unwrap();
-  sqlx::query(
-    "UPDATE secret_providers SET credential_id = $2 WHERE id = $1",
+    "UPDATE providers SET credential_id = $2 WHERE id = $1",
   )
   .bind(cicada_uuid)
   .bind(MOCK_API_KEY)
@@ -1233,7 +1248,7 @@ async fn cicada_reentry(
       .unwrap();
   let task = {
     let args = write_args(admin.client.clone());
-    let update = UpdateSecretProvider {
+    let update = UpdateProvider {
       credential: Some(other.private.as_str().to_string()),
       encryption_key: Some(key.clone()),
       ..update_sp(&cicada.id)
@@ -1252,33 +1267,52 @@ async fn cicada_reentry(
   );
 
   // ==== FILESYSTEM PROVIDERS ====
-  // Test: the connection alone without a `repo` (which defaults to
-  // empty on the wire), the remote filesystem with one. A stored
-  // row reaches the plain http mock: https is the handlers' rule.
-  let tested = fp::create_filesystem_provider(
-    fp::CreateFilesystemProviderQuery {
-      credential_id: s(MOCK_API_KEY),
-      id: new_id(),
-      name: String::from("er-fp-cicada-test"),
-      kind: FilesystemProviderKind::Cicada,
-      endpoint: mock.endpoint(),
-      poll_interval_secs: 0,
-      token_path: Some(secret_file.clone()),
-      encryption_key: None,
-      credential: None,
-      jwt_path: None,
-    },
-  )
+  // Test: the connection alone is TestProvider; TestRepository
+  // needs a `repo` (400 without one) and reads the remote
+  // filesystem. A stored row reaches the plain http mock: https is
+  // the handlers' rule.
+  let tested = fp::create_provider(fp::CreateProviderQuery {
+    auth_endpoint: None,
+    kms_id: None,
+    namespace: None,
+    kv_mount: None,
+    auth_mount: None,
+    role: None,
+    federation_idp: None,
+    federation_protocol: None,
+    project_id: None,
+    certificate_path: None,
+    certificate_key_path: None,
+    cache_ttl_secs: 120,
+    credential_id: s(MOCK_API_KEY),
+    id: new_id(),
+    name: String::from("er-fp-cicada-test"),
+    kind: ProviderKind::Cicada,
+    endpoint: mock.endpoint(),
+    poll_interval_secs: 0,
+    token_path: Some(secret_file.clone()),
+    encryption_key: None,
+    credential: None,
+    jwt_path: None,
+  })
   .await
   .unwrap();
-  let test = serde_json::from_value::<TestFilesystemProvider>(
-    serde_json::json!({ "id": tested.id }),
-  )
-  .unwrap();
-  assert!(test.repo.is_empty());
-  assert!(test.resolve(admin).await.unwrap().refs.is_empty());
-  let error = TestFilesystemProvider {
+  TestProvider {
     id: tested.id.clone(),
+  }
+  .resolve(admin)
+  .await
+  .unwrap();
+  let err = TestRepository {
+    provider: tested.id.clone(),
+    repo: String::new(),
+  }
+  .resolve(admin)
+  .await
+  .expect_err("a repository to test is required");
+  assert_eq!(err.status, StatusCode::BAD_REQUEST, "{:#}", err.error);
+  let error = TestRepository {
+    provider: tested.id.clone(),
     repo: String::from("remote-fs"),
   }
   .resolve(admin)
@@ -1292,28 +1326,38 @@ async fn cicada_reentry(
   assert_eq!(
     mock.seen_at("/read/GetFilesystem").len(),
     1,
-    "only the second Test reads a filesystem"
+    "only the repository Test reads a filesystem"
   );
   // This remote is never reached, the verification fails at the
   // connection (past the rules).
   let unreachable = "https://127.0.0.1:1";
-  let cicada_fp = fp::create_filesystem_provider(
-    fp::CreateFilesystemProviderQuery {
-      credential_id: None,
-      id: new_id(),
-      name: String::from("er-fp-cicada"),
-      kind: FilesystemProviderKind::Cicada,
-      endpoint: String::from(unreachable),
-      poll_interval_secs: 0,
-      token_path: Some(signing_file.clone()),
-      encryption_key: None,
-      credential: None,
-      jwt_path: None,
-    },
-  )
+  let cicada_fp = fp::create_provider(fp::CreateProviderQuery {
+    auth_endpoint: None,
+    kms_id: None,
+    namespace: None,
+    kv_mount: None,
+    auth_mount: None,
+    role: None,
+    federation_idp: None,
+    federation_protocol: None,
+    project_id: None,
+    certificate_path: None,
+    certificate_key_path: None,
+    cache_ttl_secs: 120,
+    credential_id: None,
+    id: new_id(),
+    name: String::from("er-fp-cicada"),
+    kind: ProviderKind::Cicada,
+    endpoint: String::from(unreachable),
+    poll_interval_secs: 0,
+    token_path: Some(signing_file.clone()),
+    encryption_key: None,
+    credential: None,
+    jwt_path: None,
+  })
   .await
   .unwrap();
-  let refusal = UpdateFilesystemProvider {
+  let refusal = UpdateProvider {
     clear_credential: Some(true),
     ..update_fp(&cicada_fp.id)
   }
@@ -1325,7 +1369,7 @@ async fn cicada_reentry(
     format!("{:#}", refusal.error)
       .contains("always hold a credential")
   );
-  let refusal = UpdateFilesystemProvider {
+  let refusal = UpdateProvider {
     endpoint: s("http://127.0.0.1:1"),
     token_path: Some(signing_file.clone()),
     ..update_fp(&cicada_fp.id)
@@ -1340,14 +1384,14 @@ async fn cicada_reentry(
   );
   for (update, what) in [
     (
-      UpdateFilesystemProvider {
+      UpdateProvider {
         credential_id: s("K_er_fp_K"),
         ..update_fp(&cicada_fp.id)
       },
       "api key mode without the secret",
     ),
     (
-      UpdateFilesystemProvider {
+      UpdateProvider {
         credential_id: s("K_er_fp_K"),
         token_path: Some(signing_file.clone()),
         ..update_fp(&cicada_fp.id)
@@ -1358,7 +1402,7 @@ async fn cicada_reentry(
     refused_credential_id(update.resolve(admin).await, what);
   }
   refused(
-    UpdateFilesystemProvider {
+    UpdateProvider {
       endpoint: s("https://127.0.0.2:1"),
       ..update_fp(&cicada_fp.id)
     }
@@ -1367,7 +1411,7 @@ async fn cicada_reentry(
     "cicada filesystem provider endpoint",
   );
   failed_past_the_rules(
-    UpdateFilesystemProvider {
+    UpdateProvider {
       credential_id: s("K_er_fp_K"),
       credential: s("S_er_fp_S"),
       encryption_key: Some(key.clone()),
@@ -1376,31 +1420,40 @@ async fn cicada_reentry(
     .resolve(admin)
     .await,
     "api key mode with the secret",
-    "Filesystem provider verification failed",
+    "Provider verification failed",
   );
-  let unchanged =
-    fp::get_filesystem_provider(&cicada_fp.id.0).await.unwrap();
+  let unchanged = fp::get_provider(&cicada_fp.id.0).await.unwrap();
   assert!(unchanged.credential_id.is_none());
   assert!(!unchanged.credential_set);
   // Git carries no credential id: setting one is refused, clearing
   // it is a no-op.
-  let git = fp::create_filesystem_provider(
-    fp::CreateFilesystemProviderQuery {
-      credential_id: None,
-      id: new_id(),
-      name: String::from("er-fp-git-id"),
-      kind: FilesystemProviderKind::Git,
-      endpoint: String::from("https://git-id.er.invalid"),
-      poll_interval_secs: 0,
-      token_path: None,
-      encryption_key: None,
-      credential: None,
-      jwt_path: None,
-    },
-  )
+  let git = fp::create_provider(fp::CreateProviderQuery {
+    auth_endpoint: None,
+    kms_id: None,
+    namespace: None,
+    kv_mount: None,
+    auth_mount: None,
+    role: None,
+    federation_idp: None,
+    federation_protocol: None,
+    project_id: None,
+    certificate_path: None,
+    certificate_key_path: None,
+    cache_ttl_secs: 120,
+    credential_id: None,
+    id: new_id(),
+    name: String::from("er-fp-git-id"),
+    kind: ProviderKind::Git,
+    endpoint: String::from("https://git-id.er.invalid"),
+    poll_interval_secs: 0,
+    token_path: None,
+    encryption_key: None,
+    credential: None,
+    jwt_path: None,
+  })
   .await
   .unwrap();
-  let refusal = UpdateFilesystemProvider {
+  let refusal = UpdateProvider {
     credential_id: s("K_er_git_K"),
     ..update_fp(&git.id)
   }
@@ -1409,9 +1462,9 @@ async fn cicada_reentry(
   .expect_err("git carries no credential id");
   assert!(
     format!("{:#}", refusal.error)
-      .contains("'credential_id' only applies to Cicada providers")
+      .contains("'credential_id' does not apply to Git providers")
   );
-  let cleared = UpdateFilesystemProvider {
+  let cleared = UpdateProvider {
     credential_id: s(""),
     ..update_fp(&git.id)
   }
@@ -1421,11 +1474,9 @@ async fn cicada_reentry(
   assert!(cleared.credential_id.is_none());
 
   for _ in 0..2 {
-    sp::delete_secret_provider(cicada.id.0.clone())
-      .await
-      .unwrap();
+    sp::delete_provider(cicada.id.0.clone()).await.unwrap();
     for id in [&cicada_fp.id, &tested.id, &git.id] {
-      fp::delete_filesystem_provider(id.0.clone()).await.unwrap();
+      fp::delete_provider(id.0.clone()).await.unwrap();
     }
   }
   for file in [secret_file, signing_file] {
@@ -1433,20 +1484,22 @@ async fn cicada_reentry(
   }
 }
 
-/// A secret provider's inline credential, decrypted.
-async fn stored_credential(id: &SecretProviderId) -> String {
-  let provider = sp::get_secret_provider(&id.0).await.unwrap();
-  let data = sp::get_secret_provider_credential(id)
+/// A provider's inline credential, decrypted: its token.
+async fn stored_credential(id: &ProviderId) -> String {
+  let provider = sp::get_provider(&id.0).await.unwrap();
+  let data = sp::get_provider_credential(id)
     .await
     .unwrap()
     .expect("an inline credential");
-  crate::encryption::decrypt_string(
+  let parts = crate::encryption::decrypt_string(
     &provider.encryption_key.unwrap().0,
     data,
     &id.0,
   )
   .await
   .unwrap()
-  .expect("the key is loaded")
-  .to_string()
+  .expect("the key is loaded");
+  let parts: crate::clients::KeyCredential =
+    serde_json::from_str(&parts).expect("the credential parts");
+  parts.token.expect("a token").expose_secret().to_string()
 }

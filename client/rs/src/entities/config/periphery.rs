@@ -542,7 +542,7 @@ pub struct PeripheryConfig {
   /// staleness bound. Changes normally arrive as pushed change
   /// notifications over the Core websocket and sync within a
   /// second; a full sync additionally runs at least this often to
-  /// cover anything push cannot detect (external secret providers
+  /// cover anything push cannot detect (secret mappings on providers
   /// whose state cannot be fingerprinted, a dropped notification).
   /// Mounts on environments with such volatile external secrets
   /// may want a shorter per-mount `sync=` again.

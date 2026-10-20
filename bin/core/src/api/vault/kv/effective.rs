@@ -14,8 +14,8 @@ use std::fmt::Write as _;
 use cicada_client::entities::{
   Iso8601Timestamp,
   environment::{EnvironmentId, EnvironmentRecord},
+  provider::ProviderRecord,
   secret_mapping::SecretMappingRecord,
-  secret_provider::SecretProviderRecord,
 };
 use mogh_error::AddStatusCodeError as _;
 use tracing::debug;
@@ -147,7 +147,7 @@ pub(super) fn mapping_failure(
 /// refetching.
 async fn mapped_version(
   mapping: &SecretMappingRecord,
-  provider: &SecretProviderRecord,
+  provider: &ProviderRecord,
 ) -> i32 {
   let mut input = format!("mapping {}\n", mapping.id.0);
   match crate::secret_providers::mapping_remote_state(

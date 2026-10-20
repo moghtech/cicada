@@ -1,10 +1,10 @@
 use cicada_client::{
   api::write::UpdateSecretMapping,
   entities::{
+    provider::{ProviderId, ProviderKind},
     secret_mapping::{
       SecretMappingId, SecretMappingMode, SecretMappingRecord,
     },
-    secret_provider::{SecretProviderId, SecretProviderKind},
   },
 };
 use mogh_error::StatusCode;
@@ -12,7 +12,7 @@ use mogh_resolver::Resolve as _;
 
 use super::*;
 use crate::db::{
-  query::{secret_mapping as sm, secret_provider as sp},
+  query::{provider as sp, secret_mapping as sm},
   sql::new_id,
 };
 
@@ -52,63 +52,66 @@ pub(super) async fn secret_mapping_update_suite() {
   let vault_token = credential_file("vault", "smu-vault-token");
   let cicada_secret = credential_file("cicada", MOCK_API_SECRET);
 
-  let provider = async |name: &str,
-                        kind,
-                        endpoint: Option<String>| {
-    let (auth_endpoint, credential_id, token_path) = match kind {
-      SecretProviderKind::Vault => (None, None, vault_token.clone()),
-      SecretProviderKind::Barbican => (
-        Some(String::from("https://keystone.smu.invalid:5000")),
-        Some(String::from("smu-app-cred")),
-        String::from("/run/secrets/smu"),
-      ),
-      SecretProviderKind::Cicada => (
-        None,
-        Some(String::from(MOCK_API_KEY)),
-        cicada_secret.clone(),
-      ),
+  let provider =
+    async |name: &str, kind, endpoint: Option<String>| {
+      let (auth_endpoint, credential_id, token_path) = match kind {
+        ProviderKind::Vault => (None, None, vault_token.clone()),
+        ProviderKind::Barbican => (
+          Some(String::from("https://keystone.smu.invalid:5000")),
+          Some(String::from("smu-app-cred")),
+          String::from("/run/secrets/smu"),
+        ),
+        ProviderKind::Cicada => (
+          None,
+          Some(String::from(MOCK_API_KEY)),
+          cicada_secret.clone(),
+        ),
+        ProviderKind::OvhKms | ProviderKind::Git => {
+          unreachable!("no secret provider of that kind")
+        }
+      };
+      sp::create_provider(sp::CreateProviderQuery {
+        kms_id: None,
+        certificate_path: None,
+        certificate_key_path: None,
+        poll_interval_secs: 300,
+        id: new_id(),
+        name: String::from(name),
+        kind,
+        endpoint: endpoint
+          .unwrap_or_else(|| format!("https://{name}.smu.invalid")),
+        auth_endpoint,
+        credential_id,
+        token_path: Some(token_path),
+        encryption_key: None,
+        credential: None,
+        cache_ttl_secs: 60,
+        namespace: None,
+        kv_mount: None,
+        auth_mount: None,
+        role: None,
+        federation_idp: None,
+        federation_protocol: None,
+        project_id: None,
+        jwt_path: None,
+      })
+      .await
+      .unwrap()
     };
-    sp::create_secret_provider(sp::CreateSecretProviderQuery {
-      id: new_id(),
-      name: String::from(name),
-      kind,
-      endpoint: endpoint
-        .unwrap_or_else(|| format!("https://{name}.smu.invalid")),
-      auth_endpoint,
-      credential_id,
-      token_path: Some(token_path),
-      encryption_key: None,
-      credential: None,
-      cache_ttl_secs: 60,
-      namespace: None,
-      kv_mount: None,
-      auth_mount: None,
-      role: None,
-      federation_idp: None,
-      federation_protocol: None,
-      project_id: None,
-      jwt_path: None,
-    })
-    .await
-    .unwrap()
-  };
   let vault = provider(
     "smu-vault",
-    SecretProviderKind::Vault,
+    ProviderKind::Vault,
     Some(vault_mock.endpoint()),
   )
   .await;
   let barbican =
-    provider("smu-barbican", SecretProviderKind::Barbican, None)
-      .await;
+    provider("smu-barbican", ProviderKind::Barbican, None).await;
   let archived =
-    provider("smu-archived", SecretProviderKind::Vault, None).await;
-  sp::delete_secret_provider(archived.id.0.clone())
-    .await
-    .unwrap();
+    provider("smu-archived", ProviderKind::Vault, None).await;
+  sp::delete_provider(archived.id.0.clone()).await.unwrap();
 
   let mapping = async |name: &str,
-                       provider: &SecretProviderId,
+                       provider: &ProviderId,
                        mode,
                        path: &str,
                        field: Option<&str>| {
@@ -405,7 +408,7 @@ pub(super) async fn secret_mapping_update_suite() {
   // mapping exists, the reference is the mistake).
   for (label, provider) in [
     ("archived provider", archived.id.clone()),
-    ("unknown provider", SecretProviderId::from_u128(1)),
+    ("unknown provider", ProviderId::from_u128(1)),
   ] {
     refused(
       label,
@@ -476,7 +479,7 @@ pub(super) async fn secret_mapping_update_suite() {
   // mapping against the remote).
   let cicada = provider(
     "smu-cicada",
-    SecretProviderKind::Cicada,
+    ProviderKind::Cicada,
     Some(cicada_mock.endpoint()),
   )
   .await;
@@ -650,9 +653,7 @@ pub(super) async fn secret_mapping_update_suite() {
     .await
     .unwrap();
   for _ in 0..2 {
-    sp::delete_secret_provider(cicada.id.0.clone())
-      .await
-      .unwrap();
+    sp::delete_provider(cicada.id.0.clone()).await.unwrap();
   }
 
   // ==== verification against the remote store ====
@@ -762,15 +763,9 @@ pub(super) async fn secret_mapping_update_suite() {
     sm::delete_secret_mapping(id.0.clone()).await.unwrap();
   }
   for provider in [&vault.id, &barbican.id] {
-    sp::delete_secret_provider(provider.0.clone())
-      .await
-      .unwrap();
-    sp::delete_secret_provider(provider.0.clone())
-      .await
-      .unwrap();
+    sp::delete_provider(provider.0.clone()).await.unwrap();
+    sp::delete_provider(provider.0.clone()).await.unwrap();
   }
-  sp::delete_secret_provider(archived.id.0.clone())
-    .await
-    .unwrap();
+  sp::delete_provider(archived.id.0.clone()).await.unwrap();
   purge_env(&env).await;
 }

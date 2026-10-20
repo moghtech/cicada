@@ -7,25 +7,29 @@ use super::*;
 /// reuse.
 pub(super) async fn secret_providers_suite() {
   use cicada_client::{
-    api::write::{UpdateSecretMapping, UpdateSecretProvider},
+    api::write::{UpdateProvider, UpdateSecretMapping},
     entities::{
+      provider::ProviderKind,
       secret_mapping::{SecretMappingId, SecretMappingMode},
-      secret_provider::SecretProviderKind,
     },
   };
 
+  use crate::db::query::provider as sp;
   use crate::db::query::secret_mapping as sm;
-  use crate::db::query::secret_provider as sp;
   use crate::db::sql::new_id;
 
   fn vault_query(
     id: uuid::Uuid,
     name: &str,
-  ) -> sp::CreateSecretProviderQuery {
-    sp::CreateSecretProviderQuery {
+  ) -> sp::CreateProviderQuery {
+    sp::CreateProviderQuery {
+      kms_id: None,
+      certificate_path: None,
+      certificate_key_path: None,
+      poll_interval_secs: 300,
       id,
       name: String::from(name),
-      kind: SecretProviderKind::Vault,
+      kind: ProviderKind::Vault,
       endpoint: String::from("https://vault.example.com:8200"),
       auth_endpoint: None,
       credential_id: None,
@@ -69,41 +73,44 @@ pub(super) async fn secret_providers_suite() {
   let sp_unclaimed = environment("sp-unclaimed").await;
 
   // The provider is just the connection: endpoint + credential.
+  let before = sp::count_providers().await.unwrap();
   let vault_id = new_id();
-  let vault =
-    sp::create_secret_provider(vault_query(vault_id, "vault"))
-      .await
-      .unwrap();
-  assert_eq!(sp::count_secret_providers().await.unwrap(), 1);
-
-  // Barbican providers store the Keystone connection config.
-  let barbican =
-    sp::create_secret_provider(sp::CreateSecretProviderQuery {
-      id: new_id(),
-      name: String::from("barbican"),
-      kind: SecretProviderKind::Barbican,
-      endpoint: String::from("https://keymanager.example.com:9311"),
-      auth_endpoint: Some(String::from(
-        "https://keystone.example.com:5000",
-      )),
-      credential_id: Some(String::from("app-cred-id")),
-      token_path: Some(String::from("/run/secrets/keystone")),
-      encryption_key: None,
-      credential: None,
-      cache_ttl_secs: 60,
-      namespace: None,
-      kv_mount: None,
-      auth_mount: None,
-      role: None,
-      federation_idp: None,
-      federation_protocol: None,
-      project_id: None,
-      jwt_path: None,
-    })
+  let vault = sp::create_provider(vault_query(vault_id, "vault"))
     .await
     .unwrap();
+  assert_eq!(sp::count_providers().await.unwrap(), before + 1);
+
+  // Barbican providers store the Keystone connection config.
+  let barbican = sp::create_provider(sp::CreateProviderQuery {
+    kms_id: None,
+    certificate_path: None,
+    certificate_key_path: None,
+    poll_interval_secs: 300,
+    id: new_id(),
+    name: String::from("barbican"),
+    kind: ProviderKind::Barbican,
+    endpoint: String::from("https://keymanager.example.com:9311"),
+    auth_endpoint: Some(String::from(
+      "https://keystone.example.com:5000",
+    )),
+    credential_id: Some(String::from("app-cred-id")),
+    token_path: Some(String::from("/run/secrets/keystone")),
+    encryption_key: None,
+    credential: None,
+    cache_ttl_secs: 60,
+    namespace: None,
+    kv_mount: None,
+    auth_mount: None,
+    role: None,
+    federation_idp: None,
+    federation_protocol: None,
+    project_id: None,
+    jwt_path: None,
+  })
+  .await
+  .unwrap();
   assert_eq!(
-    sp::get_secret_provider(&barbican.id.0)
+    sp::get_provider(&barbican.id.0)
       .await
       .unwrap()
       .auth_endpoint
@@ -366,8 +373,14 @@ pub(super) async fn secret_providers_suite() {
   )
   .await
   .unwrap();
-  let stored = sp::update_secret_provider(
-    UpdateSecretProvider {
+  let stored = sp::update_provider(
+    UpdateProvider {
+      certificate: None,
+      certificate_key: None,
+      certificate_path: None,
+      certificate_key_path: None,
+      clear_credential: None,
+      poll_interval_secs: None,
       id: vault.id.clone(),
       name: None,
       endpoint: None,
@@ -389,11 +402,14 @@ pub(super) async fn secret_providers_suite() {
     sp::UpdateCredential::Inline(
       key.id.clone(),
       encrypted_data("sp"),
+      None,
     ),
     sp::ClearFields {
       credential_id: false,
       jwt_path: false,
+      ..Default::default()
     },
+    |_, _| Ok(()),
     |_| Ok(()),
   )
   .await
@@ -402,7 +418,7 @@ pub(super) async fn secret_providers_suite() {
   assert!(stored.token_path.is_none());
   assert_eq!(stored.cache_ttl_secs, 300);
   assert_eq!(
-    sp::get_secret_provider_credential(&vault.id)
+    sp::get_provider_credential(&vault.id)
       .await
       .unwrap()
       .unwrap()
@@ -418,8 +434,14 @@ pub(super) async fn secret_providers_suite() {
     .unwrap()
   );
   // Switching back to a token file clears the stored credential.
-  let filed = sp::update_secret_provider(
-    UpdateSecretProvider {
+  let filed = sp::update_provider(
+    UpdateProvider {
+      certificate: None,
+      certificate_key: None,
+      certificate_path: None,
+      certificate_key_path: None,
+      clear_credential: None,
+      poll_interval_secs: None,
       id: vault.id.clone(),
       name: None,
       endpoint: None,
@@ -438,18 +460,20 @@ pub(super) async fn secret_providers_suite() {
       project_id: None,
       jwt_path: None,
     },
-    sp::UpdateCredential::File,
+    sp::UpdateCredential::Clear,
     sp::ClearFields {
       credential_id: false,
       jwt_path: false,
+      ..Default::default()
     },
+    |_, _| Ok(()),
     |_| Ok(()),
   )
   .await
   .unwrap();
   assert!(!filed.credential_set);
   assert!(
-    sp::get_secret_provider_credential(&vault.id)
+    sp::get_provider_credential(&vault.id)
       .await
       .unwrap()
       .is_none()
@@ -457,8 +481,14 @@ pub(super) async fn secret_providers_suite() {
 
   // The credential id sets like any optional field, and the clear
   // flag NULLs it (an absent field leaves it unchanged).
-  let with_role = sp::update_secret_provider(
-    UpdateSecretProvider {
+  let with_role = sp::update_provider(
+    UpdateProvider {
+      certificate: None,
+      certificate_key: None,
+      certificate_path: None,
+      certificate_key_path: None,
+      clear_credential: None,
+      poll_interval_secs: None,
       id: vault.id.clone(),
       name: None,
       endpoint: None,
@@ -481,7 +511,9 @@ pub(super) async fn secret_providers_suite() {
     sp::ClearFields {
       credential_id: false,
       jwt_path: false,
+      ..Default::default()
     },
+    |_, _| Ok(()),
     |_| Ok(()),
   )
   .await
@@ -490,8 +522,14 @@ pub(super) async fn secret_providers_suite() {
     with_role.credential_id.as_deref(),
     Some("approle-role-id")
   );
-  let kept = sp::update_secret_provider(
-    UpdateSecretProvider {
+  let kept = sp::update_provider(
+    UpdateProvider {
+      certificate: None,
+      certificate_key: None,
+      certificate_path: None,
+      certificate_key_path: None,
+      clear_credential: None,
+      poll_interval_secs: None,
       id: vault.id.clone(),
       name: None,
       endpoint: None,
@@ -514,14 +552,22 @@ pub(super) async fn secret_providers_suite() {
     sp::ClearFields {
       credential_id: false,
       jwt_path: false,
+      ..Default::default()
     },
+    |_, _| Ok(()),
     |_| Ok(()),
   )
   .await
   .unwrap();
   assert_eq!(kept.credential_id.as_deref(), Some("approle-role-id"));
-  let cleared = sp::update_secret_provider(
-    UpdateSecretProvider {
+  let cleared = sp::update_provider(
+    UpdateProvider {
+      certificate: None,
+      certificate_key: None,
+      certificate_path: None,
+      certificate_key_path: None,
+      clear_credential: None,
+      poll_interval_secs: None,
       id: vault.id.clone(),
       name: None,
       endpoint: None,
@@ -544,7 +590,9 @@ pub(super) async fn secret_providers_suite() {
     sp::ClearFields {
       credential_id: true,
       jwt_path: false,
+      ..Default::default()
     },
+    |_, _| Ok(()),
     |_| Ok(()),
   )
   .await
@@ -553,9 +601,8 @@ pub(super) async fn secret_providers_suite() {
 
   // Archiving the provider suspends resolution but KEEPS the
   // mappings.
-  let archived = sp::delete_secret_provider(vault.id.0.clone())
-    .await
-    .unwrap();
+  let archived =
+    sp::delete_provider(vault.id.0.clone()).await.unwrap();
   assert!(archived.archived.is_some());
   assert_eq!(
     sm::mapping_ids_for_provider(&vault.id).await.unwrap().len(),
@@ -570,7 +617,7 @@ pub(super) async fn secret_providers_suite() {
 
   // Restore: the mappings resolve again.
   let restored =
-    sp::restore_secret_provider(vault.id.clone()).await.unwrap();
+    sp::restore_provider(vault.id.clone()).await.unwrap();
   assert!(restored.archived.is_none());
   assert_eq!(
     sm::mappings_for_environments(std::slice::from_ref(&sp_prod))
@@ -591,17 +638,10 @@ pub(super) async fn secret_providers_suite() {
   );
 
   // Purging the provider cascades its mappings.
-  sp::delete_secret_provider(vault.id.0.clone())
-    .await
-    .unwrap();
-  sp::delete_secret_provider(vault.id.0.clone())
-    .await
-    .unwrap();
+  sp::delete_provider(vault.id.0.clone()).await.unwrap();
+  sp::delete_provider(vault.id.0.clone()).await.unwrap();
   assert_eq!(
-    sp::get_secret_provider(&vault.id.0)
-      .await
-      .unwrap_err()
-      .status,
+    sp::get_provider(&vault.id.0).await.unwrap_err().status,
     axum::http::StatusCode::NOT_FOUND
   );
   assert_eq!(
@@ -650,40 +690,41 @@ pub(super) async fn secret_providers_suite() {
   );
 
   // A credential move is compare-and-swap on the envelope it read
-  // (like every other envelope move): an UpdateSecretProvider that
+  // (like every other envelope move): an UpdateProvider that
   // stored a fresh credential in between is never silently
   // reverted to the old one.
-  let cas =
-    sp::create_secret_provider(sp::CreateSecretProviderQuery {
-      id: new_id(),
-      name: String::from("vault-cas"),
-      kind: SecretProviderKind::Vault,
-      endpoint: String::from("https://vault.example.com:8200"),
-      auth_endpoint: None,
-      credential_id: None,
-      token_path: None,
-      encryption_key: Some(crate::db::sql::id_uuid(&key.id).unwrap()),
-      credential: Some(encrypted_data("sp-cas")),
-      cache_ttl_secs: 120,
-      namespace: None,
-      kv_mount: None,
-      auth_mount: None,
-      role: None,
-      federation_idp: None,
-      federation_protocol: None,
-      project_id: None,
-      jwt_path: None,
-    })
-    .await
-    .unwrap();
-  let read = sp::get_secret_provider_credential(&cas.id)
-    .await
-    .unwrap()
-    .unwrap();
+  let cas = sp::create_provider(sp::CreateProviderQuery {
+    kms_id: None,
+    certificate_path: None,
+    certificate_key_path: None,
+    poll_interval_secs: 300,
+    id: new_id(),
+    name: String::from("vault-cas"),
+    kind: ProviderKind::Vault,
+    endpoint: String::from("https://vault.example.com:8200"),
+    auth_endpoint: None,
+    credential_id: None,
+    token_path: None,
+    encryption_key: Some(crate::db::sql::id_uuid(&key.id).unwrap()),
+    credential: Some(encrypted_data("sp-cas")),
+    cache_ttl_secs: 120,
+    namespace: None,
+    kv_mount: None,
+    auth_mount: None,
+    role: None,
+    federation_idp: None,
+    federation_protocol: None,
+    project_id: None,
+    jwt_path: None,
+  })
+  .await
+  .unwrap();
+  let read =
+    sp::get_provider_credential(&cas.id).await.unwrap().unwrap();
   // The concurrent credential update lands after the move read
   // the envelope it means to rewrap.
   assert!(
-    sp::update_secret_provider_credential_if(
+    sp::update_provider_credential_if(
       &cas.id,
       &key.id,
       encrypted_data("sp-cas-new"),
@@ -701,10 +742,8 @@ pub(super) async fn secret_providers_suite() {
   .await
   .expect_err("a move from a stale read must not land");
   assert_eq!(refused.status, axum::http::StatusCode::CONFLICT);
-  let current = sp::get_secret_provider_credential(&cas.id)
-    .await
-    .unwrap()
-    .unwrap();
+  let current =
+    sp::get_provider_credential(&cas.id).await.unwrap().unwrap();
   assert_eq!(
     current.data, "sp-cas-new-data",
     "the concurrent credential survives the refused move"
@@ -719,28 +758,34 @@ pub(super) async fn secret_providers_suite() {
   .await
   .unwrap();
   assert_eq!(
-    sp::get_secret_provider_credential(&cas.id)
+    sp::get_provider_credential(&cas.id)
       .await
       .unwrap()
       .unwrap()
       .data,
     "sp-cas-moved-data"
   );
-  sp::delete_secret_provider(cas.id.0.clone()).await.unwrap();
-  sp::delete_secret_provider(cas.id.0.clone()).await.unwrap();
+  sp::delete_provider(cas.id.0.clone()).await.unwrap();
+  sp::delete_provider(cas.id.0.clone()).await.unwrap();
 
   // Endpoints never carry URL userinfo: a token pasted in as
   // `https://<token>@host` would ride along everywhere the
   // endpoint shows up, where a credential never goes. 400 at
   // create and at update, before any connection is attempted
   // (`http://` stays allowed here, in-cluster OpenBao is common).
-  use cicada_client::api::write::CreateSecretProvider;
+  use cicada_client::api::write::CreateProvider;
   use mogh_resolver::Resolve as _;
   let args =
     write_args(super_admin_client("sp-endpoint-admin").await);
-  let refused = CreateSecretProvider {
+  let refused = CreateProvider {
+    kms_id: None,
+    certificate: None,
+    certificate_key: None,
+    certificate_path: None,
+    certificate_key_path: None,
+    poll_interval_secs: None,
     name: String::from("vault-userinfo"),
-    kind: SecretProviderKind::Vault,
+    kind: ProviderKind::Vault,
     endpoint: String::from("https://token@vault.example.com:8200"),
     auth_endpoint: None,
     credential_id: None,
@@ -767,7 +812,13 @@ pub(super) async fn secret_providers_suite() {
     "{:#}",
     refused.error
   );
-  let refused = UpdateSecretProvider {
+  let refused = UpdateProvider {
+    certificate: None,
+    certificate_key: None,
+    certificate_path: None,
+    certificate_key_path: None,
+    clear_credential: None,
+    poll_interval_secs: None,
     id: barbican.id.clone(),
     name: None,
     endpoint: None,
@@ -793,7 +844,7 @@ pub(super) async fn secret_providers_suite() {
   .expect_err("userinfo endpoints are refused");
   assert_eq!(refused.status, axum::http::StatusCode::BAD_REQUEST);
   assert_eq!(
-    sp::get_secret_provider(&barbican.id.0)
+    sp::get_provider(&barbican.id.0)
       .await
       .unwrap()
       .auth_endpoint
@@ -804,9 +855,15 @@ pub(super) async fn secret_providers_suite() {
 
   // auth_endpoint is Barbican's Keystone endpoint: any other kind
   // is refused it at create, never silently drops it.
-  let refused = CreateSecretProvider {
+  let refused = CreateProvider {
+    kms_id: None,
+    certificate: None,
+    certificate_key: None,
+    certificate_path: None,
+    certificate_key_path: None,
+    poll_interval_secs: None,
     name: String::from("vault-auth-endpoint"),
-    kind: SecretProviderKind::Vault,
+    kind: ProviderKind::Vault,
     endpoint: String::from("https://vault.example.com:8200"),
     auth_endpoint: Some(String::from(
       "https://keystone.example.com:5000",
@@ -827,7 +884,9 @@ pub(super) async fn secret_providers_suite() {
   }
   .resolve(&args)
   .await
-  .expect_err("'auth_endpoint' only applies to Barbican");
+  .expect_err(
+    "'auth_endpoint' only applies to 'Barbican' and 'OvhKms'",
+  );
   assert_eq!(refused.status, axum::http::StatusCode::BAD_REQUEST);
   assert!(
     format!("{:#}", refused.error).contains("auth_endpoint"),
@@ -846,10 +905,16 @@ pub(super) async fn secret_providers_suite() {
   let signing =
     mogh_pki::EncodedKeyPair::generate(mogh_pki::PkiKind::Signature)
       .unwrap();
-  let cicada = |credential_id: Option<&str>, credential: &str| {
-    CreateSecretProvider {
+  let cicada =
+    |credential_id: Option<&str>, credential: &str| CreateProvider {
+      kms_id: None,
+      certificate: None,
+      certificate_key: None,
+      certificate_path: None,
+      certificate_key_path: None,
+      poll_interval_secs: None,
       name: String::from("sp-cicada-refused"),
-      kind: SecretProviderKind::Cicada,
+      kind: ProviderKind::Cicada,
       endpoint: String::from("https://cicada.example.com"),
       auth_endpoint: None,
       credential_id: credential_id.map(String::from),
@@ -865,19 +930,18 @@ pub(super) async fn secret_providers_suite() {
       federation_protocol: None,
       project_id: None,
       jwt_path: None,
-    }
-  };
-  let providers = sp::count_secret_providers().await.unwrap();
+    };
+  let providers = sp::count_providers().await.unwrap();
   let public_pem = signing.public.as_pem();
   for (request, expected) in [
     (
-      CreateSecretProvider {
+      CreateProvider {
         auth_endpoint: Some(String::from(
           "https://keystone.example.com:5000",
         )),
         ..cicada(None, signing.private.as_str())
       },
-      "'auth_endpoint' only applies to Barbican",
+      "'auth_endpoint' only applies to 'Barbican' and 'OvhKms'",
     ),
     (
       cicada(Some("role-id"), "S_sp_cicada_secret_S"),
@@ -903,21 +967,21 @@ pub(super) async fn secret_providers_suite() {
     (cicada(None, signing.public.as_str()), "is a public key"),
     (cicada(None, "shortkey"), "A raw key is not accepted"),
     (
-      CreateSecretProvider {
+      CreateProvider {
         endpoint: String::from("file:///var/lib/cicada"),
         ..cicada(None, signing.private.as_str())
       },
       "must be an https:// (or http://) url",
     ),
     (
-      CreateSecretProvider {
+      CreateProvider {
         endpoint: String::from("https://cicada.example.com/#f"),
         ..cicada(None, signing.private.as_str())
       },
       "must not carry a query or a fragment",
     ),
     (
-      CreateSecretProvider {
+      CreateProvider {
         endpoint: String::from("https://cicada.example.com/?q=1"),
         ..cicada(None, signing.private.as_str())
       },
@@ -941,14 +1005,10 @@ pub(super) async fn secret_providers_suite() {
       "the credential is echoed: {message}"
     );
   }
-  assert_eq!(sp::count_secret_providers().await.unwrap(), providers);
+  assert_eq!(sp::count_providers().await.unwrap(), providers);
 
-  sp::delete_secret_provider(barbican.id.0.clone())
-    .await
-    .unwrap();
-  sp::delete_secret_provider(barbican.id.0.clone())
-    .await
-    .unwrap();
+  sp::delete_provider(barbican.id.0.clone()).await.unwrap();
+  sp::delete_provider(barbican.id.0.clone()).await.unwrap();
   query::encryption_key::delete_encryption_key(key.id.0.clone())
     .await
     .unwrap();

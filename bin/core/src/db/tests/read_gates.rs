@@ -4,12 +4,10 @@ use cicada_client::{
     checkpoint::{CheckpointId, CheckpointTarget},
     device::DeviceId,
     encryption_key::EncryptionKeyId,
-    filesystem_provider::FilesystemProviderId,
-    key_provider::KeyProviderId,
     onboarding_key::OnboardingKeyId,
+    provider::ProviderId,
     secret::SecretId,
     secret_mapping::SecretMappingId,
-    secret_provider::SecretProviderId,
   },
 };
 use mogh_error::StatusCode;
@@ -57,12 +55,10 @@ fn read_gate(method: ReadRequestMethod) -> ReadGate {
   let checkpoint = || CheckpointId::from_u128(1);
   let device = || DeviceId::from_u128(1);
   let key = || EncryptionKeyId::from_u128(1);
-  let fs_provider = || FilesystemProviderId::from_u128(1);
-  let key_provider = || KeyProviderId::from_u128(1);
   let onboarding_key = || OnboardingKeyId::from_u128(1);
   let secret = || SecretId::from_u128(1);
   let mapping = || SecretMappingId::from_u128(1);
-  let secret_provider = || SecretProviderId::from_u128(1);
+  let secret_provider = || ProviderId::from_u128(1);
   let user = || UserId::from_u128(1).0.to_string();
 
   match method {
@@ -201,72 +197,26 @@ fn read_gate(method: ReadRequestMethod) -> ReadGate {
     M::GetSecretMapping => {
       Users(R::GetSecretMapping(GetSecretMapping { id: mapping() }))
     }
-    // ==== SECRET PROVIDER ====
-    M::ListSecretProviders => {
-      Users(R::ListSecretProviders(ListSecretProviders {
-        terms: Vec::new(),
-        limit: None,
-        page: None,
-        sort_by: Default::default(),
-        sort_desc: None,
-      }))
-    }
-    M::ListArchivedSecretProviders => Admin(
-      R::ListArchivedSecretProviders(ListArchivedSecretProviders {
-        terms: Vec::new(),
-        limit: None,
-        page: None,
-      }),
-    ),
-    M::GetSecretProvider => {
-      Users(R::GetSecretProvider(GetSecretProvider {
-        id: secret_provider(),
-      }))
-    }
-    // ==== FILESYSTEM PROVIDER ====
-    M::ListFilesystemProviders => {
-      Users(R::ListFilesystemProviders(ListFilesystemProviders {
-        terms: Vec::new(),
-        limit: None,
-        page: None,
-        sort_by: Default::default(),
-        sort_desc: None,
-      }))
-    }
-    M::ListArchivedFilesystemProviders => {
-      Admin(R::ListArchivedFilesystemProviders(
-        ListArchivedFilesystemProviders {
-          terms: Vec::new(),
-          limit: None,
-          page: None,
-        },
-      ))
-    }
-    M::GetFilesystemProvider => {
-      Users(R::GetFilesystemProvider(GetFilesystemProvider {
-        id: fs_provider(),
-      }))
-    }
-    // ==== KEY PROVIDER ====
-    M::ListKeyProviders => {
-      Users(R::ListKeyProviders(ListKeyProviders {
-        terms: Vec::new(),
-        limit: None,
-        page: None,
-        sort_by: Default::default(),
-        sort_desc: None,
-      }))
-    }
-    M::ListArchivedKeyProviders => {
-      Admin(R::ListArchivedKeyProviders(ListArchivedKeyProviders {
+    // ==== PROVIDER ====
+    M::ListProviders => Users(R::ListProviders(ListProviders {
+      kind: None,
+      serves: None,
+      terms: Vec::new(),
+      limit: None,
+      page: None,
+      sort_by: Default::default(),
+      sort_desc: None,
+    })),
+    M::ListArchivedProviders => {
+      Admin(R::ListArchivedProviders(ListArchivedProviders {
         terms: Vec::new(),
         limit: None,
         page: None,
       }))
     }
-    M::GetKeyProvider => {
-      Users(R::GetKeyProvider(GetKeyProvider { id: key_provider() }))
-    }
+    M::GetProvider => Users(R::GetProvider(GetProvider {
+      id: secret_provider(),
+    })),
     // ==== LOGIN PROVIDER / TRUSTED ISSUER ====
     M::ListLoginProviders => {
       SuperAdmin(R::ListLoginProviders(ListLoginProviders {}))
@@ -457,9 +407,9 @@ pub(super) async fn read_gate_suite() {
   }
   // The walk covered the whole gated surface (update the counts
   // along with [read_gate]).
-  assert_eq!(admin_gated, 18);
+  assert_eq!(admin_gated, 16);
   assert_eq!(super_admin_gated, 2);
-  assert_eq!(users_gated, 24);
+  assert_eq!(users_gated, 20);
 
   query::policy::delete_policy(policy.id).await.unwrap();
 }

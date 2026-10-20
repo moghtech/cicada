@@ -69,10 +69,7 @@ const SecretMappingsTable = ({
                 accessorKey: "provider",
                 enableSorting: false,
                 cell: ({ row }) => (
-                  <ResourceLink
-                    type="SecretProvider"
-                    id={row.original.provider}
-                  />
+                  <ResourceLink type="Provider" id={row.original.provider} />
                 ),
               }
             : {

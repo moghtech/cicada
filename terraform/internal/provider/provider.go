@@ -53,9 +53,9 @@ func (p *cicadaProvider) Metadata(_ context.Context, _ provider.MetadataRequest,
 
 func (p *cicadaProvider) Schema(_ context.Context, _ provider.SchemaRequest, res *provider.SchemaResponse) {
 	res.Schema = schema.Schema{
-		MarkdownDescription: "Manage [Cicada](https://mogh.tech/cicada) filesystems, files, secrets, policies, " +
-			"devices, keys, users, login providers, trusted issuers and the supporter badge through the Cicada " +
-			"Core API.\n\n" +
+		MarkdownDescription: "Manage [Cicada](https://mogh.tech/cicada) filesystems, files, secrets, providers, " +
+			"policies, devices, keys, users, login providers, trusted issuers and the supporter badge through the " +
+			"Cicada Core API.\n\n" +
 			"Authenticate with one of an API key pair or a signing key (both created on the user profile " +
 			"page) or a JWT. Every option can also be set through the environment: `CICADA_ADDRESS`, " +
 			"`CICADA_API_KEY`, `CICADA_API_SECRET`, `CICADA_JWT`, `CICADA_SIGNING_KEY`, `CICADA_REQUEST_TIMEOUT_SECS` " +
@@ -103,8 +103,8 @@ func (p *cicadaProvider) Schema(_ context.Context, _ provider.SchemaRequest, res
 				MarkdownDescription: "How long a request to Core may take, its response included, in seconds " +
 					"(`0` counts as unset). Defaults to 60. Core answers some writes only after long inline work, " +
 					"so raise it for big repositories or many records: creating a sourced `cicada_filesystem` or " +
-					"changing its source (a clone and a full sync), updating a `cicada_filesystem_provider` " +
-					"(which resyncs every filesystem it sources), and changing a filesystem's or an " +
+					"changing its source (a clone and a full sync), updating a `cicada_provider`'s endpoint or " +
+					"credential (which resyncs every filesystem it sources), and changing a filesystem's or an " +
 					"environment's `encryption_key` (which rotates every file or secret under it). A request " +
 					"that times out may still complete in Core: a create then leaves a record Terraform did not " +
 					"record, which the next apply's create collides with (`409`), so import it. " +
@@ -311,12 +311,10 @@ func (p *cicadaProvider) Resources(_ context.Context) []func() resource.Resource
 		newEnvironmentResource,
 		newEnvironmentEnvFileResource,
 		newSecretResource,
-		newSecretProviderResource,
+		newProviderResource,
 		newSecretMappingResource,
-		newFilesystemProviderResource,
 		newPolicyResource,
 		newDeviceResource,
-		newKeyProviderResource,
 		newEncryptionKeyResource,
 		newOnboardingKeyResource,
 		newUserResource,
@@ -333,12 +331,10 @@ func (p *cicadaProvider) DataSources(_ context.Context) []func() datasource.Data
 		newNodeDataSource,
 		newEnvironmentDataSource,
 		newSecretDataSource,
-		newSecretProviderDataSource,
+		newProviderDataSource,
 		newSecretMappingDataSource,
-		newFilesystemProviderDataSource,
 		newPolicyDataSource,
 		newDeviceDataSource,
-		newKeyProviderDataSource,
 		newEncryptionKeyDataSource,
 		newOnboardingKeyDataSource,
 		newUserDataSource,

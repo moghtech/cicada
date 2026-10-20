@@ -4,10 +4,10 @@ import type { EncryptionKeyKindModule } from ".";
 
 /** Everything HashiCorp Vault / OpenBao specific about an External
  * key in the frontend: its KV location. The Vault connection
- * lives on the key provider. */
+ * lives on the provider. */
 export const Vault: EncryptionKeyKindModule = {
   description:
-    "Stored as a KV v2 secret in a HashiCorp Vault or OpenBao, fetched through the key provider automatically on startup.",
+    "Stored as a KV v2 secret in a HashiCorp Vault or OpenBao, fetched through the provider automatically on startup.",
   initialValues: {
     path: "",
   },

@@ -955,7 +955,7 @@ async fn statements<T>(
 const GRANTS: &str = "FROM policies";
 /// The managed filesystem lookup (see
 /// `filesystem_providers::ensure_filesystem_not_managed`).
-const MANAGED: &str = "JOIN filesystem_providers p";
+const MANAGED: &str = "JOIN providers p";
 /// The owner lookups of the api / signing key gates.
 const OWNERS: &str = "JOIN users u ON u.id = k.user_id";
 
@@ -1210,11 +1210,7 @@ pub(super) async fn batch_delete_order_suite() {
 pub(super) async fn referenced_provider_rules_suite() {
   use cicada_client::entities::{
     encryption_key::EncryptionKeyKind,
-    filesystem_provider::{
-      FilesystemProviderId, FilesystemProviderKind,
-    },
-    key_provider::{KeyProviderId, KeyProviderKind},
-    secret_provider::{SecretProviderId, SecretProviderKind},
+    provider::{ProviderId, ProviderKind},
   };
 
   use crate::db::sql::new_id;
@@ -1231,7 +1227,7 @@ pub(super) async fn referenced_provider_rules_suite() {
     let message = format!("{:#}", err.error);
     assert!(message.contains(expected), "{expected}: {message}");
   };
-  let filesystem = async |provider: &FilesystemProviderId| {
+  let filesystem = async |provider: &ProviderId| {
     CreateFilesystem {
       provider: Some(provider.clone()),
       repo: Some(String::from("org/repo")),
@@ -1242,7 +1238,7 @@ pub(super) async fn referenced_provider_rules_suite() {
     .await
     .map(|_| ())
   };
-  let mapping = async |provider: &SecretProviderId| {
+  let mapping = async |provider: &ProviderId| {
     CreateSecretMapping {
       name: String::from("rpr-mapping"),
       environment: env.clone(),
@@ -1256,7 +1252,7 @@ pub(super) async fn referenced_provider_rules_suite() {
     .await
     .map(|_| ())
   };
-  let key = async |provider: &KeyProviderId| {
+  let key = async |provider: &ProviderId| {
     CreateEncryptionKey {
       name: String::from("rpr-key"),
       kind: EncryptionKeyKind::External,
@@ -1277,86 +1273,100 @@ pub(super) async fn referenced_provider_rules_suite() {
   // ==== unknown ====
   let unknown = || new_id().as_u128();
   refused(
-    filesystem(&FilesystemProviderId::from_u128(unknown())).await,
-    "Filesystem provider not found",
+    filesystem(&ProviderId::from_u128(unknown())).await,
+    "Provider not found",
   );
   refused(
-    mapping(&SecretProviderId::from_u128(unknown())).await,
-    "Secret provider not found",
+    mapping(&ProviderId::from_u128(unknown())).await,
+    "Provider not found",
   );
   refused(
-    key(&KeyProviderId::from_u128(unknown())).await,
-    "Key provider not found",
+    key(&ProviderId::from_u128(unknown())).await,
+    "Provider not found",
   );
 
   // ==== archived ====
-  let fs_provider =
-    query::filesystem_provider::create_filesystem_provider(
-      query::filesystem_provider::CreateFilesystemProviderQuery {
-        id: new_id(),
-        name: String::from("rpr-fs-provider"),
-        kind: FilesystemProviderKind::Git,
-        endpoint: String::from("https://git.rpr.invalid"),
-        credential_id: None,
-        poll_interval_secs: 300,
-        token_path: None,
-        encryption_key: None,
-        credential: None,
-        jwt_path: None,
-      },
-    )
-    .await
-    .unwrap();
-  query::filesystem_provider::batch_delete_filesystem_providers(
-    vec![fs_provider.id.clone()],
+  let fs_provider = query::provider::create_provider(
+    query::provider::CreateProviderQuery {
+      auth_endpoint: None,
+      kms_id: None,
+      namespace: None,
+      kv_mount: None,
+      auth_mount: None,
+      role: None,
+      federation_idp: None,
+      federation_protocol: None,
+      project_id: None,
+      certificate_path: None,
+      certificate_key_path: None,
+      cache_ttl_secs: 120,
+      id: new_id(),
+      name: String::from("rpr-fs-provider"),
+      kind: ProviderKind::Git,
+      endpoint: String::from("https://git.rpr.invalid"),
+      credential_id: None,
+      poll_interval_secs: 300,
+      token_path: None,
+      encryption_key: None,
+      credential: None,
+      jwt_path: None,
+    },
   )
+  .await
+  .unwrap();
+  query::provider::batch_delete_providers(vec![
+    fs_provider.id.clone(),
+  ])
   .await
   .unwrap();
   refused(
     filesystem(&fs_provider.id).await,
-    "Filesystem provider 'rpr-fs-provider' is archived. Restore it \
+    "Provider 'rpr-fs-provider' is archived. Restore it \
     before sourcing filesystems from it.",
   );
-  let secret_provider =
-    query::secret_provider::create_secret_provider(
-      query::secret_provider::CreateSecretProviderQuery {
-        id: new_id(),
-        name: String::from("rpr-secret-provider"),
-        kind: SecretProviderKind::Vault,
-        endpoint: String::from("https://vault.rpr.invalid"),
-        auth_endpoint: None,
-        credential_id: None,
-        token_path: Some(String::from("/run/secrets/rpr")),
-        encryption_key: None,
-        credential: None,
-        cache_ttl_secs: 60,
-        namespace: None,
-        kv_mount: None,
-        auth_mount: None,
-        role: None,
-        federation_idp: None,
-        federation_protocol: None,
-        project_id: None,
-        jwt_path: None,
-      },
-    )
-    .await
-    .unwrap();
-  query::secret_provider::delete_secret_provider(
-    secret_provider.id.0.clone(),
+  let secret_provider = query::provider::create_provider(
+    query::provider::CreateProviderQuery {
+      kms_id: None,
+      certificate_path: None,
+      certificate_key_path: None,
+      poll_interval_secs: 300,
+      id: new_id(),
+      name: String::from("rpr-secret-provider"),
+      kind: ProviderKind::Vault,
+      endpoint: String::from("https://vault.rpr.invalid"),
+      auth_endpoint: None,
+      credential_id: None,
+      token_path: Some(String::from("/run/secrets/rpr")),
+      encryption_key: None,
+      credential: None,
+      cache_ttl_secs: 60,
+      namespace: None,
+      kv_mount: None,
+      auth_mount: None,
+      role: None,
+      federation_idp: None,
+      federation_protocol: None,
+      project_id: None,
+      jwt_path: None,
+    },
   )
   .await
   .unwrap();
+  query::provider::delete_provider(secret_provider.id.0.clone())
+    .await
+    .unwrap();
   refused(
     mapping(&secret_provider.id).await,
-    "Secret provider 'rpr-secret-provider' is archived. Restore it \
+    "Provider 'rpr-secret-provider' is archived. Restore it \
     before pointing mappings at it.",
   );
-  let key_provider = query::key_provider::create_key_provider(
-    query::key_provider::CreateKeyProviderQuery {
+  let key_provider = query::provider::create_provider(
+    query::provider::CreateProviderQuery {
+      cache_ttl_secs: 120,
+      poll_interval_secs: 300,
       id: new_id(),
       name: String::from("rpr-key-provider"),
-      kind: KeyProviderKind::Vault,
+      kind: ProviderKind::Vault,
       endpoint: String::from("https://kms.rpr.invalid"),
       auth_endpoint: None,
       kms_id: None,
@@ -1378,27 +1388,23 @@ pub(super) async fn referenced_provider_rules_suite() {
   )
   .await
   .unwrap();
-  query::key_provider::delete_key_provider(key_provider.id.0.clone())
+  query::provider::delete_provider(key_provider.id.0.clone())
     .await
     .unwrap();
   refused(
     key(&key_provider.id).await,
-    "Key provider 'rpr-key-provider' is archived. Restore it before \
+    "Provider 'rpr-key-provider' is archived. Restore it before \
     creating keys on it.",
   );
 
   // Purged: nothing points at them.
-  query::filesystem_provider::batch_delete_filesystem_providers(
-    vec![fs_provider.id],
-  )
-  .await
-  .unwrap();
-  query::secret_provider::delete_secret_provider(
-    secret_provider.id.0,
-  )
-  .await
-  .unwrap();
-  query::key_provider::delete_key_provider(key_provider.id.0)
+  query::provider::batch_delete_providers(vec![fs_provider.id])
+    .await
+    .unwrap();
+  query::provider::delete_provider(secret_provider.id.0)
+    .await
+    .unwrap();
+  query::provider::delete_provider(key_provider.id.0)
     .await
     .unwrap();
   purge_env(&env).await;
@@ -1426,8 +1432,8 @@ pub(super) async fn refresh_status_suite() {
   purge_fs(&fs.id).await;
 }
 
-/// The Test actions (TestSecretProvider, TestSecretMapping,
-/// TestKeyProvider, TestFilesystemProvider) answer a failed
+/// The Test actions (TestProvider, TestSecretMapping,
+/// TestProvider, TestRepository) answer a failed
 /// verification as the creates do, 400 (the remote refused, or
 /// can't be reached), where every failure was a 500; a failure
 /// carrying a status of its own keeps it: the stored credential
@@ -1435,12 +1441,8 @@ pub(super) async fn refresh_status_suite() {
 pub(super) async fn test_action_status_suite() {
   use cicada_client::entities::{
     encryption_key::EncryptionKeyRecord,
-    filesystem_provider::{
-      FilesystemProviderId, FilesystemProviderKind,
-    },
-    key_provider::{KeyProviderId, KeyProviderKind},
+    provider::{ProviderId, ProviderKind},
     secret_mapping::SecretMappingMode,
-    secret_provider::{SecretProviderId, SecretProviderKind},
   };
 
   use super::cicada_mock::MockCore;
@@ -1471,18 +1473,24 @@ pub(super) async fn test_action_status_suite() {
   let secret_provider =
     async |name: &str, key: &EncryptionKeyRecord| {
       let id = crate::db::sql::new_id();
-      let typed = SecretProviderId::from_u128(id.as_u128());
-      query::secret_provider::create_secret_provider(
-        query::secret_provider::CreateSecretProviderQuery {
+      let typed = ProviderId::from_u128(id.as_u128());
+      query::provider::create_provider(
+        query::provider::CreateProviderQuery {
+          kms_id: None,
+          certificate_path: None,
+          certificate_key_path: None,
+          poll_interval_secs: 300,
           id,
           name: String::from(name),
-          kind: SecretProviderKind::Vault,
+          kind: ProviderKind::Vault,
           endpoint: vault.endpoint(),
           auth_endpoint: None,
           credential_id: None,
           token_path: None,
           encryption_key: Some(key_uuid(key)),
-          credential: Some(seal(key, "tas-token", &typed.0).await),
+          credential: Some(
+            seal(key, r#"{"token": "tas-token"}"#, &typed.0).await,
+          ),
           cache_ttl_secs: 60,
           namespace: None,
           kv_mount: None,
@@ -1499,12 +1507,14 @@ pub(super) async fn test_action_status_suite() {
     };
   let key_provider = async |name: &str, key: &EncryptionKeyRecord| {
     let id = crate::db::sql::new_id();
-    let typed = KeyProviderId::from_u128(id.as_u128());
-    query::key_provider::create_key_provider(
-      query::key_provider::CreateKeyProviderQuery {
+    let typed = ProviderId::from_u128(id.as_u128());
+    query::provider::create_provider(
+      query::provider::CreateProviderQuery {
+        cache_ttl_secs: 120,
+        poll_interval_secs: 300,
         id,
         name: String::from(name),
-        kind: KeyProviderKind::Vault,
+        kind: ProviderKind::Vault,
         endpoint: vault.endpoint(),
         auth_endpoint: None,
         kms_id: None,
@@ -1533,25 +1543,39 @@ pub(super) async fn test_action_status_suite() {
   let filesystem_provider =
     async |name: &str, key: &EncryptionKeyRecord| {
       let id = crate::db::sql::new_id();
-      let typed = FilesystemProviderId::from_u128(id.as_u128());
-      query::filesystem_provider::create_filesystem_provider(
-        query::filesystem_provider::CreateFilesystemProviderQuery {
+      let typed = ProviderId::from_u128(id.as_u128());
+      query::provider::create_provider(
+        query::provider::CreateProviderQuery {
+          auth_endpoint: None,
+          kms_id: None,
+          namespace: None,
+          kv_mount: None,
+          auth_mount: None,
+          role: None,
+          federation_idp: None,
+          federation_protocol: None,
+          project_id: None,
+          certificate_path: None,
+          certificate_key_path: None,
+          cache_ttl_secs: 120,
           id,
           name: String::from(name),
-          kind: FilesystemProviderKind::Git,
+          kind: ProviderKind::Git,
           endpoint: String::from("http://127.0.0.1:1"),
           credential_id: None,
           poll_interval_secs: 300,
           token_path: None,
           encryption_key: Some(key_uuid(key)),
-          credential: Some(seal(key, "tas-token", &typed.0).await),
+          credential: Some(
+            seal(key, r#"{"token": "tas-token"}"#, &typed.0).await,
+          ),
           jwt_path: None,
         },
       )
       .await
       .unwrap()
     };
-  let mapping = async |name: &str, provider: &SecretProviderId| {
+  let mapping = async |name: &str, provider: &ProviderId| {
     let env = environment(&format!("{name}-env")).await;
     let mapping = query::secret_mapping::create_secret_mapping(
       query::secret_mapping::CreateSecretMappingQuery {
@@ -1594,13 +1618,13 @@ pub(super) async fn test_action_status_suite() {
   // ==== the remote refuses (or can't be reached): 400 ====
   refuse("/v1/auth/token/lookup-self");
   let (status, message) = status_of(
-    TestSecretProvider {
+    TestProvider {
       id: warm_secret.id.clone(),
     }
     .resolve(&admin)
     .await
     .map(|_| ()),
-    "TestSecretProvider",
+    "TestProvider",
   );
   assert_eq!(status, StatusCode::BAD_REQUEST, "{message}");
   assert!(message.contains("permission denied"), "{message}");
@@ -1617,37 +1641,37 @@ pub(super) async fn test_action_status_suite() {
   assert_eq!(status, StatusCode::BAD_REQUEST, "{message}");
   refuse("/v1/auth/token/lookup-self");
   let (status, message) = status_of(
-    TestKeyProvider {
+    TestProvider {
       id: warm_key.id.clone(),
     }
     .resolve(&admin)
     .await
     .map(|_| ()),
-    "TestKeyProvider",
+    "TestProvider",
   );
   assert_eq!(status, StatusCode::BAD_REQUEST, "{message}");
   let (status, message) = status_of(
-    TestFilesystemProvider {
-      id: warm_fs.id.clone(),
+    TestRepository {
+      provider: warm_fs.id.clone(),
       repo: String::from("org/repo"),
     }
     .resolve(&admin)
     .await
     .map(|_| ()),
-    "TestFilesystemProvider",
+    "TestRepository",
   );
   assert_eq!(status, StatusCode::BAD_REQUEST, "{message}");
 
   // ==== the stored credential's key awaits initialization: 409 ====
   for (result, what) in [
     (
-      TestSecretProvider {
+      TestProvider {
         id: cold_secret.id.clone(),
       }
       .resolve(&admin)
       .await
       .map(|_| ()),
-      "TestSecretProvider",
+      "TestProvider",
     ),
     (
       TestSecretMapping {
@@ -1659,23 +1683,23 @@ pub(super) async fn test_action_status_suite() {
       "TestSecretMapping",
     ),
     (
-      TestKeyProvider {
+      TestProvider {
         id: cold_key.id.clone(),
       }
       .resolve(&admin)
       .await
       .map(|_| ()),
-      "TestKeyProvider",
+      "TestProvider",
     ),
     (
-      TestFilesystemProvider {
-        id: cold_fs.id.clone(),
+      TestRepository {
+        provider: cold_fs.id.clone(),
         repo: String::from("org/repo"),
       }
       .resolve(&admin)
       .await
       .map(|_| ()),
-      "TestFilesystemProvider",
+      "TestRepository",
     ),
   ] {
     let (status, message) = status_of(result, what);
@@ -1694,25 +1718,17 @@ pub(super) async fn test_action_status_suite() {
   }
   for id in [warm_secret.id.0, cold_secret.id.0] {
     for _ in 0..2 {
-      query::secret_provider::delete_secret_provider(id.clone())
-        .await
-        .unwrap();
+      query::provider::delete_provider(id.clone()).await.unwrap();
     }
   }
   for id in [warm_key.id.0, cold_key.id.0] {
     for _ in 0..2 {
-      query::key_provider::delete_key_provider(id.clone())
-        .await
-        .unwrap();
+      query::provider::delete_provider(id.clone()).await.unwrap();
     }
   }
   for id in [warm_fs.id.0, cold_fs.id.0] {
     for _ in 0..2 {
-      query::filesystem_provider::delete_filesystem_provider(
-        id.clone(),
-      )
-      .await
-      .unwrap();
+      query::provider::delete_provider(id.clone()).await.unwrap();
     }
   }
   for key in [&warm.id, &cold.id] {
@@ -1729,11 +1745,9 @@ pub(super) async fn test_action_status_suite() {
 /// both stages, one batch archiving some ids and purging another.
 pub(super) async fn batch_answer_order_suite() {
   use cicada_client::entities::{
-    checkpoint::CheckpointTarget,
-    filesystem_provider::FilesystemProviderKind,
-    key_provider::KeyProviderKind, node::NodeKind,
-    secret_mapping::SecretMappingMode,
-    secret_provider::SecretProviderKind, typeid::ResourceId,
+    checkpoint::CheckpointTarget, node::NodeKind,
+    provider::ProviderKind, secret_mapping::SecretMappingMode,
+    typeid::ResourceId,
   };
 
   use crate::db::sql::{id_uuid, new_id};
@@ -1850,11 +1864,15 @@ pub(super) async fn batch_answer_order_suite() {
   let mut secret_providers = Vec::new();
   for name in ["bao-sp-a", "bao-sp-b", "bao-sp-c"] {
     secret_providers.push(
-      query::secret_provider::create_secret_provider(
-        query::secret_provider::CreateSecretProviderQuery {
+      query::provider::create_provider(
+        query::provider::CreateProviderQuery {
+          kms_id: None,
+          certificate_path: None,
+          certificate_key_path: None,
+          poll_interval_secs: 300,
           id: new_id(),
           name: String::from(name),
-          kind: SecretProviderKind::Vault,
+          kind: ProviderKind::Vault,
           endpoint: String::from("https://vault.example.com:8200"),
           auth_endpoint: None,
           credential_id: None,
@@ -1878,18 +1896,30 @@ pub(super) async fn batch_answer_order_suite() {
     );
   }
   two_stage!(
-    BatchDeleteSecretProviders,
-    BatchRestoreSecretProviders,
+    BatchDeleteProviders,
+    BatchRestoreProviders,
     secret_providers
   );
   let mut filesystem_providers = Vec::new();
   for name in ["bao-fp-a", "bao-fp-b", "bao-fp-c"] {
     filesystem_providers.push(
-      query::filesystem_provider::create_filesystem_provider(
-        query::filesystem_provider::CreateFilesystemProviderQuery {
+      query::provider::create_provider(
+        query::provider::CreateProviderQuery {
+          auth_endpoint: None,
+          kms_id: None,
+          namespace: None,
+          kv_mount: None,
+          auth_mount: None,
+          role: None,
+          federation_idp: None,
+          federation_protocol: None,
+          project_id: None,
+          certificate_path: None,
+          certificate_key_path: None,
+          cache_ttl_secs: 120,
           id: new_id(),
           name: String::from(name),
-          kind: FilesystemProviderKind::Git,
+          kind: ProviderKind::Git,
           endpoint: String::from("https://git.example.com"),
           credential_id: None,
           poll_interval_secs: 60,
@@ -1905,18 +1935,20 @@ pub(super) async fn batch_answer_order_suite() {
     );
   }
   two_stage!(
-    BatchDeleteFilesystemProviders,
-    BatchRestoreFilesystemProviders,
+    BatchDeleteProviders,
+    BatchRestoreProviders,
     filesystem_providers
   );
   let mut key_providers = Vec::new();
   for name in ["bao-kp-a", "bao-kp-b", "bao-kp-c"] {
     key_providers.push(
-      query::key_provider::create_key_provider(
-        query::key_provider::CreateKeyProviderQuery {
+      query::provider::create_provider(
+        query::provider::CreateProviderQuery {
+          cache_ttl_secs: 120,
+          poll_interval_secs: 300,
           id: new_id(),
           name: String::from(name),
-          kind: KeyProviderKind::Vault,
+          kind: ProviderKind::Vault,
           endpoint: String::from("https://vault.example.com:8200"),
           auth_endpoint: None,
           kms_id: None,
@@ -1942,8 +1974,8 @@ pub(super) async fn batch_answer_order_suite() {
     );
   }
   two_stage!(
-    BatchDeleteKeyProviders,
-    BatchRestoreKeyProviders,
+    BatchDeleteProviders,
+    BatchRestoreProviders,
     key_providers
   );
 
@@ -2079,11 +2111,15 @@ pub(super) async fn batch_answer_order_suite() {
     );
   }
   one_stage!(BatchDeletePolicies, policies);
-  let mapped = query::secret_provider::create_secret_provider(
-    query::secret_provider::CreateSecretProviderQuery {
+  let mapped = query::provider::create_provider(
+    query::provider::CreateProviderQuery {
+      kms_id: None,
+      certificate_path: None,
+      certificate_key_path: None,
+      poll_interval_secs: 300,
       id: new_id(),
       name: String::from("bao-mapped"),
-      kind: SecretProviderKind::Vault,
+      kind: ProviderKind::Vault,
       endpoint: String::from("https://vault.example.com:8200"),
       auth_endpoint: None,
       credential_id: None,
@@ -2188,11 +2224,9 @@ pub(super) async fn batch_answer_order_suite() {
 
   // Purged again: what the families left.
   for _ in 0..2 {
-    query::secret_provider::delete_secret_provider(
-      mapped.id.0.clone(),
-    )
-    .await
-    .unwrap();
+    query::provider::delete_provider(mapped.id.0.clone())
+      .await
+      .unwrap();
   }
   purge_fs(&fs.id).await;
   purge_env(&env).await;

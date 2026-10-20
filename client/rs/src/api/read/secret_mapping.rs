@@ -6,10 +6,10 @@ use crate::{
   api::read::CicadaReadRequest,
   entities::{
     environment::EnvironmentId,
+    provider::ProviderId,
     secret_mapping::{
       SecretMappingId, SecretMappingRecord, SecretMappingSortBy,
     },
-    secret_provider::SecretProviderId,
   },
 };
 
@@ -60,10 +60,10 @@ pub struct ListSecretMappings {
   /// Default: the sort column's natural direction
   /// (see [SecretMappingSortBy]).
   pub sort_desc: Option<bool>,
-  /// Only list mappings on this secret provider.
+  /// Only list mappings on this provider.
   /// Default: no provider filter.
   #[serde(skip_serializing_if = "Option::is_none")]
-  pub provider: Option<SecretProviderId>,
+  pub provider: Option<ProviderId>,
   /// Only list mappings serving this environment, in fallback
   /// chain order. Default: no environment filter.
   #[serde(skip_serializing_if = "Option::is_none")]

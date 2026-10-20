@@ -21,10 +21,6 @@ use cicada_client::entities::{
   filesystem::{
     ArchivedFilesystemListItem, FilesystemId, FilesystemRecord,
   },
-  filesystem_provider::{
-    FilesystemProviderId, FilesystemProviderRecord,
-  },
-  key_provider::{KeyProviderId, KeyProviderRecord},
   log::{
     LogActor, LogEnvironment, LogId, LogRecord, LogTarget,
     actor_id_prefix,
@@ -33,10 +29,10 @@ use cicada_client::entities::{
   node::{ArchivedNodeListItem, NodeId, NodeListItem},
   onboarding_key::{OnboardingKeyId, OnboardingKeyRecord},
   policy::{PolicyId, PolicyRecord},
+  provider::{ProviderId, ProviderKind, ProviderRecord},
   recovery_key::{RecoveryKeyId, RecoveryKeyRecord},
   secret::{SecretId, SecretListItem},
   secret_mapping::{SecretMappingId, SecretMappingRecord},
-  secret_provider::{SecretProviderId, SecretProviderRecord},
   signing_key::{SigningKeyId, SigningKeyRecord},
   user::{UserId, UserListItem, UserWorkload},
 };
@@ -456,7 +452,7 @@ pub fn encryption_key_record(
     cipher: get_enum(r, "cipher")?,
     key: r.try_get("key")?,
     path: r.try_get("path")?,
-    provider: get_opt_id::<KeyProviderId>(r, "provider")?,
+    provider: get_opt_id::<ProviderId>(r, "provider")?,
     key_id: r.try_get("key_id")?,
     verification: r.try_get("verification")?,
     verification_encrypted: r.try_get("verification_encrypted")?,
@@ -511,7 +507,7 @@ pub fn filesystem_record(
     unrotated_nodes,
     // Per client: the api layer fills it (FilesystemAccess::mark).
     write: false,
-    provider: get_opt_id::<FilesystemProviderId>(r, "provider")?,
+    provider: get_opt_id::<ProviderId>(r, "provider")?,
     repo,
     link,
     git_ref: r.try_get("git_ref")?,
@@ -697,44 +693,15 @@ pub fn secret_record(r: &PgRow) -> mogh_error::Result<SecretRecord> {
   })
 }
 
-pub fn filesystem_provider_record(
+pub fn provider_record(
   r: &PgRow,
-) -> mogh_error::Result<FilesystemProviderRecord> {
-  Ok(FilesystemProviderRecord {
-    id: get_id::<FilesystemProviderId>(r, "id")?,
+) -> mogh_error::Result<ProviderRecord> {
+  let kind: ProviderKind = get_enum(r, "kind")?;
+  Ok(ProviderRecord {
+    id: get_id::<ProviderId>(r, "id")?,
     name: r.try_get("name")?,
-    kind: get_enum(r, "kind")?,
-    endpoint: r.try_get("endpoint")?,
-    credential_id: r.try_get("credential_id")?,
-    poll_interval_secs: r.try_get::<i64, _>("poll_interval_secs")?
-      as u64,
-    // The credential envelope itself is never mapped onto the
-    // record: it is write-only over the API, and read with the key
-    // it rests under when syncing
-    // (crate::encryption::provider_credential).
-    credential_set: r
-      .try_get::<Option<String>, _>("credential_data")?
-      .is_some(),
-    encryption_key: get_opt_id::<EncryptionKeyId>(
-      r,
-      "encryption_key",
-    )?,
-    token_path: r.try_get("token_path")?,
-    jwt_path: r.try_get("jwt_path")?,
-    last_sync: get_opt_ts(r, "last_sync")?,
-    archived: get_opt_ts(r, "archived")?,
-    created_at: get_ts(r, "created_at")?,
-    updated_at: get_ts(r, "updated_at")?,
-  })
-}
-
-pub fn key_provider_record(
-  r: &PgRow,
-) -> mogh_error::Result<KeyProviderRecord> {
-  Ok(KeyProviderRecord {
-    id: get_id::<KeyProviderId>(r, "id")?,
-    name: r.try_get("name")?,
-    kind: get_enum(r, "kind")?,
+    kind,
+    serves: kind.serves().to_vec(),
     endpoint: r.try_get("endpoint")?,
     auth_endpoint: r.try_get("auth_endpoint")?,
     kms_id: r.try_get("kms_id")?,
@@ -744,8 +711,9 @@ pub fn key_provider_record(
     auth_mount: r.try_get("auth_mount")?,
     role: r.try_get("role")?,
     // The credential envelope itself is never mapped onto the
-    // record: it is write-only over the API, and read via
-    // get_key_provider_credential when loading a key.
+    // record: it is write-only over the API, and read with the key
+    // it rests under when the provider is used
+    // (crate::providers::resolve_key_credential).
     credential_set: r
       .try_get::<Option<String>, _>("credential_data")?
       .is_some(),
@@ -760,43 +728,10 @@ pub fn key_provider_record(
     federation_protocol: r.try_get("federation_protocol")?,
     project_id: r.try_get("project_id")?,
     jwt_path: r.try_get("jwt_path")?,
-    archived: get_opt_ts(r, "archived")?,
-    created_at: get_ts(r, "created_at")?,
-    updated_at: get_ts(r, "updated_at")?,
-  })
-}
-
-pub fn secret_provider_record(
-  r: &PgRow,
-) -> mogh_error::Result<SecretProviderRecord> {
-  Ok(SecretProviderRecord {
-    id: get_id::<SecretProviderId>(r, "id")?,
-    name: r.try_get("name")?,
-    kind: get_enum(r, "kind")?,
-    endpoint: r.try_get("endpoint")?,
-    auth_endpoint: r.try_get("auth_endpoint")?,
-    credential_id: r.try_get("credential_id")?,
-    namespace: r.try_get("namespace")?,
-    kv_mount: r.try_get("kv_mount")?,
-    auth_mount: r.try_get("auth_mount")?,
-    role: r.try_get("role")?,
-    // The credential envelope itself is never mapped onto the
-    // record: it is write-only over the API, and read with the key
-    // it rests under when resolving
-    // (crate::encryption::provider_credential).
-    credential_set: r
-      .try_get::<Option<String>, _>("credential_data")?
-      .is_some(),
-    encryption_key: get_opt_id::<EncryptionKeyId>(
-      r,
-      "encryption_key",
-    )?,
-    token_path: r.try_get("token_path")?,
-    federation_idp: r.try_get("federation_idp")?,
-    federation_protocol: r.try_get("federation_protocol")?,
-    project_id: r.try_get("project_id")?,
-    jwt_path: r.try_get("jwt_path")?,
     cache_ttl_secs: r.try_get::<i64, _>("cache_ttl_secs")? as u64,
+    poll_interval_secs: r.try_get::<i64, _>("poll_interval_secs")?
+      as u64,
+    last_sync: get_opt_ts(r, "last_sync")?,
     archived: get_opt_ts(r, "archived")?,
     created_at: get_ts(r, "created_at")?,
     updated_at: get_ts(r, "updated_at")?,
@@ -812,7 +747,7 @@ pub fn secret_mapping_record(
     environment: get_id::<EnvironmentId>(r, "environment_id")?,
     // Required, see query::secret_mapping::environment_name_col.
     environment_name: r.try_get("environment_name")?,
-    provider: get_id::<SecretProviderId>(r, "provider_id")?,
+    provider: get_id::<ProviderId>(r, "provider_id")?,
     position: r.try_get::<i64, _>("position")? as u64,
     mode: get_enum(r, "mode")?,
     path: r.try_get("path")?,

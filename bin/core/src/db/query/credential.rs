@@ -1,10 +1,9 @@
-//! The provider tables (secret, key, filesystem and login
-//! providers): the inline credential envelope they share (the four
-//! `credential_*` columns and the `encryption_key` they rest under,
-//! read, stored, swapped, cleared and restored the same way on each
-//! table), and the plain listings, counts and lookups of the three
-//! archivable ones, written once over the table name and the row
-//! mapper.
+//! The provider tables (providers and login providers): the inline
+//! credential envelope they share (the four `credential_*` columns
+//! and the `encryption_key` they rest under, read, stored, swapped,
+//! cleared and restored the same way on each table), and the plain
+//! listings, counts and lookups of the archivable one, written once
+//! over the table name and the row mapper.
 
 use cicada_client::entities::{
   EncryptedData, encryption_key::EncryptionKeyId,
@@ -20,91 +19,49 @@ use crate::db::{
   pool,
   row::keyed_credential,
   sql::{
-    Page, Sort, SortWhitelist, bind_terms, free_restored_name,
-    id_uuid, query_dyn, terms_clause,
+    Page, bind_terms, free_restored_name, id_uuid, query_dyn,
+    terms_clause,
   },
 };
 
-/// A row mapper of a provider table (row::secret_provider_record
+/// A row mapper of a provider table (row::provider_record
 /// and its siblings).
 pub type ProviderMapper<T> = fn(&PgRow) -> mogh_error::Result<T>;
 
 /// A provider table holding an inline credential envelope.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProviderTable {
-  Secret,
-  Key,
-  Filesystem,
+  Provider,
   Login,
 }
 
 impl ProviderTable {
   fn table(self) -> &'static str {
     match self {
-      ProviderTable::Secret => "secret_providers",
-      ProviderTable::Key => "key_providers",
-      ProviderTable::Filesystem => "filesystem_providers",
+      ProviderTable::Provider => "providers",
       ProviderTable::Login => "login_providers",
     }
   }
 
-  /// The row, as messages name it ("secret provider").
+  /// The row, as messages name it ("provider").
   fn noun(self) -> &'static str {
     match self {
-      ProviderTable::Secret => "secret provider",
-      ProviderTable::Key => "key provider",
-      ProviderTable::Filesystem => "filesystem provider",
+      ProviderTable::Provider => "provider",
       ProviderTable::Login => "login provider",
     }
   }
 
   /// The row, as the restore's not found message names it
-  /// ("SecretProvider").
+  /// ("Provider").
   fn type_name(self) -> &'static str {
     match self {
-      ProviderTable::Secret => "SecretProvider",
-      ProviderTable::Key => "KeyProvider",
-      ProviderTable::Filesystem => "FilesystemProvider",
+      ProviderTable::Provider => "Provider",
       ProviderTable::Login => "LoginProvider",
     }
   }
 
-  // The listings below are the archivable tables' (secret, key and
-  // filesystem providers): login providers are never archived.
-
-  /// A page of the active providers matching every term, in
-  /// `sort`'s order.
-  pub async fn list_active<S: SortWhitelist, T>(
-    self,
-    terms: &[String],
-    page: Page,
-    sort: Sort<S>,
-    map: ProviderMapper<T>,
-  ) -> mogh_error::Result<Vec<T>> {
-    let (limit, offset) = page.binds();
-    let order = sort.order();
-    let terms_sql = terms_clause("name", 3, terms);
-    bind_terms(
-      query_dyn(format!(
-        "SELECT * FROM {} \
-        WHERE archived IS NULL{terms_sql} \
-        ORDER BY {order} \
-        LIMIT NULLIF($1, 0) OFFSET $2",
-        self.table()
-      ))
-      .bind(limit)
-      .bind(offset),
-      terms,
-    )
-    .fetch_all(pool())
-    .await
-    .with_context(|| {
-      format!("Failed to query for {}s", self.type_name())
-    })?
-    .iter()
-    .map(map)
-    .collect()
-  }
+  // The listings below are the archivable table's (providers):
+  // login providers are never archived.
 
   /// A page of the archived providers matching every term, the
   /// most recently archived first.

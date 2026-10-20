@@ -26,12 +26,12 @@ A Cicada instance holds only a single key with each of these flags at any given 
 
 The kind determines the source of the encryption key.
 
-| Kind                                                | Stored                                                                                              | On Cicada Core restart                                                                                                                                              |
-| --------------------------------------------------- | --------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [`Memory`](#memory-keys)                            | Core's process memory only. The key material is returned once at creation.                          | Data is not readable until an admin initializes the key (`InitializeEncryptionKey`).                                                                                |
-| [`Disk`](#disk-keys)                                | A file in Core's key directory, `/config/keys` by default, or at an absolute path on the Core host. | The key loads from the local disk and data is readable immediately.                                                                                                 |
-| [`Database`](#database-keys) (**development only**) | The key's own database row                                                                          | The key loads from the database and data is readable immediately                                                                                                    |
-| [`External`](#external-keys)                        | An external KMS or secret store                                                                     | Depends on the key provider configuration. Most setups initialize automatically. The exception is a key provider whose credentials are encrypted with a memory key. |
+| Kind                                                | Stored                                                                                              | On Cicada Core restart                                                                                                                                                      |
+| --------------------------------------------------- | --------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [`Memory`](#memory-keys)                            | Core's process memory only. The key material is returned once at creation.                          | Data is not readable until an admin initializes the key (`InitializeEncryptionKey`).                                                                                        |
+| [`Disk`](#disk-keys)                                | A file in Core's key directory, `/config/keys` by default, or at an absolute path on the Core host. | The key loads from the local disk and data is readable immediately.                                                                                                         |
+| [`Database`](#database-keys) (**development only**) | The key's own database row                                                                          | The key loads from the database and data is readable immediately                                                                                                            |
+| [`External`](#external-keys)                        | An external KMS or secret store                                                                     | Depends on the [provider](./providers.md) configuration. Most setups initialize automatically. The exception is a provider whose credential is encrypted with a memory key. |
 
 ## The first key
 
@@ -96,36 +96,9 @@ Database keys are an **unsafe development convenience, not for production**. The
 
 ## External keys
 
-**External** keys are loaded from **outside Cicada**. Multiple **Key Providers** can be configured pointing to different external KMS or secret management services to source the keys. **External keys** are then created using the provider. One provider may serve any number of encryption keys.
+**External** keys are loaded from **outside Cicada**. Each one lives on a [provider](./providers.md), the connection to an external KMS or secret store, configured once with its endpoint and credential. The key's `provider` names it, and a provider whose kind serves no encryption keys is refused with `400`. One provider may serve any number of encryption keys, next to the secrets and filesystems its kind serves.
 
-### Credential storage
-
-A key provider needs to authenticate at its endpoint. It can hold either use a credential, stored encrypted in the database or read from a file, or it can log in with a workload identity. Only use the file option with an agent that delivers short lived credentials to Core.
-
-| Storage                       | Who delivers and rotates it                                                                                                                                                                                 | What guards it                                                                                                                                                                                                                         |
-| ----------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Encrypted on the database** | A Cicada super admin through `credential`. Rotating it is an API call.                                                                                                                                      | The bootstrap key named in `encryption_key`. The host's key file and the database are useless alone, and the credential stays revocable while an attacker works to decrypt it. Use it for a static credentials issued by the provider. |
-| **Workload identity**         | The issuing platform, through a token file such as a projected Kubernetes service account token (`jwt_path`). Used with Vault JWT login, Keystone's federated login, or the remote Cicada's token exchange. | The token lives an hour and names only this Core.                                                                                                                                                                                      |
-| **Files on the Core host**    | An agent outside Cicada, such as Vault Agent or a projected Kubernetes Secret.                                                                                                                              | Nothing in Cicada. Whoever reads the host disk holds a live credential. Pick it when the agent keeps the file short-lived. A static token in a file is the weakest option.                                                             |
-
-- A workload identity holds no credential. `credential_id` does not apply with it, and neither does a bootstrap key.
-- The stored credential is write-only. Reads report only that a credential exists and which bootstrap key wraps it.
-- Move the stored credential to another bootstrap key with `UpdateKeyProviderEncryptionKey` or on the provider page in the UI. Changing an existing provider's `encryption_key` in Terraform does the same.
-
-### Bootstrap keys and chains
-
-When credentials are stored in the database, a "bootstrap" key is required to encrypt and decrypt the credential. The bootstrap key's kind sets the posture:
-
-| Bootstrap kind | Posture                                                                                                                                                                                                                                     |
-| -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `Memory`       | **Unseal.** After every restart, the External keys on the providers it bootstraps stay unloadable until its material is submitted through **Initialize**. Nothing on the host decrypts anything on its own.                                 |
-| `Disk`         | **Automatic.** Trades the unseal step for automatic startup, while still protecting against offline disk theft.                                                                                                                             |
-| `Database`     | **Colocated.** The credential and its wrapping key share one database, so a database breach alone yields the KMS credential. The KMS still adds revocation, its own audit trail, and destroying the key there to shred everything under it. |
-| `External`     | **Chained.** The provider sits behind another provider, for example a Vault token wrapped by a key in OVH KMS. Chains can be any depth, and each key loads the chain behind it on first use. All chains must end at a non-External key      |
-
-:::info
-A bootstrap key counts as in use when it encrypts provider credentials. It cannot be archived while any active providers reference it.
-:::
+The provider's credential is stored encrypted under a **bootstrap key**, read from a file on the Core host, or replaced by a workload identity. The bootstrap key is the default key unless `encryption_key` names another, and its kind sets the posture of every key on the provider. A `Memory` bootstrap key keeps them unloadable after a restart until it is initialized, a `Disk` one loads them automatically, and an `External` one chains providers. See [Credentials](./providers.md#credentials) and [Bootstrap keys and chains](./providers.md#bootstrap-keys-and-chains).
 
 ### OVH KMS keys
 
@@ -133,63 +106,19 @@ External keys on an OvhKms provider combine the automatic loading of Disk keys w
 
 #### Settings
 
-| Setting                   | Meaning                                                                                             |
-| ------------------------- | --------------------------------------------------------------------------------------------------- |
-| **Endpoint** (`endpoint`) | The regional KMS REST endpoint, eg. `https://eu-west-rbx.okms.ovh.net`.                             |
-| **KMS ID** (`kms_id`)     | The KMS (okms) domain id (UUID). Fixed at creation, since the wrapped keys are bound to the domain. |
+The provider's endpoint, KMS domain and credential are set up once under [OVH KMS](./providers.md#ovh-kms). The key adds the service key.
 
-#### Authentication methods
-
-OVHcloud offers no workload identity, so every method keeps a secret in Cicada or in a file. A service account is the usual choice. Its client id and secret are stored in Cicada and exchanged for access tokens that last an hour. An access certificate authenticates with mTLS, its PEM stored in Cicada. A bearer token works for a Personal Access Token stored in Cicada, or for a service account token an agent renews in a file on the Core host.
-
-| Method                 | Attributes                                                                     | Meaning                                                                                                                                                                                                                                                                                                                                                                                                       |
-| ---------------------- | ------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Service account**    | `credential_id`, `credential` / `token_path`, `auth_endpoint`                  | The OAuth2 client id of an [OVHcloud service account](https://docs.ovhcloud.com/en/guides/account-and-service-management/account-information/authenticate-api-with-service-account) and its client secret as the credential. Core exchanges them at `auth_endpoint` for access tokens that last an hour. `auth_endpoint` is optional and defaults to the EU region's `https://www.ovh.com/auth/oauth2/token`. |
-| **Access certificate** | `certificate` / `certificate_path`, `certificate_key` / `certificate_key_path` | A KMS [access certificate](https://docs.ovhcloud.com/en/guides/manage-and-operate/kms/okms-authentication-methods) and its private key, both PEM, for mTLS. One PEM may hold both.                                                                                                                                                                                                                            |
-| **Bearer token**       | `credential` / `token_path`                                                    | A Personal Access Token stored in Cicada, or a service account access token an agent renews in a file on the Core host.                                                                                                                                                                                                                                                                                       |
+| Setting                                | Meaning                                                                                                                                     |
+| -------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Service Key** (`key_id`, on the key) | The id of the KMS service key wrapping the master key. Fixed at creation, since the wrapped blob only unwraps there. `path` does not apply. |
 
 #### Terraform example
 
 ```hcl
-# Service account with client id and secret stored on the database.
-resource "cicada_key_provider" "ovh" {
-  name           = "ovh-kms"
-  kind           = "OvhKms"
-  endpoint       = "https://eu-west-rbx.okms.ovh.net"     # regional KMS REST endpoint
-  kms_id         = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0" # okms domain id, fixed at creation
-  credential_id  = var.ovh_client_id                      # the service account's OAuth2 client id
-  credential     = var.ovh_client_secret                  # its client secret
-  encryption_key = cicada_encryption_key.bootstrap.id     # the bootstrap key the credential is encrypted under
-  # auth_endpoint = "https://ca.ovh.com/auth/oauth2/token" # the token endpoint; default: the EU region's
-}
-
-# Access certificate with its private key (PEM) stored on the database.
-resource "cicada_key_provider" "ovh_mtls" {
-  name            = "ovh-kms-mtls"
-  kind            = "OvhKms"
-  endpoint        = "https://eu-west-rbx.okms.ovh.net"
-  kms_id          = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0"
-  certificate     = file("kms-access.crt")
-  certificate_key = file("kms-access.key")
-  encryption_key  = cicada_encryption_key.bootstrap.id
-  # Or files on the Core host, a super admin's to set:
-  # certificate_path     = "/run/secrets/kms-access.crt"
-  # certificate_key_path = "/run/secrets/kms-access.key"
-}
-
-# Bearer token written to a file on the Core host and renewed by an agent.
-resource "cicada_key_provider" "ovh_token" {
-  name       = "ovh-kms-token"
-  kind       = "OvhKms"
-  endpoint   = "https://eu-west-rbx.okms.ovh.net"
-  kms_id     = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0"
-  token_path = "/run/secrets/ovh-kms-token" # or credential = var.ovh_kms_token with encryption_key
-}
-
-# Create an encryption key using the provider
+# Create an encryption key using an OvhKms provider
 resource "cicada_encryption_key" "ovh" {
   name               = "prod"
-  key_provider       = cicada_key_provider.ovh.id
+  provider_id        = cicada_provider.ovh.id                 # see Providers
   key_id             = "7c6b5a49-3827-4605-b4e3-d2c1b0a99887" # the service key wrapping the master key
   keep_generated_key = true                                   # keep the disaster-recovery copy in the state as generated_key (sensitive)
   lifecycle { create_before_destroy = true }
@@ -201,20 +130,6 @@ resource "cicada_encryption_key" "ovh" {
 :::
 
 #### Additional notes
-
-- The identity behind the credential needs an [IAM policy](https://docs.ovhcloud.com/en/guides/account-and-service-management/account-information/iam-policy-ui) on the KMS domain granting two actions. Cicada calls exactly two endpoints on the KMS. `datakey` generates the wrapped master key, and `datakey/decrypt` unwraps it.
-
-```json
-{
-  "name": "cicada-okms",
-  "identities": ["<identity_urn>"],
-  "resources": [{ "urn": "<okms_urn>" }],
-  "action": [
-    "okms:apikms:serviceKey/dataKey/create",
-    "okms:apikms:serviceKey/dataKey/decrypt"
-  ]
-}
-```
 
 - **Save the key creation response as a backup.** The response of `CreateEncryptionKey` carries the raw 32-byte master key, base64url encoded, in its `key` field. This is the only time Cicada hands it out. It is your disaster-recovery backup for the day the KMS, or your access to it, goes away. Terraform keeps it in the state as the sensitive `generated_key` when the `cicada_encryption_key` sets `keep_generated_key = true`.
 - **One KMS round trip per key**. Keys are loaded into memory at startup. A key that fails to load shows _Uninitialized_ and retries on first use.
@@ -228,52 +143,14 @@ Deleting or deactivating the service key in the OVHcloud KMS makes the wrapped m
 
 External keys on a Barbican provider store the master key as a secret in an [OpenStack Key Manager](https://docs.openstack.org/barbican/latest/). On first use after each restart, the key is fetched through the Key Manager REST API, checked against the verification blob and cached in memory. There is no initialization step, and a stolen database is useless without access to your OpenStack project.
 
-#### Settings
-
-| Setting                                      | Meaning                                                                              |
-| -------------------------------------------- | ------------------------------------------------------------------------------------ |
-| **Key Manager Endpoint** (`endpoint`)        | The Key Manager address, eg. `https://keymanager.example.com:9311`.                  |
-| **Keystone Auth Endpoint** (`auth_endpoint`) | The identity endpoint used to authenticate, eg. `https://keystone.example.com:5000`. |
-
-#### Authentication methods
-
-Two authentication methods fit Barbican. An application credential is the usual choice, a static id and secret stored in Cicada. Keystone's federated login takes the pod's projected service account token instead, on a cloud whose Keystone trusts the cluster as an identity provider.
-
-| Method                     | Attributes                                                        | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                              |
-| -------------------------- | ----------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| **Application credential** | `credential_id`, `credential` / `token_path`                      | The id (UUID) of a [Keystone application credential](https://docs.openstack.org/keystone/latest/user/application_credentials.html) with access to the Key Manager, and its secret as the credential.                                                                                                                                                                                                                                 |
-| **Workload identity**      | `jwt_path`, `federation_idp`, `federation_protocol`, `project_id` | A token file on the Core host, such as a projected Kubernetes service account token, presented to Keystone's [federated login](https://docs.openstack.org/keystone/latest/admin/federation/configure_federation.html) under the identity provider and protocol ids, and scoped to `project_id`. `federation_protocol` defaults to `openid`. The provider then holds no application credential. Setting the path takes a super admin. |
-
 #### Terraform example
 
+The provider is set up once under [OpenStack Key Manager (Barbican)](./providers.md#openstack-key-manager-barbican). The key needs no settings beyond it.
+
 ```hcl
-# Application credential with id and secret stored on the database.
-resource "cicada_key_provider" "barbican" {
-  name           = "openstack-kms"
-  kind           = "Barbican"
-  endpoint       = "https://keymanager.example.com:9311"  # Key Manager
-  auth_endpoint  = "https://keystone.example.com:5000"    # Keystone
-  credential_id  = "3a2b1c0d-9e8f-4765-b4a3-c2d1e0f9a8b7" # application credential id
-  credential     = var.openstack_app_credential_secret    # or token_path = "/run/secrets/..." (super admin)
-  encryption_key = cicada_encryption_key.bootstrap.id
-}
-
-# Workload identity with service account token projected to a file
-# presented to Keystone's federated login and scoped to the project.
-resource "cicada_key_provider" "barbican_federated" {
-  name                = "openstack-kms-federated"
-  kind                = "Barbican"
-  endpoint            = "https://keymanager.example.com:9311"
-  auth_endpoint       = "https://keystone.example.com:5000"
-  jwt_path            = "/var/run/secrets/tokens/keystone"     # super admin
-  federation_idp      = "k8s"                                  # the identity provider registered in Keystone
-  federation_protocol = "openid"                               # the default
-  project_id          = "c1d2e3f4-5a6b-4c7d-8e9f-0a1b2c3d4e5f" # the project the token is scoped to
-}
-
 resource "cicada_encryption_key" "barbican" {
-  name         = "prod"
-  key_provider = cicada_key_provider.barbican.id # no key settings beyond the provider
+  name        = "prod"
+  provider_id = cicada_provider.barbican.id # see Providers; no key settings beyond the provider
   lifecycle { create_before_destroy = true }
 }
 ```
@@ -295,60 +172,18 @@ External keys on a Vault provider store the master key as a KV version 2 secret 
 
 #### Settings
 
-| Setting                          | Meaning                                                                                                                                                                                                                                   |
-| -------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Vault Address** (`endpoint`)   | The server address, eg. `https://vault.example.com:8200`.                                                                                                                                                                                 |
-| **Namespace** (`namespace`)      | Optional. The Vault namespace the provider works in, sent as `X-Vault-Namespace` with every request, the login included. Use `admin` on HCP Vault Dedicated, or a nested one like `admin/team-a`. Unset means the root namespace.         |
-| **KV Mount** (`kv_mount`)        | Optional. The path the KV v2 secrets engine is mounted at, for a nested mount such as `teams/a`. Each key's `path` is then the location under it. Unset, the first segment of a key's `path` names the mount.                             |
-| **KV Path** (`path`, on the key) | The KV v2 location to hold the key, as `mount/sub/path`, eg. `secret/cicada/master-key`. With a KV Mount it is the location under it (`cicada/master-key`). It is not a host path, so any admin may create a Vault key on a new location. |
+The provider's address, namespace, KV mount and credential are set up once under [Vault / OpenBao](./providers.md#vault--openbao). The key adds its location.
 
-#### Authentication methods
-
-Three authentication methods fit Vault. A workload identity stores nothing: the pod's projected service account token logs in through the Kubernetes auth method as a role bound to the service account. AppRole stores the role's secret id in Cicada. A token works for a static token stored in Cicada, or for a short lived one that Vault Agent renews in a file on the Core host.
-
-| Method                | Attributes                                   | Meaning                                                                                                                                                                                                                                                                                                                                                      |
-| --------------------- | -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| **Workload identity** | `jwt_path`, `role`, `auth_mount`             | A token file on the Core host, such as a projected Kubernetes service account token. Core logs in with it through the [Kubernetes](https://developer.hashicorp.com/vault/docs/auth/kubernetes) or [JWT](https://developer.hashicorp.com/vault/docs/auth/jwt) auth method, as `role`. The provider then holds no token. Setting the path takes a super admin. |
-| **AppRole**           | `credential_id`, `credential` / `token_path` | The [AppRole](https://developer.hashicorp.com/vault/docs/auth/approle) role id, with the secret id as the credential.                                                                                                                                                                                                                                        |
-| **Token**             | `credential` / `token_path`                  | A static Vault token stored in Cicada, or a short lived one Vault Agent renews in a file on the Core host.                                                                                                                                                                                                                                                   |
-
-`auth_mount` is optional. It is the path the auth method is mounted at, `auth/` included, and Core logs in at `{auth_mount}/login`. Unset means `auth/approle` for AppRole and `auth/kubernetes` for a workload identity. Every method ends in a Vault token. It must read the keys' KV locations, and write them at key creation.
+| Setting                          | Meaning                                                                                                                                                                                                                                                   |
+| -------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **KV Path** (`path`, on the key) | The KV v2 location to hold the key, as `mount/sub/path`, eg. `secret/cicada/master-key`. With a KV Mount on the provider it is the location under it (`cicada/master-key`). It is not a host path, so any admin may create a Vault key on a new location. |
 
 #### Terraform example
 
 ```hcl
-# Workload identity with service account token projected to a file,
-# using the Kubernetes auth endpoint, with a role bound to the service account.
-resource "cicada_key_provider" "vault" {
-  name     = "vault-kms"
-  kind     = "Vault" # or OpenBao, identical API
-  endpoint = "https://vault.example.com:8200"
-  jwt_path = "/var/run/secrets/tokens/vault"
-  role     = "cicada"                        # the Vault role
-  # auth_mount = "auth/kubernetes"           # the default; auth/jwt takes the same login
-}
-
-# AppRole with role and secret ids stored on the database.
-resource "cicada_key_provider" "vault_approle" {
-  name           = "vault-kms-approle"
-  kind           = "Vault"
-  endpoint       = "https://vault.example.com:8200"
-  credential_id  = var.vault_role_id
-  credential     = var.vault_secret_id
-  encryption_key = cicada_encryption_key.bootstrap.id
-}
-
-# Token written and renewed by Vault Agent to a file on the Core host.
-resource "cicada_key_provider" "vault_token" {
-  name       = "vault-kms-token"
-  kind       = "Vault"
-  endpoint   = "https://vault.example.com:8200"
-  token_path = "/run/secrets/vault-token" # or credential = var.vault_token with encryption_key
-}
-
 resource "cicada_encryption_key" "vault" {
-  name         = "prod"
-  key_provider = cicada_key_provider.vault.id # implies kind = "External"
+  name        = "prod"
+  provider_id = cicada_provider.vault.id # see Providers; implies kind = "External"
   # The KV v2 location holding the key: loaded when a secret with a
   # `key` field already exists there (super admin), written
   # otherwise. Fixed at creation and never read back; changing
@@ -360,7 +195,7 @@ resource "cicada_encryption_key" "vault" {
 
 #### Additional notes
 
-- Unlike other external key providers, an existing secret at the specified path will be accepted, similar to [Disk keys](#disk-keys). Otherwise the generated or supplied key is written there.
+- Unlike on the other provider kinds, an existing secret at the specified path will be accepted, similar to [Disk keys](#disk-keys). Otherwise the generated or supplied key is written there.
 - Nothing is ever written over. An existing secret without a `key` field, or one whose current version is deleted or destroyed, is refused on creation. Pick another `path`.
 - The create response returns the raw key **once**. Save it as a disaster-recovery backup for **Initialize**, following the steps under [OVH KMS keys](#ovh-kms-keys), in case Vault access is lost.
 - Startup loading, _Uninitialized_ handling, Initialize / Uninitialize, archiving and restore all behave exactly as for [OVH KMS keys](#ovh-kms-keys).
@@ -389,22 +224,11 @@ sequenceDiagram
 
 #### Settings
 
+The remote Core's address and the credential of the remote user are set up once under [Cicada](./providers.md#cicada). The key adds the remote key.
+
 | Setting                                          | Meaning                                                                                                                                                                                                                                                                        |
 | ------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| **Cicada Core Address** (`endpoint`)             | The remote Core's base URL, eg. `https://cicada.example.com`. `http://` is allowed, but mind the warning below. It must be another Core, since an address reaching this Core itself is refused with `400`.                                                                     |
 | **Remote Encryption Key** (`key_id`, on the key) | The encryption key on the remote Core, by id or name, whose WrapKey wraps the master key. It must hold the [`kms` flag](#cicada-as-a-kms) there. `path` does not apply. Prefer the id. A name re-resolves at every load, so a rename on the remote could silently retarget it. |
-
-#### Authentication methods
-
-Three authentication methods fit a remote Core. A **workload identity** stores nothing: a trusted issuer rule on the remote names the user. A **signing key** of that user never leaves this Core. An **API key** of that user is transmitted in request headers.
-
-| Method                | Attributes                                   | Meaning                                                                                                                                                                                                                                                                                                                                                   |
-| --------------------- | -------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Workload identity** | `jwt_path`                                   | A token file the platform issues and rotates, such as a projected Kubernetes service account token. It is exchanged at the remote's `/auth/token` for a short-lived Cicada token, and a [trusted issuer](./setup/authentication.mdx#trusted-issuers) rule on the remote names the workload user. Nothing is stored. Setting the path takes a super admin. |
-| **Signing key**       | `credential` / `token_path`                  | The private key of one of the remote user's [signing keys](./ecosystem/api.md#signing-keys), with `credential_id` empty. Each request is signed for the host of the remote Core's address, and the private key never leaves this Core.                                                                                                                    |
-| **API key**           | `credential_id`, `credential` / `token_path` | The API key (`K_…_K`) of the remote user, with its secret (`S_…_S`) as the credential. The secret is sent only to the remote's `CreateApiToken` endpoint, which returns a one hour [API token](./ecosystem/api.md#short-lived-api-tokens) used for subsequent requests.                                                                                   |
-
-The methods are the ones every [Cicada provider](./environments.md#cicada-secrets) has. `auth_endpoint`, `kms_id` and the certificate fields do not apply. See [Remote Cicada identities](./access-control.md#remote-cicada-identities) for setting up the remote user and its keys.
 
 #### Terraform example
 
@@ -417,47 +241,20 @@ resource "cicada_encryption_key" "kek" {
   lifecycle { create_before_destroy = true }
 }
 
-# On THIS Core: connect to the remote as one of its users, with a workload
-# identity (a trusted issuer rule on the remote names the user) ...
-resource "cicada_key_provider" "upstream" {
-  name     = "upstream-kms"
-  kind     = "Cicada"
-  endpoint = "https://cicada-upstream.example.com"
-  jwt_path = "/var/run/secrets/tokens/cicada" # super admin
-}
-
-# ... or with an API key of that user ...
-resource "cicada_key_provider" "upstream_api_key" {
-  name           = "upstream-kms-api-key"
-  kind           = "Cicada"
-  endpoint       = "https://cicada-upstream.example.com"
-  credential_id  = var.upstream_api_key    # K_..._K
-  credential     = var.upstream_api_secret # S_..._S
-  encryption_key = cicada_encryption_key.bootstrap.id
-}
-
-# ... or with one of its signing keys, which never leaves this Core.
-resource "cicada_key_provider" "upstream_signing" {
-  name           = "upstream-kms-signing"
-  kind           = "Cicada"
-  endpoint       = "https://cicada-upstream.example.com"
-  credential     = var.upstream_signing_key # the signing key's private key, no credential_id
-  encryption_key = cicada_encryption_key.bootstrap.id
-}
-
-# ... and wrap External keys under the remote key named by key_id.
+# On THIS Core: wrap External keys under the remote key named by key_id,
+# through a Cicada provider connected as one of the remote's users.
 resource "cicada_encryption_key" "wrapped" {
-  name         = "prod"
-  kind         = "External"
-  key_provider = cicada_key_provider.upstream.id
-  key_id       = "kek" # the remote key, by id or name; no `path`
+  name        = "prod"
+  kind        = "External"
+  provider_id = cicada_provider.upstream.id # see Providers
+  key_id      = "kek"                       # the remote key, by id or name; no `path`
   lifecycle { create_before_destroy = true }
 }
 ```
 
 #### Additional notes
 
-- **A dedicated remote user.** The provider acts on the remote as one of that Core's users. Give it a user with a key per consuming Core and a [source IP whitelist](./access-control.md#source-ip-whitelists), as for any [remote Cicada identity](./access-control.md#remote-cicada-identities). The user needs a grant on the remote key: a [policy](./access-control.md#policies) listing it under `encryption_keys` (or granting every key), or membership of the group named like the key ([implied access](./access-control.md#implied-access)). No other grant, since the remote key's `kms` flag is what opens its wrap / unwrap API. The credential is checked against its mode before anything is sent. Signing key mode's host, clock and proxy notes are the [secret provider's](./environments.md#cicada-secrets).
+- **A grant on the remote key.** The provider acts on the remote as one of that Core's users, see [Remote Cicada identities](./access-control.md#remote-cicada-identities). That user needs a grant on the remote key: a [policy](./access-control.md#policies) listing it under `encryption_keys` (or granting every key), or membership of the group named like the key ([implied access](./access-control.md#implied-access)). No other grant, since the remote key's `kms` flag is what opens its wrap / unwrap API.
 - **A pre-existing key round-trips exactly**, since the remote wraps whatever this Core sends. Either way the create response returns the raw key **once**. Save it as a disaster-recovery backup for **Initialize**, following the steps under [OVH KMS keys](#ovh-kms-keys), in case the remote Core (or your access to it) goes away. Creating the key wraps it immediately, proving the config and credentials work before anything is encrypted under it.
 - **The remote sees each load.** Every wrap and unwrap lands in the remote's [audit trail](./audit-logs.md) against its key. Startup loading, _Uninitialized_ handling, Initialize / Uninitialize, archiving and restore behave exactly as for [OVH KMS keys](#ovh-kms-keys).
 
@@ -548,8 +345,8 @@ The app key can be any kind, Memory included. A **Memory** app key, or an Extern
 - A key's page lists the users and login providers whose secrets it holds (`GetEncryptionKeyUsage`). The key counts as in use while it does. A [bulk move](#rotation) carries them along, onto a key of any kind.
 - A bulk move off the app key takes the _App Key_ flag to the target as well, before any secret moves. App secrets written during the move therefore land on the target.
 - Bulk moving off the app key or off a key holding a login provider's client secret, archiving the app key and uninitializing it are super admin only.
-- A key _guards_ the login providers' client secrets when it is the app key, when a client secret still rests under it (left behind by an app flag change or a move that did not finish), or when either of those loads through it. In the last case it bootstraps the credential of a key provider on their load chain.
-- Uninitializing a guarding key and bulk moving off it take a super admin, as moving any key to another key provider does. So do changes to a key provider a guarding key loads through, except a rename. This covers its connection and credential fields, `UpdateKeyProviderEncryptionKey` and `RotateKeyProviderEnvelopeKey`. A plain admin gets `403`.
+- A key _guards_ the login providers' client secrets when it is the app key, when a client secret still rests under it (left behind by an app flag change or a move that did not finish), or when either of those loads through it. In the last case it bootstraps the credential of a provider on their load chain.
+- Uninitializing a guarding key and bulk moving off it take a super admin, as moving any key to another provider does. So do changes to a provider a guarding key loads through, except a rename. This covers its connection and credential fields, `UpdateProviderEncryptionKey` and `RotateProviderEnvelopeKey`. A plain admin gets `403`.
 - A bulk move checks again as it writes. A plain admin's move never carries a client secret, nor a TOTP secret off a key that became the app key after the move was checked. Those stay on the source key, everything else moves, and the move answers `403`.
 - Uninitializing the app key disables TOTP (recovery codes still work) and every stored login provider for everyone until the key loads again. A Memory key only does so once initialized.
 
@@ -599,12 +396,11 @@ curl -X POST https://cicada.example.com/write/RotateEncryptionKey \
   -H "Content-Type: application/json" \
   -d '{ "from": "enckey_...", "to": "enckey_..." }'
 # => { "filesystems": 2, "environments": 3, "nodes": 41, "secrets": 17, "checkpoints": 120,
-#      "secret_providers": 1, "filesystem_providers": 0, "key_providers": 1,
-#      "login_providers": 1, "users": 4, "supporter_key": 1, ... }
+#      "providers": 1, "login_providers": 1, "users": 4, "supporter_key": 1, ... }
 ```
 
 - **Per filesystem.** Changing a filesystem's key rotates every file on it, archived files and checkpoints included. A rotation that fails part way leaves the rest on their previous keys, and flags the filesystem unhealthy with the unrotated count. Saving the key again rotates the remainder. Terraform does so on the next apply, see [Filesystems](./filesystems.md#encryption-key).
-- **Bulk move.** A key's page (`GetEncryptionKeyUsage`) shows everything encrypted with it. That covers filesystems using it, files, secrets, checkpoints, secret / filesystem provider credentials, the KMS credentials of key providers it bootstraps, the [app secrets](#app-secrets) it holds (login provider client secrets, users' TOTP secrets, the supporter key), and archived items still holding ciphertext. From there admins move everything between keys in either direction, via `RotateEncryptionKey`.
+- **Bulk move.** A key's page (`GetEncryptionKeyUsage`) shows everything encrypted with it. That covers filesystems using it, files, secrets, checkpoints, the credentials of the [providers](./providers.md#credentials) it bootstraps, the [app secrets](#app-secrets) it holds (login provider client secrets, users' TOTP secrets, the supporter key), and archived items still holding ciphertext. From there admins move everything between keys in either direction, via `RotateEncryptionKey`.
 - **Flags.** The _Default_ flag stays on the source key. A move off the app key takes the _App Key_ flag along and needs a super admin. So does a move carrying a login provider's client secret, or off a key the app secrets load through (see [App secrets](#app-secrets)).
 
 In [Terraform](./ecosystem/terraform.md), `lifecycle { create_before_destroy = true }` on every `cicada_encryption_key` makes a replacement (`tofu apply -replace=...`) create the new key, re-point every `encryption_key` reference and delete the old key last.
@@ -614,7 +410,7 @@ In [Terraform](./ecosystem/terraform.md), `lifecycle { create_before_destroy = t
 
 - An archived target key is refused (`400`).
 - **Contents stay put.** A rotated file or secret keeps its `updated_at` (a mounted file's mtime). Devices don't fetch it again, and environment fingerprints hold still. Only the per-item envelope rotations (`RotateNodeEnvelopeKey`, `RotateSecretEnvelopeKey`), which re-encrypt the data, count as a change.
-- **Partial moves.** A move that fails part way leaves the already-moved items on the new key, and re-running it moves the rest. A move whose target loads through one of the key providers the source bootstraps is refused with `400` before anything moves (see [Key providers](#external-keys)).
+- **Partial moves.** A move that fails part way leaves the already-moved items on the new key, and re-running it moves the rest. A move whose target loads through one of the providers the source bootstraps is refused with `400` before anything moves (see [Bootstrap keys and chains](./providers.md#bootstrap-keys-and-chains)).
 
 </details>
 

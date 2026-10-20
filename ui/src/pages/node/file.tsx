@@ -184,9 +184,8 @@ export default function FilePage({
   // Without write access to the filesystem (its `write`, from the
   // client's grants), the file is view only.
   const write = filesystem?.write ?? false;
-  // A filesystem sourced from a filesystem provider changes at the
-  // source: the file's contents, name and permission are read only
-  // here.
+  // A filesystem sourced from a provider changes at the source: the
+  // file's contents, name and permission are read only here.
   const managed = !!filesystem?.provider;
   // The node tree takes writes: contents, name, permission, delete.
   const editable = write && !managed;
@@ -197,11 +196,11 @@ export default function FilePage({
   // (the remote file's own, or Disabled for rendered files): the
   // server refuses a change here.
   const providerKind = useRead(
-    "GetFilesystemProvider",
+    "GetProvider",
     { id: filesystem?.provider ?? "" },
     { enabled: managed },
   ).data?.kind;
-  const remoteModes = providerKind === Types.FilesystemProviderKind.Cicada;
+  const remoteModes = providerKind === Types.ProviderKind.Cicada;
   const rendered = remoteModes && !!filesystem?.source_environments?.length;
 
   // The in-use encryption key is filesystem-wide; a node still on
@@ -461,7 +460,7 @@ export default function FilePage({
                     ? () => (
                         <ConfigItem
                           label="Checkpointing"
-                          description="Files sourced from a filesystem provider are not checkpointed: the source is the history. The checkpointing mode applies again if the filesystem returns to Local."
+                          description="Files sourced from a provider are not checkpointed: the source is the history. The checkpointing mode applies again if the filesystem returns to Local."
                         >
                           <Text c="dimmed">Disabled while sourced</Text>
                         </ConfigItem>

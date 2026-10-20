@@ -53,11 +53,9 @@ describe("sidebar", () => {
     expect(links()).toEqual([
       ["Dashboard", "/"],
       ["Environments", "/environments"],
-      ["Secret Providers", "/secret-providers"],
       ["Filesystems", "/filesystems"],
-      ["File Providers", "/filesystem-providers"],
       ["Encryption Keys", "/encryption-keys"],
-      ["Key Providers", "/key-providers"],
+      ["Providers", "/providers"],
       ["Users", "/users"],
       ["Login", "/logins"],
       ["Devices", "/devices"],
@@ -67,8 +65,8 @@ describe("sidebar", () => {
       ["Archive", "/archive"],
       ["Supporter", "/supporter"],
     ]);
-    // One divider between each of the six groups.
-    expect(screen.getAllByRole("separator")).toHaveLength(5);
+    // One divider between each of the five groups.
+    expect(screen.getAllByRole("separator")).toHaveLength(4);
     // No filesystems list: the sidebar reads nothing.
     expect(mocks.read).not.toHaveBeenCalled();
   });
@@ -76,7 +74,7 @@ describe("sidebar", () => {
   it("hides the access pages from a user who is not an admin", async () => {
     mocks.user.admin = false;
     renderSidebar();
-    await screen.findByRole("link", { name: "Key Providers" });
+    await screen.findByRole("link", { name: "Providers" });
     // Give the user time to load: an admin's links would show up.
     await expect(
       screen.findByRole("link", { name: "Users" }, { timeout: 200 }),
@@ -84,14 +82,12 @@ describe("sidebar", () => {
     expect(links().map(([label]) => label)).toEqual([
       "Dashboard",
       "Environments",
-      "Secret Providers",
       "Filesystems",
-      "File Providers",
       "Encryption Keys",
-      "Key Providers",
+      "Providers",
       "Archive",
     ]);
-    expect(screen.getAllByRole("separator")).toHaveLength(4);
+    expect(screen.getAllByRole("separator")).toHaveLength(3);
   });
 
   it.each([
@@ -99,11 +95,10 @@ describe("sidebar", () => {
     ["/environments/env_1", "Environments"],
     ["/secrets/secret_1", "Environments"],
     ["/secret-mappings/mapping_1", "Environments"],
-    ["/secret-providers/provider_1", "Secret Providers"],
     ["/filesystems/fs_1/12", "Filesystems"],
-    ["/filesystem-providers", "File Providers"],
     ["/encryption-keys/key_1", "Encryption Keys"],
-    ["/key-providers/provider_1", "Key Providers"],
+    ["/providers", "Providers"],
+    ["/providers/provider_1", "Providers"],
     ["/logins", "Login"],
     ["/login-providers/provider_1", "Login"],
     ["/trusted-issuers/issuer_1", "Login"],

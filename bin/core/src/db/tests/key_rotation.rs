@@ -9,15 +9,15 @@ use cicada_client::{
     checkpoint::CheckpointId,
     encryption_key::EncryptionKeyId,
     node::NodeKind,
+    provider::{ProviderId, ProviderKind},
     secret::SecretId,
-    secret_provider::{SecretProviderId, SecretProviderKind},
   },
 };
 use mogh_error::StatusCode;
 use mogh_resolver::Resolve as _;
 
 use super::*;
-use crate::db::query::{encryption_key as ek, secret_provider as sp};
+use crate::db::query::{encryption_key as ek, provider as sp};
 
 /// The wrapped data key of a secret's stored envelope.
 async fn secret_dek(id: &SecretId) -> String {
@@ -150,42 +150,44 @@ pub(super) async fn key_wide_rotation_suite() {
   .await
   .unwrap();
 
-  // An inline credential encrypted the way CreateSecretProvider
+  // An inline credential encrypted the way CreateProvider
   // does (the resolver probes the remote first): the provider id
   // is the associated data.
   let provider_uuid = crate::db::sql::new_id();
-  let provider_id =
-    SecretProviderId::from_u128(provider_uuid.as_u128());
+  let provider_id = ProviderId::from_u128(provider_uuid.as_u128());
   let credential = crate::encryption::encrypt_data(
     &k1.id.0,
-    b"kw-credential",
+    &inline_token("kw-credential"),
     &provider_id.0,
   )
   .await
   .unwrap();
-  let provider =
-    sp::create_secret_provider(sp::CreateSecretProviderQuery {
-      id: provider_uuid,
-      name: String::from("kw-provider"),
-      kind: SecretProviderKind::Vault,
-      endpoint: String::from("https://vault.kw.invalid"),
-      auth_endpoint: None,
-      credential_id: None,
-      token_path: None,
-      encryption_key: Some(crate::db::sql::id_uuid(&k1.id).unwrap()),
-      credential: Some(credential),
-      cache_ttl_secs: 60,
-      namespace: None,
-      kv_mount: None,
-      auth_mount: None,
-      role: None,
-      federation_idp: None,
-      federation_protocol: None,
-      project_id: None,
-      jwt_path: None,
-    })
-    .await
-    .unwrap();
+  let provider = sp::create_provider(sp::CreateProviderQuery {
+    kms_id: None,
+    certificate_path: None,
+    certificate_key_path: None,
+    poll_interval_secs: 300,
+    id: provider_uuid,
+    name: String::from("kw-provider"),
+    kind: ProviderKind::Vault,
+    endpoint: String::from("https://vault.kw.invalid"),
+    auth_endpoint: None,
+    credential_id: None,
+    token_path: None,
+    encryption_key: Some(crate::db::sql::id_uuid(&k1.id).unwrap()),
+    credential: Some(credential),
+    cache_ttl_secs: 60,
+    namespace: None,
+    kv_mount: None,
+    auth_mount: None,
+    role: None,
+    federation_idp: None,
+    federation_protocol: None,
+    project_id: None,
+    jwt_path: None,
+  })
+  .await
+  .unwrap();
   assert_eq!(provider.id.0, provider_id.0);
 
   // ==== the key-wide rotation ====
@@ -214,9 +216,7 @@ pub(super) async fn key_wide_rotation_suite() {
   assert_eq!(moved.nodes, 1);
   assert_eq!(moved.environments, 1);
   assert_eq!(moved.filesystems, 1);
-  assert_eq!(moved.secret_providers, 1);
-  assert_eq!(moved.filesystem_providers, 0);
-  assert_eq!(moved.key_providers, 0);
+  assert_eq!(moved.providers, 1);
   assert_eq!(moved.login_providers, 0);
 
   // With k1 gone, anything still under it fails to decrypt.
@@ -261,14 +261,14 @@ pub(super) async fn key_wide_rotation_suite() {
   // ...and the provider credential (the provider's id).
   assert_eq!(
     key_of(
-      &sp::get_secret_provider(&provider.id.0)
+      &sp::get_provider(&provider.id.0)
         .await
         .unwrap()
         .encryption_key
     ),
     Some(k2.id.0.clone())
   );
-  let stored = sp::get_secret_provider_credential(&provider.id)
+  let stored = sp::get_provider_credential(&provider.id)
     .await
     .unwrap()
     .unwrap();
@@ -280,7 +280,7 @@ pub(super) async fn key_wide_rotation_suite() {
   .await
   .unwrap()
   .unwrap();
-  assert_eq!(credential.as_str(), "kw-credential");
+  assert_eq!(credential.as_str(), r#"{"token":"kw-credential"}"#);
   // The containers now default to k2, with nothing left behind.
   let environment = query::environment::get_environment(&env.id.0)
     .await
@@ -317,7 +317,7 @@ pub(super) async fn key_wide_rotation_suite() {
       .is_empty()
   );
   assert!(
-    ek::list_secret_providers_by_encryption_key(&k1.id)
+    query::provider::list_providers_by_encryption_key(&k1.id)
       .await
       .unwrap()
       .is_empty()
@@ -544,12 +544,8 @@ pub(super) async fn key_wide_rotation_suite() {
   // Purge the fixtures (the containers cascade their contents;
   // the keys go last, everything references them).
   query::policy::delete_policy(policy.id).await.unwrap();
-  sp::delete_secret_provider(provider.id.0.clone())
-    .await
-    .unwrap();
-  sp::delete_secret_provider(provider.id.0.clone())
-    .await
-    .unwrap();
+  sp::delete_provider(provider.id.0.clone()).await.unwrap();
+  sp::delete_provider(provider.id.0.clone()).await.unwrap();
   purge_fs(&fs.id).await;
   purge_env(&env.id).await;
   for key in [&k1.id, &k2.id, &k3.id] {
@@ -830,37 +826,40 @@ pub(super) async fn rewrap_updated_at_suite() {
   // key-wide rotation below moves it): its updated_at goes into the
   // fingerprint of every environment mapped through it.
   let provider_uuid = crate::db::sql::new_id();
-  let provider =
-    sp::create_secret_provider(sp::CreateSecretProviderQuery {
-      id: provider_uuid,
-      name: String::from("ru-provider"),
-      kind: SecretProviderKind::Vault,
-      endpoint: String::from("https://vault.ru.invalid"),
-      auth_endpoint: None,
-      credential_id: None,
-      token_path: None,
-      encryption_key: Some(crate::db::sql::id_uuid(&k2.id).unwrap()),
-      credential: Some(
-        crate::encryption::encrypt_data(
-          &k2.id.0,
-          b"ru-credential",
-          &SecretProviderId::from_u128(provider_uuid.as_u128()).0,
-        )
-        .await
-        .unwrap(),
-      ),
-      cache_ttl_secs: 60,
-      namespace: None,
-      kv_mount: None,
-      auth_mount: None,
-      role: None,
-      federation_idp: None,
-      federation_protocol: None,
-      project_id: None,
-      jwt_path: None,
-    })
-    .await
-    .unwrap();
+  let provider = sp::create_provider(sp::CreateProviderQuery {
+    kms_id: None,
+    certificate_path: None,
+    certificate_key_path: None,
+    poll_interval_secs: 300,
+    id: provider_uuid,
+    name: String::from("ru-provider"),
+    kind: ProviderKind::Vault,
+    endpoint: String::from("https://vault.ru.invalid"),
+    auth_endpoint: None,
+    credential_id: None,
+    token_path: None,
+    encryption_key: Some(crate::db::sql::id_uuid(&k2.id).unwrap()),
+    credential: Some(
+      crate::encryption::encrypt_data(
+        &k2.id.0,
+        &inline_token("ru-credential"),
+        &ProviderId::from_u128(provider_uuid.as_u128()).0,
+      )
+      .await
+      .unwrap(),
+    ),
+    cache_ttl_secs: 60,
+    namespace: None,
+    kv_mount: None,
+    auth_mount: None,
+    role: None,
+    federation_idp: None,
+    federation_protocol: None,
+    project_id: None,
+    jwt_path: None,
+  })
+  .await
+  .unwrap();
 
   // The stamps a rewrap must keep (the secret's, the file's and
   // their checkpoints'), the key everything rests under, and the
@@ -978,9 +977,8 @@ pub(super) async fn rewrap_updated_at_suite() {
   assert_eq!(fingerprint().await, fingerprint_before);
   // The provider's credential moved with it, and its rewrap is no
   // change of the provider either.
-  assert_eq!(moved.secret_providers, 1);
-  let rotated =
-    sp::get_secret_provider(&provider.id.0).await.unwrap();
+  assert_eq!(moved.providers, 1);
+  let rotated = sp::get_provider(&provider.id.0).await.unwrap();
   assert_eq!(
     rotated.encryption_key.as_ref().map(|key| &key.0),
     Some(&k3.id.0)
@@ -1108,16 +1106,30 @@ pub(super) async fn rewrap_updated_at_suite() {
   // function) and a filesystem provider (its own, which also skips
   // the sync stamp).
   let filesystem_provider =
-    crate::db::query::filesystem_provider::create_filesystem_provider(
-      crate::db::query::filesystem_provider::CreateFilesystemProviderQuery {
+    crate::db::query::provider::create_provider(
+      crate::db::query::provider::CreateProviderQuery {
+        auth_endpoint: None,
+        kms_id: None,
+        namespace: None,
+        kv_mount: None,
+        auth_mount: None,
+        role: None,
+        federation_idp: None,
+        federation_protocol: None,
+        project_id: None,
+        certificate_path: None,
+        certificate_key_path: None,
+        cache_ttl_secs: 120,
         id: crate::db::sql::new_id(),
         name: String::from("ru-fs-provider"),
-        kind: cicada_client::entities::filesystem_provider::FilesystemProviderKind::Git,
+        kind: cicada_client::entities::provider::ProviderKind::Git,
         endpoint: String::from("https://git.ru.invalid"),
         credential_id: None,
         poll_interval_secs: 300,
         token_path: None,
-        encryption_key: Some(crate::db::sql::id_uuid(&k3.id).unwrap()),
+        encryption_key: Some(
+          crate::db::sql::id_uuid(&k3.id).unwrap(),
+        ),
         credential: Some(encrypted_data("ru-fs-provider")),
         jwt_path: None,
       },
@@ -1125,12 +1137,9 @@ pub(super) async fn rewrap_updated_at_suite() {
     .await
     .unwrap();
   for (table, id) in [
+    ("providers", crate::db::sql::id_uuid(&provider.id).unwrap()),
     (
-      "secret_providers",
-      crate::db::sql::id_uuid(&provider.id).unwrap(),
-    ),
-    (
-      "filesystem_providers",
+      "providers",
       crate::db::sql::id_uuid(&filesystem_provider.id).unwrap(),
     ),
   ] {
@@ -1178,8 +1187,8 @@ pub(super) async fn rewrap_updated_at_suite() {
     "SELECT t.tgrelid::regclass::text, p.proname::text
      FROM pg_trigger t JOIN pg_proc p ON p.oid = t.tgfoid
      WHERE t.tgname LIKE '%_updated_at'
-       AND t.tgrelid::regclass::text IN ('key_providers',
-         'login_providers', 'secret_providers', 'filesystem_providers')
+       AND t.tgrelid::regclass::text IN ('providers', \
+         'login_providers')
      ORDER BY 1",
   )
   .fetch_all(crate::db::pool())
@@ -1188,13 +1197,8 @@ pub(super) async fn rewrap_updated_at_suite() {
   assert_eq!(
     functions,
     [
-      (
-        "filesystem_providers",
-        "filesystem_providers_bump_updated_at"
-      ),
-      ("key_providers", "credential_bump_updated_at"),
       ("login_providers", "credential_bump_updated_at"),
-      ("secret_providers", "credential_bump_updated_at"),
+      ("providers", "providers_bump_updated_at"),
     ]
     .map(|(table, function)| (
       table.to_string(),
@@ -1202,10 +1206,8 @@ pub(super) async fn rewrap_updated_at_suite() {
     ))
   );
   for _ in 0..2 {
-    sp::delete_secret_provider(provider.id.0.clone())
-      .await
-      .unwrap();
-    crate::db::query::filesystem_provider::delete_filesystem_provider(
+    sp::delete_provider(provider.id.0.clone()).await.unwrap();
+    crate::db::query::provider::delete_provider(
       filesystem_provider.id.0.clone(),
     )
     .await

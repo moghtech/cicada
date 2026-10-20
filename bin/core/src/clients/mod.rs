@@ -1,7 +1,7 @@
 //! HTTP clients for the external systems Cicada talks to:
 //! Vault / OpenBao, OpenStack (Keystone + Barbican), the OVHcloud
-//! KMS, and other Cicada Cores. The encryption-key, secret provider
-//! and filesystem provider subsystems build on these, so the
+//! KMS, and other Cicada Cores. The encryption-key, secret
+//! mapping and filesystem sync subsystems build on these, so the
 //! clients (and the credential source types they share) live below
 //! all of them.
 
@@ -82,7 +82,7 @@ impl ProviderCredential {
   }
 }
 
-/// The decrypted inline credential of a key provider, stored
+/// The decrypted inline credential of a provider, stored
 /// JSON-serialized in the provider's credential envelope. Each
 /// kind uses the parts it needs. The parts are [SecretString]s
 /// (wiped on drop, redacted by `Debug`); serializing exposes them
@@ -120,11 +120,11 @@ impl Serialize for KeyCredential {
   }
 }
 
-/// A key provider's token-shaped credential source: the decrypted
+/// A provider's token-shaped credential source: the decrypted
 /// inline token, the `token_path` file on the Core host, or its
 /// workload identity token file (`jwt_path`).
-pub fn key_provider_token(
-  provider: &cicada_client::entities::key_provider::KeyProviderRecord,
+pub fn provider_token(
+  provider: &cicada_client::entities::provider::ProviderRecord,
   credential: Option<KeyCredential>,
 ) -> mogh_error::anyhow::Result<ProviderCredential> {
   if let Some(jwt_path) = &provider.jwt_path {
@@ -138,7 +138,7 @@ pub fn key_provider_token(
       .map(ProviderCredential::File)
       .with_context(|| {
         format!(
-          "Key provider '{}' has no credential (neither an inline credential nor 'token_path' nor 'jwt_path' is set)",
+          "Provider '{}' has no credential (neither an inline credential nor 'token_path' nor 'jwt_path' is set)",
           provider.name
         )
       }),
@@ -670,7 +670,7 @@ async fn error_body(mut response: reqwest::Response) -> String {
   )
 }
 
-/// Provider endpoints (secret / key / filesystem providers) never
+/// Provider endpoints never
 /// carry URL userinfo: `https://<token>@github.com` is not a
 /// supported credential path (credentials live in the provider's
 /// `credential` / `token_path`), and an endpoint is guarded far

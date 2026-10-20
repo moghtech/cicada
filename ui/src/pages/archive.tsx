@@ -14,6 +14,7 @@ import {
   type WriteAny,
 } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
+import { kindLabel } from "@/kinds/provider";
 import { splitPath } from "@/lib/environment";
 import BatchDelete from "@/components/batch-delete";
 import EnvironmentPath from "@/components/environment-path";
@@ -31,14 +32,12 @@ export type ArchivedType =
   | "File"
   | "Environment"
   | "Secret"
-  | "Secret Provider"
-  | "Filesystem Provider"
-  | "Key Provider"
+  | "Provider"
   | "Encryption Key";
 
 /** One row of the unified archive: an archived filesystem, the root
- * of an archived node subtree, an archived secret, or an archived
- * encryption key. */
+ * of an archived node subtree, an archived environment or secret, an
+ * archived provider, or an archived encryption key. */
 type ArchivedRow = {
   type: ArchivedType;
   id: string;
@@ -61,9 +60,9 @@ type ArchivedRow = {
   files?: number;
   /** Secrets in an archived environment (restored / deleted with it). */
   secrets?: number;
-  /** The key provider an archived External key lives on (see
+  /** The provider an archived External key lives on (see
    * [BATCH_ORDER]). */
-  keyProvider?: string;
+  provider?: string;
 };
 
 /** What an archived item carries along, e.g. `2 folders, 3 files`. */
@@ -93,9 +92,7 @@ const TYPE_ICONS: Record<ArchivedType, (props: { size: string }) => ReactNode> =
     File: ICONS.File,
     Environment: ICONS.Environment,
     Secret: ICONS.Secret,
-    "Secret Provider": ICONS.SecretProvider,
-    "Filesystem Provider": ICONS.FilesystemProvider,
-    "Key Provider": ICONS.KeyProvider,
+    Provider: ICONS.Provider,
     "Encryption Key": ICONS.EncryptionKey,
   };
 
@@ -194,26 +191,12 @@ export const ARCHIVE_KINDS: Record<ArchivedType, ArchiveKind> = {
     batchRestore: "BatchRestoreSecrets",
     batchDelete: "BatchDeleteSecrets",
   }),
-  "Secret Provider": namedKind({
-    label: "secret provider",
-    restore: "RestoreSecretProvider",
-    purge: "DeleteSecretProvider",
-    batchRestore: "BatchRestoreSecretProviders",
-    batchDelete: "BatchDeleteSecretProviders",
-  }),
-  "Filesystem Provider": namedKind({
-    label: "filesystem provider",
-    restore: "RestoreFilesystemProvider",
-    purge: "DeleteFilesystemProvider",
-    batchRestore: "BatchRestoreFilesystemProviders",
-    batchDelete: "BatchDeleteFilesystemProviders",
-  }),
-  "Key Provider": namedKind({
-    label: "key provider",
-    restore: "RestoreKeyProvider",
-    purge: "DeleteKeyProvider",
-    batchRestore: "BatchRestoreKeyProviders",
-    batchDelete: "BatchDeleteKeyProviders",
+  Provider: namedKind({
+    label: "provider",
+    restore: "RestoreProvider",
+    purge: "DeleteProvider",
+    batchRestore: "BatchRestoreProviders",
+    batchDelete: "BatchDeleteProviders",
   }),
   "Encryption Key": namedKind({
     label: "encryption key",
@@ -226,34 +209,31 @@ export const ARCHIVE_KINDS: Record<ArchivedType, ArchiveKind> = {
 
 /** One step of the batch actions: the selected rows of `type`
  * (for encryption keys, `onProvider` picks the External keys living
- * on a key provider, or the others). */
+ * on a provider, or the others). */
 type BatchStep = { type: ArchivedType; onProvider?: boolean };
 
 /**
  * The cross-type order of the batch actions, as the references
  * between archived items require. Restores walk it forwards: what
  * an item references comes back first (a provider's credential
- * needs its key active, an External key its key provider, a
+ * needs its bootstrap key active, an External key its provider, a
  * filesystem its provider and key, a node its filesystem, a secret
  * its environment). Purges walk it backwards: what references an
  * item goes first (the foreign keys hold a key until everything
- * under it is purged and a filesystem provider until its
- * filesystems are, and a key provider refuses to go while keys
- * live on it).
+ * under it is purged and a provider until its filesystems are, and
+ * a provider refuses to go while keys live on it).
  *
- * Keys and key providers reference each other (an External key
- * lives on a key provider, a provider's credential rests under a
- * bootstrap key), so the keys are split: the ones on a provider
- * restore after the key providers, the others before every
- * provider. A key provider whose bootstrap key is an External key
- * of the same selection still takes a second batch.
+ * Keys and providers reference each other (an External key lives on
+ * a provider, a provider's credential rests under a bootstrap key),
+ * so the keys are split: the ones on a provider restore after the
+ * providers, the others before every provider. A provider whose
+ * bootstrap key is an External key of the same selection still
+ * takes a second batch.
  */
 const BATCH_ORDER = completeSteps([
   { type: "Encryption Key", onProvider: false },
-  { type: "Key Provider" },
+  { type: "Provider" },
   { type: "Encryption Key", onProvider: true },
-  { type: "Filesystem Provider" },
-  { type: "Secret Provider" },
   { type: "Filesystem" },
   { type: "Environment" },
   { type: "Folder" },
@@ -279,7 +259,7 @@ function completeSteps<const T extends readonly BatchStep[]>(
  * backwards). */
 export function batchRequests(
   action: "batchRestore" | "batchDelete",
-  rows: { type: ArchivedType; id: string; keyProvider?: string }[],
+  rows: { type: ArchivedType; id: string; provider?: string }[],
 ): { type: ArchivedType; ids: string[] }[] {
   const steps =
     action === "batchRestore" ? BATCH_ORDER : [...BATCH_ORDER].reverse();
@@ -288,7 +268,7 @@ export function batchRequests(
       .filter(
         (row) =>
           row.type === type &&
-          (onProvider === undefined || !!row.keyProvider === onProvider),
+          (onProvider === undefined || !!row.provider === onProvider),
       )
       .map((row) => row.id);
     return ids.length ? [{ type, ids }] : [];
@@ -399,28 +379,12 @@ export default function ArchivePage() {
               location: entry.item.environment_name ?? "",
               archived: entry.item.archived,
             };
-          case "SecretProvider":
+          case "Provider":
             return {
-              type: "Secret Provider",
+              type: "Provider",
               id: entry.item.id,
               name: entry.item.name,
-              location: entry.item.kind,
-              archived: entry.item.archived,
-            };
-          case "FilesystemProvider":
-            return {
-              type: "Filesystem Provider",
-              id: entry.item.id,
-              name: entry.item.name,
-              location: entry.item.kind,
-              archived: entry.item.archived,
-            };
-          case "KeyProvider":
-            return {
-              type: "Key Provider",
-              id: entry.item.id,
-              name: entry.item.name,
-              location: entry.item.kind,
+              location: kindLabel(entry.item.kind),
               archived: entry.item.archived,
             };
           case "EncryptionKey":
@@ -430,7 +394,7 @@ export default function ArchivePage() {
               name: entry.item.name,
               location: entry.item.kind,
               archived: entry.item.archived,
-              keyProvider: entry.item.provider,
+              provider: entry.item.provider,
             };
         }
       }) ?? [],
@@ -445,10 +409,8 @@ export default function ArchivePage() {
       ["ListSecrets"],
       ["ListEnvironments"],
       ["ListEncryptionKeys"],
-      ["ListSecretProviders"],
+      ["ListProviders"],
       ["ListSecretMappings"],
-      ["ListFilesystemProviders"],
-      ["ListKeyProviders"],
       ["GetFilesystem"],
     );
 
@@ -522,18 +484,13 @@ export default function ArchivePage() {
           <Text>The environment's mappings are deleted with it.</Text>
         );
       }
-      case "Secret Provider":
+      case "Provider":
         return (
           <Text>
-            The provider's mappings are deleted with it; their environments fall
-            back to the remaining chain.
-          </Text>
-        );
-      case "Filesystem Provider":
-        return (
-          <Text>
-            The sourced filesystems are released and become editable through the
-            API again. Their files remain.
+            The provider's mappings are deleted with it (their environments fall
+            back to the remaining chain), and its sourced filesystems are
+            released and become editable through the API again (their files
+            remain).
           </Text>
         );
       default:

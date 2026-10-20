@@ -82,7 +82,7 @@ func (r *filesystemFolderResource) Schema(_ context.Context, _ resource.SchemaRe
 			"from state rather than letting Terraform destroy them — a `removed` block with " +
 			"`destroy = false`, or `terraform state rm` — since Terraform orders an unrelated " +
 			"destroy against this resource's create however it likes.\n\n" +
-			"Filesystems populated by a filesystem provider refuse the sync: their files change " +
+			"Filesystems sourced from a provider refuse the sync: their files change " +
 			"through the source.",
 		Attributes: map[string]schema.Attribute{
 			"filesystem": schema.StringAttribute{
