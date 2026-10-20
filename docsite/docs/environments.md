@@ -147,17 +147,17 @@ Secrets support [checkpoints](./checkpoints.md) for version history, and deletin
 
 ## External Secret Providers
 
-**Secret mappings** let environments inherit secrets from an external store, such as Hashicorp Vault, OpenStack Barbican or another Cicada Core. The store is a [provider](./providers.md), configured once with its endpoint and credential, and a mapping connects one location on it with one environment. An environment holds any number of mappings, with their priority determined by their ordering in the mapping list (lowest first).
+**Secret mappings** let environments inherit secrets from an external store, such as [Hashicorp Vault](./providers.md#vault--openbao), [OpenStack Barbican](./providers.md#openstack-key-manager-barbican), or another [Cicada Core](./providers.md#cicada). The external store is configured once as a [provider](./providers.md) and then connected with any number of environments through mappings. A mapping points to a specific location on the provider, like a Vault secret path, and maps all secrets under that path into the Cicada environment. An environment can hold any number of mappings, with their priority determined by their ordering in the mapping list.
 
 ```mermaid
 flowchart LR
-  ref["a reference to SECRET_NAME"] --> local["the environment's own secrets"]
-  local -->|"miss"| m0["mapping at position 0"]
-  m0 -->|"miss"| m1["mapping at position 1, ..."]
-  local -->|"hit"| value["final value, first hit wins"]
+  ref["Reference to SECRET_NAME"] --> local["The environment's own secrets"]
+  local -->|"miss"| m0["Mapping at position 0"]
+  m0 -->|"miss"| m1["Mapping at position 1, ..."]
+  local -->|"hit"| value["Final value, first hit wins"]
   m0 -->|"hit"| value
   m1 -->|"hit"| value
-  m0 -.-|"cached per mapping for cache_ttl_secs"| cache["Core memory cache"]
+  m0 -.-|"cached per mapping"| cache["Core memory cache"]
 ```
 
 ```hcl
@@ -176,12 +176,10 @@ resource "cicada_secret_mapping" "vault_prod" {
 
 Mappings resolve names in one of two **modes**. What `path` and `field` mean depends on the provider's kind, listed under each kind below.
 
-| Mode            | `path`                                                        | `field`                                                                            | Fetches                                          |
-| --------------- | ------------------------------------------------------------- | ---------------------------------------------------------------------------------- | ------------------------------------------------ |
-| `Map` (default) | The one remote secret holding every name as a key → value map | Not used                                                                           | One fetch per TTL serves all names               |
-| `Path`          | The location each name has its own remote secret under        | Vault only. The key within each fetched secret holding the value. Default: `value` | One fetch per name per TTL, including any misses |
-
-A mapping's provider holds the connection and the credential, and serves the values it fetched from a memory cache for its `cache_ttl_secs`. Setting one up, its authentication methods and the rules for changing its endpoint or credential are on the [Providers](./providers.md) page. A provider whose kind serves no secrets, such as a git host, is refused with `400`.
+| Mode            | `path`                                                                       | `field`                                                                     | Fetches                                           |
+| --------------- | ---------------------------------------------------------------------------- | --------------------------------------------------------------------------- | ------------------------------------------------- |
+| `Map` (default) | The path to a single remote secret holding every name as a `key: value` map. | Not used.                                                                   | One fetch per TTL serves all names.               |
+| `Path`          | The path to a "folder" of secrets .                                          | Vault only. The key within each secret holding the value. Default: `value`. | One fetch per name per TTL, including any misses. |
 
 ### Credential permissions
 
@@ -192,22 +190,55 @@ External provider credential require a few capabilities to work correctly. Readi
 
 The exact grants are listed under each provider kind below.
 
-### Vault / OpenBao secrets
+### Cicada secrets
 
-Reads a **KV version 2** secrets engine through a [Vault / OpenBao provider](./providers.md#vault--openbao). The provider's namespace and KV mount apply to every mapping on it.
+Reads the secrets from an environment on **another Cicada Core** through a [Cicada provider](./providers.md#cicada), so Cores can be effectively chained. A mapping serves the remote environment's **full resolved view**, including its own parents and mappings. The Cicada provider can also source [filesystems](./filesystems.md#cicada-filesystems) from the remote and use it as a [KMS](./encryption.md#cicada-keys).
 
 #### Settings
 
-| Setting              | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
-| -------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **KV Path** (`path`) | The KV v2 location, `mount/sub/path`, or with a **KV Mount** on the provider the location under it, `sub/path`. In Map mode the KV secret there holds the name → value map. In Path mode each name is read at `path/{name}`, and `sub/path` may be omitted to read names directly under the mount (under a KV Mount, the whole `path`). It stays under its mount like a Vault key's location: empty, `.` or `..` components and `%`, `?`, `#`, `\` or control characters are refused (`400`). |
-| **Field** (`field`)  | Path mode only. The key within each fetched KV secret holding the value. Default `value`.                                                                                                                                                                                                                                                                                                                                                                                                     |
+Only **Map** mode applies to Cicada secret mappings:
+
+| Setting                         | Meaning                                                                   |
+| ------------------------------- | ------------------------------------------------------------------------- |
+| **Remote Environment** (`path`) | Select one environment on the remote by path (`app/prod`) or id (`env_…`) |
+
+The remote user needs read access on each mapped environment, see [Remote Cicada identities](./access-control.md#remote-cicada-identities).
+
+#### Terraform example
+
+```hcl
+resource "cicada_secret_mapping" "upstream_prod" {
+  name        = "upstream-prod"
+  environment = cicada_environment.prod.id
+  provider_id = cicada_provider.upstream.id # a Cicada provider, see Providers
+  path        = "app/prod"                  # the remote environment, by id (env_...) or path
+  # mode      = "Map"                       # the mode defaults to "Map". Using "Path" will fail.
+}
+```
+
+#### Chaining Cicadas
+
+Mappings can chain across Cores, for example a Cicada `A` mapping an environment of `B` that maps one of `C`. Each request carries the ids of the Cores it passed through, and a Core finding its own id among them refuses the request with `508 Loop Detected`. Requests past **8 Core hops** are refused the same way. A Vault provider pointed at another Cicada's [Vault compatible API](./ecosystem/vault-api.md) also carries the id and hop count to perform the same checks.
+
+### Vault / OpenBao secrets
+
+Reads a **KV version 2** secrets engine through a [Vault / OpenBao provider](./providers.md#vault--openbao). The provider's **namespace** and **KV mount** apply to every mapping using the provider.
+
+#### Settings
+
+| Setting              | Mode   | Meaning                                                                                                                                                                                            |
+| -------------------- | ------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **KV Path** (`path`) | `Map`  | The KV v2 secret holding the `key: value` map. It is written `sub/path` under the provider's **KV Mount**.                                                                                         |
+| **KV Path** (`path`) | `Path` | The KV v2 location each name is read under, at `path/{name}`. It is written `sub/path` under the provider's **KV Mount**. `sub/path` may be omitted to read names directly under the **KV Mount**. |
+| **Field** (`field`)  | `Path` | The key within each fetched KV secret holding the value. Default `value`.                                                                                                                          |
+
+In both modes the `path` must stay under its mount. Empty, `.` or `..` components are refused with `400`. So are `%`, `?`, `#`, `\` and control characters.
 
 #### Terraform example
 
 ```hcl
 # Path mode: each name is its own KV secret under teams/a/app/prod, so
-# [[DB_PASSWORD]] reads teams/a/app/prod/DB_PASSWORD, its `password` field.
+# [[DB_PASSWORD]] reads teams/a/app/prod/DB_PASSWORD at the `password` field.
 resource "cicada_secret_mapping" "vault_prod_path" {
   name        = "vault-prod-path"
   environment = cicada_environment.prod.id
@@ -219,12 +250,12 @@ resource "cicada_secret_mapping" "vault_prod_path" {
 ```
 
 :::info
-In Path mode, the secret name inside a `[[placeholder]]` becomes part of the Vault request path: `[[db/password]]` reads `{path}/db/password`. Every `/`-separated component must be non-empty, and not `.` or `..`, and the name must not contain `%`, `?`, `#`, `\` or control characters (tabs, line breaks). An invalid name never reaches the provider so always resolves to nothing.
+In Path mode, the secret name inside a `[[placeholder]]` (case sensitive) becomes part of the Vault request path: `[[db/password]]` reads `{path}/db/password`.
 :::
 
 #### Vault token policy
 
-The token the provider's [authentication method](./providers.md#vault--openbao) ends in needs the following capabilities on all paths used in mappings.
+Whatever the provider's [authentication method](./providers.md#vault--openbao), the associated identity needs the following capabilities on all paths used in mappings.
 
 | Purpose                       | Capability                                                                                                                                |
 | ----------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
@@ -234,7 +265,14 @@ The token the provider's [authentication method](./providers.md#vault--openbao) 
 | Change metadata in Map mode   | `read` on `{mount}/metadata/{sub/path}`                                                                                                   |
 | Change metadata in Path mode  | `list` on `{mount}/metadata/{sub/path}`, and `read` and `list` on `{mount}/metadata/{sub/path}/*` (its folders are listed too, see below) |
 
-A complete Path mode policy for `secret/app` looks like this.
+A complete `Map` mode policy for `secret/app` looks like this.
+
+```hcl
+path "secret/data/app"     { capabilities = ["read"] }
+path "secret/metadata/app" { capabilities = ["read"] }
+```
+
+A `Path` mode mapping at `secret/app` needs this instead.
 
 ```hcl
 path "secret/data/app/*"     { capabilities = ["read"] }
@@ -242,14 +280,7 @@ path "secret/metadata/app"   { capabilities = ["list"] }
 path "secret/metadata/app/*" { capabilities = ["read", "list"] }
 ```
 
-Note that a Path mode placeholder may name a nested secret (`[[db/password]]` reads `{path}/db/password`), so the mapping's change metadata should cover nested secrets too.
-
-A Map mode mapping at `secret/app` needs this instead.
-
-```hcl
-path "secret/data/app"     { capabilities = ["read"] }
-path "secret/metadata/app" { capabilities = ["read"] }
-```
+Note that a `Path` mode placeholder may name a nested secret (eg. `[[db/password]]` reads `{path}/db/password`), so the mapping's change metadata should cover nested secrets too.
 
 ### OpenStack Key Manager (Barbican) secrets
 
@@ -257,10 +288,10 @@ Reads secret payloads by name through an [OpenStack Key Manager (Barbican) provi
 
 #### Settings
 
-| Setting                                | Meaning                                                                                                                                                         |
-| -------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Map Secret Name** (`path`, Map mode) | The exact name of the secret whose payload holds the name → value map, as a JSON object or `KEY=VALUE` lines (`#` comments and blank lines skipped).            |
-| **Name Prefix** (`path`, Path mode)    | Optional, prepended to each name, so each is read from the payload of the secret named `{prefix}{name}`, eg. `cicada/DB_PASSWORD`. Empty reads the name itself. |
+| Setting                      | Mode   | Meaning                                                                                                                                                                                                               |
+| ---------------------------- | ------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Map Secret Name** (`path`) | `Map`  | The exact name of the secret whose payload holds the `key: value` map as a JSON object or `KEY=VALUE` lines (`#` comments and blank lines are skipped).                                                               |
+| **Name Prefix** (`path`)     | `Path` | Optional. This path is _prepended_ to each name, so each is read from the payload of the secret named `{prefix}{name}`, eg. `path = "cicada/"` reads `cicada/DB_PASSWORD`. Empty (the default) reads the name itself. |
 
 #### Terraform example
 
@@ -288,35 +319,6 @@ resource "cicada_secret_mapping" "barbican_prod_each" {
 }
 ```
 
-- Barbican secrets hold a single payload, so there is no `field` to pick.
+- Barbican secrets hold a single payload, so there is no `field` to pick. `Map` mode requires the Barbican secret writer to format secrets as JSON or `KEY=VALUE` lines themselves.
 - If several secrets share a name, the newest is served.
 - The credential needs only the standard read access, listed under the [provider](./providers.md#openstack-key-manager-barbican).
-
-### Cicada secrets
-
-Reads the secrets from an environment on another Cicada Core through a [Cicada provider](./providers.md#cicada), so Cores can be effectively chained. A mapping serves the remote environment's **full resolved view**, the same as an env file export. The same provider can also source [filesystems](./filesystems.md#cicada-filesystems) from the remote and use it as a [KMS](./encryption.md#cicada-keys).
-
-#### Settings
-
-| Setting                         | Meaning                                                                                                                                                                                                                                                          |
-| ------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Remote Environment** (`path`) | One environment on the remote, by id (`env_…`) or path (`app/prod`), trimmed of surrounding whitespace and `/`. Prefer the id: a path follows the remote's renames, so once that environment moves and another takes its path, the mapping serves the other one. |
-| **Mode**                        | Only **Map** mode applies, with the remote environment as the map. Path mode and `field` are refused with `400`.                                                                                                                                                 |
-
-The remote user needs read on each mapped environment, see [Remote Cicada identities](./access-control.md#remote-cicada-identities).
-
-#### Terraform example
-
-```hcl
-resource "cicada_secret_mapping" "upstream_prod" {
-  name        = "upstream-prod"
-  environment = cicada_environment.prod.id
-  provider_id = cicada_provider.upstream.id # a Cicada provider, see Providers
-  mode        = "Map"                       # the only mode for Cicada
-  path        = "app/prod"                  # the remote environment, by id (env_...) or path
-}
-```
-
-#### Chaining Cicadas
-
-Mappings can chain across Cores, `A` mapping an environment of `B` that maps one of `C`. Each request carries the ids of the Cores it passed through, and a Core finding its own id among them refuses the request with `508 Loop Detected`. Requests past **8 Core hops** are refused the same way. A Vault provider pointed at another Core's [Vault compatible API](./ecosystem/vault-api.md) also carries the id and hop count to perform the same checks.

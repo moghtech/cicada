@@ -130,6 +130,6 @@ curl https://cicada.example.com/write/BatchRestoreSecrets \
 - The single-restore rules apply per id. An encryption key needs its provider active, a name taken in the meantime gets the ` (restored)` suffix, and a restored key initializes on the spot.
 - `BatchRestoreNodes` restores each id with its archived descendants, and _skips_ ids that are not archived, where `RestoreNode` would error. An overlapping selection, such as a file inside a folder listed earlier, is fine.
 - A policy writer's single delete of an archived filesystem, file or secret is a `403`. Its batch deletes archive the active ids and leave the archived ones out.
-- Filesystems [sourced from a provider](./filesystems.md#filesystem-providers) keep their trees locked. Their nodes can be neither archived nor restored in batch, though already archived ones can still be purged.
+- Filesystems [sourced from a provider](./filesystems.md#external-filesystem-providers) keep their trees locked. Their nodes can be neither archived nor restored in batch, though already archived ones can still be purged.
 
 </details>

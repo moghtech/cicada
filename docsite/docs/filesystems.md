@@ -1,8 +1,8 @@
 # Filesystems
 
-A **Filesystem** is a named tree of folders and files defined centrally in Cicada, with the contents stored [encrypted at rest](./encryption.md) like secrets, so they can hold sensitive information inline. You edit them in the Core UI or over the API, and devices mount the result locally without raw data touching any disk.
+A **Filesystem** is a named tree of folders and files. The contents are stored [encrypted at rest](./encryption.md) like secrets, so they can hold sensitive information inline. They can also [reference secrets](./templates.md) and Core will interpolate them on delivery. You manage them in the Core UI or using [Terraform](./ecosystem/terraform.md#files-and-folders), and applications load them in memory without raw secrets touching any disk.
 
-Ideally applications load files directly over the Cicada API, but that needs [support in the application](./application-loader.md). Otherwise the Periphery agent delivers the files to applications by syncing them into RAM-backed tmpfs directories, with secrets interpolated by Core on the way. See [Mounting on Devices](./mounts.md).
+Ideally applications load files directly over the Cicada API, but that needs [support in the application](./application-loader.md). Otherwise the Periphery agent delivers the files to applications by syncing them into RAM-backed tmpfs directories. See [Mounting on Devices](./mounts.md).
 
 ## Configuration
 
@@ -124,11 +124,11 @@ resource "cicada_filesystem_folder" "site" {
 }
 ```
 
-If the files already live in a git repository, you can also [source the filesystem](#filesystem-providers) from the repository directly instead of copying them through Terraform.
+If the files already live in a git repository, you can also [source the filesystem](#external-filesystem-providers) from the repository directly instead of copying them through Terraform.
 
-## Filesystem Providers
+## External Filesystem Providers
 
-A **sourced filesystem** syncs its contents from an external source, so config that already lives elsewhere is delivered directly to devices with any secrets interpolated in. The source is a [provider](./providers.md), a git host or another Cicada Core, configured once with its address and credential. Each filesystem names a single **source** (a repository, or a remote filesystem) on the provider, while any number of filesystems can source different repositories or remote filesystems through a single provider.
+A **sourced filesystem** syncs its contents from an remote source. Both a [Git provider](./providers.md#git) and [another Cicada](./providers.md#cicada) are possible sources. The remote source is configured once as a [provider](./providers.md) and then used with any number of cicada filesystems. Each filesystem points to a specific repository or filesystem on the remote, additionally supporting a `subpath` parameter to narrow what is synced.
 
 ```mermaid
 flowchart LR
@@ -138,25 +138,8 @@ flowchart LR
   render -->|"Resolved files"| mount["Device mount"]
 ```
 
-Syncing materializes the source's files as ordinary nodes in Cicada, encrypted under the filesystem's key, and supports interpolating secrets and delivering through mounts like any other filesystem.
-
-The provider polls every filesystem sourced from it every `poll_interval_secs` and syncs them all on **Refresh** (`RefreshProvider`), while `RefreshFilesystem` syncs one filesystem now. Setting a provider up is on the [Providers](./providers.md) page. A provider whose kind serves no filesystems is refused with `400`.
-
-#### Terraform example
-
-```hcl
-resource "cicada_filesystem" "synced" {
-  name = "synced"
-  # Materializes one repo subfolder into the filesystem. While
-  # sourced, the filesystem's files change through commits, not
-  # the API.
-  provider_id = cicada_provider.github.id # a Git provider, see Providers
-  repo        = "org/configs"
-  git_ref     = "main"     # optional, defaults to the remote HEAD
-  subpath     = "apps/web" # optional, defaults to the repo root
-}
-```
-
+- Syncing materializes the source's files as ordinary nodes in Cicada, encrypted under the filesystem's key, and supports interpolating secrets and delivering through mounts like any other filesystem.
+- The provider polls every filesystem sourced from it every `poll_interval_secs` and syncs them all on **Refresh** (`RefreshProvider`), while `RefreshFilesystem` syncs just the specific single filesystem.
 - The file tree is read-only on the Cicada side while an external source is set. All edits happen at the source (eg. through commits). Other filesystem settings stay editable.
 - Clearing the source releases the filesystem back to being locally-managed, leaving the synced files in place and editable.
 - Deleting a provider archives it. Syncing stops, but the sources keep their filesystems locked so half-stale trees are not edited by accident. Restoring the provider will resume syncing.
@@ -232,11 +215,11 @@ resource "cicada_filesystem" "app" {
 
 A Cicada source syncs its files in one of two ways, chosen per filesystem with `source_environments`.
 
-| Mode                  | `source_environments`                                                        | What arrives                                                                                                                                                             |
-| --------------------- | ---------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| **Raw** (the default) | empty                                                                        | The files pre-interpolation as stored on the remote. They interpolate with the environments from the local Cicada.                                                       |
-| **Rendered**          | remote environments, by id or path, applied in order with later ones winning | The remote Core interpolates the files with those environments before delivery. They arrive with the secrets inline. Every file is stored with interpolation `Disabled`. |
+| Mode                  | `source_environments`                                                         | What arrives                                                                                                                                                             |
+| --------------------- | ----------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| **Raw** (the default) | empty                                                                         | The files pre-interpolation as stored on the remote. They interpolate with the environments from the local Cicada.                                                       |
+| **Rendered**          | remote environments, by id or path, applied in order with later ones winning. | The remote Core interpolates the files with those environments before delivery. They arrive with the secrets inline. Every file is stored with interpolation `Disabled`. |
 
 :::note
-Interpolation requires the remote user to be granted read on every listed environment (plus read on the remote filesystem).
+Interpolation requires the remote user to be granted read on every listed environment as well as the remote filesystem.
 :::

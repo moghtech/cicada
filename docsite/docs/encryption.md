@@ -51,6 +51,31 @@ skip_first_key_creation = false # CICADA_SKIP_FIRST_KEY_CREATION
 
 Cicada either generates the 32-byte key material or accepts existing material you supply. Core returns the material **once** in the creation response and stores it in its process memory only. Make sure to store it yourself in a password manager, KMS, or hardware token, since **it cannot be retrieved again**. After every Cicada restart, an admin has to **initialize the key** by providing the key material through the UI or an API call.
 
+```hcl
+resource "cicada_encryption_key" "prod" {
+  name = "prod"
+  kind = "Memory"
+  # Cicada generates the 32-byte key material.
+  # Terraform keeps it in the state as generated_key.
+  keep_generated_key = true
+
+  # Required for rotation: the replacement is created and every
+  # reference re-pointed before the old key is deleted.
+  lifecycle { create_before_destroy = true }
+}
+
+# Initialize the key with this after every Core restart:
+# tofu output -raw prod_key
+output "prod_key" {
+  value     = cicada_encryption_key.prod.generated_key
+  sensitive = true
+}
+```
+
+:::warning
+Terraform keeps the key material in its state, so [protect the state accordingly](https://developer.hashicorp.com/terraform/language/manage-sensitive-data).
+:::
+
 - **Before it is initialized**, data bound to it cannot be read or written. Devices reading affected environments or filesystems fail to receive contents.
 - The key material submitted during initialization is verified against an encrypted blob stored during key creation. Invalid key material will fail to initialize.
 - An admin can also **uninitialize** a key (`UninitializeEncryptionKey`), which drops it from Core's memory without a restart. Data encrypted with the key is no longer readable, just as after a restart.
@@ -100,6 +125,129 @@ Database keys are an **unsafe development convenience, not for production**. The
 
 The provider's credential is stored encrypted under a **bootstrap key**, read from a file on the Core host, or replaced by a workload identity. The bootstrap key is the default key unless `encryption_key` names another, and its kind sets the posture of every key on the provider. A `Memory` bootstrap key keeps them unloadable after a restart until it is initialized, a `Disk` one loads them automatically, and an `External` one chains providers. See [Credentials](./providers.md#credentials) and [Bootstrap keys and chains](./providers.md#bootstrap-keys-and-chains).
 
+### Cicada keys
+
+Anchor to an encryption key on **another Cicada Core** through a [Cicada provider](./providers.md#cicada). The remote then acts [as a KMS](#cicada-as-a-kms) for the local through its `WrapKey` / `UnwrapKey` API. At creation, the local Cicada generates the master key (or takes the one you supply) and has the remote key wrap it. The local Cicada stores only the wrapped blob. On first use after each restart, the blob is unwrapped by the remote Cicada, checked against the verification blob, and cached in memory. There is no initialization step, and a stolen database is useless without access to the remote Cicada.
+
+```mermaid
+sequenceDiagram
+  participant L as Local Cicada
+  participant R as Remote Cicada
+  Note over R: a key holding the kms flag
+  Note over L: CreateEncryptionKey on a Cicada provider
+  L->>R: WrapKey (master key, context)
+  R-->>L: wrapped blob, the only thing stored here
+  Note over L: each load after a restart
+  L->>R: UnwrapKey (blob, context)
+  R-->>L: master key, verified and cached
+  Note over R: every call lands in the audit trail
+```
+
+#### Settings
+
+The remote Cicada's address and credential are set up once as a [Cicada provider](./providers.md#cicada).
+
+| Setting                              | Meaning                                                                                                                                                    |
+| ------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Remote Encryption Key** (`key_id`) | The encryption key on the remote Cicada by name or id. This key wraps the local key. It must hold the [`kms` flag](#cicada-as-a-kms) on the remote Cicada. |
+
+#### Terraform example
+
+```hcl
+# On the REMOTE Core: a dedicated key flagged for the WrapKey / UnwrapKey api.
+resource "cicada_encryption_key" "kek" {
+  name = "kek"
+  kind = "Disk"
+  kms  = true  # Must be set to enable the KMS API
+  lifecycle { create_before_destroy = true }
+}
+
+# On LOCAL Core: wrap External keys under the remote key named by key_id,
+# through a Cicada provider connected as one of the remote's users.
+resource "cicada_encryption_key" "wrapped" {
+  name        = "prod"
+  kind        = "External"
+  provider_id = cicada_provider.upstream.id # see Providers
+  key_id      = "kek"                       # the remote key by id or name
+  lifecycle { create_before_destroy = true }
+}
+```
+
+#### Additional notes
+
+- The provider acts on the remote as one of that Core's users, see [Remote Cicada identities](./access-control.md#remote-cicada-identities). That user needs a grant to use the remote key with the KMS API through [implied access](./access-control.md#implied-access) or a [policy](./access-control.md#policies).
+- The create response returns the raw key **once**. Save it as a disaster-recovery backup for **Initialize**, following the steps under [OVH KMS keys](#ovh-kms-keys), in case the remote Cicada is not accessible.
+- Every wrap and unwrap lands in the remote's [audit trail](./audit-logs.md) and names the key.
+- Startup loading, _Uninitialized_ handling, Initialize / Uninitialize, archiving and restore behave exactly as for [OVH KMS keys](#ovh-kms-keys).
+
+:::warning
+Deleting the wrapping key on the remote Core, or unsetting its `kms` flag there, makes this key unloadable. Without the backed up create-response key, the data may not be recoverable. Archiving the remote key only pauses wrap and unwrap until it is restored. Archiving or deleting the key here never touches the remote one. Treat the remote key's lifecycle as part of your [backup plan](./setup/backup.md).
+:::
+
+### Vault / OpenBao keys
+
+External keys on a Vault provider store the key material in the `key` field of a KV version 2 secret in [HashiCorp Vault](https://www.vaultproject.io/) or [OpenBao](https://openbao.org/) (identical API). On first use after each restart, the key is fetched through the Vault REST API, checked against the verification blob, and cached in memory. There is no initialization step, and a stolen database is useless without access to your Vault.
+
+#### Settings
+
+The provider's address, namespace, KV mount and credential are set up once as a [Vault / OpenBao provider](./providers.md#vault--openbao). The key just adds the specific KV path.
+
+| Setting                          | Meaning                                                                                  |
+| -------------------------------- | ---------------------------------------------------------------------------------------- |
+| **KV Path** (`path`, on the key) | The KV v2 location to hold the key, as `mount/sub/path`, eg. `secret/cicada/master-key`. |
+
+#### Terraform example
+
+```hcl
+resource "cicada_encryption_key" "vault" {
+  name        = "prod"
+  provider_id = cicada_provider.vault.id
+  # The KV v2 location holding the key: loaded when a secret with a
+  # `key` field already exists there, or created otherwise.
+  # Changing `path` replaces the key.
+  path = "secret/cicada/master-key"
+  lifecycle { create_before_destroy = true }
+}
+```
+
+#### Additional notes
+
+- Unlike on the other provider kinds, an valid secret which already exists at the specified path will be accepted, similar to [Disk keys](#disk-keys). Otherwise a new secret is created holding the key.
+- Nothing is ever written over. An existing secret without a `key` field, or one whose current version is deleted or destroyed, is refused on creation. Pick another `path`.
+- The create response returns the raw key **once**. Save it as a disaster-recovery backup for **Initialize**, following the steps under [OVH KMS keys](#ovh-kms-keys), in case Vault access is lost.
+- Startup loading, _Uninitialized_ handling, Initialize / Uninitialize, archiving and restore all behave exactly as for [OVH KMS keys](#ovh-kms-keys).
+
+:::warning
+Deleting the KV secret (or the token losing read access to it) makes the key unrecoverable without the backed up create-response key. Archiving or deleting the key in Cicada does not touch the Vault secret, so clean it up in Vault when the key is permanently deleted.
+:::
+
+### OpenStack Key Manager (Barbican) keys
+
+External keys on a Barbican provider store the master key as a secret in an [OpenStack Key Manager](https://docs.openstack.org/barbican/latest/). On first use after each restart, the key is fetched through the Key Manager REST API, checked against the verification blob and cached in memory. There is no initialization step, and a stolen database is useless without access to your OpenStack project.
+
+#### Terraform example
+
+The provider is set up once under [OpenStack Key Manager (Barbican)](./providers.md#openstack-key-manager-barbican). The key needs no settings beyond it.
+
+```hcl
+resource "cicada_encryption_key" "barbican" {
+  name        = "prod"
+  provider_id = cicada_provider.barbican.id # see Providers; no key settings beyond the provider
+  lifecycle { create_before_destroy = true }
+}
+```
+
+#### Additional notes
+
+- A Barbican external key needs no configuration beyond the provider. The secret is created in the Key Manager under the key's name, and only its ref is stored.
+- Unlike on OVH KMS, you may supply a pre-existing `key` at creation.
+- The create response returns the raw key **once**. Save it as a disaster-recovery backup for **Initialize**, following the steps under [OVH KMS keys](#ovh-kms-keys), in case Key Manager access is lost.
+- Startup loading, _Uninitialized_ handling, Initialize / Uninitialize, archiving and restore all behave exactly as for [OVH KMS keys](#ovh-kms-keys).
+
+:::warning
+Deleting the secret in the Key Manager (or losing the OpenStack project holding it) makes the key unrecoverable without the backed up create-response key. Archiving or deleting the key in Cicada never touches the Barbican secret, so clean it up in OpenStack when the key is permanently deleted.
+:::
+
 ### OVH KMS keys
 
 External keys on an OvhKms provider combine the automatic loading of Disk keys with the off-host security of Memory keys. They anchor to a service key in an [OVHcloud KMS](https://www.ovhcloud.com/en/identity-security-operations/key-management-service/). At creation, the 32-byte master key is generated inside the KMS and returned both in plaintext and **wrapped** by your service key. The database stores only the wrapped blob. The plaintext key lives in Core's memory alone, loaded at creation and again on first use after each restart, when the blob is unwrapped through the KMS REST API and checked against the verification blob. There is no initialization step, and a stolen database is useless without access to your KMS.
@@ -137,129 +285,6 @@ resource "cicada_encryption_key" "ovh" {
 
 :::warning
 Deleting or deactivating the service key in the OVHcloud KMS makes the wrapped master key permanently unrecoverable. Every Cicada key wrapped by it dies with it, once the cached copy drops. Treat the KMS service key's lifecycle as part of your [backup plan](./setup/backup.md).
-:::
-
-### OpenStack Key Manager (Barbican) keys
-
-External keys on a Barbican provider store the master key as a secret in an [OpenStack Key Manager](https://docs.openstack.org/barbican/latest/). On first use after each restart, the key is fetched through the Key Manager REST API, checked against the verification blob and cached in memory. There is no initialization step, and a stolen database is useless without access to your OpenStack project.
-
-#### Terraform example
-
-The provider is set up once under [OpenStack Key Manager (Barbican)](./providers.md#openstack-key-manager-barbican). The key needs no settings beyond it.
-
-```hcl
-resource "cicada_encryption_key" "barbican" {
-  name        = "prod"
-  provider_id = cicada_provider.barbican.id # see Providers; no key settings beyond the provider
-  lifecycle { create_before_destroy = true }
-}
-```
-
-#### Additional notes
-
-- A Barbican external key needs no configuration beyond the provider. The secret is created in the Key Manager under the key's name, and only its ref is stored.
-- Unlike on OVH KMS, you may supply a pre-existing `key` at creation.
-- The create response returns the raw key **once**. Save it as a disaster-recovery backup for **Initialize**, following the steps under [OVH KMS keys](#ovh-kms-keys), in case Key Manager access is lost.
-- Startup loading, _Uninitialized_ handling, Initialize / Uninitialize, archiving and restore all behave exactly as for [OVH KMS keys](#ovh-kms-keys).
-
-:::warning
-Deleting the secret in the Key Manager (or losing the OpenStack project holding it) makes the key unrecoverable without the backed up create-response key. Archiving or deleting the key in Cicada never touches the Barbican secret, so clean it up in OpenStack when the key is permanently deleted.
-:::
-
-### Vault / OpenBao keys
-
-External keys on a Vault provider store the master key as a KV version 2 secret in [HashiCorp Vault](https://www.vaultproject.io/) or [OpenBao](https://openbao.org/) (identical API). On first use after each restart, the key is fetched through the Vault REST API, checked against the verification blob and cached in memory. There is no initialization step, and a stolen database is useless without access to your Vault.
-
-#### Settings
-
-The provider's address, namespace, KV mount and credential are set up once under [Vault / OpenBao](./providers.md#vault--openbao). The key adds its location.
-
-| Setting                          | Meaning                                                                                                                                                                                                                                                   |
-| -------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **KV Path** (`path`, on the key) | The KV v2 location to hold the key, as `mount/sub/path`, eg. `secret/cicada/master-key`. With a KV Mount on the provider it is the location under it (`cicada/master-key`). It is not a host path, so any admin may create a Vault key on a new location. |
-
-#### Terraform example
-
-```hcl
-resource "cicada_encryption_key" "vault" {
-  name        = "prod"
-  provider_id = cicada_provider.vault.id # see Providers; implies kind = "External"
-  # The KV v2 location holding the key: loaded when a secret with a
-  # `key` field already exists there (super admin), written
-  # otherwise. Fixed at creation and never read back; changing
-  # `path` replaces the key.
-  path = "secret/cicada/master-key"
-  lifecycle { create_before_destroy = true }
-}
-```
-
-#### Additional notes
-
-- Unlike on the other provider kinds, an existing secret at the specified path will be accepted, similar to [Disk keys](#disk-keys). Otherwise the generated or supplied key is written there.
-- Nothing is ever written over. An existing secret without a `key` field, or one whose current version is deleted or destroyed, is refused on creation. Pick another `path`.
-- The create response returns the raw key **once**. Save it as a disaster-recovery backup for **Initialize**, following the steps under [OVH KMS keys](#ovh-kms-keys), in case Vault access is lost.
-- Startup loading, _Uninitialized_ handling, Initialize / Uninitialize, archiving and restore all behave exactly as for [OVH KMS keys](#ovh-kms-keys).
-
-:::warning
-Deleting the KV secret (or the token losing read access to it) makes the key unrecoverable without the backed up create-response key. Archiving or deleting the key in Cicada does not touch the Vault secret, so clean it up in Vault when the key is permanently deleted.
-:::
-
-### Cicada keys
-
-External keys on a Cicada provider anchor to an encryption key on **another Cicada Core**, which acts [as a KMS](#cicada-as-a-kms) through its `WrapKey` / `UnwrapKey` API. At creation, the local Core generates the master key (or takes the one you supply) and has the remote key wrap it. The local cicada Cicada stores only the wrapped blob. On first use after each restart, the blob is unwrapped by the remote Core, checked against the verification blob, and cached in memory. There is no initialization step, and a stolen database is useless without access to the remote Cicada.
-
-```mermaid
-sequenceDiagram
-  participant L as Local Core
-  participant R as Remote Core
-  Note over R: a key holding the kms flag
-  Note over L: CreateEncryptionKey on a Cicada provider
-  L->>R: WrapKey (master key, context)
-  R-->>L: wrapped blob, the only thing stored here
-  Note over L: each load after a restart
-  L->>R: UnwrapKey (blob, context)
-  R-->>L: master key, verified and cached
-  Note over R: every call lands in the audit trail
-```
-
-#### Settings
-
-The remote Core's address and the credential of the remote user are set up once under [Cicada](./providers.md#cicada). The key adds the remote key.
-
-| Setting                                          | Meaning                                                                                                                                                                                                                                                                        |
-| ------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| **Remote Encryption Key** (`key_id`, on the key) | The encryption key on the remote Core, by id or name, whose WrapKey wraps the master key. It must hold the [`kms` flag](#cicada-as-a-kms) there. `path` does not apply. Prefer the id. A name re-resolves at every load, so a rename on the remote could silently retarget it. |
-
-#### Terraform example
-
-```hcl
-# On the REMOTE Core: a dedicated key flagged for the WrapKey / UnwrapKey api.
-resource "cicada_encryption_key" "kek" {
-  name = "kek"
-  kind = "Disk"
-  kms  = true # super admin to change; any enabled remote user may call the api naming it
-  lifecycle { create_before_destroy = true }
-}
-
-# On THIS Core: wrap External keys under the remote key named by key_id,
-# through a Cicada provider connected as one of the remote's users.
-resource "cicada_encryption_key" "wrapped" {
-  name        = "prod"
-  kind        = "External"
-  provider_id = cicada_provider.upstream.id # see Providers
-  key_id      = "kek"                       # the remote key, by id or name; no `path`
-  lifecycle { create_before_destroy = true }
-}
-```
-
-#### Additional notes
-
-- **A grant on the remote key.** The provider acts on the remote as one of that Core's users, see [Remote Cicada identities](./access-control.md#remote-cicada-identities). That user needs a grant on the remote key: a [policy](./access-control.md#policies) listing it under `encryption_keys` (or granting every key), or membership of the group named like the key ([implied access](./access-control.md#implied-access)). No other grant, since the remote key's `kms` flag is what opens its wrap / unwrap API.
-- **A pre-existing key round-trips exactly**, since the remote wraps whatever this Core sends. Either way the create response returns the raw key **once**. Save it as a disaster-recovery backup for **Initialize**, following the steps under [OVH KMS keys](#ovh-kms-keys), in case the remote Core (or your access to it) goes away. Creating the key wraps it immediately, proving the config and credentials work before anything is encrypted under it.
-- **The remote sees each load.** Every wrap and unwrap lands in the remote's [audit trail](./audit-logs.md) against its key. Startup loading, _Uninitialized_ handling, Initialize / Uninitialize, archiving and restore behave exactly as for [OVH KMS keys](#ovh-kms-keys).
-
-:::warning
-Deleting the wrapping key on the remote Core, or unsetting its `kms` flag there, makes this key unloadable. Without the backed up create-response key it is unrecoverable. Archiving the remote key only pauses wrap and unwrap (`409`) until it is restored. Archiving or deleting the key here never touches the remote one. Treat the remote key's lifecycle as part of your [backup story](./setup/backup.md).
 :::
 
 ## Cicada as a KMS
