@@ -60,17 +60,29 @@ type secretProviderModel struct {
 	CredentialWoVersion types.Int64  `tfsdk:"credential_wo_version"`
 	EncryptionKey       types.String `tfsdk:"encryption_key"`
 	TokenPath           types.String `tfsdk:"token_path"`
-	CacheTtlSecs        types.Int64  `tfsdk:"cache_ttl_secs"`
-	Namespace           types.String `tfsdk:"namespace"`
-	KvMount             types.String `tfsdk:"kv_mount"`
-	ApproleMount        types.String `tfsdk:"approle_mount"`
-	CreatedAt           types.String `tfsdk:"created_at"`
-	UpdatedAt           types.String `tfsdk:"updated_at"`
+	// The workload identity (see workloadIdentity): the token file and
+	// the companions of the kind's login.
+	JwtPath            types.String `tfsdk:"jwt_path"`
+	Role               types.String `tfsdk:"role"`
+	FederationIdp      types.String `tfsdk:"federation_idp"`
+	FederationProtocol types.String `tfsdk:"federation_protocol"`
+	ProjectId          types.String `tfsdk:"project_id"`
+	CacheTtlSecs       types.Int64  `tfsdk:"cache_ttl_secs"`
+	Namespace          types.String `tfsdk:"namespace"`
+	KvMount            types.String `tfsdk:"kv_mount"`
+	AuthMount          types.String `tfsdk:"auth_mount"`
+	CreatedAt          types.String `tfsdk:"created_at"`
+	UpdatedAt          types.String `tfsdk:"updated_at"`
 }
 
 // vault is the provider's Vault settings.
 func (m *secretProviderModel) vault() vaultSettings {
-	return vaultSettings{m.Namespace, m.KvMount, m.ApproleMount}
+	return vaultSettings{m.Namespace, m.KvMount, m.AuthMount}
+}
+
+// identity is the provider's workload identity.
+func (m *secretProviderModel) identity() workloadIdentity {
+	return workloadIdentity{m.JwtPath, m.Role, m.FederationIdp, m.FederationProtocol, m.ProjectId}
 }
 
 // credentialInput is the inline credential, in either form.
@@ -93,10 +105,15 @@ func (m *secretProviderModel) fromApi(p *client.SecretProvider) {
 	m.CredentialId = types.StringPointerValue(p.CredentialId)
 	m.EncryptionKey = types.StringPointerValue(p.EncryptionKey)
 	m.TokenPath = types.StringPointerValue(p.TokenPath)
+	m.JwtPath = types.StringPointerValue(p.JwtPath)
+	m.Role = types.StringPointerValue(p.Role)
+	m.FederationIdp = types.StringPointerValue(p.FederationIdp)
+	m.FederationProtocol = types.StringPointerValue(p.FederationProtocol)
+	m.ProjectId = types.StringPointerValue(p.ProjectId)
 	m.CacheTtlSecs = types.Int64Value(p.CacheTtlSecs)
 	m.Namespace = types.StringPointerValue(p.Namespace)
 	m.KvMount = types.StringPointerValue(p.KvMount)
-	m.ApproleMount = types.StringPointerValue(p.ApproleMount)
+	m.AuthMount = types.StringPointerValue(p.AuthMount)
 	m.CreatedAt = types.StringValue(p.CreatedAt)
 	m.UpdatedAt = types.StringValue(p.UpdatedAt)
 }
@@ -112,34 +129,42 @@ func (r *secretProviderResource) Schema(_ context.Context, _ resource.SchemaRequ
 			"environments is configured per `cicada_secret_mapping`, so one credential serves any number " +
 			"of paths on the same store.\n\n" +
 			"- `Vault` providers read a HashiCorp Vault or OpenBao KV v2 secrets engine, authenticated with " +
-			"a token, or via AppRole login when `credential_id` is set. `namespace` reaches a namespaced " +
+			"a token, via AppRole login when `credential_id` is set, or via JWT login with a workload identity " +
+			"(`jwt_path` + `role`, below). `namespace` reaches a namespaced " +
 			"Vault (HCP Vault Dedicated, Vault Enterprise), `kv_mount` a KV mount at a nested path, and " +
-			"`approle_mount` an AppRole auth method mounted elsewhere than `auth/approle`. Changing " +
-			"`namespace` or `kv_mount` reinterprets every mapping's `path` (none is rewritten).\n" +
+			"`auth_mount` an auth method mounted elsewhere than `auth/approle` (AppRole) or `auth/kubernetes` " +
+			"(JWT). Changing `namespace` or `kv_mount` reinterprets every mapping's `path` (none is rewritten).\n" +
 			"- `Barbican` providers read secret payloads from an OpenStack Key Manager, authenticated " +
-			"against Keystone with an application credential.\n" +
+			"against Keystone with an application credential, or through Keystone's federated login with a " +
+			"workload identity (`jwt_path` + `federation_idp` + `project_id`).\n" +
 			"- `Cicada` providers read environments of another Cicada Core (`Map` mode mappings, one remote " +
 			"environment each, with everything it resolves: inherited, own and mapped secrets) as a user " +
 			"of the remote. With `credential_id` set, that is the remote api key (`K_..._K`) and the " +
 			"credential its secret (`S_..._S`), exchanged for short-lived api tokens; without, the " +
 			"credential is the private key of a signing key of the remote user (an Ed25519 key), and every " +
-			"request is signed (both are created on the remote user's profile page). Requests are signed for " +
+			"request is signed (both are created on the remote user's profile page); with `jwt_path` (and no " +
+			"`credential_id`), the workload identity token is exchanged at the remote's `/auth/token`, where a " +
+			"trusted issuer rule names the workload user. Requests are signed for " +
 			"the host of `endpoint`, which the remote has to know itself by (its `host`, or one of its " +
 			"`extra_hosts`). Give it a dedicated non-admin " +
 			"user on the remote, granted read on exactly the sourced environments.\n\n" +
-			"The provider credential is supplied exactly one of two ways: `credential` stores it on the " +
+			"The provider credential is supplied exactly one of three ways: `credential` stores it on the " +
 			"Cicada database, envelope encrypted under an encryption key (`credential_wo` does the same as a " +
 			"write-only attribute, keeping it out of the Terraform state too); `token_path` reads it from a " +
-			"file on the Cicada Core host on use, so it can be rotated externally. Core sends what it reads " +
-			"there to `endpoint`, so setting or changing `token_path` needs a **super-admin** key (403 " +
-			"otherwise); the provider only sends it when it changes, or with a new endpoint (below), so other " +
-			"updates work with an admin key.\n\n" +
+			"file on the Cicada Core host on use, so it can be rotated externally; `jwt_path` replaces it with " +
+			"a workload identity: a JWT the platform issues and rotates in a file on the Core host (a projected " +
+			"Kubernetes service account token), which the provider logs in with (`Vault`: the JWT login as " +
+			"`role`; `Barbican`: Keystone's federated login; `Cicada`: the remote's token exchange). Core sends " +
+			"what it reads there to `endpoint`, so setting or changing `token_path` or `jwt_path` needs a " +
+			"**super-admin** key (403 otherwise); the provider only sends them when they change, or with a new " +
+			"endpoint (below), so other updates work with an admin key.\n\n" +
 			"~> Changing `endpoint`, or a `Barbican` provider's `auth_endpoint` (the application credential " +
 			"secret is sent to Keystone there), needs the credential again in the same request, so the " +
 			"stored one is never sent to a new endpoint (400 otherwise). The provider sends the configured " +
 			"credential along with such a change: an inline `credential` works with an admin key, while " +
-			"`token_path` counts only from a **super-admin** key, even unchanged. With a plain-admin key, " +
-			"repoint a `token_path` provider by switching it to an inline `credential` in the same apply.\n\n" +
+			"`token_path` and `jwt_path` count only from a **super-admin** key, even unchanged. With a " +
+			"plain-admin key, repoint a `token_path` provider by switching it to an inline `credential` in the " +
+			"same apply.\n\n" +
 			"~> Changing a `Cicada` provider's `credential_id` (another remote api key, or the auth mode) " +
 			"needs the credential again in the same request too, since the stored one belongs to the old " +
 			"key (400 otherwise): the provider sends the configured credential along, and a `token_path` " +
@@ -155,15 +180,15 @@ func (r *secretProviderResource) Schema(_ context.Context, _ resource.SchemaRequ
 			"and never accepts this Core's own address), so the store must be reachable from Cicada " +
 			"Core at apply time. Core never returns the inline credential, so an update only sends it when " +
 			"it (or `credential_wo_version`) or the endpoint (or a `Cicada` provider's `credential_id`) " +
-			"changes, or on the switch from `token_path`: a credential changed outside Terraform is not " +
-			"restored by unrelated updates. A " +
+			"changes, or on the switch from `token_path` / `jwt_path`: a credential changed outside Terraform " +
+			"is not restored by unrelated updates. A " +
 			"new `encryption_key` alone moves the stored credential onto it " +
 			"(`UpdateSecretProviderEncryptionKey`) without sending or verifying it. Only " +
 			"`kind` forces a replacement; everything else updates in place (updates drop cached values). " +
 			"A destroy archives the provider: resolution through its mappings is suspended, but the " +
 			"mappings keep their environment claims until the provider is permanently deleted from the " +
 			"Archive page (which deletes them).",
-		Attributes: withVaultSettings(map[string]schema.Attribute{
+		Attributes: withVaultSettings(withWorkloadIdentity(map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				MarkdownDescription: "The secret provider id (`secprov_...`).",
 				Computed:            true,
@@ -203,14 +228,15 @@ func (r *secretProviderResource) Schema(_ context.Context, _ resource.SchemaRequ
 			},
 			"credential_id": schema.StringAttribute{
 				MarkdownDescription: "`Vault` kind (optional): the AppRole role id; the provider then logs in " +
-					"through the AppRole auth method (`auth/approle/login`, or under `approle_mount`) and the " +
+					"through the AppRole auth method (`auth/approle/login`, or under `auth_mount`) and the " +
 					"credential (`credential` / `token_path`) holds the secret id (without it, the credential " +
 					"is a token). " +
-					"`Barbican` kind (required): the Keystone application credential id (UUID). " +
+					"`Barbican` kind (required, unless `jwt_path`): the Keystone application credential id (UUID). " +
 					"`Cicada` kind (optional): the remote api key (`K_..._K`), selecting api key auth with the " +
 					"credential holding its secret (`S_..._S`); null selects signing key auth. Changing it on " +
 					"a `Cicada` provider sends the configured credential along (Core needs it again: the " +
-					"stored one belongs to the old key; a `token_path` counts only from a **super-admin** key).",
+					"stored one belongs to the old key; a `token_path` counts only from a **super-admin** key). " +
+					"Never with `jwt_path`: a workload identity replaces it on every kind.",
 				Optional:   true,
 				Validators: []validator.String{noSurroundingSpace},
 			},
@@ -223,11 +249,12 @@ func (r *secretProviderResource) Schema(_ context.Context, _ resource.SchemaRequ
 					"profile page shows it, or PEM; checked against the mode at plan time, never echoed). " +
 					"Never read back from the API, but kept in the state (sensitive, in plain text in the " +
 					"state file): `credential_wo` keeps it out. Exactly one of `credential` / `credential_wo` / " +
-					"`token_path` must be set.",
+					"`token_path` / `jwt_path` must be set.",
 				Optional:  true,
 				Sensitive: true,
 				Validators: []validator.String{
-					stringvalidator.ExactlyOneOf(path.MatchRoot("credential_wo"), path.MatchRoot("token_path")),
+					stringvalidator.ExactlyOneOf(path.MatchRoot("credential_wo"), path.MatchRoot("token_path"),
+						path.MatchRoot(jwtPathAttr)),
 				},
 			},
 			"credential_wo":         secretProviderCredentialWo,
@@ -236,8 +263,8 @@ func (r *secretProviderResource) Schema(_ context.Context, _ resource.SchemaRequ
 				MarkdownDescription: "The encryption key (`enckey_...`) `credential` is encrypted under. " +
 					"Defaults to the key the credential already rests under, else the default encryption key (the " +
 					"one with `default = true`, else the most recently created). Only valid with `credential` (or " +
-					"`credential_wo`); null when `token_path` is used. Changing it alone moves the stored credential " +
-					"onto the new key (`UpdateSecretProviderEncryptionKey`) without sending it.",
+					"`credential_wo`); null when `token_path` or `jwt_path` is used. Changing it alone moves the " +
+					"stored credential onto the new key (`UpdateSecretProviderEncryptionKey`) without sending it.",
 				Optional:      true,
 				Computed:      true,
 				Validators:    []validator.String{requiresOneOf{"credential", "credential_wo"}},
@@ -251,7 +278,8 @@ func (r *secretProviderResource) Schema(_ context.Context, _ resource.SchemaRequ
 					"signing key's private key (a key generated on the Core host, eg. `openssl genpkey " +
 					"-algorithm ed25519`, with its public key registered on the remote user's profile). " +
 					"The file is read on use, so it can be rotated externally. Exactly one of `credential` " +
-					"/ `credential_wo` / `token_path` must be set. Setting or changing it needs a **super-admin** key (Core " +
+					"/ `credential_wo` / `token_path` / `jwt_path` must be set. Setting or changing it needs a " +
+					"**super-admin** key (Core " +
 					"reads the file and sends it to `endpoint`), and so does changing `endpoint` (or a " +
 					"`Barbican` provider's `auth_endpoint`, or a `Cicada` provider's `credential_id`) while " +
 					"keeping it (the path is sent again as the credential re-entry).",
@@ -268,8 +296,17 @@ func (r *secretProviderResource) Schema(_ context.Context, _ resource.SchemaRequ
 			},
 			"created_at": createdAtAttr(),
 			"updated_at": updatedAtAttr(),
-		}, secretProviderVaultUse),
+		}, secretProviderIdentityConflicts, "`credential` / `credential_wo`, `token_path`, `encryption_key`", ""),
+			secretProviderVaultUse),
 	}
+}
+
+// secretProviderIdentityConflicts are the attributes a workload identity
+// (`jwt_path`) replaces: the credential in either form, its file, its
+// key, and the `credential_id` of the kind's other login.
+var secretProviderIdentityConflicts = []path.Expression{
+	path.MatchRoot("credential"), path.MatchRoot("credential_wo"), path.MatchRoot("token_path"),
+	path.MatchRoot("encryption_key"), path.MatchRoot("credential_id"),
 }
 
 // validate rejects the kind-dependent config combinations the API
@@ -281,22 +318,27 @@ func (m *secretProviderModel) validate(diags *diag.Diagnostics) {
 	if m.Kind.IsUnknown() {
 		return
 	}
-	m.vault().validate(m.Kind.ValueString(), "secret providers", diags)
-	switch m.Kind.ValueString() {
+	kind := m.Kind.ValueString()
+	m.vault().validate(kind, "secret providers", diags)
+	m.identity().validate(kind, diags)
+	switch kind {
 	case "Vault", "Cicada":
 		if !m.AuthEndpoint.IsNull() {
 			diags.AddAttributeError(path.Root("auth_endpoint"), "Config is only valid for Barbican secret providers",
 				"`auth_endpoint` only applies to `Barbican` providers.")
 		}
 	case "Barbican":
-		if m.AuthEndpoint.IsNull() || m.CredentialId.IsNull() {
+		// With a workload identity, Keystone's federated login takes the
+		// application credential's place (no `credential_id`).
+		if m.AuthEndpoint.IsNull() || (m.CredentialId.IsNull() && !m.identity().set()) {
 			diags.AddAttributeError(path.Root("kind"), "Missing Barbican connection config",
-				"`Barbican` providers require `auth_endpoint` and `credential_id`.")
+				"`Barbican` providers require `auth_endpoint`, and `credential_id` unless they log in with a workload "+
+					"identity (`jwt_path`).")
 		}
 	}
-	if m.Kind.ValueString() == "Cicada" {
+	if kind == "Cicada" {
 		validateCicadaEndpoint(m.Endpoint, diags)
-		validateCicadaAuth(m.CredentialId, m.credentialInput(), diags)
+		validateCicadaAuth(m.CredentialId, m.JwtPath, m.credentialInput(), diags)
 	}
 }
 
@@ -335,8 +377,9 @@ func (r *secretProviderResource) Create(ctx context.Context, req resource.Create
 		"cache_ttl_secs": optInt64(plan.CacheTtlSecs),
 		"namespace":      optString(plan.Namespace),
 		"kv_mount":       optString(plan.KvMount),
-		"approle_mount":  optString(plan.ApproleMount),
+		"auth_mount":     optString(plan.AuthMount),
 	}
+	plan.identity().put(body)
 	forgetWriteOnly(plan.writeOnly())
 	var provider client.SecretProvider
 	if err := r.client.Write(ctx, "CreateSecretProvider", body, &provider); err != nil {
@@ -390,7 +433,8 @@ func secretProviderUpdateBody(plan, state *secretProviderModel) map[string]any {
 	// when it changes, and as the re-entry a new endpoint (or Cicada
 	// api key / auth mode) needs (credentialReentered).
 	reentered := credentialReentered(plan.target(), state.target())
-	if plan.credentialInput().set() {
+	switch {
+	case plan.credentialInput().set():
 		// See credentialResent: with the credential, its key or where
 		// it goes changing, the key goes along with it
 		// (`encryption_key` may only accompany `credential`), while a
@@ -399,16 +443,24 @@ func secretProviderUpdateBody(plan, state *secretProviderModel) map[string]any {
 			body["credential"] = plan.credentialInput().configuredString()
 			body["encryption_key"] = optString(plan.EncryptionKey)
 		}
-	} else if reentered || !plan.TokenPath.Equal(state.TokenPath) || !state.EncryptionKey.IsNull() {
+	case !plan.TokenPath.IsNull():
 		// `token_path` only travels when it changes, to switch off a
-		// stored inline credential (state holds its key), or as the
-		// credential re-entry a new endpoint (or Cicada api key / auth
-		// mode) needs: setting or changing a file path takes a super
-		// admin (Core reads the file), so re-sending an unchanged one
-		// would refuse a plain admin's unrelated update. Absent, Core
-		// keeps the file.
-		body["token_path"] = optString(plan.TokenPath)
+		// stored inline credential (state holds its key) or a workload
+		// identity, or as the credential re-entry a new endpoint (or
+		// Cicada api key / auth mode) needs: setting or changing a file
+		// path takes a super admin (Core reads the file), so re-sending
+		// an unchanged one would refuse a plain admin's unrelated
+		// update. Absent, Core keeps the file.
+		if reentered || !plan.TokenPath.Equal(state.TokenPath) || !state.EncryptionKey.IsNull() || !state.JwtPath.IsNull() {
+			body["token_path"] = plan.TokenPath.ValueString()
+		}
 	}
+	// The workload identity: `jwt_path` when it changes (the switch off
+	// a stored credential or `token_path`, which Core then clears), as
+	// the re-entry a new endpoint needs, and as "" when the config
+	// dropped it (the credential travels above: Core refuses the clear
+	// without one); its companions when they change.
+	plan.identity().putChanged(body, state.identity(), plan.Kind.ValueString(), reentered)
 	// Kind specific fields can only be sent for their kind
 	// (credential_id applies to every kind).
 	if plan.Kind.ValueString() == "Barbican" {
@@ -420,7 +472,8 @@ func secretProviderUpdateBody(plan, state *secretProviderModel) map[string]any {
 	// Only send credential_id when it changed. An absent field
 	// means unchanged; an empty string (a removed credential_id)
 	// clears it server side (Vault, and Cicada, switching to signing
-	// key auth — Barbican requires one).
+	// key auth — Barbican requires one, unless the same request
+	// switches it to a workload identity).
 	if !plan.CredentialId.Equal(state.CredentialId) {
 		body["credential_id"] = plan.CredentialId.ValueString()
 	}
@@ -436,7 +489,7 @@ func (m *secretProviderModel) target() providerTarget {
 // credential is the provider's inline credential, for the update rules
 // it shares with filesystem providers (credentialMove, credentialResent).
 func (m *secretProviderModel) credential() providerCredential {
-	return providerCredential{m.credentialInput(), m.EncryptionKey, m.TokenPath, m.target()}
+	return providerCredential{m.credentialInput(), m.EncryptionKey, m.TokenPath, m.JwtPath, m.target()}
 }
 
 // The write-only twin of the provider credential (see writeOnlyTwin).

@@ -812,7 +812,8 @@ async fn outbound_hops_are_counted_and_bounded() {
   .unwrap_err();
   assert!(is_hop_limit(&error), "{error:#}");
   assert!(
-    format!("{error:#}").contains(&format!("exceeds {MAX_HOPS} hops")),
+    format!("{error:#}")
+      .contains(&format!("exceeds {MAX_HOPS} hops")),
     "{error:#}"
   );
   assert!(mock.seen().is_empty());
@@ -857,11 +858,7 @@ async fn the_hops_layer_scopes_inbound_counts() {
     .route(
       "/",
       post(|| async {
-        format!(
-          "{} via {}",
-          current_hops(),
-          current_via().join(",")
-        )
+        format!("{} via {}", current_hops(), current_via().join(","))
       }),
     )
     .layer(axum::middleware::from_fn(hops_layer));
@@ -1198,4 +1195,88 @@ fn remote_ids_are_bounded_to_the_id_charset() {
   for id in ["", "has space", "a/b", "a#b", &"x".repeat(129)] {
     assert!(!valid_remote_id(id), "{id}");
   }
+}
+
+// ================
+//  WORKLOAD IDENTITY
+// ================
+
+/// A workload identity as the credential: the token file's jwt is
+/// exchanged at the remote's `/auth/token` for a Cicada token, sent
+/// as the bearer and cached under the provider; one the remote
+/// refuses is exchanged anew, once, reading the file again (the
+/// platform rotates it); a token no rule matches fails with the
+/// remote's reason.
+#[tokio::test]
+async fn workload_identity_is_exchanged_for_a_bearer_token() {
+  let mock = MockCore::start().await;
+  let dir = std::env::temp_dir().join(format!(
+    "cicada-workload-{}",
+    uuid::Uuid::new_v4().simple()
+  ));
+  std::fs::create_dir_all(&dir).unwrap();
+  let token_file = dir.join("token");
+  std::fs::write(&token_file, "eyJ.sa.token\n").unwrap();
+  mock.add_workload_token("eyJ.sa.token");
+  let remote = RemoteCicada::for_provider(
+    "sp_unit_workload",
+    &mock.endpoint(),
+    None,
+    ProviderCredential::Jwt(token_file.to_string_lossy().to_string()),
+  )
+  .unwrap();
+  let secrets = remote.environment_secrets("app/prod").await.unwrap();
+  assert_eq!(secrets["A"].as_str(), "1");
+  let exchanges = mock.seen_at("/auth/token");
+  assert_eq!(exchanges.len(), 1);
+  let form = std::str::from_utf8(&exchanges[0].body).unwrap();
+  assert!(
+    form.contains(
+      "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange"
+    ),
+    "{form}"
+  );
+  assert!(form.contains("subject_token=eyJ.sa.token"), "{form}");
+  assert!(
+    form.contains(
+      "subject_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Ajwt"
+    ),
+    "{form}"
+  );
+  let read = mock.seen_at("/read/GetEnvironmentSecrets");
+  assert_eq!(
+    read[0].header("authorization"),
+    Some("Bearer W_mock1_W")
+  );
+  assert!(read[0].header("x-api-token").is_none());
+  assert!(read[0].header("x-api-key").is_none());
+
+  // Reused across calls: no second exchange.
+  remote.environment_secrets("app/prod").await.unwrap();
+  assert_eq!(mock.seen_at("/auth/token").len(), 1);
+
+  // Refused on the remote (expired, revoked): exchanged anew, once.
+  mock.revoke_tokens();
+  remote.environment_secrets("app/prod").await.unwrap();
+  assert_eq!(mock.seen_at("/auth/token").len(), 2);
+  let read = mock.seen_at("/read/GetEnvironmentSecrets");
+  assert_eq!(
+    read.last().unwrap().header("authorization"),
+    Some("Bearer W_mock2_W")
+  );
+
+  // The file is read at each exchange: a rotated token no rule
+  // matches fails with the remote's reason.
+  std::fs::write(&token_file, "eyJ.unknown\n").unwrap();
+  mock.revoke_tokens();
+  let error = failure(remote.environment_secrets("app/prod").await);
+  assert!(
+    error.contains("no trusted issuer rule matches"),
+    "{error}"
+  );
+  assert!(
+    error.contains("refused the workload identity token"),
+    "{error}"
+  );
+  std::fs::remove_dir_all(&dir).unwrap();
 }

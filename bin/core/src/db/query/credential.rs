@@ -291,29 +291,6 @@ pub async fn store_credential_if(
   )
 }
 
-/// Clears the stored inline credential and the key it rests under,
-/// plus the `also` assignments (eg. `, token_path = NULL`), in the
-/// caller's transaction. The updated row.
-pub async fn clear_credential(
-  tx: &mut Transaction<'_, Postgres>,
-  table: ProviderTable,
-  id: Uuid,
-  also: &'static str,
-) -> mogh_error::Result<PgRow> {
-  let (name, noun) = (table.table(), table.noun());
-  query_dyn(format!(
-    "UPDATE {name} SET encryption_key = NULL, \
-    credential_key = NULL, credential_key_nonce = NULL, \
-    credential_data = NULL, credential_data_nonce = NULL{also} \
-    WHERE id = $1 RETURNING *"
-  ))
-  .bind(id)
-  .fetch_one(&mut **tx)
-  .await
-  .with_context(|| format!("Failed to clear {noun} credential"))
-  .map_err(Into::into)
-}
-
 /// Restores an archived provider on a caller-owned transaction: the
 /// row is locked (`FOR UPDATE`), checked to be archived (400) and
 /// its credential's encryption key to be active (409, see

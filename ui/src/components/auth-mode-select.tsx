@@ -1,5 +1,6 @@
 import {
   AUTH_MODE_LABELS,
+  AUTH_MODES,
   type AuthMode,
   type KindAuthModes,
 } from "@/lib/kind-modules";
@@ -24,7 +25,7 @@ export default function AuthModeSelect({
       {...props}
       value={value}
       onChange={(mode) => mode && onChange(mode as AuthMode)}
-      data={(Object.keys(AUTH_MODE_LABELS) as AuthMode[]).map((mode) => ({
+      data={AUTH_MODES.map((mode) => ({
         value: mode,
         label: AUTH_MODE_LABELS[mode],
       }))}

@@ -226,7 +226,7 @@ fn kv_dialect_with_mappings_and_the_cli() {
         "CreateSecretProvider",
         json!({
           "name": name, "kind": "Vault", "endpoint": endpoint, "auth_endpoint": null,
-          "credential_id": null, "namespace": null, "kv_mount": null, "approle_mount": null,
+          "credential_id": null, "namespace": null, "kv_mount": null, "auth_mount": null,
           "credential": credential, "encryption_key": null, "token_path": null, "cache_ttl_secs": 5,
         }),
       )
@@ -673,7 +673,8 @@ fn versions_delete_undelete_and_destroy() {
   let r = kv.get_version("data/app/prod/X", 3);
   checks.check(
     "naming the deleted version reads the same",
-    r.status == 404 && set(&r.body["data"]["metadata"]["deletion_time"]),
+    r.status == 404
+      && set(&r.body["data"]["metadata"]["deletion_time"]),
     || r.short(),
   );
   let r = kv.get_version("data/app/prod/X", 2);
@@ -1031,7 +1032,7 @@ fn vault_key_provider() {
     "CreateKeyProvider",
     json!({
       "name": "bao", "kind": "Vault", "endpoint": bao_address, "auth_endpoint": null, "kms_id": null,
-      "credential_id": null, "namespace": null, "kv_mount": null, "approle_mount": null, "credential": BAO_TOKEN,
+      "credential_id": null, "namespace": null, "kv_mount": null, "auth_mount": null, "credential": BAO_TOKEN,
       "certificate": null, "certificate_key": null, "encryption_key": local, "token_path": null,
       "certificate_path": null, "certificate_key_path": null,
     }),

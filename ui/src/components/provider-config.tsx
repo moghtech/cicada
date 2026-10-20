@@ -1,6 +1,10 @@
-import { VAULT_SETTING_INPUTS } from "@/kinds/shared/connections";
+import {
+  VAULT_SETTING_INPUTS,
+  type AuthEndpointInput,
+} from "@/kinds/shared/connections";
 import {
   AUTH_MODE_LABELS,
+  AUTH_MODES,
   type AuthMode,
   type KindAuthModes,
   type ProviderKindLabels,
@@ -18,14 +22,18 @@ import { type ReactNode } from "react";
  */
 
 /** The Connection group's fields of a provider page's config: the
- * endpoint (and a warning for a plain http one), the Keystone auth
- * endpoint (`authEndpoint`: shown when true, left out when
- * undefined), the auth mode of a kind with auth modes and the
- * credential id, both for admins only where the kind has auth
- * modes (the record is redacted for anyone else), and a Vault
- * provider's settings (`vault`, left out for any other kind; the
- * draft holds `""` for a setting cleared, the api's clear). `locked`
- * (why) disables them all, its reason added to each description. */
+ * endpoint (and a warning for a plain http one), the auth endpoint
+ * of a kind authenticating at a separate one (`authEndpoint`: the
+ * input, `false` for a hidden one on a page whose kinds may take
+ * one, left out when undefined), the auth mode of a kind with auth
+ * modes and the credential id, both for admins only where the kind
+ * has auth modes (the record is redacted for anyone else) and
+ * neither while the draft leaves the provider on a workload
+ * identity (`identity`: the token is exchanged at the remote, no
+ * credential id goes with it), and a Vault provider's settings
+ * (`vault`, left out for any other kind; the draft holds `""` for a
+ * setting cleared, the api's clear). `locked` (why) disables them
+ * all, its reason added to each description. */
 export function providerConnectionFields<T>({
   labels,
   endpointDescription = labels.endpointDescription,
@@ -33,6 +41,7 @@ export function providerConnectionFields<T>({
   authEndpoint,
   auth,
   mode,
+  identity = false,
   isAdmin,
   vault,
   locked,
@@ -41,9 +50,11 @@ export function providerConnectionFields<T>({
   labels: ProviderKindLabels;
   endpointDescription?: ReactNode;
   httpWarning: string | null;
-  authEndpoint?: boolean;
+  authEndpoint?: AuthEndpointInput | false;
   auth: KindAuthModes | undefined;
   mode: AuthMode;
+  /** The draft leaves the provider on a workload identity. */
+  identity?: boolean;
   isAdmin: boolean;
   /** A Vault provider's settings: the draft's errors (see
    * [vaultSettingErrors]), and what a new namespace or KV mount moves
@@ -82,25 +93,26 @@ export function providerConnectionFields<T>({
       ? {}
       : {
           auth_endpoint: {
-            label: "Keystone Auth Endpoint",
-            placeholder: "https://keystone.example.com:5000",
-            description: describe(
-              "The Keystone identity endpoint the application credential authenticates against.",
-            ),
+            label: authEndpoint ? authEndpoint.label : undefined,
+            placeholder: authEndpoint ? authEndpoint.placeholder : undefined,
+            description: authEndpoint
+              ? describe(authEndpoint.description)
+              : undefined,
             type: "string",
             hidden: !authEndpoint,
             disabled,
           },
         }),
-    // Admins only: the record is redacted for anyone else.
+    // Admins only: the record is redacted for anyone else. Neither
+    // applies on a workload identity.
     auth_mode: {
       label: "Auth",
       description: describe(auth?.descriptions[mode]),
-      options: Object.entries(AUTH_MODE_LABELS).map(([value, label]) => ({
+      options: AUTH_MODES.map((value) => ({
         value,
-        label,
+        label: AUTH_MODE_LABELS[value],
       })),
-      hidden: !auth || !isAdmin,
+      hidden: !auth || !isAdmin || identity,
       disabled,
     },
     credential_id: {
@@ -108,7 +120,7 @@ export function providerConnectionFields<T>({
       placeholder: credentialId?.placeholder,
       description: describe(credentialId?.description),
       type: "string",
-      hidden: !credentialId || (!!auth && !isAdmin),
+      hidden: !credentialId || (!!auth && !isAdmin) || identity,
       disabled,
     },
     ...(vault &&
@@ -121,7 +133,7 @@ export function providerConnectionFields<T>({
               label: input.label,
               placeholder: input.placeholder,
               description: describe(
-                field === "approle_mount"
+                field === "auth_mount"
                   ? input.description
                   : `${input.description} ${vault.moves}`,
               ),
@@ -138,18 +150,24 @@ export function providerConnectionFields<T>({
 }
 
 /** The details row naming how a provider of a kind with auth modes
- * (Cicada) authenticates. For admins: the record is redacted for
- * anyone else, where every provider would read as signing key. */
+ * (Cicada) authenticates: with its workload identity, with an api
+ * key (named), or with a signing key. For admins: the record is
+ * redacted for anyone else, where every provider would read as
+ * signing key. */
 export function ProviderAuthRow({
   credentialId,
+  jwtPath,
 }: {
   credentialId?: string | null;
+  jwtPath?: string | null;
 }) {
   return (
     <InfoRow label="Auth">
-      {credentialId
-        ? `${AUTH_MODE_LABELS.ApiKey} ${credentialId}`
-        : AUTH_MODE_LABELS.SigningKey}
+      {jwtPath
+        ? AUTH_MODE_LABELS.Identity
+        : credentialId
+          ? `${AUTH_MODE_LABELS.ApiKey} ${credentialId}`
+          : AUTH_MODE_LABELS.SigningKey}
     </InfoRow>
   );
 }

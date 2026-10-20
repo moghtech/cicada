@@ -105,8 +105,16 @@ pub struct CreateSecretProviderQuery {
   /// The Vault settings, validated (None for other kinds).
   pub namespace: Option<String>,
   pub kv_mount: Option<String>,
-  pub approle_mount: Option<String>,
+  pub auth_mount: Option<String>,
+  /// Vault: the JWT login's role (with `jwt_path`).
+  pub role: Option<String>,
+  /// Barbican: the federated login (with `jwt_path`).
+  pub federation_idp: Option<String>,
+  pub federation_protocol: Option<String>,
+  pub project_id: Option<String>,
   pub token_path: Option<String>,
+  /// The workload identity token file (no credential then).
+  pub jwt_path: Option<String>,
   pub encryption_key: Option<Uuid>,
   pub credential: Option<EncryptedData>,
   pub cache_ttl_secs: i64,
@@ -125,8 +133,13 @@ pub async fn create_secret_provider(
     credential_id,
     namespace,
     kv_mount,
-    approle_mount,
+    auth_mount,
+    role,
+    federation_idp,
+    federation_protocol,
+    project_id,
     token_path,
+    jwt_path,
     encryption_key,
     cache_ttl_secs,
   });
@@ -148,8 +161,22 @@ pub enum UpdateCredential {
   /// clearing `token_path`.
   Inline(EncryptionKeyId, EncryptedData),
   /// Switch to the `token_path` carried by the update body,
-  /// clearing any stored inline credential.
+  /// clearing any stored inline credential and the workload
+  /// identity.
   File,
+  /// Switch to the workload identity carried by the update body
+  /// (`jwt_path`), clearing any stored inline credential and
+  /// `token_path`.
+  Jwt,
+}
+
+/// The optional columns an update clears: the request fields sent
+/// as an empty string (an absent field leaves its column
+/// unchanged). A cleared field must be None on the update body.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ClearFields {
+  pub credential_id: bool,
+  pub jwt_path: bool,
 }
 
 /// Apply the update in one transaction. `guard` runs first, on the
@@ -160,7 +187,7 @@ pub enum UpdateCredential {
 pub async fn update_secret_provider(
   body: UpdateSecretProvider,
   credential: UpdateCredential,
-  clear_credential_id: bool,
+  clears: ClearFields,
   guard: impl FnOnce(&SecretProviderRecord) -> mogh_error::Result<()>,
 ) -> mogh_error::Result<SecretProviderRecord> {
   let id = id_uuid(&body.id)?;
@@ -181,26 +208,64 @@ pub async fn update_secret_provider(
   .status_code(StatusCode::NOT_FOUND)??;
   guard(&locked)?;
   let mut update = UpdateBuilder::new("secret_providers");
+  // A source switch nulls the other source's columns in this same
+  // statement, so the exclusivity CHECK never sees a row holding
+  // both (see the key provider update).
+  let mut set_columns: Vec<&str> = Vec::new();
+  if body.token_path.is_some() {
+    set_columns.push("token_path");
+  }
+  if body.jwt_path.is_some() {
+    set_columns.push("jwt_path");
+  }
   set_opt_fields!(update, body: {
     name,
     endpoint,
     auth_endpoint,
     credential_id,
     token_path,
+    jwt_path,
     cache_ttl_secs => body
       .cache_ttl_secs
       .map(|ttl| i64_field(ttl, "cache_ttl_secs"))
       .transpose()?,
   });
-  if clear_credential_id {
-    update.set("credential_id", Option::<String>::None);
+  for (column, clear) in [
+    ("credential_id", clears.credential_id),
+    ("jwt_path", clears.jwt_path),
+  ] {
+    if clear {
+      update.set(column, Option::<String>::None);
+      set_columns.push(column);
+    }
   }
-  // The Vault settings, as the request sends them (the handler
-  // validated them): "" clears one, absent leaves it.
+  let switched_off: &[&str] = match &credential {
+    UpdateCredential::Jwt => &["token_path"],
+    UpdateCredential::File => &["jwt_path"],
+    UpdateCredential::Keep | UpdateCredential::Inline(..) => &[],
+  };
+  for column in switched_off {
+    if !set_columns.contains(column) {
+      update.set(column, Option::<String>::None);
+    }
+  }
+  if matches!(
+    credential,
+    UpdateCredential::Jwt | UpdateCredential::File
+  ) {
+    super::key_provider::clear_envelope_columns(&mut update);
+  }
+  // The Vault settings and the login settings, as the request
+  // sends them (the handler validated them): "" clears one, absent
+  // leaves it.
   for (column, value) in [
     ("namespace", body.namespace),
     ("kv_mount", body.kv_mount),
-    ("approle_mount", body.approle_mount),
+    ("auth_mount", body.auth_mount),
+    ("role", body.role),
+    ("federation_idp", body.federation_idp),
+    ("federation_protocol", body.federation_protocol),
+    ("project_id", body.project_id),
   ] {
     if let Some(value) = value {
       update.set(column, (!value.is_empty()).then_some(value));
@@ -225,17 +290,9 @@ pub async fn update_secret_provider(
       )
       .await?;
     }
-    UpdateCredential::File => {
-      provider = secret_provider_record(
-        &super::credential::clear_credential(
-          &mut tx,
-          ProviderTable::Secret,
-          id,
-          "",
-        )
-        .await?,
-      )?;
-    }
+    // Switched to the file or to the workload identity in the
+    // update statement itself (see `switched_off`).
+    UpdateCredential::File | UpdateCredential::Jwt => {}
   }
   tx.commit()
     .await
@@ -311,7 +368,7 @@ where
       id,
       encryption_key,
       credential,
-      ", token_path = NULL",
+      ", token_path = NULL, jwt_path = NULL",
       None,
     )
     .await?;

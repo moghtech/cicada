@@ -59,6 +59,11 @@ const NAMESPACE_HEADER: &str = "X-Vault-Namespace";
 /// The AppRole auth mount without one configured.
 pub const DEFAULT_APPROLE_MOUNT: &str = "auth/approle";
 
+/// The JWT login's auth mount without one configured: the
+/// Kubernetes auth method's, which takes a projected service
+/// account token (`auth/jwt` takes the same login).
+pub const DEFAULT_JWT_MOUNT: &str = "auth/kubernetes";
+
 /// A Vault provider's settings (decision D18), each optional: the
 /// namespace a provider works in, the path its KV v2 secrets
 /// engine is mounted at, and the path of its AppRole auth method.
@@ -74,9 +79,13 @@ pub struct VaultSettings<'a> {
   /// nested one). None: the first segment of a location names its
   /// mount (`secret/app`).
   pub kv_mount: Option<&'a str>,
-  /// The AppRole auth method's mount, `auth/` included: the login
-  /// is `{approle_mount}/login`. None: [DEFAULT_APPROLE_MOUNT].
-  pub approle_mount: Option<&'a str>,
+  /// The auth method's mount, `auth/` included, of the AppRole or
+  /// JWT login: the login is `{auth_mount}/login`. None:
+  /// [DEFAULT_APPROLE_MOUNT] / [DEFAULT_JWT_MOUNT].
+  pub auth_mount: Option<&'a str>,
+  /// The JWT login's role (with a workload identity token as the
+  /// credential).
+  pub role: Option<&'a str>,
 }
 
 impl<'a> VaultSettings<'a> {
@@ -86,7 +95,8 @@ impl<'a> VaultSettings<'a> {
     VaultSettings {
       namespace: record.namespace.as_deref(),
       kv_mount: record.kv_mount.as_deref(),
-      approle_mount: record.approle_mount.as_deref(),
+      auth_mount: record.auth_mount.as_deref(),
+      role: record.role.as_deref(),
     }
   }
 
@@ -96,7 +106,8 @@ impl<'a> VaultSettings<'a> {
     VaultSettings {
       namespace: record.namespace.as_deref(),
       kv_mount: record.kv_mount.as_deref(),
-      approle_mount: record.approle_mount.as_deref(),
+      auth_mount: record.auth_mount.as_deref(),
+      role: record.role.as_deref(),
     }
   }
 }
@@ -104,11 +115,12 @@ impl<'a> VaultSettings<'a> {
 /// The remote named in transport errors (see [send_request]).
 const VAULT: &str = "Vault endpoint";
 
-/// Where a cached AppRole token was minted: the secret provider
-/// id, the (normalized) endpoint it logged in at, the namespace and
-/// AppRole mount of the login, and the role id. A token is only
-/// ever reused by a client of the same provider pointing at the
-/// same Vault, namespace and mount with the same role: after an
+/// Where a cached login token was minted: the secret provider id,
+/// the (normalized) endpoint it logged in at, the namespace and
+/// auth mount of the login, and the login (the AppRole role id, or
+/// `jwt:` and the JWT login's role). A token is only ever reused by
+/// a client of the same provider pointing at the same Vault,
+/// namespace and mount with the same login: after an
 /// endpoint move, a client built from the old record (an
 /// interpolation in flight across the update) can still log in at
 /// the old endpoint and cache that token after [forget_token] ran,
@@ -120,31 +132,33 @@ struct TokenKey {
   provider: String,
   endpoint: String,
   namespace: Option<String>,
-  approle_mount: String,
-  role_id: String,
+  auth_mount: String,
+  login: String,
 }
 
-/// AppRole login tokens, reused across clients of the same secret
-/// provider, endpoint and role ([TokenKey]) until 90% of their
-/// lease (see [Vault::token]); one without a lease until Vault
-/// rejects it, or [forget_token].
-static APPROLE_TOKENS: TokenCache<TokenKey> = TokenCache::new();
+/// Login tokens (AppRole, JWT), reused across clients of the same
+/// secret provider, endpoint and login ([TokenKey]) until 90% of
+/// their lease (see [Vault::token]); one without a lease until
+/// Vault rejects it, or [forget_token].
+static LOGIN_TOKENS: TokenCache<TokenKey> = TokenCache::new();
 
-/// Drop every cached AppRole token of the secret provider (any
-/// endpoint / role), so the next call logs in afresh. Call on
+/// Drop every cached login token of the secret provider (any
+/// endpoint / login), so the next call logs in afresh. Call on
 /// provider-level writes (the endpoint / credential may have
 /// changed) and delete.
 pub fn forget_token(provider_id: &str) {
-  APPROLE_TOKENS.retain(|key| key.provider != provider_id);
+  LOGIN_TOKENS.retain(|key| key.provider != provider_id);
 }
 
 /// Client for the HashiCorp Vault / OpenBao KV version 2 REST
 /// API, used to resolve secret provider values during
 /// interpolation and to store / fetch the master key of Vault
 /// kind encryption keys. Authenticates with a token (from a file
-/// on the Core host, or a stored inline credential), or via
-/// AppRole when a role id is configured (the credential then
-/// holds the secret id).
+/// on the Core host, or a stored inline credential), via AppRole
+/// when a role id is configured (the credential then holds the
+/// secret id), or with a workload identity token (the credential
+/// is the token file, logged in with as the configured role at
+/// the Kubernetes / JWT auth mount).
 pub struct Vault {
   /// Server address, eg. `https://vault.example.com:8200`
   endpoint: String,
@@ -163,19 +177,22 @@ pub struct Vault {
   /// mount as its first segment unless `kv_mount` is set. What a
   /// Vault key stores as its location ([Vault::kv_location]).
   path: String,
-  /// The AppRole auth method's mount, `auth/` included.
-  approle_mount: String,
-  /// The Vault token (token auth) or the AppRole secret id (when
-  /// `role_id` is set).
+  /// The auth method's mount of the login, `auth/` included.
+  auth_mount: String,
+  /// The Vault token (token auth), the AppRole secret id (when
+  /// `role_id` is set), or the workload identity token file
+  /// ([ProviderCredential::Jwt]).
   credential: ProviderCredential,
   /// AppRole role id. When set, the client logs in through
-  /// `{approle_mount}/login` instead of using a static token.
+  /// `{auth_mount}/login` instead of using a static token.
   role_id: Option<String>,
+  /// The JWT login's role, with a workload identity token.
+  role: Option<String>,
   /// The token used for calls when AppRole tokens are not shared
   /// (static token clients, and AppRole clients without a
   /// [Vault::token_cache_key]): acquired once per client.
   token: tokio::sync::OnceCell<SecretString>,
-  /// The [APPROLE_TOKENS] slot this client's AppRole logins are
+  /// The [LOGIN_TOKENS] slot this client's logins are
   /// shared through (the secret provider id). None for clients
   /// whose credential may not be the provider's stored one.
   token_cache_key: Option<String>,
@@ -272,6 +289,11 @@ impl Vault {
         None => (path, ""),
       },
     };
+    let default_mount = if credential.is_jwt() {
+      DEFAULT_JWT_MOUNT
+    } else {
+      DEFAULT_APPROLE_MOUNT
+    };
     Ok(Vault {
       endpoint: endpoint.trim_end_matches('/').to_string(),
       namespace: settings.namespace.map(str::to_string),
@@ -279,13 +301,18 @@ impl Vault {
       kv_mount: settings.kv_mount.is_some(),
       location: location.to_string(),
       path: path.to_string(),
-      approle_mount: settings
-        .approle_mount
-        .unwrap_or(DEFAULT_APPROLE_MOUNT)
+      auth_mount: settings
+        .auth_mount
+        .unwrap_or(default_mount)
         .trim_matches('/')
         .to_string(),
       credential,
       role_id: role_id.filter(|role_id| !role_id.trim().is_empty()),
+      role: settings
+        .role
+        .map(str::trim)
+        .filter(|role| !role.is_empty())
+        .map(str::to_string),
       token: tokio::sync::OnceCell::new(),
       token_cache_key: None,
     })
@@ -807,9 +834,22 @@ impl Vault {
       provider: self.token_cache_key.clone()?,
       endpoint: self.endpoint.clone(),
       namespace: self.namespace.clone(),
-      approle_mount: self.approle_mount.clone(),
-      role_id: self.role_id.clone()?,
+      auth_mount: self.auth_mount.clone(),
+      login: self.login_name()?,
     })
+  }
+
+  /// The login this client makes, when it logs in rather than uses
+  /// a static token: the AppRole role id, or `jwt:` and the JWT
+  /// login's role (a workload identity token as the credential).
+  fn login_name(&self) -> Option<String> {
+    if self.credential.is_jwt() {
+      return Some(format!(
+        "jwt:{}",
+        self.role.as_deref().unwrap_or_default()
+      ));
+    }
+    self.role_id.clone()
   }
 
   /// The call token. AppRole clients of a secret provider share
@@ -834,9 +874,9 @@ impl Vault {
         .await
         .cloned();
     };
-    APPROLE_TOKENS
+    LOGIN_TOKENS
       .get_or_mint(&key, || async {
-        let (token, lease_duration) = self.approle_login().await?;
+        let (token, lease_duration) = self.login().await?;
         Ok(CachedToken::leased(
           token,
           Duration::from_secs(lease_duration),
@@ -853,58 +893,82 @@ impl Vault {
     let Some(key) = self.token_key() else {
       return false;
     };
-    APPROLE_TOKENS.drop_token(&key, token).await;
+    LOGIN_TOKENS.drop_token(&key, token).await;
     true
   }
 
-  /// Acquire a call token for this client alone: an AppRole login
-  /// when `role_id` is set (the credential holds the secret id),
-  /// otherwise the credential itself.
+  /// Acquire a call token for this client alone: a login when the
+  /// client makes one ([Vault::login_name]: AppRole with `role_id`,
+  /// the JWT login with a workload identity token), otherwise the
+  /// credential itself.
   async fn acquire_token(
     &self,
   ) -> mogh_error::anyhow::Result<SecretString> {
-    if self.role_id.is_none() {
+    if self.login_name().is_none() {
       return self
         .credential
         .value()
         .await
         .context("Failed to read Vault token");
     }
-    Ok(self.approle_login().await?.0)
+    Ok(self.login().await?.0)
   }
 
-  /// Log in through `{approle_mount}/login` (`auth/approle/login`
-  /// by default), in the namespace: the client token and its lease
-  /// duration in seconds (0 when it has none).
-  async fn approle_login(
+  /// Log in through `{auth_mount}/login`, in the namespace: the
+  /// AppRole login with the role id and the secret id
+  /// (`auth/approle/login` by default), or, with a workload
+  /// identity token as the credential, the JWT login with the role
+  /// and the token read from its file (`auth/kubernetes/login` by
+  /// default: the Kubernetes and JWT auth methods take the same
+  /// login). The client token and its lease duration in seconds (0
+  /// when it has none).
+  async fn login(
     &self,
   ) -> mogh_error::anyhow::Result<(SecretString, u64)> {
-    let role_id = self
-      .role_id
-      .as_ref()
-      .context("Vault AppRole login needs a role id")?;
-    let secret_id = self
-      .credential
-      .value()
-      .await
-      .context("Failed to read Vault AppRole secret id")?;
+    let (body, what) = if self.credential.is_jwt() {
+      let role =
+        self.role.as_ref().context("Vault JWT login needs a role")?;
+      let jwt = self
+        .credential
+        .value()
+        .await
+        .context("Failed to read the workload identity token")?;
+      (
+        json!({
+          "role": role,
+          "jwt": jwt.expose_secret(),
+        }),
+        "JWT",
+      )
+    } else {
+      let role_id = self
+        .role_id
+        .as_ref()
+        .context("Vault AppRole login needs a role id")?;
+      let secret_id = self
+        .credential
+        .value()
+        .await
+        .context("Failed to read Vault AppRole secret id")?;
+      (
+        json!({
+          "role_id": role_id,
+          "secret_id": secret_id.expose_secret(),
+        }),
+        "AppRole",
+      )
+    };
     let mut request = http_client("Vault")?
-      .post(format!(
-        "{}/v1/{}/login",
-        self.endpoint, self.approle_mount
-      ))
-      .json(&json!({
-        "role_id": role_id,
-        "secret_id": secret_id.expose_secret(),
-      }));
+      .post(format!("{}/v1/{}/login", self.endpoint, self.auth_mount))
+      .json(&body);
     if let Some(namespace) = &self.namespace {
       request = request.header(NAMESPACE_HEADER, namespace);
     }
     let res: ApproleLoginResponse = send_json(
       request,
       VAULT,
-      "Vault AppRole login failed",
-      "Failed to parse Vault AppRole login response",
+      &format!("Vault {what} login failed"),
+      "Failed to parse Vault login response",
       SMALL_ANSWER_CAP,
     )
     .await?;
@@ -1318,7 +1382,11 @@ mod tests {
       .ok();
       let seen = mock.seen_at("/v1/secret/data/app/X");
       let last = seen.last().unwrap();
-      assert_eq!(last.header("x-cicada-hops"), Some(expected), "{hops}");
+      assert_eq!(
+        last.header("x-cicada-hops"),
+        Some(expected),
+        "{hops}"
+      );
       // And the chain of Core ids, this Core appended.
       assert_eq!(
         last.header("x-cicada-via"),
@@ -1358,7 +1426,8 @@ mod tests {
       VaultSettings {
         namespace: Some("admin/team-a"),
         kv_mount: Some("teams/a"),
-        approle_mount: Some("auth/team-approle"),
+        auth_mount: Some("auth/team-approle"),
+        role: None,
       },
     )
     .unwrap();
@@ -1766,7 +1835,7 @@ mod tests {
 
   /// The shared AppRole token slot of the client, when it shares.
   fn token_slot(vault: &Vault) -> Option<crate::clients::TokenSlot> {
-    vault.token_key().map(|key| APPROLE_TOKENS.slot(&key))
+    vault.token_key().map(|key| LOGIN_TOKENS.slot(&key))
   }
 
   #[tokio::test]
@@ -1807,9 +1876,7 @@ mod tests {
     assert!(slot.lock().await.is_none());
     // Provider writes drop the slot itself.
     forget_token("test-provider");
-    assert!(
-      !APPROLE_TOKENS.any(|key| key.provider == "test-provider")
-    );
+    assert!(!LOGIN_TOKENS.any(|key| key.provider == "test-provider"));
   }
 
   /// An AppRole login answering a lease no clock can hold (a
@@ -1912,7 +1979,7 @@ mod tests {
         ..Default::default()
       }),
       configured(VaultSettings {
-        approle_mount: Some("auth/other-approle"),
+        auth_mount: Some("auth/other-approle"),
         ..Default::default()
       }),
     ] {
@@ -1921,7 +1988,7 @@ mod tests {
     // Spelled out, the default AppRole mount is the same slot.
     assert_eq!(
       configured(VaultSettings {
-        approle_mount: Some(DEFAULT_APPROLE_MOUNT),
+        auth_mount: Some(DEFAULT_APPROLE_MOUNT),
         ..Default::default()
       })
       .token()
@@ -1932,7 +1999,96 @@ mod tests {
     );
     forget_token("moved-provider");
     assert!(
-      !APPROLE_TOKENS.any(|key| key.provider == "moved-provider")
+      !LOGIN_TOKENS.any(|key| key.provider == "moved-provider")
     );
+  }
+
+  /// A workload identity token as the credential: the JWT login at
+  /// the Kubernetes auth mount by default (another when configured)
+  /// with the role and the token read from its file, the client
+  /// token then serving the calls; without a role nothing is sent.
+  #[tokio::test]
+  async fn jwt_login_reads_the_token_file() {
+    use crate::db::tests::cicada_mock::MockCore;
+    use axum::http::StatusCode;
+    let mock = MockCore::start().await;
+    let dir = std::env::temp_dir().join(format!(
+      "cicada-vault-jwt-{}",
+      uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let token_file = dir.join("token");
+    std::fs::write(&token_file, "eyJ.projected.token\n").unwrap();
+    let jwt = || {
+      ProviderCredential::Jwt(
+        token_file.to_string_lossy().to_string(),
+      )
+    };
+    mock.script(
+      "/v1/auth/kubernetes/login",
+      StatusCode::OK,
+      r#"{"auth": {"client_token": "hvs.k8s", "lease_duration": 60}}"#,
+    );
+    mock.script("/v1/auth/token/lookup-self", StatusCode::OK, "{}");
+    let vault = Vault::with_settings(
+      &mock.endpoint(),
+      "",
+      jwt(),
+      None,
+      VaultSettings {
+        role: Some("cicada"),
+        ..Default::default()
+      },
+    )
+    .unwrap();
+    vault.probe().await.unwrap();
+    let login = mock.seen_at("/v1/auth/kubernetes/login");
+    assert_eq!(login.len(), 1);
+    assert_eq!(
+      serde_json::from_slice::<serde_json::Value>(&login[0].body)
+        .unwrap(),
+      serde_json::json!({ "role": "cicada", "jwt": "eyJ.projected.token" })
+    );
+    let lookup = mock.seen_at("/v1/auth/token/lookup-self");
+    assert_eq!(lookup[0].header("x-vault-token"), Some("hvs.k8s"));
+
+    // The configured auth mount, in the namespace.
+    mock.script(
+      "/v1/auth/jwt/login",
+      StatusCode::OK,
+      r#"{"auth": {"client_token": "hvs.jwt", "lease_duration": 60}}"#,
+    );
+    mock.script("/v1/auth/token/lookup-self", StatusCode::OK, "{}");
+    let vault = Vault::with_settings(
+      &mock.endpoint(),
+      "",
+      jwt(),
+      None,
+      VaultSettings {
+        role: Some("cicada"),
+        auth_mount: Some("auth/jwt"),
+        namespace: Some("admin"),
+        ..Default::default()
+      },
+    )
+    .unwrap();
+    vault.probe().await.unwrap();
+    let login = mock.seen_at("/v1/auth/jwt/login");
+    assert_eq!(login.len(), 1);
+    assert_eq!(login[0].header(NAMESPACE_HEADER), Some("admin"));
+
+    // Without a role, nothing is sent.
+    let vault = Vault::with_settings(
+      &mock.endpoint(),
+      "",
+      jwt(),
+      None,
+      VaultSettings::default(),
+    )
+    .unwrap();
+    let error = format!("{:#}", vault.probe().await.unwrap_err());
+    assert!(error.contains("needs a role"), "{error}");
+    assert_eq!(mock.seen_at("/v1/auth/kubernetes/login").len(), 1);
+    std::fs::remove_dir_all(&dir).unwrap();
   }
 }

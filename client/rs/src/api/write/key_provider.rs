@@ -22,8 +22,8 @@ use crate::{
   request_body(content = CreateKeyProvider),
   responses(
     (status = 200, description = "The created key provider", body = CreateKeyProviderResponse),
-    (status = 400, description = "Invalid config (eg. a Vault namespace / mount on another kind, or written with surrounding slashes), or the verification failed", body = mogh_error::Serror),
-    (status = 403, description = "Admin only (the credential file paths take a super admin)", body = mogh_error::Serror),
+    (status = 400, description = "Invalid config (eg. a Vault namespace / mount on another kind, or written with surrounding slashes; a workload identity `jwt_path` combined with a credential, or without its kind's companions), or the verification failed", body = mogh_error::Serror),
+    (status = 403, description = "Admin only (the credential file paths and `jwt_path` take a super admin)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -66,9 +66,12 @@ pub struct CreateKeyProvider {
   /// in `credential` / `token_path`. An endpoint is far less
   /// guarded (it reaches error messages and non-admin reads).
   pub endpoint: String,
-  /// Barbican kind only (required). The Keystone identity endpoint
+  /// Barbican kind (required): the Keystone identity endpoint
   /// used to authenticate, eg. `https://keystone.example.com:5000`.
-  /// No URL userinfo, like `endpoint`.
+  /// OvhKms kind (optional, with `credential_id`): the OAuth2 token
+  /// endpoint the service account logs in at, by default
+  /// `https://www.ovh.com/auth/oauth2/token` (the EU region).
+  /// No URL userinfo, like `endpoint`. 400 on other kinds.
   pub auth_endpoint: Option<String>,
   /// OvhKms kind only (required). The KMS (okms) domain id (UUID).
   /// Fixed at creation: the wrapped keys are bound to the domain.
@@ -78,6 +81,10 @@ pub struct CreateKeyProvider {
   /// For Vault kind (optional), the AppRole role id. The provider
   /// then logs in through `auth/approle/login` and the credential
   /// holds the secret id.
+  /// For OvhKms kind (optional), the OAuth2 client id of a service
+  /// account: the credential then holds its client secret, which
+  /// Core exchanges at `auth_endpoint` for short-lived access
+  /// tokens (a certificate cannot be combined with it).
   /// For Cicada kind (optional), the remote api key (`K_…_K`),
   /// selecting api key auth: the credential then holds its secret
   /// (`S_…_S`), exchanged for short-lived api tokens. Omit it to
@@ -91,7 +98,7 @@ pub struct CreateKeyProvider {
   /// on HCP Vault Dedicated, or `admin/team-a`. Absent or empty:
   /// the root namespace.
   ///
-  /// Like `kv_mount` and `approle_mount`: written without
+  /// Like `kv_mount` and `auth_mount`: written without
   /// surrounding slashes or whitespace, each segment plain (no `.`,
   /// `..` or empty segment, no `%`, `?`, `#`, `\` or control
   /// characters; the namespace in printable ASCII), else 400.
@@ -102,18 +109,24 @@ pub struct CreateKeyProvider {
   /// under it. Absent or empty: the first segment of a key's `path`
   /// names the mount (`secret/cicada/key`).
   pub kv_mount: Option<String>,
-  /// Vault kind only (optional): the path the AppRole auth method
-  /// is mounted at, starting with `auth/` (400 otherwise), used with
-  /// `credential_id`: Core logs in at `{approle_mount}/login`, eg.
-  /// `auth/team-approle`. Absent or empty: `auth/approle`.
-  pub approle_mount: Option<String>,
+  /// Vault kind only (optional): the path the auth method is
+  /// mounted at, starting with `auth/` (400 otherwise), of the
+  /// AppRole login (with `credential_id`) or the JWT login (with
+  /// `jwt_path`): Core logs in at `{auth_mount}/login`, eg.
+  /// `auth/team-approle`. Absent or empty: `auth/approle` for
+  /// AppRole, `auth/kubernetes` for a JWT.
+  pub auth_mount: Option<String>,
+  /// Vault kind only, with `jwt_path` (required then, 400
+  /// otherwise): the role of the JWT login.
+  pub role: Option<String>,
   /// The provider credential, stored on the database encrypted
-  /// under `encryption_key`: for OvhKms, the bearer token; for
-  /// Barbican, the application credential secret; for Vault, the
-  /// token, or the AppRole secret id when `credential_id` is set;
-  /// for Cicada, the api secret or the signing key's private key.
-  /// Write-only: never returned by reads. Cannot be combined with
-  /// the credential file path fields.
+  /// under `encryption_key`: for OvhKms, the bearer token, or the
+  /// service account's client secret when `credential_id` is set;
+  /// for Barbican, the application credential secret; for Vault,
+  /// the token, or the AppRole secret id when `credential_id` is
+  /// set; for Cicada, the api secret or the signing key's private
+  /// key. Write-only: never returned by reads. Cannot be combined
+  /// with the credential file path fields, nor with `jwt_path`.
   pub credential: Option<String>,
   /// OvhKms kind only: the mTLS access certificate PEM, stored on
   /// the database encrypted under `encryption_key`. May also hold
@@ -161,6 +174,32 @@ pub struct CreateKeyProvider {
   /// certificate, when it is not combined into `certificate_path`.
   /// Super admin only (403), like `token_path`.
   pub certificate_key_path: Option<String>,
+  /// Barbican kind only, with `jwt_path` (required then): the
+  /// identity provider id of Keystone's federated login.
+  pub federation_idp: Option<String>,
+  /// Barbican kind only, with `jwt_path`: the federation protocol
+  /// id. Absent or empty: `openid`.
+  pub federation_protocol: Option<String>,
+  /// Barbican kind only, with `jwt_path` (required then): the
+  /// project id the Keystone token is scoped to.
+  pub project_id: Option<String>,
+  /// Authenticate with a workload identity instead of a
+  /// credential: the path of a file on the Core host holding a JWT
+  /// the platform issues and rotates (a projected Kubernetes
+  /// service account token, a SPIFFE JWT-SVID), read on use.
+  /// Vault kind: the provider logs in at `auth_mount`
+  /// (`auth/kubernetes` by default) as `role` (required). Cicada
+  /// kind: the token is exchanged at the remote Core's
+  /// `/auth/token`, where a trusted issuer rule names the workload
+  /// user (`credential_id` must be absent). Barbican kind: the
+  /// token is presented to Keystone's federated login
+  /// (`federation_idp` and `project_id` required, `credential_id`
+  /// absent). 400 on OvhKms. Cannot be combined with `credential`
+  /// / `certificate` or the credential file paths: the provider
+  /// holds no credential. Super admin only (403), like the
+  /// credential file paths: Core sends the file's contents to the
+  /// endpoint.
+  pub jwt_path: Option<String>,
 }
 
 crate::redact::debug_redacting!(CreateKeyProvider {
@@ -172,7 +211,8 @@ crate::redact::debug_redacting!(CreateKeyProvider {
   credential_id,
   namespace,
   kv_mount,
-  approle_mount,
+  auth_mount,
+  role,
   credential: secret,
   certificate,
   certificate_key,
@@ -180,6 +220,10 @@ crate::redact::debug_redacting!(CreateKeyProvider {
   token_path,
   certificate_path,
   certificate_key_path,
+  federation_idp,
+  federation_protocol,
+  project_id,
+  jwt_path,
 });
 
 /// Response for [CreateKeyProvider].
@@ -196,7 +240,7 @@ pub type CreateKeyProviderResponse = KeyProviderRecord;
   request_body(content = UpdateKeyProvider),
   responses(
     (status = 200, description = "The updated key provider", body = UpdateKeyProviderResponse),
-    (status = 400, description = "Invalid config (eg. a Vault namespace / mount on another kind, or written with surrounding slashes), or a new endpoint without the credential", body = mogh_error::Serror),
+    (status = 400, description = "Invalid config (eg. a Vault namespace / mount on another kind, or written with surrounding slashes; a workload identity `jwt_path` combined with a credential, or cleared without one), or a new endpoint without the credential", body = mogh_error::Serror),
     (status = 403, description = "Admin only (some changes take a super admin)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
@@ -223,7 +267,7 @@ pub fn update_key_provider() {}
 /// While any encryption key lives on the provider (archived ones
 /// included), changing its connection or credential takes a super
 /// admin too (403): `endpoint`, `auth_endpoint`, `credential_id`,
-/// the Vault `namespace`, `kv_mount` and `approle_mount`, the
+/// the Vault `namespace`, `kv_mount` and `auth_mount`, the
 /// inline `credential` / `certificate` / `certificate_key` (any
 /// sent, cleared included) and the credential file paths.
 /// Every load of those keys goes through its endpoint, which is
@@ -278,10 +322,12 @@ pub struct UpdateKeyProvider {
   /// else 400: see [UpdateKeyProvider].
   #[serde(skip_serializing_if = "Option::is_none")]
   pub endpoint: Option<String>,
-  /// Barbican kind only. Update the Keystone identity endpoint.
-  /// No URL userinfo, like `endpoint`. The application credential
-  /// secret is sent here, so a new value needs the credential again
-  /// in the same request too, else 400.
+  /// Barbican kind: update the Keystone identity endpoint. OvhKms
+  /// kind: update the service account's token endpoint, or clear
+  /// it with an empty string (back to the EU default; refused
+  /// while no `credential_id` is set). No URL userinfo, like
+  /// `endpoint`. The credential is sent there, so a new value
+  /// needs the credential again in the same request too, else 400.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub auth_endpoint: Option<String>,
   /// Update the Keystone application credential id / Vault AppRole
@@ -307,11 +353,17 @@ pub struct UpdateKeyProvider {
   /// not rewritten.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub kv_mount: Option<String>,
-  /// Vault kind only: update the AppRole auth mount path (`auth/`
-  /// included). An empty string clears it (`auth/approle`); an
+  #[serde(skip_serializing_if = "Option::is_none")]
+  /// Vault kind only: update the auth method's mount path (`auth/`
+  /// included) of the AppRole or JWT login. An empty string clears
+  /// it (`auth/approle` or `auth/kubernetes`); an absent field
+  /// leaves it unchanged.
+  pub auth_mount: Option<String>,
+  /// Vault kind only: update the role of the JWT login. An empty
+  /// string clears it (refused while `jwt_path` stays set); an
   /// absent field leaves it unchanged.
   #[serde(skip_serializing_if = "Option::is_none")]
-  pub approle_mount: Option<String>,
+  pub role: Option<String>,
   /// Store the KMS credential inline on the database (encrypted
   /// under `encryption_key` when given, else the provider's
   /// current bootstrap key), switching the provider off (and
@@ -375,6 +427,33 @@ pub struct UpdateKeyProvider {
   /// admin (403), like `token_path`.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub certificate_key_path: Option<String>,
+  /// Barbican kind only: update the federated login's identity
+  /// provider id. An empty string clears it (refused while
+  /// `jwt_path` stays set); an absent field leaves it unchanged.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub federation_idp: Option<String>,
+  /// Barbican kind only: update the federation protocol id. An
+  /// empty string clears it (`openid`); an absent field leaves it
+  /// unchanged.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub federation_protocol: Option<String>,
+  /// Barbican kind only: update the project the Keystone token is
+  /// scoped to. An empty string clears it (refused while
+  /// `jwt_path` stays set); an absent field leaves it unchanged.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub project_id: Option<String>,
+  /// Switch the provider to a workload identity (see
+  /// [CreateKeyProvider::jwt_path]), clearing a stored inline
+  /// credential, the credential file paths and `credential_id`;
+  /// its companions (`role`, `federation_idp`, `project_id`) must
+  /// be set or kept.
+  /// An empty string clears it: the request must then store a
+  /// credential or set a credential file path. Setting or changing
+  /// it takes a super admin (403); any admin may clear it. A new
+  /// endpoint on a provider holding one needs it sent again, like
+  /// a credential.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub jwt_path: Option<String>,
 }
 
 crate::redact::debug_redacting!(UpdateKeyProvider {
@@ -385,7 +464,8 @@ crate::redact::debug_redacting!(UpdateKeyProvider {
   credential_id,
   namespace,
   kv_mount,
-  approle_mount,
+  auth_mount,
+  role,
   credential: secret,
   certificate,
   certificate_key,
@@ -393,6 +473,10 @@ crate::redact::debug_redacting!(UpdateKeyProvider {
   token_path,
   certificate_path,
   certificate_key_path,
+  federation_idp,
+  federation_protocol,
+  project_id,
+  jwt_path,
 });
 
 /// Response for [UpdateKeyProvider].

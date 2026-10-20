@@ -194,9 +194,25 @@ resource "cicada_environment_env_file" "prod" {
 #   # A namespaced Vault (HCP Vault Dedicated: "admin"), a KV v2 mount
 #   # at a nested path (mapping paths are then locations under it),
 #   # an AppRole auth method mounted elsewhere (with credential_id):
-#   # namespace     = "admin"
-#   # kv_mount      = "teams/a"
-#   # approle_mount = "auth/team-approle"
+#   # namespace  = "admin"
+#   # kv_mount   = "teams/a"
+#   # auth_mount = "auth/team-approle"
+# }
+#
+# A Core running on Kubernetes can log in with its workload identity
+# instead of a credential: `jwt_path` names the projected service
+# account token the platform issues and rotates, and the provider logs
+# in with it through Vault's JWT / Kubernetes auth method as `role`
+# (`auth_mount` picks the method's mount, `auth/kubernetes` by default).
+# No credential, no `credential_id`; setting `jwt_path` needs a
+# super-admin key, like every attribute naming a file on the Core host.
+# resource "cicada_secret_provider" "vault_workload" {
+#   name       = "tf-vault-workload"
+#   kind       = "Vault"
+#   endpoint   = "http://vault.vault.svc:8200"
+#   jwt_path   = "/var/run/secrets/kubernetes.io/serviceaccount/token"
+#   role       = "cicada"
+#   auth_mount = "auth/kubernetes"
 # }
 #
 # resource "cicada_secret_mapping" "vault_prod" {
@@ -220,6 +236,12 @@ resource "cicada_environment_env_file" "prod" {
 #   auth_endpoint = "https://keystone.example.com:5000"   # Keystone
 #   credential_id = var.openstack_app_credential_id       # application credential id (UUID)
 #   credential    = var.openstack_app_credential_secret   # or token_path (super-admin key)
+#   # Or Keystone's federated login with a workload identity, in place
+#   # of the application credential (no credential_id):
+#   # jwt_path       = "/var/run/secrets/kubernetes.io/serviceaccount/token"
+#   # federation_idp = "kubernetes"                  # the identity provider registered in Keystone
+#   # project_id     = var.openstack_project_id      # the project the token is scoped to
+#   # federation_protocol = "openid"                 # the default
 # }
 #
 # resource "cicada_secret_mapping" "barbican_prod" {
@@ -249,6 +271,18 @@ resource "cicada_environment_env_file" "prod" {
 #   endpoint      = "https://cicada.upstream.example.com"
 #   credential_id = var.upstream_api_key    # K_..._K
 #   credential    = var.upstream_api_secret # S_..._S
+# }
+#
+# Or with a workload identity: the remote exchanges the platform's
+# token (a projected Kubernetes service account token) at its
+# `/auth/token`, where a trusted issuer rule (cicada_trusted_issuer on
+# the remote) names the workload user. No credential, no
+# `credential_id`; setting `jwt_path` needs a super-admin key.
+# resource "cicada_secret_provider" "upstream_workload" {
+#   name     = "tf-upstream-workload"
+#   kind     = "Cicada"
+#   endpoint = "https://cicada.upstream.example.com"
+#   jwt_path = "/var/run/secrets/kubernetes.io/serviceaccount/token"
 # }
 #
 # resource "cicada_secret_mapping" "upstream_prod" {
@@ -301,8 +335,9 @@ resource "cicada_environment_env_file" "prod" {
 
 # OVH KMS: the master key is generated inside the KMS and returned
 # wrapped by a service key (`key_id`), so only the wrapped blob is
-# stored here. The credential is a bearer token, or an mTLS access
-# certificate with its private key. Commented out for the same reason.
+# stored here. The credential is a bearer token, an mTLS access
+# certificate with its private key, or a service account's client
+# secret. Commented out for the same reason.
 # resource "cicada_key_provider" "ovh" {
 #   name     = "tf-ovh-kms"
 #   kind     = "OvhKms"
@@ -313,6 +348,14 @@ resource "cicada_environment_env_file" "prod" {
 #   # ... or the access certificate and its private key (PEM):
 #   # certificate     = file("${path.module}/kms-access.crt")
 #   # certificate_key = file("${path.module}/kms-access.key")
+#   # ... or a service account: `credential_id` is its OAuth2 client
+#   # id and `credential` its client secret, which Core exchanges for
+#   # hourly access tokens at the region's token endpoint
+#   # (`auth_endpoint`, https://www.ovh.com/auth/oauth2/token unless
+#   # set; no certificate alongside):
+#   # credential_id = var.okms_client_id
+#   # credential    = var.okms_client_secret
+#   # auth_endpoint = "https://ca.ovh.com/auth/oauth2/token"
 #   # As files on the Core host (super-admin key): token_path, or
 #   # certificate_path with certificate_key_path.
 #   encryption_key = cicada_encryption_key.bootstrap.id
@@ -370,6 +413,10 @@ resource "cicada_environment_env_file" "prod" {
 #   credential_id  = var.upstream_api_key    # K_..._K; omit for signing key auth
 #   credential     = var.upstream_api_secret # S_..._S, or the signing key's private key
 #   encryption_key = cicada_encryption_key.bootstrap.id
+#   # Or a workload identity in place of the credential and the
+#   # bootstrap key (super-admin key; a trusted issuer rule on the
+#   # remote names the workload user), as for a Cicada secret provider:
+#   # jwt_path = "/var/run/secrets/kubernetes.io/serviceaccount/token"
 # }
 #
 # resource "cicada_encryption_key" "wrapped" {
@@ -424,6 +471,10 @@ resource "cicada_environment_env_file" "prod" {
 #   kind       = "Cicada"
 #   endpoint   = "https://cicada.upstream.example.com"
 #   token_path = "/etc/cicada/upstream.key" # needs a super-admin key
+#   # Or a workload identity in place of the credential: the remote
+#   # exchanges the platform's token at its `/auth/token`, where a
+#   # trusted issuer rule names the workload user (super-admin key too):
+#   # jwt_path = "/var/run/secrets/kubernetes.io/serviceaccount/token"
 # }
 #
 # resource "cicada_filesystem" "mirror" {

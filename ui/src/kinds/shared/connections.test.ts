@@ -71,4 +71,35 @@ describe("provider connections", () => {
     );
     expect(VAULT_CONNECTION_VALIDATORS.endpoint("https://vault")).toBeNull();
   });
+
+  it("asks no application credential of a Barbican workload identity", () => {
+    expect(
+      BARBICAN_CONNECTION_VALIDATORS.credential_id("", {
+        credential_source: "Identity",
+      }),
+    ).toBeNull();
+    expect(
+      BARBICAN_CONNECTION_VALIDATORS.credential_id("", {
+        credential_source: "Database",
+      }),
+    ).toMatch(/required/);
+  });
+
+  it.each(SHARED)(
+    "offers a %s workload identity to both provider types",
+    (kind) => {
+      const secrets = SECRET_PROVIDER_KINDS[Types.SecretProviderKind[kind]];
+      const keys = KEY_PROVIDER_KINDS[Types.KeyProviderKind[kind]];
+      expect(secrets.identity).toBeDefined();
+      expect(secrets.identity).toBe(keys.identity);
+      expect(secrets.validate.jwt_path).toBeDefined();
+      expect(keys.validate.jwt_path).toBeDefined();
+    },
+  );
+
+  it("offers none on OVH KMS", () => {
+    expect(
+      KEY_PROVIDER_KINDS[Types.KeyProviderKind.OvhKms].identity,
+    ).toBeUndefined();
+  });
 });

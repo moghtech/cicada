@@ -1,4 +1,5 @@
 import { ProviderKindInputs } from "./provider-kind-inputs";
+import { IdentityFields } from "./identity-fields";
 import CreateDraftPopover, {
   DraftFormHeader,
 } from "@/components/create-draft-popover";
@@ -26,6 +27,8 @@ import { Plus } from "lucide-react";
 import { useState } from "react";
 import {
   CREDENTIAL_SOURCE_DESCRIPTIONS,
+  blockedHostSource,
+  credentialSourcesOf,
   credentialValidators,
   labelsFor,
   type AuthMode,
@@ -43,16 +46,23 @@ const EMPTY_DRAFT: CreateSecretProviderValues = {
   credential_id: "",
   namespace: "",
   kv_mount: "",
-  approle_mount: "",
+  auth_mount: "",
   auth_mode: "ApiKey",
   credential_source: "Database",
   credential: "",
   encryption_key: "",
   token_path: "",
+  jwt_path: "",
+  role: "",
+  federation_idp: "",
+  federation_protocol: "",
+  project_id: "",
 };
 
 /** What the draft keeps (see [providerDraft]): never the credential,
- * nor a credential id but a Cicada api key id. */
+ * nor a credential id but a Cicada api key id. The credential file
+ * path is kept, and so is the workload identity (its token file path
+ * and companions hold no secret). */
 const DRAFT_FIELDS = {
   keep: [
     "name",
@@ -60,11 +70,16 @@ const DRAFT_FIELDS = {
     "cache_ttl_secs",
     "namespace",
     "kv_mount",
-    "approle_mount",
+    "auth_mount",
     "auth_mode",
     "credential_source",
     "encryption_key",
     "token_path",
+    "jwt_path",
+    "role",
+    "federation_idp",
+    "federation_protocol",
+    "project_id",
   ],
   endpoints: ["endpoint", "auth_endpoint"],
   cicadaKind: Types.SecretProviderKind.Cicada,
@@ -93,7 +108,8 @@ function CreateSecretProviderForm({
   setDraft: (draft: CreateSecretProviderValues) => void;
 }) {
   const inv = useInvalidate();
-  // A credential file on the Core host takes a super admin.
+  // A credential file (or a workload identity token file) on the
+  // Core host takes a super admin.
   const superAdmin = useUser().data?.super_admin ?? false;
   const { mutate: createSecretProvider, isPending } = useWrite(
     "CreateSecretProvider",
@@ -156,11 +172,16 @@ function CreateSecretProviderForm({
   const labels = labelsFor(KindModule, authMode);
   const cicada = kind === Types.SecretProviderKind.Cicada;
   const httpWarning = cicada
-    ? httpEndpointWarning(form.getValues().endpoint, authMode, "secret")
+    ? httpEndpointWarning(
+        form.getValues().endpoint,
+        credentialSource === "Identity" ? "Identity" : authMode,
+        "secret",
+      )
     : null;
-  // A restored draft may still pick the file source: its input
-  // stays hidden, and the form cannot be submitted.
-  const fileBlocked = credentialSource === "File" && !superAdmin;
+  // A restored draft may still pick a host source (a credential
+  // file, a workload identity token file): its inputs stay hidden,
+  // and the form cannot be submitted.
+  const fileBlocked = blockedHostSource(credentialSource, superAdmin);
 
   return (
     <Stack
@@ -169,30 +190,32 @@ function CreateSecretProviderForm({
       renderRoot={(props) => (
         <form
           {...props}
-          onSubmit={form.onSubmit((values) =>
+          onSubmit={form.onSubmit((values) => {
+            const identity = values.credential_source === "Identity";
+            const vault = values.kind === Types.SecretProviderKind.Vault;
+            const barbican = values.kind === Types.SecretProviderKind.Barbican;
+            const or = (value: string) => value.trim() || undefined;
             createSecretProvider({
               name: values.name,
               kind: values.kind,
               endpoint: values.endpoint,
               // Only Barbican authenticates at a separate endpoint:
               // a leftover from a Barbican draft is never sent.
-              auth_endpoint:
-                values.kind === Types.SecretProviderKind.Barbican
-                  ? values.auth_endpoint || undefined
-                  : undefined,
+              auth_endpoint: barbican
+                ? values.auth_endpoint || undefined
+                : undefined,
               // A Cicada provider's api key selects api key auth;
-              // signing key auth sends none.
+              // signing key auth sends none, and nor does a workload
+              // identity (on any kind).
               credential_id:
-                values.kind !== Types.SecretProviderKind.Cicada ||
-                values.auth_mode !== "SigningKey"
-                  ? values.credential_id.trim() || undefined
-                  : undefined,
+                identity ||
+                (values.kind === Types.SecretProviderKind.Cicada &&
+                  values.auth_mode === "SigningKey")
+                  ? undefined
+                  : values.credential_id.trim() || undefined,
               // Vault only (Core refuses them on any other kind, an
               // empty one included); empty is unset.
-              ...vaultSettings(
-                values.kind === Types.SecretProviderKind.Vault,
-                values,
-              ),
+              ...vaultSettings(vault, values),
               credential:
                 values.credential_source === "Database"
                   ? values.credential
@@ -205,14 +228,25 @@ function CreateSecretProviderForm({
                 values.credential_source === "File"
                   ? values.token_path
                   : undefined,
+              // The workload identity, with its kind's companions.
+              jwt_path: identity ? or(values.jwt_path) : undefined,
+              role: identity && vault ? or(values.role) : undefined,
+              federation_idp:
+                identity && barbican ? or(values.federation_idp) : undefined,
+              federation_protocol:
+                identity && barbican
+                  ? or(values.federation_protocol)
+                  : undefined,
+              project_id:
+                identity && barbican ? or(values.project_id) : undefined,
               // `0` (cache off) is meaningful: only an empty
               // input falls back to the server default.
               cache_ttl_secs:
                 values.cache_ttl_secs === ""
                   ? undefined
                   : Number(values.cache_ttl_secs),
-            }),
-          )}
+            });
+          })}
         />
       )}
     >
@@ -236,13 +270,14 @@ function CreateSecretProviderForm({
         authMode={authMode}
         setAuthMode={setAuthMode}
         httpWarning={httpWarning}
+        credentialSources={(kind) => credentialSourcesOf(KIND_MODULES[kind])}
         credentialSource={credentialSource}
         setCredentialSource={setCredentialSource}
         sourceDescriptions={CREDENTIAL_SOURCE_DESCRIPTIONS}
         fileOptionLabel="File on Core Host"
         superAdmin={superAdmin}
       />
-      {credentialSource === "Database" ? (
+      {credentialSource === "Database" && (
         <>
           <PasswordInput
             {...form.getInputProps("credential")}
@@ -260,17 +295,25 @@ function CreateSecretProviderForm({
             withinPortal={false}
           />
         </>
-      ) : (
-        !fileBlocked && (
-          <TextInput
-            {...form.getInputProps("token_path")}
-            withAsterisk
-            label={labels.tokenPath}
-            placeholder={labels.tokenPathPlaceholder}
-            key={form.key("token_path")}
-          />
-        )
       )}
+      {credentialSource === "File" && !fileBlocked && (
+        <TextInput
+          {...form.getInputProps("token_path")}
+          withAsterisk
+          label={labels.tokenPath}
+          placeholder={labels.tokenPathPlaceholder}
+          key={form.key("token_path")}
+        />
+      )}
+      {credentialSource === "Identity" &&
+        !fileBlocked &&
+        KindModule.identity && (
+          <IdentityFields
+            form={form}
+            identity={KindModule.identity}
+            superAdmin={superAdmin}
+          />
+        )}
       <NumberInput
         {...form.getInputProps("cache_ttl_secs")}
         label="Cache TTL (seconds)"

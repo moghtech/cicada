@@ -9,7 +9,7 @@ const SEGMENTS = (field: string) =>
 const ASCII =
   "Invalid Vault 'namespace': it is sent as a header, in printable ASCII";
 const AUTH =
-  "Invalid Vault 'approle_mount': an auth method is mounted under 'auth/', eg. 'auth/approle'";
+  "Invalid Vault 'auth_mount': an auth method is mounted under 'auth/', eg. 'auth/approle'";
 
 describe("vaultSettingError", () => {
   it.each([
@@ -17,13 +17,13 @@ describe("vaultSettingError", () => {
     ["namespace", "admin/team-a"],
     ["kv_mount", "secret"],
     ["kv_mount", "teams/a"],
-    ["approle_mount", "auth/approle"],
-    ["approle_mount", "auth/team-approle"],
+    ["auth_mount", "auth/approle"],
+    ["auth_mount", "auth/team-approle"],
   ] as const)("takes %s %j", (field, value) =>
     expect(vaultSettingError(field, value)).toBeNull(),
   );
 
-  it.each(["namespace", "kv_mount", "approle_mount"] as const)(
+  it.each(["namespace", "kv_mount", "auth_mount"] as const)(
     "takes an empty %s (unset on a create, a clear on an update)",
     (field) => expect(vaultSettingError(field, "")).toBeNull(),
   );
@@ -39,9 +39,9 @@ describe("vaultSettingError", () => {
     ["kv_mount", "teams//a", SEGMENTS("kv_mount")],
     ["kv_mount", "teams/../a", SEGMENTS("kv_mount")],
     ["kv_mount", "teams/a?list=true", SEGMENTS("kv_mount")],
-    ["approle_mount", "approle", AUTH],
-    ["approle_mount", "auth/", SURROUNDING("approle_mount")],
-    ["approle_mount", "auth/team%2fapprole", SEGMENTS("approle_mount")],
+    ["auth_mount", "approle", AUTH],
+    ["auth_mount", "auth/", SURROUNDING("auth_mount")],
+    ["auth_mount", "auth/team%2fapprole", SEGMENTS("auth_mount")],
     // And the rest of the segment rule.
     ["kv_mount", "teams/./a", SEGMENTS("kv_mount")],
     ["kv_mount", "teams#a", SEGMENTS("kv_mount")],
@@ -58,7 +58,7 @@ describe("vaultSettingError", () => {
       vaultSettingsError({
         namespace: "admin",
         kv_mount: "",
-        approle_mount: undefined,
+        auth_mount: undefined,
       }),
     ).toBeUndefined();
     expect(vaultSettingsError({ namespace: "admin", kv_mount: "/teams" })).toBe(

@@ -60,7 +60,12 @@ pub(super) async fn key_status_suite() {
       credential: None,
       namespace: None,
       kv_mount: None,
-      approle_mount: None,
+      auth_mount: None,
+      role: None,
+      federation_idp: None,
+      federation_protocol: None,
+      project_id: None,
+      jwt_path: None,
     },
   )
   .await

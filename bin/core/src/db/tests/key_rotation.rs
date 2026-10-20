@@ -177,7 +177,12 @@ pub(super) async fn key_wide_rotation_suite() {
       cache_ttl_secs: 60,
       namespace: None,
       kv_mount: None,
-      approle_mount: None,
+      auth_mount: None,
+      role: None,
+      federation_idp: None,
+      federation_protocol: None,
+      project_id: None,
+      jwt_path: None,
     })
     .await
     .unwrap();
@@ -843,7 +848,12 @@ pub(super) async fn rewrap_updated_at_suite() {
       cache_ttl_secs: 60,
       namespace: None,
       kv_mount: None,
-      approle_mount: None,
+      auth_mount: None,
+      role: None,
+      federation_idp: None,
+      federation_protocol: None,
+      project_id: None,
+      jwt_path: None,
     })
     .await
     .unwrap();
@@ -1105,6 +1115,7 @@ pub(super) async fn rewrap_updated_at_suite() {
         token_path: None,
         encryption_key: Some(crate::db::sql::id_uuid(&k3.id).unwrap()),
         credential: Some(encrypted_data("ru-fs-provider")),
+        jwt_path: None,
       },
     )
     .await

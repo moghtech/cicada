@@ -113,7 +113,12 @@ fn update_sp(id: &SecretProviderId) -> UpdateSecretProvider {
     cache_ttl_secs: None,
     namespace: None,
     kv_mount: None,
-    approle_mount: None,
+    auth_mount: None,
+    role: None,
+    federation_idp: None,
+    federation_protocol: None,
+    project_id: None,
+    jwt_path: None,
   }
 }
 
@@ -133,7 +138,12 @@ fn update_kp(id: &KeyProviderId) -> UpdateKeyProvider {
     certificate_key_path: None,
     namespace: None,
     kv_mount: None,
-    approle_mount: None,
+    auth_mount: None,
+    role: None,
+    federation_idp: None,
+    federation_protocol: None,
+    project_id: None,
+    jwt_path: None,
   }
 }
 
@@ -148,6 +158,7 @@ fn update_fp(id: &FilesystemProviderId) -> UpdateFilesystemProvider {
     encryption_key: None,
     token_path: None,
     clear_credential: None,
+    jwt_path: None,
   }
 }
 
@@ -177,7 +188,12 @@ fn kp_query(
     credential: None,
     namespace: None,
     kv_mount: None,
-    approle_mount: None,
+    auth_mount: None,
+    role: None,
+    federation_idp: None,
+    federation_protocol: None,
+    project_id: None,
+    jwt_path: None,
   }
 }
 
@@ -223,7 +239,12 @@ pub(super) async fn endpoint_reentry_suite() {
       cache_ttl_secs: 60,
       namespace: None,
       kv_mount: None,
-      approle_mount: None,
+      auth_mount: None,
+      role: None,
+      federation_idp: None,
+      federation_protocol: None,
+      project_id: None,
+      jwt_path: None,
     })
     .await
     .unwrap();
@@ -329,7 +350,12 @@ pub(super) async fn endpoint_reentry_suite() {
       cache_ttl_secs: 60,
       namespace: None,
       kv_mount: None,
-      approle_mount: None,
+      auth_mount: None,
+      role: None,
+      federation_idp: None,
+      federation_protocol: None,
+      project_id: None,
+      jwt_path: None,
     })
     .await
     .unwrap();
@@ -688,6 +714,7 @@ pub(super) async fn endpoint_reentry_suite() {
       token_path: None,
       encryption_key: None,
       credential: None,
+      jwt_path: None,
     };
   // Public repositories: no credential, the endpoint moves freely.
   let public = fp::create_filesystem_provider(fp_query(
@@ -980,7 +1007,12 @@ async fn cicada_reentry(
       cache_ttl_secs: 60,
       namespace: None,
       kv_mount: None,
-      approle_mount: None,
+      auth_mount: None,
+      role: None,
+      federation_idp: None,
+      federation_protocol: None,
+      project_id: None,
+      jwt_path: None,
     })
     .await
     .unwrap();
@@ -1234,6 +1266,7 @@ async fn cicada_reentry(
       token_path: Some(secret_file.clone()),
       encryption_key: None,
       credential: None,
+      jwt_path: None,
     },
   )
   .await
@@ -1275,6 +1308,7 @@ async fn cicada_reentry(
       token_path: Some(signing_file.clone()),
       encryption_key: None,
       credential: None,
+      jwt_path: None,
     },
   )
   .await
@@ -1361,6 +1395,7 @@ async fn cicada_reentry(
       token_path: None,
       encryption_key: None,
       credential: None,
+      jwt_path: None,
     },
   )
   .await

@@ -5,6 +5,7 @@ import {
   diskPathError,
   hostFileOption,
   hostPathDescription,
+  hostSourceOption,
   isLocalEndpoint,
   localEndpointError,
 } from "./host-paths";
@@ -93,6 +94,21 @@ describe("hostFileOption", () => {
     expect(hostFileOption("File on Core Host", true)).toEqual({
       value: "File",
       label: "File on Core Host",
+      disabled: false,
+    });
+  });
+});
+
+describe("hostSourceOption", () => {
+  it("gates the workload identity like a credential file", () => {
+    expect(hostSourceOption("Identity", "Workload Identity", false)).toEqual({
+      value: "Identity",
+      label: "Workload Identity (super admin only)",
+      disabled: true,
+    });
+    expect(hostSourceOption("Identity", "Workload Identity", true)).toEqual({
+      value: "Identity",
+      label: "Workload Identity",
       disabled: false,
     });
   });

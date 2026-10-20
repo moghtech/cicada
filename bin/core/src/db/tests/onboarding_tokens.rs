@@ -370,7 +370,9 @@ pub(super) async fn onboarding_tokens_suite() {
   .await
   .unwrap();
   assert_eq!(twin.created.issuer_id, "onbtok-twin");
-  ti::delete_issuer(String::from("onbtok-twin")).await.unwrap();
+  ti::delete_issuer(String::from("onbtok-twin"))
+    .await
+    .unwrap();
   for key in [&inferred.created.id, &twin.created.id] {
     query::onboarding_key::delete_onboarding_key(key.0.clone())
       .await

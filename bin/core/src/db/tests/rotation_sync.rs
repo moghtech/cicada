@@ -85,6 +85,7 @@ pub(super) async fn key_rotation_sync_suite() {
       token_path: None,
       encryption_key: None,
       credential: None,
+      jwt_path: None,
     },
   )
   .await
@@ -218,6 +219,7 @@ pub(super) async fn key_archive_sync_suite() {
       token_path: None,
       encryption_key: None,
       credential: None,
+      jwt_path: None,
     },
   )
   .await

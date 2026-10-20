@@ -1,11 +1,18 @@
-import { authModeOf, type AuthMode } from "@/lib/kind-modules";
+import {
+  credentialModeOf,
+  type AuthMode,
+  type ProviderAuth,
+} from "@/lib/kind-modules";
 import { endpointUserinfoError } from "@/lib/endpoint-reentry";
 import { ED25519_SPKI_PREFIX, X25519_SPKI_PREFIX } from "@/lib/signing-key";
 
 /** Cicada providers (another Cicada Core as a secret provider or a
  * filesystem provider) authenticate as a user of the remote Core,
  * in one of two auth modes chosen by the provider's
- * `credential_id` (see [AuthMode]):
+ * `credential_id` (see [AuthMode]), or with a workload identity
+ * (`jwt_path`: a token file the platform issues, exchanged at the
+ * remote's `/auth/token`, where a trusted issuer rule names the
+ * workload user; no `credential_id`, no credential):
  * - API Key: `credential_id` is the remote api key (`K_…_K`), and
  *   the credential its secret (`S_…_S`). Core exchanges the pair
  *   for short-lived api tokens, so the secret only travels to the
@@ -343,17 +350,24 @@ const FETCHED = {
 export type CicadaProviderType = keyof typeof FETCHED;
 
 /** The warning for a Cicada provider (`type`) over plain http
- * (allowed, like for Vault): what travels unencrypted in `mode`.
+ * (allowed, like for Vault): what travels unencrypted with `auth`
+ * (an api key's secret and the api tokens, a workload identity's
+ * token and the api tokens, nothing reusable with a signing key).
  * `null` for any other endpoint. */
 export function httpEndpointWarning(
   endpoint: string | null | undefined,
-  mode: AuthMode,
+  auth: ProviderAuth,
   type: CicadaProviderType,
 ): string | null {
   if (!endpoint?.trim().toLowerCase().startsWith("http://")) return null;
-  return mode === "ApiKey"
-    ? `Plain http: the API secret, the API tokens and ${FETCHED[type]} travel unencrypted, and responses can be forged. Use https, or at least Signing Key auth.`
-    : `Plain http: ${FETCHED[type]} travel unencrypted, and responses can be forged. Use https.`;
+  switch (auth) {
+    case "ApiKey":
+      return `Plain http: the API secret, the API tokens and ${FETCHED[type]} travel unencrypted, and responses can be forged. Use https, or at least Signing Key auth.`;
+    case "Identity":
+      return `Plain http: the workload identity token, the API tokens and ${FETCHED[type]} travel unencrypted, and responses can be forged. Use https.`;
+    case "SigningKey":
+      return `Plain http: ${FETCHED[type]} travel unencrypted, and responses can be forged. Use https.`;
+  }
 }
 
 /** Why a save changing a Cicada provider's `credential_id` (another
@@ -380,14 +394,17 @@ export type CicadaAuthPlan = {
 
 /** Plan a Cicada provider draft's auth: the draft mode (`auth_mode`,
  * page only) and api key (`credential_id`) against the stored
- * `credential_id`. */
+ * `credential_id`. A provider on a workload identity stores none:
+ * the plan is then the auth of a credential replacing the identity
+ * (signing key unless the draft says otherwise), and the page's
+ * planner decides whether one is needed. */
 export function planCicadaAuth(
   stored: string | null | undefined,
   draftMode: AuthMode | undefined,
   draftId: string | null | undefined,
 ): CicadaAuthPlan {
   const storedId = stored?.trim() || undefined;
-  const mode = draftMode ?? authModeOf(storedId);
+  const mode = draftMode ?? credentialModeOf(storedId);
   if (mode === "SigningKey") {
     return {
       mode,

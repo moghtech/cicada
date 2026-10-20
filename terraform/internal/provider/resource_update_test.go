@@ -139,6 +139,18 @@ func TestFilesystemProviderUpdateBody(t *testing.T) {
 	cicadaRenamed.Name = types.StringValue("remote-2")
 	cicadaMoved := cicadaFilesystemProviderValue(keyA, nil, file)
 	cicadaMoved.Endpoint = types.StringValue("https://cicada-2.example.com")
+	// identity is a `Cicada` provider on a workload identity: no
+	// credential, the token file at jwtPath.
+	identity := func(jwtPath string) filesystemProviderModel {
+		m := cicadaFilesystemProviderValue(nil, nil, nil)
+		m.JwtPath = types.StringValue(jwtPath)
+		return m
+	}
+	jwt := "/var/run/secrets/kubernetes.io/serviceaccount/token"
+	identityRenamed := identity(jwt)
+	identityRenamed.Name = types.StringValue("remote-2")
+	identityMoved := identity(jwt)
+	identityMoved.Endpoint = cicadaMoved.Endpoint
 	cases = append(cases, []updateCase[filesystemProviderModel]{
 		{"cicada rename", cicadaFilesystemProviderValue(keyA, secretA, nil), cicadaRenamed, "id,name,poll_interval_secs"},
 		{"cicada same file", cicadaFilesystemProviderValue(keyA, nil, file), cicadaFilesystemProviderValue(keyA, nil, file), "id,name,poll_interval_secs"},
@@ -151,11 +163,26 @@ func TestFilesystemProviderUpdateBody(t *testing.T) {
 		{"cicada endpoint, same file", cicadaFilesystemProviderValue(keyA, nil, file), cicadaMoved, "endpoint,id,name,poll_interval_secs,token_path"},
 		{"cicada without a credential", cicadaFilesystemProviderValue(keyA, secretA, nil), cicadaFilesystemProviderValue(keyA, nil, nil), "id,name,poll_interval_secs"},
 		{"cicada file without a credential", cicadaFilesystemProviderValue(keyA, nil, file), cicadaFilesystemProviderValue(keyA, nil, nil), "id,name,poll_interval_secs"},
+		// A workload identity travels like a credential file: when it
+		// changes (its switch off a stored credential or file), with a
+		// new endpoint, and as "" when dropped for a credential (which
+		// travels along).
+		{"cicada identity renamed", identity(jwt), identityRenamed, "id,name,poll_interval_secs"},
+		{"cicada identity, endpoint moved", identity(jwt), identityMoved, "endpoint,id,jwt_path,name,poll_interval_secs"},
+		{"cicada identity, other token file", identity(jwt), identity("/run/spiffe/jwt"), "id,jwt_path,name,poll_interval_secs"},
+		{"cicada api key to identity", cicadaFilesystemProviderValue(keyA, secretA, nil), identity(jwt), "credential_id,id,jwt_path,name,poll_interval_secs"},
+		{"cicada signing key file to identity", cicadaFilesystemProviderValue(nil, nil, file), identity(jwt), "id,jwt_path,name,poll_interval_secs"},
+		{"cicada identity to signing key file", identity(jwt), cicadaFilesystemProviderValue(nil, nil, file), "id,jwt_path,name,poll_interval_secs,token_path"},
+		{"cicada identity to api key, inline", identity(jwt), cicadaFilesystemProviderValue(keyA, secretA, nil), "credential,credential_id,encryption_key,id,jwt_path,name,poll_interval_secs"},
 	}...)
 	for _, c := range cases {
 		body := filesystemProviderUpdateBody(&c.planned, &c.prior)
 		if keys := keysOf(body); keys != c.keys {
 			t.Errorf("%s: body keys %s, want %s (%v)", c.name, keys, c.keys, body)
+		}
+		// A dropped jwt_path goes as "" (Core clears it).
+		if v, sent := body["jwt_path"]; sent && v != c.planned.JwtPath.ValueString() {
+			t.Errorf("%s: jwt_path %v, want the planned one", c.name, v)
 		}
 		// A removed credential_id goes as "" (signing key auth).
 		if v, sent := body["credential_id"]; sent && v != c.planned.CredentialId.ValueString() {
@@ -273,15 +300,34 @@ func cicadaSecretProviderFileValue(credentialId *string) secretProviderModel {
 	return m
 }
 
+// withIdentity puts m on a workload identity: no credential (nor
+// `credential_id`), the token file at jwtPath, with the companions the
+// kind's login takes.
+func withIdentity(m secretProviderModel, jwtPath string) secretProviderModel {
+	m.Credential, m.EncryptionKey, m.TokenPath, m.CredentialId =
+		types.StringNull(), types.StringNull(), types.StringNull(), types.StringNull()
+	m.JwtPath = types.StringValue(jwtPath)
+	switch m.Kind.ValueString() {
+	case "Vault":
+		m.Role = types.StringValue("cicada")
+	case "Barbican":
+		m.FederationIdp, m.ProjectId = types.StringValue("keycloak"), types.StringValue("0b5e7f2e-0000-0000-0000-000000000001")
+	}
+	return m
+}
+
 // TestSecretProviderUpdateBody checks `credential_id` only travels when
 // it changes ("" clears it), `auth_endpoint` only for Barbican, and the
 // credential source — the inline `credential` (with its
-// `encryption_key`) or `token_path` — only when it changes, switches
+// `encryption_key`), `token_path` or the workload identity `jwt_path`
+// (with its companions) — only when it changes, switches
 // the source (setting or changing a file path takes a super admin), or
 // goes along with a new `endpoint` / Barbican `auth_endpoint` / Cicada
-// `credential_id` as the credential re-entry Core requires for it. An
-// unrelated update (a rename) never re-sends the inline credential,
-// which a `Cicada` provider verifies against the remote.
+// `credential_id` as the credential re-entry Core requires for it; a
+// dropped `jwt_path` goes as "" (Core clears it) with the credential
+// the config has instead. An unrelated update (a rename) never re-sends
+// the inline credential, which a `Cicada` provider verifies against the
+// remote.
 func TestSecretProviderUpdateBody(t *testing.T) {
 	fake, c := newFakeCore(t, map[string]fakeHandler{
 		"/write/UpdateSecretProvider": respond(client.SecretProvider{
@@ -303,6 +349,16 @@ func TestSecretProviderUpdateBody(t *testing.T) {
 	barbicanFile.TokenPath = types.StringValue("/etc/app-secret")
 	barbicanFileReauth := barbicanFile
 	barbicanFileReauth.AuthEndpoint = types.StringValue("https://keystone-2.example.com")
+	jwt := "/var/run/secrets/kubernetes.io/serviceaccount/token"
+	vaultIdentity := withIdentity(secretProviderValue("Vault", nil), jwt)
+	vaultIdentityRole := vaultIdentity
+	vaultIdentityRole.Role = types.StringValue("cicada-2")
+	barbicanIdentity := withIdentity(secretProviderValue("Barbican", ptr("app")), jwt)
+	barbicanIdentityReauth := barbicanIdentity
+	barbicanIdentityReauth.AuthEndpoint = barbicanFileReauth.AuthEndpoint
+	barbicanIdentityProject := barbicanIdentity
+	barbicanIdentityProject.ProjectId = types.StringValue("0b5e7f2e-0000-0000-0000-000000000002")
+	cicadaIdentity := withIdentity(cicadaSecretProviderValue(nil, ""), jwt)
 	cases := []updateCase[secretProviderModel]{
 		{"endpoint moved, token file", secretProviderFileValue("/etc/vault-token"), moved(secretProviderFileValue("/etc/vault-token")), "cache_ttl_secs,endpoint,id,name,token_path"},
 		{"endpoint moved, inline", secretProviderValue("Vault", nil), moved(secretProviderValue("Vault", nil)), "cache_ttl_secs,credential,encryption_key,endpoint,id,name"},
@@ -333,6 +389,28 @@ func TestSecretProviderUpdateBody(t *testing.T) {
 		{"cicada to api key, same file", cicadaSecretProviderFileValue(nil), cicadaSecretProviderFileValue(ptr("K_a_K")), "cache_ttl_secs,credential_id,endpoint,id,name,token_path"},
 		{"cicada key rotated, inline", cicadaSecretProviderValue(ptr("K_a_K"), "S_a_S"), cicadaSecretProviderValue(ptr("K_b_K"), "S_b_S"), "cache_ttl_secs,credential,credential_id,encryption_key,endpoint,id,name"},
 		{"cicada to signing key, inline", cicadaSecretProviderValue(ptr("K_a_K"), "S_a_S"), cicadaSecretProviderValue(nil, testSigningKey), "cache_ttl_secs,credential,credential_id,encryption_key,endpoint,id,name"},
+		// A workload identity: `jwt_path` travels like `token_path`
+		// (when it changes, with a new endpoint), its companions when
+		// they change, and the switch off it sends "" with the
+		// credential.
+		{"identity renamed", vaultIdentity, renamedSecretProvider(vaultIdentity), "cache_ttl_secs,endpoint,id,name"},
+		{"identity, endpoint moved", vaultIdentity, moved(vaultIdentity), "cache_ttl_secs,endpoint,id,jwt_path,name"},
+		{"identity, other token file", vaultIdentity, withIdentity(vaultIdentity, "/run/spiffe/jwt"), "cache_ttl_secs,endpoint,id,jwt_path,name"},
+		{"identity, role changed", vaultIdentity, vaultIdentityRole, "cache_ttl_secs,endpoint,id,name,role"},
+		{"inline to identity", secretProviderValue("Vault", nil), vaultIdentity, "cache_ttl_secs,endpoint,id,jwt_path,name,role"},
+		{"approle to identity", secretProviderValue("Vault", ptr("role")), vaultIdentity, "cache_ttl_secs,credential_id,endpoint,id,jwt_path,name,role"},
+		{"file to identity", secretProviderFileValue("/etc/vault-token"), vaultIdentity, "cache_ttl_secs,endpoint,id,jwt_path,name,role"},
+		{"identity to inline", vaultIdentity, secretProviderValue("Vault", nil), "cache_ttl_secs,credential,encryption_key,endpoint,id,jwt_path,name,role"},
+		{"identity to file", vaultIdentity, secretProviderFileValue("/etc/vault-token"), "cache_ttl_secs,endpoint,id,jwt_path,name,role,token_path"},
+		{"barbican identity", barbicanIdentity, barbicanIdentity, "auth_endpoint,cache_ttl_secs,endpoint,id,name"},
+		{"barbican identity, auth endpoint moved", barbicanIdentity, barbicanIdentityReauth, "auth_endpoint,cache_ttl_secs,endpoint,id,jwt_path,name"},
+		{"barbican identity, project changed", barbicanIdentity, barbicanIdentityProject, "auth_endpoint,cache_ttl_secs,endpoint,id,name,project_id"},
+		{"barbican file to identity", barbicanFile, barbicanIdentity, "auth_endpoint,cache_ttl_secs,credential_id,endpoint,federation_idp,id,jwt_path,name,project_id"},
+		{"barbican identity to file", barbicanIdentity, barbicanFile, "auth_endpoint,cache_ttl_secs,credential_id,endpoint,federation_idp,id,jwt_path,name,project_id,token_path"},
+		{"cicada identity renamed", cicadaIdentity, renamedSecretProvider(cicadaIdentity), "cache_ttl_secs,endpoint,id,name"},
+		{"cicada api key to identity", cicadaSecretProviderValue(ptr("K_a_K"), "S_a_S"), cicadaIdentity, "cache_ttl_secs,credential_id,endpoint,id,jwt_path,name"},
+		{"cicada identity to signing key, inline", cicadaIdentity, cicadaSecretProviderValue(nil, testSigningKey), "cache_ttl_secs,credential,encryption_key,endpoint,id,jwt_path,name"},
+		{"cicada identity to api key, file", cicadaIdentity, cicadaSecretProviderFileValue(ptr("K_a_K")), "cache_ttl_secs,credential_id,endpoint,id,jwt_path,name,token_path"},
 	}
 	for _, uc := range cases {
 		fake.reset()
@@ -341,9 +419,14 @@ func TestSecretProviderUpdateBody(t *testing.T) {
 		if keys := keysOf(body); keys != uc.keys {
 			t.Errorf("%s: body keys %s, want %s", uc.name, keys, uc.keys)
 		}
-		// A dropped credential_id goes as "".
-		if v, sent := body["credential_id"]; sent && v != uc.planned.CredentialId.ValueString() {
-			t.Errorf("%s: credential_id %v, want the planned one", uc.name, v)
+		// A dropped credential_id, jwt_path or companion goes as "".
+		for field, planned := range map[string]types.String{
+			"credential_id": uc.planned.CredentialId, "jwt_path": uc.planned.JwtPath, "role": uc.planned.Role,
+			"federation_idp": uc.planned.FederationIdp, "project_id": uc.planned.ProjectId,
+		} {
+			if v, sent := body[field]; sent && v != planned.ValueString() {
+				t.Errorf("%s: %s %v, want the planned one", uc.name, field, v)
+			}
 		}
 		if uc.name == "approle dropped" && body["credential_id"] != "" {
 			t.Errorf("a dropped credential_id must be sent as \"\": %v", body)
@@ -365,11 +448,13 @@ func TestSecretProviderUpdateBody(t *testing.T) {
 // inline credential sends its parts and the bootstrap key when they
 // change, files send the paths that change (the OvhKms certificate paths
 // only for OvhKms; setting or changing a path takes a super admin, so
-// unchanged ones stay out), and both go along with a new `endpoint` /
-// Barbican `auth_endpoint` / Cicada `credential_id` (the credential
-// re-entry Core requires for those). `endpoint`, `auth_endpoint` and
-// `credential_id` only travel when they change (`credential_id` never
-// for OvhKms): Core takes any of them on a provider the app key loads
+// unchanged ones stay out), a workload identity sends `jwt_path` when
+// it changes (and "" when dropped, with the credential taking its
+// place) and its companions when they change, and all three go along
+// with a new `endpoint` / Barbican or OvhKms `auth_endpoint` / Cicada
+// `credential_id` (the credential re-entry Core requires for those).
+// `endpoint`, `auth_endpoint` and `credential_id` only travel when they
+// change: Core takes any of them on a provider the app key loads
 // through only from a super admin.
 func TestKeyProviderUpdateBody(t *testing.T) {
 	fake, c := newFakeCore(t, map[string]fakeHandler{
@@ -448,6 +533,41 @@ func TestKeyProviderUpdateBody(t *testing.T) {
 		v.CredentialId = types.StringNull()
 		return v
 	}
+	// Each kind on a workload identity: no credential (nor
+	// `credential_id`), the token file, and the companions its login
+	// takes.
+	jwt := "/var/run/secrets/kubernetes.io/serviceaccount/token"
+	identity := func(v keyProviderModel) keyProviderModel {
+		v.Credential, v.Certificate, v.EncryptionKey, v.TokenPath, v.CertificatePath, v.CredentialId =
+			types.StringNull(), types.StringNull(), types.StringNull(), types.StringNull(), types.StringNull(), types.StringNull()
+		v.JwtPath = types.StringValue(jwt)
+		switch v.Kind.ValueString() {
+		case "Vault":
+			v.Role = types.StringValue("cicada")
+		case "Barbican":
+			v.FederationIdp, v.ProjectId = types.StringValue("keycloak"), types.StringValue("0b5e7f2e-0000-0000-0000-000000000001")
+		}
+		return v
+	}
+	vaultIdentity, barbicanIdentity, cicadaIdentity := identity(inline), identity(barbican), identity(cicadaFiles)
+	vaultIdentityMoved := vaultIdentity
+	vaultIdentityMoved.JwtPath = types.StringValue("/run/spiffe/jwt")
+	vaultIdentityRole := vaultIdentity
+	vaultIdentityRole.Role = types.StringValue("cicada-2")
+	vaultIdentityMount := vaultIdentity
+	vaultIdentityMount.AuthMount = types.StringValue("auth/jwt")
+	barbicanIdentityReauth := barbicanIdentity
+	barbicanIdentityReauth.AuthEndpoint = barbicanReauth.AuthEndpoint
+	barbicanIdentityProtocol := barbicanIdentity
+	barbicanIdentityProtocol.FederationProtocol = types.StringValue("oidc")
+	// An OvhKms service account: `credential_id` is the client id, the
+	// inline token its secret; `auth_endpoint` its token endpoint.
+	ovhToken := inline
+	ovhToken.Kind, ovhToken.KmsId = types.StringValue("OvhKms"), types.StringValue("kms")
+	ovhAccount := ovhToken
+	ovhAccount.CredentialId = types.StringValue("client-id")
+	ovhAccountCa := ovhAccount
+	ovhAccountCa.AuthEndpoint = types.StringValue("https://ca.ovh.com/auth/oauth2/token")
 	inlineParts := "certificate,certificate_key,credential,encryption_key"
 	cases := []updateCase[keyProviderModel]{
 		// Nothing but the name changes: nothing else travels.
@@ -492,6 +612,39 @@ func TestKeyProviderUpdateBody(t *testing.T) {
 		{"cicada key rotated, files", cicadaFiles, rekeyed(cicadaFiles), "credential_id,id,name,token_path"},
 		{"cicada to signing key, files", cicadaFiles, resigned(cicadaFiles), "credential_id,id,name,token_path"},
 		{"cicada to api key, files", resigned(cicadaFiles), cicadaFiles, "credential_id,id,name,token_path"},
+		// A workload identity: nothing but the name changes, nothing
+		// else travels; `jwt_path` goes with a new endpoint (the
+		// re-entry), when it changes, and as "" when dropped, with the
+		// credential taking its place; the companions when they change.
+		{"vault identity renamed", vaultIdentity, renamed(vaultIdentity), "id,name"},
+		{"vault identity, endpoint moved", vaultIdentity, repointed(vaultIdentity), "endpoint,id,jwt_path,name"},
+		{"vault identity, other token file", vaultIdentity, vaultIdentityMoved, "id,jwt_path,name"},
+		{"vault identity, role changed", vaultIdentity, vaultIdentityRole, "id,name,role"},
+		{"vault identity, auth mount set", vaultIdentity, vaultIdentityMount, "auth_mount,id,name"},
+		{"inline to vault identity", inline, vaultIdentity, "id,jwt_path,name,role"},
+		{"approle to vault identity", approle, vaultIdentity, "credential_id,id,jwt_path,name,role"},
+		{"files to vault identity", files, vaultIdentity, "id,jwt_path,name,role"},
+		{"vault identity to inline", vaultIdentity, inline, inlineParts + ",id,jwt_path,name,role"},
+		{"vault identity to files", vaultIdentity, files, "id,jwt_path,name,role,token_path"},
+		{"barbican identity renamed", barbicanIdentity, renamed(barbicanIdentity), "id,name"},
+		{"barbican identity, auth endpoint moved", barbicanIdentity, barbicanIdentityReauth, "auth_endpoint,id,jwt_path,name"},
+		{"barbican identity, protocol set", barbicanIdentity, barbicanIdentityProtocol, "federation_protocol,id,name"},
+		{"barbican files to identity", barbican, barbicanIdentity, "credential_id,federation_idp,id,jwt_path,name,project_id"},
+		{"barbican identity to files", barbicanIdentity, barbican, "credential_id,federation_idp,id,jwt_path,name,project_id,token_path"},
+		{"cicada identity renamed", cicadaIdentity, renamed(cicadaIdentity), "id,name"},
+		{"cicada identity, endpoint moved", cicadaIdentity, repointed(cicadaIdentity), "endpoint,id,jwt_path,name"},
+		{"cicada api key files to identity", cicadaFiles, cicadaIdentity, "credential_id,id,jwt_path,name"},
+		{"cicada identity to api key, inline", cicadaIdentity, cicadaInline, "certificate,certificate_key,credential,credential_id,encryption_key,id,jwt_path,name"},
+		// An OvhKms service account: the client id travels when it
+		// changes (no re-entry), the token endpoint too, and a new one
+		// moves where the client secret goes, so the credential goes
+		// along; a dropped token endpoint goes as "".
+		{"ovh service account renamed", ovhAccount, renamed(ovhAccount), "id,name"},
+		{"ovh token to service account", ovhToken, ovhAccount, "credential_id,id,name"},
+		{"ovh service account to token", ovhAccount, ovhToken, "credential_id,id,name"},
+		{"ovh service account, token endpoint set", ovhAccount, ovhAccountCa, "auth_endpoint," + inlineParts + ",id,name"},
+		{"ovh service account, token endpoint dropped", ovhAccountCa, ovhAccount, "auth_endpoint," + inlineParts + ",id,name"},
+		{"ovh service account, endpoint moved", ovhAccountCa, repointed(ovhAccountCa), inlineParts + ",endpoint,id,name"},
 	}
 	for _, uc := range cases {
 		fake.reset()
@@ -500,10 +653,12 @@ func TestKeyProviderUpdateBody(t *testing.T) {
 		if keys := keysOf(body); keys != uc.keys {
 			t.Errorf("%s: body keys %s, want %s", uc.name, keys, uc.keys)
 		}
-		// What travels is the planned value.
+		// What travels is the planned value ("" for a dropped one).
 		for field, planned := range map[string]types.String{
 			"endpoint": uc.planned.Endpoint, "auth_endpoint": uc.planned.AuthEndpoint, "encryption_key": uc.planned.EncryptionKey,
-			"credential_id": uc.planned.CredentialId,
+			"credential_id": uc.planned.CredentialId, "jwt_path": uc.planned.JwtPath, "role": uc.planned.Role,
+			"federation_idp": uc.planned.FederationIdp, "federation_protocol": uc.planned.FederationProtocol,
+			"project_id": uc.planned.ProjectId,
 		} {
 			if v, sent := body[field]; sent && v != planned.ValueString() {
 				t.Errorf("%s: %s %v, want the planned one", uc.name, field, v)
@@ -528,6 +683,7 @@ func TestKeyProviderRenameNeedsNoSuperAdmin(t *testing.T) {
 	guarded := []string{
 		"endpoint", "auth_endpoint", "credential_id", "credential", "certificate", "certificate_key",
 		"encryption_key", "token_path", "certificate_path", "certificate_key_path",
+		"jwt_path", "role", "federation_idp", "federation_protocol", "project_id",
 	}
 	_, c := newFakeCore(t, map[string]fakeHandler{
 		"/write/UpdateKeyProvider": func(params map[string]any) (int, any) {
@@ -570,14 +726,31 @@ func TestKeyProviderRenameNeedsNoSuperAdmin(t *testing.T) {
 	cicadaFiles := cicada
 	cicadaFiles.Credential, cicadaFiles.EncryptionKey = types.StringNull(), types.StringNull()
 	cicadaFiles.TokenPath = types.StringValue("/etc/cicada/remote-secret")
+	jwt := types.StringValue("/var/run/secrets/kubernetes.io/serviceaccount/token")
+	vaultIdentity := keyProviderModel{
+		Id: types.StringValue("keyprov_1"), Name: types.StringValue("kms"), Kind: types.StringValue("Vault"),
+		Endpoint: types.StringValue("https://vault.example.com"), JwtPath: jwt, Role: types.StringValue("cicada"),
+		CreatedAt: types.StringValue(testTime), UpdatedAt: types.StringValue(testTime),
+	}
+	barbicanIdentity := barbicanFiles
+	barbicanIdentity.TokenPath, barbicanIdentity.CredentialId, barbicanIdentity.JwtPath = types.StringNull(), types.StringNull(), jwt
+	barbicanIdentity.FederationIdp, barbicanIdentity.ProjectId = types.StringValue("keycloak"), types.StringValue("proj")
+	cicadaIdentity := cicadaFiles
+	cicadaIdentity.TokenPath, cicadaIdentity.CredentialId, cicadaIdentity.JwtPath = types.StringNull(), types.StringNull(), jwt
+	ovhAccount := keyProviderValue(token, nil, nil, nil, nil)
+	ovhAccount.CredentialId = types.StringValue("client-id")
 	for name, prior := range map[string]keyProviderModel{
 		"ovh inline token":          keyProviderValue(token, nil, nil, nil, nil),
 		"ovh inline token and cert": keyProviderValue(token, cert, nil, nil, nil),
 		"ovh files":                 keyProviderValue(nil, nil, ptr("/run/okms-token"), ptr("/run/okms.pem"), ptr("/run/okms.key")),
+		"ovh service account":       ovhAccount,
 		"barbican inline":           barbican,
 		"barbican files":            barbicanFiles,
+		"barbican identity":         barbicanIdentity,
 		"cicada inline":             cicada,
 		"cicada files":              cicadaFiles,
+		"cicada identity":           cicadaIdentity,
+		"vault identity":            vaultIdentity,
 	} {
 		planned := prior
 		planned.Name = types.StringValue("renamed")

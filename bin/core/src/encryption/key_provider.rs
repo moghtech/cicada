@@ -163,8 +163,11 @@ pub async fn probe_key_provider(
   };
   match provider.kind {
     KeyProviderKind::OvhKms => {
-      // Validates the config / credential source shape.
-      Okms::from_provider(provider, None, credential.clone())?;
+      // Validates the config / credential source shape, and a
+      // service account login mints its token.
+      Okms::from_provider(provider, None, credential.clone())?
+        .probe_login()
+        .await?;
       if provider.id.0.is_empty() {
         return Ok(());
       }

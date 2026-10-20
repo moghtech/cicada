@@ -9,11 +9,18 @@ import { cicadaEndpointError } from "@/lib/cicada";
 import {
   connectionError,
   credentialMove,
+  dropIdentityCompanions,
+  identityCompanionsMissing,
   planConnection,
+  planIdentity,
   reentryError,
 } from "@/lib/provider-save";
 import type { AuthMode } from "@/lib/kind-modules";
 import { vaultSettingsError } from "@/lib/vault";
+import {
+  OVH_CLIENT_ID_WITH_CERTIFICATE,
+  OVH_TOKEN_ENDPOINT_NEEDS_CLIENT_ID,
+} from "@/lib/ovh-kms";
 
 /** The warning for an OvhKms / Barbican / Vault key provider over
  * plain http (allowed, for in-cluster setups): what travels
@@ -109,11 +116,15 @@ export const KEY_PROVIDER_CREDENTIAL_CONFLICT =
   "Set either a new inline credential or credential file paths, not both.";
 
 /** The credential file paths of a key provider. */
-const PATH_FIELDS = [
+const FILE_FIELDS = [
   "token_path",
   "certificate_path",
   "certificate_key_path",
 ] as const;
+
+/** The paths on the Core host a key provider authenticates with:
+ * its credential file paths, or its workload identity token file. */
+const PATH_FIELDS = [...FILE_FIELDS, "jwt_path"] as const;
 
 /** A key provider credential file path field. */
 export type KeyProviderPathField = (typeof PATH_FIELDS)[number];
@@ -126,6 +137,7 @@ const PATH_LABELS: Record<KeyProviderPathField, string> = {
   token_path: "Token File Path",
   certificate_path: "Certificate File Path",
   certificate_key_path: "Certificate Key File Path",
+  jwt_path: "Workload Identity Token File Path",
 };
 
 /** Why an endpoint change entering credential file paths is
@@ -146,8 +158,9 @@ export function missingPathsMessage(
   return `Changing the endpoint needs every stored credential file path again (none is left behind for the new endpoint): set or clear ${list} too.`;
 }
 
-/** Whether the provider stores a credential Core sends to its
- * endpoints: inline, or files on the Core host. */
+/** Whether the provider holds something Core sends to its
+ * endpoints: a credential, inline or in files on the Core host, or
+ * its workload identity token (read from a file on the Core host). */
 export function keyProviderHoldsCredential(
   provider: Types.KeyProviderRecord,
 ): boolean {
@@ -164,7 +177,8 @@ export function keyProviderHoldsCredential(
  * that key, its own request.
  *
  * Changing the endpoint (or a Barbican provider's Keystone auth
- * endpoint) of a provider holding a credential needs it again (see
+ * endpoint, an OVH KMS service account's token endpoint) of a
+ * provider holding a credential needs it again (see
  * [endpointReentry]): a complete inline credential (OVH KMS: a
  * token and / or a certificate), or the token / certificate file
  * path, resent (`resend_credential_files`) or new. As on the
@@ -174,14 +188,30 @@ export function keyProviderHoldsCredential(
  * then go as `""`: the server would otherwise keep the stored part
  * next to the new one, and send it to the new endpoint.
  *
+ * A workload identity (`jwt_path`, see [planIdentity]) replaces the
+ * credential: a new token file path is exclusive with inline
+ * material and file paths, a credential sent while the provider is
+ * on one clears it along (`jwt_path: ""`), clearing it needs a
+ * credential, and an endpoint change needs the path again (new, or
+ * resent like a file path). Setting or changing it takes a super
+ * admin (`superAdmin`). A Vault provider's identity needs its role,
+ * a Barbican provider's its federation idp and project.
+ *
  * A Cicada provider's auth follows the draft's `auth_mode` (see
  * [planCicadaAuth]): changing its `credential_id` (another remote
  * api key, or the auth mode) needs the credential again the same
  * way, an inline credential must match the mode, and the endpoint
- * is the remote Core's address (see [cicadaEndpointError]). */
+ * is the remote Core's address (see [cicadaEndpointError]). An OVH
+ * KMS provider's `credential_id` is a service account's client id,
+ * whose credential is the client secret: never next to an mTLS
+ * certificate (a client id set on a provider storing an inline
+ * credential clears the stored certificate along, which Core would
+ * otherwise keep next to the client secret and refuse), and the only
+ * case for a token endpoint (cleared along with the client id). */
 export function planKeyProviderSave(
   provider: Types.KeyProviderRecord,
   draft: Partial<ProviderConfig>,
+  superAdmin = true,
 ): KeyProviderSave {
   const {
     credential,
@@ -191,18 +221,24 @@ export function planKeyProviderSave(
     token_path,
     certificate_path,
     certificate_key_path,
+    jwt_path,
     resend_credential_files,
     auth_mode,
     ...rest
   } = draft;
   const ovh = provider.kind === Types.KeyProviderKind.OvhKms;
+  const vault = provider.kind === Types.KeyProviderKind.Vault;
+  const barbican = provider.kind === Types.KeyProviderKind.Barbican;
   const holdsCredential = keyProviderHoldsCredential(provider);
+  const storedFiles = FILE_FIELDS.some((field) => !!provider[field]);
   const { auth, credentialIdChanged, changed, resend } = planConnection({
     rest,
     stored: provider,
     cicada: provider.kind === Types.KeyProviderKind.Cicada,
     authMode: auth_mode,
-    authEndpoint: provider.kind === Types.KeyProviderKind.Barbican,
+    // The credential goes to a Barbican provider's Keystone endpoint,
+    // and a service account's client secret to its token endpoint.
+    authEndpoint: barbican || ovh,
     holdsCredential,
     resendFiles: resend_credential_files,
   });
@@ -220,7 +256,7 @@ export function planKeyProviderSave(
         : value !== undefined && value !== null && stored
           ? ""
           : undefined;
-  const paths = {
+  const filePaths = {
     token_path: pathValue(token_path, provider.token_path),
     certificate_path: pathValue(certificate_path, provider.certificate_path),
     certificate_key_path: pathValue(
@@ -232,7 +268,7 @@ export function planKeyProviderSave(
     token_path ||
     certificate_path ||
     certificate_key_path ||
-    resend
+    (resend && storedFiles)
   );
   // A complete credential by itself: a certificate key alone is
   // not one (the server refuses it without its certificate).
@@ -240,7 +276,15 @@ export function planKeyProviderSave(
   // Files enter the credential by a token or certificate path, and
   // only with every stored path set or cleared alongside: one left
   // out would still be read and sent to the new endpoint.
-  const filesEntered = !!(paths.token_path || paths.certificate_path);
+  const filesEntered = !!(filePaths.token_path || filePaths.certificate_path);
+  const identity = planIdentity({
+    stored: provider.jwt_path,
+    draft: jwt_path,
+    credentialSent: inline || files,
+    resend,
+    superAdmin,
+  });
+  const paths = { ...filePaths, jwt_path: identity.jwt_path };
   const missing = filesEntered
     ? PATH_FIELDS.filter(
         (field) => !!provider[field] && paths[field] === undefined,
@@ -249,12 +293,16 @@ export function planKeyProviderSave(
   const reentry = endpointReentry({
     changed,
     holdsCredential,
-    resent: inlineComplete || (filesEntered && !missing.length),
+    resent:
+      inlineComplete ||
+      (filesEntered && !missing.length) ||
+      !!identity.jwt_path,
     credentialIdChanged,
   });
   if (inline && files) {
     return { error: KEY_PROVIDER_CREDENTIAL_CONFLICT, reentry };
   }
+  if (identity.error) return { error: identity.error, reentry };
   // An empty endpoint is no change.
   const endpoint = normalizeEndpoint(rest.endpoint);
   const invalid = connectionError({
@@ -262,7 +310,14 @@ export function planKeyProviderSave(
       (auth && endpoint !== undefined && cicadaEndpointError(endpoint)) ||
       endpointUserinfoError(endpoint) ||
       endpointUserinfoError(rest.auth_endpoint) ||
-      vaultSettingsError(rest),
+      vaultSettingsError(rest) ||
+      (ovh && ovhServiceAccountError(provider, rest, draft)) ||
+      (identity.on &&
+        identityCompanionsMissing(
+          vault ? "Vault" : barbican ? "Barbican" : undefined,
+          provider,
+          rest,
+        )),
     auth,
     credential,
   });
@@ -276,18 +331,34 @@ export function planKeyProviderSave(
         }
       : { error: reentryError(reentry), reentry };
   }
+  // Off the identity, its companions go nowhere (see
+  // [dropIdentityCompanions]).
+  if (!identity.on) dropIdentityCompanions(rest);
   const pathUpdate =
-    !inline && Object.values(paths).some((value) => value !== undefined);
+    !inline && Object.values(filePaths).some((value) => value !== undefined);
+  const identityUpdate =
+    identity.jwt_path !== undefined ? { jwt_path: identity.jwt_path } : {};
+  const serviceAccount = ovh
+    ? ovhServiceAccountUpdate(provider, rest, {
+        inline,
+        certificate: !!certificate,
+        pathUpdate,
+      })
+    : {};
   const moveKey = credentialMove(
     provider,
     encryption_key,
-    inline || pathUpdate,
+    inline || pathUpdate || identity.jwt_path !== undefined,
   );
   // Re-entered for a new endpoint: exactly what was entered.
   const cleared = (value: string | undefined) =>
     value || (reentry.required && ovh ? "" : undefined);
   const update =
-    Object.keys(rest).length || inline || pathUpdate
+    Object.keys(rest).length ||
+    inline ||
+    pathUpdate ||
+    identity.jwt_path !== undefined ||
+    Object.keys(serviceAccount).length
       ? ({
           id: provider.id,
           ...rest,
@@ -299,10 +370,74 @@ export function planKeyProviderSave(
                 encryption_key,
               }
             : {}),
-          ...(pathUpdate ? paths : {}),
+          ...(pathUpdate ? filePaths : {}),
+          ...identityUpdate,
+          ...serviceAccount,
         } as Types.UpdateKeyProvider)
       : undefined;
   return { reentry, update, moveKey };
+}
+
+/** What an OVH KMS draft's service account login clears along, as
+ * Core would otherwise refuse or keep it: a client id set (new, or
+ * kept while a credential is entered) on a provider storing an
+ * inline credential clears the stored certificate (`certificate:
+ * ""`; Core keeps a part the request leaves alone, and refuses one
+ * next to a client id), unless the request carries a certificate
+ * (refused before) or switches to files (which clears the stored
+ * credential anyway). A client id cleared drops the stored token
+ * endpoint it belonged to (`auth_endpoint: ""`), unless the draft
+ * sets one (refused before). */
+function ovhServiceAccountUpdate(
+  provider: Types.KeyProviderRecord,
+  rest: { credential_id?: string; auth_endpoint?: string },
+  {
+    inline,
+    certificate,
+    pathUpdate,
+  }: { inline: boolean; certificate: boolean; pathUpdate: boolean },
+): Pick<Types.UpdateKeyProvider, "certificate" | "auth_endpoint"> {
+  const stored = provider.credential_id?.trim() ?? "";
+  const drafted = rest.credential_id?.trim();
+  const clientId = drafted ?? stored;
+  const clientIdSet = !!drafted && drafted !== stored;
+  const clientIdCleared = rest.credential_id !== undefined && !drafted;
+  return {
+    ...((clientIdSet || (inline && clientId)) &&
+    provider.credential_set &&
+    !certificate &&
+    !pathUpdate
+      ? { certificate: "" }
+      : {}),
+    ...(clientIdCleared &&
+    !!provider.auth_endpoint &&
+    rest.auth_endpoint === undefined
+      ? { auth_endpoint: "" }
+      : {}),
+  };
+}
+
+/** Why an OVH KMS draft's service account login cannot be saved:
+ * a token endpoint set without a client id (stored or set), or a
+ * client id next to an mTLS certificate (stored as files, or
+ * entered), in Core's words. `undefined` when it can (a stored token
+ * endpoint goes along with a cleared client id: see
+ * [ovhServiceAccountUpdate]). */
+function ovhServiceAccountError(
+  provider: Types.KeyProviderRecord,
+  rest: { credential_id?: string; auth_endpoint?: string },
+  draft: Partial<ProviderConfig>,
+): string | undefined {
+  const clientId = (rest.credential_id ?? provider.credential_id)?.trim();
+  if (rest.auth_endpoint?.trim() && !clientId) {
+    return OVH_TOKEN_ENDPOINT_NEEDS_CLIENT_ID;
+  }
+  const certificate =
+    draft.certificate?.trim() ||
+    draft.certificate_key?.trim() ||
+    (draft.certificate_path ?? provider.certificate_path)?.trim() ||
+    (draft.certificate_key_path ?? provider.certificate_key_path)?.trim();
+  return clientId && certificate ? OVH_CLIENT_ID_WITH_CERTIFICATE : undefined;
 }
 
 /** The app key's load chain as the lists show it: the app key, the

@@ -33,13 +33,28 @@ pub mod vault;
 /// `Debug`, read through `expose_secret` at the call that sends
 /// them.
 pub enum ProviderCredential {
+  /// A credential file on the Core host (`token_path`), read on use.
   File(String),
+  /// The decrypted inline credential.
   Inline(SecretString),
+  /// The workload identity token file on the Core host
+  /// (`jwt_path`), read on use: no credential, a JWT the platform
+  /// issues and rotates, which the provider's client logs in with
+  /// (a Vault JWT login, a Cicada token exchange, Keystone's
+  /// federated login).
+  Jwt(String),
 }
 
 impl ProviderCredential {
+  /// Whether this is a workload identity token rather than a
+  /// credential.
+  pub fn is_jwt(&self) -> bool {
+    matches!(self, Self::Jwt(_))
+  }
+
   /// The credential value: the inline value, or the trimmed
-  /// contents of the file.
+  /// contents of the file (a credential file or the workload
+  /// identity token file).
   pub async fn value(
     &self,
   ) -> mogh_error::anyhow::Result<SecretString> {
@@ -47,6 +62,14 @@ impl ProviderCredential {
       Self::Inline(value) => Ok(SecretString::from(
         value.expose_secret().trim().to_string(),
       )),
+      Self::Jwt(path) => {
+        let contents = Zeroizing::new(
+          tokio::fs::read_to_string(path).await.context(
+            "Failed to read the workload identity token file",
+          )?,
+        );
+        Ok(SecretString::from(contents.trim().to_string()))
+      }
       Self::File(path) => {
         let contents = Zeroizing::new(
           tokio::fs::read_to_string(path)
@@ -98,11 +121,15 @@ impl Serialize for KeyCredential {
 }
 
 /// A key provider's token-shaped credential source: the decrypted
-/// inline token, or the `token_path` file on the Core host.
+/// inline token, the `token_path` file on the Core host, or its
+/// workload identity token file (`jwt_path`).
 pub fn key_provider_token(
   provider: &cicada_client::entities::key_provider::KeyProviderRecord,
   credential: Option<KeyCredential>,
 ) -> mogh_error::anyhow::Result<ProviderCredential> {
+  if let Some(jwt_path) = &provider.jwt_path {
+    return Ok(ProviderCredential::Jwt(jwt_path.clone()));
+  }
   match credential.and_then(|c| c.token) {
     Some(token) => Ok(ProviderCredential::Inline(token)),
     None => provider
@@ -111,7 +138,7 @@ pub fn key_provider_token(
       .map(ProviderCredential::File)
       .with_context(|| {
         format!(
-          "Key provider '{}' has no credential (neither an inline credential nor 'token_path' is set)",
+          "Key provider '{}' has no credential (neither an inline credential nor 'token_path' nor 'jwt_path' is set)",
           provider.name
         )
       }),
@@ -528,7 +555,7 @@ pub(crate) async fn found_json<T: DeserializeOwned>(
 
 /// The JSON answer, read up to `cap` ([read_capped]) and parsed.
 /// `context` names what failed to parse.
-async fn read_json<T: DeserializeOwned>(
+pub(crate) async fn read_json<T: DeserializeOwned>(
   response: reqwest::Response,
   cap: usize,
   context: &'static str,

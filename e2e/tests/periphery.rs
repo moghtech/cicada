@@ -638,7 +638,7 @@ fn resilience_and_transports() {
       "CreateSecretProvider",
       json!({
         "name": "bao", "kind": "Vault", "endpoint": bao_address, "auth_endpoint": null, "credential_id": null,
-        "namespace": null, "kv_mount": null, "approle_mount": null, "credential": "root", "encryption_key": null,
+        "namespace": null, "kv_mount": null, "auth_mount": null, "credential": "root", "encryption_key": null,
         "token_path": null, "cache_ttl_secs": 5,
       }),
     )
@@ -881,7 +881,9 @@ fn resilience_and_transports() {
   let p = device_named(&core, "poller");
   checks.check(
     "it is listed with a last seen time",
-    p.as_ref().is_some_and(|p| p["last_seen_at"].as_str().is_some_and(|t| !t.is_empty())),
+    p.as_ref().is_some_and(|p| {
+      p["last_seen_at"].as_str().is_some_and(|t| !t.is_empty())
+    }),
     || format!("{p:?}"),
   );
   checks.note(format!(

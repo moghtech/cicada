@@ -1,11 +1,15 @@
 import { providerConnectionFields } from "@/components/provider-config";
 import {
   credentialFields,
+  identityFields,
   ProviderDetails,
   ProviderPageHeader,
   useProviderPage,
 } from "@/components/provider-page";
 import { KIND_MODULES, kindDescription, kindLabel } from "@/kinds/key-provider";
+import { OVH_TOKEN_ENDPOINT, ovhKmsLabels } from "@/kinds/key-provider/ovh";
+import { OVH_CERTIFICATE_HIDDEN } from "@/lib/ovh-kms";
+import { KEYSTONE_AUTH_ENDPOINT } from "@/kinds/shared/connections";
 import { useRead, useSetTitle, useWrite } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
 import { hostPathDescription } from "@/lib/host-paths";
@@ -17,7 +21,7 @@ import {
   planKeyProviderSave,
   type ProviderConfig,
 } from "@/lib/key-provider";
-import { Alert, Button, Textarea } from "@mantine/core";
+import { Alert, Button, Text, Textarea } from "@mantine/core";
 import { notifications } from "@mantine/notifications";
 import { Types } from "cicada_client";
 import {
@@ -34,9 +38,10 @@ import { useParams } from "react-router-dom";
 import LogsSection from "@/components/logs-table";
 import { EncryptionKeysTable } from "@/pages/encryption/keys";
 import { forbiddenMessage } from "@/lib/hooks";
-import { authModeOf, labelsFor } from "@/lib/kind-modules";
+import { credentialModeOf, labelsFor } from "@/lib/kind-modules";
 import { cicadaCredentialError, httpEndpointWarning } from "@/lib/cicada";
 import { keyedByParam } from "@/lib/keyed-page";
+import { planIdentity } from "@/lib/provider-save";
 import { vaultSettingErrors } from "@/lib/vault";
 
 /** Keyed by the provider id ([keyedByParam]): the config draft (a
@@ -188,6 +193,7 @@ function KeyProviderPage() {
               provider.certificate_path,
               provider.certificate_key_path,
             ]}
+            identity={provider.jwt_path}
           />
 
           <Section
@@ -238,7 +244,8 @@ function ProviderConfig({
   /** The auth mode (Cicada) is only known from an admin's
    * (unredacted) record. */
   isAdmin: boolean;
-  /** Only a super admin sets the credential file paths. */
+  /** Only a super admin sets the credential file paths (and the
+   * workload identity token file path). */
   superAdmin: boolean;
   onSave: () => Promise<unknown>;
 }) {
@@ -248,20 +255,29 @@ function ProviderConfig({
   const vault = kind === Types.KeyProviderKind.Vault;
   const module = KIND_MODULES[kind];
   const auth = module.auth;
-  const storedMode = authModeOf(provider.credential_id);
+  const storedMode = credentialModeOf(provider.credential_id);
   const mode = update.auth_mode ?? storedMode;
-  // The credential inputs follow the draft auth mode (Cicada).
-  const labels = labelsFor(module, auth ? mode : undefined);
+  // An OVH KMS service account (its client id, draft or stored): the
+  // credential is then its client secret, and no certificate goes
+  // with it.
+  const clientId = ovh
+    ? (update.credential_id ?? provider.credential_id)?.trim()
+    : undefined;
   const original: ProviderConfig = {
     ...provider,
     auth_endpoint: provider.auth_endpoint ?? "",
     credential_id: provider.credential_id ?? "",
     namespace: provider.namespace ?? "",
     kv_mount: provider.kv_mount ?? "",
-    approle_mount: provider.approle_mount ?? "",
+    auth_mount: provider.auth_mount ?? "",
+    role: provider.role ?? "",
     token_path: provider.token_path ?? "",
     certificate_path: provider.certificate_path ?? "",
     certificate_key_path: provider.certificate_key_path ?? "",
+    federation_idp: provider.federation_idp ?? "",
+    federation_protocol: provider.federation_protocol ?? "",
+    project_id: provider.project_id ?? "",
+    jwt_path: provider.jwt_path ?? "",
     credential: "",
     certificate: "",
     certificate_key: "",
@@ -271,12 +287,48 @@ function ProviderConfig({
   // An endpoint (or Cicada credential id) change needs the
   // credential again: the notice says so (and which stored file
   // paths new ones leave behind), and resending the stored file
-  // paths counts as files below.
-  const plan = planKeyProviderSave(provider, update);
+  // paths (or the identity token file path) counts as files below.
+  const plan = planKeyProviderSave(provider, update, superAdmin);
   const { reentry } = plan;
   const resend = reentry.required && !!update.resend_credential_files;
+  // The inline, file and identity inputs are exclusive: typing
+  // into one side greys the others out.
+  const inline = !!(
+    update.credential ||
+    update.certificate ||
+    update.certificate_key
+  );
+  const storedFiles = !!(
+    provider.token_path ||
+    provider.certificate_path ||
+    provider.certificate_key_path
+  );
+  const files = !!(
+    update.token_path ||
+    update.certificate_path ||
+    update.certificate_key_path ||
+    (resend && storedFiles)
+  );
+  const identity = planIdentity({
+    stored: provider.jwt_path,
+    draft: update.jwt_path,
+    credentialSent: inline || files,
+    resend,
+    superAdmin,
+  });
+  const identityEntered =
+    !!update.jwt_path?.trim() || (resend && !!provider.jwt_path);
+  // The credential inputs follow the draft auth mode (Cicada; neutral
+  // while on the workload identity), or the OVH KMS service account.
+  const labels = ovh
+    ? ovhKmsLabels(clientId)
+    : labelsFor(module, auth ? mode : undefined, identity.on);
   const httpWarning = auth
-    ? httpEndpointWarning(update.endpoint ?? provider.endpoint, mode, "key")
+    ? httpEndpointWarning(
+        update.endpoint ?? provider.endpoint,
+        identity.on ? "Identity" : mode,
+        "key",
+      )
     : kmsHttpWarning(
         update.endpoint ?? provider.endpoint,
         update.auth_endpoint ?? provider.auth_endpoint,
@@ -285,19 +337,6 @@ function ProviderConfig({
     auth && update.credential
       ? cicadaCredentialError(update.credential, mode)
       : null;
-  // The inline and file credential inputs are exclusive: typing
-  // into one side greys the other out.
-  const inline = !!(
-    update.credential ||
-    update.certificate ||
-    update.certificate_key
-  );
-  const files = !!(
-    update.token_path ||
-    update.certificate_path ||
-    update.certificate_key_path ||
-    resend
-  );
   /** A credential input's description, with why it is disabled. */
   const withLock = (description: string) =>
     locked ? `${description} ${locked}` : description;
@@ -316,11 +355,18 @@ function ProviderConfig({
         autosize
         minRows={2}
         maxRows={6}
-        disabled={disabled || files || !!locked}
+        disabled={disabled || files || identityEntered || !!locked}
         w={{ base: "100%", sm: 400 }}
       />
     </ConfigItem>
   );
+  // The certificate inputs make no sense next to a service account.
+  const certificateHidden = !ovh || !!clientId;
+  const credentialDescription = ovh
+    ? "The credential is write-only: it is never returned by the API. Store a bearer token (or a service account's client secret) and / or an mTLS certificate encrypted on the database, or point the provider at files on the Core host. Setting one side clears the other."
+    : module.identity
+      ? "The credential is write-only: it is never returned by the API. Set a new one to store it encrypted on the database, point the provider at a file on the Core host, or switch it to a workload identity (a token file the platform issues: nothing is stored). Setting one clears the others."
+      : "The credential is write-only: it is never returned by the API. Set a new one to store it encrypted on the database, or point the provider at a file on the Core host. Setting one clears the other.";
   return (
     <Config
       title="Config"
@@ -338,9 +384,14 @@ function ProviderConfig({
             fields: providerConnectionFields<ProviderConfig>({
               labels,
               httpWarning,
-              authEndpoint: barbican,
+              authEndpoint: barbican
+                ? KEYSTONE_AUTH_ENDPOINT
+                : ovh && clientId
+                  ? OVH_TOKEN_ENDPOINT
+                  : false,
               auth,
               mode,
+              identity: identity.on,
               isAdmin,
               vault: vault
                 ? {
@@ -354,9 +405,7 @@ function ProviderConfig({
           },
           {
             label: "Credential",
-            description: ovh
-              ? "The credential is write-only: it is never returned by the API. Store a bearer token and / or an mTLS certificate encrypted on the database, or point the provider at files on the Core host. Setting one side clears the other."
-              : "The credential is write-only: it is never returned by the API. Set a new one to store it encrypted on the database, or point the provider at a file on the Core host. Setting one clears the other.",
+            description: credentialDescription,
             fields: {
               ...credentialFields<ProviderConfig>({
                 provider,
@@ -367,22 +416,20 @@ function ProviderConfig({
                 superAdmin,
                 notice: {
                   credential: ovh
-                    ? "bearer token and / or certificate"
+                    ? clientId
+                      ? "client secret"
+                      : "bearer token and / or certificate"
                     : labels.credential,
-                  storedFiles:
-                    !provider.credential_set &&
-                    !!(
-                      provider.token_path ||
-                      provider.certificate_path ||
-                      provider.certificate_key_path
-                    ),
+                  storedFiles: !provider.credential_set && storedFiles,
+                  identity: !!provider.jwt_path,
                   resendDisabled:
                     disabled ||
                     inline ||
                     !!(
                       update.token_path ||
                       update.certificate_path ||
-                      update.certificate_key_path
+                      update.certificate_key_path ||
+                      update.jwt_path?.trim()
                     ),
                   hint: plan.missingPaths ? plan.error : undefined,
                   note:
@@ -393,7 +440,7 @@ function ProviderConfig({
                 key: {
                   shown: inline || provider.credential_set,
                   inline,
-                  disabled: disabled || files,
+                  disabled: disabled || files || identityEntered,
                   descriptions: {
                     new: "The bootstrap key the new credential is encrypted under, any kind (an External key chains this provider behind its provider; one whose chain leads back here is refused). Empty: the provider's current key.",
                     stored:
@@ -402,25 +449,34 @@ function ProviderConfig({
                 },
                 credential: {
                   description: withLock(
-                    "Stored encrypted under the bootstrap key selected above. Leave empty to keep the current credential.",
+                    provider.jwt_path
+                      ? "Stored encrypted under the bootstrap key selected above, replacing the workload identity. Leave empty to keep the identity."
+                      : "Stored encrypted under the bootstrap key selected above. Leave empty to keep the current credential.",
                   ),
-                  disabled: disabled || files || !!locked,
+                  disabled: disabled || files || identityEntered || !!locked,
                   error: credentialError,
                 },
-                tokenPathDisabled: inline || !superAdmin || resend,
+                tokenPathDisabled:
+                  inline || identityEntered || !superAdmin || resend,
               }),
+              // With a service account the certificate inputs give
+              // way to a note.
               certificate: (_, set) =>
-                ovh
-                  ? pem(
-                      "certificate",
-                      set,
-                      "New mTLS Certificate (PEM)",
-                      "Stored alongside (or instead of) the bearer token. May include the private key; a partial update keeps the other stored part.",
-                      "-----BEGIN CERTIFICATE-----",
-                    )
-                  : null,
+                !ovh ? null : certificateHidden ? (
+                  <Text size="sm" c="dimmed">
+                    {OVH_CERTIFICATE_HIDDEN}
+                  </Text>
+                ) : (
+                  pem(
+                    "certificate",
+                    set,
+                    "New mTLS Certificate (PEM)",
+                    "Stored alongside (or instead of) the bearer token. May include the private key; a partial update keeps the other stored part.",
+                    "-----BEGIN CERTIFICATE-----",
+                  )
+                ),
               certificate_key: (_, set) =>
-                ovh
+                ovh && !certificateHidden
                   ? pem(
                       "certificate_key",
                       set,
@@ -437,7 +493,7 @@ function ProviderConfig({
                   superAdmin,
                 ),
                 type: "string",
-                hidden: !ovh,
+                hidden: certificateHidden,
                 disabled: inline || !superAdmin || resend,
               },
               certificate_key_path: {
@@ -449,9 +505,20 @@ function ProviderConfig({
                   superAdmin,
                 ),
                 type: "string",
-                hidden: !ovh,
+                hidden: certificateHidden,
                 disabled: inline || !superAdmin || resend,
               },
+              ...(module.identity
+                ? identityFields<ProviderConfig>({
+                    identity: module.identity,
+                    on: identity.on,
+                    stored: provider.jwt_path,
+                    superAdmin,
+                    disabled: disabled || inline || files,
+                    locked,
+                    error: identity.error,
+                  })
+                : {}),
             },
           },
         ],

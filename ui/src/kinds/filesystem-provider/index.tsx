@@ -10,12 +10,13 @@ import {
   type AuthMode,
   type CredentialSource,
   type KindAuthModes,
+  type KindIdentity,
   type ProviderKindLabels,
 } from "@/lib/kind-modules";
 
 /** Where a filesystem provider's credential lives: none at all (a
- * git host's public repositories), encrypted on the database, or a
- * file on the Core host. */
+ * git host's public repositories), encrypted on the database, a
+ * file on the Core host, or none with a workload identity (Cicada). */
 export type FsCredentialSource = "None" | CredentialSource;
 
 export const FS_CREDENTIAL_SOURCE_DESCRIPTIONS: Record<
@@ -41,6 +42,9 @@ export type CreateFilesystemProviderValues = {
   credential: string;
   encryption_key: string;
   token_path: string;
+  /** The workload identity token file path (`Identity` source,
+   * Cicada only). */
+  jwt_path: string;
 };
 
 /** The inputs of a filesystem's source on a provider of the kind:
@@ -65,8 +69,11 @@ export interface FilesystemProviderKindModule {
   /** The kind's auth modes (Cicada): an Auth select follows the
    * endpoint, and the credential labels follow the mode. */
   auth?: KindAuthModes;
+  /** The kind's workload identity (Cicada): the `Identity` credential
+   * source is offered. */
+  identity?: KindIdentity;
   /** The credential sources on offer (Git: "None" for public
-   * repositories). */
+   * repositories; Cicada: "Identity" for a workload identity). */
   credentialSources: FsCredentialSource[];
   /** What to enter again when an endpoint change needs the
    * credential (for the kinds without auth modes). */

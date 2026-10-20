@@ -816,7 +816,12 @@ pub(super) async fn metadata_read_suite() {
       cache_ttl_secs: 120,
       namespace: None,
       kv_mount: None,
-      approle_mount: None,
+      auth_mount: None,
+      role: None,
+      federation_idp: None,
+      federation_protocol: None,
+      project_id: None,
+      jwt_path: None,
     },
   )
   .await
@@ -839,7 +844,12 @@ pub(super) async fn metadata_read_suite() {
     credential: None,
     namespace: None,
     kv_mount: None,
-    approle_mount: None,
+    auth_mount: None,
+    role: None,
+    federation_idp: None,
+    federation_protocol: None,
+    project_id: None,
+    jwt_path: None,
   };
   kp_query.kms_id = Some(String::from("meta-kms-uuid"));
   let kp = query::key_provider::create_key_provider(kp_query)
@@ -878,6 +888,7 @@ pub(super) async fn metadata_read_suite() {
       token_path: Some(String::from("/run/secrets/git-token")),
       encryption_key: None,
       credential: None,
+      jwt_path: None,
     },
   )
   .await

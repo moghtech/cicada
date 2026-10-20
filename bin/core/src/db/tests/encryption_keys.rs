@@ -27,7 +27,12 @@ pub(super) async fn encryption_keys_suite()
       credential: None,
       namespace: None,
       kv_mount: None,
-      approle_mount: None,
+      auth_mount: None,
+      role: None,
+      federation_idp: None,
+      federation_protocol: None,
+      project_id: None,
+      jwt_path: None,
     }
   }
   fn key_query(
@@ -437,7 +442,12 @@ pub(super) async fn default_encryption_key_suite(
         credential: bootstrap.map(|_| encrypted_data("app-chain")),
         namespace: None,
         kv_mount: None,
-        approle_mount: None,
+        auth_mount: None,
+        role: None,
+        federation_idp: None,
+        federation_protocol: None,
+        project_id: None,
+        jwt_path: None,
       }
     };
     let external_query =
@@ -910,7 +920,12 @@ pub(super) async fn filesystem_key_rotation_suite(
         credential: None,
         namespace: None,
         kv_mount: None,
-        approle_mount: None,
+        auth_mount: None,
+        role: None,
+        federation_idp: None,
+        federation_protocol: None,
+        project_id: None,
+        jwt_path: None,
       })
       .await
       .unwrap();
@@ -1556,10 +1571,12 @@ pub(super) async fn encryption_key_delete_suite() {
   let err = update(&other_file).resolve(&admin).await.unwrap_err();
   assert_eq!(err.status, StatusCode::FORBIDDEN, "{:#}", err.error);
   update(&key_file).resolve(&admin).await.unwrap();
+  // A super admin may point the key elsewhere, but not at another
+  // key's file: no two keys share one (409).
   let err =
     update(&other_file).resolve(&super_admin).await.unwrap_err();
-  assert_eq!(err.status, StatusCode::BAD_REQUEST);
-  // ...as is a path with no file at all.
+  assert_eq!(err.status, StatusCode::CONFLICT, "{:#}", err.error);
+  // A path with no file at all is refused too (400).
   let err = update(&missing).resolve(&super_admin).await.unwrap_err();
   assert_eq!(err.status, StatusCode::BAD_REQUEST);
   assert_eq!(
@@ -1717,7 +1734,12 @@ async fn archived_references(admin: &crate::api::write::WriteArgs) {
       cache_ttl_secs: 120,
       namespace: None,
       kv_mount: None,
-      approle_mount: None,
+      auth_mount: None,
+      role: None,
+      federation_idp: None,
+      federation_protocol: None,
+      project_id: None,
+      jwt_path: None,
     })
     .await
     .unwrap();
@@ -1732,6 +1754,7 @@ async fn archived_references(admin: &crate::api::write::WriteArgs) {
       token_path: None,
       encryption_key: key_uuid,
       credential: Some(encrypted_data("ar-fp")),
+      jwt_path: None,
     },
   )
   .await
@@ -1752,7 +1775,12 @@ async fn archived_references(admin: &crate::api::write::WriteArgs) {
       credential: Some(encrypted_data("ar-kp")),
       namespace: None,
       kv_mount: None,
-      approle_mount: None,
+      auth_mount: None,
+      role: None,
+      federation_idp: None,
+      federation_protocol: None,
+      project_id: None,
+      jwt_path: None,
     })
     .await
     .unwrap();
@@ -2056,7 +2084,12 @@ pub(super) async fn vault_key_create_suite() {
       credential: None,
       namespace: None,
       kv_mount: None,
-      approle_mount: None,
+      auth_mount: None,
+      role: None,
+      federation_idp: None,
+      federation_protocol: None,
+      project_id: None,
+      jwt_path: None,
     })
     .await
     .unwrap();
@@ -2320,7 +2353,12 @@ pub(super) async fn plain_names_suite() {
       certificate_key_path: None,
       namespace: None,
       kv_mount: None,
-      approle_mount: None,
+      auth_mount: None,
+      role: None,
+      federation_idp: None,
+      federation_protocol: None,
+      project_id: None,
+      jwt_path: None,
     }
     .resolve(&admin)
     .await,
@@ -2339,7 +2377,12 @@ pub(super) async fn plain_names_suite() {
       cache_ttl_secs: None,
       namespace: None,
       kv_mount: None,
-      approle_mount: None,
+      auth_mount: None,
+      role: None,
+      federation_idp: None,
+      federation_protocol: None,
+      project_id: None,
+      jwt_path: None,
     }
     .resolve(&admin)
     .await,
@@ -2355,6 +2398,7 @@ pub(super) async fn plain_names_suite() {
       credential: None,
       encryption_key: None,
       token_path: None,
+      jwt_path: None,
     }
     .resolve(&admin)
     .await,

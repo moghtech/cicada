@@ -10,7 +10,9 @@ import {
   type VaultSettingField,
 } from "@/lib/vault";
 import {
+  type AnyCredentialSource,
   type KindAuthModes,
+  type KindIdentity,
   type ProviderKindLabels,
 } from "@/lib/kind-modules";
 import { type ReactNode } from "react";
@@ -30,9 +32,12 @@ type ConnectionValues = {
   credential_id: string;
 };
 
-/** A connection's create form inputs. */
+/** A connection's create form inputs. The credential source decides
+ * which apply: a workload identity (`Identity`) takes no credential
+ * id (Core refuses one next to it). */
 type ConnectionFields = <V extends ConnectionValues>(props: {
   form: UseFormReturnType<V>;
+  credentialSource?: AnyCredentialSource;
 }) => ReactNode;
 
 /** The create form values a Vault connection fills, in both forms:
@@ -48,7 +53,7 @@ export const VAULT_LABELS: ProviderKindLabels = {
     label: "AppRole Role ID",
     placeholder: "Log in via AppRole instead of a static token",
     description:
-      "Optional. When set, the credential is the AppRole secret id and the provider logs in through the AppRole mount (auth/approle unless set below). Empty: a static token.",
+      "Optional. When set, the credential is the AppRole secret id and the provider logs in through the auth mount (auth/approle unless set below). Empty: a static token. Not with a workload identity.",
   },
   credential: "Token / Secret ID",
   credentialPlaceholder: "Vault token (or AppRole secret id)",
@@ -68,7 +73,7 @@ export const VAULT_SETTING_INPUTS: Record<
     label: "Vault Namespace",
     placeholder: "admin, or admin/team-a",
     description:
-      "The Vault namespace the provider works in (Vault Enterprise, HCP Vault Dedicated's admin), sent with every request, the AppRole login included. Empty: the root namespace.",
+      "The Vault namespace the provider works in (Vault Enterprise, HCP Vault Dedicated's admin), sent with every request, the login included. Empty: the root namespace.",
   },
   kv_mount: {
     label: "KV Mount",
@@ -76,11 +81,11 @@ export const VAULT_SETTING_INPUTS: Record<
     description:
       "Where the KV v2 secrets engine is mounted, for a mount at a nested path: every KV path on the provider is then the location under it. Empty: the first segment of a KV path names the mount.",
   },
-  approle_mount: {
-    label: "AppRole Mount",
-    placeholder: "auth/approle",
+  auth_mount: {
+    label: "Auth Mount",
+    placeholder: "auth/approle, or auth/kubernetes",
     description:
-      "Where the AppRole auth method is mounted (auth/ included), for AppRole logins: the provider logs in at {mount}/login. Empty: auth/approle.",
+      "Where the auth method is mounted (auth/ included): the provider logs in at {mount}/login, through AppRole with a role id, or with its workload identity token (the JWT login). Empty: auth/approle for AppRole, auth/kubernetes for a workload identity.",
   },
 };
 
@@ -91,8 +96,24 @@ export const VAULT_CONNECTION_VALIDATORS = {
       : "Vault address is required for Vault providers",
   namespace: (value: string) => vaultSettingError("namespace", value ?? ""),
   kv_mount: (value: string) => vaultSettingError("kv_mount", value ?? ""),
-  approle_mount: (value: string) =>
-    vaultSettingError("approle_mount", value ?? ""),
+  auth_mount: (value: string) => vaultSettingError("auth_mount", value ?? ""),
+};
+
+/** A Vault provider's workload identity: the JWT login at the auth
+ * mount, as a role. */
+export const VAULT_IDENTITY: KindIdentity = {
+  description:
+    "Core logs in with the token at the auth mount (auth/kubernetes unless set above) as the role below, and renews the login as the token rotates.",
+  fields: [
+    {
+      field: "role",
+      label: "Role",
+      placeholder: "cicada",
+      description:
+        "The role of the JWT login: which Vault policies the token gets, and which token claims it must carry.",
+      required: true,
+    },
+  ],
 };
 
 /** Core's refusal of a Vault KV location which could leave its
@@ -115,12 +136,15 @@ export function vaultLocationError(location: string): string | null {
   return validVaultPath(trimmed) ? null : VAULT_LOCATION_ERROR;
 }
 
-/** The Vault address, the AppRole role id (a static token without),
- * and the provider's Vault settings, each optional. */
+/** The Vault address, the AppRole role id (a static token without;
+ * none with a workload identity), and the provider's Vault settings,
+ * each optional. */
 export const VaultConnectionFields = <V extends VaultConnectionValues>({
   form,
+  credentialSource,
 }: {
   form: UseFormReturnType<V>;
+  credentialSource?: AnyCredentialSource;
 }) => (
   <>
     <TextInput
@@ -130,12 +154,14 @@ export const VaultConnectionFields = <V extends VaultConnectionValues>({
       placeholder={VAULT_LABELS.endpointPlaceholder}
       key={form.key("endpoint")}
     />
-    <TextInput
-      {...form.getInputProps("credential_id")}
-      label="AppRole Role ID (Optional)"
-      placeholder={VAULT_LABELS.credentialId?.placeholder}
-      key={form.key("credential_id")}
-    />
+    {credentialSource !== "Identity" && (
+      <TextInput
+        {...form.getInputProps("credential_id")}
+        label="AppRole Role ID (Optional)"
+        placeholder={VAULT_LABELS.credentialId?.placeholder}
+        key={form.key("credential_id")}
+      />
+    )}
     {VAULT_SETTING_FIELDS.map((field) => (
       <TextInput
         {...form.getInputProps(field)}
@@ -155,7 +181,8 @@ export const BARBICAN_LABELS: ProviderKindLabels = {
   credentialId: {
     label: "Application Credential ID",
     placeholder: "The Keystone application credential id (UUID)",
-    description: "Required for Barbican providers.",
+    description:
+      "Required for Barbican providers holding a credential. Not with a workload identity.",
   },
   credential: "Application Credential Secret",
   credentialPlaceholder: "The Keystone application credential secret",
@@ -173,15 +200,73 @@ export const BARBICAN_CONNECTION_VALIDATORS = {
     auth_endpoint?.trim()
       ? endpointUserinfoError(auth_endpoint)
       : "Keystone auth endpoint is required for Barbican providers",
-  credential_id: (credential_id: string) =>
-    credential_id?.trim()
+  // A workload identity takes no application credential.
+  credential_id: (
+    credential_id: string,
+    values?: { credential_source?: AnyCredentialSource },
+  ) =>
+    credential_id?.trim() || values?.credential_source === "Identity"
       ? null
       : "Application credential ID is required for Barbican providers",
 };
 
+/** A Barbican provider's workload identity: Keystone's federated
+ * login, under an identity provider and protocol, scoped to a
+ * project. */
+export const BARBICAN_IDENTITY: KindIdentity = {
+  description:
+    "Core presents the token to Keystone's federated login (OS-FEDERATION) under the identity provider and protocol below, and scopes the Keystone token it gets to the project.",
+  fields: [
+    {
+      field: "federation_idp",
+      label: "Federation Identity Provider",
+      placeholder: "The Keystone identity provider id",
+      description:
+        "The identity provider registered on Keystone which the platform's tokens are presented under.",
+      required: true,
+    },
+    {
+      field: "federation_protocol",
+      label: "Federation Protocol",
+      placeholder: "openid",
+      description: "The federation protocol id. Empty: openid.",
+      required: false,
+    },
+    {
+      field: "project_id",
+      label: "Project ID",
+      placeholder: "The project (UUID) the token is scoped to",
+      description:
+        "The Keystone project the Key Manager secrets live in: the login's token is scoped to it.",
+      required: true,
+    },
+  ],
+};
+
+/** The auth endpoint input of a kind authenticating at a separate
+ * endpoint, on the provider pages: a Barbican provider's Keystone
+ * endpoint, an OvhKms provider's OAuth2 token endpoint (with a
+ * service account client id). */
+export interface AuthEndpointInput {
+  label: string;
+  placeholder: string;
+  description: string;
+}
+
+export const KEYSTONE_AUTH_ENDPOINT: AuthEndpointInput = {
+  label: "Keystone Auth Endpoint",
+  placeholder: "https://keystone.example.com:5000",
+  description:
+    "The Keystone identity endpoint the application credential, or the workload identity token, authenticates against.",
+};
+
 /** The Key Manager endpoint, the Keystone endpoint the application
- * credential authenticates against, and the credential's id. */
-export const BarbicanConnectionFields: ConnectionFields = ({ form }) => (
+ * credential authenticates against, and the credential's id (none
+ * with a workload identity). */
+export const BarbicanConnectionFields: ConnectionFields = ({
+  form,
+  credentialSource,
+}) => (
   <>
     <TextInput
       {...form.getInputProps("endpoint")}
@@ -193,17 +278,19 @@ export const BarbicanConnectionFields: ConnectionFields = ({ form }) => (
     <TextInput
       {...form.getInputProps("auth_endpoint")}
       withAsterisk
-      label="Keystone Auth Endpoint"
-      placeholder="https://keystone.example.com:5000"
+      label={KEYSTONE_AUTH_ENDPOINT.label}
+      placeholder={KEYSTONE_AUTH_ENDPOINT.placeholder}
       key={form.key("auth_endpoint")}
     />
-    <TextInput
-      {...form.getInputProps("credential_id")}
-      withAsterisk
-      label={BARBICAN_LABELS.credentialId?.label}
-      placeholder={BARBICAN_LABELS.credentialId?.placeholder}
-      key={form.key("credential_id")}
-    />
+    {credentialSource !== "Identity" && (
+      <TextInput
+        {...form.getInputProps("credential_id")}
+        withAsterisk
+        label={BARBICAN_LABELS.credentialId?.label}
+        placeholder={BARBICAN_LABELS.credentialId?.placeholder}
+        key={form.key("credential_id")}
+      />
+    )}
   </>
 );
 
@@ -248,5 +335,20 @@ export const CICADA_AUTH: KindAuthModes = {
       tokenPathPlaceholder: "/etc/cicada/remote.key",
     },
   },
+  identityLabels: {
+    credential: "Credential",
+    credentialPlaceholder: "API secret, or a signing key's private key",
+    tokenPath: "Credential File Path",
+    tokenPathPlaceholder: "Path to the credential file on the Core host",
+  },
   credentialError: cicadaCredentialError,
+};
+
+/** The workload identity of the Cicada kind of every provider type:
+ * the token is exchanged at the remote Core, which names the
+ * workload user. Nothing else to configure here. */
+export const CICADA_IDENTITY: KindIdentity = {
+  description:
+    "Core exchanges the token at the remote Core's /auth/token for short-lived API tokens: a trusted issuer rule there names the workload user the provider acts as.",
+  fields: [],
 };

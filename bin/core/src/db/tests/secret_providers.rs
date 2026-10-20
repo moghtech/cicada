@@ -35,7 +35,12 @@ pub(super) async fn secret_providers_suite() {
       cache_ttl_secs: 120,
       namespace: None,
       kv_mount: None,
-      approle_mount: None,
+      auth_mount: None,
+      role: None,
+      federation_idp: None,
+      federation_protocol: None,
+      project_id: None,
+      jwt_path: None,
     }
   }
   fn mapping_query(
@@ -88,7 +93,12 @@ pub(super) async fn secret_providers_suite() {
       cache_ttl_secs: 60,
       namespace: None,
       kv_mount: None,
-      approle_mount: None,
+      auth_mount: None,
+      role: None,
+      federation_idp: None,
+      federation_protocol: None,
+      project_id: None,
+      jwt_path: None,
     })
     .await
     .unwrap();
@@ -369,13 +379,21 @@ pub(super) async fn secret_providers_suite() {
       cache_ttl_secs: Some(300),
       namespace: None,
       kv_mount: None,
-      approle_mount: None,
+      auth_mount: None,
+      role: None,
+      federation_idp: None,
+      federation_protocol: None,
+      project_id: None,
+      jwt_path: None,
     },
     sp::UpdateCredential::Inline(
       key.id.clone(),
       encrypted_data("sp"),
     ),
-    false,
+    sp::ClearFields {
+      credential_id: false,
+      jwt_path: false,
+    },
     |_| Ok(()),
   )
   .await
@@ -413,10 +431,18 @@ pub(super) async fn secret_providers_suite() {
       cache_ttl_secs: None,
       namespace: None,
       kv_mount: None,
-      approle_mount: None,
+      auth_mount: None,
+      role: None,
+      federation_idp: None,
+      federation_protocol: None,
+      project_id: None,
+      jwt_path: None,
     },
     sp::UpdateCredential::File,
-    false,
+    sp::ClearFields {
+      credential_id: false,
+      jwt_path: false,
+    },
     |_| Ok(()),
   )
   .await
@@ -444,10 +470,18 @@ pub(super) async fn secret_providers_suite() {
       cache_ttl_secs: None,
       namespace: None,
       kv_mount: None,
-      approle_mount: None,
+      auth_mount: None,
+      role: None,
+      federation_idp: None,
+      federation_protocol: None,
+      project_id: None,
+      jwt_path: None,
     },
     sp::UpdateCredential::Keep,
-    false,
+    sp::ClearFields {
+      credential_id: false,
+      jwt_path: false,
+    },
     |_| Ok(()),
   )
   .await
@@ -469,10 +503,18 @@ pub(super) async fn secret_providers_suite() {
       cache_ttl_secs: None,
       namespace: None,
       kv_mount: None,
-      approle_mount: None,
+      auth_mount: None,
+      role: None,
+      federation_idp: None,
+      federation_protocol: None,
+      project_id: None,
+      jwt_path: None,
     },
     sp::UpdateCredential::Keep,
-    false,
+    sp::ClearFields {
+      credential_id: false,
+      jwt_path: false,
+    },
     |_| Ok(()),
   )
   .await
@@ -491,10 +533,18 @@ pub(super) async fn secret_providers_suite() {
       cache_ttl_secs: None,
       namespace: None,
       kv_mount: None,
-      approle_mount: None,
+      auth_mount: None,
+      role: None,
+      federation_idp: None,
+      federation_protocol: None,
+      project_id: None,
+      jwt_path: None,
     },
     sp::UpdateCredential::Keep,
-    true,
+    sp::ClearFields {
+      credential_id: true,
+      jwt_path: false,
+    },
     |_| Ok(()),
   )
   .await
@@ -617,7 +667,12 @@ pub(super) async fn secret_providers_suite() {
       cache_ttl_secs: 120,
       namespace: None,
       kv_mount: None,
-      approle_mount: None,
+      auth_mount: None,
+      role: None,
+      federation_idp: None,
+      federation_protocol: None,
+      project_id: None,
+      jwt_path: None,
     })
     .await
     .unwrap();
@@ -695,7 +750,12 @@ pub(super) async fn secret_providers_suite() {
     cache_ttl_secs: None,
     namespace: None,
     kv_mount: None,
-    approle_mount: None,
+    auth_mount: None,
+    role: None,
+    federation_idp: None,
+    federation_protocol: None,
+    project_id: None,
+    jwt_path: None,
   }
   .resolve(&args)
   .await
@@ -721,7 +781,12 @@ pub(super) async fn secret_providers_suite() {
     cache_ttl_secs: None,
     namespace: None,
     kv_mount: None,
-    approle_mount: None,
+    auth_mount: None,
+    role: None,
+    federation_idp: None,
+    federation_protocol: None,
+    project_id: None,
+    jwt_path: None,
   }
   .resolve(&args)
   .await
@@ -753,7 +818,12 @@ pub(super) async fn secret_providers_suite() {
     cache_ttl_secs: None,
     namespace: None,
     kv_mount: None,
-    approle_mount: None,
+    auth_mount: None,
+    role: None,
+    federation_idp: None,
+    federation_protocol: None,
+    project_id: None,
+    jwt_path: None,
   }
   .resolve(&args)
   .await
@@ -789,7 +859,12 @@ pub(super) async fn secret_providers_suite() {
       cache_ttl_secs: None,
       namespace: None,
       kv_mount: None,
-      approle_mount: None,
+      auth_mount: None,
+      role: None,
+      federation_idp: None,
+      federation_protocol: None,
+      project_id: None,
+      jwt_path: None,
     }
   };
   let providers = sp::count_secret_providers().await.unwrap();

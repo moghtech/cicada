@@ -555,6 +555,12 @@ impl RemoteCicada {
     self
       .auth
       .get_or_try_init(|| async {
+        if let ProviderCredential::Jwt(jwt_path) = &self.credential {
+          // Read at each exchange, never parsed as a credential.
+          return Ok(Arc::new(CicadaAuth::Workload {
+            jwt_path: jwt_path.clone(),
+          }));
+        }
         let value = self.credential.value().await?;
         CicadaAuth::parse(self.credential_id.as_deref(), &value)
           .map(Arc::new)
@@ -634,14 +640,24 @@ impl RemoteCicada {
       check_backoffs(&key, &self.origin)?;
     }
     let response = match &*auth {
-      CicadaAuth::ApiKey { .. } => {
+      CicadaAuth::ApiKey { .. } | CicadaAuth::Workload { .. } => {
+        // An api token goes in its header, an exchanged Cicada
+        // token as the bearer.
+        let bearer = matches!(&*auth, CicadaAuth::Workload { .. });
+        fn as_auth(bearer: bool, token: &SecretString) -> Auth<'_> {
+          if bearer {
+            Auth::Bearer(token)
+          } else {
+            Auth::Token(token)
+          }
+        }
         let token = self.token(&auth, &key, hops).await?;
         let response = self
           .send(
             &method,
             path,
             body,
-            Auth::Token(&token),
+            as_auth(bearer, &token),
             hops,
             timeout,
           )
@@ -655,7 +671,7 @@ impl RemoteCicada {
               &method,
               path,
               body,
-              Auth::Token(&token),
+              as_auth(bearer, &token),
               hops,
               timeout,
             )
@@ -813,6 +829,12 @@ impl RemoteCicada {
         request = request
           .header("x-api-token", sensitive(token.expose_secret())?);
       }
+      Auth::Bearer(token) => {
+        request = request.header(
+          reqwest::header::AUTHORIZATION,
+          sensitive(&format!("Bearer {}", token.expose_secret()))?,
+        );
+      }
       Auth::Signed(keys) => {
         // Signed right before sending, over exactly the bytes sent,
         // for the host of the endpoint. The permit bounds the signed
@@ -903,9 +925,127 @@ impl RemoteCicada {
     TOKENS.drop_token(key, token.expose_secret()).await;
   }
 
+  /// Exchange the workload identity token for a Cicada token at
+  /// the remote's `/auth/token` (RFC 8693 token exchange): the only
+  /// request the token travels with. The remote's trusted issuer
+  /// rule for the token's issuer names the workload user; the
+  /// Cicada token lives as long as that rule says.
+  async fn exchange(
+    &self,
+    jwt_path: &str,
+    key: &AuthKey,
+    hops: u8,
+  ) -> anyhow::Result<CachedToken> {
+    #[derive(Deserialize)]
+    struct Exchanged {
+      access_token: String,
+      #[serde(default)]
+      expires_in: Option<u64>,
+    }
+    #[derive(Deserialize)]
+    struct Refusal {
+      #[serde(default)]
+      error: String,
+      #[serde(default)]
+      error_description: Option<String>,
+    }
+    let jwt = ProviderCredential::Jwt(jwt_path.to_string())
+      .value()
+      .await?;
+    let response = http_client()?
+      .post(format!("{}/auth/token", self.endpoint))
+      .header(HOPS_HEADER, hops.to_string())
+      .header(VIA_HEADER, outbound_via())
+      .form(&[
+        (
+          "grant_type",
+          "urn:ietf:params:oauth:grant-type:token-exchange",
+        ),
+        ("subject_token", jwt.expose_secret()),
+        (
+          "subject_token_type",
+          "urn:ietf:params:oauth:token-type:jwt",
+        ),
+      ])
+      .timeout(TIMEOUT)
+      .send()
+      .await
+      .map_err(transport_error)?;
+    let status = response.status();
+    if !status.is_success() {
+      if status.is_redirection() {
+        return Err(anyhow!(
+          "Token exchange | the remote answered a redirect \
+          ({status}): configure the final address of the remote \
+          Cicada Core as the endpoint"
+        ));
+      }
+      // An OAuth error answer names the reason; anything else is
+      // read as the remote's message.
+      let message =
+        match read_capped(response, TOKEN_CAP, transport_error).await
+        {
+          Ok(bytes) => {
+            match serde_json::from_slice::<Refusal>(&bytes) {
+              Ok(refusal) if !refusal.error.is_empty() => format!(
+                "{}{}",
+                refusal.error,
+                refusal
+                  .error_description
+                  .map(|description| format!(": {description}"))
+                  .unwrap_or_default()
+              ),
+              _ => truncate(
+                String::from_utf8_lossy(&bytes).trim().to_string(),
+                MAX_REMOTE_MESSAGE_BYTES,
+              ),
+            }
+          }
+          Err(e) => format!("{e:#}"),
+        };
+      return Err(match status {
+        StatusCode::UNAUTHORIZED
+        | StatusCode::FORBIDDEN
+        | StatusCode::BAD_REQUEST => {
+          set_auth_backoff(key, &message);
+          anyhow!(
+            "Token exchange | {status} | the remote Cicada Core \
+            refused the workload identity token (check that a \
+            trusted issuer rule there matches the token, that the \
+            workload user it names is enabled, and that this Core's \
+            egress IP is within its source IP whitelist) | {message}"
+          )
+        }
+        StatusCode::TOO_MANY_REQUESTS => {
+          set_endpoint_backoff(&self.origin, &message);
+          anyhow!("Token exchange | {status} | {message}")
+        }
+        StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED => {
+          anyhow!(
+            "Token exchange | {status} | not a Cicada Core, or one \
+            without trusted issuers (workload identity) support"
+          )
+        }
+        _ => anyhow!("Token exchange | {status} | {message}"),
+      });
+    }
+    let bytes =
+      read_capped(response, TOKEN_CAP, transport_error).await?;
+    let exchanged: Exchanged =
+      serde_json::from_slice(&bytes).map_err(json_error).context(
+        "Failed to parse the remote token exchange response",
+      )?;
+    let token = Zeroizing::new(exchanged.access_token);
+    Ok(CachedToken::leased(
+      SecretString::from(token.to_string()),
+      Duration::from_secs(exchanged.expires_in.unwrap_or(300)),
+    ))
+  }
+
   /// Exchange the api key for a token at the remote's
   /// `/write/CreateApiToken`: the only request the secret travels
-  /// with.
+  /// with. A workload identity is exchanged instead
+  /// ([RemoteCicada::exchange]).
   async fn mint(
     &self,
     auth: &CicadaAuth,
@@ -921,12 +1061,14 @@ impl RemoteCicada {
     struct Minted {
       token: String,
     }
-    let CicadaAuth::ApiKey {
-      key: api_key,
-      secret,
-    } = auth
-    else {
-      return Err(anyhow!("Not an api key credential"));
+    let (api_key, secret) = match auth {
+      CicadaAuth::ApiKey { key, secret } => (key, secret),
+      CicadaAuth::Workload { jwt_path } => {
+        return self.exchange(jwt_path, key, hops).await;
+      }
+      CicadaAuth::SigningKey { .. } => {
+        return Err(anyhow!("Not an api key credential"));
+      }
     };
     // A candidate's token serves one probe (and is revoked after
     // it): minted for the shortest ttl the remote allows.
@@ -1108,6 +1250,13 @@ impl RemoteCicada {
     let Some(token) = self.own_token.lock().await.take() else {
       return;
     };
+    // An exchanged Cicada token has no revoke: it expires with its
+    // rule's ttl.
+    if self.auth.get().is_some_and(|auth| {
+      matches!(**auth, CicadaAuth::Workload { .. })
+    }) {
+      return;
+    }
     let Ok(client) = http_client() else {
       return;
     };
@@ -1416,7 +1565,10 @@ impl RemoteCicada {
 }
 
 enum Auth<'a> {
+  /// A short-lived api token (`X-API-TOKEN`).
   Token(&'a SecretString),
+  /// An exchanged Cicada token, as the Authorization bearer.
+  Bearer(&'a SecretString),
   Signed(&'a mogh_pki::EncodedKeyPair),
 }
 

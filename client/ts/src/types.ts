@@ -593,7 +593,9 @@ export interface FilesystemProviderRecord {
 	 * credential then holds its secret (`S_…_S`), exchanged for
 	 * short-lived api tokens. Null on a Cicada provider = the
 	 * credential is the private key of a signing key of the remote
-	 * user, and every request is signed. Always null for Git.
+	 * user, and every request is signed, or (with `jwt_path`) the
+	 * workload identity token is exchanged at the remote. Always
+	 * null for Git.
 	 */
 	credential_id?: string;
 	/**
@@ -605,9 +607,9 @@ export interface FilesystemProviderRecord {
 	/**
 	 * Whether an inline credential is stored (encrypted) on the
 	 * database. The credential itself is write-only and never
-	 * returned. When false and `token_path` is also null, the
-	 * repository is accessed anonymously (Git only: Cicada
-	 * providers always hold a credential).
+	 * returned. When false and `token_path` and `jwt_path` are also
+	 * null, the repository is accessed anonymously (Git only: Cicada
+	 * providers always hold a credential or a workload identity).
 	 */
 	credential_set: boolean;
 	/**
@@ -620,11 +622,19 @@ export interface FilesystemProviderRecord {
 	 * Path to a file on the Core host containing the credential
 	 * (Git: the https token; Cicada: the api secret or the signing
 	 * key's private key), read on use so it can be rotated
-	 * externally. Null when an
-	 * inline credential is stored (or none is needed). Only a super
-	 * admin sets it.
+	 * externally. Null when an inline credential is stored (or none
+	 * is needed). Only a super admin sets it.
 	 */
 	token_path?: string;
+	/**
+	 * Cicada providers: the workload identity token file on the
+	 * Core host, a JWT the platform issues and rotates (a projected
+	 * Kubernetes service account token), read on use and exchanged
+	 * at the remote Core's `/auth/token`, where a trusted issuer
+	 * rule names the workload user. The provider then holds no
+	 * credential. Only a super admin sets it, like `token_path`.
+	 */
+	jwt_path?: string;
 	/**
 	 * When the provider's sourced filesystems last synced, as
 	 * ISO8601 timestamp. Drives the automatic sync schedule;
@@ -901,6 +911,11 @@ export interface KeyProviderRecord {
 	 * For Barbican providers:
 	 * The Keystone identity endpoint used to authenticate,
 	 * eg. `https://keystone.example.com:5000`.
+	 * For OvhKms providers (optional, with `credential_id`): the
+	 * OAuth2 token endpoint the service account logs in at. Null:
+	 * `https://www.ovh.com/auth/oauth2/token` (the EU region;
+	 * `https://ca.ovh.com/auth/oauth2/token` and
+	 * `https://us.ovhcloud.com/auth/oauth2/token` for the others).
 	 */
 	auth_endpoint?: string;
 	/**
@@ -914,11 +929,15 @@ export interface KeyProviderRecord {
 	 * For Vault providers (optional), the AppRole role id. The
 	 * provider then logs in through `auth/approle/login` and the
 	 * credential holds the secret id.
+	 * For OvhKms providers (optional), the OAuth2 client id of a
+	 * service account: the credential then holds its client secret,
+	 * exchanged at `auth_endpoint` for short-lived access tokens.
 	 * For Cicada providers (optional), the remote api key
 	 * (`K_…_K`); the credential then holds its secret (`S_…_S`),
 	 * exchanged for short-lived api tokens. When null, the
 	 * credential is the private key of a signing key of the remote
-	 * user, and every request is signed.
+	 * user, and every request is signed, or (with `jwt_path`) the
+	 * workload identity token is exchanged at the remote.
 	 */
 	credential_id?: string;
 	/**
@@ -938,18 +957,25 @@ export interface KeyProviderRecord {
 	 */
 	kv_mount?: string;
 	/**
-	 * For Vault providers (optional): the path the AppRole auth
-	 * method is mounted at, `auth/` included, used with
-	 * `credential_id` (AppRole auth): Core logs in at
-	 * `{approle_mount}/login`, eg. `auth/team-approle`. Null:
-	 * `auth/approle`.
+	 * For Vault providers (optional): the path the auth method is
+	 * mounted at, `auth/` included, of the AppRole login (with
+	 * `credential_id`) or the JWT login (with `jwt_path`): Core
+	 * logs in at `{auth_mount}/login`, eg. `auth/team-approle`.
+	 * Null: `auth/approle` for AppRole, `auth/kubernetes` for a
+	 * JWT.
 	 */
-	approle_mount?: string;
+	auth_mount?: string;
+	/**
+	 * For Vault providers with `jwt_path`: the role of the JWT
+	 * login.
+	 */
+	role?: string;
 	/**
 	 * Whether an inline credential is stored (encrypted) on the
 	 * database. The credential itself is write-only and never
 	 * returned. When false, the credential is read from the files
-	 * at `token_path` / `certificate_path` instead.
+	 * at `token_path` / `certificate_path` instead, or the provider
+	 * authenticates with its workload identity (`jwt_path`).
 	 */
 	credential_set: boolean;
 	/**
@@ -961,7 +987,8 @@ export interface KeyProviderRecord {
 	/**
 	 * For OvhKms providers, path to a file on the Core host
 	 * containing a bearer token (Personal Access Token or service
-	 * account access token).
+	 * account access token), or the service account's client secret
+	 * when `credential_id` is set.
 	 * For Barbican providers, path to a file on the Core host
 	 * containing the application credential secret.
 	 * For Vault providers, path to a file on the Core host
@@ -970,7 +997,8 @@ export interface KeyProviderRecord {
 	 * For Cicada providers, path to a file on the Core host
 	 * containing the api secret, or the signing key's private key
 	 * when `credential_id` is null.
-	 * Null when an inline credential is stored instead.
+	 * Null when an inline credential is stored instead, or the
+	 * provider authenticates with its workload identity.
 	 * The credential file paths (this, `certificate_path`,
 	 * `certificate_key_path`) are set only by a super admin.
 	 */
@@ -988,6 +1016,34 @@ export interface KeyProviderRecord {
 	 * key for the mTLS access certificate.
 	 */
 	certificate_key_path?: string;
+	/**
+	 * For Barbican providers with `jwt_path`: the identity provider
+	 * id of Keystone's federated login the token is presented
+	 * under (`/v3/OS-FEDERATION/identity_providers/{idp}`).
+	 */
+	federation_idp?: string;
+	/**
+	 * For Barbican providers with `jwt_path`: the federation
+	 * protocol id. Null: `openid`.
+	 */
+	federation_protocol?: string;
+	/**
+	 * For Barbican providers with `jwt_path`: the project (UUID)
+	 * the Keystone token is scoped to.
+	 */
+	project_id?: string;
+	/**
+	 * The workload identity token file on the Core host: a JWT the
+	 * platform issues and rotates, such as a projected Kubernetes
+	 * service account token, read on use. Vault providers log in
+	 * with it at `auth_mount` as `role`, Cicada providers exchange
+	 * it at the remote Core's `/auth/token` (a trusted issuer rule
+	 * there names the workload user), Barbican providers present it
+	 * to Keystone's federated login. The provider then holds no
+	 * credential: null when one is stored or read from files. Only
+	 * a super admin sets it, like the credential file paths.
+	 */
+	jwt_path?: string;
 	/**
 	 * When the key provider was archived (moved to the archive by
 	 * a delete), as ISO8601 timestamp. Null for active providers.
@@ -1455,18 +1511,17 @@ export interface SecretProviderRecord {
 	 */
 	auth_endpoint?: string;
 	/**
-	 * For Vault providers (optional):
-	 * The AppRole role id. When set, the provider logs in through
-	 * `auth/approle/login` instead of using a static token, and
-	 * the credential (inline, or the file at `token_path`) holds
-	 * the secret id.
-	 * For Barbican providers:
-	 * The Keystone application credential id (UUID).
-	 * For Cicada providers (optional):
-	 * The remote api key (`K_…_K`); the credential then holds its
-	 * secret (`S_…_S`), exchanged for short-lived api tokens. When
-	 * null, the credential is the private key of a signing key of
-	 * the remote user, and every request is signed.
+	 * For Barbican providers, the Keystone application credential
+	 * id (UUID).
+	 * For Vault providers (optional), the AppRole role id. The
+	 * provider then logs in through `auth/approle/login` and the
+	 * credential holds the secret id.
+	 * For Cicada providers (optional), the remote api key
+	 * (`K_…_K`); the credential then holds its secret (`S_…_S`),
+	 * exchanged for short-lived api tokens. When null, the
+	 * credential is the private key of a signing key of the remote
+	 * user, and every request is signed, or (with `jwt_path`) the
+	 * workload identity token is exchanged at the remote.
 	 */
 	credential_id?: string;
 	/**
@@ -1486,18 +1541,25 @@ export interface SecretProviderRecord {
 	 */
 	kv_mount?: string;
 	/**
-	 * For Vault providers (optional): the path the AppRole auth
-	 * method is mounted at, `auth/` included, used with
-	 * `credential_id` (AppRole auth): Core logs in at
-	 * `{approle_mount}/login`, eg. `auth/team-approle`. Null:
-	 * `auth/approle`.
+	 * For Vault providers (optional): the path the auth method is
+	 * mounted at, `auth/` included, of the AppRole login (with
+	 * `credential_id`) or the JWT login (with `jwt_path`): Core
+	 * logs in at `{auth_mount}/login`, eg. `auth/team-approle`.
+	 * Null: `auth/approle` for AppRole, `auth/kubernetes` for a
+	 * JWT.
 	 */
-	approle_mount?: string;
+	auth_mount?: string;
+	/**
+	 * For Vault providers with `jwt_path`: the role of the JWT
+	 * login.
+	 */
+	role?: string;
 	/**
 	 * Whether an inline credential is stored (encrypted) on the
 	 * database. The credential itself is write-only and never
 	 * returned. When false, the credential is read from the file
-	 * at `token_path` instead.
+	 * at `token_path` instead, or the provider authenticates with
+	 * its workload identity (`jwt_path`).
 	 */
 	credential_set: boolean;
 	/**
@@ -1514,10 +1576,39 @@ export interface SecretProviderRecord {
 	 * For Cicada providers, path to a file on the Core host
 	 * containing the api secret, or the signing key's private key
 	 * when `credential_id` is null.
-	 * Null when an inline credential is stored instead. Only a
+	 * Null when an inline credential is stored instead, or the
+	 * provider authenticates with its workload identity. Only a
 	 * super admin sets it.
 	 */
 	token_path?: string;
+	/**
+	 * For Barbican providers with `jwt_path`: the identity provider
+	 * id of Keystone's federated login the token is presented
+	 * under (`/v3/OS-FEDERATION/identity_providers/{idp}`).
+	 */
+	federation_idp?: string;
+	/**
+	 * For Barbican providers with `jwt_path`: the federation
+	 * protocol id. Null: `openid`.
+	 */
+	federation_protocol?: string;
+	/**
+	 * For Barbican providers with `jwt_path`: the project (UUID)
+	 * the Keystone token is scoped to.
+	 */
+	project_id?: string;
+	/**
+	 * The workload identity token file on the Core host: a JWT the
+	 * platform issues and rotates, such as a projected Kubernetes
+	 * service account token, read on use. Vault providers log in
+	 * with it at `auth_mount` as `role`, Cicada providers exchange
+	 * it at the remote Core's `/auth/token` (a trusted issuer rule
+	 * there names the workload user), Barbican providers present it
+	 * to Keystone's federated login. The provider then holds no
+	 * credential: null when one is stored or read from a file. Only
+	 * a super admin sets it, like `token_path`.
+	 */
+	jwt_path?: string;
 	/**
 	 * How long fetched values are served from the Core memory
 	 * cache before being fetched again, in seconds. At most
@@ -3890,6 +3981,18 @@ export interface CreateFilesystemProvider {
 	 * secret, database password or Disk key files.
 	 */
 	token_path?: string;
+	/**
+	 * Cicada kind only. Authenticate with a workload identity
+	 * instead of a credential: the path of a file on the Core host
+	 * holding a JWT the platform issues and rotates (a projected
+	 * Kubernetes service account token), read on use and exchanged
+	 * at the remote Core's `/auth/token`, where a trusted issuer
+	 * rule names the workload user. `credential_id` must be absent,
+	 * and `credential` / `token_path` cannot be combined with it.
+	 * Super admin only (403), like `token_path`: Core sends the
+	 * file's contents to the endpoint.
+	 */
+	jwt_path?: string;
 }
 
 /**
@@ -3928,9 +4031,12 @@ export interface CreateKeyProvider {
 	 */
 	endpoint: string;
 	/**
-	 * Barbican kind only (required). The Keystone identity endpoint
+	 * Barbican kind (required): the Keystone identity endpoint
 	 * used to authenticate, eg. `https://keystone.example.com:5000`.
-	 * No URL userinfo, like `endpoint`.
+	 * OvhKms kind (optional, with `credential_id`): the OAuth2 token
+	 * endpoint the service account logs in at, by default
+	 * `https://www.ovh.com/auth/oauth2/token` (the EU region).
+	 * No URL userinfo, like `endpoint`. 400 on other kinds.
 	 */
 	auth_endpoint?: string;
 	/**
@@ -3944,6 +4050,10 @@ export interface CreateKeyProvider {
 	 * For Vault kind (optional), the AppRole role id. The provider
 	 * then logs in through `auth/approle/login` and the credential
 	 * holds the secret id.
+	 * For OvhKms kind (optional), the OAuth2 client id of a service
+	 * account: the credential then holds its client secret, which
+	 * Core exchanges at `auth_endpoint` for short-lived access
+	 * tokens (a certificate cannot be combined with it).
 	 * For Cicada kind (optional), the remote api key (`K_…_K`),
 	 * selecting api key auth: the credential then holds its secret
 	 * (`S_…_S`), exchanged for short-lived api tokens. Omit it to
@@ -3959,7 +4069,7 @@ export interface CreateKeyProvider {
 	 * on HCP Vault Dedicated, or `admin/team-a`. Absent or empty:
 	 * the root namespace.
 	 * 
-	 * Like `kv_mount` and `approle_mount`: written without
+	 * Like `kv_mount` and `auth_mount`: written without
 	 * surrounding slashes or whitespace, each segment plain (no `.`,
 	 * `..` or empty segment, no `%`, `?`, `#`, `\` or control
 	 * characters; the namespace in printable ASCII), else 400.
@@ -3974,20 +4084,28 @@ export interface CreateKeyProvider {
 	 */
 	kv_mount?: string;
 	/**
-	 * Vault kind only (optional): the path the AppRole auth method
-	 * is mounted at, starting with `auth/` (400 otherwise), used with
-	 * `credential_id`: Core logs in at `{approle_mount}/login`, eg.
-	 * `auth/team-approle`. Absent or empty: `auth/approle`.
+	 * Vault kind only (optional): the path the auth method is
+	 * mounted at, starting with `auth/` (400 otherwise), of the
+	 * AppRole login (with `credential_id`) or the JWT login (with
+	 * `jwt_path`): Core logs in at `{auth_mount}/login`, eg.
+	 * `auth/team-approle`. Absent or empty: `auth/approle` for
+	 * AppRole, `auth/kubernetes` for a JWT.
 	 */
-	approle_mount?: string;
+	auth_mount?: string;
+	/**
+	 * Vault kind only, with `jwt_path` (required then, 400
+	 * otherwise): the role of the JWT login.
+	 */
+	role?: string;
 	/**
 	 * The provider credential, stored on the database encrypted
-	 * under `encryption_key`: for OvhKms, the bearer token; for
-	 * Barbican, the application credential secret; for Vault, the
-	 * token, or the AppRole secret id when `credential_id` is set;
-	 * for Cicada, the api secret or the signing key's private key.
-	 * Write-only: never returned by reads. Cannot be combined with
-	 * the credential file path fields.
+	 * under `encryption_key`: for OvhKms, the bearer token, or the
+	 * service account's client secret when `credential_id` is set;
+	 * for Barbican, the application credential secret; for Vault,
+	 * the token, or the AppRole secret id when `credential_id` is
+	 * set; for Cicada, the api secret or the signing key's private
+	 * key. Write-only: never returned by reads. Cannot be combined
+	 * with the credential file path fields, nor with `jwt_path`.
 	 */
 	credential?: string;
 	/**
@@ -4048,6 +4166,40 @@ export interface CreateKeyProvider {
 	 * Super admin only (403), like `token_path`.
 	 */
 	certificate_key_path?: string;
+	/**
+	 * Barbican kind only, with `jwt_path` (required then): the
+	 * identity provider id of Keystone's federated login.
+	 */
+	federation_idp?: string;
+	/**
+	 * Barbican kind only, with `jwt_path`: the federation protocol
+	 * id. Absent or empty: `openid`.
+	 */
+	federation_protocol?: string;
+	/**
+	 * Barbican kind only, with `jwt_path` (required then): the
+	 * project id the Keystone token is scoped to.
+	 */
+	project_id?: string;
+	/**
+	 * Authenticate with a workload identity instead of a
+	 * credential: the path of a file on the Core host holding a JWT
+	 * the platform issues and rotates (a projected Kubernetes
+	 * service account token, a SPIFFE JWT-SVID), read on use.
+	 * Vault kind: the provider logs in at `auth_mount`
+	 * (`auth/kubernetes` by default) as `role` (required). Cicada
+	 * kind: the token is exchanged at the remote Core's
+	 * `/auth/token`, where a trusted issuer rule names the workload
+	 * user (`credential_id` must be absent). Barbican kind: the
+	 * token is presented to Keystone's federated login
+	 * (`federation_idp` and `project_id` required, `credential_id`
+	 * absent). 400 on OvhKms. Cannot be combined with `credential`
+	 * / `certificate` or the credential file paths: the provider
+	 * holds no credential. Super admin only (403), like the
+	 * credential file paths: Core sends the file's contents to the
+	 * endpoint.
+	 */
+	jwt_path?: string;
 }
 
 /**
@@ -4464,7 +4616,7 @@ export interface CreateSecretProvider {
 	 * on HCP Vault Dedicated, or `admin/team-a`. Absent or empty:
 	 * the root namespace.
 	 * 
-	 * Like `kv_mount` and `approle_mount`: written without
+	 * Like `kv_mount` and `auth_mount`: written without
 	 * surrounding slashes or whitespace, each segment plain (no `.`,
 	 * `..` or empty segment, no `%`, `?`, `#`, `\` or control
 	 * characters; the namespace in printable ASCII), else 400.
@@ -4479,12 +4631,19 @@ export interface CreateSecretProvider {
 	 */
 	kv_mount?: string;
 	/**
-	 * Vault kind only (optional): the path the AppRole auth method
-	 * is mounted at, starting with `auth/` (400 otherwise), used with
-	 * `credential_id`: Core logs in at `{approle_mount}/login`, eg.
-	 * `auth/team-approle`. Absent or empty: `auth/approle`.
+	 * Vault kind only (optional): the path the auth method is
+	 * mounted at, starting with `auth/` (400 otherwise), of the
+	 * AppRole login (with `credential_id`) or the JWT login (with
+	 * `jwt_path`): Core logs in at `{auth_mount}/login`, eg.
+	 * `auth/team-approle`. Absent or empty: `auth/approle` for
+	 * AppRole, `auth/kubernetes` for a JWT.
 	 */
-	approle_mount?: string;
+	auth_mount?: string;
+	/**
+	 * Vault kind only, with `jwt_path` (required then, 400
+	 * otherwise): the role of the JWT login.
+	 */
+	role?: string;
 	/**
 	 * The provider credential, stored on the database encrypted
 	 * under `encryption_key`: the Vault token (or AppRole secret
@@ -4512,6 +4671,40 @@ export interface CreateSecretProvider {
 	 * JWT secret, database password or Disk key files.
 	 */
 	token_path?: string;
+	/**
+	 * Barbican kind only, with `jwt_path` (required then): the
+	 * identity provider id of Keystone's federated login.
+	 */
+	federation_idp?: string;
+	/**
+	 * Barbican kind only, with `jwt_path`: the federation protocol
+	 * id. Absent or empty: `openid`.
+	 */
+	federation_protocol?: string;
+	/**
+	 * Barbican kind only, with `jwt_path` (required then): the
+	 * project id the Keystone token is scoped to.
+	 */
+	project_id?: string;
+	/**
+	 * Authenticate with a workload identity instead of a
+	 * credential: the path of a file on the Core host holding a JWT
+	 * the platform issues and rotates (a projected Kubernetes
+	 * service account token, a SPIFFE JWT-SVID), read on use.
+	 * Vault kind: the provider logs in at `auth_mount`
+	 * (`auth/kubernetes` by default) as `role` (required). Cicada
+	 * kind: the token is exchanged at the remote Core's
+	 * `/auth/token`, where a trusted issuer rule names the workload
+	 * user (`credential_id` must be absent). Barbican kind: the
+	 * token is presented to Keystone's federated login
+	 * (`federation_idp` and `project_id` required, `credential_id`
+	 * absent). Cannot be combined with `credential` or
+	 * `token_path`: the provider
+	 * holds no credential. Super admin only (403), like the
+	 * credential file paths: Core sends the file's contents to the
+	 * endpoint.
+	 */
+	jwt_path?: string;
 	/**
 	 * How long fetched values are served from the Core memory
 	 * cache before being fetched again, in seconds.
@@ -8361,6 +8554,17 @@ export interface UpdateFilesystemProvider {
 	 */
 	token_path?: string;
 	/**
+	 * Cicada kind only. Switch the provider to a workload identity
+	 * (see [CreateFilesystemProvider::jwt_path]), clearing a stored
+	 * inline credential, `token_path` and `credential_id`. An empty
+	 * string clears
+	 * it: the request must then carry a credential. Setting or
+	 * changing it takes a super admin (403); any admin may clear
+	 * it. A new endpoint on a provider holding one needs it sent
+	 * again, like a credential.
+	 */
+	jwt_path?: string;
+	/**
 	 * Git only (400 for Cicada, which always needs one): clear the
 	 * credential entirely (public repositories): drops any stored
 	 * inline credential and `token_path` (any admin). Accepted
@@ -8412,7 +8616,7 @@ export interface UpdateFilesystemProviderEncryptionKey {
  * While any encryption key lives on the provider (archived ones
  * included), changing its connection or credential takes a super
  * admin too (403): `endpoint`, `auth_endpoint`, `credential_id`,
- * the Vault `namespace`, `kv_mount` and `approle_mount`, the
+ * the Vault `namespace`, `kv_mount` and `auth_mount`, the
  * inline `credential` / `certificate` / `certificate_key` (any
  * sent, cleared included) and the credential file paths.
  * Every load of those keys goes through its endpoint, which is
@@ -8463,10 +8667,12 @@ export interface UpdateKeyProvider {
 	 */
 	endpoint?: string;
 	/**
-	 * Barbican kind only. Update the Keystone identity endpoint.
-	 * No URL userinfo, like `endpoint`. The application credential
-	 * secret is sent here, so a new value needs the credential again
-	 * in the same request too, else 400.
+	 * Barbican kind: update the Keystone identity endpoint. OvhKms
+	 * kind: update the service account's token endpoint, or clear
+	 * it with an empty string (back to the EU default; refused
+	 * while no `credential_id` is set). No URL userinfo, like
+	 * `endpoint`. The credential is sent there, so a new value
+	 * needs the credential again in the same request too, else 400.
 	 */
 	auth_endpoint?: string;
 	/**
@@ -8496,11 +8702,18 @@ export interface UpdateKeyProvider {
 	 */
 	kv_mount?: string;
 	/**
-	 * Vault kind only: update the AppRole auth mount path (`auth/`
-	 * included). An empty string clears it (`auth/approle`); an
+	 * Vault kind only: update the auth method's mount path (`auth/`
+	 * included) of the AppRole or JWT login. An empty string clears
+	 * it (`auth/approle` or `auth/kubernetes`); an absent field
+	 * leaves it unchanged.
+	 */
+	auth_mount?: string;
+	/**
+	 * Vault kind only: update the role of the JWT login. An empty
+	 * string clears it (refused while `jwt_path` stays set); an
 	 * absent field leaves it unchanged.
 	 */
-	approle_mount?: string;
+	role?: string;
 	/**
 	 * Store the KMS credential inline on the database (encrypted
 	 * under `encryption_key` when given, else the provider's
@@ -8569,6 +8782,37 @@ export interface UpdateKeyProvider {
 	 * admin (403), like `token_path`.
 	 */
 	certificate_key_path?: string;
+	/**
+	 * Barbican kind only: update the federated login's identity
+	 * provider id. An empty string clears it (refused while
+	 * `jwt_path` stays set); an absent field leaves it unchanged.
+	 */
+	federation_idp?: string;
+	/**
+	 * Barbican kind only: update the federation protocol id. An
+	 * empty string clears it (`openid`); an absent field leaves it
+	 * unchanged.
+	 */
+	federation_protocol?: string;
+	/**
+	 * Barbican kind only: update the project the Keystone token is
+	 * scoped to. An empty string clears it (refused while
+	 * `jwt_path` stays set); an absent field leaves it unchanged.
+	 */
+	project_id?: string;
+	/**
+	 * Switch the provider to a workload identity (see
+	 * [CreateKeyProvider::jwt_path]), clearing a stored inline
+	 * credential, the credential file paths and `credential_id`;
+	 * its companions (`role`, `federation_idp`, `project_id`) must
+	 * be set or kept.
+	 * An empty string clears it: the request must then store a
+	 * credential or set a credential file path. Setting or changing
+	 * it takes a super admin (403); any admin may clear it. A new
+	 * endpoint on a provider holding one needs it sent again, like
+	 * a credential.
+	 */
+	jwt_path?: string;
 }
 
 /**
@@ -9026,11 +9270,18 @@ export interface UpdateSecretProvider {
 	 */
 	kv_mount?: string;
 	/**
-	 * Vault kind only: update the AppRole auth mount path (`auth/`
-	 * included). An empty string clears it (`auth/approle`); an
+	 * Vault kind only: update the auth method's mount path (`auth/`
+	 * included) of the AppRole or JWT login. An empty string clears
+	 * it (`auth/approle` or `auth/kubernetes`); an absent field
+	 * leaves it unchanged.
+	 */
+	auth_mount?: string;
+	/**
+	 * Vault kind only: update the role of the JWT login. An empty
+	 * string clears it (refused while `jwt_path` stays set); an
 	 * absent field leaves it unchanged.
 	 */
-	approle_mount?: string;
+	role?: string;
 	/**
 	 * Store an inline credential on the database (encrypted under
 	 * `encryption_key` when given, else the provider's current
@@ -9056,6 +9307,36 @@ export interface UpdateSecretProvider {
 	 * (no change), but it does not count.
 	 */
 	token_path?: string;
+	/**
+	 * Barbican kind only: update the federated login's identity
+	 * provider id. An empty string clears it (refused while
+	 * `jwt_path` stays set); an absent field leaves it unchanged.
+	 */
+	federation_idp?: string;
+	/**
+	 * Barbican kind only: update the federation protocol id. An
+	 * empty string clears it (`openid`); an absent field leaves it
+	 * unchanged.
+	 */
+	federation_protocol?: string;
+	/**
+	 * Barbican kind only: update the project the Keystone token is
+	 * scoped to. An empty string clears it (refused while
+	 * `jwt_path` stays set); an absent field leaves it unchanged.
+	 */
+	project_id?: string;
+	/**
+	 * Switch the provider to a workload identity (see
+	 * [CreateSecretProvider::jwt_path]), clearing a stored inline
+	 * credential, `token_path` and `credential_id`; its companions
+	 * (`role`, `federation_idp`, `project_id`) must be set or kept.
+	 * An empty string clears it: the request must then store a
+	 * credential or set `token_path`. Setting or changing
+	 * it takes a super admin (403); any admin may clear it. A new
+	 * endpoint on a provider holding one needs it sent again, like
+	 * a credential.
+	 */
+	jwt_path?: string;
 	/**
 	 * Update how long fetched values are served from the Core
 	 * memory cache, in seconds. At most `9223372036854775807`

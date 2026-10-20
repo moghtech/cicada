@@ -73,6 +73,10 @@ const KeyProvidersPage = () => {
             cell: ({ row }) =>
               row.original.credential_set ? (
                 <Badge variant="light">Encrypted on database</Badge>
+              ) : row.original.jwt_path ? (
+                <Badge variant="light" color="teal">
+                  Workload identity
+                </Badge>
               ) : (
                 <Badge variant="light" color="gray">
                   Files on Core host

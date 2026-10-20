@@ -1,6 +1,7 @@
 /** The fields naming a location on the Core host (provider
- * credential files, a Disk key's absolute file path, a filesystem
- * provider endpoint that is a local path) are super admin only: the server
+ * credential files and workload identity token files, a Disk key's
+ * absolute file path, a filesystem provider endpoint that is a local
+ * path) are super admin only: the server
  * refuses them from any other admin (403). Core reads the file and
  * sends it on to the endpoint the provider names, so a plain admin
  * could otherwise pass on any file Core can read (its JWT secret,
@@ -68,12 +69,24 @@ export function localEndpointError(
     : null;
 }
 
-/** A create form's credential source option for files on the Core
- * host: disabled (and labelled so) for anyone but a super admin. */
-export function hostFileOption(label: string, superAdmin: boolean) {
+/** A create form's credential source option naming a file on the
+ * Core host (`File`: credential files, `Identity`: a workload
+ * identity token file): disabled (and labelled so) for anyone but a
+ * super admin. */
+export function hostSourceOption(
+  value: "File" | "Identity",
+  label: string,
+  superAdmin: boolean,
+) {
   return {
-    value: "File",
+    value,
     label: superAdmin ? label : `${label} (super admin only)`,
     disabled: !superAdmin,
   };
+}
+
+/** A create form's credential source option for files on the Core
+ * host: disabled (and labelled so) for anyone but a super admin. */
+export function hostFileOption(label: string, superAdmin: boolean) {
+  return hostSourceOption("File", label, superAdmin);
 }

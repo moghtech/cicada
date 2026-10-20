@@ -9,9 +9,12 @@ import { Vault } from "./vault";
 export type { CredentialSource } from "@/lib/kind-modules";
 import type { CredentialSource } from "@/lib/kind-modules";
 import {
+  CREDENTIAL_SOURCE_DESCRIPTIONS as SHARED_SOURCE_DESCRIPTIONS,
   mergeKindValidators,
+  type AnyCredentialSource,
   type AuthMode,
   type KindAuthModes,
+  type KindIdentity,
   type ProviderKindLabels,
 } from "@/lib/kind-modules";
 
@@ -29,7 +32,7 @@ export type CreateKeyProviderValues = {
    * settings, empty when unset. */
   namespace: string;
   kv_mount: string;
-  approle_mount: string;
+  auth_mount: string;
   /** Kinds with auth modes (Cicada): how the provider authenticates,
    * which decides whether `credential_id` is sent. */
   auth_mode: AuthMode;
@@ -41,12 +44,22 @@ export type CreateKeyProviderValues = {
   token_path: string;
   certificate_path: string;
   certificate_key_path: string;
+  /** The workload identity (`Identity` source, sent for no other):
+   * the token file path, and the kind's companions (Vault's role,
+   * Barbican's federation idp / protocol / project). */
+  jwt_path: string;
+  role: string;
+  federation_idp: string;
+  federation_protocol: string;
+  project_id: string;
 };
 
 /** Where a key provider's KMS credential lives: encrypted on the
- * database under a bootstrap key, or files on the Core host. */
+ * database under a bootstrap key, files on the Core host, or none
+ * with a workload identity. */
 export const CREDENTIAL_SOURCE_DESCRIPTIONS: Record<CredentialSource, string> =
   {
+    ...SHARED_SOURCE_DESCRIPTIONS,
     Database:
       "The credential is stored on the database, encrypted under a bootstrap key of any kind. A Database key leaves a database breach enough to read it; an External key chains this provider behind another.",
     File: "The credential is read from files on the Core host.",
@@ -64,16 +77,20 @@ export interface KeyProviderKindModule {
     string,
     (value: string, values: CreateKeyProviderValues) => string | null
   >;
-  /** Connection inputs rendered below the kind selector. */
+  /** Connection inputs rendered below the kind selector (the
+   * credential source decides which apply: a workload identity
+   * takes no credential id). */
   Fields: (props: {
     form: UseFormReturnType<CreateKeyProviderValues>;
+    credentialSource?: AnyCredentialSource;
   }) => ReactNode;
   /** Credential inputs for the selected credential source,
    * rendered below the Credential Storage selector. Kinds with
-   * auth modes label them by the selected mode. */
+   * auth modes label them by the selected mode. The workload
+   * identity's inputs are the form's own (see [IdentityFields]). */
   CredentialFields: (props: {
     form: UseFormReturnType<CreateKeyProviderValues>;
-    credentialSource: CredentialSource;
+    credentialSource: Exclude<CredentialSource, "Identity">;
     authMode: AuthMode;
   }) => ReactNode;
   /** Labels for the provider page's config inputs. */
@@ -81,6 +98,10 @@ export interface KeyProviderKindModule {
   /** The kind's auth modes (Cicada): an Auth select follows the
    * kind fields, and the credential labels follow the mode. */
   auth?: KindAuthModes;
+  /** The kind's workload identity (Vault, Barbican, Cicada): the
+   * `Identity` credential source is offered, with the kind's
+   * companion inputs. */
+  identity?: KindIdentity;
 }
 
 export const KIND_MODULES: Record<

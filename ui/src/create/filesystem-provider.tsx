@@ -6,7 +6,11 @@ import {
   MAX_POLL_INTERVAL_SECS,
   pollIntervalError,
 } from "@/lib/filesystem-provider";
-import { credentialValidators, labelsFor } from "@/lib/kind-modules";
+import {
+  blockedHostSource,
+  credentialValidators,
+  labelsFor,
+} from "@/lib/kind-modules";
 import { httpEndpointWarning } from "@/lib/cicada";
 import { providerDraft } from "@/lib/provider-draft";
 import {
@@ -33,6 +37,7 @@ import { Types } from "cicada_client";
 import { Plus } from "lucide-react";
 import { useState } from "react";
 import { ProviderKindInputs } from "./provider-kind-inputs";
+import { IdentityFields } from "./identity-fields";
 import { plainNameError } from "@/lib/names";
 
 // The draft key stays: a draft from before kinds merges onto these
@@ -48,10 +53,13 @@ const EMPTY_DRAFT: CreateFilesystemProviderValues = {
   credential: "",
   encryption_key: "",
   token_path: "",
+  jwt_path: "",
 };
 
 /** What the draft keeps (see [providerDraft]): never the credential,
- * nor an api key field holding anything but an api key id. */
+ * nor an api key field holding anything but an api key id. The
+ * credential file path and the workload identity token file path
+ * are kept. */
 const DRAFT_FIELDS = {
   keep: [
     "name",
@@ -61,6 +69,7 @@ const DRAFT_FIELDS = {
     "credential_source",
     "encryption_key",
     "token_path",
+    "jwt_path",
   ],
   endpoints: ["endpoint"],
   cicadaKind: Types.FilesystemProviderKind.Cicada,
@@ -90,8 +99,8 @@ function CreateFilesystemProviderForm({
   setDraft: (draft: CreateFilesystemProviderValues) => void;
 }) {
   const inv = useInvalidate();
-  // A token file or a local path endpoint (both on the Core host)
-  // take a super admin.
+  // A token file, a workload identity token file or a local path
+  // endpoint (all on the Core host) take a super admin.
   const superAdmin = useUser().data?.super_admin ?? false;
   const { mutate: createFilesystemProvider, isPending } = useWrite(
     "CreateFilesystemProvider",
@@ -132,7 +141,7 @@ function CreateFilesystemProviderForm({
           credential_source as FsCredentialSource,
         )
           ? null
-          : "A Cicada provider always needs a credential",
+          : "A Cicada provider always needs a credential or a workload identity",
       ...credentialValidators<CreateFilesystemProviderValues>(
         (values) => KIND_MODULES[values.kind]?.auth,
       ),
@@ -161,13 +170,18 @@ function CreateFilesystemProviderForm({
   const KindModule = kindModule(kind);
   const labels = labelsFor(KindModule, authMode);
   // Cicada over plain http: allowed, but what travels unencrypted
-  // (per auth mode) is spelled out.
+  // (per auth mode, or with the identity token) is spelled out.
   const httpWarning = KindModule.auth
-    ? httpEndpointWarning(form.getValues().endpoint, authMode, "filesystem")
+    ? httpEndpointWarning(
+        form.getValues().endpoint,
+        credentialSource === "Identity" ? "Identity" : authMode,
+        "filesystem",
+      )
     : null;
-  // A restored draft may still pick the file source: its input
-  // stays hidden, and the form cannot be submitted.
-  const fileBlocked = credentialSource === "File" && !superAdmin;
+  // A restored draft may still pick a host source (a token file, a
+  // workload identity token file): its input stays hidden, and the
+  // form cannot be submitted.
+  const fileBlocked = blockedHostSource(credentialSource, superAdmin);
 
   return (
     <Stack
@@ -182,10 +196,12 @@ function CreateFilesystemProviderForm({
               kind: values.kind,
               endpoint: values.endpoint.trim(),
               // A Cicada provider's api key selects api key auth;
-              // signing key auth (and git) sends none.
+              // signing key auth, a workload identity (and git) send
+              // none.
               credential_id:
                 KIND_MODULES[values.kind]?.auth &&
-                values.auth_mode !== "SigningKey"
+                values.auth_mode !== "SigningKey" &&
+                values.credential_source !== "Identity"
                   ? values.credential_id.trim() || undefined
                   : undefined,
               // `0` (manual Refresh only) is meaningful: only an
@@ -205,6 +221,11 @@ function CreateFilesystemProviderForm({
               token_path:
                 values.credential_source === "File"
                   ? values.token_path
+                  : undefined,
+              // Cicada only: the kind offers the source.
+              jwt_path:
+                values.credential_source === "Identity"
+                  ? values.jwt_path.trim() || undefined
                   : undefined,
             }),
           )}
@@ -267,6 +288,15 @@ function CreateFilesystemProviderForm({
           key={form.key("token_path")}
         />
       )}
+      {credentialSource === "Identity" &&
+        !fileBlocked &&
+        KindModule.identity && (
+          <IdentityFields
+            form={form}
+            identity={KindModule.identity}
+            superAdmin={superAdmin}
+          />
+        )}
       <NumberInput
         {...form.getInputProps("poll_interval_secs")}
         label="Poll Interval (seconds)"

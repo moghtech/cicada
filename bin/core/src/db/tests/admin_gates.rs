@@ -327,6 +327,7 @@ fn gate(method: WriteRequestMethod) -> Gate {
         credential: None,
         encryption_key: None,
         token_path: None,
+        jwt_path: None,
       }))
     }
     M::UpdateFilesystemProvider => {
@@ -340,6 +341,7 @@ fn gate(method: WriteRequestMethod) -> Gate {
         encryption_key: None,
         token_path: None,
         clear_credential: None,
+        jwt_path: None,
       }))
     }
     M::UpdateFilesystemProviderEncryptionKey => {
@@ -443,7 +445,12 @@ fn gate(method: WriteRequestMethod) -> Gate {
         cache_ttl_secs: None,
         namespace: None,
         kv_mount: None,
-        approle_mount: None,
+        auth_mount: None,
+        role: None,
+        federation_idp: None,
+        federation_protocol: None,
+        project_id: None,
+        jwt_path: None,
       }))
     }
     M::UpdateSecretProvider => {
@@ -459,7 +466,12 @@ fn gate(method: WriteRequestMethod) -> Gate {
         cache_ttl_secs: None,
         namespace: None,
         kv_mount: None,
-        approle_mount: None,
+        auth_mount: None,
+        role: None,
+        federation_idp: None,
+        federation_protocol: None,
+        project_id: None,
+        jwt_path: None,
       }))
     }
     M::UpdateSecretProviderEncryptionKey => {
@@ -521,7 +533,12 @@ fn gate(method: WriteRequestMethod) -> Gate {
         certificate_key_path: None,
         namespace: None,
         kv_mount: None,
-        approle_mount: None,
+        auth_mount: None,
+        role: None,
+        federation_idp: None,
+        federation_protocol: None,
+        project_id: None,
+        jwt_path: None,
       }))
     }
     M::UpdateKeyProvider => {
@@ -540,7 +557,12 @@ fn gate(method: WriteRequestMethod) -> Gate {
         certificate_key_path: None,
         namespace: None,
         kv_mount: None,
-        approle_mount: None,
+        auth_mount: None,
+        role: None,
+        federation_idp: None,
+        federation_protocol: None,
+        project_id: None,
+        jwt_path: None,
       }))
     }
     M::UpdateKeyProviderEncryptionKey => {
@@ -1587,7 +1609,12 @@ pub(super) async fn login_secret_gate_suite() {
       credential: Some(encrypted_data(name)),
       namespace: None,
       kv_mount: None,
-      approle_mount: None,
+      auth_mount: None,
+      role: None,
+      federation_idp: None,
+      federation_protocol: None,
+      project_id: None,
+      jwt_path: None,
     })
     .await
     .unwrap()
@@ -1607,7 +1634,12 @@ pub(super) async fn login_secret_gate_suite() {
     certificate_key_path: None,
     namespace: None,
     kv_mount: None,
-    approle_mount: None,
+    auth_mount: None,
+    role: None,
+    federation_idp: None,
+    federation_protocol: None,
+    project_id: None,
+    jwt_path: None,
   };
   let endpoint_of = |id: KeyProviderId| async move {
     kp::get_key_provider(&id.0).await.unwrap().endpoint
@@ -2243,7 +2275,12 @@ pub(super) async fn key_provider_gate_suite() {
         credential: Some(credential),
         namespace: None,
         kv_mount: None,
-        approle_mount: None,
+        auth_mount: None,
+        role: None,
+        federation_idp: None,
+        federation_protocol: None,
+        project_id: None,
+        jwt_path: None,
       })
       .await
       .unwrap()
@@ -2278,7 +2315,12 @@ pub(super) async fn key_provider_gate_suite() {
     certificate_key_path: None,
     namespace: None,
     kv_mount: None,
-    approle_mount: None,
+    auth_mount: None,
+    role: None,
+    federation_idp: None,
+    federation_protocol: None,
+    project_id: None,
+    jwt_path: None,
   };
   let move_key = |id: &EncryptionKeyId, provider: &KeyProviderId| {
     UpdateEncryptionKey {

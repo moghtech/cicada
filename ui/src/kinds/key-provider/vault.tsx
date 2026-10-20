@@ -2,9 +2,11 @@ import { PasswordInput, TextInput } from "@mantine/core";
 import { type KeyProviderKindModule } from ".";
 import {
   VAULT_CONNECTION_VALIDATORS,
+  VAULT_IDENTITY,
   VAULT_LABELS,
   VaultConnectionFields,
 } from "@/kinds/shared/connections";
+import { identityValidators } from "@/lib/kind-modules";
 
 /** Everything HashiCorp Vault / OpenBao specific in the frontend:
  * create form fields + validation, and the provider page config
@@ -12,9 +14,10 @@ import {
  * keys. */
 export const Vault: KeyProviderKindModule = {
   description:
-    "The connection to a HashiCorp Vault or OpenBao, authenticated with a token or via AppRole. Keys created on it are stored as KV v2 secrets.",
+    "The connection to a HashiCorp Vault or OpenBao, authenticated with a token, via AppRole, or with a workload identity (the JWT login). Keys created on it are stored as KV v2 secrets.",
   validate: {
     ...VAULT_CONNECTION_VALIDATORS,
+    ...identityValidators(VAULT_IDENTITY),
     credential: (credential, values) =>
       values.credential_source === "Database" && !credential
         ? "Token is required for Vault providers"
@@ -44,4 +47,5 @@ export const Vault: KeyProviderKindModule = {
       />
     ),
   labels: VAULT_LABELS,
+  identity: VAULT_IDENTITY,
 };

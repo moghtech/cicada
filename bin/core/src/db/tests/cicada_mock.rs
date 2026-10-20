@@ -92,6 +92,9 @@ struct MockState {
   seen: Mutex<Vec<Seen>>,
   script: Mutex<Vec<(String, Scripted)>>,
   api_keys: Mutex<Vec<(String, String)>>,
+  /// The workload identity tokens (JWTs) the mock exchanges for a
+  /// Cicada token at `/auth/token`, as a trusted issuer rule would.
+  workload_tokens: Mutex<Vec<String>>,
   tokens: Mutex<Vec<String>>,
   signatures: Mutex<HashSet<String>>,
   mints: AtomicUsize,
@@ -120,6 +123,7 @@ impl MockCore {
         String::from(MOCK_API_KEY),
         String::from(MOCK_API_SECRET),
       )]),
+      workload_tokens: Default::default(),
       tokens: Default::default(),
       signatures: Default::default(),
       mints: Default::default(),
@@ -179,6 +183,17 @@ impl MockCore {
   }
 
   /// Accept another api key (and its secret) for minting.
+  /// Accept `jwt` at `/auth/token` (the token exchange), as a
+  /// trusted issuer rule matching it would.
+  pub fn add_workload_token(&self, jwt: &str) {
+    self
+      .state
+      .workload_tokens
+      .lock()
+      .unwrap()
+      .push(String::from(jwt));
+  }
+
   pub fn add_api_key(&self, key: &str, secret: &str) {
     self
       .state
@@ -326,6 +341,40 @@ fn verify(
     .then(|| signer.into_inner())
 }
 
+/// The fields of a `application/x-www-form-urlencoded` body.
+fn form_fields(
+  body: &[u8],
+) -> std::collections::HashMap<String, String> {
+  fn decode(field: &str) -> String {
+    let field = field.replace('+', " ");
+    let bytes = field.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+      if bytes[i] == b'%'
+        && i + 2 < bytes.len()
+        && let Ok(byte) = u8::from_str_radix(&field[i + 1..i + 3], 16)
+      {
+        out.push(byte);
+        i += 3;
+      } else {
+        out.push(bytes[i]);
+        i += 1;
+      }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+  }
+  std::str::from_utf8(body)
+    .unwrap_or_default()
+    .split('&')
+    .filter(|pair| !pair.is_empty())
+    .map(|pair| {
+      let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+      (decode(name), decode(value))
+    })
+    .collect()
+}
+
 async fn handle(
   State(state): State<Arc<MockState>>,
   request: Request,
@@ -390,14 +439,54 @@ async fn handle(
     None => {}
   }
 
+  // An api token in its header, or an exchanged Cicada token as
+  // the bearer (as Core takes a jwt).
   let token = parts
     .headers
     .get("x-api-token")
     .and_then(|value| value.to_str().ok())
-    .map(str::to_string);
+    .map(str::to_string)
+    .or_else(|| {
+      parts
+        .headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .map(str::to_string)
+    });
   match (&parts.method, path.as_str()) {
     (&Method::GET, "/id") => {
       state.id.lock().unwrap().clone().into_response()
+    }
+    // The token exchange: a form with the subject token, answered
+    // as Core's auth server answers it (RFC 8693).
+    (&Method::POST, "/auth/token") => {
+      let form = form_fields(&body);
+      let subject =
+        form.get("subject_token").cloned().unwrap_or_default();
+      if form.get("grant_type").map(String::as_str)
+        != Some("urn:ietf:params:oauth:grant-type:token-exchange")
+        || !state.workload_tokens.lock().unwrap().contains(&subject)
+      {
+        return (
+          StatusCode::BAD_REQUEST,
+          Json(serde_json::json!({
+            "error": "invalid_grant",
+            "error_description": format!("no trusted issuer rule matches the token{COUNTED}"),
+          })),
+        )
+          .into_response();
+      }
+      let n = state.mints.fetch_add(1, Ordering::SeqCst) + 1;
+      let token = format!("W_mock{n}_W");
+      state.tokens.lock().unwrap().push(token.clone());
+      Json(serde_json::json!({
+        "access_token": token,
+        "issued_token_type": "urn:ietf:params:oauth:token-type:access_token",
+        "token_type": "Bearer",
+        "expires_in": 300,
+      }))
+      .into_response()
     }
     (&Method::POST, "/write/CreateApiToken") => {
       let header = |name: &str| {

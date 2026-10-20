@@ -17,11 +17,12 @@ use crate::{
   api::write::{
     WriteArgs, ensure_host_path_allowed, in_request_order,
     provider_rules::{
-      CicadaCredentialPlan, canonical_cicada_credential,
-      endpoint_moved, ensure_cicada_connection,
-      ensure_credential_reentered, ensure_host_paths_allowed,
-      move_credential_to, rotate_credential_envelope,
-      seal_provider_credential, test_failed,
+      CicadaCredentialPlan, Identity, IdentityLogin,
+      canonical_cicada_credential, endpoint_moved,
+      ensure_cicada_connection, ensure_credential_reentered,
+      ensure_host_paths_allowed, move_credential_to,
+      rotate_credential_envelope, seal_provider_credential,
+      test_failed, validate_identity,
     },
     restore_all_in_tx, trimmed,
   },
@@ -148,9 +149,21 @@ fn ensure_repoint_allowed(
 ) -> mogh_error::Result<()> {
   ensure_credential_reentered(
     endpoint_moved(endpoint, Some(&stored.endpoint)),
-    stored.credential_set || stored.token_path.is_some(),
+    stored.credential_set
+      || stored.token_path.is_some()
+      || stored.jwt_path.is_some(),
     reentered,
   )
+}
+
+/// What the kind does with a workload identity token (`jwt_path`):
+/// a Cicada provider exchanges it at the remote Core; git has no
+/// login for one.
+fn identity_login(kind: FilesystemProviderKind) -> IdentityLogin {
+  match kind {
+    FilesystemProviderKind::Cicada => IdentityLogin::Cicada,
+    FilesystemProviderKind::Git => IdentityLogin::None,
+  }
 }
 
 impl Resolve<WriteArgs> for CreateFilesystemProvider {
@@ -186,18 +199,28 @@ impl Resolve<WriteArgs> for CreateFilesystemProvider {
     ensure_kind_credential_id(kind, credential_id.as_deref())?;
     let credential = trimmed(self.credential);
     let token_path = trimmed(self.token_path);
-    ensure_host_path_allowed(
-      client,
-      "token_path",
-      token_path.as_deref(),
-      None,
-    )?;
+    let jwt_path = trimmed(self.jwt_path);
+    for (field, path) in
+      [("token_path", &token_path), ("jwt_path", &jwt_path)]
+    {
+      ensure_host_path_allowed(client, field, path.as_deref(), None)?;
+    }
     if credential.is_some() && token_path.is_some() {
       return Err(
         anyhow!("Provide only one of 'credential' / 'token_path'")
           .status_code(StatusCode::BAD_REQUEST),
       );
     }
+    validate_identity(
+      kind.as_ref(),
+      identity_login(kind),
+      Identity {
+        jwt_path: jwt_path.as_deref(),
+        ..Default::default()
+      },
+      credential_id.as_deref(),
+      credential.is_some() || token_path.is_some(),
+    )?;
     if self.encryption_key.is_some() && credential.is_none() {
       return Err(
         anyhow!(
@@ -224,12 +247,14 @@ impl Resolve<WriteArgs> for CreateFilesystemProvider {
             .to_string(),
           ),
           (None, Some(_)) => None,
+          (None, None) if jwt_path.is_some() => None,
           (None, None) => {
             return Err(
               anyhow!(
                 "Cicada filesystem providers require a credential: \
                 'credential' (stored encrypted on the database) or \
-                'token_path' (credential file on the Core host)"
+                'token_path' (credential file on the Core host), or \
+                a workload identity ('jwt_path')"
               )
               .status_code(StatusCode::BAD_REQUEST),
             );
@@ -237,16 +262,19 @@ impl Resolve<WriteArgs> for CreateFilesystemProvider {
         };
         // The remote Core names every source, so the connection is
         // verified now: another Core (not this one), and the
-        // credential authenticates there.
+        // credential (or the workload identity) authenticates there.
         cicada::probe_candidate(
           &endpoint,
           credential_id.as_deref(),
-          match (&credential, &token_path) {
-            (Some(credential), _) => ProviderCredential::Inline(
+          match (&credential, &token_path, &jwt_path) {
+            (Some(credential), _, _) => ProviderCredential::Inline(
               secrecy::SecretString::from(credential.clone()),
             ),
-            (None, token_path) => ProviderCredential::File(
-              token_path.clone().unwrap_or_default(),
+            (None, Some(token_path), _) => {
+              ProviderCredential::File(token_path.clone())
+            }
+            (None, None, jwt_path) => ProviderCredential::Jwt(
+              jwt_path.clone().unwrap_or_default(),
             ),
           },
         )
@@ -299,6 +327,7 @@ impl Resolve<WriteArgs> for CreateFilesystemProvider {
         credential_id,
         poll_interval_secs,
         token_path,
+        jwt_path,
         encryption_key,
         credential,
       },
@@ -323,6 +352,7 @@ impl Resolve<WriteArgs> for UpdateFilesystemProvider {
       clear_credential = self.clear_credential,
       encryption_key = super::span::id(&self.encryption_key),
       token_path = self.token_path,
+      jwt_path = self.jwt_path,
     )
   )]
   async fn resolve(
@@ -345,13 +375,26 @@ impl Resolve<WriteArgs> for UpdateFilesystemProvider {
     self.endpoint = trimmed(self.endpoint)
       .map(|endpoint| endpoint.trim_end_matches('/').to_string());
     self.token_path = trimmed(self.token_path);
+    let clear_jwt_path = self
+      .jwt_path
+      .as_deref()
+      .is_some_and(|path| path.trim().is_empty());
+    self.jwt_path = trimmed(self.jwt_path);
+    let jwt_field = self.jwt_path.is_some();
     ensure_host_paths_allowed(
       client,
-      &[(
-        "token_path",
-        self.token_path.as_deref(),
-        provider.token_path.as_deref(),
-      )],
+      &[
+        (
+          "token_path",
+          self.token_path.as_deref(),
+          provider.token_path.as_deref(),
+        ),
+        (
+          "jwt_path",
+          self.jwt_path.as_deref(),
+          provider.jwt_path.as_deref(),
+        ),
+      ],
     )?;
     let clear_credential =
       self.clear_credential.take().unwrap_or_default();
@@ -374,6 +417,14 @@ impl Resolve<WriteArgs> for UpdateFilesystemProvider {
         .as_deref()
         .is_some_and(|id| id.trim().is_empty());
     self.credential_id = trimmed(self.credential_id);
+    // Setting the workload identity replaces the stored credential,
+    // the remote api key included: a request leaving
+    // `credential_id` alone clears it.
+    let clear_credential_id = clear_credential_id
+      || (cicada_kind
+        && jwt_field
+        && self.credential_id.is_none()
+        && provider.credential_id.is_some());
     ensure_kind_credential_id(
       provider.kind,
       self.credential_id.as_deref(),
@@ -384,12 +435,26 @@ impl Resolve<WriteArgs> for UpdateFilesystemProvider {
           .status_code(StatusCode::BAD_REQUEST),
       );
     }
-    if clear_credential
+    if jwt_field
       && (credential.is_some() || self.token_path.is_some())
     {
       return Err(
         anyhow!(
-          "'clear_credential' cannot be combined with 'credential' / 'token_path'"
+          "'jwt_path' cannot be combined with 'credential' / \
+          'token_path': a provider authenticates with its workload \
+          identity or with a credential"
+        )
+        .status_code(StatusCode::BAD_REQUEST),
+      );
+    }
+    if clear_credential
+      && (credential.is_some()
+        || self.token_path.is_some()
+        || jwt_field)
+    {
+      return Err(
+        anyhow!(
+          "'clear_credential' cannot be combined with 'credential' / 'token_path' / 'jwt_path'"
         )
         .status_code(StatusCode::BAD_REQUEST),
       );
@@ -402,16 +467,68 @@ impl Resolve<WriteArgs> for UpdateFilesystemProvider {
         Some(provider.endpoint.as_str()),
       )?;
     }
-    // A plain admin's `token_path` can only be the stored one (the
-    // host path gate above): that does not enter the credential.
+    // A plain admin's `token_path` / `jwt_path` can only be the
+    // stored one (the host path gate above): that does not enter
+    // the credential.
     let reentered = credential.is_some()
       || clear_credential
-      || (client.is_super_admin_user() && self.token_path.is_some());
+      || (client.is_super_admin_user()
+        && (self.token_path.is_some() || jwt_field));
     ensure_repoint_allowed(
       &provider,
       self.endpoint.as_deref(),
       reentered,
     )?;
+    // The workload identity after the update: set by the request,
+    // or the stored one unless cleared or replaced by a credential.
+    let jwt_path = if jwt_field {
+      self.jwt_path.as_deref()
+    } else if clear_jwt_path
+      || credential.is_some()
+      || self.token_path.is_some()
+      || clear_credential
+    {
+      None
+    } else {
+      provider.jwt_path.as_deref()
+    };
+    let holds_credential = credential.is_some()
+      || self.token_path.is_some()
+      || (!jwt_field
+        && !clear_credential
+        && (provider.credential_set
+          || provider.token_path.is_some()));
+    validate_identity(
+      provider.kind.as_ref(),
+      identity_login(provider.kind),
+      Identity {
+        jwt_path,
+        ..Default::default()
+      },
+      if clear_credential_id {
+        None
+      } else {
+        self
+          .credential_id
+          .as_deref()
+          .or(provider.credential_id.as_deref())
+      },
+      holds_credential,
+    )?;
+    if cicada_kind
+      && clear_jwt_path
+      && provider.jwt_path.is_some()
+      && !holds_credential
+    {
+      return Err(
+        anyhow!(
+          "Clearing 'jwt_path' leaves the Cicada filesystem provider \
+          without a credential: send 'credential' or 'token_path' in \
+          the same request"
+        )
+        .status_code(StatusCode::BAD_REQUEST),
+      );
+    }
     // The Cicada credential id rules, planned on this read and
     // checked again on the locked row.
     let mut plan = CicadaCredentialPlan::new(
@@ -435,6 +552,9 @@ impl Resolve<WriteArgs> for UpdateFilesystemProvider {
         (None, Some(token_path)) => {
           ProviderCredential::File(token_path.clone())
         }
+        (None, None) if jwt_field => ProviderCredential::Jwt(
+          self.jwt_path.clone().unwrap_or_default(),
+        ),
         (None, None) => {
           return Err(
             anyhow!(
@@ -484,6 +604,7 @@ impl Resolve<WriteArgs> for UpdateFilesystemProvider {
         UpdateCredential::Inline(encryption_key, encrypted)
       }
       None if clear_credential => UpdateCredential::Clear,
+      None if jwt_field => UpdateCredential::Jwt,
       None if self.token_path.is_some() => UpdateCredential::File,
       None => UpdateCredential::Keep,
     };
@@ -499,8 +620,11 @@ impl Resolve<WriteArgs> for UpdateFilesystemProvider {
       self.token_path.as_deref(),
       &credential,
     ) || plan.id_changed();
-    let (endpoint, token_path) =
-      (self.endpoint.clone(), self.token_path.clone());
+    let (endpoint, token_path, jwt_path) = (
+      self.endpoint.clone(),
+      self.token_path.clone(),
+      self.jwt_path.clone(),
+    );
     let updated =
       query::filesystem_provider::update_filesystem_provider(
         UpdateFilesystemProviderQuery {
@@ -511,6 +635,8 @@ impl Resolve<WriteArgs> for UpdateFilesystemProvider {
           clear_credential_id,
           poll_interval_secs,
           token_path: self.token_path,
+          jwt_path: self.jwt_path,
+          clear_jwt_path,
         },
         credential,
         // Decisive: the gates comparing with the stored values,
@@ -518,11 +644,18 @@ impl Resolve<WriteArgs> for UpdateFilesystemProvider {
         |stored| {
           ensure_host_paths_allowed(
             client,
-            &[(
-              "token_path",
-              token_path.as_deref(),
-              stored.token_path.as_deref(),
-            )],
+            &[
+              (
+                "token_path",
+                token_path.as_deref(),
+                stored.token_path.as_deref(),
+              ),
+              (
+                "jwt_path",
+                jwt_path.as_deref(),
+                stored.jwt_path.as_deref(),
+              ),
+            ],
           )?;
           if let Some(endpoint) = &endpoint {
             ensure_kind_endpoint(
@@ -580,7 +713,7 @@ fn resync_needed(
 ) -> bool {
   let credential_changed = match credential {
     UpdateCredential::Keep => false,
-    UpdateCredential::Inline(..) => true,
+    UpdateCredential::Inline(..) | UpdateCredential::Jwt => true,
     // Switching to a token file: from an inline credential, or
     // from another file.
     UpdateCredential::File => {

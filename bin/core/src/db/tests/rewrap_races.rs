@@ -325,7 +325,12 @@ pub(super) async fn rewrap_races_suite() {
       credential: None,
       namespace: None,
       kv_mount: None,
-      approle_mount: None,
+      auth_mount: None,
+      role: None,
+      federation_idp: None,
+      federation_protocol: None,
+      project_id: None,
+      jwt_path: None,
     })
     .await
     .unwrap();
@@ -366,7 +371,12 @@ pub(super) async fn rewrap_races_suite() {
       certificate_key_path: None,
       namespace: None,
       kv_mount: None,
-      approle_mount: None,
+      auth_mount: None,
+      role: None,
+      federation_idp: None,
+      federation_protocol: None,
+      project_id: None,
+      jwt_path: None,
     };
     tokio::spawn(async move { update.resolve(&args).await })
   };
@@ -448,7 +458,12 @@ async fn provider_credential_moves(
       cache_ttl_secs: 60,
       namespace: None,
       kv_mount: None,
-      approle_mount: None,
+      auth_mount: None,
+      role: None,
+      federation_idp: None,
+      federation_protocol: None,
+      project_id: None,
+      jwt_path: None,
     })
     .await
     .unwrap();
@@ -572,6 +587,7 @@ async fn provider_credential_moves(
       token_path: None,
       encryption_key: Some(id_uuid(key).unwrap()),
       credential: Some(fs_credential),
+      jwt_path: None,
     })
     .await
     .unwrap();
@@ -618,7 +634,12 @@ async fn provider_credential_moves(
     credential: Some(kms_credential),
     namespace: None,
     kv_mount: None,
-    approle_mount: None,
+    auth_mount: None,
+    role: None,
+    federation_idp: None,
+    federation_protocol: None,
+    project_id: None,
+    jwt_path: None,
   })
   .await
   .unwrap();

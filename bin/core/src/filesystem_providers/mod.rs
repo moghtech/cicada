@@ -152,14 +152,16 @@ pub async fn key_sync_guard(
   }
 }
 
-/// The provider's credential (git: the https token; Cicada: the
-/// api secret or signing key): the inline credential, decrypted
-/// under the key it rests under now ([provider_credential]: 409
-/// while that key awaits initialization), the token file's
-/// contents, or None (anonymous git).
-pub async fn resolve_token(
+/// The provider's credential source (git: the https token, or a
+/// GitHub App's private key; Cicada: the api secret or signing key,
+/// or the workload identity token): the inline credential,
+/// decrypted under the key it rests under now
+/// ([provider_credential]: 409 while that key awaits
+/// initialization), the token file, the workload identity token
+/// file, or None (anonymous git).
+pub async fn resolve_credential(
   provider: &FilesystemProviderRecord,
-) -> mogh_error::Result<Option<SecretString>> {
+) -> mogh_error::Result<Option<ProviderCredential>> {
   if provider.credential_set {
     let token = provider_credential(
       ProviderTable::Filesystem,
@@ -176,17 +178,42 @@ pub async fn resolve_token(
     .context(
       "Filesystem provider inline credential missing from database",
     )?;
-    return Ok(Some(SecretString::from(token.trim().to_string())));
+    return Ok(Some(ProviderCredential::Inline(SecretString::from(
+      token.trim().to_string(),
+    ))));
   }
-  match &provider.token_path {
-    Some(token_path) => Ok(Some(
-      ProviderCredential::File(token_path.clone())
-        .value()
-        .await
-        .map_err(mogh_error::Error::from)?,
-    )),
-    None => Ok(None),
+  if let Some(jwt_path) = &provider.jwt_path {
+    return Ok(Some(ProviderCredential::Jwt(jwt_path.clone())));
   }
+  Ok(provider.token_path.clone().map(ProviderCredential::File))
+}
+
+/// What git authenticates with at the provider's endpoint: the
+/// credential's value, sent as the basic-auth password. A workload
+/// identity token is no git credential (only a Cicada provider logs
+/// in with one, and the write api refuses it on git providers).
+pub async fn git_token(
+  provider: &FilesystemProviderRecord,
+  credential: Option<ProviderCredential>,
+) -> mogh_error::Result<Option<SecretString>> {
+  let Some(credential) = credential else {
+    return Ok(None);
+  };
+  if credential.is_jwt() {
+    return Err(
+      anyhow!(
+        "Filesystem provider '{}' holds a workload identity token, \
+        which only a Cicada provider logs in with",
+        provider.name
+      )
+      .into(),
+    );
+  }
+  credential
+    .value()
+    .await
+    .map(Some)
+    .map_err(mogh_error::Error::from)
 }
 
 /// Whether a synced entry's name may become a node as it is: the
@@ -351,23 +378,28 @@ async fn fetch_and_sync(
   }
 
   // A credential problem fails every source the same way.
-  let token = match resolve_token(provider).await {
-    Ok(token) => token,
-    Err(e) => {
-      let message = format!("{:#}", e.error);
-      for source in sources {
-        fail_source(provider, source, &message).await?;
-      }
-      return Err(e);
+  let fail_all = |e: mogh_error::Error| async move {
+    let message = format!("{:#}", e.error);
+    for source in sources {
+      fail_source(provider, source, &message).await?;
     }
+    Err(e)
+  };
+  let credential = match resolve_credential(provider).await {
+    Ok(credential) => credential,
+    Err(e) => return fail_all(e).await,
   };
 
   let failures = match provider.kind {
     FilesystemProviderKind::Git => {
+      let token = match git_token(provider, credential).await {
+        Ok(token) => token,
+        Err(e) => return fail_all(e).await,
+      };
       git::sync_sources(provider, token, sources).await?
     }
     FilesystemProviderKind::Cicada => {
-      cicada::sync_sources(provider, token, sources).await?
+      cicada::sync_sources(provider, credential, sources).await?
     }
   };
 

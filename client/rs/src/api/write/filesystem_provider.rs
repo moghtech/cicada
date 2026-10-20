@@ -24,7 +24,7 @@ use crate::{
   request_body(content = CreateFilesystemProvider),
   responses(
     (status = 200, description = "The created filesystem provider", body = CreateFilesystemProviderResponse),
-    (status = 403, description = "Admin only (the host path fields take a super admin)", body = mogh_error::Serror),
+    (status = 403, description = "Admin only (the host path fields, `jwt_path` included, take a super admin)", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
@@ -106,6 +106,16 @@ pub struct CreateFilesystemProvider {
   /// otherwise pass on any file Core can read, such as its own JWT
   /// secret, database password or Disk key files.
   pub token_path: Option<String>,
+  /// Cicada kind only. Authenticate with a workload identity
+  /// instead of a credential: the path of a file on the Core host
+  /// holding a JWT the platform issues and rotates (a projected
+  /// Kubernetes service account token), read on use and exchanged
+  /// at the remote Core's `/auth/token`, where a trusted issuer
+  /// rule names the workload user. `credential_id` must be absent,
+  /// and `credential` / `token_path` cannot be combined with it.
+  /// Super admin only (403), like `token_path`: Core sends the
+  /// file's contents to the endpoint.
+  pub jwt_path: Option<String>,
 }
 
 crate::redact::debug_redacting!(CreateFilesystemProvider {
@@ -117,6 +127,7 @@ crate::redact::debug_redacting!(CreateFilesystemProvider {
   credential: secret,
   encryption_key,
   token_path,
+  jwt_path,
 });
 
 /// Response for [CreateFilesystemProvider].
@@ -226,6 +237,16 @@ pub struct UpdateFilesystemProvider {
   /// admin only (403 for other admins), like at create.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub token_path: Option<String>,
+  /// Cicada kind only. Switch the provider to a workload identity
+  /// (see [CreateFilesystemProvider::jwt_path]), clearing a stored
+  /// inline credential, `token_path` and `credential_id`. An empty
+  /// string clears
+  /// it: the request must then carry a credential. Setting or
+  /// changing it takes a super admin (403); any admin may clear
+  /// it. A new endpoint on a provider holding one needs it sent
+  /// again, like a credential.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub jwt_path: Option<String>,
   /// Git only (400 for Cicada, which always needs one): clear the
   /// credential entirely (public repositories): drops any stored
   /// inline credential and `token_path` (any admin). Accepted
@@ -245,6 +266,7 @@ crate::redact::debug_redacting!(UpdateFilesystemProvider {
   credential: secret,
   encryption_key,
   token_path,
+  jwt_path,
   clear_credential,
 });
 

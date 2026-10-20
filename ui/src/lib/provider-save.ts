@@ -9,16 +9,128 @@ import {
   planCicadaAuth,
   type CicadaAuthPlan,
 } from "@/lib/cicada";
-import type { AuthMode } from "@/lib/kind-modules";
+import { HOST_PATH_SUPER_ADMIN } from "@/lib/host-paths";
+import {
+  IDENTITY_COMPANIONS,
+  identityCompanionsError,
+  type AuthMode,
+  type IdentityCompanion,
+} from "@/lib/kind-modules";
 
 /*
  * What the key, secret and filesystem provider save planners share:
- * the connection a provider sends its credential over, and the rules
+ * the connection a provider sends its credential over, the rules
  * (mirrored from the server) for when that credential has to be
- * entered again (see [endpointReentry]). Each planner keeps its
- * kind's own parts: the credential parts and file paths, the update
- * it assembles.
+ * entered again (see [endpointReentry]), and the workload identity
+ * a provider may authenticate with instead of a credential (see
+ * [planIdentity]). Each planner keeps its kind's own parts: the
+ * credential parts and file paths, the update it assembles.
  */
+
+/** Why a save setting a workload identity next to a credential is
+ * refused: the provider holds one or the other. */
+export const IDENTITY_CREDENTIAL_CONFLICT =
+  "Set either a workload identity token file path or a credential (inline, or a credential file path), not both.";
+
+/** Why a save clearing the workload identity without a credential
+ * is refused: the server's rule (400), the provider must hold one
+ * or the other. */
+export const IDENTITY_CLEAR_NEEDS_CREDENTIAL =
+  "Clearing the workload identity needs a credential in the same request: set a new credential, or as a super admin a credential file path.";
+
+/** Where a draft leaves a provider's workload identity. */
+export type IdentityPlan = {
+  /** The draft leaves the provider on a workload identity: a new
+   * token file path, or the stored one (neither cleared nor replaced
+   * by a credential). */
+  on: boolean;
+  /** The `jwt_path` to send: a new path, the stored one again (the
+   * resend of the host paths an endpoint change needs), or `""` (the
+   * api's clear: the draft blanks it, or sends a credential, which
+   * replaces the identity); undefined when nothing changes. */
+  jwt_path?: string;
+  /** Why the draft's identity cannot be saved as is. */
+  error?: string;
+};
+
+/**
+ * Plans a provider draft's workload identity against the stored one
+ * (`stored`: the record's `jwt_path`): the draft's `jwt_path`
+ * (undefined when untouched; blank clears), whether the draft
+ * carries a credential or credential file path (`credentialSent`:
+ * it replaces the identity, which is cleared along), and whether
+ * the stored host paths go again (`resend`). As on the server, a
+ * new path next to a credential is refused, so is clearing the
+ * identity without one, and setting or changing the path takes a
+ * super admin (`superAdmin`; any admin may clear it).
+ */
+export function planIdentity({
+  stored,
+  draft,
+  credentialSent,
+  resend,
+  superAdmin,
+}: {
+  stored: string | null | undefined;
+  draft: string | null | undefined;
+  credentialSent: boolean;
+  resend: boolean;
+  superAdmin: boolean;
+}): IdentityPlan {
+  const storedPath = stored?.trim() || undefined;
+  const newPath = draft?.trim() ? draft : undefined;
+  if (newPath) {
+    if (credentialSent) {
+      return { on: true, error: IDENTITY_CREDENTIAL_CONFLICT };
+    }
+    if (!superAdmin && newPath.trim() !== storedPath) {
+      return { on: true, error: HOST_PATH_SUPER_ADMIN };
+    }
+    return { on: true, jwt_path: newPath };
+  }
+  if (!storedPath) return { on: false };
+  const cleared = draft !== undefined && draft !== null;
+  if (cleared && !credentialSent) {
+    return { on: false, error: IDENTITY_CLEAR_NEEDS_CREDENTIAL };
+  }
+  if (cleared || credentialSent) return { on: false, jwt_path: "" };
+  return { on: true, jwt_path: resend ? storedPath : undefined };
+}
+
+/** Drops the workload identity's companions (`role`,
+ * `federation_idp`, `federation_protocol`, `project_id`) from a draft
+ * leaving the provider off the identity, in place: edited while the
+ * identity was on and then abandoned for a credential, they would
+ * reach Core next to `jwt_path: ""`, which refuses them ("'role'
+ * applies to the JWT login"); Core only clears the companions a
+ * request leaves alone. */
+export function dropIdentityCompanions(rest: Record<string, unknown>) {
+  for (const field of IDENTITY_COMPANIONS) delete rest[field];
+}
+
+/** The companions a kind's workload identity needs: Core refuses the
+ * identity without them (400). */
+const REQUIRED_COMPANIONS: Record<"Vault" | "Barbican", IdentityCompanion[]> = {
+  Vault: ["role"],
+  Barbican: ["federation_idp", "project_id"],
+};
+
+/** Why a draft leaving a provider on a workload identity cannot be
+ * saved: a companion the kind needs is neither stored nor set (or
+ * is cleared), in Core's words. `undefined` when the kind takes the
+ * identity as drafted (any kind without companions included). */
+export function identityCompanionsMissing(
+  kind: "Vault" | "Barbican" | undefined,
+  stored: Partial<Record<IdentityCompanion, string | null | undefined>>,
+  draft: Partial<Record<IdentityCompanion, string | null | undefined>>,
+): string | undefined {
+  if (!kind) return undefined;
+  const missing = REQUIRED_COMPANIONS[kind].some((field) => {
+    const value = draft[field] ?? stored[field];
+    return !value?.trim();
+  });
+  return missing ? identityCompanionsError(kind) : undefined;
+}
 
 /** The connection fields of a provider config draft. */
 type ConnectionDraft = {

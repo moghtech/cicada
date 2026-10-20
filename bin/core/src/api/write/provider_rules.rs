@@ -18,7 +18,7 @@ use mogh_error::{
 };
 
 /// The Vault settings of a provider request, by field name:
-/// `namespace`, `kv_mount`, `approle_mount` (decision D18).
+/// `namespace`, `kv_mount`, `auth_mount` (decision D18).
 pub(super) type VaultSettingFields<'a> =
   [(&'static str, Option<&'a str>); 3];
 
@@ -56,7 +56,7 @@ pub(super) fn validate_vault_settings(
 /// segment is plain: no empty, `.` or `..` segment, no `%`, `?`,
 /// `#`, `\` or control character, [vault::valid_path_mode_name]'s
 /// rule for what reaches a Vault url. The mounts are such urls
-/// (`/v1/{kv_mount}/data/...`, `/v1/{approle_mount}/login`), and a
+/// (`/v1/{kv_mount}/data/...`, `/v1/{auth_mount}/login`), and a
 /// dot segment or a `?` there would aim the provider's token or its
 /// AppRole secret id at another Vault api path. The namespace is
 /// sent as a header: printable ASCII. The AppRole mount is an auth
@@ -92,7 +92,7 @@ pub(super) fn validate_vault_setting(
       "it is sent as a header, in printable ASCII",
     ));
   }
-  if field == "approle_mount" && !value.starts_with("auth/") {
+  if field == "auth_mount" && !value.starts_with("auth/") {
     return refused(String::from(
       "an auth method is mounted under 'auth/', eg. 'auth/approle'",
     ));
@@ -480,11 +480,14 @@ pub(super) fn ensure_cicada_connection(
 }
 
 /// The connection rules of the Barbican provider kinds (secret,
-/// key): the Keystone `auth_endpoint` and the application
-/// credential id are required.
+/// key): the Keystone `auth_endpoint` is required, and so is the
+/// application credential id, unless the provider logs in with a
+/// workload identity (`federated`: `jwt_path` set, see
+/// [validate_identity] for the fields that login takes).
 pub(super) fn ensure_barbican_connection(
   auth_endpoint: Option<&str>,
   credential_id: Option<&str>,
+  federated: bool,
 ) -> mogh_error::Result<()> {
   if auth_endpoint.is_none() {
     return Err(
@@ -494,15 +497,171 @@ pub(super) fn ensure_barbican_connection(
       .status_code(StatusCode::BAD_REQUEST),
     );
   }
-  if credential_id.is_none() {
+  if credential_id.is_none() && !federated {
     return Err(
       mogh_error::anyhow::anyhow!(
-        "Barbican kind requires 'credential_id' (Keystone application credential id)"
+        "Barbican kind requires 'credential_id' (Keystone application credential id), or 'jwt_path' for Keystone's federated login"
       )
       .status_code(StatusCode::BAD_REQUEST),
     );
   }
   Ok(())
+}
+
+/// The workload identity of a provider request, as the write api
+/// takes it: the token file, and the companions the kind's login
+/// uses. Normalized: trimmed, the empty string and an absent field
+/// both None (on an update, the values merged with the stored ones).
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct Identity<'a> {
+  pub jwt_path: Option<&'a str>,
+  /// Vault: the JWT login's role.
+  pub role: Option<&'a str>,
+  /// Barbican: Keystone's federated login.
+  pub federation_idp: Option<&'a str>,
+  pub federation_protocol: Option<&'a str>,
+  pub project_id: Option<&'a str>,
+}
+
+/// What a provider kind does with a workload identity token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum IdentityLogin {
+  /// `{auth_mount}/login` with the role and the token.
+  Vault,
+  /// Keystone's federated login, scoped to the project.
+  Barbican,
+  /// The remote Core's `/auth/token` exchange.
+  Cicada,
+  /// The kind has no login taking one (OvhKms, Git).
+  None,
+}
+
+/// The workload identity rules of a create, or of an update on the
+/// merged values (400 on a break): `jwt_path` only on a kind with a
+/// login for it, never alongside a credential (inline or files:
+/// `holds_credential`) nor the `credential_id` of the kind's other
+/// auth mode, and with the companions its login needs (Vault's
+/// `role`, Barbican's `federation_idp` and `project_id`). The
+/// companions only on their kind, and only with `jwt_path`. `kind`
+/// names the kind in the errors.
+pub(super) fn validate_identity(
+  kind: &str,
+  login: IdentityLogin,
+  identity: Identity<'_>,
+  credential_id: Option<&str>,
+  holds_credential: bool,
+) -> mogh_error::Result<()> {
+  let refuse = |message: &str| {
+    Err(
+      mogh_error::anyhow::anyhow!("{message}")
+        .status_code(StatusCode::BAD_REQUEST),
+    )
+  };
+  let federation = identity.federation_idp.is_some()
+    || identity.federation_protocol.is_some()
+    || identity.project_id.is_some();
+  if identity.role.is_some() && login != IdentityLogin::Vault {
+    return refuse("'role' only applies to 'Vault' kind providers");
+  }
+  if federation && login != IdentityLogin::Barbican {
+    return refuse(
+      "'federation_idp' / 'federation_protocol' / 'project_id' only \
+      apply to 'Barbican' kind providers",
+    );
+  }
+  if identity.jwt_path.is_none() {
+    if identity.role.is_some() {
+      return refuse(
+        "'role' applies to the JWT login: set 'jwt_path'",
+      );
+    }
+    if federation {
+      return refuse(
+        "'federation_idp' / 'federation_protocol' / 'project_id' \
+        apply to Keystone's federated login: set 'jwt_path'",
+      );
+    }
+    return Ok(());
+  }
+  match login {
+    IdentityLogin::None => {
+      return Err(
+        mogh_error::anyhow::anyhow!(
+          "'jwt_path' does not apply to '{kind}' kind providers: no \
+          login of theirs takes a workload identity token"
+        )
+        .status_code(StatusCode::BAD_REQUEST),
+      );
+    }
+    IdentityLogin::Vault => {
+      if identity.role.is_none() {
+        return refuse(
+          "'jwt_path' on a Vault provider needs 'role': the role of \
+          the JWT login at 'auth_mount'",
+        );
+      }
+      if credential_id.is_some() {
+        return refuse(
+          "'credential_id' (the AppRole role id) does not apply with \
+          'jwt_path': the provider logs in with the workload identity \
+          token",
+        );
+      }
+    }
+    IdentityLogin::Barbican => {
+      if identity.federation_idp.is_none()
+        || identity.project_id.is_none()
+      {
+        return refuse(
+          "'jwt_path' on a Barbican provider needs 'federation_idp' \
+          and 'project_id': the identity provider of Keystone's \
+          federated login, and the project to scope the token to",
+        );
+      }
+      if credential_id.is_some() {
+        return refuse(
+          "'credential_id' (an application credential) does not \
+          apply with 'jwt_path': the provider logs in with the \
+          workload identity token",
+        );
+      }
+    }
+    IdentityLogin::Cicada => {
+      if credential_id.is_some() {
+        return refuse(
+          "'credential_id' (api key auth) does not apply with \
+          'jwt_path': the workload identity token is exchanged at the \
+          remote Core",
+        );
+      }
+    }
+  }
+  if holds_credential {
+    return refuse(
+      "'jwt_path' cannot be combined with a credential (an inline one \
+      or the credential file paths): a provider authenticates with \
+      its workload identity or with a credential",
+    );
+  }
+  Ok(())
+}
+
+/// A login setting of a request (`role`, the federation fields, the
+/// GitHub App ids): trimmed, the empty string as absent (a clear on
+/// an update), and no control character (400). `field` names it in
+/// the error.
+pub(super) fn login_setting(
+  field: &str,
+  value: Option<String>,
+) -> mogh_error::Result<Option<String>> {
+  let Some(value) = value else {
+    return Ok(None);
+  };
+  let value = value.trim();
+  if value.is_empty() {
+    return Ok(None);
+  }
+  crate::names::validate_plain_name(field, value).map(Some)
 }
 
 /// A Cicada provider credential parsed for the auth mode

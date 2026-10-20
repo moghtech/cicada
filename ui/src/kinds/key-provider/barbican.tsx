@@ -2,18 +2,21 @@ import { PasswordInput, TextInput } from "@mantine/core";
 import { type KeyProviderKindModule } from ".";
 import {
   BARBICAN_CONNECTION_VALIDATORS,
+  BARBICAN_IDENTITY,
   BARBICAN_LABELS,
   BarbicanConnectionFields,
 } from "@/kinds/shared/connections";
+import { identityValidators } from "@/lib/kind-modules";
 
 /** Everything OpenStack Key Manager (Barbican) specific in the
  * frontend: create form fields + validation, and the provider
  * page config labels. */
 export const Barbican: KeyProviderKindModule = {
   description:
-    "The connection to an OpenStack Key Manager (Barbican), authenticated against Keystone with an application credential. Keys created on it are stored as Key Manager secrets.",
+    "The connection to an OpenStack Key Manager (Barbican), authenticated against Keystone with an application credential or a workload identity (the federated login). Keys created on it are stored as Key Manager secrets.",
   validate: {
     ...BARBICAN_CONNECTION_VALIDATORS,
+    ...identityValidators(BARBICAN_IDENTITY),
     credential: (credential, values) =>
       values.credential_source === "Database" && !credential
         ? "Application credential secret is required"
@@ -43,4 +46,5 @@ export const Barbican: KeyProviderKindModule = {
       />
     ),
   labels: BARBICAN_LABELS,
+  identity: BARBICAN_IDENTITY,
 };

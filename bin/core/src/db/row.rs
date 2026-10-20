@@ -720,6 +720,7 @@ pub fn filesystem_provider_record(
       "encryption_key",
     )?,
     token_path: r.try_get("token_path")?,
+    jwt_path: r.try_get("jwt_path")?,
     last_sync: get_opt_ts(r, "last_sync")?,
     archived: get_opt_ts(r, "archived")?,
     created_at: get_ts(r, "created_at")?,
@@ -740,7 +741,8 @@ pub fn key_provider_record(
     credential_id: r.try_get("credential_id")?,
     namespace: r.try_get("namespace")?,
     kv_mount: r.try_get("kv_mount")?,
-    approle_mount: r.try_get("approle_mount")?,
+    auth_mount: r.try_get("auth_mount")?,
+    role: r.try_get("role")?,
     // The credential envelope itself is never mapped onto the
     // record: it is write-only over the API, and read via
     // get_key_provider_credential when loading a key.
@@ -754,6 +756,10 @@ pub fn key_provider_record(
     token_path: r.try_get("token_path")?,
     certificate_path: r.try_get("certificate_path")?,
     certificate_key_path: r.try_get("certificate_key_path")?,
+    federation_idp: r.try_get("federation_idp")?,
+    federation_protocol: r.try_get("federation_protocol")?,
+    project_id: r.try_get("project_id")?,
+    jwt_path: r.try_get("jwt_path")?,
     archived: get_opt_ts(r, "archived")?,
     created_at: get_ts(r, "created_at")?,
     updated_at: get_ts(r, "updated_at")?,
@@ -772,7 +778,8 @@ pub fn secret_provider_record(
     credential_id: r.try_get("credential_id")?,
     namespace: r.try_get("namespace")?,
     kv_mount: r.try_get("kv_mount")?,
-    approle_mount: r.try_get("approle_mount")?,
+    auth_mount: r.try_get("auth_mount")?,
+    role: r.try_get("role")?,
     // The credential envelope itself is never mapped onto the
     // record: it is write-only over the API, and read with the key
     // it rests under when resolving
@@ -785,6 +792,10 @@ pub fn secret_provider_record(
       "encryption_key",
     )?,
     token_path: r.try_get("token_path")?,
+    federation_idp: r.try_get("federation_idp")?,
+    federation_protocol: r.try_get("federation_protocol")?,
+    project_id: r.try_get("project_id")?,
+    jwt_path: r.try_get("jwt_path")?,
     cache_ttl_secs: r.try_get::<i64, _>("cache_ttl_secs")? as u64,
     archived: get_opt_ts(r, "archived")?,
     created_at: get_ts(r, "created_at")?,

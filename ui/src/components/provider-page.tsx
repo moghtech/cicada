@@ -11,7 +11,11 @@ import { type EndpointReentry } from "@/lib/endpoint-reentry";
 import { useInvalidate, useUser, useWrite } from "@/lib/hooks";
 import { hostPathDescription } from "@/lib/host-paths";
 import { ICONS } from "@/lib/icons";
-import { type ProviderKindLabels } from "@/lib/kind-modules";
+import {
+  IDENTITY_PATH_INPUT,
+  type KindIdentity,
+  type ProviderKindLabels,
+} from "@/lib/kind-modules";
 import { plainNameError } from "@/lib/names";
 import { checkedRename } from "@/lib/rename";
 import { PasswordInput, Stack } from "@mantine/core";
@@ -19,6 +23,7 @@ import { notifications } from "@mantine/notifications";
 import { Types } from "cicada_client";
 import {
   ConfigItem,
+  type ConfigFieldArgs,
   type ConfigGroupArgs,
   EntityHeader,
   Section,
@@ -267,8 +272,9 @@ export function ProviderPageHeader({
 /**
  * A provider page's Details section: the archive state (with the
  * restore and the page's `actions`, eg. Test), the page's `rows`, the
- * auth mode of a kind with auth modes (`auth`: admins only, the record
- * is redacted for anyone else), the stored credential, the page's
+ * auth of a kind with auth modes (`auth`: admins only, the record
+ * is redacted for anyone else), the stored credential (or the
+ * workload identity, `identity`: its token file path), the page's
  * `moreRows` and the timestamps. `alert` goes first.
  */
 export function ProviderDetails({
@@ -280,6 +286,7 @@ export function ProviderDetails({
   rows,
   auth,
   credentialPaths,
+  identity,
   credentialNone,
   moreRows,
 }: {
@@ -291,6 +298,9 @@ export function ProviderDetails({
   rows?: ReactNode;
   auth: boolean;
   credentialPaths: (string | undefined)[];
+  /** The workload identity token file path, when the provider
+   * authenticates with one. */
+  identity?: string | null;
   /** How a provider without a credential reads, for a kind which may
    * have none. */
   credentialNone?: string;
@@ -313,11 +323,15 @@ export function ProviderDetails({
         />
         {rows}
         {page.isAdmin && auth && (
-          <ProviderAuthRow credentialId={provider.credential_id} />
+          <ProviderAuthRow
+            credentialId={provider.credential_id}
+            jwtPath={identity}
+          />
         )}
         <CredentialRow
           credentialSet={provider.credential_set}
           paths={credentialPaths}
+          identity={identity}
           none={credentialNone}
         />
         {moreRows}
@@ -349,7 +363,8 @@ type CredentialDraft = {
  * paths), the encryption key of the inline credential, a new inline
  * credential and the credential file path. The inputs are exclusive
  * (setting one greys the others out), which the page decides through
- * the `*Disabled` flags.
+ * the `*Disabled` flags. A kind with a workload identity adds its
+ * inputs after these ([identityFields]).
  */
 export function credentialFields<T extends CredentialDraft>({
   provider,
@@ -368,7 +383,8 @@ export function credentialFields<T extends CredentialDraft>({
   /** The kind's labels for the draft auth mode. */
   labels: ProviderKindLabels;
   reentry: EndpointReentry;
-  /** The stored credential file paths are sent again. */
+  /** The stored credential file paths (or the workload identity
+   * token file path) are sent again. */
   resend: boolean;
   superAdmin: boolean;
   notice: {
@@ -376,6 +392,9 @@ export function credentialFields<T extends CredentialDraft>({
     credential: string;
     /** The provider reads its credential from files (none inline). */
     storedFiles: boolean;
+    /** The provider authenticates with a workload identity (no
+     * credential at all). */
+    identity?: boolean;
     resendDisabled: boolean;
     hint?: string;
     note?: string;
@@ -408,6 +427,7 @@ export function credentialFields<T extends CredentialDraft>({
         reentry={reentry}
         credential={notice.credential}
         storedFiles={notice.storedFiles}
+        identity={notice.identity}
         superAdmin={superAdmin}
         resend={resend}
         onResend={(resend_credential_files) => set({ resend_credential_files })}
@@ -470,5 +490,73 @@ export function credentialFields<T extends CredentialDraft>({
       disabled: tokenPathDisabled,
     },
   };
+  return fields as unknown as ConfigGroupArgs<T>["fields"];
+}
+
+/**
+ * The workload identity fields of a provider page's Credential group,
+ * after [credentialFields] on a kind taking one: the token file path
+ * (set or changed by a super admin, like a credential file path;
+ * cleared by any admin, so the input stays open to them while a path
+ * is stored) and the kind's companion inputs, shown while the draft
+ * leaves the provider on the identity (`on`). Setting the path
+ * switches the provider off its credential, and a credential entered
+ * switches it off the identity: the page greys out the other side
+ * (`disabled`).
+ */
+export function identityFields<T>({
+  identity,
+  on,
+  stored,
+  superAdmin,
+  disabled,
+  locked,
+  error,
+}: {
+  identity: KindIdentity;
+  /** The draft leaves the provider on the workload identity. */
+  on: boolean;
+  /** The stored token file path, if any. */
+  stored: string | null | undefined;
+  superAdmin: boolean;
+  /** The inputs are off limits: a credential or credential file path
+   * is being entered, or the page is read only. */
+  disabled: boolean;
+  /** Why the viewer may not change them, if so (key providers). */
+  locked?: string;
+  /** Why the draft's identity cannot be saved, at the path input. */
+  error?: string | null;
+}): ConfigGroupArgs<T>["fields"] {
+  const describe = (description: string) =>
+    locked ? `${description} ${locked}` : description;
+  const fields: Record<string, ConfigFieldArgs> = {
+    jwt_path: {
+      label: IDENTITY_PATH_INPUT.label,
+      placeholder: IDENTITY_PATH_INPUT.placeholder,
+      description: describe(
+        hostPathDescription(
+          `${IDENTITY_PATH_INPUT.description} ${identity.description} Setting it switches the provider off its credential; clearing it needs a credential in the same request.`,
+          superAdmin,
+        ),
+      ),
+      type: "string",
+      disabled: disabled || !!locked || (!superAdmin && !stored),
+      error,
+    },
+  };
+  for (const field of identity.fields) {
+    fields[field.field] = {
+      label: field.label,
+      placeholder: field.placeholder,
+      description: describe(
+        field.required
+          ? `${field.description} Required with the workload identity.`
+          : field.description,
+      ),
+      type: "string",
+      hidden: !on,
+      disabled: disabled || !!locked,
+    };
+  }
   return fields as unknown as ConfigGroupArgs<T>["fields"];
 }

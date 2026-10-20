@@ -9,8 +9,10 @@ export type { CredentialSource } from "@/lib/kind-modules";
 import type { CredentialSource } from "@/lib/kind-modules";
 import {
   mergeKindValidators,
+  type AnyCredentialSource,
   type AuthMode,
   type KindAuthModes,
+  type KindIdentity,
   type ProviderKindLabels,
 } from "@/lib/kind-modules";
 import { validateRemoteEnvironmentRef } from "@/lib/environment";
@@ -31,7 +33,7 @@ export type CreateSecretProviderValues = {
    * settings, empty when unset. */
   namespace: string;
   kv_mount: string;
-  approle_mount: string;
+  auth_mount: string;
   /** Kinds with auth modes (Cicada): how the provider authenticates,
    * which decides whether `credential_id` is sent. */
   auth_mode: AuthMode;
@@ -39,6 +41,14 @@ export type CreateSecretProviderValues = {
   credential: string;
   encryption_key: string;
   token_path: string;
+  /** The workload identity (`Identity` source, sent for no other):
+   * the token file path, and the kind's companions (Vault's role,
+   * Barbican's federation idp / protocol / project). */
+  jwt_path: string;
+  role: string;
+  federation_idp: string;
+  federation_protocol: string;
+  project_id: string;
 };
 
 /** Everything the frontend needs to support a secret provider kind
@@ -53,6 +63,10 @@ export interface SecretProviderKindModule {
   /** The kind's auth modes (Cicada): an Auth select follows the
    * kind fields, and the credential labels follow the mode. */
   auth?: KindAuthModes;
+  /** The kind's workload identity (every kind): the `Identity`
+   * credential source is offered, with the kind's companion
+   * inputs. */
+  identity?: KindIdentity;
   /** The mapping modes the kind supports. Default: all. */
   modes?: Types.SecretMappingMode[];
   /** Validators for the kind specific fields.
@@ -61,9 +75,12 @@ export interface SecretProviderKindModule {
     string,
     (value: string, values: CreateSecretProviderValues) => string | null
   >;
-  /** Inputs rendered below the kind selector while selected. */
+  /** Inputs rendered below the kind selector while selected (the
+   * credential source decides which apply: a workload identity
+   * takes no credential id). */
   Fields: (props: {
     form: UseFormReturnType<CreateSecretProviderValues>;
+    credentialSource?: AnyCredentialSource;
   }) => ReactNode;
 }
 

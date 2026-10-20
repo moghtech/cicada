@@ -1,10 +1,15 @@
 import { describe, expect, it } from "vitest";
 import { CREDENTIAL_ID_REENTRY_ERROR } from "./cicada";
 import { ENDPOINT_REENTRY_ERROR } from "./endpoint-reentry";
+import { HOST_PATH_SUPER_ADMIN } from "./host-paths";
 import {
   connectionError,
   credentialMove,
+  IDENTITY_CLEAR_NEEDS_CREDENTIAL,
+  IDENTITY_CREDENTIAL_CONFLICT,
+  identityCompanionsMissing,
   planConnection,
+  planIdentity,
   reentryError,
 } from "./provider-save";
 
@@ -129,5 +134,105 @@ describe("credentialMove", () => {
     expect(
       credentialMove({ ...provider, credential_set: false }, "key-2", false),
     ).toBeUndefined();
+  });
+});
+
+describe("planIdentity", () => {
+  const PATH = "/var/run/secrets/tokens/cicada";
+  const plan = (over: Partial<Parameters<typeof planIdentity>[0]>) =>
+    planIdentity({
+      stored: undefined,
+      draft: undefined,
+      credentialSent: false,
+      resend: false,
+      superAdmin: true,
+      ...over,
+    });
+
+  it("leaves a provider without one alone", () => {
+    expect(plan({})).toEqual({ on: false });
+    expect(plan({ credentialSent: true })).toEqual({ on: false });
+    // A blank draft on a provider without one is nothing.
+    expect(plan({ draft: "" })).toEqual({ on: false });
+  });
+
+  it("sets a new path, a super admin's", () => {
+    expect(plan({ draft: PATH })).toEqual({ on: true, jwt_path: PATH });
+    expect(plan({ draft: PATH, superAdmin: false })).toEqual({
+      on: true,
+      error: HOST_PATH_SUPER_ADMIN,
+    });
+    // The stored path sent back by a plain admin is no change.
+    expect(
+      plan({ stored: PATH, draft: ` ${PATH} `, superAdmin: false }),
+    ).toEqual({ on: true, jwt_path: ` ${PATH} ` });
+  });
+
+  it("refuses a path next to a credential", () => {
+    expect(plan({ draft: PATH, credentialSent: true })).toEqual({
+      on: true,
+      error: IDENTITY_CREDENTIAL_CONFLICT,
+    });
+  });
+
+  it("keeps the stored identity, resent for a new endpoint", () => {
+    expect(plan({ stored: PATH })).toEqual({ on: true, jwt_path: undefined });
+    expect(plan({ stored: PATH, resend: true })).toEqual({
+      on: true,
+      jwt_path: PATH,
+    });
+  });
+
+  it("clears the stored identity with a credential, never without", () => {
+    expect(plan({ stored: PATH, credentialSent: true })).toEqual({
+      on: false,
+      jwt_path: "",
+    });
+    expect(plan({ stored: PATH, draft: "", credentialSent: true })).toEqual({
+      on: false,
+      jwt_path: "",
+    });
+    expect(plan({ stored: PATH, draft: " " })).toEqual({
+      on: false,
+      error: IDENTITY_CLEAR_NEEDS_CREDENTIAL,
+    });
+    // Any admin may clear it.
+    expect(
+      plan({
+        stored: PATH,
+        draft: "",
+        credentialSent: true,
+        superAdmin: false,
+      }),
+    ).toEqual({ on: false, jwt_path: "" });
+  });
+});
+
+describe("identityCompanionsMissing", () => {
+  it("needs a Vault role, stored or drafted, not cleared", () => {
+    expect(identityCompanionsMissing("Vault", {}, {})).toMatch(/needs 'role'/);
+    expect(
+      identityCompanionsMissing("Vault", { role: "r" }, {}),
+    ).toBeUndefined();
+    expect(
+      identityCompanionsMissing("Vault", {}, { role: "r" }),
+    ).toBeUndefined();
+    expect(
+      identityCompanionsMissing("Vault", { role: "r" }, { role: " " }),
+    ).toMatch(/needs 'role'/);
+  });
+
+  it("needs a Barbican idp and project, and nothing of other kinds", () => {
+    expect(
+      identityCompanionsMissing("Barbican", { federation_idp: "k8s" }, {}),
+    ).toMatch(/needs 'federation_idp' and 'project_id'/);
+    expect(
+      identityCompanionsMissing(
+        "Barbican",
+        { federation_idp: "k8s" },
+        { project_id: "p" },
+      ),
+    ).toBeUndefined();
+    expect(identityCompanionsMissing(undefined, {}, {})).toBeUndefined();
   });
 });

@@ -42,14 +42,16 @@ describe("runProviderSave", () => {
 });
 
 describe("ProviderAuthRow", () => {
-  it("names the api key, or the signing key", () => {
+  it("names the api key, the signing key, or the workload identity", () => {
     renderApp(
       <>
         <ProviderAuthRow credentialId="K_abc_K" />
         <ProviderAuthRow credentialId={null} />
+        <ProviderAuthRow credentialId={null} jwtPath="/run/token" />
       </>,
     );
     expect(screen.getByText(/K_abc_K/)).toBeInTheDocument();
     expect(screen.getByText("Signing Key")).toBeInTheDocument();
+    expect(screen.getByText("Workload Identity")).toBeInTheDocument();
   });
 });

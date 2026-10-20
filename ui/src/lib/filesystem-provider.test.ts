@@ -2,6 +2,11 @@ import { Types } from "cicada_client";
 import { describe, expect, it } from "vitest";
 import { CREDENTIAL_ID_REENTRY_ERROR } from "./cicada";
 import { ENDPOINT_REENTRY_ERROR } from "./endpoint-reentry";
+import { HOST_PATH_SUPER_ADMIN } from "./host-paths";
+import {
+  IDENTITY_CLEAR_NEEDS_CREDENTIAL,
+  IDENTITY_CREDENTIAL_CONFLICT,
+} from "./provider-save";
 import { kindModule } from "@/kinds/filesystem-provider";
 import {
   type FilesystemProviderConfig,
@@ -302,5 +307,95 @@ describe("planFilesystemProviderSave for Cicada providers", () => {
         true,
       ).error,
     ).toBeUndefined();
+  });
+});
+
+describe("planFilesystemProviderSave for Cicada workload identities", () => {
+  const PATH = "/var/run/secrets/tokens/cicada";
+  const SIGNING_KEY =
+    "MC4CAQAwBQYDK2VwBCIEINTuctv5E1hK1bbY8fdp+K06/nwoy/HU++CXqI9EdVhC";
+  const cicada = (
+    over: Partial<Types.FilesystemProviderRecord> = {},
+  ): Types.FilesystemProviderRecord =>
+    ({
+      id: "fsprov-3",
+      name: "remote",
+      kind: Types.FilesystemProviderKind.Cicada,
+      endpoint: "https://cicada.example",
+      credential_set: false,
+      jwt_path: PATH,
+      ...over,
+    }) as unknown as Types.FilesystemProviderRecord;
+
+  it("switches a provider to a workload identity", () => {
+    const plan = planFilesystemProviderSave(
+      cicada({ jwt_path: undefined, credential_set: true }),
+      { jwt_path: PATH },
+      true,
+    );
+    expect(plan).toEqual({
+      reentry: { required: false, satisfied: true },
+      update: { id: "fsprov-3", jwt_path: PATH },
+      moveKey: undefined,
+    });
+  });
+
+  it("refuses an identity next to a credential, and a plain admin's", () => {
+    expect(
+      planFilesystemProviderSave(
+        cicada({ jwt_path: undefined, credential_set: true }),
+        { jwt_path: PATH, credential: SIGNING_KEY },
+        true,
+      ).error,
+    ).toBe(IDENTITY_CREDENTIAL_CONFLICT);
+    expect(
+      planFilesystemProviderSave(
+        cicada({ jwt_path: undefined, credential_set: true }),
+        { jwt_path: PATH },
+        false,
+      ).error,
+    ).toBe(HOST_PATH_SUPER_ADMIN);
+  });
+
+  it("clears the identity along with a credential, never on its own", () => {
+    expect(
+      planFilesystemProviderSave(cicada(), { jwt_path: "" }, false).error,
+    ).toBe(IDENTITY_CLEAR_NEEDS_CREDENTIAL);
+    expect(
+      planFilesystemProviderSave(cicada(), { credential: SIGNING_KEY }, false)
+        .update,
+    ).toEqual({
+      id: "fsprov-3",
+      credential: SIGNING_KEY,
+      encryption_key: undefined,
+      jwt_path: "",
+    });
+    // Nor by clearing the credential: a remote Core always needs
+    // one or the other.
+    expect(
+      planFilesystemProviderSave(cicada(), { clear_credential: true }, false)
+        .error,
+    ).toMatch(/always needs a credential or a workload identity/);
+  });
+
+  it("needs the token file path again for a new endpoint", () => {
+    expect(
+      planFilesystemProviderSave(
+        cicada(),
+        { endpoint: "https://cicada.other" },
+        true,
+      ).error,
+    ).toBe(ENDPOINT_REENTRY_ERROR);
+    expect(
+      planFilesystemProviderSave(
+        cicada(),
+        { endpoint: "https://cicada.other", resend_credential_files: true },
+        true,
+      ).update,
+    ).toEqual({
+      id: "fsprov-3",
+      endpoint: "https://cicada.other",
+      jwt_path: PATH,
+    });
   });
 });

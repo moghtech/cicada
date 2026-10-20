@@ -572,7 +572,7 @@ mod tests {
         credential_id: None,
         namespace: None,
         kv_mount: None,
-        approle_mount: None,
+        auth_mount: None,
         credential_set: false,
         encryption_key: None,
         token_path: Some(String::new()),
@@ -580,6 +580,11 @@ mod tests {
         archived: None,
         created_at: Default::default(),
         updated_at: Default::default(),
+        role: None,
+        federation_idp: None,
+        federation_protocol: None,
+        project_id: None,
+        jwt_path: None,
       },
     )
   }

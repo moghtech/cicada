@@ -1,6 +1,7 @@
 import { installDomShims, renderApp } from "@/test/render";
 import { CREDENTIAL_ID_REENTRY_ERROR } from "@/lib/cicada";
 import { ENDPOINT_REENTRY_ERROR } from "@/lib/endpoint-reentry";
+import { HOST_PATH_SUPER_ADMIN } from "@/lib/host-paths";
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { notifications } from "@mantine/notifications";
 import { Types } from "cicada_client";
@@ -447,6 +448,252 @@ describe("KeyProviderPage Cicada providers", () => {
         /Plain http: the API secret, the API tokens and the key material/,
       ),
     ).toBeInTheDocument();
+  });
+});
+
+describe("KeyProviderPage workload identity", () => {
+  const PATH = "/var/run/secrets/tokens/cicada";
+  /** A Cicada provider on a workload identity. */
+  const IDENTITY = {
+    ...PROVIDER,
+    kind: Types.KeyProviderKind.Cicada,
+    endpoint: "https://cicada.test",
+    credential_set: false,
+    encryption_key: undefined,
+    jwt_path: PATH,
+  } as Types.KeyProviderRecord;
+  const SIGNING_KEY =
+    "MC4CAQAwBQYDK2VwBCIEINTuctv5E1hK1bbY8fdp+K06/nwoy/HU++CXqI9EdVhC";
+
+  /** The token file path input, once the user is in. */
+  async function pathInput() {
+    const input = (await screen.findByDisplayValue(PATH)) as HTMLInputElement;
+    await waitFor(() => expect(input).toBeEnabled());
+    return input;
+  }
+
+  /** The remote Core's address input, once the user is in. */
+  async function addressInput() {
+    const input = (await screen.findByDisplayValue(
+      "https://cicada.test",
+    )) as HTMLInputElement;
+    await waitFor(() => expect(input).toBeEnabled());
+    return input;
+  }
+
+  it("shows the identity in the details, and no auth mode", async () => {
+    serve(IDENTITY);
+    renderProvider();
+    expect(
+      await screen.findByText(`Workload identity: ${PATH}`),
+    ).toBeInTheDocument();
+    expect(screen.getByText("Workload Identity")).toBeInTheDocument();
+    // Neither the Auth select nor the api key: the token is
+    // exchanged at the remote.
+    await pathInput();
+    expect(screen.queryByDisplayValue("Signing Key")).not.toBeInTheDocument();
+    expect(screen.queryByDisplayValue("API Key")).not.toBeInTheDocument();
+    expect(screen.queryByText("Signing Key")).not.toBeInTheDocument();
+  });
+
+  it("lets a super admin change the token file path", async () => {
+    mocks.superAdmin.value = true;
+    serve(IDENTITY);
+    mocks.write.mockResolvedValue(IDENTITY);
+    renderProvider();
+    fireEvent.change(await pathInput(), {
+      target: { value: "/run/other-token" },
+    });
+    await save();
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith("UpdateKeyProvider", {
+        id: "kp1",
+        jwt_path: "/run/other-token",
+      }),
+    );
+  });
+
+  it("lets a plain admin only clear it, with a credential", async () => {
+    serve(IDENTITY);
+    mocks.write.mockResolvedValue(IDENTITY);
+    renderProvider();
+    const path = await pathInput();
+    fireEvent.change(path, { target: { value: "/run/other-token" } });
+    expect(await screen.findByText(HOST_PATH_SUPER_ADMIN)).toBeInTheDocument();
+    await save();
+    await waitFor(() =>
+      expect(notifications.show).toHaveBeenCalledWith({
+        message: HOST_PATH_SUPER_ADMIN,
+        color: "red",
+      }),
+    );
+    expect(mocks.write).not.toHaveBeenCalled();
+
+    // Blanked: a credential has to come along.
+    fireEvent.change(path, { target: { value: "" } });
+    fireEvent.click(
+      within(await screen.findByRole("dialog")).getByRole("button", {
+        name: "Save",
+      }),
+    );
+    await waitFor(() =>
+      expect(notifications.show).toHaveBeenCalledWith({
+        message: expect.stringMatching(/^Clearing the workload identity/),
+        color: "red",
+      }),
+    );
+    expect(mocks.write).not.toHaveBeenCalled();
+    // Off the identity, the Auth select shows (signing key: nothing
+    // is stored to tell) with the credential input.
+    const credential = await screen.findByPlaceholderText(
+      "MC4CAQAw… or -----BEGIN PRIVATE KEY-----",
+    );
+    fireEvent.change(credential, { target: { value: SIGNING_KEY } });
+    fireEvent.click(
+      within(await screen.findByRole("dialog")).getByRole("button", {
+        name: "Save",
+      }),
+    );
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith("UpdateKeyProvider", {
+        id: "kp1",
+        credential: SIGNING_KEY,
+        certificate: undefined,
+        certificate_key: undefined,
+        encryption_key: undefined,
+        jwt_path: "",
+      }),
+    );
+  });
+
+  it("switches off the identity with a credential alone", async () => {
+    serve(IDENTITY);
+    mocks.write.mockResolvedValue(IDENTITY);
+    renderProvider();
+    const path = await pathInput();
+    // No auth mode applies yet: the credential input reads neutrally.
+    expect(screen.getByText("New Credential")).toBeInTheDocument();
+    fireEvent.change(
+      screen.getByPlaceholderText("API secret, or a signing key's private key"),
+      { target: { value: SIGNING_KEY } },
+    );
+    // The identity input greys out, the Auth select appears, and the
+    // input reads as the mode's.
+    await waitFor(() => expect(path).toBeDisabled());
+    expect(screen.getByDisplayValue("Signing Key")).toBeInTheDocument();
+    expect(
+      screen.getByPlaceholderText("MC4CAQAw… or -----BEGIN PRIVATE KEY-----"),
+    ).toHaveValue(SIGNING_KEY);
+    await save();
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith(
+        "UpdateKeyProvider",
+        expect.objectContaining({ credential: SIGNING_KEY, jwt_path: "" }),
+      ),
+    );
+  });
+
+  it("asks for the token file path again for a new endpoint", async () => {
+    mocks.superAdmin.value = true;
+    serve(IDENTITY);
+    mocks.write.mockResolvedValue(IDENTITY);
+    renderProvider();
+    fireEvent.change(await addressInput(), {
+      target: { value: "https://cicada.other" },
+    });
+    expect(
+      await screen.findByText(
+        /never presents the stored workload identity token to a new endpoint/,
+      ),
+    ).toBeInTheDocument();
+    const label = await screen.findByText(
+      "Send the Workload Identity Token File Path Again",
+    );
+    let input: HTMLInputElement | null = null;
+    let node: HTMLElement | null = label;
+    while (node && !input) {
+      input = node.querySelector("input[type='checkbox']");
+      node = node.parentElement;
+    }
+    fireEvent.click(input!);
+    await waitFor(() =>
+      expect(
+        screen.queryByText("Enter the credential again"),
+      ).not.toBeInTheDocument(),
+    );
+    await save();
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith("UpdateKeyProvider", {
+        id: "kp1",
+        endpoint: "https://cicada.other",
+        jwt_path: PATH,
+      }),
+    );
+  });
+
+  it("tells a plain admin the identity file is a super admin's to resend", async () => {
+    serve(IDENTITY);
+    renderProvider();
+    fireEvent.change(await addressInput(), {
+      target: { value: "https://cicada.other" },
+    });
+    expect(
+      await screen.findByText(
+        /token file on the Core host is a super admin's to point the provider at/,
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText("Send the Workload Identity Token File Path Again"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("keeps the identity input from a plain admin on a provider without one", async () => {
+    serve(PROVIDER);
+    renderProvider();
+    await endpointInput();
+    const path = screen.getByPlaceholderText("/var/run/secrets/tokens/cicada");
+    expect(path).toBeDisabled();
+    expect(
+      screen.queryByRole("textbox", { name: "Role" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("lets a super admin switch a Vault provider to an identity, asking its role", async () => {
+    mocks.superAdmin.value = true;
+    serve(PROVIDER);
+    mocks.write.mockResolvedValue(PROVIDER);
+    renderProvider();
+    await endpointInput();
+    const path = screen.getByPlaceholderText("/var/run/secrets/tokens/cicada");
+    await waitFor(() => expect(path).toBeEnabled());
+    fireEvent.change(path, { target: { value: PATH } });
+    // The credential inputs grey out, the role shows.
+    await waitFor(() =>
+      expect(
+        screen.getByPlaceholderText("Vault token (or AppRole secret id)"),
+      ).toBeDisabled(),
+    );
+    const role = await screen.findByRole("textbox", { name: "Role" });
+    await save();
+    await waitFor(() =>
+      expect(notifications.show).toHaveBeenCalledWith({
+        message: "'jwt_path' on a Vault provider needs 'role'",
+        color: "red",
+      }),
+    );
+    fireEvent.change(role, { target: { value: "cicada" } });
+    fireEvent.click(
+      within(await screen.findByRole("dialog")).getByRole("button", {
+        name: "Save",
+      }),
+    );
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith("UpdateKeyProvider", {
+        id: "kp1",
+        jwt_path: PATH,
+        role: "cicada",
+      }),
+    );
   });
 });
 

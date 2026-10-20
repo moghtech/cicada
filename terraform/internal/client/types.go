@@ -191,25 +191,42 @@ type EncryptionKey struct {
 }
 
 type KeyProvider struct {
-	Id           string  `json:"id"`
-	Name         string  `json:"name"`
-	Kind         string  `json:"kind"`
-	Endpoint     string  `json:"endpoint"`
+	Id       string `json:"id"`
+	Name     string `json:"name"`
+	Kind     string `json:"kind"`
+	Endpoint string `json:"endpoint"`
+	// `Barbican` kind: the Keystone identity endpoint. `OvhKms` kind:
+	// the OAuth2 token endpoint of a service account login, nil for
+	// the default.
 	AuthEndpoint *string `json:"auth_endpoint"`
 	KmsId        *string `json:"kms_id"`
 	CredentialId *string `json:"credential_id"`
 	// The inline credential is write-only: the API only reports
-	// whether one is stored, and the bootstrap key wrapping it.
+	// whether one is stored, and the bootstrap key wrapping it. Both
+	// are false / nil on a provider reading credential files, or on
+	// a workload identity (`jwt_path`).
 	CredentialSet      bool    `json:"credential_set"`
 	EncryptionKey      *string `json:"encryption_key"`
 	TokenPath          *string `json:"token_path"`
 	CertificatePath    *string `json:"certificate_path"`
 	CertificateKeyPath *string `json:"certificate_key_path"`
 	// `Vault` kind only: the namespace (X-Vault-Namespace), and the KV
-	// v2 and AppRole mount paths; nil for the defaults.
-	Namespace    *string `json:"namespace"`
-	KvMount      *string `json:"kv_mount"`
-	ApproleMount *string `json:"approle_mount"`
+	// v2 and auth method (AppRole or JWT login) mount paths; nil for
+	// the defaults.
+	Namespace *string `json:"namespace"`
+	KvMount   *string `json:"kv_mount"`
+	AuthMount *string `json:"auth_mount"`
+	// `Vault` kind, with `jwt_path`: the role of the JWT login.
+	Role *string `json:"role"`
+	// `Barbican` kind, with `jwt_path`: Keystone's federated login (the
+	// identity provider, the protocol, nil for `openid`, and the project
+	// the token is scoped to).
+	FederationIdp      *string `json:"federation_idp"`
+	FederationProtocol *string `json:"federation_protocol"`
+	ProjectId          *string `json:"project_id"`
+	// The workload identity token file on the Core host, nil when the
+	// provider holds a credential instead.
+	JwtPath *string `json:"jwt_path"`
 	// Archive timestamp: non-nil marks a soft-deleted record
 	// (Cicada archives before delete).
 	Archived  *string `json:"archived"`
@@ -225,16 +242,30 @@ type SecretProvider struct {
 	AuthEndpoint *string `json:"auth_endpoint"`
 	CredentialId *string `json:"credential_id"`
 	// The inline credential is write-only: the API only reports
-	// whether one is stored, and the key it is encrypted under.
+	// whether one is stored, and the key it is encrypted under. Both
+	// are false / nil on a provider reading a credential file, or on
+	// a workload identity (`jwt_path`).
 	CredentialSet bool    `json:"credential_set"`
 	EncryptionKey *string `json:"encryption_key"`
 	TokenPath     *string `json:"token_path"`
 	CacheTtlSecs  int64   `json:"cache_ttl_secs"`
 	// `Vault` kind only: the namespace (X-Vault-Namespace), and the KV
-	// v2 and AppRole mount paths; nil for the defaults.
-	Namespace    *string `json:"namespace"`
-	KvMount      *string `json:"kv_mount"`
-	ApproleMount *string `json:"approle_mount"`
+	// v2 and auth method (AppRole or JWT login) mount paths; nil for
+	// the defaults.
+	Namespace *string `json:"namespace"`
+	KvMount   *string `json:"kv_mount"`
+	AuthMount *string `json:"auth_mount"`
+	// `Vault` kind, with `jwt_path`: the role of the JWT login.
+	Role *string `json:"role"`
+	// `Barbican` kind, with `jwt_path`: Keystone's federated login (the
+	// identity provider, the protocol, nil for `openid`, and the project
+	// the token is scoped to).
+	FederationIdp      *string `json:"federation_idp"`
+	FederationProtocol *string `json:"federation_protocol"`
+	ProjectId          *string `json:"project_id"`
+	// The workload identity token file on the Core host, nil when the
+	// provider holds a credential instead.
+	JwtPath *string `json:"jwt_path"`
 	// Archive timestamp: non-nil marks a soft-deleted record
 	// (Cicada archives before delete).
 	Archived  *string `json:"archived"`
@@ -262,7 +293,7 @@ type FilesystemProvider struct {
 	Kind     string `json:"kind"`
 	Endpoint string `json:"endpoint"`
 	// Cicada kind: the remote api key (api key auth), nil for signing
-	// key auth; always nil for Git.
+	// key auth or a workload identity; always nil for Git.
 	CredentialId     *string `json:"credential_id"`
 	PollIntervalSecs int64   `json:"poll_interval_secs"`
 	// The inline credential is write-only: the API only reports
@@ -270,7 +301,10 @@ type FilesystemProvider struct {
 	CredentialSet bool    `json:"credential_set"`
 	EncryptionKey *string `json:"encryption_key"`
 	TokenPath     *string `json:"token_path"`
-	LastSync      *string `json:"last_sync"`
+	// Cicada kind: the workload identity token file on the Core host,
+	// nil when the provider holds a credential instead.
+	JwtPath  *string `json:"jwt_path"`
+	LastSync *string `json:"last_sync"`
 	// Archive timestamp: non-nil marks a soft-deleted record
 	// (Cicada archives before delete).
 	Archived  *string `json:"archived"`

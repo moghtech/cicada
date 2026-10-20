@@ -44,18 +44,17 @@ pub struct SecretProviderRecord {
   /// The Keystone identity endpoint used to authenticate,
   /// eg. `https://keystone.example.com:5000`.
   pub auth_endpoint: Option<String>,
-  /// For Vault providers (optional):
-  /// The AppRole role id. When set, the provider logs in through
-  /// `auth/approle/login` instead of using a static token, and
-  /// the credential (inline, or the file at `token_path`) holds
-  /// the secret id.
-  /// For Barbican providers:
-  /// The Keystone application credential id (UUID).
-  /// For Cicada providers (optional):
-  /// The remote api key (`K_…_K`); the credential then holds its
-  /// secret (`S_…_S`), exchanged for short-lived api tokens. When
-  /// null, the credential is the private key of a signing key of
-  /// the remote user, and every request is signed.
+  /// For Barbican providers, the Keystone application credential
+  /// id (UUID).
+  /// For Vault providers (optional), the AppRole role id. The
+  /// provider then logs in through `auth/approle/login` and the
+  /// credential holds the secret id.
+  /// For Cicada providers (optional), the remote api key
+  /// (`K_…_K`); the credential then holds its secret (`S_…_S`),
+  /// exchanged for short-lived api tokens. When null, the
+  /// credential is the private key of a signing key of the remote
+  /// user, and every request is signed, or (with `jwt_path`) the
+  /// workload identity token is exchanged at the remote.
   pub credential_id: Option<String>,
   /// For Vault providers (optional): the Vault namespace the
   /// provider works in, sent as `X-Vault-Namespace` with every
@@ -69,16 +68,21 @@ pub struct SecretProviderRecord {
   /// Null: the first segment of a mapping's `path` names the mount
   /// (`secret/app`: the location `app` of the mount `secret`).
   pub kv_mount: Option<String>,
-  /// For Vault providers (optional): the path the AppRole auth
-  /// method is mounted at, `auth/` included, used with
-  /// `credential_id` (AppRole auth): Core logs in at
-  /// `{approle_mount}/login`, eg. `auth/team-approle`. Null:
-  /// `auth/approle`.
-  pub approle_mount: Option<String>,
+  /// For Vault providers (optional): the path the auth method is
+  /// mounted at, `auth/` included, of the AppRole login (with
+  /// `credential_id`) or the JWT login (with `jwt_path`): Core
+  /// logs in at `{auth_mount}/login`, eg. `auth/team-approle`.
+  /// Null: `auth/approle` for AppRole, `auth/kubernetes` for a
+  /// JWT.
+  pub auth_mount: Option<String>,
+  /// For Vault providers with `jwt_path`: the role of the JWT
+  /// login.
+  pub role: Option<String>,
   /// Whether an inline credential is stored (encrypted) on the
   /// database. The credential itself is write-only and never
   /// returned. When false, the credential is read from the file
-  /// at `token_path` instead.
+  /// at `token_path` instead, or the provider authenticates with
+  /// its workload identity (`jwt_path`).
   pub credential_set: bool,
   /// The encryption key the inline credential is encrypted
   /// under. Null when the provider uses `token_path`.
@@ -91,9 +95,30 @@ pub struct SecretProviderRecord {
   /// For Cicada providers, path to a file on the Core host
   /// containing the api secret, or the signing key's private key
   /// when `credential_id` is null.
-  /// Null when an inline credential is stored instead. Only a
+  /// Null when an inline credential is stored instead, or the
+  /// provider authenticates with its workload identity. Only a
   /// super admin sets it.
   pub token_path: Option<String>,
+  /// For Barbican providers with `jwt_path`: the identity provider
+  /// id of Keystone's federated login the token is presented
+  /// under (`/v3/OS-FEDERATION/identity_providers/{idp}`).
+  pub federation_idp: Option<String>,
+  /// For Barbican providers with `jwt_path`: the federation
+  /// protocol id. Null: `openid`.
+  pub federation_protocol: Option<String>,
+  /// For Barbican providers with `jwt_path`: the project (UUID)
+  /// the Keystone token is scoped to.
+  pub project_id: Option<String>,
+  /// The workload identity token file on the Core host: a JWT the
+  /// platform issues and rotates, such as a projected Kubernetes
+  /// service account token, read on use. Vault providers log in
+  /// with it at `auth_mount` as `role`, Cicada providers exchange
+  /// it at the remote Core's `/auth/token` (a trusted issuer rule
+  /// there names the workload user), Barbican providers present it
+  /// to Keystone's federated login. The provider then holds no
+  /// credential: null when one is stored or read from a file. Only
+  /// a super admin sets it, like `token_path`.
+  pub jwt_path: Option<String>,
   /// How long fetched values are served from the Core memory
   /// cache before being fetched again, in seconds. At most
   /// `9223372036854775807` (the largest signed 64 bit integer).
@@ -127,8 +152,13 @@ impl SecretProviderRecord {
     self.credential_id = None;
     self.namespace = None;
     self.kv_mount = None;
-    self.approle_mount = None;
+    self.auth_mount = None;
+    self.role = None;
+    self.federation_idp = None;
+    self.federation_protocol = None;
+    self.project_id = None;
     self.token_path = None;
+    self.jwt_path = None;
   }
 }
 

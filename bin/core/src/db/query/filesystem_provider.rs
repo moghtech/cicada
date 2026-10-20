@@ -142,6 +142,8 @@ pub struct CreateFilesystemProviderQuery {
   pub credential_id: Option<String>,
   pub poll_interval_secs: i64,
   pub token_path: Option<String>,
+  /// Cicada: the workload identity token file (no credential then).
+  pub jwt_path: Option<String>,
   pub encryption_key: Option<Uuid>,
   pub credential: Option<EncryptedData>,
 }
@@ -158,6 +160,7 @@ pub async fn create_filesystem_provider(
     credential_id,
     poll_interval_secs,
     token_path,
+    jwt_path,
     encryption_key,
   });
   if let Some(credential) = body.credential {
@@ -178,8 +181,13 @@ pub enum UpdateCredential {
   /// clearing `token_path`.
   Inline(EncryptionKeyId, EncryptedData),
   /// Switch to the `token_path` carried by the update body,
-  /// clearing any stored inline credential.
+  /// clearing any stored inline credential and the workload
+  /// identity.
   File,
+  /// Switch to the workload identity carried by the update body
+  /// (`jwt_path`), clearing any stored inline credential and
+  /// `token_path`.
+  Jwt,
   /// Drop the credential entirely (public repositories).
   Clear,
 }
@@ -195,6 +203,10 @@ pub struct UpdateFilesystemProviderQuery {
   pub clear_credential_id: bool,
   pub poll_interval_secs: Option<i64>,
   pub token_path: Option<String>,
+  pub jwt_path: Option<String>,
+  /// Cicada: clear the workload identity token file (an empty
+  /// string sent; the update then carries a credential).
+  pub clear_jwt_path: bool,
 }
 
 /// Apply the update in one transaction. `guard` runs first, on the
@@ -225,15 +237,48 @@ pub async fn update_filesystem_provider(
   .status_code(StatusCode::NOT_FOUND)??;
   guard(&locked)?;
   let mut update = UpdateBuilder::new("filesystem_providers");
+  // A source switch nulls the other sources' columns in this same
+  // statement, so the exclusivity CHECK never sees a row holding
+  // both (see the key provider update).
+  let mut set_columns: Vec<&str> = Vec::new();
+  if body.token_path.is_some() {
+    set_columns.push("token_path");
+  }
+  if body.jwt_path.is_some() || body.clear_jwt_path {
+    set_columns.push("jwt_path");
+  }
   set_opt_fields!(update, body: {
     name,
     endpoint,
     credential_id,
     poll_interval_secs,
     token_path,
+    jwt_path,
   });
   if body.clear_credential_id {
     update.set("credential_id", Option::<String>::None);
+  }
+  if body.clear_jwt_path {
+    update.set("jwt_path", Option::<String>::None);
+  }
+  let switched_off: &[&str] = match &credential {
+    UpdateCredential::Jwt => &["token_path"],
+    UpdateCredential::File => &["jwt_path"],
+    UpdateCredential::Clear => &["token_path", "jwt_path"],
+    UpdateCredential::Keep | UpdateCredential::Inline(..) => &[],
+  };
+  for column in switched_off {
+    if !set_columns.contains(column) {
+      update.set(column, Option::<String>::None);
+    }
+  }
+  if matches!(
+    credential,
+    UpdateCredential::File
+      | UpdateCredential::Jwt
+      | UpdateCredential::Clear
+  ) {
+    super::key_provider::clear_envelope_columns(&mut update);
   }
   update
     .fetch_updated(id, &mut *tx)
@@ -252,20 +297,10 @@ pub async fn update_filesystem_provider(
       )
       .await?;
     }
-    UpdateCredential::File | UpdateCredential::Clear => {
-      let also = if matches!(credential, UpdateCredential::Clear) {
-        ", token_path = NULL"
-      } else {
-        ""
-      };
-      super::credential::clear_credential(
-        &mut tx,
-        ProviderTable::Filesystem,
-        id,
-        also,
-      )
-      .await?;
-    }
+    // Switched (or dropped) in the update statement itself.
+    UpdateCredential::File
+    | UpdateCredential::Jwt
+    | UpdateCredential::Clear => {}
   }
   tx.commit()
     .await
@@ -341,7 +376,7 @@ where
       id,
       encryption_key,
       credential,
-      ", token_path = NULL",
+      ", token_path = NULL, jwt_path = NULL",
       None,
     )
     .await

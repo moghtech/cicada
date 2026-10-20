@@ -49,7 +49,6 @@ use hkdf::{
 use mogh_encryption::{Key, Zeroizing};
 use mogh_error::AddStatusCodeError as _;
 use mogh_error::anyhow::{self, Context as _, anyhow};
-use secrecy::SecretString;
 use sha2::{Digest as _, Sha256};
 
 use super::{
@@ -184,20 +183,20 @@ pub(crate) fn link(endpoint: &str, repo: &str) -> Option<String> {
 /// contents).
 fn remote_for(
   provider: &FilesystemProviderRecord,
-  credential: SecretString,
+  credential: ProviderCredential,
 ) -> anyhow::Result<RemoteCicada> {
   RemoteCicada::for_provider(
     &provider.id.0,
     &provider.endpoint,
     provider.credential_id.as_deref(),
-    ProviderCredential::Inline(credential),
+    credential,
   )
 }
 
 async fn stored_remote(
   provider: &FilesystemProviderRecord,
 ) -> mogh_error::Result<RemoteCicada> {
-  let credential = super::resolve_token(provider)
+  let credential = super::resolve_credential(provider)
     .await?
     .context("Cicada filesystem providers require a credential")?;
   Ok(remote_for(provider, credential)?)
@@ -301,13 +300,13 @@ async fn remote_filesystem(
 /// database pool is small).
 pub(super) async fn sync_sources(
   provider: &FilesystemProviderRecord,
-  token: Option<SecretString>,
+  credential: Option<ProviderCredential>,
   sources: &[Source],
 ) -> mogh_error::Result<Vec<String>> {
   let mut failures = Vec::new();
-  let remote = token
+  let remote = credential
     .context("Cicada filesystem providers require a credential")
-    .and_then(|token| remote_for(provider, token));
+    .and_then(|credential| remote_for(provider, credential));
   let remote = match remote {
     Ok(remote) => remote,
     Err(e) => {

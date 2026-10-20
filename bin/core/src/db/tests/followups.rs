@@ -116,7 +116,12 @@ pub(super) async fn host_path_gate_suite() {
     cache_ttl_secs: None,
     namespace: None,
     kv_mount: None,
-    approle_mount: None,
+    auth_mount: None,
+    role: None,
+    federation_idp: None,
+    federation_protocol: None,
+    project_id: None,
+    jwt_path: None,
   };
   forbidden(
     create_sp("/etc/cicada/jwt-secret")
@@ -147,7 +152,12 @@ pub(super) async fn host_path_gate_suite() {
       cache_ttl_secs: 60,
       namespace: None,
       kv_mount: None,
-      approle_mount: None,
+      auth_mount: None,
+      role: None,
+      federation_idp: None,
+      federation_protocol: None,
+      project_id: None,
+      jwt_path: None,
     })
     .await
     .unwrap();
@@ -163,7 +173,12 @@ pub(super) async fn host_path_gate_suite() {
     cache_ttl_secs: None,
     namespace: None,
     kv_mount: None,
-    approle_mount: None,
+    auth_mount: None,
+    role: None,
+    federation_idp: None,
+    federation_protocol: None,
+    project_id: None,
+    jwt_path: None,
   };
   forbidden(
     update_sp(Some("/etc/shadow"))
@@ -204,7 +219,12 @@ pub(super) async fn host_path_gate_suite() {
       certificate_key_path: cert.map(|_| String::from("/etc/fu.key")),
       namespace: None,
       kv_mount: None,
-      approle_mount: None,
+      auth_mount: None,
+      role: None,
+      federation_idp: None,
+      federation_protocol: None,
+      project_id: None,
+      jwt_path: None,
     }
   };
   forbidden(
@@ -244,7 +264,12 @@ pub(super) async fn host_path_gate_suite() {
       credential: None,
       namespace: None,
       kv_mount: None,
-      approle_mount: None,
+      auth_mount: None,
+      role: None,
+      federation_idp: None,
+      federation_protocol: None,
+      project_id: None,
+      jwt_path: None,
     })
     .await
     .unwrap();
@@ -263,7 +288,12 @@ pub(super) async fn host_path_gate_suite() {
     certificate_key_path: None,
     namespace: None,
     kv_mount: None,
-    approle_mount: None,
+    auth_mount: None,
+    role: None,
+    federation_idp: None,
+    federation_protocol: None,
+    project_id: None,
+    jwt_path: None,
   };
   forbidden(
     update_kp(Some("/etc/passwd"))
@@ -298,6 +328,7 @@ pub(super) async fn host_path_gate_suite() {
         credential: None,
         encryption_key: None,
         token_path: token.map(String::from),
+        jwt_path: None,
       }
     };
   forbidden(
@@ -353,6 +384,7 @@ pub(super) async fn host_path_gate_suite() {
     encryption_key: None,
     token_path: token.map(String::from),
     clear_credential: None,
+    jwt_path: None,
   };
   // The local endpoint re-sent unchanged (trailing slash trimmed
   // like the create's), and a move to https: an admin's.
@@ -1010,7 +1042,12 @@ pub(super) async fn lock_races_suite() {
       credential: None,
       namespace: None,
       kv_mount: None,
-      approle_mount: None,
+      auth_mount: None,
+      role: None,
+      federation_idp: None,
+      federation_protocol: None,
+      project_id: None,
+      jwt_path: None,
     })
     .await
     .unwrap();
@@ -1090,7 +1127,12 @@ pub(super) async fn lock_races_suite() {
     credential: None,
     namespace: None,
     kv_mount: None,
-    approle_mount: None,
+    auth_mount: None,
+    role: None,
+    federation_idp: None,
+    federation_protocol: None,
+    project_id: None,
+    jwt_path: None,
   })
   .await
   .unwrap();
@@ -1274,9 +1316,7 @@ pub(super) async fn lock_races_suite() {
       .await
       .unwrap();
     let (user, created) =
-      get_or_create_workload_user(exchange())
-        .await
-        .unwrap();
+      get_or_create_workload_user(exchange()).await.unwrap();
     assert!(created);
     assert_eq!(user.groups, ["fu-new"]);
 
@@ -1337,9 +1377,8 @@ pub(super) async fn lock_races_suite() {
     let mut disabled = rule(&["fu-new"]);
     disabled.enabled = false;
     ti::create_issuer(issuer(vec![disabled])).await.unwrap();
-    let err = get_or_create_workload_user(exchange())
-      .await
-      .unwrap_err();
+    let err =
+      get_or_create_workload_user(exchange()).await.unwrap_err();
     assert_eq!(err.status, StatusCode::UNAUTHORIZED);
     ti::delete_issuer(String::from("fuRaceIssuer0001"))
       .await

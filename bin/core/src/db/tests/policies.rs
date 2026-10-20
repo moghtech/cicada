@@ -1092,6 +1092,7 @@ pub(super) async fn permissions_suite() {
       token_path: None,
       encryption_key: None,
       credential: None,
+      jwt_path: None,
     },
   )
   .await

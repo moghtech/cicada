@@ -26,8 +26,8 @@ use secrecy::SecretString;
 
 use super::{
   Contents, Fetched, apply_tree, ensure_plain_components,
-  fail_source, prepare, reconcile::SyncFile, resolve_token,
-  sync_lock, valid_node_name,
+  fail_source, git_token, prepare, reconcile::SyncFile,
+  resolve_credential, sync_lock, valid_node_name,
 };
 use crate::{
   clients::git::{Git, GitFile, GitRef},
@@ -363,7 +363,8 @@ pub async fn probe_repo(
   provider: &FilesystemProviderRecord,
   repo: &str,
 ) -> mogh_error::Result<Vec<(String, String)>> {
-  let token = resolve_token(provider).await?;
+  let token =
+    git_token(provider, resolve_credential(provider).await?).await?;
   // The existence check + removal must not race a sync fetching
   // into the same cache, so the probe holds the provider's sync
   // lock (no caller holds it: source verification and Test both

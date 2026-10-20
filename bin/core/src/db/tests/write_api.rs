@@ -1300,6 +1300,7 @@ pub(super) async fn referenced_provider_rules_suite() {
         token_path: None,
         encryption_key: None,
         credential: None,
+        jwt_path: None,
       },
     )
     .await
@@ -1329,7 +1330,12 @@ pub(super) async fn referenced_provider_rules_suite() {
         cache_ttl_secs: 60,
         namespace: None,
         kv_mount: None,
-        approle_mount: None,
+        auth_mount: None,
+        role: None,
+        federation_idp: None,
+        federation_protocol: None,
+        project_id: None,
+        jwt_path: None,
       },
     )
     .await
@@ -1360,7 +1366,12 @@ pub(super) async fn referenced_provider_rules_suite() {
       credential: None,
       namespace: None,
       kv_mount: None,
-      approle_mount: None,
+      auth_mount: None,
+      role: None,
+      federation_idp: None,
+      federation_protocol: None,
+      project_id: None,
+      jwt_path: None,
     },
   )
   .await
@@ -1473,7 +1484,12 @@ pub(super) async fn test_action_status_suite() {
           cache_ttl_secs: 60,
           namespace: None,
           kv_mount: None,
-          approle_mount: None,
+          auth_mount: None,
+          role: None,
+          federation_idp: None,
+          federation_protocol: None,
+          project_id: None,
+          jwt_path: None,
         },
       )
       .await
@@ -1500,7 +1516,12 @@ pub(super) async fn test_action_status_suite() {
         ),
         namespace: None,
         kv_mount: None,
-        approle_mount: None,
+        auth_mount: None,
+        role: None,
+        federation_idp: None,
+        federation_protocol: None,
+        project_id: None,
+        jwt_path: None,
       },
     )
     .await
@@ -1522,6 +1543,7 @@ pub(super) async fn test_action_status_suite() {
           token_path: None,
           encryption_key: Some(key_uuid(key)),
           credential: Some(seal(key, "tas-token", &typed.0).await),
+          jwt_path: None,
         },
       )
       .await
@@ -1840,7 +1862,12 @@ pub(super) async fn batch_answer_order_suite() {
           cache_ttl_secs: 120,
           namespace: None,
           kv_mount: None,
-          approle_mount: None,
+          auth_mount: None,
+          role: None,
+          federation_idp: None,
+          federation_protocol: None,
+          project_id: None,
+          jwt_path: None,
         },
       )
       .await
@@ -1867,6 +1894,7 @@ pub(super) async fn batch_answer_order_suite() {
           token_path: Some(String::from("/run/secrets/git-token")),
           encryption_key: None,
           credential: None,
+          jwt_path: None,
         },
       )
       .await
@@ -1898,7 +1926,12 @@ pub(super) async fn batch_answer_order_suite() {
           credential: None,
           namespace: None,
           kv_mount: None,
-          approle_mount: None,
+          auth_mount: None,
+          role: None,
+          federation_idp: None,
+          federation_protocol: None,
+          project_id: None,
+          jwt_path: None,
         },
       )
       .await
@@ -2056,7 +2089,12 @@ pub(super) async fn batch_answer_order_suite() {
       cache_ttl_secs: 120,
       namespace: None,
       kv_mount: None,
-      approle_mount: None,
+      auth_mount: None,
+      role: None,
+      federation_idp: None,
+      federation_protocol: None,
+      project_id: None,
+      jwt_path: None,
     },
   )
   .await

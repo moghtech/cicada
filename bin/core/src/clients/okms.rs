@@ -5,10 +5,50 @@ use mogh_error::anyhow::{Context as _, anyhow};
 use secrecy::{ExposeSecret as _, SecretString};
 use serde::{Deserialize, Serialize};
 
+use std::time::Duration;
+
 use crate::clients::{
-  KeyCredential, ProviderCredential, SMALL_ANSWER_CAP, send_json,
-  url_with_segments,
+  CachedToken, KeyCredential, ProviderCredential, SMALL_ANSWER_CAP,
+  TokenCache, http_client, send_json, url_with_segments,
 };
+
+/// The OAuth2 token endpoint of OVHcloud's EU region, the default
+/// `auth_endpoint` of a service account login.
+pub const DEFAULT_TOKEN_ENDPOINT: &str =
+  "https://www.ovh.com/auth/oauth2/token";
+
+/// Where a cached service account token belongs: the provider id,
+/// the token endpoint it was minted at, and the client id. A new
+/// endpoint or client is a new slot.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct TokenKey {
+  provider: String,
+  token_endpoint: String,
+  client_id: String,
+}
+
+/// Service account access tokens, reused across the provider's
+/// clients until 90% of their hour has passed (see [TokenCache]).
+static TOKENS: TokenCache<TokenKey> = TokenCache::new();
+
+/// Drop the provider's cached service account tokens. Call on
+/// provider writes (the client or its secret may have changed).
+/// The tokens are not revoked: they expire within the hour.
+pub fn forget_tokens(provider_id: &str) {
+  TOKENS.retain(|key| key.provider != provider_id);
+}
+
+/// A service account login: the OAuth2 client credentials grant
+/// at the token endpoint, with the client id (the provider's
+/// `credential_id`) and the client secret (its token credential).
+/// The access tokens it mints are the bearer of the KMS calls.
+struct ServiceAccount {
+  client_id: String,
+  token_endpoint: String,
+  /// The provider id tokens are cached under. None for candidates
+  /// (a provider not created yet), which mint their own.
+  provider: Option<String>,
+}
 
 /// The mTLS identity source: PEM files on the Core host (with the
 /// private key appended from its own file when split out), or the
@@ -76,10 +116,16 @@ pub struct Okms {
   /// The service key id (UUID) wrapping the master key. None for
   /// provider-level config checks, which make no call.
   key_id: Option<String>,
-  /// A bearer token (PAT or service account access token).
+  /// A bearer token (PAT or service account access token), or
+  /// with a service account login its client secret.
   token: Option<ProviderCredential>,
   /// The mTLS access certificate identity.
   certificate: Option<CertificateSource>,
+  /// The service account login, when `credential_id` names a
+  /// client id: the bearer is then an access token it mints.
+  service_account: Option<ServiceAccount>,
+  /// A candidate's minted token (one mint per client).
+  own_token: tokio::sync::Mutex<Option<SecretString>>,
 }
 
 impl Okms {
@@ -113,6 +159,30 @@ impl Okms {
         provider.name
       ));
     }
+    let service_account = match &provider.credential_id {
+      Some(client_id) => {
+        if token.is_none() {
+          return Err(anyhow!(
+            "OvhKms key provider '{}' names a service account \
+            ('credential_id'), so its credential must be the client \
+            secret",
+            provider.name
+          ));
+        }
+        Some(ServiceAccount {
+          client_id: client_id.clone(),
+          token_endpoint: provider
+            .auth_endpoint
+            .as_deref()
+            .unwrap_or(DEFAULT_TOKEN_ENDPOINT)
+            .trim_end_matches('/')
+            .to_string(),
+          provider: (!provider.id.0.is_empty())
+            .then(|| provider.id.0.clone()),
+        })
+      }
+      None => None,
+    };
     Ok(Okms {
       endpoint: provider.endpoint.trim_end_matches('/').to_string(),
       kms_id: provider
@@ -122,7 +192,125 @@ impl Okms {
       key_id,
       token,
       certificate,
+      service_account,
+      own_token: tokio::sync::Mutex::new(None),
     })
+  }
+
+  /// Verify a service account login: mint an access token (a
+  /// candidate's, or the provider's cached one). Nothing to verify
+  /// for the other credentials: a bearer token or a certificate is
+  /// only exercised by a KMS call ([Okms::decrypt_datakey]).
+  pub async fn probe_login(&self) -> mogh_error::anyhow::Result<()> {
+    if self.service_account.is_some() {
+      self.access_token().await?;
+    }
+    Ok(())
+  }
+
+  /// The service account's access token: the provider's cached
+  /// one, a candidate's own, or minted.
+  async fn access_token(
+    &self,
+  ) -> mogh_error::anyhow::Result<SecretString> {
+    let account = self
+      .service_account
+      .as_ref()
+      .context("No service account login")?;
+    let Some(provider) = &account.provider else {
+      let mut own = self.own_token.lock().await;
+      if let Some(token) = &*own {
+        return Ok(token.clone());
+      }
+      let minted = self.mint(account).await?;
+      *own = Some(minted.token.clone());
+      return Ok(minted.token);
+    };
+    TOKENS
+      .get_or_mint(
+        &TokenKey {
+          provider: provider.clone(),
+          token_endpoint: account.token_endpoint.clone(),
+          client_id: account.client_id.clone(),
+        },
+        || self.mint(account),
+      )
+      .await
+  }
+
+  /// Drop `token` from the cache: a KMS call it was refused for
+  /// mints anew.
+  async fn drop_access_token(&self, token: &SecretString) {
+    let Some(account) = &self.service_account else {
+      return;
+    };
+    match &account.provider {
+      Some(provider) => {
+        TOKENS
+          .drop_token(
+            &TokenKey {
+              provider: provider.clone(),
+              token_endpoint: account.token_endpoint.clone(),
+              client_id: account.client_id.clone(),
+            },
+            token.expose_secret(),
+          )
+          .await;
+      }
+      None => {
+        let mut own = self.own_token.lock().await;
+        if own.as_ref().is_some_and(|own| {
+          own.expose_secret() == token.expose_secret()
+        }) {
+          *own = None;
+        }
+      }
+    }
+  }
+
+  /// The OAuth2 client credentials grant at the token endpoint,
+  /// the client id and secret as basic auth: an access token and
+  /// its lifetime (about an hour).
+  async fn mint(
+    &self,
+    account: &ServiceAccount,
+  ) -> mogh_error::anyhow::Result<CachedToken> {
+    #[derive(Deserialize)]
+    struct Minted {
+      access_token: String,
+      #[serde(default)]
+      expires_in: Option<u64>,
+    }
+    let secret = self
+      .token
+      .as_ref()
+      .context("No client secret")?
+      .value()
+      .await
+      .context(
+        "Failed to read the OVHcloud service account's client secret",
+      )?;
+    let request = http_client("OVHcloud token endpoint")?
+      .post(&account.token_endpoint)
+      .basic_auth(&account.client_id, Some(secret.expose_secret()))
+      .form(&[
+        ("grant_type", "client_credentials"),
+        ("scope", "all"),
+      ]);
+    let minted: Minted = send_json(
+      request,
+      "OVHcloud token endpoint",
+      "OVHcloud service account login failed (check the client id \
+      and secret, 'credential_id' and the credential)",
+      "Failed to parse the OVHcloud token response",
+      SMALL_ANSWER_CAP,
+    )
+    .await?;
+    let token = Zeroizing::new(minted.access_token);
+    Ok(CachedToken::leased(
+      SecretString::from(token.to_string()),
+      Duration::from_secs(minted.expires_in.unwrap_or(3600)),
+    ))
   }
 
   /// Generate a fresh data key inside the KMS, wrapped by the
@@ -171,7 +359,43 @@ impl Okms {
       .as_deref()
       .context("OvhKms encryption key missing 'key_id'")?;
     let url = operation_url(endpoint, kms_id, key_id, operation)?;
-    let request = self.client().await?.post(url).json(body);
+    let client = self.client().await?;
+    // A service account's cached token the KMS refuses (revoked,
+    // or expired early) is dropped and minted anew, once.
+    if self.service_account.is_some() {
+      let token = self.access_token().await?;
+      let request = client.post(url.clone()).json(body);
+      let response = crate::clients::send_request(
+        request.bearer_auth(token.expose_secret()),
+        "OVH KMS endpoint",
+      )
+      .await?;
+      if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+        self.drop_access_token(&token).await;
+        let token = self.access_token().await?;
+        let request = client.post(url).json(body);
+        return send_json(
+          request.bearer_auth(token.expose_secret()),
+          "OVH KMS endpoint",
+          &format!("OVH KMS {operation} failed"),
+          "Failed to parse OVH KMS response body",
+          SMALL_ANSWER_CAP,
+        )
+        .await;
+      }
+      let response = crate::clients::ensure_success(
+        response,
+        &format!("OVH KMS {operation} failed"),
+      )
+      .await?;
+      return crate::clients::read_json(
+        response,
+        SMALL_ANSWER_CAP,
+        "Failed to parse OVH KMS response body",
+      )
+      .await;
+    }
+    let request = client.post(url).json(body);
     send_json(
       self.authorize(request).await?,
       "OVH KMS endpoint",
@@ -309,6 +533,8 @@ mod tests {
       key_id: Some(String::from("key")),
       token: Some(ProviderCredential::Inline("token".into())),
       certificate: None,
+      service_account: None,
+      own_token: tokio::sync::Mutex::new(None),
     };
     mock.script_stream(
       "/api/kms/v1/servicekey/key/datakey/decrypt",
@@ -338,6 +564,8 @@ mod tests {
       key_id: Some(String::from("key")),
       token: Some(ProviderCredential::Inline("token".into())),
       certificate: None,
+      service_account: None,
+      own_token: tokio::sync::Mutex::new(None),
     };
     let material = [0xfbu8; 32];
     let padded = BASE64.encode(&material);
@@ -412,6 +640,8 @@ mod tests {
       key_id: Some(String::from("the-key-id")),
       token: Some(ProviderCredential::Inline("token".into())),
       certificate: None,
+      service_account: None,
+      own_token: tokio::sync::Mutex::new(None),
     };
     let error = format!(
       "{:#}",
@@ -449,5 +679,123 @@ mod tests {
     }
     assert!(operation_url(endpoint, kms, "..", "datakey").is_err());
     assert!(operation_url(endpoint, "", key, "datakey").is_err());
+  }
+
+  /// A service account login: the client id and secret buy an
+  /// access token at the token endpoint, which the KMS calls carry
+  /// as the bearer; one the KMS refuses is minted anew, once.
+  #[tokio::test]
+  async fn service_account_login_mints_the_bearer() {
+    use crate::db::tests::cicada_mock::MockCore;
+    use axum::http::StatusCode;
+    use cicada_client::entities::key_provider::{
+      KeyProviderId, KeyProviderKind,
+    };
+    let mock = MockCore::start().await;
+    let decrypt = "/api/kms/v1/servicekey/key/datakey/decrypt";
+    let plaintext =
+      format!(r#"{{"plaintext": "{}"}}"#, BASE64.encode(&[7u8; 32]));
+    mock.script(
+      "/auth/oauth2/token",
+      StatusCode::OK,
+      r#"{"access_token": "sa-token", "expires_in": 3599, "token_type": "Bearer"}"#,
+    );
+    mock.script(decrypt, StatusCode::OK, &plaintext);
+    let provider = KeyProviderRecord {
+      id: KeyProviderId(String::new()),
+      name: String::from("sa"),
+      kind: KeyProviderKind::OvhKms,
+      endpoint: mock.endpoint(),
+      auth_endpoint: Some(format!(
+        "{}/auth/oauth2/token",
+        mock.endpoint()
+      )),
+      kms_id: Some(String::from("kms")),
+      credential_id: Some(String::from("client-id")),
+      namespace: None,
+      kv_mount: None,
+      auth_mount: None,
+      role: None,
+      credential_set: true,
+      encryption_key: None,
+      token_path: None,
+      certificate_path: None,
+      certificate_key_path: None,
+      federation_idp: None,
+      federation_protocol: None,
+      project_id: None,
+      jwt_path: None,
+      archived: None,
+      created_at: Default::default(),
+      updated_at: Default::default(),
+    };
+    let okms = Okms::from_provider(
+      &provider,
+      Some(String::from("key")),
+      Some(KeyCredential {
+        token: Some("client-secret".into()),
+        certificate: None,
+      }),
+    )
+    .unwrap();
+    let key = okms.decrypt_datakey("blob").await.unwrap();
+    assert_eq!(key.as_slice(), &[7u8; 32]);
+    let mint = mock.seen_at("/auth/oauth2/token");
+    assert_eq!(mint.len(), 1);
+    assert_eq!(
+      mint[0].header("authorization"),
+      Some(
+        format!(
+          "Basic {}",
+          BASE64.encode(b"client-id:client-secret")
+        )
+        .as_str()
+      )
+    );
+    assert_eq!(
+      std::str::from_utf8(&mint[0].body).unwrap(),
+      "grant_type=client_credentials&scope=all"
+    );
+    let calls = mock.seen_at(decrypt);
+    assert_eq!(
+      calls[0].header("authorization"),
+      Some("Bearer sa-token")
+    );
+
+    // Refused by the KMS: minted anew, once.
+    mock.script(
+      decrypt,
+      StatusCode::UNAUTHORIZED,
+      r#"{"error": "expired"}"#,
+    );
+    mock.script(
+      "/auth/oauth2/token",
+      StatusCode::OK,
+      r#"{"access_token": "sa-token-2", "expires_in": 3599}"#,
+    );
+    mock.script(decrypt, StatusCode::OK, &plaintext);
+    okms.decrypt_datakey("blob").await.unwrap();
+    assert_eq!(mock.seen_at("/auth/oauth2/token").len(), 2);
+    let calls = mock.seen_at(decrypt);
+    assert_eq!(
+      calls.last().unwrap().header("authorization"),
+      Some("Bearer sa-token-2")
+    );
+
+    // A client id without the client secret is refused up front.
+    let error = format!(
+      "{:#}",
+      Okms::from_provider(
+        &provider,
+        None,
+        Some(KeyCredential {
+          token: None,
+          certificate: Some("pem".into()),
+        }),
+      )
+      .err()
+      .expect("refused")
+    );
+    assert!(error.contains("client secret"), "{error}");
   }
 }

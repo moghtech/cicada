@@ -430,3 +430,109 @@ describe("CreateFilesystemProvider Cicada kind", () => {
     ).not.toBeInTheDocument();
   });
 });
+
+describe("CreateFilesystemProvider workload identity", () => {
+  /** A select's input, by the value it shows (its hidden input
+   * holds the value too). */
+  const select = (value: string) =>
+    screen
+      .getAllByDisplayValue(value)
+      .find((input) => input.getAttribute("type") !== "hidden")!;
+
+  it("sends a super admin's Cicada identity: the token file path, no credential", async () => {
+    mocks.superAdmin.value = true;
+    window.localStorage.setItem(
+      DRAFT_KEY,
+      JSON.stringify({
+        name: "remote",
+        kind: "Cicada",
+        endpoint: "https://cicada.test",
+        auth_mode: "ApiKey",
+        // Left over from an api key draft: never sent with an
+        // identity.
+        credential_id: "K_a_K",
+        poll_interval_secs: "300",
+        credential_source: "Database",
+        credential: "",
+        encryption_key: "",
+        token_path: "",
+        jwt_path: "",
+      }),
+    );
+    await openForm();
+    fireEvent.click(select("Encrypted on Database"));
+    fireEvent.click(
+      await screen.findByRole("option", { name: "Workload Identity" }),
+    );
+    // The Auth select and the api key hide: nothing is stored.
+    await waitFor(() =>
+      expect(screen.queryByLabelText(/^API Key/)).not.toBeInTheDocument(),
+    );
+    expect(screen.queryByDisplayValue("API Key")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText(/^API Secret/)).not.toBeInTheDocument();
+    // The path is required.
+    expect(submit()).toBeDisabled();
+    fireEvent.change(
+      screen.getByLabelText(/^Workload Identity Token File Path/),
+      { target: { value: "/var/run/secrets/tokens/cicada" } },
+    );
+    await waitFor(() => expect(submit()).toBeEnabled());
+    mocks.write.mockResolvedValue({});
+    fireEvent.click(submit());
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith("CreateFilesystemProvider", {
+        name: "github",
+        kind: "Cicada",
+        endpoint: "https://cicada.test",
+        credential_id: undefined,
+        poll_interval_secs: 300,
+        credential: undefined,
+        encryption_key: undefined,
+        token_path: undefined,
+        jwt_path: "/var/run/secrets/tokens/cicada",
+      }),
+    );
+  });
+
+  it("offers no identity on Git, and blocks a plain admin from picking it on Cicada", async () => {
+    await openForm();
+    fireEvent.click(select("None (Public Repository)"));
+    await screen.findByRole("option", { name: "Encrypted on Database" });
+    expect(
+      screen.queryByRole("option", { name: /Workload Identity/ }),
+    ).not.toBeInTheDocument();
+    fireEvent.click(select("Git"));
+    fireEvent.click(await screen.findByRole("option", { name: "Cicada" }));
+    await waitFor(() => select("Encrypted on Database"));
+    fireEvent.click(select("Encrypted on Database"));
+    expect(
+      await screen.findByRole("option", {
+        name: "Workload Identity (super admin only)",
+      }),
+    ).toHaveAttribute("data-combobox-disabled", "true");
+  });
+
+  it("keeps a restored identity draft from a plain admin unsubmittable", async () => {
+    window.localStorage.setItem(
+      DRAFT_KEY,
+      JSON.stringify({
+        name: "remote",
+        kind: "Cicada",
+        endpoint: "https://cicada.test",
+        auth_mode: "ApiKey",
+        credential_id: "",
+        poll_interval_secs: "300",
+        credential_source: "Identity",
+        credential: "",
+        encryption_key: "",
+        token_path: "",
+        jwt_path: "/etc/cicada/core.config.toml",
+      }),
+    );
+    await openForm();
+    expect(
+      screen.queryByLabelText(/Workload Identity Token File Path/),
+    ).not.toBeInTheDocument();
+    expect(submit()).toBeDisabled();
+  });
+});

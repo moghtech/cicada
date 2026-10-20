@@ -228,10 +228,18 @@ pub struct CreateKeyProviderQuery {
   /// The Vault settings, validated (None for other kinds).
   pub namespace: Option<String>,
   pub kv_mount: Option<String>,
-  pub approle_mount: Option<String>,
+  pub auth_mount: Option<String>,
+  /// Vault: the JWT login's role (with `jwt_path`).
+  pub role: Option<String>,
+  /// Barbican: the federated login (with `jwt_path`).
+  pub federation_idp: Option<String>,
+  pub federation_protocol: Option<String>,
+  pub project_id: Option<String>,
   pub token_path: Option<String>,
   pub certificate_path: Option<String>,
   pub certificate_key_path: Option<String>,
+  /// The workload identity token file (no credential then).
+  pub jwt_path: Option<String>,
   pub encryption_key: Option<Uuid>,
   pub credential: Option<EncryptedData>,
 }
@@ -249,10 +257,15 @@ pub async fn create_key_provider(
     credential_id,
     namespace,
     kv_mount,
-    approle_mount,
+    auth_mount,
+    role,
+    federation_idp,
+    federation_protocol,
+    project_id,
     token_path,
     certificate_path,
     certificate_key_path,
+    jwt_path,
     encryption_key,
   });
   if let Some(credential) = body.credential {
@@ -278,8 +291,13 @@ pub enum UpdateCredential {
   /// reverted (see [update_key_provider_credential_if]).
   Inline(EncryptionKeyId, EncryptedData, Option<String>),
   /// Switch back to credential files, clearing any stored inline
-  /// credential (the update body carries the new paths).
+  /// credential and the workload identity (the update body carries
+  /// the new paths).
   Clear,
+  /// Switch to the workload identity carried by the update body
+  /// (`jwt_path`), clearing any stored inline credential and the
+  /// credential file paths.
+  Jwt,
 }
 
 /// The optional columns an update clears: the request fields sent
@@ -287,10 +305,12 @@ pub enum UpdateCredential {
 /// unchanged). A cleared field must be None on the update body.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ClearFields {
+  pub auth_endpoint: bool,
   pub credential_id: bool,
   pub token_path: bool,
   pub certificate_path: bool,
   pub certificate_key_path: bool,
+  pub jwt_path: bool,
 }
 
 /// Apply an update in one transaction. `check` vets the updated
@@ -333,6 +353,21 @@ pub async fn update_key_provider(
   let keys = provider_keys_exist(&mut *tx, id, true).await?;
   guard(&locked, keys)?;
   let mut update = UpdateBuilder::new("key_providers");
+  // The path columns the body or the clears set: a source switch
+  // below nulls the rest of the other sources' columns in this
+  // same statement, so the exclusivity CHECKs never see a row
+  // holding both (Postgres checks per statement).
+  let mut set_columns: Vec<&str> = Vec::new();
+  for (column, set) in [
+    ("token_path", body.token_path.is_some()),
+    ("certificate_path", body.certificate_path.is_some()),
+    ("certificate_key_path", body.certificate_key_path.is_some()),
+    ("jwt_path", body.jwt_path.is_some()),
+  ] {
+    if set {
+      set_columns.push(column);
+    }
+  }
   set_opt_fields!(update, body: {
     name,
     endpoint,
@@ -341,23 +376,50 @@ pub async fn update_key_provider(
     token_path,
     certificate_path,
     certificate_key_path,
+    jwt_path,
   });
   for (column, clear) in [
+    ("auth_endpoint", clears.auth_endpoint),
     ("credential_id", clears.credential_id),
     ("token_path", clears.token_path),
     ("certificate_path", clears.certificate_path),
     ("certificate_key_path", clears.certificate_key_path),
+    ("jwt_path", clears.jwt_path),
   ] {
     if clear {
       update.set(column, Option::<String>::None);
+      set_columns.push(column);
     }
   }
-  // The Vault settings, as the request sends them (the handler
-  // validated them): "" clears one, absent leaves it.
+  let switched_off: &[&str] = match &credential {
+    UpdateCredential::Jwt => {
+      &["token_path", "certificate_path", "certificate_key_path"]
+    }
+    UpdateCredential::Clear => &["jwt_path"],
+    UpdateCredential::Keep | UpdateCredential::Inline(..) => &[],
+  };
+  for column in switched_off {
+    if !set_columns.contains(column) {
+      update.set(column, Option::<String>::None);
+    }
+  }
+  if matches!(
+    credential,
+    UpdateCredential::Jwt | UpdateCredential::Clear
+  ) {
+    clear_envelope_columns(&mut update);
+  }
+  // The Vault settings and the login settings, as the request
+  // sends them (the handler validated them): "" clears one, absent
+  // leaves it.
   for (column, value) in [
     ("namespace", body.namespace),
     ("kv_mount", body.kv_mount),
-    ("approle_mount", body.approle_mount),
+    ("auth_mount", body.auth_mount),
+    ("role", body.role),
+    ("federation_idp", body.federation_idp),
+    ("federation_protocol", body.federation_protocol),
+    ("project_id", body.project_id),
   ] {
     if let Some(value) = value {
       update.set(column, (!value.is_empty()).then_some(value));
@@ -383,23 +445,30 @@ pub async fn update_key_provider(
       )
       .await?;
     }
-    UpdateCredential::Clear => {
-      provider = key_provider_record(
-        &super::credential::clear_credential(
-          &mut tx,
-          ProviderTable::Key,
-          id,
-          "",
-        )
-        .await?,
-      )?;
-    }
+    // Switched to files or to the workload identity in the update
+    // statement itself (see `switched_off`).
+    UpdateCredential::Clear | UpdateCredential::Jwt => {}
   }
   check(&provider)?;
   tx.commit()
     .await
     .context("Failed to commit key provider update")?;
   Ok(provider)
+}
+
+/// Null the inline credential envelope in the update statement
+/// itself (what [super::credential::clear_credential] does in a
+/// statement of its own).
+pub(super) fn clear_envelope_columns(update: &mut UpdateBuilder) {
+  update.set("encryption_key", Option::<Uuid>::None);
+  for column in [
+    "credential_key",
+    "credential_key_nonce",
+    "credential_data",
+    "credential_data_nonce",
+  ] {
+    update.set(column, Option::<String>::None);
+  }
 }
 
 /// The stored inline credential envelope, if set.
@@ -471,7 +540,7 @@ where
       bootstrap,
       credential,
       ", token_path = NULL, certificate_path = NULL, \
-      certificate_key_path = NULL",
+      certificate_key_path = NULL, jwt_path = NULL",
       expected,
     )
     .await?;

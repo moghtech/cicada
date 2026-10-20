@@ -514,9 +514,13 @@ const (
 // is configured in (`credential` or `credential_wo`, whose value the
 // configuration holds), and is sensitive, so no error repeats any of
 // it; an unknown value (the mode included) is checked once known, and
-// a `token_path` file only by Core.
-func validateCicadaAuth(credentialId types.String, input secretInput, diags *diag.Diagnostics) {
-	if credentialId.IsUnknown() {
+// a `token_path` file only by Core. A provider on a workload identity
+// (`jwtPath` set) is in neither mode: the token file is exchanged at
+// the remote, so no credential is required, and the schema refuses
+// `credential_id` and the credential alongside it (a null
+// `credential_id` must not read as signing key auth then).
+func validateCicadaAuth(credentialId, jwtPath types.String, input secretInput, diags *diag.Diagnostics) {
+	if credentialId.IsUnknown() || !jwtPath.IsNull() {
 		return
 	}
 	apiKey := !credentialId.IsNull()
@@ -688,12 +692,13 @@ func cicadaHttpWarning(endpoint types.String, what, carries string, diags *diag.
 
 // The Vault settings the secret and key providers share (`Vault` kind
 // only): a namespace for Vault Enterprise / HCP Vault, and the paths
-// the KV v2 secrets engine and the AppRole auth method are mounted at,
+// the KV v2 secrets engine and the auth method (the AppRole login with
+// `credential_id`, or the JWT login with `jwt_path`) are mounted at,
 // for a Vault laid out otherwise than the defaults.
 const (
-	vaultNamespaceAttr    = "namespace"
-	vaultKvMountAttr      = "kv_mount"
-	vaultApproleMountAttr = "approle_mount"
+	vaultNamespaceAttr = "namespace"
+	vaultKvMountAttr   = "kv_mount"
+	vaultAuthMountAttr = "auth_mount"
 )
 
 // vaultSettingRule checks a Vault setting (`attr`: the namespace or a
@@ -705,14 +710,14 @@ const (
 //     `teams/a`, `auth/approle`): Core refuses rather than trims them,
 //     so a value reads back as configured;
 //   - every `/`-separated segment plain (plainVaultPath): the mounts are
-//     Vault urls (`/v1/{kv_mount}/data/...`, `/v1/{approle_mount}/login`),
-//     where a dot segment or a `?` would aim the provider's token or its
-//     AppRole secret id at another Vault api path, and a namespace is a
-//     path of namespaces;
+//     Vault urls (`/v1/{kv_mount}/data/...`, `/v1/{auth_mount}/login`),
+//     where a dot segment or a `?` would aim the provider's token, its
+//     AppRole secret id or its workload identity token at another Vault
+//     api path, and a namespace is a path of namespaces;
 //   - the namespace in ASCII (printable, with control characters
 //     refused before): it is sent as a header;
-//   - the AppRole mount under `auth/`, where Vault mounts auth methods
-//     (a bare `approle` is refused).
+//   - the auth mount under `auth/`, where Vault mounts auth methods
+//     (a bare `approle` or `kubernetes` is refused).
 //
 // The empty string is the provider's own rule, checked first: Core
 // reads it as no value (unset on a create, a clear on an update, which
@@ -727,9 +732,9 @@ type vaultSettingRule struct {
 
 // vaultSettingRules are the Vault settings' validators, by attribute.
 var vaultSettingRules = map[string]vaultSettingRule{
-	vaultNamespaceAttr:    {vaultNamespaceAttr, "admin/team-a"},
-	vaultKvMountAttr:      {vaultKvMountAttr, "teams/a"},
-	vaultApproleMountAttr: {vaultApproleMountAttr, "auth/team-approle"},
+	vaultNamespaceAttr: {vaultNamespaceAttr, "admin/team-a"},
+	vaultKvMountAttr:   {vaultKvMountAttr, "teams/a"},
+	vaultAuthMountAttr: {vaultAuthMountAttr, "auth/team-approle"},
 }
 
 // vaultPathRule is what a Vault setting must not contain
@@ -742,7 +747,7 @@ func (r vaultSettingRule) Description(context.Context) string {
 	switch r.attr {
 	case vaultNamespaceAttr:
 		description += "; printable ASCII only"
-	case vaultApproleMountAttr:
+	case vaultAuthMountAttr:
 		description += "; starting with `auth/`"
 	}
 	return description
@@ -766,9 +771,9 @@ func (r vaultSettingRule) problem(value string) string {
 			"Cicada requests."
 	case r.attr == vaultNamespaceAttr && strings.IndexFunc(value, func(c rune) bool { return c > unicode.MaxASCII }) >= 0:
 		return "`namespace` must be printable ASCII: it is sent as a header (`X-Vault-Namespace`)."
-	case r.attr == vaultApproleMountAttr && !strings.HasPrefix(value, "auth/"):
-		return "`approle_mount` must start with `auth/`: an auth method is mounted under `auth/`, eg. " +
-			"`auth/approle`."
+	case r.attr == vaultAuthMountAttr && !strings.HasPrefix(value, "auth/"):
+		return "`auth_mount` must start with `auth/`: an auth method is mounted under `auth/`, eg. " +
+			"`auth/approle` or `auth/kubernetes`."
 	}
 	return ""
 }
@@ -834,7 +839,7 @@ func vaultSettingAttributes(use vaultSettingUse) map[string]schema.StringAttribu
 	return map[string]schema.StringAttribute{
 		vaultNamespaceAttr: {
 			MarkdownDescription: described(vaultNamespaceAttr, "`Vault` kind only (optional): the Vault namespace "+
-				"the provider works in, sent as `X-Vault-Namespace` with every request, the AppRole login included: "+
+				"the provider works in, sent as `X-Vault-Namespace` with every request, the AppRole or JWT login included: "+
 				"eg. `admin` on HCP Vault Dedicated, or a nested one such as `admin/team-a` (Vault Enterprise). "+
 				"Unset, the root namespace. "+vaultSettingSpelling+" Printable ASCII only, since it is a header."),
 			Optional:      true,
@@ -850,14 +855,15 @@ func vaultSettingAttributes(use vaultSettingUse) map[string]schema.StringAttribu
 			Validators:    []validator.String{vaultSettingRules[vaultKvMountAttr]},
 			PlanModifiers: use.modifiers[vaultKvMountAttr],
 		},
-		vaultApproleMountAttr: {
-			MarkdownDescription: described(vaultApproleMountAttr, "`Vault` kind only (optional): the path the "+
-				"AppRole auth method is mounted at, used with `credential_id` (AppRole auth): Cicada logs in at "+
-				"`{approle_mount}/login`, eg. `auth/team-approle`. Unset, `auth/approle`. "+vaultSettingSpelling+
-				" It starts with `auth/`, where Vault mounts auth methods (a bare `approle` is refused)."),
+		vaultAuthMountAttr: {
+			MarkdownDescription: described(vaultAuthMountAttr, "`Vault` kind only (optional): the path the auth "+
+				"method is mounted at, `auth/` included, of the AppRole login (with `credential_id`) or the JWT login "+
+				"(with `jwt_path`): Cicada logs in at `{auth_mount}/login`, eg. `auth/team-approle`. Unset, "+
+				"`auth/approle` for AppRole, `auth/kubernetes` for a JWT. "+vaultSettingSpelling+
+				" It starts with `auth/`, where Vault mounts auth methods (a bare `approle` or `kubernetes` is refused)."),
 			Optional:      true,
-			Validators:    []validator.String{vaultSettingRules[vaultApproleMountAttr]},
-			PlanModifiers: use.modifiers[vaultApproleMountAttr],
+			Validators:    []validator.String{vaultSettingRules[vaultAuthMountAttr]},
+			PlanModifiers: use.modifiers[vaultAuthMountAttr],
 		},
 	}
 }
@@ -871,8 +877,179 @@ func withVaultSettings(attributes map[string]schema.Attribute, use vaultSettingU
 	return attributes
 }
 
+// The workload identity the secret and key providers share: `jwt_path`,
+// the token file on the Core host, and the companions the kind's login
+// takes.
+const (
+	jwtPathAttr            = "jwt_path"
+	roleAttr               = "role"
+	federationIdpAttr      = "federation_idp"
+	federationProtocolAttr = "federation_protocol"
+	projectIdAttr          = "project_id"
+)
+
+// workloadIdentity is a provider's workload identity, the third
+// credential source next to an inline credential and the credential
+// files: the token file `jwt_path` (a JWT the platform issues and
+// rotates, read on use and sent to the endpoint like a credential, so a
+// super admin's to set, like the credential file paths), and the
+// companions the kind's login takes (`Vault`'s JWT login `role`,
+// `Barbican`'s federated login settings). A provider on it holds no
+// credential and no bootstrap key.
+type workloadIdentity struct {
+	jwtPath, role, federationIdp, federationProtocol, projectId types.String
+}
+
+// set reports whether the provider is on a workload identity (an
+// unknown `jwt_path` counts: it is set, to a value known at apply).
+func (w workloadIdentity) set() bool {
+	return !w.jwtPath.IsNull()
+}
+
+// identityCompanion is one companion of the token file: its attribute,
+// the kind whose login takes it, and its value.
+type identityCompanion struct {
+	name, kind string
+	value      types.String
+}
+
+// companions lists the companions, in attribute order.
+func (w workloadIdentity) companions() []identityCompanion {
+	return []identityCompanion{
+		{roleAttr, "Vault", w.role},
+		{federationIdpAttr, "Barbican", w.federationIdp},
+		{federationProtocolAttr, "Barbican", w.federationProtocol},
+		{projectIdAttr, "Barbican", w.projectId},
+	}
+}
+
+// validate refuses the combinations Core refuses (400) on a provider of
+// `kind`, as its validate_identity (provider_rules.rs) does: `jwt_path`
+// only on a kind with a login taking a workload identity token (`Vault`:
+// the JWT login, `Barbican`: Keystone's federated login, `Cicada`: the
+// remote's token exchange; never `OvhKms`), each companion only on its
+// kind (and only with `jwt_path`, which the schema holds it to), and the
+// companions the login needs with `jwt_path`: `Vault`'s `role`,
+// `Barbican`'s `federation_idp` and `project_id`. The schema refuses a
+// credential, a bootstrap key and `credential_id` alongside `jwt_path`.
+func (w workloadIdentity) validate(kind string, diags *diag.Diagnostics) {
+	for _, c := range w.companions() {
+		if !c.value.IsNull() && kind != c.kind {
+			diags.AddAttributeError(path.Root(c.name), "Config is only valid for "+c.kind+" providers",
+				"`"+c.name+"` only applies to `"+c.kind+"` providers: it is a setting of their workload identity login.")
+		}
+	}
+	if !w.set() {
+		return
+	}
+	switch kind {
+	case "Vault":
+		if w.role.IsNull() {
+			diags.AddAttributeError(path.Root(jwtPathAttr), "Missing JWT login role",
+				"`jwt_path` on a `Vault` provider needs `role`: the role of the JWT login at `auth_mount`.")
+		}
+	case "Barbican":
+		if w.federationIdp.IsNull() || w.projectId.IsNull() {
+			diags.AddAttributeError(path.Root(jwtPathAttr), "Missing federated login config",
+				"`jwt_path` on a `Barbican` provider needs `federation_idp` and `project_id`: the identity provider of "+
+					"Keystone's federated login, and the project to scope the token to.")
+		}
+	case "Cicada":
+	default:
+		diags.AddAttributeError(path.Root(jwtPathAttr), "Config is not valid for "+kind+" providers",
+			"`jwt_path` does not apply to `"+kind+"` providers: no login of theirs takes a workload identity token.")
+	}
+}
+
+// put adds the identity to a create body.
+func (w workloadIdentity) put(body map[string]any) {
+	body[jwtPathAttr] = optString(w.jwtPath)
+	for _, c := range w.companions() {
+		body[c.name] = optString(c.value)
+	}
+}
+
+// putChanged adds to an update body of a `kind` provider what changed
+// from state: `jwt_path` when it changes (its switch off a stored
+// credential or the credential files, which Core then clears), when
+// `reentered` (the re-entry a new endpoint needs, which counts only
+// from a super admin, like a credential file path), and as "" when the
+// configuration dropped it (Core clears it, and refuses the clear
+// unless the same request carries a credential, which the provider's
+// own rules send); the companions of the kind's login when they change,
+// "" for one removed (Core clears it; a companion `jwt_path` needs is
+// held to it at plan time). Setting or changing any of them takes a
+// super admin on a key provider encryption keys live on, so an
+// unchanged one stays out.
+func (w workloadIdentity) putChanged(body map[string]any, state workloadIdentity, kind string, reentered bool) {
+	putChangedPath(body, jwtPathAttr, w.jwtPath, state.jwtPath, reentered && w.set())
+	prior := state.companions()
+	for i, c := range w.companions() {
+		if c.kind == kind {
+			putChangedPath(body, c.name, c.value, prior[i].value, false)
+		}
+	}
+}
+
+// workloadIdentityAttributes are the schema attributes of a secret or
+// key provider's workload identity (workloadIdentity): `jwt_path`,
+// which conflicts with the provider's credential attributes
+// (`conflicts`: the inline credential and its twins, the credential
+// file paths, the bootstrap key, `credential_id`), and its companions,
+// each requiring `jwt_path`. `credentials` names the credential
+// attributes in `jwt_path`'s description, `elevated` closes every
+// description (the key provider's super-admin rule while keys live on
+// it, "" for the secret provider).
+func workloadIdentityAttributes(conflicts []path.Expression, credentials, elevated string) map[string]schema.Attribute {
+	companion := func(description string) schema.StringAttribute {
+		return schema.StringAttribute{
+			MarkdownDescription: description + elevated,
+			Optional:            true,
+			Validators: []validator.String{
+				noSurroundingSpace, noControlCharacters{}, stringvalidator.AlsoRequires(path.MatchRoot(jwtPathAttr)),
+			},
+		}
+	}
+	return map[string]schema.Attribute{
+		jwtPathAttr: schema.StringAttribute{
+			MarkdownDescription: "Authenticate with a workload identity instead of a credential: the path of a file on " +
+				"the Cicada Core host holding a JWT the platform issues and rotates (a projected Kubernetes service " +
+				"account token, a SPIFFE JWT-SVID), read on use. `Vault` kind: the provider logs in at `auth_mount` " +
+				"(`auth/kubernetes` when unset) as `role` (required). `Cicada` kind: the token is exchanged at the " +
+				"remote Core's `/auth/token`, where a trusted issuer rule names the workload user (no `credential_id`). " +
+				"`Barbican` kind: the token is presented to Keystone's federated login (`federation_idp` and " +
+				"`project_id` required, no `credential_id`). Refused for `OvhKms`. The provider then holds no " +
+				"credential: cannot be combined with " + credentials + " or `credential_id`. Setting or changing it " +
+				"needs a **super-admin** key (Core reads the file and sends the token to `endpoint`), like `token_path`, " +
+				"and so does changing `endpoint` (or `auth_endpoint`) while keeping it (the path is sent again as the " +
+				"credential re-entry); removing it does not, but the same apply must then set a credential (Core " +
+				"refuses the clear without one)." + elevated,
+			Optional:   true,
+			Validators: []validator.String{noSurroundingSpace, stringvalidator.ConflictsWith(conflicts...)},
+		},
+		roleAttr: companion("`Vault` kind only, with `jwt_path` (required then): the role of the JWT login at " +
+			"`auth_mount`."),
+		federationIdpAttr: companion("`Barbican` kind only, with `jwt_path` (required then): the identity provider " +
+			"id of Keystone's federated login the token is presented under " +
+			"(`/v3/OS-FEDERATION/identity_providers/{idp}`)."),
+		federationProtocolAttr: companion("`Barbican` kind only, with `jwt_path`: the federation protocol id. " +
+			"Unset, `openid`."),
+		projectIdAttr: companion("`Barbican` kind only, with `jwt_path` (required then): the project id (UUID) " +
+			"the Keystone token is scoped to."),
+	}
+}
+
+// withWorkloadIdentity adds the workload identity's attributes to a
+// provider schema's attributes (see workloadIdentityAttributes).
+func withWorkloadIdentity(attributes map[string]schema.Attribute, conflicts []path.Expression, credentials, elevated string) map[string]schema.Attribute {
+	for name, attribute := range workloadIdentityAttributes(conflicts, credentials, elevated) {
+		attributes[name] = attribute
+	}
+	return attributes
+}
+
 // vaultSettings are a provider's Vault settings.
-type vaultSettings struct{ namespace, kvMount, approleMount types.String }
+type vaultSettings struct{ namespace, kvMount, authMount types.String }
 
 // vaultSetting is one of them, by attribute name.
 type vaultSetting struct {
@@ -881,7 +1058,7 @@ type vaultSetting struct {
 }
 
 func (v vaultSettings) named() []vaultSetting {
-	return []vaultSetting{{vaultNamespaceAttr, v.namespace}, {vaultKvMountAttr, v.kvMount}, {vaultApproleMountAttr, v.approleMount}}
+	return []vaultSetting{{vaultNamespaceAttr, v.namespace}, {vaultKvMountAttr, v.kvMount}, {vaultAuthMountAttr, v.authMount}}
 }
 
 // validate refuses a Vault setting on a provider of another kind
@@ -909,9 +1086,10 @@ func (v vaultSettings) putChanged(body map[string]any, state vaultSettings) {
 }
 
 // providerTarget is where a provider's stored credential goes: its
-// `endpoint`, a `Barbican` provider's Keystone `auth_endpoint` (null for
-// the kinds without one) and a `Cicada` provider's remote api key,
-// `credential_id` (null: signing key auth).
+// `endpoint`, a `Barbican` provider's Keystone `auth_endpoint` or an
+// `OvhKms` key provider's token endpoint (null for the kinds without
+// one) and a `Cicada` provider's remote api key, `credential_id`
+// (null: signing key auth, or a workload identity).
 type providerTarget struct {
 	kind                                 string
 	endpoint, authEndpoint, credentialId types.String
@@ -920,18 +1098,22 @@ type providerTarget struct {
 // credentialReentered is the credential re-entry rule the secret, key
 // and filesystem providers share. An update moving where the stored
 // credential goes — a new `endpoint`, a `Barbican` provider's new
-// `auth_endpoint`, or a `Cicada` provider's new `credential_id`
-// (another remote api key, or the auth mode, which the stored
-// credential does not belong to) — carries the configured credential
-// again: Core refuses the change otherwise (400), so the stored one
-// never reaches the new endpoint, and a credential file path counts
-// only from a super-admin key, even unchanged. Any other update sends
-// the credential only when it changes, so an unrelated one (a rename)
+// `auth_endpoint` (an `OvhKms` key provider's too: the service account's
+// client secret is sent to its token endpoint), or a `Cicada` provider's
+// new `credential_id` (another remote api key, or the auth mode, which
+// the stored credential does not belong to) — carries the configured
+// credential again: Core refuses the change otherwise (400), so the
+// stored one never reaches the new endpoint, and a credential file path
+// counts only from a super-admin key, even unchanged. A provider on a
+// workload identity re-sends its `jwt_path` the same way (the token
+// file's contents go to the endpoint like a credential), which counts
+// only from a super-admin key too. Any other update sends the
+// credential only when it changes, so an unrelated one (a rename)
 // neither re-verifies a `Cicada` provider against the remote nor
 // reverts a credential changed outside Terraform.
 func credentialReentered(plan, state providerTarget) bool {
 	return !plan.endpoint.Equal(state.endpoint) ||
-		(plan.kind == "Barbican" && !plan.authEndpoint.Equal(state.authEndpoint)) ||
+		((plan.kind == "Barbican" || plan.kind == "OvhKms") && !plan.authEndpoint.Equal(state.authEndpoint)) ||
 		(plan.kind == "Cicada" && !plan.credentialId.Equal(state.credentialId))
 }
 
@@ -959,13 +1141,14 @@ func movedCredentialKey(planned, prior types.String, unchanged bool) string {
 // providerCredential is the single inline credential of a secret or
 // filesystem provider as its update rules see it: the credential (in
 // either form, see secretInput) and the encryption key it rests under,
-// the credential file alternative (`token_path`), and where it is
-// sent. Key providers hold up to three parts, and keep their own rules
-// (keyProviderCredentialMove).
+// the alternatives to it (the credential file `token_path`, the
+// workload identity `jwt_path`: a provider on either holds no stored
+// credential), and where it is sent. Key providers hold up to three
+// parts, and keep their own rules (keyProviderCredentialMove).
 type providerCredential struct {
-	credential               secretInput
-	encryptionKey, tokenPath types.String
-	target                   providerTarget
+	credential                        secretInput
+	encryptionKey, tokenPath, jwtPath types.String
+	target                            providerTarget
 }
 
 // credentialMove is the encryption key an update of a secret or
@@ -975,11 +1158,12 @@ type providerCredential struct {
 // credential, where it is sent (credentialReentered, and
 // `credential_id` on every kind: a Vault AppRole or Barbican
 // application credential id goes with the credential too) and its
-// source (no credential file in state) all unchanged. See
-// movedCredentialKey.
+// source (no credential file nor workload identity in state: neither
+// stores a credential to move) all unchanged. See movedCredentialKey.
 func credentialMove(plan, state providerCredential) string {
 	unchanged := plan.credential.set() && plan.credential.equal(state.credential) && state.tokenPath.IsNull() &&
-		!credentialReentered(plan.target, state.target) && plan.target.credentialId.Equal(state.target.credentialId)
+		state.jwtPath.IsNull() && !credentialReentered(plan.target, state.target) &&
+		plan.target.credentialId.Equal(state.target.credentialId)
 	return movedCredentialKey(plan.encryptionKey, state.encryptionKey, unchanged)
 }
 
@@ -990,14 +1174,15 @@ func credentialMove(plan, state providerCredential) string {
 // an import, so the configured one is sent once), and one changed
 // outside Terraform is not restored by unrelated updates. So it travels
 // when it (its twin's version), the form it is configured in, or its
-// key changes, on the switch from a credential file, and as the
-// re-entry a new endpoint (or a `Cicada` provider's api key / auth
-// mode) needs (credentialReentered); never when a new key alone moves
-// the stored one instead (credentialMove).
+// key changes, on the switch from a credential file or a workload
+// identity (Core requires a credential in the request clearing
+// `jwt_path`), and as the re-entry a new endpoint (or a `Cicada`
+// provider's api key / auth mode) needs (credentialReentered); never
+// when a new key alone moves the stored one instead (credentialMove).
 func credentialResent(plan, state providerCredential) bool {
 	return plan.credential.set() && credentialMove(plan, state) == "" &&
 		(credentialReentered(plan.target, state.target) || !plan.credential.equal(state.credential) ||
-			!plan.encryptionKey.Equal(state.encryptionKey) || !state.tokenPath.IsNull())
+			!plan.encryptionKey.Equal(state.encryptionKey) || !state.tokenPath.IsNull() || !state.jwtPath.IsNull())
 }
 
 // credentialProviderModel is the model of a provider resource holding

@@ -71,6 +71,7 @@ pub(super) async fn schema_checks_suite() {
     credential: None,
     encryption_key: None,
     token_path: None,
+    jwt_path: None,
   }
   .resolve(&admin)
   .await
@@ -91,6 +92,7 @@ pub(super) async fn schema_checks_suite() {
     credential: None,
     encryption_key: None,
     token_path: None,
+    jwt_path: None,
   }
   .resolve(&admin)
   .await
@@ -105,6 +107,7 @@ pub(super) async fn schema_checks_suite() {
     credential: None,
     encryption_key: None,
     token_path: None,
+    jwt_path: None,
   }
   .resolve(&admin)
   .await
@@ -120,6 +123,7 @@ pub(super) async fn schema_checks_suite() {
     encryption_key: None,
     token_path: None,
     clear_credential: None,
+    jwt_path: None,
   }
   .resolve(&admin)
   .await
@@ -198,7 +202,12 @@ pub(super) async fn schema_checks_suite() {
     cache_ttl_secs: Some(u64::MAX),
     namespace: None,
     kv_mount: None,
-    approle_mount: None,
+    auth_mount: None,
+    role: None,
+    federation_idp: None,
+    federation_protocol: None,
+    project_id: None,
+    jwt_path: None,
   }
   .resolve(&admin)
   .await
@@ -223,7 +232,12 @@ pub(super) async fn schema_checks_suite() {
       cache_ttl_secs: 60,
       namespace: None,
       kv_mount: None,
-      approle_mount: None,
+      auth_mount: None,
+      role: None,
+      federation_idp: None,
+      federation_protocol: None,
+      project_id: None,
+      jwt_path: None,
     })
     .await
     .unwrap();
@@ -239,7 +253,12 @@ pub(super) async fn schema_checks_suite() {
     cache_ttl_secs: Some(i64::MAX as u64 + 1),
     namespace: None,
     kv_mount: None,
-    approle_mount: None,
+    auth_mount: None,
+    role: None,
+    federation_idp: None,
+    federation_protocol: None,
+    project_id: None,
+    jwt_path: None,
   }
   .resolve(&admin)
   .await
@@ -343,7 +362,12 @@ pub(super) async fn schema_checks_suite() {
     cache_ttl_secs: 60,
     namespace: None,
     kv_mount: None,
-    approle_mount: None,
+    auth_mount: None,
+    role: None,
+    federation_idp: None,
+    federation_protocol: None,
+    project_id: None,
+    jwt_path: None,
   })
   .await
   .expect_err("a key without a credential envelope is refused");
@@ -366,6 +390,7 @@ pub(super) async fn schema_checks_suite() {
       token_path: None,
       encryption_key: Some(key_uuid),
       credential: None,
+      jwt_path: None,
     },
   )
   .await
@@ -393,7 +418,12 @@ pub(super) async fn schema_checks_suite() {
     credential: None,
     namespace: None,
     kv_mount: None,
-    approle_mount: None,
+    auth_mount: None,
+    role: None,
+    federation_idp: None,
+    federation_protocol: None,
+    project_id: None,
+    jwt_path: None,
   })
   .await
   .expect_err("a stray bootstrap key pointer is refused");
@@ -1286,7 +1316,12 @@ async fn cicada_checks() {
       cache_ttl_secs: 60,
       namespace: None,
       kv_mount: None,
-      approle_mount: None,
+      auth_mount: None,
+      role: None,
+      federation_idp: None,
+      federation_protocol: None,
+      project_id: None,
+      jwt_path: None,
     })
     .await
     .unwrap();
@@ -1310,6 +1345,7 @@ async fn cicada_checks() {
       token_path: None,
       encryption_key: None,
       credential: None,
+      jwt_path: None,
     }
   };
   let cicada = fp::create_filesystem_provider(
@@ -1467,7 +1503,12 @@ async fn cicada_checks() {
     certificate_key_path: None,
     namespace: None,
     kv_mount: None,
-    approle_mount: None,
+    auth_mount: None,
+    role: None,
+    federation_idp: None,
+    federation_protocol: None,
+    project_id: None,
+    jwt_path: None,
   };
   for (request, field) in [
     (
@@ -1486,13 +1527,39 @@ async fn cicada_checks() {
       },
       "kms_id",
     ),
+    // An OvhKms client id (a service account login) takes the client
+    // secret as the credential: no certificate alongside.
     (
       CreateKeyProvider {
-        credential_id: Some(String::from("sc-credential")),
+        credential_id: Some(String::from("sc-client-id")),
         kms_id: Some(String::from("sc-domain")),
+        certificate_path: Some(String::from("/run/secrets/sc-cert")),
         ..kp_query(KeyProviderKind::OvhKms)
       },
       "credential_id",
+    ),
+    (
+      CreateKeyProvider {
+        jwt_path: Some(String::from("/run/secrets/sc-jwt")),
+        token_path: None,
+        kms_id: Some(String::from("sc-domain")),
+        ..kp_query(KeyProviderKind::OvhKms)
+      },
+      "jwt_path",
+    ),
+    (
+      CreateKeyProvider {
+        role: Some(String::from("sc-role")),
+        ..kp_query(KeyProviderKind::Vault)
+      },
+      "role",
+    ),
+    (
+      CreateKeyProvider {
+        federation_idp: Some(String::from("sc-idp")),
+        ..kp_query(KeyProviderKind::Vault)
+      },
+      "federation_idp",
     ),
   ] {
     let refused = request.resolve(&admin).await.expect_err(field);

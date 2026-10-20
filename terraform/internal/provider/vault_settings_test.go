@@ -16,7 +16,7 @@ import (
 // configuredVaultSettings are a Vault provider's optional namespace
 // and mounts (D18), as configured.
 var configuredVaultSettings = map[string]tftypes.Value{
-	"namespace": tfString("admin/team-a"), "kv_mount": tfString("teams/a"), "approle_mount": tfString("auth/team-approle"),
+	"namespace": tfString("admin/team-a"), "kv_mount": tfString("teams/a"), "auth_mount": tfString("auth/team-approle"),
 }
 
 // vaultProvider is a `Vault` secret or key provider's configuration
@@ -57,7 +57,7 @@ func TestVaultSettingsValidateConfig(t *testing.T) {
 		check("vault, namespace only", merge(c.base, map[string]tftypes.Value{"namespace": tfString("admin")}), true)
 		check("vault, unknown namespace", merge(c.base, map[string]tftypes.Value{"namespace": tfUnknownString()}), true)
 		for attr, bad := range map[string]string{
-			"namespace": "admin/", "kv_mount": "/teams/a", "approle_mount": "auth/approle/",
+			"namespace": "admin/", "kv_mount": "/teams/a", "auth_mount": "auth/approle/",
 		} {
 			check(attr+" with a slash", merge(c.base, map[string]tftypes.Value{attr: tfString(bad)}), false)
 			check(attr+" padded", merge(c.base, map[string]tftypes.Value{attr: tfString(" x")}), false)
@@ -127,12 +127,12 @@ func TestVaultSettingRules(t *testing.T) {
 		// each segment of a url).
 		{"kv_mount", "équipes/a", ok},
 		{"kv_mount", "teams/team a", ok},
-		{"approle_mount", "auth/approle", ok},
-		{"approle_mount", "auth/teams/a/approle", ok},
+		{"auth_mount", "auth/approle", ok},
+		{"auth_mount", "auth/teams/a/approle", ok},
 
 		{"namespace", "", empty},
 		{"kv_mount", "", empty},
-		{"approle_mount", "", empty},
+		{"auth_mount", "", empty},
 
 		{"namespace", "/admin", surrounding},
 		{"namespace", "admin/", surrounding},
@@ -141,16 +141,16 @@ func TestVaultSettingRules(t *testing.T) {
 		{"kv_mount", "teams/a\n", surrounding},
 		// Unicode whitespace, which Core's trim strips as well.
 		{"namespace", "admin\u00a0", surrounding},
-		{"approle_mount", "auth/", surrounding},
-		{"approle_mount", "/approle", surrounding},
+		{"auth_mount", "auth/", surrounding},
+		{"auth_mount", "/approle", surrounding},
 
 		{"kv_mount", "teams//a", segments},
 		{"kv_mount", "teams/./a", segments},
 		{"kv_mount", "teams/../a", segments},
 		{"kv_mount", ".", segments},
 		{"namespace", "admin/..", segments},
-		{"approle_mount", "auth/../sys", segments},
-		{"approle_mount", "approle/..", segments},
+		{"auth_mount", "auth/../sys", segments},
+		{"auth_mount", "approle/..", segments},
 		{"kv_mount", "teams%2fa", segments},
 		{"kv_mount", "secret?version=1", segments},
 		{"kv_mount", "secret#a", segments},
@@ -165,10 +165,10 @@ func TestVaultSettingRules(t *testing.T) {
 		{"namespace", "équipe", ascii},
 		{"namespace", "admin/équipe", ascii},
 
-		{"approle_mount", "approle", auth},
-		{"approle_mount", "auth", auth},
-		{"approle_mount", "Auth/approle", auth},
-		{"approle_mount", "authn/approle", auth},
+		{"auth_mount", "approle", auth},
+		{"auth_mount", "auth", auth},
+		{"auth_mount", "Auth/approle", auth},
+		{"auth_mount", "authn/approle", auth},
 	}
 	for _, p := range vaultProviders() {
 		for _, c := range cases {
@@ -193,10 +193,10 @@ func TestVaultSettingRules(t *testing.T) {
 // the stored value in place), on the secret and the key provider alike.
 func TestVaultSettingsRequests(t *testing.T) {
 	str := types.StringValue
-	stored := struct{ namespace, kvMount, approleMount *string }{}
+	stored := struct{ namespace, kvMount, authMount *string }{}
 	apply := func(params map[string]any) {
 		for field, target := range map[string]**string{
-			"namespace": &stored.namespace, "kv_mount": &stored.kvMount, "approle_mount": &stored.approleMount,
+			"namespace": &stored.namespace, "kv_mount": &stored.kvMount, "auth_mount": &stored.authMount,
 		} {
 			if v, ok := params[field].(string); ok {
 				*target = nonEmpty(v)
@@ -208,7 +208,7 @@ func TestVaultSettingsRequests(t *testing.T) {
 		return 200, client.SecretProvider{
 			Id: "secprov_1", Name: "vault", Kind: "Vault", Endpoint: "https://vault.example.com", CredentialId: ptr("role"),
 			CredentialSet: true, EncryptionKey: ptr("enckey_1"), CacheTtlSecs: 120, Namespace: stored.namespace,
-			KvMount: stored.kvMount, ApproleMount: stored.approleMount, CreatedAt: testTime, UpdatedAt: testTime,
+			KvMount: stored.kvMount, AuthMount: stored.authMount, CreatedAt: testTime, UpdatedAt: testTime,
 		}
 	}
 	keyRecord := func(params map[string]any) (int, any) {
@@ -216,7 +216,7 @@ func TestVaultSettingsRequests(t *testing.T) {
 		return 200, client.KeyProvider{
 			Id: "keyprov_1", Name: "kms", Kind: "Vault", Endpoint: "https://vault.example.com", CredentialId: ptr("role"),
 			CredentialSet: true, EncryptionKey: ptr("enckey_1"), Namespace: stored.namespace, KvMount: stored.kvMount,
-			ApproleMount: stored.approleMount, CreatedAt: testTime, UpdatedAt: testTime,
+			AuthMount: stored.authMount, CreatedAt: testTime, UpdatedAt: testTime,
 		}
 	}
 	fake, c := newFakeCore(t, map[string]fakeHandler{
@@ -226,7 +226,7 @@ func TestVaultSettingsRequests(t *testing.T) {
 
 	// cicada_secret_provider
 	secret := secretProviderValue("Vault", ptr("role"))
-	secret.Namespace, secret.KvMount, secret.ApproleMount = str("admin"), str("teams/a"), str("auth/team-approle")
+	secret.Namespace, secret.KvMount, secret.AuthMount = str("admin"), str("teams/a"), str("auth/team-approle")
 	planned := secret
 	planned.Id, planned.EncryptionKey, planned.CreatedAt, planned.UpdatedAt =
 		types.StringUnknown(), types.StringUnknown(), types.StringUnknown(), types.StringUnknown()
@@ -235,11 +235,11 @@ func TestVaultSettingsRequests(t *testing.T) {
 		t.Fatal(diags)
 	}
 	body := fake.sent("/write/CreateSecretProvider")
-	if body["namespace"] != "admin" || body["kv_mount"] != "teams/a" || body["approle_mount"] != "auth/team-approle" {
+	if body["namespace"] != "admin" || body["kv_mount"] != "teams/a" || body["auth_mount"] != "auth/team-approle" {
 		t.Errorf("secret provider create body %v", body)
 	}
-	if out.Namespace != str("admin") || out.KvMount != str("teams/a") || out.ApproleMount != str("auth/team-approle") {
-		t.Errorf("secret provider state %v %v %v", out.Namespace, out.KvMount, out.ApproleMount)
+	if out.Namespace != str("admin") || out.KvMount != str("teams/a") || out.AuthMount != str("auth/team-approle") {
+		t.Errorf("secret provider state %v %v %v", out.Namespace, out.KvMount, out.AuthMount)
 	}
 	for _, tc := range []struct {
 		name   string
@@ -250,11 +250,11 @@ func TestVaultSettingsRequests(t *testing.T) {
 		{"namespace changed", func(m *secretProviderModel) { m.Namespace = str("admin/team-b") },
 			map[string]any{"namespace": "admin/team-b"}},
 		{"kv mount removed", func(m *secretProviderModel) { m.KvMount = types.StringNull() }, map[string]any{"kv_mount": ""}},
-		{"approle mount changed", func(m *secretProviderModel) { m.ApproleMount = str("auth/other") },
-			map[string]any{"approle_mount": "auth/other"}},
+		{"approle mount changed", func(m *secretProviderModel) { m.AuthMount = str("auth/other") },
+			map[string]any{"auth_mount": "auth/other"}},
 	} {
 		fake.reset()
-		stored.namespace, stored.kvMount, stored.approleMount = ptr("admin"), ptr("teams/a"), ptr("auth/team-approle")
+		stored.namespace, stored.kvMount, stored.authMount = ptr("admin"), ptr("teams/a"), ptr("auth/team-approle")
 		next := secret
 		tc.change(&next)
 		out, diags := runUpdate(t, &secretProviderResource{baseResource{client: c}}, secret, next)
@@ -262,23 +262,23 @@ func TestVaultSettingsRequests(t *testing.T) {
 			t.Fatalf("%s: %v", tc.name, diags)
 		}
 		sent := fake.sent("/write/UpdateSecretProvider")
-		for _, field := range []string{"namespace", "kv_mount", "approle_mount"} {
+		for _, field := range []string{"namespace", "kv_mount", "auth_mount"} {
 			if want, ok := tc.want[field]; ok != (sent[field] != nil) || ok && sent[field] != want {
 				t.Errorf("secret provider %s: %s sent %v, want %v", tc.name, field, sent[field], tc.want[field])
 			}
 		}
-		if !out.Namespace.Equal(next.Namespace) || !out.KvMount.Equal(next.KvMount) || !out.ApproleMount.Equal(next.ApproleMount) {
-			t.Errorf("secret provider %s: state %v %v %v", tc.name, out.Namespace, out.KvMount, out.ApproleMount)
+		if !out.Namespace.Equal(next.Namespace) || !out.KvMount.Equal(next.KvMount) || !out.AuthMount.Equal(next.AuthMount) {
+			t.Errorf("secret provider %s: state %v %v %v", tc.name, out.Namespace, out.KvMount, out.AuthMount)
 		}
 	}
 
 	// cicada_key_provider
-	stored.namespace, stored.kvMount, stored.approleMount = nil, nil, nil
+	stored.namespace, stored.kvMount, stored.authMount = nil, nil, nil
 	fake.reset()
 	key := keyProviderModel{
 		Id: str("keyprov_1"), Name: str("kms"), Kind: str("Vault"), Endpoint: str("https://vault.example.com"),
 		CredentialId: str("role"), Credential: str("secret-id"), EncryptionKey: str("enckey_1"), Namespace: str("admin"),
-		KvMount: str("teams/a"), ApproleMount: str("auth/team-approle"), CreatedAt: str(testTime), UpdatedAt: str(testTime),
+		KvMount: str("teams/a"), AuthMount: str("auth/team-approle"), CreatedAt: str(testTime), UpdatedAt: str(testTime),
 	}
 	plannedKey := key
 	plannedKey.Id, plannedKey.CreatedAt, plannedKey.UpdatedAt = types.StringUnknown(), types.StringUnknown(), types.StringUnknown()
@@ -287,20 +287,20 @@ func TestVaultSettingsRequests(t *testing.T) {
 		t.Fatal(diags)
 	}
 	body = fake.sent("/write/CreateKeyProvider")
-	if body["namespace"] != "admin" || body["kv_mount"] != "teams/a" || body["approle_mount"] != "auth/team-approle" {
+	if body["namespace"] != "admin" || body["kv_mount"] != "teams/a" || body["auth_mount"] != "auth/team-approle" {
 		t.Errorf("key provider create body %v", body)
 	}
-	if outKey.Namespace != str("admin") || outKey.KvMount != str("teams/a") || outKey.ApproleMount != str("auth/team-approle") {
-		t.Errorf("key provider state %v %v %v", outKey.Namespace, outKey.KvMount, outKey.ApproleMount)
+	if outKey.Namespace != str("admin") || outKey.KvMount != str("teams/a") || outKey.AuthMount != str("auth/team-approle") {
+		t.Errorf("key provider state %v %v %v", outKey.Namespace, outKey.KvMount, outKey.AuthMount)
 	}
 	fake.reset()
 	nextKey := key
-	nextKey.Namespace, nextKey.ApproleMount = types.StringNull(), str("auth/other")
+	nextKey.Namespace, nextKey.AuthMount = types.StringNull(), str("auth/other")
 	if _, diags := runUpdate(t, &keyProviderResource{baseResource{client: c}}, key, nextKey); diags.HasError() {
 		t.Fatal(diags)
 	}
 	sent := fake.sent("/write/UpdateKeyProvider")
-	if sent["namespace"] != "" || sent["approle_mount"] != "auth/other" || sent["kv_mount"] != nil {
+	if sent["namespace"] != "" || sent["auth_mount"] != "auth/other" || sent["kv_mount"] != nil {
 		t.Errorf("key provider update body %v", sent)
 	}
 }
@@ -314,7 +314,7 @@ func TestVaultSettingsDataSources(t *testing.T) {
 			KvMount: ptr("teams/a"), CreatedAt: testTime, UpdatedAt: testTime,
 		}),
 		"/read/GetKeyProvider": respond(client.KeyProvider{
-			Id: "keyprov_1", Name: "kms", Kind: "Vault", Endpoint: "https://vault.example.com", ApproleMount: ptr("auth/kms"),
+			Id: "keyprov_1", Name: "kms", Kind: "Vault", Endpoint: "https://vault.example.com", AuthMount: ptr("auth/kms"),
 			CreatedAt: testTime, UpdatedAt: testTime,
 		}),
 	})
@@ -323,16 +323,16 @@ func TestVaultSettingsDataSources(t *testing.T) {
 		t.Fatal(diags)
 	}
 	if stringAt(t, state, "namespace").ValueString() != "admin" || stringAt(t, state, "kv_mount").ValueString() != "teams/a" ||
-		!stringAt(t, state, "approle_mount").IsNull() {
+		!stringAt(t, state, "auth_mount").IsNull() {
 		t.Errorf("secret provider data source %v %v %v", stringAt(t, state, "namespace"), stringAt(t, state, "kv_mount"),
-			stringAt(t, state, "approle_mount"))
+			stringAt(t, state, "auth_mount"))
 	}
 	state, diags = runDataSource(t, &keyProviderDataSource{baseDataSource{client: c}}, map[string]tftypes.Value{"id": tfString("keyprov_1")})
 	if diags.HasError() {
 		t.Fatal(diags)
 	}
-	if !stringAt(t, state, "namespace").IsNull() || stringAt(t, state, "approle_mount").ValueString() != "auth/kms" {
-		t.Errorf("key provider data source %v %v", stringAt(t, state, "namespace"), stringAt(t, state, "approle_mount"))
+	if !stringAt(t, state, "namespace").IsNull() || stringAt(t, state, "auth_mount").ValueString() != "auth/kms" {
+		t.Errorf("key provider data source %v %v", stringAt(t, state, "namespace"), stringAt(t, state, "auth_mount"))
 	}
 }
 
@@ -341,7 +341,7 @@ func TestVaultSettingsDataSources(t *testing.T) {
 // that every encryption key living on the provider relocates (Core
 // never rewrites a key's stored `path`), saying from what to what and
 // that the change is a super admin's while keys live on it; and that
-// nothing else warns: an unchanged plan, a rename, `approle_mount`
+// nothing else warns: an unchanged plan, a rename, `auth_mount`
 // (which moves no key), a create, a replacement (a new `kind`), and a
 // secret provider, whose mappings' paths are reinterpreted instead (its
 // descriptions say so). A value known only at apply may change, so it
@@ -352,14 +352,14 @@ func TestKeyProviderRelocationWarning(t *testing.T) {
 	prior := keyProviderModel{
 		Id: str("keyprov_1"), Name: str("kms"), Kind: str("Vault"), Endpoint: str("https://vault.example.com"),
 		CredentialId: str("role"), Credential: str("secret-id"), EncryptionKey: str("enckey_1"), Namespace: str("admin"),
-		KvMount: str("teams/a"), ApproleMount: str("auth/team-approle"), CreatedAt: str(testTime), UpdatedAt: str(testTime),
+		KvMount: str("teams/a"), AuthMount: str("auth/team-approle"), CreatedAt: str(testTime), UpdatedAt: str(testTime),
 	}
 	noMount := prior
 	noMount.KvMount = types.StringNull()
 	config := map[string]tftypes.Value{
 		"name": tfString("kms"), "kind": tfString("Vault"), "endpoint": tfString("https://vault.example.com"),
 		"credential_id": tfString("role"), "credential": tfString("secret-id"), "encryption_key": tfString("enckey_1"),
-		"namespace": tfString("admin"), "kv_mount": tfString("teams/a"), "approle_mount": tfString("auth/team-approle"),
+		"namespace": tfString("admin"), "kv_mount": tfString("teams/a"), "auth_mount": tfString("auth/team-approle"),
 	}
 	set := func(attr string, v tftypes.Value) map[string]tftypes.Value {
 		return merge(config, map[string]tftypes.Value{attr: v})
@@ -375,7 +375,7 @@ func TestKeyProviderRelocationWarning(t *testing.T) {
 	}{
 		{"unchanged", &prior, config, "", nil},
 		{"renamed", &prior, set("name", tfString("kms-2")), "", nil},
-		{"approle mount changed", &prior, set("approle_mount", tfString("auth/other")), "", nil},
+		{"approle mount changed", &prior, set("auth_mount", tfString("auth/other")), "", nil},
 		{"kv mount changed", &prior, set("kv_mount", tfString("teams/b")), "kv_mount",
 			[]string{"from `teams/a` to `teams/b`", "never rewrites a key's stored `path`", "super-admin key"}},
 		{"kv mount removed", &prior, set("kv_mount", omit), "kv_mount",
@@ -438,7 +438,7 @@ func TestKeyProviderRelocationWarning(t *testing.T) {
 		{&secretProviderResource{}, "kv_mount", "reinterprets every mapping's `path`"},
 		{&keyProviderResource{}, "namespace", "relocates every encryption key"},
 		{&keyProviderResource{}, "kv_mount", "relocates every encryption key"},
-		{&keyProviderResource{}, "approle_mount", "**super-admin** key while encryption keys live on the provider"},
+		{&keyProviderResource{}, "auth_mount", "**super-admin** key while encryption keys live on the provider"},
 	} {
 		attr := resourceSchemaOf(t, c.r).Attributes[c.attr]
 		if !strings.Contains(attr.GetMarkdownDescription(), c.says) {

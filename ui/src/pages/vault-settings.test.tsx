@@ -6,7 +6,7 @@ import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import KeyProviderPage from "./key-provider";
 import SecretProviderPage from "./secret-provider";
 
-/** A Vault provider's settings (namespace, KV mount, AppRole mount)
+/** A Vault provider's settings (namespace, KV mount, auth mount)
  * on the secret and key provider pages: shown, changed, cleared with
  * an empty string, and refused as Core refuses them. */
 
@@ -137,7 +137,7 @@ describe("SecretProviderPage Vault settings", () => {
     renderSecretProvider();
     expect(await setting("Vault Namespace")).toHaveValue("admin");
     expect(await setting("KV Mount")).toHaveValue("");
-    expect(await setting("AppRole Mount")).toHaveValue("");
+    expect(await setting("Auth Mount")).toHaveValue("");
   });
 
   it("sends a new mount, and an empty string to clear one", async () => {
@@ -162,11 +162,11 @@ describe("SecretProviderPage Vault settings", () => {
   it("refuses what Core refuses, in its words", async () => {
     serve(SECRET_VAULT);
     renderSecretProvider();
-    fireEvent.change(await setting("AppRole Mount"), {
+    fireEvent.change(await setting("Auth Mount"), {
       target: { value: "approle" },
     });
     const refusal =
-      "Invalid Vault 'approle_mount': an auth method is mounted under 'auth/', eg. 'auth/approle'";
+      "Invalid Vault 'auth_mount': an auth method is mounted under 'auth/', eg. 'auth/approle'";
     expect(await screen.findByText(refusal)).toBeVisible();
     await save();
     await waitFor(() =>
@@ -198,14 +198,14 @@ describe("SecretProviderPage Vault settings", () => {
 });
 
 describe("KeyProviderPage Vault settings", () => {
-  it("sends a new namespace and AppRole mount", async () => {
+  it("sends a new namespace and auth mount", async () => {
     serve(KEY_VAULT);
     renderKeyProvider();
     expect(await setting("KV Mount")).toHaveValue("teams/a");
     fireEvent.change(await setting("Vault Namespace"), {
       target: { value: "admin/team-a" },
     });
-    fireEvent.change(await setting("AppRole Mount"), {
+    fireEvent.change(await setting("Auth Mount"), {
       target: { value: "auth/team-approle" },
     });
     await save();
@@ -213,7 +213,7 @@ describe("KeyProviderPage Vault settings", () => {
       expect(mocks.write).toHaveBeenCalledWith("UpdateKeyProvider", {
         id: "kp1",
         namespace: "admin/team-a",
-        approle_mount: "auth/team-approle",
+        auth_mount: "auth/team-approle",
       }),
     );
   });
@@ -239,7 +239,7 @@ describe("KeyProviderPage Vault settings", () => {
       } as Types.EncryptionKeyEntity,
     ]);
     renderKeyProvider();
-    for (const label of ["Vault Namespace", "KV Mount", "AppRole Mount"]) {
+    for (const label of ["Vault Namespace", "KV Mount", "Auth Mount"]) {
       const input = await setting(label, false);
       await waitFor(() => expect(input).toBeDisabled());
     }

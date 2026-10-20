@@ -1,4 +1,5 @@
 import { ProviderKindInputs } from "./provider-kind-inputs";
+import { IdentityFields } from "./identity-fields";
 import CreateDraftPopover, {
   DraftFormHeader,
 } from "@/components/create-draft-popover";
@@ -18,7 +19,12 @@ import { notifications } from "@mantine/notifications";
 import { Types } from "cicada_client";
 import { Plus } from "lucide-react";
 import { useState } from "react";
-import { labelsFor, type AuthMode } from "@/lib/kind-modules";
+import {
+  blockedHostSource,
+  credentialSourcesOf,
+  labelsFor,
+  type AuthMode,
+} from "@/lib/kind-modules";
 import { httpEndpointWarning } from "@/lib/cicada";
 import { kmsHttpWarning } from "@/lib/key-provider";
 import { providerDraft } from "@/lib/provider-draft";
@@ -34,7 +40,7 @@ const EMPTY_DRAFT: CreateKeyProviderValues = {
   credential_id: "",
   namespace: "",
   kv_mount: "",
-  approle_mount: "",
+  auth_mount: "",
   auth_mode: "ApiKey",
   credential_source: "Database",
   credential: "",
@@ -44,11 +50,18 @@ const EMPTY_DRAFT: CreateKeyProviderValues = {
   token_path: "",
   certificate_path: "",
   certificate_key_path: "",
+  jwt_path: "",
+  role: "",
+  federation_idp: "",
+  federation_protocol: "",
+  project_id: "",
 };
 
 /** What the draft keeps (see [providerDraft]): never a credential
  * part (token, certificate, certificate key), nor a credential id but
- * a Cicada api key id. The credential file paths are kept. */
+ * a Cicada api key id. The credential file paths are kept, and so is
+ * the workload identity (its token file path and companions hold no
+ * secret). */
 const DRAFT_FIELDS = {
   keep: [
     "name",
@@ -56,13 +69,18 @@ const DRAFT_FIELDS = {
     "kms_id",
     "namespace",
     "kv_mount",
-    "approle_mount",
+    "auth_mount",
     "auth_mode",
     "credential_source",
     "encryption_key",
     "token_path",
     "certificate_path",
     "certificate_key_path",
+    "jwt_path",
+    "role",
+    "federation_idp",
+    "federation_protocol",
+    "project_id",
   ],
   endpoints: ["endpoint", "auth_endpoint"],
   cicadaKind: Types.KeyProviderKind.Cicada,
@@ -91,7 +109,8 @@ function CreateKeyProviderForm({
   setDraft: (draft: CreateKeyProviderValues) => void;
 }) {
   const inv = useInvalidate();
-  // Credential files on the Core host take a super admin.
+  // Credential files (and a workload identity token file) on the
+  // Core host take a super admin.
   const superAdmin = useUser().data?.super_admin ?? false;
   const { mutate: createKeyProvider, isPending } = useWrite(
     "CreateKeyProvider",
@@ -131,10 +150,12 @@ function CreateKeyProviderForm({
           : null,
       ...kindValidators(),
     },
-    // Shown as typed: the Cicada endpoint / key / credential checks
-    // and the Vault settings otherwise only grey out the submit.
+    // Shown as typed: the Cicada endpoint / key / credential checks,
+    // the OVH KMS token endpoint and the Vault settings otherwise
+    // only grey out the submit.
     validateInputOnChange: [
       "endpoint",
+      "auth_endpoint",
       "credential_id",
       "credential",
       ...VAULT_SETTING_FIELDS,
@@ -153,19 +174,26 @@ function CreateKeyProviderForm({
 
   const KindModule = KIND_MODULES[kind];
   const labels = labelsFor(KindModule, authMode);
+  const identity = credentialSource === "Identity";
   // Plain http: allowed, but what travels unencrypted is spelled
-  // out (for Cicada, per auth mode).
+  // out (for Cicada, per auth mode or with the identity token).
   const httpWarning = KindModule.auth
-    ? httpEndpointWarning(form.getValues().endpoint, authMode, "key")
+    ? httpEndpointWarning(
+        form.getValues().endpoint,
+        identity ? "Identity" : authMode,
+        "key",
+      )
     : kmsHttpWarning(
         form.getValues().endpoint,
-        kind === Types.KeyProviderKind.Barbican
+        kind === Types.KeyProviderKind.Barbican ||
+          kind === Types.KeyProviderKind.OvhKms
           ? form.getValues().auth_endpoint
           : null,
       );
-  // A restored draft may still pick the file source: its inputs
-  // stay hidden, and the form cannot be submitted.
-  const fileBlocked = credentialSource === "File" && !superAdmin;
+  // A restored draft may still pick a host source (files, a
+  // workload identity token file): its inputs stay hidden, and the
+  // form cannot be submitted.
+  const fileBlocked = blockedHostSource(credentialSource, superAdmin);
 
   return (
     <Stack
@@ -176,45 +204,67 @@ function CreateKeyProviderForm({
           {...props}
           onSubmit={form.onSubmit((values) => {
             const inline = values.credential_source === "Database";
+            const files = values.credential_source === "File";
+            const identity = values.credential_source === "Identity";
             const or = (value: string) => value || undefined;
             const ovh = values.kind === Types.KeyProviderKind.OvhKms;
+            const vault = values.kind === Types.KeyProviderKind.Vault;
+            const barbican = values.kind === Types.KeyProviderKind.Barbican;
+            // An OVH KMS service account: its client id, whose
+            // credential is the client secret (no certificate).
+            const clientId = ovh ? or(values.credential_id.trim()) : undefined;
+            const certificate = ovh && !clientId;
             createKeyProvider({
               name: values.name,
               kind: values.kind,
               endpoint: values.endpoint,
               // Only Barbican authenticates at a separate endpoint,
-              // and only OVH KMS names a domain and takes an mTLS
-              // certificate: a leftover from another kind's draft
-              // is never sent.
+              // and an OVH KMS service account at its token endpoint;
+              // only OVH KMS names a domain and takes an mTLS
+              // certificate: a leftover from another kind's draft is
+              // never sent.
               auth_endpoint:
-                values.kind === Types.KeyProviderKind.Barbican
-                  ? or(values.auth_endpoint)
-                  : undefined,
+                barbican || clientId ? or(values.auth_endpoint) : undefined,
               kms_id: ovh ? or(values.kms_id) : undefined,
               // A Cicada provider's api key selects api key auth;
-              // signing key auth (and OVH KMS) sends none.
-              credential_id:
-                ovh ||
-                (KIND_MODULES[values.kind].auth &&
-                  values.auth_mode === "SigningKey")
+              // signing key auth sends none, and nor does a workload
+              // identity (on any kind). OVH KMS: the client id.
+              credential_id: ovh
+                ? clientId
+                : identity ||
+                    (KIND_MODULES[values.kind].auth &&
+                      values.auth_mode === "SigningKey")
                   ? undefined
                   : or(values.credential_id.trim()),
               // Vault only (Core refuses them on any other kind, an
               // empty one included); empty is unset.
-              ...vaultSettings(
-                values.kind === Types.KeyProviderKind.Vault,
-                values,
-              ),
+              ...vaultSettings(vault, values),
               credential: inline ? or(values.credential) : undefined,
-              certificate: inline && ovh ? or(values.certificate) : undefined,
+              certificate:
+                inline && certificate ? or(values.certificate) : undefined,
               certificate_key:
-                inline && ovh ? or(values.certificate_key) : undefined,
+                inline && certificate ? or(values.certificate_key) : undefined,
               encryption_key: inline ? or(values.encryption_key) : undefined,
-              token_path: inline ? undefined : or(values.token_path),
+              token_path: files ? or(values.token_path) : undefined,
               certificate_path:
-                !inline && ovh ? or(values.certificate_path) : undefined,
+                files && certificate ? or(values.certificate_path) : undefined,
               certificate_key_path:
-                !inline && ovh ? or(values.certificate_key_path) : undefined,
+                files && certificate
+                  ? or(values.certificate_key_path)
+                  : undefined,
+              // The workload identity, with its kind's companions.
+              jwt_path: identity ? or(values.jwt_path.trim()) : undefined,
+              role: identity && vault ? or(values.role.trim()) : undefined,
+              federation_idp:
+                identity && barbican
+                  ? or(values.federation_idp.trim())
+                  : undefined,
+              federation_protocol:
+                identity && barbican
+                  ? or(values.federation_protocol.trim())
+                  : undefined,
+              project_id:
+                identity && barbican ? or(values.project_id.trim()) : undefined,
             });
           })}
         />
@@ -240,6 +290,7 @@ function CreateKeyProviderForm({
         authMode={authMode}
         setAuthMode={setAuthMode}
         httpWarning={httpWarning}
+        credentialSources={(kind) => credentialSourcesOf(KIND_MODULES[kind])}
         credentialSource={credentialSource}
         setCredentialSource={setCredentialSource}
         sourceDescriptions={CREDENTIAL_SOURCE_DESCRIPTIONS}
@@ -256,13 +307,22 @@ function CreateKeyProviderForm({
           withinPortal={false}
         />
       )}
-      {!fileBlocked && (
-        <KindModule.CredentialFields
-          form={form}
-          credentialSource={credentialSource}
-          authMode={authMode}
-        />
-      )}
+      {!fileBlocked &&
+        (credentialSource === "Identity" ? (
+          KindModule.identity && (
+            <IdentityFields
+              form={form}
+              identity={KindModule.identity}
+              superAdmin={superAdmin}
+            />
+          )
+        ) : (
+          <KindModule.CredentialFields
+            form={form}
+            credentialSource={credentialSource}
+            authMode={authMode}
+          />
+        ))}
       <Button
         leftSection={<Plus size="1rem" />}
         type="submit"

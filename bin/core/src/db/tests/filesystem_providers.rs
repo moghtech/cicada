@@ -74,6 +74,7 @@ pub(super) async fn filesystem_providers_suite() {
       token_path: None,
       encryption_key: None,
       credential: None,
+      jwt_path: None,
     },
   )
   .await
@@ -225,6 +226,7 @@ pub(super) async fn filesystem_providers_suite() {
       token_path: None,
       encryption_key: None,
       credential: None,
+      jwt_path: None,
     },
   )
   .await
@@ -286,6 +288,8 @@ pub(super) async fn filesystem_providers_suite() {
       endpoint: None,
       poll_interval_secs: Some(0),
       token_path: None,
+      jwt_path: None,
+      clear_jwt_path: false,
     },
     fp::UpdateCredential::Keep,
     |_| Ok(()),
@@ -307,6 +311,8 @@ pub(super) async fn filesystem_providers_suite() {
       endpoint: None,
       poll_interval_secs: Some(300),
       token_path: None,
+      jwt_path: None,
+      clear_jwt_path: false,
     },
     fp::UpdateCredential::Keep,
     |_| Ok(()),
@@ -366,6 +372,8 @@ pub(super) async fn filesystem_providers_suite() {
       endpoint: None,
       poll_interval_secs: None,
       token_path: None,
+      jwt_path: None,
+      clear_jwt_path: false,
     },
     fp::UpdateCredential::Inline(
       key_id.clone(),
@@ -398,6 +406,8 @@ pub(super) async fn filesystem_providers_suite() {
       endpoint: None,
       poll_interval_secs: None,
       token_path: None,
+      jwt_path: None,
+      clear_jwt_path: false,
     },
     fp::UpdateCredential::Clear,
     |_| Ok(()),
@@ -595,6 +605,7 @@ pub(super) async fn filesystem_providers_suite() {
       token_path: None,
       encryption_key: Some(crate::db::sql::id_uuid(&key_id).unwrap()),
       credential: Some(encrypted_data("fp-cas")),
+      jwt_path: None,
     },
   )
   .await
@@ -669,6 +680,7 @@ pub(super) async fn filesystem_providers_suite() {
     credential: None,
     encryption_key: None,
     token_path: None,
+    jwt_path: None,
   }
   .resolve(&args)
   .await
@@ -690,6 +702,7 @@ pub(super) async fn filesystem_providers_suite() {
     encryption_key: None,
     token_path: None,
     clear_credential: None,
+    jwt_path: None,
   }
   .resolve(&args)
   .await
@@ -718,6 +731,7 @@ pub(super) async fn filesystem_providers_suite() {
     credential: Some(String::from("  \n")),
     encryption_key: None,
     token_path: None,
+    jwt_path: None,
   }
   .resolve(&args)
   .await
@@ -747,6 +761,7 @@ pub(super) async fn filesystem_providers_suite() {
     credential: Some(signing.private.as_str().to_string()),
     encryption_key: None,
     token_path: None,
+    jwt_path: None,
   };
   let providers = fp::count_filesystem_providers().await.unwrap();
   for (request, expected) in [
@@ -843,6 +858,7 @@ pub(super) async fn filesystem_providers_suite() {
     credential: None,
     encryption_key: None,
     token_path: Some(String::from("/var/lib/cicada/resync-token")),
+    jwt_path: None,
   }
   .resolve(&args)
   .await
@@ -862,6 +878,7 @@ pub(super) async fn filesystem_providers_suite() {
       encryption_key: None,
       token_path: token_path.map(String::from),
       clear_credential,
+      jwt_path: None,
     }
   };
   let last_sync = async || {
@@ -1029,6 +1046,7 @@ pub(super) async fn managed_archive_purge_suite() {
       token_path: None,
       encryption_key: None,
       credential: None,
+      jwt_path: None,
     },
   )
   .await
@@ -1259,6 +1277,7 @@ pub(super) async fn git_partial_sync_suite() {
       token_path: None,
       encryption_key: None,
       credential: None,
+      jwt_path: None,
     },
   )
   .await
@@ -1434,6 +1453,7 @@ pub(super) async fn filesystem_provider_delete_races_suite() {
         token_path: None,
         encryption_key: None,
         credential: None,
+        jwt_path: None,
       },
     )
   };
@@ -1691,6 +1711,7 @@ pub(super) async fn sync_key_rotation_suite() {
       token_path: None,
       encryption_key: None,
       credential: None,
+      jwt_path: None,
     },
   )
   .await
@@ -1859,6 +1880,7 @@ pub(super) async fn repo_cache_gc_suite() {
     credential: None,
     encryption_key: None,
     token_path: None,
+    jwt_path: None,
   }
   .resolve(&args)
   .await
@@ -1975,6 +1997,7 @@ pub(super) async fn repo_cache_gc_suite() {
     encryption_key: None,
     token_path: None,
     clear_credential: None,
+    jwt_path: None,
   }
   .resolve(&args)
   .await
@@ -2210,6 +2233,7 @@ pub(super) async fn batched_sync_writes_suite() {
       token_path: None,
       encryption_key: None,
       credential: None,
+      jwt_path: None,
     },
   )
   .await

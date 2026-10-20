@@ -70,17 +70,22 @@ export function ArchiveStatusRow({
 
 /**
  * Where a provider's write-only credential lives: encrypted on
- * the database, in files on the Core host, or nowhere.
+ * the database, in files on the Core host, nowhere with a workload
+ * identity (`identity`: its token file path), or nowhere at all.
  */
 export function CredentialRow({
   credentialSet,
   paths,
+  identity,
   none = "None set",
 }: {
   credentialSet: boolean;
   /** The credential file paths on the Core host, unset ones included. */
   paths: (string | null | undefined)[];
-  /** Shown when neither is set. */
+  /** The workload identity token file path, when the provider
+   * authenticates with one (it then holds no credential). */
+  identity?: string | null;
+  /** Shown when none is set. */
   none?: string;
 }) {
   const files = paths.filter((path): path is string => !!path);
@@ -88,6 +93,8 @@ export function CredentialRow({
     <InfoRow label="Credential">
       {credentialSet ? (
         "Encrypted on database"
+      ) : identity ? (
+        `Workload identity: ${identity}`
       ) : files.length ? (
         `${files.length === 1 ? "File" : "Files"} on the Core host: ${files.join(", ")}`
       ) : (

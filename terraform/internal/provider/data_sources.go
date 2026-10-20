@@ -674,9 +674,14 @@ func (d *encryptionKeyDataSource) Read(ctx context.Context, req datasource.ReadR
 // The descriptions of the Vault settings the secret and key provider
 // data sources report (see vaultSettingAttributes).
 const (
-	vaultNamespaceData    = "`Vault` kind only: the Vault namespace (`X-Vault-Namespace`), null for the root namespace."
-	vaultKvMountData      = "`Vault` kind only: the path the KV v2 secrets engine is mounted at, null when the first segment of each KV path names the mount."
-	vaultApproleMountData = "`Vault` kind only: the path the AppRole auth method is mounted at, null for `auth/approle`."
+	vaultNamespaceData     = "`Vault` kind only: the Vault namespace (`X-Vault-Namespace`), null for the root namespace."
+	vaultKvMountData       = "`Vault` kind only: the path the KV v2 secrets engine is mounted at, null when the first segment of each KV path names the mount."
+	vaultAuthMountData     = "`Vault` kind only: the path the auth method of the AppRole login (with `credential_id`) or the JWT login (with `jwt_path`) is mounted at, null for `auth/approle` / `auth/kubernetes`."
+	jwtPathData            = "The workload identity token file on the Cicada Core host (a JWT the platform issues and rotates, read on use), when the provider authenticates with it instead of a credential."
+	roleData               = "`Vault` kind, with `jwt_path`: the role of the JWT login."
+	federationIdpData      = "`Barbican` kind, with `jwt_path`: the identity provider id of Keystone's federated login."
+	federationProtocolData = "`Barbican` kind, with `jwt_path`: the federation protocol id, null for `openid`."
+	projectIdData          = "`Barbican` kind, with `jwt_path`: the project id the Keystone token is scoped to."
 )
 
 type keyProviderDataSource struct{ baseDataSource }
@@ -696,9 +701,14 @@ type keyProviderDataSourceModel struct {
 	TokenPath          types.String `tfsdk:"token_path"`
 	CertificatePath    types.String `tfsdk:"certificate_path"`
 	CertificateKeyPath types.String `tfsdk:"certificate_key_path"`
+	JwtPath            types.String `tfsdk:"jwt_path"`
+	Role               types.String `tfsdk:"role"`
+	FederationIdp      types.String `tfsdk:"federation_idp"`
+	FederationProtocol types.String `tfsdk:"federation_protocol"`
+	ProjectId          types.String `tfsdk:"project_id"`
 	Namespace          types.String `tfsdk:"namespace"`
 	KvMount            types.String `tfsdk:"kv_mount"`
-	ApproleMount       types.String `tfsdk:"approle_mount"`
+	AuthMount          types.String `tfsdk:"auth_mount"`
 	CreatedAt          types.String `tfsdk:"created_at"`
 	UpdatedAt          types.String `tfsdk:"updated_at"`
 }
@@ -715,17 +725,22 @@ func (d *keyProviderDataSource) Schema(_ context.Context, _ datasource.SchemaReq
 			"name":                 lookupString("The key provider name."),
 			"kind":                 computedString("`OvhKms`, `Barbican`, `Vault` (also OpenBao) or `Cicada` (another Cicada Core)."),
 			"endpoint":             computedString("The KMS endpoint (`Cicada` kind: the remote Core's address)."),
-			"auth_endpoint":        computedString("`Barbican` kind only: the Keystone identity endpoint."),
+			"auth_endpoint":        computedString("`Barbican` kind: the Keystone identity endpoint. `OvhKms` kind: the OAuth2 token endpoint of a service account login, null for the default."),
 			"kms_id":               computedString("`OvhKms` kind only: the KMS (okms) domain id (UUID)."),
-			"credential_id":        computedString("`Barbican` kind: the Keystone application credential id (UUID). `Vault` kind: the AppRole role id (when AppRole auth is used). `Cicada` kind: the remote api key (`K_..._K`; null in signing key mode)."),
+			"credential_id":        computedString("`Barbican` kind: the Keystone application credential id (UUID). `Vault` kind: the AppRole role id (when AppRole auth is used). `OvhKms` kind: the OAuth2 client id of a service account (when one logs in). `Cicada` kind: the remote api key (`K_..._K`; null in signing key mode). Null on a workload identity (`jwt_path`)."),
 			"credential_set":       computedBool("Whether an inline KMS credential is stored (encrypted) on the Cicada database. The credential itself is never returned."),
 			"encryption_key":       computedString("The bootstrap key (any kind) the inline credential is encrypted under, when one is stored."),
 			"token_path":           computedString("Path to the credential file on the Cicada Core host, when no inline credential is stored."),
 			"certificate_path":     computedString("`OvhKms` kind only: path to the mTLS access certificate PEM file on the Cicada Core host."),
 			"certificate_key_path": computedString("`OvhKms` kind only: path to the mTLS access certificate's private key PEM file on the Cicada Core host."),
+			"jwt_path":             computedString(jwtPathData),
+			"role":                 computedString(roleData),
+			"federation_idp":       computedString(federationIdpData),
+			"federation_protocol":  computedString(federationProtocolData),
+			"project_id":           computedString(projectIdData),
 			"namespace":            computedString(vaultNamespaceData),
 			"kv_mount":             computedString(vaultKvMountData),
-			"approle_mount":        computedString(vaultApproleMountData),
+			"auth_mount":           computedString(vaultAuthMountData),
 			"created_at":           computedString("Creation time (ISO 8601)."),
 			"updated_at":           computedString("Last update time (ISO 8601)."),
 		},
@@ -760,9 +775,14 @@ func (d *keyProviderDataSource) Read(ctx context.Context, req datasource.ReadReq
 	m.TokenPath = types.StringPointerValue(provider.TokenPath)
 	m.CertificatePath = types.StringPointerValue(provider.CertificatePath)
 	m.CertificateKeyPath = types.StringPointerValue(provider.CertificateKeyPath)
+	m.JwtPath = types.StringPointerValue(provider.JwtPath)
+	m.Role = types.StringPointerValue(provider.Role)
+	m.FederationIdp = types.StringPointerValue(provider.FederationIdp)
+	m.FederationProtocol = types.StringPointerValue(provider.FederationProtocol)
+	m.ProjectId = types.StringPointerValue(provider.ProjectId)
 	m.Namespace = types.StringPointerValue(provider.Namespace)
 	m.KvMount = types.StringPointerValue(provider.KvMount)
-	m.ApproleMount = types.StringPointerValue(provider.ApproleMount)
+	m.AuthMount = types.StringPointerValue(provider.AuthMount)
 	m.CreatedAt = types.StringValue(provider.CreatedAt)
 	m.UpdatedAt = types.StringValue(provider.UpdatedAt)
 	res.Diagnostics.Append(res.State.Set(ctx, &m)...)
@@ -776,21 +796,26 @@ type secretProviderDataSource struct{ baseDataSource }
 func newSecretProviderDataSource() datasource.DataSource { return &secretProviderDataSource{} }
 
 type secretProviderDataSourceModel struct {
-	Id            types.String `tfsdk:"id"`
-	Name          types.String `tfsdk:"name"`
-	Kind          types.String `tfsdk:"kind"`
-	Endpoint      types.String `tfsdk:"endpoint"`
-	AuthEndpoint  types.String `tfsdk:"auth_endpoint"`
-	CredentialId  types.String `tfsdk:"credential_id"`
-	CredentialSet types.Bool   `tfsdk:"credential_set"`
-	EncryptionKey types.String `tfsdk:"encryption_key"`
-	TokenPath     types.String `tfsdk:"token_path"`
-	CacheTtlSecs  types.Int64  `tfsdk:"cache_ttl_secs"`
-	Namespace     types.String `tfsdk:"namespace"`
-	KvMount       types.String `tfsdk:"kv_mount"`
-	ApproleMount  types.String `tfsdk:"approle_mount"`
-	CreatedAt     types.String `tfsdk:"created_at"`
-	UpdatedAt     types.String `tfsdk:"updated_at"`
+	Id                 types.String `tfsdk:"id"`
+	Name               types.String `tfsdk:"name"`
+	Kind               types.String `tfsdk:"kind"`
+	Endpoint           types.String `tfsdk:"endpoint"`
+	AuthEndpoint       types.String `tfsdk:"auth_endpoint"`
+	CredentialId       types.String `tfsdk:"credential_id"`
+	CredentialSet      types.Bool   `tfsdk:"credential_set"`
+	EncryptionKey      types.String `tfsdk:"encryption_key"`
+	TokenPath          types.String `tfsdk:"token_path"`
+	JwtPath            types.String `tfsdk:"jwt_path"`
+	Role               types.String `tfsdk:"role"`
+	FederationIdp      types.String `tfsdk:"federation_idp"`
+	FederationProtocol types.String `tfsdk:"federation_protocol"`
+	ProjectId          types.String `tfsdk:"project_id"`
+	CacheTtlSecs       types.Int64  `tfsdk:"cache_ttl_secs"`
+	Namespace          types.String `tfsdk:"namespace"`
+	KvMount            types.String `tfsdk:"kv_mount"`
+	AuthMount          types.String `tfsdk:"auth_mount"`
+	CreatedAt          types.String `tfsdk:"created_at"`
+	UpdatedAt          types.String `tfsdk:"updated_at"`
 }
 
 func (d *secretProviderDataSource) Metadata(_ context.Context, req datasource.MetadataRequest, res *datasource.MetadataResponse) {
@@ -801,21 +826,26 @@ func (d *secretProviderDataSource) Schema(_ context.Context, _ datasource.Schema
 	res.Schema = schema.Schema{
 		MarkdownDescription: "Look up a secret provider by `id` or `name`.",
 		Attributes: map[string]schema.Attribute{
-			"id":             lookupString("The secret provider id (`secprov_...`)."),
-			"name":           lookupString("The secret provider name."),
-			"kind":           computedString("`Vault` (also OpenBao), `Barbican` or `Cicada` (another Cicada Core)."),
-			"endpoint":       computedString("The remote store endpoint (for `Cicada`, the remote Core's address)."),
-			"auth_endpoint":  computedString("`Barbican` kind only: the Keystone identity endpoint."),
-			"credential_id":  computedString("`Vault` kind: the AppRole role id (when AppRole auth is used). `Barbican` kind: the Keystone application credential id (UUID). `Cicada` kind: the remote api key (`K_..._K`) of api key auth, or null for signing key auth."),
-			"credential_set": computedBool("Whether an inline credential is stored (encrypted) on the Cicada database. The credential itself is never returned."),
-			"encryption_key": computedString("The encryption key the inline credential is encrypted under, when one is stored."),
-			"token_path":     computedString("Path to the credential file on the Cicada Core host, when no inline credential is stored."),
-			"cache_ttl_secs": computedInt64("How long fetched values are served from the Cicada Core memory cache, in seconds."),
-			"namespace":      computedString(vaultNamespaceData),
-			"kv_mount":       computedString(vaultKvMountData),
-			"approle_mount":  computedString(vaultApproleMountData),
-			"created_at":     computedString("Creation time (ISO 8601)."),
-			"updated_at":     computedString("Last update time (ISO 8601)."),
+			"id":                  lookupString("The secret provider id (`secprov_...`)."),
+			"name":                lookupString("The secret provider name."),
+			"kind":                computedString("`Vault` (also OpenBao), `Barbican` or `Cicada` (another Cicada Core)."),
+			"endpoint":            computedString("The remote store endpoint (for `Cicada`, the remote Core's address)."),
+			"auth_endpoint":       computedString("`Barbican` kind only: the Keystone identity endpoint."),
+			"credential_id":       computedString("`Vault` kind: the AppRole role id (when AppRole auth is used). `Barbican` kind: the Keystone application credential id (UUID). `Cicada` kind: the remote api key (`K_..._K`) of api key auth, or null for signing key auth. Null on a workload identity (`jwt_path`)."),
+			"credential_set":      computedBool("Whether an inline credential is stored (encrypted) on the Cicada database. The credential itself is never returned."),
+			"encryption_key":      computedString("The encryption key the inline credential is encrypted under, when one is stored."),
+			"token_path":          computedString("Path to the credential file on the Cicada Core host, when no inline credential is stored."),
+			"jwt_path":            computedString(jwtPathData),
+			"role":                computedString(roleData),
+			"federation_idp":      computedString(federationIdpData),
+			"federation_protocol": computedString(federationProtocolData),
+			"project_id":          computedString(projectIdData),
+			"cache_ttl_secs":      computedInt64("How long fetched values are served from the Cicada Core memory cache, in seconds."),
+			"namespace":           computedString(vaultNamespaceData),
+			"kv_mount":            computedString(vaultKvMountData),
+			"auth_mount":          computedString(vaultAuthMountData),
+			"created_at":          computedString("Creation time (ISO 8601)."),
+			"updated_at":          computedString("Last update time (ISO 8601)."),
 		},
 	}
 }
@@ -845,10 +875,15 @@ func (d *secretProviderDataSource) Read(ctx context.Context, req datasource.Read
 	m.CredentialSet = types.BoolValue(provider.CredentialSet)
 	m.EncryptionKey = types.StringPointerValue(provider.EncryptionKey)
 	m.TokenPath = types.StringPointerValue(provider.TokenPath)
+	m.JwtPath = types.StringPointerValue(provider.JwtPath)
+	m.Role = types.StringPointerValue(provider.Role)
+	m.FederationIdp = types.StringPointerValue(provider.FederationIdp)
+	m.FederationProtocol = types.StringPointerValue(provider.FederationProtocol)
+	m.ProjectId = types.StringPointerValue(provider.ProjectId)
 	m.CacheTtlSecs = types.Int64Value(provider.CacheTtlSecs)
 	m.Namespace = types.StringPointerValue(provider.Namespace)
 	m.KvMount = types.StringPointerValue(provider.KvMount)
-	m.ApproleMount = types.StringPointerValue(provider.ApproleMount)
+	m.AuthMount = types.StringPointerValue(provider.AuthMount)
 	m.CreatedAt = types.StringValue(provider.CreatedAt)
 	m.UpdatedAt = types.StringValue(provider.UpdatedAt)
 	res.Diagnostics.Append(res.State.Set(ctx, &m)...)
@@ -975,6 +1010,7 @@ type filesystemProviderDataSourceModel struct {
 	CredentialSet    types.Bool   `tfsdk:"credential_set"`
 	EncryptionKey    types.String `tfsdk:"encryption_key"`
 	TokenPath        types.String `tfsdk:"token_path"`
+	JwtPath          types.String `tfsdk:"jwt_path"`
 	LastSync         types.String `tfsdk:"last_sync"`
 	CreatedAt        types.String `tfsdk:"created_at"`
 	UpdatedAt        types.String `tfsdk:"updated_at"`
@@ -992,11 +1028,12 @@ func (d *filesystemProviderDataSource) Schema(_ context.Context, _ datasource.Sc
 			"name":               lookupString("The filesystem provider name."),
 			"kind":               computedString("The provider kind: `Git` (a git host) or `Cicada` (another Cicada Core)."),
 			"endpoint":           computedString("`Git` kind: the base URL repository paths are appended to: an https URL, eg. `https://github.com`, or a local path / `file://` URL on the Cicada Core host. `Cicada` kind: the remote Core's http(s) address."),
-			"credential_id":      computedString("`Cicada` kind: the remote api key (`K_..._K`) of api key auth, or null for signing key auth. Null for `Git`."),
+			"credential_id":      computedString("`Cicada` kind: the remote api key (`K_..._K`) of api key auth, or null for signing key auth or a workload identity (`jwt_path`). Null for `Git`."),
 			"poll_interval_secs": computedInt64("Seconds between automatic syncs; `0` syncs only on a manual Refresh."),
 			"credential_set":     computedBool("Whether an inline credential (a git https token, or a Cicada api secret / signing key) is stored (encrypted) on the Cicada database. The credential itself is never returned."),
 			"encryption_key":     computedString("The encryption key the inline credential is encrypted under, when one is stored."),
 			"token_path":         computedString("Path to the credential file on the Cicada Core host, when no inline credential is stored."),
+			"jwt_path":           computedString("`Cicada` kind: the workload identity token file on the Cicada Core host (a JWT the platform issues and rotates, exchanged at the remote Core), when the provider authenticates with it instead of a credential."),
 			"last_sync":          computedString("When the provider's sourced filesystems last synced (ISO 8601), or null."),
 			"created_at":         computedString("Creation time (ISO 8601)."),
 			"updated_at":         computedString("Last update time (ISO 8601)."),
@@ -1029,6 +1066,7 @@ func (d *filesystemProviderDataSource) Read(ctx context.Context, req datasource.
 	m.CredentialSet = types.BoolValue(provider.CredentialSet)
 	m.EncryptionKey = types.StringPointerValue(provider.EncryptionKey)
 	m.TokenPath = types.StringPointerValue(provider.TokenPath)
+	m.JwtPath = types.StringPointerValue(provider.JwtPath)
 	m.LastSync = types.StringPointerValue(provider.LastSync)
 	m.CreatedAt = types.StringValue(provider.CreatedAt)
 	m.UpdatedAt = types.StringValue(provider.UpdatedAt)

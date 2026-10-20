@@ -54,7 +54,9 @@ pub struct FilesystemProviderRecord {
   /// credential then holds its secret (`S_…_S`), exchanged for
   /// short-lived api tokens. Null on a Cicada provider = the
   /// credential is the private key of a signing key of the remote
-  /// user, and every request is signed. Always null for Git.
+  /// user, and every request is signed, or (with `jwt_path`) the
+  /// workload identity token is exchanged at the remote. Always
+  /// null for Git.
   pub credential_id: Option<String>,
   /// Seconds between automatic syncs of the filesystems sourced
   /// from this provider. 0 = manual Refresh only. At most
@@ -62,9 +64,9 @@ pub struct FilesystemProviderRecord {
   pub poll_interval_secs: U64,
   /// Whether an inline credential is stored (encrypted) on the
   /// database. The credential itself is write-only and never
-  /// returned. When false and `token_path` is also null, the
-  /// repository is accessed anonymously (Git only: Cicada
-  /// providers always hold a credential).
+  /// returned. When false and `token_path` and `jwt_path` are also
+  /// null, the repository is accessed anonymously (Git only: Cicada
+  /// providers always hold a credential or a workload identity).
   pub credential_set: bool,
   /// The encryption key the inline credential is encrypted
   /// under. Null when the provider uses `token_path` or no
@@ -73,10 +75,16 @@ pub struct FilesystemProviderRecord {
   /// Path to a file on the Core host containing the credential
   /// (Git: the https token; Cicada: the api secret or the signing
   /// key's private key), read on use so it can be rotated
-  /// externally. Null when an
-  /// inline credential is stored (or none is needed). Only a super
-  /// admin sets it.
+  /// externally. Null when an inline credential is stored (or none
+  /// is needed). Only a super admin sets it.
   pub token_path: Option<String>,
+  /// Cicada providers: the workload identity token file on the
+  /// Core host, a JWT the platform issues and rotates (a projected
+  /// Kubernetes service account token), read on use and exchanged
+  /// at the remote Core's `/auth/token`, where a trusted issuer
+  /// rule names the workload user. The provider then holds no
+  /// credential. Only a super admin sets it, like `token_path`.
+  pub jwt_path: Option<String>,
   /// When the provider's sourced filesystems last synced, as
   /// ISO8601 timestamp. Drives the automatic sync schedule;
   /// per-filesystem outcomes live on the filesystem sources.
@@ -108,6 +116,7 @@ impl FilesystemProviderRecord {
     self.endpoint = String::new();
     self.credential_id = None;
     self.token_path = None;
+    self.jwt_path = None;
   }
 }
 

@@ -8,6 +8,10 @@
 //!   secret (`S_…_S`), exchanged for short-lived api tokens.
 //! - null: the credential is the private key of a signing key of
 //!   the remote user, and every request is signed.
+//! - a workload identity (`jwt_path`, no credential): the token
+//!   file's JWT is exchanged at the remote's `/auth/token` for a
+//!   short-lived Cicada token (a trusted issuer rule there names
+//!   the workload user).
 //!
 //! No error here ever contains the credential it refuses.
 
@@ -40,6 +44,10 @@ pub enum CicadaAuth {
     /// registered on the remote.
     keys: EncodedKeyPair,
   },
+  /// The workload identity token file, exchanged at the remote's
+  /// `/auth/token` (RFC 8693) for a short-lived Cicada token, read
+  /// on every exchange: the platform rotates it.
+  Workload { jwt_path: String },
 }
 
 /// Redacted: the credential is secret material.
@@ -51,6 +59,9 @@ impl std::fmt::Debug for CicadaAuth {
       }
       CicadaAuth::SigningKey { .. } => {
         f.write_str("CicadaAuth::SigningKey(<redacted>)")
+      }
+      CicadaAuth::Workload { jwt_path } => {
+        write!(f, "CicadaAuth::Workload({jwt_path:?})")
       }
     }
   }
@@ -102,6 +113,12 @@ impl CicadaAuth {
       CicadaAuth::SigningKey { keys } => {
         hasher.update(b"cicada-signing-key\n");
         hasher.update(keys.public.as_bytes());
+      }
+      // The file, not its contents: a rotated token is the same
+      // identity, and keeps its slot.
+      CicadaAuth::Workload { jwt_path } => {
+        hasher.update(b"cicada-workload\n");
+        hasher.update(jwt_path.as_bytes());
       }
     }
     hasher.finalize().into()

@@ -43,26 +43,59 @@ pub struct Barbican {
   endpoint: String,
   /// Keystone identity endpoint, eg. `https://keystone.example.com:5000`
   auth_endpoint: String,
-  /// The Keystone application credential id (UUID).
-  credential_id: String,
-  /// The application credential secret.
-  credential_secret: ProviderCredential,
+  /// How the Keystone token is obtained.
+  auth: KeystoneAuth,
 }
+
+/// A provider's Keystone login.
+enum KeystoneAuth {
+  /// An application credential: its id and secret.
+  ApplicationCredential {
+    id: String,
+    secret: ProviderCredential,
+  },
+  /// Keystone's federated login with a workload identity token
+  /// (OpenID Connect): the token is presented as the bearer at
+  /// `/v3/OS-FEDERATION/identity_providers/{idp}/protocols/{protocol}/auth`
+  /// for an unscoped token, then scoped to the project.
+  Federation {
+    idp: String,
+    protocol: String,
+    project_id: String,
+    jwt: ProviderCredential,
+  },
+}
+
+/// Keystone's federation protocol without one configured.
+pub const DEFAULT_FEDERATION_PROTOCOL: &str = "openid";
 
 impl Barbican {
   /// For Barbican kind key providers, the application credential
   /// secret comes from the decrypted inline credential (wrapped
-  /// by a bootstrap key), or the provider's `token_path`
-  /// file.
+  /// by a bootstrap key), or the provider's `token_path` file, or
+  /// the provider logs in federated with its workload identity
+  /// token (`jwt_path`).
   pub fn from_key_provider(
     provider: &KeyProviderRecord,
     credential: Option<crate::clients::KeyCredential>,
   ) -> mogh_error::anyhow::Result<Barbican> {
+    let credential =
+      crate::clients::key_provider_token(provider, credential)?;
+    if credential.is_jwt() {
+      return Barbican::with_federation(
+        Some(provider.endpoint.clone()),
+        provider.auth_endpoint.clone(),
+        provider.federation_idp.clone(),
+        provider.federation_protocol.clone(),
+        provider.project_id.clone(),
+        credential,
+      );
+    }
     Barbican::with_credential(
       Some(provider.endpoint.clone()),
       provider.auth_endpoint.clone(),
       provider.credential_id.clone(),
-      crate::clients::key_provider_token(provider, credential)?,
+      credential,
     )
   }
 
@@ -70,6 +103,16 @@ impl Barbican {
     record: &SecretProviderRecord,
     credential: ProviderCredential,
   ) -> mogh_error::anyhow::Result<Barbican> {
+    if credential.is_jwt() {
+      return Barbican::with_federation(
+        Some(record.endpoint.clone()),
+        record.auth_endpoint.clone(),
+        record.federation_idp.clone(),
+        record.federation_protocol.clone(),
+        record.project_id.clone(),
+        credential,
+      );
+    }
     Barbican::with_credential(
       Some(record.endpoint.clone()),
       record.auth_endpoint.clone(),
@@ -85,20 +128,65 @@ impl Barbican {
     credential_secret: ProviderCredential,
   ) -> mogh_error::anyhow::Result<Barbican> {
     Ok(Barbican {
-      endpoint: endpoint
+      endpoint: Barbican::endpoint_of(endpoint)?,
+      auth_endpoint: Barbican::auth_endpoint_of(auth_endpoint)?,
+      auth: KeystoneAuth::ApplicationCredential {
+        id: credential_id.context(
+          "Barbican provider missing 'credential_id' (application credential id)",
+        )?,
+        secret: credential_secret,
+      },
+    })
+  }
+
+  /// A federated login (see [KeystoneAuth::Federation]).
+  pub fn with_federation(
+    endpoint: Option<String>,
+    auth_endpoint: Option<String>,
+    idp: Option<String>,
+    protocol: Option<String>,
+    project_id: Option<String>,
+    jwt: ProviderCredential,
+  ) -> mogh_error::anyhow::Result<Barbican> {
+    Ok(Barbican {
+      endpoint: Barbican::endpoint_of(endpoint)?,
+      auth_endpoint: Barbican::auth_endpoint_of(auth_endpoint)?,
+      auth: KeystoneAuth::Federation {
+        idp: idp.context(
+          "Barbican provider missing 'federation_idp' (the identity provider of the federated login)",
+        )?,
+        protocol: protocol.unwrap_or_else(|| {
+          String::from(DEFAULT_FEDERATION_PROTOCOL)
+        }),
+        project_id: project_id.context(
+          "Barbican provider missing 'project_id' (the project the token is scoped to)",
+        )?,
+        jwt,
+      },
+    })
+  }
+
+  fn endpoint_of(
+    endpoint: Option<String>,
+  ) -> mogh_error::anyhow::Result<String> {
+    Ok(
+      endpoint
         .context("Barbican provider missing 'endpoint'")?
         .trim_end_matches('/')
         .to_string(),
-      auth_endpoint: auth_endpoint
+    )
+  }
+
+  fn auth_endpoint_of(
+    auth_endpoint: Option<String>,
+  ) -> mogh_error::anyhow::Result<String> {
+    Ok(
+      auth_endpoint
         .context("Barbican provider missing 'auth_endpoint'")?
         .trim_end_matches('/')
         .trim_end_matches("/v3")
         .to_string(),
-      credential_id: credential_id.context(
-        "Barbican provider missing 'credential_id' (application credential id)",
-      )?,
-      credential_secret,
-    })
+    )
   }
 
   /// Store the base64url encoded key as a Key Manager secret.
@@ -167,41 +255,108 @@ impl Barbican {
     })
   }
 
-  /// Obtain a Keystone token using the application credential.
+  /// Obtain a Keystone token: with the application credential, or
+  /// through the federated login with the workload identity token
+  /// (an unscoped token, then scoped to the project).
   async fn token(
     &self,
     client: &reqwest::Client,
   ) -> mogh_error::anyhow::Result<SecretString> {
-    let secret = self.credential_secret.value().await.context(
-      "Failed to read Barbican application credential secret",
-    )?;
-    let response = send_request(
-      client
-        .post(format!("{}/v3/auth/tokens", self.auth_endpoint))
-        .json(&json!({
-          "auth": {
-            "identity": {
-              "methods": ["application_credential"],
-              "application_credential": {
-                "id": self.credential_id,
-                "secret": secret.expose_secret(),
+    let tokens_url = format!("{}/v3/auth/tokens", self.auth_endpoint);
+    match &self.auth {
+      KeystoneAuth::ApplicationCredential { id, secret } => {
+        let secret = secret.value().await.context(
+          "Failed to read Barbican application credential secret",
+        )?;
+        let response = send_request(
+          client.post(&tokens_url).json(&json!({
+            "auth": {
+              "identity": {
+                "methods": ["application_credential"],
+                "application_credential": {
+                  "id": id,
+                  "secret": secret.expose_secret(),
+                }
               }
             }
-          }
-        })),
-      KEYSTONE,
-    )
-    .await?;
-    let response =
-      ensure_success(response, "Keystone authentication failed")
+          })),
+          KEYSTONE,
+        )
         .await?;
-    response
-      .headers()
-      .get("X-Subject-Token")
-      .and_then(|token| token.to_str().ok())
-      .map(|token| SecretString::from(token.to_string()))
-      .context("Keystone response missing X-Subject-Token header")
+        let response =
+          ensure_success(response, "Keystone authentication failed")
+            .await?;
+        subject_token(&response)
+      }
+      KeystoneAuth::Federation {
+        idp,
+        protocol,
+        project_id,
+        jwt,
+      } => {
+        let jwt = jwt
+          .value()
+          .await
+          .context("Failed to read the workload identity token")?;
+        let url = crate::clients::url_with_segments(
+          &format!("{}/v3", self.auth_endpoint),
+          [
+            "OS-FEDERATION",
+            "identity_providers",
+            idp,
+            "protocols",
+            protocol,
+            "auth",
+          ],
+        )?;
+        let response = send_request(
+          client.post(url).bearer_auth(jwt.expose_secret()),
+          KEYSTONE,
+        )
+        .await?;
+        let response = ensure_success(
+          response,
+          "Keystone federated login failed (check the identity \
+          provider, the protocol and its mapping, and the token's \
+          audience)",
+        )
+        .await?;
+        let unscoped = subject_token(&response)?;
+        let response = send_request(
+          client.post(&tokens_url).json(&json!({
+            "auth": {
+              "identity": {
+                "methods": ["token"],
+                "token": { "id": unscoped.expose_secret() }
+              },
+              "scope": { "project": { "id": project_id } }
+            }
+          })),
+          KEYSTONE,
+        )
+        .await?;
+        let response = ensure_success(
+          response,
+          "Keystone project scoping failed (check 'project_id' and \
+          the federated user's membership)",
+        )
+        .await?;
+        subject_token(&response)
+      }
+    }
   }
+}
+
+/// The Keystone token of an auth answer: its `X-Subject-Token`.
+fn subject_token(
+  response: &reqwest::Response,
+) -> mogh_error::anyhow::Result<SecretString> {
+  response
+    .headers()
+    .get("X-Subject-Token")
+    .and_then(|token| token.to_str().ok())
+    .map(|token| SecretString::from(token.to_string()))
+    .context("Keystone response missing X-Subject-Token header")
 }
 
 /// The prefix-stripped names in the listing metadata: entries not
@@ -799,5 +954,89 @@ mod tests {
       prefix_names(listed, ""),
       ["app/", "app/A", "app/B", "other-app/B"]
     );
+  }
+
+  /// A workload identity token as the credential: Keystone's
+  /// federated login with the token as the bearer, the unscoped
+  /// token then scoped to the project, and the scoped one serving
+  /// the Key Manager calls.
+  #[tokio::test]
+  async fn federated_login_scopes_the_token() {
+    use crate::db::tests::cicada_mock::MockCore;
+    use axum::http::StatusCode;
+    let keystone = MockCore::start().await;
+    let dir = std::env::temp_dir().join(format!(
+      "cicada-barbican-jwt-{}",
+      uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let token_file = dir.join("token");
+    std::fs::write(&token_file, "the-jwt\n").unwrap();
+    keystone.script_with_headers(
+      "/v3/OS-FEDERATION/identity_providers/k8s/protocols/openid/auth",
+      StatusCode::CREATED,
+      &[("x-subject-token", "unscoped")],
+      "",
+    );
+    keystone.script_with_headers(
+      "/v3/auth/tokens",
+      StatusCode::CREATED,
+      &[("x-subject-token", "scoped")],
+      "",
+    );
+    let barbican = Barbican::with_federation(
+      Some(keystone.endpoint()),
+      Some(keystone.endpoint()),
+      Some(String::from("k8s")),
+      None,
+      Some(String::from("proj-1")),
+      ProviderCredential::Jwt(
+        token_file.to_string_lossy().to_string(),
+      ),
+    )
+    .unwrap();
+    let session = barbican.session().await.unwrap();
+    let federated = keystone.seen_at(
+      "/v3/OS-FEDERATION/identity_providers/k8s/protocols/openid/auth",
+    );
+    assert_eq!(federated.len(), 1);
+    assert_eq!(
+      federated[0].header("authorization"),
+      Some("Bearer the-jwt")
+    );
+    let scoped = keystone.seen_at("/v3/auth/tokens");
+    assert_eq!(scoped.len(), 1);
+    assert_eq!(
+      serde_json::from_slice::<serde_json::Value>(&scoped[0].body)
+        .unwrap(),
+      serde_json::json!({
+        "auth": {
+          "identity": {
+            "methods": ["token"],
+            "token": { "id": "unscoped" }
+          },
+          "scope": { "project": { "id": "proj-1" } }
+        }
+      })
+    );
+    assert_eq!(session.token.expose_secret(), "scoped");
+    // The companions are required.
+    let error = format!(
+      "{:#}",
+      Barbican::with_federation(
+        Some(keystone.endpoint()),
+        Some(keystone.endpoint()),
+        None,
+        None,
+        Some(String::from("proj-1")),
+        ProviderCredential::Jwt(
+          token_file.to_string_lossy().to_string()
+        ),
+      )
+      .err()
+      .expect("refused")
+    );
+    assert!(error.contains("federation_idp"), "{error}");
+    std::fs::remove_dir_all(&dir).unwrap();
   }
 }

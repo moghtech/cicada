@@ -173,6 +173,17 @@ describe("httpEndpointWarning", () => {
     expect(signing).toMatch(/the file contents travel unencrypted/);
     expect(signing).not.toMatch(/API secret/);
   });
+
+  it("names the workload identity token with a workload identity", () => {
+    expect(
+      httpEndpointWarning("http://cicada.test", "Identity", "secret"),
+    ).toBe(
+      "Plain http: the workload identity token, the API tokens and the secret values travel unencrypted, and responses can be forged. Use https.",
+    );
+    expect(
+      httpEndpointWarning("https://cicada.test", "Identity", "filesystem"),
+    ).toBeNull();
+  });
 });
 
 describe("planCicadaAuth", () => {

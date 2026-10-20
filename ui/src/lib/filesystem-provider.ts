@@ -7,7 +7,9 @@ import {
 import {
   connectionError,
   credentialMove,
+  dropIdentityCompanions,
   planConnection,
+  planIdentity,
   reentryError,
 } from "@/lib/provider-save";
 import type { AuthMode, KindAuthModes } from "@/lib/kind-modules";
@@ -71,12 +73,15 @@ export type FilesystemProviderKindRules = {
   endpointError: (endpoint: string, superAdmin: boolean) => string | null;
 };
 
-/** Whether the provider stores a credential Core sends to its
- * endpoint: an inline token, or a token file on the Core host. */
+/** Whether the provider holds something Core sends to its endpoint:
+ * an inline token, a token file on the Core host, or (Cicada) its
+ * workload identity token (read from a file on the Core host). */
 export function filesystemProviderHoldsCredential(
   provider: Types.FilesystemProviderRecord,
 ): boolean {
-  return provider.credential_set || !!provider.token_path;
+  return (
+    provider.credential_set || !!provider.token_path || !!provider.jwt_path
+  );
 }
 
 /** Translate the config draft into the update requests: a new
@@ -93,13 +98,19 @@ export function filesystemProviderHoldsCredential(
  * are a super admin's (`superAdmin`), on git providers only: the
  * kind's rules (`kind`) decide.
  *
- * A Cicada provider always holds a credential (no clearing), takes
- * an http(s) endpoint only (never a local path, see
- * [cicadaEndpointError]), and its auth follows the draft's
- * `auth_mode` (see [planCicadaAuth]): changing its `credential_id`
- * (another remote api key, or the auth mode) needs the credential
- * again like an endpoint change, and an inline credential must
- * match the mode. */
+ * A Cicada provider always holds a credential or a workload
+ * identity (no clearing), takes an http(s) endpoint only (never a
+ * local path, see [cicadaEndpointError]), and its auth follows the
+ * draft's `auth_mode` (see [planCicadaAuth]): changing its
+ * `credential_id` (another remote api key, or the auth mode) needs
+ * the credential again like an endpoint change, and an inline
+ * credential must match the mode. Its workload identity (`jwt_path`,
+ * see [planIdentity]) replaces the credential: a new token file
+ * path is exclusive with a credential and a token path, a
+ * credential sent while the provider is on one clears it along,
+ * clearing it needs a credential, and an endpoint change needs the
+ * path again (new, or resent like the token path). Setting or
+ * changing it takes a super admin. */
 export function planFilesystemProviderSave(
   provider: Types.FilesystemProviderRecord,
   draft: Partial<FilesystemProviderConfig>,
@@ -110,6 +121,7 @@ export function planFilesystemProviderSave(
     credential,
     encryption_key,
     token_path: draftTokenPath,
+    jwt_path,
     clear_credential,
     resend_credential_files,
     auth_mode,
@@ -128,10 +140,18 @@ export function planFilesystemProviderSave(
   });
   const token_path =
     draftTokenPath || (resend ? provider.token_path : undefined) || undefined;
+  const identity = planIdentity({
+    stored: provider.jwt_path,
+    draft: jwt_path,
+    credentialSent: !!credential || !!token_path,
+    resend,
+    superAdmin,
+  });
   const reentry = endpointReentry({
     changed,
     holdsCredential,
-    resent: !!credential || !!token_path || !!clear_credential,
+    resent:
+      !!credential || !!token_path || !!clear_credential || !!identity.jwt_path,
     credentialIdChanged,
   });
   if ([credential, token_path, clear_credential].filter(Boolean).length > 1) {
@@ -144,10 +164,11 @@ export function planFilesystemProviderSave(
   if (clear_credential && auth) {
     return {
       error:
-        "A Cicada provider always needs a credential: set a new one instead of clearing it.",
+        "A Cicada provider always needs a credential or a workload identity: set a new one instead of clearing it.",
       reentry,
     };
   }
+  if (identity.error) return { error: identity.error, reentry };
   // The server refuses a local endpoint from anyone but a super
   // admin with a 403. An empty endpoint is no change.
   const endpoint = normalizeEndpoint(rest.endpoint, true);
@@ -162,19 +183,26 @@ export function planFilesystemProviderSave(
       credential,
     }) || reentryError(reentry);
   if (error) return { error, reentry };
-  const moveKey = credentialMove(
-    provider,
-    encryption_key,
-    !!credential || !!token_path || !!clear_credential,
-  );
+  // Off the identity, its companions (none on a filesystem provider
+  // today) go nowhere (see [dropIdentityCompanions]).
+  if (!identity.on) dropIdentityCompanions(rest);
+  const sends =
+    !!credential ||
+    !!token_path ||
+    !!clear_credential ||
+    identity.jwt_path !== undefined;
+  const moveKey = credentialMove(provider, encryption_key, sends);
   const update =
-    Object.keys(rest).length || credential || token_path || clear_credential
+    Object.keys(rest).length || sends
       ? ({
           id: provider.id,
           ...rest,
           ...(credential ? { credential, encryption_key } : {}),
           ...(token_path ? { token_path } : {}),
           ...(clear_credential ? { clear_credential } : {}),
+          ...(identity.jwt_path !== undefined
+            ? { jwt_path: identity.jwt_path }
+            : {}),
         } as Types.UpdateFilesystemProvider)
       : undefined;
   return { reentry, update, moveKey };

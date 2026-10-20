@@ -24,9 +24,9 @@ type moveCase[M any] struct {
 // carry to the stored record, and answer it (refuse lists the paths
 // answering 403 instead).
 type providerCore struct {
-	name, endpoint, key, tokenPath string
-	credentialId                   *string
-	refuse                         map[string]bool
+	name, endpoint, key, tokenPath, jwtPath string
+	credentialId                            *string
+	refuse                                  map[string]bool
 }
 
 // handle applies a request carrying params to the stored record,
@@ -44,9 +44,13 @@ func (p *providerCore) handle(path string, params map[string]any) bool {
 	if v, ok := params["encryption_key"].(string); ok {
 		p.key = v
 	}
-	// The switch to a credential file drops the stored credential.
+	// The switch to a credential file or a workload identity drops the
+	// stored credential.
 	if v, ok := params["token_path"].(string); ok {
 		p.tokenPath, p.key = v, ""
+	}
+	if v, ok := params["jwt_path"].(string); ok {
+		p.jwtPath, p.key = v, ""
 	}
 	if v, ok := params["credential_id"].(string); ok {
 		p.credentialId = &v
@@ -154,6 +158,14 @@ func TestProviderCredentialKeyMoves(t *testing.T) {
 			v.Credential, v.EncryptionKey, v.TokenPath = types.StringNull(), types.StringNull(), str("/etc/vault-token")
 			return v
 		}(), []string{kpUpdate + "id,name,token_path"}},
+		// A workload identity holds no credential: nothing moves, the
+		// switch is an update (its stored credential is cleared).
+		{"identity", kp, func() keyProviderModel {
+			v := kp
+			v.Credential, v.EncryptionKey = types.StringNull(), types.StringNull()
+			v.JwtPath, v.Role = str("/var/run/secrets/token"), str("cicada")
+			return v
+		}(), []string{kpUpdate + "id,jwt_path,name,role"}},
 	}
 	for _, c := range keyCases {
 		stored := &providerCore{name: c.prior.Name.ValueString(), endpoint: c.prior.Endpoint.ValueString(), key: c.prior.EncryptionKey.ValueString()}
@@ -161,7 +173,8 @@ func TestProviderCredentialKeyMoves(t *testing.T) {
 			return client.KeyProvider{
 				Id: "keyprov_1", Name: stored.name, Kind: c.prior.Kind.ValueString(), Endpoint: stored.endpoint,
 				KmsId: c.prior.KmsId.ValueStringPointer(), CredentialId: stored.credentialId, CredentialSet: stored.key != "",
-				EncryptionKey: nonEmpty(stored.key), TokenPath: nonEmpty(stored.tokenPath), CreatedAt: testTime, UpdatedAt: testTime,
+				EncryptionKey: nonEmpty(stored.key), TokenPath: nonEmpty(stored.tokenPath), JwtPath: nonEmpty(stored.jwtPath),
+				Role: c.planned.Role.ValueStringPointer(), CreatedAt: testTime, UpdatedAt: testTime,
 			}
 		}))
 		out, diags := runUpdate(t, &keyProviderResource{baseResource{client: cl}}, c.prior, c.planned)
@@ -196,6 +209,12 @@ func TestProviderCredentialKeyMoves(t *testing.T) {
 			[]string{spUpdate + "cache_ttl_secs,credential,encryption_key,endpoint,id,name"}},
 		{"cicada key and remote api key", cicada, spWith(cicada, func(v *secretProviderModel) { v.CredentialId = str("K_b_K") }),
 			[]string{spUpdate + "cache_ttl_secs,credential,credential_id,encryption_key,endpoint,id,name"}},
+		{"identity", sp, func() secretProviderModel {
+			v := sp
+			v.Credential, v.EncryptionKey = types.StringNull(), types.StringNull()
+			v.JwtPath, v.Role = str("/var/run/secrets/token"), str("cicada")
+			return v
+		}(), []string{spUpdate + "cache_ttl_secs,endpoint,id,jwt_path,name,role"}},
 	}
 	for _, c := range secretCases {
 		stored := &providerCore{name: c.prior.Name.ValueString(), endpoint: c.prior.Endpoint.ValueString(),
@@ -204,7 +223,8 @@ func TestProviderCredentialKeyMoves(t *testing.T) {
 		fake, cl := newFakeCore(t, stored.handlers("UpdateSecretProvider", "UpdateSecretProviderEncryptionKey", func() any {
 			return client.SecretProvider{
 				Id: "secprov_1", Name: stored.name, Kind: c.prior.Kind.ValueString(), Endpoint: stored.endpoint,
-				CredentialId: stored.credentialId, CredentialSet: true, EncryptionKey: ptr(stored.key),
+				CredentialId: stored.credentialId, CredentialSet: stored.key != "", EncryptionKey: nonEmpty(stored.key),
+				JwtPath: nonEmpty(stored.jwtPath), Role: c.planned.Role.ValueStringPointer(),
 				CacheTtlSecs: ttl, CreatedAt: testTime, UpdatedAt: testTime,
 			}
 		}))
@@ -397,7 +417,8 @@ func filesystemProviderConfig(key *string) map[string]tftypes.Value {
 // credential without sending it; the credential travels, under the
 // planned key, when it or its key changes along with anything else
 // about it, after an import (state holds none), on the switch from a
-// credential file, and with a new endpoint or a `Cicada` provider's new
+// credential file or a workload identity (neither stores a credential),
+// and with a new endpoint or a `Cicada` provider's new
 // `credential_id`; an unrelated update sends nothing. Both resources
 // answer the same for the same credential. The write-only twin follows
 // the same rules with its version in the value's place (D21): a new
@@ -408,7 +429,7 @@ func TestSharedCredentialRules(t *testing.T) {
 	null := types.StringNull()
 	base := providerCredential{
 		credential: secretInput{name: "credential", value: str("token")}, encryptionKey: str("enckey_1"), tokenPath: null,
-		target: providerTarget{"Vault", str("https://vault.example.com"), null, null},
+		jwtPath: null, target: providerTarget{"Vault", str("https://vault.example.com"), null, null},
 	}
 	with := func(change func(*providerCredential)) providerCredential {
 		c := base
@@ -451,6 +472,10 @@ func TestSharedCredentialRules(t *testing.T) {
 			base, "", true},
 		{"to a credential file", base, with(func(c *providerCredential) { c.credential.value, c.encryptionKey, c.tokenPath = null, null, str("/t") }),
 			"", false},
+		{"from a workload identity", with(func(c *providerCredential) { c.credential.value, c.encryptionKey, c.jwtPath = null, null, str("/j") }),
+			base, "", true},
+		{"to a workload identity", base, with(func(c *providerCredential) { c.credential.value, c.encryptionKey, c.jwtPath = null, null, str("/j") }),
+			"", false},
 		{"twin, same version", with(twin(1, "")), with(twin(1, "token")), "", false},
 		{"twin, new value under the same version", with(twin(1, "")), with(twin(1, "token-2")), "", false},
 		{"twin, new version", with(twin(1, "")), with(twin(2, "token-2")), "", true},
@@ -472,10 +497,12 @@ func TestSharedCredentialRules(t *testing.T) {
 		input := c.plan.credential
 		secret := secretProviderModel{Kind: str(kind), Endpoint: c.plan.target.endpoint, AuthEndpoint: null,
 			CredentialId: c.plan.target.credentialId, Credential: input.value, CredentialWo: input.writeOnly,
-			CredentialWoVersion: input.version, EncryptionKey: c.plan.encryptionKey, TokenPath: c.plan.tokenPath}
+			CredentialWoVersion: input.version, EncryptionKey: c.plan.encryptionKey, TokenPath: c.plan.tokenPath,
+			JwtPath: c.plan.jwtPath}
 		filesystem := filesystemProviderModel{Kind: str(kind), Endpoint: c.plan.target.endpoint,
 			CredentialId: c.plan.target.credentialId, Credential: input.value, CredentialWo: input.writeOnly,
-			CredentialWoVersion: input.version, EncryptionKey: c.plan.encryptionKey, TokenPath: c.plan.tokenPath}
+			CredentialWoVersion: input.version, EncryptionKey: c.plan.encryptionKey, TokenPath: c.plan.tokenPath,
+			JwtPath: c.plan.jwtPath}
 		if secret.credential() != c.plan || filesystem.credential() != c.plan {
 			t.Errorf("%s: models map to %+v / %+v, want %+v", c.name, secret.credential(), filesystem.credential(), c.plan)
 		}

@@ -2,13 +2,23 @@ import { Types } from "cicada_client";
 import { describe, expect, it } from "vitest";
 import { CREDENTIAL_ID_REENTRY_ERROR } from "./cicada";
 import { ENDPOINT_REENTRY_ERROR } from "./endpoint-reentry";
+import { HOST_PATH_SUPER_ADMIN } from "./host-paths";
 import {
   appKeyLoadChain,
   KEY_PROVIDER_CREDENTIAL_CONFLICT,
+  keyProviderHoldsCredential,
   kmsHttpWarning,
   missingPathsMessage,
   planKeyProviderSave,
 } from "./key-provider";
+import {
+  OVH_CLIENT_ID_WITH_CERTIFICATE,
+  OVH_TOKEN_ENDPOINT_NEEDS_CLIENT_ID,
+} from "./ovh-kms";
+import {
+  IDENTITY_CLEAR_NEEDS_CREDENTIAL,
+  IDENTITY_CREDENTIAL_CONFLICT,
+} from "./provider-save";
 
 const provider = (
   over: Partial<Types.KeyProviderRecord> = {},
@@ -582,24 +592,366 @@ describe("planKeyProviderSave Vault settings", () => {
     expect(
       planKeyProviderSave(vault, {
         kv_mount: "",
-        approle_mount: "auth/team-approle",
+        auth_mount: "auth/team-approle",
       }),
     ).toEqual({
       reentry: NO_REENTRY,
       update: {
         id: "keyprov-1",
         kv_mount: "",
-        approle_mount: "auth/team-approle",
+        auth_mount: "auth/team-approle",
       },
       moveKey: undefined,
     });
   });
 
   it("refuses one Core refuses, sending nothing", () => {
-    const plan = planKeyProviderSave(vault, { approle_mount: "approle" });
+    const plan = planKeyProviderSave(vault, { auth_mount: "approle" });
     expect(plan.error).toBe(
-      "Invalid Vault 'approle_mount': an auth method is mounted under 'auth/', eg. 'auth/approle'",
+      "Invalid Vault 'auth_mount': an auth method is mounted under 'auth/', eg. 'auth/approle'",
     );
     expect(plan.update).toBeUndefined();
+  });
+});
+
+describe("planKeyProviderSave workload identity", () => {
+  const PATH = "/var/run/secrets/tokens/cicada";
+  /** A Vault provider on a workload identity, as its role. */
+  const onIdentity = provider({
+    kind: Types.KeyProviderKind.Vault,
+    endpoint: "https://vault.example",
+    token_path: undefined,
+    credential_set: false,
+    jwt_path: PATH,
+    role: "cicada",
+  });
+  /** A Vault provider holding its token inline. */
+  const inlineVault = provider({
+    kind: Types.KeyProviderKind.Vault,
+    endpoint: "https://vault.example",
+    token_path: undefined,
+    credential_set: true,
+  });
+
+  it("counts as holding a credential", () => {
+    expect(keyProviderHoldsCredential(onIdentity)).toBe(true);
+  });
+
+  it("switches a provider to a workload identity, with its role", () => {
+    const plan = planKeyProviderSave(inlineVault, {
+      jwt_path: PATH,
+      role: "cicada",
+    });
+    expect(plan).toEqual({
+      reentry: NO_REENTRY,
+      update: { id: "keyprov-1", jwt_path: PATH, role: "cicada" },
+      moveKey: undefined,
+    });
+  });
+
+  it("needs the role of a Vault identity, in Core's words", () => {
+    expect(planKeyProviderSave(inlineVault, { jwt_path: PATH }).error).toBe(
+      "'jwt_path' on a Vault provider needs 'role'",
+    );
+    // Clearing the stored role while the identity stays.
+    expect(planKeyProviderSave(onIdentity, { role: "" }).error).toBe(
+      "'jwt_path' on a Vault provider needs 'role'",
+    );
+    // A Barbican identity needs its idp and project.
+    const barbican = provider({
+      kind: Types.KeyProviderKind.Barbican,
+      token_path: undefined,
+      credential_set: true,
+      auth_endpoint: "https://keystone.example",
+    });
+    expect(
+      planKeyProviderSave(barbican, { jwt_path: PATH, federation_idp: "k8s" })
+        .error,
+    ).toBe(
+      "'jwt_path' on a Barbican provider needs 'federation_idp' and 'project_id'",
+    );
+    expect(
+      planKeyProviderSave(barbican, {
+        jwt_path: PATH,
+        federation_idp: "k8s",
+        project_id: "p1",
+      }).update,
+    ).toEqual({
+      id: "keyprov-1",
+      jwt_path: PATH,
+      federation_idp: "k8s",
+      project_id: "p1",
+    });
+  });
+
+  it("refuses a workload identity next to inline material or file paths", () => {
+    expect(
+      planKeyProviderSave(inlineVault, {
+        jwt_path: PATH,
+        role: "cicada",
+        credential: "hvs.token",
+      }).error,
+    ).toBe(IDENTITY_CREDENTIAL_CONFLICT);
+    expect(
+      planKeyProviderSave(inlineVault, {
+        jwt_path: PATH,
+        role: "cicada",
+        token_path: "/run/token",
+      }).error,
+    ).toBe(IDENTITY_CREDENTIAL_CONFLICT);
+  });
+
+  it("clears the identity along with a new credential", () => {
+    const plan = planKeyProviderSave(onIdentity, {
+      credential: "hvs.token",
+      encryption_key: "boot",
+    });
+    expect(plan.error).toBeUndefined();
+    expect(plan.update).toEqual({
+      id: "keyprov-1",
+      credential: "hvs.token",
+      certificate: undefined,
+      certificate_key: undefined,
+      encryption_key: "boot",
+      jwt_path: "",
+    });
+    expect(plan.moveKey).toBeUndefined();
+    expect(
+      planKeyProviderSave(onIdentity, { token_path: "/run/token" }).update,
+    ).toEqual({
+      id: "keyprov-1",
+      token_path: "/run/token",
+      certificate_path: undefined,
+      certificate_key_path: undefined,
+      jwt_path: "",
+    });
+  });
+
+  it("refuses clearing the identity without a credential", () => {
+    const plan = planKeyProviderSave(onIdentity, { jwt_path: "" });
+    expect(plan.error).toBe(IDENTITY_CLEAR_NEEDS_CREDENTIAL);
+    expect(plan.update).toBeUndefined();
+    expect(
+      planKeyProviderSave(onIdentity, { jwt_path: "", credential: "t" }).update,
+    ).toMatchObject({ credential: "t", jwt_path: "" });
+  });
+
+  it("needs the token file path again for a new endpoint", () => {
+    expect(
+      planKeyProviderSave(onIdentity, { endpoint: "https://vault.other" })
+        .error,
+    ).toBe(ENDPOINT_REENTRY_ERROR);
+    const resent = planKeyProviderSave(onIdentity, {
+      endpoint: "https://vault.other",
+      resend_credential_files: true,
+    });
+    expect(resent.error).toBeUndefined();
+    expect(resent.update).toEqual({
+      id: "keyprov-1",
+      endpoint: "https://vault.other",
+      jwt_path: PATH,
+    });
+    const renewed = planKeyProviderSave(onIdentity, {
+      endpoint: "https://vault.other",
+      jwt_path: "/run/other-token",
+    });
+    expect(renewed.error).toBeUndefined();
+    expect(renewed.update).toMatchObject({ jwt_path: "/run/other-token" });
+  });
+
+  it("is a super admin's to set, any admin's to clear", () => {
+    expect(
+      planKeyProviderSave(inlineVault, { jwt_path: PATH, role: "r" }, false)
+        .error,
+    ).toBe(HOST_PATH_SUPER_ADMIN);
+    expect(
+      planKeyProviderSave(onIdentity, { jwt_path: "/run/other" }, false).error,
+    ).toBe(HOST_PATH_SUPER_ADMIN);
+    expect(
+      planKeyProviderSave(onIdentity, { jwt_path: "", credential: "t" }, false)
+        .error,
+    ).toBeUndefined();
+  });
+
+  it("drops companions edited and then abandoned for a credential", () => {
+    // The role field hides once a credential is typed, but the draft
+    // keeps the edit: Core would refuse it next to `jwt_path: ""`.
+    const plan = planKeyProviderSave(onIdentity, {
+      role: "edited",
+      credential: "hvs.token",
+    });
+    expect(plan.error).toBeUndefined();
+    expect(plan.update).toEqual({
+      id: "keyprov-1",
+      credential: "hvs.token",
+      certificate: undefined,
+      certificate_key: undefined,
+      encryption_key: undefined,
+      jwt_path: "",
+    });
+    // Blanked along with a file path, too.
+    expect(
+      planKeyProviderSave(onIdentity, {
+        jwt_path: "",
+        role: "",
+        token_path: "/run/token",
+      }).update,
+    ).toEqual({
+      id: "keyprov-1",
+      token_path: "/run/token",
+      certificate_path: undefined,
+      certificate_key_path: undefined,
+      jwt_path: "",
+    });
+    // On the identity they go as drafted.
+    expect(planKeyProviderSave(onIdentity, { role: "edited" }).update).toEqual({
+      id: "keyprov-1",
+      role: "edited",
+    });
+  });
+
+  it("names the identity path a file re-entry would leave behind", () => {
+    // A file re-entry on an identity provider clears the identity
+    // along: nothing is left behind.
+    const plan = planKeyProviderSave(onIdentity, {
+      endpoint: "https://vault.other",
+      token_path: "/run/token",
+    });
+    expect(plan.error).toBeUndefined();
+    expect(plan.missingPaths).toBeUndefined();
+    expect(plan.update).toMatchObject({
+      token_path: "/run/token",
+      jwt_path: "",
+    });
+  });
+});
+
+describe("planKeyProviderSave OVH KMS service accounts", () => {
+  const INLINE = provider({ token_path: undefined, credential_set: true });
+
+  it("refuses a token endpoint without a client id", () => {
+    expect(
+      planKeyProviderSave(INLINE, {
+        auth_endpoint: "https://ca.ovh.com/auth/oauth2/token",
+        credential: "secret",
+      }).error,
+    ).toBe(OVH_TOKEN_ENDPOINT_NEEDS_CLIENT_ID);
+  });
+
+  it("refuses a client id next to a certificate", () => {
+    expect(
+      planKeyProviderSave(INLINE, {
+        credential_id: "client",
+        certificate: "PEM",
+      }).error,
+    ).toBe(OVH_CLIENT_ID_WITH_CERTIFICATE);
+    expect(
+      planKeyProviderSave(provider({ certificate_path: "/a.pem" }), {
+        credential_id: "client",
+      }).error,
+    ).toBe(OVH_CLIENT_ID_WITH_CERTIFICATE);
+    // Unless the stored certificate path is cleared along.
+    expect(
+      planKeyProviderSave(provider({ certificate_path: "/a.pem" }), {
+        credential_id: "client",
+        certificate_path: "",
+      }).error,
+    ).toBeUndefined();
+  });
+
+  it("clears a stored certificate when a client id is set on an inline credential", () => {
+    // Core keeps a stored part the request leaves alone, and refuses
+    // a certificate next to a client id: the certificate goes as
+    // cleared (harmless when none is stored).
+    expect(planKeyProviderSave(INLINE, { credential_id: "client" })).toEqual({
+      reentry: NO_REENTRY,
+      update: { id: "keyprov-1", credential_id: "client", certificate: "" },
+      moveKey: undefined,
+    });
+    expect(
+      planKeyProviderSave(INLINE, {
+        credential_id: "client",
+        credential: "client-secret",
+      }).update,
+    ).toEqual({
+      id: "keyprov-1",
+      credential_id: "client",
+      credential: "client-secret",
+      certificate: "",
+      certificate_key: undefined,
+      encryption_key: undefined,
+    });
+    // A kept client id with a new secret clears it too; a rename
+    // alone leaves the credential parts out.
+    const serviceAccount = provider({
+      token_path: undefined,
+      credential_set: true,
+      credential_id: "client",
+    });
+    expect(
+      planKeyProviderSave(serviceAccount, { credential: "new-secret" }).update,
+    ).toMatchObject({ credential: "new-secret", certificate: "" });
+    expect(
+      planKeyProviderSave(serviceAccount, { name: "renamed" }).update,
+    ).toEqual({ id: "keyprov-1", name: "renamed" });
+    // Credential files: nothing inline to clear (a stored certificate
+    // path is refused instead).
+    expect(
+      planKeyProviderSave(provider(), { credential_id: "client" }).update,
+    ).toEqual({ id: "keyprov-1", credential_id: "client" });
+  });
+
+  it("clears the stored token endpoint along with the client id", () => {
+    const serviceAccount = provider({
+      token_path: undefined,
+      credential_set: true,
+      credential_id: "client",
+      auth_endpoint: "https://ca.ovh.com/auth/oauth2/token",
+    });
+    expect(
+      planKeyProviderSave(serviceAccount, { credential_id: "" }).update,
+    ).toEqual({ id: "keyprov-1", credential_id: "", auth_endpoint: "" });
+    // Unless the draft sets one, which has nowhere to go.
+    expect(
+      planKeyProviderSave(serviceAccount, {
+        credential_id: "",
+        auth_endpoint: "https://us.ovhcloud.com/auth/oauth2/token",
+      }).error,
+    ).toBe(OVH_TOKEN_ENDPOINT_NEEDS_CLIENT_ID);
+    // Nothing stored, nothing to clear.
+    expect(
+      planKeyProviderSave(
+        provider({
+          token_path: undefined,
+          credential_set: true,
+          credential_id: "client",
+        }),
+        { credential_id: "" },
+      ).update,
+    ).toEqual({ id: "keyprov-1", credential_id: "" });
+  });
+
+  it("sends the client id with its token endpoint, which needs the secret again", () => {
+    expect(
+      planKeyProviderSave(INLINE, {
+        credential_id: "client",
+        auth_endpoint: "https://ca.ovh.com/auth/oauth2/token",
+      }).error,
+    ).toBe(ENDPOINT_REENTRY_ERROR);
+    const plan = planKeyProviderSave(INLINE, {
+      credential_id: "client",
+      auth_endpoint: "https://ca.ovh.com/auth/oauth2/token",
+      credential: "client-secret",
+    });
+    expect(plan.error).toBeUndefined();
+    expect(plan.update).toEqual({
+      id: "keyprov-1",
+      credential_id: "client",
+      auth_endpoint: "https://ca.ovh.com/auth/oauth2/token",
+      credential: "client-secret",
+      certificate: "",
+      certificate_key: undefined,
+      encryption_key: undefined,
+    });
   });
 });

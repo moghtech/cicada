@@ -184,14 +184,41 @@ func TestSecretProviderValidateConfig(t *testing.T) {
 	signing := func(credential tftypes.Value) map[string]tftypes.Value {
 		return merge(cicada, map[string]tftypes.Value{"credential_id": omit, "credential": credential})
 	}
+	// Each kind on a workload identity: the token file in place of the
+	// credential, with the companions the kind's login takes.
+	jwt := tfString("/var/run/secrets/kubernetes.io/serviceaccount/token")
+	vaultIdentity := merge(vault, map[string]tftypes.Value{"token_path": omit, "jwt_path": jwt, "role": tfString("cicada")})
+	barbicanIdentity := merge(barbican, map[string]tftypes.Value{
+		"credential_id": omit, "credential": omit, "jwt_path": jwt,
+		"federation_idp": tfString("keycloak"), "project_id": tfString("0b5e7f2e-0000-0000-0000-000000000001"),
+	})
+	cicadaIdentity := merge(cicada, map[string]tftypes.Value{"credential_id": omit, "credential": omit, "jwt_path": jwt})
 	runValidateConfig(t, &secretProviderResource{}, []validateCase{
 		{"vault minimal", vault, true},
 		{"vault approle", merge(vault, map[string]tftypes.Value{"credential_id": tfString("role")}), true},
 		{"vault with auth_endpoint", merge(vault, map[string]tftypes.Value{"auth_endpoint": tfString("https://keystone")}), false},
+		{"vault identity", vaultIdentity, true},
+		{"vault identity with a mount", merge(vaultIdentity, map[string]tftypes.Value{"auth_mount": tfString("auth/jwt")}), true},
+		{"vault identity without role", merge(vaultIdentity, map[string]tftypes.Value{"role": omit}), false},
+		{"vault identity with an unknown role", merge(vaultIdentity, map[string]tftypes.Value{"role": tfUnknownString()}), true},
+		{"vault identity with federation", merge(vaultIdentity, map[string]tftypes.Value{"federation_idp": tfString("keycloak")}), false},
+		{"vault with project_id", merge(vault, map[string]tftypes.Value{"project_id": tfString("x")}), false},
 		{"barbican minimal", barbican, true},
 		{"barbican without auth_endpoint", merge(barbican, map[string]tftypes.Value{"auth_endpoint": omit}), false},
 		{"barbican without credential_id", merge(barbican, map[string]tftypes.Value{"credential_id": omit}), false},
+		{"barbican identity", barbicanIdentity, true},
+		{"barbican identity with a protocol", merge(barbicanIdentity, map[string]tftypes.Value{"federation_protocol": tfString("oidc")}), true},
+		{"barbican identity without federation_idp", merge(barbicanIdentity, map[string]tftypes.Value{"federation_idp": omit}), false},
+		{"barbican identity without project_id", merge(barbicanIdentity, map[string]tftypes.Value{"project_id": omit}), false},
+		{"barbican identity without auth_endpoint", merge(barbicanIdentity, map[string]tftypes.Value{"auth_endpoint": omit}), false},
+		{"barbican identity with role", merge(barbicanIdentity, map[string]tftypes.Value{"role": tfString("cicada")}), false},
+		{"barbican with federation_idp alone", merge(barbican, map[string]tftypes.Value{"federation_idp": tfString("keycloak")}), true},
 		{"cicada api key", cicada, true},
+		{"cicada identity", cicadaIdentity, true},
+		{"cicada identity over http", merge(cicadaIdentity, map[string]tftypes.Value{"endpoint": tfString("http://cicada.internal:9120")}), true},
+		{"cicada identity with role", merge(cicadaIdentity, map[string]tftypes.Value{"role": tfString("cicada")}), false},
+		{"cicada identity with project_id", merge(cicadaIdentity, map[string]tftypes.Value{"project_id": tfString("x")}), false},
+		{"cicada identity with a local endpoint", merge(cicadaIdentity, map[string]tftypes.Value{"endpoint": tfString("/srv/cicada")}), false},
 		{"cicada api key file", merge(cicada, map[string]tftypes.Value{"credential": omit, "token_path": tfString("/etc/cicada/remote-secret")}), true},
 		{"cicada signing key", signing(tfString(testSigningKey)), true},
 		{"cicada signing key pem", signing(tfString(testSigningKeyPem)), true},
@@ -308,9 +335,16 @@ func TestFilesystemProviderValidateConfig(t *testing.T) {
 	apiKey := merge(cicada, map[string]tftypes.Value{
 		"token_path": omit, "credential_id": tfString("K_remote_key_K"), "credential": tfString("S_remote_secret_S"),
 	})
+	identity := merge(cicada, map[string]tftypes.Value{"token_path": omit, "jwt_path": tfString("/var/run/secrets/token")})
 	runValidateConfig(t, &filesystemProviderResource{}, []validateCase{
 		{"git minimal, kind omitted", git, true},
 		{"git with a token", merge(git, map[string]tftypes.Value{"credential": tfString("ghp_1")}), true},
+		{"git with jwt_path, kind omitted", merge(git, map[string]tftypes.Value{"jwt_path": tfString("/t")}), false},
+		{"git with jwt_path", merge(git, map[string]tftypes.Value{"kind": tfString("Git"), "jwt_path": tfString("/t")}), false},
+		{"cicada identity", identity, true},
+		{"cicada identity over http", merge(identity, map[string]tftypes.Value{"endpoint": tfString("http://cicada.internal:9120")}), true},
+		{"cicada identity with an unknown token file", merge(identity, map[string]tftypes.Value{"jwt_path": tfUnknownString()}), true},
+		{"cicada identity with a local endpoint", merge(identity, map[string]tftypes.Value{"endpoint": tfString("/srv/cicada")}), false},
 		{"git local endpoint", merge(git, map[string]tftypes.Value{"endpoint": tfString("/srv/git")}), true},
 		{"git with credential_id, kind omitted", merge(git, map[string]tftypes.Value{"credential_id": tfString("K_remote_key_K")}), false},
 		{"git with credential_id", merge(git, map[string]tftypes.Value{"kind": tfString("Git"), "credential_id": tfString("K_remote_key_K")}), false},
@@ -424,7 +458,7 @@ func TestCicadaAuthNeverEchoesTheCredential(t *testing.T) {
 	}
 	for _, c := range cases {
 		var diags diag.Diagnostics
-		validateCicadaAuth(c.credentialId, plainCredential(c.credential), &diags)
+		validateCicadaAuth(c.credentialId, types.StringNull(), plainCredential(c.credential), &diags)
 		if !diags.HasError() {
 			t.Errorf("%q (credential_id %v) accepted", c.credential, c.credentialId)
 		}
@@ -452,7 +486,7 @@ func plainCredential(value string) secretInput {
 func TestCicadaAuthSigningKey(t *testing.T) {
 	for name, c := range notSigningKeys(t) {
 		var diags diag.Diagnostics
-		validateCicadaAuth(types.StringNull(), plainCredential(c[0]), &diags)
+		validateCicadaAuth(types.StringNull(), types.StringNull(), plainCredential(c[0]), &diags)
 		if !errorsContain(diags, c[1]) || diags.ErrorsCount() != 1 {
 			t.Errorf("%s: diagnostics = %v, want one saying %q", name, diags, c[1])
 		}
@@ -461,7 +495,7 @@ func TestCicadaAuthSigningKey(t *testing.T) {
 	oneLine := strings.ReplaceAll(testSigningKeyPem, "\n", "")
 	for _, credential := range []string{testSigningKey, testSigningKeyPem, " " + testSigningKey + "\n", oneLine} {
 		var diags diag.Diagnostics
-		validateCicadaAuth(types.StringNull(), plainCredential(credential), &diags)
+		validateCicadaAuth(types.StringNull(), types.StringNull(), plainCredential(credential), &diags)
 		if diags.HasError() {
 			t.Errorf("an Ed25519 signing key refused: %v", diags)
 		}
@@ -473,7 +507,7 @@ func TestCicadaAuthSigningKey(t *testing.T) {
 	for _, space := range []string{"\u00a0", "\u2028", "\u000b", "\u3000"} {
 		var diags diag.Diagnostics
 		credential := testSigningKey[:half] + space + testSigningKey[half:]
-		validateCicadaAuth(types.StringNull(), plainCredential(credential), &diags)
+		validateCicadaAuth(types.StringNull(), types.StringNull(), plainCredential(credential), &diags)
 		if !diags.HasError() {
 			t.Errorf("a signing key with %q in it accepted", space)
 		}
@@ -481,7 +515,7 @@ func TestCicadaAuthSigningKey(t *testing.T) {
 	for _, space := range []string{" ", "\t", "\n", "\r\n", "\f"} {
 		var diags diag.Diagnostics
 		credential := testSigningKey[:half] + space + testSigningKey[half:]
-		validateCicadaAuth(types.StringNull(), plainCredential(credential), &diags)
+		validateCicadaAuth(types.StringNull(), types.StringNull(), plainCredential(credential), &diags)
 		if diags.HasError() {
 			t.Errorf("a signing key with %q in it refused: %v", space, diags)
 		}
@@ -674,7 +708,11 @@ func TestFilesystemSourceEnvironments(t *testing.T) {
 // pairing and the kind-dependent rules on minimal configs: a `Cicada`
 // provider takes no `kms_id` / `auth_endpoint` / certificates, and its
 // endpoint and credential pair are checked like a `Cicada` secret
-// provider's.
+// provider's; a workload identity (`jwt_path`) stands in for the
+// credential on every kind but `OvhKms`, with the companions its login
+// takes; an `OvhKms` service account (`credential_id`) logs in with a
+// token credential, never a certificate, and alone takes the token
+// endpoint.
 func TestKeyProviderValidateConfig(t *testing.T) {
 	vault := map[string]tftypes.Value{
 		"name":           tfString("vault"),
@@ -702,6 +740,32 @@ func TestKeyProviderValidateConfig(t *testing.T) {
 	signing := func(credential tftypes.Value) map[string]tftypes.Value {
 		return merge(cicada, map[string]tftypes.Value{"credential_id": omit, "credential": credential})
 	}
+	barbican := map[string]tftypes.Value{
+		"name":           tfString("barbican"),
+		"kind":           tfString("Barbican"),
+		"endpoint":       tfString("https://keymanager.example.com:9311"),
+		"auth_endpoint":  tfString("https://keystone.example.com:5000"),
+		"credential_id":  tfString("0b5e7f2e-0000-0000-0000-000000000000"),
+		"credential":     tfString("secret"),
+		"encryption_key": tfString("enckey_1"),
+	}
+	// Each kind on a workload identity: the token file in place of the
+	// credential (and its bootstrap key), with the companions the
+	// kind's login takes.
+	jwt := tfString("/var/run/secrets/kubernetes.io/serviceaccount/token")
+	noInline := map[string]tftypes.Value{"credential": omit, "encryption_key": omit}
+	vaultIdentity := merge(merge(vault, noInline), map[string]tftypes.Value{"jwt_path": jwt, "role": tfString("cicada")})
+	barbicanIdentity := merge(merge(barbican, noInline), map[string]tftypes.Value{
+		"credential_id": omit, "jwt_path": jwt,
+		"federation_idp": tfString("keycloak"), "project_id": tfString("0b5e7f2e-0000-0000-0000-000000000001"),
+	})
+	cicadaIdentity := merge(merge(cicada, noInline), map[string]tftypes.Value{"credential_id": omit, "jwt_path": jwt})
+	// An OvhKms service account: `credential_id` is the OAuth2 client
+	// id, the credential (a token, inline or in a file) its secret.
+	ovhAccount := merge(ovh, map[string]tftypes.Value{"credential_id": tfString("client-id")})
+	ovhAccountInline := merge(ovhAccount, map[string]tftypes.Value{
+		"token_path": omit, "credential": tfString("client-secret"), "encryption_key": tfString("enckey_1"),
+	})
 	runValidateConfig(t, &keyProviderResource{}, []validateCase{
 		{"vault inline", vault, true},
 		{"vault from a file", merge(vault, map[string]tftypes.Value{"credential": omit, "encryption_key": omit, "token_path": tfString("/etc/cicada/vault-token")}), true},
@@ -709,10 +773,37 @@ func TestKeyProviderValidateConfig(t *testing.T) {
 		{"inline without a bootstrap key", merge(vault, map[string]tftypes.Value{"encryption_key": omit}), false},
 		{"bootstrap key without inline credential", merge(vault, map[string]tftypes.Value{"credential": omit, "token_path": tfString("/x")}), false},
 		{"vault with kms_id", merge(vault, map[string]tftypes.Value{"kms_id": tfString("x")}), false},
+		{"vault identity", vaultIdentity, true},
+		{"vault identity with a mount", merge(vaultIdentity, map[string]tftypes.Value{"auth_mount": tfString("auth/jwt")}), true},
+		{"vault identity without role", merge(vaultIdentity, map[string]tftypes.Value{"role": omit}), false},
+		{"vault identity with a bootstrap key", merge(vaultIdentity, map[string]tftypes.Value{"encryption_key": tfString("enckey_1")}), false},
+		{"vault identity with federation", merge(vaultIdentity, map[string]tftypes.Value{"project_id": tfString("x")}), false},
+		{"vault with role alone", merge(vault, map[string]tftypes.Value{"role": tfString("cicada")}), true},
 		{"ovh minimal", ovh, true},
 		{"ovh without kms_id", merge(ovh, map[string]tftypes.Value{"kms_id": omit}), false},
-		{"ovh with credential_id", merge(ovh, map[string]tftypes.Value{"credential_id": tfString("x")}), false},
+		{"ovh service account, secret file", ovhAccount, true},
+		{"ovh service account, inline secret", ovhAccountInline, true},
+		{"ovh service account with a token endpoint", merge(ovhAccount, map[string]tftypes.Value{"auth_endpoint": tfString("https://ca.ovh.com/auth/oauth2/token")}), true},
+		{"ovh token endpoint without a service account", merge(ovh, map[string]tftypes.Value{"auth_endpoint": tfString("https://ca.ovh.com/auth/oauth2/token")}), false},
+		{"ovh service account with a certificate file", merge(ovhAccount, map[string]tftypes.Value{"certificate_path": tfString("/x.pem")}), false},
+		{"ovh service account with an inline certificate", merge(ovhAccountInline, map[string]tftypes.Value{"certificate": tfString("-----BEGIN CERTIFICATE-----")}), false},
+		{"ovh service account with an unknown client id", merge(ovh, map[string]tftypes.Value{"credential_id": tfUnknownString()}), true},
+		{"ovh identity", merge(ovh, map[string]tftypes.Value{"token_path": omit, "jwt_path": jwt}), false},
+		{"ovh with role", merge(ovh, map[string]tftypes.Value{"role": tfString("cicada")}), false},
+		{"barbican inline", barbican, true},
+		{"barbican identity", barbicanIdentity, true},
+		{"barbican identity with a protocol", merge(barbicanIdentity, map[string]tftypes.Value{"federation_protocol": tfString("oidc")}), true},
+		{"barbican identity without federation_idp", merge(barbicanIdentity, map[string]tftypes.Value{"federation_idp": omit}), false},
+		{"barbican identity without project_id", merge(barbicanIdentity, map[string]tftypes.Value{"project_id": omit}), false},
+		{"barbican identity without auth_endpoint", merge(barbicanIdentity, map[string]tftypes.Value{"auth_endpoint": omit}), false},
+		{"barbican identity with role", merge(barbicanIdentity, map[string]tftypes.Value{"role": tfString("cicada")}), false},
+		{"barbican without credential_id", merge(barbican, map[string]tftypes.Value{"credential_id": omit}), false},
 		{"cicada api key", cicada, true},
+		{"cicada identity", cicadaIdentity, true},
+		{"cicada identity with role", merge(cicadaIdentity, map[string]tftypes.Value{"role": tfString("cicada")}), false},
+		{"cicada identity with federation", merge(cicadaIdentity, map[string]tftypes.Value{"federation_idp": tfString("keycloak")}), false},
+		{"cicada identity with a bootstrap key", merge(cicadaIdentity, map[string]tftypes.Value{"encryption_key": tfString("enckey_1")}), false},
+		{"cicada identity with a local endpoint", merge(cicadaIdentity, map[string]tftypes.Value{"endpoint": tfString("/srv/cicada")}), false},
 		{"cicada api key file", merge(cicada, map[string]tftypes.Value{"credential": omit, "encryption_key": omit, "token_path": tfString("/etc/cicada/remote-secret")}), true},
 		{"cicada signing key", signing(tfString(testSigningKey)), true},
 		{"cicada signing key pem", signing(tfString(testSigningKeyPem)), true},
@@ -830,19 +921,21 @@ func TestNormalizedAttributesAreGuarded(t *testing.T) {
 	space, emptyOk, endpoint, envId := noSurroundingSpace, emptyOrNoSurroundingSpace, noSurroundingSpaceOrTrailingSlash, environmentId
 	// Core refuses (rather than trims) a Vault setting's surrounding
 	// slashes or whitespace, as part of its rule (TestVaultSettingRules).
-	namespace, kvMount, approleMount := vaultSettingRules["namespace"], vaultSettingRules["kv_mount"],
-		vaultSettingRules["approle_mount"]
+	namespace, kvMount, authMount := vaultSettingRules["namespace"], vaultSettingRules["kv_mount"],
+		vaultSettingRules["auth_mount"]
 	guarded := map[resource.Resource]map[string]validator.String{
 		&secretProviderResource{}: {
 			"endpoint": space, "auth_endpoint": space, "credential_id": space, "token_path": space,
-			"namespace": namespace, "kv_mount": kvMount, "approle_mount": approleMount,
+			"jwt_path": space, "role": space, "federation_idp": space, "federation_protocol": space, "project_id": space,
+			"namespace": namespace, "kv_mount": kvMount, "auth_mount": authMount,
 		},
 		&keyProviderResource{}: {
 			"endpoint": space, "auth_endpoint": space, "kms_id": space, "credential_id": space,
 			"token_path": space, "certificate_path": space, "certificate_key_path": space,
-			"namespace": namespace, "kv_mount": kvMount, "approle_mount": approleMount,
+			"jwt_path": space, "role": space, "federation_idp": space, "federation_protocol": space, "project_id": space,
+			"namespace": namespace, "kv_mount": kvMount, "auth_mount": authMount,
 		},
-		&filesystemProviderResource{}: {"endpoint": endpoint, "credential_id": space, "token_path": space},
+		&filesystemProviderResource{}: {"endpoint": endpoint, "credential_id": space, "token_path": space, "jwt_path": space},
 		&encryptionKeyResource{}:      {"path": space, "key_id": space},
 		&secretMappingResource{}:      {"name": space, "environment": envId, "path": emptyOk, "field": space},
 		&filesystemResource{}:         {"name": space},

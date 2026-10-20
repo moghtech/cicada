@@ -457,7 +457,7 @@ pub(super) async fn uninitialized_key_node_read_suite() {
 /// D18 (C5-6): Vault providers take a `namespace` (sent as
 /// `X-Vault-Namespace` with every request: the mock refuses one
 /// without it), a `kv_mount` (a nested one here: the mapping's and
-/// the key's `path` are locations under it) and an `approle_mount`.
+/// the key's `path` are locations under it) and an `auth_mount`.
 /// Refused (400) on other kinds, or written with surrounding
 /// slashes / whitespace, a dot or empty segment, an AppRole mount
 /// outside `auth/`. Unset reads back null; an update leaves a field
@@ -493,7 +493,7 @@ pub(super) async fn vault_settings_suite() {
 
   let secret_provider =
     |name: &str, kind, settings: [Option<&str>; 3]| {
-      let [namespace, kv_mount, approle_mount] = settings;
+      let [namespace, kv_mount, auth_mount] = settings;
       CreateSecretProvider {
         name: String::from(name),
         kind,
@@ -504,11 +504,16 @@ pub(super) async fn vault_settings_suite() {
           .then(|| String::from("vs-app-cred")),
         namespace: namespace.map(String::from),
         kv_mount: kv_mount.map(String::from),
-        approle_mount: approle_mount.map(String::from),
+        auth_mount: auth_mount.map(String::from),
         credential: None,
         encryption_key: None,
         token_path: Some(token.clone()),
         cache_ttl_secs: None,
+        role: None,
+        federation_idp: None,
+        federation_protocol: None,
+        project_id: None,
+        jwt_path: None,
       }
     };
   let bad_request = |case: &str, result: mogh_error::Result<_>| {
@@ -591,7 +596,7 @@ pub(super) async fn vault_settings_suite() {
     (
       provider.namespace.as_deref(),
       provider.kv_mount.as_deref(),
-      provider.approle_mount.as_deref()
+      provider.auth_mount.as_deref()
     ),
     (
       Some("admin/team-a"),
@@ -628,7 +633,7 @@ pub(super) async fn vault_settings_suite() {
   .await
   .unwrap();
   assert_eq!(
-    (read.namespace, read.kv_mount, read.approle_mount),
+    (read.namespace, read.kv_mount, read.auth_mount),
     (None, None, None)
   );
 
@@ -636,7 +641,7 @@ pub(super) async fn vault_settings_suite() {
   let update =
     |namespace: Option<&str>,
      kv_mount: Option<&str>,
-     approle_mount: Option<&str>| UpdateSecretProvider {
+     auth_mount: Option<&str>| UpdateSecretProvider {
       id: provider.id.clone(),
       name: None,
       endpoint: None,
@@ -644,11 +649,16 @@ pub(super) async fn vault_settings_suite() {
       credential_id: None,
       namespace: namespace.map(String::from),
       kv_mount: kv_mount.map(String::from),
-      approle_mount: approle_mount.map(String::from),
+      auth_mount: auth_mount.map(String::from),
       credential: None,
       encryption_key: None,
       token_path: None,
       cache_ttl_secs: None,
+      role: None,
+      federation_idp: None,
+      federation_protocol: None,
+      project_id: None,
+      jwt_path: None,
     };
   let updated = UpdateSecretProvider {
     name: Some(String::from("vs-secret-renamed")),
@@ -661,7 +671,7 @@ pub(super) async fn vault_settings_suite() {
     (
       updated.namespace.as_deref(),
       updated.kv_mount.as_deref(),
-      updated.approle_mount.as_deref()
+      updated.auth_mount.as_deref()
     ),
     (
       Some("admin/team-a"),
@@ -671,7 +681,7 @@ pub(super) async fn vault_settings_suite() {
   );
   let updated =
     update(None, None, Some("")).resolve(&admin).await.unwrap();
-  assert_eq!(updated.approle_mount, None);
+  assert_eq!(updated.auth_mount, None);
   assert_eq!(updated.kv_mount.as_deref(), Some("teams/a"));
   bad_request(
     "a dot segment on update",
@@ -691,7 +701,7 @@ pub(super) async fn vault_settings_suite() {
     credential_id: None,
     namespace: Some(String::from("admin/team-a")),
     kv_mount: Some(String::from("teams/a")),
-    approle_mount: None,
+    auth_mount: None,
     credential: None,
     certificate: None,
     certificate_key: None,
@@ -699,11 +709,16 @@ pub(super) async fn vault_settings_suite() {
     token_path: Some(token.clone()),
     certificate_path: None,
     certificate_key_path: None,
+    role: None,
+    federation_idp: None,
+    federation_protocol: None,
+    project_id: None,
+    jwt_path: None,
   }
   .resolve(&super_admin)
   .await
   .unwrap();
-  assert_eq!(key_provider.approle_mount, None);
+  assert_eq!(key_provider.auth_mount, None);
   let key = CreateEncryptionKey {
     name: String::from("vs-key"),
     kind: EncryptionKeyKind::External,
@@ -749,7 +764,7 @@ pub(super) async fn vault_settings_suite() {
     credential_id: None,
     namespace: None,
     kv_mount: Some(String::from(kv_mount)),
-    approle_mount: None,
+    auth_mount: None,
     credential: None,
     certificate: None,
     certificate_key: None,
@@ -757,6 +772,11 @@ pub(super) async fn vault_settings_suite() {
     token_path: None,
     certificate_path: None,
     certificate_key_path: None,
+    role: None,
+    federation_idp: None,
+    federation_protocol: None,
+    project_id: None,
+    jwt_path: None,
   };
   let err = move_mount("teams/b")
     .resolve(&admin)
@@ -821,12 +841,17 @@ pub(super) async fn nested_path_state_suite() {
       credential_id: None,
       namespace: None,
       kv_mount: None,
-      approle_mount: None,
+      auth_mount: None,
       token_path: Some(token.to_string_lossy().to_string()),
       encryption_key: None,
       credential: None,
       // Every fingerprint reads the store afresh.
       cache_ttl_secs: 0,
+      role: None,
+      federation_idp: None,
+      federation_protocol: None,
+      project_id: None,
+      jwt_path: None,
     },
   )
   .await

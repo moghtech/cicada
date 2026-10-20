@@ -1,15 +1,16 @@
 import { type FilesystemProviderKindModule } from ".";
 import { apiKeyIdError, cicadaEndpointError } from "@/lib/cicada";
-import { CICADA_AUTH } from "@/kinds/shared/connections";
+import { identityValidators } from "@/lib/kind-modules";
+import { CICADA_AUTH, CICADA_IDENTITY } from "@/kinds/shared/connections";
 
 /** Everything Cicada (another Cicada Core) specific in the frontend:
  * the remote Core's http(s) address, and a credential authenticating
- * as a remote user in one of two auth modes (see [CICADA_AUTH]).
- * Filesystems name the remote filesystem (and a folder / file in
- * it) themselves. */
+ * as a remote user in one of two auth modes (see [CICADA_AUTH]) or a
+ * workload identity ([CICADA_IDENTITY]). Filesystems name the remote
+ * filesystem (and a folder / file in it) themselves. */
 export const Cicada: FilesystemProviderKindModule = {
   description:
-    "Another Cicada Core filesystems source their files from, authenticated as a remote user with an API key or a signing key. Each filesystem names its remote filesystem on its own page.",
+    "Another Cicada Core filesystems source their files from, authenticated as a remote user with an API key, a signing key or a workload identity. Each filesystem names its remote filesystem on its own page.",
   labels: {
     endpoint: "Cicada Core Address",
     endpointPlaceholder: "https://cicada.example.com",
@@ -18,16 +19,22 @@ export const Cicada: FilesystemProviderKindModule = {
     ...CICADA_AUTH.labels.ApiKey,
   },
   auth: CICADA_AUTH,
-  // A remote Core always needs a credential.
-  credentialSources: ["Database", "File"],
+  identity: CICADA_IDENTITY,
+  // A remote Core always needs a credential, or a workload identity.
+  credentialSources: ["Database", "File", "Identity"],
   credentialNoun: "credential",
   // An http(s) url (http warned of), never a local path, even for a
   // super admin.
   endpointError: (endpoint) => cicadaEndpointError(endpoint),
   localEndpoints: false,
   validate: {
+    // The api key: in api key mode, with a credential to go with it.
     credential_id: (credential_id, values) =>
-      values.auth_mode === "SigningKey" ? null : apiKeyIdError(credential_id),
+      values.auth_mode === "SigningKey" ||
+      values.credential_source === "Identity"
+        ? null
+        : apiKeyIdError(credential_id),
+    ...identityValidators(CICADA_IDENTITY),
   },
   test: {
     button: "Test Connection",

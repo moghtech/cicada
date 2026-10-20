@@ -1,6 +1,10 @@
 import AuthModeSelect from "@/components/auth-mode-select";
 import { apiKeyIdError } from "@/lib/cicada";
-import { hostFileOption, hostPathDescription } from "@/lib/host-paths";
+import {
+  hostFileOption,
+  hostPathDescription,
+  hostSourceOption,
+} from "@/lib/host-paths";
 import {
   CREDENTIAL_SOURCE_LABELS,
   type AnyCredentialSource,
@@ -38,7 +42,8 @@ const DATABASE_OR_FILE = ["Database", "File"] as const;
  * fields whose rules follow it, clears anything but an api key id left
  * in the Cicada api key field, and moves off a credential source the
  * new kind doesn't offer), the kind's connection inputs, the auth mode
- * and api key id of a kind with auth modes, the plain http warning and
+ * and api key id of a kind with auth modes (neither with a workload
+ * identity, which takes no credential), the plain http warning and
  * the credential storage. The forms add their credential inputs
  * below.
  */
@@ -73,12 +78,14 @@ export function ProviderKindInputs<
   /** The Cicada kind: its api key field takes api key ids only. */
   cicadaKind: K;
   /** The selected kind's module. Its `Fields` are the connection
-   * inputs (the endpoint at least). */
+   * inputs (the endpoint at least), told the credential source (a
+   * workload identity takes no credential id). */
   module: {
     auth?: KindAuthModes;
     Fields: (props: {
       form: UseFormReturnType<V>;
       superAdmin: boolean;
+      credentialSource: S;
     }) => ReactNode;
   };
   /** The selected kind's labels for the selected auth mode. */
@@ -90,6 +97,9 @@ export function ProviderKindInputs<
   /** The credential sources a kind offers. Default: Database and
    * File, whatever the kind. */
   credentialSources?: (kind: K) => S[];
+  /** The selected credential source. A workload identity hides the
+   * Auth select and the api key id of a kind with auth modes: the
+   * token is exchanged at the remote, no credential goes with it. */
   credentialSource: S;
   setCredentialSource: (source: S) => void;
   sourceDescriptions: Record<S, string>;
@@ -153,8 +163,12 @@ export function ProviderKindInputs<
         allowDeselect={false}
         comboboxProps={{ withinPortal: false }}
       />
-      <Fields form={form} superAdmin={superAdmin} />
-      {module.auth && (
+      <Fields
+        form={form}
+        superAdmin={superAdmin}
+        credentialSource={credentialSource}
+      />
+      {module.auth && credentialSource !== "Identity" && (
         <AuthModeSelect
           auth={module.auth}
           value={authMode}
@@ -169,16 +183,18 @@ export function ProviderKindInputs<
           comboboxProps={{ withinPortal: false }}
         />
       )}
-      {module.auth && labels.credentialId && (
-        <TextInput
-          {...form.getInputProps("credential_id")}
-          withAsterisk
-          label={labels.credentialId.label}
-          placeholder={labels.credentialId.placeholder}
-          description={labels.credentialId.description}
-          key={form.key("credential_id")}
-        />
-      )}
+      {module.auth &&
+        labels.credentialId &&
+        credentialSource !== "Identity" && (
+          <TextInput
+            {...form.getInputProps("credential_id")}
+            withAsterisk
+            label={labels.credentialId.label}
+            placeholder={labels.credentialId.placeholder}
+            description={labels.credentialId.description}
+            key={form.key("credential_id")}
+          />
+        )}
       {httpWarning && (
         <Alert color="yellow" title="Unencrypted endpoint">
           {httpWarning}
@@ -197,7 +213,13 @@ export function ProviderKindInputs<
           (source: AnyCredentialSource) =>
             source === "File"
               ? hostFileOption(fileOptionLabel, superAdmin)
-              : { value: source, label: CREDENTIAL_SOURCE_LABELS[source] },
+              : source === "Identity"
+                ? hostSourceOption(
+                    "Identity",
+                    CREDENTIAL_SOURCE_LABELS.Identity,
+                    superAdmin,
+                  )
+                : { value: source, label: CREDENTIAL_SOURCE_LABELS[source] },
         )}
         allowDeselect={false}
         comboboxProps={{ withinPortal: false }}

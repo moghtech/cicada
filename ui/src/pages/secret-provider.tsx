@@ -17,15 +17,18 @@ import {
 import { providerConnectionFields } from "@/components/provider-config";
 import {
   credentialFields,
+  identityFields,
   ProviderDetails,
   ProviderPageHeader,
   useProviderPage,
 } from "@/components/provider-page";
 import LogsSection from "@/components/logs-table";
 import SecretMappingsTable from "@/pages/environments/mappings";
-import { authModeOf, labelsFor } from "@/lib/kind-modules";
+import { KEYSTONE_AUTH_ENDPOINT } from "@/kinds/shared/connections";
+import { credentialModeOf, labelsFor } from "@/lib/kind-modules";
 import { cicadaCredentialError, httpEndpointWarning } from "@/lib/cicada";
 import { keyedByParam } from "@/lib/keyed-page";
+import { planIdentity } from "@/lib/provider-save";
 import { vaultSettingErrors } from "@/lib/vault";
 
 /** Keyed by the provider id ([keyedByParam]): the config draft (a
@@ -114,6 +117,7 @@ function SecretProviderPage() {
             }
             auth={!!KIND_MODULES[provider.kind]?.auth}
             credentialPaths={[provider.token_path]}
+            identity={provider.jwt_path}
           />
 
           <Section
@@ -163,7 +167,8 @@ function ProviderConfig({
   /** The auth mode (Cicada) is only known from an admin's
    * (unredacted) record. */
   isAdmin: boolean;
-  /** Only a super admin sets the credential file path. */
+  /** Only a super admin sets the credential file path (and the
+   * workload identity token file path). */
   superAdmin: boolean;
   onSave: () => Promise<unknown>;
 }) {
@@ -171,18 +176,21 @@ function ProviderConfig({
   const vault = provider.kind === Types.SecretProviderKind.Vault;
   const module = KIND_MODULES[provider.kind];
   const auth = module.auth;
-  const storedMode = authModeOf(provider.credential_id);
+  const storedMode = credentialModeOf(provider.credential_id);
   const mode = update.auth_mode ?? storedMode;
-  // The credential inputs follow the draft auth mode (Cicada).
-  const labels = labelsFor(module, auth ? mode : undefined);
   const original: ProviderConfig = {
     ...provider,
     auth_endpoint: provider.auth_endpoint ?? "",
     credential_id: provider.credential_id ?? "",
     namespace: provider.namespace ?? "",
     kv_mount: provider.kv_mount ?? "",
-    approle_mount: provider.approle_mount ?? "",
+    auth_mount: provider.auth_mount ?? "",
+    role: provider.role ?? "",
     token_path: provider.token_path ?? "",
+    federation_idp: provider.federation_idp ?? "",
+    federation_protocol: provider.federation_protocol ?? "",
+    project_id: provider.project_id ?? "",
+    jwt_path: provider.jwt_path ?? "",
     credential: "",
     resend_credential_files: false,
     auth_mode: storedMode,
@@ -190,10 +198,30 @@ function ProviderConfig({
   // An endpoint (or Cicada credential id) change needs the
   // credential again: the notice says so, and the resend switch
   // greys out the other inputs.
-  const { reentry } = planSecretProviderSave(provider, update);
+  const { reentry } = planSecretProviderSave(provider, update, superAdmin);
   const resend = reentry.required && !!update.resend_credential_files;
+  // The inline, file and identity inputs are exclusive: typing into
+  // one greys the others out.
+  const inline = !!update.credential;
+  const files = !!update.token_path || (resend && !!provider.token_path);
+  const identity = planIdentity({
+    stored: provider.jwt_path,
+    draft: update.jwt_path,
+    credentialSent: inline || files,
+    resend,
+    superAdmin,
+  });
+  const identityEntered =
+    !!update.jwt_path?.trim() || (resend && !!provider.jwt_path);
+  // The credential inputs follow the draft auth mode (Cicada; neutral
+  // while on the workload identity).
+  const labels = labelsFor(module, auth ? mode : undefined, identity.on);
   const httpWarning = auth
-    ? httpEndpointWarning(update.endpoint ?? provider.endpoint, mode, "secret")
+    ? httpEndpointWarning(
+        update.endpoint ?? provider.endpoint,
+        identity.on ? "Identity" : mode,
+        "secret",
+      )
     : null;
   const credentialError =
     auth && update.credential
@@ -216,9 +244,10 @@ function ProviderConfig({
             fields: providerConnectionFields<ProviderConfig>({
               labels,
               httpWarning,
-              authEndpoint: barbican,
+              authEndpoint: barbican ? KEYSTONE_AUTH_ENDPOINT : false,
               auth,
               mode,
+              identity: identity.on,
               isAdmin,
               vault: vault
                 ? {
@@ -232,31 +261,52 @@ function ProviderConfig({
           {
             label: "Credential",
             description:
-              "The credential is write-only: it is never returned by the API. Set a new one to store it encrypted on the database, or point the provider at a file on the Core host. Setting one clears the other.",
-            fields: credentialFields<ProviderConfig>({
-              provider,
-              update,
-              labels,
-              reentry,
-              resend,
-              superAdmin,
-              notice: {
-                credential: labels.credential,
-                storedFiles: !provider.credential_set && !!provider.token_path,
-                resendDisabled:
-                  disabled || !!update.credential || !!update.token_path,
-              },
-              key: {
-                shown: !!update.credential || provider.credential_set,
-                inline: !!update.credential,
-                disabled: disabled || !!update.token_path || resend,
-              },
-              credential: {
-                disabled: disabled || resend,
-                error: credentialError,
-              },
-              tokenPathDisabled: !superAdmin || resend,
-            }),
+              "The credential is write-only: it is never returned by the API. Set a new one to store it encrypted on the database, point the provider at a file on the Core host, or switch it to a workload identity (a token file the platform issues: nothing is stored). Setting one clears the others.",
+            fields: {
+              ...credentialFields<ProviderConfig>({
+                provider,
+                update,
+                labels,
+                reentry,
+                resend,
+                superAdmin,
+                notice: {
+                  credential: labels.credential,
+                  storedFiles:
+                    !provider.credential_set && !!provider.token_path,
+                  identity: !!provider.jwt_path,
+                  resendDisabled:
+                    disabled ||
+                    inline ||
+                    !!update.token_path ||
+                    !!update.jwt_path?.trim(),
+                },
+                key: {
+                  shown: inline || provider.credential_set,
+                  inline,
+                  disabled: disabled || files || identityEntered,
+                },
+                credential: {
+                  description: provider.jwt_path
+                    ? "Stored encrypted under the encryption key selected above, replacing the workload identity. Leave empty to keep the identity."
+                    : undefined,
+                  disabled: disabled || files || identityEntered,
+                  error: credentialError,
+                },
+                tokenPathDisabled:
+                  inline || identityEntered || !superAdmin || resend,
+              }),
+              ...(module.identity
+                ? identityFields<ProviderConfig>({
+                    identity: module.identity,
+                    on: identity.on,
+                    stored: provider.jwt_path,
+                    superAdmin,
+                    disabled: disabled || inline || files,
+                    error: identity.error,
+                  })
+                : {}),
+            },
           },
           {
             label: "Cache",

@@ -56,7 +56,12 @@ pub(super) async fn key_providers_suite() {
       credential,
       namespace: None,
       kv_mount: None,
-      approle_mount: None,
+      auth_mount: None,
+      role: None,
+      federation_idp: None,
+      federation_protocol: None,
+      project_id: None,
+      jwt_path: None,
     }
   }
 
@@ -79,7 +84,12 @@ pub(super) async fn key_providers_suite() {
       certificate_key_path: None,
       namespace: None,
       kv_mount: None,
-      approle_mount: None,
+      auth_mount: None,
+      role: None,
+      federation_idp: None,
+      federation_protocol: None,
+      project_id: None,
+      jwt_path: None,
     }
   }
 
@@ -601,7 +611,12 @@ pub(super) async fn key_providers_suite() {
     certificate_key_path: None,
     namespace: None,
     kv_mount: None,
-    approle_mount: None,
+    auth_mount: None,
+    role: None,
+    federation_idp: None,
+    federation_protocol: None,
+    project_id: None,
+    jwt_path: None,
   };
   let refused =
     create_with_userinfo("https://token@vault.example.com")
@@ -680,7 +695,12 @@ async fn key_provider_clears_suite(
       certificate_key_path: None,
       namespace: None,
       kv_mount: None,
-      approle_mount: None,
+      auth_mount: None,
+      role: None,
+      federation_idp: None,
+      federation_protocol: None,
+      project_id: None,
+      jwt_path: None,
     }
   }
 
@@ -705,7 +725,12 @@ async fn key_provider_clears_suite(
       certificate_key_path: None,
       namespace: None,
       kv_mount: None,
-      approle_mount: None,
+      auth_mount: None,
+      role: None,
+      federation_idp: None,
+      federation_protocol: None,
+      project_id: None,
+      jwt_path: None,
     }
   }
 
@@ -862,7 +887,12 @@ async fn key_provider_clears_suite(
       credential: None,
       namespace: None,
       kv_mount: None,
-      approle_mount: None,
+      auth_mount: None,
+      role: None,
+      federation_idp: None,
+      federation_protocol: None,
+      project_id: None,
+      jwt_path: None,
     })
     .await
     .unwrap();
@@ -951,7 +981,12 @@ async fn key_provider_clears_suite(
       credential: Some(encrypted_data("vault-clear")),
       namespace: None,
       kv_mount: None,
-      approle_mount: None,
+      auth_mount: None,
+      role: None,
+      federation_idp: None,
+      federation_protocol: None,
+      project_id: None,
+      jwt_path: None,
     })
     .await
     .unwrap();
@@ -1020,7 +1055,12 @@ pub(super) async fn key_chain_suite() {
       credential: Some(encrypted_data(name)),
       namespace: None,
       kv_mount: None,
-      approle_mount: None,
+      auth_mount: None,
+      role: None,
+      federation_idp: None,
+      federation_protocol: None,
+      project_id: None,
+      jwt_path: None,
     })
     .await
     .unwrap()
@@ -1266,7 +1306,12 @@ pub(super) async fn key_chain_suite() {
     certificate_key_path: None,
     namespace: None,
     kv_mount: None,
-    approle_mount: None,
+    auth_mount: None,
+    role: None,
+    federation_idp: None,
+    federation_protocol: None,
+    project_id: None,
+    jwt_path: None,
   }
   .resolve(&args)
   .await
@@ -1364,7 +1409,12 @@ pub(super) async fn self_loading_suite() {
       credential: bootstrap.map(|_| encrypted_data(name)),
       namespace: None,
       kv_mount: None,
-      approle_mount: None,
+      auth_mount: None,
+      role: None,
+      federation_idp: None,
+      federation_protocol: None,
+      project_id: None,
+      jwt_path: None,
     })
     .await
     .unwrap()
@@ -1603,7 +1653,12 @@ pub(super) async fn key_provider_test_backoff_suite() {
       credential: None,
       namespace: None,
       kv_mount: None,
-      approle_mount: None,
+      auth_mount: None,
+      role: None,
+      federation_idp: None,
+      federation_protocol: None,
+      project_id: None,
+      jwt_path: None,
     })
     .await
     .unwrap();

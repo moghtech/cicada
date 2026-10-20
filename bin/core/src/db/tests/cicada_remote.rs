@@ -220,7 +220,12 @@ async fn cached_secret_provider(
     cache_ttl_secs,
     namespace: None,
     kv_mount: None,
-    approle_mount: None,
+    auth_mount: None,
+    role: None,
+    federation_idp: None,
+    federation_protocol: None,
+    project_id: None,
+    jwt_path: None,
   })
   .await
   .unwrap()
@@ -263,6 +268,7 @@ async fn filesystem_provider(
     token_path,
     encryption_key,
     credential,
+    jwt_path: None,
   })
   .await
   .unwrap()
@@ -576,7 +582,9 @@ pub(super) async fn cicada_remote_suite() {
           .headers()
           .get(VIA_HEADER)
           .and_then(|via| via.to_str().ok())
-          .map(|via| via.replace(crate::config::core_id(), &remote_id));
+          .map(|via| {
+            via.replace(crate::config::core_id(), &remote_id)
+          });
         if let Some(via) = via {
           req.headers_mut().insert(VIA_HEADER, via.parse().unwrap());
         }
@@ -996,7 +1004,12 @@ async fn remote_kms(
     credential: Some(credential),
     namespace: None,
     kv_mount: None,
-    approle_mount: None,
+    auth_mount: None,
+    role: None,
+    federation_idp: None,
+    federation_protocol: None,
+    project_id: None,
+    jwt_path: None,
   })
   .await
   .unwrap();
@@ -1995,6 +2008,7 @@ async fn remote_filesystems(
       token_path: None,
       encryption_key: None,
       credential: None,
+      jwt_path: None,
     },
   )
   .await

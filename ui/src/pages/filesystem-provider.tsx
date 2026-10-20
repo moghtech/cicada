@@ -1,6 +1,7 @@
 import { providerConnectionFields } from "@/components/provider-config";
 import {
   credentialFields,
+  identityFields,
   ProviderDetails,
   ProviderPageHeader,
   useProviderPage,
@@ -24,9 +25,10 @@ import {
   kindLabel,
   kindModule,
 } from "@/kinds/filesystem-provider";
-import { authModeOf, labelsFor } from "@/lib/kind-modules";
+import { credentialModeOf, labelsFor } from "@/lib/kind-modules";
 import { cicadaCredentialError, httpEndpointWarning } from "@/lib/cicada";
 import { keyedByParam } from "@/lib/keyed-page";
+import { planIdentity } from "@/lib/provider-save";
 
 /** Keyed by the provider id ([keyedByParam]): the config draft (a
  * typed credential included), the tested repository and its refs,
@@ -131,6 +133,7 @@ function FilesystemProviderPage() {
             }
             auth={!!kindModule(provider.kind).auth}
             credentialPaths={[provider.token_path]}
+            identity={provider.jwt_path}
             credentialNone={
               kindModule(provider.kind).credentialSources.includes("None")
                 ? "None (public repositories)"
@@ -188,23 +191,22 @@ function ProviderConfig({
   /** The auth mode (Cicada) is only known from an admin's
    * (unredacted) record. */
   isAdmin: boolean;
-  /** Only a super admin sets the token file path or a local path
-   * endpoint. */
+  /** Only a super admin sets the token file path, the workload
+   * identity token file path or a local path endpoint. */
   superAdmin: boolean;
   onSave: () => Promise<unknown>;
 }) {
   const module = kindModule(provider.kind);
   const auth = module.auth;
-  const storedMode = authModeOf(provider.credential_id);
+  const storedMode = credentialModeOf(provider.credential_id);
   const mode = update.auth_mode ?? storedMode;
-  // The credential inputs follow the draft auth mode (Cicada).
-  const labels = labelsFor(module, auth ? mode : undefined);
   // Git: no credential at all is valid (public repositories).
   const clearable = module.credentialSources.includes("None");
   const original: ProviderConfig = {
     ...provider,
     credential_id: provider.credential_id ?? "",
     token_path: provider.token_path ?? "",
+    jwt_path: provider.jwt_path ?? "",
     credential: "",
     clear_credential: false,
     resend_credential_files: false,
@@ -223,12 +225,26 @@ function ProviderConfig({
   // The credential inputs are exclusive: setting one greys the
   // others out.
   const clearing = !!update.clear_credential;
+  const inline = !!update.credential;
+  const files = !!update.token_path || (resend && !!provider.token_path);
+  const identity = planIdentity({
+    stored: provider.jwt_path,
+    draft: update.jwt_path,
+    credentialSent: inline || files || clearing,
+    resend,
+    superAdmin,
+  });
+  const identityEntered =
+    !!update.jwt_path?.trim() || (resend && !!provider.jwt_path);
+  // The credential inputs follow the draft auth mode (Cicada; neutral
+  // while on the workload identity).
+  const labels = labelsFor(module, auth ? mode : undefined, identity.on);
   // Cicada over plain http: allowed, but what travels unencrypted
-  // (per auth mode) is spelled out.
+  // (per auth mode, or with the identity token) is spelled out.
   const httpWarning = auth
     ? httpEndpointWarning(
         update.endpoint ?? provider.endpoint,
-        mode,
+        identity.on ? "Identity" : mode,
         "filesystem",
       )
     : null;
@@ -261,6 +277,7 @@ function ProviderConfig({
               httpWarning,
               auth,
               mode,
+              identity: identity.on,
               isAdmin,
             }),
           },
@@ -268,7 +285,7 @@ function ProviderConfig({
             label: "Credential",
             description: clearable
               ? "The https token is write-only: it is never returned by the API. Set a new one to store it encrypted on the database, point the provider at a token file on the Core host, or clear the credential for public repositories. Setting one clears the others."
-              : "The credential is write-only: it is never returned by the API. Set a new one to store it encrypted on the database, or point the provider at a file on the Core host. Setting one clears the other. A remote Core always needs one.",
+              : "The credential is write-only: it is never returned by the API. Set a new one to store it encrypted on the database, point the provider at a file on the Core host, or switch the provider to a workload identity (a token file the platform issues: nothing is stored). Setting one clears the others. A remote Core always needs one of them.",
             fields: {
               ...credentialFields<ProviderConfig>({
                 provider,
@@ -281,28 +298,35 @@ function ProviderConfig({
                   credential: auth ? labels.credential : module.credentialNoun,
                   storedFiles:
                     !provider.credential_set && !!provider.token_path,
+                  identity: !!provider.jwt_path,
                   resendDisabled:
                     disabled ||
                     clearing ||
-                    !!update.credential ||
-                    !!update.token_path,
+                    inline ||
+                    !!update.token_path ||
+                    !!update.jwt_path?.trim(),
                   hint: clearable
                     ? "Or clear the credential, if the repositories there are public."
                     : undefined,
                 },
                 key: {
                   shown: true,
-                  inline: !!update.credential,
-                  disabled:
-                    disabled || clearing || !!update.token_path || resend,
+                  inline,
+                  disabled: disabled || clearing || files || identityEntered,
                 },
                 credential: {
-                  disabled:
-                    disabled || clearing || !!update.token_path || resend,
+                  description: provider.jwt_path
+                    ? "Stored encrypted under the encryption key selected above, replacing the workload identity. Leave empty to keep the identity."
+                    : undefined,
+                  disabled: disabled || clearing || files || identityEntered,
                   error: credentialError,
                 },
                 tokenPathDisabled:
-                  clearing || !!update.credential || !superAdmin || resend,
+                  clearing ||
+                  inline ||
+                  identityEntered ||
+                  !superAdmin ||
+                  resend,
               }),
               clear_credential: {
                 label: "Clear Credential",
@@ -311,8 +335,18 @@ function ProviderConfig({
                 hidden:
                   !clearable ||
                   (!provider.credential_set && !provider.token_path),
-                disabled: !!update.credential || !!update.token_path || resend,
+                disabled: inline || !!update.token_path || resend,
               },
+              ...(module.identity
+                ? identityFields<ProviderConfig>({
+                    identity: module.identity,
+                    on: identity.on,
+                    stored: provider.jwt_path,
+                    superAdmin,
+                    disabled: disabled || inline || files || clearing,
+                    error: identity.error,
+                  })
+                : {}),
             },
           },
           {

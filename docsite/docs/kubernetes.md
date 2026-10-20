@@ -93,6 +93,52 @@ resource "cicada_onboarding_key" "periphery" {
 `sub` is `system:serviceaccount:<namespace>:<name>`. The namespace and the account name are also available as the nested claims `kubernetes.io.namespace` and `kubernetes.io.serviceaccount.name`, so one rule can match every service account of a namespace (see [rule matching](./setup/authentication.mdx#rule-matching)).
 :::
 
+## Core with a workload identity
+
+Core itself can log in to a provider with the pod's service account instead of holding a static credential. A projected token volume gives the pod a file containing the token, which the provider `jwt_path` points at. Vault accepts the token through its Kubernetes or JWT auth method, another Cicada Core through a [trusted issuer](./setup/authentication.mdx#trusted-issuers), and Keystone through its federated login. See [Credential storage](./encryption.md#credential-storage).
+
+```yaml title="Core deployment, excerpt"
+spec:
+  serviceAccountName: cicada-core
+  containers:
+    - name: core
+      volumeMounts:
+        - name: vault-token
+          mountPath: /var/run/secrets/tokens
+          readOnly: true
+  volumes:
+    - name: vault-token
+      projected:
+        sources:
+          - serviceAccountToken:
+              path: vault
+              audience: vault
+              expirationSeconds: 3600
+```
+
+```hcl title="main.tf"
+resource "cicada_secret_provider" "vault" {
+  name     = "vault"
+  kind     = "Vault"
+  endpoint = "https://vault.example.com"
+  # path to  the projected token
+  jwt_path = "/var/run/secrets/tokens/vault"
+  # the Vault role the login uses
+  role     = "cicada"
+
+  # auth/kubernetes is default, can also use auth/jwt
+  # auth_mount = "auth/kubernetes"
+}
+```
+
+On the Vault side a Kubernetes auth role binds the service account to a policy, for example:
+
+```sh
+vault write auth/kubernetes/role/cicada bound_service_account_names=cicada-core bound_service_account_namespaces=cicada audience=vault policies=cicada ttl=1h
+```
+
+A Cicada provider on another Core works the same way. The remote Core trusts _this_ cluster as an issuer, one of its rules matches `system:serviceaccount:cicada:cicada-core`, and the provider sets `jwt_path` instead of using a credential.
+
 ## Periphery writing Secrets and ConfigMaps
 
 One Periphery Deployment holds the websocket to Core and writes each mount into a Secret or ConfigMap. It does so through the cluster's API with its own service account. The pods consume these objects using `envFrom` and volumes, and a `rollout=` hook restarts them when the contents change.

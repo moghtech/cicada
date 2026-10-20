@@ -16,12 +16,13 @@ use crate::{
   api::write::{
     WriteArgs, ensure_host_path_allowed, in_request_order,
     provider_rules::{
-      CicadaCredentialPlan, canonical_cicada_credential,
-      endpoint_moved, ensure_barbican_connection,
-      ensure_cicada_connection, ensure_credential_reentered,
-      ensure_host_paths_allowed, move_credential_to,
-      rotate_credential_envelope, seal_provider_credential,
-      test_failed, validate_vault_settings, vault_setting,
+      CicadaCredentialPlan, Identity, IdentityLogin,
+      canonical_cicada_credential, endpoint_moved,
+      ensure_barbican_connection, ensure_cicada_connection,
+      ensure_credential_reentered, ensure_host_paths_allowed,
+      login_setting, move_credential_to, rotate_credential_envelope,
+      seal_provider_credential, test_failed, validate_identity,
+      validate_vault_settings, vault_setting,
     },
     restore_all_in_tx, trimmed,
   },
@@ -50,6 +51,7 @@ fn validate_kind_config(
   endpoint: &str,
   auth_endpoint: Option<&str>,
   credential_id: Option<&str>,
+  federated: bool,
 ) -> mogh_error::Result<()> {
   // auth_endpoint is Barbican's Keystone endpoint. Other kinds are
   // refused it, never silently store it: a client must not mistake
@@ -67,11 +69,41 @@ fn validate_kind_config(
     SecretProviderKind::Cicada => {
       ensure_cicada_connection(Some(endpoint), credential_id)
     }
-    SecretProviderKind::Barbican => {
-      ensure_barbican_connection(auth_endpoint, credential_id)
-    }
+    SecretProviderKind::Barbican => ensure_barbican_connection(
+      auth_endpoint,
+      credential_id,
+      federated,
+    ),
     _ => Ok(()),
   }
+}
+
+/// What the kind does with a workload identity token (`jwt_path`).
+fn identity_login(kind: SecretProviderKind) -> IdentityLogin {
+  match kind {
+    SecretProviderKind::Vault => IdentityLogin::Vault,
+    SecretProviderKind::Barbican => IdentityLogin::Barbican,
+    SecretProviderKind::Cicada => IdentityLogin::Cicada,
+  }
+}
+
+/// Whether an update field was sent as an empty (or whitespace
+/// only) string: the "clear it" of the fields documented so. An
+/// absent field leaves the stored value unchanged instead.
+fn blank(field: &Option<String>) -> bool {
+  field
+    .as_deref()
+    .is_some_and(|field| field.trim().is_empty())
+}
+
+/// An optional field's value after an update: cleared, replaced
+/// by the (trimmed) update, or else the stored value.
+fn merged<'a>(
+  clear: bool,
+  update: Option<&'a str>,
+  stored: Option<&'a str>,
+) -> Option<&'a str> {
+  if clear { None } else { update.or(stored) }
 }
 
 /// The endpoint re-entry rule ([ensure_credential_reentered]) for
@@ -93,7 +125,9 @@ fn ensure_repoint_allowed(
         auth_endpoint,
         stored.auth_endpoint.as_deref(),
       ),
-    stored.credential_set || stored.token_path.is_some(),
+    stored.credential_set
+      || stored.token_path.is_some()
+      || stored.jwt_path.is_some(),
     reentered,
   )
 }
@@ -110,10 +144,12 @@ impl Resolve<WriteArgs> for CreateSecretProvider {
       auth_endpoint = self.auth_endpoint,
       namespace = self.namespace,
       kv_mount = self.kv_mount,
-      approle_mount = self.approle_mount,
+      auth_mount = self.auth_mount,
       inline_credential = self.credential.is_some(),
       encryption_key = super::span::id(&self.encryption_key),
       token_path = self.token_path,
+      jwt_path = self.jwt_path,
+      role = self.role,
       cache_ttl_secs = self.cache_ttl_secs,
     )
   )]
@@ -132,21 +168,29 @@ impl Resolve<WriteArgs> for CreateSecretProvider {
     ensure_endpoint_no_userinfo(&endpoint)?;
     let credential = trimmed(self.credential);
     let token_path = trimmed(self.token_path);
-    // Before the probe below reads the file.
-    ensure_host_path_allowed(
-      client,
-      "token_path",
-      token_path.as_deref(),
-      None,
-    )?;
+    let jwt_path = trimmed(self.jwt_path);
+    let role = login_setting("role", self.role)?;
+    let federation_idp =
+      login_setting("federation_idp", self.federation_idp)?;
+    let federation_protocol =
+      login_setting("federation_protocol", self.federation_protocol)?;
+    let project_id = login_setting("project_id", self.project_id)?;
+    // Before the probe below reads the files.
+    for (field, path) in
+      [("token_path", &token_path), ("jwt_path", &jwt_path)]
+    {
+      ensure_host_path_allowed(client, field, path.as_deref(), None)?;
+    }
     match (&credential, &token_path) {
       (None, None) => {
-        return Err(
-          anyhow!(
-            "Secret provider requires a credential: 'credential' (stored encrypted on the database) or 'token_path' (credential file on the Core host)"
-          )
-          .status_code(StatusCode::BAD_REQUEST),
-        );
+        if jwt_path.is_none() {
+          return Err(
+            anyhow!(
+              "Secret provider requires a credential: 'credential' (stored encrypted on the database) or 'token_path' (credential file on the Core host), or a workload identity ('jwt_path')"
+            )
+            .status_code(StatusCode::BAD_REQUEST),
+          );
+        }
       }
       (Some(_), Some(_)) => {
         return Err(
@@ -174,18 +218,32 @@ impl Resolve<WriteArgs> for CreateSecretProvider {
       &endpoint,
       auth_endpoint.as_deref(),
       credential_id.as_deref(),
+      jwt_path.is_some(),
+    )?;
+    validate_identity(
+      self.kind.as_ref(),
+      identity_login(self.kind),
+      Identity {
+        jwt_path: jwt_path.as_deref(),
+        role: role.as_deref(),
+        federation_idp: federation_idp.as_deref(),
+        federation_protocol: federation_protocol.as_deref(),
+        project_id: project_id.as_deref(),
+      },
+      credential_id.as_deref(),
+      credential.is_some() || token_path.is_some(),
     )?;
     validate_vault_settings(
       matches!(self.kind, SecretProviderKind::Vault),
       [
         ("namespace", self.namespace.as_deref()),
         ("kv_mount", self.kv_mount.as_deref()),
-        ("approle_mount", self.approle_mount.as_deref()),
+        ("auth_mount", self.auth_mount.as_deref()),
       ],
     )?;
     let namespace = vault_setting(self.namespace);
     let kv_mount = vault_setting(self.kv_mount);
-    let approle_mount = vault_setting(self.approle_mount);
+    let auth_mount = vault_setting(self.auth_mount);
     // A Cicada credential is parsed for its auth mode before
     // anything reaches the remote, and stored canonical.
     let credential = match credential {
@@ -227,10 +285,15 @@ impl Resolve<WriteArgs> for CreateSecretProvider {
       credential_id: credential_id.clone(),
       namespace: namespace.clone(),
       kv_mount: kv_mount.clone(),
-      approle_mount: approle_mount.clone(),
+      auth_mount: auth_mount.clone(),
+      role: role.clone(),
       credential_set: false,
       encryption_key: None,
       token_path: token_path.clone(),
+      federation_idp: federation_idp.clone(),
+      federation_protocol: federation_protocol.clone(),
+      project_id: project_id.clone(),
+      jwt_path: jwt_path.clone(),
       cache_ttl_secs,
       archived: None,
       created_at: Default::default(),
@@ -274,8 +337,13 @@ impl Resolve<WriteArgs> for CreateSecretProvider {
         credential_id,
         namespace,
         kv_mount,
-        approle_mount,
+        auth_mount,
+        role,
+        federation_idp,
+        federation_protocol,
+        project_id,
         token_path,
+        jwt_path,
         encryption_key,
         credential,
         cache_ttl_secs: cache_ttl_secs_db,
@@ -299,10 +367,12 @@ impl Resolve<WriteArgs> for UpdateSecretProvider {
       auth_endpoint = self.auth_endpoint,
       namespace = self.namespace,
       kv_mount = self.kv_mount,
-      approle_mount = self.approle_mount,
+      auth_mount = self.auth_mount,
       credential_updated = self.credential.is_some(),
       encryption_key = super::span::id(&self.encryption_key),
       token_path = self.token_path,
+      jwt_path = self.jwt_path,
+      role = self.role,
       cache_ttl_secs = self.cache_ttl_secs,
     )
   )]
@@ -311,6 +381,25 @@ impl Resolve<WriteArgs> for UpdateSecretProvider {
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
+    // The login settings: trimmed in place ("" stays a clear), and
+    // validated like at create.
+    for field in [
+      &mut self.role,
+      &mut self.federation_idp,
+      &mut self.federation_protocol,
+      &mut self.project_id,
+    ] {
+      *field = field.as_deref().map(|value| value.trim().to_string());
+    }
+    let role = login_setting("role", self.role.clone())?;
+    let federation_idp =
+      login_setting("federation_idp", self.federation_idp.clone())?;
+    let federation_protocol = login_setting(
+      "federation_protocol",
+      self.federation_protocol.clone(),
+    )?;
+    let project_id =
+      login_setting("project_id", self.project_id.clone())?;
     let provider =
       query::secret_provider::get_secret_provider(&self.id.0).await?;
     self.name = self
@@ -339,7 +428,7 @@ impl Resolve<WriteArgs> for UpdateSecretProvider {
       [
         ("namespace", self.namespace.as_deref()),
         ("kv_mount", self.kv_mount.as_deref()),
-        ("approle_mount", self.approle_mount.as_deref()),
+        ("auth_mount", self.auth_mount.as_deref()),
       ],
     )?;
     let credential = trimmed(self.credential.take());
@@ -360,13 +449,31 @@ impl Resolve<WriteArgs> for UpdateSecretProvider {
       .is_some_and(|id| id.trim().is_empty());
     self.credential_id = trimmed(self.credential_id);
     self.token_path = trimmed(self.token_path);
+    let clear_jwt_path = blank(&self.jwt_path);
+    self.jwt_path = trimmed(self.jwt_path);
+    let jwt_field = self.jwt_path.is_some();
+    // Setting the workload identity replaces the stored credential,
+    // its id included (the AppRole role id, the application
+    // credential id, the remote api key): a request leaving
+    // `credential_id` alone clears it.
+    let clear_credential_id = clear_credential_id
+      || (jwt_field
+        && self.credential_id.is_none()
+        && provider.credential_id.is_some());
     ensure_host_paths_allowed(
       client,
-      &[(
-        "token_path",
-        self.token_path.as_deref(),
-        provider.token_path.as_deref(),
-      )],
+      &[
+        (
+          "token_path",
+          self.token_path.as_deref(),
+          provider.token_path.as_deref(),
+        ),
+        (
+          "jwt_path",
+          self.jwt_path.as_deref(),
+          provider.jwt_path.as_deref(),
+        ),
+      ],
     )?;
     if credential.is_some() && self.token_path.is_some() {
       return Err(
@@ -374,10 +481,24 @@ impl Resolve<WriteArgs> for UpdateSecretProvider {
           .status_code(StatusCode::BAD_REQUEST),
       );
     }
-    // A plain admin's `token_path` can only be the stored one (the
-    // host path gate above): that does not enter the credential.
+    if jwt_field
+      && (credential.is_some() || self.token_path.is_some())
+    {
+      return Err(
+        anyhow!(
+          "'jwt_path' cannot be combined with 'credential' / \
+          'token_path': a provider authenticates with its workload \
+          identity or with a credential"
+        )
+        .status_code(StatusCode::BAD_REQUEST),
+      );
+    }
+    // A plain admin's `token_path` / `jwt_path` can only be the
+    // stored one (the host path gate above): that does not enter
+    // the credential.
     let reentered = credential.is_some()
-      || (client.is_super_admin_user() && self.token_path.is_some());
+      || (client.is_super_admin_user()
+        && (self.token_path.is_some() || jwt_field));
     ensure_repoint_allowed(
       &provider,
       self.endpoint.as_deref(),
@@ -397,6 +518,33 @@ impl Resolve<WriteArgs> for UpdateSecretProvider {
     // Validate the merged config, so the update cannot blank
     // fields into a combination create would reject (clearing the
     // credential id on Barbican, which requires one, fails here).
+    // The workload identity after the update: set by the request,
+    // or the stored one unless cleared or replaced by a credential.
+    let jwt_path = if jwt_field {
+      self.jwt_path.as_deref()
+    } else if clear_jwt_path
+      || credential.is_some()
+      || self.token_path.is_some()
+    {
+      None
+    } else {
+      provider.jwt_path.as_deref()
+    };
+    // Leaving the workload identity clears its companions the
+    // request leaves alone: they would otherwise stay behind and
+    // refuse the update as companions without `jwt_path`.
+    if provider.jwt_path.is_some() && jwt_path.is_none() {
+      for field in [
+        &mut self.role,
+        &mut self.federation_idp,
+        &mut self.federation_protocol,
+        &mut self.project_id,
+      ] {
+        if field.is_none() {
+          *field = Some(String::new());
+        }
+      }
+    }
     validate_kind_config(
       provider.kind,
       self.endpoint.as_deref().unwrap_or(&provider.endpoint),
@@ -405,7 +553,57 @@ impl Resolve<WriteArgs> for UpdateSecretProvider {
         .as_deref()
         .or(provider.auth_endpoint.as_deref()),
       plan.merged_id(),
+      jwt_path.is_some(),
     )?;
+    // Whether a credential is held after the update: a new one, or
+    // the stored one not replaced by the workload identity.
+    let holds_credential = credential.is_some()
+      || self.token_path.is_some()
+      || (!jwt_field
+        && (provider.credential_set
+          || provider.token_path.is_some()));
+    validate_identity(
+      provider.kind.as_ref(),
+      identity_login(provider.kind),
+      Identity {
+        jwt_path,
+        role: merged(
+          blank(&self.role),
+          role.as_deref(),
+          provider.role.as_deref(),
+        ),
+        federation_idp: merged(
+          blank(&self.federation_idp),
+          federation_idp.as_deref(),
+          provider.federation_idp.as_deref(),
+        ),
+        federation_protocol: merged(
+          blank(&self.federation_protocol),
+          federation_protocol.as_deref(),
+          provider.federation_protocol.as_deref(),
+        ),
+        project_id: merged(
+          blank(&self.project_id),
+          project_id.as_deref(),
+          provider.project_id.as_deref(),
+        ),
+      },
+      plan.merged_id(),
+      holds_credential,
+    )?;
+    if clear_jwt_path
+      && provider.jwt_path.is_some()
+      && !holds_credential
+    {
+      return Err(
+        anyhow!(
+          "Clearing 'jwt_path' leaves the secret provider without a \
+          credential: send 'credential' or 'token_path' in the same \
+          request"
+        )
+        .status_code(StatusCode::BAD_REQUEST),
+      );
+    }
     let credential = credential
       .map(|credential| plan.stored_credential(credential))
       .transpose()?;
@@ -428,19 +626,23 @@ impl Resolve<WriteArgs> for UpdateSecretProvider {
         plan.merged_id(),
         "secret values",
       );
-      // A re-sent token file replaces the stored inline credential.
+      // A re-sent token file (or workload identity) replaces the
+      // stored inline credential.
       let credential_set = credential.is_none()
         && self.token_path.is_none()
+        && !jwt_field
         && provider.credential_set;
       let candidate = SecretProviderRecord {
         id: SecretProviderId(String::new()),
         endpoint,
         credential_id: plan.merged_id().map(str::to_string),
         credential_set,
-        token_path: self
-          .token_path
-          .clone()
-          .or(provider.token_path.clone()),
+        token_path: if jwt_field {
+          None
+        } else {
+          self.token_path.clone().or(provider.token_path.clone())
+        },
+        jwt_path: jwt_path.map(str::to_string),
         ..provider.clone()
       };
       // Inline, or the (new) token file the candidate names.
@@ -464,28 +666,40 @@ impl Resolve<WriteArgs> for UpdateSecretProvider {
         .await?;
         UpdateCredential::Inline(encryption_key, encrypted)
       }
+      None if jwt_field => UpdateCredential::Jwt,
       None if self.token_path.is_some() => UpdateCredential::File,
       None => UpdateCredential::Keep,
     };
-    let (endpoint, auth_endpoint, token_path) = (
+    let (endpoint, auth_endpoint, token_path, jwt_path) = (
       self.endpoint.clone(),
       self.auth_endpoint.clone(),
       self.token_path.clone(),
+      self.jwt_path.clone(),
     );
     let updated = query::secret_provider::update_secret_provider(
       self,
       credential,
-      clear_credential_id,
+      query::secret_provider::ClearFields {
+        credential_id: clear_credential_id,
+        jwt_path: clear_jwt_path,
+      },
       // Decisive: the gates comparing with the stored values, again
       // on the locked row.
       |stored| {
         ensure_host_paths_allowed(
           client,
-          &[(
-            "token_path",
-            token_path.as_deref(),
-            stored.token_path.as_deref(),
-          )],
+          &[
+            (
+              "token_path",
+              token_path.as_deref(),
+              stored.token_path.as_deref(),
+            ),
+            (
+              "jwt_path",
+              jwt_path.as_deref(),
+              stored.jwt_path.as_deref(),
+            ),
+          ],
         )?;
         ensure_repoint_allowed(
           stored,

@@ -812,6 +812,7 @@ pub(super) async fn resolver_guards_suite() {
       token_path: None,
       encryption_key: None,
       credential: None,
+      jwt_path: None,
     },
   )
   .await

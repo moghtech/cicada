@@ -567,7 +567,8 @@ pub(super) async fn workload_identity_suite() {
 
   // The startup prune only takes users whose rule is on no issuer
   // in effect: listed as live, the orphan's rule keeps its user.
-  let static_rule = (String::from("wlStaticCi000001"), odd.id.clone());
+  let static_rule =
+    (String::from("wlStaticCi000001"), odd.id.clone());
   assert!(
     prune_workload_users(std::slice::from_ref(&static_rule))
       .await

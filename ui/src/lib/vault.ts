@@ -2,7 +2,7 @@
  * Core's rules for what of a Vault / OpenBao provider reaches a Vault
  * url: a KV location (a secret mapping's `path`, an External key's
  * location) and the provider's own settings (`namespace`, `kv_mount`,
- * `approle_mount`, decision D18). Checked here as Core checks them,
+ * `auth_mount`, decision D18). Checked here as Core checks them,
  * with its words, so a draft Core would refuse (400) survives to be
  * fixed.
  */
@@ -31,12 +31,14 @@ export function validVaultPath(name: string): boolean {
 /** A Vault provider's own settings, by request field: where it works
  * (`namespace`, sent as `X-Vault-Namespace`), where the KV v2 engine
  * is mounted (`kv_mount`, for a nested mount: every KV path on the
- * provider is then the location under it) and where the AppRole auth
- * method is (`approle_mount`, `auth/` included). */
+ * provider is then the location under it) and where the auth method
+ * of its login is mounted (`auth_mount`, `auth/` included: the
+ * AppRole login with a role id, or the JWT login of a workload
+ * identity). */
 export const VAULT_SETTING_FIELDS = [
   "namespace",
   "kv_mount",
-  "approle_mount",
+  "auth_mount",
 ] as const;
 
 export type VaultSettingField = (typeof VAULT_SETTING_FIELDS)[number];
@@ -48,7 +50,8 @@ export type VaultSettingField = (typeof VAULT_SETTING_FIELDS)[number];
  * without surrounding slashes or whitespace (refused, never trimmed,
  * so a value reads back as configured) whose segments are plain (see
  * [validVaultPath]); the namespace, sent as a header, in ASCII; the
- * AppRole mount, an auth method's, under `auth/`.
+ * auth mount (of the AppRole or JWT login), an auth method's, under
+ * `auth/`.
  */
 export function vaultSettingError(
   field: VaultSettingField,
@@ -65,7 +68,7 @@ export function vaultSettingError(
   if (field === "namespace" && /[^\u0000-\u007f]/.test(value)) {
     return refused("it is sent as a header, in printable ASCII");
   }
-  if (field === "approle_mount" && !value.startsWith("auth/")) {
+  if (field === "auth_mount" && !value.startsWith("auth/")) {
     return refused(
       "an auth method is mounted under 'auth/', eg. 'auth/approle'",
     );
@@ -97,7 +100,7 @@ export function vaultSettings(
   return {
     namespace: (vault && values.namespace) || undefined,
     kv_mount: (vault && values.kv_mount) || undefined,
-    approle_mount: (vault && values.approle_mount) || undefined,
+    auth_mount: (vault && values.auth_mount) || undefined,
   };
 }
 
@@ -115,6 +118,6 @@ export function vaultSettingErrors(
   return {
     namespace: error("namespace"),
     kv_mount: error("kv_mount"),
-    approle_mount: error("approle_mount"),
+    auth_mount: error("auth_mount"),
   };
 }

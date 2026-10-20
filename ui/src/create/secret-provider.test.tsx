@@ -7,6 +7,7 @@ import CreateSecretProvider from "./secret-provider";
 const mocks = vi.hoisted(() => ({
   read: vi.fn<(type: string, params: unknown) => Promise<unknown>>(),
   write: vi.fn<(type: string, params: unknown) => Promise<unknown>>(),
+  superAdmin: { value: false },
 }));
 
 vi.mock("mogh_auth_client", async (importOriginal) => ({
@@ -24,7 +25,11 @@ vi.mock("cicada_client", async (importOriginal) => {
     CicadaClient: () => ({
       read: mocks.read,
       write: mocks.write,
-      getUser: async () => ({ id: "admin", admin: true, super_admin: false }),
+      getUser: async () => ({
+        id: "admin",
+        admin: true,
+        super_admin: mocks.superAdmin.value,
+      }),
     }),
   };
 });
@@ -50,6 +55,7 @@ function storageWrites() {
 beforeAll(installDomShims);
 afterEach(() => {
   vi.clearAllMocks();
+  mocks.superAdmin.value = false;
   window.localStorage.clear();
 });
 
@@ -74,7 +80,16 @@ async function openForm(draft: object) {
   mocks.write.mockResolvedValue({});
   renderApp(<CreateSecretProvider />);
   fireEvent.click(screen.getByRole("button", { name: "Create Provider" }));
-  await screen.findAllByText(/Only a super admin/);
+  // The credential source's description names the rule until the
+  // user is known to be a super admin.
+  if (mocks.superAdmin.value) {
+    await screen.findByLabelText(/^Name/);
+    await waitFor(() =>
+      expect(screen.queryByText(/Only a super admin/)).not.toBeInTheDocument(),
+    );
+  } else {
+    await screen.findAllByText(/Only a super admin/);
+  }
 }
 
 /** A select's input, by the value it shows (its hidden input holds
@@ -377,7 +392,7 @@ describe("CreateSecretProvider Vault settings", () => {
     fireEvent.change(screen.getByLabelText(/^KV Mount/), {
       target: { value: "teams/a" },
     });
-    fireEvent.change(screen.getByLabelText(/^AppRole Mount/), {
+    fireEvent.change(screen.getByLabelText(/^Auth Mount/), {
       target: { value: "auth/team-approle" },
     });
     await waitFor(() => expect(submit()).toBeEnabled());
@@ -389,7 +404,7 @@ describe("CreateSecretProvider Vault settings", () => {
           kind: "Vault",
           namespace: "admin/team-a",
           kv_mount: "teams/a",
-          approle_mount: "auth/team-approle",
+          auth_mount: "auth/team-approle",
         }),
       ),
     );
@@ -404,7 +419,7 @@ describe("CreateSecretProvider Vault settings", () => {
     expect(sent).toMatchObject({
       namespace: undefined,
       kv_mount: undefined,
-      approle_mount: undefined,
+      auth_mount: undefined,
     });
   });
 
@@ -418,12 +433,12 @@ describe("CreateSecretProvider Vault settings", () => {
         "Invalid Vault 'kv_mount': write it without surrounding slashes or whitespace",
       ),
     ).toBeVisible();
-    fireEvent.change(screen.getByLabelText(/^AppRole Mount/), {
+    fireEvent.change(screen.getByLabelText(/^Auth Mount/), {
       target: { value: "approle" },
     });
     expect(
       await screen.findByText(
-        "Invalid Vault 'approle_mount': an auth method is mounted under 'auth/', eg. 'auth/approle'",
+        "Invalid Vault 'auth_mount': an auth method is mounted under 'auth/', eg. 'auth/approle'",
       ),
     ).toBeVisible();
     expect(submit()).toBeDisabled();
@@ -440,7 +455,7 @@ describe("CreateSecretProvider Vault settings", () => {
       credential_id: "app-cred",
       namespace: "admin",
       kv_mount: "teams/a",
-      approle_mount: "auth/team-approle",
+      auth_mount: "auth/team-approle",
     });
     expect(screen.queryByLabelText(/^Vault Namespace/)).not.toBeInTheDocument();
     fireEvent.change(screen.getByLabelText(/^Application Credential Secret/), {
@@ -454,7 +469,7 @@ describe("CreateSecretProvider Vault settings", () => {
       kind: "Barbican",
       namespace: undefined,
       kv_mount: undefined,
-      approle_mount: undefined,
+      auth_mount: undefined,
     });
   });
 
@@ -467,6 +482,146 @@ describe("CreateSecretProvider Vault settings", () => {
       expect(
         JSON.parse(window.localStorage.getItem(DRAFT_KEY) ?? "{}"),
       ).toMatchObject({ kv_mount: "teams/a" }),
+    );
+  });
+});
+
+describe("CreateSecretProvider workload identity", () => {
+  it("sends a super admin's Vault identity: the token file path and role, no credential", async () => {
+    mocks.superAdmin.value = true;
+    await openForm({
+      kind: "Vault",
+      endpoint: "https://vault.test",
+      // Left over from a credential draft: never sent with an
+      // identity.
+      credential_id: "role-id",
+      credential: "hvs.token",
+      encryption_key: "enckey_1",
+      token_path: "/run/token",
+    });
+    await pick("Encrypted on Database", "Workload Identity");
+    // No AppRole role id, no credential, no key: the identity's
+    // inputs instead, with the auth mount.
+    await waitFor(() =>
+      expect(
+        screen.queryByLabelText(/^AppRole Role ID/),
+      ).not.toBeInTheDocument(),
+    );
+    expect(
+      screen.queryByLabelText(/^Token \/ Secret ID/),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByText("Credential Encryption Key"),
+    ).not.toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText(/^Auth Mount/), {
+      target: { value: "auth/kubernetes-prod" },
+    });
+    fireEvent.change(
+      screen.getByLabelText(/^Workload Identity Token File Path/),
+      { target: { value: "/var/run/secrets/tokens/cicada" } },
+    );
+    // The role is required.
+    expect(submit()).toBeDisabled();
+    fireEvent.change(screen.getByLabelText(/^Role/), {
+      target: { value: "cicada" },
+    });
+    await waitFor(() => expect(submit()).toBeEnabled());
+    fireEvent.click(submit());
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith(
+        "CreateSecretProvider",
+        expect.objectContaining({
+          kind: "Vault",
+          endpoint: "https://vault.test",
+          auth_mount: "auth/kubernetes-prod",
+          credential_id: undefined,
+          credential: undefined,
+          encryption_key: undefined,
+          token_path: undefined,
+          jwt_path: "/var/run/secrets/tokens/cicada",
+          role: "cicada",
+          federation_idp: undefined,
+          federation_protocol: undefined,
+          project_id: undefined,
+        }),
+      ),
+    );
+  });
+
+  it("hides the Cicada auth and api key, warning of http with the identity token", async () => {
+    mocks.superAdmin.value = true;
+    await openForm({
+      kind: "Cicada",
+      auth_mode: "ApiKey",
+      endpoint: "http://cicada.test",
+      credential_id: "K_a_K",
+      credential_source: "Identity",
+      jwt_path: "/var/run/secrets/tokens/cicada",
+    });
+    expect(screen.queryByLabelText(/^API Key/)).not.toBeInTheDocument();
+    expect(screen.queryByDisplayValue("API Key")).not.toBeInTheDocument();
+    expect(
+      screen.getByText(
+        /the workload identity token, the API tokens and the secret values travel unencrypted/,
+      ),
+    ).toBeVisible();
+    await waitFor(() => expect(submit()).toBeEnabled());
+    fireEvent.click(submit());
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith(
+        "CreateSecretProvider",
+        expect.objectContaining({
+          kind: "Cicada",
+          credential_id: undefined,
+          credential: undefined,
+          jwt_path: "/var/run/secrets/tokens/cicada",
+        }),
+      ),
+    );
+  });
+
+  it("is a super admin's: a plain admin's restored identity draft cannot be submitted", async () => {
+    await openForm({
+      kind: "Cicada",
+      endpoint: "https://cicada.test",
+      credential_source: "Identity",
+      jwt_path: "/etc/cicada/core.config.toml",
+    });
+    expect(
+      screen.queryByLabelText(/Workload Identity Token File Path/),
+    ).not.toBeInTheDocument();
+    expect(submit()).toBeDisabled();
+    fireEvent.click(select("Workload Identity (super admin only)"));
+    expect(
+      await screen.findByRole("option", {
+        name: "Workload Identity (super admin only)",
+      }),
+    ).toHaveAttribute("data-combobox-disabled", "true");
+  });
+
+  it("keeps the identity's path and companions in the draft", async () => {
+    mocks.superAdmin.value = true;
+    await openForm({
+      kind: "Barbican",
+      endpoint: "https://keymanager.test",
+      auth_endpoint: "https://keystone.test",
+      credential_source: "Identity",
+    });
+    fireEvent.change(
+      screen.getByLabelText(/^Workload Identity Token File Path/),
+      { target: { value: "/var/run/secrets/tokens/cicada" } },
+    );
+    fireEvent.change(screen.getByLabelText(/^Project ID/), {
+      target: { value: "project-1" },
+    });
+    await waitFor(() =>
+      expect(
+        JSON.parse(window.localStorage.getItem(DRAFT_KEY) ?? "{}"),
+      ).toMatchObject({
+        credential_source: "Identity",
+        jwt_path: "/var/run/secrets/tokens/cicada",
+        project_id: "project-1",
+      }),
     );
   });
 });

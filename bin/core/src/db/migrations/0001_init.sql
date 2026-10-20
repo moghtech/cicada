@@ -144,6 +144,8 @@ CREATE TABLE key_providers (
     ('OvhKms', 'Barbican', 'Vault', 'Cicada')),
   endpoint        TEXT NOT NULL,
   -- Barbican: the Keystone identity endpoint.
+  -- OvhKms: the OAuth2 token endpoint a service account logs in at
+  -- (with credential_id; NULL: https://www.ovh.com/auth/oauth2/token).
   auth_endpoint   TEXT,
   -- OvhKms: the KMS (okms) domain id (UUID), part of the API path.
   -- Fixed at creation: the wrapped blobs are bound to the domain.
@@ -151,26 +153,57 @@ CREATE TABLE key_providers (
   -- Barbican: the Keystone application credential id (UUID).
   -- Vault: the AppRole role id (optional; the credential then
   -- holds the secret id).
+  -- OvhKms: the OAuth2 client id of a service account (optional;
+  -- the credential then holds the client secret, exchanged for
+  -- short-lived access tokens at auth_endpoint).
   -- Cicada: the remote api key (K_.._K; the credential then holds
   -- its secret S_.._S). NULL = the credential is the private key of
-  -- a signing key of the remote user.
+  -- a signing key of the remote user, or (jwt_path) a workload
+  -- identity token exchanged at the remote.
   credential_id   TEXT,
   -- Vault: the namespace (sent as X-Vault-Namespace with every
-  -- request, the AppRole login included), the path the KV v2
-  -- engine is mounted at (NULL: the first segment of a key's
-  -- path names the mount) and the AppRole auth mount, auth/
-  -- included (NULL: auth/approle). Written without surrounding
-  -- slashes or whitespace, as the write api takes them.
+  -- request, the login included), the path the KV v2 engine is
+  -- mounted at (NULL: the first segment of a key's path names the
+  -- mount) and the auth method's mount, auth/ included, of the
+  -- AppRole login (credential_id; NULL: auth/approle) or the JWT
+  -- login (jwt_path; NULL: auth/kubernetes). Written without
+  -- surrounding slashes or whitespace, as the write api takes them.
   namespace       TEXT,
   kv_mount        TEXT,
-  approle_mount   TEXT,
+  auth_mount      TEXT,
+  -- Vault: the role of the JWT login (with jwt_path).
+  role            TEXT,
   CONSTRAINT key_providers_vault_settings CHECK (
     (kind = 'Vault' OR (
-      namespace IS NULL AND kv_mount IS NULL AND approle_mount IS NULL
+      namespace IS NULL AND kv_mount IS NULL AND auth_mount IS NULL
+      AND role IS NULL
     ))
     AND namespace ~ '^[^/[:space:]](.*[^/[:space:]])?$'
     AND kv_mount ~ '^[^/[:space:]](.*[^/[:space:]])?$'
-    AND approle_mount ~ '^auth/[^/[:space:]](.*[^/[:space:]])?$'
+    AND auth_mount ~ '^auth/[^/[:space:]](.*[^/[:space:]])?$'
+  ),
+  -- Barbican: Keystone's federated login (with jwt_path): the
+  -- identity provider and protocol ids the token is presented
+  -- under, and the project the Keystone token is scoped to.
+  federation_idp       TEXT,
+  federation_protocol  TEXT,
+  project_id           TEXT,
+  CONSTRAINT key_providers_barbican_federation CHECK (
+    kind = 'Barbican' OR (
+      federation_idp IS NULL AND federation_protocol IS NULL
+      AND project_id IS NULL
+    )
+  ),
+  -- The workload identity token file on the Core host: a JWT the
+  -- platform issues and rotates (a projected Kubernetes service
+  -- account token, a SPIFFE JWT-SVID). Vault logs in with it at
+  -- auth_mount as role, a Cicada provider exchanges it at the
+  -- remote Core's /auth/token, Barbican presents it to Keystone's
+  -- federated login. Nothing is stored and no credential file is
+  -- read: exclusive with the credential (below).
+  jwt_path             TEXT,
+  CONSTRAINT key_providers_jwt_kind CHECK (
+    jwt_path IS NULL OR kind IN ('Vault', 'Cicada', 'Barbican')
   ),
   -- Credential files on the Core host: the bearer token / AppRole
   -- secret id / application credential secret / Cicada api secret
@@ -214,6 +247,14 @@ CREATE TABLE key_providers (
       AND credential_data IS NOT NULL
       AND credential_data_nonce IS NOT NULL
       AND encryption_key IS NOT NULL
+    )
+  ),
+  -- A workload identity holds no credential: one source or the
+  -- other (enforced by the write api, kept honest here).
+  CONSTRAINT key_providers_jwt_exclusive CHECK (
+    jwt_path IS NULL OR (
+      credential_data IS NULL AND token_path IS NULL
+      AND certificate_path IS NULL AND certificate_key_path IS NULL
     )
   ),
   -- Archive-before-delete. A provider can only be archived while
@@ -814,6 +855,11 @@ CREATE TABLE filesystem_providers (
   credential_id       TEXT,
   CONSTRAINT filesystem_providers_credential_id_kind
     CHECK (credential_id IS NULL OR kind = 'Cicada'),
+  -- Cicada: the workload identity token file, exchanged at the
+  -- remote Core's /auth/token (see key_providers.jwt_path).
+  jwt_path            TEXT,
+  CONSTRAINT filesystem_providers_jwt_kind
+    CHECK (jwt_path IS NULL OR kind = 'Cicada'),
   -- Seconds between automatic syncs. 0 = manual Refresh only. At
   -- most 100 years, keeping the poller's interval arithmetic in range.
   poll_interval_secs  BIGINT NOT NULL DEFAULT 300
@@ -852,6 +898,10 @@ CREATE TABLE filesystem_providers (
     kind <> 'Cicada'
     OR credential_data IS NOT NULL
     OR token_path IS NOT NULL
+    OR jwt_path IS NOT NULL
+  ),
+  CONSTRAINT filesystem_providers_jwt_exclusive CHECK (
+    jwt_path IS NULL OR (credential_data IS NULL AND token_path IS NULL)
   ),
   -- When the provider's automatic sync last ran (schedules the
   -- next one). Per-repo outcomes land on the filesystems.
@@ -1407,25 +1457,44 @@ CREATE TABLE secret_providers (
   -- holds the secret id, else it is a token).
   -- Cicada: the remote api key (K_.._K; the credential then holds
   -- its secret S_.._S). NULL = the credential is the private key of
-  -- a signing key of the remote user.
+  -- a signing key of the remote user, or (jwt_path) a workload
+  -- identity token exchanged at the remote.
   credential_id   TEXT,
   -- Vault: the namespace (sent as X-Vault-Namespace with every
-  -- request, the AppRole login included), the path the KV v2
-  -- engine is mounted at (NULL: the first segment of a mapping's
-  -- path names the mount) and the AppRole auth mount, auth/
-  -- included (NULL: auth/approle). Written without surrounding
-  -- slashes or whitespace, as the write api takes them.
+  -- request, the login included), the path the KV v2 engine is
+  -- mounted at (NULL: the first segment of a mapping's path names
+  -- the mount) and the auth method's mount, auth/ included, of the
+  -- AppRole login (credential_id; NULL: auth/approle) or the JWT
+  -- login (jwt_path; NULL: auth/kubernetes). Written without
+  -- surrounding slashes or whitespace, as the write api takes them.
   namespace       TEXT,
   kv_mount        TEXT,
-  approle_mount   TEXT,
+  auth_mount      TEXT,
+  -- Vault: the role of the JWT login (with jwt_path).
+  role            TEXT,
   CONSTRAINT secret_providers_vault_settings CHECK (
     (kind = 'Vault' OR (
-      namespace IS NULL AND kv_mount IS NULL AND approle_mount IS NULL
+      namespace IS NULL AND kv_mount IS NULL AND auth_mount IS NULL
+      AND role IS NULL
     ))
     AND namespace ~ '^[^/[:space:]](.*[^/[:space:]])?$'
     AND kv_mount ~ '^[^/[:space:]](.*[^/[:space:]])?$'
-    AND approle_mount ~ '^auth/[^/[:space:]](.*[^/[:space:]])?$'
+    AND auth_mount ~ '^auth/[^/[:space:]](.*[^/[:space:]])?$'
   ),
+  -- Barbican: Keystone's federated login (with jwt_path), see
+  -- key_providers.
+  federation_idp       TEXT,
+  federation_protocol  TEXT,
+  project_id           TEXT,
+  CONSTRAINT secret_providers_barbican_federation CHECK (
+    kind = 'Barbican' OR (
+      federation_idp IS NULL AND federation_protocol IS NULL
+      AND project_id IS NULL
+    )
+  ),
+  -- The workload identity token file, see key_providers: every
+  -- kind takes one.
+  jwt_path             TEXT,
   -- The credential (Vault token / AppRole secret id, Barbican
   -- application credential secret, Cicada api secret / signing
   -- key) is stored one of two ways:
@@ -1453,6 +1522,9 @@ CREATE TABLE secret_providers (
       AND credential_data_nonce IS NOT NULL
       AND encryption_key IS NOT NULL
     )
+  ),
+  CONSTRAINT secret_providers_jwt_exclusive CHECK (
+    jwt_path IS NULL OR (credential_data IS NULL AND token_path IS NULL)
   ),
   -- How long fetched values are served from the Core memory cache
   -- before being fetched again, in seconds.

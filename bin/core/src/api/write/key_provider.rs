@@ -20,11 +20,12 @@ use crate::{
     encryption_key::super_admin_for,
     ensure_host_path_allowed, in_request_order,
     provider_rules::{
-      CicadaCredentialPlan, canonical_cicada_credential,
-      endpoint_moved, ensure_barbican_connection,
-      ensure_cicada_connection, ensure_credential_reentered,
-      ensure_host_paths_allowed, rotate_credential_envelope,
-      test_failed, validate_vault_settings, vault_setting,
+      CicadaCredentialPlan, Identity, IdentityLogin,
+      canonical_cicada_credential, endpoint_moved,
+      ensure_barbican_connection, ensure_cicada_connection,
+      ensure_credential_reentered, ensure_host_paths_allowed,
+      login_setting, rotate_credential_envelope, test_failed,
+      validate_identity, validate_vault_settings, vault_setting,
       vault_setting_changed,
     },
     restore_all_in_tx, trimmed,
@@ -59,6 +60,7 @@ fn validate_kind_config(
   auth_endpoint: Option<&str>,
   kms_id: Option<&str>,
   credential_id: Option<&str>,
+  federated: bool,
 ) -> mogh_error::Result<()> {
   match kind {
     KeyProviderKind::OvhKms => {
@@ -72,7 +74,11 @@ fn validate_kind_config(
       }
     }
     KeyProviderKind::Barbican => {
-      ensure_barbican_connection(auth_endpoint, credential_id)?;
+      ensure_barbican_connection(
+        auth_endpoint,
+        credential_id,
+        federated,
+      )?;
     }
     KeyProviderKind::Vault => {}
     KeyProviderKind::Cicada => {
@@ -81,6 +87,64 @@ fn validate_kind_config(
       // every wrap and unwrap.
       ensure_cicada_connection(Some(endpoint), credential_id)?;
     }
+  }
+  Ok(())
+}
+
+/// What the kind does with a workload identity token (`jwt_path`).
+fn identity_login(kind: KeyProviderKind) -> IdentityLogin {
+  match kind {
+    KeyProviderKind::Vault => IdentityLogin::Vault,
+    KeyProviderKind::Barbican => IdentityLogin::Barbican,
+    KeyProviderKind::Cicada => IdentityLogin::Cicada,
+    KeyProviderKind::OvhKms => IdentityLogin::None,
+  }
+}
+
+/// The service account login of an OvhKms provider: `credential_id`
+/// is the OAuth2 client id, so the credential must hold its client
+/// secret (a token, inline or `token_path`), with no certificate
+/// alongside (one auth mode), and `auth_endpoint` (the token
+/// endpoint) only applies with it. `has_token` / `has_certificate`:
+/// what the provider holds after the request, as far as the request
+/// tells (an update leaving a stored credential alone is checked
+/// when the provider is tested or its keys load).
+fn ensure_ovh_login(
+  kind: KeyProviderKind,
+  credential_id: Option<&str>,
+  auth_endpoint: Option<&str>,
+  has_token: bool,
+  has_certificate: bool,
+) -> mogh_error::Result<()> {
+  if !matches!(kind, KeyProviderKind::OvhKms) {
+    return Ok(());
+  }
+  let refuse = |message: &str| {
+    Err(anyhow!("{message}").status_code(StatusCode::BAD_REQUEST))
+  };
+  if credential_id.is_none() {
+    if auth_endpoint.is_some() {
+      return refuse(
+        "'auth_endpoint' on an OvhKms provider is the token endpoint \
+        of a service account login: set 'credential_id' (the OAuth2 \
+        client id)",
+      );
+    }
+    return Ok(());
+  }
+  if has_certificate {
+    return refuse(
+      "'credential_id' (the OAuth2 client id of a service account) \
+      cannot be combined with an mTLS certificate: the provider logs \
+      in with the client secret, or presents the certificate",
+    );
+  }
+  if !has_token {
+    return refuse(
+      "'credential_id' (the OAuth2 client id of a service account) \
+      needs the client secret as the credential ('credential', or \
+      'token_path')",
+    );
   }
   Ok(())
 }
@@ -251,7 +315,7 @@ fn validate_files_left(
 pub(crate) fn validate_updated_provider(
   provider: &KeyProviderRecord,
 ) -> mogh_error::Result<()> {
-  if provider.credential_set {
+  if provider.credential_set || provider.jwt_path.is_some() {
     return Ok(());
   }
   validate_files_left(
@@ -375,12 +439,17 @@ struct Reentry {
   /// `certificate_path` set. A plain admin can only re-send the
   /// stored paths (the host path gate), which enters nothing.
   files: bool,
+  /// A super admin's `jwt_path`: the workload identity token is
+  /// sent to the endpoint like a credential, so it is entered
+  /// again the same way (and the switch clears the file paths).
+  jwt: bool,
   /// Per path column, whether the request sets or clears it: a
   /// file re-entry must leave no stored path behind for the new
   /// endpoint.
   token_path: bool,
   certificate_path: bool,
   certificate_key_path: bool,
+  jwt_path: bool,
 }
 
 /// Whether the update moves an endpoint the credential is sent to:
@@ -452,10 +521,20 @@ fn ensure_repoint_allowed(
   auth_endpoint: Option<&str>,
   reentry: Reentry,
 ) -> mogh_error::Result<()> {
+  // A switch to the other source clears its paths: a super admin's
+  // file paths cover a stored `jwt_path`, and a super admin's
+  // `jwt_path` the stored file paths.
   let files_covered = [
-    (&stored.token_path, reentry.token_path),
-    (&stored.certificate_path, reentry.certificate_path),
-    (&stored.certificate_key_path, reentry.certificate_key_path),
+    (&stored.token_path, reentry.token_path || reentry.jwt),
+    (
+      &stored.certificate_path,
+      reentry.certificate_path || reentry.jwt,
+    ),
+    (
+      &stored.certificate_key_path,
+      reentry.certificate_key_path || reentry.jwt,
+    ),
+    (&stored.jwt_path, reentry.jwt_path || reentry.files),
   ]
   .into_iter()
   .all(|(path, sent)| path.is_none() || sent);
@@ -464,8 +543,10 @@ fn ensure_repoint_allowed(
     stored.credential_set
       || stored.token_path.is_some()
       || stored.certificate_path.is_some()
-      || stored.certificate_key_path.is_some(),
-    reentry.inline || (reentry.files && files_covered),
+      || stored.certificate_key_path.is_some()
+      || stored.jwt_path.is_some(),
+    reentry.inline
+      || ((reentry.files || reentry.jwt) && files_covered),
   )
 }
 
@@ -477,15 +558,23 @@ fn ensure_repoint_allowed(
 struct ConnectionUpdate {
   endpoint: Option<String>,
   auth_endpoint: Option<String>,
+  /// `auth_endpoint` sent as "" (an OvhKms token endpoint dropped).
+  clear_auth_endpoint: bool,
   /// Raw: "" clears.
   credential_id: Option<String>,
   /// The Vault settings, raw: "" clears one.
   namespace: Option<String>,
   kv_mount: Option<String>,
-  approle_mount: Option<String>,
+  auth_mount: Option<String>,
+  /// The login settings, raw: "" clears one.
+  role: Option<String>,
+  federation_idp: Option<String>,
+  federation_protocol: Option<String>,
+  project_id: Option<String>,
   token_path: Option<String>,
   certificate_path: Option<String>,
   certificate_key_path: Option<String>,
+  jwt_path: Option<String>,
   encryption_key: Option<EncryptionKeyId>,
   /// Any inline credential part sent (set or cleared): write-only,
   /// so always a change.
@@ -497,13 +586,19 @@ impl ConnectionUpdate {
     ConnectionUpdate {
       endpoint: trimmed(update.endpoint.clone()),
       auth_endpoint: trimmed(update.auth_endpoint.clone()),
+      clear_auth_endpoint: blank(&update.auth_endpoint),
       credential_id: update.credential_id.clone(),
       namespace: update.namespace.clone(),
       kv_mount: update.kv_mount.clone(),
-      approle_mount: update.approle_mount.clone(),
+      auth_mount: update.auth_mount.clone(),
+      role: update.role.clone(),
+      federation_idp: update.federation_idp.clone(),
+      federation_protocol: update.federation_protocol.clone(),
+      project_id: update.project_id.clone(),
       token_path: update.token_path.clone(),
       certificate_path: update.certificate_path.clone(),
       certificate_key_path: update.certificate_key_path.clone(),
+      jwt_path: update.jwt_path.clone(),
       encryption_key: update.encryption_key.clone(),
       inline: update.credential.is_some()
         || update.certificate.is_some()
@@ -552,6 +647,7 @@ impl ConnectionUpdate {
         self.auth_endpoint.as_deref(),
         stored.auth_endpoint.as_deref(),
       )
+      || (self.clear_auth_endpoint && stored.auth_endpoint.is_some())
       || changed(&self.credential_id, &stored.credential_id)
       || vault_setting_changed(
         self.namespace.as_deref(),
@@ -562,15 +658,23 @@ impl ConnectionUpdate {
         stored.kv_mount.as_deref(),
       )
       || vault_setting_changed(
-        self.approle_mount.as_deref(),
-        stored.approle_mount.as_deref(),
+        self.auth_mount.as_deref(),
+        stored.auth_mount.as_deref(),
       )
+      || changed(&self.role, &stored.role)
+      || changed(&self.federation_idp, &stored.federation_idp)
+      || changed(
+        &self.federation_protocol,
+        &stored.federation_protocol,
+      )
+      || changed(&self.project_id, &stored.project_id)
       || changed(&self.token_path, &stored.token_path)
       || changed(&self.certificate_path, &stored.certificate_path)
       || changed(
         &self.certificate_key_path,
         &stored.certificate_key_path,
       )
+      || changed(&self.jwt_path, &stored.jwt_path)
   }
 }
 
@@ -621,7 +725,7 @@ impl Resolve<WriteArgs> for CreateKeyProvider {
       kms_id = self.kms_id,
       namespace = self.namespace,
       kv_mount = self.kv_mount,
-      approle_mount = self.approle_mount,
+      auth_mount = self.auth_mount,
       inline_credential = self.credential.is_some(),
       inline_certificate = self.certificate.is_some(),
       encryption_key = super::span::id(&self.encryption_key),
@@ -652,6 +756,13 @@ impl Resolve<WriteArgs> for CreateKeyProvider {
     let token_path = trimmed(self.token_path);
     let certificate_path = trimmed(self.certificate_path);
     let certificate_key_path = trimmed(self.certificate_key_path);
+    let jwt_path = trimmed(self.jwt_path);
+    let role = login_setting("role", self.role)?;
+    let federation_idp =
+      login_setting("federation_idp", self.federation_idp)?;
+    let federation_protocol =
+      login_setting("federation_protocol", self.federation_protocol)?;
+    let project_id = login_setting("project_id", self.project_id)?;
     let has_file_paths = token_path.is_some()
       || certificate_path.is_some()
       || certificate_key_path.is_some();
@@ -660,6 +771,7 @@ impl Resolve<WriteArgs> for CreateKeyProvider {
       ("token_path", &token_path),
       ("certificate_path", &certificate_path),
       ("certificate_key_path", &certificate_key_path),
+      ("jwt_path", &jwt_path),
     ] {
       ensure_host_path_allowed(client, field, path.as_deref(), None)?;
     }
@@ -668,11 +780,15 @@ impl Resolve<WriteArgs> for CreateKeyProvider {
     // dropped (cf. CreateSecretProvider): a client must not
     // mistake an ignored field for an honored one.
     if auth_endpoint.is_some()
-      && !matches!(self.kind, KeyProviderKind::Barbican)
+      && !matches!(
+        self.kind,
+        KeyProviderKind::Barbican | KeyProviderKind::OvhKms
+      )
     {
       return Err(
         anyhow!(
-          "'auth_endpoint' only applies to 'Barbican' kind providers"
+          "'auth_endpoint' only applies to 'Barbican' and 'OvhKms' \
+          kind providers"
         )
         .status_code(StatusCode::BAD_REQUEST),
       );
@@ -686,24 +802,15 @@ impl Resolve<WriteArgs> for CreateKeyProvider {
       );
     }
     // credential_id doubles as the optional AppRole role id on
-    // Vault, and is the remote api key on Cicada (unset = signing
-    // key mode); OvhKms authenticates by certificate alone.
-    if credential_id.is_some()
-      && matches!(self.kind, KeyProviderKind::OvhKms)
-    {
-      return Err(
-        anyhow!(
-          "'credential_id' does not apply to 'OvhKms' kind providers"
-        )
-        .status_code(StatusCode::BAD_REQUEST),
-      );
-    }
+    // Vault, the service account's client id on OvhKms, and is the
+    // remote api key on Cicada (unset = signing key mode).
     validate_kind_config(
       self.kind,
       &endpoint,
       auth_endpoint.as_deref(),
       kms_id.as_deref(),
       credential_id.as_deref(),
+      jwt_path.is_some(),
     )?;
     validate_file_paths(
       self.kind,
@@ -715,12 +822,12 @@ impl Resolve<WriteArgs> for CreateKeyProvider {
       [
         ("namespace", self.namespace.as_deref()),
         ("kv_mount", self.kv_mount.as_deref()),
-        ("approle_mount", self.approle_mount.as_deref()),
+        ("auth_mount", self.auth_mount.as_deref()),
       ],
     )?;
     let namespace = vault_setting(self.namespace);
     let kv_mount = vault_setting(self.kv_mount);
-    let approle_mount = vault_setting(self.approle_mount);
+    let auth_mount = vault_setting(self.auth_mount);
 
     let inline = inline_credential(
       self.credential,
@@ -760,6 +867,30 @@ impl Resolve<WriteArgs> for CreateKeyProvider {
         auth_endpoint.as_deref(),
       );
     }
+    validate_identity(
+      self.kind.as_ref(),
+      identity_login(self.kind),
+      Identity {
+        jwt_path: jwt_path.as_deref(),
+        role: role.as_deref(),
+        federation_idp: federation_idp.as_deref(),
+        federation_protocol: federation_protocol.as_deref(),
+        project_id: project_id.as_deref(),
+      },
+      credential_id.as_deref(),
+      inline.is_some() || has_file_paths,
+    )?;
+    ensure_ovh_login(
+      self.kind,
+      credential_id.as_deref(),
+      auth_endpoint.as_deref(),
+      inline.as_ref().is_some_and(|inline| inline.token.is_some())
+        || token_path.is_some(),
+      inline
+        .as_ref()
+        .is_some_and(|inline| inline.certificate.is_some())
+        || certificate_path.is_some(),
+    )?;
     let bootstrap = match (&inline, self.encryption_key) {
       (Some(inline), Some(id)) => {
         validate_inline_credential(
@@ -788,10 +919,10 @@ impl Resolve<WriteArgs> for CreateKeyProvider {
         );
       }
       (None, None) => {
-        if !has_file_paths {
+        if !has_file_paths && jwt_path.is_none() {
           return Err(
             anyhow!(
-              "Key provider requires a credential: 'credential' (stored encrypted on the database under a bootstrap key) or 'token_path' / 'certificate_path' (credential files on the Core host)"
+              "Key provider requires a credential: 'credential' (stored encrypted on the database under a bootstrap key) or 'token_path' / 'certificate_path' (credential files on the Core host), or a workload identity ('jwt_path')"
             )
             .status_code(StatusCode::BAD_REQUEST),
           );
@@ -812,12 +943,17 @@ impl Resolve<WriteArgs> for CreateKeyProvider {
       credential_id: credential_id.clone(),
       namespace: namespace.clone(),
       kv_mount: kv_mount.clone(),
-      approle_mount: approle_mount.clone(),
+      auth_mount: auth_mount.clone(),
+      role: role.clone(),
       credential_set: false,
       encryption_key: None,
       token_path: token_path.clone(),
       certificate_path: certificate_path.clone(),
       certificate_key_path: certificate_key_path.clone(),
+      federation_idp: federation_idp.clone(),
+      federation_protocol: federation_protocol.clone(),
+      project_id: project_id.clone(),
+      jwt_path: jwt_path.clone(),
       archived: None,
       created_at: Default::default(),
       updated_at: Default::default(),
@@ -855,10 +991,15 @@ impl Resolve<WriteArgs> for CreateKeyProvider {
       credential_id,
       namespace,
       kv_mount,
-      approle_mount,
+      auth_mount,
+      role,
+      federation_idp,
+      federation_protocol,
+      project_id,
       token_path,
       certificate_path,
       certificate_key_path,
+      jwt_path,
       encryption_key: bootstrap
         .as_ref()
         .map(|b| id_uuid(&b.id))
@@ -883,13 +1024,15 @@ impl Resolve<WriteArgs> for UpdateKeyProvider {
       auth_endpoint = self.auth_endpoint,
       namespace = self.namespace,
       kv_mount = self.kv_mount,
-      approle_mount = self.approle_mount,
+      auth_mount = self.auth_mount,
+      role = self.role,
       credential_updated = self.credential.is_some(),
       certificate_updated = self.certificate.is_some(),
       encryption_key = super::span::id(&self.encryption_key),
       token_path = self.token_path,
       certificate_path = self.certificate_path,
       certificate_key_path = self.certificate_key_path,
+      jwt_path = self.jwt_path,
     )
   )]
   async fn resolve(
@@ -901,6 +1044,25 @@ impl Resolve<WriteArgs> for UpdateKeyProvider {
       .name
       .map(|name| validate_plain_name("key provider", &name))
       .transpose()?;
+    // The login settings: trimmed in place ("" stays a clear), and
+    // validated like at create.
+    for field in [
+      &mut self.role,
+      &mut self.federation_idp,
+      &mut self.federation_protocol,
+      &mut self.project_id,
+    ] {
+      *field = field.as_deref().map(|value| value.trim().to_string());
+    }
+    let role = login_setting("role", self.role.clone())?;
+    let federation_idp =
+      login_setting("federation_idp", self.federation_idp.clone())?;
+    let federation_protocol = login_setting(
+      "federation_protocol",
+      self.federation_protocol.clone(),
+    )?;
+    let project_id =
+      login_setting("project_id", self.project_id.clone())?;
     let provider =
       query::key_provider::get_key_provider(&self.id.0).await?;
     // Anything but the name changes how the keys on the provider
@@ -933,21 +1095,15 @@ impl Resolve<WriteArgs> for UpdateKeyProvider {
       )?;
     }
     if self.auth_endpoint.is_some()
-      && !matches!(provider.kind, KeyProviderKind::Barbican)
+      && !matches!(
+        provider.kind,
+        KeyProviderKind::Barbican | KeyProviderKind::OvhKms
+      )
     {
       return Err(
         anyhow!(
-          "'auth_endpoint' can only be updated on 'Barbican' kind providers"
-        )
-        .status_code(StatusCode::BAD_REQUEST),
-      );
-    }
-    if self.credential_id.is_some()
-      && matches!(provider.kind, KeyProviderKind::OvhKms)
-    {
-      return Err(
-        anyhow!(
-          "'credential_id' does not apply to 'OvhKms' kind providers"
+          "'auth_endpoint' can only be updated on 'Barbican' and \
+          'OvhKms' kind providers"
         )
         .status_code(StatusCode::BAD_REQUEST),
       );
@@ -960,9 +1116,12 @@ impl Resolve<WriteArgs> for UpdateKeyProvider {
       [
         ("namespace", self.namespace.as_deref()),
         ("kv_mount", self.kv_mount.as_deref()),
-        ("approle_mount", self.approle_mount.as_deref()),
+        ("auth_mount", self.auth_mount.as_deref()),
       ],
     )?;
+    // An empty string clears an OvhKms provider's token endpoint
+    // (Barbican requires one: refused on the merged config below).
+    let clear_auth_endpoint = blank(&self.auth_endpoint);
     self.endpoint = trimmed(self.endpoint);
     self.auth_endpoint = trimmed(self.auth_endpoint);
     for endpoint in
@@ -976,10 +1135,12 @@ impl Resolve<WriteArgs> for UpdateKeyProvider {
     // credential file path, or an inline credential part (an absent
     // field leaves it unchanged).
     let clears = ClearFields {
+      auth_endpoint: clear_auth_endpoint,
       credential_id: blank(&self.credential_id),
       token_path: blank(&self.token_path),
       certificate_path: blank(&self.certificate_path),
       certificate_key_path: blank(&self.certificate_key_path),
+      jwt_path: blank(&self.jwt_path),
     };
     let clear_token = blank(&self.credential);
     let clear_certificate = blank(&self.certificate);
@@ -987,6 +1148,7 @@ impl Resolve<WriteArgs> for UpdateKeyProvider {
     self.token_path = trimmed(self.token_path);
     self.certificate_path = trimmed(self.certificate_path);
     self.certificate_key_path = trimmed(self.certificate_key_path);
+    self.jwt_path = trimmed(self.jwt_path);
     ensure_host_paths_allowed(
       client,
       &[
@@ -1005,13 +1167,41 @@ impl Resolve<WriteArgs> for UpdateKeyProvider {
           self.certificate_key_path.as_deref(),
           provider.certificate_key_path.as_deref(),
         ),
+        (
+          "jwt_path",
+          self.jwt_path.as_deref(),
+          provider.jwt_path.as_deref(),
+        ),
       ],
     )?;
     // Only a path being set switches the credential source to
-    // files: clearing one alone does not.
+    // files: clearing one alone does not. Likewise the workload
+    // identity.
     let file_field = self.token_path.is_some()
       || self.certificate_path.is_some()
       || self.certificate_key_path.is_some();
+    let jwt_field = self.jwt_path.is_some();
+    // Setting the workload identity replaces the stored credential,
+    // its id included (the AppRole role id, the application
+    // credential id, the remote api key): a request leaving
+    // `credential_id` alone clears it.
+    let clears = ClearFields {
+      credential_id: clears.credential_id
+        || (jwt_field
+          && self.credential_id.is_none()
+          && provider.credential_id.is_some()),
+      ..clears
+    };
+    if jwt_field && file_field {
+      return Err(
+        anyhow!(
+          "'jwt_path' cannot be combined with the credential file \
+          paths: a provider authenticates with its workload identity \
+          or with a credential"
+        )
+        .status_code(StatusCode::BAD_REQUEST),
+      );
+    }
 
     let inline = inline_credential(
       self.credential.take(),
@@ -1025,11 +1215,13 @@ impl Resolve<WriteArgs> for UpdateKeyProvider {
       files: client.is_super_admin_user()
         && (self.token_path.is_some()
           || self.certificate_path.is_some()),
+      jwt: client.is_super_admin_user() && jwt_field,
       token_path: self.token_path.is_some() || clears.token_path,
       certificate_path: self.certificate_path.is_some()
         || clears.certificate_path,
       certificate_key_path: self.certificate_key_path.is_some()
         || clears.certificate_key_path,
+      jwt_path: jwt_field || clears.jwt_path,
     };
     ensure_repoint_allowed(
       &provider,
@@ -1045,21 +1237,8 @@ impl Resolve<WriteArgs> for UpdateKeyProvider {
       provider.credential_id.as_deref(),
       self.credential_id.as_deref(),
       clears.credential_id,
-      reentry.inline || reentry.files,
+      reentry.inline || reentry.files || reentry.jwt,
       self.endpoint.as_deref(),
-    )?;
-    // Validate the merged config, so the update cannot blank
-    // fields into a combination create would reject (clearing the
-    // credential id on Barbican, which requires one, fails here).
-    validate_kind_config(
-      provider.kind,
-      self.endpoint.as_deref().unwrap_or(&provider.endpoint),
-      self
-        .auth_endpoint
-        .as_deref()
-        .or(provider.auth_endpoint.as_deref()),
-      provider.kms_id.as_deref(),
-      plan.merged_id(),
     )?;
     let token_path = merged(
       clears.token_path,
@@ -1076,6 +1255,100 @@ impl Resolve<WriteArgs> for UpdateKeyProvider {
       self.certificate_key_path.as_deref(),
       provider.certificate_key_path.as_deref(),
     );
+    // The workload identity after the update: set by the request,
+    // or the stored one unless cleared or replaced by a credential
+    // (an inline one or file paths switch the source).
+    let jwt_path = if jwt_field {
+      self.jwt_path.as_deref()
+    } else if clears.jwt_path || inline.is_some() || file_field {
+      None
+    } else {
+      provider.jwt_path.as_deref()
+    };
+    // Leaving the workload identity clears its companions the
+    // request leaves alone: they would otherwise stay behind and
+    // refuse the update as companions without `jwt_path`.
+    if provider.jwt_path.is_some() && jwt_path.is_none() {
+      for field in [
+        &mut self.role,
+        &mut self.federation_idp,
+        &mut self.federation_protocol,
+        &mut self.project_id,
+      ] {
+        if field.is_none() {
+          *field = Some(String::new());
+        }
+      }
+    }
+    let identity = Identity {
+      jwt_path,
+      role: merged(
+        blank(&self.role),
+        role.as_deref(),
+        provider.role.as_deref(),
+      ),
+      federation_idp: merged(
+        blank(&self.federation_idp),
+        federation_idp.as_deref(),
+        provider.federation_idp.as_deref(),
+      ),
+      federation_protocol: merged(
+        blank(&self.federation_protocol),
+        federation_protocol.as_deref(),
+        provider.federation_protocol.as_deref(),
+      ),
+      project_id: merged(
+        blank(&self.project_id),
+        project_id.as_deref(),
+        provider.project_id.as_deref(),
+      ),
+    };
+    // Validate the merged config, so the update cannot blank
+    // fields into a combination create would reject (clearing the
+    // credential id on Barbican, which requires one, fails here).
+    let auth_endpoint_after = merged(
+      clears.auth_endpoint,
+      self.auth_endpoint.as_deref(),
+      provider.auth_endpoint.as_deref(),
+    );
+    validate_kind_config(
+      provider.kind,
+      self.endpoint.as_deref().unwrap_or(&provider.endpoint),
+      auth_endpoint_after,
+      provider.kms_id.as_deref(),
+      plan.merged_id(),
+      jwt_path.is_some(),
+    )?;
+    // Whether a credential (inline or files) is held after the
+    // update: a new one, or the stored one neither replaced by the
+    // workload identity nor cleared (clearing the last inline part
+    // is refused below).
+    let holds_credential = inline.is_some()
+      || file_field
+      || (!jwt_field
+        && (provider.credential_set
+          || token_path.is_some()
+          || certificate_path.is_some()));
+    validate_identity(
+      provider.kind.as_ref(),
+      identity_login(provider.kind),
+      identity,
+      plan.merged_id(),
+      holds_credential,
+    )?;
+    if clears.jwt_path
+      && provider.jwt_path.is_some()
+      && !holds_credential
+    {
+      return Err(
+        anyhow!(
+          "Clearing 'jwt_path' leaves the key provider without a \
+          credential: store a 'credential' or set the credential \
+          file paths in the same request"
+        )
+        .status_code(StatusCode::BAD_REQUEST),
+      );
+    }
 
     // An inline Cicada credential's token is parsed against the
     // merged credential id (the auth mode), and stored canonical.
@@ -1117,7 +1390,11 @@ impl Resolve<WriteArgs> for UpdateKeyProvider {
     let mut expected = None;
     // The inline credential to store, when the update changes it.
     let inline = if let Some(mut inline) = inline {
-      validate_inline_credential(provider.kind, &inline, file_field)?;
+      validate_inline_credential(
+        provider.kind,
+        &inline,
+        file_field || jwt_field,
+      )?;
       // OvhKms stores token and certificate as one blob: a partial
       // update merges with the stored parts, so supplying a fresh
       // token does not wipe the stored certificate. A part the
@@ -1143,6 +1420,7 @@ impl Resolve<WriteArgs> for UpdateKeyProvider {
       }
       Some(inline)
     } else if !file_field
+      && !jwt_field
       && provider.credential_set
       && (clear_token || (ovh && clear_certificate))
     {
@@ -1182,13 +1460,41 @@ impl Resolve<WriteArgs> for UpdateKeyProvider {
     } else {
       None
     };
+    // The OvhKms service account rule, on what the provider holds
+    // after the update: the merged inline parts, or the stored ones
+    // (decrypted only when a client id is set, the rare case).
+    if ovh {
+      let (has_token, has_certificate) = match &inline {
+        Some(inline) => {
+          (inline.token.is_some(), inline.certificate.is_some())
+        }
+        None
+          if provider.credential_set
+            && plan.merged_id().is_some() =>
+        {
+          let (stored, _) = stored_credential(&provider).await?;
+          (stored.token.is_some(), stored.certificate.is_some())
+        }
+        None => (false, false),
+      };
+      ensure_ovh_login(
+        provider.kind,
+        plan.merged_id(),
+        auth_endpoint_after,
+        has_token || token_path.is_some(),
+        has_certificate || certificate_path.is_some(),
+      )?;
+    }
     // A provider left on credential files (no inline credential
     // after the update) must still have a usable, consistent set
     // there: clearing the last credential file, or the certificate
     // path under a remaining key path, fails here. Switching to an
     // inline credential clears every path, so they do not matter.
     // Checked again on the updated row ([validate_updated_provider]).
-    if inline.is_none() && (file_field || !provider.credential_set) {
+    if inline.is_none()
+      && jwt_path.is_none()
+      && (file_field || !provider.credential_set)
+    {
       validate_files_left(
         provider.kind,
         token_path,
@@ -1212,7 +1518,12 @@ impl Resolve<WriteArgs> for UpdateKeyProvider {
         endpoint,
         credential_id: plan.merged_id().map(str::to_string),
         credential_set: false,
-        token_path: token_path.map(str::to_string),
+        token_path: if jwt_field {
+          None
+        } else {
+          token_path.map(str::to_string)
+        },
+        jwt_path: jwt_path.map(str::to_string),
         ..provider.clone()
       };
       probe_key_provider(&candidate, inline.clone())
@@ -1238,6 +1549,20 @@ impl Resolve<WriteArgs> for UpdateKeyProvider {
         encrypt_credential(&bootstrap.id, &inline, &provider.id.0)
           .await?;
       UpdateCredential::Inline(bootstrap.id, encrypted, expected)
+    } else if jwt_field {
+      // The workload identity replaces whatever credential is
+      // stored or read from files, cleared on the locked row like
+      // the switch to files below.
+      if bootstrap_id.is_some() {
+        return Err(
+          anyhow!(
+            "'encryption_key' only applies alongside an inline \
+            'credential' / 'certificate'"
+          )
+          .status_code(StatusCode::BAD_REQUEST),
+        );
+      }
+      UpdateCredential::Jwt
     } else if file_field {
       // Providing credential file paths switches the provider off
       // (and clears) its stored inline credential — otherwise the
@@ -1281,6 +1606,7 @@ impl Resolve<WriteArgs> for UpdateKeyProvider {
       self.token_path.clone(),
       self.certificate_path.clone(),
       self.certificate_key_path.clone(),
+      self.jwt_path.clone(),
     ];
     let updated = query::key_provider::update_key_provider(
       self,
@@ -1325,6 +1651,11 @@ impl Resolve<WriteArgs> for UpdateKeyProvider {
               paths[2].as_deref(),
               stored.certificate_key_path.as_deref(),
             ),
+            (
+              "jwt_path",
+              paths[3].as_deref(),
+              stored.jwt_path.as_deref(),
+            ),
           ],
         )?;
         ensure_repoint_allowed(
@@ -1360,8 +1691,16 @@ impl Resolve<WriteArgs> for UpdateKeyProvider {
     // Tokens minted under the old credential / endpoint are
     // forgotten (and revoked best-effort) once the change is
     // committed.
-    if cicada_kind && !unchanged_connection {
-      cicada::forget_tokens(&updated.id.0);
+    if !unchanged_connection {
+      match updated.kind {
+        KeyProviderKind::Cicada => {
+          cicada::forget_tokens(&updated.id.0)
+        }
+        KeyProviderKind::OvhKms => {
+          crate::clients::okms::forget_tokens(&updated.id.0)
+        }
+        _ => {}
+      }
     }
     Ok(updated)
   }

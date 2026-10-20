@@ -58,7 +58,12 @@ pub(super) async fn provider_credentials_suite() {
           cache_ttl_secs: 60,
           namespace: None,
           kv_mount: None,
-          approle_mount: None,
+          auth_mount: None,
+          role: None,
+          federation_idp: None,
+          federation_protocol: None,
+          project_id: None,
+          jwt_path: None,
         },
       )
       .await
@@ -113,6 +118,7 @@ pub(super) async fn provider_credentials_suite() {
           token_path: None,
           encryption_key: Some(key_uuid(key)),
           credential: Some(credential),
+          jwt_path: None,
         },
       )
       .await
@@ -129,10 +135,15 @@ pub(super) async fn provider_credentials_suite() {
   )
   .await
   .unwrap();
-  let token = crate::filesystem_providers::resolve_token(&stale)
-    .await
-    .unwrap()
-    .unwrap();
+  let token = crate::filesystem_providers::git_token(
+    &stale,
+    crate::filesystem_providers::resolve_credential(&stale)
+      .await
+      .unwrap(),
+  )
+  .await
+  .unwrap()
+  .unwrap();
   assert_eq!(token.expose_secret(), "pc-fs-token");
   let cold_filesystem =
     filesystem_provider("pc-fs-cold", &cold).await;
@@ -164,7 +175,12 @@ pub(super) async fn provider_credentials_suite() {
         credential: Some(credential),
         namespace: None,
         kv_mount: None,
-        approle_mount: None,
+        auth_mount: None,
+        role: None,
+        federation_idp: None,
+        federation_protocol: None,
+        project_id: None,
+        jwt_path: None,
       },
     )
     .await
@@ -217,7 +233,7 @@ pub(super) async fn provider_credentials_suite() {
     "the secret provider's credential",
   );
   awaits(
-    crate::filesystem_providers::resolve_token(&cold_filesystem)
+    crate::filesystem_providers::resolve_credential(&cold_filesystem)
       .await
       .map(|_| ()),
     "the filesystem provider's credential",

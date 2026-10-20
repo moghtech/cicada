@@ -30,7 +30,8 @@ use crate::encryption::provider_credential;
 /// Resolve the provider's credential source: the stored inline
 /// credential, decrypted under the key it rests under now
 /// ([provider_credential]: 409 while that key awaits
-/// initialization), or the `token_path` file.
+/// initialization), the workload identity token file (`jwt_path`),
+/// or the `token_path` file.
 async fn resolve_credential(
   provider: &SecretProviderRecord,
 ) -> mogh_error::Result<ProviderCredential> {
@@ -51,9 +52,11 @@ async fn resolve_credential(
     Ok(ProviderCredential::Inline(SecretString::from(
       value.to_string(),
     )))
+  } else if let Some(jwt_path) = &provider.jwt_path {
+    Ok(ProviderCredential::Jwt(jwt_path.clone()))
   } else {
     let token_path = provider.token_path.clone().context(
-      "Secret provider has no credential (neither an inline credential nor 'token_path' is set)",
+      "Secret provider has no credential (neither an inline credential nor 'token_path' nor 'jwt_path' is set)",
     )?;
     Ok(ProviderCredential::File(token_path))
   }

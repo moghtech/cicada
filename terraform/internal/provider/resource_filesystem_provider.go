@@ -73,6 +73,7 @@ type filesystemProviderModel struct {
 	CredentialWoVersion types.Int64  `tfsdk:"credential_wo_version"`
 	EncryptionKey       types.String `tfsdk:"encryption_key"`
 	TokenPath           types.String `tfsdk:"token_path"`
+	JwtPath             types.String `tfsdk:"jwt_path"`
 	CreatedAt           types.String `tfsdk:"created_at"`
 	UpdatedAt           types.String `tfsdk:"updated_at"`
 }
@@ -97,6 +98,7 @@ func (m *filesystemProviderModel) fromApi(p *client.FilesystemProvider) {
 	m.PollIntervalSecs = types.Int64Value(p.PollIntervalSecs)
 	m.EncryptionKey = types.StringPointerValue(p.EncryptionKey)
 	m.TokenPath = types.StringPointerValue(p.TokenPath)
+	m.JwtPath = types.StringPointerValue(p.JwtPath)
 	m.CreatedAt = types.StringValue(p.CreatedAt)
 	m.UpdatedAt = types.StringValue(p.UpdatedAt)
 }
@@ -124,23 +126,26 @@ func (r *filesystemProviderResource) Schema(_ context.Context, _ resource.Schema
 			"key (`K_..._K`) and the credential its secret (`S_..._S`), exchanged for short-lived api " +
 			"tokens; without, the credential is the " +
 			"private key of a signing key of the remote user (an Ed25519 key), and every request is signed " +
-			"(both are created on the remote user's profile page). Requests are signed for the host of " +
-			"`endpoint`, which the remote has to know itself by (its `host`, or one of its `extra_hosts`). " +
-			"The credential (`credential` or `token_path`, " +
-			"stored the same two ways) is required. Give the provider a dedicated non-admin user on the " +
+			"(both are created on the remote user's profile page); or, with `jwt_path` (and no " +
+			"`credential_id`), a workload identity: a JWT the platform issues and rotates in a file on the " +
+			"Core host (a projected Kubernetes service account token), exchanged at the remote's " +
+			"`/auth/token`, where a trusted issuer rule names the workload user. Requests are signed for the " +
+			"host of `endpoint`, which the remote has to know itself by (its `host`, or one of its " +
+			"`extra_hosts`). The credential (`credential` or `token_path`, stored the same two ways) or the " +
+			"workload identity is required. Give the provider a dedicated non-admin user on the " +
 			"remote, granted read on exactly the sourced filesystems (and the environments rendered " +
 			"sources list).\n\n" +
-			"~> `token_path` and a local path / `file://` `endpoint` name files on the Cicada Core host, " +
-			"which Core reads (and sends the credential to the endpoint): setting or changing either needs a " +
-			"**super-admin** key (403 otherwise). The provider only sends them when they change (and " +
-			"`token_path` with a new endpoint or `credential_id`, below), so other updates work with an " +
-			"admin key. Only `Git` endpoints may be local.\n\n" +
+			"~> `token_path`, `jwt_path` and a local path / `file://` `endpoint` name files on the Cicada Core " +
+			"host, which Core reads (and sends the credential or the token to the endpoint): setting or " +
+			"changing any of them needs a **super-admin** key (403 otherwise). The provider only sends them " +
+			"when they change (and `token_path` / `jwt_path` with a new endpoint or `credential_id`, below), " +
+			"so other updates work with an admin key. Only `Git` endpoints may be local.\n\n" +
 			"~> Changing `endpoint` on a provider holding a credential, or a `Cicada` provider's " +
 			"`credential_id` (another remote api key, or the auth mode: the stored credential belongs to " +
 			"the old one), needs the credential again in the same request, so the stored one is never sent " +
 			"to a new endpoint (400 otherwise). The provider sends the configured credential along with " +
-			"such a change: an inline `credential` works with an admin key, while `token_path` counts only " +
-			"from a **super-admin** key, even unchanged. With a plain-admin key, repoint a `token_path` " +
+			"such a change: an inline `credential` works with an admin key, while `token_path` (or " +
+			"`jwt_path`) counts only from a **super-admin** key, even unchanged. With a plain-admin key, repoint a `token_path` " +
 			"provider by switching it to an inline `credential` in the same apply. A `Git` provider without " +
 			"a credential (public repositories) changes its endpoint freely, and a `Git` config dropping its " +
 			"credential in the same apply sends `clear_credential` along, which Core accepts: the stored " +
@@ -193,7 +198,8 @@ func (r *filesystemProviderResource) Schema(_ context.Context, _ resource.Schema
 			"credential_id": schema.StringAttribute{
 				MarkdownDescription: "`Cicada` kind only (optional): the remote api key (`K_..._K`), " +
 					"selecting api key auth with the credential holding its secret (`S_..._S`); null " +
-					"selects signing key auth, the credential then holding the signing key's private key. " +
+					"selects signing key auth, the credential then holding the signing key's private key " +
+					"(never with `jwt_path`, a workload identity). " +
 					"Changing it (another key, or the auth mode) syncs every sourced filesystem again, and " +
 					"sends the configured credential along (Core refuses the change without it: the stored " +
 					"one belongs to the old key; a `token_path` counts only from a **super-admin** key).",
@@ -217,12 +223,13 @@ func (r *filesystemProviderResource) Schema(_ context.Context, _ resource.Schema
 					"profile page shows it, or PEM; checked against the mode at plan time, never echoed). " +
 					"Never read back from the API, but kept in the state (sensitive, in plain text in the " +
 					"state file): `credential_wo` keeps it out. At most one of `credential` / `credential_wo` / " +
-					"`token_path`. Changing the credential source (or the credential) syncs every sourced " +
-					"filesystem again.",
+					"`token_path` / `jwt_path`. Changing the credential source (or the credential) syncs every " +
+					"sourced filesystem again.",
 				Optional:  true,
 				Sensitive: true,
 				Validators: []validator.String{
-					stringvalidator.ConflictsWith(path.MatchRoot("credential_wo"), path.MatchRoot("token_path")),
+					stringvalidator.ConflictsWith(path.MatchRoot("credential_wo"), path.MatchRoot("token_path"),
+						path.MatchRoot(jwtPathAttr)),
 				},
 			},
 			"credential_wo":         filesystemProviderCredentialWo,
@@ -243,12 +250,31 @@ func (r *filesystemProviderResource) Schema(_ context.Context, _ resource.Schema
 					"the https token; `Cicada`: the api secret with `credential_id`, else the signing key's " +
 					"private key, eg. one generated on the Core host with `openssl genpkey -algorithm ed25519` " +
 					"whose public key is registered on the remote user's profile), read on use so it can be " +
-					"rotated externally. At most one of `credential` / `credential_wo` / `token_path`. Setting or changing it " +
+					"rotated externally. At most one of `credential` / `credential_wo` / `token_path` / `jwt_path`. " +
+					"Setting or changing it " +
 					"needs a **super-admin** key (Core reads the file and sends it to `endpoint`), and so " +
 					"does changing `endpoint` (or a `Cicada` provider's `credential_id`) while keeping it " +
 					"(the path is sent again as the credential re-entry); removing it does not.",
 				Optional:   true,
 				Validators: []validator.String{noSurroundingSpace},
+			},
+			"jwt_path": schema.StringAttribute{
+				MarkdownDescription: "`Cicada` kind only: authenticate with a workload identity instead of a " +
+					"credential: the path of a file on the Cicada Core host holding a JWT the platform issues and " +
+					"rotates (a projected Kubernetes service account token, a SPIFFE JWT-SVID), read on use and " +
+					"exchanged at the remote Core's `/auth/token`, where a trusted issuer rule names the workload " +
+					"user. The provider then holds no credential: cannot be combined with `credential` / " +
+					"`credential_wo`, `token_path`, `encryption_key` or `credential_id`. Setting or changing it " +
+					"needs a **super-admin** key (Core reads the file and sends the token to `endpoint`), like " +
+					"`token_path`, and so does changing `endpoint` while keeping it (the path is sent again as the " +
+					"credential re-entry); removing it does not, but the same apply must then set a credential " +
+					"(Core refuses the clear without one). Changing it syncs every sourced filesystem again.",
+				Optional: true,
+				Validators: []validator.String{
+					noSurroundingSpace,
+					stringvalidator.ConflictsWith(path.MatchRoot("credential"), path.MatchRoot("credential_wo"),
+						path.MatchRoot("token_path"), path.MatchRoot("encryption_key"), path.MatchRoot("credential_id")),
+				},
 			},
 			"created_at": createdAtAttr(),
 			"updated_at": updatedAtAttr(),
@@ -271,14 +297,19 @@ func (m *filesystemProviderModel) validate(diags *diag.Diagnostics) {
 			diags.AddAttributeError(path.Root("credential_id"), "Config is only valid for Cicada filesystem providers",
 				"`credential_id` only applies to `Cicada` providers.")
 		}
+		if !m.JwtPath.IsNull() {
+			diags.AddAttributeError(path.Root("jwt_path"), "Config is only valid for Cicada filesystem providers",
+				"`jwt_path` only applies to `Cicada` providers: a git host takes no workload identity token.")
+		}
 	case "Cicada":
-		if !m.credentialInput().set() && m.TokenPath.IsNull() {
+		if !m.credentialInput().set() && m.TokenPath.IsNull() && m.JwtPath.IsNull() {
 			diags.AddAttributeError(path.Root("kind"), "Missing Cicada credential",
 				"`Cicada` providers require a credential: `credential` / `credential_wo` (stored encrypted on "+
-					"the Cicada database) or `token_path` (credential file on the Cicada Core host).")
+					"the Cicada database) or `token_path` (credential file on the Cicada Core host), or a workload "+
+					"identity (`jwt_path`).")
 		}
 		validateCicadaEndpoint(m.Endpoint, diags)
-		validateCicadaAuth(m.CredentialId, m.credentialInput(), diags)
+		validateCicadaAuth(m.CredentialId, m.JwtPath, m.credentialInput(), diags)
 	}
 }
 
@@ -315,6 +346,7 @@ func (r *filesystemProviderResource) Create(ctx context.Context, req resource.Cr
 		"credential":         plan.credentialInput().send(),
 		"encryption_key":     optString(plan.EncryptionKey),
 		"token_path":         optString(plan.TokenPath),
+		"jwt_path":           optString(plan.JwtPath),
 	}
 	forgetWriteOnly(plan.writeOnly())
 	var provider client.FilesystemProvider
@@ -375,8 +407,13 @@ func (m *filesystemProviderModel) requests(state *filesystemProviderModel) provi
 // `Git` provider configured without one sends `clear_credential` while
 // state shows a stored credential, as on any update, and Core accepts
 // that as well: nothing stored is left to reach the new endpoint.
-// `Cicada` providers always hold one (Core refuses
-// `clear_credential`), so they never send it.
+// `Cicada` providers always hold one, or a workload identity (Core
+// refuses `clear_credential`), so they never send it. A `Cicada`
+// provider's `jwt_path` travels like `token_path`: when it changes (its
+// switch off a stored credential or file, which Core then clears), with
+// a new endpoint, and as "" when the config dropped it (the credential
+// the config has instead travels along: Core refuses the clear without
+// one).
 func filesystemProviderUpdateBody(plan, state *filesystemProviderModel) map[string]any {
 	body := map[string]any{
 		"id":                 state.Id.ValueString(),
@@ -407,8 +444,12 @@ func filesystemProviderUpdateBody(plan, state *filesystemProviderModel) map[stri
 			body["encryption_key"] = optString(plan.EncryptionKey)
 		}
 	case !plan.TokenPath.IsNull():
-		if reentered || !plan.TokenPath.Equal(state.TokenPath) {
+		if reentered || !plan.TokenPath.Equal(state.TokenPath) || !state.JwtPath.IsNull() {
 			body["token_path"] = plan.TokenPath.ValueString()
+		}
+	case !plan.JwtPath.IsNull():
+		if reentered || !plan.JwtPath.Equal(state.JwtPath) {
+			body["jwt_path"] = plan.JwtPath.ValueString()
 		}
 	case !cicada:
 		// Neither: a public repository. Drop whatever was stored — a
@@ -417,6 +458,9 @@ func filesystemProviderUpdateBody(plan, state *filesystemProviderModel) map[stri
 		if state.credentialInput().set() || !state.TokenPath.IsNull() || !state.EncryptionKey.IsNull() {
 			body["clear_credential"] = true
 		}
+	}
+	if plan.JwtPath.IsNull() && !state.JwtPath.IsNull() {
+		body["jwt_path"] = ""
 	}
 	return body
 }
@@ -430,7 +474,7 @@ func (m *filesystemProviderModel) target() providerTarget {
 // credential is the provider's inline credential, for the update rules
 // it shares with secret providers (credentialMove, credentialResent).
 func (m *filesystemProviderModel) credential() providerCredential {
-	return providerCredential{m.credentialInput(), m.EncryptionKey, m.TokenPath, m.target()}
+	return providerCredential{m.credentialInput(), m.EncryptionKey, m.TokenPath, m.JwtPath, m.target()}
 }
 
 // The write-only twin of the provider credential (see writeOnlyTwin).
@@ -438,7 +482,7 @@ var filesystemProviderCredentialWo, filesystemProviderCredentialWoVersion = writ
 	"Cicada stores it as it stores `credential`, and an update sends it (syncing every sourced filesystem) when "+
 		"the version changes (or on a switch between `credential` and `credential_wo`), with a new endpoint or "+
 		"`credential_id` (the re-entry Core needs), and never otherwise",
-	stringvalidator.ConflictsWith(path.MatchRoot("token_path")))
+	stringvalidator.ConflictsWith(path.MatchRoot("token_path"), path.MatchRoot(jwtPathAttr)))
 
 func (r *filesystemProviderResource) Delete(ctx context.Context, req resource.DeleteRequest, res *resource.DeleteResponse) {
 	r.deleteByID(ctx, req, "DeleteFilesystemProvider", "filesystem provider", &res.Diagnostics)
