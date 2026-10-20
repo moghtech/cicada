@@ -184,6 +184,8 @@ Changing the endpoint of a provider holding a credential needs the credential ag
 
 A git provider's endpoint is the host's base URL, and each attached filesystem names the repository path (`org/configs`). These are appended to form the clone URL.
 
+#### Settings
+
 | Setting                                       | On         | Meaning                                                                                                                                                                                                                                                                                 |
 | --------------------------------------------- | ---------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **Endpoint** (`endpoint`)                     | provider   | The host's base URL, eg. `https://gitlab.example.com`, without a trailing slash. Plain `http://` is refused with `400`. An endpoint that is not an `https://` URL (eg. a local path or a `file://` URL of a directory of repositories on the Core host) takes a **super admin** to set. |
@@ -194,15 +196,30 @@ A git provider's endpoint is the host's base URL, and each attached filesystem n
 
 #### Terraform example
 
+A git host takes an https token, or none for public repositories. Store the token in Cicada, or point at a file an agent renews on the Core host, such as a GitHub App installation token a sidecar mints.
+
 ```hcl
 # A self-hosted host with its token in a file on the Core host, polled
-# every minute. A public repository needs no credential at all.
+# every minute.
 resource "cicada_filesystem_provider" "gitlab" {
   name               = "gitlab"
   kind               = "Git" # the default
   endpoint           = "https://gitlab.example.com"
-  token_path         = "/run/secrets/gitlab-token" # super admin; or credential = var.gitlab_token
+  token_path         = "/run/secrets/gitlab-token" # super admin
   poll_interval_secs = 60                          # default 300; 0 leaves Refresh as the only trigger
+}
+
+# A token stored on the Cicada database.
+resource "cicada_filesystem_provider" "github" {
+  name       = "github"
+  endpoint   = "https://github.com"
+  credential = var.github_token
+}
+
+# Public repositories need no credential at all.
+resource "cicada_filesystem_provider" "github_public" {
+  name     = "github-public"
+  endpoint = "https://github.com"
 }
 
 resource "cicada_filesystem" "web" {
@@ -236,12 +253,33 @@ A Cicada provider can sync the filesystems of another Cicada Core, read through 
 
 #### Terraform example
 
+Three logins fit a remote Core. A workload identity stores nothing, a trusted issuer rule on the remote names the user. A signing key of that user never leaves this Core. An API key of that user stores its secret in Cicada.
+
 ```hcl
+# A workload identity: the projected service account token, exchanged at
+# the remote for a short lived Cicada token.
 resource "cicada_filesystem_provider" "hq" {
-  name       = "hq"
+  name     = "hq"
+  kind     = "Cicada"
+  endpoint = "https://cicada-hq.example.com"
+  jwt_path = "/var/run/secrets/tokens/cicada" # super admin
+}
+
+# A signing key of the remote user: every request is signed here.
+resource "cicada_filesystem_provider" "hq_signing" {
+  name       = "hq-signing"
   kind       = "Cicada"
   endpoint   = "https://cicada-hq.example.com"
-  credential = var.hq_signing_key # a signing key of the remote user, no credential_id
+  credential = var.hq_signing_key # the signing key's private key, no credential_id
+}
+
+# An API key of the remote user, with its secret.
+resource "cicada_filesystem_provider" "hq_api_key" {
+  name          = "hq-api-key"
+  kind          = "Cicada"
+  endpoint      = "https://cicada-hq.example.com"
+  credential_id = var.hq_api_key    # K_..._K
+  credential    = var.hq_api_secret # S_..._S
 }
 
 resource "cicada_filesystem" "app" {

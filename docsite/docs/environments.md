@@ -226,6 +226,8 @@ The exact grants are listed under each provider kind below.
 
 Reads a **KV version 2** secrets engine in [HashiCorp Vault](https://www.vaultproject.io/) or [OpenBao](https://openbao.org/) (identical API).
 
+#### Settings
+
 | Setting                                                                 | On       | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | ----------------------------------------------------------------------- | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **Vault Address** (`endpoint`)                                          | provider | The server address, eg. `https://vault.example.com:8200`.                                                                                                                                                                                                                                                                                                                                                                                                                     |
@@ -241,17 +243,38 @@ Reads a **KV version 2** secrets engine in [HashiCorp Vault](https://www.vaultpr
 
 #### Terraform example
 
+Three logins fit Vault. A workload identity stores nothing: the pod's projected service account token logs in through the Kubernetes auth method. AppRole stores the role's secret id in Cicada. A token works for a static token stored in Cicada, or for a short lived one that Vault Agent renews in a file on the Core host.
+
 ```hcl
+# A workload identity: the projected service account token, logged in at
+# the Kubernetes auth mount as a role bound to the service account.
+resource "cicada_secret_provider" "vault" {
+  name     = "vault"
+  kind     = "Vault" # or OpenBao, identical API
+  endpoint = "https://vault.example.com:8200"
+  jwt_path = "/var/run/secrets/tokens/vault" # super admin
+  role     = "cicada"                        # the Vault role
+  # auth_mount = "auth/kubernetes"           # the default; auth/jwt takes the same login
+}
+
 # AppRole login on a namespaced Vault, its KV v2 engine mounted at a nested path.
 resource "cicada_secret_provider" "vault_approle" {
   name          = "vault-approle"
-  kind          = "Vault" # or OpenBao, identical API
+  kind          = "Vault"
   endpoint      = "https://vault.example.com:8200"
   namespace     = "admin"             # optional: HCP Vault Dedicated, or a Vault Enterprise namespace
   kv_mount      = "teams/a"           # optional: mapping paths are then locations under this mount
-  credential_id = var.vault_role_id   # optional: the AppRole role id, the credential is then its secret id
+  credential_id = var.vault_role_id   # the AppRole role id, the credential is then its secret id
   credential    = var.vault_secret_id # or token_path = "/var/lib/cicada/vault-secret-id" (super admin)
   # auth_mount = "auth/team-approle" # optional: where AppRole is mounted, default auth/approle
+}
+
+# A token Vault Agent renews in a file on the Core host.
+resource "cicada_secret_provider" "vault_token" {
+  name       = "vault-token"
+  kind       = "Vault"
+  endpoint   = "https://vault.example.com:8200"
+  token_path = "/run/secrets/vault-token" # super admin; or credential = var.vault_token
 }
 
 # Path mode: each name is its own KV secret under teams/a/app/prod, so
@@ -303,6 +326,8 @@ path "secret/metadata/app" { capabilities = ["read"] }
 
 Reads secret payloads by name from an [OpenStack Key Manager (Barbican)](https://docs.openstack.org/barbican/latest/).
 
+#### Settings
+
 | Setting                                                                | On       | Meaning                                                                                                                                                                                                                                                                                                                       |
 | ---------------------------------------------------------------------- | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **Key Manager Endpoint** (`endpoint`)                                  | provider | eg. `https://keymanager.example.com:9311`.                                                                                                                                                                                                                                                                                    |
@@ -316,7 +341,10 @@ Reads secret payloads by name from an [OpenStack Key Manager (Barbican)](https:/
 
 #### Terraform example
 
+Two logins fit Barbican. An application credential is the usual choice, a static id and secret stored in Cicada. Keystone's federated login takes the pod's projected service account token instead, on a cloud whose Keystone trusts the cluster as an identity provider.
+
 ```hcl
+# An application credential: its id and secret, stored on the database.
 resource "cicada_secret_provider" "barbican" {
   name          = "openstack"
   kind          = "Barbican"
@@ -324,6 +352,19 @@ resource "cicada_secret_provider" "barbican" {
   auth_endpoint = "https://keystone.example.com:5000"    # Keystone, where the credential is sent to authenticate
   credential_id = "3a2b1c0d-9e8f-4765-b4a3-c2d1e0f9a8b7" # application credential id
   credential    = var.openstack_app_credential_secret    # or token_path = "/run/secrets/..." (super admin)
+}
+
+# A workload identity: the projected service account token, presented to
+# Keystone's federated login and scoped to the project.
+resource "cicada_secret_provider" "barbican_federated" {
+  name                = "openstack-federated"
+  kind                = "Barbican"
+  endpoint            = "https://keymanager.example.com:9311"
+  auth_endpoint       = "https://keystone.example.com:5000"
+  jwt_path            = "/var/run/secrets/tokens/keystone"     # super admin
+  federation_idp      = "k8s"                                  # the identity provider registered in Keystone
+  federation_protocol = "openid"                               # the default
+  project_id          = "c1d2e3f4-5a6b-4c7d-8e9f-0a1b2c3d4e5f" # the project the token is scoped to
 }
 
 # Map mode: the payload of the secret named app-prod-env holds every name,
@@ -372,15 +413,33 @@ Reads the secrets from an environment on another Cicada Core, so Cores can be ef
 
 #### Terraform example
 
+The provider authenticates as a dedicated non-admin user of the remote, granted read on exactly the sourced environments. Three logins fit. A workload identity stores nothing, a trusted issuer rule on the remote names the user. An API key of that user stores its secret in Cicada. A signing key of that user never leaves this Core.
+
 ```hcl
-# The provider authenticates as a dedicated non-admin user of the remote,
-# granted read on exactly the sourced environments.
+# A workload identity: the projected service account token, exchanged at
+# the remote for a short lived Cicada token.
 resource "cicada_secret_provider" "upstream" {
-  name          = "upstream"
+  name     = "upstream"
+  kind     = "Cicada"
+  endpoint = "https://cicada.upstream.example.com"
+  jwt_path = "/var/run/secrets/tokens/cicada" # super admin
+}
+
+# An API key of the remote user, with its secret.
+resource "cicada_secret_provider" "upstream_api_key" {
+  name          = "upstream-api-key"
   kind          = "Cicada"
   endpoint      = "https://cicada.upstream.example.com"
-  credential_id = var.upstream_api_key    # K_..._K; omit for signing key auth
-  credential    = var.upstream_api_secret # S_..._S, or the signing key's private key
+  credential_id = var.upstream_api_key    # K_..._K
+  credential    = var.upstream_api_secret # S_..._S
+}
+
+# A signing key of the remote user: every request is signed here.
+resource "cicada_secret_provider" "upstream_signing" {
+  name       = "upstream-signing"
+  kind       = "Cicada"
+  endpoint   = "https://cicada.upstream.example.com"
+  credential = var.upstream_signing_key # the signing key's private key, no credential_id
 }
 
 resource "cicada_secret_mapping" "upstream_prod" {

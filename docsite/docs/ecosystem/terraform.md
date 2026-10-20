@@ -404,7 +404,7 @@ resource "cicada_encryption_key" "main" {
 
 - Refused at plan time: removing a `Disk` key's `path` (Core keeps the stored one) or an `External` key's `key_provider`, a `path` on a `Memory` or `Database` key, and `key_provider` or `key_id` on a key that is not `External`.
 - A `Memory` key the plan keeps, such as an imported one, plans without `key`. Adding `key` replaces it. With `create_before_destroy` the new key takes over every reference while Core still has the old one loaded, which moves the data off a key whose material nobody holds.
-- Terraform does not keep the generated key an `External` key's create response carries either, the disaster-recovery copy for Initialize. Set `key` on a `Barbican`, `Vault` (used when the KV secret does not exist yet) or `Cicada` provider to hold one. `OvhKms` keys are generated inside the KMS.
+- The generated key an `External` key's create response carries, the disaster-recovery copy for Initialize, is kept only on request. `keep_generated_key = true` puts it in the state as the sensitive `generated_key`, so [protect the state accordingly](https://developer.hashicorp.com/terraform/language/manage-sensitive-data). Alternatively set `key` on a `Barbican`, `Vault` (used when the KV secret does not exist yet) or `Cicada` provider to hold one. `OvhKms` keys are generated inside the KMS, so there `keep_generated_key` is the only way to a backup.
 - A `Vault` key whose `path` already holds a key adopts that key, which needs a super admin key (`403` otherwise), since the create returns its material. A new location works with an admin key.
 
 </details>
@@ -484,6 +484,8 @@ resource "cicada_encryption_key" "vault" {
 
 <details>
 <summary>Examples of every kind: Barbican secrets, OVH KMS and Barbican keys, and Cicada secrets, filesystems and keys</summary>
+
+One login per kind here. Every login a kind takes is shown in its own section on the [encryption](../encryption.md#external-keys), [environments](../environments.md#external-secret-providers) and [filesystems](../filesystems.md#filesystem-providers) pages.
 
 ```hcl
 # Barbican: a Keystone application credential; the mapping reads one secret's payload
