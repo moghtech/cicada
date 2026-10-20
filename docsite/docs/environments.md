@@ -202,7 +202,7 @@ A provider holds its kind's connection settings plus a credential, which can be 
 
 ### Endpoints
 
-Endpoints are plain base URLs. [Filesystem providers](./filesystems.md) and [key providers](./encryption.md#key-providers) follow the same rules.
+Endpoints are plain base URLs. [Filesystem providers](./filesystems.md) and [key providers](./encryption.md#external-keys) follow the same rules.
 
 | Endpoint                                  | Accepted                                                                                                                                                                                                                                                                                 |
 | ----------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

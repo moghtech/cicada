@@ -177,7 +177,7 @@ The init admin user is only created on a startup with no users in the database. 
 
 1. **Create a filesystem and secrets.** Define your [config files](../filesystems.md) and [secrets](../environments.md) in the UI. Everything stored is [encrypted at rest](../encryption.md) under a named key. The **Local** key is [created on first startup](../encryption.md#the-first-key).
 2. **Connect a device.** Set up the Periphery agent and mount files, as described in [Connect Devices](./connect-devices.mdx).
-3. **Choose where your keys live.** The Local key sits on the Core host's disk. You can also create a [Memory key](../encryption.md#memory-keys) (re-entered after every restart), or use an [external KMS](../encryption.md#key-providers). You can rotate all data to a new key using a [bulk move](../encryption.md#rotation).
+3. **Choose where your keys live.** The Local key sits on the Core host's disk. You can also create a [Memory key](../encryption.md#memory-keys) (re-entered after every restart), or use an [external KMS](../encryption.md#external-keys). You can rotate all data to a new key using a [bulk move](../encryption.md#rotation).
 
 ```mdx-code-block
 import DocCardList from '@theme/DocCardList';

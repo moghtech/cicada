@@ -523,7 +523,7 @@ A node's `perm` (`CreateNode`, `UpdateNode`, `SyncFilesystemFiles`) is a file mo
 
 ### Encryption keys
 
-`GetEncryptionKeyUsage` answers what is encrypted under a key. `WrapKey` and `UnwrapKey` are the key-wrapping reads of a Core [serving as a KMS](../encryption.md#serving-as-a-kms), what another Core's [Cicada key provider](../encryption.md#cicada-keys) calls.
+`GetEncryptionKeyUsage` answers what is encrypted under a key. `WrapKey` and `UnwrapKey` are the key-wrapping reads of a Core [serving as a KMS](../encryption.md#cicada-as-a-kms), what another Core's [Cicada key provider](../encryption.md#cicada-keys) calls.
 
 ```bash
 # Wrap 32 bytes of key material under the kms-flagged key "kms-root", bound to a context
